@@ -3,6 +3,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import * as childProcess from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import * as path from 'node:path';
 
 import { GitTraceSummary } from '../tools/github/gitTraceSummary';
@@ -16,8 +20,10 @@ import type {
   ReceiptRepo,
   RestoreRepoRequest,
   RestoredRepo,
+  SavedWorkspaceBundleRef,
   SavedWorkspaceLookup,
   SavedWorkspaceRecord,
+  WorkspaceBundleRestorer,
   WorkspaceGitStateReceiptReader,
   WorkspaceRepoCloner,
 } from './AgentWorkspaceRestoreTypes';
@@ -156,6 +162,154 @@ export class ContainerGitRepoCloner implements WorkspaceRepoCloner {
     const withoutSecret = secret ? raw.split(secret).join('[credential redacted]') : raw;
     const detail = GitTraceSummary.redactCredentials(withoutSecret).replace(/\s+/g, ' ').trim().slice(0, 400);
     return reason ? `${ reason } (${ detail })` : detail;
+  }
+}
+
+/** Runs one command inside a named running container with a Mac file streamed to its stdin. */
+export interface RestoreContainerFileStreamPort {
+  run(containerName: string, args: string[], inputFile: string, timeoutMs: number): Promise<string>;
+}
+
+/** Streams a Mac file into `<runtime> exec -- docker exec -i <container> …` without buffering it. */
+export class GuestDockerFileStreamCommands implements RestoreContainerFileStreamPort {
+  constructor(
+    private readonly runtimeBinary: () => string,
+    private readonly spawn: typeof childProcess.spawn = childProcess.spawn,
+  ) {}
+
+  run(containerName: string, args: string[], inputFile: string, timeoutMs: number): Promise<string> {
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(containerName)) {
+      return Promise.reject(new Error(`Refusing docker exec for invalid container name ${ containerName }`));
+    }
+    return new Promise((resolve, reject) => {
+      const child = this.spawn(this.runtimeBinary(), ['exec', '--', 'docker', 'exec', '-i', containerName, ...args], {
+        env:   { ...process.env, TERM: 'dumb' },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let settled = false;
+      let stdout = '';
+      let stderr = '';
+      const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        input.destroy();
+        if (error) {
+          if (child.exitCode === null) child.kill('SIGKILL');
+          reject(error);
+        } else {
+          resolve(stdout);
+        }
+      };
+      const timer = setTimeout(() => finish(new Error('bundle stream timed out')), timeoutMs);
+      timer.unref?.();
+      const input = createReadStream(inputFile);
+      input.once('error', error => finish(error));
+      child.stdin?.once('error', () => undefined);
+      child.stdout?.on('data', chunk => { stdout = `${ stdout }${ String(chunk) }`.slice(-8_192) });
+      child.stderr?.on('data', chunk => { stderr = `${ stderr }${ String(chunk) }`.slice(-4_096) });
+      child.once('error', error => finish(error));
+      child.once('close', code => {
+        if (code === 0) finish();
+        else finish(Object.assign(new Error(`bundle restore exited with code ${ code }: ${ stderr.trim().slice(-500) }`), { exitCode: code }));
+      });
+      if (child.stdin) input.pipe(child.stdin);
+    });
+  }
+}
+
+/**
+ * Proves a saved bundle on the Mac is the one the save verified: it must sit
+ * in `<records>/<hash>/`, have a plain bundle file name, and match the
+ * recorded size and sha256. Anything else rejects before a byte is streamed.
+ */
+export class SavedBundleFileVerifier {
+  private static readonly FILE_PATTERN = /^[A-Za-z0-9._-]{1,120}\.bundle$/;
+
+  constructor(private readonly recordDirectory: string) {}
+
+  async verify(persistenceHash: string, bundle: SavedWorkspaceBundleRef): Promise<string> {
+    const directory = path.resolve(this.recordDirectory, persistenceHash);
+    const file = path.resolve(bundle.path);
+    if (path.dirname(file) !== directory || !SavedBundleFileVerifier.FILE_PATTERN.test(path.basename(file))) {
+      throw new Error('saved bundle is not in this workspace\'s record directory');
+    }
+    const { size } = await stat(file);
+    if (size !== bundle.bytes) throw new Error(`saved bundle is ${ size } bytes, expected ${ bundle.bytes }`);
+    const digest = await new Promise<string>((resolve, reject) => {
+      const hash = createHash('sha256');
+      createReadStream(file).on('data', chunk => hash.update(chunk)).once('error', reject).once('end', () => resolve(hash.digest('hex')));
+    });
+    if (digest !== bundle.sha256) throw new Error('saved bundle sha256 does not match its record');
+    return file;
+  }
+}
+
+/**
+ * Restores one bundled repo (work whose push was impossible) inside the
+ * container: streams the verified bundle in, fetches its branches into a new
+ * repo, checks out the saved branch at the saved HEAD/WIP commit and points
+ * origin back at the original remote (never fetched). Never runs an install.
+ */
+export class ContainerGitBundleRestorer implements WorkspaceBundleRestorer {
+  private static readonly EXIT_REASONS: Record<number, string> = {
+    65: 'the destination already exists and is not empty',
+    66: 'the saved commit is not in the bundle',
+    67: 'HEAD did not land on the saved commit after checkout',
+    68: 'the bundle failed git bundle verify inside the container',
+  };
+
+  static readonly SCRIPT = [
+    'set -eu',
+    'dest="$1"; branch="$2"; target="$3"; remote="$4"',
+    'export GIT_TERMINAL_PROMPT=0',
+    'old_umask=$(umask); umask 077',
+    'tmp="$(mktemp /tmp/sulla-restore-bundle.XXXXXXXX)"',
+    'trap \'rm -f -- "$tmp"\' EXIT',
+    'cat > "$tmp"',
+    'umask "$old_umask"',
+    'if [ -e "$dest" ] && [ -n "$(ls -A "$dest" 2>/dev/null)" ]; then exit 65; fi',
+    'mkdir -p "$dest"',
+    'cd "$dest"',
+    'git init --quiet',
+    'git bundle verify "$tmp" >/dev/null 2>&1 || exit 68',
+    'git fetch --quiet --update-head-ok "$tmp" "+refs/heads/*:refs/heads/*"',
+    'git fetch --quiet "$tmp" HEAD 2>/dev/null || true',
+    'git cat-file -e "$target^{commit}" 2>/dev/null || exit 66',
+    'git checkout --quiet -f -B "$branch" "$target"',
+    'head="$(git rev-parse HEAD)"',
+    '[ "$head" = "$target" ] || exit 67',
+    'if [ -n "$remote" ]; then git remote add origin "$remote"; fi',
+    'printf "RESTORED %s exact\\n" "$head"',
+  ].join('\n');
+
+  constructor(
+    private readonly verifier: Pick<SavedBundleFileVerifier, 'verify'>,
+    private readonly stream: RestoreContainerFileStreamPort,
+  ) {}
+
+  async restore(target: AgentWorkspaceRestoreTarget, bundle: SavedWorkspaceBundleRef, absolutePath: string, timeoutMs: number): Promise<RestoredRepo> {
+    const commit = (bundle.wipCommit ?? bundle.head ?? '').trim();
+    if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(commit)) throw new Error(`saved commit ${ JSON.stringify(commit) } is not a full object id`);
+    if (!bundle.branch || bundle.branch.startsWith('-') || /[\s~^:?*[\\]|\.\.|@\{/.test(bundle.branch)) {
+      throw new Error(`saved branch ${ JSON.stringify(bundle.branch) } is not a valid branch name`);
+    }
+    const remote = bundle.remoteUrl && /^https:\/\/github\.com\//.test(bundle.remoteUrl) ? bundle.remoteUrl : '';
+    const file = await this.verifier.verify(target.persistenceHash, bundle);
+    let output: string;
+    try {
+      output = await this.stream.run(target.containerName, [
+        'sh', '-c', ContainerGitBundleRestorer.SCRIPT, 'sulla-workspace-bundle-restore', absolutePath, bundle.branch, commit, remote,
+      ], file, timeoutMs);
+    } catch (error) {
+      const code = Number((error as { exitCode?: unknown })?.exitCode);
+      const reason = ContainerGitBundleRestorer.EXIT_REASONS[code];
+      const detail = GitTraceSummary.redactCredentials(String((error as Error)?.message ?? error)).replace(/\s+/g, ' ').trim().slice(0, 400);
+      throw new Error(reason ? `${ reason } (${ detail })` : detail);
+    }
+    const match = /^RESTORED ([0-9a-f]{40,64}) exact$/m.exec(output);
+    if (!match) throw new Error(`bundle restore finished without a receipt: ${ output.trim().slice(-200) }`);
+    return { relativePath: bundle.relativePath, branch: bundle.branch, head: match[1], remoteRelation: 'exact', source: 'bundle' };
   }
 }
 

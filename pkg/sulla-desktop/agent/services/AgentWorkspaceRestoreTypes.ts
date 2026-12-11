@@ -19,6 +19,27 @@ export interface SavedWorkspaceRepo {
   originalBranch?: string;
 }
 
+/**
+ * A repository whose push was impossible, kept as a verified git bundle on the
+ * Mac next to the record (Story B's AgentWorkspaceBundleArchive writes it).
+ */
+export interface SavedWorkspaceBundleRef {
+  /** Repo path relative to the workspace root (`.` for the root itself). */
+  relativePath:    string;
+  /** Credential-free origin URL; absent when the repo had no origin. */
+  remoteUrl?:      string;
+  /** Local branch HEAD was on when bundled. */
+  branch:          string;
+  /** HEAD at bundle time (the WIP commit when one was made). */
+  head:            string;
+  wipCommit?:      string;
+  originalBranch?: string;
+  /** Absolute Mac path: userData/agent-workspace-save-records/<hash>/<slug>.bundle. */
+  path:            string;
+  bytes:           number;
+  sha256:          string;
+}
+
 /** Durable receipt that a workspace's work is on GitHub, keyed by persistence hash. */
 export interface SavedWorkspaceRecord {
   persistenceHash: string;
@@ -27,6 +48,8 @@ export interface SavedWorkspaceRecord {
   taskIndex?:      number;
   threadId?:       string;
   repos:           SavedWorkspaceRepo[];
+  /** Work that could not be pushed (stopped/failed/low-disk saves only). */
+  bundles?:        SavedWorkspaceBundleRef[];
   unsavedNotes?:   string;
   savedAt:         string;
   reason:          'parked' | 'finished' | 'stopped' | 'failed' | 'low-disk';
@@ -77,6 +100,11 @@ export interface WorkspaceRepoCloner {
   clone(target: AgentWorkspaceRestoreTarget, repo: RestoreRepoRequest, absolutePath: string, timeoutMs: number): Promise<RestoredRepo>;
 }
 
+/** Re-creates one bundled repository inside the target container at its saved commit. */
+export interface WorkspaceBundleRestorer {
+  restore(target: AgentWorkspaceRestoreTarget, bundle: SavedWorkspaceBundleRef, absolutePath: string, timeoutMs: number): Promise<RestoredRepo>;
+}
+
 /** Fallback source: the git-state receipt the launcher wrote at the container's last close (manual `docker rm`). */
 export interface WorkspaceGitStateReceiptReader {
   read(persistenceHash: string): Promise<ReceiptRepo[] | null>;
@@ -103,6 +131,8 @@ export interface RestoredRepo {
    * or `diverged` (remote was rewritten; the saved commit is checked out and differs from the remote tip).
    */
   remoteRelation: 'exact' | 'advanced' | 'diverged';
+  /** `bundle` when the repo came back from a saved local bundle instead of its remote. */
+  source?:        'remote' | 'bundle';
 }
 
 /** Work the receipt fallback could not bring back (it was never pushed). */

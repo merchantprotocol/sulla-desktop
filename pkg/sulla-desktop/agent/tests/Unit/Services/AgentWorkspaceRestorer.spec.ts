@@ -2,7 +2,8 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,8 +12,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AgentWorkspaceRestorer } from '@pkg/agent/services/AgentWorkspaceRestorer';
 import {
+  ContainerGitBundleRestorer,
   ContainerGitRepoCloner,
+  GuestDockerFileStreamCommands,
   GuestWorkspaceGitStateReceiptReader,
+  SavedBundleFileVerifier,
   type RestoreContainerCommandPort,
   type RestoreGitCredentials,
 } from '@pkg/agent/services/AgentWorkspaceRestorePorts';
@@ -345,5 +349,133 @@ describe('C4 reopen after 2h: finished task whose container was removed is re-cl
     expect(outcome).toMatchObject({ status: 'restored', repos: [{ relativePath: '.', head: fixture.agentHead, remoteRelation: 'exact' }] });
     expect(fixture.git(fixture.workspace, 'rev-parse', 'HEAD')).toBe(fixture.agentHead);
     expect(fixture.git(fixture.workspace, 'symbolic-ref', '--short', 'HEAD')).toBe('agent/feature');
+  });
+});
+
+/**
+ * Runs GuestDockerFileStreamCommands for real, except that the
+ * `<runtime> exec -- docker exec -i <container>` prefix is dropped so the
+ * script runs locally with the bundle file streamed to its stdin.
+ */
+class LocalStreamSpawn {
+  readonly containers: string[] = [];
+
+  readonly spawn = ((_binary: string, args: readonly string[], options: object) => {
+    this.containers.push(args[5]);
+    return spawn(args[6], args.slice(7), { ...options, env: GIT_ENV });
+  }) as unknown as typeof import('node:child_process').spawn;
+}
+
+describe('C3 stopped/failed work kept as a bundle comes back on wake', () => {
+  let fixture: GitRemoteFixture;
+  let records: string;
+  beforeEach(() => {
+    fixture = new GitRemoteFixture();
+    records = path.join(fixture.root, 'userData', 'agent-workspace-save-records');
+  });
+  afterEach(() => fixture.dispose());
+
+  /** Writes the bundle B's archive would have kept: every local branch plus HEAD, never pushed. */
+  function archiveBundle(name = 'repo-local.bundle') {
+    fixture.git(fixture.author, 'branch', '-f', 'agent/unpushed', fixture.unpushedCommit);
+    mkdirSync(path.join(records, HASH), { recursive: true });
+    const file = path.join(records, HASH, name);
+    fixture.git(fixture.author, 'bundle', 'create', file, '--branches', 'HEAD');
+    const bytes = readFileSync(file);
+    return {
+      relativePath: 'local', remoteUrl: 'https://github.com/owner/repo.git', branch: 'agent/unpushed',
+      head: fixture.unpushedCommit, path: file, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'),
+    };
+  }
+
+  function bundleSetup(recordsList: SavedWorkspaceRecord[]) {
+    const streams = new LocalStreamSpawn();
+    const lookup = new MemoryLookup(recordsList);
+    const logger = { info: vi.fn(), warn: vi.fn() };
+    const restorer = new AgentWorkspaceRestorer({
+      lookup,
+      receipts: { read: async() => null },
+      cloner:   new ContainerGitRepoCloner(new LocalContainerCommands(), new NoCredentials(), undefined, '/opt/sulla/git-cache', logger),
+      bundles:  new ContainerGitBundleRestorer(new SavedBundleFileVerifier(records), new GuestDockerFileStreamCommands(() => 'sulla-runtime', streams.spawn)),
+      logger,
+    });
+    const target = { persistenceHash: HASH, containerName: 'sulla-agent-job-1-0-abcdef123456', workspaceRoot: fixture.workspace };
+    return { restorer, target, lookup, streams };
+  }
+
+  it('streams the bundle into the container and lands on the never-pushed commit, beside a pushed repo', async() => {
+    // risk: data accuracy — unpushed work saved only as a bundle must not be lost when the container is gone.
+    const bundle = archiveBundle();
+    const { restorer, target, lookup, streams } = bundleSetup([record(fixture, { reason: 'stopped', bundles: [bundle] })]);
+
+    const outcome = await restorer.restore(target);
+
+    expect(outcome).toMatchObject({ status: 'restored', source: 'record' });
+    expect(outcome.status === 'restored' && outcome.repos.map(repo => [repo.relativePath, repo.source])).toEqual([['repo', 'remote'], ['local', 'bundle']]);
+    expect(fixture.inWorkspace('local', 'rev-parse', 'HEAD')).toBe(fixture.unpushedCommit);
+    expect(fixture.inWorkspace('local', 'symbolic-ref', '--short', 'HEAD')).toBe('agent/unpushed');
+    expect(readFileSync(path.join(fixture.workspace, 'local', 'local.txt'), 'utf8')).toBe('never pushed\n');
+    expect(fixture.inWorkspace('local', 'status', '--porcelain')).toBe('');
+    // origin points back at GitHub so the agent can push, but nothing was fetched from it.
+    expect(fixture.inWorkspace('local', 'remote', 'get-url', 'origin')).toBe('https://github.com/owner/repo.git');
+    expect(fixture.inWorkspace('local', 'for-each-ref', '--format=%(refname)', 'refs/remotes')).toBe('');
+    expect(fixture.inWorkspace('repo', 'rev-parse', 'HEAD')).toBe(fixture.wipCommit);
+    expect(streams.containers).toEqual([target.containerName]);
+    expect(lookup.restored).toEqual([HASH]);
+    expect(restorer.noticeFor(outcome)).toContain('local on agent/unpushed');
+    expect(restorer.noticeFor(outcome)).toContain('never pushed, so push it when you can');
+  });
+
+  it('restores a record that holds only bundles', async() => {
+    // risk: data accuracy — a repo with no reachable remote is saved only as a bundle.
+    const bundle = archiveBundle();
+    const { restorer, target } = bundleSetup([record(fixture, { reason: 'failed', repos: [], bundles: [bundle] })]);
+
+    const outcome = await restorer.restore(target);
+
+    expect(outcome).toMatchObject({ status: 'restored', repos: [{ relativePath: 'local', head: fixture.unpushedCommit, source: 'bundle' }] });
+  });
+
+  it('refuses a bundle whose bytes no longer match the record, before streaming it', async() => {
+    // risk: data accuracy — a truncated or swapped bundle must never be restored as the agent's work.
+    const bundle = archiveBundle();
+    writeFileSync(bundle.path, Buffer.concat([readFileSync(bundle.path), Buffer.from('x')]));
+    const { restorer, target, streams } = bundleSetup([record(fixture, { repos: [], bundles: [bundle] })]);
+
+    const outcome = await restorer.restore(target);
+
+    expect(outcome).toMatchObject({ status: 'failed' });
+    expect(outcome.status === 'failed' && outcome.reason).toMatch(/expected \d+/);
+    expect(streams.containers).toEqual([]);
+    expect(existsSync(path.join(fixture.workspace, 'local'))).toBe(false);
+  });
+
+  it('refuses a bundle path outside this workspace\'s record directory', async() => {
+    // risk: permissions — a record must not stream an arbitrary Mac file into a container.
+    const bundle = archiveBundle();
+    const elsewhere = path.join(fixture.root, 'secret.bundle');
+    writeFileSync(elsewhere, readFileSync(bundle.path));
+    const { restorer, target, streams } = bundleSetup([record(fixture, { repos: [], bundles: [{ ...bundle, path: elsewhere }] })]);
+
+    const outcome = await restorer.restore(target);
+
+    expect(outcome.status === 'failed' && outcome.reason).toContain('not in this workspace');
+    expect(streams.containers).toEqual([]);
+  });
+
+  it('fails the restore with a clear reason when no bundle restorer is wired', async() => {
+    // risk: data accuracy — silently skipping a bundle would tell the agent its work is back when it is not.
+    const bundle = archiveBundle();
+    const { target } = bundleSetup([]);
+    const restorer = new AgentWorkspaceRestorer({
+      lookup:   new MemoryLookup([record(fixture, { repos: [], bundles: [bundle] })]),
+      receipts: { read: async() => null },
+      cloner:   new ContainerGitRepoCloner(new LocalContainerCommands(), new NoCredentials(), undefined, '/opt/sulla/git-cache', { info: vi.fn(), warn: vi.fn() }),
+      logger:   { info: vi.fn(), warn: vi.fn() },
+    });
+
+    const outcome = await restorer.restore(target);
+
+    expect(outcome.status === 'failed' && outcome.reason).toContain('no bundle restorer');
   });
 });
