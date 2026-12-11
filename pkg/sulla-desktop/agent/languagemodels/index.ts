@@ -103,6 +103,7 @@ export class LLMRegistryImpl {
     if (!providerId.trim()) {
       throw new Error('No AI model is connected yet. Connect Claude, ChatGPT, Grok or an API key to start chatting.');
     }
+    if (effort && !modelOverride) throw new Error(`Effort ${ effort } requires an explicit model for ${ providerId }`);
     if (modelOverride) {
       const { getModelProviderService } = await import('../services/ModelProviderService');
       const metadata = (await getModelProviderService().getModelsForProvider(providerId)).find(model => model.id === modelOverride);
@@ -114,10 +115,12 @@ export class LLMRegistryImpl {
       const clients = new ProviderClientStatus(() => SullaSettingsModel.get('approvedProviderCliVersions', {}), getWorkerImageCliVersion, getCliStatus);
       await new ModelCompatibilityService(provider => clients.get(provider)).assertClient(providerId, metadata);
       if (effort && !metadata.efforts?.some(level => level.id === effort)) throw new Error(`Unsupported effort ${ effort } for ${ providerId }/${ modelOverride }`);
-      if (metadata.selectionMode === 'automatic') modelOverride = undefined;
+      if (metadata.selectionMode === 'automatic') {
+        if (effort) throw new Error(`Automatic model selection does not support a pinned effort for ${ providerId }/${ modelOverride }`);
+        modelOverride = undefined;
+      }
     }
-    // Effort only applies to the CLI providers that take it, and only with an explicit model.
-    const runEffort = modelOverride && (providerId === 'claude-code' || providerId === 'codex' || providerId === 'antigravity') ? effort || '' : '';
+    const runEffort = modelOverride ? effort || '' : '';
     const key = modelOverride ? `provider:${ providerId }:${ modelOverride }${ runEffort ? `@${ runEffort }` : '' }` : `provider:${ providerId }`;
     let svc = this.services.get(key);
     if (!svc) {
@@ -148,11 +151,10 @@ export class LLMRegistryImpl {
         if (!factory) {
           throw new Error(`Unknown LLM provider: ${ providerId }`);
         }
-        svc = await factory();
-        if (modelOverride) {
-          svc.setModel(modelOverride);
-        }
+        const providerService = await factory();
+        svc = modelOverride ? providerService.createModelOverride(modelOverride) : providerService;
       }
+      if (runEffort) svc.setEffort(runEffort);
       this.services.set(key, svc);
       svc.initialize().catch(console.error);
     }

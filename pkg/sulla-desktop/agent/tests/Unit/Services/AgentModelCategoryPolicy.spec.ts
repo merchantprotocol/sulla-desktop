@@ -16,16 +16,37 @@ describe('AgentModelCategoryPolicy', () => {
     ['codex-sol-worker', 'gpt-5.6-sol', 'coding'],
     ['haiku-worker', 'claude-haiku-5-5', 'fast'],
     ['analyst', 'claude-sonnet-5-5', 'standard'],
-  ])('converts legacy %s pins to categories', (slug, model, category) => {
-    expect(policy.resolve({ slug, choice: { mode: 'pin', provider: 'any-account', model } })).toEqual({ mode: 'class', class: category });
+  ])('migrates legacy model column for %s to a capability class', (slug, model, category) => {
+    expect(policy.resolve({ slug, model })).toEqual({ mode: 'class', class: category });
   });
 
   it('retains an explicitly configured category without a provider', () => {
     expect(policy.resolve({ choice: { mode: 'class', class: 'local' } })).toEqual({ mode: 'class', class: 'local' });
   });
 
-  it('gives every unconfigured agent a category', () => {
-    expect(policy.resolve({ choice: { mode: 'list' } })).toEqual({ mode: 'class', class: 'standard' });
+  it('preserves an explicit shared-list choice', () => {
+    expect(policy.resolve({ choice: { mode: 'list' } })).toEqual({ mode: 'list' });
+  });
+
+  it.each([
+    { mode: 'pin', provider: 'antigravity', model: 'neon' },
+    { mode: 'pin', provider: 'antigravity', model: 'gemini-4-hydrogen', effort: 'high' },
+    { mode: 'pin', provider: 'anthropic', model: 'claude-sonnet-4-5', effort: 'max' },
+    { mode: 'pin', provider: 'ollama', model: 'qwen3:8b' },
+    { mode: 'pin', provider: 'openrouter', model: 'openai/gpt-4.1', effort: 'medium' },
+  ] as const)('preserves an explicit model pin with its optional effort: $provider/$model', choice => {
+    expect(policy.resolve({ choice })).toEqual(choice);
+  });
+
+  it('trims provider and model on a valid pin and drops a blank effort', () => {
+    expect(policy.resolve({ choice: { mode: 'pin', provider: ' antigravity ', model: ' neon ', effort: ' ' } }))
+      .toEqual({ mode: 'pin', provider: 'antigravity', model: 'neon' });
+  });
+
+  it('migrates a missing, null, or invalid choice from legacy fields', () => {
+    for (const choice of [undefined, null, { mode: 'broken' }, { mode: 'class', class: 'nope' }]) {
+      expect(policy.resolve({ choice: choice as any, model: 'claude-haiku-5-5' })).toEqual({ mode: 'class', class: 'fast' });
+    }
   });
 
   it('removes legacy provider and exact-model declarations from runtime config', () => {

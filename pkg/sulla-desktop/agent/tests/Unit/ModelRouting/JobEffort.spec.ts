@@ -30,7 +30,7 @@ describe('explicit per-job Codex effort', () => {
   it('rejects an unsupported effort and missing catalog instead of quietly defaulting', async() => {
     const route = router();
     await expect(route.resolve('agents', { mode: 'pin', provider: 'codex', model: 'gpt-6-luna', effort: 'ultra' } as any)).rejects.toThrow(/effort/i);
-    await expect(route.resolve('agents', { mode: 'pin', provider: 'codex', model: 'missing-model', effort: 'max' } as any)).rejects.toThrow(/effort/i);
+    await expect(route.resolve('agents', { mode: 'pin', provider: 'codex', model: 'missing-model', effort: 'max' } as any)).rejects.toThrow(/unavailable in the validated catalog/i);
   });
   it('requires a concrete Codex model so an effort cannot leak into a different provider or role', () => {
     for (const input of [{ effort: 'max' }, { model: 'primary', effort: 'max' }, { model: 'gpt-6-luna', provider: 'openai', effort: 'max' }, { model: 'gpt-6-luna', effort: 123 }, { model: 'gpt-6-luna', effort: 'max";bad' }]) {

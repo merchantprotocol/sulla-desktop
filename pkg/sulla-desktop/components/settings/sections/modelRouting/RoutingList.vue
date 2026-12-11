@@ -50,8 +50,7 @@ const listName = computed(() => props.listKey === 'agents' ? 'Agents' : 'Subcons
 const connected = computed(() => props.state.providers.filter(p => p.connected));
 const disconnected = computed(() => props.state.providers.filter(p => !p.connected));
 const offShown = computed(() => offOpen.value ? disconnected.value : disconnected.value.slice(0, 5));
-const groups = computed(() => addRowGroups(props.state, props.rows)
-  .filter(group => props.listKey !== 'subconscious' || group.provider.id !== 'antigravity'));
+const groups = computed(() => addRowGroups(props.state, props.rows));
 /** Reset is disabled while the list already equals the default. */
 const atDefault = computed(() => listIsRecommended(props.state, props.listKey));
 

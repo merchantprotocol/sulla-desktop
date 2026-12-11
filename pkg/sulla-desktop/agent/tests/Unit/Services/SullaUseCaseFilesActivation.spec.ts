@@ -153,6 +153,21 @@ describe('published legacy agent registration retry', () => {
     expect(f.insertParams).toHaveLength(2);
   });
 
+  it.each([
+    { mode: 'list' },
+    { mode: 'pin', provider: 'antigravity', model: 'gemini-4-neon', effort: 'high' },
+  ])('stores the published explicit $mode model choice without class-only coercion', async choice => {
+    const manifest = JSON.parse(packageText);
+    manifest.spec.modelChoice = choice;
+    delete manifest.spec.provider;
+    delete manifest.spec.model;
+    currentPackageText = JSON.stringify(manifest);
+    await expect(new SullaUseCaseFiles(request).scan()).rejects.toThrow('activation will retry');
+    expect(JSON.parse(String(f.insertParams[0][24]))).toEqual(choice.mode === 'list'
+      ? choice
+      : { mode: 'pin', provider: 'antigravity', model: 'gemini-4-neon', effort: 'high' });
+  });
+
   // Story: An owner’s awareness opt-out survives publishing a newer agent package that omits the field.
   // Asked: 2026-12-09 · Source: published-agents epic CI test-fix brief
   // Catches: an omitted manifest value resetting the stored awareness choice on republish.

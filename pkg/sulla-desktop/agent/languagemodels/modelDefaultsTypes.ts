@@ -50,7 +50,7 @@ export const MODEL_DEFAULTS_CHANGED = 'model-defaults:changed' as const;
 export function sameModelChoice(a: AgentModelChoice, b: AgentModelChoice): boolean {
  if (a.mode !== b.mode) return false;
  if (a.mode === 'class' && b.mode === 'class') return a.class === b.class;
- if (a.mode === 'pin' && b.mode === 'pin') return a.provider === b.provider && a.model === b.model;
+ if (a.mode === 'pin' && b.mode === 'pin') return a.provider === b.provider && a.model === b.model && (a.effort ?? '') === (b.effort ?? '');
  return true;
 }
 

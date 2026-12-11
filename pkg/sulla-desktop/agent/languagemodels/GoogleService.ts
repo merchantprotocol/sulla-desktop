@@ -22,9 +22,16 @@ export class GoogleService extends BaseLanguageModel {
   protected declare config: LLMServiceConfig;
   private retryCount = 3;
   private defaultTimeoutMs = 60_000;
+  private effort = '';
 
   override getContextWindow(): number {
     return 1_000_000;
+  }
+
+  override getEffort(): string { return this.effort }
+
+  override setEffort(effort?: string): void {
+    this.effort = typeof effort === 'string' ? effort.trim() : '';
   }
 
   /**
@@ -186,7 +193,10 @@ export class GoogleService extends BaseLanguageModel {
 
     return {
       contents,
-      generationConfig: { maxOutputTokens: options.maxTokens },
+      generationConfig: {
+        maxOutputTokens: options.maxTokens,
+        ...(this.effort ? { thinkingConfig: { thinkingLevel: this.effort.toUpperCase() } } : {}),
+      },
     };
   }
 

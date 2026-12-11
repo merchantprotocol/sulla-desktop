@@ -26,7 +26,7 @@
           :model-labels="configuredModelLabels" :loading="loading" v-model:search="search" @detail-change="directoryDetail = $event" @edit="editDirectoryAgent"
         />
         <template v-else>
-          <div class="filters"><button :class="{ on: provider === 'all' }" @click="provider = 'all'">All {{ agents.length }}</button><button v-for="p in providers" :key="p.name" :class="{ on: provider === p.name }" @click="provider = p.name">{{ p.name }} {{ p.count }}</button></div>
+          <div class="filters"><button :class="{ on: provider === 'all' }" @click="provider = 'all'">All {{ agents.length }}</button><button v-for="p in providers" :key="p.key" :class="{ on: provider === p.key }" @click="provider = p.key">{{ p.name }} {{ p.count }}</button></div>
           <div v-if="error" class="banner error"><div>{{ error }}</div><button class="btn sm" @click="load">Try again</button></div>
           <div v-else-if="loading" class="card empty">Loading custom agents…</div>
           <div v-else-if="filtered.length === 0" class="card empty"><b>Nothing here yet.</b><span>{{ search ? 'No agents match your search.' : 'Create an agent to get started.' }}</span></div>
@@ -67,6 +67,7 @@ import AgentRoutingFields from './AgentRoutingFields.vue';
 import AgentSetupSummary from './AgentSetupSummary.vue';
 import { AgentModelConfiguration } from './AgentModelConfiguration';
 import AgentModelControls from './AgentModelControls.vue';
+import { EffectiveAgentModelSelection } from './EffectiveAgentModelSelection';
 import {
   editorCreateFromForm,
   editorDraftSignature,
@@ -128,11 +129,29 @@ watch(editorChoice, choice => { if (choice.mode !== 'pin') editorBase.value = { 
 const modelConfiguration = shallowRef<AgentModelConfiguration>();
 function formModelChoice(): AgentModelChoice { return { ...editorChoice.value }; }
 function selectionLabel(choice: AgentModelChoice): string { return `${choiceLabel(choice, routing.value)}${choice.mode === 'pin' ? ` · ${choice.effort || 'Provider default'}` : ''}`; }
+function selectionFor(agent: Agent) { return new EffectiveAgentModelSelection(routing.value).resolve(agent); }
 const editorSummary = computed(() => selectionLabel(editorChoice.value));
-const configuredModelLabels = computed(() => Object.fromEntries(agents.value.filter(agent => routing.value?.workerBindings?.[agent.slug]?.agentId === agent.id).map(agent => [agent.slug, selectionLabel(new AgentModelConfiguration(agent.id, agent.slug, routing.value).choice(agent.modelChoice ?? { mode: 'list' }))])));
+const configuredModelLabels = computed(() => Object.fromEntries(agents.value.map(agent => [agent.slug, selectionFor(agent).displayLabel])));
 
-const providers = computed(() => Array.from(new Set(agents.value.map(a => a.provider).filter(Boolean) as string[])).sort().map(name => ({ name, count: agents.value.filter(a => a.provider === name).length })));
-const filtered = computed(() => { const q = search.value.trim().toLowerCase(); return agents.value.filter(a => (provider.value === 'all' || a.provider === provider.value) && (!q || `${a.name} ${a.description} ${a.slug} ${a.provider} ${a.modelSlot}`.toLowerCase().includes(q))); });
+const providers = computed(() => {
+  const groups = new Map<string, { key: string; name: string; count: number }>();
+  for (const agent of agents.value) {
+    const selection = selectionFor(agent);
+    const group = groups.get(selection.groupKey);
+    if (group) group.count += 1;
+    else groups.set(selection.groupKey, { key: selection.groupKey, name: selection.groupLabel, count: 1 });
+  }
+  return [...groups.values()].sort((a, b) => a.name.localeCompare(b.name));
+});
+const filtered = computed(() => {
+  const q = search.value.trim().toLowerCase();
+  return agents.value.filter(agent => {
+    const selection = selectionFor(agent);
+    const matchesGroup = provider.value === 'all' || selection.groupKey === provider.value;
+    const searchable = `${ agent.name } ${ agent.description } ${ agent.slug } ${ selection.searchText } ${ selection.displayLabel } ${ agent.modelSlot ?? '' }`;
+    return matchesGroup && (!q || searchable.toLowerCase().includes(q));
+  });
+});
 const activeSkills = computed(() => form.skillRefs);
 const teamLabel = computed(() => agentEditorTeamLabel(form.canCall));
 const routingDraft = computed<AgentEditorRoutingFields>({
@@ -151,7 +170,7 @@ const tryHint = computed(() => {
 });
 function skillsFor(agent: Agent) { return manifests.value.get(agent.slug)?.spec.skills ?? []; }
 function slotLabel(tier: Agent['modelSlot']) { return tier === 'primary' ? 'Primary' : tier === 'subconscious' ? 'Subconscious' : 'Secondary'; }
-function modelLabel(agent: Agent | null) { if (agent && configuredModelLabels.value[agent.slug]) return configuredModelLabels.value[agent.slug]; if (agent?.modelChoice) return choiceLabel(agent.modelChoice, routing.value); return agent?.model ? `${agent.provider ?? 'Unknown'} / ${agent.model}` : slotLabel(agent?.modelSlot ?? null); }
+function modelLabel(agent: Agent | null) { if (agent) return selectionFor(agent).displayLabel; return slotLabel(agent?.modelSlot ?? null); }
 function sourceLabel(source: string) { return source === 'local' ? 'You' : source === 'builtin' || source === 'built-in' ? 'Built-in' : source || '—'; }
 // Every catalog read (load, save reload, periodic refresh) takes a ticket; an older read never overwrites a newer one.
 const catalogReads = new RefreshSequencer();
@@ -352,7 +371,7 @@ async function save() {
       configuration?.adopt(routing.value); modelSaved = true; markPersisted(false, true);
     }
     if (origin.id) {
-      const updated = await ipcRenderer.invoke('agent-definitions:update', origin.id, { ...profile, ...(routing.value && configuration && !configuration.usesBinding(choice, routing.value) ? { modelChoice: choice } : {}), ...(origin.updatedAt ? { expectedUpdatedAt: origin.updatedAt } : {}) });
+      const updated = await ipcRenderer.invoke('agent-definitions:update', origin.id, { ...profile, ...(routing.value && configuration ? { modelChoice: choice } : {}), ...(origin.updatedAt ? { expectedUpdatedAt: origin.updatedAt } : {}) });
       if (!updated) throw new Error('This agent changed elsewhere. Reload before saving to review the conflict.');
       // Adopt this write's timestamp so the next save's CAS compares against it, even without a fresh readback.
       if (isOriginEditor() && active.value?.id === origin.id) active.value = { ...active.value, updatedAt: updated.updated_at || active.value.updatedAt };

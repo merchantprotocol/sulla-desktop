@@ -158,7 +158,7 @@ describe('agent editor lifecycle contract', () => {
       candidates: [{ provider: 'codex', model: 'gpt-6.2-sol', effort: 'high' }] });
     const updates = f.invoke.mock.calls.filter(call => call[0] === 'agent-definitions:update');
     expect(updates.map(call => call[1])).toEqual([builder.id]);
-    expect(updates[0][2]).not.toHaveProperty('modelChoice');
+    expect(updates[0][2].modelChoice).toEqual({ mode: 'pin', provider: 'codex', model: 'gpt-6.2-sol', effort: 'high' });
     expect(updates[0][2].canCall ?? []).toEqual([]);
   });
 

@@ -59,6 +59,19 @@ describe('owner worker mapping writes', () => {
     await expect(save({ expectedRevision: first.revision, expectedToken: first.editToken })).rejects.toThrow('changed elsewhere');
     expect(settings().workerBindings.luna).toEqual(replacement);
   });
+  it('uses inheritance CAS when restoring a worker mapping and clears a shared marker for a definition pin', async() => {
+    f.store.set('modelRouting', { ...recommendedState(), workerInheritance: { luna: { agentId: 'luna-id', revision: 6, editToken: 'shared-token' } } });
+    await save({ expectedRevision: 6, expectedToken: 'shared-token' });
+    expect(settings().workerBindings.luna).toMatchObject({ agentId: 'luna-id', revision: 7, candidates });
+    expect(settings().workerInheritance?.luna).toBeUndefined();
+
+    const binding = settings().workerBindings.luna;
+    await save({ expectedRevision: binding.revision, expectedToken: binding.editToken, candidates: null });
+    const inherited = settings().workerInheritance.luna;
+    await save({ expectedRevision: inherited.revision, expectedToken: inherited.editToken, candidates: null, clearInheritance: true });
+    expect(settings().workerBindings.luna).toBeUndefined();
+    expect(settings().workerInheritance?.luna).toBeUndefined();
+  });
   it('serializes concurrent drafts and rejects unsupported effort without erasing settings', async() => {
     const results = await Promise.allSettled([save({}), save({})]);
     expect(results.map(item => item.status)).toEqual(['fulfilled', 'rejected']);

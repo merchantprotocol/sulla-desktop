@@ -62,7 +62,22 @@ it('edits effort on the existing agent page with one Save and preserves configur
   expect(wrapper.text()).toContain('Fallback models · 1'); expect(wrapper.findAll('button').filter(button => button.text() === 'Save')).toHaveLength(1);
   await wrapper.find('[aria-label="Reasoning effort"]').setValue('high'); await wrapper.findAll('button').find(button => button.text() === 'Save')!.trigger('click'); await flushPromises();
   expect(f.invoke).toHaveBeenCalledWith('model-routing:worker-set', expect.objectContaining({ expectedRevision: 4, expectedToken: 'old-token', candidates: [{ provider: 'codex', model: 'gpt-6-luna', effort: 'high' }, { provider: 'claude-code', model: 'sonnet', effort: 'high' }] }));
-  const update = f.invoke.mock.calls.find(call => call[0] === 'agent-definitions:update')!; expect(update[2].prompt).toBe('Original workflow instructions'); expect(update[2]).not.toHaveProperty('modelChoice'); expect(wrapper.text()).toContain('Saved. Model changes apply to new work');
+  const update = f.invoke.mock.calls.find(call => call[0] === 'agent-definitions:update')!; expect(update[2].prompt).toBe('Original workflow instructions'); expect(update[2].modelChoice).toEqual({ mode: 'pin', provider: 'codex', model: 'gpt-6-luna', effort: 'high' }); expect(wrapper.text()).toContain('Saved. Model changes apply to new work');
+});
+it('switches a saved subscription mapping to an API pin, saving definition choice and clearing the binding by CAS', async() => {
+  f.state.providers.push({ id: 'anthropic', name: 'Anthropic', connected: true, accessMethod: 'api-key', models: [{ id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5', efforts: [{ id: 'high' }] }] });
+  const wrapper = await open();
+  await wrapper.find('[aria-label="Pinned provider"]').setValue('anthropic');
+  await wrapper.find('[aria-label="Pinned model"]').setValue('claude-sonnet-4-5');
+  await wrapper.find('[aria-label="Reasoning effort"]').setValue('high');
+  expect(wrapper.find('.mc-fallbacks').exists()).toBe(false);
+  await wrapper.findAll('button').find(button => button.text() === 'Save')!.trigger('click'); await flushPromises();
+  expect(f.invoke).toHaveBeenCalledWith('agent-definitions:update', 'luna-id', expect.objectContaining({
+    modelChoice: { mode: 'pin', provider: 'anthropic', model: 'claude-sonnet-4-5', effort: 'high' },
+  }));
+  expect(f.invoke).toHaveBeenCalledWith('model-routing:worker-set', expect.objectContaining({
+    expectedRevision: 4, expectedToken: 'old-token', candidates: null,
+  }));
 });
 it('uses the timestamp captured at save start when the model await changes the active readback', async() => {
   const originUpdatedAt = '2026-11-18T18:00:00.123Z';
@@ -108,7 +123,36 @@ it('reports partial profile failure honestly and does not lose the successful mo
 it('reports configured model and effort in the existing Manage list', async() => {
   const wrapper = mount(StudioAgentsPage, { global: { stubs: { StudioTopbar: { template: '<div />' }, AgentDirectoryTab: { template: '<div />' } } } }); mounted.push(wrapper); await flushPromises();
   await wrapper.findAll('button').find(button => button.text() === 'Manage')!.trigger('click');
-  expect(wrapper.find('tbody').text()).toContain('gpt-6-luna · max'); expect(wrapper.find('tbody').text()).not.toContain('Class: Fast');
+  expect(wrapper.find('tbody').text()).toContain('OpenAI Codex · GPT-6-Luna · max'); expect(wrapper.find('tbody').text()).not.toContain('Class: Fast');
+});
+
+it('filters and searches Manage agents using their effective worker model, not the empty legacy provider column', async() => {
+  f.agent.provider = null; f.agent.model = null;
+  const wrapper = mount(StudioAgentsPage, { global: { stubs: {
+    StudioTopbar: { props: ['search'], emits: ['update:search'], template: '<input aria-label="Agent search" :value="search" @input="$emit(\'update:search\',$event.target.value)" />' },
+    AgentDirectoryTab: { template: '<div />' },
+  } } }); mounted.push(wrapper); await flushPromises();
+  await wrapper.findAll('button').find(button => button.text() === 'Manage')!.trigger('click');
+  const filters = wrapper.find('.filters').text();
+  expect(filters).toContain('OpenAI Codex 1'); expect(filters).not.toContain('Class: Fast');
+  await wrapper.find('[aria-label="Agent search"]').setValue('gpt-6-luna');
+  expect(wrapper.find('tbody').text()).toContain('OpenAI Codex · GPT-6-Luna · max');
+  await wrapper.find('[aria-label="Agent search"]').setValue('GPT-6-Luna');
+  expect(wrapper.find('tbody').text()).toContain('Codex LUNA Worker');
+});
+
+it('groups and searches agents that inherit a model class', async() => {
+  f.state.workerBindings = {};
+  f.agent.modelChoice = { mode: 'class', class: 'coding' };
+  f.agent.provider = null; f.agent.model = null;
+  const wrapper = mount(StudioAgentsPage, { global: { stubs: {
+    StudioTopbar: { props: ['search'], emits: ['update:search'], template: '<input aria-label="Agent search" :value="search" @input="$emit(\'update:search\',$event.target.value)" />' },
+    AgentDirectoryTab: { template: '<div />' },
+  } } }); mounted.push(wrapper); await flushPromises();
+  await wrapper.findAll('button').find(button => button.text() === 'Manage')!.trigger('click');
+  expect(wrapper.find('.filters').text()).toContain('Class: Coding 1');
+  await wrapper.find('[aria-label="Agent search"]').setValue('Class: Coding');
+  expect(wrapper.find('tbody').text()).toContain('Class: Coding');
 });
 
 it('recovers provider models on a periodic refresh when the agent catalog is unchanged', async() => {
@@ -123,7 +167,7 @@ it('recovers provider models on a periodic refresh when the agent catalog is unc
   expect(wrapper.find('[aria-label="Pinned model"]').text()).toContain('GPT-6-Luna recovered');
 });
 
-it('reflects the AI Models catalog and enables Antigravity worker pins while labeling non-subscription providers', async() => {
+it('reflects the AI Models catalog and allows verified pins while keeping fallbacks subscription-only', async() => {
   const wrapper = await open();
   const picker = () => wrapper.find('[aria-label="Pinned provider"]');
   expect(picker().findAll('option').map(option => option.text())).toEqual(['OpenAI Codex', 'Claude Code']);
@@ -137,9 +181,13 @@ it('reflects the AI Models catalog and enables Antigravity worker pins while lab
 
   expect(picker().find('option[value="antigravity"]').text()).toBe('Google Antigravity');
   expect(picker().find('option[value="antigravity"]').attributes()).not.toHaveProperty('disabled');
-  expect(picker().find('option[value="grok"]').text()).toBe('Grok · Unavailable for worker pins');
-  expect(picker().find('option[value="grok"]').attributes()).toHaveProperty('disabled');
+  expect(picker().find('option[value="grok"]').text()).toBe('Grok');
+  expect(picker().find('option[value="grok"]').attributes()).not.toHaveProperty('disabled');
   expect((picker().element as HTMLSelectElement).value).toBe('codex');
+  expect(wrapper.find('.mc-fallbacks').exists()).toBe(true);
+  await picker().setValue('grok');
+  expect(wrapper.find('.mc-fallbacks').exists()).toBe(false);
+  expect(wrapper.findAll('button').some(button => button.text() === 'Add fallback')).toBe(false);
 });
 
 it('keeps a newer provider status push when the initial routing read resolves out of order', async() => {
@@ -241,7 +289,7 @@ it('creates a new agent with an exact pinned model and effort, then reloads its 
     if (name === 'agent-definitions:create') {
       // Electron rejects a Vue Proxy before dispatching its main-process handler.
       const payload = structuredClone(args[0]);
-      created = { ...f.agent, id: 'qa-new-agent', slug: payload.slug, name: payload.name, prompt: payload.prompt, modelChoice: { mode: 'class', class: 'coding' }, sourceKind: 'local' };
+      created = { ...f.agent, id: 'qa-new-agent', slug: payload.slug, name: payload.name, prompt: payload.prompt, modelChoice: payload.modelChoice, sourceKind: 'local' };
       f.state.workers.push({ id: created.id, slug: created.slug });
       f.state.workerBindings[created.slug] = { agentId: created.id, revision: 1, editToken: 'initial', connections: { codex: 'subscription-id' }, candidates: [payload.modelChoice, ...payload.modelFallbacks] };
       return Promise.resolve(created);
@@ -275,4 +323,34 @@ it('creates a new agent with an exact pinned model and effort, then reloads its 
   expect(wrapper.text()).toContain('Saved. Model changes apply');
   expect(wrapper.text()).not.toContain('could not be cloned');
   expect(wrapper.text()).not.toContain('Save this agent first');
+});
+
+it('creates a new agent with a verified API-key pin in its definition and no worker mapping', async() => {
+  f.state.providers.push({ id: 'anthropic', name: 'Anthropic', connected: true, accessMethod: 'api-key', models: [{ id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5', efforts: [{ id: 'high' }] }] });
+  const original = f.invoke.getMockImplementation()!;
+  let created: any;
+  f.invoke.mockImplementation((name, ...args) => {
+    if (name === 'agent-definitions:create') {
+      const payload = structuredClone(args[0]);
+      created = { ...f.agent, id: 'api-agent', slug: payload.slug, name: payload.name, modelChoice: payload.modelChoice, sourceKind: 'local' };
+      return Promise.resolve(created);
+    }
+    if (name === 'agent-definitions:list' && created) return Promise.resolve([structuredClone(f.agent), created]);
+    return original(name, ...args);
+  });
+  const wrapper = mount(StudioAgentsPage, { global: { stubs: { StudioTopbar: { template: '<div><slot name="actions" /></div>' }, AgentDirectoryTab: { template: '<div />' } } } }); mounted.push(wrapper); await flushPromises();
+  await wrapper.findAll('button').find(button => button.text().includes('New agent'))!.trigger('click');
+  const fields = wrapper.findAll('.frow input');
+  await fields[0].setValue('API reviewer'); await fields[1].setValue('api-reviewer');
+  await wrapper.find('[role="switch"]').trigger('click');
+  await wrapper.find('[aria-label="Pinned provider"]').setValue('anthropic');
+  await wrapper.find('[aria-label="Pinned model"]').setValue('claude-sonnet-4-5');
+  await wrapper.find('[aria-label="Reasoning effort"]').setValue('high');
+  expect(wrapper.find('.mc-fallbacks').exists()).toBe(false);
+  await wrapper.findAll('button').find(button => button.text() === 'Save')!.trigger('click'); await flushPromises();
+  expect(f.invoke).toHaveBeenCalledWith('agent-definitions:create', expect.objectContaining({
+    slug: 'api-reviewer', modelChoice: { mode: 'pin', provider: 'anthropic', model: 'claude-sonnet-4-5', effort: 'high' },
+  }));
+  expect(f.invoke.mock.calls.some(call => call[0] === 'model-routing:worker-set')).toBe(false);
+  expect(wrapper.text()).toContain('Saved. Model changes apply');
 });

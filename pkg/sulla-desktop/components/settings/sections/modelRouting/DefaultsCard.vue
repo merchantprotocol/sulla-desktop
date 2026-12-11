@@ -18,7 +18,7 @@ import { CLASS_LABELS, defaultResolution, modelName, providerName, providerOrder
 import {
   MODEL_DEFAULTS_IPC, sameModelDefaults, type DefaultAgentOption, type ModelDefaultChoice, type ModelDefaultKey, type ModelDefaultsState,
 } from '@pkg/agent/languagemodels/modelDefaultsTypes';
-import { MODEL_CLASSES, type AgentModelChoice, type ModelClass, type ModelRoutingState } from '@pkg/agent/languagemodels/modelRoutingTypes';
+import { MODEL_CLASSES, MODEL_ROUTING_IPC, type AgentModelChoice, type ModelClass, type ModelRoutingState } from '@pkg/agent/languagemodels/modelRoutingTypes';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 const props = defineProps<{ state: ModelRoutingState; now: number }>();
@@ -48,7 +48,7 @@ const remembered = reactive<Record<ModelDefaultKey, { agentId: string; choice: A
 
 const agents = computed<DefaultAgentOption[]>(() => ds.value?.agents ?? []);
 const atDefault = computed(() => !!ds.value && sameModelDefaults(ds.value.defaults, ds.value.recommended));
-const pinProviders = computed(() => providerOrder(props.state).map(id => props.state.providers.find(p => p.id === id)!).filter(p => p?.connected && p.id !== 'antigravity'));
+const pinProviders = computed(() => providerOrder(props.state).map(id => props.state.providers.find(p => p.id === id)!).filter(p => p?.connected));
 
 function clone<T>(x: T): T { return JSON.parse(JSON.stringify(x)); }
 function initials(name: string) { return name.split(/\s+/).filter(Boolean).map(w => w[0]).join('').slice(0, 2).toUpperCase(); }
@@ -126,11 +126,17 @@ function pinModels(provider: string, selected?: string) {
   if (selected && !list.some(m => m.id === selected)) list.unshift({ id: selected, label: modelName(props.state, provider, selected) });
   return list;
 }
+function pinEfforts(provider: string, model: string) { return props.state.providers.find(p => p.id === provider)?.models.find(m => m.id === model)?.efforts ?? [] }
 function firstModel(provider: string) { return pinModels(provider)[0]?.id ?? ''; }
 function setPin(key: ModelDefaultKey, field: 'provider' | 'model', value: string) {
   const choice = choiceOf(key);
   if (choice.mode !== 'pin') return;
   void save(key, { kind: 'model', choice: field === 'provider' ? { mode: 'pin', provider: value, model: firstModel(value) } : { mode: 'pin', provider: choice.provider, model: value } });
+}
+function setPinEffort(key: ModelDefaultKey, effort: string) {
+  const choice = choiceOf(key);
+  if (choice.mode !== 'pin') return;
+  void save(key, { kind: 'model', choice: { mode: 'pin', provider: choice.provider, model: choice.model, ...(effort ? { effort } : {}) } });
 }
 
 function resolution(key: ModelDefaultKey): DefaultResolution {
@@ -204,8 +210,9 @@ function onMenuKey(e: KeyboardEvent) {
   else if (e.key === 'Tab') closeMenu();
 }
 
-onMounted(() => { void load(); });
-onBeforeUnmount(() => closeMenu());
+function onRoutingChanged() { void load(); }
+onMounted(() => { void load(); ipcRenderer.on(MODEL_ROUTING_IPC.changed, onRoutingChanged); });
+onBeforeUnmount(() => { closeMenu(); ipcRenderer.removeListener(MODEL_ROUTING_IPC.changed, onRoutingChanged); });
 </script>
 
 <template>
@@ -361,6 +368,28 @@ onBeforeUnmount(() => closeMenu());
               :value="m.id"
             >
               {{ m.label }}
+            </option>
+          </select>
+          <select
+            v-if="pinEfforts((choiceOf(row.key) as { provider: string }).provider, (choiceOf(row.key) as { model: string }).model).length || (choiceOf(row.key) as { effort?: string }).effort"
+            class="sel"
+            aria-label="Reasoning effort"
+            :value="(choiceOf(row.key) as { effort?: string }).effort ?? ''"
+            @change="setPinEffort(row.key, ($event.target as HTMLSelectElement).value)"
+          >
+            <option value="">Provider default</option>
+            <option
+              v-if="(choiceOf(row.key) as { effort?: string }).effort && !pinEfforts((choiceOf(row.key) as { provider: string }).provider, (choiceOf(row.key) as { model: string }).model).some(level => level.id === (choiceOf(row.key) as { effort?: string }).effort)"
+              :value="(choiceOf(row.key) as { effort?: string }).effort"
+            >
+              {{ (choiceOf(row.key) as { effort?: string }).effort }} · not listed
+            </option>
+            <option
+              v-for="level in pinEfforts((choiceOf(row.key) as { provider: string }).provider, (choiceOf(row.key) as { model: string }).model)"
+              :key="level.id"
+              :value="level.id"
+            >
+              {{ level.id }}
             </option>
           </select>
         </div>

@@ -9,9 +9,19 @@ import { MODEL_CLASSES, type AgentModelChoice, type ModelClass } from './modelRo
  * Exact user chat selections are handled separately by ThreadModelOverridePolicy.
  */
 export class AgentModelCategoryPolicy {
-  resolve(input: { choice?: AgentModelChoice | null; model?: unknown; slot?: unknown; slug?: string }): { mode: 'class'; class: ModelClass } {
-    if (input.choice?.mode === 'class' && MODEL_CLASSES.includes(input.choice.class)) return { mode: 'class', class: input.choice.class };
-    const legacy = String(input.choice?.mode === 'pin' ? input.choice.model : input.model ?? '').toLowerCase();
+  resolve(input: { choice?: AgentModelChoice | null; model?: unknown; slot?: unknown; slug?: string }): AgentModelChoice {
+    const choice = input.choice as AgentModelChoice | null | undefined;
+    if (choice?.mode === 'list') return { mode: 'list' };
+    if (choice?.mode === 'class' && MODEL_CLASSES.includes(choice.class)) return { mode: 'class', class: choice.class };
+    if (choice?.mode === 'pin') {
+      const provider = typeof choice.provider === 'string' ? choice.provider.trim() : '';
+      const model = typeof choice.model === 'string' ? choice.model.trim() : '';
+      if (provider && model) {
+        const effort = typeof choice.effort === 'string' ? choice.effort.trim() : '';
+        return { mode: 'pin', provider, model, ...(effort ? { effort } : {}) };
+      }
+    }
+    const legacy = String(input.model ?? '').toLowerCase();
     if (MODEL_CLASSES.includes(legacy as ModelClass)) return { mode: 'class', class: legacy as ModelClass };
     if (/(haiku|mini|flash|nano|lite|luna|fast)/.test(legacy) || input.slot === 'subconscious') return { mode: 'class', class: 'fast' };
     if (/(opus|astra|fable|powerful)/.test(legacy)) return { mode: 'class', class: 'frontier' };
@@ -21,7 +31,7 @@ export class AgentModelCategoryPolicy {
     return { mode: 'class', class: 'standard' };
   }
 
-  config(config: Record<string, unknown>, choice: { mode: 'class'; class: ModelClass }): Record<string, unknown> {
+  config(config: Record<string, unknown>, choice: AgentModelChoice): Record<string, unknown> {
     const { provider: _provider, model: _model, modelSlot: _slot, modelPriority: _priority, model_choice: _snake, ...rest } = config;
     return { ...rest, modelChoice: choice };
   }
