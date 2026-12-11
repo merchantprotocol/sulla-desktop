@@ -107,7 +107,7 @@ const SCHEMA = `
     model_priority JSONB NOT NULL DEFAULT '[]'::jsonb, version TEXT, status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','production','archive')),
     enabled BOOLEAN NOT NULL DEFAULT TRUE, config JSONB NOT NULL DEFAULT '{}'::jsonb, prompt_content TEXT NOT NULL DEFAULT '', goals_content TEXT NOT NULL DEFAULT '',
     prompt_files JSONB NOT NULL DEFAULT '{}'::jsonb, provider TEXT, model TEXT, model_slot TEXT, model_choice JSONB, agent_awareness BOOLEAN NOT NULL DEFAULT TRUE,
-    source_kind TEXT NOT NULL DEFAULT 'local' CHECK (source_kind IN ('local','filesystem-import','marketplace')),
+    source_kind TEXT NOT NULL DEFAULT 'local' CHECK (source_kind IN ('local','filesystem-import','marketplace')), user_edited BOOLEAN NOT NULL DEFAULT FALSE,
     when_to_call TEXT NOT NULL DEFAULT '', when_not_to_call TEXT NOT NULL DEFAULT '', send TEXT NOT NULL DEFAULT '', returns TEXT NOT NULL DEFAULT '',
     cost_tier TEXT CHECK (cost_tier IS NULL OR cost_tier IN ('low','medium','high')), can_call TEXT[] NOT NULL DEFAULT '{}', front_door BOOLEAN,
     use_case_file_id UUID, use_case_version_id UUID, updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -173,7 +173,7 @@ async function seedLegacyMarker(mapping = legacyMarker()) {
   return mapping;
 }
 async function insertRacer() {
-  await f.db.query(`INSERT INTO agent_definitions(id,slug,name,status,enabled,model,source_kind) VALUES ('agent-racer','${ SLUG }','Racer','production',TRUE,'grok-4.5','marketplace')`);
+  await f.db.query(`INSERT INTO agent_definitions(id,slug,name,status,enabled,model,source_kind,user_edited) VALUES ('agent-racer','${ SLUG }','Racer','production',TRUE,'grok-4.5','marketplace',TRUE)`);
 }
 async function seedLegacyMarkerWithCompetingDefinition() {
   const marker = await seedLegacyMarker();

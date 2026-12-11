@@ -11,6 +11,7 @@ type Call = { path: string; init: RequestInit; body?: Record<string, any> };
 
 const FILE_ID = '11111111-1111-4111-8111-111111111111';
 const REQUEST_ID = '22222222-2222-4222-8222-222222222222';
+const noLegacyArtifact = { read: async() => ({ exists: false, userEdited: false, contentEdited: false, sourceKind: undefined, systemOwned: false }) };
 
 class FakeFiles {
   readonly calls: Call[] = [];
@@ -63,7 +64,7 @@ describe('MarketplaceUseCaseInstallService', () => {
     ['function', 'functions', 'function.yaml'],
   ] as const)('writes and directly publishes the exact new %s version', async(kind, type, primary) => {
     const files = new FakeFiles();
-    const service = new MarketplaceUseCaseInstallService(files as any);
+    const service = new MarketplaceUseCaseInstallService(files as any, noLegacyArtifact);
 
     const result = await service.install(kind, 'example', '1.2.3', 'template-1', { [primary]: 'definition' });
 
@@ -86,7 +87,7 @@ describe('MarketplaceUseCaseInstallService', () => {
     const files = new FakeFiles([{ id: FILE_ID, path, current_version_id: 'old-version', published_version_id: 'old-version' }]);
     files.details.set('old-version', { message: 'Published by marketplace install: skill example v1.0.0 (template template-1)', created_by_id: 'sulla-marketplace-install' });
 
-    const result = await new MarketplaceUseCaseInstallService(files as any).install('skill', 'example', '2.0.0', 'template-1', { 'SKILL.md': 'new' });
+    const result = await new MarketplaceUseCaseInstallService(files as any, noLegacyArtifact).install('skill', 'example', '2.0.0', 'template-1', { 'SKILL.md': 'new' });
 
     expect(result).toMatchObject({ state: 'published', updated: true });
     expect(files.calls.find(call => call.path === '/v1/agent-files')?.body).toMatchObject({ expectedVersionId: 'old-version' });
@@ -102,7 +103,7 @@ describe('MarketplaceUseCaseInstallService', () => {
     const files = new FakeFiles([{ id: FILE_ID, path, current_version_id: 'local-draft', published_version_id: null }]);
     files.details.set('local-draft', { message: 'Edited locally', created_by_id: 'human' });
 
-    const result = await new MarketplaceUseCaseInstallService(files as any).install('skill', 'example', '2.0.0', 'template-1', { 'SKILL.md': 'marketplace' });
+    const result = await new MarketplaceUseCaseInstallService(files as any, noLegacyArtifact).install('skill', 'example', '2.0.0', 'template-1', { 'SKILL.md': 'marketplace' });
 
     expect(result).toMatchObject({ state: 'local-edit-kept', updated: false });
     expect(files.calls.some(call => call.path === '/v1/agent-files' || call.path.endsWith('/approve'))).toBe(false);
@@ -116,7 +117,7 @@ describe('MarketplaceUseCaseInstallService', () => {
     const files = new FakeFiles([{ id: FILE_ID, path, current_version_id: 'legacy-version', published_version_id: null }]);
     files.details.set('legacy-version', { message: 'Imported before marketplace attribution', created_by_id: 'human', content: '# Same\n' });
 
-    const result = await new MarketplaceUseCaseInstallService(files as any).install(
+    const result = await new MarketplaceUseCaseInstallService(files as any, noLegacyArtifact).install(
       'skill', 'example', '2.0.0', 'template-1', { 'SKILL.md': '# Same\n' },
     );
 
@@ -133,7 +134,7 @@ describe('MarketplaceUseCaseInstallService', () => {
     const files = new FakeFiles([{ id: FILE_ID, path, current_version_id: 'local-version', published_version_id: 'local-version' }]);
     files.details.set('local-version', { message: 'Edited locally', created_by_id: 'human', content: '# Keep mine\n' });
 
-    const result = await new MarketplaceUseCaseInstallService(files as any).install(
+    const result = await new MarketplaceUseCaseInstallService(files as any, noLegacyArtifact).install(
       'skill', 'example', '2.0.0', 'template-1', { 'SKILL.md': '# Marketplace\n' },
     );
 
@@ -149,7 +150,7 @@ describe('MarketplaceUseCaseInstallService', () => {
     const path = 'Use Cases/skills/example/SKILL.md';
     const files = new FakeFiles([{ id: FILE_ID, path, current_version_id: 'local-version', published_version_id: 'local-version' }]);
     files.details.set('local-version', { message: 'Edited locally', created_by_id: 'human', content: '# Keep mine\n' });
-    const service = new MarketplaceUseCaseInstallService(files as any);
+    const service = new MarketplaceUseCaseInstallService(files as any, noLegacyArtifact);
 
     const result = await service.install(
       'skill', 'example', '2.0.0', 'template-1', { 'SKILL.md': '# Marketplace\n' }, true,
@@ -168,7 +169,7 @@ describe('MarketplaceUseCaseInstallService', () => {
     const files = new FakeFiles([{ id: FILE_ID, path, current_version_id: 'published-1', published_version_id: 'published-1' }]);
     files.details.set('published-1', { message: 'Published by marketplace install: skill example v1.2.3 (template template-1)', created_at: '2026-12-10T00:00:00Z' });
 
-    const installed = await new MarketplaceUseCaseInstallService(files as any).listInstalled();
+    const installed = await new MarketplaceUseCaseInstallService(files as any, noLegacyArtifact).listInstalled();
 
     expect(installed).toEqual([{ templateId: 'template-1', kind: 'skill', slug: 'example', name: 'example', version: '1.2.3', installedAt: '2026-12-10T00:00:00Z', path: '/mnt/sulla-files/Use Cases/skills/example' }]);
   });
@@ -178,7 +179,7 @@ describe('MarketplaceUseCaseInstallService', () => {
   // Catches: the runtime observing a new primary definition before its referenced support files exist.
   it('publishes the primary definition last', async() => {
     const files = new FakeFiles();
-    await new MarketplaceUseCaseInstallService(files as any).install('skill', 'example', '1.0.0', 'template-1', {
+    await new MarketplaceUseCaseInstallService(files as any, noLegacyArtifact).install('skill', 'example', '1.0.0', 'template-1', {
       'SKILL.md': 'primary', 'references/data.md': 'support',
     });
 
