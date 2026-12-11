@@ -22,6 +22,7 @@ interface FilesRow {
 interface FileVersionDetails {
   file?: { path?: string; published_version_id?: string | null };
   version?: { message?: string; created_at?: string; created_by_id?: string };
+  content_base64?: string;
 }
 
 interface UseCaseWriteResult {
@@ -64,8 +65,8 @@ const SLUG = /^[a-z0-9][a-z0-9._-]*$/i;
 export class MarketplaceUseCaseInstallService {
   constructor(private readonly files: Pick<SullaFilesClient, 'request' | 'currentAuthorityId'> = getSullaFilesClient()) {}
 
-  /** Non-package installs always append and publish a Files version; overwrite is only meaningful for package installs. */
-  async install(kind: MarketplaceKind, slug: string, version: string, templateId: string, files: Record<string, StoredFile>): Promise<MarketplaceUseCaseInstallResult> {
+  /** Non-package installs always append and publish a Files version; overwrite only skips the local-edit guard. */
+  async install(kind: MarketplaceKind, slug: string, version: string, templateId: string, files: Record<string, StoredFile>, overwrite = false): Promise<MarketplaceUseCaseInstallResult> {
     if (!SLUG.test(slug) || slug === '.' || slug === '..') throw new Error('Marketplace item has an invalid slug.');
     if (!templateId.trim()) throw new Error('Marketplace item has no template id.');
     if (!version.trim()) throw new Error('Marketplace item has no version.');
@@ -79,7 +80,8 @@ export class MarketplaceUseCaseInstallService {
     const collectionId = await this.json<{ collectionId?: string }>('/v1/agent-files/use-case-collection', {}, this.agentAuthority());
     if (!collectionId.collectionId) throw new Error('Files did not return the Use Cases collection.');
     const existing = await this.currentFiles(collectionId.collectionId, folderPath);
-    const guard = await this.protectLocalEdits(kind, slug, existing);
+    const incoming = new Map<string, InstallFile>(items.map(file => [`${ folderPath }/${ file.name }`, file] as const));
+    const guard = overwrite ? undefined : await this.protectLocalEdits(kind, slug, existing, incoming);
     if (guard) return { state: 'local-edit-kept', updated: false, warning: guard, files: [] };
 
     const installMessage = this.installMessage(kind, slug, version, templateId);
@@ -90,7 +92,14 @@ export class MarketplaceUseCaseInstallService {
       await this.publish(write, installMessage, authorityId);
     }
 
-    return { state: 'published', updated: existing.size > 0, files: writes };
+    const retainedPaths = [...existing.values()]
+      .filter(row => row.path && !incoming.has(row.path) && row.published_version_id && row.deleted_at == null)
+      .map(row => row.path!)
+      .sort((left, right) => left.localeCompare(right));
+    const warning = retainedPaths.length
+      ? `Files no longer included in the Marketplace bundle remain published: ${ retainedPaths.join(', ') }.`
+      : undefined;
+    return { state: 'published', updated: existing.size > 0, ...(warning ? { warning } : {}), files: writes };
   }
 
   async listInstalled(): Promise<MarketplaceUseCaseInstalledFile[]> {
@@ -124,26 +133,34 @@ export class MarketplaceUseCaseInstallService {
     return [...installed.values()];
   }
 
-  private async protectLocalEdits(kind: MarketplaceKind, slug: string, existing: Map<string, FilesRow>): Promise<string | undefined> {
+  private async protectLocalEdits(
+    kind: MarketplaceKind,
+    slug: string,
+    existing: Map<string, FilesRow>,
+    incoming: Map<string, InstallFile>,
+  ): Promise<string | undefined> {
     const marker = this.installMarker(kind, slug);
     for (const row of existing.values()) {
-      if (!row.current_version_id) continue;
-      if (row.published_version_id && row.current_version_id !== row.published_version_id) {
-        const draft = await this.versionDetails(row.id, row.current_version_id);
-        if (draft.version?.created_by_id === INSTALL_AGENT && draft.version.message?.startsWith(marker)) continue;
-        return `Local edit kept for ${ this.displayKind(kind) } ${ slug }; the Marketplace version was not applied.`;
-      }
-      if (!row.published_version_id) {
-        const draft = await this.versionDetails(row.id, row.current_version_id);
-        if (draft.version?.created_by_id === INSTALL_AGENT && draft.version.message?.startsWith(marker)) continue;
-        return `Local edit kept for ${ this.displayKind(kind) } ${ slug }; the Marketplace version was not applied.`;
-      }
-      const published = await this.versionDetails(row.id, row.published_version_id);
-      if (!published.version?.message?.startsWith(marker)) {
-        return `Local edit kept for ${ this.displayKind(kind) } ${ slug }; the Marketplace version was not applied.`;
-      }
+      if (!row.path) continue;
+      const bundleFile = incoming.get(row.path);
+      if (!bundleFile) continue;
+      const currentVersionId = row.current_version_id ?? row.published_version_id;
+      if (!currentVersionId) continue;
+      const current = await this.versionDetails(row.id, currentVersionId);
+      if (current.version?.created_by_id === INSTALL_AGENT && current.version.message?.startsWith(marker)) continue;
+      if (this.matchesBundleContent(current, bundleFile)) continue;
+      return `Local edit kept for ${ this.displayKind(kind) } ${ slug }; the Marketplace version was not applied. Reinstall with overwrite to replace it; your edit stays in Files history.`;
     }
     return undefined;
+  }
+
+  private matchesBundleContent(version: FileVersionDetails, bundleFile: InstallFile): boolean {
+    if (typeof version.content_base64 !== 'string') return false;
+    const existing = Buffer.from(version.content_base64, 'base64');
+    const incoming = typeof bundleFile.content === 'string'
+      ? Buffer.from(bundleFile.content, 'utf8')
+      : Buffer.from(bundleFile.content.content, 'base64');
+    return existing.equals(incoming);
   }
 
   private async currentFiles(collectionId: string, folderPath: string): Promise<Map<string, FilesRow>> {

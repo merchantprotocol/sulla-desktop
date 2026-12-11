@@ -163,6 +163,7 @@ export async function installTemplate(templateId: string, opts: { overwrite?: bo
     const outcome = await new MarketplaceUseCaseInstallService().install(
       'agent', detail.slug, detail.version, detail.id,
       { 'agent.json': JSON.stringify(detail.manifest, null, 2) },
+      opts.overwrite === true,
     );
     return {
       kind: detail.kind,
@@ -183,7 +184,7 @@ export async function installTemplate(templateId: string, opts: { overwrite?: bo
       const files = readBundleFiles(verified.rootPath);
       bundleToArtifact(detail.kind, files, detail.slug);
       const { MarketplaceUseCaseInstallService } = await import('./MarketplaceUseCaseInstallService');
-      const outcome = await new MarketplaceUseCaseInstallService().install('agent', detail.slug, detail.version, detail.id, files);
+      const outcome = await new MarketplaceUseCaseInstallService().install('agent', detail.slug, detail.version, detail.id, files, opts.overwrite === true);
       return {
         kind: detail.kind,
         slug: detail.slug,
@@ -204,7 +205,7 @@ export async function installTemplate(templateId: string, opts: { overwrite?: bo
     const artifact = bundleToArtifact(detail.kind, files, detail.slug);
     if (detail.kind !== 'integration') {
       const { MarketplaceUseCaseInstallService } = await import('./MarketplaceUseCaseInstallService');
-      const outcome = await new MarketplaceUseCaseInstallService().install(detail.kind, detail.slug, detail.version, detail.id, files);
+      const outcome = await new MarketplaceUseCaseInstallService().install(detail.kind, detail.slug, detail.version, detail.id, files, opts.overwrite === true);
       const type = detail.kind === 'routine' ? 'workflows' : `${ detail.kind }s`;
       return {
         kind: detail.kind,
@@ -265,7 +266,10 @@ export async function installTemplateWithDependencies(templateId: string, opts: 
       try {
         const listing = await findTemplateBySlug(kind, slug);
         if (!listing) warnings.push(`${ kind } "${ slug }" is required but unavailable; skipped.`);
-        else await installTemplate(listing.id);
+        else {
+          const dependency = await installTemplate(listing.id, { overwrite: opts.overwrite === true });
+          warnings.push(...(dependency.warnings ?? []));
+        }
       } catch (error) {
         warnings.push(`${ kind } "${ slug }" could not be installed: ${ error instanceof Error ? error.message : String(error) }`);
       }

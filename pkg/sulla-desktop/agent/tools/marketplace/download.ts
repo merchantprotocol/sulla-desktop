@@ -42,7 +42,7 @@ export class MarketplaceDownloadWorker extends FilesTool {
       const { installTemplate } = await import('@pkg/main/marketplace/install');
       const installed = await installTemplate(listing.id, { overwrite });
       if (installed.localEditKept) {
-        return { successBoolean: true, responseString: installed.warnings?.[0] ?? `Local edit kept for ${ kind } ${ slug }; the Marketplace version was not applied.` };
+        return { successBoolean: true, responseString: installed.warnings?.[0] ?? `Local edit kept for ${ kind === 'routine' ? 'workflow' : kind } ${ slug }; the Marketplace version was not applied. Reinstall with overwrite to replace it; your edit stays in Files history.` };
       }
       const type = installed.kind === 'routine' ? 'workflows' : `${ installed.kind }s`;
       return {
