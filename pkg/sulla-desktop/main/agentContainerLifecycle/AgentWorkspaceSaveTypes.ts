@@ -26,7 +26,7 @@ export interface SavedWorkspaceBundle {
   relativePath: string;
   /** Credential-free origin URL; absent when the repo had no origin. */
   remoteUrl?: string;
-  /** Local branch HEAD was on when bundled (a `sulla/wip/...` branch for default-branch/detached work). */
+  /** Branch the WIP commit has inside the bundle (always `sulla/wip/<tag>-<ts>`). */
   branch: string;
   /** HEAD at bundle time (the WIP commit when one was made). */
   head: string;
@@ -72,8 +72,24 @@ export interface AgentWorkspaceSaveRepoState {
   unpushedCommits: number;
 }
 
+/** An untracked file deliberately left out of the WIP commit (secret-like or oversized). */
+export interface AgentWorkspaceExcludedFile {
+  /** Repo path relative to the workspace root. */
+  relativePath: string;
+  /** File path relative to the repo. */
+  file: string;
+  reason: string;
+}
+
 export type AgentWorkspaceSaveOutcome =
-  | { ok: true; repos: SavedWorkspaceRepo[]; states: AgentWorkspaceSaveRepoState[]; bundles?: SavedWorkspaceBundle[] }
+  | {
+    ok: true;
+    repos: SavedWorkspaceRepo[];
+    states: AgentWorkspaceSaveRepoState[];
+    bundles?: SavedWorkspaceBundle[];
+    /** Untracked files that were NOT saved; the caller lists them in the record's unsavedNotes. */
+    excluded?: AgentWorkspaceExcludedFile[];
+  }
   | { ok: false; reason: string; states: AgentWorkspaceSaveRepoState[] };
 
 /** Saves every repo in a container checkout to its own remote branch and verifies it. */
@@ -84,6 +100,12 @@ export interface AgentWorkspaceSaveOptions {
    * set for parked containers.
    */
   bundleOnPushFailure?: boolean;
+  /**
+   * Parked only: an untracked secret-like or oversized file that the WIP
+   * commit leaves out counts as unsaved work, so the save fails and the
+   * container is kept.
+   */
+  failOnExcludedFiles?: boolean;
 }
 
 /** Saves every repo in a container checkout to its own remote branch (or a bundle) and verifies it. */

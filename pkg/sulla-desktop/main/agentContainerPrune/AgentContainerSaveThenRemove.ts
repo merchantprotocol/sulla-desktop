@@ -4,6 +4,7 @@
 
 import type { AgentWorkspaceRemovalGate } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
 import type {
+  AgentWorkspaceExcludedFile,
   AgentWorkspaceSaveOutcome,
   AgentWorkspaceSaveRepoState,
   AgentWorkspaceSaverPort,
@@ -48,7 +49,9 @@ export interface AgentContainerSaveThenRemoveDependencies {
  * repo is kept as a verified git bundle next to the record; if that bundle
  * cannot be written, verified, archived or is over the cap, the container is
  * kept. Parked containers (C2) are never bundled: a failed push keeps them.
- * Every step is idempotent, so an app restart mid-removal is safe.
+ * A launch queued on the gate after the save or after the record abandons
+ * the removal (the work is already saved). Every step is idempotent, so an
+ * app restart mid-removal is safe.
  */
 export class AgentContainerSaveThenRemove {
   private readonly now: () => number;
@@ -88,7 +91,7 @@ export class AgentContainerSaveThenRemove {
     try {
       saved = await this.dependencies.saver.save(
         { containerId: current.id, containerName: name, persistenceHash: key },
-        { bundleOnPushFailure: this.bundleAllowed(request) },
+        { bundleOnPushFailure: this.bundleAllowed(request), failOnExcludedFiles: request.state === 'parked' },
       );
     } catch (error) {
       saved = { ok: false, reason: `save threw: ${ String(error) }`, states: [] };
@@ -98,10 +101,13 @@ export class AgentContainerSaveThenRemove {
       this.dependencies.logger.warn(`Kept ${ name } (${ request.reason }): its work is not safely on GitHub or in a verified bundle — ${ saved.reason }. Nothing was removed; retrying next pass.`);
       return { status: 'skipped', reason: 'save-failed' };
     }
+    if (this.launchQueued(key, name, 'after the save')) return { status: 'skipped', reason: 'launch-waiting' };
     const bundles = saved.bundles ?? [];
+    const notes = this.unsavedNotes(bundles, saved.states, saved.excluded ?? []);
     const record: SavedWorkspaceRecord = {
       ...this.record(request, current, key, saved.repos),
-      ...(bundles.length ? { bundles, unsavedNotes: this.unsavedNotes(bundles, saved.states) } : {}),
+      ...(bundles.length ? { bundles } : {}),
+      ...(notes ? { unsavedNotes: notes } : {}),
     };
 
     try {
@@ -111,6 +117,7 @@ export class AgentContainerSaveThenRemove {
       return { status: 'skipped', reason: 'record-write-failed' };
     }
 
+    if (this.launchQueued(key, name, 'after writing its record')) return { status: 'skipped', reason: 'launch-waiting' };
     const beforeRemove = await this.reinspect(current);
     if (!beforeRemove) return { status: 'skipped', reason: 'container-disappeared' };
     if (beforeRemove.running) {
@@ -128,6 +135,17 @@ export class AgentContainerSaveThenRemove {
     this.dependencies.logger.info(`Removed agent container ${ name } (${ request.reason }) after ${ pushedNote }${ bundleNote }; SizeRw=${ String(beforeRemove.sizeRwBytes ?? current.sizeRwBytes) }`);
 
     return { status: 'removed', saved: bundles.length ? 'bundled' : 'pushed', sizeRwBytes: beforeRemove.sizeRwBytes ?? current.sizeRwBytes };
+  }
+
+  /**
+   * A wake queued on the gate wins: the work is already pushed (or bundled),
+   * so keeping the container costs nothing and spares the wake a re-clone.
+   */
+  private launchQueued(key: string, name: string, when: string): boolean {
+    if (!this.dependencies.gate.hasWaiter(key)) return false;
+    this.dependencies.logger.info(`Kept ${ name }: a launch is waiting on its workspace ${ when }; abandoning this removal (its work is saved).`);
+
+    return true;
   }
 
   private async reinspect(container: AgentContainerInventoryItem): Promise<AgentContainerInventoryItem | undefined> {
@@ -167,13 +185,21 @@ export class AgentContainerSaveThenRemove {
     return request.state === 'finished' && request.reason === 'low-disk';
   }
 
-  /** Human summary only; the work itself is in the bundles. */
-  private unsavedNotes(bundles: SavedWorkspaceBundle[], states: AgentWorkspaceSaveRepoState[]): string {
-    const lines = bundles.map(bundle => {
-      const state = states.find(item => item.relativePath === bundle.relativePath);
-      const before = state ? ` dirty=${ state.dirtyFiles } unpushed=${ state.unpushedCommits }` : '';
-      return `${ bundle.relativePath } branch=${ bundle.branch } head=${ bundle.head.slice(0, 12) }${ before } (push impossible: ${ bundle.pushFailure }) -> bundle ${ bundle.path }`;
-    });
-    return `Not on GitHub; kept as verified git bundles: ${ lines.join('; ') }`.slice(0, 4_000);
+  /** Human summary only: what is in bundles rather than on GitHub, and which untracked files were left out. */
+  private unsavedNotes(bundles: SavedWorkspaceBundle[], states: AgentWorkspaceSaveRepoState[], excluded: AgentWorkspaceExcludedFile[]): string | undefined {
+    const parts: string[] = [];
+    if (bundles.length) {
+      const lines = bundles.map(bundle => {
+        const state = states.find(item => item.relativePath === bundle.relativePath);
+        const before = state ? ` dirty=${ state.dirtyFiles } unpushed=${ state.unpushedCommits }` : '';
+        return `${ bundle.relativePath } branch=${ bundle.branch } head=${ bundle.head.slice(0, 12) }${ before } (push impossible: ${ bundle.pushFailure }) -> bundle ${ bundle.path }`;
+      });
+      parts.push(`Not on GitHub; kept as verified git bundles: ${ lines.join('; ') }`);
+    }
+    if (excluded.length) {
+      parts.push(`Untracked files NOT saved (secret-like or oversized): ${ excluded.map(file => `${ file.relativePath }/${ file.file } (${ file.reason })`).join(', ') }`);
+    }
+
+    return parts.length ? parts.join('. ').slice(0, 4_000) : undefined;
   }
 }
