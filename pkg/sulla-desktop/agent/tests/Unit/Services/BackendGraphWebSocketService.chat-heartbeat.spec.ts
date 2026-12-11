@@ -363,11 +363,25 @@ describe('backend chat-heartbeat dispatch', () => {
 
   it.each(['OFF', 'revision change', 'explicit expiry'] as const)('lets the next human turn consume and acknowledge the completion after %s', async winner => {
     // risk: a deferred beat claims an unrelated child completion and its actual consumer never sees it.
+    // Yield to the real event loop while restoring this test's fake clock afterward.
+    const flushRealTimers = async(): Promise<void> => {
+      const fakeNow = Date.now();
+      vi.useRealTimers();
+      try {
+        await new Promise<void>(resolve => setTimeout(resolve, 0));
+      } finally {
+        vi.useFakeTimers();
+        vi.setSystemTime(fakeNow);
+      }
+    };
+    await flushRealTimers();
     const { enqueueAgentCompletionQuietly, takeAgentCompletions } = await import('../../../services/AgentCompletionInbox');
+    await flushRealTimers();
     const f = await fixture();
     const completion = { jobId: 'child', taskIndex: 0, results: [] };
     enqueueAgentCompletionQuietly(channel, threadId, completion);
     const authority = f.makeAuthority();
+    await flushRealTimers();
     const enabled = await authority.configure(threadId, {
       intervalMinutes: 1,
       message: 'Check progress',
@@ -379,15 +393,18 @@ describe('backend chat-heartbeat dispatch', () => {
       releaseDefinition = () => resolve(null);
     }));
     try {
+    await flushRealTimers();
       await vi.advanceTimersByTimeAsync(minute);
       expect(f.readiness).toHaveBeenCalledTimes(1);
       expect(f.wake).toHaveBeenCalledTimes(1);
       expect(releaseDefinition).toBeTypeOf('function');
       if (winner === 'OFF') {
+    await flushRealTimers();
         const off = await authority.configure(threadId, { intervalMinutes: 0 }, route);
         expect(off.enabled).toBe(false);
         expect(off.revision).toBeGreaterThan(enabled.revision ?? 0);
       } else if (winner === 'revision change') {
+    await flushRealTimers();
         const updated = await authority.configure(threadId, { intervalMinutes: 2 }, route);
         expect(updated.enabled).toBe(true);
         expect(updated.revision).toBeGreaterThan(enabled.revision ?? 0);
@@ -400,6 +417,7 @@ describe('backend chat-heartbeat dispatch', () => {
     } finally {
       releaseDefinition?.();
     }
+    await flushRealTimers();
     await expect(f.wake.mock.results[0].value).resolves.toBe(false);
     expect(f.execute).not.toHaveBeenCalled();
     expect(f.delivered).not.toHaveBeenCalled();
@@ -410,16 +428,18 @@ describe('backend chat-heartbeat dispatch', () => {
       expect(f.delivered).not.toHaveBeenCalled();
       return state;
     });
+    await flushRealTimers();
     await f.sendHuman(channel);
+    await flushRealTimers();
     await vi.advanceTimersByTimeAsync(0);
     // The websocket handler starts the real turn asynchronously; finish that dispatch before checking completion acknowledgements.
     // Switch to real timers so a hung dispatch cannot stall behind this suite's fake clock.
     const dispatchedRuns = [...((f.service as any).dispatchedRuns as Set<Promise<unknown>>)]
+    await flushRealTimers();
     const fakeNow = Date.now();
     let runWaitTimeout: ReturnType<typeof setTimeout> | undefined;
     vi.useRealTimers();
     try {
-      await new Promise<void>(resolve => setTimeout(resolve, 0));
       await Promise.race([
         Promise.allSettled(dispatchedRuns),
         new Promise<never>((_, reject) => {
