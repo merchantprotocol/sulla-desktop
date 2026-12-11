@@ -61,6 +61,8 @@ dbDescribe('Agent task wait claim leases with real Postgres', () => {
     expect(released).toMatchObject({ state: 'scheduled', wakeAt: retryAt, claimedUntil: null });
     expect(await repository.release(jobId, 0, retryAt, claim!.claimedUntil!)).toBeNull();
     expect((await repository.scheduled()).map(wait => wait.jobId)).toContain(jobId);
+    // This suite shares a database; leave no scheduled retry for the startup case.
+    expect(await repository.cancel(jobId, 0)).toBe(true);
   });
 
   it('startup wakes overdue scheduled and expired-claimed rows exactly once', async() => {
@@ -75,21 +77,17 @@ dbDescribe('Agent task wait claim leases with real Postgres', () => {
     await repository.claim(expiredJob, 0);
     await database.query(`UPDATE agent_task_waits SET claimed_until=now() - interval '1 second' WHERE job_id=$1 AND task_index=0`, [expiredJob]);
 
-    vi.useFakeTimers();
     const wake = vi.fn(async(_wait: AgentTaskWait) => true);
     const scheduler = new AgentWakeScheduler(repository, wake);
     let completedCount = 0;
-    let resolveCompleted!: () => void;
-    const completed = new Promise<void>(resolve => { resolveCompleted = resolve });
     const completeClaim = repository.completeClaim.bind(repository);
-    vi.spyOn(repository, 'completeClaim').mockImplementation(async(jobId, taskIndex, claimedUntil) => {
-      const result = await completeClaim(jobId, taskIndex, claimedUntil);
-      if (result && ++completedCount === 2) resolveCompleted();
+    const completionSpy = vi.spyOn(repository, 'completeClaim').mockImplementation(async(jobId, taskIndex, claimedUntil, waitId) => {
+      const result = await completeClaim(jobId, taskIndex, claimedUntil, waitId);
+      if (result) completedCount++;
       return result;
     });
     try {
       await scheduler.start();
-      await vi.advanceTimersByTimeAsync(0);
       await vi.waitFor(() => expect(completedCount).toBe(2), { timeout: 2_000, interval: 20 });
 
       expect(wake.mock.calls.map(([wait]) => wait.jobId).sort()).toEqual([expiredJob, scheduledJob].sort());
@@ -98,7 +96,7 @@ dbDescribe('Agent task wait claim leases with real Postgres', () => {
       expect(await repository.claim(expiredJob, 0)).toBeNull();
     } finally {
       scheduler.stop();
-      vi.useRealTimers();
+      completionSpy.mockRestore();
     }
   });
 });
