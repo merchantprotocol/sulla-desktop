@@ -111,6 +111,53 @@ describe('owner worker mapping writes', () => {
     await expect(save({ candidates: [{ provider: 'anthropic', model: 'opus' }] })).rejects.toThrow('Google Antigravity subscription');
     expect(settings().workerBindings.luna).toEqual(saved);
   });
+
+  it('allows flat candidate saves on agents with custom tier policies and preserves allowLaunchOverride and crossCompanyFallback', async() => {
+    f.store.set('modelRouting', {
+      ...recommendedState(),
+      workerBindings: {
+        luna: {
+          editToken:   'tier-token',
+          agentId:     'luna-id',
+          revision:    3,
+          connections: { codex: 'subscription-id' },
+          candidates:  [{ provider: 'codex', model: 'luna', effort: 'max' }],
+          modelTiers:  {
+            version:              1,
+            tiers:                [{ candidates: [{ provider: 'codex', model: 'luna', effort: 'max' }, { provider: 'antigravity', model: 'gemini-4-neon' }] }],
+            allowLaunchOverride:  'listed',
+            crossCompanyFallback: false,
+            preset:               'fast',
+          },
+        },
+      },
+    });
+    await expect(save({
+      expectedRevision: 3,
+      expectedToken:    'tier-token',
+      candidates:       [{ provider: 'antigravity', model: 'gemini-4-neon' }],
+    })).resolves.toBeDefined();
+    expect(settings().workerBindings.luna).toMatchObject({
+      revision:   4,
+      candidates: [{ provider: 'antigravity', model: 'gemini-4-neon' }],
+      modelTiers: {
+        version:              1,
+        tiers:                [{ candidates: [{ provider: 'antigravity', model: 'gemini-4-neon' }] }],
+        allowLaunchOverride:  'listed',
+        crossCompanyFallback: false,
+        preset:               'fast',
+      },
+    });
+  });
+
+  it('names the exact stale fallback model when a fallback is no longer in the verified live catalog', async() => {
+    await expect(save({
+      candidates: [
+        { provider: 'antigravity', model: 'gemini-4-neon' },
+        { provider: 'codex', model: 'retired-model-id' },
+      ],
+    })).rejects.toThrow('Fallback 1 (codex/retired-model-id) is not in the verified live catalog');
+  });
 });
 
 describe('owner edit interleaved with agent registration', () => {

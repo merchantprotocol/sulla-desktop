@@ -306,3 +306,24 @@ it('creates a new agent with an exact pinned model and effort, then reloads its 
   expect(wrapper.text()).not.toContain('could not be cloned');
   expect(wrapper.text()).not.toContain('Save this agent first');
 });
+
+it('auto-opens Fallback models with a warning when a saved fallback model is unlisted', async() => {
+  f.state.workerBindings['codex-luna-worker'] = {
+    agentId: 'luna-id',
+    revision: 4,
+    editToken: 'tok-stale-fb',
+    connections: { codex: 'sub-codex' },
+    candidates: [
+      { provider: 'codex', model: 'gpt-6-luna', effort: 'max' },
+      { provider: 'claude-code', model: 'retired-model-id' },
+    ],
+  };
+  const wrapper = await open();
+  const details = wrapper.find('details.mc-fallbacks');
+  expect(details.exists()).toBe(true);
+  expect(details.attributes('open')).toBeDefined();
+  expect(details.find('summary').text()).toContain('Fallback models · 1');
+  expect(details.find('summary').text()).toContain('needs update');
+  await wrapper.get('[aria-label="Fallback model 1"]').setValue('sonnet');
+  expect(details.find('summary').text()).not.toContain('needs update');
+});

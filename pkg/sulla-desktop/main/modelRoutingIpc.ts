@@ -153,19 +153,34 @@ export class ModelRoutingIpcController implements IpcController {
       let next: { editToken: string; connections: Record<string, string>; candidates: any[]; modelTiers?: AgentModelTiers } | null = null;
       if (input.modelTiers !== undefined && input.candidates !== undefined) throw new Error('Supply model tiers or a flat model list, not both.');
       if (input.candidates !== null) {
-        if (!input.modelTiers && observed?.modelTiers && ((observed.modelTiers.allowLaunchOverride ?? 'any') !== 'any' || observed.modelTiers.crossCompanyFallback === false || observed.modelTiers.tiers.some((tier: any) => tier.candidates.length > 1))) {
-          throw new Error('This agent has custom tier policies. Save its full tiers to preserve them.');
-        }
         if (!input.modelTiers && (!Array.isArray(input.candidates) || !input.candidates.length || input.candidates.length > 10)) throw new Error('Choose one to ten worker models.');
-        const modelTiers = cleanAgentModelTiers(input.modelTiers ?? tiersFromCandidates(input.candidates));
+        const baseTiers = input.modelTiers ?? (() => {
+          const rebuilt = tiersFromCandidates(input.candidates, observed?.modelTiers?.preset);
+          if (!rebuilt || !observed?.modelTiers) return rebuilt;
+          return {
+            ...rebuilt,
+            ...(observed.modelTiers.allowLaunchOverride ? { allowLaunchOverride: observed.modelTiers.allowLaunchOverride } : {}),
+            ...(observed.modelTiers.crossCompanyFallback !== undefined ? { crossCompanyFallback: observed.modelTiers.crossCompanyFallback } : {}),
+          };
+        })();
+        const modelTiers = cleanAgentModelTiers(baseTiers);
         const candidates = tierEntries(modelTiers).map(entry => entry.candidate);
         const providers = await router.providerInfo();
-        for (const candidate of candidates) {
+        for (let index = 0; index < candidates.length; index++) {
+          const candidate = candidates[index];
           const provider = providers.find((item: any) => item.id === candidate.provider);
           if (!provider?.connected || !supportsWorkerSubscription(candidate.provider)) throw new Error('Choose an existing connected Claude Code, Codex, Grok OAuth, or Google Antigravity subscription. Grok API-key billing is not supported for worker mappings.');
           const model = provider.models.find((item: any) => item.id === candidate.model);
-          if (!model || model.unverified) throw new Error('Model is not in the verified live catalog. Refresh models and choose an available version.');
-          if (candidate.effort !== undefined && !model.efforts?.some((level: any) => level.id === candidate.effort)) throw new Error('Choose an effort supported by this model.');
+          if (!model || model.unverified) {
+            throw new Error(index === 0
+              ? `${ candidate.provider }/${ candidate.model } is not in the verified live catalog. Refresh models and choose an available version.`
+              : `Fallback ${ index } (${ candidate.provider }/${ candidate.model }) is not in the verified live catalog. Remove or replace it under Fallback models and save again.`);
+          }
+          if (candidate.effort !== undefined && !model.efforts?.some((level: any) => level.id === candidate.effort)) {
+            throw new Error(index === 0
+              ? `Choose an effort supported by ${ candidate.provider }/${ candidate.model }.`
+              : `Fallback ${ index } (${ candidate.provider }/${ candidate.model }): choose an effort supported by this model.`);
+          }
         }
         const { workerModelRouting } = await import('../agent/services/WorkerModelRouting');
         const connections = await workerModelRouting.subscriptionConnections(candidates);
