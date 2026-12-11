@@ -103,7 +103,7 @@ export class ThreadAgentActivityPresenter {
     const openDecisions = decisions.filter(decision => DecisionAttention.active(decision, now) &&
       (scopedThreads.has(decision.conversationId) || (decisionIds.includes(decision.id) && ownerThreadIds.includes(decision.conversationId))));
     const openDecisionIds = openDecisions.map(decision => decision.id);
-    const humanActionableDecisions = openDecisions.filter(decision => DecisionAttention.humanActionable(decision, now));
+    const humanActionableDecisions = openDecisions.filter(decision => DecisionAttention.humanActionable(decision, now) && !DecisionAttention.heldByAgent(decision, now));
     const needsYou = ThreadAgentActivityPresenter.indexNeedsYou(humanActionableDecisions, ownerThreadIds);
     const needsYouRows = new Set(flat.filter(node => ThreadAgentActivityPresenter.rowNeedsYou(node.row, needsYou)).map(node => node.row.key));
     const agents = flat.map(node => this.present(node.row, needsYouRows.has(node.row.key)));
@@ -124,7 +124,7 @@ export class ThreadAgentActivityPresenter {
   projectAllActive(snapshot: AgentStateSnapshot, now = Date.now(), decisions: readonly DecisionRecord[] = []): AllActiveAgentActivityProjection {
     const uniqueRows = new Map<string, AgentStateRow>();
     for (const row of snapshot.rows) uniqueRows.set(row.key, row);
-    const actionable = decisions.filter(decision => DecisionAttention.active(decision, now) && DecisionAttention.humanActionable(decision, now));
+    const actionable = decisions.filter(decision => DecisionAttention.active(decision, now) && DecisionAttention.humanActionable(decision, now) && !DecisionAttention.heldByAgent(decision, now));
     const needsYou = ThreadAgentActivityPresenter.indexNeedsYou(actionable);
     const candidates = [...uniqueRows.values()].map(row => ({ row, needsYou: ThreadAgentActivityPresenter.rowNeedsYou(row, needsYou) }));
     const activeRows = candidates.filter(({ row, needsYou }) => this.isNonTerminal(row.state) || (needsYou && row.state !== 'failed'));
