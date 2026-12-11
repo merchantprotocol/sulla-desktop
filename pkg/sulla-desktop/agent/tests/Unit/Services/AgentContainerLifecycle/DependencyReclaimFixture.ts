@@ -82,10 +82,41 @@ export class DependencyReclaimWorkspaceFixture {
     visit(this.root);
   }
 
-  /** A process visible to the busy guard, exactly as /proc/<pid>/cmdline presents it (NUL separated). */
-  runningProcess(pid: number, argv: string[]): void {
-    fs.mkdirSync(path.join(this.proc, String(pid)), { recursive: true });
-    fs.writeFileSync(path.join(this.proc, String(pid), 'cmdline'), `${ argv.join('\0') }\0`);
+  /**
+   * A process visible to the busy guard, exactly as /proc/<pid>/cmdline presents it (NUL
+   * separated), with its cwd and open fds as /proc symlinks when given (absolute targets).
+   */
+  runningProcess(pid: number, argv: string[], evidence: { cwd?: string; fds?: string[] } = {}): void {
+    const dir = path.join(this.proc, String(pid));
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'cmdline'), `${ argv.join('\0') }\0`);
+    if (evidence.cwd) fs.symlinkSync(evidence.cwd, path.join(dir, 'cwd'));
+    if (evidence.fds) {
+      fs.mkdirSync(path.join(dir, 'fd'), { recursive: true });
+      evidence.fds.forEach((target, index) => fs.symlinkSync(target, path.join(dir, 'fd', String(index + 3))));
+    }
+  }
+
+  /** Lines of <proc>/self/mountinfo; `mountPoints` are written escaped, as the kernel does (\040 for a space). */
+  mounts(mountPoints: string[]): void {
+    fs.mkdirSync(path.join(this.proc, 'self'), { recursive: true });
+    const escape = (value: string) => value.replace(/\\/g, '\\134').replace(/ /g, '\\040').replace(/\t/g, '\\011');
+    const lines = mountPoints.map((point, index) => `${ 100 + index } 1 0:${ 50 + index } / ${ escape(point) } rw,relatime - tmpfs tmpfs rw`);
+    fs.writeFileSync(path.join(this.proc, 'self', 'mountinfo'), `${ lines.join('\n') }\n`);
+  }
+
+  /** Every `.sulla-reclaim-*` dir left anywhere under the workspace. */
+  reclaimLeftovers(): string[] {
+    const found: string[] = [];
+    const visit = (dir: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (!entry.isDirectory() || entry.name === '.git') continue;
+        const full = path.join(dir, entry.name);
+        if (entry.name.startsWith('.sulla-reclaim-')) found.push(full); else visit(full);
+      }
+    };
+    visit(this.root);
+    return found;
   }
 
   dispose(): void {

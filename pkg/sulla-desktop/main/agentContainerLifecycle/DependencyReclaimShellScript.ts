@@ -20,26 +20,49 @@ export interface DependencyReclaimScriptReport {
 /**
  * POSIX sh (dash/busybox/bash) script that finds and deletes git-ignored dependency and build
  * output directories under one workspace root. Safety rules, in order:
- *  1. Busy guard (`$3 = 1`, container mode; `$4` is the proc root, `/proc` in production): any npm/pnpm/yarn/bun/pip/uv/cargo/go/tsc/vitest/
- *     jest/vite/webpack/make process in the container (argv0, or the script an interpreter runs)
- *     aborts the whole run before anything is looked at.
- *  2. Only directories (never symlinks) with a heavy name, found without crossing filesystems and
+ *  1. Busy guard (`$3 = 1`, container mode; `$4` is the proc root, `/proc` in production). Any
+ *     process in the container counts as busy, and the whole run aborts before anything is
+ *     looked at, when it shows EVIDENCE of using the workspace:
+ *       - its cwd (/proc/<pid>/cwd) is the workspace root or below it (PID 1, the container's
+ *         own entry command started in the workdir, is exempt from this one signal), or
+ *       - it holds an open fd (ls -l /proc/<pid>/fd) on a path inside a heavy dir of the root, or
+ *       - by name (second signal, for processes whose /proc entries we cannot read): argv0, the
+ *         script an interpreter (node/python/bun/deno/sh) runs with flag args skipped, a
+ *         `python -m` module, `node --test`, or the npm package a node_modules script belongs to
+ *         is in BUSY_COMMANDS.
+ *     Exempt: this script's own processes (any argv equal to PROCESS_NAME; the script `cd /`s
+ *     first so the helpers it spawns sit outside the root) and the agent's own provider CLI
+ *     (PROVIDER_CLI_NAMES by argv0 or script name, or a script inside PROVIDER_CLI_PACKAGES).
+ *     The provider CLI always runs with its cwd in the workspace while the agent is idle, so
+ *     counting it would keep C1 from ever firing; the commands it spawns are judged on their own.
+ *  2. Leftover `.sulla-reclaim-*` dirs from a run that was cut off are deleted first.
+ *  3. Only directories (never symlinks) with a heavy name, found without crossing filesystems and
  *     never inside `.git`; nested heavy dirs are covered by their outer one.
- *  3. Inside a git work tree (looked up no higher than the workspace root): `git check-ignore` must
+ *  4. Inside a git work tree (looked up no higher than the workspace root): `git check-ignore` must
  *     say the dir is ignored AND `git ls-files` must list nothing tracked under it. A repo whose git
  *     fails, or a repo with no git binary, keeps the dir. Outside any repo only node_modules,
  *     .pnpm-store and a .venv/venv holding pyvenv.cfg are removed; every other name (dist, build,
  *     out, target, .next, .cache, coverage, ...) is kept because it may be work.
- *  4. A dir that holds a `.git` (a nested checkout) or a mount point is kept.
- *  5. With an idle cutoff (`$2` epoch seconds, `0` = none), the newest write across all heavy dirs
+ *  5. A dir that holds a `.git` (a nested checkout), that is a mount point, or that has a mount
+ *     below it is kept. Mount points come from field 5 of <proc>/self/mountinfo, unescaped
+ *     (\040 etc.), matched exactly or as a prefix.
+ *  6. With an idle cutoff (`$2` epoch seconds, `0` = none), the newest write across all heavy dirs
  *     (dir + first two levels, .vite/.vitest/.cache markers, sibling lockfiles) must be at or
  *     before it, or nothing is deleted. Package files keep their tarball mtimes, so only
  *     directory/marker/lockfile times are trusted as activity.
- * Output lines (tab separated): B pid cmd | U | E msg | S path reason | R newest | N newest |
- * D path kb | P path kb (partially removed).
+ *  7. Each dir is first renamed to `<parent>/.sulla-reclaim-<rand>` (atomic, the commit point),
+ *     then the renamed dir is deleted. A run killed by its time budget therefore leaves either the
+ *     whole dir (with its package-manager marker such as node_modules/.package-lock.json or
+ *     .modules.yaml) or nothing at the original path, never a half-emptied dir that a later
+ *     `npm install` would trust. A dir that cannot be renamed is kept, never emptied in place.
+ * Output lines (tab separated): B pid why | U | E msg | S path reason | R newest | N newest |
+ * D path kb | P path kb (renamed, partially deleted) | L leftover kb.
  */
 export class DependencyReclaimShellScript {
   static readonly PROCESS_NAME = 'sulla-deps-reclaim';
+
+  /** Prefix of a dir that was renamed away and is being (or failed to be) deleted. */
+  static readonly RECLAIM_PREFIX = '.sulla-reclaim-';
 
   /** Heavy directory names that may be removed when git says they are ignored. */
   static readonly HEAVY_NAMES = [
@@ -59,29 +82,48 @@ export class DependencyReclaimShellScript {
     'Cargo.lock', 'poetry.lock', 'uv.lock', 'go.sum', 'requirements.txt',
   ] as const;
 
-  /** Process names (argv0, or argv1 of node/python, or the -m module) that mean install/test/build. */
+  /** Process names (argv0, interpreter script, -m module or npm package) that mean install/test/build. */
   static readonly BUSY_COMMANDS = [
     'npm', 'npm-cli.js', 'npx', 'npx-cli.js', 'pnpm', 'pnpm.cjs', 'pnpm.js', 'pnpx', 'yarn', 'yarn.js', 'yarn.cjs',
-    'bun', 'bunx', 'pip', 'pip3', 'uv', 'uvx', 'poetry', 'cargo', 'rustc', 'go', 'tsc', 'vitest', 'vitest.mjs',
-    'jest', 'jest.js', 'vite', 'vite.js', 'webpack', 'webpack.js', 'make', 'gmake', 'gradle', 'mvn',
+    'bun', 'bunx', 'deno', 'pip', 'pip3', 'uv', 'uvx', 'poetry', 'pytest', 'py.test', 'cargo', 'rustc', 'go',
+    'tsc', 'tsx', 'ts-node', 'vitest', 'vitest.mjs', 'jest', 'jest.js', 'vite', 'vite.js', 'webpack', 'webpack.js',
+    'playwright', 'next', 'nest', 'esbuild', 'rollup', 'turbo', 'nx', 'node-test',
+    'make', 'gmake', 'gradle', 'mvn', 'java', 'dotnet', 'bundle', 'rake',
   ] as const;
+
+  /** The agent's own provider CLIs: never busy, or an idle agent would block C1 forever. */
+  static readonly PROVIDER_CLI_NAMES = ['claude', 'codex', 'codex-*', 'gemini', 'opencode', 'cursor-agent', 'antigravity'] as const;
+
+  /** npm packages that hold the provider CLIs when they run as `node <pkg>/cli.js`. */
+  static readonly PROVIDER_CLI_PACKAGES = ['@anthropic-ai/claude-code', '@openai/codex', '@google/gemini-cli'] as const;
 
   readonly script: string;
 
   constructor() {
     const names = DependencyReclaimShellScript.HEAVY_NAMES.map(name => `-name '${ name }'`).join(' -o ');
+    const heavyPaths = DependencyReclaimShellScript.HEAVY_NAMES.map(name => `*/${ name }/*`).join('|');
     const caches = DependencyReclaimShellScript.CACHE_NAMES.join('|');
     const venvs = DependencyReclaimShellScript.VENV_NAMES.join('|');
     const lockfiles = DependencyReclaimShellScript.LOCKFILES.join(' ');
     const busy = DependencyReclaimShellScript.BUSY_COMMANDS.join('|');
+    const providers = DependencyReclaimShellScript.PROVIDER_CLI_NAMES.join('|');
+    const providerPackages = DependencyReclaimShellScript.PROVIDER_CLI_PACKAGES.map(pkg => `*/node_modules/${ pkg }/*`).join('|');
+    const self = DependencyReclaimShellScript.PROCESS_NAME;
+    const prefix = DependencyReclaimShellScript.RECLAIM_PREFIX;
     this.script = [
       'set -u',
       'root=$1; cutoff=$2; busycheck=$3; procroot=${4:-/proc}',
       'export GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 LC_ALL=C',
       'nl=\'',
       '\'',
+      // Our own helpers then never have a cwd inside the root.
+      'cd / 2>/dev/null || :',
       'hasgit=0; command -v git >/dev/null 2>&1 && hasgit=1',
       'g() { git -c safe.directory="*" -c core.fsmonitor=false "$@"; }',
+      `isbusyname() { case "$1" in ${ busy }) return 0;; esac; return 1; }`,
+      `isprovider() { case "$1" in ${ providers }) return 0;; esac; return 1; }`,
+      `heavypath() { case "/$1/" in ${ heavyPaths }) return 0;; esac; return 1; }`,
+      String.raw`ismount() { [ -r "$procroot/self/mountinfo" ] || return 1; SULLA_D=$1 awk 'function un(s) { gsub(/\\040/, " ", s); gsub(/\\011/, "\t", s); gsub(/\\012/, "\n", s); gsub(/\\134/, "\\\\", s); return s } BEGIN { d = ENVIRON["SULLA_D"]; f = 1 } { m = un($5); if (m == d || index(m, d "/") == 1) f = 0 } END { exit f }' "$procroot/self/mountinfo"; }`,
       'case "$root" in /?*) ;; *) printf "E\\troot must be an absolute path below /\\n"; exit 0;; esac',
       'if [ "$busycheck" = 1 ]; then',
       '  busy=0',
@@ -89,21 +131,62 @@ export class DependencyReclaimShellScript {
       '    pid=${p##*/}',
       '    [ "$pid" = "$$" ] && continue',
       '    [ -r "$p/cmdline" ] || continue',
-      '    a0=; a1=; a2=',
-      '    { IFS= read -r a0; IFS= read -r a1; IFS= read -r a2; } <<SULLA_EOF',
-      '$(tr "\\000" "\\n" < "$p/cmdline" 2>/dev/null | head -n 3)',
+      '    args=$(tr "\\000" "\\n" < "$p/cmdline" 2>/dev/null | head -n 64)',
+      '    [ -n "$args" ] || continue',
+      `    case "\${nl}\${args}\${nl}" in *"\${nl}${ self }\${nl}"*|*"\${nl}${ self }-wrapper\${nl}"*) continue;; esac`,
+      '    oldifs=$IFS; IFS=$nl; set -f; set -- $args; set +f; IFS=$oldifs',
+      '    a0=${1:-}; b0=${a0##*/}; s=; n=',
+      '    case "$b0" in node|nodejs|python|python[0-9]*|pypy*|sh|bash|dash|ash|zsh|bun|deno)',
+      '      shift',
+      '      while [ $# -gt 0 ]; do',
+      '        case "$1" in',
+      '          --test|--test=*) n=node-test; break;;',
+      '          -m) n=${2:-}; break;;',
+      '          -c|-e|--eval|-p|--print) n="<inline>"; break;;',
+      '          -r|--require|--import|--loader|--experimental-loader|-C|--conditions|-W|-X) shift; [ $# -gt 0 ] && shift;;',
+      '          -*) shift;;',
+      '          *) s=$1; n=${1##*/}; break;;',
+      '        esac',
+      '      done;;',
+      '    esac',
+      `    case "$s" in ${ providerPackages }) continue;; esac`,
+      '    isprovider "$b0" && continue',
+      '    [ -n "$n" ] && isprovider "$n" && continue',
+      '    p1=; p2=',
+      '    case "$s" in */node_modules/*) r=${s##*node_modules/}; p1=${r%%/*}; case "$p1" in @*) r=${r#*/}; p2=${r%%/*}; p1=${p1#@};; esac;; esac',
+      '    why=',
+      '    if isbusyname "$b0" || { [ -n "$n" ] && isbusyname "$n"; } || { [ -n "$p1" ] && isbusyname "$p1"; } || { [ -n "$p2" ] && isbusyname "$p2"; }; then why=command; fi',
+      '    if [ -z "$why" ] && [ "$pid" != 1 ]; then c=$(readlink "$p/cwd" 2>/dev/null) || c=; case "$c" in "$root"|"$root"/*) why="cwd $c";; esac; fi',
+      '    if [ -z "$why" ]; then',
+      '      fds=$(ls -l "$p/fd/" 2>/dev/null | sed -n "s/.* -> //p")',
+      '      while IFS= read -r t; do',
+      '        case "$t" in "$root"/*) heavypath "${t#"$root"/}" && { why="open $t"; break; };; esac',
+      '      done <<SULLA_EOF',
+      '$fds',
       'SULLA_EOF',
-      '    n=${a0##*/}',
-      '    case "$n" in node|nodejs|python|python3|python3.[0-9]*|sh|bash|dash|ash) if [ "$a1" = -m ]; then n=${a2##*/}; else n=${a1##*/}; fi;; esac',
-      `    case "$n" in ${ busy }) busy=1; printf "B\\t%s\\t%.160s %.160s\\n" "$pid" "$a0" "$a1";; esac`,
+      '    fi',
+      '    [ -n "$why" ] || continue',
+      '    busy=1; printf "B\\t%s\\t%.200s: %.160s %.160s\\n" "$pid" "$why" "$a0" "$s"',
       '  done',
       '  [ "$busy" = 0 ] || exit 0',
       'fi',
       '[ -d "$root" ] && [ ! -L "$root" ] || { printf "U\\n"; exit 0; }',
+      // Dirs a cut-off run already renamed away: deleting them is always safe.
+      `left=$(find "$root" -xdev -name .git -prune -o -type d -name '${ prefix }*' -print -prune 2>/dev/null)`,
+      'while IFS= read -r d; do',
+      '  [ -n "$d" ] && [ -d "$d" ] && [ ! -L "$d" ] || continue',
+      '  case "$d" in "$root"/*) ;; *) continue;; esac',
+      '  kb=$(du -sk "$d" 2>/dev/null | cut -f1); kb=${kb:-0}',
+      '  rm -rf -- "$d" 2>/dev/null',
+      '  lk=0; [ -e "$d" ] && { lk=$(du -sk "$d" 2>/dev/null | cut -f1); lk=${lk:-0}; }',
+      '  printf "L\\t%s\\t%s\\n" "$d" "$((kb - lk))"',
+      'done <<SULLA_EOF',
+      '$left',
+      'SULLA_EOF',
       // Never looks above the workspace root: a repo there is not ours to judge.
       'gitancestor() { a=$1; while :; do [ -e "$a/.git" ] && return 0; [ "$a" = "$root" ] && return 1; case "$a" in "$root"/*) ;; *) return 1;; esac; a=$(dirname "$a"); done; }',
       `newestof() { { find "$1" -maxdepth 2 -exec stat -c %Y {} + 2>/dev/null; for c in .vite .vitest .cache; do [ -d "$1/$c" ] && find "$1/$c" -maxdepth 4 -exec stat -c %Y {} + 2>/dev/null; done; for l in ${ lockfiles }; do [ -f "$2/$l" ] && stat -c %Y "$2/$l" 2>/dev/null; done; } | sort -n | tail -n 1; }`,
-      `list=$(find "$root" -xdev -name .git -prune -o -type d \\( ${ names } \\) -print -prune 2>/dev/null)`,
+      `list=$(find "$root" -xdev \\( -name .git -o -name '${ prefix }*' \\) -prune -o -type d \\( ${ names } \\) -print -prune 2>/dev/null)`,
       'newest=0; elig=',
       'while IFS= read -r d; do',
       '  [ -n "$d" ] || continue',
@@ -121,18 +204,25 @@ export class DependencyReclaimShellScript {
       `    case "$base" in ${ caches }) ;; ${ venvs }) [ -f "$d/pyvenv.cfg" ] || { printf "S\\t%s\\toutside-repo\\n" "$d"; continue; };; *) printf "S\\t%s\\toutside-repo\\n" "$d"; continue;; esac`,
       '  fi',
       '  [ -z "$(find "$d" -xdev -name .git -print 2>/dev/null | head -n 1)" ] || { printf "S\\t%s\\tnested-repo\\n" "$d"; continue; }',
-      '  if [ -r /proc/self/mountinfo ] && awk \'{print $5}\' /proc/self/mountinfo | grep -qF "$d/"; then printf "S\\t%s\\tmount-point\\n" "$d"; continue; fi',
+      '  if ismount "$d"; then printf "S\\t%s\\tmount-point\\n" "$d"; continue; fi',
       '  elig="$elig$d$nl"',
       'done <<SULLA_EOF',
       '$list',
       'SULLA_EOF',
       'if [ "$cutoff" != 0 ] && [ "$newest" -gt "$cutoff" ]; then printf "R\\t%s\\n" "$newest"; exit 0; fi',
       'printf "N\\t%s\\n" "$newest"',
+      'i=0',
       'while IFS= read -r d; do',
       '  [ -n "$d" ] || continue',
+      '  i=$((i + 1))',
       '  kb=$(du -sk "$d" 2>/dev/null | cut -f1); kb=${kb:-0}',
-      '  if rm -rf -- "$d" 2>/dev/null && [ ! -e "$d" ]; then printf "D\\t%s\\t%s\\n" "$d" "$kb"',
-      '  else left=$(du -sk "$d" 2>/dev/null | cut -f1); left=${left:-0}; printf "P\\t%s\\t%s\\n" "$d" "$((kb - left))"; fi',
+      '  rnd=$(od -An -N6 -tx1 /dev/urandom 2>/dev/null | tr -d " \\n")',
+      `  tmp="$(dirname "$d")/${ prefix }$$-$i\${rnd:+-$rnd}"`,
+      // The rename is the commit point; a dir that will not rename is kept whole.
+      '  if [ -e "$tmp" ] || [ -L "$tmp" ] || ! mv -- "$d" "$tmp" 2>/dev/null; then printf "S\\t%s\\trename-failed\\n" "$d"; continue; fi',
+      '  rm -rf -- "$tmp" 2>/dev/null',
+      '  if [ ! -e "$tmp" ]; then printf "D\\t%s\\t%s\\n" "$d" "$kb"',
+      '  else lk=$(du -sk "$tmp" 2>/dev/null | cut -f1); lk=${lk:-0}; printf "P\\t%s\\t%s\\n" "$d" "$((kb - lk))"; fi',
       'done <<SULLA_EOF',
       '$elig',
       'SULLA_EOF',
@@ -162,7 +252,8 @@ export class DependencyReclaimShellScript {
       case 'N': report.newestActivitySec = this.integer(rest[0]); break;
       case 'S': if (rest.length >= 2) report.skipped.push({ path: rest.slice(0, -1).join('\t'), reason: rest[rest.length - 1] }); break;
       case 'D':
-      case 'P': if (rest.length >= 2) report.removed.push({ path: rest.slice(0, -1).join('\t'), bytes: this.integer(rest[rest.length - 1]) * 1024 }); break;
+      case 'P':
+      case 'L': if (rest.length >= 2) report.removed.push({ path: rest.slice(0, -1).join('\t'), bytes: this.integer(rest[rest.length - 1]) * 1024 }); break;
       default: break;
       }
     }

@@ -55,13 +55,14 @@ export class AgentDependencyReclaimer implements DependencyReclaimer {
       return { bytesFreed: 0, removedPaths: [], skippedReason: 'unavailable', error: refusal };
     }
     const cutoffSec = options.idleCutoffMs === undefined ? 0 : Math.max(1, Math.floor(options.idleCutoffMs / 1000));
+    const budgetMs = this.budgetOf(options);
     // `timeout` inside gets a little less than our own deadline so the script reports before we give up.
-    const argv = this.script.argv(root, cutoffSec, target.kind === 'container', Math.max(1, this.timeoutMs / 1000 - 2), this.procRoot);
+    const argv = this.script.argv(root, cutoffSec, target.kind === 'container', this.scriptSecondsFor(budgetMs), this.procRoot);
     let stdout: string;
     try {
       stdout = await this.withDeadline(target.kind === 'container'
-        ? this.containerExec.exec(target.containerName, argv, this.timeoutMs)
-        : this.guestCommand.run(argv, this.timeoutMs));
+        ? this.containerExec.exec(target.containerName, argv, budgetMs)
+        : this.guestCommand.run(argv, budgetMs), budgetMs);
     } catch (error) {
       const message = ((error as Error)?.message ?? String(error)).slice(0, 300);
       this.logger.warn(`[AgentDependencyReclaim] ${ label } failed: ${ message }`);
@@ -111,14 +112,26 @@ export class AgentDependencyReclaimer implements DependencyReclaimer {
     return undefined;
   }
 
+  /** The caller's budget when it is shorter than our own timeout. */
+  private budgetOf(options: DependencyReclaimOptions): number {
+    const requested = options.budgetMs;
+    if (requested === undefined || !Number.isFinite(requested)) return this.timeoutMs;
+    return Math.max(1_000, Math.min(this.timeoutMs, Math.floor(requested)));
+  }
+
+  /** Seconds for the script's own `timeout`: 2 s under the budget (1 s floor) so it ends first. */
+  private scriptSecondsFor(budgetMs: number): number {
+    return Math.max(1, Math.floor(budgetMs / 1000) - 2);
+  }
+
   private labelOf(target: DependencyReclaimTarget): string {
     return target.label ?? (target.kind === 'container' ? target.containerName : target.directory);
   }
 
-  private withDeadline<T>(work: Promise<T>): Promise<T> {
+  private withDeadline<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`dependency reclaim timed out after ${ this.timeoutMs } ms`)), this.timeoutMs);
+      timer = setTimeout(() => reject(new Error(`dependency reclaim timed out after ${ timeoutMs } ms`)), timeoutMs);
       (timer as { unref?: () => void }).unref?.();
     });
     work.catch(() => {});
