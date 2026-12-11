@@ -20,6 +20,7 @@ export type AgentWorkspaceGateAttempt<T> = { ran: true; value: T } | { ran: fals
 export class AgentWorkspaceRemovalGate implements AgentWorkspaceRemovalGatePort {
   private readonly tails = new Map<string, Promise<void>>();
   private readonly holders = new Map<string, AgentWorkspaceGateHolder>();
+  private readonly waiters = new Map<string, number>();
 
   isHeld(persistenceHash: string): boolean {
     return this.tails.has(persistenceHash);
@@ -29,14 +30,29 @@ export class AgentWorkspaceRemovalGate implements AgentWorkspaceRemovalGatePort 
     return this.holders.get(persistenceHash);
   }
 
+  /** True while some caller is queued behind the current holder (a wake waiting on a removal). */
+  hasWaiter(persistenceHash: string): boolean {
+    return (this.waiters.get(persistenceHash) ?? 0) > 0;
+  }
+
   /** Waits for any current holder, then runs `work` exclusively for this hash. */
   async runExclusive<T>(persistenceHash: string, work: () => Promise<T>, holder: AgentWorkspaceGateHolder = 'launch'): Promise<T> {
     const previous = this.tails.get(persistenceHash) ?? Promise.resolve();
     let release!: () => void;
     const mine = new Promise<void>(resolve => { release = resolve });
     const tail = previous.then(() => mine);
+    const queued = this.tails.has(persistenceHash);
     this.tails.set(persistenceHash, tail);
-    await previous;
+    if (queued) this.waiters.set(persistenceHash, (this.waiters.get(persistenceHash) ?? 0) + 1);
+    try {
+      await previous;
+    } finally {
+      if (queued) {
+        const left = (this.waiters.get(persistenceHash) ?? 1) - 1;
+        if (left > 0) this.waiters.set(persistenceHash, left);
+        else this.waiters.delete(persistenceHash);
+      }
+    }
     this.holders.set(persistenceHash, holder);
     try {
       return await work();
