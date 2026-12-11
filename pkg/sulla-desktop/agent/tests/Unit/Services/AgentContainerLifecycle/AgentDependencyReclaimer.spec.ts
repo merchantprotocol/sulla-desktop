@@ -117,6 +117,26 @@ describe('C1 running agent: deps reclaimed after 15 min idle', () => {
     [['node', '/workspace/app/node_modules/vitest/vitest.mjs', 'run']],
     [['/usr/bin/make', 'all']],
     [['cargo', 'build']],
+    // Flag args before the script no longer hide it.
+    [['node', '--max-old-space-size=4096', '/workspace/app/node_modules/.bin/vitest', 'run']],
+    [['node', '-r', 'ts-node/register', '/workspace/app/node_modules/jest/bin/jest.js']],
+    [['python3', '-u', '-m', 'pytest', '-x']],
+    [['/usr/bin/python3', '/usr/local/bin/pytest']],
+    [['node', '/workspace/app/node_modules/@playwright/test/cli.js', 'test']],
+    [['node', '--test', 'test/']],
+    [['node', '/workspace/app/node_modules/.bin/tsx', 'watch', 'src/index.ts']],
+    [['ts-node', 'script.ts']],
+    [['node', '/workspace/app/node_modules/next/dist/bin/next', 'build']],
+    [['nest', 'start']],
+    [['esbuild', 'src/index.ts', '--bundle']],
+    [['rollup', '-c']],
+    [['turbo', 'run', 'build']],
+    [['nx', 'test']],
+    [['deno', 'test']],
+    [['java', '-jar', 'app.jar']],
+    [['dotnet', 'build']],
+    [['bundle', 'exec', 'rspec']],
+    [['rake', 'test']],
   ])('treats %j as a running install/test/build', async(argv) => {
     // risk: missing a build tool means deleting its output while it writes
     const h = setup();
@@ -192,5 +212,199 @@ describe('C1 running agent: deps reclaimed after 15 min idle', () => {
     expect(result.skippedReason).toBeUndefined();
     expect(h.workspace.exists('app/node_modules')).toBe(false);
     expect(h.workspace.read('app/NOTES.md')).toBe('untracked notes\n');
+  });
+});
+
+describe('busy guard by evidence (a live process using the workspace keeps everything)', () => {
+  const ageAndTarget = (h: Harness) => {
+    h.workspace.ageEverything(Date.now() - 60 * MINUTE);
+    return h.containerTarget();
+  };
+
+  it('treats any process whose cwd is inside the workspace as busy, whatever its name', async() => {
+    // risk: data loss mid-run — a 20-minute `./run-e2e.sh` (unknown name) loses node_modules under it
+    const h = setup();
+    const target = ageAndTarget(h);
+    h.workspace.runningProcess(321, ['/bin/sh', './run-e2e.sh'], { cwd: `${ h.workspace.root }/app` });
+
+    const result = await h.reclaimer.reclaim(target, { idleCutoffMs: Date.now() - IDLE_MS });
+
+    expect(result.skippedReason).toBe('busy');
+    expect(result.busyProcesses?.[0]).toContain('321');
+    expect(result.busyProcesses?.[0]).toContain(`cwd ${ h.workspace.root }/app`);
+    expect(h.workspace.exists('app/node_modules/left-pad/index.js')).toBe(true);
+  });
+
+  it('treats a process holding a file open inside a heavy dir as busy even when its cwd is elsewhere', async() => {
+    // risk: a server started from / that loaded modules from the workspace crashes when they vanish
+    const h = setup();
+    const target = ageAndTarget(h);
+    h.workspace.runningProcess(322, ['/usr/bin/sleepy-server'], { cwd: '/', fds: ['/dev/null', `${ h.workspace.root }/app/node_modules/left-pad/index.js`] });
+
+    const result = await h.reclaimer.reclaim(target, { idleCutoffMs: Date.now() - IDLE_MS });
+
+    expect(result.skippedReason).toBe('busy');
+    expect(result.busyProcesses?.[0]).toContain('open ');
+    expect(h.workspace.exists('app/node_modules/left-pad/index.js')).toBe(true);
+  });
+
+  it('ignores processes with no evidence: cwd and open files outside the workspace, unknown name', async() => {
+    // risk: an unrelated process (a shell parked in /) would otherwise block reclaim forever
+    const h = setup();
+    const target = ageAndTarget(h);
+    h.workspace.runningProcess(323, ['/bin/bash'], { cwd: '/home/sulla', fds: ['/dev/pts/0', '/home/sulla/.bash_history'] });
+    h.workspace.runningProcess(324, ['node', '/opt/tool/server.js'], { cwd: '/opt/tool', fds: [`${ h.workspace.root }/app/src/index.js`] });
+
+    const result = await h.reclaimer.reclaim(target, { idleCutoffMs: Date.now() - IDLE_MS });
+
+    expect(result.skippedReason).toBeUndefined();
+    expect(h.workspace.exists('app/node_modules')).toBe(false);
+  });
+
+  it.each([
+    ['claude binary', ['/usr/local/bin/claude', '--print']],
+    ['claude via node with flags', ['node', '--no-warnings', '/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js', '--resume']],
+    ['codex native binary', ['/usr/local/bin/codex-x86_64-unknown-linux-musl', 'exec']],
+    ['codex via node', ['node', '/usr/lib/node_modules/@openai/codex/bin/codex.js', 'exec']],
+    ['gemini cli', ['node', '/usr/lib/node_modules/@google/gemini-cli/dist/index.js']],
+  ])('never counts the agent\'s own provider CLI (%s) sitting in the workspace as busy', async(_label, argv) => {
+    // risk: C1 never fires because the idle agent CLI always has its cwd in the workspace
+    const h = setup();
+    const target = ageAndTarget(h);
+    h.workspace.runningProcess(400, argv, { cwd: h.workspace.root, fds: [`${ h.workspace.root }/app/node_modules/left-pad/index.js`] });
+
+    const result = await h.reclaimer.reclaim(target, { idleCutoffMs: Date.now() - IDLE_MS });
+
+    expect(result.skippedReason).toBeUndefined();
+    expect(h.workspace.exists('app/node_modules')).toBe(false);
+  });
+
+  it('still counts a test run the provider CLI spawned in the workspace', async() => {
+    // risk: exempting the CLI must not exempt the `npm test` it launched
+    const h = setup();
+    const target = ageAndTarget(h);
+    h.workspace.runningProcess(400, ['/usr/local/bin/claude'], { cwd: h.workspace.root });
+    h.workspace.runningProcess(401, ['/bin/bash', '-c', 'cd app && ./scripts/e2e'], { cwd: `${ h.workspace.root }/app` });
+
+    const result = await h.reclaimer.reclaim(target, { idleCutoffMs: Date.now() - IDLE_MS });
+
+    expect(result.skippedReason).toBe('busy');
+    expect(result.busyProcesses?.[0]).toContain('401');
+  });
+
+  it('does not count its own processes or the container entry command (PID 1) started in the workdir', async() => {
+    // risk: the reclaim's own `timeout`/sh (exec'd with --workdir) or PID 1 would make every run busy
+    const h = setup();
+    const target = ageAndTarget(h);
+    h.workspace.runningProcess(1, ['node', '/opt/sulla/transport.js'], { cwd: h.workspace.root });
+    h.workspace.runningProcess(500, ['timeout', '118', 'sh', '-c', '<script>', 'sulla-deps-reclaim', h.workspace.root, '0', '1', '/proc'], { cwd: h.workspace.root });
+    h.workspace.runningProcess(501, ['sh', '-c', '<script>', 'sulla-deps-reclaim', h.workspace.root, '0', '1', '/proc'], { cwd: h.workspace.root });
+
+    const result = await h.reclaimer.reclaim(target, { idleCutoffMs: Date.now() - IDLE_MS });
+
+    expect(result.skippedReason).toBeUndefined();
+    expect(h.workspace.exists('app/node_modules')).toBe(false);
+  });
+});
+
+describe('atomic delete: rename is the commit point', () => {
+  it('leaves no half-deleted dir and no .sulla-reclaim leftovers after a normal run', async() => {
+    // risk: a half-emptied node_modules with .package-lock.json makes `npm install` report up to date
+    const h = setup();
+
+    const result = await h.reclaimer.reclaim(h.containerTarget());
+
+    expect(result.removedPaths).toContain(`${ h.workspace.root }/app/node_modules`);
+    expect(h.workspace.exists('app/node_modules')).toBe(false);
+    expect(h.workspace.reclaimLeftovers()).toEqual([]);
+    expect(h.workspace.read('app/package-lock.json')).toBe('{}\n');
+  });
+
+  it('sweeps a .sulla-reclaim dir a cut-off run left behind, without touching anything else', async() => {
+    // risk: a timed-out run's renamed copy would otherwise hold its gigabytes forever
+    const h = setup();
+    h.workspace.write('app/.sulla-reclaim-123-1-abcdef/left-pad/index.js', 'q'.repeat(24 * 1024));
+    h.workspace.write('app/.sulla-reclaim-123-1-abcdef/.package-lock.json', '{}\n');
+    h.workspace.ageEverything(Date.now() - 1 * MINUTE);
+
+    const result = await h.reclaimer.reclaim(h.containerTarget(), { idleCutoffMs: Date.now() - IDLE_MS });
+
+    // The fresh deps are kept (recent activity) but the orphaned copy is always safe to delete.
+    expect(result.skippedReason).toBe('recent-activity');
+    expect(h.workspace.reclaimLeftovers()).toEqual([]);
+    expect(h.workspace.exists('app/node_modules/left-pad/index.js')).toBe(true);
+    expect(h.workspace.read('app/NOTES.md')).toBe('untracked notes\n');
+  });
+
+  it.skipIf(process.getuid?.() === 0)('keeps a dir it cannot rename whole (marker included) instead of emptying it in place', async() => {
+    // risk: rm -rf in place leaves node_modules/.package-lock.json over missing packages
+    const h = setup();
+    h.workspace.write('app/packages/web/node_modules/.package-lock.json', '{}\n');
+    const { chmodSync } = await import('node:fs');
+    const parent = `${ h.workspace.root }/app/packages/web`;
+    chmodSync(parent, 0o555);
+    try {
+      const result = await h.reclaimer.reclaim(h.containerTarget());
+
+      expect(result.skippedPaths).toEqual(expect.arrayContaining([{ path: `${ parent }/node_modules`, reason: 'rename-failed' }]));
+      expect(result.removedPaths).not.toContain(`${ parent }/node_modules`);
+    } finally {
+      chmodSync(parent, 0o755);
+    }
+    expect(h.workspace.read('app/packages/web/node_modules/react/index.js')).toHaveLength(16 * 1024);
+    expect(h.workspace.read('app/packages/web/node_modules/.package-lock.json')).toBe('{}\n');
+  });
+
+  it('bounds the in-container script by the caller budget, not only its own timeout', async() => {
+    // risk: the before-stop hook gives up at its budget while the script keeps deleting
+    const h = setup();
+
+    await h.reclaimer.reclaim(h.containerTarget(), { budgetMs: 10_000 });
+    await h.reclaimer.reclaim(h.containerTarget(), { budgetMs: 10 * 60_000 });
+
+    // argv: sh -c wrapper name <timeout seconds> script root cutoff busy proc
+    expect(h.runner.execs[0].args[4]).toBe('8');
+    expect(h.runner.execs[1].args[4]).toBe('28'); // capped by the reclaimer's own 30 s timeout
+  });
+});
+
+describe('mount check: exact or prefix match on unescaped mountinfo', () => {
+  it('keeps a dir that is itself a mount point, so a bind-mounted shared store is never wiped', async() => {
+    // risk: rm -rf empties a shared pnpm store bind-mounted at <ws>/app/node_modules for every container
+    const h = setup();
+    h.workspace.mounts(['/', `${ h.workspace.root }/app/node_modules`]);
+
+    const result = await h.reclaimer.reclaim(h.containerTarget());
+
+    expect(result.skippedPaths).toEqual(expect.arrayContaining([{ path: `${ h.workspace.root }/app/node_modules`, reason: 'mount-point' }]));
+    expect(h.workspace.exists('app/node_modules/left-pad/index.js')).toBe(true);
+    // Unrelated dirs are still reclaimed.
+    expect(h.workspace.exists('app/dist')).toBe(false);
+  });
+
+  it('matches a mount below the dir and unescapes \\040 in paths with spaces', async() => {
+    // risk: a mount under a path with a space was never recognised and got emptied
+    const h = setup();
+    h.workspace.write('my cache/node_modules/tool/index.js', 'm'.repeat(4096));
+    h.workspace.mounts([`${ h.workspace.root }/my cache/node_modules`, `${ h.workspace.root }/scratch/node_modules/tool`]);
+
+    const result = await h.reclaimer.reclaim(h.containerTarget());
+
+    expect(result.skippedPaths).toEqual(expect.arrayContaining([
+      { path: `${ h.workspace.root }/my cache/node_modules`, reason: 'mount-point' },
+      { path: `${ h.workspace.root }/scratch/node_modules`, reason: 'mount-point' },
+    ]));
+    expect(h.workspace.exists('my cache/node_modules/tool/index.js')).toBe(true);
+    expect(h.workspace.exists('scratch/node_modules/tool/index.js')).toBe(true);
+  });
+
+  it('does not treat a sibling with the same prefix as a mount of the dir', async() => {
+    // risk: over-matching keeps deps forever; `node_modules2` is not inside `node_modules`
+    const h = setup();
+    h.workspace.mounts([`${ h.workspace.root }/app/node_modules2`]);
+
+    const result = await h.reclaimer.reclaim(h.containerTarget());
+
+    expect(result.removedPaths).toContain(`${ h.workspace.root }/app/node_modules`);
   });
 });

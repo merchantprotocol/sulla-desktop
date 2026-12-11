@@ -39,8 +39,8 @@ class HookHarness {
 
   constructor(readonly containers = new FixtureContainers('')) {}
 
-  hook(reclaimer: DependencyReclaimer = this.reclaimer, budgetMs?: number): DependencyReclaimBeforeStopHook {
-    return new DependencyReclaimBeforeStopHook(reclaimer, this.containers, { read: async() => this.settings }, this.log, budgetMs);
+  hook(reclaimer: DependencyReclaimer = this.reclaimer, budgetMs?: number, clock?: { now(): number }): DependencyReclaimBeforeStopHook {
+    return new DependencyReclaimBeforeStopHook(reclaimer, this.containers, { read: async() => this.settings }, this.log, budgetMs, clock);
   }
 }
 
@@ -91,6 +91,32 @@ describe('C2 parked: deps deleted at once', () => {
     expect(Date.now() - startedAt).toBeLessThan(2_000);
     expect(h.logs.some(line => line.includes('docker exec exploded'))).toBe(true);
     expect(h.logs.some(line => line.includes('stopping anyway'))).toBe(true);
+  });
+
+  it('hands the reclaim only what is left of its budget, so the script stops before close moves on', async() => {
+    // risk: the hook gives up at 45 s, the container stops, and a still-running delete leaves half a node_modules
+    const h = setup();
+    let now = 1_000_000;
+    const clock = { now: () => now };
+    const budgets: Array<number | undefined> = [];
+    const recording: DependencyReclaimer = { reclaim: vi.fn(async(_target, options) => { budgets.push(options?.budgetMs); return { bytesFreed: 0, removedPaths: [] } }) };
+    const slowSettings = { read: async() => { now += 5_000; return h.settings } };
+    const hook = new DependencyReclaimBeforeStopHook(recording, h.containers, slowSettings, h.log, 45_000, clock);
+
+    await hook.beforeStop({ containerName: 'c', persistenceHash: HASH, reason: 'park' });
+
+    // 45 s budget - 5 s already spent - 1 s margin.
+    expect(budgets).toEqual([39_000]);
+  });
+
+  it('passes that budget down to the in-container timeout', async() => {
+    // risk: the script running past the hook budget is exactly the half-delete window
+    const h = setup();
+
+    await h.hook(h.reclaimer, 12_000).beforeStop({ containerName: 'c', persistenceHash: HASH, reason: 'park' });
+
+    // argv: sh -c wrapper name <timeout seconds> ...; 12 s budget - 1 s margin -> 11 s -> script gets 9 s.
+    expect(Number(h.runner.execs[0].args[4])).toBeLessThanOrEqual(9);
   });
 
   it('does nothing when the agent lifecycle setting is off or the container already stopped', async() => {

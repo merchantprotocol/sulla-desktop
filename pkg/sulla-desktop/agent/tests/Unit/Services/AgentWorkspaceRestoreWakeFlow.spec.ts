@@ -117,10 +117,42 @@ describe('C3 container before-stop hook (Story A cleanup runs before the contain
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('before-stop hook failed (park): docker exec failed'));
   });
 
-  it('classifies the launcher close reasons', () => {
-    const policy = new ContainerStopReasonPolicy();
-    expect(policy.classify('conversation-idle-timeout')).toBe('idle');
-    expect(policy.classify('service-dispose')).toBe('stop');
-    expect(policy.classify('lifecycle-close')).toBe('close');
+  it.each([
+    ['delegated-task-parked', 'park'],
+    ['delegated-job-completed', 'close'],
+    ['delegated-job-finished', 'close'],
+    ['new-conversation', 'close'],
+    ['conversation-idle-timeout', 'idle'],
+    ['container-disappeared', 'stop'],
+    ['service-dispose', 'dispose'],
+    ['lifecycle-abort', 'abort'],
+    // The launcher's default reason: only its abort listener and the aborted-before-start path use it.
+    ['lifecycle-close', 'abort'],
+    ['app-shutdown', 'shutdown'],
+    ['before-quit', 'shutdown'],
+  ])('classifies the launcher close reason %s as %s', (reason, kind) => {
+    expect(new ContainerStopReasonPolicy().classify(reason)).toBe(kind);
   });
+
+  it.each(['delegated-task-parked', 'delegated-job-completed', 'delegated-job-finished', 'new-conversation'])(
+    'runs the before-stop hook for a park or normal finished close (%s)', async(raw) => {
+      // risk: a parked/finished task keeps gigabytes of deps (C2/C4)
+      const flow = new AgentWorkspaceRestoreWakeFlow(new InProcessWorkspaceRemovalGate(), { warn: vi.fn() }, async() => undefined);
+      const hook = { beforeStop: vi.fn().mockResolvedValue(undefined) };
+
+      await flow.beforeStop(hook, { containerName: 'c1', persistenceHash: HASH, reason: new ContainerStopReasonPolicy().classify(raw) });
+
+      expect(hook.beforeStop).toHaveBeenCalledTimes(1);
+    });
+
+  it.each(['lifecycle-close', 'lifecycle-abort', 'service-dispose', 'app-shutdown', 'container-disappeared', 'conversation-idle-timeout'])(
+    'skips the before-stop hook on abort, dispose, shutdown, quit and other non-finish closes (%s)', async(raw) => {
+      // risk: a user stop or app quit waits up to 45 s per container for a reclaim nobody asked for
+      const flow = new AgentWorkspaceRestoreWakeFlow(new InProcessWorkspaceRemovalGate(), { warn: vi.fn() }, async() => undefined);
+      const hook = { beforeStop: vi.fn(() => new Promise<void>(() => {})) };
+
+      await expect(flow.beforeStop(hook, { containerName: 'c1', persistenceHash: HASH, reason: new ContainerStopReasonPolicy().classify(raw) })).resolves.toBeUndefined();
+
+      expect(hook.beforeStop).not.toHaveBeenCalled();
+    });
 });

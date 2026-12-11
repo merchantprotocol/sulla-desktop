@@ -90,8 +90,9 @@ export class DependencyReclaimBeforeStopHook implements ContainerBeforeStopHook 
       this.logger.info(`[AgentDependencyReclaim] ${ ctx.containerName } ${ ctx.reason }: no workspace root to reclaim`);
       return;
     }
-    const budgetMs = deadline - this.clock.now() - DependencyReclaimBeforeStopHook.MARGIN_MS;
-    if (budgetMs < DependencyReclaimBeforeStopHook.MARGIN_MS) {
+    const left = deadline - this.clock.now();
+    const budgetMs = Math.max(1, left - DependencyReclaimBeforeStopHook.MARGIN_MS);
+    if (left <= 0) {
       this.logger.info(`[AgentDependencyReclaim] ${ ctx.containerName } ${ ctx.reason }: no time left in the before-stop budget`);
       return;
     }
