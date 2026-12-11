@@ -105,7 +105,7 @@ function restoringTab(id: string, deadlineMs = 60_000) {
   };
   const holder = new RestoringThreadPersister(store as unknown as ConstructorParameters<typeof RestoringThreadPersister>[0]);
   const chat = new ChatController({ threadId: asThreadId(id), persister: holder });
-  const restore = new ThreadDbRestore({ id: asThreadId(id), chat, holder, store, adopt: state => chat.adoptRestoredState(state), linkTab: () => undefined, deadlineMs });
+  const restore = new ThreadDbRestore({ id: asThreadId(id), chat, holder, store: store as unknown as ConstructorParameters<typeof ThreadDbRestore>[0]['store'], adopt: state => chat.adoptRestoredState(state), linkTab: () => undefined, deadlineMs });
   // What the page does on its own during the read: a live reply arrives, the selector normalises the model.
   chat.appendMessage({ id: asMessageId('live'), kind: 'sulla', createdAt: 3, text: 'live' } as any);
   chat.switchModel({ id: '', name: 'Default', tier: 'hosted', ctx: '' });
