@@ -1096,7 +1096,10 @@ export class RecipeExtensionImpl implements Extension {
         };
       };
 
-      for (const service of Object.values(document.services ?? {})) {
+      const services = (document.services ?? {}) as Record<string, Record<string, unknown> | null | undefined>;
+      const volumes = (document.volumes ?? {}) as Record<string, Record<string, unknown> | null | undefined>;
+
+      for (const service of Object.values(services)) {
         if (!service || typeof service !== 'object') {
           continue;
         }
@@ -1104,15 +1107,16 @@ export class RecipeExtensionImpl implements Extension {
         changed = true;
       }
 
-      for (const [name, volume] of Object.entries(document.volumes ?? {})) {
+      for (const [name, volume] of Object.entries(volumes)) {
         if (volume && typeof volume === 'object' && volume.external) {
           // External volumes are owned outside this recipe and must remain untouched.
           continue;
         }
-        const volumeConfig = volume && typeof volume === 'object' ? volume : {};
+        const volumeConfig: Record<string, unknown> = volume && typeof volume === 'object' ? volume : {};
 
         volumeConfig.labels = addLabel(volumeConfig.labels);
-        document.volumes[name] = volumeConfig;
+        volumes[name] = volumeConfig;
+        document.volumes = volumes;
         changed = true;
       }
 
