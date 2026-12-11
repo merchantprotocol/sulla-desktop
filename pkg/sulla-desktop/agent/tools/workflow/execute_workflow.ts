@@ -461,8 +461,8 @@ export class ExecuteWorkflowWorker extends BaseTool {
       const { getWorkflowManagerClient } = await import('../../services/WorkflowManagerClient');
       const manager = getWorkflowManagerClient();
       if (await manager.isHealthy(true)) {
-        const launched: Record<string, unknown> & { queued?: boolean } = input.resumeExecutionId
-          ? await manager.request<Record<string, unknown>>('POST', `/v1/runs/${ encodeURIComponent(input.resumeExecutionId) }/resume`, {})
+        const launched: { queued?: boolean } = input.resumeExecutionId
+          ? await manager.request<{ queued?: boolean }>('POST', `/v1/runs/${ encodeURIComponent(input.resumeExecutionId) }/resume`, {})
           : await manager.startRun({ workflowId: input.workflowId, message: input.message ?? '' });
         return {
           successBoolean: true,
