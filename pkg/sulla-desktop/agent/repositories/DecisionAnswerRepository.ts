@@ -43,7 +43,7 @@ export class DecisionAnswerRepository {
         CASE WHEN record ? 'route' THEN jsonb_build_object('route', CASE WHEN status='answered' THEN record->'route' ELSE
           COALESCE(record->'route','{}'::jsonb) || jsonb_build_object('history', COALESCE(record#>'{route,history}','[]'::jsonb) || $12::jsonb) END) ELSE '{}'::jsonb END, updated_at=NOW()
       WHERE id=$1 AND record->>'kind'='question' AND record->>'conversationId'=$2
-        AND (status='expired' OR status IN ('pending','deferred')
+        AND ((status='expired' AND COALESCE(record->>'expiredReason','') <> 'asker_ended') OR status IN ('pending','deferred')
           OR (status='answered' AND record->>'answerDelivery' IS NULL AND record->'answeredBy'=$8::jsonb AND record->'answers'=$3::jsonb)
           -- One human retry of an answered row whose delivery was recovered as interrupted; this update moves
           -- attention to answered and delivery to queued, so a concurrent second retry no longer matches.
@@ -125,7 +125,7 @@ export class DecisionAnswerRepository {
         CASE WHEN record ? 'route' AND status <> 'answered' THEN jsonb_build_object('route',
           COALESCE(record->'route','{}'::jsonb) || jsonb_build_object('history', COALESCE(record#>'{route,history}','[]'::jsonb) || $6::jsonb)) ELSE '{}'::jsonb END,updated_at=NOW()
       WHERE id=$1 AND record->>'kind'='question' AND record->>'conversationId'=$4
-        AND (status='expired' OR status IN ('pending','deferred')
+        AND ((status='expired' AND COALESCE(record->>'expiredReason','') <> 'asker_ended') OR status IN ('pending','deferred')
           OR (status='answered' AND record->>'answerDelivery' IS NULL AND record->'answeredBy'=$3::jsonb AND record->'answers'=$2::jsonb))
         AND (status='answered' OR COALESCE(record->>'attention','') NOT IN ('answered','dismissed'))
         AND ($3::jsonb->>'kind'='human' OR ($5::text<>$4 AND EXISTS (

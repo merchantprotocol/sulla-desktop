@@ -34,5 +34,5 @@ export function assertWorkerSubscription(
     }
     return;
   }
-  if (!['codex', 'claude-code'].includes(provider) || integration !== provider || route.connections?.[provider] !== account || (provider === 'claude-code' && authMode !== 'oauth')) throw new InfrastructureFailure('The worker subscription connection changed or is unavailable. Update its mapping in AI Models.');
+  if (!['codex', 'claude-code', 'antigravity'].includes(provider) || integration !== provider || route.connections?.[provider] !== account || ((provider === 'claude-code' || provider === 'antigravity') && authMode !== 'oauth')) throw new InfrastructureFailure('The worker subscription connection changed or is unavailable. Update its mapping in AI Models.');
 }

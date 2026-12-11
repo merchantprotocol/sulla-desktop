@@ -11,7 +11,7 @@ scope: [sulla-agents]
 
 **Do:**
 1. State one outcome and why it matters. Describe what changes for the human when the task succeeds.
-2. Give the complete starting state: repository and base branch, exact worktree or workspace rule, owned files, project task entry, identifiers, URLs, relevant source locations, constraints, and what has already been tried.
+2. Give the complete starting state: repository and base branch, the workspace rule (clone into the worker's own container working directory and install dependencies there; never a checkout, worktree, `_deps` or `_repos` in the Sulla VM), owned files, project task entry, identifiers, URLs, relevant source locations, constraints, and what has already been tried.
 3. State what is out of bounds. Name files, systems, branches, data, actions, and adjacent problems the worker must not touch.
 4. Define exact completion evidence. Name the checks, expected behavior, required commit and PR state, cleanup, and any checks deliberately forbidden.
 5. Define the return contract. Ask for concrete artifacts such as a PR URL, head SHA, changed files, verification performed, cleanup receipt, and remaining risks. Use a JSON Schema contract for machine-checkable output.
@@ -24,7 +24,7 @@ Goal and why
 - Why: <value or risk addressed>
 
 Starting state
-- Repo/workspace: <exact location and base>
+- Repo/workspace: <repo URL and base branch; clone into your own container working directory>
 - Task/project: <exact id or file entry>
 - Inputs: <paths, ids, links, examples>
 - Prior work: <what was tried and what happened>

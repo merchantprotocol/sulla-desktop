@@ -49,6 +49,7 @@ export class PendingDecisionRepository {
         AND record->>'conversationId'=$1 AND record->>'channel'=$2 AND record->>'title'=$3 AND record->'questions'=$4::jsonb
         AND COALESCE(record->>'attention','') <> 'dismissed'
         AND (COALESCE(record->>'attention','active')='active' OR record->>'answerDelivery' IN ('queued','processing'))
+        AND COALESCE(record->>'expiredReason','') <> 'asker_ended'
       ORDER BY (record->>'createdAt')::bigint DESC,id DESC LIMIT 1`, [input.conversationId, input.channel, input.title, JSON.stringify(input.questions)]);
     return rows[0]?.record;
   }

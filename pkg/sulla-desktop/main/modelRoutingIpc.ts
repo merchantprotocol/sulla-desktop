@@ -11,6 +11,8 @@ import { withConfirmedCliUpdate } from '../shared/providerCliUpdateAuthority';
 import { MODEL_CLASSES, MODEL_ROUTING_IPC, type ModelClass, type ModelRoutingState } from '../agent/languagemodels/modelRoutingTypes';
 
 import { agentWindowFromSender } from '../window/agentWindowTrust';
+import { supportsWorkerSubscription } from '@pkg/shared/providerAccess';
+
 import type { ChatModelPickerSelection, WorkflowSaveInput } from '../shared/productOwnerWorkflow';
 
 import type { IpcController, IpcMainRegistrar } from './ipc/IpcController';
@@ -160,7 +162,7 @@ export class ModelRoutingIpcController implements IpcController {
         const providers = await router.providerInfo();
         for (const candidate of candidates) {
           const provider = providers.find((item: any) => item.id === candidate.provider);
-          if (!provider?.connected || !['codex', 'claude-code', 'grok'].includes(candidate.provider)) throw new Error('Choose an existing connected Claude Code, Codex, or Grok OAuth subscription. Grok API-key billing is not supported for worker mappings.');
+          if (!provider?.connected || !supportsWorkerSubscription(candidate.provider)) throw new Error('Choose an existing connected Claude Code, Codex, or Grok OAuth subscription. Grok API-key billing is not supported for worker mappings.');
           const model = provider.models.find((item: any) => item.id === candidate.model);
           if (!model || model.unverified) throw new Error('Model is not in the verified live catalog. Refresh models and choose an available version.');
           if (candidate.effort !== undefined && !model.efforts?.some((level: any) => level.id === candidate.effort)) throw new Error('Choose an effort supported by this model.');

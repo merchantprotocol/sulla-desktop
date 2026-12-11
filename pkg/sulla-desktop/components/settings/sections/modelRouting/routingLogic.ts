@@ -39,6 +39,7 @@ const PROVIDER_META: Record<string, ProviderMeta> = {
   anthropic:          { name: 'Anthropic', letter: 'A' },
   openai:             { name: 'OpenAI', letter: 'O' },
   google:             { name: 'Google Gemini', letter: 'G' },
+  antigravity:        { name: 'Google Antigravity', letter: 'G' },
   grok:               { name: 'Grok', letter: 'K' },
   deepseek:           { name: 'DeepSeek', letter: 'D' },
   kimi:               { name: 'Kimi', letter: 'K' },
@@ -82,6 +83,7 @@ export function providerLetter(state: Pick<ModelRoutingState, 'providers'>, id: 
 
 export function providerKind(state: Pick<ModelRoutingState, 'providers'>, id: string): string {
   const info = findProvider(state, id);
+  if (id === 'antigravity') return 'CLI account · Desktop chat';
   if (info?.accessLabel) return info.accessLabel;
   if (info?.accessMethod) return providerAccessLabel(info.accessMethod);
   if (info?.local) return 'On this Mac';

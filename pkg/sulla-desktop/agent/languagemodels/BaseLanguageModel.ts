@@ -76,6 +76,8 @@ export interface ChatMessage {
 export interface StreamCallbacks {
   /** Called for each text token/delta as it arrives from the LLM. */
   onToken:      (token: string) => void;
+  /** Called when a provider explicitly abandons its current partial assistant response. */
+  onStreamReset?: () => void;
   /** Called at each visible outbound provider-request boundary. */
   onModelRequestStart?: () => void;
   /**
@@ -615,7 +617,7 @@ export abstract class BaseLanguageModel {
     // subscription CLIs are not BYO-key calls, and Cloud-billed calls never
     // enter this path, so excluding them prevents duplicate Cloud billing.
     const provider = this.providerId?.trim().toLowerCase();
-    if (provider && !['ollama', 'claude-code', 'codex', 'cursor', 'opencode'].includes(provider)) {
+    if (provider && !['ollama', 'claude-code', 'codex', 'cursor', 'opencode', 'antigravity'].includes(provider)) {
       const source: ByoUsageSource = executionContext?.workflow_execution_id ? 'routine' : executionContext?.job_id ? 'agent' : 'chat';
       const agent = executionContext?.agent_id || nodeName;
       await ByoUsageSync.enqueue({

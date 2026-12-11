@@ -89,6 +89,7 @@
 
 <script setup lang="ts">
 import { computed, inject, ref } from 'vue';
+import { DecisionActionability } from '@pkg/shared/DecisionActionability';
 import { DecisionAttention } from '@pkg/shared/decisionAttention';
 import { PublishApprovalViewBuilder } from '@pkg/shared/publishApproval';
 import DecisionReference from './DecisionReference.vue';
@@ -155,6 +156,7 @@ const answerable = computed(() => {
 const decisionLabel = computed(() => {
   const record = inlineRecord.value;
   if (!record) return undefined;
+  if (DecisionActionability.isAskerEndedExpiry(record)) return 'Expired';
   if (record.kind === 'approval' && (record.status === 'expired' || record.expiresAt <= decisions.now.value)) return 'Expired';
   // Keep the original Done/Replied or Answered state for a finished answer.
   if (record.status === 'answered' || record.answerDelivery === 'delivered') return undefined;
@@ -181,7 +183,9 @@ function approvalMessage(message: ToolApprovalMessage): ToolApprovalMessage {
 function questionMessage(message: ToolQuestionMessage): ToolQuestionMessage {
   const record = inlineRecord.value;
   if (!record) return message;
-  const status = answerable.value ? 'pending' : (record.status === 'answered' || record.attention === 'answered' || record.answers?.length) ? 'answered' : 'timed_out';
+  const askerEndedExpiry = DecisionActionability.isAskerEndedExpiry(record);
+  const answered = record.status === 'answered' || record.attention === 'answered' || record.answers?.length;
+  const status = askerEndedExpiry ? 'timed_out' : answerable.value ? 'pending' : answered ? 'answered' : 'timed_out';
   return {
     ...message,
     status,

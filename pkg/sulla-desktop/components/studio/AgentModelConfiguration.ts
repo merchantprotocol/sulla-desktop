@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+import { supportsWorkerSubscription } from '@pkg/shared/providerAccess';
+
 import type { ModelCandidate } from '@pkg/agent/languagemodels/modelRouter';
 import type { AgentModelChoice, ModelRoutingState } from '@pkg/agent/languagemodels/modelRoutingTypes';
 import type { WorkerModelBinding } from '@pkg/agent/languagemodels/workerModelBindings';
@@ -26,7 +28,7 @@ export class AgentModelConfiguration {
     const binding = state?.workerBindings?.[this.slug];
     const sameDefinitionBinding = binding?.agentId === this.id;
     const unboundWorkerDefinition = !binding && (this.disabledDefinition || state?.workers?.some(worker => worker.id === this.id && worker.slug === this.slug));
-    return !!(sameDefinitionBinding || unboundWorkerDefinition) && choice.mode === 'pin' && ['codex', 'claude-code', 'grok'].includes(choice.provider);
+    return !!(sameDefinitionBinding || unboundWorkerDefinition) && choice.mode === 'pin' && supportsWorkerSubscription(choice.provider);
   }
 
   private validateCandidates(choice: AgentModelChoice, fallbacks: readonly ModelCandidate[]): void {

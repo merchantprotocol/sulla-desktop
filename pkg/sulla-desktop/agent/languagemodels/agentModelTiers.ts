@@ -68,8 +68,9 @@ export function tierEntries(config: AgentModelTiers): TierCandidate[] {
 }
 
 export function staysWithPrimaryCompany(config: AgentModelTiers, candidate: ModelCandidate): boolean {
-  const primary = workflowCompany(config.tiers[0].candidates[0].provider);
-  return config.crossCompanyFallback !== false || (!!primary && primary === workflowCompany(candidate.provider));
+  const first = config.tiers[0].candidates[0];
+  const primary = workflowCompany(first.provider, first.model);
+  return config.crossCompanyFallback !== false || (!!primary && primary === workflowCompany(candidate.provider, candidate.model));
 }
 
 export function orderTierEntries(config: AgentModelTiers, backedOff: ReadonlySet<string>): TierCandidate[] {

@@ -82,4 +82,10 @@ export interface Extractor {
 
   /** Reset internal state between LLM calls (buffers, flags). */
   reset(): void;
+
+  /** Save transient parser state before a provider request so an abandoned stream can be undone. */
+  checkpointStream?(): unknown;
+
+  /** Restore transient parser state after the provider explicitly abandons a response. */
+  restoreStream?(checkpoint: unknown): void;
 }

@@ -29,7 +29,7 @@ import { resolveProviderAccess, type ProviderAccessMethod } from '@pkg/shared/pr
 
 // IDs curated in Sulla Cloud's public shared catalog. Unknown/custom/local
 // providers must never trigger a catalog download simply to list their models.
-const PRIVATE_CATALOG_PROVIDER_IDS = new Set(['custom', 'ollama']);
+const PRIVATE_CATALOG_PROVIDER_IDS = new Set(['custom', 'ollama', 'antigravity']);
 
 // ── Public types ─────────────────────────────────────────────────
 
@@ -263,7 +263,8 @@ class ModelProviderService {
     const candidates = allIntegrations.filter(i => i.category === 'AI Infrastructure' && !EXCLUDED_PROVIDER_IDS.includes(i.id));
     // Vault-metadata lookups run in parallel so opening the window is fast.
     const results = await Promise.allSettled(candidates.map(async(integration) => {
-      const selected = await this.selectedAccount(integration.id);
+      const antigravity = integration.id === 'antigravity';
+      const selected = antigravity ? { account: undefined, unknown: false } : await this.selectedAccount(integration.id);
       // Custom discovery has no provider-owned default endpoint. A saved key
       // without a base URL cannot be called, so do not advertise it as connected.
       if (integration.id === 'custom' && selected.account?.connected) {
@@ -280,9 +281,10 @@ class ModelProviderService {
       let cliInstalled = false;
       // OpenCode and Cursor own credentials in their CLIs. A runnable CLI is
       // enough to show the provider; spawn-time errors give the exact login step.
-      if (!selected.unknown && !selected.account && (integration.id === 'opencode' || integration.id === 'cursor')) {
+      if (!selected.unknown && !selected.account && (integration.id === 'opencode' || integration.id === 'cursor' || antigravity)) {
         try {
-          cliInstalled = (await getCliStatus(integration.id)).installed;
+          const status = await getCliStatus(integration.id);
+          cliInstalled = antigravity ? status.authenticated === true : status.installed;
         } catch (err) {
           console.warn(`[ModelProviderService] CLI status check failed for ${ integration.id }: ${ err instanceof Error ? err.message : String(err) }`);
         }
@@ -397,6 +399,16 @@ class ModelProviderService {
 
   private async getCliProviderModels(_providerId: string, _options: { forceRefresh?: boolean } = {}): Promise<ProviderModelInfo[]> {
     // Uncatalogued private providers require an explicit endpoint implementation.
+    if (_providerId === 'antigravity') {
+      const [{ antigravityModelCatalog }, { ANTIGRAVITY_MODEL }] = await Promise.all([
+        import('../languagemodels/AntigravityModelCatalog'),
+        import('../languagemodels/antigravityCliConfig'),
+      ]);
+      const discovered = await antigravityModelCatalog.list({ forceRefresh: _options.forceRefresh });
+      const models = discovered.map(model => this.modelInfo(_providerId, model));
+      return [...models, this.modelInfo(_providerId, ANTIGRAVITY_MODEL)];
+    }
+
     return [];
   }
 
@@ -541,6 +553,10 @@ class ModelProviderService {
     return () => {
       this.changeListeners = this.changeListeners.filter(l => l !== listener);
     };
+  }
+
+  async notifyProviderConnectionChanged(): Promise<void> {
+    await this.broadcastChange();
   }
 
   // ── Internal ───────────────────────────────────────────────────

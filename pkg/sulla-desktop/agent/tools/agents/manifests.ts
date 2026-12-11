@@ -18,10 +18,10 @@ export const agentToolManifests: ToolManifest[] = [
           type:       'object',
           properties: {
             agentId:   { type: 'string', description: 'Database-backed agent slug (e.g. "codex-test"). Omit to use the default agent. Must match an enabled agent definition.', optional: true },
-            runLocation: { type: 'enum', enum: ['vm', 'container'], optional: true, description: 'Per-run execution location override. Never changes the agent definition. Containers support claude-code and codex; other providers fail explicitly.' },
+            runLocation: { type: 'enum', enum: ['vm', 'container'], optional: true, description: 'Per-run execution location override. Never changes the agent definition. Containers support claude-code, codex, and antigravity; other providers fail explicitly.' },
             model: { type: 'string', optional: true, description: 'Per-run model override. Without agentId, uses the default Sulla prompt and tools.' },
             provider: { type: 'string', optional: true, description: 'Provider for this run; defaults to the selected agent or primary provider.' },
-            effort:        { type: 'string', optional: true, description: 'Per-job Codex reasoning effort, e.g. "max". Requires an explicit Codex model such as "gpt-6-luna"; provider may be omitted. Must be supported by that model in the live catalog. Omit to preserve current defaults. Does not change saved settings.' },
+            effort:        { type: 'string', optional: true, description: 'Per-job reasoning effort for claude-code, codex, or antigravity, e.g. "high" or "xhigh". Requires an explicit model; provider may be omitted when unambiguous. Must be supported by that model in the live catalog. Omit to preserve current defaults. Does not change saved settings.' },
             agentName: { type: 'string', description: 'Alias for agentId. Same resolution rules.', optional: true },
             prompt:    { type: 'string', description: 'The task/instruction to give the sub-agent.' },
             projectTaskId: { type: 'string', optional: true, description: 'Optional legacy task correlation id; project work is tracked in Files.' },

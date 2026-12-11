@@ -20,7 +20,7 @@ Sulla launches bounded agent jobs with `meta/spawn_agent`. The live directory de
 - `agents/send_job_message` targets a running job and optional zero-based task index. Delivery is live when possible or queued for the next model-call boundary.
 - `agents/stop_agent_job` stops cooperatively. An in-flight model or tool call can finish before the task unwinds.
 - A delegated child records milestones with `agents/report_progress` and finishes with `agents/return_result`; a contract mismatch is refused.
-- Delegate: launch a bounded job with the goal, repository, worktree path, constraints, acceptance checks, return contract, and cleanup duties; run independent tasks in parallel within machine limits.
+- Delegate: launch a bounded job with the goal, repository and base branch (the worker clones it into its own container), constraints, acceptance checks, return contract, and cleanup duties; run independent tasks in parallel within machine limits.
 - Monitor: use delivered progress check-ins and completion wake-ups rather than busy-polling; report meaningful progress to the human, and recover or finish work yourself if a job dies or stops early.
 - Review: inspect the worker's diff and evidence yourself, then run the required tests and build at the integration stage; the parent remains accountable for what ships.
 - Clean up: after confirming the pushed remote head equals the local head, remove the worktree, prune it, delete the local branch, and remove scratch, briefs, logs, and build artifacts; recreate from the remote branch if later changes are needed.
@@ -33,7 +33,7 @@ Sulla launches bounded agent jobs with `meta/spawn_agent`. The live directory de
 - DO: Pick the cheapest directory agent likely to get the work right; use the strongest suitable agent for critical or previously failed work. Why: quality and cost both matter.
 - DO: Put the full context, boundaries, definition of done, and return shape in the first prompt. Why: missing context causes questions, rework, and interrupted runs.
 - DO: Run independent work in parallel waves within machine limits, with one writer per file set. Why: safe parallelism saves time without creating conflicts.
-- DO: Give each coding worker its own worktree and branch and require frequent pushes. Why: restarts can destroy unpushed work.
+- DO: Give each coding worker its own branch, cloned into its own container working directory with dependencies installed there, and require frequent pushes. Why: restarts can destroy unpushed work, and VM checkouts or shared `_deps`/`_repos` installs fill the shared VM disk.
 - DO: Treat about 15 minutes without a useful check-in, or an ended task without a result, as a recovery signal. Why: dead work should not strand the goal.
 - DO: Resume from the pushed branch or retained workspace and re-brief the exact gap. Why: recovery should preserve completed work.
 - DO: Review the diff and acceptance evidence before integrating. Why: a worker's summary and a valid contract are not proof.

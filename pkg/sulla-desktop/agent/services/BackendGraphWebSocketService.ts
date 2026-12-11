@@ -84,6 +84,7 @@ import type { MessageEnvelope } from '@sulla/domain';
 import { OrgContactRequestDecisionPrompter } from './OrgContactRequestDecisionPrompter';
 import { PostgresOrgMessagingStateRepository } from '../app/Repositories/PostgresOrgMessagingStateRepository';
 import { AgentReadinessStatus } from '@pkg/shared/agentReadinessStatus';
+import { isDesktopAntigravityThread } from '../languagemodels/antigravityCliConfig';
 import { HumanSendWaitRecorder, type HumanSendDispatch, type HumanSendPath, type HumanSendRoute } from '@pkg/shared/HumanSend';
 import Logging from '@pkg/utils/logging';
 import { SystemTurnTimingClock, TurnTiming, TurnTimingDispatchContext, TurnTimingDispatchLifecycle } from './TurnTiming';
@@ -725,7 +726,8 @@ export class BackendGraphWebSocketService {
     const inherited = !(state.metadata as any).workerModelChatOverride && state.metadata.inheritedResumeModel;
     const choice = workerRoute ? undefined : effectiveModelChoice({ provider: state.metadata.agent?.provider, model: state.metadata.agent?.model, effort: state.metadata.agent?.effort, metadata: state.metadata, agentChoice: definition?.model_choice });
     const { resolveModelSlot } = await import('../languagemodels/modelSlotRouting');
-    const target = resolveModelSlot(state.metadata as any) === 'subconscious' ? 'subconscious' : 'agents';
+    const target = resolveModelSlot(state.metadata as any) === 'subconscious' ? 'subconscious'
+      : isDesktopAntigravityThread(state.metadata) ? 'desktop' : 'agents';
     let candidates: ModelCandidate[];
     if (workerRoute) candidates = await workerModelRouting.resolveRoute(workerRoute, signal);
     else if (inherited) {

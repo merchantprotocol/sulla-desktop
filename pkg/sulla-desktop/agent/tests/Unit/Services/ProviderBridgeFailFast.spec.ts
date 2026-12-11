@@ -9,7 +9,8 @@ import { ModelRecoveryPolicy } from '../../../languagemodels/ModelRecoveryPolicy
 import { CliFaultError, runWithCliFaultRecovery } from '../../../languagemodels/cliFaultRecovery';
 import { AuthExpired, AuthRevoked, legacyProviderFailure } from '../../../languagemodels/failures';
 import { ProviderBridgeDeniedFailure, classifyLLMFailure } from '../../../languagemodels/providerRecovery';
-import { ProviderBridgeRevokedError, ProviderCliBridgeService } from '../../../../vault-broker/providerCliBridge';
+import { ProviderBridgeRevokedError, ProviderCliBridgeFailurePolicy, ProviderCliBridgeService } from '../../../../vault-broker/providerCliBridge';
+import { VaultHealthMonitor } from '../../../../vault-broker/vaultHealth';
 
 const policy = new ModelRecoveryPolicy();
 const denied = 'Claude Code: Failed to authenticate. API Error: 403 Provider bridge request denied (provider_bridge_revoked: authorize_refused)';
@@ -53,6 +54,23 @@ describe('provider bridge denial fails fast', () => {
       expect(failure).not.toBeInstanceOf(AuthRevoked);
     }
     expect(legacyProviderFailure('claude-code', 'Failed to authenticate. API Error: 401 invalid api key')).toBeInstanceOf(AuthExpired);
+  });
+});
+
+describe('provider bridge failure classification', () => {
+  it('does not treat a mid-stream provider socket break as an unreachable vault', () => {
+    const stream = ProviderCliBridgeFailurePolicy.classifyProviderBridgeFailure({ code: 'UND_ERR_SOCKET' }, 'upstream_stream');
+    const headers = ProviderCliBridgeFailurePolicy.classifyProviderBridgeFailure({ code: 'UND_ERR_SOCKET' }, 'upstream_headers');
+
+    expect(VaultHealthMonitor.failureKind(undefined, stream.reason)).toBeUndefined();
+    expect(VaultHealthMonitor.failureKind(undefined, headers.reason)).toBe('unreachable');
+  });
+
+  it('still recognizes explicit vault-unavailable broker failures', () => {
+    // A bare 503 (e.g. VAULT_BUSY capacity) is not evidence of an outage; only structured vault codes are.
+    expect(VaultHealthMonitor.failureKind(503, undefined)).toBeUndefined();
+    expect(VaultHealthMonitor.failureKind(502, 'vault_starting')).toBe('unreachable');
+    expect(VaultHealthMonitor.failureKind(502, 'vault_unavailable')).toBe('unreachable');
   });
 });
 

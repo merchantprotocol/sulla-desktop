@@ -40,8 +40,8 @@ export const marketplaceToolManifests: ToolManifest[] = [
     schemaDef:   {
       kind:      { type: 'string', description: KINDS_DESC },
       slug:      { type: 'string', description: 'Artifact slug.' },
-      overwrite: { type: 'boolean', optional: true, description: 'Replace an existing local copy. Default false.' },
-      expected_versions: { type: 'object', optional: true, description: 'Relative filename to version ID read before editing. Required for each existing file; use files/history to identify its version.' },
+      overwrite: { type: 'boolean', optional: true, description: 'Package installs only: replace an existing local copy when true (default false). Non-package installs always write a new Files draft version on top of any existing file (history is kept); publishing still goes through Decide.' },
+      expected_versions: { type: 'object', optional: true, description: 'Optional relative filename to version ID map. Marketplace installs read existing Files versions automatically and retry once if a version changes.' },
     },
     operationTypes: ['create'],
     loader:         () => import('./download'),

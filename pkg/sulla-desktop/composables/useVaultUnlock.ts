@@ -17,8 +17,8 @@ export interface VaultUnlockIpc {
 }
 
 /** Locked or unconfigured vaults always take precedence over the normal app UI. */
-export function shouldShowVaultUnlockOverlay(state: { statusResolved: boolean; loggedIn: boolean; waitingOnUnlock: boolean }): boolean {
-  return state.waitingOnUnlock || (state.statusResolved && !state.loggedIn);
+export function shouldShowVaultUnlockOverlay(state: { statusResolved: boolean; loggedIn: boolean; waitingOnUnlock: boolean; shuttingDown?: boolean }): boolean {
+  return !state.shuttingDown && (state.waitingOnUnlock || (state.statusResolved && !state.loggedIn));
 }
 
 /**
