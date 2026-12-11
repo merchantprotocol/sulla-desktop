@@ -24,6 +24,11 @@ import { resolveModelSlot } from './modelSlotRouting';
  */
 export const BASE_DISALLOWED_TOOLS = 'AskUserQuestion TaskCreate TaskUpdate TaskList TaskGet TodoWrite TodoRead Task Agent';
 
+/** True for a tool Claude Code is told to deny on every spawn: such a call never runs. */
+export function isClaudeToolDeniedOnEverySpawn(toolName: string): boolean {
+  return BASE_DISALLOWED_TOOLS.split(/\s+/).includes(toolName);
+}
+
 /** Native agent-management controls are unavailable to every acting Claude spawn. */
 export const ACTING_NATIVE_TOOL_DENYLIST = 'SendMessage TaskStop Workflow CronCreate CronDelete CronList RemoteTrigger';
 

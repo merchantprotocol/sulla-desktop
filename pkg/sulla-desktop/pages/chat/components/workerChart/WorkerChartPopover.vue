@@ -88,7 +88,7 @@
         type="button"
         @click.stop="openWorkerBrowser"
       >Browser</button>
-      <button class="worker-chart__open" type="button" @click.stop="$emit('open', agent.id)">
+      <button v-if="agent.canOpen !== false" class="worker-chart__open" type="button" @click.stop="$emit('open', agent.id)">
         {{ openLabel }}
       </button>
     </template>

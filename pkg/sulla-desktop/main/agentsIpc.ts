@@ -20,6 +20,7 @@ import { agentJobProvider } from '@pkg/agent/app/Providers/AgentJobServiceProvid
 import { AgentTraceHistory } from '@pkg/agent/app/Services/AgentTraceHistory';
 import { AgentRuntimeLiveness } from '@pkg/agent/app/Services/AgentRuntimeLiveness';
 import { AgentStateProjector } from '@pkg/agent/app/Services/AgentStateProjector';
+import { NativeSubagentActivity } from '@pkg/agent/app/Services/NativeSubagentActivityRegistry';
 import { AgentLaunchCapabilityLookup } from '@pkg/agent/services/AgentLaunchCapabilityLookup';
 import { agentDefinitionService } from '@pkg/agent/services/AgentDefinitionService';
 import { ParentStallNoticeService } from '@pkg/agent/app/Services/ParentStallNoticeService';
@@ -244,7 +245,7 @@ const agentStateProjector = new AgentStateProjector(agentJobProvider.states, {
     return Object.fromEntries(Object.entries(telemetry).map(([jobId, tasks]) =>
       [jobId, Object.fromEntries(Object.entries(tasks).map(([index, item]) => [index, item.lastMessageDeliveredAt ?? null]))]));
   },
-}, Date.now, {}, agentJobProvider.activity, agentRuntimeLiveness, Date.now(), agentLaunchCapabilities);
+}, Date.now, {}, agentJobProvider.activity, agentRuntimeLiveness, Date.now(), agentLaunchCapabilities, NativeSubagentActivity.shared);
 const stallDecisions = new PendingDecisionRepository(postgresClient);
 const parentStallNotices = new ParentStallNoticeService({
   jobs: () => agentJobProvider.jobs.liveJobs(),

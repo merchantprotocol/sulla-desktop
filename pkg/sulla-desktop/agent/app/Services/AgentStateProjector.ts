@@ -9,8 +9,9 @@ import { AgentModelStatusRegistry } from '../../services/AgentModelStatusRegistr
 import { describeHungTool } from '../../services/RunLivenessClock';
 
 import type { AgentRuntimeLiveness } from './AgentRuntimeLiveness';
+import type { NativeSubagentEntry } from './NativeSubagentActivityRegistry';
 import type { AgentStateService } from './AgentStateService';
-import type { AgentStateRow, AgentStateSnapshot, AgentRowState } from '../../../shared/agentState/AgentStateSnapshot';
+import { NATIVE_SUBAGENT_ROW_PREFIX, type AgentStateRow, type AgentStateSnapshot, type AgentRowState } from '../../../shared/agentState/AgentStateSnapshot';
 import type { AgentJob, AgentJobTask } from '../../tools/agents/jobRegistry';
 
 /** Derived presentation state. Durable task status remains the lifecycle contract. */
@@ -40,7 +41,9 @@ export class AgentStateProjector {
     private readonly runtime?: Pick<AgentRuntimeLiveness, 'alive'>,
     /** When this process started watching: activity before it (a restart) is unknown, not silence. */
     private readonly observedSince: number = clock(),
-    private readonly launchCapabilities?: AgentLaunchCapabilityReader) { this.config = { ...DEFAULT_CONFIG, ...config }; }
+    private readonly launchCapabilities?: AgentLaunchCapabilityReader,
+    /** Provider-internal sub-agents (Claude Code Agent/Task, Antigravity invoke_subagent); read-only rows. */
+    private readonly nativeSubagents?: { list(): NativeSubagentEntry[] }) { this.config = { ...DEFAULT_CONFIG, ...config }; }
 
   snapshot(): Promise<AgentStateSnapshot> {
     if (this.inFlight) return this.inFlight;
@@ -127,6 +130,7 @@ export class AgentStateProjector {
         runtimeAlive,
         canMessage: live, canStop: live, canOpen: Boolean(task.threadId) });
     }
+    rows.push(...this.nativeSubagentRows(rows, now));
     return {
       version: sourceGeneration,
       revision: { sourceGeneration, sequence },
@@ -144,6 +148,34 @@ export class AgentStateProjector {
     return { state, lastActivityAt, actionCount, lastAction, runtimeAlive: state === 'quiet' ? this.runtime?.alive(task.threadId) ?? null : null,
       // Only a tool past the ceiling can sit under a quiet task: name it so alerts say "tool still running", not "dead".
       hungTool: state === 'quiet' && tool ? describeHungTool(tool, now) : null };
+  }
+
+  /** Native rows nest under the Sulla task that owns their thread, else under that chat; they can never be stopped, messaged or opened. */
+  private nativeSubagentRows(jobRows: readonly AgentStateRow[], now: number): AgentStateRow[] {
+    if (!this.nativeSubagents) return [];
+    const ownerByThread = new Map<string, AgentStateRow>();
+    for (const row of jobRows) {
+      if (!row.threadId) continue;
+      // Several task rows can share a thread: prefer the live one, else the newest.
+      const current = ownerByThread.get(row.threadId);
+      if (!current || row.canStop || !current.canStop) ownerByThread.set(row.threadId, row);
+    }
+    const rows: AgentStateRow[] = [];
+    for (const entry of this.nativeSubagents.list()) {
+      if (entry.endedAt !== null && now - entry.endedAt > this.config.terminalTtlMs) continue;
+      const owner = ownerByThread.get(entry.threadId);
+      const key = `${ NATIVE_SUBAGENT_ROW_PREFIX }${ entry.threadId }:${ entry.invocationId }`;
+      rows.push({ key, jobId: key, taskIndex: 0,
+        parentJobId: owner?.jobId ?? null, parentTaskIndex: owner?.taskIndex ?? null,
+        rootThreadId: owner?.rootThreadId ?? entry.threadId, parentThreadId: entry.threadId, threadId: null,
+        depth: owner ? owner.depth + 1 : 0, agentId: entry.role, canLaunchAgents: false,
+        label: entry.label ?? entry.role ?? 'Sub-agent', visibility: 'hidden', state: entry.state, stateReason: null,
+        killedByHuman: false, waitingOnChildren: 0,
+        startedAt: this.iso(entry.startedAt), endedAt: this.iso(entry.endedAt), lastActivityAt: new Date(entry.lastActivityAt).toISOString(),
+        lastCheckinAt: null, lastCheckinSummary: null, toolInFlight: null,
+        canMessage: false, canStop: false, canOpen: false });
+    }
+    return rows;
   }
 
   private reason(state: AgentViewStatus, job: AgentJob, task: AgentJobTask, checkin: AgentTaskCheckin | null): string | null {

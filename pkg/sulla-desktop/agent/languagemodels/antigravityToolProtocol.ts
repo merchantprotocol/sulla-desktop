@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { resolveAntigravityModelAndEffort } from './AntigravityModelCatalog';
+import { NativeSubagentToolClassifier } from './NativeSubagentToolClassifier';
 
 import type { CliAgentEventResult, CliAgentRunContext, CliTurnProtocol } from './CliAgentService';
 
@@ -179,8 +180,13 @@ export function antigravityToolProtocol(
         ? rawOutput.length
         : rawOutput !== undefined && rawOutput !== null ? JSON.stringify(rawOutput).length : 0;
       if (status !== 'started') toolInputs.delete(toolUseId);
+      // Only a native sub-agent call this policy lets run becomes a chart row; denied calls never ran.
+      const subagent = status === 'started' && containerIsolated && !CONTAINER_DISALLOWED_TOOLS.includes(toolName)
+        && new NativeSubagentToolClassifier().classify('antigravity', toolName, input)
+        ? NativeSubagentToolClassifier.labelInput(input) ?? {}
+        : undefined;
       return {
-        toolState: { toolUseId, toolName, status },
+        toolState: { toolUseId, toolName, status, ...(subagent ? { subagent } : {}) },
         toolEvent: status === 'started' ? undefined : {
           toolUseId,
           toolName,

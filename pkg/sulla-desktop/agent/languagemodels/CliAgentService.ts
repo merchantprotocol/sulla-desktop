@@ -21,6 +21,9 @@ import { ConversationLoggerModelCliLifecycleTraceWriter, ModelCliErrorDiagnostic
 import { truncateToolPayload } from './cliTranscriptToolPayload';
 import { systemPromptFromMessages } from './cliSystemPromptFile';
 import { providerSessionStore } from './providerSessionStore';
+import { NativeSubagentToolClassifier } from './NativeSubagentToolClassifier';
+import { NativeSubagentTurnTracker } from './NativeSubagentTurnTracker';
+import { NativeSubagentActivity } from '../app/Services/NativeSubagentActivityRegistry';
 import { prepareWorkerTurnPrompt } from '../tools/agents/workerMessaging';
 import * as providerUsage from '../usage/providerUsage';
 
@@ -55,6 +58,8 @@ export interface CliAgentEventResult {
     toolName:  string;
     /** Anything but 'started' means the call is over (succeeded, failed or was cancelled). */
     status:    'started' | 'completed' | 'failed' | 'error' | 'cancelled';
+    /** Set only on the start of a native sub-agent call the provider's policy allows: label fields, never prompts. */
+    subagent?: Record<string, string>;
   };
   error?: string;
   failureEvidence?: ModelCliProviderEvidence;
@@ -465,7 +470,9 @@ export class CliAgentService extends BaseLanguageModel {
       callbacks.onModelRequestStart?.();
     });
 
-    return await new Promise((resolve, reject) => {
+    const nativeSubagents = new NativeSubagentTurnTracker(NativeSubagentActivity.shared, new NativeSubagentToolClassifier(),
+      this.spec.id === 'antigravity' ? 'antigravity' : 'cli', String(options.state?.metadata?.threadId ?? options.conversationId ?? '') || undefined);
+    return await nativeSubagents.run(options.signal, new Promise<{ text: string; usage?: any }>((resolve, reject) => {
       const started = Date.now();
       let stdoutBuffer = '';
       let stderrBuffer = '';
@@ -578,6 +585,8 @@ export class CliAgentService extends BaseLanguageModel {
         if (event.toolState?.toolUseId) {
           if (this.spec.avoidReplayAfterTools) sawToolExecution = true;
           // A failed, errored or cancelled call is over too; only 'started' holds the run open.
+          if (event.toolState.status === 'started') { if (event.toolState.subagent) nativeSubagents.onStart(event.toolState.toolUseId, event.toolState.toolName, event.toolState.subagent) }
+          else nativeSubagents.onEnd(event.toolState.toolUseId, event.toolState.status !== 'completed');
           if (event.toolState.status !== 'started') liveness.toolFinished(event.toolState.toolUseId);
           else {
             sawToolExecution = true;
@@ -747,8 +756,9 @@ export class CliAgentService extends BaseLanguageModel {
         settled = true;
         resolve({ text, usage });
       });
-    });
+    }));
   }
+
 }
 
 /** A short-lived Cursor plugin is its supported per-process MCP config surface. */

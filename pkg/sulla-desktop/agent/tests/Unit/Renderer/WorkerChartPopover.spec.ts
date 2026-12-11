@@ -83,6 +83,16 @@ describe('WorkerChartPopover', () => {
     expect(getComputedStyle(popover!).getPropertyValue('--mk-on-ac')).toBe('#0d1114');
   });
 
+  it('hides Open for provider-native activity that has no Sulla conversation to open', async() => {
+    const base = popoverProps();
+    wrapper = mount(WorkerChartPopover, {
+      props: { ...base, agent: { ...base.agent, canOpen: false } },
+    });
+    await flushPromises();
+
+    expect(wrapper.find('.worker-chart__open').exists()).toBe(false);
+  });
+
   it('queries usage for the chart node thread rather than its job/task row key', async() => {
     // risk: thread isolation — the chart row key must not be mistaken for a provider conversation id.
     usageInvoke.mockResolvedValue(usageSummary('worker-thread'));
