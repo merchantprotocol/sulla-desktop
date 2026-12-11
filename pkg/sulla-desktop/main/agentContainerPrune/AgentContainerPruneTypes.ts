@@ -67,6 +67,8 @@ export interface RemovedAgentContainer {
   taskIndex?: number;
   finishedAt: string;
   sizeRwBytes: number | null;
+  /** Why the lifecycle removed it (parked/finished/stopped/failed/low-disk); absent on legacy removals. */
+  reason?: string;
 }
 
 export interface AgentContainerPruneLastResult {
