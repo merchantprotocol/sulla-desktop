@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import * as childProcess from 'child_process';
+import crypto from 'node:crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -12,8 +13,10 @@ import {
   getProviderExecutionTransport,
   requireBrokeredContainerAuth,
   requireContainerToolConfig,
+  type ProviderFileRef,
   type ProviderName,
 } from './ProviderExecutionTransport';
+import { stageImagePaths, type ImageStager } from './providerImageStaging';
 import { BaseLanguageModel, type ChatMessage, type NormalizedResponse, type StreamCallbacks, FinishReason, usageTokenTotal } from './BaseLanguageModel';
 import { buildRemoteKillCommand, buildRemotePidRecordCommand, newRemotePidFile } from './claudeLaunchCommand';
 import { CliFaultError, isPermanentCliFailure, recoveryMessages, runWithCliFaultRecovery, terminateCliChild, waitForKillHelper } from './cliFaultRecovery';
@@ -42,7 +45,8 @@ export interface CliAgentEventResult {
   terminal?:  boolean;
   sessionId?: string;
   usage?:     Record<string, unknown>;
-  activity?:  string;
+  activity?:        string;
+  messageBoundary?: boolean;
   toolEvent?: {
     toolUseId:   string;
     toolName:    string;
@@ -107,41 +111,59 @@ function shq(value: string): string {
   return `'${ value.replace(/'/g, "'\\''") }'`;
 }
 
-function contentText(content: ChatMessage['content'], boundToolPayloads = false): string {
+function contentText(content: ChatMessage['content'], boundToolPayloads = false, stage?: ImageStager): string {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return String(content ?? '');
   return content.map((block: any) => {
     if (block?.type === 'text') return String(block.text ?? '');
     if (block?.type === 'tool_result') {
-      const text = typeof block.content === 'string' ? block.content : contentText(block.content, boundToolPayloads);
+      const text = typeof block.content === 'string' ? block.content : contentText(block.content, boundToolPayloads, stage);
       return boundToolPayloads ? truncateToolPayload(text, block) : text;
     }
     if (block?.type === 'tool_use') {
       const text = JSON.stringify(block.input ?? {});
       return `[tool_use ${ block.name ?? 'tool' } ${ boundToolPayloads ? truncateToolPayload(text, block.input) : text }]`;
     }
-    if (block?.type === 'image') return '[Image attachment is present in the Sulla conversation.]';
+    if (block?.type === 'image') {
+      if (block?.source?.type === 'base64' && stage) {
+        const savedPath = stage(block);
+        return savedPath ? `[Image attached — read it at: ${ savedPath }]` : '';
+      }
+      return '[Image attachment is present in the Sulla conversation.]';
+    }
     return '';
   }).filter(Boolean).join('\n');
 }
 
-function transcriptEntry(message: ChatMessage, boundToolPayloads = false): string {
+function hasBase64Image(messages: ChatMessage[]): boolean {
+  const inspect = (content: unknown): boolean => {
+    if (!Array.isArray(content)) return false;
+    return content.some((block: any) => {
+      if (block?.type === 'image' && block?.source?.type === 'base64' && typeof block?.source?.data === 'string' && block.source.data.length > 0) return true;
+      if (block?.type === 'tool_result' && Array.isArray(block.content)) return inspect(block.content);
+      return false;
+    });
+  };
+  return messages.some(message => inspect(message.content));
+}
+
+function transcriptEntry(message: ChatMessage, boundToolPayloads = false, stage?: ImageStager): string {
   if (message.role === 'system') return '';
-  let text = contentText(message.content, boundToolPayloads).trim();
+  let text = contentText(message.content, boundToolPayloads, stage).trim();
   if (message.role === 'tool' && boundToolPayloads) text = truncateToolPayload(text, message.content);
   if (!text) return '';
   const label = message.role === 'assistant' ? 'Assistant' : message.role === 'user' ? 'User' : 'Tool';
   return `${ label }:\n${ text }`;
 }
 
-function fullTranscript(messages: ChatMessage[]): string {
-  return messages.map(message => transcriptEntry(message)).filter(Boolean).join('\n\n');
+function fullTranscript(messages: ChatMessage[], stage?: ImageStager): string {
+  return messages.map(message => transcriptEntry(message, false, stage)).filter(Boolean).join('\n\n');
 }
 
 /** Keep the complete current request and replay only the recent history that fits the provider input. */
-function boundedTranscript(messages: ChatMessage[], fits: (prompt: string) => boolean): string {
+function boundedTranscript(messages: ChatMessage[], fits: (prompt: string) => boolean, stage?: ImageStager): string {
   const omitted = '[Earlier Sulla conversation history omitted for this provider session.]';
-  const entries = messages.map(message => transcriptEntry(message, true));
+  const entries = messages.map(message => transcriptEntry(message, true, stage));
   const full = entries.filter(Boolean).join('\n\n');
   if (fits(full)) return full;
   const latest = messages.findLastIndex((message, index) => message.role === 'user' && entries[index]);
@@ -161,7 +183,7 @@ function boundedTranscript(messages: ChatMessage[], fits: (prompt: string) => bo
   return prompt;
 }
 
-function latestTurn(messages: ChatMessage[]): string {
+function latestTurn(messages: ChatMessage[], stage?: ImageStager): string {
   const turns: string[] = [];
   for (let index = messages.length - 1; index >= 0; index--) {
     const message = messages[index];
@@ -169,10 +191,10 @@ function latestTurn(messages: ChatMessage[]): string {
       if (turns.length) break;
       continue;
     }
-    const text = contentText(message.content).trim();
+    const text = contentText(message.content, false, stage).trim();
     if (text) turns.unshift(`User:\n${ text }`);
   }
-  return turns.join('\n\n') || fullTranscript(messages);
+  return turns.join('\n\n') || fullTranscript(messages, stage);
 }
 
 function numeric(source: any, ...keys: string[]): number | undefined {
@@ -374,7 +396,7 @@ export class CliAgentService extends BaseLanguageModel {
       error.name = 'AbortError';
       throw error;
     }
-    const prompt = format(preparedWorkerPrompt.prompt);
+    let prompt = format(preparedWorkerPrompt.prompt);
     if (maxPromptBytes && Buffer.byteLength(encode(preparedWorkerPrompt.prompt), 'utf8') > maxPromptBytes) {
       const { InfrastructureFailure } = await import('./providerRecovery');
       throw new InfrastructureFailure(`${ this.spec.name } cannot send this turn within its input limit. Shorten the latest message or start a new chat with less context.`);
@@ -390,10 +412,19 @@ export class CliAgentService extends BaseLanguageModel {
       effort: this.effort || undefined,
     };
     let mcpConfigPath: string | null = null;
+    const attachmentRefs: ProviderFileRef[] = [];
+    const disposeAttachments = () => {
+      for (const ref of attachmentRefs.splice(0)) {
+        try { void ref.dispose() } catch { /* already gone */ }
+      }
+    };
     let transportContext: Awaited<ReturnType<NonNullable<typeof transport>['context']>> | null = null;
     let proc: childProcess.ChildProcessWithoutNullStreams;
     const pidFile = newRemotePidFile(`sulla-${ this.spec.id }`);
     try {
+      if (mcpSession?.prepareCliLease) {
+        await mcpSession.prepareCliLease();
+      }
       if (useContainerTransport && transport && this.spec.containerProvider && this.spec.containerBinary) {
         transportContext = await transport.context({
           provider:          this.spec.containerProvider,
@@ -403,6 +434,33 @@ export class CliAgentService extends BaseLanguageModel {
           providerSessionId: existingSession,
           toolSessionId:     mcpSession?.id,
         });
+        if (hasBase64Image(messages) && transport.files?.write) {
+          const activeContext = transportContext;
+          const stagedRaw = await stageImagePaths(
+            stage => (existingSession ? latestTurn(messages, stage)
+              : maxPromptBytes ? boundedTranscript(messages, fits, stage) : fullTranscript(messages, stage)),
+            async(block) => {
+              const data = typeof block?.source?.data === 'string' ? block.source.data : '';
+              if (!data) return null;
+              const mediaType = typeof block?.source?.media_type === 'string' ? block.source.media_type : 'image/png';
+              const rawExt = mediaType.split('/')[1]?.split('+')[0] || 'png';
+              const ext = /^[a-zA-Z0-9]+$/.test(rawExt) ? rawExt : 'png';
+              const suggestedName = `attachment-${ Date.now() }-${ crypto.randomBytes(4).toString('hex') }.${ ext }`;
+              const ref = await transport.files.write({
+                context: activeContext, purpose: 'attachment', suggestedName, data: Buffer.from(data, 'base64'), mode: 0o600,
+              });
+              attachmentRefs.push(ref);
+              return ref.path;
+            },
+          );
+          if (stagedRaw.trim()) {
+            const prefixLen = preparedWorkerPrompt.prompt.length - rawPrompt.length;
+            const prefix = prefixLen > 0 && preparedWorkerPrompt.prompt.endsWith(rawPrompt)
+              ? preparedWorkerPrompt.prompt.slice(0, prefixLen)
+              : '';
+            prompt = format(`${ prefix }${ stagedRaw }`);
+          }
+        }
         const providerConfig = requireBrokeredContainerAuth(transportContext);
         const toolConfig = mcpSession ? requireContainerToolConfig(transportContext) : undefined;
         if (!providerConfig?.baseUrl || !transportContext.workspaceRoot) {
@@ -451,6 +509,7 @@ export class CliAgentService extends BaseLanguageModel {
       }
     } catch (error) {
       try { mcpSession?.revoke() } catch { /* already revoked */ }
+      disposeAttachments();
       if (mcpConfigPath) {
         try {
           const stat = fs.statSync(mcpConfigPath);
@@ -487,6 +546,7 @@ export class CliAgentService extends BaseLanguageModel {
 
       const cleanup = () => {
         try { mcpSession?.revoke() } catch { /* already revoked */ }
+        disposeAttachments();
         if (mcpConfigPath) {
           try {
             const stat = fs.statSync(mcpConfigPath);
@@ -606,8 +666,11 @@ export class CliAgentService extends BaseLanguageModel {
           errorMessage = event.error;
           if (event.failureEvidence) options.diagnosticRun?.observeProviderEvidence(event.failureEvidence);
         }
+        if (event.messageBoundary) {
+          try { callbacks.onMessageBoundary?.() } catch { /* UI callback */ }
+        }
         if (event.activity) {
-          try { callbacks.onActivity?.(event.activity) } catch { /* UI callback */ }
+          try { callbacks.onActivity?.(event.activity, event.toolState?.status === 'started' ? 'tool' : undefined) } catch { /* UI callback */ }
         }
         if (event.toolEvent) {
           try { callbacks.onToolEvent?.(event.toolEvent) } catch { /* UI callback */ }
@@ -660,6 +723,7 @@ export class CliAgentService extends BaseLanguageModel {
           options.signal?.removeEventListener('abort', abort);
           if (watchdog) clearInterval(watchdog);
           try { mcpSession?.revoke() } catch { /* already revoked */ }
+          disposeAttachments();
           if (mcpConfigPath) {
             try {
               const stat = fs.statSync(mcpConfigPath);

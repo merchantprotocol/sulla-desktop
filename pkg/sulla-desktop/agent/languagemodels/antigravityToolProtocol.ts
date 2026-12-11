@@ -34,6 +34,19 @@ function normalizeUsage(usage: any): Record<string, number> | undefined {
   return Object.keys(result).length ? result : undefined;
 }
 
+function describeAntigravityToolActivity(toolName: string): string {
+  const normalized = toolName.trim().toLowerCase();
+  if (!normalized || normalized === 'tool') return 'Using a tool';
+  if (normalized === 'run_command' || normalized === 'bash' || normalized === 'command_execution') return 'Running a shell command';
+  if (normalized === 'read_file' || normalized === 'view_file' || normalized === 'read') return 'Reading a file';
+  if (normalized === 'edit_file' || normalized === 'write_file' || normalized === 'edit' || normalized === 'write') return 'Editing a file';
+  if (normalized === 'grep_search' || normalized === 'find_by_name' || normalized === 'list_dir' || normalized === 'glob') return 'Searching files';
+  if (normalized === 'search_web' || normalized === 'read_url_content') return 'Searching the web';
+  if (normalized === 'call_mcp_tool') return 'Running a Sulla tool';
+  const safeName = toolName.replace(/[^A-Za-z0-9_./:-]/g, '').slice(0, 48);
+  return safeName ? `Running ${ safeName }` : 'Using a tool';
+}
+
 /** One ACP process and one Sulla MCP lease per turn. Loading a session never sends a prompt. */
 export function antigravityToolProtocol(
   { existingSession, mcpSession, model, effort, containerRuntime }: CliAgentRunContext,
@@ -50,6 +63,7 @@ export function antigravityToolProtocol(
   let sessionId: string | undefined;
   let prompting = false;
   let cancelledSinceProgress = false;
+  let emittedTextSinceTool = false;
   const toolInputs = new Map<string, unknown>();
   const request = (id: number, method: string, params: object) => send({ jsonrpc: '2.0', id, method, params });
   const fail = (error: string) => {
@@ -66,7 +80,7 @@ export function antigravityToolProtocol(
     activeConfig = null;
     prompting = true;
     request(3, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: prompt }] });
-    return { sessionId, activity: 'Antigravity is working…' };
+    return { sessionId, activity: 'Antigravity is working…', modelRequestStarted: true };
   };
 
   return {
@@ -163,7 +177,10 @@ export function antigravityToolProtocol(
       if (!prompting || message.method !== 'session/update' || message.params?.sessionId !== sessionId) return {};
       const update = message.params.update;
       if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
-        if (update.content.text) cancelledSinceProgress = false;
+        if (update.content.text) {
+          cancelledSinceProgress = false;
+          emittedTextSinceTool = true;
+        }
         return { text: update.content.text };
       }
       if (update?.sessionUpdate !== 'tool_call' && update?.sessionUpdate !== 'tool_call_update') return {};
@@ -179,7 +196,11 @@ export function antigravityToolProtocol(
         ? rawOutput.length
         : rawOutput !== undefined && rawOutput !== null ? JSON.stringify(rawOutput).length : 0;
       if (status !== 'started') toolInputs.delete(toolUseId);
+      const startedNewBoundary = status === 'started' && emittedTextSinceTool;
+      if (startedNewBoundary) emittedTextSinceTool = false;
       return {
+        ...(startedNewBoundary ? { messageBoundary: true } : {}),
+        ...(status === 'started' ? { activity: describeAntigravityToolActivity(String(toolName)) } : {}),
         toolState: { toolUseId, toolName, status },
         toolEvent: status === 'started' ? undefined : {
           toolUseId,
