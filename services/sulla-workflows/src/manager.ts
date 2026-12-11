@@ -270,6 +270,7 @@ async function startRun(params: {
   if (!decision) throw new Error('workflow admission decision was not recorded');
   if (decision.status === 'queued') {
     await emitEvent(executionId, workflow.id, 'workflow_queued', { workflowName: workflow.name, cap: decision.cap });
+    await machineWorkflowAdmission.drain().catch(() => {});
     return { executionId, runnerId: '', queued: true };
   }
   await emitEvent(executionId, workflow.id, 'workflow_started', { workflowName: workflow.name });
@@ -341,35 +342,43 @@ async function catchUp(identity: RequestIdentity, dryRun = false, lookbackDays =
   const results: any[] = [];
   const now = new Date();
   for (const workflow of rows) {
-    for (const node of workflow.definition?.nodes ?? []) {
-      if (node?.data?.category !== 'trigger' || node?.data?.subtype !== 'schedule') continue;
-      const cron = cronFor(node.data.config ?? {});
-      if (!cron) continue;
-      const timezone = String(node.data.config?.timezone ?? '').trim() || 'UTC';
-      const previous = cronParser.parseExpression(cron, { tz: timezone, currentDate: now }).prev().toDate();
-      if (now.getTime() - previous.getTime() > Math.min(Math.max(lookbackDays, 1), 31) * 86_400_000) continue;
-      const key = `schedule:${ workflow.id }:${ node.id }:${ previous.toISOString() }`;
-      const exists = await pool.query(`SELECT execution_id,status FROM workflow_executions WHERE trigger_key=$5 AND ${ identitySql }`, [...identityParams(identity), key]);
-      if (exists.rowCount) results.push({
-        workflowId: workflow.id,
-        expectedAt: previous.toISOString(),
-        status: exists.rows[0].status === 'queued' ? 'queued' : 'already-fired',
-        ...(exists.rows[0].status === 'queued' ? { executionId: exists.rows[0].execution_id } : {}),
-      });
-      else if (dryRun) results.push({ workflowId: workflow.id, expectedAt: previous.toISOString(), status: 'missed' });
-      else {
-        const started = await startRun({
-          workflowId:               workflow.id,
-          message:                  `Catch-up for ${ previous.toISOString() }`,
-          triggerKey:               key,
-        }, identity);
-        results.push({
+    try {
+      for (const node of workflow.definition?.nodes ?? []) {
+        if (node?.data?.category !== 'trigger' || node?.data?.subtype !== 'schedule') continue;
+        const cron = cronFor(node.data.config ?? {});
+        if (!cron) continue;
+        const timezone = String(node.data.config?.timezone ?? '').trim() || 'UTC';
+        const previous = cronParser.parseExpression(cron, { tz: timezone, currentDate: now }).prev().toDate();
+        if (now.getTime() - previous.getTime() > Math.min(Math.max(lookbackDays, 1), 31) * 86_400_000) continue;
+        const key = `schedule:${ workflow.id }:${ node.id }:${ previous.toISOString() }`;
+        const exists = await pool.query(`SELECT execution_id,status FROM workflow_executions WHERE trigger_key=$5 AND ${ identitySql }`, [...identityParams(identity), key]);
+        if (exists.rowCount) results.push({
           workflowId: workflow.id,
           expectedAt: previous.toISOString(),
-          ...started,
-          status: started.queued ? 'queued' : 'dispatched',
+          status: exists.rows[0].status === 'queued' ? 'queued' : 'already-fired',
+          ...(exists.rows[0].status === 'queued' ? { executionId: exists.rows[0].execution_id } : {}),
         });
+        else if (dryRun) results.push({ workflowId: workflow.id, expectedAt: previous.toISOString(), status: 'missed' });
+        else {
+          const started = await startRun({
+            workflowId:               workflow.id,
+            message:                  `Catch-up for ${ previous.toISOString() }`,
+            triggerKey:               key,
+          }, identity);
+          results.push({
+            workflowId: workflow.id,
+            expectedAt: previous.toISOString(),
+            ...started,
+            status: started.queued ? 'queued' : 'dispatched',
+          });
+        }
       }
+    } catch (error) {
+      results.push({
+        workflowId: workflow.id,
+        status: 'skipped',
+        reason: error instanceof Error ? error.message : String(error),
+      });
     }
   }
   return results;

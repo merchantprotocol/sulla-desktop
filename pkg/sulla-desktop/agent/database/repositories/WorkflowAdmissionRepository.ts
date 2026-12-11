@@ -69,6 +69,12 @@ export class WorkflowAdmissionRepository {
     return Number(row?.count ?? 0);
   }
 
+  async databaseNow(client: PoolClient): Promise<Date> {
+    const row = (await client.query<{ now: Date }>('SELECT NOW() AS now')).rows[0];
+    if (!row?.now) throw new Error('Database did not return the admission timestamp.');
+    return row.now;
+  }
+
   async hasOlderQueuedTopLevelDesktop(client: PoolClient, requestedAt: Date): Promise<boolean> {
     const row = (await client.query<{ waiting: boolean }>(
       `SELECT EXISTS (

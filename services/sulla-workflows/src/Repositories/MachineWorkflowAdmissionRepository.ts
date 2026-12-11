@@ -61,6 +61,18 @@ export class MachineWorkflowAdmissionRepository {
     return Number(row?.count ?? 0);
   }
 
+  async hasEligibleQueuedTopLevel(client: PoolClient): Promise<boolean> {
+    const row = (await client.query<{ queued: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1 FROM workflow_executions e
+         JOIN workflows w ON w.id=e.workflow_id
+        WHERE e.status='queued' AND e.parent_execution_id IS NULL
+          AND w.location='desktop' AND w.enabled=TRUE AND w.status <> 'archive'
+       ) AS queued`,
+    )).rows[0];
+    return row?.queued === true;
+  }
+
   async runStatus(executionId: string): Promise<string | null> {
     const row = (await this.pool.query<{ status: string }>(
       'SELECT status FROM workflow_executions WHERE execution_id=$1', [executionId],

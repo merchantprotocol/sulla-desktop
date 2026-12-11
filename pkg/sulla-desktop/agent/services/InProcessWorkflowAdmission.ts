@@ -8,6 +8,8 @@ export interface InProcessWorkflowAdmissionClock {
   sleep(milliseconds: number, signal?: AbortSignal): Promise<void>;
 }
 
+export type InProcessWorkflowManagerHealthProbe = () => Promise<boolean>;
+
 /** System clock used for admission timestamps and cancellable polling delays. */
 export class SystemInProcessWorkflowAdmissionClock implements InProcessWorkflowAdmissionClock {
   now(): Date { return new Date(); }
@@ -43,9 +45,14 @@ export class InProcessWorkflowAdmission {
   constructor(
     private readonly clock: InProcessWorkflowAdmissionClock = new SystemInProcessWorkflowAdmissionClock(),
     private readonly pollIntervalMs = 1_000,
+    private readonly managerHealthProbe: InProcessWorkflowManagerHealthProbe = async() => true,
   ) {}
 
   now(): Date { return this.clock.now(); }
+
+  async managerIsHealthy(): Promise<boolean> {
+    try { return await this.managerHealthProbe(); } catch { return false; }
+  }
 
   async waitForSlot(tryAdmit: () => Promise<boolean>, signal?: AbortSignal): Promise<void> {
     while (true) {
