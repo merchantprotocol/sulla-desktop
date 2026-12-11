@@ -612,8 +612,10 @@ jobs:
           status=$?
           if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
             printf "::notice title=heartbeat-isolated::test-timeout exit=%s\\n" "$status"
+          elif [ "$status" -ne 0 ]; then
+            printf "::notice title=heartbeat-isolated::test-failed exit=%s\\n" "$status"
           else
-            printf "::notice title=heartbeat-isolated::test-exit exit=%s\\n" "$status"
+            printf "::notice title=heartbeat-isolated::test-passed exit=0\\n"
           fi
           exit "$status"
       - name: Final isolated heartbeat boundary
