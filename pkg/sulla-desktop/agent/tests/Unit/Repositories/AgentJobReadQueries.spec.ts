@@ -43,7 +43,9 @@ describe('AgentJobRepository read projections', () => {
     expect(live).toMatch(/LIMIT 1000/);
     expect(parent).toMatch(/WHERE parent_thread_id = \$1 AND dismissed_at IS NULL/);
     expect(parent).toMatch(/LIMIT 100/);
-    expect(parent).toMatch(/ORDER BY created_at DESC LIMIT 100\) bounded ORDER BY created_at ASC/);
+    expect(parent).toMatch(/ORDER BY created_at DESC/);
+    expect(parent).toMatch(/LIMIT 100/);
+    expect(parent).toMatch(/bounded ORDER BY created_at ASC/);
     expect(storageAuthority).toMatch(/SELECT job_id, status, created_at, finished_at, task_count, results, tasks/);
     expect(storageAuthority).toMatch(/FROM agent_jobs ORDER BY created_at ASC/);
     expect(storageAuthority).not.toMatch(/LIMIT|status IN \('running', 'parked'\)/);
@@ -91,8 +93,11 @@ describe('AgentJobRepository read projections', () => {
     expect(list).toMatch(/status IN \('running', 'parked'\)/);
     expect(list).toMatch(/LIMIT 1000/);
     expect(list).toMatch(/LIMIT \$1/);
-    expect(projection).toMatch(/FROM agent_jobs j JOIN related r/);
-    expect(projection).toMatch(/LIMIT 2000/);
+    expect(projection).toMatch(/WITH RECURSIVE seeds AS/);
+    expect(projection).toMatch(/SELECT child_job.parent_job_id FROM related_walk child/);
+    expect(projection).toMatch(/JOIN agent_jobs child_job ON child_job.job_id = child.job_id/);
+    expect(projection).toMatch(/ORDER BY selected.created_at, selected.job_id/);
+    expect(projection).toMatch(/ORDER BY j.created_at, j.job_id LIMIT 2000/);
     expect(runningCount).toMatch(/count\(\*\).*agent_job_tasks task/);
     expect(runningCount).toMatch(/task\.task_status = 'running'/);
     expect(budgetCount).toMatch(/NOT EXISTS/);

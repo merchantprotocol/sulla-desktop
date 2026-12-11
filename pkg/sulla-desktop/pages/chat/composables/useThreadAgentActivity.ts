@@ -5,6 +5,7 @@ import type { DecisionRecord } from '@pkg/shared/decisions';
 import type { AgentStateSnapshot } from '@pkg/shared/agentState/AgentStateSnapshot';
 import type { AgentTraceHistoryData } from '@pkg/agent/app/Services/AgentTraceHistory';
 import { AgentStateSnapshotRevisionOrder } from '@pkg/services/agentState/AgentStateSnapshotRevisionOrder';
+import type { AgentStateBaselineMarker } from '@pkg/services/agentState/AgentStateClient';
 import {
   ThreadAgentActivityPresenter,
   type PresentedThreadAgent,
@@ -20,11 +21,15 @@ import { ActivityTrail } from '../messages/sideDock';
 import { ThreadAgentActivityMapper, type ThreadAgentRunningActionStatus } from './ThreadAgentActivityMapper';
 import { ThreadAgentEventBuffer, ThreadAgentEventProjectionDiff, ThreadAgentHistoryCursor } from './ThreadAgentActivityEvents';
 import { ThreadAgentActivitySnapshotScheduler } from './ThreadAgentActivitySnapshotScheduler';
+import { TransientEventBaseline } from './TransientEventBaseline';
+import { AgentEventCoalescer } from './AgentEventCoalescer';
 
 export { ThreadAgentEventBuffer, ThreadAgentEventProjectionDiff, ThreadAgentHistoryCursor } from './ThreadAgentActivityEvents';
 
 export interface ThreadAgentActivitySources {
   readonly snapshot: Readonly<Ref<AgentStateSnapshot>>;
+  /** Wake baselines from AgentStateClient: snapshots to read as history, never as news. */
+  readonly baseline?: Readonly<Ref<AgentStateBaselineMarker | null>>;
   readonly threadId: Readonly<Ref<string | undefined>>;
   readonly decisions?: Readonly<Ref<readonly DecisionRecord[]>>;
   readonly now?: () => number;
@@ -85,6 +90,9 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
   const projectionClockValue = ref(scheduledClock.value);
   const actionBlipSequences = shallowReactive(new Map<string, number>());
   const actionBlips = readonly(shallowRef<ReadonlyMap<string, number>>(actionBlipSequences));
+  // History vs news for floats and blinks; one avatar change per agent per 250 ms.
+  const transientBaseline = new TransientEventBaseline();
+  const avatarCoalescer = new AgentEventCoalescer(now);
   const snapshotScheduler = new ThreadAgentActivitySnapshotScheduler(sources.snapshot.value, {
     publish: (snapshot, at) => {
       scheduledSnapshot.value = snapshot;
@@ -97,7 +105,7 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
       snapshotClockValue.value = at;
     },
     actionBlips: agentKeys => {
-      for (const key of agentKeys) actionBlipSequences.set(key, (actionBlipSequences.get(key) ?? 0) + 1);
+      for (const key of avatarCoalescer.admitAll(agentKeys)) actionBlipSequences.set(key, (actionBlipSequences.get(key) ?? 0) + 1);
     },
   }, now);
   const clock = readonly(scheduledClock);
@@ -171,15 +179,18 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
     historyPending.clear();
     historyRefreshQueued.clear();
     transcriptProjection.clear();
+    transientBaseline.reset();
+    avatarCoalescer.clear();
     snapshotPrimed = false;
     transcriptPrimed = false;
   };
 
   /** `backlog` rows already existed when their source was first read; `live` rows are deltas seen since. */
-  const append = (item: StatusRollupItem, delivery: 'backlog' | 'live' = 'live'): void => {
+  const appendTransient = (item: StatusRollupItem, delivery: 'backlog' | 'live' = 'live'): void => {
     if (!runActive || !consumerAttached || !activeThreadId || item.threadId !== activeThreadId) return;
     const fresh = delivery === 'backlog' ? subscription.acceptsBacklog(item.observedAt) : subscription.acceptsLive(item.observedAt);
-    if (!fresh || shownKeysByThread.has(item.threadId, item.key)) return;
+    const news = delivery === 'backlog' ? transientBaseline.admitsBacklog(item.observedAt) : transientBaseline.admitsLive(item.observedAt);
+    if (!fresh || !news || shownKeysByThread.has(item.threadId, item.key)) return;
     eventBuffer.append(item);
   };
 
@@ -187,6 +198,12 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
     mapper.state(agent, threadId, at, `agent-state:${threadId}:${agent.row.key}:${revision}:${agent.state}`);
 
   const observeSnapshot = (snapshot: AgentStateSnapshot, threadId: string): PresentedThreadAgent[] => {
+    // A baseline snapshot (first real read, or the wake resync) primes state silently.
+    const asBaseline = transientBaseline.covers(snapshot);
+    if (asBaseline) transientBaseline.establish(snapshot, now());
+    const append = (item: StatusRollupItem, delivery: 'backlog' | 'live' = 'live'): void => {
+      if (!asBaseline) appendTransient(item, delivery);
+    };
     const view = eventPresenter.project(snapshot, threadId, now(), sources.decisions?.value ?? []);
     const currentRows = new Map<string, PresentedThreadAgent>();
     const snapshotAt = mapper.timestamp(snapshot.generatedAt, now()) ?? now();
@@ -255,13 +272,13 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
     if (!cursor) { cursor = new ThreadAgentHistoryCursor(); historyCursors.set(key, cursor); }
     const firstRead = !historyPrimed.has(key);
     if (firstRead) {
-      const latest = items[items.length - 1];
+      // Everything a first read returns was already persisted: it is history for the
+      // detail view, never a float, even when the agent's clock runs ahead of ours.
       cursor.prime(items);
-      if (latest && !snapshotCheckinDiffs.get(agent.row.key)?.has(latest.key)) append(latest, 'backlog');
       historyPrimed.add(key);
       return;
     }
-    cursor.select(items).forEach(item => append(item));
+    cursor.select(items).forEach(item => appendTransient(item));
   };
 
   const loadHistory = (agent: PresentedThreadAgent, threadId: string): void => {
@@ -284,7 +301,7 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
         if (item && latest) {
           let diff = snapshotCheckinDiffs.get(latest.row.key);
           if (!diff) { diff = new ThreadAgentEventProjectionDiff(); snapshotCheckinDiffs.set(latest.row.key, diff); }
-          diff.diff([item]).forEach(event => append(event));
+          diff.diff([item]).forEach(event => appendTransient(event));
         }
         return;
       }
@@ -333,6 +350,14 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
     }
   };
 
+  // Wake: the marker lands before the resynced snapshot, so the snapshot watcher reads it as history.
+  watch(() => sources.baseline?.value, marker => {
+    if (!marker || !activeThreadId) return;
+    transientBaseline.establish(marker.snapshot, now(), now());
+    snapshotScheduler.rebaseline(marker.snapshot);
+    eventBuffer.clear();
+  }, { flush: 'sync' });
+
   watch(() => [sources.threadId.value, sources.snapshot.value] as const, ([threadId, snapshot]) => {
     resetThread(threadId);
     if (!threadId) return;
@@ -347,14 +372,13 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
       // Rows without their own timestamp are treated as old on the first read.
       const items = mapper.primaryTrace(pending.messages, pending.threadId, pending.agentName, Number.NEGATIVE_INFINITY);
       if (!items.length) return;
-      const latest = items[items.length - 1];
+      // The transcript already on screen is history; only later rows may float.
       transcriptProjection.prime(items);
-      if (latest) append(latest, 'backlog');
       transcriptPrimed = true;
       return;
     }
     const items = mapper.primaryTrace(pending.messages, pending.threadId, pending.agentName, now());
-    transcriptProjection.diff(items).forEach(item => append(item));
+    transcriptProjection.diff(items).forEach(item => appendTransient(item));
   };
 
   const flushTranscript = (): void => {
@@ -439,6 +463,7 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
     statusItemShown: (event: StatusRollupShownEvent) => {
       if (!event.agentId || event.threadId !== sources.threadId.value) return;
       rememberShown(event.threadId, event.key);
+      if (!avatarCoalescer.admit(event.agentId, event.key)) return;
       snippetTick.value = { agentId: event.agentId, sequence: ++snippetSequence };
     },
   };

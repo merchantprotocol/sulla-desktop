@@ -11,6 +11,8 @@ vi.mock('electron', () => ({
     constructor(public options: any) {}
     webContents = {
       loadURL: vi.fn().mockResolvedValue(undefined),
+      send: vi.fn(),
+      setBackgroundThrottling: vi.fn(),
       on: vi.fn((event: string, listener: (...args: any[]) => void) => { (this as any).webContents.listeners[event] = listener; }),
       listeners: {} as Record<string, (...args: any[]) => void>,
       isDestroyed: () => false,
@@ -21,6 +23,7 @@ vi.mock('electron', () => ({
       isFocused: vi.fn(() => false),
     };
     setBounds = vi.fn();
+    setVisible = vi.fn();
     setBackgroundColor = vi.fn();
   },
 }));
@@ -511,4 +514,25 @@ describe('InternalTabViewManager', () => {
       expect(tab.view.webContents.reloadIgnoringCache).not.toHaveBeenCalled();
     }
   });
+});
+
+// Story: Jonathon can hide a chat for 10 minutes without losing a typed draft, while an empty idle chat still releases
+// Asked: 2026-12-10 · Source: wake-load epic W3 and review brief F2
+// Catches: process-per-tab release destroying a draft or treating ordinary IPC activity as an empty idle page
+it('refuses hidden-tab release for a draft or IPC activity but allows a truly idle empty draft', () => {
+  const owner = ownerWindow(900);
+  const instance = manager() as any;
+  instance.activate(owner, 'draft-chat', 'main', { x: 0, y: 0, width: 20, height: 20 }, { mode: 'chat' });
+  const tab = instance.tabs.get('draft-chat');
+  tab.view.webContents.isLoading = () => false;
+  instance.setVisible(owner, 'draft-chat', false);
+  instance.selectedTabIds.delete(owner.id);
+
+  tab.draftDirty = true;
+  expect(instance.canReleaseHiddenTab('draft-chat')).toBe(false);
+  tab.draftDirty = false;
+  tab.activity = { state: 'working', detail: 'IPC request' };
+  expect(instance.canReleaseHiddenTab('draft-chat')).toBe(false);
+  tab.activity = { state: 'idle', detail: 'nothing running or scheduled' };
+  expect(instance.canReleaseHiddenTab('draft-chat')).toBe(true);
 });
