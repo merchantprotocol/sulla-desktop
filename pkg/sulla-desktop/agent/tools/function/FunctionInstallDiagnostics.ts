@@ -21,13 +21,14 @@ export class FunctionInstallDiagnostics {
     try {
       const details = [`path sent to /install: ${ input.installPath === undefined ? '(not included)' : JSON.stringify(input.installPath) }`];
       const isNodeRuntime = input.runtime === 'node';
-      const invocationDirectory = await this.pathStatus(input.guestInvocationDirectory, '-d');
-      const packageJson = isNodeRuntime
-        ? await this.pathStatus(input.guestInvocationDirectory ? path.posix.join(input.guestInvocationDirectory, 'package.json') : null, '-f')
-        : `not applicable (runtime is ${ input.runtime || 'unknown' })`;
-      const nodeRuntime = isNodeRuntime
-        ? await this.inspectNodeRuntime()
-        : `not applicable (runtime is ${ input.runtime || 'unknown' })`;
+      const notApplicable = `not applicable (runtime is ${ input.runtime || 'unknown' })`;
+      const [invocationDirectory, packageJson, nodeRuntime] = await Promise.all([
+        this.pathStatus(input.guestInvocationDirectory, '-d'),
+        isNodeRuntime
+          ? this.pathStatus(input.guestInvocationDirectory ? path.posix.join(input.guestInvocationDirectory, 'package.json') : null, '-f')
+          : Promise.resolve(notApplicable),
+        isNodeRuntime ? this.inspectNodeRuntime() : Promise.resolve(notApplicable),
+      ]);
 
       details.push(`guest invocation directory: ${ invocationDirectory }`);
       details.push(`guest package.json: ${ packageJson }`);
