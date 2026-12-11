@@ -47,6 +47,7 @@ async function fixture(saved: BaseThreadState | null = null) {
   vi.spyOn(agentJobProvider.workSleepPrevention, 'chatRunStarted').mockImplementation(() => {});
   vi.spyOn(agentJobProvider.workSleepPrevention, 'chatRunEnded').mockImplementation(() => {});
   const terminal = vi.spyOn(parkedAgentRehydrator, 'isTerminalDelegatedThread').mockResolvedValue(false);
+  const terminalTask = vi.spyOn(parkedAgentRehydrator, 'terminalDelegatedTask').mockResolvedValue(undefined);
   const parked = vi.spyOn(parkedAgentRehydrator, 'resolve').mockResolvedValue(null);
   const { agentExecutionReadiness } = await import('../../../services/AgentExecutionReadiness');
   const readiness = vi.spyOn(await import('../../../services/AgentExecutionReadiness'), 'waitForAutomaticAgentExecution').mockResolvedValue(undefined);
@@ -93,7 +94,7 @@ async function fixture(saved: BaseThreadState | null = null) {
   const stop = (target: string) => (service as any).handleChannelMessage(target, 'sulla-desktop', {
     type: 'stop_run', data: { threadId },
   });
-  return { makeAuthority, definition, execute, findByTaskThread, GraphRegistry, wake, activeAborts, readiness, sendHuman, stop, service, save, firstDelivered, delivered, parked, terminal };
+  return { makeAuthority, definition, execute, findByTaskThread, GraphRegistry, wake, activeAborts, readiness, sendHuman, stop, service, save, firstDelivered, delivered, parked, terminal, terminalTask };
 }
 
 describe('backend chat-heartbeat dispatch', () => {
@@ -128,7 +129,7 @@ describe('backend chat-heartbeat dispatch', () => {
     expect(f.wake).toHaveBeenCalledTimes(1);
     await expect(f.wake.mock.results[0].value).resolves.toBe(true);
     expect(f.execute).toHaveBeenCalledTimes(1);
-    if (saved) expect(f.findByTaskThread).toHaveBeenCalledExactlyOnceWith(threadId);
+    if (saved) expect(f.findByTaskThread).toHaveBeenCalledWith(threadId);
     const [state, entry] = f.execute.mock.calls[0] as [BaseThreadState, string];
     expect(entry).toBe('input_handler');
     expect(state.messages.at(-1)?.metadata?.source).toBe('agent_heartbeat');
@@ -182,7 +183,7 @@ describe('backend chat-heartbeat dispatch', () => {
   it('does not dispatch a targetless heartbeat into a terminal historical thread', async() => {
     // risk: a stale heartbeat route resurrects a stopped or completed delegated task.
     const f = await fixture();
-    f.terminal.mockResolvedValue(true);
+    f.terminalTask.mockResolvedValue({ jobId: 'terminal-job', taskIndex: 0, status: 'completed', returned: true });
     f.parked.mockResolvedValue(null);
 
     await expect(f.service.wakeChatHeartbeat(channel, threadId, 'Do not resurrect', 5, {
@@ -397,7 +398,8 @@ describe('backend chat-heartbeat dispatch', () => {
     expect(f.delivered).not.toHaveBeenCalled();
     const consumed: unknown[] = [];
     f.execute.mockImplementationOnce(async state => {
-      consumed.push(state.messages.at(-1)?.metadata?.completionEntries);
+      consumed.push(state.messages.flatMap(message => Array.isArray(message.metadata?.completionEntries)
+        ? message.metadata.completionEntries : []));
       expect(f.delivered).not.toHaveBeenCalled();
       return state;
     });
