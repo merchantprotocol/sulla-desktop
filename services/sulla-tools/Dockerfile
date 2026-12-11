@@ -22,15 +22,10 @@ COPY services/sulla-vault/src/sullaCloudRelay.ts ./services/sulla-vault/src/sull
 COPY services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.ts ./services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.ts
 # The settings model the catalog loads imports the primary color tokens (dependency-free).
 COPY pkg/sulla-desktop/config/primaryColor.ts ./pkg/sulla-desktop/config/primaryColor.ts
-# The startup migrations share the built-in agent rename table with Desktop.
-COPY pkg/sulla-desktop/shared/agentJobNames.ts ./pkg/sulla-desktop/shared/agentJobNames.ts
-# Dependency-free modules the Files read tools import (FilesListingPager ships with agent/ above). Copy exact files only;
-# unrelated shared/ and main/ modules stay out of the container.
-COPY pkg/sulla-desktop/shared/providerCliUpdateAuthority.ts ./pkg/sulla-desktop/shared/providerCliUpdateAuthority.ts
-COPY pkg/sulla-desktop/shared/filesReferences.ts ./pkg/sulla-desktop/shared/filesReferences.ts
-# Completion recovery lazily imports the agent job registry, whose repository uses AgentResultCard.
-# Copy its owning directory so adjacent result-card dependencies stay in sync with the image.
-COPY pkg/sulla-desktop/shared/agentResults ./pkg/sulla-desktop/shared/agentResults
+# Agent job recovery loads dependency-free shared contracts/helpers and workflow-engine code.
+# Copy their source directories so the image stays aligned as the graph grows; Electron main/ stays out.
+COPY pkg/sulla-desktop/shared ./pkg/sulla-desktop/shared
+COPY packages/workflow-engine/src ./packages/workflow-engine/src
 # Preserve the root ESM package boundary for TypeScript imported from pkg/.
 # Without it, tsx loads those modules as CommonJS and named imports fail.
 COPY package.json ./package.json
