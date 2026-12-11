@@ -94,6 +94,7 @@ export class ExtensionService {
   private installedExtensionsCache: InstalledExtension[] | undefined;
   private installedExtensionsCacheAt = 0;
   private installedExtensionsFlight: Promise<InstalledExtension[]> | undefined;
+  private installedExtensionsGeneration = 0;
 
   constructor() {
     // Constructor doesn't load, call initialize() later
@@ -269,13 +270,31 @@ export class ExtensionService {
 
   private refreshInstalledExtensions(): Promise<InstalledExtension[]> {
     if (this.installedExtensionsFlight) return this.installedExtensionsFlight;
-    this.installedExtensionsFlight = this.loadInstalledExtensions().then(result => {
-      // Empty is a valid result; retain it as the last-known-good snapshot too.
-      this.installedExtensionsCache = result;
-      this.installedExtensionsCacheAt = Date.now();
+
+    const generation = this.installedExtensionsGeneration;
+    let flight: Promise<InstalledExtension[]>;
+
+    flight = this.loadInstalledExtensions().then(result => {
+      // A response started before uninstall must not repopulate the cleared cache.
+      if (generation === this.installedExtensionsGeneration) {
+        // Empty is a valid result; retain it as the last-known-good snapshot too.
+        this.installedExtensionsCache = result;
+        this.installedExtensionsCacheAt = Date.now();
+      }
       return result;
-    }).finally(() => { this.installedExtensionsFlight = undefined; });
-    return this.installedExtensionsFlight;
+    }).finally(() => {
+      if (this.installedExtensionsFlight === flight) this.installedExtensionsFlight = undefined;
+    });
+    this.installedExtensionsFlight = flight;
+
+    return flight;
+  }
+
+  private invalidateInstalledExtensionsCache(): void {
+    this.installedExtensionsGeneration += 1;
+    this.installedExtensionsCache = undefined;
+    this.installedExtensionsCacheAt = 0;
+    this.installedExtensionsFlight = undefined;
   }
 
   private async loadInstalledExtensions(): Promise<InstalledExtension[]> {
@@ -473,6 +492,7 @@ export class ExtensionService {
         return { ok: false, error: message };
       }
 
+      this.invalidateInstalledExtensionsCache();
       console.info(`[ExtensionService] Uninstalled extension ${ id }`);
 
       return { ok: true };

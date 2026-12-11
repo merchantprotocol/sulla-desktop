@@ -25,6 +25,13 @@ import type { IntegrationPackage, IntegrationSignatureVerifier } from '@pkg/agen
 
 export type InstallableKind = 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe';
 
+/** Marketplace bundles never publish Python bytecode or its cache directory. */
+export class MarketplaceBundleFilePolicy {
+  static isGeneratedCacheFile(filePath: string): boolean {
+    return filePath.split('/').some(part => part === '__pycache__') || filePath.endsWith('.pyc');
+  }
+}
+
 /**
  * Post-commit hints to the suggestion index. The publisher is injected (tests
  * pass their own); the default broadcasts on the app's Redis channel, which
@@ -130,9 +137,9 @@ export function readBundleFiles(root: string): Record<string, StoredFile> {
   const files: Record<string, StoredFile> = {};
   const walk = (directory: string, prefix = '') => {
     for (const entry of fs.readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (entry.name === '.marketplace.json' || entry.name === '.git' || entry.name === 'node_modules') continue;
       const absolute = path.join(directory, entry.name);
       const relative = prefix ? `${ prefix }/${ entry.name }` : entry.name;
+      if (entry.name === '.marketplace.json' || entry.name === '.git' || entry.name === 'node_modules' || MarketplaceBundleFilePolicy.isGeneratedCacheFile(relative)) continue;
       if (entry.isDirectory()) walk(absolute, relative);
       else if (entry.isFile()) {
         const data = fs.readFileSync(absolute);

@@ -272,13 +272,44 @@ async markTaskPromoted(jobId: string, taskIndex: number): Promise<AgentJobTask |
   return job?.tasks[taskIndex];
 }
 
-async failJob(jobId: string, error: string): Promise<void> {
+/** Fail a whole job, or only taskIndex when one task's recovery failed. */
+async failJob(jobId: string, error: string, taskIndex?: number): Promise<void> {
+  if (taskIndex !== undefined) {
+    await this.failTask(jobId, taskIndex, error);
+    return;
+  }
   if (this.states.hasPendingTerminalWrite(jobId)) return;
   this.runtime.abortScopes.delete(jobId); this.wrapUp.jobSettled(jobId);
   await this.states.mutateJob(jobId, current => ['completed','stopped'].includes(current.status) ? undefined : { ...current, status: 'failed', finishedAt: current.finishedAt ?? this.clock.now().getTime(), error,
     tasks: current.tasks.map(task => ['running','queued','parked','error'].includes(task.status) ? { ...task,
       status: task.acceptedResult ? task.acceptedResult.status : 'error', finishedAt: task.finishedAt ?? this.clock.now().getTime(),
       completion: task.acceptedResult ?? task.completion ?? { label: task.label ?? task.agentId, status: 'error', output: error, threadId: task.threadId ?? '', contract: task.contract?.name ?? 'result' } } : task) });
+}
+
+/** Fail one task without erasing the live state of its siblings. */
+private async failTask(jobId: string, taskIndex: number, error: string): Promise<void> {
+  let recorded = false;
+  const job = await this.states.mutateJob(jobId, current => {
+    const task = current.tasks[taskIndex];
+    if (!task || task.completion || task.acceptedResult || ['completed', 'stopped'].includes(current.status) ||
+      !['queued', 'running', 'parked', 'blocked'].includes(task.status)) return undefined;
+
+    recorded = true;
+    return this.withTaskCompletion(current, taskIndex, {
+      label: task.label || task.agentId,
+      status: 'error',
+      output: error,
+      threadId: task.threadId ?? '',
+      contract: task.contract?.name ?? 'result',
+    });
+  });
+  if (!recorded) return;
+  this.wrapUp.taskSettled(jobId, taskIndex);
+  if (job?.status === 'failed' && !job.error) {
+    await this.states.mutateJob(jobId, current => current.status === 'failed' && !current.error
+      ? { ...current, error }
+      : undefined);
+  }
 }
 
 /** Persist and mirror one deduplicated late-child notice on its terminal owner. */

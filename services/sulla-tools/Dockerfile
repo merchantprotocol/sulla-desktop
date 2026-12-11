@@ -25,9 +25,12 @@ COPY pkg/sulla-desktop/config/primaryColor.ts ./pkg/sulla-desktop/config/primary
 # The startup migrations share the built-in agent rename table with Desktop.
 COPY pkg/sulla-desktop/shared/agentJobNames.ts ./pkg/sulla-desktop/shared/agentJobNames.ts
 # Dependency-free modules the Files read tools import (FilesListingPager ships with agent/ above). Copy exact files only;
-# the rest of shared/ and main/ stay out of the container.
+# unrelated shared/ and main/ modules stay out of the container.
 COPY pkg/sulla-desktop/shared/providerCliUpdateAuthority.ts ./pkg/sulla-desktop/shared/providerCliUpdateAuthority.ts
 COPY pkg/sulla-desktop/shared/filesReferences.ts ./pkg/sulla-desktop/shared/filesReferences.ts
+# Completion recovery lazily imports the agent job registry, whose repository uses AgentResultCard.
+# Copy its owning directory so adjacent result-card dependencies stay in sync with the image.
+COPY pkg/sulla-desktop/shared/agentResults ./pkg/sulla-desktop/shared/agentResults
 # Preserve the root ESM package boundary for TypeScript imported from pkg/.
 # Without it, tsx loads those modules as CommonJS and named imports fail.
 COPY package.json ./package.json
@@ -48,6 +51,9 @@ RUN env -u SULLA_DATABASE_URL NODE_ENV=production node --import tsx --input-type
 RUN ./node_modules/.bin/tsx -e "import('/app/pkg/sulla-desktop/main/firstRun/pendingCredentials.ts').then(m=>{if(m.getPendingCredential('grok')!==undefined||m.hasPendingCredential('grok'))process.exit(1)})"
 # Loading the container's tool approval registration must not arm Desktop's agent completion recovery sweep.
 RUN ./node_modules/.bin/tsx -e "import('./services/sulla-tools/src/toolDecisionPortRegistration.ts').then(async()=>{const{agentCompletionProvider}=await import('./pkg/sulla-desktop/agent/app/Providers/AgentCompletionServiceProvider.ts');if(agentCompletionProvider.recovery.isRunning())process.exit(1)})"
+# Completion recovery loads the job registry lazily. Exercise that real import graph during the image build
+# so missing runtime modules fail the image workflow instead of recurring in production sweeps.
+RUN ./node_modules/.bin/tsx -e "import('./pkg/sulla-desktop/agent/tools/agents/jobRegistry.ts').then(({getPendingCompletions})=>{if(typeof getPendingCompletions!=='function')throw new Error('jobRegistry recovery import did not resolve')}).catch(error=>{console.error(error);process.exit(1)})"
 # Import the real catalog entrypoint so every manifest/registry dependency must
 # resolve while the image is built, rather than failing later in production.
 RUN ./node_modules/.bin/tsx -e "import('./services/sulla-tools/src/catalog.ts').then(({initializeCatalog})=>initializeCatalog())"
