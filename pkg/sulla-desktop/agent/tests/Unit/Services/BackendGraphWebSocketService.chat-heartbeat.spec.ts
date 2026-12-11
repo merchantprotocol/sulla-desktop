@@ -1,10 +1,3 @@
-File: pkg/sulla-desktop/agent/tests/Unit/Services/BackendGraphWebSocketService.chat-heartbeat.spec.ts
-Size: 25918 bytes
-SHA: 0b445319a7a325991c7a423d563928e9d566fbbc
-Encoding: base64
-Ref: epic/silent-turn-loops
-
-Content:
 // Sulla Desktop · https://sulladesktop.com
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
