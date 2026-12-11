@@ -12,7 +12,6 @@ import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
 
 import { describe, expect, it, vi } from 'vitest';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 
 import { LocalVaultBrokerClientSupport } from '../../../../vault-broker/LocalVaultBrokerClientSupport';
 import { BrokerCredentialFields } from '../../../../../../services/sulla-vault/src/localAuthority/BrokerCredentialFields';
@@ -873,7 +872,10 @@ describe('Clerk guarded egress', () => {
     // risk: irreversible production write from a live container caller
     const host = new MCPServerHost();
     const name = 'clerk_update_user';
-    const state = { metadata: { agentId: context.agent_id, threadId: context.thread_id, allowedToolNames: [name] } } as BaseThreadState;
+    const state = { metadata: {
+      agentId: context.agent_id, threadId: context.thread_id, allowedToolNames: [name],
+      ...(mode === 'container' ? { agent: { tools: [name] } } : {}),
+    } } as BaseThreadState;
     const binding: AgentContainerRuntimeBinding | undefined = mode === 'container' ? {
       podId: 'test-pod', subject: context.sub, agentId: context.agent_id, threadId: context.thread_id,
       jobId: context.job_id!, taskIndex: 0, deviceId: 'device', workspacePath: '/fixture',
@@ -887,14 +889,8 @@ describe('Clerk guarded egress', () => {
     if (issuer) issuer.issue(id);
     const session = host.getToolSession(id)!;
     toolRegistry.registerManifests(clerkToolManifests);
-    const originalRegisterTool = (McpServer.prototype as any).registerTool;
-    let handler: ((input: unknown, extra: unknown) => Promise<any>) | undefined;
-    const registerToolSpy = vi.spyOn(McpServer.prototype as any, 'registerTool').mockImplementation(function(this: any, ...args: any[]) {
-      if (args[0] === 'sulla_tool') handler = args.at(-1) as typeof handler;
-      return originalRegisterTool.apply(this, args);
-    });
-    try { (host as any).buildMcpServer(session) } finally { registerToolSpy.mockRestore() }
-    if (!handler) throw new Error('MCP server did not register the session-bound sulla_tool handler.');
+    const handler = (host as any).buildMcpServer(session)._registeredTools.sulla_tool.handler as
+      (input: unknown, extra: unknown) => Promise<any>;
     const f = fixture();
     const execute = acceptBrokerRequests(f);
     const broker = vi.spyOn(configuredVaultBrokerProvider, 'requireConfiguredCredentialBroker').mockReturnValue(f.broker);
@@ -1136,7 +1132,8 @@ describe('Clerk guarded egress', () => {
       operation: 'clerk.backend', method: 'POST', clerk: { environment: 'production', confirm: false },
     });
 
-    expect(f.send).toHaveBeenCalledOnce();
+    // acceptance D1: removing the owner tap does not imply a transport send here; the broker is mocked at execute.
+    expect(f.send).not.toHaveBeenCalled();
 
     const proxy = new ClerkApiRoute(() => f.client, (_request, _name, signal) => Promise.resolve({ ...f.caller, signal }));
     const directResponse = proxyResponse();
@@ -1144,7 +1141,7 @@ describe('Clerk guarded egress', () => {
     expect(directResponse.status).toHaveBeenCalledWith(200);
     expect(directResponse.json).toHaveBeenCalledWith({ success: true, status: 200, result: {} });
     expect(execute).toHaveBeenCalledTimes(2);
-    expect(f.send).toHaveBeenCalledTimes(2);
+    expect(f.send).not.toHaveBeenCalled();
     expect(f.decide).not.toHaveBeenCalled();
   });
 
