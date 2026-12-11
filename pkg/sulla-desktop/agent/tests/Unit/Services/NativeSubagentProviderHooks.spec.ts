@@ -6,8 +6,11 @@ import { antigravityToolProtocol } from '../../../languagemodels/antigravityTool
 import { NativeSubagentToolClassifier } from '../../../languagemodels/NativeSubagentToolClassifier';
 import { NativeSubagentTurnTracker } from '../../../languagemodels/NativeSubagentTurnTracker';
 
-function promptingAntigravityProtocol() {
-  const protocol = antigravityToolProtocol({ mcpSession: { url: 'http://127.0.0.1:1/mcp', header: 'synthetic' } } as any, 'synthetic prompt', () => {}, () => {});
+function promptingAntigravityProtocol(containerized = false) {
+  const protocol = antigravityToolProtocol({
+    mcpSession: { url: 'http://127.0.0.1:1/mcp', header: 'synthetic' },
+    ...(containerized ? { containerRuntime: { mcpUrl: 'http://127.0.0.1:2/mcp', workspaceRoot: '/workspace' } } : {}),
+  } as any, 'synthetic prompt', () => {}, () => {});
   protocol.start();
   protocol.receive({ jsonrpc: '2.0', id: 1, result: { agentCapabilities: { mcpCapabilities: { http: true } } } });
   protocol.receive({ jsonrpc: '2.0', id: 2, result: { sessionId: 'session' } });
@@ -19,20 +22,42 @@ const toolCall = (status: string, extra: Record<string, unknown> = {}) => ({ met
 } } });
 
 describe('native sub-agent provider hooks', () => {
-  it('passes only label fields with Antigravity tool-call start events, never the prompt', () => {
-    const protocol = promptingAntigravityProtocol();
-    const started = protocol.receive(toolCall('in_progress', {
-      rawInput: { ToolName: 'invoke_subagent', subagent_type: 'Explore', description: 'Inspect code', prompt: 'SYNTHETIC_SECRET' },
-    }));
+  it('never marks a policy-denied Antigravity invoke_subagent as a sub-agent, in or out of a container', () => {
+    for (const containerized of [false, true]) {
+      const started = promptingAntigravityProtocol(containerized).receive(toolCall('in_progress', {
+        rawInput: { ToolName: 'invoke_subagent', subagent_type: 'Explore', description: 'Inspect code', prompt: 'SYNTHETIC_SECRET' },
+      }));
+      expect(started.toolState).toMatchObject({ toolUseId: 'call-1', toolName: 'invoke_subagent', status: 'started' });
+      expect(started.toolState).not.toHaveProperty('subagent');
+    }
+  });
 
-    expect(started.toolState).toMatchObject({ toolUseId: 'call-1', toolName: 'invoke_subagent', status: 'started', input: { subagent_type: 'Explore', description: 'Inspect code' } });
-    expect(new NativeSubagentToolClassifier().classify('antigravity', started.toolState!.toolName, started.toolState!.input))
-      .toMatchObject({ role: 'Explore', label: 'Inspect code' });
+  it('marks an allowed container sub-agent call with label fields only, never the prompt, and only on start', () => {
+    const protocol = promptingAntigravityProtocol(true);
+    const started = protocol.receive(toolCall('in_progress', {
+      rawInput: { ToolName: 'run_subagent', role: 'Reviewer', description: 'Review diff', prompt: 'SYNTHETIC_SECRET' },
+    }));
+    expect(started.toolState).toMatchObject({ toolName: 'run_subagent', status: 'started', subagent: { role: 'Reviewer', description: 'Review diff' } });
+    expect(new NativeSubagentToolClassifier().classify('antigravity', started.toolState!.toolName, started.toolState!.subagent))
+      .toMatchObject({ role: 'Reviewer', label: 'Review diff' });
     expect(JSON.stringify(started.toolState)).not.toContain('SYNTHETIC_SECRET');
+
+    const unrelated = protocol.receive({ ...toolCall('in_progress', { rawInput: { ToolName: 'run_command', description: 'ls' } }) });
+    expect(unrelated.toolState).not.toHaveProperty('subagent');
 
     const finished = protocol.receive(toolCall('failed'));
     expect(finished.toolState).toMatchObject({ toolUseId: 'call-1', status: 'failed' });
-    expect(finished.toolState).not.toHaveProperty('input');
+    expect(finished.toolState).not.toHaveProperty('subagent');
+  });
+
+  it('never registers a call the provider tool policy denies', () => {
+    const registry = new NativeSubagentActivityRegistry(() => 1);
+    const tracker = new NativeSubagentTurnTracker(registry, new NativeSubagentToolClassifier(), 'claude-code', 'thread', 'turn', name => name !== 'Task');
+    tracker.onStart('denied', 'Task', { subagent_type: 'Plan' });
+    tracker.onEnd('denied', true);
+    tracker.onStart('allowed', 'Agent', { subagent_type: 'Explore' });
+
+    expect(registry.list().map(row => [row.invocationId, row.state])).toEqual([['allowed', 'working']]);
   });
 
   it('tracks a provider turn: start, error result, and turn-end settlement of anything still working', () => {
@@ -67,7 +92,7 @@ describe('native sub-agent provider hooks', () => {
     expect(registry.list().map(row => [row.invocationId, row.state])).toEqual([['a', 'working']]);
   });
 
-  it('settles a turn as done, stopped when aborted, or failed when the provider run rejects', async() => {
+  it('settles results it never saw as stopped when the turn resolves or aborts, and failed when the run rejects', async() => {
     const registry = new NativeSubagentActivityRegistry(() => 1);
     const tracker = (turnId: string) => {
       const turn = new NativeSubagentTurnTracker(registry, new NativeSubagentToolClassifier(), 'cli', 'thread', turnId);
@@ -81,6 +106,6 @@ describe('native sub-agent provider hooks', () => {
     await expect(tracker('abort').run(aborted.signal, Promise.reject(new Error('aborted')))).rejects.toThrow('aborted');
     await expect(tracker('crash').run(undefined, Promise.reject(new Error('exit 1')))).rejects.toThrow('exit 1');
 
-    expect(registry.list().map(row => [row.invocationId, row.state])).toEqual([['ok', 'done'], ['abort', 'stopped'], ['crash', 'failed']]);
+    expect(registry.list().map(row => [row.invocationId, row.state])).toEqual([['ok', 'stopped'], ['abort', 'stopped'], ['crash', 'failed']]);
   });
 });

@@ -2,7 +2,7 @@
 import { computed, getCurrentScope, onScopeDispose, readonly, ref, shallowReactive, shallowRef, watch, type ComputedRef, type InjectionKey, type Ref } from 'vue';
 
 import type { DecisionRecord } from '@pkg/shared/decisions';
-import type { AgentStateSnapshot } from '@pkg/shared/agentState/AgentStateSnapshot';
+import { isNativeSubagentRow, type AgentStateSnapshot } from '@pkg/shared/agentState/AgentStateSnapshot';
 import type { AgentTraceHistoryData } from '@pkg/agent/app/Services/AgentTraceHistory';
 import { AgentStateSnapshotRevisionOrder } from '@pkg/services/agentState/AgentStateSnapshotRevisionOrder';
 import {
@@ -266,7 +266,8 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
 
   const loadHistory = (agent: PresentedThreadAgent, threadId: string): void => {
     const load = sources.traceHistory;
-    if (!load) return;
+    // Provider-native rows have no Sulla job, so there is no history to read.
+    if (!load || isNativeSubagentRow(agent.row)) return;
     const key = `${agent.row.jobId}:${agent.row.taskIndex}`;
     if (historyPending.has(key)) { historyRefreshQueued.add(key); return; }
     historyPending.add(key);

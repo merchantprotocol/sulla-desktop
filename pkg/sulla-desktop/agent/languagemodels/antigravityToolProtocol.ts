@@ -180,10 +180,13 @@ export function antigravityToolProtocol(
         ? rawOutput.length
         : rawOutput !== undefined && rawOutput !== null ? JSON.stringify(rawOutput).length : 0;
       if (status !== 'started') toolInputs.delete(toolUseId);
-      // Label-only allowlist so native sub-agent rows can be named without carrying prompts.
-      const labelInput = status === 'started' ? NativeSubagentToolClassifier.labelInput(input) : undefined;
+      // Only a native sub-agent call this policy lets run becomes a chart row; denied calls never ran.
+      const subagent = status === 'started' && containerIsolated && !CONTAINER_DISALLOWED_TOOLS.includes(toolName)
+        && new NativeSubagentToolClassifier().classify('antigravity', toolName, input)
+        ? NativeSubagentToolClassifier.labelInput(input) ?? {}
+        : undefined;
       return {
-        toolState: { toolUseId, toolName, status, ...(labelInput ? { input: labelInput } : {}) },
+        toolState: { toolUseId, toolName, status, ...(subagent ? { subagent } : {}) },
         toolEvent: status === 'started' ? undefined : {
           toolUseId,
           toolName,

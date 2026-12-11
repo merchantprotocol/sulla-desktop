@@ -18,10 +18,12 @@ export class NativeSubagentTurnTracker {
     private readonly provider: NativeSubagentProvider,
     private readonly threadId: string | undefined,
     readonly turnId: string = randomUUID(),
+    /** Provider tool policy: a call the provider will deny never runs, so it never becomes a row. */
+    private readonly allowed: (toolName: string) => boolean = () => true,
   ) {}
 
   onStart(toolUseId: string | undefined, toolName: string | undefined, input: unknown): void {
-    if (!this.threadId || !toolUseId) return;
+    if (!this.threadId || !toolUseId || !toolName || !this.allowed(toolName)) return;
     const descriptor = this.classifier.classify(this.provider, toolName, input);
     if (!descriptor) return;
     this.tracked.add(toolUseId);
@@ -33,11 +35,11 @@ export class NativeSubagentTurnTracker {
     this.registry.complete(this.threadId, toolUseId, isError ? 'failed' : 'done');
   }
 
-  /** Await a provider turn and settle its rows however it ends: done, stopped (aborted) or failed. */
+  /** Await a provider turn and settle rows it never reported a result for: stopped (outcome unknown) or failed when the turn errored. */
   async run<T>(signal: AbortSignal | undefined, turn: Promise<T>): Promise<T> {
     try {
       const result = await turn;
-      this.settle('done');
+      this.settle('stopped');
       return result;
     } catch (error) {
       this.settle(signal?.aborted ? 'stopped' : 'failed');

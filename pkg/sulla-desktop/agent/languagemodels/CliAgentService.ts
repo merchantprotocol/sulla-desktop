@@ -58,8 +58,8 @@ export interface CliAgentEventResult {
     toolName:  string;
     /** Anything but 'started' means the call is over (succeeded, failed or was cancelled). */
     status:    'started' | 'completed' | 'failed' | 'error' | 'cancelled';
-    /** Allowlisted label fields (never prompts) for provider-native sub-agent tracking. */
-    input?:    Record<string, string>;
+    /** Set only on the start of a native sub-agent call the provider's policy allows: label fields, never prompts. */
+    subagent?: Record<string, string>;
   };
   error?: string;
   failureEvidence?: ModelCliProviderEvidence;
@@ -585,7 +585,7 @@ export class CliAgentService extends BaseLanguageModel {
         if (event.toolState?.toolUseId) {
           if (this.spec.avoidReplayAfterTools) sawToolExecution = true;
           // A failed, errored or cancelled call is over too; only 'started' holds the run open.
-          if (event.toolState.status === 'started') nativeSubagents.onStart(event.toolState.toolUseId, event.toolState.toolName, event.toolState.input);
+          if (event.toolState.status === 'started') { if (event.toolState.subagent) nativeSubagents.onStart(event.toolState.toolUseId, event.toolState.toolName, event.toolState.subagent) }
           else nativeSubagents.onEnd(event.toolState.toolUseId, event.toolState.status !== 'completed');
           if (event.toolState.status !== 'started') liveness.toolFinished(event.toolState.toolUseId);
           else {

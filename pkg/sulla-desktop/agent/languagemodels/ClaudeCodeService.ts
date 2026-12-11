@@ -57,6 +57,7 @@ import { ClaudeSteerAdmission } from './ClaudeSteerAdmission';
 import { UsageRecorder } from './UsageRecorder';
 import { CliTranscriptRecorder, type CliTranscriptLogger } from './CliTranscriptRecorder';
 import { NativeSubagentToolClassifier } from './NativeSubagentToolClassifier';
+import { BASE_DISALLOWED_TOOLS } from './claudeToolPolicy';
 import { NativeSubagentTurnTracker } from './NativeSubagentTurnTracker';
 import { NativeSubagentActivity } from '../app/Services/NativeSubagentActivityRegistry';
 
@@ -73,6 +74,9 @@ import { SuspendAwareClockFactory } from '../services/SuspendAwareClock';
 import { providerBridgeActivity } from '../../vault-broker/ProviderBridgeActivity';
 import { currentAgentContainerRuntime } from '../services/AgentContainerRuntimeRegistry';
 import paths from '@pkg/utils/paths';
+
+/** Claude Code tools denied on every spawn; a denied Agent/Task call never runs, so it never becomes a chart row. */
+const CLAUDE_DISALLOWED_TOOL_NAMES: ReadonlySet<string> = new Set(BASE_DISALLOWED_TOOLS.split(/\s+/).filter(Boolean));
 
 const log = Logging.background;
 
@@ -1167,7 +1171,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     let holding = false;
     // Provider-native Agent/Task calls become rows in the activity chart, settled when this turn ends.
     const nativeSubagents = new NativeSubagentTurnTracker(NativeSubagentActivity.shared, new NativeSubagentToolClassifier(),
-      'claude-code', task?.threadId ?? options.state?.metadata?.threadId ?? convId);
+      'claude-code', task?.threadId ?? options.state?.metadata?.threadId ?? options.conversationId, undefined,
+      toolName => !CLAUDE_DISALLOWED_TOOL_NAMES.has(toolName));
 
     try {
       return await nativeSubagents.run(options.signal, new Promise<{ text: string; usage?: any; reportedModel?: string }>((resolve, reject) => {

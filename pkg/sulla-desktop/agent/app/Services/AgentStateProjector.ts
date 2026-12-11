@@ -11,7 +11,7 @@ import { describeHungTool } from '../../services/RunLivenessClock';
 import type { AgentRuntimeLiveness } from './AgentRuntimeLiveness';
 import type { NativeSubagentEntry } from './NativeSubagentActivityRegistry';
 import type { AgentStateService } from './AgentStateService';
-import type { AgentStateRow, AgentStateSnapshot, AgentRowState } from '../../../shared/agentState/AgentStateSnapshot';
+import { NATIVE_SUBAGENT_ROW_PREFIX, type AgentStateRow, type AgentStateSnapshot, type AgentRowState } from '../../../shared/agentState/AgentStateSnapshot';
 import type { AgentJob, AgentJobTask } from '../../tools/agents/jobRegistry';
 
 /** Derived presentation state. Durable task status remains the lifecycle contract. */
@@ -153,12 +153,18 @@ export class AgentStateProjector {
   /** Native rows nest under the Sulla task that owns their thread, else under that chat; they can never be stopped, messaged or opened. */
   private nativeSubagentRows(jobRows: readonly AgentStateRow[], now: number): AgentStateRow[] {
     if (!this.nativeSubagents) return [];
-    const ownerByThread = new Map(jobRows.filter(row => row.threadId).map(row => [row.threadId as string, row]));
+    const ownerByThread = new Map<string, AgentStateRow>();
+    for (const row of jobRows) {
+      if (!row.threadId) continue;
+      // Several task rows can share a thread: prefer the live one, else the newest.
+      const current = ownerByThread.get(row.threadId);
+      if (!current || row.canStop || !current.canStop) ownerByThread.set(row.threadId, row);
+    }
     const rows: AgentStateRow[] = [];
     for (const entry of this.nativeSubagents.list()) {
       if (entry.endedAt !== null && now - entry.endedAt > this.config.terminalTtlMs) continue;
       const owner = ownerByThread.get(entry.threadId);
-      const key = `native-subagent:${ entry.threadId }:${ entry.invocationId }`;
+      const key = `${ NATIVE_SUBAGENT_ROW_PREFIX }${ entry.threadId }:${ entry.invocationId }`;
       rows.push({ key, jobId: key, taskIndex: 0,
         parentJobId: owner?.jobId ?? null, parentTaskIndex: owner?.taskIndex ?? null,
         rootThreadId: owner?.rootThreadId ?? entry.threadId, parentThreadId: entry.threadId, threadId: null,

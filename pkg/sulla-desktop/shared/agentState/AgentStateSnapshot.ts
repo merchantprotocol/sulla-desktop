@@ -110,6 +110,10 @@ export interface AgentActionResult {
   snapshot?: AgentStateSnapshot;
 }
 
+/** Row-key prefix for provider-native sub-agents: read-only rows with no Sulla job behind them. */
+export const NATIVE_SUBAGENT_ROW_PREFIX = 'native-subagent:';
+export function isNativeSubagentRow(row: Pick<AgentStateRow, 'key'>): boolean { return typeof row?.key === 'string' && row.key.startsWith(NATIVE_SUBAGENT_ROW_PREFIX) }
+
 /** IPC channel names. */
 export const AGENT_STATE_SNAPSHOT_CHANNEL = 'agents:state-snapshot'; // invoke → AgentStateSnapshot
 export const AGENT_STATE_CHANGED_EVENT = 'agents:state-changed'; // main → renderer push, payload AgentStateSnapshot
