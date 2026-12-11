@@ -4,9 +4,10 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { AgentRowState } from '@pkg/shared/agentState/AgentStateSnapshot';
-import type { Message, StreamingMessage } from '../../models/Message';
+import type { Message, StreamingMessage, ToolMessage } from '../../models/Message';
 import type { ReportingLevel } from '../../models/ReportingLevel';
 import type { RunState } from '../../models/RunState';
+import { isRunning } from '../../models/RunState';
 import { TranscriptReporting } from './toolGroups';
 import { TypingIndicatorState, type TypingIndicatorAgent, type TypingIndicatorInput } from './TypingIndicatorState';
 import type { ChatStallTraceSource } from '@pkg/agent/services/ChatStallTraceRecorder';
@@ -52,11 +53,16 @@ export class TypingIndicatorInputBuilder {
     const { runState, remoteRunning } = source;
     const currentTurn = this.currentTurn(source.messages);
     const streaming = currentTurn.filter((message): message is StreamingMessage => message.kind === 'streaming');
+    const runningTool = [...currentTurn].reverse().find((message): message is ToolMessage => message.kind === 'tool' && message.status === 'running');
+    const activeToolName = runState.phase === 'tool'
+      ? runState.tool
+      : runningTool ? (runningTool.recordedToolName || runningTool.tool) : null;
     const agents = source.agents.map(agent => this.agent(agent));
     const runAt = 'startedAt' in runState ? runState.startedAt : 'at' in runState ? runState.at : 0;
     const activityCandidates: Array<{ at: number; source: ChatStallTraceSource }> = [
       { at: runAt, source: 'root_turn' },
       { at: source.threadUpdatedAt, source: 'chat_activity' },
+      ...(runningTool ? [{ at: runningTool.createdAt, source: 'tool_start' as const }] : []),
       ...source.agents.flatMap(agent => [
         TypingIndicatorState.timestamp(agent.row.lastActivityAt),
         TypingIndicatorState.timestamp(agent.row.lastCheckinAt),
@@ -66,6 +72,8 @@ export class TypingIndicatorInputBuilder {
     const lastActivity = activityCandidates.reduce((latest, candidate) => candidate.at > latest.at ? candidate : latest,
       { at: 0, source: 'unknown' as const });
     const activityAt = lastActivity.at;
+    const needsRunStateVerification = !remoteRunning && isRunning(runState)
+      && this.finalReplyAwaitingIdle(currentTurn, source, runAt);
     const currentUserMessage = [...source.messages].reverse().find(message => message.kind === 'user');
     const clientRunId = runState.phase === 'thinking' || runState.phase === 'tool' || runState.phase === 'streaming' || runState.phase === 'awaiting_approval'
       ? String(runState.messageId)
@@ -73,12 +81,14 @@ export class TypingIndicatorInputBuilder {
     const activityKey = JSON.stringify([
       source.threadId, runState.phase, runAt, remoteRunning,
       runState.phase === 'tool' ? runState.tool : '',
+      runningTool?.id ?? '', activeToolName ?? '',
       source.threadUpdatedAt,
       agents.map(agent => [agent.key, agent.activityKey]),
       streaming.map(message => [message.id, message.text.length]),
     ]);
     return {
       runState,
+      activeToolName,
       remoteRunning,
       agents,
       waiting: source.waiting,
@@ -86,6 +96,7 @@ export class TypingIndicatorInputBuilder {
       streamingTextVisible: this.reporting.showsStreamingText(source.reportingLevel),
       finalReply: !remoteRunning && (TypingIndicatorState.hasTerminalReply(currentTurn, runState) ||
         this.hasVisibleFinalReply(currentTurn, source.reportingLevel)),
+      needsRunStateVerification,
       retryAvailable: source.retryAvailable,
       activityAt,
       ...(clientRunId ? { clientRunId } : {}),
@@ -103,6 +114,18 @@ export class TypingIndicatorInputBuilder {
     if (this.reporting.showsStreamingText(level)) return false;
     const last = currentTurn[currentTurn.length - 1];
     return last?.kind === 'sulla' && last.replyDisposition === 'final';
+  }
+
+  private finalReplyAwaitingIdle(currentTurn: readonly Message[], source: TypingIndicatorSource, runAt: number): boolean {
+    const last = currentTurn[currentTurn.length - 1];
+    if (last?.kind !== 'sulla' || last.replyDisposition !== 'final') return false;
+    const sameStreamMessage = source.runState.phase === 'streaming' && source.runState.messageId === last.id;
+    if (runAt > last.createdAt && runAt > 0 && !sameStreamMessage) return false;
+    return !source.agents.some(agent => agent.state === 'working' && [
+      TypingIndicatorState.timestamp(agent.row.lastActivityAt),
+      TypingIndicatorState.timestamp(agent.row.lastCheckinAt),
+      TypingIndicatorState.timestamp(agent.row.toolInFlight?.since),
+    ].some(at => at > last.createdAt));
   }
 
   /** Messages after the latest user message. */

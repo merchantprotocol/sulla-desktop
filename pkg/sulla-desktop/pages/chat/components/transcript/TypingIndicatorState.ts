@@ -12,6 +12,7 @@ import { asMessageId } from '../../types/chat';
 import type { ChatStallTraceIndicator, ChatStallTraceSource } from '@pkg/agent/services/ChatStallTraceRecorder';
 
 export type TypingIndicatorKind = 'hidden' | 'running' | 'streaming' | 'tool' | 'parked' | 'stalled' | 'error' | 'stopped';
+export type TypingIndicatorStalledPhase = 'tool' | 'thinking' | 'streaming' | 'remote' | null;
 
 export interface TypingIndicatorAgent {
   readonly key: string;
@@ -24,6 +25,8 @@ export interface TypingIndicatorAgent {
 
 export interface TypingIndicatorInput {
   readonly runState: RunState;
+  /** Active tool projected from either the run phase or the latest running tool card. */
+  readonly activeToolName?: string | null;
   /** A remote/mobile-driven run is live; it counts as running even though the local runState is idle. */
   readonly remoteRunning?: boolean;
   readonly agents: readonly TypingIndicatorAgent[];
@@ -38,6 +41,8 @@ export interface TypingIndicatorInput {
   readonly streamingTextVisible: boolean;
   /** A terminal assistant reply for the latest user turn is already in the transcript. */
   readonly finalReply: boolean;
+  /** A final reply is visible while local UI state still says the root run is active. */
+  readonly needsRunStateVerification?: boolean;
   readonly retryAvailable: boolean;
   /** Best event time from the root controller, transcript, or scoped agent projection. */
   readonly activityAt: number;
@@ -60,6 +65,10 @@ export interface TypingIndicatorSnapshot {
   agents: readonly TypingIndicatorAgent[];
   retryAvailable: boolean;
   errorMessage: string | null;
+  /** Active phase that crossed its phase-specific quiet threshold. */
+  stalledPhase: TypingIndicatorStalledPhase;
+  /** Timestamp of the last real run/token/agent activity, or 0 when none is known. */
+  lastActivityAt: number;
 }
 
 export interface TypingIndicatorClock {
@@ -87,8 +96,23 @@ export const browserTypingIndicatorClock: TypingIndicatorClock = {
 
 /** Derives the approved thread-tail indicator from live controller and scoped-agent state. */
 export class TypingIndicatorState {
-  /** The approved typing-indicator mockup marks a no-event loop stalled at 60 seconds. */
+  /** Compatibility threshold retained for call-sites that need a single default. */
   static readonly stalledAfterMs = 60_000;
+  /** A visible stream that has stopped advancing is stalled after one minute. */
+  static readonly streamingStalledAfterMs = 60_000;
+  /** Thinking and remote execution can legitimately spend longer between visible events. */
+  static readonly thinkingStalledAfterMs = 120_000;
+  /** Tool calls get the longest quiet window because some tools block on external work. */
+  static readonly toolStalledAfterMs = 180_000;
+
+  static formatQuietDuration(ms: number): string {
+    const safeMs = Number.isFinite(ms) ? Math.max(0, ms) : 0;
+    if (safeMs < 60_000) return `${Math.max(1, Math.floor(safeMs / 1_000))}s`;
+    const totalMinutes = Math.floor(safeMs / 60_000);
+    const hours = Math.floor(totalMinutes / 60);
+    const minutes = totalMinutes % 60;
+    return hours ? `${hours}h${minutes ? ` ${minutes}m` : ''}` : `${totalMinutes}m`;
+  }
 
   /** A reply closes the current turn only when it is last and the root run is terminal. */
   static hasTerminalReply(currentTurn: readonly Message[], runState: RunState): boolean {
@@ -105,13 +129,15 @@ export class TypingIndicatorState {
 
   private readonly mutable: TypingIndicatorSnapshot = reactive({
     kind: 'hidden', shouldRender: false, waitingFallbackVisible: false, bubbleVisible: false, toolName: null,
-    agents: [], retryAvailable: false, errorMessage: null,
+    agents: [], retryAvailable: false, errorMessage: null, stalledPhase: null, lastActivityAt: 0,
   }) as TypingIndicatorSnapshot;
   readonly state = readonly(this.mutable) as Readonly<TypingIndicatorSnapshot>;
 
   private input: TypingIndicatorInput | null = null;
   private activityKey: string | null = null;
   private lastActivityAt = 0;
+  private hasKnownActivity = false;
+  private stallAnchorAt = 0;
   private stallTimer: unknown = null;
   private remoteRunSince: number | null = null;
 
@@ -123,8 +149,19 @@ export class TypingIndicatorState {
   update(input: TypingIndicatorInput): void {
     if (input.activityKey !== this.activityKey) {
       const now = this.clock.now();
-      const sourceAt = Number.isFinite(input.activityAt) && input.activityAt > 0 ? input.activityAt : now;
-      this.lastActivityAt = this.activityKey === null ? sourceAt : Math.max(sourceAt, now);
+      const sourceAt = Number.isFinite(input.activityAt) && input.activityAt > 0 ? input.activityAt : 0;
+      if (sourceAt > 0) {
+        this.lastActivityAt = this.activityKey === null ? sourceAt : Math.max(sourceAt, now);
+        this.hasKnownActivity = true;
+        this.stallAnchorAt = this.lastActivityAt;
+      } else if (this.activityKey === null) {
+        this.lastActivityAt = 0;
+        this.hasKnownActivity = false;
+        this.stallAnchorAt = now;
+      } else {
+        this.stallAnchorAt = now;
+        if (this.hasKnownActivity) this.lastActivityAt = now;
+      }
       this.activityKey = input.activityKey;
     }
     if (input.remoteRunning) this.remoteRunSince ??= this.clock.now();
@@ -173,15 +210,24 @@ export class TypingIndicatorState {
     }
     if (run.phase === 'awaiting_approval') { this.apply('hidden'); return }
 
-    const stalled = this.clock.now() - this.lastActivityAt >= TypingIndicatorState.stalledAfterMs;
+    const activeTool = this.activeToolFor(run, input);
+    const stalled = this.clock.now() - this.stallAnchorAt >= this.thresholdFor(run, input);
     if (stalled) {
-      this.apply('stalled', { toolName: run.phase === 'tool' ? this.toolName(run.tool) : null });
+      if (workingAgents.length) {
+        this.apply('parked', { agents: workingAgents });
+        return;
+      }
+      this.apply('stalled', {
+        toolName: activeTool,
+        stalledPhase: this.stalledPhaseFor(run, input),
+        retryAvailable: !input.remoteRunning && input.retryAvailable,
+      });
       return;
     }
     this.scheduleStallCheck();
 
-    if (run.phase === 'tool') {
-      this.apply('tool', { toolName: this.toolName(run.tool) });
+    if (activeTool) {
+      this.apply('tool', { toolName: activeTool });
       return;
     }
     const streaming = run.phase === 'streaming' || input.assistantStreaming;
@@ -192,7 +238,7 @@ export class TypingIndicatorState {
   private scheduleStallCheck(): void {
     const input = this.input;
     if (!input || !this.isStallable(this.runStateFor(input))) return;
-    const remaining = this.lastActivityAt + TypingIndicatorState.stalledAfterMs - this.clock.now();
+    const remaining = this.stallAnchorAt + this.thresholdFor(this.runStateFor(input), input) - this.clock.now();
     if (remaining <= 0) return;
     this.stallTimer = this.clock.setTimeout(() => {
       this.stallTimer = null;
@@ -216,12 +262,32 @@ export class TypingIndicatorState {
     return run.phase === 'thinking' || run.phase === 'tool' || run.phase === 'streaming';
   }
 
+  private thresholdFor(run: RunState, input: TypingIndicatorInput): number {
+    if (input.remoteRunning && !isRunning(input.runState)) return TypingIndicatorState.thinkingStalledAfterMs;
+    if (this.activeToolFor(run, input)) return TypingIndicatorState.toolStalledAfterMs;
+    if (run.phase === 'streaming' || input.assistantStreaming) return TypingIndicatorState.streamingStalledAfterMs;
+    return TypingIndicatorState.thinkingStalledAfterMs;
+  }
+
+  private stalledPhaseFor(run: RunState, input: TypingIndicatorInput): TypingIndicatorStalledPhase {
+    if (input.remoteRunning && !isRunning(input.runState)) return 'remote';
+    if (this.activeToolFor(run, input)) return 'tool';
+    if (run.phase === 'streaming' || input.assistantStreaming) return 'streaming';
+    return run.phase === 'thinking' ? 'thinking' : null;
+  }
+
+  private activeToolFor(run: RunState, input: TypingIndicatorInput): string | null {
+    if (!isRunning(run) || run.phase === 'awaiting_approval' || (input.remoteRunning && !isRunning(input.runState))) return null;
+    if (run.phase === 'tool') return this.toolName(run.tool);
+    return input.activeToolName ? this.toolName(input.activeToolName) : null;
+  }
+
   private toolName(tool: string): string {
     return tool.trim() || 'Tool';
   }
 
   private apply(kind: TypingIndicatorKind, options: Partial<Pick<TypingIndicatorSnapshot,
-    'agents' | 'toolName' | 'retryAvailable' | 'errorMessage'>> = {}): void {
+    'agents' | 'toolName' | 'retryAvailable' | 'errorMessage' | 'stalledPhase'>> = {}): void {
     const wasStalled = this.mutable.kind === 'stalled';
     const isStalled = kind === 'stalled';
     const shouldRender = kind !== 'hidden' && kind !== 'streaming';
@@ -231,8 +297,10 @@ export class TypingIndicatorState {
     this.mutable.bubbleVisible = kind === 'running' || kind === 'tool' || kind === 'stalled';
     this.mutable.toolName = options.toolName ?? null;
     this.mutable.agents = options.agents ?? [];
-    this.mutable.retryAvailable = options.retryAvailable ?? false;
+    this.mutable.retryAvailable = options.retryAvailable ?? (kind === 'stalled' ? Boolean(this.input?.retryAvailable) : false);
     this.mutable.errorMessage = options.errorMessage ?? null;
+    this.mutable.stalledPhase = kind === 'stalled' ? options.stalledPhase ?? null : null;
+    this.mutable.lastActivityAt = this.hasKnownActivity ? this.lastActivityAt : 0;
     if (wasStalled !== isStalled) {
       const now = this.clock.now();
       const lastActivityAt = this.lastActivityAt || now;

@@ -17,8 +17,10 @@ const threadId = 'legacy-human-send-thread';
 
 function createLegacyHarness() {
   const graphRunning = ref(true);
+  const currentActivity = ref('Reading a file');
   const persona = {
     graphRunning,
+    currentActivity,
     getThreadId: () => threadId,
     messages: [] as any[],
     removeOptimisticHumanMessage: vi.fn(),
@@ -36,7 +38,7 @@ function createLegacyHarness() {
   chat.injectMessage = vi.fn(async() => 'injected');
   chat.sendMessageInternal = vi.fn(async() => undefined);
   chat.recordSendHop = vi.fn();
-  return { chat, persona, graphRunning };
+  return { chat, persona, graphRunning, currentActivity };
 }
 
 function receipt(sendId: string, status: HumanSendReceipt['status']): HumanSendReceipt {
@@ -46,6 +48,15 @@ function receipt(sendId: string, status: HumanSendReceipt['status']): HumanSendR
 afterEach(() => vi.unstubAllGlobals());
 
 describe('legacy ChatInterface human send receipts', () => {
+  it('clears renderer-local activity after the backend has confirmed idle', () => {
+    const { chat, graphRunning, currentActivity } = createLegacyHarness();
+
+    chat.reconcileIdle();
+
+    expect(graphRunning.value).toBe(false);
+    expect(currentActivity.value).toBe('');
+  });
+
   it('queues a plain human send while the graph is running without steering it', async() => {
     // risk: human input must not change the active turn or disappear before becoming a visible next turn
     const { chat } = createLegacyHarness();

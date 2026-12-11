@@ -14,6 +14,7 @@ import Transcript from '@pkg/pages/chat/components/transcript/Transcript.vue';
 import { DetailedTraceProjection } from '@pkg/pages/chat/components/transcript/DetailedTraceProjection';
 import { TracePayloadSerializer } from '@pkg/pages/chat/components/transcript/TracePayloadSerializer';
 import { TranscriptReporting } from '@pkg/pages/chat/components/transcript/toolGroups';
+import { CHAT_RUN_STATE_RECONCILER_KEY } from '@pkg/pages/chat/services/ChatRunStateReconciler';
 import { ChatController } from '@pkg/pages/chat/controller/ChatController';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
 import { CHAT_ACTION_TOAST_KEY, ChatActionToastController } from '@pkg/pages/chat/services/browser/ChatActionToastController';
@@ -36,6 +37,7 @@ class ReportingFixture {
   private readonly dispatcher = createMessageDispatcher();
   private readonly adapter = Object.create(PersonaAdapter.prototype);
   readonly reporting = new TranscriptReporting();
+  readonly reconciler = { checking: ref(false), checkNow: vi.fn(), setStalled: vi.fn() };
 
   constructor(readonly chat = new ChatController()) {
     onTestFinished(() => chat.dispose());
@@ -68,6 +70,7 @@ class ReportingFixture {
         [ChatControllerKey as symbol]:                this.chat,
         [INLINE_BROWSER_SESSION_STORE_KEY as symbol]: new InlineBrowserSessionStore({ invoke: () => Promise.resolve([]), on: () => undefined } as any),
         [CHAT_ACTION_TOAST_KEY as symbol]:            new ChatActionToastController(),
+        [CHAT_RUN_STATE_RECONCILER_KEY as symbol]: this.reconciler,
       } },
     });
     onTestFinished(() => {
@@ -96,6 +99,55 @@ it('keeps the Standard entry projection identical for info and debug while Brief
   expect(debugProjection.some(row => row.kind === 'activity' && row.text === 'Bash · ok')).toBe(true);
   expect(live.reporting.standardEntries(live.chat.messages.value, 'fatal')).not.toEqual(standard);
   expect(live.reporting.standardEntries(live.chat.messages.value, 'fatal').map(row => row.id)).not.toContain(standard.find(row => row.kind === 'card' && row.message.kind === 'user')?.id);
+});
+
+// risk: completed answer with stale running UI — all reporting modes must ask the backend to confirm idle.
+it('rechecks backend run state after a final reply in Standard, Detailed, and Brief', () => {
+  for (const level of ['info', 'debug', 'fatal'] as const) {
+    const live = new ReportingFixture();
+    const userId = asMessageId(`user-${level}`);
+    const id = asMessageId(`final-${level}`);
+    const now = Date.now();
+    live.chat.appendMessage({ id: userId, kind: 'user', createdAt: now - 1, text: 'Hello' });
+    live.chat.transitionRun({ type: 'stream', messageId: id, at: now });
+    live.chat.appendMessage({
+      id, kind: 'sulla', createdAt: now + 1, text: 'Finished reply', model: 'fixture', replyDisposition: 'final',
+    } as SullaMessage);
+
+    live.mount(level);
+    expect(live.reconciler.checkNow).toHaveBeenCalledTimes(1);
+  }
+});
+
+// risk: stalled UI — background rechecks must be owned by the visible transcript without impersonating a manual click.
+it('starts and stops stalled checks across remote ownership and thread switches without flashing manual checking', async() => {
+  vi.useFakeTimers();
+  const start = 1_800_000_000_000;
+  vi.setSystemTime(start);
+  const live = new ReportingFixture();
+  live.chat.transitionRun({ type: 'send', messageId: asMessageId('run-a'), at: start });
+  const wrapper = live.mount('info');
+
+  await vi.advanceTimersByTimeAsync(120_000);
+  await wrapper.vm.$nextTick();
+  expect(live.reconciler.setStalled).toHaveBeenCalledWith(true);
+  expect(live.reconciler.checkNow).toHaveBeenCalled();
+  const automaticChecks = live.reconciler.checkNow.mock.calls.length;
+
+  live.reconciler.checking.value = true;
+  await wrapper.vm.$nextTick();
+  expect(wrapper.get('button[aria-label="Check status"]').attributes('disabled')).toBeUndefined();
+  expect(wrapper.get('button[aria-label="Check status"]').text()).toBe('Check status');
+
+  live.chat.remoteRunning.value = true;
+  await wrapper.vm.$nextTick();
+  expect(live.reconciler.setStalled).toHaveBeenLastCalledWith(false);
+  expect(live.reconciler.checkNow).toHaveBeenCalledTimes(automaticChecks);
+
+  live.chat.thread.value = { ...live.chat.thread.value, id: asThreadId('thread-b'), backendThreadId: 'backend-b' };
+  await wrapper.vm.$nextTick();
+  expect(live.reconciler.setStalled).toHaveBeenLastCalledWith(false);
+  wrapper.unmount();
 });
 
 // risk: completed tool calls do not leak into Standard, but remain inspectable in Detailed.

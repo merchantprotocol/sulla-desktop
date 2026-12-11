@@ -118,8 +118,11 @@
           v-if="typingIndicator.shouldRender"
           :state="typingIndicator"
           :can-stop="controller.isRunning.value"
+          :can-check-status="!controller.remoteRunning.value"
+          :checking-status="manualChecking"
           @stop="controller.stop()"
           @retry="resend"
+          @check-status="checkRunState"
         />
       </div>
     </div>
@@ -160,6 +163,7 @@ import { useResultActivity } from '../../composables/useResultActivity';
 import { THREAD_AGENT_ACTIVITY_KEY } from '../../composables/useThreadAgentActivity';
 import { ChatDecisions } from '../../composables/useChatDecisions';
 import { ApprovalTranscriptProjector } from '../../services/ApprovalTranscriptProjector';
+import { CHAT_RUN_STATE_RECONCILER_KEY } from '../../services/ChatRunStateReconciler';
 import { useScrollAnchor } from '../../composables/useScrollAnchor';
 import { useChatController } from '../../controller/useChatController';
 import { LineTimeKey, LineTimes } from '../../messages/lineTime';
@@ -176,6 +180,7 @@ import { InlineBrowserCardExpansionState, InlineBrowserTranscriptProjection, typ
 
 const props = defineProps<{ reportingLevel: ReportingLevel }>();
 const controller = useChatController();
+const reconciler = inject(CHAT_RUN_STATE_RECONCILER_KEY, null);
 const browserSessions = inject(INLINE_BROWSER_SESSION_STORE_KEY);
 if (!browserSessions) throw new Error('Transcript requires the ChatPage inline browser session store.');
 const actionToasts = inject(CHAT_ACTION_TOAST_KEY);
@@ -187,6 +192,7 @@ const chatBrowserSessions = computed(() => browserSessions.forThread(rootThreadI
 watch(rootThreadId, rootId => { void browserSessions.load(rootId); }, { immediate: true });
 watch(chatBrowserSessions, sessions => browserExpansion.sync(sessions, rootThreadId.value), { immediate: true });
 const scroller = ref<HTMLElement | null>(null);
+const manualChecking = ref(false);
 const dialogue = ref<HTMLElement | null>(null);
 const inheritedScrollMemory = inject<TranscriptScrollMemory | undefined>(TRANSCRIPT_SCROLL_MEMORY_KEY, undefined);
 const scrollMemory = inheritedScrollMemory ?? new TranscriptScrollMemory(typeof window === 'undefined' ? undefined : window.localStorage);
@@ -284,6 +290,7 @@ watch(() => controller.thread.value.id, (_, previousThreadId) => {
   restoreGeneration++;
   loadingOlder = false;
   historyExhausted = false;
+  reconciler?.setStalled(false);
   resetWindowingControllers();
   void nextTick().then(() => restoreSavedScrollPosition(controller.thread.value.id));
 }, { flush: 'sync' });
@@ -640,6 +647,22 @@ const typingInput = computed(() => typingInputBuilder.build({
   retryAvailable: canRetryLatestUserMessage.value,
 }));
 watch(typingInput, input => typingState.update(input), { immediate: true, flush: 'sync' });
+async function checkRunState(): Promise<void> {
+  if (controller.remoteRunning.value) return;
+  manualChecking.value = true;
+  try {
+    await reconciler?.checkNow({ manual: true });
+  } finally {
+    manualChecking.value = false;
+  }
+}
+watch(() => typingInput.value.needsRunStateVerification, needsVerification => {
+  if (needsVerification && !controller.remoteRunning.value) void reconciler?.checkNow();
+}, { immediate: true, flush: 'sync' });
+watch(() => typingIndicator.kind === 'stalled' && !controller.remoteRunning.value, stalled => {
+  reconciler?.setStalled(stalled);
+  if (stalled) void reconciler?.checkNow();
+}, { immediate: true, flush: 'sync' });
 // The detailed timeline reads typingIndicator, so its eager window watcher must run after
 // typingIndicator is declared; registering it earlier threw a TDZ ReferenceError on mount.
 watch(detailedWindowEntries, entries => detailedWindowing.setItems(entries), { immediate: true, flush: 'sync' });
@@ -658,7 +681,11 @@ const stopSnapshotUnsubscribe = controller.on('stopRequested', () => {
     at: now,
   });
 });
-onBeforeUnmount(() => { typingState.dispose(); stopSnapshotUnsubscribe(); });
+onBeforeUnmount(() => {
+  reconciler?.setStalled(false);
+  typingState.dispose();
+  stopSnapshotUnsubscribe();
+});
 
 const showTodayMarker = computed(() => controller.messages.value.length > 0);
 const todayLabel = computed(() => {

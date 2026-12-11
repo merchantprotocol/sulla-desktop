@@ -94,7 +94,44 @@ describe('TypingIndicatorInputBuilder', () => {
     expect(input.agents).toEqual([expect.objectContaining({ key: 'worker:0', name: 'worker', state: 'working' })]);
   });
 
-  // risk: false stall alarm — a new streamed token resets the 60-second stall through the built input.
+  it('derives an active tool from a running tool card and stalls it only after the tool quiet window', () => {
+    vi.useFakeTimers();
+    const fixture = new TypingSourceFixture();
+    vi.setSystemTime(fixture.start);
+    const tool = {
+      id: 'running-tool' as MessageId, kind: 'tool', createdAt: fixture.start,
+      tool: 'mcp__filesystem__read', recordedToolName: 'read_file', status: 'running',
+    } as Message;
+    const input = fixture.builder.build(fixture.source({
+      runState: { phase: 'thinking', startedAt: fixture.start - 2, messageId: 'reply' as MessageId },
+      threadUpdatedAt: fixture.start - 1,
+      messages: [fixture.user('u1'), tool],
+    }));
+    const state = new TypingIndicatorState();
+
+    expect(input.activeToolName).toBe('read_file');
+    expect(input.activityAt).toBe(fixture.start);
+    expect(input.activitySource).toBe('tool_start');
+    state.update(input);
+    expect(state.state.kind).toBe('tool');
+    expect(state.state.toolName).toBe('read_file');
+
+    vi.advanceTimersByTime(TypingIndicatorState.toolStalledAfterMs - 1);
+    expect(state.state.kind).toBe('tool');
+    vi.advanceTimersByTime(1);
+    expect(state.state).toMatchObject({ kind: 'stalled', toolName: 'read_file', stalledPhase: 'tool' });
+
+    const secondTool = { ...tool, id: 'running-tool-b', createdAt: Date.now(), recordedToolName: 'write_file' } as Message;
+    const next = fixture.builder.build(fixture.source({ messages: [fixture.user('u1'), secondTool] }));
+    expect(next.activityKey).not.toBe(input.activityKey);
+    state.update(next);
+    expect(state.state).toMatchObject({ kind: 'tool', toolName: 'write_file' });
+    vi.advanceTimersByTime(TypingIndicatorState.toolStalledAfterMs - 1);
+    expect(state.state.kind).toBe('tool');
+    state.dispose();
+  });
+
+  // risk: false stall alarm — a new streamed token resets the phase-aware stall through the built input.
   it('resets the stall timer when a new token arrives', () => {
     vi.useFakeTimers();
     const fixture = new TypingSourceFixture();
@@ -107,7 +144,9 @@ describe('TypingIndicatorInputBuilder', () => {
     state.update(fixture.builder.build(fixture.source()));
     vi.advanceTimersByTime(50_000);
     expect(state.state.kind).toBe('running');
-    vi.advanceTimersByTime(10_000);
+    vi.advanceTimersByTime(TypingIndicatorState.thinkingStalledAfterMs - 50_000 - 1);
+    expect(state.state.kind).toBe('running');
+    vi.advanceTimersByTime(1);
     expect(state.state.kind).toBe('stalled');
     state.dispose();
   });
@@ -159,5 +198,38 @@ describe('TypingIndicatorInputBuilder', () => {
       expect(state.state.shouldRender).toBe(false);
       state.dispose();
     }
+  });
+
+  it('requests authoritative run-state verification for a terminal reply in every reporting mode', () => {
+    const fixture = new TypingSourceFixture();
+    const messages = [fixture.user('u1'), fixture.reply('final')];
+    for (const reportingLevel of ['fatal', 'info', 'debug'] as const) {
+      const input = fixture.builder.build(fixture.source({
+        reportingLevel,
+        runState: fixture.streamingRun(),
+        messages,
+        threadUpdatedAt: fixture.start + 2,
+      }));
+      expect(input.needsRunStateVerification).toBe(true);
+      if (reportingLevel === 'fatal') expect(input.finalReply).toBe(true);
+      else expect(input.finalReply).toBe(false);
+    }
+  });
+
+  it('does not verify a final reply after newer tool or working-agent activity, or during a remote run', () => {
+    const fixture = new TypingSourceFixture();
+    const final = fixture.reply('final');
+    const tool = { id: 'later-tool', kind: 'tool', createdAt: final.createdAt + 1, tool: 'exec', status: 'running' } as Message;
+
+    expect(fixture.builder.build(fixture.source({
+      runState: fixture.streamingRun(), messages: [fixture.user('u1'), final, tool],
+    })).needsRunStateVerification).toBe(false);
+    expect(fixture.builder.build(fixture.source({
+      runState: fixture.streamingRun(), messages: [fixture.user('u1'), final],
+      agents: [fixture.agent({ lastActivityAt: new Date(final.createdAt + 1).toISOString() })],
+    })).needsRunStateVerification).toBe(false);
+    expect(fixture.builder.build(fixture.source({
+      runState: fixture.streamingRun(), remoteRunning: true, messages: [fixture.user('u1'), final],
+    })).needsRunStateVerification).toBe(false);
   });
 });
