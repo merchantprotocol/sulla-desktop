@@ -84,7 +84,7 @@ it.each([undefined, {}, { machine: {} }, { machine: { max_concurrent_workers: '2
   const repository = { lockMachine: vi.fn(), countRunningTopLevel: vi.fn(), hasEligibleQueuedTopLevel: vi.fn(async() => false) };
   const admission = new MachineWorkflowAdmission(repository as any, { readBudgetPolicy: async() => policy }, vi.fn(), vi.fn());
   expect(await admission.decideStart({} as any)).toEqual({ status: 'running', cap: null });
-  expect(repository.countRunningTopLevel).toHaveBeenCalledOnce();
+  expect(repository.countRunningTopLevel).not.toHaveBeenCalled();
 });
 
 
@@ -100,5 +100,5 @@ it('queues a new manager start behind any eligible queued top-level run', async(
   const admission = new MachineWorkflowAdmission(repository as any, { readBudgetPolicy: async() => ({ machine: { max_concurrent_workers: 2 } }) }, vi.fn(), vi.fn());
 
   expect(await admission.decideStart({} as any)).toEqual({ status: 'queued', cap: 2 });
-  expect(repository.countRunningTopLevel).not.toHaveBeenCalled();
+  expect(repository.countRunningTopLevel).toHaveBeenCalledOnce();
 });
