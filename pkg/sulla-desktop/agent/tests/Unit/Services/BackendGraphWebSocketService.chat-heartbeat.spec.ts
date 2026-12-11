@@ -9,6 +9,7 @@ import { MemoryChatHeartbeatStore } from '../../Support/MemoryChatHeartbeatStore
 import { MemoryHeartbeatStore } from '../../Support/MemoryHeartbeatStore';
 import type { BaseThreadState } from '../../../nodes/Graph';
 import type { ParkedAgentIdentity } from '../../../services/ParkedAgentRehydrator';
+import { markSteerDelivered } from '../../../utils/steerChannel';
 
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => 'test', isPackaged: false }, safeStorage: {} }));
 vi.mock('@pkg/main/SleepPreventionService', () => ({ acquireChatActivity: vi.fn(), releaseChatActivity: vi.fn() }));
@@ -58,7 +59,13 @@ async function fixture(saved: BaseThreadState | null = null) {
 
   // Run the real transport admission, graph registry and inbox. Stop at the
   // execution boundary rather than invoking an external model or container.
-  const execute = vi.spyOn(Graph.prototype, 'execute').mockImplementation(async state => state);
+  const execute = vi.spyOn(Graph.prototype, 'execute').mockImplementation(async state => {
+    // The real graph marks consumed steers delivered before run-end acknowledgement.
+    for (const message of state.messages) {
+      if (message.metadata?.steerPending === true) markSteerDelivered(message);
+    }
+    return state;
+  });
   const activeAborts = new Map();
   const consumedInputRegistry = new ConsumedInputRegistry();
   const waitRecorder = new ParentInputWaitRecorder(
