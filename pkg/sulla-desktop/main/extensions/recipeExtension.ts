@@ -1365,10 +1365,20 @@ export class RecipeExtensionImpl implements Extension {
       }
     }
 
-    const names = new Set(await this.listDockerResourceNames('volume', [`label=${ RECIPE_OWNERSHIP_LABEL }=${ this.id }`]));
+    const names = new Set<string>();
     const projectCandidates = await this.getRecipeComposeProjectCandidates(composePath, compose);
     const candidateProjects = new Set([...projects, ...projectCandidates.projectNames]);
     const projectsWithVolumes = new Set<string>();
+
+    // Even ownership-labelled volumes must still correspond to a declared key.
+    for (const key of declaredVolumeKeys) {
+      for (const name of await this.listDockerResourceNames('volume', [
+        `label=${ RECIPE_OWNERSHIP_LABEL }=${ this.id }`,
+        `label=com.docker.compose.volume=${ key }`,
+      ])) {
+        names.add(name);
+      }
+    }
 
     for (const name of explicitNames) {
       for (const volumeName of await this.listDockerResourceNames('volume', [`name=^${ this.escapeDockerNameFilter(name) }$`])) {
