@@ -12,8 +12,7 @@ import { TestDatabase } from '../Support/TestDatabase';
 const dbDescribe = TestDatabase.available() ? describe : process.env.CI ? describe : describe.skip;
 
 dbDescribe('Agent task wait claim leases with real Postgres', () => {
-  // The startup scheduler enumerates all waits, including rows seeded by other full-suite specs.
-  const database = new TestDatabase(undefined, { isolated: true });
+  const database = new TestDatabase();
   let repository: AgentTaskWaitRepository;
 
   beforeAll(async() => {
@@ -79,6 +78,12 @@ dbDescribe('Agent task wait claim leases with real Postgres', () => {
     await database.query(`UPDATE agent_task_waits SET claimed_until=now() - interval '1 second' WHERE job_id=$1 AND task_index=0`, [expiredJob]);
 
     const wake = vi.fn(async(_wait: AgentTaskWait) => true);
+    // The full suite shares a migrated schema. Use the real query, but hand the
+    // scheduler only this test's rows; claims and completions still use real SQL.
+    const scheduled = repository.scheduled.bind(repository);
+    const fixtureJobs = new Set([scheduledJob, expiredJob]);
+    const scheduledSpy = vi.spyOn(repository, 'scheduled').mockImplementation(async() =>
+      (await scheduled()).filter(wait => fixtureJobs.has(wait.jobId)));
     const scheduler = new AgentWakeScheduler(repository, wake);
     const completedJobs: string[] = [];
     const completeClaim = repository.completeClaim.bind(repository);
@@ -98,6 +103,7 @@ dbDescribe('Agent task wait claim leases with real Postgres', () => {
     } finally {
       scheduler.stop();
       completionSpy.mockRestore();
+      scheduledSpy.mockRestore();
     }
   });
 });
