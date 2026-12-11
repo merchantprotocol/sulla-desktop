@@ -22,7 +22,7 @@ describe('InlineBrowserPaneAction', () => {
     const setPlacement = vi.fn().mockResolvedValue(undefined);
     const showInPane = vi.fn();
     const action = new InlineBrowserPaneAction(
-      { forThread: rootThreadId => sessions.filter(item => item.rootThreadId === rootThreadId), setPlacement } as any,
+      { forThread: (rootThreadId: string) => sessions.filter(item => item.rootThreadId === rootThreadId), setPlacement } as any,
       () => 'root-chat', showInPane, () => new Date(1234),
     );
 

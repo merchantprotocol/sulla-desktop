@@ -205,7 +205,7 @@ class SyntheticEncryptedFillBroker {
       new TextEncoder().encode(JSON.stringify({ username: SYNTHETIC_USERNAME, password: SYNTHETIC_PASSWORD })),
     );
     const encryptedKey = await webcrypto.subtle.encrypt({ name: 'RSA-OAEP' }, rsaKey, rawAesKey);
-    const encode = (value: ArrayBuffer | Uint8Array) => Buffer.from(value).toString('base64url');
+    const encode = (value: ArrayBuffer | Uint8Array<ArrayBuffer>) => Buffer.from(value as Uint8Array<ArrayBuffer>).toString('base64url');
     return { version: 1, encryptedKey: encode(encryptedKey), iv: encode(iv), ciphertext: encode(ciphertext), accountNameSafe: true };
   }
 }
@@ -310,7 +310,7 @@ describe('website login fill browser interoperability', () => {
     const text = await callWorker(new GetPageTextWorker(), {});
     const screenshot = await callWorker(new ScreenshotWorker(), { grid: false });
     const html = await bridge.getPageHtml();
-    const reader = await bridge.getReaderContent();
+    const reader = (await bridge.getReaderContent())!;
     const evalJs = await callWorker(new ExecInPageWorker(), { code: "document.querySelector('input[type=password]').value" });
     const outputs = JSON.stringify({ form, snapshot, dehydrated, tabState, clicked, text, screenshot, html, reader, evalJs });
 
