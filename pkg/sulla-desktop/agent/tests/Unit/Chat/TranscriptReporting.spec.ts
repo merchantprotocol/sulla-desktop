@@ -15,10 +15,10 @@ import { DetailedTraceProjection } from '@pkg/pages/chat/components/transcript/D
 import { TracePayloadSerializer } from '@pkg/pages/chat/components/transcript/TracePayloadSerializer';
 import { TranscriptReporting } from '@pkg/pages/chat/components/transcript/toolGroups';
 import { CHAT_RUN_STATE_RECONCILER_KEY } from '@pkg/pages/chat/services/ChatRunStateReconciler';
-import { CHAT_ACTION_TOAST_KEY } from '@pkg/pages/chat/services/browser/ChatActionToastController';
-import { INLINE_BROWSER_SESSION_STORE_KEY } from '@pkg/pages/chat/services/browser/InlineBrowserSessionStore';
 import { ChatController } from '@pkg/pages/chat/controller/ChatController';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
+import { CHAT_ACTION_TOAST_KEY, ChatActionToastController } from '@pkg/pages/chat/services/browser/ChatActionToastController';
+import { INLINE_BROWSER_SESSION_STORE_KEY, InlineBrowserSessionStore } from '@pkg/pages/chat/services/browser/InlineBrowserSessionStore';
 import type { Message, SullaMessage } from '@pkg/pages/chat/models/Message';
 import type { ReportingLevel } from '@pkg/pages/chat/models/ReportingLevel';
 import { PersonaAdapter } from '@pkg/pages/chat/services/PersonaAdapter';
@@ -65,10 +65,11 @@ class ReportingFixture {
     if (!scroll) Object.defineProperty(HTMLElement.prototype, 'scrollTo', { configurable: true, value() {} });
     const wrapper = mount(Transcript, {
       props:  { reportingLevel: level },
+      // ChatPage provides these to its Transcript (ChatPage.vue provide calls); no inline browser sessions here.
       global: { provide: {
-        [ChatControllerKey as symbol]: this.chat,
-        [INLINE_BROWSER_SESSION_STORE_KEY as symbol]: { forThread: () => [], load: vi.fn(() => Promise.resolve([])) },
-        [CHAT_ACTION_TOAST_KEY as symbol]: {},
+        [ChatControllerKey as symbol]:                this.chat,
+        [INLINE_BROWSER_SESSION_STORE_KEY as symbol]: new InlineBrowserSessionStore({ invoke: () => Promise.resolve([]), on: () => undefined } as any),
+        [CHAT_ACTION_TOAST_KEY as symbol]:            new ChatActionToastController(),
         [CHAT_RUN_STATE_RECONCILER_KEY as symbol]: this.reconciler,
       } },
     });

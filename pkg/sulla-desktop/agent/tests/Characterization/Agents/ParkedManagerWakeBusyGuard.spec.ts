@@ -12,6 +12,10 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { TestDatabase } from '../../Support/TestDatabase';
 import { AbortService } from '../../../services/AbortService';
 import { AgentOrchestratorMessageFormatter } from '../../../services/AgentOrchestratorMessageFormatter';
+import { RecoveryScheduler } from '../../../services/RecoveryScheduler';
+import { ParentInputWaitRecorder } from '../../../services/ParentInputWaitRecorder';
+import { HiddenAgentRunInterrupter, HiddenAgentWakeRecovery } from '../../../services/HiddenAgentWakeRecovery';
+import { markSteerDelivered } from '../../../utils/steerChannel';
 
 // dispatchToAgent bails out before any of this if the model provider looks
 // uninitialized (it waits up to 60s on the real service). Neither test below
@@ -80,6 +84,14 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
     (instance as any).activeCompletionConsumptions = new Map();
     (instance as any).orchestratorMessageFormatter = new AgentOrchestratorMessageFormatter();
     (instance as any).resumeContexts = new Map();
+    (instance as any).recoveryScheduler = new RecoveryScheduler();
+    (instance as any).workflowRecoveryScheduler = new RecoveryScheduler();
+    (instance as any).hiddenWorkerWakeRecovery = new HiddenAgentWakeRecovery(
+      { list: async() => [], getJob: async() => undefined },
+      new HiddenAgentRunInterrupter({ get: () => undefined }),
+      async() => 'stale' as const, { hasPendingDecision: async() => false }, undefined, (instance as any).recoveryScheduler,
+    );
+    (instance as any).parentInputWaitRecorder = new ParentInputWaitRecorder();
     (instance as any).wsService = { send: () => undefined, connect: () => undefined, onMessage: () => undefined };
     return instance;
   }
@@ -140,9 +152,10 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
     const firstExecuteGate = new Promise<void>(resolve => { releaseFirstExecute = resolve });
     vi.spyOn(GraphRegistry, 'getOrCreateAgentGraph').mockImplementation(async() => ({
       graph: {
-        execute: vi.fn(async() => {
+        execute: vi.fn(async(state: any) => {
           executeCalls.push(`call-${ executeCalls.length + 1 }`);
           if (executeCalls.length === 1) await firstExecuteGate;
+          for (const message of state.messages) if (message.metadata?.steerPending) markSteerDelivered(message);
         }),
       },
       state: { metadata: { threadId, wsChannel: channelId, options: {}, agent: {} }, messages: [] },
@@ -213,9 +226,10 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
     const firstExecuteGate = new Promise<void>(resolve => { releaseFirstExecute = resolve });
     vi.spyOn(GraphRegistry, 'getOrCreateAgentGraph').mockImplementation(async() => ({
       graph: {
-        execute: vi.fn(async() => {
+        execute: vi.fn(async(state: any) => {
           executeCalls.push(`call-${ executeCalls.length + 1 }`);
           if (executeCalls.length === 1) await firstExecuteGate;
+          for (const message of state.messages) if (message.metadata?.steerPending) markSteerDelivered(message);
         }),
       },
       state: { metadata: { threadId, wsChannel: channelId, options: {}, agent: {} }, messages: [] },

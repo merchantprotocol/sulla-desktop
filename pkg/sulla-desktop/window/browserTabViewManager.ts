@@ -211,17 +211,28 @@ export class BrowserTabViewManager {
     readonly overlays: WindowOverlayLayers = new WindowOverlayLayers(console)) {}
 
   registerInlineSurfaceManager(manager: InlineSurfaceManager): void {
+    this.inlineSurfaceManager?.setVisibilityController(null);
     this.inlineSurfaceManager?.closeAll();
     this.inlineSurfaceManager = manager;
+    manager.setVisibilityController({
+      sleep: (sessionId, view) => this.sleepView(sessionId, view),
+      wake: sessionId => this.wakeInlineSurface(sessionId),
+    });
   }
 
   setInlineSurfaceBounds(sessionId: string, rect: InlineBrowserRect, visible: boolean): boolean {
     const updated = this.inlineSurfaceManager?.setBounds(sessionId, rect, visible) ?? false;
-    if (updated && !visible) {
-      // The inline manager has detached the surface. Reconcile this session
-      // through the same attached, offscreen path used by background tabs.
-      const owner = this.ownerFor(sessionId);
-      if (owner) this.reconcileVisibility(owner, sessionId);
+    if (updated) {
+      if (visible) {
+        this.wakeInlineSurface(sessionId);
+      } else {
+        // Keep the session/view alive offscreen, then sleep its renderer with
+        // the same visibility/throttling policy as an idle background tab.
+        const owner = this.ownerFor(sessionId);
+        if (owner) this.reconcileVisibility(owner, sessionId);
+        const view = this.views.get(sessionId);
+        if (view) this.sleepView(sessionId, view);
+      }
     }
     return updated;
   }
@@ -928,20 +939,21 @@ export class BrowserTabViewManager {
       if (this.inlineSurfaceManager?.ownsView(view)) continue;
       if ((owner && tabId === this.focusedFor(owner)) || this.sleepingTabs.has(tabId)) continue;
       const wc = view.webContents;
-      try {
-        if (wc.isDestroyed() || wc.isLoading() || wc.isCurrentlyAudible()) continue;
-      } catch {
-        continue;
-      }
+      try { if (wc.isDestroyed() || wc.isLoading() || wc.isCurrentlyAudible()) continue } catch { continue }
       if (now - (this.lastActiveAt.get(tabId) ?? 0) < BrowserTabViewManager.IDLE_SLEEP_MS) continue;
+      this.sleepView(tabId, view);
+    }
+  }
 
-      try {
-        view.setVisible(false);
-        wc.setBackgroundThrottling(true);
-        this.sleepingTabs.add(tabId);
-      } catch (err) {
-        console.warn(`[BrowserTabView] sleep failed tabId=${ tabId }:`, err);
-      }
+  private sleepView(tabId: string, view: WebContentsView): void {
+    const webContents = view.webContents;
+    try {
+      if (webContents.isDestroyed() || webContents.isLoading() || webContents.isCurrentlyAudible()) return;
+      view.setVisible(false);
+      webContents.setBackgroundThrottling(true);
+      this.sleepingTabs.add(tabId);
+    } catch (err) {
+      console.warn(`[BrowserTabView] sleep failed tabId=${ tabId }:`, err);
     }
   }
 
@@ -965,6 +977,19 @@ export class BrowserTabViewManager {
       }
     } catch (err) {
       console.warn(`[BrowserTabView] wake failed tabId=${ tabId }:`, err);
+    }
+  }
+
+  private wakeInlineSurface(sessionId: string): void {
+    const view = this.views.get(sessionId);
+    if (!view) return;
+    this.lastActiveAt.set(sessionId, Date.now());
+    if (!this.sleepingTabs.delete(sessionId)) return;
+    try {
+      view.setVisible(true);
+      view.webContents.setBackgroundThrottling(false);
+    } catch (err) {
+      console.warn(`[BrowserTabView] inline surface wake failed sessionId=${ sessionId }:`, err);
     }
   }
 
