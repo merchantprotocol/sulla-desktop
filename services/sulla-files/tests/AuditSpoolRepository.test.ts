@@ -115,6 +115,8 @@ describe.skipIf(!databaseUrl)('audit spool delivery (real Postgres)', () => {
     await audit.drain();
     expect((await pool.query('SELECT count(*)::int n FROM files_audit_spool')).rows[0].n).toBe(actions.length);
     expect(await lines('audit/files/rollback-batch.jsonl')).toEqual([]);
+    // The retry policy intentionally schedules failures seconds apart; move the synthetic clock boundary due.
+    await pool.query('UPDATE files_audit_spool SET next_attempt_at=now()');
     await audit.drain();
     const chain=await lines('audit/files/rollback-batch.jsonl');
     expect(chain.map(line=>line.action)).toEqual(actions);
@@ -135,7 +137,7 @@ describe.skipIf(!databaseUrl)('audit spool delivery (real Postgres)', () => {
     await audit.drain();
     expect((await lines('audit/vault/s1.jsonl')).map(line => line.action)).toEqual(['read','write']);
     const left = (await pool.query('SELECT status,attempt_count,quarantine_reason FROM files_audit_spool')).rows;
-    expect(left).toEqual([{ status: 'quarantined', attempt_count: 1, quarantine_reason: expect.stringContaining('password') }]);
+    expect(left).toEqual([{ status: 'quarantined', attempt_count: 1, quarantine_reason: expect.stringContaining('Invalid audit event') }]);
   });
 
   // Story: Jonathon can trust that transient audit failures retry seconds apart, stop after the bounded maximum, and preserve later events in the same chain until the first is resolved.
