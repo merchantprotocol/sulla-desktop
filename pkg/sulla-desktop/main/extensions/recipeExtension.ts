@@ -1427,12 +1427,21 @@ export class RecipeExtensionImpl implements Extension {
 
   protected async listRecipeComposeVolumes(projects: string[], composePath: string, containerIds: string[]): Promise<string[]> {
     const { names, externalNames } = await this.listRecipeComposeVolumeCandidates(projects, composePath);
+    // Older releases resolved every templated recipe into os.tmpdir(), so the
+    // tmp-dir project's <project>_<key> volumes may be shared by several recipes.
+    // Never delete that shared legacy data automatically.
+    const sharedLegacyProject = this.normalizeComposeProjectName(path.basename(os.tmpdir()));
 
     const removalIds = new Set(containerIds);
     const ownedNames: string[] = [];
 
     for (const name of names) {
       if (externalNames.has(name)) {
+        continue;
+      }
+
+      if (sharedLegacyProject && name.startsWith(`${ sharedLegacyProject }_`)) {
+        sullaLog({ topic: 'extensions', level: 'warn', message: `Keeping legacy volume ${ name } for ${ this.id }; older releases shared the ${ sharedLegacyProject } project across recipes` });
         continue;
       }
 
@@ -1476,6 +1485,12 @@ export class RecipeExtensionImpl implements Extension {
     existingContainers?: { ids: string[]; projects: string[]; exclusiveProjects: string[] },
     options?: { allowFreshInstallFallback?: boolean },
   ): Promise<string> {
+    // status() polls this; reuse the in-memory choice and only re-inventory
+    // Docker when start() may establish a fresh install's identity.
+    if (this._resolvedComposeProjectName && !options?.allowFreshInstallFallback) {
+      return this._resolvedComposeProjectName;
+    }
+
     const persisted = await this.readPersistedComposeProjectName();
     const configuration = await this.readComposeConfiguration(composePath);
     const candidates = await this.getRecipeComposeProjectCandidates(composePath, configuration, persisted);
