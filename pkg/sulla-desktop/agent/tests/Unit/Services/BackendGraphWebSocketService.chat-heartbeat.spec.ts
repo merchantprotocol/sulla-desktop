@@ -414,7 +414,7 @@ describe('backend chat-heartbeat dispatch', () => {
     await vi.advanceTimersByTimeAsync(0);
     // The websocket handler starts the real turn asynchronously; finish that dispatch before checking completion acknowledgements.
     // Switch to real timers so a hung dispatch cannot stall behind this suite's fake clock.
-    const dispatchedRuns = [...((f.service as any).dispatchedRuns as Set<Promise<unknown>>)
+    const dispatchedRuns = [...((f.service as any).dispatchedRuns as Set<Promise<unknown>>)]
     const fakeNow = Date.now();
     let runWaitTimeout: ReturnType<typeof setTimeout> | undefined;
     vi.useRealTimers();
