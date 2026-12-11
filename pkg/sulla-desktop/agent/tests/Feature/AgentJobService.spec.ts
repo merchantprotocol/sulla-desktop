@@ -190,6 +190,24 @@ dbDescribe('AgentJobService state machine with real Postgres', () => {
     expect(agentJobProvider.runtime.jobs.get(absentId)?.status).toBe('failed');
   });
 
+  // Story: Jonathon can launch two delegated tasks and a failure in one never marks its running sibling's job failed.
+  // Asked: 2026-12-11 · Source: QA-FIXES-2026-12-11-BRIEF.md S5
+  // Catches: per-task failure settling the whole job before a running sibling can finish.
+  it('keeps a multi-task job running when one task fails', async() => {
+    const { agentJobProvider } = await import('../../app/Providers/AgentJobServiceProvider');
+    const job = await registry.createJob([
+      { agentId: 'worker-a', label: 'A', prompt: 'a', status: 'running', threadId: 'thread-a' },
+      { agentId: 'worker-b', label: 'B', prompt: 'b', status: 'running', threadId: 'thread-b' },
+    ]);
+
+    const outcome = await agentJobProvider.jobs.failJob(job.jobId, 'worker A failed', 0);
+
+    expect(outcome).toEqual({ recorded: true, jobTerminal: false });
+    expect(await agentJobProvider.jobs.job(job.jobId)).toMatchObject({
+      status: 'running', tasks: [{ status: 'error' }, { status: 'running' }],
+    });
+  });
+
   it('preserves both concurrent task settlements in Postgres and cache', async() => {
     // risk: parallel worker completion loses a sibling result
     const { agentJobProvider } = await import('../../app/Providers/AgentJobServiceProvider');
