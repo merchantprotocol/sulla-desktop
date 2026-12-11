@@ -93,7 +93,9 @@ async function fixture(saved: BaseThreadState | null = null) {
   vi.spyOn(backend, 'getBackendGraphWebSocketService').mockReturnValue(service);
   const wake = vi.spyOn(service, 'wakeChatHeartbeat');
   const records = new MemoryChatHeartbeatStore();
-  const makeAuthority = () => new ChatHeartbeatServiceProvider({ records, jobHeartbeats: new MemoryHeartbeatStore() }).scheduler();
+  const makeAuthority = (now: () => number = Date.now) => new ChatHeartbeatServiceProvider({
+    records, jobHeartbeats: new MemoryHeartbeatStore(), now,
+  }).scheduler();
   const sendHuman = (target = humanChannel) => (service as any).handleChannelMessage(target, 'sulla-desktop', {
     type: 'user_message',
     data: { content: 'Keep this human input', threadId, humanSend: { sendId: 'cross-channel-human' } },
@@ -363,61 +365,77 @@ describe('backend chat-heartbeat dispatch', () => {
 
   it.each(['OFF', 'revision change', 'explicit expiry'] as const)('lets the next human turn consume and acknowledge the completion after %s', async winner => {
     // risk: a deferred beat claims an unrelated child completion and its actual consumer never sees it.
-    // Yield to the real event loop while restoring this test's fake clock afterward.
-    const flushRealTimers = async(): Promise<void> => {
-      const fakeNow = Date.now();
-      vi.useRealTimers();
-      try {
-        await new Promise<void>(resolve => setTimeout(resolve, 0));
-      } finally {
-        vi.useFakeTimers();
-        vi.setSystemTime(fakeNow);
-      }
-    };
-    await flushRealTimers();
+    vi.useRealTimers();
     const { enqueueAgentCompletionQuietly, takeAgentCompletions } = await import('../../../services/AgentCompletionInbox');
-    await flushRealTimers();
     const f = await fixture();
     const completion = { jobId: 'child', taskIndex: 0, results: [] };
     enqueueAgentCompletionQuietly(channel, threadId, completion);
-    const authority = f.makeAuthority();
-    await flushRealTimers();
-    const enabled = await authority.configure(threadId, {
-      intervalMinutes: 1,
-      message: 'Check progress',
-      ...(winner === 'explicit expiry' ? { expiresAt: Date.now() + 6 * 60 * minute } : {}),
-    }, route);
-
+    let authorityClockOffset = 0;
+    const authority = f.makeAuthority(() => Date.now() + authorityClockOffset);
+    const shortIntervalRoute = async() => ({ channel, minimumMinutes: 1 / 60_000 });
+    const waitForSignal = async(signal: Promise<void>, errorName: string): Promise<void> => {
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          signal,
+          new Promise<never>((_, reject) => {
+            timeout = setTimeout(() => {
+              const error = new Error(`Timed out waiting for ${ errorName }`);
+              error.name = errorName;
+              reject(error);
+            }, 5_000);
+          }),
+        ]);
+      } finally {
+        if (timeout !== undefined) clearTimeout(timeout);
+      }
+    };
+    let signalReadiness!: () => void;
+    const readinessStarted = new Promise<void>(resolve => { signalReadiness = resolve; });
+    f.readiness.mockImplementation(async() => { signalReadiness(); });
+    let signalDefinitionStarted!: () => void;
+    const definitionStarted = new Promise<void>(resolve => { signalDefinitionStarted = resolve; });
+    let signalExpiry!: () => void;
+    const expiryObserved = new Promise<void>(resolve => { signalExpiry = resolve; });
+    const unsubscribe = authority.subscribe(threadId, {
+      status: status => { if (!status.enabled) signalExpiry(); },
+    });
     let releaseDefinition!: () => void;
     f.definition.mockImplementationOnce(() => new Promise(resolve => {
       releaseDefinition = () => resolve(null);
+      signalDefinitionStarted();
     }));
+    const enabled = await authority.configure(threadId, {
+      intervalMinutes: 1 / 60_000,
+      message: 'Check progress',
+      ...(winner === 'explicit expiry' ? { expiresAt: Date.now() + 6 * 60 * minute } : {}),
+    }, shortIntervalRoute);
+
     try {
-    await flushRealTimers();
-      await vi.advanceTimersByTimeAsync(minute);
+      await waitForSignal(Promise.all([readinessStarted, definitionStarted]).then(() => undefined), 'ChatHeartbeatDispatchTimeoutError');
       expect(f.readiness).toHaveBeenCalledTimes(1);
       expect(f.wake).toHaveBeenCalledTimes(1);
       expect(releaseDefinition).toBeTypeOf('function');
       if (winner === 'OFF') {
-    await flushRealTimers();
-        const off = await authority.configure(threadId, { intervalMinutes: 0 }, route);
+        const off = await authority.configure(threadId, { intervalMinutes: 0 }, shortIntervalRoute);
         expect(off.enabled).toBe(false);
         expect(off.revision).toBeGreaterThan(enabled.revision ?? 0);
       } else if (winner === 'revision change') {
-    await flushRealTimers();
-        const updated = await authority.configure(threadId, { intervalMinutes: 2 }, route);
+        const updated = await authority.configure(threadId, { intervalMinutes: 2 }, shortIntervalRoute);
         expect(updated.enabled).toBe(true);
         expect(updated.revision).toBeGreaterThan(enabled.revision ?? 0);
       } else {
         // Omitted expiries are open-ended; this branch supplies a deliberate deadline.
         expect(enabled.expiresAt).toBeGreaterThan(Date.now());
-        // Advance wall time with setup still in flight; don't run intervening beats.
-        vi.setSystemTime(enabled.expiresAt!);
+        // Move the injected authority clock to the recorded deadline and wait for its OFF event.
+        authorityClockOffset = enabled.expiresAt! - Date.now();
+        await waitForSignal(expiryObserved, 'HeartbeatExpiryTimeoutError');
       }
     } finally {
       releaseDefinition?.();
+      unsubscribe();
+      await authority.configure(threadId, { intervalMinutes: 0 }, shortIntervalRoute);
     }
-    await flushRealTimers();
     await expect(f.wake.mock.results[0].value).resolves.toBe(false);
     expect(f.execute).not.toHaveBeenCalled();
     expect(f.delivered).not.toHaveBeenCalled();
@@ -428,17 +446,10 @@ describe('backend chat-heartbeat dispatch', () => {
       expect(f.delivered).not.toHaveBeenCalled();
       return state;
     });
-    await flushRealTimers();
     await f.sendHuman(channel);
-    await flushRealTimers();
-    await vi.advanceTimersByTimeAsync(0);
     // The websocket handler starts the real turn asynchronously; finish that dispatch before checking completion acknowledgements.
-    // Switch to real timers so a hung dispatch cannot stall behind this suite's fake clock.
     const dispatchedRuns = [...((f.service as any).dispatchedRuns as Set<Promise<unknown>>)]
-    await flushRealTimers();
-    const fakeNow = Date.now();
     let runWaitTimeout: ReturnType<typeof setTimeout> | undefined;
-    vi.useRealTimers();
     try {
       await Promise.race([
         Promise.allSettled(dispatchedRuns),
@@ -452,8 +463,6 @@ describe('backend chat-heartbeat dispatch', () => {
       ]);
     } finally {
       if (runWaitTimeout) clearTimeout(runWaitTimeout);
-      vi.useFakeTimers();
-      vi.setSystemTime(fakeNow);
     }
     expect(f.execute).toHaveBeenCalledTimes(1);
     expect(consumed).toEqual([[expect.objectContaining(completion)]]);
