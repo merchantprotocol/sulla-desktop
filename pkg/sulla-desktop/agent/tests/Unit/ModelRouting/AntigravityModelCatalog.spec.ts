@@ -79,6 +79,7 @@ describe('AntigravityModelCatalog', () => {
 
   it('strips ANSI escapes, accepts multi-space separators, and reuses seedFromOutput without re-running agy', async() => {
     const ansiOutput = [
+      'ID  NAME',
       '\u001b[36mgemini-4-neon-high\u001b[0m  Gemini 4 Neon (High)',
       '\u001b[36mgemini-4-neon-xhigh\u001b[0m\t\u001b[1mGemini 4 Neon (XHigh)\u001b[0m',
     ].join('\n');

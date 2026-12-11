@@ -6,7 +6,7 @@
 import { usesContainerVaultAuthority } from '../../vault-broker';
 import { getPendingCredential } from '@pkg/main/firstRun/pendingCredentials';
 import { getIntegrationService } from '../services/IntegrationService';
-import { listProviderModelsBrokered } from '../services/brokeredModelList';
+import { clearBrokeredModelListCache, listProviderModelsBrokered } from '../services/brokeredModelList';
 import { GROK_SUBSCRIPTION_BASE_URL, grokCliHeaders } from './GrokService';
 import { SingleFlightTtlCache } from './SingleFlightTtlCache';
 
@@ -43,7 +43,10 @@ const defaultTransport: GrokModelCatalogTransport = {
     }
     if (!token) return null;
 
-    const response = await fetch(url, { headers: { Authorization: `Bearer ${ token }`, ...grokCliHeaders() } });
+    const response = await fetch(url, {
+      headers: { Authorization: `Bearer ${ token }`, ...grokCliHeaders() },
+      signal:  AbortSignal.timeout(10_000),
+    });
     return response.ok ? await response.json() : null;
   },
 };
@@ -127,6 +130,7 @@ export class GrokModelCatalog {
 
   clear(): void {
     this.cache = new SingleFlightTtlCache<GrokCatalogModel[]>(CATALOG_TTL_MS);
+    try { clearBrokeredModelListCache(); } catch { /* Best-effort cache reset. */ }
   }
 
   async list(options: { forceRefresh?: boolean; accountId?: string } = {}): Promise<GrokCatalogModel[]> {

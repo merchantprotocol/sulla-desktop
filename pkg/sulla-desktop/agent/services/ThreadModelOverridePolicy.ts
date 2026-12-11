@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { supportsReasoningEffort } from '@pkg/shared/providerAccess';
+
 export type ThreadModelSelection =
   | { mode: 'default' }
   | { mode: 'explicit'; provider: string; model: string; effort?: string }
@@ -14,7 +16,9 @@ export class ThreadModelOverridePolicy {
     if (metadata?.modelSelection === 'default') return { mode: 'default' };
     const provider = typeof metadata?.providerId === 'string' ? metadata.providerId.trim() : '';
     const model = typeof metadata?.modelId === 'string' ? metadata.modelId.trim() : '';
-    const effort = typeof metadata?.effort === 'string' && /^[a-z]{2,10}$/.test(metadata.effort) ? metadata.effort : undefined;
+    const effort = supportsReasoningEffort(provider) && typeof metadata?.effort === 'string' && /^[a-z]{2,10}$/.test(metadata.effort)
+      ? metadata.effort
+      : undefined;
     return provider && model ? { mode: 'explicit', provider, model, ...(effort ? { effort } : {}) } : { mode: 'unchanged' };
   }
 

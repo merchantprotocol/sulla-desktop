@@ -66,6 +66,13 @@ export function providerAccessLabel(method: ProviderAccessMethod): string {
   return LABELS[method];
 }
 
+/** Providers whose runtime execution path accepts per-request reasoning effort. */
+export const EFFORT_CAPABLE_PROVIDERS: readonly string[] = ['codex', 'claude-code', 'antigravity', 'grok'];
+
+export function supportsReasoningEffort(provider: string): boolean {
+  return EFFORT_CAPABLE_PROVIDERS.includes(provider);
+}
+
 /** Worker pins need a provider with a supported subscription credential authority. */
 export function supportsWorkerSubscription(provider: string, method?: ProviderAccessMethod): boolean {
   return ['claude-code', 'codex', 'grok', 'antigravity'].includes(provider) && (method === undefined || isSubscriptionAccess(method));

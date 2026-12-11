@@ -18,7 +18,7 @@ import { computed, ref } from 'vue';
 import { MODEL_DEFAULTS_CHANGED, MODEL_DEFAULTS_IPC, type ModelDefaultsState } from '@pkg/agent/languagemodels/modelDefaultsTypes';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
-import type { ModelSelectionMode } from '@pkg/shared/providerAccess';
+import { supportsReasoningEffort, type ModelSelectionMode } from '@pkg/shared/providerAccess';
 import type { ComputedRef, Ref } from 'vue';
 
 export interface ModelOption {
@@ -191,7 +191,7 @@ export class AgentModelSelectorController {
       const available = !!group && !group.loading && group.models.some(model => model.modelId === option.modelId);
       if (!available) return;
     }
-    const normalizedEffort = typeof effort === 'string' && option.efforts?.some(level => level.id === effort) ? effort : '';
+    const normalizedEffort = supportsReasoningEffort(option.providerId) && typeof effort === 'string' && option.efforts?.some(level => level.id === effort) ? effort : '';
     try {
       this.hasChatSelection = true;
       this.activeAgentId.value = null;
@@ -219,9 +219,11 @@ export class AgentModelSelectorController {
     // resolved by the runtime from Preferences, unless this chat explicitly
     // picked a model.
     const modelId = this.activeModelId.value;
+    const effort = modelId && supportsReasoningEffort(providerId) ? this.activeEffort.value : '';
+    if (!effort) this.activeEffort.value = '';
     this.applyState({ primaryProvider: providerId, activeModelId: modelId });
     this.updateActiveFlags('', '');
-    this.deps.onSelectForChat?.({ providerId, modelId, agentId: agent.slug, label: agent.name });
+    this.deps.onSelectForChat?.({ providerId, modelId, ...(effort ? { effort } : {}), agentId: agent.slug, label: agent.name });
     this.showModelMenu.value = false;
   }
 
@@ -332,6 +334,7 @@ export class AgentModelSelectorController {
     try {
       const models = await ipcRenderer.invoke('model-provider:get-models', group.providerId);
 
+      const allowEfforts = supportsReasoningEffort(group.providerId);
       group.models = models.map((m: { id: string; name: string; description?: string; selectionMode?: ModelSelectionMode; efforts?: { id: string; description?: string }[]; defaultEffort?: string }) => ({
         providerId:       group.providerId,
         providerName:     group.providerName,
@@ -339,8 +342,8 @@ export class AgentModelSelectorController {
         modelId:          m.id,
         modelLabel:       m.name,
         selectionMode:    m.selectionMode ?? 'exact',
-        ...(Array.isArray(m.efforts) && m.efforts.length ? { efforts: m.efforts } : {}),
-        ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
+        ...(allowEfforts && Array.isArray(m.efforts) && m.efforts.length ? { efforts: m.efforts } : {}),
+        ...(allowEfforts && m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
         isActiveProvider: isActive,
         isActiveModel:    isActive && m.id === this.activeModelId.value,
       }));

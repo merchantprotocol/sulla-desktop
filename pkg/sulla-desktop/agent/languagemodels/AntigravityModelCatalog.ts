@@ -98,6 +98,7 @@ export class AntigravityModelCatalog {
         const columns = line.split(/\s{2,}/);
         if (columns.length < 2) continue;
         rawId = columns[0];
+        if (!/^[a-z0-9][a-z0-9._-]*-[a-z0-9._-]+$/i.test(rawId.trim())) continue;
         display = columns.slice(1).join(' ');
       }
       const id = rawId.trim();

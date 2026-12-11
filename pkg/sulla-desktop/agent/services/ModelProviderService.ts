@@ -324,11 +324,16 @@ class ModelProviderService {
     return providers;
   }
 
-  private logDiscoveredCatalog(providerId: string, source: string, models: ProviderModelInfo[]): void {
+  private lastLoggedCatalog = new Map<string, string>();
+
+  private logDiscoveredCatalog(providerId: string, source: string, models: ProviderModelInfo[], forceRefresh = false): void {
     const summary = models.map(m => m.efforts?.length
       ? `${ m.id }[${ m.efforts.map(e => e.id).join(',') }]`
       : m.id).join(', ');
-    console.log(`[ModelCatalog] provider=${ providerId } source=${ source } count=${ models.length } models=${ summary || '(none)' }`);
+    const line = `[ModelCatalog] provider=${ providerId } source=${ source } count=${ models.length } models=${ summary || '(none)' }`;
+    if (!forceRefresh && this.lastLoggedCatalog.get(providerId) === line) return;
+    this.lastLoggedCatalog.set(providerId, line);
+    console.log(line);
   }
 
   private async isGrokOAuthSubscriptionLane(): Promise<boolean> {
@@ -380,7 +385,7 @@ class ModelProviderService {
               source: 'private-endpoint' as const,
             });
           }
-          this.logDiscoveredCatalog('grok', 'grok-subscription-proxy', mapped);
+          this.logDiscoveredCatalog('grok', 'grok-subscription-proxy', mapped, queryOptions.forceRefresh === true);
           return mapped;
         }
         console.warn('[ModelProviderService] Live Grok subscription catalog empty; falling back to shared catalog');
@@ -405,19 +410,19 @@ class ModelProviderService {
         ...(model.defaultReasoningEffort ? { defaultEffort: model.defaultReasoningEffort } : {}),
         ...(model.selectionMode ? { selectionMode: model.selectionMode === 'auto' ? 'automatic' as const : model.selectionMode } : {}),
       }));
-      this.logDiscoveredCatalog(providerId, 'shared-model-catalog', mapped);
+      this.logDiscoveredCatalog(providerId, 'shared-model-catalog', mapped, queryOptions.forceRefresh === true);
       return mapped;
     }
     if (!integration) {
       const cliModels = await this.getCliProviderModels(providerId, queryOptions);
-      this.logDiscoveredCatalog(providerId, 'cli-catalog', cliModels);
+      this.logDiscoveredCatalog(providerId, 'cli-catalog', cliModels, queryOptions.forceRefresh === true);
       return cliModels;
     }
 
     const modelProp = integration.properties?.find(p => p.key === 'model');
     if (!modelProp?.selectBoxId) {
       const cliModels = await this.getCliProviderModels(providerId, queryOptions);
-      this.logDiscoveredCatalog(providerId, 'cli-catalog', cliModels);
+      this.logDiscoveredCatalog(providerId, 'cli-catalog', cliModels, queryOptions.forceRefresh === true);
       return cliModels;
     }
 

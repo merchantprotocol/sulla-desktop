@@ -106,4 +106,48 @@ describe('chat model selector access gate', () => {
     expect(isRunning.value).toBe(true);
     selector.dispose();
   });
+
+  it('exposes efforts only for effort-capable providers and preserves chosen effort when selecting an agent', async() => {
+    const onSelectForChat = vi.fn();
+    f.providers = [
+      { id: 'grok', name: 'Grok', connected: true, accessMethod: 'subscription', accessLabel: 'Subscription · OAuth', selectable: true },
+      { id: 'openai', name: 'OpenAI', connected: true, accessMethod: 'api-key', accessLabel: 'API · separate billing', selectable: true },
+    ];
+    f.invoke.mockImplementation(async(channel: string, provider?: string) => {
+      if (channel === 'model-provider:get-state') return { primaryProvider: '', activeModelId: '' };
+      if (channel === 'agent-definitions:list') return [];
+      if (channel === 'model-provider:get-providers') return f.providers;
+      if (channel === 'model-provider:get-models') {
+        return provider === 'grok'
+          ? [{ id: 'grok-4.6', name: 'Grok 4.6', selectionMode: 'exact', efforts: [{ id: 'low' }, { id: 'high' }], defaultEffort: 'high' }]
+          : [{ id: 'gpt-6-api', name: 'GPT-6 API', selectionMode: 'exact', efforts: [{ id: 'high' }], defaultEffort: 'high' }];
+      }
+      return [];
+    });
+
+    const selector = new AgentModelSelectorController({
+      systemReady: ref(true), loading: ref(false), isRunning: ref(false), modelName: ref(''), modelMode: ref('remote'), onSelectForChat,
+    });
+    await selector.start();
+    await selector.refresh();
+    await nextTick();
+    await Promise.resolve();
+
+    const grokOpt = selector.providerGroups.value.find(g => g.providerId === 'grok')!.models[0];
+    const openaiOpt = selector.providerGroups.value.find(g => g.providerId === 'openai')!.models[0];
+    expect(grokOpt.efforts).toEqual([{ id: 'low' }, { id: 'high' }]);
+    expect(openaiOpt.efforts).toBeUndefined();
+
+    // Selecting effort on a non-effort provider drops effort instead of poisoning the thread.
+    selector.selectModel({ ...openaiOpt, efforts: [{ id: 'high' }] }, 'high');
+    expect(onSelectForChat).toHaveBeenLastCalledWith(expect.objectContaining({ providerId: 'openai', modelId: 'gpt-6-api' }));
+    expect(onSelectForChat.mock.calls.at(-1)![0]).not.toHaveProperty('effort');
+
+    // Selecting grok-4.6 + high and then selecting a persona retains both model and effort.
+    selector.selectModel(grokOpt, 'high');
+    expect(onSelectForChat).toHaveBeenLastCalledWith(expect.objectContaining({ providerId: 'grok', modelId: 'grok-4.6', effort: 'high' }));
+    selector.selectAgent({ id: 'a1', slug: 'reviewer', name: 'Reviewer', description: '', provider: 'codex', model: null, modelSlot: null, status: 'production', enabled: true });
+    expect(onSelectForChat).toHaveBeenLastCalledWith(expect.objectContaining({ providerId: 'grok', modelId: 'grok-4.6', effort: 'high', agentId: 'reviewer' }));
+    selector.dispose();
+  });
 });

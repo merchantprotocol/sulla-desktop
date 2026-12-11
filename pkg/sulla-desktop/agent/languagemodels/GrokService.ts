@@ -224,7 +224,7 @@ export class GrokService extends OpenAICompatibleService {
     const body = super.buildRequestBody(messages, options);
 
     if (this.effort) {
-      if (this.usesResponsesAPIFor(body.model ?? this.model)) {
+      if (this.usesResponsesAPIFor(this.model)) {
         body.reasoning = { ...(body.reasoning && typeof body.reasoning === 'object' ? body.reasoning : {}), effort: this.effort };
       } else {
         body.reasoning_effort = this.effort;
@@ -255,6 +255,7 @@ export class GrokService extends OpenAICompatibleService {
       const message = err instanceof Error ? err.message : String(err);
       const rejectedTools = this.nativeSearchEnabled && this.nativeSearchSupported &&
         /HTTP (?:400|403|404|422):/i.test(message) &&
+        !/(?:reasoning|effort)/i.test(message) &&
         /(?:x_search|web_search|tool|unsupported|unknown)/i.test(message);
 
       if (!rejectedTools) throw err;
@@ -273,6 +274,7 @@ export class GrokService extends OpenAICompatibleService {
       const message = err instanceof Error ? err.message : String(err);
       if (!this.nativeSearchEnabled || !this.nativeSearchSupported ||
           !/HTTP (?:400|403|404|422):/i.test(message) ||
+          /(?:reasoning|effort)/i.test(message) ||
           !/(?:x_search|web_search|tool|unsupported|unknown)/i.test(message)) throw err;
       this.nativeSearchSupported = false;
       return super.sendStreamRequest(messages, options);
