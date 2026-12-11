@@ -20,18 +20,12 @@ on:
         description: Run only the ChatHeartbeat spec with an extended time budget
         type: boolean
         default: false
-      shard4_vitest_budget_ms:
-        description: >-
-          Optional Vitest process budget in milliseconds for a manual agent-tests
-          shard-4 run. Empty keeps the default 60000 ms; maximum is 480000 ms.
-        type: string
-        default: ''
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.event_name == 'workflow_dispatch' && inputs.isolated_heartbeat == true && format('heartbeat-isolated-{0}', github.ref) || github.event_name == 'workflow_dispatch' && inputs.shard4_vitest_budget_ms != '' && format('agent-tests-shard4-budget-{0}', github.ref) || format('agent-tests-{0}', github.ref) }}
+  group: ${{ github.event_name == 'workflow_dispatch' && inputs.isolated_heartbeat == true && format('heartbeat-isolated-{0}', github.ref) || format('agent-tests-{0}', github.ref) }}
   cancel-in-progress: true
 
 jobs:
@@ -61,9 +55,7 @@ jobs:
   # the job that actually runs the specs.
   typecheck:
     name: typecheck
-    if: >-
-      github.event_name != 'workflow_dispatch' ||
-      (inputs.isolated_heartbeat != true && inputs.shard4_vitest_budget_ms == '')
+    if: github.event_name != 'workflow_dispatch' || inputs.isolated_heartbeat != true
     runs-on: ubuntu-latest
     timeout-minutes: 25  # three tsc graphs take ~13 min plus install; 15 cancelled runs before the gate could report
     # write access is only exercised by the write-baseline steps below,
@@ -255,16 +247,14 @@ jobs:
       - name: Classify changed paths
         id: classify
         env:
-          TEST_PR_BASE_REF: ${{ github.event_name == 'pull_request' && 'HEAD^1' || (github.event_name == 'workflow_dispatch' && inputs.shard4_vitest_budget_ms != '' && 'origin/main') || 'HEAD^' }}
+          TEST_PR_BASE_REF: ${{ github.event_name == 'pull_request' && 'HEAD^1' || 'HEAD^' }}
         run: node scripts/agent-test-ci-gate.mjs
       - name: Selection unit tests
         run: node --test scripts/agent-test-selection.test.mjs
 
   agent-related-plan:
     needs: changes
-    if: >-
-      (github.event_name == 'pull_request' && needs.changes.outputs.should_run == 'true') ||
-      (github.event_name == 'workflow_dispatch' && inputs.shard4_vitest_budget_ms != '' && inputs.isolated_heartbeat != true)
+    if: github.event_name == 'pull_request' && needs.changes.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -292,7 +282,7 @@ jobs:
       - name: Resolve same-SHA related inventory
         id: plan
         env:
-          TEST_PR_BASE_REF: ${{ github.event_name == 'pull_request' && 'HEAD^1' || 'origin/main' }}
+          TEST_PR_BASE_REF: HEAD^1
         run: timeout --kill-after=5s 60s node scripts/agent-related-ci.mjs plan
 
   # Each PR shard has its own hard 60-second test budget (enforced inside
@@ -302,15 +292,13 @@ jobs:
   agent-tests-shards:
     name: agent-tests shard ${{ matrix.shard }}
     needs: [changes, agent-related-plan]
-    if: >-
-      (github.event_name == 'pull_request' && needs.changes.outputs.should_run == 'true') ||
-      (github.event_name == 'workflow_dispatch' && inputs.shard4_vitest_budget_ms != '' && inputs.isolated_heartbeat != true)
+    if: github.event_name == 'pull_request' && needs.changes.outputs.should_run == 'true'
     strategy:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4]
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.shard4_vitest_budget_ms != '' && inputs.isolated_heartbeat != true && 25 || 5 }}
+    timeout-minutes: 5
     services:
       postgres:
         image: pgvector/pgvector:0.8.1-pg16
@@ -326,83 +314,39 @@ jobs:
       SULLA_TEST_DATABASE_URL: postgres://sulla:sulla-ci@127.0.0.1:5432/sulla_test
     steps:
       - uses: actions/checkout@v4
-        if: github.event_name != 'workflow_dispatch' || matrix.shard == 4
         with:
           fetch-depth: 0
       - uses: actions/setup-node@v4
-        if: github.event_name != 'workflow_dispatch' || matrix.shard == 4
         with:
           node-version: 22.22.0
           cache: yarn
       - name: Restore exact dependency tree
-        if: github.event_name != 'workflow_dispatch' || matrix.shard == 4
         id: dependency-cache
         uses: actions/cache@v4
         with:
           path: node_modules
           key: agent-tests-${{ runner.os }}-node-${{ hashFiles('yarn.lock') }}
       - name: Install dependencies on cache miss
-        if: >-
-          (github.event_name != 'workflow_dispatch' || matrix.shard == 4) && steps.dependency-cache.outputs.cache-hit != 'true'
+        if: steps.dependency-cache.outputs.cache-hit != 'true'
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
         run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
       - name: Install BusyBox for guest disk characterization
-        if: >-
-          (github.event_name != 'workflow_dispatch' || matrix.shard == 4) && needs.changes.outputs.needs_busybox == 'true'
+        if: needs.changes.outputs.needs_busybox == 'true'
         run: sudo apt-get update && sudo apt-get install -y busybox
       - name: Per-PR agent runtime specs (hard 60-second test budget)
-        if: github.event_name != 'workflow_dispatch' || matrix.shard == 4
         env:
-          TEST_PR_BASE_REF: ${{ github.event_name == 'pull_request' && 'HEAD^1' || 'origin/main' }}
+          TEST_PR_BASE_REF: HEAD^1
           SULLA_PR_SHARD_TELEMETRY: '1'
           SULLA_AGENT_TEST_PLAN: ${{ needs.agent-related-plan.outputs.manifest }}
           SULLA_AGENT_TEST_LANE: direct
           SULLA_VITEST_REPORT: ${{ runner.temp }}/use-case-diagnostics-${{ matrix.shard }}.json
-          TEST_PR_SHARD4_VITEST_BUDGET_MS: ${{ github.event_name == 'workflow_dispatch' && matrix.shard == 4 && inputs.shard4_vitest_budget_ms || '' }}
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test -n "$SULLA_AGENT_TEST_PLAN"
-          shard_args=(
-            "--shard=${{ matrix.shard }}/4"
-            --reporter=default
-            --reporter=github-actions
-            --reporter=./scripts/pr-shard-telemetry.mjs
-            --reporter=json
-            "--outputFile=$SULLA_VITEST_REPORT"
-          )
-          if [ -z "$TEST_PR_SHARD4_VITEST_BUDGET_MS" ]; then
-            yarn test:pr "${shard_args[@]}"
-          else
-            node --input-type=module - "${shard_args[@]}" <<'NODE'
-            import { PerPrTestRunner } from './scripts/test-pr.mjs';
-
-            const vitestBudgetMs = Number(process.env.TEST_PR_SHARD4_VITEST_BUDGET_MS);
-            if (!Number.isSafeInteger(vitestBudgetMs) || vitestBudgetMs <= 0 || vitestBudgetMs > 480_000) {
-              throw new Error('TEST_PR_SHARD4_VITEST_BUDGET_MS must be an integer from 1 to 480000');
-            }
-
-            const originalRunPhase = PerPrTestRunner.prototype.runPhase;
-            const defaultBudgetMs = PerPrTestRunner.budgetMs;
-            PerPrTestRunner.prototype.runPhase = function (phase, operation, started, deadline) {
-              if (phase === 'vitest' && this.shard === '4/4') {
-                PerPrTestRunner.budgetMs = vitestBudgetMs;
-                deadline = this.clock.now() + vitestBudgetMs;
-              }
-              return originalRunPhase.call(this, phase, operation, started, deadline);
-            };
-
-            const runner = new PerPrTestRunner({ vitestArgs: process.argv.slice(2) });
-            try {
-              await runner.run();
-            } finally {
-              PerPrTestRunner.budgetMs = defaultBudgetMs;
-              PerPrTestRunner.prototype.runPhase = originalRunPhase;
-            }
-          NODE
-          fi
+          yarn test:pr --shard=${{ matrix.shard }}/4 --reporter=default --reporter=github-actions --reporter=./scripts/pr-shard-telemetry.mjs --reporter=json --outputFile="$SULLA_VITEST_REPORT" --exclude=pkg/sulla-desktop/agent/tests/Unit/Services/BackendGraphWebSocketService.chat-heartbeat.spec.ts
       - name: Full diagnostics for failing Use Case specs
-        if: always() && (github.event_name != 'workflow_dispatch' || matrix.shard == 4)
+        if: always()
         env:
           SULLA_VITEST_REPORT: ${{ runner.temp }}/use-case-diagnostics-${{ matrix.shard }}.json
         run: |
@@ -498,7 +442,7 @@ jobs:
   # Keep the exact required status-check name despite the shard matrix above.
   agent-tests:
     name: agent-tests
-    needs: [changes, agent-related-plan, agent-tests-shards, agent-tests-full]
+    needs: [changes, agent-related-plan, agent-tests-shards, agent-tests-full, heartbeat-isolated]
     if: >-
       always() && github.event_name == 'pull_request' &&
       needs.changes.result == 'success' &&
@@ -514,6 +458,7 @@ jobs:
           PLAN_RESULT: ${{ needs.agent-related-plan.result }}
           SHARDS_RESULT: ${{ needs.agent-tests-shards.result }}
           FULL_RESULT: ${{ needs.agent-tests-full.result }}
+          HEARTBEAT_RESULT: ${{ needs.heartbeat-isolated.result }}
           SULLA_AGENT_TEST_PLAN: ${{ needs.agent-related-plan.outputs.manifest }}
           OVERFLOW_COVERED: ${{ needs.agent-tests-full.outputs.covered }}
         run: |
@@ -521,6 +466,9 @@ jobs:
           node --input-type=module -e '
             import { AgentRelatedPlan } from "./scripts/agent-related-plan.mjs";
             const env = process.env;
+            if (env.HEARTBEAT_RESULT !== "success") {
+              throw new Error("Required isolated heartbeat job did not pass");
+            }
             const plan = AgentRelatedPlan.parse(env.SULLA_AGENT_TEST_PLAN, env.GITHUB_SHA);
             AgentRelatedPlan.requireSuccess({
               plan, planResult: env.PLAN_RESULT, shardsResult: env.SHARDS_RESULT,
@@ -544,7 +492,7 @@ jobs:
     needs: [changes, agent-related-plan]
     if: >-
       always() && !cancelled() &&
-      (github.event_name != 'workflow_dispatch' || (inputs.isolated_heartbeat != true && inputs.shard4_vitest_budget_ms == '')) &&
+      (github.event_name != 'workflow_dispatch' || inputs.isolated_heartbeat != true) &&
       needs.changes.result == 'success' &&
       (github.event_name != 'pull_request' || (
         needs.agent-related-plan.result == 'success' &&
@@ -605,10 +553,16 @@ jobs:
           SULLA_AGENT_TEST_PLAN: ${{ needs.agent-related-plan.outputs.manifest }}
         run: node scripts/agent-related-ci.mjs full
 
-  # Manual diagnostic path; isolated dispatches skip the full-suite/typecheck jobs.
+  # PR-required isolated heartbeat lane; the same bounded job remains manually dispatchable.
   heartbeat-isolated:
     name: heartbeat-isolated
-    if: github.event_name == 'workflow_dispatch' && inputs.isolated_heartbeat == true
+    needs: [changes]
+    if: >-
+      always() && (
+        (github.event_name == 'pull_request' && needs.changes.result == 'success' &&
+          needs.changes.outputs.should_run == 'true') ||
+        (github.event_name == 'workflow_dispatch' && inputs.isolated_heartbeat == true)
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
