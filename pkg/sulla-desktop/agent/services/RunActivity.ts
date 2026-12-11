@@ -10,7 +10,7 @@
  * states inherit their parent's keys. Fleet projections read this telemetry;
  * elapsed silence alone is not a reason to terminate a worker.
  */
-import { acquireChatActivity, releaseChatActivity } from '@pkg/main/SleepPreventionService';
+import { LazySleepPreventionHold } from '../app/Services/LazySleepPreventionHold';
 import { runActivityClock, runTools, type ToolInFlight } from './RunToolTracker';
 import { ActivityDiagnosticLogger, type ActivityDiagnosticPort } from './ActivityDiagnosticLogger';
 
@@ -40,7 +40,7 @@ export class RunActivityTracker implements RunActivityChangeSource {
   private readonly toWallTime: (logicalTime: number) => number;
 
   constructor(
-    private readonly lease: RunActivityLease = { acquire: acquireChatActivity, release: releaseChatActivity },
+    private readonly lease: RunActivityLease = new LazySleepPreventionHold(),
     private readonly tools: Pick<typeof runTools, 'inFlight' | 'clearKey'> = runTools,
     clock?: () => number,
     toWallTime?: (logicalTime: number) => number,
