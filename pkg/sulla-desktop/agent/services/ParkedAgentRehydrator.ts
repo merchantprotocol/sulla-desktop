@@ -15,6 +15,7 @@ import type { AgentJobFailureOutcome } from '../app/Services/AgentJobService';
 import type { LaunchModelPrecedence } from '../languagemodels/modelPrecedence';
 
 export interface ParkedAgentIdentity { job: AgentJob; task: AgentJobTask; taskIndex: number; agentId: string; modelPrecedence: LaunchModelPrecedence; }
+export interface TerminalDelegatedTaskIdentity { jobId: string; taskIndex: number; status: string; returned: boolean; }
 export interface RuntimeWakeRecoveryClaim { jobId: string; taskIndex: number; generation: number; threadId: string }
 export interface ParkedJobReader { findByTaskThread(threadId: string): Promise<AgentJob | undefined>; }
 export interface AgentDefinitionReader { findBySlug(slug: string): Promise<{ enabled?: boolean; status?: string; model_choice?: import('../languagemodels/modelRoutingTypes').AgentModelChoice | null } | null>; }
@@ -46,11 +47,21 @@ export class ParkedAgentRehydrator {
   }
 
   async isTerminalDelegatedThread(threadId: string): Promise<boolean> {
+    return Boolean(await this.terminalDelegatedTask(threadId));
+  }
+
+  async terminalDelegatedTask(threadId: string): Promise<TerminalDelegatedTaskIdentity | undefined> {
     const job = await this.jobs.findByTaskThread(threadId);
-    if (!job) return false;
-    if (['stopped', 'failed', 'completed'].includes(job.status)) return true;
-    const task = job.tasks.find(candidate => candidate.threadId === threadId);
-    return Boolean(task && this.taskStatusPolicy.isTerminal(task.status));
+    if (!job) return undefined;
+    const taskIndex = job.tasks.findIndex(candidate => candidate.threadId === threadId);
+    const task = job.tasks[taskIndex];
+    if (!task) return undefined;
+    const returned = task.returnedAt !== undefined;
+    const terminalJob = ['stopped', 'failed', 'completed', 'done', 'returned', 'cancelled'].includes(String(job.status));
+    const terminalTask = this.taskStatusPolicy.isTerminal(task.status)
+      || ['done', 'returned', 'failed', 'stopped', 'cancelled'].includes(String(task.status));
+    if (!returned && !terminalJob && !terminalTask) return undefined;
+    return { jobId: job.jobId, taskIndex, status: task.status, returned };
   }
 
   /**

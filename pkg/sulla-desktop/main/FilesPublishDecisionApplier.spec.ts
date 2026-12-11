@@ -149,13 +149,13 @@ class InlineApprovalFlowHarness {
   }
 
   service(): DecisionService {
-    return new DecisionService(undefined, {
+    return new DecisionService(undefined, ({
       decisions:         this.table.repository as any,
       pendingDecisions:  this.table.pending as any,
       parentFyiNotifier: { notify: vi.fn(async() => undefined) } as any,
       cardWriter:        { deliver: vi.fn(async() => true), replay: vi.fn(async() => [] as string[]) } as any,
       cardBackfillStore: { liveWithoutCard: vi.fn(async() => [] as DecisionRecord[]), addMissing: vi.fn(async() => false) },
-    });
+    } as any));
   }
 
   async ask(requestId: string, fileId: string, versionId: string, extra: Record<string, unknown> = {}) {

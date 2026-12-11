@@ -7,6 +7,8 @@ import { AgentInboxRenderer } from './AgentInboxRenderer';
 import { ReceiverRunGuard } from './ReceiverRunGuard';
 import { LegacyRemoteA2aInboxTargetNormalizer } from './LegacyRemoteA2aInboxTargetNormalizer';
 import { type A2aInboundEnvelope, type RemoteA2aSkipNotice, type RemoteA2aStopMetadata } from '../../shared/conversationServerA2a';
+import { ConsumedInputRegistry } from './ConsumedInputRegistry';
+import { InputAcknowledgementRetrier } from './InputAcknowledgementRetrier';
 
 export type AgentMessageKind = 'human' | 'decision' | 'parent' | 'child' | 'peer' | 'contract' | 'blocker' | 'org';
 export type AgentInboxDeliveryReceipt = 'accepted' | 'deferred' | 'failed';
@@ -42,6 +44,8 @@ export interface AgentInboxTarget { channel: string; threadId?: string; agentId?
 export interface AgentInboxEntry { envelope: AgentMessageEnvelope; target: AgentInboxTarget; queuedAtMs?: number }
 export interface AgentInboxClaim { owner: string; target: AgentInboxTarget; entries: AgentInboxEntry[] }
 export interface AgentInboxRepository {
+  /** Shared with the inbox service so consumed-but-unacked IDs are never woken again. */
+  readonly consumedInputRegistry?: ConsumedInputRegistry;
   enqueue(entry: AgentInboxEntry): Promise<boolean>;
   claim(target: AgentInboxTarget, owner: string): Promise<AgentInboxClaim>;
   renew(claim: AgentInboxClaim): Promise<void>;
@@ -69,6 +73,8 @@ class ImmediateAgentInboxScheduler implements AgentInboxScheduler {
 /** Durable, leased, deduplicated mailbox. It never interrupts an active receiver. */
 export class AgentInbox {
   private readonly renderer = new AgentInboxRenderer();
+  private readonly consumedInputs: ConsumedInputRegistry;
+  private readonly acknowledgementRetrier: InputAcknowledgementRetrier;
   constructor(
     private readonly repository: AgentInboxRepository,
     private readonly delivery: AgentInboxDeliveryPolicy,
@@ -77,7 +83,12 @@ export class AgentInbox {
     private readonly leaseRenewIntervalMs = 30_000,
     private readonly scheduler: AgentInboxScheduler = new ImmediateAgentInboxScheduler(),
     private readonly legacyRemoteA2aTargetNormalizer = new LegacyRemoteA2aInboxTargetNormalizer(),
-  ) {}
+    consumedInputRegistry?: ConsumedInputRegistry,
+    acknowledgementRetrier?: InputAcknowledgementRetrier,
+  ) {
+    this.consumedInputs = consumedInputRegistry ?? repository.consumedInputRegistry ?? new ConsumedInputRegistry();
+    this.acknowledgementRetrier = acknowledgementRetrier ?? new InputAcknowledgementRetrier();
+  }
 
   async receive(entry: AgentInboxEntry, options: AgentInboxReceiveOptions = {}): Promise<'duplicate' | 'queued' | 'delivered'> {
     const queuedEntry = entry.queuedAtMs === undefined ? { ...entry, queuedAtMs: Date.now() } : entry;
@@ -110,6 +121,8 @@ export class AgentInbox {
     if (!entries.length) return 'queued';
     const target = entries[0].target;
     if (entries.some(entry => !this.isSameTarget(entry.target, target))) throw new Error('A queued inbox batch must target one receiver.');
+    entries = await this.excludeConsumedEntries(target, entries);
+    if (!entries.length) return 'delivered';
     const hasParentLifecycleNotice = entries.some(entry => entry.envelope.ids.parentLifecycleNotice === true);
     if (!await this.canWake(target, entries)) return 'queued';
     if (this.delivery.isRunning(target)) {
@@ -132,7 +145,9 @@ export class AgentInbox {
   /** Steer pending system messages into an already-running receiver after a parked parent resumes. */
   async wakePending(target: AgentInboxTarget, options: { lifecycleOnly?: boolean } = {}): Promise<number> {
     if (!this.delivery.isRunning(target)) return this.flush(target, true, options);
-    const claim = await this.repository.claim(target, randomUUID());
+    let claim = await this.repository.claim(target, randomUUID());
+    if (!claim.entries.length) return 0;
+    claim = await this.excludeConsumedClaimEntries(claim);
     if (!claim.entries.length) return 0;
     const wakeEntries: AgentInboxEntry[] = [];
     const deferredEntries: AgentInboxEntry[] = [];
@@ -151,7 +166,7 @@ export class AgentInbox {
       const wakeClaim = { ...claim, entries: wakeEntries };
       const receipt = await this.delivery.wake(target, this.render(wakeEntries), wakeEntries, { runGuardReserved: false });
       if (receipt === 'accepted') {
-        await this.repository.acknowledge(wakeClaim);
+        if (!await this.acknowledgeClaim(wakeClaim)) return wakeEntries.length;
         return wakeEntries.length;
       }
       if (receipt === 'failed') throw new Error('Agent inbox delivery failed while waking a resumed receiver.');
@@ -166,9 +181,18 @@ export class AgentInbox {
   }
 
   /** Acknowledge only IDs whose active-run steer reached a provider boundary. */
+  isConsumed(messageId: string): Promise<boolean> { return this.consumedInputs.isConsumed(messageId); }
+
   async acknowledgeEntries(target: AgentInboxTarget, messageIds: string[]): Promise<void> {
     const uniqueIds = [...new Set(messageIds.filter(Boolean))];
-    if (uniqueIds.length) await this.repository.acknowledgeIds(target, uniqueIds);
+    if (!uniqueIds.length) return;
+    this.consumedInputs.recordConsumed(uniqueIds);
+    // This method is used from an active-run acknowledgement callback, whose
+    // caller owns the bounded retry loop. Keep this to one idempotent source
+    // write so nested retries cannot multiply the configured backoff.
+    await this.consumedInputs.persistConsumed(uniqueIds);
+    await this.repository.acknowledgeIds(target, uniqueIds);
+    await this.consumedInputs.recordAcknowledged(uniqueIds).catch(() => undefined);
   }
 
   /** Claims across processes and rechecks after each accepted turn so late arrivals cannot strand. */
@@ -184,6 +208,8 @@ export class AgentInbox {
     try {
       for (let turn = 0; turn < this.maxDrainTurns; turn++) {
         let claim = await this.repository.claim(target, randomUUID());
+        if (!claim.entries.length) break;
+        claim = await this.excludeConsumedClaimEntries(claim);
         if (!claim.entries.length) break;
         let deferredLifecycle = false;
         if (options.lifecycleOnly) {
@@ -216,6 +242,8 @@ export class AgentInbox {
             throw error;
           }
         }
+        claim = await this.excludeConsumedClaimEntries(claim);
+        if (!claim.entries.length) break;
         const preparedEntries = claim.entries.map(entry => {
           const normalizedTarget = this.legacyRemoteA2aTargetNormalizer.normalize(entry.target, entry);
           return normalizedTarget === entry.target ? entry : { ...entry, target: normalizedTarget };
@@ -241,7 +269,11 @@ export class AgentInbox {
               if (receipt !== 'accepted') break;
               // Ack by this claim's lease, not receiver columns: NULL-thread rows
               // carry the claim's thread in memory and would never match.
-              await this.repository.acknowledge({ ...claim, entries: group.entries });
+              const acknowledged = await this.acknowledgeClaim({ ...claim, entries: group.entries });
+              if (!acknowledged) {
+                receipt = 'failed';
+                break;
+              }
             }
           } else {
             // Close the status-check-to-wake gap after the inbox claim and any
@@ -258,9 +290,10 @@ export class AgentInbox {
           await renewal;
           if (renewalFailure) throw renewalFailure;
           if (receipt === 'accepted') {
-            await this.repository.acknowledge(claim);
+            const acknowledged = await this.acknowledgeClaim(claim);
             delivered += claim.entries.length;
-            hitCap = turn + 1 === this.maxDrainTurns;
+            hitCap = acknowledged && turn + 1 === this.maxDrainTurns;
+            if (!acknowledged) break;
           } else {
             await this.repository.release(claim);
             if (receipt === 'failed' && throwOnFailedDelivery) throw new Error('Agent inbox delivery failed while flushing a queued receiver.');
@@ -291,6 +324,48 @@ export class AgentInbox {
         }
       }
     }
+  }
+
+  private async excludeConsumedEntries(target: AgentInboxTarget, entries: AgentInboxEntry[]): Promise<AgentInboxEntry[]> {
+    const inputIds = [...new Set(entries.map(entry => entry.envelope.ids.messageId))];
+    const consumedIds = new Set(await this.consumedInputs.findConsumed(inputIds));
+    if (!consumedIds.size) return entries;
+    const ids = [...consumedIds];
+    const acknowledged = await this.acknowledgementRetrier.acknowledge(ids, async() => {
+      await this.consumedInputs.persistConsumed(ids);
+      await this.repository.acknowledgeIds(target, ids);
+    });
+    if (acknowledged) await this.consumedInputs.recordAcknowledged(ids).catch(() => undefined);
+    return entries.filter(entry => !consumedIds.has(entry.envelope.ids.messageId));
+  }
+
+  private async excludeConsumedClaimEntries(claim: AgentInboxClaim): Promise<AgentInboxClaim> {
+    const inputIds = [...new Set(claim.entries.map(entry => entry.envelope.ids.messageId))];
+    const consumedIds = new Set(await this.consumedInputs.findConsumed(inputIds));
+    if (!consumedIds.size) return claim;
+    const consumedEntries = claim.entries.filter(entry => consumedIds.has(entry.envelope.ids.messageId));
+    const ids = [...consumedIds];
+    const consumedClaim = { ...claim, entries: consumedEntries };
+    const acknowledged = await this.acknowledgementRetrier.acknowledge(ids, async() => {
+      await this.consumedInputs.persistConsumed(ids);
+      await this.repository.acknowledge(consumedClaim);
+    });
+    if (acknowledged) await this.consumedInputs.recordAcknowledged(ids).catch(() => undefined);
+    else await this.repository.release(consumedClaim).catch(() => undefined);
+    return { ...claim, entries: claim.entries.filter(entry => !consumedIds.has(entry.envelope.ids.messageId)) };
+  }
+
+  private async acknowledgeClaim(claim: AgentInboxClaim): Promise<boolean> {
+    const inputIds = [...new Set(claim.entries.map(entry => entry.envelope.ids.messageId).filter(Boolean))];
+    if (!inputIds.length) return true;
+    this.consumedInputs.recordConsumed(inputIds);
+    const acknowledged = await this.acknowledgementRetrier.acknowledge(inputIds, async() => {
+      await this.consumedInputs.persistConsumed(inputIds);
+      await this.repository.acknowledge(claim);
+    });
+    if (acknowledged) await this.consumedInputs.recordAcknowledged(inputIds).catch(() => undefined);
+    else await this.repository.release(claim).catch(() => undefined);
+    return acknowledged;
   }
 
   /**

@@ -8,7 +8,7 @@ import { EventEmitter } from 'node:events';
 import { TextDecoder, TextEncoder } from 'node:util';
 
 import { parseHTML } from 'linkedom';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const broker = vi.hoisted(() => ({ integrationMetadata: vi.fn(), integrationMetadataForAgent: vi.fn(), setActiveIntegrationAccount: vi.fn() }));
 const loggingMock = vi.hoisted(() => ({ log: vi.fn(), warn: vi.fn(), error: vi.fn() }));
@@ -63,9 +63,11 @@ import { IntegrationAccountMetadataReader } from '../../../../../../services/sul
 import { IntegrationAccountService } from '../../../../../../services/sulla-vault/src/localAuthority/IntegrationAccountService';
 import { WebsiteLoginFillService } from '../../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginFillService';
 import type { LocalAuthorityHost } from '../../../../../../services/sulla-vault/src/localAuthority/LocalAuthorityHost';
+import type { BrokerClaims } from '../../../../../../services/sulla-vault/src/contracts/BrokerContracts';
+// @ts-ignore The console view is intentionally JavaScript-only; some typecheck graphs resolve it and others do not.
 import { ItemEditorView } from '../../../../../../services/sulla-vault/console/local/app/ItemEditorView.js';
 import type { VaultItemPlaintext } from '@sulla/vault-crypto';
-import { LegacyVaultAuthorityDriver, LegacyVaultDatabase } from '../../Support/LegacyVaultHarness';
+import { LegacyVaultAuthorityDriver, LegacyVaultTemplate } from '../../Support/LegacyVaultHarness';
 import { GuestBridge } from '../../../../main/browserTabs/GuestBridge';
 import { GetPageSnapshotWorker } from '../../../tools/browser/snapshot';
 import { GetPageTextWorker } from '../../../tools/browser/text';
@@ -86,11 +88,21 @@ const APPROVAL_TOKEN = 'a'.repeat(40);
 
 type LoginPolicy = VaultItemPlaintext['agentPolicy'];
 type HumanSession = { sessionId: string; csrf: string };
+type BrowserToolResult = { responseString: string; successBoolean: boolean };
 
+/**
+ * A fresh, unlocked LocalVaultAuthority per test over the file's template database, which `open()` restores to
+ * the state right after the vault's real first unlock. Nothing written by one test is visible to the next.
+ */
 class RealVaultFixture {
-  readonly database = new LegacyVaultDatabase('');
   driver: LegacyVaultAuthorityDriver | null = null;
   private session: HumanSession | null = null;
+
+  constructor(private readonly template: LegacyVaultTemplate) {}
+
+  get database() {
+    return this.template.database;
+  }
 
   get authority() {
     if (!this.driver) throw new Error('fixture is not open');
@@ -98,9 +110,8 @@ class RealVaultFixture {
   }
 
   async open(): Promise<void> {
-    await this.database.open();
-    this.driver = new LegacyVaultAuthorityDriver(this.database.db);
-    const session = await this.driver.unlock(VAULT_PASSWORD);
+    this.driver = await this.template.checkout();
+    const session = this.driver.humanSession();
     this.session = { sessionId: session.sessionId, csrf: session.csrf };
   }
 
@@ -177,7 +188,7 @@ class RealVaultFixture {
   }
 
   async close(): Promise<void> {
-    await this.database.close();
+    this.driver?.authority.lockNow();
     this.driver = null;
     this.session = null;
   }
@@ -197,7 +208,8 @@ class AgentOutputRecorder {
   }
 }
 
-let fixture = new RealVaultFixture();
+let template: LegacyVaultTemplate;
+let fixture: RealVaultFixture;
 let recorder = new AgentOutputRecorder();
 let consoleCalls: unknown[][] = [];
 let restoreConsole: Array<() => void> = [];
@@ -251,8 +263,8 @@ function agentContext(
   };
 }
 
-function agentClaims(agentId: string) {
-  return agentContext(agentId);
+function agentClaims(agentId: string): BrokerClaims {
+  return agentContext(agentId) as BrokerClaims;
 }
 
 function wire(projector?: HumanWebsiteLoginAccountProjector) {
@@ -532,8 +544,16 @@ function recordThrown(error: unknown): void {
     : error);
 }
 
+beforeAll(async() => {
+  template = await LegacyVaultTemplate.create(VAULT_PASSWORD);
+});
+
+afterAll(async() => {
+  await template?.close();
+});
+
 beforeEach(async() => {
-  fixture = new RealVaultFixture();
+  fixture = new RealVaultFixture(template);
   await fixture.open();
   expect(fixture.database.engine).toBe('pglite');
   await fixture.ensureUnlocked();
@@ -626,20 +646,20 @@ describe.sequential('human-created website Login agent access with real vault cr
     } as any, vi.fn() as any);
     const snapshotWorker = new GetPageSnapshotWorker();
     snapshotWorker.setState({ metadata: graphMetadata(CREATOR_AGENT_ID) } as any);
-    const snapshot = await withinDeadline((snapshotWorker as any)._validatedCall({ assetId, mode: 'full' }));
+    const snapshot = await withinDeadline((snapshotWorker as any)._validatedCall({ assetId, mode: 'full' }) as Promise<BrowserToolResult>);
     const snapshotBody: string = snapshot.responseString;
     const handle = snapshotBody.match(/^button (@btn-\d+) "Continue"$/m)?.[1];
     expect(handle, 'snapshot should expose a Continue control').toBeDefined();
     expect(snapshot.successBoolean).toBe(true);
     const textWorker = new GetPageTextWorker();
     textWorker.setState({ metadata: graphMetadata(CREATOR_AGENT_ID) } as any);
-    const text = await withinDeadline((textWorker as any)._validatedCall({ assetId }));
+    const text = await withinDeadline((textWorker as any)._validatedCall({ assetId }) as Promise<BrowserToolResult>);
     const clickWorker = new ClickElementWorker();
     clickWorker.setState({ metadata: graphMetadata(CREATOR_AGENT_ID) } as any);
-    const click = await withinDeadline((clickWorker as any)._validatedCall({ assetId, handle }));
+    const click = await withinDeadline((clickWorker as any)._validatedCall({ assetId, handle }) as Promise<BrowserToolResult>);
     const formWorker = new GetFormValuesWorker();
     formWorker.setState({ metadata: graphMetadata(CREATOR_AGENT_ID) } as any);
-    const form = await withinDeadline((formWorker as any)._validatedCall({ assetId }));
+    const form = await withinDeadline((formWorker as any)._validatedCall({ assetId }) as Promise<BrowserToolResult>);
     browserBridgeSlot.bridge = null;
 
     expect(snapshotBody).not.toContain('Credential-filled page');
@@ -835,7 +855,8 @@ describe.sequential('human-created website Login agent access with real vault cr
       const call = async(worker: ListIntegrationAccountsWorker | IntegrationGetCredentialsWorker | IntegrationIsEnabledWorker | SetActiveIntegrationAccountWorker, input = {}) => {
         worker.setState({ metadata: graphMetadata(CREATOR_AGENT_ID) } as any);
         worker.executionContext = agentContext(CREATOR_AGENT_ID);
-        return recorder.record(await worker['_validatedCall']({ account_type: 'website', ...input }));
+        return recorder.record(await (worker as unknown as { _validatedCall(input: Record<string, unknown>): Promise<BrowserToolResult> })
+          ._validatedCall({ account_type: 'website', ...input }));
       };
       const views = {
         list: await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID),

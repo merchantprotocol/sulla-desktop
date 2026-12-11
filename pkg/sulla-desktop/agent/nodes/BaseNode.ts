@@ -34,6 +34,7 @@ import { AgentModelStatusRegistry } from '../services/AgentModelStatusRegistry';
 import { StreamSegmentPolicy } from '../services/StreamSegmentPolicy';
 import { parseJson } from '../services/JsonParseService';
 import { RunActivity } from '../services/RunActivity';
+import { ChatRunLoopGuard } from '../services/ChatRunLoopGuard';
 import { ProviderToolActionRecorder, TurnToolActivity } from '../services/TurnToolActivity';
 import { ToolStepRecorder } from '../services/ToolStepRecorder';
 import type { ChatStallTraceFields } from '../services/ChatStallTraceRecorder';
@@ -1728,7 +1729,8 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     };
 
     const mergedMessages: ChatMessage[] = [
-      ...(state.messages || []).filter(msg => msg.role !== 'system').map(msg => ({
+      ...(state.messages || []).filter(msg =>
+        msg.role !== 'system' && msg.metadata?.source !== ChatRunLoopGuard.NOTICE_SOURCE).map(msg => ({
         ...msg,
         content: typeof msg.content === 'string'
           ? a2aMarkersToText(msg.content)
@@ -1792,10 +1794,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     const hasToolUseBlocks = Array.isArray(rawProviderContent) &&
             rawProviderContent.some((b: any) => b?.type === 'tool_use');
 
-    // Real model output for DelegatedTurnProgressProbe, counted before the
-    // dedup/blank-after-strip early returns below (a wrapper-only or repeated
-    // reply is still the model answering).
-    if (contentStr.trim() || hasToolUseBlocks) new TurnOutputCounter(state.metadata as any).record();
+    // Count user-visible output only after protocol wrappers have been stripped;
+    // tool-use blocks remain meaningful progress even when they carry no text.
+    if (normalizedContent.trim() || hasToolUseBlocks) new TurnOutputCounter(state.metadata as any).record();
 
     // If pure tool_use response with no text, still store the native content
     if (!normalizedContent && !hasToolUseBlocks && !keepPrivateOverheardContext) {

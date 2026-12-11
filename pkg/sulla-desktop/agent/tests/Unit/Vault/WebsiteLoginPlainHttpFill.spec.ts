@@ -264,7 +264,7 @@ function setup(savedUrl: string, targetUrl: string, options: { deadlineMs?: numb
     return key;
   };
   const handlerFactory = (websiteService: any, access: AgentCredentialAccess) => new WebsiteLoginAutofillHandler(
-    () => websiteService, tabs as any, () => true, access, () => broker, new WebsiteLoginMetadata(), singleFlight, undefined, fillKeyFactory,
+    () => websiteService, tabs as any, () => true, access, () => broker as any, new WebsiteLoginMetadata(), singleFlight, undefined, fillKeyFactory,
   );
   const worker = new TestVaultAutofillWorker(() => service as any, handlerFactory, new AgentCredentialAccess(), tabs);
   return { page, tabs, broker, service, worker, envelopeOpens, handler: handlerFactory(service, new AgentCredentialAccess()) };

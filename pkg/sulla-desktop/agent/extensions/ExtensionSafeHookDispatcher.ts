@@ -247,10 +247,17 @@ export class ExtensionSafeHookDispatcher {
       for (let index = 0; index < length; index += 1) {
         const descriptor = Object.getOwnPropertyDescriptor(themesValue, String(index));
         if (!descriptor?.enumerable || !Object.prototype.hasOwnProperty.call(descriptor, 'value')) continue;
-        const candidate = this.payloadValidator.project({ themes: [descriptor.value] }, schema);
+        // The outer themes array is already bounded above. Project each palette at its
+        // item schema root so the transport envelope does not consume its depth budget.
+        const themesSchema = schema.fields.themes;
+        if (!themesSchema || themesSchema.type !== 'array' || themesSchema.items.type !== 'object') return undefined;
+        const paletteSchema: ExtensionHookPayloadSchema = {
+          type: 'object', fields: themesSchema.items.fields,
+          ...(schema.maxBytes === undefined ? {} : { maxBytes: schema.maxBytes }),
+        };
+        const candidate = this.payloadValidator.project(descriptor.value, paletteSchema);
         if (candidate === INVALID_EXTENSION_HOOK_PAYLOAD) continue;
-        const items = candidate.themes;
-        if (Array.isArray(items) && items.length === 1) projected.push(items[0]);
+        projected.push(candidate);
       }
       return projected;
     } catch {
