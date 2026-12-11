@@ -22,6 +22,7 @@ import { truncateToolPayload } from './cliTranscriptToolPayload';
 import { systemPromptFromMessages } from './cliSystemPromptFile';
 import { providerSessionStore } from './providerSessionStore';
 import { prepareWorkerTurnPrompt } from '../tools/agents/workerMessaging';
+import { isSystemSteer, onSteer } from '../utils/steerChannel';
 import * as providerUsage from '../usage/providerUsage';
 
 import type { BaseThreadState } from '@pkg/agent/nodes/Graph';
@@ -483,6 +484,7 @@ export class CliAgentService extends BaseLanguageModel {
       let unresolvedTool = false;
       let watchdog: ReturnType<typeof setInterval> | undefined;
       let terminationPromise: Promise<void> | undefined;
+      let stopSteerNotice: () => void = () => {};
       const safeToReplay = () => !protocol?.mayHaveExecutedWork?.() && liveness.toolsInFlight === 0 && !unresolvedTool && !(this.spec.avoidReplayAfterTools && (sawToolExecution || text));
 
       const cleanup = () => {
@@ -496,6 +498,7 @@ export class CliAgentService extends BaseLanguageModel {
         }
         options.signal?.removeEventListener('abort', abort);
         if (watchdog) clearInterval(watchdog);
+        stopSteerNotice();
       };
       const remoteKill = async(signal: 'TERM' | 'KILL') => {
         if (useContainerTransport && transport && transportContext) {
@@ -531,6 +534,20 @@ export class CliAgentService extends BaseLanguageModel {
       };
       if (options.signal?.aborted) abort();
       else options.signal?.addEventListener('abort', abort);
+
+      // These CLIs read their whole prompt once from stdin, so a "Send now"
+      // steer can't reach the running turn. Decline it (it stays pending and
+      // AgentNode runs it as the next turn) but say so instead of going quiet.
+      // TODO: Cursor (--resume) and OpenCode (--session) could interrupt and
+      // resume with the steer like CodexService; not done because killing a
+      // CLI mid-tool can leave a half-applied edit.
+      // Steers already in this prompt are not late; only later ones get the notice.
+      const promptMeta = new Set(messages.map(message => message.metadata).filter(Boolean));
+      stopSteerNotice = onSteer(options.state, (steer) => {
+        if (promptMeta.has(steer.metadata) || isSystemSteer(steer)) return false;
+        try { callbacks.onActivity?.(`Your message will reach ${ this.spec.name } after its current step`) } catch { /* UI callback */ }
+        return false;
+      });
 
       if (stopped) return;
 

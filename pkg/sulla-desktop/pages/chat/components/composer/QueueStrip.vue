@@ -10,7 +10,12 @@
     <div class="qhead">
       <span>Pending</span>
       <span class="count">{{ queue.length }}</span>
-      <button class="clear" type="button" @click="controller.clearQueue()">Clear all</button>
+      <button
+        v-if="queue.some(q => q.deliveryStatus !== 'delivered')"
+        class="clear"
+        type="button"
+        @click="controller.clearQueue()"
+      >Clear all</button>
     </div>
     <div
       v-for="q in queue"
@@ -18,14 +23,27 @@
       class="qitem"
     >
       <span class="text">{{ q.text || (q.attachments.length ? 'Attachment waiting' : '') }}</span>
-      <span class="delivery">{{ q.cancelledByStop ? 'Paused' : 'Waiting' }}</span>
+      <span
+        :class="['delivery', `is-${ controller.queuedDelivery(q.id).kind }`]"
+        role="status"
+        :title="controller.queuedDelivery(q.id).label"
+      >{{ controller.queuedDelivery(q.id).label }}</span>
       <button
+        v-if="controller.queuedDelivery(q.id).kind === 'failed'"
+        class="retry"
+        type="button"
+        title="Try sending again"
+        @click="controller.injectQueuedMessage(q.id)"
+      >Retry</button>
+      <button
+        v-if="q.deliveryStatus !== 'delivered'"
         class="up"
         type="button"
         title="Move up"
         @click="controller.moveQueuedMessage(q.id, 'up')"
       >↑</button>
       <button
+        v-if="q.deliveryStatus !== 'delivered'"
         class="down"
         type="button"
         title="Move down"
@@ -34,11 +52,13 @@
       <button
         class="inject"
         type="button"
-        title="Send now"
+        :title="controller.injectBlockedReason(q.id) ?? 'Send now'"
+        :aria-label="controller.injectBlockedReason(q.id) ?? 'Send now'"
         :disabled="!controller.canInjectQueuedMessage(q.id)"
         @click="controller.injectQueuedMessage(q.id)"
       >▶</button>
       <button
+        v-if="q.deliveryStatus !== 'delivered'"
         class="rm"
         type="button"
         title="Remove"
@@ -97,6 +117,11 @@ const queue = computed(() => controller.visibleQueue.value);
 }
 .qitem button:disabled { opacity: .45; cursor: default; }
 .qitem button:hover      { color: var(--accent, var(--accent-hover)); background: var(--accent-dim); }
+.qitem .delivery { max-width: 45%; overflow: hidden; text-overflow: ellipsis; }
+.qitem .delivery.is-sending   { color: var(--accent, var(--accent-hover)); }
+.qitem .delivery.is-delivered { color: var(--status-success); }
+.qitem .delivery.is-failed    { color: var(--status-error); }
+.qitem .retry { width: auto; padding: 0 6px; font-size: 10px; color: var(--status-error); }
 .qitem .inject           { color: var(--status-success); font-size: 10px; }
 .qitem .inject:hover     { color: var(--status-success); background: var(--status-success-soft); }
 .qitem .rm:hover         { color: var(--status-error); background: var(--status-warning-soft); }

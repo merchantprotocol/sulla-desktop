@@ -184,6 +184,22 @@ describe('human message acceptance during an active run', () => {
     expect(sent.filter(item => item.msg.type === 'human_send_receipt').map(item => item.msg.data.status)).toEqual(['accepted']);
   });
 
+  it('tells the renderer whether a steer reached the live turn or waits for the next step', async() => {
+    // risk: Send now into a provider without live input (CLI agents, API models mid-tool) looks like nothing happened
+    const { state, sent, handle } = await createIntakeHarness();
+    const { onSteer } = await import('../../../utils/steerChannel');
+    const send = (sendId: string) => handle('inject_message', { content: sendId, threadId, metadata: {}, humanSend: { sendId, route: 'steer', enqueuedAtMs: 400 } });
+
+    await send('hs-next-step');
+    await send('hs-next-step'); // retried packet keeps the same answer
+    const stop = onSteer(state, () => true);
+    await send('hs-live');
+    stop();
+
+    const receipts = sent.filter(item => item.msg.type === 'human_send_receipt').map(item => [item.msg.data.sendId, item.msg.data.deliveredLive]);
+    expect(receipts).toEqual([['hs-next-step', false], ['hs-next-step', false], ['hs-live', true]]);
+  });
+
   it('appends five rapid steers once each and preserves send order', async() => {
     // risk: bursts of typed messages must be delivered once and in FIFO order
     const { service, state, handle } = await createIntakeHarness();
