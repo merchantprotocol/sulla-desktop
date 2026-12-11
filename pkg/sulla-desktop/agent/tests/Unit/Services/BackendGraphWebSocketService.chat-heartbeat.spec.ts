@@ -363,32 +363,44 @@ describe('backend chat-heartbeat dispatch', () => {
 
   it.each(['OFF', 'revision change', 'explicit expiry'] as const)('lets the next human turn consume and acknowledge the completion after %s', async winner => {
     // risk: a deferred beat claims an unrelated child completion and its actual consumer never sees it.
+    console.log('DIAG-AWAIT-1 before', Date.now());
     const { enqueueAgentCompletionQuietly, takeAgentCompletions } = await import('../../../services/AgentCompletionInbox');
+    console.log('DIAG-AWAIT-1 after', Date.now());
+    console.log('DIAG-AWAIT-2 before', Date.now());
     const f = await fixture();
+    console.log('DIAG-AWAIT-2 after', Date.now());
     const completion = { jobId: 'child', taskIndex: 0, results: [] };
     enqueueAgentCompletionQuietly(channel, threadId, completion);
     const authority = f.makeAuthority();
+    console.log('DIAG-AWAIT-3 before', Date.now());
     const enabled = await authority.configure(threadId, {
       intervalMinutes: 1,
       message: 'Check progress',
       ...(winner === 'explicit expiry' ? { expiresAt: Date.now() + 6 * 60 * minute } : {}),
     }, route);
+    console.log('DIAG-AWAIT-3 after', Date.now());
 
     let releaseDefinition!: () => void;
     f.definition.mockImplementationOnce(() => new Promise(resolve => {
       releaseDefinition = () => resolve(null);
     }));
     try {
+      console.log('DIAG-AWAIT-4 before', Date.now());
       await vi.advanceTimersByTimeAsync(minute);
+      console.log('DIAG-AWAIT-4 after', Date.now());
       expect(f.readiness).toHaveBeenCalledTimes(1);
       expect(f.wake).toHaveBeenCalledTimes(1);
       expect(releaseDefinition).toBeTypeOf('function');
       if (winner === 'OFF') {
+        console.log('DIAG-AWAIT-5 before', Date.now());
         const off = await authority.configure(threadId, { intervalMinutes: 0 }, route);
+        console.log('DIAG-AWAIT-5 after', Date.now());
         expect(off.enabled).toBe(false);
         expect(off.revision).toBeGreaterThan(enabled.revision ?? 0);
       } else if (winner === 'revision change') {
+        console.log('DIAG-AWAIT-6 before', Date.now());
         const updated = await authority.configure(threadId, { intervalMinutes: 2 }, route);
+        console.log('DIAG-AWAIT-6 after', Date.now());
         expect(updated.enabled).toBe(true);
         expect(updated.revision).toBeGreaterThan(enabled.revision ?? 0);
       } else {
@@ -400,7 +412,9 @@ describe('backend chat-heartbeat dispatch', () => {
     } finally {
       releaseDefinition?.();
     }
+    console.log('DIAG-AWAIT-7 before', Date.now());
     await expect(f.wake.mock.results[0].value).resolves.toBe(false);
+    console.log('DIAG-AWAIT-7 after', Date.now());
     expect(f.execute).not.toHaveBeenCalled();
     expect(f.delivered).not.toHaveBeenCalled();
     const consumed: unknown[] = [];
@@ -410,8 +424,12 @@ describe('backend chat-heartbeat dispatch', () => {
       expect(f.delivered).not.toHaveBeenCalled();
       return state;
     });
+    console.log('DIAG-AWAIT-8 before', Date.now());
     await f.sendHuman(channel);
+    console.log('DIAG-AWAIT-8 after', Date.now());
+    console.log('DIAG-AWAIT-9 before', Date.now());
     await vi.advanceTimersByTimeAsync(0);
+    console.log('DIAG-AWAIT-9 after', Date.now());
     // The websocket handler starts the real turn asynchronously; finish that dispatch before checking completion acknowledgements.
     // Switch to real timers so a hung dispatch cannot stall behind this suite's fake clock.
     const dispatchedRuns = [...((f.service as any).dispatchedRuns as Set<Promise<unknown>>)]
@@ -419,6 +437,7 @@ describe('backend chat-heartbeat dispatch', () => {
     let runWaitTimeout: ReturnType<typeof setTimeout> | undefined;
     vi.useRealTimers();
     try {
+      console.log('DIAG-AWAIT-10 before', Date.now());
       await Promise.race([
         Promise.allSettled(dispatchedRuns),
         new Promise<never>((_, reject) => {
@@ -429,6 +448,7 @@ describe('backend chat-heartbeat dispatch', () => {
           }, 5_000);
         }),
       ]);
+      console.log('DIAG-AWAIT-10 after', Date.now());
     } finally {
       if (runWaitTimeout) clearTimeout(runWaitTimeout);
       vi.useFakeTimers();
