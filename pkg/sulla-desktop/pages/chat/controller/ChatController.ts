@@ -169,6 +169,8 @@ export class ChatController {
   readonly hasQueue:       ComputedRef<boolean>;
   readonly activeArtifact: ComputedRef<Artifact | null>;
   readonly canSend:        ComputedRef<boolean>;
+  /** Monotonically changes whenever a fresh local run or thread replaces the current run. */
+  get runGeneration(): number { return this.runGenerationCounter; }
 
   // Events
   private readonly bus = new EventBus<ChatEvent>();
@@ -190,6 +192,7 @@ export class ChatController {
   private continueHandler?:    () => void;
   private queuedSendDispatch: Promise<void> = Promise.resolve();
   private readonly dispatchingQueuedIds = new Set<string>();
+  private runGenerationCounter = 0;
 
   // Internal timers (voice interim, thinking tick, etc.) — kept as refs
   // on the instance so dispose() can clear them.
@@ -249,6 +252,7 @@ export class ChatController {
    * existing watchers or be notified separately.
    */
   newChat(): void {
+    this.runGenerationCounter++;
     const blank = this.fresh();
     this.olderPagesLoaded = 0;
     this.partialHistory = false;
@@ -292,6 +296,8 @@ export class ChatController {
     }
     const trimmed = text.trim();
     if (!trimmed && attachments.length === 0) return;
+    // Invalidate in-flight reconciliation before local sends or delegated handlers begin.
+    this.runGenerationCounter++;
 
     // Delegation mode — the backend owns message creation & runState.
     // Clear local staging so the composer resets; everything else flows
@@ -1178,6 +1184,11 @@ export class ChatController {
     const from = this.runState.value;
     const to = nextRunState(from, ev);
     if (to === from) return;
+    const fromMessageId = 'messageId' in from ? from.messageId : undefined;
+    const toMessageId = 'messageId' in to ? to.messageId : undefined;
+    if ((isRunning(to) && !isRunning(from)) || (isRunning(to) && fromMessageId !== toMessageId)) {
+      this.runGenerationCounter++;
+    }
     this.runState.value = to;
     this.bus.emit({ kind: 'runStateChanged', threadId: this.thread.value.id, from, to });
     if (!isRunning(to) && this.queue.value.length > 0 && to.phase === 'idle') {
@@ -1191,6 +1202,18 @@ export class ChatController {
     if (this.isRunning.value) return;
     const lastMessage = this.thread.value.messages.at(-1);
     this.transitionRun({ type: 'stream', messageId: lastMessage?.id ?? newMessageId() });
+  }
+
+  /** Apply backend-authoritative idle before settling running tool cards. */
+  reconcileIdleFromBackend(cutoff = Date.now(), tabId = this.tabId): void {
+    const wasRunning = this.isRunning.value;
+    this.transitionRun({ type: 'idle' });
+    this.settleInterruptedToolSteps(cutoff);
+    if (wasRunning && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('sulla:chat-running', {
+        detail: { tabId, running: false },
+      }));
+    }
   }
 
   // ─── Serialization / hydration ──────────────────────────────────

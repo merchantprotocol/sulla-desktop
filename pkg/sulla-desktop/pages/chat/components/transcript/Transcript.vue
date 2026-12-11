@@ -100,8 +100,11 @@
           v-if="typingIndicator.shouldRender"
           :state="typingIndicator"
           :can-stop="controller.isRunning.value"
+          :can-check-status="!controller.remoteRunning.value"
+          :checking-status="reconciler?.checking.value ?? false"
           @stop="controller.stop()"
           @retry="resend"
+          @check-status="checkRunState"
         />
       </div>
     </div>
@@ -139,6 +142,7 @@ import { useResultActivity } from '../../composables/useResultActivity';
 import { THREAD_AGENT_ACTIVITY_KEY } from '../../composables/useThreadAgentActivity';
 import { ChatDecisions } from '../../composables/useChatDecisions';
 import { ApprovalTranscriptProjector } from '../../services/ApprovalTranscriptProjector';
+import { CHAT_RUN_STATE_RECONCILER_KEY } from '../../services/ChatRunStateReconciler';
 import { useScrollAnchor } from '../../composables/useScrollAnchor';
 import { useChatController } from '../../controller/useChatController';
 import { LineTimeKey, LineTimes } from '../../messages/lineTime';
@@ -155,6 +159,7 @@ import { InlineBrowserCardExpansionState, InlineBrowserTranscriptProjection } fr
 
 const props = defineProps<{ reportingLevel: ReportingLevel }>();
 const controller = useChatController();
+const reconciler = inject(CHAT_RUN_STATE_RECONCILER_KEY, null);
 const browserSessions = inject(INLINE_BROWSER_SESSION_STORE_KEY);
 if (!browserSessions) throw new Error('Transcript requires the ChatPage inline browser session store.');
 const actionToasts = inject(CHAT_ACTION_TOAST_KEY);
@@ -232,6 +237,7 @@ watch(() => controller.thread.value.id, () => {
   pageEpoch++;
   loadingOlder = false;
   historyExhausted = false;
+  reconciler?.setStalled(false);
 }, { flush: 'sync' });
 async function loadOlderOnScroll(): Promise<void> {
   const el = scroller.value;
@@ -334,6 +340,16 @@ const typingInput = computed(() => typingInputBuilder.build({
   retryAvailable: canRetryLatestUserMessage.value,
 }));
 watch(typingInput, input => typingState.update(input), { immediate: true, flush: 'sync' });
+function checkRunState(): void {
+  if (!controller.remoteRunning.value) void reconciler?.checkNow();
+}
+watch(() => typingInput.value.needsRunStateVerification, needsVerification => {
+  if (needsVerification && !controller.remoteRunning.value) void reconciler?.checkNow();
+}, { immediate: true, flush: 'sync' });
+watch(() => typingIndicator.kind === 'stalled' && !controller.remoteRunning.value, stalled => {
+  reconciler?.setStalled(stalled);
+  if (stalled) void reconciler?.checkNow();
+}, { immediate: true, flush: 'sync' });
 const stopSnapshotUnsubscribe = controller.on('stopRequested', () => {
   const snapshot = typingInput.value;
   if (!controller.isRunning.value && !controller.remoteRunning.value) return;
@@ -349,7 +365,11 @@ const stopSnapshotUnsubscribe = controller.on('stopRequested', () => {
     at: now,
   });
 });
-onBeforeUnmount(() => { typingState.dispose(); stopSnapshotUnsubscribe(); });
+onBeforeUnmount(() => {
+  reconciler?.setStalled(false);
+  typingState.dispose();
+  stopSnapshotUnsubscribe();
+});
 
 const showTodayMarker = computed(() => controller.messages.value.length > 0);
 const todayLabel = computed(() => {

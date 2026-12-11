@@ -22,13 +22,72 @@ describe('a sent message never looks like it vanished', () => {
   it('shows a stalled turn and its last tool even after an interim reply', async() => {
     const bubble = mount(TypingBubble, { props: {
       state: { kind: 'stalled', shouldRender: true, bubbleVisible: true, waitingFallbackVisible: false,
-        toolName: 'read_file', agents: [], retryAvailable: false, errorMessage: null },
+        toolName: 'read_file', agents: [], retryAvailable: false, errorMessage: null,
+        stalledPhase: 'tool', lastActivityAt: Date.now() - 180_000 },
       canStop: true,
     } });
-    expect(bubble.get('[role="status"]').text()).toContain('No recent progress · Last tool: read_file');
-    await bubble.get('button').trigger('click');
+    expect(bubble.get('[role="status"]').text()).toContain('No progress on read_file · 3m');
+    await bubble.get('button[aria-label="Stop run"]').trigger('click');
     expect(bubble.emitted('stop')).toHaveLength(1);
     bubble.unmount();
+  });
+
+  it('uses plain-English bottleneck labels and a live quiet duration for each stalled phase', () => {
+    const now = Date.now();
+    const copy = (stalledPhase: string | null, quietMs: number, toolName: string | null = null) => {
+      const bubble = mount(TypingBubble, { props: { state: {
+        kind: 'stalled', shouldRender: true, bubbleVisible: true, waitingFallbackVisible: false,
+        toolName, agents: [], retryAvailable: false, errorMessage: null,
+        stalledPhase, lastActivityAt: now - quietMs,
+      } } });
+      const text = bubble.get('[role="status"]').text();
+      bubble.unmount();
+      return text;
+    };
+
+    expect(copy('tool', 180_000, 'read_file')).toContain('No progress on read_file · 3m');
+    expect(copy('thinking', 125_000)).toContain('Waiting on model response · 2m');
+    expect(copy('streaming', 61_000)).toContain('Response stalled · 1m');
+    expect(copy('remote', 120_000)).toContain('Waiting on remote run · 2m');
+    expect(copy(null, 180_000)).toContain('No progress for 3m');
+  });
+
+  it('offers Check status, conditional Stop, and Retry recovery actions', async() => {
+    const bubble = mount(TypingBubble, { props: { state: {
+      kind: 'stalled', shouldRender: true, bubbleVisible: true, waitingFallbackVisible: false,
+      toolName: null, agents: [], retryAvailable: true, errorMessage: null,
+      stalledPhase: 'thinking', lastActivityAt: Date.now() - 120_000,
+    }, canStop: true, canCheckStatus: true, checkingStatus: false } });
+
+    await bubble.get('button[aria-label="Check status"]').trigger('click');
+    await bubble.get('button[aria-label="Stop run"]').trigger('click');
+    await bubble.get('button[aria-label="Retry run"]').trigger('click');
+    expect(bubble.emitted('check-status')).toHaveLength(1);
+    expect(bubble.emitted('stop')).toHaveLength(1);
+    expect(bubble.emitted('retry')).toHaveLength(1);
+    await bubble.setProps({ checkingStatus: true, canStop: false });
+    expect(bubble.get('button[aria-label="Check status"]').attributes('disabled')).toBeDefined();
+    expect(bubble.find('button[aria-label="Stop run"]').exists()).toBe(false);
+    expect(bubble.get('button[aria-label="Check status"]').text()).toContain('Checking');
+    bubble.unmount();
+  });
+
+  // Break-it 5: the elapsed-quiet ticker never survives the stalled row.
+  it('clears the elapsed quiet interval when leaving stalled and on unmount', async() => {
+    vi.useFakeTimers();
+    const state = (kind: 'stalled' | 'running') => ({
+      kind, shouldRender: true, bubbleVisible: kind === 'stalled', waitingFallbackVisible: false,
+      toolName: null, agents: [], retryAvailable: false, errorMessage: null,
+      stalledPhase: kind === 'stalled' ? 'thinking' : null, lastActivityAt: Date.now() - 120_000,
+    });
+    const bubble = mount(TypingBubble, { props: { state: state('stalled') } });
+    expect(vi.getTimerCount()).toBe(1);
+    await bubble.setProps({ state: state('running') });
+    expect(vi.getTimerCount()).toBe(0);
+    await bubble.setProps({ state: state('stalled') });
+    expect(vi.getTimerCount()).toBe(1);
+    bubble.unmount();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('shows the wait while running with nothing from Sulla after the message', () => {

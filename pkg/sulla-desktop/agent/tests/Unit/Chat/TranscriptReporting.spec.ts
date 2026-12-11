@@ -14,6 +14,9 @@ import Transcript from '@pkg/pages/chat/components/transcript/Transcript.vue';
 import { DetailedTraceProjection } from '@pkg/pages/chat/components/transcript/DetailedTraceProjection';
 import { TracePayloadSerializer } from '@pkg/pages/chat/components/transcript/TracePayloadSerializer';
 import { TranscriptReporting } from '@pkg/pages/chat/components/transcript/toolGroups';
+import { CHAT_RUN_STATE_RECONCILER_KEY } from '@pkg/pages/chat/services/ChatRunStateReconciler';
+import { CHAT_ACTION_TOAST_KEY } from '@pkg/pages/chat/services/browser/ChatActionToastController';
+import { INLINE_BROWSER_SESSION_STORE_KEY } from '@pkg/pages/chat/services/browser/InlineBrowserSessionStore';
 import { ChatController } from '@pkg/pages/chat/controller/ChatController';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
 import type { Message, SullaMessage } from '@pkg/pages/chat/models/Message';
@@ -34,6 +37,7 @@ class ReportingFixture {
   private readonly dispatcher = createMessageDispatcher();
   private readonly adapter = Object.create(PersonaAdapter.prototype);
   readonly reporting = new TranscriptReporting();
+  readonly reconciler = { checking: ref(false), checkNow: vi.fn(), setStalled: vi.fn() };
 
   constructor(readonly chat = new ChatController()) {
     onTestFinished(() => chat.dispose());
@@ -61,7 +65,12 @@ class ReportingFixture {
     if (!scroll) Object.defineProperty(HTMLElement.prototype, 'scrollTo', { configurable: true, value() {} });
     const wrapper = mount(Transcript, {
       props:  { reportingLevel: level },
-      global: { provide: { [ChatControllerKey as symbol]: this.chat } },
+      global: { provide: {
+        [ChatControllerKey as symbol]: this.chat,
+        [INLINE_BROWSER_SESSION_STORE_KEY as symbol]: { forThread: () => [], load: vi.fn(() => Promise.resolve([])) },
+        [CHAT_ACTION_TOAST_KEY as symbol]: {},
+        [CHAT_RUN_STATE_RECONCILER_KEY as symbol]: this.reconciler,
+      } },
     });
     onTestFinished(() => {
       wrapper.unmount();
@@ -89,6 +98,24 @@ it('keeps the Standard entry projection identical for info and debug while Brief
   expect(debugProjection.some(row => row.kind === 'activity' && row.text === 'Bash · ok')).toBe(true);
   expect(live.reporting.standardEntries(live.chat.messages.value, 'fatal')).not.toEqual(standard);
   expect(live.reporting.standardEntries(live.chat.messages.value, 'fatal').map(row => row.id)).not.toContain(standard.find(row => row.kind === 'card' && row.message.kind === 'user')?.id);
+});
+
+// risk: completed answer with stale running UI — all reporting modes must ask the backend to confirm idle.
+it('rechecks backend run state after a final reply in Standard, Detailed, and Brief', () => {
+  for (const level of ['info', 'debug', 'fatal'] as const) {
+    const live = new ReportingFixture();
+    const userId = asMessageId(`user-${level}`);
+    const id = asMessageId(`final-${level}`);
+    const now = Date.now();
+    live.chat.appendMessage({ id: userId, kind: 'user', createdAt: now - 1, text: 'Hello' });
+    live.chat.transitionRun({ type: 'stream', messageId: id, at: now });
+    live.chat.appendMessage({
+      id, kind: 'sulla', createdAt: now + 1, text: 'Finished reply', model: 'fixture', replyDisposition: 'final',
+    } as SullaMessage);
+
+    live.mount(level);
+    expect(live.reconciler.checkNow).toHaveBeenCalledTimes(1);
+  }
 });
 
 // risk: completed tool calls do not leak into Standard, but remain inspectable in Detailed.

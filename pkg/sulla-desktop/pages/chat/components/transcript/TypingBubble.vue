@@ -24,7 +24,16 @@
       </span>
       <template v-if="state.kind === 'stalled'">
         <span class="typing-indicator__stalled-label">{{ bubbleLabel }}</span>
-        <button v-if="canStop" type="button" class="typing-indicator__retry" @click="$emit('stop')">Stop</button>
+        <button
+          v-if="canCheckStatus !== false"
+          type="button"
+          class="typing-indicator__action"
+          aria-label="Check status"
+          :disabled="checkingStatus"
+          @click="$emit('check-status')"
+        >{{ checkingStatus ? 'Checking…' : 'Check status' }}</button>
+        <button v-if="state.retryAvailable" type="button" class="typing-indicator__action" aria-label="Retry run" @click="$emit('retry')">Retry</button>
+        <button v-if="canStop" type="button" class="typing-indicator__action" aria-label="Stop run" @click="$emit('stop')">Stop</button>
       </template>
     </div>
 
@@ -52,16 +61,42 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 
-import type { TypingIndicatorSnapshot } from './TypingIndicatorState';
+import { TypingIndicatorState, type TypingIndicatorSnapshot } from './TypingIndicatorState';
 
-const props = defineProps<{ state: Readonly<TypingIndicatorSnapshot>; canStop?: boolean }>();
-defineEmits<{ retry: []; stop: [] }>();
+const props = defineProps<{
+  state: Readonly<TypingIndicatorSnapshot>;
+  canStop?: boolean;
+  canCheckStatus?: boolean;
+  checkingStatus?: boolean;
+}>();
+defineEmits<{ retry: []; stop: []; 'check-status': [] }>();
+
+const now = ref(Date.now());
+let elapsedInterval: ReturnType<typeof setInterval> | null = null;
+function updateElapsedTimer(stalled: boolean): void {
+  if (elapsedInterval !== null) {
+    clearInterval(elapsedInterval);
+    elapsedInterval = null;
+  }
+  if (!stalled) return;
+  now.value = Date.now();
+  elapsedInterval = setInterval(() => { now.value = Date.now(); }, 5_000);
+}
+watch(() => props.state.kind === 'stalled', updateElapsedTimer, { immediate: true });
+onBeforeUnmount(() => updateElapsedTimer(false));
 
 const bubbleLabel = computed(() => {
   if (props.state.kind === 'stalled') {
-    return props.state.toolName ? `No recent progress · Last tool: ${ props.state.toolName }` : 'No recent progress';
+    const lastActivityAt = props.state.lastActivityAt ?? 0;
+    const elapsed = lastActivityAt > 0 ? TypingIndicatorState.formatQuietDuration(now.value - lastActivityAt) : null;
+    const suffix = elapsed ? ` · ${elapsed}` : '';
+    if (props.state.stalledPhase === 'tool' || props.state.toolName) return `No progress on ${props.state.toolName ?? 'tool'}${suffix}`;
+    if (props.state.stalledPhase === 'thinking') return `Waiting on model response${suffix}`;
+    if (props.state.stalledPhase === 'streaming') return `Response stalled${suffix}`;
+    if (props.state.stalledPhase === 'remote') return `Waiting on remote run${suffix}`;
+    return elapsed ? `No progress for ${elapsed}` : 'No recent progress';
   }
   if (props.state.kind === 'tool') return `Sulla is using ${props.state.toolName ?? 'a tool'}`;
   return 'Sulla is thinking';
@@ -71,7 +106,7 @@ const toolShown = computed(() => Boolean(props.state.toolName) && (props.state.k
 
 <style scoped>
 .typing-indicator-tail { max-width: 900px; min-height: 26px; margin: 12px 0 0; }
-.typing-indicator { display: flex; align-items: flex-end; gap: 8px; animation: typing-indicator-in 240ms cubic-bezier(.16, 1, .3, 1); }
+.typing-indicator { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; animation: typing-indicator-in 240ms cubic-bezier(.16, 1, .3, 1); }
 .typing-indicator__bubble {
   display: inline-grid; grid-template: 1fr / 1fr; place-items: center; width: 42px; height: 26px;
   border-radius: 13px 13px 13px 4px;
@@ -107,6 +142,14 @@ const toolShown = computed(() => Boolean(props.state.toolName) && (props.state.k
 .typing-indicator__retry { border: 0; padding: 0; border-radius: 4px; background: none; color: var(--text-secondary); font: inherit; font-size: 12.5px; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
 .typing-indicator__retry:hover { color: var(--text-primary); }
 .typing-indicator__retry:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.typing-indicator__action {
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--bg-surface)); padding: 2px 7px; border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 5%, var(--bg-surface)); color: var(--text-secondary);
+  font-family: inherit; font-size: 12px; line-height: 1.4; cursor: pointer;
+}
+.typing-indicator__action:hover:not(:disabled) { color: var(--text-primary); border-color: var(--accent); }
+.typing-indicator__action:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.typing-indicator__action:disabled { opacity: .65; cursor: wait; }
 @keyframes typing-indicator-in { from { opacity: 0; transform: translateY(4px) scale(.96); } }
 @keyframes typing-indicator-dot { 0%, 56%, 100% { opacity: .3; transform: translateY(0); } 28% { opacity: .78; transform: translateY(-2px); } }
 @keyframes typing-indicator-tool { from { opacity: .45; transform: scale(.9); } to { opacity: .88; transform: scale(1); } }
