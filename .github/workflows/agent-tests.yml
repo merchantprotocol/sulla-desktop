@@ -344,7 +344,7 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test -n "$SULLA_AGENT_TEST_PLAN"
-          yarn test:pr --shard=${{ matrix.shard }}/4 --reporter=default --reporter=github-actions --reporter=./scripts/pr-shard-telemetry.mjs --reporter=json --outputFile="$SULLA_VITEST_REPORT" --exclude=pkg/sulla-desktop/agent/tests/Unit/Services/BackendGraphWebSocketService.chat-heartbeat.spec.ts --exclude=pkg/sulla-desktop/agent/tests/Feature/Vault/HumanWebsiteLoginEndToEnd.spec.ts
+          yarn test:pr --shard=${{ matrix.shard }}/4 --reporter=default --reporter=github-actions --reporter=./scripts/pr-shard-telemetry.mjs --reporter=json --outputFile="$SULLA_VITEST_REPORT" --exclude=pkg/sulla-desktop/agent/tests/Unit/Services/BackendGraphWebSocketService.chat-heartbeat.spec.ts
       - name: Full diagnostics for failing Use Case specs
         if: always()
         env:
@@ -628,11 +628,6 @@ jobs:
             printf "::notice title=heartbeat-isolated::test-passed exit=0\\n"
           fi
           exit "$status"
-      # Keep per-case vault isolation and production KDF settings; only the scheduling changes.
-      - name: Run website-login end-to-end spec outside the short PR shard budget
-        if: github.event_name == 'pull_request'
-        timeout-minutes: 4
-        run: timeout --signal=TERM --kill-after=15s 3m yarn test:agent pkg/sulla-desktop/agent/tests/Feature/Vault/HumanWebsiteLoginEndToEnd.spec.ts --reporter=default --reporter=github-actions
       - name: Final isolated heartbeat boundary
         if: always()
         env:

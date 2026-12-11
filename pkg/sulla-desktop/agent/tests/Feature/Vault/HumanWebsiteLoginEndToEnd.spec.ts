@@ -8,7 +8,7 @@ import { EventEmitter } from 'node:events';
 import { TextDecoder, TextEncoder } from 'node:util';
 
 import { parseHTML } from 'linkedom';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const broker = vi.hoisted(() => ({ integrationMetadata: vi.fn(), integrationMetadataForAgent: vi.fn(), setActiveIntegrationAccount: vi.fn() }));
 const loggingMock = vi.hoisted(() => ({ log: vi.fn(), warn: vi.fn(), error: vi.fn() }));
@@ -67,7 +67,7 @@ import type { BrokerClaims } from '../../../../../../services/sulla-vault/src/co
 // @ts-ignore The console view is intentionally JavaScript-only; some typecheck graphs resolve it and others do not.
 import { ItemEditorView } from '../../../../../../services/sulla-vault/console/local/app/ItemEditorView.js';
 import type { VaultItemPlaintext } from '@sulla/vault-crypto';
-import { LegacyVaultAuthorityDriver, LegacyVaultDatabase } from '../../Support/LegacyVaultHarness';
+import { LegacyVaultAuthorityDriver, LegacyVaultTemplate } from '../../Support/LegacyVaultHarness';
 import { GuestBridge } from '../../../../main/browserTabs/GuestBridge';
 import { GetPageSnapshotWorker } from '../../../tools/browser/snapshot';
 import { GetPageTextWorker } from '../../../tools/browser/text';
@@ -90,10 +90,19 @@ type LoginPolicy = VaultItemPlaintext['agentPolicy'];
 type HumanSession = { sessionId: string; csrf: string };
 type BrowserToolResult = { responseString: string; successBoolean: boolean };
 
+/**
+ * A fresh, unlocked LocalVaultAuthority per test over the file's template database, which `open()` restores to
+ * the state right after the vault's real first unlock. Nothing written by one test is visible to the next.
+ */
 class RealVaultFixture {
-  readonly database = new LegacyVaultDatabase('');
   driver: LegacyVaultAuthorityDriver | null = null;
   private session: HumanSession | null = null;
+
+  constructor(private readonly template: LegacyVaultTemplate) {}
+
+  get database() {
+    return this.template.database;
+  }
 
   get authority() {
     if (!this.driver) throw new Error('fixture is not open');
@@ -101,9 +110,8 @@ class RealVaultFixture {
   }
 
   async open(): Promise<void> {
-    await this.database.open();
-    this.driver = new LegacyVaultAuthorityDriver(this.database.db);
-    const session = await this.driver.unlock(VAULT_PASSWORD);
+    this.driver = await this.template.checkout();
+    const session = this.driver.humanSession();
     this.session = { sessionId: session.sessionId, csrf: session.csrf };
   }
 
@@ -180,7 +188,7 @@ class RealVaultFixture {
   }
 
   async close(): Promise<void> {
-    await this.database.close();
+    this.driver?.authority.lockNow();
     this.driver = null;
     this.session = null;
   }
@@ -200,7 +208,8 @@ class AgentOutputRecorder {
   }
 }
 
-let fixture = new RealVaultFixture();
+let template: LegacyVaultTemplate;
+let fixture: RealVaultFixture;
 let recorder = new AgentOutputRecorder();
 let consoleCalls: unknown[][] = [];
 let restoreConsole: Array<() => void> = [];
@@ -535,8 +544,16 @@ function recordThrown(error: unknown): void {
     : error);
 }
 
+beforeAll(async() => {
+  template = await LegacyVaultTemplate.create(VAULT_PASSWORD);
+});
+
+afterAll(async() => {
+  await template?.close();
+});
+
 beforeEach(async() => {
-  fixture = new RealVaultFixture();
+  fixture = new RealVaultFixture(template);
   await fixture.open();
   expect(fixture.database.engine).toBe('pglite');
   await fixture.ensureUnlocked();
