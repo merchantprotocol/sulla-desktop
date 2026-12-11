@@ -12,7 +12,8 @@ import { TestDatabase } from '../Support/TestDatabase';
 const dbDescribe = TestDatabase.available() ? describe : process.env.CI ? describe : describe.skip;
 
 dbDescribe('Agent task wait claim leases with real Postgres', () => {
-  const database = new TestDatabase();
+  // The startup scheduler enumerates all waits, including rows seeded by other full-suite specs.
+  const database = new TestDatabase(undefined, { isolated: true });
   let repository: AgentTaskWaitRepository;
 
   beforeAll(async() => {
@@ -79,16 +80,16 @@ dbDescribe('Agent task wait claim leases with real Postgres', () => {
 
     const wake = vi.fn(async(_wait: AgentTaskWait) => true);
     const scheduler = new AgentWakeScheduler(repository, wake);
-    let completedCount = 0;
+    const completedJobs: string[] = [];
     const completeClaim = repository.completeClaim.bind(repository);
     const completionSpy = vi.spyOn(repository, 'completeClaim').mockImplementation(async(jobId, taskIndex, claimedUntil, waitId) => {
       const result = await completeClaim(jobId, taskIndex, claimedUntil, waitId);
-      if (result) completedCount++;
+      if (result) completedJobs.push(jobId);
       return result;
     });
     try {
       await scheduler.start();
-      await vi.waitFor(() => expect(completedCount).toBe(2), { timeout: 2_000, interval: 20 });
+      await vi.waitFor(() => expect([...completedJobs].sort()).toEqual([expiredJob, scheduledJob].sort()), { timeout: 2_000, interval: 20 });
 
       expect(wake.mock.calls.map(([wait]) => wait.jobId).sort()).toEqual([expiredJob, scheduledJob].sort());
       expect(wake).toHaveBeenCalledTimes(2);

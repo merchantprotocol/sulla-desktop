@@ -10,12 +10,15 @@ import { migrationsRegistry } from '../../database/migrations';
 
 /** A disposable schema which exercises the same ordered migration registry as Desktop. */
 export class TestDatabase {
-  readonly schema = process.env.SULLA_TEST_SCHEMA ?? `spec_${ randomUUID().replaceAll('-', '') }`;
-  private readonly ownsSchema = !process.env.SULLA_TEST_SCHEMA;
+  readonly schema: string;
+  private readonly ownsSchema: boolean;
   private admin: Pool;
   private pool: Pool | null = null;
 
-  constructor(readonly url = process.env.SULLA_TEST_DATABASE_URL ?? '') {
+  constructor(readonly url = process.env.SULLA_TEST_DATABASE_URL ?? '', options: { isolated?: boolean } = {}) {
+    const sharedSchema = options.isolated ? undefined : process.env.SULLA_TEST_SCHEMA;
+    this.schema = sharedSchema ?? `spec_${ randomUUID().replaceAll('-', '') }`;
+    this.ownsSchema = !sharedSchema;
     this.admin = new Pool({ connectionString: url });
   }
 
