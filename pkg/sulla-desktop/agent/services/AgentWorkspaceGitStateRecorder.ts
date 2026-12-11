@@ -45,6 +45,8 @@ export interface AgentWorkspaceGitRepoState {
   dirtyFiles:      number;
   unpushedCommits: number;
   upstream:        string | null;
+  /** Fetch URL of the upstream's remote (or origin), credentials stripped. Absent in receipts written before C3. */
+  remoteUrl?:      string | null;
 }
 
 /** Exact on-disk shape of `.workspace-git-state.json`. A missing file means the state is unknown. */
@@ -120,7 +122,10 @@ const GIT_STATE_SCRIPT = [
   '  if [ -z "$head" ]; then unpushed=0',
   '  elif [ -n "$upstream" ]; then unpushed=$(g rev-list --count "@{u}..HEAD" 2>/dev/null) || unpushed=-1',
   '  else unpushed=$(g rev-list --count HEAD --not --remotes 2>/dev/null) || unpushed=-1; fi',
-  '  printf "R\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n" "$d" "$branch" "$head" "$upstream" "$dirty" "$unpushed"',
+  '  remote_name=${upstream%%/*}; [ -n "$upstream" ] || remote_name=origin',
+  // Credentials never reach the receipt: strip any user:token@ from the URL.
+  '  remote=$(g remote get-url "$remote_name" 2>/dev/null | sed -E "s#^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@#\\1#" || true)',
+  '  printf "R\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n" "$d" "$branch" "$head" "$upstream" "$dirty" "$unpushed" "$remote"',
   'done',
 ].join('\n');
 
@@ -134,8 +139,8 @@ export class AgentWorkspaceGitStateParser {
     const unknownCounts: string[] = [];
     for (const line of stdout.split('\n')) {
       const fields = line.split('\t');
-      if (fields[0] !== 'R' || fields.length !== 7) continue;
-      const [, repoPath, branch, head, upstream, dirty, unpushed] = fields;
+      if (fields[0] !== 'R' || (fields.length !== 7 && fields.length !== 8)) continue;
+      const [, repoPath, branch, head, upstream, dirty, unpushed, remote] = fields;
       const dirtyFiles = this.count(dirty);
       const unpushedCommits = this.count(unpushed);
       if (dirtyFiles < 0 || unpushedCommits < 0) unknownCounts.push(repoPath);
@@ -146,9 +151,17 @@ export class AgentWorkspaceGitStateParser {
         dirtyFiles,
         unpushedCommits,
         upstream: upstream || null,
+        remoteUrl: this.credentialFree(remote),
       });
     }
     return { repos, unknownCounts };
+  }
+
+  /** Defence in depth: the probe already strips userinfo; never let a credential through either way. */
+  private credentialFree(value: string | undefined): string | null {
+    const trimmed = (value ?? '').trim();
+    if (!trimmed) return null;
+    return trimmed.replace(/^([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/@]*@/, '$1');
   }
 
   private count(value: string): number {

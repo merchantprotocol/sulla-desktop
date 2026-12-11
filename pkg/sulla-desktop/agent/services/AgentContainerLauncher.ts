@@ -39,6 +39,19 @@ import {
 import { getIntegrationService } from './IntegrationService';
 import { AgentPersistenceKey, AgentWorkspaceGitStateRecorder, type AgentWorkspaceGitStateSummary, type AgentWorkspaceGitStateTarget } from './AgentWorkspaceGitStateRecorder';
 import { GuestAtomicFileWriter, GuestDockerContainerExec, GuestWorkspaceLaunchLease } from './AgentWorkspaceGitStateGuestPorts';
+import { AgentWorkspaceRestorer } from './AgentWorkspaceRestorer';
+import {
+  agentWorkspaceRestoreBindings,
+  ContainerGitRepoCloner,
+  DesktopRestoreGitCredentials,
+  GuestDockerRestoreCommands,
+  GuestWorkspaceGitStateReceiptReader,
+  WorkspaceRemovalGateHold,
+} from './AgentWorkspaceRestorePorts';
+import { AgentWorkspaceRestoreWakeFlow, ContainerStopReasonPolicy } from './AgentWorkspaceRestoreWakeFlow';
+import { GitMirrorCache } from './gitCache/GitMirrorCache';
+import { CONTAINER_GIT_CACHE_ROOT } from './gitCache/GitCachePaths';
+import { withGitHubBrokerRemote } from '../tools/github/gitBrokerTransport';
 import { RunActivity } from './RunActivity';
 import { runTools } from './RunToolTracker';
 import { getServiceLifecycleManager } from './ServiceLifecycleManager';
@@ -1436,6 +1449,10 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
   // not mean this is a resumed run. Fresh tasks must not depend on recovery
   // inventory being available.
   const shouldRecoverExistingWorkspace = Boolean(run.recoverExistingWorkspace);
+  const launchPersistence = AgentPersistenceKey.from(run.persistenceKey);
+  const wakeResumer = new AgentWorkspaceRestoreWakeFlow(agentWorkspaceRestoreBindings.removalGate, { warn: message => log.warn(message) });
+  let removalGateHold: WorkspaceRemovalGateHold | undefined;
+  let workspaceRestoreNeeded = false;
   let containerName: string = new AgentContainerNameGenerator().next(run.jobId, run.taskIndex);
   let capabilityJti: string = crypto.randomUUID();
   let retainedContainer: RetainedAgentContainer | undefined;
@@ -1548,11 +1565,17 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     };
     if (shouldRecoverExistingWorkspace) {
       try {
-        retainedContainer = await workspaceRecovery.findForResume(
-          { ...restartIdentity, launchKind: run.kind },
-          run.state.messages as Array<{ role?: string; content?: unknown }>,
-          WORKSPACE_RECOVERY_NOTICE,
+        // Wait for any in-flight save/remove of this workspace, then hold the
+        // gate through inventory, start and restore (C3 break-it: wake during removal).
+        if (launchPersistence) removalGateHold = await wakeResumer.holdRemovalGate(launchPersistence.hash);
+        retainedContainer = await wakeResumer.findRetained(
+          () => workspaceRecovery.find({ ...restartIdentity, launchKind: run.kind }),
+          Boolean(removalGateHold?.contended),
         );
+        // No retained container means its container-local workspace is gone:
+        // restore it after the new container starts (C3/C4).
+        if (!retainedContainer && launchPersistence) workspaceRestoreNeeded = true;
+        else if (!retainedContainer) workspaceRecovery.appendNoticeToPrompt(run.state.messages as Array<{ role?: string; content?: unknown }>, WORKSPACE_RECOVERY_NOTICE);
       } catch (error) {
         const detail = error instanceof Error ? `${ error.name }: ${ error.message }` : String(error);
         if (error instanceof AgentContainerAlreadyRunningError) {
@@ -1571,9 +1594,12 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
         capabilityJti = retainedContainer.capabilityJti;
         containerId = retainedContainer.id;
       } else {
+        // A restore replaces this notice with its own outcome once the container runs.
         workspaceRecoveryNotice = WORKSPACE_RECOVERY_NOTICE;
         if (!workspaceRecoveryInventoryFailed) {
-          log.warn('[AgentContainer] No retained workspace was found; continuing with a fresh container');
+          log.warn(workspaceRestoreNeeded
+            ? '[AgentContainer] No retained container was found; its workspace will be restored into a fresh container'
+            : '[AgentContainer] No retained workspace was found; continuing with a fresh container');
         }
       }
     }
@@ -1588,7 +1614,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       scopes, capabilityJti, deriveCapabilitySigningKey(installationSecret), LEASE_MS,
       new GuestSessionLeaseFiles(`/dev/shm/sulla-agent-secrets/${ containerName }-${ capabilityJti }`, identity), version);
     toolSession = getMCPServerHost().registerSession(run.state, IDLE_MS + 5 * 60_000, toolBinding, version);
-    const persistence = AgentPersistenceKey.from(run.persistenceKey);
+    const persistence = launchPersistence;
     const stableKey = persistence?.hash;
     const dirsTask = phase('dirs', async() => {
       if (!stableKey) {
@@ -1769,6 +1795,34 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       workspaceSeedSource,
       workspaceSourceBinding, run.jobId, Boolean(retainedContainer),
     );
+    if (workspaceRestoreNeeded && persistence) {
+      // The container runs and its lease is issued: re-clone the saved branches
+      // before the first prompt. A failed restore always keeps the fallback notice.
+      const restoreCommands = new GuestDockerRestoreCommands((args, input, timeoutMs) => runGuest(args, input, timeoutMs));
+      const restoreLogger = { info: (message: string) => log.info(message), warn: (message: string) => log.warn(message) };
+      const restorer = new AgentWorkspaceRestorer({
+        lookup:   agentWorkspaceRestoreBindings.lookup,
+        receipts: new GuestWorkspaceGitStateReceiptReader((args, input, timeoutMs) => runGuest(args, input, timeoutMs), GUEST_CONVERSATIONS_ROOT, restoreLogger),
+        cloner:   new ContainerGitRepoCloner(
+          restoreCommands,
+          new DesktopRestoreGitCredentials({
+            usesVaultAuthority: usesContainerVaultAuthority,
+            withBrokerRemote:   (remoteUrl, use) => withGitHubBrokerRemote(getMCPServerHost().peekToolSession(toolSession!.id)?.executionContext, remoteUrl, use),
+            integrationToken:   async() => (await getIntegrationService().getIntegrationValue('github', 'token'))?.value,
+          }),
+          { ensure: (owner, repo) => new GitMirrorCache().ensure(owner, repo, getMCPServerHost().peekToolSession(toolSession!.id)?.executionContext) },
+          CONTAINER_GIT_CACHE_ROOT,
+          restoreLogger,
+        ),
+        logger: restoreLogger,
+      });
+      const outcome = await phase('workspaceRestore', () => restorer.restore({
+        persistenceHash: persistence.hash, containerName, workspaceRoot: providerWorkspace,
+      }));
+      workspaceRecoveryNotice = restorer.noticeFor(outcome);
+    }
+    await removalGateHold?.release();
+    removalGateHold = undefined;
     if (workspaceRecoveryNotice) {
       workspaceRecovery.appendNoticeToPrompt(run.state.messages as Array<{ role?: string; content?: unknown }>, workspaceRecoveryNotice);
     }
@@ -1786,7 +1840,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     log.info(`[AgentContainer] ${ containerName } can reach graph MCP host`);
     perf.log(`[ContainerStart] name=${ containerName } ${ [
       'identity', 'vaultPrincipal', 'toolsService', 'dirs', 'memorySeed', 'chown', 'providerFiles', 'secrets',
-      'egress', 'create', 'filesActor', 'network', 'start', 'mcpProbe',
+      'egress', 'create', 'filesActor', 'network', 'start', 'workspaceRestore', 'mcpProbe',
     ].map(name => `${ name }Ms=${ phaseMs[name] ?? 0 }`).join(' ') } totalMs=${ Date.now() - launchStartedAt }`);
     firstRunTrace('chat', 'agent container started', { provider: run.provider, ...phaseMs, totalMs: Date.now() - launchStartedAt });
     unregisterRuntime = registerAgentContainerRuntime(binding, version === '2' ? issuer : undefined);
@@ -1988,6 +2042,9 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
         }
         providerBridgeRefs.clear();
         // While the container still runs: never blocks or fails close.
+        await wakeResumer.beforeStop(agentWorkspaceRestoreBindings.beforeStopHook, containerId ? {
+          containerName, persistenceHash: persistence?.hash ?? '', reason: new ContainerStopReasonPolicy().classify(closeRemoval.reason),
+        } : undefined);
         const gitState = await recordWorkspaceGitState();
         return withGitState(await cleanupContainerResources(runtime, containerId, secretDir, providerFiles, {
           name: containerName, reason: closeRemoval.reason, caller: closeRemoval.caller,
@@ -2014,6 +2071,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       get closed() { return closePromise !== undefined || lifecycleAbort.signal.aborted; },
     };
   } catch (error) {
+    await removalGateHold?.release().catch(() => undefined);
     lifecycleAbort.abort();
     if (renewTimer) clearInterval(renewTimer);
     if (livenessTimer) clearInterval(livenessTimer);
