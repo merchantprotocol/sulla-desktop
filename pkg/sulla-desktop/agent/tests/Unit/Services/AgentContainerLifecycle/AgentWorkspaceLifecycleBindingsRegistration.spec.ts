@@ -43,10 +43,10 @@ vi.mock('@pkg/main/sullaFilesWatcher', () => ({
 vi.mock('@pkg/agent/integrations', () => ({ SullaIntegrations: vi.fn() }));
 
 import { agentWorkspaceRestoreBindings } from '@pkg/agent/services/AgentWorkspaceRestorePorts';
-import type { SavedWorkspaceRecord } from '@pkg/agent/services/AgentWorkspaceRestoreTypes';
 import { AgentDependencyReclaimRegistry } from '@pkg/main/agentContainerLifecycle/AgentDependencyReclaimRuntimeFactory';
 import { AgentWorkspaceRemovalGateRegistry } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
 import { AGENT_WORKSPACE_SAVE_RECORD_DIRECTORY, AgentWorkspaceSaveRecordStore } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceSaveRecordStore';
+import type { SavedWorkspaceRecord } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceSaveTypes';
 import { ApplicationServiceRegistrations } from '@pkg/main/startup/ApplicationServiceRegistrations';
 
 type Hook = () => Promise<void>;

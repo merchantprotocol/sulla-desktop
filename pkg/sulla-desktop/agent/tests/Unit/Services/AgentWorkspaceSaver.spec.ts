@@ -5,12 +5,12 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  chmodSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync,
+  chmodSync, constants, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { AgentWorkspaceBundleArchive, type AgentWorkspaceBundleTransferPort } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceBundleArchive';
 import { GitHubRemoteUrl } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceSaveSandbox';
@@ -93,6 +93,52 @@ class FakeVm implements AgentWorkspaceSaveShellPort {
   }
 }
 
+/**
+ * One real seeded remote (main = README.md "hello") plus a checkout whose origin is
+ * the github.com URL, built once per file. Neither repo stores an absolute path to
+ * the template root, so a recursive copy is an identical, independent fixture.
+ */
+class SeededGitTemplate {
+  private static instance?: SeededGitTemplate;
+  readonly root = mkdtempSync(path.join(tmpdir(), 'sulla-save-template-'));
+
+  static shared(): SeededGitTemplate {
+    SeededGitTemplate.instance ??= new SeededGitTemplate();
+
+    return SeededGitTemplate.instance;
+  }
+
+  static dispose(): void {
+    if (SeededGitTemplate.instance) rmSync(SeededGitTemplate.instance.root, { recursive: true, force: true });
+    SeededGitTemplate.instance = undefined;
+  }
+
+  private constructor() {
+    const remote = path.join(this.root, 'remotes', 'app.git');
+    const seed = path.join(this.root, 'seed');
+    const checkout = path.join(this.root, 'upper', 'workspace', 'app');
+
+    this.git(this.root, 'init', '-q', '--bare', '-b', 'main', remote);
+    this.git(this.root, 'clone', '-q', remote, seed);
+    writeFileSync(path.join(seed, 'README.md'), 'hello\n');
+    this.git(seed, 'add', '.');
+    this.git(seed, '-c', 'user.name=Test', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'seed');
+    this.git(seed, 'push', '-q', 'origin', 'HEAD:main');
+    mkdirSync(path.dirname(checkout), { recursive: true });
+    this.git(this.root, 'clone', '-q', remote, checkout);
+    this.git(checkout, 'remote', 'set-url', 'origin', 'https://github.com/acme/app.git');
+    this.git(checkout, 'fetch', '-q', remote, '+refs/heads/*:refs/remotes/origin/*');
+  }
+
+  copyInto(root: string): void {
+    for (const dir of ['remotes', 'upper']) cpSync(path.join(this.root, dir), path.join(root, dir), { recursive: true });
+  }
+
+  private git(cwd: string, ...args: string[]): void {
+    execFileSync(REAL_GIT, ['-c', 'safe.directory=*', ...args], { cwd });
+  }
+}
+
 class GitFixture {
   readonly root = mkdtempSync(path.join(tmpdir(), 'sulla-save-'));
   readonly upper = path.join(this.root, 'upper');
@@ -124,14 +170,8 @@ class GitFixture {
     chmodSync(path.join(this.vmBin, 'git'), 0o755);
     chmodSync(path.join(this.sandboxBin, 'git'), 0o755);
 
-    this.git(this.root, 'init', '-q', '--bare', '-b', 'main', this.remote);
-    const seed = path.join(this.root, 'seed');
-    this.git(this.root, 'clone', '-q', this.remote, seed);
-    writeFileSync(path.join(seed, 'README.md'), 'hello\n');
-    this.git(seed, 'add', '.');
-    this.commit(seed, 'seed');
-    this.git(seed, 'push', '-q', 'origin', 'HEAD:main');
-    this.cloneTo(this.checkout);
+    // Copy the seeded remote + checkout instead of re-running ~8 git processes per test.
+    SeededGitTemplate.shared().copyInto(this.root);
   }
 
   /** A checkout whose origin is the github.com URL the fake network serves. */
@@ -207,6 +247,7 @@ function flagValue(args: string[], flag: string): string[] {
 let fixture: GitFixture;
 beforeEach(() => { fixture = new GitFixture() });
 afterEach(() => fixture.dispose());
+afterAll(() => SeededGitTemplate.dispose());
 
 describe('MUST-FIX 1: git never runs as VM root on the agent repo', () => {
   // risk: container escape — an attacker repo config (clean filter, gpg.program, hooks) must not run anything on the VM side.
