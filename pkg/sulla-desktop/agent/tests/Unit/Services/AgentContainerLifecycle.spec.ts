@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -133,8 +133,11 @@ class FakeSaver implements AgentWorkspaceSaverPort {
 
   constructor(private readonly world: World) {}
 
+  readonly failOnExcluded = new Map<string, boolean>();
+
   async save(target: AgentWorkspaceSaveTarget, options: AgentWorkspaceSaveOptions = {}): Promise<AgentWorkspaceSaveOutcome> {
     this.bundleMode.set(target.containerId, options.bundleOnPushFailure === true);
+    this.failOnExcluded.set(target.containerId, options.failOnExcludedFiles === true);
     this.inFlight++;
     this.maxInFlight = Math.max(this.maxInFlight, this.inFlight);
     this.calls.push(target.containerId);
@@ -402,6 +405,35 @@ describe('C6 low disk overrides the timers', () => {
   });
 });
 
+describe('Untracked secret-like / oversized files', () => {
+  // risk: data loss on parked — parked saves treat excluded files as unsaved work; stopped saves do not.
+  it('asks the saver to fail on excluded files for parked only', async() => {
+    rig.world.add(agent('d1', 2 * 60 * MIN), PARKED).add(agent('e1', 10 * MIN), STOPPED);
+
+    await rig.pruner().runScheduledPass();
+
+    expect(rig.saver.failOnExcluded.get('d1')).toBe(true);
+    expect(rig.saver.failOnExcluded.get('e1')).toBe(false);
+  });
+
+  // risk: silent loss — files left out of the WIP commit are named in the record before the container is removed.
+  it('stopped: the record lists the excluded files in unsavedNotes', async() => {
+    rig.world.add(agent('s2', 10 * MIN), STOPPED);
+    rig.saver.outcomes.set('s2', {
+      ok: true,
+      repos: [{ relativePath: 'app', remoteUrl: 'https://github.com/acme/app.git', branch: 'sulla/wip/x', head: 'a'.repeat(40) }],
+      states: [],
+      excluded: [{ relativePath: 'app', file: '.env', reason: 'secret-like' }],
+    });
+
+    await rig.pruner().runScheduledPass();
+
+    expect(rig.world.removed).toEqual(['s2']);
+    const record = JSON.parse(readFileSync(path.join(rig.recordDir, `${ hashOf('s2') }.json`), 'utf8'));
+    expect(record.unsavedNotes).toContain('app/.env (secret-like)');
+  });
+});
+
 describe('C8 top-level chats are never removed', () => {
   // risk: data loss — a chat waiting on the human for days keeps its container on every path.
   it('never saves or removes a chat container, even 30 days idle and on low disk', async() => {
@@ -449,8 +481,8 @@ describe('Break-it: concurrency, restarts and manual docker rm', () => {
     expect(result.skippedCounts['gate-held-by-launch']).toBe(1);
   });
 
-  // risk: wake races removal — a wake arriving mid-save waits for the removal to finish, then sees the record (never both).
-  it('a wake during save waits for the removal to finish and then finds the saved record', async() => {
+  // risk: wake latency / wake races removal — a wake queued mid-save makes the removal abandon: container kept, no record, one log line.
+  it('a wake queued during the save abandons the removal: the container is kept for the wake', async() => {
     rig.world.add(agent('w1', 2 * 60 * MIN), PARKED);
     let releaseSave!: () => void;
     rig.saver.hold = new Promise<void>(resolve => { releaseSave = resolve });
@@ -462,12 +494,35 @@ describe('Break-it: concurrency, restarts and manual docker rm', () => {
       containerExists: rig.world.containers.has('w1'),
       record: await rig.records.find(hashOf('w1')),
     }), 'launch');
+    expect(rig.gate.hasWaiter(hashOf('w1'))).toBe(true);
     releaseSave();
-    await pass;
+    const result = await pass;
     const seen = await wake;
 
-    expect(seen.containerExists).toBe(false);
-    expect(seen.record?.repos[0].branch).toBe('agent/w1');
+    expect(seen.containerExists).toBe(true);
+    expect(seen.record).toBeNull();
+    expect(rig.world.removed).toEqual([]);
+    expect(result.skippedCounts['launch-waiting']).toBe(1);
+    expect(rig.logs.matching(/a launch is waiting on its workspace after the save/)).toHaveLength(1);
+    expect(rig.gate.hasWaiter(hashOf('w1'))).toBe(false);
+  });
+
+  // risk: wake latency — a launch that queues after the record is written still wins; docker rm never runs.
+  it('a wake queued after the record write abandons the removal before docker rm', async() => {
+    rig.world.add(agent('w2', 2 * 60 * MIN), PARKED);
+    let wake: Promise<boolean> | undefined;
+    const original = rig.records.write.bind(rig.records);
+    rig.records.write = async record => {
+      await original(record);
+      wake = rig.gate.runExclusive(hashOf('w2'), async() => rig.world.containers.has('w2'), 'launch');
+    };
+
+    const result = await rig.pruner().runScheduledPass();
+
+    expect(await wake).toBe(true);
+    expect(rig.world.removed).toEqual([]);
+    expect(result.skippedCounts['launch-waiting']).toBe(1);
+    expect(rig.logs.matching(/after writing its record/)).toHaveLength(1);
   });
 
   // risk: crash on external change — a parked container removed by hand (docker rm) mid-pass is skipped, not a crash.
