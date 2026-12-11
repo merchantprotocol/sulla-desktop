@@ -118,7 +118,10 @@ export class ApplicationServiceRegistrations implements LifecycleRegistrationPro
 
     lifecycle.registerOnce('workflow-scheduler', ['database-manager'],
       async() => {
-        await getWorkflowSchedulerService().initialize();
+        const { getBackendGraphWebSocketService } = await import('@pkg/agent/services/BackendGraphWebSocketService');
+        const graph = getBackendGraphWebSocketService();
+        await graph.waitForStartupRecovery();
+        await graph.runStartupWorkflowInitialization();
         console.log('[Background] WorkflowSchedulerService initialized');
       },
       async() => { getWorkflowSchedulerService().shutdown() },

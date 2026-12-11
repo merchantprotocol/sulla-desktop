@@ -358,21 +358,6 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
     return Number(row?.count) || 0;
   }
 
-  /** Same manager-task exclusion as BudgetWorkerAdmission.countBudgetWorkers, using indexed relations. */
-  async countBudgetWorkers(): Promise<number> {
-    const row = await this.connection.first(`SELECT count(*)::int AS count
-      FROM agent_job_tasks task
-      JOIN agent_jobs job ON job.job_id = task.job_id
-      WHERE task.task_status = 'running'
-        AND COALESCE(job.visibility, 'hidden') <> 'tab'
-        AND NOT EXISTS (
-          SELECT 1 FROM agent_jobs child
-          WHERE child.parent_job_id = job.job_id
-            AND (child.parent_task_index IS NULL OR child.parent_task_index = task.task_index)
-        )`);
-    return Number(row?.count) || 0;
-  }
-
   /**
    * Live Agents projection input: every running/parked job, jobs that ended within `recentMs`, and the
    * ancestor chain of each (so root threads still resolve). Replaces a full-table read of every job
@@ -390,38 +375,72 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
       UNION
       SELECT child.job_id FROM agent_jobs parent JOIN agent_jobs child ON child.parent_job_id = parent.job_id
       WHERE $2::boolean AND parent.status IN ('running', 'parked')
-    ), related(job_id) AS (
+    ), related_walk(job_id) AS (
       SELECT job_id FROM seeds
       UNION
-      SELECT child_job.parent_job_id FROM related child
+      SELECT child_job.parent_job_id FROM related_walk child
       JOIN agent_jobs child_job ON child_job.job_id = child.job_id
       WHERE child_job.parent_job_id IS NOT NULL
-    )
-    SELECT j.job_id, j.status, j.created_at, j.finished_at, j.task_count, j.error,
-      j.parent_channel, j.parent_thread_id, j.parent_agent_id, j.parent_job_id, j.parent_task_index,
-      j.visibility, j.project_task_ids,
-      j.completion_delivered_at, j.waiting_on_children, j.restart_resume_count, j.dismissed_at,
-      j.stopped_by, j.stop_reason, j.orphaned_child_notices, '[]'::jsonb AS results,
-      COALESCE((SELECT jsonb_agg(jsonb_build_object(
+    ), related_ids AS MATERIALIZED (
+      SELECT DISTINCT job_id FROM related_walk
+    ), selected_jobs AS MATERIALIZED (
+      SELECT selected.job_id, selected.status, selected.created_at, selected.finished_at,
+        selected.task_count, selected.error, selected.parent_channel, selected.parent_thread_id,
+        selected.parent_agent_id, selected.parent_job_id, selected.parent_task_index, selected.visibility,
+        selected.project_task_ids, selected.completion_delivered_at, selected.waiting_on_children,
+        selected.restart_resume_count, selected.dismissed_at, selected.stopped_by, selected.stop_reason,
+        selected.orphaned_child_notices, selected.tasks
+      FROM related_ids related
+      JOIN LATERAL (
+        SELECT job.job_id, job.status, job.created_at, job.finished_at, job.task_count, job.error,
+          job.parent_channel, job.parent_thread_id, job.parent_agent_id, job.parent_job_id, job.parent_task_index,
+          job.visibility, job.project_task_ids, job.completion_delivered_at, job.waiting_on_children,
+          job.restart_resume_count, job.dismissed_at, job.stopped_by, job.stop_reason,
+          job.orphaned_child_notices, job.tasks
+        FROM agent_jobs job
+        WHERE job.job_id = related.job_id
+        OFFSET 0
+      ) selected ON TRUE
+      ORDER BY selected.created_at, selected.job_id
+      LIMIT 2000
+    ), task_payloads AS MATERIALIZED (
+      SELECT selected.job_id, payload.ordinality - 1 AS task_index, payload.value AS task_json
+      FROM selected_jobs selected
+      CROSS JOIN LATERAL jsonb_array_elements(COALESCE(selected.tasks, '[]'::jsonb))
+        WITH ORDINALITY AS payload(value, ordinality)
+    ), projected_tasks AS MATERIALIZED (
+      SELECT t.job_id, jsonb_agg(jsonb_build_object(
         'agentId', t.agent_id, 'label', t.label, 'status', t.task_status,
-        'taskId', j.tasks -> t.task_index -> 'taskId',
-        'followUpOf', j.tasks -> t.task_index -> 'followUpOf',
-        'workflowStep', j.tasks -> t.task_index -> 'workflowStep',
-        'decisionIds', j.tasks -> t.task_index -> 'decisionIds',
-        'responseModels', j.tasks -> t.task_index -> 'responseModels',
-        'model', j.tasks -> t.task_index -> 'model', 'provider', j.tasks -> t.task_index -> 'provider',
-        'effort', j.tasks -> t.task_index -> 'effort',
-        'modelDecision', j.tasks -> t.task_index -> 'modelDecision',
-        'modelOverride', j.tasks -> t.task_index -> 'modelOverride',
-        'workerModelRoute', j.tasks -> t.task_index -> 'workerModelRoute',
+        'taskId', payload.task_json -> 'taskId',
+        'followUpOf', payload.task_json -> 'followUpOf',
+        'workflowStep', payload.task_json -> 'workflowStep',
+        'decisionIds', payload.task_json -> 'decisionIds',
+        'responseModels', payload.task_json -> 'responseModels',
+        'model', payload.task_json -> 'model', 'provider', payload.task_json -> 'provider',
+        'effort', payload.task_json -> 'effort',
+        'modelDecision', payload.task_json -> 'modelDecision',
+        'modelOverride', payload.task_json -> 'modelOverride',
+        'workerModelRoute', payload.task_json -> 'workerModelRoute',
         'threadId', t.thread_id, 'startedAt', t.started_at_ms, 'finishedAt', t.finished_at_ms,
         'returnedAt', t.returned_at_ms, 'wakeAt', t.wake_at_ms, 'dismissed', t.dismissed,
         'visibility', t.visibility, 'summary', t.summary, 'waitReason', t.wait_reason,
         'stoppedBy', t.stopped_by, 'stopReason', t.stop_reason,
         'completion', CASE WHEN t.completion_status IS NULL THEN NULL
           ELSE jsonb_build_object('status', t.completion_status) END
-      ) ORDER BY t.task_index) FROM agent_job_tasks t WHERE t.job_id = j.job_id), '[]'::jsonb) AS tasks
-    FROM agent_jobs j JOIN related r ON r.job_id = j.job_id ORDER BY j.created_at, j.job_id LIMIT 2000`, [Math.max(0, Math.trunc(recentMs)), options.liveChildren === true]);
+      ) ORDER BY t.task_index) AS tasks
+      FROM agent_job_tasks t
+      JOIN selected_jobs selected ON selected.job_id = t.job_id
+      LEFT JOIN task_payloads payload ON payload.job_id = t.job_id AND payload.task_index = t.task_index
+      GROUP BY t.job_id
+    )
+    SELECT j.job_id, j.status, j.created_at, j.finished_at, j.task_count, j.error,
+      j.parent_channel, j.parent_thread_id, j.parent_agent_id, j.parent_job_id, j.parent_task_index,
+      j.visibility, j.project_task_ids,
+      j.completion_delivered_at, j.waiting_on_children, j.restart_resume_count, j.dismissed_at,
+      j.stopped_by, j.stop_reason, j.orphaned_child_notices, '[]'::jsonb AS results,
+      COALESCE(projected_tasks.tasks, '[]'::jsonb) AS tasks
+    FROM selected_jobs j LEFT JOIN projected_tasks ON projected_tasks.job_id = j.job_id
+    ORDER BY j.created_at, j.job_id LIMIT 2000`, [Math.max(0, Math.trunc(recentMs)), options.liveChildren === true]);
     return rows.map(row => this.map(row));
   }
 

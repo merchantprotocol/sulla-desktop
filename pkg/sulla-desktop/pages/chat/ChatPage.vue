@@ -211,6 +211,7 @@ import { useBrowserTabs }        from '@pkg/composables/useBrowserTabs';
 
 import type { ReportingLevel } from './models/ReportingLevel';
 import { TraceDisclosureController } from './components/transcript/traceDisclosure';
+import { TRANSCRIPT_SCROLL_MEMORY_KEY, TranscriptScrollMemory } from './components/transcript/TranscriptScrollMemory';
 import { ChatFilesDrawerState, TOGGLE_CHAT_FILES_EVENT } from './services/ChatFilesDrawerState';
 import { ChatDrawerState, type ChatDrawerTab } from './services/ChatDrawerState';
 import type { Artifact } from './models/Artifact';
@@ -324,21 +325,30 @@ let restoreId: ThreadId | null = null;
  * settings a person changed during the read (it records them at the human
  * action), so the selector only follows the merged thread's pin.
  */
-function adoptRestoredThread(state: ThreadState): void {
-  controller.adoptRestoredState(state);
+function adoptRestoredThread(state: ThreadState, page: { hasMore: boolean; cursor: string | null }): void {
+  controller.adoptRestoredState(state, page);
   restoreSelectorFromThread();
 }
 
+function restorePendingOutbox(id: ThreadId): void {
+  if (controller.thread.value.id !== id) return;
+  const outbox = persister.readOutbox(id);
+  const unresolvedIds = controller.restoreOutbox(outbox.messageIds, outbox.removedMessageIds, outbox.messages);
+  persister.dropUnresolvedOutboxMessages(id, unresolvedIds, outbox.messageVersions ?? {});
+}
+
 // Same bounded retry as ThreadDbRestore. A failure keeps the cached tail and the
-// tab pointer; nothing else in the open chat (run, queue, staging, model) is touched.
+// tab pointer; each read is limited to the newest page.
 async function mergeCanonicalHistoryFromDatabase(id: ThreadId): Promise<void> {
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
-      const dbState = await persister.loadAsync(id, { preferDatabase: true });
-      if (dbState && controller.thread.value.id === id) controller.mergeCanonicalHistory(dbState.thread.messages);
+      const page = await persister.loadPageAsync(id, { preferDatabase: true });
+      if (page?.state && controller.thread.value.id === id) {
+        controller.mergeCanonicalHistory(page.state.thread.messages, page.page);
+      }
       return;
     } catch (e) {
-      console.error(`[ChatPage] full history read failed (attempt ${ attempt + 1 }):`, e);
+      console.error(`[ChatPage] history page read failed (attempt ${ attempt + 1 }):`, e);
       await new Promise(resolve => setTimeout(resolve, 2_000 * (attempt + 1)));
     }
   }
@@ -352,15 +362,19 @@ const restore = restoreId
     holder:  restoringPersister,
     store:   persister,
     adopt:   adoptRestoredThread,
+    onMissing: () => void reportMissingRestoredTranscript(restoreId!),
     linkTab: id => { if (props.tabId) persister.setTabThread(props.tabId, id) },
   })
   : null;
-void restore?.run();
+if (restore) void restore.run().finally(() => restorePendingOutbox(restore.id));
 // Closing the tab or quitting mid-restore saves the live state instead of losing it.
 const flushRestore = (): void => restore?.flush();
 onMounted(() => window.addEventListener('beforeunload', flushRestore));
 onMounted(() => {
-  if (cachedHistoryId) void mergeCanonicalHistoryFromDatabase(cachedHistoryId);
+  if (cachedHistoryId) {
+    const id = cachedHistoryId;
+    void mergeCanonicalHistoryFromDatabase(id).finally(() => restorePendingOutbox(id));
+  }
 });
 onMounted(async() => {
   const threadId = controller.thread.value.backendThreadId;
@@ -463,6 +477,7 @@ const actionToasts = new ChatActionToastController();
 provide(INLINE_BROWSER_SESSION_STORE_KEY, browserSessions);
 provide(CHAT_ACTION_TOAST_KEY, actionToasts);
 provide(ChatControllerKey, controller);
+provide(TRANSCRIPT_SCROLL_MEMORY_KEY, new TranscriptScrollMemory(window.localStorage));
 // The composer's remote session waits for this restore before it binds or sends.
 provide(PENDING_THREAD_RESTORE, restore);
 provide(ThreadRegistryKey, registry);
@@ -516,6 +531,7 @@ const agentStateClient = inject(AGENT_STATE_CLIENT_KEY);
 if (!agentStateClient) throw new Error('AgentStateClient is not provided');
 const threadAgentActivity = useThreadAgentActivity({
   snapshot: agentStateClient.snapshot,
+  baseline: agentStateClient.baseline,
   threadId: subAgentParentThreadId,
   decisions: chatDecisionStore.decisions,
   resolveThreadTitle,
@@ -647,6 +663,19 @@ const rehydratableThreadIds = computed<Set<ThreadId>>(() => {
   return s;
 });
 
+/**
+ * A restored tab whose thread is in neither the cache nor the DB is usually a
+ * blank new-chat tab that only left a pointer (relaunch or S3 remount). Only
+ * say the transcript is missing when something proves it once existed: this
+ * renderer cached it, or a History row still points at it.
+ */
+async function reportMissingRestoredTranscript(id: ThreadId): Promise<void> {
+  if (persister.isKnownThread(id)) return onArchivedClick(id);
+  if (!recentHistory.value.length) await loadRecentHistory();
+  const listed = recentHistory.value.some(h => h.thread_id === id || h.id === id);
+  if (listed) onArchivedClick(id);
+}
+
 function onArchivedClick(_id: ThreadId): void {
   // Neither this renderer nor the conversations DB backup holds the
   // transcript (e.g. cleared data) — say so instead of silently no-oping.
@@ -723,10 +752,8 @@ async function onActivate(id: ThreadId): Promise<boolean> {
   if (tabId) {
     restoreChatFromHistory({ id: tabId, type: 'chat', tab_id: tabId, thread_id: row ? row.thread_id : id, title });
   } else {
-    if (!persister.load(id) && !(await persister.loadAsync(id).catch(() => null))) {
-      onArchivedClick(id);
-      return false;
-    }
+    // The new tab's ThreadDbRestore owns the single paged DB read. A
+    // preflight load here duplicated that read when the tab then mounted.
     const tab = createTab('about:blank', { mode: 'chat' });
     persister.setTabThread(tab.id, id);
     if (title) updateTab(tab.id, { title });
@@ -973,7 +1000,7 @@ function onNewChatEvent(): void {
 function onForkEvent(ev: Event): void {
   const detail = (ev as CustomEvent<{ fromId?: string }>).detail ?? {};
   const snapshot = controller.forkSnapshot(detail.fromId as any);
-  persister.save(snapshot);
+  persister.saveForkSnapshot(snapshot);
 }
 
 const { createTab, tabs, updateTab } = useBrowserTabs();

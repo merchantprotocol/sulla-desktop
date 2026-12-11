@@ -7,9 +7,10 @@ vi.mock('electron', () => ({
   app: { isPackaged: true },
   BrowserWindow: { fromWebContents: browserWindowFromWebContents },
   WebContentsView: class {
-    webContents = { loadURL: vi.fn(), on: vi.fn(), isDestroyed: () => false, close: vi.fn() };
+    webContents = { loadURL: vi.fn(), on: vi.fn(), isDestroyed: () => false, close: vi.fn(), send: vi.fn(), setBackgroundThrottling: vi.fn() };
     setBounds = vi.fn();
     setBackgroundColor = vi.fn();
+    setVisible = vi.fn();
   },
 }));
 vi.mock('@pkg/window', () => ({ windowMapping: {} }));
