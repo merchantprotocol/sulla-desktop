@@ -7,6 +7,7 @@ import type {
   AgentWorkspaceSaveOutcome,
   AgentWorkspaceSaveRepoState,
   AgentWorkspaceSaverPort,
+  SavedWorkspaceBundle,
   SavedWorkspaceReason,
   SavedWorkspaceRecord,
   SavedWorkspaceRecordWriter,
@@ -41,8 +42,12 @@ export interface AgentContainerSaveThenRemoveDependencies {
  * The only way the lifecycle removes a container: under the per-hash gate,
  * re-check -> save to GitHub and verify -> write the durable record -> re-check
  * -> docker rm -v. Any failure keeps the container and logs one line; the next
- * pass retries. Stopped/failed work that cannot be pushed is removed only
- * after its git state was read and recorded as unsavedNotes (C5).
+ * pass retries. Absolute rule: nothing is removed unless its work is on GitHub
+ * or recorded as the work itself. When a push is impossible for stopped/failed
+ * work (C5), or finished work under disk pressure (C6 / legacy pressure), the
+ * repo is kept as a verified git bundle next to the record; if that bundle
+ * cannot be written, verified, archived or is over the cap, the container is
+ * kept. Parked containers (C2) are never bundled: a failed push keeps them.
  * Every step is idempotent, so an app restart mid-removal is safe.
  */
 export class AgentContainerSaveThenRemove {
@@ -81,21 +86,23 @@ export class AgentContainerSaveThenRemove {
 
     let saved: AgentWorkspaceSaveOutcome;
     try {
-      saved = await this.dependencies.saver.save({ containerId: current.id, containerName: name, persistenceHash: key });
+      saved = await this.dependencies.saver.save(
+        { containerId: current.id, containerName: name, persistenceHash: key },
+        { bundleOnPushFailure: this.bundleAllowed(request) },
+      );
     } catch (error) {
       saved = { ok: false, reason: `save threw: ${ String(error) }`, states: [] };
     }
 
-    const terminalWithoutWork = request.state === 'stopped' || request.state === 'failed';
-    let record: SavedWorkspaceRecord;
-    if (saved.ok) {
-      record = this.record(request, current, key, saved.repos);
-    } else if (terminalWithoutWork && saved.states.length > 0) {
-      record = { ...this.record(request, current, key, []), unsavedNotes: this.unsavedNotes(saved.reason, saved.states) };
-    } else {
-      this.dependencies.logger.warn(`Kept ${ name } (${ request.reason }): its work is not safely on GitHub — ${ saved.reason }. Nothing was removed; retrying next pass.`);
+    if (!saved.ok) {
+      this.dependencies.logger.warn(`Kept ${ name } (${ request.reason }): its work is not safely on GitHub or in a verified bundle — ${ saved.reason }. Nothing was removed; retrying next pass.`);
       return { status: 'skipped', reason: 'save-failed' };
     }
+    const bundles = saved.bundles ?? [];
+    const record: SavedWorkspaceRecord = {
+      ...this.record(request, current, key, saved.repos),
+      ...(bundles.length ? { bundles, unsavedNotes: this.unsavedNotes(bundles, saved.states) } : {}),
+    };
 
     try {
       await this.dependencies.records.write(record);
@@ -116,12 +123,11 @@ export class AgentContainerSaveThenRemove {
       this.dependencies.logger.warn(`Kept ${ name }: docker rm -v failed after saving: ${ String(error) }`);
       return { status: 'skipped', reason: 'remove-failed' };
     }
-    const saveNote = saved.ok
-      ? `saved ${ record.repos.map(repo => `${ repo.relativePath }@${ repo.branch }:${ repo.head.slice(0, 12) }`).join(', ') || 'no repos' }`
-      : `recorded unsaved work: ${ record.unsavedNotes }`;
-    this.dependencies.logger.info(`Removed agent container ${ name } (${ request.reason }) after ${ saveNote }; SizeRw=${ String(beforeRemove.sizeRwBytes ?? current.sizeRwBytes) }`);
+    const pushedNote = `saved ${ record.repos.map(repo => `${ repo.relativePath }@${ repo.branch }:${ repo.head.slice(0, 12) }`).join(', ') || 'no repos' }`;
+    const bundleNote = bundles.map(bundle => `; bundled ${ bundle.relativePath }@${ bundle.branch }:${ bundle.head.slice(0, 12) } (${ bundle.bytes } bytes) at ${ bundle.path }`).join('');
+    this.dependencies.logger.info(`Removed agent container ${ name } (${ request.reason }) after ${ pushedNote }${ bundleNote }; SizeRw=${ String(beforeRemove.sizeRwBytes ?? current.sizeRwBytes) }`);
 
-    return { status: 'removed', saved: saved.ok ? 'pushed' : 'recorded-unsaved', sizeRwBytes: beforeRemove.sizeRwBytes ?? current.sizeRwBytes };
+    return { status: 'removed', saved: bundles.length ? 'bundled' : 'pushed', sizeRwBytes: beforeRemove.sizeRwBytes ?? current.sizeRwBytes };
   }
 
   private async reinspect(container: AgentContainerInventoryItem): Promise<AgentContainerInventoryItem | undefined> {
@@ -151,8 +157,23 @@ export class AgentContainerSaveThenRemove {
     };
   }
 
-  private unsavedNotes(reason: string, states: AgentWorkspaceSaveRepoState[]): string {
-    const repos = states.map(state => `${ state.relativePath } branch=${ state.branch ?? '(detached)' } head=${ state.head?.slice(0, 12) ?? 'none' } dirty=${ state.dirtyFiles } unpushed=${ state.unpushedCommits }`);
-    return `Push impossible (${ reason }). Lost with the container: ${ repos.join('; ') }`.slice(0, 4_000);
+  /**
+   * Bundling is only for work whose agent will not come back to it on its own:
+   * stopped/failed tasks (C5), and finished tasks under disk pressure (C6 and
+   * the legacy pressure path). Parked work (C2) is never bundled.
+   */
+  bundleAllowed(request: Pick<AgentContainerSaveThenRemoveRequest, 'state' | 'reason'>): boolean {
+    if (request.state === 'stopped' || request.state === 'failed') return true;
+    return request.state === 'finished' && request.reason === 'low-disk';
+  }
+
+  /** Human summary only; the work itself is in the bundles. */
+  private unsavedNotes(bundles: SavedWorkspaceBundle[], states: AgentWorkspaceSaveRepoState[]): string {
+    const lines = bundles.map(bundle => {
+      const state = states.find(item => item.relativePath === bundle.relativePath);
+      const before = state ? ` dirty=${ state.dirtyFiles } unpushed=${ state.unpushedCommits }` : '';
+      return `${ bundle.relativePath } branch=${ bundle.branch } head=${ bundle.head.slice(0, 12) }${ before } (push impossible: ${ bundle.pushFailure }) -> bundle ${ bundle.path }`;
+    });
+    return `Not on GitHub; kept as verified git bundles: ${ lines.join('; ') }`.slice(0, 4_000);
   }
 }

@@ -5,8 +5,10 @@
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
+import type { SavedWorkspaceLookup } from '@pkg/agent/services/AgentWorkspaceRestoreTypes';
+
 import type {
-  SavedWorkspaceLookup,
+  SavedWorkspaceBundle,
   SavedWorkspaceReason,
   SavedWorkspaceRecord,
   SavedWorkspaceRecordWriter,
@@ -22,7 +24,9 @@ const REASONS: readonly SavedWorkspaceReason[] = ['parked', 'finished', 'stopped
  * and lock. It lives outside the guest `/conversations/<hash>` tree that gets
  * deleted, survives VM resets and app restarts, and is readable from main
  * without the VM running. A restored record is renamed aside (kept for audit)
- * so `find` stops returning it.
+ * so `find` stops returning it. Bundles of work that could not be pushed live
+ * beside it in `<hash>/` (see AgentWorkspaceBundleArchive) and are never
+ * deleted here.
  */
 export class AgentWorkspaceSaveRecordStore implements SavedWorkspaceLookup, SavedWorkspaceRecordWriter {
   private static readonly HASH_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
@@ -77,8 +81,18 @@ export class AgentWorkspaceSaveRecordStore implements SavedWorkspaceLookup, Save
     if (typeof record.savedAt !== 'string' || !REASONS.includes(record.reason as SavedWorkspaceReason)) return false;
     if (!Array.isArray(record.repos)) return false;
 
+    if (record.bundles !== undefined && (!Array.isArray(record.bundles) || !record.bundles.every(AgentWorkspaceSaveRecordStore.isBundle))) return false;
+
     return record.repos.every(repo => !!repo && typeof repo.relativePath === 'string' && typeof repo.remoteUrl === 'string' &&
       typeof repo.branch === 'string' && typeof repo.head === 'string' &&
       (repo.wipCommit === undefined || typeof repo.wipCommit === 'string'));
+  }
+
+  private static isBundle(value: unknown): value is SavedWorkspaceBundle {
+    if (!value || typeof value !== 'object') return false;
+    const bundle = value as Partial<SavedWorkspaceBundle>;
+    return typeof bundle.relativePath === 'string' && typeof bundle.branch === 'string' && typeof bundle.head === 'string' &&
+      typeof bundle.path === 'string' && path.isAbsolute(bundle.path) && typeof bundle.sha256 === 'string' &&
+      typeof bundle.bytes === 'number' && Number.isSafeInteger(bundle.bytes) && bundle.bytes > 0 && typeof bundle.pushFailure === 'string';
   }
 }

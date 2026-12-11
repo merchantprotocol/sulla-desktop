@@ -12,6 +12,7 @@ import { postgresClient } from '@pkg/agent/database/PostgresClient';
 import { GUEST_CONVERSATIONS_ROOT, runGuest } from '@pkg/agent/services/GuestRuntimeTransport';
 import { DataDiskHealthService } from '@pkg/backend/sullaRuntime/DataDiskHealthService';
 import Logging from '@pkg/utils/logging';
+import paths from '@pkg/utils/paths';
 
 import { AgentContainerInventory, type AgentContainerDockerCommandPort } from './AgentContainerInventory';
 import {
@@ -43,7 +44,14 @@ import { GuestConversationWorkspaceRemover, type GuestScriptRunnerPort } from '.
 import { SettingsDrivenAgentContainerPruner, type AgentContainerPruneSettingsPort } from './SettingsDrivenAgentContainerPruner';
 import { AgentWorkspaceRemovalGateRegistry } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
 import { AGENT_WORKSPACE_SAVE_RECORD_DIRECTORY, AgentWorkspaceSaveRecordStore } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceSaveRecordStore';
-import { AgentWorkspaceSaver, DockerAgentWorkspaceSaveLayerLocator, type AgentWorkspaceSaveCredentialPort } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceSaver';
+import {
+  AGENT_WORKSPACE_BUNDLE_STAGING_ROOT,
+  AgentWorkspaceSaver,
+  DockerAgentWorkspaceSaveLayerLocator,
+  type AgentWorkspaceSaveCredentialPort,
+} from '@pkg/main/agentContainerLifecycle/AgentWorkspaceSaver';
+import { AgentWorkspaceBundleArchive } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceBundleArchive';
+import { GuestBundleTransfer } from '@pkg/main/agentContainerLifecycle/GuestBundleTransfer';
 import { AgentContainerLifecyclePolicy } from './AgentContainerLifecyclePolicy';
 import type { AgentContainerDependencyReclaimerPort, AgentContainerLifecycleSettings } from './AgentContainerLifecycleTypes';
 import { AgentContainerSaveThenRemove } from './AgentContainerSaveThenRemove';
@@ -119,10 +127,20 @@ export class AgentContainerPruneRuntimeFactory {
       enabled: false, parkedSaveAfterMs: 60 * 60_000, finishedRetentionMs: config.retentionMs, stoppedRemoveMs: 5 * 60_000,
       lowDiskTriggerFreeBytes: 10 * 1024 ** 3, lowDiskTargetFreeBytes: 15 * 1024 ** 3,
     };
+    const recordDirectory = path.join(this.userDataPath, AGENT_WORKSPACE_SAVE_RECORD_DIRECTORY);
     const saver = new AgentWorkspaceSaver(
       new DockerAgentWorkspaceSaveLayerLocator(docker),
       { run: (args, stdin, timeoutMs) => this.guestScript.run(args, stdin, timeoutMs) },
       this.saveCredentials,
+      Date.now,
+      AgentWorkspaceSaver.DEFAULT_TIMEOUT_MS,
+      {
+        stagingRoot: AGENT_WORKSPACE_BUNDLE_STAGING_ROOT,
+        archive: new AgentWorkspaceBundleArchive(
+          recordDirectory,
+          new GuestBundleTransfer(() => paths.sullaRuntime, AGENT_WORKSPACE_BUNDLE_STAGING_ROOT),
+        ),
+      },
     );
 
     return {
@@ -131,7 +149,7 @@ export class AgentContainerPruneRuntimeFactory {
       remover: new AgentContainerSaveThenRemove({
         inventory,
         saver,
-        records: new AgentWorkspaceSaveRecordStore(path.join(this.userDataPath, AGENT_WORKSPACE_SAVE_RECORD_DIRECTORY)),
+        records: new AgentWorkspaceSaveRecordStore(recordDirectory),
         gate: AgentWorkspaceRemovalGateRegistry.shared(),
         logger: this.logger,
       }),

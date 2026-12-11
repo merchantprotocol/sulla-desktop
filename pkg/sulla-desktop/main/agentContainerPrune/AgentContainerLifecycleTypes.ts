@@ -58,5 +58,5 @@ export interface AgentContainerLifecycleCandidate {
 }
 
 export type AgentContainerRemovalOutcome =
-  | { status: 'removed'; saved: 'pushed' | 'recorded-unsaved'; sizeRwBytes: number | null }
+  | { status: 'removed'; saved: 'pushed' | 'bundled'; sizeRwBytes: number | null }
   | { status: 'skipped'; reason: string };

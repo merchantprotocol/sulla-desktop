@@ -2,6 +2,8 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import type { AgentWorkspaceRemovalGatePort } from '@pkg/agent/services/AgentWorkspaceRestoreTypes';
+
 /** Who holds a persistence hash right now; used only for logging and skip reasons. */
 export type AgentWorkspaceGateHolder = 'removal' | 'launch';
 
@@ -12,8 +14,10 @@ export type AgentWorkspaceGateAttempt<T> = { ran: true; value: T } | { ran: fals
  * across save -> verify -> record -> docker rm; the launcher (Story C) holds it
  * across find/resume/restore. A wake that arrives during a removal waits for it
  * to finish; a removal that finds a launch in progress skips that container.
+ * Satisfies Story C's AgentWorkspaceRemovalGatePort (the holder argument is
+ * optional and defaults to 'launch', which is what C's callers are).
  */
-export class AgentWorkspaceRemovalGate {
+export class AgentWorkspaceRemovalGate implements AgentWorkspaceRemovalGatePort {
   private readonly tails = new Map<string, Promise<void>>();
   private readonly holders = new Map<string, AgentWorkspaceGateHolder>();
 
