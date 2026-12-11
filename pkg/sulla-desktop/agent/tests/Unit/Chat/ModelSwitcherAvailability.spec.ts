@@ -75,4 +75,27 @@ describe('model switcher availability refresh', () => {
     expect(f.selector.refreshAgents).not.toHaveBeenCalled();
     wrapper.unmount();
   });
+
+  it('shows effort pills for effort-capable models and selects the clicked model+effort pair', async() => {
+    const neon = {
+      providerId: 'antigravity', providerName: 'Google Antigravity', providerAccessLabel: 'Subscription · CLI',
+      modelId: 'gemini-4-neon', modelLabel: 'Gemini 4 Neon', selectionMode: 'exact',
+      efforts: [{ id: 'low' }, { id: 'high' }, { id: 'xhigh' }], defaultEffort: 'high',
+      isActiveProvider: false, isActiveModel: false,
+    };
+    f.selector.providerGroups.value = [{
+      providerId: 'antigravity', providerName: 'Google Antigravity', accessLabel: 'Subscription · CLI',
+      isActiveProvider: false, loading: false, models: [neon],
+    }];
+    const wrapper = mount(ModelSwitcherModal, { attachTo: document.body });
+    f.controller.modals.value.which = 'model';
+    await nextTick();
+
+    const pills = wrapper.findAll('.effort-pill');
+    expect(pills.map(node => node.text())).toEqual(['low', 'high', 'xhigh']);
+    await pills[2].trigger('click');
+    expect(f.selector.selectModel).toHaveBeenCalledWith(neon, 'xhigh');
+    expect(f.controller.closeModal).toHaveBeenCalledTimes(1);
+    wrapper.unmount();
+  });
 });

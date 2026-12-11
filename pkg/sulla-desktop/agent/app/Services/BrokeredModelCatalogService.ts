@@ -68,7 +68,7 @@ export class BrokeredModelCatalogService extends Service {
         this.logger.warn(`[brokeredModelList] ${request.providerId} model list unavailable (${String(reason).slice(0, 80)}); returning no models`);
         // Codex can be queried during cold startup before the vault broker is ready.
         // Do not let that transient failure poison the first post-readiness request.
-        return { value: null, ttlMs: request.providerId === 'codex' ? 0 : FAILURE_TTL_MS };
+        return { value: null, ttlMs: request.providerId === 'codex' || request.providerId === 'grok' ? 0 : FAILURE_TTL_MS };
       }
     }) as Promise<T | null>;
   }

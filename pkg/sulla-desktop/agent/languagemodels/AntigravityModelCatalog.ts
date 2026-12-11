@@ -30,6 +30,8 @@ const EFFORT_LABELS: Readonly<Record<string, string>> = Object.freeze({
 });
 const EFFORT_SUFFIX_RE = /^(.*)-(none|low|medium|high|xhigh|max)$/i;
 const DISPLAY_EFFORT_SUFFIX_RE = /\s*\((?:None|Low|Medium|High|XHigh|Extra|Max)\)\s*$/i;
+// eslint-disable-next-line no-control-regex
+const ANSI_ESCAPE_RE = /\u001b\[[0-9;]*[a-zA-Z]/g;
 const CATALOG_TTL_MS = 5 * 60_000;
 
 /**
@@ -84,11 +86,23 @@ export class AntigravityModelCatalog {
     }>();
 
     for (const rawLine of stdout.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line || !line.includes('\t')) continue;
-      const [rawId, ...rest] = line.split('\t');
+      const line = rawLine.replace(ANSI_ESCAPE_RE, '').trim();
+      if (!line) continue;
+      let rawId: string;
+      let display: string;
+      if (line.includes('\t')) {
+        const [first, ...rest] = line.split('\t');
+        rawId = first;
+        display = rest.join('\t');
+      } else {
+        const columns = line.split(/\s{2,}/);
+        if (columns.length < 2) continue;
+        rawId = columns[0];
+        if (!/^[a-z0-9][a-z0-9._-]*-[a-z0-9._-]+$/i.test(rawId.trim())) continue;
+        display = columns.slice(1).join(' ');
+      }
       const id = rawId.trim();
-      const display = rest.join('\t').trim();
+      display = display.trim();
       if (!id || !display || /\s/.test(id)) continue;
 
       const suffix = EFFORT_SUFFIX_RE.exec(id);
@@ -137,6 +151,13 @@ export class AntigravityModelCatalog {
     this.cache = new SingleFlightTtlCache<AntigravityCatalogModel[]>(CATALOG_TTL_MS);
   }
 
+  /** Seed cache from an already-fetched `agy models` stdout (e.g. status probe). */
+  seedFromOutput(stdout: string): AntigravityCatalogModel[] {
+    const models = AntigravityModelCatalog.parseModelsOutput(stdout);
+    if (models.length) this.cache.store(models);
+    return models;
+  }
+
   async list(options: { forceRefresh?: boolean } = {}): Promise<AntigravityCatalogModel[]> {
     const cache = this.cache;
     if (!options.forceRefresh) {
@@ -146,11 +167,16 @@ export class AntigravityModelCatalog {
     return cache.join(async() => {
       try {
         const result = await this.runner.run(antigravityGuestCommand('models'));
-        if (result.exitCode !== 0 || !result.stdout.trim()) return [];
+        if (result.exitCode !== 0 || !result.stdout.trim()) {
+          console.warn(`[AntigravityModelCatalog] agy models returned exit=${ result.exitCode } (empty=${ !result.stdout.trim() })`);
+          return [];
+        }
         const models = AntigravityModelCatalog.parseModelsOutput(result.stdout);
         if (models.length) cache.store(models);
+        else console.warn('[AntigravityModelCatalog] agy models produced no parseable model rows');
         return models;
       } catch {
+        console.warn('[AntigravityModelCatalog] agy models discovery failed');
         return [];
       }
     });

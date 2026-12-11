@@ -617,8 +617,12 @@ export class ModelRouter {
    * and record what changed since the previous check.
    */
   async refreshCatalog(): Promise<ModelCatalogReport> {
-    const { clearAntigravityStatus } = await import('../tools/models/shared');
+    const [{ clearAntigravityStatus }, { grokModelCatalog }] = await Promise.all([
+      import('../tools/models/shared'),
+      import('./GrokModelCatalog'),
+    ]);
     clearAntigravityStatus();
+    grokModelCatalog.clear();
     const { sharedModelCatalog } = await import('./sharedModelCatalog');
     await sharedModelCatalog.refreshNow();
     this.invalidateLiveProviders();
@@ -627,7 +631,7 @@ export class ModelRouter {
     const checks: NonNullable<ModelCatalogReport['checks']> = [];
     for (const [id, p] of live) {
       if (!p.connected) continue;
-      const reported = p.models.filter(model => !model.unverified && !['claude-code', 'codex', 'cursor', 'opencode', 'antigravity'].includes(model.id));
+      const reported = p.models.filter(model => !model.unverified && !['claude-code', 'codex', 'cursor', 'opencode', 'antigravity', 'grok'].includes(model.id));
       // Codex and Antigravity Auto sentinels are valid selectable CLI routes; they are intentionally
       // excluded from concrete catalog diffs, but must not turn a successful refresh
       // into an unavailable-provider error. Auto-only after a failed live lookup is still a failure.

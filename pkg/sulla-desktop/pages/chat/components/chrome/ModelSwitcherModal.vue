@@ -79,6 +79,16 @@
               <span class="model-copy">
                 <span class="name">{{ m.modelLabel }}</span>
                 <small class="model-mode">{{ modelSelectionModeLabel(m.selectionMode, m.modelId) }}</small>
+                <span v-if="m.efforts?.length" class="effort-pills">
+                  <button
+                    v-for="level in m.efforts"
+                    :key="`${ group.providerId }-${ m.modelId }-${ level.id }`"
+                    type="button"
+                    :class="['effort-pill', { active: m.isActiveModel && !activeAgentId && activeEffort === level.id }]"
+                    :title="level.description || `${ level.id } effort`"
+                    @click.stop="pick(m, level.id)"
+                  >{{ level.id }}</button>
+                </span>
               </span>
               <span v-if="m.isActiveModel && !activeAgentId" class="tier active">active</span>
               <span v-else class="tier">{{ group.providerId }}</span>
@@ -111,6 +121,7 @@ const query = ref('');
 const providerGroups = computed(() => selector.providerGroups.value);
 
 const activeAgentId = computed(() => selector.activeAgentId.value);
+const activeEffort  = computed(() => selector.activeEffort?.value ?? '');
 
 const filteredAgents = computed(() => {
   const q = query.value.trim().toLowerCase();
@@ -151,8 +162,9 @@ function setRunLocation(event: Event): void {
   controller.setRunLocationByHuman((event.target as HTMLInputElement).checked ? 'container' : 'vm');
 }
 
-async function pick(option: ModelOption): Promise<void> {
-  await selector.selectModel(option);
+async function pick(option: ModelOption, effort?: string): Promise<void> {
+  if (effort) await selector.selectModel(option, effort);
+  else await selector.selectModel(option);
   controller.closeModal();
 }
 
@@ -257,6 +269,21 @@ function pickAgent(agent: AgentOption): void {
 .mitem .model-mode {
   color: var(--text-muted); font-family: var(--font-mono); font-size: 9.5px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.mitem .effort-pills {
+  display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px;
+}
+.mitem .effort-pill {
+  font-family: var(--font-mono); font-size: 9px; letter-spacing: 0.06em;
+  text-transform: lowercase; color: var(--text-secondary);
+  background: transparent; border: 1px solid var(--accent-dim);
+  border-radius: 4px; padding: 1px 6px; cursor: pointer;
+}
+.mitem .effort-pill:hover,
+.mitem .effort-pill.active {
+  color: var(--primary-color-text-override, var(--accent-hover));
+  background: var(--accent-dim);
+  border-color: var(--accent-glow);
 }
 .mitem .tier {
   font-family: var(--font-mono); font-size: 9.5px; letter-spacing: 0.18em;

@@ -37,6 +37,7 @@ export interface LiveThreadRemovals {
 export interface LiveThreadPatch<Model = unknown, Remote = unknown> {
   title?:       string;
   providerId?:  string | null;
+  effort?:      string | null;
   agentId?:     string | null;
   runLocation?: 'vm' | 'container';
   model?:       Model;
@@ -55,7 +56,7 @@ export interface MergeableThreadState {
 }
 
 /** Thread fields a live patch writes over the stored ones. */
-const THREAD_FIELDS = ['title', 'providerId', 'agentId', 'runLocation', 'remote'] as const;
+const THREAD_FIELDS = ['title', 'providerId', 'effort', 'agentId', 'runLocation', 'remote'] as const;
 
 /**
  * Joins a stored thread state with the state the live chat holds. The one rule,

@@ -187,7 +187,7 @@ function move(index: number, delta: number) { const rows = [...props.fallbacks];
           v-if="!subscriptionPin"
           role="alert"
         >
-          Choose Claude Code, OpenAI Codex, or the Grok OAuth subscription before saving fallback models.
+          Choose Claude Code, OpenAI Codex, Grok OAuth, or Google Antigravity before saving fallback models.
         </p>
         <div
           v-for="(row, index) in fallbacks"

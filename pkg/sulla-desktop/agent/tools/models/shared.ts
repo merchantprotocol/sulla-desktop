@@ -74,8 +74,9 @@ class AntigravityStatusCache {
       if (!flags.includes('--input-format') || !flags.includes('--output-format')) {
         return { ...installed, authenticated: false, error: 'Choose Connect Google Antigravity to update the CLI.' };
       }
-      const models = await runCommand(antigravityGuestCommand('models'), [], options);
+      const models = await runCommand(antigravityGuestCommand('models'), [], { ...options, maxOutputChars: 32_000 });
       const authenticated = models.exitCode === 0 && !!models.stdout.trim();
+      if (authenticated && this.cache === cache) antigravityModelCatalog.seedFromOutput(models.stdout);
       const status = authenticated
         ? { ...installed, authenticated }
         : {

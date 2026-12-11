@@ -83,7 +83,7 @@ import {
 import StudioTopbar from './StudioTopbar.vue';
 import type { ModelCandidate } from '@pkg/agent/languagemodels/modelRouter';
 import { MODEL_ROUTING_IPC, type AgentModelChoice, type ModelRoutingState, type RoutingProviderInfo } from '@pkg/agent/languagemodels/modelRoutingTypes';
-import { choiceLabel } from '@pkg/components/settings/sections/modelRouting/routingLogic';
+import { CLASS_LABELS, choiceLabel } from '@pkg/components/settings/sections/modelRouting/routingLogic';
 import { useDatabaseAvailableReload } from '@pkg/composables/useDatabaseAvailableReload';
 import { openWorkspaceTab } from '@pkg/composables/useBrowserTabs';
 import { agentEditorTeamLabel, agentTryTabPayload, cloneModelCandidates, type AgentEditorRoutingFields } from '@pkg/shared/agentEditor';
@@ -377,7 +377,13 @@ async function save() {
     if (!isOriginEditor()) return;
     // Reopen only from a fresh readback, and only if nothing was edited while saving; otherwise keep the open form.
     const saved = fresh && draft() === submitted ? agents.value.find(a => a.slug === origin.slug) : undefined; if (saved) openAgent(saved);
-    detailError.value = false; detailMessage.value = `Saved. Model changes apply to new work; running jobs keep their launch settings.${ fresh ? '' : ' The agent list will refresh when the database is reachable.' }`;
+    const coercedClass = choice.mode === 'pin' && !modelSaved && !routing.value?.workerBindings?.[origin.slug] && saved?.modelChoice?.mode === 'class'
+      ? CLASS_LABELS[saved.modelChoice.class]
+      : null;
+    detailError.value = false;
+    detailMessage.value = coercedClass
+      ? `Saved. Portable agent profiles store capability class ${ coercedClass } (pinning an exact model requires a connected worker subscription). Model changes apply to new work; running jobs keep their launch settings.${ fresh ? '' : ' The agent list will refresh when the database is reachable.' }`
+      : `Saved. Model changes apply to new work; running jobs keep their launch settings.${ fresh ? '' : ' The agent list will refresh when the database is reachable.' }`;
   } catch (e) {
     if (!isOriginEditor()) return;
     detailError.value = true;
