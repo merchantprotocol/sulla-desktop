@@ -416,8 +416,7 @@ describe('backend chat-heartbeat dispatch', () => {
     await Promise.all([...((f.service as any).dispatchedRuns as Set<Promise<unknown>>)]);
     expect(f.execute).toHaveBeenCalledTimes(1);
     expect(consumed).toEqual([[expect.objectContaining(completion)]]);
-    // This synthetic completion has no delegated-task guard in the fixture, so first-delivery marking is not exercised here.
-    expect(f.firstDelivered).not.toHaveBeenCalled();
+    expect(f.firstDelivered).toHaveBeenCalledExactlyOnceWith('child', 0, expect.any(Number));
     expect(f.delivered).toHaveBeenCalledExactlyOnceWith('child', 0);
     expect(takeAgentCompletions(channel, threadId)).toEqual([]);
     expect(enqueueAgentCompletionQuietly(channel, threadId, completion)).toBe(false);
