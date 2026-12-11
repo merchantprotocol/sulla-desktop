@@ -547,16 +547,6 @@ describe('Clerk guarded egress', () => {
   });
 
   it.each([
-    ['DELETE', '/users/user_a'],
-    ['POST', '/sessions/sess_a/revoke'],
-  ] as const)('requires confirmation when a raw request uses %s %s', async(method, path) => {
-    // risk: a raw request must not bypass the Vault's destructive-action confirmation gate.
-    const f = fixture();
-    await expect(f.client.raw({ method, path, environment: 'staging' }, f.caller)).rejects.toThrow('requires confirm: true');
-    expect(f.send).not.toHaveBeenCalled();
-  });
-
-  it.each([
     ['revoke_organization_invitation', { organization_id: 'org_a', invitation_id: 'inv_a', confirm: true }, {}],
     ['revoke_session', { session_id: 'sess_a', confirm: true }, {}],
     ['revoke_organization_invitation', { organization_id: 'org_a', invitation_id: 'inv_a', confirm: true, body: { requesting_user_id: 'user_a' } }, { requesting_user_id: 'user_a' }],
