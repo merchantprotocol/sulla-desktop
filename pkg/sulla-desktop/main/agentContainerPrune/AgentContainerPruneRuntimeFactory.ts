@@ -12,6 +12,7 @@ import { postgresClient } from '@pkg/agent/database/PostgresClient';
 import { GUEST_CONVERSATIONS_ROOT, runGuest } from '@pkg/agent/services/GuestRuntimeTransport';
 import { DataDiskHealthService } from '@pkg/backend/sullaRuntime/DataDiskHealthService';
 import Logging from '@pkg/utils/logging';
+import paths from '@pkg/utils/paths';
 
 import { AgentContainerInventory, type AgentContainerDockerCommandPort } from './AgentContainerInventory';
 import {
@@ -41,6 +42,20 @@ import { AgentWorkspaceSweeper } from './AgentWorkspaceSweeper';
 import { AgentWorkspaceTaskThreadRepository, type AgentWorkspaceTaskThreadPort } from './repositories/AgentWorkspaceTaskThreadRepository';
 import { GuestConversationWorkspaceRemover, type GuestScriptRunnerPort } from './GuestConversationWorkspaceRemover';
 import { SettingsDrivenAgentContainerPruner, type AgentContainerPruneSettingsPort } from './SettingsDrivenAgentContainerPruner';
+import { AgentDependencyReclaimRuntimeFactory } from '@pkg/main/agentContainerLifecycle/AgentDependencyReclaimRuntimeFactory';
+import { AgentWorkspaceRemovalGateRegistry } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
+import { AGENT_WORKSPACE_SAVE_RECORD_DIRECTORY, AgentWorkspaceSaveRecordStore } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceSaveRecordStore';
+import {
+  AGENT_WORKSPACE_BUNDLE_STAGING_ROOT,
+  AgentWorkspaceSaver,
+  DockerAgentWorkspaceSaveLayerLocator,
+  type AgentWorkspaceSaveCredentialPort,
+} from '@pkg/main/agentContainerLifecycle/AgentWorkspaceSaver';
+import { AgentWorkspaceBundleArchive } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceBundleArchive';
+import { GuestBundleTransfer } from '@pkg/main/agentContainerLifecycle/GuestBundleTransfer';
+import { AgentContainerLifecyclePolicy } from './AgentContainerLifecyclePolicy';
+import type { AgentContainerDependencyReclaimerPort, AgentContainerLifecycleSettings } from './AgentContainerLifecycleTypes';
+import { AgentContainerSaveThenRemove } from './AgentContainerSaveThenRemove';
 
 /** Main-process composition root. Behavior remains injectable in the component classes. */
 export class AgentContainerPruneRuntimeFactory {
@@ -59,9 +74,20 @@ export class AgentContainerPruneRuntimeFactory {
 
       return vmStorageRetentionService.agentContainerPruneSettings();
     },
+    /** GitHub token the platform already uses for agent pushes (same source as GitMirrorCache / git_push). */
+    private readonly saveCredentials: AgentWorkspaceSaveCredentialPort = {
+      githubToken: async() => {
+        const { getIntegrationService } = await import('@pkg/agent/services/IntegrationService');
+
+        return (await getIntegrationService().getIntegrationValue('github', 'token'))?.value;
+      },
+    },
+    /** Story A's AgentDependencyReclaimer for the C6 deps step; wired by the composition root. */
+    private readonly dependencyReclaimer: () => AgentContainerDependencyReclaimerPort | undefined =
+      () => new AgentDependencyReclaimRuntimeFactory().createPruneReclaimer(AgentWorkspaceRemovalGateRegistry.shared()),
   ) {}
 
-  createPruner(retentionMs?: number): AgentContainerPruner {
+  createPruner(retentionMs?: number, lifecycle?: AgentContainerLifecycleSettings): AgentContainerPruner {
     const environmentConfig = AgentContainerPruneConfig.fromEnvironment(this.environment);
     const config = retentionMs === undefined
       ? environmentConfig
@@ -88,7 +114,50 @@ export class AgentContainerPruneRuntimeFactory {
       logger: this.logger,
       config,
       workspaces: this.createWorkspaceSweeper(config, inventory, hasher),
+      lifecycle: this.createLifecycle(config, inventory, docker, lifecycle),
     });
+  }
+
+  /** Always present, so every removal path saves first (B2); `enabled` only switches the C2-C6 timers on. */
+  private createLifecycle(
+    config: AgentContainerPruneConfig,
+    inventory: AgentContainerInventory,
+    docker: AgentContainerDockerCommandPort,
+    lifecycle: AgentContainerLifecycleSettings | undefined,
+  ) {
+    const settings: AgentContainerLifecycleSettings = lifecycle ?? {
+      enabled: false, parkedSaveAfterMs: 60 * 60_000, finishedRetentionMs: config.retentionMs, stoppedRemoveMs: 5 * 60_000,
+      lowDiskTriggerFreeBytes: 10 * 1024 ** 3, lowDiskTargetFreeBytes: 15 * 1024 ** 3,
+    };
+    const recordDirectory = path.join(this.userDataPath, AGENT_WORKSPACE_SAVE_RECORD_DIRECTORY);
+    const saver = new AgentWorkspaceSaver(
+      new DockerAgentWorkspaceSaveLayerLocator(docker),
+      { run: (args, stdin, timeoutMs) => this.guestScript.run(args, stdin, timeoutMs) },
+      this.saveCredentials,
+      Date.now,
+      AgentWorkspaceSaver.DEFAULT_TIMEOUT_MS,
+      {
+        stagingRoot: AGENT_WORKSPACE_BUNDLE_STAGING_ROOT,
+        archive: new AgentWorkspaceBundleArchive(
+          recordDirectory,
+          new GuestBundleTransfer(() => paths.sullaRuntime, AGENT_WORKSPACE_BUNDLE_STAGING_ROOT),
+        ),
+      },
+    );
+
+    return {
+      settings,
+      policy: new AgentContainerLifecyclePolicy(settings),
+      remover: new AgentContainerSaveThenRemove({
+        inventory,
+        saver,
+        records: new AgentWorkspaceSaveRecordStore(recordDirectory),
+        gate: AgentWorkspaceRemovalGateRegistry.shared(),
+        logger: this.logger,
+      }),
+      reclaimer: this.dependencyReclaimer(),
+      concurrency: 2,
+    };
   }
 
   private createWorkspaceSweeper(
@@ -110,7 +179,7 @@ export class AgentContainerPruneRuntimeFactory {
   createScheduler(): AgentContainerPruneScheduler {
     const settingsDriven = new SettingsDrivenAgentContainerPruner(
       this.pruneSettings,
-      retentionMs => this.createPruner(retentionMs),
+      (retentionMs, lifecycle) => this.createPruner(retentionMs, lifecycle),
       AgentContainerPruneConfig.fromEnvironment(this.environment).retentionMs,
       (this.environment.SULLA_AGENT_PRUNE_RETENTION_MS ?? '').trim() !== '',
       this.logger,

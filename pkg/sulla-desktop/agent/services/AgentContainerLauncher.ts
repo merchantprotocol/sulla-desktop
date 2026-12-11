@@ -39,6 +39,21 @@ import {
 import { getIntegrationService } from './IntegrationService';
 import { AgentPersistenceKey, AgentWorkspaceGitStateRecorder, type AgentWorkspaceGitStateSummary, type AgentWorkspaceGitStateTarget } from './AgentWorkspaceGitStateRecorder';
 import { GuestAtomicFileWriter, GuestDockerContainerExec, GuestWorkspaceLaunchLease } from './AgentWorkspaceGitStateGuestPorts';
+import { AgentWorkspaceResumeEvidenceFinder, AgentWorkspaceRestorer, AgentWorkspaceWakeSession } from './AgentWorkspaceRestorer';
+import {
+  agentWorkspaceRestoreBindings,
+  ContainerGitRepoCloner,
+  DesktopRestoreGitCredentials,
+  GuestDockerRestoreCommands,
+  ContainerGitBundleRestorer,
+  GuestDockerFileStreamCommands,
+  GuestWorkspaceGitStateReceiptReader,
+  SavedBundleFileVerifier,
+} from './AgentWorkspaceRestorePorts';
+import { AgentWorkspaceRestoreWakeFlow, ContainerStopReasonPolicy } from './AgentWorkspaceRestoreWakeFlow';
+import { GitMirrorCache } from './gitCache/GitMirrorCache';
+import { CONTAINER_GIT_CACHE_ROOT } from './gitCache/GitCachePaths';
+import { withGitHubBrokerRemote } from '../tools/github/gitBrokerTransport';
 import { RunActivity } from './RunActivity';
 import { runTools } from './RunToolTracker';
 import { getServiceLifecycleManager } from './ServiceLifecycleManager';
@@ -90,6 +105,7 @@ import { ToolStepRecorder } from './ToolStepRecorder';
 import { deriveCapabilitySigningKey } from '@pkg/runtime/capabilityToken';
 import type { ContainerRuntimeDriver, ContainerSpec } from '@pkg/runtime/containerRuntime';
 import Logging from '@pkg/utils/logging';
+import { AGENT_WORKSPACE_SAVE_RECORD_DIRECTORY } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceSaveRecordStore';
 import paths from '@pkg/utils/paths';
 
 import type { BaseThreadState } from '../nodes/Graph';
@@ -276,8 +292,14 @@ export interface AgentContainerRun {
   instructions:   string;
   /** Explicit existing worktree used only to seed this job's isolated clone. */
   workspacePath?: string;
-  /** True when this execution is a wake of an existing task rather than its first launch. */
+  /**
+   * In-process hint that this execution is a wake of an existing task. It is
+   * lost on app restart, so the launcher also treats a saved-workspace record
+   * or git-state receipt for `persistenceKey` as proof of a wake.
+   */
   recoverExistingWorkspace?: boolean;
+  /** Stable key for long-lived state. Workspace and provider homes survive container reaping; restore records are keyed by its hash. */
+  persistenceKey?: string;
   state:          BaseThreadState;
   signal?:        AbortSignal;
 }
@@ -312,8 +334,6 @@ export interface AgentContainerLifecycle {
 
 export type AgentContainerLifecycleRun = Omit<AgentContainerRun, 'prompt' | 'instructions'> & {
   kind: 'chat' | 'delegated';
-  /** Stable key for long-lived chat state. Workspace and provider homes survive container reaping. */
-  persistenceKey?: string;
   /** Old container identity used for delegated conversations before job-scoped WebSocket launches. */
   legacyConversationJobId?: string;
   recoverExistingWorkspace?: boolean;
@@ -1408,6 +1428,56 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
  * the control plane. Agent-local tools and CLI provider processes are scoped
  * into this lifecycle; non-CLI providers retain their canonical transport.
  */
+/**
+ * Builds the wake/restore collaborators both launch paths share, bound to the
+ * guest VM, the startup registrations and the Mac's saved-record directory.
+ */
+class LaunchWorkspaceRestoreFactory {
+  private readonly logger = { info: (message: string) => log.info(message), warn: (message: string) => log.warn(message) };
+  private readonly guest = (args: string[], input?: string, timeoutMs?: number) => runGuest(args, input, timeoutMs);
+
+  wakeFlow(): AgentWorkspaceRestoreWakeFlow {
+    return new AgentWorkspaceRestoreWakeFlow(agentWorkspaceRestoreBindings.removalGate, this.logger);
+  }
+
+  /** Decides from durable evidence whether a launch is a wake, so restore survives app restarts. */
+  wakeSession(flow: AgentWorkspaceRestoreWakeFlow): AgentWorkspaceWakeSession {
+    return new AgentWorkspaceWakeSession(
+      flow,
+      new AgentWorkspaceResumeEvidenceFinder(agentWorkspaceRestoreBindings.lookup, this.receipts(), this.logger),
+      this.logger,
+    );
+  }
+
+  restorer(toolSessionId: string): AgentWorkspaceRestorer {
+    const context = () => getMCPServerHost().peekToolSession(toolSessionId)?.executionContext;
+    return new AgentWorkspaceRestorer({
+      lookup:   agentWorkspaceRestoreBindings.lookup,
+      receipts: this.receipts(),
+      cloner:   new ContainerGitRepoCloner(
+        new GuestDockerRestoreCommands(this.guest),
+        new DesktopRestoreGitCredentials({
+          usesVaultAuthority: usesContainerVaultAuthority,
+          withBrokerRemote:   (remoteUrl, use) => withGitHubBrokerRemote(context(), remoteUrl, use),
+          integrationToken:   async() => (await getIntegrationService().getIntegrationValue('github', 'token'))?.value,
+        }),
+        { ensure: (owner, repo) => new GitMirrorCache().ensure(owner, repo, context()) },
+        CONTAINER_GIT_CACHE_ROOT,
+        this.logger,
+      ),
+      bundles: new ContainerGitBundleRestorer(
+        new SavedBundleFileVerifier(path.join(Electron.app.getPath('userData'), AGENT_WORKSPACE_SAVE_RECORD_DIRECTORY)),
+        new GuestDockerFileStreamCommands(() => paths.sullaRuntime),
+      ),
+      logger: this.logger,
+    });
+  }
+
+  private receipts(): GuestWorkspaceGitStateReceiptReader {
+    return new GuestWorkspaceGitStateReceiptReader(this.guest, GUEST_CONVERSATIONS_ROOT, this.logger);
+  }
+}
+
 export async function createAgentContainerLifecycle(run: AgentContainerLifecycleRun): Promise<AgentContainerLifecycle> {
   const cliSettings = providerCliContainerSettings(run.providerCliSnapshot);
   const { image, version } = await ensureAgentImage().catch((error) => {
@@ -1436,6 +1506,12 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
   // not mean this is a resumed run. Fresh tasks must not depend on recovery
   // inventory being available.
   const shouldRecoverExistingWorkspace = Boolean(run.recoverExistingWorkspace);
+  const launchPersistence = AgentPersistenceKey.from(run.persistenceKey);
+  const launchRestore = new LaunchWorkspaceRestoreFactory();
+  const wakeResumer = launchRestore.wakeFlow();
+  // Holds the removal gate from inventory through restore; released after restore or on failure.
+  const wake = launchRestore.wakeSession(wakeResumer);
+  let workspaceRestoreNeeded = false;
   let containerName: string = new AgentContainerNameGenerator().next(run.jobId, run.taskIndex);
   let capabilityJti: string = crypto.randomUUID();
   let retainedContainer: RetainedAgentContainer | undefined;
@@ -1546,13 +1622,20 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       agentId,
       orgId:     metadata.orgId,
     };
-    if (shouldRecoverExistingWorkspace) {
+    // The caller's hint is lost on app restart; durable evidence (a saved
+    // record, else the git-state receipt) also marks this launch as a wake.
+    await wake.decide(shouldRecoverExistingWorkspace, launchPersistence?.hash);
+    const findRetainedContainer = () => workspaceRecovery.find({ ...restartIdentity, launchKind: run.kind });
+    if (wake.callerRequested) {
       try {
-        retainedContainer = await workspaceRecovery.findForResume(
-          { ...restartIdentity, launchKind: run.kind },
-          run.state.messages as Array<{ role?: string; content?: unknown }>,
-          WORKSPACE_RECOVERY_NOTICE,
-        );
+        // Wait for any in-flight save/remove of this workspace, then hold the
+        // gate through inventory, start and restore (C3 break-it: wake during removal).
+        const inventory = await wake.inventory(launchPersistence?.hash, findRetainedContainer);
+        retainedContainer = inventory.retained;
+        // No retained container means its container-local workspace is gone:
+        // restore it after the new container starts (C3/C4).
+        workspaceRestoreNeeded = inventory.restoreNeeded;
+        if (!retainedContainer && !workspaceRestoreNeeded) workspaceRecovery.appendNoticeToPrompt(run.state.messages as Array<{ role?: string; content?: unknown }>, WORKSPACE_RECOVERY_NOTICE);
       } catch (error) {
         const detail = error instanceof Error ? `${ error.name }: ${ error.message }` : String(error);
         if (error instanceof AgentContainerAlreadyRunningError) {
@@ -1571,10 +1654,21 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
         capabilityJti = retainedContainer.capabilityJti;
         containerId = retainedContainer.id;
       } else {
+        // A restore replaces this notice with its own outcome once the container runs.
         workspaceRecoveryNotice = WORKSPACE_RECOVERY_NOTICE;
         if (!workspaceRecoveryInventoryFailed) {
-          log.warn('[AgentContainer] No retained workspace was found; continuing with a fresh container');
+          log.warn(workspaceRestoreNeeded
+            ? '[AgentContainer] No retained container was found; its workspace will be restored into a fresh container'
+            : '[AgentContainer] No retained workspace was found; continuing with a fresh container');
         }
+      }
+    } else if (wake.resuming) {
+      // Evidence-only wake (e.g. after an app restart): never reuse a retained
+      // container the caller did not ask for; restore only when none exists.
+      workspaceRestoreNeeded = (await wake.inventory(launchPersistence?.hash, findRetainedContainer)).restoreNeeded;
+      if (workspaceRestoreNeeded) {
+        workspaceRecoveryNotice = WORKSPACE_RECOVERY_NOTICE;
+        log.warn(`[AgentContainer] Saved ${ wake.resumeEvidence } found and no retained container; its workspace will be restored into a fresh container`);
       }
     }
     const scopes = new AgentDefinitionToolPolicy().scopes(metadata);
@@ -1588,7 +1682,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       scopes, capabilityJti, deriveCapabilitySigningKey(installationSecret), LEASE_MS,
       new GuestSessionLeaseFiles(`/dev/shm/sulla-agent-secrets/${ containerName }-${ capabilityJti }`, identity), version);
     toolSession = getMCPServerHost().registerSession(run.state, IDLE_MS + 5 * 60_000, toolBinding, version);
-    const persistence = AgentPersistenceKey.from(run.persistenceKey);
+    const persistence = launchPersistence;
     const stableKey = persistence?.hash;
     const dirsTask = phase('dirs', async() => {
       if (!stableKey) {
@@ -1763,12 +1857,23 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
         };
       }
     }, STARTUP_RETRY_DELAYS_MS, 'agent container start', message => log.warn(`[AgentContainer] ${ message }`)));
-    const workspaceSeedSource = !retainedContainer && !run.recoverExistingWorkspace ? run.workspacePath : undefined;
+    // A restore clones into an empty workspace, so it never gets the seed.
+    const workspaceSeedSource = !retainedContainer && !wake.callerRequested && !workspaceRestoreNeeded ? run.workspacePath : undefined;
     await workspaceSeeder.startWithSeed(
       containerId!, providerWorkspace, identity, startWorker,
       workspaceSeedSource,
       workspaceSourceBinding, run.jobId, Boolean(retainedContainer),
     );
+    if (workspaceRestoreNeeded && persistence) {
+      // The container runs and its lease is issued: re-clone the saved branches
+      // before the first prompt. A failed restore always keeps the fallback notice.
+      const restorer = launchRestore.restorer(toolSession!.id);
+      const outcome = await phase('workspaceRestore', () => restorer.restore({
+        persistenceHash: persistence.hash, containerName, workspaceRoot: providerWorkspace,
+      }));
+      workspaceRecoveryNotice = restorer.noticeFor(outcome);
+    }
+    await wake.release();
     if (workspaceRecoveryNotice) {
       workspaceRecovery.appendNoticeToPrompt(run.state.messages as Array<{ role?: string; content?: unknown }>, workspaceRecoveryNotice);
     }
@@ -1786,7 +1891,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     log.info(`[AgentContainer] ${ containerName } can reach graph MCP host`);
     perf.log(`[ContainerStart] name=${ containerName } ${ [
       'identity', 'vaultPrincipal', 'toolsService', 'dirs', 'memorySeed', 'chown', 'providerFiles', 'secrets',
-      'egress', 'create', 'filesActor', 'network', 'start', 'mcpProbe',
+      'egress', 'create', 'filesActor', 'network', 'start', 'workspaceRestore', 'mcpProbe',
     ].map(name => `${ name }Ms=${ phaseMs[name] ?? 0 }`).join(' ') } totalMs=${ Date.now() - launchStartedAt }`);
     firstRunTrace('chat', 'agent container started', { provider: run.provider, ...phaseMs, totalMs: Date.now() - launchStartedAt });
     unregisterRuntime = registerAgentContainerRuntime(binding, version === '2' ? issuer : undefined);
@@ -1988,6 +2093,9 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
         }
         providerBridgeRefs.clear();
         // While the container still runs: never blocks or fails close.
+        await wakeResumer.beforeStop(agentWorkspaceRestoreBindings.beforeStopHook, containerId ? {
+          containerName, persistenceHash: persistence?.hash ?? '', reason: new ContainerStopReasonPolicy().classify(closeRemoval.reason),
+        } : undefined);
         const gitState = await recordWorkspaceGitState();
         return withGitState(await cleanupContainerResources(runtime, containerId, secretDir, providerFiles, {
           name: containerName, reason: closeRemoval.reason, caller: closeRemoval.caller,
@@ -2014,6 +2122,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       get closed() { return closePromise !== undefined || lifecycleAbort.signal.aborted; },
     };
   } catch (error) {
+    await wake.release().catch(() => undefined);
     lifecycleAbort.abort();
     if (renewTimer) clearInterval(renewTimer);
     if (livenessTimer) clearInterval(livenessTimer);
@@ -2058,6 +2167,11 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
   let workspaceRecoveryInventoryFailed = false;
   let unregisterRuntime: (() => void) | undefined;
   let retainedContainer: RetainedAgentContainer | undefined;
+  const launchRestore = new LaunchWorkspaceRestoreFactory();
+  const launchPersistence = AgentPersistenceKey.from(run.persistenceKey);
+  // Same wake rules as createAgentContainerLifecycle: gate, inventory and restore.
+  const wake = launchRestore.wakeSession(launchRestore.wakeFlow());
+  let workspaceRestoreNeeded = false;
   try {
     const identity = await getGuestRuntimeIdentity();
     const installationSecret = getChatCompletionsServer().getApiToken();
@@ -2068,13 +2182,17 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       ? await configuredVaultBrokerProvider.getLocalVaultPrincipalId(run.state.metadata.options?.abort?.signal)
       : metadata.userId;
     if (!subject) throw new Error('Agent capability requires an authenticated user identity');
-    if (run.recoverExistingWorkspace) {
+    await wake.decide(Boolean(run.recoverExistingWorkspace), launchPersistence?.hash);
+    const findRetainedContainer = () => workspaceRecovery.find({
+      jobId: run.jobId, taskIndex: run.taskIndex, threadId: metadata.threadId ?? '', subject, deviceId,
+      launchKind: 'delegated', agentId: metadata.agentId ?? run.state.metadata.wsChannel, orgId: metadata.orgId,
+    });
+    if (wake.callerRequested) {
       try {
-        retainedContainer = await workspaceRecovery.findForResume({
-          jobId: run.jobId, taskIndex: run.taskIndex, threadId: metadata.threadId ?? '', subject, deviceId,
-          launchKind: 'delegated', agentId: metadata.agentId ?? run.state.metadata.wsChannel, orgId: metadata.orgId,
-        }, run.state.messages as Array<{ role?: string; content?: unknown }>,
-        WORKSPACE_RECOVERY_NOTICE);
+        const inventory = await wake.inventory(launchPersistence?.hash, findRetainedContainer);
+        retainedContainer = inventory.retained;
+        workspaceRestoreNeeded = inventory.restoreNeeded;
+        if (!retainedContainer && !workspaceRestoreNeeded) workspaceRecovery.appendNoticeToPrompt(run.state.messages as Array<{ role?: string; content?: unknown }>, WORKSPACE_RECOVERY_NOTICE);
       } catch (error) {
         if (error instanceof AgentContainerAlreadyRunningError) throw error;
         const detail = error instanceof Error ? `${ error.name }: ${ error.message }` : String(error);
@@ -2092,8 +2210,16 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       } else {
         workspaceRecoveryNotice = WORKSPACE_RECOVERY_NOTICE;
         if (!workspaceRecoveryInventoryFailed) {
-          log.warn('[AgentContainer] No retained workspace was found; continuing with a fresh container');
+          log.warn(workspaceRestoreNeeded
+            ? '[AgentContainer] No retained container was found; its workspace will be restored into a fresh container'
+            : '[AgentContainer] No retained workspace was found; continuing with a fresh container');
         }
+      }
+    } else if (wake.resuming) {
+      workspaceRestoreNeeded = (await wake.inventory(launchPersistence?.hash, findRetainedContainer)).restoreNeeded;
+      if (workspaceRestoreNeeded) {
+        workspaceRecoveryNotice = WORKSPACE_RECOVERY_NOTICE;
+        log.warn(`[AgentContainer] Saved ${ wake.resumeEvidence } found and no retained container; its workspace will be restored into a fresh container`);
       }
     }
     const scopes = new AgentDefinitionToolPolicy().scopes(metadata);
@@ -2133,6 +2259,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
           'com.sulla.workload':       'agent',
           'com.sulla.launch-kind':    'delegated',
           'com.sulla.workspace-mode': 'container-local-v1',
+          ...(launchPersistence?.labels() ?? {}),
           ...agentEgressLabels(egress),
           'com.sulla.agent-id':       metadata.agentId ?? run.state.metadata.wsChannel,
           'com.sulla.job-id':         run.jobId,
@@ -2166,7 +2293,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
     await connectServiceNetwork(containerName);
     const binding = { ...toolBinding, workspacePath };
     unregisterRuntime = registerAgentContainerRuntime(binding, version === '2' ? issuer : undefined);
-    const workspaceSeedSource = !retainedContainer && !run.recoverExistingWorkspace ? run.workspacePath : undefined;
+    const workspaceSeedSource = !retainedContainer && !wake.callerRequested && !workspaceRestoreNeeded ? run.workspacePath : undefined;
     await workspaceSeeder.startWithSeed(
       startedContainerId, workspacePath, identity,
       async() => {
@@ -2177,6 +2304,13 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       workspaceSeedSource,
       workspaceSourceBinding, run.jobId, Boolean(retainedContainer),
     );
+    if (workspaceRestoreNeeded && launchPersistence) {
+      const restorer = launchRestore.restorer(session.id);
+      workspaceRecoveryNotice = restorer.noticeFor(await restorer.restore({
+        persistenceHash: launchPersistence.hash, containerName, workspaceRoot: workspacePath,
+      }));
+    }
+    await wake.release();
     if (workspaceRecoveryNotice) {
       workspaceRecovery.appendNoticeToPrompt(run.state.messages as Array<{ role?: string; content?: unknown }>, workspaceRecoveryNotice);
     }
@@ -2399,6 +2533,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       proc.stdin.write(`${ JSON.stringify({ type: 'start', prompt }) }\n`, () => {});
     });
   } catch (error) {
+    await wake.release().catch(() => undefined);
     unregisterRuntime?.();
     session?.revoke();
     await leases?.close();

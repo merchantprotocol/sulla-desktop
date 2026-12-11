@@ -937,8 +937,11 @@ export class SpawnAgentWorker extends BaseTool {
               state: subState,
               signal: combined?.signal ?? taskAbortSignal,
               // A scheduled wait may exceed the container idle limit. Its
-              // replacement resumes the same retained workspace and home;
-              // the first launch of each task starts fresh.
+              // replacement resumes the same retained workspace and home.
+              // This in-process hint is false for the first launch of each
+              // (always new) thread; the launcher still treats a saved record
+              // or git-state receipt for the persistence key as a wake, so a
+              // container removed while parked is restored after an app restart.
               recoverExistingWorkspace,
               persistenceKey: delegatedThreadPersistenceKey(threadId),
             });
@@ -1036,14 +1039,15 @@ export class SpawnAgentWorker extends BaseTool {
           // parkWhenWaiting(), including its own fresh open-child check.
           if (settlement === 'child_park' && !await agentJobLifecycle.parkWhenWaiting(activityJobId, index, threadId)) continue;
           subState.metadata.delegatedRunActive = false;
-          if (settlement === 'wait_park') await containerLifecycle?.park();
+          // Child and decision/timer parks both stop the container (C2): deps reclaimed, eligible for the 1 h save.
+          await containerLifecycle?.parkFor(settlement);
           await agentJobLifecycle.waitForWake(threadId, combined?.signal ?? taskAbortSignal);
           if ((agentExecutionReadiness.draining || subState.metadata.runtimeInterrupted) && !await returnedTask()) throw Object.assign(executionAbort(), { runtimeInterrupted: true });
           if (taskAbortSignal?.aborted) break;
           returned = await returnedTask();
           if (returned) continue;
           await agentJobLifecycle.resume(activityJobId, index);
-          if (settlement === 'wait_park') await containerLifecycle?.resume();
+          await containerLifecycle?.resumeFor(settlement);
           subState.metadata.delegatedRunActive = true;
           const turn = await runFreshTurn(finalState);
           finalState = turn.finalState;

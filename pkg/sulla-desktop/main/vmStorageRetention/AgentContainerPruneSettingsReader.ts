@@ -2,6 +2,8 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import type { AgentContainerLifecycleSettings } from '@pkg/main/agentContainerPrune/AgentContainerLifecycleTypes';
+
 import type { VmStorageMaintenanceSettings } from './VmStorageMaintenanceSettings';
 
 export interface AgentContainerPruneSettingsView {
@@ -9,6 +11,8 @@ export interface AgentContainerPruneSettingsView {
   enabled: boolean;
   /** storage.dockerPrune.agentContainerRetentionHours in ms. */
   retentionMs: number;
+  /** C2/C4/C5/C6 save-then-remove timers (storage.agentLifecycle.* and storage.lowDisk.*). */
+  lifecycle: AgentContainerLifecycleSettings;
 }
 
 /**
@@ -25,6 +29,14 @@ export class AgentContainerPruneSettingsReader {
     return {
       enabled:     values.maintenanceEnabled && values.dockerPruneEnabled && values.finishedAgentContainers,
       retentionMs: settings.agentContainerRetentionMs,
+      lifecycle:   {
+        enabled:                 settings.agentLifecycleEnabled,
+        parkedSaveAfterMs:       settings.parkedSaveAfterMs,
+        finishedRetentionMs:     settings.agentContainerRetentionMs,
+        stoppedRemoveMs:         settings.stoppedRemoveMs,
+        lowDiskTriggerFreeBytes: settings.lowDiskTriggerFreeBytes,
+        lowDiskTargetFreeBytes:  settings.lowDiskTargetFreeBytes,
+      },
     };
   }
 }
