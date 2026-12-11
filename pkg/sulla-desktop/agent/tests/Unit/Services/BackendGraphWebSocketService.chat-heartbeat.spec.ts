@@ -373,10 +373,10 @@ describe('backend chat-heartbeat dispatch', () => {
     let authorityClockOffset = 0;
     const authority = f.makeAuthority(() => Date.now() + authorityClockOffset);
     const shortIntervalRoute = async() => ({ channel, minimumMinutes: 1 / 60_000 });
-    const waitForSignal = async(signal: Promise<void>, errorName: string): Promise<void> => {
+    const waitForSignal = async<T>(signal: Promise<T>, errorName: string): Promise<T> => {
       let timeout: ReturnType<typeof setTimeout> | undefined;
       try {
-        await Promise.race([
+        return await Promise.race([
           signal,
           new Promise<never>((_, reject) => {
             timeout = setTimeout(() => {
@@ -405,11 +405,11 @@ describe('backend chat-heartbeat dispatch', () => {
       releaseDefinition = () => resolve(null);
       signalDefinitionStarted();
     }));
-    const enabled = await authority.configure(threadId, {
+    const enabled = await waitForSignal(authority.configure(threadId, {
       intervalMinutes: 1 / 60_000,
       message: 'Check progress',
       ...(winner === 'explicit expiry' ? { expiresAt: Date.now() + 6 * 60 * minute } : {}),
-    }, shortIntervalRoute);
+    }, shortIntervalRoute), 'HeartbeatConfigureTimeoutError');
 
     try {
       await waitForSignal(Promise.all([readinessStarted, definitionStarted]).then(() => undefined), 'ChatHeartbeatDispatchTimeoutError');
@@ -417,11 +417,11 @@ describe('backend chat-heartbeat dispatch', () => {
       expect(f.wake).toHaveBeenCalledTimes(1);
       expect(releaseDefinition).toBeTypeOf('function');
       if (winner === 'OFF') {
-        const off = await authority.configure(threadId, { intervalMinutes: 0 }, shortIntervalRoute);
+        const off = await waitForSignal(authority.configure(threadId, { intervalMinutes: 0 }, shortIntervalRoute), 'HeartbeatConfigureTimeoutError');
         expect(off.enabled).toBe(false);
         expect(off.revision).toBeGreaterThan(enabled.revision ?? 0);
       } else if (winner === 'revision change') {
-        const updated = await authority.configure(threadId, { intervalMinutes: 2 }, shortIntervalRoute);
+        const updated = await waitForSignal(authority.configure(threadId, { intervalMinutes: 2 }, shortIntervalRoute), 'HeartbeatConfigureTimeoutError');
         expect(updated.enabled).toBe(true);
         expect(updated.revision).toBeGreaterThan(enabled.revision ?? 0);
       } else {
@@ -434,7 +434,7 @@ describe('backend chat-heartbeat dispatch', () => {
     } finally {
       releaseDefinition?.();
       unsubscribe();
-      await authority.configure(threadId, { intervalMinutes: 0 }, shortIntervalRoute);
+      await waitForSignal(authority.configure(threadId, { intervalMinutes: 0 }, shortIntervalRoute), 'HeartbeatConfigureTimeoutError');
     }
     await expect(f.wake.mock.results[0].value).resolves.toBe(false);
     expect(f.execute).not.toHaveBeenCalled();
