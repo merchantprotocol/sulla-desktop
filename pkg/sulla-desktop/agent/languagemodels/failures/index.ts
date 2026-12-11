@@ -288,6 +288,7 @@ function providerLabel(providerId: string): string {
   const normalized = providerId.trim().toLowerCase();
   if (normalized.includes('claude') || normalized === 'anthropic') return 'Claude';
   if (normalized.includes('codex') || normalized === 'openai' || normalized === 'chatgpt') return normalized.includes('codex') ? 'Codex' : 'OpenAI';
+  if (normalized === 'antigravity') return 'Google Antigravity';
   if (normalized === 'vault') return 'Your secure account';
   return providerId.trim() || 'The selected provider';
 }
