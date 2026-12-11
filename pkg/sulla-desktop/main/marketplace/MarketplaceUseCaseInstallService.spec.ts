@@ -152,7 +152,7 @@ describe('MarketplaceUseCaseInstallService', () => {
     const service = new MarketplaceUseCaseInstallService(files as any);
 
     const result = await (service.install as any)(
-      'skill', 'example', '2.0.0', 'template-1', { 'SKILL.md': '# Marketplace\n' }, { overwrite: true },
+      'skill', 'example', '2.0.0', 'template-1', { 'SKILL.md': '# Marketplace\n' }, true,
     );
 
     expect(result).toMatchObject({ state: 'published', updated: true });
