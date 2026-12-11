@@ -1,3 +1,7 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
 import { describe, expect, it, vi } from 'vitest';
 
 import { MachineWorkflowAdmission } from './MachineWorkflowAdmission.js';
@@ -96,5 +100,5 @@ it('queues a new manager start behind any eligible queued top-level run', async(
   const admission = new MachineWorkflowAdmission(repository as any, { readBudgetPolicy: async() => ({ machine: { max_concurrent_workers: 2 } }) }, vi.fn(), vi.fn());
 
   expect(await admission.decideStart({} as any)).toEqual({ status: 'queued', cap: 2 });
-  expect(repository.countRunningTopLevel).not.toHaveBeenCalled();
+  expect(repository.countRunningTopLevel).toHaveBeenCalledOnce();
 });
