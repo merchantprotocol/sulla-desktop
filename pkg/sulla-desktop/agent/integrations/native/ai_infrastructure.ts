@@ -121,6 +121,33 @@ export const nativeAiInfrastructureIntegrations: Record<string, Integration> = {
     properties:      [],
   },
 
+  antigravity: {
+    id:          'antigravity',
+    sort:        2,
+    paid:        false,
+    beta:        true,
+    comingSoon:  false,
+    connected:   false,
+    name:        'Google Antigravity',
+    description: 'Chat with Google Antigravity in Sulla using the Google account signed in to its CLI.',
+    category:    'AI Infrastructure',
+    icon:        'google.svg',
+    version:     '1.0.0',
+    lastUpdated: '2026-12-08',
+    developer:   'Google',
+    formGuide:   'Choose Connect Google Antigravity. Sulla installs the CLI in its VM and opens Google sign-in.',
+    installationGuide: {
+      title:       'Connect Google Antigravity',
+      description: 'Google Antigravity keeps your sign-in in its own CLI profile inside the Sulla VM.',
+      steps:       [
+        { title: 'Connect in Sulla', content: 'Choose Connect Google Antigravity. Sulla prepares the CLI for you.' },
+        { title: 'Sign in with Google', content: 'Complete sign-in in your browser and paste the authorization code back into Sulla.' },
+        { title: 'Select Antigravity', content: 'In chat, open the agent and model picker and choose Auto (Antigravity default) under Google Antigravity.' },
+      ],
+    },
+    properties: [],
+  },
+
   opencode: {
     id:          'opencode',
     sort:        2,

@@ -15,6 +15,8 @@ import { detachTerminalWorkerChat, installWorkerRoute, isWorkerMappingHumanTurn 
 import { WorkerCatalogUnavailable, captureWorkerRoute, fileOwnedBinding, workerRouteCandidates, type WorkerModelBinding, type WorkerModelRoute } from '../languagemodels/workerModelBindings';
 import { WorkerModelSelection } from './WorkerModelSelection';
 
+import { supportsWorkerSubscription } from '@pkg/shared/providerAccess';
+
 import type { PoolClient } from 'pg';
 import type { EditableRoutingState, RoutingProviderInfo } from '../languagemodels/modelRoutingTypes';
 import type { ModelCandidate } from '../languagemodels/modelRouter';
@@ -166,7 +168,17 @@ export class WorkerModelRoutingService extends WorkerModelSelection {
           throw new InfrastructureFailure('This worker requires the existing connected Grok OAuth subscription; API-key billing is not supported for worker mappings.');
         }
         connections[provider] = accountId;
-      } else throw new InfrastructureFailure('Worker mappings support existing Claude Code, Codex, and Grok OAuth subscriptions.');
+      } else if (provider === 'antigravity') {
+        const [{ getCliStatus }, { antigravityProfileAccountId }] = await Promise.all([
+          import('../tools/models/shared'),
+          import('../languagemodels/antigravityProfile'),
+        ]);
+        const status = await getCliStatus('antigravity');
+        if (!status.installed || status.authenticated !== true) {
+          throw new InfrastructureFailure('This worker requires an existing connected Google Antigravity account.');
+        }
+        connections[provider] = await antigravityProfileAccountId();
+      } else throw new InfrastructureFailure('Worker mappings support existing Claude Code, Codex, Grok OAuth, and Google Antigravity subscriptions.');
     }
     return connections;
   }
@@ -176,7 +188,7 @@ export class WorkerModelRoutingService extends WorkerModelSelection {
     if (!Array.isArray(candidates) || !candidates.length || candidates.length > max) throw new InfrastructureFailure(max === 10 ? 'Choose one to ten worker models.' : 'Choose one to ten tiers of one to ten models.');
     const providers = await modelRouter.providerInfo();
     for (const candidate of candidates) {
-      if (!['codex', 'claude-code', 'grok'].includes(candidate.provider)) throw new InfrastructureFailure('Worker mappings support connected Claude Code, Codex, and Grok OAuth subscription models.');
+      if (!supportsWorkerSubscription(candidate.provider)) throw new InfrastructureFailure('Worker mappings support connected Claude Code, Codex, Grok OAuth, and Google Antigravity subscription models.');
       const provider = providers.find(row => row.id === candidate.provider);
       if (!provider?.connected) throw new InfrastructureFailure(`Connect ${ candidate.provider } before saving this worker model.`);
       const model = provider.models.find(row => row.id === candidate.model && !row.unverified);

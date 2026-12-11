@@ -20,7 +20,7 @@ import paths from '@pkg/utils/paths';
 import type { BaseThreadState } from '../nodes/Graph';
 
 export type ProviderRuntime = 'guest' | 'container';
-export type ProviderName = 'claude-code' | 'codex';
+export type ProviderName = 'claude-code' | 'codex' | 'antigravity';
 
 /**
  * Authentication is deliberately opaque at the transport boundary. Container
@@ -42,6 +42,7 @@ export interface ProviderCliToolConfig {
   opaqueConfigRef:       string;
   claudeConfigPath?:     string;
   codexConfigOverrides?: readonly string[];
+  mcpUrl?:               string;
   environment?:          Readonly<Record<string, string>>;
 }
 
@@ -269,10 +270,12 @@ export function requireBrokeredContainerAuth(context: ProviderTransportContext):
   const keys = Object.keys(config.environment).sort();
   const allowedSets = context.provider === 'codex'
     ? [['SULLA_PROVIDER_BRIDGE_TOKEN']]
-    : [
-      ['ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL'],
-      ['ANTHROPIC_BASE_URL', 'CLAUDE_CODE_OAUTH_TOKEN'],
-    ];
+    : context.provider === 'antigravity'
+      ? [[]]
+      : [
+        ['ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL'],
+        ['ANTHROPIC_BASE_URL', 'CLAUDE_CODE_OAUTH_TOKEN'],
+      ];
   const matchesAllowedSet = allowedSets.some(allowed =>
     keys.length === allowed.length && keys.every((key, index) => key === allowed[index]));
   if (!matchesAllowedSet ||
@@ -289,8 +292,8 @@ export function requireBrokeredContainerAuth(context: ProviderTransportContext):
       (!config.codexConfigOverrides?.length || config.codexConfigOverrides.some(value => !value || /[\r\n\0]/.test(value)))) {
     throw new Error('Container Codex broker must provide bounded config overrides');
   }
-  if (context.provider === 'claude-code' && config.codexConfigOverrides?.length) {
-    throw new Error('Container Claude broker returned Codex-only configuration');
+  if ((context.provider === 'claude-code' || context.provider === 'antigravity') && config.codexConfigOverrides?.length) {
+    throw new Error(`Container ${ context.provider } broker returned Codex-only configuration`);
   }
 
   return config;
@@ -308,6 +311,17 @@ export function requireContainerToolConfig(context: ProviderTransportContext): P
         Object.keys(config.environment ?? {}).sort().join(',') !== 'SULLA_MCP_SESSION_TOKEN,SULLA_TOOL_SESSION' ||
         Object.values(config.environment ?? {}).some(value => !value)) {
       throw new Error('Container Claude tool config requires a provider-visible MCP config path');
+    }
+  } else if (context.provider === 'antigravity') {
+    let validMcpUrl = false;
+    try {
+      const parsed = new URL(config.mcpUrl ?? '');
+      validMcpUrl = parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    } catch { /* invalid URL rejected below */ }
+    if (!validMcpUrl || config.claudeConfigPath || config.codexConfigOverrides?.length ||
+        Object.keys(config.environment ?? {}).sort().join(',') !== 'SULLA_MCP_SESSION_TOKEN,SULLA_TOOL_SESSION' ||
+        Object.values(config.environment ?? {}).some(value => !value)) {
+      throw new Error('Container Antigravity tool config requires a bounded MCP relay URL');
     }
   } else if (!config.codexConfigOverrides?.length || config.claudeConfigPath ||
       config.codexConfigOverrides.some(value => !value || /[\r\n\0]/.test(value)) ||

@@ -42,12 +42,19 @@ class InMemoryDecisionServiceFixture {
       this.records.set(id, next);
       return true;
     }),
+    settleDurablePublish: vi.fn(async(id: string, _action: string, next: any) => {
+      if (!this.records.has(id)) return false;
+      this.records.set(id, next);
+      return true;
+    }),
     expirePending: vi.fn(async(id: string) => this.records.get(id)),
   };
   readonly cardWriter = { deliver: vi.fn(async() => true), replay: vi.fn(async() => []) };
   readonly pendingRepository = {
     ancestry: vi.fn(async() => []),
+    findById: vi.fn(async(id: string) => this.records.get(id)),
     findApproval: vi.fn(async(_session: string, key: string, value: string) => [...this.records.values()].find(record => record.kind === 'approval' && record.payload?.[key] === value)),
+    openPublishApprovalsForFile: vi.fn(async() => []),
   };
   readonly service = new DecisionService(undefined, {
     decisions: this.repository as any,
@@ -106,7 +113,7 @@ describe('files_request_publish clear results', () => {
     expect(call.decisions.records.has(payload.decision_id)).toBe(true);
     expect(harness.containerRequest).toHaveBeenCalledWith(
       '/v1/files/file-1/versions/version-1/publish-request', expect.anything(),
-      expect.objectContaining({ method: 'POST', body: '{}' }),
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ reason: null }) }),
     );
     // The one chat card is saved with the decision by DecisionService; the tool emits none of its own.
     expect(call.decisions.repository.insert).toHaveBeenCalledWith(expect.objectContaining({ id: payload.decision_id }), expect.any(String),

@@ -20,6 +20,7 @@ import type { PoolClient } from 'pg';
 
 export interface ModelCandidate { provider: string; model: string; effort?: string }
 export type EditableState = EditableRoutingState;
+export type ModelRouteTarget = 'agents' | 'subconscious' | 'desktop';
 
 export class InheritedModelUnavailableError extends Error {
   constructor(readonly candidate: ModelCandidate, readonly reason: 'disconnected' | 'blocked' | 'model-unavailable' | 'effort-unavailable') {
@@ -52,7 +53,7 @@ const HEALTH_SETTING = 'modelRoutingProviderHealth';
 const CATALOG_SETTING = 'modelCatalogCheck';
 const fallback: Partial<Record<ModelClass, ModelClass>> = { frontier: 'standard', coding: 'standard', fast: 'standard', standard: 'frontier' };
 const localProviders = new Set(['ollama']);
-const subscriptionProviders = new Set(['claude-code', 'codex']);
+const subscriptionProviders = new Set(['claude-code', 'codex', 'antigravity']);
 const providerOrder = Object.keys(PROVIDER_FACTORIES);
 
 /** True for a provider id in the AI Infrastructure catalog (connected or not). */
@@ -543,7 +544,7 @@ export class ModelRouter {
     return [...candidates.filter(row => !this.backedOff(row.provider)), ...candidates.filter(row => this.backedOff(row.provider))];
   }
 
-  async resolve(target: 'agents'|'subconscious', choice: AgentModelChoice = { mode: 'list' }, previewState?: EditableState): Promise<ModelCandidate[]> {
+  async resolve(target: ModelRouteTarget, choice: AgentModelChoice = { mode: 'list' }, previewState?: EditableState): Promise<ModelCandidate[]> {
     const state = previewState ?? await this.getEditableState();
     const live = await this.liveProviders();
     const pinned = choice.mode === 'pin'
@@ -616,6 +617,8 @@ export class ModelRouter {
    * and record what changed since the previous check.
    */
   async refreshCatalog(): Promise<ModelCatalogReport> {
+    const { clearAntigravityStatus } = await import('../tools/models/shared');
+    clearAntigravityStatus();
     const { sharedModelCatalog } = await import('./sharedModelCatalog');
     await sharedModelCatalog.refreshNow();
     this.invalidateLiveProviders();
@@ -624,11 +627,11 @@ export class ModelRouter {
     const checks: NonNullable<ModelCatalogReport['checks']> = [];
     for (const [id, p] of live) {
       if (!p.connected) continue;
-      const reported = p.models.filter(model => !model.unverified && !['claude-code', 'codex', 'cursor', 'opencode'].includes(model.id));
-      // Codex's Auto sentinel is a valid selectable CLI route; it is intentionally
+      const reported = p.models.filter(model => !model.unverified && !['claude-code', 'codex', 'cursor', 'opencode', 'antigravity'].includes(model.id));
+      // Codex and Antigravity Auto sentinels are valid selectable CLI routes; they are intentionally
       // excluded from concrete catalog diffs, but must not turn a successful refresh
       // into an unavailable-provider error. Auto-only after a failed live lookup is still a failure.
-      const autoAvailable = id === 'codex' && !p.discoveryReason && p.models.some(model => model.id === 'codex');
+      const autoAvailable = (id === 'codex' || id === 'antigravity') && !p.discoveryReason && p.models.some(model => model.id === id);
       const reason = p.discoveryReason || (reported.length || autoAvailable ? undefined : 'provider returned no selectable models');
       checks.push({ provider: id, status: reported.length || autoAvailable ? 'refreshed' : 'unavailable', ...(reason ? { reason } : {}) });
       if (reported.length) lists[id] = p.models.map(m => m.id);

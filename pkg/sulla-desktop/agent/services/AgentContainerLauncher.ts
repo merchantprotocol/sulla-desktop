@@ -52,6 +52,8 @@ import {
   type ProviderTransportContext,
 } from '../languagemodels/ProviderExecutionTransport';
 import { cliPinnedModelId } from '../languagemodels/ModelTierResolver';
+import { AntigravityProviderBridge } from '../languagemodels/AntigravityProviderBridge';
+import { ANTIGRAVITY_CONTAINER_BIN_DIR, ANTIGRAVITY_CONTAINER_GEMINI_DIR } from '../languagemodels/antigravityCliConfig';
 import { ContainerLifecycleLostError, isContainerLifecycleLost } from '../languagemodels/cliFaultRecovery';
 import { providerSessionStore } from '../languagemodels/providerSessionStore';
 import { ProviderBridgeLeasePool } from './ProviderBridgeLeasePool';
@@ -67,6 +69,7 @@ import type { StreamContext } from '../controllers/Extractor';
 import { resolveMemorySeedDir } from '../utils/sullaPaths';
 
 import { ensureOnDemandService, setOnDemandServiceDemand } from '@pkg/backend/onDemandServices';
+import { ensureGuestCli } from '@pkg/backend/guestClis';
 import { isSullaRuntimeActive } from '@pkg/backend/sullaRuntime/state';
 import { bundledImagesDir, currentBundledImageLock, ensureBundledImages, sullaRuntimeGuestDocker } from '@pkg/backend/bundledImages';
 import { resolveSullaServiceImage, shouldRefreshSullaServiceImage } from '@pkg/backend/sullaServiceImages';
@@ -1171,7 +1174,7 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
   readonly runtime = 'container' as const;
   readonly files: ContainerProviderFileTransport;
   private readonly processPids = new WeakMap<childProcess.ChildProcessWithoutNullStreams, string>();
-  private readonly toolConfigs = new Map<string, Promise<{ ref: string; claudePath: string; codexOverrides: readonly string[] }>>();
+  private readonly toolConfigs = new Map<string, Promise<{ ref: string; claudePath: string; codexOverrides: readonly string[]; mcpUrl: string }>>();
 
   constructor(private readonly options: ContainerProviderTransportOptions) {
     this.files = options.files;
@@ -1194,6 +1197,17 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
 
     this.options.validateBridge?.(input, bridge);
 
+    let providerConfig = bridge.config;
+    if (input.provider === 'antigravity') {
+      const capability = bridge.config.environment.SULLA_ANTIGRAVITY_CAPABILITY;
+      if (!capability) throw new Error('Antigravity container bridge is missing its opaque capability.');
+      await this.configureAntigravityHome(capability);
+      providerConfig = {
+        ...bridge.config,
+        environment: Object.freeze({}),
+      };
+    }
+
     return {
       runtime:        'container',
       provider:       input.provider,
@@ -1204,7 +1218,7 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
         providerSessionId:       input.providerSessionId,
         toolSessionId:           input.toolSessionId,
         opaqueProviderConfigRef: bridge.config.opaqueConfigRef,
-        providerConfig:          bridge.config,
+        providerConfig,
         ...(toolConfig
           ? {
             opaqueToolConfigRef: toolConfig.ref,
@@ -1215,13 +1229,18 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
                   codexConfigOverrides: toolConfig.codexOverrides,
                   environment:          { SULLA_MCP_SESSION_TOKEN: input.toolSessionId!, SULLA_TOOL_SESSION: input.toolSessionId! },
                 }
-                : {
-                  claudeConfigPath: toolConfig.claudePath,
-                  environment:      {
-                    SULLA_MCP_SESSION_TOKEN: input.toolSessionId!,
-                    SULLA_TOOL_SESSION:      input.toolSessionId!,
-                  },
-                }),
+                : input.provider === 'antigravity'
+                  ? {
+                    mcpUrl:      toolConfig.mcpUrl,
+                    environment: { SULLA_MCP_SESSION_TOKEN: input.toolSessionId!, SULLA_TOOL_SESSION: input.toolSessionId! },
+                  }
+                  : {
+                    claudeConfigPath: toolConfig.claudePath,
+                    environment:      {
+                      SULLA_MCP_SESSION_TOKEN: input.toolSessionId!,
+                      SULLA_TOOL_SESSION:      input.toolSessionId!,
+                    },
+                  }),
             },
           }
           : {}),
@@ -1282,6 +1301,17 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
     }
   }
 
+  private async configureAntigravityHome(capability: string): Promise<void> {
+    const payload = AntigravityProviderBridge.buildContainerTokenPayload(capability);
+    await guestExec(
+      [
+        'docker', 'exec', '--interactive', this.options.containerName, '/bin/sh', '-c',
+        `set -eu; umask 077; dir="${ ANTIGRAVITY_CONTAINER_GEMINI_DIR }/antigravity-cli"; mkdir -p "$dir"; tmp="$dir/.antigravity-oauth-token.$$.tmp"; trap 'rm -f "$tmp"' EXIT; base64 -d > "$tmp"; chmod 0600 "$tmp"; mv "$tmp" "$dir/antigravity-oauth-token"; trap - EXIT`,
+      ],
+      Buffer.from(payload, 'utf8').toString('base64'),
+    );
+  }
+
   private async configureCodexHome(): Promise<void> {
     await guestExec([
       'docker', 'exec', this.options.containerName, '/bin/sh', '-c',
@@ -1323,7 +1353,7 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
     }
   }
 
-  private ensureToolConfig(sessionId: string): Promise<{ ref: string; claudePath: string; codexOverrides: readonly string[] }> {
+  private ensureToolConfig(sessionId: string): Promise<{ ref: string; claudePath: string; codexOverrides: readonly string[]; mcpUrl: string }> {
     const existing = this.toolConfigs.get(sessionId);
     if (existing) return existing;
     const created = (async() => {
@@ -1358,6 +1388,7 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
       return {
         ref,
         claudePath:     target,
+        mcpUrl,
         codexOverrides: [
           `mcp_servers.sulla-native.url=${ JSON.stringify(mcpUrl) }`,
           'mcp_servers.sulla-native.bearer_token_env_var="SULLA_MCP_SESSION_TOKEN"',
@@ -1534,6 +1565,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     const toolBinding: AgentContainerRuntimeBinding = {
       podId: containerName, subject, orgId: metadata.orgId, agentId, jobId: run.jobId,
       taskIndex: run.taskIndex, threadId: metadata.threadId, deviceId, workspacePath: AgentContainerWorkspacePolicy.WORKSPACE_ROOT,
+      ...(run.kind === 'chat' ? { desktopChat: true as const } : {}),
     };
 
     const issuer = leases = new ContainerSessionLeases(toolBinding, getMCPServerHost(),
@@ -1543,7 +1575,11 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     const persistence = AgentPersistenceKey.from(run.persistenceKey);
     const stableKey = persistence?.hash;
     const dirsTask = phase('dirs', async() => {
-      if (!stableKey) return { workspace: AgentContainerWorkspacePolicy.WORKSPACE_ROOT, claudeHome: undefined, codexHome: undefined, persistentRoot: undefined };
+      if (!stableKey) {
+        return {
+          workspace: AgentContainerWorkspacePolicy.WORKSPACE_ROOT, claudeHome: undefined, codexHome: undefined, antigravityHome: undefined, persistentRoot: undefined,
+        };
+      }
       // Touch first: `install -d` alone leaves the tree's mtimes old, so a racing prune sweep could delete it.
       // Only delegated workspaces are ever swept, so chat launches skip this guest call.
       if (persistence?.kind === 'delegated') {
@@ -1551,13 +1587,13 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
           .touch(stableKey)
           .catch(error => log.warn(`[AgentContainer] ${ containerName } workspace launch lease failed: ${ (error as Error)?.message ?? String(error) }`));
       }
-      const [persistentRoot, , claudeHome, codexHome] = await ensureGuestRuntimeDirectories(
+      const [persistentRoot, , claudeHome, codexHome, antigravityHome] = await ensureGuestRuntimeDirectories(
         GUEST_CONVERSATIONS_ROOT,
-        [stableKey, `${ stableKey }/home`, `${ stableKey }/home/claude`, `${ stableKey }/home/codex`],
+        [stableKey, `${ stableKey }/home`, `${ stableKey }/home/claude`, `${ stableKey }/home/codex`, `${ stableKey }/home/antigravity`],
       );
       // Keep the historical in-container pathname, but do not create a matching
       // VM workspace directory or bind it into this container.
-      return { workspace: path.posix.join(persistentRoot, 'workspace'), claudeHome, codexHome, persistentRoot };
+      return { workspace: path.posix.join(persistentRoot, 'workspace'), claudeHome, codexHome, antigravityHome, persistentRoot };
     });
     const memorySeedMount = retainedContainer?.details?.Mounts?.find((mount: any) => mount.Destination === '/opt/sulla-memory-seed')?.Source;
     const memorySeedTask = phase('memorySeed', () => memorySeedMount
@@ -1574,21 +1610,33 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     const egressTask = phase('egress', () => retainedContainer
       ? Promise.resolve({ binds: [], env: {}, caPresent: retainedContainer.details.Config?.Labels?.['sulla.threat-proxy.ca'] === 'present' })
       : prepareAgentEgress());
+    const antigravityCliTask = phase('antigravityCli', async() => {
+      if (run.provider === 'antigravity') {
+        await ensureGuestCli('antigravity').catch(error => {
+          log.warn(`[AgentContainer] Antigravity guest CLI check failed: ${ (error as Error)?.message ?? error }`);
+        });
+      }
+      const rawResolved = await guestExec(['sh', '-c', 'd="$HOME/.local/share/sulla/antigravity/bin"; [ -x "$d/agy" ] && printf "%s" "$d" || true']).catch(() => '');
+      const resolved = (typeof rawResolved === 'string' ? rawResolved : rawResolved.stdout).trim();
+      return /^\/[a-zA-Z0-9._/@+-]+$/.test(resolved) ? resolved : '';
+    });
     const setup = await Promise.allSettled([
-      dirsTask, memorySeedTask, providerFilesTask, secretsTask, egressTask,
+      dirsTask, memorySeedTask, providerFilesTask, secretsTask, egressTask, antigravityCliTask,
     ] as const);
     const failedSetup = setup.find((result): result is PromiseRejectedResult => result.status === 'rejected');
     if (failedSetup) throw failedSetup.reason;
-    const [dirsResult, memorySeedResult, providerFilesResult, secretsResult, egressResult] = setup as [
+    const [dirsResult, memorySeedResult, providerFilesResult, secretsResult, egressResult, antigravityCliResult] = setup as [
       PromiseFulfilledResult<Awaited<typeof dirsTask>>,
       PromiseFulfilledResult<Awaited<typeof memorySeedTask>>,
       PromiseFulfilledResult<Awaited<typeof providerFilesTask>>,
       PromiseFulfilledResult<Awaited<typeof secretsTask>>,
       PromiseFulfilledResult<Awaited<typeof egressTask>>,
+      PromiseFulfilledResult<Awaited<typeof antigravityCliTask>>,
     ];
     const dirs = dirsResult.value;
     const memorySeedPath = memorySeedResult.value;
     const egress = egressResult.value;
+    const antigravityBinDir = antigravityCliResult.value;
     providerFiles = providerFilesResult.value;
     secretDir = secretsResult.value;
     workspacePath = dirs.workspace;
@@ -1628,6 +1676,8 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       `${ memorySeedPath }:/opt/sulla-memory-seed:ro`,
       ...(dirs.claudeHome ? [`${ dirs.claudeHome }:/home/sulla/.claude:rw`] : []),
       ...(dirs.codexHome ? [`${ dirs.codexHome }:/home/sulla/.codex:rw`] : []),
+      ...(dirs.antigravityHome ? [`${ dirs.antigravityHome }:${ ANTIGRAVITY_CONTAINER_GEMINI_DIR }:rw`] : []),
+      ...(antigravityBinDir ? [`${ antigravityBinDir }:${ ANTIGRAVITY_CONTAINER_BIN_DIR }:ro`] : []),
       ...sullaFilesGuestBinds(),
       ...egress.binds,
       ...cliSettings.binds,
@@ -1671,6 +1721,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
         tmpfs:       dirs.persistentRoot ? undefined : {
           '/home/sulla/.claude': `rw,uid=${ identity.uid },gid=${ identity.gid },mode=0700`,
           '/home/sulla/.codex':  `rw,uid=${ identity.uid },gid=${ identity.gid },mode=0700`,
+          [ANTIGRAVITY_CONTAINER_GEMINI_DIR]: `rw,uid=${ identity.uid },gid=${ identity.gid },mode=0700`,
         },
         memoryLimit: MEMORY,
         cpuLimit:    CPUS,
@@ -1731,6 +1782,21 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     };
     const createBridge = (provider: ProviderName, _pinnedModel: string | undefined): Promise<ProviderCliBridgeLease> => {
       return (async() => {
+        if (provider === 'antigravity') {
+          const [{ antigravityProfileAccountId }, bridge] = await Promise.all([
+            import('../languagemodels/antigravityProfile'),
+            new AntigravityProviderBridge().create({
+              advertisedHost:   mcpUrl.hostname,
+              advertisedOrigin: port => `http://${ HOST_RELAY_NAME }:${ HOST_RELAY_PORT }/_sulla/${ port }`,
+              signal:           lifecycleAbort.signal,
+              logTiming:        message => perf.info(message),
+            }),
+          ]);
+          const account = await antigravityProfileAccountId();
+          providerBridgeAuth.set(bridge.config.opaqueConfigRef, { integration: 'antigravity', account, mode: 'oauth' });
+          providerBridgeRefs.add(bridge.config.opaqueConfigRef);
+          return bridge;
+        }
         const turnTiming = (run.state as any).__turnTiming as TurnTimingProviderRequestSink | undefined;
         const runId = String((run.state.metadata as any).runId || turnTiming?.runId || crypto.randomUUID());
         let integrationId: 'anthropic' | 'claude-code' | 'codex' | 'openai';

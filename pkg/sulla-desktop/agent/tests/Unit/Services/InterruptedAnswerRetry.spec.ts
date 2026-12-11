@@ -36,10 +36,12 @@ function interruptedRow(): DecisionRecord {
 /** Mirrors queueLateAnswer's interrupted-retry CAS: only an active, interrupted answered row is re-queued. */
 class InterruptedRowStore {
   row = interruptedRow();
+  successfulQueues = 0;
   readonly queueLateAnswer = vi.fn(async(record: DecisionRecord, answers: DecisionRecord['answers']) => {
     const current = this.row;
     if (current.id !== record.id || current.status !== 'answered' || current.attention !== 'active' ||
       current.answerDelivery !== 'interrupted' || record.answeredBy?.kind !== 'human') return undefined;
+    this.successfulQueues += 1;
     this.row = { ...current, attention: 'answered', answerDelivery: 'queued', answers, answeredBy: record.answeredBy };
     return this.row;
   });
@@ -52,7 +54,7 @@ class InterruptedRowStore {
   };
 
   readonly service = new DecisionService(
-    new LateDecisionAnswerHandler(this.pending as any, { find: async(id: string) => ({ id }) }, { send: async() => true }),
+    new LateDecisionAnswerHandler(this.pending as any, { send: async() => true }, { send: async() => true }),
     { pendingDecisions: this.pending as any, decisions: {} as any, cardWriter: { deliver: async() => true, replay: async() => [] } as any },
   );
 }
@@ -77,8 +79,9 @@ describe('retrying an answered question whose delivery was interrupted', () => {
     const second = await store.service.resolve({ id: 'interrupted-1', conversationId: 'asker-chat', action: 'answered', answers }, { kind: 'human' });
 
     expect(first.settled).toBe(true);
-    expect(second.settled).toBe(false);
-    expect(store.queueLateAnswer).toHaveBeenCalledTimes(1);
+    expect(second.settled).toBe(true);
+    expect(store.queueLateAnswer).toHaveBeenCalledTimes(2);
+    expect(store.successfulQueues).toBe(1);
     expect(store.row).toMatchObject({ status: 'answered', attention: 'answered', answerDelivery: 'queued', answers });
     expect(store.pending.settleAs).not.toHaveBeenCalled();
   });

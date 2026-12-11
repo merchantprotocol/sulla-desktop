@@ -693,7 +693,7 @@ const MIC_QUALITY_MODES = [
   { id: 'streaming-voice', label: 'Compressed — Voice' },
 ] as const;
 const micQualityMode = ref('raw');
-const QUALITY_PRESET_IDS: readonly QualityPreset[] = ['auto', '480p', '720p', '1080p', '4k'];
+const QUALITY_PRESET_IDS: readonly QualityPreset[] = ['auto', '480p', '720p', '1080p', '4k', 'highest'];
 
 function isQualityPreset(value: string): value is QualityPreset {
   return QUALITY_PRESET_IDS.includes(value as QualityPreset);
@@ -1121,7 +1121,7 @@ async function toggleRecord() {
     // Camera — video only, no mic audio muxed in
     for (const source of sources.filter(candidate => candidate.type === 'camera' && candidate.on)) {
       const camVal = mediaSources.cameraStreams[source.id] || (source.id === 'cam' ? mediaSources.cameraStream.value : null);
-      if (camVal?.active) streams.push({ id: source.id, type: 'camera', stream: camVal, quality: mediaSources.cameraQuality.value });
+      if (camVal?.active) streams.push({ id: source.id, type: 'camera', stream: camVal, quality: mediaSources.cameraQualities[source.id] || mediaSources.cameraQuality.value });
     }
 
     const systemAudioVal = speakerCapture.nativeStream.value;
@@ -1268,7 +1268,7 @@ function startInlinePlayback() {
     const manifestPath = path.join(lastSessionDir.value, 'manifest.json');
     if (!fs.existsSync(manifestPath)) {
       const files = fs.readdirSync(lastSessionDir.value);
-      const mediaFiles = files.filter((f: string) => f.endsWith('.webm') || f.endsWith('.wav'));
+      const mediaFiles = files.filter((f: string) => f.endsWith('.webm') || f.endsWith('.mp4') || f.endsWith('.wav'));
       playbackStreams.value = mediaFiles.map((f: string) => {
         const isVideo = f.startsWith('screen') || f.startsWith('camera');
         const type = f.startsWith('screen') ? 'screen' : f.startsWith('camera') ? 'camera' : f.startsWith('mic') ? 'mic' : 'system-audio';
@@ -1276,7 +1276,7 @@ function startInlinePlayback() {
           id:          f.replace(/\.\w+$/, ''),
           type,
           filename:    f,
-          format:      f.endsWith('.wav') ? 'wav' : 'webm',
+          format:      f.endsWith('.wav') ? 'wav' : f.endsWith('.mp4') ? 'mp4' : 'webm',
           startOffset: 0,
           filePath:    path.join(lastSessionDir.value, f),
           isVideo,
@@ -1562,7 +1562,7 @@ const ctxMenu = reactive({
 function buildQualityChildren(
   currentPreset: string,
   setFn: (p: any) => Promise<void>,
-  presets: readonly ('4k' | '1080p' | '720p' | '480p')[],
+  presets: readonly ('4k' | '1080p' | '720p' | '480p' | 'highest')[],
   autoLabel: string,
 ): CtxMenuItem[] {
   return [
@@ -1571,7 +1571,7 @@ function buildQualityChildren(
       id:     `q-${ preset }`,
       label:  QUALITY_PRESETS[preset].label,
       active: currentPreset === preset,
-      badge:  `${ QUALITY_PRESETS[preset].width }×${ QUALITY_PRESETS[preset].height }`,
+      badge:  preset === 'highest' ? 'Max' : `${ QUALITY_PRESETS[preset].width }×${ QUALITY_PRESETS[preset].height }`,
       action: () => applyQualityPreset(setFn, preset),
     })),
   ];
@@ -1793,7 +1793,7 @@ async function showCameraContextMenu(e: MouseEvent, sourceId = 'cam', slot?: Cap
 
     const qualityChildren = buildQualityChildren(
       mediaSources.cameraQualities[sourceId] || mediaSources.cameraQuality.value, preset => mediaSources.setCameraQuality(preset, sourceId),
-      ['1080p', '720p', '480p'], 'Auto (device default)',
+      ['highest', '4k', '1080p', '720p', '480p'], 'Auto (device default)',
     );
 
     const showItem = showPipSlotMenu(slot);

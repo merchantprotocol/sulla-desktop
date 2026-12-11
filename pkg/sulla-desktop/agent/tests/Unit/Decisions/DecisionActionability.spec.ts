@@ -46,6 +46,19 @@ describe('DecisionActionability', () => {
     expect(actionability.acceptsHumanAnswer({ ...expired, status: 'answered', attention: 'answered' })).toBe(false);
   });
 
+  // Story: The client never offers an answer action after the asking agent ended, but ordinary expired questions remain late-answerable
+  // Asked: 2026-12-10 · Source: Coding Manager follow-up for #3696
+  // Catches: an asker-ended card offering a dead submit action or the terminal rule disabling ordinary late answers
+  it('makes asker-ended expiry terminal without changing ordinary expired question actions', () => {
+    const ordinary = record({ kind: 'question', status: 'expired', attention: 'active', expiresAt: now - 1 });
+    const askerEnded = { ...ordinary, attention: undefined, expiredReason: 'asker_ended' as const };
+
+    expect(actionability.acceptsLateAnswer(askerEnded)).toBe(false);
+    expect(actionability.acceptsHumanAnswer(askerEnded)).toBe(false);
+    expect(actionability.acceptsLateAnswer(ordinary)).toBe(true);
+    expect(actionability.acceptsHumanAnswer(ordinary)).toBe(true);
+  });
+
   it('keeps inbox questions actionable after their nominal deadline without an expiry label', () => {
     // risk: data accuracy — the durable inbox resolver accepts answers beyond its unused nominal expiresAt.
     const question = record({ kind: 'question', expiresAt: now - 1, payload: { answerRoute: 'inbox' } });

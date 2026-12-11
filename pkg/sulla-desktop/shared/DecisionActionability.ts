@@ -9,6 +9,11 @@ export interface DecisionActionabilityClock {
 export class DecisionActionability {
   constructor(private readonly clock: DecisionActionabilityClock = { now: () => Date.now() }) {}
 
+  /** Expiry caused by the asker ending is terminal; no human late-answer path applies. */
+  static isAskerEndedExpiry(record: Pick<DecisionRecord, 'status' | 'expiredReason'> | null | undefined): boolean {
+    return !!record && record.status === 'expired' && record.expiredReason === 'asker_ended';
+  }
+
   /** Inbox questions deliberately outlive their transport deadline; other decisions do not. */
   hasExpiry(record: DecisionRecord): boolean {
     return !(record.kind === 'question' && record.payload?.answerRoute === 'inbox');
@@ -59,6 +64,7 @@ export class DecisionActionability {
    * past its deadline without that mark may have lost its waiter, which the main process refuses.
    */
   acceptsLateAnswer(record: DecisionRecord, now = this.clock.now()): boolean {
+    if (DecisionActionability.isAskerEndedExpiry(record)) return false;
     if (this.isInterruptedHumanAnswer(record)) return true;
     if (record.kind !== 'question' || !this.isExpired(record, now) || record.attention !== 'active') return false;
     // An interrupted delivery reopens attention and keeps the saved answers as an editable draft; the main process accepts a resubmit.

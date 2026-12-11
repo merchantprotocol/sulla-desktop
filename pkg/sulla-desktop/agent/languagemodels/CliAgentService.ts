@@ -8,14 +8,21 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 
+import {
+  getProviderExecutionTransport,
+  requireBrokeredContainerAuth,
+  requireContainerToolConfig,
+  type ProviderName,
+} from './ProviderExecutionTransport';
 import { BaseLanguageModel, type ChatMessage, type NormalizedResponse, type StreamCallbacks, FinishReason, usageTokenTotal } from './BaseLanguageModel';
 import { buildRemoteKillCommand, buildRemotePidRecordCommand, newRemotePidFile } from './claudeLaunchCommand';
 import { CliFaultError, isPermanentCliFailure, recoveryMessages, runWithCliFaultRecovery, terminateCliChild, waitForKillHelper } from './cliFaultRecovery';
 import { ConversationLoggerModelCliLifecycleTraceWriter, ModelCliErrorDiagnostics, type ModelCliDiagnosticRun, type ModelCliId, type ModelCliProviderEvidence } from './ModelCliErrorDiagnostics';
+import { truncateToolPayload } from './cliTranscriptToolPayload';
 import { systemPromptFromMessages } from './cliSystemPromptFile';
 import { providerSessionStore } from './providerSessionStore';
 import { prepareWorkerTurnPrompt } from '../tools/agents/workerMessaging';
-import { recordCliUsage } from '../usage/providerUsage';
+import * as providerUsage from '../usage/providerUsage';
 
 import type { BaseThreadState } from '@pkg/agent/nodes/Graph';
 import { getMCPServerHost, type RegisteredSession } from '@pkg/main/MCPServerHost';
@@ -31,6 +38,7 @@ export interface CliAgentEventResult {
   /** Provider-specific evidence that a model step received the submitted prompt. */
   modelRequestStarted?: boolean;
   text?:      string;
+  finalText?: string;
   terminal?:  boolean;
   sessionId?: string;
   usage?:     Record<string, unknown>;
@@ -53,11 +61,23 @@ export interface CliAgentEventResult {
 }
 
 export interface CliAgentRunContext {
-  existingSession?: string;
-  mcpSession:       RegisteredSession | null;
-  mcpConfigPath?:   string;
-  systemPrompt:     string;
-  model?:           string;
+  existingSession?:  string;
+  mcpSession:        RegisteredSession | null;
+  mcpConfigPath?:    string;
+  systemPrompt:      string;
+  model?:            string;
+  effort?:           string;
+  containerRuntime?: {
+    workspaceRoot: string;
+    bridgeBaseUrl: string;
+    mcpUrl?:       string;
+  };
+}
+
+export interface CliTurnProtocol {
+  start(): void;
+  mayHaveExecutedWork?(): boolean;
+  receive(message: unknown): CliAgentEventResult;
 }
 
 export interface CliAgentSpec {
@@ -69,8 +89,15 @@ export interface CliAgentSpec {
   systemPromptInUserMessage?: boolean;
   /** True when each event reports one step rather than a cumulative turn total. */
   accumulateUsage?:           boolean;
+  useGuestHome?:              boolean;
+  avoidReplayAfterTools?:     boolean;
+  containerProvider?:         ProviderName;
+  containerBinary?:           string;
   buildArgs(context: CliAgentRunContext): string[];
+  createToolProtocol?(context: CliAgentRunContext, prompt: string, send: (message: object) => void, end: () => void): CliTurnProtocol;
   buildEnv?(context: CliAgentRunContext): Record<string, string>;
+  encodePrompt?(prompt: string): string;
+  maxEncodedPromptBytes?:     number;
   parseEvent(event: any): CliAgentEventResult;
   writeMcpConfig?(session: RegisteredSession): string;
   isResumeFailure?(message: string): boolean;
@@ -80,29 +107,58 @@ function shq(value: string): string {
   return `'${ value.replace(/'/g, "'\\''") }'`;
 }
 
-function contentText(content: ChatMessage['content']): string {
+function contentText(content: ChatMessage['content'], boundToolPayloads = false): string {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return String(content ?? '');
   return content.map((block: any) => {
     if (block?.type === 'text') return String(block.text ?? '');
-    if (block?.type === 'tool_result') return typeof block.content === 'string' ? block.content : contentText(block.content);
-    if (block?.type === 'tool_use') return `[tool_use ${ block.name ?? 'tool' } ${ JSON.stringify(block.input ?? {}) }]`;
+    if (block?.type === 'tool_result') {
+      const text = typeof block.content === 'string' ? block.content : contentText(block.content, boundToolPayloads);
+      return boundToolPayloads ? truncateToolPayload(text, block) : text;
+    }
+    if (block?.type === 'tool_use') {
+      const text = JSON.stringify(block.input ?? {});
+      return `[tool_use ${ block.name ?? 'tool' } ${ boundToolPayloads ? truncateToolPayload(text, block.input) : text }]`;
+    }
     if (block?.type === 'image') return '[Image attachment is present in the Sulla conversation.]';
     return '';
   }).filter(Boolean).join('\n');
 }
 
+function transcriptEntry(message: ChatMessage, boundToolPayloads = false): string {
+  if (message.role === 'system') return '';
+  let text = contentText(message.content, boundToolPayloads).trim();
+  if (message.role === 'tool' && boundToolPayloads) text = truncateToolPayload(text, message.content);
+  if (!text) return '';
+  const label = message.role === 'assistant' ? 'Assistant' : message.role === 'user' ? 'User' : 'Tool';
+  return `${ label }:\n${ text }`;
+}
+
 function fullTranscript(messages: ChatMessage[]): string {
-  return messages
-    .filter(message => message.role !== 'system')
-    .map(message => {
-      const text = contentText(message.content).trim();
-      if (!text) return '';
-      const label = message.role === 'assistant' ? 'Assistant' : message.role === 'user' ? 'User' : 'Tool';
-      return `${ label }:\n${ text }`;
-    })
-    .filter(Boolean)
-    .join('\n\n');
+  return messages.map(message => transcriptEntry(message)).filter(Boolean).join('\n\n');
+}
+
+/** Keep the complete current request and replay only the recent history that fits the provider input. */
+function boundedTranscript(messages: ChatMessage[], fits: (prompt: string) => boolean): string {
+  const omitted = '[Earlier Sulla conversation history omitted for this provider session.]';
+  const entries = messages.map(message => transcriptEntry(message, true));
+  const full = entries.filter(Boolean).join('\n\n');
+  if (fits(full)) return full;
+  const latest = messages.findLastIndex((message, index) => message.role === 'user' && entries[index]);
+  if (latest < 0) return '';
+  const request = entries[latest];
+  let prompt = request;
+  for (let i = latest - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (!entry) continue;
+    const next = `${ entry }\n\n${ prompt }`;
+    if (!fits(`${ omitted }\n\n${ next }`)) {
+      const notice = `${ omitted }\n\n${ prompt }`;
+      return fits(notice) ? notice : prompt;
+    }
+    prompt = next;
+  }
+  return prompt;
 }
 
 function latestTurn(messages: ChatMessage[]): string {
@@ -129,7 +185,7 @@ function numeric(source: any, ...keys: string[]): number | undefined {
 
 async function recordEngineUsage(providerId: string, usage: any, model: string, durationMs: number): Promise<void> {
   if (!usage || typeof usage !== 'object') return;
-  await recordCliUsage(providerId, {
+  await providerUsage.recordCliUsage(providerId, {
     duration_ms:                 numeric(usage, 'duration_ms') ?? durationMs,
     input_tokens:                numeric(usage, 'input_tokens', 'input'),
     output_tokens:               numeric(usage, 'output_tokens', 'output'),
@@ -147,12 +203,21 @@ async function recordEngineUsage(providerId: string, usage: any, model: string, 
  */
 export class CliAgentService extends BaseLanguageModel {
   private readonly sessions = new Map<string, string>();
+  protected effort = '';
 
   constructor(
     protected readonly spec: CliAgentSpec,
     private readonly diagnostics = new ModelCliErrorDiagnostics(line => log.warn(line), undefined, undefined, new ConversationLoggerModelCliLifecycleTraceWriter()),
   ) {
     super({ id: spec.id, model: spec.autoModel, baseUrl: 'local-vm' });
+  }
+
+  setEffort(effort?: string): void {
+    this.effort = typeof effort === 'string' ? effort.trim() : '';
+  }
+
+  override getEffort(): string {
+    return this.effort;
   }
 
   override managesOwnLoop(): boolean {
@@ -292,50 +357,112 @@ export class CliAgentService extends BaseLanguageModel {
 
     const conversationId = options.conversationId ?? '__default__';
     const existingSession = retryWithoutSession ? undefined : await this.getSession(conversationId);
-    const rawPrompt = existingSession ? latestTurn(messages) : fullTranscript(messages);
+    const systemPrompt = systemPromptFromMessages(messages);
+    const format = (text: string) => this.spec.systemPromptInUserMessage && systemPrompt
+      ? `<system_instructions>\n${ systemPrompt }\n</system_instructions>\n\n${ text }`
+      : text;
+    const encode = (text: string) => this.spec.encodePrompt?.(format(text)) ?? format(text);
+    const maxPromptBytes = this.spec.maxEncodedPromptBytes;
+    const fits = (text: string) => !maxPromptBytes || Buffer.byteLength(encode(text), 'utf8') <= maxPromptBytes;
+    const rawPrompt = existingSession ? latestTurn(messages)
+      : maxPromptBytes ? boundedTranscript(messages, fits) : fullTranscript(messages);
     if (!rawPrompt.trim()) throw new Error(`${ this.spec.name } received no extractable prompt.`);
 
-    const systemPrompt = systemPromptFromMessages(messages);
     const preparedWorkerPrompt = await prepareWorkerTurnPrompt(options.state, rawPrompt);
     if (options.signal?.aborted) {
       const error = new Error(`${ this.spec.name } run aborted`);
       error.name = 'AbortError';
       throw error;
     }
-    const prompt = this.spec.systemPromptInUserMessage && systemPrompt
-      ? `<system_instructions>\n${ systemPrompt }\n</system_instructions>\n\n${ preparedWorkerPrompt.prompt }`
-      : preparedWorkerPrompt.prompt;
-    const mcpSession = this.registerMcpSession(options.state);
+    const prompt = format(preparedWorkerPrompt.prompt);
+    if (maxPromptBytes && Buffer.byteLength(encode(preparedWorkerPrompt.prompt), 'utf8') > maxPromptBytes) {
+      const { InfrastructureFailure } = await import('./providerRecovery');
+      throw new InfrastructureFailure(`${ this.spec.name } cannot send this turn within its input limit. Shorten the latest message or start a new chat with less context.`);
+    }
+    const mcpSession = this.spec.buildEnv || this.spec.writeMcpConfig || this.spec.createToolProtocol ? this.registerMcpSession(options.state) : null;
+    const transport = this.spec.containerProvider && this.spec.containerBinary ? getProviderExecutionTransport() : null;
+    const useContainerTransport = transport?.runtime === 'container';
     const context: CliAgentRunContext = {
       existingSession,
       mcpSession,
       systemPrompt,
-      model: this.model && this.model !== this.spec.autoModel ? this.model : undefined,
+      model:  this.model && this.model !== this.spec.autoModel ? this.model : undefined,
+      effort: this.effort || undefined,
     };
     let mcpConfigPath: string | null = null;
-    if (mcpSession && this.spec.writeMcpConfig) {
-      mcpConfigPath = this.spec.writeMcpConfig(mcpSession);
-      context.mcpConfigPath = mcpConfigPath;
-    }
-
-    const args = this.spec.buildArgs(context).map(shq).join(' ');
-    const env = {
-      HOME:               os.homedir(),
-      PATH:               '$HOME/.local/bin:/mnt/data/npm-global/bin:$PATH',
-      SULLA_TOOL_SESSION: mcpSession?.id ?? '',
-      ...(this.spec.buildEnv?.(context) ?? {}),
-    };
-    const envAssignments = Object.entries(env).filter(([, value]) => value !== '').map(([key, value]) => {
-      if (key === 'PATH') return `${ key }=${ value }`;
-      return `${ key }=${ shq(value) }`;
-    }).join(' ');
+    let transportContext: Awaited<ReturnType<NonNullable<typeof transport>['context']>> | null = null;
+    let proc: childProcess.ChildProcessWithoutNullStreams;
     const pidFile = newRemotePidFile(`sulla-${ this.spec.id }`);
-    const innerCommand = `${ buildRemotePidRecordCommand(pidFile) }; export ${ envAssignments }; exec ${ args }`;
-    const proc = childProcess.spawn(paths.sullaRuntime, ['exec', '--', 'sh', '-c', innerCommand], {
-      env: { ...process.env, TERM: 'dumb' },
-    });
+    try {
+      if (useContainerTransport && transport && this.spec.containerProvider && this.spec.containerBinary) {
+        transportContext = await transport.context({
+          provider:          this.spec.containerProvider,
+          model:             context.model,
+          conversationId,
+          state:             options.state,
+          providerSessionId: existingSession,
+          toolSessionId:     mcpSession?.id,
+        });
+        const providerConfig = requireBrokeredContainerAuth(transportContext);
+        const toolConfig = mcpSession ? requireContainerToolConfig(transportContext) : undefined;
+        if (!providerConfig?.baseUrl || !transportContext.workspaceRoot) {
+          throw new Error(`${ this.spec.name } container transport is missing a brokered endpoint or workspace.`);
+        }
+        context.containerRuntime = {
+          workspaceRoot: transportContext.workspaceRoot,
+          bridgeBaseUrl: providerConfig.baseUrl,
+          mcpUrl:        toolConfig?.mcpUrl,
+        };
+        const containerEnv: Record<string, string> = {
+          ...providerConfig.environment,
+          ...toolConfig?.environment,
+          ...(this.spec.buildEnv?.(context) ?? {}),
+        };
+        proc = transport.spawn({
+          context:         transportContext,
+          providerCommand: {
+            executable: this.spec.containerBinary,
+            args:       this.spec.buildArgs(context),
+            env:        containerEnv,
+            cwd:        transportContext.workspaceRoot,
+          },
+        });
+      } else {
+        if (mcpSession && this.spec.writeMcpConfig) {
+          mcpConfigPath = this.spec.writeMcpConfig(mcpSession);
+          context.mcpConfigPath = mcpConfigPath;
+        }
+
+        const args = this.spec.buildArgs(context).map(shq).join(' ');
+        const env = {
+          HOME:               this.spec.useGuestHome ? '' : os.homedir(),
+          PATH:               '$HOME/.local/bin:/mnt/data/npm-global/bin:$PATH',
+          SULLA_TOOL_SESSION: this.spec.createToolProtocol ? '' : mcpSession?.id ?? '',
+          ...(this.spec.buildEnv?.(context) ?? {}),
+        };
+        const envAssignments = Object.entries(env).filter(([, value]) => value !== '').map(([key, value]) => {
+          if (key === 'PATH') return `${ key }=${ value }`;
+          return `${ key }=${ shq(value) }`;
+        }).join(' ');
+        const innerCommand = `${ buildRemotePidRecordCommand(pidFile) }; export ${ envAssignments }; exec ${ args }`;
+        proc = childProcess.spawn(paths.sullaRuntime, ['exec', '--', 'sh', '-c', innerCommand], {
+          env: { ...process.env, TERM: 'dumb' },
+        });
+      }
+    } catch (error) {
+      try { mcpSession?.revoke() } catch { /* already revoked */ }
+      if (mcpConfigPath) {
+        try {
+          const stat = fs.statSync(mcpConfigPath);
+          if (stat.isDirectory()) fs.rmSync(mcpConfigPath, { recursive: true });
+          else fs.unlinkSync(mcpConfigPath);
+        } catch { /* already gone */ }
+      }
+      throw error;
+    }
     proc.once('spawn', () => {
       options.diagnosticRun?.runtimeExecStarted();
+      callbacks.onModelRequestStart?.();
     });
 
     return await new Promise((resolve, reject) => {
@@ -356,6 +483,7 @@ export class CliAgentService extends BaseLanguageModel {
       let unresolvedTool = false;
       let watchdog: ReturnType<typeof setInterval> | undefined;
       let terminationPromise: Promise<void> | undefined;
+      const safeToReplay = () => !protocol?.mayHaveExecutedWork?.() && liveness.toolsInFlight === 0 && !unresolvedTool && !(this.spec.avoidReplayAfterTools && (sawToolExecution || text));
 
       const cleanup = () => {
         try { mcpSession?.revoke() } catch { /* already revoked */ }
@@ -370,6 +498,10 @@ export class CliAgentService extends BaseLanguageModel {
         if (watchdog) clearInterval(watchdog);
       };
       const remoteKill = async(signal: 'TERM' | 'KILL') => {
+        if (useContainerTransport && transport && transportContext) {
+          await transport.terminate({ context: transportContext, process: proc, signal });
+          return;
+        }
         const killer = childProcess.spawn(paths.sullaRuntime, ['exec', '--', 'sh', '-c', buildRemoteKillCommand(pidFile, signal)], {
           env: { ...process.env, TERM: 'dumb' }, stdio: 'ignore', detached: true,
         });
@@ -423,23 +555,28 @@ export class CliAgentService extends BaseLanguageModel {
           proc.removeAllListeners('error');
           proc.on('error', () => { /* late child error after forced teardown */ });
           if (sessionId) this.setSession(conversationId, sessionId).catch(() => {});
-          rejectOnce(new CliFaultError('stall', errorMessage));
+          const retrySafe = safeToReplay();
+          rejectOnce(new CliFaultError('stall', errorMessage, undefined, retrySafe, !retrySafe));
         }, error => rejectOnce(error instanceof Error ? error : new CliFaultError('transport', String(error), error, false)));
       }, 30_000);
       watchdog.unref?.();
 
+      const protocol = mcpSession && this.spec.createToolProtocol?.(
+        context, prompt, message => proc.stdin.write(`${ JSON.stringify(message) }\n`), () => proc.stdin.end(),
+      );
       const processLine = (line: string) => {
         const trimmed = line.trim();
         if (!trimmed) return;
         let parsed: any;
         try { parsed = JSON.parse(trimmed) } catch { return }
-        const event = this.spec.parseEvent(parsed);
+        const event = protocol ? protocol.receive(parsed) : this.spec.parseEvent(parsed);
         if (event.modelRequestStarted) {
           callbacks.onModelRequestStart?.();
           void preparedWorkerPrompt.acknowledge().catch(error =>
             log.warn(`[${ this.spec.name }] queued worker-message acknowledgement failed: ${ (error as Error)?.message ?? error }`));
         }
         if (event.toolState?.toolUseId) {
+          if (this.spec.avoidReplayAfterTools) sawToolExecution = true;
           // A failed, errored or cancelled call is over too; only 'started' holds the run open.
           if (event.toolState.status !== 'started') liveness.toolFinished(event.toolState.toolUseId);
           else {
@@ -475,9 +612,10 @@ export class CliAgentService extends BaseLanguageModel {
         if (event.toolEvent) {
           try { callbacks.onToolEvent?.(event.toolEvent) } catch { /* UI callback */ }
         }
-        if (event.text) {
-          text += event.text;
-          try { callbacks.onToken?.(event.text) } catch { /* UI callback */ }
+        const delta = event.text || (!text ? event.finalText : undefined);
+        if (delta) {
+          text += delta;
+          try { callbacks.onToken?.(delta) } catch { /* UI callback */ }
         }
       };
 
@@ -497,7 +635,8 @@ export class CliAgentService extends BaseLanguageModel {
         stderrBuffer += chunk.toString('utf8');
       });
       proc.stdin.on('error', () => { /* early CLI exit */ });
-      proc.stdin.end(prompt);
+      if (protocol) protocol.start();
+      else proc.stdin.end(this.spec.encodePrompt?.(prompt) ?? prompt);
 
       proc.on('error', async(err) => {
         if (sessionId) {
@@ -506,7 +645,7 @@ export class CliAgentService extends BaseLanguageModel {
             return;
           }
         }
-        const retrySafe = liveness.toolsInFlight === 0 && !unresolvedTool;
+        const retrySafe = safeToReplay();
         const safety = retrySafe ? '' : ' Recovery was not attempted because a tool or approval was still unresolved.';
         rejectOnce(new CliFaultError('spawn', `${ this.spec.name } process error: ${ err.message }.${ safety }`, err, retrySafe, !retrySafe));
       });
@@ -553,7 +692,7 @@ export class CliAgentService extends BaseLanguageModel {
             return;
           }
         }
-        if (existingSession && !retryWithoutSession && !sawToolExecution && code !== 0 && this.spec.isResumeFailure?.(combinedError)) {
+        if (existingSession && !retryWithoutSession && !sawToolExecution && !text && (code !== 0 || Boolean(errorMessage)) && this.spec.isResumeFailure?.(combinedError)) {
           options.diagnosticRun?.retry(new CliFaultError('process_exit', 'CLI session resume retry'));
           void this.deleteSession(conversationId).then(() => this.runCli(messages, callbacks, options, true)).then(resolve, reject);
           return;
@@ -565,27 +704,46 @@ export class CliAgentService extends BaseLanguageModel {
         }
         if (errorMessage || code !== 0) {
           const message = `${ this.spec.name }: ${ combinedError || `exited with code ${ code }` }`;
-          if (/unauthorized|invalid api key|credential|quota|usage balance|weekly limit|session limit|rate limit|too many requests/i.test(combinedError)) {
+          if (/unauthorized|invalid api key|credential|quota|usage balance|weekly limit|session limit|rate limit|too many requests|unsupported (?:model|thought_level)/i.test(combinedError)) {
             reject(new Error(message));
           } else {
-            const retrySafe = liveness.toolsInFlight === 0 && !unresolvedTool && !isPermanentCliFailure(combinedError);
+            const retrySafe = safeToReplay() && !isPermanentCliFailure(combinedError);
             const safety = retrySafe ? '' : ' Recovery was not attempted because a tool or approval was still unresolved.';
-            reject(new CliFaultError(errorMessage.includes('stalled') ? 'stall' : 'process_exit', `${ message }${ safety }`, undefined, retrySafe, !retrySafe && (liveness.toolsInFlight > 0 || unresolvedTool)));
+            reject(new CliFaultError(errorMessage.includes('stalled') ? 'stall' : 'process_exit', `${ message }${ safety }`, undefined, retrySafe, !safeToReplay()));
           }
           return;
         }
         if (!sawTerminalResult) {
-          const retrySafe = liveness.toolsInFlight === 0 && !unresolvedTool;
+          const retrySafe = safeToReplay();
           reject(new CliFaultError('protocol', `${ this.spec.name } exited before emitting a terminal result event.`, undefined, retrySafe, !retrySafe));
           return;
         }
         if (!text.trim()) {
-          const retrySafe = liveness.toolsInFlight === 0 && !unresolvedTool && !isPermanentCliFailure(stderrBuffer);
+          const retrySafe = safeToReplay() && !isPermanentCliFailure(stderrBuffer);
           const safety = retrySafe ? '' : ' Recovery was not attempted because a tool was still unresolved.';
-          reject(new CliFaultError('protocol', `${ this.spec.name } returned no text. ${ stderrBuffer.trim().slice(-300) }${ safety }`, undefined, retrySafe, !retrySafe && (liveness.toolsInFlight > 0 || unresolvedTool)));
+          reject(new CliFaultError('protocol', `${ this.spec.name } returned no text. ${ stderrBuffer.trim().slice(-300) }${ safety }`, undefined, retrySafe, !safeToReplay()));
           return;
         }
         recordEngineUsage(this.spec.id, usage, this.getModel(), Date.now() - started).catch(() => {});
+        const usageThreadId = options.state?.metadata?.threadId;
+        if (this.spec.id === 'antigravity' && usage && usageThreadId) {
+          try {
+            const recordThreadUsage = providerUsage.recordAgentThreadTokenUsage;
+            if (typeof recordThreadUsage === 'function') {
+              recordThreadUsage({
+                provider:              'antigravity',
+                threadId:              String(usageThreadId),
+                model:                 this.getModel(),
+                sessionMode:           existingSession && !retryWithoutSession ? 'resume' : retryWithoutSession ? 'reseed' : 'new',
+                inputTokens:           numeric(usage, 'input_tokens', 'input') ?? null,
+                cachedInputTokens:     numeric(usage, 'cached_input_tokens', 'cached') ?? null,
+                cacheWriteInputTokens: numeric(usage, 'cache_creation_input_tokens') ?? null,
+                outputTokens:          numeric(usage, 'output_tokens', 'output') ?? null,
+                reasoningTokens:       null,
+              }).catch(() => {});
+            }
+          } catch { /* partial test mocks omit thread usage */ }
+        }
         settled = true;
         resolve({ text, usage });
       });
