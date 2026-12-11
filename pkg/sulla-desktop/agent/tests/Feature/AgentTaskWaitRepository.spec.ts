@@ -66,12 +66,16 @@ dbDescribe('AgentTaskWaitRepository with real Postgres', () => {
     expect(persisted[0].status).toBe('parked');
     expect(persisted[0].tasks[0]).toMatchObject({ status: 'parked', waitReason: 'durable wait', wakeAt: wakeAt.getTime() });
 
+    // A wait is never claimed before its timer is due.
+    expect(await repository.claim(job.jobId, 0)).toBeNull();
+    await database.query(`UPDATE agent_task_waits SET wake_at=now() - interval '1 second' WHERE job_id=$1 AND task_index=0`, [job.jobId]);
     const claim = await repository.claim(job.jobId, 0);
     expect(claim).toMatchObject({ state: 'claimed', reason: 'durable wait', claimedUntil: expect.any(Date) });
     expect(await repository.claim(job.jobId, 0)).toBeNull();
-    expect(await repository.cancel(job.jobId, 0)).toBe(false);
     expect(await repository.completeClaim(job.jobId, 0, claim!.claimedUntil!)).toBe(true);
     expect(await repository.claim(job.jobId, 0)).toBeNull();
+    // A delivered (consumed) wait can no longer be cancelled or claimed again.
+    expect(await repository.cancel(job.jobId, 0)).toBe(false);
   });
 
   it('releases an undelivered claimed wake back to the schedule, but never revives a cancelled one', async() => {
@@ -79,7 +83,7 @@ dbDescribe('AgentTaskWaitRepository with real Postgres', () => {
     const job = await registry.createJob([
       { agentId: 'worker', label: 'waiter', prompt: 'wait', status: 'running', threadId: 'release-thread' },
     ]);
-    expect(await schedule({ jobId: job.jobId, taskIndex: 0, wakeAt: new Date(Date.now() + 60_000), reason: 'deploy', state: 'scheduled' })).toBe(true);
+    expect(await schedule({ jobId: job.jobId, taskIndex: 0, wakeAt: new Date(Date.now() - 1_000), reason: 'deploy', state: 'scheduled' })).toBe(true);
     const claim = await repository.claim(job.jobId, 0);
     expect(claim).toMatchObject({ state: 'claimed', claimedUntil: expect.any(Date) });
 
@@ -129,21 +133,23 @@ dbDescribe('AgentTaskWaitRepository with real Postgres', () => {
     expect(await repository.claim(claimedJob.jobId, 0)).toMatchObject({ state: 'claimed', claimedUntil: expect.any(Date) });
     await database.query(`UPDATE agent_task_waits SET claimed_until=now() - interval '1 second' WHERE job_id=$1 AND task_index=0`, [claimedJob.jobId]);
 
-    vi.useFakeTimers();
+    // Real timers: both rows are overdue so they fire at once. Fake timers would also fire the
+    // single-connection pool's connect timeout while the two wakes queue for the one connection.
+    const wake = vi.fn(async(_wait: AgentTaskWait) => true);
+    const scheduler = new AgentWakeScheduler(repository, wake);
     try {
-      const wake = vi.fn(async(_wait: AgentTaskWait) => true);
-      const scheduler = new AgentWakeScheduler(repository, wake);
       await scheduler.start();
-      await vi.runAllTimersAsync();
-      await vi.runAllTimersAsync();
+      await vi.waitFor(async() => {
+        const states = await database.query<any>(`SELECT state FROM agent_task_waits WHERE job_id = ANY($1::text[])`, [[claimedJob.jobId, scheduledJob.jobId]]);
+        expect(states.map(row => row.state)).toEqual(['consumed', 'consumed']);
+      }, { timeout: 15_000, interval: 50 });
 
       expect(wake.mock.calls.map(([row]) => row.jobId).sort()).toEqual([claimedJob.jobId, scheduledJob.jobId].sort());
       expect(wake).toHaveBeenCalledTimes(2);
       expect(await repository.claim(claimedJob.jobId, 0)).toBeNull();
       expect(await repository.claim(scheduledJob.jobId, 0)).toBeNull();
-      scheduler.stop();
     } finally {
-      vi.useRealTimers();
+      scheduler.stop();
     }
   });
 
