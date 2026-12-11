@@ -26,7 +26,7 @@ export class EffectiveAgentModelSelection {
 
   resolve(agent: AgentModelSelectionOwner): EffectiveAgentModelSelectionResult {
     const binding = this.state?.workerBindings?.[agent.slug];
-    const candidate = binding?.agentId === agent.id ? binding.candidates[0] : undefined;
+    const candidate = binding?.agentId === agent.id && !binding.pendingPublication ? binding.candidates[0] : undefined;
     const choice: AgentModelChoice = candidate
       ? { mode: 'pin', provider: candidate.provider, model: candidate.model, ...(candidate.effort ? { effort: candidate.effort } : {}) }
       : agent.modelChoice ?? { mode: 'list' };

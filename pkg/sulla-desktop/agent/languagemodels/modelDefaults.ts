@@ -115,7 +115,7 @@ export class DefaultAgentModelChoiceResolver {
 
   resolve(agent: Pick<AgentDefinition, 'id' | 'slug' | 'model_choice' | 'provider' | 'model'>): AgentModelChoice {
     const binding = this.bindings?.[agent.slug];
-    const first = binding?.agentId === agent.id ? binding.candidates[0] : undefined;
+    const first = binding?.agentId === agent.id && !binding.pendingPublication ? binding.candidates[0] : undefined;
     if (first) return { mode: 'pin', provider: first.provider, model: first.model, ...(first.effort ? { effort: first.effort } : {}) };
     return agent.model_choice ?? (agent.provider && agent.model
       ? { mode: 'pin', provider: agent.provider, model: agent.model }

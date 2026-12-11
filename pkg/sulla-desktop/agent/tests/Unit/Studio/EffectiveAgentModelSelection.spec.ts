@@ -31,6 +31,15 @@ describe('EffectiveAgentModelSelection', () => {
     });
   });
 
+  it('uses the definition while a matching worker binding is still pending publication', () => {
+    const pending = {
+      ...state,
+      workerBindings: { luna: { ...state.workerBindings.luna, pendingPublication: { fileId: 'file', versionId: 'version' } } },
+    } as unknown as ModelRoutingState;
+    expect(new EffectiveAgentModelSelection(pending).resolve({ id: 'agent-1', slug: 'luna', modelChoice: { mode: 'class', class: 'coding' } }))
+      .toMatchObject({ choice: { mode: 'class', class: 'coding' }, groupKey: 'class:coding' });
+  });
+
   it('groups explicit shared and class choices and includes their labels in search text', () => {
     expect(new EffectiveAgentModelSelection(state).resolve({ id: 'other', slug: 'other', modelChoice: { mode: 'list' } })).toMatchObject({ groupKey: 'shared', groupLabel: 'Shared defaults', displayLabel: 'Agents list' });
     const coding = new EffectiveAgentModelSelection(state).resolve({ id: 'other', slug: 'other', modelChoice: { mode: 'class', class: 'coding' } });

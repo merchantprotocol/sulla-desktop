@@ -79,6 +79,17 @@ describe('model defaults and effective agent selections', () => {
     expect(agents.find(agent => agent.slug === 'reused')?.modelChoice).toEqual({ mode: 'class', class: 'fast' });
   });
 
+  it('does not present a pending publication as the agent’s active default route', async() => {
+    f.listAgents.mockResolvedValue([
+      { id: 'worker-id', slug: 'worker', name: 'Worker', enabled: true, status: 'production', model_choice: { mode: 'class', class: 'coding' } },
+    ]);
+    f.editable.mockResolvedValue({ workerBindings: {
+      worker: { agentId: 'worker-id', pendingPublication: { fileId: 'file', versionId: 'version' }, candidates: [{ provider: 'anthropic', model: 'claude-sonnet-4-5', effort: 'high' }] },
+    } });
+    const agents = await enabledDefaultAgents();
+    expect(agents.find(agent => agent.slug === 'worker')?.modelChoice).toEqual({ mode: 'class', class: 'coding' });
+  });
+
   it('preserves effort when validating a model default and includes it in choice identity', async() => {
     const input = { kind: 'model' as const, choice: pinned };
     expect(await validateModelDefault(input)).toEqual(input);

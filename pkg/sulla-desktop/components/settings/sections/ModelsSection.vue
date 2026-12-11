@@ -43,6 +43,7 @@ let savedTimer: ReturnType<typeof setTimeout> | undefined;
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 let clock: ReturnType<typeof setInterval> | undefined;
 let pending: Patch = {};
+let pendingWrite: Promise<void> = Promise.resolve();
 let snapshot = '';
 
 function clone<T>(x: T): T { return JSON.parse(JSON.stringify(x)); }
@@ -64,24 +65,42 @@ async function load() {
   }
 }
 
+function queueWrite<T>(write: () => Promise<T>, commit: (value: T) => void): Promise<void> {
+  const operation = pendingWrite.then(async() => commit(await write())).catch(e => {
+    if (!Object.keys(pending).length) state.value = JSON.parse(snapshot);
+    showError(e instanceof Error ? e.message : String(e));
+    throw e;
+  });
+  // Keep later writes ordered even if this one fails; the caller still sees the rejection.
+  pendingWrite = operation.catch(() => undefined);
+  return operation;
+}
+
+function persistPatch(body: Patch): Promise<void> {
+  return queueWrite(() => ipcRenderer.invoke(MODEL_ROUTING_IPC.set, body), next => {
+    if (!Object.keys(pending).length) state.value = next;
+    snapshot = JSON.stringify(next);
+    flashSaved();
+  });
+}
+
+/** Flush debounced edits before actions such as Reset so an older write can't land afterward. */
+async function flushPendingSave() {
+  clearTimeout(saveTimer);
+  saveTimer = undefined;
+  const body = pending;
+  pending = {};
+  if (Object.keys(body).length) await persistPatch(body);
+  else await pendingWrite;
+}
+
 /** Changes apply instantly on screen; saves are batched (300 ms) and rolled back if the main process rejects them. */
 function save(patch: Patch) {
   if (!state.value) return;
   error.value = '';
   pending = { ...pending, ...clone(patch) };
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(async() => {
-    const body = pending; pending = {};
-    try {
-      const next = await ipcRenderer.invoke(MODEL_ROUTING_IPC.set, body);
-      if (!Object.keys(pending).length) state.value = next;
-      snapshot = JSON.stringify(next);
-      flashSaved();
-    } catch (e) {
-      state.value = JSON.parse(snapshot);
-      showError(e instanceof Error ? e.message : String(e));
-    }
-  }, 300);
+  saveTimer = setTimeout(() => { void flushPendingSave().catch(() => undefined) }, 300);
 }
 
 function setList(key: 'agentsList' | 'subconsciousList', rows: RoutingRow[]) {
@@ -121,12 +140,15 @@ async function reset(section: 'agents' | 'subconscious' | 'classes', modelClass?
   if (!state.value) return;
   error.value = '';
   try {
-    state.value = await ipcRenderer.invoke(MODEL_ROUTING_IPC.reset, { section, class: modelClass });
-    snapshot = JSON.stringify(state.value);
-    flashSaved();
-    toast(section === 'agents' ? 'Agents are back to the default: subscriptions first, then API keys, then on this Mac, each on its strongest class.'
-      : section === 'subconscious' ? 'Subconscious is back to the default: on this Mac first, then the cheapest online providers, all on Fast.'
-        : `${ modelClass ? modelClass[0].toUpperCase() + modelClass.slice(1) : 'Every class' } is back on the recommended models, in provider order.`);
+    await flushPendingSave();
+    await queueWrite(() => ipcRenderer.invoke(MODEL_ROUTING_IPC.reset, { section, class: modelClass }), next => {
+      state.value = next;
+      snapshot = JSON.stringify(next);
+      flashSaved();
+      toast(section === 'agents' ? 'Agents are back to the default: subscriptions first, then API keys, then on this Mac, each on its strongest class.'
+        : section === 'subconscious' ? 'Subconscious is back to the default: on this Mac first, then the cheapest online providers, all on Fast.'
+          : `${ modelClass ? modelClass[0].toUpperCase() + modelClass.slice(1) : 'Every class' } is back on the recommended models, in provider order.`);
+    });
   } catch (e) {
     showError(e instanceof Error ? e.message : String(e));
   }
