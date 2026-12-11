@@ -34,6 +34,7 @@ describe.skipIf(!databaseUrl)('audit spool delivery (real Postgres)', () => {
     // The writer now takes the same scoped namespace lock as normal file writes. Keep this
     // focused fixture aligned with the production function introduced by migration 067.
     await pool.query(migration('067_scoped_namespace_trigger.sql'));
+    await pool.query(migration('074_audit_spool_retry_quarantine.sql'));
   });
   afterAll(async() => { await pool.query(`DROP SCHEMA IF EXISTS ${ schema } CASCADE`); await pool.end() });
   beforeEach(async() => {
