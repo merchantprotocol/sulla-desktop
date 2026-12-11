@@ -151,7 +151,7 @@ describe('MarketplaceUseCaseInstallService', () => {
     files.details.set('local-version', { message: 'Edited locally', created_by_id: 'human', content: '# Keep mine\n' });
     const service = new MarketplaceUseCaseInstallService(files as any);
 
-    const result = await (service.install as any)(
+    const result = await service.install(
       'skill', 'example', '2.0.0', 'template-1', { 'SKILL.md': '# Marketplace\n' }, true,
     );
 
