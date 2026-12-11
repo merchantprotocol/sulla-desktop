@@ -165,7 +165,7 @@ describe('published legacy agent registration retry', () => {
     await new SullaUseCaseFiles(request).scan();
 
     expect((await db.query(`SELECT id,source_kind,use_case_file_id,use_case_version_id FROM agent_definitions WHERE slug='grok-pr-reviewer'`)).rows)
-      .toEqual([{ id: 'legacy-id', source_kind: 'marketplace', use_case_file_id: 'grok-file', use_case_version_id: 'published-v1' }]);
+      .toEqual([{ id: 'legacy-id', source_kind: 'local', use_case_file_id: 'grok-file', use_case_version_id: 'published-v1' }]);
   });
 
   // Story: An owner’s awareness opt-out survives publishing a newer agent package that omits the field.

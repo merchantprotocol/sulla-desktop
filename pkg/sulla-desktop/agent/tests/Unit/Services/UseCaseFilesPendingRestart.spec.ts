@@ -173,7 +173,7 @@ async function seedLegacyMarker(mapping = legacyMarker()) {
   return mapping;
 }
 async function insertRacer() {
-  await f.db.query(`INSERT INTO agent_definitions(id,slug,name,status,enabled,model,source_kind) VALUES ('agent-racer','${ SLUG }','Racer','production',TRUE,'grok-4.5','marketplace')`);
+  await f.db.query(`INSERT INTO agent_definitions(id,slug,name,status,enabled,model,source_kind,user_edited) VALUES ('agent-racer','${ SLUG }','Racer','production',TRUE,'grok-4.5','marketplace',TRUE)`);
 }
 async function seedLegacyMarkerWithCompetingDefinition() {
   const marker = await seedLegacyMarker();

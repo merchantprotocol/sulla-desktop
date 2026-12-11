@@ -618,7 +618,7 @@ describe('Use Cases scan while the one-time migration is pending', () => {
 
     await new SullaUseCaseFiles(files).scan();
 
-    expect(await agent()).toMatchObject({ id: 'agent-mine', source_kind: 'marketplace', use_case_file_id: FILE, use_case_version_id: V1 });
+    expect(await agent()).toMatchObject({ id: 'agent-mine', source_kind: 'local', use_case_file_id: FILE, use_case_version_id: V1 });
     expect(f.routes).toHaveLength(1);
   });
 

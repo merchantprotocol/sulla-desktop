@@ -5,11 +5,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const f = vi.hoisted(() => ({ resolve: vi.fn(), install: vi.fn() }));
-vi.mock('../../../../tools/marketplace/MarketplaceClient', () => ({
+vi.mock('../../../tools/marketplace/MarketplaceClient', () => ({
   getMarketplaceClient: () => ({ resolve: f.resolve, install: f.install }),
 }));
 
-import { MarketplaceUpdateWorker } from '../../../../tools/marketplace/update';
+import { MarketplaceUpdateWorker } from '../../../tools/marketplace/update';
 
 class Harness extends MarketplaceUpdateWorker {
   run(input: unknown) { return this._validatedCall(input) }
