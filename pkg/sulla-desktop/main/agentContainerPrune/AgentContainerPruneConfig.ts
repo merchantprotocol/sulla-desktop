@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-export const DEFAULT_AGENT_CONTAINER_RETENTION_MS = 24 * 60 * 60 * 1_000;
+export const DEFAULT_AGENT_CONTAINER_RETENTION_MS = 2 * 60 * 60 * 1_000;
 export const DEFAULT_AGENT_CONTAINER_PRUNE_THRESHOLD_PERCENT = 90;
 export const AGENT_CONTAINER_PRUNE_INTERVAL_MS = 5 * 60 * 1_000;
 export const AGENT_CONTAINER_PRUNE_STARTUP_DELAY_MS = 5_000;
