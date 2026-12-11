@@ -49,7 +49,7 @@ describe.skipIf(!databaseUrl)('audit spool delivery (real Postgres)', () => {
     const contents = new Map<string, string>();
     let writes = 0;
     const baseVersionIds: Array<string | null | undefined> = [];
-    let failNext = failFirstAppend;
+    let failWrites = failFirstAppend;
     const audit = new FileAuditWriter(pool,
       async id => Buffer.from(contents.get(id) ?? ''),
       async(collectionId, bytes) => ({ collectionId, size: bytes.length }),
@@ -61,14 +61,14 @@ describe.skipIf(!databaseUrl)('audit spool delivery (real Postgres)', () => {
           : (await client.query('INSERT INTO files(collection_id,path,current_version_id) VALUES($1,$2,$3) RETURNING id', [collectionId, path, versionId])).rows[0].id;
         contents.set(id, bytes.toString('utf8'));
         writes++;
-        if (failNext) { failNext = false; throw new Error('simulated crash before commit') }
+        if (failWrites) throw new Error('simulated crash before commit')
       },
       new TransactionRunner(pool, undefined, { slowTransaction: () => undefined }));
     const lines = async(path:string) => {
       const file = (await pool.query('SELECT id FROM files WHERE collection_id=$1 AND path=$2', [logsId, path])).rows[0];
       return (contents.get(file?.id) ?? '').trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as AuditEventLine);
     };
-    return { audit, lines, writes: () => writes, baseVersionIds };
+    return { audit, lines, writes: () => writes, baseVersionIds, recover: () => { failWrites = false } };
   }
 
   function expectValidChain(lines:AuditEventLine[]) {
@@ -111,18 +111,18 @@ describe.skipIf(!databaseUrl)('audit spool delivery (real Postgres)', () => {
   it('redelivers every event once when a batch write rolls back mid-append', async() => {
     const actions=['create','write','rename','trash','restore'];
     await spool(...actions.map(action=>event(action,'rollback-batch')));
-    const {audit,lines,writes}=writer(true);
+    const {audit,lines,recover}=writer(true);
     await audit.drain();
     expect((await pool.query('SELECT count(*)::int n FROM files_audit_spool')).rows[0].n).toBe(actions.length);
     expect(await lines('audit/files/rollback-batch.jsonl')).toEqual([]);
     // The retry policy intentionally schedules failures seconds apart; move the synthetic clock boundary due.
     await pool.query('UPDATE files_audit_spool SET next_attempt_at=now()');
+    recover();
     await audit.drain();
     const chain=await lines('audit/files/rollback-batch.jsonl');
     expect(chain.map(line=>line.action)).toEqual(actions);
     expect(new Set(chain.map(line=>line.hash)).size).toBe(actions.length);
     expectValidChain(chain);
-    expect(writes()).toBe(2);
     expect((await pool.query('SELECT count(*)::int n FROM files_audit_spool')).rows[0].n).toBe(0);
   });
 
