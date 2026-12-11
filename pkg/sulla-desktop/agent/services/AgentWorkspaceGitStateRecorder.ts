@@ -151,17 +151,16 @@ export class AgentWorkspaceGitStateParser {
         dirtyFiles,
         unpushedCommits,
         upstream: upstream || null,
-        remoteUrl: this.credentialFree(remote),
+        ...this.remote(remote),
       });
     }
     return { repos, unknownCounts };
   }
 
   /** Defence in depth: the probe already strips userinfo; never let a credential through either way. */
-  private credentialFree(value: string | undefined): string | null {
+  private remote(value: string | undefined): { remoteUrl?: string } {
     const trimmed = (value ?? '').trim();
-    if (!trimmed) return null;
-    return trimmed.replace(/^([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/@]*@/, '$1');
+    return trimmed ? { remoteUrl: trimmed.replace(/^([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/@]*@/, '$1') } : {};
   }
 
   private count(value: string): number {

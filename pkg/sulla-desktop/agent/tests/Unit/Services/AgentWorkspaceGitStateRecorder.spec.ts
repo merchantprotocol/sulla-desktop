@@ -118,3 +118,45 @@ describe('workspace identity and guest write guards', () => {
     expect(guestCommand).not.toHaveBeenCalled();
   });
 });
+
+describe('C3 manual docker rm fallback: the git-state receipt carries a credential-free remote', () => {
+  it('records the upstream remote URL with any embedded token stripped (real git probe)', async() => {
+    // risk: security — the receipt sits on the VM disk; a token in a remote URL must never land in it.
+    const { spawnSync } = await import('node:child_process');
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const os = await import('node:os');
+    const nodePath = await import('node:path');
+    const root = mkdtempSync(nodePath.join(os.tmpdir(), 'sulla-git-state-'));
+    const env = { ...process.env, HOME: root, GIT_CONFIG_NOSYSTEM: '1' };
+    const git = (...args: string[]) => {
+      const result = spawnSync('git', args, { cwd: root, env, encoding: 'utf8' });
+      if (result.status !== 0) throw new Error(result.stderr);
+    };
+    try {
+      const workspace = nodePath.join(root, 'workspace');
+      git('init', '--quiet', '--initial-branch=main', nodePath.join(workspace, 'repo'));
+      git('-C', nodePath.join(workspace, 'repo'), 'remote', 'add', 'origin', 'https://x-access-token:ghp_SECRETSECRET@github.com/acme/widget.git');
+      const writes: string[] = [];
+      const recorder = new AgentWorkspaceGitStateRecorder(
+        { exec: async(_name, args) => {
+          const result = spawnSync(args[0], args.slice(1), { env, encoding: 'utf8' });
+          return result.stdout;
+        } },
+        { replace: async(_path, content) => { writes.push(content) } },
+        { now: () => CHECKED_AT },
+        logger(),
+        undefined,
+        20_000,
+      );
+
+      await recorder.record({ ...TARGET, workspaceRoot: workspace });
+
+      const receipt = JSON.parse(writes[0]) as AgentWorkspaceGitStateReceipt;
+      const repo = receipt.repos.find(candidate => candidate.path === nodePath.join(workspace, 'repo'));
+      expect(repo?.remoteUrl).toBe('https://github.com/acme/widget.git');
+      expect(writes[0]).not.toContain('ghp_SECRETSECRET');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
