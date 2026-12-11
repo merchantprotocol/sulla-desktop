@@ -153,8 +153,12 @@ export class ThreadDbRestore implements PendingThreadRestore {
       ...(held?.delta.removedMessageIds ?? []),
       ...[...removed].map(String),
     ]);
-    const partial = outcome.kind === 'unavailable' || (outcome.kind === 'found' && outcome.page.hasMore)
-      || live.partialHistory === true;
+    // The saved state is partial only when the stored history was not fully read. A merged
+    // complete page (or a thread the DB never had) is the whole thread (RestoredThreadMerger),
+    // even though the live controller was mounted partial under its existing id.
+    const partial = outcome.kind === 'unavailable' || (outcome.kind === 'found' && outcome.page.hasMore);
+    // The cache copy holds only the live tail, without the stored rows, so it keeps the live mark.
+    const cachePartial = partial || live.partialHistory === true;
     const state: ThreadState = {
       ...merged,
       ...(partial ? { partialHistory: true } : {}),
@@ -162,7 +166,7 @@ export class ThreadDbRestore implements PendingThreadRestore {
     };
     const cacheState: ThreadState = {
       ...live,
-      ...(partial ? { partialHistory: true } : {}),
+      ...(cachePartial ? { partialHistory: true } : {}),
       thread: { ...live.thread, messages: live.thread.messages.slice(-60) },
     };
     this.opts.store.saveDelta({ state, cacheState, messages, removedMessageIds: [...removedMessageIds] }, () => held?.acknowledge());
