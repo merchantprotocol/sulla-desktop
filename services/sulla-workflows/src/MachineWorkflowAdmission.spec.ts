@@ -11,6 +11,7 @@ it('queues overflow and drains the persistent queue FIFO as capacity changes', a
   const repository = {
     lockMachine: vi.fn(),
     countRunningTopLevel: vi.fn(async() => state.running),
+    hasEligibleQueuedTopLevel: vi.fn(async() => false),
     failUnlaunchableQueued: vi.fn(async() => []),
     promoteQueued: vi.fn(async(_client, limit: number) => state.queue.splice(0, limit).map(execution_id => ({ execution_id, workflow_id: 'wf', workflow_name: 'Workflow' }))),
     withTransaction: vi.fn(async(action: any) => action({})),
@@ -44,7 +45,7 @@ it('drains persisted work on startup, fails orphans, and settles a failed promot
   const onError = vi.fn();
   let drainCount = 0;
   const repository = {
-    lockMachine: vi.fn(), countRunningTopLevel: vi.fn(async() => 0),
+    lockMachine: vi.fn(), countRunningTopLevel: vi.fn(async() => 0), hasEligibleQueuedTopLevel: vi.fn(async() => false),
     failUnlaunchableQueued: vi.fn(async() => drainCount++ === 0 ? [failed] : []),
     promoteQueued: vi.fn(async() => drainCount === 1 ? [promoted] : []),
     withTransaction: vi.fn(async(action: any) => action({})),
@@ -64,7 +65,7 @@ it('drains persisted work on startup, fails orphans, and settles a failed promot
 // Asked: 2026-12-10 · Source: epic brief W6
 // Catches: a child execution being queued behind the top-level machine cap
 it('admits child runs immediately without reading or locking the machine cap', async() => {
-  const repository = { lockMachine: vi.fn(), countRunningTopLevel: vi.fn() };
+  const repository = { lockMachine: vi.fn(), countRunningTopLevel: vi.fn(), hasEligibleQueuedTopLevel: vi.fn() };
   const settings = { readBudgetPolicy: vi.fn() };
   const admission = new MachineWorkflowAdmission(repository as any, settings, vi.fn(), vi.fn());
   expect(await admission.decideStart({} as any, 'parent')).toEqual({ status: 'running', cap: null });
@@ -76,8 +77,24 @@ it('admits child runs immediately without reading or locking the machine cap', a
 // Asked: 2026-12-10 · Source: epic brief W3
 // Catches: missing or malformed settings accidentally queueing workflow jobs
 it.each([undefined, {}, { machine: {} }, { machine: { max_concurrent_workers: '2' } }, { machine: { max_concurrent_workers: -1 } }])('treats an unset or invalid cap as unlimited', async policy => {
-  const repository = { lockMachine: vi.fn(), countRunningTopLevel: vi.fn() };
+  const repository = { lockMachine: vi.fn(), countRunningTopLevel: vi.fn(), hasEligibleQueuedTopLevel: vi.fn(async() => false) };
   const admission = new MachineWorkflowAdmission(repository as any, { readBudgetPolicy: async() => policy }, vi.fn(), vi.fn());
   expect(await admission.decideStart({} as any)).toEqual({ status: 'running', cap: null });
+  expect(repository.countRunningTopLevel).not.toHaveBeenCalled();
+});
+
+
+// Story: Jonathon's queued workflow jobs keep their place so newer manager starts cannot jump the persistent FIFO
+// Asked: 2026-12-10 · Source: epic brief W1 + Opus review finding
+// Catches: a new start running in a free slot while older eligible rows remain queued
+it('queues a new manager start behind any eligible queued top-level run', async() => {
+  const repository = {
+    lockMachine: vi.fn(),
+    hasEligibleQueuedTopLevel: vi.fn(async() => true),
+    countRunningTopLevel: vi.fn(async() => 0),
+  };
+  const admission = new MachineWorkflowAdmission(repository as any, { readBudgetPolicy: async() => ({ machine: { max_concurrent_workers: 2 } }) }, vi.fn(), vi.fn());
+
+  expect(await admission.decideStart({} as any)).toEqual({ status: 'queued', cap: 2 });
   expect(repository.countRunningTopLevel).not.toHaveBeenCalled();
 });
