@@ -608,15 +608,18 @@ describe('Use Cases scan while the one-time migration is pending', () => {
     expect(await agent()).toMatchObject({ system_prompt: 'Root prompt.', use_case_file_id: FILE, use_case_version_id: V1 });
   });
 
-  it('does not replace a marketplace-owned agent with a same-slug Files package', async() => {
-    // risk: data-integrity — built-in marketplace definitions remain owned by their source.
-    await f.db.query(`INSERT INTO agent_definitions(id,slug,name,status,enabled,source_kind)
-      VALUES ('agent-mine',$1,'Builtin','production',TRUE,'marketplace')`, [SLUG]);
-    const before = await agent();
+  // Story: Jonathon's unedited pre-epic Marketplace agent becomes live through the Files projection.
+  // Asked: 2026-12-10 · Source: MARKETPLACE-INSTALL-IS-APPROVAL-BRIEF.md review fix R2
+  // Catches: a legacy Marketplace row remaining stranded because it predates Files ownership columns.
+  it('adopts an unedited marketplace-owned agent into the same-slug Files package', async() => {
+    await f.db.query(`INSERT INTO agent_definitions(id,slug,name,status,enabled,source_kind,user_edited)
+      VALUES ('agent-mine',$1,'Legacy Marketplace','production',TRUE,'marketplace',FALSE)`, [SLUG]);
     publish(FILE, ROOT_PATH, V1, manifest(SLUG));
-    await expect(new SullaUseCaseFiles(files).scan()).rejects.toThrow(`Use Case activation will retry for: agents/${ SLUG }:`);
-    expect(await agent()).toEqual(before);
-    expect(f.routes).toEqual([]);
+
+    await new SullaUseCaseFiles(files).scan();
+
+    expect(await agent()).toMatchObject({ id: 'agent-mine', source_kind: 'marketplace', use_case_file_id: FILE, use_case_version_id: V1 });
+    expect(f.routes).toHaveLength(1);
   });
 
   it('does not overwrite a concurrent row during its failed projection, then applies the published version on retry', async() => {
