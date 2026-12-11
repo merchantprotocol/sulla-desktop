@@ -545,8 +545,8 @@ const threadAgentActivity = useThreadAgentActivity({
   traceHistory: (parentThreadId, jobId, taskIndex) => ipcRenderer.invoke('agents:trace-history', parentThreadId, jobId, taskIndex) as Promise<AgentTraceHistoryData | null>,
 });
 const chartRoot = threadAgentActivity.chartRoot;
-const allActiveRoot = threadAgentActivity.allActiveRoot;
-const allActiveCount = threadAgentActivity.allActiveCount;
+const allActiveRoot = threadAgentActivity.allActiveRoot ?? computed(() => null);
+const allActiveCount = threadAgentActivity.allActiveCount ?? computed(() => 0);
 const snippetTick = threadAgentActivity.snippetTick;
 const actionBlips = threadAgentActivity.actionBlips;
 const activityNow = () => threadAgentActivity.clock.value;
