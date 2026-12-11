@@ -937,8 +937,11 @@ export class SpawnAgentWorker extends BaseTool {
               state: subState,
               signal: combined?.signal ?? taskAbortSignal,
               // A scheduled wait may exceed the container idle limit. Its
-              // replacement resumes the same retained workspace and home;
-              // the first launch of each task starts fresh.
+              // replacement resumes the same retained workspace and home.
+              // This in-process hint is false for the first launch of each
+              // (always new) thread; the launcher still treats a saved record
+              // or git-state receipt for the persistence key as a wake, so a
+              // container removed while parked is restored after an app restart.
               recoverExistingWorkspace,
               persistenceKey: delegatedThreadPersistenceKey(threadId),
             });
