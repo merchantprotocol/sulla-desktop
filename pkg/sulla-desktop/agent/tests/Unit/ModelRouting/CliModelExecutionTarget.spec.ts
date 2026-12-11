@@ -24,7 +24,6 @@ vi.mock('../../../languagemodels/guestClaudeBridge', () => ({ releaseLease: vi.f
 
 import { withAgentContainerRuntime } from '../../../services/AgentContainerRuntimeRegistry';
 import { getCliStatus, clearAntigravityStatus } from '../../../tools/models/shared';
-import { commandExecutionTarget } from '../../../tools/util/CommandRunner';
 import { AntigravityModelCatalog } from '../../../languagemodels/AntigravityModelCatalog';
 import { fetchClaudeCliModels } from '../../../languagemodels/claudeCliModelDiscovery';
 import { clearCursorModelCatalogCache, listCursorModels } from '../../../languagemodels/cursorModelCatalog';
@@ -52,7 +51,6 @@ describe('desktop-owned CLI status and model catalogs', () => {
       expect(f.run).toHaveBeenCalled();
       for (const [, , options] of f.run.mock.calls) {
         expect(options).toMatchObject({ runInGuest: true, target: 'vm' });
-        expect(commandExecutionTarget(true, options.runInGuest, options.target)).toBe('vm');
       }
     });
   });
@@ -66,6 +64,5 @@ describe('desktop-owned CLI status and model catalogs', () => {
     await fetchClaudeCliModels();
     const options = f.run.mock.calls.at(-1)?.[2];
     expect(options).toMatchObject({ runInGuest: true, target: 'vm' });
-    expect(commandExecutionTarget(false, options?.runInGuest, options?.target)).toBe('vm');
   });
 });

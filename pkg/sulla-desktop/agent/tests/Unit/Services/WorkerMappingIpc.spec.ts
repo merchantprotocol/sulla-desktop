@@ -107,7 +107,9 @@ describe('owner worker mapping writes', () => {
   it('accepts a connected Antigravity subscription for a worker mapping and reports it among supported providers', async() => {
     await expect(save({ candidates: [{ provider: 'antigravity', model: 'gemini-4-neon' }] })).resolves.toBeDefined();
     expect(settings().workerBindings.luna).toMatchObject({ connections: { antigravity: 'profile-gen-1' }, candidates: [{ provider: 'antigravity', model: 'gemini-4-neon' }] });
+    const saved = structuredClone(settings().workerBindings.luna);
     await expect(save({ candidates: [{ provider: 'anthropic', model: 'opus' }] })).rejects.toThrow('Google Antigravity subscription');
+    expect(settings().workerBindings.luna).toEqual(saved);
   });
 });
 

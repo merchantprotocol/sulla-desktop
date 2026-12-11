@@ -24,11 +24,11 @@ describe('existing agent editor uses its actual execution selection', () => {
   });
   it('rejects unsupported fallback conversion rather than silently discarding saved choices', () => {
     const editor = new AgentModelConfiguration('luna-id', 'luna', state);
-    expect(() => editor.change({ mode: 'pin', provider: 'anthropic', model: 'opus' }, editor.fallbacks(), state)).toThrow('Google Antigravity');
+    expect(() => editor.change({ mode: 'pin', provider: 'anthropic', model: 'opus' }, editor.fallbacks(), state)).toThrow('cannot be represented');
     const legacyPin = { mode: 'pin', provider: 'anthropic', model: 'opus' } as const;
     const unbound = { ...state, workerBindings: {} };
     const legacyEditor = new AgentModelConfiguration('luna-id', 'luna', unbound, legacyPin, true);
-    expect(() => legacyEditor.change(legacyPin, [{ provider: 'codex', model: 'fallback' }], unbound)).toThrow('Google Antigravity');
+    expect(() => legacyEditor.change(legacyPin, [{ provider: 'codex', model: 'fallback' }], unbound)).toThrow('Fallback models require');
   });
   it('saves an exact Grok subscription pin and keeps owner-approved fallback order', () => {
     const editor = new AgentModelConfiguration('luna-id', 'luna', state);
