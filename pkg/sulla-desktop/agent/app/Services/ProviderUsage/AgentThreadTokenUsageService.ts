@@ -69,10 +69,9 @@ export class AgentThreadTokenUsageService {
   private static readonly flushDelayMs = 2_000;
   /**
    * Provider usage samples are count-only and process-local until their batch is saved.
-   * The quiet-period flush follows the final provider event at run end; summary reads and
-   * queue shutdown force an immediate flush. A hard process crash can lose samples buffered
-   * since the latest successful write (potentially the still-active run if events keep
-   * resetting the debounce window); normal queue shutdown does not discard that buffer.
+   * Each thread flushes once per fixed window after its first buffered sample; summary reads
+   * and queue shutdown force an immediate flush. A hard process crash can lose at most the
+   * samples buffered in the current window; normal queue shutdown does not discard them.
    */
   private readonly pendingByThread = new Map<string, PendingAgentThreadUsageBatch>();
 
@@ -237,8 +236,8 @@ export class AgentThreadTokenUsageService {
 
   private scheduleFlush(threadId: string): void {
     const batch = this.pendingByThread.get(threadId);
-    if (!batch) return;
-    if (batch.timer) clearTimeout(batch.timer);
+    // Fixed window: a pending timer is kept, so a busy thread still writes at most every flushDelayMs.
+    if (!batch || batch.timer) return;
     batch.timer = setTimeout(() => {
       batch.timer = undefined;
       void this.flushPending(this.queueKey(threadId), (key, operation) => this.queue.enqueue(key, operation))
