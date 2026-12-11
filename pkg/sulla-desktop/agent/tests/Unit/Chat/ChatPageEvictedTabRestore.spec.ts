@@ -325,6 +325,7 @@ describe('nothing made while a restore read is pending is lost', () => {
     controller().removeMessage(asMessageId('m3'));
     release('chat-messages:load', { success: true, data: full });
     await flushPromises();
+    await settleSave();
     expect(ids(controller())).toEqual(['m0', 'm1', 'm2', 'm4']);
     expect(saves().at(-1)?.delta.messages).toEqual([]);
     expect(saves().at(-1)?.delta.removedMessageIds).toEqual(['m3']);
