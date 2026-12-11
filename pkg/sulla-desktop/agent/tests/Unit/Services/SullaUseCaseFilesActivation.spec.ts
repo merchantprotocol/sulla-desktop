@@ -109,7 +109,7 @@ describe('published legacy agent registration retry', () => {
       goals_content text, prompt_files jsonb, provider text, model text, model_slot text, source_kind text,
       when_to_call text, when_not_to_call text, send text, returns text, cost_tier text, can_call text[],
       front_door boolean, use_case_file_id text, use_case_version_id text, agent_awareness boolean,
-      model_choice jsonb, updated_at timestamptz
+      model_choice jsonb, user_edited boolean DEFAULT false, updated_at timestamptz
     )`);
   });
   afterAll(async() => { await db.close() });
@@ -151,6 +151,21 @@ describe('published legacy agent registration retry', () => {
 
     await service.scan();
     expect(f.insertParams).toHaveLength(2);
+  });
+
+  // Story: Jonathon's unedited pre-epic Marketplace agent becomes live through the Files projection.
+  // Asked: 2026-12-10 · Source: MARKETPLACE-INSTALL-IS-APPROVAL-BRIEF.md review fix R2
+  // Catches: a legacy Marketplace row blocking projection because its Files ownership columns are empty.
+  it('adopts an unedited legacy marketplace agent into the published Files projection', async() => {
+    f.failRegistrations = 0;
+    await db.exec(`INSERT INTO agent_definitions
+      (id,slug,name,enabled,source_kind,user_edited,use_case_file_id,use_case_version_id)
+      VALUES ('legacy-id','grok-pr-reviewer','Legacy',TRUE,'marketplace',FALSE,NULL,NULL)`);
+
+    await new SullaUseCaseFiles(request).scan();
+
+    expect((await db.query(`SELECT id,source_kind,use_case_file_id,use_case_version_id FROM agent_definitions WHERE slug='grok-pr-reviewer'`)).rows)
+      .toEqual([{ id: 'legacy-id', source_kind: 'local', use_case_file_id: 'grok-file', use_case_version_id: 'published-v1' }]);
   });
 
   // Story: An owner’s awareness opt-out survives publishing a newer agent package that omits the field.

@@ -1050,6 +1050,7 @@ export interface IpcMainInvokeEvents {
     name:              string;
     version:           string;
     alreadyInstalled?: boolean;
+    localEditKept?:    boolean;
     previousVersion?:  string;
     updated?:          boolean;
     warnings?:         string[];
@@ -1061,6 +1062,7 @@ export interface IpcMainInvokeEvents {
     name:              string;
     version:           string;
     alreadyInstalled?: boolean;
+    localEditKept?:    boolean;
     previousVersion?:  string;
     updated?:          boolean;
     warnings?:         string[];
