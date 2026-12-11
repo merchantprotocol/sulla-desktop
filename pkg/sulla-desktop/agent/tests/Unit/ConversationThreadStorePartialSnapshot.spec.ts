@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Real SQL on an in-process PostgreSQL (PGlite). The tables mirror the columns the conversations
-// store uses (migrations 0019, 0058, 0127, 0128); the store's own statements run unchanged.
+// store uses (migrations 0019, 0058, 0127, 0128, 0184); the store's own statements run unchanged.
 import { PGlite } from '@electric-sql/pglite';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -31,8 +31,12 @@ const SCHEMA = `
     id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversation_history(id) ON DELETE CASCADE,
     seq BIGINT GENERATED ALWAYS AS IDENTITY, role TEXT NOT NULL, content TEXT, tool_calls JSONB, tool_call_id TEXT,
     tool_name TEXT, tool_result JSONB, model TEXT, status TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), deleted_at TIMESTAMPTZ, kind TEXT, turn_id TEXT, position INTEGER, payload JSONB
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), deleted_at TIMESTAMPTZ, kind TEXT, turn_id TEXT, position INTEGER, payload JSONB,
+    producer_id TEXT
   );
+  CREATE UNIQUE INDEX idx_conversation_messages_producer_id
+    ON conversation_messages (conversation_id, producer_id)
+    WHERE producer_id IS NOT NULL;
 `;
 
 let pg: PGlite;

@@ -5,6 +5,14 @@
 import '../Support/TestHomeEnv';
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+
+// CI installs dependencies without the Electron binary; the repository and wake paths never need a real Electron.
+vi.mock('electron', () => ({
+  app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false, on: () => undefined },
+  safeStorage: {},
+  BrowserWindow: { getAllWindows: () => [] },
+  ipcMain: { handle: () => undefined, removeHandler: () => undefined, on: () => undefined },
+}));
 import { AgentTaskWaitRepository, type AgentTaskWait } from '../../app/Repositories/AgentTaskWaitRepository';
 import { AgentWakeScheduler } from '../../services/AgentWakeScheduler';
 import { TestDatabase } from '../Support/TestDatabase';
