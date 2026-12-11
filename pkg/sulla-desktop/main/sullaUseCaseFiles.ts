@@ -318,7 +318,12 @@ export class SullaUseCaseFiles {
       alreadyIndexed = existing?.use_case_file_id === anchor.id && existing.use_case_version_id === versionId;
     }
     if (alreadyIndexed) {
-      await this.afterPublishedActivation(kind, slug, files);
+      // Re-scans of an already indexed version only re-check the skill memory pack; catalog refreshes
+      // and "published" announcements belong to the first activation of a version.
+      if (kind === 'skill') {
+        const parsed = this.publishedSkillDocument.parse(files, slug);
+        await installMemoryPackForSkill(slug, parsed?.content.frontmatter, files);
+      }
       this.logPackageOutcome(type, slug, 'skipped', anchor, 'this published version is already indexed');
       return false;
     }
