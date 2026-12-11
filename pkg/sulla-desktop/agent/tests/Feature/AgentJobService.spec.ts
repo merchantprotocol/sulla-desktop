@@ -200,7 +200,7 @@ dbDescribe('AgentJobService state machine with real Postgres', () => {
       { agentId: 'worker-b', label: 'B', prompt: 'b', status: 'running', threadId: 'thread-b' },
     ]);
 
-    const outcome = await agentJobProvider.jobs.failJob(job.jobId, 'worker A failed', 0);
+    const outcome = await agentJobProvider.service.failJob(job.jobId, 'worker A failed', 0);
 
     expect(outcome).toEqual({ recorded: true, jobTerminal: false });
     expect(await agentJobProvider.jobs.job(job.jobId)).toMatchObject({
