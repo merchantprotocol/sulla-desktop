@@ -10,13 +10,31 @@ import { HiddenAgentTaskRunner } from '@pkg/agent/services/HiddenAgentTaskRunner
 import { SpawnAgentWorker } from '@pkg/agent/tools/agents/spawn_agent';
 import { toolDecisionPort } from '@pkg/agent/tools/toolDecisionPort';
 
-const { readPolicy } = vi.hoisted(() => ({
+const { readPolicy, createJob } = vi.hoisted(() => ({
   readPolicy: vi.fn(async() => ({ machine: { max_concurrent_workers: 1 } })),
+  createJob:  vi.fn(async(tasks: any[]) => ({ jobId: 'synthetic-job', tasks, status: 'running' })),
 }));
 
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => 'test', isPackaged: false }, safeStorage: {} }));
 vi.mock('@pkg/agent/services/AgentLaunchPauseService', () => ({ agentLaunchPauseService: { isPaused: () => Promise.resolve(false) } }));
 vi.mock('@pkg/agent/services/BudgetPolicyService', () => ({ budgetPolicyService: { read: readPolicy } }));
+vi.mock('@pkg/agent/app/Providers/AgentJobServiceProvider', () => ({ agentJobProvider: {
+  service:            new Proxy({}, { get: (_target, key) => key === 'createJob' ? createJob : async() => 0 }),
+  states:             { onJobChange: () => () => undefined },
+  workSleepPrevention: { taskRunnerStarted: vi.fn(), taskRunnerEnded: vi.fn() },
+} }));
+vi.mock('@pkg/agent/tools/agents/jobRegistry', async(importOriginal) => ({
+  ...await importOriginal<object>(),
+  createJob,
+  getJob:                async() => undefined,
+  updateJobTask:         async() => undefined,
+  getRunningWorkerCount: async() => 0,
+}));
+vi.mock('@pkg/agent/services/AgentDefinitionService', () => ({ agentDefinitionService: { findBySlug: async() => null } }));
+vi.mock('@pkg/agent/languagemodels/modelRouter', () => ({ modelRouter: { resolve: async() => [], getEditableState: async() => ({ workerBindings: {}, neverUse: [] }), providerInfo: async() => [] } }));
+vi.mock('@pkg/agent/services/IntegrationService', () => ({ getIntegrationService: () => ({ getActiveAccountId: async() => 'synthetic' }) }));
+vi.mock('@pkg/backend/providerCliUpdates', () => ({ captureProviderCliSnapshot: async() => undefined }));
+vi.mock('@pkg/agent/services/GraphRegistry', () => ({ GraphRegistry: {} }));
 vi.mock('@pkg/agent/services/WorkerModelRouting', () => ({
   installWorkerRoute: vi.fn(),
   workerModelRouting: { newRoute: () => Promise.resolve(undefined) },
