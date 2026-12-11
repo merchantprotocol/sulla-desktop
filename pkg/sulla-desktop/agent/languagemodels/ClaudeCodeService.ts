@@ -56,6 +56,9 @@ import { markSteerDelivered, markSteerPending, onSteer, reofferPendingSteers } f
 import { ClaudeSteerAdmission } from './ClaudeSteerAdmission';
 import { UsageRecorder } from './UsageRecorder';
 import { CliTranscriptRecorder, type CliTranscriptLogger } from './CliTranscriptRecorder';
+import { NativeSubagentToolClassifier } from './NativeSubagentToolClassifier';
+import { NativeSubagentTurnTracker } from './NativeSubagentTurnTracker';
+import { NativeSubagentActivity } from '../app/Services/NativeSubagentActivityRegistry';
 
 import type { BaseThreadState } from '@pkg/agent/nodes/Graph';
 import { getMCPServerHost, type RegisteredSession } from '@pkg/main/MCPServerHost';
@@ -1162,9 +1165,12 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     // true while the process outlives its turn for background tasks, which
     // tells finally to leave MCP cleanup to the end of that hold.
     let holding = false;
+    // Provider-native Agent/Task calls become rows in the activity chart, settled when this turn ends.
+    const nativeSubagents = new NativeSubagentTurnTracker(NativeSubagentActivity.shared, new NativeSubagentToolClassifier(),
+      'claude-code', task?.threadId ?? options.state?.metadata?.threadId ?? convId);
 
     try {
-      return await new Promise((resolve, reject) => {
+      return await nativeSubagents.run(options.signal, new Promise<{ text: string; usage?: any; reportedModel?: string }>((resolve, reject) => {
         // Feed the prompt through stdin instead of the command line. sulla-runtime's
         // SSH mux caps how large a session-request (command line) can be; a long
         // transcript blows past it. stdin is a plain data channel with no such
@@ -1359,6 +1365,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         const toolEvents = new ClaudeToolEventTracker({
           onToolStarted: (event) => {
             liveness.toolStarted(event.toolUseId, event.toolName);
+            nativeSubagents.onStart(event.toolUseId, event.toolName, event.input);
             callbacks.onToolStarted?.(event);
             // A tool is now running: a system input held back while Claude
             // was writing can be folded in at this tool's boundary.
@@ -1366,6 +1373,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           },
           onToolEvent: (event) => {
             liveness.toolFinished(event.toolUseId);
+            nativeSubagents.onEnd(event.toolUseId, event.isError === true);
             callbacks.onToolEvent?.(event);
           },
         }, Date.now);
@@ -1846,6 +1854,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
                 // Idempotent — won't override an earlier stream-path start.
                 toolSinceText = true;
                 toolEvents.noteStart(b.id, b.name, b.input);
+                // Batched assistant messages carry the complete input: refine a row the stream started blank.
+                nativeSubagents.onStart(b.id, b.name, b.input);
                 emitToolActivity(b.id, b.name, b.input);
                 emitFilePatch(b.name, b.input);
               }
@@ -2219,7 +2229,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           resolve({ text: textCollected, usage: lastUsage, reportedModel });
         };
         proc.on('close', onProcClose);
-      });
+      }));
     } finally {
       // A process held for background tasks keeps its MCP session until the
       // hold ends (endHold cleans up then).

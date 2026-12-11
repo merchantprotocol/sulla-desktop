@@ -33,6 +33,18 @@ export class NativeSubagentTurnTracker {
     this.registry.complete(this.threadId, toolUseId, isError ? 'failed' : 'done');
   }
 
+  /** Await a provider turn and settle its rows however it ends: done, stopped (aborted) or failed. */
+  async run<T>(signal: AbortSignal | undefined, turn: Promise<T>): Promise<T> {
+    try {
+      const result = await turn;
+      this.settle('done');
+      return result;
+    } catch (error) {
+      this.settle(signal?.aborted ? 'stopped' : 'failed');
+      throw error;
+    }
+  }
+
   /** Called when the provider turn ends for any reason; nothing from this turn may stay `working`. */
   settle(state: NativeSubagentTerminalState): void {
     if (!this.threadId) return;

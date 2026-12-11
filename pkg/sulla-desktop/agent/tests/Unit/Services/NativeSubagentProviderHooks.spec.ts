@@ -66,4 +66,21 @@ describe('native sub-agent provider hooks', () => {
 
     expect(registry.list().map(row => [row.invocationId, row.state])).toEqual([['a', 'working']]);
   });
+
+  it('settles a turn as done, stopped when aborted, or failed when the provider run rejects', async() => {
+    const registry = new NativeSubagentActivityRegistry(() => 1);
+    const tracker = (turnId: string) => {
+      const turn = new NativeSubagentTurnTracker(registry, new NativeSubagentToolClassifier(), 'cli', 'thread', turnId);
+      turn.onStart(turnId, 'run_subagent', { role: 'Reviewer' });
+      return turn;
+    };
+    const aborted = new AbortController();
+    aborted.abort();
+
+    await expect(tracker('ok').run(undefined, Promise.resolve('text'))).resolves.toBe('text');
+    await expect(tracker('abort').run(aborted.signal, Promise.reject(new Error('aborted')))).rejects.toThrow('aborted');
+    await expect(tracker('crash').run(undefined, Promise.reject(new Error('exit 1')))).rejects.toThrow('exit 1');
+
+    expect(registry.list().map(row => [row.invocationId, row.state])).toEqual([['ok', 'done'], ['abort', 'stopped'], ['crash', 'failed']]);
+  });
 });
