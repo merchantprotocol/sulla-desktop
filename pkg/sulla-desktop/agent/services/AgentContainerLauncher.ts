@@ -1440,6 +1440,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
   let capabilityJti: string = crypto.randomUUID();
   let retainedContainer: RetainedAgentContainer | undefined;
   let workspaceRecoveryNotice: string | undefined;
+  let workspaceRecoveryInventoryFailed = false;
   const lifecycleAbort = new AbortController();
   let leases: ContainerSessionLeases | undefined;
   let secretDir: string | undefined;
@@ -1558,8 +1559,12 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
           log.warn(`[AgentContainer] Workspace resume rejected because its matching container is running: ${ detail }`);
           throw new AgentLaunchError('The matching worker container is still running and cannot be resumed twice.', true, detail);
         }
-        log.error(`[AgentContainer] Workspace recovery inventory failed: ${ detail }`);
-        throw new AgentLaunchError(`Worker workspace recovery failed: ${ detail }`, true, detail);
+        workspaceRecoveryInventoryFailed = true;
+        log.warn(`[AgentContainer] Workspace recovery inventory failed; continuing with a fresh container: ${ detail }`);
+        workspaceRecovery.appendNoticeToPrompt(
+          run.state.messages as Array<{ role?: string; content?: unknown }>,
+          WORKSPACE_RECOVERY_NOTICE,
+        );
       }
       if (retainedContainer) {
         containerName = retainedContainer.name;
@@ -1567,6 +1572,9 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
         containerId = retainedContainer.id;
       } else {
         workspaceRecoveryNotice = WORKSPACE_RECOVERY_NOTICE;
+        if (!workspaceRecoveryInventoryFailed) {
+          log.warn('[AgentContainer] No retained workspace was found; continuing with a fresh container');
+        }
       }
     }
     const scopes = new AgentDefinitionToolPolicy().scopes(metadata);
@@ -2047,6 +2055,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
   let containerId: string | undefined;
   const workspacePath = AgentContainerWorkspacePolicy.WORKSPACE_ROOT;
   let workspaceRecoveryNotice: string | undefined;
+  let workspaceRecoveryInventoryFailed = false;
   let unregisterRuntime: (() => void) | undefined;
   let retainedContainer: RetainedAgentContainer | undefined;
   try {
@@ -2060,17 +2069,31 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       : metadata.userId;
     if (!subject) throw new Error('Agent capability requires an authenticated user identity');
     if (run.recoverExistingWorkspace) {
-      retainedContainer = await workspaceRecovery.findForResume({
-        jobId: run.jobId, taskIndex: run.taskIndex, threadId: metadata.threadId ?? '', subject, deviceId,
-        launchKind: 'delegated', agentId: metadata.agentId ?? run.state.metadata.wsChannel, orgId: metadata.orgId,
-      }, run.state.messages as Array<{ role?: string; content?: unknown }>,
-      WORKSPACE_RECOVERY_NOTICE);
+      try {
+        retainedContainer = await workspaceRecovery.findForResume({
+          jobId: run.jobId, taskIndex: run.taskIndex, threadId: metadata.threadId ?? '', subject, deviceId,
+          launchKind: 'delegated', agentId: metadata.agentId ?? run.state.metadata.wsChannel, orgId: metadata.orgId,
+        }, run.state.messages as Array<{ role?: string; content?: unknown }>,
+        WORKSPACE_RECOVERY_NOTICE);
+      } catch (error) {
+        if (error instanceof AgentContainerAlreadyRunningError) throw error;
+        const detail = error instanceof Error ? `${ error.name }: ${ error.message }` : String(error);
+        workspaceRecoveryInventoryFailed = true;
+        log.warn(`[AgentContainer] Workspace recovery inventory failed; continuing with a fresh container: ${ detail }`);
+        workspaceRecovery.appendNoticeToPrompt(
+          run.state.messages as Array<{ role?: string; content?: unknown }>,
+          WORKSPACE_RECOVERY_NOTICE,
+        );
+      }
       if (retainedContainer) {
         containerName = retainedContainer.name;
         capabilityJti = retainedContainer.capabilityJti;
         containerId = retainedContainer.id;
       } else {
         workspaceRecoveryNotice = WORKSPACE_RECOVERY_NOTICE;
+        if (!workspaceRecoveryInventoryFailed) {
+          log.warn('[AgentContainer] No retained workspace was found; continuing with a fresh container');
+        }
       }
     }
     const scopes = new AgentDefinitionToolPolicy().scopes(metadata);

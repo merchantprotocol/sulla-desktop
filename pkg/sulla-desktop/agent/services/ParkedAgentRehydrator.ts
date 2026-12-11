@@ -11,6 +11,7 @@ import { agentJobProvider } from '../app/Providers/AgentJobServiceProvider';
 import { failJob } from '../tools/agents/jobRegistry';
 
 import type { AgentJob, AgentJobTask } from '../tools/agents/jobRegistry';
+import type { AgentJobFailureOutcome } from '../app/Services/AgentJobService';
 import type { LaunchModelPrecedence } from '../languagemodels/modelPrecedence';
 
 export interface ParkedAgentIdentity { job: AgentJob; task: AgentJobTask; taskIndex: number; agentId: string; modelPrecedence: LaunchModelPrecedence; }
@@ -37,7 +38,7 @@ export class ParkedAgentRehydrator {
   constructor(
     private readonly jobs: ParkedJobReader,
     private readonly definitions: AgentDefinitionReader,
-    private readonly fail: (jobId: string, error: string, taskIndex?: number) => Promise<void>,
+    private readonly fail: (jobId: string, error: string, taskIndex?: number) => Promise<AgentJobFailureOutcome>,
     private readonly notifyFailure: (job: AgentJob, error: string, taskIndex?: number) => void,
     private readonly taskStatusPolicy = new AgentJobTaskStatusPolicy(),
   ) {
@@ -73,8 +74,8 @@ export class ParkedAgentRehydrator {
     const definition = agentId ? await this.definitions.findBySlug(agentId) : null;
     if (!agentId || !definition || !definition.enabled || definition.status === 'archive') {
       const message = `Agent "${ agentId || '(missing)' }" was removed or disabled; this parked job cannot wake.`;
-      await this.fail(job.jobId, message, taskIndex);
-      this.notifyFailure(job, message, taskIndex);
+      const failure = await this.fail(job.jobId, message, taskIndex);
+      if (failure.recorded) this.notifyFailure(job, message, failure.jobTerminal ? undefined : taskIndex);
       throw new Error(message);
     }
     let modelPrecedence: LaunchModelPrecedence;
@@ -88,8 +89,8 @@ export class ParkedAgentRehydrator {
       const provider = String(task.provider ?? '').trim() || 'unknown';
       const model = String(task.model ?? '').trim() || 'unspecified';
       const message = `Agent "${ agentId }" has an invalid saved model override "${ provider }/${ model }"; this parked job cannot wake. ${(error as Error).message}`;
-      await this.fail(job.jobId, message, taskIndex);
-      this.notifyFailure(job, message, taskIndex);
+      const failure = await this.fail(job.jobId, message, taskIndex);
+      if (failure.recorded) this.notifyFailure(job, message, failure.jobTerminal ? undefined : taskIndex);
       throw new Error(message);
     }
     return { job, task, taskIndex, agentId, modelPrecedence };

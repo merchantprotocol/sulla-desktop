@@ -16,6 +16,9 @@ import { JobWrapUpService } from './JobWrapUpService';
 import { SpawnDedupeGuard } from './SpawnDedupeGuard';
 import { SpawnJobCreator } from './SpawnJobCreator';
 import type { AgentJob, AgentJobResult, AgentJobTask, CreateJobOptions, OrphanedChildNotice } from '../../tools/agents/jobRegistry';
+
+export interface AgentJobFailureOutcome { recorded: boolean; jobTerminal: boolean; }
+
 export class AgentJobService extends Service {
 
   constructor(private readonly repository: AgentJobRepository, private readonly runtime: JobRuntimeRegistry, private readonly recovery: JobRecoveryService, private readonly clock: Clock, private readonly idGenerator: JobIdGenerator, private readonly taskLocator: JobTaskLocator, private readonly states: AgentStateService, private readonly stops: JobStopService, private readonly wrapUp: JobWrapUpService, spawnDedupe = new SpawnDedupeGuard(clock)) { super(); this.runtime.start(); this.jobCreator = new SpawnJobCreator(repository, runtime, recovery, clock, idGenerator, spawnDedupe, states); }
@@ -273,21 +276,21 @@ async markTaskPromoted(jobId: string, taskIndex: number): Promise<AgentJobTask |
 }
 
 /** Fail a whole job, or only taskIndex when one task's recovery failed. */
-async failJob(jobId: string, error: string, taskIndex?: number): Promise<void> {
+async failJob(jobId: string, error: string, taskIndex?: number): Promise<AgentJobFailureOutcome> {
   if (taskIndex !== undefined) {
-    await this.failTask(jobId, taskIndex, error);
-    return;
+    return this.failTask(jobId, taskIndex, error);
   }
-  if (this.states.hasPendingTerminalWrite(jobId)) return;
-  this.runtime.abortScopes.delete(jobId); this.wrapUp.jobSettled(jobId);
-  await this.states.mutateJob(jobId, current => ['completed','stopped'].includes(current.status) ? undefined : { ...current, status: 'failed', finishedAt: current.finishedAt ?? this.clock.now().getTime(), error,
+  if (this.states.hasPendingTerminalWrite(jobId)) return { recorded: false, jobTerminal: true };
+  this.settleFailedJob(jobId);
+  const job = await this.states.mutateJob(jobId, current => ['completed','stopped'].includes(current.status) ? undefined : { ...current, status: 'failed', finishedAt: current.finishedAt ?? this.clock.now().getTime(), error,
     tasks: current.tasks.map(task => ['running','queued','parked','error'].includes(task.status) ? { ...task,
       status: task.acceptedResult ? task.acceptedResult.status : 'error', finishedAt: task.finishedAt ?? this.clock.now().getTime(),
       completion: task.acceptedResult ?? task.completion ?? { label: task.label ?? task.agentId, status: 'error', output: error, threadId: task.threadId ?? '', contract: task.contract?.name ?? 'result' } } : task) });
+  return { recorded: Boolean(job), jobTerminal: Boolean(job && ['completed', 'failed', 'stopped'].includes(job.status)) };
 }
 
 /** Fail one task without erasing the live state of its siblings. */
-private async failTask(jobId: string, taskIndex: number, error: string): Promise<void> {
+private async failTask(jobId: string, taskIndex: number, error: string): Promise<AgentJobFailureOutcome> {
   let recorded = false;
   const job = await this.states.mutateJob(jobId, current => {
     const task = current.tasks[taskIndex];
@@ -303,13 +306,22 @@ private async failTask(jobId: string, taskIndex: number, error: string): Promise
       contract: task.contract?.name ?? 'result',
     });
   });
-  if (!recorded) return;
+  if (!recorded) return { recorded: false, jobTerminal: false };
   this.wrapUp.taskSettled(jobId, taskIndex);
   if (job?.status === 'failed' && !job.error) {
     await this.states.mutateJob(jobId, current => current.status === 'failed' && !current.error
       ? { ...current, error }
       : undefined);
   }
+  const jobTerminal = Boolean(job && ['completed', 'failed', 'stopped'].includes(job.status));
+  if (jobTerminal) this.settleFailedJob(jobId);
+  return { recorded: true, jobTerminal };
+}
+
+/** Cancel queued wrap-up notices and release the job's runner scope. */
+private settleFailedJob(jobId: string): void {
+  this.runtime.abortScopes.delete(jobId);
+  this.wrapUp.jobSettled(jobId);
 }
 
 /** Persist and mirror one deduplicated late-child notice on its terminal owner. */
