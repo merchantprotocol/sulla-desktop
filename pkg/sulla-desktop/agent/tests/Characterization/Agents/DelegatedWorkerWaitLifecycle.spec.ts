@@ -92,6 +92,10 @@ dbDescribe('delegated worker durable wait lifecycle (real Postgres)', () => {
     return { jobId: response.jobId as string, graph, state, threadId: () => threadId };
   };
 
+  /** Moves a scheduled wait's deadline to now, as if its timer had elapsed, so the repository's due-time claim guard admits it. */
+  const elapseWait = (jobId: string, taskIndex: number) =>
+    database.query(`UPDATE agent_task_waits SET wake_at = now() WHERE job_id = $1 AND task_index = $2 AND state = 'scheduled'`, [jobId, taskIndex]);
+
   it('parks and wakes twice on one thread, then completes without a reminder', async() => {
     // risk: a second long wait is mistaken for a missing contract and kills a healthy worker
     const run = await launch(async(state, threadId, call) => {
@@ -107,6 +111,8 @@ dbDescribe('delegated worker durable wait lifecycle (real Postgres)', () => {
 
     for (let park = 1; park <= 2; park++) {
       await vi.waitFor(async() => expect((await waits.repository.pending(run.jobId, 0))?.reason).toBe(`park-${ park }`), { timeout: 2_000, interval: 10 });
+      // Since #3661 (via #3662) claim only takes a wait that is due; stand in for its 4-hour timer elapsing.
+      await elapseWait(run.jobId, 0);
       expect(await waits.repository.claim(run.jobId, 0)).not.toBeNull();
       lifecycle.wake(run.threadId());
     }
