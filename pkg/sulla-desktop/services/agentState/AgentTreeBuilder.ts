@@ -8,7 +8,41 @@ export class AgentTreeBuilder {
   constructor(private readonly rows: readonly AgentStateRow[]) {}
 
   forThread(rootThreadId: string): AgentTreeNode[] {
-    const included = this.rows.filter(row => row.rootThreadId === rootThreadId);
+    return this.buildForest(this.rows.filter(row => row.rootThreadId === rootThreadId));
+  }
+
+  /** All jobs directly launched from a chat and every descendant reached by parent job/task keys. */
+  forParentThread(parentThreadId: string): AgentTreeNode[] {
+    const byParent = new Map<string, AgentStateRow[]>();
+    for (const row of this.rows) {
+      if (row.parentJobId === null || row.parentTaskIndex === null) continue;
+      const parentKey = `${ row.parentJobId }:${ row.parentTaskIndex }`;
+      const children = byParent.get(parentKey) ?? [];
+      children.push(row);
+      byParent.set(parentKey, children);
+    }
+    const included = new Map<string, AgentStateRow>();
+    const pending = this.rows.filter(row => row.parentThreadId === parentThreadId);
+    while (pending.length) {
+      const row = pending.shift()!;
+      if (included.has(row.key)) continue;
+      included.set(row.key, row);
+      pending.push(...(byParent.get(row.key) ?? []));
+    }
+    return this.buildForest([...included.values()]);
+  }
+
+  /** Rebuilds a forest from an already proven row subset, retaining parent links present in that subset. */
+  forRows(rows: readonly AgentStateRow[]): AgentTreeNode[] {
+    return this.buildForest(rows);
+  }
+
+  /** Chat grouping for the global All active view, including rows without a rootThreadId. */
+  forGroup(groupId: string): AgentTreeNode[] {
+    return this.buildForest(this.rows.filter(row => (row.rootThreadId ?? row.parentThreadId ?? 'other') === groupId));
+  }
+
+  private buildForest(included: readonly AgentStateRow[]): AgentTreeNode[] {
     const nodes = new Map(included.map(row => [row.key, { row, children: [] as AgentTreeNode[], depth: 0 }]));
     const roots: AgentTreeNode[] = [];
 

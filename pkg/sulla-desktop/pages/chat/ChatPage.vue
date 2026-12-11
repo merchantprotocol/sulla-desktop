@@ -56,7 +56,7 @@
           :drawer-open="drawerState.visible.value"
         >
           <template #chat>
-            <div ref="chatColumnRef" class="chat-column" :class="{ 'chart-gutter': chartInGutter }">
+            <div ref="chatColumnRef" class="chat-column" :class="{ 'chart-gutter': chartInGutter, 'empty-chart-gutter': chartInEmptyGutter }">
               <!--
                 Composer backdrop: bottom fade so transcript
                 content scrolling up doesn't fight the composer. Masked on the
@@ -71,20 +71,35 @@
               />
               <SearchBar />
 
-              <EmptyState
-                v-if="!hasTranscript"
-                :suggestions="suggestions"
-                @pick="onSuggestion"
-              />
+              <template v-if="!hasTranscript">
+                <EmptyState :suggestions="suggestions" @pick="onSuggestion" />
+                <WorkerChart
+                  v-if="chartRoot || allActiveCount > 0"
+                  :root="chartRoot"
+                  :all-active-root="allActiveRoot"
+                  :all-active-count="allActiveCount"
+                  :chat-column-width="chatColumnWidth"
+                  :snippet-tick="snippetTick"
+                  :action-blips="actionBlips"
+                  :now="activityNow"
+                  :thread-id="subAgentParentThreadId"
+                  class="worker-chart--empty-state"
+                  @open-agent="openChartAgent"
+                  @open-browser="openChartBrowser"
+                />
+              </template>
               <Transcript v-else :reporting-level="reportingLevel">
                 <!-- The worker chart lives inside the transcript's scroll area, sticky on the right. -->
-                <template v-if="chartRoot" #aside>
+                <template v-if="chartRoot || allActiveCount > 0" #aside>
                   <WorkerChart
                     :root="chartRoot"
+                    :all-active-root="allActiveRoot"
+                    :all-active-count="allActiveCount"
                     :chat-column-width="chatColumnWidth"
                     :snippet-tick="snippetTick"
                     :action-blips="actionBlips"
                     :now="activityNow"
+                    :thread-id="subAgentParentThreadId"
                     @open-agent="openChartAgent"
                     @open-browser="openChartBrowser"
                   />
@@ -519,6 +534,7 @@ const threadAgentActivity = useThreadAgentActivity({
   baseline: agentStateClient.baseline,
   threadId: subAgentParentThreadId,
   decisions: chatDecisionStore.decisions,
+  resolveThreadTitle,
   // The primary agent's own tool calls and steps come from this chat's transcript.
   transcript: controller.messages,
   primaryAgentName: computed(() => {
@@ -529,6 +545,8 @@ const threadAgentActivity = useThreadAgentActivity({
   traceHistory: (parentThreadId, jobId, taskIndex) => ipcRenderer.invoke('agents:trace-history', parentThreadId, jobId, taskIndex) as Promise<AgentTraceHistoryData | null>,
 });
 const chartRoot = threadAgentActivity.chartRoot;
+const allActiveRoot = threadAgentActivity.allActiveRoot ?? computed(() => null);
+const allActiveCount = threadAgentActivity.allActiveCount ?? computed(() => 0);
 const snippetTick = threadAgentActivity.snippetTick;
 const actionBlips = threadAgentActivity.actionBlips;
 const activityNow = () => threadAgentActivity.clock.value;
@@ -701,6 +719,12 @@ const allThreads = computed<Thread[]>(() => {
   return out.sort((a, b) => Number(pinnedIds.has(b.id)) - Number(pinnedIds.has(a.id)) || b.updatedAt - a.updatedAt);
 });
 
+function resolveThreadTitle(threadId: string): string | undefined {
+  const thread = allThreads.value.find(candidate => candidate.backendThreadId === threadId || candidate.id === threadId);
+  const history = recentHistory.value.find(candidate => candidate.thread_id === threadId || candidate.id === threadId);
+  return thread?.title?.trim() || history?.title?.trim() || undefined;
+}
+
 const suggestions = Object.freeze([
   'What\'s on my calendar today?',
   'Summarize my unread emails',
@@ -717,14 +741,14 @@ function onSuggestion(text: string): void {
 // thread via registry.open() built a controller nothing rendered, so the
 // click did nothing. Reopen the thread's own tab instead (restoring it when
 // closed), or — for a thread with no known tab — a new tab pointed at it.
-async function onActivate(id: ThreadId): Promise<void> {
-  if (id === controller.thread.value.id) return;
+async function onActivate(id: ThreadId): Promise<boolean> {
+  if (id === controller.thread.value.id) return true;
 
   const row = recentHistory.value.find(h => historyToThread(h).id === id);
   let tabId = row?.tab_id || persister.findTabForThread(id);
   const title = row?.title || allThreads.value.find(t => t.id === id)?.title || '';
 
-  if (tabId === props.tabId) return;
+  if (tabId === props.tabId) return true;
   if (tabId) {
     restoreChatFromHistory({ id: tabId, type: 'chat', tab_id: tabId, thread_id: row ? row.thread_id : id, title });
   } else {
@@ -736,6 +760,35 @@ async function onActivate(id: ThreadId): Promise<void> {
     tabId = tab.id;
   }
   window.dispatchEvent(new CustomEvent('sulla:navigate-tab', { detail: { tabId } }));
+  return true;
+}
+
+/** Open a backend graph id through its UI-thread or owning-tab identity. */
+async function openBackendThread(backendId: string): Promise<boolean> {
+  const matched = allThreads.value.find(thread => thread.backendThreadId === backendId || thread.id === backendId);
+  if (matched) {
+    const activated = await onActivate(matched.id);
+    if (activated) {
+      if (matched.id === controller.thread.value.id) mainRef.value?.querySelector<HTMLTextAreaElement>('.composer-wrap textarea')?.focus();
+      return true;
+    }
+    actionToasts.show('Could not find an open chat for this agent.');
+    return false;
+  }
+
+  const tabId = persister.findTabForThread(backendId);
+  if (tabId === props.tabId) {
+    mainRef.value?.querySelector<HTMLTextAreaElement>('.composer-wrap textarea')?.focus();
+    return true;
+  }
+  if (tabId) {
+    restoreChatFromHistory({ id: tabId, type: 'graph', tab_id: tabId, title: resolveThreadTitle(backendId) || '' });
+    window.dispatchEvent(new CustomEvent('sulla:navigate-tab', { detail: { tabId } }));
+    return true;
+  }
+
+  actionToasts.show('Could not find an open chat for this agent.');
+  return false;
 }
 
 // ─── Pinboard entries (top of history rail) ───────────────────────
@@ -831,7 +884,10 @@ function updateChatColumnWidth(): void {
 }
 // The chart sits in the transcript's right gutter from 900px up; below that it is
 // WorkerChart's 24px overlay rail and the messages keep the full width.
-const chartInGutter = computed(() => hasTranscript.value && Boolean(chartRoot.value) && chatColumnWidth.value >= 900);
+const chartInGutter = computed(() => hasTranscript.value &&
+  (Boolean(chartRoot.value) || allActiveCount.value > 0) && chatColumnWidth.value >= 900);
+const chartInEmptyGutter = computed(() => !hasTranscript.value &&
+  (Boolean(chartRoot.value) || allActiveCount.value > 0) && chatColumnWidth.value >= 900);
 onMounted(() => {
   updateChatColumnWidth();
   window.addEventListener('resize', updateChatColumnWidth);
@@ -848,23 +904,37 @@ onBeforeUnmount(() => {
 });
 
 async function openChartAgent({ agentId }: { agentId: string }): Promise<void> {
-  const projection = threadAgentActivity.projection.value;
-  const selected = projection.agents.find(agent => agent.row.key === agentId);
-  if (!selected) {
-    // The chart's virtual chat root is already open; focus its existing message/stop controls.
-    if (chartRoot.value?.id === agentId) mainRef.value?.querySelector<HTMLTextAreaElement>('.composer-wrap textarea')?.focus();
+  if (agentId.startsWith('chat:')) {
+    const targetThreadId = agentId.slice('chat:'.length);
+    if (targetThreadId === subAgentParentThreadId.value || targetThreadId === controller.thread.value.id) {
+      mainRef.value?.querySelector<HTMLTextAreaElement>('.composer-wrap textarea')?.focus();
+    } else if (targetThreadId !== 'other') {
+      await openBackendThread(targetThreadId);
+    }
     return;
   }
 
-  const row = selected.row;
-  if (!row.canOpen) return;
+  const snapshotRows = agentStateClient.snapshot.value.rows;
+  const row = snapshotRows.find(candidate => candidate.key === agentId);
+  if (!row) {
+    // The chart's virtual chat root is already open; focus its existing message/stop controls.
+    if (chartRoot.value?.id === agentId || allActiveRoot.value?.id === agentId) mainRef.value?.querySelector<HTMLTextAreaElement>('.composer-wrap textarea')?.focus();
+    return;
+  }
+
   const parent = row.parentJobId !== null && row.parentTaskIndex !== null
-    ? projection.agents.find(agent => agent.row.jobId === row.parentJobId && agent.row.taskIndex === row.parentTaskIndex)?.row
+    ? snapshotRows.find(candidate => candidate.jobId === row.parentJobId && candidate.taskIndex === row.parentTaskIndex)
     : undefined;
-  const parentThreadId = parent?.threadId || row.rootThreadId || subAgentParentThreadId.value;
-  if (!parentThreadId) return;
-  const opened = await ipcRenderer.invoke('agents:open-job-in-tab' as any, row.jobId, parentThreadId, row.taskIndex).catch(() => false);
-  if (!opened) console.warn('[ChatPage] WorkerChart could not open agent tab', row.key);
+  const parentThreadId = row.parentThreadId || parent?.threadId || row.rootThreadId || subAgentParentThreadId.value;
+  if (parentThreadId) {
+    const opened = await ipcRenderer.invoke('agents:open-job-in-tab' as any, row.jobId, parentThreadId, row.taskIndex).catch(() => false);
+    if (opened) return;
+  }
+  if (row.threadId) {
+    await openBackendThread(row.threadId);
+    return;
+  }
+  actionToasts.show('Could not open this agent conversation.');
 }
 
 async function openChartBrowser(identity: { jobId: string; taskIndex: number }): Promise<void> {
@@ -1119,8 +1189,11 @@ onBeforeUnmount(() => {
  * 16px inset), the composer and its backdrop stay to the left of it, where
  * they were when the chart was a column beside the chat.
  */
-.chat-column.chart-gutter { --chart-gutter-w: clamp(300px, 24vw, 360px); }
-.main .chat-column.chart-gutter :deep(.composer-wrap) { right: var(--chart-gutter-w); }
+.chat-column.chart-gutter,
+.chat-column.empty-chart-gutter { --chart-gutter-w: clamp(300px, 24vw, 360px); }
+.main .chat-column.chart-gutter :deep(.composer-wrap),
+.main .chat-column.empty-chart-gutter :deep(.composer-wrap) { right: var(--chart-gutter-w); }
+.chat-column.empty-chart-gutter :deep(.empty) { right: var(--chart-gutter-w); }
 
 /*
  * Composer backdrop — fades the transcript at the bottom of .main.

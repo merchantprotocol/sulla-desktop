@@ -26,8 +26,8 @@ export interface AgentStateTelemetry {
 export interface AgentLaunchCapabilityReader {
   launchableAgentIds(agentIds: readonly string[]): Promise<ReadonlySet<string>>;
 }
-export interface AgentProjectionConfig { quietAfterMs: number; terminalTtlMs: number; }
-const DEFAULT_CONFIG: AgentProjectionConfig = { quietAfterMs: 5 * 60_000, terminalTtlMs: 2 * 60_000 };
+export interface AgentProjectionConfig { quietAfterMs: number; terminalTtlMs: number; maxTerminalRows: number; }
+const DEFAULT_CONFIG: AgentProjectionConfig = { quietAfterMs: 5 * 60_000, terminalTtlMs: 30 * 60_000, maxTerminalRows: 100 };
 
 /** Pure projection of the authoritative job graph into the renderer contract. */
 export class AgentStateProjector {
@@ -57,7 +57,7 @@ export class AgentStateProjector {
     const sourceGeneration = this.states.version;
     const sequence = ++this.snapshotSequence;
     // Bounded read that never waits on container inventory; includes ancestors so root threads resolve.
-    const jobs = await this.states.jobsForProjection(this.config.terminalTtlMs * 5);
+    const jobs = await this.states.jobsForProjection(Math.max(this.config.terminalTtlMs, 10 * 60_000));
     const jobIds = [...new Set(jobs.map(job => job.jobId))];
     const agentIds = [...new Set(jobs.flatMap(job => job.tasks.map(task => task.agentId).filter(Boolean)))];
     const [latestByJob, answeredByJob] = await Promise.all([
@@ -67,6 +67,7 @@ export class AgentStateProjector {
     const launchableAgentIds = this.launchCapabilities
       ? await this.launchCapabilities.launchableAgentIds(agentIds).catch(() => new Set<string>())
       : new Set<string>();
+    const jobHasLiveTasks = new Map(jobs.map(job => [job.jobId, job.tasks.some(task => this.states.isLive(job, task))]));
     // Keep the legacy serial fallback, but finish every asynchronous enrichment
     // before applying the display-window cutoff to terminal rows.
     const latestByTask = new Map<string, AgentTaskCheckin | null>();
@@ -76,7 +77,7 @@ export class AgentStateProjector {
         const endedAt = task.finishedAt ?? job.finishedAt;
         // Old ancestry/stranded rows remain in the lineage maps, but should not
         // trigger serial telemetry reads once their terminal display window passed.
-        if (endedAt && enrichmentStartedAt - endedAt > this.config.terminalTtlMs) continue;
+        if (!jobHasLiveTasks.get(job.jobId) && endedAt && enrichmentStartedAt - endedAt > this.config.terminalTtlMs) continue;
         latestByTask.set(`${ job.jobId }:${ taskIndex }`, await this.telemetry.latest(job.jobId, taskIndex));
       }
     }
@@ -84,6 +85,13 @@ export class AgentStateProjector {
     const now = this.clock();
     const jobById = new Map(jobs.map(job => [job.jobId, job]));
     const taskByKey = new Map(jobs.flatMap(job => job.tasks.map((task, taskIndex) => [`${ job.jobId }:${ taskIndex }`, task] as const)));
+    const terminalKeys = jobs.flatMap(job => jobHasLiveTasks.get(job.jobId) ? [] : job.tasks.flatMap((task, taskIndex) => {
+      if (this.states.isLive(job, task)) return [];
+      const endedAt = task.finishedAt ?? job.finishedAt;
+      if (endedAt && now - endedAt > this.config.terminalTtlMs) return [];
+      return [{ key: `${ job.jobId }:${ taskIndex }`, finishedAt: endedAt ?? task.startedAt ?? job.createdAt }];
+    })).sort((left, right) => right.finishedAt - left.finishedAt || left.key.localeCompare(right.key));
+    const retainedTerminalKeys = new Set(terminalKeys.slice(0, Math.max(0, this.config.maxTerminalRows)).map(row => row.key));
     const waitingByThread = new Map<string, number>();
     const ordered = [...jobs].sort((a, b) => a.createdAt - b.createdAt);
     for (const job of ordered) {
@@ -94,18 +102,20 @@ export class AgentStateProjector {
     const rows: AgentStateRow[] = [];
     for (const job of ordered) for (const [taskIndex, task] of job.tasks.entries()) {
       const endedAt = task.finishedAt ?? job.finishedAt;
-      if (endedAt && now - endedAt > this.config.terminalTtlMs) continue;
+      const liveJob = jobHasLiveTasks.get(job.jobId) ?? false;
+      const live = this.states.isLive(job, task);
+      if (!liveJob && !live && !retainedTerminalKeys.has(`${ job.jobId }:${ taskIndex }`)) continue;
       const lineage = this.lineage(job, jobById, taskByKey);
       const checkin = latestByJob
         ? latestByJob[job.jobId]?.[taskIndex] ?? null
         : latestByTask.get(`${ job.jobId }:${ taskIndex }`) ?? null;
-      const live = this.states.isLive(job, task);
       const { lastActivityAt, actionCount, state, runtimeAlive, lastAction } = this.taskActivity(job, task, taskIndex, checkin, answeredByJob?.[job.jobId]?.[taskIndex] ?? null, now);
       const stoppedBy = task.stoppedBy ?? job.stoppedBy;
       const stopReason = task.stopReason ?? job.stopReason;
       const waitingOnChildren = task.threadId ? waitingByThread.get(task.threadId) ?? 0 : 0;
       rows.push({ key: `${ job.jobId }:${ taskIndex }`, jobId: job.jobId, taskIndex,
         parentJobId: job.parentJobId ?? null, parentTaskIndex: job.parentTaskIndex ?? null,
+        parentThreadId: job.parentThreadId ?? null,
         rootThreadId: lineage.rootThreadId, threadId: task.threadId ?? null,
         depth: lineage.depth, agentId: task.agentId || null,
         canLaunchAgents: launchableAgentIds.has(task.agentId), label: task.label || task.agentId,

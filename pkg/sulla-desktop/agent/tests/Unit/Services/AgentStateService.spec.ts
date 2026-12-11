@@ -516,6 +516,41 @@ describe('authoritative live agent state', () => {
     expect(snapshot.rows[0]).toMatchObject({ jobId: child.jobId, rootThreadId: 'root-chat', depth: 1 });
   });
 
+  it('keeps every task in a still-live multi-task job despite an expired terminal sibling', async() => {
+    // risk: an older finished sibling disappears while its multi-task job is still active.
+    const mixed = job('mixed-task-job', [
+      task({ status: 'completed', finishedAt: 100, threadId: 'finished-thread' }),
+      task({ status: 'running', threadId: 'live-thread' }),
+    ], { status: 'running', parentThreadId: 'reused-chat' });
+    const { states, store } = harness([mixed], 100_000);
+    store.jobsForProjection = async() => [structuredClone(mixed)];
+    const telemetry = { latest: vi.fn(async() => null) };
+
+    const snapshot = await new AgentStateProjector(states, telemetry, () => 100_000, { terminalTtlMs: 100 }).snapshot();
+
+    expect(snapshot.rows.map(row => row.taskIndex)).toEqual([0, 1]);
+    expect(snapshot.rows.map(row => row.parentThreadId)).toEqual(['reused-chat', 'reused-chat']);
+    expect(telemetry.latest.mock.calls).toEqual([['mixed-task-job', 0], ['mixed-task-job', 1]]);
+  });
+
+  it('keeps recently finished agents for 30 minutes by default and caps the terminal snapshot', async() => {
+    // risk: completed agents vanish from charts at the old two-minute cutoff or bloat the snapshot.
+    const jobs = Array.from({ length: 110 }, (_, index) => {
+      const finishedAt = 10_000 - index;
+      return job(`terminal-${index}`, [task({ status: 'completed', finishedAt })], {
+        status: 'completed', finishedAt, parentThreadId: 'root-chat',
+      });
+    });
+    const { states, store } = harness(jobs, 190_000);
+    store.jobsForProjection = async() => jobs.map(candidate => structuredClone(candidate));
+
+    const snapshot = await new AgentStateProjector(states, new EmptyTelemetry(), () => 190_000).snapshot();
+
+    expect(snapshot.rows).toHaveLength(100);
+    expect(snapshot.rows[0].jobId).toBe('terminal-0');
+    expect(snapshot.rows.some(row => row.jobId === 'terminal-109')).toBe(false);
+  });
+
   it('filters a terminal row against the clock after telemetry enrichment completes', async() => {
     // risk: a completed agent remains visible after its recent-results window while telemetry is slow.
     let now = 999;

@@ -21,6 +21,11 @@ export interface WorkerChartSnippetTick { agentId: string; sequence: number }
 
 export interface WorkerChartControllerSources {
   root: ComputedRef<WorkerChartAgent | null>;
+  /** Current chat identity; stable even while its worker tree is empty. */
+  threadId?: ComputedRef<string | undefined>;
+  allActiveRoot?: ComputedRef<WorkerChartAgent | null | undefined>;
+  allActiveCount?: ComputedRef<number | undefined>;
+  scopeInfoProvided?: ComputedRef<boolean>;
   chatColumnWidth: ComputedRef<number>;
   snippetTick: ComputedRef<WorkerChartSnippetTick | null | undefined>;
   actionBlips?: ComputedRef<ReadonlyMap<string, number>>;
@@ -32,6 +37,8 @@ export interface WorkerChartControllerSources {
 
 export class WorkerChartController {
   public readonly collapsedDoneIds = ref<Set<string>>(new Set());
+  public readonly showingAllActive = ref(false);
+  public readonly completedExpanded = ref(false);
   public readonly pageHidden = ref(false);
 
   private readonly doneTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -39,6 +46,8 @@ export class WorkerChartController {
   private readonly pausedAnimations = new Set<Animation>();
   private readonly chartValue: ComputedRef<WorkerChartLayoutResult>;
   private readonly doneIdsValue: ComputedRef<string[]>;
+  private readonly partitionValue: ComputedRef<ReturnType<WorkerChartLayout['partition']>>;
+  private readonly mainChartValue: ComputedRef<WorkerChartLayoutResult>;
   private readonly stopWatches: (() => void)[] = [];
   private previousRows: readonly WorkerChartRow[] = [];
 
@@ -50,18 +59,38 @@ export class WorkerChartController {
     private readonly timeFormatter: WorkerChartTimeFormatter,
     public readonly interaction: WorkerChartOverlayController,
   ) {
-    this.chartValue = computed(() => this.layout.layout(
-      this.sources.root.value,
-      this.isRail,
-      this.collapsedDoneIds.value,
-    ));
-    this.doneIdsValue = computed(() => this.layout.doneChildIds(this.sources.root.value));
+    this.partitionValue = computed(() => this.layout.partition(this.visibleRoot, this.collapsedDoneIds.value));
+    this.mainChartValue = computed(() => this.layout.layout(this.partitionValue.value.mainRoot, this.isRail, new Set()));
+    this.chartValue = computed(() => {
+      const main = this.mainChartValue.value;
+      const partition = this.partitionValue.value;
+      const completedTop = main.contentHeight + this.completedHeaderHeight;
+      const completed = this.completedExpanded.value
+        ? this.layout.layoutForest(partition.completedRoots, this.isRail, completedTop)
+        : { rows: [], contentHeight: completedTop };
+      const contentHeight = partition.completedCount === 0 ? main.contentHeight : completed.contentHeight;
+      return { rows: [...main.rows, ...completed.rows], contentHeight };
+    });
+    this.doneIdsValue = computed(() => this.layout.terminalIds(this.visibleRoot));
     this.previousRows = this.chartValue.value.rows;
     this.interaction.connect(this.chartValue, computed(() => this.isNarrow));
     this.watchModelChanges();
   }
 
   public get chart(): WorkerChartLayoutResult { return this.chartValue.value }
+  public get completedCount(): number { return this.partitionValue.value.completedCount }
+  public get completedSectionTop(): number { return this.mainChartValue.value.contentHeight }
+  public get completedIsExpanded(): boolean { return this.completedExpanded.value }
+  public get showingAllActiveScope(): boolean { return this.showingAllActive.value }
+  public get allActiveCount(): number { return this.sources.allActiveCount?.value ?? 0 }
+  public get hasScopeToggle(): boolean {
+    return this.sources.scopeInfoProvided?.value ??
+      (this.sources.allActiveCount?.value !== undefined || this.sources.allActiveRoot?.value !== undefined);
+  }
+  public get hasActiveElsewhere(): boolean { return !this.showingAllActive.value && this.sources.root.value === null && this.allActiveCount > 0 }
+  public get visibleRoot(): WorkerChartAgent | null {
+    return this.showingAllActive.value ? this.sources.allActiveRoot?.value ?? null : this.sources.root.value;
+  }
   public get links(): WorkerChartLink[] { return this.geometry.links(this.chart.rows, this.isRail) }
   public get isNarrow(): boolean { return this.sources.chatColumnWidth.value < 900 }
   public get isRail(): boolean { return this.isNarrow && !this.interaction.chartOverlayOpen.value }
@@ -88,6 +117,7 @@ export class WorkerChartController {
     return this.activityBuckets.values(this.activePopoverAgent?.activity, this.currentNow());
   }
   public get selected(): boolean { return this.interaction.selected }
+  private get completedHeaderHeight(): number { return 26 }
 
   public rowStyle(row: WorkerChartRow): Record<string, string> {
     return {
@@ -117,7 +147,7 @@ export class WorkerChartController {
   }
 
   public unmount(): void {
-    for (const timer of this.doneTimers.values()) clearTimeout(timer);
+    this.clearDoneState();
     for (const animation of this.nodeAnimations.values()) animation.cancel();
     for (const stop of this.stopWatches) stop();
     document.removeEventListener('visibilitychange', this.onVisibilityChange);
@@ -125,23 +155,60 @@ export class WorkerChartController {
   }
 
   private watchModelChanges(): void {
-    this.stopWatches.push(watch(this.doneIdsValue, ids => {
-      const current = new Set(ids);
-      for (const [id, timer] of this.doneTimers) {
-        if (!current.has(id)) {
-          clearTimeout(timer);
-          this.doneTimers.delete(id);
-          this.collapsedDoneIds.value = new Set([...this.collapsedDoneIds.value].filter(doneId => doneId !== id));
+    this.stopWatches.push(watch(
+      () => this.sources.threadId?.value ?? this.sources.root.value?.id ?? null,
+      (identity, previous) => {
+        if (identity === previous) return;
+        this.showingAllActive.value = false;
+        this.completedExpanded.value = false;
+        this.clearDoneState();
+      },
+      { immediate: true },
+    ));
+    this.stopWatches.push(watch(() => this.sources.allActiveRoot?.value ?? null, root => {
+      if (!root) this.showingAllActive.value = false;
+    }));
+    this.stopWatches.push(watch(
+      () => [this.doneIdsValue.value, this.sources.root.value, this.sources.allActiveRoot?.value ?? null] as const,
+      ([ids]) => {
+        const knownIds = this.agentIdsInBothScopes();
+        const retained = new Set([...this.collapsedDoneIds.value, ...this.doneTimers.keys()]);
+        for (const id of retained) {
+          if (!knownIds.has(id)) {
+            const timer = this.doneTimers.get(id);
+            if (timer !== undefined) clearTimeout(timer);
+            this.doneTimers.delete(id);
+            this.collapsedDoneIds.value = new Set([...this.collapsedDoneIds.value].filter(doneId => doneId !== id));
+            continue;
+          }
+          const current = this.layout.findAgent(this.visibleRoot, id);
+          if (current && current.state !== 'done' && current.state !== 'failed') {
+            const timer = this.doneTimers.get(id);
+            if (timer !== undefined) clearTimeout(timer);
+            this.doneTimers.delete(id);
+            this.collapsedDoneIds.value = new Set([...this.collapsedDoneIds.value].filter(doneId => doneId !== id));
+          }
         }
-      }
-      for (const id of ids) {
-        if (this.collapsedDoneIds.value.has(id) || this.doneTimers.has(id)) continue;
-        this.doneTimers.set(id, setTimeout(() => {
-          this.doneTimers.delete(id);
-          this.collapsedDoneIds.value = new Set([...this.collapsedDoneIds.value, id]);
-        }, WorkerChartLayout.doneLingerMs));
-      }
-    }, { immediate: true }));
+        for (const id of ids) {
+          if (this.collapsedDoneIds.value.has(id) || this.doneTimers.has(id)) continue;
+          const agent = this.layout.findAgent(this.visibleRoot, id);
+          const elapsed = agent?.finishedAt == null ? null : this.currentNow() - agent.finishedAt;
+          if (elapsed !== null && elapsed >= WorkerChartLayout.doneLingerMs) {
+            this.collapsedDoneIds.value = new Set([...this.collapsedDoneIds.value, id]);
+            continue;
+          }
+          const delay = elapsed !== null && elapsed >= 0
+            ? WorkerChartLayout.doneLingerMs - elapsed
+            : WorkerChartLayout.doneLingerMs;
+          this.doneTimers.set(id, setTimeout(() => {
+            this.doneTimers.delete(id);
+            if (!this.agentIdsInBothScopes().has(id)) return;
+            this.collapsedDoneIds.value = new Set([...this.collapsedDoneIds.value, id]);
+          }, delay));
+        }
+      },
+      { immediate: true },
+    ));
 
     this.stopWatches.push(watch(this.chartValue, (_current, previous) => {
       this.previousRows = previous.rows;
@@ -151,6 +218,24 @@ export class WorkerChartController {
       if (sequence == null || !agentId) return;
       void nextTick(() => this.animateActivityNode(agentId));
     }));
+  }
+
+  private clearDoneState(): void {
+    for (const timer of this.doneTimers.values()) clearTimeout(timer);
+    this.doneTimers.clear();
+    this.collapsedDoneIds.value = new Set();
+  }
+
+  private agentIdsInBothScopes(): Set<string> {
+    const ids = new Set<string>();
+    const visit = (agent: WorkerChartAgent | null | undefined): void => {
+      if (!agent) return;
+      ids.add(agent.id);
+      for (const child of agent.children ?? []) visit(child);
+    };
+    visit(this.sources.root.value);
+    visit(this.sources.allActiveRoot?.value);
+    return ids;
   }
 
   private animateActivityNode(agentId: string): void {
@@ -169,6 +254,13 @@ export class WorkerChartController {
 
   public toggleOverlay(): void { this.interaction.toggleOverlay() }
   public closeChartOverlay(restoreFocus: boolean): void { this.interaction.closeChartOverlay(restoreFocus) }
+  public showThisChat(): void { this.showingAllActive.value = false }
+  public showAllActive(): void {
+    if (this.allActiveCount <= 0 && !this.sources.allActiveRoot?.value) return;
+    this.showingAllActive.value = true;
+    if (this.isNarrow && !this.interaction.overlayOpen) this.interaction.toggleOverlay();
+  }
+  public toggleCompleted(): void { this.completedExpanded.value = !this.completedExpanded.value }
 
   public activate(row: WorkerChartRow): void {
     this.interaction.toggleAgentPopover(row.agent.id);
@@ -205,7 +297,7 @@ export class WorkerChartController {
 
   public beforeRowEnter(element: Element): void {
     const row = element as HTMLElement;
-    const parent = this.layout.findAgent(this.sources.root.value, row.dataset.parentId || null);
+    const parent = this.layout.findAgent(this.visibleRoot, row.dataset.parentId || null);
     const parentRow = parent ? this.chart.rows.find(candidate => candidate.agent.id === parent.id) : null;
     const thisRow = this.chart.rows.find(candidate => candidate.key === row.dataset.rowKey);
     if (!thisRow) return;

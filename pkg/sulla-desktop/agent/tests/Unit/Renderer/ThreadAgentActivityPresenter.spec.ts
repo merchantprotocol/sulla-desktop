@@ -54,11 +54,145 @@ describe('ThreadAgentActivityPresenter', () => {
     const descendant = factory.create('descendant:0', 'root', child.key);
     const sibling = factory.create('sibling:0', 'root', manager.key);
     const unrelated = factory.create('unrelated:0', 'other-root', null, 'other-tab');
-    const projection = new ThreadAgentActivityPresenter().project(snapshot(1, [manager, child, descendant, sibling, unrelated]), 'child-tab', at);
+    const reusedLaunch = { ...factory.create('reused-launch:0', 'original-root'), parentThreadId: 'child-tab' } as AgentStateRow;
+    const reusedDescendant = factory.create('reused-descendant:0', 'original-root', reusedLaunch.key);
+    const projection = new ThreadAgentActivityPresenter().project(snapshot(1, [manager, child, descendant, sibling, unrelated, reusedLaunch, reusedDescendant]), 'child-tab', at);
 
     expect(projection.scope).toBe('child');
-    expect(projection.agents.map(agent => agent.row.key)).toEqual(['child:0', 'descendant:0']);
+    expect(projection.agents.map(agent => agent.row.key)).toEqual(expect.arrayContaining(['child:0', 'descendant:0', 'reused-launch:0', 'reused-descendant:0']));
+    expect(projection.agents).toHaveLength(4);
     expect(projection.agents.some(agent => agent.row.key === 'unrelated:0')).toBe(false);
+  });
+
+  it('keeps direct-parent rows and their descendants visible on a reused delegated tab', () => {
+    // risk: reused completed delegated tabs lose agents launched from the now-current thread.
+    const factory = new RowFactory();
+    const original = { ...factory.create('original:0', 'reused-tab'), state: 'done' as const };
+    const launched = { ...factory.create('new-manager:0', 'original-root'), parentThreadId: 'reused-tab' } as AgentStateRow;
+    const descendant = factory.create('new-child:0', 'original-root', launched.key);
+    const projection = new ThreadAgentActivityPresenter().project(snapshot(1, [original, launched, descendant]), 'reused-tab', at);
+
+    expect(projection.scope).toBe('root');
+    expect(projection.agents.map(agent => agent.row.key)).toEqual(expect.arrayContaining(['original:0', 'new-manager:0', 'new-child:0']));
+    expect(projection.agents).toHaveLength(3);
+  });
+
+  it('projects direct-parent descendants even when the tab has no original root row or child-thread match', () => {
+    // risk: completed delegated tab reuse can outlive its original job and child thread.
+    const factory = new RowFactory();
+    const launched = { ...factory.create('reused-launch:0', 'other-root'), parentThreadId: 'reused-tab' } as AgentStateRow;
+    const descendant = factory.create('reused-descendant:0', 'other-root', launched.key);
+    const projection = new ThreadAgentActivityPresenter().project(snapshot(1, [launched, descendant]), 'reused-tab', at);
+
+    expect(projection.scope).toBe('root');
+    expect(projection.agents.map(agent => agent.row.key)).toEqual(['reused-launch:0', 'reused-descendant:0']);
+  });
+
+  it('projects every active chat in a grouped all-active chart with a deduplicated count', () => {
+    // risk: active agents in other chats are invisible from a single thread's chart.
+    const factory = new RowFactory();
+    const rootA = factory.create('root-a:0', 'chat-a');
+    const childA = factory.create('child-a:0', 'chat-a', rootA.key);
+    const rootB = factory.create('root-b:0', 'chat-b');
+    const completed = { ...factory.create('old:0', 'chat-b'), state: 'done' as const };
+    const presenter = new ThreadAgentActivityPresenter();
+    const allActive = presenter.projectAllActive(snapshot(1, [rootA, childA, rootB, rootA, completed]), at);
+    const mapped = new ThreadAgentActivityMapper({} as any).allActiveRoot(allActive);
+
+    expect(allActive.allActiveCount).toBe(3);
+    expect(mapped?.children?.map(group => group.id)).toEqual(['chat:chat-a', 'chat:chat-b']);
+    expect(mapped?.children?.[0].children?.map(child => child.id)).toEqual(['root-a:0']);
+    expect(mapped?.children?.[0].children?.[0].children?.map(child => child.id)).toEqual(['child-a:0']);
+  });
+
+  it('uses conversation titles for all-active groups and sensible labels when a title is unavailable', () => {
+    const factory = new RowFactory();
+    const titled = { ...factory.create('titled:0', 'chat-a'), label: 'Titled task' };
+    const fallback = { ...factory.create('fallback:0', 'thread_abcdefgh'), label: 'Review the plan' };
+    const other = { ...factory.create('other:0', null), label: '', agentId: null };
+    const projected = new ThreadAgentActivityPresenter().projectAllActive(snapshot(1, [titled, fallback, other]), at);
+    const mapped = new ThreadAgentActivityMapper({} as any).allActiveRoot(projected, id => id === 'chat-a' ? 'Quarterly close' : undefined);
+    const groups = new Map(mapped?.children?.map(group => [group.id, group]));
+
+    expect(groups.get('chat:chat-a')).toMatchObject({ name: 'Quarterly close', initials: 'QC', usageThreadId: 'chat-a' });
+    expect(groups.get('chat:thread_abcdefgh')).toMatchObject({ name: 'Review the plan', initials: 'RT', usageThreadId: 'thread_abcdefgh' });
+    expect(groups.get('chat:thread_abcdefgh')?.name).not.toMatch(/^Chat thread_/);
+    expect(groups.get('chat:other')).toMatchObject({ name: 'Other activity', usageThreadId: null });
+  });
+
+  it('computes actionable row keys without requiring a tree projection', () => {
+    const factory = new RowFactory();
+    const row = factory.create('waiting:0', 'chat-a');
+    row.decisionIds = ['decision-1'];
+    const attention: DecisionRecord = {
+      id: 'decision-1', conversationId: 'chat-a', channel: 'chat', title: 'Approve operation',
+      kind: 'approval', status: 'pending', createdAt: at - 1, expiresAt: at + 60_000,
+      attention: 'active',
+    };
+    const keys = ThreadAgentActivityPresenter.actionableRowKeys(snapshot(1, [row]), at, [attention]);
+
+    expect(keys).toEqual(new Set(['waiting:0']));
+  });
+
+  it('keeps a finished sibling in All active while excluding it from the active count', () => {
+    // risk: a completed task in a still-running multi-task job disappears from the chart.
+    const factory = new RowFactory();
+    const finished = { ...factory.create('multi-task:0', 'chat-a'), state: 'done' as const };
+    const working = { ...factory.create('multi-task:1', 'chat-a'), state: 'working' as const };
+    const presenter = new ThreadAgentActivityPresenter();
+    const allActive = presenter.projectAllActive(snapshot(1, [finished, working]), at);
+    const mapped = new ThreadAgentActivityMapper({} as any).allActiveRoot(allActive);
+    const taskRows = mapped?.children?.[0].children ?? [];
+
+    expect(allActive.allActiveCount).toBe(1);
+    expect(allActive.agents.map(agent => agent.row.key)).toEqual(['multi-task:1']);
+    expect(taskRows.map(agent => agent.id)).toEqual(['multi-task:1', 'multi-task:0']);
+    expect(taskRows.find(agent => agent.id === 'multi-task:0')?.state).toBe('done');
+  });
+
+  it('includes terminal rows with a human-actionable decision in the active count', () => {
+    // risk: a user waiting on an agent decision loses its actionable row from All active.
+    const row = new RowFactory().create('actionable:0', 'chat-b');
+    row.threadId = 'actionable-tab';
+    row.state = 'done';
+    row.decisionIds = ['needs-human'];
+    const decision: DecisionRecord = {
+      id: 'needs-human', conversationId: 'actionable-tab', channel: 'agent', kind: 'question', status: 'pending', attention: 'active',
+      title: 'Choose?', createdAt: at - 1_000, expiresAt: at + 60_000,
+      route: {
+        authority: 'any', holderIndex: 1, holderSince: at - 500, history: [],
+        chain: [
+          { kind: 'agent', threadId: 'actionable-tab', channel: 'agent', agentId: 'worker' },
+          { kind: 'human', threadId: 'chat-b', channel: 'sulla-desktop', agentId: 'human' },
+        ],
+      },
+    };
+    const active = new ThreadAgentActivityPresenter().projectAllActive(snapshot(1, [row]), at, [decision]);
+
+    expect(active.allActiveCount).toBe(1);
+    expect(active.agents[0].urgency).toBe('needs-you');
+  });
+
+  it('publishes promptly when another chat changes its global active-agent rows', () => {
+    // risk: cross-chat active counts and the All active chart remain stale behind a quiet scoped chat.
+    vi.useFakeTimers();
+    try {
+      const factory = new RowFactory();
+      const local = { ...factory.create('local:0', 'chat-a'), state: 'parked' as const };
+      const elsewhere = factory.create('elsewhere:0', 'chat-b');
+      const initial = snapshot(1, [local, elsewhere]);
+      let published = initial;
+      const scheduler = new ThreadAgentActivitySnapshotScheduler(initial, { publish: value => { published = value } });
+      scheduler.observe(initial, 'chat-a');
+      const next = snapshot(2, [local, { ...elsewhere, state: 'done' as const }]);
+
+      scheduler.observe(next, 'chat-a');
+
+      expect(published).toBe(next);
+      scheduler.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('refuses an ambiguous child-thread match spanning multiple roots', () => {
@@ -414,8 +548,8 @@ describe('ThreadAgentActivityPresenter', () => {
     expect(mapper.runningActionStatus(second)).toMatchObject({ running: true, count: 7 });
   });
 
-  it('coalesces working snapshots to one-second updates without dropping cumulative counts', () => {
-    // risk: renderer throttling must never lose actions from cumulative snapshots
+  it('coalesces worker activity while publishing cross-chat active membership changes immediately', () => {
+    // risk: renderer throttling must retain action deltas without leaving the global active count stale.
     vi.useFakeTimers();
     try {
       const factory = new RowFactory();
@@ -457,7 +591,7 @@ describe('ThreadAgentActivityPresenter', () => {
       const unrelated = new RowFactory().create('unrelated:0', 'another-root');
       scheduler.observe(snapshot(5, [...idle.rows.map(row => ({ ...row })), unrelated]), 'root');
       vi.advanceTimersByTime(2_000);
-      expect(shown.version).toBe(4);
+      expect(shown.version).toBe(5);
       expect(clock).toBeGreaterThan(idleClock);
       scheduler.dispose();
       expect(vi.getTimerCount()).toBe(0);

@@ -587,18 +587,15 @@ export function initAgentsIpc(): void {
     return fetchThreadAgentCards(parentThreadId);
   });
 
-  // "Open in tab": show a running hidden child's thread as a chat tab.
+  // "Open in tab": show a hidden child's existing thread; completed tasks are view-only.
   ipcMain.handle('agents:open-job-in-tab', async(_event, jobId: string, parentThreadId: string, taskIndex: number): Promise<boolean> => {
     if (!jobId || !parentThreadId || typeof jobId !== 'string' || typeof parentThreadId !== 'string' || !Number.isInteger(taskIndex)) return false;
-    const job = await agentJobProvider.states.jobForWrite(jobId);
-    if (!job?.tasks[taskIndex] || !agentJobProvider.states.isLive(job, job.tasks[taskIndex])) return false;
-    const [{ promoteJobTaskToTab }, { markTaskPromoted }] = await Promise.all([
+    const [{ openHiddenTaskTab }, { markTaskPromoted }, { AgentJobTaskTabOpener }] = await Promise.all([
       import('@pkg/agent/services/AgentTabOpener'),
       import('@pkg/agent/tools/agents/jobRegistry'),
+      import('@pkg/agent/app/Services/AgentJobTaskTabOpener'),
     ]);
-    const opened = await promoteJobTaskToTab({ jobId, taskIndex, parentThreadId });
-    if (opened) await markTaskPromoted(jobId, taskIndex);
-    return opened;
+    return new AgentJobTaskTabOpener(agentJobProvider.states, openHiddenTaskTab, markTaskPromoted).open(jobId, parentThreadId, taskIndex);
   });
 
   ipcMain.handle('agents:dismiss-thread-job', async(_event, jobId: string, parentThreadId: string, taskIndex: number): Promise<boolean> => {

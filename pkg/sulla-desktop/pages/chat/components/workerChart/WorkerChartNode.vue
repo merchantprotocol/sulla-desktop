@@ -19,6 +19,7 @@
       :data-thread-id="row.agent.usageThreadId ?? ''"
       :data-state="visualState"
       :data-depth="row.depth"
+      :data-dimmed="row.agent.dimmed ? 'true' : undefined"
       :aria-label="ariaLabel"
       :aria-describedby="hovered ? popoverId : undefined"
       :aria-controls="selected ? popoverId : undefined"

@@ -37,6 +37,8 @@ export interface ThreadAgentActivitySources {
   readonly transcript?: Readonly<Ref<readonly Message[]>>;
   /** Display name of this chat's primary agent (persona name, or "Sulla"). */
   readonly primaryAgentName?: Readonly<Ref<string>>;
+  /** Resolves an all-active chat group to its human-readable conversation title. */
+  readonly resolveThreadTitle?: (threadId: string) => string | undefined;
   /** Existing thread-authorized trace-history IPC: full check-ins and messages sent to each task. */
   readonly traceHistory?: (parentThreadId: string, jobId: string, taskIndex: number) => Promise<AgentTraceHistoryData | null>;
 }
@@ -72,6 +74,9 @@ export interface ThreadAgentActivity {
    */
   setRunActive(active: boolean, rootTurnActive?: boolean): void;
   readonly chartRoot: ComputedRef<WorkerChartAgent | null>;
+  /** Cross-chat projection of live or human-actionable agents. */
+  readonly allActiveRoot: ComputedRef<WorkerChartAgent | null>;
+  readonly allActiveCount: ComputedRef<number>;
   readonly snippetTick: Readonly<Ref<WorkerChartSnippetTick | null>>;
   /** Relays each newly shown status snippet as a sequenced chart marker tick. */
   statusItemShown(event: StatusRollupShownEvent): void;
@@ -81,6 +86,7 @@ export const THREAD_AGENT_ACTIVITY_KEY: InjectionKey<ThreadAgentActivity> = Symb
 
 export function useThreadAgentActivity(sources: ThreadAgentActivitySources): ThreadAgentActivity {
   const presenter = new ThreadAgentActivityPresenter();
+  const allActivePresenter = new ThreadAgentActivityPresenter();
   const eventPresenter = new ThreadAgentActivityPresenter();
   const mapper = new ThreadAgentActivityMapper(new DetailedTraceProjection());
   const now = sources.now ?? Date.now;
@@ -117,6 +123,13 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
     projectionClockValue.value,
     sources.decisions?.value ?? [],
   ));
+  const allActiveProjection = computed(() => allActivePresenter.projectAllActive(
+    scheduledSnapshot.value,
+    projectionClockValue.value,
+    sources.decisions?.value ?? [],
+  ));
+  const allActiveCount = computed(() => allActiveProjection.value.allActiveCount);
+  const allActiveRoot = computed(() => mapper.allActiveRoot(allActiveProjection.value, sources.resolveThreadTitle));
   const actionStatus = computed(() => mapper.runningActionStatus(projection.value));
   const eventBuffer = new ThreadAgentEventBuffer();
   const eventItems = eventBuffer.items;
@@ -149,8 +162,9 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
   let runActive = true;
   const chatTurnActive = ref(false);
 
-  watch(() => [sources.threadId.value, sources.snapshot.value] as const, ([threadId, snapshot]) => {
-    snapshotScheduler.observe(snapshot, threadId);
+  watch(() => [sources.threadId.value, sources.snapshot.value, sources.decisions?.value] as const, ([threadId, snapshot, decisions]) => {
+    const actionableRowKeys = ThreadAgentActivityPresenter.actionableRowKeys(snapshot, now(), decisions ?? []);
+    snapshotScheduler.observe(snapshot, threadId, actionableRowKeys);
   }, { immediate: true, flush: 'sync' });
   watch(() => projection.value, current => {
     activityTrail.record(current.agents.map(agent => agent.row), snapshotClockValue.value);
@@ -459,6 +473,8 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
       if (!active) eventBuffer.clear();
     },
     chartRoot: computed(() => mapper.chartRoot(projection.value, sources.threadId.value, chatTurnActive.value)),
+    allActiveRoot,
+    allActiveCount,
     snippetTick,
     statusItemShown: (event: StatusRollupShownEvent) => {
       if (!event.agentId || event.threadId !== sources.threadId.value) return;

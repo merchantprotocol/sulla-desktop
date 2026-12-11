@@ -34,9 +34,12 @@ import ChatPage from '@pkg/pages/chat/ChatPage.vue';
 import { ChatController } from '@pkg/pages/chat/controller/ChatController';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
 import { LocalStoragePersister } from '@pkg/pages/chat/services/LocalStoragePersister';
+import WorkerChart from '@pkg/pages/chat/components/workerChart/WorkerChart.vue';
 import { asMessageId, type ThreadId } from '@pkg/pages/chat/types/chat';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import { AGENT_STATE_CLIENT_KEY } from '@pkg/services/agentState/AgentStateInjection';
+import EmptyState from '@pkg/pages/chat/components/empty/EmptyState.vue';
+import type { AgentStateRow, AgentStateSnapshot } from '@pkg/shared/agentState/AgentStateSnapshot';
 
 import type { ThreadState } from '@pkg/pages/chat/models/Thread';
 
@@ -68,14 +71,35 @@ function release(channel: string, value: unknown): void {
   f.pending.delete(channel);
 }
 
-function mountChat() {
+function mountChatPage(snapshot: AgentStateSnapshot = { version: 1, generatedAt: '', rows: [] }, renderChatSlot = false): VueWrapper {
   const wrapper = shallowMount(ChatPage, {
     props:  { tabId: TAB },
-    global: { provide: { [AGENT_STATE_CLIENT_KEY as symbol]: { snapshot: ref({ version: 1, generatedAt: '', rows: [] }) } } },
+    global: {
+      provide: { [AGENT_STATE_CLIENT_KEY as symbol]: { snapshot: ref(snapshot) } },
+      stubs: {
+        ChatActionToast: false,
+        ...(renderChatSlot ? { ChatArtifactPane: { template: '<div><slot name="chat" /></div>' } } : {}),
+      },
+    },
   }) as VueWrapper;
   mounted.push(wrapper);
+  return wrapper;
+}
+
+function mountChat(snapshot?: AgentStateSnapshot) {
+  const wrapper = mountChatPage(snapshot);
   const provides = (wrapper.vm as unknown as { $: { provides: Record<symbol, unknown> } }).$.provides;
   return () => provides[ChatControllerKey as symbol] as ChatController;
+}
+
+function activeElsewhere(): AgentStateRow {
+  return {
+    key: 'outside:0', jobId: 'outside', taskIndex: 0, parentJobId: null, parentTaskIndex: null,
+    rootThreadId: 'outside-chat', threadId: null, depth: 0, agentId: 'codex-sol-worker', label: 'Outside worker',
+    visibility: 'hidden', state: 'working', stateReason: null, killedByHuman: false, waitingOnChildren: 0,
+    startedAt: '2026-12-10T00:00:00.000Z', endedAt: null, lastActivityAt: '2026-12-10T00:00:01.000Z',
+    actionCount: 0, lastCheckinAt: null, lastCheckinSummary: null, canMessage: true, canStop: true, canOpen: true,
+  };
 }
 
 const loads = () => vi.mocked(ipcRenderer.invoke).mock.calls.filter(([channel]) => channel === 'chat-messages:load').length;
@@ -222,5 +246,96 @@ describe('write provenance of a tail-only browser-cache view', () => {
     await flushPromises();
     controller().renameThread('Fresh');
     expect(saves().at(-1)).not.toHaveProperty('partialHistory');
+  });
+});
+
+describe('ChatPage empty state with cross-chat agent activity', () => {
+  it('keeps EmptyState mounted while the all-active chart is available', async() => {
+    const page = mountChatPage({ version: 1, generatedAt: new Date().toISOString(), rows: [activeElsewhere()] }, true);
+    await flushPromises();
+
+    expect(page.findComponent(EmptyState).exists()).toBe(true);
+    expect(page.findComponent({ name: 'WorkerChart' }).exists()).toBe(true);
+    expect(page.findComponent({ name: 'Transcript' }).exists()).toBe(false);
+  });
+});
+
+describe('ChatPage worker-chart navigation', () => {
+  it('opens a completed hidden-worker row with the opener before trying any fallback', async() => {
+    const active = activeElsewhere();
+    const completed = {
+      ...active, key: 'shared-job:0', jobId: 'shared-job', taskIndex: 0, parentThreadId: 'parent-thread',
+      threadId: 'completed-thread', label: 'Completed task', state: 'done' as const, canStop: false, canOpen: false,
+      endedAt: '2026-12-10T00:00:02.000Z',
+    };
+    f.responses.set('agents:open-job-in-tab', true);
+    const page = mountChatPage({ version: 1, generatedAt: new Date().toISOString(), rows: [active, completed] }, true);
+    const listener = vi.fn();
+    window.addEventListener('sulla:navigate-tab', listener);
+    try {
+      await flushPromises();
+      const chart = page.findComponent(WorkerChart);
+      expect(chart.exists()).toBe(true);
+      chart.vm.$emit('open-agent', { agentId: 'shared-job:0' });
+      await flushPromises();
+
+      expect(ipcRenderer.invoke).toHaveBeenCalledWith('agents:open-job-in-tab', 'shared-job', 'parent-thread', 0);
+      expect(listener).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener('sulla:navigate-tab', listener);
+    }
+  });
+
+  it('opens a group header through its persona-tab backend-thread key without corrupting chat:tab', async() => {
+    const backendThreadId = 'backend-graph-1';
+    const tabId = 'backend-tab';
+    localStorage.setItem(`chat_threadId_sulla-desktop_${ tabId }`, backendThreadId);
+    const row = { ...activeElsewhere(), rootThreadId: backendThreadId };
+    const page = mountChatPage({ version: 1, generatedAt: new Date().toISOString(), rows: [row] }, true);
+    let openedTab: string | undefined;
+    const listener = (event: Event): void => { openedTab = (event as CustomEvent<{ tabId: string }>).detail.tabId };
+    window.addEventListener('sulla:navigate-tab', listener);
+    try {
+      await flushPromises();
+      const chart = page.findComponent(WorkerChart);
+      expect(chart.exists()).toBe(true);
+      chart.vm.$emit('open-agent', { agentId: `chat:${ backendThreadId }` });
+      await flushPromises();
+
+      expect(openedTab).toBe(tabId);
+      expect(localStorage.getItem(`chat:tab:${ tabId }`)).toBeNull();
+    } finally {
+      window.removeEventListener('sulla:navigate-tab', listener);
+    }
+  });
+
+  it('shows visible feedback when a completed-row opener and backend-tab lookup miss', async() => {
+    const row = {
+      ...activeElsewhere(), key: 'missing-job:0', jobId: 'missing-job', taskIndex: 0,
+      parentThreadId: 'parent-thread', threadId: 'backend-thread-missing', state: 'done' as const,
+      canStop: false, canOpen: false,
+    };
+    const noThread = { ...row, key: 'no-thread-job:0', jobId: 'no-thread-job', threadId: null };
+    const live = activeElsewhere();
+    f.responses.set('agents:open-job-in-tab', false);
+    f.responses.set('chat-messages:load', null);
+    const page = mountChatPage({ version: 1, generatedAt: new Date().toISOString(), rows: [live, row, noThread] }, true);
+    await flushPromises();
+
+    const chart = page.findComponent(WorkerChart);
+    expect(page.find('[role="status"]').exists()).toBe(false);
+    chart.vm.$emit('open-agent', { agentId: 'missing-job:0' });
+    await flushPromises();
+
+    expect(ipcRenderer.invoke).toHaveBeenCalledWith('agents:open-job-in-tab', 'missing-job', 'parent-thread', 0);
+    expect(page.find('[role="status"]').exists()).toBe(true);
+
+    chart.vm.$emit('open-agent', { agentId: 'no-thread-job:0' });
+    await flushPromises();
+    expect(page.find('[role="status"]').exists()).toBe(true);
+
+    chart.vm.$emit('open-agent', { agentId: 'chat:missing-root-thread' });
+    await flushPromises();
+    expect(page.find('[role="status"]').exists()).toBe(true);
   });
 });

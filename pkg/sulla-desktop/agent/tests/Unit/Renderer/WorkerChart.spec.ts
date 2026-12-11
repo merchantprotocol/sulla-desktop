@@ -51,10 +51,16 @@ function mountChart(root: WorkerChartAgent = sampleTree(), chatColumnWidth = 1_0
   return wrapper;
 }
 
-function createController(root: WorkerChartAgent): { controller: WorkerChartController; setRoot: (value: WorkerChartAgent) => void } {
+function createController(root: WorkerChartAgent, allActiveRoot: WorkerChartAgent | null = null): {
+  controller: WorkerChartController;
+  setRoot: (value: WorkerChartAgent) => void;
+  setAllActiveRoot: (value: WorkerChartAgent | null) => void;
+} {
   const rootValue = ref<WorkerChartAgent | null>(root);
+  const allActiveRootValue = ref<WorkerChartAgent | null>(allActiveRoot);
   const sources = {
     root: computed(() => rootValue.value),
+    allActiveRoot: computed(() => allActiveRootValue.value),
     chatColumnWidth: computed(() => 1_000),
     snippetTick: computed(() => null),
     instanceId: 'controller-test',
@@ -63,7 +69,11 @@ function createController(root: WorkerChartAgent): { controller: WorkerChartCont
   const interaction = new WorkerChartOverlayController(sources);
   const controller = new WorkerChartController(sources, new WorkerChartLayout(), new WorkerChartGeometry(),
     new WorkerChartActivityBuckets(), new WorkerChartTimeFormatter(), interaction);
-  return { controller, setRoot: value => { rootValue.value = value } };
+  return {
+    controller,
+    setRoot: value => { rootValue.value = value },
+    setAllActiveRoot: value => { allActiveRootValue.value = value },
+  };
 }
 
 afterEach(() => {
@@ -161,8 +171,83 @@ describe('WorkerChart', () => {
     expect(document.body.querySelector('[role="dialog"][aria-label="Worker chart"]')).toBeNull();
   });
 
-  it('renders every agent in a wide fan-out and keeps a finished agent until the linger delay ends', async () => {
-    // risk: agent visibility — every child needs its own row; completed rows retain their existing linger window
+  it('keeps the narrow empty gutter reachable and toggles to grouped all-active agents', async() => {
+    // risk: active work in other chats has no reachable entry point when this chat is empty.
+    const allActiveRoot: WorkerChartAgent = {
+      id: 'all-active', name: 'All active', initials: 'A', state: 'idle', children: [
+        { id: 'chat:other-chat', name: 'Chat other-chat', initials: 'C', state: 'idle', children: [
+          { id: 'worker-other:0', name: 'Other chat worker', initials: 'OW', state: 'working' },
+        ] },
+      ],
+    };
+    const wrapper = mount(WorkerChart, {
+      props: { root: null, allActiveRoot, allActiveCount: 1, chatColumnWidth: 899 },
+      attachTo: document.body,
+    });
+    wrappers.push(wrapper);
+
+    expect(wrapper.find('aside.worker-chart').exists()).toBe(true);
+    const elsewhere = wrapper.get('.worker-chart__elsewhere-pill');
+    expect(elsewhere.attributes('data-count')).toBe('1');
+    await elsewhere.trigger('click');
+    await nextTick();
+    expect(document.body.querySelector('[data-agent-id="worker-other:0"]')).not.toBeNull();
+    expect(document.body.querySelector('.worker-chart__scope-all')?.getAttribute('aria-pressed')).toBe('true');
+
+    document.body.querySelector<HTMLButtonElement>('.worker-chart__scope-chat')?.click();
+    await nextTick();
+    expect(document.body.querySelector('[data-agent-id="worker-other:0"]')).toBeNull();
+  });
+
+  it('keeps This chat reachable if the global active scope empties after switching', async() => {
+    // risk: an empty global projection unmounts the chart before the user can return to their chat.
+    const wrapper = mount(WorkerChart, {
+      props: {
+        root: sampleTree(), allActiveRoot: { id: 'all-active', name: 'All active', initials: 'A', state: 'idle' },
+        allActiveCount: 1, chatColumnWidth: 1_000,
+      },
+      attachTo: document.body,
+    });
+    wrappers.push(wrapper);
+
+    await wrapper.get('.worker-chart__scope-all').trigger('click');
+    await wrapper.setProps({ allActiveRoot: null, allActiveCount: 0 });
+    await nextTick();
+
+    expect(wrapper.find('aside.worker-chart').exists()).toBe(true);
+    expect(wrapper.get('.worker-chart__scope-chat').attributes('aria-pressed')).toBe('true');
+    expect(wrapper.find('[data-agent-id="worker-1"]').exists()).toBe(true);
+  });
+
+  it('moves completed branches into a collapsed section while keeping active same-job siblings dimmed', async() => {
+    // risk: finished tasks vanish from inspection while completed task siblings are still running.
+    const wrapper = mountChart({
+      id: 'root', name: 'Sulla', initials: 'S', state: 'working', children: [
+        { id: 'finished:0', jobId: 'multi-task', taskIndex: 0, name: 'Finished sibling', initials: 'FS', state: 'done' },
+        { id: 'active:1', jobId: 'multi-task', taskIndex: 1, name: 'Active sibling', initials: 'AS', state: 'working' },
+        { id: 'completed-only:0', jobId: 'finished-job', taskIndex: 0, name: 'Completed job', initials: 'CJ', state: 'failed', usageThreadId: 'completed-tab' },
+      ],
+    });
+
+    vi.advanceTimersByTime(10_000);
+    await nextTick();
+
+    expect(wrapper.get('[data-agent-id="finished:0"]').attributes('data-dimmed')).toBe('true');
+    expect(wrapper.get('.worker-chart__completed-toggle').attributes('data-count')).toBe('1');
+    expect(wrapper.get('.worker-chart__completed-toggle').attributes('aria-expanded')).toBe('false');
+    expect(wrapper.find('[data-agent-id="completed-only:0"]').exists()).toBe(false);
+
+    await wrapper.get('.worker-chart__completed-toggle').trigger('click');
+    await nextTick();
+    await wrapper.get('[data-agent-id="completed-only:0"]').trigger('click');
+    await nextTick();
+    expect(document.body.querySelector('.worker-chart__popover')).not.toBeNull();
+    document.body.querySelector<HTMLButtonElement>('.worker-chart__open')?.click();
+    expect(wrapper.emitted('open-agent')).toEqual([[{ agentId: 'completed-only:0' }]]);
+  });
+
+  it('renders every agent in a wide fan-out and moves finished agents to Completed after the linger delay', async () => {
+    // risk: agent visibility — finished rows must remain inspectable after their brief active-tree linger.
     const children: WorkerChartAgent[] = ['a', 'b', 'c', 'd', 'e', 'f'].map((id): WorkerChartAgent => ({
       id: `worker-${id}`, name: `Worker ${id}`, initials: id.toUpperCase(), state: id === 'f' ? 'done' : 'working',
     }));
@@ -182,6 +267,76 @@ describe('WorkerChart', () => {
     vi.advanceTimersByTime(1);
     await nextTick();
     expect(ids()).toEqual(['root', 'worker-a', 'worker-b', 'worker-c', 'worker-d', 'worker-e']);
+    expect(wrapper.get('.worker-chart__completed-toggle').attributes('data-count')).toBe('1');
+    expect(wrapper.get('.worker-chart__completed-toggle').attributes('aria-expanded')).toBe('false');
+    expect(wrapper.find('[data-agent-id="worker-f"]').exists()).toBe(false);
+    await wrapper.get('.worker-chart__completed-toggle').trigger('click');
+    await nextTick();
+    expect(ids()).toContain('worker-f');
+  });
+
+  it('immediately shelves an old completion and preserves that collapsed state across scope switches', async() => {
+    // risk: reopening a chat briefly expands an already-finished job, and scope changes restart its linger timer.
+    const root: WorkerChartAgent = {
+      id: 'root', name: 'Sulla', initials: 'S', state: 'working', children: [
+        { id: 'finished-old', name: 'Finished worker', initials: 'FW', state: 'done', finishedAt: fixedNow - 20 * 60_000 },
+      ],
+    };
+    const allActiveRoot: WorkerChartAgent = {
+      id: 'all-active', name: 'All active', initials: 'A', state: 'idle', children: [
+        { id: 'chat:elsewhere', name: 'Elsewhere', initials: 'E', state: 'idle', children: [
+          { id: 'elsewhere-worker', name: 'Elsewhere worker', initials: 'EW', state: 'working' },
+        ] },
+      ],
+    };
+    const wrapper = mount(WorkerChart, {
+      props: { root, allActiveRoot, allActiveCount: 1, chatColumnWidth: 1_000 },
+      attachTo: document.body,
+    });
+    wrappers.push(wrapper);
+    await nextTick();
+
+    expect(wrapper.find('[data-agent-id="finished-old"]').exists()).toBe(false);
+    expect(wrapper.get('.worker-chart__completed-toggle').attributes('data-count')).toBe('1');
+    expect(wrapper.get('.worker-chart__completed-toggle').attributes('aria-expanded')).toBe('false');
+
+    await wrapper.get('.worker-chart__scope-all').trigger('click');
+    await nextTick();
+    await wrapper.get('.worker-chart__scope-chat').trigger('click');
+    await nextTick();
+
+    expect(wrapper.find('[data-agent-id="finished-old"]').exists()).toBe(false);
+    expect(wrapper.get('.worker-chart__completed-toggle').attributes('data-count')).toBe('1');
+    expect(wrapper.get('.worker-chart__completed-toggle').attributes('aria-expanded')).toBe('false');
+  });
+
+  it('prunes a collapsed completion only after it leaves both thread and all-active roots', async() => {
+    // risk: aged-out terminal rows accumulating in the collapse set across a long-lived chart.
+    const finished: WorkerChartAgent = {
+      id: 'finished-old', name: 'Finished worker', initials: 'FW', state: 'done', finishedAt: fixedNow - 20 * 60_000,
+    };
+    const root: WorkerChartAgent = { id: 'root', name: 'Sulla', initials: 'S', state: 'working', children: [finished] };
+    const allActiveRoot: WorkerChartAgent = {
+      id: 'all-active', name: 'All active', initials: 'A', state: 'idle', children: [finished],
+    };
+    const fixture = createController(root, allActiveRoot);
+    try {
+      expect(fixture.controller.collapsedDoneIds.value.has('finished-old')).toBe(true);
+
+      fixture.setRoot({ ...root, children: [] });
+      await nextTick();
+      expect(fixture.controller.collapsedDoneIds.value.has('finished-old')).toBe(true);
+
+      fixture.setAllActiveRoot({ id: 'all-active', name: 'All active', initials: 'A', state: 'idle' });
+      await nextTick();
+      expect(fixture.controller.collapsedDoneIds.value.has('finished-old')).toBe(false);
+
+      fixture.setRoot({ ...root, children: [{ ...finished, finishedAt: fixedNow }] });
+      await nextTick();
+      expect(fixture.controller.collapsedDoneIds.value.has('finished-old')).toBe(false);
+    } finally {
+      fixture.controller.unmount();
+    }
   });
 
   it('animates the marker belonging to the agent that reported a snippet tick', async () => {

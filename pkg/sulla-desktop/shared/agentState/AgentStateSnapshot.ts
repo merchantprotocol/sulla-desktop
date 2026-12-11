@@ -32,6 +32,8 @@ export interface AgentStateRow extends ResultTracking {
  /** Job/task that launched this one; null for agents launched straight from a chat. */
  parentJobId: string | null;
  parentTaskIndex: number | null;
+ /** Direct parent chat thread that launched this job. */
+ parentThreadId?: string | null;
  /** The chat thread at the top of the tree (the orchestrator's chat). */
  rootThreadId: string | null;
  /** This task's own thread, when it has one (tab or hidden graph). */
