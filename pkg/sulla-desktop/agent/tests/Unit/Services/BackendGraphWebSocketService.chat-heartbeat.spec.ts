@@ -413,7 +413,27 @@ describe('backend chat-heartbeat dispatch', () => {
     await f.sendHuman(channel);
     await vi.advanceTimersByTimeAsync(0);
     // The websocket handler starts the real turn asynchronously; finish that dispatch before checking completion acknowledgements.
-    await Promise.all([...((f.service as any).dispatchedRuns as Set<Promise<unknown>>)]);
+    // Switch to real timers so a hung dispatch cannot stall behind this suite's fake clock.
+    const dispatchedRuns = [...((f.service as any).dispatchedRuns as Set<Promise<unknown>>)
+    const fakeNow = Date.now();
+    let runWaitTimeout: ReturnType<typeof setTimeout> | undefined;
+    vi.useRealTimers();
+    try {
+      await Promise.race([
+        Promise.allSettled(dispatchedRuns),
+        new Promise<never>((_, reject) => {
+          runWaitTimeout = setTimeout(() => {
+            const error = new Error('Timed out waiting for dispatched chat runs to settle');
+            error.name = 'DispatchedRunsTimeoutError';
+            reject(error);
+          }, 5_000);
+        }),
+      ]);
+    } finally {
+      if (runWaitTimeout) clearTimeout(runWaitTimeout);
+      vi.useFakeTimers();
+      vi.setSystemTime(fakeNow);
+    }
     expect(f.execute).toHaveBeenCalledTimes(1);
     expect(consumed).toEqual([[expect.objectContaining(completion)]]);
     expect(f.firstDelivered).toHaveBeenCalledExactlyOnceWith('child', 0, expect.any(Number));
