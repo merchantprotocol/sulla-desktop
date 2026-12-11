@@ -344,7 +344,31 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test -n "$SULLA_AGENT_TEST_PLAN"
-          yarn test:pr --shard=${{ matrix.shard }}/4 --reporter=default --reporter=github-actions --reporter=./scripts/pr-shard-telemetry.mjs --reporter=json --outputFile="$SULLA_VITEST_REPORT" --exclude=pkg/sulla-desktop/agent/tests/Unit/Services/BackendGraphWebSocketService.chat-heartbeat.spec.ts
+          set -o pipefail
+          yarn test:pr --shard=${{ matrix.shard }}/4 --reporter=default --reporter=github-actions --reporter=./scripts/pr-shard-telemetry.mjs --reporter=json --outputFile="$SULLA_VITEST_REPORT" --exclude=pkg/sulla-desktop/agent/tests/Unit/Services/BackendGraphWebSocketService.chat-heartbeat.spec.ts 2>&1 | tee "$RUNNER_TEMP/shard-output.log"
+      - name: TEMP DIAGNOSTIC shard output tail as annotations
+        if: failure()
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync, existsSync } from 'node:fs';
+          const path = `${process.env.RUNNER_TEMP}/shard-output.log`;
+          const raw = existsSync(path) ? readFileSync(path, 'utf8') : '(no shard output log)';
+          const lines = raw.replace(/\u001b\[[0-9;]*m/g, '').split(/\r?\n/).filter(line => !line.startsWith('::'));
+          const tail = lines.slice(-280);
+          const esc = value => value.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+          for (let index = 0; index < 7; index += 1) {
+            const chunk = tail.slice(index * 40, index * 40 + 40);
+            if (chunk.length) process.stdout.write(`::warning title=DIAG shard output ${index + 1}/7::${esc(chunk.join('\n'))}\n`);
+          }
+          const reportPath = `${process.env.RUNNER_TEMP}/use-case-diagnostics-${process.env.SHARD}.json`;
+          if (existsSync(reportPath)) {
+            const report = JSON.parse(readFileSync(reportPath, 'utf8'));
+            const rows = (report.testResults ?? []).map(file => `${file.status} ${file.name} ${String(file.message ?? '').slice(0, 600)} failed=${(file.assertionResults ?? []).filter(a => a.status === 'failed').map(a => a.fullName).join(' | ').slice(0, 600)}`);
+            process.stdout.write(`::warning title=DIAG vitest json::${esc([`success=${report.success} numFailedTests=${report.numFailedTests} numFailedTestSuites=${report.numFailedTestSuites} numRuntimeErrorTestSuites=${report.numRuntimeErrorTestSuites}`, ...rows].join('\n'))}\n`);
+          }
+          NODE
+        env:
+          SHARD: ${{ matrix.shard }}
       - name: Full diagnostics for failing Use Case specs
         if: always()
         env:
