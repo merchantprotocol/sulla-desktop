@@ -359,6 +359,12 @@ export class AgentProviderWorkspaceLayoutPolicy {
     return `provider:${ provider }`;
   }
 
+  /** Pre-migration keys whose persisted marker still identifies an existing session's workspace alias. */
+  private static legacySessionKeys(sessionKey: string): readonly string[] {
+    if (sessionKey === 'antigravity') return ['provider:antigravity'];
+    return [];
+  }
+
   resolve(input: ProviderWorkspaceSelectionInput): Promise<ProviderWorkspaceSelection> {
     const candidate = this.workspaceResolver.resolve(input.agentId, input.storageWorkspacePath);
     const cacheKey = `${ input.metadataRoot ?? ''}\0${ input.sessionKey }\0${ candidate.storageWorkspacePath }\0${ candidate.providerWorkspacePath }\0${ Number(input.hasExistingSession) }`;
@@ -391,14 +397,34 @@ export class AgentProviderWorkspaceLayoutPolicy {
     }
 
     let existingMarker: string | undefined;
+    let matchedLegacyKey = false;
     try {
       existingMarker = await this.markerStore.read(metadataRoot, input.sessionKey);
+      if (existingMarker === undefined) {
+        for (const legacyKey of AgentProviderWorkspaceLayoutPolicy.legacySessionKeys(input.sessionKey)) {
+          const legacyMarker = await this.markerStore.read(metadataRoot, legacyKey);
+          if (legacyMarker !== undefined) {
+            existingMarker = legacyMarker;
+            matchedLegacyKey = true;
+            break;
+          }
+        }
+      }
     } catch (error) {
       if (input.hasExistingSession) throw error;
       this.onMarkerFailure(error);
       return this.legacy(candidate);
     }
-    if (existingMarker === marker) return { ...candidate, layout: 'agent-alias-v1' };
+    if (existingMarker === marker) {
+      if (matchedLegacyKey) {
+        try {
+          await this.markerStore.write(metadataRoot, input.sessionKey, marker);
+        } catch (error) {
+          this.onMarkerFailure(error);
+        }
+      }
+      return { ...candidate, layout: 'agent-alias-v1' };
+    }
     if (input.hasExistingSession) {
       if (existingMarker !== undefined) throw new Error('Provider workspace layout marker does not match the persisted session');
       return this.legacy(candidate);
