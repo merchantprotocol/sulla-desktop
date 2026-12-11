@@ -245,4 +245,23 @@ describe('AgentCompletionRecoveryService', () => {
     }
     expect(provider.recovery.isRunning()).toBe(false);
   });
+
+  it('propagates detachedFromParentJob when replaying completions for children of a reused completed chat', async() => {
+    // risk: restart recovery loses the detached-parent flag and handleCompletionWake drops the child result on the reused tab.
+    const inbox = new AgentCompletionInboxService(new CompletionIdleDispatcher(), new CompletionFormatter(8_000));
+    const completion = result('recovered detached');
+    const source = {
+      getPendingCompletions: vi.fn().mockResolvedValue([{
+        jobId: 'job-detached-recovery', status: 'completed', createdAt: 1, finishedAt: 10, taskCount: 1,
+        tasks: [{ completion, returnedAt: 10 }], results: [completion],
+        parentChannel: 'account-manager', parentThreadId: 'reused-tab', parentJobDetached: true,
+      }]),
+    };
+
+    await new AgentCompletionRecoveryService(source as any, inbox, undefined, () => 100).recover();
+
+    expect(inbox.take('account-manager', 'reused-tab')).toEqual([expect.objectContaining({
+      jobId: 'job-detached-recovery', taskIndex: 0, detachedFromParentJob: true,
+    })]);
+  });
 });

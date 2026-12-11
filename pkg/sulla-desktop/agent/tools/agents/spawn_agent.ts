@@ -34,6 +34,7 @@ import {
   updateJobTask,
 } from './jobRegistry';
 import { agentJobLifecycle } from '../../services/AgentJobLifecycleService';
+import { AgentJobTaskStatusPolicy } from '../../services/AgentJobTaskStatusPolicy';
 import { agentWaitProvider } from '../../services/AgentWaitServices';
 import { AgentWaitRequest } from '../../services/AgentWaitRequest';
 import { DelegatedTurnSettlementPolicy, MissingContractAfterReminderError } from '../../services/DelegatedTurnSettlementPolicy';
@@ -155,7 +156,10 @@ export function taskGraphAgentChannel(task: Pick<SpawnTask, 'agentId' | 'agentNa
   return taskAgentSelector(task as SpawnTask) || (typeof task.model === 'string' && task.model.trim() ? 'sulla-desktop' : parentChannel);
 }
 
-type ParentTaskLookup = (threadId: string) => Promise<{ job: { parentThreadId?: string }; taskIndex: number } | undefined>;
+type ParentTaskLookup = (threadId: string) => Promise<{
+  job: { parentThreadId?: string; parentJobDetached?: boolean; status?: string; tasks?: Array<{ status?: string }> };
+  taskIndex: number;
+} | undefined>;
 
 /** Carries browser identity through delegated state, resolving legacy parents through the saved job lineage. */
 export class SpawnAgentBrowserIdentity {
@@ -180,7 +184,13 @@ export class SpawnAgentBrowserIdentity {
     while (cursor && !visited.has(cursor)) {
       visited.add(cursor);
       const parentTask = await findTask(cursor);
+      const ownerTask = parentTask?.job.tasks?.[parentTask.taskIndex];
+      if (parentTask && ownerTask?.status && parentTask.job.status &&
+        new AgentJobTaskStatusPolicy().isCompletedDelegatedOwner(parentTask.job.status, ownerTask.status)) {
+        return cursor;
+      }
       const parentThread = this.firstText(parentTask?.job.parentThreadId);
+      if (parentTask?.job.parentJobDetached && parentThread) return parentThread;
       if (!parentThread || visited.has(parentThread)) {
         // Legacy worker metadata can still carry its direct manager thread even
         // after the durable job row was pruned. Prefer it only when the first

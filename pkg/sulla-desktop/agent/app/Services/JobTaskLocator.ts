@@ -52,12 +52,13 @@ export class JobTaskLocator extends Service {
   }
 
   async isAncestorThread(job: AgentJob, callerThreadId: string): Promise<boolean> {
-    let parentThread = job.parentThreadId;
+    let current: AgentJob | undefined = job;
     const seen = new Set<string>();
-    while (parentThread && !seen.has(parentThread)) {
-      if (parentThread === callerThreadId) return true;
-      seen.add(parentThread);
-      parentThread = (await this.findTaskByThread(parentThread))?.job.parentThreadId;
+    while (current?.parentThreadId && !seen.has(current.parentThreadId)) {
+      if (current.parentThreadId === callerThreadId) return true;
+      if (current.parentJobDetached) return false;
+      seen.add(current.parentThreadId);
+      current = (await this.findTaskByThread(current.parentThreadId))?.job;
     }
     return false;
   }

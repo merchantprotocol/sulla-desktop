@@ -204,4 +204,17 @@ describe('check_agent_jobs stall evidence', () => {
 
     expect(JSON.parse(checked.responseString).tasks[0].cliStallEvidence).toEqual(evidence);
   });
+
+  it('isolates detached children of a reused completed delegated chat from the old root lineage', () => {
+    // risk: a reused completed delegated chat leaks new children into the historical root or inherits the finished parent job.
+    const oldOwner: AgentJob = { ...job('old-owner', 'old-root', [{ ...task('reused-tab'), status: 'completed' }], 100), status: 'completed', finishedAt: 200 };
+    const detachedChild: AgentJob = { ...job('detached-child', 'reused-tab', [task('child-tab')], 300), parentJobDetached: true };
+    const grandchild: AgentJob = job('detached-grandchild', 'child-tab', [task('grandchild-tab')], 400);
+    const index = new AgentLineageIndex([oldOwner, detachedChild, grandchild]);
+
+    expect(index.lineage(detachedChild)).toEqual({ parentJobId: null, parentTaskIndex: null, rootThreadId: 'reused-tab' });
+    expect(index.lineage(grandchild)).toEqual({ parentJobId: 'detached-child', parentTaskIndex: 0, rootThreadId: 'reused-tab' });
+    expect(index.descendants('reused-tab').map(item => item.jobId)).toEqual(['detached-child', 'detached-grandchild']);
+    expect(index.descendants('old-root').map(item => item.jobId)).toEqual(['old-owner']);
+  });
 });

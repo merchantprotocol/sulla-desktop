@@ -172,21 +172,30 @@ export class ThreadAgentActivitySnapshotScheduler {
     if (!threadId) return [];
     const builder = new AgentTreeBuilder(snapshot.rows);
     const rootRows = snapshot.rows.filter(row => row.rootThreadId === threadId);
-    if (rootRows.length) return builder.flatten(builder.forThread(threadId)).map(node => node.row);
+    if (rootRows.length) {
+      const fromRoot = builder.flatten(builder.forThread(threadId)).map(node => node.row);
+      const seen = new Set(fromRoot.map(row => row.key));
+      const extraDirect = builder.flatten(builder.forParentThread(threadId)).map(node => node.row).filter(row => !seen.has(row.key));
+      return extraDirect.length ? [...fromRoot, ...extraDirect] : fromRoot;
+    }
 
     const matches = snapshot.rows.filter(row => row.threadId === threadId && row.rootThreadId !== null);
-    const rootIds = [...new Set(matches.map(row => row.rootThreadId!))];
-    if (rootIds.length !== 1 || !matches.length) return [];
+    if (matches.length > 0) {
+      const rootIds = [...new Set(matches.map(row => row.rootThreadId!))];
+      if (rootIds.length !== 1) return [];
 
-    const matchingKeys = new Set(matches.map(row => row.key));
-    const rows: AgentStateRow[] = [];
-    const collect = (node: AgentTreeNode, inMatchedSubtree = false): void => {
-      const include = inMatchedSubtree || matchingKeys.has(node.row.key);
-      if (include) rows.push(node.row);
-      for (const child of node.children) collect(child, include);
-    };
-    for (const node of builder.forThread(rootIds[0])) collect(node);
-    return rows;
+      const matchingKeys = new Set(matches.map(row => row.key));
+      const rows: AgentStateRow[] = [];
+      const collect = (node: AgentTreeNode, inMatchedSubtree = false): void => {
+        const include = inMatchedSubtree || matchingKeys.has(node.row.key);
+        if (include) rows.push(node.row);
+        for (const child of node.children) collect(child, include);
+      };
+      for (const node of builder.forThread(rootIds[0])) collect(node);
+      return rows;
+    }
+
+    return builder.flatten(builder.forParentThread(threadId)).map(node => node.row);
   }
 
   private stop(): void {

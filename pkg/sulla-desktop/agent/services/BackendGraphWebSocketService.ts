@@ -1350,14 +1350,21 @@ export class BackendGraphWebSocketService {
     void parkedAgentRehydrator.isTerminalDelegatedThread(threadId).then(async(terminal) => {
       // A human stop is final. Child results remain readable and durably
       // undelivered, but must never resurrect the stopped parent thread.
-      // Drop the in-memory claim so a later recovery enqueue is not discarded as a duplicate.
+      // Only children explicitly detached onto a reused completed chat may wake it;
+      // drop the in-memory claim for blocked entries so a later recovery enqueue is not discarded.
+      let wakeEntries = entries;
+      let reusedCompletedOwnerAgentId = '';
       if (terminal) {
-        for (const entry of entries) releaseAgentCompletionClaim(entry);
-        return;
+        const resolved = await this.detachedCompletionEntries(threadId, entries);
+        wakeEntries = resolved.entries;
+        reusedCompletedOwnerAgentId = resolved.ownerAgentId;
+        const wakeSet = new Set(wakeEntries);
+        for (const entry of entries) if (!wakeSet.has(entry)) releaseAgentCompletionClaim(entry);
+        if (!wakeEntries.length) return;
       }
       const parked = await parkedAgentRehydrator.resolve(threadId);
-      const threadAgentId = String((delegated?.state.metadata as any)?.agentId || parked?.agentId || '').trim() || undefined;
-      for (const entry of entries) {
+      const threadAgentId = String((delegated?.state.metadata as any)?.agentId || parked?.agentId || reusedCompletedOwnerAgentId || '').trim() || undefined;
+      for (const entry of wakeEntries) {
         await this.dispatchToAgent(channelId, triggerType, '', threadId, undefined, threadAgentId, 'system', {
           source: 'sub_agent_completion', inputProducerId: CompletionKey.inputProducerId(entry),
           completionEntries: [entry], renderCompletionEntries: true,
@@ -1370,6 +1377,28 @@ export class BackendGraphWebSocketService {
       console.error('[BackendGraphWS] Failed to dispatch completion batch:', err);
 
     });
+  }
+
+  private async detachedCompletionEntries(
+    threadId: string,
+    entries: PendingCompletion[],
+  ): Promise<{ entries: PendingCompletion[]; ownerAgentId: string }> {
+    const owner = await agentJobProvider.jobs.findByTaskThread(threadId);
+    if (owner && (owner.status === 'stopped' || owner.status === 'failed')) return { entries: [], ownerAgentId: '' };
+    const ownerTask = owner?.tasks.find(candidate => candidate.threadId === threadId);
+    if (ownerTask && (ownerTask.status === 'stopped' || ownerTask.status === 'error' || ownerTask.status === 'lost')) {
+      return { entries: [], ownerAgentId: '' };
+    }
+    const eligible: PendingCompletion[] = [];
+    for (const entry of entries) {
+      if (entry.detachedFromParentJob) {
+        eligible.push(entry);
+        continue;
+      }
+      const child = await agentJobProvider.jobs.job(entry.jobId).catch(() => undefined);
+      if (child?.parentJobDetached) eligible.push(entry);
+    }
+    return { entries: eligible, ownerAgentId: String(ownerTask?.agentId || '').trim() };
   }
 
   async drain(): Promise<void> {
@@ -2714,7 +2743,11 @@ export class BackendGraphWebSocketService {
       // Keep completion claims owned while the graph runs. Active steers are
       // acknowledged by their provider-boundary callback; ordinary completion
       // inputs are committed only after the graph actually consumes them.
-      for (const entry of decisionTurn ? [] : this.claimedCompletionEntries(state, metadata)) {
+      for (const entry of decisionTurn ? [] : [
+        ...this.claimedCompletionEntries(state, metadata),
+        ...(separateCompletionInputs ? (regularCompletions ?? []) : []),
+        ...deferredStalls,
+      ]) {
         completionConsumption.recordInjected([entry]);
       }
       if (metadata?.source !== 'sub_agent_completion') setCompletionInboxStopped(channelId, threadId, false);

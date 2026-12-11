@@ -133,4 +133,56 @@ describe('orphaned child job delivery', () => {
     expect(deliveryEffects.send).not.toHaveBeenCalled();
     expect(deliveryEffects.enqueueAgentCompletion).not.toHaveBeenCalled();
   });
+
+  it('delivers a detached child directly to its reused completed chat instead of orphaning it onto the old job', async() => {
+    // risk: a child launched from a reused completed delegated chat gets captured as an orphan and never wakes the active tab.
+    deliveryEffects.enqueueAgentCompletion.mockReset();
+    deliveryEffects.enqueueAgentCompletion.mockResolvedValue(true);
+    deliveryEffects.send.mockClear();
+    const completedOwner: AgentJob = {
+      jobId: 'completed-owner', status: 'completed', createdAt: 1, finishedAt: 10, taskCount: 1, results: [],
+      parentChannel: 'sulla-desktop', parentThreadId: 'old-root-thread',
+      tasks: [{ agentId: 'account-manager', label: 'old task', prompt: 'old', status: 'completed', threadId: 'reused-tab' }],
+    };
+    const jobs = {
+      findTaskByThread: vi.fn(async(threadId: string) => threadId === 'reused-tab' ? { job: completedOwner, taskIndex: 0 } : undefined),
+      appendOrphanNotice: vi.fn(async() => true),
+    };
+    const delivery = new JobCompletionDelivery(jobs, { build: vi.fn(async() => undefined) } as any);
+    const result = { label: 'new worker', status: 'completed' as const, output: 'done for reused chat', threadId: 'child-thread' };
+    const detachedChild: AgentJob = {
+      jobId: 'detached-child', status: 'completed', createdAt: 50, finishedAt: 60, taskCount: 1, results: [result],
+      parentChannel: 'account-manager', parentThreadId: 'reused-tab', parentJobId: null, parentTaskIndex: null,
+      tasks: [{ agentId: 'coding-manager', label: 'new worker', prompt: 'work', status: 'completed', threadId: 'child-thread', returnedAt: 55, acceptedResult: result }],
+      ...({ parentJobDetached: true } as any),
+    };
+
+    expect(await delivery.deliver(detachedChild, [result], 0)).toBe(true);
+    expect(jobs.appendOrphanNotice).not.toHaveBeenCalled();
+    expect(deliveryEffects.send).toHaveBeenCalledWith('account-manager', expect.objectContaining({
+      type: 'chat_message', data: expect.objectContaining({ threadId: 'reused-tab' }),
+    }));
+    expect(deliveryEffects.enqueueAgentCompletion).toHaveBeenCalledWith('account-manager', 'reused-tab', expect.objectContaining({
+      jobId: 'detached-child', taskIndex: 0, detachedFromParentJob: true,
+    }));
+
+    deliveryEffects.enqueueAgentCompletion.mockClear();
+    expect(await delivery.deliverAccepted(detachedChild, 0)).toBe(true);
+    expect(deliveryEffects.enqueueAgentCompletion).toHaveBeenCalledWith('account-manager', 'reused-tab', expect.objectContaining({
+      jobId: 'detached-child', taskIndex: 0, acceptedResult: true, detachedFromParentJob: true,
+    }));
+
+    // True orphaned child (not detached) still records an orphan notice and reroutes to the old root.
+    deliveryEffects.enqueueAgentCompletion.mockClear();
+    const trueOrphan: AgentJob = {
+      jobId: 'true-orphan', status: 'completed', createdAt: 5, finishedAt: 60, taskCount: 1, results: [result],
+      parentChannel: 'account-manager', parentThreadId: 'reused-tab', parentJobId: 'completed-owner', parentTaskIndex: 0,
+      tasks: [{ agentId: 'coding-manager', label: 'old worker', prompt: 'work', status: 'completed', threadId: 'old-child-thread' }],
+    };
+    expect(await delivery.deliver(trueOrphan, [result], 0)).toBe(true);
+    expect(jobs.appendOrphanNotice).toHaveBeenCalledWith('completed-owner', expect.objectContaining({ childJobId: 'true-orphan' }));
+    expect(deliveryEffects.enqueueAgentCompletion).toHaveBeenCalledWith('sulla-desktop', 'old-root-thread', expect.objectContaining({
+      jobId: 'true-orphan', failureReason: expect.stringContaining('orphaned child result'),
+    }));
+  });
 });

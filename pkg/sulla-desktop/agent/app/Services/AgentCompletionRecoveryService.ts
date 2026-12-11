@@ -125,6 +125,7 @@ export class AgentCompletionRecoveryService extends Service {
         inputProducerId: CompletionKey.inputProducerId({ jobId: job.jobId, taskIndex }),
         results: [result],
         acceptedResult: task.returnedAt !== undefined,
+        ...(job.parentJobDetached ? { detachedFromParentJob: true } : {}),
         queuedAtMs,
         notice: task.completionFirstDeliveredAt
           ? `[re-delivery: first delivered at ${new Date(task.completionFirstDeliveredAt).toISOString()}] [job state: ${job.status}]\n\n${result.output}`
