@@ -5,7 +5,8 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { PoolClient } from 'pg';
 
-const LOCK_WAIT_MS = 30_000;
+// A second starter waits for the first to finish building; CONCURRENTLY on a large table can take minutes.
+const LOCK_WAIT_MS = 15 * 60_000;
 const LOCK_POLL_MS = 250;
 const INDEX_NAME = 'idx_conv_history_backend_thread_id';
 
