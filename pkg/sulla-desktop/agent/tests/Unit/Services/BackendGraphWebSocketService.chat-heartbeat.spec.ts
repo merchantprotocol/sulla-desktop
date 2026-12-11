@@ -363,55 +363,32 @@ describe('backend chat-heartbeat dispatch', () => {
 
   it.each(['OFF', 'revision change', 'explicit expiry'] as const)('lets the next human turn consume and acknowledge the completion after %s', async winner => {
     // risk: a deferred beat claims an unrelated child completion and its actual consumer never sees it.
-    const flushStage = async(stage: string): Promise<void> => {
-      const fakeNow = Date.now();
-      vi.useRealTimers();
-      try {
-        await new Promise<void>(resolve => setTimeout(resolve, 0));
-        process.stdout.write(`::notice title=DIAG-STAGE::${stage} ${Date.now()}\n`);
-      } finally {
-        vi.useFakeTimers();
-        vi.setSystemTime(fakeNow);
-      }
-    };
-    await flushStage('before-await-1-inbox-import');
     const { enqueueAgentCompletionQuietly, takeAgentCompletions } = await import('../../../services/AgentCompletionInbox');
-    await flushStage('after-await-1-inbox-import');
-    await flushStage('before-await-2-fixture');
     const f = await fixture();
-    await flushStage('after-await-2-fixture');
     const completion = { jobId: 'child', taskIndex: 0, results: [] };
     enqueueAgentCompletionQuietly(channel, threadId, completion);
     const authority = f.makeAuthority();
-    await flushStage('before-await-3-configure-heartbeat');
     const enabled = await authority.configure(threadId, {
       intervalMinutes: 1,
       message: 'Check progress',
       ...(winner === 'explicit expiry' ? { expiresAt: Date.now() + 6 * 60 * minute } : {}),
     }, route);
-    await flushStage('after-await-3-configure-heartbeat');
 
     let releaseDefinition!: () => void;
     f.definition.mockImplementationOnce(() => new Promise(resolve => {
       releaseDefinition = () => resolve(null);
     }));
     try {
-      await flushStage('before-await-4-advance-minute');
       await vi.advanceTimersByTimeAsync(minute);
-      await flushStage('after-await-4-advance-minute');
       expect(f.readiness).toHaveBeenCalledTimes(1);
       expect(f.wake).toHaveBeenCalledTimes(1);
       expect(releaseDefinition).toBeTypeOf('function');
       if (winner === 'OFF') {
-        await flushStage('before-await-5-disable-heartbeat');
         const off = await authority.configure(threadId, { intervalMinutes: 0 }, route);
-        await flushStage('after-await-5-disable-heartbeat');
         expect(off.enabled).toBe(false);
         expect(off.revision).toBeGreaterThan(enabled.revision ?? 0);
       } else if (winner === 'revision change') {
-        await flushStage('before-await-6-configure-revision');
         const updated = await authority.configure(threadId, { intervalMinutes: 2 }, route);
-        await flushStage('after-await-6-configure-revision');
         expect(updated.enabled).toBe(true);
         expect(updated.revision).toBeGreaterThan(enabled.revision ?? 0);
       } else {
@@ -423,9 +400,7 @@ describe('backend chat-heartbeat dispatch', () => {
     } finally {
       releaseDefinition?.();
     }
-    await flushStage('before-await-7-wait-for-wake');
     await expect(f.wake.mock.results[0].value).resolves.toBe(false);
-    await flushStage('after-await-7-wait-for-wake');
     expect(f.execute).not.toHaveBeenCalled();
     expect(f.delivered).not.toHaveBeenCalled();
     const consumed: unknown[] = [];
@@ -435,16 +410,11 @@ describe('backend chat-heartbeat dispatch', () => {
       expect(f.delivered).not.toHaveBeenCalled();
       return state;
     });
-    await flushStage('before-await-8-send-human');
     await f.sendHuman(channel);
-    await flushStage('after-await-8-send-human');
-    await flushStage('before-await-9-advance-zero');
     await vi.advanceTimersByTimeAsync(0);
-    await flushStage('after-await-9-advance-zero');
     // The websocket handler starts the real turn asynchronously; finish that dispatch before checking completion acknowledgements.
     // Switch to real timers so a hung dispatch cannot stall behind this suite's fake clock.
     const dispatchedRuns = [...((f.service as any).dispatchedRuns as Set<Promise<unknown>>)]
-    await flushStage('race-before');
     const fakeNow = Date.now();
     let runWaitTimeout: ReturnType<typeof setTimeout> | undefined;
     vi.useRealTimers();
@@ -464,7 +434,6 @@ describe('backend chat-heartbeat dispatch', () => {
       vi.useFakeTimers();
       vi.setSystemTime(fakeNow);
     }
-    await flushStage('race-after');
     expect(f.execute).toHaveBeenCalledTimes(1);
     expect(consumed).toEqual([[expect.objectContaining(completion)]]);
     expect(f.firstDelivered).toHaveBeenCalledExactlyOnceWith('child', 0, expect.any(Number));
