@@ -40,6 +40,8 @@ export interface InstallResult {
   version:           string;
   alreadyInstalled?: boolean;
   localEditKept?:    boolean;
+  overwriteBlocked?: boolean;
+  confirmationMessage?: string;
   previousVersion?:  string;
   updated?:          boolean;
   warnings?:         string[];
@@ -159,10 +161,13 @@ export async function installTemplate(templateId: string, opts: { overwrite?: bo
   if (detail.kind === 'agent' && !isSignedMarketplaceManifest(detail.manifest as Record<string, unknown>)) {
     // Unsigned agents keep the manifest-only install path until signatures are required.
     if (marketplaceSignaturesRequired()) throw new Error('Marketplace download is unsigned; installation was refused.');
+    const { bundleToArtifact } = await import('./databaseInstaller');
+    const files = { 'agent.json': JSON.stringify(detail.manifest, null, 2) };
+    bundleToArtifact('agent', files, detail.slug);
     const { MarketplaceUseCaseInstallService } = await import('./MarketplaceUseCaseInstallService');
     const outcome = await new MarketplaceUseCaseInstallService().install(
       'agent', detail.slug, detail.version, detail.id,
-      { 'agent.json': JSON.stringify(detail.manifest, null, 2) },
+      files,
       opts.overwrite === true,
     );
     return {
@@ -173,6 +178,8 @@ export async function installTemplate(templateId: string, opts: { overwrite?: bo
       version: detail.version,
       localEditKept: outcome.state === 'local-edit-kept',
       updated: outcome.updated,
+      ...(outcome.overwriteBlocked ? { overwriteBlocked: true } : {}),
+      ...(outcome.confirmationMessage ? { confirmationMessage: outcome.confirmationMessage } : {}),
       ...(outcome.warning ? { warnings: [outcome.warning] } : {}),
     };
   }
@@ -193,6 +200,8 @@ export async function installTemplate(templateId: string, opts: { overwrite?: bo
         version: detail.version,
         localEditKept: outcome.state === 'local-edit-kept',
         updated: outcome.updated,
+        ...(outcome.overwriteBlocked ? { overwriteBlocked: true } : {}),
+        ...(outcome.confirmationMessage ? { confirmationMessage: outcome.confirmationMessage } : {}),
         ...(outcome.warning ? { warnings: [outcome.warning] } : {}),
       };
     } finally { rmrfSync(verified.tmpdir) }
@@ -215,6 +224,8 @@ export async function installTemplate(templateId: string, opts: { overwrite?: bo
         version: detail.version,
         localEditKept: outcome.state === 'local-edit-kept',
         updated: outcome.updated,
+        ...(outcome.overwriteBlocked ? { overwriteBlocked: true } : {}),
+        ...(outcome.confirmationMessage ? { confirmationMessage: outcome.confirmationMessage } : {}),
         ...(outcome.warning ? { warnings: [outcome.warning] } : {}),
       };
     }
@@ -224,7 +235,7 @@ export async function installTemplate(templateId: string, opts: { overwrite?: bo
       slug:             detail.slug,
       path:             detail.kind === 'integration' && isSignedIntegrationPackageManifest(artifact.manifest)
         ? `database:integration_packages/${ detail.slug }`
-        : `database:${ detail.kind === 'routine' ? 'workflows' : `${ detail.kind }_definitions` }/${ detail.slug }`,
+        : `database:${ detail.kind }_definitions/${ detail.slug }`,
       name:             detail.name ?? detail.slug,
       version:          detail.version,
       alreadyInstalled: !outcome.installed,
@@ -267,7 +278,7 @@ export async function installTemplateWithDependencies(templateId: string, opts: 
         const listing = await findTemplateBySlug(kind, slug);
         if (!listing) warnings.push(`${ kind } "${ slug }" is required but unavailable; skipped.`);
         else {
-          const dependency = await installTemplate(listing.id, { overwrite: opts.overwrite === true });
+          const dependency = await installTemplate(listing.id);
           warnings.push(...(dependency.warnings ?? []));
         }
       } catch (error) {

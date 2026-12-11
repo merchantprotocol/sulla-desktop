@@ -85,6 +85,7 @@ class RenamedRootMismatch extends Error {
 export class SullaUseCaseFiles {
   // A scanner can be recreated in the same app run; audit each deferred selection only once.
   private static readonly reportedRootMismatches = new Set<string>();
+  private static readonly notifiedActivationFailures = new Set<string>();
   private timer?:NodeJS.Timeout;
   private running = false;
   private lastSignature = '';
@@ -242,9 +243,13 @@ export class SullaUseCaseFiles {
     if (Notification.isSupported()) new Notification({ title:'Ability model settings need review', body:detail.slice(0, 240) }).show();
   }
 
-  private async auditError(file:FilesRow|undefined, versionId:string|undefined, message:string):Promise<void> {
+  private async auditError(file:FilesRow|undefined, versionId:string|undefined, message:string, packageKey:string):Promise<void> {
     await this.requestFiles('/v1/local/system-areas/audit', { method:'POST', body:json({ fileId:file?.id, versionId, action:'use-case-index-error', details:{ message } }) }).catch(() => undefined);
-    if (Notification.isSupported()) new Notification({ title:'Ability wasn\'t activated', body:message.slice(0, 240) }).show();
+    const notificationKey = `${ packageKey }\0${ versionId ?? '-' }`;
+    if (!SullaUseCaseFiles.notifiedActivationFailures.has(notificationKey) && Notification.isSupported()) {
+      SullaUseCaseFiles.notifiedActivationFailures.add(notificationKey);
+      new Notification({ title:'Ability wasn\'t activated', body:message.slice(0, 240) }).show();
+    }
   }
 
   private async activate(type:UseCaseType, packageSlug:string, packageRows:FilesRow[], pending?:{ anchor:FilesRow }, renamed?:PublishedAgentRow & { slug:string; checkedRootId: string }, pendingRegistration?:PendingPublicationBinding):Promise<boolean> {
@@ -285,7 +290,7 @@ export class SullaUseCaseFiles {
     let alreadyIndexed = false;
     if (kind === 'agent') {
       observedAgent = renamed ?? await postgresClient.queryOne<PublishedAgentRow>(
-        `SELECT id,source_kind,config @> '{"removedFromEditor":true}'::jsonb AS removed_from_editor,use_case_file_id,use_case_version_id FROM agent_definitions WHERE slug=$1`, [slug]) ?? null;
+        `SELECT id,source_kind,user_edited,config @> '{"removedFromEditor":true}'::jsonb AS removed_from_editor,use_case_file_id,use_case_version_id FROM agent_definitions WHERE slug=$1`, [slug]) ?? null;
       if (pendingRegistration) {
         const expectedAgentId = observedAgent?.id ?? publishedAgentId(slug, anchor.id);
         if (pendingRegistration.slug !== packageSlug || pendingRegistration.agentId !== expectedAgentId || pendingRegistration.fileId !== anchor.id || pendingRegistration.versionId !== versionId) {
@@ -305,7 +310,11 @@ export class SullaUseCaseFiles {
         this.logPackageOutcome(type, slug, 'skipped', anchor, 'the definition was removed from the agent editor');
         return false;
       }
-      if (observedAgent && !['local', 'filesystem-import', 'user'].includes(observedAgent.source_kind)) throw new Error(`agents/${ slug } conflicts with an existing ${ observedAgent.source_kind } agent; the existing definition was preserved`);
+      const adoptableLegacyMarketplaceAgent = observedAgent?.source_kind === 'marketplace' &&
+        observedAgent.user_edited === false && observedAgent.use_case_file_id == null;
+      if (observedAgent && !['local', 'filesystem-import', 'user'].includes(observedAgent.source_kind) && !adoptableLegacyMarketplaceAgent) {
+        throw new Error(`agents/${ slug } conflicts with an existing ${ observedAgent.source_kind } agent; the existing definition was preserved`);
+      }
       if (observedAgent && pending) throw new Error(`agents/${ slug } already has a definition; it was preserved until the Use Cases migration runs`);
       agentId = observedAgent?.id ?? publishedAgentId(slug, anchor.id);
       alreadyIndexed = observedAgent?.use_case_file_id === anchor.id && observedAgent.use_case_version_id === versionId;
@@ -338,11 +347,12 @@ export class SullaUseCaseFiles {
         // A missing value preserves the row at conflict time, not the pre-transaction snapshot.
         const registered = await client.query(`INSERT INTO agent_definitions(id,slug,name,description,system_prompt,soul_content,allowed_tools,skill_refs,routine_refs,model_priority,version,status,enabled,config,prompt_content,goals_content,prompt_files,provider,model,model_slot,source_kind,when_to_call,when_not_to_call,send,returns,cost_tier,can_call,front_door,use_case_file_id,use_case_version_id,agent_awareness,model_choice)
           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'[]','1.0.0','production',COALESCE($26,TRUE),$10,$5,$11,$12,$13,NULL,$14,'local',$15,$16,$17,$18,$19,$20,$21,$22,$23,COALESCE($24,TRUE),$25)
-          ${ !observedAgent ? 'ON CONFLICT DO NOTHING' : `ON CONFLICT(slug) DO UPDATE SET name=EXCLUDED.name,description=EXCLUDED.description,system_prompt=EXCLUDED.system_prompt,soul_content=EXCLUDED.soul_content,allowed_tools=EXCLUDED.allowed_tools,skill_refs=EXCLUDED.skill_refs,routine_refs=EXCLUDED.routine_refs,status='production',enabled=CASE WHEN agent_definitions.use_case_file_id IS NULL THEN COALESCE($26,TRUE) ELSE COALESCE($26,agent_definitions.enabled) END,config=EXCLUDED.config,prompt_content=EXCLUDED.prompt_content,goals_content=EXCLUDED.goals_content,prompt_files=EXCLUDED.prompt_files,provider=EXCLUDED.provider,model=NULL,model_slot=EXCLUDED.model_slot,when_to_call=EXCLUDED.when_to_call,when_not_to_call=EXCLUDED.when_not_to_call,send=EXCLUDED.send,returns=EXCLUDED.returns,cost_tier=EXCLUDED.cost_tier,can_call=EXCLUDED.can_call,front_door=COALESCE(agent_definitions.front_door,EXCLUDED.front_door),use_case_file_id=EXCLUDED.use_case_file_id,use_case_version_id=EXCLUDED.use_case_version_id,agent_awareness=COALESCE($24,agent_definitions.agent_awareness),updated_at=NOW()` }
+          ${ !observedAgent ? 'ON CONFLICT DO NOTHING' : `ON CONFLICT(slug) DO UPDATE SET name=EXCLUDED.name,description=EXCLUDED.description,system_prompt=EXCLUDED.system_prompt,soul_content=EXCLUDED.soul_content,allowed_tools=EXCLUDED.allowed_tools,skill_refs=EXCLUDED.skill_refs,routine_refs=EXCLUDED.routine_refs,status='production',enabled=CASE WHEN agent_definitions.use_case_file_id IS NULL THEN COALESCE($26,TRUE) ELSE COALESCE($26,agent_definitions.enabled) END,config=EXCLUDED.config,prompt_content=EXCLUDED.prompt_content,goals_content=EXCLUDED.goals_content,prompt_files=EXCLUDED.prompt_files,provider=EXCLUDED.provider,model=NULL,model_slot=EXCLUDED.model_slot,source_kind=CASE WHEN agent_definitions.source_kind='marketplace' THEN EXCLUDED.source_kind ELSE agent_definitions.source_kind END,when_to_call=EXCLUDED.when_to_call,when_not_to_call=EXCLUDED.when_not_to_call,send=EXCLUDED.send,returns=EXCLUDED.returns,cost_tier=EXCLUDED.cost_tier,can_call=EXCLUDED.can_call,front_door=COALESCE(agent_definitions.front_door,EXCLUDED.front_door),use_case_file_id=EXCLUDED.use_case_file_id,use_case_version_id=EXCLUDED.use_case_version_id,agent_awareness=COALESCE($24,agent_definitions.agent_awareness),updated_at=NOW()` }
           ${ !observedAgent ? '' : `WHERE agent_definitions.id=EXCLUDED.id
             AND agent_definitions.source_kind=$27
             AND agent_definitions.use_case_file_id IS NOT DISTINCT FROM $28
             AND agent_definitions.use_case_version_id IS NOT DISTINCT FROM $29
+            AND (agent_definitions.source_kind <> 'marketplace' OR (NOT COALESCE(agent_definitions.user_edited,FALSE) AND agent_definitions.use_case_file_id IS NULL))
             AND NOT COALESCE(agent_definitions.config @> '{"removedFromEditor":true}'::jsonb,FALSE)` }
           RETURNING id`,
         [agentId,slug,title,metadata.description??'',spec.prompt,spec.soul??'',strings(spec.tools),strings(spec.skills),strings(spec.routines),json(spec.config??{}),spec.goals??'',json(spec.promptFiles??{}),spec.provider??null,agentModelSlot(spec.modelSlot,spec.model),directory.whenToCall??'',directory.whenNotToCall??'',directory.send??'',directory.returns??'',directory.costTier??null,strings(directory.canCall),typeof directory.frontDoor==='boolean'?directory.frontDoor:null,anchor.id,versionId,typeof spec.agentAwareness==='boolean'?spec.agentAwareness:null,category ? json(category) : null,spec.enabled??null,...(observedAgent ? [observedAgent.source_kind,observedAgent.use_case_file_id,observedAgent.use_case_version_id] : [])]);
@@ -534,7 +544,7 @@ export class SullaUseCaseFiles {
         const reason = group.type === 'agents' ? 'no published agent.json, agent.yaml, or agent.yml root manifest' : 'no published SKILL.md';
         failedPackages.push(key + ': ' + reason);
         this.logPackageOutcome(group.type, group.slug, 'skipped', fallback, reason);
-        await this.auditError(fallback, String(fallback ? activePublishedVersion(fallback) : undefined), key + ': ' + reason);
+        await this.auditError(fallback, String(fallback ? activePublishedVersion(fallback) : undefined), key + ': ' + reason, key);
         continue;
       }
       const renamed = group.type === 'agents' ? await this.renamedPublications.find(group.slug, roots.map(row => row.id)) : null;
@@ -543,7 +553,7 @@ export class SullaUseCaseFiles {
         const reason = 'root manifests have different owners';
         failedPackages.push(key + ': ' + reason);
         this.logPackageOutcome(group.type, group.slug, 'skipped', anchor, reason);
-        await this.auditError(anchor, String(activePublishedVersion(anchor)), key + ': ' + reason);
+        await this.auditError(anchor, String(activePublishedVersion(anchor)), key + ': ' + reason, key);
         continue;
       }
       const runtimeSlug = renamed?.slug ?? group.slug;
@@ -582,7 +592,7 @@ export class SullaUseCaseFiles {
             const message = this.errorMessage(error);
             failedPackages.push(key + ': ' + message);
             this.logPackageOutcome(group.type, group.slug, 'skipped', anchor, 'pending registration recovery failed: ' + message);
-            await this.auditError(anchor, versionId, key + ': ' + message);
+            await this.auditError(anchor, versionId, key + ': ' + message, key);
           }
           continue;
         }
@@ -621,7 +631,7 @@ export class SullaUseCaseFiles {
         if (message === STALE_PUBLICATION_MAPPING) unresolvedMappings.add('agents/' + group.slug);
         else failedPackages.push(key + ': ' + message);
         this.logPackageOutcome(group.type, group.slug, 'skipped', anchor, 'activation failed: ' + message);
-        await this.auditError(anchor, versionId, key + ': ' + message);
+        await this.auditError(anchor, versionId, key + ': ' + message, key);
       }
     }
     if (reconciled) {
@@ -680,7 +690,7 @@ export class SullaUseCaseFiles {
         const message = this.errorMessage(error);
         failedPackages.push(key + ': ' + message);
         this.logPackageOutcome(type, slug, 'skipped', anchor, 'activation failed: ' + message);
-        await this.auditError(anchor, versionId, key + ': ' + message);
+        await this.auditError(anchor, versionId, key + ': ' + message, key);
       }
     }
     return { active, activated, failedPackages, workflowsActivated };
