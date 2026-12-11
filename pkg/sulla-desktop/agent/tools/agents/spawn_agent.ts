@@ -21,7 +21,6 @@ import {
   createJob,
   failJob,
   findTaskByThread,
-  getBudgetWorkerCount,
   getRunningWorkerCount,
   getJob,
   getTaskAbortSignal,
@@ -62,7 +61,6 @@ import { FailedManagerCompletionRerouter } from '../../services/FailedManagerCom
 import { trackHiddenAgentRun } from '../../services/HiddenAgentRuns';
 import { HiddenAgentTaskRunner } from '../../services/HiddenAgentTaskRunner';
 import { budgetPolicyService } from '../../services/BudgetPolicyService';
-import { budgetWorkerAdmission } from '../../services/BudgetWorkerAdmission';
 import { SystemTurnTimingClock, TurnTiming, TurnTimingOutcomePolicy } from '../../services/TurnTiming';
 import { TurnTimingRouteLabel } from '../../services/TurnTimingRouteLabel';
 import { cliPinnedModelId } from '../../languagemodels/ModelTierResolver';
@@ -533,15 +531,14 @@ export class SpawnAgentWorker extends BaseTool {
     }
 
     if (hiddenTasks.length === 0) {
-      const policy = await budgetPolicyService.read();
-      const running = await getBudgetWorkerCount();
+      const running = await getRunningWorkerCount();
       return this.withTaskVisibility(this.response({
           mode:          'tab',
           jobId:         tabs[0].jobId,
           contractId:    tabs[0].contractId,
           childThreadId: tabs[0].childThreadId,
           tabs,
-          budget: { allowance: policy?.machine?.max_concurrent_workers ?? null, running, queued: budgetWorkerAdmission.queued, providerPace: null },
+          agents: { running },
           message:       `${ tabs.length } agent tab(s) opened. Each stays open until its agent returns its contract; the result wakes this graph. Your <subagent_directory> shows their progress every turn.`,
       }), decisions);
     }
@@ -1189,7 +1186,6 @@ export class SpawnAgentWorker extends BaseTool {
       const timingRoute = new TurnTimingRouteLabel(cliPinnedModelId).route(task.provider || selectedRoute?.provider, task.model || selectedRoute?.model || null);
       const threadId = `spawn-agent-${ threadSlug(label) }-${ Date.now() }-${ index }`;
       const timingClock = new SystemTurnTimingClock();
-      const acceptedAtClockMs = timingClock.now();
       const startedAtMs = timingClock.epochNow();
       const turnTiming = new TurnTiming({
         clock: timingClock,
@@ -1205,25 +1201,12 @@ export class SpawnAgentWorker extends BaseTool {
       });
       let outcome: 'ok' | 'error' | 'aborted' = 'error';
       try {
-        const result = await budgetWorkerAdmission.run(async() => {
-          const policy = await budgetPolicyService.read();
-          const liveRunning = await getBudgetWorkerCount();
-          return {
-            allowance: policy?.machine?.max_concurrent_workers ?? null,
-            // Running tasks held by this gate have reserved a slot but may not
-            // yet have persisted status=running. Don't count them twice.
-            running: Math.max(0, liveRunning - budgetWorkerAdmission.running),
-          };
-        }, () => {
-          turnTiming.setQueueWaitMs(timingClock.now() - acceptedAtClockMs);
-          const taskRun = {
-            task: jobTasks[index],
-            taskIndex: index,
-            threadId,
-            generation: jobTasks[index].generation ?? 1,
-            turnTiming,
-          };
-          return taskRunner.run(taskRun);
+        const result = await taskRunner.run({
+          task: jobTasks[index],
+          taskIndex: index,
+          threadId,
+          generation: jobTasks[index].generation ?? 1,
+          turnTiming,
         });
         outcome = TurnTimingOutcomePolicy.forDelegatedResult(result.status);
         return result;
@@ -1256,8 +1239,6 @@ export class SpawnAgentWorker extends BaseTool {
       if (activityJobId && !await this.runnerSettlement.settle(activityJobId, index, result)) {
         console.log(`[spawn_agent] Task ${ activityJobId }#${ index } was already settled and delivered; skipping the runner's delivery`);
       }
-      // Completion anywhere can release a slot for this FIFO queue.
-      await budgetWorkerAdmission.slotMayHaveFreed();
       return result;
     };
 
@@ -1324,7 +1305,8 @@ export class SpawnAgentWorker extends BaseTool {
         jobId:     job.jobId,
         taskCount: tasks.length,
         parallel,
-        budget: { allowance: policy?.machine?.max_concurrent_workers ?? null, running, queued: budgetWorkerAdmission.queued, providerPace: providerPaces.length === 1 ? providerPaces[0].pace : providerPaces },
+        agents: { running },
+        providerPace: providerPaces.length === 1 ? providerPaces[0].pace : providerPaces,
         ...(warnings.length ? { warning: warnings.join(' ') } : {}),
         message:   `${ tasks.length } sub-agent(s) launched in the background. Results will wake this graph when they finish (check_agent_jobs is the fallback/history read).`,
       };
@@ -1363,7 +1345,7 @@ export class SpawnAgentWorker extends BaseTool {
 
     const allSuccess = results.every(r => r.status === 'completed');
     const policy = await budgetPolicyService.read();
-    const running = await getBudgetWorkerCount();
+    const running = await getRunningWorkerCount();
     const providerPaces = await Promise.all(tasks.map(async task => {
       const definition = taskAgentSelector(task) ? await agentDefinitionService.findBySlug(taskAgentSelector(task)!) : null;
       const provider = task.provider?.trim() || definition?.provider || undefined;
@@ -1376,7 +1358,8 @@ export class SpawnAgentWorker extends BaseTool {
 
     return this.response({
       mode: 'sync', jobId: syncJob.jobId, taskCount: tasks.length, parallel,
-      budget: { allowance: policy?.machine?.max_concurrent_workers ?? null, running, queued: budgetWorkerAdmission.queued, providerPace: providerPaces.length === 1 ? providerPaces[0].pace : providerPaces },
+      agents: { running },
+      providerPace: providerPaces.length === 1 ? providerPaces[0].pace : providerPaces,
       results,
       message: tasks.length === 1
         ? results[0].output

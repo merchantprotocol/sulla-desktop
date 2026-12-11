@@ -632,6 +632,8 @@ export interface RoutineExecutionResult {
   /** Durable playbook execution id used by checkpoints and workflow_executions. */
   playbookExecutionId?: string;
   skipped?:             'preflight_empty' | 'already_active';
+  /** True when the manager durably queued the execution for machine capacity. */
+  queued?:              boolean;
   workflowId:           string;
 }
 
@@ -663,6 +665,8 @@ export interface RoutineExecutionOptions {
   allowConcurrent?:    boolean;
   /** Queue behind protected-routine capacity instead of failing on backpressure. */
   waitForCapacity?:    boolean;
+  /** Propagated cancellation for in-process machine-admission waiting. */
+  signal?:             AbortSignal;
   /** Protected automation class used by the global mechanical-work limiter. */
   routineKind?:        'planning' | 'execution' | 'review' | 'repair' | 'dreaming' | 'other';
 }
@@ -684,8 +688,8 @@ export async function executeRoutine(
         const launched: any = options?.resumeExecutionId
           ? await manager.request('POST', `/v1/runs/${ encodeURIComponent(options.resumeExecutionId) }/resume`, {})
           : await manager.startRun({ workflowId, message: triggerPayload ?? '' });
-        await options?.onStarted?.(launched.executionId);
-        return { workflowId, executionId: launched.executionId };
+        if (!launched.queued) await options?.onStarted?.(launched.executionId);
+        return { workflowId, executionId: launched.executionId, queued: launched.queued === true };
       }
       manager.logFallback('Run button execution');
     } catch (error) {
@@ -773,6 +777,7 @@ async function executeRoutineInternal(
         executionScope:     options?.executionScope,
         executionId:        options?.executionId,
         allowConcurrent:    options?.allowConcurrent,
+        admissionSignal:    options?.signal,
       });
     } catch (error) {
       if (routineSlotId) { await RoutineConcurrencyPolicy.release(routineSlotId); routineSlotId = null }

@@ -28,6 +28,12 @@ export class WorkflowRunCredentials {
     return token ? this.repository.findActive(this.hash(token)) : Promise.resolve(null);
   }
 
+  authenticateRunnerForAdmission(token: string): Promise<WorkflowRunnerIdentity | null> {
+    return token && this.repository.findForAdmission
+      ? this.repository.findForAdmission(this.hash(token))
+      : Promise.resolve(null);
+  }
+
   issueToolCapability(identity: WorkflowRunnerIdentity, scope: string): string {
     if (!this.capabilitySigningKey) throw new Error('Workflow manager requires SULLA_CAPABILITY_SIGNING_KEY or SULLA_API_TOKEN');
     return issueCapabilityToken({

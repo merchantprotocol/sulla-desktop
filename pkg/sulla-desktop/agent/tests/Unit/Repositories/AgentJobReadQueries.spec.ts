@@ -87,9 +87,8 @@ describe('AgentJobRepository read projections', () => {
     await repository.jobsForList(25, true);
     await repository.jobsForProjection(300_000, { liveChildren: true });
     await repository.countRunningNonTabTasks();
-    await repository.countBudgetWorkers();
 
-    const [list, projection, runningCount, budgetCount] = capture.normalized();
+    const [list, projection, runningCount] = capture.normalized();
     expect(list).toMatch(/status IN \('running', 'parked'\)/);
     expect(list).toMatch(/LIMIT 1000/);
     expect(list).toMatch(/LIMIT \$1/);
@@ -100,9 +99,7 @@ describe('AgentJobRepository read projections', () => {
     expect(projection).toMatch(/ORDER BY j.created_at, j.job_id LIMIT 2000/);
     expect(runningCount).toMatch(/count\(\*\).*agent_job_tasks task/);
     expect(runningCount).toMatch(/task\.task_status = 'running'/);
-    expect(budgetCount).toMatch(/NOT EXISTS/);
-    expect(budgetCount).toMatch(/child\.parent_task_index = task\.task_index/);
-    for (const sql of [runningCount, budgetCount]) expect(sql).not.toMatch(/\b(tasks|results)\b/i);
+    expect(runningCount).not.toMatch(/\b(tasks|results)\b/i);
     capture.expectNoSelectStar();
   });
 

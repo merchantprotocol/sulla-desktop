@@ -77,6 +77,7 @@ import { AgentTurnStopper } from './AgentTurnStopper';
 import { AbortSignalBridge } from '../app/Services/AbortSignalBridge';
 import { RecoveredAgentTaskDispatcher } from './RecoveredAgentTaskDispatcher';
 import { HiddenAgentRunInterrupter, HiddenAgentWakeRecovery, type HiddenWorkerResumeResult } from './HiddenAgentWakeRecovery';
+import { RecoveryScheduler, type RecoveryTask } from './RecoveryScheduler';
 import { AgentOrchestratorMessageFormatter } from './AgentOrchestratorMessageFormatter';
 import { AgentRunLocationResolver } from './AgentRunLocationResolver';
 import { DesktopOrgCloudSession } from './CloudOrgMessagingTransport';
@@ -101,6 +102,7 @@ import type { AgentGraphState } from '../nodes/Graph';
 
 const HEARTBEAT_CHANNEL_ID = 'heartbeat';
 const RESUME_CONTINUE_DELAY_MS = 1_000;
+const RECOVERY_DISPATCH_ACCEPTANCE_TIMEOUT_MS = 60_000;
 const CALENDAR_CHANNEL_ID = 'calendar_event';
 // Dedicated channel for chats routed from a paired mobile device via the
 // Cloudflare relay. Mobile messages arrive through `DesktopRelayClient`,
@@ -238,13 +240,27 @@ export class BackendGraphWebSocketService {
   private heartbeatTurnGates?: Map<string, ChatHeartbeatTurnGate>;
   private readonly dispatchedRuns = new Set<Promise<unknown>>();
   private readonly recoveryAbort = new AbortController();
+  private readonly recoveryScheduler = new RecoveryScheduler();
+  /** Workflow and system-resume tasks never queue behind agent resume slots. */
+  private readonly workflowRecoveryScheduler = new RecoveryScheduler({ concurrency: 1 });
   private readonly hiddenWorkerWakeRecovery = new HiddenAgentWakeRecovery({
     list: () => agentJobProvider.jobs.jobsForList(1, false),
     getJob: jobId => agentJobProvider.jobs.job(jobId),
   }, new HiddenAgentRunInterrupter({ get: threadId => GraphRegistry.get(threadId)?.state }), (job, taskIndex, generation, threadId) =>
     this.resumeInterruptedTask(job, taskIndex, { jobId: job.jobId, taskIndex, generation, threadId }),
-  { hasPendingDecision: threadId => this.hasPendingDecision(threadId) });
+  { hasPendingDecision: threadId => this.hasPendingDecision(threadId) }, undefined, this.recoveryScheduler,
+  () => waitForAutomaticAgentExecution(this.recoveryAbort.signal));
   private recoveryStarted = false;
+  private resolveStartupRecoveryStarted!: () => void;
+  private readonly startupRecoveryStarted = new Promise<void>(resolve => { this.resolveStartupRecoveryStarted = resolve; });
+  private resolveStartupResumeStageDrain!: () => void;
+  private readonly startupResumeStageDrain = new Promise<void>(resolve => { this.resolveStartupResumeStageDrain = resolve; });
+  private startupWorkflowGatePromise?: Promise<void>;
+  private startupWorkflowInitialization?: Promise<void>;
+  private wakeRecoveryPromise?: Promise<void>;
+  private suspendedSinceLastRecovery = false;
+  private sleepResumeSequence = 0;
+  private wakeRecoverySequence = 0;
   private readonly recoveryCutoff = Date.now();
   private readonly agentInbox: AgentInbox;
   private readonly parentInputWaitRecorder: ParentInputWaitRecorder;
@@ -1490,6 +1506,7 @@ export class BackendGraphWebSocketService {
 
   async drain(): Promise<void> {
     this.recoveryAbort.abort();
+    this.hiddenWorkerWakeRecovery.dispose();
     for (const waits of this.readinessWaits.values()) for (const wait of waits) wait.abort();
     this.unsubscribes.forEach(unsubscribe => unsubscribe());
     this.unsubscribes = [];
@@ -1526,6 +1543,7 @@ export class BackendGraphWebSocketService {
   }
   /** Stamp only runs actually in flight when macOS suspends. */
   handleSuspend(): void {
+    this.suspendedSinceLastRecovery = true;
     this.suspendedRuns = new Set(this.activeAborts.keys()); this.hiddenWorkerWakeRecovery.suspend();
     console.log(`[BackendGraphWS] System suspending with ${ this.suspendedRuns.size } in-flight chat run(s)`);
   }
@@ -1537,28 +1555,162 @@ export class BackendGraphWebSocketService {
    * it afterwards would find nothing and the tabs would stay stopped.
    * Then re-subscribe and send each interrupted thread a continue.
    */
-  handleResume(): void {
+  async waitForStartupRecovery(): Promise<void> {
+    await this.startupRecoveryStarted;
+    await this.waitForStartupWorkflowGate();
+  }
+
+  private waitForStartupWorkflowGate(): Promise<void> {
+    if (this.startupWorkflowGatePromise) return this.startupWorkflowGatePromise;
+    this.startupWorkflowGatePromise = new Promise<void>(resolve => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout>;
+      const readinessAbort = new AbortController();
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        readinessAbort.abort();
+        this.recoveryAbort.signal.removeEventListener('abort', finish);
+        resolve();
+      };
+      timer = setTimeout(finish, 60_000);
+      timer.unref?.();
+      this.recoveryAbort.signal.addEventListener('abort', finish, { once: true });
+      if (this.recoveryAbort.signal.aborted) finish();
+      this.startupResumeStageDrain.then(finish);
+      // A readiness callback means agent execution is unavailable right now;
+      // scheduled workflows must still initialize instead of waiting for it.
+      void waitForAutomaticAgentExecution(readinessAbort.signal, () => finish()).catch(() => {
+        if (this.recoveryAbort.signal.aborted) finish();
+      });
+    });
+    return this.startupWorkflowGatePromise;
+  }
+
+  private markStartupResumeStageDrained(): void {
+    this.resolveStartupResumeStageDrain();
+  }
+
+  /** Runs only non-destructive connectivity work (used by screen unlock). */
+  runConnectivityRecovery(tasks: RecoveryTask[]): Promise<void> {
+    return this.recoveryScheduler.runStage({ name: 'connectivity', tasks, concurrency: 1 });
+  }
+
+  runStartupWorkflowInitialization(): Promise<void> {
+    if (this.startupWorkflowInitialization) return this.startupWorkflowInitialization;
+    this.startupWorkflowInitialization = this.workflowRecoveryScheduler.runStage({
+      name: 'workflow',
+      concurrency: 1,
+      tasks: [{
+        id: 'workflow:startup-catch-up',
+        run: async() => {
+          const { getWorkflowSchedulerService } = await import('./WorkflowSchedulerService');
+          await getWorkflowSchedulerService().initialize();
+        },
+      }],
+    });
+    return this.startupWorkflowInitialization;
+  }
+
+  handleResume(options: {
+    connectivityTasks?: RecoveryTask[];
+    resumeTasks?: RecoveryTask[];
+    workflowTask?: RecoveryTask;
+  } = {}): Promise<void> {
+    const wakeRecoverySequence = ++this.wakeRecoverySequence;
+    const reinitializeAfterSuspend = this.suspendedSinceLastRecovery;
+    this.suspendedSinceLastRecovery = false;
     const interrupted = [...this.suspendedRuns]
       .map(key => this.resumeContexts.get(key))
       .filter((context): context is NonNullable<typeof context> => !!context);
     this.suspendedRuns.clear();
-    this.reinitialize(); void this.hiddenWorkerWakeRecovery.resume().catch(err => console.error('[BackendGraphWS] Failed to continue hidden workers after resume:', err));
     if (interrupted.length) console.log(`[BackendGraphWS] Continuing ${ interrupted.length } chat thread(s) interrupted by system sleep`);
-    for (const context of interrupted) {
+    let releaseResumeDispatch!: () => void;
+    const resumeDispatchReady = new Promise<void>(resolve => { releaseResumeDispatch = resolve });
+    const chatTasks: RecoveryTask[] = [...interrupted].reverse().map((context, index) => {
       const key = this.abortKey(context.channelId, context.threadId);
-      this.pendingSleepResumes.set(key, context);
-      // Give the aborted runs a moment to unwind their finally blocks first.
-      setTimeout(() => {
-        if (this.pendingSleepResumes.get(key) !== context) return;
-        this.pendingSleepResumes.delete(key);
-        void this.dispatchToAgent(
-          context.channelId, context.triggerType,
-          'Continue from where you stopped after the computer resumed. Preserve and process any queued messages.',
-          context.threadId, context.scopedWorkflowId, context.overrideAgentId, context.inputSource,
-          { source: 'system_resume', inputSource: 'system' },
-        ).catch(err => console.error('[BackendGraphWS] Failed to continue chat after resume:', err));
-      }, RESUME_CONTINUE_DELAY_MS);
-    }
+      return {
+        id: `chat:${ context.threadId }:r${ ++this.sleepResumeSequence }`,
+        priority: Number.MAX_SAFE_INTEGER - index,
+        run: async() => {
+          // Reinitialize disposes old bookkeeping. Publish this marker only
+          // after connectivity has completed, or dispose() erases the queue.
+          await resumeDispatchReady;
+          if (this.pendingSleepResumes.get(key) !== context) return;
+          await new Promise<void>(resolve => setTimeout(resolve, RESUME_CONTINUE_DELAY_MS));
+          if (this.pendingSleepResumes.get(key) !== context) return;
+          const receipt = await this.awaitRecoveryDispatchAcceptance(key, () => this.dispatchToAgent(
+            context.channelId, context.triggerType,
+            'Continue from where you stopped after the computer resumed. Preserve and process any queued messages.',
+            context.threadId, context.scopedWorkflowId, context.overrideAgentId, context.inputSource,
+            { source: 'system_resume', inputSource: 'system' },
+          ));
+          if (receipt === 'deferred') throw new Error('Interrupted chat recovery dispatch deferred');
+          if (receipt === 'failed') {
+            if (this.pendingSleepResumes.get(key) === context) this.pendingSleepResumes.delete(key);
+            console.warn(`[BackendGraphWS] Interrupted chat recovery dispatch failed for ${ context.threadId }; not replaying it.`);
+            return;
+          }
+          if (receipt === 'handed-off') {
+            if (this.pendingSleepResumes.get(key) === context) this.pendingSleepResumes.delete(key);
+            console.warn(`[BackendGraphWS] Interrupted chat recovery dispatch handed off after the ${ RECOVERY_DISPATCH_ACCEPTANCE_TIMEOUT_MS }ms acceptance limit for ${ context.threadId }; not replaying it.`);
+            return;
+          }
+          if (this.pendingSleepResumes.get(key) === context) this.pendingSleepResumes.delete(key);
+        },
+        onExhausted: () => {
+          if (this.pendingSleepResumes.get(key) === context) this.pendingSleepResumes.delete(key);
+        },
+      };
+    });
+    const previousRecovery = this.wakeRecoveryPromise;
+    // resume() flips awake and wakes suspended waiters synchronously. Its
+    // barrier keeps any queued redispatch behind socket re-subscription.
+    const resumePromise = this.hiddenWorkerWakeRecovery.resume(chatTasks, resumeDispatchReady);
+    const recovery = (async(): Promise<void> => {
+      try {
+        const connectivityTasks: RecoveryTask[] = [
+          ...(reinitializeAfterSuspend ? [{ id: `backend-graph:socket:${ wakeRecoverySequence }`, run: () => this.reinitialize() }] : []),
+          ...(options.connectivityTasks ?? []).map(task => ({ ...task, id: `${ task.id }:wake${ wakeRecoverySequence }` })),
+        ];
+        await this.recoveryScheduler.runStage({ name: 'connectivity', tasks: connectivityTasks, concurrency: 1 });
+      } finally {
+        for (const context of interrupted) {
+          this.pendingSleepResumes.set(this.abortKey(context.channelId, context.threadId), context);
+        }
+        releaseResumeDispatch();
+      }
+      const systemResumePromise = options.resumeTasks?.length
+        ? this.workflowRecoveryScheduler.runStage({
+          name: 'workflow',
+          concurrency: 1,
+          tasks: options.resumeTasks.map(task => ({ ...task, id: `${ task.id }:wake${ wakeRecoverySequence }` })),
+        })
+        : Promise.resolve();
+      // A readiness wait can outlive the 60s dispatch handoff. Keep workflow
+      // catch-up in its own lane, gated only by startup drain/readiness/timeout.
+      const workflowCatchUpPromise = options.workflowTask
+        ? this.waitForStartupWorkflowGate()
+          .then(() => this.startupWorkflowInitialization ?? Promise.resolve())
+          .then(() => this.workflowRecoveryScheduler.runStage({
+            name: 'workflow',
+            concurrency: 1,
+            tasks: [{ ...options.workflowTask!, id: `${ options.workflowTask!.id }:wake${ wakeRecoverySequence }` }],
+          }))
+        : Promise.resolve();
+      await Promise.all([resumePromise, systemResumePromise, workflowCatchUpPromise]);
+    })();
+    const joinedRecovery = previousRecovery
+      ? Promise.allSettled([previousRecovery, recovery]).then(results => {
+        for (const result of results) if (result.status === 'rejected') throw result.reason;
+      })
+      : recovery;
+    const tracked = joinedRecovery.finally(() => {
+      if (this.wakeRecoveryPromise === tracked) this.wakeRecoveryPromise = undefined;
+    });
+    this.wakeRecoveryPromise = tracked;
+    return tracked;
   }
   private async conversationContainer(
     channelId: string,
@@ -1724,7 +1876,9 @@ export class BackendGraphWebSocketService {
    */
   reinitialize(): void {
     console.log('[BackendGraphWS] reinitialize — re-subscribing to all channels after system resume');
+    const queuedSleepResumes = [...this.pendingSleepResumes];
     this.dispose();
+    for (const [key, context] of queuedSleepResumes) this.pendingSleepResumes.set(key, context);
     this.initialize(false);
     this.retryDecisionAnswers();
   }
@@ -1797,6 +1951,7 @@ export class BackendGraphWebSocketService {
       this.recoverWhenReady().catch(error => {
         if (error?.name !== 'AbortError') console.warn('[BackendGraphWS] Agent recovery failed:', error);
       });
+      this.resolveStartupRecoveryStarted();
     } else if (!recover) {
       this.subscribeWhenReady().catch(error => {
         if (error?.name !== 'AbortError') console.warn('[BackendGraphWS] Channel resubscription failed:', error);
@@ -1813,23 +1968,37 @@ export class BackendGraphWebSocketService {
   }
 
   private async recoverWhenReady(): Promise<void> {
+    let attempt = 0;
     for (;;) {
-      await waitForAutomaticAgentExecution(this.recoveryAbort.signal);
       try {
+        await waitForAutomaticAgentExecution(this.recoveryAbort.signal);
         await this.recoverRuntimeWork();
         return;
       } catch (error: any) {
         if (error?.name === 'AbortError' || this.recoveryAbort.signal.aborted) return;
-        console.warn('[BackendGraphWS] Agent recovery waiting for services:', error);
-        await new Promise(resolve => setTimeout(resolve, 3000));
+        const delayMs = await this.recoveryScheduler.waitBeforeRetry(attempt + 1);
+        attempt++;
+        console.warn(`[BackendGraphWS] Agent recovery retry ${ attempt } after ${ delayMs }ms:`, error);
       }
     }
   }
 
   private async recoverRuntimeWork(): Promise<void> {
     const { awaitAgentContainerRuntimeRehydration, probeAgentContainerRuntime } = await import('./AgentContainerRuntimeRegistry');
-    await awaitAgentContainerRuntimeRehydration();
-    await this.subscribeToAgentChannels();
+    let connectivityFailed = false;
+    await this.recoveryScheduler.runStage({
+      name: 'connectivity',
+      concurrency: 1,
+      tasks: [{
+        id: 'backend-graph:startup-ready',
+        run: async() => {
+          await awaitAgentContainerRuntimeRehydration();
+          await this.subscribeToAgentChannels();
+        },
+        onExhausted: () => { connectivityFailed = true; },
+      }],
+    });
+    if (connectivityFailed) throw new Error('Backend graph startup readiness could not be restored');
     await agentWaitProvider.scheduler.start();
     // Provider import and heartbeat storage can wait on vault/DB initialization; neither may gate job recovery.
     void import('../app/Providers/ChatHeartbeatServiceProvider')
@@ -1848,6 +2017,19 @@ export class BackendGraphWebSocketService {
     const pending = new Map<string, Set<string> | undefined>((await agentJobProvider.jobs.jobsForList(1, false))
       .filter(job => job.createdAt <= this.recoveryCutoff && job.status === 'running' && job.visibility !== 'tab')
       .map(job => [job.jobId, undefined]));
+    const releaseTaskFromPending = (job: Job, taskIndex: number): void => {
+      const task = job.tasks[taskIndex];
+      if (!task) return;
+      let remaining = pending.get(job.jobId);
+      if (!remaining) {
+        // The job has not been claimed yet. Retire only this task, preserving
+        // every still-running sibling for the outer recovery re-check loop.
+        remaining = runningKeys(job);
+        pending.set(job.jobId, remaining);
+      }
+      remaining.delete(keyOf(task, taskIndex));
+      if (remaining.size === 0) pending.delete(job.jobId);
+    };
     const eligibleTask = async(job: Job, taskIndex: number): Promise<boolean> => {
       const task = job.tasks[taskIndex];
       if (!task || task.status !== 'running' || !task.threadId || task.returnedAt || this.recoveryAbort.signal.aborted) return false;
@@ -1856,11 +2038,15 @@ export class BackendGraphWebSocketService {
       if (remaining && !remaining.has(key)) return false;
       const runtime = probeAgentContainerRuntime(undefined, task.threadId, 'desktop');
       if (runtime === true || this.decisionThreadOwned(job.parentChannel ?? 'sulla-desktop', task.threadId)) {
-        remaining?.delete(key); // A live owner has taken responsibility for this task.
+        releaseTaskFromPending(job, taskIndex); // A live owner has taken responsibility for this task.
         return false;
       }
-      if (runtime === undefined || this.deliveringDecisionThreads.has(task.threadId)) return false;
-      return !await this.hasPendingDecision(task.threadId);
+      if (runtime === undefined) return false;
+      if (this.deliveringDecisionThreads.has(task.threadId) || await this.hasPendingDecision(task.threadId)) {
+        releaseTaskFromPending(job, taskIndex);
+        return false;
+      }
+      return true;
     };
     const eligible = async(job: Job): Promise<boolean> => {
       const exhausted = (job.restartResumeCount ?? 0) >= 2;
@@ -1901,25 +2087,33 @@ export class BackendGraphWebSocketService {
         if (claimed.exhausted.length) pending.delete(id);
         return claimed;
       },
-    }, (job, taskIndex) => {
-      // Dispatch owns/records the running turn. Do not wait for a possibly
-      // hours-long worker before admitting its siblings or the next job.
-      this.resumeInterruptedTask(job, taskIndex);
+    }, async(job, taskIndex) => {
+      // The receipt resolves at dispatch acceptance, not when the long-running worker finishes.
+      const receipt = await this.resumeInterruptedTask(job, taskIndex);
+      if (receipt === 'deferred') return 'deferred';
       pending.get(job.jobId)?.delete(keyOf(job.tasks[taskIndex], taskIndex));
-      return Promise.resolve();
     }, (job, reason) => {
       if (job.parentChannel && job.parentThreadId) enqueueAgentCompletion(job.parentChannel, job.parentThreadId, { jobId: job.jobId, taskIndex: -1, results: [], failureReason: reason });
-    }, 2, undefined, eligibleTask);
+    }, 2, undefined, eligibleTask, this.recoveryScheduler);
     await returnedTaskSettlement.settleStranded();
     if ((process as any).type === 'browser') {
       this.orgMessagingAbort?.abort();
       this.orgMessagingAbort = new AbortController();
       this.orgMessengerFleet.run(this.orgMessagingAbort.signal).catch(error => console.warn('[BackendGraphWS] Org messaging stopped unexpectedly:', error));
     }
+    let startupResumeStageDrained = false;
+    if (pending.size === 0) {
+      startupResumeStageDrained = true;
+      this.markStartupResumeStageDrained();
+    }
     while (pending.size && !this.recoveryAbort.signal.aborted) {
       await waitForAutomaticAgentExecution(this.recoveryAbort.signal);
       try {
         await recovery.recover();
+        if (!startupResumeStageDrained) {
+          startupResumeStageDrained = true;
+          this.markStartupResumeStageDrained();
+        }
       } catch (error) {
         if (this.recoveryAbort.signal.aborted) return;
         console.warn('[BackendGraphWS] Retaining pending recovery tasks while services reconnect:', error);
@@ -1929,39 +2123,104 @@ export class BackendGraphWebSocketService {
     }
   }
 
+  private awaitRecoveryDispatchAcceptance(
+    key: string,
+    dispatch: () => Promise<AgentInboxDeliveryReceipt>,
+  ): Promise<AgentInboxDeliveryReceipt | 'handed-off'> {
+    const previous = this.activeAborts.get(key);
+    return new Promise<AgentInboxDeliveryReceipt | 'handed-off'>((resolve, reject) => {
+      let settled = false;
+      let watcher: ReturnType<typeof setInterval> | undefined;
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      const finish = (value: AgentInboxDeliveryReceipt | 'handed-off'): void => {
+        if (settled) return;
+        settled = true;
+        if (watcher) clearInterval(watcher);
+        if (timeout) clearTimeout(timeout);
+        resolve(value);
+      };
+      const failed = (error: unknown): void => {
+        if (settled) return;
+        settled = true;
+        if (watcher) clearInterval(watcher);
+        if (timeout) clearTimeout(timeout);
+        reject(error);
+      };
+      const resolveWhenAdmitted = (): void => {
+        // Known S4 gap: this observes thread-key ownership, not a unique dispatch acceptance token.
+        const current = this.activeAborts.get(key);
+        if (current && current !== previous) finish('accepted');
+      };
+      const dispatched = dispatch();
+      watcher = setInterval(resolveWhenAdmitted, 100);
+      watcher.unref?.();
+      timeout = setTimeout(() => finish('handed-off'), RECOVERY_DISPATCH_ACCEPTANCE_TIMEOUT_MS);
+      timeout.unref?.();
+      void dispatched.then(finish, failed);
+      resolveWhenAdmitted();
+    });
+  }
+
   private resumeInterruptedTask(job: import('../tools/agents/jobRegistry').AgentJob, taskIndex: number, wakeClaim?: RuntimeWakeRecoveryClaim): Promise<HiddenWorkerResumeResult> {
     const claimedTask = job.tasks[taskIndex];
     if (!claimedTask?.threadId) return Promise.resolve('stale');
     const expected = { threadId: wakeClaim?.threadId ?? claimedTask.threadId, generation: wakeClaim?.generation ?? (claimedTask.generation ?? 1) };
     let receipt: AgentInboxDeliveryReceipt = 'deferred';
+    let resolveAccepted!: (result: HiddenWorkerResumeResult) => void;
+    let accepted = false;
+    const acceptedPromise = new Promise<HiddenWorkerResumeResult>(resolve => { resolveAccepted = resolve });
+    const markAccepted = (result: HiddenWorkerResumeResult): void => {
+      if (accepted) return;
+      accepted = true;
+      resolveAccepted(result);
+    };
     const dispatcher = new RecoveredAgentTaskDispatcher(agentJobProvider.service, async(current, index, controller) => {
       const task = current.tasks[index], channel = current.parentChannel || 'sulla-desktop';
       if (task.threadId !== expected.threadId || (task.generation ?? 1) !== expected.generation || task.returnedAt || controller.signal.aborted || this.recoveryAbort.signal.aborted) {
         receipt = 'failed';
+        markAccepted('stale');
         return;
       }
       const checkin = await this.restartResumeCheckin(current.jobId, index);
-      if (this.recoveryAbort.signal.aborted || controller.signal.aborted) { receipt = 'failed'; return }
+      if (this.recoveryAbort.signal.aborted || controller.signal.aborted) { receipt = 'failed'; markAccepted('stale'); return }
       let inputProducerId = task.inputProducerId;
       if (!inputProducerId) {
         inputProducerId = `agent-task:${ current.jobId }:${ index }:${ task.generation ?? 1 }`;
         const updated = await agentJobProvider.states.transition(current.jobId, index, { inputProducerId });
-        if (updated?.tasks[index]?.inputProducerId !== inputProducerId) { receipt = 'failed'; return }
+        if (updated?.tasks[index]?.inputProducerId !== inputProducerId) { receipt = 'failed'; markAccepted('stale'); return }
       }
-      receipt = await this.dispatchToAgent(channel, channel === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop',
+      const dispatchPromise = this.dispatchToAgent(channel, channel === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop',
         agentRestartResumePacket(current, task, index, checkin),
         task.threadId, undefined, task.agentId, 'system', {
           source: 'runtime_restart_recovery', inputProducerId, delegatedJobId: current.jobId, delegatedTaskIndex: index, generation: task.generation ?? 1,
           ...(wakeClaim ? { runtimeWakeRecovery: wakeClaim } : {}),
         }, undefined, controller);
+      void this.awaitRecoveryDispatchAcceptance(this.abortKey(channel, expected.threadId), () => dispatchPromise)
+        .then(dispatchReceipt => {
+          if (dispatchReceipt === 'accepted') markAccepted('accepted');
+          else if (dispatchReceipt === 'deferred') markAccepted('deferred');
+          else if (dispatchReceipt === 'failed') markAccepted('failed');
+          else markAccepted('handed-off');
+        })
+        .catch(() => markAccepted('deferred'));
+      // Keep the durable stop-signal bridge alive for the full worker run even
+      // though the scheduler releases its slot as soon as ownership is accepted.
+      receipt = await dispatchPromise;
       if (receipt === 'failed') console.warn('[BackendGraphWS] Interrupted worker turn failed; recovery will not replay it in this startup.');
     });
     const run = dispatcher.dispatchIfRunning(job, taskIndex, () => waitForAutomaticAgentExecution(this.recoveryAbort.signal), expected);
     this.dispatchedRuns.add(run);
-    return run.then((dispatched): HiddenWorkerResumeResult => !dispatched ? 'stale' : receipt === 'deferred' ? 'deferred' : 'accepted').catch((error): HiddenWorkerResumeResult => {
-      if (error?.name !== 'AbortError') console.error('[BackendGraphWS] Interrupted worker dispatch failed:', error);
-      return 'stale';
+    void run.then(dispatched => {
+      if (!dispatched) markAccepted('stale');
+      else if (receipt === 'failed') markAccepted('failed');
+      else if (receipt === 'deferred') markAccepted('deferred');
+      else markAccepted('accepted');
+    }).catch(error => {
+      if (error?.name === 'AbortError' || this.recoveryAbort.signal.aborted) { markAccepted('stale'); return }
+      console.error('[BackendGraphWS] Interrupted worker dispatch failed:', error);
+      markAccepted('deferred');
     }).finally(() => this.dispatchedRuns.delete(run));
+    return acceptedPromise;
   }
 
   private async restartResumeCheckin(jobId: string, taskIndex: number): Promise<import('../database/models/AgentJobMessagingModel').AgentJobCheckin | null> {

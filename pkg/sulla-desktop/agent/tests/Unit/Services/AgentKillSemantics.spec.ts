@@ -32,21 +32,23 @@ describe('intentional kill semantics', () => {
 
   it('does not replay a stopped completion after restart', async() => {
     // risk: restart recovery resurrects intentionally killed work
-    const enqueue = vi.fn();
+    const replay = vi.fn();
     const stopped = { ...job('child', 'parent', 'child-thread', 'stopped'), stoppedBy: 'human' as const };
-    const recovery = new AgentCompletionRecoveryService({ pendingCompletions: async() => [stopped] }, { enqueue } as any, new CompletionDeliveryPolicy());
+    const recovery = new AgentCompletionRecoveryService({ pendingCompletions: async() => [stopped] }, { replay, notifyReady: vi.fn() } as any, new CompletionDeliveryPolicy());
     await recovery.recover();
-    expect(enqueue).not.toHaveBeenCalled();
+    expect(replay).not.toHaveBeenCalled();
   });
 
   it('still wakes for an accidental failure', async() => {
     // risk: provider crashes become invisible to the manager
-    const enqueue = vi.fn();
+    const replay = vi.fn();
+    const notifyReady = vi.fn();
     const failed = { ...job('child', 'parent', 'child-thread'), status: 'failed' as const, results: [{ label: 'child', status: 'error' as const, output: 'provider crashed', threadId: 'child-thread', contract: 'result' }] };
     failed.tasks[0].completion = failed.results[0];
-    const recovery = new AgentCompletionRecoveryService({ pendingCompletions: async() => [failed] }, { enqueue } as any, new CompletionDeliveryPolicy());
+    const recovery = new AgentCompletionRecoveryService({ pendingCompletions: async() => [failed] }, { replay, notifyReady } as any, new CompletionDeliveryPolicy());
     await recovery.recover();
-    expect(enqueue).toHaveBeenCalledOnce();
+    expect(replay).toHaveBeenCalledOnce();
+    expect(notifyReady).toHaveBeenCalledOnce();
   });
 
   it('kills descendants through grandchildren', async() => {

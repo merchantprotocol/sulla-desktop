@@ -94,6 +94,7 @@
             :class="{ 'browser-tab-hidden': route.path !== `/Browser/${tab.id}` }"
             :tab-id="tab.id"
             :is-visible="route.path === `/Browser/${tab.id}`"
+            :is-page-released="!processPerTab && releasedLegacyChatTabIds.has(tab.id)"
           />
         </template>
       </div>
@@ -128,6 +129,8 @@ import BookmarksPane from './bookmarks/BookmarksPane.vue';
 import ModeRail from './chat/components/chrome/ModeRail.vue';
 import { ConversationShellPolicy } from './conversations/ConversationShellPolicy';
 import { AgentRouterNativeContentPolicy } from './AgentRouterNativeContentPolicy';
+import { HiddenTabReleaser } from '@pkg/shared/HiddenTabReleaser';
+import { HiddenChatTabPageState } from './chat/HiddenChatTabPageState';
 
 import { getHumanPresenceTracker } from '@pkg/agent/services/HumanPresenceTracker';
 import NoAiConnectedBanner from '@pkg/components/NoAiConnectedBanner.vue';
@@ -239,6 +242,58 @@ const openedTabIds = reactive(new Set<string>());
 const processPerTab = localStorage.getItem('tabs.processPerTab') !== 'false';
 const nativeContentPolicy = new AgentRouterNativeContentPolicy(processPerTab);
 const nativeContentActive = computed(() => nativeContentPolicy.isActive(route.path, browserTabs, openedTabIds));
+const windowKey = new URLSearchParams(window.location.search).get('windowKey') || 'main';
+const hiddenChatPageState = new HiddenChatTabPageState(localStorage, window);
+const releasedLegacyChatTabIds = reactive(new Set<string>());
+const knownLegacyTabIds = new Set<string>();
+const legacyHiddenTabReleaser = new HiddenTabReleaser({
+  now: () => Date.now(),
+  setTimeout: (callback, delayMs) => window.setTimeout(callback, delayMs),
+  clearTimeout: handle => window.clearTimeout(handle as number),
+}, {
+  isHidden: tabId => {
+    const tab = browserTabs.find(candidate => candidate.id === tabId);
+    return !processPerTab && openedTabIds.has(tabId) && !releasedLegacyChatTabIds.has(tabId)
+      && tab?.mode === 'chat' && route.path !== `/Browser/${ tabId }`;
+  },
+  canRelease: tabId => {
+    const activity = hiddenChatPageState.readActivity(windowKey, tabId);
+    // An unsent draft lives only in this renderer; releasing would destroy it.
+    return activity?.pageMounted === true && !activity.turnActive && !activity.microphoneActive && !activity.draftDirty;
+  },
+  release: tabId => releasedLegacyChatTabIds.add(tabId),
+});
+
+function syncLegacyChatReleasers(): void {
+  const current = new Set(browserTabs.map(tab => tab.id));
+  for (const tabId of knownLegacyTabIds) if (!current.has(tabId)) {
+    legacyHiddenTabReleaser.forget(tabId);
+    releasedLegacyChatTabIds.delete(tabId);
+    hiddenChatPageState.clear(windowKey, tabId);
+    knownLegacyTabIds.delete(tabId);
+  }
+  for (const tab of browserTabs) {
+    knownLegacyTabIds.add(tab.id);
+    if (processPerTab || tab.mode !== 'chat' || !openedTabIds.has(tab.id)) {
+      legacyHiddenTabReleaser.forget(tab.id);
+      releasedLegacyChatTabIds.delete(tab.id);
+      continue;
+    }
+    if (route.path === `/Browser/${ tab.id }`) {
+      legacyHiddenTabReleaser.show(tab.id);
+      releasedLegacyChatTabIds.delete(tab.id);
+    } else if (!releasedLegacyChatTabIds.has(tab.id)) {
+      legacyHiddenTabReleaser.hide(tab.id);
+    }
+  }
+}
+
+watch(() => [route.path, [...openedTabIds].join(','), browserTabs.map(tab => `${ tab.id }:${ tab.mode }`).join(',')], syncLegacyChatReleasers, { immediate: true });
+
+function onHiddenChatPageActivity(event: Event): void {
+  const detail = (event as CustomEvent<{ windowKey?: string; tabId?: string }>).detail;
+  if (detail?.windowKey === windowKey && detail.tabId) legacyHiddenTabReleaser.recheck(detail.tabId);
+}
 const internalTabElements = new Map<string, HTMLElement>();
 const internalTabObservers = new Map<string, ResizeObserver>();
 const crashedInternalTabIds = reactive(new Set<string>());
@@ -837,6 +892,7 @@ const presenceTracker = getHumanPresenceTracker();
 
 onMounted(async() => {
   ownerChatNavigation.start();
+  window.addEventListener(HiddenChatTabPageState.ACTIVITY_EVENT, onHiddenChatPageActivity);
   window.addEventListener('sulla:chrome-ready', onChromeReady, { once: true });
   ipcRenderer.on('app:shutting-down' as any, onAppShuttingDown as any);
   ipcRenderer.on('internal-tab-view:crashed' as any, onInternalTabCrashed as any);
@@ -884,6 +940,8 @@ onMounted(async() => {
 });
 
 onUnmounted(() => {
+  legacyHiddenTabReleaser.dispose();
+  window.removeEventListener(HiddenChatTabPageState.ACTIVITY_EVENT, onHiddenChatPageActivity);
   ownerChatNavigation.stop();
   window.removeEventListener('sulla:chrome-ready', onChromeReady);
   ipcRenderer.removeListener('app:shutting-down' as any, onAppShuttingDown as any);
