@@ -392,6 +392,49 @@ describe('stable agent provider workspace aliases', () => {
     expect(resolved.providerWorkspacePath).toBe(expected.providerWorkspacePath);
     expect(writes).toEqual([[metadataRoot, 'antigravity', marker]]);
   });
+
+  it('preserves a persisted channel-scoped workspace alias when a chat later resumes under a named agent', async() => {
+    const metadataRoot = `${ GUEST_CONVERSATIONS_ROOT }/thread-channel-to-agent`;
+    const storageWorkspacePath = `${ metadataRoot }/workspace`;
+    const channelWorkspace = resolver.resolve('sulla-desktop', storageWorkspacePath);
+    const channelMarker = `agent-alias-v1:${ channelWorkspace.providerWorkspacePath.split('/').pop() }`;
+    const markers = new Map<string, string>([
+      [`${ metadataRoot }\0provider:antigravity`, channelMarker],
+    ]);
+    const writes: Array<[string, string, string]> = [];
+    const store: ProviderWorkspaceLayoutMarkerStore = {
+      read:  async(root, key) => markers.get(`${ root }\0${ key }`),
+      write: async(root, key, value) => {
+        writes.push([root, key, value]);
+        markers.set(`${ root }\0${ key }`, value);
+      },
+    };
+    const policy = new AgentProviderWorkspaceLayoutPolicy(resolver, store);
+
+    const resolved = await policy.resolve({
+      agentId: 'account-manager',
+      legacyAgentIds: ['sulla-desktop'],
+      storageWorkspacePath,
+      metadataRoot,
+      sessionKey: AgentProviderWorkspaceLayoutPolicy.sessionKey('antigravity'),
+      hasExistingSession: true,
+    });
+
+    expect(resolved.layout).toBe('agent-alias-v1');
+    expect(resolved.providerWorkspacePath).toBe(channelWorkspace.providerWorkspacePath);
+    expect(writes).toEqual([[metadataRoot, 'antigravity', channelMarker]]);
+
+    // Unrelated markers must still fail closed even when legacyAgentIds are supplied.
+    markers.set(`${ metadataRoot }\0antigravity`, `agent-alias-v1:${ 'f'.repeat(24) }`);
+    await expect(new AgentProviderWorkspaceLayoutPolicy(resolver, store).resolve({
+      agentId: 'account-manager',
+      legacyAgentIds: ['sulla-desktop'],
+      storageWorkspacePath,
+      metadataRoot,
+      sessionKey: AgentProviderWorkspaceLayoutPolicy.sessionKey('antigravity'),
+      hasExistingSession: true,
+    })).rejects.toThrow('does not match the persisted session');
+  });
 });
 
 describe('container-local provider session reset', () => {
