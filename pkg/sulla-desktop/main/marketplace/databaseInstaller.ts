@@ -277,17 +277,45 @@ export async function installIntegrationPackage(
   return result;
 }
 
-async function artifactExists(client: PoolClient, kind: InstallableKind, slug: string): Promise<{ exists: boolean; userEdited: boolean }> {
+export interface MarketplaceArtifactState {
+  exists: boolean;
+  /** Legacy install guard: true when this row is not marketplace-owned or carries user/system edits. */
+  userEdited: boolean;
+  /** Content-level edit flag used when deciding whether a DB-only version can be safely replaced. */
+  contentEdited: boolean;
+  sourceKind?: string;
+  systemOwned: boolean;
+}
+
+async function artifactExists(client: PoolClient, kind: InstallableKind, slug: string): Promise<MarketplaceArtifactState> {
   const table = kind === 'routine' ? 'workflows' : kind === 'skill' ? 'skill_definitions' : kind === 'agent' ? 'agent_definitions' : `${ kind }_definitions`;
-  const edited = kind === 'skill'
-    ? `(source_kind <> 'marketplace' OR (source_hash IS NOT NULL AND content_hash IS DISTINCT FROM source_hash))`
-    : kind === 'agent'
-      ? `(source_kind <> 'marketplace' OR user_edited)`
-      : kind === 'routine'
-        ? `(source_kind <> 'marketplace' OR user_edited OR system)`
-        : `(source_kind <> 'marketplace' OR user_edited)`;
-  const row = await client.query(`SELECT ${ edited } AS user_edited FROM ${ table } WHERE ${ kind === 'routine' ? 'id' : 'slug' } = $1`, [slug]);
-  return { exists: (row.rowCount ?? 0) > 0, userEdited: row.rows[0]?.user_edited === true };
+  const contentEdited = kind === 'skill'
+    ? '(source_hash IS NOT NULL AND content_hash IS DISTINCT FROM source_hash)'
+    : 'COALESCE(user_edited,FALSE)';
+  const systemOwned = kind === 'routine' ? 'COALESCE(system,FALSE)' : kind === 'agent' ? 'COALESCE(is_builtin,FALSE)' : 'FALSE';
+  const row = await client.query(`SELECT source_kind, ${ contentEdited } AS content_edited, ${ systemOwned } AS system_owned FROM ${ table } WHERE ${ kind === 'routine' ? 'id' : 'slug' } = $1`, [slug]);
+  const exists = (row.rowCount ?? 0) > 0;
+  const current = row.rows[0];
+  const sourceKind = typeof current?.source_kind === 'string' ? current.source_kind : undefined;
+  const edited = current?.content_edited === true;
+  const protectedSystemRow = current?.system_owned === true;
+  return {
+    exists,
+    // Keep the pre-Files installer behavior for database-only installs.
+    userEdited: exists && (sourceKind !== 'marketplace' || edited || protectedSystemRow),
+    contentEdited: edited,
+    sourceKind,
+    systemOwned: protectedSystemRow,
+  };
+}
+
+/** Reads the legacy runtime row before a Files install when no Files primary already owns the item. */
+export class MarketplaceArtifactStateReader {
+  constructor(private readonly database: Pick<typeof postgresClient, 'transaction'> = postgresClient) {}
+
+  read(kind: InstallableKind, slug: string): Promise<MarketplaceArtifactState> {
+    return this.database.transaction(client => artifactExists(client, kind, slug));
+  }
 }
 
 async function installArtifact(
