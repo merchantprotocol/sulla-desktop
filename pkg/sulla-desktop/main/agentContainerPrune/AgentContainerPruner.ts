@@ -18,6 +18,27 @@ import type {
 import { AgentContainerPruneConfig } from './AgentContainerPruneConfig';
 import { AgentContainerPruneEligibilityPolicy } from './AgentContainerPruneEligibilityPolicy';
 import type { AgentWorkspaceSweeper, AgentWorkspaceSweepPass } from './AgentWorkspaceSweeper';
+import type { AgentContainerLifecyclePolicy } from './AgentContainerLifecyclePolicy';
+import type {
+  AgentContainerDependencyReclaimerPort,
+  AgentContainerLifecycleCandidate,
+  AgentContainerLifecycleMode,
+  AgentContainerLifecycleSettings,
+  AgentContainerLifecycleState,
+} from './AgentContainerLifecycleTypes';
+import { AgentContainerPruneWorkQueue } from './AgentContainerPruneWorkQueue';
+import type { AgentContainerSaveThenRemove } from './AgentContainerSaveThenRemove';
+
+/** Save-then-remove lifecycle (C2/C4/C5/C6). When present, every removal goes through `remover`. */
+export interface AgentContainerLifecycleDependencies {
+  settings: AgentContainerLifecycleSettings;
+  policy: AgentContainerLifecyclePolicy;
+  remover: AgentContainerSaveThenRemove;
+  /** Story A's dependency reclaimer; absent = the low-disk pass skips the deps step. */
+  reclaimer?: AgentContainerDependencyReclaimerPort;
+  /** Timer-path saves in flight at once (low-disk removals run one at a time to re-measure). */
+  concurrency?: number;
+}
 
 export interface AgentContainerPruneLogger {
   info(message: string): void;
@@ -40,6 +61,7 @@ export interface AgentContainerPrunerDependencies {
   config: AgentContainerPruneConfig;
   /** Conversation-workspace sweep run in the same single-flight pass; absent keeps container-only behavior. */
   workspaces?: AgentWorkspaceSweeper;
+  lifecycle?: AgentContainerLifecycleDependencies;
   now?: () => number;
 }
 
@@ -143,6 +165,10 @@ export class AgentContainerPruner {
       return result;
     }
 
+    if (this.dependencies.lifecycle?.settings.enabled) {
+      return this.pruneLifecycle({ ...input, inventory, lifecycle: this.dependencies.lifecycle });
+    }
+
     const skippedCounts: Record<string, number> = {};
     const initial: EvaluatedContainer[] = [];
     let activeContainerCount = 0;
@@ -182,12 +208,30 @@ export class AgentContainerPruner {
         const current = await this.recheck(candidate, path, skippedCounts);
         if (!current) continue;
         await this.reportWorkspaceBeforeRemoval(workspaces, current.container);
-        try {
-          await this.dependencies.inventory.removeStopped(current.container.id);
-        } catch (error) {
-          this.increment(skippedCounts, 'remove-failed');
-          this.dependencies.logger.warn(`Skipped ${ current.container.name}: docker rm -v failed: ${ String(error) }`);
-          continue;
+        const lifecycle = this.dependencies.lifecycle;
+        if (lifecycle) {
+          // B2: even with the lifecycle timers off, nothing is removed before it is saved or recorded.
+          const state = lifecycle.policy.stateFor(await this.readPruneEvidence(current.container));
+          const outcome = await lifecycle.remover.remove({
+            container: current.container,
+            state,
+            reason: path === 'pressure' ? 'low-disk' : state,
+            jobId: current.jobId,
+            taskIndex: current.taskIndex,
+            stillRemovable: async latest => this.dependencies.policy.assess(latest, await this.readPruneEvidence(latest), this.now(), path).eligible,
+          });
+          if (outcome.status === 'skipped') {
+            this.increment(skippedCounts, outcome.reason);
+            continue;
+          }
+        } else {
+          try {
+            await this.dependencies.inventory.removeStopped(current.container.id);
+          } catch (error) {
+            this.increment(skippedCounts, 'remove-failed');
+            this.dependencies.logger.warn(`Skipped ${ current.container.name}: docker rm -v failed: ${ String(error) }`);
+            continue;
+          }
         }
         const record = this.removalRecord(current);
         removed.push(record);
@@ -224,6 +268,162 @@ export class AgentContainerPruner {
     this.dependencies.logger.info(`Agent-container prune finished: trigger=${ trigger }, path=${ path }, before=${ JSON.stringify(before) }, after=${ JSON.stringify(after) }, SizeRw=${ sizeRwBytes }, VM df delta=${ vmDiskBytesFreed }, Mac statfs delta=${ macDiskBytesFreed }, total bytes freed=${ result.totalBytesFreed }, skipped=${ JSON.stringify(skippedCounts) }`);
 
     return result;
+  }
+
+  /** C2/C4/C5 timers, or C6 low disk when VM free space is under the trigger. */
+  private async pruneLifecycle(input: {
+    trigger: AgentContainerPruneTrigger;
+    path: AgentContainerPrunePath;
+    dryRun: boolean;
+    startedAt: number;
+    before: DiskUsageSnapshot;
+    simulatedUsagePercent?: number;
+    inventory: AgentContainerInventoryItem[];
+    lifecycle: AgentContainerLifecycleDependencies;
+  }): Promise<AgentContainerPruneLastResult> {
+    const { trigger, dryRun, startedAt, before, simulatedUsagePercent, inventory, lifecycle } = input;
+    const { settings } = lifecycle;
+    const freeBefore = this.vmFreeBytes(before);
+    const mode: AgentContainerLifecycleMode = freeBefore !== undefined && freeBefore < settings.lowDiskTriggerFreeBytes ? 'low-disk' : 'timer';
+    const path: AgentContainerPrunePath = mode === 'low-disk' || input.path === 'pressure' ? 'pressure' : 'timer';
+    const skippedCounts: Record<string, number> = {};
+    const candidates: AgentContainerLifecycleCandidate[] = [];
+    let activeContainerCount = 0;
+    for (const container of inventory) {
+      const evidence = await this.readPruneEvidence(container);
+      if (this.isActive(container, evidence)) activeContainerCount++;
+      const decision = lifecycle.policy.assess(container, evidence, this.now(), mode);
+      if (decision.action === 'keep') {
+        this.increment(skippedCounts, decision.reason);
+        continue;
+      }
+      candidates.push({ container, decision });
+    }
+    this.orderLifecycleCandidates(candidates, mode);
+    if (mode === 'low-disk') {
+      this.dependencies.logger.warn(`Low disk: VM free ${ freeBefore } bytes < trigger ${ settings.lowDiskTriggerFreeBytes }; timers overridden until free > ${ settings.lowDiskTargetFreeBytes }.`);
+    }
+
+    const planned: RemovedAgentContainer[] = [];
+    const removed: RemovedAgentContainer[] = [];
+    let sizeRwBytes = 0;
+    let estimatedBytesFreed = 0;
+    let after = before;
+    let message: string | undefined;
+    const workspaces = this.dependencies.workspaces?.beginPass({ dryRun, path });
+
+    if (dryRun) {
+      for (const candidate of candidates) {
+        planned.push(this.lifecycleRecord(candidate));
+        estimatedBytesFreed += candidate.container.sizeRwBytes ?? 0;
+      }
+    } else {
+      const targetReached = () => {
+        const free = this.vmFreeBytes(after);
+        return mode === 'low-disk' && free !== undefined && free > settings.lowDiskTargetFreeBytes;
+      };
+      if (mode === 'low-disk') {
+        after = await this.reclaimDependencies(inventory, lifecycle, simulatedUsagePercent, after);
+        if (targetReached()) message = `Low disk: dependency reclaim reached the target; no containers removed.`;
+      }
+      const removeOne = async(candidate: AgentContainerLifecycleCandidate): Promise<void> => {
+        const freeBeforeRemoval = this.vmFreeBytes(after);
+        const outcome = await lifecycle.remover.remove({
+          container: candidate.container,
+          state: candidate.decision.state,
+          reason: candidate.decision.reason,
+          jobId: candidate.decision.jobId,
+          taskIndex: candidate.decision.taskIndex,
+          stillRemovable: async latest => lifecycle.policy.assess(latest, await this.readPruneEvidence(latest), this.now(), mode).action === 'save-and-remove',
+        });
+        if (outcome.status === 'skipped') {
+          this.increment(skippedCounts, outcome.reason);
+          return;
+        }
+        removed.push(this.lifecycleRecord(candidate));
+        sizeRwBytes += outcome.sizeRwBytes ?? 0;
+        await this.sweepPrunedWorkspace(workspaces, candidate.container);
+        if (mode === 'low-disk') {
+          after = await this.readUsage(simulatedUsagePercent);
+          const freeNow = this.vmFreeBytes(after);
+          const freed = freeNow !== undefined && freeBeforeRemoval !== undefined ? Math.max(0, freeNow - freeBeforeRemoval) : 0;
+          this.dependencies.logger.info(`Low disk: removed ${ candidate.container.name } (${ candidate.decision.state }, saved=${ outcome.saved }) freed ${ freed } bytes (SizeRw ${ String(outcome.sizeRwBytes) }); VM free now ${ String(freeNow) } bytes.`);
+        }
+      };
+      const queue = new AgentContainerPruneWorkQueue(mode === 'low-disk' ? 1 : lifecycle.concurrency ?? 2);
+      await queue.run(candidates, removeOne, () => !targetReached());
+      if (mode === 'low-disk' && !targetReached()) {
+        message ??= `Low disk: VM free ${ String(this.vmFreeBytes(after)) } bytes is still under the target after removing ${ removed.length } containers; running agents and chats are never touched.`;
+        this.dependencies.logger.warn(message);
+      }
+    }
+
+    const workspaceReceipt = await this.sweepOrphanWorkspaces(workspaces);
+    if (!dryRun && mode === 'timer') after = await this.readUsage(simulatedUsagePercent);
+    const result = this.finishResult({
+      trigger: trigger === 'manual' ? 'manual' : mode === 'low-disk' ? 'pressure' : trigger, path, status: 'completed', dryRun, startedAt, before, after, removed, planned,
+      sizeRwBytes, estimatedBytesFreed, skippedCounts, activeContainerCount, simulatedUsagePercent, message, workspaces: workspaceReceipt,
+    });
+    this.dependencies.logger.info(`Agent-container lifecycle pass finished: mode=${ mode }, dryRun=${ dryRun }, removed=${ removed.length }, planned=${ planned.length }, SizeRw=${ sizeRwBytes }, skipped=${ JSON.stringify(skippedCounts) }`);
+
+    return result;
+  }
+
+  /** C6 step 1: reclaim deps/build output from every non-running agent container (chats included, C8). */
+  private async reclaimDependencies(
+    inventory: AgentContainerInventoryItem[],
+    lifecycle: AgentContainerLifecycleDependencies,
+    simulatedUsagePercent: number | undefined,
+    current: DiskUsageSnapshot,
+  ): Promise<DiskUsageSnapshot> {
+    const reclaimer = lifecycle.reclaimer;
+    if (!reclaimer) {
+      this.dependencies.logger.warn('Low disk: no dependency reclaimer is wired; skipping the deps step.');
+      return current;
+    }
+    const targets = inventory.filter(container => !container.running && container.labels['com.sulla.workload'] === 'agent' &&
+      container.name.startsWith('sulla-agent-') && container.labels['com.docker.compose.project'] !== 'sulla');
+    let total = 0;
+    await new AgentContainerPruneWorkQueue(lifecycle.concurrency ?? 2).run(targets, async container => {
+      try {
+        const result = await reclaimer.reclaim({ containerId: container.id, containerName: container.name, persistenceHash: container.persistenceHash ?? null });
+        total += Math.max(0, result.bytesFreed);
+        this.dependencies.logger.info(`Low disk: reclaimed dependencies from ${ container.name }: freed ${ result.bytesFreed } bytes (${ result.removedPaths.length } paths)${ result.skippedReason ? `; skipped: ${ result.skippedReason }` : '' }.`);
+      } catch (error) {
+        this.dependencies.logger.warn(`Low disk: dependency reclaim failed for ${ container.name }: ${ String(error) }`);
+      }
+    });
+    const after = await this.readUsage(simulatedUsagePercent);
+    this.dependencies.logger.info(`Low disk: dependency reclaim freed ${ total } bytes across ${ targets.length } containers; VM free now ${ String(this.vmFreeBytes(after)) } bytes.`);
+
+    return after;
+  }
+
+  /** C6 order: longest-parked first, then finished, then stopped/failed; oldest first within each. */
+  private orderLifecycleCandidates(candidates: AgentContainerLifecycleCandidate[], mode: AgentContainerLifecycleMode): void {
+    const rank: Record<AgentContainerLifecycleState, number> = { parked: 0, finished: 1, stopped: 2, failed: 2 };
+    candidates.sort((left, right) => (mode === 'low-disk' ? rank[left.decision.state] - rank[right.decision.state] : 0) ||
+      left.decision.idleSinceMs - right.decision.idleSinceMs);
+  }
+
+  private lifecycleRecord(candidate: AgentContainerLifecycleCandidate): RemovedAgentContainer {
+    return {
+      id: candidate.container.id,
+      name: candidate.container.name,
+      jobId: candidate.decision.jobId,
+      taskIndex: candidate.decision.taskIndex,
+      finishedAt: new Date(candidate.decision.idleSinceMs).toISOString(),
+      sizeRwBytes: candidate.container.sizeRwBytes,
+      reason: candidate.decision.reason,
+    };
+  }
+
+  /** VM free space: the smaller of the VM data disk and the Docker root readings. */
+  private vmFreeBytes(snapshot: DiskUsageSnapshot): number | undefined {
+    const readings = [snapshot.vmData, snapshot.dockerRoot]
+      .filter((outcome): outcome is Extract<DiskUsageProbeOutcome, { ok: true }> => !!outcome?.ok)
+      .map(outcome => outcome.reading.freeBytes);
+    return readings.length ? Math.min(...readings) : undefined;
   }
 
   private async reportWorkspaceBeforeRemoval(

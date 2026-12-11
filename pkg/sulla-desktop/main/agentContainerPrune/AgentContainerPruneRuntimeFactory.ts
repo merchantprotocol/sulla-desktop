@@ -41,6 +41,12 @@ import { AgentWorkspaceSweeper } from './AgentWorkspaceSweeper';
 import { AgentWorkspaceTaskThreadRepository, type AgentWorkspaceTaskThreadPort } from './repositories/AgentWorkspaceTaskThreadRepository';
 import { GuestConversationWorkspaceRemover, type GuestScriptRunnerPort } from './GuestConversationWorkspaceRemover';
 import { SettingsDrivenAgentContainerPruner, type AgentContainerPruneSettingsPort } from './SettingsDrivenAgentContainerPruner';
+import { AgentWorkspaceRemovalGateRegistry } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
+import { AGENT_WORKSPACE_SAVE_RECORD_DIRECTORY, AgentWorkspaceSaveRecordStore } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceSaveRecordStore';
+import { AgentWorkspaceSaver, DockerAgentWorkspaceSaveLayerLocator, type AgentWorkspaceSaveCredentialPort } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceSaver';
+import { AgentContainerLifecyclePolicy } from './AgentContainerLifecyclePolicy';
+import type { AgentContainerDependencyReclaimerPort, AgentContainerLifecycleSettings } from './AgentContainerLifecycleTypes';
+import { AgentContainerSaveThenRemove } from './AgentContainerSaveThenRemove';
 
 /** Main-process composition root. Behavior remains injectable in the component classes. */
 export class AgentContainerPruneRuntimeFactory {
@@ -59,9 +65,19 @@ export class AgentContainerPruneRuntimeFactory {
 
       return vmStorageRetentionService.agentContainerPruneSettings();
     },
+    /** GitHub token the platform already uses for agent pushes (same source as GitMirrorCache / git_push). */
+    private readonly saveCredentials: AgentWorkspaceSaveCredentialPort = {
+      githubToken: async() => {
+        const { getIntegrationService } = await import('@pkg/agent/services/IntegrationService');
+
+        return (await getIntegrationService().getIntegrationValue('github', 'token'))?.value;
+      },
+    },
+    /** Story A's AgentDependencyReclaimer for the C6 deps step; wired by the composition root. */
+    private readonly dependencyReclaimer: () => AgentContainerDependencyReclaimerPort | undefined = () => undefined,
   ) {}
 
-  createPruner(retentionMs?: number): AgentContainerPruner {
+  createPruner(retentionMs?: number, lifecycle?: AgentContainerLifecycleSettings): AgentContainerPruner {
     const environmentConfig = AgentContainerPruneConfig.fromEnvironment(this.environment);
     const config = retentionMs === undefined
       ? environmentConfig
@@ -88,7 +104,40 @@ export class AgentContainerPruneRuntimeFactory {
       logger: this.logger,
       config,
       workspaces: this.createWorkspaceSweeper(config, inventory, hasher),
+      lifecycle: this.createLifecycle(config, inventory, docker, lifecycle),
     });
+  }
+
+  /** Always present, so every removal path saves first (B2); `enabled` only switches the C2-C6 timers on. */
+  private createLifecycle(
+    config: AgentContainerPruneConfig,
+    inventory: AgentContainerInventory,
+    docker: AgentContainerDockerCommandPort,
+    lifecycle: AgentContainerLifecycleSettings | undefined,
+  ) {
+    const settings: AgentContainerLifecycleSettings = lifecycle ?? {
+      enabled: false, parkedSaveAfterMs: 60 * 60_000, finishedRetentionMs: config.retentionMs, stoppedRemoveMs: 5 * 60_000,
+      lowDiskTriggerFreeBytes: 10 * 1024 ** 3, lowDiskTargetFreeBytes: 15 * 1024 ** 3,
+    };
+    const saver = new AgentWorkspaceSaver(
+      new DockerAgentWorkspaceSaveLayerLocator(docker),
+      { run: (args, stdin, timeoutMs) => this.guestScript.run(args, stdin, timeoutMs) },
+      this.saveCredentials,
+    );
+
+    return {
+      settings,
+      policy: new AgentContainerLifecyclePolicy(settings),
+      remover: new AgentContainerSaveThenRemove({
+        inventory,
+        saver,
+        records: new AgentWorkspaceSaveRecordStore(path.join(this.userDataPath, AGENT_WORKSPACE_SAVE_RECORD_DIRECTORY)),
+        gate: AgentWorkspaceRemovalGateRegistry.shared(),
+        logger: this.logger,
+      }),
+      reclaimer: this.dependencyReclaimer(),
+      concurrency: 2,
+    };
   }
 
   private createWorkspaceSweeper(
@@ -110,7 +159,7 @@ export class AgentContainerPruneRuntimeFactory {
   createScheduler(): AgentContainerPruneScheduler {
     const settingsDriven = new SettingsDrivenAgentContainerPruner(
       this.pruneSettings,
-      retentionMs => this.createPruner(retentionMs),
+      (retentionMs, lifecycle) => this.createPruner(retentionMs, lifecycle),
       AgentContainerPruneConfig.fromEnvironment(this.environment).retentionMs,
       (this.environment.SULLA_AGENT_PRUNE_RETENTION_MS ?? '').trim() !== '',
       this.logger,
