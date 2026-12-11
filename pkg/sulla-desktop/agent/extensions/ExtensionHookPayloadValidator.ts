@@ -5,7 +5,7 @@
 
 import type { ExtensionHookPayloadSchema, HookPayloadSchemaNode } from './HookRegistry';
 
-const MAX_SAFE_HOOK_DEPTH = 9;
+const MAX_SAFE_HOOK_DEPTH = 8;
 const MAX_SAFE_HOOK_NODES = 256;
 const MAX_SAFE_HOOK_ARRAY_ITEMS = 64;
 const MAX_SAFE_HOOK_STRING_LENGTH = 4_096;
