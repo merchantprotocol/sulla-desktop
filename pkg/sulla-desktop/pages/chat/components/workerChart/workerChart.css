@@ -61,6 +61,37 @@
   background: transparent;
   color: var(--mk-text);
 }
+.worker-chart__scope {
+  display: grid;
+  flex: none;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px;
+  padding: 4px 4px 3px;
+}
+.worker-chart__scope button {
+  min-width: 0;
+  max-width: 100%;
+  padding: 4px 2px;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--mk-line);
+  border-radius: 6px;
+  background: var(--mk-soft);
+  color: var(--mk-text2);
+  font-size: 9px;
+  line-height: 1.15;
+  text-align: center;
+  white-space: normal;
+  cursor: pointer;
+}
+.worker-chart__scope button[aria-pressed="true"] {
+  border-color: var(--mk-ac);
+  background: color-mix(in srgb, var(--mk-ac) 10%, var(--mk-cd));
+  color: var(--mk-ac);
+}
+.worker-chart__scope button:focus-visible, .worker-chart__elsewhere-pill:focus-visible, .worker-chart__completed-toggle:focus-visible {
+  outline: 2px solid var(--mk-ac);
+  outline-offset: 1px;
+}
 .worker-chart__surface--overlay {
   position: fixed;
   background: var(--bg-surface);
@@ -105,6 +136,23 @@
   padding: 0;
   list-style: none;
 }
+.worker-chart__completed-toggle {
+  position: absolute;
+  z-index: 2;
+  left: 4px;
+  width: calc(100% - 8px);
+  min-height: 22px;
+  padding: 3px 4px;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--mk-line);
+  border-radius: 7px;
+  background: var(--mk-cd);
+  color: var(--mk-text2);
+  font-size: 10px;
+  line-height: 1.2;
+  text-align: left;
+  cursor: pointer;
+}
 .worker-chart__node {
   display: flex;
   align-items: center;
@@ -122,6 +170,7 @@
   white-space: nowrap;
   cursor: pointer;
 }
+.worker-chart__node[data-dimmed="true"] { opacity: .52; }
 .worker-chart__node:focus-visible, .worker-chart__rail-trigger:focus-visible, .worker-chart__open:focus-visible {
   outline: 2px solid var(--mk-ac);
   outline-offset: 2px;
@@ -186,6 +235,54 @@
   background: transparent;
   cursor: pointer;
   pointer-events: auto;
+}
+.worker-chart__elsewhere-pill {
+  position: absolute;
+  z-index: 3;
+  top: 56px;
+  right: 2px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  max-width: calc(var(--chart-gutter-w, 116px) - 20px);
+  min-width: 0;
+  min-height: 22px;
+  padding: 3px 6px;
+  overflow: hidden;
+  border: 1px solid var(--mk-line);
+  border-radius: 99px;
+  background: var(--mk-cd);
+  color: var(--mk-text2);
+  box-shadow: var(--mk-sh1);
+  font-size: 10px;
+  line-height: 1.2;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  pointer-events: auto;
+}
+.worker-chart__elsewhere-count { display: none; }
+.worker-chart__elsewhere-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.worker-chart--narrow .worker-chart__elsewhere-pill {
+  top: 52px;
+  right: 0;
+  width: 24px;
+  min-width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 8px;
+}
+.worker-chart--narrow .worker-chart__elsewhere-count { display: block; font-variant-numeric: tabular-nums; }
+.worker-chart--narrow .worker-chart__elsewhere-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  clip-path: inset(50%);
 }
 .worker-chart__rail-dots { position: absolute; inset: 0; display: block; }
 .worker-chart__rail-dot { position: absolute; width: 8px; height: 8px; min-width: 0; padding: 0; border-radius: 50%; }

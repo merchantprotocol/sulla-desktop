@@ -471,6 +471,25 @@ describe('useThreadAgentActivity', () => {
     expect(activity.checkIns.value).toEqual([]);
   });
 
+  it('exposes a live all-active root and count across chats without leaking it into this-chat scope', async() => {
+    // risk: cross-chat work is invisible and its pill/count goes stale while this chat is quiet.
+    const rows = new RowFactory();
+    const local = { ...rows.create('local:0', 'thread-a', null), state: 'parked' as const };
+    const elsewhere = rows.create('elsewhere:0', 'thread-b', 'worker-tab');
+    const snapshot = ref<AgentStateSnapshot>({ version: 1, generatedAt: iso(1_700_000_000_000), rows: [local, elsewhere] });
+    const activity = useActivityWithConsumer({ snapshot, threadId: ref<string | undefined>('thread-a'), now: () => 1_700_000_000_000 });
+
+    expect(activity.allActiveCount.value).toBe(2);
+    expect(flatten(activity.allActiveRoot.value)).toContain('elsewhere:0');
+    expect(flatten(activity.chartRoot.value)).toEqual(['chat:thread-a', 'local:0']);
+
+    snapshot.value = { version: 2, generatedAt: iso(1_700_000_000_001), rows: [local, { ...elsewhere, state: 'done' }] };
+    await settle();
+
+    expect(activity.allActiveCount.value).toBe(1);
+    expect(flatten(activity.allActiveRoot.value)).toEqual(['all-active', 'chat:thread-a', 'local:0']);
+  });
+
   // risk: dropped live events — an agent clock behind the renderer must not hide a fresh check-in (A2).
   it('delivers a live check-in whose agent clock lags the renderer clock', async() => {
     const rendererNow = Date.parse('2026-11-26T12:00:00.000Z');

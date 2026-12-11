@@ -6,7 +6,7 @@
 -->
 <template>
   <aside
-    v-if="props.root"
+    v-if="props.root || controller.allActiveCount > 0"
     :ref="controller.host"
     class="worker-chart"
     :class="{ 'worker-chart--narrow': controller.isNarrow, 'worker-chart--rail': controller.isRail, 'worker-chart--hidden': controller.hidden }"
@@ -35,6 +35,18 @@
       </span>
     </button>
 
+    <button
+      v-if="controller.hasActiveElsewhere"
+      class="worker-chart__elsewhere-pill"
+      type="button"
+      :aria-label="`${controller.allActiveCount} active elsewhere`"
+      title="Show all active agents"
+      @click="controller.showAllActive()"
+    >
+      <span class="worker-chart__elsewhere-count" aria-hidden="true">{{ controller.allActiveCount }}</span>
+      <span class="worker-chart__elsewhere-label">{{ controller.allActiveCount }} active elsewhere</span>
+    </button>
+
     <Teleport :disabled="!controller.isNarrow || !controller.overlayOpen" to="body">
       <section
         v-if="!controller.isNarrow || controller.overlayOpen"
@@ -49,12 +61,39 @@
         @click.self="controller.isNarrow && controller.closeChartOverlay(true)"
       >
         <div
+          v-if="controller.hasScopeToggle"
+          class="worker-chart__scope"
+          role="group"
+          aria-label="Agent activity scope"
+        >
+          <button
+            class="worker-chart__scope-chat"
+            type="button"
+            :aria-pressed="!controller.showingAllActiveScope"
+            @click="controller.showThisChat()"
+          >This chat</button>
+          <button
+            class="worker-chart__scope-all"
+            type="button"
+            :aria-pressed="controller.showingAllActiveScope"
+            @click="controller.showAllActive()"
+          >All active ({{ controller.allActiveCount }})</button>
+        </div>
+        <div
           :ref="controller.tree"
           class="worker-chart__tree"
           :class="{ 'worker-chart__tree--overlay': controller.isNarrow }"
           @scroll="controller.repositionPopover()"
         >
           <WorkerChartLinks :links="controller.links" :content-height="controller.chart.contentHeight" />
+          <button
+            v-if="controller.completedCount > 0"
+            class="worker-chart__completed-toggle"
+            type="button"
+            :style="{ top: `${controller.completedSectionTop}px` }"
+            :aria-expanded="controller.completedIsExpanded"
+            @click="controller.toggleCompleted()"
+          >Completed ({{ controller.completedCount }})</button>
           <TransitionGroup
             name="worker-chart-row"
             tag="ul"
@@ -125,6 +164,10 @@ import type { WorkerChartControllerSources, WorkerChartSnippetTick } from './Wor
 const props = defineProps<{
   /** Current chat's real agent tree, mapped by the caller from its live presenter. */
   root: WorkerChartAgent | null;
+  /** Grouped live activity across every chat. */
+  allActiveRoot?: WorkerChartAgent | null;
+  /** Key-deduplicated live/actionable count across Sulla. */
+  allActiveCount?: number;
   /** Measured width of the chat column; below 900 px the chart becomes a compact rail. */
   chatColumnWidth: number;
   snippetTick?: WorkerChartSnippetTick | null;
@@ -140,6 +183,9 @@ const emit = defineEmits<{
 }>();
 const sources: WorkerChartControllerSources = {
   root: computed(() => props.root),
+  allActiveRoot: computed(() => props.allActiveRoot),
+  allActiveCount: computed(() => props.allActiveCount),
+  scopeInfoProvided: computed(() => props.allActiveCount !== undefined || props.allActiveRoot !== undefined),
   chatColumnWidth: computed(() => props.chatColumnWidth),
   snippetTick: computed(() => props.snippetTick),
   actionBlips: computed(() => props.actionBlips ?? new Map()),

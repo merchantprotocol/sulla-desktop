@@ -30,6 +30,12 @@ export interface ThreadAgentActivityProjection {
   agents: readonly PresentedThreadAgent[];
 }
 
+export interface AllActiveAgentActivityProjection {
+  allActiveCount: number;
+  groups: readonly { rootThreadId: string; roots: ThreadAgentActivityNode[] }[];
+  agents: readonly PresentedThreadAgent[];
+}
+
 /** Projects the shared live-agent snapshot into only the current thread's proven tree. */
 export class ThreadAgentActivityPresenter {
   static readonly activityWindowMs = 154_000;
@@ -75,12 +81,13 @@ export class ThreadAgentActivityPresenter {
 
     const decisionIds = [...new Set(flat.flatMap(node => node.row.decisionIds ?? []))];
     const scopedThreads = new Set(flat.map(node => node.row.threadId).filter((id): id is string => !!id));
+    const ownerThreadIds = scoped.ownerThreadIds ?? (scoped.ownerThreadId ? [scoped.ownerThreadId] : []);
     const openDecisions = decisions.filter(decision => DecisionAttention.active(decision, now) &&
-      (scopedThreads.has(decision.conversationId) || (decisionIds.includes(decision.id) && decision.conversationId === scoped.ownerThreadId)));
+      (scopedThreads.has(decision.conversationId) || (decisionIds.includes(decision.id) && ownerThreadIds.includes(decision.conversationId))));
     const openDecisionIds = openDecisions.map(decision => decision.id);
     const humanActionableDecisions = openDecisions.filter(decision => DecisionAttention.humanActionable(decision, now));
     const openByThread = new Set(humanActionableDecisions.map(decision => decision.conversationId));
-    const openByOwner = new Set(humanActionableDecisions.filter(decision => decision.conversationId === scoped.ownerThreadId).map(decision => decision.id));
+    const openByOwner = new Set(humanActionableDecisions.filter(decision => ownerThreadIds.includes(decision.conversationId)).map(decision => decision.id));
     const needsYouRows = new Set(flat.filter(node => openByThread.has(node.row.threadId ?? '') ||
       (node.row.decisionIds ?? []).some(id => openByOwner.has(id))).map(node => node.row.key));
     const agents = flat.map(node => this.present(node.row, needsYouRows.has(node.row.key)));
@@ -97,19 +104,73 @@ export class ThreadAgentActivityPresenter {
     return this.current;
   }
 
-  private scopeTree(builder: AgentTreeBuilder, rows: readonly AgentStateRow[], threadId: string | undefined): { scope: ThreadAgentScope; ownerThreadId?: string; roots: AgentTreeNode[] } {
+  /** Projects the globally active, key-deduplicated rows into a chat-grouped forest. */
+  projectAllActive(snapshot: AgentStateSnapshot, now = Date.now(), decisions: readonly DecisionRecord[] = []): AllActiveAgentActivityProjection {
+    const uniqueRows = new Map<string, AgentStateRow>();
+    for (const row of snapshot.rows) uniqueRows.set(row.key, row);
+    const actionable = decisions.filter(decision => DecisionAttention.active(decision, now) && DecisionAttention.humanActionable(decision, now));
+    const decisionIds = new Set(actionable.map(decision => decision.id));
+    const decisionThreads = new Set(actionable.map(decision => decision.conversationId));
+    const candidates = [...uniqueRows.values()].map(row => ({ row,
+      needsYou: decisionThreads.has(row.threadId ?? '') || (row.decisionIds ?? []).some(id => decisionIds.has(id)) }));
+    const activeRows = candidates.filter(({ row, needsYou }) => this.isNonTerminal(row.state) || (needsYou && row.state !== 'failed'));
+    const activeKeys = new Set(activeRows.map(({ row }) => row.key));
+    const activeJobIds = new Set(activeRows.filter(({ row }) => this.isNonTerminal(row.state)).map(({ row }) => row.jobId));
+    const treeRows = new Map(activeRows.map(({ row }) => [row.key, row]));
+    for (const row of uniqueRows.values()) if (activeJobIds.has(row.jobId)) treeRows.set(row.key, row);
+    const candidateByKey = new Map(candidates.map(candidate => [candidate.row.key, candidate]));
+    for (const row of treeRows.values()) this.observe(row, now);
+    const presented = [...treeRows.values()].map(row => this.present(row, candidateByKey.get(row.key)?.needsYou ?? false));
+    const presentedByKey = new Map(presented.map(agent => [agent.row.key, agent]));
+    const active = activeRows.map(({ row }) => presentedByKey.get(row.key)!);
+    const builder = new AgentTreeBuilder([...treeRows.values()]);
+    const groups = [...new Set(presented.map(agent => agent.row.rootThreadId ?? agent.row.parentThreadId ?? 'other'))]
+      .sort((left, right) => left.localeCompare(right))
+      .flatMap(rootThreadId => {
+        const roots = builder.forGroup(rootThreadId).map(node => this.presentTree(node, presentedByKey));
+        return roots.length ? [{ rootThreadId, roots }] : [];
+      });
+    const scopedKeys = new Set(treeRows.keys());
+    this.prune(now, scopedKeys);
+    return { allActiveCount: active.length, groups, agents: active };
+  }
+
+  private scopeTree(builder: AgentTreeBuilder, rows: readonly AgentStateRow[], threadId: string | undefined): {
+    scope: ThreadAgentScope; ownerThreadId?: string; ownerThreadIds?: readonly string[]; roots: AgentTreeNode[];
+  } {
     if (threadId === undefined) return { scope: 'empty', roots: [] };
 
     const rootRows = rows.filter(row => row.rootThreadId === threadId);
-    if (rootRows.length) return { scope: 'root', ownerThreadId: threadId, roots: builder.forThread(threadId) };
+    const parentRoots = builder.forParentThread(threadId);
+    const parentRows = builder.flatten(parentRoots).map(node => node.row);
+    if (rootRows.length) return { scope: 'root', ownerThreadId: threadId,
+      roots: this.combineTrees(builder, builder.forThread(threadId), parentRoots) };
 
     const matches = rows.filter(row => row.threadId === threadId && row.rootThreadId !== null);
     const rootIds = [...new Set(matches.map(row => row.rootThreadId!))];
     // An exact child-thread match proves descendants only when it identifies one root.
-    if (rootIds.length !== 1 || matches.length === 0) return { scope: 'empty', roots: [] };
-    const allRoots = builder.forThread(rootIds[0]);
-    const matchKeys = new Set(matches.map(row => row.key));
-    return { scope: 'child', ownerThreadId: rootIds[0], roots: this.matchedSubtrees(allRoots, matchKeys) };
+    if (rootIds.length === 1 && matches.length > 0) {
+      const allRoots = builder.forThread(rootIds[0]);
+      const matchKeys = new Set(matches.map(row => row.key));
+      const matched = this.matchedSubtrees(allRoots, matchKeys);
+      return { scope: 'child', ownerThreadId: rootIds[0],
+        ...(parentRows.length ? { ownerThreadIds: [rootIds[0], threadId] } : {}),
+        roots: this.combineTrees(builder, matched, parentRoots) };
+    }
+    // Direct launches are an independent proof of ownership, even when no original
+    // task row survived or legacy child-thread matches are ambiguous.
+    if (parentRows.length) return { scope: 'root', ownerThreadId: threadId, roots: parentRoots };
+    return { scope: 'empty', roots: [] };
+  }
+
+  private combineTrees(builder: AgentTreeBuilder, ...forests: readonly AgentTreeNode[][]): AgentTreeNode[] {
+    const rows = new Map<string, AgentStateRow>();
+    for (const forest of forests) for (const node of builder.flatten(forest)) rows.set(node.row.key, node.row);
+    return builder.forRows([...rows.values()]);
+  }
+
+  private isNonTerminal(state: AgentRowState): boolean {
+    return state === 'queued' || state === 'working' || state === 'parked' || state === 'quiet' || state === 'blocked';
   }
 
   private matchedSubtrees(nodes: readonly AgentTreeNode[], matches: ReadonlySet<string>): AgentTreeNode[] {

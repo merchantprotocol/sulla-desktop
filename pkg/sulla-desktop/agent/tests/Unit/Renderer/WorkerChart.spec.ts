@@ -161,8 +161,84 @@ describe('WorkerChart', () => {
     expect(document.body.querySelector('[role="dialog"][aria-label="Worker chart"]')).toBeNull();
   });
 
-  it('renders every agent in a wide fan-out and keeps a finished agent until the linger delay ends', async () => {
-    // risk: agent visibility — every child needs its own row; completed rows retain their existing linger window
+  it('keeps the narrow empty gutter reachable and toggles to grouped all-active agents', async() => {
+    // risk: active work in other chats has no reachable entry point when this chat is empty.
+    const allActiveRoot: WorkerChartAgent = {
+      id: 'all-active', name: 'All active', initials: 'A', state: 'idle', children: [
+        { id: 'chat:other-chat', name: 'Chat other-chat', initials: 'C', state: 'idle', children: [
+          { id: 'worker-other:0', name: 'Other chat worker', initials: 'OW', state: 'working' },
+        ] },
+      ],
+    };
+    const wrapper = mount(WorkerChart, {
+      props: { root: null, allActiveRoot, allActiveCount: 1, chatColumnWidth: 899 },
+      attachTo: document.body,
+    });
+    wrappers.push(wrapper);
+
+    expect(wrapper.find('aside.worker-chart').exists()).toBe(true);
+    const elsewhere = wrapper.get('.worker-chart__elsewhere-pill');
+    expect(elsewhere.attributes('aria-label')).toBe('1 active elsewhere');
+    await elsewhere.trigger('click');
+    await nextTick();
+    expect(document.body.querySelector('[data-agent-id="worker-other:0"]')).not.toBeNull();
+    expect(document.body.querySelector('.worker-chart__scope-all')?.getAttribute('aria-pressed')).toBe('true');
+
+    document.body.querySelector<HTMLButtonElement>('.worker-chart__scope-chat')?.click();
+    await nextTick();
+    expect(document.body.querySelector('[data-agent-id="worker-other:0"]')).toBeNull();
+  });
+
+  it('keeps This chat reachable if the global active scope empties after switching', async() => {
+    // risk: an empty global projection unmounts the chart before the user can return to their chat.
+    const wrapper = mount(WorkerChart, {
+      props: {
+        root: sampleTree(), allActiveRoot: { id: 'all-active', name: 'All active', initials: 'A', state: 'idle' },
+        allActiveCount: 1, chatColumnWidth: 1_000,
+      },
+      attachTo: document.body,
+    });
+    wrappers.push(wrapper);
+
+    await wrapper.get('.worker-chart__scope-all').trigger('click');
+    await wrapper.setProps({ allActiveRoot: null, allActiveCount: 0 });
+    await nextTick();
+
+    expect(wrapper.find('aside.worker-chart').exists()).toBe(true);
+    await wrapper.get('.worker-chart__scope-chat').trigger('click');
+    await nextTick();
+    expect(wrapper.find('[data-agent-id="worker-1"]').exists()).toBe(true);
+  });
+
+  it('moves completed branches into a collapsed section while keeping active same-job siblings dimmed', async() => {
+    // risk: finished tasks vanish from inspection while completed task siblings are still running.
+    const wrapper = mountChart({
+      id: 'root', name: 'Sulla', initials: 'S', state: 'working', children: [
+        { id: 'finished:0', jobId: 'multi-task', taskIndex: 0, name: 'Finished sibling', initials: 'FS', state: 'done' },
+        { id: 'active:1', jobId: 'multi-task', taskIndex: 1, name: 'Active sibling', initials: 'AS', state: 'working' },
+        { id: 'completed-only:0', jobId: 'finished-job', taskIndex: 0, name: 'Completed job', initials: 'CJ', state: 'failed', usageThreadId: 'completed-tab' },
+      ],
+    });
+
+    vi.advanceTimersByTime(10_000);
+    await nextTick();
+
+    expect(wrapper.get('[data-agent-id="finished:0"]').attributes('data-dimmed')).toBe('true');
+    expect(wrapper.get('.worker-chart__completed-toggle').text()).toContain('Completed (1)');
+    expect(wrapper.get('.worker-chart__completed-toggle').attributes('aria-expanded')).toBe('false');
+    expect(wrapper.find('[data-agent-id="completed-only:0"]').exists()).toBe(false);
+
+    await wrapper.get('.worker-chart__completed-toggle').trigger('click');
+    await nextTick();
+    await wrapper.get('[data-agent-id="completed-only:0"]').trigger('click');
+    await nextTick();
+    expect(document.body.querySelector('.worker-chart__popover')).not.toBeNull();
+    document.body.querySelector<HTMLButtonElement>('.worker-chart__open')?.click();
+    expect(wrapper.emitted('open-agent')).toEqual([[{ agentId: 'completed-only:0' }]]);
+  });
+
+  it('renders every agent in a wide fan-out and moves finished agents to Completed after the linger delay', async () => {
+    // risk: agent visibility — finished rows must remain inspectable after their brief active-tree linger.
     const children: WorkerChartAgent[] = ['a', 'b', 'c', 'd', 'e', 'f'].map((id): WorkerChartAgent => ({
       id: `worker-${id}`, name: `Worker ${id}`, initials: id.toUpperCase(), state: id === 'f' ? 'done' : 'working',
     }));
@@ -182,6 +258,12 @@ describe('WorkerChart', () => {
     vi.advanceTimersByTime(1);
     await nextTick();
     expect(ids()).toEqual(['root', 'worker-a', 'worker-b', 'worker-c', 'worker-d', 'worker-e']);
+    expect(wrapper.get('.worker-chart__completed-toggle').text()).toContain('Completed (1)');
+    expect(wrapper.get('.worker-chart__completed-toggle').attributes('aria-expanded')).toBe('false');
+    expect(wrapper.find('[data-agent-id="worker-f"]').exists()).toBe(false);
+    await wrapper.get('.worker-chart__completed-toggle').trigger('click');
+    await nextTick();
+    expect(ids()).toContain('worker-f');
   });
 
   it('animates the marker belonging to the agent that reported a snippet tick', async () => {

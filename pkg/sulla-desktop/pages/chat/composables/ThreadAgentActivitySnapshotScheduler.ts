@@ -22,6 +22,8 @@ export class ThreadAgentActivitySnapshotScheduler {
   private scopedRows: readonly AgentStateRow[] = [];
   private scopedWorking = false;
   private publishedRows: readonly AgentStateRow[] = [];
+  private publishedGlobalActiveRows: readonly AgentStateRow[] = [];
+  private globalActiveRows: readonly AgentStateRow[] = [];
   private lastPublishedAt: number | null = null;
   private readonly lastActionCounts = new Map<string, number>();
   private readonly pendingActionBlips = new Map<string, number>();
@@ -35,23 +37,27 @@ export class ThreadAgentActivitySnapshotScheduler {
     this.latestSnapshot = initialSnapshot;
   }
 
-  observe(snapshot: AgentStateSnapshot, threadId: string | undefined): void {
+  observe(snapshot: AgentStateSnapshot, threadId: string | undefined, actionableRowKeys: ReadonlySet<string> = new Set()): void {
     const threadChanged = !this.initialized || this.activeThreadId !== threadId;
     this.initialized = true;
     this.activeThreadId = threadId;
     this.latestSnapshot = snapshot;
+    this.globalActiveRows = this.activeRows(snapshot, actionableRowKeys);
     const rows = this.rowsForThread(snapshot, threadId);
     this.scopedRows = rows;
     this.scopedWorking = rows.some(row => row.state === 'working');
     this.collectActionDeltas(rows, threadChanged);
 
-    if (this.scopedWorking) {
-      if (threadChanged || this.timer === null) this.publish(rows, true);
+    const scopedChanged = this.rowsChanged(rows);
+    const globalChanged = this.rowsDiffer(this.globalActiveRows, this.publishedGlobalActiveRows);
+    const globalIdentityChanged = this.activeIdentityChanged(this.globalActiveRows, this.publishedGlobalActiveRows);
+    if (this.hasWorkingRows()) {
+      if (threadChanged || this.timer === null || globalIdentityChanged) this.publish(rows, true);
       this.syncTimer();
       return;
     }
 
-    if (threadChanged || this.rowsChanged(rows)) this.publish(rows, true);
+    if (threadChanged || scopedChanged || globalChanged) this.publish(rows, true);
     this.syncTimer();
   }
 
@@ -59,8 +65,9 @@ export class ThreadAgentActivitySnapshotScheduler {
 
   private publish(rows: readonly AgentStateRow[], force = false): void {
     const now = this.now();
-    if (force || this.rowsChanged(rows)) {
+    if (force || this.rowsChanged(rows) || this.rowsDiffer(this.globalActiveRows, this.publishedGlobalActiveRows)) {
       this.publishedRows = rows;
+      this.publishedGlobalActiveRows = this.globalActiveRows;
       this.lastPublishedAt = now;
       this.sink.publish(this.latestSnapshot, now);
       return;
@@ -75,7 +82,7 @@ export class ThreadAgentActivitySnapshotScheduler {
     this.drainActionBlips();
     const now = this.now();
     if (this.activeThreadId && (this.lastPublishedAt === null || now - this.lastPublishedAt >= this.intervalMs)) {
-      if (this.scopedWorking) this.publish(this.scopedRows);
+      if (this.hasWorkingRows()) this.publish(this.scopedRows);
       else {
         this.sink.tick?.(now);
         this.lastPublishedAt = now;
@@ -143,11 +150,34 @@ export class ThreadAgentActivitySnapshotScheduler {
   }
 
   private rowsChanged(rows: readonly AgentStateRow[]): boolean {
-    if (rows.length !== this.publishedRows.length) return true;
-    for (let index = 0; index < rows.length; index++) {
-      if (!this.sameValue(rows[index], this.publishedRows[index])) return true;
-    }
+    return this.rowsDiffer(rows, this.publishedRows);
+  }
+
+  private rowsDiffer(left: readonly AgentStateRow[], right: readonly AgentStateRow[]): boolean {
+    if (left.length !== right.length) return true;
+    for (let index = 0; index < left.length; index++) if (!this.sameValue(left[index], right[index])) return true;
     return false;
+  }
+
+  private activeIdentityChanged(left: readonly AgentStateRow[], right: readonly AgentStateRow[]): boolean {
+    if (left.length !== right.length) return true;
+    return left.some((row, index) => {
+      const previous = right[index];
+      return row.key !== previous.key || row.state !== previous.state || row.rootThreadId !== previous.rootThreadId ||
+        row.parentThreadId !== previous.parentThreadId || row.parentJobId !== previous.parentJobId ||
+        row.parentTaskIndex !== previous.parentTaskIndex || row.threadId !== previous.threadId ||
+        row.label !== previous.label || row.canOpen !== previous.canOpen;
+    });
+  }
+
+  private hasWorkingRows(): boolean {
+    return this.scopedWorking || this.globalActiveRows.some(row => row.state === 'working');
+  }
+
+  private activeRows(snapshot: AgentStateSnapshot, actionableRowKeys: ReadonlySet<string>): AgentStateRow[] {
+    const activeStates = new Set<AgentStateRow['state']>(['queued', 'working', 'parked', 'quiet', 'blocked']);
+    const rows = new Map(snapshot.rows.filter(row => activeStates.has(row.state) || actionableRowKeys.has(row.key)).map(row => [row.key, row]));
+    return [...rows.values()];
   }
 
   private sameValue(left: unknown, right: unknown, pairs = new WeakMap<object, WeakSet<object>>()): boolean {
@@ -172,21 +202,32 @@ export class ThreadAgentActivitySnapshotScheduler {
     if (!threadId) return [];
     const builder = new AgentTreeBuilder(snapshot.rows);
     const rootRows = snapshot.rows.filter(row => row.rootThreadId === threadId);
-    if (rootRows.length) return builder.flatten(builder.forThread(threadId)).map(node => node.row);
+    const parentTree = builder.forParentThread(threadId);
+    const parentRows = builder.flatten(parentTree).map(node => node.row);
+    if (rootRows.length) return this.rowsFromTrees(builder, builder.forThread(threadId), parentTree);
 
     const matches = snapshot.rows.filter(row => row.threadId === threadId && row.rootThreadId !== null);
     const rootIds = [...new Set(matches.map(row => row.rootThreadId!))];
-    if (rootIds.length !== 1 || !matches.length) return [];
+    if (rootIds.length === 1 && matches.length) {
+      const matchingKeys = new Set(matches.map(row => row.key));
+      const rows: AgentStateRow[] = [];
+      const collect = (node: AgentTreeNode, inMatchedSubtree = false): void => {
+        const include = inMatchedSubtree || matchingKeys.has(node.row.key);
+        if (include) rows.push(node.row);
+        for (const child of node.children) collect(child, include);
+      };
+      for (const node of builder.forThread(rootIds[0])) collect(node);
+      if (parentRows.length) return this.rowsFromTrees(builder, builder.forRows(rows), parentTree);
+      return rows;
+    }
 
-    const matchingKeys = new Set(matches.map(row => row.key));
-    const rows: AgentStateRow[] = [];
-    const collect = (node: AgentTreeNode, inMatchedSubtree = false): void => {
-      const include = inMatchedSubtree || matchingKeys.has(node.row.key);
-      if (include) rows.push(node.row);
-      for (const child of node.children) collect(child, include);
-    };
-    for (const node of builder.forThread(rootIds[0])) collect(node);
-    return rows;
+    return parentRows;
+  }
+
+  private rowsFromTrees(builder: AgentTreeBuilder, ...trees: readonly AgentTreeNode[][]): AgentStateRow[] {
+    const rows = new Map<string, AgentStateRow>();
+    for (const tree of trees) for (const node of builder.flatten(tree)) rows.set(node.row.key, node.row);
+    return builder.flatten(builder.forRows([...rows.values()])).map(node => node.row);
   }
 
   private stop(): void {

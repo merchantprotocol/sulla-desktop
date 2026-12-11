@@ -72,15 +72,17 @@
               <SearchBar />
 
               <EmptyState
-                v-if="!hasTranscript"
+                v-if="!hasTranscript && !chartRoot && allActiveCount === 0"
                 :suggestions="suggestions"
                 @pick="onSuggestion"
               />
-              <Transcript v-else :reporting-level="reportingLevel">
+              <Transcript v-if="hasTranscript || chartRoot || allActiveCount > 0" :reporting-level="reportingLevel">
                 <!-- The worker chart lives inside the transcript's scroll area, sticky on the right. -->
-                <template v-if="chartRoot" #aside>
+                <template v-if="chartRoot || allActiveCount > 0" #aside>
                   <WorkerChart
                     :root="chartRoot"
+                    :all-active-root="allActiveRoot"
+                    :all-active-count="allActiveCount"
                     :chat-column-width="chatColumnWidth"
                     :snippet-tick="snippetTick"
                     :action-blips="actionBlips"
@@ -513,6 +515,8 @@ const threadAgentActivity = useThreadAgentActivity({
   traceHistory: (parentThreadId, jobId, taskIndex) => ipcRenderer.invoke('agents:trace-history', parentThreadId, jobId, taskIndex) as Promise<AgentTraceHistoryData | null>,
 });
 const chartRoot = threadAgentActivity.chartRoot;
+const allActiveRoot = threadAgentActivity.allActiveRoot;
+const allActiveCount = threadAgentActivity.allActiveCount;
 const snippetTick = threadAgentActivity.snippetTick;
 const actionBlips = threadAgentActivity.actionBlips;
 const activityNow = () => threadAgentActivity.clock.value;
@@ -804,7 +808,8 @@ function updateChatColumnWidth(): void {
 }
 // The chart sits in the transcript's right gutter from 900px up; below that it is
 // WorkerChart's 24px overlay rail and the messages keep the full width.
-const chartInGutter = computed(() => hasTranscript.value && Boolean(chartRoot.value) && chatColumnWidth.value >= 900);
+const chartInGutter = computed(() => (hasTranscript.value || Boolean(chartRoot.value) || allActiveCount.value > 0) &&
+  (Boolean(chartRoot.value) || allActiveCount.value > 0) && chatColumnWidth.value >= 900);
 onMounted(() => {
   updateChatColumnWidth();
   window.addEventListener('resize', updateChatColumnWidth);
@@ -821,20 +826,19 @@ onBeforeUnmount(() => {
 });
 
 async function openChartAgent({ agentId }: { agentId: string }): Promise<void> {
-  const projection = threadAgentActivity.projection.value;
-  const selected = projection.agents.find(agent => agent.row.key === agentId);
-  if (!selected) {
+  const snapshotRows = agentStateClient.snapshot.value.rows;
+  const row = snapshotRows.find(candidate => candidate.key === agentId);
+  if (!row) {
     // The chart's virtual chat root is already open; focus its existing message/stop controls.
-    if (chartRoot.value?.id === agentId) mainRef.value?.querySelector<HTMLTextAreaElement>('.composer-wrap textarea')?.focus();
+    if (chartRoot.value?.id === agentId || allActiveRoot.value?.id === agentId) mainRef.value?.querySelector<HTMLTextAreaElement>('.composer-wrap textarea')?.focus();
     return;
   }
 
-  const row = selected.row;
   if (!row.canOpen) return;
   const parent = row.parentJobId !== null && row.parentTaskIndex !== null
-    ? projection.agents.find(agent => agent.row.jobId === row.parentJobId && agent.row.taskIndex === row.parentTaskIndex)?.row
+    ? snapshotRows.find(candidate => candidate.jobId === row.parentJobId && candidate.taskIndex === row.parentTaskIndex)
     : undefined;
-  const parentThreadId = parent?.threadId || row.rootThreadId || subAgentParentThreadId.value;
+  const parentThreadId = row.parentThreadId || parent?.threadId || row.rootThreadId || subAgentParentThreadId.value;
   if (!parentThreadId) return;
   const opened = await ipcRenderer.invoke('agents:open-job-in-tab' as any, row.jobId, parentThreadId, row.taskIndex).catch(() => false);
   if (!opened) console.warn('[ChatPage] WorkerChart could not open agent tab', row.key);

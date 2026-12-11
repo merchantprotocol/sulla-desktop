@@ -32,6 +32,8 @@ export interface WorkerChartAgent {
   role?: WorkerChartRole;
   lane?: string | null;
   state: WorkerChartState;
+  /** A completed task retained beside a live sibling from the same job. */
+  dimmed?: boolean;
   model?: string | null;
   task?: string | null;
   startedAt?: number | null;
@@ -85,6 +87,73 @@ export class WorkerChartLayout {
     return { rows, contentHeight: y };
   }
 
+  /** Keeps live rows and their ancestors in the main chart; matured terminal-only branches move to Completed. */
+  public partition(root: WorkerChartAgent | null, collapsedDoneIds: ReadonlySet<string>): {
+    mainRoot: WorkerChartAgent | null;
+    completedRoots: WorkerChartAgent[];
+    completedCount: number;
+  } {
+    if (!root) return { mainRoot: null, completedRoots: [], completedCount: 0 };
+    const jobHasLiveSibling = new Set<string>();
+    const collectLiveJobs = (agent: WorkerChartAgent): void => {
+      if (agent.jobId && this.isLive(agent.state)) jobHasLiveSibling.add(agent.jobId);
+      for (const child of agent.children ?? []) collectLiveJobs(child);
+    };
+    collectLiveJobs(root);
+
+    const partitionAgent = (agent: WorkerChartAgent, structuralRoot = false): {
+      main: WorkerChartAgent | null; completed: WorkerChartAgent[];
+    } => {
+      const childParts = (agent.children ?? []).map(child => partitionAgent(child));
+      const liveSibling = Boolean(agent.jobId && jobHasLiveSibling.has(agent.jobId));
+      const terminal = this.isTerminal(agent.state);
+      const childMain = childParts.flatMap(part => part.main ? [part.main] : []);
+      const childCompleted = childParts.flatMap(part => part.completed);
+      const matured = !structuralRoot && terminal && !liveSibling && collapsedDoneIds.has(agent.id);
+      if (matured && childMain.length === 0) {
+        const completed = { ...agent, dimmed: false, children: childCompleted };
+        return { main: null, completed: [completed] };
+      }
+      const keepMain = structuralRoot || !terminal || liveSibling || !collapsedDoneIds.has(agent.id) || childMain.length > 0;
+      if (!keepMain) return { main: null, completed: childCompleted };
+      return {
+        main: { ...agent, dimmed: terminal && liveSibling, children: childMain },
+        completed: childCompleted,
+      };
+    };
+
+    const result = partitionAgent(root, !root.jobId);
+    const completedCount = result.completed.reduce((count, agent) => count + this.count(agent), 0);
+    return { mainRoot: result.main, completedRoots: result.completed, completedCount };
+  }
+
+  public terminalIds(root: WorkerChartAgent | null): string[] {
+    if (!root) return [];
+    const ids: string[] = [];
+    const visit = (agent: WorkerChartAgent, structuralRoot: boolean): void => {
+      if (this.isTerminal(agent.state) && (!structuralRoot || Boolean(agent.jobId))) ids.push(agent.id);
+      for (const child of agent.children ?? []) visit(child, false);
+    };
+    visit(root, true);
+    return ids;
+  }
+
+  public layoutForest(agents: readonly WorkerChartAgent[], rail: boolean, startY = 0): WorkerChartLayoutResult {
+    if (!agents.length) return { rows: [], contentHeight: startY };
+    const rows: WorkerChartRow[] = [];
+    const step = rail ? this.railRowHeight : this.rowHeight;
+    let y = startY + (rail ? 8 : 2);
+    for (const agent of agents) {
+      this.appendAgent(agent, null, 0, rail, new Set(), rows, depth => {
+        if (rail && rows.length > 0 && depth === 0) y += 6;
+        const current = y;
+        y += step;
+        return current;
+      });
+    }
+    return { rows, contentHeight: y };
+  }
+
   private appendAgent(
     agent: WorkerChartAgent,
     parentId: string | null,
@@ -117,6 +186,13 @@ export class WorkerChartLayout {
     };
     visit(root);
     return doneIds;
+  }
+
+  private isTerminal(state: WorkerChartState): boolean { return state === 'done' || state === 'failed' }
+  private isLive(state: WorkerChartState): boolean { return state !== 'done' && state !== 'failed' }
+
+  private count(agent: WorkerChartAgent): number {
+    return 1 + (agent.children ?? []).reduce((count, child) => count + this.count(child), 0);
   }
 
   public findAgent(root: WorkerChartAgent | null, id: string | null): WorkerChartAgent | null {
