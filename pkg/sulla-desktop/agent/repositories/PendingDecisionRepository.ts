@@ -175,9 +175,16 @@ export class PendingDecisionRepository {
 
   async findConversation(conversationId: string, options: { allowHiddenPlaceholder?: boolean } = {}): Promise<{ id: string } | null> {
     const rows = await this.client.query<{ id: string }>(`SELECT id FROM conversation_history
-      WHERE type='chat' AND (thread_id=$1 OR id=$1) AND deleted_at IS NULL
-        AND (NOT COALESCE(hidden,FALSE) OR ($2::boolean AND hidden=TRUE AND source='thread-placeholder' AND id=$1 AND thread_id=$1))
-      ORDER BY (NOT COALESCE(hidden,FALSE)) DESC,(source IS DISTINCT FROM 'thread-placeholder') DESC,last_active_at DESC NULLS LAST
+      WHERE type='chat' AND deleted_at IS NULL
+        AND (
+          (NOT COALESCE(hidden,FALSE) AND (thread_id=$1 OR id=$1 OR thread_state->'thread'->>'backendThreadId'=$1))
+          OR ($2::boolean AND hidden=TRUE AND source='thread-placeholder' AND id=$1 AND thread_id=$1)
+        )
+      ORDER BY (NOT COALESCE(hidden,FALSE)) DESC,
+        COALESCE(id=$1 OR thread_id=$1,FALSE) DESC,
+        (source IS DISTINCT FROM 'thread-placeholder') DESC,
+        last_active_at DESC NULLS LAST,
+        id DESC
       LIMIT 1`, [conversationId, options.allowHiddenPlaceholder === true]);
     return rows[0] ?? null;
   }
