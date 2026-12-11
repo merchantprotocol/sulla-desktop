@@ -42,6 +42,8 @@ export interface InstallResult {
   version?:          string;
   alreadyInstalled?: boolean;
   localEditKept?:    boolean;
+  overwriteBlocked?: boolean;
+  confirmationMessage?: string;
   previousVersion?:  string;
   updated?:          boolean;
   warnings?:         string[];
