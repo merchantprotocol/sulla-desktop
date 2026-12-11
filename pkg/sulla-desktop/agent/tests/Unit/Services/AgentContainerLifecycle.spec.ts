@@ -10,7 +10,14 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { AgentWorkspaceRemovalGate } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
 import { AgentWorkspaceSaveRecordStore } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceSaveRecordStore';
-import type { AgentWorkspaceSaveOutcome, AgentWorkspaceSaverPort, AgentWorkspaceSaveTarget } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceSaveTypes';
+import type { AgentWorkspaceRemovalGatePort, SavedWorkspaceLookup } from '@pkg/agent/services/AgentWorkspaceRestoreTypes';
+import type {
+  AgentWorkspaceSaveOptions,
+  AgentWorkspaceSaveOutcome,
+  AgentWorkspaceSaverPort,
+  AgentWorkspaceSaveTarget,
+  SavedWorkspaceBundle,
+} from '@pkg/main/agentContainerLifecycle/AgentWorkspaceSaveTypes';
 import type { AgentContainerInventoryPort } from '@pkg/main/agentContainerPrune/AgentContainerInventory';
 import { AgentContainerLifecyclePolicy } from '@pkg/main/agentContainerPrune/AgentContainerLifecyclePolicy';
 import type { AgentContainerDependencyReclaimerPort, AgentContainerLifecycleSettings } from '@pkg/main/agentContainerPrune/AgentContainerLifecycleTypes';
@@ -58,6 +65,13 @@ function agent(id: string, idleMs: number, overrides: Partial<AgentContainerInve
     sizeRwBytes: GB,
     persistenceHash: hashOf(id),
     ...overrides,
+  };
+}
+
+function bundleFor(id: string, pushFailure: string): SavedWorkspaceBundle {
+  return {
+    relativePath: 'app', branch: `agent/${ id }`, head: 'e'.repeat(40), wipCommit: 'e'.repeat(40),
+    path: `/userData/agent-workspace-save-records/${ hashOf(id) }/app-1234abcd.bundle`, bytes: 2048, sha256: '0'.repeat(64), pushFailure,
   };
 }
 
@@ -111,6 +125,7 @@ class World implements AgentContainerInventoryPort {
 
 class FakeSaver implements AgentWorkspaceSaverPort {
   readonly calls: string[] = [];
+  readonly bundleMode = new Map<string, boolean>();
   readonly outcomes = new Map<string, AgentWorkspaceSaveOutcome>();
   inFlight = 0;
   maxInFlight = 0;
@@ -118,7 +133,8 @@ class FakeSaver implements AgentWorkspaceSaverPort {
 
   constructor(private readonly world: World) {}
 
-  async save(target: AgentWorkspaceSaveTarget): Promise<AgentWorkspaceSaveOutcome> {
+  async save(target: AgentWorkspaceSaveTarget, options: AgentWorkspaceSaveOptions = {}): Promise<AgentWorkspaceSaveOutcome> {
+    this.bundleMode.set(target.containerId, options.bundleOnPushFailure === true);
     this.inFlight++;
     this.maxInFlight = Math.max(this.maxInFlight, this.inFlight);
     this.calls.push(target.containerId);
@@ -238,12 +254,13 @@ describe('C2 parked save-and-remove', () => {
 
     const result = await rig.pruner().runScheduledPass();
 
+    expect(rig.saver.bundleMode.get('p3')).toBe(false);
     expect(rig.world.containers.has('p3')).toBe(true);
     expect(await rig.records.find(hashOf('p3'))).toBeNull();
     expect(result.skippedCounts['save-failed']).toBe(1);
     const lines = rig.logs.matching(/sulla-agent-p3/);
     expect(lines).toHaveLength(1);
-    expect(lines[0]).toMatch(/Kept sulla-agent-p3-0-gen \(parked\): its work is not safely on GitHub — app: push failed: Could not resolve host/);
+    expect(lines[0]).toMatch(/Kept sulla-agent-p3-0-gen \(parked\): its work is not safely on GitHub or in a verified bundle — app: push failed: Could not resolve host/);
   });
 });
 
@@ -261,7 +278,7 @@ describe('C4 finished removal after 2 h', () => {
   });
 });
 
-describe('C5 stopped/failed removed within 5 min, unsaved work recorded', () => {
+describe('C5 stopped/failed removed within 5 min, unpushable work bundled', () => {
   // risk: disk bloat — a stopped agent's container goes on the first pass after 5 min, its work pushed.
   it('removes a stopped container after 5 min once its work is pushed', async() => {
     rig.world.add(agent('s1', 6 * MIN), STOPPED).add(agent('s2', 4 * MIN), STOPPED);
@@ -272,18 +289,40 @@ describe('C5 stopped/failed removed within 5 min, unsaved work recorded', () => 
     expect(await rig.records.find(hashOf('s1'))).toMatchObject({ reason: 'stopped' });
   });
 
-  // risk: silent loss — when the push is impossible, the record lists exactly what was uncommitted/unpushed before removal.
-  it('push impossible for a failed task: writes unsavedNotes with the git state, then removes', async() => {
+  // risk: data loss — ABSOLUTE RULE: push impossible -> bundle written and verified -> recorded -> only then removed.
+  it('push impossible for a failed task: records the verified bundle (plus a human summary), then removes', async() => {
     rig.world.add(agent('s3', 6 * MIN), FAILED);
-    rig.saver.outcomes.set('s3', { ok: false, reason: 'app: no origin remote', states: [{ relativePath: 'app', branch: 'agent/s3', head: 'd'.repeat(40), dirtyFiles: 3, unpushedCommits: 2 }] });
+    rig.saver.outcomes.set('s3', {
+      ok: true,
+      repos: [],
+      states: [{ relativePath: 'app', branch: 'agent/s3', head: 'd'.repeat(40), dirtyFiles: 3, unpushedCommits: 2 }],
+      bundles: [bundleFor('s3', 'no origin remote')],
+    });
 
     await rig.pruner().runScheduledPass();
 
-    expect(rig.world.removed).toEqual(['s3']);
+    expect(rig.saver.bundleMode.get('s3')).toBe(true);
+    expect(rig.world.events).toEqual(['save:s3', `record:${ hashOf('s3') }`, 'rm:s3']);
     const record = await rig.records.find(hashOf('s3'));
-    expect(record).toMatchObject({ reason: 'failed', repos: [] });
-    expect(record?.unsavedNotes).toContain('no origin remote');
-    expect(record?.unsavedNotes).toContain('app branch=agent/s3 head=dddddddddddd dirty=3 unpushed=2');
+    expect(record).toMatchObject({ reason: 'failed', repos: [], bundles: [{ relativePath: 'app', path: `/userData/agent-workspace-save-records/${ hashOf('s3') }/app-1234abcd.bundle`, bytes: 2048 }] });
+    expect(record?.unsavedNotes).toContain('app branch=agent/s3 head=eeeeeeeeeeee dirty=3 unpushed=2 (push impossible: no origin remote)');
+    expect(rig.logs.matching(/Removed agent container sulla-agent-s3-0-gen \(failed\).*bundled app@agent\/s3/)).toHaveLength(1);
+  });
+
+  // risk: data loss — the bundle could not be written/verified/archived (or is over the cap): the container is kept.
+  it('bundle write fails for a stopped task: the container is kept, no record, one log line', async() => {
+    rig.world.add(agent('s5', 30 * MIN), STOPPED);
+    rig.saver.outcomes.set('s5', { ok: false, reason: 'app: push failed: network is unreachable; bundle could not be written', states: [{ relativePath: 'app', branch: 'agent/s5', head: 'f'.repeat(40), dirtyFiles: 1, unpushedCommits: 0 }] });
+
+    const result = await rig.pruner().runScheduledPass();
+
+    expect(rig.saver.bundleMode.get('s5')).toBe(true);
+    expect(rig.world.containers.has('s5')).toBe(true);
+    expect(await rig.records.find(hashOf('s5'))).toBeNull();
+    expect(result.skippedCounts['save-failed']).toBe(1);
+    const lines = rig.logs.matching(/sulla-agent-s5/);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/Kept sulla-agent-s5-0-gen \(stopped\): .*bundle could not be written/);
   });
 
   // risk: unrecorded loss — when even the git state cannot be read, nothing is recorded, so nothing is removed.
@@ -345,7 +384,21 @@ describe('C6 low disk overrides the timers', () => {
 
     await rig.pruner().runScheduledPass();
 
+    expect(rig.saver.bundleMode.get('pa')).toBe(false);
     expect(rig.world.containers.has('pa')).toBe(true);
+  });
+
+  // risk: disk full vs data loss — a finished container on low disk whose push is impossible is bundled, then removed.
+  it('finished container on low disk with an impossible push is removed only after its bundle is recorded', async() => {
+    rig.world.freeBytes = 2 * GB;
+    rig.world.add(agent('fb', 10 * MIN), FINISHED);
+    rig.saver.outcomes.set('fb', { ok: true, repos: [], states: [], bundles: [bundleFor('fb', 'push failed: network is unreachable')] });
+
+    await rig.pruner().runScheduledPass();
+
+    expect(rig.saver.bundleMode.get('fb')).toBe(true);
+    expect(rig.world.removed).toEqual(['fb']);
+    expect((await rig.records.find(hashOf('fb')))?.bundles?.[0]).toMatchObject({ branch: 'agent/fb', pushFailure: 'push failed: network is unreachable' });
   });
 });
 
@@ -374,6 +427,7 @@ describe('B2 legacy timer/pressure path also saves first', () => {
 
     expect(result.path).toBe('pressure');
     expect(rig.saver.calls).toEqual(['lg']);
+    expect(rig.saver.bundleMode.get('lg')).toBe(true);
     expect(rig.world.containers.has('lg')).toBe(true);
     expect(result.skippedCounts['save-failed']).toBe(1);
   });
@@ -469,6 +523,28 @@ describe('Break-it: concurrency, restarts and manual docker rm', () => {
 
     expect(rig.world.removed).toHaveLength(8);
     expect(rig.saver.maxInFlight).toBe(2);
+  });
+});
+
+describe('D3 Story C ports', () => {
+  // risk: wake/removal race — C's launcher drives the same gate through its port; a removal must skip while it is held.
+  it('the record store and the gate work through Story C\'s SavedWorkspaceLookup and AgentWorkspaceRemovalGatePort', async() => {
+    const lookup: SavedWorkspaceLookup = rig.records;
+    const port: AgentWorkspaceRemovalGatePort = rig.gate;
+    await rig.records.write({ persistenceHash: hashOf('d3'), kind: 'delegated', repos: [], savedAt: new Date(NOW).toISOString(), reason: 'stopped', bundles: [bundleFor('d3', 'no origin remote')] });
+
+    expect((await lookup.find(hashOf('d3')))?.reason).toBe('stopped');
+    let release!: () => void;
+    const held = port.runExclusive(hashOf('w1'), () => new Promise<void>(resolve => { release = resolve }));
+    expect(port.isHeld(hashOf('w1'))).toBe(true);
+    rig.world.add(agent('w1', 30 * MIN), STOPPED);
+    const result = await rig.pruner().runScheduledPass();
+    expect(result.skippedCounts['gate-held-by-launch']).toBe(1);
+    release();
+    await held;
+    expect(port.isHeld(hashOf('w1'))).toBe(false);
+    await lookup.markRestored(hashOf('d3'));
+    expect(await lookup.find(hashOf('d3'))).toBeNull();
   });
 });
 

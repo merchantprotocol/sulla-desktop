@@ -3,16 +3,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
+import { AgentWorkspaceBundleArchive, type AgentWorkspaceBundleTransferPort } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceBundleArchive';
 import {
   AGENT_WORKSPACE_WIP_COMMIT_MESSAGE,
   AgentWorkspaceSaver,
   DockerAgentWorkspaceSaveLayerLocator,
+  type AgentWorkspaceSaveBundling,
   type AgentWorkspaceSaveShellPort,
 } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceSaver';
 
@@ -24,14 +26,17 @@ const WIP_TS = '20261211-102030Z';
 class LocalShell implements AgentWorkspaceSaveShellPort {
   readonly stdins: string[] = [];
 
+  constructor(private readonly env: NodeJS.ProcessEnv = process.env) {}
+
   run(args: string[], stdin: string): Promise<string> {
-    this.stdins.push(stdin);
+    if (args[3] === 'sulla-workspace-save') this.stdins.push(stdin);
     return new Promise((resolve, reject) => {
-      const child = spawn(args[0], args.slice(1), { stdio: ['pipe', 'pipe', 'pipe'] });
+      const child = spawn(args[0], args.slice(1), { stdio: ['pipe', 'pipe', 'pipe'], env: this.env });
       let out = '';
       child.stdout.on('data', chunk => { out += chunk });
       child.on('error', reject);
       child.on('close', code => code === 0 ? resolve(out) : reject(new Error(`exit ${ code }`)));
+      child.stdin.on('error', () => { /* the script exited before reading stdin, as GuestCommandRunner tolerates */ });
       child.stdin.end(stdin);
     });
   }
@@ -71,16 +76,46 @@ class GitFixture {
     }
   }
 
-  saver(token?: string): { saver: AgentWorkspaceSaver; shell: LocalShell } {
-    const shell = new LocalShell();
+  readonly staging = path.join(this.root, 'vm', 'agent-workspace-save-bundles');
+  readonly records = path.join(this.root, 'userData', 'agent-workspace-save-records');
+
+  saver(token?: string, options: { env?: NodeJS.ProcessEnv; bundling?: AgentWorkspaceSaveBundling } = {}): { saver: AgentWorkspaceSaver; shell: LocalShell } {
+    const shell = new LocalShell(options.env);
     const saver = new AgentWorkspaceSaver(
       { locate: async() => ({ upperDir: this.upper, workingDir: '/workspace' }) },
       shell,
       { githubToken: async() => token },
       () => NOW,
       60_000,
+      options.bundling,
     );
     return { saver, shell };
+  }
+
+  /** Bundling with a VM staging dir and a Mac record dir, both under this fixture; the "VM -> Mac" copy is a local copy. */
+  bundling(maxBytes?: number, transfer: AgentWorkspaceBundleTransferPort = new LocalTransfer()): AgentWorkspaceSaveBundling {
+    return { stagingRoot: this.staging, archive: new AgentWorkspaceBundleArchive(this.records, transfer, maxBytes), maxBytes };
+  }
+
+  archivedBundles(): string[] {
+    const dir = path.join(this.records, HASH);
+    return existsSync(dir) ? readdirSync(dir).filter(name => name.endsWith('.bundle')).map(name => path.join(dir, name)) : [];
+  }
+
+  /**
+   * PATH shims for the ownership spec: `stat -c %u:%g` reports the agent's
+   * uid:gid (4242:4243), and `chown` logs its arguments (and exits with
+   * CHOWN_EXIT) instead of needing root.
+   */
+  ownershipEnv(chownExit = 0): { env: NodeJS.ProcessEnv; log: string } {
+    const bin = path.join(this.root, 'shim-bin');
+    const log = path.join(this.root, 'chown.log');
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(path.join(bin, 'stat'), `#!/bin/sh\nif [ "$1" = -c ] && [ "$2" = "%u:%g" ]; then echo 4242:4243; exit 0; fi\nexec ${ execFileSync('sh', ['-c', 'command -v stat'], { encoding: 'utf8' }).trim() } "$@"\n`);
+    writeFileSync(path.join(bin, 'chown'), `#!/bin/sh\necho "$*" >> "${ log }"\nexit ${ chownExit }\n`);
+    chmodSync(path.join(bin, 'stat'), 0o755);
+    chmodSync(path.join(bin, 'chown'), 0o755);
+    return { env: { ...process.env, PATH: `${ bin }:${ process.env.PATH ?? '' }` }, log };
   }
 
   dispose(): void {
@@ -89,6 +124,13 @@ class GitFixture {
 }
 
 const target = { containerId: 'c1', containerName: 'sulla-agent-job-1-0-abc', persistenceHash: HASH };
+
+/** Stands in for `<runtime> exec -- cat` streaming the staged bundle out of the VM. */
+class LocalTransfer implements AgentWorkspaceBundleTransferPort {
+  async copyToHost(guestPath: string, hostPath: string): Promise<void> {
+    copyFileSync(guestPath, hostPath, constants.COPYFILE_EXCL);
+  }
+}
 
 describe('C2 workspace save before removal (real git, VM-side overlay checkout)', () => {
   let fixture: GitFixture;
@@ -204,6 +246,149 @@ describe('C2 workspace save before removal (real git, VM-side overlay checkout)'
     expect(outcome.ok).toBe(false);
     if (outcome.ok) return;
     expect(outcome.reason).not.toContain('tok_secret123');
+  });
+});
+
+describe('D1 ownership: git runs as root from the VM, the checkout stays the agent\'s', () => {
+  let fixture: GitFixture;
+  beforeEach(() => { fixture = new GitFixture() });
+  afterEach(() => fixture.dispose());
+
+  // risk: broken agent git — a kept container must not be left with root-owned .git objects/index/refs.
+  it('success path: chowns .git and the files it wrote back to the original owner', async() => {
+    fixture.git(fixture.checkout, 'switch', '-q', '-c', 'agent/own');
+    writeFileSync(path.join(fixture.checkout, 'work.txt'), 'unsaved\n');
+    const { env, log } = fixture.ownershipEnv();
+
+    const outcome = await fixture.saver(undefined, { env }).saver.save(target);
+
+    expect(outcome.ok).toBe(true);
+    const calls = readFileSync(log, 'utf8').trim().split('\n');
+    expect(calls).toContain(`-R 4242:4243 ${ fixture.checkout }/.git`);
+    // The WIP commit rewrote the index and refs: every file it wrote is handed back too.
+    expect(calls.some(call => call.startsWith('-h 4242:4243 ') && call.includes(`${ fixture.checkout }/.git/index`))).toBe(true);
+  });
+
+  // risk: broken agent git — the push failing (container kept) is exactly when ownership matters most.
+  it('failure path: push fails and the container is kept, ownership is still given back', async() => {
+    fixture.git(fixture.checkout, 'switch', '-q', '-c', 'agent/own-fail');
+    fixture.git(fixture.checkout, 'remote', 'set-url', 'origin', path.join(fixture.root, 'gone.git'));
+    writeFileSync(path.join(fixture.checkout, 'work.txt'), 'unsaved\n');
+    const { env, log } = fixture.ownershipEnv();
+
+    const outcome = await fixture.saver(undefined, { env }).saver.save(target);
+
+    expect(outcome).toMatchObject({ ok: false });
+    expect(readFileSync(log, 'utf8')).toContain(`-R 4242:4243 ${ fixture.checkout }/.git`);
+  });
+
+  // risk: broken agent git — if ownership cannot be restored, the save fails, so the caller removes nothing.
+  it('a failed chown fails the save for that repo even after a verified push', async() => {
+    fixture.git(fixture.checkout, 'switch', '-q', '-c', 'agent/own-chown');
+    writeFileSync(path.join(fixture.checkout, 'work.txt'), 'unsaved\n');
+    const { env } = fixture.ownershipEnv(1);
+
+    const outcome = await fixture.saver(undefined, { env }).saver.save(target);
+
+    expect(outcome).toMatchObject({ ok: false, reason: 'app: could not give the checkout back to its owner 4242:4243' });
+  });
+});
+
+describe('D2 push impossible: the work is kept as a verified git bundle, never just a summary', () => {
+  let fixture: GitFixture;
+  beforeEach(() => { fixture = new GitFixture() });
+  afterEach(() => fixture.dispose());
+
+  function breakRemote(): void {
+    fixture.git(fixture.checkout, 'switch', '-q', '-c', 'agent/stuck');
+    fixture.git(fixture.checkout, 'remote', 'set-url', 'origin', path.join(fixture.root, 'gone.git'));
+    writeFileSync(path.join(fixture.checkout, 'dirty.txt'), 'uncommitted work\n');
+  }
+
+  // risk: data loss — ABSOLUTE RULE: unpushable work is written to durable storage as a bundle holding every branch and the WIP commit.
+  it('writes, verifies and archives a bundle next to the record; the bundle restores the uncommitted work', async() => {
+    fixture.git(fixture.checkout, 'switch', '-q', '-c', 'agent/side');
+    writeFileSync(path.join(fixture.checkout, 'side.txt'), 'side branch work\n');
+    fixture.git(fixture.checkout, 'add', '.');
+    fixture.commit(fixture.checkout, 'side work');
+    breakRemote();
+
+    const outcome = await fixture.saver(undefined, { bundling: fixture.bundling() }).saver.save(target, { bundleOnPushFailure: true });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.repos).toEqual([]);
+    const [bundle] = outcome.bundles ?? [];
+    expect(bundle).toMatchObject({ relativePath: 'app', branch: 'agent/stuck', remoteUrl: path.join(fixture.root, 'gone.git') });
+    expect(bundle.pushFailure).toMatch(/^push failed/);
+    expect(bundle.wipCommit).toBe(bundle.head);
+    expect(fixture.archivedBundles()).toEqual([bundle.path]);
+    expect(path.dirname(bundle.path)).toBe(path.join(fixture.records, HASH));
+    expect(readFileSync(bundle.path).length).toBe(bundle.bytes);
+    fixture.git(fixture.checkout, 'bundle', 'verify', '-q', bundle.path);
+    // The bundle alone brings back the WIP commit (with the dirty file) and the other local branch.
+    const restored = path.join(fixture.root, 'restored');
+    fixture.git(fixture.root, 'clone', '-q', '-b', 'agent/stuck', bundle.path, restored);
+    expect(readFileSync(path.join(restored, 'dirty.txt'), 'utf8')).toBe('uncommitted work\n');
+    expect(fixture.git(restored, 'rev-parse', 'HEAD')).toBe(bundle.head);
+    expect(fixture.git(restored, 'show', 'origin/agent/side:side.txt')).toBe('side branch work');
+    // VM staging is cleaned up after the archive.
+    expect(existsSync(path.join(fixture.staging, HASH))).toBe(false);
+  });
+
+  // risk: data loss — a repo with no origin at all is bundled too (stopped/failed only).
+  it('bundles a repo that has no origin remote', async() => {
+    fixture.git(fixture.checkout, 'remote', 'remove', 'origin');
+    writeFileSync(path.join(fixture.checkout, 'dirty.txt'), 'x\n');
+
+    const outcome = await fixture.saver(undefined, { bundling: fixture.bundling() }).saver.save(target, { bundleOnPushFailure: true });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.bundles?.[0]).toMatchObject({ relativePath: 'app', pushFailure: 'no origin remote' });
+    expect(outcome.bundles?.[0].remoteUrl).toBeUndefined();
+  });
+
+  // risk: disk blow-up / data loss — a bundle over the cap is refused, so the caller keeps the container.
+  it('over the size cap: no bundle is kept and the save fails', async() => {
+    breakRemote();
+
+    const outcome = await fixture.saver(undefined, { bundling: fixture.bundling(64) }).saver.save(target, { bundleOnPushFailure: true });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.reason).toMatch(/bundle is over the 64-byte cap/);
+    expect(fixture.archivedBundles()).toEqual([]);
+  });
+
+  // risk: data loss — a bundle that does not arrive intact on the Mac does not count as saved.
+  it('a failed or corrupted copy to the Mac fails the save and leaves no bundle file', async() => {
+    breakRemote();
+    const corrupting: AgentWorkspaceBundleTransferPort = {
+      copyToHost: async(guestPath, hostPath) => {
+        copyFileSync(guestPath, hostPath);
+        writeFileSync(hostPath, Buffer.concat([readFileSync(hostPath).subarray(0, 20), Buffer.alloc(readFileSync(hostPath).length - 20)]));
+      },
+    };
+
+    const outcome = await fixture.saver(undefined, { bundling: fixture.bundling(undefined, corrupting) }).saver.save(target, { bundleOnPushFailure: true });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.reason).toMatch(/bundle could not be archived: bundle copy sha256 does not match/);
+    expect(fixture.archivedBundles()).toEqual([]);
+    expect(readdirSync(path.join(fixture.records, HASH))).toEqual([]);
+  });
+
+  // risk: data loss on parked (C2) — without the bundle option a failed push is still a failed save.
+  it('never bundles unless the caller asks (parked containers)', async() => {
+    breakRemote();
+
+    const outcome = await fixture.saver(undefined, { bundling: fixture.bundling() }).saver.save(target);
+
+    expect(outcome).toMatchObject({ ok: false });
+    expect(fixture.archivedBundles()).toEqual([]);
+    expect(existsSync(path.join(fixture.staging, HASH))).toBe(false);
   });
 });
 
