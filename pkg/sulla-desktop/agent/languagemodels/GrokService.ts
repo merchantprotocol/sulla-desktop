@@ -41,7 +41,7 @@ export const GROK_SUBSCRIPTION_BASE_URL = 'https://cli-chat-proxy.grok.com/v1';
  * model list: at 1.0.13 the proxy listed only grok-4.7, while the 1.0.77 CLI
  * lists grok-4.7, grok-4.7-build-fast, grok-4.6 and grok-4.5 (2026-11-14).
  */
-export const GROK_CLI_VERSION = '1.0.77';
+export const GROK_CLI_VERSION = '1.0.92';
 export const GROK_CLI_USER_AGENT = `grok-pager/${ GROK_CLI_VERSION } grok-shell/${ GROK_CLI_VERSION } (macos; aarch64)`;
 
 /** xAI server-side search tools. These execute remotely and never enter Sulla's ToolExecutor. */
@@ -72,7 +72,7 @@ export function grokCliHeaders(modelId?: string): Record<string, string> {
 }
 
 export class GrokService extends OpenAICompatibleService {
-  static async create(modelOverride?: string): Promise<GrokService> {
+  static async create(modelOverride?: string, effort?: string): Promise<GrokService> {
     const integrationService = getIntegrationService();
     const values = await integrationService.getFormValues('grok');
     const valMap: Record<string, string> = {};
@@ -147,17 +147,20 @@ export class GrokService extends OpenAICompatibleService {
       baseUrl: oauthMode ? GROK_SUBSCRIPTION_BASE_URL : GROK_METERED_BASE_URL,
       apiKey,
       accountId,
-    }, oauthMode, nativeSearch !== false);
+    }, oauthMode, nativeSearch !== false, effort);
   }
 
   private nativeSearchSupported = true;
+  private readonly effort: string;
 
   constructor(
     config: LLMServiceConfig,
     private readonly oauthMode = false,
     private readonly nativeSearchEnabled = true,
+    effort?: string,
   ) {
     super(config);
+    this.effort = typeof effort === 'string' ? effort.trim().toLowerCase() : '';
   }
 
   override getProviderName(): string {
@@ -166,6 +169,10 @@ export class GrokService extends OpenAICompatibleService {
 
   override getContextWindow(): number {
     return GROK_SUBSCRIPTION_CONTEXT_WINDOWS[this.model] ?? super.getContextWindow();
+  }
+
+  override getEffort(): string | undefined {
+    return this.effort || undefined;
   }
 
   /**
@@ -215,6 +222,14 @@ export class GrokService extends OpenAICompatibleService {
   /** Merge xAI's remote tools with Sulla function tools without changing their shape. */
   protected override buildRequestBody(messages: ChatMessage[], options: any): any {
     const body = super.buildRequestBody(messages, options);
+
+    if (this.effort) {
+      if (this.usesResponsesAPIFor(body.model ?? this.model)) {
+        body.reasoning = { ...(body.reasoning && typeof body.reasoning === 'object' ? body.reasoning : {}), effort: this.effort };
+      } else {
+        body.reasoning_effort = this.effort;
+      }
+    }
 
     if (!this.nativeSearchEnabled || !this.nativeSearchSupported) return body;
 

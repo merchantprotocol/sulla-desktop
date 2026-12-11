@@ -771,6 +771,10 @@ export class OpenAICompatibleService extends BaseLanguageModel {
       input,
     };
 
+    if (body.reasoning && typeof body.reasoning === 'object') {
+      transformed.reasoning = body.reasoning;
+    }
+
     // The Responses API renamed `max_tokens` / `max_completion_tokens`
     // (Chat Completions) to `max_output_tokens`. Sending the old names returns
     // 400 "Unsupported parameter".
