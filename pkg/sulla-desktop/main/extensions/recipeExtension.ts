@@ -1080,7 +1080,19 @@ export class RecipeExtensionImpl implements Extension {
   }
 
   protected async readComposeConfiguration(composePath: string): Promise<Record<string, any>> {
-    const raw = await fs.promises.readFile(composePath, 'utf-8');
+    let raw: string;
+
+    try {
+      raw = await fs.promises.readFile(composePath, 'utf-8');
+    } catch (error) {
+      // A partially installed recipe may have no compose file. Ownership labels,
+      // working-directory and persisted-project signals still find its resources,
+      // so a missing file must not block uninstall.
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return {};
+      }
+      throw error;
+    }
     // Ownership discovery needs literal Compose keys, not user secrets. Replace
     // template values with a YAML-safe sentinel instead of resolving credentials.
     const sanitized = raw.replace(/\{\{\s*[^}]+?\s*\}\}/g, '__SULLA_RECIPE_TEMPLATE__');
