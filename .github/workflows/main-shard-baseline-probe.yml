@@ -1,0 +1,107 @@
+name: Main shard baseline probe
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/main-shard-baseline-probe.yml
+
+concurrency:
+  group: main-shard-baseline-probe-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  reference-plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      manifest: ${{ steps.plan.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 7e495da9e936684ab57331c4adcd19990fe1e837
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+          cache: yarn
+      - name: Restore exact dependency tree
+        id: dependency-cache
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: agent-tests-${{ runner.os }}-node-${{ hashFiles('yarn.lock') }}
+      - name: Install dependencies on cache miss
+        if: steps.dependency-cache.outputs.cache-hit != 'true'
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+        run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
+      - name: Copy the epic's overflow plan onto the probe revision
+        id: plan
+        env:
+          REFERENCE_SHA: 7e495da9e936684ab57331c4adcd19990fe1e837
+          REFERENCE_BASE: 2ffb1cfda016e766ee404f08850559ca5de097c2
+          PROBE_SHA: ${{ github.sha }}
+        run: |
+          reference_output="$(mktemp)"
+          GITHUB_OUTPUT="$reference_output" GITHUB_SHA="$REFERENCE_SHA" TEST_PR_BASE_REF="$REFERENCE_BASE" \
+            timeout --kill-after=5s 60s node scripts/agent-related-ci.mjs plan
+          reference_manifest="$(sed -n 's/^manifest=//p' "$reference_output")"
+          manifest="$(REFERENCE_MANIFEST="$reference_manifest" node --input-type=module <<'NODE'
+          const plan = JSON.parse(process.env.REFERENCE_MANIFEST);
+          if (plan.route !== 'overflow' || plan.direct.length !== 65) throw new Error('Reference selection changed');
+          plan.sha = process.env.PROBE_SHA;
+          process.stdout.write(JSON.stringify(plan));
+          NODE
+          )"
+          echo "manifest=$manifest" >> "$GITHUB_OUTPUT"
+
+  agent-tests-shards:
+    name: probe agent-tests shard ${{ matrix.shard }}
+    needs: reference-plan
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.1-pg16
+        env:
+          POSTGRES_USER: sulla
+          POSTGRES_PASSWORD: sulla-ci
+          POSTGRES_DB: sulla_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U sulla -d sulla_test"
+          --health-interval 2s --health-timeout 2s --health-retries 15
+    env:
+      SULLA_TEST_DATABASE_URL: postgres://sulla:sulla-ci@127.0.0.1:5432/sulla_test
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+          cache: yarn
+      - name: Restore exact dependency tree
+        id: dependency-cache
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: agent-tests-${{ runner.os }}-node-${{ hashFiles('yarn.lock') }}
+      - name: Install dependencies on cache miss
+        if: steps.dependency-cache.outputs.cache-hit != 'true'
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+        run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
+      - name: Same direct selection as epic run 48639684950
+        env:
+          SULLA_PR_SHARD_TELEMETRY: '1'
+          SULLA_AGENT_TEST_PLAN: ${{ needs.reference-plan.outputs.manifest }}
+          SULLA_AGENT_TEST_LANE: direct
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          yarn test:pr --shard=${{ matrix.shard }}/4 --reporter=default --reporter=github-actions --reporter=./scripts/pr-shard-telemetry.mjs
