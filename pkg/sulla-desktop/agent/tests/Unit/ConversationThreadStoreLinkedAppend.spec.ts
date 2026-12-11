@@ -91,7 +91,9 @@ describe('closed-chat linked history append', () => {
 
   // Story: Jonathon's backend thread resolves only to live linked tab headers; placeholders and missing links are never written
   // Asked: 2026-12-09 · Source: ACCEPTANCE-chat-history-gap.md S4
-  // Catches: background turns being stored on the backend thread/placeholder instead of the visible tab
+  // Story: Backend-thread lookups return the same live linked tab rows after the expression index is added
+  // Asked: 2026-12-10 · Source: DB-HOT-PATHS-BRIEF.md S3 / ACCEPTANCE-db-hot-paths.md
+  // Catches: a placeholder/deleted row returned, a live linked row missed, or a background turn written to the wrong header
   it('targets the linked tab only and does nothing for placeholders or no link', async() => {
     const db = new LinkedHistoryDb([
       { id: 'thread_X', threadId: 'thread_X' },
