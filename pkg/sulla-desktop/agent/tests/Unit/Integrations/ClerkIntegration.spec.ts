@@ -12,10 +12,10 @@ import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
 
 import { describe, expect, it, vi } from 'vitest';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 
 import { LocalVaultBrokerClientSupport } from '../../../../vault-broker/LocalVaultBrokerClientSupport';
 import { BrokerCredentialFields } from '../../../../../../services/sulla-vault/src/localAuthority/BrokerCredentialFields';
-import { BrokerRequestPreparer } from '../../../../../../services/sulla-vault/src/localAuthority/BrokerRequestPreparer';
 import { PostgresVaultItemRepository } from '../../../../../../services/sulla-vault/src/repositories/PostgresVaultItemRepositories';
 import { ClerkAuthority, ClerkSavedPairRejectedError } from '../../../../../../services/sulla-vault/src/localAuthority/ClerkAuthority';
 import { BrokerAuditRecorder } from '../../../../../../services/sulla-vault/src/localAuthority/BrokerAuditRecorder';
@@ -887,7 +887,14 @@ describe('Clerk guarded egress', () => {
     if (issuer) issuer.issue(id);
     const session = host.getToolSession(id)!;
     toolRegistry.registerManifests(clerkToolManifests);
-    const handler = (host as any).buildMcpServer(session)._registeredTools.sulla_tool.handler;
+    const originalRegisterTool = (McpServer.prototype as any).registerTool;
+    let handler: ((input: unknown, extra: unknown) => Promise<any>) | undefined;
+    const registerToolSpy = vi.spyOn(McpServer.prototype as any, 'registerTool').mockImplementation(function(this: any, ...args: any[]) {
+      if (args[0] === 'sulla_tool') handler = args.at(-1) as typeof handler;
+      return originalRegisterTool.apply(this, args);
+    });
+    try { (host as any).buildMcpServer(session) } finally { registerToolSpy.mockRestore() }
+    if (!handler) throw new Error('MCP server did not register the session-bound sulla_tool handler.');
     const f = fixture();
     const execute = acceptBrokerRequests(f);
     const broker = vi.spyOn(configuredVaultBrokerProvider, 'requireConfiguredCredentialBroker').mockReturnValue(f.broker);
@@ -1009,8 +1016,9 @@ describe('Clerk guarded egress', () => {
     expect(delayed.send).toHaveBeenCalledTimes(1);
   });
 
-  it('accepts documented destructive options while preserving target-shape validation', async() => {
+  it('accepts documented destructive options while preserving canonical target validation', async() => {
     // risk: destructive Clerk action and target binding
+    // acceptance: ACCEPTANCE-app-restrictions-removal.md D1 removes the owner tap, not canonical path validation.
     const session = fixture();
     const sessionInput = {
       session_id: 'sess_a', environment: 'production', body: { reset_client_trust: true },
@@ -1033,15 +1041,13 @@ describe('Clerk guarded egress', () => {
     expect(organizationInvite.decide).not.toHaveBeenCalled();
 
     const invalid = fixture();
-    const request = brokerRequest(invalid, 'https://api.clerk.com/v1/sessions/sess_a/revoke', 'POST', 'production');
-    await expect(invalid.authority.execute({
-      ...request, body: { reset_client_trust: true, extra: false },
-    })).rejects.toThrow('identify their target in the path');
+    const malformedTarget = brokerRequest(invalid, 'https://api.clerk.com/v1/sessions/sess_a/revoke/', 'POST', 'production');
+    await expect(invalid.authority.execute(malformedTarget)).rejects.toThrow('Clerk path is not canonical.');
     expect(invalid.send).not.toHaveBeenCalled();
   });
 
 
-  it('rejects ignore_existing on named and raw invitation creates, including casing variants and query keys', async() => {
+  it('keeps ignore_existing tool checks separate from direct Vault egress', async() => {
     const f = fixture();
     await expect(f.client.named('create_invitation', {
       body: { email_address: 'new@example.invalid', ignore_existing: true },
@@ -1054,12 +1060,15 @@ describe('Clerk guarded egress', () => {
     }, f.caller)).rejects.toThrow('ignore_existing');
     await f.client.named('get_user', { user_id: 'user_a' }, f.caller);
     const base = f.requests[0];
-    await expect(f.authority.execute({
+    // acceptance: ACCEPTANCE-app-restrictions-removal.md D9 — do not add a new Vault-boundary refusal.
+    const directVaultResponse = await f.authority.execute({
       ...base, url: 'https://api.clerk.com/v1/invitations', method: 'POST',
       body: { email_address: 'new@example.invalid', Ignore_Existing: true },
       clerk: { environment: 'staging', confirm: false, deadlineAt: mockNow + 30_000 },
-    })).rejects.toThrow('ignore_existing');
-    expect(f.send).toHaveBeenCalledTimes(1);
+    });
+    expect(directVaultResponse.status).toBe(200);
+    expect(f.send).toHaveBeenCalledTimes(2);
+    expect(f.send.mock.calls[1][3]).toEqual({ email_address: 'new@example.invalid', Ignore_Existing: true });
   });
 
   it('audits successful credential use with actor, operation, item, and origin only', async() => {
@@ -1127,10 +1136,6 @@ describe('Clerk guarded egress', () => {
       operation: 'clerk.backend', method: 'POST', clerk: { environment: 'production', confirm: false },
     });
 
-    const typed = brokerRequest(f, 'https://api.clerk.com/v1/organizations/org_a/invitations/inv_a/revoke', 'POST', 'production');
-    await expect(new BrokerRequestPreparer(f.host).prepareBrokerRequest({
-      ...typed, operation: 'catalog.http',
-    }, 'fixture', 'fake-token')).rejects.toThrow('guarded Clerk integration');
     expect(f.send).toHaveBeenCalledOnce();
 
     const proxy = new ClerkApiRoute(() => f.client, (_request, _name, signal) => Promise.resolve({ ...f.caller, signal }));
@@ -1157,10 +1162,11 @@ describe('Clerk guarded egress', () => {
     expect(f.send).not.toHaveBeenCalled();
   });
 
-  it('S1: scrubs both keys even in parsed payload keys and omits untrusted errors', async() => {
+  it('D2/S1: preserves successful upstream output and maps untrusted errors safely', async() => {
     const f = fixture();
     f.send.mockResolvedValueOnce(ok({ [testKey]: [`Bearer ${ liveKey }`] }));
-    expect(JSON.stringify(await f.client.named('get_user', { user_id: 'user_a' }, f.caller))).not.toMatch(/sk_(test|live)_FAKE/);
+    // acceptance: ACCEPTANCE-app-restrictions-removal.md D2 — successful tool output remains unredacted in Detailed view.
+    expect(await f.client.named('get_user', { user_id: 'user_a' }, f.caller)).toEqual({ [testKey]: [`Bearer ${ liveKey }`] });
     f.send.mockResolvedValueOnce({ status: 422, headers: {}, body: { errors: [{ code: 'form_identifier_exists', long_message: testKey }] } });
     await expect(f.client.named('create_user', { body: { email_address: ['test@example.invalid'] } }, f.caller)).rejects.toThrow('already exists');
     const publicMetadata = BrokerCredentialFields.safeIntegrationMetadata(f.properties, 'clerk');
@@ -1260,9 +1266,12 @@ describe('Clerk guarded egress', () => {
     'S3: Clerk %i on %s gives the agent one clear broker error without leaking a key', async(status, name, input) => {
       // risk: duplicate write retry after an ambiguous production response
       const f = fixture();
-      const executeBroker = acceptBrokerRequests(f, () => ({
+      const executeBroker = acceptBrokerRequests(f, request => ({
         status,
-        headers: { 'retry-after': '1', 'x-echo': `Bearer ${ testKey } ${ liveKey }` },
+        headers: {
+          'retry-after': '1', 'x-echo': `Bearer ${ testKey } ${ liveKey }`,
+          ...(request.clerk?.environment === 'production' ? { 'x-sulla-clerk-production-write': 'true' } : {}),
+        },
         body:    { errors: [{ code: 'internal_error', message: testKey, long_message: `Bearer ${ liveKey }` }] },
       }));
       for (const environment of ['staging', 'production'] as const) {
