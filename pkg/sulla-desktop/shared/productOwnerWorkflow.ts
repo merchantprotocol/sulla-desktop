@@ -59,10 +59,17 @@ export interface WorkflowSaveInput {
 }
 
 /** Known aliases must resolve to the vendor, including runtime display names. */
-export function workflowCompany(provider: string): string | undefined {
+export function workflowCompany(provider: string, model?: string): string | undefined {
   const name = provider.trim().toLowerCase().replace(/[ _]+/g, '-');
   if (['codex', 'openai', 'openai-codex', 'openai-api'].includes(name)) return 'openai';
   if (['claude-code', 'claude', 'anthropic', 'anthropic-api'].includes(name)) return 'anthropic';
   if (['grok', 'xai', 'x-ai', 'grok-oauth'].includes(name)) return 'grok';
+  if (['antigravity', 'google-antigravity', 'google', 'gemini'].includes(name)) {
+    const modelId = model?.trim().toLowerCase() ?? '';
+    if (/^claude-/.test(modelId)) return 'anthropic';
+    if (/^(?:gpt-|o\d)/.test(modelId)) return 'openai';
+    if (/^grok-/.test(modelId)) return 'grok';
+    return 'google';
+  }
   return undefined;
 }

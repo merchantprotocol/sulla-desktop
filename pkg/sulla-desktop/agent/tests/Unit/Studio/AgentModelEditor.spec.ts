@@ -123,6 +123,25 @@ it('recovers provider models on a periodic refresh when the agent catalog is unc
   expect(wrapper.find('[aria-label="Pinned model"]').text()).toContain('GPT-6-Luna recovered');
 });
 
+it('reflects the AI Models catalog and enables Antigravity worker pins while labeling non-subscription providers', async() => {
+  const wrapper = await open();
+  const picker = () => wrapper.find('[aria-label="Pinned provider"]');
+  expect(picker().findAll('option').map(option => option.text())).toEqual(['OpenAI Codex', 'Claude Code']);
+
+  emitRoutingStatus([
+    ...f.state.providers,
+    { id: 'antigravity', name: 'Google Antigravity', connected: true, accessMethod: 'subscription-cli', models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: [{ id: 'high' }, { id: 'xhigh' }] }] },
+    { id: 'grok', name: 'Grok', connected: true, accessMethod: 'api-key', models: [{ id: 'grok-4.7', label: 'Grok 4.7' }] },
+  ]);
+  await flushPromises();
+
+  expect(picker().find('option[value="antigravity"]').text()).toBe('Google Antigravity');
+  expect(picker().find('option[value="antigravity"]').attributes()).not.toHaveProperty('disabled');
+  expect(picker().find('option[value="grok"]').text()).toBe('Grok · Unavailable for worker pins');
+  expect(picker().find('option[value="grok"]').attributes()).toHaveProperty('disabled');
+  expect((picker().element as HTMLSelectElement).value).toBe('codex');
+});
+
 it('keeps a newer provider status push when the initial routing read resolves out of order', async() => {
   const stale = structuredClone(f.state); stale.providers[0] = { ...stale.providers[0], connected: false, models: [] };
   const read = deferred<any>(); const original = f.invoke.getMockImplementation()!;
@@ -235,6 +254,8 @@ it('creates a new agent with an exact pinned model and effort, then reloads its 
   const fields = wrapper.findAll('.frow input');
   await fields[0].setValue('Grok QA reviewer'); await fields[1].setValue('qa-grok-reviewer');
   await wrapper.find('[role="switch"]').trigger('click');
+  await wrapper.get('[aria-label="Pinned provider"]').setValue('codex');
+  await wrapper.get('[aria-label="Pinned model"]').setValue('gpt-6-luna');
   await wrapper.find('[aria-label="Reasoning effort"]').setValue('max');
   await wrapper.findAll('button').find(button => button.text() === 'Add fallback')!.trigger('click');
   await wrapper.find('[aria-label="Fallback provider 1"]').setValue('claude-code');

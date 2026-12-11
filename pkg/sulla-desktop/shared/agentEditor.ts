@@ -14,6 +14,7 @@ export const AGENT_EDITOR_WORKER_PROVIDERS = [
   'codex',
   'claude-code',
   'grok',
+  'antigravity',
 ] as const;
 
 export type AgentEditorWorkerProvider =
