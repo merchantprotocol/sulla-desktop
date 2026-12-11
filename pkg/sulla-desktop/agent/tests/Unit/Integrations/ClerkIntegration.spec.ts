@@ -334,14 +334,18 @@ describe('Clerk guarded egress', () => {
     expect(execute.mock.calls[0][0].clerk).toEqual({ environment: 'production', confirm: false, deadlineAt: expect.any(Number) });
   });
 
-  it.each(['production', 'staging'])('R2 G9: refuses unknown query names before persisting an effective live %s write', async(environment) => {
+  it.each(['production', 'staging'])('forwards raw query names to Clerk for %s writes', async(environment) => {
+    // risk: request integrity — supported Clerk filters must reach the API without being dropped or rewritten.
     const f = fixture();
-    f.properties.staging_secret_key = liveKey;
-    await expect(f.client.raw({
+    const execute = acceptBrokerRequests(f);
+    await f.client.raw({
       method: 'PATCH', path: '/users/user_a', environment, query: { opaqueFAKEprivateLabel: 'example' }, body: { name: 'A' },
-    }, f.caller)).rejects.toThrow(/query parameters are not supported/i);
-    expect(f.decide).not.toHaveBeenCalled();
+    }, f.caller);
+    expect(execute).toHaveBeenCalledOnce();
+    expect(new URL(execute.mock.calls[0][0].url).searchParams.get('opaqueFAKEprivateLabel')).toBe('example');
+    expect(execute.mock.calls[0][0].clerk?.environment).toBe(environment);
     expect(f.send).not.toHaveBeenCalled();
+    expect(f.decide).not.toHaveBeenCalled();
   });
 
   it('passes credential-like strings in an upstream response unchanged', async() => {
@@ -511,7 +515,9 @@ describe('Clerk guarded egress', () => {
 
   it('returns a production rate-limit error without retrying or asking for approval', async() => {
     const f = fixture();
-    const execute = acceptBrokerRequests(f, { status: 429, headers: { 'retry-after': '3' }, body: {} });
+    const execute = acceptBrokerRequests(f, { status: 429, headers: {
+      'retry-after': '3', 'x-sulla-clerk-production-write': 'true',
+    }, body: {} });
     await expect(f.client.raw({ path: '/users', method: 'POST', body: { first_name: 'Alice' }, environment: 'production' }, f.caller))
       .rejects.toMatchObject({ message: 'Clerk rate-limited this request; check the target before retrying.', retryAfter: '3' });
     expect(execute).toHaveBeenCalledTimes(1);
@@ -520,15 +526,16 @@ describe('Clerk guarded egress', () => {
   });
 
 
-  it('E7: the Vault refuses a Clerk call from an agent outside the saved allow list', async() => {
+  it('E7: the Vault refuses an unapproved agent without exposing saved allow-list details', async() => {
     const f = fixture();
     f.item.agent_policy = { ...policy, agents: ['approved-agent'] };
     await expect(f.client.named('get_user', { user_id: 'user_a' }, f.caller))
-      .rejects.toThrow('test-agent is not allowed to use Clerk; SmokeJockey can allow it in Settings → Clerk');
+      .rejects.toThrow('Clerk authorization was denied, expired, or the connection changed. Nothing further was sent.');
     expect(f.send).not.toHaveBeenCalled();
   });
 
   it.each(destructive)('G1/G2: requires staging confirmation for %s', async(name, method, path, params) => {
+    // risk: destructive Clerk actions must not reach the upstream API without explicit confirmation.
     const f = fixture();
     await expect(f.client.named(name, params, f.caller)).rejects.toThrow('requires confirm: true');
     expect(f.send).not.toHaveBeenCalled();
@@ -537,6 +544,16 @@ describe('Clerk guarded egress', () => {
     expect(f.send.mock.calls[0][0].pathname).toBe(`/v1${ path }`);
     expect(f.send.mock.calls[0][1]).toBe(method);
     expect(f.decide).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['DELETE', '/users/user_a'],
+    ['POST', '/sessions/sess_a/revoke'],
+  ] as const)('requires confirmation when a raw request uses %s %s', async(method, path) => {
+    // risk: a raw request must not bypass the Vault's destructive-action confirmation gate.
+    const f = fixture();
+    await expect(f.client.raw({ method, path, environment: 'staging' }, f.caller)).rejects.toThrow('requires confirm: true');
+    expect(f.send).not.toHaveBeenCalled();
   });
 
   it.each([

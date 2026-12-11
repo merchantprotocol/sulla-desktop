@@ -28,6 +28,9 @@ async function fixture(saved: BaseThreadState | null = null) {
   const { ChatHeartbeatServiceProvider } = await import('../../../app/Providers/ChatHeartbeatServiceProvider');
   const { Graph } = await import('../../../nodes/Graph');
   const { GraphRegistry } = await import('../../../services/GraphRegistry');
+  const { ChatRunLoopGuard } = await import('../../../services/ChatRunLoopGuard');
+  const { ConsumedInputRegistry } = await import('../../../services/ConsumedInputRegistry');
+  const { ParentInputWaitRecorder } = await import('../../../services/ParentInputWaitRecorder');
   const { parkedAgentRehydrator } = await import('../../../services/ParkedAgentRehydrator');
   const { SullaSettingsModel } = await import('../../../database/models/SullaSettingsModel');
   const { AgentJobMessagingModel } = await import('../../../database/models/AgentJobMessagingModel');
@@ -56,6 +59,10 @@ async function fixture(saved: BaseThreadState | null = null) {
   // execution boundary rather than invoking an external model or container.
   const execute = vi.spyOn(Graph.prototype, 'execute').mockImplementation(async state => state);
   const activeAborts = new Map();
+  const consumedInputRegistry = new ConsumedInputRegistry();
+  const waitRecorder = new ParentInputWaitRecorder(
+    { log: vi.fn() }, Date.now, consumedInputRegistry, undefined, { acknowledge: vi.fn(async() => {}) },
+  );
   const service: InstanceType<typeof backend.BackendGraphWebSocketService> = Object.assign(
     Object.create(backend.BackendGraphWebSocketService.prototype), {
       recoveryAbort: new AbortController(),
@@ -64,6 +71,9 @@ async function fixture(saved: BaseThreadState | null = null) {
       readinessWaits: new Map(),
       dispatchedRuns: new Set(),
       activeCompletionConsumptions: new Map(),
+      chatRunLoopGuard: new ChatRunLoopGuard(),
+      consumedInputRegistry,
+      parentInputWaitRecorder: waitRecorder,
       resumeContexts: new Map(),
       humanSendReceipts: new Map(),
       cancelledHumanSends: new Set(),

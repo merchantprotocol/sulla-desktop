@@ -308,8 +308,8 @@ describe('headless extension theme catalog service', () => {
     const changes = await isolated.service.rebuild();
 
     expect(isolated.registry.getSnapshot().map(theme => [theme.owner, theme.key])).toEqual([
-      ['function:trusted-pack', 'soft-light'],
       ['function:bad-pack', 'valid'],
+      ['function:trusted-pack', 'soft-light'],
     ]);
     expect(changes?.map(change => change.owner)).toEqual(['function:bad-pack', 'function:trusted-pack']);
     expect(isolated.hooks.calls).toHaveLength(2);

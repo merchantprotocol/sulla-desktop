@@ -81,6 +81,9 @@ export class ClerkAuthority {
     const method = input.method;
     const url = this.target(input.url);
     if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) invalid('Unsupported Clerk HTTP method.');
+    if ((method === 'DELETE' || (method === 'POST' && url.pathname.endsWith('/revoke'))) && input.clerk?.confirm !== true) {
+      invalid('This Clerk action requires confirm: true.');
+    }
     if ([...url.searchParams.keys(), ...Object.keys(object(input.body))].some(key => OVERRIDE.test(key))) invalid('HTTP method override is not supported.');
     const wireBody = method === 'POST' && input.body === undefined &&
       (/^\/v1\/organizations\/[^/]+\/invitations\/[^/]+\/revoke$/.test(url.pathname) ||
