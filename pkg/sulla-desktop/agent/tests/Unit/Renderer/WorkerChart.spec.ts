@@ -51,10 +51,16 @@ function mountChart(root: WorkerChartAgent = sampleTree(), chatColumnWidth = 1_0
   return wrapper;
 }
 
-function createController(root: WorkerChartAgent): { controller: WorkerChartController; setRoot: (value: WorkerChartAgent) => void } {
+function createController(root: WorkerChartAgent, allActiveRoot: WorkerChartAgent | null = null): {
+  controller: WorkerChartController;
+  setRoot: (value: WorkerChartAgent) => void;
+  setAllActiveRoot: (value: WorkerChartAgent | null) => void;
+} {
   const rootValue = ref<WorkerChartAgent | null>(root);
+  const allActiveRootValue = ref<WorkerChartAgent | null>(allActiveRoot);
   const sources = {
     root: computed(() => rootValue.value),
+    allActiveRoot: computed(() => allActiveRootValue.value),
     chatColumnWidth: computed(() => 1_000),
     snippetTick: computed(() => null),
     instanceId: 'controller-test',
@@ -63,7 +69,11 @@ function createController(root: WorkerChartAgent): { controller: WorkerChartCont
   const interaction = new WorkerChartOverlayController(sources);
   const controller = new WorkerChartController(sources, new WorkerChartLayout(), new WorkerChartGeometry(),
     new WorkerChartActivityBuckets(), new WorkerChartTimeFormatter(), interaction);
-  return { controller, setRoot: value => { rootValue.value = value } };
+  return {
+    controller,
+    setRoot: value => { rootValue.value = value },
+    setAllActiveRoot: value => { allActiveRootValue.value = value },
+  };
 }
 
 afterEach(() => {
@@ -298,6 +308,35 @@ describe('WorkerChart', () => {
     expect(wrapper.find('[data-agent-id="finished-old"]').exists()).toBe(false);
     expect(wrapper.get('.worker-chart__completed-toggle').attributes('data-count')).toBe('1');
     expect(wrapper.get('.worker-chart__completed-toggle').attributes('aria-expanded')).toBe('false');
+  });
+
+  it('prunes a collapsed completion only after it leaves both thread and all-active roots', async() => {
+    // risk: aged-out terminal rows accumulating in the collapse set across a long-lived chart.
+    const finished: WorkerChartAgent = {
+      id: 'finished-old', name: 'Finished worker', initials: 'FW', state: 'done', finishedAt: fixedNow - 20 * 60_000,
+    };
+    const root: WorkerChartAgent = { id: 'root', name: 'Sulla', initials: 'S', state: 'working', children: [finished] };
+    const allActiveRoot: WorkerChartAgent = {
+      id: 'all-active', name: 'All active', initials: 'A', state: 'idle', children: [finished],
+    };
+    const fixture = createController(root, allActiveRoot);
+    try {
+      expect(fixture.controller.collapsedDoneIds.value.has('finished-old')).toBe(true);
+
+      fixture.setRoot({ ...root, children: [] });
+      await nextTick();
+      expect(fixture.controller.collapsedDoneIds.value.has('finished-old')).toBe(true);
+
+      fixture.setAllActiveRoot({ id: 'all-active', name: 'All active', initials: 'A', state: 'idle' });
+      await nextTick();
+      expect(fixture.controller.collapsedDoneIds.value.has('finished-old')).toBe(false);
+
+      fixture.setRoot({ ...root, children: [{ ...finished, finishedAt: fixedNow }] });
+      await nextTick();
+      expect(fixture.controller.collapsedDoneIds.value.has('finished-old')).toBe(false);
+    } finally {
+      fixture.controller.unmount();
+    }
   });
 
   it('animates the marker belonging to the agent that reported a snippet tick', async () => {

@@ -36,6 +36,11 @@ export interface AllActiveAgentActivityProjection {
   agents: readonly PresentedThreadAgent[];
 }
 
+interface NeedsYouIndex {
+  decisionIds: ReadonlySet<string>;
+  decisionThreads: ReadonlySet<string>;
+}
+
 /** Projects the shared live-agent snapshot into only the current thread's proven tree. */
 export class ThreadAgentActivityPresenter {
   static readonly activityWindowMs = 154_000;
@@ -45,15 +50,13 @@ export class ThreadAgentActivityPresenter {
 
   /** Returns only decision-backed rows that need human attention, without constructing a tree or changing presenter state. */
   static actionableRowKeys(snapshot: AgentStateSnapshot, now = Date.now(), decisions: readonly DecisionRecord[] = []): Set<string> {
-    const actionable = decisions.filter(decision => DecisionAttention.active(decision, now) && DecisionAttention.humanActionable(decision, now));
-    if (!actionable.length) return new Set();
-    const decisionIds = new Set(actionable.map(decision => decision.id));
-    const decisionThreads = new Set(actionable.map(decision => decision.conversationId));
+    const needsYou = this.needsYouIndex(decisions, now);
+    if (!needsYou.decisionIds.size) return new Set();
     const uniqueRows = new Map(snapshot.rows.map(row => [row.key, row]));
     const keys = new Set<string>();
     for (const row of uniqueRows.values()) {
       if (row.state === 'failed') continue;
-      if (decisionThreads.has(row.threadId ?? '') || (row.decisionIds ?? []).some(id => decisionIds.has(id))) keys.add(row.key);
+      if (this.rowNeedsYou(row, needsYou)) keys.add(row.key);
     }
     return keys;
   }
@@ -101,10 +104,8 @@ export class ThreadAgentActivityPresenter {
       (scopedThreads.has(decision.conversationId) || (decisionIds.includes(decision.id) && ownerThreadIds.includes(decision.conversationId))));
     const openDecisionIds = openDecisions.map(decision => decision.id);
     const humanActionableDecisions = openDecisions.filter(decision => DecisionAttention.humanActionable(decision, now));
-    const openByThread = new Set(humanActionableDecisions.map(decision => decision.conversationId));
-    const openByOwner = new Set(humanActionableDecisions.filter(decision => ownerThreadIds.includes(decision.conversationId)).map(decision => decision.id));
-    const needsYouRows = new Set(flat.filter(node => openByThread.has(node.row.threadId ?? '') ||
-      (node.row.decisionIds ?? []).some(id => openByOwner.has(id))).map(node => node.row.key));
+    const needsYou = ThreadAgentActivityPresenter.indexNeedsYou(humanActionableDecisions, ownerThreadIds);
+    const needsYouRows = new Set(flat.filter(node => ThreadAgentActivityPresenter.rowNeedsYou(node.row, needsYou)).map(node => node.row.key));
     const agents = flat.map(node => this.present(node.row, needsYouRows.has(node.row.key)));
     const byKey = new Map(agents.map(agent => [agent.row.key, agent]));
     const roots = scoped.roots.map(node => this.presentTree(node, byKey));
@@ -124,10 +125,8 @@ export class ThreadAgentActivityPresenter {
     const uniqueRows = new Map<string, AgentStateRow>();
     for (const row of snapshot.rows) uniqueRows.set(row.key, row);
     const actionable = decisions.filter(decision => DecisionAttention.active(decision, now) && DecisionAttention.humanActionable(decision, now));
-    const decisionIds = new Set(actionable.map(decision => decision.id));
-    const decisionThreads = new Set(actionable.map(decision => decision.conversationId));
-    const candidates = [...uniqueRows.values()].map(row => ({ row,
-      needsYou: decisionThreads.has(row.threadId ?? '') || (row.decisionIds ?? []).some(id => decisionIds.has(id)) }));
+    const needsYou = ThreadAgentActivityPresenter.indexNeedsYou(actionable);
+    const candidates = [...uniqueRows.values()].map(row => ({ row, needsYou: ThreadAgentActivityPresenter.rowNeedsYou(row, needsYou) }));
     const activeRows = candidates.filter(({ row, needsYou }) => this.isNonTerminal(row.state) || (needsYou && row.state !== 'failed'));
     const activeJobIds = new Set(activeRows.filter(({ row }) => this.isNonTerminal(row.state)).map(({ row }) => row.jobId));
     const treeRows = new Map(activeRows.map(({ row }) => [row.key, row]));
@@ -274,5 +273,21 @@ export class ThreadAgentActivityPresenter {
   private isValidNonFuture(value: string, now: number): boolean {
     const timestamp = Date.parse(value);
     return Number.isFinite(timestamp) && timestamp <= now;
+  }
+
+  private static needsYouIndex(decisions: readonly DecisionRecord[], now: number): NeedsYouIndex {
+    return this.indexNeedsYou(decisions.filter(decision => DecisionAttention.active(decision, now) &&
+      DecisionAttention.humanActionable(decision, now)));
+  }
+
+  private static indexNeedsYou(decisions: readonly DecisionRecord[], ownerThreadIds?: readonly string[]): NeedsYouIndex {
+    return {
+      decisionIds: new Set(decisions.filter(decision => !ownerThreadIds || ownerThreadIds.includes(decision.conversationId)).map(decision => decision.id)),
+      decisionThreads: new Set(decisions.map(decision => decision.conversationId)),
+    };
+  }
+
+  private static rowNeedsYou(row: AgentStateRow, index: NeedsYouIndex): boolean {
+    return index.decisionThreads.has(row.threadId ?? '') || (row.decisionIds ?? []).some(id => index.decisionIds.has(id));
   }
 }

@@ -185,8 +185,8 @@ export async function openAgentTab(input: OpenAgentTabInput): Promise<void> {
 }
 
 /**
- * Open a running hidden child's thread in a chat tab ("Open in tab"). The
- * hidden runner keeps driving it; the tab is a live view the human can join.
+ * Open a hidden child's existing thread in a chat tab ("Open in tab"). A live
+ * hidden runner keeps driving it; a finished task is an existing read-only view.
  */
 export async function promoteJobTaskToTab(input: {
   jobId:          string;
@@ -199,10 +199,10 @@ export async function promoteJobTaskToTab(input: {
 }
 
 /**
- * Show an already-running task's own thread in a visible tab. No restart and no
- * new brief: the tab binds to the existing threadId, so its history is the
- * task's history. The renderer reuses one tab per contractId, so reopening is
- * idempotent. Returns false when the task has no thread or the renderer is gone.
+ * Show a task's own thread in a visible tab. No restart and no new brief: the
+ * tab binds to the existing threadId, so its history is the task's history.
+ * The renderer reuses one tab per contractId, so reopening is idempotent.
+ * Returns false when the task has no thread or the renderer is gone.
  */
 export function openHiddenTaskTab(job: AgentJob, taskIndex: number, focus: boolean): boolean {
   const task = job.tasks[taskIndex];

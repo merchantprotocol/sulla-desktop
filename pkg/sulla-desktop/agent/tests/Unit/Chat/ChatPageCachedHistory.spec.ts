@@ -76,7 +76,10 @@ function mountChatPage(snapshot: AgentStateSnapshot = { version: 1, generatedAt:
     props:  { tabId: TAB },
     global: {
       provide: { [AGENT_STATE_CLIENT_KEY as symbol]: { snapshot: ref(snapshot) } },
-      ...(renderChatSlot ? { stubs: { ChatArtifactPane: { template: '<div><slot name="chat" /></div>' } } } : {}),
+      stubs: {
+        ChatActionToast: false,
+        ...(renderChatSlot ? { ChatArtifactPane: { template: '<div><slot name="chat" /></div>' } } : {}),
+      },
     },
   }) as VueWrapper;
   mounted.push(wrapper);
@@ -96,13 +99,6 @@ function activeElsewhere(): AgentStateRow {
     visibility: 'hidden', state: 'working', stateReason: null, killedByHuman: false, waitingOnChildren: 0,
     startedAt: '2026-12-10T00:00:00.000Z', endedAt: null, lastActivityAt: '2026-12-10T00:00:01.000Z',
     actionCount: 0, lastCheckinAt: null, lastCheckinSummary: null, canMessage: true, canStop: true, canOpen: true,
-  };
-}
-
-function chatHistory(id: string, tabId: string) {
-  return {
-    id, thread_id: id, tab_id: tabId, type: 'chat', title: `Chat ${id}`, status: 'active',
-    created_at: '2026-12-10T00:00:00.000Z', last_active_at: '2026-12-10T00:00:01.000Z', pinned: false, archived: false,
   };
 }
 
@@ -265,53 +261,81 @@ describe('ChatPage empty state with cross-chat agent activity', () => {
 });
 
 describe('ChatPage worker-chart navigation', () => {
-  it('opens a completed row in its existing conversation when it cannot open a live job tab', async() => {
+  it('opens a completed hidden-worker row with the opener before trying any fallback', async() => {
     const active = activeElsewhere();
     const completed = {
-      ...active, key: 'shared-job:0', jobId: 'shared-job', taskIndex: 0, threadId: 'completed-thread',
-      label: 'Completed task', state: 'done' as const, canStop: false, canOpen: false,
+      ...active, key: 'shared-job:0', jobId: 'shared-job', taskIndex: 0, parentThreadId: 'parent-thread',
+      threadId: 'completed-thread', label: 'Completed task', state: 'done' as const, canStop: false, canOpen: false,
       endedAt: '2026-12-10T00:00:02.000Z',
     };
-    const working = { ...active, key: 'shared-job:1', jobId: 'shared-job', taskIndex: 1,
-      threadId: 'live-thread', label: 'Working sibling', canOpen: false };
-    f.responses.set('conversation-history:get-recent', [
-      chatHistory('completed-thread', 'completed-tab'), chatHistory('live-thread', 'live-tab'),
-    ]);
-    const page = mountChatPage({ version: 1, generatedAt: new Date().toISOString(), rows: [completed, working] }, true);
-    let openedTab: string | undefined;
-    const listener = (event: Event): void => { openedTab = (event as CustomEvent<{ tabId: string }>).detail.tabId };
+    f.responses.set('agents:open-job-in-tab', true);
+    const page = mountChatPage({ version: 1, generatedAt: new Date().toISOString(), rows: [active, completed] }, true);
+    const listener = vi.fn();
     window.addEventListener('sulla:navigate-tab', listener);
-    await flushPromises();
+    try {
+      await flushPromises();
+      const chart = page.findComponent(WorkerChart);
+      expect(chart.exists()).toBe(true);
+      chart.vm.$emit('open-agent', { agentId: 'shared-job:0' });
+      await flushPromises();
 
-    const chart = page.findComponent(WorkerChart);
-    expect(chart.exists()).toBe(true);
-    chart.vm.$emit('open-agent', { agentId: 'shared-job:0' });
-    await flushPromises();
-
-    expect(openedTab).toBe('completed-tab');
-    openedTab = undefined;
-    chart.vm.$emit('open-agent', { agentId: 'shared-job:1' });
-    await flushPromises();
-
-    expect(openedTab).toBe('live-tab');
-    expect(vi.mocked(ipcRenderer.invoke).mock.calls.some(([channel]) => channel === 'agents:open-job-in-tab')).toBe(true);
-    window.removeEventListener('sulla:navigate-tab', listener);
+      expect(ipcRenderer.invoke).toHaveBeenCalledWith('agents:open-job-in-tab', 'shared-job', 'parent-thread', 0);
+      expect(listener).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener('sulla:navigate-tab', listener);
+    }
   });
 
-  it('opens the conversation represented by an all-active chat group header', async() => {
-    f.responses.set('conversation-history:get-recent', [chatHistory('outside-chat', 'outside-tab')]);
-    const page = mountChatPage({ version: 1, generatedAt: new Date().toISOString(), rows: [activeElsewhere()] }, true);
+  it('opens a group header through its persona-tab backend-thread key without corrupting chat:tab', async() => {
+    const backendThreadId = 'backend-graph-1';
+    const tabId = 'backend-tab';
+    localStorage.setItem(`chat_threadId_sulla-desktop_${ tabId }`, backendThreadId);
+    const row = { ...activeElsewhere(), rootThreadId: backendThreadId };
+    const page = mountChatPage({ version: 1, generatedAt: new Date().toISOString(), rows: [row] }, true);
     let openedTab: string | undefined;
     const listener = (event: Event): void => { openedTab = (event as CustomEvent<{ tabId: string }>).detail.tabId };
     window.addEventListener('sulla:navigate-tab', listener);
+    try {
+      await flushPromises();
+      const chart = page.findComponent(WorkerChart);
+      expect(chart.exists()).toBe(true);
+      chart.vm.$emit('open-agent', { agentId: `chat:${ backendThreadId }` });
+      await flushPromises();
+
+      expect(openedTab).toBe(tabId);
+      expect(localStorage.getItem(`chat:tab:${ tabId }`)).toBeNull();
+    } finally {
+      window.removeEventListener('sulla:navigate-tab', listener);
+    }
+  });
+
+  it('shows visible feedback when a completed-row opener and backend-tab lookup miss', async() => {
+    const row = {
+      ...activeElsewhere(), key: 'missing-job:0', jobId: 'missing-job', taskIndex: 0,
+      parentThreadId: 'parent-thread', threadId: 'backend-thread-missing', state: 'done' as const,
+      canStop: false, canOpen: false,
+    };
+    const noThread = { ...row, key: 'no-thread-job:0', jobId: 'no-thread-job', threadId: null };
+    const live = activeElsewhere();
+    f.responses.set('agents:open-job-in-tab', false);
+    f.responses.set('chat-messages:load', null);
+    const page = mountChatPage({ version: 1, generatedAt: new Date().toISOString(), rows: [live, row, noThread] }, true);
     await flushPromises();
 
     const chart = page.findComponent(WorkerChart);
-    expect(chart.exists()).toBe(true);
-    chart.vm.$emit('open-agent', { agentId: 'chat:outside-chat' });
+    expect(page.find('[role="status"]').exists()).toBe(false);
+    chart.vm.$emit('open-agent', { agentId: 'missing-job:0' });
     await flushPromises();
 
-    expect(openedTab).toBe('outside-tab');
-    window.removeEventListener('sulla:navigate-tab', listener);
+    expect(ipcRenderer.invoke).toHaveBeenCalledWith('agents:open-job-in-tab', 'missing-job', 'parent-thread', 0);
+    expect(page.find('[role="status"]').exists()).toBe(true);
+
+    chart.vm.$emit('open-agent', { agentId: 'no-thread-job:0' });
+    await flushPromises();
+    expect(page.find('[role="status"]').exists()).toBe(true);
+
+    chart.vm.$emit('open-agent', { agentId: 'chat:missing-root-thread' });
+    await flushPromises();
+    expect(page.find('[role="status"]').exists()).toBe(true);
   });
 });
