@@ -17,11 +17,14 @@ import type { DependencyReclaimContainerExecPort, DependencyReclaimGuestCommandP
  */
 export class DependencyReclaimWorkspaceFixture {
   readonly base = fs.mkdtempSync(path.join(os.tmpdir(), 'sulla-deps-reclaim-'));
-  readonly root = path.join(this.base, 'workspace');
-  readonly repo = path.join(this.root, 'app');
+  readonly root: string;
+  readonly repo: string;
   readonly proc = path.join(this.base, 'proc');
 
-  constructor() {
+  /** `rootFor` places the workspace (it must end in `/workspace`), e.g. inside a fake overlay UpperDir. */
+  constructor(rootFor: (base: string) => string = base => path.join(base, 'workspace')) {
+    this.root = rootFor(this.base);
+    this.repo = path.join(this.root, 'app');
     fs.mkdirSync(this.proc, { recursive: true });
     fs.mkdirSync(this.repo, { recursive: true });
     const git = (...args: string[]) => execFileSync('git', ['-C', this.repo, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { stdio: 'pipe' });

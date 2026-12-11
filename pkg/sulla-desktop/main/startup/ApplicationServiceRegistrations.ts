@@ -12,6 +12,7 @@ import { getMCPServerHost } from '@pkg/main/MCPServerHost';
 import { headlessBrowserReaper } from '@pkg/main/HeadlessBrowserReaper';
 import { getSullaFilesWatcher } from '@pkg/main/sullaFilesWatcher';
 import type { AgentContainerPruneScheduler } from '@pkg/main/agentContainerPrune/AgentContainerPruneScheduler';
+import type { AgentDependencyIdleReclaimScheduler } from '@pkg/main/agentContainerLifecycle/AgentDependencyIdleReclaimScheduler';
 import Logging from '@pkg/utils/logging';
 
 import type { LifecycleRegistrationProvider } from './LifecycleRegistrationProvider';
@@ -22,6 +23,7 @@ const console = Logging.sulla;
 export class ApplicationServiceRegistrations implements LifecycleRegistrationProvider {
   readonly name = 'application';
   private agentContainerPruneScheduler?: AgentContainerPruneScheduler;
+  private agentDependencyReclaimScheduler?: AgentDependencyIdleReclaimScheduler;
 
   register(lifecycle: ServiceLifecycleManager): void {
     // ── Application services (depend on database-manager) ──────────────────
@@ -85,6 +87,25 @@ export class ApplicationServiceRegistrations implements LifecycleRegistrationPro
         this.agentContainerPruneScheduler = undefined;
         await scheduler?.stop();
         console.log('[Background] Agent-container pruner stopped');
+      },
+    );
+
+    // C1: delete git-ignored deps/build output from agent containers idle past
+    // storage.agentLifecycle.depsIdleMinutes. Own single-flight 5-minute pass,
+    // independent of the pruner; reads the lifecycle toggle on every pass.
+    lifecycle.registerOnce('agent-dependency-reclaim', ['database-manager'],
+      async() => {
+        const { AgentDependencyReclaimRuntimeFactory } = await import('@pkg/main/agentContainerLifecycle/AgentDependencyReclaimRuntimeFactory');
+        const scheduler = new AgentDependencyReclaimRuntimeFactory().createScheduler();
+        this.agentDependencyReclaimScheduler = scheduler;
+        scheduler.start();
+        console.log('[Background] Agent dependency reclaim scheduled');
+      },
+      async() => {
+        const scheduler = this.agentDependencyReclaimScheduler;
+        this.agentDependencyReclaimScheduler = undefined;
+        await scheduler?.stop();
+        console.log('[Background] Agent dependency reclaim stopped');
       },
     );
 

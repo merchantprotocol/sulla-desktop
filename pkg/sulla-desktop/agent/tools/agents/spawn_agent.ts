@@ -1036,14 +1036,15 @@ export class SpawnAgentWorker extends BaseTool {
           // parkWhenWaiting(), including its own fresh open-child check.
           if (settlement === 'child_park' && !await agentJobLifecycle.parkWhenWaiting(activityJobId, index, threadId)) continue;
           subState.metadata.delegatedRunActive = false;
-          if (settlement === 'wait_park') await containerLifecycle?.park();
+          // Child and decision/timer parks both stop the container (C2): deps reclaimed, eligible for the 1 h save.
+          await containerLifecycle?.parkFor(settlement);
           await agentJobLifecycle.waitForWake(threadId, combined?.signal ?? taskAbortSignal);
           if ((agentExecutionReadiness.draining || subState.metadata.runtimeInterrupted) && !await returnedTask()) throw Object.assign(executionAbort(), { runtimeInterrupted: true });
           if (taskAbortSignal?.aborted) break;
           returned = await returnedTask();
           if (returned) continue;
           await agentJobLifecycle.resume(activityJobId, index);
-          if (settlement === 'wait_park') await containerLifecycle?.resume();
+          await containerLifecycle?.resumeFor(settlement);
           subState.metadata.delegatedRunActive = true;
           const turn = await runFreshTurn(finalState);
           finalState = turn.finalState;
