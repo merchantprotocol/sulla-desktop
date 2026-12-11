@@ -39,6 +39,8 @@ export interface WorkerChartAgent {
   lastCheckIn?: WorkerChartCheckIn | null;
   activity?: readonly WorkerChartActivitySample[];
   children?: readonly WorkerChartAgent[];
+  /** False for provider-native sub-agents, which have no Sulla conversation to open. */
+  canOpen?: boolean;
 }
 
 export interface WorkerChartAgentRow {

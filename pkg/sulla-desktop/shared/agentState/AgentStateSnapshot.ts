@@ -34,6 +34,8 @@ export interface AgentStateRow extends ResultTracking {
  parentTaskIndex: number | null;
  /** The chat thread at the top of the tree (the orchestrator's chat). */
  rootThreadId: string | null;
+ /** Thread that launched this row when it has no Sulla job parent (provider-native sub-agents). */
+ parentThreadId?: string | null;
  /** This task's own thread, when it has one (tab or hidden graph). */
  threadId: string | null;
  /** 0 = launched directly from the root chat. */

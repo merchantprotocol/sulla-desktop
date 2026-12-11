@@ -7,6 +7,7 @@ import { BrowserWindow, ipcMain } from 'electron';
 import type { AgentStateProjector } from '@pkg/agent/app/Services/AgentStateProjector';
 import type { AgentStateService } from '@pkg/agent/app/Services/AgentStateService';
 import type { ActivityDiagnosticPort } from '@pkg/agent/services/ActivityDiagnosticLogger';
+import { NativeSubagentActivity } from '@pkg/agent/app/Services/NativeSubagentActivityRegistry';
 import { AgentModelStatusRegistry } from '@pkg/agent/services/AgentModelStatusRegistry';
 import { RunActivity } from '@pkg/agent/services/RunActivity';
 import { AGENT_STATE_CHANGED_EVENT, AGENT_STATE_SNAPSHOT_CHANNEL, type AgentStateSnapshot } from '@pkg/shared/agentState/AgentStateSnapshot';
@@ -30,6 +31,7 @@ export class AgentStatePublisher {
   private disposed = false;
   private unsubscribe?: () => void;
   private unsubscribeModels?: () => void;
+  private unsubscribeNativeSubagents?: () => void;
   private unsubscribeActivity?: () => void;
   constructor(private readonly states: AgentStateService, private readonly projector: AgentStateProjector, private readonly delayMs = 250,
     private readonly activity: AgentStateActivitySource = RunActivity, private readonly activityIntervalMs = 1_000,
@@ -43,6 +45,7 @@ export class AgentStatePublisher {
     ipcMain.handle(AGENT_STATE_SNAPSHOT_CHANNEL, () => this.snapshot());
     this.unsubscribe = this.states.onChange(() => this.schedule());
     this.unsubscribeModels = AgentModelStatusRegistry.onChange(() => this.states.notifyPresentationChange());
+    this.unsubscribeNativeSubagents = NativeSubagentActivity.shared.onChange(() => this.states.notifyPresentationChange());
     this.unsubscribeActivity = this.activity.onChange(() => this.scheduleActivityTouch());
   }
 
@@ -104,6 +107,7 @@ export class AgentStatePublisher {
     this.disposed = true;
     this.unsubscribe?.();
     this.unsubscribeModels?.();
+    this.unsubscribeNativeSubagents?.();
     this.unsubscribeActivity?.();
     if (this.timer) clearTimeout(this.timer);
     if (this.activityTimer) clearTimeout(this.activityTimer);
