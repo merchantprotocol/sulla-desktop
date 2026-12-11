@@ -220,7 +220,7 @@ export class TypingIndicatorState {
       this.apply('stalled', {
         toolName: activeTool,
         stalledPhase: this.stalledPhaseFor(run, input),
-        retryAvailable: input.retryAvailable,
+        retryAvailable: !input.remoteRunning && input.retryAvailable,
       });
       return;
     }

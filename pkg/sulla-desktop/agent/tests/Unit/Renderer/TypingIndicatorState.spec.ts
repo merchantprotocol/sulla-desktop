@@ -302,13 +302,14 @@ describe('TypingIndicatorState', () => {
     const start = 1_700_000_000_000;
     vi.setSystemTime(start);
     const state = new TypingIndicatorState();
-    state.update(input({ phase: 'idle' }, { remoteRunning: true, activityAt: start, activityKey: 'remote:on' }));
+    state.update(input({ phase: 'idle' }, { remoteRunning: true, retryAvailable: true, activityAt: start, activityKey: 'remote:on' }));
 
     vi.advanceTimersByTime(TypingIndicatorState.thinkingStalledAfterMs - 1);
     expect(state.state.kind).toBe('running');
     vi.advanceTimersByTime(1);
     expect(state.state.kind).toBe('stalled');
     expect(state.state.stalledPhase).toBe('remote');
+    expect(state.state.retryAvailable).toBe(false);
     state.dispose();
   });
 
