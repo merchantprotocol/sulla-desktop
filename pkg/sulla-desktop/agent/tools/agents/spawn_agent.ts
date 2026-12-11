@@ -922,20 +922,27 @@ export class SpawnAgentWorker extends BaseTool {
           }
           const { createAgentContainerLifecycle } = await import('../../services/AgentContainerLauncher');
           const { delegatedThreadPersistenceKey } = await import('../../services/DelegatedContainerKey');
-          const createLifecycle = () => createAgentContainerLifecycle({
-            kind: 'delegated',
-            jobId: activityJobId!,
-            taskIndex: index,
-            provider,
-            model:          routed?.model || subState.metadata.agent?.model,
-            providerCliSnapshot: input.task.providerCliSnapshot,
-            workspacePath:  task.workspacePath,
-            state: subState,
-            signal: combined?.signal ?? taskAbortSignal,
-            // A scheduled wait may exceed the container idle limit. Recreated
-            // runtimes must resume the same workspace and provider home.
-            persistenceKey: delegatedThreadPersistenceKey(threadId),
-          });
+          let lifecycleCreated = false;
+          const createLifecycle = () => {
+            const recoverExistingWorkspace = lifecycleCreated;
+            lifecycleCreated = true;
+            return createAgentContainerLifecycle({
+              kind: 'delegated',
+              jobId: activityJobId!,
+              taskIndex: index,
+              provider,
+              model:          routed?.model || subState.metadata.agent?.model,
+              providerCliSnapshot: input.task.providerCliSnapshot,
+              workspacePath:  task.workspacePath,
+              state: subState,
+              signal: combined?.signal ?? taskAbortSignal,
+              // A scheduled wait may exceed the container idle limit. Its
+              // replacement resumes the same retained workspace and home;
+              // the first launch of each task starts fresh.
+              recoverExistingWorkspace,
+              persistenceKey: delegatedThreadPersistenceKey(threadId),
+            });
+          };
           containerLifecycle = new ParkedContainerLifecycle(await createLifecycle(), createLifecycle);
         }
 

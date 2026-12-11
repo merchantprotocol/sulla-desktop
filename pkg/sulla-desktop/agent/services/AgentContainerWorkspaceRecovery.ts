@@ -27,6 +27,14 @@ export interface RetainedAgentContainer {
   details: any;
 }
 
+/** A matching retained container is live, so starting a second resume is unsafe. */
+export class AgentContainerAlreadyRunningError extends Error {
+  constructor(containerName: string) {
+    super(`Matching agent container ${ containerName } is already running`);
+    this.name = 'AgentContainerAlreadyRunningError';
+  }
+}
+
 /** Gives every fresh attempt a new generation name without replacing retained layers. */
 export class AgentContainerNameGenerator {
   constructor(private readonly createId: () => string = () => crypto.randomUUID()) {}
@@ -88,7 +96,7 @@ export class AgentContainerWorkspaceRecovery {
     }
 
     const running = candidates.find(candidate => candidate.details?.State?.Running === true || candidate.details?.State?.Status === 'running');
-    if (running) throw new Error(`Matching agent container ${ running.name } is already running`);
+    if (running) throw new AgentContainerAlreadyRunningError(running.name);
     return candidates
       .filter(candidate => candidate.details?.State?.Running === false && candidate.details?.State?.Status === 'exited' && candidate.details?.State?.Restarting !== true)
       .sort((left, right) => String(right.details?.Created ?? '').localeCompare(String(left.details?.Created ?? '')))[0];

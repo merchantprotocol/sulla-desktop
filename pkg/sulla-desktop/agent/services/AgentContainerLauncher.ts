@@ -20,7 +20,7 @@ import {
   ProviderWorkspaceSessionDetector,
 } from './AgentProviderWorkspace';
 import { AgentContainerWorkspacePolicy } from './AgentContainerWorkspacePolicy';
-import { AgentContainerNameGenerator, AgentContainerWorkspaceRecovery, type RetainedAgentContainer } from './AgentContainerWorkspaceRecovery';
+import { AgentContainerAlreadyRunningError, AgentContainerNameGenerator, AgentContainerWorkspaceRecovery, type RetainedAgentContainer } from './AgentContainerWorkspaceRecovery';
 import { probeAgentMcpHost, retryIdempotent, STARTUP_RETRY_DELAYS_MS } from './AgentContainerStartupRetry';
 import { currentAgentContainerRuntime, registerAgentContainerRuntime, withAgentContainerRuntime, type AgentContainerRuntimeBinding, type AgentContainerRuntimeSupervisor } from './AgentContainerRuntimeRegistry';
 import { assertWorkspacePath, CONTAINER_PROVIDER_FILES_PATH, ContainerProviderFileTransport } from './ContainerProviderFileTransport';
@@ -1432,7 +1432,10 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
   const workspaceRecovery = new AgentContainerWorkspaceRecovery(runtime);
   const workspaceSeeder = new ContainerWorkspaceSeeder();
   const workspaceSourceBinding = currentAgentContainerRuntime();
-  const shouldRecoverExistingWorkspace = Boolean(run.recoverExistingWorkspace || run.persistenceKey);
+  // A persistence key selects the stable workspace/home directories; it does
+  // not mean this is a resumed run. Fresh tasks must not depend on recovery
+  // inventory being available.
+  const shouldRecoverExistingWorkspace = Boolean(run.recoverExistingWorkspace);
   let containerName: string = new AgentContainerNameGenerator().next(run.jobId, run.taskIndex);
   let capabilityJti: string = crypto.randomUUID();
   let retainedContainer: RetainedAgentContainer | undefined;
@@ -1550,8 +1553,13 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
           WORKSPACE_RECOVERY_NOTICE,
         );
       } catch (error) {
-        throw new AgentLaunchError('The matching worker container is still running and cannot be resumed twice.', true,
-          (error as Error)?.message ?? String(error));
+        const detail = error instanceof Error ? `${ error.name }: ${ error.message }` : String(error);
+        if (error instanceof AgentContainerAlreadyRunningError) {
+          log.warn(`[AgentContainer] Workspace resume rejected because its matching container is running: ${ detail }`);
+          throw new AgentLaunchError('The matching worker container is still running and cannot be resumed twice.', true, detail);
+        }
+        log.error(`[AgentContainer] Workspace recovery inventory failed: ${ detail }`);
+        throw new AgentLaunchError(`Worker workspace recovery failed: ${ detail }`, true, detail);
       }
       if (retainedContainer) {
         containerName = retainedContainer.name;

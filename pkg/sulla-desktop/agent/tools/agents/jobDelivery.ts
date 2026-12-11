@@ -96,13 +96,13 @@ export async function wakeParentGraph(
   failureReason?: string,
   taskIndex = 0,
   terminal?: AgentTerminalNotice,
-  options: { acceptedResult?: boolean; queuedAtMs?: number } = {},
+  options: { acceptedResult?: boolean; queuedAtMs?: number; notice?: string } = {},
 ): Promise<boolean> {
   if (!parentThreadId) return false;
 
   return enqueueAgentCompletion(parentChannel, parentThreadId, {
     jobId, taskIndex, inputProducerId: CompletionKey.inputProducerId({ jobId, taskIndex }),
-    results, failureReason, terminal, acceptedResult: options.acceptedResult, queuedAtMs: options.queuedAtMs,
+    results, failureReason, terminal, acceptedResult: options.acceptedResult, queuedAtMs: options.queuedAtMs, notice: options.notice,
   });
 }
 
@@ -117,6 +117,7 @@ export async function emitProactiveCompletion(
   parentThreadId?: string,
   terminal?: AgentTerminalNotice,
   card?: AgentResultCardData,
+  taskFailureNotice?: string,
 ): Promise<void> {
   try {
     const ws = getWebSocketClientService();
@@ -131,6 +132,9 @@ export async function emitProactiveCompletion(
           : terminal.stoppedBy?.system ?? 'unknown';
       headline = 'Background agent stopped';
       body = `Job ${ jobId } was stopped by ${ stoppedBy }: ${ terminal.reason.slice(0, 200) }`;
+    } else if (taskFailureNotice) {
+      headline = 'Background task failed — sibling tasks remain open';
+      body = taskFailureNotice;
     } else if (failureReason) {
       headline = 'Background agents failed';
       body = `Job ${ jobId } errored: ${ failureReason.slice(0, 200) }`;
@@ -193,6 +197,18 @@ export class JobCompletionDelivery {
     return failureReason ? { status: 'failed', reason: failureReason } : undefined;
   }
 
+  private taskFailureNotice(job: AgentJob, taskIndex: number, results: AgentJobResult[], failureReason?: string): string | undefined {
+    const hasOpenSibling = job.tasks.some((sibling, index) => index !== taskIndex && (
+      ['queued', 'running', 'parked'].includes(sibling.status) ||
+      (sibling.status === 'blocked' && !sibling.returnedAt && !sibling.finishedAt)
+    ));
+    if (taskIndex < 0 || !hasOpenSibling) return undefined;
+    const reason = results.find(result => result.status === 'error')?.output ?? failureReason;
+    if (!reason) return undefined;
+    return `[sub-agent task ${ taskIndex } of job ${ job.jobId } failed] ${ reason }\n\n` +
+      `The job remains ${ job.status } while sibling task(s) remain open. Check agents/check_agent_jobs for the current per-task status.`;
+  }
+
   async deliver(job: AgentJob, results: AgentJobResult[], taskIndex = 0, failureReason?: string): Promise<boolean> {
     const task = job.tasks[taskIndex];
     const isAcceptedReturn = task?.returnedAt !== undefined;
@@ -201,11 +217,13 @@ export class JobCompletionDelivery {
       : results;
     // A post-return provider/runner error cannot replace the first accepted contract.
     const deliveryFailureReason = isAcceptedReturn ? undefined : failureReason;
+    const taskFailureNotice = this.taskFailureNotice(job, taskIndex, deliveryResults, deliveryFailureReason);
+    const jobFailureReason = taskFailureNotice ? undefined : deliveryFailureReason;
     // A task stop captured a durable lifecycle outbox entry before aborting.
     // Keep any late result in agent_jobs, but let that stop notice own the
     // parent wake instead of racing the ordinary completion handoff.
     if (task?.parentLifecycleWakeOwner === 'lifecycle') return true;
-    const terminal = this.terminalNotice(job, taskIndex, deliveryFailureReason);
+    const terminal = this.terminalNotice(job, taskIndex, jobFailureReason);
     // Intentional stops are audit state, not completions. Never notify or wake
     // the parent; the repository marks them consumed before runtime abort.
     if (terminal?.status === 'stopped' && terminal.stoppedBy) return true;
@@ -221,13 +239,14 @@ export class JobCompletionDelivery {
     }
     const channel = job.parentChannel || 'sulla-desktop';
     // Bounded (a few seconds at most) and never fatal: a plain card is the fallback.
-    const card = deliveryResults.length && !deliveryFailureReason
+    const card = deliveryResults.length && !jobFailureReason
       ? await this.cards.build(job, deliveryResults, taskIndex).catch(() => undefined)
       : undefined;
-    await emitProactiveCompletion(channel, job.jobId, deliveryResults, deliveryFailureReason, job.parentThreadId, terminal, card);
-    return wakeParentGraph(channel, job.parentThreadId, job.jobId, deliveryResults, deliveryFailureReason, taskIndex, terminal, {
+    await emitProactiveCompletion(channel, job.jobId, deliveryResults, jobFailureReason, job.parentThreadId, terminal, card, taskFailureNotice);
+    return wakeParentGraph(channel, job.parentThreadId, job.jobId, deliveryResults, jobFailureReason, taskIndex, terminal, {
       acceptedResult: isAcceptedReturn,
       queuedAtMs: task?.returnedAt,
+      notice: taskFailureNotice,
     });
   }
 

@@ -133,7 +133,7 @@ describe('ParkedAgentRehydrator', () => {
       vi.fn(),
     );
     await expect(service.resolve('manager-thread')).rejects.toThrow('Agent "coding-manager-sol" was removed or disabled');
-    expect(fail).toHaveBeenCalledWith('manager-job', expect.stringContaining('coding-manager-sol'));
+    expect(fail).toHaveBeenCalledWith('manager-job', expect.stringContaining('coding-manager-sol'), 0);
   });
 
   it.each([
@@ -148,7 +148,7 @@ describe('ParkedAgentRehydrator', () => {
       fail, notify,
     );
     await expect(service.resolve('manager-thread')).rejects.toThrow('Agent "coding-manager-sol" was removed or disabled');
-    expect(fail).toHaveBeenCalledWith('manager-job', expect.stringContaining('coding-manager-sol'));
-    expect(notify).toHaveBeenCalledWith(expect.objectContaining({ jobId: 'manager-job' }), expect.stringContaining('coding-manager-sol'));
+    expect(fail).toHaveBeenCalledWith('manager-job', expect.stringContaining('coding-manager-sol'), 0);
+    expect(notify).toHaveBeenCalledWith(expect.objectContaining({ jobId: 'manager-job' }), expect.stringContaining('coding-manager-sol'), 0);
   });
 });
