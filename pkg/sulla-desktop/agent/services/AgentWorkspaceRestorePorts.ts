@@ -149,7 +149,9 @@ export class ContainerGitRepoCloner implements WorkspaceRepoCloner {
 
   private explain(error: unknown, secret: string | undefined): string {
     const raw = error instanceof Error ? error.message : String(error);
-    const code = Number(/exit(?:ed with)?(?: code)?\s*(\d+)/i.exec(raw)?.[1] ?? (error as { code?: unknown })?.code);
+    // GuestCommandError carries `exitCode` (docker exec passes the script's code through).
+    const typed = error as { exitCode?: unknown; code?: unknown } | undefined;
+    const code = Number(typed?.exitCode ?? /exit(?:ed with)?(?: code)?\s*(\d+)/i.exec(raw)?.[1] ?? typed?.code);
     const reason = ContainerGitRepoCloner.EXIT_REASONS[code];
     const withoutSecret = secret ? raw.split(secret).join('[credential redacted]') : raw;
     const detail = GitTraceSummary.redactCredentials(withoutSecret).replace(/\s+/g, ' ').trim().slice(0, 400);
