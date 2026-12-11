@@ -794,6 +794,8 @@ defineExpose({ scroller, scrollToBottom });
 /* The jump pill stays centred over the messages, not the gutter. */
 .transcript :deep(.scroll-pill) { left: calc(50% - var(--chart-gutter-w, 0px) / 2); }
 .report-entry { display: flex; flex-direction: column; min-width: 0; }
+.report-entry:hover,
+.report-entry:focus-within { position: relative; z-index: 10; }
 .transcript-window-spacer { box-sizing: border-box; width: 100%; flex: none; pointer-events: none; }
 .report-label {
   color: var(--text-muted); margin-bottom: 4px;

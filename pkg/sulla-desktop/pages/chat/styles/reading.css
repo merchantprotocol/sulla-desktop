@@ -45,6 +45,10 @@
   text-align: right;
   position: relative;
 }
+.chat-turn.you:hover,
+.chat-turn.you:focus-within {
+  z-index: 10;
+}
 .chat-turn.you .chat-body {
   font-family: var(--font-display);
   font-style: italic;

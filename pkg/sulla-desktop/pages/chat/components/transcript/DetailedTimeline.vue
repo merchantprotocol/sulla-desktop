@@ -172,6 +172,8 @@ function registerWindowTrace(itemId: string, row: TraceRowModel, element: unknow
 .dtr-th code { font: 11.5px var(--font-mono, ui-monospace, monospace); }
 .dtr-th span { white-space: nowrap; }
 .dtr-message { position: relative; min-width: 0; padding: 2px 0; list-style: none; }
+.dtr-message:hover,
+.dtr-message:focus-within { z-index: 10; }
 .dtr-browser { position: relative; min-width: 0; padding: 2px 0; list-style: none; }
 .dtr-message-content { min-width: 0; margin-left: 34px; }
 .dtr-message-content :deep(.chat-body) { overflow-wrap: anywhere; overflow-x: auto; }

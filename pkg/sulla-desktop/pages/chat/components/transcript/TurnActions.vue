@@ -149,9 +149,15 @@ onBeforeUnmount(() => clearTimeout(copiedTimer));
 .tact-sulla:not(.tact-latest) { align-self: flex-start; max-width: calc(100% + 8px); margin-top: -9px; }
 .tact-sulla:not(.tact-latest):not(:focus-within) { pointer-events: none; }
 :global(.chat-turn:hover > .tact-sulla:not(.tact-latest)) { pointer-events: auto; }
-/* Under a user bubble: just below it, with an invisible bridge so the pointer can cross the gap. */
-.tact-you { position: absolute; top: 100%; right: 0; padding-top: 4px; }
-.tact-you::before { content: ""; position: absolute; left: 0; right: 0; top: -6px; height: 10px; }
+/* Under a user bubble: elevated above any adjacent turn below it, with an invisible bridge so the pointer can cross the gap. */
+.tact-you {
+  position: absolute; top: calc(100% + 4px); right: 0; z-index: 10;
+  padding: 2px; border-radius: 9px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  box-shadow: var(--elev-float);
+}
+.tact-you::before { content: ""; position: absolute; left: 0; right: 0; top: -8px; height: 10px; }
 
 .tact-btn {
   display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 9px;

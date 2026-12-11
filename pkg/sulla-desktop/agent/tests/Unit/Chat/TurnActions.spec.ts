@@ -4,6 +4,9 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 // @vitest-environment jsdom
 
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+
 import { mount } from '@vue/test-utils';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -46,5 +49,17 @@ describe('actions under a Sulla reply', () => {
   it('offer Edit and Copy under your own message', () => {
     const row = mount(TurnActions, { props: { role: 'you' } });
     expect(row.findAll('.tact-btn').map(b => b.text())).toEqual(['Edit', 'Copy']);
+  });
+
+  it('elevates user hover actions above adjacent message bubbles with an opaque surface', () => {
+    const turnActionsSrc = readFileSync(path.resolve(__dirname, '../../../../pages/chat/components/transcript/TurnActions.vue'), 'utf8');
+    const transcriptSrc = readFileSync(path.resolve(__dirname, '../../../../pages/chat/components/transcript/Transcript.vue'), 'utf8');
+    const detailedSrc = readFileSync(path.resolve(__dirname, '../../../../pages/chat/components/transcript/DetailedTimeline.vue'), 'utf8');
+    const readingCss = readFileSync(path.resolve(__dirname, '../../../../pages/chat/styles/reading.css'), 'utf8');
+
+    expect(turnActionsSrc).toMatch(/\.tact-you\s*\{[^}]*z-index:\s*10;[^}]*background:\s*var\(--bg-surface\);/s);
+    expect(transcriptSrc).toMatch(/\.report-entry:hover,\s*\.report-entry:focus-within\s*\{\s*position:\s*relative;\s*z-index:\s*10;\s*\}/);
+    expect(detailedSrc).toMatch(/\.dtr-message:hover,\s*\.dtr-message:focus-within\s*\{\s*z-index:\s*10;\s*\}/);
+    expect(readingCss).toMatch(/\.chat-turn\.you:hover,\s*\.chat-turn\.you:focus-within\s*\{\s*z-index:\s*10;\s*\}/);
   });
 });
