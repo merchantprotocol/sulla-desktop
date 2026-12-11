@@ -51,7 +51,7 @@ export function useSettings() {
   const tpHighlightColor = ref('#e6edf3');
   const savePath = ref('');
   const screenQuality = ref('auto');
-  const cameraQuality = ref('720p');
+  const cameraQuality = ref('1080p');
   const loaded = ref(false);
 
   // Load all settings on mount (parallelized)
@@ -70,7 +70,7 @@ export function useSettings() {
       loadSetting('tpHighlightColor', '#e6edf3'),
       loadSetting('savePath', ''),
       loadSetting('screenQuality', 'auto'),
-      loadSetting('cameraQuality', '720p'),
+      loadSetting('cameraQuality', '1080p'),
     ]);
     layout.value = layoutVal;
     cameraShape.value = cameraShapeVal;

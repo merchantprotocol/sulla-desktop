@@ -8,4 +8,4 @@ import { agentCompletionProvider } from '../app/Providers/AgentCompletionService
 export { AgentCompletionRecoveryService, CompletionDeliveryPolicy } from '../app/Services/AgentCompletionRecoveryService';
 export type { PendingCompletionSource as PendingCompletionRepository } from '../app/Services/AgentCompletionRecoveryService';
 
-export const recoverPendingAgentCompletions = () => agentCompletionProvider.recovery.recover();
+export const recoverPendingAgentCompletions = () => agentCompletionProvider.recover();

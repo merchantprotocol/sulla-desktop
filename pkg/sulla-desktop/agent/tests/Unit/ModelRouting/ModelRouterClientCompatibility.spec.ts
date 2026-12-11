@@ -17,7 +17,7 @@ vi.mock('../../../database/models/SullaSettingsModel', () => ({ SullaSettingsMod
   get: vi.fn(async(key: string, fallback: unknown) => key === 'modelRouting' ? structuredClone(f.saved) : fallback),
   set: vi.fn(async() => undefined),
 } }));
-vi.mock('../../../languagemodels/index', () => ({ PROVIDER_FACTORIES: { 'claude-code': {}, codex: {} } }));
+vi.mock('../../../languagemodels/index', () => ({ PROVIDER_FACTORIES: { 'claude-code': {}, codex: {}, antigravity: {} } }));
 vi.mock('../../../tools/models/shared', () => ({ getCliStatus: async() => ({ required: true, installed: false }) }));
 vi.mock('@pkg/backend/providerCliUpdates', () => ({
   getWorkerImageCliVersion: async(provider: string) => {
@@ -31,6 +31,7 @@ import { ModelRouter } from '../../../languagemodels/modelRouter';
 
 const models: Record<string, any[]> = {
   'claude-code': [{ id: 'claude-opus-5-5', name: 'Opus 5.5', minimumClientVersion: '2.1.280' }],
+  antigravity:   [{ id: 'antigravity', name: 'Auto (Antigravity default)' }],
   codex:         [{ id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol', minimumClientVersion: '0.160.0' }],
 };
 const providerService = (connected: string[]) => ({
@@ -62,6 +63,42 @@ describe('model routing over per-candidate client compatibility', () => {
     await expect(router(['claude-code']).resolve('agents')).resolves.toEqual([{ provider: 'claude-code', model: 'claude-opus-5-5' }]);
     await expect(router(['claude-code']).resolve('agents', { mode: 'pin', provider: 'claude-code', model: 'claude-opus-5-5' }))
       .resolves.toEqual([{ provider: 'claude-code', model: 'claude-opus-5-5' }]);
+  });
+
+  it('routes Antigravity role and list choices across desktop, agents, and subconscious', async() => {
+    const antigravity = { provider: 'antigravity', model: 'antigravity' };
+    const codex = { provider: 'codex', model: 'gpt-6.2-sol' };
+    f.saved.classes = { frontier: [antigravity], standard: [codex], fast: [antigravity], coding: [antigravity], local: [] };
+    f.saved.agentsList = [{ provider: 'antigravity', class: 'coding', enabled: true }];
+    f.saved.subconsciousList = f.saved.agentsList;
+    const subject = router(['antigravity', 'codex']);
+
+    await expect(subject.resolve('desktop', { mode: 'class', class: 'fast' })).resolves.toEqual([antigravity]);
+    await expect(subject.resolve('desktop')).resolves.toEqual([antigravity]);
+    await expect(subject.resolve('agents', { mode: 'class', class: 'fast' })).resolves.toEqual([antigravity]);
+    await expect(subject.resolve('subconscious')).resolves.toEqual([antigravity]);
+  });
+
+  it('uses each saved role’s order and waterfalls to the next available choice', async() => {
+    const claude = { provider: 'claude-code', model: 'claude-opus-5-5' };
+    const codex = { provider: 'codex', model: 'gpt-6.2-sol' };
+    const antigravity = { provider: 'antigravity', model: 'antigravity' };
+    f.saved.classes = {
+      frontier: [antigravity, claude, codex],
+      standard: [claude, codex, antigravity],
+      fast: [codex, antigravity, claude],
+      coding: [antigravity, codex, claude],
+      local: [],
+    };
+    const desktop = router(['antigravity', 'claude-code', 'codex']);
+    for (const role of ['frontier', 'standard', 'fast', 'coding'] as const) {
+      await expect(desktop.resolve('desktop', { mode: 'class', class: role })).resolves.toEqual(f.saved.classes[role]);
+    }
+
+    const background = router(['antigravity', 'claude-code', 'codex']);
+    await expect(background.resolve('agents', { mode: 'class', class: 'frontier' })).resolves.toEqual([antigravity, claude, codex]);
+    const disconnected = router(['claude-code', 'codex']);
+    await expect(disconnected.resolve('desktop', { mode: 'class', class: 'coding' })).resolves.toEqual([codex, claude]);
   });
 
   it('skips a list candidate whose client check fails and routes the next connected one', async() => {

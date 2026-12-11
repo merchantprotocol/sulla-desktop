@@ -84,6 +84,8 @@ export interface DecisionRecord {
   answerAttempt?:          string;
   /** Presentation-only link to a newer answered copy; never settles another request. */
   supersededBy?:           string;
+  /** Set when the expiry sweep closed this item because the agent task that asked it has ended; such an item takes no answer. */
+  expiredReason?:          'asker_ended';
   /** Exact durable ancestry; kept after completed worker jobs are pruned. */
   relatedConversationIds?: string[];
   /** The human-visible chat that shows this decision's one card (nearest visible chat above the asker). Omitted by legacy records. */

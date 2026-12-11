@@ -19,6 +19,15 @@ export const A2A_CARD_MARKER = '⟦SULLA_A2A:';
 
 interface ChannelCard { id: string; to: string; targetId?: string; body: string; status: 'sent'; }
 
+export interface ChannelTagStreamCheckpoint {
+  pending: string;
+  discardingOversizedBlock: boolean;
+  discardedBlockTail: string;
+  fenced: boolean;
+  inlineTicks: number;
+  lastProcessedCharacter: string;
+}
+
 
 /**
  * Buffers a possible agent-to-agent block until it can be classified. In
@@ -68,6 +77,26 @@ export class ChannelTagStreamFilter {
   /** Whether a possible `<channel:…>` block is open (held back, not yet classified). */
   get holding(): boolean {
     return this.pending.length > 0 || this.discardingOversizedBlock;
+  }
+
+  checkpoint(): ChannelTagStreamCheckpoint {
+    return {
+      pending: this.pending,
+      discardingOversizedBlock: this.discardingOversizedBlock,
+      discardedBlockTail: this.discardedBlockTail,
+      fenced: this.fenced,
+      inlineTicks: this.inlineTicks,
+      lastProcessedCharacter: this.lastProcessedCharacter,
+    };
+  }
+
+  restore(checkpoint: ChannelTagStreamCheckpoint): void {
+    this.pending = checkpoint.pending;
+    this.discardingOversizedBlock = checkpoint.discardingOversizedBlock;
+    this.discardedBlockTail = checkpoint.discardedBlockTail;
+    this.fenced = checkpoint.fenced;
+    this.inlineTicks = checkpoint.inlineTicks;
+    this.lastProcessedCharacter = checkpoint.lastProcessedCharacter;
   }
 
   /** Release an unfinished candidate as ordinary text at the end of a turn. */
@@ -221,6 +250,14 @@ export class ChannelTagExtractor implements Extractor {
   reset(): void {
     this.streamFilter.reset();
     this.dispatchedBodies.clear();
+  }
+
+  checkpointStream(): ChannelTagStreamCheckpoint {
+    return this.streamFilter.checkpoint();
+  }
+
+  restoreStream(checkpoint: unknown): void {
+    this.streamFilter.restore(checkpoint as ChannelTagStreamCheckpoint);
   }
 
   private extractBlock(rawTarget: string, attrs: string, rawBody: string, ctx: StreamContext): string {

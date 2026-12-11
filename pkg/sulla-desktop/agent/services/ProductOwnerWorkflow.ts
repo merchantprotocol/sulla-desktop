@@ -333,9 +333,9 @@ export class ProductOwnerWorkflowService extends ProductOwnerWorkflowHistory {
         throw new Error('Independent review needs the exact completed implementation task in this chat. Pass its jobId and taskIndex as followUpOf.');
       }
       const models = original.task.responseModels;
-      const authors = new Set(models?.map(model => workflowCompany(model.provider ?? '')));
+      const authors = new Set(models?.map(model => workflowCompany(model.provider ?? '', model.model)));
       if (!authors.size || authors.has(undefined)) throw new Error('Sulla could not verify the implementation provider. Review is waiting for your choice.');
-      candidates = candidates.filter(candidate => !authors.has(workflowCompany(candidate.provider)));
+      candidates = candidates.filter(candidate => !authors.has(workflowCompany(candidate.provider, candidate.model)));
       if (!candidates.length) throw new Error('No configured review provider differs from the implementation providers. Update the Review model list for this chat.');
       if (original.inline) inlineReview = { bytes: original.inline.bytes, digest: original.inline.digest };
     }

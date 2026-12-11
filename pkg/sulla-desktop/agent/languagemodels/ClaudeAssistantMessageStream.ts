@@ -150,6 +150,12 @@ export class ClaudeAssistantMessageStream {
     try { this.callbacks.onMessageBoundary?.() } catch { /* observer callback */ }
   }
 
+  /** Discard the current response after Claude Code explicitly abandons it for an API retry. */
+  discardAbandonedMessage(): void {
+    this.hasText = false;
+    this.resetStreamedText();
+  }
+
   private resetStreamedText(): void {
     this.streamedTextByBlock.clear();
     this.streamedTextBlockIndices.length = 0;

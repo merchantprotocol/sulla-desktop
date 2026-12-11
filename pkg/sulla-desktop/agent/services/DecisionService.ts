@@ -18,6 +18,7 @@ import { DecisionRouteResolver } from './DecisionRouteResolver';
 import { DecisionEscalationService } from './DecisionEscalationService';
 import { DecisionHolderNotifier } from './DecisionHolderNotifier';
 import { RoutedQuestionAnswerRecovery } from './RoutedQuestionAnswerRecovery';
+import { DecisionAskerEndedExpiry } from './DecisionAskerEndedExpiry';
 import { DecisionChatCardComposer, type DecisionChatCard } from './DecisionChatCard';
 import { DecisionCardTargetResolver } from './DecisionCardTargetResolver';
 import { DecisionChatCardWriter } from './DecisionChatCardWriter';
@@ -56,6 +57,7 @@ export class DecisionService {
   private readonly cardWriter: DecisionChatCardWriter;
   private readonly cardBackfill: DecisionCardBackfill;
   private readonly cardComposer = new DecisionChatCardComposer();
+  private readonly askerEnded = new DecisionAskerEndedExpiry();
   private readonly publishApprovals: PublishApprovalSettlement;
   private readonly escalation: Pick<DecisionEscalationService, 'start' | 'reconcile' | 'answerAsAgent' | 'answerAsHuman' | 'authorize' | 'passFromResolveAs' | 'historyForAction'>;
 
@@ -97,7 +99,7 @@ export class DecisionService {
     this.publishApprovals = new PublishApprovalSettlement(this.decisions, this.pendingDecisions, {
       create:           (input, timeoutMs, signal) => this.createRequest(input, timeoutMs, signal),
       changed:          record => this.changed(record),
-      release:          record => this.releasePublishApprovalWaiter(record),
+      release:          record => this.releaseWaiter(record),
       reconcileExpired: () => this.reconcileExpired(),
     });
   }
@@ -314,7 +316,7 @@ export class DecisionService {
 
   /** Expire overdue requests and announce each one, so Files and the asker hear about it. */
   async reconcileExpired(): Promise<void> {
-    for (const record of await this.pendingDecisions.expireOpenDecisions(this.session, Date.now())) this.changed(record);
+    for (const record of await this.pendingDecisions.expireOpenDecisions(this.session, Date.now())) this.announceExpired(record);
     await new RoutedQuestionAnswerRecovery(this.pendingDecisions, this.lateAnswerHandler, record => this.changed(record)).reconcile();
     await this.escalation.reconcile();
     // Startup and every sweep give live decisions their missing cards, then retry undelivered cards.
@@ -405,7 +407,8 @@ export class DecisionService {
     return this.publishApprovals.newerThan(record);
   }
 
-  private releasePublishApprovalWaiter(record: DecisionRecord): void {
+  /** Settle an in-process waiter with the record's durable outcome (a publish settlement, or an asker that has ended). */
+  private releaseWaiter(record: DecisionRecord): void {
     const entry = this.waiting.get(record.id);
     if (!entry) return;
     entry.record = record;
@@ -436,7 +439,19 @@ export class DecisionService {
   }
 
   private async expireReadScope(scope: NonNullable<Parameters<PendingDecisionRepository['expireOpenDecisions']>[2]>, now = Date.now()): Promise<void> {
-    for (const record of await this.pendingDecisions.expireOpenDecisions(this.session, now, scope)) this.changed(record);
+    for (const record of await this.pendingDecisions.expireOpenDecisions(this.session, now, scope)) this.announceExpired(record);
+  }
+
+  /** Publish a durable expiry to Decide and the chat card. An asker that has ended can no longer use its waiter, so free it now. */
+  private announceExpired(record: DecisionRecord): void {
+    this.changed(record);
+    if (this.askerEnded.applies(record)) this.releaseWaiter(record);
+  }
+
+  /** The plain refusal for an item that expired because its asking agent ended; undefined otherwise. */
+  private async askerEndedRefusal(id: string, record?: DecisionRecord): Promise<{ settled: false; reason: string } | undefined> {
+    const current = record ?? await this.pendingDecisions.findById?.(id);
+    return this.askerEnded.applies(current) ? { settled: false, reason: this.askerEnded.message } : undefined;
   }
 
   async resolve(response: DecisionResponse, actor: DecisionActor): Promise<{ settled: boolean; conversationId?: string; reason?: string; late?: boolean; closed?: boolean }> {
@@ -498,6 +513,8 @@ export class DecisionService {
       ? await this.pendingDecisions.findById?.(response.id) ?? entry?.record
       : entry.record;
     if (!record || record.conversationId !== response.conversationId) return { settled: false, reason: 'Request is no longer waiting.' };
+    const askerEnded = await this.askerEndedRefusal(record.id, record);
+    if (askerEnded) return askerEnded;
     // A persisted decision is answerable only while it is still open. In
     // particular, a stale card must not settle an approval after another
     // answer, dismissal, or expiry won the durable race.
@@ -555,7 +572,7 @@ export class DecisionService {
       const settled = actor.kind === 'agent'
         ? await this.decisions.settleAs(response.id, record.route?.holderIndex ?? 0, actor, action as DecisionSettlementStatus, patch, routeHistory)
         : await this.decisions.settle(response.id, action, next, this.session);
-      if (!settled) return { settled: false, reason: 'Request is no longer pending.' };
+      if (!settled) return await this.askerEndedRefusal(response.id) ?? { settled: false, reason: 'Request is no longer pending.' };
       const updated = await this.pendingDecisions.findById?.(response.id) ?? next;
       if (entry) entry.record = updated;
       this.changed(updated);

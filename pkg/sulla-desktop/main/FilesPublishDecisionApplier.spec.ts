@@ -222,7 +222,7 @@ describe('Files publish decision flow', () => {
   it('lets an agent approve and publish the latest edited Use Case draft', async() => {
     // risk: irreversible side effects — an agent-approved decision must publish only the exact draft the agent reviewed.
     const flow = new InlineApprovalFlowHarness();
-    const actor = { kind: 'agent', agentId: 'codex-worker' } as const;
+    const actor = { kind: 'agent', agentId: 'codex-worker', threadId: 'agent-thread' } as const;
     const requestId = 'request/agent-edited';
     const fileId = 'file-agent-edited';
     const versionId = 'version-after-edit';
@@ -236,6 +236,11 @@ describe('Files publish decision flow', () => {
         draftVersionLabel: 'v2',
         publishedVersionId: 'previously-published-version',
       });
+      const routed = { ...record, route: { authority: 'any' as const, holderIndex: 0, holderSince: Date.now(), history: [], chain: [
+        { threadId: actor.threadId, channel: 'chat-channel', agentId: actor.agentId, kind: 'agent' as const },
+        { threadId: record.conversationId, channel: 'chat-channel', agentId: 'human', kind: 'human' as const },
+      ] } };
+      flow.records.set(record.id, routed);
       const settled = await flow.decisions.resolveAs(actor, {
         id: record.id, conversationId: record.conversationId, action: 'approved',
       });

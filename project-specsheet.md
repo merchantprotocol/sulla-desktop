@@ -737,3 +737,23 @@ The Product Owner preview reads the same saved assignments used by launch. It sh
 Edit hotspots are `agent/languagemodels/agentModelTiers.ts`, `agent/languagemodels/workerModelBindings.ts`, `agent/services/WorkerModelRouting.ts`, `agent/services/WorkerModelSelection.ts`, `agent/services/ModelLaunchPreview.ts`, `agent/services/ProductOwnerWorkflow.ts`, `agent/services/ProductOwnerWorkflowHistory.ts`, `components/studio/AgentTeamFields.vue`, `components/studio/AgentModelControls.vue`, `components/ModelLaunchPreview.vue`, `main/modelRoutingIpc.ts`, `main/agentEditorContract.ts` and `shared/productOwnerWorkflow.ts`.
 
 Focused verification passed 106 model/editor/Product Owner tests, with the existing database-backed restart case skipped when no disposable test database was configured. The wider changed-test run passed 281 runnable tests; database-gated suites remained skipped. The affected receipt, decision-routing and Product Owner suites then passed 56 tests after dependency reconciliation. The production agent bundle compiled successfully. The repository typecheck gate still reports unrelated baseline drift already present outside this chunk; no C3-owned production diagnostic remains in the direct high-heap TypeScript run. Native acceptance remains required after the chat consumer chunk is combined: edit a copied Team route, prove an existing parked task resumes once on its captured model, prove a new handoff uses the edited route, and verify both selected and actual response provenance in the UI.
+
+After a minute without a progress event, the chat tail shows “No recent progress” beside the yellow dots and names the last reported tool when available. A locally running turn can be stopped from that row. The status does not automatically replay the turn because its tool actions may already have run.
+
+## Google Antigravity in Desktop chat
+
+Connect through Integrations and complete Google's browser sign-in. Sulla installs the CLI in its managed VM and keeps the Google profile there. A live, Desktop-owned chat container can request a sandboxed CLI turn for its own thread. Delegated, relayed, unbound and revoked contexts cannot launch it. Each chat resumes only its own saved provider conversation.
+
+The connection path is `main/integrationOAuth.ts` and `backend/guestClis.ts`. Chat authorization and streaming are in `agent/services/AgentContainerRuntimeRegistry.ts` and `agent/languagemodels/AntigravityService.ts`. Run the Antigravity service and login specs with `vitest.agent.config.mts`. For live acceptance, select **Auto (Antigravity default)** in a fresh chat and check that two turns reuse the same provider session.
+
+In AI Models, add the connected CLI's Auto model to Frontier, Standard, Fast or Coding and save. Add the corresponding role to the Agents provider order to use it for Desktop chat. Background and delegated routes skip Antigravity.
+
+Studio uses the same routing catalog for the agent profile's provider, model and effort controls. The provider picker identifies connected choices that cannot be used as worker pins, including Antigravity's Desktop chat connection.
+
+Role rows can be reordered by dragging their rank handles or using Up and Down on a focused handle. Saving preserves each edited role's order independently. The Agents list retains its separate list-based priority.
+
+Antigravity limits each encoded CLI request to 128 KiB. On a cold provider session in an existing chat, it keeps the latest request and system instructions intact and replays only the recent history that fits. If the latest request cannot fit, Desktop reports it before launching the CLI. Its native shell remains subject to the Google CLI sandbox.
+
+When Sulla’s MCP host is available, Antigravity Desktop chat opens the Google CLI in sandboxed ACP mode. `antigravityToolProtocol.ts` supplies the conversation’s short-lived Sulla MCP authorization over stdin, and `CliAgentService.ts` revokes it at turn exit. Reopening the provider session ignores historical tool notifications. A disconnect after prompt dispatch stops recovery instead of assuming no tool ran. The Desktop launcher still owns the Google profile. Delegated workers require provider-specific credential brokering inside their isolated containers.
+
+Google Antigravity’s connection supports Disconnect and Switch Google account. It signs out via the CLI’s ACP logout operation and requests Google’s account chooser on sign-in. Sulla uses one CLI profile at a time and blocks account changes during active Antigravity turns. Provider sessions use a fresh namespace after a connection change, while Sulla chat history remains available.

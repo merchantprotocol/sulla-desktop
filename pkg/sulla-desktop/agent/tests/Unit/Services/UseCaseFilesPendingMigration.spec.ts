@@ -138,6 +138,7 @@ const SCHEMA = `
     frontmatter_text TEXT NOT NULL DEFAULT '', files JSONB NOT NULL DEFAULT '{}'::jsonb, version TEXT, source_kind TEXT, source_path TEXT,
     source_hash TEXT, enabled BOOLEAN NOT NULL DEFAULT TRUE, deleted_at TIMESTAMPTZ, content_hash TEXT,
     marketplace_template_id TEXT, marketplace_slug TEXT, marketplace_version TEXT, marketplace_author TEXT,
+    CONSTRAINT skill_definitions_source_kind_check CHECK (source_kind IN ('builtin','user','marketplace','resources')),
     use_case_file_id UUID, use_case_version_id UUID, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
   );
   CREATE TABLE workflows (
@@ -489,18 +490,18 @@ describe('Use Cases scan while the one-time migration is pending', () => {
     expect((await f.db.query('SELECT last_error FROM use_case_files_state')).rows[0].last_error).toBeNull();
   });
 
-  // Story: Jonathon can publish agent and skill definitions in Files so runtime behavior uses the approved package instead of stale database copies.
-  // Asked: 2026-12-08 · Source: published-agents-runtime-sync bug brief
-  // Catches: a scan leaving an older local agent or skill active, or loading an unpublished draft.
+  // Story: Jonathon can publish a skill version in Files so skill_get/skill_list use the approved version, while a draft-only version stays unavailable.
+  // Asked: 2026-12-10 · Source: PUBLISHED-SKILL-NOT-LOADED-BUG.md
+  // Catches: a production schema constraint rejecting the published skill, or a draft replacing the currently available row.
   // risk: data-integrity
   it('projects published agent and skill packages over existing rows and ignores an unpublished draft', async() => {
     const skillSlug = 'published-files-skill';
-    const skillFile = 'Use Cases/skills/published-files-skill/SKILL.md';
+    const skillFile = 'Use Cases/skills/published-files-skill/skill.md';
     const skillVersion = OTHER_V;
     await f.db.query(`INSERT INTO agent_definitions(id,slug,name,description,status,enabled,system_prompt,skill_refs,can_call,source_kind,config)
       VALUES ('agent-existing',$1,'Old agent','Old definition','production',TRUE,'Old prompt',ARRAY['old-skill'],ARRAY['old-worker'],'local','{"owner":"local"}')`, [SLUG]);
-    await f.db.query(`INSERT INTO skill_definitions(id,slug,title,description,body,frontmatter,source_kind)
-      VALUES ('skill-existing',$1,'Old skill','Old description','Old body','{"slug":"${ skillSlug }"}','user')`, [skillSlug]);
+    await f.db.query(`INSERT INTO skill_definitions(id,slug,title,description,body,frontmatter,source_kind,source_path,marketplace_template_id,marketplace_slug,marketplace_version,marketplace_author)
+      VALUES ('skill-existing',$1,'Old skill','Old description','Old body','{"slug":"${ skillSlug }"}','marketplace','marketplace/old','template-old',$1,'1.0.0','Old publisher')`, [skillSlug]);
     addDraft(OTHER, skillFile, V2, 'A draft stays untouched until published.');
     publish(FILE, JSON_ROOT_PATH, null);
     const service = new SullaUseCaseFiles(files);
@@ -509,6 +510,10 @@ describe('Use Cases scan while the one-time migration is pending', () => {
     await service.scan();
 
     expect(await agent()).toEqual(beforeDraft);
+    expect((await f.db.query(`SELECT title,body,use_case_file_id,use_case_version_id
+      FROM skill_definitions WHERE slug=$1`, [skillSlug])).rows[0]).toEqual({
+      title: 'Old skill', body: 'Old body', use_case_file_id: null, use_case_version_id: null,
+    });
 
     publish(FILE, JSON_ROOT_PATH, V1, JSON.stringify({
       apiVersion: 'sulla/v3', kind: 'Agent', manifestVersion: 1,
@@ -518,8 +523,7 @@ describe('Use Cases scan while the one-time migration is pending', () => {
         config: {}, promptFiles: {}, directory: { canCall: ['worker-from-files'] },
       },
     }));
-    publish(OTHER, skillFile, skillVersion,
-      `---\nslug: ${ skillSlug }\ntitle: Published skill\ndescription: From Files\ntags: [runtime, files]\ntriggers: [use published skill]\nversion: 2.0\n---\n# Published skill body`);
+    publish(OTHER, skillFile, skillVersion, '# Published skill\n\nPublished skill body');
 
     await service.scan();
 
@@ -528,10 +532,13 @@ describe('Use Cases scan while the one-time migration is pending', () => {
       id: 'agent-existing', system_prompt: 'Published Files prompt.', skill_refs: [skillSlug], can_call: ['worker-from-files'],
       use_case_file_id: FILE, use_case_version_id: V1,
     });
-    expect((await f.db.query(`SELECT slug,title,description,tags,triggers,body,use_case_file_id,use_case_version_id
-      FROM skill_definitions WHERE slug=$1`, [skillSlug])).rows[0]).toMatchObject({
-      slug: skillSlug, title: 'Published skill', description: 'From Files', tags: ['runtime', 'files'],
-      triggers: ['use published skill'], body: '# Published skill body', use_case_file_id: OTHER, use_case_version_id: skillVersion,
+    expect((await f.db.query(`SELECT slug,title,description,tags,triggers,body,source_kind,source_path,
+        marketplace_template_id,marketplace_slug,marketplace_version,marketplace_author,use_case_file_id,use_case_version_id
+      FROM skill_definitions WHERE slug=$1`, [skillSlug])).rows[0]).toEqual({
+      slug: skillSlug, title: 'Published skill', description: 'Published skill body', tags: [], triggers: [],
+      body: '# Published skill\n\nPublished skill body', source_kind: 'user', source_path: null,
+      marketplace_template_id: null, marketplace_slug: null, marketplace_version: null, marketplace_author: null,
+      use_case_file_id: OTHER, use_case_version_id: skillVersion,
     });
   });
 

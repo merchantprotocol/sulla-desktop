@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { getServiceByProvider, getPrimaryService, getSubconsciousService, modelRouteService } from '../languagemodels';
+import { isDesktopAntigravityThread } from '../languagemodels/antigravityCliConfig';
 import { resolveModelSlot } from '../languagemodels/modelSlotRouting';
 import { effectiveModelChoice } from '../languagemodels/threadModelChoice';
 import type { AgentModelChoice } from '../languagemodels/modelRoutingTypes';
@@ -42,7 +43,8 @@ export class TurnProviderResolver {
         inheritedResumeFallback = true;
       }
     }
-    const target = resolveModelSlot(state.metadata as any) === 'subconscious' ? 'subconscious' : 'agents';
+    const target = resolveModelSlot(state.metadata as any) === 'subconscious' ? 'subconscious'
+      : isDesktopAntigravityThread(state.metadata) ? 'desktop' : 'agents';
     const explicitProvider = String((state.metadata as any).agent?.provider || '').trim();
     const explicitModel = String((state.metadata as any).agent?.model || '').trim();
     const explicitEffort = (state.metadata as any).agent?.effort;
