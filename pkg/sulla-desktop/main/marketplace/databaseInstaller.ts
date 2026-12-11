@@ -435,9 +435,12 @@ export async function installStandaloneArtifact(
   return result;
 }
 
-async function refreshRuntimeCatalogs(kinds: InstallableKind[]): Promise<void> {
+export async function refreshRuntimeCatalogs(
+  kinds: InstallableKind[],
+  options: { skipSkillRegistryInvalidation?: boolean } = {},
+): Promise<void> {
   try {
-    if (kinds.includes('skill')) {
+    if (kinds.includes('skill') && !options.skipSkillRegistryInvalidation) {
       const { skillsRegistry } = await import('@pkg/agent/database/registry/SkillsRegistry');
       await skillsRegistry.invalidate();
     }
@@ -453,7 +456,7 @@ async function refreshRuntimeCatalogs(kinds: InstallableKind[]): Promise<void> {
     // The database transaction is already committed. A process that has not
     // started its registries yet must not turn a successful install into an
     // error response; startup refreshes both catalogs from Postgres.
-    console.warn('Marketplace artifact installed, but live catalog refresh failed:', error);
+    console.warn('Installed definitions were persisted, but live catalog refresh failed:', error);
   }
 }
 

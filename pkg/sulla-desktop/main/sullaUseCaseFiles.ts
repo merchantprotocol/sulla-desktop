@@ -20,7 +20,7 @@ import { UseCaseFilesMigrationRepository } from '@pkg/agent/database/repositorie
 import { isRetiredCodingManagerSlug, RETIRED_CODING_MANAGER_SLUGS } from '@pkg/agent/builtinAgents/index';
 import { hashSkillContent, parseSkillMarkdown, splitSkillMarkdown } from '@pkg/agent/services/SkillDefinitionService';
 import { installMemoryPackForSkill, listPacks, uninstallPack } from '@pkg/agent/memory/MemoryPackLoader';
-import { bundleToArtifact, type InstallableKind } from '@pkg/main/marketplace/databaseInstaller';
+import { bundleToArtifact, refreshRuntimeCatalogs, type InstallableKind } from '@pkg/main/marketplace/databaseInstaller';
 import Logging from '@pkg/utils/logging';
 
 import type { StoredFile } from '@pkg/agent/database/models/MarketplaceArtifactModel';
@@ -318,6 +318,8 @@ export class SullaUseCaseFiles {
       alreadyIndexed = existing?.use_case_file_id === anchor.id && existing.use_case_version_id === versionId;
     }
     if (alreadyIndexed) {
+      // Re-scans of an already indexed version only re-check the skill memory pack; catalog refreshes
+      // and "published" announcements belong to the first activation of a version.
       if (kind === 'skill') {
         const parsed = this.publishedSkillDocument.parse(files, slug);
         await installMemoryPackForSkill(slug, parsed?.content.frontmatter, files);
@@ -422,13 +424,22 @@ export class SullaUseCaseFiles {
       // Best effort: a marker left behind is settled by the next scan from the committed row.
       await workerModelRouting.clearPendingPublication(slug, agentId, createdAgentBinding).catch(() => undefined);
     }
-    if (kind !== 'integration') this.notifier?.announce({ type: kind === 'routine' ? 'workflow' : kind, slug, change: 'published' });
+    await this.afterPublishedActivation(kind, slug, files);
+    this.logPackageOutcome(type, slug, 'activated', anchor, 'published version projected into the runtime index');
+    return true;
+  }
+
+  private async afterPublishedActivation(kind:InstallableKind, slug:string, files:Record<string,StoredFile>):Promise<void> {
     if (kind === 'skill') {
       const parsed = this.publishedSkillDocument.parse(files, slug);
       await installMemoryPackForSkill(slug, parsed?.content.frontmatter, files);
     }
-    this.logPackageOutcome(type, slug, 'activated', anchor, 'published version projected into the runtime index');
-    return true;
+    if (kind !== 'agent' && kind !== 'integration') {
+      await refreshRuntimeCatalogs([kind], { skipSkillRegistryInvalidation: kind === 'skill' });
+    }
+    if (kind !== 'integration') {
+      this.notifier?.announce({ type: kind === 'routine' ? 'workflow' : kind, slug, change: 'published' });
+    }
   }
 
   private async disableMissing(active:Set<string>):Promise<{ workflowWasRevoked:boolean; failures:string[] }> {
