@@ -37,11 +37,13 @@ export class FilesRoutesFixture {
   private root = '';
   private server?:Server;
   private baseUrl = '';
+  private shareCloudBroker?:ShareCloudBroker;
 
   /** `userId` is the owner the app starts with; pass 'desktop-user' for the pre-Vault-adoption sentinel. */
   constructor(readonly userId = 'routes-user') {}
 
   async start(shareCloudBroker?:ShareCloudBroker):Promise<void> {
+    this.shareCloudBroker = shareCloudBroker;
     await this.admin.query(`CREATE SCHEMA "${ this.schema }"`);
     this.pool = new pg.Pool({ connectionString: databaseUrl, max: 4, options: `-csearch_path=${ this.schema },public` });
     await migrate(this.pool);
@@ -74,7 +76,7 @@ export class FilesRoutesFixture {
     const rootCollections = new Map<string, string>([['default', this.collectionId]]);
     const manager = new LocalFilesManager(this.pool, config, undefined, undefined, undefined, undefined, undefined, rootCollections);
     this.store = new Store(config.chunkRoot);
-    this.server = createServer(createApp(this.pool, config, manager, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, this.store, undefined, shareCloudBroker));
+    this.server = createServer(createApp(this.pool, config, manager, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, this.store, undefined, this.shareCloudBroker));
     await new Promise<void>(done => this.server!.listen(0, '127.0.0.1', done));
     const address = this.server.address(); if (!address || typeof address === 'string') throw new Error('test server did not bind');
     this.baseUrl = `http://127.0.0.1:${ address.port }`;
