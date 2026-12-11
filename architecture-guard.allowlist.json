@@ -1740,10 +1740,9 @@
     },
     "pkg/sulla-desktop/main/marketplace/databaseInstaller.ts": {
       "rules": {
-        "raw-sql": 64,
-        "procedural-module": 12
+        "raw-sql": 64
       },
-      "reason": "pre-existing raw SQL outside a repository; move into app/Repositories; pre-existing procedural module; convert to a Service/Repository class"
+      "reason": "pre-existing raw SQL outside a repository; move into app/Repositories"
     },
     "pkg/sulla-desktop/main/marketplace/install.ts": {
       "rules": {

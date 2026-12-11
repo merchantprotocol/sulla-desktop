@@ -42,6 +42,8 @@ export interface ActivateWorkflowInput {
   force?: boolean;
   /** Legacy input retained for callers. It never bypasses configured admission. */
   allowConcurrent?: boolean;
+  /** Propagated cancellation for in-process machine-admission waiting. */
+  admissionSignal?: AbortSignal;
 }
 
 export interface ActivateWorkflowResult {
@@ -229,7 +231,9 @@ export async function activateWorkflowOnState(
   const singleton = isSingletonWorkflow(definition);
   // `supersedesExecutionId`: the interrupted run this admission resumes. It is
   // settled in the admission transaction so it can't block its own resume.
-  const admit = async(playbook: WorkflowPlaybookState, supersedesExecutionId?: string): Promise<void> => {
+  const admit = async(
+    playbook: WorkflowPlaybookState, supersedesExecutionId?: string, existingRunResume = false,
+  ): Promise<void> => {
     if (playbook.definition.id !== definition.id) throw new Error('Checkpoint belongs to another workflow.');
     // Preserve current admission config even for checkpoints saved before it existed.
     playbook.definition = { ...playbook.definition, maxConcurrentRuns };
@@ -240,7 +244,7 @@ export async function activateWorkflowOnState(
       autoRestart: singleton ? false : (definition.auto_restart !== false),
       triggerInput: message,
       scopeTaskId: executionScope?.taskId, scopeGeneration: executionScope?.generation,
-    }, { maxConcurrentRuns, supersedesExecutionId });
+    }, { maxConcurrentRuns, supersedesExecutionId, signal: input.admissionSignal, existingRunResume });
   };
 
   // Resume a specific prior execution (user clicked Resume on a row in the
@@ -278,7 +282,7 @@ export async function activateWorkflowOnState(
           pendingDecision: undefined,
         };
 
-        await admit(resumedState, resumeExecutionId);
+        await admit(resumedState, resumeExecutionId, true);
         state.metadata.activeWorkflow = resumedState;
 
         console.log(`[ExecuteWorkflow] Resuming execution ${ resumeExecutionId } → ${ resumedState.executionId }, completed=${ resumedState.completedNodeIds.length }, frontier=[${ resumedState.currentNodeIds.join(', ') }]`);
@@ -315,7 +319,7 @@ export async function activateWorkflowOnState(
       }
       const lastNodeId = (checkpoints[checkpoints.length - 1].attributes as any).node_id;
       const playbook = createPlaybookStateFromNode(definition, lastNodeId, seedOutputs);
-      await admit(playbook, resumeExecutionId);
+      await admit(playbook, resumeExecutionId, true);
       state.metadata.activeWorkflow = playbook;
 
       console.log(`[ExecuteWorkflow] Resumed execution ${ resumeExecutionId } via legacy seed-outputs path → ${ playbook.executionId }, restarting at ${ lastNodeId }`);
@@ -392,7 +396,7 @@ export async function activateWorkflowOnState(
             pendingDecision: undefined,
           };
 
-          await admit(resumedState, savedState.executionId);
+          await admit(resumedState, savedState.executionId, true);
           state.metadata.activeWorkflow = resumedState;
 
           console.log(`[ExecuteWorkflow] Resuming workflow "${ definition.name }" from checkpoint — original=${ savedState.executionId }, new=${ resumedState.executionId }, completed=${ resumedState.completedNodeIds.length } nodes, frontier=[${ resumedState.currentNodeIds.join(', ') }]`);
@@ -457,12 +461,12 @@ export class ExecuteWorkflowWorker extends BaseTool {
       const { getWorkflowManagerClient } = await import('../../services/WorkflowManagerClient');
       const manager = getWorkflowManagerClient();
       if (await manager.isHealthy(true)) {
-        const launched = input.resumeExecutionId
-          ? await manager.request('POST', `/v1/runs/${ encodeURIComponent(input.resumeExecutionId) }/resume`, {})
+        const launched: { queued?: boolean } = input.resumeExecutionId
+          ? await manager.request<{ queued?: boolean }>('POST', `/v1/runs/${ encodeURIComponent(input.resumeExecutionId) }/resume`, {})
           : await manager.startRun({ workflowId: input.workflowId, message: input.message ?? '' });
         return {
           successBoolean: true,
-          responseString: JSON.stringify({ ...launched, status: 'launched-by-workflow-manager' }, null, 2),
+          responseString: JSON.stringify({ ...launched, status: launched.queued ? 'queued' : 'launched-by-workflow-manager' }, null, 2),
         };
       }
       manager.logFallback('execute_workflow');
@@ -480,12 +484,17 @@ export class ExecuteWorkflowWorker extends BaseTool {
       };
     }
 
+    const abort = (this.state as any)?.metadata?.options?.abort;
+    const admissionSignal = typeof abort?.addEventListener === 'function'
+      ? abort as AbortSignal
+      : typeof abort?.signal?.addEventListener === 'function' ? abort.signal as AbortSignal : undefined;
     const result = await activateWorkflowOnState(this.state as unknown as BaseThreadState, {
       workflowId:        input.workflowId,
       message:           input.message,
       resume:            input.resume,
       resumeExecutionId: input.resumeExecutionId,
       startNodeId:       input.startNodeId,
+      admissionSignal,
     });
 
     return {

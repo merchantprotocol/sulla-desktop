@@ -29,7 +29,7 @@ export class RestartFromCheckpointWorker extends BaseTool {
           const launched = await manager.request('POST', `/v1/runs/${ encodeURIComponent(executionId) }/restart`, { nodeId });
           return {
             successBoolean: true,
-            responseString: JSON.stringify({ ...launched as object, status: 'restarted-by-workflow-manager' }, null, 2),
+            responseString: JSON.stringify({ ...launched as object, status: (launched as any)?.queued ? 'queued' : 'restarted-by-workflow-manager' }, null, 2),
           };
         }
         manager.logFallback('restart_from_checkpoint');
@@ -182,13 +182,17 @@ export class RestartFromCheckpointWorker extends BaseTool {
       const admissionDefinition = currentDefinition ?? savedState.definition;
       const maxConcurrentRuns = workflowConcurrencyLimit(admissionDefinition);
       rebuiltState.definition = { ...rebuiltState.definition, maxConcurrentRuns };
+      const abort = (this.state as any)?.metadata?.options?.abort;
+      const admissionSignal = typeof abort?.addEventListener === 'function'
+        ? abort as AbortSignal
+        : typeof abort?.signal?.addEventListener === 'function' ? abort.signal as AbortSignal : undefined;
       await WorkflowExecutionModel.admit({
         executionId:  rebuiltState.executionId,
         workflowId:   savedState.workflowId,
         workflowName: savedState.definition.name,
         workflowSlug: savedState.workflowId,
         autoRestart: admissionDefinition.auto_restart !== false && maxConcurrentRuns > 1,
-      }, { maxConcurrentRuns, supersedesExecutionId: executionId });
+      }, { maxConcurrentRuns, supersedesExecutionId: executionId, signal: admissionSignal });
     } catch (err) {
       return {
         successBoolean: false,

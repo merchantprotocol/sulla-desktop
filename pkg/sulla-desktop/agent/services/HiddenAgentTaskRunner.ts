@@ -3,12 +3,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { AgentJobResult, AgentJobTask } from '../tools/agents/jobRegistry';
+import type { TurnTiming } from './TurnTiming';
 
 export interface ReopenableTaskRun {
   task: AgentJobTask;
   taskIndex: number;
   threadId: string;
   generation: number;
+  turnTiming?: TurnTiming;
 }
 
 export interface ReopenableTaskRunner {

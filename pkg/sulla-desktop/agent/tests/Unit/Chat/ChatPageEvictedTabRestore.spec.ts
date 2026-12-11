@@ -69,7 +69,11 @@ function mountChat() {
   return () => provides[ChatControllerKey as symbol] as ChatController;
 }
 
-const saves = () => vi.mocked(ipcRenderer.invoke).mock.calls.filter(([channel]) => channel === 'chat-messages:save').map(([, id, state]) => ({ id: String(id), state: state as ThreadState }));
+const saves = () => vi.mocked(ipcRenderer.invoke).mock.calls.filter(([channel]) => channel === 'chat-messages:save').map(([, id, payload]) => ({
+  id: String(id),
+  delta: payload as { state: ThreadState; messages: ThreadState['thread']['messages']; removedMessageIds: string[] },
+}));
+const settleSave = () => new Promise(resolve => setTimeout(resolve, 60));
 const loads = () => vi.mocked(ipcRenderer.invoke).mock.calls.filter(([channel]) => channel === 'chat-messages:load').length;
 const ids = (controller: ChatController) => controller.messages.value.map(message => String(message.id));
 
@@ -80,6 +84,7 @@ beforeEach(() => {
   f.responses.set('agent-definitions:list', []);
   f.responses.set('model-provider:get-providers', []);
   f.responses.set('conversation-history:get-recent', []);
+  f.responses.set('chat-messages:save', { success: true });
 });
 afterEach(() => { mounted.splice(0).forEach(wrapper => wrapper.unmount()); vi.useRealTimers() });
 
@@ -108,6 +113,7 @@ describe('a restored tab whose browser-cache copy was evicted', () => {
 
     release('chat-messages:load', { success: true, data: full });
     await flushPromises();
+    await settleSave();
     expect(new Set(saves().map(save => save.id))).toEqual(new Set([full.thread.id]));
     expect(localStorage.getItem(`chat:tab:${ TAB }`)).toBe(full.thread.id);
   });
@@ -125,11 +131,12 @@ describe('a restored tab whose browser-cache copy was evicted', () => {
 
     release('chat-messages:load', { success: true, data: full });
     await flushPromises();
+    await settleSave();
     expect(ids(controller())).toEqual(['m0', 'm1', 'm2', 'm3', 'm4', 'live-new']);
     expect(controller().thread.value.title).toBe('T&B Staging Test');
     const last = saves().at(-1)!;
-    expect(last.state.thread.title).toBe('T&B Staging Test');
-    expect(last.state.thread.messages.map(message => String(message.id))).toEqual(['m0', 'm1', 'm2', 'm3', 'm4', 'live-new']);
+    expect(last.delta.state.thread.title).toBe('T&B Staging Test');
+    expect(last.delta.messages.map(message => String(message.id))).toEqual(['m3', 'live-new']);
   });
 
   // risk: data integrity — a thread missing from the DB too still keeps the tab's id instead of minting one.
@@ -142,6 +149,7 @@ describe('a restored tab whose browser-cache copy was evicted', () => {
     liveArrival(controller(), 'live-new');
     release('chat-messages:load', { success: true, data: null });
     await flushPromises();
+    await settleSave();
     expect(String(controller().thread.value.id)).toBe(full.thread.id);
     expect(localStorage.getItem(`chat:tab:${ TAB }`)).toBe(full.thread.id);
     expect(saves().length).toBeGreaterThan(0);
@@ -194,9 +202,10 @@ describe('nothing made while a restore read is pending is lost', () => {
     expect(saves()).toHaveLength(0);
     release('chat-messages:load', { success: true, data: null });
     await flushPromises();
+    await settleSave();
     const last = saves().at(-1);
     expect(last?.id).toBe(full.thread.id);
-    expect(last?.state.thread.backendThreadId).toBe('bt-held');
+    expect(last?.delta.state.thread.backendThreadId).toBe('bt-held');
   });
 
   // risk: data loss — a /new during the read dropped the old thread's live messages.
@@ -213,10 +222,11 @@ describe('nothing made while a restore read is pending is lost', () => {
 
     release('chat-messages:load', { success: true, data: full });
     await flushPromises();
+    await settleSave();
     const old = saves().filter(save => save.id === full.thread.id).at(-1);
-    expect(old?.state.thread.messages.map(message => String(message.id))).toEqual(['m0', 'm1', 'm2', 'live-new']);
-    expect(old?.state.thread.title).toBe('T&B Staging Test');
-    expect(old?.state.partialHistory).toBeUndefined();
+    expect(old?.delta.messages.map(message => String(message.id))).toEqual(['live-new']);
+    expect(old?.delta.state.thread.title).toBe('T&B Staging Test');
+    expect(old?.delta.state.partialHistory).toBeUndefined();
     expect(String(controller().thread.value.id)).toBe(newId);
     expect(ids(controller())).toEqual([]);
     // The tab now shows the new chat, so reopening it must open that one.
@@ -234,9 +244,10 @@ describe('nothing made while a restore read is pending is lost', () => {
     window.dispatchEvent(new CustomEvent('chat:new-chat'));
     release('chat-messages:load', { success: true, data: full });
     await flushPromises();
+    await settleSave();
     const old = saves().filter(save => save.id === full.thread.id).at(-1);
-    expect(old?.state.thread.title).toBe('Renamed live');
-    expect(old?.state.thread.messages.map(message => String(message.id))).toEqual(['m0', 'm1']);
+    expect(old?.delta.state.thread.title).toBe('Renamed live');
+    expect(old?.delta.messages).toEqual([]);
   });
 
   // risk: data loss — a database read that never answered held the tab's saves forever.
@@ -253,7 +264,7 @@ describe('nothing made while a restore read is pending is lost', () => {
     expect(saves()).toHaveLength(1);
     expect(saves()[0].id).toBe(full.thread.id);
     // Partial: the store only appends it, so stored history the chat never loaded is never touched.
-    expect(saves()[0].state.partialHistory).toBe(true);
+    expect(saves()[0].delta.state.partialHistory).toBe(true);
     expect(String(controller().thread.value.id)).toBe(full.thread.id);
   });
 
@@ -268,8 +279,8 @@ describe('nothing made while a restore read is pending is lost', () => {
     mounted.splice(0).forEach(wrapper => wrapper.unmount());
     expect(saves().length).toBeGreaterThan(0);
     expect(saves()[0].id).toBe(full.thread.id);
-    expect(saves()[0].state.partialHistory).toBe(true);
-    expect(saves()[0].state.thread.messages.map(message => String(message.id))).toEqual(['live-new']);
+    expect(saves()[0].delta.state.partialHistory).toBe(true);
+    expect(saves()[0].delta.messages.map(message => String(message.id))).toEqual(['live-new']);
   });
 
   // risk: data loss — quitting the app while held lost what arrived live.
@@ -282,7 +293,7 @@ describe('nothing made while a restore read is pending is lost', () => {
     liveArrival(controller(), 'live-new');
     window.dispatchEvent(new Event('beforeunload'));
     expect(saves().map(save => save.id)).toEqual([full.thread.id]);
-    expect(saves()[0].state.partialHistory).toBe(true);
+    expect(saves()[0].delta.state.partialHistory).toBe(true);
   });
 
   // risk: data loss — a stored pending send and staged attachment were replaced by the live ones.
@@ -298,6 +309,7 @@ describe('nothing made while a restore read is pending is lost', () => {
     controller().queue.value = [{ ...full.queue[0], id: 'q-live', sendId: 's2', text: 'live send' } as any];
     release('chat-messages:load', { success: true, data: full });
     await flushPromises();
+    await settleSave();
     expect(controller().queue.value.map(item => String(item.id))).toEqual(['q-stored', 'q-live']);
     expect(controller().staged.value.map(item => String(item.id))).toEqual(['a-stored', 'a-live']);
   });
@@ -313,7 +325,9 @@ describe('nothing made while a restore read is pending is lost', () => {
     controller().removeMessage(asMessageId('m3'));
     release('chat-messages:load', { success: true, data: full });
     await flushPromises();
+    await settleSave();
     expect(ids(controller())).toEqual(['m0', 'm1', 'm2', 'm4']);
-    expect(saves().at(-1)?.state.thread.messages.map(message => String(message.id))).toEqual(['m0', 'm1', 'm2', 'm4']);
+    expect(saves().at(-1)?.delta.messages).toEqual([]);
+    expect(saves().at(-1)?.delta.removedMessageIds).toEqual(['m3']);
   });
 });
