@@ -56,6 +56,13 @@ describe('agent editor IPC contract', () => {
     expect(validateAgentEditorPatch({ agentAwareness: false }).patch.agentAwareness).toBe(false);
   });
 
+  it('accepts only an unpinned base choice for a subscription binding create', () => {
+    const result = validateAgentEditorCreateInput({ ...complete, modelBaseChoice: { mode: 'class', class: 'coding' } });
+    expect(result.modelBaseChoice).toEqual({ mode: 'class', class: 'coding' });
+    expect(() => validateAgentEditorCreateInput({ ...complete, modelBaseChoice: { mode: 'pin', provider: 'codex', model: 'gpt-6' } }))
+      .toThrow('modelBaseChoice must use shared routing or a model class');
+  });
+
   it('rejects unsupported fields, malformed values, duplicate references, and duplicate model routes before a write', () => {
     expect(() =>
       validateAgentEditorCreateInput({ ...complete, unexpected: true }),

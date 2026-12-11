@@ -374,7 +374,9 @@ export function initAgentsIpc(): void {
       description:   input.description,
       provider:      input.provider ?? null,
       modelSlot:     input.modelSlot,
-      modelChoice:   input.modelChoice,
+      // A subscription pin executes through the owner binding; the definition keeps the unpinned
+      // shared-routing choice so removing that binding returns the agent to its prior baseline.
+      modelChoice:   bindingRequested && input.modelChoice.mode === 'pin' ? input.modelBaseChoice ?? { mode: 'list' } : input.modelChoice,
       systemPrompt:  input.prompt,
       promptContent: input.prompt,
       promptFiles:   { 'prompt.md': input.prompt },

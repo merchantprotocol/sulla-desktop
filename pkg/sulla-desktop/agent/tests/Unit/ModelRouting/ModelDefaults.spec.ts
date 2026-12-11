@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const f = vi.hoisted(() => {
   const listeners = new Map<string, Set<(...args: any[]) => void>>();
-  return { getSettings: vi.fn(), setSettings: vi.fn(), listAgents: vi.fn(), editable: vi.fn(), invoke: vi.fn(), listeners };
+  return { getSettings: vi.fn(), setSettings: vi.fn(), listAgents: vi.fn(), editable: vi.fn(), providerInfo: vi.fn(), invoke: vi.fn(), listeners };
 });
 vi.mock('@pkg/agent/database/models/SullaSettingsModel', () => ({ SullaSettingsModel: { get: f.getSettings, set: f.setSettings } }));
 vi.mock('@pkg/agent/services/AgentDefinitionService', () => ({ agentDefinitionService: { list: f.listAgents } }));
@@ -19,7 +19,7 @@ vi.mock('@pkg/agent/services/ChatAgentRouting', () => ({
 }));
 vi.mock('@pkg/agent/languagemodels/modelRouter', () => ({
   isKnownProvider: (provider: string) => ['anthropic', 'antigravity', 'openrouter'].includes(provider),
-  modelRouter: { getEditableState: f.editable },
+  modelRouter: { getEditableState: f.editable, providerInfo: f.providerInfo },
 }));
 vi.mock('@pkg/utils/ipcRenderer', () => ({
   ipcRenderer: {
@@ -31,7 +31,7 @@ vi.mock('@pkg/utils/ipcRenderer', () => ({
 
 import DefaultsCard from '@pkg/components/settings/sections/modelRouting/DefaultsCard.vue';
 import { MODEL_ROUTING_IPC, type ModelRoutingState } from '@pkg/agent/languagemodels/modelRoutingTypes';
-import { enabledDefaultAgents, validateModelDefault } from '@pkg/agent/languagemodels/modelDefaults';
+import { enabledDefaultAgents, isModelDefaultChoice, setModelDefaults, validateModelDefault } from '@pkg/agent/languagemodels/modelDefaults';
 import { sameModelChoice } from '@pkg/agent/languagemodels/modelDefaultsTypes';
 import { defaultResolution } from '@pkg/components/settings/sections/modelRouting/routingLogic';
 
@@ -56,9 +56,10 @@ function defaults(agents = [{ slug: 'sulla', name: 'Sulla', whenToCall: '', mode
 const mounted: ReturnType<typeof mount>[] = [];
 beforeEach(() => {
   f.listeners.clear();
-  f.getSettings.mockReset(); f.setSettings.mockReset(); f.listAgents.mockReset(); f.editable.mockReset(); f.invoke.mockReset();
+  f.getSettings.mockReset(); f.setSettings.mockReset(); f.listAgents.mockReset(); f.editable.mockReset(); f.providerInfo.mockReset(); f.invoke.mockReset();
   f.listAgents.mockResolvedValue([]);
   f.editable.mockResolvedValue({ workerBindings: {} });
+  f.providerInfo.mockResolvedValue(state.providers);
   f.getSettings.mockResolvedValue(null);
   f.setSettings.mockResolvedValue(undefined);
 });
@@ -95,6 +96,33 @@ describe('model defaults and effective agent selections', () => {
     expect(await validateModelDefault(input)).toEqual(input);
     expect(sameModelChoice(pinned, { ...pinned, effort: 'low' })).toBe(false);
     expect(sameModelChoice(pinned, { ...pinned })).toBe(true);
+  });
+
+  it('rejects malformed efforts and efforts not advertised for the selected catalog model', async() => {
+    expect(isModelDefaultChoice({ kind: 'model', choice: { ...pinned, effort: ' high ' } })).toBe(false);
+    await expect(validateModelDefault({ kind: 'model', choice: { ...pinned, effort: 'max' } }, 'chat'))
+      .rejects.toThrow('not advertised');
+  });
+
+  it('preserves a well-formed effort when provider catalog discovery is unavailable', async() => {
+    f.providerInfo.mockRejectedValue(new Error('catalog unavailable'));
+    const input = { kind: 'model' as const, choice: pinned };
+    expect(await validateModelDefault(input, 'chat')).toEqual(input);
+  });
+
+  it('does not allow Google Antigravity as a Heartbeat model default', async() => {
+    const value = { kind: 'model' as const, choice: pinned };
+    await expect(validateModelDefault(value, 'heartbeat')).rejects.toThrow('Google Antigravity cannot be pinned for Heartbeat.');
+    expect(await validateModelDefault(value, 'chat')).toEqual(value);
+  });
+
+  it('passes the default key through the persisted model-default write path', async() => {
+    f.getSettings.mockResolvedValue({
+      chat: { kind: 'agent', agentId: 'sulla' }, heartbeat: { kind: 'agent', agentId: 'sulla' },
+    });
+    await expect(setModelDefaults({ heartbeat: { kind: 'model', choice: pinned } }))
+      .rejects.toThrow('Google Antigravity cannot be pinned for Heartbeat.');
+    expect(f.setSettings).not.toHaveBeenCalled();
   });
 
   it('shows the requested effort in the live resolution text', () => {

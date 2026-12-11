@@ -68,7 +68,7 @@ describe('existing agent editor uses its actual execution selection', () => {
     expect(() => editor.change({ mode: 'pin', provider: 'codex', model: 'gpt-6-luna' }, [{ provider: 'codex', model: 'gpt-6-luna' }], state)).toThrow('unique');
     expect(() => editor.change({ mode: 'pin', provider: 'codex', model: 'gpt-6-luna' }, [{ provider: '', model: 'missing' }], state)).toThrow('provider and model');
   });
-  it('lets the owner configure an unmapped disabled definition, while an unlisted enabled one still cannot be represented', () => {
+  it('lets the owner configure an unmapped disabled worker, while a non-worker subscription pin stays on the definition', () => {
     const noWorkers = { ...state, workers: [], workerBindings: {} };
     const chain = [{ provider: 'claude-code', model: 'sonnet', effort: 'high' }];
     const disabled = new AgentModelConfiguration('luna-id', 'luna', noWorkers, { mode: 'class', class: 'fast' }, true);
@@ -76,7 +76,9 @@ describe('existing agent editor uses its actual execution selection', () => {
       slug: 'luna', agentId: 'luna-id', expectedRevision: 0, expectedToken: '', candidates: [{ provider: 'codex', model: 'gpt-6-luna', effort: 'max' }, ...chain],
     });
     const unlisted = new AgentModelConfiguration('luna-id', 'luna', noWorkers, { mode: 'class', class: 'fast' });
-    expect(() => unlisted.change({ mode: 'pin', provider: 'codex', model: 'gpt-6-luna' }, [], noWorkers)).toThrow('cannot be represented');
+    const subscriptionPin = { mode: 'pin' as const, provider: 'codex', model: 'gpt-6-luna' };
+    expect(unlisted.usesBinding(subscriptionPin, noWorkers)).toBe(false);
+    expect(unlisted.change(subscriptionPin, [], noWorkers)).toBeUndefined();
   });
   it('keeps a saved disabled-agent mapping readable while a profile-only save changes enabled state', () => {
     const disabled = { ...state, workers: [] };

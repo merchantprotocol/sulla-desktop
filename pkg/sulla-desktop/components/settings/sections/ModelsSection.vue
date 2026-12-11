@@ -18,12 +18,13 @@ import RoleLedger from './modelRouting/RoleLedger.vue';
 import RouteTrace from './modelRouting/RouteTrace.vue';
 import RoutingIcon from './modelRouting/RoutingIcon.vue';
 import RoutingList from './modelRouting/RoutingList.vue';
+import { ModelRoutingStateRefresh, type ModelRoutingPendingPatch } from './ModelRoutingStateRefresh';
 import { applyFollowOrder, sameModels } from './modelRouting/routingLogic';
 import { MODEL_CLASSES, MODEL_ROUTING_IPC, type ModelClass, type ModelRoutingState, type RoutingProviderInfo, type RoutingRow } from '@pkg/agent/languagemodels/modelRoutingTypes';
 import { useSullaSetting } from '@pkg/composables/preferences/useSullaSetting';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
-type Patch = Partial<Pick<ModelRoutingState, 'agentsList' | 'subconsciousList' | 'classes' | 'followProviderOrder' | 'neverUse' | 'workerBindings'>>;
+type Patch = ModelRoutingPendingPatch;
 
 const state = ref<ModelRoutingState | null>(null);
 const unavailable = ref(false);
@@ -44,7 +45,8 @@ let toastTimer: ReturnType<typeof setTimeout> | undefined;
 let clock: ReturnType<typeof setInterval> | undefined;
 let pending: Patch = {};
 let pendingWrite: Promise<void> = Promise.resolve();
-let snapshot = '';
+let pendingWrites = 0;
+const queuedPatches: Patch[] = [];
 
 function clone<T>(x: T): T { return JSON.parse(JSON.stringify(x)); }
 function flashSaved() { saved.value = true; clearTimeout(savedTimer); savedTimer = setTimeout(() => { saved.value = false; }, 1600); }
@@ -56,32 +58,49 @@ function showError(message: string, title = 'Couldn’t save model routing', rec
 }
 function clearError() { error.value = ''; }
 
+const stateRefresh = new ModelRoutingStateRefresh({
+  read: () => ipcRenderer.invoke(MODEL_ROUTING_IPC.get),
+  current: () => state.value,
+  replace: next => { state.value = next; unavailable.value = false; now.value = Date.now(); },
+  hasPendingWrites: () => Object.keys(pending).length > 0 || pendingWrites > 0,
+  pendingPatches: () => [...queuedPatches, pending],
+  providersChanged: () => { void checkCliVersions().catch(e => { showError(e instanceof Error ? e.message : String(e)); }); },
+});
+
+function connectedProviderSignature(providers: RoutingProviderInfo[]): string {
+  return providers.filter(provider => provider.connected).map(provider => provider.id).sort().join('|');
+}
+
 async function load() {
-  try {
-    state.value = await ipcRenderer.invoke(MODEL_ROUTING_IPC.get);
-    snapshot = JSON.stringify(state.value);
-  } catch {
-    unavailable.value = true;
-  }
+  await stateRefresh.refresh();
+  if (!state.value) unavailable.value = true;
 }
 
 function queueWrite<T>(write: () => Promise<T>, commit: (value: T) => void): Promise<void> {
+  pendingWrites += 1;
   const operation = pendingWrite.then(async() => commit(await write())).catch(e => {
-    if (!Object.keys(pending).length) state.value = JSON.parse(snapshot);
+    const rollback = stateRefresh.rollback();
+    if (!Object.keys(pending).length && rollback) state.value = rollback;
     showError(e instanceof Error ? e.message : String(e));
     throw e;
-  });
+  }).finally(() => { pendingWrites -= 1 });
   // Keep later writes ordered even if this one fails; the caller still sees the rejection.
   pendingWrite = operation.catch(() => undefined);
   return operation;
 }
 
 function persistPatch(body: Patch): Promise<void> {
+  const queuedPatch = clone(body);
+  queuedPatches.push(queuedPatch);
+  const removeQueuedPatch = () => {
+    const index = queuedPatches.indexOf(queuedPatch);
+    if (index >= 0) queuedPatches.splice(index, 1);
+  };
   return queueWrite(() => ipcRenderer.invoke(MODEL_ROUTING_IPC.set, body), next => {
-    if (!Object.keys(pending).length) state.value = next;
-    snapshot = JSON.stringify(next);
+    removeQueuedPatch();
+    stateRefresh.apply(next);
     flashSaved();
-  });
+  }).finally(removeQueuedPatch);
 }
 
 /** Flush debounced edits before actions such as Reset so an older write can't land afterward. */
@@ -142,8 +161,7 @@ async function reset(section: 'agents' | 'subconscious' | 'classes', modelClass?
   try {
     await flushPendingSave();
     await queueWrite(() => ipcRenderer.invoke(MODEL_ROUTING_IPC.reset, { section, class: modelClass }), next => {
-      state.value = next;
-      snapshot = JSON.stringify(next);
+      stateRefresh.apply(next);
       flashSaved();
       toast(section === 'agents' ? 'Agents are back to the default: subscriptions first, then API keys, then on this Mac, each on its strongest class.'
         : section === 'subconscious' ? 'Subconscious is back to the default: on this Mac first, then the cheapest online providers, all on Fast.'
@@ -155,12 +173,23 @@ async function reset(section: 'agents' | 'subconscious' | 'classes', modelClass?
 }
 function onStatus(_: unknown, providers: RoutingProviderInfo[]) {
   if (state.value) {
-    const before = state.value.providers.filter(provider => provider.connected).map(provider => provider.id).sort().join('|');
-    const after = providers.filter(provider => provider.connected).map(provider => provider.id).sort().join('|');
+    const before = connectedProviderSignature(state.value.providers);
+    const after = connectedProviderSignature(providers);
     state.value.providers = providers;
     if (before !== after) void checkCliVersions().catch(e => { showError(e instanceof Error ? e.message : String(e)); });
   }
   now.value = Date.now();
+}
+
+function onRoutingChanged() { void stateRefresh.refresh().then(() => { if (!state.value) unavailable.value = true; }); }
+
+let connectTimer: ReturnType<typeof setInterval> | undefined;
+function watchConnections() {
+  let tries = 0;
+  connectTimer = setInterval(() => {
+    if (!state.value || state.value.providers.some(p => p.connected) || ++tries > 24) { clearInterval(connectTimer); return }
+    void stateRefresh.refresh();
+  }, 5_000);
 }
 
 async function saveNumber(setting: typeof retries, event: Event, min: number, max: number) {
@@ -176,35 +205,17 @@ async function saveNumber(setting: typeof retries, event: Event, min: number, ma
   setting.error.value = `Enter a whole number from ${ min } to ${ max }.`;
 }
 
-/**
- * Right after Sulla starts, providers may not have reported their connection yet, and no status push
- * follows when they do. Re-read provider status (only that, so unsaved edits stay) until one connects.
- */
-let connectTimer: ReturnType<typeof setInterval> | undefined;
-function watchConnections() {
-  let tries = 0;
-  connectTimer = setInterval(async() => {
-    if (!state.value || state.value.providers.some(p => p.connected) || ++tries > 24) { clearInterval(connectTimer); return }
-    try {
-      const next: ModelRoutingState = await ipcRenderer.invoke(MODEL_ROUTING_IPC.get);
-      if (state.value) {
-        const before = state.value.providers.filter(provider => provider.connected).map(provider => provider.id).sort().join('|');
-        const after = next.providers.filter(provider => provider.connected).map(provider => provider.id).sort().join('|');
-        state.value.providers = next.providers; state.value.catalog = next.catalog;
-        if (before !== after) void checkCliVersions().catch(e => { showError(e instanceof Error ? e.message : String(e)); });
-      }
-    } catch { /* try again on the next tick */ }
-  }, 5_000);
-}
-
 onMounted(() => {
   load().then(async() => { watchConnections(); await checkCliVersions() }).catch(() => undefined);
   ipcRenderer.on(MODEL_ROUTING_IPC.status, onStatus);
+  ipcRenderer.on(MODEL_ROUTING_IPC.changed, onRoutingChanged);
   clock = setInterval(() => { now.value = Date.now() }, 30_000);
 });
 onBeforeUnmount(() => {
+  stateRefresh.dispose();
   clearTimeout(saveTimer); clearTimeout(savedTimer); clearTimeout(toastTimer); clearInterval(clock); clearInterval(connectTimer);
   ipcRenderer.removeListener(MODEL_ROUTING_IPC.status, onStatus);
+  ipcRenderer.removeListener(MODEL_ROUTING_IPC.changed, onRoutingChanged);
 });
 </script>
 

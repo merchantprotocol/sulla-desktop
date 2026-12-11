@@ -8,7 +8,7 @@ import type { ModelCandidate } from '@pkg/agent/languagemodels/modelRouter';
 import { supportsWorkerSubscription } from '@pkg/shared/providerAccess';
 import { MODEL_CLASSES, type AgentModelChoice, type ModelRoutingState } from '@pkg/agent/languagemodels/modelRoutingTypes';
 
-const props = defineProps<{ modelValue: AgentModelChoice; baseChoice: AgentModelChoice; fallbacks: ModelCandidate[]; state: ModelRoutingState | null }>();
+const props = defineProps<{ modelValue: AgentModelChoice; baseChoice: AgentModelChoice; fallbacks: ModelCandidate[]; state: ModelRoutingState | null; fallbacksAvailable: boolean }>();
 const emit = defineEmits<{ (event: 'update:modelValue', choice: AgentModelChoice): void; (event: 'update:fallbacks', candidates: ModelCandidate[]): void }>();
 const pin = computed(() => props.modelValue.mode === 'pin' ? props.modelValue : null);
 const providers = computed(() => {
@@ -59,7 +59,7 @@ function toggle() {
 }
 function selectProvider(provider: string) {
   emit('update:modelValue', { mode: 'pin', provider, model: '' });
-  if (!providerCanUseFallbacks(provider) && props.fallbacks.length) emit('update:fallbacks', []);
+  if ((!props.fallbacksAvailable || !providerCanUseFallbacks(provider)) && props.fallbacks.length) emit('update:fallbacks', []);
 }
 function selectModel(model: string) { if (pin.value) emit('update:modelValue', { mode: 'pin', provider: pin.value.provider, model }); }
 function selectEffort(effort: string) { if (pin.value) emit('update:modelValue', { mode: 'pin', provider: pin.value.provider, model: pin.value.model, ...(effort ? { effort } : {}) }); }
@@ -185,7 +185,7 @@ function move(index: number, delta: number) { const rows = [...props.fallbacks];
         >No effort setting for this model</span>
       </div>
       <details
-        v-if="subscriptionPin"
+        v-if="fallbacksAvailable && subscriptionPin"
         class="mc-fallbacks"
       >
         <summary>Fallback models · {{ fallbacks.length }}</summary>
@@ -275,14 +275,14 @@ function move(index: number, delta: number) { const rows = [...props.fallbacks];
         <button
           type="button"
           class="btn sm"
-          :disabled="!subscriptionPin || !availableProviders.length || fallbacks.length >= 9"
+          :disabled="!fallbacksAvailable || !subscriptionPin || !availableProviders.length || fallbacks.length >= 9"
           @click="add"
         >
           Add fallback
         </button>
       </details>
       <p
-        v-if="!fallbacks.length"
+        v-if="fallbacksAvailable && subscriptionPin && !fallbacks.length"
         class="mc-note"
       >
         No fallback selected. This agent waits if its selected provider is unavailable.

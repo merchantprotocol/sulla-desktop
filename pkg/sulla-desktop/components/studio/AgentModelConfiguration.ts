@@ -27,12 +27,16 @@ export class AgentModelConfiguration {
   }
 
   fallbacks(): ModelCandidate[] { return JSON.parse(JSON.stringify(this.opened?.candidates.slice(1) ?? [])) }
-  usesBinding(choice: AgentModelChoice, state: ModelRoutingState | null): boolean {
+  hasBindingAuthority(state: ModelRoutingState | null): boolean {
     const binding = state?.workerBindings?.[this.slug];
     const sameDefinitionBinding = binding?.agentId === this.id;
     const unboundWorkerDefinition = !binding && (this.disabledDefinition || state?.workers?.some(worker => worker.id === this.id && worker.slug === this.slug));
+    return !!(sameDefinitionBinding || unboundWorkerDefinition);
+  }
+
+  usesBinding(choice: AgentModelChoice, state: ModelRoutingState | null): boolean {
     const accessMethod = choice.mode === 'pin' ? state?.providers?.find(provider => provider.id === choice.provider)?.accessMethod : undefined;
-    return !!(sameDefinitionBinding || unboundWorkerDefinition) && choice.mode === 'pin' && supportsWorkerSubscription(choice.provider, accessMethod);
+    return this.hasBindingAuthority(state) && choice.mode === 'pin' && supportsWorkerSubscription(choice.provider, accessMethod);
   }
 
   private validateCandidates(choice: AgentModelChoice, fallbacks: readonly ModelCandidate[]): void {
@@ -59,7 +63,6 @@ export class AgentModelConfiguration {
     const closed = this.usesBinding(choice, state);
     const accessMethod = state?.providers?.find(provider => provider.id === (choice.mode === 'pin' ? choice.provider : ''))?.accessMethod;
     const subscriptionPin = choice.mode === 'pin' && supportsWorkerSubscription(choice.provider, accessMethod);
-    if (choice.mode === 'pin' && subscriptionPin && !closed && JSON.stringify(choice) !== JSON.stringify(this.originalChoice)) throw new Error('This exact subscription model cannot be represented by an owner worker mapping for this agent.');
     if (fallbacks.length && (!closed || !subscriptionPin)) throw new Error('Fallback models require a saved agent using a supported subscription provider. Remove the fallbacks or choose one of those providers.');
     const candidates = closed && choice.mode === 'pin' ? [{ provider: choice.provider, model: choice.model, ...(choice.effort ? { effort: choice.effort } : {}) }, ...fallbacks.map(row => ({ ...row }))] : null;
     const clearInheritance = candidates === null && choice.mode === 'pin' && !!this.inherited;

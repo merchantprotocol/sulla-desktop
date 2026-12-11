@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import ModelsSection from '@pkg/components/settings/sections/ModelsSection.vue';
 import StudioAgentsPage from '@pkg/components/studio/StudioAgentsPage.vue';
+import { EffectiveAgentModelSelection } from '@pkg/components/studio/EffectiveAgentModelSelection';
 const f = vi.hoisted(() => {
   const listeners = new Map<string, Set<(...args: any[]) => void>>();
   return {
@@ -62,7 +63,10 @@ it('edits effort on the existing agent page with one Save and preserves configur
   expect(wrapper.text()).toContain('Fallback models · 1'); expect(wrapper.findAll('button').filter(button => button.text() === 'Save')).toHaveLength(1);
   await wrapper.find('[aria-label="Reasoning effort"]').setValue('high'); await wrapper.findAll('button').find(button => button.text() === 'Save')!.trigger('click'); await flushPromises();
   expect(f.invoke).toHaveBeenCalledWith('model-routing:worker-set', expect.objectContaining({ expectedRevision: 4, expectedToken: 'old-token', candidates: [{ provider: 'codex', model: 'gpt-6-luna', effort: 'high' }, { provider: 'claude-code', model: 'sonnet', effort: 'high' }] }));
-  const update = f.invoke.mock.calls.find(call => call[0] === 'agent-definitions:update')!; expect(update[2].prompt).toBe('Original workflow instructions'); expect(update[2].modelChoice).toEqual({ mode: 'pin', provider: 'codex', model: 'gpt-6-luna', effort: 'high' }); expect(wrapper.text()).toContain('Saved. Model changes apply to new work');
+  const update = f.invoke.mock.calls.find(call => call[0] === 'agent-definitions:update')!; expect(update[2].prompt).toBe('Original workflow instructions'); expect(update[2].modelChoice).toEqual({ mode: 'class', class: 'fast' });
+  const sharedState = { ...f.state, workerBindings: {} };
+  expect(new EffectiveAgentModelSelection(sharedState).resolve({ ...f.agent, modelChoice: update[2].modelChoice }).choice).toEqual({ mode: 'class', class: 'fast' });
+  expect(wrapper.text()).toContain('Saved. Model changes apply to new work');
 });
 it('switches a saved subscription mapping to an API pin, saving definition choice and clearing the binding by CAS', async() => {
   f.state.providers.push({ id: 'anthropic', name: 'Anthropic', connected: true, accessMethod: 'api-key', models: [{ id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5', efforts: [{ id: 'high' }] }] });
@@ -78,6 +82,22 @@ it('switches a saved subscription mapping to an API pin, saving definition choic
   expect(f.invoke).toHaveBeenCalledWith('model-routing:worker-set', expect.objectContaining({
     expectedRevision: 4, expectedToken: 'old-token', candidates: null,
   }));
+});
+it('saves a subscription pin on the definition when the agent has no worker-binding authority', async() => {
+  f.state.workers = [];
+  f.state.workerBindings = {};
+  f.agent.provider = null;
+  f.agent.modelChoice = { mode: 'class', class: 'fast' };
+  const wrapper = await open();
+  await wrapper.find('[role="switch"]').trigger('click');
+  await wrapper.find('[aria-label="Pinned provider"]').setValue('codex');
+  await wrapper.find('[aria-label="Pinned model"]').setValue('gpt-6-luna');
+  expect(wrapper.find('.mc-fallbacks').exists()).toBe(false);
+  await wrapper.findAll('button').find(button => button.text() === 'Save')!.trigger('click'); await flushPromises();
+  expect(f.invoke).toHaveBeenCalledWith('agent-definitions:update', 'luna-id', expect.objectContaining({
+    modelChoice: { mode: 'pin', provider: 'codex', model: 'gpt-6-luna' },
+  }));
+  expect(f.invoke.mock.calls.some(call => call[0] === 'model-routing:worker-set')).toBe(false);
 });
 it('uses the timestamp captured at save start when the model await changes the active readback', async() => {
   const originUpdatedAt = '2026-11-18T18:00:00.123Z';
@@ -289,7 +309,7 @@ it('creates a new agent with an exact pinned model and effort, then reloads its 
     if (name === 'agent-definitions:create') {
       // Electron rejects a Vue Proxy before dispatching its main-process handler.
       const payload = structuredClone(args[0]);
-      created = { ...f.agent, id: 'qa-new-agent', slug: payload.slug, name: payload.name, prompt: payload.prompt, modelChoice: payload.modelChoice, sourceKind: 'local' };
+      created = { ...f.agent, id: 'qa-new-agent', slug: payload.slug, name: payload.name, prompt: payload.prompt, modelChoice: payload.modelChoice.provider === 'codex' ? payload.modelBaseChoice : payload.modelChoice, sourceKind: 'local' };
       f.state.workers.push({ id: created.id, slug: created.slug });
       f.state.workerBindings[created.slug] = { agentId: created.id, revision: 1, editToken: 'initial', connections: { codex: 'subscription-id' }, candidates: [payload.modelChoice, ...payload.modelFallbacks] };
       return Promise.resolve(created);
@@ -314,6 +334,7 @@ it('creates a new agent with an exact pinned model and effort, then reloads its 
   expect(f.invoke).toHaveBeenCalledWith('agent-definitions:create', expect.objectContaining({
     slug:           'qa-grok-reviewer',
     modelChoice:    { mode: 'pin', provider: 'codex', model: 'gpt-6-luna', effort: 'max' },
+    modelBaseChoice: { mode: 'list' },
     modelFallbacks: [{ provider: 'claude-code', model: 'sonnet', effort: 'high' }],
   }));
   expect(f.invoke.mock.calls.some(call => call[0] === 'model-routing:worker-set')).toBe(false);

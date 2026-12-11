@@ -14,7 +14,7 @@ import { agentDefinitionService } from '../services/AgentDefinitionService';
 import { resolveRoutableAgent, SULLA_ROUTE_AGENT_ID, DEFAULT_ROUTE_GRAPH_AGENT_ID, type RoutableAgent } from '../services/ChatAgentRouting';
 import { isKnownProvider, modelRouter } from './modelRouter';
 import { isAgentModelChoice } from './threadModelChoice';
-import { MODEL_DEFAULT_KEYS, type DefaultAgentOption, type ModelDefaultChoice, type ModelDefaults, type ModelDefaultsState } from './modelDefaultsTypes';
+import { MODEL_DEFAULT_KEYS, type DefaultAgentOption, type ModelDefaultChoice, type ModelDefaultKey, type ModelDefaults, type ModelDefaultsState } from './modelDefaultsTypes';
 import type { AgentModelChoice } from './modelRoutingTypes';
 import type { AgentDefinition } from '../database/models/AgentDefinitionModel';
 import type { WorkerModelBindings } from './workerModelBindings';
@@ -34,7 +34,10 @@ const LEGACY_TIERS: Record<string, AgentModelChoice> = {
 export function isModelDefaultChoice(value: unknown): value is ModelDefaultChoice {
   const v = value as Record<string, unknown> | null | undefined;
   if (v?.kind === 'agent') return typeof v.agentId === 'string' && !!v.agentId.trim();
-  return v?.kind === 'model' && isAgentModelChoice(v.choice);
+  if (v?.kind !== 'model' || !isAgentModelChoice(v.choice)) return false;
+  const choice = v.choice;
+  return choice.mode !== 'pin' || choice.effort === undefined ||
+    (typeof choice.effort === 'string' && choice.effort.length > 0 && choice.effort.trim() === choice.effort);
 }
 
 /**
@@ -78,7 +81,7 @@ export async function getModelDefaults(readOnly = false): Promise<ModelDefaults>
 }
 
 /** Full validation for a value the human picked: the agent must exist and be enabled; a pin needs a known provider. */
-export async function validateModelDefault(value: unknown): Promise<ModelDefaultChoice> {
+export async function validateModelDefault(value: unknown, key?: ModelDefaultKey): Promise<ModelDefaultChoice> {
   if (!isModelDefaultChoice(value)) throw new Error('Invalid model default');
   if (value.kind === 'agent') {
     const agentId = value.agentId.trim();
@@ -87,8 +90,18 @@ export async function validateModelDefault(value: unknown): Promise<ModelDefault
   }
   const choice = value.choice;
   if (choice.mode === 'pin') {
-    if (!isKnownProvider(choice.provider)) throw new Error(`Unknown model provider: ${ choice.provider }`);
-    return { kind: 'model', choice: { mode: 'pin', provider: choice.provider.trim(), model: choice.model.trim(), ...(choice.effort ? { effort: choice.effort } : {}) } };
+    const provider = choice.provider.trim();
+    const model = choice.model.trim();
+    if (!isKnownProvider(provider)) throw new Error(`Unknown model provider: ${ provider }`);
+    if (key === 'heartbeat' && provider === 'antigravity') throw new Error('Google Antigravity cannot be pinned for Heartbeat.');
+    if (choice.effort !== undefined) {
+      const catalog = await modelRouter.providerInfo(true).catch(() => []);
+      const selected = catalog.find(info => info.id === provider)?.models.find(info => info.id === model && !info.unverified);
+      if (selected && !selected.efforts?.some(effort => effort.id === choice.effort)) {
+        throw new Error(`Requested effort "${ choice.effort }" is not advertised for ${ provider }/${ model }. Choose an advertised effort, or omit effort for the default.`);
+      }
+    }
+    return { kind: 'model', choice: { mode: 'pin', provider, model, ...(choice.effort !== undefined ? { effort: choice.effort } : {}) } };
   }
   return { kind: 'model', choice: choice.mode === 'class' ? { mode: 'class', class: choice.class } : { mode: 'list' } };
 }
@@ -96,7 +109,7 @@ export async function validateModelDefault(value: unknown): Promise<ModelDefault
 export async function setModelDefaults(patch: Partial<ModelDefaults>): Promise<ModelDefaults> {
   const current = await getModelDefaults();
   const next: ModelDefaults = { ...current };
-  for (const key of MODEL_DEFAULT_KEYS) if (patch?.[key] !== undefined) next[key] = await validateModelDefault(patch[key]);
+  for (const key of MODEL_DEFAULT_KEYS) if (patch?.[key] !== undefined) next[key] = await validateModelDefault(patch[key], key);
   await SullaSettingsModel.set(MODEL_DEFAULTS_SETTING, next, 'json');
   return next;
 }
