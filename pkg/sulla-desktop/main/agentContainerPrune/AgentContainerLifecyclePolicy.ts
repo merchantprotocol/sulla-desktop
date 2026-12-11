@@ -10,10 +10,10 @@ import type {
 } from './AgentContainerLifecycleTypes';
 import type { AgentContainerInventoryItem, AgentContainerPruneEvidence } from './AgentContainerPruneTypes';
 
-const PROTECTED_CONTAINER_NAMES = new Set([
+const PROTECTED_CONTAINER_NAMES = [
   'sulla_postgres', 'sulla_redis', 'sulla_accounts', 'sulla_vault', 'sulla_workflow_manager', 'sulla_relay',
   'sulla_tools', 'sulla_files', 'sulla_files_fuse', 'sulla_threat_proxy', 'sulla-host-relay',
-]);
+] as const;
 
 /**
  * Pure C2/C4/C5/C6/C8 timing policy. It only decides WHEN a stopped delegated
@@ -22,6 +22,8 @@ const PROTECTED_CONTAINER_NAMES = new Set([
  * Running containers, top-level chats and unknown state are always kept.
  */
 export class AgentContainerLifecyclePolicy {
+  private readonly protectedNames = new Set<string>(PROTECTED_CONTAINER_NAMES);
+
   constructor(private readonly settings: AgentContainerLifecycleSettings) {}
 
   assess(
@@ -31,7 +33,7 @@ export class AgentContainerLifecyclePolicy {
     mode: AgentContainerLifecycleMode,
   ): AgentContainerLifecycleDecision {
     if (container.labels['com.sulla.workload'] !== 'agent') return this.keep('not-agent-labelled');
-    if (PROTECTED_CONTAINER_NAMES.has(container.name) || container.labels['com.docker.compose.project'] === 'sulla') return this.keep('protected-container');
+    if (this.protectedNames.has(container.name) || container.labels['com.docker.compose.project'] === 'sulla') return this.keep('protected-container');
     if (!container.name.startsWith('sulla-agent-')) return this.keep('name-prefix-mismatch');
     if (container.running) return this.keep('container-running');
     const jobId = container.labels['com.sulla.job-id'];
