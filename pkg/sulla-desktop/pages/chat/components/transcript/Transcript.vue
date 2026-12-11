@@ -101,7 +101,7 @@
           :state="typingIndicator"
           :can-stop="controller.isRunning.value"
           :can-check-status="!controller.remoteRunning.value"
-          :checking-status="reconciler?.checking.value ?? false"
+          :checking-status="manualChecking"
           @stop="controller.stop()"
           @retry="resend"
           @check-status="checkRunState"
@@ -171,6 +171,7 @@ const chatBrowserSessions = computed(() => browserSessions.forThread(rootThreadI
 watch(rootThreadId, rootId => { void browserSessions.load(rootId); }, { immediate: true });
 watch(chatBrowserSessions, sessions => browserExpansion.sync(sessions, rootThreadId.value), { immediate: true });
 const scroller = ref<HTMLElement | null>(null);
+const manualChecking = ref(false);
 const reporting = new TranscriptReporting();
 const decisions = ChatDecisions.useChatDecisions();
 const approvalProjector = new ApprovalTranscriptProjector();
@@ -340,8 +341,14 @@ const typingInput = computed(() => typingInputBuilder.build({
   retryAvailable: canRetryLatestUserMessage.value,
 }));
 watch(typingInput, input => typingState.update(input), { immediate: true, flush: 'sync' });
-function checkRunState(): void {
-  if (!controller.remoteRunning.value) void reconciler?.checkNow();
+async function checkRunState(): Promise<void> {
+  if (controller.remoteRunning.value) return;
+  manualChecking.value = true;
+  try {
+    await reconciler?.checkNow({ manual: true });
+  } finally {
+    manualChecking.value = false;
+  }
 }
 watch(() => typingInput.value.needsRunStateVerification, needsVerification => {
   if (needsVerification && !controller.remoteRunning.value) void reconciler?.checkNow();

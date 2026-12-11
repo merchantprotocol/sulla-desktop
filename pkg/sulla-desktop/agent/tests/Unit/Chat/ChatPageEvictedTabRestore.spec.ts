@@ -33,6 +33,7 @@ vi.mock('@pkg/pages/chat/components/chrome/Canvas.vue', () => ({ default: { name
 import ChatPage from '@pkg/pages/chat/ChatPage.vue';
 import { ChatController } from '@pkg/pages/chat/controller/ChatController';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
+import { ChatRunStateReconciler } from '@pkg/pages/chat/services/ChatRunStateReconciler';
 import { asMessageId } from '@pkg/pages/chat/types/chat';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import { AGENT_STATE_CLIENT_KEY } from '@pkg/services/agentState/AgentStateInjection';
@@ -81,7 +82,7 @@ beforeEach(() => {
   f.responses.set('model-provider:get-providers', []);
   f.responses.set('conversation-history:get-recent', []);
 });
-afterEach(() => { mounted.splice(0).forEach(wrapper => wrapper.unmount()); vi.useRealTimers() });
+afterEach(() => { mounted.splice(0).forEach(wrapper => wrapper.unmount()); vi.restoreAllMocks(); vi.useRealTimers() });
 
 /** A tab whose cached blob the cache GC evicted: only its chat:tab pointer survives. */
 function evictedTab(full: ThreadState): void {
@@ -179,6 +180,36 @@ describe('a restored tab whose browser-cache copy was evicted', () => {
     await flushPromises();
     expect(String(controller().thread.value.id)).toBe(newId);
     expect(ids(controller())).toEqual([]);
+  });
+});
+
+describe('foreground run-state reconciliation', () => {
+  it('checks on focus and visible state only for a local active run', async() => {
+    const checkNow = vi.spyOn(ChatRunStateReconciler.prototype, 'checkNow').mockResolvedValue(undefined);
+    const getController = mountChat();
+    await flushPromises();
+    const controller = getController();
+    expect(checkNow).toHaveBeenCalledTimes(1); // initial mount check
+
+    controller.transitionRun({ type: 'send', messageId: asMessageId('focus-run') });
+    window.dispatchEvent(new Event('focus'));
+    expect(checkNow).toHaveBeenCalledTimes(2);
+    const visibilityDescriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(checkNow).toHaveBeenCalledTimes(3);
+
+    controller.remoteRunning.value = true;
+    window.dispatchEvent(new Event('focus'));
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(checkNow).toHaveBeenCalledTimes(3);
+    controller.remoteRunning.value = false;
+    controller.transitionRun({ type: 'idle' });
+    window.dispatchEvent(new Event('focus'));
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(checkNow).toHaveBeenCalledTimes(3);
+    if (visibilityDescriptor) Object.defineProperty(document, 'visibilityState', visibilityDescriptor);
+    else Reflect.deleteProperty(document, 'visibilityState');
   });
 });
 

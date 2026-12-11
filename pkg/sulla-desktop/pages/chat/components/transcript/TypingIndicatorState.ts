@@ -25,6 +25,8 @@ export interface TypingIndicatorAgent {
 
 export interface TypingIndicatorInput {
   readonly runState: RunState;
+  /** Active tool projected from either the run phase or the latest running tool card. */
+  readonly activeToolName?: string | null;
   /** A remote/mobile-driven run is live; it counts as running even though the local runState is idle. */
   readonly remoteRunning?: boolean;
   readonly agents: readonly TypingIndicatorAgent[];
@@ -208,6 +210,7 @@ export class TypingIndicatorState {
     }
     if (run.phase === 'awaiting_approval') { this.apply('hidden'); return }
 
+    const activeTool = this.activeToolFor(run, input);
     const stalled = this.clock.now() - this.stallAnchorAt >= this.thresholdFor(run, input);
     if (stalled) {
       if (workingAgents.length) {
@@ -215,7 +218,7 @@ export class TypingIndicatorState {
         return;
       }
       this.apply('stalled', {
-        toolName: run.phase === 'tool' ? this.toolName(run.tool) : null,
+        toolName: activeTool,
         stalledPhase: this.stalledPhaseFor(run, input),
         retryAvailable: input.retryAvailable,
       });
@@ -223,8 +226,8 @@ export class TypingIndicatorState {
     }
     this.scheduleStallCheck();
 
-    if (run.phase === 'tool') {
-      this.apply('tool', { toolName: this.toolName(run.tool) });
+    if (activeTool) {
+      this.apply('tool', { toolName: activeTool });
       return;
     }
     const streaming = run.phase === 'streaming' || input.assistantStreaming;
@@ -261,16 +264,22 @@ export class TypingIndicatorState {
 
   private thresholdFor(run: RunState, input: TypingIndicatorInput): number {
     if (input.remoteRunning && !isRunning(input.runState)) return TypingIndicatorState.thinkingStalledAfterMs;
-    if (run.phase === 'tool') return TypingIndicatorState.toolStalledAfterMs;
+    if (this.activeToolFor(run, input)) return TypingIndicatorState.toolStalledAfterMs;
     if (run.phase === 'streaming' || input.assistantStreaming) return TypingIndicatorState.streamingStalledAfterMs;
     return TypingIndicatorState.thinkingStalledAfterMs;
   }
 
   private stalledPhaseFor(run: RunState, input: TypingIndicatorInput): TypingIndicatorStalledPhase {
     if (input.remoteRunning && !isRunning(input.runState)) return 'remote';
-    if (run.phase === 'tool') return 'tool';
+    if (this.activeToolFor(run, input)) return 'tool';
     if (run.phase === 'streaming' || input.assistantStreaming) return 'streaming';
     return run.phase === 'thinking' ? 'thinking' : null;
+  }
+
+  private activeToolFor(run: RunState, input: TypingIndicatorInput): string | null {
+    if (!isRunning(run) || run.phase === 'awaiting_approval' || (input.remoteRunning && !isRunning(input.runState))) return null;
+    if (run.phase === 'tool') return this.toolName(run.tool);
+    return input.activeToolName ? this.toolName(input.activeToolName) : null;
   }
 
   private toolName(tool: string): string {

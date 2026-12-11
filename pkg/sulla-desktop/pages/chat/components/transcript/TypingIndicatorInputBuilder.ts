@@ -4,7 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { AgentRowState } from '@pkg/shared/agentState/AgentStateSnapshot';
-import type { Message, StreamingMessage } from '../../models/Message';
+import type { Message, StreamingMessage, ToolMessage } from '../../models/Message';
 import type { ReportingLevel } from '../../models/ReportingLevel';
 import type { RunState } from '../../models/RunState';
 import { isRunning } from '../../models/RunState';
@@ -53,11 +53,16 @@ export class TypingIndicatorInputBuilder {
     const { runState, remoteRunning } = source;
     const currentTurn = this.currentTurn(source.messages);
     const streaming = currentTurn.filter((message): message is StreamingMessage => message.kind === 'streaming');
+    const runningTool = [...currentTurn].reverse().find((message): message is ToolMessage => message.kind === 'tool' && message.status === 'running');
+    const activeToolName = runState.phase === 'tool'
+      ? runState.tool
+      : runningTool ? (runningTool.recordedToolName || runningTool.tool) : null;
     const agents = source.agents.map(agent => this.agent(agent));
     const runAt = 'startedAt' in runState ? runState.startedAt : 'at' in runState ? runState.at : 0;
     const activityCandidates: Array<{ at: number; source: ChatStallTraceSource }> = [
       { at: runAt, source: 'root_turn' },
       { at: source.threadUpdatedAt, source: 'chat_activity' },
+      ...(runningTool ? [{ at: runningTool.createdAt, source: 'tool_start' as const }] : []),
       ...source.agents.flatMap(agent => [
         TypingIndicatorState.timestamp(agent.row.lastActivityAt),
         TypingIndicatorState.timestamp(agent.row.lastCheckinAt),
@@ -76,12 +81,14 @@ export class TypingIndicatorInputBuilder {
     const activityKey = JSON.stringify([
       source.threadId, runState.phase, runAt, remoteRunning,
       runState.phase === 'tool' ? runState.tool : '',
+      runningTool?.id ?? '', activeToolName ?? '',
       source.threadUpdatedAt,
       agents.map(agent => [agent.key, agent.activityKey]),
       streaming.map(message => [message.id, message.text.length]),
     ]);
     return {
       runState,
+      activeToolName,
       remoteRunning,
       agents,
       waiting: source.waiting,

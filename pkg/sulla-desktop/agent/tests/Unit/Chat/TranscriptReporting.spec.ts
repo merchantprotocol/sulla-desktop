@@ -118,6 +118,37 @@ it('rechecks backend run state after a final reply in Standard, Detailed, and Br
   }
 });
 
+// risk: stalled UI — background rechecks must be owned by the visible transcript without impersonating a manual click.
+it('starts and stops stalled checks across remote ownership and thread switches without flashing manual checking', async() => {
+  vi.useFakeTimers();
+  const start = 1_800_000_000_000;
+  vi.setSystemTime(start);
+  const live = new ReportingFixture();
+  live.chat.transitionRun({ type: 'send', messageId: asMessageId('run-a'), at: start });
+  const wrapper = live.mount('info');
+
+  await vi.advanceTimersByTimeAsync(120_000);
+  await wrapper.vm.$nextTick();
+  expect(live.reconciler.setStalled).toHaveBeenCalledWith(true);
+  expect(live.reconciler.checkNow).toHaveBeenCalled();
+  const automaticChecks = live.reconciler.checkNow.mock.calls.length;
+
+  live.reconciler.checking.value = true;
+  await wrapper.vm.$nextTick();
+  expect(wrapper.get('button[aria-label="Check status"]').attributes('disabled')).toBeUndefined();
+  expect(wrapper.get('button[aria-label="Check status"]').text()).toBe('Check status');
+
+  live.chat.remoteRunning.value = true;
+  await wrapper.vm.$nextTick();
+  expect(live.reconciler.setStalled).toHaveBeenLastCalledWith(false);
+  expect(live.reconciler.checkNow).toHaveBeenCalledTimes(automaticChecks);
+
+  live.chat.thread.value = { ...live.chat.thread.value, id: asThreadId('thread-b'), backendThreadId: 'backend-b' };
+  await wrapper.vm.$nextTick();
+  expect(live.reconciler.setStalled).toHaveBeenLastCalledWith(false);
+  wrapper.unmount();
+});
+
 // risk: completed tool calls do not leak into Standard, but remain inspectable in Detailed.
 it('keeps a completed tool call out of Standard and present in Detailed', () => {
   const live = new ReportingFixture();

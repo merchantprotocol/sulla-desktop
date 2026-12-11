@@ -65,11 +65,32 @@ describe('a sent message never looks like it vanished', () => {
     expect(bubble.emitted('check-status')).toHaveLength(1);
     expect(bubble.emitted('stop')).toHaveLength(1);
     expect(bubble.emitted('retry')).toHaveLength(1);
+    expect(bubble.get('button[aria-label="Check status"]').classes()).toContain('typing-indicator__action');
+    expect(bubble.get('button[aria-label="Retry run"]').attributes('title')).toBe('Stop current run and resend your last message');
+    expect(bubble.get('button[aria-label="Retry run"]').classes()).toContain('typing-indicator__action--retry');
+    expect(bubble.get('button[aria-label="Stop run"]').attributes('title')).toBe('Stop this run');
     await bubble.setProps({ checkingStatus: true, canStop: false });
     expect(bubble.get('button[aria-label="Check status"]').attributes('disabled')).toBeDefined();
     expect(bubble.find('button[aria-label="Stop run"]').exists()).toBe(false);
     expect(bubble.get('button[aria-label="Check status"]').text()).toContain('Checking');
     bubble.unmount();
+  });
+
+  it('updates the rendered quiet duration while the stalled bubble remains mounted', async() => {
+    vi.useFakeTimers();
+    const start = 1_800_000_000_000;
+    vi.setSystemTime(start);
+    const bubble = mount(TypingBubble, { props: { state: {
+      kind: 'stalled', shouldRender: true, bubbleVisible: true, waitingFallbackVisible: false,
+      toolName: null, agents: [], retryAvailable: false, errorMessage: null,
+      stalledPhase: 'thinking', lastActivityAt: start - 60_000,
+    } } });
+
+    expect(bubble.get('[role="status"]').text()).toContain('· 1m');
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(bubble.get('[role="status"]').text()).toContain('· 2m');
+    bubble.unmount();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   // Break-it 5: the elapsed-quiet ticker never survives the stalled row.

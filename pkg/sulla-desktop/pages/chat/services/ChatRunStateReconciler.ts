@@ -12,15 +12,23 @@ export interface ChatRunStateIpc {
 }
 
 type ReconciledChatController = Pick<ChatController,
-  'thread' | 'remoteRunning' | 'runGeneration' | 'isRunning' | 'restoreActiveRun' | 'reconcileIdleFromBackend'>;
+  'thread' | 'remoteRunning' | 'runGeneration' | 'lastLocalSendAt' | 'isRunning' | 'restoreActiveRun' | 'reconcileIdleFromBackend'>;
+
+interface InFlightRunStateCheck {
+  generation: number;
+  manual: boolean;
+  promise: Promise<void>;
+}
 
 /** Thread-scoped authority check for local run UI, guarded against stale renderer responses. */
 export class ChatRunStateReconciler {
   static readonly RECHECK_INTERVAL_MS = 15_000;
+  static readonly CHECK_TIMEOUT_MS = 10_000;
+  static readonly LOCAL_SEND_GRACE_MS = 5_000;
 
   readonly checking: Ref<boolean> = ref(false);
 
-  private readonly inFlight = new Map<string, Promise<void>>();
+  private readonly inFlight = new Map<string, InFlightRunStateCheck>();
   private readonly stopThreadWatch: WatchStopHandle;
   private stalledInterval: ReturnType<typeof setInterval> | null = null;
   private stalledThreadId: string | null = null;
@@ -31,28 +39,30 @@ export class ChatRunStateReconciler {
     private readonly ipc: ChatRunStateIpc,
     private readonly tabId?: string,
     private readonly recheckIntervalMs = ChatRunStateReconciler.RECHECK_INTERVAL_MS,
+    private readonly checkTimeoutMs = ChatRunStateReconciler.CHECK_TIMEOUT_MS,
+    private readonly localSendGraceMs = ChatRunStateReconciler.LOCAL_SEND_GRACE_MS,
   ) {
     this.stopThreadWatch = watch(() => controller.thread.value.id, () => this.setStalled(false), { flush: 'sync' });
   }
 
   /** One check at a time per backend thread; rapid UI clicks share the same promise. */
-  checkNow(): Promise<void> {
+  checkNow({ manual = false }: { manual?: boolean } = {}): Promise<void> {
     if (this.disposed || this.controller.remoteRunning.value) return Promise.resolve();
     const threadId = this.controller.thread.value.id;
     const backendThreadId = this.controller.thread.value.backendThreadId;
     if (!backendThreadId) return Promise.resolve();
 
-    const existing = this.inFlight.get(backendThreadId);
-    if (existing) return existing;
-
     const runGeneration = this.controller.runGeneration;
+    const existing = this.inFlight.get(backendThreadId);
+    if (existing && existing.generation === runGeneration && (!manual || existing.manual)) return existing.promise;
+
     const settlementCutoff = Date.now();
-    const pending = this.reconcile(threadId, backendThreadId, runGeneration, settlementCutoff);
+    const pending = this.reconcile(threadId, backendThreadId, runGeneration, settlementCutoff, manual);
     const tracked = pending.finally(() => {
-      if (this.inFlight.get(backendThreadId) === tracked) this.inFlight.delete(backendThreadId);
+      if (this.inFlight.get(backendThreadId)?.promise === tracked) this.inFlight.delete(backendThreadId);
       this.checking.value = this.inFlight.size > 0;
     });
-    this.inFlight.set(backendThreadId, tracked);
+    this.inFlight.set(backendThreadId, { generation: runGeneration, manual, promise: tracked });
     this.checking.value = true;
     return tracked;
   }
@@ -83,18 +93,28 @@ export class ChatRunStateReconciler {
     this.checking.value = false;
   }
 
-  private async reconcile(threadId: string, backendThreadId: string, runGeneration: number, settlementCutoff: number): Promise<void> {
+  private async reconcile(threadId: string, backendThreadId: string, runGeneration: number, settlementCutoff: number, manual: boolean): Promise<void> {
     let running: unknown;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
-      running = await this.ipc.invoke('chat:run-state', 'sulla-desktop', backendThreadId);
+      const timedOut = new Promise<never>((_resolve, reject) => {
+        timeout = setTimeout(() => reject(new Error('Chat run-state check timed out')), this.checkTimeoutMs);
+      });
+      running = await Promise.race([
+        this.ipc.invoke('chat:run-state', 'sulla-desktop', backendThreadId),
+        timedOut,
+      ]);
     } catch {
       return;
+    } finally {
+      if (timeout !== undefined) clearTimeout(timeout);
     }
     if (this.disposed || this.controller.thread.value.id !== threadId ||
       this.controller.thread.value.backendThreadId !== backendThreadId ||
       this.controller.remoteRunning.value || this.controller.runGeneration !== runGeneration) return;
 
     if (running === false) {
+      if (!manual && this.controller.lastLocalSendAt > 0 && Date.now() - this.controller.lastLocalSendAt < this.localSendGraceMs) return;
       this.controller.reconcileIdleFromBackend(settlementCutoff, this.tabId);
       return;
     }

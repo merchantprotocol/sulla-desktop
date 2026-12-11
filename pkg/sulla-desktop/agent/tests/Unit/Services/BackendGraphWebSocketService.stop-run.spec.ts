@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ChatRunStateIpcController } from '@pkg/main/chatRunStateIpc';
+import { AgentReadinessStatus } from '@pkg/shared/agentReadinessStatus';
 import { GraphRegistry } from '../../../services/GraphRegistry';
 import { SullaLogger } from '../../../services/SullaLogger';
 import type { ConversationEventAppender } from '../../../services/ConversationEventAppender';
@@ -131,6 +132,8 @@ describe('BackendGraphWebSocketService stop_run scope', () => {
     const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
     const service = Object.create(BackendGraphWebSocketService.prototype) as any;
     service.activeAborts = new Map([['mobile-relay|cross-channel-thread', {}]]);
+    service.admittedTurns = new Map();
+    service.readinessWaits = new Map();
     const handlers = new Map<string, (...args: any[]) => any>();
     const ipc = { handle: (channel: string, handler: (...args: any[]) => any) => handlers.set(channel, handler) };
     const agentWindows = { isAgentWebContents: (sender: unknown) => sender === 'agent-window' };
@@ -140,6 +143,37 @@ describe('BackendGraphWebSocketService stop_run scope', () => {
     expect(await runState({ sender: 'agent-window' }, 'sulla-desktop', 'cross-channel-thread')).toBe(true);
     expect(await runState({ sender: 'agent-window' }, 'sulla-desktop', 'idle-thread')).toBe(false);
     expect(await runState({ sender: 'desktop-window' }, 'sulla-desktop', 'cross-channel-thread')).toBeNull();
+  });
+
+  it('reports a turn admitted at dispatch while readiness is still pending and before activeAborts is set', async() => {
+    const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
+    let releaseReadiness!: () => void;
+    const readiness = new Promise<void>(resolve => { releaseReadiness = resolve; });
+    const wait = vi.spyOn(AgentReadinessStatus, 'wait').mockImplementation(() => readiness);
+    const service = Object.create(BackendGraphWebSocketService.prototype) as any;
+    Object.assign(service, {
+      activeAborts: new Map(),
+      admittedTurns: new Map(),
+      dispatchedRuns: new Set(),
+      heartbeatTurnGates: new Map(),
+      readinessWaits: new Map(),
+      executeReadyTurn: vi.fn(async() => 'accepted'),
+    });
+    const dispatch = service.dispatchToAgent('desktop', 'sulla-desktop', 'hello', 'pending-thread');
+
+    expect(service.activeAborts.size).toBe(0);
+    const handlers = new Map<string, (...args: any[]) => any>();
+    const ipc = { handle: (channel: string, handler: (...args: any[]) => any) => handlers.set(channel, handler) };
+    const agentWindows = { isAgentWebContents: (sender: unknown) => sender === 'agent-window' };
+    new ChatRunStateIpcController(ipc, agentWindows, () => service).register();
+
+    await expect(handlers.get('chat:run-state')!({ sender: 'agent-window' }, 'desktop', 'pending-thread')).resolves.toBe(true);
+    expect(wait).toHaveBeenCalledOnce();
+
+    releaseReadiness();
+    await expect(dispatch).resolves.toBe('accepted');
+    expect(await handlers.get('chat:run-state')!({ sender: 'agent-window' }, 'desktop', 'pending-thread')).toBe(false);
+    wait.mockRestore();
   });
 
   it('snapshots immutable Stop diagnostics, aborts before deferred persistence, and contains writer rejection', async() => {

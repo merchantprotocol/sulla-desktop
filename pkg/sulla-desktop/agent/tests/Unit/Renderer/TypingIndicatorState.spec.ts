@@ -234,6 +234,24 @@ describe('TypingIndicatorState', () => {
     state.dispose();
   });
 
+  it('uses a running tool card name and the tool quiet threshold while the root run is thinking', () => {
+    vi.useFakeTimers();
+    const start = 1_700_000_000_000;
+    vi.setSystemTime(start);
+    const state = new TypingIndicatorState();
+    state.update(input({ phase: 'thinking', startedAt: start, messageId }, {
+      activeToolName: 'read_file', activityAt: start, activityKey: 'thinking:tool:read_file',
+    }));
+
+    expect(state.state.kind).toBe('tool');
+    expect(state.state.toolName).toBe('read_file');
+    vi.advanceTimersByTime(180_000 - 1);
+    expect(state.state.kind).toBe('tool');
+    vi.advanceTimersByTime(1);
+    expect(state.state).toMatchObject({ kind: 'stalled', toolName: 'read_file', stalledPhase: 'tool' });
+    state.dispose();
+  });
+
   it('reports only actual bubble stall transitions with quiet duration and last safe activity', () => {
     // risk: diagnostics accuracy — repeated recomputes must not duplicate a yellow episode.
     vi.useFakeTimers();
@@ -313,10 +331,6 @@ describe('TypingIndicatorState', () => {
   });
 
   it('formats live quiet durations in whole seconds, minutes, and hours', () => {
-    expect(TypingIndicatorState.stalledAfterMs).toBe(60_000);
-    expect(TypingIndicatorState.streamingStalledAfterMs).toBe(60_000);
-    expect(TypingIndicatorState.thinkingStalledAfterMs).toBe(120_000);
-    expect(TypingIndicatorState.toolStalledAfterMs).toBe(180_000);
     expect(TypingIndicatorState.formatQuietDuration(0)).toBe('1s');
     expect(TypingIndicatorState.formatQuietDuration(59_999)).toBe('59s');
     expect(TypingIndicatorState.formatQuietDuration(60_000)).toBe('1m');

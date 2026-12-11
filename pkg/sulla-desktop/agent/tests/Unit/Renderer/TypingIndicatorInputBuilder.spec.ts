@@ -94,6 +94,43 @@ describe('TypingIndicatorInputBuilder', () => {
     expect(input.agents).toEqual([expect.objectContaining({ key: 'worker:0', name: 'worker', state: 'working' })]);
   });
 
+  it('derives an active tool from a running tool card and stalls it only after the tool quiet window', () => {
+    vi.useFakeTimers();
+    const fixture = new TypingSourceFixture();
+    vi.setSystemTime(fixture.start);
+    const tool = {
+      id: 'running-tool' as MessageId, kind: 'tool', createdAt: fixture.start,
+      tool: 'mcp__filesystem__read', recordedToolName: 'read_file', status: 'running',
+    } as Message;
+    const input = fixture.builder.build(fixture.source({
+      runState: { phase: 'thinking', startedAt: fixture.start - 2, messageId: 'reply' as MessageId },
+      threadUpdatedAt: fixture.start - 1,
+      messages: [fixture.user('u1'), tool],
+    }));
+    const state = new TypingIndicatorState();
+
+    expect(input.activeToolName).toBe('read_file');
+    expect(input.activityAt).toBe(fixture.start);
+    expect(input.activitySource).toBe('tool_start');
+    state.update(input);
+    expect(state.state.kind).toBe('tool');
+    expect(state.state.toolName).toBe('read_file');
+
+    vi.advanceTimersByTime(TypingIndicatorState.toolStalledAfterMs - 1);
+    expect(state.state.kind).toBe('tool');
+    vi.advanceTimersByTime(1);
+    expect(state.state).toMatchObject({ kind: 'stalled', toolName: 'read_file', stalledPhase: 'tool' });
+
+    const secondTool = { ...tool, id: 'running-tool-b', createdAt: Date.now(), recordedToolName: 'write_file' } as Message;
+    const next = fixture.builder.build(fixture.source({ messages: [fixture.user('u1'), secondTool] }));
+    expect(next.activityKey).not.toBe(input.activityKey);
+    state.update(next);
+    expect(state.state).toMatchObject({ kind: 'tool', toolName: 'write_file' });
+    vi.advanceTimersByTime(TypingIndicatorState.toolStalledAfterMs - 1);
+    expect(state.state.kind).toBe('tool');
+    state.dispose();
+  });
+
   // risk: false stall alarm — a new streamed token resets the phase-aware stall through the built input.
   it('resets the stall timer when a new token arrives', () => {
     vi.useFakeTimers();

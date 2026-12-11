@@ -32,8 +32,15 @@
           :disabled="checkingStatus"
           @click="$emit('check-status')"
         >{{ checkingStatus ? 'Checking…' : 'Check status' }}</button>
-        <button v-if="state.retryAvailable" type="button" class="typing-indicator__action" aria-label="Retry run" @click="$emit('retry')">Retry</button>
-        <button v-if="canStop" type="button" class="typing-indicator__action" aria-label="Stop run" @click="$emit('stop')">Stop</button>
+        <button
+          v-if="state.retryAvailable"
+          type="button"
+          class="typing-indicator__action typing-indicator__action--retry"
+          aria-label="Retry run"
+          title="Stop current run and resend your last message"
+          @click="$emit('retry')"
+        >Retry</button>
+        <button v-if="canStop" type="button" class="typing-indicator__action" aria-label="Stop run" title="Stop this run" @click="$emit('stop')">Stop</button>
       </template>
     </div>
 
@@ -148,6 +155,8 @@ const toolShown = computed(() => Boolean(props.state.toolName) && (props.state.k
   font-family: inherit; font-size: 12px; line-height: 1.4; cursor: pointer;
 }
 .typing-indicator__action:hover:not(:disabled) { color: var(--text-primary); border-color: var(--accent); }
+.typing-indicator__action--retry { border-color: color-mix(in srgb, var(--status-warning) 30%, var(--bg-surface)); background: color-mix(in srgb, var(--status-warning) 7%, var(--bg-surface)); color: var(--status-warning); }
+.typing-indicator__action--retry:hover:not(:disabled) { border-color: var(--status-warning); color: var(--status-warning); }
 .typing-indicator__action:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .typing-indicator__action:disabled { opacity: .65; cursor: wait; }
 @keyframes typing-indicator-in { from { opacity: 0; transform: translateY(4px) scale(.96); } }
