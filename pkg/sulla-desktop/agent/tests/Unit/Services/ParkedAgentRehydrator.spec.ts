@@ -125,7 +125,7 @@ describe('ParkedAgentRehydrator', () => {
 
   it('fails visibly instead of falling back when the definition is missing', async() => {
     // risk: a parked manager wakes as default Sulla with the wrong prompt/model
-    const fail = vi.fn();
+    const fail = vi.fn().mockResolvedValue({ recorded: true, jobTerminal: true });
     const service = new ParkedAgentRehydrator(
       { findByTaskThread: async() => parkedJob() },
       { findBySlug: async() => null },
@@ -141,7 +141,7 @@ describe('ParkedAgentRehydrator', () => {
     { enabled: true, status: 'archive' },
   ])('fails a parked job when its definition is disabled or archived: %o', async definition => {
     // risk: a removed agent wakes as another/default persona
-    const fail = vi.fn(); const notify = vi.fn();
+    const fail = vi.fn().mockResolvedValue({ recorded: true, jobTerminal: true }); const notify = vi.fn();
     const service = new ParkedAgentRehydrator(
       { findByTaskThread: async() => parkedJob() },
       { findBySlug: async() => ({ slug: 'coding-manager-sol', ...definition }) },
@@ -149,6 +149,6 @@ describe('ParkedAgentRehydrator', () => {
     );
     await expect(service.resolve('manager-thread')).rejects.toThrow('Agent "coding-manager-sol" was removed or disabled');
     expect(fail).toHaveBeenCalledWith('manager-job', expect.stringContaining('coding-manager-sol'), 0);
-    expect(notify).toHaveBeenCalledWith(expect.objectContaining({ jobId: 'manager-job' }), expect.stringContaining('coding-manager-sol'), 0);
+    expect(notify).toHaveBeenCalledWith(expect.objectContaining({ jobId: 'manager-job' }), expect.stringContaining('coding-manager-sol'), undefined);
   });
 });

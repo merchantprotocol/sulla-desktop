@@ -48,25 +48,27 @@ describe.skipIf(!databaseUrl)('audit spool delivery (real Postgres)', () => {
   function writer(failFirstAppend = false) {
     const contents = new Map<string, string>();
     let writes = 0;
-    let failNext = failFirstAppend;
+    const baseVersionIds: Array<string | null | undefined> = [];
+    let failWrites = failFirstAppend;
     const audit = new FileAuditWriter(pool,
       async id => Buffer.from(contents.get(id) ?? ''),
       async(collectionId, bytes) => ({ collectionId, size: bytes.length }),
-      async(client, collectionId, path, bytes, _staged, fileId) => {
+      async(client, collectionId, path, bytes, _staged, fileId, baseVersionId) => {
+        baseVersionIds.push(baseVersionId);
         const versionId = randomUUID();
         const id = fileId
           ? (await client.query('UPDATE files SET current_version_id=$2 WHERE id=$1 RETURNING id', [fileId, versionId])).rows[0].id
           : (await client.query('INSERT INTO files(collection_id,path,current_version_id) VALUES($1,$2,$3) RETURNING id', [collectionId, path, versionId])).rows[0].id;
         contents.set(id, bytes.toString('utf8'));
         writes++;
-        if (failNext) { failNext = false; throw new Error('simulated crash before commit') }
+        if (failWrites) throw new Error('simulated crash before commit')
       },
       new TransactionRunner(pool, undefined, { slowTransaction: () => undefined }));
     const lines = async(path:string) => {
       const file = (await pool.query('SELECT id FROM files WHERE collection_id=$1 AND path=$2', [logsId, path])).rows[0];
       return (contents.get(file?.id) ?? '').trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as AuditEventLine);
     };
-    return { audit, lines, writes: () => writes };
+    return { audit, lines, writes: () => writes, baseVersionIds, recover: () => { failWrites = false } };
   }
 
   function expectValidChain(lines:AuditEventLine[]) {
@@ -109,29 +111,67 @@ describe.skipIf(!databaseUrl)('audit spool delivery (real Postgres)', () => {
   it('redelivers every event once when a batch write rolls back mid-append', async() => {
     const actions=['create','write','rename','trash','restore'];
     await spool(...actions.map(action=>event(action,'rollback-batch')));
-    const {audit,lines,writes}=writer(true);
+    const {audit,lines,recover}=writer(true);
     await audit.drain();
     expect((await pool.query('SELECT count(*)::int n FROM files_audit_spool')).rows[0].n).toBe(actions.length);
     expect(await lines('audit/files/rollback-batch.jsonl')).toEqual([]);
+    // The retry policy intentionally schedules failures seconds apart; move the synthetic clock boundary due.
+    await pool.query('UPDATE files_audit_spool SET next_attempt_at=now()');
+    recover();
     await audit.drain();
     const chain=await lines('audit/files/rollback-batch.jsonl');
     expect(chain.map(line=>line.action)).toEqual(actions);
     expect(new Set(chain.map(line=>line.hash)).size).toBe(actions.length);
     expectValidChain(chain);
-    expect(writes()).toBe(2);
     expect((await pool.query('SELECT count(*)::int n FROM files_audit_spool')).rows[0].n).toBe(0);
   });
 
-  // risk: audit loss — a vault-secret subject goes to its own log; an invalid event stays queued with an error.
-  it('routes vault events to audit/vault and keeps an invalid event queued with a retry error', async() => {
+  // Story: Jonathon can trust that malformed audit events are quarantined with a reason instead of deleted silently or retried forever.
+  // Asked: 2026-12-11 · Source: QA-FIXES-2026-12-11-BRIEF.md S7
+  // Catches: a non-retryable row disappearing or remaining in an unbounded retry loop.
+  it('routes vault events to audit/vault and quarantines an invalid event with a reason', async() => {
     await spool({ ...event('read', 's1'), subjectKind: 'vault-secret' });
     await spool({ ...event('write', 's1'), meta: { password: 'x' } });
     await spool({ ...event('write', 's1'), subjectKind: 'vault-secret' });
     const { audit, lines } = writer();
     await audit.drain();
     expect((await lines('audit/vault/s1.jsonl')).map(line => line.action)).toEqual(['read','write']);
-    const left = (await pool.query('SELECT last_error FROM files_audit_spool')).rows;
-    expect(left).toEqual([{ last_error: 'Audit append failed; retry pending' }]);
+    const left = (await pool.query('SELECT status,attempt_count,quarantine_reason FROM files_audit_spool')).rows;
+    expect(left).toEqual([{ status: 'quarantined', attempt_count: 1, quarantine_reason: expect.stringContaining('Invalid audit event') }]);
+  });
+
+  // Story: Jonathon can trust that transient audit failures retry seconds apart, stop after the bounded maximum, and preserve later events in the same chain until the first is resolved.
+  // Asked: 2026-12-11 · Source: QA-FIXES-2026-12-11-BRIEF.md S7
+  // Catches: tight retry loops, unbounded attempts, or a later same-chain event overtaking a backed-off predecessor.
+  it('backs off transient failures, preserves per-chain order, and quarantines at the attempt limit', async() => {
+    await spool(event('first', 'ordered'), event('second', 'ordered'), event('other', 'other-chain'));
+    const rows = (await pool.query('SELECT id FROM files_audit_spool ORDER BY id')).rows;
+    const firstId = rows[0].id;
+    await repository.recordFailures([{ id: firstId, message: 'temporary outage', retryable: true }], {
+      maxAttempts: 2, initialDelaySeconds: 5, maxDelaySeconds: 300,
+    });
+    const state = (await pool.query('SELECT status,attempt_count,next_attempt_at > now() AS delayed FROM files_audit_spool WHERE id=$1', [firstId])).rows[0];
+    expect(state).toEqual({ status: 'pending', attempt_count: 1, delayed: true });
+    expect((await repository.pendingBatch()).map(row => row.event.action)).toEqual(['other']);
+    await pool.query('UPDATE files_audit_spool SET next_attempt_at=now() WHERE id=$1', [firstId]);
+    await repository.recordFailures([{ id: firstId, message: 'still unavailable', retryable: true }], {
+      maxAttempts: 2, initialDelaySeconds: 5, maxDelaySeconds: 300,
+    });
+    expect((await pool.query('SELECT status,attempt_count,quarantine_reason FROM files_audit_spool WHERE id=$1', [firstId])).rows[0])
+      .toEqual({ status: 'quarantined', attempt_count: 2, quarantine_reason: 'still unavailable' });
+  });
+
+  // Story: Jonathon's audit appends replace the current log version without a 428 conflict, while retaining prior versions in Files history.
+  // Asked: 2026-12-11 · Source: QA-FIXES-2026-12-11-BRIEF.md S7
+  // Catches: an append omitting baseVersionId and failing Files replacement validation.
+  it('passes the current audit-log version as baseVersionId on append', async() => {
+    await spool(event('create', 'base-version'));
+    const first = writer();
+    await first.audit.drain();
+    await spool(event('write', 'base-version'));
+    const second = writer();
+    await second.audit.drain();
+    expect(second.baseVersionIds).toEqual([expect.any(String)]);
   });
 
   // risk: ordering — while another instance holds the delivery lock nothing is appended or dropped.
