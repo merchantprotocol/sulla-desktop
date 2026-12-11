@@ -105,6 +105,35 @@ describe('ThreadAgentActivityPresenter', () => {
     expect(mapped?.children?.[0].children?.[0].children?.map(child => child.id)).toEqual(['child-a:0']);
   });
 
+  it('uses conversation titles for all-active groups and sensible labels when a title is unavailable', () => {
+    const factory = new RowFactory();
+    const titled = { ...factory.create('titled:0', 'chat-a'), label: 'Titled task' };
+    const fallback = { ...factory.create('fallback:0', 'thread_abcdefgh'), label: 'Review the plan' };
+    const other = { ...factory.create('other:0', null), label: '', agentId: null };
+    const projected = new ThreadAgentActivityPresenter().projectAllActive(snapshot(1, [titled, fallback, other]), at);
+    const mapped = new ThreadAgentActivityMapper({} as any).allActiveRoot(projected, id => id === 'chat-a' ? 'Quarterly close' : undefined);
+    const groups = new Map(mapped?.children?.map(group => [group.id, group]));
+
+    expect(groups.get('chat:chat-a')).toMatchObject({ name: 'Quarterly close', initials: 'QC', usageThreadId: 'chat-a' });
+    expect(groups.get('chat:thread_abcdefgh')).toMatchObject({ name: 'Review the plan', initials: 'RT', usageThreadId: 'thread_abcdefgh' });
+    expect(groups.get('chat:thread_abcdefgh')?.name).not.toMatch(/^Chat thread_/);
+    expect(groups.get('chat:other')).toMatchObject({ name: 'Other activity', usageThreadId: null });
+  });
+
+  it('computes actionable row keys without requiring a tree projection', () => {
+    const factory = new RowFactory();
+    const row = factory.create('waiting:0', 'chat-a');
+    row.decisionIds = ['decision-1'];
+    const attention: DecisionRecord = {
+      id: 'decision-1', conversationId: 'chat-a', channel: 'chat', title: 'Approve operation',
+      kind: 'approval', status: 'pending', createdAt: at - 1, expiresAt: at + 60_000,
+      attention: 'active',
+    };
+    const keys = ThreadAgentActivityPresenter.actionableRowKeys(snapshot(1, [row]), at, [attention]);
+
+    expect(keys).toEqual(new Set(['waiting:0']));
+  });
+
   it('keeps a finished sibling in All active while excluding it from the active count', () => {
     // risk: a completed task in a still-running multi-task job disappears from the chart.
     const factory = new RowFactory();

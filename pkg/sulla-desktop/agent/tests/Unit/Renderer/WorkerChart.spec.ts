@@ -178,7 +178,7 @@ describe('WorkerChart', () => {
 
     expect(wrapper.find('aside.worker-chart').exists()).toBe(true);
     const elsewhere = wrapper.get('.worker-chart__elsewhere-pill');
-    expect(elsewhere.attributes('aria-label')).toBe('1 active elsewhere');
+    expect(elsewhere.attributes('data-count')).toBe('1');
     await elsewhere.trigger('click');
     await nextTick();
     expect(document.body.querySelector('[data-agent-id="worker-other:0"]')).not.toBeNull();
@@ -205,8 +205,7 @@ describe('WorkerChart', () => {
     await nextTick();
 
     expect(wrapper.find('aside.worker-chart').exists()).toBe(true);
-    await wrapper.get('.worker-chart__scope-chat').trigger('click');
-    await nextTick();
+    expect(wrapper.get('.worker-chart__scope-chat').attributes('aria-pressed')).toBe('true');
     expect(wrapper.find('[data-agent-id="worker-1"]').exists()).toBe(true);
   });
 
@@ -224,7 +223,7 @@ describe('WorkerChart', () => {
     await nextTick();
 
     expect(wrapper.get('[data-agent-id="finished:0"]').attributes('data-dimmed')).toBe('true');
-    expect(wrapper.get('.worker-chart__completed-toggle').text()).toContain('Completed (1)');
+    expect(wrapper.get('.worker-chart__completed-toggle').attributes('data-count')).toBe('1');
     expect(wrapper.get('.worker-chart__completed-toggle').attributes('aria-expanded')).toBe('false');
     expect(wrapper.find('[data-agent-id="completed-only:0"]').exists()).toBe(false);
 
@@ -258,12 +257,47 @@ describe('WorkerChart', () => {
     vi.advanceTimersByTime(1);
     await nextTick();
     expect(ids()).toEqual(['root', 'worker-a', 'worker-b', 'worker-c', 'worker-d', 'worker-e']);
-    expect(wrapper.get('.worker-chart__completed-toggle').text()).toContain('Completed (1)');
+    expect(wrapper.get('.worker-chart__completed-toggle').attributes('data-count')).toBe('1');
     expect(wrapper.get('.worker-chart__completed-toggle').attributes('aria-expanded')).toBe('false');
     expect(wrapper.find('[data-agent-id="worker-f"]').exists()).toBe(false);
     await wrapper.get('.worker-chart__completed-toggle').trigger('click');
     await nextTick();
     expect(ids()).toContain('worker-f');
+  });
+
+  it('immediately shelves an old completion and preserves that collapsed state across scope switches', async() => {
+    // risk: reopening a chat briefly expands an already-finished job, and scope changes restart its linger timer.
+    const root: WorkerChartAgent = {
+      id: 'root', name: 'Sulla', initials: 'S', state: 'working', children: [
+        { id: 'finished-old', name: 'Finished worker', initials: 'FW', state: 'done', finishedAt: fixedNow - 20 * 60_000 },
+      ],
+    };
+    const allActiveRoot: WorkerChartAgent = {
+      id: 'all-active', name: 'All active', initials: 'A', state: 'idle', children: [
+        { id: 'chat:elsewhere', name: 'Elsewhere', initials: 'E', state: 'idle', children: [
+          { id: 'elsewhere-worker', name: 'Elsewhere worker', initials: 'EW', state: 'working' },
+        ] },
+      ],
+    };
+    const wrapper = mount(WorkerChart, {
+      props: { root, allActiveRoot, allActiveCount: 1, chatColumnWidth: 1_000 },
+      attachTo: document.body,
+    });
+    wrappers.push(wrapper);
+    await nextTick();
+
+    expect(wrapper.find('[data-agent-id="finished-old"]').exists()).toBe(false);
+    expect(wrapper.get('.worker-chart__completed-toggle').attributes('data-count')).toBe('1');
+    expect(wrapper.get('.worker-chart__completed-toggle').attributes('aria-expanded')).toBe('false');
+
+    await wrapper.get('.worker-chart__scope-all').trigger('click');
+    await nextTick();
+    await wrapper.get('.worker-chart__scope-chat').trigger('click');
+    await nextTick();
+
+    expect(wrapper.find('[data-agent-id="finished-old"]').exists()).toBe(false);
+    expect(wrapper.get('.worker-chart__completed-toggle').attributes('data-count')).toBe('1');
+    expect(wrapper.get('.worker-chart__completed-toggle').attributes('aria-expanded')).toBe('false');
   });
 
   it('animates the marker belonging to the agent that reported a snippet tick', async () => {

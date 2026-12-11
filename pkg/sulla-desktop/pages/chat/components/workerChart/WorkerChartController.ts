@@ -21,6 +21,8 @@ export interface WorkerChartSnippetTick { agentId: string; sequence: number }
 
 export interface WorkerChartControllerSources {
   root: ComputedRef<WorkerChartAgent | null>;
+  /** Current chat identity; stable even while its worker tree is empty. */
+  threadId?: ComputedRef<string | undefined>;
   allActiveRoot?: ComputedRef<WorkerChartAgent | null | undefined>;
   allActiveCount?: ComputedRef<number | undefined>;
   scopeInfoProvided?: ComputedRef<boolean>;
@@ -85,7 +87,6 @@ export class WorkerChartController {
     return this.sources.scopeInfoProvided?.value ??
       (this.sources.allActiveCount?.value !== undefined || this.sources.allActiveRoot?.value !== undefined);
   }
-  public get hasRoot(): boolean { return this.visibleRoot !== null }
   public get hasActiveElsewhere(): boolean { return !this.showingAllActive.value && this.sources.root.value === null && this.allActiveCount > 0 }
   public get visibleRoot(): WorkerChartAgent | null {
     return this.showingAllActive.value ? this.sources.allActiveRoot?.value ?? null : this.sources.root.value;
@@ -146,7 +147,7 @@ export class WorkerChartController {
   }
 
   public unmount(): void {
-    for (const timer of this.doneTimers.values()) clearTimeout(timer);
+    this.clearDoneState();
     for (const animation of this.nodeAnimations.values()) animation.cancel();
     for (const stop of this.stopWatches) stop();
     document.removeEventListener('visibilitychange', this.onVisibilityChange);
@@ -154,21 +155,45 @@ export class WorkerChartController {
   }
 
   private watchModelChanges(): void {
+    this.stopWatches.push(watch(
+      () => this.sources.threadId?.value ?? this.sources.root.value?.id ?? null,
+      (identity, previous) => {
+        if (identity === previous) return;
+        this.showingAllActive.value = false;
+        this.completedExpanded.value = false;
+        this.clearDoneState();
+      },
+      { immediate: true },
+    ));
+    this.stopWatches.push(watch(() => this.sources.allActiveRoot?.value ?? null, root => {
+      if (!root) this.showingAllActive.value = false;
+    }));
     this.stopWatches.push(watch(this.doneIdsValue, ids => {
-      const current = new Set(ids);
-      for (const [id, timer] of this.doneTimers) {
-        if (!current.has(id)) {
-          clearTimeout(timer);
+      const retained = new Set([...this.collapsedDoneIds.value, ...this.doneTimers.keys()]);
+      for (const id of retained) {
+        const current = this.layout.findAgent(this.visibleRoot, id);
+        if (current && current.state !== 'done' && current.state !== 'failed') {
+          const timer = this.doneTimers.get(id);
+          if (timer !== undefined) clearTimeout(timer);
           this.doneTimers.delete(id);
           this.collapsedDoneIds.value = new Set([...this.collapsedDoneIds.value].filter(doneId => doneId !== id));
         }
       }
       for (const id of ids) {
         if (this.collapsedDoneIds.value.has(id) || this.doneTimers.has(id)) continue;
+        const agent = this.layout.findAgent(this.visibleRoot, id);
+        const elapsed = agent?.finishedAt == null ? null : this.currentNow() - agent.finishedAt;
+        if (elapsed !== null && elapsed >= WorkerChartLayout.doneLingerMs) {
+          this.collapsedDoneIds.value = new Set([...this.collapsedDoneIds.value, id]);
+          continue;
+        }
+        const delay = elapsed !== null && elapsed >= 0
+          ? WorkerChartLayout.doneLingerMs - elapsed
+          : WorkerChartLayout.doneLingerMs;
         this.doneTimers.set(id, setTimeout(() => {
           this.doneTimers.delete(id);
           this.collapsedDoneIds.value = new Set([...this.collapsedDoneIds.value, id]);
-        }, WorkerChartLayout.doneLingerMs));
+        }, delay));
       }
     }, { immediate: true }));
 
@@ -180,6 +205,12 @@ export class WorkerChartController {
       if (sequence == null || !agentId) return;
       void nextTick(() => this.animateActivityNode(agentId));
     }));
+  }
+
+  private clearDoneState(): void {
+    for (const timer of this.doneTimers.values()) clearTimeout(timer);
+    this.doneTimers.clear();
+    this.collapsedDoneIds.value = new Set();
   }
 
   private animateActivityNode(agentId: string): void {

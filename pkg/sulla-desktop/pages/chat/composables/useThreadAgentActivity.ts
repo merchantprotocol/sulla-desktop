@@ -32,6 +32,8 @@ export interface ThreadAgentActivitySources {
   readonly transcript?: Readonly<Ref<readonly Message[]>>;
   /** Display name of this chat's primary agent (persona name, or "Sulla"). */
   readonly primaryAgentName?: Readonly<Ref<string>>;
+  /** Resolves an all-active chat group to its human-readable conversation title. */
+  readonly resolveThreadTitle?: (threadId: string) => string | undefined;
   /** Existing thread-authorized trace-history IPC: full check-ins and messages sent to each task. */
   readonly traceHistory?: (parentThreadId: string, jobId: string, taskIndex: number) => Promise<AgentTraceHistoryData | null>;
 }
@@ -80,7 +82,6 @@ export const THREAD_AGENT_ACTIVITY_KEY: InjectionKey<ThreadAgentActivity> = Symb
 export function useThreadAgentActivity(sources: ThreadAgentActivitySources): ThreadAgentActivity {
   const presenter = new ThreadAgentActivityPresenter();
   const allActivePresenter = new ThreadAgentActivityPresenter();
-  const schedulerScopePresenter = new ThreadAgentActivityPresenter();
   const eventPresenter = new ThreadAgentActivityPresenter();
   const mapper = new ThreadAgentActivityMapper(new DetailedTraceProjection());
   const now = sources.now ?? Date.now;
@@ -120,7 +121,7 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
     sources.decisions?.value ?? [],
   ));
   const allActiveCount = computed(() => allActiveProjection.value.allActiveCount);
-  const allActiveRoot = computed(() => mapper.allActiveRoot(allActiveProjection.value));
+  const allActiveRoot = computed(() => mapper.allActiveRoot(allActiveProjection.value, sources.resolveThreadTitle));
   const actionStatus = computed(() => mapper.runningActionStatus(projection.value));
   const eventBuffer = new ThreadAgentEventBuffer();
   const eventItems = eventBuffer.items;
@@ -154,7 +155,7 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
   const chatTurnActive = ref(false);
 
   watch(() => [sources.threadId.value, sources.snapshot.value, sources.decisions?.value] as const, ([threadId, snapshot, decisions]) => {
-    const actionableRowKeys = new Set(schedulerScopePresenter.projectAllActive(snapshot, now(), decisions ?? []).agents.map(agent => agent.row.key));
+    const actionableRowKeys = ThreadAgentActivityPresenter.actionableRowKeys(snapshot, now(), decisions ?? []);
     snapshotScheduler.observe(snapshot, threadId, actionableRowKeys);
   }, { immediate: true, flush: 'sync' });
   watch(() => projection.value, current => {

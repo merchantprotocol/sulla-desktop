@@ -6,6 +6,7 @@
  */
 import type { AgentTraceHistoryData } from '@pkg/agent/app/Services/AgentTraceHistory';
 import {
+  ThreadAgentActivityPresenter,
   type PresentedThreadAgent,
   type AllActiveAgentActivityProjection,
   type ThreadAgentActivityNode,
@@ -162,7 +163,7 @@ export class ThreadAgentActivityMapper {
     };
   }
 
-  allActiveRoot(projection: AllActiveAgentActivityProjection): WorkerChartAgent | null {
+  allActiveRoot(projection: AllActiveAgentActivityProjection, resolveThreadTitle?: (threadId: string) => string | undefined): WorkerChartAgent | null {
     if (projection.allActiveCount === 0) return null;
     return {
       id: 'all-active',
@@ -170,14 +171,21 @@ export class ThreadAgentActivityMapper {
       initials: 'A',
       role: 'main',
       state: 'idle',
-      children: projection.groups.map(group => ({
-        id: `chat:${group.rootThreadId}`,
-        name: group.rootThreadId === 'other' ? 'Other activity' : `Chat ${group.rootThreadId}`,
-        initials: 'C',
-        role: 'main',
-        state: 'idle',
-        children: group.roots.map(node => this.chartNode(node)),
-      })),
+      children: projection.groups.map(group => {
+        const rootAgent = group.roots[0]?.agent.row;
+        const name = resolveThreadTitle?.(group.rootThreadId)?.trim() || rootAgent?.label?.trim() ||
+          rootAgent?.agentId?.trim() ||
+          (group.rootThreadId === 'other' ? 'Other activity' : `Chat …${group.rootThreadId.slice(-6)}`);
+        return {
+          id: `chat:${group.rootThreadId}`,
+          usageThreadId: group.rootThreadId === 'other' ? null : group.rootThreadId,
+          name,
+          initials: ThreadAgentActivityPresenter.initials(name, name),
+          role: 'main' as const,
+          state: 'idle' as const,
+          children: group.roots.map(node => this.chartNode(node)),
+        };
+      }),
     };
   }
 

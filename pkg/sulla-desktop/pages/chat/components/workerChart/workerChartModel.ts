@@ -175,19 +175,6 @@ export class WorkerChartLayout {
     }
   }
 
-  public doneChildIds(root: WorkerChartAgent | null): string[] {
-    if (!root) return [];
-    const doneIds: string[] = [];
-    const visit = (agent: WorkerChartAgent): void => {
-      for (const child of agent.children ?? []) {
-        if (child.state === 'done') doneIds.push(child.id);
-        visit(child);
-      }
-    };
-    visit(root);
-    return doneIds;
-  }
-
   private isTerminal(state: WorkerChartState): boolean { return state === 'done' || state === 'failed' }
   private isLive(state: WorkerChartState): boolean { return state !== 'done' && state !== 'failed' }
 

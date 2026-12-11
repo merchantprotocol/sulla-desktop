@@ -36,8 +36,9 @@
     </button>
 
     <button
-      v-if="controller.hasActiveElsewhere"
+      v-if="controller.hasActiveElsewhere && controller.isNarrow"
       class="worker-chart__elsewhere-pill"
+      :data-count="controller.allActiveCount"
       type="button"
       :aria-label="`${controller.allActiveCount} active elsewhere`"
       title="Show all active agents"
@@ -79,6 +80,18 @@
             @click="controller.showAllActive()"
           >All active ({{ controller.allActiveCount }})</button>
         </div>
+        <button
+          v-if="controller.hasActiveElsewhere && !controller.isNarrow"
+          class="worker-chart__elsewhere-pill"
+          :data-count="controller.allActiveCount"
+          type="button"
+          :aria-label="`${controller.allActiveCount} active elsewhere`"
+          title="Show all active agents"
+          @click="controller.showAllActive()"
+        >
+          <span class="worker-chart__elsewhere-count" aria-hidden="true">{{ controller.allActiveCount }}</span>
+          <span class="worker-chart__elsewhere-label">{{ controller.allActiveCount }} active elsewhere</span>
+        </button>
         <div
           :ref="controller.tree"
           class="worker-chart__tree"
@@ -89,6 +102,7 @@
           <button
             v-if="controller.completedCount > 0"
             class="worker-chart__completed-toggle"
+            :data-count="controller.completedCount"
             type="button"
             :style="{ top: `${controller.completedSectionTop}px` }"
             :aria-expanded="controller.completedIsExpanded"
@@ -166,6 +180,8 @@ const props = defineProps<{
   root: WorkerChartAgent | null;
   /** Grouped live activity across every chat. */
   allActiveRoot?: WorkerChartAgent | null;
+  /** Stable identity of the chat whose tree is shown in This chat scope. */
+  threadId?: string;
   /** Key-deduplicated live/actionable count across Sulla. */
   allActiveCount?: number;
   /** Measured width of the chat column; below 900 px the chart becomes a compact rail. */
@@ -183,6 +199,7 @@ const emit = defineEmits<{
 }>();
 const sources: WorkerChartControllerSources = {
   root: computed(() => props.root),
+  threadId: computed(() => props.threadId),
   allActiveRoot: computed(() => props.allActiveRoot),
   allActiveCount: computed(() => props.allActiveCount),
   scopeInfoProvided: computed(() => props.allActiveCount !== undefined || props.allActiveRoot !== undefined),

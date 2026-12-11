@@ -71,12 +71,23 @@
               />
               <SearchBar />
 
-              <EmptyState
-                v-if="!hasTranscript && !chartRoot && allActiveCount === 0"
-                :suggestions="suggestions"
-                @pick="onSuggestion"
-              />
-              <Transcript v-if="hasTranscript || chartRoot || allActiveCount > 0" :reporting-level="reportingLevel">
+              <template v-if="!hasTranscript">
+                <EmptyState :suggestions="suggestions" @pick="onSuggestion" />
+                <WorkerChart
+                  v-if="chartRoot || allActiveCount > 0"
+                  :root="chartRoot"
+                  :all-active-root="allActiveRoot"
+                  :all-active-count="allActiveCount"
+                  :chat-column-width="chatColumnWidth"
+                  :snippet-tick="snippetTick"
+                  :action-blips="actionBlips"
+                  :now="activityNow"
+                  :thread-id="subAgentParentThreadId"
+                  @open-agent="openChartAgent"
+                  @open-browser="openChartBrowser"
+                />
+              </template>
+              <Transcript v-else :reporting-level="reportingLevel">
                 <!-- The worker chart lives inside the transcript's scroll area, sticky on the right. -->
                 <template v-if="chartRoot || allActiveCount > 0" #aside>
                   <WorkerChart
@@ -87,6 +98,7 @@
                     :snippet-tick="snippetTick"
                     :action-blips="actionBlips"
                     :now="activityNow"
+                    :thread-id="subAgentParentThreadId"
                     @open-agent="openChartAgent"
                     @open-browser="openChartBrowser"
                   />
@@ -211,6 +223,7 @@ import { asThreadId, type ThreadId } from './types/chat';
  */
 interface HistoryRecord {
   id:             string;
+  backend_thread_id?: string;
   type:           string;
   title:          string;
   thread_id?:     string;
@@ -505,6 +518,7 @@ const threadAgentActivity = useThreadAgentActivity({
   snapshot: agentStateClient.snapshot,
   threadId: subAgentParentThreadId,
   decisions: chatDecisionStore.decisions,
+  resolveThreadTitle,
   // The primary agent's own tool calls and steps come from this chat's transcript.
   transcript: controller.messages,
   primaryAgentName: computed(() => {
@@ -676,6 +690,13 @@ const allThreads = computed<Thread[]>(() => {
   return out.sort((a, b) => Number(pinnedIds.has(b.id)) - Number(pinnedIds.has(a.id)) || b.updatedAt - a.updatedAt);
 });
 
+function resolveThreadTitle(threadId: string): string | undefined {
+  const thread = allThreads.value.find(candidate => candidate.backendThreadId === threadId || candidate.id === threadId);
+  const history = recentHistory.value.find(candidate => candidate.backend_thread_id === threadId ||
+    candidate.thread_id === threadId || candidate.id === threadId);
+  return thread?.title?.trim() || history?.title?.trim() || undefined;
+}
+
 const suggestions = Object.freeze([
   'What\'s on my calendar today?',
   'Summarize my unread emails',
@@ -808,7 +829,7 @@ function updateChatColumnWidth(): void {
 }
 // The chart sits in the transcript's right gutter from 900px up; below that it is
 // WorkerChart's 24px overlay rail and the messages keep the full width.
-const chartInGutter = computed(() => (hasTranscript.value || Boolean(chartRoot.value) || allActiveCount.value > 0) &&
+const chartInGutter = computed(() => hasTranscript.value &&
   (Boolean(chartRoot.value) || allActiveCount.value > 0) && chatColumnWidth.value >= 900);
 onMounted(() => {
   updateChatColumnWidth();
@@ -826,6 +847,16 @@ onBeforeUnmount(() => {
 });
 
 async function openChartAgent({ agentId }: { agentId: string }): Promise<void> {
+  if (agentId.startsWith('chat:')) {
+    const targetThreadId = agentId.slice('chat:'.length);
+    if (targetThreadId === 'all-active' || targetThreadId === subAgentParentThreadId.value || targetThreadId === controller.thread.value.id) {
+      mainRef.value?.querySelector<HTMLTextAreaElement>('.composer-wrap textarea')?.focus();
+    } else if (targetThreadId !== 'other') {
+      await onActivate(targetThreadId as ThreadId);
+    }
+    return;
+  }
+
   const snapshotRows = agentStateClient.snapshot.value.rows;
   const row = snapshotRows.find(candidate => candidate.key === agentId);
   if (!row) {
@@ -834,14 +865,19 @@ async function openChartAgent({ agentId }: { agentId: string }): Promise<void> {
     return;
   }
 
-  if (!row.canOpen) return;
   const parent = row.parentJobId !== null && row.parentTaskIndex !== null
     ? snapshotRows.find(candidate => candidate.jobId === row.parentJobId && candidate.taskIndex === row.parentTaskIndex)
     : undefined;
   const parentThreadId = row.parentThreadId || parent?.threadId || row.rootThreadId || subAgentParentThreadId.value;
-  if (!parentThreadId) return;
-  const opened = await ipcRenderer.invoke('agents:open-job-in-tab' as any, row.jobId, parentThreadId, row.taskIndex).catch(() => false);
-  if (!opened) console.warn('[ChatPage] WorkerChart could not open agent tab', row.key);
+  if (row.canStop && parentThreadId) {
+    const opened = await ipcRenderer.invoke('agents:open-job-in-tab' as any, row.jobId, parentThreadId, row.taskIndex).catch(() => false);
+    if (opened) return;
+  }
+  if (row.threadId) {
+    await onActivate(row.threadId as ThreadId);
+    return;
+  }
+  if (row.canStop) console.warn('[ChatPage] WorkerChart could not open agent tab', row.key);
 }
 
 async function openChartBrowser(identity: { jobId: string; taskIndex: number }): Promise<void> {

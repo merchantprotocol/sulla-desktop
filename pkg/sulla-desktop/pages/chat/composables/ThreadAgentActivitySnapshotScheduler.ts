@@ -51,8 +51,15 @@ export class ThreadAgentActivitySnapshotScheduler {
     const scopedChanged = this.rowsChanged(rows);
     const globalChanged = this.rowsDiffer(this.globalActiveRows, this.publishedGlobalActiveRows);
     const globalIdentityChanged = this.activeIdentityChanged(this.globalActiveRows, this.publishedGlobalActiveRows);
+    const publishImmediately = threadChanged || (scopedChanged && !this.scopedWorking) || globalIdentityChanged ||
+      (!this.hasWorkingRows() && globalChanged);
+    if (publishImmediately) {
+      this.publish(rows, true);
+      this.syncTimer();
+      return;
+    }
     if (this.hasWorkingRows()) {
-      if (threadChanged || this.timer === null || globalIdentityChanged) this.publish(rows, true);
+      if (this.timer === null) this.publish(rows, true);
       this.syncTimer();
       return;
     }

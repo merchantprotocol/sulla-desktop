@@ -43,6 +43,21 @@ export class ThreadAgentActivityPresenter {
   /** Row baselines survive scope switches so returning to a chat never re-bins old counts. */
   static readonly maxTrackedRows = 1_000;
 
+  /** Returns only decision-backed rows that need human attention, without constructing a tree or changing presenter state. */
+  static actionableRowKeys(snapshot: AgentStateSnapshot, now = Date.now(), decisions: readonly DecisionRecord[] = []): Set<string> {
+    const actionable = decisions.filter(decision => DecisionAttention.active(decision, now) && DecisionAttention.humanActionable(decision, now));
+    if (!actionable.length) return new Set();
+    const decisionIds = new Set(actionable.map(decision => decision.id));
+    const decisionThreads = new Set(actionable.map(decision => decision.conversationId));
+    const uniqueRows = new Map(snapshot.rows.map(row => [row.key, row]));
+    const keys = new Set<string>();
+    for (const row of uniqueRows.values()) {
+      if (row.state === 'failed') continue;
+      if (decisionThreads.has(row.threadId ?? '') || (row.decisionIds ?? []).some(id => decisionIds.has(id))) keys.add(row.key);
+    }
+    return keys;
+  }
+
   /** The marker the worker chart draws for an agent; the Detailed trace reuses it so both point at the same agent. */
   static initials(agentId: string | null | undefined, fallback: string): string {
     const stableName = agentId?.trim() || fallback;
@@ -114,7 +129,6 @@ export class ThreadAgentActivityPresenter {
     const candidates = [...uniqueRows.values()].map(row => ({ row,
       needsYou: decisionThreads.has(row.threadId ?? '') || (row.decisionIds ?? []).some(id => decisionIds.has(id)) }));
     const activeRows = candidates.filter(({ row, needsYou }) => this.isNonTerminal(row.state) || (needsYou && row.state !== 'failed'));
-    const activeKeys = new Set(activeRows.map(({ row }) => row.key));
     const activeJobIds = new Set(activeRows.filter(({ row }) => this.isNonTerminal(row.state)).map(({ row }) => row.jobId));
     const treeRows = new Map(activeRows.map(({ row }) => [row.key, row]));
     for (const row of uniqueRows.values()) if (activeJobIds.has(row.jobId)) treeRows.set(row.key, row);
