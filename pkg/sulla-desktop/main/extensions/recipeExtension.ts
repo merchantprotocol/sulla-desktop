@@ -79,6 +79,7 @@ export class RecipeExtensionImpl implements Extension {
   protected _metadata: Promise<ExtensionMetadata> | undefined;
   protected _labels:   Promise<Record<string, string>> | undefined;
   protected _manifest: InstallationManifest | undefined;
+  protected _resolvedComposeProjectName: string | undefined;
 
   protected readonly MANIFEST_FILE = 'installation.yaml';
   protected readonly VERSION_FILE = 'version.txt';
@@ -995,11 +996,16 @@ export class RecipeExtensionImpl implements Extension {
     return { ...process.env as Record<string, string>, PATH: combined.join(path.delimiter) };
   }
 
-  /** Stable Compose identity, independent of the temporary compose-file name. */
-  protected get composeProjectName(): string {
+  /** Stable Compose identity for recipes installed after project-name persistence was added. */
+  protected get stableComposeProjectName(): string {
     const slug = this.id.toLowerCase().replace(/[^a-z0-9_-]/g, '-').replace(/[-_]+$/g, '').slice(0, 54);
 
     return `sulla-${ slug || 'recipe' }`;
+  }
+
+  /** Reuse a persisted legacy project name when upgrading an existing recipe. */
+  protected get composeProjectName(): string {
+    return this._resolvedComposeProjectName ?? this.stableComposeProjectName;
   }
 
   protected get composeSpawnEnv(): Record<string, string> {
@@ -1074,11 +1080,13 @@ export class RecipeExtensionImpl implements Extension {
   }
 
   protected async readComposeConfiguration(composePath: string): Promise<Record<string, any>> {
-    try {
-      return yaml.parse(await fs.promises.readFile(composePath, 'utf-8')) as Record<string, any> ?? {};
-    } catch {
-      return {};
-    }
+    const raw = await fs.promises.readFile(composePath, 'utf-8');
+    // Ownership discovery needs literal Compose keys, not user secrets. Replace
+    // template values with a YAML-safe sentinel instead of resolving credentials.
+    const sanitized = raw.replace(/\{\{\s*[^}]+?\s*\}\}/g, '__SULLA_RECIPE_TEMPLATE__');
+    const configuration = yaml.parse(sanitized) as Record<string, any> | undefined;
+
+    return configuration && typeof configuration === 'object' ? configuration : {};
   }
 
   protected async listDockerResourceNames(resource: 'container' | 'volume', filters: string[]): Promise<string[]> {
@@ -1097,11 +1105,21 @@ export class RecipeExtensionImpl implements Extension {
     return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   }
 
-  protected async listRecipeComposeContainers(composePath: string): Promise<{ ids: string[]; projects: string[] }> {
+  protected async listRecipeComposeContainers(composePath: string): Promise<{ ids: string[]; projects: string[]; exclusiveProjects: string[] }> {
     const configuration = await this.readComposeConfiguration(composePath);
-    const explicitNames = Object.values(configuration.services ?? {})
+    const services = configuration.services ?? {};
+    const serviceNames = new Set(Object.keys(services));
+    const serviceImages = new Map<string, string>();
+
+    for (const [name, service] of Object.entries(services) as [string, any][]) {
+      if (typeof service?.image === 'string') {
+        serviceImages.set(name, service.image);
+      }
+    }
+    const explicitNames = Object.values(services)
       .map((service: any) => service?.container_name)
-      .filter((name: unknown): name is string => typeof name === 'string' && name.length > 0 && !name.includes('$') && !name.includes('{{'));
+      .filter((name: unknown): name is string => typeof name === 'string' && name.length > 0 &&
+        !name.includes('$') && !name.includes('__SULLA_RECIPE_TEMPLATE__'));
     const ids = new Set(await this.listDockerResourceNames('container', ['label=com.docker.compose.project']));
     const projects = new Set<string>();
 
@@ -1124,29 +1142,46 @@ export class RecipeExtensionImpl implements Extension {
     }
 
     if (ids.size === 0) {
-      return { ids: [], projects: [...projects] };
+      return { ids: [], projects: [...projects], exclusiveProjects: [] };
     }
 
     const inspection = await this.runDockerCommand([
-      'inspect', '--format', '{{.Id}} {{.Name}} {{json .Config.Labels}}', ...ids,
+      'inspect', '--format', '{{.Id}}\t{{.Name}}\t{{json .Config.Labels}}\t{{.Config.Image}}', ...ids,
     ]);
-    const containers: { id: string; name: string; labels: Record<string, string> }[] = [];
+    const containers: { id: string; name: string; labels: Record<string, string>; image: string; owned: boolean; exclusiveOwnership: boolean }[] = [];
+    let inspectionComplete = true;
 
     for (const row of inspection.split(/\r?\n/).filter(Boolean)) {
-      const separator = row.indexOf(' ');
-      const labelsSeparator = row.indexOf(' ', separator + 1);
+      const [id, name, rawLabels, image] = row.split('\t');
 
-      if (separator === -1 || labelsSeparator === -1) {
+      if (!id || !name || !rawLabels || !image) {
+        inspectionComplete = false;
         continue;
       }
 
       try {
-        const labels = JSON.parse(row.slice(labelsSeparator + 1)) as Record<string, string> | null;
+        const labels = JSON.parse(rawLabels) as Record<string, string> | null;
 
-        containers.push({ id: row.slice(0, separator), name: row.slice(separator + 1, labelsSeparator), labels: labels ?? {} });
+        if (!labels || typeof labels !== 'object') {
+          inspectionComplete = false;
+          continue;
+        }
+
+        containers.push({
+          id,
+          name,
+          labels,
+          image,
+          owned:  false,
+          exclusiveOwnership: false,
+        });
       } catch {
-        // Ignore malformed label output; other ownership signals still apply.
+        inspectionComplete = false;
       }
+    }
+
+    if (containers.length !== ids.size) {
+      inspectionComplete = false;
     }
 
     const composeFiles = (labels: Record<string, string>) => (labels['com.docker.compose.project.config_files'] ?? '')
@@ -1172,7 +1207,18 @@ export class RecipeExtensionImpl implements Extension {
       const configMatches = composeFiles(container.labels).some(file => pathMatches(file, composePath) ||
         (path.resolve(path.dirname(file)) === directory && path.basename(file).startsWith('.sulla-compose-')));
       const nameMatches = explicitNames.includes(container.name.replace(/^\/+/, '')) && Boolean(project);
-      const owned = container.labels[RECIPE_OWNERSHIP_LABEL] === this.id || workingDirectoryMatches || configMatches || nameMatches;
+      const serviceName = container.labels['com.docker.compose.service'];
+      const expectedImage = serviceName ? serviceImages.get(serviceName) : undefined;
+      const imageMatches = Boolean(expectedImage && !expectedImage.includes('$') &&
+        !expectedImage.includes('__SULLA_RECIPE_TEMPLATE__') && container.image === expectedImage);
+      const generatedNameMatches = Boolean(project && serviceName && serviceNames.has(serviceName) &&
+        imageMatches &&
+        new RegExp(`^/?${ this.escapeDockerNameFilter(project) }[-_]${ this.escapeDockerNameFilter(serviceName) }[-_]\\d+$`).test(container.name));
+      const exclusiveOwnership = container.labels[RECIPE_OWNERSHIP_LABEL] === this.id || workingDirectoryMatches || configMatches || nameMatches;
+      const owned = exclusiveOwnership || generatedNameMatches;
+
+      container.owned = owned;
+      container.exclusiveOwnership = exclusiveOwnership;
 
       if (owned) {
         targetIds.add(container.id);
@@ -1182,21 +1228,29 @@ export class RecipeExtensionImpl implements Extension {
       }
     }
 
-    // Once a project has been identified from its ownership label, working
-    // directory, compose file or legacy explicit name, remove every service in it.
+    // A shared legacy project (commonly the temp directory's default name) can
+    // contain multiple recipes. Expand only when every inspected container in
+    // that project independently proves ownership by this recipe.
+    const exclusiveProjects = [...projects].filter(project => {
+      const projectContainers = containers.filter(container => container.labels['com.docker.compose.project'] === project);
+
+      return inspectionComplete && projectContainers.length > 0 && projectContainers.every(container => container.exclusiveOwnership);
+    });
+
     for (const container of containers) {
-      if (projects.has(container.labels['com.docker.compose.project'])) {
+      if (exclusiveProjects.includes(container.labels['com.docker.compose.project'])) {
         targetIds.add(container.id);
       }
     }
 
-    return { ids: [...targetIds], projects: [...projects] };
+    return { ids: [...targetIds], projects: [...projects], exclusiveProjects };
   }
 
-  protected async listRecipeComposeVolumes(projects: string[], composePath: string): Promise<string[]> {
+  protected async listRecipeComposeVolumes(projects: string[], composePath: string, containerIds: string[]): Promise<string[]> {
     const configuration = await this.readComposeConfiguration(composePath);
     const externalNames = new Set<string>();
     const explicitNames = new Set<string>();
+    const declaredVolumeKeys = new Set<string>();
 
     for (const [key, volume] of Object.entries(configuration.volumes ?? {}) as [string, any][]) {
       const name = typeof volume?.external?.name === 'string' ? volume.external.name :
@@ -1204,25 +1258,127 @@ export class RecipeExtensionImpl implements Extension {
 
       if (volume?.external) {
         externalNames.add(name);
-      } else if (typeof volume?.name === 'string') {
-        explicitNames.add(volume.name);
+      } else {
+        declaredVolumeKeys.add(key);
+        if (typeof volume?.name === 'string' && !volume.name.includes('$') && !volume.name.includes('__SULLA_RECIPE_TEMPLATE__')) {
+          explicitNames.add(volume.name);
+        }
       }
     }
 
     const names = new Set(await this.listDockerResourceNames('volume', [`label=${ RECIPE_OWNERSHIP_LABEL }=${ this.id }`]));
 
-    for (const project of projects) {
-      for (const name of await this.listDockerResourceNames('volume', [`label=com.docker.compose.project=${ project }`])) {
-        names.add(name);
-      }
-    }
     for (const name of explicitNames) {
       for (const volumeName of await this.listDockerResourceNames('volume', [`name=^${ this.escapeDockerNameFilter(name) }$`])) {
         names.add(volumeName);
       }
     }
 
-    return [...names].filter(name => !externalNames.has(name));
+    // Stable project labels are unique to this recipe's new installs. Do not
+    // select volumes by a legacy project label: old releases could put several
+    // recipes under the same temp-directory project.
+    for (const key of declaredVolumeKeys) {
+      for (const name of await this.listDockerResourceNames('volume', [
+        `label=com.docker.compose.project=${ this.stableComposeProjectName }`,
+        `label=com.docker.compose.volume=${ key }`,
+      ])) {
+        names.add(name);
+      }
+    }
+
+    // Legacy Compose volumes are named <project>_<volumeKey>. Restrict these
+    // candidates to keys declared by this recipe; project labels alone are not
+    // enough to establish ownership in a shared project.
+    for (const project of projects) {
+      for (const key of declaredVolumeKeys) {
+        const volumeName = `${ project }_${ key }`;
+
+        for (const name of await this.listDockerResourceNames('volume', [`name=^${ this.escapeDockerNameFilter(volumeName) }$`])) {
+          names.add(name);
+        }
+      }
+    }
+
+    const removalIds = new Set(containerIds);
+    const ownedNames: string[] = [];
+
+    for (const name of names) {
+      if (externalNames.has(name)) {
+        continue;
+      }
+
+      const mountedBy = await this.listDockerResourceNames('container', [`volume=${ name }`]);
+
+      if (mountedBy.some(id => !removalIds.has(id))) {
+        sullaLog({ topic: 'extensions', level: 'warn', message: `Keeping recipe volume ${ name } for ${ this.id }; another container still uses it` });
+        continue;
+      }
+
+      ownedNames.push(name);
+    }
+
+    return ownedNames;
+  }
+
+  protected async readPersistedComposeProjectName(): Promise<string | undefined> {
+    try {
+      const state = JSON.parse(await fs.promises.readFile(path.join(this.dir, this.RUNNING_STATE), 'utf-8')) as { composeProjectName?: unknown };
+      const name = state?.composeProjectName;
+
+      return typeof name === 'string' && /^[a-z0-9][a-z0-9_-]*$/i.test(name) ? name : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  protected async persistComposeProjectName(name: string): Promise<void> {
+    const state = await this.getRunningState();
+
+    await fs.promises.writeFile(
+      path.join(this.dir, this.RUNNING_STATE),
+      JSON.stringify({ state, composeProjectName: name }),
+      'utf-8',
+    );
+  }
+
+  protected async resolveComposeProjectName(
+    composePath: string,
+    existingContainers?: { ids: string[]; projects: string[]; exclusiveProjects: string[] },
+  ): Promise<string> {
+    if (this._resolvedComposeProjectName) {
+      if (await this.readPersistedComposeProjectName() !== this._resolvedComposeProjectName) {
+        await this.persistComposeProjectName(this._resolvedComposeProjectName);
+      }
+
+      return this._resolvedComposeProjectName;
+    }
+
+    const persisted = await this.readPersistedComposeProjectName();
+
+    if (persisted) {
+      this._resolvedComposeProjectName = persisted;
+
+      return persisted;
+    }
+
+    const containers = existingContainers ?? await this.listRecipeComposeContainers(composePath);
+    const projects = [...new Set(containers.projects)];
+    let selected: string;
+
+    if (projects.length > 1) {
+      throw new Error(`Recipe ${ this.id } has containers in multiple Compose projects (${ projects.join(', ') }); refusing to switch project names`);
+    }
+
+    if (projects.length === 1) {
+      selected = projects[0];
+    } else {
+      selected = this.stableComposeProjectName;
+    }
+
+    this._resolvedComposeProjectName = selected;
+    await this.persistComposeProjectName(selected);
+
+    return selected;
   }
 
   /**
@@ -1305,6 +1461,7 @@ export class RecipeExtensionImpl implements Extension {
     // Resolve {{secrets}} in the compose file in-memory — never written permanently to disk.
     const composeFile = this._manifest?.compose?.composeFile || 'docker-compose.yml';
     const permanentComposePath = path.join(this.dir, composeFile);
+    await this.resolveComposeProjectName(permanentComposePath);
     const tempComposePath = await this.resolveComposeToTemp();
     const isTempFile = tempComposePath !== permanentComposePath;
 
@@ -1358,11 +1515,14 @@ export class RecipeExtensionImpl implements Extension {
       return;
     }
 
-    const resolved = this.resolveCommand(cmd);
+    const composeFile = manifest.compose?.composeFile || 'docker-compose.yml';
+    let resolved = this.resolveCommand(cmd);
 
     sullaLog({ topic: 'extensions', level: 'info', message: `Stopping ${ this.id }`, data: { command: resolved, cwd: this.dir } });
 
     try {
+      await this.resolveComposeProjectName(path.join(this.dir, composeFile));
+      resolved = this.resolveCommand(cmd);
       const { stdout, stderr } = await spawnFile('/bin/sh', ['-c', resolved], { stdio: 'pipe', cwd: this.dir, env: this.composeSpawnEnv });
 
       if (stdout) {
@@ -1396,6 +1556,10 @@ export class RecipeExtensionImpl implements Extension {
       return;
     }
 
+    const composeFile = manifest.compose?.composeFile || 'docker-compose.yml';
+
+    await this.resolveComposeProjectName(path.join(this.dir, composeFile));
+
     const resolved = this.resolveCommand(cmd);
 
     sullaLog({ topic: 'extensions', level: 'info', message: `Restarting ${ this.id }`, data: { command: resolved, cwd: this.dir } });
@@ -1418,9 +1582,11 @@ export class RecipeExtensionImpl implements Extension {
       return 'unknown';
     }
 
+    const composeFile = manifest.compose?.composeFile || 'docker-compose.yml';
     const resolved = this.resolveCommand(cmd);
 
     try {
+      await this.resolveComposeProjectName(path.join(this.dir, composeFile));
       const result = await spawnFile('/bin/sh', ['-c', resolved], { stdio: 'pipe', cwd: this.dir, env: this.composeSpawnEnv });
 
       return (result as any).stdout?.toString?.() ?? 'running';
@@ -1444,11 +1610,17 @@ export class RecipeExtensionImpl implements Extension {
     const composePath = path.join(this.dir, composeFile);
     const cleanupErrors: string[] = [];
     let projects: string[] = [];
+    let exclusiveProjects: string[] = [];
+    let containerIds: string[] = [];
+    let containerDiscovery: { ids: string[]; projects: string[]; exclusiveProjects: string[] } | undefined;
 
     try {
       const containers = await this.listRecipeComposeContainers(composePath);
 
+      containerDiscovery = containers;
       projects = containers.projects;
+      exclusiveProjects = containers.exclusiveProjects;
+      containerIds = containers.ids;
       if (containers.ids.length > 0) {
         // Give services a graceful stop; force-removal below is the fallback.
         try {
@@ -1466,7 +1638,14 @@ export class RecipeExtensionImpl implements Extension {
 
     if (deleteData) {
       try {
-        const volumes = await this.listRecipeComposeVolumes(projects, composePath);
+        if (!containerDiscovery) {
+          throw new Error('container ownership discovery failed; skipping volume removal');
+        }
+
+        const persistedProject = projects.length === 0 ? await this.readPersistedComposeProjectName() : undefined;
+        const volumeProjects = [...new Set([...projects, persistedProject])].filter((project): project is string => Boolean(project));
+
+        const volumes = await this.listRecipeComposeVolumes(volumeProjects, composePath, containerIds);
 
         if (volumes.length > 0) {
           await this.runDockerCommand(['volume', 'rm', ...volumes]);
@@ -1484,9 +1663,9 @@ export class RecipeExtensionImpl implements Extension {
       throw new Error(`Failed to uninstall ${ this.id }; Docker cleanup failed (${ cleanupErrors.join('; ') })`);
     }
 
-    // Preserve the previous best-effort image cleanup, targeted to every
-    // discovered legacy project. Container/volume cleanup above is authoritative.
-    for (const project of projects) {
+    // Compose down can remove other recipes' containers when both recipes use
+    // the same legacy project. Only run it for projects proven exclusive above.
+    for (const project of exclusiveProjects) {
       try {
         await this.runDockerCommand([
           'compose', '--project-name', project, '--file', composePath, 'down', '--rmi', 'all', '--remove-orphans',
@@ -1497,7 +1676,7 @@ export class RecipeExtensionImpl implements Extension {
       }
     }
 
-    // Remove extension directory contents, always preserving data/
+    // Remove extension directory contents, preserving data/ unless requested.
     try {
       const entries = await fs.promises.readdir(this.dir);
 
@@ -1522,7 +1701,7 @@ export class RecipeExtensionImpl implements Extension {
       application: { extensions: { installed: { [this.id]: undefined } } },
     });
 
-    sullaLog({ topic: 'extensions', level: 'info', message: `Recipe extension ${ this.id } uninstalled. Containers removed. Local data/ preserved.${ deleteData ? ' Docker volumes removed.' : ' Docker volumes kept.' }` });
+    sullaLog({ topic: 'extensions', level: 'info', message: `Recipe extension ${ this.id } uninstalled. Containers removed. Local data/ ${ deleteData ? 'removed' : 'preserved' }.${ deleteData ? ' Docker volume cleanup finished.' : ' Docker volumes kept.' }` });
 
     return true;
   }
@@ -1563,6 +1742,9 @@ export class RecipeExtensionImpl implements Extension {
     sullaLog({ topic: 'extensions', level: 'info', message: `Shutdown: stopping ${ this.id } for clean container shutdown` });
 
     try {
+      const composeFile = manifest.compose?.composeFile || 'docker-compose.yml';
+
+      await this.resolveComposeProjectName(path.join(this.dir, composeFile));
       await spawnFile('/bin/sh', ['-c', this.resolveCommand(cmd)], { stdio: 'pipe', cwd: this.dir, env: this.composeSpawnEnv });
       sullaLog({ topic: 'extensions', level: 'info', message: `Shutdown: ${ this.id } containers stopped cleanly` });
     } catch (err: any) {
@@ -1573,14 +1755,18 @@ export class RecipeExtensionImpl implements Extension {
   // ─── Running State Persistence ──────────────────────────────────────
 
   /**
-   * Save the desired running state ('running' | 'stopped') to disk.
-   * This is read on next app launch to decide whether to auto-start.
+   * Save the desired running state and selected Compose project to disk.
+   * This is read on next app launch to decide whether to auto-start; the reader
+   * remains compatible with the earlier plain-text state format.
    */
   protected async saveRunningState(state: 'running' | 'stopped'): Promise<void> {
     try {
       await fs.promises.writeFile(
         path.join(this.dir, this.RUNNING_STATE),
-        state,
+        JSON.stringify({
+          state,
+          ...(this._resolvedComposeProjectName ? { composeProjectName: this._resolvedComposeProjectName } : {}),
+        }),
         'utf-8',
       );
     } catch (ex) {
@@ -1594,10 +1780,21 @@ export class RecipeExtensionImpl implements Extension {
    */
   async getRunningState(): Promise<'running' | 'stopped'> {
     try {
-      const state = (await fs.promises.readFile(
+      const stored = (await fs.promises.readFile(
         path.join(this.dir, this.RUNNING_STATE),
         'utf-8',
       )).trim();
+      let state = stored;
+
+      try {
+        const parsed = JSON.parse(stored) as { state?: unknown };
+
+        if (parsed && typeof parsed === 'object' && typeof parsed.state === 'string') {
+          state = parsed.state;
+        }
+      } catch {
+        // Earlier releases stored the state as the plain text "running" or "stopped".
+      }
 
       return state === 'stopped' ? 'stopped' : 'running';
     } catch {
