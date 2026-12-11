@@ -419,6 +419,7 @@ describe('backend chat-heartbeat dispatch', () => {
     let runWaitTimeout: ReturnType<typeof setTimeout> | undefined;
     vi.useRealTimers();
     try {
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
       await Promise.race([
         Promise.allSettled(dispatchedRuns),
         new Promise<never>((_, reject) => {
@@ -442,3 +443,4 @@ describe('backend chat-heartbeat dispatch', () => {
     expect(enqueueAgentCompletionQuietly(channel, threadId, completion)).toBe(false);
   });
 });
+
