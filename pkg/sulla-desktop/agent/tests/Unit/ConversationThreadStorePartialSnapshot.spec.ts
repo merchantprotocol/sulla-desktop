@@ -7,7 +7,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 // The restore scenarios below drive the real renderer chat; its IPC is never reached (the store is called directly).
 vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: vi.fn(() => Promise.resolve()), on: vi.fn(), removeListener: vi.fn() } }));
 
-import { loadThreadStateWith, saveThreadStateWith } from '@pkg/agent/database/models/ConversationThreadStore';
+import { loadThreadStateWith, saveThreadDeltaWith, saveThreadStateWith, type ChatThreadDelta } from '@pkg/agent/database/models/ConversationThreadStore';
 import { ChatController } from '@pkg/pages/chat/controller/ChatController';
 import { RestoringThreadPersister } from '@pkg/pages/chat/services/RestoringThreadPersister';
 import { ThreadDbRestore } from '@pkg/pages/chat/services/ThreadDbRestore';
@@ -102,7 +102,14 @@ function storedThread(id: string) {
 function restoringTab(id: string, deadlineMs = 60_000) {
   let writes: Promise<unknown> = Promise.resolve();
   const store = {
-    loadAsync: () => new Promise<ThreadState | null>(() => undefined),
+    loadPageAsync: (): ReturnType<ConstructorParameters<typeof ThreadDbRestore>[0]['store']['loadPageAsync']> => new Promise(() => undefined),
+    saveDelta: (delta: ChatThreadDelta, acknowledge: () => void) => {
+      const json = JSON.parse(JSON.stringify(delta));
+      writes = writes.then(async() => {
+        await db.transaction(client => saveThreadDeltaWith(client, id, json));
+        acknowledge();
+      });
+    },
     save:      (state: ThreadState) => {
       const json = JSON.parse(JSON.stringify(state));
       writes = writes.then(() => db.transaction(client => saveThreadStateWith(client, id, json)));
@@ -115,7 +122,7 @@ function restoringTab(id: string, deadlineMs = 60_000) {
   // What the page does on its own during the read: a live reply arrives, the selector normalises the model.
   chat.appendMessage({ id: asMessageId('live'), kind: 'sulla', createdAt: 3, text: 'live' } as any);
   chat.switchModel({ id: '', name: 'Default', tier: 'hosted', ctx: '' });
-  return { chat, restore, written: () => writes };
+  return { chat, restore, written: () => { chat.flushPersistence(); return writes } };
 }
 
 describe('saves from a restore that never read the stored settings (real SQL)', () => {
