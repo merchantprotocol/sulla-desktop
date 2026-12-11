@@ -638,9 +638,23 @@ function onListingFilter(key: 'topic' | 'type', value: string) {
 
 async function onInstall(id: string, includeDependencies = false) {
   const row = mp.templates.value.find(t => t.id === id) ?? mp.detail.value?.row;
-  const overwrite = !!row && mp.installStateFor(row) === 'update';
-  const replaces = overwrite && row ? mp.installedEntryFor(row)?.templateId : undefined;
-  const result = await (includeDependencies ? mp.installAll(id, { overwrite, replaces }) : mp.install(id, { overwrite, replaces }));
+  const isUpdate = !!row && mp.installStateFor(row) === 'update';
+  const replaces = isUpdate && row ? mp.installedEntryFor(row)?.templateId : undefined;
+  const install = (overwrite: boolean) => includeDependencies
+    ? mp.installAll(id, { overwrite, replaces })
+    : mp.install(id, { overwrite, replaces });
+  let result = await install(false);
+  if (result?.localEditKept) {
+    const details = result.warnings?.[0];
+    if (result.overwriteBlocked) {
+      window.alert(details || `The Marketplace version was not applied to ${ result.name }; the current database edit cannot be preserved in Files history yet.`);
+      return;
+    }
+    const message = result.confirmationMessage ?? `You edited ${ result.name } locally. Replace your edit with the Marketplace version? Your edit stays in Files history.`;
+    const confirmation = result.confirmationMessage ? message : details ? `${ message }\n\n${ details }` : message;
+    if (!window.confirm(confirmation)) return;
+    result = await install(true);
+  }
   if (result) {
     if (result.localEditKept) {
       window.alert(result.warnings?.[0] || `Local edit kept for ${ result.name }; the Marketplace version was not applied.`);
