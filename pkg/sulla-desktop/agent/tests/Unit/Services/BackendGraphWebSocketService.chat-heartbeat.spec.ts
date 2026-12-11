@@ -387,7 +387,7 @@ describe('backend chat-heartbeat dispatch', () => {
     expect(f.delivered).not.toHaveBeenCalled();
     const consumed: unknown[] = [];
     f.execute.mockImplementationOnce(async state => {
-      consumed.push(state.messages.at(-1)?.metadata?.completionEntries);
+      consumed.push(state.messages.flatMap((m: any) => m.metadata?.completionEntries ?? []));
       expect(f.delivered).not.toHaveBeenCalled();
       return state;
     });

@@ -345,8 +345,9 @@ describe('authoritative live agent state', () => {
     expect(history).not.toHaveBeenCalled();
     // A live read must not evict terminal jobs it never looked at.
     expect(cache.jobs.has('old')).toBe(true);
-    // A cached job that is no longer live in the database is dropped.
+    // A cached job that is no longer live in the database is dropped after a write invalidates the live snapshot.
     cache.jobs.set('gone', job('gone', [task()]));
+    states.touch();
     await states.refreshLive();
     expect(cache.jobs.has('gone')).toBe(false);
   });
@@ -377,6 +378,7 @@ describe('authoritative live agent state', () => {
     expect(read).toHaveBeenCalledTimes(1);
     release(durable);
     expect(await first).toEqual(await second);
+    states.touch();
     await states.jobsBeforeReady();
     expect(read).toHaveBeenCalledTimes(2);
   });
@@ -397,7 +399,7 @@ describe('authoritative live agent state', () => {
     const history = vi.spyOn(store, 'allJobs');
     const write = vi.spyOn(store, 'replaceState');
     expect((await states.list(500))[0].status).toBe('completed');
-    expect(read).toHaveBeenCalledWith(100, true);
+    expect(read).toHaveBeenCalledWith(100, true, false);
     expect(cache.jobs.get('worker')?.tasks[0].prompt).toBe('keep this complete prompt');
     expect(history).not.toHaveBeenCalled();
     expect(write).not.toHaveBeenCalled();
@@ -410,12 +412,12 @@ describe('authoritative live agent state', () => {
     const older = job('old', [], { status: 'completed', createdAt: 2 });
     const read = vi.spyOn(store, 'jobsForList').mockResolvedValue([older, live, stale]);
     expect((await states.list(1, false)).map(job => job.jobId)).toEqual(['live']);
-    expect(read).toHaveBeenLastCalledWith(1, false);
+    expect(read).toHaveBeenLastCalledWith(1, false, false);
     expect((await states.list(1, true)).map(job => job.jobId)).toEqual(['stale-running', 'live']);
     await states.list(Number.NaN);
-    expect(read).toHaveBeenLastCalledWith(25, true);
+    expect(read).toHaveBeenLastCalledWith(25, true, false);
     await states.list(2.9);
-    expect(read).toHaveBeenLastCalledWith(2, true);
+    expect(read).toHaveBeenLastCalledWith(2, true, false);
   });
 
   it('reuses one bounded lineage read across rapid refreshes for the same chat', async() => {

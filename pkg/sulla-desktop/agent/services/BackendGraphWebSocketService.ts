@@ -2743,7 +2743,11 @@ export class BackendGraphWebSocketService {
       // Keep completion claims owned while the graph runs. Active steers are
       // acknowledged by their provider-boundary callback; ordinary completion
       // inputs are committed only after the graph actually consumes them.
-      for (const entry of decisionTurn ? [] : this.claimedCompletionEntries(state, metadata)) {
+      for (const entry of decisionTurn ? [] : [
+        ...this.claimedCompletionEntries(state, metadata),
+        ...(separateCompletionInputs ? (regularCompletions ?? []) : []),
+        ...deferredStalls,
+      ]) {
         completionConsumption.recordInjected([entry]);
       }
       if (metadata?.source !== 'sub_agent_completion') setCompletionInboxStopped(channelId, threadId, false);
