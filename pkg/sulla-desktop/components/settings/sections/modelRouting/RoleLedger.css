@@ -28,14 +28,14 @@
 .ld-i { width: 14px; height: 14px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 
 /* A fixed effort column keeps every role's model boxes the same width, whatever levels a model offers. */
-.ld-grid { --eff: 480px; display: grid; grid-template-columns: 22px minmax(96px, 150px) minmax(170px, 1fr) var(--eff) 48px; gap: 0 12px; align-items: center; padding: 0 20px; }
+.ld-grid { --eff: 480px; display: grid; grid-template-columns: 34px minmax(96px, 150px) minmax(170px, 1fr) var(--eff) 48px; gap: 0 12px; align-items: center; padding: 0 20px; }
 .ld-colhead { height: 28px; font-size: 12px; color: var(--text-dim); border-bottom: 1px solid var(--border-subtle); background: var(--bg-surface-alt); }
 .ld-role { display: flex; align-items: center; gap: 12px; height: 36px; padding: 0 12px 0 20px; background: var(--bg-surface-hover); border-bottom: 1px solid var(--border-subtle); }
 .ld-role b { font-size: 14px; }
 .ld-users { flex: 1; min-width: 0; color: var(--text-dim); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ld-ghost { border: 0; background: none; color: var(--text-muted); font: inherit; font-size: 12.5px; border-radius: 6px; padding: 3px 8px; }
 .ld-ghost:hover { background: var(--bg-surface-hover); color: var(--text-primary); }
-.ld-sub { padding: 10px 20px 12px 54px; border-bottom: 1px solid var(--border-subtle); background: var(--bg-surface-alt); }
+.ld-sub { padding: 10px 20px 12px 66px; border-bottom: 1px solid var(--border-subtle); background: var(--bg-surface-alt); }
 .ld-sub p { margin: 6px 0 0; }
 .ld-row-wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 
@@ -45,6 +45,12 @@
 .ld-empty-t { grid-column: 2 / -1; }
 .ld-empty { margin: 0; color: color-mix(in srgb, var(--status-warning) 80%, var(--text-primary)); font-size: 12.5px; }
 .ld-ord { display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--bg-surface-hover); color: var(--text-muted); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.ld-grip { display: inline-flex; align-items: center; gap: 2px; padding: 2px 0; border: 0; background: transparent; color: var(--text-muted); cursor: grab; touch-action: none; }
+.ld-grip :deep(svg) { width: 12px; height: 14px; flex: none; }
+.ld-grip:hover { color: var(--text-primary); }
+.ld-line.drag { position: relative; z-index: 1; background: var(--bg-surface-hover); box-shadow: 0 4px 14px rgb(0 0 0 / 20%); }
+.ld-line.drag .ld-grip { cursor: grabbing; }
+.ld-role-rows.dragging .ld-line:not(.drag) { transition: transform 160ms ease; }
 .ld-prov b { display: block; font-weight: 600; }
 .ld-prov small { display: block; color: var(--text-dim); font-size: 11px; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ld-model-wrap { position: relative; min-width: 0; }
@@ -96,7 +102,7 @@ button.ld-opt:hover:not(:disabled) { background: var(--bg-surface-hover); }
 .ld-prob-row + .ld-prob-row { margin-top: 6px; }
 .ld-fix { height: 24px; padding: 0 9px; border: 0; border-radius: 6px; background: var(--status-warning); color: var(--bg-surface); font: inherit; font-size: 12px; font-weight: 600; }
 
-.ld-det { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 24px; padding: 4px 20px 14px 54px; border-bottom: 1px solid var(--border-subtle); background: var(--bg-surface-alt); }
+.ld-det { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 24px; padding: 4px 20px 14px 66px; border-bottom: 1px solid var(--border-subtle); background: var(--bg-surface-alt); }
 .ld-det h4 { margin: 8px 0 6px; font-size: 12px; font-weight: 600; color: var(--text-dim); }
 .ld-rules { display: grid; gap: 4px; }
 .ld-rules label { display: flex; align-items: center; gap: 8px; min-height: 26px; cursor: pointer; }

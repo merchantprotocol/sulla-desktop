@@ -12,12 +12,14 @@ import { describe, expect, it, vi } from 'vitest';
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
 
 import { ClaudeAssistantMessageStream, ClaudeCodeService } from '../../../languagemodels/ClaudeCodeService';
+import { BaseNode } from '../../../nodes/BaseNode';
 import type { CliTranscriptLogger } from '../../../languagemodels/CliTranscriptRecorder';
 import type { ConversationEvent } from '../../../services/SullaLogger';
 import {
   withProviderExecutionTransport,
   type ProviderExecutionTransport,
 } from '../../../languagemodels/ProviderExecutionTransport';
+import { stripProtocolTags } from '../../../utils/stripProtocolTags';
 
 class FixtureCliProcess extends EventEmitter {
   readonly stdin = new PassThrough();
@@ -65,7 +67,11 @@ class FixtureTranscriptLogger implements CliTranscriptLogger {
   }
 }
 
-async function replayCapturedFixture(filename: string): Promise<{ tokens: string[]; text: string; records: FixtureTranscriptLogger['records'] }> {
+async function replayCapturedFixture(
+  filename: string,
+  callbacks: Record<string, (...args: any[]) => void> = {},
+  throughChatStream = false,
+): Promise<{ tokens: string[]; text: string; records: FixtureTranscriptLogger['records'] }> {
   const fixture = readFileSync(new URL(`./fixtures/${ filename }`, import.meta.url), 'utf8').trim().split('\n');
   const process = new FixtureCliProcess(fixture);
   const transcriptLogger = new FixtureTranscriptLogger();
@@ -99,16 +105,34 @@ async function replayCapturedFixture(filename: string): Promise<{ tokens: string
   service.buildUserMessageContextPrefix = async() => '';
   service.usageRecorder.recordClaude = () => {};
   const tokens: string[] = [];
+  const messages = [
+    { role: 'system' as const, content: 'Synthetic stream-json test.' },
+    { role: 'user' as const, content: 'hi' },
+  ];
+  const streamCallbacks = {
+    ...callbacks,
+    onToken: (token: string) => {
+      tokens.push(token);
+      callbacks.onToken?.(token);
+    },
+  };
   const state = { metadata: {
     agentId: 'fixture-agent', threadId: 'synthetic-thread', conversationId: 'synthetic-thread',
     modelDecisionTask: { jobId: 'fixture-job', taskIndex: 4 },
   } };
-  const response = await withProviderExecutionTransport(transport, () => service.runClaude([
-    { role: 'system', content: 'Synthetic stream-json test.' },
-    { role: 'user', content: 'hi' },
-  ], { onToken: token => tokens.push(token) }, { conversationId: 'synthetic-thread', state }));
+  const response = await withProviderExecutionTransport(transport, () => throughChatStream
+    ? service.chatStream(messages, streamCallbacks as any, { conversationId: 'synthetic-thread', state })
+    : service.runClaude(messages, streamCallbacks, { conversationId: 'synthetic-thread', state }));
   await Promise.resolve();
-  return { tokens, text: response.text, records: transcriptLogger.records };
+  return { tokens, text: 'content' in response ? response.content : response.text, records: transcriptLogger.records };
+}
+
+function savedAssistantHistory(text: string): string[] {
+  const node = Object.create(BaseNode.prototype) as any;
+  node.id = 'synthetic-node';
+  const state = { metadata: { threadId: 'synthetic-thread' }, messages: [] as { role: string; content: string }[] };
+  node.appendResponse(state, text);
+  return state.messages.filter(message => message.role === 'assistant').map(message => message.content);
 }
 
 describe('ClaudeCodeService assistant message stream reconciliation', () => {
@@ -208,5 +232,42 @@ describe('ClaudeCodeService assistant message stream reconciliation', () => {
     expect(tokens.join('')).toBe('\n\nReady.');
     expect(text).toBe('\n\nReady.');
     expect(text.match(/Ready\./g)).toHaveLength(1);
+  });
+
+  it('retracts only an explicitly abandoned api_retry attempt through the saved assistant history', async() => {
+    // Captured from Claude Code 2.1.329 against a loopback Anthropic SSE stand-in, using --bare -p and a dummy key.
+    // The CLI emitted Ready., message_stop with abandoned_blocks, system/api_retry, then a successful Ready. response.
+    let visibleText = '';
+    let requestStartText = '';
+    const { tokens, text } = await replayCapturedFixture('ClaudeCodeService-api-retry-loopback.ndjson', {
+      onModelRequestStart: () => { requestStartText = visibleText; },
+      onStreamReset: () => { visibleText = requestStartText; },
+      onToken: token => { visibleText += token; },
+    }, true);
+
+    expect(tokens.join('')).toBe('Ready.Ready.');
+    expect(visibleText).toBe('Ready.');
+    expect(text).toBe('Ready.');
+    expect(savedAssistantHistory(text)).toEqual(['Ready.']);
+  });
+
+  it('preserves identical text from two successful messages without api_retry', async() => {
+    const { text } = await replayCapturedFixture('ClaudeCodeService-identical-successful-messages.ndjson');
+
+    expect(text).toBe('Ready.Ready.');
+    expect(savedAssistantHistory(text)).toEqual(['Ready.Ready.']);
+  });
+
+  it('preserves outer whitespace in durable text history', () => {
+    const producerText = '  Ready.  \n';
+    expect(stripProtocolTags(producerText)).toBe(producerText);
+    expect(savedAssistantHistory(producerText)).toEqual([producerText]);
+  });
+
+  it('adds a post-tool paragraph break only when the next block does not supply one', async() => {
+    const { tokens, text } = await replayCapturedFixture('ClaudeCodeService-post-tool-own-break.ndjson');
+
+    expect(tokens.join('')).toBe('Before\n\nAfter');
+    expect(text).toBe('Before\n\nAfter');
   });
 });

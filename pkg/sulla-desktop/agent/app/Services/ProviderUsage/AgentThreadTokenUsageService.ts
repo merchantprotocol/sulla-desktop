@@ -85,7 +85,7 @@ export class AgentThreadTokenUsageService {
   }
 
   private normalizeSample(sample: AgentTokenUsageSample): AgentTokenUsageSample | null {
-    if (!sample || (sample.provider !== 'claude-code' && sample.provider !== 'codex')) return null;
+    if (!sample || (sample.provider !== 'claude-code' && sample.provider !== 'codex' && sample.provider !== 'antigravity')) return null;
     const threadId = this.safeThreadId(sample.threadId);
     if (!threadId) return null;
     const sessionMode = sample.sessionMode;
@@ -122,7 +122,7 @@ export class AgentThreadTokenUsageService {
     const candidate = stored as Partial<AgentThreadTokenUsageState>;
     if (candidate.version !== 1 || candidate.threadId !== threadId) return this.empty(threadId);
     const providers = Array.isArray(candidate.providers)
-      ? [...new Set(candidate.providers.filter((provider): provider is AgentTokenUsageProvider => provider === 'claude-code' || provider === 'codex'))]
+      ? [...new Set(candidate.providers.filter((provider): provider is AgentTokenUsageProvider => provider === 'claude-code' || provider === 'codex' || provider === 'antigravity'))]
       : [];
     const number = (input: unknown): number =>
       typeof input === 'number' && Number.isSafeInteger(input) && input >= 0 ? input : 0;
@@ -165,7 +165,7 @@ export class AgentThreadTokenUsageService {
     const reportedCached = sample.cachedInputTokens ?? 0;
     const cacheRead = sample.provider === 'codex' ? Math.min(input, reportedCached) : reportedCached;
     const freshInput = sample.provider === 'codex' ? Math.max(0, input - cacheRead) : input;
-    const cacheWrite = sample.provider === 'claude-code' ? sample.cacheWriteInputTokens ?? 0 : 0;
+    const cacheWrite = sample.provider === 'claude-code' || sample.provider === 'antigravity' ? sample.cacheWriteInputTokens ?? 0 : 0;
     const output = sample.outputTokens ?? 0;
     const reasoning = sample.reasoningTokens ?? 0;
     const estimate = this.pricing.estimateBillableTokens(sample.model, {

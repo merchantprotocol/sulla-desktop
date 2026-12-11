@@ -34,6 +34,7 @@ import { ModelRequestSettings } from './ModelRequestSettings';
 export const PROVIDER_FACTORIES: Record<string, () => Promise<BaseLanguageModel>> = {
   'claude-code': async() => { const { getClaudeCodeService } = await import('./ClaudeCodeService'); return getClaudeCodeService() },
   codex:         async() => { const { getCodexService } = await import('./CodexService'); return getCodexService() },
+  antigravity:   async() => { const { AntigravityService } = await import('./AntigravityService'); return new AntigravityService() },
   opencode:      async() => { const { getOpenCodeService } = await import('./OpenCodeService'); return getOpenCodeService() },
   cursor:        async() => { const { getCursorAgentService } = await import('./CursorAgentService'); return getCursorAgentService() },
   arcee:         async() => { const { getArceeService } = await import('./ArceeService'); return getArceeService() },
@@ -116,7 +117,7 @@ export class LLMRegistryImpl {
       if (metadata.selectionMode === 'automatic') modelOverride = undefined;
     }
     // Effort only applies to the CLI providers that take it, and only with an explicit model.
-    const runEffort = modelOverride && (providerId === 'claude-code' || providerId === 'codex') ? effort || '' : '';
+    const runEffort = modelOverride && (providerId === 'claude-code' || providerId === 'codex' || providerId === 'antigravity') ? effort || '' : '';
     const key = modelOverride ? `provider:${ providerId }:${ modelOverride }${ runEffort ? `@${ runEffort }` : '' }` : `provider:${ providerId }`;
     let svc = this.services.get(key);
     if (!svc) {
@@ -129,6 +130,9 @@ export class LLMRegistryImpl {
         // Same singleton concern as claude-code.
         const { createCodexService } = await import('./CodexService');
         svc = createCodexService(modelOverride, runEffort);
+      } else if (providerId === 'antigravity') {
+        const { createAntigravityService } = await import('./AntigravityService');
+        svc = createAntigravityService(modelOverride, runEffort);
       } else if (modelOverride && providerId === 'grok') {
         // Keep explicit models separate from each other and the default singleton.
         const { GrokService } = await import('./GrokService');

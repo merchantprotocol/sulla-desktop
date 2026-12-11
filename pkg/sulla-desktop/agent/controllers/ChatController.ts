@@ -202,6 +202,21 @@ export class ChatController {
     }
   }
 
+  /** Snapshot streaming parser state at the start of one provider request. */
+  checkpointStream(): { extractor: Extractor; state: unknown }[] {
+    return this.extractors.flatMap(extractor => {
+      const state = extractor.checkpointStream?.();
+      return state === undefined ? [] : [{ extractor, state }];
+    });
+  }
+
+  /** Rewind only transient extractor state from an explicitly abandoned response. */
+  restoreStream(checkpoints: readonly { extractor: Extractor; state: unknown }[]): void {
+    for (const { extractor, state } of checkpoints) {
+      extractor.restoreStream?.(state);
+    }
+  }
+
   // ─── Context Helper ─────────────────────────────────────────
 
   /**

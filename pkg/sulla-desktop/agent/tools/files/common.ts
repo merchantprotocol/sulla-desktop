@@ -5,6 +5,7 @@
 
 import { hostname } from 'node:os';
 
+import { FilesListingPager } from '../../files/FilesListingPager';
 import { filesContainerRequest } from '../../files/containerClient';
 import { BaseTool } from '../base';
 
@@ -23,6 +24,105 @@ export interface UseCaseDraftFile {
   fileId: string;
   versionId: string;
   path: string;
+  previousVersionId?: string;
+}
+
+interface UseCaseFileVersionRow {
+  path: string;
+  current_version_id?: string;
+}
+
+/** A paged listing entry is the Files CAS base for the next marketplace draft. */
+class UseCaseDraftWriter {
+  constructor(private readonly tool: FilesTool, private readonly useCurrentFileVersions = false) {}
+
+  async write(
+    input: unknown,
+    type: 'agents' | 'skills' | 'workflows' | 'functions' | 'recipes',
+    slug: string,
+    files: Record<string, string>,
+  ): Promise<UseCaseDraftFile[]> {
+    const { collectionId } = await this.tool.agentFilesJson<{ collectionId: string }>('/v1/agent-files/use-case-collection', input);
+    const folderPath = `Use Cases/${ type }/${ slug }`;
+    const currentVersions = this.useCurrentFileVersions
+      ? await this.readCurrentVersions(collectionId, folderPath, input)
+      : new Map<string, string>();
+    const callerBases = (input as { expected_versions?:Record<string, string> } | undefined)?.expected_versions;
+    const result: UseCaseDraftFile[] = [];
+
+    for (const [name, content] of Object.entries(files)) {
+      const filePath = `${ folderPath }/${ name }`;
+      const callerBase = callerBases && Object.hasOwn(callerBases, name) ? callerBases[name] : undefined;
+      // A caller-supplied base asserts the version that caller edited and always wins.
+      const autoBase = this.useCurrentFileVersions && callerBase === undefined;
+      const expectedVersionId = autoBase ? currentVersions.get(filePath) : callerBase;
+      let writtenAgainstVersionId = expectedVersionId;
+      let written: UseCaseDraftFile;
+      try {
+        written = await this.writeFile(collectionId, filePath, name, content, expectedVersionId, input, type, slug);
+      } catch (error) {
+        if (!autoBase || !this.isVersionConflict(error)) throw error;
+        const refreshedVersions = await this.readCurrentVersions(collectionId, folderPath, input);
+        const refreshedVersionId = refreshedVersions.get(filePath);
+        if (!refreshedVersionId || refreshedVersionId === expectedVersionId) throw error;
+        // Retry once on the newly observed CAS base. A second conflict is returned to the caller.
+        writtenAgainstVersionId = refreshedVersionId;
+        written = await this.writeFile(collectionId, filePath, name, content, refreshedVersionId, input, type, slug);
+      }
+      result.push({
+        ...written,
+        ...(this.useCurrentFileVersions && writtenAgainstVersionId ? { previousVersionId: writtenAgainstVersionId } : {}),
+      });
+    }
+
+    return result;
+  }
+
+  private async readCurrentVersions(collectionId: string, folderPath: string, input: unknown): Promise<Map<string, string>> {
+    const versions = new Map<string, string>();
+    for (const trash of [false, true]) {
+      const parameters = { collectionId, path: folderPath, ...(trash ? { trash: 'true' } : {}) };
+      for await (const page of FilesListingPager.pages<UseCaseFileVersionRow>(
+        url => this.tool.agentFilesRequest(url, input),
+        '/v1/files',
+        parameters,
+      )) {
+        for (const row of page) {
+          if (row.path && row.current_version_id) versions.set(row.path, row.current_version_id);
+        }
+      }
+    }
+    return versions;
+  }
+
+  private async writeFile(
+    collectionId: string,
+    path: string,
+    name: string,
+    content: string,
+    expectedVersionId: string | undefined,
+    input: unknown,
+    type: 'agents' | 'skills' | 'workflows' | 'functions' | 'recipes',
+    slug: string,
+  ): Promise<UseCaseDraftFile> {
+    return this.tool.agentFilesJson<UseCaseDraftFile>('/v1/agent-files', input, {
+      method: 'POST',
+      body: JSON.stringify({
+        collectionId,
+        path,
+        content,
+        expectedVersionId,
+        mime: name.endsWith('.json') ? 'application/json' : name.endsWith('.yaml') || name.endsWith('.yml') ? 'text/yaml' : 'text/markdown',
+        message: `Draft ${ type.slice(0, -1) } ${ slug }`,
+      }),
+    });
+  }
+
+  private isVersionConflict(error: unknown): boolean {
+    const message = error instanceof Error ? error.message : String(error);
+    return message === 'An existing Files document requires expectedVersionId from the version being edited' ||
+      message.startsWith('file version conflict; current version is ');
+  }
 }
 
 /** Write a use-case definition into the home collection.
@@ -36,19 +136,18 @@ export async function writeUseCaseDraft(
   slug: string,
   files: Record<string, string>,
 ): Promise<UseCaseDraftFile[]> {
-  const { collectionId } = await tool.agentFilesJson<{ collectionId: string }>('/v1/agent-files/use-case-collection', input);
-  const collection = { id: collectionId };
-  const result: UseCaseDraftFile[] = [];
-  const bases = (input as { expected_versions?:Record<string, string> } | undefined)?.expected_versions;
-  for (const [name, content] of Object.entries(files)) {
-    const path = `Use Cases/${ type }/${ slug }/${ name }`;
-    const written = await tool.agentFilesJson<{ fileId: string; versionId: string; path: string }>('/v1/agent-files', input, {
-      method: 'POST',
-      body: JSON.stringify({ collectionId: collection.id, path, content, expectedVersionId: bases && Object.hasOwn(bases, name) ? bases[name] : undefined, mime: name.endsWith('.json') ? 'application/json' : name.endsWith('.yaml') || name.endsWith('.yml') ? 'text/yaml' : 'text/markdown', message: `Draft ${ type.slice(0, -1) } ${ slug }` }),
-    });
-    result.push(written);
-  }
-  return result;
+  return new UseCaseDraftWriter(tool).write(input, type, slug, files);
+}
+
+/** Marketplace installs advance an existing use-case file from its current Files version. */
+export function writeMarketplaceUseCaseDraft(
+  tool: FilesTool,
+  input: unknown,
+  type: 'agents' | 'skills' | 'workflows' | 'functions' | 'recipes',
+  slug: string,
+  files: Record<string, string>,
+): Promise<UseCaseDraftFile[]> {
+  return new UseCaseDraftWriter(tool, true).write(input, type, slug, files);
 }
 
 export abstract class FilesTool extends BaseTool {
@@ -119,5 +218,9 @@ export abstract class FilesTool extends BaseTool {
 
   async agentFilesJson<T = any>(path: string, input: unknown, init: RequestInit = {}): Promise<T> {
     return this.containerJson<T>(path, input, init);
+  }
+
+  async agentFilesRequest(path: string, input: unknown, init: RequestInit = {}): Promise<Response> {
+    return this.containerRequest(path, input, init);
   }
 }

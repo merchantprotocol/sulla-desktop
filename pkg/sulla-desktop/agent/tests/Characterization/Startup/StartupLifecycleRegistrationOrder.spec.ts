@@ -80,6 +80,7 @@ const EXPECTED: [string, string[]][] = [
   ['sulla-files-maintenance', ['database-manager']],
   ['database-retention', ['database-manager']],
   ['agent-container-pruner', ['database-manager']],
+  ['vm-storage-retention', ['database-manager']],
   ['workflow-recovery', ['database-manager']],
   ['workflow-scheduler', ['database-manager']],
   ['workflow-container-events', ['database-manager', 'redis']],

@@ -183,7 +183,7 @@ function openWorkerBrowser(): void {
 function safeSummary(value: unknown, threadId: string): AgentThreadTokenUsageSummary {
   const candidate = value && typeof value === 'object' ? value as Partial<AgentThreadTokenUsageSummary> : {};
   const count = (input: unknown): number => typeof input === 'number' && Number.isSafeInteger(input) && input >= 0 ? input : 0;
-  const provider = candidate.provider === 'claude-code' || candidate.provider === 'codex' || candidate.provider === 'mixed'
+  const provider = candidate.provider === 'claude-code' || candidate.provider === 'codex' || candidate.provider === 'antigravity' || candidate.provider === 'mixed'
     ? candidate.provider : null;
   const hitRate = typeof candidate.cacheHitRate === 'number' && Number.isFinite(candidate.cacheHitRate)
     ? Math.min(1, Math.max(0, candidate.cacheHitRate)) : 0;

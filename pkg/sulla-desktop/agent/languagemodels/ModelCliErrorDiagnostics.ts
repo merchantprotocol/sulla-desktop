@@ -7,7 +7,7 @@ import { ModelCliDiagnosticRun } from './ModelCliDiagnosticRun';
 
 export { ModelCliDiagnosticRun };
 
-export type ModelCliId = 'codex' | 'claude-code' | 'cursor' | 'opencode' | 'unknown';
+export type ModelCliId = 'codex' | 'claude-code' | 'cursor' | 'opencode' | 'antigravity' | 'unknown';
 export type ModelCliFailurePhase = 'spawn' | 'transport' | 'protocol' | 'process_exit' | 'stall' | 'provider' | 'unknown' | 'recovery' | 'stop';
 export type ModelCliFailureOutcome = 'retrying' | 'recovered' | 'failed' | 'stopped';
 export type ModelCliFailureReason = 'request_rate' | 'quota_usage' | 'provider_busy' | 'unknown' | 'intentional_stop' | 'unsafe_recovery';
@@ -144,6 +144,7 @@ export class ModelCliErrorDiagnostics {
       case 'claude-code':
       case 'cursor':
       case 'opencode':
+      case 'antigravity':
         return value;
       default:
         return 'unknown';
