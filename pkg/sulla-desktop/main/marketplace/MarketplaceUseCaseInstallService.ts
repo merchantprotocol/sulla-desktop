@@ -7,6 +7,8 @@ import { FilesListingPager } from '@pkg/agent/files/FilesListingPager';
 import type { StoredFile } from '@pkg/agent/database/models/MarketplaceArtifactModel';
 import { getSullaFilesClient } from '@pkg/main/sullaFilesClient';
 import type { SullaFilesClient, FilesRequestOptions } from '@pkg/main/sullaFilesClient';
+import { isRetiredCodingManagerSlug } from '@pkg/agent/builtinAgents/index';
+import { MarketplaceArtifactStateReader } from './databaseInstaller';
 
 type UseCaseType = 'agents' | 'skills' | 'workflows' | 'functions' | 'recipes';
 type MarketplaceKind = 'agent' | 'skill' | 'routine' | 'function' | 'recipe';
@@ -38,6 +40,8 @@ export interface MarketplaceUseCaseInstallResult {
   state: 'published' | 'local-edit-kept';
   updated: boolean;
   warning?: string;
+  confirmationMessage?: string;
+  overwriteBlocked?: boolean;
   files: UseCaseWriteResult[];
 }
 
@@ -63,11 +67,15 @@ const SLUG = /^[a-z0-9][a-z0-9._-]*$/i;
 
 /** Writes Marketplace definitions through Files and publishes each exact version as the install approval. */
 export class MarketplaceUseCaseInstallService {
-  constructor(private readonly files: Pick<SullaFilesClient, 'request' | 'currentAuthorityId'> = getSullaFilesClient()) {}
+  constructor(
+    private readonly files: Pick<SullaFilesClient, 'request' | 'currentAuthorityId'> = getSullaFilesClient(),
+    private readonly artifactState: Pick<MarketplaceArtifactStateReader, 'read'> = new MarketplaceArtifactStateReader(),
+  ) {}
 
-  /** Non-package installs always append and publish a Files version; overwrite only skips the local-edit guard. */
+  /** Non-package installs publish through Files; database-only user edits are never overwritten without a Files history seed. */
   async install(kind: MarketplaceKind, slug: string, version: string, templateId: string, files: Record<string, StoredFile>, overwrite = false): Promise<MarketplaceUseCaseInstallResult> {
     if (!SLUG.test(slug) || slug === '.' || slug === '..') throw new Error('Marketplace item has an invalid slug.');
+    if (kind === 'agent' && isRetiredCodingManagerSlug(slug)) throw new Error(`agents/${ slug } is retired and cannot be installed`);
     if (!templateId.trim()) throw new Error('Marketplace item has no template id.');
     if (!version.trim()) throw new Error('Marketplace item has no version.');
     const type = this.typeFor(kind);
@@ -83,6 +91,24 @@ export class MarketplaceUseCaseInstallService {
     const incoming = new Map<string, InstallFile>(items.map(file => [`${ folderPath }/${ file.name }`, file] as const));
     const guard = overwrite ? undefined : await this.protectLocalEdits(kind, slug, existing, incoming);
     if (guard) return { state: 'local-edit-kept', updated: false, warning: guard, files: [] };
+    const primary = this.primaryNames(kind).find(name => incoming.has(`${ folderPath }/${ name }`));
+    if (primary && !existing.has(`${ folderPath }/${ primary }`)) {
+      const current = await this.artifactState.read(kind, slug);
+      if (current.exists) {
+        const localEdit = current.contentEdited;
+        const protectedSource = current.systemOwned || !['marketplace', 'local', 'user'].includes(current.sourceKind ?? '');
+        if (localEdit) {
+          const warning = `Local edit kept for ${ this.displayKind(kind) } ${ slug }; the Marketplace version was not applied. Its current database content is not present in Files, so overwrite is blocked even after confirmation to avoid losing a restorable version.`;
+          return { state: 'local-edit-kept', updated: false, warning, overwriteBlocked: true, files: [] };
+        }
+        if (protectedSource && !overwrite) {
+          const source = current.systemOwned ? 'built-in/system' : current.sourceKind ?? 'unknown';
+          const warning = `Existing ${ source } ${ this.displayKind(kind) } ${ slug } was kept; the Marketplace version was not applied. Reinstall with overwrite only if you want to replace it.`;
+          const confirmationMessage = `Marketplace found an existing ${ source } ${ this.displayKind(kind) } ${ slug } only in the runtime database. Replace it with the Marketplace version? The old row is not currently in Files history.`;
+          return { state: 'local-edit-kept', updated: false, warning, confirmationMessage, files: [] };
+        }
+      }
+    }
 
     const installMessage = this.installMessage(kind, slug, version, templateId);
     const writes = await this.writeFiles(collectionId.collectionId, folderPath, items, existing, installMessage);
