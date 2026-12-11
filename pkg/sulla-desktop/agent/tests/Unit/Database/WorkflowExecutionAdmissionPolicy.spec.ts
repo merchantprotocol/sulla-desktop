@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import '../../../Support/TestHomeEnv';
+import '../../Support/TestHomeEnv';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const { transaction } = vi.hoisted(() => ({

@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { agentToolManifests } from '@pkg/agent/tools/agents/manifests';
 import { HiddenAgentTaskRunner } from '@pkg/agent/services/HiddenAgentTaskRunner';
 import { SpawnAgentWorker } from '@pkg/agent/tools/agents/spawn_agent';
+import { toolDecisionPort } from '@pkg/agent/tools/toolDecisionPort';
 
 const { readPolicy } = vi.hoisted(() => ({
   readPolicy: vi.fn(async() => ({ machine: { max_concurrent_workers: 1 } })),
@@ -28,6 +29,7 @@ describe('spawn_agent workflow-job policy', () => {
   // Asked: 2026-12-10 · Source: ACCEPTANCE-workflow-job-cap.md W2
   // Catches: max_concurrent_workers rejecting, truncating, or queuing hidden agent tasks
   it('admits every hidden task when max_concurrent_workers is one', async() => {
+    vi.spyOn(toolDecisionPort, 'resolve').mockReturnValue({ requiresApproval: async() => false } as any);
     const worker = new SpawnAgentWorker();
     worker.name = 'spawn_agent';
     worker.schemaDef = agentToolManifests.find(manifest => manifest.name === 'spawn_agent')!.schemaDef!;
