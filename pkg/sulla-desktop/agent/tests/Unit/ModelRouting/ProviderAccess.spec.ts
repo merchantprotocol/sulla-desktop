@@ -50,10 +50,15 @@ describe('provider access metadata', () => {
           { id: 'opus', label: 'Opus 5.5 (CLI alias)', selectionMode: 'alias' },
           { id: 'claude-opus-5-5', label: 'Opus 5.5', selectionMode: 'exact' },
         ],
+      }, {
+        id: 'antigravity', name: 'Google Antigravity', connected: true, local: false, subscription: true, status: 'ready', coolingUntil: null, lastError: null,
+        accessMethod: 'subscription-cli', accessLabel: 'Subscription · CLI',
+        models: [{ id: 'antigravity', label: 'Auto (Antigravity default)' }],
       }],
     };
 
     expect(providerKind(state, 'grok')).toBe('Subscription · OAuth');
+    expect(providerKind(state, 'antigravity')).toBe('Subscription · CLI');
     expect(providerKind({ providers: [] }, 'grok')).toBe('Connection method unavailable');
     expect(modelSelectionLabel(state, 'grok', 'grok')).toBe('Automatic · provider default');
     expect(modelSelectionLabel(state, 'grok', 'grok-4.6')).toBe('Exact ID · grok-4.6');

@@ -25,6 +25,10 @@ describe('existing agent editor uses its actual execution selection', () => {
   it('rejects unsupported fallback conversion rather than silently discarding saved choices', () => {
     const editor = new AgentModelConfiguration('luna-id', 'luna', state);
     expect(() => editor.change({ mode: 'pin', provider: 'anthropic', model: 'opus' }, editor.fallbacks(), state)).toThrow('cannot be represented');
+    const legacyPin = { mode: 'pin', provider: 'anthropic', model: 'opus' } as const;
+    const unbound = { ...state, workerBindings: {} };
+    const legacyEditor = new AgentModelConfiguration('luna-id', 'luna', unbound, legacyPin, true);
+    expect(() => legacyEditor.change(legacyPin, [{ provider: 'codex', model: 'fallback' }], unbound)).toThrow('Fallback models require');
   });
   it('saves an exact Grok subscription pin and keeps owner-approved fallback order', () => {
     const editor = new AgentModelConfiguration('luna-id', 'luna', state);
@@ -51,6 +55,34 @@ describe('existing agent editor uses its actual execution selection', () => {
     const editor = new AgentModelConfiguration('luna-id', 'luna', disabled, { mode: 'class', class: 'fast' });
     expect(editor.change(editor.choice({ mode: 'class', class: 'fast' }), editor.fallbacks(), disabled)).toBeUndefined();
     expect(editor.change({ mode: 'pin', provider: 'codex', model: 'gpt-6-luna', effort: 'high' }, editor.fallbacks(), disabled)?.candidates?.[0]).toEqual({ provider: 'codex', model: 'gpt-6-luna', effort: 'high' });
+  });
+  it('keeps the owner CAS identity from shared-routing inheritance separate from the visible model choice', () => {
+    const inherited = {
+      ...state,
+      workerBindings: {},
+      workerInheritance: { luna: { agentId: 'luna-id', revision: 8, editToken: 'inherit-token' } },
+    };
+    const editor = new AgentModelConfiguration('luna-id', 'luna', state, { mode: 'class', class: 'fast' });
+    editor.adopt(inherited);
+
+    expect(editor.choice({ mode: 'class', class: 'fast' })).toEqual({ mode: 'class', class: 'fast' });
+    expect(editor.fallbacks()).toEqual([]);
+    expect(editor.change({ mode: 'pin', provider: 'codex', model: 'gpt-6-luna' }, [], inherited)).toEqual({
+      slug: 'luna', agentId: 'luna-id', expectedRevision: 8, expectedToken: 'inherit-token',
+      candidates: [{ provider: 'codex', model: 'gpt-6-luna' }],
+    });
+  });
+  it('ignores another agent’s inheritance identity when a slug is reused', () => {
+    const inherited = {
+      ...state,
+      workerBindings: {},
+      workerInheritance: { luna: { agentId: 'old-luna-id', revision: 15, editToken: 'foreign-token' } },
+    };
+    const editor = new AgentModelConfiguration('luna-id', 'luna', inherited, { mode: 'class', class: 'fast' }, true);
+
+    expect(editor.change({ mode: 'pin', provider: 'codex', model: 'gpt-6-luna' }, [], inherited)).toMatchObject({
+      agentId: 'luna-id', expectedRevision: 0, expectedToken: '', candidates: [{ provider: 'codex', model: 'gpt-6-luna' }],
+    });
   });
 });
 it('leaves an unchanged legacy pin alone when only the profile is edited', () => {
