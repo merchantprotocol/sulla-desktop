@@ -49,6 +49,12 @@ export interface DependencyReclaimOptions {
    * immediate park/close reclaim, which only respects the busy guard.
    */
   idleCutoffMs?: number;
+  /**
+   * Hard time budget for this run, ms. The in-container script is also bounded by it (`timeout`),
+   * so a caller that stops waiting at its budget never leaves the script deleting afterwards.
+   * Capped by the reclaimer's own timeout.
+   */
+  budgetMs?: number;
 }
 
 /** Story B (low-disk C6) calls reclaim through this interface. */
