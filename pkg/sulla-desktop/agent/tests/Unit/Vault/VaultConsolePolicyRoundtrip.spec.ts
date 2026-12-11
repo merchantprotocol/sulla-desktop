@@ -2,7 +2,6 @@
 
 import { describe, expect, it } from 'vitest';
 
-// @ts-expect-error The Vault console fixture is JavaScript and intentionally has no declaration file.
 import { ItemEditorView } from '../../../../../../services/sulla-vault/console/local/app/ItemEditorView.js';
 
 describe('Vault console policy edit round-trip', () => {
