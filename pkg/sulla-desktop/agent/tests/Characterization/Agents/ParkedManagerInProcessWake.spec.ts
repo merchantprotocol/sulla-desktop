@@ -4,11 +4,16 @@
 
 import '../../Support/TestHomeEnv';
 
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { TestDatabase } from '../../Support/TestDatabase';
+import { SullaSettingsModel } from '../../../database/models/SullaSettingsModel';
+import { modelRouter, recommendedState } from '../../../languagemodels/modelRouter';
+import { ChatRunLoopGuard } from '../../../services/ChatRunLoopGuard';
 import { ReturnResultWorker } from '../../../tools/agents/return_result';
 import { SpawnAgentWorker } from '../../../tools/agents/spawn_agent';
 import type { AgentInboxEntry } from '../../../services/AgentInbox';
@@ -39,6 +44,7 @@ const dbDescribe = TestDatabase.available() ? describe : process.env.CI ? descri
 
 dbDescribe('a parked manager wakes itself through its own in-process loop (real Postgres)', () => {
   const database = new TestDatabase();
+  let settingsDirectory: string | undefined;
   let registry: typeof import('../../../tools/agents/jobRegistry');
   let jobDelivery: typeof import('../../../tools/agents/jobDelivery');
   let inbox: typeof import('../../../services/AgentCompletionInbox');
@@ -48,6 +54,10 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
   let BackendGraphWebSocketService: typeof import('../../../services/BackendGraphWebSocketService').BackendGraphWebSocketService;
 
   beforeAll(async() => {
+    // Spawn setup reads model routing through the settings model; outside the
+    // app it has no installation file, so give it an isolated one.
+    settingsDirectory = await mkdtemp(join(tmpdir(), 'sulla-parked-manager-wake-'));
+    SullaSettingsModel.setFallbackFilePath(join(settingsDirectory, 'settings.json'));
     await database.initialize();
     process.env.SULLA_DATABASE_URL = database.appUrl();
     process.env.PGOPTIONS = `-csearch_path=${ database.schema },public`;
@@ -64,7 +74,12 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
     agentDefinitionService = (await import('../../../services/AgentDefinitionService')).agentDefinitionService;
     BackendGraphWebSocketService = (await import('../../../services/BackendGraphWebSocketService')).BackendGraphWebSocketService;
   }, 60_000);
-  afterAll(async() => database.dispose());
+  afterAll(async() => {
+    await database.dispose();
+    if (settingsDirectory) await rm(settingsDirectory, { recursive: true, force: true });
+  });
+  // Keep the scripted graphs independent of persisted user model settings.
+  beforeEach(() => { vi.spyOn(modelRouter, 'getEditableState').mockResolvedValue(recommendedState()) });
   afterEach(() => { inbox.clearCompletionInboxes(); vi.restoreAllMocks() });
 
   class SpawnHarness extends SpawnAgentWorker {
@@ -96,6 +111,7 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
     (instance as any).activeCompletionConsumptions = new Map();
     (instance as any).runLocationResolver = { resolve: () => 'vm' };
     (instance as any).wsService = { send: vi.fn() };
+    (instance as any).chatRunLoopGuard = new ChatRunLoopGuard();
     return instance;
   }
 
