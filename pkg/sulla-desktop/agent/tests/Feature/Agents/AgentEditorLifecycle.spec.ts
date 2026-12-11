@@ -158,7 +158,8 @@ describe('agent editor lifecycle contract', () => {
       candidates: [{ provider: 'codex', model: 'gpt-6.2-sol', effort: 'high' }] });
     const updates = f.invoke.mock.calls.filter(call => call[0] === 'agent-definitions:update');
     expect(updates.map(call => call[1])).toEqual([builder.id]);
-    expect(updates[0][2]).not.toHaveProperty('modelChoice');
+    // The subscription pin lives in the owner binding; the definition keeps its unpinned baseline so removing the binding restores it.
+    expect(updates[0][2].modelChoice).toEqual({ mode: 'class', class: 'coding' });
     expect(updates[0][2].canCall ?? []).toEqual([]);
   });
 

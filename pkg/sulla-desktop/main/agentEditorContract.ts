@@ -47,6 +47,7 @@ const CREATE_KEYS = new Set([
   'runLocation',
   'modelSlot',
   'modelChoice',
+  'modelBaseChoice',
   'modelFallbacks',
   'modelTiers',
   'enabled',
@@ -64,7 +65,7 @@ const CREATE_KEYS = new Set([
 
 const PATCH_KEYS = new Set(
   [...CREATE_KEYS]
-    .filter((key) => key !== 'slug' && key !== 'modelFallbacks' && key !== 'modelTiers')
+    .filter((key) => key !== 'slug' && key !== 'modelBaseChoice' && key !== 'modelFallbacks' && key !== 'modelTiers')
     .concat('expectedUpdatedAt'),
 );
 
@@ -380,6 +381,10 @@ export function validateAgentEditorCreateInput(
   }
 
   const common = readCommonFields(record, true);
+  const modelBaseChoice = has(record, 'modelBaseChoice')
+    ? readModelChoice({ ...record, modelChoice: record.modelBaseChoice })
+    : undefined;
+  if (modelBaseChoice?.mode === 'pin') throw new AgentEditorValidationError('modelBaseChoice must use shared routing or a model class.');
   const modelFallbacks = readModelFallbacks(record) ?? [];
   let modelTiers;
   if (has(record, 'modelTiers')) {
@@ -421,6 +426,7 @@ export function validateAgentEditorCreateInput(
     prompt:      common.prompt ?? '',
     modelSlot:   common.modelSlot ?? 'secondary',
     modelChoice: common.modelChoice ?? { mode: 'list' },
+    ...(modelBaseChoice === undefined ? {} : { modelBaseChoice }),
     modelFallbacks,
     ...(modelTiers ? { modelTiers } : {}),
     ...(common.provider === undefined ? {} : { provider: common.provider }),

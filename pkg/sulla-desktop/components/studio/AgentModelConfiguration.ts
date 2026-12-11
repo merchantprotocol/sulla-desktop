@@ -3,11 +3,12 @@ import { supportsWorkerSubscription } from '@pkg/shared/providerAccess';
 
 import type { ModelCandidate } from '@pkg/agent/languagemodels/modelRouter';
 import type { AgentModelChoice, ModelRoutingState } from '@pkg/agent/languagemodels/modelRoutingTypes';
-import type { WorkerModelBinding } from '@pkg/agent/languagemodels/workerModelBindings';
+import type { WorkerInheritanceChoice, WorkerModelBinding } from '@pkg/agent/languagemodels/workerModelBindings';
 
 /** One editor for the existing definition and its installation-owned execution selection. */
 export class AgentModelConfiguration {
   private opened?: WorkerModelBinding;
+  private inherited?: WorkerInheritanceChoice;
   /**
    * disabledDefinition: this exact saved, non-archived definition is disabled, so it is absent from the
    * runnable workers list but its owner may still configure its mapping. It does not make it runnable.
@@ -16,6 +17,8 @@ export class AgentModelConfiguration {
   adopt(state: ModelRoutingState | null): void {
     const binding = state?.workerBindings?.[this.slug];
     this.opened = binding?.agentId === this.id ? JSON.parse(JSON.stringify(binding)) : undefined;
+    const inherited = state?.workerInheritance?.[this.slug];
+    this.inherited = !this.opened && inherited?.agentId === this.id ? JSON.parse(JSON.stringify(inherited)) : undefined;
   }
 
   choice(fallback: AgentModelChoice): AgentModelChoice {
@@ -24,11 +27,16 @@ export class AgentModelConfiguration {
   }
 
   fallbacks(): ModelCandidate[] { return JSON.parse(JSON.stringify(this.opened?.candidates.slice(1) ?? [])) }
-  usesBinding(choice: AgentModelChoice, state: ModelRoutingState | null): boolean {
+  hasBindingAuthority(state: ModelRoutingState | null): boolean {
     const binding = state?.workerBindings?.[this.slug];
     const sameDefinitionBinding = binding?.agentId === this.id;
     const unboundWorkerDefinition = !binding && (this.disabledDefinition || state?.workers?.some(worker => worker.id === this.id && worker.slug === this.slug));
-    return !!(sameDefinitionBinding || unboundWorkerDefinition) && choice.mode === 'pin' && supportsWorkerSubscription(choice.provider);
+    return !!(sameDefinitionBinding || unboundWorkerDefinition);
+  }
+
+  usesBinding(choice: AgentModelChoice, state: ModelRoutingState | null): boolean {
+    const accessMethod = choice.mode === 'pin' ? state?.providers?.find(provider => provider.id === choice.provider)?.accessMethod : undefined;
+    return this.hasBindingAuthority(state) && choice.mode === 'pin' && supportsWorkerSubscription(choice.provider, accessMethod);
   }
 
   private validateCandidates(choice: AgentModelChoice, fallbacks: readonly ModelCandidate[]): void {
@@ -53,10 +61,13 @@ export class AgentModelConfiguration {
     if (JSON.stringify(choice) === JSON.stringify(savedChoice) && JSON.stringify(fallbacks) === JSON.stringify(this.opened?.candidates.slice(1) ?? [])) return undefined;
     if (!this.opened && !fallbacks.length && this.originalChoice && JSON.stringify(choice) === JSON.stringify(this.originalChoice)) return undefined;
     const closed = this.usesBinding(choice, state);
-    if (choice.mode === 'pin' && !closed && JSON.stringify(choice) !== JSON.stringify(this.originalChoice)) throw new Error('This exact model cannot be represented by an owner worker mapping. Choose a connected Claude Code, Codex, or Grok OAuth subscription model.');
-    if (choice.mode === 'pin' && fallbacks.length && !closed) throw new Error('Fallback models require a saved agent using a Claude Code, Codex, or Grok OAuth subscription. Remove the fallbacks or choose one of those providers.');
+    const accessMethod = state?.providers?.find(provider => provider.id === (choice.mode === 'pin' ? choice.provider : ''))?.accessMethod;
+    const subscriptionPin = choice.mode === 'pin' && supportsWorkerSubscription(choice.provider, accessMethod);
+    if (fallbacks.length && (!closed || !subscriptionPin)) throw new Error('Fallback models require a saved agent using a supported subscription provider. Remove the fallbacks or choose one of those providers.');
     const candidates = closed && choice.mode === 'pin' ? [{ provider: choice.provider, model: choice.model, ...(choice.effort ? { effort: choice.effort } : {}) }, ...fallbacks.map(row => ({ ...row }))] : null;
-    if ((!candidates && !this.opened) || JSON.stringify(candidates) === JSON.stringify(this.opened?.candidates)) return undefined;
-    return { slug: this.slug, agentId: this.id, expectedRevision: this.opened?.revision ?? 0, expectedToken: this.opened?.editToken ?? '', candidates };
+    const clearInheritance = candidates === null && choice.mode === 'pin' && !!this.inherited;
+    if ((!candidates && !this.opened && !clearInheritance) || JSON.stringify(candidates) === JSON.stringify(this.opened?.candidates)) return undefined;
+    const authority = this.opened ?? this.inherited;
+    return { slug: this.slug, agentId: this.id, expectedRevision: authority?.revision ?? 0, expectedToken: authority?.editToken ?? '', candidates, ...(clearInheritance ? { clearInheritance: true } : {}) };
   }
 }

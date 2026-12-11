@@ -53,6 +53,8 @@ export interface AgentEditorDefinitionFields
 export interface AgentEditorCreateInput extends AgentEditorDefinitionFields {
   slug:           string;
   modelFallbacks: ModelCandidate[];
+  /** The shared-routing choice to restore when modelChoice is implemented as a subscription worker binding. */
+  modelBaseChoice?: AgentModelChoice;
   modelTiers?:    AgentModelTiers;
 }
 
@@ -61,6 +63,7 @@ export type AgentEditorCreateRequest = Partial<AgentEditorDefinitionFields> &
   Pick<AgentEditorDefinitionFields, 'name' | 'prompt'> & {
     slug:            string;
     modelFallbacks?: ModelCandidate[];
+    modelBaseChoice?: AgentModelChoice;
     modelTiers?:     AgentModelTiers;
   };
 

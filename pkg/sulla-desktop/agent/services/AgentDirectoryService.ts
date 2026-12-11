@@ -157,7 +157,9 @@ export async function listAgentDirectory(opts: AgentDirectoryQuery = {}): Promis
     const binding = bindings[card.slug];
     const modelMapping = binding?.agentId === definition.id
       ? `Configured worker mapping: ${ binding.candidates.map(row => `${ row.model } / ${ row.effort || 'provider default' }`).join(' then ') }. Launch by agentId; model overrides do not bypass this mapping.`
-      : card.modelChoice?.mode === 'class' ? `Inherits ${ card.modelChoice.class } model settings.` : undefined;
+      : card.modelChoice?.mode === 'pin' ? `Pinned model: ${ card.modelChoice.provider }/${ card.modelChoice.model }${ card.modelChoice.effort ? ` · ${ card.modelChoice.effort } effort` : '' }.`
+        : card.modelChoice?.mode === 'class' ? `Inherits ${ card.modelChoice.class } model settings.`
+          : card.modelChoice?.mode === 'list' ? 'Uses the shared Agents list.' : undefined;
     return { ...card, modelMapping };
   });
   const query = opts.query?.trim();

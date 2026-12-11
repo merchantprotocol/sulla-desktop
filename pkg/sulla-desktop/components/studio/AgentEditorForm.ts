@@ -92,11 +92,13 @@ export function editorCreateFromForm(
   form: AgentEditorFormState,
   modelChoice: AgentModelChoice,
   fallbacks: readonly ModelCandidate[] = [],
+  modelBaseChoice?: AgentModelChoice,
 ): AgentEditorCreateInput {
   return {
     slug:           form.slug,
     ...editorPatchFromForm(form),
     modelChoice,
+    ...(modelBaseChoice ? { modelBaseChoice } : {}),
     // IPC structured clone keeps `effort: undefined`, which the create contract rejects; send only set fields.
     modelFallbacks: normalizedModelChain(fallbacks),
   } as AgentEditorCreateInput;

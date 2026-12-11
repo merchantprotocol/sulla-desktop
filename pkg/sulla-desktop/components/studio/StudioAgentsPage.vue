@@ -26,7 +26,7 @@
           :model-labels="configuredModelLabels" :loading="loading" v-model:search="search" @detail-change="directoryDetail = $event" @edit="editDirectoryAgent"
         />
         <template v-else>
-          <div class="filters"><button :class="{ on: provider === 'all' }" @click="provider = 'all'">All {{ agents.length }}</button><button v-for="p in providers" :key="p.name" :class="{ on: provider === p.name }" @click="provider = p.name">{{ p.name }} {{ p.count }}</button></div>
+          <div class="filters"><button :class="{ on: provider === 'all' }" @click="provider = 'all'">All {{ agents.length }}</button><button v-for="p in providers" :key="p.key" :class="{ on: provider === p.key }" @click="provider = p.key">{{ p.name }} {{ p.count }}</button></div>
           <div v-if="error" class="banner error"><div>{{ error }}</div><button class="btn sm" @click="load">Try again</button></div>
           <div v-else-if="loading" class="card empty">Loading custom agents…</div>
           <div v-else-if="filtered.length === 0" class="card empty"><b>Nothing here yet.</b><span>{{ search ? 'No agents match your search.' : 'Create an agent to get started.' }}</span></div>
@@ -42,7 +42,7 @@
           <div v-if="tab === 'profile'" class="card box">
             <div class="frow"><div class="field"><label>Name</label><input v-model="form.name"></div><div class="field"><label>Slug</label><input v-model="form.slug" class="mono" :readonly="!!active.id"></div></div>
             <div class="field"><label>Description</label><textarea v-model="form.description" rows="3" /></div>
-            <div class="field model-choice"><label>Model</label><AgentModelControls v-if="routing" v-model="editorChoice" v-model:fallbacks="editorFallbacks" :base-choice="editorBase" :state="routing" /><p v-else role="alert">Model settings could not be loaded. <button type="button" class="btn sm" @click="load">Retry</button></p></div>
+            <div class="field model-choice"><label>Model</label><AgentModelControls v-if="routing" v-model="editorChoice" v-model:fallbacks="editorFallbacks" :base-choice="editorBase" :state="routing" :fallbacks-available="!active.id || createdBindingAuthority || !!modelConfiguration?.hasBindingAuthority(routing)" /><p v-else role="alert">Model settings could not be loaded. <button type="button" class="btn sm" @click="load">Retry</button></p></div>
             <label class="mt-4 flex items-center gap-2 text-sm"><input v-model="form.enabled" type="checkbox"><span>Enabled for new work</span><span class="text-xs text-content-muted">Existing jobs keep their launch settings.</span></label>
           </div>
           <div v-else-if="tab === 'routing'" class="card box"><AgentRoutingFields v-model="routingDraft" :agents="agents" /></div>
@@ -67,6 +67,7 @@ import AgentRoutingFields from './AgentRoutingFields.vue';
 import AgentSetupSummary from './AgentSetupSummary.vue';
 import { AgentModelConfiguration } from './AgentModelConfiguration';
 import AgentModelControls from './AgentModelControls.vue';
+import { EffectiveAgentModelSelection } from './EffectiveAgentModelSelection';
 import {
   editorCreateFromForm,
   editorDraftSignature,
@@ -123,16 +124,35 @@ const form = reactive<AgentEditorFormState>(emptyAgentEditorForm());
 const editorChoice = ref<AgentModelChoice>({ mode: 'list' });
 const editorBase = ref<AgentModelChoice>({ mode: 'list' });
 const editorFallbacks = ref<ModelCandidate[]>([]);
+const createdBindingAuthority = ref(false);
 // Unpin restores the latest unpinned class or list from this session, not the choice from open.
 watch(editorChoice, choice => { if (choice.mode !== 'pin') editorBase.value = { ...choice }; });
 const modelConfiguration = shallowRef<AgentModelConfiguration>();
 function formModelChoice(): AgentModelChoice { return { ...editorChoice.value }; }
 function selectionLabel(choice: AgentModelChoice): string { return `${choiceLabel(choice, routing.value)}${choice.mode === 'pin' ? ` · ${choice.effort || 'Provider default'}` : ''}`; }
+function selectionFor(agent: Agent) { return new EffectiveAgentModelSelection(routing.value).resolve(agent); }
 const editorSummary = computed(() => selectionLabel(editorChoice.value));
-const configuredModelLabels = computed(() => Object.fromEntries(agents.value.filter(agent => routing.value?.workerBindings?.[agent.slug]?.agentId === agent.id).map(agent => [agent.slug, selectionLabel(new AgentModelConfiguration(agent.id, agent.slug, routing.value).choice(agent.modelChoice ?? { mode: 'list' }))])));
+const configuredModelLabels = computed(() => Object.fromEntries(agents.value.map(agent => [agent.slug, selectionFor(agent).displayLabel])));
 
-const providers = computed(() => Array.from(new Set(agents.value.map(a => a.provider).filter(Boolean) as string[])).sort().map(name => ({ name, count: agents.value.filter(a => a.provider === name).length })));
-const filtered = computed(() => { const q = search.value.trim().toLowerCase(); return agents.value.filter(a => (provider.value === 'all' || a.provider === provider.value) && (!q || `${a.name} ${a.description} ${a.slug} ${a.provider} ${a.modelSlot}`.toLowerCase().includes(q))); });
+const providers = computed(() => {
+  const groups = new Map<string, { key: string; name: string; count: number }>();
+  for (const agent of agents.value) {
+    const selection = selectionFor(agent);
+    const group = groups.get(selection.groupKey);
+    if (group) group.count += 1;
+    else groups.set(selection.groupKey, { key: selection.groupKey, name: selection.groupLabel, count: 1 });
+  }
+  return [...groups.values()].sort((a, b) => a.name.localeCompare(b.name));
+});
+const filtered = computed(() => {
+  const q = search.value.trim().toLowerCase();
+  return agents.value.filter(agent => {
+    const selection = selectionFor(agent);
+    const matchesGroup = provider.value === 'all' || selection.groupKey === provider.value;
+    const searchable = `${ agent.name } ${ agent.description } ${ agent.slug } ${ selection.searchText } ${ selection.displayLabel } ${ agent.modelSlot ?? '' }`;
+    return matchesGroup && (!q || searchable.toLowerCase().includes(q));
+  });
+});
 const activeSkills = computed(() => form.skillRefs);
 const teamLabel = computed(() => agentEditorTeamLabel(form.canCall));
 const routingDraft = computed<AgentEditorRoutingFields>({
@@ -151,7 +171,7 @@ const tryHint = computed(() => {
 });
 function skillsFor(agent: Agent) { return manifests.value.get(agent.slug)?.spec.skills ?? []; }
 function slotLabel(tier: Agent['modelSlot']) { return tier === 'primary' ? 'Primary' : tier === 'subconscious' ? 'Subconscious' : 'Secondary'; }
-function modelLabel(agent: Agent | null) { if (agent && configuredModelLabels.value[agent.slug]) return configuredModelLabels.value[agent.slug]; if (agent?.modelChoice) return choiceLabel(agent.modelChoice, routing.value); return agent?.model ? `${agent.provider ?? 'Unknown'} / ${agent.model}` : slotLabel(agent?.modelSlot ?? null); }
+function modelLabel(agent: Agent | null) { if (agent) return selectionFor(agent).displayLabel; return slotLabel(agent?.modelSlot ?? null); }
 function sourceLabel(source: string) { return source === 'local' ? 'You' : source === 'builtin' || source === 'built-in' ? 'Built-in' : source || '—'; }
 // Every catalog read (load, save reload, periodic refresh) takes a ticket; an older read never overwrites a newer one.
 const catalogReads = new RefreshSequencer();
@@ -234,6 +254,7 @@ const modelDraft = () => JSON.stringify([editorChoice.value, editorFallbacks.val
 const disabledOwnerDefinition = (agent: Agent) => !!agent.id && agent.enabled === false && agent.status !== 'archive';
 function openAgent(agent: Agent) {
   editorGeneration++;
+  createdBindingAuthority.value = false;
   active.value = agent;
   const configuration = new AgentModelConfiguration(agent.id, agent.slug, routing.value, agent.modelChoice ?? { mode: 'list' }, disabledOwnerDefinition(agent));
   modelConfiguration.value = configuration;
@@ -267,6 +288,7 @@ function restorePendingEditorModel(): void {
 }
 function newAgent() {
   editorGeneration++;
+  createdBindingAuthority.value = false;
   active.value = {
     id: '', slug: '', name: '', description: '', provider: null, model: null, modelSlot: 'secondary', modelChoice: { mode: 'list' }, prompt: '',
     sourceKind: 'local', marketplaceVersion: null, status: 'production', enabled: true, runLocation: 'vm', whenToCall: '', whenNotToCall: '', send: '', returns: '', costTier: null, canCall: [],
@@ -315,7 +337,8 @@ async function save() {
   const isOriginEditor = () => editorGeneration === origin.editor;
   const profile = editorPatchFromForm(form);
   const choice = formModelChoice();
-  const createInput = editorCreateFromForm(form, choice, editorFallbacks.value);
+  const modelBaseChoice = editorBase.value.mode === 'pin' ? { mode: 'list' as const } : { ...editorBase.value };
+  const createInput = editorCreateFromForm(form, choice, editorFallbacks.value, modelBaseChoice);
   const submittedForm = JSON.parse(JSON.stringify(form)) as AgentEditorFormState;
   const submittedFallbacks = cloneModelCandidates(editorFallbacks.value);
   /** Move only the persisted parts into the saved baseline; anything edited meanwhile stays unsaved. */
@@ -352,7 +375,8 @@ async function save() {
       configuration?.adopt(routing.value); modelSaved = true; markPersisted(false, true);
     }
     if (origin.id) {
-      const updated = await ipcRenderer.invoke('agent-definitions:update', origin.id, { ...profile, ...(routing.value && configuration && !configuration.usesBinding(choice, routing.value) ? { modelChoice: choice } : {}), ...(origin.updatedAt ? { expectedUpdatedAt: origin.updatedAt } : {}) });
+      const definitionChoice = configuration?.usesBinding(choice, routing.value) ? modelBaseChoice : choice;
+      const updated = await ipcRenderer.invoke('agent-definitions:update', origin.id, { ...profile, ...(routing.value && configuration ? { modelChoice: definitionChoice } : {}), ...(origin.updatedAt ? { expectedUpdatedAt: origin.updatedAt } : {}) });
       if (!updated) throw new Error('This agent changed elsewhere. Reload before saving to review the conflict.');
       // Adopt this write's timestamp so the next save's CAS compares against it, even without a fresh readback.
       if (isOriginEditor() && active.value?.id === origin.id) active.value = { ...active.value, updatedAt: updated.updated_at || active.value.updatedAt };
@@ -363,6 +387,9 @@ async function save() {
       // Only the editor that created it adopts the persisted identity, so its next save updates instead of creating again.
       if (created?.id && isOriginEditor() && active.value) {
         active.value = { ...active.value, id: created.id, slug: created.slug || origin.slug, enabled: created.enabled !== false, updatedAt: created.updated_at || active.value.updatedAt };
+        // A successful create returns the owner's exact CAS receipt. Keep its fallback controls visible even if catalog readback fails;
+        // the next save still reloads the receipt from routing IPC before attempting any write.
+        createdBindingAuthority.value = !!created.modelBindingReceipt;
         // Create persists the profile and its whole model chain together.
         markPersisted(true, true);
       }

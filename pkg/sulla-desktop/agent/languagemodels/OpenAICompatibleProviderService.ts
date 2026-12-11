@@ -11,6 +11,13 @@ import { openAICompatibleProvider, providerBaseUrl, type OpenAICompatibleProvide
 export class TableOpenAICompatibleService extends OpenAICompatibleService {
   constructor(config: LLMServiceConfig, private readonly definition: OpenAICompatibleProviderDefinition) { super(config); }
 
+  override createModelOverride(model: string): BaseLanguageModel {
+    const service = new TableOpenAICompatibleService({ ...this.config, model }, this.definition);
+    const effort = this.getEffort();
+    if (effort) service.setEffort(effort);
+    return service;
+  }
+
   protected override brokerInjections() {
     return this.definition.authHeader === 'api-key'
       ? [{ field: 'api_key', target: 'header' as const, name: 'api-key', scheme: 'raw' as const }]

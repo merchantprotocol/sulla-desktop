@@ -12,7 +12,7 @@ vi.mock('@pkg/agent/languagemodels/modelRouter', () => ({
   modelRouter: { getEditableState: f.editable },
 }));
 
-import { buildAgentTeamBlock } from '@pkg/agent/services/AgentDirectoryService';
+import { buildAgentTeamBlock, listAgentDirectory } from '@pkg/agent/services/AgentDirectoryService';
 
 beforeEach(() => {
   f.find.mockReset(); f.list.mockReset(); f.editable.mockReset();
@@ -26,6 +26,19 @@ beforeEach(() => {
 });
 
 describe('AgentDirectoryService awareness gate', () => {
+  it('shows a saved definition pin when no worker binding overrides it', async() => {
+    f.list.mockResolvedValue([{
+      id: 'agent-other', slug: 'api-reviewer', name: 'API reviewer', description: 'Reviews code',
+      when_to_call: 'When reviewing APIs.', when_not_to_call: '', send: '', returns: '', cost_tier: 'medium', can_call: [], front_door: false,
+      provider: null, model: null, model_slot: null, model_choice: { mode: 'pin', provider: 'anthropic', model: 'claude-sonnet-4-5', effort: 'high' },
+      is_builtin: false, enabled: true, status: 'production',
+    }]);
+    const [card] = await listAgentDirectory();
+    expect(card.modelChoice).toEqual({ mode: 'pin', provider: 'anthropic', model: 'claude-sonnet-4-5', effort: 'high' });
+    expect(card.modelMapping).toContain('anthropic/claude-sonnet-4-5');
+    expect(card.modelMapping).toContain('high');
+  });
+
   it('does not build an <agent_team> prompt block for a worker that opted out', async() => {
     // risk: a direct prompt-building caller bypasses the middleware and exposes the callable-agent directory.
     f.find.mockResolvedValue({ slug: 'worker', can_call: ['*'], agent_awareness: false });

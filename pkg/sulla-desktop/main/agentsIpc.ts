@@ -38,11 +38,13 @@ import { StrandedManagerLifecycle } from '@pkg/agent/app/Services/StrandedManage
 import { readConversationLog, readConversationPreview, type AgentConversationEntry, type AgentConversationLogIdentity } from './agentConversationLog';
 
 import { tierEntries } from '@pkg/agent/languagemodels/agentModelTiers';
+import type { ModelCandidate } from '@pkg/agent/languagemodels/modelRouter';
 import { DEFAULT_AGENT_RUN_LOCATION } from '@pkg/agent/database/models/AgentDefinitionModel';
 import type { ActiveAgent } from '@pkg/agent/services/ActiveAgentsRegistry';
 import { getDatabaseReadGuard } from './DatabaseReadGuard';
 import { debugErrorService } from './DebugErrorService';
 import type { TeamDirectoryEntry } from '../shared/teamDirectory';
+import { supportsWorkerSubscription } from '../shared/providerAccess';
 import {
   validateAgentDefinitionId,
   validateAgentEditorCreateInput,
@@ -345,23 +347,36 @@ export function initAgentsIpc(): void {
     if (await agentDefinitionService.findBySlug(input.slug)) {
       throw new Error(`An agent with slug "${ input.slug }" already exists.`);
     }
-    const candidates = input.modelTiers ? tierEntries(input.modelTiers).map(row => row.candidate) : input.modelChoice?.mode === 'pin'
-      ? [
-        {
-          provider: input.modelChoice.provider,
-          model:    input.modelChoice.model,
-          ...(input.modelChoice.effort ? { effort: input.modelChoice.effort } : {}),
-        },
-        ...input.modelFallbacks,
-      ]
-      : [];
+    let candidates: ModelCandidate[] = [];
+    let bindingRequested = !!input.modelTiers;
+    if (input.modelTiers) candidates = tierEntries(input.modelTiers).map(row => row.candidate);
+    else if (input.modelChoice.mode === 'pin') {
+      const choice = input.modelChoice;
+      const { modelRouter } = await import('@pkg/agent/languagemodels/modelRouter');
+      const provider = (await modelRouter.providerInfo()).find(row => row.id === choice.provider);
+      if (!provider?.connected) throw new Error(`Connect ${ choice.provider } before pinning it to this agent.`);
+      const model = provider.models.find(row => row.id === choice.model && !row.unverified);
+      if (!model) throw new Error(`Model ${ choice.provider }/${ choice.model } is not in the verified catalog. Refresh models and choose an available version.`);
+      if (choice.effort !== undefined && !model.efforts?.some(level => level.id === choice.effort)) throw new Error(`Effort ${ choice.effort } is not supported by ${ choice.provider }/${ choice.model }.`);
+      bindingRequested = supportsWorkerSubscription(choice.provider, provider.accessMethod);
+      if (bindingRequested) {
+        candidates = [
+          { provider: choice.provider, model: choice.model, ...(choice.effort ? { effort: choice.effort } : {}) },
+          ...input.modelFallbacks,
+        ];
+      } else if (input.modelFallbacks.length) {
+        throw new Error('Fallback models require a supported worker subscription provider. Remove them or choose a subscription model.');
+      }
+    }
     const profile = {
       slug:          input.slug,
       name:          input.name,
       description:   input.description,
       provider:      input.provider ?? null,
       modelSlot:     input.modelSlot,
-      modelChoice:   input.modelChoice,
+      // A subscription pin executes through the owner binding; the definition keeps the unpinned
+      // shared-routing choice so removing that binding returns the agent to its prior baseline.
+      modelChoice:   bindingRequested && input.modelChoice.mode === 'pin' ? input.modelBaseChoice ?? { mode: 'list' } : input.modelChoice,
       systemPrompt:  input.prompt,
       promptContent: input.prompt,
       promptFiles:   { 'prompt.md': input.prompt },
@@ -380,7 +395,7 @@ export function initAgentsIpc(): void {
       sourceKind:    'local' as const,
       runLocation:   input.runLocation ?? DEFAULT_AGENT_RUN_LOCATION,
     };
-    if (candidates.length) {
+    if (bindingRequested && candidates.length) {
       const { workerModelRouting } = await import('@pkg/agent/services/WorkerModelRouting');
       // Reject unrepresentable or unavailable pins before either the profile or owner mapping is written.
       await workerModelRouting.validateSubscriptionCandidates(candidates, input.modelTiers ? 100 : 10);

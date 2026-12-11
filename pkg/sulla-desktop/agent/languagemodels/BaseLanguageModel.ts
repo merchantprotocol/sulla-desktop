@@ -307,6 +307,20 @@ export abstract class BaseLanguageModel {
   /** Effective service setting; null means this service does not report effort. */
   getEffort(): string | null { return null }
 
+  /** Provider-specific effort setting. Services that advertise no effort support reject it. */
+  setEffort(effort?: string): void {
+    if (effort?.trim()) throw new Error(`Reasoning effort is not supported by ${ this.providerId ?? this.getProviderName() }`);
+  }
+
+  /** Clone this configured API client so one model pin cannot mutate another route's service. */
+  createModelOverride(model: string): BaseLanguageModel {
+    const Service = this.constructor as new (config: any) => BaseLanguageModel;
+    const service = new Service({ ...this.config, model });
+    const effort = this.getEffort();
+    if (effort) service.setEffort(effort);
+    return service;
+  }
+
   getBaseUrl(): string {
     return this.baseUrl;
   }

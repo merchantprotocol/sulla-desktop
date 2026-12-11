@@ -469,12 +469,6 @@
       },
       "reason": "pre-existing procedural module; convert to a Service/Repository class"
     },
-    "pkg/sulla-desktop/agent/languagemodels/modelDefaults.ts": {
-      "rules": {
-        "procedural-module": 10
-      },
-      "reason": "pre-existing procedural module; convert to a Service/Repository class"
-    },
     "pkg/sulla-desktop/agent/languagemodels/modelRouter.ts": {
       "rules": {
         "mutable-state": 2

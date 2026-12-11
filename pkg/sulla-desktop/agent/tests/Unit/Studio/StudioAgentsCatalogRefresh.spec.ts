@@ -466,18 +466,20 @@ describe('a save that finishes after the editor moved to another agent', () => {
 });
 
 describe('model validation on Save', () => {
-  it('shows the mapping validation for a pinned model on an agent without a worker mapping, and writes nothing', async() => {
+  it('saves a pinned model on the definition for an agent without a worker mapping, and writes no mapping', async() => {
     const errors = vi.spyOn(console, 'error');
     const wrapper = await openPage();
     await wrapper.findAll('button.dir-edit').find(candidate => candidate.text() === 'Agent 1')!.trigger('click');
     await wrapper.find('[role="switch"]').trigger('click');
+    await wrapper.find('[aria-label="Pinned provider"]').setValue('codex');
     await wrapper.find('[aria-label="Pinned model"]').setValue('gpt-6-luna');
     const save = wrapper.findAll('button').find(candidate => candidate.text() === 'Save')!;
     await save.trigger('click');
     await flushPromises();
-    expect(wrapper.text()).toContain('This exact model cannot be represented by an owner worker mapping');
-    expect(f.calls.filter(call => MUTATIONS.includes(call))).toEqual([]);
-    expect(save.attributes('disabled')).toBeUndefined();
+    // The model router executes definition pins for any connected provider; no owner mapping exists to write.
+    expect(f.calls).not.toContain('model-routing:worker-set');
+    expect(f.updates.at(-1)?.[1].modelChoice).toEqual(expect.objectContaining({ mode: 'pin', model: 'gpt-6-luna' }));
+    expect(wrapper.text()).not.toContain('cannot be represented');
     expect(errors.mock.calls.flat().map(String).join('\n')).not.toContain('cannot be represented');
     errors.mockRestore();
   });

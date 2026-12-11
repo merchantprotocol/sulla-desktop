@@ -153,6 +153,21 @@ describe('published legacy agent registration retry', () => {
     expect(f.insertParams).toHaveLength(2);
   });
 
+  it.each([
+    { mode: 'list' },
+    { mode: 'pin', provider: 'antigravity', model: 'gemini-4-neon', effort: 'high' },
+  ])('stores the published explicit $mode model choice without class-only coercion', async choice => {
+    const manifest = JSON.parse(packageText);
+    manifest.spec.modelChoice = choice;
+    delete manifest.spec.provider;
+    delete manifest.spec.model;
+    currentPackageText = JSON.stringify(manifest);
+    await expect(new SullaUseCaseFiles(request).scan()).rejects.toThrow('activation will retry');
+    expect(JSON.parse(String(f.insertParams[0][24]))).toEqual(choice.mode === 'list'
+      ? choice
+      : { mode: 'pin', provider: 'antigravity', model: 'gemini-4-neon', effort: 'high' });
+  });
+
   // Story: Jonathon's unedited pre-epic Marketplace agent becomes live through the Files projection.
   // Asked: 2026-12-10 · Source: MARKETPLACE-INSTALL-IS-APPROVAL-BRIEF.md review fix R2
   // Catches: a legacy Marketplace row blocking projection because its Files ownership columns are empty.

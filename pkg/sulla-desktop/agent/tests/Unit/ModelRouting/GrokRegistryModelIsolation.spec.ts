@@ -29,7 +29,9 @@ vi.mock('../../../services/IntegrationService', () => ({
 }));
 vi.mock('../../../services/ModelProviderService', () => ({
   getModelProviderService: () => ({
-    getModelsForProvider: async() => [{ id: 'grok-4.6' }, { id: 'grok-4.7' }],
+    getModelsForProvider: async(provider: string) => provider === 'custom'
+      ? [{ id: 'reasoning-model', name: 'Reasoning model', efforts: [{ id: 'high' }] }]
+      : [{ id: 'grok-4.6' }, { id: 'grok-4.7' }],
   }),
 }));
 vi.mock('../../../database/models/SullaSettingsModel', () => ({
@@ -43,7 +45,12 @@ vi.mock('@pkg/backend/providerCliUpdates', () => ({ getWorkerImageCliVersion: vi
 vi.mock('@pkg/utils/firstRunTraceSink', () => ({ firstRunTrace: vi.fn() }));
 
 import { GrokService, resetGrokService } from '../../../languagemodels/GrokService';
-import { LLMRegistryImpl } from '../../../languagemodels/index';
+import { LLMRegistryImpl, PROVIDER_FACTORIES } from '../../../languagemodels/index';
+import { OpenAICompatibleService } from '../../../languagemodels/OpenAICompatibleService';
+
+class ModelScopedCustomService extends OpenAICompatibleService {
+  requestBody() { return this.buildRequestBody([{ role: 'user', content: 'hello' }], { model: this.getModel() }) }
+}
 
 beforeEach(() => {
   fixture.defaultModel = 'grok-4.5';
@@ -114,5 +121,21 @@ describe('Grok model instance isolation in the LLM registry', () => {
     const registry = new LLMRegistryImpl();
     await expect(registry.getServiceByProvider('grok', 'missing-model')).rejects.toThrow('unavailable in the validated catalog');
     expect(fixture.fetch).not.toHaveBeenCalled();
+  });
+
+  it('clones API services for exact pins and delivers the selected effort', async() => {
+    const defaultService = new ModelScopedCustomService({ id: 'custom', model: 'default-model', baseUrl: 'https://example.test' });
+    const originalFactory = PROVIDER_FACTORIES.custom;
+    PROVIDER_FACTORIES.custom = async() => defaultService;
+    try {
+      const registry = new LLMRegistryImpl(undefined, { applyTo: async() => undefined } as any);
+      const pinned = await registry.getServiceByProvider('custom', 'reasoning-model', 'high') as ModelScopedCustomService;
+      expect(pinned).not.toBe(defaultService);
+      expect(defaultService.getModel()).toBe('default-model');
+      expect(defaultService.getEffort()).toBe('');
+      expect(pinned.requestBody()).toMatchObject({ model: 'reasoning-model', reasoning_effort: 'high' });
+    } finally {
+      PROVIDER_FACTORIES.custom = originalFactory;
+    }
   });
 });

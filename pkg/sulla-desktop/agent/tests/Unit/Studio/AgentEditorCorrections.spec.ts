@@ -214,6 +214,8 @@ describe('disabled agent model settings', () => {
     f.routing.workers = []; // the runnable workers list excludes disabled definitions
     const wrapper = await openEditor();
     await wrapper.find('[role="switch"][aria-label="Pin a specific model"]').trigger('click');
+    await wrapper.find('[aria-label="Pinned provider"]').setValue('codex');
+    await wrapper.find('[aria-label="Pinned model"]').setValue('gpt-6-luna');
     await wrapper.find('[aria-label="Reasoning effort"]').setValue('high');
     await wrapper.find('input[type="checkbox"]').setValue(true);
     await button(wrapper, 'Save').trigger('click'); await flushPromises();
@@ -222,7 +224,7 @@ describe('disabled agent model settings', () => {
     expect(names.indexOf('model-routing:worker-set')).toBeLessThan(names.indexOf('agent-definitions:update'));
     expect(f.invoke.mock.calls.find(call => call[0] === 'model-routing:worker-set')![1]).toMatchObject({ slug: 'reviewer', agentId: 'agent-1', candidates: [{ provider: 'codex', model: 'gpt-6-luna', effort: 'high' }] });
     expect(updates()[0][2]).toMatchObject({ enabled: true });
-    expect(updates()[0][2]).not.toHaveProperty('modelChoice');
+    expect(updates()[0][2].modelChoice).toEqual({ mode: 'class', class: 'fast' });
     expect(wrapper.text()).toContain('Saved. Model changes apply to new work');
     wrapper.unmount();
   });
@@ -299,8 +301,18 @@ describe('routine references keep raw typing', () => {
 });
 
 describe('unpinning clears hidden fallbacks', () => {
+  it('does not offer fallback-chain controls to a subscription pin without worker-mapping authority', () => {
+    const wrapper = mount(AgentModelControls, { props: {
+      modelValue: { mode: 'pin', provider: 'codex', model: 'gpt-6-luna' },
+      baseChoice: { mode: 'list' }, fallbacks: [], state: { providers } as any, fallbacksAvailable: false,
+    } });
+    expect(wrapper.find('.mc-fallbacks').exists()).toBe(false);
+    expect(wrapper.findAll('button').some(button => button.text() === 'Add fallback')).toBe(false);
+    wrapper.unmount();
+  });
+
   it('the controls emit an empty fallback list when the pin is turned off', async() => {
-    const wrapper = mount(AgentModelControls, { props: { modelValue: { mode: 'pin', provider: 'codex', model: 'gpt-6-luna' }, baseChoice: { mode: 'list' }, fallbacks: [{ provider: 'claude-code', model: 'sonnet' }], state: { providers } as any } });
+    const wrapper = mount(AgentModelControls, { props: { modelValue: { mode: 'pin', provider: 'codex', model: 'gpt-6-luna' }, baseChoice: { mode: 'list' }, fallbacks: [{ provider: 'claude-code', model: 'sonnet' }], state: { providers } as any, fallbacksAvailable: true } });
     await wrapper.find('[role="switch"]').trigger('click');
     expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual([{ mode: 'list' }]);
     expect(wrapper.emitted('update:fallbacks')?.at(-1)).toEqual([[]]);
@@ -321,8 +333,11 @@ describe('unpinning clears hidden fallbacks', () => {
     const fields = wrapper.findAll('.frow input');
     await fields[0].setValue('Unpinned'); await fields[1].setValue('unpinned');
     await wrapper.find('[role="switch"][aria-label="Pin a specific model"]').trigger('click');
+    await wrapper.find('[aria-label="Pinned provider"]').setValue('codex');
+    await wrapper.find('[aria-label="Pinned model"]').setValue('gpt-6-luna');
     await button(wrapper, 'Add fallback').trigger('click');
     await wrapper.find('[aria-label="Fallback provider 1"]').setValue('claude-code');
+    await wrapper.find('[aria-label="Fallback model 1"]').setValue('sonnet');
     await wrapper.find('[role="switch"][aria-label="Pin a specific model"]').trigger('click');
     await button(wrapper, 'Save').trigger('click'); await flushPromises();
     const create = f.invoke.mock.calls.find(call => call[0] === 'agent-definitions:create')!;
@@ -413,13 +428,16 @@ describe('owner binding recovery after a create whose list readback failed', () 
       }
       if (name === 'agent-definitions:create') {
         const input = validateAgentEditorCreateInput(args[0]);
-        a.definition = baseAgent({ id: 'qa-created-id', slug: input.slug, name: input.name, modelChoice: input.modelChoice, updatedAt: nextStamp() });
+        const definitionChoice = input.modelChoice.mode === 'pin' && ['codex', 'claude-code', 'antigravity'].includes(input.modelChoice.provider)
+          ? input.modelBaseChoice ?? { mode: 'list' as const }
+          : input.modelChoice;
+        a.definition = baseAgent({ id: 'qa-created-id', slug: input.slug, name: input.name, modelChoice: definitionChoice, updatedAt: nextStamp() });
         if (input.modelChoice?.mode === 'pin') {
           const { provider, model, effort } = input.modelChoice;
           f.routing.workerBindings[input.slug] = { agentId: 'qa-created-id', revision: 1, editToken: 'created-token', candidates: [{ provider, model, ...(effort ? { effort } : {}) }, ...input.modelFallbacks] };
           f.routing.workers.push({ id: 'qa-created-id', slug: input.slug });
         }
-        return { id: 'qa-created-id', slug: input.slug, enabled: true, updated_at: a.definition.updatedAt };
+        return { id: 'qa-created-id', slug: input.slug, enabled: true, updated_at: a.definition.updatedAt, modelBindingReceipt: { revision: 1, editToken: 'created-token' } };
       }
       if (name === 'agent-definitions:update') {
         if (a.updateFails) { a.updateFails = false; throw new Error('Profile store unavailable') }
@@ -450,9 +468,15 @@ describe('owner binding recovery after a create whose list readback failed', () 
     await wrapper.find('[aria-label="Reasoning effort"]').setValue('max');
     await button(wrapper, 'Add fallback').trigger('click');
     await wrapper.find('[aria-label="Fallback provider 1"]').setValue('grok');
+    await wrapper.find('[aria-label="Fallback model 1"]').setValue('grok-4.7');
     f.listDown = true;
     await button(wrapper, 'Save').trigger('click'); await flushPromises();
     expect(calls('agent-definitions:create')).toHaveLength(1);
+    expect(calls('agent-definitions:create')[0][1]).toMatchObject({
+      modelChoice: { mode: 'pin', provider: 'codex', model: 'gpt-6-luna', effort: 'max' },
+      modelBaseChoice: { mode: 'list' },
+      modelFallbacks: [grok],
+    });
     expect(binding()).toMatchObject({ revision: 1, candidates: [luna, grok] });
     return wrapper;
   }
@@ -465,11 +489,13 @@ describe('owner binding recovery after a create whose list readback failed', () 
     const wrapper = await createPinnedWhileListFails();
     await editToSol(wrapper);
     await button(wrapper, 'Add fallback').trigger('click');
+    await wrapper.find('[aria-label="Fallback provider 2"]').setValue('codex');
+    await wrapper.find('[aria-label="Fallback model 2"]').setValue('gpt-6-luna');
     await button(wrapper, 'Save').trigger('click'); await flushPromises();
     expect(calls('model-routing:worker-set')).toHaveLength(1);
     expect(calls('model-routing:worker-set')[0][1]).toMatchObject({ slug: 'qa-created', agentId: 'qa-created-id', expectedRevision: 1, expectedToken: 'created-token' });
     expect(binding()).toMatchObject({ revision: 2, candidates: [sol, grok, { provider: 'codex', model: 'gpt-6-luna' }] });
-    expect(calls('agent-definitions:update')[0][2]).not.toHaveProperty('modelChoice');
+    expect(calls('agent-definitions:update')[0][2].modelChoice).toEqual({ mode: 'list' });
     expect(calls('agent-definitions:create')).toHaveLength(1);
     expect(wrapper.text()).toContain('Saved. Model changes apply to new work');
     expect(button(wrapper, 'Try').attributes('disabled')).toBeUndefined();
@@ -485,7 +511,7 @@ describe('owner binding recovery after a create whose list readback failed', () 
     expect(wrapper.text()).not.toContain('Saved.');
     expect(calls('model-routing:worker-set')).toHaveLength(0);
     expect(calls('agent-definitions:update')).toHaveLength(0);
-    expect(a.definition.modelChoice).toEqual({ mode: 'pin', ...luna });
+    expect(a.definition.modelChoice).toEqual({ mode: 'list' });
     expect(binding()).toMatchObject({ revision: 1, candidates: [luna, grok] });
     expect((wrapper.find('[aria-label="Pinned model"]').element as HTMLSelectElement).value).toBe('gpt-6.1-sol');
     expect(button(wrapper, 'Try').attributes('disabled')).toBeDefined();
@@ -545,6 +571,7 @@ describe('owner binding recovery after a create whose list readback failed', () 
     const wrapper = await createPinnedWhileListFails();
     await editToSol(wrapper);
     await wrapper.find('[aria-label="Fallback provider 1"]').setValue('claude-code');
+    await wrapper.find('[aria-label="Fallback model 1"]').setValue('sonnet');
     let release: () => void = () => {};
     const gate = new Promise<void>(resolve => { release = resolve; });
     let held = false;

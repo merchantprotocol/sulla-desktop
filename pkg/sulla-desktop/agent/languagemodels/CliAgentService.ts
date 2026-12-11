@@ -212,7 +212,7 @@ export class CliAgentService extends BaseLanguageModel {
     super({ id: spec.id, model: spec.autoModel, baseUrl: 'local-vm' });
   }
 
-  setEffort(effort?: string): void {
+  override setEffort(effort?: string): void {
     this.effort = typeof effort === 'string' ? effort.trim() : '';
   }
 

@@ -25,9 +25,16 @@ export class AnthropicService extends BaseLanguageModel {
   private retryCount = 3;
   private defaultTimeoutMs = 60_000;
   private workspaceId = '';
+  private effort = '';
 
   override getContextWindow(): number {
     return 200_000;
+  }
+
+  override getEffort(): string { return this.effort }
+
+  override setEffort(effort?: string): void {
+    this.effort = typeof effort === 'string' ? effort.trim() : '';
   }
 
   /**
@@ -292,6 +299,8 @@ export class AnthropicService extends BaseLanguageModel {
       max_tokens: options.maxTokens ?? 8192,
       messages:   processedMessages,
     };
+
+    if (this.effort) anthropicBody.output_config = { effort: this.effort };
 
     if (systemMessage?.content) {
       // Use Anthropic cache-optimized content blocks if available

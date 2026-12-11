@@ -275,6 +275,7 @@ export class ModelRouter {
     expected: { token: string; revision: number; entry?: { agentId: string; editToken?: string; revision: number } | null },
     next: { editToken: string; connections: Record<string, string>; candidates: ModelCandidate[]; modelTiers?: AgentModelTiers } | null,
     removeEditToken?: string,
+    options: { clearInheritance?: boolean } = {},
   ): Promise<EditableState> {
     if (next) this.validatePatch({ workerBindings: { [slug]: { agentId, revision: 1, candidates: next.candidates, modelTiers: next.modelTiers } } });
     return this.serializeWrite(async() => {
@@ -294,7 +295,7 @@ export class ModelRouter {
       else delete workerBindings[slug];
       // An explicit return to shared routing is an owner decision a later file publication must not undo.
       // Removing a still-unsettled registration's mapping only resolves that stale registration.
-      if (next) delete workerInheritance[slug];
+      if (next || options.clearInheritance) delete workerInheritance[slug];
       else if (own && !own.pendingPublication) workerInheritance[slug] = { agentId, revision: own.revision + 1, ...(removeEditToken ? { editToken: removeEditToken } : {}) };
       const state = normalize({ ...current, workerBindings, workerInheritance }, recommendedState());
       await SullaSettingsModel.set(SETTING, state, 'json');

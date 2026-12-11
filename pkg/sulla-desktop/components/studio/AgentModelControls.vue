@@ -8,7 +8,7 @@ import type { ModelCandidate } from '@pkg/agent/languagemodels/modelRouter';
 import { supportsWorkerSubscription } from '@pkg/shared/providerAccess';
 import { MODEL_CLASSES, type AgentModelChoice, type ModelRoutingState } from '@pkg/agent/languagemodels/modelRoutingTypes';
 
-const props = defineProps<{ modelValue: AgentModelChoice; baseChoice: AgentModelChoice; fallbacks: ModelCandidate[]; state: ModelRoutingState | null }>();
+const props = defineProps<{ modelValue: AgentModelChoice; baseChoice: AgentModelChoice; fallbacks: ModelCandidate[]; state: ModelRoutingState | null; fallbacksAvailable: boolean }>();
 const emit = defineEmits<{ (event: 'update:modelValue', choice: AgentModelChoice): void; (event: 'update:fallbacks', candidates: ModelCandidate[]): void }>();
 const pin = computed(() => props.modelValue.mode === 'pin' ? props.modelValue : null);
 const providers = computed(() => {
@@ -22,17 +22,21 @@ const providers = computed(() => {
 });
 const providerCanPin = (id: string) => {
   const provider = props.state?.providers.find(row => row.id === id);
-  return !!provider?.connected && supportsWorkerSubscription(id, provider.accessMethod) &&
-    provider.models.some(model => !model.unverified);
+  return !!provider?.connected && provider.models.some(model => !model.unverified);
+};
+const providerCanUseFallbacks = (id: string) => {
+  const provider = props.state?.providers.find(row => row.id === id);
+  return providerCanPin(id) && supportsWorkerSubscription(id, provider?.accessMethod);
 };
 const availableProviders = computed(() => providers.value.filter(provider => providerCanPin(provider.id)));
-const subscriptionPin = computed(() => !!pin.value && providerCanPin(pin.value.provider));
+const fallbackProviders = computed(() => providers.value.filter(provider => providerCanUseFallbacks(provider.id)));
+const subscriptionPin = computed(() => !!pin.value && providerCanUseFallbacks(pin.value.provider));
 
 function providerOptionLabel(id: string): string {
   const name = providerName(props.state, id);
-  if (providerCanPin(id)) return name;
   if (!props.state?.providers.find(provider => provider.id === id)?.connected) return `${ name } · Disconnected`;
-  return `${ name } · Unavailable for worker pins`;
+  if (providerCanPin(id)) return name;
+  return `${ name } · No verified models`;
 }
 const current = computed(() => props.state ? resolveChoice(props.state, props.modelValue) : null);
 function models(provider: string, selected = '') {
@@ -53,7 +57,10 @@ function toggle() {
   }
   emit('update:modelValue', { mode: 'pin', provider: '', model: '' });
 }
-function selectProvider(provider: string) { emit('update:modelValue', { mode: 'pin', provider, model: '' }) }
+function selectProvider(provider: string) {
+  emit('update:modelValue', { mode: 'pin', provider, model: '' });
+  if ((!props.fallbacksAvailable || !providerCanUseFallbacks(provider)) && props.fallbacks.length) emit('update:fallbacks', []);
+}
 function selectModel(model: string) { if (pin.value) emit('update:modelValue', { mode: 'pin', provider: pin.value.provider, model }); }
 function selectEffort(effort: string) { if (pin.value) emit('update:modelValue', { mode: 'pin', provider: pin.value.provider, model: pin.value.model, ...(effort ? { effort } : {}) }); }
 function updateFallback(index: number, patch: Partial<ModelCandidate>) { emit('update:fallbacks', props.fallbacks.map((row, i) => i === index ? { ...row, ...patch } : { ...row })) }
@@ -89,7 +96,7 @@ function move(index: number, delta: number) { const rows = [...props.fallbacks];
     <div class="mc-set">
       <div class="mc-l">
         <b>Choose a specific model</b><small>Set the version and effort for this agent. Running work keeps its launch settings.</small>
-        <small v-if="!pin && providers.length && !availableProviders.length">Connect a supported worker subscription to pin a model.</small>
+        <small v-if="!pin && providers.length && !availableProviders.length">Connect a provider with verified models to pin a model.</small>
       </div>
       <button
         type="button"
@@ -178,17 +185,11 @@ function move(index: number, delta: number) { const rows = [...props.fallbacks];
         >No effort setting for this model</span>
       </div>
       <details
-        v-if="subscriptionPin || fallbacks.length"
+        v-if="fallbacksAvailable && subscriptionPin"
         class="mc-fallbacks"
       >
         <summary>Fallback models · {{ fallbacks.length }}</summary>
         <p>Try these in order if the first choice is unavailable or out of subscription usage.</p>
-        <p
-          v-if="!subscriptionPin"
-          role="alert"
-        >
-          Choose Claude Code, OpenAI Codex, or the Grok OAuth subscription before saving fallback models.
-        </p>
         <div
           v-for="(row, index) in fallbacks"
           :key="index"
@@ -201,13 +202,13 @@ function move(index: number, delta: number) { const rows = [...props.fallbacks];
             @change="updateFallback(index, { provider: ($event.target as HTMLSelectElement).value, model: '', effort: undefined })"
           >
             <option
-              v-if="!availableProviders.some(provider => provider.id === row.provider)"
+              v-if="!fallbackProviders.some(provider => provider.id === row.provider)"
               :value="row.provider"
             >
               {{ row.provider }} · not listed
             </option>
             <option
-              v-for="provider in availableProviders"
+              v-for="provider in fallbackProviders"
               :key="provider.id"
               :value="provider.id"
             >
@@ -274,14 +275,14 @@ function move(index: number, delta: number) { const rows = [...props.fallbacks];
         <button
           type="button"
           class="btn sm"
-          :disabled="!subscriptionPin || !availableProviders.length || fallbacks.length >= 9"
+          :disabled="!fallbacksAvailable || !subscriptionPin || !availableProviders.length || fallbacks.length >= 9"
           @click="add"
         >
           Add fallback
         </button>
       </details>
       <p
-        v-if="!fallbacks.length"
+        v-if="fallbacksAvailable && subscriptionPin && !fallbacks.length"
         class="mc-note"
       >
         No fallback selected. This agent waits if its selected provider is unavailable.

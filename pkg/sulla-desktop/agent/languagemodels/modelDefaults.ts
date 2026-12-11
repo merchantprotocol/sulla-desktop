@@ -12,10 +12,12 @@
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
 import { agentDefinitionService } from '../services/AgentDefinitionService';
 import { resolveRoutableAgent, SULLA_ROUTE_AGENT_ID, DEFAULT_ROUTE_GRAPH_AGENT_ID, type RoutableAgent } from '../services/ChatAgentRouting';
-import { isKnownProvider } from './modelRouter';
+import { isKnownProvider, modelRouter } from './modelRouter';
 import { isAgentModelChoice } from './threadModelChoice';
-import { MODEL_DEFAULT_KEYS, type DefaultAgentOption, type ModelDefaultChoice, type ModelDefaults, type ModelDefaultsState } from './modelDefaultsTypes';
+import { MODEL_DEFAULT_KEYS, type DefaultAgentOption, type ModelDefaultChoice, type ModelDefaultKey, type ModelDefaults, type ModelDefaultsState } from './modelDefaultsTypes';
 import type { AgentModelChoice } from './modelRoutingTypes';
+import type { AgentDefinition } from '../database/models/AgentDefinitionModel';
+import type { WorkerModelBindings } from './workerModelBindings';
 
 export const MODEL_DEFAULTS_SETTING = 'modelDefaults';
 export const HEARTBEAT_AGENT_ID = 'heartbeat';
@@ -32,7 +34,10 @@ const LEGACY_TIERS: Record<string, AgentModelChoice> = {
 export function isModelDefaultChoice(value: unknown): value is ModelDefaultChoice {
   const v = value as Record<string, unknown> | null | undefined;
   if (v?.kind === 'agent') return typeof v.agentId === 'string' && !!v.agentId.trim();
-  return v?.kind === 'model' && isAgentModelChoice(v.choice);
+  if (v?.kind !== 'model' || !isAgentModelChoice(v.choice)) return false;
+  const choice = v.choice;
+  return choice.mode !== 'pin' || choice.effort === undefined ||
+    (typeof choice.effort === 'string' && choice.effort.length > 0 && choice.effort.trim() === choice.effort);
 }
 
 /**
@@ -76,7 +81,7 @@ export async function getModelDefaults(readOnly = false): Promise<ModelDefaults>
 }
 
 /** Full validation for a value the human picked: the agent must exist and be enabled; a pin needs a known provider. */
-export async function validateModelDefault(value: unknown): Promise<ModelDefaultChoice> {
+export async function validateModelDefault(value: unknown, key?: ModelDefaultKey): Promise<ModelDefaultChoice> {
   if (!isModelDefaultChoice(value)) throw new Error('Invalid model default');
   if (value.kind === 'agent') {
     const agentId = value.agentId.trim();
@@ -85,8 +90,18 @@ export async function validateModelDefault(value: unknown): Promise<ModelDefault
   }
   const choice = value.choice;
   if (choice.mode === 'pin') {
-    if (!isKnownProvider(choice.provider)) throw new Error(`Unknown model provider: ${ choice.provider }`);
-    return { kind: 'model', choice: { mode: 'pin', provider: choice.provider, model: choice.model.trim() } };
+    const provider = choice.provider.trim();
+    const model = choice.model.trim();
+    if (!isKnownProvider(provider)) throw new Error(`Unknown model provider: ${ provider }`);
+    if (key === 'heartbeat' && provider === 'antigravity') throw new Error('Google Antigravity cannot be pinned for Heartbeat.');
+    if (choice.effort !== undefined) {
+      const catalog = await modelRouter.providerInfo(true).catch(() => []);
+      const selected = catalog.find(info => info.id === provider)?.models.find(info => info.id === model && !info.unverified);
+      if (selected && !selected.efforts?.some(effort => effort.id === choice.effort)) {
+        throw new Error(`Requested effort "${ choice.effort }" is not advertised for ${ provider }/${ model }. Choose an advertised effort, or omit effort for the default.`);
+      }
+    }
+    return { kind: 'model', choice: { mode: 'pin', provider, model, ...(choice.effort !== undefined ? { effort: choice.effort } : {}) } };
   }
   return { kind: 'model', choice: choice.mode === 'class' ? { mode: 'class', class: choice.class } : { mode: 'list' } };
 }
@@ -94,7 +109,7 @@ export async function validateModelDefault(value: unknown): Promise<ModelDefault
 export async function setModelDefaults(patch: Partial<ModelDefaults>): Promise<ModelDefaults> {
   const current = await getModelDefaults();
   const next: ModelDefaults = { ...current };
-  for (const key of MODEL_DEFAULT_KEYS) if (patch?.[key] !== undefined) next[key] = await validateModelDefault(patch[key]);
+  for (const key of MODEL_DEFAULT_KEYS) if (patch?.[key] !== undefined) next[key] = await validateModelDefault(patch[key], key);
   await SullaSettingsModel.set(MODEL_DEFAULTS_SETTING, next, 'json');
   return next;
 }
@@ -107,16 +122,34 @@ export async function resetModelDefaults(): Promise<ModelDefaults> {
 
 function firstClause(text: string): string { return text.split(/;\s*/)[0].trim() }
 
+/** Resolves the setting shown for an agent from its definition and matching owner binding. */
+export class DefaultAgentModelChoiceResolver {
+  constructor(private readonly bindings: WorkerModelBindings | undefined) {}
+
+  resolve(agent: Pick<AgentDefinition, 'id' | 'slug' | 'model_choice' | 'provider' | 'model'>): AgentModelChoice {
+    const binding = this.bindings?.[agent.slug];
+    const first = binding?.agentId === agent.id && !binding.pendingPublication ? binding.candidates[0] : undefined;
+    if (first) return { mode: 'pin', provider: first.provider, model: first.model, ...(first.effort ? { effort: first.effort } : {}) };
+    return agent.model_choice ?? (agent.provider && agent.model
+      ? { mode: 'pin', provider: agent.provider, model: agent.model }
+      : { mode: 'list' });
+  }
+}
+
 /** Enabled agents for the dropdown: Sulla first, then the Agent Directory. */
 export async function enabledDefaultAgents(): Promise<DefaultAgentOption[]> {
-  const definitions = await agentDefinitionService.list().catch(() => []);
+  const [definitions, routing] = await Promise.all([
+    agentDefinitionService.list().catch(() => []),
+    modelRouter.getEditableState(true).catch(() => null),
+  ]);
+  const choices = new DefaultAgentModelChoiceResolver(routing?.workerBindings);
   const rest = definitions
     .filter(a => a.enabled && a.status !== 'archive' && a.slug !== SULLA_ROUTE_AGENT_ID && a.slug !== DEFAULT_ROUTE_GRAPH_AGENT_ID)
     .map(a => ({
       slug:        a.slug,
       name:        a.name || a.slug,
       whenToCall:  firstClause(a.when_to_call || a.description || ''),
-      modelChoice: a.model_choice ?? (a.provider && a.model ? { mode: 'pin' as const, provider: a.provider, model: a.model } : { mode: 'list' as const }),
+      modelChoice: choices.resolve(a),
     }));
   return [{ slug: SULLA_ROUTE_AGENT_ID, name: 'Sulla', whenToCall: SULLA_WHEN_TO_CALL, modelChoice: { mode: 'list' } }, ...rest];
 }

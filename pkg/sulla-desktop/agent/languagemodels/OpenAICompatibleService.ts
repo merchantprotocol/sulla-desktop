@@ -30,6 +30,7 @@ export class OpenAICompatibleService extends BaseLanguageModel {
   protected retryCount = 3;
   protected defaultTimeoutMs = 180_000;
   protected chatEndpoint = '/chat/completions';
+  private reasoningEffort = '';
 
   constructor(config: LLMServiceConfig) {
     super(config);
@@ -38,6 +39,12 @@ export class OpenAICompatibleService extends BaseLanguageModel {
 
   override getContextWindow(): number {
     return 128_000;
+  }
+
+  override getEffort(): string { return this.reasoningEffort }
+
+  override setEffort(effort?: string): void {
+    this.reasoningEffort = typeof effort === 'string' ? effort.trim() : '';
   }
 
   /**
@@ -674,6 +681,8 @@ export class OpenAICompatibleService extends BaseLanguageModel {
       messages: sanitizedMessages,
     };
 
+    if (this.reasoningEffort) body.reasoning_effort = this.reasoningEffort;
+
     if (options.maxTokens) {
       // Newer models (gpt-5.x, o1, o3) use 'max_completion_tokens'
       if (ModelDetectionService.usesMaxCompletionTokens(this.model)) {
@@ -778,6 +787,8 @@ export class OpenAICompatibleService extends BaseLanguageModel {
     if (typeof maxOut === 'number' && maxOut > 0) {
       transformed.max_output_tokens = maxOut;
     }
+
+    if (body.reasoning_effort) transformed.reasoning = { effort: body.reasoning_effort };
 
     if (body.tools?.length) {
       // Chat Completions shape: { type: 'function', function: { name, description, parameters } }

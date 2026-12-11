@@ -83,7 +83,6 @@ export function providerLetter(state: Pick<ModelRoutingState, 'providers'>, id: 
 
 export function providerKind(state: Pick<ModelRoutingState, 'providers'>, id: string): string {
   const info = findProvider(state, id);
-  if (id === 'antigravity') return 'CLI account · Desktop chat';
   if (info?.accessLabel) return info.accessLabel;
   if (info?.accessMethod) return providerAccessLabel(info.accessMethod);
   if (info?.local) return 'On this Mac';
@@ -370,11 +369,12 @@ export function defaultResolution(state: ModelRoutingState, agent: string, choic
   if (choice.mode === 'pin') {
     const uses = ownChoice ? 'its pinned model' : 'a pinned model';
     const name = providerName(state, choice.provider); const p = findProvider(state, choice.provider);
-    if (!p?.connected) return { agent, uses, text: `${ name } isn’t connected`, warn: true };
+    const effort = choice.effort ? ` · ${ choice.effort } effort` : '';
+    if (!p?.connected) return { agent, uses, text: `${ name } isn’t connected${ effort }`, warn: true };
     const a = availability(state, choice.provider, now);
-    if (a.kind === 'cool') return { agent, uses, text: `waits for ${ name } until ${ formatClock(p.coolingUntil) } (no fallback)`, warn: true };
-    if (!a.ok) return { agent, uses, text: `${ name }: ${ a.why ?? 'Error' } (no fallback)`, warn: true };
-    return { agent, uses, model: shortModelName(modelName(state, choice.provider, choice.model)), text: `${ name } (no fallback)`, warn: false };
+    if (a.kind === 'cool') return { agent, uses, text: `waits for ${ name } until ${ formatClock(p.coolingUntil) }${ effort } (no fallback)`, warn: true };
+    if (!a.ok) return { agent, uses, text: `${ name }: ${ a.why ?? 'Error' }${ effort } (no fallback)`, warn: true };
+    return { agent, uses, model: shortModelName(modelName(state, choice.provider, choice.model)), text: `${ name }${ effort } (no fallback)`, warn: false };
   }
   if (choice.mode === 'list') {
     const t = traceRoute(state, 'agents', now);
