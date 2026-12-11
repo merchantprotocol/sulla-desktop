@@ -268,7 +268,7 @@ export class FilesApplication {
       const content=await loadFileContent(db,config,store,id,versionId);
       if (!content) throw new Error('Audit log content unavailable');
       return content.buffer;
-    }, (collectionId,bytes) => versionWriter.stage(collectionId,bytes), (client,collectionId,path,bytes,staged,fileId) => versionWriter.insert(client,{collectionId,path,bytes,staged,fileId,mime:'application/x-ndjson',
+    }, (collectionId,bytes) => versionWriter.stage(collectionId,bytes), (client,collectionId,path,bytes,staged,fileId,baseVersionId) => versionWriter.insert(client,{collectionId,path,bytes,staged,fileId,baseVersionId,mime:'application/x-ndjson',
       actor:{userId:config.userId,deviceId:config.deviceId,kind:'capability'},createdByType:'user',createdById:'sulla-files',message:'Append audit event'}));
     app.locals.auditWriter=auditWriter;
     new AuditEventRoutes(new AuditSpoolRepository(db), auditWriter).register(app);

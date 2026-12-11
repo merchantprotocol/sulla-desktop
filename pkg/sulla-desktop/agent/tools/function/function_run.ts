@@ -6,9 +6,11 @@
 import { BaseTool, ToolResponse } from '../base';
 import { DEPS_FILES, RUNTIME_URLS } from './constants';
 import { FunctionRuntimeHttpClient } from './FunctionRuntimeHttpClient';
+import { FunctionInstallDiagnostics } from './FunctionInstallDiagnostics';
 import { materializeStoredFunctionInGuest, removeGuestFunctionMaterialization } from './guestFunctionMaterialization';
 import { FunctionBrowserInvocation } from '../../services/FunctionBrowserInvocation';
 import { functionBrowserCompositionRoot } from '../../services/FunctionBrowserCompositionRoot';
+import { runCommand } from '@pkg/agent/tools/util/CommandRunner';
 import type { ExtensionHookPayloadSchema } from '../../extensions/HookRegistry';
 import { ExtensionHookFunctionRunPolicy, ExtensionHookRuntimeCleanup, ExtensionHookRuntimeEnvelopeValidator, MAX_SAFE_HOOK_BYTES } from './ExtensionHookRuntimeSafety';
 export { ExtensionHookFunctionRunPolicy };
@@ -243,7 +245,14 @@ export async function runFunctionStructured(
         if (msg.startsWith('HTTP 404') || msg.startsWith('HTTP 405')) {
           lines.push(`⚠️  Runtime does not support /install — skipping (upgrade the runtime image to enable dependency installation)`);
         } else {
-          return failAndRecord('install', `Dependency installation failed: ${ msg }`);
+          const diagnostics = await new FunctionInstallDiagnostics(runCommand).collect({
+            guestInvocationDirectory: materializedDir,
+            runtime,
+            ...(runtimeContainerPath ? { installPath: runtimeContainerPath } : {}),
+          });
+          console.warn(`[function_run] Dependency installation diagnostics for ${ slug }:\n${ diagnostics }`);
+
+          return failAndRecord('install', `Dependency installation failed: ${ msg }\nDiagnostics:\n${ diagnostics }`);
         }
       }
       lines.push('');

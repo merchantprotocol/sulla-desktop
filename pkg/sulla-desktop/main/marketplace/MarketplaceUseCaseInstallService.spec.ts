@@ -33,6 +33,7 @@ class FakeFiles {
       const trash = requested.searchParams.get('trash') === 'true';
       return Response.json(this.rows.filter(row => row.path.startsWith(prefix) && Boolean(row.deleted_at) === trash));
     }
+    if (path.startsWith('/v1/files/') && init.method === 'DELETE') return new Response(null, { status: 204 });
     if (path === '/v1/agent-files' && init.method === 'POST') {
       this.write += 1;
       return Response.json({ fileId: `${ FILE_ID.slice(0, -1) }${ this.write }`, versionId: `written-${ this.write }`, path: body?.path });
@@ -186,4 +187,35 @@ describe('MarketplaceUseCaseInstallService', () => {
     const approvedPaths = files.calls.filter(call => call.path.endsWith('/approve')).map(call => call.body?.expectedReview?.path);
     expect(approvedPaths).toEqual(['Use Cases/skills/example/references/data.md', 'Use Cases/skills/example/SKILL.md']);
   });
+
+  // Story: Jonathon can reinstall a marketplace item without obsolete bundle files surviving, while local or non-install-owned files stay intact and Files history is retained.
+  // Asked: 2026-12-11 · Source: QA-FIXES-2026-12-11-BRIEF.md S4
+  // Catches: stale install-owned files remaining active, or reinstall deleting user-authored files and their history.
+  it('trashes only stale install-owned files during reinstall', async() => {
+    const folder = 'Use Cases/skills/example';
+    const primary = `${ folder }/SKILL.md`;
+    const staleOwned = `${ folder }/references/removed.md`;
+    const localFile = `${ folder }/notes.md`;
+    const editedOwned = `${ folder }/references/edited.md`;
+    const files = new FakeFiles([
+      { id: FILE_ID, path: primary, current_version_id: 'primary-old', published_version_id: 'primary-old' },
+      { id: 'owned-id', path: staleOwned, current_version_id: 'owned-old', published_version_id: 'owned-old' },
+      { id: 'local-id', path: localFile, current_version_id: 'local-old', published_version_id: 'local-old' },
+      { id: 'edited-id', path: editedOwned, current_version_id: 'edited-draft', published_version_id: 'edited-published' },
+    ]);
+    const marker = 'Published by marketplace install: skill example v1.0.0 (template template-1)';
+    files.details.set('primary-old', { message: marker, created_by_id: 'sulla-marketplace-install' });
+    files.details.set('owned-old', { message: marker, created_by_id: 'sulla-marketplace-install' });
+    files.details.set('local-old', { message: 'Created by Jonathon', created_by_id: 'human' });
+    files.details.set('edited-published', { message: marker, created_by_id: 'sulla-marketplace-install' });
+
+    await new MarketplaceUseCaseInstallService(files as any, noLegacyArtifact).install(
+      'skill', 'example', '2.0.0', 'template-1', { 'SKILL.md': '# New\n' },
+    );
+
+    const deletes = files.calls.filter(call => call.init.method === 'DELETE');
+    expect(deletes.map(call => call.path)).toEqual(['/v1/files/owned-id']);
+    expect(files.calls.find(call => call.path === '/v1/agent-files')?.body).toMatchObject({ expectedVersionId: 'primary-old' });
+  });
+
 });

@@ -8,7 +8,7 @@ import type { StoredFile } from '@pkg/agent/database/models/MarketplaceArtifactM
 import { getSullaFilesClient } from '@pkg/main/sullaFilesClient';
 import type { SullaFilesClient, FilesRequestOptions } from '@pkg/main/sullaFilesClient';
 import { isRetiredCodingManagerSlug } from '@pkg/agent/builtinAgents/index';
-import { MarketplaceArtifactStateReader } from './databaseInstaller';
+import { MarketplaceArtifactStateReader, MarketplaceBundleFilePolicy } from './databaseInstaller';
 
 type UseCaseType = 'agents' | 'skills' | 'workflows' | 'functions' | 'recipes';
 type MarketplaceKind = 'agent' | 'skill' | 'routine' | 'function' | 'recipe';
@@ -118,10 +118,7 @@ export class MarketplaceUseCaseInstallService {
       await this.publish(write, installMessage, authorityId);
     }
 
-    const retainedPaths = [...existing.values()]
-      .filter(row => row.path && !incoming.has(row.path) && row.published_version_id && row.deleted_at == null)
-      .map(row => row.path!)
-      .sort((left, right) => left.localeCompare(right));
+    const retainedPaths = await this.removeStalePublishedFiles(kind, slug, folderPath, incoming, existing, authorityId, overwrite);
     const warning = retainedPaths.length
       ? `Files no longer included in the Marketplace bundle remain published: ${ retainedPaths.join(', ') }.`
       : undefined;
@@ -247,6 +244,46 @@ export class MarketplaceUseCaseInstallService {
     return results;
   }
 
+  /** Trashes only stale files still owned by this Marketplace install; Files keeps their old versions in history. */
+  private async removeStalePublishedFiles(
+    kind: MarketplaceKind,
+    slug: string,
+    folderPath: string,
+    incoming: Map<string, InstallFile>,
+    existing: Map<string, FilesRow>,
+    authorityId: string,
+    overwrite: boolean,
+  ): Promise<string[]> {
+    const retainedPaths: string[] = [];
+    for (const row of existing.values()) {
+      if (!row.path || !row.path.startsWith(`${ folderPath }/`) || incoming.has(row.path) || !row.published_version_id || row.deleted_at != null) continue;
+
+      // Preserve a newer local draft unless the caller explicitly chose to overwrite this Use Case.
+      const currentVersionId = row.current_version_id ?? row.published_version_id;
+      if (currentVersionId !== row.published_version_id && !overwrite) {
+        retainedPaths.push(row.path);
+        continue;
+      }
+
+      const published = await this.versionDetails(row.id, row.published_version_id);
+      const install = this.parseInstallMessage(published.version?.message ?? '');
+      if (published.version?.created_by_id !== INSTALL_AGENT || !install || install.kind !== kind || install.slug !== slug) {
+        retainedPaths.push(row.path);
+        continue;
+      }
+      if (await this.files.currentAuthorityId() !== authorityId) {
+        throw new Error('Files account changed during Marketplace install; switch back to the original account before retrying.');
+      }
+      const response = await this.files.request(
+        `/v1/files/${ encodeURIComponent(row.id) }`,
+        { method: 'DELETE' },
+        this.agentAuthority(),
+      );
+      if (!response.ok) throw await this.failure(response, `Files could not remove obsolete Marketplace file ${ row.path }`);
+    }
+    return retainedPaths.sort((left, right) => left.localeCompare(right));
+  }
+
   private async publish(write: UseCaseWriteResult, message: string, authorityId: string): Promise<void> {
     if (await this.files.currentAuthorityId() !== authorityId) {
       throw new Error('Files account changed during Marketplace install; switch back to the original account before retrying.');
@@ -308,7 +345,8 @@ export class MarketplaceUseCaseInstallService {
         throw new Error(`Marketplace bundle contains an unsupported file: ${ name }`);
       }
       return { name, content };
-    }).sort((a, b) => a.name.localeCompare(b.name));
+    }).filter(file => !MarketplaceBundleFilePolicy.isGeneratedCacheFile(file.name))
+      .sort((a, b) => a.name.localeCompare(b.name));
   }
 
   private primaryLast(kind: MarketplaceKind, writes: UseCaseWriteResult[]): UseCaseWriteResult[] {

@@ -59,4 +59,27 @@ describe('installed-extension prompt snapshot', () => {
     await vi.advanceTimersByTimeAsync(10_001);
     await expect(retry).resolves.toEqual([entry]);
   });
+
+  // Story: Jonathon no longer sees an uninstalled recipe in list_installed_extensions after uninstall succeeds.
+  // Asked: 2026-12-11 · Source: QA-FIXES-2026-12-11-BRIEF.md S3
+  // Catches: the 60-second installed-extension cache returning a recipe that was just removed.
+  it('invalidates the installed-extension snapshot after uninstall', async() => {
+    const service = new ExtensionService();
+    (service as any).backendUrl = 'http://127.0.0.1:6107';
+    vi.spyOn(service as any, 'getRequestHeaders').mockReturnValue({});
+    vi.spyOn(service, 'fetchMarketplaceData').mockResolvedValue([]);
+    const installed = { recipe: { version: '1.0.0', metadata: {}, labels: {}, status: 'running' } };
+    const fetchMock = vi.fn(async(url: string, init?: RequestInit) => {
+      if (url.includes('/uninstall?')) return new Response(null, { status: 204 });
+      if (url.endsWith('/v1/extensions')) return Response.json(fetchMock.mock.calls.filter(([called]) => String(called).endsWith('/v1/extensions')).length === 1 ? installed : {});
+      throw new Error(`Unexpected request: ${ url } ${ init?.method ?? 'GET' }`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    expect((await service.fetchInstalledExtensions()).map(extension => extension.id)).toEqual(['recipe']);
+    expect(await service.uninstallExtension('recipe')).toEqual({ ok: true });
+    expect(await service.fetchInstalledExtensions()).toEqual([]);
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/v1/extensions'))).toHaveLength(2);
+  });
+
 });

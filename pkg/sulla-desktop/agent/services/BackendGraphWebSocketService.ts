@@ -1652,6 +1652,7 @@ export class BackendGraphWebSocketService {
     let delegatedTaskIndex = recordedTaskIndex;
     let workspacePath: string | undefined;
     let recoverExistingWorkspace = false;
+    const persistenceKey = conversationPersistenceKey(channelId, threadId, state);
     if (delegatedJobId) {
       const { getJob } = await import('../tools/agents/jobRegistry');
       const job = await getJob(String(delegatedJobId));
@@ -1670,14 +1671,20 @@ export class BackendGraphWebSocketService {
       providerCliSnapshot ??= task?.providerCliSnapshot;
       workspacePath = task?.workspacePath;
       recoverExistingWorkspace = Boolean(workspacePath && (task?.status === 'parked' || metadata.containerPersistenceKey));
-    } else if (!providerCliSnapshot) {
-      // Ordinary chats capture the approved selection once per root container.
-      // A vanished container passes its captured snapshot through recovery; an
-      // existing lifecycle keeps its own snapshot even when settings change.
-      providerCliSnapshot = recoveryCliSnapshot ?? existing?.providerCliSnapshot;
-      if (!providerCliSnapshot && !existing && !recoveryCliSnapshot) {
-        const { captureProviderCliSnapshot } = await import('../../backend/providerCliUpdates');
-        providerCliSnapshot = await captureProviderCliSnapshot();
+    } else {
+      // Ordinary conversation containers always have a stable persistence key.
+      // Recreated chats should inventory their retained container so idle close
+      // and app restart reuse its workspace instead of orphaning it.
+      recoverExistingWorkspace = Boolean(persistenceKey);
+      if (!providerCliSnapshot) {
+        // Ordinary chats capture the approved selection once per root container.
+        // A vanished container passes its captured snapshot through recovery; an
+        // existing lifecycle keeps its own snapshot even when settings change.
+        providerCliSnapshot = recoveryCliSnapshot ?? existing?.providerCliSnapshot;
+        if (!providerCliSnapshot && !existing && !recoveryCliSnapshot) {
+          const { captureProviderCliSnapshot } = await import('../../backend/providerCliUpdates');
+          providerCliSnapshot = await captureProviderCliSnapshot();
+        }
       }
     }
     let workerMappingKey = JSON.stringify([route ? [route.slug, route.revision, route.connections] : null, providerCliSnapshot ?? null]);
@@ -1726,7 +1733,7 @@ export class BackendGraphWebSocketService {
       model, state, providerCliSnapshot, workspacePath,
       recoverExistingWorkspace,
       legacyConversationJobId: delegatedJobId ? `chat-${ threadId }` : undefined,
-      persistenceKey: conversationPersistenceKey(channelId, threadId, state),
+      persistenceKey,
     });
     const idleTimer = this.armConversationIdle(key, lifecycle);
     this.conversationContainers.set(key, { provider, model, agentId, lifecycle, idleTimer, workerMappingKey, providerCliSnapshot });
