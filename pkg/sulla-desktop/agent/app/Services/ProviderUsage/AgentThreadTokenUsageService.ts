@@ -9,7 +9,7 @@ import type {
   AgentTokenUsageSample,
 } from '@pkg/shared/agentThreadTokenUsage';
 import { PricingCatalog } from './PricingCatalog';
-import { UsageWriteQueue } from './UsageWriteQueue';
+import { UsageWriteQueue, type UsageWriteQueueDrainEnqueue } from './UsageWriteQueue';
 
 export interface AgentThreadTokenUsageState {
   version: 1;
@@ -36,6 +36,11 @@ export interface AgentThreadTokenUsageSettingsStore {
   saveSetting(key: string, value: string): Promise<void>;
 }
 
+interface PendingAgentThreadUsageBatch {
+  samples: AgentTokenUsageSample[];
+  timer?: ReturnType<typeof setTimeout>;
+}
+
 /** Stores one compact aggregate per graph thread under an indexed settings key. */
 export class SettingsAgentThreadTokenUsageRepository implements AgentThreadTokenUsageRepository {
   private static readonly keyPrefix = 'agent-thread-token-usage-v1:';
@@ -60,21 +65,37 @@ export class SettingsAgentThreadTokenUsageRepository implements AgentThreadToken
 export class AgentThreadTokenUsageService {
   private static readonly threadIdPattern = /^[A-Za-z0-9_.:-]{1,160}$/;
   private static readonly modelPattern = /^[A-Za-z0-9._/-]{1,120}$/;
+  private static readonly queueKeyPrefix = 'agent-thread-token-usage:';
+  private static readonly flushDelayMs = 2_000;
+  /**
+   * Provider usage samples are count-only and process-local until their batch is saved.
+   * The quiet-period flush follows the final provider event at run end; summary reads and
+   * queue shutdown force an immediate flush. A hard process crash can lose samples buffered
+   * since the latest successful write (potentially the still-active run if events keep
+   * resetting the debounce window); normal queue shutdown does not discard that buffer.
+   */
+  private readonly pendingByThread = new Map<string, PendingAgentThreadUsageBatch>();
 
   constructor(
     private readonly repository: AgentThreadTokenUsageRepository,
     private readonly queue: UsageWriteQueue,
     private readonly pricing: PricingCatalog,
-  ) {}
+  ) {
+    this.queue.registerDrainHandler((key, enqueue) => this.flushPending(key, enqueue));
+  }
 
   record(sample: AgentTokenUsageSample): Promise<void> {
     const safe = this.normalizeSample(sample);
     if (!safe) return Promise.resolve();
-    const queueKey = this.queueKey(safe.threadId);
-    return this.queue.enqueue(queueKey, async() => {
-      const current = this.state(await this.repository.read(safe.threadId), safe.threadId);
-      await this.repository.write(safe.threadId, this.add(current, safe));
-    });
+    if (!this.queue.isAccepting) return Promise.reject(new Error('UsageWriteQueue is not running'));
+    let batch = this.pendingByThread.get(safe.threadId);
+    if (!batch) {
+      batch = { samples: [] };
+      this.pendingByThread.set(safe.threadId, batch);
+    }
+    batch.samples.push(safe);
+    this.scheduleFlush(safe.threadId);
+    return Promise.resolve();
   }
 
   async summary(threadId: string): Promise<AgentThreadTokenUsageSummary> {
@@ -211,6 +232,55 @@ export class AgentThreadTokenUsageService {
   }
 
   private queueKey(threadId: string): string {
-    return `agent-thread-token-usage:${threadId}`;
+    return `${AgentThreadTokenUsageService.queueKeyPrefix}${threadId}`;
+  }
+
+  private scheduleFlush(threadId: string): void {
+    const batch = this.pendingByThread.get(threadId);
+    if (!batch) return;
+    if (batch.timer) clearTimeout(batch.timer);
+    batch.timer = setTimeout(() => {
+      batch.timer = undefined;
+      void this.flushPending(this.queueKey(threadId), (key, operation) => this.queue.enqueue(key, operation))
+        .catch(() => console.warn('[AgentThreadTokenUsageService] Deferred usage flush failed; samples remain buffered.'));
+    }, AgentThreadTokenUsageService.flushDelayMs);
+  }
+
+  private async flushPending(key: string | undefined, enqueue: UsageWriteQueueDrainEnqueue): Promise<void> {
+    const prefix = AgentThreadTokenUsageService.queueKeyPrefix;
+    const threadIds = key === undefined
+      ? [...this.pendingByThread.keys()]
+      : key.startsWith(prefix) ? [key.slice(prefix.length)] : [];
+    const results = await Promise.allSettled(threadIds.map(threadId => this.flushThread(threadId, enqueue)));
+    const failed = results.find(result => result.status === 'rejected');
+    if (failed?.status === 'rejected') throw failed.reason;
+  }
+
+  private async flushThread(threadId: string, enqueue: UsageWriteQueueDrainEnqueue): Promise<void> {
+    const batch = this.pendingByThread.get(threadId);
+    if (!batch) return;
+    if (batch.timer) clearTimeout(batch.timer);
+    batch.timer = undefined;
+    this.pendingByThread.delete(threadId);
+
+    try {
+      await enqueue(this.queueKey(threadId), async() => {
+        let current = this.state(await this.repository.read(threadId), threadId);
+        for (const sample of batch.samples) current = this.add(current, sample);
+        await this.repository.write(threadId, current);
+      });
+    } catch (error) {
+      this.restoreBatch(threadId, batch);
+      throw error;
+    }
+  }
+
+  private restoreBatch(threadId: string, failedBatch: PendingAgentThreadUsageBatch): void {
+    const newerBatch = this.pendingByThread.get(threadId);
+    if (!newerBatch) {
+      this.pendingByThread.set(threadId, failedBatch);
+      return;
+    }
+    newerBatch.samples = [...failedBatch.samples, ...newerBatch.samples];
   }
 }
