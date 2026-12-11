@@ -11,7 +11,7 @@ type Call = { path: string; init: RequestInit; body?: Record<string, any> };
 
 const FILE_ID = '11111111-1111-4111-8111-111111111111';
 const REQUEST_ID = '22222222-2222-4222-8222-222222222222';
-const noLegacyArtifact = { read: async() => ({ exists: false, userEdited: false, contentEdited: false, sourceKind: null, systemOwned: false }) };
+const noLegacyArtifact = { read: async() => ({ exists: false, userEdited: false, contentEdited: false, sourceKind: undefined, systemOwned: false }) };
 
 class FakeFiles {
   readonly calls: Call[] = [];
