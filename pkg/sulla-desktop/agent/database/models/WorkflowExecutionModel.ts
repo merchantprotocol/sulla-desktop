@@ -7,6 +7,7 @@ import { BaseModel } from '../BaseModel';
 import { postgresClient } from '../PostgresClient';
 import { WorkflowAdmissionRepository } from '../repositories/WorkflowAdmissionRepository';
 import { InProcessWorkflowAdmission } from '../../services/InProcessWorkflowAdmission';
+import { getWorkflowManagerClient } from '../../services/WorkflowManagerClient';
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
 
@@ -126,43 +127,54 @@ export class WorkflowExecutionModel extends BaseModel<WorkflowExecutionAttribute
       supersedesExecutionId?: string;
       signal?: AbortSignal;
       existingRunResume?: boolean;
+      managerHealthProbe?: () => Promise<boolean>;
     },
   ): Promise<void> {
     const maxConcurrentRuns = Math.max(1, Math.floor(options.maxConcurrentRuns));
     const repository = new WorkflowAdmissionRepository();
-    const admission = new InProcessWorkflowAdmission();
-    const requestedAt = admission.now();
-    await admission.waitForSlot(() => postgresClient.transaction(async(client) => {
-      // Keep the cross-process lock order identical to manager.startRun: workflow, then machine.
-      await repository.lockWorkflow(client, params.workflowId);
-      const active = await repository.activeExecutionIds(
-        client, params.workflowId, maxConcurrentRuns, options.supersedesExecutionId,
-      );
-      if (active.length >= maxConcurrentRuns) {
-        throw new Error(`Workflow has reached its ${ maxConcurrentRuns } concurrent run limit; active executions: ${ active.join(', ') }.`);
-      }
+    const managerHealthProbe = options.managerHealthProbe ?? (() => getWorkflowManagerClient().isHealthy());
+    const admission = new InProcessWorkflowAdmission(undefined, undefined, managerHealthProbe);
+    let requestedAt: Date | undefined;
+    await admission.waitForSlot(async() => {
+      const managerHealthy = !params.parentExecutionId && !options.existingRunResume
+        ? await admission.managerIsHealthy()
+        : false;
+      return postgresClient.transaction(async(client) => {
+        // Keep the cross-process lock order identical to manager.startRun: workflow, then machine.
+        await repository.lockWorkflow(client, params.workflowId);
+        const active = await repository.activeExecutionIds(
+          client, params.workflowId, maxConcurrentRuns, options.supersedesExecutionId,
+        );
+        if (active.length >= maxConcurrentRuns) {
+          throw new Error(`Workflow has reached its ${ maxConcurrentRuns } concurrent run limit; active executions: ${ active.join(', ') }.`);
+        }
 
-      if (!params.parentExecutionId) {
-        await repository.lockMachine(client);
-        const cap = await repository.readMachineCap(client);
-        if (cap !== null && !options.existingRunResume) {
-          const reusesRunningSlot = options.supersedesExecutionId
-            ? await repository.isRunningTopLevelDesktop(client, options.supersedesExecutionId)
-            : false;
-          if (!reusesRunningSlot) {
-            const running = await repository.countRunningTopLevelDesktop(client);
-            const olderQueuedRun = await repository.hasOlderQueuedTopLevelDesktop(client, requestedAt);
-            if (running >= cap || olderQueuedRun) return false;
+        if (!params.parentExecutionId) {
+          await repository.lockMachine(client);
+          const cap = await repository.readMachineCap(client);
+          if (cap !== null && !options.existingRunResume) {
+            const reusesRunningSlot = options.supersedesExecutionId
+              ? await repository.isRunningTopLevelDesktop(client, options.supersedesExecutionId)
+              : false;
+            if (!reusesRunningSlot) {
+              const running = await repository.countRunningTopLevelDesktop(client);
+              const admissionTime = requestedAt ?? await repository.databaseNow(client);
+              requestedAt = admissionTime;
+              const olderQueuedRun = managerHealthy
+                ? await repository.hasOlderQueuedTopLevelDesktop(client, admissionTime)
+                : false;
+              if (running >= cap || olderQueuedRun) return false;
+            }
           }
         }
-      }
 
-      if (options.supersedesExecutionId) {
-        await WorkflowExecutionModel.supersede(options.supersedesExecutionId, params.executionId, client);
-      }
-      await WorkflowExecutionModel.markRunning(params, client);
-      return true;
-    }), options.signal);
+        if (options.supersedesExecutionId) {
+          await WorkflowExecutionModel.supersede(options.supersedesExecutionId, params.executionId, client);
+        }
+        await WorkflowExecutionModel.markRunning(params, client);
+        return true;
+      });
+    }, options.signal);
   }
 
   /** Backward-compatible name for callers and tests written for singleton admission. */

@@ -54,7 +54,7 @@ export class PostgresWorkflowRunTokenRepository implements WorkflowRunTokenRepos
       `SELECT e.execution_id,e.owner_issuer,e.owner_subject,e.authority_id,e.organization_id
          FROM workflow_run_tokens t
          JOIN workflow_executions e ON e.execution_id=t.execution_id
-        WHERE t.token_hash=$1`,
+        WHERE t.token_hash=$1 AND e.updated_at >= NOW() - INTERVAL '10 minutes'`,
       [tokenHash],
     )).rows[0] as Record<string, unknown> | undefined;
     if (typeof row?.execution_id !== 'string' || typeof row.owner_issuer !== 'string' || typeof row.owner_subject !== 'string') return null;

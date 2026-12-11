@@ -42,6 +42,8 @@ const UNLIMITED_PROMOTION_BATCH = 2_147_483_647;
 /** Serializes machine-wide starts and drains persistent queued workflow executions. */
 export class MachineWorkflowAdmission {
   #timer: ReturnType<typeof setInterval> | null = null;
+  #draining = false;
+  #drainPending = false;
 
   constructor(
     private readonly repository: MachineWorkflowAdmissionRepository,
@@ -67,9 +69,10 @@ export class MachineWorkflowAdmission {
     if (parentExecutionId) return { status: 'running', cap: null };
     await this.repository.lockMachine(client);
     const cap = await this.cap(client);
-    if (cap === null) return { status: 'running', cap };
+    const queued = await this.repository.hasEligibleQueuedTopLevel(client);
+    if (cap === null) return { status: queued ? 'queued' : 'running', cap };
     const running = await this.repository.countRunningTopLevel(client);
-    return { status: running >= cap ? 'queued' : 'running', cap };
+    return { status: running >= cap || queued ? 'queued' : 'running', cap };
   }
 
   async snapshot(): Promise<MachineWorkflowAdmissionSnapshot> {
@@ -79,6 +82,33 @@ export class MachineWorkflowAdmission {
 
   /** Promote oldest persistent queue entries while capacity is available, then launch them. */
   async drain(): Promise<void> {
+    if (this.#draining) {
+      this.#drainPending = true;
+      return;
+    }
+
+    this.#draining = true;
+    let failure: unknown;
+    let failed = false;
+    try {
+      do {
+        this.#drainPending = false;
+        try {
+          await this.drainOnce();
+        } catch (error) {
+          if (!failed) {
+            failure = error;
+            failed = true;
+          }
+        }
+      } while (this.#drainPending);
+    } finally {
+      this.#draining = false;
+    }
+    if (failed) throw failure;
+  }
+
+  private async drainOnce(): Promise<void> {
     const { invalid, promoted } = await this.repository.withTransaction(async(client) => {
       await this.repository.lockMachine(client);
       const cap = await this.cap(client);
