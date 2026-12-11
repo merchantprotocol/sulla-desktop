@@ -8,6 +8,8 @@ import type { WorkerModelBinding } from '@pkg/agent/languagemodels/workerModelBi
 /** One editor for the existing definition and its installation-owned execution selection. */
 export class AgentModelConfiguration {
   private opened?: WorkerModelBinding;
+  private expectedRevision = 0;
+  private expectedToken = '';
   /**
    * disabledDefinition: this exact saved, non-archived definition is disabled, so it is absent from the
    * runnable workers list but its owner may still configure its mapping. It does not make it runnable.
@@ -16,6 +18,10 @@ export class AgentModelConfiguration {
   adopt(state: ModelRoutingState | null): void {
     const binding = state?.workerBindings?.[this.slug];
     this.opened = binding?.agentId === this.id ? JSON.parse(JSON.stringify(binding)) : undefined;
+    const inherited = state?.workerInheritance?.[this.slug];
+    const identity = this.opened ?? (inherited?.agentId === this.id ? JSON.parse(JSON.stringify(inherited)) : undefined);
+    this.expectedRevision = identity?.revision ?? 0;
+    this.expectedToken = identity?.editToken ?? '';
   }
 
   choice(fallback: AgentModelChoice): AgentModelChoice {
@@ -53,10 +59,10 @@ export class AgentModelConfiguration {
     if (JSON.stringify(choice) === JSON.stringify(savedChoice) && JSON.stringify(fallbacks) === JSON.stringify(this.opened?.candidates.slice(1) ?? [])) return undefined;
     if (!this.opened && !fallbacks.length && this.originalChoice && JSON.stringify(choice) === JSON.stringify(this.originalChoice)) return undefined;
     const closed = this.usesBinding(choice, state);
-    if (choice.mode === 'pin' && !closed && JSON.stringify(choice) !== JSON.stringify(this.originalChoice)) throw new Error('This exact model cannot be represented by an owner worker mapping. Choose a connected Claude Code, Codex, or Grok OAuth subscription model.');
-    if (choice.mode === 'pin' && fallbacks.length && !closed) throw new Error('Fallback models require a saved agent using a Claude Code, Codex, or Grok OAuth subscription. Remove the fallbacks or choose one of those providers.');
+    if (choice.mode === 'pin' && !closed && JSON.stringify(choice) !== JSON.stringify(this.originalChoice)) throw new Error('This exact model cannot be represented by an owner worker mapping. Choose a connected Claude Code, Codex, Grok OAuth, or Google Antigravity subscription model.');
+    if (choice.mode === 'pin' && fallbacks.length && !closed) throw new Error('Fallback models require a saved agent using a Claude Code, Codex, Grok OAuth, or Google Antigravity subscription. Remove the fallbacks or choose one of those providers.');
     const candidates = closed && choice.mode === 'pin' ? [{ provider: choice.provider, model: choice.model, ...(choice.effort ? { effort: choice.effort } : {}) }, ...fallbacks.map(row => ({ ...row }))] : null;
     if ((!candidates && !this.opened) || JSON.stringify(candidates) === JSON.stringify(this.opened?.candidates)) return undefined;
-    return { slug: this.slug, agentId: this.id, expectedRevision: this.opened?.revision ?? 0, expectedToken: this.opened?.editToken ?? '', candidates };
+    return { slug: this.slug, agentId: this.id, expectedRevision: this.expectedRevision, expectedToken: this.expectedToken, candidates };
   }
 }

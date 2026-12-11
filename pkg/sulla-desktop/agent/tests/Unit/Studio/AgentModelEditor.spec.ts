@@ -40,7 +40,19 @@ beforeEach(() => {
     if (name === 'model-routing:get') return structuredClone(f.state);
     if (name === 'agent-definitions:list') return [structuredClone(f.agent)];
     if (name === 'agent-definitions:export') return { spec: { skills: [] } };
-    if (name === 'model-routing:worker-set') { const change = args[0]; if (change.candidates === null) delete f.state.workerBindings[change.slug]; else f.state.workerBindings[change.slug] = { ...f.state.workerBindings[change.slug], candidates: change.candidates, revision: 5, editToken: 'new-token' }; return structuredClone(f.state) }
+    if (name === 'model-routing:worker-set') {
+      const change = args[0]; const existing = f.state.workerBindings[change.slug];
+      if (change.candidates === null) {
+        delete f.state.workerBindings[change.slug];
+        if (existing && !existing.pendingPublication) f.state.workerInheritance = { ...(f.state.workerInheritance ?? {}), [change.slug]: { agentId: change.agentId, revision: existing.revision + 1, editToken: 'inherited-token' } };
+      } else {
+        const inherited = f.state.workerInheritance?.[change.slug];
+        const identity = existing?.agentId === change.agentId ? existing : inherited?.agentId === change.agentId ? inherited : undefined;
+        f.state.workerBindings[change.slug] = { ...existing, agentId: change.agentId, candidates: change.candidates, revision: (identity?.revision ?? 0) + 1, editToken: 'new-token' };
+        if (f.state.workerInheritance) delete f.state.workerInheritance[change.slug];
+      }
+      return structuredClone(f.state);
+    }
     if (name === 'agent-definitions:update') return {};
     return [];
   });
@@ -95,6 +107,24 @@ it('clears model-specific effort on version change and explicitly returns to the
   await wrapper.find('[role="switch"]').trigger('click'); await wrapper.findAll('button').find(button => button.text() === 'Save')!.trigger('click'); await flushPromises();
   expect(f.invoke).toHaveBeenCalledWith('agent-definitions:update', 'luna-id', expect.objectContaining({ modelChoice: { mode: 'class', class: 'fast' } }));
   expect(f.invoke).toHaveBeenCalledWith('model-routing:worker-set', expect.objectContaining({ candidates: null, expectedRevision: 4, expectedToken: 'old-token' }));
+});
+it('re-pins after unpin through the editor’s refreshed inheritance state', async() => {
+  const wrapper = await open();
+  await wrapper.find('[role="switch"]').trigger('click');
+  await wrapper.findAll('button').find(button => button.text() === 'Save')!.trigger('click'); await flushPromises();
+  expect(f.state.workerInheritance['codex-luna-worker']).toMatchObject({ agentId: 'luna-id', revision: 5, editToken: 'inherited-token' });
+  expect((wrapper.find('[role="switch"]').element as HTMLButtonElement).getAttribute('aria-checked')).toBe('false');
+
+  await wrapper.find('[role="switch"]').trigger('click');
+  await wrapper.find('[aria-label="Pinned provider"]').setValue('codex');
+  await wrapper.find('[aria-label="Pinned model"]').setValue('gpt-6-luna');
+  await wrapper.findAll('button').find(button => button.text() === 'Save')!.trigger('click'); await flushPromises();
+
+  const updates = f.invoke.mock.calls.filter(call => call[0] === 'model-routing:worker-set');
+  expect(updates[0][1]).toMatchObject({ expectedRevision: 4, expectedToken: 'old-token', candidates: null });
+  expect(updates[1][1]).toMatchObject({ expectedRevision: 5, expectedToken: 'inherited-token', candidates: [{ provider: 'codex', model: 'gpt-6-luna' }] });
+  expect(f.state.workerBindings['codex-luna-worker']).toMatchObject({ agentId: 'luna-id', revision: 6, candidates: [{ provider: 'codex', model: 'gpt-6-luna' }] });
+  expect(f.state.workerInheritance['codex-luna-worker']).toBeUndefined();
 });
 it('reports partial profile failure honestly and does not lose the successful model edit or its new revision', async() => {
   const wrapper = await open(); const original = f.invoke.getMockImplementation()!; let fail = true;

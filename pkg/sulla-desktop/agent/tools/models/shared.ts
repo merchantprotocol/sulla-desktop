@@ -63,7 +63,7 @@ class AntigravityStatusCache {
     const cache = this.cache;
     return cache.fresh() ?? cache.join(async() => {
       const base = { required: true, command: 'agy' };
-      const options = { runInGuest: true, timeoutMs: 10_000, maxOutputChars: 8_000 };
+      const options = { runInGuest: true, target: 'vm' as const, timeoutMs: 10_000, maxOutputChars: 8_000 };
       const version = await runCommand(antigravityGuestCommand('--version'), [], options);
       if (version.exitCode !== 0) {
         return { ...base, installed: false, error: 'Choose Connect Google Antigravity to install the CLI.' };
@@ -118,7 +118,7 @@ export async function getCliStatus(providerId: string): Promise<ProviderRuntimeS
   const res = await runCommand(
     `${ CLI_PATH } command -v ${ cli.command } >/dev/null 2>&1 && ${ cli.versionCommand }`,
     [],
-    { runInGuest: true, timeoutMs: 10_000, maxOutputChars: 4_000 },
+    { runInGuest: true, target: 'vm', timeoutMs: 10_000, maxOutputChars: 4_000 },
   );
 
   if (res.exitCode === 0) {

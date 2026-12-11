@@ -9,13 +9,17 @@ import { SullaSettingsModel } from '../../../database/models/SullaSettingsModel'
 import { ModelRouter, recommendedState } from '../../../languagemodels/modelRouter';
 import { assertWorkerBindingsUnchanged, withWorkerBindingWrite } from '../../../languagemodels/workerBindingAuthority';
 import { MODEL_ROUTING_IPC } from '../../../languagemodels/modelRoutingTypes';
+import { AgentModelConfiguration } from '@pkg/components/studio/AgentModelConfiguration';
 
 const f = vi.hoisted(() => ({ handlers: new Map<string, any>(), store: new Map<string, any>(), gate: null as null | Promise<void> }));
 vi.mock('electron', () => ({ ipcMain: { removeHandler: (key: string) => f.handlers.delete(key), handle: (key: string, fn: any) => f.handlers.set(key, fn) }, BrowserWindow: { getAllWindows: () => [] } }));
-vi.mock('../../../languagemodels/index', () => ({ PROVIDER_FACTORIES: { codex: {}, 'claude-code': {}, grok: {} } }));
+vi.mock('../../../languagemodels/index', () => ({ PROVIDER_FACTORIES: { codex: {}, 'claude-code': {}, grok: {}, antigravity: {} } }));
 vi.mock('../../../services/IntegrationService', () => ({ getIntegrationService: () => ({ onValueChange: vi.fn() }) }));
 // Account lookup is the slow step between an owner's opened draft and its save; tests hold it open.
-vi.mock('../../../services/WorkerModelRouting', () => ({ workerModelRouting: { subscriptionConnections: async() => { await f.gate; return { codex: 'subscription-id' } } } }));
+vi.mock('../../../services/WorkerModelRouting', () => ({ workerModelRouting: { subscriptionConnections: async(candidates: any[]) => {
+  await f.gate;
+  return Object.fromEntries([...new Set(candidates.map(candidate => candidate.provider))].map(provider => [provider, provider === 'antigravity' ? 'profile-gen-1' : 'subscription-id']));
+} } }));
 
 const candidates = [{ provider: 'codex', model: 'luna', effort: 'max' }];
 const agents = ['luna', 'sonnet'].map(slug => ({ id: `${ slug }-id`, slug, name: slug, enabled: true, model_choice: { mode: 'class', class: 'fast' }, run_location: 'container' }));
@@ -34,7 +38,10 @@ beforeEach(() => {
     f.store.set(key, structuredClone(value));
   });
   f.store.set('modelRouting', { ...recommendedState(), workerBindings: { sonnet: { agentId: 'sonnet-id', revision: 4, candidates } } });
-  router = new ModelRouter(() => ({ getAvailableProviders: async() => [{ id: 'codex', connected: true }], getModelsForProvider: async() => [{ id: 'luna', efforts: [{ id: 'max' }] }] }));
+  router = new ModelRouter(() => ({
+    getAvailableProviders: async() => [{ id: 'codex', connected: true }, { id: 'antigravity', connected: true }],
+    getModelsForProvider: async(provider: string) => provider === 'antigravity' ? [{ id: 'gemini-4-neon' }] : [{ id: 'luna', efforts: [{ id: 'max' }] }],
+  }));
   new ModelRoutingIpcController({ removeHandler: (key: string) => f.handlers.delete(key), handle: (key: string, fn: any) => f.handlers.set(key, fn) } as any, { router, recommendedState: () => ({}), listAgents: async() => agents, onIntegrationValueChange: vi.fn(), broadcast: vi.fn() }).register();
 });
 
@@ -65,6 +72,42 @@ describe('owner worker mapping writes', () => {
     const current = structuredClone(settings().workerBindings.luna);
     await expect(save({ expectedRevision: current.revision, expectedToken: current.editToken, candidates: [{ ...candidates[0], effort: 'ultra' }] })).rejects.toThrow('effort supported');
     expect(settings().workerBindings.luna).toEqual(current);
+  });
+
+  it('re-pins after unpin using same-session or reloaded inheritance and rejects the competing stale edit', async() => {
+    const baseChoice = { mode: 'class', class: 'fast' } as const;
+    const pinChoice = { mode: 'pin', provider: 'codex', model: 'luna' } as const;
+    const initial = await f.handlers.get(MODEL_ROUTING_IPC.get)(null);
+    const beforePin = new AgentModelConfiguration('luna-id', 'luna', initial, baseChoice);
+    const pin = beforePin.change(pinChoice, [], initial)!;
+    const pinned = await save(pin);
+    expect(settings().workerBindings.luna).toMatchObject({ agentId: 'luna-id', revision: 1, candidates: [{ provider: 'codex', model: 'luna' }] });
+
+    const activeEditor = new AgentModelConfiguration('luna-id', 'luna', pinned, baseChoice);
+    const unpin = activeEditor.change(baseChoice, [], pinned)!;
+    const shared = await save(unpin);
+    const inheritance = settings().workerInheritance.luna;
+    expect(inheritance).toMatchObject({ agentId: 'luna-id', revision: 2 });
+    activeEditor.adopt(shared);
+    expect(activeEditor.choice(baseChoice)).toEqual(baseChoice);
+    expect(activeEditor.fallbacks()).toEqual([]);
+
+    const sameSession = activeEditor.change(pinChoice, [], shared)!;
+    const reopened = new AgentModelConfiguration('luna-id', 'luna', shared, baseChoice);
+    const freshEditor = reopened.change(pinChoice, [], shared)!;
+    expect(sameSession).toMatchObject({ expectedRevision: inheritance.revision, expectedToken: inheritance.editToken });
+    expect(freshEditor).toEqual(sameSession);
+
+    await save(freshEditor);
+    expect(settings().workerBindings.luna).toMatchObject({ agentId: 'luna-id', revision: 3, candidates: [{ provider: 'codex', model: 'luna' }] });
+    await expect(save(sameSession)).rejects.toThrow('changed elsewhere');
+    expect(settings().workerBindings.luna.revision).toBe(3);
+  });
+
+  it('accepts a connected Antigravity subscription for a worker mapping and reports it among supported providers', async() => {
+    await expect(save({ candidates: [{ provider: 'antigravity', model: 'gemini-4-neon' }] })).resolves.toBeDefined();
+    expect(settings().workerBindings.luna).toMatchObject({ connections: { antigravity: 'profile-gen-1' }, candidates: [{ provider: 'antigravity', model: 'gemini-4-neon' }] });
+    await expect(save({ candidates: [{ provider: 'anthropic', model: 'opus' }] })).rejects.toThrow('Google Antigravity subscription');
   });
 });
 

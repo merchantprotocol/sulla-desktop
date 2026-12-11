@@ -69,7 +69,7 @@ export async function fetchClaudeCliModels(expectedAccountId?: string): Promise<
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
     };
     const script = `catalog_config=$(mktemp -d) || exit 1; trap 'rm -rf "$catalog_config"' EXIT; export CLAUDE_CONFIG_DIR="$catalog_config"; node -e '${ DISCOVERY_SCRIPT.replace(/'/g, `'"'"'`) }'`;
-    const result = await runCommand(script, [], { runInGuest: true, timeoutMs: 20_000, maxOutputChars: 2_000_000,
+    const result = await runCommand(script, [], { runInGuest: true, target: 'vm', timeoutMs: 20_000, maxOutputChars: 2_000_000,
       stdin: JSON.stringify({ environment, requestId: randomUUID() }) });
     if (result.exitCode !== 0) return null;
     const models = parseClaudeCliModels(JSON.parse(result.stdout));

@@ -48,7 +48,7 @@ const remembered = reactive<Record<ModelDefaultKey, { agentId: string; choice: A
 
 const agents = computed<DefaultAgentOption[]>(() => ds.value?.agents ?? []);
 const atDefault = computed(() => !!ds.value && sameModelDefaults(ds.value.defaults, ds.value.recommended));
-const pinProviders = computed(() => providerOrder(props.state).map(id => props.state.providers.find(p => p.id === id)!).filter(p => p?.connected && p.id !== 'antigravity'));
+const pinProviders = computed(() => providerOrder(props.state).map(id => props.state.providers.find(p => p.id === id)!).filter(p => p?.connected));
 
 function clone<T>(x: T): T { return JSON.parse(JSON.stringify(x)); }
 function initials(name: string) { return name.split(/\s+/).filter(Boolean).map(w => w[0]).join('').slice(0, 2).toUpperCase(); }
