@@ -305,7 +305,7 @@ export abstract class BaseLanguageModel {
   }
 
   /** Effective service setting; null means this service does not report effort. */
-  getEffort(): string | undefined { return undefined }
+  getEffort(): string | null { return null }
 
   getBaseUrl(): string {
     return this.baseUrl;

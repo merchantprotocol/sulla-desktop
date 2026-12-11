@@ -77,6 +77,30 @@ describe('AntigravityModelCatalog', () => {
     expect(run).toHaveBeenCalledTimes(2);
   });
 
+  it('strips ANSI escapes, accepts multi-space separators, and reuses seedFromOutput without re-running agy', async() => {
+    const ansiOutput = [
+      '\u001b[36mgemini-4-neon-high\u001b[0m  Gemini 4 Neon (High)',
+      '\u001b[36mgemini-4-neon-xhigh\u001b[0m\t\u001b[1mGemini 4 Neon (XHigh)\u001b[0m',
+    ].join('\n');
+    const run = vi.fn(async() => ({ exitCode: 0, stdout: ansiOutput, stderr: '' }));
+    const catalog = new AntigravityModelCatalog({ run });
+
+    const seeded = catalog.seedFromOutput(ansiOutput);
+    expect(seeded).toEqual([
+      expect.objectContaining({
+        id:            'gemini-4-neon',
+        name:          'Gemini 4 Neon',
+        defaultEffort: 'high',
+        efforts:       [
+          expect.objectContaining({ id: 'high' }),
+          expect.objectContaining({ id: 'xhigh' }),
+        ],
+      }),
+    ]);
+    await expect(catalog.list()).resolves.toEqual(seeded);
+    expect(run).not.toHaveBeenCalled();
+  });
+
   it('integrates Antigravity into cross-vendor company detection, worker subscription guard, and per-job effort routing', () => {
     expect(workflowCompany('antigravity', 'gemini-4-neon')).toBe('google');
     expect(workflowCompany('antigravity', 'gemini-pro-orchestrator-neon')).toBe('google');

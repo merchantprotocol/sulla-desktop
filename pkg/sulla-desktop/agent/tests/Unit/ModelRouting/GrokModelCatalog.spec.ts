@@ -14,6 +14,8 @@ vi.mock('@pkg/main/firstRun/pendingCredentials', () => ({ getPendingCredential: 
 vi.mock('@pkg/utils/firstRunTraceSink', () => ({ firstRunTrace: vi.fn() }));
 
 import { GrokModelCatalog } from '../../../languagemodels/GrokModelCatalog';
+import { GROK_CLI_VERSION, GrokService } from '../../../languagemodels/GrokService';
+import { effectiveModelChoice } from '../../../languagemodels/threadModelChoice';
 
 describe('GrokModelCatalog', () => {
   it('parses /models-v2 object efforts, canonical order, labels, context, and declared defaults', () => {
@@ -94,5 +96,35 @@ describe('GrokModelCatalog', () => {
     expect(transport.getModels).toHaveBeenCalledTimes(6);
     expect(warn.mock.calls.flat().join(' ')).not.toContain('private transport detail');
     warn.mockRestore();
+  });
+
+  it('sends reasoning.effort on Responses API, reasoning_effort on Chat Completions, bumps CLI version, and allows per-job Grok effort', async() => {
+    expect(GROK_CLI_VERSION).toBe('1.0.92');
+
+    const responsesBody = vi.fn(async(url: string, _init: RequestInit) => url.endsWith('/responses')
+      ? Response.json({ output_text: 'ok', status: 'completed' })
+      : Response.json({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] }));
+    vi.stubGlobal('fetch', responsesBody);
+    try {
+      const oauthSvc = new GrokService({ id: 'grok', model: 'grok-4.6', baseUrl: 'https://cli-chat-proxy.grok.com/v1', apiKey: 'synthetic-token', accountId: 'oauth' }, true, false, 'xhigh');
+      expect(oauthSvc.getEffort()).toBe('xhigh');
+      await oauthSvc.chat([{ role: 'user', content: 'hi' }]);
+      const [oauthUrl, oauthInit] = responsesBody.mock.calls[0];
+      expect(oauthUrl).toBe('https://cli-chat-proxy.grok.com/v1/responses');
+      expect(JSON.parse(String(oauthInit.body))).toMatchObject({ model: 'grok-4.6', reasoning: { effort: 'xhigh' } });
+
+      const meteredSvc = new GrokService({ id: 'grok', model: 'grok-4.6', baseUrl: 'https://api.x.ai/v1', apiKey: 'synthetic-key', accountId: 'api-key' }, false, false, 'high');
+      expect(meteredSvc.getEffort()).toBe('high');
+      await meteredSvc.chat([{ role: 'user', content: 'hi' }]);
+      const [meteredUrl, meteredInit] = responsesBody.mock.calls[1];
+      expect(meteredUrl).toBe('https://api.x.ai/v1/chat/completions');
+      expect(JSON.parse(String(meteredInit.body))).toMatchObject({ model: 'grok-4.6', reasoning_effort: 'high' });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    expect(effectiveModelChoice({ provider: 'grok', model: 'grok-4.6', effort: 'xhigh' })).toEqual({
+      mode: 'pin', provider: 'grok', model: 'grok-4.6', effort: 'xhigh',
+    });
   });
 });

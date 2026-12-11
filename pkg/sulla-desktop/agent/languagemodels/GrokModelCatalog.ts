@@ -130,11 +130,10 @@ export class GrokModelCatalog {
   }
 
   async list(options: { forceRefresh?: boolean; accountId?: string } = {}): Promise<GrokCatalogModel[]> {
+    if (options.forceRefresh) this.clear();
     const cache = this.cache;
-    if (!options.forceRefresh) {
-      const fresh = cache.fresh();
-      if (fresh) return fresh;
-    }
+    const fresh = cache.fresh();
+    if (fresh) return fresh;
     return cache.join(async() => {
       const urls = [`${ GROK_SUBSCRIPTION_BASE_URL }/models-v2`, `${ GROK_SUBSCRIPTION_BASE_URL }/models`];
       for (const url of urls) {

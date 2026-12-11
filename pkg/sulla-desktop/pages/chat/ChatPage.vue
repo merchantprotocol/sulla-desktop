@@ -397,19 +397,19 @@ const modelSelector   = new AgentModelSelectorController({
   isRunning:   _modelIsRunning,
   modelName:   _modelName,
   modelMode:   _modelMode,
-  onSelectForChat: ({ providerId, modelId, agentId, label }) => {
+  onSelectForChat: ({ providerId, modelId, effort, agentId, label }) => {
     const known = findModel(modelId);
     const selected = modelId
       ? known ?? { id: modelId, name: label || modelId, tier: 'hosted' as const, ctx: '' }
       : { id: '', name: 'Default', tier: 'hosted' as const, ctx: '' };
-    controller.selectForChatByHuman(selected, providerId || null, agentId);
+    controller.selectForChatByHuman(selected, providerId || null, agentId, effort || null);
   },
 });
 controller.agentModelOf = agentId => modelSelector.agentOptions.value.find(agent => agent.slug === agentId)?.model;
 /** Point the selector at this chat's own saved pin (provider, exact model, agent). */
 function restoreSelectorFromThread(): void {
-  const { providerId, agentId } = controller.thread.value;
-  if (providerId || agentId) modelSelector.restoreForChat(providerId, controller.model.value.id, agentId);
+  const { providerId, agentId, effort } = controller.thread.value;
+  if (providerId || agentId) modelSelector.restoreForChat(providerId, controller.model.value.id, agentId, effort);
 }
 // Restore before the mirror below first runs, so it reads the chat's pin instead of
 // clearing controller.model; the selector keeps that pin when its settings load later.

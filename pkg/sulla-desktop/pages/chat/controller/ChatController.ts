@@ -1088,16 +1088,16 @@ export class ChatController {
     this.bus.emit({ kind: 'modelSwitched', threadId: this.thread.value.id, modelId: model.id });
   }
 
-  selectForChat(model: ModelDescriptor, providerId: string | null, agentId: string | null = null): void {
-    this.thread.value = { ...this.thread.value, providerId, agentId, updatedAt: Date.now() };
+  selectForChat(model: ModelDescriptor, providerId: string | null, agentId: string | null = null, effort: string | null = null): void {
+    this.thread.value = { ...this.thread.value, providerId, agentId, effort, updatedAt: Date.now() };
     this.switchModel(model);
     this.persist();
   }
 
   /** A person picked this model / provider / agent for the chat (never call it for system selections). */
-  selectForChatByHuman(model: ModelDescriptor, providerId: string | null, agentId: string | null = null): void {
-    this.liveEdits.record({ model, providerId, agentId });
-    this.selectForChat(model, providerId, agentId);
+  selectForChatByHuman(model: ModelDescriptor, providerId: string | null, agentId: string | null = null, effort: string | null = null): void {
+    this.liveEdits.record({ model, providerId, agentId, effort });
+    this.selectForChat(model, providerId, agentId, effort);
   }
 
   /** A person chose where this chat's runs execute. */

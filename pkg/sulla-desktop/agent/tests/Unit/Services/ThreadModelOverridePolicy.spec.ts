@@ -28,4 +28,16 @@ describe('ThreadModelOverridePolicy', () => {
     // risk: backward compatibility
     expect(policy.parse({ providerId: 'codex' })).toEqual({ mode: 'unchanged' });
   });
+
+  it('preserves a validated explicit effort and clears stale effort when omitted', () => {
+    const withEffort = policy.parse({ modelSelection: 'explicit', providerId: 'grok', modelId: 'grok-4.6', effort: 'xhigh' });
+    expect(policy.apply({ provider: 'codex', model: 'gpt-6.1-sol', effort: 'low' }, withEffort)).toEqual({
+      provider: 'grok', model: 'grok-4.6', effort: 'xhigh',
+    });
+
+    const withoutEffort = policy.parse({ modelSelection: 'explicit', providerId: 'grok', modelId: 'grok-4.6' });
+    expect(policy.apply({ provider: 'grok', model: 'grok-4.6', effort: 'xhigh' }, withoutEffort)).toEqual({
+      provider: 'grok', model: 'grok-4.6',
+    });
+  });
 });

@@ -171,8 +171,8 @@ export class GrokService extends OpenAICompatibleService {
     return GROK_SUBSCRIPTION_CONTEXT_WINDOWS[this.model] ?? super.getContextWindow();
   }
 
-  override getEffort(): string | undefined {
-    return this.effort || undefined;
+  override getEffort(): string | null {
+    return this.effort || null;
   }
 
   /**

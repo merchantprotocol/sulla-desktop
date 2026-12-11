@@ -28,6 +28,8 @@ export interface ModelOption {
   modelId:          string;
   modelLabel:       string;
   selectionMode?:   ModelSelectionMode;
+  efforts?:         { id: string; description?: string }[];
+  defaultEffort?:   string;
   isActiveProvider: boolean;
   isActiveModel:    boolean;
 }
@@ -63,6 +65,8 @@ export class AgentModelSelectorController {
   readonly activePrimaryProvider = ref<string>('');
   /** Currently active model id for the active provider */
   readonly activeModelId = ref<string>('');
+  /** Currently active reasoning effort for the active chat model (empty = provider default) */
+  readonly activeEffort = ref<string>('');
 
   /** Grouped providers with their models */
   readonly providerGroups = ref<ProviderGroup[]>([]);
@@ -87,16 +91,17 @@ export class AgentModelSelectorController {
 
     modelName:        Ref<string>;
     modelMode:        Ref<'remote'>;
-    onSelectForChat?: (selection: { providerId: string; modelId: string; agentId: string | null; label: string }) => void;
+    onSelectForChat?: (selection: { providerId: string; modelId: string; effort?: string; agentId: string | null; label: string }) => void;
   }) {
     this.activeModelLabel = computed(() => {
       const agent = this.agentOptions.value.find(item => item.slug === this.activeAgentId.value);
       if (agent) return agent.name;
       const provider = this.activePrimaryProvider.value;
       const model = this.activeModelId.value;
+      const effort = this.activeEffort.value;
 
       if (model) {
-        return model;
+        return effort ? `${ model } · ${ effort }` : model;
       }
 
       return provider ? 'Auto' : 'Default';
@@ -170,6 +175,7 @@ export class AgentModelSelectorController {
     try {
       this.hasChatSelection = false;
       this.activeAgentId.value = null;
+      this.activeEffort.value = '';
       this.applyState({ primaryProvider: '', activeModelId: '' });
       this.updateActiveFlags('', '');
       this.deps.onSelectForChat?.({ providerId: '', modelId: '', agentId: null, label: 'Default' });
@@ -178,19 +184,27 @@ export class AgentModelSelectorController {
     }
   }
 
-  /** Select a model for this chat only; global Preferences are never mutated. */
-  selectModel(option: ModelOption): void {
+  /** Select a model (and optional reasoning effort) for this chat only; global Preferences are never mutated. */
+  selectModel(option: ModelOption, effort?: string): void {
     if (this.providerAvailabilityLoaded) {
       const group = this.providerGroups.value.find(candidate => candidate.providerId === option.providerId);
       const available = !!group && !group.loading && group.models.some(model => model.modelId === option.modelId);
       if (!available) return;
     }
+    const normalizedEffort = typeof effort === 'string' && option.efforts?.some(level => level.id === effort) ? effort : '';
     try {
       this.hasChatSelection = true;
       this.activeAgentId.value = null;
+      this.activeEffort.value = normalizedEffort;
       this.applyState({ primaryProvider: option.providerId, activeModelId: option.modelId });
       this.updateActiveFlags(option.providerId, option.modelId);
-      this.deps.onSelectForChat?.({ providerId: option.providerId, modelId: option.modelId, agentId: null, label: option.modelLabel });
+      this.deps.onSelectForChat?.({
+        providerId: option.providerId,
+        modelId:    option.modelId,
+        ...(normalizedEffort ? { effort: normalizedEffort } : {}),
+        agentId:    null,
+        label:      normalizedEffort ? `${ option.modelLabel } · ${ normalizedEffort }` : option.modelLabel,
+      });
     } finally {
       this.showModelMenu.value = false;
     }
@@ -211,10 +225,11 @@ export class AgentModelSelectorController {
     this.showModelMenu.value = false;
   }
 
-  restoreForChat(providerId: string | null | undefined, modelId: string, agentId?: string | null): void {
+  restoreForChat(providerId: string | null | undefined, modelId: string, agentId?: string | null, effort?: string | null): void {
     this.hasChatSelection = Boolean(providerId || modelId || agentId);
     this.activePrimaryProvider.value = providerId ?? '';
     this.activeModelId.value = modelId;
+    this.activeEffort.value = effort ?? '';
     this.activeAgentId.value = agentId ?? null;
     this.updateActiveFlags(providerId ?? '', modelId);
   }
@@ -317,13 +332,15 @@ export class AgentModelSelectorController {
     try {
       const models = await ipcRenderer.invoke('model-provider:get-models', group.providerId);
 
-      group.models = models.map((m: { id: string; name: string; description?: string; selectionMode?: ModelSelectionMode }) => ({
+      group.models = models.map((m: { id: string; name: string; description?: string; selectionMode?: ModelSelectionMode; efforts?: { id: string; description?: string }[]; defaultEffort?: string }) => ({
         providerId:       group.providerId,
         providerName:     group.providerName,
         providerAccessLabel: group.accessLabel,
         modelId:          m.id,
         modelLabel:       m.name,
         selectionMode:    m.selectionMode ?? 'exact',
+        ...(Array.isArray(m.efforts) && m.efforts.length ? { efforts: m.efforts } : {}),
+        ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
         isActiveProvider: isActive,
         isActiveModel:    isActive && m.id === this.activeModelId.value,
       }));

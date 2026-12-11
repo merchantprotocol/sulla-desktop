@@ -76,6 +76,7 @@ class AntigravityStatusCache {
       }
       const models = await runCommand(antigravityGuestCommand('models'), [], options);
       const authenticated = models.exitCode === 0 && !!models.stdout.trim();
+      if (authenticated) antigravityModelCatalog.seedFromOutput(models.stdout);
       const status = authenticated
         ? { ...installed, authenticated }
         : {

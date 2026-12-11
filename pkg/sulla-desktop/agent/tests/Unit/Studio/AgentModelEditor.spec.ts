@@ -276,3 +276,24 @@ it('creates a new agent with an exact pinned model and effort, then reloads its 
   expect(wrapper.text()).not.toContain('could not be cloned');
   expect(wrapper.text()).not.toContain('Save this agent first');
 });
+
+it('surfaces an honest class-label notice when saving an agent profile stores a capability class instead of a submitted pin', async() => {
+  // Agent with no worker binding whose provider isn't bound in workerBindings.
+  f.state.workerBindings = {};
+  f.state.providers.push({ id: 'openai', name: 'OpenAI', connected: true, accessMethod: 'api-key', models: [{ id: 'gpt-6-api', label: 'GPT-6 API' }] });
+  f.agent = { ...f.agent, slug: 'custom-pin-agent', id: 'custom-pin-id', modelChoice: { mode: 'pin', provider: 'openai', model: 'gpt-6-api' } };
+  const original = f.invoke.getMockImplementation()!;
+  f.invoke.mockImplementation((name, ...args) => {
+    if (name === 'agent-definitions:update') {
+      f.agent = { ...f.agent, modelChoice: { mode: 'class', class: 'coding' } };
+      return Promise.resolve({ updated_at: '2026-12-11T02:00:00Z' });
+    }
+    return original(name, ...args);
+  });
+  const wrapper = await open();
+  await wrapper.findAll('.frow input')[0].setValue('Custom Pin Agent');
+  await wrapper.findAll('button').find(button => button.text() === 'Save')!.trigger('click');
+  await flushPromises();
+  expect(wrapper.text()).toContain('Saved.');
+  expect(wrapper.text()).toContain('Coding');
+});

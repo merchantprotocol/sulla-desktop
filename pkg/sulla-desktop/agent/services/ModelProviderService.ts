@@ -22,7 +22,7 @@ import { integrations } from '../integrations/catalog';
 import { getSelectBoxProvider } from '../integrations/select_box';
 import { getCliStatus } from '../tools/models/shared';
 
-import { hasPendingCredential } from '@pkg/main/firstRun/pendingCredentials';
+import { getPendingCredential, hasPendingCredential } from '@pkg/main/firstRun/pendingCredentials';
 import { firstRunTrace } from '@pkg/utils/firstRunTraceSink';
 import { getServiceLifecycleManager } from './ServiceLifecycleManager';
 import { resolveProviderAccess, type ProviderAccessMethod } from '@pkg/shared/providerAccess';
@@ -324,6 +324,21 @@ class ModelProviderService {
     return providers;
   }
 
+  private logDiscoveredCatalog(providerId: string, source: string, models: ProviderModelInfo[]): void {
+    const summary = models.map(m => m.efforts?.length
+      ? `${ m.id }[${ m.efforts.map(e => e.id).join(',') }]`
+      : m.id).join(', ');
+    console.log(`[ModelCatalog] provider=${ providerId } source=${ source } count=${ models.length } models=${ summary || '(none)' }`);
+  }
+
+  private async isGrokOAuthSubscriptionLane(): Promise<boolean> {
+    try {
+      if (getPendingCredential('grok')?.values.access_token) return true;
+    } catch { /* Pending credentials exist only in the main process. */ }
+    const selected = await this.selectedAccount('grok');
+    return selected.account?.accountId === 'oauth' && selected.account.connected === true;
+  }
+
   async getModelsForProvider(providerId: string, queryOptions: { liveOnly?: boolean; forceRefresh?: boolean } = {}): Promise<ProviderModelInfo[]> {
     // Public metadata authority is independent of credentials/transport readiness.
     // liveOnly cannot bypass Cloud. Custom/local catalogs remain private.
@@ -332,12 +347,47 @@ class ModelProviderService {
       if (integration?.properties?.some(property => property.key === 'base_url')) {
         try {
           const values = await getIntegrationService().getFormValues(providerId);
-          if (values.some(value => value.property === 'base_url' && value.value?.trim())) return [];
-        } catch { return []; } // Unknown endpoint constraints are not a public default.
+          if (values.some(value => value.property === 'base_url' && value.value?.trim())) {
+            this.logDiscoveredCatalog(providerId, 'custom-base-url', []);
+            return [];
+          }
+        } catch {
+          this.logDiscoveredCatalog(providerId, 'custom-base-url-unavailable', []);
+          return [];
+        } // Unknown endpoint constraints are not a public default.
+      }
+      // Grok OAuth subscription lane serves models + reasoning efforts from the
+      // private CLI subscription proxy (cli-chat-proxy.grok.com), separate from
+      // the public metered xAI API catalog.
+      if (providerId === 'grok' && await this.isGrokOAuthSubscriptionLane()) {
+        const { grokModelCatalog } = await import('../languagemodels/GrokModelCatalog');
+        const discovered = await grokModelCatalog.list({ forceRefresh: queryOptions.forceRefresh, accountId: 'oauth' });
+        if (discovered.length > 0) {
+          const mapped: ProviderModelInfo[] = discovered.map(model => ({
+            ...this.modelInfo('grok', {
+              id:            model.id,
+              name:          model.name,
+              description:   model.description,
+              efforts:       model.efforts,
+              defaultEffort: model.defaultEffort,
+            }),
+            ...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
+            source: 'private-endpoint' as const,
+          }));
+          if (!mapped.some(model => model.id === 'grok')) {
+            mapped.push({
+              ...this.modelInfo('grok', { id: 'grok', name: 'Auto (Grok picks)' }),
+              source: 'private-endpoint' as const,
+            });
+          }
+          this.logDiscoveredCatalog('grok', 'grok-subscription-proxy', mapped);
+          return mapped;
+        }
+        console.warn('[ModelProviderService] Live Grok subscription catalog empty; falling back to shared catalog');
       }
       const { sharedModelCatalog } = await import('../languagemodels/sharedModelCatalog');
       const models = await sharedModelCatalog.listModels(providerId);
-      return models.filter(model => !model.capabilities?.task || /text.*generation|text-to-text|chat|completion|conversational/i.test(model.capabilities.task)).map(model => ({
+      const mapped = models.filter(model => !model.capabilities?.task || /text.*generation|text-to-text|chat|completion|conversational/i.test(model.capabilities.task)).map(model => ({
         catalog: sharedModelCatalog.getStatus(),
         ...this.modelInfo(providerId, { id: model.id, name: model.name }),
         source: 'shared-model-catalog' as const,
@@ -355,14 +405,20 @@ class ModelProviderService {
         ...(model.defaultReasoningEffort ? { defaultEffort: model.defaultReasoningEffort } : {}),
         ...(model.selectionMode ? { selectionMode: model.selectionMode === 'auto' ? 'automatic' as const : model.selectionMode } : {}),
       }));
+      this.logDiscoveredCatalog(providerId, 'shared-model-catalog', mapped);
+      return mapped;
     }
     if (!integration) {
-      return this.getCliProviderModels(providerId, queryOptions);
+      const cliModels = await this.getCliProviderModels(providerId, queryOptions);
+      this.logDiscoveredCatalog(providerId, 'cli-catalog', cliModels);
+      return cliModels;
     }
 
     const modelProp = integration.properties?.find(p => p.key === 'model');
     if (!modelProp?.selectBoxId) {
-      return this.getCliProviderModels(providerId, queryOptions);
+      const cliModels = await this.getCliProviderModels(providerId, queryOptions);
+      this.logDiscoveredCatalog(providerId, 'cli-catalog', cliModels);
+      return cliModels;
     }
 
     try {
@@ -381,7 +437,9 @@ class ModelProviderService {
             region: formMap.region,
             liveOnly: true,
           });
-          return models.map(model => this.modelInfo(providerId, { id: model.id, name: model.name, description: model.description }));
+          const mapped = models.map(model => this.modelInfo(providerId, { id: model.id, name: model.name, description: model.description }));
+          this.logDiscoveredCatalog(providerId, 'live-discovery', mapped);
+          return mapped;
         }
       }
 
@@ -390,9 +448,12 @@ class ModelProviderService {
         ? await selectBoxProvider.getOptions({ integrationId: providerId, accountId, formValues: formMap, liveOnly: true })
         : await integrationService.getSelectOptions(modelProp.selectBoxId, providerId, accountId, formMap);
 
-      return options.map(opt => ({ ...this.modelInfo(providerId, { id: opt.value, name: opt.label, description: opt.description }), source: 'private-endpoint' as const }));
+      const mapped = options.map(opt => ({ ...this.modelInfo(providerId, { id: opt.value, name: opt.label, description: opt.description }), source: 'private-endpoint' as const }));
+      this.logDiscoveredCatalog(providerId, 'private-endpoint', mapped);
+      return mapped;
     } catch (err) {
       console.warn(`[ModelProviderService] Failed to fetch models for ${ providerId }:`, err);
+      this.logDiscoveredCatalog(providerId, 'error', []);
       return [];
     }
   }
