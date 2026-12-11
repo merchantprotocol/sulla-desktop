@@ -20,12 +20,18 @@ on:
         description: Run only the ChatHeartbeat spec with an extended time budget
         type: boolean
         default: false
+      shard4_vitest_budget_ms:
+        description: >-
+          Optional Vitest process budget in milliseconds for a manual agent-tests
+          shard-4 run. Empty keeps the default 60000 ms; maximum is 480000 ms.
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.event_name == 'workflow_dispatch' && inputs.isolated_heartbeat == true && format('heartbeat-isolated-{0}', github.ref) || format('agent-tests-{0}', github.ref) }}
+  group: ${{ github.event_name == 'workflow_dispatch' && inputs.isolated_heartbeat == true && format('heartbeat-isolated-{0}', github.ref) || github.event_name == 'workflow_dispatch' && inputs.shard4_vitest_budget_ms != '' && format('agent-tests-shard4-budget-{0}', github.ref) || format('agent-tests-{0}', github.ref) }}
   cancel-in-progress: true
 
 jobs:
@@ -55,7 +61,9 @@ jobs:
   # the job that actually runs the specs.
   typecheck:
     name: typecheck
-    if: github.event_name != 'workflow_dispatch' || inputs.isolated_heartbeat != true
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      (inputs.isolated_heartbeat != true && inputs.shard4_vitest_budget_ms == '')
     runs-on: ubuntu-latest
     timeout-minutes: 25  # three tsc graphs take ~13 min plus install; 15 cancelled runs before the gate could report
     # write access is only exercised by the write-baseline steps below,
@@ -247,14 +255,16 @@ jobs:
       - name: Classify changed paths
         id: classify
         env:
-          TEST_PR_BASE_REF: ${{ github.event_name == 'pull_request' && 'HEAD^1' || 'HEAD^' }}
+          TEST_PR_BASE_REF: ${{ github.event_name == 'pull_request' && 'HEAD^1' || (github.event_name == 'workflow_dispatch' && inputs.shard4_vitest_budget_ms != '' && 'origin/main') || 'HEAD^' }}
         run: node scripts/agent-test-ci-gate.mjs
       - name: Selection unit tests
         run: node --test scripts/agent-test-selection.test.mjs
 
   agent-related-plan:
     needs: changes
-    if: github.event_name == 'pull_request' && needs.changes.outputs.should_run == 'true'
+    if: >-
+      (github.event_name == 'pull_request' && needs.changes.outputs.should_run == 'true') ||
+      (github.event_name == 'workflow_dispatch' && inputs.shard4_vitest_budget_ms != '' && inputs.isolated_heartbeat != true)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -282,7 +292,7 @@ jobs:
       - name: Resolve same-SHA related inventory
         id: plan
         env:
-          TEST_PR_BASE_REF: HEAD^1
+          TEST_PR_BASE_REF: ${{ github.event_name == 'pull_request' && 'HEAD^1' || 'origin/main' }}
         run: timeout --kill-after=5s 60s node scripts/agent-related-ci.mjs plan
 
   # Each PR shard has its own hard 60-second test budget (enforced inside
@@ -292,13 +302,15 @@ jobs:
   agent-tests-shards:
     name: agent-tests shard ${{ matrix.shard }}
     needs: [changes, agent-related-plan]
-    if: github.event_name == 'pull_request' && needs.changes.outputs.should_run == 'true'
+    if: >-
+      (github.event_name == 'pull_request' && needs.changes.outputs.should_run == 'true') ||
+      (github.event_name == 'workflow_dispatch' && inputs.shard4_vitest_budget_ms != '' && inputs.isolated_heartbeat != true && matrix.shard == 4)
     strategy:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4]
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.shard4_vitest_budget_ms != '' && inputs.isolated_heartbeat != true && matrix.shard == 4 && 20 || 5 }}
     services:
       postgres:
         image: pgvector/pgvector:0.8.1-pg16
@@ -336,15 +348,53 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y busybox
       - name: Per-PR agent runtime specs (hard 60-second test budget)
         env:
-          TEST_PR_BASE_REF: HEAD^1
+          TEST_PR_BASE_REF: ${{ github.event_name == 'pull_request' && 'HEAD^1' || 'origin/main' }}
           SULLA_PR_SHARD_TELEMETRY: '1'
           SULLA_AGENT_TEST_PLAN: ${{ needs.agent-related-plan.outputs.manifest }}
           SULLA_AGENT_TEST_LANE: direct
           SULLA_VITEST_REPORT: ${{ runner.temp }}/use-case-diagnostics-${{ matrix.shard }}.json
+          TEST_PR_SHARD4_VITEST_BUDGET_MS: ${{ github.event_name == 'workflow_dispatch' && matrix.shard == 4 && inputs.shard4_vitest_budget_ms || '' }}
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test -n "$SULLA_AGENT_TEST_PLAN"
-          yarn test:pr --shard=${{ matrix.shard }}/4 --reporter=default --reporter=github-actions --reporter=./scripts/pr-shard-telemetry.mjs --reporter=json --outputFile="$SULLA_VITEST_REPORT"
+          shard_args=(
+            "--shard=${{ matrix.shard }}/4"
+            --reporter=default
+            --reporter=github-actions
+            --reporter=./scripts/pr-shard-telemetry.mjs
+            --reporter=json
+            "--outputFile=$SULLA_VITEST_REPORT"
+          )
+          if [ -z "$TEST_PR_SHARD4_VITEST_BUDGET_MS" ]; then
+            yarn test:pr "${shard_args[@]}"
+          else
+            node --input-type=module - "${shard_args[@]}" <<'NODE'
+            import { PerPrTestRunner } from './scripts/test-pr.mjs';
+
+            const vitestBudgetMs = Number(process.env.TEST_PR_SHARD4_VITEST_BUDGET_MS);
+            if (!Number.isSafeInteger(vitestBudgetMs) || vitestBudgetMs <= 0 || vitestBudgetMs > 480_000) {
+              throw new Error('TEST_PR_SHARD4_VITEST_BUDGET_MS must be an integer from 1 to 480000');
+            }
+
+            const originalRunPhase = PerPrTestRunner.prototype.runPhase;
+            const defaultBudgetMs = PerPrTestRunner.budgetMs;
+            PerPrTestRunner.prototype.runPhase = function (phase, operation, started, deadline) {
+              if (phase === 'vitest' && this.shard === '4/4') {
+                PerPrTestRunner.budgetMs = vitestBudgetMs;
+                deadline = this.clock.now() + vitestBudgetMs;
+              }
+              return originalRunPhase.call(this, phase, operation, started, deadline);
+            };
+
+            const runner = new PerPrTestRunner({ vitestArgs: process.argv.slice(2) });
+            try {
+              await runner.run();
+            } finally {
+              PerPrTestRunner.budgetMs = defaultBudgetMs;
+              PerPrTestRunner.prototype.runPhase = originalRunPhase;
+            }
+            NODE
+          fi
       - name: Full diagnostics for failing Use Case specs
         if: always()
         env:
@@ -488,7 +538,7 @@ jobs:
     needs: [changes, agent-related-plan]
     if: >-
       always() && !cancelled() &&
-      (github.event_name != 'workflow_dispatch' || inputs.isolated_heartbeat != true) &&
+      (github.event_name != 'workflow_dispatch' || (inputs.isolated_heartbeat != true && inputs.shard4_vitest_budget_ms == '')) &&
       needs.changes.result == 'success' &&
       (github.event_name != 'pull_request' || (
         needs.agent-related-plan.result == 'success' &&
