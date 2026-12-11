@@ -34,7 +34,8 @@ describe('NativeSubagentActivityRegistry', () => {
     now = 70;
     registry.complete('thread', 'active', 'failed');
     now = 121;
-    expect(registry.list().map(row => row.invocationId)).toEqual([]);
+    // Working entries are settled by their provider turn, never aged out by the terminal TTL.
+    expect(registry.list().map(row => row.invocationId)).toEqual(['new']);
   });
 
   it('settles only working entries for the requested turn and emits changes', () => {

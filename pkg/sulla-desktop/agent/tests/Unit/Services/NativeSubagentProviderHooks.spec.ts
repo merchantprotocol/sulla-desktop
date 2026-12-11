@@ -1,20 +1,69 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { describe, expect, it } from 'vitest';
 
+import { NativeSubagentActivityRegistry } from '../../../app/Services/NativeSubagentActivityRegistry';
 import { antigravityToolProtocol } from '../../../languagemodels/antigravityToolProtocol';
 import { NativeSubagentToolClassifier } from '../../../languagemodels/NativeSubagentToolClassifier';
+import { NativeSubagentTurnTracker } from '../../../languagemodels/NativeSubagentTurnTracker';
+
+function promptingAntigravityProtocol() {
+  const protocol = antigravityToolProtocol({ mcpSession: { url: 'http://127.0.0.1:1/mcp', header: 'synthetic' } } as any, 'synthetic prompt', () => {}, () => {});
+  protocol.start();
+  protocol.receive({ jsonrpc: '2.0', id: 1, result: { agentCapabilities: { mcpCapabilities: { http: true } } } });
+  protocol.receive({ jsonrpc: '2.0', id: 2, result: { sessionId: 'session' } });
+  return protocol;
+}
+
+const toolCall = (status: string, extra: Record<string, unknown> = {}) => ({ method: 'session/update', params: { sessionId: 'session', update: {
+  sessionUpdate: status === 'in_progress' ? 'tool_call' : 'tool_call_update', toolCallId: 'call-1', status, ...extra,
+} } });
 
 describe('native sub-agent provider hooks', () => {
-  it('passes classifiable input with Antigravity tool-call start events', () => {
-    const protocol = antigravityToolProtocol({} as any, 'synthetic prompt', () => {}, () => {});
-    const result = protocol.receive({ method: 'session/update', params: { sessionId: 'session', update: {
-      sessionUpdate: 'tool_call', toolCallId: 'call-1', status: 'in_progress',
+  it('passes only label fields with Antigravity tool-call start events, never the prompt', () => {
+    const protocol = promptingAntigravityProtocol();
+    const started = protocol.receive(toolCall('in_progress', {
       rawInput: { ToolName: 'invoke_subagent', subagent_type: 'Explore', description: 'Inspect code', prompt: 'SYNTHETIC_SECRET' },
-    } } });
+    }));
 
-    expect(result.toolState).toMatchObject({ toolUseId: 'call-1', toolName: 'invoke_subagent', status: 'started', input: { subagent_type: 'Explore', description: 'Inspect code' } });
-    expect(new NativeSubagentToolClassifier().classify('antigravity', result.toolState!.toolName, result.toolState!.input))
+    expect(started.toolState).toMatchObject({ toolUseId: 'call-1', toolName: 'invoke_subagent', status: 'started', input: { subagent_type: 'Explore', description: 'Inspect code' } });
+    expect(new NativeSubagentToolClassifier().classify('antigravity', started.toolState!.toolName, started.toolState!.input))
       .toMatchObject({ role: 'Explore', label: 'Inspect code' });
-    expect(JSON.stringify(result.toolState)).not.toContain('SYNTHETIC_SECRET');
+    expect(JSON.stringify(started.toolState)).not.toContain('SYNTHETIC_SECRET');
+
+    const finished = protocol.receive(toolCall('failed'));
+    expect(finished.toolState).toMatchObject({ toolUseId: 'call-1', status: 'failed' });
+    expect(finished.toolState).not.toHaveProperty('input');
+  });
+
+  it('tracks a provider turn: start, error result, and turn-end settlement of anything still working', () => {
+    let now = 1;
+    const registry = new NativeSubagentActivityRegistry(() => now);
+    const tracker = new NativeSubagentTurnTracker(registry, new NativeSubagentToolClassifier(), 'claude-code', 'thread', 'turn');
+
+    tracker.onStart('read-1', 'Read', { file_path: '/x' });
+    tracker.onStart('agent-1', 'Agent', { subagent_type: 'Explore', description: 'Find call sites', prompt: 'SYNTHETIC_SECRET' });
+    tracker.onStart('agent-2', 'Task', { subagent_type: 'Plan', description: 'Plan change' });
+    now = 5;
+    tracker.onEnd('agent-1', true);
+    tracker.onEnd('read-1', false);
+    now = 9;
+    tracker.settle('stopped');
+
+    expect(registry.list().map(row => [row.invocationId, row.state, row.role, row.label, row.turnId])).toEqual([
+      ['agent-1', 'failed', 'Explore', 'Find call sites', 'turn'],
+      ['agent-2', 'stopped', 'Plan', 'Plan change', 'turn'],
+    ]);
+    expect(JSON.stringify(registry.list())).not.toContain('SYNTHETIC_SECRET');
+  });
+
+  it('ignores calls without a parent thread and never touches other turns when settling', () => {
+    const registry = new NativeSubagentActivityRegistry(() => 1);
+    new NativeSubagentTurnTracker(registry, new NativeSubagentToolClassifier(), 'antigravity', undefined, 'turn-x')
+      .onStart('call', 'invoke_subagent', { agent: 'Explore' });
+    const other = new NativeSubagentTurnTracker(registry, new NativeSubagentToolClassifier(), 'antigravity', 'thread', 'turn-a');
+    other.onStart('a', 'invoke_subagent', { agent: 'Explore' });
+    new NativeSubagentTurnTracker(registry, new NativeSubagentToolClassifier(), 'antigravity', 'thread', 'turn-b').settle('failed');
+
+    expect(registry.list().map(row => [row.invocationId, row.state])).toEqual([['a', 'working']]);
   });
 });

@@ -55,6 +55,8 @@ export interface CliAgentEventResult {
     toolName:  string;
     /** Anything but 'started' means the call is over (succeeded, failed or was cancelled). */
     status:    'started' | 'completed' | 'failed' | 'error' | 'cancelled';
+    /** Allowlisted label fields (never prompts) for provider-native sub-agent tracking. */
+    input?:    Record<string, string>;
   };
   error?: string;
   failureEvidence?: ModelCliProviderEvidence;
