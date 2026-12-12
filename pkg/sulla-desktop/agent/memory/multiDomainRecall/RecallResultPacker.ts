@@ -12,6 +12,7 @@ const DEFAULT_RENDERED_BUDGET = 40_000;
 const DEFAULT_CONVERSATION_SHARE = 0.2;
 const DEFAULT_PRIORITY_SHARE = 0.25;
 const DEFAULT_CONVERSATION_LIMIT = 4;
+const MIN_FLOOR_TEXT_CHARACTERS = 40;
 const FLOOR_TEXT_CHARACTERS = 160;
 const EXTRA_MEMORY_TEXT_CHARACTERS = 320;
 const CONVERSATION_QUOTE_CHARACTERS = 400;
@@ -53,21 +54,31 @@ export class RecallResultPacker {
     const conversationCap = boundedConversations.length ? Math.floor(this.budget * this.conversationShare) : 0;
     const floorBudget = Math.max(0, this.budget - conversationCap);
 
+    // Reserve a compact entry for each feasible quiet domain before spending
+    // any of the shared floor budget on longer excerpts.
+    const floors: RankedRecallCandidate[] = [];
     for (const domain of MEMORY_DOMAINS) {
-      const candidates = rankedByDomain.get(domain) ?? [];
-      // Quiet floors are intentionally independent of the priority lane's shared cap.
-      const candidate = candidates.find(value => !value.priority);
+      const candidate = rankedByDomain.get(domain)?.find(value => !value.priority);
       if (!candidate) continue;
-      const evidenceKey = this.memoryKey(candidate);
-      for (let textLimit = FLOOR_TEXT_CHARACTERS; textLimit >= 40; textLimit -= 40) {
-        const evidence = this.memoryEvidence(candidate, textLimit);
-        const proposed = [...memory, evidence];
-        if (this.render(proposed, conversations, epoch, watermark).length <= floorBudget) {
-          memory.push(evidence);
-          floorKeys.add(evidenceKey);
-          selectedMemoryKeys.add(evidenceKey);
-          break;
-        }
+      const evidence = this.memoryEvidence(candidate, MIN_FLOOR_TEXT_CHARACTERS);
+      const proposed = [...memory, evidence];
+      if (this.render(proposed, conversations, epoch, watermark).length > floorBudget) continue;
+      const key = this.memoryKey(candidate);
+      memory.push(evidence);
+      floors.push(candidate);
+      floorKeys.add(key);
+      selectedMemoryKeys.add(key);
+    }
+
+    // Grow the reserved excerpts in deterministic rounds. Only copies used
+    // for rendering are shortened; stored rows and revision identities stay intact.
+    for (let limit = 2 * MIN_FLOOR_TEXT_CHARACTERS; limit <= FLOOR_TEXT_CHARACTERS; limit += MIN_FLOOR_TEXT_CHARACTERS) {
+      for (const [index, candidate] of floors.entries()) {
+        const expanded = this.memoryEvidence(candidate, limit);
+        if (expanded.statement.length <= memory[index].statement.length) continue;
+        const proposed = [...memory];
+        proposed[index] = expanded;
+        if (this.render(proposed, conversations, epoch, watermark).length <= floorBudget) memory[index] = expanded;
       }
     }
 
