@@ -36,6 +36,20 @@ export interface V7ReplaySourceMetadata {
   readonly plannedRows: number;
   readonly quarantinedRows: number;
   readonly omissions: V7ReplaySourceSnapshot['omissions'];
+  readonly artifact?: V7ReplaySourceArtifact;
+}
+
+/**
+ * Exact bytes admitted by the synthetic fixture reader. The journal sink
+ * requires this proof; abstract test sinks may omit it.
+ */
+export interface V7ReplaySourceArtifact {
+  readonly profile: 'synthetic';
+  readonly manifestVersion: 1;
+  readonly manifestSha256: string;
+  readonly manifestContents: string;
+  readonly sourceByteLength: number;
+  readonly sourceContents: string;
 }
 
 export interface V7ReplayStoredRun {
@@ -47,6 +61,26 @@ export interface V7ReplayStoredRun {
 export interface V7ReplayOwnedRow {
   readonly identity: V7ReplayPlanRow['identity'];
   readonly valueSha256: string;
+  readonly incarnationId: string;
+  readonly generation: number;
+  readonly rowVersion: number;
+  readonly wasEligible: true;
+}
+
+export interface V7ReplaySourceDecision {
+  readonly relation: V7ReplayRawRow['relation'];
+  readonly sourceOrdinal: number;
+  readonly disposition:
+    | 'planned'
+    | 'identical_duplicate'
+    | 'quarantined'
+    | 'target_conflict'
+    | 'dependency_quarantined'
+    | 'inserted'
+    | 'already_present';
+  readonly identity?: V7ReplayPlanRow['identity'];
+  readonly reasonCode?: string;
+  readonly retainedSourceOrdinal?: number;
 }
 
 export type V7ReplayInsertOutcome = 'inserted' | 'already_present' | 'conflict';
@@ -70,7 +104,9 @@ export interface V7ReplayTransaction {
   /** Existing hashes use sorted-key canonical JSON; implementations must read them in this transaction. */
   inspectCanonicalRows(rows: readonly V7ReplayPlanRow[]): Promise<ReadonlyMap<string, string>>;
   /** Persist every original row token, including duplicates and quarantined rows. */
-  recordSourceRow(replayId: string, row: V7ReplayRawRow): Promise<void>;
+  recordSourceRow(replayId: string, row: V7ReplayRawRow, identity?: V7ReplayPlanRow['identity']): Promise<void>;
+  /** Persist the final disposition of every exact source row token. */
+  recordSourceDisposition(replayId: string, decision: V7ReplaySourceDecision): Promise<void>;
   /**
    * Insert only when the canonical key is absent; never update an existing
    * writer-owned row. Return already_present only for an equal value without

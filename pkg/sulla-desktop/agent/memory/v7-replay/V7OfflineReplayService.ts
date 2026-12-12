@@ -19,6 +19,8 @@ import { V7ReplayPlanValidator } from './V7ReplayPlanValidator';
 import type {
   V7ReplayReport,
   V7ReplaySink,
+  V7ReplaySourceArtifact,
+  V7ReplaySourceDecision,
   V7ReplaySourceMetadata,
   V7ReplayStoredRun,
 } from './V7ReplaySink';
@@ -41,10 +43,19 @@ export class V7OfflineReplayService {
     private readonly sink: V7ReplaySink
   ) {}
 
-  async replay(sourceFile: V7ReplayFileSource): Promise<V7ReplayReport> {
+  async replay(sourceFile: V7ReplayFileSource, artifact?: V7ReplaySourceArtifact): Promise<V7ReplayReport> {
+    if (artifact && artifact.sourceContents !== sourceFile.contents) {
+      throw new Error('Replay artifact contents do not match the parsed source');
+    }
     const source = this.sourceParser.parse(sourceFile);
     const reconciliation = this.planner.plan(source);
     const plan = this.planValidator.validate(reconciliation);
+    const identitiesBySource = new Map<string, V7ReplayCanonicalIdentity>();
+    for (const row of plan.rows) identitiesBySource.set(this.sourceRowKey(row.sourceRow), row.identity);
+    for (const row of plan.duplicates) identitiesBySource.set(this.sourceRowKey(row.sourceRow), row.identity);
+    for (const row of plan.quarantined) {
+      if (row.identity) identitiesBySource.set(this.sourceRowKey(row.sourceRow), row.identity);
+    }
 
     return this.sink.withSourceTransaction(source.sourceSha256, async (tx) => {
       const latest = await tx.latestRun(source.sourceSha256);
@@ -56,7 +67,7 @@ export class V7OfflineReplayService {
         throw new Error('This source digest was rolled back; refusing to reactivate it implicitly');
       }
 
-      const replayId = await tx.createRun(this.metadata(source, plan));
+      const replayId = await tx.createRun(this.metadata(source, plan, sourceFile, artifact));
       let insertedRows = 0;
       let alreadyPresentRows = 0;
       let targetConflicts = 0;
@@ -87,14 +98,37 @@ export class V7OfflineReplayService {
         }
       }
 
-      for (const row of plan.quarantined) await tx.quarantine(replayId, row);
-      for (const row of source.rows) await tx.recordSourceRow(replayId, row);
+      for (const row of source.rows) {
+        await tx.recordSourceRow(replayId, row, identitiesBySource.get(this.sourceRowKey(row)));
+      }
+      for (const row of plan.quarantined) {
+        await tx.quarantine(replayId, this.quarantine(row.sourceRow, row.reason, row.identity));
+        await tx.recordSourceDisposition(replayId, this.disposition(row.sourceRow, 'quarantined', {
+          identity: row.identity,
+          reasonCode: this.reasonCode(row.reason),
+        }));
+      }
+      for (const duplicate of plan.duplicates) {
+        await tx.recordSourceDisposition(replayId, this.disposition(duplicate.sourceRow, 'identical_duplicate', {
+          identity: duplicate.identity,
+          retainedSourceOrdinal: duplicate.retainedSourceOrdinal,
+          reasonCode: 'identical_duplicate',
+        }));
+      }
       for (const row of targetConflictRows.values()) {
         targetConflicts++;
         await tx.quarantine(replayId, this.quarantine(row, 'conflicting target row; existing row was not overwritten'));
+        await tx.recordSourceDisposition(replayId, this.disposition(row.sourceRow, 'target_conflict', {
+          identity: row.identity,
+          reasonCode: 'target_conflict',
+        }));
       }
       for (const { row, reason } of dependencyQuarantines.values()) {
         await tx.quarantine(replayId, this.quarantine(row, `source dependency conflicts with target: ${reason}`));
+        await tx.recordSourceDisposition(replayId, this.disposition(row.sourceRow, 'dependency_quarantined', {
+          identity: row.identity,
+          reasonCode: 'dependency_conflict',
+        }));
       }
       for (const gap of source.rows.filter((row) => row.relation === 'gaps')) {
         await tx.recordGapId(replayId, gap);
@@ -106,10 +140,12 @@ export class V7OfflineReplayService {
         const outcome = await tx.insertIfAbsent(replayId, row);
         if (outcome === 'inserted') {
           insertedRows++;
+          await tx.recordSourceDisposition(replayId, this.disposition(row.sourceRow, 'inserted', { identity: row.identity }));
         } else if (outcome === 'already_present') {
           alreadyPresentRows++;
+          await tx.recordSourceDisposition(replayId, this.disposition(row.sourceRow, 'already_present', { identity: row.identity }));
         } else {
-          throw new Error(`Target row changed after replay preflight at ${row.identity.key}; transaction must roll back and be retried`);
+          throw new Error('Target row changed after replay preflight; transaction must roll back and be retried');
         }
       }
 
@@ -174,7 +210,12 @@ export class V7OfflineReplayService {
     });
   }
 
-  private metadata(source: V7ReplaySourceSnapshot, plan: ReturnType<V7ReplayPlanValidator['validate']>): V7ReplaySourceMetadata {
+  private metadata(
+    source: V7ReplaySourceSnapshot,
+    plan: ReturnType<V7ReplayPlanValidator['validate']>,
+    sourceFile: V7ReplayFileSource,
+    artifact?: V7ReplaySourceArtifact
+  ): V7ReplaySourceMetadata {
     return Object.freeze({
       sourceLabel: source.sourceLabel,
       sourceSha256: source.sourceSha256,
@@ -184,6 +225,7 @@ export class V7OfflineReplayService {
       plannedRows: plan.rows.length,
       quarantinedRows: plan.quarantined.length,
       omissions: source.omissions,
+      ...(artifact ? { artifact: Object.freeze({ ...artifact, sourceContents: sourceFile.contents }) } : {}),
     });
   }
 
@@ -222,8 +264,47 @@ export class V7OfflineReplayService {
     });
   }
 
-  private quarantine(row: V7ReplayPlanRow, reason: string): V7ReplayQuarantine {
-    return Object.freeze({ sourceRow: row.sourceRow, identity: row.identity, reason });
+  private quarantine(
+    row: V7ReplayPlanRow | V7ReplayPlanRow['sourceRow'],
+    reason: string,
+    identity?: V7ReplayCanonicalIdentity
+  ): V7ReplayQuarantine {
+    const sourceRow = 'sourceRow' in row ? row.sourceRow : row;
+    const canonicalIdentity = identity ?? ('identity' in row ? row.identity : undefined);
+    return Object.freeze({
+      sourceRow,
+      ...(canonicalIdentity ? { identity: canonicalIdentity } : {}),
+      reason: this.reasonCode(reason),
+    });
+  }
+
+  private disposition(
+    row: V7ReplayPlanRow['sourceRow'],
+    disposition: V7ReplaySourceDecision['disposition'],
+    details: Omit<V7ReplaySourceDecision, 'relation' | 'sourceOrdinal' | 'disposition'> = {}
+  ): V7ReplaySourceDecision {
+    return Object.freeze({
+      relation: row.relation,
+      sourceOrdinal: row.sourceOrdinal,
+      disposition,
+      ...details,
+    });
+  }
+
+  private sourceRowKey(row: V7ReplayPlanRow['sourceRow']): string {
+    return JSON.stringify([row.relation, row.sourceOrdinal]);
+  }
+
+  private reasonCode(reason: string): string {
+    if (reason.includes('duplicate JSON object keys')) return 'ambiguous_json_keys';
+    if (reason.includes('lossy JSON number')) return 'unsafe_json_number';
+    if (reason.includes('implicated by a malformed source row')) return 'ambiguous_identity';
+    if (reason.includes('conflicting source rows share')) return 'conflicting_source_identity';
+    if (reason.includes('cyclic')) return 'cyclic_lineage';
+    if (reason.startsWith('missing ') || reason.includes('reference')) return 'unresolved_reference';
+    if (reason.includes('malformed') || reason.includes('invalid')) return 'invalid_source_row';
+    if (reason.includes('conflicting target row')) return 'target_conflict';
+    return 'invalid_source_row';
   }
 
   private blockedDependency(row: V7ReplayPlanRow, blocked: ReadonlyMap<string, string>): string | undefined {
