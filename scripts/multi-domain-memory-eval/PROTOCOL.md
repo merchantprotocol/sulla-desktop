@@ -34,7 +34,11 @@ missing outputs as unsuccessful, never silently exclude them.
 Report paired effect sizes and confidence intervals. Mechanical recall must
 beat the historical agent on evidence and factual answers, with no material
 weak-domain regression; predefine margins and interval method after the pilot,
-before holdout. Any unauthorized or stale fact fails qualification. Missing or
+before holdout. The locked manifest must state the superiority and weak-domain
+non-inferiority estimands and margins, confidence level, multiplicity method,
+and how ties, abstentions, errors and missing arms are scored. Count any
+unauthorized or stale hit as a safety failure even if the answer ignores it.
+Any unauthorized or stale fact fails qualification. Missing or
 inconclusive historical evidence is not a pass. Report all three comparisons.
 
 ## Timing
@@ -43,5 +47,8 @@ Measure monotonic retrieval wall time and request-to-first-answer-token time
 separately, including timeout counts. Use explicitly reset index/session state
 for cold and controlled prewarming for warm. Run arms in balanced order on the
 same isolated profile, record environment and sample size, and report warm and
-cold p95 for retrieval and first token, plus input token use. No private data,
+cold p95 for retrieval and first token, plus input token use. Record index
+build duration separately, keep cold misses and timeouts in the denominator,
+and identify the actual provider/model and confirmation boundary used to
+measure first answer token. No private data,
 live DB, or activation.
