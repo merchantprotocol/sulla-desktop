@@ -130,7 +130,7 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
       activeCompletionConsumptions: new Map(),
     });
     const notices = new AgentParentLifecycleNoticeService(agentJobProvider.states, inbox);
-    return { inbox, notices, agentWaitProvider };
+    return { inbox, notices, agentWaitProvider, runGuard };
   }
 
   it('redelivers an ordinary completion after graph execution fails, then acknowledges it exactly once after success', async() => {
@@ -730,28 +730,34 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
     ]);
 
     const service = bareInstance();
-    const { inbox, notices } = await attachRealLifecycleInbox(service);
+    const { inbox, notices, runGuard } = await attachRealLifecycleInbox(service);
     const wokenBatches: string[][] = [];
     vi.spyOn(service as any, 'wakeInbox').mockImplementation(async(...args: unknown[]) => {
       const entries = args[2] as AgentInboxEntry[];
       wokenBatches.push(entries.map(entry => entry.envelope.ids.messageId));
       return 'accepted';
     });
+    const target = { channel: 'coding-manager', threadId: parentThread };
     notices.start();
     try {
       await registry.updateJobTask(child.jobId, 0, { status: 'blocked' });
       const [lifecycleRow] = await vi.waitFor(async() => {
-        const rows = await database.query<{ message_id: string; delivered_at: unknown }>(
-          `SELECT message_id, delivered_at FROM agent_inbox_messages
+        const rows = await database.query<{ message_id: string; delivered_at: unknown; lease_owner: string | null }>(
+          `SELECT message_id, delivered_at, lease_owner FROM agent_inbox_messages
            WHERE ids->>'parentLifecycleNotice'='true' AND ids->>'jobId'=$1`, [child.jobId]);
         expect(rows).toHaveLength(1);
+        expect(rows[0].lease_owner).toBeNull();
+        expect((await registry.getJob(child.jobId))?.tasks[0]?.parentLifecycleNotices ?? []).toHaveLength(0);
+        expect((notices as any).drains.size).toBe(0);
+        expect(runGuard.isActive(target)).toBe(false);
         return rows;
       }, { timeout: 2_000, interval: 10 });
+      notices.stop();
       expect(lifecycleRow.delivered_at).toBeNull();
+      expect(wokenBatches).toEqual([]);
       await database.query(`UPDATE agent_inbox_messages SET created_at = now() - interval '60 seconds' WHERE message_id = $1`, [lifecycleRow.message_id]);
 
       const humanAnswerId = `decision-answer:${ answeredDecisionId }`;
-      const target = { channel: 'coding-manager', threadId: parentThread };
       await inbox.queue({
         target,
         envelope: { from: 'human', kind: 'human', body: 'Choose?: B', ids: { messageId: humanAnswerId, threadId: parentThread } },
