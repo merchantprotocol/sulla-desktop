@@ -1,0 +1,67 @@
+# Test-only qualification lane for Stage C durable writer; branch-scoped and temporary.
+name: stage-c-writer-postgres
+
+on:
+  push:
+    branches: [work/multi-domain-c-writer-candidate-ci]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stage-c-writer-postgres-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  writer-postgres:
+    name: exact synthetic writer Postgres specs
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.1-pg16
+        env:
+          POSTGRES_USER: sulla
+          POSTGRES_PASSWORD: sulla-ci
+          POSTGRES_DB: sulla_writer_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U sulla -d sulla_writer_test"
+          --health-interval 2s --health-timeout 2s --health-retries 15
+    env:
+      SULLA_TEST_DATABASE_URL: postgres://sulla:sulla-ci@127.0.0.1:5432/sulla_writer_test
+      EXPECTED_PRODUCT_SHA: 6b490a78b0d050ebd2b9e9cd18ef6612895e1c02
+      SPEC: pkg/sulla-desktop/agent/tests/Unit/Memory/MultiDomainObservationWriter.spec.ts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Prove exact product bytes and branch scope
+        run: |
+          test "$GITHUB_REF_NAME" = "work/multi-domain-c-writer-candidate-ci"
+          test "$(git rev-parse --short=9 "$EXPECTED_PRODUCT_SHA")" = "$EXPECTED_PRODUCT_SHA"
+          actual="$(git diff --name-only "$EXPECTED_PRODUCT_SHA"..HEAD | sort)"
+          expected="$(printf '%s\n' \
+            '.github/workflows/stage-c-writer-postgres.yml' \
+            'pkg/sulla-desktop/agent/tests/Unit/Memory/MultiDomainObservationWriter.spec.ts' | sort)"
+          test "$actual" = "$expected" || { echo "Exact allowlist mismatch:"; printf '%s\n' "$actual"; exit 1; }
+          echo "Product source: $(git rev-parse "$EXPECTED_PRODUCT_SHA")"
+          echo "Test and runner: $(git rev-parse HEAD)"
+          echo "Database: ephemeral GitHub Actions pgvector/Postgres 16 service; synthetic fixtures only"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+          cache: yarn
+      - name: Restore exact dependency tree
+        id: dependency-cache
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: agent-tests-${{ runner.os }}-node-${{ hashFiles('yarn.lock') }}
+      - name: Install dependencies on cache miss
+        if: steps.dependency-cache.outputs.cache-hit != 'true'
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+        run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
+      - name: Run focused synthetic writer correction and fencing scenarios
+        run: yarn vitest run --config vitest.agent.config.mts "$SPEC" --reporter=verbose --reporter=github-actions
