@@ -60,10 +60,20 @@ export class WindowTabStripState {
     this.details.clear();
   }
 
-  readActivity(tabId: string) {
-    const snapshot = this.snapshots.get(tabId);
+  readActivity(tabId: string): {
+    snapshot:        ChatTabActivitySnapshot | undefined;
+    working:         boolean;
+    browserActivity: ChatTabActivitySnapshot['browserActivity'];
+  } {
+    const base = this.snapshots.get(tabId);
+    // Reading the plain non-reactive `details` Map creates zero Vue reactive dependency, so
+    // streaming detail ticks never re-trigger tab layout while preserving ChatTabActivitySnapshot.
+    const detail = base ? this.details.get(tabId) : undefined;
+    const snapshot: ChatTabActivitySnapshot | undefined = base
+      ? (detail !== undefined ? { ...base, detail } : { ...base })
+      : undefined;
 
-    return { snapshot, working: this.running.has(tabId) || snapshot?.state === 'working', browserActivity: snapshot?.browserActivity };
+    return { snapshot, working: this.running.has(tabId) || base?.state === 'working', browserActivity: base?.browserActivity };
   }
 
   /** Read volatile streaming status detail on demand without creating a Vue reactive dependency. */

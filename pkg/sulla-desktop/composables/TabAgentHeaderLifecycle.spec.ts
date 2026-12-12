@@ -294,11 +294,13 @@ describe('window tab state with real AgentHeaders', () => {
     await nextTick();
     expect(reactiveRuns).toBe(afterStart);
     expect(state.readStatusDetail(chat.id)).toBe('Step 3');
+    expect(state.readActivity(chat.id).snapshot?.detail).toBe('Step 3');
 
     // Transitioning to idle without detail (or empty detail) clears stale streaming text.
     ipc.events!.emit('internal-tab-view:chat-running', {}, chat.id, false, { state: 'idle' });
     await nextTick();
     expect(state.readStatusDetail(chat.id)).toBe('');
+    expect(state.readActivity(chat.id).snapshot?.detail).toBeUndefined();
 
     dispose();
     stop();
