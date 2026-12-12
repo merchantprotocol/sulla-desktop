@@ -730,6 +730,17 @@ function readTabStatusLine(tab: HeaderTab): string {
   return tab.fallbackStatusLine;
 }
 
+function readChatTabThreadId(browserId: string): string | undefined {
+  const bt = getTab(browserId);
+
+  if (bt?.agentChat?.threadId) return bt.agentChat.threadId;
+  try {
+    return localStorage.getItem(`chat:tab:${ browserId }`) || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function applyTabRename(target: HeaderTab, nextTitle: string): void {
   if (!target.browserId) return;
   const clean = sanitizeTabTitle(nextTitle);
@@ -740,7 +751,12 @@ function applyTabRename(target: HeaderTab, nextTitle: string): void {
   // For isolated process-per-tab chat views, forward rename into the host so ChatPage
   // persists the thread title via controller.renameByHuman() and syncs back cleanly.
   if (target.mode === 'chat') {
-    void ipcRenderer.invoke('internal-tab-view:rename' as any, target.browserId, clean).catch(() => undefined);
+    const conversationId = readChatTabThreadId(target.browserId);
+    const invokeRename = conversationId
+      ? ipcRenderer.invoke('internal-tab-view:rename', target.browserId, clean, conversationId)
+      : ipcRenderer.invoke('internal-tab-view:rename', target.browserId, clean);
+
+    void invokeRename.catch(() => undefined);
   }
 }
 

@@ -276,23 +276,31 @@ describe('window tab state with real AgentHeaders', () => {
     const chat = store.createTab('about:blank', { mode: 'chat' });
     const { state } = await mountShell();
     let reactiveRuns = 0;
-    const stop = vi.fn();
+    let computedRuns = 0;
 
-    const { watchEffect } = await import('vue');
+    const { computed, watchEffect } = await import('vue');
+    const activityComputed = computed(() => {
+      computedRuns += 1;
+      return state.readActivity(chat.id);
+    });
     const dispose = watchEffect(() => {
-      state.readActivity(chat.id);
+      void activityComputed.value;
       reactiveRuns += 1;
     });
 
     ipc.events!.emit('internal-tab-view:chat-running', {}, chat.id, true, { state: 'working', detail: 'Step 1' });
     await nextTick();
-    const afterStart = reactiveRuns;
+    expect(activityComputed.value.snapshot?.detail).toBe('Step 1');
+    const afterStartRuns = reactiveRuns;
+    const afterStartComputedRuns = computedRuns;
 
     // Repeated streaming detail updates must NOT trigger reactive recomputation of readActivity().
     ipc.events!.emit('internal-tab-view:chat-running', {}, chat.id, true, { state: 'working', detail: 'Step 2' });
     ipc.events!.emit('internal-tab-view:chat-running', {}, chat.id, true, { state: 'working', detail: 'Step 3' });
     await nextTick();
-    expect(reactiveRuns).toBe(afterStart);
+    expect(activityComputed.value.snapshot?.state).toBe('working');
+    expect(reactiveRuns).toBe(afterStartRuns);
+    expect(computedRuns).toBe(afterStartComputedRuns);
     expect(state.readStatusDetail(chat.id)).toBe('Step 3');
     expect(state.readActivity(chat.id).snapshot?.detail).toBe('Step 3');
 
@@ -303,7 +311,6 @@ describe('window tab state with real AgentHeaders', () => {
     expect(state.readActivity(chat.id).snapshot?.detail).toBeUndefined();
 
     dispose();
-    stop();
   });
 
   it('routes tab-hover:renamed and right-click rename to both updateTab and internal-tab-view:rename for chat tabs, and updateTab only for non-chat tabs', async() => {
@@ -394,5 +401,64 @@ describe('window tab state with real AgentHeaders', () => {
     ipc.events!.emit('tab-hover:renamed', {}, 'hover-req-1', `browser-${ chat.id }`, 'Renamed Thread');
     ipc.events!.emit('tab-hover:renamed', {}, 'hover-req-1', `browser-${ chat.id }`, 'Renamed Thread');
     expect(rename).toHaveBeenCalledExactlyOnceWith(`browser-${ chat.id }`, 'Renamed Thread');
+  });
+
+  it('passes real conversationId from agentChat.threadId or chat:tab:<id> when renaming chat tabs', async() => {
+    const agentTab = store.createTab('about:blank', {
+      mode:      'chat',
+      title:     'Agent Chat',
+      agentChat: {
+        threadId:        'thread-agent-123',
+        agentId:         'agent-1',
+        agentName:       'Worker',
+        parentThreadId:  'parent-1',
+        parentAgentId:   'parent-agent',
+        parentAgentName: 'Manager',
+        contractId:      'contract-1',
+        depth:           1,
+      },
+    });
+    const localTab = store.createTab('about:blank', { mode: 'chat', title: 'Local Chat' });
+
+    localStorage.setItem(`chat:tab:${ localTab.id }`, 'thread-local-456');
+    try {
+      const { root } = await mountShell(1);
+
+      ipc.invoke.mockClear();
+      ipc.send.mockClear();
+      const agentLink = root.querySelector<HTMLElement>(`[data-tab-id="browser-${ agentTab.id }"]`)!;
+
+      agentLink.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }));
+      const [, agentMenuReq] = ipc.send.mock.calls.find(([channel]) => channel === 'tab-context-menu:show')!;
+
+      ipc.events!.emit('tab-context-menu:selected', {}, agentMenuReq.requestId, 'rename');
+      await nextTick();
+      const agentInput = root.querySelector<HTMLInputElement>('.tab-rename')!;
+
+      agentInput.value = 'Agent Thread Renamed';
+      agentInput.dispatchEvent(new Event('input'));
+      agentInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await nextTick();
+      expect(ipc.invoke).toHaveBeenCalledWith('internal-tab-view:rename', agentTab.id, 'Agent Thread Renamed', 'thread-agent-123');
+
+      ipc.invoke.mockClear();
+      ipc.send.mockClear();
+      const localLink = root.querySelector<HTMLElement>(`[data-tab-id="browser-${ localTab.id }"]`)!;
+
+      localLink.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }));
+      const [, localMenuReq] = ipc.send.mock.calls.find(([channel]) => channel === 'tab-context-menu:show')!;
+
+      ipc.events!.emit('tab-context-menu:selected', {}, localMenuReq.requestId, 'rename');
+      await nextTick();
+      const localInput = root.querySelector<HTMLInputElement>('.tab-rename')!;
+
+      localInput.value = 'Local Thread Renamed';
+      localInput.dispatchEvent(new Event('input'));
+      localInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await nextTick();
+      expect(ipc.invoke).toHaveBeenCalledWith('internal-tab-view:rename', localTab.id, 'Local Thread Renamed', 'thread-local-456');
+    } finally {
+      localStorage.removeItem(`chat:tab:${ localTab.id }`);
+    }
   });
 });

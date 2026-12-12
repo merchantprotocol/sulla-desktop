@@ -503,7 +503,7 @@ export interface IpcMainInvokeEvents {
   'internal-tab-view:visible': (tabId: string, visible: boolean) => void;
   'internal-tab-view:close': (tabId: string) => void;
   'internal-tab-view:reload': (tabId: string) => void;
-  'internal-tab-view:rename': (tabId: string, title: string) => boolean;
+  'internal-tab-view:rename': (tabId: string, title: string, conversationId?: string) => boolean;
   'browser-tab-view:reclaim-chrome-focus': () => boolean;
 
   // #region Bookmarks

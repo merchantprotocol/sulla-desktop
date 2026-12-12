@@ -560,15 +560,53 @@ it('forwards owner-initiated tab renames to live hosted views, updates released 
   expect(tab.view.webContents.send).toHaveBeenCalledWith('internal-tab-view:rename', 'chat-rename-1', flag.repeat(200));
   expect(tab.descriptor).toMatchObject({ id: 'chat-rename-1', mode: 'chat', customTitle: flag.repeat(200) });
 
-  // Released / unmounted hidden tab still updates its cached descriptor for remount and reports delivered=false for DB persistence.
+  // Released / unmounted hidden tab without a known thread/conversation ID updates its descriptor
+  // without fabricating a conversationId from the bare tabId.
   tab.view = undefined;
-  const releasedResult = instance.renameTab(owner, 'chat-rename-1', 'Renamed While Released');
+  const releasedWithoutId = instance.renameTab(owner, 'chat-rename-1', 'Renamed While Released');
 
-  expect(releasedResult).toEqual({
-    delivered:      false,
-    sanitized:      'Renamed While Released',
-    isChat:         true,
-    conversationId: 'chat-rename-1',
+  expect(releasedWithoutId).toEqual({
+    delivered: false,
+    sanitized: 'Renamed While Released',
+    isChat:    true,
   });
   expect(tab.descriptor).toMatchObject({ customTitle: 'Renamed While Released' });
+
+  // Passing an explicit valid conversationId persists against that real thread ID.
+  const releasedWithExplicitId = instance.renameTab(owner, 'chat-rename-1', 'With Explicit Thread', 'thread-real-123');
+
+  expect(releasedWithExplicitId).toEqual({
+    delivered:      false,
+    sanitized:      'With Explicit Thread',
+    isChat:         true,
+    conversationId: 'thread-real-123',
+  });
+
+  // Invalid explicit conversationId values (empty, >128 chars, non-string) are ignored and fall back to descriptor threadId/conversationId.
+  tab.descriptor = { id: 'chat-rename-1', mode: 'chat', agentChat: { threadId: 'thread-from-descriptor' } };
+  expect(instance.renameTab(owner, 'chat-rename-1', 'With Fallback', '   ')).toEqual({
+    delivered:      false,
+    sanitized:      'With Fallback',
+    isChat:         true,
+    conversationId: 'thread-from-descriptor',
+  });
+  expect(instance.renameTab(owner, 'chat-rename-1', 'Oversized Id', 'x'.repeat(129))).toEqual({
+    delivered:      false,
+    sanitized:      'Oversized Id',
+    isChat:         true,
+    conversationId: 'thread-from-descriptor',
+  });
+
+  // Unopened tab (not in tabs map): only returns conversationId when an explicit valid ID is passed.
+  expect(instance.renameTab(owner, 'unopened-tab-1', 'Unopened No Id')).toEqual({
+    delivered: false,
+    sanitized: 'Unopened No Id',
+    isChat:    true,
+  });
+  expect(instance.renameTab(owner, 'unopened-tab-1', 'Unopened With Id', 'thread-unopened-99')).toEqual({
+    delivered:      false,
+    sanitized:      'Unopened With Id',
+    isChat:         true,
+    conversationId: 'thread-unopened-99',
+  });
 });

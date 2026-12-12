@@ -29,8 +29,8 @@ export class InternalTabViewIpc implements MainProcessIpcStep {
     ipc.handle('internal-tab-view:visible', (event: Electron.IpcMainInvokeEvent, tabId: string, visible: boolean) => manager.setVisible(owner(event), tabId, visible));
     ipc.handle('internal-tab-view:close', (event: Electron.IpcMainInvokeEvent, tabId: string) => manager.destroy(owner(event), tabId));
     ipc.handle('internal-tab-view:reload', (event: Electron.IpcMainInvokeEvent, tabId: string) => manager.reload(owner(event), tabId));
-    ipc.handle('internal-tab-view:rename', (event: Electron.IpcMainInvokeEvent, tabId: string, title: string) => {
-      const result = manager.renameTab(owner(event), tabId, title);
+    ipc.handle('internal-tab-view:rename', (event: Electron.IpcMainInvokeEvent, tabId: string, title: string, conversationId?: unknown) => {
+      const result = manager.renameTab(owner(event), tabId, title, conversationId);
 
       if (!result) return false;
       if (!result.delivered && result.isChat && result.conversationId) {

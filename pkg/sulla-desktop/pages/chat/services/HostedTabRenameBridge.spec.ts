@@ -193,9 +193,14 @@ describe('HostedTabRenameBridge + InternalTabViewIpc end-to-end rename flow (B1)
 
     const renameHandler = handlers.get('internal-tab-view:rename')!;
 
-    expect(renameHandler({ sender: owner.webContents }, 'chat-released-1', 'Persisted Background Title')).toBe(true);
+    // Without a known conversationId/threadId, bare tabId is not passed to ConversationHistoryModel.updateTitle.
+    expect(renameHandler({ sender: owner.webContents }, 'chat-released-1', 'Title Without Thread Id')).toBe(true);
+    expect(state.updateTitle).not.toHaveBeenCalled();
+
+    // With an explicit conversationId, ConversationHistoryModel.updateTitle receives the real Postgres conversation ID.
+    expect(renameHandler({ sender: owner.webContents }, 'chat-released-1', 'Persisted Background Title', 'conv-real-789')).toBe(true);
     expect(manager.tabs.get('chat-released-1').descriptor).toMatchObject({ customTitle: 'Persisted Background Title' });
-    expect(state.updateTitle).toHaveBeenCalledExactlyOnceWith('chat-released-1', 'Persisted Background Title');
+    expect(state.updateTitle).toHaveBeenCalledExactlyOnceWith('conv-real-789', 'Persisted Background Title');
 
     manager.destroy(owner, 'chat-released-1');
   });

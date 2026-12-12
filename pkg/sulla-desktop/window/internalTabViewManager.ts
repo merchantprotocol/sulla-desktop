@@ -226,17 +226,29 @@ export class InternalTabViewManager {
    * Forward an owner-initiated tab rename (hover card or right-click rename) into the
    * isolated host renderer and keep the cached descriptor in sync for released/unmounted views.
    */
-  renameTab(owner: Electron.BrowserWindow, tabId: string, rawTitle: unknown): InternalTabRenameResult | null {
+  renameTab(
+    owner: Electron.BrowserWindow,
+    tabId: string,
+    rawTitle: unknown,
+    rawConversationId?: unknown,
+  ): InternalTabRenameResult | null {
     if (typeof tabId !== 'string' || !tabId || tabId.length > 128) return null;
     const sanitized = sanitizeTabTitle(rawTitle);
 
     if (!sanitized) return null;
+    const explicitConversationId = normalizeConversationId(rawConversationId);
     const tab = this.tabs.get(tabId);
 
     if (!tab) {
       // Unopened background tab (not yet activated in this session): the owner's descriptor
-      // already holds customTitle for future activation, and callers may update persisted history.
-      return { delivered: false, sanitized, isChat: true, conversationId: tabId };
+      // already holds customTitle for future activation, and callers may update persisted history
+      // only when a real conversation/thread ID is known.
+      return {
+        delivered: false,
+        sanitized,
+        isChat:    true,
+        ...(explicitConversationId ? { conversationId: explicitConversationId } : {}),
+      };
     }
     if (tab.owner !== owner) return null;
 
@@ -253,15 +265,17 @@ export class InternalTabViewManager {
       return { delivered: true, sanitized, isChat };
     }
 
-    const descriptorConversationId = typeof (tab.descriptor as { conversationId?: unknown }).conversationId === 'string'
-      ? (tab.descriptor as { conversationId: string }).conversationId
-      : tabId;
+    const descriptor = tab.descriptor as { agentChat?: { threadId?: unknown }; conversationId?: unknown };
+    const descriptorConversationId =
+      explicitConversationId
+      ?? normalizeConversationId(descriptor.agentChat?.threadId)
+      ?? normalizeConversationId(descriptor.conversationId);
 
     return {
-      delivered:      false,
+      delivered: false,
       sanitized,
       isChat,
-      conversationId: descriptorConversationId,
+      ...(descriptorConversationId ? { conversationId: descriptorConversationId } : {}),
     };
   }
 
@@ -705,6 +719,13 @@ export class InternalTabViewManager {
       for (const [id, tab] of this.tabs) if (tab.owner === owner) this.destroy(owner, id);
     });
   }
+}
+
+function normalizeConversationId(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length > 128) return undefined;
+  const trimmed = value.trim();
+
+  return trimmed || undefined;
 }
 
 function sameActivity(left?: ChatTabActivitySnapshot, right?: ChatTabActivitySnapshot): boolean {
