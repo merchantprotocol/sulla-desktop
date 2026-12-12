@@ -13,6 +13,12 @@ source SHAs, adapter versions, historical agent prompt/tool/model configuration,
 fixture hashes and answer model version. Prove the historical agent ran its
 original decision path using synthetic evidence. A reconstructed or
 unavailable agent is not a qualifying comparator; record the missing inputs.
+For an unavailable agent, freeze `armSources.historicalAgent` as
+`{"status":"unavailable","reason":"..."}` and omit all source, adapter,
+prompt/tool hash and model-version fields rather than inventing identities. The
+manifest hash commits to this explicit gap. Emit a missing historical row for
+every case and cold/warm condition; still require source-matched real legacy,
+v7 and candidate adapters. Such a pilot is `INCONCLUSIVE`, never a pass.
 Expose equivalent synthetic evidence under the same scope and time cutoff.
 Use the same final answer model, instructions, decode settings and evidence
 token budget; account for provenance tokens and report actual consumed tokens.
@@ -70,12 +76,13 @@ The existing episodic graph-spread golden is not that run.
 
 ### Nonqualifying pilot
 
-Run synthetic legacy, v7 and candidate arms while historical provenance is
-unavailable. An optional pinned-source reconstruction preserves the selected
+Run real synthetic legacy, v7 and candidate arms while historical provenance is
+unavailable. An optional pinned-source reconstruction may preserve the selected
 historical graph's prompts, allowed tool contracts, and iteration/context
-limits, but swaps all storage and tool effects for synthetic equivalents.
-Use the recorded supported historical model/config only if independently
-verified; otherwise pin one supported proxy model and settings consistently
-and label the arm **historical source reconstruction — proxy, nonqualifying**.
+limits, but must swap all storage and tool effects for synthetic equivalents.
+Keep that reconstruction in a separately named nonqualifying diagnostic; it is
+never the `historicalAgent` arm and its outputs are excluded from the four-arm
+comparison and qualification. Use a recorded supported historical model/config
+only if independently verified; otherwise label any proxy diagnostics clearly.
 A proxy can expose pipeline and budget defects, not historical performance or
 superiority. Do not use it to release the holdout or activate replacement.

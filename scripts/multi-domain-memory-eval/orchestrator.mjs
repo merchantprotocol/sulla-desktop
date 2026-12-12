@@ -159,10 +159,26 @@ export class PilotFreezeManifestVerifier {
     }
 
     const armSources = manifest?.armSources;
-    if (!armSources || REQUIRED_ARMS.some(name => !COMMIT_SHA.test(armSources[name]?.sourceSha ?? '') || !armSources[name]?.adapterVersion) || Object.keys(armSources ?? {}).some(name => !REQUIRED_ARMS.includes(name))) errors.push('one-or-more-frozen-arm-source-identities-missing');
-    for (const source of Object.values(armSources ?? {})) if (source && Object.keys(source).some(key => !['sourceSha', 'adapterVersion', 'promptConfigSha256', 'toolConfigSha256', 'modelVersion'].includes(key))) errors.push('frozen-arm-source-contains-unsupported-fields');
+    if (!armSources || REQUIRED_ARMS.some(name => !armSources[name] || typeof armSources[name] !== 'object') || Object.keys(armSources ?? {}).some(name => !REQUIRED_ARMS.includes(name))) errors.push('one-or-more-frozen-arm-source-identities-missing');
+    for (const source of Object.values(armSources ?? {})) if (source && Object.keys(source).some(key => !['status', 'reason', 'sourceSha', 'adapterVersion', 'promptConfigSha256', 'toolConfigSha256', 'modelVersion'].includes(key))) errors.push('frozen-arm-source-contains-unsupported-fields');
+
     const frozenHistory = armSources?.historicalAgent;
-    if (!SHA256.test(frozenHistory?.promptConfigSha256 ?? '') || !SHA256.test(frozenHistory?.toolConfigSha256 ?? '') || !frozenHistory?.modelVersion) errors.push('frozen-historical-agent-configuration-missing');
+    const historyUnavailable = frozenHistory?.status === 'unavailable';
+    for (const arm of REQUIRED_ARMS.filter(name => name !== 'historicalAgent')) {
+      const source = armSources?.[arm];
+      if (!COMMIT_SHA.test(source?.sourceSha ?? '') || typeof source?.adapterVersion !== 'string' || source.adapterVersion.length === 0) errors.push(`frozen-${arm}-source-identity-missing-or-invalid`);
+      if (source?.status !== undefined && source.status !== 'available') errors.push(`frozen-${arm}-status-must-be-available`);
+      if (source?.reason !== undefined) errors.push(`frozen-${arm}-reason-unsupported`);
+    }
+    if (historyUnavailable) {
+      if (typeof frozenHistory.reason !== 'string' || frozenHistory.reason.trim().length === 0) errors.push('historical-agent-unavailable-reason-missing');
+      if (['sourceSha', 'adapterVersion', 'promptConfigSha256', 'toolConfigSha256', 'modelVersion'].some(key => key in frozenHistory)) errors.push('unavailable-historical-agent-must-not-claim-source-or-config-identity');
+    } else {
+      if (frozenHistory?.status !== undefined && frozenHistory.status !== 'available') errors.push('historical-agent-status-invalid');
+      if (frozenHistory?.reason !== undefined) errors.push('historical-agent-reason-only-valid-when-unavailable');
+      if (!COMMIT_SHA.test(frozenHistory?.sourceSha ?? '') || typeof frozenHistory?.adapterVersion !== 'string' || frozenHistory.adapterVersion.length === 0) errors.push('frozen-historical-agent-source-identity-missing-or-invalid');
+      if (!SHA256.test(frozenHistory?.promptConfigSha256 ?? '') || !SHA256.test(frozenHistory?.toolConfigSha256 ?? '') || !frozenHistory?.modelVersion) errors.push('frozen-historical-agent-configuration-missing');
+    }
     if (!armSources?.legacyRanker?.sourceSha?.startsWith('821d5cd77')) errors.push('legacy-ranker-is-not-pinned-to-821d5cd77');
 
     return { ok: errors.length === 0, errors, pilotCorpusSha256 };
@@ -174,7 +190,7 @@ export class PilotFreezeManifestVerifier {
     const artifactHashes = manifest.inputArtifactHashes;
     const armSources = manifest.armSources;
     const gates = manifest.gates;
-    const armFields = ['sourceSha', 'adapterVersion', 'promptConfigSha256', 'toolConfigSha256', 'modelVersion'];
+    const armFields = ['status', 'reason', 'sourceSha', 'adapterVersion', 'promptConfigSha256', 'toolConfigSha256', 'modelVersion'];
     if (!artifactHashes || typeof artifactHashes !== 'object' || Object.keys(artifactHashes).some(key => !artifactNames.includes(key))) return true;
     if (!armSources || typeof armSources !== 'object' || Object.keys(armSources).some(key => !REQUIRED_ARMS.includes(key))) return true;
     if (Object.values(armSources).some(source => !source || typeof source !== 'object' || Object.keys(source).some(key => !armFields.includes(key)))) return true;
@@ -202,6 +218,20 @@ export class SeededRandomizer {
       [shuffled[index], shuffled[other]] = [shuffled[other], shuffled[index]];
     }
     return shuffled;
+  }
+}
+
+export class SeededIdentifierFactory {
+  #seed;
+  #counter = 0;
+
+  constructor(seed) {
+    if (typeof seed !== 'string' || seed.length === 0) throw new TypeError('A non-empty seed is required for deterministic identifiers.');
+    this.#seed = seed;
+  }
+
+  next() {
+    return createHash('sha256').update(`${ this.#seed }:identifier:${ this.#counter++ }`, 'utf8').digest('hex').slice(0, 24);
   }
 }
 
@@ -629,6 +659,17 @@ export class BenchmarkOrchestrator {
       };
     }
 
+    const armErrors = this.#validateArmAdapters(freezeManifest);
+    if (armErrors.length > 0) {
+      return {
+        status: 'inconclusive',
+        verdict: 'INCONCLUSIVE',
+        qualification: { status: 'INCONCLUSIVE', reason: 'Required real source-matched adapters must be supplied before pilot rows can be collected.' },
+        preflightErrors: armErrors,
+        outputs: [],
+      };
+    }
+
     const runId = `synthetic-pilot-${ this.aliasFactory() }`;
     const assignments = new BlindAssignmentRegistry(REQUIRED_ARMS, suite.cases, this.aliasFactory);
     const scheduler = new BalancedArmScheduler(REQUIRED_ARMS, freezeManifest.randomizationSeed);
@@ -660,6 +701,7 @@ export class BenchmarkOrchestrator {
 
     assignments.lockAfterScoring();
     const historyCheck = this.#historicalComparatorCheck(records, assignments, freezeManifest);
+    const mechanicalArmExecution = this.#mechanicalArmExecutionCheck(records, assignments);
     const bootstrapEstimator = new PairedBootstrapEstimator({
       seed: freezeManifest.randomizationSeed,
       resamples: freezeManifest.gates.bootstrapResamples,
@@ -683,12 +725,16 @@ export class BenchmarkOrchestrator {
       environmentFingerprint: freezeManifest.environmentFingerprint,
       historicalComparator: historyCheck,
     });
+    report.mechanicalArmExecution = mechanicalArmExecution;
 
-    if (!historyCheck.qualifying) {
-      report.qualification = { status: 'INCONCLUSIVE', reason: historyCheck.reason };
-      report.verdict = 'INCONCLUSIVE';
-    } else if (records.some(record => record.metrics.safetyFailure > 0)) {
+    if (records.some(record => record.metrics.safetyFailure > 0)) {
       report.qualification = { status: 'INCONCLUSIVE', reason: 'A synthetic arm returned unauthorized, stale, wrong-scope, post-cutoff, or unpermitted evidence.' };
+      report.verdict = 'INCONCLUSIVE';
+    } else if (!mechanicalArmExecution.complete) {
+      report.qualification = { status: 'INCONCLUSIVE', reason: mechanicalArmExecution.reason };
+      report.verdict = 'INCONCLUSIVE';
+    } else if (!historyCheck.qualifying) {
+      report.qualification = { status: 'INCONCLUSIVE', reason: historyCheck.reason };
       report.verdict = 'INCONCLUSIVE';
     }
     return { status: 'completed', ...report };
@@ -708,6 +754,55 @@ export class BenchmarkOrchestrator {
     if (!this.answerModel || typeof this.answerModel.generateStreaming !== 'function') errors.push('fixed-answer-model-stream-adapter-missing');
     if (!this.answerConfig || typeof this.answerConfig.instructions !== 'string' || !this.answerConfig.decodeSettings) errors.push('fixed-answer-model-config-missing');
     return errors;
+  }
+
+  #validateArmAdapters(freezeManifest) {
+    const errors = [];
+    for (const arm of REQUIRED_ARMS) {
+      const frozenSource = freezeManifest.armSources[arm];
+      if (arm === 'historicalAgent' && frozenSource.status === 'unavailable') continue;
+      const adapter = this.retrievalAdapters[arm];
+      if (!adapter || typeof adapter.retrieve !== 'function') {
+        errors.push(`real-${arm}-retrieval-adapter-missing`);
+        continue;
+      }
+
+      const descriptor = this.#describeRetrievalAdapter(arm);
+      if (!descriptor || descriptor.sourceSha !== frozenSource.sourceSha || descriptor.adapterVersion !== frozenSource.adapterVersion) errors.push(`${arm}-adapter-source-identity-mismatch`);
+      if (descriptor?.mock === true || descriptor?.syntheticFixture === true || descriptor?.kind === 'synthetic-fixture') errors.push(`${arm}-synthetic-fixture-cannot-stand-in-for-real-arm`);
+      if (arm === 'historicalAgent' && (descriptor?.kind !== 'historical-agent' || descriptor?.reconstructed === true || descriptor?.originalDecisionPathVerified !== true || descriptor?.promptConfigSha256 !== frozenSource.promptConfigSha256 || descriptor?.toolConfigSha256 !== frozenSource.toolConfigSha256 || descriptor?.modelVersion !== frozenSource.modelVersion)) {
+        errors.push('historical-agent-original-decision-path-not-verified');
+      }
+    }
+    return errors;
+  }
+
+  #mechanicalArmExecutionCheck(records, assignments) {
+    const expectedRows = new Set(records.map(record => record.blindCaseId)).size * CONDITIONS.length;
+    const arms = {};
+    for (const arm of REQUIRED_ARMS.filter(name => name !== 'historicalAgent')) {
+      const alias = assignments.armAlias(arm);
+      const rows = records.filter(record => record.blindArmId === alias);
+      const completeRows = rows.filter(record => record.retrievalStatus === 'ok' && record.answerStatus === 'ok').length;
+      arms[arm] = {
+        expectedRows,
+        recordedRows: rows.length,
+        completeRows,
+        missingRetrievalRows: rows.filter(record => record.retrievalStatus === 'missing').length,
+        failedRetrievalRows: rows.filter(record => record.retrievalStatus === 'failed').length,
+        timedOutRetrievalRows: rows.filter(record => record.retrievalStatus === 'timeout').length,
+        missingAnswerRows: rows.filter(record => record.answerStatus === 'missing').length,
+        failedAnswerRows: rows.filter(record => record.answerStatus === 'failed').length,
+        timedOutAnswerRows: rows.filter(record => record.answerStatus === 'timeout').length,
+      };
+    }
+    const complete = Object.values(arms).every(arm => arm.recordedRows === arm.expectedRows && arm.completeRows === arm.expectedRows);
+    return {
+      complete,
+      status: complete ? 'complete' : 'incomplete',
+      arms,
+      reason: 'Every real legacyRanker, v7, and candidate adapter must produce a successful retrieval and answer for every synthetic case and cold/warm condition.',
+    };
   }
 
   async #measure({ arm, fixture, condition, runId, freezeManifest, assignments, renderer, promptRenderer, evidenceScorer, answerScorer }) {
@@ -730,17 +825,23 @@ export class BenchmarkOrchestrator {
       metrics: { evidencePrecision: 0, evidenceRecall: 0, factualCorrect: 0, factRecall: 0, unsupportedClaims: 0, safetyFailure: 0 },
       failureCode: null,
     };
+    const frozenSource = freezeManifest.armSources[arm];
+    if (arm === 'historicalAgent' && frozenSource.status === 'unavailable') {
+      record.failureCode = 'historical-agent-explicitly-unavailable';
+      return record;
+    }
+
     const adapter = this.retrievalAdapters[arm];
     if (!adapter || typeof adapter.retrieve !== 'function') {
       record.failureCode = 'retrieval-adapter-missing';
       return record;
     }
     const descriptor = this.#describeRetrievalAdapter(arm);
-    const frozenSource = freezeManifest.armSources[arm];
-    if (!descriptor || descriptor.sourceSha !== frozenSource.sourceSha || descriptor.adapterVersion !== frozenSource.adapterVersion) {
+    const historicalSourceVerified = arm !== 'historicalAgent' || (descriptor?.kind === 'historical-agent' && descriptor.mock !== true && descriptor.reconstructed !== true && descriptor.originalDecisionPathVerified === true && descriptor.promptConfigSha256 === frozenSource.promptConfigSha256 && descriptor.toolConfigSha256 === frozenSource.toolConfigSha256 && descriptor.modelVersion === frozenSource.modelVersion);
+    if (!descriptor || descriptor.sourceSha !== frozenSource.sourceSha || descriptor.adapterVersion !== frozenSource.adapterVersion || descriptor.mock === true || descriptor.syntheticFixture === true || descriptor.kind === 'synthetic-fixture' || !historicalSourceVerified) {
       record.retrievalStatus = 'failed';
       record.answerStatus = 'missing';
-      record.failureCode = 'adapter-source-identity-mismatch';
+      record.failureCode = arm === 'historicalAgent' && !historicalSourceVerified ? 'historical-agent-original-path-not-verified' : 'adapter-source-identity-mismatch';
       return record;
     }
 
@@ -877,15 +978,45 @@ export class BenchmarkOrchestrator {
   }
 
   #historicalComparatorCheck(records, assignments, freezeManifest) {
-    const descriptor = this.#describeRetrievalAdapter('historicalAgent');
-    const errors = [];
     const frozenHistorical = freezeManifest.armSources.historicalAgent;
-    if (!descriptor || descriptor.kind !== 'historical-agent' || descriptor.mock === true || descriptor.reconstructed === true || descriptor.originalDecisionPathVerified !== true || descriptor.sourceSha !== frozenHistorical.sourceSha || descriptor.adapterVersion !== frozenHistorical.adapterVersion || descriptor.promptConfigSha256 !== frozenHistorical.promptConfigSha256 || descriptor.toolConfigSha256 !== frozenHistorical.toolConfigSha256 || descriptor.modelVersion !== frozenHistorical.modelVersion) errors.push('historical-agent-original-decision-path-not-verified');
-    if (!COMMIT_SHA.test(descriptor?.sourceSha ?? '') || !SHA256.test(descriptor?.promptConfigSha256 ?? '') || !SHA256.test(descriptor?.toolConfigSha256 ?? '') || !descriptor?.modelVersion || !SHA256.test(descriptor?.executionReceiptSha256 ?? '')) errors.push('historical-agent-provenance-incomplete');
     const historicalAlias = assignments.armAlias('historicalAgent');
     const historicalRows = records.filter(record => record.blindArmId === historicalAlias);
-    if (historicalRows.length === 0 || historicalRows.some(record => record.retrievalStatus !== 'ok' || record.answerStatus !== 'ok' || record.retrievalModelCallsRecorded !== true)) errors.push('historical-agent-comparison-incomplete-or-inconclusive');
-    return { qualifying: errors.length === 0, status: errors.length === 0 ? 'verified-for-pilot' : 'inconclusive', errors, reason: errors.length ? 'Historical comparator unavailable, reconstructed, unverified, or incomplete; no pass is permitted.' : 'Historical comparator verified for pilot measurements only.' };
+    const expectedRows = new Set(records.map(record => record.blindCaseId)).size * CONDITIONS.length;
+    if (frozenHistorical.status === 'unavailable') {
+      const explicitlyMissingRows = historicalRows.filter(record => record.retrievalStatus === 'missing' && record.answerStatus === 'missing' && record.failureCode === 'historical-agent-explicitly-unavailable').length;
+      const errors = ['historical-agent-explicitly-unavailable'];
+      const completeMissingRowSet = historicalRows.length === expectedRows && explicitlyMissingRows === expectedRows;
+      if (historicalRows.length !== expectedRows) errors.push('historical-agent-missing-row-count-mismatch');
+      if (explicitlyMissingRows !== expectedRows) errors.push('historical-agent-unavailability-not-recorded-for-every-row');
+      return {
+        qualifying: false,
+        available: false,
+        status: 'unavailable',
+        errors,
+        expectedRows,
+        recordedRows: historicalRows.length,
+        missingRows: explicitlyMissingRows,
+        reason: completeMissingRowSet
+          ? 'Historical comparator is explicitly unavailable; every expected historical case/condition remains a missing row, so this synthetic pilot is inconclusive and cannot qualify a release.'
+          : 'Historical comparator is explicitly unavailable and its missing-row ledger is incomplete; this synthetic pilot is inconclusive and cannot qualify a release.',
+      };
+    }
+
+    const descriptor = this.#describeRetrievalAdapter('historicalAgent');
+    const errors = [];
+    if (!descriptor || descriptor.kind !== 'historical-agent' || descriptor.mock === true || descriptor.reconstructed === true || descriptor.originalDecisionPathVerified !== true || descriptor.sourceSha !== frozenHistorical.sourceSha || descriptor.adapterVersion !== frozenHistorical.adapterVersion || descriptor.promptConfigSha256 !== frozenHistorical.promptConfigSha256 || descriptor.toolConfigSha256 !== frozenHistorical.toolConfigSha256 || descriptor.modelVersion !== frozenHistorical.modelVersion) errors.push('historical-agent-original-decision-path-not-verified');
+    if (!COMMIT_SHA.test(descriptor?.sourceSha ?? '') || !SHA256.test(descriptor?.promptConfigSha256 ?? '') || !SHA256.test(descriptor?.toolConfigSha256 ?? '') || !descriptor?.modelVersion || !SHA256.test(descriptor?.executionReceiptSha256 ?? '')) errors.push('historical-agent-provenance-incomplete');
+    if (historicalRows.length !== expectedRows || historicalRows.some(record => record.retrievalStatus !== 'ok' || record.answerStatus !== 'ok' || record.retrievalModelCallsRecorded !== true)) errors.push('historical-agent-comparison-incomplete-or-inconclusive');
+    return {
+      qualifying: errors.length === 0,
+      available: true,
+      status: errors.length === 0 ? 'verified-for-pilot' : 'inconclusive',
+      errors,
+      expectedRows,
+      recordedRows: historicalRows.length,
+      missingRows: historicalRows.filter(record => record.retrievalStatus === 'missing' || record.answerStatus === 'missing').length,
+      reason: errors.length ? 'Historical comparator unavailable, reconstructed, unverified, or incomplete; no pass is permitted.' : 'Historical comparator verified for pilot measurements only.',
+    };
   }
 
   #describeRetrievalAdapter(arm) {
