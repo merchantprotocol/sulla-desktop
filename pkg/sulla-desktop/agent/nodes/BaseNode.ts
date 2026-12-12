@@ -70,6 +70,13 @@ import '../prompts/sections/index'; // Register all sections on import
 import Logging from '@pkg/utils/logging';
 import { TurnHopTiming } from '../utils/turnHopTiming';
 import { MEMORY_CHAR_BUDGET, MemoryBudgetLog, measureInjectedMemoryBlocks } from '../memory/MemoryBudget';
+import type {
+  DynamicMemoryDeliveryReceipt,
+  DynamicMemoryStreamOptions,
+  DynamicMemorySupport,
+  DynamicRecallAttemptPlan,
+  DynamicRecallRequestBridge,
+} from './DynamicRecallRequestBridge';
 
 // ============================================================================
 // DEFAULT SETTINGS
@@ -584,6 +591,8 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
   private currentNodeRunContext: NodeRunContext | null = null;
   private _chatController:       ChatController | null = null;
   private _toolExecutor:         ToolExecutor | null = null;
+  /** Optional request-side recall port. Unset in the current composition root. */
+  private dynamicRecallRequestBridge: DynamicRecallRequestBridge | undefined;
 
   /** Subclasses set true to run batched tool calls concurrently (results are
    *  still appended in call order). See ToolExecutorContext.parallelToolCalls. */
@@ -599,6 +608,14 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
   ) {
     this.id = id;
     this.name = name;
+  }
+
+  /**
+   * Inject the opt-in request-side recall bridge. Existing composition roots
+   * remain inactive unless they explicitly provide one.
+   */
+  public setDynamicRecallRequestBridge(bridge: DynamicRecallRequestBridge | undefined): void {
+    this.dynamicRecallRequestBridge = bridge;
   }
 
   /** Resolve the provider that owns this graph turn. */
@@ -1863,6 +1880,134 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
    * Extractors handle speak extraction (voice mode), thinking extraction,
    * and streaming dispatch (text mode). See ChatController + Extractors.
    */
+  private async prepareDynamicRecallRequest(
+    state:    BaseThreadState,
+    messages: readonly ChatMessage[],
+    options:  Record<string, any>,
+    provider: BaseLanguageModel,
+  ): Promise<{
+    streamOptions: DynamicMemoryStreamOptions;
+    completeFreshSuccess: () => Promise<void>;
+  } | undefined> {
+    const bridge = this.dynamicRecallRequestBridge;
+    if (!bridge) return undefined;
+
+    const dynamicMemoryProvider = provider as BaseLanguageModel & {
+      getDynamicMemorySupport?: () => DynamicMemorySupport;
+    };
+    let providerSupport: DynamicMemorySupport = 'unsupported';
+    try {
+      const declaredSupport = dynamicMemoryProvider.getDynamicMemorySupport?.();
+      if (declaredSupport === 'fresh-only' || declaredSupport === 'fresh-and-resume') {
+        providerSupport = declaredSupport;
+      }
+    } catch {
+      // An uncertain provider capability must never inherit a previous payload.
+      return undefined;
+    }
+    if (providerSupport === 'unsupported') return undefined;
+
+    const metadata = state.metadata as any;
+    const eligibility = {
+      workflow: Boolean(metadata.workflowNodeId || metadata.activeWorkflow || metadata.scopedWorkflowId || metadata.workflowExecutionId),
+      supportOnly: typeof metadata.supportSessionId === 'string' && metadata.supportSessionId.trim().length > 0,
+      includeObservations: false,
+    };
+    try {
+      eligibility.includeObservations = await this.shouldInjectObservationsForAgent(state);
+    } catch {
+      // Observation source eligibility is not safe to infer when its policy fails.
+      eligibility.includeObservations = false;
+    }
+
+    const attemptId = randomUUID();
+    const providerId = String(provider.getProviderId?.() || provider.getProviderName?.() || 'unknown');
+    let plan: DynamicRecallAttemptPlan | undefined;
+    try {
+      plan = await bridge.prepareAttempt({
+        attemptId,
+        threadId: String(state.metadata.threadId || ''),
+        conversationId: typeof options.conversationId === 'string'
+          ? options.conversationId
+          : state.metadata.conversationId,
+        provider: { id: providerId, model: provider.getModel(), support: providerSupport },
+        messages,
+        eligibility,
+      });
+    } catch {
+      // Request planning is best-effort and fails closed without changing the model call.
+      console.warn(`[${ this.name }] Dynamic recall planning failed closed; continuing without evidence`);
+      return undefined;
+    }
+    if (!plan || plan.attemptId !== attemptId) return undefined;
+
+    const rawRevisions: unknown[] = Array.isArray(plan.revisions) ? plan.revisions : [];
+    const validRevisionShape = rawRevisions.length > 0 && rawRevisions.every((revision: unknown) => {
+      if (!revision || typeof revision !== 'object') return false;
+      const candidate = revision as Partial<DynamicMemoryDeliveryReceipt['revisions'][number]>;
+      return typeof candidate.id === 'string' && candidate.id.trim().length > 0
+        && typeof candidate.revision === 'string' && candidate.revision.trim().length > 0;
+    });
+    const revisions = validRevisionShape
+      ? rawRevisions.map((revision: unknown) => {
+        const candidate = revision as DynamicMemoryDeliveryReceipt['revisions'][number];
+        return { id: candidate.id, revision: candidate.revision };
+      })
+      : [];
+    const revisionIds = new Set(revisions.map(revision => revision.id));
+    const validRevisions = validRevisionShape && revisionIds.size === revisions.length;
+    const hasEvidence = typeof plan.renderedEvidence === 'string' && plan.renderedEvidence.trim().length > 0;
+    const evidenceAllowed = plan.resetVerified === true
+      && !eligibility.workflow
+      && !eligibility.supportOnly
+      && providerSupport !== 'unsupported'
+      && hasEvidence
+      && validRevisions;
+
+    let deliveredReceipt: DynamicMemoryDeliveryReceipt | undefined;
+    const streamOptions: DynamicMemoryStreamOptions = {};
+    if (plan.resetDynamicMemorySession === true) {
+      // This option is intentionally independent of evidence and may reset an empty session.
+      streamOptions.resetDynamicMemorySession = true;
+    }
+    if (evidenceAllowed) {
+      streamOptions.dynamicMemory = {
+        attemptId,
+        renderedEvidence: plan.renderedEvidence!,
+        revisions,
+        onDelivered: (receipt) => {
+          if (!receipt || receipt.attemptId !== attemptId || !Array.isArray(receipt.revisions)
+            || receipt.revisions.length !== revisions.length) return;
+          const matchesPlan = revisions.every(expected => receipt.revisions.some(actual =>
+            actual?.id === expected.id && actual?.revision === expected.revision));
+          if (matchesPlan) {
+            deliveredReceipt = {
+              attemptId,
+              revisions: receipt.revisions.map(({ id, revision }) => ({ id, revision })),
+            };
+          }
+        },
+      };
+    }
+
+    return {
+      streamOptions,
+      completeFreshSuccess: async() => {
+        // No callback runs on request-start, stream failure, empty output or a reused response.
+        if (plan!.resetVerified !== true) return;
+        try {
+          await plan!.onFreshSuccessfulCompletion({
+            attemptId,
+            ...(deliveredReceipt ? { receipt: deliveredReceipt } : {}),
+          });
+        } catch {
+          // A ledger/ack failure must not turn a completed provider response into a retry.
+          console.warn(`[${ this.name }] Dynamic recall completion callback failed`);
+        }
+      },
+    };
+  }
+
   private async callLLMStreaming(
     state: BaseThreadState,
     messages: ChatMessage[],
@@ -2168,6 +2313,10 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     };
 
     let reply: NormalizedResponse | null = null;
+    let dynamicRecallAttempt: {
+      streamOptions:        DynamicMemoryStreamOptions;
+      completeFreshSuccess: () => Promise<void>;
+    } | undefined;
     try {
       const providerId = provider.getProviderId?.();
       TurnHopTiming.mark(state, 'provider.getAccountId.start');
@@ -2196,10 +2345,23 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       const promptSteers = pendingSteers(state).filter(steer =>
         !DeferredStallInput.read(steer) && promptMeta.has(steer.metadata));
       TurnHopTiming.mark(state, 'steerHandling.end');
+      // Plan per actual provider attempt only after deferred input and the
+      // upstream context/tool-pair curation have produced this exact snapshot.
+      dynamicRecallAttempt = await this.prepareDynamicRecallRequest(state, messages, options, provider);
       // No whole-reply timeout: agent turns (CLI tool loops) legitimately stream
       // for many minutes. Stalls are handled by the provider's own idle/abort logic.
       TurnHopTiming.mark(state, 'provider.chatStream.start');
       nodeRunContext?.turnTiming?.markPreModelEnd();
+      const providerCallOptions = { ...options };
+      // Never carry a caller's old request payload across a retry or fallback.
+      delete providerCallOptions.dynamicMemory;
+      delete providerCallOptions.resetDynamicMemorySession;
+      const providerStreamOptions = {
+        ...providerCallOptions,
+        state,
+        executionContext,
+        ...(dynamicRecallAttempt?.streamOptions ?? {}),
+      } as Parameters<BaseLanguageModel['chatStream']>[2] & DynamicMemoryStreamOptions;
       reply = await provider.chatStream(messages, {
         onToken, onActivity, onMessageBoundary: () => segments.providerBoundary(),
         onStreamReset: () => {
@@ -2244,7 +2406,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
           }
         },
         onFilePatch, onContextCompaction, onToolEvent, onToolStarted, onLiveness,
-      }, { ...options, state, executionContext });
+      }, providerStreamOptions);
       TurnHopTiming.mark(state, 'provider.chatStream.end');
     } catch (error) {
       // Once a provider-owned tool began, replaying this call could repeat a side effect,
@@ -2339,6 +2501,10 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     // Run post-completion processing through all active extractors
     // (thinking extraction, speak tag cleanup, secretary analysis, etc.)
     controller.processComplete(reply, ctx);
+
+    if (!reply.metadata.reusedAssistantMessage && (reply.content?.trim() || reply.metadata.tool_calls?.length)) {
+      await dynamicRecallAttempt?.completeFreshSuccess();
+    }
 
     return reply;
   }
