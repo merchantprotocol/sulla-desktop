@@ -7,7 +7,7 @@ import type { PublishBatch } from './publishBatch';
 
 export type DecisionAuthority = 'human' | 'any';
 export type DecisionAgentAction = 'answer' | 'pass' | 'approve' | 'deny';
-export type DecisionActor = { kind: 'human' } | { kind: 'agent'; agentId?: string; label?: string; threadId?: string; note?: string };
+export type DecisionActor = { kind: 'human'; via?: 'card' | 'chat' } | { kind: 'agent'; agentId?: string; label?: string; threadId?: string; note?: string };
 export type DecisionRouteEntry = {
   threadId: string;
   channel: string;
@@ -52,6 +52,10 @@ export interface DecisionPayload extends Record<string, unknown> {
   askerJobId?: string;
   askerTaskIndex?: string;
   lateAnswerDelivered?: string;
+  /** True when a plain question card was synced as answered from a human chat reply. */
+  answeredInChat?: boolean;
+  /** Newer question ID that auto-retired this older question after a human chat reply. */
+  autoRetiredByQuestionId?: string;
 }
 export interface DecisionRoute {
   authority: DecisionAuthority;

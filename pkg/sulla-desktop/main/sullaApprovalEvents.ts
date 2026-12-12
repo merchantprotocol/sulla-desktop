@@ -107,11 +107,11 @@ export function initSullaApprovalEvents(): void {
   ipcMainProxy.handle('decisions:policies', async() => {
     const required = new Set(await decisionService.policies());
     return toolRegistry.getCategories().flatMap(category => toolRegistry.getToolNamesForCategory(category)
-      .filter(name => name !== 'ask_user_question')
+      .filter(name => name !== 'ask_user_question' && name !== 'resolve_question_in_chat')
       .map(name => ({ name, category, description: toolRegistry.getToolDescription(name), required: required.has(name) })));
   });
   ipcMainProxy.handle('decisions:set-policy', async(_event, name, required) => {
-    if (typeof required !== 'boolean' || name === 'ask_user_question' || !toolRegistry.getCategories().some(c => toolRegistry.getToolNamesForCategory(c).includes(name))) throw new Error('Unknown tool or invalid policy');
+    if (typeof required !== 'boolean' || name === 'ask_user_question' || name === 'resolve_question_in_chat' || !toolRegistry.getCategories().some(c => toolRegistry.getToolNamesForCategory(c).includes(name))) throw new Error('Unknown tool or invalid policy');
     await decisionService.setPolicy(name, required);
     return { saved: true };
   });

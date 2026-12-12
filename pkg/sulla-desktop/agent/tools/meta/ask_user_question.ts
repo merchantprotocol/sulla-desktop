@@ -26,7 +26,7 @@ import {
 
 export class AskUserQuestionWorker extends BaseTool {
   name = 'ask_user_question';
-  description = 'Save a persistent question card in the asker’s thread or, for a delegated agent, its direct parent’s thread, and in Decide. Any ancestor in the delegation chain or the human may answer any question. The tool returns immediately without parking the asker; continue independent work or end the turn naturally, and do decision-dependent work only after the answer arrives as ordinary later input. Replies identify who answered.';
+  description = 'Save a persistent question card in the asker’s thread or, for a delegated agent, its direct parent’s thread, and in Decide. Any ancestor in the delegation chain or the human may answer any question. The tool returns immediately without parking the asker; continue independent work or end the turn naturally, and do decision-dependent work only after the answer arrives as ordinary later input. Replies identify who answered. If the human answers an open plain question in chat instead of clicking the card, call resolve_question_in_chat (sulla meta/resolve_question_in_chat) to keep the inline card and Decide in sync.';
 
   schemaDef: InputSchemaDef = {
     questions: {

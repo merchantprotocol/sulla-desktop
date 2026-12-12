@@ -5,6 +5,7 @@
 
 import type { DecisionRecord, DecisionRouteEntry, DecisionRouteHistoryEntry } from '@pkg/shared/decisions';
 import { DecisionActionability } from '@pkg/shared/DecisionActionability';
+import { DecisionAttention } from '@pkg/shared/decisionAttention';
 import type { WorkerChartRole } from '../components/workerChart/workerChartModel';
 
 export type DecisionRouteTurn = 'yours' | 'with-agent' | 'settled';
@@ -172,7 +173,7 @@ export class DecisionRoutePresenter {
     if (turn === 'with-agent') return tail ? `· ${tail}` : undefined;
     if (turn === 'yours') return showExpiryLabel ? `Expires ${this.formatTime(record.expiresAt)}` : undefined;
     const finalEvent = route?.history.at(-1);
-    const time = finalEvent ? this.formatTime(finalEvent.at) : undefined;
+    const time = finalEvent ? this.formatTime(finalEvent.at) : record.settledAt ? this.formatTime(record.settledAt) : undefined;
     if (record.answeredBy?.kind === 'agent' && record.status === 'answered') return [time, 'you were not asked'].filter(Boolean).join(' · ');
     if (record.status === 'denied') return [time, 'final'].filter(Boolean).join(' · ');
     if (expired) return this.actionability.hasExpiry(record) ? this.formatTime(record.expiresAt) : undefined;
@@ -184,14 +185,14 @@ export class DecisionRoutePresenter {
     if (turn === 'with-agent') return deadlineAt === undefined ? '' : `until ${this.formatTime(deadlineAt)}`;
     if (turn === 'yours') return showExpiryLabel ? `expires ${this.formatTime(record.expiresAt)}` : '';
     if (expired) return this.actionability.hasExpiry(record) ? this.formatTime(record.expiresAt) : '';
-    return this.formatTime(route?.history.at(-1)?.at ?? (record.status === 'expired' ? record.expiresAt : record.createdAt));
+    return this.formatTime(route?.history.at(-1)?.at ?? record.settledAt ?? (record.status === 'expired' ? record.expiresAt : record.createdAt));
   }
 
   private statusLabel(record: DecisionRecord, turn: DecisionRouteTurn, expired: boolean): string {
     if (turn === 'with-agent') return 'Agent notified · still open';
     if (turn === 'yours') return 'Your turn';
     if (expired) return 'Expired';
-    if (record.status === 'answered') return 'Answered';
+    if (record.status === 'answered') return DecisionAttention.isAnsweredInChat(record) ? 'Answered in chat' : 'Answered';
     if (record.status === 'approved') return 'Approved';
     if (record.status === 'denied') return 'Denied';
     if (record.status === 'expired') return 'Expired';
@@ -218,6 +219,9 @@ export class DecisionRoutePresenter {
   private answererLabel(record: DecisionRecord): string | undefined {
     if (!record.answeredBy || !['answered', 'approved', 'denied'].includes(record.status)) return undefined;
     const actor = record.answeredBy;
+    if (actor.kind === 'human' && record.status === 'answered' && DecisionAttention.isAnsweredInChat(record)) {
+      return 'Answered in chat';
+    }
     const chainEntry = actor.kind === 'agent' && (actor.threadId ? this.entryForThread(record, actor.threadId) : record.route?.chain.find(entry => entry.agentId === actor.agentId));
     const label = actor.kind === 'human' ? 'you' : actor.label?.trim() || (chainEntry ? this.entryLabel(chainEntry) : this.agentLabel(actor.agentId || 'agent'));
     const action = record.status === 'approved' ? 'Approved' : record.status === 'denied' ? 'Denied' : 'Answered';

@@ -15,6 +15,7 @@ export const META_TOOL_CATEGORIES: Readonly<Record<string, string>> = {
   exec: 'meta',
   exechost: 'meta',
   ask_user_question: 'meta',
+  resolve_question_in_chat: 'meta',
   file_search: 'meta',
   read_file: 'meta',
   write_file: 'observation',

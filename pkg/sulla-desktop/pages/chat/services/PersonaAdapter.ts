@@ -266,13 +266,16 @@ export class PersonaAdapter {
 
     const applyDecision = (_event: unknown, record: import('@pkg/shared/decisions').DecisionRecord) => {
       this.decisionStatus.set(record.id, record.status);
+      this.decisionAttention?.set(record.id, record.attention);
       this.decisionExpiry.set(record.id, record.expiresAt);
       for (const message of this.controller.thread.value.messages) {
         if (message.kind === 'tool_question' && message.questionId === record.id && message.expiresAt !== record.expiresAt) {
           this.controller.updateMessage<ToolQuestionMessage>(message.id, { expiresAt: record.expiresAt });
         }
       }
-      if (['pending', 'deferred'].includes(record.status)) return;
+      const dismissed = record.attention === 'dismissed';
+      const answered = record.status === 'answered' || record.attention === 'answered';
+      if (!dismissed && !answered && ['pending', 'deferred'].includes(record.status)) return;
       for (const message of this.controller.thread.value.messages) {
         if (message.kind === 'tool_approval' && message.approvalId === record.id) {
           this.controller.updateMessage<ToolApprovalMessage>(message.id, {
@@ -281,8 +284,8 @@ export class PersonaAdapter {
           });
         } else if (message.kind === 'tool_question' && message.questionId === record.id) {
           this.controller.updateMessage<ToolQuestionMessage>(message.id, {
-            status: record.status === 'answered' ? 'answered' : 'timed_out',
-            ...(record.answers?.length ? { answers: record.answers } : {}),
+            status: answered && !dismissed ? 'answered' : 'timed_out',
+            ...(answered && !dismissed && record.answers?.length ? { answers: record.answers } : {}),
             resolutionError: undefined,
           });
         }
@@ -742,6 +745,7 @@ export class PersonaAdapter {
   // short timer publishes the latest accumulated state at a bounded rate.
   /** Known outcome of each decision by id, so re-mapped cards keep their resolved state. */
   private readonly decisionStatus = new Map<string, import('@pkg/shared/decisions').DecisionRecord['status']>();
+  private readonly decisionAttention = new Map<string, import('@pkg/shared/decisions').DecisionRecord['attention']>();
   private readonly decisionExpiry = new Map<string, number>();
   private settleKnownDecisions(): void {
     this.controller.removeDuplicateMessages();
@@ -777,6 +781,9 @@ export class PersonaAdapter {
   }
 
   private questionStatus(questionId: string | undefined): ToolQuestionMessage['status'] {
+    const attention = questionId ? this.decisionAttention?.get(questionId) : undefined;
+    if (attention === 'dismissed') return 'timed_out';
+    if (attention === 'answered') return 'answered';
     const status = questionId ? this.decisionStatus.get(questionId) : undefined;
     if (!status || status === 'pending' || status === 'deferred') return 'pending';
 
@@ -784,6 +791,8 @@ export class PersonaAdapter {
   }
 
   private approvalDecision(approvalId: string | undefined): ToolApprovalMessage['decision'] {
+    const attention = approvalId ? this.decisionAttention?.get(approvalId) : undefined;
+    if (attention === 'dismissed') return 'timed_out';
     const status = approvalId ? this.decisionStatus.get(approvalId) : undefined;
     if (!status || status === 'pending' || status === 'deferred') return 'pending';
 

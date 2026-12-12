@@ -56,8 +56,13 @@ function createStore(threadId: Ref<string | undefined>, transcriptIds?: Ref<stri
   }
   function applyDeliveryDraft(record: DecisionRecord, previous?: DecisionRecord): void {
     const draft = drafts.get(record.id);
-    if (draft && record.answerDelivery === 'interrupted' && previous?.answerDelivery !== 'interrupted') {
-      // An interrupted delivery makes the durable answer an editable draft again.
+    if (!draft) return;
+    const interruptedNow = record.answerDelivery === 'interrupted' && previous?.answerDelivery !== 'interrupted';
+    const settledWithAnswers = (record.status === 'answered' || record.attention === 'answered') && !!record.answers?.length &&
+      JSON.stringify(record.answers) !== JSON.stringify(previous?.answers ?? []);
+    if (interruptedNow || settledWithAnswers) {
+      // Sync the inline card draft when an interrupted delivery reopens or a durable answer arrives
+      // from another surface (plain chat reply, Decide, or an ancestor agent).
       const saved = makeDraft(record);
       draft.picks.splice(0, draft.picks.length, ...saved.picks);
       draft.other.splice(0, draft.other.length, ...saved.other);
@@ -259,7 +264,7 @@ function createStore(threadId: Ref<string | undefined>, transcriptIds?: Ref<stri
     return read(false, 0, true);
   };
   function onChanged(_event: unknown, record: DecisionRecord): void {
-    if (decisions.value.some(item => item.id === record.id) || record.conversationId === threadId.value ||
+    if (decisions.value.some(item => item.id === record.id) || history.has(record.id) || record.conversationId === threadId.value ||
         (descendantHistoryScope.value && record.relatedConversationIds?.includes(threadId.value ?? '') === true)) {
       put(record);
       checking.delete(record.id);

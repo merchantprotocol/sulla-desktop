@@ -128,6 +128,29 @@ export const metaToolManifests: ToolManifest[] = [
     loader:         () => import('./ask_user_question'),
   },
   {
+    name:        'resolve_question_in_chat',
+    description: 'Mark an open plain question card in this conversation as answered in chat after the human replied directly in chat instead of clicking the card. Keeps the inline card, For You panel, and Needs-you badge in sync. Never applies to approvals, publish requests, or task: true cards.',
+    category:    'meta',
+    schemaDef:   {
+      decisionId:    { type: 'string', description: 'The decision id of the open question card that the human already answered in chat.' },
+      answerSummary: { type: 'string', optional: true, description: 'Short plain-text summary of what the human answered in chat (capped at 1000 characters).' },
+      answers:       {
+        type:        'array',
+        optional:    true,
+        description: 'Structured per-question answers for multi-question cards.',
+        items:       {
+          type:       'object',
+          properties: {
+            question: { type: 'string' },
+            selected: { type: 'array', items: { type: 'string' } },
+          },
+        },
+      },
+    },
+    operationTypes: ['update'],
+    loader:         () => import('./resolve_question_in_chat'),
+  },
+  {
     name:        'file_search',
     description: 'Fast full-text keyword search (BM25-ranked) across any directory PLUS the bundled memory seed (agent + tool reference) by default. Faster than find or grep for multi-word queries — use this as your default search tool. Matches file contents and filenames. Small directories are live-scanned (always fresh); large ones use an incremental on-disk index built automatically, with coverage reported when partial. Pass includeSullaKnowledge:false to skip the bundled memory seed second pass.',
     category:    'meta',

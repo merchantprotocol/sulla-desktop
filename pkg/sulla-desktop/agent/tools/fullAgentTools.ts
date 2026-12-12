@@ -12,6 +12,6 @@
  * the tool registry.
  */
 export const FULL_AGENT_TOOL_NAMES: string[] = [
-  'browse_tools', 'exec', 'read_file', 'write_file', 'ask_user_question', 'browser_controller',
+  'browse_tools', 'exec', 'read_file', 'write_file', 'ask_user_question', 'resolve_question_in_chat', 'browser_controller',
   'send_job_message', 'answer_decision', 'report_progress', 'return_result',
 ];

@@ -223,6 +223,7 @@
       "meta/exechost",
       "meta/execute_workflow",
       "meta/pause_workflow",
+      "meta/resolve_question_in_chat",
       "meta/restart_from_checkpoint",
       "meta/resume_workflow",
       "meta/spawn_agent",

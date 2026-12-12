@@ -158,6 +158,7 @@ const decisionLabel = computed(() => {
   if (!record) return undefined;
   if (DecisionActionability.isAskerEndedExpiry(record)) return 'Expired';
   if (record.kind === 'approval' && (record.status === 'expired' || record.expiresAt <= decisions.now.value)) return 'Expired';
+  if ((record.status === 'answered' || record.answerDelivery === 'delivered') && DecisionAttention.isAnsweredInChat(record)) return 'Answered in chat';
   // Keep the original Done/Replied or Answered state for a finished answer.
   if (record.status === 'answered' || record.answerDelivery === 'delivered') return undefined;
   if (answerable.value && record.status === 'expired' && !record.answerDelivery) return 'Sulla stopped waiting. Your answer will be queued in this chat.';
