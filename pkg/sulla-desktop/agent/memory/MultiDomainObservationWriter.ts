@@ -113,7 +113,7 @@ export class MultiDomainObservationWriter {
 
   private async buildPlan(proposals: readonly MultiDomainObservationProposal[]): Promise<readonly MultiDomainObservationStoredProposal[]> {
     const plan: MultiDomainObservationStoredProposal[] = [];
-    for (const proposal of proposals) {
+    for (const proposal of this.coalesceEquivalentAssertions(proposals)) {
       const claimIdentity = this.claimIdentity(proposal);
       const expectedHeadRevision = await this.repository.headRevision(proposal.scope, proposal.domain, claimIdentity);
       if (proposal.operation === 'remove' && expectedHeadRevision === null) {
@@ -122,6 +122,53 @@ export class MultiDomainObservationWriter {
       plan.push({ proposal, claimIdentity, claimId: this.createId(), revisionId: this.createId(), expectedHeadRevision });
     }
     return plan;
+  }
+
+  /** Fold only persisted-field-equivalent upserts; differing assertions keep their independent CAS plans. */
+  private coalesceEquivalentAssertions(
+    proposals: readonly MultiDomainObservationProposal[],
+  ): readonly MultiDomainObservationProposal[] {
+    const result: MultiDomainObservationProposal[] = [];
+    const indexByAssertion = new Map<string, number>();
+    for (const proposal of proposals) {
+      if (proposal.operation !== 'upsert') {
+        result.push(proposal);
+        continue;
+      }
+      const key = this.assertionKey(proposal);
+      const existingIndex = indexByAssertion.get(key);
+      if (existingIndex === undefined) {
+        indexByAssertion.set(key, result.length);
+        result.push({ ...proposal, evidenceIds: [...proposal.evidenceIds] });
+        continue;
+      }
+      const existing = result[existingIndex];
+      if (!existing) throw new Error('Equivalent observation assertion index is out of bounds');
+      result[existingIndex] = {
+        ...existing,
+        evidenceIds: [...new Set([...existing.evidenceIds, ...proposal.evidenceIds])],
+      };
+    }
+    return result;
+  }
+
+  /** Provenance and every persisted assertion field participate; only evidence IDs are unioned. */
+  private assertionKey(proposal: MultiDomainObservationProposal): string {
+    return JSON.stringify([
+      proposal.scope.subjectId,
+      proposal.scope.agentId,
+      proposal.scope.workspaceId ?? null,
+      proposal.scope.authEpoch,
+      proposal.scope.authorityRef,
+      proposal.domain,
+      proposal.claimSubject.trim(),
+      proposal.claimPredicate.trim(),
+      proposal.statement,
+      proposal.priority,
+      proposal.context.trim(),
+      proposal.assertion,
+      proposal.provenance.trim(),
+    ]);
   }
 
   private sourceHash(source: MultiDomainObservationCommittedSource): string {

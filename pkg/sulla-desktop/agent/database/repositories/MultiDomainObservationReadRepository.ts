@@ -88,6 +88,17 @@ export class MultiDomainObservationReadRepository implements MultiDomainObservat
         if (request.epoch !== epoch || !this.cursorToken(request.after) || BigInt(request.after) > BigInt(to)) {
           return { epoch, resetRequired: true, from, to, changes: [] };
         }
+        const revokedUpserts = await client.query(`
+          SELECT 1
+            FROM multi_domain_observation_changes ch
+            JOIN multi_domain_observation_revision_evidence ce ON ce.revision_id = ch.revision_id
+            JOIN multi_domain_observation_source_revocations sr ON sr.source_id = ce.source_id
+           WHERE ch.subject_id = $1 AND ch.agent_id = $2 AND ch.workspace_id = $3 AND ch.auth_epoch = $4
+             AND ch.cursor > $5::bigint AND ch.cursor <= $6::bigint AND ch.operation = 'upsert'
+           LIMIT 1`, [scope.subjectId, scope.agentId, scope.workspaceId ?? '', scope.authEpoch, request.after, to]);
+        if (revokedUpserts.rows.length) {
+          return { epoch, resetRequired: true, from: request.after, to, changes: [] };
+        }
         const rows = await client.query<ObservationRowRecord & { cursor: string | number; operation: 'upsert' | 'remove' }>(`
           SELECT ch.cursor, ch.operation, c.claim_id::text AS id, r.revision_id::text AS revision,
                  r.domain, r.statement, r.priority, r.occurred_at, s.source_kind, s.source_id
