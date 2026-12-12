@@ -4,7 +4,8 @@
 
 import { describe, expect, it } from 'vitest';
 import type { A2aInboundEnvelope } from '../../../../shared/conversationServerA2a';
-import { AgentInbox, type AgentInboxClaim, type AgentInboxDeliveryReceipt, type AgentInboxEntry, type AgentInboxRepository, type AgentInboxScheduler, type AgentInboxTarget } from '../../../services/AgentInbox';
+import { AgentInbox, type AgentInboxClaim, type AgentInboxClaimOptions, type AgentInboxDeliveryReceipt, type AgentInboxEntry, type AgentInboxRepository, type AgentInboxScheduler, type AgentInboxTarget } from '../../../services/AgentInbox';
+import { ConsumedInputRegistry } from '../../../services/ConsumedInputRegistry';
 
 class MemoryInboxRepository implements AgentInboxRepository {
   readonly rows = new Map<string, { entry: AgentInboxEntry; delivered: boolean; owner?: string; leaseExpiresAt?: number }>();
@@ -148,5 +149,163 @@ describe('AgentInbox',()=>{
     expect(repository.rows.has('cloud-durable')).toBe(true);
     expect(delivery.batches).toHaveLength(0);
     expect(scheduler.callbacks).toHaveLength(1);
+  });
+  it('terminates cleanly without infinite loops or duplicate canWake checks when a legacy repository ignores claim options',async()=>{ // risk: termination safety with custom/test repositories that ignore optional excludeMessageIds
+    let claimCalls=0;
+    let canWakeCalls=0;
+    const base=new MemoryInboxRepository();
+    const lifecycleEntry:AgentInboxEntry={target:{channel:'sulla-desktop',threadId:'legacy-thread',agentId:'sulla-desktop'},envelope:{from:'sulla-desktop',kind:'parent',body:'blocked',ids:{messageId:'legacy-lc-1',parentLifecycleNotice:true}}};
+    await base.enqueue(lifecycleEntry);
+    const legacyRepo:AgentInboxRepository={
+      enqueue:e=>base.enqueue(e),
+      claim:(target,owner)=>{ claimCalls++; return base.claim(target,owner); },
+      renew:c=>base.renew(c),
+      acknowledge:c=>base.acknowledge(c),
+      acknowledgeIds:(t,ids)=>base.acknowledgeIds(t,ids),
+      release:c=>base.release(c),
+      pendingTargets:()=>base.pendingTargets(),
+    };
+    const delivery={
+      running:false,
+      batches:[] as string[],
+      isRunning(){return this.running;},
+      canWake(){canWakeCalls++;return false;},
+      async wake(_t:AgentInboxTarget,batch:string){this.batches.push(batch);return 'accepted' as const;},
+    };
+    const inbox=new AgentInbox(legacyRepo,delivery);
+
+    expect(await inbox.flush(lifecycleEntry.target)).toBe(0);
+    expect(claimCalls).toBe(2);
+    expect(canWakeCalls).toBe(1);
+    expect(base.rows.get('legacy-lc-1')?.owner).toBeUndefined();
+
+    // Same termination guarantee on active-run wakePending when legacy repo ignores options.
+    claimCalls=0;
+    canWakeCalls=0;
+    delivery.running=true;
+    expect(await inbox.wakePending(lifecycleEntry.target)).toBe(0);
+    expect(claimCalls).toBe(2);
+    expect(canWakeCalls).toBe(1);
+    expect(base.rows.get('legacy-lc-1')?.owner).toBeUndefined();
+  });
+  it('delivers a human answer past a blocked lifecycle row and stops without scheduling a follow-up when maxDrainTurns=1 and only deferred rows remain',async()=>{ // risk: maxDrainTurns & hitCap fairness with deferred rows
+    class FilteredKindMemoryRepository extends MemoryInboxRepository {
+      override async claim(target:AgentInboxTarget,owner:string,options?:AgentInboxClaimOptions):Promise<AgentInboxClaim>{
+        const excludedIds=new Set(options?.excludeMessageIds??[]);
+        const excludedKinds=new Set(options?.excludeKinds??[]);
+        const now=Date.now();
+        const eligible=[...this.rows.values()].filter(row=>!row.delivered
+          && (!row.owner || (row.leaseExpiresAt??0)<now)
+          && row.entry.target.channel===target.channel
+          && (!target.threadId || !row.entry.target.threadId || row.entry.target.threadId===target.threadId)
+          && !excludedIds.has(row.entry.envelope.ids.messageId)
+          && (!options?.lifecycleOnly || row.entry.envelope.ids.parentLifecycleNotice===true)
+          && !excludedKinds.has(row.entry.envelope.kind));
+        if(!eligible.length) return {owner,target,entries:[]};
+        const firstIsHuman=eligible[0].entry.envelope.kind==='human';
+        const batch=eligible.filter(row=>(row.entry.envelope.kind==='human')===firstIsHuman).map(row=>{row.owner=owner;row.leaseExpiresAt=now+120_000;return row.entry;});
+        return {owner,target,entries:batch};
+      }
+      async hasPending(target:AgentInboxTarget,options?:AgentInboxClaimOptions):Promise<boolean>{
+        const excludedIds=new Set(options?.excludeMessageIds??[]);
+        const excludedKinds=new Set(options?.excludeKinds??[]);
+        return [...this.rows.values()].some(row=>!row.delivered && !row.owner
+          && row.entry.target.channel===target.channel
+          && (!target.threadId || !row.entry.target.threadId || row.entry.target.threadId===target.threadId)
+          && !excludedIds.has(row.entry.envelope.ids.messageId)
+          && (!options?.lifecycleOnly || row.entry.envelope.ids.parentLifecycleNotice===true)
+          && !excludedKinds.has(row.entry.envelope.kind));
+      }
+    }
+    const repository=new FilteredKindMemoryRepository();
+    const target:AgentInboxTarget={channel:'sulla-desktop',threadId:'cap-thread',agentId:'sulla-desktop'};
+    await repository.enqueue({target,envelope:{from:'sulla-desktop',kind:'parent',body:'blocked',ids:{messageId:'lc-1',parentLifecycleNotice:true}}});
+    await repository.enqueue({target,envelope:{from:'human',kind:'human',body:'answer',ids:{messageId:'decision-answer:1'}}});
+    const scheduler=new ManualScheduler();
+    const delivered:string[][]=[];
+    const inbox=new AgentInbox(repository,{
+      isRunning:()=>false,
+      canWake:(_t,entries)=>!entries.some(e=>e.envelope.ids.parentLifecycleNotice===true),
+      wake:async(_t,_b,entries)=>{delivered.push(entries.map(e=>e.envelope.ids.messageId));return 'accepted';},
+    },undefined,1,30_000,scheduler);
+
+    expect(await inbox.flush(target)).toBe(1);
+    expect(delivered).toEqual([['decision-answer:1']]);
+    expect(scheduler.callbacks).toHaveLength(0);
+    expect(repository.rows.get('lc-1')?.delivered).toBe(false);
+    expect(repository.rows.get('lc-1')?.owner).toBeUndefined();
+  });
+  it('continues draining a human row behind an already-consumed non-human row and skips older human/decision rows during active-run wakePending',async()=>{ // risk: consumed rows or older human/decision rows must not starve subsequent eligible rows
+    const repository=new MemoryInboxRepository();
+    const target:AgentInboxTarget={channel:'sulla-desktop',threadId:'skip-thread',agentId:'sulla-desktop'};
+    const consumed=new ConsumedInputRegistry();
+    consumed.recordConsumed(['consumed-peer']);
+    await repository.enqueue({target,envelope:{from:'peer',kind:'peer',body:'already consumed',ids:{messageId:'consumed-peer'}}});
+    await repository.enqueue({target,envelope:{from:'human',kind:'human',body:'human behind consumed',ids:{messageId:'human-after-consumed'}}});
+    const delivered:string[][]=[];
+    const inbox=new AgentInbox({
+      enqueue:e=>repository.enqueue(e),
+      claim:async(t,owner,options)=>{
+        const excludedIds=new Set(options?.excludeMessageIds??[]);
+        const excludedKinds=new Set(options?.excludeKinds??[]);
+        const eligible=[...repository.rows.values()].filter(row=>!row.delivered && !row.owner
+          && row.entry.target.channel===t.channel && row.entry.target.threadId===t.threadId
+          && !excludedIds.has(row.entry.envelope.ids.messageId)
+          && !excludedKinds.has(row.entry.envelope.kind));
+        if(!eligible.length) return {owner,target:t,entries:[]};
+        const firstIsHuman=eligible[0].entry.envelope.kind==='human';
+        const entries=eligible.filter(row=>(row.entry.envelope.kind==='human')===firstIsHuman).map(row=>{row.owner=owner;return row.entry;});
+        return {owner,target:t,entries};
+      },
+      renew:c=>repository.renew(c),
+      acknowledge:c=>repository.acknowledge(c),
+      acknowledgeIds:(t,ids)=>repository.acknowledgeIds(t,ids),
+      release:c=>repository.release(c),
+      pendingTargets:()=>repository.pendingTargets(),
+    },{
+      isRunning:()=>false,
+      wake:async(_t,_b,entries)=>{delivered.push(entries.map(e=>e.envelope.ids.messageId));return 'accepted';},
+    },undefined,8,30_000,undefined,undefined,consumed);
+
+    expect(await inbox.flush(target)).toBe(1);
+    expect(delivered).toEqual([['human-after-consumed']]);
+    expect(repository.rows.get('consumed-peer')?.delivered).toBe(true);
+
+    // Active-run wakePending skips older human and decision rows to steer newer peer row.
+    const activeTarget:AgentInboxTarget={channel:'sulla-desktop',threadId:'active-skip-thread',agentId:'sulla-desktop'};
+    await repository.enqueue({target:activeTarget,envelope:{from:'human',kind:'human',body:'older human',ids:{messageId:'older-human'}}});
+    await repository.enqueue({target:activeTarget,envelope:{from:'human',kind:'decision',body:'older decision',ids:{messageId:'older-decision'}}});
+    await repository.enqueue({target:activeTarget,envelope:{from:'peer',kind:'peer',body:'newer peer',ids:{messageId:'newer-peer'}}});
+    const steered:string[][]=[];
+    const activeInbox=new AgentInbox({
+      enqueue:e=>repository.enqueue(e),
+      claim:async(t,owner,options)=>{
+        const excludedIds=new Set(options?.excludeMessageIds??[]);
+        const excludedKinds=new Set(options?.excludeKinds??[]);
+        const eligible=[...repository.rows.values()].filter(row=>!row.delivered && !row.owner
+          && row.entry.target.channel===t.channel && row.entry.target.threadId===t.threadId
+          && !excludedIds.has(row.entry.envelope.ids.messageId)
+          && !excludedKinds.has(row.entry.envelope.kind));
+        if(!eligible.length) return {owner,target:t,entries:[]};
+        const firstIsHuman=eligible[0].entry.envelope.kind==='human';
+        const entries=eligible.filter(row=>(row.entry.envelope.kind==='human')===firstIsHuman).map(row=>{row.owner=owner;return row.entry;});
+        return {owner,target:t,entries};
+      },
+      renew:c=>repository.renew(c),
+      acknowledge:c=>repository.acknowledge(c),
+      acknowledgeIds:(t,ids)=>repository.acknowledgeIds(t,ids),
+      release:c=>repository.release(c),
+      pendingTargets:()=>repository.pendingTargets(),
+    },{
+      isRunning:()=>true,
+      wake:async(_t,_b,entries)=>{steered.push(entries.map(e=>e.envelope.ids.messageId));return 'accepted';},
+    });
+
+    expect(await activeInbox.wakePending(activeTarget)).toBe(1);
+    expect(steered).toEqual([['newer-peer']]);
+    expect(repository.rows.get('older-human')?.delivered).toBe(false);
+    expect(repository.rows.get('older-human')?.owner).toBeUndefined();
+    expect(repository.rows.get('older-decision')?.delivered).toBe(false);
+    expect(repository.rows.get('older-decision')?.owner).toBeUndefined();
   });
 });

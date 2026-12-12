@@ -7,7 +7,7 @@ import { AgentParentLifecycleNoticeService } from '../../../app/Services/AgentPa
 import { AgentParentLifecycleWakePolicy } from '../../../app/Services/AgentParentLifecycleWakePolicy';
 import { AgentStateService, type AgentStateStore } from '../../../app/Services/AgentStateService';
 import type { AgentJob, AgentJobTask } from '../../../tools/agents/jobRegistry';
-import { AgentInbox, type AgentInboxClaim, type AgentInboxDeliveryPolicy, type AgentInboxEntry, type AgentInboxRepository, type AgentInboxTarget } from '../../../services/AgentInbox';
+import { AgentInbox, type AgentInboxClaim, type AgentInboxClaimOptions, type AgentInboxDeliveryPolicy, type AgentInboxEntry, type AgentInboxRepository, type AgentInboxTarget } from '../../../services/AgentInbox';
 
 class MemoryAgentStateStore implements AgentStateStore {
   readonly durable = new Map<string, AgentJob>();
@@ -66,11 +66,16 @@ class MemoryAgentInboxRepository implements AgentInboxRepository {
     this.enqueueWaiters.shift()?.(entry);
     return true;
   }
-  async claim(target: AgentInboxTarget, owner: string): Promise<AgentInboxClaim> {
+  async claim(target: AgentInboxTarget, owner: string, options?: AgentInboxClaimOptions): Promise<AgentInboxClaim> {
+    const excludedIds = new Set(options?.excludeMessageIds ?? []);
+    const excludedKinds = new Set(options?.excludeKinds ?? []);
     const entries: AgentInboxEntry[] = [];
     for (const row of this.rows.values()) {
       if (row.delivered || row.owner || row.entry.target.channel !== target.channel) continue;
       if (target.threadId && row.entry.target.threadId !== target.threadId) continue;
+      if (excludedIds.has(row.entry.envelope.ids.messageId)) continue;
+      if (options?.lifecycleOnly && row.entry.envelope.ids.parentLifecycleNotice !== true) continue;
+      if (excludedKinds.has(row.entry.envelope.kind)) continue;
       row.owner = owner;
       entries.push(row.entry);
     }
@@ -484,6 +489,34 @@ describe('direct-parent lifecycle notices', () => {
     expect(repository.rows.get(`parent-lifecycle:${ notice.id }`)?.delivered).toBe(true);
     expect(repository.rows.get('resume-unrelated')?.delivered).toBe(false);
     expect(repository.rows.get('resume-unrelated')?.owner).toBeUndefined();
+    service.stop();
+  });
+
+  it('recovers a newer lifecycle notice even when an older human row sits ahead of it in the mailbox', async() => {
+    // risk: symmetric HOL — an older queued human row must not starve lifecycle recovery on resume.
+    const { states } = stateHarness([job('resume-child-hol', [task()])]);
+    const repository = new MemoryAgentInboxRepository();
+    const delivery = new RecordingDelivery();
+    const inbox = makeInbox(repository, delivery);
+    const service = new AgentParentLifecycleNoticeService(states, inbox);
+    const target = { channel: 'sulla-desktop', threadId: 'parent-thread' };
+    await inbox.queue({
+      target,
+      envelope: { from: 'human', kind: 'human', body: 'older human input', ids: { messageId: 'older-human-ahead' } },
+    });
+    await inbox.queue({
+      target,
+      envelope: { from: 'sulla-desktop', kind: 'parent', body: 'newer lifecycle notice', ids: { messageId: 'newer-lifecycle-behind', parentLifecycleNotice: true } },
+    });
+
+    service.start();
+    await service.recover();
+
+    expect(delivery.wakes).toHaveLength(1);
+    expect(delivery.wakes[0].entries.map(entry => entry.envelope.ids.messageId)).toEqual(['newer-lifecycle-behind']);
+    expect(repository.rows.get('newer-lifecycle-behind')?.delivered).toBe(true);
+    expect(repository.rows.get('older-human-ahead')?.delivered).toBe(false);
+    expect(repository.rows.get('older-human-ahead')?.owner).toBeUndefined();
     service.stop();
   });
 
