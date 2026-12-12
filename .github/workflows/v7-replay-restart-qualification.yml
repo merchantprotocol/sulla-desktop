@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: v7-replay-restart-qualification
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  exact-restart-rollback-spec:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+          cache: yarn
+      - name: Install locked dependencies
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+        run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
+      - name: Run exact durable restart and rollback qualification
+        run: yarn test:agent pkg/sulla-desktop/agent/tests/Unit/Memory/V7ReplayDurableRestart.spec.ts --reporter=default --reporter=github-actions
