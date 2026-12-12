@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      QUALIFIED_SHA: e070cfeadb372f7e0331bd2799581cd6e58972b6
+      QUALIFIED_SHA: fbf3e78b53bfdfbceaae8e840ba3a0a2c36cb291
       SPEC: pkg/sulla-desktop/agent/tests/Unit/Memory/MultiDomainRecallEngine.spec.ts
       RESULT_JSON: a-exact-recall-results.json
       RECEIPT_JSON: a-exact-recall-receipt.json
@@ -27,7 +27,7 @@ jobs:
       - name: Check out the exact test revision
         uses: actions/checkout@v4
         with:
-          ref: e070cfeadb372f7e0331bd2799581cd6e58972b6
+          ref: fbf3e78b53bfdfbceaae8e840ba3a0a2c36cb291
           fetch-depth: 1
 
       - name: Refuse a different checkout
