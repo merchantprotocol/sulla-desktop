@@ -127,3 +127,35 @@ never accepts a controlled reconstruction as the historical arm. If a
 controlled reconstruction is added later, keep it in a separate diagnostic
 whose outputs are excluded from historical arm rows, paired comparisons, and
 qualification. A mock cannot turn a pilot into a qualification result.
+
+## Retrieval-only diagnostic (no release gate)
+
+From this topic checkout with the three pinned Git objects available, use Node
+22 with type transforms enabled:
+
+```sh
+node --experimental-transform-types scripts/multi-domain-memory-eval/retrieval-smoke.mjs
+node --experimental-transform-types scripts/multi-domain-memory-eval/retrieval-smoke.mjs --retrieval-pilot
+```
+
+The first command sends one shared synthetic query through the actual pinned
+legacy ranker, integration-base v7 reader, and candidate index. The second
+checks the frozen eight-case example corpus and records evidence identity,
+precision/recall, forbidden hits, and correct empty results. Temporary copies
+of pinned source are used without source edits. No database or provider
+credentials are used. The v7 runtime dependencies are injected synthetic
+fixtures; accidental access to live DB, settings, or model paths throws.
+The legacy and v7 readers get the same scoped, current fixture content as the
+candidate; historical readers lack the candidate's separate conversation
+source, so their fixture conversation evidence is mapped to their existing
+storage shapes. Scoped/revoked rows are filtered before retrieval; this does
+not test real authorization, comparative ranking quality, or latency. Most
+positive cases expose one eligible record. The shared token-hash embedder is a
+synthetic dependency, not an embedding model qualification.
+
+The diagnostic runs cold only. It omits answer scoring, the unavailable
+historical comparator, and release gates. Its result is always INCONCLUSIVE
+for qualification. A broader pilot still needs a frozen real answer
+model/version/config and tokenizer, provenance-matched adapters and model
+files, and separately frozen qualification artifacts. The holdout is not
+read by either command.
