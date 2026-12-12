@@ -85,7 +85,7 @@ export class AuthorizedConversationExcerptRepository {
         signal: deadline.signal,
       }));
       if (deadline.signal.aborted) return this.unavailable('unavailable');
-      if (!stillCurrent) return this.unavailable('authorization_changed');
+      if (stillCurrent !== true) return this.unavailable('authorization_changed');
 
       return this.ready(evidence);
     } catch {
