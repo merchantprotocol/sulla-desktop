@@ -164,6 +164,38 @@ dbDescribe('MultiDomainObservationWriter with isolated Postgres', () => {
     expect(await testDatabase.query(`SELECT revision_id FROM multi_domain_observation_revisions WHERE source_id=ANY($1::text[])`, [[first.sourceId, second.sourceId]])).toHaveLength(1);
   });
 
+  // Story: Jonathon's durable writer merges separate verified evidence for the same fact within one extraction so that retry-safe deduplication does not discard provenance.
+  // Asked: 2026-12-11 · Source: C durable writer assignment; independent review finding on same-batch distinct evidence.
+  // Catches: two same-identity proposals capturing one expected head, with the second conflicting after the first and losing its evidence link.
+  it('retains both evidence IDs from same-batch proposals for one canonical claim', async() => {
+    const committed = source('source-batch-evidence', '2026-12-11T20:45:00.000Z', 'batch-one');
+    const secondContent = 'Synthetic evidence batch two independently confirms the project status.';
+    const secondEvidence = {
+      id: 'evidence-batch-two', sourceId: committed.sourceId, reference: `message-${ committed.sourceId }#100:${ secondContent.length }`,
+      sha256: createHash('sha256').update(secondContent).digest('hex'), originRole: 'user' as const, verified: true as const, content: secondContent,
+    };
+    const withBothEvidence: MultiDomainObservationCommittedSource = {
+      ...committed, evidence: [...committed.evidence, secondEvidence],
+    };
+    sources.sources.set(withBothEvidence.sourceId, withBothEvidence);
+    const writer = new MultiDomainObservationWriter(repository, sources, new SyntheticExtractor(value => [
+      proposal(value),
+      { ...proposal(value), evidenceIds: [secondEvidence.id] },
+    ]));
+
+    await writer.enqueueCommittedSource(withBothEvidence.sourceId, 'same-batch-distinct-evidence');
+    await writer.processNext('worker-batch-evidence');
+
+    const claims = await testDatabase.query<{ claim_id: string }>(`SELECT claim_id::text AS claim_id FROM multi_domain_observation_claims
+      WHERE subject_id=$1 AND agent_id=$2 AND workspace_id=$3 AND auth_epoch=$4 AND domain='projects' AND claim_subject='synthetic project'`,
+    [scope.subjectId, scope.agentId, scope.workspaceId, scope.authEpoch]);
+    expect(claims).toHaveLength(1);
+    const evidence = await testDatabase.query<{ evidence_id: string }>(`SELECT evidence_id FROM multi_domain_observation_claim_evidence
+      WHERE claim_id=$1::uuid AND source_id=$2 ORDER BY evidence_id`, [claims[0].claim_id, withBothEvidence.sourceId]);
+    expect(evidence.map(row => row.evidence_id)).toEqual([committed.evidence[0].id, secondEvidence.id].sort());
+    expect((await reader.snapshot(scope)).rows.filter(row => row.id === claims[0].claim_id)).toHaveLength(1);
+  });
+
   // Story: Jonathon's revoked source disappears from current visibility before recall ranking can use it.
   // Asked: 2026-12-11 · Source: C durable writer assignment and approved multi-domain memory acceptance.
   // Catches: a revoked source remaining in snapshots or passing the authoritative current-revision check.
