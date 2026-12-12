@@ -1,0 +1,11 @@
+{
+  "enabled": false,
+  "phase": "synthetic-pilot",
+  "frozen": false,
+  "pilotCorpusSha256": null,
+  "randomizationSeed": null,
+  "inputArtifactHashes": {},
+  "armSources": {},
+  "gates": {},
+  "holdoutEnabled": false
+}
