@@ -40,10 +40,8 @@ jobs:
         run: |
           test "$GITHUB_REF_NAME" = "work/multi-domain-c-writer-tests"
           test "$(git rev-parse --short=9 "$EXPECTED_PRODUCT_SHA")" = "$EXPECTED_PRODUCT_SHA"
-          unexpected="$(git diff --name-only "$EXPECTED_PRODUCT_SHA"..HEAD -- \
-            ':!pkg/sulla-desktop/agent/tests/Unit/Memory/MultiDomainObservationWriter.spec.ts' \
-            ':!.github/workflows/stage-c-writer-postgres.yml')"
-          test -z "$unexpected" || { echo "Unexpected post-product files:"; echo "$unexpected"; exit 1; }
+          unexpected="$(git diff --name-only "$EXPECTED_PRODUCT_SHA"..HEAD | grep -Ev             '^(pkg/sulla-desktop/agent/tests/|\.github/workflows/stage-c-writer-postgres\.yml$)' || true)"
+          test -z "$unexpected" || { echo "Unexpected product files after $EXPECTED_PRODUCT_SHA:"; echo "$unexpected"; exit 1; }
           echo "Product source: $(git rev-parse "$EXPECTED_PRODUCT_SHA")"
           echo "Test and runner: $(git rev-parse HEAD)"
           echo "Database: ephemeral GitHub Actions pgvector/Postgres 16 service; synthetic fixtures only"
