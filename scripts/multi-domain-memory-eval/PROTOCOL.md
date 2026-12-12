@@ -79,3 +79,24 @@ verified; otherwise pin one supported proxy model and settings consistently
 and label the arm **historical source reconstruction — proxy, nonqualifying**.
 A proxy can expose pipeline and budget defects, not historical performance or
 superiority. Do not use it to release the holdout or activate replacement.
+
+### Controlled reconstruction run order
+
+1. Pin `c0b13d4721e5729f45094139368bed8318737025` and isolate both
+   actionable-turn lanes from the application, replacing the historical
+   singleton registry/storage with synthetic-only boundaries. Preserve each
+   lane's prompt, tool contract, context and iteration limits; deny unknown
+   tools. Do not mount user files or connect live vault, Redis, or history.
+2. Bring up the independent synthetic legacy/current-v7/candidate pilot.
+   Record historical as unavailable with a reason; do not assign it invented
+   prompt/tool/model provenance or score the proxy as that historical arm.
+3. For the optional reconstruction, record the exact supported test model
+   ID/version, decode settings, runner/source revision, tool-manifest hash,
+   and corpus hash before execution. Use one fixed final answer model/config
+   for all measured arms. Separately record retrieval model time/calls for
+   the reconstructed lanes and the request-to-first-answer-token time.
+4. Verify one synthetic case through both reconstructed lanes before
+   running the bounded development corpus. Record misses, errors and
+   unsupported paths rather than swapping in hand-computed decisions.
+   Publish only pilot evidence; do not open holdout, mark acceptance, or
+   activate. Exact historical qualification remains a distinct blocked gate.
