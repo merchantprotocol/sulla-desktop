@@ -48,5 +48,7 @@ jobs:
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
         run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
+      - name: Rebuild pinned SQLite native binding
+        run: npm rebuild better-sqlite3
       - name: Run exact durable restart and rollback qualification
         run: yarn vitest run --config vitest.agent.config.mts "$SPEC" --reporter=verbose --reporter=github-actions
