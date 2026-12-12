@@ -6,7 +6,15 @@
 import * as childProcess from 'child_process';
 import * as crypto from 'crypto';
 
-import { BaseLanguageModel, type ChatMessage, type NormalizedResponse, type StreamCallbacks, FinishReason, usageTokenTotal } from './BaseLanguageModel';
+import {
+  BaseLanguageModel,
+  type ChatMessage,
+  type DynamicMemoryRequest,
+  type NormalizedResponse,
+  type StreamCallbacks,
+  FinishReason,
+  usageTokenTotal,
+} from './BaseLanguageModel';
 import { VM_EXEC_ROUTE } from '../prompts/vmExecutionRoute';
 import {
   getProviderExecutionTransport,
@@ -23,6 +31,7 @@ import { systemPromptFromMessages } from './cliSystemPromptFile';
 import { AgentAwarenessPolicy } from '../services/AgentAwarenessPolicy';
 import { stageImagePaths, type ImageStager } from './providerImageStaging';
 import { providerSessionStore } from './providerSessionStore';
+import { DynamicMemoryTurn } from './DynamicMemoryTurn';
 import { bindCodexMcpSession, buildCodexMcpOverrides, CODEX_MCP_TOKEN_ENV } from './codexMcpConfig';
 import { currentAgentContainerRuntime } from '../services/AgentContainerRuntimeRegistry';
 import { providerBridgeActivity } from '../../vault-broker/ProviderBridgeActivity';
@@ -163,6 +172,10 @@ export class CodexService extends BaseLanguageModel {
     return true;
   }
 
+  override getDynamicMemorySupport(): 'fresh-only' {
+    return 'fresh-only';
+  }
+
   // conversationId → codex thread_id — in-memory cache backed by Redis.
   private sessions = new Map<string, string>();
   private readonly recallDedupe = new RecallDedupe();
@@ -181,12 +194,30 @@ export class CodexService extends BaseLanguageModel {
    * routing can run several Codex models on one conversation, so each model keeps its
    * own thread: the key is conversation + model.
    */
-  private sessionKey(convId: string): string {
+  private async sessionGeneration(convId: string, strict = false): Promise<number> {
+    return strict
+      ? providerSessionStore.getGenerationStrict(`dynamic-memory-session:${ convId }`)
+      : providerSessionStore.getGeneration(`dynamic-memory-session:${ convId }`);
+  }
+
+  private legacySessionKey(convId: string): string {
     return `${ convId }@${ this.launchModel() }`;
   }
 
-  private async getSession(convId: string): Promise<string | undefined> {
-    const key = this.sessionKey(convId);
+  private sessionKeyForGeneration(convId: string, generation: number, scoped: boolean): string {
+    if (!scoped && generation === 0) return this.legacySessionKey(convId);
+    const accountSuffix = this.accountId ? `@${ this.accountId }` : '';
+    const generationSuffix = generation ? `@g${ generation }` : '';
+    return `${ convId }@${ this.launchModel() }${ accountSuffix }${ generationSuffix }`;
+  }
+
+  private async sessionKey(convId: string, strict = false): Promise<string> {
+    const generation = await this.sessionGeneration(convId, strict);
+    return this.sessionKeyForGeneration(convId, generation, strict || generation > 0);
+  }
+
+  private async getSession(convId: string, sessionKey?: string): Promise<string | undefined> {
+    const key = sessionKey ?? await this.sessionKey(convId);
     const cached = this.sessions.get(key);
     if (cached) return cached;
     try {
@@ -199,21 +230,44 @@ export class CodexService extends BaseLanguageModel {
     return undefined;
   }
 
-  private async setSession(convId: string, sessionId: string): Promise<void> {
-    const key = this.sessionKey(convId);
+  private async getSessionStrict(convId: string, sessionKey?: string): Promise<string | undefined> {
+    const key = sessionKey ?? await this.sessionKey(convId, true);
+    const cached = this.sessions.get(key);
+    if (cached) return cached;
+    const stored = await providerSessionStore.getStrict(`${ this.SESSION_KEY_PREFIX }${ key }`);
+    if (stored) this.sessions.set(key, stored);
+    return stored;
+  }
+
+  private async getDynamicMemorySession(convId: string, sessionKey: string, generation: number): Promise<string | undefined> {
+    const scoped = await this.getSessionStrict(convId, sessionKey);
+    if (scoped || generation > 0) return scoped;
+    const legacyKey = this.legacySessionKey(convId);
+    return legacyKey === sessionKey ? undefined : this.getSessionStrict(convId, legacyKey);
+  }
+
+  private async setSession(convId: string, sessionId: string, sessionKey?: string): Promise<void> {
+    const key = sessionKey ?? await this.sessionKey(convId);
     this.sessions.set(key, sessionId);
     try {
       await providerSessionStore.set(`${ this.SESSION_KEY_PREFIX }${ key }`, sessionId);
     } catch { /* Durable store unavailable — session persists in memory only this run */ }
   }
 
-  private async deleteSession(convId: string): Promise<void> {
-    const key = this.sessionKey(convId);
+  private async deleteSession(convId: string, sessionKey?: string): Promise<void> {
+    const key = sessionKey ?? await this.sessionKey(convId);
     this.sessions.delete(key);
     this.recallDedupe.reset(convId);
     try {
       await providerSessionStore.delete(`${ this.SESSION_KEY_PREFIX }${ key }`);
     } catch { /* Durable store unavailable — non-fatal */ }
+  }
+
+  private async revokeSession(convId: string): Promise<void> {
+    for (const key of this.sessions.keys()) if (key === convId || key.startsWith(`${ convId }@`)) this.sessions.delete(key);
+    this.recallDedupe.reset(convId);
+    this.lastStableContextHash.delete(convId);
+    await providerSessionStore.revokeScope(`dynamic-memory-session:${ convId }`);
   }
 
   /**
@@ -433,11 +487,14 @@ export class CodexService extends BaseLanguageModel {
       profileId?:      string;
       usageEventId?:   string;
       state?:          BaseThreadState | any;
+      dynamicMemory?:  DynamicMemoryRequest;
+      resetDynamicMemorySession?: boolean;
     } = {},
   ): Promise<NormalizedResponse | null> {
     const startTime = performance.now();
     const diagnostics = this.diagnostics.start('codex', options.state);
-    const runOptions = { ...options, diagnosticRunId: diagnostics.runId, diagnosticRun: diagnostics };
+    const dynamicMemoryDeliveryState = { retried: false, resetApplied: false };
+    const runOptions = { ...options, diagnosticRunId: diagnostics.runId, diagnosticRun: diagnostics, dynamicMemoryDeliveryState };
 
     let toolStarted = false;
     let attemptPodId: string | undefined;
@@ -468,7 +525,10 @@ export class CodexService extends BaseLanguageModel {
       signal:   options.signal,
       canRetry: () => !toolStarted,
       podId:    () => attemptPodId,
-      onRetry:  (error, attempt) => run.retry(error, attempt),
+      onRetry:  (error, attempt) => {
+        dynamicMemoryDeliveryState.retried = true;
+        run.retry(error, attempt);
+      },
     }));
     if (streamedText && !result.text) result.text = streamedText;
     const response: NormalizedResponse = {
@@ -483,6 +543,14 @@ export class CodexService extends BaseLanguageModel {
       },
     };
     await this.recordMeterableTokens(response, options.profileId, options.usageEventId, this.usageEventId(messages, options, this.getModel()));
+
+    if (options.dynamicMemory && result.dynamicMemoryPromptDelivered && !dynamicMemoryDeliveryState.retried && !options.signal?.aborted) {
+      const receipt = {
+        attemptId: options.dynamicMemory.attemptId,
+        revisions: options.dynamicMemory.revisions.map(({ id, revision }) => ({ id, revision })),
+      };
+      try { options.dynamicMemory.onDelivered(receipt) } catch { /* receipt observers cannot trigger a provider retry */ }
+    }
 
       return response;
   }
@@ -739,9 +807,14 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       diagnosticRunId?: string;
       diagnosticRun?: ModelCliDiagnosticRun;
       onVaultPodId?: (podId?: string) => void;
+      dynamicMemory?: DynamicMemoryRequest;
+      resetDynamicMemorySession?: boolean;
+      dynamicMemoryDeliveryState?: { retried: boolean; resetApplied?: boolean };
+      /** Reuses the same logical turn's fresh session for an already-admitted steer. */
+      dynamicMemoryContinuation?: boolean;
     },
     retryWithoutSession = false,
-  ): Promise<{ text: string; usage?: any }> {
+  ): Promise<{ text: string; usage?: any; dynamicMemoryPromptDelivered?: boolean }> {
     if (options.state?.metadata?.supportSessionId) {
       throw new Error('Codex native tools are unavailable in remote support chat. Select a provider with scoped support tools.');
     }
@@ -752,6 +825,13 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     let lastSetupMark = runPhaseStart;
     const mark = (name: string) => { const now = Date.now(); marks[name] = now - lastSetupMark; lastSetupMark = now };
     const convId = options.conversationId ?? '__default__';
+    const explicitDynamicMemoryPath = Boolean(options.dynamicMemory || options.resetDynamicMemorySession);
+    if (options.resetDynamicMemorySession && !options.dynamicMemoryContinuation && !options.dynamicMemoryDeliveryState?.resetApplied) {
+      await this.revokeSession(convId);
+      if (options.dynamicMemoryDeliveryState) options.dynamicMemoryDeliveryState.resetApplied = true;
+    }
+    const sessionGeneration = await this.sessionGeneration(convId, explicitDynamicMemoryPath);
+    const providerSessionKey = this.sessionKeyForGeneration(convId, sessionGeneration, explicitDynamicMemoryPath || sessionGeneration > 0);
     const diagnosticRunId = options.diagnosticRunId ?? crypto.randomUUID();
     const taskMetadata = options.state?.metadata;
     const task = (taskMetadata && 'modelDecisionTask' in taskMetadata ? taskMetadata.modelDecisionTask : undefined) as { jobId?: string; taskIndex?: number; threadId?: string } | undefined;
@@ -760,7 +840,16 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     });
     // Signal immediately, before credential/config/file setup starts.
     try { callbacks.onActivity?.('Preparing your turn…', 'status') } catch { /* renderer unavailable */ }
-    const existingSession = retryWithoutSession ? undefined : await this.getSession(convId);
+    const existingSession = retryWithoutSession ? undefined
+      : options.dynamicMemory && !options.resetDynamicMemorySession && !options.dynamicMemoryContinuation
+        ? await this.getDynamicMemorySession(convId, providerSessionKey, sessionGeneration)
+        : options.dynamicMemoryContinuation ? await this.getSessionStrict(convId, providerSessionKey)
+        : explicitDynamicMemoryPath ? undefined : await this.getSession(convId, providerSessionKey);
+    if (options.dynamicMemory && existingSession && !options.dynamicMemoryContinuation) {
+      throw new Error('Codex dynamic memory is fresh-only; revoke the retained session before delivering it.');
+    }
+    const requestMessages = explicitDynamicMemoryPath && !options.dynamicMemoryContinuation ? new DynamicMemoryTurn().prepare(messages, options.dynamicMemory) : messages;
+    if (explicitDynamicMemoryPath && !existingSession) this.lastStableContextHash.delete(convId);
     const transcriptRecorder = new CliTranscriptRecorder(this.transcriptLogger,
       options.conversationId ?? options.state?.metadata?.conversationId ?? options.state?.metadata?.threadId ?? convId, {
         provider: 'codex',
@@ -811,11 +900,14 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     if (!existingSession) this.recallDedupe.reset(convId);
     const extractedPrompt = existingSession
       ? await stageImagePaths(
-        stage => this.extractLatestUserMessage(messages, stage, text => this.recallDedupe.dedupe(convId, existingSession, text)),
+        stage => this.extractLatestUserMessage(requestMessages, stage,
+          explicitDynamicMemoryPath ? undefined : text => this.recallDedupe.dedupe(convId, existingSession, text)),
         b => this.saveImageAttachment(b, initialTransportContext, attachmentRefs),
       )
-      : await stageImagePaths(stage => this.serializeFullTranscript(messages, stage), b => this.saveImageAttachment(b, initialTransportContext, attachmentRefs));
-    if (existingSession) perf.log(`[RecallDedupe] convId=${ convId } beforeChars=${ this.extractLatestUserMessage(messages).length } afterChars=${ extractedPrompt.length }`);
+      : await stageImagePaths(stage => this.serializeFullTranscript(requestMessages, stage), b => this.saveImageAttachment(b, initialTransportContext, attachmentRefs));
+    if (existingSession && !explicitDynamicMemoryPath) {
+      perf.log(`[RecallDedupe] convId=${ convId } beforeChars=${ this.extractLatestUserMessage(requestMessages).length } afterChars=${ extractedPrompt.length }`);
+    }
 
     if (!extractedPrompt.trim()) {
       executionAuth?.dispose();
@@ -966,7 +1058,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       const resumeSteerMessages: ChatMessage[] = [];
       try {
         proc.stdin.write(prompt);
-        transcriptRecorder.recordPrompt(prompt, prompt, systemInstructions);
+        if (!explicitDynamicMemoryPath) transcriptRecorder.recordPrompt(prompt, prompt, systemInstructions);
         proc.stdin.end();
         if (existingSession) {
           for (let index = messages.length - 1; index >= 0 && messages[index].role === 'user'; index--) {
@@ -999,6 +1091,9 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       let unsubscribeProviderBridgeDiagnosticEvidence = () => {};
       let lastUsage: any = null;
       let sawTerminalResult = false;
+      let dynamicMemoryTurnStarts = 0;
+      let dynamicMemoryTurnCompletions = 0;
+      let dynamicMemoryTurnUnsuccessful = false;
       // Whole-loop liveness: stdout/stderr, every JSONL event, tool start and
       // result, and provider stream chunks relayed by the bridge (reasoning
       // tokens arrive there long before `codex exec --json` prints the item).
@@ -1036,7 +1131,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       const persistSession = async(): Promise<Error | null> => {
         if (!capturedSessionId) return null;
         try {
-          await this.setSession(convId, capturedSessionId);
+          await this.setSession(convId, capturedSessionId, providerSessionKey);
           return null;
         } catch (error) {
           return new CliFaultError('transport', 'Codex session state could not be persisted safely.', error, false, true);
@@ -1172,6 +1267,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       const maybeInterruptForSteer = () => {
         if (interruptSent || !steers.length || !capturedSessionId || !codexPid) return;
         interruptSent = true;
+        if (options.dynamicMemory) options.dynamicMemoryDeliveryState && (options.dynamicMemoryDeliveryState.retried = true);
         log.log(`[CodexService] steering: interrupting codex pid=${ codexPid } thread=${ capturedSessionId } to deliver ${ steers.length } message(s) (convId=${ convId })`);
         emitActivity('Steering Codex with your message…', 'status');
         signalCodex('INT');
@@ -1258,7 +1354,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           ? parsed.thread_id
           : typeof parsed.msg?.session_id === 'string' ? parsed.msg.session_id : undefined;
         transcriptRecorder.setSessionId(transcriptSessionId);
-        transcriptRecorder.recordStdout(parsed);
+        if (!explicitDynamicMemoryPath) transcriptRecorder.recordStdout(parsed);
         stallEvidence.event(typeof parsed.type === 'string' ? parsed.type : typeof parsed.msg?.type === 'string' ? parsed.msg.type : 'json_event');
         const limitSnapshot = normalizeCodexLimitSnapshot(parsed);
         if (limitSnapshot) recordCliLimitSnapshot('codex', limitSnapshot).catch(() => {});
@@ -1274,6 +1370,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             return;
           }
           if (parsed.type === 'turn.started') {
+            if (options.dynamicMemory) dynamicMemoryTurnStarts++;
             callbacks.onModelRequestStart?.();
             void preparedWorkerPrompt.acknowledge().catch(error =>
               log.warn(`[CodexService] queued worker-message acknowledgement failed: ${ (error as Error)?.message ?? error }`));
@@ -1324,6 +1421,13 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             return;
           }
           if (parsed.type === 'turn.completed') {
+            if (options.dynamicMemory) {
+              dynamicMemoryTurnCompletions++;
+              const completionHints = [parsed.status, parsed.stop_reason, parsed.finish_reason, parsed.incomplete_details?.reason]
+                .filter((value): value is string => typeof value === 'string').join(' ').toLowerCase();
+              dynamicMemoryTurnUnsuccessful = Boolean(parsed.incomplete_details) ||
+                /incomplete|max[_ -]?tokens?|length|failed|error|abort|cancel|interrupt/.test(completionHints);
+            }
             assistantMessages.finishPendingMessage();
             sawTerminalResult = true;
             outcome.recordCompletion();
@@ -1448,7 +1552,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         closeSteering(true);
         options.signal?.removeEventListener('abort', onAbort);
         cleanupMcp();
-        if (capturedSessionId) this.setSession(convId, capturedSessionId).catch(() => {});
+        if (capturedSessionId) this.setSession(convId, capturedSessionId, providerSessionKey).catch(() => {});
         const retrySafe = liveness.toolsInFlight === 0 && !unresolvedTool;
         const safety = retrySafe ? '' : ' Recovery was not attempted because a tool was still unresolved.';
         reject(new CliFaultError('spawn', `Codex process error: ${ err.message }.${ safety }`, err, retrySafe, !retrySafe));
@@ -1490,7 +1594,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         const steered = steers.splice(0);
         closeSteering(false);
         if (steered.length && interruptSent && capturedSessionId && !options.signal?.aborted) {
-          this.setSession(convId, capturedSessionId).catch(() => {});
+          this.setSession(convId, capturedSessionId, providerSessionKey).catch(() => {});
           this.lastStableContextHash.set(convId, stableHash);
           if (lastUsage) recordUsage(lastUsage, this.getModel()).catch(() => { /* ignore */ });
           const lead = assistantMessages.text.trim() ? `${ assistantMessages.text }\n\n` : '';
@@ -1503,7 +1607,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           // steer is delivered (which killed steered sub-agents).
           const systemMessages = messages.filter(m => m.role === 'system');
           const steerTurn: ChatMessage[] = [...systemMessages, { role: 'user', content: STEER_RESUME_NOTE } as ChatMessage, ...steered];
-          this.runCodex(steerTurn, callbacks, options).then(
+          this.runCodex(steerTurn, callbacks, { ...options, dynamicMemoryContinuation: explicitDynamicMemoryPath }).then(
             r => resolve({ text: `${ lead }${ r.text }`, usage: r.usage }),
             reject,
           );
@@ -1550,10 +1654,15 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           (outcome.fatal || code !== 0) &&
           /(?:failed|unable) to (?:load|resume|find).*(?:thread|rollout|conversation)|(?:thread|rollout|conversation).*(?:not found|does not exist|invalid|expired)|recorded with model .* resuming with/i.test(`${ errorMessage } ${ stderrBuffer.slice(-500) }`);
         if (resumeFailed) {
+          if (options.dynamicMemory) options.dynamicMemoryDeliveryState && (options.dynamicMemoryDeliveryState.retried = true);
           const typedFailure = legacyProviderFailure('codex', errorMessage || stderrBuffer.trim().slice(-200) || 'Codex resume failed', { exitCode: code });
           if (signal) Object.assign(typedFailure, { signal });
           options.diagnosticRun?.retry(new CliFaultError('process_exit', 'Codex resume failed', typedFailure));
-          this.deleteSession(convId).then(() => this.runCodex(messages, callbacks, options, true)).then(
+          if (options.dynamicMemoryContinuation) {
+            reject(new CliFaultError('process_exit', 'Codex could not safely resume the steered dynamic-memory turn.', typedFailure, false, true));
+            return;
+          }
+          this.deleteSession(convId, providerSessionKey).then(() => this.runCodex(messages, callbacks, options, true)).then(
             r => resolve(r),
             reject,
           ).catch(reject);
@@ -1561,7 +1670,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         }
 
         if (capturedSessionId) {
-          this.setSession(convId, capturedSessionId).catch(() => {});
+          this.setSession(convId, capturedSessionId, providerSessionKey).catch(() => {});
         }
 
         if (outcome.fatal) {
@@ -1613,7 +1722,13 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         }
 
         log.log(`[CodexService] runCodex ok: ${ assistantMessages.text.length } chars, session=${ capturedSessionId ?? '(none)' }`);
-        resolve({ text: assistantMessages.text, usage: lastUsage });
+        resolve({
+          text: assistantMessages.text,
+          usage: lastUsage,
+          dynamicMemoryPromptDelivered: Boolean(options.dynamicMemory &&
+            dynamicMemoryTurnStarts === 1 && dynamicMemoryTurnCompletions === 1 &&
+            !dynamicMemoryTurnUnsuccessful && !options.dynamicMemoryDeliveryState?.retried),
+        });
       });
     });
   }

@@ -70,6 +70,25 @@ export interface ChatMessage {
   metadata?:     Record<string, any>;
 }
 
+export type DynamicMemorySupport = 'unsupported' | 'fresh-only' | 'fresh-and-resume';
+
+export interface DynamicMemoryRevision {
+  readonly id: string;
+  readonly revision: string;
+}
+
+export interface DynamicMemoryReceipt {
+  readonly attemptId: string;
+  readonly revisions: readonly DynamicMemoryRevision[];
+}
+
+export interface DynamicMemoryRequest {
+  readonly attemptId: string;
+  readonly renderedEvidence: string;
+  readonly revisions: readonly DynamicMemoryRevision[];
+  readonly onDelivered: (receipt: DynamicMemoryReceipt) => void;
+}
+
 /**
  * Callbacks for streaming LLM responses (used in voice mode).
  */
@@ -237,6 +256,11 @@ export abstract class BaseLanguageModel {
   /** True when an external CLI owns the agent loop, session, and context window. */
   managesOwnLoop(): boolean {
     return false;
+  }
+
+  /** Providers must opt in only when their request/session path can verify delivery. */
+  getDynamicMemorySupport(): DynamicMemorySupport {
+    return 'unsupported';
   }
 
   constructor(config: LLMServiceConfig | RemoteProviderConfig) {
@@ -482,8 +506,15 @@ export abstract class BaseLanguageModel {
        *  mutate state.metadata on this exact graph instance. Ignored by
        *  other language-model implementations. */
       state?:            any;
+      dynamicMemory?:    DynamicMemoryRequest;
+      /** Revokes retained provider context without claiming provider-side deletion. */
+      resetDynamicMemorySession?: boolean;
     } = {},
   ): Promise<NormalizedResponse | null> {
+    if (options.dynamicMemory || options.resetDynamicMemorySession) {
+      throw new Error('This provider does not support verified dynamic-memory delivery or session revocation.');
+    }
+
     const startTime = performance.now();
     const effectiveModel = options.model ?? this.model;
     const convId = options.conversationId;
