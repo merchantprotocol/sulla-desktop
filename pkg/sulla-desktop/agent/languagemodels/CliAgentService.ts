@@ -40,6 +40,8 @@ export interface CliAgentEventResult {
   modelRequestStarted?: boolean;
   /** True when the provider begins a new response segment (for example after a live steer). */
   messageBoundary?: boolean;
+  /** True when the protocol just entered a safe boundary to re-offer deferred steers. */
+  reofferSteers?: boolean;
   text?:      string;
   finalText?: string;
   terminal?:  boolean;
@@ -280,7 +282,18 @@ export class CliAgentService extends BaseLanguageModel {
       },
     };
     let streamedText = '';
+    let pendingBoundaryBreak = false;
+    guardedCallbacks.onMessageBoundary = () => {
+      if (streamedText) pendingBoundaryBreak = true;
+      callbacks.onMessageBoundary?.();
+    };
     guardedCallbacks.onToken = (token: string) => {
+      if (token) {
+        if (pendingBoundaryBreak && streamedText && !streamedText.endsWith('\n\n')) {
+          streamedText += '\n\n';
+        }
+        pendingBoundaryBreak = false;
+      }
       streamedText += token;
       callbacks.onToken?.(token);
     };
@@ -477,6 +490,7 @@ export class CliAgentService extends BaseLanguageModel {
       let stdoutBuffer = '';
       let stderrBuffer = '';
       let text = '';
+      let pendingBoundaryBreak = false;
       let sessionId = existingSession;
       let usage: any = null;
       let errorMessage = '';
@@ -617,6 +631,7 @@ export class CliAgentService extends BaseLanguageModel {
             log.warn(`[${ this.spec.name }] queued worker-message acknowledgement failed: ${ (error as Error)?.message ?? error }`));
         }
         if (event.messageBoundary) {
+          if (text) pendingBoundaryBreak = true;
           try { callbacks.onMessageBoundary?.() } catch { /* UI callback */ }
         }
         if (event.toolState?.toolUseId) {
@@ -658,12 +673,16 @@ export class CliAgentService extends BaseLanguageModel {
         }
         const delta = event.text || (!text ? event.finalText : undefined);
         if (delta) {
+          if (pendingBoundaryBreak && text && !text.endsWith('\n\n')) {
+            text += '\n\n';
+          }
+          pendingBoundaryBreak = false;
           text += delta;
           try { callbacks.onToken?.(delta) } catch { /* UI callback */ }
         }
         if (protocol?.steer && !event.terminal && !event.error && (
-          event.modelRequestStarted
-          || (event.toolState?.status && event.toolState.status !== 'started' && liveness.toolsInFlight === 0)
+          (event.toolState?.status && event.toolState.status !== 'started' && liveness.toolsInFlight === 0)
+          || (event.reofferSteers && liveness.toolsInFlight === 0)
         )) {
           reofferPendingSteers(options.state);
         }

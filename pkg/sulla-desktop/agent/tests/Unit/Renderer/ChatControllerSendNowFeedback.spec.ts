@@ -205,12 +205,12 @@ describe('ChatController "Send now" feedback', () => {
     controller.dispose();
   });
 
-  it('resets a stuck delivering steer back to pending when the run ends, preserving sendId', async() => {
-    // risk: if a steer receipt is lost before run end, the row stays permanently stuck on Sending… with ▶ disabled
+  it('resets a stuck delivering steer back to failed/pending when the run ends, preserving sendId and clearing on late accepted receipt', async() => {
+    // risk: if a steer receipt is lost before run end, auto-draining would duplicate or race a late receipt while staying delivering leaves ▶ disabled
     const controller = runningController();
-    const sentOptions: any[] = [];
+    const send = vi.fn(async() => {});
     controller.setInjectHandler(async() => {});
-    controller.setSendHandler(async(_text, _attachments, opts) => { sentOptions.push(opts) });
+    controller.setSendHandler(send);
     controller.send('lost receipt steer');
     const queued = controller.queue.value[0];
     const originalSendId = queued.sendId;
@@ -220,14 +220,48 @@ describe('ChatController "Send now" feedback', () => {
     // Inject promise resolved, so dispatchingQueuedIds is empty, while deliveryStatus is still 'delivering'
     expect(controller.queue.value[0].deliveryStatus).toBe('delivering');
 
-    // Run ends without a receipt arriving: resets to pending preserving sendId, then idle drain dispatches with same sendId
+    // Run ends without a receipt arriving: resets to pending + failed kind preserving sendId, does NOT auto-drain
     controller.transitionRun({ type: 'idle' });
     expect(controller.queue.value[0]).toMatchObject({ sendId: originalSendId, deliveryStatus: 'pending' });
+    expect(controller.queuedDelivery(queued.id).kind).toBe('failed');
     expect(controller.canInjectQueuedMessage(queued.id)).toBe(true);
 
     await flush();
-    expect(sentOptions).toHaveLength(1);
-    expect(sentOptions[0].sendId).toBe(originalSendId);
+    expect(send).not.toHaveBeenCalled();
+
+    // Late accepted receipt clears the row cleanly
+    controller.acknowledgeHumanSend({
+      sendId: originalSendId, threadId: controller.thread.value.id,
+      route: 'steer', path: 'injected', enqueuedAtMs: queued.enqueuedAtMs, status: 'accepted',
+    });
+    expect(controller.queue.value).toHaveLength(0);
+    controller.dispose();
+  });
+
+  it('does not strand a row in delivering when Stop and immediate retry race an in-flight inject', async() => {
+    // risk: Stop clears deliveryStatus to pending before the old inject settles; an immediate retry must not mark it delivering and skip dispatch
+    const controller = runningController();
+    let releaseInject!: () => void;
+    const inject = vi.fn(() => new Promise<void>(resolve => { releaseInject = resolve }));
+    controller.setInjectHandler(inject);
+    controller.send('race stop and retry');
+    const queued = controller.queue.value[0];
+
+    controller.injectQueuedMessage(queued.id);
+    await flush();
+    expect(controller.queuedDelivery(queued.id).kind).toBe('sending');
+
+    controller.stop();
+    expect(controller.queuedDelivery(queued.id).kind).toBe('paused');
+
+    // Retry while the previous inject promise is still unresolved in dispatchingQueuedIds
+    controller.injectQueuedMessage(queued.id);
+    expect(controller.queue.value[0].deliveryStatus).toBe('pending');
+    expect(controller.queuedDelivery(queued.id).kind).toBe('paused');
+
+    releaseInject();
+    await flush();
+    expect(inject).toHaveBeenCalledTimes(1);
     controller.dispose();
   });
 
@@ -243,7 +277,7 @@ describe('ChatController "Send now" feedback', () => {
     });
     controller.appendMessage({
       id: newMessageId(), kind: 'tool_question', questionId: 'q-1',
-      questions: [{ question: 'Proceed?', options: ['Yes'] }], status: 'pending', createdAt: Date.now(),
+      questions: [{ question: 'Proceed?', options: [{ label: 'Yes' }] }], status: 'pending', createdAt: Date.now(),
     });
     controller.queueMessage('first');
     controller.queueMessage('second');

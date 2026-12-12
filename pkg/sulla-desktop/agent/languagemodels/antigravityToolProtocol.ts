@@ -71,6 +71,9 @@ export function antigravityToolProtocol(
   let cancelledSinceProgress = false;
   let cancelSentForPrompt = false;
   let steeringClosed = false;
+  let promptObservedProgress = false;
+  let initialModelRequestReported = false;
+  let pendingApprovedToolCount = 0;
   let accumulatedUsage: Record<string, number> | undefined;
   const toolInputs = new Map<string, unknown>();
   const inFlightToolIds = new Set<string>();
@@ -96,17 +99,18 @@ export function antigravityToolProtocol(
     }
     activeConfig = null;
     prompting = true;
+    promptObservedProgress = false;
     activePromptId = 3;
     request(activePromptId, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: prompt }] });
-    return { sessionId, activity: 'Antigravity is working…', modelRequestStarted: true };
+    return { sessionId, activity: 'Antigravity is working…' };
   };
 
   return {
     start: () => request(1, 'initialize', { protocolVersion: 1, clientCapabilities: {} }),
     mayHaveExecutedWork: () => prompting,
     steer(message: ChatMessage, text: string): boolean {
-      // Safe boundary: only interrupt between tool calls once the ACP session is actively prompting.
-      if (steeringClosed || !prompting || !sessionId || inFlightToolIds.size > 0) return false;
+      // Safe boundary: only interrupt between tool calls once the active prompt has observed progress.
+      if (steeringClosed || !prompting || !promptObservedProgress || !sessionId || inFlightToolIds.size > 0 || pendingApprovedToolCount > 0) return false;
       queuedSteers.push({ message, text });
       if (!cancelSentForPrompt) {
         cancelSentForPrompt = true;
@@ -141,6 +145,8 @@ export function antigravityToolProtocol(
           const allowOption = allowed ? options.find((option: any) => option?.kind === 'allow_once') : undefined;
           if (allowOption) {
             cancelledSinceProgress = false;
+            if (typeof call?.toolCallId === 'string' && call.toolCallId) inFlightToolIds.add(call.toolCallId);
+            else pendingApprovedToolCount++;
             send({ jsonrpc: '2.0', id: message.id, result: { outcome: { outcome: 'selected', optionId: allowOption.optionId } } });
           } else {
             // Prefer ACP reject_once so only this tool call is denied and the
@@ -199,13 +205,15 @@ export function antigravityToolProtocol(
         const stepUsage = normalizeUsage(message.result?.usage);
         accumulatedUsage = mergeUsage(accumulatedUsage, stepUsage);
         inFlightToolIds.clear();
+        pendingApprovedToolCount = 0;
         const stopReason = message.result?.stopReason;
         if (!message.error && queuedSteers.length > 0 && (stopReason === 'cancelled' || stopReason === 'end_turn')) {
           const taken = queuedSteers.splice(0);
-          inFlightSteers = [...inFlightSteers.filter(steer => isPendingSteer(steer)), ...taken.map(item => item.message)];
+          inFlightSteers = [...inFlightSteers, ...taken.map(item => item.message)];
           activePromptId = nextPromptId++;
           cancelSentForPrompt = false;
           cancelledSinceProgress = false;
+          promptObservedProgress = false;
           const steerPrompt = taken.map(item => `User:\n${ item.text }`).join('\n\n');
           request(activePromptId, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: steerPrompt }] });
           return {
@@ -226,26 +234,39 @@ export function antigravityToolProtocol(
         for (const steer of inFlightSteers.splice(0)) {
           if (isPendingSteer(steer)) markSteerDelivered(steer, 'steer_listener');
         }
+        const reportInitialModelRequest = !initialModelRequestReported;
+        initialModelRequestReported = true;
         steeringClosed = true;
         queueMicrotask(end);
-        return { terminal: true, usage: accumulatedUsage };
+        return {
+          terminal: true,
+          usage: accumulatedUsage,
+          ...(reportInitialModelRequest ? { modelRequestStarted: true } : {}),
+        };
       }
 
       // session/load can emit historical updates. Only the new turn can reach
       // the transcript, liveness callbacks and uncertain-outcome tracking.
       if (!prompting || message.method !== 'session/update' || message.params?.sessionId !== sessionId) return {};
       const update = message.params.update;
-      if (inFlightSteers.length && update && typeof update.sessionUpdate === 'string') {
+      let firstProgressFields: Partial<CliAgentEventResult> = {};
+      if (!promptObservedProgress && update && typeof update.sessionUpdate === 'string') {
+        promptObservedProgress = true;
         for (const steer of inFlightSteers.splice(0)) {
           if (isPendingSteer(steer)) markSteerDelivered(steer, 'steer_listener');
         }
+        firstProgressFields = {
+          ...(initialModelRequestReported ? {} : { modelRequestStarted: true }),
+          reofferSteers: true,
+        };
+        initialModelRequestReported = true;
       }
       if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
         if (update.content.text) cancelledSinceProgress = false;
-        return { text: update.content.text };
+        return { ...firstProgressFields, text: update.content.text };
       }
-      if (update?.sessionUpdate !== 'tool_call' && update?.sessionUpdate !== 'tool_call_update') return {};
-      if (typeof update.toolCallId !== 'string') return {};
+      if (update?.sessionUpdate !== 'tool_call' && update?.sessionUpdate !== 'tool_call_update') return firstProgressFields;
+      if (typeof update.toolCallId !== 'string') return firstProgressFields;
       const toolUseId = update.toolCallId;
       const toolName = update.rawInput?.ToolName ?? update.name ?? update.title ?? 'tool';
       if (update.rawInput !== undefined) toolInputs.set(toolUseId, update.rawInput);
@@ -254,8 +275,14 @@ export function antigravityToolProtocol(
         rawStatus === 'completed' || rawStatus === 'failed' || rawStatus === 'error' || rawStatus === 'cancelled'
           ? rawStatus
           : 'started';
-      if (status === 'started') inFlightToolIds.add(toolUseId);
-      else inFlightToolIds.delete(toolUseId);
+      if (status === 'started') {
+        if (!inFlightToolIds.has(toolUseId)) {
+          inFlightToolIds.add(toolUseId);
+          pendingApprovedToolCount = Math.max(0, pendingApprovedToolCount - 1);
+        }
+      } else {
+        inFlightToolIds.delete(toolUseId);
+      }
       if (status === 'completed') cancelledSinceProgress = false;
       const input = update.rawInput ?? toolInputs.get(toolUseId);
       const rawOutput = update.rawOutput;
@@ -264,6 +291,7 @@ export function antigravityToolProtocol(
         : rawOutput !== undefined && rawOutput !== null ? JSON.stringify(rawOutput).length : 0;
       if (status !== 'started') toolInputs.delete(toolUseId);
       return {
+        ...firstProgressFields,
         toolState: { toolUseId, toolName, status },
         toolEvent: status === 'started' ? undefined : {
           toolUseId,

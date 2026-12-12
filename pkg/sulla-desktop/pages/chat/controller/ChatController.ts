@@ -517,6 +517,7 @@ export class ChatController {
   injectQueuedMessage(id: QueuedId): void {
     const q = this.queue.value.find(m => m.id === id);
     if (!q || !this.canInjectQueuedMessage(id)) return;
+    if (this.dispatchingQueuedIds.has(String(id))) return;
     if (q.cancelledByStop) {
       // A retry after stop or rejection needs a new sendId: the backend already holds the old id as cancelled or rejected.
       this.updateQueuedMessage(id, {
@@ -589,7 +590,7 @@ export class ChatController {
       return false;
     });
     if (hasPendingGate) return;
-    const firstIndex = this.queue.value.findIndex(message => message.deliveryStatus === 'pending' && !message.cancelledByStop);
+    const firstIndex = this.queue.value.findIndex(message => message.deliveryStatus === 'pending' && !message.cancelledByStop && !message.deliveryError);
     const first = firstIndex >= 0 ? this.queue.value[firstIndex] : undefined;
     if (!first) return;
     if (first.inputSource === 'voice' && first.attachments.length === 0) {
@@ -599,7 +600,7 @@ export class ChatController {
       let index = firstIndex + 1;
       while (index < queue.length) {
         const next = queue[index];
-        if (next.deliveryStatus !== 'pending' || next.cancelledByStop || next.inputSource !== 'voice' || next.attachments.length > 0) break;
+        if (next.deliveryStatus !== 'pending' || next.cancelledByStop || next.deliveryError || next.inputSource !== 'voice' || next.attachments.length > 0) break;
         combined.push(next.text);
         coalescedSendIds.push(next.sendId, ...(next.coalescedSendIds ?? []));
         queue.splice(index, 1);
@@ -691,9 +692,10 @@ export class ChatController {
       ? this.queuedSendDispatch.catch(() => undefined).then(run)
       : run();
     this.queuedSendDispatch = next;
-    void next.finally(() => {
+    const clear = () => {
       if (this.queuedSendDispatch === next) this.queuedSendDispatch = null;
-    });
+    };
+    void next.then(clear, clear);
   }
 
   private async dispatchQueuedMessage(id: QueuedId, explicitSendNow = false): Promise<void> {
@@ -1456,7 +1458,7 @@ export class ChatController {
             message.deliveryStatus === 'delivering'
             && message.route === 'steer'
             && !this.dispatchingQueuedIds.has(String(message.id))
-              ? { ...message, deliveryStatus: 'pending' as const, deliveryError: undefined }
+              ? { ...message, deliveryStatus: 'pending' as const, deliveryError: 'delivery unconfirmed' }
               : message
           )));
         this.persist();

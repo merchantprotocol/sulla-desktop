@@ -346,6 +346,14 @@ export class BackendGraphWebSocketService {
     const key = this.humanSendKey(channelId, threadId, send.sendId);
     const prior = this.humanSendReceipts.get(key);
     if (prior) {
+      if (deliveredLive === undefined && send.route !== 'steer') {
+        const hasDeferred = this.humanSendIds(send).some(sendId =>
+          this.humanSendReceipts.get(this.humanSendKey(channelId, threadId, sendId))?.deliveredLive === false);
+        if (hasDeferred) {
+          this.markHumanSendDeliveredLive(channelId, threadId, send);
+          return true;
+        }
+      }
       this.emitHumanSendReceipt(channelId, { ...send, route: prior.route, path: prior.path }, threadId, 'accepted', prior.deliveredLive);
       return true;
     }
@@ -3675,6 +3683,9 @@ export class BackendGraphWebSocketService {
               ...(jobMessageIds.length ? { jobMessageIds, jobMessageThreadId: threadId } : {}),
               ...(inboxMessageIds.length ? { inboxMessageIds } : {}),
             })
+              .then(status => {
+                if (status === 'accepted' && continuationSend) this.markHumanSendDeliveredLive(channelId, threadId, continuationSend);
+              })
               .catch(err => console.error('[BackendGraphWS] Failed to dispatch follow-up steer:', err));
           } else if (!runAbort?.signal.aborted && (turnConsumedInput || metadata?.source !== 'orchestrator_job_message')) {
           // An orchestrator message that arrived while this thread was busy

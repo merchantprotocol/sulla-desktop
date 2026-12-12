@@ -263,6 +263,45 @@ describe('human message acceptance during an active run', () => {
       .map(item => item.msg.data.deliveredLive)).toEqual([false, true]);
   });
 
+  it('promotes deferred steer ledger entries to deliveredLive: true when replayed as a run-end follow-up turn', async() => {
+    // risk: a leftover steer replayed as a follow-up turn previously hit prior in acceptHumanSend and re-emitted deliveredLive: false
+    const { service, state, sent, handle } = await createIntakeHarness();
+    const { takePendingSteers } = await import('../../../utils/steerChannel');
+
+    await handle('inject_message', {
+      content: 'leftover 1', threadId, metadata: {},
+      humanSend: { sendId: 'hs-leftover-1', route: 'steer', enqueuedAtMs: 700 },
+    });
+    await handle('inject_message', {
+      content: 'leftover 2', threadId, metadata: {},
+      humanSend: { sendId: 'hs-leftover-2', route: 'steer', enqueuedAtMs: 705 },
+    });
+    expect(service.humanSendReceipts.get(`${ channelId }|${ threadId }|hs-leftover-1`)?.deliveredLive).toBe(false);
+    expect(service.humanSendReceipts.get(`${ channelId }|${ threadId }|hs-leftover-2`)?.deliveredLive).toBe(false);
+
+    const leftovers = takePendingSteers(state as any);
+    expect(leftovers).toHaveLength(2);
+
+    // Follow-up turn accepts the coalesced continuationSend (route: 'new_turn', deliveredLive: undefined)
+    const continuationSend = {
+      sendId: 'hs-leftover-1',
+      coalescedSendIds: ['hs-leftover-2'],
+      route: 'new_turn' as const,
+      path: 'sent_fresh' as const,
+      enqueuedAtMs: 700,
+    };
+    expect(service.acceptHumanSend(channelId, threadId, continuationSend)).toBe(true);
+    expect(service.humanSendReceipts.get(`${ channelId }|${ threadId }|hs-leftover-1`)?.deliveredLive).toBe(true);
+    expect(service.humanSendReceipts.get(`${ channelId }|${ threadId }|hs-leftover-2`)?.deliveredLive).toBe(true);
+
+    // Duplicate cancel_human_send after promotion also reports deliveredLive: true
+    await handle('cancel_human_send', { threadId, sendIds: ['hs-leftover-1', 'hs-leftover-2'] });
+    expect(sent.filter(item => item.msg.type === 'human_send_receipt' && item.msg.data.sendId === 'hs-leftover-1')
+      .map(item => item.msg.data.deliveredLive)).toEqual([false, true, true]);
+    expect(sent.filter(item => item.msg.type === 'human_send_receipt' && item.msg.data.sendId === 'hs-leftover-2')
+      .map(item => item.msg.data.deliveredLive)).toEqual([false, true, true]);
+  });
+
   it('does not leak humanSendInFlight on early exits so retries with the same sendId are not blackholed', async() => {
     // risk: an early return after adding sendKey to humanSendInFlight permanently swallows every subsequent retry with that sendId
     const { service, state, sent, handle } = await createIntakeHarness();
