@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     env:
-      EXPECTED_PRODUCT_SHA: 0b3677bc90e31b8167d49f31d36f10c585a00cd9
+      EXPECTED_PRODUCT_SHA: d76bf5e3d7854484874ee50ba7e648a45c275f6e
       SPEC: pkg/sulla-desktop/agent/tests/Unit/Memory/V7ReplayDurableRestart.spec.ts
     steps:
       - uses: actions/checkout@v4
