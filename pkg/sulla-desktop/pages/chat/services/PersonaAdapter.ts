@@ -495,10 +495,22 @@ export class PersonaAdapter {
       if (this.supportOptions.supportSendBlocked) throw new Error('Remote support readiness has expired.');
       const sendPath = await this.ci.send(selection, resolved.length ? resolved : undefined, humanSend);
       if (sendPath === 'queued') {
-        this.pendingSendHop = undefined;
-        this.removeOptimisticHumanMessage(humanSend.sendId);
-        if (sendOptions?.sendId) this.controller.markHumanSendQueued(sendOptions.sendId);
-        this.writeSendHop(this.controller.thread.value.id, hopMarks, 'queued');
+        const canSteerExplicitSendNow = Boolean(sendOptions?.explicitSendNow)
+          && !useCaseIntent
+          && !intentAgentId
+          && attachments.length === 0
+          && inputSource !== 'voice';
+        if (canSteerExplicitSendNow) {
+          // Stale idle controller raced a live backend run on explicit Send now: steer live instead of re-queuing.
+          const steerSend: HumanSendDispatch = { ...humanSend, route: 'steer', path: 'injected' };
+          const injectPath = await this.ci.injectMessage(text, undefined, selection, steerSend);
+          if (this.pendingSendHop) this.pendingSendHop.route = injectPath;
+        } else {
+          this.pendingSendHop = undefined;
+          this.removeOptimisticHumanMessage(humanSend.sendId);
+          if (sendOptions?.sendId) this.controller.markHumanSendQueued(sendOptions.sendId);
+          this.writeSendHop(this.controller.thread.value.id, hopMarks, 'queued');
+        }
       } else if (this.pendingSendHop) {
         this.pendingSendHop.route = sendPath ?? 'sent_fresh';
       }
@@ -508,7 +520,9 @@ export class PersonaAdapter {
       const queuedIds = this.optimisticUserMessages.get(optimisticText)?.filter(id => id !== optimisticRunMessageId) ?? [];
       if (queuedIds.length) this.optimisticUserMessages.set(optimisticText, queuedIds);
       else this.optimisticUserMessages.delete(optimisticText);
-      this.controller.transitionRun({ type: 'error', message: 'Message could not be delivered' });
+      if (!this.ci.graphRunning.value) {
+        this.controller.transitionRun({ type: 'error', message: 'Message could not be delivered' });
+      }
       this.writeSendHop(this.controller.thread.value.id, hopMarks, humanSend.path ?? 'sent_fresh');
       throw error;
     }
@@ -630,6 +644,9 @@ export class PersonaAdapter {
    * the user's click and this call).
    */
   async inject(text: string, attachments: Attachment[], sendOptions?: SendOptions): Promise<void> {
+    if (this.supportOptions.supportSendBlocked) {
+      throw new Error('Remote support readiness has expired.');
+    }
     const humanSend: HumanSendDispatch = {
       sendId: sendOptions?.sendId ?? newHumanSendId(),
       ...(sendOptions?.coalescedSendIds?.length ? { coalescedSendIds: [...sendOptions.coalescedSendIds] } : {}),
@@ -644,9 +661,14 @@ export class PersonaAdapter {
     const resolved = await Promise.all(mapped);
     if (this.isQueuedSendCancelled(sendOptions)) return;
     const metadata = {
+      ...(this.controller.thread.value.runLocation ? { runLocation: this.controller.thread.value.runLocation } : {}),
       ...(sendOptions?.inputSource ? { inputSource: sendOptions.inputSource } : {}),
       ...(sendOptions?.voiceTurnId ? { voiceTurnId: sendOptions.voiceTurnId } : {}),
       ...(sendOptions?.voiceIdentity ? { voiceIdentity: sendOptions.voiceIdentity } : {}),
+      modelSelection: this.controller.thread.value.providerId && this.controller.model.value.id ? 'explicit' : 'default',
+      ...(this.controller.thread.value.providerId ? { providerId: this.controller.thread.value.providerId } : {}),
+      ...(this.controller.thread.value.providerId && this.controller.model.value.id ? { modelId: this.controller.model.value.id } : {}),
+      ...(this.supportSessionMetadata()),
       ...(attachments.some(a => a.fileRef) ? { fileReferences: attachments.filter(a => a.fileRef).map(a => ({ ...a.fileRef, name: a.name, attachmentId: a.id })) } : {}),
     };
     const optimisticId = asMessageId(`user_${ humanSend.sendId }`);
@@ -669,7 +691,13 @@ export class PersonaAdapter {
     this.lastSendHopControllerAt = undefined;
     const marks = { adapterStart: Math.max(0, started - hopOrigin), userBubblePushed: Math.max(0, performance.now() - hopOrigin), ipcSendIssued: Math.max(0, performance.now() - hopOrigin) };
     this.pendingSendHop = { threadId: this.controller.thread.value.id, marks, origin: hopOrigin, messageCount: this.ci.messages.value.length, route: 'injected' };
-    await this.ci.injectMessage(text, resolved.length ? resolved : undefined, metadata, humanSend);
+    try {
+      await this.ci.injectMessage(text, resolved.length ? resolved : undefined, metadata, humanSend);
+    } catch (error) {
+      this.pendingSendHop = undefined;
+      this.removeOptimisticHumanMessage(humanSend.sendId);
+      throw error;
+    }
   }
 
   private isQueuedSendCancelled(options?: SendOptions): boolean {

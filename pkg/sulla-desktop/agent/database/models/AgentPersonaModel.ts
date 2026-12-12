@@ -245,6 +245,7 @@ export class AgentPersonaService {
 
     if (!delivered) {
       console.warn(`[AgentPersonaService] Message delivery FAILED for channel="${ id }": ${ result.error }`);
+      if (humanSend) this.removeOptimisticHumanMessage(humanSend.sendId);
       this.registry.setLoading(id, false);
       this.graphRunning.value = false;
       this.messages.push({
@@ -306,6 +307,7 @@ export class AgentPersonaService {
 
     if (!delivered) {
       console.warn(`[AgentPersonaService] Inject delivery FAILED for channel="${ id }": ${ result.error }`);
+      if (humanSend) this.removeOptimisticHumanMessage(humanSend.sendId);
       this.messages.push({
         id: `sys_${ Date.now() }_delivery_fail`, channelId: id, threadId: this.state.threadId,
         role: 'system', content: `Sulla couldn't send that message (${ result.error }). Please send it again.`,
@@ -594,6 +596,7 @@ export class AgentPersonaService {
           enqueuedAtMs: data.enqueuedAtMs,
           status: data.status,
           ...(data.path === 'injected' || data.path === 'queued' || data.path === 'sent_fresh' ? { path: data.path } : {}),
+          ...(typeof data.deliveredLive === 'boolean' ? { deliveredLive: data.deliveredLive } : {}),
         };
         for (const listener of this.humanSendReceiptListeners) listener(receipt);
       }

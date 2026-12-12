@@ -19,7 +19,10 @@ export interface QueuedMessage {
   /** IDs of additional voice fragments combined into this queued utterance. */
   coalescedSendIds?: string[];
   route:       HumanSendRoute;
-  deliveryStatus: 'pending' | 'delivering';
+  /** 'delivered': a Send now steer the backend holds; the agent reads it at its next step. */
+  deliveryStatus: 'pending' | 'delivering' | 'delivered';
+  /** Why the last Send now failed; shown on the row until the human retries or removes it. */
+  deliveryError?: string;
   enqueuedAtMs: number;
   /** A Stop cancelled this unaccepted send; only an explicit retry may dispatch it. */
   cancelledByStop?: boolean;
@@ -32,3 +35,7 @@ export interface QueuedMessage {
   /** Agent an "Ask <agent>" chip routes this message to. */
   agentId?: string;
 }
+
+/** What the queue row shows for one queued message. */
+export type QueuedDeliveryKind = 'waiting' | 'paused' | 'sending' | 'delivered' | 'failed';
+export interface QueuedDelivery { kind: QueuedDeliveryKind; label: string }

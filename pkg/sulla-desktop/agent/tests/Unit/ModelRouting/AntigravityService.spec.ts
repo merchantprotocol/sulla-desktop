@@ -12,6 +12,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AntigravityService } from '../../../languagemodels/AntigravityService';
 import { withProviderExecutionTransport, type ProviderExecutionTransport } from '../../../languagemodels/ProviderExecutionTransport';
 import { agentContainerRuntimeRegistry } from '../../../services/AgentContainerRuntimeRegistry';
+import { injectSteer, isPendingSteer } from '../../../utils/steerChannel';
 
 import { ensureGuestCli } from '@pkg/backend/guestClis';
 
@@ -562,5 +563,262 @@ describe('Antigravity CLI turns', () => {
     expect(methods).toEqual(['initialize', 'session/new', 'session/set_config_option', 'session/set_config_option', 'session/prompt']);
     expect(requests[2].params).toEqual({ sessionId: 'worker-session-1', configId: 'model', value: 'gemini-4-neon' });
     expect(requests[3].params).toEqual({ sessionId: 'worker-session-1', configId: 'thought_level', value: 'xhigh' });
+  });
+
+  it('steers live mid-turn over ACP via session/cancel + follow-up session/prompt on the same session', async() => {
+    // risk: Send now on Antigravity ACP previously stayed deferred until the whole turn ended instead of steering live
+    mocks.mcpRunning = true;
+    mocks.getSession.mockResolvedValue(undefined);
+    mocks.registerSession.mockReturnValue({
+      id: 'steer-lease', url: 'http://sulla.test/mcp', header: 'Bearer steer-lease', revoke: mocks.revoke,
+    });
+    const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+    mocks.spawn.mockReturnValueOnce(child);
+    const requests: any[] = [];
+    const emit = (event: object) => child.stdout.write(`${ JSON.stringify(event) }\n`);
+    const update = (event: object) => ({ method: 'session/update', params: { sessionId: 'acp-steer-1', update: event } });
+    let promptCount = 0;
+    let initialPromptId = 0;
+    let firstPromptReady!: () => void;
+    const waitFirstPrompt = new Promise<void>(resolve => { firstPromptReady = resolve });
+
+    child.stdin.on('data', chunk => {
+      for (const line of chunk.toString().split('\n').filter(Boolean)) {
+        const request = JSON.parse(line);
+        requests.push(request);
+        queueMicrotask(() => {
+          if (request.method === 'initialize') emit({ id: request.id, result: { agentCapabilities: { mcpCapabilities: { http: true } } } });
+          if (request.method === 'session/new') emit({ id: request.id, result: { sessionId: 'acp-steer-1' } });
+          if (request.method === 'session/prompt') {
+            promptCount++;
+            if (promptCount === 1) {
+              initialPromptId = request.id;
+              emit(update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Starting long essay...' } }));
+              firstPromptReady();
+            } else {
+              emit(update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Switched to summary.' } }));
+              emit({ id: request.id, result: { stopReason: 'end_turn', usage: { inputTokens: 120, outputTokens: 25, cachedReadTokens: 80 } } });
+            }
+          }
+          if (request.method === 'session/cancel') {
+            // Permission request racing cancel must be denied without aborting the follow-up prompt
+            emit({ id: 77, method: 'session/request_permission', params: {
+              sessionId: 'acp-steer-1', toolCall: { name: 'call_mcp_tool', rawInput: { ServerName: 'sulla-native' } },
+              options: [{ kind: 'allow_once', optionId: 'allow' }],
+            } });
+            emit({ id: initialPromptId, result: { stopReason: 'cancelled', usage: { inputTokens: 100, outputTokens: 15 } } });
+          }
+        });
+      }
+    });
+    child.stdin.on('end', () => child.emit('close', 0));
+
+    const liveState = { messages: [{ role: 'user', content: 'Write a long essay' }], metadata: { ...state.metadata } } as unknown as BaseThreadState;
+    const onActivity = vi.fn();
+    const onMessageBoundary = vi.fn();
+    const runPromise = desktopChatTurn(() => new AntigravityService().chatStream(
+      liveState.messages,
+      { onToken: vi.fn(), onActivity, onMessageBoundary },
+      { state: liveState },
+    ));
+
+    await waitFirstPrompt;
+    const steer: any = { role: 'user', content: 'Actually just summarize in one line', metadata: {} };
+    expect(injectSteer(liveState, steer)).toBe(true);
+    expect(isPendingSteer(steer)).toBe(false);
+
+    const result = await runPromise;
+    expect(result?.content).toBe('Starting long essay...Switched to summary.');
+    expect(result?.metadata.prompt_tokens).toBe(220);
+    expect(result?.metadata.completion_tokens).toBe(40);
+    expect(onMessageBoundary).toHaveBeenCalledTimes(1);
+    expect(onActivity).toHaveBeenCalledWith('Steering Google Antigravity with your message…');
+    expect(onActivity).toHaveBeenCalledWith('Google Antigravity picked up your message');
+
+    const cancelReq = requests.find(r => r.method === 'session/cancel');
+    expect(cancelReq).toEqual({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'acp-steer-1' } });
+    const prompts = requests.filter(r => r.method === 'session/prompt');
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1].id).toBeGreaterThanOrEqual(100);
+    expect(prompts[1].params.sessionId).toBe('acp-steer-1');
+    expect(prompts[1].params.prompt[0].text).toContain('Actually just summarize in one line');
+    expect(requests.find(r => r.id === 77)?.result.outcome).toEqual({ outcome: 'cancelled' });
+  });
+
+  it('defers a steer while an ACP tool is in flight and admits it immediately once the tool finishes', async() => {
+    // risk: cancelling mid-tool could abort a half-applied side effect; deferring until tool completion keeps it safe and live
+    mocks.mcpRunning = true;
+    mocks.getSession.mockResolvedValue(undefined);
+    mocks.registerSession.mockReturnValue({
+      id: 'tool-steer-lease', url: 'http://sulla.test/mcp', header: 'Bearer tool-steer-lease', revoke: mocks.revoke,
+    });
+    const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+    mocks.spawn.mockReturnValueOnce(child);
+    const requests: any[] = [];
+    const emit = (event: object) => child.stdout.write(`${ JSON.stringify(event) }\n`);
+    const update = (event: object) => ({ method: 'session/update', params: { sessionId: 'acp-tool-1', update: event } });
+    let promptCount = 0;
+    let initialPromptId = 0;
+    let toolStarted!: () => void;
+    const waitToolStarted = new Promise<void>(resolve => { toolStarted = resolve });
+
+    child.stdin.on('data', chunk => {
+      for (const line of chunk.toString().split('\n').filter(Boolean)) {
+        const request = JSON.parse(line);
+        requests.push(request);
+        queueMicrotask(() => {
+          if (request.method === 'initialize') emit({ id: request.id, result: { agentCapabilities: { mcpCapabilities: { http: true } } } });
+          if (request.method === 'session/new') emit({ id: request.id, result: { sessionId: 'acp-tool-1' } });
+          if (request.method === 'session/prompt') {
+            promptCount++;
+            if (promptCount === 1) {
+              initialPromptId = request.id;
+              emit(update({ sessionUpdate: 'tool_call', toolCallId: 'tool-1', status: 'in_progress', name: 'run_command' }));
+              toolStarted();
+            } else {
+              emit(update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Got your post-tool steer.' } }));
+              emit({ id: request.id, result: { stopReason: 'end_turn' } });
+            }
+          }
+          if (request.method === 'session/cancel') {
+            emit({ id: initialPromptId, result: { stopReason: 'cancelled' } });
+          }
+        });
+      }
+    });
+    child.stdin.on('end', () => child.emit('close', 0));
+
+    const liveState = { messages: [{ role: 'user', content: 'Run check' }], metadata: { ...state.metadata } } as unknown as BaseThreadState;
+    const onActivity = vi.fn();
+    const onDelivered = vi.fn();
+    const runPromise = desktopChatTurn(() => new AntigravityService().chatStream(
+      liveState.messages,
+      { onToken: vi.fn(), onActivity },
+      { state: liveState },
+    ));
+
+    await waitToolStarted;
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const steer: any = { role: 'user', content: 'Check staging next', metadata: {} };
+    expect(injectSteer(liveState, steer, { onDelivered })).toBe(false);
+    expect(isPendingSteer(steer)).toBe(true);
+    expect(onDelivered).not.toHaveBeenCalled();
+    expect(requests.some(r => r.method === 'session/cancel')).toBe(false);
+    expect(onActivity).toHaveBeenCalledWith(expect.stringMatching(/after (its|the) current step/i));
+
+    // Finish the in-flight tool -> reofferPendingSteers immediately admits the steer
+    emit(update({ sessionUpdate: 'tool_call_update', toolCallId: 'tool-1', status: 'completed', name: 'run_command', rawOutput: 'ok' }));
+
+    const result = await runPromise;
+    expect(result?.content).toBe('Got your post-tool steer.');
+    expect(onDelivered).toHaveBeenCalledTimes(1);
+    expect(isPendingSteer(steer)).toBe(false);
+    expect(requests.filter(r => r.method === 'session/cancel')).toHaveLength(1);
+    expect(requests.filter(r => r.method === 'session/prompt')).toHaveLength(2);
+  });
+
+  it('still delivers the steered prompt when end_turn beats session/cancel', async() => {
+    // risk: if the initial prompt finishes with end_turn right as session/cancel is sent, the queued steer must not be dropped
+    mocks.mcpRunning = true;
+    mocks.getSession.mockResolvedValue(undefined);
+    mocks.registerSession.mockReturnValue({
+      id: 'race-lease', url: 'http://sulla.test/mcp', header: 'Bearer race-lease', revoke: mocks.revoke,
+    });
+    const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+    mocks.spawn.mockReturnValueOnce(child);
+    const requests: any[] = [];
+    const emit = (event: object) => child.stdout.write(`${ JSON.stringify(event) }\n`);
+    const update = (event: object) => ({ method: 'session/update', params: { sessionId: 'acp-race-1', update: event } });
+    let promptCount = 0;
+    let initialPromptId = 0;
+    let firstPromptReady!: () => void;
+    const waitFirstPrompt = new Promise<void>(resolve => { firstPromptReady = resolve });
+
+    child.stdin.on('data', chunk => {
+      for (const line of chunk.toString().split('\n').filter(Boolean)) {
+        const request = JSON.parse(line);
+        requests.push(request);
+        queueMicrotask(() => {
+          if (request.method === 'initialize') emit({ id: request.id, result: { agentCapabilities: { mcpCapabilities: { http: true } } } });
+          if (request.method === 'session/new') emit({ id: request.id, result: { sessionId: 'acp-race-1' } });
+          if (request.method === 'session/prompt') {
+            promptCount++;
+            if (promptCount === 1) {
+              initialPromptId = request.id;
+              emit(update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'First done.' } }));
+              firstPromptReady();
+            } else {
+              emit(update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' Steered done.' } }));
+              emit({ id: request.id, result: { stopReason: 'end_turn' } });
+            }
+          }
+          if (request.method === 'session/cancel') {
+            // Simulate end_turn winning the race before cancel took effect
+            emit({ id: initialPromptId, result: { stopReason: 'end_turn' } });
+          }
+        });
+      }
+    });
+    child.stdin.on('end', () => child.emit('close', 0));
+
+    const liveState = { messages: [{ role: 'user', content: 'First task' }], metadata: { ...state.metadata } } as unknown as BaseThreadState;
+    const onMessageBoundary = vi.fn();
+    const runPromise = desktopChatTurn(() => new AntigravityService().chatStream(
+      liveState.messages,
+      { onToken: vi.fn(), onMessageBoundary },
+      { state: liveState },
+    ));
+
+    await waitFirstPrompt;
+    const steer: any = { role: 'user', content: 'Follow-up race steer', metadata: {} };
+    expect(injectSteer(liveState, steer)).toBe(true);
+
+    const result = await runPromise;
+    expect(result?.content).toBe('First done. Steered done.');
+    expect(onMessageBoundary).toHaveBeenCalledTimes(1);
+    expect(requests.filter(r => r.method === 'session/prompt')).toHaveLength(2);
+  });
+
+  it('hands unconsumed ACP steers back to state.messages if the process fails before the steered prompt starts', async() => {
+    // risk: a crash between session/cancel and the follow-up prompt must never drop an accepted steer
+    mocks.mcpRunning = true;
+    mocks.getSession.mockResolvedValue(undefined);
+    mocks.registerSession.mockReturnValue({
+      id: 'crash-lease', url: 'http://sulla.test/mcp', header: 'Bearer crash-lease', revoke: mocks.revoke,
+    });
+    const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), kill: vi.fn(() => true) });
+    mocks.spawn.mockReturnValueOnce(child);
+    const emit = (event: object) => child.stdout.write(`${ JSON.stringify(event) }\n`);
+    let firstPromptReady!: () => void;
+    const waitFirstPrompt = new Promise<void>(resolve => { firstPromptReady = resolve });
+
+    child.stdin.on('data', chunk => {
+      for (const line of chunk.toString().split('\n').filter(Boolean)) {
+        const request = JSON.parse(line);
+        queueMicrotask(() => {
+          if (request.method === 'initialize') emit({ id: request.id, result: { agentCapabilities: { mcpCapabilities: { http: true } } } });
+          if (request.method === 'session/new') emit({ id: request.id, result: { sessionId: 'acp-crash-1' } });
+          if (request.method === 'session/prompt') firstPromptReady();
+          if (request.method === 'session/cancel') {
+            child.emit('close', 1);
+          }
+        });
+      }
+    });
+
+    const liveState = { messages: [{ role: 'user', content: 'Initial' }], metadata: { ...state.metadata } } as unknown as BaseThreadState;
+    const runPromise = desktopChatTurn(() => new AntigravityService().chatStream(
+      liveState.messages,
+      { onToken: vi.fn() },
+      { state: liveState },
+    ));
+
+    await waitFirstPrompt;
+    const steer: any = { role: 'user', content: 'Do not lose me on crash', metadata: {} };
+    expect(injectSteer(liveState, steer)).toBe(true);
+    expect(isPendingSteer(steer)).toBe(false);
+
+    await expect(runPromise).rejects.toThrow();
+    expect(isPendingSteer(steer)).toBe(true);
   });
 });
