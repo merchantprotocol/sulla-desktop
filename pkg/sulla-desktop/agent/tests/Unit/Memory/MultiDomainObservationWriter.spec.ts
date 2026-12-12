@@ -68,14 +68,16 @@ class SyntheticExtractor implements MultiDomainObservationExtractor {
 
 dbDescribe('MultiDomainObservationWriter with isolated Postgres', () => {
   const testDatabase = new TestDatabase();
-  const database = new PostgresClient();
+  let database: PostgresClient;
   const sources = new SyntheticSourcePort();
   let repository: MultiDomainObservationRepository;
   let reader: MultiDomainObservationReadRepository;
 
   beforeAll(async() => {
     await testDatabase.initialize();
-    process.env.SULLA_DATABASE_URL = testDatabase.appUrl();
+    process.env.SULLA_DATABASE_URL = testDatabase.url;
+    process.env.PGOPTIONS = `-c search_path=${ testDatabase.schema },public`;
+    database = new PostgresClient();
     await database.initialize();
     repository = new MultiDomainObservationRepository(database);
     reader = new MultiDomainObservationReadRepository(database);
