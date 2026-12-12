@@ -7,6 +7,8 @@ export interface CompletedTurnProofIdentity {
   readonly threadId: string;
   readonly turnId: string;
   readonly runId: string;
+  readonly attempt: number;
+  readonly streamId: string;
 }
 
 /**
@@ -18,12 +20,9 @@ export interface CompletedTurnProofIdentity {
  * and grantVersion are opaque references to an already-existing server
  * authorization; they are not permissions, scope, or an auth epoch.
  */
-export interface CompletedTurnProofReceipt {
+export interface CompletedTurnProofReceipt extends CompletedTurnProofIdentity {
   readonly receiptId: string;
   readonly outcome: 'completed_success';
-  readonly threadId: string;
-  readonly turnId: string;
-  readonly runId: string;
   readonly replyMessageId: string;
   readonly replyRevision: string;
   readonly replySha256: string;
@@ -40,15 +39,50 @@ export interface CompletedTurnProofReceipt {
   readonly committedAt: string;
 }
 
+export interface PersistedFinalReply extends CompletedTurnProofIdentity {
+  readonly messageId: string;
+  readonly revision: string;
+  /** Digest derived from independently read persisted reply bytes. */
+  readonly sha256: string;
+}
+
+export interface PersistedCompletionSource extends CompletedTurnProofIdentity {
+  readonly sourceId: string;
+  readonly revision: string;
+  readonly manifestSha256: string;
+  /** Derived from the durable evidence revisions and hashes, not the receipt. */
+  readonly evidenceManifestSha256: string;
+}
+
+export interface CurrentCompletionAuthorization {
+  readonly authorityRef: string;
+  readonly grantVersion: string;
+}
+
+export interface CompletedTurnProofSnapshot {
+  readonly receipts: readonly unknown[];
+  readonly finalReplies: readonly PersistedFinalReply[];
+  readonly sources: readonly PersistedCompletionSource[];
+  readonly authorizations: readonly CurrentCompletionAuthorization[];
+}
+
 /**
- * Read-only access to the canonical receipt store. Implementations must query
- * by the full identity and return every exact match; they must not synthesize
- * receipts from graph events, logs, renderer state, or arbitrary JSON. A
- * receipt is authoritative only when this port is backed by a server-owned
- * durable issuer/store with the atomic commit invariant above.
+ * Server-only port. Read one consistent committed view keyed by the entire
+ * attempt. Derive projections independently of the receipt: the current
+ * durable final reply and non-revoked source/evidence; and a current grant
+ * independently resolved for this attempt's server-owned scope. Return all
+ * matches, never arbitrarily choose one. Missing/changed/revoked records must
+ * not be masked by looking up historical revisions named by the receipt.
+ *
+ * A compatible producer must lock/revalidate that same grant and commit the
+ * reply, source, evidence and receipt in one transaction or persist no receipt.
+ * No production implementation exists here. Never back this port with graph
+ * checkpoints, renderer deltas or with possession of an authority reference.
  */
 export interface CompletedTurnProofReceiptReadPort {
-  readForTurn(identity: CompletedTurnProofIdentity, signal?: AbortSignal): Promise<readonly unknown[]>;
+  readSnapshotForAttempt(
+    identity: CompletedTurnProofIdentity, signal?: AbortSignal,
+  ): Promise<CompletedTurnProofSnapshot>;
 }
 
 export interface VerifiedCompletedTurnProof {
@@ -63,7 +97,8 @@ export type CompletedTurnProofFailureCode =
   | 'receipt_unavailable'
   | 'receipt_missing'
   | 'receipt_ambiguous'
-  | 'receipt_invalid';
+  | 'receipt_invalid'
+  | 'binding_unverified';
 
 export type CompletedTurnProofResolution =
   | { readonly ok: true; readonly proof: VerifiedCompletedTurnProof }

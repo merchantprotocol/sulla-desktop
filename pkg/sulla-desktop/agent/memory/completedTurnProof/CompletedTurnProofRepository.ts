@@ -9,6 +9,7 @@ import type {
   CompletedTurnProofReceiptReadPort,
   CompletedTurnProofRepositoryPort,
   CompletedTurnProofResolution,
+  CompletedTurnProofSnapshot,
   VerifiedCompletedTurnProof,
 } from './CompletedTurnProofContracts';
 
@@ -32,12 +33,9 @@ export class CompletedTurnProof implements VerifiedCompletedTurnProof {
 }
 
 /**
- * Reads and structurally validates persisted success receipts. This repository
- * cannot create receipts, inspect renderer offers, resolve source content, or
- * recheck a live grant. Its receipt port must be an authoritative server-side
- * read adapter; the inert repository is the only safe default until that
- * canonical issuer and store exist. The downstream writer separately locks
- * and verifies the current grant/version before applying observations.
+ * Verifies receipt bindings in one committed view. This is not a permission
+ * check for a subsequent write: the writer must still fence its own commit.
+ * Until a canonical server adapter exists, only the inert port is safe.
  */
 export class CompletedTurnProofRepository implements CompletedTurnProofRepositoryPort {
   constructor(private readonly receipts: CompletedTurnProofReceiptReadPort) {}
@@ -51,8 +49,11 @@ export class CompletedTurnProofRepository implements CompletedTurnProofRepositor
         threadId: identity.threadId,
         turnId: identity.turnId,
         runId: identity.runId,
+        attempt: identity.attempt,
+        streamId: identity.streamId,
       });
-      const rows = await this.receipts.readForTurn(lookup, signal);
+      const snapshot = await this.receipts.readSnapshotForAttempt(lookup, signal);
+      const rows = snapshot?.receipts;
       if (signal?.aborted) return this.failure('aborted');
       if (!Array.isArray(rows)) return this.failure('receipt_invalid');
       if (rows.length === 0) return this.failure('receipt_missing');
@@ -60,6 +61,7 @@ export class CompletedTurnProofRepository implements CompletedTurnProofRepositor
 
       const receipt = this.readReceipt(rows[0], lookup);
       if (!receipt) return this.failure('receipt_invalid');
+      if (!this.matchesPersistedBinding(snapshot, receipt)) return this.failure('binding_unverified');
 
       return Object.freeze({
         ok: true,
@@ -79,7 +81,11 @@ export class CompletedTurnProofRepository implements CompletedTurnProofRepositor
     const identity = value as Record<string, unknown>;
     return this.isIdentifier(identity.threadId)
       && this.isIdentifier(identity.turnId)
-      && this.isIdentifier(identity.runId);
+      && this.isIdentifier(identity.runId)
+      && typeof identity.attempt === 'number'
+      && Number.isSafeInteger(identity.attempt)
+      && identity.attempt >= 0
+      && this.isIdentifier(identity.streamId);
   }
 
   private readReceipt(
@@ -88,10 +94,7 @@ export class CompletedTurnProofRepository implements CompletedTurnProofRepositor
   ): CompletedTurnProofReceipt | null {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
     const receipt = value as Record<string, unknown>;
-    if (receipt.outcome !== 'completed_success'
-      || receipt.threadId !== identity.threadId
-      || receipt.turnId !== identity.turnId
-      || receipt.runId !== identity.runId) return null;
+    if (receipt.outcome !== 'completed_success' || !this.matchesAttempt(receipt, identity)) return null;
 
     const identifiers = [
       receipt.receiptId,
@@ -110,9 +113,7 @@ export class CompletedTurnProofRepository implements CompletedTurnProofRepositor
     return Object.freeze({
       receiptId: receipt.receiptId as string,
       outcome: 'completed_success',
-      threadId: identity.threadId,
-      turnId: identity.turnId,
-      runId: identity.runId,
+      ...identity,
       replyMessageId: receipt.replyMessageId as string,
       replyRevision: receipt.replyRevision as string,
       replySha256: receipt.replySha256 as string,
@@ -124,6 +125,36 @@ export class CompletedTurnProofRepository implements CompletedTurnProofRepositor
       grantVersion: receipt.grantVersion as string,
       committedAt: receipt.committedAt as string,
     });
+  }
+
+  private matchesAttempt(value: unknown, identity: CompletedTurnProofIdentity): boolean {
+    return this.isIdentity(value)
+      && value.threadId === identity.threadId
+      && value.turnId === identity.turnId
+      && value.runId === identity.runId
+      && value.attempt === identity.attempt
+      && value.streamId === identity.streamId;
+  }
+
+  private matchesPersistedBinding(snapshot: CompletedTurnProofSnapshot, receipt: CompletedTurnProofReceipt): boolean {
+    const reply = this.only(snapshot.finalReplies);
+    const source = this.only(snapshot.sources);
+    const authorization = this.only(snapshot.authorizations);
+    return !!reply && this.matchesAttempt(reply, receipt)
+      && reply.messageId === receipt.replyMessageId
+      && reply.revision === receipt.replyRevision
+      && reply.sha256 === receipt.replySha256
+      && !!source && this.matchesAttempt(source, receipt)
+      && source.sourceId === receipt.sourceId
+      && source.revision === receipt.sourceRevision
+      && source.manifestSha256 === receipt.sourceManifestSha256
+      && source.evidenceManifestSha256 === receipt.evidenceManifestSha256
+      && !!authorization && authorization.authorityRef === receipt.authorityRef
+      && authorization.grantVersion === receipt.grantVersion;
+  }
+
+  private only<T>(rows: readonly T[]): T | undefined {
+    return Array.isArray(rows) && rows.length === 1 ? rows[0] : undefined;
   }
 
   private isIdentifier(value: unknown): value is string {

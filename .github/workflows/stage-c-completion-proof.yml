@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: Stage C completion proof (synthetic)
+on:
+  push:
+    branches: [epic/multi-domain-writer-v7]
+    paths:
+      - 'pkg/sulla-desktop/agent/memory/completedTurnProof/**'
+      - 'scripts/testing/completed-turn-proof.test.ts'
+      - '.github/workflows/stage-c-completion-proof.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+      - name: Match committed attempts using synthetic projections only
+        run: npx --yes --package=tsx@4.21.0 -- tsx --test scripts/testing/completed-turn-proof.test.ts
