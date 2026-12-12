@@ -93,7 +93,8 @@ export interface AuthorizedMemorySource {
 
 export interface RecallEmbedder {
   readonly modelVersion: string;
-  embed(text: string): Promise<ArrayLike<number>> | ArrayLike<number>;
+  /** The deadline signal must be honored by cancellable implementations. */
+  embed(text: string, signal?: AbortSignal): Promise<ArrayLike<number>> | ArrayLike<number>;
 }
 
 export interface PreparedRecallQuery {
@@ -162,4 +163,8 @@ export interface MultiDomainRecallOptions {
   readonly maxConversationCandidates?: number;
   readonly conversationBudgetShare?: number;
   readonly priorityBudgetShare?: number;
+  /** Per-operation deadline for authorized sources and embedding; defaults to 500 ms and is clamped to 25–2,000 ms. */
+  readonly sourceEmbedDeadlineMs?: number;
+  /** Opt in to dense vectors for up to 32 changed upserts per synchronization. Defaults to lexical-only. */
+  readonly maxDenseUpsertsPerSync?: number;
 }

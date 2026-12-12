@@ -6,11 +6,14 @@
 import { MEMORY_DOMAINS, type AuthorizedMemoryChange, type AuthorizedMemoryRecord,
   type AuthorizedMemorySource, type RecallEmbedder, type RecallScopeKey } from './RecallTypes';
 import { RecallText } from './RecallText';
+import { RecallRequestDeadline } from './RecallRequestDeadline';
 
 const MAX_RECORDS_PER_DOMAIN = 256;
 const MAX_DELTA_CHANGES = 1_024;
 const MAX_TEXT_CHARACTERS = 8_000;
 const MAX_VECTOR_DIMENSIONS = 4_096;
+const MAX_DENSE_UPSERTS_PER_SYNC = 32;
+const MAX_DENSE_PREWARM_RECORDS = 64;
 
 export interface IndexedMemoryEntry {
   readonly record: AuthorizedMemoryRecord;
@@ -35,19 +38,35 @@ export class AuthorizedRecallIndex {
   private generation = 0;
   private readonly authEpochAtConstruction: string;
   private readonly scope: RecallScopeKey;
+  private readonly requestDeadlineMs: number;
+  private readonly maxDenseUpsertsPerSync: number;
 
   constructor(
     private readonly source: AuthorizedMemorySource,
     scope: RecallScopeKey,
     private readonly embedder: RecallEmbedder,
+    sourceEmbedDeadlineMs?: number,
+    maxDenseUpsertsPerSync?: number,
   ) {
     this.scope = Object.freeze({ ...scope });
     this.authEpochAtConstruction = this.scope.authEpoch;
+    this.requestDeadlineMs = RecallRequestDeadline.boundedTimeoutMs(sourceEmbedDeadlineMs);
+    this.maxDenseUpsertsPerSync = typeof maxDenseUpsertsPerSync === 'number' && Number.isFinite(maxDenseUpsertsPerSync)
+      ? Math.max(0, Math.min(MAX_DENSE_UPSERTS_PER_SYNC, Math.floor(maxDenseUpsertsPerSync)))
+      : 0;
   }
 
   async synchronize(expectedModelVersion: string, signal?: AbortSignal): Promise<RecallIndexView | null> {
-    if (this.syncPromise) return this.syncPromise;
-    this.syncPromise = this.synchronizeOnce(expectedModelVersion, signal);
+    if (this.syncPromise) {
+      const inFlight = this.syncPromise;
+      const waited = await new RecallRequestDeadline(this.requestDeadlineMs).run(() => inFlight, signal);
+      if (waited.status !== 'completed') {
+        this.clear();
+        return null;
+      }
+      return waited.value;
+    }
+    this.syncPromise = this.synchronizeOnce(expectedModelVersion, new RecallRequestDeadline(this.requestDeadlineMs), signal);
     try {
       return await this.syncPromise;
     } finally {
@@ -64,38 +83,96 @@ export class AuthorizedRecallIndex {
     this.ready = false;
   }
 
-  private async synchronizeOnce(expectedModelVersion: string, signal?: AbortSignal): Promise<RecallIndexView | null> {
+  async prewarmDense(expectedModelVersion: string, maximumRecords: number, signal?: AbortSignal): Promise<number> {
+    const limit = typeof maximumRecords === 'number' && Number.isFinite(maximumRecords)
+      ? Math.max(0, Math.min(MAX_DENSE_PREWARM_RECORDS, Math.floor(maximumRecords)))
+      : 0;
+    if (!this.isScopeUsable() || !this.ready || this.modelVersion !== expectedModelVersion ||
+      this.embedder.modelVersion !== expectedModelVersion || signal?.aborted || limit === 0) {
+      if (signal?.aborted || !this.isScopeUsable() || this.embedder.modelVersion !== expectedModelVersion) this.clear();
+      return 0;
+    }
+
+    const generation = this.generation;
+    const candidates = [...this.records.values()].filter(entry => entry.vector === null).slice(0, limit);
+    const deadline = new RecallRequestDeadline(this.requestDeadlineMs);
+    let updated = 0;
+    for (const entry of candidates) {
+      if (this.generation !== generation) return updated;
+      if (signal?.aborted || this.embedder.modelVersion !== expectedModelVersion || !this.isScopeUsable()) {
+        this.clear();
+        return updated;
+      }
+      const response = await deadline.run(
+        requestSignal => this.embedder.embed(entry.record.statement, requestSignal),
+        signal,
+      );
+      if (response.status === 'cancelled') {
+        this.clear();
+        return updated;
+      }
+      if (response.status !== 'completed') break;
+      if (this.generation !== generation || this.embedder.modelVersion !== expectedModelVersion || !this.isScopeUsable()) {
+        this.clear();
+        return updated;
+      }
+      const vector = this.normalizeVector(response.value);
+      if (!vector) continue;
+      const current = this.records.get(entry.record.id);
+      if (!current || current.record.revision !== entry.record.revision) continue;
+      this.records.set(entry.record.id, { ...current, vector });
+      updated++;
+    }
+    return updated;
+  }
+
+  private async synchronizeOnce(
+    expectedModelVersion: string,
+    deadline: RecallRequestDeadline,
+    signal?: AbortSignal,
+  ): Promise<RecallIndexView | null> {
     if (!this.isScopeUsable() || !expectedModelVersion || this.embedder.modelVersion !== expectedModelVersion || signal?.aborted) {
       this.clear();
       return null;
     }
-    if (!this.ready || this.modelVersion !== expectedModelVersion) return this.rebuild(expectedModelVersion, signal);
+    if (!this.ready || this.modelVersion !== expectedModelVersion) return this.rebuild(expectedModelVersion, signal, deadline);
 
-    let page;
-    try {
-      page = await this.source.changes(this.scope, { epoch: this.epoch as string, after: this.watermark as string }, signal);
-    } catch {
+    const pageResult = await deadline.run(
+      requestSignal => this.source.changes(this.scope, { epoch: this.epoch as string, after: this.watermark as string }, requestSignal),
+      signal,
+    );
+    if (pageResult.status !== 'completed') {
       this.clear();
       return null;
     }
+    const page = pageResult.value;
     if (signal?.aborted) {
       this.clear();
       return null;
     }
-    if (!this.isChangePageUsable(page, expectedModelVersion)) return this.rebuild(expectedModelVersion, signal);
-    if (!await this.applyChanges(page.changes, page.to, expectedModelVersion, signal)) return this.rebuild(expectedModelVersion, signal);
+    if (!this.isChangePageUsable(page, expectedModelVersion)) return this.rebuild(expectedModelVersion, signal, deadline);
+    if (!await this.applyChanges(page.changes, page.to, expectedModelVersion, deadline, signal)) {
+      if (signal?.aborted) {
+        this.clear();
+        return null;
+      }
+      return this.rebuild(expectedModelVersion, signal, deadline);
+    }
     return this.createView();
   }
 
-  private async rebuild(expectedModelVersion: string, signal?: AbortSignal): Promise<RecallIndexView | null> {
+  private async rebuild(
+    expectedModelVersion: string,
+    signal?: AbortSignal,
+    deadline = new RecallRequestDeadline(this.requestDeadlineMs),
+  ): Promise<RecallIndexView | null> {
     const generation = this.generation;
-    let snapshot;
-    try {
-      snapshot = await this.source.snapshot(this.scope, signal);
-    } catch {
+    const snapshotResult = await deadline.run(requestSignal => this.source.snapshot(this.scope, requestSignal), signal);
+    if (snapshotResult.status !== 'completed') {
       this.clear();
       return null;
     }
+    const snapshot = snapshotResult.value;
     if (this.generation !== generation) return null;
     if (!this.isSnapshotUsable(snapshot, expectedModelVersion) || signal?.aborted) {
       this.clear();
@@ -121,16 +198,7 @@ export class AuthorizedRecallIndex {
         this.clear();
         return null;
       }
-      const entry = await this.indexRecord(record, expectedModelVersion);
-      if (this.generation !== generation) return null;
-      if (signal?.aborted) {
-        this.clear();
-        return null;
-      }
-      if (!entry) {
-        this.clear();
-        return null;
-      }
+      const entry = this.lexicalEntry(record);
       next.set(key, entry);
       perDomain.set(record.domain, count);
     }
@@ -194,10 +262,12 @@ export class AuthorizedRecallIndex {
     changes: readonly AuthorizedMemoryChange[],
     to: string,
     expectedModelVersion: string,
+    deadline: RecallRequestDeadline,
     signal?: AbortSignal,
   ): Promise<boolean> {
     const generation = this.generation;
     const next = new Map(this.records);
+    let denseUpdatesRemaining = this.maxDenseUpsertsPerSync;
     for (const change of changes) {
       if (!change || typeof change !== 'object') return false;
       if (change.kind === 'upsert') {
@@ -206,8 +276,22 @@ export class AuthorizedRecallIndex {
         const key = this.recordKey(record.id);
         const previous = next.get(key);
         if (previous && previous.record.revision === record.revision && !this.sameRecord(previous.record, record)) return false;
-        const entry = await this.indexRecord(record, expectedModelVersion);
-        if (!entry || this.generation !== generation || signal?.aborted) return false;
+        let entry = this.lexicalEntry(record);
+        if (denseUpdatesRemaining > 0) {
+          const response = await deadline.run(
+            requestSignal => this.embedder.embed(record.statement, requestSignal),
+            signal,
+          );
+          if (response.status === 'cancelled' || signal?.aborted) return false;
+          if (response.status === 'completed') {
+            if (this.embedder.modelVersion !== expectedModelVersion) return false;
+            entry = { ...entry, vector: this.normalizeVector(response.value) };
+            denseUpdatesRemaining--;
+          } else {
+            denseUpdatesRemaining = 0;
+          }
+        }
+        if (this.generation !== generation || signal?.aborted) return false;
         next.set(key, entry);
       } else if (change.kind === 'remove') {
         const id = this.normalizeId(change.id);
@@ -283,16 +367,8 @@ export class AuthorizedRecallIndex {
       left.occurredAt === right.occurredAt && left.source.kind === right.source.kind && left.source.id === right.source.id;
   }
 
-  private async indexRecord(record: AuthorizedMemoryRecord, expectedModelVersion: string): Promise<IndexedMemoryEntry | null> {
-    let vector: readonly number[] | null = null;
-    try {
-      const embedded = await this.embedder.embed(record.statement);
-      vector = this.normalizeVector(embedded);
-    } catch {
-      // An unavailable model disables the dense lane; current text still has a bounded lexical lane.
-    }
-    if (this.embedder.modelVersion !== expectedModelVersion) return null;
-    return { record, terms: RecallText.termFrequency(record.statement), vector };
+  private lexicalEntry(record: AuthorizedMemoryRecord): IndexedMemoryEntry {
+    return { record, terms: RecallText.termFrequency(record.statement), vector: null };
   }
 
   private normalizeVector(value: unknown): readonly number[] | null {
