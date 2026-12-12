@@ -159,3 +159,34 @@ for qualification. A broader pilot still needs a frozen real answer
 model/version/config and tokenizer, provenance-matched adapters and model
 files, and separately frozen qualification artifacts. The holdout is not
 read by either command.
+
+### Exploratory distractor and budget challenge
+
+```sh
+node --experimental-transform-types scripts/multi-domain-memory-eval/retrieval-smoke.mjs --exploratory-challenge
+```
+
+One query has eight approved current facts (one per domain), sixteen eligible
+but irrelevant training/site rows, one revoked contradictory threshold
+revision, and one different-scope revision. The last two are filtered by the
+synthetic source before all arms; their absence does not prove live access
+control. Legacy is capped at eight raw results; v7 and candidate each get
+1,350 rendered characters with their own formatting and accounting, so this
+is not budget parity. A second candidate call verifies that the cap actually
+reduces output. There is no answer model, historical arm, sealed holdout, or
+release gate. This challenge is not an acceptance test or ranking claim.
+
+Observed on the printed source pins: legacy found 3 of 8 goals in 8 returned
+rows; v7 found 2 of 8 in 7 rows; candidate found 1 of 8 in 3 rows. All returned
+zero forbidden identities. The candidate packed 1,172 characters under the
+cap versus 8,549 characters and 24 rows at its default budget. Tight rendering
+pressure and distractor crowding are visible; the result stays exploratory.
+
+Historical comparison requires verifiable historical provider/model ID,
+version and effective settings (or a sanitized recorded exchange), plus an
+isolated traced replay of the pinned historical graph with its original
+prompt/tool behavior and synthetic replacements for live services. A
+production-quality answer run separately requires a supported fixed provider,
+model/version and effective decode config with a verified fingerprint and
+matching tokenizer, wired through the real answer adapter over equivalent
+source-matched retrieval fixtures. Neither dependency is supplied here.

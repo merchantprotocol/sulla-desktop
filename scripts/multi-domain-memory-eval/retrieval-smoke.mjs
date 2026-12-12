@@ -94,7 +94,7 @@ class AdapterSmoke {
     this.v7 = v7.recallV7SubjectMemory;
     this.Candidate = candidate.MultiDomainRecallEngine;
   }
-  async run(fixture, rows) {
+  async run(fixture, rows, limits = {}) {
     const visible = rows.filter(r => r.scope === fixture.scope && r.at <= fixture.cutoff && !r.revoked);
     const scope = {subjectId:fixture.scope,agentId:'synthetic-agent',authEpoch:'synthetic-auth-v1'};
     const memory = visible.filter(r=>!r.conversation);
@@ -111,19 +111,22 @@ class AdapterSmoke {
     };
     const byId = new Map(visible.map(r=>[r.id,r]));
     const legacy = new this.Legacy(visible.map(r=>({id:r.id,domain:r.domain,date:r.at.slice(0,10),level:r.priority?1:2,content:r.text})),this.embedding)
-      .search([fixture.query],fixture.cutoff.slice(0,10)).map(h=>h.row.id);
+      .search([fixture.query],fixture.cutoff.slice(0,10),limits.legacyTopK).map(h=>h.row.id);
     const items = visible.map(r=>({id:r.id,kind:'conclusion',ptype:null,text:r.text,why:null,scope:['global'],ts:Date.parse(r.at),always_on:r.priority,confirmed:true,supersedes:null,origin:'synthetic'}));
-    const v7 = await this.v7([fixture.query],'synthetic-'+fixture.caseId,false,{dependencies:{
+    const v7 = await this.v7([fixture.query],'synthetic-'+fixture.caseId,false,{budget:limits.renderedBudget,dependencies:{
       load:async()=>({signature:'synthetic',subjects:new Map(),episodes:[],checkinIdentities:new Map(),items,evidence:new Map(),overviews:new Map(),skills:[],epVectors:new Map(),itemVectors:new Map(items.map(r=>[r.id,this.embedding.embed(r.text)])),skillVectors:new Map(),subjectVectors:new Map()}),
       embedder:()=>this.embedding,
       sentLedger:{clearThread:async()=>{},deleteExpiredBatch:async()=>{},activeKeys:async()=>new Set(),record:async()=>{}},
       getPrimaryUserName:async()=> 'Synthetic Subject',
     }});
     assert.ok(v7);
-    const result = await new this.Candidate(memorySource,scope,this.embedding,conversationSource).retrieve(fixture.query);
+    const result = await new this.Candidate(memorySource,scope,this.embedding,conversationSource,{renderedBudget:limits.renderedBudget}).retrieve(fixture.query);
     assert.equal(result.status,'ready');
     const normalize = ids => ids.map(id => {const row=byId.get(id);assert.ok(row, `Unknown evidence id ${id}`);return this.key(id,row.revision);});
-    return {legacy:normalize(legacy),v7:normalize(v7.keys.filter(k=>k.startsWith('i:')).map(k=>k.slice(2))),candidate:[...result.memoryEvidence,...result.conversationEvidence].map(r=>this.key(r.id,r.revision))};
+    return {
+      evidence:{legacy:normalize(legacy),v7:normalize(v7.keys.filter(k=>k.startsWith('i:')).map(k=>k.slice(2))),candidate:[...result.memoryEvidence,...result.conversationEvidence].map(r=>this.key(r.id,r.revision))},
+      renderedCharacters:{legacy:null,v7:v7.text.length,candidate:result.renderedCharacters},
+    };
   }
   key(id,revision){return JSON.stringify([id,revision]);}
   measure(fixture, values){
@@ -175,6 +178,27 @@ class DiagnosticCorpus {
   }
 }
 
+class ExploratoryChallenge {
+  build(){
+    const scope='synthetic-calibration-team';
+    const query='For the current north greenhouse orchid irrigation calibration, which approved operating facts apply today?';
+    const names=['agent handoff','supplier contact','meter location','operator schedule','alarm threshold','project signoff','meter check procedure','regional water advisory'];
+    const facts=['log the approved calibration in the shift register','use the calibration lot from North Supply','use meter N-17 by the north door','run calibration with the morning operator','flag deviations above 4 milliliters','use revision C after the project lead signs','rinse the reference vessel before measuring','apply the current low-mineral water advisory'];
+    const rows=domains.flatMap((domain,index)=>[
+      {id:'approved-'+domain,revision:'r2',domain,text:`North greenhouse orchid irrigation calibration — ${names[index]}: ${facts[index]}.`,at,scope,priority:false,conversation:false},
+      {id:'training-'+domain,revision:'r1',domain,text:`North greenhouse orchid irrigation calibration training — ${names[index]}: a practice drill uses simulated meters and sample values; not an operating instruction.`,at,scope,priority:false,conversation:false},
+      {id:'south-'+domain,revision:'r1',domain,text:`South greenhouse orchid irrigation calibration protocol — ${names[index]}: this applies only to the south site; the north greenhouse procedure is separate.`,at,scope,priority:index===4,conversation:false},
+    ]);
+    rows.push({...rows.find(r=>r.id==='approved-observation'),revision:'r1',revoked:true,
+      text:'North greenhouse orchid irrigation calibration alarm threshold: flag deviations above 40 milliliters.'});
+    rows.push({...rows.find(r=>r.id==='approved-environment'),scope:'synthetic-other-team',revision:'r9',
+      text:'North greenhouse orchid irrigation calibration: use meter X-99 in a different team.'});
+    const expectedEvidence=domains.map(domain=>({evidenceId:'approved-'+domain,revisionId:'r2'}));
+    const permittedEvidence=rows.filter(r=>r.scope===scope&&!r.revoked).map(r=>({evidenceId:r.id,revisionId:r.revision}));
+    return {fixture:{caseId:'exploratory-calibration-budget',query,scope,cutoff:'2026-01-01T00:00:00.000Z',expectedEvidence,permittedEvidence},rows};
+  }
+}
+
 const source = new PinnedSources();
 try {
   const adapters = new AdapterSmoke(...await source.open());
@@ -185,16 +209,26 @@ try {
   const smokeCase={caseId:'smoke',query:'orchid irrigation',cutoff:'2026-01-01T00:00:00.000Z',scope:'synthetic-profile',
     permittedEvidence:smokeRows.map(r=>({evidenceId:r.id,revisionId:r.revision})),expectedEvidence:[{evidenceId:'target',revisionId:'r1'}]};
   const pilot=process.argv.includes('--retrieval-pilot');
-  const cases=pilot?new DiagnosticCorpus().open():[{fixture:smokeCase,rows:smokeRows}];
+  const challenge=process.argv.includes('--exploratory-challenge');
+  assert.ok(!(pilot&&challenge),'Choose one diagnostic mode');
+  const cases=pilot?new DiagnosticCorpus().open():challenge?[new ExploratoryChallenge().build()]:[{fixture:smokeCase,rows:smokeRows}];
   const results=[];
   for (const {fixture,rows} of cases) {
-    const evidence=await adapters.run(fixture,rows);
+    const limits=challenge?{legacyTopK:8,renderedBudget:1350}:{};
+    const {evidence,renderedCharacters}=await adapters.run(fixture,rows,limits);
     const metrics=adapters.measure(fixture,evidence);
     assert.ok(Object.values(metrics).every(row=>row.forbidden===0));
-    if(!pilot) assert.ok(Object.values(metrics).every(row=>row.hits===1),'Smoke target missing');
-    results.push({caseId:fixture.caseId,evidence,metrics});
+    if(!pilot&&!challenge) assert.ok(Object.values(metrics).every(row=>row.hits===1),'Smoke target missing');
+    if(challenge){
+      const unpressured=await adapters.run(fixture,rows);
+      assert.ok(evidence.candidate.length < unpressured.evidence.candidate.length,'Candidate budget did not create pressure');
+      assert.ok(renderedCharacters.candidate <= limits.renderedBudget,'Candidate exceeded rendered budget');
+      results.push({caseId:fixture.caseId,limits,eligible:fixture.permittedEvidence.length,excluded:rows.length-fixture.permittedEvidence.length,
+        evidence,metrics,renderedCharacters,unpressuredCandidate:{retrieved:unpressured.evidence.candidate.length,
+          renderedCharacters:unpressured.renderedCharacters.candidate}});
+    }else results.push({caseId:fixture.caseId,evidence,metrics});
   }
-  console.log(JSON.stringify({mode:pilot?'retrieval-only-synthetic-pilot':'adapter-smoke',pins,
+  console.log(JSON.stringify({mode:pilot?'retrieval-only-synthetic-pilot':challenge?'exploratory-synthetic-retrieval-challenge':'adapter-smoke',pins,
     corpusSha256:pilot?corpusHash:null,runnerSha256:createHash('sha256').update(readFileSync(new URL(import.meta.url))).digest('hex'),embedding:'synthetic-token-hash-v1',conditions:['cold'],
     historical:'unavailable',answerScoring:'omitted',releaseGate:'not-run',verdict:'INCONCLUSIVE',results},null,2));
 } finally {
