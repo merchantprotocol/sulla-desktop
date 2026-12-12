@@ -49,18 +49,21 @@ export class RecallRequestDeadline {
     timer = setTimeout(() => interrupt('deadline'), remainingMs);
     if (callerSignal?.aborted) cancel();
 
-    const work = Promise.resolve().then(() => {
-      if (controller.signal.aborted) return { status: callerSignal?.aborted ? 'cancelled' : 'deadline' } as const;
-      return operation(controller.signal);
-    }).then(
-      value => controller.signal.aborted
-        ? { status: callerSignal?.aborted ? 'cancelled' : 'deadline' } as const
-        : { status: 'completed', value } as const,
-      () => ({ status: 'failed' } as const),
-    );
+    const work = (async (): Promise<RecallRequestOutcome<T>> => {
+      if (controller.signal.aborted) return { status: callerSignal?.aborted ? 'cancelled' : 'deadline' };
+      try {
+        const value = await operation(controller.signal);
+        if (controller.signal.aborted) return { status: callerSignal?.aborted ? 'cancelled' : 'deadline' };
+        return { status: 'completed', value };
+      } catch {
+        return controller.signal.aborted
+          ? { status: callerSignal?.aborted ? 'cancelled' : 'deadline' }
+          : { status: 'failed' };
+      }
+    })();
 
     try {
-      return await Promise.race([work, interrupted]);
+      return await Promise.race<RecallRequestOutcome<T>>([work, interrupted]);
     } finally {
       if (timer !== undefined) clearTimeout(timer);
       callerSignal?.removeEventListener('abort', cancel);
