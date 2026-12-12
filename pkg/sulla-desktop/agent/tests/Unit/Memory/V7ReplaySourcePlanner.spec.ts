@@ -136,6 +136,58 @@ describe('v7 replay source and reconciliation plan', () => {
     });
   });
 
+  // Story: Jonathon can trust replay rehearsal inputs so one row with duplicate identity keys cannot choose a clean contender or promote records that depend on it
+  // Asked: 2026-12-11 · Source: Feature C duplicate replay identity ambiguity acceptance brief
+  // Catches: JSON last-key-wins behavior promoting alpha, beta, or beta's dependency after an ambiguous row names both identities
+  it('does not promote either identity contender or its dependent when a row repeats the primary key', () => {
+    const contents = '{"version":7,"subjects":[' +
+      '{"slug":"alpha"},' +
+      '{"slug":"beta","parent":"alpha"},' +
+      '{"slug":"alpha","slug":"beta"}' +
+      '],"episodes":[],"items":[],"evidence":[],"overviews":[],"skills":[],"gaps":[]}';
+
+    let result: ReturnType<typeof plan> | undefined;
+    try {
+      result = plan(contents);
+    } catch (error) {
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toMatch(/duplicate JSON object keys/i);
+      expect((error as Error).message).not.toContain(contents);
+      return;
+    }
+
+    expect(result.rows.filter(row => row.identity.relation === 'subjects')).toEqual([]);
+    expect(result.quarantined.map(row => row.sourceRow.rawJson)).toEqual(expect.arrayContaining([
+      '{"slug":"alpha"}',
+      '{"slug":"beta","parent":"alpha"}',
+      '{"slug":"alpha","slug":"beta"}',
+    ]));
+  });
+
+  // Story: Jonathon can trust replay rehearsal inputs so nested duplicate decoded keys never silently replace retained source content
+  // Asked: 2026-12-11 · Source: Feature C duplicate replay identity ambiguity acceptance brief
+  // Catches: a nested x and escaped x pair being decoded to one key and promoting the last value while losing the exact source row
+  it('quarantines nested duplicate decoded keys without promoting last-wins content', () => {
+    const rawRow = '{"id":"item-a","payload":{"x":"first","\\u0078":"last"}}';
+    const contents = '{"version":7,"subjects":[],"episodes":[],"items":[' + rawRow +
+      '],"evidence":[],"overviews":[],"skills":[],"gaps":[]}';
+
+    let result: ReturnType<typeof plan> | undefined;
+    try {
+      result = plan(contents);
+    } catch (error) {
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toMatch(/duplicate JSON object keys/i);
+      expect((error as Error).message).not.toContain(rawRow);
+      return;
+    }
+
+    expect(result.rows.filter(row => row.identity.relation === 'items')).toEqual([]);
+    expect(result.quarantined).toHaveLength(1);
+    expect(result.quarantined[0].sourceRow.rawJson).toBe(rawRow);
+    expect(result.quarantined[0].reason).toMatch(/duplicate JSON object keys/i);
+  });
+
   // Story: Jonathon can trust replay rehearsal inputs so ambiguous duplicate relation arrays cannot silently replace history
   // Asked: 2026-12-11 · Source: approved multi-domain memory epic, Feature C / immutable restore-point reconciliation
   // Catches: JSON duplicate root arrays selecting one copy while discarding the other without quarantine
