@@ -197,6 +197,39 @@ describe('v7 replay source and reconciliation plan', () => {
     expect(() => parse(source)).toThrow(/duplicate.*subjects|subjects.*duplicate/i);
   });
 
+  // Story: Jonathon can safely inspect adversarial replay rows without unbounded nesting exhausting the migration rehearsal
+  // Asked: 2026-12-12 · Source: Feature C parser-only nesting guard verification brief
+  // Catches: deeply nested objects or arrays bypassing the inspection bound, including a deep branch after an earlier duplicate
+  it('rejects over-limit nesting with one content-free error while accepting shallow rows', () => {
+    const nestObject = (depth: number): string => '{"n":'.repeat(depth) + '0' + '}'.repeat(depth);
+    const nestArray = (depth: number): string => '['.repeat(depth) + '0' + ']'.repeat(depth);
+    const fixedError = 'V7 replay source could not be inspected safely';
+    const itemRow = (rawRow: string): string =>
+      '{"version":7,"subjects":[],"episodes":[],"items":[' + rawRow +
+      '],"evidence":[],"overviews":[],"skills":[],"gaps":[]}';
+
+    const overLimitRows = [
+      `{"id":"object-limit","payload":${nestObject(258)}}`,
+      nestArray(258),
+      `{"id":"later-limit","payload":{"x":1,"x":2},"later":${nestArray(258)}}`,
+    ];
+    for (const rawRow of overLimitRows) {
+      let message = '';
+      try {
+        parse(itemRow(rawRow));
+      } catch (error) {
+        message = error instanceof Error ? error.message : String(error);
+      }
+      expect(message).toBe(fixedError);
+      expect(message).not.toContain(rawRow);
+    }
+
+    const shallow = parse(itemRow('{"id":"shallow","payload":{"nested":[1,{"ok":true}]}}'));
+    expect(shallow.rows).toHaveLength(1);
+    expect(shallow.rows[0].parseIssue).toBeUndefined();
+    expect((shallow.rows[0].value as { id: string }).id).toBe('shallow');
+  });
+
   // Story: Jonathon can inspect replay failures without private source records leaking into logs or error reports
   // Asked: 2026-12-11 · Source: approved multi-domain memory epic privacy constraint
   // Catches: malformed source text or private row values being copied into parser errors
