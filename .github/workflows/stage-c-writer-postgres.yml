@@ -39,7 +39,8 @@ jobs:
       - name: Prove exact product bytes and branch scope
         run: |
           test "$GITHUB_REF_NAME" = "work/multi-domain-c-writer-candidate-ci"
-          test "$(git rev-parse --short=9 "$EXPECTED_PRODUCT_SHA")" = "$EXPECTED_PRODUCT_SHA"
+          test "$(git rev-parse --verify "${EXPECTED_PRODUCT_SHA}^{commit}")" = "$EXPECTED_PRODUCT_SHA"
+          git merge-base --is-ancestor "$EXPECTED_PRODUCT_SHA" HEAD
           actual="$(git diff --name-only "$EXPECTED_PRODUCT_SHA"..HEAD | sort)"
           expected="$(printf '%s\n' \
             '.github/workflows/stage-c-writer-postgres.yml' \
