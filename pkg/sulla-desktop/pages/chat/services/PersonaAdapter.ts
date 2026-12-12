@@ -266,7 +266,7 @@ export class PersonaAdapter {
 
     const applyDecision = (_event: unknown, record: import('@pkg/shared/decisions').DecisionRecord) => {
       this.decisionStatus.set(record.id, record.status);
-      this.decisionAttention?.set(record.id, record.attention);
+      this.decisionAttention.set(record.id, record.attention);
       this.decisionExpiry.set(record.id, record.expiresAt);
       for (const message of this.controller.thread.value.messages) {
         if (message.kind === 'tool_question' && message.questionId === record.id && message.expiresAt !== record.expiresAt) {
@@ -745,8 +745,13 @@ export class PersonaAdapter {
   // short timer publishes the latest accumulated state at a bounded rate.
   /** Known outcome of each decision by id, so re-mapped cards keep their resolved state. */
   private readonly decisionStatus = new Map<string, import('@pkg/shared/decisions').DecisionRecord['status']>();
-  private readonly decisionAttention = new Map<string, import('@pkg/shared/decisions').DecisionRecord['attention']>();
+  private decisionAttentionMap?: Map<string, import('@pkg/shared/decisions').DecisionRecord['attention']>;
   private readonly decisionExpiry = new Map<string, number>();
+
+  private get decisionAttention(): Map<string, import('@pkg/shared/decisions').DecisionRecord['attention']> {
+    this.decisionAttentionMap ??= new Map();
+    return this.decisionAttentionMap;
+  }
   private settleKnownDecisions(): void {
     this.controller.removeDuplicateMessages();
     for (const message of this.controller.thread.value.messages) {
@@ -781,7 +786,7 @@ export class PersonaAdapter {
   }
 
   private questionStatus(questionId: string | undefined): ToolQuestionMessage['status'] {
-    const attention = questionId ? this.decisionAttention?.get(questionId) : undefined;
+    const attention = questionId ? this.decisionAttention.get(questionId) : undefined;
     if (attention === 'dismissed') return 'timed_out';
     if (attention === 'answered') return 'answered';
     const status = questionId ? this.decisionStatus.get(questionId) : undefined;
@@ -791,7 +796,7 @@ export class PersonaAdapter {
   }
 
   private approvalDecision(approvalId: string | undefined): ToolApprovalMessage['decision'] {
-    const attention = approvalId ? this.decisionAttention?.get(approvalId) : undefined;
+    const attention = approvalId ? this.decisionAttention.get(approvalId) : undefined;
     if (attention === 'dismissed') return 'timed_out';
     const status = approvalId ? this.decisionStatus.get(approvalId) : undefined;
     if (!status || status === 'pending' || status === 'deferred') return 'pending';

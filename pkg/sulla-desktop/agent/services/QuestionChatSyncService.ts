@@ -9,7 +9,8 @@ import type { QuestionChatSyncStore } from '../repositories/QuestionChatSyncRepo
 
 const MAX_SUMMARY_CHARS = 1_000;
 const FALLBACK_CHAT_ANSWER = 'Answered in chat';
-const AUTO_RETIRE_NOTE = 'Answered in chat before a follow-up question';
+const AUTO_RETIRE_ANSWER = 'Closed after a chat reply';
+const AUTO_RETIRE_NOTE = 'Closed after a chat reply before a follow-up question';
 
 export interface ResolveQuestionInChatInput {
   decisionId:     string;
@@ -25,15 +26,21 @@ export interface ResolveQuestionInChatResult {
 
 export interface QuestionChatSyncCallbacks {
   changed(record: DecisionRecord): void;
-  release(record: DecisionRecord): void;
 }
 
 /**
- * Syncs open plain-question cards that the human already answered in plain chat.
- * Enforces strict scope (non-task plain questions in the caller's exact thread)
- * and requires a persisted real human chat reply after the card was created.
+ * Syncs open plain `ask_user_question` cards that the human already answered in
+ * plain chat. Enforces a strict positive allow-list (plain non-task inbox
+ * `ask_user_question` cards in the caller's exact thread) and requires a
+ * persisted real human chat reply after the card was created.
  */
 export class QuestionChatSyncService {
+  private static readonly LEGACY_ASK_USER_QUESTION_PAYLOAD_KEYS: ReadonlySet<string> = new Set([
+    'answerRoute',
+    'askerJobId',
+    'askerTaskIndex',
+  ]);
+
   constructor(
     private readonly pendingDecisions: Pick<PendingDecisionRepository, 'findById'>,
     private readonly store: QuestionChatSyncStore,
@@ -43,10 +50,22 @@ export class QuestionChatSyncService {
 
   isPlainNonTaskQuestion(record: Pick<DecisionRecord, 'kind' | 'questions' | 'payload'> | null | undefined): boolean {
     if (!record || record.kind !== 'question') return false;
-    if (record.payload?.task === true) return false;
-    if (record.payload?.filesPublishRequestId || record.payload?.publishBatch) return false;
+    const payload = record.payload;
+    if (!payload || payload.answerRoute !== 'inbox') return false;
+    if (payload.task === true) return false;
+    if (payload.filesPublishRequestId || payload.publishBatch) return false;
     if (record.questions?.some(question => question?.task === true)) return false;
-    return true;
+    if (payload.askedVia === 'ask_user_question') return true;
+    return Object.keys(payload).every(key => QuestionChatSyncService.LEGACY_ASK_USER_QUESTION_PAYLOAD_KEYS.has(key));
+  }
+
+  private isClosedForChatSync(record: Pick<DecisionRecord, 'status' | 'attention' | 'expiredReason' | 'supersededBy' | 'payload'>): boolean {
+    if (!['pending', 'deferred'].includes(record.status)) return true;
+    if (record.attention === 'answered' || record.attention === 'dismissed') return true;
+    if (record.expiredReason === 'asker_ended') return true;
+    if (record.supersededBy) return true;
+    if (String(record.payload?.lateAnswerDelivered) === 'true') return true;
+    return false;
   }
 
   async resolveInChat(verifiedThreadId: string, input: ResolveQuestionInChatInput): Promise<ResolveQuestionInChatResult> {
@@ -69,10 +88,13 @@ export class QuestionChatSyncService {
     if (record.payload?.task === true || record.questions?.some(question => question?.task === true)) {
       return { settled: false, reason: 'Human-action task cards cannot be resolved from chat; the human must confirm completion on the card.' };
     }
+    if (!this.isPlainNonTaskQuestion(record)) {
+      return { settled: false, reason: 'Only plain ask_user_question cards can be resolved from chat.' };
+    }
     if (record.expiredReason === 'asker_ended') {
       return { settled: false, reason: 'This question expired because the agent that asked it has ended.' };
     }
-    if (!['pending', 'deferred'].includes(record.status) || record.attention === 'answered' || record.attention === 'dismissed') {
+    if (this.isClosedForChatSync(record)) {
       return { settled: false, reason: 'Question is already closed.' };
     }
 
@@ -96,14 +118,16 @@ export class QuestionChatSyncService {
       return { settled: false, reason: 'Question is already closed or ineligible.' };
     }
 
-    this.callbacks.release(updated);
     this.callbacks.changed(updated);
     return { settled: true, record: updated };
   }
 
   /**
-   * Auto-retire older open same-thread plain questions once a real human chat reply
-   * arrived after them and the agent has moved on to ask a new question.
+   * Auto-retire a single unambiguous older open same-thread plain question once a
+   * real human chat reply arrived after it and the agent moved on to ask a new
+   * question. When two or more eligible plain questions are open simultaneously,
+   * leave them open for explicit resolveAnsweredInChat so unanswered siblings
+   * are never silently closed.
    */
   async retireSuperseded(newRecord: DecisionRecord): Promise<DecisionRecord[]> {
     const candidates = await this.store.findOpenPlainQuestionsBefore(
@@ -111,24 +135,36 @@ export class QuestionChatSyncService {
       newRecord.createdAt,
       newRecord.id,
     );
-    const retired: DecisionRecord[] = [];
-    for (const candidate of candidates) {
-      if (!this.isPlainNonTaskQuestion(candidate)) continue;
-      if (candidate.conversationId !== newRecord.conversationId) continue;
-      if (!await this.store.hasHumanReplyAfter(newRecord.conversationId, candidate.createdAt)) continue;
+    const eligible = candidates.filter(candidate =>
+      this.isPlainNonTaskQuestion(candidate) &&
+      !this.isClosedForChatSync(candidate) &&
+      candidate.conversationId === newRecord.conversationId,
+    );
+    if (eligible.length !== 1) return [];
 
-      const settledAt = this.clock.now();
-      const answers = this.normalizeAnswers(candidate, undefined, '');
-      const updated = await this.store.settleQuestionInChat({
-        id:                candidate.id,
-        conversationId:    newRecord.conversationId,
-        answers,
-        settledAt,
-        payloadPatch:      { answeredInChat: true, autoRetiredByQuestionId: newRecord.id },
-        note:              AUTO_RETIRE_NOTE,
-        routeHistoryEntry: this.routeHistoryEntry(candidate, settledAt),
-      });
-      if (updated) retired.push(updated);
+    const retired: DecisionRecord[] = [];
+    for (const candidate of eligible) {
+      try {
+        if (!await this.store.hasHumanReplyAfter(newRecord.conversationId, candidate.createdAt)) continue;
+
+        const settledAt = this.clock.now();
+        const answers = this.normalizeAnswers(candidate, undefined, AUTO_RETIRE_ANSWER);
+        const updated = await this.store.settleQuestionInChat({
+          id:                candidate.id,
+          conversationId:    newRecord.conversationId,
+          answers,
+          settledAt,
+          payloadPatch:      { answeredInChat: true, autoRetiredByQuestionId: newRecord.id },
+          note:              AUTO_RETIRE_NOTE,
+          routeHistoryEntry: this.routeHistoryEntry(candidate, settledAt),
+        });
+        if (updated) retired.push(updated);
+      } catch (error) {
+        console.warn(
+          `[QuestionChatSyncService] Could not auto-retire superseded question ${ candidate.id }:`,
+          error instanceof Error ? error.message : String(error),
+        );
+      }
     }
     return retired;
   }

@@ -109,22 +109,16 @@ export class DecisionService {
     });
     const questionChatSyncStore: QuestionChatSyncStore = repositories.questionChatSyncRepo ?? {
       hasHumanReplyAfter: (threadId, afterMs) =>
-        typeof this.pendingDecisions.hasHumanReplyAfter === 'function'
-          ? this.pendingDecisions.hasHumanReplyAfter(threadId, afterMs)
-          : Promise.resolve(false),
+        this.pendingDecisions.hasHumanReplyAfter?.(threadId, afterMs) ?? Promise.resolve(false),
       settleQuestionInChat: params =>
-        typeof this.pendingDecisions.settleQuestionInChat === 'function'
-          ? this.pendingDecisions.settleQuestionInChat(params)
-          : Promise.resolve(undefined),
+        this.pendingDecisions.settleQuestionInChat?.(params) ?? Promise.resolve(undefined),
       findOpenPlainQuestionsBefore: (conversationId, beforeCreatedAt, excludeId) =>
-        typeof this.pendingDecisions.findOpenPlainQuestionsBefore === 'function'
-          ? this.pendingDecisions.findOpenPlainQuestionsBefore(conversationId, beforeCreatedAt, excludeId)
-          : Promise.resolve([]),
+        this.pendingDecisions.findOpenPlainQuestionsBefore?.(conversationId, beforeCreatedAt, excludeId) ?? Promise.resolve([]),
     };
     this.questionChatSync = repositories.questionChatSync ?? new QuestionChatSyncService(
       this.pendingDecisions,
       questionChatSyncStore,
-      { changed: record => this.changed(record), release: record => this.releaseWaiter(record) },
+      { changed: record => this.changed(record) },
     );
   }
   private readonly session = randomUUID();
@@ -220,14 +214,16 @@ export class DecisionService {
       };
       const card = await this.cardFor(record);
       await this.decisions.insert(record, this.session, card);
-      const retired = await this.questionChatSync.retireSuperseded(record);
+      const retired = await this.questionChatSync.retireSuperseded(record).catch(error => {
+        console.warn('[DecisionService] Could not auto-retire superseded questions:', error instanceof Error ? error.message : String(error));
+        return [];
+      });
       const startEscalation = record.route?.authority === 'any' && record.route.chain[record.route.holderIndex]?.kind === 'agent';
       return { record, reused: false, startEscalation, card, retired };
     });
     this.questionWrites = operation.then(() => undefined, () => undefined);
     return operation.then(async({ record, reused, startEscalation, card, retired = [] }: { record: DecisionRecord; reused: boolean; startEscalation: boolean; card?: DecisionChatCard; retired?: DecisionRecord[] }) => {
       for (const superseded of retired) {
-        this.releaseWaiter(superseded);
         this.changed(superseded);
       }
       if (startEscalation) {
@@ -444,7 +440,7 @@ export class DecisionService {
     entry.cleanup();
     clearTimeout(entry.timer);
     this.waiting.delete(record.id);
-    entry.settle({ status: record.status, answers: record.answers ?? [], answeredBy: record.answeredBy, ...(record.note ? { note: record.note } : {}) });
+    entry.settle({ status: record.status, answers: [], answeredBy: record.answeredBy, ...(record.note ? { note: record.note } : {}) });
   }
 
   async findApprovalForPayload(key: string, value: string): Promise<DecisionRecord | undefined> {

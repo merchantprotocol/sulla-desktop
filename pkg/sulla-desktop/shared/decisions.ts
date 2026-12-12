@@ -48,6 +48,8 @@ export interface DecisionPayload extends Record<string, unknown> {
   /** When Files acknowledged rejecting this declined, superseded or expired request. */
   filesRejectedAt?: number;
   answerRoute?: string;
+  /** Producer tag stamped by `ask_user_question` (in-process, CLI, and native MCP). */
+  askedVia?: 'ask_user_question';
   decisionAuthority?: string;
   askerJobId?: string;
   askerTaskIndex?: string;

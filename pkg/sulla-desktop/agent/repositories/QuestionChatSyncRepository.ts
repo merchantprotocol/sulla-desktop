@@ -31,6 +31,11 @@ export class QuestionChatSyncRepository implements QuestionChatSyncStore {
 
   async hasHumanReplyAfter(threadId: string, afterMs: number): Promise<boolean> {
     if (!threadId || !Number.isFinite(afterMs)) return false;
+    // Real writers of role='user' rows in conversation_messages:
+    //  1. Renderer ConversationThreadStore.threadStateToRows (<conv>:user_<sendId>, meta='{}', source=NULL)
+    //  2. DecisionAnswerRepository (<conv>:user_decision-answer:<id>, payload.id='user_decision-answer:<id>')
+    //  3. MessageDispatcher decision_follow_up rows (...decision-follow-up...)
+    // Exclude decision-answer and decision-follow-up synthetic ids so only genuine human replies match.
     const rows = await this.client.query<{ matched: number }>(`
       SELECT 1 AS matched
       FROM conversation_messages m
@@ -47,21 +52,10 @@ export class QuestionChatSyncRepository implements QuestionChatSyncStore {
               END,
               (EXTRACT(EPOCH FROM m.created_at) * 1000)::bigint
             ) > $2::bigint
-        AND m.id NOT LIKE '%:user_decision-answer:%'
-        AND m.id NOT LIKE 'user_decision-answer:%'
         AND m.id NOT LIKE '%decision-answer%'
         AND COALESCE(m.payload->>'id', '') NOT LIKE '%decision-answer%'
-        AND COALESCE(m.source, '') NOT IN ('decision_follow_up', 'subconscious', 'subconscious_context', 'heartbeat', 'system')
-        AND COALESCE(m.meta->>'source', '') NOT IN ('decision_follow_up', 'subconscious', 'subconscious_context', 'heartbeat', 'system')
-        AND COALESCE(m.meta->>'inputSource', '') <> 'system'
-        AND COALESCE(m.meta->>'_synthetic', 'false') <> 'true'
-        AND COALESCE(m.meta->>'kind', '') <> 'tool_result'
-        AND COALESCE(m.payload->>'source', '') NOT IN ('decision_follow_up', 'subconscious', 'subconscious_context', 'heartbeat', 'system')
-        AND COALESCE(m.payload#>>'{metadata,source}', '') NOT IN ('decision_follow_up', 'subconscious', 'subconscious_context', 'heartbeat', 'system')
-        AND COALESCE(m.payload#>>'{metadata,inputSource}', '') <> 'system'
-        AND COALESCE(m.payload#>>'{metadata,_synthetic}', 'false') <> 'true'
-        AND COALESCE(m.payload#>>'{metadata,kind}', '') <> 'tool_result'
-        AND NULLIF(COALESCE(m.payload->>'decisionFollowUpId', ''), '') IS NULL
+        AND m.id NOT LIKE '%decision-follow-up%'
+        AND COALESCE(m.payload->>'id', '') NOT LIKE '%decision-follow-up%'
       LIMIT 1
     `, [threadId, Math.trunc(afterMs)]);
     return rows.length > 0;
@@ -96,9 +90,16 @@ export class QuestionChatSyncRepository implements QuestionChatSyncStore {
       WHERE id = $1
         AND record->>'kind' = 'question'
         AND record->>'conversationId' = $2
+        AND record#>>'{payload,answerRoute}' = 'inbox'
+        AND (
+          record#>>'{payload,askedVia}' = 'ask_user_question'
+          OR (COALESCE(record->'payload', '{}'::jsonb) - 'answerRoute' - 'askerJobId' - 'askerTaskIndex') = '{}'::jsonb
+        )
         AND status IN ('pending', 'deferred')
         AND COALESCE(record->>'attention', 'active') NOT IN ('answered', 'dismissed')
         AND COALESCE(record->>'expiredReason', '') <> 'asker_ended'
+        AND NOT (record ? 'supersededBy')
+        AND COALESCE(record#>>'{payload,lateAnswerDelivered}', 'false') <> 'true'
         AND COALESCE(record#>>'{payload,task}', 'false') <> 'true'
         AND NULLIF(COALESCE(record#>>'{payload,filesPublishRequestId}', ''), '') IS NULL
         AND NOT (COALESCE(record->'payload', '{}'::jsonb) ? 'publishBatch')
@@ -133,9 +134,16 @@ export class QuestionChatSyncRepository implements QuestionChatSyncStore {
         AND record->>'conversationId' = $1
         AND id <> $3
         AND (record->>'createdAt')::bigint < $2::bigint
+        AND record#>>'{payload,answerRoute}' = 'inbox'
+        AND (
+          record#>>'{payload,askedVia}' = 'ask_user_question'
+          OR (COALESCE(record->'payload', '{}'::jsonb) - 'answerRoute' - 'askerJobId' - 'askerTaskIndex') = '{}'::jsonb
+        )
         AND status IN ('pending', 'deferred')
         AND COALESCE(record->>'attention', 'active') NOT IN ('answered', 'dismissed')
         AND COALESCE(record->>'expiredReason', '') <> 'asker_ended'
+        AND NOT (record ? 'supersededBy')
+        AND COALESCE(record#>>'{payload,lateAnswerDelivered}', 'false') <> 'true'
         AND COALESCE(record#>>'{payload,task}', 'false') <> 'true'
         AND NULLIF(COALESCE(record#>>'{payload,filesPublishRequestId}', ''), '') IS NULL
         AND NOT (COALESCE(record->'payload', '{}'::jsonb) ? 'publishBatch')

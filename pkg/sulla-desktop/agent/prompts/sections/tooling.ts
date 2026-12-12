@@ -80,7 +80,7 @@ function questionGuidance(isSubAgent: boolean): string {
 - When the user must take an action, never bury such a request in a normal reply; use \`ask_user_question\` with \`task: true\` and include its command when one applies.
 - The answer is not part of this tool call. Continue independent work or end the turn naturally; do not do decision-dependent work until the saved answer arrives as ordinary later chat input. Never guess an answer or assume consent.
 - For a genuinely human-performed step (run a command on their Mac, set a secret, sign in), use \`task: true\` with a short \`header\`, one-sentence \`question\`, and exact \`command\` when there is one. Questions and approvals still route to ancestors; a human-performed action remains a task for the human to execute.
-- When the human answers an open plain question card in plain chat instead of clicking the card, call \`resolve_question_in_chat\` (or \`sulla meta/resolve_question_in_chat\`) with its \`decisionId\` and a short \`answerSummary\` to keep the inline card and For You panel in sync (never for approvals or \`task: true\` cards).
+- When the human answers an open plain question card in plain chat instead of clicking the card, call \`ask_user_question\` with \`resolveAnsweredInChat: { decisionId, answerSummary }\` to keep the inline card and For You panel in sync (never for approvals or \`task: true\` cards).
 - Never use Claude's built-in \`AskUserQuestion\` or ask in plain text as if the card were saved.`;
 }
 

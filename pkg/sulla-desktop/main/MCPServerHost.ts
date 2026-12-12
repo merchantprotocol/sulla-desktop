@@ -432,6 +432,7 @@ export class MCPServerHost {
           'Save one or more persistent multiple-choice questions as a decision card. A delegated agent\'s question is routed to its direct parent first; any ancestor agent or the human may answer. Ancestors may also approve or deny approvals.',
           'Returns a saved-question receipt immediately without parking the asker or holding this tool call open. The answer arrives later as ordinary chat input. Do not infer a choice or repeat the question.',
           'Use this whenever the next step requires the user to choose. Continue independent work or end the turn naturally; do decision-dependent work only after the saved answer arrives as ordinary later user input.',
+          'When the human answers an open plain question card in plain chat instead of clicking the card, call ask_user_question with resolveAnsweredInChat ({ decisionId, answerSummary }) to keep the inline card and Decide in sync (never for approvals or task: true cards).',
         ].join(' '),
         inputSchema: {
           questions: z.array(z.object({
@@ -445,11 +446,19 @@ export class MCPServerHost {
               label:       z.string().describe('The option text the user selects.'),
               description: z.string().optional().describe('Optional one-line explanation of this option.'),
             })).optional().describe('2–4 distinct options the user can choose from. Optional for a task (defaults to Done) and for a freeText question.'),
-          })).describe('1–4 questions to save as decision cards. Plain delegated questions route to the parent first; tasks require the human.'),
+          })).optional().describe('1–4 questions to save as decision cards. Plain delegated questions route to the parent first; tasks require the human. Mutually exclusive with resolveAnsweredInChat.'),
+          resolveAnsweredInChat: z.object({
+            decisionId:    z.string().describe('The decision id of the open plain question card that the human already answered in chat.'),
+            answerSummary: z.string().optional().describe('Short plain-text summary of what the human answered in chat (capped at 1000 characters).'),
+            answers:       z.array(z.object({
+              question: z.string(),
+              selected: z.array(z.string()),
+            })).optional().describe('Structured per-question answers for multi-question cards.'),
+          }).optional().describe('Mark an open plain question card in this conversation as answered in chat after the human replied directly in chat instead of clicking the card. Mutually exclusive with questions. Never applies to approvals, publish requests, or task: true cards.'),
           timeoutMs: z.number().optional().describe('Legacy compatibility field. Questions no longer expire while waiting for the user.'),
         },
       },
-      async ({ questions }, extra: { signal?: AbortSignal }) => {
+      async ({ questions, resolveAnsweredInChat }, extra: { signal?: AbortSignal }) => {
         // The claude-code MCP path bypasses BaseNode's in-loop tool filtering,
         // so honor the calling agent's allowlist here. `exec` grants the full
         // CLI catalog (including meta/ask_user_question), so an equivalent
@@ -466,6 +475,40 @@ export class MCPServerHost {
           };
         }
 
+        if (resolveAnsweredInChat !== undefined && questions !== undefined) {
+          return {
+            content: [{ type: 'text' as const, text: 'ask_user_question: pass either `questions` or `resolveAnsweredInChat`, not both.' }],
+            isError: true,
+          };
+        }
+
+        if (resolveAnsweredInChat !== undefined) {
+          const threadId = typeof session.state.metadata?.threadId === 'string' ? session.state.metadata.threadId.trim() : '';
+          if (!threadId || (session.executionContext?.thread_id && session.executionContext.thread_id !== threadId)) {
+            return {
+              content: [{ type: 'text' as const, text: 'ask_user_question resolveAnsweredInChat requires a verified tool session.' }],
+              isError: true,
+            };
+          }
+          const { decisionService } = await import('@pkg/agent/services/DecisionService');
+          const outcome = await decisionService.resolveQuestionInChat(threadId, {
+            decisionId: resolveAnsweredInChat.decisionId,
+            ...(resolveAnsweredInChat.answerSummary !== undefined ? { answerSummary: resolveAnsweredInChat.answerSummary } : {}),
+            ...(resolveAnsweredInChat.answers !== undefined ? { answers: resolveAnsweredInChat.answers } : {}),
+          });
+          return {
+            content: [{ type: 'text' as const, text: outcome.settled ? 'Question card marked answered in chat.' : (outcome.reason ?? 'Question card could not be resolved.') }],
+            ...(outcome.settled ? {} : { isError: true }),
+          };
+        }
+
+        if (questions === undefined) {
+          return {
+            content: [{ type: 'text' as const, text: 'ask_user_question: pass either `questions` or `resolveAnsweredInChat`.' }],
+            isError: true,
+          };
+        }
+
         const { questions: normalized, error } = normalizeQuestions({ questions });
         if (error) {
           return { content: [{ type: 'text' as const, text: error }], isError: true };
@@ -474,9 +517,11 @@ export class MCPServerHost {
         const { decisionService } = await import('@pkg/agent/services/DecisionService');
         const stopSignals = [session.state.metadata.options?.abort?.signal, extra?.signal].filter((signal): signal is AbortSignal => !!signal);
         const { record } = await decisionService.requestQuestion({
-          title: normalized[0].question, questions: normalized,
+          title:          normalized[0].question,
+          questions:      normalized,
           conversationId: session.state.metadata.threadId,
-          channel: session.state.metadata.wsChannel || 'sulla-desktop',
+          channel:        session.state.metadata.wsChannel || 'sulla-desktop',
+          payload:        { askedVia: 'ask_user_question' },
         }, stopSignals.length ? AbortSignal.any(stopSignals) : undefined);
         // DecisionService saved and delivers this decision's one chat card; MCP returns the receipt only.
         return {

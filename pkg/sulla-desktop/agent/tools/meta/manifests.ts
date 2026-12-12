@@ -91,12 +91,13 @@ export const metaToolManifests: ToolManifest[] = [
   },
   {
     name:        'ask_user_question',
-    description: 'Save persistent question cards in the asker’s thread or, for a delegated agent, its direct parent’s thread, and in Decide. Any ancestor in the delegation chain or the human may answer any question. Replies identify who answered. Returns a receipt immediately without parking the asker; continue independent work or end naturally, and do decision-dependent work only after the answer arrives as ordinary later input.',
+    description: 'Save persistent question cards in the asker’s thread or, for a delegated agent, its direct parent’s thread, and in Decide. Any ancestor in the delegation chain or the human may answer any question. Replies identify who answered. Returns a receipt immediately without parking the asker; continue independent work or end naturally, and do decision-dependent work only after the answer arrives as ordinary later input. When the human answers an open plain question in chat instead of clicking the card, pass resolveAnsweredInChat ({ decisionId, answerSummary }) to keep the inline card and Decide in sync (never for approvals or task: true cards).',
     category:    'meta',
     schemaDef:   {
       questions: {
         type:        'array',
-        description: '1–4 questions to ask. Each renders as its own card with selectable options.',
+        optional:    true,
+        description: '1–4 questions to ask. Each renders as its own card with selectable options. Mutually exclusive with resolveAnsweredInChat.',
         items:       {
           type:       'object',
           properties: {
@@ -120,35 +121,33 @@ export const metaToolManifests: ToolManifest[] = [
           },
         },
       },
+      resolveAnsweredInChat: {
+        type:        'object',
+        optional:    true,
+        description: 'Mark an open plain question card in this conversation as answered in chat after the human replied directly in chat instead of clicking the card. Mutually exclusive with questions. Never applies to approvals, publish requests, or task: true cards.',
+        properties:  {
+          decisionId:    { type: 'string', description: 'The decision id of the open plain question card that the human already answered in chat.' },
+          answerSummary: { type: 'string', optional: true, description: 'Short plain-text summary of what the human answered in chat (capped at 1000 characters).' },
+          answers:       {
+            type:        'array',
+            optional:    true,
+            description: 'Structured per-question answers for multi-question cards.',
+            items:       {
+              type:       'object',
+              properties: {
+                question: { type: 'string' },
+                selected: { type: 'array', items: { type: 'string' } },
+              },
+            },
+          },
+        },
+      },
       timeoutMs: { type: 'number', optional: true, description: 'Timeout in ms (min 5000, max 1800000, default 300000 = 5 min). On timeout resolves with no selection.' },
     },
     operationTypes: ['read'],
     // Returns a durable receipt; keep a generous limit for the decision-service and routing path.
     deadlineMs:     305_000,
     loader:         () => import('./ask_user_question'),
-  },
-  {
-    name:        'resolve_question_in_chat',
-    description: 'Mark an open plain question card in this conversation as answered in chat after the human replied directly in chat instead of clicking the card. Keeps the inline card, For You panel, and Needs-you badge in sync. Never applies to approvals, publish requests, or task: true cards.',
-    category:    'meta',
-    schemaDef:   {
-      decisionId:    { type: 'string', description: 'The decision id of the open question card that the human already answered in chat.' },
-      answerSummary: { type: 'string', optional: true, description: 'Short plain-text summary of what the human answered in chat (capped at 1000 characters).' },
-      answers:       {
-        type:        'array',
-        optional:    true,
-        description: 'Structured per-question answers for multi-question cards.',
-        items:       {
-          type:       'object',
-          properties: {
-            question: { type: 'string' },
-            selected: { type: 'array', items: { type: 'string' } },
-          },
-        },
-      },
-    },
-    operationTypes: ['update'],
-    loader:         () => import('./resolve_question_in_chat'),
   },
   {
     name:        'file_search',

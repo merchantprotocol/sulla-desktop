@@ -264,9 +264,15 @@ function createStore(threadId: Ref<string | undefined>, transcriptIds?: Ref<stri
     return read(false, 0, true);
   };
   function onChanged(_event: unknown, record: DecisionRecord): void {
-    if (decisions.value.some(item => item.id === record.id) || history.has(record.id) || record.conversationId === threadId.value ||
+    if (decisions.value.some(item => item.id === record.id) || record.conversationId === threadId.value ||
         (descendantHistoryScope.value && record.relatedConversationIds?.includes(threadId.value ?? '') === true)) {
       put(record);
+      checking.delete(record.id);
+      unverified.delete(record.id);
+    } else if (history.has(record.id)) {
+      changedAt.set(record.id, ++eventVersion);
+      applyDeliveryDraft(record, history.get(record.id));
+      history.set(record.id, record);
       checking.delete(record.id);
       unverified.delete(record.id);
     }

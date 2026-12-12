@@ -266,7 +266,7 @@ export abstract class BaseTool<TState extends ChatToolReportingState = any> {
       const operations = this.metadata.operationTypes ?? [];
       const sideEffect = (metadata?.sideEffect as ToolSideEffect | undefined) ?? (operations.length && operations.every(operation => operation === 'read') ? 'read' : undefined);
       const relayedWrite = metadata?.relayed === true && requiresToolApproval(sideEffect, { relayed: true });
-      if (this.name !== 'ask_user_question' && this.name !== 'resolve_question_in_chat' && (relayedWrite || await decisions.requiresApproval(this.name))) {
+      if (this.name !== 'ask_user_question' && (relayedWrite || await decisions.requiresApproval(this.name))) {
         const initialSteerRevision = metadata?.reportingSteerRevision;
         const waitOnHuman = <T>(work: Promise<T>): Promise<T> => this.humanWaitScope ? this.humanWaitScope.whileWaitingOnHuman(work) : work;
         const { record, result } = await waitOnHuman(decisions.request({

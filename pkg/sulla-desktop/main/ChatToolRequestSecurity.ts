@@ -32,7 +32,7 @@ export class ChatToolRequestSecurity {
   ): TResult => {
     const requiresVerifiedSession =
       (category === 'agents' && toolName === 'answer_decision') ||
-      (category === 'meta' && toolName === 'resolve_question_in_chat');
+      (category === 'meta' && toolName === 'ask_user_question');
     if (requiresVerifiedSession && tool.callWithVerifiedSession) {
       return tool.callWithVerifiedSession(threadId, params);
     }

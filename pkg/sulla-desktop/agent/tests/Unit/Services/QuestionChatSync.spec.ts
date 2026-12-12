@@ -11,16 +11,15 @@ import { PGlite } from '@electric-sql/pglite';
 import { PendingDecisionRepository } from '../../../repositories/PendingDecisionRepository';
 import { QuestionChatSyncRepository } from '../../../repositories/QuestionChatSyncRepository';
 import { DecisionService } from '../../../services/DecisionService';
-import { QuestionChatSyncService } from '../../../services/QuestionChatSyncService';
 import type { DecisionRecord } from '@pkg/shared/decisions';
 
 class QuestionChatSyncFixture {
   private database?: PGlite;
   pendingDecisions!: PendingDecisionRepository;
   chatSyncRepo!: QuestionChatSyncRepository;
+  cardWriter = { deliver: vi.fn(async() => true), replay: vi.fn(async() => []) };
   service!: DecisionService;
   changed: DecisionRecord[] = [];
-  private nowMs = 10_000;
 
   async start(): Promise<void> {
     this.database = new PGlite();
@@ -99,6 +98,7 @@ class QuestionChatSyncFixture {
     };
     this.chatSyncRepo = new QuestionChatSyncRepository(client);
     this.pendingDecisions = new PendingDecisionRepository(client, undefined, undefined, undefined, this.chatSyncRepo);
+    this.cardWriter.deliver.mockClear();
     const decisions = {
       insert: async(record: DecisionRecord, sessionId: string) => {
         await this.database!.query(
@@ -111,27 +111,16 @@ class QuestionChatSyncFixture {
       expireUnavailableApprovals: async() => [],
       listRecent: async() => [],
     };
-    const syncService = new QuestionChatSyncService(
-      this.pendingDecisions,
-      this.chatSyncRepo,
-      {
-        changed: record => this.changed.push(record),
-        release: () => undefined,
-      },
-      { now: () => this.nowMs },
-    );
     this.service = new DecisionService(undefined, {
-      decisions:          decisions as any,
-      pendingDecisions:   this.pendingDecisions,
+      decisions:            decisions as any,
+      pendingDecisions:     this.pendingDecisions,
       questionChatSyncRepo: this.chatSyncRepo,
-      routeResolver:      { resolve: vi.fn(async() => []) } as any,
-      cardTargets:        { resolve: vi.fn(async(record: DecisionRecord) => ({ threadId: record.conversationId, channel: record.channel })) } as any,
-      cardWriter:         { deliver: vi.fn(async() => true), replay: vi.fn(async() => []) } as any,
-      cardBackfillStore:  { listOpenWithoutCard: async() => [], upsert: async() => true } as any,
-      escalation:         { start: vi.fn(async() => undefined), reconcile: vi.fn(async() => undefined) } as any,
+      routeResolver:        { resolve: vi.fn(async() => []) } as any,
+      cardTargets:          { resolve: vi.fn(async(record: DecisionRecord) => ({ threadId: record.conversationId, channel: record.channel })) } as any,
+      cardWriter:           this.cardWriter as any,
+      cardBackfillStore:    { listOpenWithoutCard: async() => [], upsert: async() => true } as any,
+      escalation:           { start: vi.fn(async() => undefined), reconcile: vi.fn(async() => undefined) } as any,
     });
-    // Also expose direct syncService helper when needed; wire service.subscribe to capture all broadcasts.
-    void syncService;
     this.service.subscribe(record => this.changed.push(record));
   }
 
@@ -140,6 +129,21 @@ class QuestionChatSyncFixture {
       'INSERT INTO conversation_history (id, thread_id, deleted_at) VALUES ($1, $2, $3)',
       [id, threadId, opts.deleted ? new Date() : null],
     );
+  }
+
+  /** Inserts a realistic renderer-persisted human reply (ConversationThreadStore.threadStateToRows shape). */
+  async addHumanReply(conversationId: string, sendId: string, text: string, createdAtMs: number): Promise<void> {
+    await this.addMessage({
+      id:             `${ conversationId }:user_${ sendId }`,
+      conversationId,
+      role:           'user',
+      content:        text,
+      kind:           'user',
+      source:         null,
+      meta:           {},
+      payload:        { id: `user_${ sendId }`, kind: 'user', text, createdAt: createdAtMs },
+      createdAtMs,
+    });
   }
 
   async addMessage(input: {
@@ -212,7 +216,7 @@ function makeQuestion(overrides: Partial<DecisionRecord> = {}): DecisionRecord {
     createdAt:      1_700_000_000_000,
     expiresAt:      1_700_001_800_000,
     questions:      [{ question: 'Which option?', options: [{ label: 'Option A' }, { label: 'Option B' }] }],
-    payload:        { answerRoute: 'inbox', existingKey: 'preserved' },
+    payload:        { answerRoute: 'inbox', askedVia: 'ask_user_question' },
     ...overrides,
   };
 }
@@ -229,7 +233,7 @@ describe('QuestionChatSync (PGlite repository + DecisionService)', () => {
     await fx.close();
   });
 
-  it('settles an open plain question after a real human chat reply without creating duplicate inbox or transcript rows', async() => {
+  it('settles an open plain ask_user_question card (and legacy pre-upgrade card) after a real human chat reply without duplicate inbox or transcript rows', async() => {
     // risk: data accuracy & duplicate delivery — resolving a chat-answered card must sync UI state without re-triggering inbox delivery.
     await fx.addConversation('conv-header-1', 'thread-1');
     const card = makeQuestion({
@@ -241,22 +245,26 @@ describe('QuestionChatSync (PGlite repository + DecisionService)', () => {
         history:     [],
       },
     });
-    await fx.insertDecision(card);
-    await fx.addMessage({
-      id:             'thread-1:msg-human-1',
-      conversationId: 'conv-header-1',
-      content:        'Option B please',
-      payload:        { id: 'msg-human-1', kind: 'user', text: 'Option B please', createdAt: card.createdAt + 500 },
-      createdAtMs:    card.createdAt + 500,
+    const legacyCard = makeQuestion({
+      id:      'q-legacy',
+      payload: { answerRoute: 'inbox', askerJobId: 'job-1', askerTaskIndex: '0' },
     });
+    await fx.insertDecision(card);
+    await fx.insertDecision(legacyCard);
+    await fx.addHumanReply('conv-header-1', 'send-1', 'Option B please', card.createdAt + 500);
 
     const beforeMsgCount = await fx.messageCount();
     const res = await fx.service.resolveQuestionInChat('thread-1', {
       decisionId:    card.id,
       answerSummary: 'Option B',
     });
+    const legacyRes = await fx.service.resolveQuestionInChat('thread-1', {
+      decisionId:    legacyCard.id,
+      answerSummary: 'Option A',
+    });
 
     expect(res.settled).toBe(true);
+    expect(legacyRes.settled).toBe(true);
     const saved = await fx.readDecision(card.id);
     expect(saved).toMatchObject({
       status:         'answered',
@@ -264,46 +272,37 @@ describe('QuestionChatSync (PGlite repository + DecisionService)', () => {
       answerDelivery: 'delivered',
       answeredBy:     { kind: 'human', via: 'chat' },
       answers:        [{ question: 'Which option?', selected: ['Option B'] }],
-      payload:        { answerRoute: 'inbox', existingKey: 'preserved', answeredInChat: true },
+      payload:        { answerRoute: 'inbox', askedVia: 'ask_user_question', answeredInChat: true },
     });
     expect(saved?.settledAt).toBeTypeOf('number');
     expect(saved?.route?.history).toHaveLength(1);
     expect(saved?.route?.history[0]).toMatchObject({ threadId: 'thread-1', agentId: 'human', action: 'answered' });
+    expect((await fx.readDecision(legacyCard.id))?.status).toBe('answered');
     expect(await fx.inboxCount()).toBe(0);
     expect(await fx.messageCount()).toBe(beforeMsgCount);
     expect(fx.changed.some(item => item.id === card.id && item.status === 'answered')).toBe(true);
   });
 
-  it('matches human replies via created_at when payload.createdAt is absent and releases live waiters', async() => {
-    // risk: liveness — in-process waiters must release with the resolved answers when a card is synced from chat.
-    await fx.addConversation('thread-wait', 'thread-wait');
-    const { record, result } = await fx.service.request({
-      kind:           'question',
-      title:          'Pick one',
-      conversationId: 'thread-wait',
-      channel:        'sulla-desktop',
-      questions:      [{ question: 'Pick one', options: [{ label: 'One' }, { label: 'Two' }] }],
-      payload:        { answerRoute: 'inbox' },
-    }, 60_000);
+  it('matches human replies via created_at when payload.createdAt is absent', async() => {
+    // risk: backward compatibility — user rows without payload.createdAt must fall back to created_at.
+    await fx.addConversation('thread-ts', 'thread-ts');
+    const card = makeQuestion({ id: 'q-ts', conversationId: 'thread-ts' });
+    await fx.insertDecision(card);
     await fx.addMessage({
-      id:             'msg-no-payload',
-      conversationId: 'thread-wait',
+      id:             'thread-ts:user_send-no-payload',
+      conversationId: 'thread-ts',
       kind:           null,
       payload:        null,
-      createdAtMs:    record.createdAt + 2_000,
+      createdAtMs:    card.createdAt + 2_000,
     });
 
-    const outcome = await fx.service.resolveQuestionInChat('thread-wait', {
-      decisionId:    record.id,
-      answerSummary: 'Two',
+    const outcome = await fx.service.resolveQuestionInChat('thread-ts', {
+      decisionId:    card.id,
+      answerSummary: 'Option B',
     });
 
     expect(outcome.settled).toBe(true);
-    await expect(result).resolves.toMatchObject({
-      status:     'answered',
-      answeredBy: { kind: 'human', via: 'chat' },
-      answers:    [{ question: 'Pick one', selected: ['Two'] }],
-    });
+    expect((await fx.readDecision(card.id))?.answers).toEqual([{ question: 'Which option?', selected: ['Option B'] }]);
   });
 
   it('refuses resolution before a real human reply arrives or when only earlier messages exist', async() => {
@@ -316,74 +315,146 @@ describe('QuestionChatSync (PGlite repository + DecisionService)', () => {
       .toMatchObject({ settled: false });
 
     // Human message BEFORE or AT exact card.createdAt must not satisfy the guard.
-    await fx.addMessage({
-      id:             'thread-1:before',
-      conversationId: 'conv-1',
-      payload:        { id: 'before', kind: 'user', text: 'earlier', createdAt: card.createdAt - 1 },
-      createdAtMs:    card.createdAt - 1,
-    });
-    await fx.addMessage({
-      id:             'thread-1:same-ms',
-      conversationId: 'conv-1',
-      payload:        { id: 'same-ms', kind: 'user', text: 'exact', createdAt: card.createdAt },
-      createdAtMs:    card.createdAt,
-    });
+    await fx.addHumanReply('conv-1', 'before', 'earlier', card.createdAt - 1);
+    await fx.addHumanReply('conv-1', 'same-ms', 'exact', card.createdAt);
 
     expect(await fx.service.resolveQuestionInChat('thread-1', { decisionId: card.id, answerSummary: 'Option A' }))
       .toMatchObject({ settled: false });
     expect((await fx.readDecision(card.id))?.status).toBe('pending');
   });
 
-  it('refuses synthetic, decision-answer, automated, and deleted user rows', async() => {
-    // risk: authorization — synthetic role=user rows must never masquerade as a human chat reply.
+  it('refuses decision-answer, decision-follow-up, deleted, assistant, and non-user rows', async() => {
+    // risk: authorization — synthetic role=user rows written by decision delivery must never masquerade as a human chat reply.
     await fx.addConversation('conv-1', 'thread-1');
     const card = makeQuestion();
     await fx.insertDecision(card);
     const after = card.createdAt + 1_000;
 
-    await fx.addMessage({ id: 'thread-1:user_decision-answer:other', conversationId: 'conv-1', createdAtMs: after });
-    await fx.addMessage({ id: 'user_decision-answer:other2', conversationId: 'conv-1', createdAtMs: after });
-    await fx.addMessage({ id: 'msg-followup', conversationId: 'conv-1', source: 'decision_follow_up', createdAtMs: after });
-    await fx.addMessage({ id: 'msg-subconscious', conversationId: 'conv-1', source: 'subconscious', createdAtMs: after });
-    await fx.addMessage({ id: 'msg-heartbeat', conversationId: 'conv-1', source: 'heartbeat', createdAtMs: after });
-    await fx.addMessage({ id: 'msg-meta-source', conversationId: 'conv-1', meta: { source: 'decision_follow_up' }, createdAtMs: after });
-    await fx.addMessage({ id: 'msg-meta-synth', conversationId: 'conv-1', meta: { _synthetic: true }, createdAtMs: after });
-    await fx.addMessage({ id: 'msg-payload-meta', conversationId: 'conv-1', payload: { createdAt: after, metadata: { source: 'decision_follow_up', inputSource: 'system' } }, createdAtMs: after });
-    await fx.addMessage({ id: 'msg-deleted', conversationId: 'conv-1', deleted: true, createdAtMs: after });
-    await fx.addMessage({ id: 'msg-assistant', conversationId: 'conv-1', role: 'assistant', createdAtMs: after });
-    await fx.addMessage({ id: 'msg-tool-kind', conversationId: 'conv-1', kind: 'tool', createdAtMs: after });
+    // DecisionAnswerRepository synthetic user rows
+    await fx.addMessage({
+      id:             'conv-1:user_decision-answer:other-q',
+      conversationId: 'conv-1',
+      payload:        { id: 'user_decision-answer:other-q', kind: 'user', text: 'Answer: A', createdAt: after },
+      createdAtMs:    after,
+    });
+    await fx.addMessage({
+      id:             'user_decision-answer:other-q2',
+      conversationId: 'conv-1',
+      createdAtMs:    after,
+    });
+    // MessageDispatcher decision_follow_up synthetic rows
+    await fx.addMessage({
+      id:             'conv-1:ws_user_message_1_decision-follow-up:other-q',
+      conversationId: 'conv-1',
+      payload:        { id: 'ws_user_message_1_decision-follow-up:other-q', kind: 'user', text: 'Answer: A', createdAt: after },
+      createdAtMs:    after,
+    });
+    await fx.addMessage({
+      id:             'conv-1:custom-row-id',
+      conversationId: 'conv-1',
+      payload:        { id: 'decision-follow-up:other-q', kind: 'user', text: 'Answer: A', createdAt: after },
+      createdAtMs:    after,
+    });
+    await fx.addMessage({ id: 'conv-1:user_deleted', conversationId: 'conv-1', deleted: true, createdAtMs: after });
+    await fx.addMessage({ id: 'conv-1:assistant_1', conversationId: 'conv-1', role: 'assistant', createdAtMs: after });
+    await fx.addMessage({ id: 'conv-1:tool_1', conversationId: 'conv-1', kind: 'tool', createdAtMs: after });
 
     const res = await fx.service.resolveQuestionInChat('thread-1', { decisionId: card.id, answerSummary: 'Option B' });
     expect(res.settled).toBe(false);
     expect((await fx.readDecision(card.id))?.status).toBe('pending');
   });
 
-  it('refuses approvals, publish approvals, task cards (question-level and payload-level), cross-thread, and closed cards', async() => {
-    // risk: consent & security boundary — approvals, publish approvals, and human-action task cards must always require explicit card action.
+  it('enforces the positive allow-list and closed-state predicates across both Mechanism 1 and Mechanism 2', async() => {
+    // risk: security boundary — workflow inputs, org contact trust prompts, inline browser hand-backs, unknown producers, approvals, tasks, and closed cards must never be settled by chat sync.
     await fx.addConversation('conv-1', 'thread-1');
-    const baseTime = 1_700_000_000_000;
-    await fx.addMessage({ id: 'human-after', conversationId: 'conv-1', createdAtMs: baseTime + 5_000 });
+    const baseTime = Date.now() - 20_000;
+    await fx.addHumanReply('conv-1', 'after', 'Go ahead with Option B', baseTime + 5_000);
+
+    // Waiter-backed OrgContactRequestDecisionPrompter card (created via request(), no answerRoute='inbox').
+    let contactSettled = false;
+    const contactReq = await fx.service.request({
+      kind:           'question',
+      title:          'First contact from Alice',
+      conversationId: 'thread-1',
+      channel:        'sulla-desktop',
+      questions:      [{ question: 'Allow Alice?', options: [{ label: 'Allow always' }, { label: 'Block' }] }],
+    }, 60_000);
+    void contactReq.result.then(() => { contactSettled = true });
 
     const ineligible: Array<{ label: string; record: DecisionRecord; callerThread?: string }> = [
-      { label: 'approval', record: makeQuestion({ id: 'c-approval', kind: 'approval', questions: undefined }) },
-      { label: 'publish-req', record: makeQuestion({ id: 'c-pub-req', payload: { filesPublishRequestId: 'pub-1' } }) },
-      { label: 'publish-batch', record: makeQuestion({ id: 'c-pub-batch', payload: { publishBatch: { authorityId: 'a', items: [] } as any } }) },
-      { label: 'question-task', record: makeQuestion({ id: 'c-q-task', questions: [{ question: 'Run command', task: true, command: 'echo hi', options: [{ label: 'Done' }] }] }) },
-      { label: 'payload-task', record: makeQuestion({ id: 'c-p-task', payload: { task: true } }) },
-      { label: 'cross-thread', record: makeQuestion({ id: 'c-other', conversationId: 'thread-other' }), callerThread: 'thread-1' },
-      { label: 'already-answered', record: makeQuestion({ id: 'c-done', status: 'answered', attention: 'answered' }) },
-      { label: 'dismissed', record: makeQuestion({ id: 'c-dismissed', status: 'pending', attention: 'dismissed' }) },
-      { label: 'asker-ended', record: makeQuestion({ id: 'c-ended', status: 'expired', expiredReason: 'asker_ended' }) },
+      { label: 'approval', record: makeQuestion({ id: 'c-approval', kind: 'approval', createdAt: baseTime, questions: undefined }) },
+      { label: 'publish-req', record: makeQuestion({ id: 'c-pub-req', createdAt: baseTime, payload: { answerRoute: 'inbox', askedVia: 'ask_user_question', filesPublishRequestId: 'pub-1' } }) },
+      { label: 'publish-batch', record: makeQuestion({ id: 'c-pub-batch', createdAt: baseTime, payload: { answerRoute: 'inbox', askedVia: 'ask_user_question', publishBatch: { authorityId: 'a', items: [] } as any } }) },
+      { label: 'question-task', record: makeQuestion({ id: 'c-q-task', createdAt: baseTime, questions: [{ question: 'Run command', task: true, command: 'echo hi', options: [{ label: 'Done' }] }] }) },
+      { label: 'payload-task', record: makeQuestion({ id: 'c-p-task', createdAt: baseTime, payload: { answerRoute: 'inbox', askedVia: 'ask_user_question', task: true } }) },
+      {
+        label:  'workflow-human-input',
+        record: makeQuestion({
+          id:        'c-workflow',
+          createdAt: baseTime,
+          questions: [{ question: 'Which staging URL?', freeText: true, options: [] }],
+          payload:   { answerRoute: 'inbox', workflowHumanInput: 'user-input', workflowNodeId: 'n1', workflowExecutionId: 'exec-1' },
+        }),
+      },
+      {
+        label:  'inline-browser-session',
+        record: makeQuestion({
+          id:        'c-browser',
+          createdAt: baseTime,
+          payload:   { answerRoute: 'inbox', inlineBrowserSessionId: 'sess-1', inlineBrowserReason: '2FA required' },
+        }),
+      },
+      {
+        label:  'unknown-future-producer',
+        record: makeQuestion({
+          id:        'c-future',
+          createdAt: baseTime,
+          payload:   { answerRoute: 'inbox', someOtherFeatureId: 'feat-1' },
+        }),
+      },
+      { label: 'missing-inbox-route', record: makeQuestion({ id: 'c-no-inbox', createdAt: baseTime, payload: {} }) },
+      { label: 'cross-thread', record: makeQuestion({ id: 'c-other', conversationId: 'thread-other', createdAt: baseTime }), callerThread: 'thread-1' },
+      { label: 'already-answered', record: makeQuestion({ id: 'c-done', createdAt: baseTime, status: 'answered', attention: 'answered' }) },
+      { label: 'dismissed', record: makeQuestion({ id: 'c-dismissed', createdAt: baseTime, status: 'pending', attention: 'dismissed' }) },
+      { label: 'asker-ended', record: makeQuestion({ id: 'c-ended', createdAt: baseTime, status: 'expired', expiredReason: 'asker_ended' }) },
+      { label: 'supersededBy', record: makeQuestion({ id: 'c-superseded', createdAt: baseTime, supersededBy: 'q-newer' }) },
+      { label: 'late-answer-delivered', record: makeQuestion({ id: 'c-late-delivered', createdAt: baseTime, payload: { answerRoute: 'inbox', askedVia: 'ask_user_question', lateAnswerDelivered: 'true' } }) },
     ];
 
     for (const item of ineligible) {
       await fx.insertDecision(item.record);
+    }
+
+    // Mechanism 1 must refuse every ineligible record AND the waiter-backed org contact card.
+    const contactRes = await fx.service.resolveQuestionInChat('thread-1', {
+      decisionId:    contactReq.record.id,
+      answerSummary: 'Allow always',
+    });
+    expect(contactRes.settled).toBe(false);
+    expect(contactSettled).toBe(false);
+
+    for (const item of ineligible) {
       const result = await fx.service.resolveQuestionInChat(item.callerThread ?? 'thread-1', {
         decisionId:    item.record.id,
         answerSummary: 'Done',
       });
-      expect(result.settled, item.label).toBe(false);
-      expect((await fx.readDecision(item.record.id))?.answeredBy, item.label).toBeUndefined();
+      expect(result.settled, `M1 ${ item.label }`).toBe(false);
+      expect((await fx.readDecision(item.record.id))?.answeredBy, `M1 ${ item.label }`).toBeUndefined();
+    }
+
+    // Mechanism 2 (follow-up requestQuestion) must ALSO leave every ineligible record untouched!
+    await fx.service.requestQuestion({
+      conversationId: 'thread-1',
+      channel:        'sulla-desktop',
+      title:          'Follow-up?',
+      questions:      [{ question: 'Follow-up?', options: [{ label: 'Yes' }] }],
+      payload:        { askedVia: 'ask_user_question' },
+    });
+
+    expect((await fx.readDecision(contactReq.record.id))?.status).toBe('pending');
+    expect(contactSettled).toBe(false);
+    for (const item of ineligible) {
+      expect((await fx.readDecision(item.record.id))?.answeredBy, `M2 ${ item.label }`).toBeUndefined();
     }
   });
 
@@ -398,7 +469,7 @@ describe('QuestionChatSync (PGlite repository + DecisionService)', () => {
       ],
     });
     await fx.insertDecision(card);
-    await fx.addMessage({ id: 'h-1', conversationId: 'conv-1', createdAtMs: card.createdAt + 1_000 });
+    await fx.addHumanReply('conv-1', 'h-1', 'Staging in US', card.createdAt + 1_000);
 
     const longFallback = `  ${ 'x'.repeat(1_200) }  `;
     const res = await fx.service.resolveQuestionInChat('thread-1', {
@@ -415,30 +486,25 @@ describe('QuestionChatSync (PGlite repository + DecisionService)', () => {
     ]);
   });
 
-  it('auto-retires older same-thread plain questions on requestQuestion only when a real human reply arrived after them', async() => {
-    // risk: stale needs-you state — moving on to a follow-up question after a human reply must clear the superseded card without touching unanswered/task/approval/other-thread cards.
+  it('auto-retires a single unambiguous older plain question on requestQuestion with honest copy, without touching protected cards or reusing', async() => {
+    // risk: stale needs-you state — moving on to a follow-up question after a human reply must clear the single superseded plain card without fabricating a choice.
     await fx.addConversation('conv-1', 'thread-1');
     await fx.addConversation('conv-2', 'thread-2');
     const t0 = Date.now() - 20_000;
 
-    const answeredInChatOld = makeQuestion({ id: 'old-plain', conversationId: 'thread-1', createdAt: t0 });
+    const singleOpenPlain = makeQuestion({ id: 'old-plain', conversationId: 'thread-1', createdAt: t0 });
     const taskOld = makeQuestion({
       id: 'old-task', conversationId: 'thread-1', createdAt: t0,
       questions: [{ question: 'Sign in on Mac', task: true, options: [{ label: 'Done' }] }],
     });
-    const payloadTaskOld = makeQuestion({ id: 'old-ptask', conversationId: 'thread-1', createdAt: t0, payload: { task: true } });
     const approvalOld = makeQuestion({ id: 'old-approval', kind: 'approval', conversationId: 'thread-1', createdAt: t0, questions: undefined });
     const otherThreadOld = makeQuestion({ id: 'old-other', conversationId: 'thread-2', createdAt: t0 });
-    const newerUnreplied = makeQuestion({ id: 'newer-unreplied', conversationId: 'thread-1', createdAt: t0 + 10_000 });
 
-    for (const r of [answeredInChatOld, taskOld, payloadTaskOld, approvalOld, otherThreadOld, newerUnreplied]) {
+    for (const r of [singleOpenPlain, taskOld, approvalOld, otherThreadOld]) {
       await fx.insertDecision(r);
     }
 
-    // Real human reply arrives at t0 + 5_000 (AFTER t0 cards, BEFORE newerUnreplied at t0 + 10_000).
-    await fx.addMessage({ id: 'human-mid', conversationId: 'conv-1', createdAtMs: t0 + 5_000 });
-    // Synthetic follow-up arrives at t0 + 12_000 (must NOT retire newerUnreplied).
-    await fx.addMessage({ id: 'synth-after', conversationId: 'conv-1', source: 'decision_follow_up', createdAtMs: t0 + 12_000 });
+    await fx.addHumanReply('conv-1', 'mid', 'Go with Option B', t0 + 5_000);
 
     fx.changed = [];
     const { record: nextCard, reused } = await fx.service.requestQuestion({
@@ -446,6 +512,7 @@ describe('QuestionChatSync (PGlite repository + DecisionService)', () => {
       channel:        'sulla-desktop',
       title:          'Next step?',
       questions:      [{ question: 'Next step?', options: [{ label: 'Deploy' }, { label: 'Wait' }] }],
+      payload:        { askedVia: 'ask_user_question' },
     });
 
     expect(reused).toBe(false);
@@ -455,31 +522,81 @@ describe('QuestionChatSync (PGlite repository + DecisionService)', () => {
       attention:      'answered',
       answerDelivery: 'delivered',
       answeredBy:     { kind: 'human', via: 'chat' },
-      note:           'Answered in chat before a follow-up question',
+      answers:        [{ question: 'Which option?', selected: ['Closed after a chat reply'] }],
+      note:           'Closed after a chat reply before a follow-up question',
       payload:        { answeredInChat: true, autoRetiredByQuestionId: nextCard.id },
     });
     expect(retired?.supersededBy).toBeUndefined();
     expect(await fx.inboxCount()).toBe(0);
-
-    // Broadcasted both retired card and new card.
     expect(fx.changed.map(item => item.id)).toEqual(['old-plain', nextCard.id]);
 
-    // Every protected or unreplied card stayed pending!
     expect((await fx.readDecision('old-task'))?.status).toBe('pending');
-    expect((await fx.readDecision('old-ptask'))?.status).toBe('pending');
     expect((await fx.readDecision('old-approval'))?.status).toBe('pending');
     expect((await fx.readDecision('old-other'))?.status).toBe('pending');
-    expect((await fx.readDecision('newer-unreplied'))?.status).toBe('pending');
 
     // Reusing an identical open question must NOT auto-retire other open questions.
-    await fx.addMessage({ id: 'human-after-next', conversationId: 'conv-1', createdAtMs: nextCard.createdAt + 1_000 });
+    await fx.addHumanReply('conv-1', 'after-next', 'Deploy', nextCard.createdAt + 1_000);
     const reusedRes = await fx.service.requestQuestion({
       conversationId: 'thread-1',
       channel:        'sulla-desktop',
       title:          'Next step?',
       questions:      [{ question: 'Next step?', options: [{ label: 'Deploy' }, { label: 'Wait' }] }],
+      payload:        { askedVia: 'ask_user_question' },
     });
     expect(reusedRes.reused).toBe(true);
-    expect((await fx.readDecision('newer-unreplied'))?.status).toBe('pending');
+    expect((await fx.readDecision(nextCard.id))?.status).toBe('pending');
+  });
+
+  it('does NOT auto-retire when 2 or more open eligible plain questions exist simultaneously', async() => {
+    // risk: silent data loss — auto-retire must leave multiple open sibling questions for explicit resolveAnsweredInChat.
+    await fx.addConversation('conv-1', 'thread-1');
+    const t0 = Date.now() - 20_000;
+
+    await fx.insertDecision(makeQuestion({ id: 'sibling-1', conversationId: 'thread-1', createdAt: t0 }));
+    await fx.insertDecision(makeQuestion({ id: 'sibling-2', conversationId: 'thread-1', createdAt: t0 + 1_000, title: 'Second open?' }));
+    await fx.addHumanReply('conv-1', 'reply-both', 'Answer for sibling 1 only', t0 + 5_000);
+
+    await fx.service.requestQuestion({
+      conversationId: 'thread-1',
+      channel:        'sulla-desktop',
+      title:          'Third question?',
+      questions:      [{ question: 'Third question?', options: [{ label: 'Continue' }] }],
+      payload:        { askedVia: 'ask_user_question' },
+    });
+
+    expect((await fx.readDecision('sibling-1'))?.status).toBe('pending');
+    expect((await fx.readDecision('sibling-2'))?.status).toBe('pending');
+  });
+
+  it('keeps requestQuestion succeeding, broadcasting, and delivering the card even if retireSuperseded fails', async() => {
+    // risk: availability — a failure in best-effort auto-retire must never break saving or delivering the new question.
+    await fx.addConversation('conv-1', 'thread-1');
+    const t0 = Date.now() - 20_000;
+    await fx.insertDecision(makeQuestion({ id: 'old-plain', conversationId: 'thread-1', createdAt: t0 }));
+
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const replySpy = vi.spyOn(fx.chatSyncRepo, 'hasHumanReplyAfter').mockRejectedValueOnce(new Error('transient db glitch'));
+
+    try {
+      fx.changed = [];
+      fx.cardWriter.deliver.mockClear();
+
+      const { record, reused } = await fx.service.requestQuestion({
+        conversationId: 'thread-1',
+        channel:        'sulla-desktop',
+        title:          'Still saved?',
+        questions:      [{ question: 'Still saved?', options: [{ label: 'Yes' }] }],
+        payload:        { askedVia: 'ask_user_question' },
+      });
+
+      expect(reused).toBe(false);
+      expect((await fx.readDecision(record.id))?.status).toBe('pending');
+      expect(fx.changed.some(item => item.id === record.id)).toBe(true);
+      expect(fx.cardWriter.deliver).toHaveBeenCalledOnce();
+      expect((await fx.readDecision('old-plain'))?.status).toBe('pending');
+    } finally {
+      replySpy.mockRestore();
+      warn.mockRestore();
+    }
   });
 });

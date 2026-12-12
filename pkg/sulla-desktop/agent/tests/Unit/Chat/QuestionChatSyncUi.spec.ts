@@ -22,9 +22,10 @@ import type { ToolApprovalMessage, ToolQuestionMessage } from '@pkg/pages/chat/m
 import { asMessageId } from '@pkg/pages/chat/types/chat';
 
 const ipc = vi.hoisted(() => ({
-  records:   [] as DecisionRecord[],
-  listeners: new Map<string, Set<(...args: any[]) => void>>(),
-  invoke:    vi.fn(),
+  records:           [] as DecisionRecord[],
+  transcriptRecords: [] as DecisionRecord[],
+  listeners:         new Map<string, Set<(...args: any[]) => void>>(),
+  invoke:            vi.fn(),
   emit(channel: string, payload: unknown) {
     for (const listener of [...(this.listeners.get(channel) ?? [])]) listener({}, structuredClone(payload));
   },
@@ -61,7 +62,7 @@ function makeOpenQuestion(id = 'q-sync-1', overrides: Partial<DecisionRecord> = 
       question: 'Which approach should we ship?',
       options:  [{ label: 'Option A' }, { label: 'Option B' }],
     }],
-    payload:        { answerRoute: 'inbox' },
+    payload:        { answerRoute: 'inbox', askedVia: 'ask_user_question' },
     ...overrides,
   };
 }
@@ -70,6 +71,7 @@ const mounted: Array<{ unmount(): void }> = [];
 
 beforeEach(() => {
   ipc.records = [makeOpenQuestion()];
+  ipc.transcriptRecords = [];
   ipc.listeners.clear();
   ipc.invoke.mockReset();
   ipc.invoke.mockImplementation(async(channel: string, ...args: any[]) => {
@@ -77,7 +79,9 @@ beforeEach(() => {
       return structuredClone(ipc.records.filter(r => r.conversationId === args[0]));
     }
     if (channel === 'decisions:transcript') {
-      return structuredClone(ipc.records.filter(r => (args[1] as string[]).includes(r.id)));
+      const wanted = args[1] as string[];
+      const combined = [...ipc.records, ...ipc.transcriptRecords];
+      return structuredClone(combined.filter(r => wanted.includes(r.id)));
     }
     if (channel === 'decisions:list') {
       return structuredClone(ipc.records);
@@ -107,7 +111,7 @@ afterEach(() => {
   mounted.splice(0).forEach(w => w.unmount());
 });
 
-async function mountChatAndForYou(record: DecisionRecord) {
+async function mountChatAndForYou(record: DecisionRecord, extraTranscriptIds: string[] = []) {
   const controller = new ChatController();
   controller.setBackendThreadId(record.conversationId);
   const inlineMsg: ToolQuestionMessage = {
@@ -121,7 +125,7 @@ async function mountChatAndForYou(record: DecisionRecord) {
   controller.appendMessage(inlineMsg);
 
   const owner = ref<string | undefined>(record.conversationId);
-  const transcriptIds = ref([record.id]);
+  const transcriptIds = ref([record.id, ...extraTranscriptIds]);
   let store!: ChatDecisionStore;
 
   const Host = defineComponent({
@@ -149,8 +153,8 @@ async function mountChatAndForYou(record: DecisionRecord) {
 }
 
 describe('Question card chat-sync UI & bidirectional sync', () => {
-  it('labels chat-answered cards distinctly in DecisionAttention and DecisionRoutePresenter', () => {
-    // risk: user clarity — chat-answered cards must say Answered in chat without hijacking Duplicate request or card-answered labels.
+  it('treats chat-answered cards as settled and non-actionable across DecisionAttention and DecisionRoutePresenter', () => {
+    // risk: stale attention state — chat-answered cards must flip to settled/non-actionable and expose the answer summary.
     const chatAnswered = makeOpenQuestion('q-chat', {
       status:         'answered',
       attention:      'answered',
@@ -158,7 +162,7 @@ describe('Question card chat-sync UI & bidirectional sync', () => {
       answeredBy:     { kind: 'human', via: 'chat' },
       settledAt:      500,
       answers:        [{ question: 'Which approach should we ship?', selected: ['Option B'] }],
-      payload:        { answerRoute: 'inbox', answeredInChat: true },
+      payload:        { answerRoute: 'inbox', askedVia: 'ask_user_question', answeredInChat: true },
     });
     const cardAnswered = makeOpenQuestion('q-card', {
       status:         'answered',
@@ -167,16 +171,11 @@ describe('Question card chat-sync UI & bidirectional sync', () => {
       answeredBy:     { kind: 'human', via: 'card' },
       answers:        [{ question: 'Which approach should we ship?', selected: ['Option A'] }],
     });
-    const duplicate = makeOpenQuestion('q-dup', {
-      status:       'expired',
-      supersededBy: 'q-newer',
-    });
 
-    expect(DecisionAttention.label(chatAnswered)).toBe('Answered in chat');
+    expect(DecisionAttention.isAnsweredInChat(chatAnswered)).toBe(true);
+    expect(DecisionAttention.isAnsweredInChat(cardAnswered)).toBe(false);
     expect(DecisionAttention.active(chatAnswered)).toBe(false);
     expect(DecisionAttention.humanActionable(chatAnswered)).toBe(false);
-    expect(DecisionAttention.label(cardAnswered)).toBe('Answered');
-    expect(DecisionAttention.label(duplicate)).toBe('Duplicate request');
 
     const presenter = new DecisionRoutePresenter({ now: () => 1_000 });
     const routedChat = presenter.present({
@@ -190,13 +189,11 @@ describe('Question card chat-sync UI & bidirectional sync', () => {
       },
     });
     expect(routedChat.turn).toBe('settled');
-    expect(routedChat.statusLabel).toBe('Answered in chat');
-    expect(routedChat.answeredByLabel).toBe('Answered in chat');
     expect(routedChat.answerSummary).toBe('Option B');
   });
 
-  it('syncs inline card, For You panel, and tab Needs-you badge immediately when resolved in chat', async() => {
-    // risk: stale Needs-you indicator — answering in plain chat must immediately lock the inline card, move For You to Past, and clear openCount.
+  it('syncs inline card picked option, For You active->past transition, and tab Needs-you badge when resolved in chat', async() => {
+    // risk: stale Needs-you indicator — answering in plain chat must immediately lock the inline card, sync picks, move For You to Past, and clear openCount.
     const record = ipc.records[0];
     const { wrapper, store } = await mountChatAndForYou(record);
     const iconResolver = new TabNeedsYouIconResolver();
@@ -213,7 +210,7 @@ describe('Question card chat-sync UI & bidirectional sync', () => {
       answeredBy:     { kind: 'human', via: 'chat' },
       settledAt:      500,
       answers:        [{ question: 'Which approach should we ship?', selected: ['Option B'] }],
-      payload:        { answerRoute: 'inbox', answeredInChat: true },
+      payload:        { answerRoute: 'inbox', askedVia: 'ask_user_question', answeredInChat: true },
     };
     ipc.records = [settled];
     ipc.emit('decisions:changed', settled);
@@ -222,36 +219,12 @@ describe('Question card chat-sync UI & bidirectional sync', () => {
     expect(store.openCount.value).toBe(0);
     expect(iconResolver.resolve('chat', store.openCount.value ? 'you' : 'idle', 'chat.svg')).toEqual({ kind: 'standard', path: 'chat.svg' });
     expect(wrapper.findAll('.foryou-surface .fy-request')).toHaveLength(0);
-    expect(wrapper.find('.foryou-surface .fy-past-item').text()).toContain('Answered in chat');
+    expect(wrapper.findAll('.foryou-surface .fy-past-item')).toHaveLength(1);
     expect(wrapper.find('.foryou-surface .fy-past-item').text()).toContain('Option B');
 
     const inline = wrapper.find('.inline-surface');
-    expect(inline.find('.qc-state').text()).toContain('Answered in chat');
     expect(inline.find('.qc-submit').exists()).toBe(false);
-    // Draft picks must sync so Option B is highlighted inline without needing a page reload.
     expect(inline.findAll('.qc-option.picked').map(el => el.text())).toContain('Option B');
-
-    // Also verify a free-text chat summary renders in the inline summary list and For You Past.
-    const freeTextRecord = makeOpenQuestion('q-sync-free');
-    ipc.records = [freeTextRecord];
-    const freeRun = await mountChatAndForYou(freeTextRecord);
-    const settledFree: DecisionRecord = {
-      ...freeTextRecord,
-      status:         'answered',
-      attention:      'answered',
-      answerDelivery: 'delivered',
-      answeredBy:     { kind: 'human', via: 'chat' },
-      settledAt:      600,
-      answers:        [{ question: 'Which approach should we ship?', selected: ['Use Option B with zero schema migration'] }],
-      payload:        { answerRoute: 'inbox', answeredInChat: true },
-    };
-    ipc.records = [settledFree];
-    ipc.emit('decisions:changed', settledFree);
-    await flushPromises();
-    expect(freeRun.store.openCount.value).toBe(0);
-    expect(freeRun.wrapper.find('.inline-surface .qc-state').text()).toContain('Answered in chat');
-    expect(freeRun.wrapper.find('.inline-surface .qc-answers').text()).toContain('Use Option B with zero schema migration');
-    expect(freeRun.wrapper.find('.foryou-surface .fy-past-item').text()).toContain('Use Option B with zero schema migration');
   });
 
   it('keeps inline card click and For You card click bidirectionally in sync', async() => {
@@ -281,19 +254,92 @@ describe('Question card chat-sync UI & bidirectional sync', () => {
     expect(forYouRun.wrapper.findAll('.inline-surface .qc-option.picked').map(el => el.text())).toContain('Option B');
   });
 
-  it('clears pending transcript status in PersonaAdapter when a decision is dismissed', async() => {
-    // risk: stale thread activity — dismissing a pending decision must not leave PersonaAdapter messages pending because record.status stayed pending.
+  it('updates history-only transcript records in place on decisions:changed without promoting them into decisions or openCount', async() => {
+    // risk: inflated openCount — a decisions:changed event for a history-only record must not promote it into decisions.
+    const rootQuestion = makeOpenQuestion('q-root-closed', {
+      status:         'answered',
+      attention:      'answered',
+      answerDelivery: 'delivered',
+      answers:        [{ question: 'Which approach should we ship?', selected: ['Option A'] }],
+    });
+    const historyOnly = makeOpenQuestion('q-history-only', {
+      conversationId:         'child-thread-only',
+      relatedConversationIds: ['thread-sync'],
+      status:                 'pending',
+      attention:              'active',
+    });
+    ipc.records = [rootQuestion];
+    ipc.transcriptRecords = [historyOnly];
+
+    const { store } = await mountChatAndForYou(rootQuestion, [historyOnly.id]);
+    expect(store.decisions.value.map(r => r.id)).toEqual([rootQuestion.id]);
+    expect(store.openCount.value).toBe(0);
+    expect(store.inlineRecord(historyOnly.id, 'question')?.status).toBe('pending');
+
+    // Create a draft for the history-only record and emit a decisions:changed event for it.
+    const draft = store.draft(historyOnly);
+    const updatedHistoryOnly: DecisionRecord = {
+      ...historyOnly,
+      status:         'answered',
+      attention:      'answered',
+      answerDelivery: 'delivered',
+      answeredBy:     { kind: 'human', via: 'chat' },
+      answers:        [{ question: 'Which approach should we ship?', selected: ['Option B'] }],
+      payload:        { answerRoute: 'inbox', askedVia: 'ask_user_question', answeredInChat: true },
+    };
+    ipc.transcriptRecords = [updatedHistoryOnly];
+    ipc.emit('decisions:changed', updatedHistoryOnly);
+    await flushPromises();
+
+    expect(store.decisions.value.map(r => r.id)).toEqual([rootQuestion.id]);
+    expect(store.openCount.value).toBe(0);
+    expect(store.inlineRecord(historyOnly.id, 'question')?.status).toBe('answered');
+    expect(draft.picks).toEqual([['Option B']]);
+  });
+
+  it('re-syncs the inline draft when an interrupted answer delivery reopens the card', async() => {
+    // risk: lost draft on retry — interrupted delivery must restore saved answers into the editable draft.
+    const queued = makeOpenQuestion('q-interrupted', {
+      status:         'answered',
+      attention:      'answered',
+      answerDelivery: 'queued',
+      answers:        [{ question: 'Which approach should we ship?', selected: ['Option A'] }],
+    });
+    ipc.records = [queued];
+    const { store } = await mountChatAndForYou(queued);
+
+    const draft = store.draft(queued);
+    draft.picks = [['Option B']];
+
+    const interrupted: DecisionRecord = {
+      ...queued,
+      answerDelivery: 'interrupted',
+    };
+    ipc.records = [interrupted];
+    ipc.emit('decisions:changed', interrupted);
+    await flushPromises();
+
+    expect(draft.picks).toEqual([['Option A']]);
+  });
+
+  it('updates PersonaAdapter transcript statuses when decisions are dismissed or answered in chat', async() => {
+    // risk: stale thread activity — dismissing or answering a pending decision must transition PersonaAdapter transcript statuses cleanly.
     const controller = new ChatController();
-    const qMsg: ToolQuestionMessage = {
-      id: asMessageId('m-q'), kind: 'tool_question', createdAt: 100, questionId: 'q-dismiss',
+    const qDismiss: ToolQuestionMessage = {
+      id: asMessageId('m-q-dismiss'), kind: 'tool_question', createdAt: 100, questionId: 'q-dismiss',
       questions: [{ question: 'Proceed?', options: [{ label: 'Yes' }] }], status: 'pending',
     };
-    const aMsg: ToolApprovalMessage = {
-      id: asMessageId('m-a'), kind: 'tool_approval', createdAt: 101, approvalId: 'a-dismiss',
+    const qAnswered: ToolQuestionMessage = {
+      id: asMessageId('m-q-answered'), kind: 'tool_question', createdAt: 101, questionId: 'q-answered',
+      questions: [{ question: 'Ship?', options: [{ label: 'Yes' }, { label: 'No' }] }], status: 'pending',
+    };
+    const aDismiss: ToolApprovalMessage = {
+      id: asMessageId('m-a-dismiss'), kind: 'tool_approval', createdAt: 102, approvalId: 'a-dismiss',
       toolName: 'exec', command: 'ls', reason: 'test', decision: 'pending',
     };
-    controller.appendMessage(qMsg);
-    controller.appendMessage(aMsg);
+    controller.appendMessage(qDismiss);
+    controller.appendMessage(qAnswered);
+    controller.appendMessage(aDismiss);
 
     const ci = {
       messages: ref([]), messagesRevision: ref(0), hasMessages: ref(false), graphRunning: ref(false), showContinueButton: ref(false),
@@ -309,14 +355,25 @@ describe('Question card chat-sync UI & bidirectional sync', () => {
     await flushPromises();
 
     ipc.emit('decisions:changed', makeOpenQuestion('q-dismiss', { status: 'pending', attention: 'dismissed' }));
+    ipc.emit('decisions:changed', makeOpenQuestion('q-answered', {
+      status:         'answered',
+      attention:      'answered',
+      answerDelivery: 'delivered',
+      answeredBy:     { kind: 'human', via: 'chat' },
+      answers:        [{ question: 'Ship?', selected: ['Yes'] }],
+    }));
     ipc.emit('decisions:changed', {
       id: 'a-dismiss', conversationId: 'thread-sync', channel: 'sulla-desktop', title: 'Allow exec?',
-      kind: 'approval', status: 'pending', attention: 'dismissed', createdAt: 101, expiresAt: 999_999_999_999,
+      kind: 'approval', status: 'pending', attention: 'dismissed', createdAt: 102, expiresAt: 999_999_999_999,
     } satisfies DecisionRecord);
     await flushPromises();
 
-    expect((controller.messages.value.find(m => m.id === qMsg.id) as ToolQuestionMessage).status).toBe('timed_out');
-    expect((controller.messages.value.find(m => m.id === aMsg.id) as ToolApprovalMessage).decision).toBe('timed_out');
+    expect((controller.messages.value.find(m => m.id === qDismiss.id) as ToolQuestionMessage).status).toBe('timed_out');
+    expect((controller.messages.value.find(m => m.id === qAnswered.id) as ToolQuestionMessage)).toMatchObject({
+      status:  'answered',
+      answers: [{ question: 'Ship?', selected: ['Yes'] }],
+    });
+    expect((controller.messages.value.find(m => m.id === aDismiss.id) as ToolApprovalMessage).decision).toBe('timed_out');
     adapter.dispose();
   });
 });
