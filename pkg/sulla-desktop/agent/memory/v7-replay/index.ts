@@ -51,11 +51,11 @@ export type {
   V7ReplayTransaction,
 } from './V7ReplaySink';
 export {
-  BetterSqliteV7ReplayDatabaseFactory,
   V7ReplaySQLiteJournalRepository,
   CryptoV7ReplayJournalIdFactory,
 } from './Repositories/V7ReplaySQLiteJournalRepository';
 export type { V7ReplayJournalIdFactory } from './Repositories/V7ReplaySQLiteJournalRepository';
+export { BetterSqliteV7ReplayDatabaseFactory } from './Repositories/V7ReplaySqliteDatabase';
 export { V7ReplayJournalSchema } from './Repositories/V7ReplayJournalSchema';
 export type {
   V7ReplaySqliteDatabase,
