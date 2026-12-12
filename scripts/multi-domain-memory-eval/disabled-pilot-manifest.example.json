@@ -1,0 +1,19 @@
+{
+  "enabled": false,
+  "phase": "synthetic-pilot",
+  "frozen": false,
+  "pilotCorpusSha256": null,
+  "randomizationSeed": null,
+  "inputArtifactHashes": {},
+  "armSources": {
+    "historicalAgent": {
+      "status": "unavailable",
+      "reason": "Historical runtime model/tool/prompt identities and a traced original-path replay are unavailable."
+    },
+    "legacyRanker": null,
+    "v7": null,
+    "candidate": null
+  },
+  "gates": {},
+  "holdoutEnabled": false
+}

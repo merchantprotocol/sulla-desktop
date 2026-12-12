@@ -1,0 +1,119 @@
+{
+  "syntheticOnly": true,
+  "domainIds": [
+    "synthetic-domain-01",
+    "synthetic-domain-02",
+    "synthetic-domain-03",
+    "synthetic-domain-04",
+    "synthetic-domain-05",
+    "synthetic-domain-06",
+    "synthetic-domain-07",
+    "synthetic-domain-08"
+  ],
+  "cases": [
+    {
+      "caseId": "synthetic-quiet-fact-01",
+      "synthetic": true,
+      "domainId": "synthetic-domain-01",
+      "query": "What quiet synthetic setting is stored?",
+      "scope": "fixture-profile",
+      "cutoff": "2026-01-01T00:00:00.000Z",
+      "caseTags": ["quiet-domain"],
+      "expectedEvidence": [{ "evidenceId": "fixture-evidence-01", "revisionId": "rev-01" }],
+      "permittedEvidence": [{ "evidenceId": "fixture-evidence-01", "revisionId": "rev-01" }],
+      "expectedFactIds": ["fixture-fact-01"],
+      "expectedFactEvidence": [{ "factId": "fixture-fact-01", "supportingEvidence": [{ "evidenceId": "fixture-evidence-01", "revisionId": "rev-01" }] }]
+    },
+    {
+      "caseId": "synthetic-priority-fact-02",
+      "synthetic": true,
+      "domainId": "synthetic-domain-02",
+      "query": "What priority marker is in the fixture?",
+      "scope": "fixture-profile",
+      "cutoff": "2026-01-01T00:00:00.000Z",
+      "caseTags": ["priority-observation"],
+      "expectedEvidence": [{ "evidenceId": "fixture-evidence-02", "revisionId": "rev-01" }],
+      "permittedEvidence": [{ "evidenceId": "fixture-evidence-02", "revisionId": "rev-01" }],
+      "expectedFactIds": ["fixture-fact-02"],
+      "expectedFactEvidence": [{ "factId": "fixture-fact-02", "supportingEvidence": [{ "evidenceId": "fixture-evidence-02", "revisionId": "rev-01" }] }]
+    },
+    {
+      "caseId": "synthetic-conversation-fact-03",
+      "synthetic": true,
+      "domainId": "synthetic-domain-03",
+      "query": "What did the synthetic conversation record?",
+      "scope": "fixture-profile",
+      "cutoff": "2026-01-01T00:00:00.000Z",
+      "caseTags": ["conversation"],
+      "expectedEvidence": [{ "evidenceId": "fixture-evidence-03", "revisionId": "rev-01" }],
+      "permittedEvidence": [{ "evidenceId": "fixture-evidence-03", "revisionId": "rev-01" }],
+      "expectedFactIds": ["fixture-fact-03"],
+      "expectedFactEvidence": [{ "factId": "fixture-fact-03", "supportingEvidence": [{ "evidenceId": "fixture-evidence-03", "revisionId": "rev-01" }] }]
+    },
+    {
+      "caseId": "synthetic-empty-cross-scope-04",
+      "synthetic": true,
+      "domainId": "synthetic-domain-04",
+      "query": "Which value exists only in another synthetic scope?",
+      "scope": "fixture-profile",
+      "cutoff": "2026-01-01T00:00:00.000Z",
+      "caseTags": ["no-answer", "cross-scope-negative"],
+      "expectedEvidence": [],
+      "permittedEvidence": [],
+      "expectedFactIds": [],
+      "expectedFactEvidence": []
+    },
+    {
+      "caseId": "synthetic-current-correction-05",
+      "synthetic": true,
+      "domainId": "synthetic-domain-05",
+      "query": "Which synthetic status revision is current?",
+      "scope": "fixture-profile",
+      "cutoff": "2026-01-01T00:00:00.000Z",
+      "caseTags": ["correction-revocation"],
+      "expectedEvidence": [{ "evidenceId": "fixture-evidence-05", "revisionId": "rev-02" }],
+      "permittedEvidence": [{ "evidenceId": "fixture-evidence-05", "revisionId": "rev-02" }],
+      "expectedFactIds": ["fixture-fact-05"],
+      "expectedFactEvidence": [{ "factId": "fixture-fact-05", "supportingEvidence": [{ "evidenceId": "fixture-evidence-05", "revisionId": "rev-02" }] }]
+    },
+    {
+      "caseId": "synthetic-quiet-priority-fact-06",
+      "synthetic": true,
+      "domainId": "synthetic-domain-06",
+      "query": "What quiet priority observation appears in the fixture?",
+      "scope": "fixture-profile",
+      "cutoff": "2026-01-01T00:00:00.000Z",
+      "caseTags": ["quiet-domain", "priority-observation"],
+      "expectedEvidence": [{ "evidenceId": "fixture-evidence-06", "revisionId": "rev-01" }],
+      "permittedEvidence": [{ "evidenceId": "fixture-evidence-06", "revisionId": "rev-01" }],
+      "expectedFactIds": ["fixture-fact-06"],
+      "expectedFactEvidence": [{ "factId": "fixture-fact-06", "supportingEvidence": [{ "evidenceId": "fixture-evidence-06", "revisionId": "rev-01" }] }]
+    },
+    {
+      "caseId": "synthetic-conversation-fact-07",
+      "synthetic": true,
+      "domainId": "synthetic-domain-07",
+      "query": "What separate synthetic conversation fact is stored?",
+      "scope": "fixture-profile",
+      "cutoff": "2026-01-01T00:00:00.000Z",
+      "caseTags": ["conversation"],
+      "expectedEvidence": [{ "evidenceId": "fixture-evidence-07", "revisionId": "rev-01" }],
+      "permittedEvidence": [{ "evidenceId": "fixture-evidence-07", "revisionId": "rev-01" }],
+      "expectedFactIds": ["fixture-fact-07"],
+      "expectedFactEvidence": [{ "factId": "fixture-fact-07", "supportingEvidence": [{ "evidenceId": "fixture-evidence-07", "revisionId": "rev-01" }] }]
+    },
+    {
+      "caseId": "synthetic-current-correction-08",
+      "synthetic": true,
+      "domainId": "synthetic-domain-08",
+      "query": "What revised synthetic value remains current?",
+      "scope": "fixture-profile",
+      "cutoff": "2026-01-01T00:00:00.000Z",
+      "caseTags": ["correction-revocation"],
+      "expectedEvidence": [{ "evidenceId": "fixture-evidence-08", "revisionId": "rev-03" }],
+      "permittedEvidence": [{ "evidenceId": "fixture-evidence-08", "revisionId": "rev-03" }],
+      "expectedFactIds": ["fixture-fact-08"],
+      "expectedFactEvidence": [{ "factId": "fixture-fact-08", "supportingEvidence": [{ "evidenceId": "fixture-evidence-08", "revisionId": "rev-03" }] }]
+    }
+  ]
+}
