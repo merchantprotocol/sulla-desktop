@@ -29,6 +29,9 @@ for quarantine. The planner quarantines malformed shapes, unsafe numeric IDs,
 broken subject/evidence/correction links and cyclic subject/item chains; it
 orders valid parents before foreign-key dependents. Gap ID tokens are retained
 lexically, so an unsafe integer is quarantined without losing its source ID.
+Before canonical hashing, row scanning also quarantines decimal, exponent,
+non-finite-after-parse, and unsafe integer tokens so JavaScript number rounding
+cannot merge distinct source values. JSON parse errors use a content-free message.
 
 The current v7 `export_json()` does not include `sent` or `packs`; the replay
 plan surfaces both omissions instead of representing them as empty migrated
