@@ -3,19 +3,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import type { DynamicMemoryOptions } from './BaseLanguageModel';
 import * as childProcess from 'child_process';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 
-import {
-  BaseLanguageModel,
-  type ChatMessage,
-  type DynamicMemoryRequest,
-  type NormalizedResponse,
-  type StreamCallbacks,
-  FinishReason,
-  usageTokenTotal,
-} from './BaseLanguageModel';
+import { BaseLanguageModel, type ChatMessage, type NormalizedResponse, type StreamCallbacks, FinishReason, usageTokenTotal } from './BaseLanguageModel';
 import { VM_EXEC_ROUTE } from '../prompts/vmExecutionRoute';
 import {
   getProviderExecutionTransport,
@@ -49,11 +42,11 @@ import { resolveAgentIdentity } from '../utils/agentIdentity';
 import { SupportSessionPolicy } from '../services/SupportSessionPolicy';
 import { stageImagePaths, type ImageStager } from './providerImageStaging';
 import { providerSessionStore } from './providerSessionStore';
-import { DynamicMemoryTurn } from './DynamicMemoryTurn';
 import { bindLeaseToProcess, releaseLease } from './guestClaudeBridge';
 import { claudeCredentialResolver } from './credentials/ClaudeCredentialResolver';
 import { handleClaudeAuthFailure } from './credentials/ClaudeAuthFailureCoordinator';
 import { assertWorkerSubscription } from './workerSubscriptionGuard';
+import { redisClient } from '../database/RedisClient';
 import type { ProviderCliBridgeLease } from '../../vault-broker';
 import { firstRunTrace } from '@pkg/utils/firstRunTraceSink';
 import { prepareWorkerTurnPrompt } from '../tools/agents/workerMessaging';
@@ -205,11 +198,7 @@ const HANDOFF_CONFIRM_RETRIES = 3;
  * turn that actually stopped a held process is a handoff turn; nothing about
  * it outlives the turn, so a later ordinary turn's faults stay the provider's.
  */
-interface ClaudeTurnState {
-  handedOff: boolean;
-  dynamicMemoryResetApplied?: boolean;
-  dynamicMemoryRetrySeen?: boolean;
-}
+interface ClaudeTurnState { handedOff: boolean }
 
 /**
  * Wait for a held process to be fully stopped before its session is resumed:
@@ -268,10 +257,6 @@ export class ClaudeCodeService extends BaseLanguageModel {
     return true;
   }
 
-  override getDynamicMemorySupport(): 'fresh-only' {
-    return 'fresh-only';
-  }
-
   // conversationId → Claude session_id — in-memory cache backed by Redis.
   private sessions = new Map<string, string>();
   private readonly usageRecorder = new UsageRecorder(line => perf.log(line), recordAgentThreadTokenUsage);
@@ -291,82 +276,40 @@ export class ClaudeCodeService extends BaseLanguageModel {
   private lastStableContextHash = new Map<string, string>();
 
   private readonly SESSION_KEY_PREFIX = 'claude_code_session:';
+  private readonly SESSION_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
+  /**
+   * Redis key holding the hash of the stable platform/environment context last
+   * stamped into any conversation on this install. Subconscious output is not
+   * part of this tier; it travels only in the synthetic assistant message.
+   */
+  private readonly STABLE_CTX_KEY = 'claude_code_stable_ctx_hash';
 
-  private async sessionGeneration(convId: string, strict = false): Promise<number> {
-    return strict
-      ? providerSessionStore.getGenerationStrict(`dynamic-memory-session:${ convId }`)
-      : providerSessionStore.getGeneration(`dynamic-memory-session:${ convId }`);
-  }
-
-  private legacySessionKey(convId: string): string {
-    return convId;
-  }
-
-  private sessionKeyForGeneration(convId: string, generation: number, scoped: boolean): string {
-    if (!scoped && generation === 0) return this.legacySessionKey(convId);
-    const modelSuffix = this.launchModel() ? `@${ this.launchModel() }` : '';
-    const accountSuffix = this.accountId ? `@${ this.accountId }` : '';
-    const generationSuffix = generation ? `@g${ generation }` : '';
-    return `${ convId }${ modelSuffix }${ accountSuffix }${ generationSuffix }`;
-  }
-
-  private async sessionKey(convId: string, strict = false): Promise<string> {
-    const generation = await this.sessionGeneration(convId, strict);
-    return this.sessionKeyForGeneration(convId, generation, strict || generation > 0);
-  }
-
-  private async getSession(convId: string, sessionKey?: string): Promise<string | undefined> {
-    const key = sessionKey ?? await this.sessionKey(convId);
-    const cached = this.sessions.get(key);
+  private async getSession(convId: string): Promise<string | undefined> {
+    const cached = this.sessions.get(convId);
     if (cached) return cached;
     try {
-      const stored = await providerSessionStore.get(`${ this.SESSION_KEY_PREFIX }${ key }`);
+      const stored = await providerSessionStore.get(`${ this.SESSION_KEY_PREFIX }${ convId }`);
       if (stored) {
-        this.sessions.set(key, stored);
+        this.sessions.set(convId, stored);
         return stored;
       }
     } catch { /* Redis unavailable — start fresh session */ }
     return undefined;
   }
 
-  private async getSessionStrict(convId: string, sessionKey?: string): Promise<string | undefined> {
-    const key = sessionKey ?? await this.sessionKey(convId, true);
-    const cached = this.sessions.get(key);
-    if (cached) return cached;
-    const stored = await providerSessionStore.getStrict(`${ this.SESSION_KEY_PREFIX }${ key }`);
-    if (stored) this.sessions.set(key, stored);
-    return stored;
-  }
-
-  private async getDynamicMemorySession(convId: string, sessionKey: string, generation: number): Promise<string | undefined> {
-    const scoped = await this.getSessionStrict(convId, sessionKey);
-    if (scoped || generation > 0) return scoped;
-    const legacyKey = this.legacySessionKey(convId);
-    return legacyKey === sessionKey ? undefined : this.getSessionStrict(convId, legacyKey);
-  }
-
-  private async setSession(convId: string, sessionId: string, sessionKey?: string): Promise<void> {
-    const key = sessionKey ?? await this.sessionKey(convId);
-    this.sessions.set(key, sessionId);
+  private async setSession(convId: string, sessionId: string): Promise<void> {
+    this.sessions.set(convId, sessionId);
     try {
-      await providerSessionStore.set(`${ this.SESSION_KEY_PREFIX }${ key }`, sessionId);
+      await providerSessionStore.set(`${ this.SESSION_KEY_PREFIX }${ convId }`, sessionId);
     } catch { /* Durable store unavailable — session persists in memory only this run */ }
   }
 
-  private async deleteSession(convId: string, sessionKey?: string): Promise<void> {
-    const key = sessionKey ?? await this.sessionKey(convId);
-    this.sessions.delete(key);
+  private async deleteSession(convId: string): Promise<void> {
+    this.sessions.delete(convId);
     this.recallDedupe.reset(convId);
     try {
-      await providerSessionStore.delete(`${ this.SESSION_KEY_PREFIX }${ key }`);
+      await providerSessionStore.delete(`${ this.SESSION_KEY_PREFIX }${ convId }`);
     } catch { /* Durable store unavailable — non-fatal */ }
-  }
-
-  private async revokeSession(convId: string): Promise<void> {
-    for (const key of this.sessions.keys()) if (key === convId || key.startsWith(`${ convId }@`)) this.sessions.delete(key);
-    this.recallDedupe.reset(convId);
-    this.lastStableContextHash.delete(convId);
-    await providerSessionStore.revokeScope(`dynamic-memory-session:${ convId }`);
   }
 
   /** Resolve Claude auth through the shared precedence/account policy. */
@@ -607,7 +550,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
   override async chatStream(
     messages: ChatMessage[],
     callbacks: StreamCallbacks,
-    options: {
+    options: DynamicMemoryOptions & {
       signal?:         AbortSignal;
       conversationId?: string;
       profileId?:      string;
@@ -615,10 +558,9 @@ export class ClaudeCodeService extends BaseLanguageModel {
       state?:          BaseThreadState | any;
       /** Background-only CLI calls may opt out of internal process recovery. */
       disableCliRecovery?: boolean;
-      dynamicMemory?: DynamicMemoryRequest;
-      resetDynamicMemorySession?: boolean;
     } = {},
   ): Promise<NormalizedResponse | null> {
+    this.rejectUnsupportedDynamicMemory(options);
     const startTime = performance.now();
     const diagnostics = this.diagnostics.start('claude-code', options.state);
 
@@ -670,7 +612,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
       paragraphs.providerBoundary();
       callbacks.onMessageBoundary?.();
     };
-    const turn: ClaudeTurnState = { handedOff: false, dynamicMemoryRetrySeen: false };
+    const turn: ClaudeTurnState = { handedOff: false };
     const result = await diagnostics.execute(run => runWithCliFaultRecovery('Claude Code', attempt => {
       run.beginAttempt(attempt);
       attemptPodId = undefined;
@@ -684,10 +626,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
       canRetry: () => !toolStarted,
       podId:    () => attemptPodId,
       maxAttempts: options.disableCliRecovery ? 1 : undefined,
-      onRetry:  (error, attempt) => {
-        turn.dynamicMemoryRetrySeen = true;
-        run.retry(error, attempt);
-      },
+      onRetry:  (error, attempt) => run.retry(error, attempt),
     }));
     if (streamedText) result.text = streamedText;
     const response: NormalizedResponse = {
@@ -703,14 +642,6 @@ export class ClaudeCodeService extends BaseLanguageModel {
       },
     };
     await this.recordMeterableTokens(response, options.profileId, options.usageEventId, this.usageEventId(messages, options, this.getModel()));
-
-    if (options.dynamicMemory && result.dynamicMemoryPromptDelivered && !turn.dynamicMemoryRetrySeen && !options.signal?.aborted) {
-      const receipt = {
-        attemptId: options.dynamicMemory.attemptId,
-        revisions: options.dynamicMemory.revisions.map(({ id, revision }) => ({ id, revision })),
-      };
-      try { options.dynamicMemory.onDelivered(receipt) } catch { /* receipt observers cannot trigger a provider retry */ }
-    }
 
     return response;
   }
@@ -943,17 +874,29 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     //   - Resumed session: compare against the per-conversation hash we recorded
     //     earlier this session. Unchanged → skip (existing dedup). Changed →
     //     re-send, because a resumed session never re-receives the system prompt.
-    //   - Fresh session: always send the stable prefix. An install-global hash
-    //     cannot prove that this independent provider session received it.
-    //     Dynamic memory remains a separate synthetic assistant tail.
+    //   - Fresh session (new convId, empty per-conv hash): the system prompt has
+    //     already delivered the platform rules, so seed this
+    //     conversation's baseline from the install-global hash instead of
+    //     force-sending. Only send if the global hash is missing/stale (first
+    //     call, Redis down, or the content genuinely changed) — a safe fallback.
     const stableText = stableParts.join('\n\n');
     const stableHash = crypto.createHash('sha1').update(stableText).digest('hex');
 
-    const lastHash = this.lastStableContextHash.get(opts.convId);
-    if (opts.isNewSession || lastHash !== stableHash) {
+    let lastHash = this.lastStableContextHash.get(opts.convId);
+    if (lastHash === undefined && opts.isNewSession) {
+      try {
+        lastHash = (await redisClient.get(this.STABLE_CTX_KEY)) ?? undefined;
+      } catch { /* Redis unavailable → lastHash stays undefined → we send (safe) */ }
+    }
+    if (lastHash !== stableHash) {
       parts.push(stableText);
     }
     this.lastStableContextHash.set(opts.convId, stableHash);
+    // Keep the install-global "current stable hash" fresh so subsequent new
+    // sessions can dedup against it.
+    try {
+      await redisClient.set(this.STABLE_CTX_KEY, stableHash, this.SESSION_TTL_SECONDS);
+    } catch { /* Redis unavailable — non-fatal, we simply re-send next new session */ }
 
     if (parts.length === 0) return '';
     return `<sulla_context>\n${ parts.join('\n\n') }\n</sulla_context>`;
@@ -976,12 +919,10 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       state?: BaseThreadState;
       diagnosticRun?: ModelCliDiagnosticRun;
       onVaultPodId?: (podId?: string) => void;
-      dynamicMemory?: DynamicMemoryRequest;
-      resetDynamicMemorySession?: boolean;
     },
     retryWithoutSession = false,
     turn: ClaudeTurnState = { handedOff: false },
-  ): Promise<{ text: string; usage?: any; reportedModel?: string; dynamicMemoryPromptDelivered?: boolean }> {
+  ): Promise<{ text: string; usage?: any; reportedModel?: string }> {
     TurnHopTiming.mark(options.state, 'onActivity.Preparing your turn');
     TurnHopTiming.emitProviderStart(options.state, 'claude', messages.length);
     const runPhaseStart = Date.now();
@@ -1010,21 +951,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     }
     // Faults in a turn that had to stop a held process are Sulla's, not Claude's.
     const handoffFault = <E extends Error>(error: E): E => turn.handedOff && isCliFault(error) ? markSullaInternalFault(error) : error;
-    const explicitDynamicMemoryPath = Boolean(options.dynamicMemory || options.resetDynamicMemorySession);
-    if (options.resetDynamicMemorySession && !turn.dynamicMemoryResetApplied) {
-      await this.revokeSession(convId);
-      turn.dynamicMemoryResetApplied = true;
-    }
-    const sessionGeneration = await this.sessionGeneration(convId, explicitDynamicMemoryPath);
-    const providerSessionKey = this.sessionKeyForGeneration(convId, sessionGeneration, explicitDynamicMemoryPath || sessionGeneration > 0);
-    const existingSession = retryWithoutSession ? undefined
-      : options.dynamicMemory && !options.resetDynamicMemorySession ? await this.getDynamicMemorySession(convId, providerSessionKey, sessionGeneration)
-        : explicitDynamicMemoryPath ? undefined : await this.getSession(convId, providerSessionKey);
-    if (options.dynamicMemory && existingSession) {
-      throw new Error('Claude Code dynamic memory is fresh-only; revoke the retained session before delivering it.');
-    }
-    const requestMessages = explicitDynamicMemoryPath ? new DynamicMemoryTurn().prepare(messages, options.dynamicMemory) : messages;
-    if (explicitDynamicMemoryPath && !existingSession) this.lastStableContextHash.delete(convId);
+    const existingSession = retryWithoutSession ? undefined : await this.getSession(convId);
     markPhase('session');
     const transport = getProviderExecutionTransport();
     const initialTransportContext = await transport.context({
@@ -1045,11 +972,11 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     if (!existingSession) this.recallDedupe.reset(convId);
     const extractedPrompt = existingSession
       ? await stageImagePaths(
-        stage => this.extractLatestUserMessage(requestMessages, stage, text => this.recallDedupe.dedupe(convId, existingSession, text)),
+        stage => this.extractLatestUserMessage(messages, stage, text => this.recallDedupe.dedupe(convId, existingSession, text)),
         b => this.saveImageAttachment(b, initialTransportContext, attachmentRefs),
       )
-      : this.serializeFullTranscript(requestMessages);
-    if (existingSession) perf.log(`[RecallDedupe] convId=${ convId } beforeChars=${ this.extractLatestUserMessage(requestMessages).length } afterChars=${ extractedPrompt.length }`);
+      : this.serializeFullTranscript(messages);
+    if (existingSession) perf.log(`[RecallDedupe] convId=${ convId } beforeChars=${ this.extractLatestUserMessage(messages).length } afterChars=${ extractedPrompt.length }`);
 
     if (!extractedPrompt.trim()) {
       const roles = messages.map(m => m.role).join(',');
@@ -1252,7 +1179,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         try {
           const stdinPayload = `${ JSON.stringify({ type: 'user', message: { role: 'user', content: prompt } }) }\n`;
           proc.stdin.write(stdinPayload);
-          if (!explicitDynamicMemoryPath) transcriptRecorder.recordPrompt(stdinPayload, prompt, systemPromptContents);
+          transcriptRecorder.recordPrompt(stdinPayload, prompt, systemPromptContents);
         } catch { /* stdin already closed */ }
 
         // Heartbeat ticker — keeps the renderer (and routine canvas) informed
@@ -1336,7 +1263,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         const persistSession = async(): Promise<Error | null> => {
           if (!capturedSessionId) return null;
           try {
-            await this.setSession(convId, capturedSessionId, providerSessionKey);
+            await this.setSession(convId, capturedSessionId);
             return null;
           } catch (error) {
             return new CliFaultError('transport', 'Claude Code session state could not be persisted safely.', error, false);
@@ -1380,8 +1307,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         // prompt. Settling on that result failed the turn as "claude produced
         // no output" while the CLI went on to answer the real prompt unseen.
         let promptConsumed = false;
-        let dynamicMemoryPromptEchoed = false;
-        let dynamicMemoryResponseComplete = false;
         let textDeltaCount = 0;
         let firstTextDeltaAt = 0;
 
@@ -1735,7 +1660,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
 
           if (parsed.session_id) capturedSessionId = parsed.session_id;
           transcriptRecorder.setSessionId(capturedSessionId);
-          if (!explicitDynamicMemoryPath) transcriptRecorder.recordStdout(parsed);
+          transcriptRecorder.recordStdout(parsed);
 
           // Background-task bookkeeping. Once this turn has settled (the process
           // is held for background tasks), nobody owns the process's output any
@@ -1749,7 +1674,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           // Replay echo of a stdin message — a steer Claude just consumed.
           if (parsed.type === 'user' && parsed.isReplay) {
             const echoed = typeof parsed.message?.content === 'string' ? parsed.message.content : '';
-            if (options.dynamicMemory && echoed === prompt) dynamicMemoryPromptEchoed = true;
             const idx = steersInFlight.findIndex(s => s.content === echoed);
             if (!promptConsumed && idx < 0 && !echoed.trimStart().startsWith('<task-notification>')) {
               promptConsumed = true;
@@ -1771,7 +1695,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           // only that response's text; completed messages in the same CLI turn
           // are still valid and must remain in the reply history.
           if (parsed.type === 'system' && parsed.subtype === 'api_retry') {
-            if (options.dynamicMemory) turn.dynamicMemoryRetrySeen = true;
             if (promptConsumed && currentMessageCanRetry) {
               textCollected = currentMessageStartText;
               toolSinceText = currentMessageStartToolSinceText;
@@ -1959,12 +1882,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             const resultFallback = !parsed.is_error && typeof parsed.result === 'string' && !textCollected;
             perf.log(`[StreamHop:Claude] convId=${ convId } promptConsumed=${ promptConsumed } textDeltaCount=${ textDeltaCount } firstTextDeltaMs=${ firstTextDeltaAt ? firstTextDeltaAt - runStartedAt : -1 } resultFallback=${ resultFallback } ignoredPrePromptResult=false`);
             sawTerminalResult = true;
-            if (options.dynamicMemory && !parsed.is_error) {
-              const completionHints = [parsed.stop_reason, parsed.finish_reason, parsed.status, parsed.incomplete_details?.reason]
-                .filter((value): value is string => typeof value === 'string').join(' ').toLowerCase();
-              dynamicMemoryResponseComplete = !parsed.incomplete_details &&
-                !/incomplete|max[_ -]?tokens?|length|failed|error|abort|cancel|interrupt/.test(completionHints);
-            }
             lastUsage = parsed.usage;
             // Perf summary: split the run into tool-execution time vs the rest
             // (model generation + CLI overhead). Directly answers "is it the
@@ -2078,7 +1995,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           closeSteering();
           options.signal?.removeEventListener('abort', onAbort);
           if (holding) endHold();
-          if (capturedSessionId) this.setSession(convId, capturedSessionId, providerSessionKey).catch(() => {});
+          if (capturedSessionId) this.setSession(convId, capturedSessionId).catch(() => {});
           if (!settled) {
             settled = true;
             const retrySafe = toolEvents.pendingCount === 0 && !unresolvedTool;
@@ -2182,7 +2099,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           stopHeartbeat();
           stopStallWatchdog();
           options.signal?.removeEventListener('abort', onAbort);
-          if (capturedSessionId) this.setSession(convId, capturedSessionId, providerSessionKey).catch(() => {});
+          if (capturedSessionId) this.setSession(convId, capturedSessionId).catch(() => {});
           backgroundHolds.get(convId)?.().catch(() => { /* already logged */ });
           backgroundHolds.set(convId, onNextTurn);
           holdTimer = setTimeout(() => {
@@ -2192,13 +2109,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           }, BACKGROUND_TASK_MAX_HOLD_MS);
           holdTimer.unref?.();
           log.log(`[ClaudeCodeService] runClaude ok: ${ textCollected.length } chars, session=${ capturedSessionId ?? '(none)' } (${ bgTracker.liveTaskCount } background task(s) still live — holding proc until they finish)`);
-          resolve({
-            text: textCollected,
-            usage: lastUsage,
-            reportedModel,
-            dynamicMemoryPromptDelivered: Boolean(options.dynamicMemory && dynamicMemoryPromptEchoed &&
-              dynamicMemoryResponseComplete && !turn.dynamicMemoryRetrySeen),
-          });
+          resolve({ text: textCollected, usage: lastUsage, reportedModel });
         };
 
         const onProcClose = async(code: number | null, signal: NodeJS.Signals | null) => {
@@ -2254,9 +2165,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           // Session locked or missing — drop the cached id and retry once with a
           // fresh session so the user doesn't see a dead-end error.
           if (sessionInUse && !retryWithoutSession) {
-            if (options.dynamicMemory) turn.dynamicMemoryRetrySeen = true;
             options.diagnosticRun?.retry(new CliFaultError('process_exit', 'Claude session resume retry'));
-            this.deleteSession(convId, providerSessionKey).then(() => this.runClaude(messages, callbacks, options, true, turn)).then(
+            this.deleteSession(convId).then(() => this.runClaude(messages, callbacks, options, true, turn)).then(
               r => resolve(r),
               reject,
             ).catch(reject);
@@ -2264,7 +2174,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           }
 
           if (capturedSessionId) {
-            this.setSession(convId, capturedSessionId, providerSessionKey).catch(() => {});
+            this.setSession(convId, capturedSessionId).catch(() => {});
           }
 
           if (errored) {
@@ -2308,13 +2218,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           }
 
           log.log(`[ClaudeCodeService] runClaude ok: ${ textCollected.length } chars, session=${ capturedSessionId ?? '(none)' }`);
-          resolve({
-            text: textCollected,
-            usage: lastUsage,
-            reportedModel,
-            dynamicMemoryPromptDelivered: Boolean(options.dynamicMemory && dynamicMemoryPromptEchoed &&
-              dynamicMemoryResponseComplete && !turn.dynamicMemoryRetrySeen),
-          });
+          resolve({ text: textCollected, usage: lastUsage, reportedModel });
         };
         proc.on('close', onProcClose);
       });

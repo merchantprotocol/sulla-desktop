@@ -34,7 +34,6 @@ interface SessionEntry {
 
 interface SessionFile {
   entries: Record<string, SessionEntry>;
-  generations?: Record<string, number>;
 }
 
 export interface SessionCache {
@@ -80,8 +79,8 @@ export class ProviderSessionStore {
     if (!entry) return undefined;
     const now = this.now();
     if (typeof entry.sessionId !== 'string' || !Number.isFinite(entry.expiresAt) || entry.expiresAt <= now) {
-      await this.mutate(file => {
-        if (!file.entries[key] || file.entries[key].expiresAt <= now) delete file.entries[key];
+      await this.mutate((entries) => {
+        if (!entries[key] || entries[key].expiresAt <= now) delete entries[key];
       });
       return undefined;
     }
@@ -91,47 +90,12 @@ export class ProviderSessionStore {
     return entry.sessionId;
   }
 
-  /**
-   * Strict lookup for a caller that must prove no retained provider session
-   * exists before sending request-local context. Redis failure is not treated
-   * as proof that the session is absent.
-   */
-  async getStrict(key: string): Promise<string | undefined> {
-    const file = await this.readFileStrict();
-
-    const cached = await this.cache.get(key);
-    if (cached) return cached;
-
-    const entry = file.entries[key];
-    if (!entry) return undefined;
-    const now = this.now();
-    if (typeof entry.sessionId !== 'string' || !Number.isFinite(entry.expiresAt) || entry.expiresAt <= now) {
-      return undefined;
-    }
-    return entry.sessionId;
-  }
-
-  async getGeneration(scopeKey: string): Promise<number> {
-    const file = await this.readFile();
-    const fileGeneration = this.fileGeneration(file, scopeKey);
-    try {
-      const cached = await this.cache.get(this.generationCacheKey(scopeKey));
-      return Math.max(fileGeneration, this.cacheGeneration(cached));
-    } catch { return fileGeneration }
-  }
-
-  async getGenerationStrict(scopeKey: string): Promise<number> {
-    const file = await this.readFileStrict();
-    const cached = await this.cache.get(this.generationCacheKey(scopeKey));
-    return Math.max(this.fileGeneration(file, scopeKey), this.cacheGeneration(cached));
-  }
-
   async set(key: string, sessionId: string): Promise<void> {
     const now = this.now();
     const ttlSeconds = this.ttlFor(key);
     await Promise.all([
-      this.mutate(file => {
-        file.entries[key] = { sessionId, updatedAt: now, expiresAt: now + ttlSeconds * 1_000 };
+      this.mutate(entries => {
+        entries[key] = { sessionId, updatedAt: now, expiresAt: now + ttlSeconds * 1_000 };
       }),
       this.cache.set(key, sessionId, ttlSeconds).catch(() => undefined),
     ]);
@@ -143,77 +107,23 @@ export class ProviderSessionStore {
 
   async delete(key: string): Promise<void> {
     await Promise.all([
-      this.mutate(file => delete file.entries[key]),
+      this.mutate(entries => delete entries[key]),
       this.cache.del(key).catch(() => undefined),
     ]);
   }
 
-  /** Advances a durable conversation-wide epoch so old model/account mappings cannot be resumed. */
-  async revokeScope(scopeKey: string): Promise<number> {
-    const cachedGeneration = await this.getGenerationStrict(scopeKey);
-    return this.mutate(file => {
-      file.generations ??= {};
-      const nextGeneration = Math.max(this.fileGeneration(file, scopeKey), cachedGeneration) + 1;
-      file.generations[scopeKey] = nextGeneration;
-      return nextGeneration;
-    }, async(nextGeneration) => {
-      const cacheKey = this.generationCacheKey(scopeKey);
-      await this.cache.set(cacheKey, String(nextGeneration));
-      if (await this.cache.get(cacheKey) !== String(nextGeneration)) {
-        throw new Error('Provider session scope revocation could not be verified.');
-      }
-    }, true);
-  }
-
-  private generationCacheKey(scopeKey: string): string {
-    return `sulla_provider_session_generation:${ scopeKey }`;
-  }
-
-  private fileGeneration(file: SessionFile, scopeKey: string): number {
-    const generation = file.generations?.[scopeKey] ?? 0;
-    if (!Number.isSafeInteger(generation) || generation < 0) throw new Error('Provider session generation is invalid.');
-    return generation;
-  }
-
-  private cacheGeneration(value: string | null): number {
-    if (value === null) return 0;
-    const generation = Number(value);
-    if (!Number.isSafeInteger(generation) || generation < 0) throw new Error('Provider session generation cache is invalid.');
-    return generation;
-  }
-
   private async readFile(): Promise<SessionFile> {
     try {
-      return await this.readFileStrict();
-    } catch {
-      return { entries: {}, generations: {} };
-    }
-  }
-
-  private async readFileStrict(): Promise<SessionFile> {
-    try {
       const parsed = JSON.parse(await fs.readFile(this.filePath, 'utf8')) as Partial<SessionFile>;
-      if (parsed.generations !== undefined && (!parsed.generations || typeof parsed.generations !== 'object' || Array.isArray(parsed.generations))) {
-        throw new Error('Provider session generation data is invalid.');
-      }
-      return {
-        entries: parsed.entries && typeof parsed.entries === 'object' && !Array.isArray(parsed.entries) ? parsed.entries : {},
-        generations: parsed.generations ?? {},
-      };
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return { entries: {}, generations: {} };
-      throw error;
+      return { entries: parsed.entries && typeof parsed.entries === 'object' ? parsed.entries : {} };
+    } catch {
+      return { entries: {} };
     }
   }
 
-  private async mutate<T>(
-    change: (file: SessionFile) => T,
-    afterPersist?: (result: T) => Promise<void>,
-    strictRead = false,
-  ): Promise<T> {
+  private async mutate(change: (entries: Record<string, SessionEntry>) => void): Promise<void> {
     const operation = mutationQueue.then(async() => {
-      const file = strictRead ? await this.readFileStrict() : await this.readFile();
-      file.generations ??= {};
+      const file = await this.readFile();
       const now = this.now();
       for (const [key, entry] of Object.entries(file.entries)) {
         if (!entry || typeof entry.sessionId !== 'string' || !Number.isFinite(entry.expiresAt) ||
@@ -222,23 +132,21 @@ export class ProviderSessionStore {
         // 7-day expiry; age them out by their last update instead.
         else if (isEphemeralSessionKey(key) && entry.updatedAt + this.ephemeralTtlSeconds * 1_000 <= now) delete file.entries[key];
       }
-      const result = change(file);
+      change(file.entries);
 
       const newest = Object.entries(file.entries)
         .sort(([, a], [, b]) => b.updatedAt - a.updatedAt)
         .slice(0, MAX_ENTRIES);
-      const contents = JSON.stringify({ entries: Object.fromEntries(newest), generations: file.generations });
+      const contents = JSON.stringify({ entries: Object.fromEntries(newest) });
       await fs.mkdir(path.dirname(this.filePath), { recursive: true });
       const temporaryPath = `${ this.filePath }.${ process.pid }.tmp`;
       await fs.writeFile(temporaryPath, contents, { mode: 0o600 });
       await fs.chmod(temporaryPath, 0o600);
       await fs.rename(temporaryPath, this.filePath);
       await fs.chmod(this.filePath, 0o600);
-      await afterPersist?.(result);
-      return result;
     });
-    mutationQueue = operation.then(() => undefined, () => undefined);
-    return operation;
+    mutationQueue = operation.catch(() => undefined);
+    await operation;
   }
 }
 

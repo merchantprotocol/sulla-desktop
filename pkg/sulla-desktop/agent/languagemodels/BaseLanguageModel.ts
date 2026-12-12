@@ -89,6 +89,12 @@ export interface DynamicMemoryRequest {
   readonly onDelivered: (receipt: DynamicMemoryReceipt) => void;
 }
 
+/** Unproven adapters reject these options before provider work, never acknowledge them. */
+export interface DynamicMemoryOptions {
+  readonly dynamicMemory?: DynamicMemoryRequest;
+  readonly resetDynamicMemorySession?: boolean;
+}
+
 /**
  * Callbacks for streaming LLM responses (used in voice mode).
  */
@@ -263,6 +269,12 @@ export abstract class BaseLanguageModel {
     return 'unsupported';
   }
 
+  protected rejectUnsupportedDynamicMemory(options: DynamicMemoryOptions): void {
+    if (options.dynamicMemory !== undefined || options.resetDynamicMemorySession === true) {
+      throw new Error('This provider does not support verified dynamic-memory delivery or session revocation.');
+    }
+  }
+
   constructor(config: LLMServiceConfig | RemoteProviderConfig) {
     this.config = config;
     this.model = config.model;
@@ -360,7 +372,7 @@ export abstract class BaseLanguageModel {
 
   async chat(
     messages: ChatMessage[],
-    options: {
+    options: DynamicMemoryOptions & {
       model?:            string;
       maxTokens?:        number;
       format?:           'json' | undefined;
@@ -378,6 +390,7 @@ export abstract class BaseLanguageModel {
       onModelRequestStart?: () => void;
     } = {},
   ): Promise<NormalizedResponse | null> {
+    this.rejectUnsupportedDynamicMemory(options);
     const startTime = performance.now();
     const convId = options.conversationId;
     const metrics = promptMetrics(messages);
@@ -485,7 +498,7 @@ export abstract class BaseLanguageModel {
   async chatStream(
     messages: ChatMessage[],
     callbacks: StreamCallbacks,
-    options: {
+    options: DynamicMemoryOptions & {
       model?:            string;
       maxTokens?:        number;
       format?:           'json' | undefined;
@@ -506,14 +519,9 @@ export abstract class BaseLanguageModel {
        *  mutate state.metadata on this exact graph instance. Ignored by
        *  other language-model implementations. */
       state?:            any;
-      dynamicMemory?:    DynamicMemoryRequest;
-      /** Revokes retained provider context without claiming provider-side deletion. */
-      resetDynamicMemorySession?: boolean;
     } = {},
   ): Promise<NormalizedResponse | null> {
-    if (options.dynamicMemory || options.resetDynamicMemorySession) {
-      throw new Error('This provider does not support verified dynamic-memory delivery or session revocation.');
-    }
+    this.rejectUnsupportedDynamicMemory(options);
 
     const startTime = performance.now();
     const effectiveModel = options.model ?? this.model;
