@@ -11,9 +11,7 @@ import type {
   MemoryRecallDeliveryPlan,
   MemoryRecallDeliveryReceipt,
   MemoryRecallDeliveryScope,
-  MemoryRecallDynamicMemoryOptions,
   MemoryRecallEvidenceCandidate,
-  MemoryRecallProviderAttemptOptions,
   MemoryRecallProviderSupport,
   MemoryRecallRevisionIdentity,
 } from './MemoryRecallDeliveryTypes';
@@ -81,20 +79,6 @@ export class MemoryRecallDeliveryPlanner {
     return this.createPlan(attemptId, planScope, mode, status, snapshot, resetRequired, true, items);
   }
 
-  /** Maps the plan to the independent BaseNode carrier fields without mutating graph state. */
-  providerAttemptOptions(plan: MemoryRecallDeliveryPlan): MemoryRecallProviderAttemptOptions {
-    if (!plan.continuationAllowed) {
-      throw new Error('Memory recall reset is pending for an unsupported provider; provider continuation is blocked.');
-    }
-    const shouldExposeCarrier = plan.status === 'ready'
-      || (plan.status === 'no-evidence' && plan.resetDynamicMemorySession);
-    const dynamicMemory = shouldExposeCarrier ? this.dynamicMemoryOptions(plan) : undefined;
-    return Object.freeze({
-      ...(dynamicMemory ? { dynamicMemory } : {}),
-      resetDynamicMemorySession: plan.resetDynamicMemorySession,
-    });
-  }
-
   acknowledge(
     plan: MemoryRecallDeliveryPlan,
     receipt: MemoryRecallDeliveryReceipt,
@@ -116,7 +100,7 @@ export class MemoryRecallDeliveryPlanner {
       return accepted ? 'reset-confirmed' : 'stale-plan';
     }
 
-    if (!Array.isArray(receipt.revisions)) return 'invalid-receipt';
+    if (receipt.outcome !== 'confirmed-eligible' || !Array.isArray(receipt.revisions)) return 'invalid-receipt';
     if (plan.status !== 'ready' || plan.items.length === 0 || receipt.revisions.length === 0) return 'no-delivery';
     if (plan.resetDynamicMemorySession && receipt.freshSessionResponse?.outcome !== 'confirmed') return 'not-confirmed';
     if (!plan.resetDynamicMemorySession && receipt.freshSessionResponse) return 'invalid-receipt';
@@ -141,16 +125,6 @@ export class MemoryRecallDeliveryPlanner {
       Boolean(receipt.freshSessionResponse),
     );
     return accepted ? 'acknowledged' : 'stale-plan';
-  }
-
-  private dynamicMemoryOptions(plan: MemoryRecallDeliveryPlan): MemoryRecallDynamicMemoryOptions {
-    const revisions = Object.freeze(plan.items.map(item => Object.freeze({ id: item.id, revision: item.revision })));
-    return Object.freeze({
-      attemptId: plan.attemptId,
-      renderedEvidence: plan.items.map(item => item.content).join('\n\n'),
-      revisions,
-      onDelivered: (receipt: MemoryRecallDeliveryReceipt) => this.acknowledge(plan, receipt),
-    });
   }
 
   private uniqueCandidates(candidates: readonly MemoryRecallEvidenceCandidate[]): MemoryRecallEvidenceCandidate[] {

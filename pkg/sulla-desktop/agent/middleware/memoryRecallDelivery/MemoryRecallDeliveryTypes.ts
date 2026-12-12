@@ -76,20 +76,6 @@ export type MemoryRecallAcknowledgementResult =
   | 'reset-confirmed'
   | 'no-delivery';
 
-/** Exact transient contract expected by the BaseNode provider-attempt bridge. */
-export interface MemoryRecallDynamicMemoryOptions {
-  readonly attemptId: string;
-  readonly renderedEvidence: string;
-  readonly revisions: readonly MemoryRecallRevisionIdentity[];
-  readonly onDelivered: (receipt: MemoryRecallDeliveryReceipt) => MemoryRecallAcknowledgementResult;
-}
-
-/** The reset flag is separate so a no-evidence plan can still revoke retained context. */
-export interface MemoryRecallProviderAttemptOptions {
-  readonly dynamicMemory?: MemoryRecallDynamicMemoryOptions;
-  readonly resetDynamicMemorySession: boolean;
-}
-
 export interface MemoryRecallDeliveryLedgerSnapshot {
   readonly ledgerEpoch: string;
   readonly generation: number;
