@@ -261,6 +261,9 @@ export interface IpcMainEvents {
   'tab-context-menu:hide':    (id: string) => void;
   'tab-hover:show':           (payload: TabHoverRequest) => void;
   'tab-hover:hide':           (id: string) => void;
+  'tab-hover:editing':        (id: string, editing: boolean) => void;
+  'tab-hover:rename':         (id: string, title: string) => void;
+  'tab-hover:dismiss':        (id: string) => void;
   'tab-context-menu:action':  (requestId: string, action: string) => void;
   'tab-context-menu:dismiss': (requestId: string) => void;
   'tab-group-popover:show':   (payload: TabGroupPopoverRequest) => void;
@@ -1515,6 +1518,7 @@ export interface IpcRendererEvents {
   'sulla-cloud-connection:status-changed': (status: Record<string, any>) => void;
   'tab-context-menu:closed':        (requestId: string) => void;
   'tab-context-menu:selected':      (requestId: string, action: string) => void;
+  'tab-hover:renamed':              (requestId: string, tabId: string, title: string) => void;
   'tab-group-popover:data':         (payload: TabGroupPopoverRequest) => void;
   'tab-group-popover:changed':      (requestId: string, change: TabGroupPopoverChange) => void;
   'tab-group-popover:closed':       (requestId: string) => void;

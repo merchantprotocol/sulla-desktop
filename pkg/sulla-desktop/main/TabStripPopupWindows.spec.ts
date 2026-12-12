@@ -9,7 +9,7 @@ import type { TabContextMenuRequest, TabGroupPopoverRequest } from '@pkg/shared/
 
 const electron = vi.hoisted(() => ({
   getTheme: vi.fn(),
-  screen:   { getDisplayNearestPoint: vi.fn() },
+  screen:   { getDisplayNearestPoint: vi.fn(), getCursorScreenPoint: vi.fn(() => ({ x: 20, y: 20 })) },
 }));
 const ipcMain = new EventEmitter();
 const popups: FakeWindow[] = [];
@@ -30,6 +30,7 @@ class FakeContents extends EventEmitter {
 class FakeWindow extends EventEmitter {
   readonly id = nextId++;
   readonly webContents = new FakeContents(this);
+  readonly contentView = { children: [] };
   visible = false;
   destroyed = false;
   setBounds = vi.fn();
@@ -207,6 +208,30 @@ describe('native tab strip popups', () => {
     emit('tab-group-popover:done', popup, request.requestId);
     expect(owner.webContents.send.mock.calls.filter(([channel]) => channel === 'tab-group-popover:closed')).toHaveLength(1);
     expect(owner.webContents.send).toHaveBeenLastCalledWith('tab-group-popover:closed', request.requestId);
+    expect(popup.visible).toBe(false);
+  });
+
+  it('wires tab-hover editing, rename, and dismiss IPC through registerTabContextMenuIpc', async() => {
+    const owner = opener();
+
+    emit('tab-hover:show', owner, {
+      id:         'hover-1',
+      tabId:      'browser-tab-1',
+      renameable: true,
+      anchor:     { x: 20, y: 44, aboveY: 8 },
+      tabRect:    { x: 10, y: 10, width: 120, height: 30 },
+      palette:    { accent: 'var(--accent)', 'bg-elevated': 'var(--bg-elevated)' },
+      title:      'Old title',
+      status:     'Idle',
+      detail:     '',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    const popup = popups[0];
+
+    expect(popup.visible).toBe(true);
+    emit('tab-hover:editing', popup, 'hover-1', true);
+    emit('tab-hover:rename', popup, 'hover-1', 'New title 🚀');
+    expect(owner.webContents.send).toHaveBeenCalledWith('tab-hover:renamed', 'hover-1', 'browser-tab-1', 'New title 🚀');
     expect(popup.visible).toBe(false);
   });
 

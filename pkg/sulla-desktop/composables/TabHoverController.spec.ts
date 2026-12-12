@@ -56,4 +56,28 @@ describe('TabHoverController', () => {
     vi.advanceTimersByTime(350);
     expect(show).toHaveBeenCalledTimes(1);
   });
+
+  it('cancelPending cancels an unshown timer without hiding an already-visible interactive card', () => {
+    const { hover, show, hide } = create();
+
+    hover.schedule(() => request('pre-show'));
+    vi.advanceTimersByTime(100);
+    hover.cancelPending();
+    vi.advanceTimersByTime(350);
+    expect(show).not.toHaveBeenCalled();
+
+    hover.schedule(() => request('visible-card'));
+    vi.advanceTimersByTime(350);
+    expect(show).toHaveBeenCalledTimes(1);
+    expect(hover.activeId).toBe('visible-card');
+
+    // Leaving the tab toward the card must NOT hide the already-visible card.
+    hover.cancelPending();
+    expect(hide).not.toHaveBeenCalled();
+    expect(hover.activeId).toBe('visible-card');
+
+    // Full cancel still hides it.
+    hover.cancel();
+    expect(hide).toHaveBeenCalledExactlyOnceWith('visible-card');
+  });
 });

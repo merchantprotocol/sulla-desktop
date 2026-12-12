@@ -8,14 +8,20 @@ import { app, BrowserWindow, screen, type View, type WebContents } from 'electro
 
 import { TabHoverCursorWatch, type TabHoverRect } from './TabHoverCursorWatch';
 
-import type { TabHoverRequest } from '@pkg/shared/TabStripPopup';
+import { TAB_STRIP_POPUP_PALETTE_TOKENS, type TabHoverRequest } from '@pkg/shared/TabStripPopup';
+
+const MAX_TITLE_CODE_POINTS = 200;
 
 interface HoverWindow {
+  owner:       BrowserWindow;
   popup:       BrowserWindow;
   ready:       Promise<void>;
   cursorWatch: TabHoverCursorWatch;
   childStops:  (() => void)[];
   requestId?:  string;
+  tabId?:      string;
+  renameable:  boolean;
+  editing:     boolean;
 }
 
 type CursorWatchFactory = (onLeave: () => void) => TabHoverCursorWatch;
@@ -46,7 +52,7 @@ function defaultListChildContents(owner: BrowserWindow): WebContents[] {
     for (const child of view.children) visit(child);
   };
 
-  for (const child of owner.contentView.children) visit(child);
+  for (const child of owner.contentView?.children ?? []) visit(child);
   return [...contents];
 }
 
@@ -72,7 +78,26 @@ function isValidTabRect(rect: unknown): rect is TabHoverRect {
     (width as number) <= 10_000 && (height as number) <= 10_000;
 }
 
-/** A single, input-transparent hover surface reused over each agent window's native views. */
+function isValidPalette(palette: unknown): boolean {
+  if (!palette || typeof palette !== 'object' || Array.isArray(palette)) return false;
+  const allowed = new Set<string>(TAB_STRIP_POPUP_PALETTE_TOKENS);
+
+  return Object.entries(palette as Record<string, unknown>).every(([token, value]) =>
+    allowed.has(token) && typeof value === 'string' && value.length <= 256 && !/url\s*\(|[;{}]/i.test(value),
+  );
+}
+
+function sanitizeRenameTitle(rawTitle: unknown): string | null {
+  if (typeof rawTitle !== 'string') return null;
+  const trimmed = rawTitle.trim();
+
+  if (!trimmed) return null;
+  const clamped = Array.from(trimmed).slice(0, MAX_TITLE_CODE_POINTS).join('').trim();
+
+  return clamped.length > 0 ? clamped : null;
+}
+
+/** A reusable, interactive hover card surface over each agent window's native views. */
 export class TabHoverWindow {
   private readonly windows = new Map<number, HoverWindow>();
 
@@ -84,10 +109,14 @@ export class TabHoverWindow {
   async show(owner: BrowserWindow, request: TabHoverRequest): Promise<void> {
     if (
       owner.isDestroyed() || !owner.isFocused() || !owner.isVisible() || !request.anchor ||
-      typeof request.id !== 'string' || !isValidTabRect(request.tabRect)
+      typeof request.id !== 'string' || !request.id || request.id.length > 128 ||
+      !isValidTabRect(request.tabRect) || !isValidPalette(request.palette ?? {}) ||
+      typeof request.title !== 'string' || typeof request.status !== 'string' || typeof request.detail !== 'string' ||
+      (request.tabId !== undefined && (typeof request.tabId !== 'string' || request.tabId.length > 128))
     ) return;
     const { x, y } = owner.getContentBounds();
     const zoom = owner.webContents.getZoomFactor();
+
     if (!Number.isFinite(zoom) || zoom <= 0) return;
     const point = { x: Math.round(x + (request.anchor.x * zoom)), y: Math.round(y + (request.anchor.y * zoom)) };
 
@@ -108,20 +137,24 @@ export class TabHoverWindow {
       tabRect.width < 1 || tabRect.height < 1
     ) return;
     const { workArea } = screen.getDisplayNearestPoint(point);
-    const width = Math.min(326, workArea.width);
+    const width = Math.min(348, workArea.width);
     const bottom = workArea.y + workArea.height;
     const belowStart = Math.max(workArea.y, point.y);
     const aboveEnd = Math.min(bottom, aboveY);
     const belowSpace = bottom - belowStart;
     const aboveSpace = aboveEnd - workArea.y;
-    const above = belowSpace < 238 && aboveSpace > belowSpace;
-    const height = Math.min(238, above ? aboveSpace : belowSpace);
+    const preferredHeight = request.renameable ? 196 : 148;
+    const above = belowSpace < preferredHeight && aboveSpace > belowSpace;
+    const height = Math.min(preferredHeight, above ? aboveSpace : belowSpace);
 
     if (height < 1) return;
     const hover = this.windows.get(owner.id) ?? this.create(owner);
 
     hover.cursorWatch.stop();
     hover.requestId = request.id;
+    hover.tabId = request.tabId;
+    hover.renameable = Boolean(request.renameable && request.tabId);
+    hover.editing = false;
     try {
       await hover.ready;
     } catch {
@@ -131,18 +164,32 @@ export class TabHoverWindow {
     const { popup } = hover;
 
     if (popup.isDestroyed() || owner.isDestroyed() || !owner.isFocused() || !owner.isVisible() || hover.requestId !== request.id) return;
-    popup.setBounds({
+    const popupBounds = {
       x: Math.max(workArea.x, Math.min(point.x, workArea.x + workArea.width - width)),
       y: above ? aboveEnd - height : belowStart,
       width,
       height,
+    };
+    const arrowOffset = Math.max(18, Math.min(width - 28, Math.round((tabRect.x + tabRect.width / 2) - popupBounds.x)));
+
+    popup.setBounds(popupBounds);
+    popup.webContents.send('tab-hover:data', {
+      ...request,
+      renameable: hover.renameable,
+      above,
+      arrowOffset,
     });
-    popup.webContents.send('tab-hover:data', { ...request, above });
     popup.showInactive();
     this.watchChildContents(owner, hover);
-    hover.cursorWatch.start(tabRect, () =>
-      !owner.isDestroyed() && owner.isFocused() && owner.isVisible() &&
-      !popup.isDestroyed() && popup.isVisible() && hover.requestId === request.id,
+    hover.cursorWatch.start(
+      { tabRect, popupRect: popupBounds },
+      () =>
+        !owner.isDestroyed() &&
+        (owner.isFocused() || (!popup.isDestroyed() && popup.isFocused()) || hover.editing) &&
+        owner.isVisible() &&
+        !popup.isDestroyed() &&
+        popup.isVisible() &&
+        hover.requestId === request.id,
     );
   }
 
@@ -152,11 +199,58 @@ export class TabHoverWindow {
     if (hover?.requestId === requestId) this.clear(hover);
   }
 
-  private clear(hover: HoverWindow): void {
+  setEditing(sender: WebContents, requestId: string, editing: boolean): void {
+    const hover = this.findByPopupSender(sender, requestId);
+
+    if (!hover || !hover.renameable) return;
+    hover.editing = Boolean(editing);
+    hover.cursorWatch.setPaused(hover.editing);
+    if (hover.editing && !hover.popup.isDestroyed()) hover.popup.focus();
+  }
+
+  rename(sender: WebContents, requestId: string, rawTitle: string): void {
+    const hover = this.findByPopupSender(sender, requestId);
+
+    if (!hover || !hover.renameable || !hover.tabId) return;
+    const sanitized = sanitizeRenameTitle(rawTitle);
+    const { owner, tabId } = hover;
+
+    this.clear(hover, true);
+    if (!sanitized) return;
+    if (!owner.isDestroyed() && !owner.webContents.isDestroyed() && owner.webContents.isCrashed?.() !== true) {
+      owner.webContents.send('tab-hover:renamed', requestId, tabId, sanitized);
+    }
+  }
+
+  dismiss(sender: WebContents, requestId: string): void {
+    const hover = this.findByPopupSender(sender, requestId);
+
+    if (hover) this.clear(hover, true);
+  }
+
+  private findByPopupSender(sender: WebContents, requestId: string): HoverWindow | undefined {
+    if (typeof requestId !== 'string' || !requestId) return undefined;
+    for (const hover of this.windows.values()) {
+      if (!hover.popup.isDestroyed() && hover.popup.webContents === sender && hover.requestId === requestId) {
+        return hover;
+      }
+    }
+    return undefined;
+  }
+
+  private clear(hover: HoverWindow, restoreOwnerFocus = false): void {
+    const wasPopupFocused = !hover.popup.isDestroyed() && hover.popup.isFocused();
+
     hover.cursorWatch.stop();
     this.unwatchChildContents(hover);
     hover.requestId = undefined;
+    hover.tabId = undefined;
+    hover.renameable = false;
+    hover.editing = false;
     if (!hover.popup.isDestroyed() && hover.popup.isVisible()) hover.popup.hide();
+    if (restoreOwnerFocus && wasPopupFocused && !hover.owner.isDestroyed() && hover.owner.isVisible()) {
+      hover.owner.focus();
+    }
   }
 
   private watchChildContents(owner: BrowserWindow, hover: HoverWindow): void {
@@ -192,22 +286,32 @@ export class TabHoverWindow {
       show:           false,
       frame:          false,
       transparent:    true,
-      focusable:      false,
+      focusable:      true,
       resizable:      false,
       skipTaskbar:    true,
       hasShadow:      false,
       webPreferences: { contextIsolation: false, nodeIntegration: true },
     });
 
-    popup.setIgnoreMouseEvents(true);
     const assets = app.isPackaged ? ['dist', 'app', 'assets'] : ['pkg', 'sulla-desktop', 'assets'];
     const hover: HoverWindow = {
+      owner,
       popup,
       ready:       popup.loadFile(path.join(app.getAppPath(), ...assets, 'tab-hover.html')),
       cursorWatch: this.createCursorWatch(() => this.clear(hover)),
       childStops:  [],
+      renameable:  false,
+      editing:     false,
     };
     const dismiss = () => this.clear(hover);
+    const onOwnerBlur = () => {
+      if (!popup.isDestroyed() && (hover.editing || popup.isFocused())) return;
+      this.clear(hover);
+    };
+    const onPopupBlur = () => {
+      if (!hover.requestId) return;
+      if (hover.editing || owner.isDestroyed() || !owner.isFocused()) this.clear(hover);
+    };
     const teardown = () => {
       this.clear(hover);
       if (!popup.isDestroyed()) popup.destroy();
@@ -219,7 +323,9 @@ export class TabHoverWindow {
     this.windows.set(ownerId, hover);
     ownerContents.on('did-start-navigation', dismiss);
     ownerContents.on('render-process-gone', dismiss);
-    for (const event of ['blur', 'hide', 'minimize', 'move', 'resize'] as const) owner.on(event as 'blur', dismiss);
+    owner.on('blur', onOwnerBlur);
+    for (const event of ['hide', 'minimize', 'move', 'resize'] as const) owner.on(event as 'hide', dismiss);
+    popup.on('blur', onPopupBlur);
     owner.once('closed', teardown);
     popup.webContents.once('render-process-gone', teardown);
     popup.once('closed', () => {
@@ -227,7 +333,8 @@ export class TabHoverWindow {
       if (this.windows.get(ownerId) === hover) this.windows.delete(ownerId);
       ownerContents.removeListener('did-start-navigation', dismiss);
       ownerContents.removeListener('render-process-gone', dismiss);
-      for (const event of ['blur', 'hide', 'minimize', 'move', 'resize'] as const) owner.removeListener(event as 'blur', dismiss);
+      owner.removeListener('blur', onOwnerBlur);
+      for (const event of ['hide', 'minimize', 'move', 'resize'] as const) owner.removeListener(event as 'hide', dismiss);
       owner.removeListener('closed', teardown);
     });
     return hover;

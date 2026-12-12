@@ -7,6 +7,7 @@
 <template>
   <header
     class="app-titlebar relative flex flex-none items-end justify-start pl-4 lg:pl-22 pr-4 lg:pr-4 pt-3 lg:pt-1 pb-0 z-99"
+    :class="{ 'tab-strip-resizing': isResizingStrip }"
     style="-webkit-app-region: drag; app-region: drag;"
     :style="groupSwatchStyles"
   >
@@ -16,6 +17,8 @@
     <div
       ref="tabScrollWrapper"
       class="tab-scroll-wrapper"
+      @pointerleave="onStripPointerLeave"
+      @pointerenter="onStripPointerEnter"
     >
       <div
         ref="tabScrollContainer"
@@ -26,7 +29,7 @@
           :key="section.key"
         >
           <div
-            v-if="section.kind === 'pinned'"
+            v-if="section.kind === 'pinned' && sectionVisibleTabs(section).length > 0"
             class="tab-pinned-section"
             data-strip-row="pinned"
           >
@@ -36,22 +39,25 @@
               class="tab-group-tabs"
             >
               <TabStripTab
-                v-for="(tab, localIndex) in section.tabs"
+                v-for="tab in sectionVisibleTabs(section)"
                 :key="tab.id"
                 :tab="tab"
-                :index="section.startIndex + localIndex"
+                :index="section.startIndex + section.tabs.findIndex(candidate => candidate.id === tab.id)"
                 :pinned-boundary="false"
                 :dragging="dragState?.active === true && dragState.tabHeaderId === tab.id"
                 :renaming="renamingTabId === tab.id"
                 :rename-draft="renameDraft"
                 :activity-labels="ACTIVITY_LABEL"
+                :allocated-width="tabAllocatedWidth(tab.id)"
+                :overflowing="tabIsOverflowing(tab.id)"
+                :icon-only="tabIsIconOnly(tab.id)"
                 @pointerdown="onPointerDown"
                 @hover="scheduleTabHover"
-                @hover-end="hideTabHover"
+                @hover-end="cancelPendingTabHover"
                 @promote="promoteTab"
                 @auxclick="onAuxClick"
                 @contextmenu="onTabContextMenu"
-                @close="closeAnyTab"
+                @close="onCloseTabClick"
                 @update:rename-draft="renameDraft = $event"
                 @commit-rename="commitRename"
                 @cancel-rename="cancelRename"
@@ -60,7 +66,7 @@
             </TransitionGroup>
           </div>
           <div
-            v-else-if="section.kind === 'ungrouped'"
+            v-else-if="section.kind === 'ungrouped' && sectionVisibleTabs(section).length > 0"
             class="tab-ungrouped-section"
             data-strip-row="ungrouped"
           >
@@ -70,22 +76,25 @@
               class="tab-group-tabs tab-ungrouped-tabs"
             >
               <TabStripTab
-                v-for="(tab, localIndex) in section.tabs"
+                v-for="(tab, visibleIndex) in sectionVisibleTabs(section)"
                 :key="tab.id"
                 :tab="tab"
-                :index="section.startIndex + localIndex"
-                :pinned-boundary="section.startIndex + localIndex === pinnedTabCount && pinnedTabCount > 0"
+                :index="section.startIndex + section.tabs.findIndex(candidate => candidate.id === tab.id)"
+                :pinned-boundary="visibleIndex === 0 && visiblePinnedCount > 0"
                 :dragging="dragState?.active === true && dragState.tabHeaderId === tab.id"
                 :renaming="renamingTabId === tab.id"
                 :rename-draft="renameDraft"
                 :activity-labels="ACTIVITY_LABEL"
+                :allocated-width="tabAllocatedWidth(tab.id)"
+                :overflowing="tabIsOverflowing(tab.id)"
+                :icon-only="tabIsIconOnly(tab.id)"
                 @pointerdown="onPointerDown"
                 @hover="scheduleTabHover"
-                @hover-end="hideTabHover"
+                @hover-end="cancelPendingTabHover"
                 @promote="promoteTab"
                 @auxclick="onAuxClick"
                 @contextmenu="onTabContextMenu"
-                @close="closeAnyTab"
+                @close="onCloseTabClick"
                 @update:rename-draft="renameDraft = $event"
                 @commit-rename="commitRename"
                 @cancel-rename="cancelRename"
@@ -94,7 +103,7 @@
             </TransitionGroup>
           </div>
           <div
-            v-else
+            v-else-if="section.kind === 'group'"
             class="tab-group"
             :class="[
               {
@@ -145,13 +154,16 @@
                 :rename-draft="renameDraft"
                 :activity-labels="ACTIVITY_LABEL"
                 :compact="isGroupCompact(section.group.id)"
+                :allocated-width="tabAllocatedWidth(tab.id)"
+                :overflowing="tabIsOverflowing(tab.id)"
+                :icon-only="!isGroupCompact(section.group.id) && tabIsIconOnly(tab.id)"
                 @pointerdown="onPointerDown"
                 @hover="scheduleTabHover"
-                @hover-end="hideTabHover"
+                @hover-end="cancelPendingTabHover"
                 @promote="promoteTab"
                 @auxclick="onAuxClick"
                 @contextmenu="onTabContextMenu"
-                @close="closeAnyTab"
+                @close="onCloseTabClick"
                 @update:rename-draft="renameDraft = $event"
                 @commit-rename="commitRename"
                 @cancel-rename="cancelRename"
@@ -171,6 +183,16 @@
           </div>
         </template>
       </div>
+      <button
+        v-if="stripOverflowTabs.length > 0"
+        class="tab-strip-overflow"
+        type="button"
+        :aria-label="`Show ${stripOverflowTabs.length} more tabs`"
+        @pointerdown.stop
+        @click="openStripOverflowList($event)"
+      >
+        +{{ stripOverflowTabs.length }}
+      </button>
       <button
         class="tab-new"
         type="button"
@@ -421,13 +443,23 @@ import { isTabCloseable } from './tabStrip';
 import { getExtensionService } from '@pkg/agent';
 import WindowDragLogo from '@pkg/components/WindowDragLogo.vue';
 import { TabDragClickSuppression } from '@pkg/composables/TabDragClickSuppression';
+import { TabDragGeometry, type TabDragSlotRect } from '@pkg/composables/TabDragGeometry';
 import { TabGroupColorPalette } from '@pkg/composables/TabGroupColorPalette';
 import { TabGroupMenuActions } from '@pkg/composables/TabGroupMenuActions';
 import { TabGroupPopoverBridge } from '@pkg/composables/TabGroupPopoverBridge';
 import { type TabGroup, type TabGroupId } from '@pkg/composables/TabGroupModel';
 import { TabHoverController } from '@pkg/composables/TabHoverController';
-import { calculateTabStripLayout, type TabGroupLayoutResult, type TabStripLayoutGroup } from '@pkg/composables/TabStripLayoutAllocator';
+import { TabRapidCloseLock } from '@pkg/composables/TabRapidCloseLock';
+import {
+  calculateTabStripLayout,
+  type TabAllocatedLayout,
+  type TabGroupLayoutResult,
+  type TabStripHysteresisState,
+  type TabStripLayoutGroup,
+  type TabStripLayoutTab,
+} from '@pkg/composables/TabStripLayoutAllocator';
 import { TabStripPopupAnchor } from '@pkg/composables/TabStripPopupAnchor';
+import { TabTitleMeasurer } from '@pkg/composables/TabTitleMeasurer';
 import { TabTransferPayload, type TabEditorTransferSnapshot } from '@pkg/composables/TabTransferPayload';
 import { windowTabStripKey } from '@pkg/composables/WindowTabStripState';
 import { useBrowserTabs, type BrowserTabMode } from '@pkg/composables/useBrowserTabs';
@@ -571,6 +603,7 @@ function openUsageTab(): void {
 // ── Phase 7: Keyboard shortcuts ──
 
 function handleKeyboardShortcuts(e: KeyboardEvent): void {
+  rapidCloseLock.unlock();
   const strip = getScrollEl();
 
   if (e.defaultPrevented || !strip || !isStripVisible(strip)) return;
@@ -587,7 +620,7 @@ function handleKeyboardShortcuts(e: KeyboardEvent): void {
   if (meta && !e.shiftKey && e.key === 'w') {
     e.preventDefault();
     const activeTab = orderedTabs.value.find(t => t.isActive);
-    if (activeTab?.closeable) closeAnyTab(activeTab);
+    if (activeTab?.closeable) closeAnyTab(activeTab, false);
     return;
   }
 
@@ -641,17 +674,68 @@ function handleNavigateTab(event: Event) {
 
 const tabScrollContainer = ref<HTMLElement | null>(null);
 const tabScrollWrapper = ref<HTMLElement | null>(null);
+const isResizingStrip = ref(false);
+const measureEpoch = ref(0);
+const rapidCloseVersion = ref(0);
+const dragLockVersion = ref(0);
+const titleMeasurer = new TabTitleMeasurer();
+const tabRecency = new Map<string, number>();
+const rapidCloseLock = new TabRapidCloseLock(window, () => {
+  rapidCloseVersion.value += 1;
+});
+const dragGeometry = new TabDragGeometry();
+let lastHysteresis: TabStripHysteresisState = { compactGroupIds: [], iconTabIds: [] };
+let resizeTransitionTimer: number | undefined;
+let themeMutationObserver: MutationObserver | null = null;
 let scrollObserver: ResizeObserver | null = null;
 
 function getScrollEl(): HTMLElement | null {
   return tabScrollContainer.value;
 }
 
+function invalidateTitleMeasurements(): void {
+  titleMeasurer.clear();
+  measureEpoch.value += 1;
+}
+
+function onStripPointerLeave(): void {
+  rapidCloseLock.onPointerLeaveStrip();
+}
+
+function onStripPointerEnter(): void {
+  rapidCloseLock.onPointerEnterStrip();
+}
+
+function readTabStatusLine(tab: HeaderTab): string {
+  if (tab.mode === 'chat' && tab.browserId) {
+    return windowTabStrip.readStatusDetail(tab.browserId);
+  }
+  return tab.fallbackStatusLine;
+}
+
+function handleHoverRename(tabId: string, nextTitle: string): void {
+  const target = orderedTabs.value.find(candidate => candidate.id === tabId);
+
+  if (!target?.browserId) return;
+  const clean = Array.from(nextTitle.trim()).slice(0, 200).join('').trim();
+
+  if (!clean || clean === target.label) return;
+  updateTab(target.browserId, { customTitle: clean });
+}
+
 const popupAnchor = new TabStripPopupAnchor(window);
 const hover = new TabHoverController(
   window,
-  request => ipcRenderer.send('tab-hover:show', request),
-  id => ipcRenderer.send('tab-hover:hide', id),
+  request => {
+    if (request.renameable && request.tabId) {
+      windowTabStrip.registerHoverRename(request.id, handleHoverRename);
+    }
+    ipcRenderer.send('tab-hover:show', request);
+  },
+  id => {
+    windowTabStrip.clearHoverRename(id);
+    ipcRenderer.send('tab-hover:hide', id);
+  },
 );
 let contextMenuId: string | undefined;
 
@@ -675,17 +759,25 @@ function scheduleTabHover(event: PointerEvent, tab: HeaderTab): void {
     if (right <= left || bottom <= top) return undefined;
     const state = groupDotState(current) ?? 'idle';
     const status = state === 'idle' && current.loading ? 'Loading' : ACTIVITY_LABEL[state];
-    const detail = current.statusLine === status ? '' : current.statusLine;
+    const liveStatusLine = readTabStatusLine(current);
+    const detail = liveStatusLine === status ? '' : liveStatusLine;
 
     return {
       ...position,
-      id:     crypto.randomUUID(),
-      tabRect: { x: left, y: top, width: right - left, height: bottom - top },
-      title:  current.label,
-      status: current.preview ? `Preview · ${ status }` : status,
+      id:         crypto.randomUUID(),
+      tabId:      current.id,
+      tabRect:    { x: left, y: top, width: right - left, height: bottom - top },
+      title:      current.label,
+      status:     current.preview ? `Preview · ${ status }` : status,
       detail,
+      working:    Boolean(current.working || current.activity === 'working'),
+      renameable: Boolean(current.browserId),
     };
   });
+}
+
+function cancelPendingTabHover(): void {
+  hover.cancelPending();
 }
 
 function hideTabHover(): void {
@@ -704,13 +796,14 @@ function openGroupTabList(section: GroupTabStripSection, event: MouseEvent): voi
   const rows: TabAttentionRow[] = section.tabs.map(tab => {
     const state = groupDotState(tab) ?? 'idle';
     const status = state === 'idle' && tab.loading ? 'Loading' : ACTIVITY_LABEL[state];
+    const liveStatusLine = readTabStatusLine(tab);
 
     return {
-      id: tab.id,
-      title: tab.label,
+      id:       tab.id,
+      title:    tab.label,
       state,
       iconPath: tab.iconPath || GENERIC_TAB_ICON_PATH,
-      reason: [status, tab.statusLine].filter(Boolean).join(' · '),
+      reason:   [status, liveStatusLine].filter(Boolean).join(' · '),
     };
   });
 
@@ -727,11 +820,58 @@ function openGroupTabList(section: GroupTabStripSection, event: MouseEvent): voi
   });
   ipcRenderer.send('tab-context-menu:show', {
     requestId: id,
-    items: rows,
+    items:     rows,
     attention: {
-      anchor: { x: position.anchor.x, y: position.anchor.y },
+      anchor:  { x: position.anchor.x, y: position.anchor.y },
       palette: position.palette,
-      title: `${ section.group.name || 'Unnamed group' } tabs`,
+      title:   `${ section.group.name || 'Unnamed group' } tabs`,
+    },
+    update: false,
+  });
+}
+
+function openStripOverflowList(event: MouseEvent): void {
+  const button = event.currentTarget as HTMLElement;
+  const position = popupAnchor.locate(button);
+  const overflowTabs = stripOverflowTabs.value;
+
+  if (!position || !overflowTabs.length) return;
+  hideTabHover();
+  hideTabContextMenu();
+  hideGroupPopover();
+  const id = crypto.randomUUID();
+  const rows: TabAttentionRow[] = overflowTabs.map(tab => {
+    const state = groupDotState(tab) ?? 'idle';
+    const status = state === 'idle' && tab.loading ? 'Loading' : ACTIVITY_LABEL[state];
+    const liveStatusLine = readTabStatusLine(tab);
+
+    return {
+      id:       tab.id,
+      title:    tab.label,
+      state,
+      iconPath: tab.iconPath || GENERIC_TAB_ICON_PATH,
+      reason:   [status, liveStatusLine].filter(Boolean).join(' · '),
+    };
+  });
+
+  windowTabStrip.open({
+    id,
+    select: action => {
+      if (!action.startsWith('attention:')) return;
+      const tabId = action.slice('attention:'.length);
+      const tab = orderedTabs.value.find(candidate => candidate.id === tabId);
+
+      if (tab) activateTab(tab);
+    },
+    onClosed: trackContextMenu(id),
+  });
+  ipcRenderer.send('tab-context-menu:show', {
+    requestId: id,
+    items:     rows,
+    attention: {
+      anchor:  { x: position.anchor.x, y: position.anchor.y },
+      palette: position.palette,
+      title:   `More tabs (${ overflowTabs.length })`,
     },
     update: false,
   });
@@ -854,9 +994,17 @@ function onStripVisibilityChange(): void {
 
 onMounted(() => {
   window.addEventListener('keydown', handleKeyboardShortcuts);
-  window.addEventListener('blur', hideTabHover);
+  window.addEventListener('blur', cancelPendingTabHover);
   document.addEventListener('visibilitychange', onStripVisibilityChange);
   window.addEventListener('sulla:navigate-tab', handleNavigateTab);
+
+  // Invalidate off-DOM canvas measurements whenever fonts load or theme/typography classes change.
+  document.fonts?.addEventListener?.('loadingdone', invalidateTitleMeasurements);
+  void document.fonts?.ready?.then(invalidateTitleMeasurements);
+  if (typeof MutationObserver !== 'undefined') {
+    themeMutationObserver = new MutationObserver(invalidateTitleMeasurements);
+    themeMutationObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style'] });
+  }
 
   // Point the module-level IPC bridges at THIS instance's handlers.
   // The last-mounted instance wins — which is the currently visible page.
@@ -864,11 +1012,23 @@ onMounted(() => {
   _onMoreFetchHist = handleMoreMenuFetchHistory;
   _mountIpcListeners();
 
-  // Recalculate automatic group compaction when the available bar width changes.
+  // Recalculate flexible tab widths and group compaction when the available bar width changes.
   const el = getScrollEl();
   if (el) {
     scrollObserver = new ResizeObserver(() => {
-      availableTabWidth.value = el.clientWidth;
+      const nextWidth = el.clientWidth;
+
+      if (availableTabWidth.value !== null && availableTabWidth.value !== nextWidth) {
+        isResizingStrip.value = true;
+        if (resizeTransitionTimer !== undefined) window.clearTimeout(resizeTransitionTimer);
+        resizeTransitionTimer = window.setTimeout(() => {
+          resizeTransitionTimer = undefined;
+          isResizingStrip.value = false;
+        }, 160);
+        rapidCloseLock.unlock();
+        hideTabHover();
+      }
+      availableTabWidth.value = nextWidth;
     });
     scrollObserver.observe(el);
     if (tabScrollWrapper.value) scrollObserver.observe(tabScrollWrapper.value);
@@ -879,16 +1039,25 @@ onDeactivated(() => {
   hideStripPopups();
   cancelCurrentDrag();
   suppressDragClick.cancel();
+  rapidCloseLock.unlock();
 });
 onUnmounted(() => {
   cancelCurrentDrag();
   suppressDragClick.cancel();
+  rapidCloseLock.dispose();
   hideStripPopups();
   tabGroupPopoverBridge.dispose();
-  window.removeEventListener('blur', hideTabHover);
+  window.removeEventListener('blur', cancelPendingTabHover);
   document.removeEventListener('visibilitychange', onStripVisibilityChange);
   window.removeEventListener('keydown', handleKeyboardShortcuts);
   window.removeEventListener('sulla:navigate-tab', handleNavigateTab);
+  document.fonts?.removeEventListener?.('loadingdone', invalidateTitleMeasurements);
+  themeMutationObserver?.disconnect();
+  themeMutationObserver = null;
+  if (resizeTransitionTimer !== undefined) {
+    window.clearTimeout(resizeTransitionTimer);
+    resizeTransitionTimer = undefined;
+  }
   _unmountIpcListeners();
 
   if (scrollObserver) {
@@ -996,27 +1165,29 @@ function openNewBrowserTab() {
 // ── Data-driven tab list with drag-and-drop reordering ──
 
 interface HeaderTab {
-  id:         string;
-  label:      string;
-  route:      string;
-  isActive:   boolean;
-  pinned:     boolean;
-  working:    boolean;
-  loading?:   boolean;
+  id:                 string;
+  label:              string;
+  route:              string;
+  isActive:           boolean;
+  pinned:             boolean;
+  working:            boolean;
+  loading?:           boolean;
   /** Chat tabs only: what the thread is doing, for the tab's activity dot. */
-  activity?:  ThreadActivityState;
-  browserActivity?: ChatTabBrowserActivityState;
-  statusLine: string;
-  native?:    boolean;
-  favicon?:   string;
-  iconPath?:  string;
-  mode?:      BrowserTabMode;
-  closeable?: boolean;
-  browserId?: string;
+  activity?:          ThreadActivityState;
+  browserActivity?:   ChatTabBrowserActivityState;
+  /** Non-chat fallback status line; chat streaming detail is read on demand from WindowTabStripState. */
+  fallbackStatusLine: string;
+  lastAccessedAt?:    number;
+  native?:            boolean;
+  favicon?:           string;
+  iconPath?:          string;
+  mode?:              BrowserTabMode;
+  closeable?:         boolean;
+  browserId?:         string;
   /** Bookmark preview tab — replaced by the next bookmark until interacted with. */
-  preview?:   boolean;
+  preview?:           boolean;
   /** The page's own title, shown as the placeholder while renaming. */
-  pageTitle?: string;
+  pageTitle?:         string;
 }
 
 /**
@@ -1135,12 +1306,12 @@ const allTabsById = computed(() => {
 
     map.set(id, {
       id,
-      label:      item.title,
-      route:      item.link,
-      isActive:   route.path === item.link,
-      pinned:     isTabPinned(id),
-      working:    false,
-      statusLine: item.link,
+      label:              item.title,
+      route:              item.link,
+      isActive:           route.path === item.link,
+      pinned:             isTabPinned(id),
+      working:            false,
+      fallbackStatusLine: item.link,
     });
   }
 
@@ -1153,27 +1324,28 @@ const allTabsById = computed(() => {
     const pinned = isTabPinned(id);
     const { working, snapshot, browserActivity } = bt.mode === 'chat' ? windowTabStrip.readActivity(bt.id) : { working: false, snapshot: undefined, browserActivity: undefined };
     const activity = snapshot?.state ?? (working ? 'working' : undefined);
-    const statusLine = bt.mode === 'chat' ? snapshot?.detail ?? '' : bt.url === 'about:blank' ? bt.mode : bt.url;
+    const fallbackStatusLine = bt.mode === 'chat' ? '' : bt.url === 'about:blank' ? bt.mode : bt.url;
 
     map.set(id, {
       id,
-      label:      bt.customTitle || bt.title || 'New Tab',
-      pageTitle:  bt.title || 'New Tab',
-      route:      `/Browser/${ bt.id }`,
-      isActive:   route.path === `/Browser/${ bt.id }`,
-      favicon:    bt.favicon,
-      iconPath:   MODE_ICON_PATHS[bt.mode],
-      mode:       bt.mode,
-      closeable:  isTabCloseable(pinned),
-      browserId:  bt.id,
-      native:     isPill,
-      preview:    previewTabId.value === bt.id,
+      label:              bt.customTitle || bt.title || 'New Tab',
+      pageTitle:          bt.title || 'New Tab',
+      route:              `/Browser/${ bt.id }`,
+      isActive:           route.path === `/Browser/${ bt.id }`,
+      favicon:            bt.favicon,
+      iconPath:           MODE_ICON_PATHS[bt.mode],
+      mode:               bt.mode,
+      closeable:          isTabCloseable(pinned),
+      browserId:          bt.id,
+      native:             isPill,
+      preview:            previewTabId.value === bt.id,
       pinned,
       working,
-      loading: bt.loading,
+      loading:            bt.loading,
       activity,
       browserActivity,
-      statusLine,
+      fallbackStatusLine,
+      lastAccessedAt:     bt.lastAccessedAt,
     });
   }
 
@@ -1185,6 +1357,16 @@ const orderedTabs = computed(() => tabGroupModel.orderTabs([...allTabsById.value
 
 const availableTabWidth = ref<number | null>(null);
 
+watch(() => props.isDark, invalidateTitleMeasurements);
+
+watch(
+  () => orderedTabs.value.find(tab => tab.isActive)?.id,
+  (activeId) => {
+    if (activeId) tabRecency.set(activeId, Date.now());
+  },
+  { immediate: true },
+);
+
 function groupBaseWidth(section: GroupTabStripSection): { baseWidth: number; foldedWidth: number } {
   const labelWidth = Math.min(150, Array.from(section.group.name).length * 7);
   const labelButtonWidth = 14 + 12 + labelWidth + 16;
@@ -1194,35 +1376,106 @@ function groupBaseWidth(section: GroupTabStripSection): { baseWidth: number; fol
   return { baseWidth: labelButtonWidth + 10, foldedWidth: labelButtonWidth + (dots ? 6 : 0) + dotsWidth };
 }
 
-const tabStripLayout = computed(() => {
+function isTabBusyForSizing(tab: HeaderTab): boolean {
+  return Boolean(
+    tab.working ||
+    tab.browserActivity === 'working' ||
+    tab.browserActivity === 'needs_you' ||
+    tab.browserActivity === 'error' ||
+    tab.activity === 'working' ||
+    tab.activity === 'you' ||
+    tab.activity === 'stalled',
+  );
+}
+
+const tabStripAllocation = computed(() => {
+  // Touch reactive invalidation counters for fonts/theme, rapid-close lock, and drag freeze.
+  void measureEpoch.value;
+  void rapidCloseVersion.value;
+  void dragLockVersion.value;
+
   const availableWidth = availableTabWidth.value ?? Number.POSITIVE_INFINITY;
+  const scrollEl = getScrollEl();
+  const inactiveFont = titleMeasurer.readFontStyle(scrollEl, 500);
+  const activeFont = titleMeasurer.readFontStyle(scrollEl, 600);
   const sections = tabSections.value.filter((section): section is GroupTabStripSection => section.kind === 'group');
-  const groupedCount = sections.reduce((total, section) => total + section.tabs.length, 0);
-  const nonGroupTabCount = Math.max(0, orderedTabs.value.length - groupedCount);
-  const nonGroupRows = tabSections.value.filter(section => section.kind !== 'group');
-  const innerTabGaps = nonGroupRows.reduce((total, section) => total + Math.max(0, section.tabs.length - 1) * 2, 0);
-  const sectionGaps = Math.max(0, tabSections.value.length - 1) * 8;
-  const groupGaps = Math.max(0, sections.length - 1) * 8;
-  const reservedWidth = nonGroupTabCount * 64 + innerTabGaps + Math.max(0, sectionGaps - groupGaps) + 8;
   const groups: TabStripLayoutGroup[] = sections.map(section => {
     const { baseWidth, foldedWidth } = groupBaseWidth(section);
 
     return {
-      id: section.group.id,
-      tabs: section.tabs.map(tab => ({ id: tab.id })),
+      id:          section.group.id,
+      tabs:        section.tabs.map(tab => ({ id: tab.id })),
       baseWidth,
       foldedWidth,
-      folded: section.group.collapsed,
+      folded:      section.group.collapsed,
     };
   });
 
-  return new Map(calculateTabStripLayout({
+  const layoutTabs: TabStripLayoutTab[] = orderedTabs.value.map(tab => {
+    const groupId = tab.pinned ? undefined : tabGroupModel.getGroupIdForTab(tab.id);
+    const titleWidth = tab.pinned
+      ? 0
+      : titleMeasurer.measure(tab.label, tab.isActive ? activeFont : inactiveFont);
+
+    return {
+      id:           tab.id,
+      titleWidth,
+      isActive:     tab.isActive,
+      pinned:       tab.pinned,
+      closeable:    Boolean(tab.closeable),
+      busy:         isTabBusyForSizing(tab),
+      lastActiveAt: tabRecency.get(tab.id) ?? tab.lastAccessedAt,
+      groupId,
+    };
+  });
+
+  const lockedWidths = dragGeometry.active ? dragGeometry.lockedWidths : rapidCloseLock.lockedWidths;
+  const result = calculateTabStripLayout({
+    tabs:         layoutTabs,
     groups,
     availableWidth,
-    reservedWidth,
-    minimumTabWidth: 64,
-  }).map(layout => [layout.id, layout]));
+    hysteresis:   lastHysteresis,
+    lockedWidths,
+  });
+
+  lastHysteresis = result.hysteresis;
+  return result;
 });
+
+const tabStripLayout = computed(() => new Map(tabStripAllocation.value.groups.map(layout => [layout.id, layout])));
+const overflowTabIdSet = computed(() => new Set(tabStripAllocation.value.overflowTabIds));
+const stripOverflowTabs = computed(() =>
+  tabStripAllocation.value.overflowTabIds
+    .map(id => allTabsById.value.get(id))
+    .filter((tab): tab is HeaderTab => Boolean(tab)),
+);
+const visiblePinnedCount = computed(() =>
+  orderedTabs.value.filter(tab => tab.pinned && !overflowTabIdSet.value.has(tab.id)).length,
+);
+
+function layoutForTab(id: string): TabAllocatedLayout | undefined {
+  return tabStripAllocation.value.tabs.get(id);
+}
+
+function tabAllocatedWidth(id: string): number | undefined {
+  const layout = layoutForTab(id);
+
+  if (!layout || layout.mode === 'pinned' || layout.mode === 'icon' || layout.mode === 'overflow') return undefined;
+  return layout.width;
+}
+
+function tabIsOverflowing(id: string): boolean {
+  return layoutForTab(id)?.isOverflowing ?? false;
+}
+
+function tabIsIconOnly(id: string): boolean {
+  return layoutForTab(id)?.mode === 'icon';
+}
+
+function sectionVisibleTabs(section: PinnedTabStripSection | UngroupedTabStripSection): HeaderTab[] {
+  if (overflowTabIdSet.value.size === 0) return section.tabs;
+  return section.tabs.filter(tab => !overflowTabIdSet.value.has(tab.id));
+}
 
 function layoutForGroup(id: TabGroupId): TabGroupLayoutResult | undefined {
   return tabStripLayout.value.get(id);
@@ -1239,7 +1492,11 @@ function groupColorStyle(group: TabGroup): Record<string, string> {
 function groupDisplayTabs(section: GroupTabStripSection): HeaderTab[] {
   const layout = layoutForGroup(section.group.id);
 
-  if (layout?.presentation !== 'compact') return section.tabs;
+  if (layout?.presentation !== 'compact') {
+    return overflowTabIdSet.value.size === 0
+      ? section.tabs
+      : section.tabs.filter(tab => !overflowTabIdSet.value.has(tab.id));
+  }
   const visible = new Set(layout.visibleTabIds);
   const displayIds = new Set(visible);
   const priorityIds = [
@@ -1262,12 +1519,6 @@ function groupOverflowCount(id: TabGroupId): number {
   return layoutForGroup(id)?.overflowCount ?? 0;
 }
 
-watch(tabStripLayout, () => {
-  nextTick(() => {
-    hideTabHover();
-  });
-}, { flush: 'post' });
-
 watch(() => route.path, hideStripPopups, { flush: 'sync' });
 watch(() => orderedTabs.value.find(tab => tab.isActive)?.mode, hideStripPopups, { flush: 'sync' });
 watch(() => tabGroupModel.groups.map(group => `${ group.id }:${ group.collapsed }`).join('|'), hideTabHover);
@@ -1281,9 +1532,12 @@ const visibleTabs = computed(() => orderedTabs.value.filter(tab => {
 const pinnedTabCount = computed(() => orderedTabs.value.filter(tab => tab.pinned).length);
 
 // Keep tabOrder in sync when tabs are added/removed
+let previousTabCount = 0;
 watch(
   () => [...allTabsById.value.keys()],
   (currentIds) => {
+    if (currentIds.length > previousTabCount) rapidCloseLock.unlock();
+    previousTabCount = currentIds.length;
     const currentSet = new Set(currentIds);
     // Remove stale IDs
     const filtered = tabOrder.value.filter((id: string) => currentSet.has(id));
@@ -1298,6 +1552,9 @@ watch(
     tabGroupModel.pruneTabs(currentIds);
     tabOrder.value = tabGroupModel.orderTabs([...allTabsById.value.values()], filtered).map(tab => tab.id);
     prunePinnedTabs(currentIds);
+    for (const key of [...tabRecency.keys()]) {
+      if (!currentSet.has(key)) tabRecency.delete(key);
+    }
   },
   { immediate: true },
 );
@@ -1351,10 +1608,39 @@ async function closeBrowserTab(id: string) {
   }
 }
 
-async function closeAnyTab(tab: HeaderTab) {
-  if (tab.browserId) {
-    await closeBrowserTab(tab.browserId);
+function captureRenderedTabWidths(): Map<string, number> {
+  const widths = new Map<string, number>();
+  const container = getScrollEl();
+
+  for (const [id, layout] of tabStripAllocation.value.tabs) {
+    if (layout.width > 0) widths.set(id, layout.width);
   }
+  if (container) {
+    for (const el of container.querySelectorAll<HTMLElement>('.tab-item[data-tab-id]')) {
+      const id = el.dataset.tabId;
+
+      if (id && el.offsetWidth > 0) widths.set(id, el.offsetWidth);
+    }
+  }
+  return widths;
+}
+
+function onCloseTabClick(tab: HeaderTab, _event?: MouseEvent): void {
+  void closeAnyTab(tab, true);
+}
+
+async function closeAnyTab(tab: HeaderTab, fromMouse = false) {
+  if (!tab.browserId) return;
+  if (fromMouse) {
+    const visibleUnpinnedIds = orderedTabs.value
+      .filter(candidate => !candidate.pinned && !overflowTabIdSet.value.has(candidate.id))
+      .map(candidate => candidate.id);
+
+    rapidCloseLock.onMouseClose(tab.id, visibleUnpinnedIds, captureRenderedTabWidths());
+  } else {
+    rapidCloseLock.unlock();
+  }
+  await closeBrowserTab(tab.browserId);
 }
 
 // Agent-opened tabs now come from the main-process TabRegistry directly;
@@ -1486,6 +1772,10 @@ function onPointerDown(event: PointerEvent, index: number): void {
     tabEl.style.pointerEvents = '';
     tabEl.style.removeProperty('--tab-drag-x');
     document.documentElement.classList.remove('tab-pointer-dragging');
+    if (dragGeometry.active) {
+      dragGeometry.reset();
+      dragLockVersion.value += 1;
+    }
     if (dragState.value === state) dragState.value = null;
     currentDragCancel = null;
   };
@@ -1525,46 +1815,92 @@ function onPointerDown(event: PointerEvent, index: number): void {
     if (state.active) suppressDragClick.arm(tabEl, state.pointerId);
   };
 
+  const collectNeighbourSlots = (container: HTMLElement, targetGroupId: TabGroupId | undefined, isPinned: boolean): TabDragSlotRect[] => {
+    const order = orderedTabs.value;
+    const indexById = new Map(order.map((item, idx) => [item.id, idx]));
+
+    return Array.from(container.querySelectorAll<HTMLElement>('.tab-item'))
+      .filter(element => element.offsetWidth > 0 && element.offsetHeight > 0 && element.dataset.tabId !== state.tabHeaderId)
+      .filter(element => {
+        const candidate = allTabsById.value.get(element.dataset.tabId ?? '');
+
+        if (!candidate || candidate.pinned !== isPinned) return false;
+        return candidate.pinned || tabGroupModel.getGroupIdForTab(candidate.id) === targetGroupId;
+      })
+      .map(element => {
+        const tabId = element.dataset.tabId ?? '';
+        const rect = element.getBoundingClientRect();
+
+        return {
+          tabId,
+          index: indexById.get(tabId) ?? -1,
+          left:  rect.left,
+          width: rect.width || element.offsetWidth,
+        };
+      })
+      .filter(slot => slot.tabId.length > 0 && slot.index >= 0);
+  };
+
+  let cachedTargetGroupId: TabGroupId | undefined = state.initialGroupId;
+
   const reposition = (container: HTMLElement) => {
     const moving = orderedTabs.value.find(tab => tab.id === state.tabHeaderId);
     const pointerX = state.lastClientX;
     const groupElement = Array.from(container.querySelectorAll<HTMLElement>('.tab-group[data-group-id]'))
       .find(element => {
-        const bounds = element.getBoundingClientRect();
-        return pointerX >= bounds.left && pointerX <= bounds.right && state.lastClientY >= bounds.top && state.lastClientY <= bounds.bottom;
+        const groupBounds = element.getBoundingClientRect();
+
+        return pointerX >= groupBounds.left && pointerX <= groupBounds.right && state.lastClientY >= groupBounds.top && state.lastClientY <= groupBounds.bottom;
       });
     const targetGroupId = moving?.pinned ? undefined : groupElement?.dataset.groupId;
-    const tabElements = Array.from(container.querySelectorAll<HTMLElement>('.tab-item'))
-      .filter(element => element.offsetWidth > 0 && element.offsetHeight > 0 && element.dataset.tabId !== state.tabHeaderId)
-      .filter(element => {
-        const tab = allTabsById.value.get(element.dataset.tabId ?? '');
-        if (!tab || tab.pinned !== moving?.pinned) return false;
-        return tab.pinned || tabGroupModel.getGroupIdForTab(tab.id) === targetGroupId;
-      });
-    const target = tabElements.find(element => pointerX < element.getBoundingClientRect().left + element.offsetWidth / 2) ?? tabElements.at(-1);
-    const targetTabId = target?.dataset.tabId;
-    const beforeTarget = target ? pointerX < target.getBoundingClientRect().left + target.offsetWidth / 2 : false;
     const membershipChanged = Boolean(moving && !moving.pinned && tabGroupModel.getGroupIdForTab(moving.id) !== targetGroupId);
 
     if (moving && membershipChanged) tabGroupModel.moveTabToGroup(moving.id, targetGroupId, true);
     if (targetGroupId && isGroupFolded(targetGroupId)) tabGroupModel.setCollapsed(targetGroupId, false);
+
+    if (targetGroupId !== cachedTargetGroupId) {
+      cachedTargetGroupId = targetGroupId;
+      dragGeometry.refreshNeighbours(collectNeighbourSlots(container, targetGroupId, Boolean(moving?.pinned)));
+    }
+
     const currentOrder = orderedTabs.value;
     const fromIndex = currentOrder.findIndex(item => item.id === state.tabHeaderId);
-    const targetPeerIndex = targetTabId ? currentOrder.findIndex(item => item.id === targetTabId) : -1;
-    let targetIndex = targetPeerIndex < 0 ? fromIndex : targetPeerIndex + (beforeTarget ? 0 : 1);
+    const visualLeft = state.lastClientX - state.grabOffsetX;
+    let targetIndex = fromIndex;
 
-    if (targetPeerIndex < 0 && targetGroupId) {
-      const groupIndexes = currentOrder.flatMap((tab, index) => tabGroupModel.getGroupIdForTab(tab.id) === targetGroupId ? [index] : []);
-      targetIndex = groupIndexes.at(-1) ?? fromIndex;
-    } else if (targetPeerIndex < 0 && !targetGroupId && moving && !moving.pinned) {
-      const ungroupedIndexes = currentOrder.flatMap((tab, index) => !tab.pinned && !tabGroupModel.getGroupIdForTab(tab.id) ? [index] : []);
-      targetIndex = ungroupedIndexes[0] ?? fromIndex;
+    if (membershipChanged) {
+      const freshSlots = collectNeighbourSlots(container, targetGroupId, Boolean(moving?.pinned));
+
+      dragGeometry.refreshNeighbours(freshSlots);
+      const draggedCenterX = visualLeft + (state.tabEl.offsetWidth || 1) / 2;
+      const targetSlot = freshSlots.find(slot => draggedCenterX < slot.left + slot.width / 2) ?? freshSlots.at(-1);
+
+      if (targetSlot) {
+        const beforeTarget = draggedCenterX < targetSlot.left + targetSlot.width / 2;
+
+        targetIndex = targetSlot.index + (beforeTarget ? 0 : 1);
+      } else if (targetGroupId) {
+        const groupIndexes = currentOrder.flatMap((candidate, idx) => tabGroupModel.getGroupIdForTab(candidate.id) === targetGroupId ? [idx] : []);
+
+        targetIndex = groupIndexes.at(-1) ?? fromIndex;
+      } else if (moving && !moving.pinned) {
+        const ungroupedIndexes = currentOrder.flatMap((candidate, idx) => !candidate.pinned && !tabGroupModel.getGroupIdForTab(candidate.id) ? [idx] : []);
+
+        targetIndex = ungroupedIndexes[0] ?? fromIndex;
+      }
+    } else {
+      const swap = dragGeometry.resolveSwap(visualLeft, fromIndex);
+
+      if (swap) targetIndex = swap.targetIndex;
     }
 
     if (fromIndex >= 0 && targetIndex >= 0 && (targetIndex !== fromIndex || membershipChanged)) {
       reorderTabs(fromIndex, targetIndex);
       nextTick(() => {
-        if (dragState.value === state && state.active && !state.detached) positionDraggedTab(state, container);
+        if (dragState.value === state && state.active && !state.detached) {
+          dragGeometry.refreshNeighbours(collectNeighbourSlots(container, cachedTargetGroupId, Boolean(moving?.pinned)));
+          positionDraggedTab(state, container);
+        }
       });
     }
     positionDraggedTab(state, container);
@@ -1583,7 +1919,23 @@ function onPointerDown(event: PointerEvent, index: number): void {
       state.active = true;
       tabEl.style.pointerEvents = 'none';
       document.documentElement.classList.add('tab-pointer-dragging');
+      rapidCloseLock.unlock();
       hideStripPopups();
+      const container = getScrollEl();
+      const moving = orderedTabs.value.find(item => item.id === state.tabHeaderId);
+
+      if (container) {
+        const initialGroup = moving?.pinned ? undefined : tabGroupModel.getGroupIdForTab(state.tabHeaderId);
+
+        cachedTargetGroupId = initialGroup;
+        dragGeometry.start(
+          state.tabHeaderId,
+          tabEl.offsetWidth || bounds.width,
+          collectNeighbourSlots(container, initialGroup, Boolean(moving?.pinned)),
+          captureRenderedTabWidths(),
+        );
+        dragLockVersion.value += 1;
+      }
     }
     state.lastClientX = moveEvent.clientX;
     state.lastClientY = moveEvent.clientY;
@@ -1644,7 +1996,7 @@ function cancelCurrentDrag(): void {
 
 function onAuxClick(e: MouseEvent, tab: HeaderTab) {
   if (e.button === 1 && tab.closeable) {
-    closeAnyTab(tab);
+    void closeAnyTab(tab, true);
   }
 }
 
@@ -1986,8 +2338,8 @@ function handleTabContextMenuAction(action: string, headerTab: HeaderTab): void 
   transition: color 160ms, background-color 160ms, border-color 160ms, transform 160ms;
   user-select: none;
 
-  flex: 0 1 180px;
-  min-width: 64px;
+  flex: 0 0 auto;
+  min-width: 0;
   max-width: none;
 }
 
@@ -2403,7 +2755,7 @@ function handleTabContextMenuAction(action: string, headerTab: HeaderTab): void 
 .app-titlebar .tab-active,
 .app-titlebar .tab-active-native {
   z-index: 2;
-  min-width: 64px;
+  min-width: 0;
   margin-bottom: -1px;
   border: 1px solid var(--border-default);
   border-bottom: 0;
@@ -2537,24 +2889,20 @@ html.tab-pointer-dragging * { cursor: grabbing !important; }
 
 .tab-anim-enter-active {
   overflow: hidden;
-  transition: opacity .3s, width .58s var(--tab-spring), min-width .58s var(--tab-spring), max-width .58s var(--tab-spring), padding .58s var(--tab-spring);
+  transition: opacity 150ms ease, width 150ms cubic-bezier(.2, .8, .2, 1), padding 150ms cubic-bezier(.2, .8, .2, 1);
 }
 
 .tab-anim-enter-to {
   opacity: 1;
-  width: 136px;
-  max-width: 176px;
 }
 
 .tab-anim-leave-from {
   opacity: 1;
-  width: 136px;
-  max-width: 176px;
 }
 
 .tab-anim-leave-active {
   overflow: hidden;
-  transition: opacity .3s, width .58s var(--tab-spring), min-width .58s var(--tab-spring), max-width .58s var(--tab-spring), padding .58s var(--tab-spring);
+  transition: opacity 150ms ease, width 150ms cubic-bezier(.2, .8, .2, 1), padding 150ms cubic-bezier(.2, .8, .2, 1);
 }
 
 .tab-anim-leave-to {
@@ -2568,7 +2916,7 @@ html.tab-pointer-dragging * { cursor: grabbing !important; }
 }
 
 .tab-anim-move {
-  transition: transform .58s var(--tab-spring);
+  transition: transform 180ms cubic-bezier(.2, .8, .2, 1);
 }
 
 @media (prefers-reduced-motion: reduce) {

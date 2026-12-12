@@ -63,7 +63,9 @@ async function mountShell(count = 1, toggleTheme: () => void = () => {}, useReal
     routes:  [{ path: '/Browser/:id', component: { render: () => null } }],
   });
 
-  await router.push(`/Browser/${ store.tabs[0].id }`);
+  const initial = store.tabs[0] ?? store.createTab('about:blank', { mode: 'chat' });
+
+  await router.push(`/Browser/${ initial.id }`);
   const generation = ref(0);
   const tabProps = new Map<string, InstanceType<typeof TabStripTab>['$props']>();
   const state = new WindowTabStripState(window, ipc.events!);
@@ -268,5 +270,44 @@ describe('window tab state with real AgentHeaders', () => {
     ipc.events!.emit('tab-context-menu:selected', {}, request.requestId, action);
     await nextTick();
     expect(store.tabs.map(tab => tab.id)).toEqual([left.id, right.id]);
+  });
+
+  it('decouples volatile streaming statusLine detail ticks from reactive tab activity reads', async() => {
+    const chat = store.createTab('about:blank', { mode: 'chat' });
+    const { state } = await mountShell();
+    let reactiveRuns = 0;
+    const stop = vi.fn();
+
+    const { watchEffect } = await import('vue');
+    const dispose = watchEffect(() => {
+      state.readActivity(chat.id);
+      reactiveRuns += 1;
+    });
+
+    ipc.events!.emit('internal-tab-view:chat-running', {}, chat.id, true, { state: 'working', detail: 'Step 1' });
+    await nextTick();
+    const afterStart = reactiveRuns;
+
+    // Repeated streaming detail updates must NOT trigger reactive recomputation of readActivity().
+    ipc.events!.emit('internal-tab-view:chat-running', {}, chat.id, true, { state: 'working', detail: 'Step 2' });
+    ipc.events!.emit('internal-tab-view:chat-running', {}, chat.id, true, { state: 'working', detail: 'Step 3' });
+    await nextTick();
+    expect(reactiveRuns).toBe(afterStart);
+    expect(state.readStatusDetail(chat.id)).toBe('Step 3');
+
+    dispose();
+    stop();
+  });
+
+  it('routes tab-hover:renamed exactly once per window across two mounted headers', async() => {
+    const chat = store.createTab('about:blank', { mode: 'chat' });
+    const { state } = await mountShell(2);
+    const rename = vi.fn();
+
+    expect(ipc.events!.listenerCount('tab-hover:renamed')).toBe(1);
+    state.registerHoverRename('hover-req-1', rename);
+    ipc.events!.emit('tab-hover:renamed', {}, 'hover-req-1', `browser-${ chat.id }`, 'Renamed Thread');
+    ipc.events!.emit('tab-hover:renamed', {}, 'hover-req-1', `browser-${ chat.id }`, 'Renamed Thread');
+    expect(rename).toHaveBeenCalledExactlyOnceWith(`browser-${ chat.id }`, 'Renamed Thread');
   });
 });

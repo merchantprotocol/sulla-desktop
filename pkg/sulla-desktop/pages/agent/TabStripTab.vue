@@ -6,6 +6,7 @@
     :to="tab.route"
     draggable="false"
     class="tab-item text-sm md:text-base"
+    :style="tabStyle"
     :data-tab-id="tab.id"
     :data-tab-index="index"
     :data-active="tab.isActive ? 'true' : undefined"
@@ -120,7 +121,8 @@
       ref="renameInput"
       class="tab-rename"
       type="text"
-      maxlength="80"
+      dir="auto"
+      maxlength="200"
       aria-label="Tab name"
       :value="renameDraft"
       :placeholder="tab.pageTitle"
@@ -134,12 +136,12 @@
     >
     <span
       v-else
-      ref="labelElement"
       class="tab-label"
-      :class="{ 'tab-label-overflowing': labelOverflows }"
+      dir="auto"
+      :class="{ 'tab-label-overflowing': Boolean(overflowing) }"
     >{{ tab.label }}</span>
     <span
-      v-if="tab.closeable"
+      v-if="tab.closeable && tab.isActive && !iconOnly && !compact"
       class="tab-close-spacer"
       aria-hidden="true"
     />
@@ -148,7 +150,7 @@
       class="tab-close"
       type="button"
       aria-label="Close tab"
-      @click.prevent.stop="emit('close', tab)"
+      @click.prevent.stop="emit('close', tab, $event)"
       @pointerdown.stop
     >
       <svg
@@ -164,7 +166,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 
 import type { BrowserTabMode } from '@pkg/composables/useBrowserTabs';
 import { TabNeedsYouIconResolver } from '@pkg/composables/TabNeedsYouIconResolver';
@@ -172,35 +174,37 @@ import type { ThreadActivityState } from '@pkg/pages/chat/messages/threadActivit
 import type { ChatTabBrowserActivityState } from '@pkg/shared/ChatTabActivity';
 
 interface TabStripTabData {
-  id:         string;
-  label:      string;
-  route:      string;
-  isActive:   boolean;
-  pinned:     boolean;
-  working:    boolean;
-  activity?:  ThreadActivityState;
+  id:               string;
+  label:            string;
+  route:            string;
+  isActive:         boolean;
+  pinned:           boolean;
+  working:          boolean;
+  activity?:        ThreadActivityState;
   browserActivity?: ChatTabBrowserActivityState;
-  statusLine: string;
-  native?:    boolean;
-  favicon?:   string;
-  iconPath?:  string;
-  mode?:      BrowserTabMode;
-  closeable?: boolean;
-  browserId?: string;
-  preview?:   boolean;
-  pageTitle?: string;
+  statusLine?:      string;
+  native?:          boolean;
+  favicon?:         string;
+  iconPath?:        string;
+  mode?:            BrowserTabMode;
+  closeable?:       boolean;
+  browserId?:       string;
+  preview?:         boolean;
+  pageTitle?:       string;
 }
 
 const props = defineProps<{
-  tab:            TabStripTabData;
-  index:          number;
-  pinnedBoundary: boolean;
-  dragging:       boolean;
-  renaming:       boolean;
-  renameDraft:    string;
-  activityLabels: Record<ThreadActivityState, string>;
-  compact?:       boolean;
-  iconOnly?:      boolean;
+  tab:             TabStripTabData;
+  index:           number;
+  pinnedBoundary:  boolean;
+  dragging:        boolean;
+  renaming:        boolean;
+  renameDraft:     string;
+  activityLabels:  Record<ThreadActivityState, string>;
+  compact?:        boolean;
+  iconOnly?:       boolean;
+  allocatedWidth?: number;
+  overflowing?:    boolean;
 }>();
 
 const emit = defineEmits<{
@@ -210,7 +214,7 @@ const emit = defineEmits<{
   promote:              [browserId: string];
   auxclick:             [event: MouseEvent, tab: TabStripTabData];
   contextmenu:          [event: MouseEvent, tab: TabStripTabData];
-  close:                [tab: TabStripTabData];
+  close:                [tab: TabStripTabData, event?: MouseEvent];
   'update:renameDraft': [value: string];
   commitRename:         [];
   cancelRename:         [];
@@ -218,17 +222,23 @@ const emit = defineEmits<{
 }>();
 
 const renameInput = ref<HTMLInputElement | null>(null);
-const labelElement = ref<HTMLSpanElement | null>(null);
-const labelOverflows = ref(false);
-let labelResizeObserver: ResizeObserver | null = null;
 const GENERIC_TAB_ICON_PATH = 'M4 4h16v16H4zM8 8h8M8 12h8M8 16h5';
 const browserActivityLabels: Record<ChatTabBrowserActivityState, string> = {
-  working: 'Agent browser is working',
+  working:   'Agent browser is working',
   needs_you: 'Agent browser needs you',
-  error: 'Agent browser page failed to load',
+  error:     'Agent browser page failed to load',
 };
 const needsYouIconResolver = new TabNeedsYouIconResolver();
 const statusIcon = computed(() => needsYouIconResolver.resolve(props.tab.mode, props.tab.activity, props.tab.iconPath || GENERIC_TAB_ICON_PATH));
+
+const tabStyle = computed(() => {
+  if (props.compact || props.tab.pinned || props.iconOnly) return undefined;
+  if (typeof props.allocatedWidth === 'number' && Number.isFinite(props.allocatedWidth) && props.allocatedWidth > 0) {
+    return { width: `${ Math.round(props.allocatedWidth) }px` };
+  }
+  return undefined;
+});
+
 function onPointerDown(event: PointerEvent, index: number): void {
   if (!props.compact) emit('pointerdown', event, index);
 }
@@ -240,44 +250,11 @@ const accessibleLabel = computed(() => [
   props.tab.pinned ? 'Pinned' : '',
 ].filter(Boolean).join(' · '));
 
-function measureLabelOverflow(): void {
-  const label = labelElement.value;
-  const overflows = Boolean(label && label.scrollWidth > label.clientWidth + 1);
-  if (labelOverflows.value !== overflows) labelOverflows.value = overflows;
-}
-
-function observeLabel(): void {
-  labelResizeObserver?.disconnect();
-  const label = labelElement.value;
-  if (!label) {
-    labelOverflows.value = false;
-    return;
-  }
-  labelResizeObserver?.observe(label);
-  measureLabelOverflow();
-}
-
-onMounted(() => {
-  if (typeof ResizeObserver !== 'undefined') {
-    labelResizeObserver = new ResizeObserver(measureLabelOverflow);
-  } else {
-    window.addEventListener('resize', measureLabelOverflow);
-  }
-  observeLabel();
-});
-
-watch(() => [props.tab.label, props.renaming] as const, observeLabel, { flush: 'post' });
-
-onBeforeUnmount(() => {
-  labelResizeObserver?.disconnect();
-  labelResizeObserver = null;
-  if (typeof window !== 'undefined') window.removeEventListener('resize', measureLabelOverflow);
-});
-
 watch(() => props.renaming, async(isRenaming) => {
   if (!isRenaming) return;
   await nextTick();
   const input = renameInput.value;
+
   if (!input || input.getBoundingClientRect().width === 0) return;
   input.focus();
   input.select();

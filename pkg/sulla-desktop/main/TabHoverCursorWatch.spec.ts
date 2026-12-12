@@ -93,4 +93,43 @@ describe('TabHoverCursorWatch', () => {
     expect(clock.clearInterval).toHaveBeenCalledOnce();
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it('keeps the hover card open across tab -> vertical bridge -> popup and dismisses when leaving all three', () => {
+    vi.useFakeTimers();
+    const tabRect = { x: 100, y: 50, width: 80, height: 30 }; // bottom = 80
+    const popupRect = { x: 100, y: 86, width: 340, height: 180 }; // gap [80, 86)
+    let cursor = { x: 120, y: 65 };
+    const onLeave = vi.fn();
+    const watch = new TabHoverCursorWatch(
+      () => cursor,
+      {
+        setInterval:   (callback, milliseconds) => setInterval(callback, milliseconds),
+        clearInterval: handle => clearInterval(handle as ReturnType<typeof setInterval>),
+      },
+      onLeave,
+    );
+
+    watch.start({ tabRect, popupRect }, () => true);
+
+    // Move through the 6px bridge corridor between tab and card.
+    cursor = { x: 140, y: 83 };
+    vi.advanceTimersByTime(100);
+    expect(onLeave).not.toHaveBeenCalled();
+
+    // Move onto the interactive card (to click Rename).
+    cursor = { x: 380, y: 200 };
+    vi.advanceTimersByTime(100);
+    expect(onLeave).not.toHaveBeenCalled();
+
+    // Pause during inline editing: moving far outside must NOT dismiss.
+    watch.setPaused(true);
+    cursor = { x: 900, y: 900 };
+    vi.advanceTimersByTime(300);
+    expect(onLeave).not.toHaveBeenCalled();
+
+    // Resume after editing ends: outside cursor now dismisses cleanly.
+    watch.setPaused(false);
+    vi.advanceTimersByTime(100);
+    expect(onLeave).toHaveBeenCalledOnce();
+  });
 });

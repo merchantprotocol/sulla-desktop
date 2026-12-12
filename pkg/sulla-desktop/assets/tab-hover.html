@@ -7,38 +7,388 @@
   <meta charset="UTF-8" />
   <title>Tab status</title>
   <style>
-    html, body { margin: 0; background: transparent; overflow: hidden; color-scheme: light dark; }
-    body.above { display: flex; flex-direction: column; justify-content: flex-end; min-height: 100vh; }
+    * { box-sizing: border-box; }
+    :root {
+      color-scheme: light dark;
+      --card-bg: var(--bg-elevated, Canvas);
+      --card-page: var(--bg-page, Canvas);
+      --card-hover: var(--bg-surface-hover, ButtonFace);
+      --card-border: var(--border-strong, var(--border-default, ButtonBorder));
+      --card-divider: var(--border-default, ButtonBorder);
+      --card-shadow: var(--elev-raised, none);
+      --card-text: var(--text-primary, CanvasText);
+      --card-secondary: var(--text-secondary, var(--text-muted, GrayText));
+      --card-muted: var(--text-muted, GrayText);
+      --card-accent: var(--accent, Highlight);
+      --card-accent-dim: var(--accent-dim, color-mix(in oklab, var(--card-accent) 16%, transparent));
+      --arrow-left: 28px;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: transparent;
+      overflow: hidden;
+      font: 13px/1.4 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      color: var(--card-text);
+    }
+    body {
+      padding: 8px 4px 4px;
+    }
+    body.above {
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-end;
+      min-height: 100vh;
+      padding: 4px 4px 8px;
+    }
     article {
-      box-sizing: border-box; margin: 2px; padding: 10px 12px;
-      color: var(--text-primary, CanvasText); background: var(--bg-elevated, Canvas);
-      border: 1px solid var(--border-default, ButtonBorder); border-radius: 10px;
-      font: 12px/1.35 system-ui, sans-serif;
+      position: relative;
+      width: 100%;
+      padding: 13px 14px 12px;
+      color: var(--card-text);
+      background: var(--card-bg);
+      border: 1px solid var(--card-border);
+      border-radius: 11px;
+      box-shadow: var(--card-shadow);
       overflow-wrap: anywhere;
     }
-    strong { display: block; margin-bottom: 4px; font-size: 13px; }
-    p { margin: 0; color: var(--text-muted, GrayText); }
-    #detail { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+    article::before {
+      content: "";
+      position: absolute;
+      top: -6px;
+      left: var(--arrow-left);
+      width: 10px;
+      height: 10px;
+      background: var(--card-bg);
+      border-left: 1px solid var(--card-border);
+      border-top: 1px solid var(--card-border);
+      transform: rotate(45deg);
+    }
+    body.above article::before {
+      top: auto;
+      bottom: -6px;
+      border-left: 0;
+      border-top: 0;
+      border-right: 1px solid var(--card-border);
+      border-bottom: 1px solid var(--card-border);
+    }
+    .view-mode[hidden],
+    .edit-mode[hidden],
+    .footer[hidden] {
+      display: none;
+    }
+    h4 {
+      margin: 0 0 7px;
+      font-size: 14px;
+      line-height: 1.35;
+      font-weight: 600;
+      color: var(--card-text);
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 3;
+      overflow: hidden;
+    }
+    h4.renameable {
+      cursor: text;
+    }
+    .status-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12.5px;
+      color: var(--card-secondary);
+    }
+    .spinner {
+      position: relative;
+      flex: none;
+      width: 10px;
+      height: 10px;
+      display: none;
+    }
+    .spinner.active {
+      display: inline-block;
+    }
+    .spinner::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: 50%;
+      background: conic-gradient(from 20deg, transparent 0 45%, var(--card-accent) 90%, transparent);
+      -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 1.8px), var(--card-text) calc(100% - 1.7px));
+      mask: radial-gradient(farthest-side, transparent calc(100% - 1.8px), var(--card-text) calc(100% - 1.7px));
+      animation: tab-hover-spin 1s linear infinite;
+    }
+    #detail {
+      margin: 4px 0 0;
+      font-size: 12px;
+      color: var(--card-muted);
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 2;
+      overflow: hidden;
+    }
+    #detail:empty {
+      display: none;
+    }
+    .footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-top: 11px;
+      padding-top: 10px;
+      border-top: 1px solid var(--card-divider);
+    }
+    .footer small {
+      font-size: 11.5px;
+      color: var(--card-muted);
+    }
+    .rename-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 26px;
+      padding: 0 10px;
+      border-radius: 7px;
+      border: 1px solid var(--card-border);
+      background: color-mix(in oklab, var(--card-text) 5%, transparent);
+      color: var(--card-text);
+      font: inherit;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .rename-btn:hover,
+    .rename-btn:focus-visible {
+      border-color: var(--card-accent);
+      background: var(--card-accent-dim);
+      outline: none;
+    }
+    .rename-btn svg {
+      width: 13px;
+      height: 13px;
+      stroke: var(--card-accent);
+      fill: none;
+      stroke-width: 1.8;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+    .rename-input {
+      display: block;
+      width: 100%;
+      height: 36px;
+      padding: 0 11px;
+      border-radius: 8px;
+      background: var(--card-page);
+      border: 1.5px solid var(--card-accent);
+      box-shadow: 0 0 0 3px var(--card-accent-dim);
+      color: var(--card-text);
+      font: inherit;
+      font-size: 14px;
+      font-weight: 600;
+      outline: none;
+    }
+    .hint {
+      display: flex;
+      gap: 14px;
+      margin-top: 9px;
+      font-size: 12px;
+      color: var(--card-muted);
+    }
+    .hint kbd {
+      font: 600 11px ui-monospace, SFMono-Regular, Menlo, monospace;
+      color: var(--card-text);
+      background: color-mix(in oklab, var(--card-text) 8%, transparent);
+      border: 1px solid var(--card-border);
+      border-radius: 4px;
+      padding: 1px 6px;
+      margin-right: 4px;
+    }
+    @keyframes tab-hover-spin {
+      to { transform: rotate(1turn); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .spinner::after { animation: none; }
+    }
   </style>
 </head>
 <body>
   <article>
-    <strong id="title" dir="auto"></strong>
-    <p id="status"></p>
-    <p id="detail" dir="auto"></p>
+    <div id="view-mode" class="view-mode">
+      <h4 id="title" dir="auto"></h4>
+      <div class="status-row">
+        <span id="spinner" class="spinner" aria-hidden="true"></span>
+        <span id="status"></span>
+      </div>
+      <p id="detail" dir="auto"></p>
+      <div id="footer" class="footer" hidden>
+        <small>Double-click title to rename</small>
+        <button id="rename-btn" class="rename-btn" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 20h4L19 9l-4-4L4 16z" />
+            <path d="m13.5 6.5 4 4" />
+          </svg>
+          <span>Rename</span>
+        </button>
+      </div>
+    </div>
+    <div id="edit-mode" class="edit-mode" hidden>
+      <input
+        id="rename-input"
+        class="rename-input"
+        type="text"
+        dir="auto"
+        aria-label="Rename tab"
+        autocomplete="off"
+        spellcheck="false"
+      />
+      <div class="hint">
+        <span><kbd>Enter</kbd>to save</span>
+        <span><kbd>Esc</kbd>to cancel</span>
+      </div>
+    </div>
   </article>
   <script>
     const { ipcRenderer } = require("electron");
 
+    const PALETTE_TOKENS = [
+      "bg-elevated",
+      "bg-page",
+      "bg-surface-hover",
+      "border-default",
+      "border-strong",
+      "elev-raised",
+      "text-primary",
+      "text-secondary",
+      "text-muted",
+      "accent",
+      "accent-dim",
+      "status-warning",
+      "status-error",
+    ];
+    const MAX_TITLE_CODE_POINTS = 200;
+
+    const viewModeEl = document.getElementById("view-mode");
+    const editModeEl = document.getElementById("edit-mode");
+    const titleEl = document.getElementById("title");
+    const spinnerEl = document.getElementById("spinner");
+    const statusEl = document.getElementById("status");
+    const detailEl = document.getElementById("detail");
+    const footerEl = document.getElementById("footer");
+    const renameBtn = document.getElementById("rename-btn");
+    const renameInput = document.getElementById("rename-input");
+
+    let currentId = "";
+    let currentTitle = "";
+    let renameable = false;
+    let editing = false;
+    let finishedEdit = false;
+
+    function clampCodePoints(value) {
+      const chars = Array.from(value || "");
+      return chars.length > MAX_TITLE_CODE_POINTS ? chars.slice(0, MAX_TITLE_CODE_POINTS).join("") : (value || "");
+    }
+
+    function showViewMode() {
+      editing = false;
+      finishedEdit = false;
+      viewModeEl.hidden = false;
+      editModeEl.hidden = true;
+    }
+
+    function enterEditMode() {
+      if (!renameable || !currentId || editing) return;
+      editing = true;
+      finishedEdit = false;
+      viewModeEl.hidden = true;
+      editModeEl.hidden = false;
+      renameInput.value = clampCodePoints(currentTitle);
+      ipcRenderer.send("tab-hover:editing", currentId, true);
+      renameInput.focus();
+      renameInput.select();
+    }
+
+    function commitRename() {
+      if (!editing || finishedEdit || !currentId) return;
+      finishedEdit = true;
+      editing = false;
+      const trimmed = clampCodePoints(renameInput.value).trim();
+      if (!trimmed || trimmed === currentTitle) {
+        ipcRenderer.send("tab-hover:dismiss", currentId);
+        return;
+      }
+      ipcRenderer.send("tab-hover:rename", currentId, trimmed);
+    }
+
+    function cancelRename() {
+      if (!editing || finishedEdit || !currentId) return;
+      finishedEdit = true;
+      editing = false;
+      ipcRenderer.send("tab-hover:dismiss", currentId);
+    }
+
+    renameBtn.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      enterEditMode();
+    });
+
+    titleEl.addEventListener("dblclick", (event) => {
+      if (!renameable) return;
+      event.preventDefault();
+      enterEditMode();
+    });
+
+    renameInput.addEventListener("input", () => {
+      const clamped = clampCodePoints(renameInput.value);
+      if (clamped !== renameInput.value) renameInput.value = clamped;
+    });
+
+    renameInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        commitRename();
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        cancelRename();
+      }
+    });
+
+    renameInput.addEventListener("blur", () => {
+      if (!editing || finishedEdit) return;
+      commitRename();
+    });
+
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && currentId) {
+        event.preventDefault();
+        if (editing) cancelRename();
+        else ipcRenderer.send("tab-hover:dismiss", currentId);
+      }
+    });
+
     ipcRenderer.on("tab-hover:data", (_event, data) => {
-      document.body.classList.toggle("above", data.above);
+      currentId = typeof data.id === "string" ? data.id : "";
+      currentTitle = typeof data.title === "string" ? data.title : "";
+      renameable = Boolean(data.renameable);
+      showViewMode();
+
+      document.body.classList.toggle("above", Boolean(data.above));
       const style = document.documentElement.style;
-      for (const token of ["bg-elevated", "border-default", "text-primary", "text-muted"]) {
+      for (const token of PALETTE_TOKENS) {
         style.setProperty("--" + token, data.palette?.[token] || "");
       }
-      for (const field of ["title", "status", "detail"]) {
-        document.getElementById(field).textContent = data[field];
+      if (typeof data.arrowOffset === "number" && Number.isFinite(data.arrowOffset)) {
+        style.setProperty("--arrow-left", Math.round(data.arrowOffset) + "px");
       }
+
+      titleEl.textContent = currentTitle;
+      titleEl.classList.toggle("renameable", renameable);
+      spinnerEl.classList.toggle("active", Boolean(data.working));
+      statusEl.textContent = typeof data.status === "string" ? data.status : "";
+      detailEl.textContent = typeof data.detail === "string" ? data.detail : "";
+      footerEl.hidden = !renameable;
     });
   </script>
 </body>

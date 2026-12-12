@@ -4,10 +4,25 @@
 
 import type { TabGroupColorToken } from './TabGroupColor';
 
-export type TabStripPopupPalette = Partial<Record<
-  'bg-elevated' | 'bg-surface-hover' | 'border-default' | 'elev-raised' | 'text-primary' | 'text-muted' | 'status-warning' | 'status-error',
-  string
->>;
+export const TAB_STRIP_POPUP_PALETTE_TOKENS = [
+  'bg-elevated',
+  'bg-page',
+  'bg-surface-hover',
+  'border-default',
+  'border-strong',
+  'elev-raised',
+  'text-primary',
+  'text-secondary',
+  'text-muted',
+  'accent',
+  'accent-dim',
+  'status-warning',
+  'status-error',
+] as const;
+
+export type TabStripPopupPaletteToken = typeof TAB_STRIP_POPUP_PALETTE_TOKENS[number];
+
+export type TabStripPopupPalette = Partial<Record<TabStripPopupPaletteToken, string>>;
 
 export interface TabAttentionRow {
   id:        string;
@@ -73,11 +88,14 @@ export interface TabGroupPopoverRequest {
 }
 
 export interface TabHoverRequest {
-  id:      string;
-  anchor:  { x: number; y: number; aboveY: number };
-  tabRect: { x: number; y: number; width: number; height: number };
-  palette: TabStripPopupPalette;
-  title:   string;
-  status:  string;
-  detail:  string;
+  id:          string;
+  tabId?:      string;
+  anchor:      { x: number; y: number; aboveY: number };
+  tabRect:     { x: number; y: number; width: number; height: number };
+  palette:     TabStripPopupPalette;
+  title:       string;
+  status:      string;
+  detail:      string;
+  working?:    boolean;
+  renameable?: boolean;
 }

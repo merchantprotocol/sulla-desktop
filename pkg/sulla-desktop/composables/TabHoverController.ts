@@ -15,6 +15,10 @@ export class TabHoverController {
     private readonly hide: (id: string) => void,
   ) {}
 
+  get activeId(): string | undefined {
+    return this.shownId;
+  }
+
   schedule(readVisibleRequest: () => TabHoverRequest | undefined): void {
     this.cancel();
     this.timer = this.clock.setTimeout(() => {
@@ -27,9 +31,14 @@ export class TabHoverController {
     }, 350);
   }
 
-  cancel(): void {
+  /** Cancel only an unshown pre-hover delay so a visible interactive card stays open while moving pointer onto it. */
+  cancelPending(): void {
     if (this.timer !== undefined) this.clock.clearTimeout(this.timer);
     this.timer = undefined;
+  }
+
+  cancel(): void {
+    this.cancelPending();
     if (this.shownId !== undefined) this.hide(this.shownId);
     this.shownId = undefined;
   }

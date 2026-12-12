@@ -17,6 +17,7 @@ class FakeContents extends EventEmitter {
   send = vi.fn();
   getZoomFactor = () => this.owner.zoom;
   isDestroyed = () => this.owner.destroyed;
+  isCrashed = () => false;
 
   constructor(readonly owner: FakeWindow) {
     super();
@@ -44,6 +45,10 @@ class FakeWindow extends EventEmitter {
   isDestroyed = () => this.destroyed;
   isFocused = () => this.focused;
   getContentBounds = () => this.bounds;
+  focus = vi.fn(() => {
+    this.focused = true;
+    this.emit('focus');
+  });
   showInactive = () => {
     this.visible = true;
     this.emit('show');
@@ -56,7 +61,10 @@ class FakeWindow extends EventEmitter {
 
   constructor(popup = false) {
     super();
-    if (popup) popups.push(this);
+    if (popup) {
+      this.focused = false;
+      popups.push(this);
+    }
   }
 
   destroy(): void {
@@ -127,23 +135,91 @@ describe('TabHoverWindow', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it.each([
-    { x: 200, y: 270 },
-    { x: 180, y: 300 },
-  ])('hides when the cursor reaches the first pixel past the right or bottom edge ($x, $y)', async(cursor) => {
+  it('stays open when moving from tab through bridge onto interactive popup and dismisses when leaving both', async() => {
     const owner = opener();
     const hover = new TabHoverWindow();
 
-    await hover.show(owner as never, request() as never);
+    await hover.show(owner as never, request({ tabId: 'browser-1', renameable: true }) as never);
     const popup = popups[0];
 
+    // Interactive popup must NOT ignore mouse events.
+    expect(popup.setIgnoreMouseEvents).not.toHaveBeenCalled();
+
+    // Inside tab: stays open.
     electron.screen.getCursorScreenPoint.mockReturnValue({ x: 199, y: 299 });
     await vi.advanceTimersByTimeAsync(100);
     expect(popup.visible).toBe(true);
 
-    electron.screen.getCursorScreenPoint.mockReturnValue(cursor);
+    // Inside bridge between tab bottom (300) and popup top (310): stays open.
+    electron.screen.getCursorScreenPoint.mockReturnValue({ x: 180, y: 304 });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(popup.visible).toBe(true);
+
+    // Inside popup card: stays open.
+    electron.screen.getCursorScreenPoint.mockReturnValue({ x: 260, y: 350 });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(popup.visible).toBe(true);
+
+    // Outside tab, bridge, and popup (right of tab above popup): hides.
+    electron.screen.getCursorScreenPoint.mockReturnValue({ x: 200, y: 270 });
     await vi.advanceTimersByTimeAsync(100);
     expect(popup.visible).toBe(false);
+  });
+
+  it('keeps hover card open when entering inline edit mode even as owner blurs, validates rename IPC, and guards edge inputs', async() => {
+    const owner = opener();
+    const hover = new TabHoverWindow();
+
+    await hover.show(owner as never, request({ id: 'req-1', tabId: 'browser-1', renameable: true }) as never);
+    const popup = popups[0];
+
+    // Entering edit mode focuses popup and pauses cursor leave dismissal.
+    hover.setEditing(popup.webContents as never, 'req-1', true);
+    expect(popup.focus).toHaveBeenCalled();
+
+    // Owner blurring because focus moved into popup must NOT dismiss the hover card.
+    owner.focused = false;
+    owner.emit('blur');
+    electron.screen.getCursorScreenPoint.mockReturnValue({ x: 750, y: 550 });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(popup.visible).toBe(true);
+
+    // Stale requestId and unauthorized senders are rejected.
+    const other = new FakeWindow();
+
+    hover.rename(other.webContents as never, 'req-1', 'Spoofed');
+    hover.rename(popup.webContents as never, 'stale-id', 'Stale');
+    expect(owner.webContents.send).not.toHaveBeenCalled();
+
+    // Emoji + RTL + >200 code points are safely clamped to 200 code points without splitting surrogate pairs.
+    const longEmojiTitle = '🚀مرحبا ' + '🔥'.repeat(210);
+
+    hover.rename(popup.webContents as never, 'req-1', longEmojiTitle);
+    expect(popup.visible).toBe(false);
+    expect(owner.webContents.send).toHaveBeenCalledOnce();
+    const [channel, sentId, sentTabId, sentTitle] = owner.webContents.send.mock.calls[0];
+
+    expect(channel).toBe('tab-hover:renamed');
+    expect(sentId).toBe('req-1');
+    expect(sentTabId).toBe('browser-1');
+    expect(Array.from(sentTitle as string).length).toBe(200);
+    expect((sentTitle as string).startsWith('🚀مرحبا ')).toBe(true);
+
+    // Empty/whitespace-only rename safely dismisses without sending tab-hover:renamed.
+    owner.focused = true;
+    owner.webContents.send.mockClear();
+    await hover.show(owner as never, request({ id: 'req-2', tabId: 'browser-1', renameable: true }) as never);
+    hover.rename(popup.webContents as never, 'req-2', '   \t\n  ');
+    expect(popup.visible).toBe(false);
+    expect(owner.webContents.send).not.toHaveBeenCalled();
+  });
+
+  it('rejects palettes containing CSS injection tokens', async() => {
+    const owner = opener();
+    const hover = new TabHoverWindow();
+
+    await hover.show(owner as never, request({ palette: { accent: 'red; background: url(https://evil.test)' } }) as never);
+    expect(popups).toHaveLength(0);
   });
 
   it('hides when the owner loses focus even without a renderer hide event', async() => {
@@ -232,11 +308,14 @@ describe('TabHoverWindow', () => {
     const owner = opener();
     owner.zoom = 1.25;
     const start = vi.fn();
-    const hover = new TabHoverWindow(() => ({ start, stop: vi.fn() } as never));
+    const hover = new TabHoverWindow(() => ({ start, stop: vi.fn(), setPaused: vi.fn() } as never));
 
     await hover.show(owner as never, request() as never);
 
-    expect(start).toHaveBeenCalledWith({ x: 112, y: 225, width: 51, height: 38 }, expect.any(Function));
+    expect(start).toHaveBeenCalledWith(
+      expect.objectContaining({ tabRect: { x: 112, y: 225, width: 51, height: 38 }, popupRect: expect.any(Object) }),
+      expect.any(Function),
+    );
   });
 
   it('removes child-content listeners after hide and ignores later events', async() => {

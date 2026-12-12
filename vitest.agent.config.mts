@@ -123,6 +123,13 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/composables/TabAgentHeaderLifecycle.spec.ts',
     'pkg/sulla-desktop/composables/TabGroupMenuActions.spec.ts',
     'pkg/sulla-desktop/composables/TabGroupPopoverBridge.spec.ts',
+    'pkg/sulla-desktop/composables/TabTitleMeasurer.spec.ts',
+    'pkg/sulla-desktop/composables/TabStripLayoutAllocator.spec.ts',
+    'pkg/sulla-desktop/composables/TabRapidCloseLock.spec.ts',
+    'pkg/sulla-desktop/composables/TabDragGeometry.spec.ts',
+    'pkg/sulla-desktop/composables/TabHoverController.spec.ts',
+    'pkg/sulla-desktop/main/TabHoverCursorWatch.spec.ts',
+    'pkg/sulla-desktop/main/tabHoverWindow.spec.ts',
     // Conversations Discover (S4)
     'pkg/sulla-desktop/pages/conversations/DiscoveryDirectoryModel.spec.ts',
     'pkg/sulla-desktop/pages/conversations/components/CreateConversationServerDialogDraft.spec.ts',

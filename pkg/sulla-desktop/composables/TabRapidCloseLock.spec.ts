@@ -1,0 +1,86 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { TabRapidCloseLock } from './TabRapidCloseLock';
+
+describe('TabRapidCloseLock', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  const create = () => {
+    const onChange = vi.fn();
+    const lock = new TabRapidCloseLock(
+      {
+        setTimeout:   (callback, delay) => setTimeout(callback, delay),
+        clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
+      },
+      onChange,
+      250,
+    );
+
+    return { lock, onChange };
+  };
+
+  it('freezes remaining tab widths across consecutive non-rightmost mouse closes', () => {
+    const { lock } = create();
+    const widths = new Map([['t1', 140], ['t2', 140], ['t3', 140], ['t4', 140]]);
+
+    lock.onMouseClose('t1', ['t1', 't2', 't3', 't4'], widths);
+    expect(lock.isLocked).toBe(true);
+    expect(lock.lockedWidths?.get('t2')).toBe(140);
+    expect(lock.lockedWidths?.has('t1')).toBe(false);
+
+    // Second consecutive rapid close preserves the frozen widths of survivors.
+    lock.onMouseClose('t2', ['t2', 't3', 't4'], new Map([['t2', 200], ['t3', 200], ['t4', 200]]));
+    expect(lock.isLocked).toBe(true);
+    expect(lock.lockedWidths?.get('t3')).toBe(140);
+    expect(lock.lockedWidths?.get('t4')).toBe(140);
+  });
+
+  it('unlocks immediately when closing the rightmost tab', () => {
+    const { lock } = create();
+    const widths = new Map([['t1', 140], ['t2', 140], ['t3', 140]]);
+
+    lock.onMouseClose('t1', ['t1', 't2', 't3'], widths);
+    expect(lock.isLocked).toBe(true);
+
+    lock.onMouseClose('t3', ['t2', 't3'], widths);
+    expect(lock.isLocked).toBe(false);
+    expect(lock.lockedWidths).toBeUndefined();
+  });
+
+  it('unlocks 250ms after pointer leaves the strip and cancels unlock if pointer re-enters', () => {
+    const { lock } = create();
+
+    lock.onMouseClose('t1', ['t1', 't2', 't3'], new Map([['t1', 120], ['t2', 120], ['t3', 120]]));
+    lock.onPointerLeaveStrip();
+    vi.advanceTimersByTime(200);
+    expect(lock.isLocked).toBe(true);
+
+    // Re-entering cancels the pending unlock.
+    lock.onPointerEnterStrip();
+    vi.advanceTimersByTime(300);
+    expect(lock.isLocked).toBe(true);
+
+    // Leaving again unlocks at 250ms.
+    lock.onPointerLeaveStrip();
+    vi.advanceTimersByTime(249);
+    expect(lock.isLocked).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(lock.isLocked).toBe(false);
+  });
+
+  it('unlocks immediately on explicit unlock (keyboard, resize, drag, tab add)', () => {
+    const { lock, onChange } = create();
+
+    lock.onMouseClose('t1', ['t1', 't2'], new Map([['t1', 130], ['t2', 130]]));
+    expect(lock.isLocked).toBe(true);
+
+    lock.unlock();
+    expect(lock.isLocked).toBe(false);
+    expect(onChange).toHaveBeenCalledTimes(2);
+  });
+});
