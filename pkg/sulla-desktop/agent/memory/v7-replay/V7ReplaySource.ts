@@ -114,7 +114,6 @@ export class V7ReplaySourceParser {
       }
 
       rawRows.forEach((rawJson, sourceOrdinal) => {
-        const value = this.freezeJson(parsedRows[sourceOrdinal]);
         const rowScanner = new JsonTextSpanScanner(rawJson);
         let duplicateKeys: boolean;
         let duplicateTopLevelIdentityValues: Readonly<Record<string, readonly ReadonlyJsonValue[]>> | undefined;
@@ -130,6 +129,13 @@ export class V7ReplaySourceParser {
         if (duplicateKeys) issues.push('row contains duplicate JSON object keys');
         if (rowScanner.hasLossyNumbers()) issues.push('row contains a non-integer, non-finite, or unsafe JSON number');
         const parseIssue = issues.length ? issues.join('; ') : undefined;
+        let value: ReadonlyJsonValue;
+        try {
+          // Freeze only after the scanner has established a bounded nesting depth.
+          value = this.freezeJson(parsedRows[sourceOrdinal]);
+        } catch {
+          throw new Error('V7 replay source could not be inspected safely');
+        }
         const gapIdToken = relation === 'gaps' && !duplicateKeys
           ? rowScanner.readTopLevelValueToken('id')
           : undefined;
@@ -231,7 +237,11 @@ class JsonTextSpanScanner {
   } {
     let position = this.skipWhitespace(0);
     if (this.text[position] !== '{') {
-      return { hasDuplicates: false, topLevelValueTokens: new Map() };
+      const end = this.readValueEnd(position);
+      return {
+        hasDuplicates: this.hasDuplicateObjectKeysInValue(position, end, 0),
+        topLevelValueTokens: new Map(),
+      };
     }
     position = this.skipWhitespace(position + 1);
     const keys = new Set<string>();
@@ -275,14 +285,15 @@ class JsonTextSpanScanner {
     const first = this.text[start];
     if (first === '[') {
       let position = this.skipWhitespace(start + 1);
+      let hasDuplicates = false;
       while (position < end - 1 && this.text[position] !== ']') {
         const valueEnd = this.readValueEnd(position);
-        if (this.hasDuplicateObjectKeysInValue(position, valueEnd, depth + 1)) return true;
+        if (this.hasDuplicateObjectKeysInValue(position, valueEnd, depth + 1)) hasDuplicates = true;
         position = this.skipWhitespace(valueEnd);
         if (this.text[position] === ',') position = this.skipWhitespace(position + 1);
         else if (this.text[position] !== ']') throw new Error('Expected an array delimiter');
       }
-      return false;
+      return hasDuplicates;
     }
     if (first !== '{') return false;
 
