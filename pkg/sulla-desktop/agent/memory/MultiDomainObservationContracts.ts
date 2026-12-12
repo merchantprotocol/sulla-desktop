@@ -13,12 +13,9 @@ export type MultiDomainObservationDomain =
   | 'skills'
   | 'world';
 
-/** Must be minted from trusted request/auth context; never construct from a user query. */
+/** Opaque lookup only. Read scope identity is derived from the current durable grant, not caller fields. */
 export interface MultiDomainObservationScopeKey {
-  readonly subjectId: string;
-  readonly agentId: string;
-  readonly workspaceId?: string;
-  readonly authEpoch: string;
+  readonly authorityRef: string;
 }
 
 export interface MultiDomainObservationRow {
@@ -93,8 +90,33 @@ export interface MultiDomainObservationScopeGrant {
   readonly agentId: string;
   readonly workspaceId?: string;
   readonly authEpoch: string;
-  /** Opaque authority reference from the committed source, not a model-created scope. */
+  /** Opaque, non-reusable durable grant identifier from trusted auth context. */
   readonly authorityRef: string;
+  /** Database-issued fencing generation captured with the committed source. */
+  readonly grantFence: string;
+}
+
+/** Input to the trusted adapter's durable grant registration; never populated from a user query. */
+export interface MultiDomainObservationScopeGrantInput {
+  readonly subjectId: string;
+  readonly agentId: string;
+  readonly workspaceId?: string;
+  readonly authEpoch: string;
+  readonly authorityRef: string;
+}
+
+export interface MultiDomainObservationScopeGrantRevocation {
+  readonly authorityRef: string;
+  readonly revocationId: string;
+  readonly actorId: string;
+  readonly reason: string;
+  readonly occurredAt: string;
+}
+
+/** Implemented by inert storage and called only by a trusted current-authority adapter. */
+export interface MultiDomainObservationScopeGrantPort {
+  establishCurrentGrant(input: MultiDomainObservationScopeGrantInput): Promise<MultiDomainObservationScopeGrant>;
+  revokeCurrentGrant(revocation: MultiDomainObservationScopeGrantRevocation): Promise<{ duplicate: boolean; grantFence: string }>;
 }
 
 export interface MultiDomainObservationEvidence {
@@ -149,19 +171,37 @@ export interface MultiDomainObservationSourceRevocation {
   readonly occurredAt: string;
 }
 
-export interface MultiDomainObservationProposal {
-  readonly operation: 'upsert' | 'remove';
+interface MultiDomainObservationProposalBase {
   readonly domain: MultiDomainObservationDomain;
   readonly scope: MultiDomainObservationScopeGrant;
   readonly claimSubject: string;
   readonly claimPredicate: string;
-  readonly statement: string | null;
   readonly priority: boolean;
   readonly context: string;
-  readonly assertion: 'fact' | 'inference' | 'retirement';
   readonly provenance: string;
   readonly evidenceIds: readonly string[];
 }
+
+/** Support adds independent evidence; correction/retirement must name the exact current revision. */
+export type MultiDomainObservationProposal =
+  | (MultiDomainObservationProposalBase & {
+    readonly disposition: 'support';
+    readonly operation: 'upsert';
+    readonly statement: string;
+    readonly targetRevisionId?: never;
+  })
+  | (MultiDomainObservationProposalBase & {
+    readonly disposition: 'correction';
+    readonly operation: 'upsert';
+    readonly statement: string;
+    readonly targetRevisionId: string;
+  })
+  | (MultiDomainObservationProposalBase & {
+    readonly disposition: 'retirement';
+    readonly operation: 'remove';
+    readonly statement: null;
+    readonly targetRevisionId: string;
+  });
 
 export interface MultiDomainObservationExtractor {
   readonly version: string;

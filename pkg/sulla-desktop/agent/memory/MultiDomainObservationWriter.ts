@@ -105,7 +105,7 @@ export class MultiDomainObservationWriter {
       if (!await this.repository.renewLease(lease, MultiDomainObservationWriter.LEASE_MS)) {
         return { status: 'lease-lost', jobId: lease.jobId };
       }
-      await this.repository.applyAndAdvance(lease, index, persisted[index]);
+      await this.repository.applyAndAdvance(lease, index);
     }
     const completed = await this.repository.complete(lease);
     return { status: completed.status, jobId: lease.jobId, applied: completed.applied, ignored: completed.ignored };
@@ -115,10 +115,9 @@ export class MultiDomainObservationWriter {
     const plan: MultiDomainObservationStoredProposal[] = [];
     for (const proposal of this.coalesceEquivalentAssertions(proposals)) {
       const claimIdentity = this.claimIdentity(proposal);
-      const expectedHeadRevision = await this.repository.headRevision(proposal.scope, proposal.domain, claimIdentity);
-      if (proposal.operation === 'remove' && expectedHeadRevision === null) {
-        throw new MultiDomainObservationValidationError('retirement_target_missing', 'A retirement must name an existing current claim');
-      }
+      const expectedHeadRevision = proposal.disposition === 'support'
+        ? await this.repository.headRevision(proposal.scope, proposal.domain, claimIdentity)
+        : proposal.targetRevisionId;
       plan.push({ proposal, claimIdentity, claimId: this.createId(), revisionId: this.createId(), expectedHeadRevision });
     }
     return plan;
@@ -131,7 +130,7 @@ export class MultiDomainObservationWriter {
     const result: MultiDomainObservationProposal[] = [];
     const indexByAssertion = new Map<string, number>();
     for (const proposal of proposals) {
-      if (proposal.operation !== 'upsert') {
+      if (proposal.disposition !== 'support') {
         result.push(proposal);
         continue;
       }
@@ -160,13 +159,14 @@ export class MultiDomainObservationWriter {
       proposal.scope.workspaceId ?? null,
       proposal.scope.authEpoch,
       proposal.scope.authorityRef,
+      proposal.scope.grantFence,
       proposal.domain,
       proposal.claimSubject.trim(),
       proposal.claimPredicate.trim(),
       proposal.statement,
       proposal.priority,
       proposal.context.trim(),
-      proposal.assertion,
+      proposal.disposition,
       proposal.provenance.trim(),
     ]);
   }
@@ -178,6 +178,7 @@ export class MultiDomainObservationWriter {
       workspaceId: scope.workspaceId ?? null,
       authEpoch: scope.authEpoch,
       authorityRef: scope.authorityRef,
+      grantFence: scope.grantFence,
     })).sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
     const evidence = source.evidence.map(item => ({
       id: item.id,
@@ -220,6 +221,8 @@ export class MultiDomainObservationWriter {
       proposal.scope.agentId,
       proposal.scope.workspaceId ?? '',
       proposal.scope.authEpoch,
+      proposal.scope.authorityRef,
+      proposal.scope.grantFence,
       proposal.domain,
       proposal.claimSubject.normalize('NFKC').trim().toLowerCase(),
       proposal.claimPredicate.normalize('NFKC').trim().toLowerCase(),

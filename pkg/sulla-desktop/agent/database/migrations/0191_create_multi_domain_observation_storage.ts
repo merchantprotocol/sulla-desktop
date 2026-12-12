@@ -11,6 +11,28 @@ export const up = `
   );
   INSERT INTO multi_domain_observation_clock (singleton) VALUES (TRUE) ON CONFLICT (singleton) DO NOTHING;
 
+  CREATE TABLE IF NOT EXISTS multi_domain_observation_scope_grants (
+    authority_ref TEXT PRIMARY KEY,
+    subject_id TEXT,
+    agent_id TEXT,
+    workspace_id TEXT,
+    auth_epoch TEXT,
+    grant_fence BIGINT NOT NULL DEFAULT 1 CHECK (grant_fence > 0),
+    revoked_at TIMESTAMPTZ,
+    revocation_id TEXT UNIQUE,
+    revocation_actor_id TEXT,
+    revocation_reason TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (
+      (revoked_at IS NULL AND subject_id IS NOT NULL AND agent_id IS NOT NULL AND workspace_id IS NOT NULL AND auth_epoch IS NOT NULL
+        AND revocation_id IS NULL AND revocation_actor_id IS NULL AND revocation_reason IS NULL)
+      OR
+      (revoked_at IS NOT NULL AND revocation_id IS NOT NULL AND revocation_actor_id IS NOT NULL AND revocation_reason IS NOT NULL)
+    )
+  );
+  COMMENT ON TABLE multi_domain_observation_scope_grants IS
+    'Opaque one-use grant references. Scope identity is immutable; revocation advances the fence and leaves a tombstone.';
+
   CREATE TABLE IF NOT EXISTS multi_domain_observation_sources (
     source_id TEXT PRIMARY KEY,
     source_kind TEXT NOT NULL CHECK (source_kind = 'conversation_user_turn'),
@@ -60,13 +82,15 @@ export const up = `
     agent_id TEXT NOT NULL,
     workspace_id TEXT NOT NULL DEFAULT '',
     auth_epoch TEXT NOT NULL,
+    authority_ref TEXT NOT NULL REFERENCES multi_domain_observation_scope_grants(authority_ref),
+    grant_fence BIGINT NOT NULL CHECK (grant_fence > 0),
     head_revision_id UUID,
     head_cursor BIGINT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (subject_id, agent_id, workspace_id, auth_epoch, domain, claim_identity)
+    UNIQUE (authority_ref, grant_fence, domain, claim_identity)
   );
   CREATE INDEX IF NOT EXISTS idx_multi_domain_observation_claim_scope
-    ON multi_domain_observation_claims (subject_id, agent_id, workspace_id, auth_epoch, domain, head_cursor);
+    ON multi_domain_observation_claims (authority_ref, grant_fence, domain, head_cursor);
 
   CREATE TABLE IF NOT EXISTS multi_domain_observation_revisions (
     revision_id UUID PRIMARY KEY,
@@ -80,13 +104,14 @@ export const up = `
     actor_label TEXT NOT NULL,
     scope_context TEXT NOT NULL,
     context TEXT NOT NULL,
-    assertion TEXT NOT NULL CHECK (assertion IN ('fact','inference','retirement')),
+    disposition TEXT NOT NULL CHECK (disposition IN ('support','correction','retirement')),
     provenance TEXT NOT NULL,
     source_id TEXT NOT NULL REFERENCES multi_domain_observation_sources(source_id),
     expected_head_revision_id UUID,
     change_cursor BIGINT NOT NULL UNIQUE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CHECK ((operation = 'upsert' AND statement IS NOT NULL) OR (operation = 'remove' AND statement IS NULL))
+    CHECK ((operation = 'upsert' AND statement IS NOT NULL AND disposition IN ('support','correction'))
+        OR (operation = 'remove' AND statement IS NULL AND disposition = 'retirement'))
   );
   CREATE INDEX IF NOT EXISTS idx_multi_domain_observation_revisions_claim_cursor
     ON multi_domain_observation_revisions (claim_id, change_cursor DESC);
@@ -129,13 +154,15 @@ export const up = `
     agent_id TEXT NOT NULL,
     workspace_id TEXT NOT NULL DEFAULT '',
     auth_epoch TEXT NOT NULL,
+    authority_ref TEXT NOT NULL REFERENCES multi_domain_observation_scope_grants(authority_ref),
+    grant_fence BIGINT NOT NULL CHECK (grant_fence > 0),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
   );
   CREATE INDEX IF NOT EXISTS idx_multi_domain_observation_changes_scope_cursor
-    ON multi_domain_observation_changes (subject_id, agent_id, workspace_id, auth_epoch, cursor);
+    ON multi_domain_observation_changes (authority_ref, grant_fence, cursor);
 
   CREATE TABLE IF NOT EXISTS multi_domain_observation_source_revocations (
-    source_id TEXT PRIMARY KEY REFERENCES multi_domain_observation_sources(source_id),
+    source_id TEXT PRIMARY KEY,
     revocation_id TEXT NOT NULL UNIQUE,
     actor_id TEXT NOT NULL,
     reason TEXT NOT NULL,
@@ -159,7 +186,9 @@ export const down = `
       OR EXISTS (SELECT 1 FROM multi_domain_observation_jobs LIMIT 1)
       OR EXISTS (SELECT 1 FROM multi_domain_observation_claims LIMIT 1)
       OR EXISTS (SELECT 1 FROM multi_domain_observation_revisions LIMIT 1)
-      OR EXISTS (SELECT 1 FROM multi_domain_observation_changes LIMIT 1) THEN
+      OR EXISTS (SELECT 1 FROM multi_domain_observation_changes LIMIT 1)
+      OR EXISTS (SELECT 1 FROM multi_domain_observation_source_revocations LIMIT 1)
+      OR EXISTS (SELECT 1 FROM multi_domain_observation_scope_grants LIMIT 1) THEN
       RAISE EXCEPTION 'Refusing to drop multi-domain observations while durable source or history rows exist';
     END IF;
   END $$;
@@ -173,5 +202,6 @@ export const down = `
   DROP TABLE IF EXISTS multi_domain_observation_claims;
   DROP TABLE IF EXISTS multi_domain_observation_jobs;
   DROP TABLE IF EXISTS multi_domain_observation_sources;
+  DROP TABLE IF EXISTS multi_domain_observation_scope_grants;
   DROP TABLE IF EXISTS multi_domain_observation_clock;
 `;

@@ -17,6 +17,8 @@ import type {
   MultiDomainObservationScopeKey,
   MultiDomainObservationSnapshot,
 } from '../../memory/MultiDomainObservationContracts';
+import type { MultiDomainObservationScopeGrant } from '../../memory/MultiDomainObservationContracts';
+import { MultiDomainObservationScopeGrantRepository } from './MultiDomainObservationScopeGrantRepository';
 
 interface ClockRow {
   epoch: string;
@@ -38,14 +40,18 @@ interface ObservationRowRecord {
 export class MultiDomainObservationReadRepository implements MultiDomainObservationReadPort {
   static readonly MAX_CURRENT_CHECKS = 512;
 
-  constructor(private readonly database: PostgresClient) {}
+  constructor(
+    private readonly database: PostgresClient,
+    private readonly scopeGrants: MultiDomainObservationScopeGrantRepository = new MultiDomainObservationScopeGrantRepository(database),
+  ) {}
 
   async snapshot(scope: MultiDomainObservationScopeKey, signal?: AbortSignal): Promise<MultiDomainObservationSnapshot> {
     this.assertScope(scope);
     this.assertNotAborted(signal);
     return this.database.transaction(async(client: PoolClient) => {
-      await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
       this.assertNotAborted(signal);
+      const grant = await this.readCurrentGrant(client, scope);
       const clock = await this.readClock(client);
       const rows = await client.query<ObservationRowRecord>(`
         SELECT c.claim_id::text AS id, r.revision_id::text AS revision, r.domain, r.statement,
@@ -53,18 +59,19 @@ export class MultiDomainObservationReadRepository implements MultiDomainObservat
           FROM multi_domain_observation_claims c
           JOIN multi_domain_observation_revisions r ON r.revision_id = c.head_revision_id
           JOIN multi_domain_observation_sources s ON s.source_id = r.source_id
-         WHERE c.subject_id = $1 AND c.agent_id = $2 AND c.workspace_id = $3 AND c.auth_epoch = $4
-           AND r.operation = 'upsert' AND r.change_cursor <= $5::bigint
+         WHERE c.authority_ref = $1 AND c.grant_fence = $2
+           AND c.subject_id = $3 AND c.agent_id = $4 AND c.workspace_id = $5 AND c.auth_epoch = $6
+           AND r.operation = 'upsert' AND r.change_cursor <= $7::bigint
            AND NOT EXISTS (
              SELECT 1 FROM multi_domain_observation_revision_evidence ce
              JOIN multi_domain_observation_source_revocations sr ON sr.source_id = ce.source_id
               WHERE ce.revision_id = r.revision_id
            )
          ORDER BY r.priority DESC, r.change_cursor DESC, c.claim_id`,
-      [scope.subjectId, scope.agentId, scope.workspaceId ?? '', scope.authEpoch, String(clock.cursor)]);
+      [grant.authorityRef, grant.grantFence, grant.subjectId, grant.agentId, grant.workspaceId ?? '', grant.authEpoch, String(clock.cursor)]);
       this.assertNotAborted(signal);
       return {
-        epoch:     this.epoch(scope, clock.epoch),
+        epoch:     this.epoch(grant, clock.epoch),
         watermark: String(clock.cursor),
         rows:      rows.rows.map(row => this.mapRow(row)),
       };
@@ -81,9 +88,10 @@ export class MultiDomainObservationReadRepository implements MultiDomainObservat
       this.assertScope(scope);
       this.assertNotAborted(signal);
       return await this.database.transaction(async(client: PoolClient) => {
-        await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+        await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+        const grant = await this.readCurrentGrant(client, scope);
         const clock = await this.readClock(client);
-        const epoch = this.epoch(scope, clock.epoch);
+        const epoch = this.epoch(grant, clock.epoch);
         const to = String(clock.cursor);
         if (request.epoch !== epoch || !this.cursorToken(request.after) || BigInt(request.after) > BigInt(to)) {
           return { epoch, resetRequired: true, from, to, changes: [] };
@@ -93,9 +101,10 @@ export class MultiDomainObservationReadRepository implements MultiDomainObservat
             FROM multi_domain_observation_changes ch
             JOIN multi_domain_observation_revision_evidence ce ON ce.revision_id = ch.revision_id
             JOIN multi_domain_observation_source_revocations sr ON sr.source_id = ce.source_id
-           WHERE ch.subject_id = $1 AND ch.agent_id = $2 AND ch.workspace_id = $3 AND ch.auth_epoch = $4
-             AND ch.cursor > $5::bigint AND ch.cursor <= $6::bigint AND ch.operation = 'upsert'
-           LIMIT 1`, [scope.subjectId, scope.agentId, scope.workspaceId ?? '', scope.authEpoch, request.after, to]);
+           WHERE ch.authority_ref=$1 AND ch.grant_fence=$2
+             AND ch.subject_id = $3 AND ch.agent_id = $4 AND ch.workspace_id = $5 AND ch.auth_epoch = $6
+             AND ch.cursor > $7::bigint AND ch.cursor <= $8::bigint AND ch.operation = 'upsert'
+           LIMIT 1`, [grant.authorityRef, grant.grantFence, grant.subjectId, grant.agentId, grant.workspaceId ?? '', grant.authEpoch, request.after, to]);
         if (revokedUpserts.rows.length) {
           return { epoch, resetRequired: true, from: request.after, to, changes: [] };
         }
@@ -106,10 +115,11 @@ export class MultiDomainObservationReadRepository implements MultiDomainObservat
             JOIN multi_domain_observation_claims c ON c.claim_id = ch.claim_id
             JOIN multi_domain_observation_revisions r ON r.revision_id = ch.revision_id
             JOIN multi_domain_observation_sources s ON s.source_id = r.source_id
-           WHERE ch.subject_id = $1 AND ch.agent_id = $2 AND ch.workspace_id = $3 AND ch.auth_epoch = $4
-             AND ch.cursor > $5::bigint AND ch.cursor <= $6::bigint
+           WHERE ch.authority_ref=$1 AND ch.grant_fence=$2
+             AND ch.subject_id = $3 AND ch.agent_id = $4 AND ch.workspace_id = $5 AND ch.auth_epoch = $6
+             AND ch.cursor > $7::bigint AND ch.cursor <= $8::bigint
            ORDER BY ch.cursor ASC`,
-        [scope.subjectId, scope.agentId, scope.workspaceId ?? '', scope.authEpoch, request.after, to]);
+        [grant.authorityRef, grant.grantFence, grant.subjectId, grant.agentId, grant.workspaceId ?? '', grant.authEpoch, request.after, to]);
         this.assertNotAborted(signal);
         const changes: MultiDomainObservationChange[] = rows.rows.map(row => row.operation === 'remove'
           ? { cursor: String(row.cursor), kind: 'remove', id: row.id, revision: row.revision }
@@ -119,7 +129,8 @@ export class MultiDomainObservationReadRepository implements MultiDomainObservat
       });
     } catch {
       // Never let a failed delta read masquerade as an empty, current feed.
-      return { epoch: this.nonEmpty(request.epoch) ? request.epoch : 'reset-required', resetRequired: true, from, to: from, changes: [] };
+      const from = this.cursorToken(request.after) ? request.after : '0';
+      return { epoch: 'reset-required', resetRequired: true, from, to: from, changes: [] };
     }
   }
 
@@ -128,7 +139,7 @@ export class MultiDomainObservationReadRepository implements MultiDomainObservat
     request: MultiDomainObservationCurrentRequest,
     signal?: AbortSignal,
   ): Promise<MultiDomainObservationCurrentResult> {
-    const fallbackEpoch = this.nonEmpty(request.epoch) ? request.epoch : 'reset-required';
+    const fallbackEpoch = 'reset-required';
     try {
       this.assertScope(scope);
       this.assertNotAborted(signal);
@@ -136,9 +147,10 @@ export class MultiDomainObservationReadRepository implements MultiDomainObservat
         return { epoch: fallbackEpoch, resetRequired: true, visible: [] };
       }
       return await this.database.transaction(async(client: PoolClient) => {
-        await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+        await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+        const grant = await this.readCurrentGrant(client, scope);
         const clock = await this.readClock(client);
-        const epoch = this.epoch(scope, clock.epoch);
+        const epoch = this.epoch(grant, clock.epoch);
         if (request.epoch !== epoch) return { epoch, resetRequired: true, visible: [] };
         const revisions = [...new Map(request.revisions.map(item => [`${ item.id }\u0000${ item.revision }`, item])).values()];
         if (!revisions.length) return { epoch, resetRequired: false, visible: [] };
@@ -148,14 +160,16 @@ export class MultiDomainObservationReadRepository implements MultiDomainObservat
             JOIN multi_domain_observation_claims c ON c.claim_id::text = requested.id
             JOIN multi_domain_observation_revisions r ON r.revision_id = c.head_revision_id
                  AND r.revision_id::text = requested.revision
-           WHERE c.subject_id = $3 AND c.agent_id = $4 AND c.workspace_id = $5 AND c.auth_epoch = $6
+           WHERE c.authority_ref = $3 AND c.grant_fence = $4
+             AND c.subject_id = $5 AND c.agent_id = $6 AND c.workspace_id = $7 AND c.auth_epoch = $8
              AND r.operation = 'upsert'
              AND NOT EXISTS (
                SELECT 1 FROM multi_domain_observation_revision_evidence ce
                JOIN multi_domain_observation_source_revocations sr ON sr.source_id = ce.source_id
                 WHERE ce.revision_id = r.revision_id
              )`,
-        [revisions.map(item => item.id), revisions.map(item => item.revision), scope.subjectId, scope.agentId, scope.workspaceId ?? '', scope.authEpoch]);
+        [revisions.map(item => item.id), revisions.map(item => item.revision), grant.authorityRef, grant.grantFence,
+          grant.subjectId, grant.agentId, grant.workspaceId ?? '', grant.authEpoch]);
         this.assertNotAborted(signal);
         return { epoch, resetRequired: false, visible: rows.rows };
       });
@@ -172,6 +186,12 @@ export class MultiDomainObservationReadRepository implements MultiDomainObservat
     return clock;
   }
 
+  private async readCurrentGrant(client: PoolClient, scope: MultiDomainObservationScopeKey): Promise<MultiDomainObservationScopeGrant> {
+    const grant = await this.scopeGrants.lockCurrentGrant(client, scope.authorityRef);
+    if (!grant) throw new Error('Current durable multi-domain observation authority grant is missing or revoked');
+    return grant;
+  }
+
   private mapRow(row: ObservationRowRecord): MultiDomainObservationRow {
     const occurredAt = new Date(row.occurred_at).toISOString();
     return {
@@ -185,9 +205,9 @@ export class MultiDomainObservationReadRepository implements MultiDomainObservat
     };
   }
 
-  private epoch(scope: MultiDomainObservationScopeKey, storageEpoch: string): string {
+  private epoch(grant: MultiDomainObservationScopeGrant, storageEpoch: string): string {
     return createHash('sha256')
-      .update(JSON.stringify([scope.subjectId, scope.agentId, scope.workspaceId ?? null, scope.authEpoch, storageEpoch]))
+      .update(JSON.stringify([grant.authorityRef, grant.grantFence, storageEpoch]))
       .digest('base64url');
   }
 
@@ -200,8 +220,7 @@ export class MultiDomainObservationReadRepository implements MultiDomainObservat
   }
 
   private assertScope(scope: MultiDomainObservationScopeKey): void {
-    if (!this.nonEmpty(scope.subjectId) || !this.nonEmpty(scope.agentId) || !this.nonEmpty(scope.authEpoch) ||
-      (scope.workspaceId !== undefined && !this.nonEmpty(scope.workspaceId))) {
+    if (!this.nonEmpty(scope.authorityRef)) {
       throw new Error('A current trusted multi-domain ScopeKey is required');
     }
   }

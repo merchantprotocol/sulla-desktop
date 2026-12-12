@@ -20,7 +20,11 @@ export class MultiDomainObservationValidationError extends Error {
 /** Enforces source eligibility and prevents unverified or assistant/tool text becoming a user assertion. */
 export class MultiDomainObservationValidator {
   static readonly MAX_PROPOSALS = 128;
+  static readonly MAX_SCOPES = 32;
   static readonly MAX_STATEMENT_LENGTH = 2_000;
+  static readonly MAX_EVIDENCE_IDS = 128;
+  static readonly MAX_LABEL_LENGTH = 500;
+  static readonly MAX_CONTEXT_LENGTH = 1_000;
 
   validateSource(expectedSourceId: string, source: MultiDomainObservationCommittedSource): void {
     this.requireText(expectedSourceId, 'source_id');
@@ -42,8 +46,11 @@ export class MultiDomainObservationValidator {
       throw new MultiDomainObservationValidationError('source_time_invalid', 'Committed source time must be canonical UTC ISO-8601');
     }
     if (!source.scopes.length) throw new MultiDomainObservationValidationError('scope_missing', 'A source must carry at least one explicit authorized scope');
+    if (source.scopes.length > MultiDomainObservationValidator.MAX_SCOPES) {
+      throw new MultiDomainObservationValidationError('scope_limit', 'A source exceeds the allowed scope grant bound');
+    }
     for (const scope of source.scopes) this.validateScopeGrant(scope);
-    const scopeKeys = source.scopes.map(scope => `${ scope.subjectId }\u0000${ scope.agentId }\u0000${ scope.workspaceId ?? '' }\u0000${ scope.authEpoch }\u0000${ scope.authorityRef }`);
+    const scopeKeys = source.scopes.map(scope => `${ scope.subjectId }\u0000${ scope.agentId }\u0000${ scope.workspaceId ?? '' }\u0000${ scope.authEpoch }\u0000${ scope.authorityRef }\u0000${ scope.grantFence }`);
     if (new Set(scopeKeys).size !== scopeKeys.length) throw new MultiDomainObservationValidationError('scope_duplicate', 'Source scope grants must be unique');
     if (!source.evidence.length) throw new MultiDomainObservationValidationError('evidence_missing', 'A source must carry verified user evidence');
     const evidenceIds = new Set<string>();
@@ -67,11 +74,18 @@ export class MultiDomainObservationValidator {
       if (!source.scopes.some(scope => this.sameScope(scope, proposal.scope))) {
         throw new MultiDomainObservationValidationError('scope_not_authorized', 'Observation scope is not explicitly authorized by its durable source');
       }
-      this.requireText(proposal.claimSubject, 'claim_subject');
-      this.requireText(proposal.claimPredicate, 'claim_predicate');
-      this.requireText(proposal.context, 'context');
-      this.requireText(proposal.provenance, 'provenance');
+      this.requireBoundedText(proposal.claimSubject, 'claim_subject', MultiDomainObservationValidator.MAX_LABEL_LENGTH);
+      this.requireBoundedText(proposal.claimPredicate, 'claim_predicate', MultiDomainObservationValidator.MAX_LABEL_LENGTH);
+      this.requireBoundedText(proposal.context, 'context', MultiDomainObservationValidator.MAX_CONTEXT_LENGTH);
+      this.requireBoundedText(proposal.provenance, 'provenance', MultiDomainObservationValidator.MAX_CONTEXT_LENGTH);
+      if (typeof proposal.priority !== 'boolean' ||
+        !['agent', 'business', 'environment', 'human', 'observation', 'projects', 'skills', 'world'].includes(proposal.domain)) {
+        throw new MultiDomainObservationValidationError('proposal_invalid', 'Observation domain and priority must be valid');
+      }
       if (proposal.evidenceIds.length === 0) throw new MultiDomainObservationValidationError('evidence_missing', 'Every observation must cite verified evidence');
+      if (proposal.evidenceIds.length > MultiDomainObservationValidator.MAX_EVIDENCE_IDS) {
+        throw new MultiDomainObservationValidationError('evidence_limit', 'Observation evidence exceeds the allowed bound');
+      }
       if (new Set(proposal.evidenceIds).size !== proposal.evidenceIds.length) {
         throw new MultiDomainObservationValidationError('evidence_duplicate', 'An observation cannot cite the same evidence identifier more than once');
       }
@@ -81,17 +95,50 @@ export class MultiDomainObservationValidator {
           throw new MultiDomainObservationValidationError('evidence_not_in_source', 'Observation evidence must be verified user evidence belonging to this source');
         }
       }
-      if (proposal.operation === 'remove') {
-        if (proposal.statement !== null || proposal.assertion !== 'retirement') {
-          throw new MultiDomainObservationValidationError('retirement_invalid', 'A tombstone requires a retirement assertion and no statement');
+      if (proposal.disposition === 'retirement') {
+        if (proposal.operation !== 'remove' || proposal.statement !== null) {
+          throw new MultiDomainObservationValidationError('retirement_invalid', 'A retirement must be a tombstone with no statement');
         }
-      } else {
-        if (proposal.statement === null || proposal.assertion === 'retirement') {
-          throw new MultiDomainObservationValidationError('assertion_invalid', 'An upsert requires a fact or inference statement');
+        this.validateTargetRevision(proposal.targetRevisionId);
+      } else if (proposal.disposition === 'correction') {
+        if (proposal.operation !== 'upsert' || proposal.statement === null) {
+          throw new MultiDomainObservationValidationError('assertion_invalid', 'A correction requires an upsert statement');
+        }
+        this.validateTargetRevision(proposal.targetRevisionId);
+        this.validateStandaloneSentence(proposal.statement);
+      } else if (proposal.disposition === 'support') {
+        if (proposal.operation !== 'upsert' || proposal.statement === null || proposal.targetRevisionId !== undefined) {
+          throw new MultiDomainObservationValidationError('assertion_invalid', 'Support requires an untargeted upsert statement');
         }
         this.validateStandaloneSentence(proposal.statement);
+      } else {
+        throw new MultiDomainObservationValidationError('assertion_invalid', 'Observation disposition is invalid');
       }
-      return { ...proposal, evidenceIds: [...proposal.evidenceIds] };
+      const scope = {
+        subjectId: proposal.scope.subjectId,
+        agentId: proposal.scope.agentId,
+        ...(proposal.scope.workspaceId === undefined ? {} : { workspaceId: proposal.scope.workspaceId }),
+        authEpoch: proposal.scope.authEpoch,
+        authorityRef: proposal.scope.authorityRef,
+        grantFence: proposal.scope.grantFence,
+      };
+      const base = {
+        domain: proposal.domain,
+        scope,
+        claimSubject: proposal.claimSubject.trim(),
+        claimPredicate: proposal.claimPredicate.trim(),
+        priority: proposal.priority === true,
+        context: proposal.context.trim(),
+        provenance: proposal.provenance.trim(),
+        evidenceIds: [...proposal.evidenceIds],
+      };
+      if (proposal.disposition === 'retirement') {
+        return { ...base, disposition: 'retirement', operation: 'remove', statement: null, targetRevisionId: proposal.targetRevisionId };
+      }
+      if (proposal.disposition === 'correction') {
+        return { ...base, disposition: 'correction', operation: 'upsert', statement: proposal.statement, targetRevisionId: proposal.targetRevisionId };
+      }
+      return { ...base, disposition: 'support', operation: 'upsert', statement: proposal.statement };
     });
   }
 
@@ -120,16 +167,26 @@ export class MultiDomainObservationValidator {
   }
 
   private validateScopeGrant(scope: MultiDomainObservationScopeGrant): void {
-    this.requireText(scope.subjectId, 'scope_subject_id');
-    this.requireText(scope.agentId, 'scope_agent_id');
-    this.requireText(scope.authEpoch, 'scope_auth_epoch');
-    this.requireText(scope.authorityRef, 'scope_authority_ref');
-    if (scope.workspaceId !== undefined) this.requireText(scope.workspaceId, 'scope_workspace_id');
+    this.requireBoundedText(scope.subjectId, 'scope_subject_id', MultiDomainObservationValidator.MAX_LABEL_LENGTH);
+    this.requireBoundedText(scope.agentId, 'scope_agent_id', MultiDomainObservationValidator.MAX_LABEL_LENGTH);
+    this.requireBoundedText(scope.authEpoch, 'scope_auth_epoch', MultiDomainObservationValidator.MAX_LABEL_LENGTH);
+    this.requireBoundedText(scope.authorityRef, 'scope_authority_ref', MultiDomainObservationValidator.MAX_LABEL_LENGTH);
+    if (scope.workspaceId !== undefined) this.requireBoundedText(scope.workspaceId, 'scope_workspace_id', MultiDomainObservationValidator.MAX_LABEL_LENGTH);
+    if (typeof scope.grantFence !== 'string' || !/^[1-9][0-9]*$/.test(scope.grantFence)) {
+      throw new MultiDomainObservationValidationError('scope_fence_invalid', 'Current durable scope grant fence is required');
+    }
   }
 
   private sameScope(left: MultiDomainObservationScopeGrant, right: MultiDomainObservationScopeGrant): boolean {
     return left.subjectId === right.subjectId && left.agentId === right.agentId &&
-      (left.workspaceId ?? '') === (right.workspaceId ?? '') && left.authEpoch === right.authEpoch && left.authorityRef === right.authorityRef;
+      (left.workspaceId ?? '') === (right.workspaceId ?? '') && left.authEpoch === right.authEpoch &&
+      left.authorityRef === right.authorityRef && left.grantFence === right.grantFence;
+  }
+
+  private validateTargetRevision(value: string): void {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)) {
+      throw new MultiDomainObservationValidationError('target_revision_invalid', 'Corrections and retirements must name an exact revision id');
+    }
   }
 
   private validateStandaloneSentence(value: string): void {
@@ -152,6 +209,13 @@ export class MultiDomainObservationValidator {
   private requireText(value: string, label: string): void {
     if (typeof value !== 'string' || !value.trim()) {
       throw new MultiDomainObservationValidationError('required_text_missing', `${ label } is required`);
+    }
+  }
+
+  private requireBoundedText(value: string, label: string, limit: number): void {
+    this.requireText(value, label);
+    if (value.trim().length > limit) {
+      throw new MultiDomainObservationValidationError('field_too_long', `${ label } exceeds its allowed bound`);
     }
   }
 }
