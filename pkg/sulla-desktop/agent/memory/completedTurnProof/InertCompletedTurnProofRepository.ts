@@ -5,15 +5,18 @@
 import type {
   CompletedTurnProofIdentity,
   CompletedTurnProofRepositoryPort,
-  VerifiedCompletedTurnProof,
+  CompletedTurnProofResolution,
 } from './CompletedTurnProofContracts';
 
 /**
- * Safe default until a server-owned producer persists an atomic completion
- * receipt. It deliberately cannot accept offers or manufacture success.
+ * Safe default until a canonical server-owned producer and durable receipt
+ * reader exist. It deliberately cannot accept offers or manufacture success.
  */
 export class InertCompletedTurnProofRepository implements CompletedTurnProofRepositoryPort {
-  async resolve(_identity: CompletedTurnProofIdentity, _signal?: AbortSignal): Promise<VerifiedCompletedTurnProof | null> {
-    return null;
+  async resolve(
+    _identity: CompletedTurnProofIdentity,
+    _signal?: AbortSignal,
+  ): Promise<CompletedTurnProofResolution> {
+    return Object.freeze({ ok: false, code: 'not_configured' });
   }
 }

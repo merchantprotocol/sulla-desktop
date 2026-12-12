@@ -2,96 +2,90 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { createHash } from 'node:crypto';
-import type { MultiDomainObservationCommittedSource } from '../MultiDomainObservationContracts';
-import { MultiDomainObservationValidator } from '../MultiDomainObservationValidator';
 import type {
+  CompletedTurnProofFailureCode,
   CompletedTurnProofIdentity,
   CompletedTurnProofReceipt,
   CompletedTurnProofReceiptReadPort,
   CompletedTurnProofRepositoryPort,
-  CompletedTurnProofSourceReadPort,
+  CompletedTurnProofResolution,
   VerifiedCompletedTurnProof,
 } from './CompletedTurnProofContracts';
 
 const proofIssuer = Symbol('CompletedTurnProofRepository');
 
-/** A process-local proof value; only this repository can issue one. */
+/** A process-local immutable projection of one canonical persisted receipt. */
 export class CompletedTurnProof implements VerifiedCompletedTurnProof {
   readonly identity: CompletedTurnProofIdentity;
   readonly receipt: CompletedTurnProofReceipt;
-  readonly source: MultiDomainObservationCommittedSource;
 
   constructor(
-    issuer: symbol,
+    issuer: typeof proofIssuer,
     identity: CompletedTurnProofIdentity,
     receipt: CompletedTurnProofReceipt,
-    source: MultiDomainObservationCommittedSource,
   ) {
     if (issuer !== proofIssuer) throw new Error('Completed turn proofs can only be issued by their repository');
     this.identity = Object.freeze({ ...identity });
     this.receipt = Object.freeze({ ...receipt });
-    this.source = this.freezeSource(source);
     Object.freeze(this);
-  }
-
-  private freezeSource(source: MultiDomainObservationCommittedSource): MultiDomainObservationCommittedSource {
-    return Object.freeze({
-      ...source,
-      actor: Object.freeze({ ...source.actor }),
-      scopes: Object.freeze(source.scopes.map(scope => Object.freeze({ ...scope }))),
-      evidence: Object.freeze(source.evidence.map(item => Object.freeze({ ...item }))),
-      eligibility: Object.freeze({ ...source.eligibility }),
-    });
   }
 }
 
 /**
- * Resolves proof only from an authoritative persisted receipt and the matching
- * trusted committed-source adapter. This class has no write or receipt-issue
- * operation; until a canonical producer/reader is wired, use the inert port.
+ * Reads and structurally validates persisted success receipts. This repository
+ * cannot create receipts, inspect renderer offers, resolve source content, or
+ * recheck a live grant. Its receipt port must be an authoritative server-side
+ * read adapter; the inert repository is the only safe default until that
+ * canonical issuer and store exist. The downstream writer separately locks
+ * and verifies the current grant/version before applying observations.
  */
 export class CompletedTurnProofRepository implements CompletedTurnProofRepositoryPort {
-  constructor(
-    private readonly receipts: CompletedTurnProofReceiptReadPort,
-    private readonly sources: CompletedTurnProofSourceReadPort,
-    private readonly validator: MultiDomainObservationValidator = new MultiDomainObservationValidator(),
-  ) {}
+  constructor(private readonly receipts: CompletedTurnProofReceiptReadPort) {}
 
-  async resolve(identity: CompletedTurnProofIdentity, signal?: AbortSignal): Promise<CompletedTurnProof | null> {
-    if (!this.isIdentity(identity) || signal?.aborted) return null;
-    const lookup = Object.freeze({ threadId: identity.threadId, turnId: identity.turnId, runId: identity.runId });
-
+  async resolve(identity: CompletedTurnProofIdentity, signal?: AbortSignal): Promise<CompletedTurnProofResolution> {
     try {
+      if (!this.isIdentity(identity)) return this.failure('invalid_identity');
+      if (signal?.aborted) return this.failure('aborted');
+
+      const lookup = Object.freeze({
+        threadId: identity.threadId,
+        turnId: identity.turnId,
+        runId: identity.runId,
+      });
       const rows = await this.receipts.readForTurn(lookup, signal);
-      // Multiple rows for one identity are ambiguous, even if the rows appear equal.
-      if (signal?.aborted || !Array.isArray(rows) || rows.length !== 1) return null;
+      if (signal?.aborted) return this.failure('aborted');
+      if (!Array.isArray(rows)) return this.failure('receipt_invalid');
+      if (rows.length === 0) return this.failure('receipt_missing');
+      if (rows.length !== 1) return this.failure('receipt_ambiguous');
+
       const receipt = this.readReceipt(rows[0], lookup);
-      if (!receipt) return null;
+      if (!receipt) return this.failure('receipt_invalid');
 
-      const source = await this.sources.resolveCommittedSuccessfulSource(receipt.sourceId, signal);
-      if (signal?.aborted || !source) return null;
-      this.validator.validateSource(receipt.sourceId, source);
-      const proof = new CompletedTurnProof(proofIssuer, lookup, receipt, source);
-      if (proof.source.threadId !== lookup.threadId || proof.source.turnId !== lookup.turnId) return null;
-      if (this.sourceManifestSha256(proof.source) !== receipt.sourceManifestSha256) return null;
-
-      const revocation = await this.sources.resolveCommittedRevocation(receipt.sourceId, signal);
-      if (signal?.aborted || revocation) return null;
-      return proof;
+      return Object.freeze({
+        ok: true,
+        proof: new CompletedTurnProof(proofIssuer, lookup, receipt),
+      });
     } catch {
-      // A lookup, source read, validation, or revocation check that fails cannot prove success.
-      return null;
+      return this.failure(signal?.aborted ? 'aborted' : 'receipt_unavailable');
     }
+  }
+
+  private failure(code: CompletedTurnProofFailureCode): CompletedTurnProofResolution {
+    return Object.freeze({ ok: false, code });
   }
 
   private isIdentity(value: unknown): value is CompletedTurnProofIdentity {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
     const identity = value as Record<string, unknown>;
-    return this.isIdentifier(identity.threadId) && this.isIdentifier(identity.turnId) && this.isIdentifier(identity.runId);
+    return this.isIdentifier(identity.threadId)
+      && this.isIdentifier(identity.turnId)
+      && this.isIdentifier(identity.runId);
   }
 
-  private readReceipt(value: unknown, identity: CompletedTurnProofIdentity): CompletedTurnProofReceipt | null {
+  private readReceipt(
+    value: unknown,
+    identity: CompletedTurnProofIdentity,
+  ): CompletedTurnProofReceipt | null {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
     const receipt = value as Record<string, unknown>;
     if (receipt.outcome !== 'completed_success'
@@ -99,12 +93,19 @@ export class CompletedTurnProofRepository implements CompletedTurnProofRepositor
       || receipt.turnId !== identity.turnId
       || receipt.runId !== identity.runId) return null;
 
-    const fields = [
-      receipt.receiptId, receipt.replyMessageId, receipt.replyRevision, receipt.sourceId,
+    const identifiers = [
+      receipt.receiptId,
+      receipt.replyMessageId,
+      receipt.replyRevision,
+      receipt.sourceId,
+      receipt.sourceRevision,
+      receipt.authorityRef,
     ];
-    if (!fields.every(field => this.isIdentifier(field))) return null;
-    if (!this.isSha256(receipt.replySha256) || !this.isSha256(receipt.sourceManifestSha256)) return null;
-    if (!this.isCanonicalUtc(receipt.committedAt)) return null;
+    if (!identifiers.every(field => this.isIdentifier(field))) return null;
+    if (!this.isSha256(receipt.replySha256)
+      || !this.isSha256(receipt.sourceManifestSha256)
+      || !this.isSha256(receipt.evidenceManifestSha256)) return null;
+    if (!this.isGrantVersion(receipt.grantVersion) || !this.isCanonicalUtc(receipt.committedAt)) return null;
 
     return Object.freeze({
       receiptId: receipt.receiptId as string,
@@ -116,61 +117,29 @@ export class CompletedTurnProofRepository implements CompletedTurnProofRepositor
       replyRevision: receipt.replyRevision as string,
       replySha256: receipt.replySha256 as string,
       sourceId: receipt.sourceId as string,
+      sourceRevision: receipt.sourceRevision as string,
       sourceManifestSha256: receipt.sourceManifestSha256 as string,
+      evidenceManifestSha256: receipt.evidenceManifestSha256 as string,
+      authorityRef: receipt.authorityRef as string,
+      grantVersion: receipt.grantVersion as string,
       committedAt: receipt.committedAt as string,
     });
   }
 
-  /** Mirrors the writer's persisted source manifest: evidence content is never hashed or copied into the receipt. */
-  private sourceManifestSha256(source: MultiDomainObservationCommittedSource): string {
-    const scopes = source.scopes.map(scope => ({
-      subjectId: scope.subjectId,
-      agentId: scope.agentId,
-      workspaceId: scope.workspaceId ?? null,
-      authEpoch: scope.authEpoch,
-      authorityRef: scope.authorityRef,
-    })).sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
-    const evidence = source.evidence.map(item => ({
-      id: item.id,
-      sourceId: item.sourceId,
-      reference: item.reference,
-      sha256: item.sha256.toLowerCase(),
-      originRole: item.originRole,
-      verified: item.verified,
-    })).sort((left, right) => left.id.localeCompare(right.id));
-    const manifest = {
-      sourceId: source.sourceId,
-      sourceKind: source.sourceKind,
-      threadId: source.threadId,
-      turnId: source.turnId,
-      actor: { id: source.actor.id, label: source.actor.label },
-      committedAt: source.committedAt,
-      eligibility: {
-        committed: source.eligibility.committed,
-        successful: source.eligibility.successful,
-        finalUserTurn: source.eligibility.finalUserTurn,
-        analyzableUserInput: source.eligibility.analyzableUserInput,
-        includeObservations: source.eligibility.includeObservations,
-        workflowExcluded: source.eligibility.workflowExcluded,
-        supportSessionExcluded: source.eligibility.supportSessionExcluded,
-        intermediateTurn: source.eligibility.intermediateTurn,
-        toolOnly: source.eligibility.toolOnly,
-        retryOnly: source.eligibility.retryOnly,
-        aborted: source.eligibility.aborted,
-        compactionOnly: source.eligibility.compactionOnly,
-      },
-      scopes,
-      evidence,
-    };
-    return createHash('sha256').update(JSON.stringify(manifest)).digest('hex');
-  }
-
   private isIdentifier(value: unknown): value is string {
-    return typeof value === 'string' && value.trim().length > 0 && value.length <= 512;
+    return typeof value === 'string'
+      && value.length > 0
+      && value.length <= 512
+      && value === value.trim()
+      && !/[\u0000-\u001f\u007f]/.test(value);
   }
 
   private isSha256(value: unknown): value is string {
     return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+  }
+
+  private isGrantVersion(value: unknown): value is string {
+    return typeof value === 'string' && /^(0|[1-9][0-9]{0,127})$/.test(value);
   }
 
   private isCanonicalUtc(value: unknown): value is string {
