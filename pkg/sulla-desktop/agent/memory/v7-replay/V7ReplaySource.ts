@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 export const V7_REPLAY_EXPORT_VERSION = 7 as const;
 export const V7_REPLAY_PARSER_VERSION = 1 as const;
 
-export const V7_REPLAY_RELATIONS = [
+export const V7_REPLAY_RELATIONS = Object.freeze([
   'subjects',
   'episodes',
   'items',
@@ -16,7 +16,7 @@ export const V7_REPLAY_RELATIONS = [
   'overviews',
   'skills',
   'gaps',
-] as const;
+] as const);
 
 export type V7ReplayRelation = (typeof V7_REPLAY_RELATIONS)[number];
 export type ReadonlyJsonValue =
@@ -33,6 +33,8 @@ export interface V7ReplayRawRow {
   readonly rawJson: string;
   readonly rawSha256: string;
   readonly value: ReadonlyJsonValue;
+  readonly gapIdToken?: string;
+  readonly parseIssue?: string;
 }
 
 export interface V7ReplaySourceSnapshot {
@@ -100,12 +102,22 @@ export class V7ReplaySourceParser {
 
       rawRows.forEach((rawJson, sourceOrdinal) => {
         const value = this.freezeJson(parsedRows[sourceOrdinal]);
+        const rowScanner = new JsonTextSpanScanner(rawJson);
+        const duplicateKeys = rowScanner.hasDuplicateObjectKeys();
+        const parseIssue = duplicateKeys
+          ? 'row contains duplicate JSON object keys'
+          : undefined;
+        const gapIdToken = relation === 'gaps' && !duplicateKeys
+          ? rowScanner.readTopLevelValueToken('id')
+          : undefined;
         rows.push(Object.freeze({
           relation,
           sourceOrdinal,
           rawJson,
           rawSha256: this.sha256(rawJson),
           value,
+          ...(gapIdToken !== undefined ? { gapIdToken } : {}),
+          ...(parseIssue ? { parseIssue } : {}),
         }));
       });
     }
@@ -154,8 +166,49 @@ export class V7ReplaySourceParser {
 class JsonTextSpanScanner {
   constructor(private readonly text: string) {}
 
+  hasDuplicateObjectKeys(): boolean {
+    let position = this.skipWhitespace(0);
+    if (this.text[position] !== '{') return false;
+    position = this.skipWhitespace(position + 1);
+    const keys = new Set<string>();
+    while (this.text[position] !== '}') {
+      if (this.text[position] !== '"') throw new Error('Expected an object key');
+      const keyEnd = this.readStringEnd(position);
+      const key = JSON.parse(this.text.slice(position, keyEnd)) as string;
+      if (keys.has(key)) return true;
+      keys.add(key);
+      position = this.skipWhitespace(keyEnd);
+      if (this.text[position] !== ':') throw new Error('Expected a key separator');
+      position = this.skipWhitespace(this.readValueEnd(this.skipWhitespace(position + 1)));
+      if (this.text[position] === ',') position = this.skipWhitespace(position + 1);
+      else if (this.text[position] !== '}') throw new Error('Expected an object delimiter');
+    }
+    return false;
+  }
+
+  readTopLevelValueToken(property: string): string | undefined {
+    let position = this.skipWhitespace(0);
+    if (this.text[position] !== '{') return undefined;
+    position = this.skipWhitespace(position + 1);
+    while (this.text[position] !== '}') {
+      if (this.text[position] !== '"') return undefined;
+      const keyEnd = this.readStringEnd(position);
+      const key = JSON.parse(this.text.slice(position, keyEnd)) as string;
+      position = this.skipWhitespace(keyEnd);
+      if (this.text[position] !== ':') return undefined;
+      const valueStart = this.skipWhitespace(position + 1);
+      const valueEnd = this.readValueEnd(valueStart);
+      if (key === property) return this.text.slice(valueStart, valueEnd);
+      position = this.skipWhitespace(valueEnd);
+      if (this.text[position] === ',') position = this.skipWhitespace(position + 1);
+      else if (this.text[position] !== '}') return undefined;
+    }
+    return undefined;
+  }
+
   readRelationRows(): ReadonlyMap<V7ReplayRelation, readonly string[]> {
     const rows = new Map<V7ReplayRelation, readonly string[]>();
+    const rootKeys = new Set<string>();
     let position = this.skipWhitespace(0);
     if (this.text[position] !== '{') throw new Error('Expected a JSON object');
     position = this.skipWhitespace(position + 1);
@@ -164,6 +217,8 @@ class JsonTextSpanScanner {
       if (this.text[position] !== '"') throw new Error('Expected an object key');
       const keyEnd = this.readStringEnd(position);
       const key = JSON.parse(this.text.slice(position, keyEnd)) as string;
+      if (rootKeys.has(key)) throw new Error(`Duplicate v7 export property ${key}`);
+      rootKeys.add(key);
       position = this.skipWhitespace(keyEnd);
       if (this.text[position] !== ':') throw new Error('Expected a key separator');
       const valueStart = this.skipWhitespace(position + 1);

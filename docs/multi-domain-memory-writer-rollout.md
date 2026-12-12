@@ -2,6 +2,8 @@
 
 This stage targets the dedicated memory integration branch only. It does not
 change the active memory path, discard v7 data, or authorize a live migration.
+The replay staging branch is `work/multi-domain-c-replay`; any later epic PR
+must target `epic/multi-domain-memory-restoration`, not `main`.
 
 ## Compatibility boundary
 
@@ -22,12 +24,34 @@ table-specific primary keys: `subjects.slug`, `episodes.id`, `items.id`,
 once and reported; conflicting source rows sharing an ID are quarantined
 together. No row is normalized or written by this source/parser stage.
 
+The parser rejects duplicate envelope keys and marks duplicate row-object keys
+for quarantine. The planner quarantines malformed shapes, unsafe numeric IDs,
+broken subject/evidence/correction links and cyclic subject/item chains; it
+orders valid parents before foreign-key dependents. Gap ID tokens are retained
+lexically, so an unsafe integer is quarantined without losing its source ID.
+
 The current v7 `export_json()` does not include `sent` or `packs`; the replay
 plan surfaces both omissions instead of representing them as empty migrated
 tables. Gap primary keys must remain explicit so replay can preserve the source
 IDs rather than using the legacy importer path that lets the database generate
 new ones. Any future target adapter must preserve exact source row payloads,
 evidence/correction links, and the gap IDs in one transaction.
+
+The coordinator runs against an injected sink only. Its sink contract serializes
+replays by source digest, inspects canonical target keys before writes, inserts
+only absent rows, stores replay ownership with each insertion, and persists
+every exact row token (including duplicates), quarantine and gap-ID evidence in
+the same transaction. A mismatch at a target
+key never overwrites the existing row; dependent source rows are quarantined.
+If a concurrent write changes a preflight result, the sink must abort the whole
+transaction so a retry can reconcile again. Rollback iterates only that run's
+ownership ledger and makes an imported row ineligible only while its value hash
+is unchanged; changed or writer-owned rows are preserved.
+
+This branch does not yet provide a concrete target adapter or the required
+behavioral tests. Until both exist and pass against a synthetic rehearsal store,
+the package remains an unconnected replay coordinator and cannot be used for
+cutover.
 
 ## Rehearsal and release order
 

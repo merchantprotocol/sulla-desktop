@@ -59,6 +59,10 @@ export class V7ReplayReconciliationPlanner {
     const quarantined: V7ReplayQuarantine[] = [];
 
     for (const sourceRow of source.rows) {
+      if (sourceRow.parseIssue) {
+        quarantined.push(Object.freeze({ sourceRow, reason: sourceRow.parseIssue }));
+        continue;
+      }
       const identityResult = this.identityFor(sourceRow);
       if ('reason' in identityResult) {
         quarantined.push(Object.freeze({ sourceRow, reason: identityResult.reason }));
@@ -161,6 +165,7 @@ export class V7ReplayReconciliationPlanner {
       case 'skills': return ['slug', 'version_ts'];
       case 'gaps': return ['id'];
     }
+    throw new Error(`Unsupported v7 replay relation ${relation}`);
   }
 
   private normalizeKey(
@@ -175,7 +180,11 @@ export class V7ReplayReconciliationPlanner {
   }
 
   private canonicalJson(value: ReadonlyJsonValue): string {
-    if (value === null || typeof value !== 'object') return JSON.stringify(value);
+    if (value === null || typeof value !== 'object') {
+      const serialized = JSON.stringify(value);
+      if (serialized === undefined) throw new Error('V7 replay values must be valid JSON values');
+      return serialized;
+    }
     if (Array.isArray(value)) {
       return `[${value.map((entry) => this.canonicalJson(entry)).join(',')}]`;
     }
