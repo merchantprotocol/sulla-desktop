@@ -54,7 +54,6 @@ import { bindLeaseToProcess, releaseLease } from './guestClaudeBridge';
 import { claudeCredentialResolver } from './credentials/ClaudeCredentialResolver';
 import { handleClaudeAuthFailure } from './credentials/ClaudeAuthFailureCoordinator';
 import { assertWorkerSubscription } from './workerSubscriptionGuard';
-import { redisClient } from '../database/RedisClient';
 import type { ProviderCliBridgeLease } from '../../vault-broker';
 import { firstRunTrace } from '@pkg/utils/firstRunTraceSink';
 import { prepareWorkerTurnPrompt } from '../tools/agents/workerMessaging';
@@ -292,13 +291,6 @@ export class ClaudeCodeService extends BaseLanguageModel {
   private lastStableContextHash = new Map<string, string>();
 
   private readonly SESSION_KEY_PREFIX = 'claude_code_session:';
-  private readonly SESSION_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
-  /**
-   * Redis key holding the hash of the stable platform/environment context last
-   * stamped into any conversation on this install. Subconscious output is not
-   * part of this tier; it travels only in the synthetic assistant message.
-   */
-  private readonly STABLE_CTX_KEY = 'claude_code_stable_ctx_hash';
 
   private async sessionGeneration(convId: string, strict = false): Promise<number> {
     return strict
@@ -951,29 +943,17 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     //   - Resumed session: compare against the per-conversation hash we recorded
     //     earlier this session. Unchanged → skip (existing dedup). Changed →
     //     re-send, because a resumed session never re-receives the system prompt.
-    //   - Fresh session (new convId, empty per-conv hash): the system prompt has
-    //     already delivered the platform rules, so seed this
-    //     conversation's baseline from the install-global hash instead of
-    //     force-sending. Only send if the global hash is missing/stale (first
-    //     call, Redis down, or the content genuinely changed) — a safe fallback.
+    //   - Fresh session: always send the stable prefix. An install-global hash
+    //     cannot prove that this independent provider session received it.
+    //     Dynamic memory remains a separate synthetic assistant tail.
     const stableText = stableParts.join('\n\n');
     const stableHash = crypto.createHash('sha1').update(stableText).digest('hex');
 
-    let lastHash = this.lastStableContextHash.get(opts.convId);
-    if (lastHash === undefined && opts.isNewSession) {
-      try {
-        lastHash = (await redisClient.get(this.STABLE_CTX_KEY)) ?? undefined;
-      } catch { /* Redis unavailable → lastHash stays undefined → we send (safe) */ }
-    }
-    if (lastHash !== stableHash) {
+    const lastHash = this.lastStableContextHash.get(opts.convId);
+    if (opts.isNewSession || lastHash !== stableHash) {
       parts.push(stableText);
     }
     this.lastStableContextHash.set(opts.convId, stableHash);
-    // Keep the install-global "current stable hash" fresh so subsequent new
-    // sessions can dedup against it.
-    try {
-      await redisClient.set(this.STABLE_CTX_KEY, stableHash, this.SESSION_TTL_SECONDS);
-    } catch { /* Redis unavailable — non-fatal, we simply re-send next new session */ }
 
     if (parts.length === 0) return '';
     return `<sulla_context>\n${ parts.join('\n\n') }\n</sulla_context>`;
