@@ -1,0 +1,177 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: A exact-head focused recall qualification
+
+on:
+  push:
+    branches:
+      - work/memory-a-floor-regression
+
+permissions:
+  contents: read
+
+concurrency:
+  group: a-exact-head-focused-recall
+  cancel-in-progress: false
+
+jobs:
+  exact-recall-spec:
+    name: A exact recall spec receipt
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      QUALIFIED_SHA: e070cfeadb372f7e0331bd2799581cd6e58972b6
+      SPEC: pkg/sulla-desktop/agent/tests/Unit/Memory/MultiDomainRecallEngine.spec.ts
+      RESULT_JSON: a-exact-recall-results.json
+      RECEIPT_JSON: a-exact-recall-receipt.json
+    steps:
+      - name: Check out the exact test revision
+        uses: actions/checkout@v4
+        with:
+          ref: e070cfeadb372f7e0331bd2799581cd6e58972b6
+          fetch-depth: 1
+
+      - name: Refuse a different checkout
+        run: |
+          actual="$(git rev-parse HEAD)"
+          echo "qualified_sha=$QUALIFIED_SHA"
+          echo "actual_sha=$actual"
+          if [ "$actual" != "$QUALIFIED_SHA" ]; then
+            echo "::error title=Wrong checkout::Expected $QUALIFIED_SHA but found $actual"
+            exit 1
+          fi
+
+      - name: Set up Node and Yarn cache
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+          cache: yarn
+
+      - name: Install dependencies without lifecycle scripts
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+        run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
+
+      - name: Require the requested recall spec
+        run: |
+          if [ ! -s "$SPEC" ]; then
+            echo "::error file=$SPEC,title=Missing or empty requested spec::The focused qualification cannot proceed."
+            exit 1
+          fi
+
+      - name: Run only the requested recall spec
+        id: vitest
+        shell: bash
+        run: |
+          set +e
+          yarn vitest run \
+            --config vitest.agent.config.mts \
+            --reporter=json \
+            --outputFile="$RESULT_JSON" \
+            "$SPEC"
+          status=$?
+          echo "exit_code=$status" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Publish exact per-file receipt and named outcomes
+        id: receipt
+        if: always()
+        env:
+          VITEST_EXIT: ${{ steps.vitest.outputs.exit_code }}
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const { execFileSync } = require('node:child_process');
+          const file = process.env.SPEC;
+          const resultPath = process.env.RESULT_JSON;
+          if (!fs.existsSync(resultPath) || fs.statSync(resultPath).size === 0) {
+            console.log('::error title=Absent or empty Vitest JSON::No focused qualification receipt was produced.');
+            process.exit(1);
+          }
+
+          let result;
+          try {
+            result = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
+          } catch (error) {
+            console.log(`::error title=Invalid Vitest JSON::${String(error).replaceAll('\n', ' ')}`);
+            process.exit(1);
+          }
+
+          const normalized = value => String(value ?? '').replaceAll('\\', '/');
+          const suites = Array.isArray(result.testResults) ? result.testResults : [];
+          const suite = suites.find(item => normalized(item.name).endsWith(file));
+          const assertions = Array.isArray(suite?.assertionResults) ? suite.assertionResults : [];
+          const outcomes = assertions.map(test => ({
+            name: test.fullName || test.title || 'unnamed test',
+            status: test.status,
+            failureMessages: Array.isArray(test.failureMessages) ? test.failureMessages : [],
+          }));
+          const count = status => outcomes.filter(test => test.status === status).length;
+          const row = {
+            file,
+            selected: outcomes.length,
+            passed: count('passed'),
+            failed: count('failed'),
+            skipped: outcomes.filter(test => ['pending', 'skipped', 'todo', 'disabled'].includes(test.status)).length,
+            outcomes,
+          };
+          const unexpected = suites.map(item => normalized(item.name)).filter(name => !name.endsWith(file));
+          const receipt = {
+            qualifiedSha: process.env.QUALIFIED_SHA,
+            actualSha: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+            workflowCarrierSha: process.env.GITHUB_SHA,
+            vitestExitCode: Number(process.env.VITEST_EXIT ?? -1),
+            file: row,
+            totals: { selected: row.selected, passed: row.passed, failed: row.failed, skipped: row.skipped },
+            unexpectedFiles: unexpected,
+          };
+          fs.writeFileSync(process.env.RECEIPT_JSON, `${JSON.stringify(receipt, null, 2)}\n`);
+
+          const summary = [
+            '# A exact-head focused recall qualification', '',
+            `- Qualified checkout: \`${receipt.qualifiedSha}\``,
+            `- Actual checkout: \`${receipt.actualSha}\``,
+            `- Workflow carrier: \`${receipt.workflowCarrierSha}\``, '',
+            '| Spec | Selected | Passed | Failed | Skipped |',
+            '| --- | ---: | ---: | ---: | ---: |',
+            `| \`${row.file}\` | ${row.selected} | ${row.passed} | ${row.failed} | ${row.skipped} |`, '',
+            '## Named outcomes', '',
+            ...outcomes.map(test => `- **${test.status}** · ${test.name}`),
+          ];
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary.join('\n')}\n`);
+
+          if (row.selected === 0) console.log(`::error file=${file},title=Zero tests selected::The requested spec was absent from Vitest JSON.`);
+          if (row.skipped > 0) console.log(`::error file=${file},title=Skipped requested tests::${row.skipped} requested test(s) were skipped.`);
+          for (const test of outcomes.filter(value => value.status === 'failed')) {
+            console.log(`::error file=${file},title=Requested test failed::${test.name}`);
+          }
+          if (unexpected.length) console.log(`::error title=Unexpected spec selection::Vitest reported ${unexpected.join(', ')}`);
+          NODE
+
+      - name: Upload machine-readable focused receipt
+        if: always() && hashFiles('a-exact-recall-*.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: a-exact-head-focused-recall-${{ github.run_id }}
+          path: |
+            a-exact-recall-results.json
+            a-exact-recall-receipt.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Enforce a complete passing receipt
+        if: always()
+        env:
+          VITEST_EXIT: ${{ steps.vitest.outputs.exit_code }}
+          RECEIPT_OUTCOME: ${{ steps.receipt.outcome }}
+        run: |
+          if [ "$RECEIPT_OUTCOME" != success ] || [ "${VITEST_EXIT:-missing}" != 0 ]; then
+            echo "::error title=A focused recall qualification failed::receipt=$RECEIPT_OUTCOME vitest=${VITEST_EXIT:-missing}"
+            exit 1
+          fi
+          node -e '
+            const receipt = require("./a-exact-recall-receipt.json");
+            const bad = receipt.actualSha !== receipt.qualifiedSha ||
+              receipt.unexpectedFiles.length > 0 ||
+              receipt.file.selected === 0 || receipt.file.failed > 0 || receipt.file.skipped > 0;
+            if (bad) process.exit(1);
+          '
