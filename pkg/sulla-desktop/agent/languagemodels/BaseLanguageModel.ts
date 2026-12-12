@@ -70,6 +70,31 @@ export interface ChatMessage {
   metadata?:     Record<string, any>;
 }
 
+export type DynamicMemorySupport = 'unsupported' | 'fresh-only' | 'fresh-and-resume';
+
+export interface DynamicMemoryRevision {
+  readonly id: string;
+  readonly revision: string;
+}
+
+export interface DynamicMemoryReceipt {
+  readonly attemptId: string;
+  readonly revisions: readonly DynamicMemoryRevision[];
+}
+
+export interface DynamicMemoryRequest {
+  readonly attemptId: string;
+  readonly renderedEvidence: string;
+  readonly revisions: readonly DynamicMemoryRevision[];
+  readonly onDelivered: (receipt: DynamicMemoryReceipt) => void;
+}
+
+/** Unproven adapters reject these options before provider work, never acknowledge them. */
+export interface DynamicMemoryOptions {
+  readonly dynamicMemory?: DynamicMemoryRequest;
+  readonly resetDynamicMemorySession?: boolean;
+}
+
 /**
  * Callbacks for streaming LLM responses (used in voice mode).
  */
@@ -239,6 +264,17 @@ export abstract class BaseLanguageModel {
     return false;
   }
 
+  /** Providers must opt in only when their request/session path can verify delivery. */
+  getDynamicMemorySupport(): DynamicMemorySupport {
+    return 'unsupported';
+  }
+
+  protected rejectUnsupportedDynamicMemory(options: DynamicMemoryOptions): void {
+    if (options.dynamicMemory !== undefined || options.resetDynamicMemorySession === true) {
+      throw new Error('This provider does not support verified dynamic-memory delivery or session revocation.');
+    }
+  }
+
   constructor(config: LLMServiceConfig | RemoteProviderConfig) {
     this.config = config;
     this.model = config.model;
@@ -336,7 +372,7 @@ export abstract class BaseLanguageModel {
 
   async chat(
     messages: ChatMessage[],
-    options: {
+    options: DynamicMemoryOptions & {
       model?:            string;
       maxTokens?:        number;
       format?:           'json' | undefined;
@@ -354,6 +390,7 @@ export abstract class BaseLanguageModel {
       onModelRequestStart?: () => void;
     } = {},
   ): Promise<NormalizedResponse | null> {
+    this.rejectUnsupportedDynamicMemory(options);
     const startTime = performance.now();
     const convId = options.conversationId;
     const metrics = promptMetrics(messages);
@@ -461,7 +498,7 @@ export abstract class BaseLanguageModel {
   async chatStream(
     messages: ChatMessage[],
     callbacks: StreamCallbacks,
-    options: {
+    options: DynamicMemoryOptions & {
       model?:            string;
       maxTokens?:        number;
       format?:           'json' | undefined;
@@ -484,6 +521,8 @@ export abstract class BaseLanguageModel {
       state?:            any;
     } = {},
   ): Promise<NormalizedResponse | null> {
+    this.rejectUnsupportedDynamicMemory(options);
+
     const startTime = performance.now();
     const effectiveModel = options.model ?? this.model;
     const convId = options.conversationId;

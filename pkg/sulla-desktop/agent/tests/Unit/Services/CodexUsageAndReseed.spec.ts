@@ -16,6 +16,7 @@ const steerHarness = vi.hoisted(() => ({
   delivered: [] as Array<{ message: any; boundary?: string }>,
 }));
 
+import { ClaudeCodeService } from '../../../languagemodels/ClaudeCodeService';
 import { CodexService } from '../../../languagemodels/CodexService';
 import { getProviderExecutionTransport } from '../../../languagemodels/ProviderExecutionTransport';
 import { UsageRecorder } from '../../../languagemodels/UsageRecorder';
@@ -32,7 +33,15 @@ vi.mock('../../../languagemodels/codexMcpConfig', () => ({
   CODEX_MCP_TOKEN_ENV: 'SULLA_TEST_TOKEN',
 }));
 vi.mock('../../../languagemodels/providerSessionStore', () => ({
-  providerSessionStore: { get: vi.fn(async() => undefined), set: vi.fn(async() => {}), delete: vi.fn(async() => {}) },
+  providerSessionStore: {
+    get: vi.fn(async() => undefined),
+    getStrict: vi.fn(async() => undefined),
+    getGeneration: vi.fn(async() => 0),
+    getGenerationStrict: vi.fn(async() => 0),
+    set: vi.fn(async() => {}),
+    delete: vi.fn(async() => {}),
+    revokeScope: vi.fn(async() => 1),
+  },
 }));
 vi.mock('../../../services/AgentContainerRuntimeRegistry', () => ({ currentAgentContainerRuntime: vi.fn(() => undefined) }));
 vi.mock('../../../tools/agents/workerMessaging', () => ({ prepareWorkerTurnPrompt: (_state: unknown, prompt: string) => ({ prompt, acknowledge: workerPrompt.acknowledge }) }));
@@ -239,4 +248,42 @@ describe('Codex usage and transcript reseeding', () => {
 
     expect(service.extractLatestUserMessage(messages)).toBe(`User:\n${ result }`);
   });
+
+  // Story: Jonathon never sends unverified dynamic memory through an unsupported provider adapter
+  // Asked: 2026-12-11 · Source: B-stage brief, frozen acceptance 3-4, and corrected unsupported hardening direction
+  // Catches: an adapter advertising delivery support, dispatching explicit evidence/reset, or issuing a false receipt
+  it.each([
+    ['Codex', () => new CodexService()],
+    ['Claude Code', () => new ClaudeCodeService()],
+  ])('%s declares dynamic memory unsupported and rejects delivery and reset before dispatch', async(_name, createService) => {
+    const transport = {
+      runtime: 'container', context: vi.fn(async() => ({ runtime: 'container' })),
+      files: { write: vi.fn() }, spawn: vi.fn(), terminate: vi.fn(),
+    };
+    vi.mocked(getProviderExecutionTransport).mockReturnValue(transport as any);
+    const service = createService() as any;
+    const onDelivered = vi.fn();
+    const messages = [
+      { role: 'system', content: 'Synthetic stable instructions.' },
+      { role: 'user', content: 'LIVE_USER_TURN' },
+    ] as any[];
+
+    expect(service.getDynamicMemorySupport()).toBe('unsupported');
+    await expect(service.chatStream(messages, { onToken: vi.fn() }, {
+      conversationId: 'synthetic-dynamic-rejected',
+      dynamicMemory: {
+        attemptId: 'attempt-rejected', renderedEvidence: 'SYNTHETIC_EVIDENCE',
+        revisions: [{ id: 'memory-1', revision: 'revision-2' }], onDelivered,
+      },
+    })).rejects.toThrow('does not support verified dynamic-memory delivery or session revocation');
+    await expect(service.chatStream(messages, { onToken: vi.fn() }, {
+      conversationId: 'synthetic-reset-rejected', resetDynamicMemorySession: true,
+    })).rejects.toThrow('does not support verified dynamic-memory delivery or session revocation');
+
+    expect(transport.context).not.toHaveBeenCalled();
+    expect(transport.files.write).not.toHaveBeenCalled();
+    expect(transport.spawn).not.toHaveBeenCalled();
+    expect(onDelivered).not.toHaveBeenCalled();
+  });
+
 });

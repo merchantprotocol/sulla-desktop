@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import type { DynamicMemoryOptions } from './BaseLanguageModel';
 import * as childProcess from 'child_process';
 import * as crypto from 'crypto';
 
@@ -427,7 +428,7 @@ export class CodexService extends BaseLanguageModel {
   override async chatStream(
     messages: ChatMessage[],
     callbacks: StreamCallbacks,
-    options: {
+    options: DynamicMemoryOptions & {
       signal?:         AbortSignal;
       conversationId?: string;
       profileId?:      string;
@@ -435,6 +436,7 @@ export class CodexService extends BaseLanguageModel {
       state?:          BaseThreadState | any;
     } = {},
   ): Promise<NormalizedResponse | null> {
+    this.rejectUnsupportedDynamicMemory(options);
     const startTime = performance.now();
     const diagnostics = this.diagnostics.start('codex', options.state);
     const runOptions = { ...options, diagnosticRunId: diagnostics.runId, diagnosticRun: diagnostics };
