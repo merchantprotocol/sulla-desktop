@@ -32,6 +32,8 @@ export interface TabGroupLayoutResult {
   presentation:  TabGroupPresentation;
   visibleTabIds: string[];
   overflowCount: number;
+  /** True when every tab in this group was moved to right-edge strip overflow. */
+  hidden?:       boolean;
 }
 
 export interface TabAllocatedLayout {
@@ -53,6 +55,7 @@ export interface TabStripLayoutInput {
   hysteresis?:          TabStripHysteresisState;
   hysteresisPx?:        number;
   lockedWidths?:        ReadonlyMap<string, number>;
+  renamingTabId?:       string;
   sectionGap?:          number;
   tabGap?:              number;
   stripPaddingRight?:   number;
@@ -92,6 +95,22 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 /**
+ * Compare two tabs oldest-first for icon-collapse ordering.
+ * Tabs without a recorded `lastActiveAt` are kept strictly separate from tabs with epoch timestamps
+ * so small `orderIndex` values are never compared directly against epoch milliseconds.
+ */
+function compareRecencyOldestFirst(left: TabSizingMetrics, right: TabSizingMetrics): number {
+  const leftHasTs = typeof left.tab.lastActiveAt === 'number' && Number.isFinite(left.tab.lastActiveAt);
+  const rightHasTs = typeof right.tab.lastActiveAt === 'number' && Number.isFinite(right.tab.lastActiveAt);
+
+  if (leftHasTs !== rightHasTs) return leftHasTs ? 1 : -1;
+  if (leftHasTs && rightHasTs && left.tab.lastActiveAt! !== right.tab.lastActiveAt!) {
+    return left.tab.lastActiveAt! - right.tab.lastActiveAt!;
+  }
+  return left.orderIndex - right.orderIndex;
+}
+
+/**
  * Pure Option B tab-strip layout allocator:
  * 1. Content-sized tabs (inactive 72-260px, active up to 420px, pinned 40px).
  * 2. Water-leveling widest inactive titles down to the 112px readable floor first.
@@ -110,6 +129,7 @@ export class TabStripLayoutAllocator {
       hysteresis,
       hysteresisPx = 24,
       lockedWidths,
+      renamingTabId,
       sectionGap = 8,
       tabGap = 2,
       stripPaddingRight = 8,
@@ -127,24 +147,31 @@ export class TabStripLayoutAllocator {
       maxCompactIcons = 3,
       stripOverflowWidth = 38,
       inactiveChromeWidth = 48,
-      activeChromeWidth = 74,
+      activeChromeWidth = 76,
     } = this.input;
 
     const metricsById = new Map<string, TabSizingMetrics>();
     const groupById = new Map(groups.map(group => [group.id, group]));
     const activeTabId = tabs.find(tab => tab.isActive)?.id;
     const activeGroupId = activeTabId ? tabs.find(tab => tab.id === activeTabId && !tab.pinned)?.groupId : undefined;
+    const isRenamingTab = (id: string): boolean => Boolean(renamingTabId) && id === renamingTabId;
+    const isProtectedTab = (tab: TabStripLayoutTab): boolean => tab.isActive || isRenamingTab(tab.id);
 
     tabs.forEach((tab, orderIndex) => {
-      if (tab.pinned) {
+      const renaming = isRenamingTab(tab.id);
+
+      if (tab.pinned && !renaming) {
         metricsById.set(tab.id, { tab, orderIndex, naturalWidth: pinnedWidth, desiredWidth: pinnedWidth });
         return;
       }
       const chrome = tab.isActive && tab.closeable ? activeChromeWidth : inactiveChromeWidth + (tab.isActive ? 2 : 0);
-      const naturalWidth = Math.ceil(Math.max(0, tab.titleWidth) + chrome);
-      const desiredWidth = tab.isActive
-        ? clamp(naturalWidth, inactiveMinWidth, activeMaxWidth)
-        : clamp(naturalWidth, inactiveMinWidth, inactiveMaxWidth);
+      const rawNaturalWidth = Math.ceil(Math.max(0, tab.titleWidth) + chrome);
+      const naturalWidth = renaming ? Math.max(activePreferredMin, rawNaturalWidth) : rawNaturalWidth;
+      const desiredWidth = renaming
+        ? clamp(naturalWidth, activePreferredMin, activeMaxWidth)
+        : tab.isActive
+          ? clamp(naturalWidth, inactiveMinWidth, activeMaxWidth)
+          : clamp(naturalWidth, inactiveMinWidth, inactiveMaxWidth);
 
       metricsById.set(tab.id, { tab, orderIndex, naturalWidth, desiredWidth });
     });
@@ -167,6 +194,8 @@ export class TabStripLayoutAllocator {
 
     const groupContainsActive = (group: TabStripLayoutGroup): boolean =>
       group.id === activeGroupId || group.tabs.some(item => item.id === activeTabId);
+    const groupContainsProtected = (group: TabStripLayoutGroup): boolean =>
+      groupContainsActive(group) || (Boolean(renamingTabId) && group.tabs.some(item => item.id === renamingTabId));
 
     const compactIds = new Set<string>();
     const compactVisibleCounts = new Map<string, number>();
@@ -182,7 +211,9 @@ export class TabStripLayoutAllocator {
     ) => {
       const visiblePinned = pinnedTabs.filter(tab => !candidateOverflowIds.has(tab.id));
       const visibleUngrouped = ungroupedTabs.filter(tab => !candidateOverflowIds.has(tab.id));
-      const visibleGroups = groups.filter(group => group.tabs.length > 0);
+      const visibleGroups = groups.filter(group =>
+        group.tabs.some(item => !candidateOverflowIds.has(item.id)),
+      );
       let sectionCount = 0;
 
       if (visiblePinned.length > 0) sectionCount += 1;
@@ -192,17 +223,24 @@ export class TabStripLayoutAllocator {
       let fixedWidth = Math.max(0, sectionCount - 1) * sectionGap;
 
       if (candidateOverflowIds.size > 0) fixedWidth += stripOverflowWidth;
+      const readableTabs: TabSizingMetrics[] = [];
+
       if (visiblePinned.length > 0) {
-        fixedWidth += visiblePinned.length * pinnedWidth + tabGaps(visiblePinned.length);
+        fixedWidth += tabGaps(visiblePinned.length);
+        for (const tab of visiblePinned) {
+          if (isRenamingTab(tab.id)) {
+            readableTabs.push(metricsById.get(tab.id)!);
+          } else {
+            fixedWidth += pinnedWidth;
+          }
+        }
         if (visibleUngrouped.length > 0 || visibleGroups.length > 0) fixedWidth += pinnedBoundaryGap;
       }
-
-      const readableTabs: TabSizingMetrics[] = [];
 
       if (visibleUngrouped.length > 0) {
         fixedWidth += tabGaps(visibleUngrouped.length);
         for (const tab of visibleUngrouped) {
-          if (candidateIconIds.has(tab.id)) {
+          if (candidateIconIds.has(tab.id) && !isRenamingTab(tab.id)) {
             fixedWidth += iconTabWidth;
           } else {
             readableTabs.push(metricsById.get(tab.id)!);
@@ -211,11 +249,13 @@ export class TabStripLayoutAllocator {
       }
 
       for (const group of visibleGroups) {
-        if (group.folded) {
+        const hasRenaming = Boolean(renamingTabId) && group.tabs.some(item => item.id === renamingTabId);
+
+        if (group.folded && !hasRenaming) {
           fixedWidth += group.foldedWidth;
           continue;
         }
-        if (candidateCompactIds.has(group.id)) {
+        if (candidateCompactIds.has(group.id) && !hasRenaming) {
           const visible = candidateVisibleCounts.get(group.id) ?? Math.min(group.tabs.length, maxCompactIcons);
 
           fixedWidth += compactGroupWidth(group, visible);
@@ -227,7 +267,7 @@ export class TabStripLayoutAllocator {
 
         fixedWidth += group.baseWidth + tabGaps(memberTabs.length);
         for (const member of memberTabs) {
-          if (candidateIconIds.has(member.tab.id)) {
+          if (candidateIconIds.has(member.tab.id) && !isRenamingTab(member.tab.id)) {
             fixedWidth += iconTabWidth;
           } else {
             readableTabs.push(member);
@@ -243,6 +283,9 @@ export class TabStripLayoutAllocator {
       inactiveFloorPx: number,
       activeFloorPx: number,
     ): number => readableTabs.reduce((total, item) => {
+      if (isRenamingTab(item.tab.id)) {
+        return total + Math.min(item.desiredWidth, activePreferredMin);
+      }
       const floor = item.tab.isActive
         ? Math.min(item.desiredWidth, activeFloorPx)
         : Math.min(item.desiredWidth, inactiveFloorPx);
@@ -270,7 +313,8 @@ export class TabStripLayoutAllocator {
     };
 
     // Rapid-close width lock: if locked widths are supplied and fit within the budget, preserve them.
-    if (lockedWidths && lockedWidths.size > 0 && hasFinitePositiveBudget) {
+    // Drop the lock while inline-renaming or when the active tab would remain collapsed below activeHardMin.
+    if (lockedWidths && lockedWidths.size > 0 && hasFinitePositiveBudget && !renamingTabId) {
       const lockedTotal = this.measureLockedTotal(
         tabs,
         groups,
@@ -281,10 +325,11 @@ export class TabStripLayoutAllocator {
         pinnedWidth,
         pinnedBoundaryGap,
         iconTabWidth,
+        activeHardMin,
         compactIconWidth,
         groupOverflowWidth,
         maxCompactIcons,
-        groupContainsActive,
+        groupContainsProtected,
         hysteresis,
       );
 
@@ -298,16 +343,16 @@ export class TabStripLayoutAllocator {
       }
     }
 
-    // Seed hysteresis from previous pass (never compacting active group or iconifying active/busy/grouped/pinned tabs).
+    // Seed hysteresis from previous pass (never compacting active/renaming group or iconifying active/renaming/busy/grouped/pinned tabs).
     const prevCompact = (hysteresis?.compactGroupIds ?? []).filter(groupId => {
       const group = groupById.get(groupId);
 
-      return Boolean(group && !group.folded && group.tabs.length > 0 && !groupContainsActive(group));
+      return Boolean(group && !group.folded && group.tabs.length > 0 && !groupContainsProtected(group));
     });
     const prevIcons = (hysteresis?.iconTabIds ?? []).filter(tabId => {
       const metrics = metricsById.get(tabId);
 
-      return Boolean(metrics && !metrics.tab.pinned && !metrics.tab.groupId && !metrics.tab.isActive && !metrics.tab.busy);
+      return Boolean(metrics && !metrics.tab.pinned && !metrics.tab.groupId && !isProtectedTab(metrics.tab) && !metrics.tab.busy);
     });
 
     for (const groupId of prevCompact) {
@@ -324,13 +369,7 @@ export class TabStripLayoutAllocator {
     if (iconIds.size > 0) {
       const releaseOrder = [...iconIds]
         .map(id => metricsById.get(id)!)
-        .sort((left, right) => {
-          const leftTs = left.tab.lastActiveAt ?? left.orderIndex;
-          const rightTs = right.tab.lastActiveAt ?? right.orderIndex;
-
-          if (rightTs !== leftTs) return rightTs - leftTs;
-          return right.orderIndex - left.orderIndex;
-        });
+        .sort((left, right) => -compareRecencyOldestFirst(left, right));
 
       for (const candidate of releaseOrder) {
         const trial = new Set(iconIds);
@@ -367,9 +406,9 @@ export class TabStripLayoutAllocator {
       }
     }
 
-    // Step 2: Compact non-active user-defined groups if over budget at readable floors.
+    // Step 2: Compact non-active/non-renaming user-defined groups if over budget at readable floors.
     const compactableGroups = groups
-      .filter(group => !group.folded && group.tabs.length > 0 && !groupContainsActive(group))
+      .filter(group => !group.folded && group.tabs.length > 0 && !groupContainsProtected(group))
       .sort((left, right) => {
         const leftExpanded = left.baseWidth + left.tabs.length * readableFloor + tabGaps(left.tabs.length);
         const rightExpanded = right.baseWidth + right.tabs.length * readableFloor + tabGaps(right.tabs.length);
@@ -400,15 +439,9 @@ export class TabStripLayoutAllocator {
     // Step 3: Collapse oldest idle ungrouped tabs one-by-one to 40px icons.
     if (!fitsAtReadableFloor(compactIds, compactVisibleCounts, iconIds, overflowIds, budget)) {
       const idleCandidates = ungroupedTabs
-        .filter(tab => !tab.isActive && !tab.busy && !iconIds.has(tab.id))
+        .filter(tab => !isProtectedTab(tab) && !tab.busy && !iconIds.has(tab.id))
         .map(tab => metricsById.get(tab.id)!)
-        .sort((left, right) => {
-          const leftTs = left.tab.lastActiveAt ?? left.orderIndex;
-          const rightTs = right.tab.lastActiveAt ?? right.orderIndex;
-
-          if (leftTs !== rightTs) return leftTs - rightTs;
-          return left.orderIndex - right.orderIndex;
-        });
+        .sort(compareRecencyOldestFirst);
 
       for (const candidate of idleCandidates) {
         iconIds.add(candidate.tab.id);
@@ -420,7 +453,7 @@ export class TabStripLayoutAllocator {
     // and activePreferredMin -> activeHardMin before collapsing busy/active-group tabs to icons.
     if (!fitsAtReadableFloor(compactIds, compactVisibleCounts, iconIds, overflowIds, budget, inactiveMinWidth, activeHardMin)) {
       const remainingCollapseCandidates = tabs
-        .filter(tab => !tab.pinned && !tab.isActive && !iconIds.has(tab.id))
+        .filter(tab => !tab.pinned && !isProtectedTab(tab) && !iconIds.has(tab.id))
         .filter(tab => !tab.groupId || (!compactIds.has(tab.groupId) && !groupById.get(tab.groupId)?.folded))
         .map(tab => metricsById.get(tab.id)!)
         .sort((left, right) => {
@@ -429,11 +462,7 @@ export class TabStripLayoutAllocator {
           const rightGroupRank = right.tab.groupId ? 1 : 0;
 
           if (leftGroupRank !== rightGroupRank) return leftGroupRank - rightGroupRank;
-          const leftTs = left.tab.lastActiveAt ?? left.orderIndex;
-          const rightTs = right.tab.lastActiveAt ?? right.orderIndex;
-
-          if (leftTs !== rightTs) return leftTs - rightTs;
-          return left.orderIndex - right.orderIndex;
+          return compareRecencyOldestFirst(left, right);
         });
 
       for (const candidate of remainingCollapseCandidates) {
@@ -445,7 +474,7 @@ export class TabStripLayoutAllocator {
     // Step 4: Extreme overflow -> right-edge +N button (only when container has a real positive width).
     if (hasFinitePositiveBudget && !fitsAtReadableFloor(compactIds, compactVisibleCounts, iconIds, overflowIds, budget, inactiveMinWidth, activeHardMin)) {
       const overflowCandidates = tabs
-        .filter(tab => !tab.isActive)
+        .filter(tab => !isProtectedTab(tab))
         .filter(tab => !tab.groupId || (!compactIds.has(tab.groupId) && !groupById.get(tab.groupId)?.folded))
         .map(tab => metricsById.get(tab.id)!)
         .sort((left, right) => {
@@ -470,6 +499,21 @@ export class TabStripLayoutAllocator {
         overflowIds.add(candidate.tab.id);
         if (fitsAtReadableFloor(compactIds, compactVisibleCounts, iconIds, overflowIds, budget, inactiveMinWidth, activeHardMin)) break;
       }
+
+      // If still over budget (e.g., many long-named groups in a narrow bar), move whole non-active
+      // compact/folded groups into strip overflow so group headers never clip off-screen.
+      if (!fitsAtReadableFloor(compactIds, compactVisibleCounts, iconIds, overflowIds, budget, inactiveMinWidth, activeHardMin)) {
+        const overflowableGroups = [...groups]
+          .reverse()
+          .filter(group => !groupContainsProtected(group) && group.tabs.some(item => !overflowIds.has(item.id)));
+
+        for (const group of overflowableGroups) {
+          for (const item of group.tabs) overflowIds.add(item.id);
+          compactIds.delete(group.id);
+          compactVisibleCounts.delete(group.id);
+          if (fitsAtReadableFloor(compactIds, compactVisibleCounts, iconIds, overflowIds, budget, inactiveMinWidth, activeHardMin)) break;
+        }
+      }
     }
 
     // Step 1 (Water-leveling distribution): allocate final widths to all remaining readable tabs.
@@ -482,12 +526,14 @@ export class TabStripLayoutAllocator {
       inactiveMinWidth,
       activePreferredMin,
       activeHardMin,
+      renamingTabId,
     );
 
     const tabLayouts = new Map<string, TabAllocatedLayout>();
 
     for (const tab of tabs) {
       const metrics = metricsById.get(tab.id)!;
+      const renaming = isRenamingTab(tab.id);
 
       if (overflowIds.has(tab.id)) {
         tabLayouts.set(tab.id, {
@@ -499,7 +545,7 @@ export class TabStripLayoutAllocator {
         continue;
       }
 
-      if (tab.pinned) {
+      if (tab.pinned && !renaming) {
         tabLayouts.set(tab.id, {
           width:         pinnedWidth,
           naturalWidth:  pinnedWidth,
@@ -509,7 +555,7 @@ export class TabStripLayoutAllocator {
         continue;
       }
 
-      if (tab.groupId && (groupById.get(tab.groupId)?.folded || compactIds.has(tab.groupId))) {
+      if (tab.groupId && !renaming && (groupById.get(tab.groupId)?.folded || compactIds.has(tab.groupId))) {
         tabLayouts.set(tab.id, {
           width:         compactIconWidth,
           naturalWidth:  metrics.naturalWidth,
@@ -519,7 +565,7 @@ export class TabStripLayoutAllocator {
         continue;
       }
 
-      if (iconIds.has(tab.id)) {
+      if (iconIds.has(tab.id) && !renaming) {
         tabLayouts.set(tab.id, {
           width:         iconTabWidth,
           naturalWidth:  metrics.naturalWidth,
@@ -542,10 +588,21 @@ export class TabStripLayoutAllocator {
     }
 
     const groupLayouts: TabGroupLayoutResult[] = groups.map(group => {
-      if (group.folded) {
+      if (group.tabs.length > 0 && group.tabs.every(item => overflowIds.has(item.id))) {
+        return {
+          id:            group.id,
+          presentation:  group.folded ? 'folded' : 'compact',
+          visibleTabIds: [],
+          overflowCount: 0,
+          hidden:        true,
+        };
+      }
+      const hasRenaming = Boolean(renamingTabId) && group.tabs.some(item => item.id === renamingTabId);
+
+      if (group.folded && !hasRenaming) {
         return { id: group.id, presentation: 'folded', visibleTabIds: [], overflowCount: 0 };
       }
-      if (!compactIds.has(group.id)) {
+      if (!compactIds.has(group.id) || hasRenaming) {
         const visibleIds = group.tabs.map(item => item.id).filter(id => !overflowIds.has(id));
 
         return {
@@ -568,7 +625,7 @@ export class TabStripLayoutAllocator {
     const overflowTabIds = tabs.filter(tab => overflowIds.has(tab.id)).map(tab => tab.id);
     const nextHysteresis: TabStripHysteresisState = {
       compactGroupIds: groups.filter(group => compactIds.has(group.id)).map(group => group.id),
-      iconTabIds:      tabs.filter(tab => iconIds.has(tab.id) && !overflowIds.has(tab.id) && !tab.groupId && !tab.busy && !tab.isActive).map(tab => tab.id),
+      iconTabIds:      tabs.filter(tab => iconIds.has(tab.id) && !overflowIds.has(tab.id) && !tab.groupId && !tab.busy && !isProtectedTab(tab)).map(tab => tab.id),
     };
 
     return {
@@ -591,6 +648,7 @@ export class TabStripLayoutAllocator {
     inactiveMinWidth: number,
     activePreferredMin: number,
     activeHardMin: number,
+    renamingTabId?: string,
   ): Map<string, number> {
     const result = new Map<string, number>();
 
@@ -602,28 +660,46 @@ export class TabStripLayoutAllocator {
       return result;
     }
 
-    const activeItem = readableTabs.find(item => item.tab.isActive);
-    const inactiveItems = readableTabs.filter(item => !item.tab.isActive);
+    // Guarantee an inline-renaming tab at least activePreferredMin (clamped only if total budget is smaller).
+    const renamingItem = renamingTabId ? readableTabs.find(item => item.tab.id === renamingTabId) : undefined;
+    let remainingTabs = readableTabs;
+    let remainingBudget = budget;
+
+    if (renamingItem) {
+      const othersMinSum = readableTabs
+        .filter(item => item !== renamingItem)
+        .reduce((sum, item) => sum + Math.min(item.desiredWidth, item.tab.isActive ? activeHardMin : inactiveMinWidth), 0);
+      const renamingFloor = Math.min(renamingItem.desiredWidth, Math.min(activePreferredMin, Math.max(0, Math.floor(budget))));
+      const renamingWidth = clamp(Math.floor(budget - othersMinSum), renamingFloor, renamingItem.desiredWidth);
+
+      result.set(renamingItem.tab.id, renamingWidth);
+      remainingTabs = readableTabs.filter(item => item !== renamingItem);
+      remainingBudget = Math.max(0, budget - renamingWidth);
+      if (remainingTabs.length === 0) return result;
+    }
+
+    const activeItem = remainingTabs.find(item => item.tab.isActive);
+    const inactiveItems = remainingTabs.filter(item => !item.tab.isActive);
     const inactiveFloorSum = inactiveItems.reduce((sum, item) => sum + Math.min(item.desiredWidth, readableFloor), 0);
     const activeDesired = activeItem?.desiredWidth ?? 0;
     const activePreferredFloor = activeItem ? Math.min(activeItem.desiredWidth, activePreferredMin) : 0;
     const activeHardFloor = activeItem ? Math.min(activeItem.desiredWidth, activeHardMin) : 0;
 
     // Case 1: Active stays at full desired width while inactive titles water-level down to readableFloor.
-    if (activeDesired + inactiveFloorSum <= budget) {
+    if (activeDesired + inactiveFloorSum <= remainingBudget) {
       if (activeItem) result.set(activeItem.tab.id, activeDesired);
-      this.applyWaterLevel(inactiveItems, budget - activeDesired, readableFloor, result);
+      this.applyWaterLevel(inactiveItems, remainingBudget - activeDesired, readableFloor, result);
       return result;
     }
 
     // Case 2: Inactive titles sit at readableFloor while active shrinks cleanly between desired and activePreferredMin.
-    if (activePreferredFloor + inactiveFloorSum <= budget) {
+    if (activePreferredFloor + inactiveFloorSum <= remainingBudget) {
       if (activeItem) {
-        const activeWidth = clamp(Math.floor(budget - inactiveFloorSum), activePreferredFloor, activeDesired);
+        const activeWidth = clamp(Math.floor(remainingBudget - inactiveFloorSum), activePreferredFloor, activeDesired);
 
         result.set(activeItem.tab.id, activeWidth);
       }
-      this.applyWaterLevel(inactiveItems, Math.max(inactiveFloorSum, budget - (activeItem ? result.get(activeItem.tab.id)! : 0)), readableFloor, result);
+      this.applyWaterLevel(inactiveItems, Math.max(inactiveFloorSum, remainingBudget - (activeItem ? result.get(activeItem.tab.id)! : 0)), readableFloor, result);
       return result;
     }
 
@@ -631,13 +707,13 @@ export class TabStripLayoutAllocator {
     const inactiveHardFloorSum = inactiveItems.reduce((sum, item) => sum + Math.min(item.desiredWidth, inactiveMinWidth), 0);
 
     if (activeItem) {
-      const remainingForActive = budget - inactiveHardFloorSum;
+      const remainingForActive = remainingBudget - inactiveHardFloorSum;
       const activeWidth = clamp(Math.floor(remainingForActive), activeHardFloor, activePreferredFloor);
 
       result.set(activeItem.tab.id, activeWidth);
-      this.applyWaterLevel(inactiveItems, Math.max(0, budget - activeWidth), inactiveMinWidth, result);
+      this.applyWaterLevel(inactiveItems, Math.max(0, remainingBudget - activeWidth), inactiveMinWidth, result);
     } else {
-      this.applyWaterLevel(inactiveItems, Math.max(0, budget), inactiveMinWidth, result);
+      this.applyWaterLevel(inactiveItems, Math.max(0, remainingBudget), inactiveMinWidth, result);
     }
 
     return result;
@@ -714,6 +790,7 @@ export class TabStripLayoutAllocator {
     pinnedWidth: number,
     pinnedBoundaryGap: number,
     iconTabWidth: number,
+    activeHardMin: number,
     compactIconWidth: number,
     groupOverflowWidth: number,
     maxCompactIcons: number,
@@ -764,6 +841,9 @@ export class TabStripLayoutAllocator {
         if (locked === undefined) return null;
         const width = Math.max(iconTabWidth, Math.round(locked));
         const isIcon = width <= iconTabWidth;
+
+        // Never leave a newly active tab collapsed as an icon or below activeHardMin under rapid-close lock.
+        if (tab.isActive && (isIcon || width < Math.min(metrics.desiredWidth, activeHardMin))) return null;
 
         totalWidth += width;
         tabLayouts.set(tab.id, {
@@ -818,6 +898,9 @@ export class TabStripLayoutAllocator {
         if (locked === undefined) return null;
         const width = Math.max(iconTabWidth, Math.round(locked));
         const isIcon = width <= iconTabWidth;
+
+        // Never leave a newly active tab collapsed as an icon or below activeHardMin under rapid-close lock.
+        if (metrics.tab.isActive && (isIcon || width < Math.min(metrics.desiredWidth, activeHardMin))) return null;
 
         totalWidth += width;
         tabLayouts.set(item.id, {

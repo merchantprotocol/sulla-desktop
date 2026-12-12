@@ -130,6 +130,7 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/composables/TabHoverController.spec.ts',
     'pkg/sulla-desktop/main/TabHoverCursorWatch.spec.ts',
     'pkg/sulla-desktop/main/tabHoverWindow.spec.ts',
+    'pkg/sulla-desktop/pages/chat/services/HostedTabRenameBridge.spec.ts',
     // Conversations Discover (S4)
     'pkg/sulla-desktop/pages/conversations/DiscoveryDirectoryModel.spec.ts',
     'pkg/sulla-desktop/pages/conversations/components/CreateConversationServerDialogDraft.spec.ts',

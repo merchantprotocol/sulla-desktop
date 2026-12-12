@@ -267,8 +267,9 @@
       "status-warning",
       "status-error",
     ];
-    const MAX_TITLE_CODE_POINTS = 200;
+    const MAX_TITLE_GRAPHEMES = 200;
 
+    const articleEl = document.querySelector("article");
     const viewModeEl = document.getElementById("view-mode");
     const editModeEl = document.getElementById("edit-mode");
     const titleEl = document.getElementById("title");
@@ -285,9 +286,32 @@
     let editing = false;
     let finishedEdit = false;
 
-    function clampCodePoints(value) {
-      const chars = Array.from(value || "");
-      return chars.length > MAX_TITLE_CODE_POINTS ? chars.slice(0, MAX_TITLE_CODE_POINTS).join("") : (value || "");
+    function clampGraphemes(value) {
+      const text = value || "";
+      if (!text) return "";
+      if (typeof Intl !== "undefined" && typeof Intl.Segmenter === "function") {
+        const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+        const out = [];
+        for (const item of segmenter.segment(text)) {
+          if (out.length >= MAX_TITLE_GRAPHEMES) break;
+          out.push(item.segment);
+        }
+        return out.join("");
+      }
+      const chars = Array.from(text);
+      return chars.length > MAX_TITLE_GRAPHEMES ? chars.slice(0, MAX_TITLE_GRAPHEMES).join("") : text;
+    }
+
+    function reportSize() {
+      if (!currentId || !articleEl) return;
+      requestAnimationFrame(() => {
+        if (!currentId) return;
+        const bodyStyle = window.getComputedStyle(document.body);
+        const padTop = Number.parseFloat(bodyStyle.paddingTop) || 0;
+        const padBottom = Number.parseFloat(bodyStyle.paddingBottom) || 0;
+        const height = Math.ceil(articleEl.getBoundingClientRect().height + padTop + padBottom);
+        if (height > 0) ipcRenderer.send("tab-hover:resize", currentId, height);
+      });
     }
 
     function showViewMode() {
@@ -303,8 +327,9 @@
       finishedEdit = false;
       viewModeEl.hidden = true;
       editModeEl.hidden = false;
-      renameInput.value = clampCodePoints(currentTitle);
+      renameInput.value = clampGraphemes(currentTitle);
       ipcRenderer.send("tab-hover:editing", currentId, true);
+      reportSize();
       renameInput.focus();
       renameInput.select();
     }
@@ -313,7 +338,7 @@
       if (!editing || finishedEdit || !currentId) return;
       finishedEdit = true;
       editing = false;
-      const trimmed = clampCodePoints(renameInput.value).trim();
+      const trimmed = clampGraphemes(renameInput.value).trim();
       if (!trimmed || trimmed === currentTitle) {
         ipcRenderer.send("tab-hover:dismiss", currentId);
         return;
@@ -341,21 +366,28 @@
     });
 
     renameInput.addEventListener("input", () => {
-      const clamped = clampCodePoints(renameInput.value);
+      const clamped = clampGraphemes(renameInput.value);
       if (clamped !== renameInput.value) renameInput.value = clamped;
     });
 
     renameInput.addEventListener("keydown", (event) => {
       if (event.key === "Enter") {
         event.preventDefault();
+        event.stopPropagation();
         commitRename();
       } else if (event.key === "Escape") {
         event.preventDefault();
+        event.stopPropagation();
         cancelRename();
       }
     });
 
     renameInput.addEventListener("blur", () => {
+      if (!editing || finishedEdit) return;
+      commitRename();
+    });
+
+    window.addEventListener("blur", () => {
       if (!editing || finishedEdit) return;
       commitRename();
     });
@@ -389,6 +421,7 @@
       statusEl.textContent = typeof data.status === "string" ? data.status : "";
       detailEl.textContent = typeof data.detail === "string" ? data.detail : "";
       footerEl.hidden = !renameable;
+      reportSize();
     });
   </script>
 </body>

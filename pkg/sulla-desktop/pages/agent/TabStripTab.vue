@@ -26,6 +26,7 @@
         'tab-idle': !renaming && !tab.working && (!tab.activity || tab.activity === 'idle' || tab.activity === 'quiet'),
         'tab-compact': compact,
         'tab-size-icon': iconOnly,
+        'tab-renaming': renaming,
       },
     ]"
     :aria-label="accessibleLabel"
@@ -122,7 +123,6 @@
       class="tab-rename"
       type="text"
       dir="auto"
-      maxlength="200"
       aria-label="Tab name"
       :value="renameDraft"
       :placeholder="tab.pageTitle"
@@ -232,9 +232,9 @@ const needsYouIconResolver = new TabNeedsYouIconResolver();
 const statusIcon = computed(() => needsYouIconResolver.resolve(props.tab.mode, props.tab.activity, props.tab.iconPath || GENERIC_TAB_ICON_PATH));
 
 const tabStyle = computed(() => {
-  if (props.compact || props.tab.pinned || props.iconOnly) return undefined;
+  if (!props.renaming && (props.compact || props.tab.pinned || props.iconOnly)) return undefined;
   if (typeof props.allocatedWidth === 'number' && Number.isFinite(props.allocatedWidth) && props.allocatedWidth > 0) {
-    return { width: `${ Math.round(props.allocatedWidth) }px` };
+    return { '--tab-allocated-width': `${ Math.round(props.allocatedWidth) }px` };
   }
   return undefined;
 });

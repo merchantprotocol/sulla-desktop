@@ -26,6 +26,7 @@ export class TabDragGeometry {
   private draggedWidth = 0;
   private neighbours: TabDragSlotRect[] = [];
   private frozenWidths = new Map<string, number>();
+  private lastSwap?: { tabId: string; direction: 'left' | 'right' };
 
   start(
     draggedId: string,
@@ -39,12 +40,16 @@ export class TabDragGeometry {
       .filter(slot => slot.tabId !== draggedId && slot.width > 0)
       .sort((left, right) => left.index - right.index);
     this.frozenWidths = new Map(widthsToFreeze);
+    this.lastSwap = undefined;
   }
 
   refreshNeighbours(neighbours: readonly TabDragSlotRect[]): void {
     this.neighbours = neighbours
       .filter(slot => slot.tabId !== this.draggedId && slot.width > 0)
       .sort((left, right) => left.index - right.index);
+    if (this.lastSwap && !this.neighbours.some(slot => slot.tabId === this.lastSwap!.tabId)) {
+      this.lastSwap = undefined;
+    }
   }
 
   get active(): boolean {
@@ -61,7 +66,8 @@ export class TabDragGeometry {
 
   /**
    * Decide whether the dragged tab at `visualLeft` should swap with a neighbour.
-   * Returns `null` when no swap should occur (maintaining stability across unequal widths).
+   * Returns `null` when no swap should occur (maintaining stability across unequal widths
+   * and enforcing a reverse-direction hysteresis dead band after a swap).
    */
   resolveSwap(visualLeft: number, currentIndex: number): TabDragReorderDecision | null {
     if (!this.active || this.neighbours.length === 0) return null;
@@ -74,8 +80,12 @@ export class TabDragGeometry {
       if (neighbour.index >= currentIndex) break;
       const midpoint = neighbour.left + neighbour.width / 2;
       const probe = this.draggedWidth < neighbour.width ? draggedCenterX : draggedLeft;
+      const hysteresis = this.lastSwap?.tabId === neighbour.tabId && this.lastSwap.direction === 'right'
+        ? Math.min(24, Math.min(this.draggedWidth, neighbour.width) * 0.4)
+        : 0;
 
-      if (probe < midpoint) {
+      if (probe < midpoint - hysteresis) {
+        this.lastSwap = { tabId: neighbour.tabId, direction: 'left' };
         return {
           targetTabId:  neighbour.tabId,
           beforeTarget: true,
@@ -91,8 +101,12 @@ export class TabDragGeometry {
       if (neighbour.index <= currentIndex) break;
       const midpoint = neighbour.left + neighbour.width / 2;
       const probe = this.draggedWidth < neighbour.width ? draggedCenterX : draggedRight;
+      const hysteresis = this.lastSwap?.tabId === neighbour.tabId && this.lastSwap.direction === 'left'
+        ? Math.min(24, Math.min(this.draggedWidth, neighbour.width) * 0.4)
+        : 0;
 
-      if (probe > midpoint) {
+      if (probe > midpoint + hysteresis) {
+        this.lastSwap = { tabId: neighbour.tabId, direction: 'right' };
         return {
           targetTabId:  neighbour.tabId,
           beforeTarget: false,
@@ -109,5 +123,6 @@ export class TabDragGeometry {
     this.draggedWidth = 0;
     this.neighbours = [];
     this.frozenWidths.clear();
+    this.lastSwap = undefined;
   }
 }

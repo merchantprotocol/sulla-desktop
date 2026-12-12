@@ -536,3 +536,39 @@ it('refuses hidden-tab release for a draft or IPC activity but allows a truly id
   tab.activity = { state: 'idle', detail: 'nothing running or scheduled' };
   expect(instance.canReleaseHiddenTab('draft-chat')).toBe(true);
 });
+
+it('forwards owner-initiated tab renames to live hosted views, updates released descriptors, and enforces owner trust + grapheme clamping', () => {
+  const owner = ownerWindow(901);
+  const intruder = ownerWindow(902);
+  const instance = manager() as any;
+
+  instance.activate(owner, 'chat-rename-1', 'main', { x: 0, y: 0, width: 400, height: 300 }, { id: 'chat-rename-1', mode: 'chat', title: 'Old' });
+  const tab = instance.tabs.get('chat-rename-1');
+
+  // Another window cannot rename this owner's hosted tab.
+  expect(instance.renameTab(intruder, 'chat-rename-1', 'Hijacked')).toBeNull();
+  expect(tab.view.webContents.send).not.toHaveBeenCalledWith('internal-tab-view:rename', expect.anything(), expect.anything());
+
+  // Empty/whitespace title is rejected cleanly.
+  expect(instance.renameTab(owner, 'chat-rename-1', '   \t\n ')).toBeNull();
+
+  // Valid rename with >200 ZWJ emoji clamps by grapheme cluster, forwards IPC to host view, and updates cached descriptor.
+  const flag = '🇺🇸';
+  const result = instance.renameTab(owner, 'chat-rename-1', flag.repeat(205));
+
+  expect(result).toEqual({ delivered: true, sanitized: flag.repeat(200), isChat: true });
+  expect(tab.view.webContents.send).toHaveBeenCalledWith('internal-tab-view:rename', 'chat-rename-1', flag.repeat(200));
+  expect(tab.descriptor).toMatchObject({ id: 'chat-rename-1', mode: 'chat', customTitle: flag.repeat(200) });
+
+  // Released / unmounted hidden tab still updates its cached descriptor for remount and reports delivered=false for DB persistence.
+  tab.view = undefined;
+  const releasedResult = instance.renameTab(owner, 'chat-rename-1', 'Renamed While Released');
+
+  expect(releasedResult).toEqual({
+    delivered:      false,
+    sanitized:      'Renamed While Released',
+    isChat:         true,
+    conversationId: 'chat-rename-1',
+  });
+  expect(tab.descriptor).toMatchObject({ customTitle: 'Renamed While Released' });
+});

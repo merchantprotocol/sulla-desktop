@@ -38,6 +38,7 @@ class FakeWindow extends EventEmitter {
   zoom = 2;
   bounds = { x: 100, y: 200 };
   shownBounds?: { x: number; y: number; width: number; height: number };
+  options?: Record<string, unknown>;
   setBounds = vi.fn((bounds: { x: number; y: number; width: number; height: number }) => { this.shownBounds = bounds });
   setIgnoreMouseEvents = vi.fn();
   loadFile = vi.fn(async() => {});
@@ -56,11 +57,13 @@ class FakeWindow extends EventEmitter {
 
   hide = () => {
     this.visible = false;
+    this.focused = false;
     this.emit('hide');
   };
 
-  constructor(popup = false) {
+  constructor(popup = false, options?: Record<string, unknown>) {
     super();
+    this.options = options;
     if (popup) {
       this.focused = false;
       popups.push(this);
@@ -75,7 +78,7 @@ class FakeWindow extends EventEmitter {
 }
 
 vi.mock('electron', () => ({
-  BrowserWindow: class extends FakeWindow { constructor() { super(true) } },
+  BrowserWindow: class extends FakeWindow { constructor(options?: Record<string, unknown>) { super(true, options) } },
   app: { getAppPath: () => '/app', isPackaged: false },
   screen: electron.screen,
 }));
@@ -142,8 +145,9 @@ describe('TabHoverWindow', () => {
     await hover.show(owner as never, request({ tabId: 'browser-1', renameable: true }) as never);
     const popup = popups[0];
 
-    // Interactive popup must NOT ignore mouse events.
-    expect(popup.setIgnoreMouseEvents).not.toHaveBeenCalled();
+    // Interactive popup must enable mouse events (false) and acceptFirstMouse.
+    expect(popup.options?.acceptFirstMouse).toBe(true);
+    expect(popup.setIgnoreMouseEvents).toHaveBeenCalledWith(false);
 
     // Inside tab: stays open.
     electron.screen.getCursorScreenPoint.mockReturnValue({ x: 199, y: 299 });
@@ -308,7 +312,7 @@ describe('TabHoverWindow', () => {
     const owner = opener();
     owner.zoom = 1.25;
     const start = vi.fn();
-    const hover = new TabHoverWindow(() => ({ start, stop: vi.fn(), setPaused: vi.fn() } as never));
+    const hover = new TabHoverWindow(() => ({ start, stop: vi.fn(), setPaused: vi.fn(), updatePopupRect: vi.fn() } as never));
 
     await hover.show(owner as never, request() as never);
 
@@ -342,5 +346,123 @@ describe('TabHoverWindow', () => {
     child.emit('did-start-navigation', { url: 'app://agent/reload', isMainFrame: true, isSameDocument: false });
     child.emit('render-process-gone');
     expect(hide).toHaveBeenCalledOnce();
+  });
+
+  it('keeps hover card open when owner blurs BEFORE popup focus or tab-hover:editing arrives, and dismisses if focus never transfers', async() => {
+    const owner = opener();
+    const hover = new TabHoverWindow();
+
+    await hover.show(owner as never, request({ id: 'req-blur', tabId: 'browser-1', renameable: true }) as never);
+    const popup = popups[0];
+
+    // Simulate clicking Rename on macOS/Linux: owner blurs BEFORE popup.isFocused() becomes true
+    // and BEFORE tab-hover:editing arrives.
+    owner.focused = false;
+    owner.emit('blur');
+    expect(popup.visible).toBe(true);
+
+    // 20ms later, popup gains focus and enters editing -> card stays open past the 40ms timer.
+    await vi.advanceTimersByTimeAsync(20);
+    popup.focused = true;
+    popup.emit('focus');
+    hover.setEditing(popup.webContents as never, 'req-blur', true);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(popup.visible).toBe(true);
+
+    // If neither owner nor popup regains focus and cursor is outside popup, deferred timer dismisses cleanly.
+    hover.dismiss(popup.webContents as never, 'req-blur');
+    owner.focused = true;
+    await hover.show(owner as never, request({ id: 'req-blur-2', tabId: 'browser-1', renameable: true }) as never);
+    electron.screen.getCursorScreenPoint.mockReturnValue({ x: 750, y: 550 });
+    owner.focused = false;
+    owner.emit('blur');
+    expect(popup.visible).toBe(true);
+    await vi.advanceTimersByTimeAsync(45);
+    expect(popup.visible).toBe(false);
+  });
+
+  it('allows blur-commit rename IPC to succeed deterministically when popup blurs while editing', async() => {
+    const owner = opener();
+    const hover = new TabHoverWindow();
+
+    await hover.show(owner as never, request({ id: 'req-edit-blur', tabId: 'browser-1', renameable: true }) as never);
+    const popup = popups[0];
+
+    hover.setEditing(popup.webContents as never, 'req-edit-blur', true);
+    owner.focused = false;
+
+    // User clicks outside the hover card: popup loses focus BEFORE renameInput blur IPC arrives.
+    popup.focused = false;
+    popup.emit('blur');
+    expect(popup.visible).toBe(true);
+
+    // 10ms later, renameInput blur handler delivers tab-hover:rename -> commits cleanly!
+    await vi.advanceTimersByTimeAsync(10);
+    hover.rename(popup.webContents as never, 'req-edit-blur', 'Committed On Blur');
+    expect(owner.webContents.send).toHaveBeenCalledExactlyOnceWith('tab-hover:renamed', 'req-edit-blur', 'browser-1', 'Committed On Blur');
+    expect(popup.visible).toBe(false);
+  });
+
+  it('ignores non-forced renderer hide and replacement show during active editing, while force-hide cancels and restores owner focus', async() => {
+    const owner = opener();
+    const hover = new TabHoverWindow();
+
+    await hover.show(owner as never, request({ id: 'req-editing', tabId: 'browser-1', renameable: true }) as never);
+    const popup = popups[0];
+
+    hover.setEditing(popup.webContents as never, 'req-editing', true);
+    owner.focused = false;
+    owner.focus.mockClear();
+
+    // Non-forced hide (e.g. background tab close / pointer nudge) MUST NOT kill active edit.
+    hover.hide(owner as never, 'req-editing', false);
+    expect(popup.visible).toBe(true);
+
+    // Replacement show while editing is also ignored even if owner temporarily reports focused.
+    owner.focused = true;
+    await hover.show(owner as never, request({ id: 'req-other', tabId: 'browser-2', renameable: true }) as never);
+    expect(popup.visible).toBe(true);
+
+    // Force-hide (e.g. active tab / route switch) cancels the edit and restores keyboard focus to owner.
+    owner.focused = false;
+    hover.hide(owner as never, 'req-editing', true);
+    expect(popup.visible).toBe(false);
+    expect(owner.focus).toHaveBeenCalledOnce();
+  });
+
+  it('makes non-renameable cards click-through, dynamically resizes popup bounds & cursorWatch rect, and clamps ZWJ emoji by grapheme cluster', async() => {
+    const owner = opener();
+    const hover = new TabHoverWindow();
+
+    // Non-renameable tab (e.g. extension) sets ignoreMouseEvents(true).
+    await hover.show(owner as never, request({ id: 'req-ext', renameable: false }) as never);
+    const popup = popups[0];
+
+    expect(popup.setIgnoreMouseEvents).toHaveBeenCalledWith(true);
+
+    // Renameable tab dynamically resizes and updates popupRect for cursor hit-testing.
+    await hover.show(owner as never, request({ id: 'req-resize', tabId: 'browser-1', renameable: true }) as never);
+    expect(popup.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false);
+    hover.resize(popup.webContents as never, 'req-resize', 112);
+    expect(popup.shownBounds?.height).toBe(112);
+
+    // Clamping bounds: below 60 clamps to 60, above 280 clamps to 280.
+    hover.resize(popup.webContents as never, 'req-resize', 20);
+    expect(popup.shownBounds?.height).toBe(60);
+    hover.resize(popup.webContents as never, 'req-resize', 500);
+    expect(popup.shownBounds?.height).toBe(280);
+
+    // Cursor inside newly expanded popup area (y = 310 + 250 = 560) keeps it open!
+    electron.screen.getCursorScreenPoint.mockReturnValue({ x: 200, y: 560 });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(popup.visible).toBe(true);
+
+    // Grapheme-cluster clamp: 205 ZWJ family emojis clamp cleanly to 200 whole family emojis (never split mid-ZWJ).
+    const family = '👨‍👩‍👧‍👦';
+
+    hover.rename(popup.webContents as never, 'req-resize', family.repeat(205));
+    const [, , , clampedTitle] = owner.webContents.send.mock.calls[0];
+
+    expect(clampedTitle).toBe(family.repeat(200));
   });
 });

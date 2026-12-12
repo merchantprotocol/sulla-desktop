@@ -260,9 +260,10 @@ export interface IpcMainEvents {
   'tab-context-menu:show':    (payload: TabContextMenuRequest) => void;
   'tab-context-menu:hide':    (id: string) => void;
   'tab-hover:show':           (payload: TabHoverRequest) => void;
-  'tab-hover:hide':           (id: string) => void;
+  'tab-hover:hide':           (id: string, force?: boolean) => void;
   'tab-hover:editing':        (id: string, editing: boolean) => void;
   'tab-hover:rename':         (id: string, title: string) => void;
+  'tab-hover:resize':         (id: string, height: number) => void;
   'tab-hover:dismiss':        (id: string) => void;
   'tab-context-menu:action':  (requestId: string, action: string) => void;
   'tab-context-menu:dismiss': (requestId: string) => void;
@@ -502,6 +503,7 @@ export interface IpcMainInvokeEvents {
   'internal-tab-view:visible': (tabId: string, visible: boolean) => void;
   'internal-tab-view:close': (tabId: string) => void;
   'internal-tab-view:reload': (tabId: string) => void;
+  'internal-tab-view:rename': (tabId: string, title: string) => boolean;
   'browser-tab-view:reclaim-chrome-focus': () => boolean;
 
   // #region Bookmarks
@@ -1475,6 +1477,7 @@ export interface IpcRendererEvents {
   'internal-tab-view:owner-chat-request': (request: import('@pkg/shared/ownerChatNavigation').OwnerChatNavigationRequest) => void;
   'internal-tab-view:open-workspace-tab': (request: import('@pkg/shared/workspaceTabRequest').WorkspaceTabRequest) => void;
   'internal-tab-view:updated': (tabId: string, descriptor: unknown) => void;
+  'internal-tab-view:rename': (tabId: string, title: string) => void;
   'internal-tab-view:loaded': (tabId: string) => void;
   'conversation-servers:changed': (event: { channelId: string }) => void;
   'conversation-agent-dms:changed': (event: { dmId: string }) => void;

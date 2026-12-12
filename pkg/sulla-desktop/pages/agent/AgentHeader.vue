@@ -15,6 +15,15 @@
       <WindowDragLogo :size="20" />
     </div>
     <div
+      class="tab-font-probe"
+      aria-hidden="true"
+    >
+      <span class="tab-item"><span
+        ref="tabLabelFontProbe"
+        class="tab-label"
+      >M</span></span>
+    </div>
+    <div
       ref="tabScrollWrapper"
       class="tab-scroll-wrapper"
       @pointerleave="onStripPointerLeave"
@@ -50,7 +59,7 @@
                 :activity-labels="ACTIVITY_LABEL"
                 :allocated-width="tabAllocatedWidth(tab.id)"
                 :overflowing="tabIsOverflowing(tab.id)"
-                :icon-only="tabIsIconOnly(tab.id)"
+                :icon-only="renamingTabId !== tab.id && tabIsIconOnly(tab.id)"
                 @pointerdown="onPointerDown"
                 @hover="scheduleTabHover"
                 @hover-end="cancelPendingTabHover"
@@ -58,7 +67,7 @@
                 @auxclick="onAuxClick"
                 @contextmenu="onTabContextMenu"
                 @close="onCloseTabClick"
-                @update:rename-draft="renameDraft = $event"
+                @update:rename-draft="onRenameDraftInput"
                 @commit-rename="commitRename"
                 @cancel-rename="cancelRename"
                 @rename-blur="onRenameBlur"
@@ -87,7 +96,7 @@
                 :activity-labels="ACTIVITY_LABEL"
                 :allocated-width="tabAllocatedWidth(tab.id)"
                 :overflowing="tabIsOverflowing(tab.id)"
-                :icon-only="tabIsIconOnly(tab.id)"
+                :icon-only="renamingTabId !== tab.id && tabIsIconOnly(tab.id)"
                 @pointerdown="onPointerDown"
                 @hover="scheduleTabHover"
                 @hover-end="cancelPendingTabHover"
@@ -95,7 +104,7 @@
                 @auxclick="onAuxClick"
                 @contextmenu="onTabContextMenu"
                 @close="onCloseTabClick"
-                @update:rename-draft="renameDraft = $event"
+                @update:rename-draft="onRenameDraftInput"
                 @commit-rename="commitRename"
                 @cancel-rename="cancelRename"
                 @rename-blur="onRenameBlur"
@@ -103,7 +112,7 @@
             </TransitionGroup>
           </div>
           <div
-            v-else-if="section.kind === 'group'"
+            v-else-if="section.kind === 'group' && !isGroupOverflowed(section.group.id)"
             class="tab-group"
             :class="[
               {
@@ -153,10 +162,10 @@
                 :renaming="renamingTabId === tab.id"
                 :rename-draft="renameDraft"
                 :activity-labels="ACTIVITY_LABEL"
-                :compact="isGroupCompact(section.group.id)"
+                :compact="renamingTabId !== tab.id && isGroupCompact(section.group.id)"
                 :allocated-width="tabAllocatedWidth(tab.id)"
                 :overflowing="tabIsOverflowing(tab.id)"
-                :icon-only="!isGroupCompact(section.group.id) && tabIsIconOnly(tab.id)"
+                :icon-only="renamingTabId !== tab.id && !isGroupCompact(section.group.id) && tabIsIconOnly(tab.id)"
                 @pointerdown="onPointerDown"
                 @hover="scheduleTabHover"
                 @hover-end="cancelPendingTabHover"
@@ -164,7 +173,7 @@
                 @auxclick="onAuxClick"
                 @contextmenu="onTabContextMenu"
                 @close="onCloseTabClick"
-                @update:rename-draft="renameDraft = $event"
+                @update:rename-draft="onRenameDraftInput"
                 @commit-rename="commitRename"
                 @cancel-rename="cancelRename"
                 @rename-blur="onRenameBlur"
@@ -182,17 +191,17 @@
             </button>
           </div>
         </template>
+        <button
+          v-if="stripOverflowTabs.length > 0"
+          class="tab-strip-overflow"
+          type="button"
+          :aria-label="`Show ${stripOverflowTabs.length} more tabs`"
+          @pointerdown.stop
+          @click="openStripOverflowList($event)"
+        >
+          +{{ stripOverflowTabs.length }}
+        </button>
       </div>
-      <button
-        v-if="stripOverflowTabs.length > 0"
-        class="tab-strip-overflow"
-        type="button"
-        :aria-label="`Show ${stripOverflowTabs.length} more tabs`"
-        @pointerdown.stop
-        @click="openStripOverflowList($event)"
-      >
-        +{{ stripOverflowTabs.length }}
-      </button>
       <button
         class="tab-new"
         type="button"
@@ -466,7 +475,7 @@ import { useBrowserTabs, type BrowserTabMode } from '@pkg/composables/useBrowser
 import type { ThreadActivityState } from '@pkg/pages/chat/messages/threadActivity';
 import { TAB_GROUP_COLOR_SWATCHES } from '@pkg/shared/TabGroupColor';
 import type { ChatTabBrowserActivityState } from '@pkg/shared/ChatTabActivity';
-import type { TabAttentionRow, TabGroupMenuOption, TabGroupPopoverChange, TabGroupPopoverRequest } from '@pkg/shared/TabStripPopup';
+import { clampTabTitle, sanitizeTabTitle, type TabAttentionRow, type TabGroupMenuOption, type TabGroupPopoverChange, type TabGroupPopoverRequest } from '@pkg/shared/TabStripPopup';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 const ACTIVITY_LABEL: Record<ThreadActivityState, string> = {
@@ -602,6 +611,10 @@ function openUsageTab(): void {
 
 // ── Phase 7: Keyboard shortcuts ──
 
+function isStripVisible(el: HTMLElement): boolean {
+  return el.clientWidth > 0 && getComputedStyle(el).visibility !== 'hidden';
+}
+
 function handleKeyboardShortcuts(e: KeyboardEvent): void {
   rapidCloseLock.unlock();
   const strip = getScrollEl();
@@ -674,7 +687,11 @@ function handleNavigateTab(event: Event) {
 
 const tabScrollContainer = ref<HTMLElement | null>(null);
 const tabScrollWrapper = ref<HTMLElement | null>(null);
+const tabLabelFontProbe = ref<HTMLElement | null>(null);
 const isResizingStrip = ref(false);
+const renamingTabId = ref<string | null>(null);
+const renameDraft = ref('');
+let renameOriginal = '';
 const measureEpoch = ref(0);
 const rapidCloseVersion = ref(0);
 const dragLockVersion = ref(0);
@@ -713,28 +730,47 @@ function readTabStatusLine(tab: HeaderTab): string {
   return tab.fallbackStatusLine;
 }
 
+function applyTabRename(target: HeaderTab, nextTitle: string): void {
+  if (!target.browserId) return;
+  const clean = sanitizeTabTitle(nextTitle);
+
+  if (!clean || clean === target.label) return;
+  // Immediate visual feedback in the owner strip + legacy/non-chat tab store update.
+  updateTab(target.browserId, { customTitle: clean });
+  // For isolated process-per-tab chat views, forward rename into the host so ChatPage
+  // persists the thread title via controller.renameByHuman() and syncs back cleanly.
+  if (target.mode === 'chat') {
+    void ipcRenderer.invoke('internal-tab-view:rename' as any, target.browserId, clean).catch(() => undefined);
+  }
+}
+
 function handleHoverRename(tabId: string, nextTitle: string): void {
   const target = orderedTabs.value.find(candidate => candidate.id === tabId);
 
-  if (!target?.browserId) return;
-  const clean = Array.from(nextTitle.trim()).slice(0, 200).join('').trim();
-
-  if (!clean || clean === target.label) return;
-  updateTab(target.browserId, { customTitle: clean });
+  if (!target) return;
+  applyTabRename(target, nextTitle);
 }
 
 const popupAnchor = new TabStripPopupAnchor(window);
+let lastRegisteredHoverRenameId: string | undefined;
 const hover = new TabHoverController(
   window,
   request => {
     if (request.renameable && request.tabId) {
+      lastRegisteredHoverRenameId = request.id;
       windowTabStrip.registerHoverRename(request.id, handleHoverRename);
+    } else if (lastRegisteredHoverRenameId) {
+      windowTabStrip.clearHoverRename(lastRegisteredHoverRenameId);
+      lastRegisteredHoverRenameId = undefined;
     }
     ipcRenderer.send('tab-hover:show', request);
   },
-  id => {
-    windowTabStrip.clearHoverRename(id);
-    ipcRenderer.send('tab-hover:hide', id);
+  (id, force = false) => {
+    if (force) {
+      windowTabStrip.clearHoverRename(id);
+      if (lastRegisteredHoverRenameId === id) lastRegisteredHoverRenameId = undefined;
+    }
+    ipcRenderer.send('tab-hover:hide', id, force);
   },
 );
 let contextMenuId: string | undefined;
@@ -773,15 +809,15 @@ function scheduleTabHover(event: PointerEvent, tab: HeaderTab): void {
       working:    Boolean(current.working || current.activity === 'working'),
       renameable: Boolean(current.browserId),
     };
-  });
+  }, tab.id);
 }
 
 function cancelPendingTabHover(): void {
   hover.cancelPending();
 }
 
-function hideTabHover(): void {
-  hover.cancel();
+function hideTabHover(force = false): void {
+  hover.cancel(force);
 }
 
 function openGroupTabList(section: GroupTabStripSection, event: MouseEvent): void {
@@ -789,7 +825,7 @@ function openGroupTabList(section: GroupTabStripSection, event: MouseEvent): voi
   const position = popupAnchor.locate(button);
 
   if (!position) return;
-  hideTabHover();
+  hideTabHover(true);
   hideTabContextMenu();
   hideGroupPopover();
   const id = crypto.randomUUID();
@@ -836,7 +872,7 @@ function openStripOverflowList(event: MouseEvent): void {
   const overflowTabs = stripOverflowTabs.value;
 
   if (!position || !overflowTabs.length) return;
-  hideTabHover();
+  hideTabHover(true);
   hideTabContextMenu();
   hideGroupPopover();
   const id = crypto.randomUUID();
@@ -891,7 +927,7 @@ async function openGroupPopover(groupId: TabGroupId, focus: TabGroupPopoverReque
   const group = tabGroupModel.groups.find(candidate => candidate.id === groupId);
 
   if (!group) return;
-  hideTabHover();
+  hideTabHover(true);
   await nextTick();
   const anchorElement = groupPopoverAnchor(groupId);
   if (!anchorElement) return;
@@ -925,7 +961,7 @@ function handleGroupPopoverChange(groupId: TabGroupId, change: TabGroupPopoverCh
 }
 
 function openGroupContextMenu(event: MouseEvent, group: TabGroup): void {
-  hideStripPopups();
+  hideStripPopups(true);
   const requestId = crypto.randomUUID();
 
   windowTabStrip.open({
@@ -982,14 +1018,14 @@ function hideTabContextMenu(): void {
   ipcRenderer.send('tab-context-menu:hide', id);
 }
 
-function hideStripPopups(): void {
-  hideTabHover();
+function hideStripPopups(force = false): void {
+  hideTabHover(force);
   hideTabContextMenu();
   hideGroupPopover();
 }
 
 function onStripVisibilityChange(): void {
-  if (document.hidden) hideStripPopups();
+  if (document.hidden) hideStripPopups(true);
 }
 
 onMounted(() => {
@@ -1036,7 +1072,7 @@ onMounted(() => {
   }
 });
 onDeactivated(() => {
-  hideStripPopups();
+  hideStripPopups(true);
   cancelCurrentDrag();
   suppressDragClick.cancel();
   rapidCloseLock.unlock();
@@ -1045,7 +1081,7 @@ onUnmounted(() => {
   cancelCurrentDrag();
   suppressDragClick.cancel();
   rapidCloseLock.dispose();
-  hideStripPopups();
+  hideStripPopups(true);
   tabGroupPopoverBridge.dispose();
   window.removeEventListener('blur', cancelPendingTabHover);
   document.removeEventListener('visibilitychange', onStripVisibilityChange);
@@ -1395,9 +1431,9 @@ const tabStripAllocation = computed(() => {
   void dragLockVersion.value;
 
   const availableWidth = availableTabWidth.value ?? Number.POSITIVE_INFINITY;
-  const scrollEl = getScrollEl();
-  const inactiveFont = titleMeasurer.readFontStyle(scrollEl, 500);
-  const activeFont = titleMeasurer.readFontStyle(scrollEl, 600);
+  const labelFontEl = getScrollEl()?.querySelector<HTMLElement>('.tab-label') ?? tabLabelFontProbe.value;
+  const inactiveFont = titleMeasurer.readFontStyle(labelFontEl, 500);
+  const activeFont = titleMeasurer.readFontStyle(labelFontEl, 600);
   const sections = tabSections.value.filter((section): section is GroupTabStripSection => section.kind === 'group');
   const groups: TabStripLayoutGroup[] = sections.map(section => {
     const { baseWidth, foldedWidth } = groupBaseWidth(section);
@@ -1413,7 +1449,7 @@ const tabStripAllocation = computed(() => {
 
   const layoutTabs: TabStripLayoutTab[] = orderedTabs.value.map(tab => {
     const groupId = tab.pinned ? undefined : tabGroupModel.getGroupIdForTab(tab.id);
-    const titleWidth = tab.pinned
+    const titleWidth = tab.pinned && renamingTabId.value !== tab.id
       ? 0
       : titleMeasurer.measure(tab.label, tab.isActive ? activeFont : inactiveFont);
 
@@ -1431,11 +1467,12 @@ const tabStripAllocation = computed(() => {
 
   const lockedWidths = dragGeometry.active ? dragGeometry.lockedWidths : rapidCloseLock.lockedWidths;
   const result = calculateTabStripLayout({
-    tabs:         layoutTabs,
+    tabs:          layoutTabs,
     groups,
     availableWidth,
-    hysteresis:   lastHysteresis,
+    hysteresis:    lastHysteresis,
     lockedWidths,
+    renamingTabId: renamingTabId.value ?? undefined,
   });
 
   lastHysteresis = result.hysteresis;
@@ -1485,6 +1522,10 @@ function isGroupCompact(id: TabGroupId): boolean {
   return layoutForGroup(id)?.presentation === 'compact';
 }
 
+function isGroupOverflowed(id: TabGroupId): boolean {
+  return layoutForGroup(id)?.hidden === true;
+}
+
 function groupColorStyle(group: TabGroup): Record<string, string> {
   return { '--group-accent': `var(--tab-group-swatch-${ group.colorToken })` };
 }
@@ -1519,10 +1560,25 @@ function groupOverflowCount(id: TabGroupId): number {
   return layoutForGroup(id)?.overflowCount ?? 0;
 }
 
-watch(() => route.path, hideStripPopups, { flush: 'sync' });
-watch(() => orderedTabs.value.find(tab => tab.isActive)?.mode, hideStripPopups, { flush: 'sync' });
-watch(() => tabGroupModel.groups.map(group => `${ group.id }:${ group.collapsed }`).join('|'), hideTabHover);
-watch(() => orderedTabs.value.map(tab => `${ tab.id }:${ tab.mode }`).join('\0'), hideTabHover);
+watch(() => route.path, () => hideStripPopups(true), { flush: 'sync' });
+watch(() => orderedTabs.value.find(tab => tab.isActive)?.mode, () => hideStripPopups(true), { flush: 'sync' });
+watch(() => tabGroupModel.groups.map(group => `${ group.id }:${ group.collapsed }`).join('|'), () => hideTabHover(false));
+watch(() => orderedTabs.value.map(tab => `${ tab.id }:${ tab.mode }`).join('\0'), () => hideTabHover(false));
+watch(
+  () => {
+    const hoveredId = hover.activeTabId;
+
+    if (!hoveredId) return '';
+    const layout = tabStripAllocation.value.tabs.get(hoveredId);
+    const index = orderedTabs.value.findIndex(tab => tab.id === hoveredId);
+    const groupSummary = tabStripAllocation.value.groups.map(group => `${ group.id }:${ group.presentation }:${ group.hidden ? 1 : 0 }`).join(',');
+
+    return `${ hoveredId }:${ index }:${ layout?.width ?? -1 }:${ layout?.mode ?? '' }:${ tabStripAllocation.value.overflowTabIds.join(',') }:${ groupSummary }`;
+  },
+  (next, previous) => {
+    if (previous && next !== previous) hideTabHover(false);
+  },
+);
 
 const visibleTabs = computed(() => orderedTabs.value.filter(tab => {
   const groupId = tabGroupModel.getGroupIdForTab(tab.id);
@@ -1632,11 +1688,21 @@ function onCloseTabClick(tab: HeaderTab, _event?: MouseEvent): void {
 async function closeAnyTab(tab: HeaderTab, fromMouse = false) {
   if (!tab.browserId) return;
   if (fromMouse) {
-    const visibleUnpinnedIds = orderedTabs.value
-      .filter(candidate => !candidate.pinned && !overflowTabIdSet.value.has(candidate.id))
+    const isRenderedInStrip = (candidate: HeaderTab): boolean => {
+      if (candidate.pinned || overflowTabIdSet.value.has(candidate.id)) return false;
+      const groupId = tabGroupModel.getGroupIdForTab(candidate.id);
+
+      if (groupId && (isGroupFolded(groupId) || isGroupCompact(groupId) || isGroupOverflowed(groupId))) return false;
+      return true;
+    };
+    const visibleLockableIds = orderedTabs.value
+      .filter(isRenderedInStrip)
+      .map(candidate => candidate.id);
+    const renderedCloseableIds = orderedTabs.value
+      .filter(candidate => candidate.closeable && isRenderedInStrip(candidate) && !tabIsIconOnly(candidate.id))
       .map(candidate => candidate.id);
 
-    rapidCloseLock.onMouseClose(tab.id, visibleUnpinnedIds, captureRenderedTabWidths());
+    rapidCloseLock.onMouseClose(tab.id, renderedCloseableIds, captureRenderedTabWidths(), visibleLockableIds);
   } else {
     rapidCloseLock.unlock();
   }
@@ -1920,7 +1986,7 @@ function onPointerDown(event: PointerEvent, index: number): void {
       tabEl.style.pointerEvents = 'none';
       document.documentElement.classList.add('tab-pointer-dragging');
       rapidCloseLock.unlock();
-      hideStripPopups();
+      hideStripPopups(true);
       const container = getScrollEl();
       const moving = orderedTabs.value.find(item => item.id === state.tabHeaderId);
 
@@ -2003,7 +2069,7 @@ function onAuxClick(e: MouseEvent, tab: HeaderTab) {
 // ── Tab context menu (popup window via IPC) ──
 
 function onTabContextMenu(event: MouseEvent, tab: HeaderTab) {
-  hideStripPopups();
+  hideStripPopups(true);
   const groupId = tabGroupModel.getGroupIdForTab(tab.id);
   const items: string[] = [];
 
@@ -2058,13 +2124,19 @@ function onTabContextMenu(event: MouseEvent, tab: HeaderTab) {
 // ── Rename (right-click → Rename Tab) ──
 // The tab label turns into a text field. Enter or clicking away saves, Esc
 // cancels, and an empty name goes back to the page's own title.
-const renamingTabId = ref<string | null>(null);
-const renameDraft = ref('');
-let renameOriginal = '';
+
+function onRenameDraftInput(value: string): void {
+  renameDraft.value = clampTabTitle(value);
+}
 
 function startRename(tab: HeaderTab): void {
+  if (!tab.pinned) {
+    const groupId = tabGroupModel.getGroupIdForTab(tab.id);
+
+    if (groupId && isGroupFolded(groupId)) setGroupCollapsed(groupId, false);
+  }
   renamingTabId.value = tab.id;
-  renameDraft.value = tab.label;
+  renameDraft.value = clampTabTitle(tab.label);
   renameOriginal = tab.label;
 }
 
@@ -2072,11 +2144,17 @@ function commitRename(): void {
   const id = renamingTabId.value;
   if (!id) return;
   renamingTabId.value = null;
-  const draft = renameDraft.value.trim();
+  const draft = clampTabTitle(renameDraft.value.trim()).trim();
   // An untouched name must not be saved: it would freeze the page's live title.
   if (draft === renameOriginal) return;
-  const browserId = orderedTabs.value.find(t => t.id === id)?.browserId;
-  if (browserId) updateTab(browserId, { customTitle: draft || undefined });
+  const target = orderedTabs.value.find(t => t.id === id);
+
+  if (!target?.browserId) return;
+  if (draft) {
+    applyTabRename(target, draft);
+  } else {
+    updateTab(target.browserId, { customTitle: undefined });
+  }
 }
 
 /** Clicking elsewhere in the app saves; the window itself losing focus (menu closing, app switch) does not. */

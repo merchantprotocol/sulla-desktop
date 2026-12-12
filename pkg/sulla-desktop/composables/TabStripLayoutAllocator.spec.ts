@@ -34,7 +34,7 @@ describe('TabStripLayoutAllocator (Option B)', () => {
         tab('betapp', 45), // 45 + 48 = 93
         tab('qa', 66), // 66 + 48 = 114
         tab('long-inactive', 400), // 400 + 48 = 448 -> clamped to 260 (overflowing)
-        tab('active-long', 320, { isActive: true }), // 320 + 74 = 394 <= 420 (fits completely!)
+        tab('active-long', 320, { isActive: true }), // 320 + 76 = 396 <= 420 (fits completely!)
       ],
     });
 
@@ -43,7 +43,7 @@ describe('TabStripLayoutAllocator (Option B)', () => {
     expect(result.tabs.get('betapp')).toMatchObject({ width: 93, mode: 'full', isOverflowing: false });
     expect(result.tabs.get('qa')).toMatchObject({ width: 114, mode: 'full', isOverflowing: false });
     expect(result.tabs.get('long-inactive')).toMatchObject({ width: 260, mode: 'full', isOverflowing: true });
-    expect(result.tabs.get('active-long')).toMatchObject({ width: 394, mode: 'full', isOverflowing: false });
+    expect(result.tabs.get('active-long')).toMatchObject({ width: 396, mode: 'full', isOverflowing: false });
     expect(result.overflowTabIds).toEqual([]);
   });
 
@@ -191,5 +191,135 @@ describe('TabStripLayoutAllocator (Option B)', () => {
 
     expect(result.tabs.get('a')!.width).toBe(130);
     expect(result.tabs.get('b')!.width).toBe(130);
+  });
+
+  it('drops rapid-close width lock when the newly active tab had a 40px icon locked width', () => {
+    const tabs: TabStripLayoutTab[] = [
+      tab('a', 180),
+      tab('next-active', 180, { isActive: true }),
+    ];
+    const locked = new Map<string, number>([
+      ['a', 130],
+      ['next-active', 40],
+    ]);
+
+    const result = calculateTabStripLayout({ availableWidth: 600, tabs, groups: [], lockedWidths: locked });
+    const activeLayout = result.tabs.get('next-active')!;
+
+    expect(activeLayout.mode).not.toBe('icon');
+    expect(activeLayout.width).toBeGreaterThanOrEqual(200);
+  });
+
+  it('guarantees a renaming tab at least activePreferredMin (200px) and never iconifies, compacts, or overflows it', () => {
+    const tabs: TabStripLayoutTab[] = [
+      tab('idle-old', 40, { lastActiveAt: 10 }),
+      tab('idle-mid', 160, { lastActiveAt: 20 }),
+      tab('active', 220, { isActive: true, lastActiveAt: 500 }),
+      tab('g-tab-1', 120, { groupId: 'g-idle', lastActiveAt: 30 }),
+      tab('g-tab-2', 120, { groupId: 'g-idle', lastActiveAt: 40 }),
+    ];
+    const groups: TabStripLayoutGroup[] = [
+      { id: 'g-idle', tabs: [{ id: 'g-tab-1' }, { id: 'g-tab-2' }], baseWidth: 96, foldedWidth: 86 },
+    ];
+
+    // Without renamingTabId, idle-old collapses to a 40px icon in a tight 520px strip.
+    const normal = calculateTabStripLayout({ availableWidth: 520, tabs, groups });
+
+    expect(normal.tabs.get('idle-old')!.mode).toBe('icon');
+
+    // Renaming idle-old expands it to >= 200px and keeps it out of icon/overflow modes.
+    const renamingIcon = calculateTabStripLayout({
+      availableWidth: 520,
+      tabs,
+      groups,
+      renamingTabId:  'idle-old',
+      hysteresis:     normal.hysteresis,
+    });
+
+    expect(renamingIcon.tabs.get('idle-old')!.mode).not.toBe('icon');
+    expect(renamingIcon.tabs.get('idle-old')!.mode).not.toBe('overflow');
+    expect(renamingIcon.tabs.get('idle-old')!.width).toBeGreaterThanOrEqual(200);
+    expect(renamingIcon.overflowTabIds).not.toContain('idle-old');
+
+    // Renaming a tab inside a compacted group un-compacts that group and gives the tab >= 200px.
+    const renamingGrouped = calculateTabStripLayout({
+      availableWidth: 520,
+      tabs,
+      groups,
+      renamingTabId:  'g-tab-1',
+      hysteresis:     normal.hysteresis,
+    });
+
+    expect(renamingGrouped.groups.find(g => g.id === 'g-idle')!.presentation).toBe('expanded');
+    expect(renamingGrouped.tabs.get('g-tab-1')!.width).toBeGreaterThanOrEqual(200);
+  });
+
+  it('overflows whole non-active groups into strip overflow (+N) when 6 long-named groups exceed a 600px bar', () => {
+    const groups: TabStripLayoutGroup[] = Array.from({ length: 6 }, (_, idx) => ({
+      id:          `group-${ idx }`,
+      tabs:        [{ id: `g${ idx }-a` }, { id: `g${ idx }-b` }],
+      baseWidth:   150,
+      foldedWidth: 140,
+    }));
+    const tabs: TabStripLayoutTab[] = groups.flatMap((group, idx) => [
+      tab(`g${ idx }-a`, 160, { groupId: group.id, isActive: idx === 0 }),
+      tab(`g${ idx }-b`, 160, { groupId: group.id }),
+    ]);
+
+    const result = calculateTabStripLayout({ availableWidth: 600, tabs, groups });
+    const activeGroup = result.groups.find(g => g.id === 'group-0')!;
+    const hiddenGroups = result.groups.filter(g => g.hidden);
+
+    expect(activeGroup.presentation).toBe('expanded');
+    expect(activeGroup.hidden).toBeFalsy();
+    expect(result.tabs.get('g0-a')!.width).toBeGreaterThanOrEqual(120);
+    expect(hiddenGroups.length).toBeGreaterThan(0);
+
+    // Every tab of every hidden group must appear in strip overflow (+N).
+    for (const hiddenGroup of hiddenGroups) {
+      const source = groups.find(g => g.id === hiddenGroup.id)!;
+
+      for (const item of source.tabs) {
+        expect(result.overflowTabIds).toContain(item.id);
+        expect(result.tabs.get(item.id)!.mode).toBe('overflow');
+      }
+    }
+
+    // Total width of visible groups + active group tabs + +N button + padding must fit <= 600px.
+    const visibleGroups = result.groups.filter(g => !g.hidden);
+    const sectionGaps = Math.max(0, visibleGroups.length - 1) * 8;
+    const visibleWidth = visibleGroups.reduce((sum, g) => {
+      const source = groups.find(candidate => candidate.id === g.id)!;
+
+      if (g.presentation === 'folded') return sum + source.foldedWidth;
+      if (g.presentation === 'compact') {
+        const visible = g.visibleTabIds.length;
+        const overflow = g.overflowCount > 0 ? 1 : 0;
+
+        return sum + source.baseWidth + visible * 24 + overflow * 22 + Math.max(0, visible + overflow - 1) * 2;
+      }
+      const tabWidths = g.visibleTabIds.reduce((acc, id) => acc + (result.tabs.get(id)?.width ?? 0), 0);
+
+      return sum + source.baseWidth + tabWidths + Math.max(0, g.visibleTabIds.length - 1) * 2;
+    }, 0);
+
+    expect(visibleWidth + sectionGaps + 38 + 8).toBeLessThanOrEqual(600);
+  });
+
+  it('keeps tabs without lastActiveAt separate from epoch-timestamped tabs during icon collapse ordering', () => {
+    const now = 1_750_000_000_000;
+    const tabs: TabStripLayoutTab[] = [
+      tab('visited-first', 160, { lastActiveAt: now - 5_000 }),
+      tab('unvisited-a', 160), // no lastActiveAt
+      tab('unvisited-b', 160), // no lastActiveAt
+      tab('active', 220, { isActive: true, lastActiveAt: now }),
+    ];
+
+    // Tight budget forcing exactly one idle tab to collapse to 40px icon:
+    // unvisited-a (no timestamp, earlier index) collapses before visited-first (has timestamp).
+    const result = calculateTabStripLayout({ availableWidth: 520, tabs, groups: [] });
+
+    expect(result.tabs.get('unvisited-a')!.mode).toBe('icon');
+    expect(result.tabs.get('visited-first')!.mode).not.toBe('icon');
   });
 });

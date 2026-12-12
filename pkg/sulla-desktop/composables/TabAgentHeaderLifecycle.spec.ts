@@ -295,8 +295,91 @@ describe('window tab state with real AgentHeaders', () => {
     expect(reactiveRuns).toBe(afterStart);
     expect(state.readStatusDetail(chat.id)).toBe('Step 3');
 
+    // Transitioning to idle without detail (or empty detail) clears stale streaming text.
+    ipc.events!.emit('internal-tab-view:chat-running', {}, chat.id, false, { state: 'idle' });
+    await nextTick();
+    expect(state.readStatusDetail(chat.id)).toBe('');
+
     dispose();
     stop();
+  });
+
+  it('routes tab-hover:renamed and right-click rename to both updateTab and internal-tab-view:rename for chat tabs, and updateTab only for non-chat tabs', async() => {
+    const chat = store.createTab('about:blank', { mode: 'chat', title: 'Initial Chat' });
+    const web = store.createTab('https://example.test', { mode: 'browser', title: 'Example' });
+    const { root } = await mountShell(1);
+
+    ipc.invoke.mockClear();
+    // Simulate hover-card rename on the chat tab via AgentHeader's hover flow.
+    const scrollEl = root.querySelector<HTMLElement>('.tab-scroll-container')!;
+    const chatLink = root.querySelector<HTMLElement>(`[data-tab-id="browser-${ chat.id }"]`)!;
+    const scrollRect = DOMRect.fromRect({ x: 0, y: 0, width: 800, height: 44 });
+    const anchor = DOMRect.fromRect({ x: 10, y: 10, width: 120, height: 30 });
+
+    vi.spyOn(scrollEl, 'getBoundingClientRect').mockReturnValue(scrollRect);
+    chatLink.style.visibility = 'visible';
+    vi.spyOn(chatLink, 'getClientRects').mockReturnValue(Object.assign([anchor], { item: () => anchor }));
+    vi.spyOn(chatLink, 'getBoundingClientRect').mockReturnValue(anchor);
+
+    vi.useFakeTimers();
+    try {
+      chatLink.dispatchEvent(new Event('pointerenter'));
+      vi.advanceTimersByTime(350);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    const showCall = ipc.send.mock.calls.find(([channel]) => channel === 'tab-hover:show');
+
+    expect(showCall).toBeDefined();
+    const hoverReqId = showCall![1].id;
+    const family = '👨‍👩‍👧‍👦';
+    const overlongTitle = family.repeat(205);
+
+    ipc.events!.emit('tab-hover:renamed', {}, hoverReqId, `browser-${ chat.id }`, overlongTitle);
+    await nextTick();
+
+    const expectedClamped = family.repeat(200);
+
+    expect(store.getTab(chat.id)?.customTitle).toBe(expectedClamped);
+    expect(ipc.invoke).toHaveBeenCalledWith('internal-tab-view:rename', chat.id, expectedClamped);
+
+    // Right-click inline rename on a chat tab also forwards internal-tab-view:rename.
+    ipc.invoke.mockClear();
+    ipc.send.mockClear();
+    chatLink.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }));
+    const [, menuReq] = ipc.send.mock.calls.find(([channel]) => channel === 'tab-context-menu:show')!;
+
+    ipc.events!.emit('tab-context-menu:selected', {}, menuReq.requestId, 'rename');
+    await nextTick();
+    const input = root.querySelector<HTMLInputElement>('.tab-rename')!;
+
+    expect(input).not.toBeNull();
+    input.value = 'Sprint Planning';
+    input.dispatchEvent(new Event('input'));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await nextTick();
+    expect(store.getTab(chat.id)?.customTitle).toBe('Sprint Planning');
+    expect(ipc.invoke).toHaveBeenCalledWith('internal-tab-view:rename', chat.id, 'Sprint Planning');
+
+    // Right-click rename on a non-chat browser tab updates customTitle without calling internal-tab-view:rename.
+    ipc.invoke.mockClear();
+    ipc.send.mockClear();
+    const webLink = root.querySelector<HTMLElement>(`[data-tab-id="browser-${ web.id }"]`)!;
+
+    webLink.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }));
+    const [, webMenuReq] = ipc.send.mock.calls.find(([channel]) => channel === 'tab-context-menu:show')!;
+
+    ipc.events!.emit('tab-context-menu:selected', {}, webMenuReq.requestId, 'rename');
+    await nextTick();
+    const webInput = root.querySelector<HTMLInputElement>('.tab-rename')!;
+
+    webInput.value = 'Docs Reference';
+    webInput.dispatchEvent(new Event('input'));
+    webInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await nextTick();
+    expect(store.getTab(web.id)?.customTitle).toBe('Docs Reference');
+    expect(ipc.invoke).not.toHaveBeenCalledWith('internal-tab-view:rename', web.id, expect.anything());
   });
 
   it('routes tab-hover:renamed exactly once per window across two mounted headers', async() => {

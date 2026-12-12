@@ -229,7 +229,12 @@ describe('native tab strip popups', () => {
     const popup = popups[0];
 
     expect(popup.visible).toBe(true);
+    emit('tab-hover:resize', popup, 'hover-1', 124);
+    expect(popup.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({ height: 124 }));
     emit('tab-hover:editing', popup, 'hover-1', true);
+    // Non-forced hide is ignored during active editing.
+    emit('tab-hover:hide', owner, 'hover-1', false);
+    expect(popup.visible).toBe(true);
     emit('tab-hover:rename', popup, 'hover-1', 'New title 🚀');
     expect(owner.webContents.send).toHaveBeenCalledWith('tab-hover:renamed', 'hover-1', 'browser-tab-1', 'New title 🚀');
     expect(popup.visible).toBe(false);

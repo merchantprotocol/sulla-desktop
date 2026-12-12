@@ -61,4 +61,32 @@ describe('TabTitleMeasurer', () => {
     expect(emoji).toBeGreaterThan(single * 2);
     expect(rtl).toBeGreaterThan(single * 5);
   });
+
+  it('reads computed font size, family, and letter-spacing from the actual tab label element', () => {
+    const measurer = new TabTitleMeasurer(() => null);
+    const fakeContainer = { tagName: 'DIV' } as unknown as HTMLElement;
+    const fakeLabel = { tagName: 'SPAN' } as unknown as HTMLElement;
+    const getComputedStyle = vi.fn((element: HTMLElement) => (
+      element === fakeLabel
+        ? { fontSize: '13px', fontFamily: '"JetBrains Mono", sans-serif', letterSpacing: '0.02em' }
+        : { fontSize: '14px', fontFamily: 'system-ui', letterSpacing: 'normal' }
+    ));
+
+    vi.stubGlobal('window', { getComputedStyle });
+    try {
+      const labelStyle = measurer.readFontStyle(fakeLabel, 500);
+      const containerStyle = measurer.readFontStyle(fakeContainer, 500);
+
+      expect(labelStyle).toEqual({
+        fontWeight:    500,
+        fontSizePx:    13,
+        fontFamily:    '"JetBrains Mono", sans-serif',
+        letterSpacing: '0.02em',
+      });
+      expect(containerStyle.fontSizePx).toBe(14);
+      expect(labelStyle.fontSizePx).not.toBe(containerStyle.fontSizePx);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

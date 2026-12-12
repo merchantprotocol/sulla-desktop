@@ -281,13 +281,14 @@ export function registerTabContextMenuIpc(): void {
 
     if (owner?.webContents === event.sender && payload) hover.show(owner, payload).catch(logPopupError);
   });
-  ipcMain.on('tab-hover:hide', (event, id: string) => {
+  ipcMain.on('tab-hover:hide', (event, id: string, force?: boolean) => {
     const owner = agentWindowFromSender(event.sender);
 
-    if (owner?.webContents === event.sender && typeof id === 'string') hover.hide(owner, id);
+    if (owner?.webContents === event.sender && typeof id === 'string') hover.hide(owner, id, force === true);
   });
   ipcMain.on('tab-hover:editing', (event, id: string, editing: boolean) => hover.setEditing(event.sender, id, editing));
   ipcMain.on('tab-hover:rename', (event, id: string, title: string) => hover.rename(event.sender, id, title));
+  ipcMain.on('tab-hover:resize', (event, id: string, height: number) => hover.resize(event.sender, id, height));
   ipcMain.on('tab-hover:dismiss', (event, id: string) => hover.dismiss(event.sender, id));
   ipcMain.on('tab-group-popover:show', (event, payload) => {
     const opener = agentWindowFromSender(event.sender);

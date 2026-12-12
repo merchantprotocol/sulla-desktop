@@ -35,6 +35,7 @@ export class TabRapidCloseLock {
     closedTabId: string,
     orderedTabIds: readonly string[],
     currentWidths: ReadonlyMap<string, number>,
+    allLockableTabIds: readonly string[] = orderedTabIds,
   ): void {
     const closedIndex = orderedTabIds.indexOf(closedTabId);
 
@@ -51,9 +52,9 @@ export class TabRapidCloseLock {
 
     if (this.widths) {
       for (const [id, width] of this.widths) {
-        if (id !== closedTabId && orderedTabIds.includes(id)) next.set(id, width);
+        if (id !== closedTabId && allLockableTabIds.includes(id)) next.set(id, width);
       }
-      for (const id of orderedTabIds) {
+      for (const id of allLockableTabIds) {
         if (id !== closedTabId && !next.has(id)) {
           const width = currentWidths.get(id);
 
@@ -61,7 +62,7 @@ export class TabRapidCloseLock {
         }
       }
     } else {
-      for (const id of orderedTabIds) {
+      for (const id of allLockableTabIds) {
         if (id === closedTabId) continue;
         const width = currentWidths.get(id);
 

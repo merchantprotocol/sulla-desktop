@@ -72,7 +72,8 @@ export class WindowTabStripState {
   }
 
   setSnapshot(tabId: string, activity: ChatTabActivitySnapshot): void {
-    if (activity.detail !== undefined) this.details.set(tabId, activity.detail);
+    if (activity.detail) this.details.set(tabId, activity.detail);
+    else this.details.delete(tabId);
     const previous = this.snapshots.get(tabId);
 
     if (previous?.state !== activity.state || previous?.browserActivity !== activity.browserActivity) {

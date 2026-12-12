@@ -83,4 +83,19 @@ describe('TabRapidCloseLock', () => {
     expect(lock.isLocked).toBe(false);
     expect(onChange).toHaveBeenCalledTimes(2);
   });
+
+  it('checks rightmost against rendered closeable tabs while preserving widths for all visible tabs', () => {
+    const { lock } = create();
+    const widths = new Map([['icon-old', 40], ['t1', 140], ['t2', 140]]);
+
+    // Closing non-rightmost closeable tab t1 locks both t2 and the visible icon-old tab.
+    lock.onMouseClose('t1', ['t1', 't2'], widths, ['icon-old', 't1', 't2']);
+    expect(lock.isLocked).toBe(true);
+    expect(lock.lockedWidths?.get('icon-old')).toBe(40);
+    expect(lock.lockedWidths?.get('t2')).toBe(140);
+
+    // Closing t2 (the rightmost rendered closeable tab) unlocks immediately even if folded/compact groups follow.
+    lock.onMouseClose('t2', ['t2'], widths, ['icon-old', 't2']);
+    expect(lock.isLocked).toBe(false);
+  });
 });

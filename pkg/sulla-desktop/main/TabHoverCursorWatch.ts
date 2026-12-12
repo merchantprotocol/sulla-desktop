@@ -80,6 +80,10 @@ export class TabHoverCursorWatch {
     this.paused = paused;
   }
 
+  updatePopupRect(popupRect: TabHoverRect): void {
+    if (this.active) this.active.zone.popupRect = popupRect;
+  }
+
   stop(): void {
     if (this.polling) this.clock.clearInterval(this.timer);
     this.timer = undefined;

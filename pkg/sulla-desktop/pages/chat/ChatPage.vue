@@ -163,6 +163,7 @@ import type { ThreadAgentCard } from '@pkg/main/agentsIpc';
 import type { SubAgentConversationTarget } from './components/subagent/subAgentConversation';
 
 import { restoreChatFromHistory } from './services/historyRestore';
+import { HostedTabRenameBridge } from './services/HostedTabRenameBridge';
 import { CHAT_PANE_LOCAL_ARTIFACTS_KEY, ChatPaneLocalArtifactBridge } from './services/pane/ChatPaneLocalArtifactBridge';
 import { createInlineBrowserSessionStore, INLINE_BROWSER_SESSION_STORE_KEY } from './services/browser/InlineBrowserSessionStore';
 import { CHAT_ACTION_TOAST_KEY, ChatActionToastController } from './services/browser/ChatActionToastController';
@@ -1064,16 +1065,26 @@ function startShelfResume(): void {
   }, 600);
 }
 
+const hostedTabRenameBridge = new HostedTabRenameBridge(props.tabId, ipcRenderer, {
+  getCurrentTitle: () => controller.thread.value.title,
+  renameByHuman:   title => controller.renameByHuman(title),
+  syncTabTitle:    title => {
+    if (props.tabId) updateTab(props.tabId, { title, customTitle: undefined });
+  },
+});
+
 onMounted(() => {
   startShelfResume();
   window.addEventListener('chat:new-chat',          onNewChatEvent);
   window.addEventListener('chat:fork',              onForkEvent);
   window.addEventListener(TOGGLE_CHAT_FILES_EVENT, onToggleChatFiles);
+  hostedTabRenameBridge.connect();
 });
 onBeforeUnmount(() => {
   window.removeEventListener('chat:new-chat',          onNewChatEvent);
   window.removeEventListener('chat:fork',              onForkEvent);
   window.removeEventListener(TOGGLE_CHAT_FILES_EVENT, onToggleChatFiles);
+  hostedTabRenameBridge.dispose();
 });
 </script>
 

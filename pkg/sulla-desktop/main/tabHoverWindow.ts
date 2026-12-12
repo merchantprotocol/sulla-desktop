@@ -8,24 +8,48 @@ import { app, BrowserWindow, screen, type View, type WebContents } from 'electro
 
 import { TabHoverCursorWatch, type TabHoverRect } from './TabHoverCursorWatch';
 
-import { TAB_STRIP_POPUP_PALETTE_TOKENS, type TabHoverRequest } from '@pkg/shared/TabStripPopup';
+import { TAB_STRIP_POPUP_PALETTE_TOKENS, sanitizeTabTitle, type TabHoverRequest } from '@pkg/shared/TabStripPopup';
 
-const MAX_TITLE_CODE_POINTS = 200;
+const BLUR_DISMISS_DELAY_MS = 40;
+const MIN_POPUP_HEIGHT = 60;
+const MAX_POPUP_HEIGHT = 280;
 
 interface HoverWindow {
-  owner:       BrowserWindow;
-  popup:       BrowserWindow;
-  ready:       Promise<void>;
-  cursorWatch: TabHoverCursorWatch;
-  childStops:  (() => void)[];
-  requestId?:  string;
-  tabId?:      string;
-  renameable:  boolean;
-  editing:     boolean;
+  owner:            BrowserWindow;
+  popup:            BrowserWindow;
+  ready:            Promise<void>;
+  cursorWatch:      TabHoverCursorWatch;
+  childStops:       (() => void)[];
+  requestId?:       string;
+  tabId?:           string;
+  renameable:       boolean;
+  editing:          boolean;
+  blurDismissTimer?: unknown;
+  popupBounds?:     TabHoverRect;
+  above:            boolean;
+  workArea?:        Electron.Rectangle;
+  belowStart:       number;
+  aboveEnd:         number;
+}
+
+export interface TabHoverDelayClock {
+  setTimeout(callback: () => void, milliseconds: number): unknown;
+  clearTimeout(handle: unknown): void;
 }
 
 type CursorWatchFactory = (onLeave: () => void) => TabHoverCursorWatch;
 type ChildContentsLister = (owner: BrowserWindow) => readonly WebContents[];
+
+const defaultDelayClock: TabHoverDelayClock = {
+  setTimeout:   (callback, milliseconds) => globalThis.setTimeout(callback, milliseconds),
+  clearTimeout: handle => globalThis.clearTimeout(handle as ReturnType<typeof globalThis.setTimeout>),
+};
+
+function pointInRect(cursor: { x: number; y: number }, rect: TabHoverRect): boolean {
+  return Number.isFinite(cursor.x) && Number.isFinite(cursor.y) &&
+    cursor.x >= rect.x && cursor.x < rect.x + rect.width &&
+    cursor.y >= rect.y && cursor.y < rect.y + rect.height;
+}
 
 interface NavigationDetails {
   isMainFrame?:    boolean;
@@ -87,16 +111,6 @@ function isValidPalette(palette: unknown): boolean {
   );
 }
 
-function sanitizeRenameTitle(rawTitle: unknown): string | null {
-  if (typeof rawTitle !== 'string') return null;
-  const trimmed = rawTitle.trim();
-
-  if (!trimmed) return null;
-  const clamped = Array.from(trimmed).slice(0, MAX_TITLE_CODE_POINTS).join('').trim();
-
-  return clamped.length > 0 ? clamped : null;
-}
-
 /** A reusable, interactive hover card surface over each agent window's native views. */
 export class TabHoverWindow {
   private readonly windows = new Map<number, HoverWindow>();
@@ -104,6 +118,7 @@ export class TabHoverWindow {
   constructor(
     private readonly createCursorWatch: CursorWatchFactory = defaultCursorWatch,
     private readonly listChildContents: ChildContentsLister = defaultListChildContents,
+    private readonly delayClock: TabHoverDelayClock = defaultDelayClock,
   ) {}
 
   async show(owner: BrowserWindow, request: TabHoverRequest): Promise<void> {
@@ -114,6 +129,10 @@ export class TabHoverWindow {
       typeof request.title !== 'string' || typeof request.status !== 'string' || typeof request.detail !== 'string' ||
       (request.tabId !== undefined && (typeof request.tabId !== 'string' || request.tabId.length > 128))
     ) return;
+    const existing = this.windows.get(owner.id);
+
+    // Do not interrupt an in-progress inline rename if the pointer brushes another tab.
+    if (existing?.editing) return;
     const { x, y } = owner.getContentBounds();
     const zoom = owner.webContents.getZoomFactor();
 
@@ -148,8 +167,9 @@ export class TabHoverWindow {
     const height = Math.min(preferredHeight, above ? aboveSpace : belowSpace);
 
     if (height < 1) return;
-    const hover = this.windows.get(owner.id) ?? this.create(owner);
+    const hover = existing ?? this.create(owner);
 
+    this.cancelBlurDismiss(hover);
     hover.cursorWatch.stop();
     hover.requestId = request.id;
     hover.tabId = request.tabId;
@@ -172,6 +192,13 @@ export class TabHoverWindow {
     };
     const arrowOffset = Math.max(18, Math.min(width - 28, Math.round((tabRect.x + tabRect.width / 2) - popupBounds.x)));
 
+    hover.popupBounds = popupBounds;
+    hover.above = above;
+    hover.workArea = workArea;
+    hover.belowStart = belowStart;
+    hover.aboveEnd = aboveEnd;
+
+    popup.setIgnoreMouseEvents(!hover.renameable);
     popup.setBounds(popupBounds);
     popup.webContents.send('tab-hover:data', {
       ...request,
@@ -193,10 +220,37 @@ export class TabHoverWindow {
     );
   }
 
-  hide(owner: BrowserWindow, requestId: string): void {
+  hide(owner: BrowserWindow, requestId: string, force = false): void {
     const hover = this.windows.get(owner.id);
 
-    if (hover?.requestId === requestId) this.clear(hover);
+    if (hover?.requestId !== requestId) return;
+    if (hover.editing && !force) return;
+    this.clear(hover, true);
+  }
+
+  resize(sender: WebContents, requestId: string, rawHeight: unknown): void {
+    if (typeof rawHeight !== 'number' || !Number.isFinite(rawHeight)) return;
+    const hover = this.findByPopupSender(sender, requestId);
+
+    if (!hover || !hover.popupBounds || !hover.workArea || hover.popup.isDestroyed()) return;
+    const maxVerticalSpace = hover.above
+      ? hover.aboveEnd - hover.workArea.y
+      : (hover.workArea.y + hover.workArea.height) - hover.belowStart;
+
+    if (maxVerticalSpace < 1) return;
+    const clampedHeight = Math.max(MIN_POPUP_HEIGHT, Math.min(MAX_POPUP_HEIGHT, Math.ceil(rawHeight)));
+    const nextHeight = Math.max(1, Math.min(clampedHeight, maxVerticalSpace));
+    const nextY = hover.above ? hover.aboveEnd - nextHeight : hover.belowStart;
+    const nextBounds: TabHoverRect = {
+      ...hover.popupBounds,
+      y:      nextY,
+      height: nextHeight,
+    };
+
+    if (nextBounds.height === hover.popupBounds.height && nextBounds.y === hover.popupBounds.y) return;
+    hover.popupBounds = nextBounds;
+    hover.popup.setBounds(nextBounds);
+    hover.cursorWatch.updatePopupRect(nextBounds);
   }
 
   setEditing(sender: WebContents, requestId: string, editing: boolean): void {
@@ -204,6 +258,7 @@ export class TabHoverWindow {
 
     if (!hover || !hover.renameable) return;
     hover.editing = Boolean(editing);
+    if (hover.editing) this.cancelBlurDismiss(hover);
     hover.cursorWatch.setPaused(hover.editing);
     if (hover.editing && !hover.popup.isDestroyed()) hover.popup.focus();
   }
@@ -212,7 +267,7 @@ export class TabHoverWindow {
     const hover = this.findByPopupSender(sender, requestId);
 
     if (!hover || !hover.renameable || !hover.tabId) return;
-    const sanitized = sanitizeRenameTitle(rawTitle);
+    const sanitized = sanitizeTabTitle(rawTitle);
     const { owner, tabId } = hover;
 
     this.clear(hover, true);
@@ -238,15 +293,58 @@ export class TabHoverWindow {
     return undefined;
   }
 
+  private cancelBlurDismiss(hover: HoverWindow): void {
+    if (hover.blurDismissTimer !== undefined) {
+      this.delayClock.clearTimeout(hover.blurDismissTimer);
+      hover.blurDismissTimer = undefined;
+    }
+  }
+
+  private scheduleOwnerBlurDismiss(hover: HoverWindow): void {
+    this.cancelBlurDismiss(hover);
+    const expectedId = hover.requestId;
+
+    if (!expectedId) return;
+    hover.blurDismissTimer = this.delayClock.setTimeout(() => {
+      hover.blurDismissTimer = undefined;
+      if (hover.requestId !== expectedId) return;
+      if (!hover.owner.isDestroyed() && hover.owner.isFocused()) return;
+      if (!hover.popup.isDestroyed() && hover.popup.isFocused()) return;
+      if (hover.editing) return;
+      if (hover.renameable && hover.popupBounds && pointInRect(screen.getCursorScreenPoint(), hover.popupBounds)) {
+        return;
+      }
+      this.clear(hover, false);
+    }, BLUR_DISMISS_DELAY_MS);
+  }
+
+  private schedulePopupBlurDismiss(hover: HoverWindow): void {
+    this.cancelBlurDismiss(hover);
+    const expectedId = hover.requestId;
+
+    if (!expectedId) return;
+    hover.blurDismissTimer = this.delayClock.setTimeout(() => {
+      hover.blurDismissTimer = undefined;
+      if (hover.requestId !== expectedId) return;
+      if (!hover.popup.isDestroyed() && hover.popup.isFocused()) return;
+      if (hover.editing || hover.owner.isDestroyed() || !hover.owner.isFocused()) {
+        this.clear(hover, false);
+      }
+    }, BLUR_DISMISS_DELAY_MS);
+  }
+
   private clear(hover: HoverWindow, restoreOwnerFocus = false): void {
     const wasPopupFocused = !hover.popup.isDestroyed() && hover.popup.isFocused();
 
+    this.cancelBlurDismiss(hover);
     hover.cursorWatch.stop();
     this.unwatchChildContents(hover);
     hover.requestId = undefined;
     hover.tabId = undefined;
     hover.renameable = false;
     hover.editing = false;
+    hover.popupBounds = undefined;
+    hover.workArea = undefined;
     if (!hover.popup.isDestroyed() && hover.popup.isVisible()) hover.popup.hide();
     if (restoreOwnerFocus && wasPopupFocused && !hover.owner.isDestroyed() && hover.owner.isVisible()) {
       hover.owner.focus();
@@ -282,15 +380,16 @@ export class TabHoverWindow {
 
   private create(owner: BrowserWindow): HoverWindow {
     const popup = new BrowserWindow({
-      parent:         owner,
-      show:           false,
-      frame:          false,
-      transparent:    true,
-      focusable:      true,
-      resizable:      false,
-      skipTaskbar:    true,
-      hasShadow:      false,
-      webPreferences: { contextIsolation: false, nodeIntegration: true },
+      parent:           owner,
+      show:             false,
+      frame:            false,
+      transparent:      true,
+      focusable:        true,
+      acceptFirstMouse: true,
+      resizable:        false,
+      skipTaskbar:      true,
+      hasShadow:        false,
+      webPreferences:   { contextIsolation: false, nodeIntegration: true },
     });
 
     const assets = app.isPackaged ? ['dist', 'app', 'assets'] : ['pkg', 'sulla-desktop', 'assets'];
@@ -302,15 +401,22 @@ export class TabHoverWindow {
       childStops:  [],
       renameable:  false,
       editing:     false,
+      above:       false,
+      belowStart:  0,
+      aboveEnd:    0,
     };
     const dismiss = () => this.clear(hover);
+    const onFocusRegained = () => this.cancelBlurDismiss(hover);
     const onOwnerBlur = () => {
+      if (!hover.requestId) return;
       if (!popup.isDestroyed() && (hover.editing || popup.isFocused())) return;
-      this.clear(hover);
+      this.scheduleOwnerBlurDismiss(hover);
     };
     const onPopupBlur = () => {
       if (!hover.requestId) return;
-      if (hover.editing || owner.isDestroyed() || !owner.isFocused()) this.clear(hover);
+      if (hover.editing || owner.isDestroyed() || !owner.isFocused()) {
+        this.schedulePopupBlurDismiss(hover);
+      }
     };
     const teardown = () => {
       this.clear(hover);
@@ -324,8 +430,10 @@ export class TabHoverWindow {
     ownerContents.on('did-start-navigation', dismiss);
     ownerContents.on('render-process-gone', dismiss);
     owner.on('blur', onOwnerBlur);
+    owner.on('focus', onFocusRegained);
     for (const event of ['hide', 'minimize', 'move', 'resize'] as const) owner.on(event as 'hide', dismiss);
     popup.on('blur', onPopupBlur);
+    popup.on('focus', onFocusRegained);
     owner.once('closed', teardown);
     popup.webContents.once('render-process-gone', teardown);
     popup.once('closed', () => {
@@ -334,6 +442,7 @@ export class TabHoverWindow {
       ownerContents.removeListener('did-start-navigation', dismiss);
       ownerContents.removeListener('render-process-gone', dismiss);
       owner.removeListener('blur', onOwnerBlur);
+      owner.removeListener('focus', onFocusRegained);
       for (const event of ['hide', 'minimize', 'move', 'resize'] as const) owner.removeListener(event as 'hide', dismiss);
       owner.removeListener('closed', teardown);
     });

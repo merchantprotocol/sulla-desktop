@@ -173,10 +173,11 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 32px;
+  align-self: center;
+  min-width: 30px;
   height: 28px;
   flex: 0 0 auto;
-  padding: 0 8px;
+  padding: 0 6px;
   border: 1px solid var(--border-strong, var(--border-default));
   border-radius: 7px;
   color: var(--text-primary);
@@ -196,11 +197,22 @@
   background: var(--bg-surface-hover);
   outline: none;
 }
+.app-titlebar .tab-font-probe {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+}
 .app-titlebar .tab-item {
   position: relative;
   box-sizing: border-box;
   display: flex;
   flex: 0 0 auto;
+  width: var(--tab-allocated-width, auto);
   min-width: 0;
   max-width: none;
   height: 34px;
@@ -219,6 +231,22 @@
 .app-titlebar.tab-strip-resizing .tab-item,
 html.tab-pointer-dragging .app-titlebar .tab-item {
   transition: color 150ms, background-color 150ms;
+}
+.app-titlebar.tab-strip-resizing .tab-anim-enter-active,
+.app-titlebar.tab-strip-resizing .tab-anim-leave-active,
+html.tab-pointer-dragging .app-titlebar .tab-anim-enter-active,
+html.tab-pointer-dragging .app-titlebar .tab-anim-leave-active {
+  transition-duration: 0s;
+}
+.app-titlebar .tab-item.tab-anim-enter-from,
+.app-titlebar .tab-item.tab-anim-leave-to {
+  opacity: 0;
+  width: 0;
+  min-width: 0;
+  max-width: 0;
+  padding-left: 0;
+  padding-right: 0;
+  overflow: hidden;
 }
 .app-titlebar .tab-item.tab-pinned {
   width: 40px;
@@ -247,6 +275,15 @@ html.tab-pointer-dragging .app-titlebar .tab-item {
 .app-titlebar .tab-item.tab-size-icon .tab-close-spacer,
 .app-titlebar .tab-item.tab-size-icon .tab-close {
   display: none !important;
+}
+.app-titlebar .tab-item.tab-renaming {
+  width: var(--tab-allocated-width, 200px);
+  min-width: 0;
+  max-width: none;
+  flex: 0 0 auto;
+  justify-content: flex-start;
+  padding: 0 12px;
+  gap: 8px;
 }
 .app-titlebar .tab-group .tab-item:hover {
   background: color-mix(in oklab, var(--group-accent) 14%, transparent);

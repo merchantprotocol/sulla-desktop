@@ -80,4 +80,26 @@ describe('TabHoverController', () => {
     hover.cancel();
     expect(hide).toHaveBeenCalledExactlyOnceWith('visible-card');
   });
+
+  it('does not hide or re-show when schedule() is called again for the same already-visible tabId', () => {
+    const { hover, show, hide } = create();
+
+    hover.schedule(() => ({ ...request('card-a'), tabId: 'tab-a' }), 'tab-a');
+    vi.advanceTimersByTime(350);
+    expect(show).toHaveBeenCalledTimes(1);
+    expect(hover.activeTabId).toBe('tab-a');
+
+    // Re-entering the same tab while the hover card is open (or being edited) must be a no-op.
+    hover.schedule(() => ({ ...request('card-a-2'), tabId: 'tab-a' }), 'tab-a');
+    vi.advanceTimersByTime(500);
+    expect(hide).not.toHaveBeenCalled();
+    expect(show).toHaveBeenCalledTimes(1);
+    expect(hover.activeId).toBe('card-a');
+
+    // Force-cancel still sends force=true even after a non-forced cancel.
+    hover.cancel(false);
+    expect(hide).toHaveBeenCalledWith('card-a');
+    hover.cancel(true);
+    expect(hide).toHaveBeenLastCalledWith('card-a', true);
+  });
 });
