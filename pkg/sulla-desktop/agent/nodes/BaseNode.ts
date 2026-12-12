@@ -72,9 +72,11 @@ import { TurnHopTiming } from '../utils/turnHopTiming';
 import { MEMORY_CHAR_BUDGET, MemoryBudgetLog, measureInjectedMemoryBlocks } from '../memory/MemoryBudget';
 import type {
   DynamicMemoryDeliveryReceipt,
+  DynamicMemoryRevision,
   DynamicMemoryStreamOptions,
   DynamicMemorySupport,
   DynamicRecallAttemptPlan,
+  DynamicRecallProviderScope,
   DynamicRecallRequestBridge,
 } from './DynamicRecallRequestBridge';
 
@@ -1875,54 +1877,100 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
   // Streaming LLM call with progressive <speak> dispatch (voice mode)
   // ─────────────────────────────────────────────────────────────
 
-  /**
-   * Stream LLM tokens through the ChatController's extractor pipeline.
-   * Extractors handle speak extraction (voice mode), thinking extraction,
-   * and streaming dispatch (text mode). See ChatController + Extractors.
-   */
+  private isValidDynamicRecallProviderScope(scope: unknown): scope is DynamicRecallProviderScope {
+    if (!scope || typeof scope !== 'object') return false;
+    const candidate = scope as Partial<DynamicRecallProviderScope>;
+    return typeof candidate.branchId === 'string' && candidate.branchId.trim().length > 0
+      && typeof candidate.sessionId === 'string' && candidate.sessionId.trim().length > 0
+      && typeof candidate.providerSessionEpochId === 'string' && candidate.providerSessionEpochId.trim().length > 0
+      && typeof candidate.authorizationScopeId === 'string' && candidate.authorizationScopeId.trim().length > 0
+      && typeof candidate.providerId === 'string' && candidate.providerId.trim().length > 0;
+  }
+
+  private isValidDynamicMemoryRevisionList(revisions: unknown): boolean {
+    return Array.isArray(revisions) && revisions.every(revision => {
+      if (!revision || typeof revision !== 'object') return false;
+      const candidate = revision as Record<string, unknown>;
+      return typeof candidate.id === 'string' && candidate.id.trim().length > 0
+        && typeof candidate.revision === 'string' && candidate.revision.trim().length > 0;
+    });
+  }
+
+  private isValidDynamicMemoryDeliveryReceipt(receipt: unknown): receipt is DynamicMemoryDeliveryReceipt {
+    if (!receipt || typeof receipt !== 'object') return false;
+    const candidate = receipt as Record<string, unknown>;
+    if (typeof candidate.attemptId !== 'string' || !candidate.attemptId.trim()) return false;
+
+    // B's existing fresh-only adapter receipt has only attempt + revisions. It
+    // can acknowledge evidence, but can never confirm a requested session reset.
+    if (candidate.outcome === undefined) return this.isValidDynamicMemoryRevisionList(candidate.revisions);
+
+    switch (candidate.outcome) {
+    case 'confirmed-eligible':
+      if (!this.isValidDynamicMemoryRevisionList(candidate.revisions)) return false;
+      if (candidate.freshSessionResponse === undefined) return true;
+      return !!candidate.freshSessionResponse && typeof candidate.freshSessionResponse === 'object'
+        && (candidate.freshSessionResponse as Record<string, unknown>).outcome === 'confirmed';
+    case 'fresh-session-confirmed':
+    case 'request-started':
+    case 'no-op':
+    case 'failed':
+    case 'ambiguous':
+    case 'unsupported':
+      return true;
+    default:
+      return false;
+    }
+  }
+
+  /** Build the fail-closed, request-local dynamic-memory overlay for one provider attempt. */
   private async prepareDynamicRecallRequest(
     state:    BaseThreadState,
     messages: readonly ChatMessage[],
     options:  Record<string, any>,
     provider: BaseLanguageModel,
-  ): Promise<{
-    streamOptions: DynamicMemoryStreamOptions;
-    completeFreshSuccess: () => Promise<void>;
-  } | undefined> {
+  ): Promise<{ streamOptions: DynamicMemoryStreamOptions } | undefined> {
     const bridge = this.dynamicRecallRequestBridge;
     if (!bridge) return undefined;
 
     const dynamicMemoryProvider = provider as BaseLanguageModel & {
-      getDynamicMemorySupport?: () => DynamicMemorySupport;
+      getDynamicMemorySupport?: () => unknown;
     };
     let providerSupport: DynamicMemorySupport = 'unsupported';
     try {
       const declaredSupport = dynamicMemoryProvider.getDynamicMemorySupport?.();
-      if (declaredSupport === 'fresh-only' || declaredSupport === 'fresh-and-resume') {
-        providerSupport = declaredSupport;
-      }
+      // Fresh-only must be explicitly advertised by B's adapter contract. A
+      // missing/malformed declaration is still sent to the bridge as unsupported.
+      if (declaredSupport === 'fresh-only') providerSupport = 'fresh-only';
     } catch {
-      // An uncertain provider capability must never inherit a previous payload.
-      return undefined;
+      // Keep unsupported, but still ask the bridge for an explicit decision.
     }
-    if (providerSupport === 'unsupported') return undefined;
+
+    let providerId = 'unknown';
+    let model = 'unknown';
+    try {
+      providerId = String(provider.getProviderId?.() || provider.getProviderName?.() || 'unknown');
+      model = String(provider.getModel() || 'unknown');
+    } catch {
+      // Identity lookup failure is not permission to skip the bridge or reuse a session.
+      providerSupport = 'unsupported';
+    }
 
     const metadata = state.metadata as any;
+    let includeObservations = false;
+    try {
+      includeObservations = await this.shouldInjectObservationsForAgent(state);
+    } catch {
+      // Observation source eligibility is not safe to infer when its policy fails.
+    }
     const eligibility = {
       workflow: Boolean(metadata.workflowNodeId || metadata.activeWorkflow || metadata.scopedWorkflowId || metadata.workflowExecutionId),
       supportOnly: typeof metadata.supportSessionId === 'string' && metadata.supportSessionId.trim().length > 0,
-      includeObservations: false,
+      includeObservations,
     };
-    try {
-      eligibility.includeObservations = await this.shouldInjectObservationsForAgent(state);
-    } catch {
-      // Observation source eligibility is not safe to infer when its policy fails.
-      eligibility.includeObservations = false;
-    }
 
     const attemptId = randomUUID();
-    const providerId = String(provider.getProviderId?.() || provider.getProviderName?.() || 'unknown');
-    let plan: DynamicRecallAttemptPlan | undefined;
+    let plan: DynamicRecallAttemptPlan;
     try {
       plan = await bridge.prepareAttempt({
         attemptId,
@@ -1930,82 +1978,95 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         conversationId: typeof options.conversationId === 'string'
           ? options.conversationId
           : state.metadata.conversationId,
-        provider: { id: providerId, model: provider.getModel(), support: providerSupport },
+        provider: { id: providerId, model, support: providerSupport },
         messages,
         eligibility,
       });
     } catch {
-      // Request planning is best-effort and fails closed without changing the model call.
-      console.warn(`[${ this.name }] Dynamic recall planning failed closed; continuing without evidence`);
-      return undefined;
+      console.warn(`[${ this.name }] Dynamic recall planning failed closed; provider attempt was not sent`);
+      throw new Error('Dynamic recall bridge failed closed; provider attempt was not sent.');
     }
-    if (!plan || plan.attemptId !== attemptId) return undefined;
-
-    const rawRevisions: unknown[] = Array.isArray(plan.revisions) ? plan.revisions : [];
-    const validRevisionShape = rawRevisions.length > 0 && rawRevisions.every((revision: unknown) => {
-      if (!revision || typeof revision !== 'object') return false;
-      const candidate = revision as Partial<DynamicMemoryDeliveryReceipt['revisions'][number]>;
-      return typeof candidate.id === 'string' && candidate.id.trim().length > 0
-        && typeof candidate.revision === 'string' && candidate.revision.trim().length > 0;
-    });
-    const revisions = validRevisionShape
-      ? rawRevisions.map((revision: unknown) => {
-        const candidate = revision as DynamicMemoryDeliveryReceipt['revisions'][number];
-        return { id: candidate.id, revision: candidate.revision };
-      })
-      : [];
-    const revisionIds = new Set(revisions.map(revision => revision.id));
-    const validRevisions = validRevisionShape && revisionIds.size === revisions.length;
-    const hasEvidence = typeof plan.renderedEvidence === 'string' && plan.renderedEvidence.trim().length > 0;
-    const evidenceAllowed = plan.resetVerified === true
-      && !eligibility.workflow
-      && !eligibility.supportOnly
-      && providerSupport !== 'unsupported'
-      && hasEvidence
-      && validRevisions;
-
-    let deliveredReceipt: DynamicMemoryDeliveryReceipt | undefined;
-    const streamOptions: DynamicMemoryStreamOptions = {};
-    if (plan.resetDynamicMemorySession === true) {
-      // This option is intentionally independent of evidence and may reset an empty session.
-      streamOptions.resetDynamicMemorySession = true;
+    if (!plan || typeof plan !== 'object' || plan.attemptId !== attemptId
+      || (plan.decision !== 'allow' && plan.decision !== 'deny')
+      || plan.mode !== 'fresh-only'
+      || typeof plan.continuationAllowed !== 'boolean'
+      || typeof plan.resetDynamicMemorySession !== 'boolean'
+      || typeof plan.onDelivered !== 'function'
+      || !this.isValidDynamicRecallProviderScope(plan.scope)
+      || !Array.isArray(plan.revisions)) {
+      throw new Error('Dynamic recall bridge returned a malformed or missing decision; provider attempt was not sent.');
     }
-    if (evidenceAllowed) {
+
+    const revisions: DynamicMemoryRevision[] = [];
+    const revisionKeys = new Set<string>();
+    for (const revision of plan.revisions as readonly unknown[]) {
+      if (!revision || typeof revision !== 'object') {
+        throw new Error('Dynamic recall bridge returned malformed revisions; provider attempt was not sent.');
+      }
+      const candidate = revision as Partial<DynamicMemoryRevision>;
+      if (typeof candidate.id !== 'string' || !candidate.id.trim()
+        || typeof candidate.revision !== 'string' || !candidate.revision.trim()) {
+        throw new Error('Dynamic recall bridge returned malformed revisions; provider attempt was not sent.');
+      }
+      const revisionKey = JSON.stringify([candidate.id, candidate.revision]);
+      if (revisionKeys.has(revisionKey)) {
+        throw new Error('Dynamic recall bridge returned duplicate revisions; provider attempt was not sent.');
+      }
+      revisionKeys.add(revisionKey);
+      revisions.push({ id: candidate.id, revision: candidate.revision });
+    }
+
+    if (plan.renderedEvidence !== undefined && typeof plan.renderedEvidence !== 'string') {
+      throw new Error('Dynamic recall bridge returned malformed evidence; provider attempt was not sent.');
+    }
+    const renderedEvidence = typeof plan.renderedEvidence === 'string' ? plan.renderedEvidence : '';
+    const hasEvidence = renderedEvidence.trim().length > 0;
+    if (hasEvidence !== (revisions.length > 0)) {
+      throw new Error('Dynamic recall bridge evidence and revisions did not match; provider attempt was not sent.');
+    }
+    if (plan.decision === 'deny' && hasEvidence) {
+      throw new Error('Dynamic recall bridge denied evidence but returned a payload; provider attempt was not sent.');
+    }
+    if (plan.decision === 'allow' && (providerSupport !== 'fresh-only' || eligibility.workflow || eligibility.supportOnly)) {
+      throw new Error('Dynamic recall bridge allowed evidence without the verified fresh-only contract; provider attempt was not sent.');
+    }
+    if (providerSupport === 'unsupported' && plan.decision !== 'deny') {
+      throw new Error('Dynamic recall bridge must explicitly deny unsupported providers; provider attempt was not sent.');
+    }
+    if (plan.resetDynamicMemorySession && providerSupport !== 'fresh-only') {
+      throw new Error('Dynamic recall bridge cannot reset an unsupported provider session; provider attempt was not sent.');
+    }
+    if (!plan.continuationAllowed) {
+      throw new Error('Dynamic recall bridge denied provider continuation to prevent stale session reuse.');
+    }
+
+    const streamOptions: DynamicMemoryStreamOptions = {
+      resetDynamicMemorySession: plan.resetDynamicMemorySession,
+    };
+    // A reset-only carrier is required so B can return an explicit fresh-session
+    // receipt even when there is no evidence. Generic success never confirms reset.
+    if (hasEvidence || plan.resetDynamicMemorySession) {
       streamOptions.dynamicMemory = {
         attemptId,
-        renderedEvidence: plan.renderedEvidence!,
+        renderedEvidence: hasEvidence ? renderedEvidence : '',
         revisions,
         onDelivered: (receipt) => {
-          if (!receipt || receipt.attemptId !== attemptId || !Array.isArray(receipt.revisions)
-            || receipt.revisions.length !== revisions.length) return;
-          const matchesPlan = revisions.every(expected => receipt.revisions.some(actual =>
-            actual?.id === expected.id && actual?.revision === expected.revision));
-          if (matchesPlan) {
-            deliveredReceipt = {
-              attemptId,
-              revisions: receipt.revisions.map(({ id, revision }) => ({ id, revision })),
-            };
+          if (!this.isValidDynamicMemoryDeliveryReceipt(receipt) || receipt.attemptId !== attemptId) {
+            return 'invalid-receipt';
+          }
+          try {
+            // Forward every well-formed receipt for this attempt. The bridge binds
+            // it to the trusted plan scope; no prior receipt suppresses fresh-only evidence.
+            return plan.onDelivered(receipt);
+          } catch {
+            console.warn(`[${ this.name }] Dynamic recall receipt handling failed closed`);
+            return 'not-confirmed';
           }
         },
       };
     }
 
-    return {
-      streamOptions,
-      completeFreshSuccess: async() => {
-        // No callback runs on request-start, stream failure, empty output or a reused response.
-        if (plan!.resetVerified !== true) return;
-        try {
-          await plan!.onFreshSuccessfulCompletion({
-            attemptId,
-            ...(deliveredReceipt ? { receipt: deliveredReceipt } : {}),
-          });
-        } catch {
-          // A ledger/ack failure must not turn a completed provider response into a retry.
-          console.warn(`[${ this.name }] Dynamic recall completion callback failed`);
-        }
-      },
-    };
+    return { streamOptions };
   }
 
   private async callLLMStreaming(
@@ -2314,8 +2375,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
 
     let reply: NormalizedResponse | null = null;
     let dynamicRecallAttempt: {
-      streamOptions:        DynamicMemoryStreamOptions;
-      completeFreshSuccess: () => Promise<void>;
+      streamOptions: DynamicMemoryStreamOptions;
     } | undefined;
     try {
       const providerId = provider.getProviderId?.();
@@ -2501,10 +2561,6 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     // Run post-completion processing through all active extractors
     // (thinking extraction, speak tag cleanup, secretary analysis, etc.)
     controller.processComplete(reply, ctx);
-
-    if (!reply.metadata.reusedAssistantMessage && (reply.content?.trim() || reply.metadata.tool_calls?.length)) {
-      await dynamicRecallAttempt?.completeFreshSuccess();
-    }
 
     return reply;
   }
