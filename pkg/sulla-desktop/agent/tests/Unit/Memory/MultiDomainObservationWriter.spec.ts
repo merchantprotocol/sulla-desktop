@@ -4,6 +4,7 @@
 
 import { createHash } from 'node:crypto';
 
+import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { PostgresClient } from '../../../database/PostgresClient';
@@ -18,9 +19,9 @@ import type {
   MultiDomainObservationSourceRevocation,
 } from '../../../memory/MultiDomainObservationContracts';
 import { MultiDomainObservationWriter } from '../../../memory/MultiDomainObservationWriter';
-import { TestDatabase } from '../../Support/TestDatabase';
 
-const dbDescribe = TestDatabase.available() ? describe : process.env.CI ? describe : describe.skip;
+const databaseUrl = process.env.SULLA_TEST_DATABASE_URL ?? '';
+const dbDescribe = databaseUrl ? describe : process.env.CI ? describe : describe.skip;
 const scope = {
   subjectId: 'subject-writer-spec', agentId: 'agent-writer-spec', workspaceId: 'workspace-writer-spec',
   authEpoch: 'auth-writer-spec', authorityRef: 'authority-writer-spec',
@@ -68,25 +69,44 @@ class SyntheticExtractor implements MultiDomainObservationExtractor {
 }
 
 dbDescribe('MultiDomainObservationWriter with isolated Postgres', () => {
-  const testDatabase = new TestDatabase();
+  let fixture: Pool;
   let database: PostgresClient;
   const sources = new SyntheticSourcePort();
   let repository: MultiDomainObservationRepository;
   let reader: MultiDomainObservationReadRepository;
 
+  const fixtureQuery = async<T extends Record<string, unknown> = Record<string, unknown>>(sql: string, values: unknown[] = []): Promise<T[]> =>
+    (await fixture.query(sql, values)).rows as T[];
+
   beforeAll(async() => {
-    await testDatabase.initialize();
-    await testDatabase.applyMigrations();
-    await testDatabase.query(createMultiDomainObservationStorage);
-    process.env.SULLA_DATABASE_URL = testDatabase.url;
+    fixture = new Pool({ connectionString: databaseUrl });
+    const provisioner = await fixture.connect();
+    try {
+      await provisioner.query('BEGIN');
+      await provisioner.query('SET LOCAL search_path=public');
+      await provisioner.query(createMultiDomainObservationStorage);
+      await provisioner.query('COMMIT');
+    } catch (error) {
+      await provisioner.query('ROLLBACK');
+      throw error;
+    } finally { provisioner.release() }
+
+    process.env.SULLA_DATABASE_URL = databaseUrl;
     database = new PostgresClient();
     await database.initialize();
-    const preflight = await database.queryOne<{ current_schema: string; sources: string | null; clock: string | null }>(`
-      SELECT current_schema(),
+    const preflight = await database.queryOne<{
+      current_database: string; current_user: string; current_schema: string;
+      sources: string | null; clock: string | null;
+    }>(`
+      SELECT current_database(), current_user, current_schema(),
         to_regclass('multi_domain_observation_sources')::text AS sources,
         to_regclass('multi_domain_observation_clock')::text AS clock
     `);
+    const [fixtureIdentity] = await fixtureQuery<{ current_database: string; current_user: string }>(
+      'SELECT current_database(), current_user',
+    );
     expect(preflight).toEqual({
+      ...fixtureIdentity,
       current_schema: 'public',
       sources: 'multi_domain_observation_sources',
       clock: 'multi_domain_observation_clock',
@@ -97,7 +117,7 @@ dbDescribe('MultiDomainObservationWriter with isolated Postgres', () => {
 
   afterAll(async() => {
     await database.end();
-    await testDatabase.dispose();
+    await fixture.end();
   });
 
   // Story: Jonathon's durable writer retries the same queued source after a worker failure while lease fencing prevents an expired worker from committing it twice.
@@ -112,10 +132,10 @@ dbDescribe('MultiDomainObservationWriter with isolated Postgres', () => {
     const queued = await writer.enqueueCommittedSource(committed.sourceId, 'same-ingest-key');
 
     expect(await writer.processNext('worker-failed')).toMatchObject({ status: 'retry', jobId: queued.jobId });
-    await testDatabase.query(`UPDATE multi_domain_observation_jobs SET next_attempt_at=now() - interval '1 second' WHERE job_id=$1`, [queued.jobId]);
+    await fixtureQuery(`UPDATE multi_domain_observation_jobs SET next_attempt_at=now() - interval '1 second' WHERE job_id=$1`, [queued.jobId]);
     const stale = await repository.claimNext('worker-stale', 60_000);
     expect(stale?.jobId).toBe(queued.jobId);
-    await testDatabase.query(`UPDATE multi_domain_observation_jobs SET lease_until=now() - interval '1 second' WHERE job_id=$1`, [queued.jobId]);
+    await fixtureQuery(`UPDATE multi_domain_observation_jobs SET lease_until=now() - interval '1 second' WHERE job_id=$1`, [queued.jobId]);
     const replacement = await repository.claimNext('worker-replacement', 60_000);
 
     expect(replacement).toMatchObject({ jobId: queued.jobId, fence: String(Number(stale!.fence) + 1) });
@@ -124,7 +144,7 @@ dbDescribe('MultiDomainObservationWriter with isolated Postgres', () => {
     await repository.fail(replacement!, { retryable: true, code: 'handoff', retryAt: new Date('2000-01-01T00:00:00.000Z') });
 
     expect(await writer.processNext('worker-retry')).toMatchObject({ status: 'completed', jobId: queued.jobId, applied: 1 });
-    expect(await testDatabase.query(`SELECT job_id FROM multi_domain_observation_jobs WHERE source_id=$1`, [committed.sourceId])).toHaveLength(1);
+    expect(await fixtureQuery(`SELECT job_id FROM multi_domain_observation_jobs WHERE source_id=$1`, [committed.sourceId])).toHaveLength(1);
   });
 
   // Story: Jonathon's durable writer merges repeat delivery of the same evidence instead of creating duplicate facts.
@@ -140,7 +160,7 @@ dbDescribe('MultiDomainObservationWriter with isolated Postgres', () => {
     await writer.enqueueCommittedSource(committed.sourceId, 'delivery-two');
     expect(await writer.processNext('worker-repeat-two')).toMatchObject({ status: 'no-op', applied: 0, ignored: 1 });
 
-    const revisions = await testDatabase.query(`SELECT revision_id FROM multi_domain_observation_revisions WHERE source_id=$1`, [committed.sourceId]);
+    const revisions = await fixtureQuery(`SELECT revision_id FROM multi_domain_observation_revisions WHERE source_id=$1`, [committed.sourceId]);
     const snapshot = await reader.snapshot(scope);
     expect(revisions).toHaveLength(1);
     expect(snapshot.rows.filter(row => row.source.id === committed.sourceId)).toHaveLength(1);
@@ -171,11 +191,11 @@ dbDescribe('MultiDomainObservationWriter with isolated Postgres', () => {
     const results = await Promise.all([writer.processNext('worker-cas-one'), writer.processNext('worker-cas-two')]);
     expect(results.map(result => result.applied).sort()).toEqual([0, 1]);
     expect(results.map(result => result.ignored).sort()).toEqual([0, 1]);
-    const claims = await testDatabase.query(`SELECT claim_id, head_revision_id FROM multi_domain_observation_claims
+    const claims = await fixtureQuery(`SELECT claim_id, head_revision_id FROM multi_domain_observation_claims
       WHERE subject_id=$1 AND agent_id=$2 AND workspace_id=$3 AND auth_epoch=$4 AND domain='projects'`,
     [scope.subjectId, scope.agentId, scope.workspaceId, scope.authEpoch]);
     expect(claims).toHaveLength(1);
-    expect(await testDatabase.query(`SELECT revision_id FROM multi_domain_observation_revisions WHERE source_id=ANY($1::text[])`, [[first.sourceId, second.sourceId]])).toHaveLength(1);
+    expect(await fixtureQuery(`SELECT revision_id FROM multi_domain_observation_revisions WHERE source_id=ANY($1::text[])`, [[first.sourceId, second.sourceId]])).toHaveLength(1);
   });
 
   // Story: Jonathon's durable writer merges separate verified evidence for the same fact within one extraction so that retry-safe deduplication does not discard provenance.
@@ -200,11 +220,11 @@ dbDescribe('MultiDomainObservationWriter with isolated Postgres', () => {
     await writer.enqueueCommittedSource(withBothEvidence.sourceId, 'same-batch-distinct-evidence');
     await writer.processNext('worker-batch-evidence');
 
-    const claims = await testDatabase.query<{ claim_id: string }>(`SELECT claim_id::text AS claim_id FROM multi_domain_observation_claims
+    const claims = await fixtureQuery<{ claim_id: string }>(`SELECT claim_id::text AS claim_id FROM multi_domain_observation_claims
       WHERE subject_id=$1 AND agent_id=$2 AND workspace_id=$3 AND auth_epoch=$4 AND domain='projects' AND claim_subject='synthetic project'`,
     [scope.subjectId, scope.agentId, scope.workspaceId, scope.authEpoch]);
     expect(claims).toHaveLength(1);
-    const evidence = await testDatabase.query<{ evidence_id: string }>(`SELECT evidence_id FROM multi_domain_observation_claim_evidence
+    const evidence = await fixtureQuery<{ evidence_id: string }>(`SELECT evidence_id FROM multi_domain_observation_claim_evidence
       WHERE claim_id=$1::uuid AND source_id=$2 ORDER BY evidence_id`, [claims[0].claim_id, withBothEvidence.sourceId]);
     expect(evidence.map(row => row.evidence_id)).toEqual([committed.evidence[0].id, secondEvidence.id].sort());
     expect((await reader.snapshot(scope)).rows.filter(row => row.id === claims[0].claim_id)).toHaveLength(1);
