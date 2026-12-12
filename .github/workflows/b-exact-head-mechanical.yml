@@ -2,6 +2,9 @@
 name: B exact-head mechanical qualification
 
 on:
+  push:
+    branches:
+      - work/multi-domain-b-focused-tests
   workflow_dispatch:
 
 permissions:
