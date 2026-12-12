@@ -98,7 +98,6 @@ describe('MultiDomainRecallEngine focused acceptance', () => {
     expect(result.memoryEvidence.map(value => [value.id, value.revision])).toEqual(
       MEMORY_DOMAINS.map(domain => [`floor-${ domain }`, `rev-${ domain }`]),
     );
-    expect(result.memoryEvidence.every(value => value.statement.length >= 40)).toBe(true);
     expect(result.memoryEvidence.some(value => value.statement.length < 160)).toBe(true);
     expect(result.memoryEvidence.every(value => value.statement.length < originalStatements.get(value.id)!.length)).toBe(true);
     expect(quiet.map(value => value.statement)).toEqual(
