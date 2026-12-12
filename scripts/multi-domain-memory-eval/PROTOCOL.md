@@ -52,3 +52,30 @@ build duration separately, keep cold misses and timeouts in the denominator,
 and identify the actual provider/model and confirmation boundary used to
 measure first answer token. No private data,
 live DB, or activation.
+
+## Historical agent provenance
+
+Source audit: `8977009a4` uses episodic recall alone on ordinary user turns;
+`c0b13d472` contains the later integrated Environment Brief and Episodic
+Recall dispatch for actionable user turns. Select and record the intended
+revision and both applicable lanes before any qualifying replay. Neither
+`821d5cd77` nor the v7 reader is the historical agent.
+
+**Reproducible from the available evidence: no.** Historical graph source is
+present, but no exact non-secret runtime provider/model/version or recorded
+exchange is available in the audited source. The graph uses singleton live
+tool/storage handlers, so qualifying replay also needs isolated synthetic
+equivalents for the allowed tools and a traced successful model-in-loop run.
+The existing episodic graph-spread golden is not that run.
+
+### Nonqualifying pilot
+
+Run synthetic legacy, v7 and candidate arms while historical provenance is
+unavailable. An optional pinned-source reconstruction preserves the selected
+historical graph's prompts, allowed tool contracts, and iteration/context
+limits, but swaps all storage and tool effects for synthetic equivalents.
+Use the recorded supported historical model/config only if independently
+verified; otherwise pin one supported proxy model and settings consistently
+and label the arm **historical source reconstruction — proxy, nonqualifying**.
+A proxy can expose pipeline and budget defects, not historical performance or
+superiority. Do not use it to release the holdout or activate replacement.
