@@ -75,10 +75,20 @@ dbDescribe('MultiDomainObservationWriter with isolated Postgres', () => {
 
   beforeAll(async() => {
     await testDatabase.initialize();
+    await testDatabase.applyMigrations();
     process.env.SULLA_DATABASE_URL = testDatabase.url;
-    process.env.PGOPTIONS = `-c search_path=${ testDatabase.schema },public`;
     database = new PostgresClient();
     await database.initialize();
+    const preflight = await database.queryOne<{ current_schema: string; sources: string | null; clock: string | null }>(`
+      SELECT current_schema(),
+        to_regclass('multi_domain_observation_sources')::text AS sources,
+        to_regclass('multi_domain_observation_clock')::text AS clock
+    `);
+    expect(preflight).toEqual({
+      current_schema: 'public',
+      sources: 'multi_domain_observation_sources',
+      clock: 'multi_domain_observation_clock',
+    });
     repository = new MultiDomainObservationRepository(database);
     reader = new MultiDomainObservationReadRepository(database);
   }, 60_000);

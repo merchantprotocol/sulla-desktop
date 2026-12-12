@@ -30,6 +30,7 @@ jobs:
           --health-interval 2s --health-timeout 2s --health-retries 15
     env:
       SULLA_TEST_DATABASE_URL: postgres://sulla:sulla-ci@127.0.0.1:5432/sulla_test
+      SULLA_TEST_SCHEMA: public
       EXPECTED_PRODUCT_SHA: a502bbe26
       SPEC: pkg/sulla-desktop/agent/tests/Unit/Memory/MultiDomainObservationWriter.spec.ts
     steps:
