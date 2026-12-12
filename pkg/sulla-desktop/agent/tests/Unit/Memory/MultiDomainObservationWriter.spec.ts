@@ -196,6 +196,47 @@ dbDescribe('MultiDomainObservationWriter with isolated Postgres', () => {
     expect((await reader.snapshot(scope)).rows.filter(row => row.id === claims[0].claim_id)).toHaveLength(1);
   });
 
+  // Story: Jonathon's revoked evidence cannot reappear through an earlier delta cursor, while unrelated scopes and nonrevoked observations keep their normal delta behavior.
+  // Asked: 2026-12-11 · Source: exact writer fix verification brief for revoked historical upserts.
+  // Catches: a delta from before revocation disclosing revoked statement text, or revocation forcing resets outside its trusted scope.
+  it('resets a delta containing a now-revoked upsert without changing other scopes', async() => {
+    const revoked = source('source-revoked-delta', '2026-12-11T20:46:00.000Z');
+    const otherScope = {
+      ...scope, subjectId: 'subject-writer-other-scope', authorityRef: 'authority-writer-other-scope',
+    };
+    const otherBase = source('source-nonrevoked-delta', '2026-12-11T20:47:00.000Z');
+    const other: MultiDomainObservationCommittedSource = { ...otherBase, scopes: [otherScope] };
+    const revokedStatement = 'Revoked synthetic text must never be disclosed by a historical delta.';
+    const otherStatement = 'Nonrevoked synthetic text remains visible in its own scope.';
+    sources.sources.set(revoked.sourceId, revoked);
+    sources.sources.set(other.sourceId, other);
+    const extractor = new SyntheticExtractor(value => [
+      { ...proposal(value, value.sourceId === revoked.sourceId ? revokedStatement : otherStatement), scope: value.scopes[0] },
+    ]);
+    const writer = new MultiDomainObservationWriter(repository, sources, extractor);
+    const revokedBefore = await reader.snapshot(scope);
+    const otherBefore = await reader.snapshot(otherScope);
+
+    await writer.enqueueCommittedSource(revoked.sourceId, 'revoked-delta-delivery');
+    expect(await writer.processNext('worker-revoked-delta')).toMatchObject({ status: 'completed', applied: 1 });
+    await writer.enqueueCommittedSource(other.sourceId, 'nonrevoked-delta-delivery');
+    expect(await writer.processNext('worker-nonrevoked-delta')).toMatchObject({ status: 'completed', applied: 1 });
+    sources.revocations.set(revoked.sourceId, {
+      sourceId: revoked.sourceId, revocationId: 'revocation-delta-synthetic', actorId: 'actor-writer-spec',
+      reason: 'Synthetic delta source was withdrawn.', occurredAt: '2026-12-11T20:48:00.000Z',
+    });
+    expect(await writer.revokeCommittedSource(revoked.sourceId)).toEqual({ revoked: true, tombstones: 1 });
+
+    const revokedChanges = await reader.changes(scope, { epoch: revokedBefore.epoch, after: revokedBefore.watermark });
+    expect(revokedChanges).toMatchObject({ resetRequired: true, changes: [] });
+    expect(JSON.stringify(revokedChanges)).not.toContain(revokedStatement);
+
+    const otherChanges = await reader.changes(otherScope, { epoch: otherBefore.epoch, after: otherBefore.watermark });
+    expect(otherChanges).toMatchObject({ resetRequired: false });
+    expect(otherChanges.changes).toHaveLength(1);
+    expect(otherChanges.changes[0]).toMatchObject({ kind: 'upsert', row: { statement: otherStatement } });
+  });
+
   // Story: Jonathon's revoked source disappears from current visibility before recall ranking can use it.
   // Asked: 2026-12-11 · Source: C durable writer assignment and approved multi-domain memory acceptance.
   // Catches: a revoked source remaining in snapshots or passing the authoritative current-revision check.
