@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { PostgresClient } from '../../../database/PostgresClient';
+import { up as createMultiDomainObservationStorage } from '../../../database/migrations/0191_create_multi_domain_observation_storage';
 import { MultiDomainObservationReadRepository } from '../../../database/repositories/MultiDomainObservationReadRepository';
 import { MultiDomainObservationRepository } from '../../../database/repositories/MultiDomainObservationRepository';
 import type {
@@ -76,6 +77,7 @@ dbDescribe('MultiDomainObservationWriter with isolated Postgres', () => {
   beforeAll(async() => {
     await testDatabase.initialize();
     await testDatabase.applyMigrations();
+    await testDatabase.query(createMultiDomainObservationStorage);
     process.env.SULLA_DATABASE_URL = testDatabase.url;
     database = new PostgresClient();
     await database.initialize();
