@@ -6,12 +6,13 @@ This directory is a standalone, unwired seam. `MemoryRecallDeliveryPlanner` defa
 
 - Pass only evidence that survived the final recall curation and shared-budget pass (`curationStatus: 'final'`). Each memory is identified by the exact `{ id, revision }` pair; neither field is assumed globally unique.
 - Keep evidence text only in the in-memory request plan and the provider-call overlay. Never put plan items in graph state, metadata, a checkpoint, a summary, logs, or the ledger. The ledger accepts only short opaque scope/revision identifiers and stores acknowledgement metadata only.
-- Use the four-part scope for every attempt: graph branch, provider-owned session, non-secret authorization-scope identity/epoch, and exact provider id. Do not pass an API key, OAuth token, vault credential, or session secret as an identifier. A different provider, branch, session, or auth epoch is a different ledger scope.
-- `retained-context` may omit only an exactly acknowledged `{ id, revision }` pair while that provider context is still retained. `stateless` always carries current final-curated candidates, even if retrieval is unchanged and the ledger contains acknowledgements. Rehydrate from retrieval for every new stateless request; reuse the same ephemeral candidates only for retries within that in-flight request.
+- Use the five-part scope for every attempt: graph branch, exact provider-owned session id, exact provider-session epoch, non-secret authorization-scope identity/epoch, and provider id. Do not pass an API key, OAuth token, vault credential, or session secret as an identifier. A different provider, branch, session, provider epoch, or auth epoch is a different ledger scope.
+- `fresh-only` always carries every currently authorized, final-curated candidate, even if retrieval is unchanged and the ledger contains acknowledgements. Treat it as stateless: never infer that provider history or a previous delivery was preserved, and never suppress evidence from past receipts. Fresh-only delivery receipts do not populate the dedupe ledger (but may independently confirm a requested reset). Rehydrate and reauthorize for every provider attempt; reuse those ephemeral candidates only for retries inside that in-flight attempt.
+- `fresh-and-resume` may suppress only an exactly acknowledged `{ id, revision }` pair and only when that actual adapter path positively verifies session-preserving resume. The verification is a scope-bound object, not a string flag; a mismatch against the attempt's exact provider/session/epoch normalizes to `fresh-only`. `eligible` alone means fresh-only delivery. A changed provider session id or epoch is a new scope and cannot inherit resume acknowledgements.
 - The carrier mirrors the BaseNode attempt shape: `dynamicMemory` contains `attemptId`, `renderedEvidence`, exact `revisions`, and `onDelivered`; `resetDynamicMemorySession` remains a separate option. A no-evidence plan with a pending reset still emits a reset-only carrier (empty evidence and revisions) so only an explicit fresh-session response can discharge it.
 - Failed, no-op, request-started, unsupported, or ambiguous outcomes produce no acknowledgement and do not clear reset state. A positive `fresh-session-confirmed` receipt is independent of evidence; for an evidence receipt to clear a requested reset, it must carry a separate positive `freshSessionResponse` value. Do not infer reset completion from request start or from evidence being present.
 - Compaction, exact scope reset, branch/session reset, and authorization revocation clear pair acknowledgements and re-mark the provider scope as reset-pending. `snapshot` creates missing scopes as reset-pending, including when there was no prior acknowledgement to invalidate.
-- This ledger deliberately has no durable store binding. A newly constructed ledger has a random epoch, an empty state, and treats every scope as reset-pending; old plans/receipts cannot cross that epoch. This is the conservative fresh-only fallback after reconstruction. An integration that wants to retain acknowledgement/reset state across process restarts must add an injected durable metadata-only repository with CAS; do not persist evidence text or reuse an old in-memory ledger epoch.
+- This ledger deliberately has no durable store binding. A newly constructed ledger has a random epoch, an empty state, and treats every scope as reset-pending; old plans/receipts cannot cross that epoch. This is the conservative fresh-only fallback after reconstruction. Do not assume provider resume state persisted across process restarts. Reset remains separate and must be explicitly confirmed before the scope resumes.
 - Unsupported providers receive no recall carrier. If a reset is outstanding, `continuationAllowed` is false: the caller must stop that attempt rather than continue with a potentially stale provider session. A fallback candidate must recompute support and scope, and starts reset-pending until its own explicit fresh response.
 
 ## Actual provider, Vault replay, and fallback boundary
@@ -31,8 +32,9 @@ This step does not opt any provider into support. Until an explicit integration 
 
 | Scenario | Expected result |
 |---|---|
-| Same exact `{ id, revision }`, retained provider context, prior confirmed receipt | Next retained-context plan omits only that pair. |
-| Same retrieval and pair, stateless provider | Next stateless plan includes the pair again. |
+| Same exact `{ id, revision }`, fresh-only provider, prior confirmed receipt | Next fresh-only plan includes the pair again. |
+| Same retrieval and pair, unverified resume mode | Plan normalizes to fresh-only and includes the pair again. |
+| Same exact `{ id, revision }`, fresh-and-resume-verified provider, same session and epoch, prior confirmed receipt | Next fresh-and-resume plan may omit only that pair. |
 | Same id with changed revision, or same revision under another id | New pair is delivered; old pair acknowledgement does not suppress it. |
 | Request-started, no-op, failed, ambiguous, or unsupported outcome | No acknowledgement; any reset obligation remains pending. |
 | Invalidation before a scope has an entry, or a no-evidence plan after invalidation | Plan still carries reset requirement; evidence presence is not required to express reset. |
@@ -41,6 +43,6 @@ This step does not opt any provider into support. Until an explicit integration 
 | Evidence receipt after reset request without positive fresh response | No acknowledgement and reset remains pending. |
 | Compaction, scope reset, or auth revoke between plan and receipt | Generation changes; late receipt is rejected. |
 | Unsupported provider with pending reset | No memory carrier and `continuationAllowed: false`; do not continue with stale context. |
-| Fallback selects another provider | Scope and support are recalculated; new provider is fresh-only and gets no primary receipt. |
+| Fallback selects another provider or session epoch | Scope and support are recalculated; new provider/session is fresh-only and gets no primary receipt. |
 
 No automated tests are added or run in this worker task; the separate test specialist owns those synthetic proofs.

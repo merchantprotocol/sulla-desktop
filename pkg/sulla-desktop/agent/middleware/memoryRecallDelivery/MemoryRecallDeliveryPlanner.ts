@@ -8,6 +8,7 @@ import { MemoryRecallDeliveryLedger } from './MemoryRecallDeliveryLedger';
 import type {
   MemoryRecallAcknowledgementResult,
   MemoryRecallDeliveryMode,
+  MemoryRecallDeliveryModeInput,
   MemoryRecallDeliveryPlan,
   MemoryRecallDeliveryReceipt,
   MemoryRecallDeliveryScope,
@@ -50,25 +51,37 @@ export class MemoryRecallDeliveryPlanner {
   prepare(
     scope: MemoryRecallDeliveryScope,
     candidates: readonly MemoryRecallEvidenceCandidate[],
-    mode: MemoryRecallDeliveryMode,
+    mode: MemoryRecallDeliveryModeInput,
     providerSupport: MemoryRecallProviderSupport,
   ): MemoryRecallDeliveryPlan {
     const attemptId = this.planIdFactory.next();
     const planScope = this.copyScope(scope);
-    if (!this.enabled) return this.createPlan(attemptId, planScope, mode, 'disabled', null, false, true, []);
+    if (!this.enabled) return this.createPlan(attemptId, planScope, 'fresh-only', 'disabled', null, false, true, []);
+
+    const resumeRequested = mode === 'fresh-and-resume' || mode === 'retained-context';
+    const resumeVerification = typeof providerSupport === 'object'
+      && providerSupport.type === 'fresh-and-resume-verified'
+      ? providerSupport
+      : undefined;
+    const verificationScopeValid = resumeVerification !== undefined && this.isValidScope(resumeVerification.scope);
+    const providerCanDeliver = providerSupport === 'eligible' || verificationScopeValid;
+    const resumeVerified = resumeRequested && resumeVerification !== undefined && verificationScopeValid
+      && this.sameScope(resumeVerification.scope, planScope);
+    const effectiveMode = resumeVerified ? 'fresh-and-resume' : 'fresh-only';
 
     const snapshot = this.ledger.snapshot(planScope);
     const resetRequired = snapshot.resetPending;
-    if (providerSupport !== 'eligible') {
+    if (!providerCanDeliver) {
       // Never let an unsupported provider resume an invalidated or reconstructed retained context.
       return this.createPlan(
-        attemptId, planScope, mode, 'unsupported', snapshot, resetRequired, !resetRequired, [],
+        attemptId, planScope, effectiveMode, 'unsupported', snapshot, resetRequired, !resetRequired, [],
       );
     }
 
     const uniqueCandidates = this.uniqueCandidates(candidates);
     const acknowledged = new Set(snapshot.acknowledgedRevisions.map(revision => this.revisionKey(revision)));
-    const deliverable = mode === 'stateless'
+    // Fresh-only always rehydrates the current authorized candidates; past receipts do not suppress them.
+    const deliverable = effectiveMode === 'fresh-only'
       ? uniqueCandidates
       : uniqueCandidates.filter(candidate => !acknowledged.has(this.revisionKey(candidate)));
     const items = deliverable.map(candidate => Object.freeze({
@@ -78,7 +91,7 @@ export class MemoryRecallDeliveryPlanner {
       content: candidate.content,
     }));
     const status = items.length > 0 ? 'ready' : 'no-evidence';
-    return this.createPlan(attemptId, planScope, mode, status, snapshot, resetRequired, true, items);
+    return this.createPlan(attemptId, planScope, effectiveMode, status, snapshot, resetRequired, true, items);
   }
 
   /** Maps the plan to the independent BaseNode carrier fields without mutating graph state. */
@@ -137,10 +150,11 @@ export class MemoryRecallDeliveryPlanner {
       plan.ledgerEpoch,
       plan.generation,
       plan.ledgerVersion,
-      acceptedRevisions,
+      plan.mode === 'fresh-and-resume' ? acceptedRevisions : [],
       Boolean(receipt.freshSessionResponse),
     );
-    return accepted ? 'acknowledged' : 'stale-plan';
+    if (!accepted) return 'stale-plan';
+    return plan.mode === 'fresh-and-resume' ? 'acknowledged' : 'confirmed-fresh-only';
   }
 
   private dynamicMemoryOptions(plan: MemoryRecallDeliveryPlan): MemoryRecallDynamicMemoryOptions {
@@ -202,24 +216,32 @@ export class MemoryRecallDeliveryPlanner {
   }
 
   private copyScope(scope: MemoryRecallDeliveryScope): MemoryRecallDeliveryScope {
-    if (!this.ledger.isValidMetadataIdentifier(scope.branchId)
-      || !this.ledger.isValidMetadataIdentifier(scope.sessionId)
-      || !this.ledger.isValidMetadataIdentifier(scope.authorizationScopeId)
-      || !this.ledger.isValidMetadataIdentifier(scope.providerId)) {
-      throw new Error('Memory recall delivery scope fields must be short, non-secret identifiers.');
+    if (!this.isValidScope(scope)) {
+      throw new Error('Memory recall delivery scope fields must be short, non-secret identifiers, including provider session epoch.');
     }
     return Object.freeze({
       branchId: scope.branchId,
       sessionId: scope.sessionId,
+      providerSessionEpochId: scope.providerSessionEpochId,
       authorizationScopeId: scope.authorizationScopeId,
       providerId: scope.providerId,
     });
+  }
+
+  private isValidScope(scope: MemoryRecallDeliveryScope | null | undefined): boolean {
+    return scope !== null && scope !== undefined && typeof scope === 'object'
+      && this.ledger.isValidMetadataIdentifier(scope.branchId)
+      && this.ledger.isValidMetadataIdentifier(scope.sessionId)
+      && this.ledger.isValidMetadataIdentifier(scope.providerSessionEpochId)
+      && this.ledger.isValidMetadataIdentifier(scope.authorizationScopeId)
+      && this.ledger.isValidMetadataIdentifier(scope.providerId);
   }
 
   private sameScope(left: MemoryRecallDeliveryScope, right: MemoryRecallDeliveryScope): boolean {
     return Boolean(left) && typeof left === 'object'
       && left.branchId === right.branchId
       && left.sessionId === right.sessionId
+      && left.providerSessionEpochId === right.providerSessionEpochId
       && left.authorizationScopeId === right.authorizationScopeId
       && left.providerId === right.providerId;
   }

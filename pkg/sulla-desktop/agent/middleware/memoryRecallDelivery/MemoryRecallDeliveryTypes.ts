@@ -7,6 +7,8 @@
 export interface MemoryRecallDeliveryScope {
   readonly branchId: string;
   readonly sessionId: string;
+  /** Provider session epoch; prevents resume acknowledgements crossing session replacement. */
+  readonly providerSessionEpochId: string;
   readonly authorizationScopeId: string;
   readonly providerId: string;
 }
@@ -24,8 +26,16 @@ export interface MemoryRecallEvidenceCandidate extends MemoryRecallRevisionIdent
   readonly content: string;
 }
 
-export type MemoryRecallDeliveryMode = 'retained-context' | 'stateless';
-export type MemoryRecallProviderSupport = 'eligible' | 'unsupported';
+export type MemoryRecallDeliveryMode = 'fresh-only' | 'fresh-and-resume';
+/** Legacy mode names normalize to one of the explicit modes; they never prove resume safety. */
+export type MemoryRecallDeliveryModeInput = MemoryRecallDeliveryMode | 'retained-context' | 'stateless';
+/** `eligible` permits fresh-only delivery; resume attestation is bound to one exact provider scope. */
+export interface MemoryRecallFreshAndResumeVerification {
+  readonly type: 'fresh-and-resume-verified';
+  readonly scope: MemoryRecallDeliveryScope;
+}
+
+export type MemoryRecallProviderSupport = 'eligible' | 'unsupported' | MemoryRecallFreshAndResumeVerification;
 export type MemoryRecallDeliveryPlanStatus = 'disabled' | 'unsupported' | 'no-evidence' | 'ready';
 
 /** Ephemeral request payload. Never put a plan in a checkpoint, summary, or ledger. */
@@ -74,6 +84,7 @@ export type MemoryRecallAcknowledgementResult =
   | 'invalid-receipt'
   | 'stale-plan'
   | 'reset-confirmed'
+  | 'confirmed-fresh-only'
   | 'no-delivery';
 
 /** Exact transient contract expected by the BaseNode provider-attempt bridge. */

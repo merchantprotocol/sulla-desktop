@@ -210,7 +210,13 @@ export class MemoryRecallDeliveryLedger {
   }
 
   private scopeKey(scope: MemoryRecallDeliveryScope): string {
-    return JSON.stringify([scope.branchId, scope.sessionId, scope.authorizationScopeId, scope.providerId]);
+    return JSON.stringify([
+      scope.branchId,
+      scope.sessionId,
+      scope.providerSessionEpochId,
+      scope.authorizationScopeId,
+      scope.providerId,
+    ]);
   }
 
   private revisionKey(revision: MemoryRecallRevisionIdentity): string {
@@ -220,11 +226,13 @@ export class MemoryRecallDeliveryLedger {
   private copyValidatedScope(scope: MemoryRecallDeliveryScope): MemoryRecallDeliveryScope {
     this.assertMetadataIdentifier(scope.branchId, 'branchId');
     this.assertMetadataIdentifier(scope.sessionId, 'sessionId');
+    this.assertMetadataIdentifier(scope.providerSessionEpochId, 'providerSessionEpochId');
     this.assertMetadataIdentifier(scope.authorizationScopeId, 'authorizationScopeId');
     this.assertMetadataIdentifier(scope.providerId, 'providerId');
     return Object.freeze({
       branchId: scope.branchId,
       sessionId: scope.sessionId,
+      providerSessionEpochId: scope.providerSessionEpochId,
       authorizationScopeId: scope.authorizationScopeId,
       providerId: scope.providerId,
     });
