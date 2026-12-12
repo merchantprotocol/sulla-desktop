@@ -2,6 +2,12 @@
 name: v7-replay-restart-qualification
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - work/multi-domain-c-replay-restart-tests
+    paths:
+      - .github/workflows/v7-replay-restart-qualification.yml
+      - pkg/sulla-desktop/agent/tests/Unit/Memory/V7ReplayDurableRestart.spec.ts
 permissions:
   contents: read
 jobs:
