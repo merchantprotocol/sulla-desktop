@@ -197,7 +197,8 @@ export class AgentInbox {
         if (!wakeEntries.length || !await this.canWake(target, wakeEntries)) {
           if (wakeEntries.length) {
             await this.repository.release({ ...claim, entries: wakeEntries });
-            learnedNewDeferral = this.recordDeferredEntries(deferredMessageIds, wakeEntries) || learnedNewDeferral;
+            if (this.recordBoundaryDeferral(deferredMessageIds, wakeEntries, learnedNewDeferral)) continue;
+            return 0;
           }
           if (learnedNewDeferral) continue;
           return 0;
@@ -319,6 +320,7 @@ export class AgentInbox {
         const retargetedEntries = preparedEntries.filter((entry, index) => entry !== claim.entries[index]);
         let receipt: AgentInboxDeliveryReceipt = 'failed';
         let deferredAtBoundary = false;
+        let boundaryShouldContinue = false;
         let renewalFailure: unknown;
         let renewal = Promise.resolve();
         const renew = () => {
@@ -351,7 +353,7 @@ export class AgentInbox {
               clearInterval(renewalTimer);
               await renewal;
               await this.repository.release(claim);
-              learnedNewDeferral = this.recordDeferredEntries(deferredMessageIds, claim.entries) || learnedNewDeferral;
+              boundaryShouldContinue = this.recordBoundaryDeferral(deferredMessageIds, claim.entries, learnedNewDeferral);
               deferredAtBoundary = true;
             } else {
               receipt = await this.delivery.wake(target, this.render(claim.entries), claim.entries, { runGuardReserved: true });
@@ -361,7 +363,7 @@ export class AgentInbox {
           await renewal;
           if (renewalFailure) throw renewalFailure;
           if (deferredAtBoundary) {
-            if (learnedNewDeferral) continue;
+            if (boundaryShouldContinue) continue;
             break;
           }
           if (receipt === 'accepted') {
@@ -436,6 +438,17 @@ export class AgentInbox {
       ...(lifecycleOnly ? { lifecycleOnly } : {}),
       ...(excludeKinds ? { excludeKinds } : {}),
     };
+  }
+
+  private recordBoundaryDeferral(
+    deferredMessageIds: Set<string>,
+    entries: readonly AgentInboxEntry[],
+    learnedNewDeferral: boolean,
+  ): boolean {
+    const lifecycleEntries = entries.filter(entry => entry.envelope.ids.parentLifecycleNotice === true);
+    if (lifecycleEntries.length) return this.recordDeferredEntries(deferredMessageIds, lifecycleEntries) || learnedNewDeferral;
+    if (entries.some(entry => entry.envelope.kind === 'org')) return false;
+    return this.recordDeferredEntries(deferredMessageIds, entries) || learnedNewDeferral;
   }
 
   private recordDeferredEntries(deferredMessageIds: Set<string>, entries: readonly AgentInboxEntry[]): boolean {

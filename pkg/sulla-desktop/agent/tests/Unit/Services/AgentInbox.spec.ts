@@ -308,4 +308,130 @@ describe('AgentInbox',()=>{
     expect(repository.rows.get('older-decision')?.delivered).toBe(false);
     expect(repository.rows.get('older-decision')?.owner).toBeUndefined();
   });
+  it('preserves strict org host_seq order across batches when batch-level canWake flips to false, while allowing lifecycle-only deferral',async()=>{ // risk: cross-batch org host_seq inversion on wake-boundary deferral
+    const base=new MemoryInboxRepository();
+    const target:AgentInboxTarget={channel:'sulla-desktop',threadId:'org-hol-thread',agentId:'sulla-desktop'};
+    const orderedRepo:AgentInboxRepository={
+      enqueue:e=>base.enqueue(e),
+      claim:async(t,owner,options)=>{
+        const excludedIds=new Set(options?.excludeMessageIds??[]);
+        const excludedKinds=new Set(options?.excludeKinds??[]);
+        const eligible=[...base.rows.values()].filter(row=>!row.delivered && !row.owner
+          && row.entry.target.channel===t.channel
+          && (!t.threadId || !row.entry.target.threadId || row.entry.target.threadId===t.threadId)
+          && !excludedIds.has(row.entry.envelope.ids.messageId)
+          && (!options?.lifecycleOnly || row.entry.envelope.ids.parentLifecycleNotice===true)
+          && !excludedKinds.has(row.entry.envelope.kind))
+          .sort((a,b)=>{
+            const aSeq=a.entry.envelope.kind==='org' ? (a.entry.envelope.ids.hostSeq??Number.MAX_SAFE_INTEGER) : Number.MAX_SAFE_INTEGER;
+            const bSeq=b.entry.envelope.kind==='org' ? (b.entry.envelope.ids.hostSeq??Number.MAX_SAFE_INTEGER) : Number.MAX_SAFE_INTEGER;
+            return aSeq-bSeq;
+          });
+        if(!eligible.length) return {owner,target:t,entries:[]};
+        const firstIsHuman=eligible[0].entry.envelope.kind==='human';
+        const entries=eligible.filter(row=>(row.entry.envelope.kind==='human')===firstIsHuman).map(row=>{row.owner=owner;return row.entry;});
+        return {owner,target:t,entries};
+      },
+      renew:c=>base.renew(c),
+      acknowledge:c=>base.acknowledge(c),
+      acknowledgeIds:(t,ids)=>base.acknowledgeIds(t,ids),
+      release:c=>base.release(c),
+      pendingTargets:()=>base.pendingTargets(),
+    };
+    const orgEntry=(id:string,hostSeq:number):AgentInboxEntry=>({
+      target,
+      envelope:{from:'org-host',kind:'org',body:`org-${hostSeq}`,ids:{messageId:id,orgId:'org-1',hostSeq}},
+    });
+    const lcEntry=(id:string):AgentInboxEntry=>({
+      target,
+      envelope:{from:'sulla-desktop',kind:'parent',body:'blocked',ids:{messageId:id,parentLifecycleNotice:true}},
+    });
+
+    // 1. Batch-boundary canWake flip on an org-only batch stops flush without skipping org-1 behind a newer org-2.
+    await orderedRepo.enqueue(orgEntry('org-1',1));
+    let running=false;
+    let boundaryRejectOrg=true;
+    let perEntryPassed=false;
+    const delivered:string[][]=[];
+    const inbox=new AgentInbox(orderedRepo,{
+      isRunning:()=>running,
+      canWake:async(_t,entries)=>{
+        if(entries.length===1 && !perEntryPassed){
+          perEntryPassed=true;
+          return true;
+        }
+        if(boundaryRejectOrg){
+          await orderedRepo.enqueue(orgEntry('org-2',2));
+          return false;
+        }
+        return true;
+      },
+      wake:async(_t,_b,entries)=>{delivered.push(entries.map(e=>e.envelope.ids.messageId));return 'accepted';},
+    });
+
+    expect(await inbox.flush(target)).toBe(0);
+    expect(delivered).toEqual([]);
+    expect(base.rows.get('org-1')?.delivered).toBe(false);
+    expect(base.rows.get('org-1')?.owner).toBeUndefined();
+    expect(base.rows.get('org-2')?.delivered).toBe(false);
+
+    boundaryRejectOrg=false;
+    expect(await inbox.flush(target)).toBe(2);
+    expect(delivered).toEqual([['org-1','org-2']]);
+
+    // 2. Mixed [org-3, lc-1] boundary rejection defers ONLY lc-1 so org-3 reclaims and delivers in order.
+    await orderedRepo.enqueue(orgEntry('org-3',3));
+    await orderedRepo.enqueue(lcEntry('lc-1'));
+    let rejectMixedBoundary=true;
+    const mixedDelivered:string[][]=[];
+    const mixedInbox=new AgentInbox(orderedRepo,{
+      isRunning:()=>false,
+      canWake:(_t,entries)=>{
+        if(entries.length>1 && entries.some(e=>e.envelope.ids.parentLifecycleNotice===true) && rejectMixedBoundary){
+          rejectMixedBoundary=false;
+          return false;
+        }
+        return !entries.some(e=>e.envelope.ids.parentLifecycleNotice===true && !rejectMixedBoundary);
+      },
+      wake:async(_t,_b,entries)=>{mixedDelivered.push(entries.map(e=>e.envelope.ids.messageId));return 'accepted';},
+    });
+
+    expect(await mixedInbox.flush(target)).toBe(1);
+    expect(mixedDelivered).toEqual([['org-3']]);
+    expect(base.rows.get('org-3')?.delivered).toBe(true);
+    expect(base.rows.get('lc-1')?.delivered).toBe(false);
+    expect(base.rows.get('lc-1')?.owner).toBeUndefined();
+
+    // 3. Active-run wakePending preserves strict org host_seq order across boundary canWake flip too.
+    running=true;
+    await orderedRepo.enqueue(orgEntry('org-4',4));
+    let wakePerEntryPassed=false;
+    let wakeBoundaryRejectOrg=true;
+    const steered:string[][]=[];
+    const wakeInbox=new AgentInbox(orderedRepo,{
+      isRunning:()=>running,
+      canWake:async(_t,entries)=>{
+        if(entries.some(e=>e.envelope.ids.parentLifecycleNotice===true)) return false;
+        if(entries.length===1 && !wakePerEntryPassed){
+          wakePerEntryPassed=true;
+          return true;
+        }
+        if(wakeBoundaryRejectOrg){
+          await orderedRepo.enqueue(orgEntry('org-5',5));
+          return false;
+        }
+        return true;
+      },
+      wake:async(_t,_b,entries)=>{steered.push(entries.map(e=>e.envelope.ids.messageId));return 'accepted';},
+    });
+
+    expect(await wakeInbox.wakePending(target)).toBe(0);
+    expect(steered).toEqual([]);
+    expect(base.rows.get('org-4')?.delivered).toBe(false);
+    expect(base.rows.get('org-4')?.owner).toBeUndefined();
+
+    wakeBoundaryRejectOrg=false;
+    expect(await wakeInbox.wakePending(target)).toBe(2);
+    expect(steered).toEqual([['org-4','org-5']]);
+  });
 });

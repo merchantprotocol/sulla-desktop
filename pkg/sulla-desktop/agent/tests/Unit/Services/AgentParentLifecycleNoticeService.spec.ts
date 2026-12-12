@@ -69,13 +69,19 @@ class MemoryAgentInboxRepository implements AgentInboxRepository {
   async claim(target: AgentInboxTarget, owner: string, options?: AgentInboxClaimOptions): Promise<AgentInboxClaim> {
     const excludedIds = new Set(options?.excludeMessageIds ?? []);
     const excludedKinds = new Set(options?.excludeKinds ?? []);
+    const eligible = [...this.rows.values()].filter(row => {
+      if (row.delivered || row.owner || row.entry.target.channel !== target.channel) return false;
+      if (target.threadId && row.entry.target.threadId !== target.threadId) return false;
+      if (excludedIds.has(row.entry.envelope.ids.messageId)) return false;
+      if (options?.lifecycleOnly && row.entry.envelope.ids.parentLifecycleNotice !== true) return false;
+      if (excludedKinds.has(row.entry.envelope.kind)) return false;
+      return true;
+    });
+    if (!eligible.length) return { owner, target, entries: [] };
+    const firstIsHuman = eligible[0].entry.envelope.kind === 'human';
     const entries: AgentInboxEntry[] = [];
-    for (const row of this.rows.values()) {
-      if (row.delivered || row.owner || row.entry.target.channel !== target.channel) continue;
-      if (target.threadId && row.entry.target.threadId !== target.threadId) continue;
-      if (excludedIds.has(row.entry.envelope.ids.messageId)) continue;
-      if (options?.lifecycleOnly && row.entry.envelope.ids.parentLifecycleNotice !== true) continue;
-      if (excludedKinds.has(row.entry.envelope.kind)) continue;
+    for (const row of eligible) {
+      if ((row.entry.envelope.kind === 'human') !== firstIsHuman) continue;
       row.owner = owner;
       entries.push(row.entry);
     }

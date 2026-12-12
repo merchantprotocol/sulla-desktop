@@ -732,7 +732,8 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
     const service = bareInstance();
     const { inbox, notices } = await attachRealLifecycleInbox(service);
     const wokenBatches: string[][] = [];
-    vi.spyOn(service as any, 'wakeInbox').mockImplementation(async(_target: any, _batch: string, entries: AgentInboxEntry[]) => {
+    vi.spyOn(service as any, 'wakeInbox').mockImplementation(async(...args: unknown[]) => {
+      const entries = args[2] as AgentInboxEntry[];
       wokenBatches.push(entries.map(entry => entry.envelope.ids.messageId));
       return 'accepted';
     });
