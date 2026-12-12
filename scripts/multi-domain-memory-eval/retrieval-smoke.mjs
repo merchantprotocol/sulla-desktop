@@ -78,7 +78,7 @@ class PinnedSources {
     this.copy('legacy', base, ['rankedRecall.ts','potionEmbedder.ts','ranker_v1.json']);
     this.copy('v7', base, ['V7SubjectMemory.ts','potionEmbedder.ts','MemoryBudget.ts','CheckinIdentity.ts']);
     this.copy('candidate', base+'/multiDomainRecall', ['AuthorizedRecallIndex.ts','MultiDomainRecallEngine.ts','RecallCandidateRanker.ts','RecallRequestDeadline.ts','RecallResultPacker.ts','RecallText.ts','RecallTypes.ts']);
-    return Promise.all(['legacy/rankedRecall.ts','v7/V7SubjectMemory.ts','candidate/MultiDomainRecallEngine.ts'].map(f => import(pathToFileURL(join(this.directory,f)).href)));
+    return Promise.all(['legacy/rankedRecall.ts','v7/V7SubjectMemory.ts','candidate/MultiDomainRecallEngine.ts','v7/MemoryBudget.ts','candidate/AuthorizedRecallIndex.ts','candidate/RecallCandidateRanker.ts','candidate/RecallText.ts'].map(f => import(pathToFileURL(join(this.directory,f)).href)));
   }
   close() {
     for (const path of this.files) rmSync(path);
@@ -89,10 +89,14 @@ class PinnedSources {
 
 class AdapterSmoke {
   embedding = new SyntheticEmbedding();
-  constructor(legacy, v7, candidate) {
+  constructor(legacy, v7, candidate, budget, index, ranker, text) {
     this.Legacy = legacy.RankedRecallIndex;
     this.v7 = v7.recallV7SubjectMemory;
     this.Candidate = candidate.MultiDomainRecallEngine;
+    this.V7Packer = budget.MemoryBudgetPacker;
+    this.Index = index.AuthorizedRecallIndex;
+    this.Ranker = ranker.RecallCandidateRanker;
+    this.RecallText = text.RecallText;
   }
   async run(fixture, rows, limits = {}) {
     const visible = rows.filter(r => r.scope === fixture.scope && r.at <= fixture.cutoff && !r.revoked);
@@ -112,10 +116,19 @@ class AdapterSmoke {
     const byId = new Map(visible.map(r=>[r.id,r]));
     const legacy = new this.Legacy(visible.map(r=>({id:r.id,domain:r.domain,date:r.at.slice(0,10),level:r.priority?1:2,content:r.text})),this.embedding)
       .search([fixture.query],fixture.cutoff.slice(0,10),limits.legacyTopK).map(h=>h.row.id);
+    let v7Candidates=[];
+    const NativePacker=this.V7Packer;
+    const v7Packer=limits.rankPacking ? new class extends NativePacker {
+      pack(candidates, collapsed) {
+        v7Candidates=candidates.map(row=>({id:row.entryKey?.slice(2),score:row.score}));
+        return super.pack(candidates,collapsed);
+      }
+    }(limits.renderedBudget) : undefined;
     const items = visible.map(r=>({id:r.id,kind:'conclusion',ptype:null,text:r.text,why:null,scope:['global'],ts:Date.parse(r.at),always_on:r.priority,confirmed:true,supersedes:null,origin:'synthetic'}));
     const v7 = await this.v7([fixture.query],'synthetic-'+fixture.caseId,false,{budget:limits.renderedBudget,dependencies:{
       load:async()=>({signature:'synthetic',subjects:new Map(),episodes:[],checkinIdentities:new Map(),items,evidence:new Map(),overviews:new Map(),skills:[],epVectors:new Map(),itemVectors:new Map(items.map(r=>[r.id,this.embedding.embed(r.text)])),skillVectors:new Map(),subjectVectors:new Map()}),
       embedder:()=>this.embedding,
+      packer:v7Packer,
       sentLedger:{clearThread:async()=>{},deleteExpiredBatch:async()=>{},activeKeys:async()=>new Set(),record:async()=>{}},
       getPrimaryUserName:async()=> 'Synthetic Subject',
     }});
@@ -123,6 +136,26 @@ class AdapterSmoke {
     const result = await new this.Candidate(memorySource,scope,this.embedding,conversationSource,{renderedBudget:limits.renderedBudget}).retrieve(fixture.query);
     assert.equal(result.status,'ready');
     const normalize = ids => ids.map(id => {const row=byId.get(id);assert.ok(row, `Unknown evidence id ${id}`);return this.key(id,row.revision);});
+    if(limits.rankPacking){
+      const view=await new this.Index(memorySource,scope,this.embedding).synchronize(this.embedding.modelVersion);
+      assert.ok(view);
+      const query={text:this.RecallText.sanitize(fixture.query,512),terms:this.RecallText.tokens(fixture.query,32),vector:null,modelVersion:this.embedding.modelVersion};
+      const candidateRanks=[...new this.Ranker().rank(view,query).values()].flat().map(row=>({id:row.entry.record.id,score:row.score}));
+      const rankByScore=rows=>rows.sort((a,b)=>b.score-a.score||a.id.localeCompare(b.id)).map(r=>r.id);
+      const rankings={legacy:legacy,v7:rankByScore(v7Candidates),candidate:rankByScore(candidateRanks)};
+      const rankTopK=Object.fromEntries(Object.entries(rankings).map(([arm,ids])=>[arm,normalize(ids.slice(0,limits.legacyTopK))]));
+      const common=Object.fromEntries(Object.entries(rankings).map(([arm,ids])=>{
+        const packed=[]; let bytes=0;
+        for(const id of ids.slice(0,limits.legacyTopK)){
+          const row=byId.get(id); assert.ok(row);
+          const size=Buffer.byteLength(JSON.stringify({id:row.id,revision:row.revision,domain:row.domain,text:row.text})+'\n');
+          if(bytes+size>limits.renderedBudget) break;
+          packed.push(id); bytes+=size;
+        }
+        return [arm,{ids:normalize(packed),bytes}];
+      }));
+      return {rankTopK,common};
+    }
     return {
       evidence:{legacy:normalize(legacy),v7:normalize(v7.keys.filter(k=>k.startsWith('i:')).map(k=>k.slice(2))),candidate:[...result.memoryEvidence,...result.conversationEvidence].map(r=>this.key(r.id,r.revision))},
       renderedCharacters:{legacy:null,v7:v7.text.length,candidate:result.renderedCharacters},
@@ -209,11 +242,21 @@ try {
   const smokeCase={caseId:'smoke',query:'orchid irrigation',cutoff:'2026-01-01T00:00:00.000Z',scope:'synthetic-profile',
     permittedEvidence:smokeRows.map(r=>({evidenceId:r.id,revisionId:r.revision})),expectedEvidence:[{evidenceId:'target',revisionId:'r1'}]};
   const pilot=process.argv.includes('--retrieval-pilot');
-  const challenge=process.argv.includes('--exploratory-challenge');
+  const rankPacking=process.argv.includes('--rank-vs-packing');
+  const challenge=rankPacking||process.argv.includes('--exploratory-challenge');
   assert.ok(!(pilot&&challenge),'Choose one diagnostic mode');
   const cases=pilot?new DiagnosticCorpus().open():challenge?[new ExploratoryChallenge().build()]:[{fixture:smokeCase,rows:smokeRows}];
   const results=[];
   for (const {fixture,rows} of cases) {
+    if(rankPacking){
+      const limits={legacyTopK:8,renderedBudget:1350,rankPacking:true};
+      const {rankTopK,common}=await adapters.run(fixture,rows,limits);
+      const post=Object.fromEntries(Object.entries(common).map(([arm,value])=>[arm,value.ids]));
+      results.push({caseId:fixture.caseId,fixtureSha256:createHash('sha256').update(JSON.stringify({fixture,rows})).digest('hex'),
+        topK:limits.legacyTopK,commonBudgetBytes:limits.renderedBudget,rankTopK,
+        rankMetrics:adapters.measure(fixture,rankTopK),common,commonMetrics:adapters.measure(fixture,post)});
+      continue;
+    }
     const limits=challenge?{legacyTopK:8,renderedBudget:1350}:{};
     const {evidence,renderedCharacters}=await adapters.run(fixture,rows,limits);
     const metrics=adapters.measure(fixture,evidence);
@@ -228,7 +271,7 @@ try {
           renderedCharacters:unpressured.renderedCharacters.candidate}});
     }else results.push({caseId:fixture.caseId,evidence,metrics});
   }
-  console.log(JSON.stringify({mode:pilot?'retrieval-only-synthetic-pilot':challenge?'exploratory-synthetic-retrieval-challenge':'adapter-smoke',pins,
+  console.log(JSON.stringify({mode:pilot?'retrieval-only-synthetic-pilot':rankPacking?'exploratory-rank-vs-packing':challenge?'exploratory-synthetic-retrieval-challenge':'adapter-smoke',pins,
     corpusSha256:pilot?corpusHash:null,runnerSha256:createHash('sha256').update(readFileSync(new URL(import.meta.url))).digest('hex'),embedding:'synthetic-token-hash-v1',conditions:['cold'],
     historical:'unavailable',answerScoring:'omitted',releaseGate:'not-run',verdict:'INCONCLUSIVE',results},null,2));
 } finally {

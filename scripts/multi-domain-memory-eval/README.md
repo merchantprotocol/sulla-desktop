@@ -190,3 +190,38 @@ production-quality answer run separately requires a supported fixed provider,
 model/version and effective decode config with a verified fingerprint and
 matching tokenizer, wired through the real answer adapter over equivalent
 source-matched retrieval fixtures. Neither dependency is supplied here.
+
+### Separate ranking from rendering
+
+```sh
+node --experimental-transform-types scripts/multi-domain-memory-eval/retrieval-smoke.mjs --rank-vs-packing
+```
+
+Uses the exact exploratory fixture (SHA-256
+`9a0345238d001019c5f680bf4d8578e2821d8ccedc421c9688a166a076456791`).
+Use legacy native top-8; inspect v7's real candidate scores at its packer
+boundary; flatten the candidate's per-domain normalized cold rank scores
+and tie-break by identifier. The two latter orders are explicit diagnostic
+projections, not native packing order or calibrated cross-domain scores.
+Each top-8 prefix then uses identical JSON Lines fields
+`{id,revision,domain,text}`, full statements, and a 1,350 UTF-8 byte cap.
+Stop at the first row that does not fit; do not use native markup or
+truncate evidence. The run outputs every selected identity in order.
+
+| Arm | Expected hits in raw top 8 | Expected hits under common cap | Rows under cap | Actual bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Legacy | 3 | 2 | 6 | 1,305 |
+| v7 | 2 | 1 | 5 | 1,128 |
+| Candidate | 2 | 2 | 6 | 1,318 |
+
+The candidate trails legacy by one hit before rendering, ties v7 there, and
+ties legacy under the common serialization. Native candidate packing found
+one hit in three rows on the same fixture. This suggests testing packing
+first, not claiming a ranking win. One bounded proposed fix is to allocate
+minimum-length quiet floor entries for every domain that fits before
+expanding any floor excerpt. Preserve the native envelope, exact revision
+receipts and existing priority/conversation caps. A regression should use a
+fixture whose budget fits all compact floors but not all full floors, and
+assert all feasible domains appear, no revoked identity appears, and actual
+rendered size and priority share remain within limits. No product fix or
+release gate is included in this diagnostic.
