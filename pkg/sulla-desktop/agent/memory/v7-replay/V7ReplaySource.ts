@@ -82,16 +82,17 @@ export class V7ReplaySourceParser {
     let document: unknown;
     try {
       document = JSON.parse(source.contents) as unknown;
-    } catch (error) {
-      throw new Error(`Invalid v7 replay source JSON: ${this.errorMessage(error)}`);
+    } catch {
+      throw new Error('Invalid v7 replay source JSON');
     }
 
     const root = this.asRecord(document);
-    if (root.version !== V7_REPLAY_EXPORT_VERSION) {
+    const sourceScanner = new JsonTextSpanScanner(source.contents);
+    if (root.version !== V7_REPLAY_EXPORT_VERSION || sourceScanner.readTopLevelValueToken('version') !== String(V7_REPLAY_EXPORT_VERSION)) {
       throw new Error(`Expected v7 replay export version ${V7_REPLAY_EXPORT_VERSION}`);
     }
 
-    const spans = new JsonTextSpanScanner(source.contents).readRelationRows();
+    const spans = sourceScanner.readRelationRows();
     const rows: V7ReplayRawRow[] = [];
     for (const relation of V7_REPLAY_RELATIONS) {
       const parsedRows = root[relation];
@@ -104,9 +105,10 @@ export class V7ReplaySourceParser {
         const value = this.freezeJson(parsedRows[sourceOrdinal]);
         const rowScanner = new JsonTextSpanScanner(rawJson);
         const duplicateKeys = rowScanner.hasDuplicateObjectKeys();
-        const parseIssue = duplicateKeys
-          ? 'row contains duplicate JSON object keys'
-          : undefined;
+        const issues: string[] = [];
+        if (duplicateKeys) issues.push('row contains duplicate JSON object keys');
+        if (rowScanner.hasLossyNumbers()) issues.push('row contains a non-integer, non-finite, or unsafe JSON number');
+        const parseIssue = issues.length ? issues.join('; ') : undefined;
         const gapIdToken = relation === 'gaps' && !duplicateKeys
           ? rowScanner.readTopLevelValueToken('id')
           : undefined;
@@ -157,14 +159,33 @@ export class V7ReplaySourceParser {
     return createHash('sha256').update(value, 'utf8').digest('hex');
   }
 
-  private errorMessage(error: unknown): string {
-    return error instanceof Error ? error.message : 'unknown parse error';
-  }
 }
 
 /** Finds array row slices in the source text so whitespace/key order survive. */
 class JsonTextSpanScanner {
   constructor(private readonly text: string) {}
+
+  hasLossyNumbers(): boolean {
+    let position = 0;
+    while (position < this.text.length) {
+      const char = this.text[position];
+      if (char === '"') {
+        position = this.readStringEnd(position);
+        continue;
+      }
+      if (char === '-' || /\d/.test(char)) {
+        const start = position;
+        while (position < this.text.length && !/[\s,\]}]/.test(this.text[position])) position++;
+        const token = this.text.slice(start, position);
+        if (!/^-?(0|[1-9]\d*)$/.test(token)) return true;
+        const numeric = Number(token);
+        if (!Number.isSafeInteger(numeric) || String(numeric) !== token) return true;
+        continue;
+      }
+      position++;
+    }
+    return false;
+  }
 
   hasDuplicateObjectKeys(): boolean {
     let position = this.skipWhitespace(0);
@@ -217,7 +238,7 @@ class JsonTextSpanScanner {
       if (this.text[position] !== '"') throw new Error('Expected an object key');
       const keyEnd = this.readStringEnd(position);
       const key = JSON.parse(this.text.slice(position, keyEnd)) as string;
-      if (rootKeys.has(key)) throw new Error(`Duplicate v7 export property ${key}`);
+      if (rootKeys.has(key)) throw new Error('Duplicate key in v7 replay export envelope');
       rootKeys.add(key);
       position = this.skipWhitespace(keyEnd);
       if (this.text[position] !== ':') throw new Error('Expected a key separator');

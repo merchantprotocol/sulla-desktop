@@ -29,6 +29,9 @@ for quarantine. The planner quarantines malformed shapes, unsafe numeric IDs,
 broken subject/evidence/correction links and cyclic subject/item chains; it
 orders valid parents before foreign-key dependents. Gap ID tokens are retained
 lexically, so an unsafe integer is quarantined without losing its source ID.
+Before canonical hashing, row scanning also quarantines decimal, exponent,
+non-finite-after-parse, and unsafe integer tokens so JavaScript number rounding
+cannot merge distinct source values. JSON parse errors use a content-free message.
 
 The current v7 `export_json()` does not include `sent` or `packs`; the replay
 plan surfaces both omissions instead of representing them as empty migrated
@@ -46,7 +49,10 @@ key never overwrites the existing row; dependent source rows are quarantined.
 If a concurrent write changes a preflight result, the sink must abort the whole
 transaction so a retry can reconcile again. Rollback iterates only that run's
 ownership ledger and makes an imported row ineligible only while its value hash
-is unchanged; changed or writer-owned rows are preserved.
+is unchanged; changed or writer-owned rows are preserved, including a
+writer-origin touch that leaves the value hash unchanged. Replaying the same
+source after rollback is rejected rather than silently reactivating rows; any
+future reactivation path requires an explicit protocol.
 
 This branch does not yet provide a concrete target adapter or the required
 behavioral tests. Until both exist and pass against a synthetic rehearsal store,
