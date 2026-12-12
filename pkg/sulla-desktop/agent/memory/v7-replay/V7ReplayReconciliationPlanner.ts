@@ -4,12 +4,15 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { createHash } from 'node:crypto';
-import type {
-  ReadonlyJsonValue,
-  V7ReplayRawRow,
-  V7ReplayRelation,
-  V7ReplaySourceSnapshot,
+import {
+  V7_REPLAY_PRIMARY_KEY_FIELDS,
+  type ReadonlyJsonValue,
+  type V7ReplayRawRow,
+  type V7ReplayRelation,
+  type V7ReplaySourceSnapshot,
 } from './V7ReplaySource';
+
+const MAX_IMPLICATED_IDENTITIES_PER_ROW = 256;
 
 export interface V7ReplayCanonicalIdentity {
   readonly relation: V7ReplayRelation;
@@ -56,10 +59,14 @@ export interface V7ReplayReconciliationPlan {
 export class V7ReplayReconciliationPlanner {
   plan(source: V7ReplaySourceSnapshot): V7ReplayReconciliationPlan {
     const groups = new Map<string, V7ReplayPlanRow[]>();
+    const identitiesImplicatedByMalformedRows = new Set<string>();
     const quarantined: V7ReplayQuarantine[] = [];
 
     for (const sourceRow of source.rows) {
       if (sourceRow.parseIssue) {
+        for (const identityKey of this.possibleIdentityKeys(sourceRow)) {
+          identitiesImplicatedByMalformedRows.add(identityKey);
+        }
         quarantined.push(Object.freeze({ sourceRow, reason: sourceRow.parseIssue }));
         continue;
       }
@@ -81,6 +88,16 @@ export class V7ReplayReconciliationPlanner {
     const rows: V7ReplayPlanRow[] = [];
     const duplicates: V7ReplayDuplicate[] = [];
     for (const candidates of groups.values()) {
+      if (candidates.some((candidate) => identitiesImplicatedByMalformedRows.has(candidate.identity.key))) {
+        for (const candidate of candidates) {
+          quarantined.push(Object.freeze({
+            sourceRow: candidate.sourceRow,
+            identity: candidate.identity,
+            reason: 'canonical identity is implicated by a malformed source row',
+          }));
+        }
+        continue;
+      }
       if (candidates.length === 1) {
         rows.push(candidates[0]);
         continue;
@@ -156,16 +173,43 @@ export class V7ReplayReconciliationPlanner {
   }
 
   private primaryKeyFields(relation: V7ReplayRelation): string[] {
-    switch (relation) {
-      case 'subjects': return ['slug'];
-      case 'episodes': return ['id'];
-      case 'items': return ['id'];
-      case 'evidence': return ['item_id', 'episode_id'];
-      case 'overviews': return ['subject', 'ts'];
-      case 'skills': return ['slug', 'version_ts'];
-      case 'gaps': return ['id'];
+    return [...V7_REPLAY_PRIMARY_KEY_FIELDS[relation]];
+  }
+
+  /**
+   * Returns every safely bounded canonical key a malformed row could claim.
+   * Repeated keys are ambiguous JSON; treating every recorded occurrence as a
+   * possible winner prevents a later clean row from being promoted by parser
+   * last-key-wins behavior. Composite keys use the same JSON tuple encoding as
+   * normal planned identities, without delimiter-based collisions.
+   */
+  private possibleIdentityKeys(sourceRow: V7ReplayRawRow): readonly string[] {
+    if (!sourceRow.value || typeof sourceRow.value !== 'object' || Array.isArray(sourceRow.value)) return [];
+
+    const record = sourceRow.value as { readonly [key: string]: ReadonlyJsonValue };
+    let combinations: string[][] = [[]];
+    for (const field of this.primaryKeyFields(sourceRow.relation)) {
+      const repeatedValues = sourceRow.duplicateTopLevelIdentityValues?.[field];
+      const rawValues = repeatedValues?.length ? repeatedValues : [record[field]];
+      const normalizedValues = new Set<string>();
+      for (const rawValue of rawValues) {
+        const normalized = this.normalizeKey(rawValue, field);
+        if (!('reason' in normalized)) normalizedValues.add(normalized.value);
+      }
+      if (normalizedValues.size === 0) return [];
+
+      if (combinations.length > Math.floor(MAX_IMPLICATED_IDENTITIES_PER_ROW / normalizedValues.size)) {
+        // Fail closed without echoing source values; malformed input can contain private memories.
+        throw new Error('V7 replay snapshot contains unbounded identity ambiguity');
+      }
+      const expanded: string[][] = [];
+      for (const combination of combinations) {
+        for (const value of normalizedValues) expanded.push([...combination, value]);
+      }
+      combinations = expanded;
     }
-    throw new Error(`Unsupported v7 replay relation ${relation}`);
+
+    return combinations.map((values) => JSON.stringify([sourceRow.relation, ...values]));
   }
 
   private normalizeKey(
