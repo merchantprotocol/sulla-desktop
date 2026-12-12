@@ -19,6 +19,16 @@ export const V7_REPLAY_RELATIONS = Object.freeze([
 ] as const);
 
 export type V7ReplayRelation = (typeof V7_REPLAY_RELATIONS)[number];
+export const V7_REPLAY_PRIMARY_KEY_FIELDS = Object.freeze({
+  subjects: Object.freeze(['slug']),
+  episodes: Object.freeze(['id']),
+  items: Object.freeze(['id']),
+  evidence: Object.freeze(['item_id', 'episode_id']),
+  overviews: Object.freeze(['subject', 'ts']),
+  skills: Object.freeze(['slug', 'version_ts']),
+  gaps: Object.freeze(['id']),
+} satisfies Readonly<Record<V7ReplayRelation, readonly string[]>>);
+
 export type ReadonlyJsonValue =
   | null
   | boolean
@@ -33,6 +43,8 @@ export interface V7ReplayRawRow {
   readonly rawJson: string;
   readonly rawSha256: string;
   readonly value: ReadonlyJsonValue;
+  /** All raw occurrences for repeated row-level primary-key fields. */
+  readonly duplicateTopLevelIdentityValues?: Readonly<Record<string, readonly ReadonlyJsonValue[]>>;
   readonly gapIdToken?: string;
   readonly parseIssue?: string;
 }
@@ -104,7 +116,16 @@ export class V7ReplaySourceParser {
       rawRows.forEach((rawJson, sourceOrdinal) => {
         const value = this.freezeJson(parsedRows[sourceOrdinal]);
         const rowScanner = new JsonTextSpanScanner(rawJson);
-        const duplicateKeys = rowScanner.hasDuplicateObjectKeys();
+        let duplicateKeys: boolean;
+        let duplicateTopLevelIdentityValues: Readonly<Record<string, readonly ReadonlyJsonValue[]>> | undefined;
+        try {
+          const inspection = rowScanner.inspectDuplicateObjectKeys(V7_REPLAY_PRIMARY_KEY_FIELDS[relation]);
+          duplicateKeys = inspection.hasDuplicates;
+          duplicateTopLevelIdentityValues = this.freezeDuplicateTopLevelIdentityValues(inspection.topLevelValueTokens);
+        } catch {
+          // Never include row text or decoded keys in an error: exports can contain private memories.
+          throw new Error('V7 replay source could not be inspected safely');
+        }
         const issues: string[] = [];
         if (duplicateKeys) issues.push('row contains duplicate JSON object keys');
         if (rowScanner.hasLossyNumbers()) issues.push('row contains a non-integer, non-finite, or unsafe JSON number');
@@ -118,6 +139,7 @@ export class V7ReplaySourceParser {
           rawJson,
           rawSha256: this.sha256(rawJson),
           value,
+          ...(duplicateTopLevelIdentityValues ? { duplicateTopLevelIdentityValues } : {}),
           ...(gapIdToken !== undefined ? { gapIdToken } : {}),
           ...(parseIssue ? { parseIssue } : {}),
         }));
@@ -155,6 +177,19 @@ export class V7ReplaySourceParser {
     return value as ReadonlyJsonValue;
   }
 
+  private freezeDuplicateTopLevelIdentityValues(
+    tokensByField: ReadonlyMap<string, readonly string[]>
+  ): Readonly<Record<string, readonly ReadonlyJsonValue[]>> | undefined {
+    if (tokensByField.size === 0) return undefined;
+    const values = Object.create(null) as Record<string, readonly ReadonlyJsonValue[]>;
+    for (const [field, tokens] of tokensByField) {
+      values[field] = Object.freeze(tokens.map((token) =>
+        this.freezeJson(JSON.parse(token) as unknown)
+      ));
+    }
+    return Object.freeze(values);
+  }
+
   private sha256(value: string): string {
     return createHash('sha256').update(value, 'utf8').digest('hex');
   }
@@ -163,6 +198,9 @@ export class V7ReplaySourceParser {
 
 /** Finds array row slices in the source text so whitespace/key order survive. */
 class JsonTextSpanScanner {
+  private static readonly MAX_DUPLICATE_SCAN_DEPTH = 256;
+  private static readonly MAX_PRIMARY_KEY_OCCURRENCES = 1024;
+
   constructor(private readonly text: string) {}
 
   hasLossyNumbers(): boolean {
@@ -187,24 +225,86 @@ class JsonTextSpanScanner {
     return false;
   }
 
-  hasDuplicateObjectKeys(): boolean {
+  inspectDuplicateObjectKeys(primaryKeyFields: readonly string[]): {
+    hasDuplicates: boolean;
+    topLevelValueTokens: ReadonlyMap<string, readonly string[]>;
+  } {
     let position = this.skipWhitespace(0);
-    if (this.text[position] !== '{') return false;
+    if (this.text[position] !== '{') {
+      return { hasDuplicates: false, topLevelValueTokens: new Map() };
+    }
     position = this.skipWhitespace(position + 1);
     const keys = new Set<string>();
+    const identityFields = new Set(primaryKeyFields);
+    const topLevelValues = new Map<string, string[]>();
+    let hasDuplicates = false;
     while (this.text[position] !== '}') {
       if (this.text[position] !== '"') throw new Error('Expected an object key');
       const keyEnd = this.readStringEnd(position);
       const key = JSON.parse(this.text.slice(position, keyEnd)) as string;
-      if (keys.has(key)) return true;
+      if (keys.has(key)) hasDuplicates = true;
       keys.add(key);
       position = this.skipWhitespace(keyEnd);
       if (this.text[position] !== ':') throw new Error('Expected a key separator');
-      position = this.skipWhitespace(this.readValueEnd(this.skipWhitespace(position + 1)));
+      const valueStart = this.skipWhitespace(position + 1);
+      const valueEnd = this.readValueEnd(valueStart);
+      if (identityFields.has(key)) {
+        const occurrences = topLevelValues.get(key) ?? [];
+        if (occurrences.length >= JsonTextSpanScanner.MAX_PRIMARY_KEY_OCCURRENCES) {
+          throw new Error('Replay JSON primary-key occurrence count exceeds the safe inspection bound');
+        }
+        occurrences.push(this.text.slice(valueStart, valueEnd));
+        topLevelValues.set(key, occurrences);
+      }
+      if (this.hasDuplicateObjectKeysInValue(valueStart, valueEnd, 0)) hasDuplicates = true;
+      position = this.skipWhitespace(valueEnd);
       if (this.text[position] === ',') position = this.skipWhitespace(position + 1);
       else if (this.text[position] !== '}') throw new Error('Expected an object delimiter');
     }
-    return false;
+    const repeatedValues = new Map<string, readonly string[]>();
+    for (const [key, values] of topLevelValues) {
+      if (values.length > 1) repeatedValues.set(key, Object.freeze(values));
+    }
+    return { hasDuplicates, topLevelValueTokens: repeatedValues };
+  }
+
+  private hasDuplicateObjectKeysInValue(start: number, end: number, depth: number): boolean {
+    if (depth > JsonTextSpanScanner.MAX_DUPLICATE_SCAN_DEPTH) {
+      throw new Error('Replay JSON nesting exceeds the safe inspection bound');
+    }
+    const first = this.text[start];
+    if (first === '[') {
+      let position = this.skipWhitespace(start + 1);
+      while (position < end - 1 && this.text[position] !== ']') {
+        const valueEnd = this.readValueEnd(position);
+        if (this.hasDuplicateObjectKeysInValue(position, valueEnd, depth + 1)) return true;
+        position = this.skipWhitespace(valueEnd);
+        if (this.text[position] === ',') position = this.skipWhitespace(position + 1);
+        else if (this.text[position] !== ']') throw new Error('Expected an array delimiter');
+      }
+      return false;
+    }
+    if (first !== '{') return false;
+
+    let position = this.skipWhitespace(start + 1);
+    const keys = new Set<string>();
+    let hasDuplicates = false;
+    while (position < end - 1 && this.text[position] !== '}') {
+      if (this.text[position] !== '"') throw new Error('Expected an object key');
+      const keyEnd = this.readStringEnd(position);
+      const key = JSON.parse(this.text.slice(position, keyEnd)) as string;
+      if (keys.has(key)) hasDuplicates = true;
+      keys.add(key);
+      position = this.skipWhitespace(keyEnd);
+      if (this.text[position] !== ':') throw new Error('Expected a key separator');
+      const valueStart = this.skipWhitespace(position + 1);
+      const valueEnd = this.readValueEnd(valueStart);
+      if (this.hasDuplicateObjectKeysInValue(valueStart, valueEnd, depth + 1)) hasDuplicates = true;
+      position = this.skipWhitespace(valueEnd);
+      if (this.text[position] === ',') position = this.skipWhitespace(position + 1);
+      else if (this.text[position] !== '}') throw new Error('Expected an object delimiter');
+    }
+    return hasDuplicates;
   }
 
   readTopLevelValueToken(property: string): string | undefined {
