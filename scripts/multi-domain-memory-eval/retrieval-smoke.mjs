@@ -36,7 +36,9 @@ registerHooks({
 const pins = Object.freeze({
   legacy: '821d5cd777fca108802f03b1d17a464d5e2631a6',
   v7: '4800255ac2068e0f4a497c48ff8667830df11cd6',
-  candidate: 'cf02884c1f8cf6a65c2504834d8245911879c651',
+  candidate: process.argv.includes('--compact-floors')
+    ? '9086c389baab33ef98ccc936a2540b86c89cdb3b'
+    : 'cf02884c1f8cf6a65c2504834d8245911879c651',
 });
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const base = 'pkg/sulla-desktop/agent/memory';
@@ -266,7 +268,7 @@ try {
       const unpressured=await adapters.run(fixture,rows);
       assert.ok(evidence.candidate.length < unpressured.evidence.candidate.length,'Candidate budget did not create pressure');
       assert.ok(renderedCharacters.candidate <= limits.renderedBudget,'Candidate exceeded rendered budget');
-      results.push({caseId:fixture.caseId,limits,eligible:fixture.permittedEvidence.length,excluded:rows.length-fixture.permittedEvidence.length,
+      results.push({caseId:fixture.caseId,fixtureSha256:createHash('sha256').update(JSON.stringify({fixture,rows})).digest('hex'),limits,eligible:fixture.permittedEvidence.length,excluded:rows.length-fixture.permittedEvidence.length,
         evidence,metrics,renderedCharacters,unpressuredCandidate:{retrieved:unpressured.evidence.candidate.length,
           renderedCharacters:unpressured.renderedCharacters.candidate}});
     }else results.push({caseId:fixture.caseId,evidence,metrics});

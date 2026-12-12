@@ -225,3 +225,16 @@ fixture whose budget fits all compact floors but not all full floors, and
 assert all feasible domains appear, no revoked identity appears, and actual
 rendered size and priority share remain within limits. No product fix or
 release gate is included in this diagnostic.
+
+### Compact-floor checkpoint comparison
+
+Repeat the same frozen case with `--exploratory-challenge` for the baseline
+and with `--exploratory-challenge --compact-floors` for pinned candidate
+`9086c389baab33ef98ccc936a2540b86c89cdb3b`. Legacy/v7 pins, fixtures, and
+budget remain identical. At the native 1,350-character budget the candidate
+renders 3 domains / 1,172 characters before and 5 domains / 1,347 characters
+after. Approved hits stay at 1 of 8; precision falls from 1/3 to 1/5 because
+both additionally covered domains contribute eligible distractors. Forbidden
+identities stay at zero. The projected pre-render rankings and uniform JSONL
+budget results are identical between revisions. This is a domain-coverage
+improvement, not an evidence-quality improvement, and does not change gates.
