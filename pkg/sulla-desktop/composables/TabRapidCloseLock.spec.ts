@@ -98,4 +98,26 @@ describe('TabRapidCloseLock', () => {
     lock.onMouseClose('t2', ['t2'], widths, ['icon-old', 't2']);
     expect(lock.isLocked).toBe(false);
   });
+
+  it('locks widths when middle-clicking an icon-only tab and unlocks only when middle-clicking the rightmost rendered tab', () => {
+    const { lock } = create();
+    const widths = new Map([['icon-1', 40], ['icon-2', 40], ['t1', 140], ['t2', 140]]);
+
+    // Middle-clicking a non-rightmost 40px icon tab freezes all visible widths.
+    lock.onMouseClose('icon-1', ['t1', 't2'], widths, ['icon-1', 'icon-2', 't1', 't2'], 'middle');
+    expect(lock.isLocked).toBe(true);
+    expect(lock.lockedWidths?.has('icon-1')).toBe(false);
+    expect(lock.lockedWidths?.get('icon-2')).toBe(40);
+    expect(lock.lockedWidths?.get('t1')).toBe(140);
+    expect(lock.lockedWidths?.get('t2')).toBe(140);
+
+    // Middle-clicking the second icon-only tab preserves frozen widths while t1/t2 remain to its right.
+    lock.onMouseClose('icon-2', ['t1', 't2'], widths, ['icon-2', 't1', 't2'], 'middle');
+    expect(lock.isLocked).toBe(true);
+    expect(lock.lockedWidths?.get('t1')).toBe(140);
+
+    // Middle-clicking the rightmost rendered tab unlocks immediately.
+    lock.onMouseClose('t2', ['t1', 't2'], widths, ['t1', 't2'], 'middle');
+    expect(lock.isLocked).toBe(false);
+  });
 });

@@ -1521,6 +1521,8 @@ export interface IpcRendererEvents {
   'sulla-cloud-connection:status-changed': (status: Record<string, any>) => void;
   'tab-context-menu:closed':        (requestId: string) => void;
   'tab-context-menu:selected':      (requestId: string, action: string) => void;
+  'tab-hover:closed':               (payload: { id: string }) => void;
+  'tab-hover:editing-state':        (payload: { id: string; editing: boolean }) => void;
   'tab-hover:renamed':              (requestId: string, tabId: string, title: string) => void;
   'tab-group-popover:data':         (payload: TabGroupPopoverRequest) => void;
   'tab-group-popover:changed':      (requestId: string, change: TabGroupPopoverChange) => void;

@@ -191,23 +191,34 @@ describe('TabStripLayoutAllocator (Option B)', () => {
 
     expect(result.tabs.get('a')!.width).toBe(130);
     expect(result.tabs.get('b')!.width).toBe(130);
+    expect(result.lockRejected).toBe(false);
   });
 
-  it('drops rapid-close width lock when the newly active tab had a 40px icon locked width', () => {
+  it('drops rapid-close width lock and reports lockRejected when the newly active tab had a 40px icon or < activeHardMin locked width', () => {
     const tabs: TabStripLayoutTab[] = [
       tab('a', 180),
       tab('next-active', 180, { isActive: true }),
     ];
-    const locked = new Map<string, number>([
+    const iconLocked = new Map<string, number>([
       ['a', 130],
       ['next-active', 40],
     ]);
 
-    const result = calculateTabStripLayout({ availableWidth: 600, tabs, groups: [], lockedWidths: locked });
-    const activeLayout = result.tabs.get('next-active')!;
+    const iconResult = calculateTabStripLayout({ availableWidth: 600, tabs, groups: [], lockedWidths: iconLocked });
+    const activeLayout = iconResult.tabs.get('next-active')!;
 
+    expect(iconResult.lockRejected).toBe(true);
     expect(activeLayout.mode).not.toBe('icon');
     expect(activeLayout.width).toBeGreaterThanOrEqual(200);
+
+    const subHardMinLocked = new Map<string, number>([
+      ['a', 130],
+      ['next-active', 110],
+    ]);
+    const hardMinResult = calculateTabStripLayout({ availableWidth: 600, tabs, groups: [], lockedWidths: subHardMinLocked });
+
+    expect(hardMinResult.lockRejected).toBe(true);
+    expect(hardMinResult.tabs.get('next-active')!.width).toBeGreaterThanOrEqual(200);
   });
 
   it('guarantees a renaming tab at least activePreferredMin (200px) and never iconifies, compacts, or overflows it', () => {

@@ -36,14 +36,16 @@ export class TabRapidCloseLock {
     orderedTabIds: readonly string[],
     currentWidths: ReadonlyMap<string, number>,
     allLockableTabIds: readonly string[] = orderedTabIds,
+    trigger: 'button' | 'middle' = 'button',
   ): void {
-    const closedIndex = orderedTabIds.indexOf(closedTabId);
+    const rightmostScope = trigger === 'middle' ? allLockableTabIds : orderedTabIds;
+    const closedIndex = rightmostScope.indexOf(closedTabId);
 
     if (closedIndex < 0) return;
     this.cancelLeaveTimer();
 
     // Closing the rightmost tab unlocks immediately so the new rightmost close button shifts under the cursor.
-    if (closedIndex === orderedTabIds.length - 1) {
+    if (closedIndex === rightmostScope.length - 1) {
       this.unlock();
       return;
     }

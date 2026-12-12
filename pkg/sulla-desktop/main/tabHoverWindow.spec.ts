@@ -177,9 +177,11 @@ describe('TabHoverWindow', () => {
     await hover.show(owner as never, request({ id: 'req-1', tabId: 'browser-1', renameable: true }) as never);
     const popup = popups[0];
 
-    // Entering edit mode focuses popup and pauses cursor leave dismissal.
+    // Entering edit mode focuses popup, pauses cursor leave dismissal, and notifies owner editing-state.
     hover.setEditing(popup.webContents as never, 'req-1', true);
     expect(popup.focus).toHaveBeenCalled();
+    expect(owner.webContents.send).toHaveBeenCalledWith('tab-hover:editing-state', { id: 'req-1', editing: true });
+    owner.webContents.send.mockClear();
 
     // Owner blurring because focus moved into popup must NOT dismiss the hover card.
     owner.focused = false;
@@ -200,22 +202,25 @@ describe('TabHoverWindow', () => {
 
     hover.rename(popup.webContents as never, 'req-1', longEmojiTitle);
     expect(popup.visible).toBe(false);
-    expect(owner.webContents.send).toHaveBeenCalledOnce();
-    const [channel, sentId, sentTabId, sentTitle] = owner.webContents.send.mock.calls[0];
+    const renameCall = owner.webContents.send.mock.calls.find(([channel]) => channel === 'tab-hover:renamed');
+
+    expect(renameCall).toBeDefined();
+    const [channel, sentId, sentTabId, sentTitle] = renameCall!;
 
     expect(channel).toBe('tab-hover:renamed');
     expect(sentId).toBe('req-1');
     expect(sentTabId).toBe('browser-1');
     expect(Array.from(sentTitle as string).length).toBe(200);
     expect((sentTitle as string).startsWith('🚀مرحبا ')).toBe(true);
+    expect(owner.webContents.send).toHaveBeenCalledWith('tab-hover:closed', { id: 'req-1' });
 
-    // Empty/whitespace-only rename safely dismisses without sending tab-hover:renamed.
+    // Empty/whitespace-only rename safely dismisses and emits tab-hover:closed without sending tab-hover:renamed.
     owner.focused = true;
     owner.webContents.send.mockClear();
     await hover.show(owner as never, request({ id: 'req-2', tabId: 'browser-1', renameable: true }) as never);
     hover.rename(popup.webContents as never, 'req-2', '   \t\n  ');
     expect(popup.visible).toBe(false);
-    expect(owner.webContents.send).not.toHaveBeenCalled();
+    expect(owner.webContents.send).toHaveBeenCalledExactlyOnceWith('tab-hover:closed', { id: 'req-2' });
   });
 
   it('rejects palettes containing CSS injection tokens', async() => {
@@ -392,15 +397,32 @@ describe('TabHoverWindow', () => {
     owner.focused = false;
 
     // User clicks outside the hover card: popup loses focus BEFORE renameInput blur IPC arrives.
+    owner.webContents.send.mockClear();
     popup.focused = false;
     popup.emit('blur');
     expect(popup.visible).toBe(true);
 
-    // 10ms later, renameInput blur handler delivers tab-hover:rename -> commits cleanly!
-    await vi.advanceTimersByTimeAsync(10);
+    // 100ms later (still inside the 150ms editing blur-commit grace window), card remains open and rename commits cleanly!
+    await vi.advanceTimersByTimeAsync(100);
+    expect(popup.visible).toBe(true);
     hover.rename(popup.webContents as never, 'req-edit-blur', 'Committed On Blur');
-    expect(owner.webContents.send).toHaveBeenCalledExactlyOnceWith('tab-hover:renamed', 'req-edit-blur', 'browser-1', 'Committed On Blur');
+    expect(owner.webContents.send).toHaveBeenCalledWith('tab-hover:renamed', 'req-edit-blur', 'browser-1', 'Committed On Blur');
+    expect(owner.webContents.send).toHaveBeenCalledWith('tab-hover:closed', { id: 'req-edit-blur' });
     expect(popup.visible).toBe(false);
+
+    // If no rename/dismiss arrives within 150ms after popup blur while editing, fallback clear dismisses and emits closed.
+    owner.focused = true;
+    owner.webContents.send.mockClear();
+    await hover.show(owner as never, request({ id: 'req-edit-timeout', tabId: 'browser-1', renameable: true }) as never);
+    hover.setEditing(popup.webContents as never, 'req-edit-timeout', true);
+    owner.focused = false;
+    popup.focused = false;
+    popup.emit('blur');
+    await vi.advanceTimersByTimeAsync(149);
+    expect(popup.visible).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(popup.visible).toBe(false);
+    expect(owner.webContents.send).toHaveBeenLastCalledWith('tab-hover:closed', { id: 'req-edit-timeout' });
   });
 
   it('ignores non-forced renderer hide and replacement show during active editing, while force-hide cancels and restores owner focus', async() => {
@@ -461,8 +483,42 @@ describe('TabHoverWindow', () => {
     const family = '👨‍👩‍👧‍👦';
 
     hover.rename(popup.webContents as never, 'req-resize', family.repeat(205));
-    const [, , , clampedTitle] = owner.webContents.send.mock.calls[0];
+    const renameCall = owner.webContents.send.mock.calls.find(([channel]) => channel === 'tab-hover:renamed');
+
+    expect(renameCall).toBeDefined();
+    const [, , , clampedTitle] = renameCall!;
 
     expect(clampedTitle).toBe(family.repeat(200));
+  });
+
+  it('emits tab-hover:closed on cursor-watch leave and restores owner focus only when popup had focus', async() => {
+    const owner = opener();
+    const hover = new TabHoverWindow();
+
+    // Case 1: Popup was NOT focused when cursor leaves -> dismisses & emits closed without calling owner.focus().
+    await hover.show(owner as never, request({ id: 'req-unfocused', tabId: 'browser-1', renameable: true }) as never);
+    const popup = popups[0];
+
+    owner.focus.mockClear();
+    owner.webContents.send.mockClear();
+    electron.screen.getCursorScreenPoint.mockReturnValue({ x: 700, y: 500 });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(popup.visible).toBe(false);
+    expect(owner.focus).not.toHaveBeenCalled();
+    expect(owner.webContents.send).toHaveBeenCalledExactlyOnceWith('tab-hover:closed', { id: 'req-unfocused' });
+
+    // Case 2: User clicked card without entering edit mode (popup gained focus) -> cursor leave restores owner focus!
+    owner.focused = true;
+    owner.focus.mockClear();
+    owner.webContents.send.mockClear();
+    electron.screen.getCursorScreenPoint.mockReturnValue({ x: 180, y: 270 });
+    await hover.show(owner as never, request({ id: 'req-focused', tabId: 'browser-1', renameable: true }) as never);
+    owner.focused = false;
+    popup.focused = true;
+    electron.screen.getCursorScreenPoint.mockReturnValue({ x: 700, y: 500 });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(popup.visible).toBe(false);
+    expect(owner.focus).toHaveBeenCalledOnce();
+    expect(owner.webContents.send).toHaveBeenCalledExactlyOnceWith('tab-hover:closed', { id: 'req-focused' });
   });
 });

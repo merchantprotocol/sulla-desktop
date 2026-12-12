@@ -81,6 +81,7 @@ export interface TabStripLayoutResult {
   groups:         TabGroupLayoutResult[];
   overflowTabIds: string[];
   hysteresis:     TabStripHysteresisState;
+  lockRejected?:  boolean;
 }
 
 interface TabSizingMetrics {
@@ -312,6 +313,8 @@ export class TabStripLayoutAllocator {
       return fixedWidth + floorSum(readableTabs, inactiveFloorPx, activeFloorPx) <= targetBudget;
     };
 
+    let lockRejected = false;
+
     // Rapid-close width lock: if locked widths are supplied and fit within the budget, preserve them.
     // Drop the lock while inline-renaming or when the active tab would remain collapsed below activeHardMin.
     if (lockedWidths && lockedWidths.size > 0 && hasFinitePositiveBudget && !renamingTabId) {
@@ -339,8 +342,12 @@ export class TabStripLayoutAllocator {
           groups:         lockedTotal.groupLayouts,
           overflowTabIds: [],
           hysteresis:     lockedTotal.hysteresis,
+          lockRejected:   false,
         };
       }
+      lockRejected = true;
+    } else if (lockedWidths && lockedWidths.size > 0 && hasFinitePositiveBudget && renamingTabId) {
+      lockRejected = true;
     }
 
     // Seed hysteresis from previous pass (never compacting active/renaming group or iconifying active/renaming/busy/grouped/pinned tabs).
@@ -633,6 +640,7 @@ export class TabStripLayoutAllocator {
       groups: groupLayouts,
       overflowTabIds,
       hysteresis: nextHysteresis,
+      lockRejected,
     };
   }
 

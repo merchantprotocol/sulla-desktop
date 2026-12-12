@@ -193,14 +193,22 @@ describe('HostedTabRenameBridge + InternalTabViewIpc end-to-end rename flow (B1)
 
     const renameHandler = handlers.get('internal-tab-view:rename')!;
 
-    // Without a known conversationId/threadId, bare tabId is not passed to ConversationHistoryModel.updateTitle.
+    // Without a known conversationId/threadId, tab-keyed ConversationHistoryModel row (tabId) is still updated.
     expect(renameHandler({ sender: owner.webContents }, 'chat-released-1', 'Title Without Thread Id')).toBe(true);
-    expect(state.updateTitle).not.toHaveBeenCalled();
+    expect(state.updateTitle).toHaveBeenCalledExactlyOnceWith('chat-released-1', 'Title Without Thread Id');
 
-    // With an explicit conversationId, ConversationHistoryModel.updateTitle receives the real Postgres conversation ID.
+    state.updateTitle.mockClear();
+    // With an explicit conversationId distinct from tabId, BOTH tab-keyed and thread-keyed rows are updated.
     expect(renameHandler({ sender: owner.webContents }, 'chat-released-1', 'Persisted Background Title', 'conv-real-789')).toBe(true);
     expect(manager.tabs.get('chat-released-1').descriptor).toMatchObject({ customTitle: 'Persisted Background Title' });
-    expect(state.updateTitle).toHaveBeenCalledExactlyOnceWith('conv-real-789', 'Persisted Background Title');
+    expect(state.updateTitle).toHaveBeenCalledTimes(2);
+    expect(state.updateTitle).toHaveBeenNthCalledWith(1, 'chat-released-1', 'Persisted Background Title');
+    expect(state.updateTitle).toHaveBeenNthCalledWith(2, 'conv-real-789', 'Persisted Background Title');
+
+    state.updateTitle.mockClear();
+    // When conversationId matches tabId, updateTitle is deduplicated to a single call.
+    expect(renameHandler({ sender: owner.webContents }, 'chat-released-1', 'Deduplicated Title', 'chat-released-1')).toBe(true);
+    expect(state.updateTitle).toHaveBeenCalledExactlyOnceWith('chat-released-1', 'Deduplicated Title');
 
     manager.destroy(owner, 'chat-released-1');
   });

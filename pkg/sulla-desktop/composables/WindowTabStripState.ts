@@ -13,10 +13,9 @@ interface Request {
   onClosed: () => void;
 }
 
-interface HoverRenameRequest {
-  id:     string;
-  rename: (tabId: string, title: string) => void;
-}
+type HoverRenameHandler = (tabId: string, title: string) => void;
+
+const MAX_HOVER_RENAME_ENTRIES = 8;
 
 type ReactiveActivityState = Omit<ChatTabActivitySnapshot, 'detail'>;
 
@@ -26,8 +25,8 @@ export class WindowTabStripState {
   private readonly running = reactive(new Set<string>());
   /** Non-reactive store for volatile streaming statusLine detail so streaming ticks never re-layout tabs. */
   private readonly details = new Map<string, string>();
+  private readonly hoverRenames = new Map<string, HoverRenameHandler>();
   private current?: Request;
-  private hoverRename?: HoverRenameRequest;
   private connected = false;
 
   constructor(
@@ -43,6 +42,7 @@ export class WindowTabStripState {
     this.ipc.on('tab-context-menu:selected', this.onSelected);
     this.ipc.on('tab-context-menu:closed', this.onClosed);
     this.ipc.on('tab-hover:renamed', this.onHoverRenamed);
+    this.ipc.on('tab-hover:closed', this.onHoverClosed);
   }
 
   dispose(): void {
@@ -53,8 +53,13 @@ export class WindowTabStripState {
     this.ipc.removeListener('tab-context-menu:selected', this.onSelected);
     this.ipc.removeListener('tab-context-menu:closed', this.onClosed);
     this.ipc.removeListener('tab-hover:renamed', this.onHoverRenamed);
+    this.ipc.removeListener('tab-hover:closed', this.onHoverClosed);
     if (this.current) this.close(this.current.id);
-    this.hoverRename = undefined;
+    this.clear();
+  }
+
+  clear(): void {
+    this.hoverRenames.clear();
     this.snapshots.clear();
     this.running.clear();
     this.details.clear();
@@ -120,12 +125,33 @@ export class WindowTabStripState {
     this.take(id);
   }
 
-  registerHoverRename(id: string, rename: (tabId: string, title: string) => void): void {
-    this.hoverRename = { id, rename };
+  registerHoverRename(id: string, rename: HoverRenameHandler): void {
+    if (!id) return;
+    this.hoverRenames.delete(id);
+    this.hoverRenames.set(id, rename);
+    while (this.hoverRenames.size > MAX_HOVER_RENAME_ENTRIES) {
+      const oldest = this.hoverRenames.keys().next().value;
+
+      if (oldest === undefined) break;
+      this.hoverRenames.delete(oldest);
+    }
+  }
+
+  unregisterHoverRename(id: string): void {
+    this.hoverRenames.delete(id);
   }
 
   clearHoverRename(id: string): void {
-    if (this.hoverRename?.id === id) this.hoverRename = undefined;
+    this.unregisterHoverRename(id);
+  }
+
+  consumeHoverRename(id: string, tabId: string, title: string): boolean {
+    const rename = this.hoverRenames.get(id);
+
+    if (!rename) return false;
+    this.hoverRenames.delete(id);
+    rename(tabId, title);
+    return true;
   }
 
   private readonly onLocalRunning = (event: Event): void => {
@@ -149,11 +175,14 @@ export class WindowTabStripState {
   };
 
   private readonly onHoverRenamed = (_event: unknown, id: string, tabId: string, title: string): void => {
-    const active = this.hoverRename;
+    if (typeof id !== 'string' || typeof tabId !== 'string' || typeof title !== 'string') return;
+    this.consumeHoverRename(id, tabId, title);
+  };
 
-    if (!active || active.id !== id || typeof tabId !== 'string' || typeof title !== 'string') return;
-    this.hoverRename = undefined;
-    active.rename(tabId, title);
+  private readonly onHoverClosed = (_event: unknown, payload: { id?: string } | string): void => {
+    const id = typeof payload === 'string' ? payload : payload?.id;
+
+    if (typeof id === 'string' && id) this.unregisterHoverRename(id);
   };
 
   private take(id: string): Request | undefined {

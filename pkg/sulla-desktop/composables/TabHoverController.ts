@@ -10,6 +10,7 @@ export class TabHoverController {
   private shownId?:     string;
   private shownTabId?:  string;
   private lastShownId?: string;
+  private editingId?:   string;
 
   constructor(
     private readonly clock: Pick<Window, 'setTimeout' | 'clearTimeout'>,
@@ -25,9 +26,17 @@ export class TabHoverController {
     return this.shownTabId;
   }
 
+  get isEditing(): boolean {
+    return this.editingId !== undefined;
+  }
+
   schedule(readVisibleRequest: () => TabHoverRequest | undefined, tabId?: string): void {
-    // Re-entering the same tab whose hover card is already visible (or being edited) must not
-    // dismiss or rebuild the open card.
+    // Active inline editing on the card must not be disturbed or overwritten by hovering other tabs.
+    if (this.editingId !== undefined) {
+      this.cancelPending();
+      return;
+    }
+    // Re-entering the same tab whose hover card is already visible must not dismiss or rebuild it.
     if (tabId !== undefined && this.shownId !== undefined && this.shownTabId === tabId) {
       this.cancelPending();
       return;
@@ -35,6 +44,7 @@ export class TabHoverController {
     this.cancel(false);
     this.timer = this.clock.setTimeout(() => {
       this.timer = undefined;
+      if (this.editingId !== undefined) return;
       const request = readVisibleRequest();
 
       if (!request) return;
@@ -43,6 +53,35 @@ export class TabHoverController {
       this.lastShownId = request.id;
       this.show(request);
     }, 350);
+  }
+
+  onEditingChanged(requestId: string, editing: boolean): void {
+    if (editing) {
+      if (this.shownId === requestId) {
+        this.editingId = requestId;
+        this.cancelPending();
+      }
+      return;
+    }
+    if (this.editingId === requestId) {
+      this.editingId = undefined;
+    }
+  }
+
+  onClosed(requestId?: string): void {
+    if (requestId === undefined) {
+      this.shownId = undefined;
+      this.shownTabId = undefined;
+      this.lastShownId = undefined;
+      this.editingId = undefined;
+      return;
+    }
+    if (this.editingId === requestId) this.editingId = undefined;
+    if (this.lastShownId === requestId) this.lastShownId = undefined;
+    if (this.shownId === requestId) {
+      this.shownId = undefined;
+      this.shownTabId = undefined;
+    }
   }
 
   /** Cancel only an unshown pre-hover delay so a visible interactive card stays open while moving pointer onto it. */
@@ -60,8 +99,10 @@ export class TabHoverController {
       this.shownId = undefined;
       this.shownTabId = undefined;
       this.lastShownId = undefined;
+      this.editingId = undefined;
       return;
     }
+    if (this.editingId !== undefined) return;
     if (this.shownId !== undefined) {
       this.lastShownId = this.shownId;
       this.hide(this.shownId);

@@ -102,4 +102,60 @@ describe('TabHoverController', () => {
     hover.cancel(true);
     expect(hide).toHaveBeenLastCalledWith('card-a', true);
   });
+
+  it('allows re-hovering the same tab after onClosed(id) fires from main', () => {
+    const { hover, show, hide } = create();
+
+    hover.schedule(() => ({ ...request('card-a-1'), tabId: 'tab-a' }), 'tab-a');
+    vi.advanceTimersByTime(350);
+    expect(show).toHaveBeenCalledTimes(1);
+
+    // Main-side dismissal notifies renderer via tab-hover:closed -> onClosed(id).
+    hover.onClosed('card-a-1');
+    expect(hover.activeId).toBeUndefined();
+    expect(hover.activeTabId).toBeUndefined();
+
+    // Re-hovering the exact same tab A must schedule and emit show again.
+    hover.schedule(() => ({ ...request('card-a-2'), tabId: 'tab-a' }), 'tab-a');
+    vi.advanceTimersByTime(350);
+    expect(hide).not.toHaveBeenCalled();
+    expect(show).toHaveBeenCalledTimes(2);
+    expect(show).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'card-a-2', tabId: 'tab-a' }));
+  });
+
+  it('protects active inline editing from hovering or cancelling on another tab until closed', () => {
+    const { hover, show, hide } = create();
+
+    hover.schedule(() => ({ ...request('card-a'), tabId: 'tab-a' }), 'tab-a');
+    vi.advanceTimersByTime(350);
+    expect(show).toHaveBeenCalledTimes(1);
+
+    hover.onEditingChanged('card-a', true);
+    expect(hover.isEditing).toBe(true);
+
+    // Hovering tab B while editing tab A must not clobber tab A's state or emit show/hide.
+    hover.schedule(() => ({ ...request('card-b'), tabId: 'tab-b' }), 'tab-b');
+    vi.advanceTimersByTime(500);
+    expect(show).toHaveBeenCalledTimes(1);
+    expect(hide).not.toHaveBeenCalled();
+    expect(hover.activeId).toBe('card-a');
+    expect(hover.activeTabId).toBe('tab-a');
+
+    // Non-forced cancel is also ignored during active editing.
+    hover.cancel(false);
+    expect(hide).not.toHaveBeenCalled();
+    expect(hover.activeId).toBe('card-a');
+
+    // Stale close of another id does not clear active edit; matching onClosed resets cleanly.
+    hover.onClosed('unrelated-id');
+    expect(hover.activeId).toBe('card-a');
+    hover.onClosed('card-a');
+    expect(hover.isEditing).toBe(false);
+    expect(hover.activeId).toBeUndefined();
+
+    hover.schedule(() => ({ ...request('card-b'), tabId: 'tab-b' }), 'tab-b');
+    vi.advanceTimersByTime(350);
+    expect(show).toHaveBeenCalledTimes(2);
+    expect(show).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'card-b', tabId: 'tab-b' }));
+  });
 });

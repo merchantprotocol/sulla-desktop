@@ -403,6 +403,79 @@ describe('window tab state with real AgentHeaders', () => {
     expect(rename).toHaveBeenCalledExactlyOnceWith(`browser-${ chat.id }`, 'Renamed Thread');
   });
 
+  it('preserves earlier hover-rename handler by requestId when another request registers or clears, and commits id 1 cleanly', async() => {
+    const { state } = await mountShell(1);
+    const rename1 = vi.fn();
+    const rename2 = vi.fn();
+
+    state.registerHoverRename('req-1', rename1);
+    state.registerHoverRename('req-2', rename2);
+    state.unregisterHoverRename('req-2');
+
+    expect(state.consumeHoverRename('req-1', 'browser-1', 'Kept Title')).toBe(true);
+    expect(rename1).toHaveBeenCalledExactlyOnceWith('browser-1', 'Kept Title');
+    expect(rename2).not.toHaveBeenCalled();
+
+    // Unregistering via tab-hover:closed cleans up unconsumed handlers.
+    state.registerHoverRename('req-3', rename2);
+    ipc.events!.emit('tab-hover:closed', {}, { id: 'req-3' });
+    expect(state.consumeHoverRename('req-3', 'browser-3', 'Should Drop')).toBe(false);
+    expect(rename2).not.toHaveBeenCalled();
+  });
+
+  it('re-shows hover card on same tab after tab-hover:closed and ignores hover on another tab while editing', async() => {
+    const tabA = store.createTab('about:blank', { mode: 'chat', title: 'Tab A' });
+    const tabB = store.createTab('about:blank', { mode: 'chat', title: 'Tab B' });
+    const { root } = await mountShell(1);
+    const scrollEl = root.querySelector<HTMLElement>('.tab-scroll-container')!;
+    const linkA = root.querySelector<HTMLElement>(`[data-tab-id="browser-${ tabA.id }"]`)!;
+    const linkB = root.querySelector<HTMLElement>(`[data-tab-id="browser-${ tabB.id }"]`)!;
+    const scrollRect = DOMRect.fromRect({ x: 0, y: 0, width: 800, height: 44 });
+    const anchorA = DOMRect.fromRect({ x: 10, y: 10, width: 120, height: 30 });
+    const anchorB = DOMRect.fromRect({ x: 140, y: 10, width: 120, height: 30 });
+
+    vi.spyOn(scrollEl, 'getBoundingClientRect').mockReturnValue(scrollRect);
+    for (const [link, anchor] of [[linkA, anchorA], [linkB, anchorB]] as const) {
+      link.style.visibility = 'visible';
+      vi.spyOn(link, 'getClientRects').mockReturnValue(Object.assign([anchor], { item: () => anchor }));
+      vi.spyOn(link, 'getBoundingClientRect').mockReturnValue(anchor);
+    }
+
+    vi.useFakeTimers();
+    try {
+      // 1. Hover tab A -> tab-hover:show fires.
+      linkA.dispatchEvent(new Event('pointerenter'));
+      vi.advanceTimersByTime(350);
+      const firstShow = ipc.send.mock.calls.find(([channel]) => channel === 'tab-hover:show');
+
+      expect(firstShow).toBeDefined();
+      const req1 = firstShow![1].id;
+
+      // 2. While editing tab A, hovering tab B must NOT emit tab-hover:show or hide.
+      ipc.events!.emit('tab-hover:editing-state', {}, { id: req1, editing: true });
+      ipc.send.mockClear();
+      linkB.dispatchEvent(new Event('pointerenter'));
+      vi.advanceTimersByTime(500);
+      expect(ipc.send).not.toHaveBeenCalled();
+
+      // 3. Main commits rename and closes card A -> re-hovering tab A shows again AND rename commits!
+      ipc.events!.emit('tab-hover:renamed', {}, req1, `browser-${ tabA.id }`, 'Updated Tab A');
+      ipc.events!.emit('tab-hover:closed', {}, { id: req1 });
+      await nextTick();
+      expect(store.getTab(tabA.id)?.customTitle).toBe('Updated Tab A');
+
+      ipc.send.mockClear();
+      linkA.dispatchEvent(new Event('pointerenter'));
+      vi.advanceTimersByTime(350);
+      const secondShow = ipc.send.mock.calls.find(([channel]) => channel === 'tab-hover:show');
+
+      expect(secondShow).toBeDefined();
+      expect(secondShow![1].id).not.toBe(req1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('passes real conversationId from agentChat.threadId or chat:tab:<id> when renaming chat tabs', async() => {
     const agentTab = store.createTab('about:blank', {
       mode:      'chat',

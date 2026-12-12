@@ -33,10 +33,16 @@ export class InternalTabViewIpc implements MainProcessIpcStep {
       const result = manager.renameTab(owner(event), tabId, title, conversationId);
 
       if (!result) return false;
-      if (!result.delivered && result.isChat && result.conversationId) {
-        void ConversationHistoryModel.updateTitle(result.conversationId, result.sanitized).catch((err: unknown) => {
-          console.warn('[InternalTabViewIpc] Failed to persist renamed background chat title:', err);
-        });
+      if (!result.delivered && result.isChat) {
+        const ids = result.historyIds?.length
+          ? result.historyIds
+          : (result.conversationId ? [result.conversationId] : []);
+
+        for (const id of new Set(ids)) {
+          void ConversationHistoryModel.updateTitle(id, result.sanitized).catch((err: unknown) => {
+            console.warn('[InternalTabViewIpc] Failed to persist renamed background chat title:', err);
+          });
+        }
       }
       return true;
     });

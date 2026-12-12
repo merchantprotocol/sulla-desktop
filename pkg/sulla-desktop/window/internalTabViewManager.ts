@@ -31,6 +31,7 @@ export interface InternalTabRenameResult {
   sanitized:       string;
   isChat:          boolean;
   conversationId?: string;
+  historyIds?:     string[];
 }
 
 /** Owns one isolated Electron renderer for each mounted internal tab. */
@@ -241,13 +242,14 @@ export class InternalTabViewManager {
 
     if (!tab) {
       // Unopened background tab (not yet activated in this session): the owner's descriptor
-      // already holds customTitle for future activation, and callers may update persisted history
-      // only when a real conversation/thread ID is known.
+      // already holds customTitle for future activation; return both tab-keyed and thread-keyed
+      // ConversationHistoryModel row IDs for best-effort persistence.
       return {
         delivered: false,
         sanitized,
         isChat:    true,
         ...(explicitConversationId ? { conversationId: explicitConversationId } : {}),
+        historyIds: buildHistoryIds(tabId, explicitConversationId),
       };
     }
     if (tab.owner !== owner) return null;
@@ -276,6 +278,7 @@ export class InternalTabViewManager {
       sanitized,
       isChat,
       ...(descriptorConversationId ? { conversationId: descriptorConversationId } : {}),
+      historyIds: buildHistoryIds(tabId, descriptorConversationId),
     };
   }
 
@@ -726,6 +729,10 @@ function normalizeConversationId(value: unknown): string | undefined {
   const trimmed = value.trim();
 
   return trimmed || undefined;
+}
+
+function buildHistoryIds(tabId: string, conversationId?: string): string[] {
+  return conversationId && conversationId !== tabId ? [tabId, conversationId] : [tabId];
 }
 
 function sameActivity(left?: ChatTabActivitySnapshot, right?: ChatTabActivitySnapshot): boolean {

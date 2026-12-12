@@ -768,27 +768,34 @@ function handleHoverRename(tabId: string, nextTitle: string): void {
 }
 
 const popupAnchor = new TabStripPopupAnchor(window);
-let lastRegisteredHoverRenameId: string | undefined;
 const hover = new TabHoverController(
   window,
   request => {
     if (request.renameable && request.tabId) {
-      lastRegisteredHoverRenameId = request.id;
       windowTabStrip.registerHoverRename(request.id, handleHoverRename);
-    } else if (lastRegisteredHoverRenameId) {
-      windowTabStrip.clearHoverRename(lastRegisteredHoverRenameId);
-      lastRegisteredHoverRenameId = undefined;
     }
     ipcRenderer.send('tab-hover:show', request);
   },
   (id, force = false) => {
     if (force) {
-      windowTabStrip.clearHoverRename(id);
-      if (lastRegisteredHoverRenameId === id) lastRegisteredHoverRenameId = undefined;
+      windowTabStrip.unregisterHoverRename(id);
     }
     ipcRenderer.send('tab-hover:hide', id, force);
   },
 );
+
+function onTabHoverClosed(_event: unknown, payload: { id?: string } | string): void {
+  const id = typeof payload === 'string' ? payload : payload?.id;
+  const closedId = typeof id === 'string' && id ? id : undefined;
+
+  hover.onClosed(closedId);
+  if (closedId) windowTabStrip.unregisterHoverRename(closedId);
+}
+
+function onTabHoverEditingState(_event: unknown, payload: { id?: string; editing?: boolean }): void {
+  if (!payload || typeof payload.id !== 'string' || typeof payload.editing !== 'boolean') return;
+  hover.onEditingChanged(payload.id, payload.editing);
+}
 let contextMenuId: string | undefined;
 
 function scheduleTabHover(event: PointerEvent, tab: HeaderTab): void {
@@ -1063,6 +1070,8 @@ onMounted(() => {
   _onMoreAction = handleMoreMenuAction;
   _onMoreFetchHist = handleMoreMenuFetchHistory;
   _mountIpcListeners();
+  ipcRenderer.on('tab-hover:closed', onTabHoverClosed);
+  ipcRenderer.on('tab-hover:editing-state', onTabHoverEditingState);
 
   // Recalculate flexible tab widths and group compaction when the available bar width changes.
   const el = getScrollEl();
@@ -1111,6 +1120,8 @@ onUnmounted(() => {
     resizeTransitionTimer = undefined;
   }
   _unmountIpcListeners();
+  ipcRenderer.removeListener('tab-hover:closed', onTabHoverClosed);
+  ipcRenderer.removeListener('tab-hover:editing-state', onTabHoverEditingState);
 
   if (scrollObserver) {
     scrollObserver.disconnect();
@@ -1496,6 +1507,13 @@ const tabStripAllocation = computed(() => {
 });
 
 const tabStripLayout = computed(() => new Map(tabStripAllocation.value.groups.map(layout => [layout.id, layout])));
+
+watch(
+  () => tabStripAllocation.value.lockRejected,
+  (rejected) => {
+    if (rejected) rapidCloseLock.unlock();
+  },
+);
 const overflowTabIdSet = computed(() => new Set(tabStripAllocation.value.overflowTabIds));
 const stripOverflowTabs = computed(() =>
   tabStripAllocation.value.overflowTabIds
@@ -1698,12 +1716,12 @@ function captureRenderedTabWidths(): Map<string, number> {
 }
 
 function onCloseTabClick(tab: HeaderTab, _event?: MouseEvent): void {
-  void closeAnyTab(tab, true);
+  void closeAnyTab(tab, 'button');
 }
 
-async function closeAnyTab(tab: HeaderTab, fromMouse = false) {
+async function closeAnyTab(tab: HeaderTab, closeSource: 'button' | 'middle' | false = false) {
   if (!tab.browserId) return;
-  if (fromMouse) {
+  if (closeSource) {
     const isRenderedInStrip = (candidate: HeaderTab): boolean => {
       if (candidate.pinned || overflowTabIdSet.value.has(candidate.id)) return false;
       const groupId = tabGroupModel.getGroupIdForTab(candidate.id);
@@ -1718,7 +1736,7 @@ async function closeAnyTab(tab: HeaderTab, fromMouse = false) {
       .filter(candidate => candidate.closeable && isRenderedInStrip(candidate) && !tabIsIconOnly(candidate.id))
       .map(candidate => candidate.id);
 
-    rapidCloseLock.onMouseClose(tab.id, renderedCloseableIds, captureRenderedTabWidths(), visibleLockableIds);
+    rapidCloseLock.onMouseClose(tab.id, renderedCloseableIds, captureRenderedTabWidths(), visibleLockableIds, closeSource);
   } else {
     rapidCloseLock.unlock();
   }
@@ -2078,7 +2096,7 @@ function cancelCurrentDrag(): void {
 
 function onAuxClick(e: MouseEvent, tab: HeaderTab) {
   if (e.button === 1 && tab.closeable) {
-    void closeAnyTab(tab, true);
+    void closeAnyTab(tab, 'middle');
   }
 }
 

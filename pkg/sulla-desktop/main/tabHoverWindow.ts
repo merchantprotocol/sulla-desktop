@@ -11,6 +11,7 @@ import { TabHoverCursorWatch, type TabHoverRect } from './TabHoverCursorWatch';
 import { TAB_STRIP_POPUP_PALETTE_TOKENS, sanitizeTabTitle, type TabHoverRequest } from '@pkg/shared/TabStripPopup';
 
 const BLUR_DISMISS_DELAY_MS = 40;
+const EDIT_BLUR_DISMISS_DELAY_MS = 150;
 const MIN_POPUP_HEIGHT = 60;
 const MAX_POPUP_HEIGHT = 280;
 
@@ -168,6 +169,7 @@ export class TabHoverWindow {
 
     if (height < 1) return;
     const hover = existing ?? this.create(owner);
+    const replacedId = hover.requestId && hover.requestId !== request.id ? hover.requestId : undefined;
 
     this.cancelBlurDismiss(hover);
     hover.cursorWatch.stop();
@@ -175,6 +177,7 @@ export class TabHoverWindow {
     hover.tabId = request.tabId;
     hover.renameable = Boolean(request.renameable && request.tabId);
     hover.editing = false;
+    if (replacedId) this.sendToOwner(owner, 'tab-hover:closed', { id: replacedId });
     try {
       await hover.ready;
     } catch {
@@ -225,7 +228,7 @@ export class TabHoverWindow {
 
     if (hover?.requestId !== requestId) return;
     if (hover.editing && !force) return;
-    this.clear(hover, true);
+    this.clear(hover, { restoreOwnerFocus: true });
   }
 
   resize(sender: WebContents, requestId: string, rawHeight: unknown): void {
@@ -257,30 +260,36 @@ export class TabHoverWindow {
     const hover = this.findByPopupSender(sender, requestId);
 
     if (!hover || !hover.renameable) return;
-    hover.editing = Boolean(editing);
+    const nextEditing = Boolean(editing);
+
+    hover.editing = nextEditing;
     if (hover.editing) this.cancelBlurDismiss(hover);
     hover.cursorWatch.setPaused(hover.editing);
     if (hover.editing && !hover.popup.isDestroyed()) hover.popup.focus();
+    this.sendToOwner(hover.owner, 'tab-hover:editing-state', { id: requestId, editing: nextEditing });
   }
 
   rename(sender: WebContents, requestId: string, rawTitle: string): void {
     const hover = this.findByPopupSender(sender, requestId);
 
     if (!hover || !hover.renameable || !hover.tabId) return;
+    this.cancelBlurDismiss(hover);
     const sanitized = sanitizeTabTitle(rawTitle);
     const { owner, tabId } = hover;
 
-    this.clear(hover, true);
-    if (!sanitized) return;
-    if (!owner.isDestroyed() && !owner.webContents.isDestroyed() && owner.webContents.isCrashed?.() !== true) {
-      owner.webContents.send('tab-hover:renamed', requestId, tabId, sanitized);
+    this.clear(hover, { restoreOwnerFocus: true, emitClosed: false });
+    if (sanitized) {
+      this.sendToOwner(owner, 'tab-hover:renamed', requestId, tabId, sanitized);
     }
+    this.sendToOwner(owner, 'tab-hover:closed', { id: requestId });
   }
 
   dismiss(sender: WebContents, requestId: string): void {
     const hover = this.findByPopupSender(sender, requestId);
 
-    if (hover) this.clear(hover, true);
+    if (!hover) return;
+    this.cancelBlurDismiss(hover);
+    this.clear(hover, { restoreOwnerFocus: true });
   }
 
   private findByPopupSender(sender: WebContents, requestId: string): HoverWindow | undefined {
@@ -314,7 +323,7 @@ export class TabHoverWindow {
       if (hover.renameable && hover.popupBounds && pointInRect(screen.getCursorScreenPoint(), hover.popupBounds)) {
         return;
       }
-      this.clear(hover, false);
+      this.clear(hover, { restoreOwnerFocus: false });
     }, BLUR_DISMISS_DELAY_MS);
   }
 
@@ -323,17 +332,31 @@ export class TabHoverWindow {
     const expectedId = hover.requestId;
 
     if (!expectedId) return;
+    // Give the popup renderer's blur -> tab-hover:rename IPC enough margin under load before fallback clear.
+    const delayMs = hover.editing ? EDIT_BLUR_DISMISS_DELAY_MS : BLUR_DISMISS_DELAY_MS;
+
     hover.blurDismissTimer = this.delayClock.setTimeout(() => {
       hover.blurDismissTimer = undefined;
       if (hover.requestId !== expectedId) return;
       if (!hover.popup.isDestroyed() && hover.popup.isFocused()) return;
       if (hover.editing || hover.owner.isDestroyed() || !hover.owner.isFocused()) {
-        this.clear(hover, false);
+        this.clear(hover, { restoreOwnerFocus: false });
       }
-    }, BLUR_DISMISS_DELAY_MS);
+    }, delayMs);
   }
 
-  private clear(hover: HoverWindow, restoreOwnerFocus = false): void {
+  private sendToOwner(owner: BrowserWindow, channel: string, ...args: unknown[]): void {
+    if (!owner.isDestroyed() && !owner.webContents.isDestroyed() && owner.webContents.isCrashed?.() !== true) {
+      owner.webContents.send(channel, ...args);
+    }
+  }
+
+  private clear(
+    hover: HoverWindow,
+    options: { restoreOwnerFocus?: boolean; emitClosed?: boolean } = {},
+  ): void {
+    const { restoreOwnerFocus = false, emitClosed = true } = options;
+    const closedId = hover.requestId;
     const wasPopupFocused = !hover.popup.isDestroyed() && hover.popup.isFocused();
 
     this.cancelBlurDismiss(hover);
@@ -348,6 +371,9 @@ export class TabHoverWindow {
     if (!hover.popup.isDestroyed() && hover.popup.isVisible()) hover.popup.hide();
     if (restoreOwnerFocus && wasPopupFocused && !hover.owner.isDestroyed() && hover.owner.isVisible()) {
       hover.owner.focus();
+    }
+    if (emitClosed && closedId) {
+      this.sendToOwner(hover.owner, 'tab-hover:closed', { id: closedId });
     }
   }
 
@@ -397,7 +423,11 @@ export class TabHoverWindow {
       owner,
       popup,
       ready:       popup.loadFile(path.join(app.getAppPath(), ...assets, 'tab-hover.html')),
-      cursorWatch: this.createCursorWatch(() => this.clear(hover)),
+      cursorWatch: this.createCursorWatch(() => {
+        const restoreFocus = !popup.isDestroyed() && popup.isFocused();
+
+        this.clear(hover, { restoreOwnerFocus: restoreFocus });
+      }),
       childStops:  [],
       renameable:  false,
       editing:     false,
