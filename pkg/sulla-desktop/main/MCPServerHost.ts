@@ -458,7 +458,25 @@ export class MCPServerHost {
           timeoutMs: z.number().optional().describe('Legacy compatibility field. Questions no longer expire while waiting for the user.'),
         },
       },
-      async ({ questions, resolveAnsweredInChat }, extra: { signal?: AbortSignal }) => {
+      async (
+        { questions, resolveAnsweredInChat }: {
+          questions?: Array<{
+            question:     string;
+            header?:      string;
+            multiSelect?: boolean;
+            task?:        boolean;
+            command?:     string;
+            freeText?:    boolean;
+            options?:     Array<{ label: string; description?: string }>;
+          }>;
+          resolveAnsweredInChat?: {
+            decisionId:    string;
+            answerSummary?: string;
+            answers?:       Array<{ question: string; selected: string[] }>;
+          };
+        },
+        extra: { signal?: AbortSignal },
+      ) => {
         // The claude-code MCP path bypasses BaseNode's in-loop tool filtering,
         // so honor the calling agent's allowlist here. `exec` grants the full
         // CLI catalog (including meta/ask_user_question), so an equivalent

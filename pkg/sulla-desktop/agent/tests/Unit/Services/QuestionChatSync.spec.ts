@@ -124,6 +124,13 @@ class QuestionChatSyncFixture {
     this.service.subscribe(record => this.changed.push(record));
   }
 
+  async addAgentJobTask(jobId: string, taskIndex: number, threadId: string): Promise<void> {
+    await this.database!.query(
+      'INSERT INTO agent_job_tasks (job_id, task_index, thread_id) VALUES ($1, $2, $3)',
+      [jobId, taskIndex, threadId],
+    );
+  }
+
   async addConversation(id: string, threadId: string, opts: { deleted?: boolean } = {}): Promise<void> {
     await this.database!.query(
       'INSERT INTO conversation_history (id, thread_id, deleted_at) VALUES ($1, $2, $3)',
@@ -247,7 +254,7 @@ describe('QuestionChatSync (PGlite repository + DecisionService)', () => {
     });
     const legacyCard = makeQuestion({
       id:      'q-legacy',
-      payload: { answerRoute: 'inbox', askerJobId: 'job-1', askerTaskIndex: '0' },
+      payload: { answerRoute: 'inbox' },
     });
     await fx.insertDecision(card);
     await fx.insertDecision(legacyCard);
@@ -419,6 +426,26 @@ describe('QuestionChatSync (PGlite repository + DecisionService)', () => {
       { label: 'asker-ended', record: makeQuestion({ id: 'c-ended', createdAt: baseTime, status: 'expired', expiredReason: 'asker_ended' }) },
       { label: 'supersededBy', record: makeQuestion({ id: 'c-superseded', createdAt: baseTime, supersededBy: 'q-newer' }) },
       { label: 'late-answer-delivered', record: makeQuestion({ id: 'c-late-delivered', createdAt: baseTime, payload: { answerRoute: 'inbox', askedVia: 'ask_user_question', lateAnswerDelivered: 'true' } }) },
+      { label: 'delegated-asker-job-id', record: makeQuestion({ id: 'c-asker-job', createdAt: baseTime, payload: { answerRoute: 'inbox', askedVia: 'ask_user_question', askerJobId: 'job-1', askerTaskIndex: '0' } }) },
+      { label: 'legacy-delegated-asker-job-id', record: makeQuestion({ id: 'c-legacy-asker-job', createdAt: baseTime, payload: { answerRoute: 'inbox', askerJobId: 'job-1', askerTaskIndex: '0' } }) },
+      { label: 'requested-by-job-id', record: makeQuestion({ id: 'c-req-by-job', createdAt: baseTime, requestedBy: { agentId: 'worker', jobId: 'job-2', taskIndex: 0 } }) },
+      {
+        label:  'agent-routed-chain',
+        record: makeQuestion({
+          id:        'c-agent-route',
+          createdAt: baseTime,
+          route:     {
+            authority:   'any',
+            chain:       [
+              { threadId: 'parent-thread', channel: 'sulla-desktop', agentId: 'orchestrator', kind: 'agent' },
+              { threadId: 'thread-1', channel: 'sulla-desktop', agentId: 'human', kind: 'human' },
+            ],
+            holderIndex: 0,
+            holderSince: baseTime,
+            history:     [],
+          },
+        }),
+      },
     ];
 
     for (const item of ineligible) {
@@ -598,5 +625,94 @@ describe('QuestionChatSync (PGlite repository + DecisionService)', () => {
       replySpy.mockRestore();
       warn.mockRestore();
     }
+  });
+
+  it('refuses delegated worker questions and hydrated orchestrator/brief user rows across both Mechanism 1 and Mechanism 2', async() => {
+    // risk: authority bypass — delegated agent-job hydration writes task briefs and orchestrator messages as role='user'; delegated threads/questions must never settle as answered in chat.
+    const delegatedThread = 'worker-thread-1';
+    await fx.addConversation(delegatedThread, delegatedThread);
+    await fx.addAgentJobTask('job-delegated-1', 0, delegatedThread);
+
+    const t0 = Date.now() - 20_000;
+    const delegatedCard = makeQuestion({
+      id:             'q-delegated-full',
+      conversationId: delegatedThread,
+      createdAt:      t0,
+      requestedBy:    { agentId: 'quick-fixer', jobId: 'job-delegated-1', taskIndex: 0 },
+      payload:        { answerRoute: 'inbox', askedVia: 'ask_user_question', askerJobId: 'job-delegated-1', askerTaskIndex: '0' },
+      route:          {
+        authority:   'any',
+        chain:       [
+          { threadId: 'parent-thread', channel: 'sulla-desktop', agentId: 'coding-manager', jobId: 'job-delegated-1', taskIndex: 0, kind: 'agent' },
+          { threadId: 'root-human-thread', channel: 'sulla-desktop', agentId: 'human', kind: 'human' },
+        ],
+        holderIndex: 0,
+        holderSince: t0,
+        history:     [],
+      },
+    });
+    // Also seed a bare card in the same delegated thread without route/askerJobId to verify DB-level agent_job_tasks defense-in-depth.
+    const bareInDelegatedThread = makeQuestion({
+      id:             'q-delegated-thread-only',
+      conversationId: delegatedThread,
+      createdAt:      t0 + 100,
+    });
+    await fx.insertDecision(delegatedCard);
+    await fx.insertDecision(bareInDelegatedThread);
+
+    // Hydrated orchestrator / task brief row persisted as ordinary role='user', kind='user' by PersonaAdapter.acknowledgeAndHydrateAgentTab.
+    await fx.addMessage({
+      id:             'agent-tab-snapshot-contract-1-0',
+      conversationId: delegatedThread,
+      role:           'user',
+      content:        '[Message from orchestrator] Proceed with R2 fixes.',
+      kind:           'user',
+      payload:        { id: 'agent-tab-snapshot-contract-1-0', kind: 'user', createdAt: t0 + 5_000 },
+      createdAtMs:    t0 + 5_000,
+    });
+
+    // Defense-in-depth: hasHumanReplyAfter itself returns false on delegated agent-job threads.
+    expect(await fx.chatSyncRepo.hasHumanReplyAfter(delegatedThread, t0)).toBe(false);
+
+    // Mechanism 1 must refuse both the routed delegated card and the bare card in the delegated thread.
+    const m1Delegated = await fx.service.resolveQuestionInChat(delegatedThread, {
+      decisionId:    delegatedCard.id,
+      answerSummary: 'Proceed',
+    });
+    expect(m1Delegated.settled).toBe(false);
+    expect(m1Delegated.reason).toContain('Delegated agent questions');
+
+    const m1Bare = await fx.service.resolveQuestionInChat(delegatedThread, {
+      decisionId:    bareInDelegatedThread.id,
+      answerSummary: 'Proceed',
+    });
+    expect(m1Bare.settled).toBe(false);
+
+    // Repository settleQuestionInChat must also refuse directly.
+    const directSettle = await fx.chatSyncRepo.settleQuestionInChat({
+      id:             bareInDelegatedThread.id,
+      conversationId: delegatedThread,
+      answers:        [{ question: 'Which option?', selected: ['Option A'] }],
+      settledAt:      Date.now(),
+      payloadPatch:   { answeredInChat: true },
+    });
+    expect(directSettle).toBeUndefined();
+
+    // Repository findOpenPlainQuestionsBefore must exclude delegated cards and delegated threads.
+    expect(await fx.chatSyncRepo.findOpenPlainQuestionsBefore(delegatedThread, Date.now(), 'q-new')).toEqual([]);
+
+    // Mechanism 2 (follow-up requestQuestion in the delegated thread) must leave both cards open.
+    await fx.service.requestQuestion({
+      conversationId: delegatedThread,
+      channel:        'sulla-desktop',
+      title:          'Follow-up worker question?',
+      questions:      [{ question: 'Follow-up worker question?', options: [{ label: 'Yes' }] }],
+      payload:        { askedVia: 'ask_user_question' },
+    });
+
+    expect((await fx.readDecision(delegatedCard.id))?.status).toBe('pending');
+    expect((await fx.readDecision(delegatedCard.id))?.answeredBy).toBeUndefined();
+    expect((await fx.readDecision(bareInDelegatedThread.id))?.status).toBe('pending');
+    expect((await fx.readDecision(bareInDelegatedThread.id))?.answeredBy).toBeUndefined();
   });
 });

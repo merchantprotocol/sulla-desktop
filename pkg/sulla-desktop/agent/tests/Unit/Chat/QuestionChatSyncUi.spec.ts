@@ -335,7 +335,7 @@ describe('Question card chat-sync UI & bidirectional sync', () => {
     };
     const aDismiss: ToolApprovalMessage = {
       id: asMessageId('m-a-dismiss'), kind: 'tool_approval', createdAt: 102, approvalId: 'a-dismiss',
-      toolName: 'exec', command: 'ls', reason: 'test', decision: 'pending',
+      command: 'ls', reason: 'test', decision: 'pending',
     };
     controller.appendMessage(qDismiss);
     controller.appendMessage(qAnswered);

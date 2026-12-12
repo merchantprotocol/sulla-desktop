@@ -27,6 +27,40 @@ export interface QuestionChatSyncStore {
  * answered in chat without writing duplicate inbox or transcript rows.
  */
 export class QuestionChatSyncRepository implements QuestionChatSyncStore {
+  private static readonly ELIGIBLE_PLAIN_QUESTION_PREDICATES = `
+    record->>'kind' = 'question'
+    AND record#>>'{payload,answerRoute}' = 'inbox'
+    AND (
+      record#>>'{payload,askedVia}' = 'ask_user_question'
+      OR (COALESCE(record->'payload', '{}'::jsonb) - 'answerRoute') = '{}'::jsonb
+    )
+    AND status IN ('pending', 'deferred')
+    AND COALESCE(record->>'attention', 'active') NOT IN ('answered', 'dismissed')
+    AND COALESCE(record->>'expiredReason', '') <> 'asker_ended'
+    AND NOT (record ? 'supersededBy')
+    AND COALESCE(record#>>'{payload,lateAnswerDelivered}', 'false') <> 'true'
+    AND COALESCE(record#>>'{payload,task}', 'false') <> 'true'
+    AND NULLIF(COALESCE(record#>>'{payload,filesPublishRequestId}', ''), '') IS NULL
+    AND NOT (COALESCE(record->'payload', '{}'::jsonb) ? 'publishBatch')
+    AND NOT EXISTS (
+      SELECT 1
+      FROM jsonb_array_elements(COALESCE(record->'questions', '[]'::jsonb)) q
+      WHERE COALESCE(q->>'task', 'false') = 'true'
+    )
+    AND NULLIF(COALESCE(record#>>'{payload,askerJobId}', ''), '') IS NULL
+    AND NULLIF(COALESCE(record#>>'{requestedBy,jobId}', ''), '') IS NULL
+    AND NOT EXISTS (
+      SELECT 1
+      FROM jsonb_array_elements(COALESCE(record#>'{route,chain}', '[]'::jsonb)) entry
+      WHERE entry->>'kind' = 'agent'
+    )
+    AND NOT EXISTS (
+      SELECT 1
+      FROM agent_job_tasks t
+      WHERE t.thread_id = record->>'conversationId'
+    )
+  `;
+
   constructor(private readonly client: DecisionQueryClient) {}
 
   async hasHumanReplyAfter(threadId: string, afterMs: number): Promise<boolean> {
@@ -35,13 +69,17 @@ export class QuestionChatSyncRepository implements QuestionChatSyncStore {
     //  1. Renderer ConversationThreadStore.threadStateToRows (<conv>:user_<sendId>, meta='{}', source=NULL)
     //  2. DecisionAnswerRepository (<conv>:user_decision-answer:<id>, payload.id='user_decision-answer:<id>')
     //  3. MessageDispatcher decision_follow_up rows (...decision-follow-up...)
-    // Exclude decision-answer and decision-follow-up synthetic ids so only genuine human replies match.
+    //  4. Delegated agent-tab hydration (PersonaAdapter.acknowledgeAndHydrateAgentTab writes task briefs
+    //     and orchestrator messages as ordinary role='user', kind='user' rows in delegated threads)
+    // Exclude decision-answer/decision-follow-up synthetic ids AND delegated agent-job threads
+    // (present in agent_job_tasks) so only genuine human replies match.
     const rows = await this.client.query<{ matched: number }>(`
       SELECT 1 AS matched
       FROM conversation_messages m
       JOIN conversation_history ch ON ch.id = m.conversation_id
       WHERE (ch.id = $1 OR ch.thread_id = $1)
         AND ch.deleted_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM agent_job_tasks t WHERE t.thread_id = $1)
         AND m.role = 'user'
         AND m.deleted_at IS NULL
         AND (m.kind IS NULL OR m.kind = 'user')
@@ -88,26 +126,8 @@ export class QuestionChatSyncRepository implements QuestionChatSyncStore {
           ),
           updated_at = NOW()
       WHERE id = $1
-        AND record->>'kind' = 'question'
         AND record->>'conversationId' = $2
-        AND record#>>'{payload,answerRoute}' = 'inbox'
-        AND (
-          record#>>'{payload,askedVia}' = 'ask_user_question'
-          OR (COALESCE(record->'payload', '{}'::jsonb) - 'answerRoute' - 'askerJobId' - 'askerTaskIndex') = '{}'::jsonb
-        )
-        AND status IN ('pending', 'deferred')
-        AND COALESCE(record->>'attention', 'active') NOT IN ('answered', 'dismissed')
-        AND COALESCE(record->>'expiredReason', '') <> 'asker_ended'
-        AND NOT (record ? 'supersededBy')
-        AND COALESCE(record#>>'{payload,lateAnswerDelivered}', 'false') <> 'true'
-        AND COALESCE(record#>>'{payload,task}', 'false') <> 'true'
-        AND NULLIF(COALESCE(record#>>'{payload,filesPublishRequestId}', ''), '') IS NULL
-        AND NOT (COALESCE(record->'payload', '{}'::jsonb) ? 'publishBatch')
-        AND NOT EXISTS (
-          SELECT 1
-          FROM jsonb_array_elements(COALESCE(record->'questions', '[]'::jsonb)) q
-          WHERE COALESCE(q->>'task', 'false') = 'true'
-        )
+        AND ${ QuestionChatSyncRepository.ELIGIBLE_PLAIN_QUESTION_PREDICATES }
       RETURNING record
     `, [
       params.id,
@@ -130,28 +150,10 @@ export class QuestionChatSyncRepository implements QuestionChatSyncStore {
     const rows = await this.client.query<{ record: DecisionRecord }>(`
       SELECT record
       FROM human_decisions
-      WHERE record->>'kind' = 'question'
-        AND record->>'conversationId' = $1
+      WHERE record->>'conversationId' = $1
         AND id <> $3
         AND (record->>'createdAt')::bigint < $2::bigint
-        AND record#>>'{payload,answerRoute}' = 'inbox'
-        AND (
-          record#>>'{payload,askedVia}' = 'ask_user_question'
-          OR (COALESCE(record->'payload', '{}'::jsonb) - 'answerRoute' - 'askerJobId' - 'askerTaskIndex') = '{}'::jsonb
-        )
-        AND status IN ('pending', 'deferred')
-        AND COALESCE(record->>'attention', 'active') NOT IN ('answered', 'dismissed')
-        AND COALESCE(record->>'expiredReason', '') <> 'asker_ended'
-        AND NOT (record ? 'supersededBy')
-        AND COALESCE(record#>>'{payload,lateAnswerDelivered}', 'false') <> 'true'
-        AND COALESCE(record#>>'{payload,task}', 'false') <> 'true'
-        AND NULLIF(COALESCE(record#>>'{payload,filesPublishRequestId}', ''), '') IS NULL
-        AND NOT (COALESCE(record->'payload', '{}'::jsonb) ? 'publishBatch')
-        AND NOT EXISTS (
-          SELECT 1
-          FROM jsonb_array_elements(COALESCE(record->'questions', '[]'::jsonb)) q
-          WHERE COALESCE(q->>'task', 'false') = 'true'
-        )
+        AND ${ QuestionChatSyncRepository.ELIGIBLE_PLAIN_QUESTION_PREDICATES }
       ORDER BY (record->>'createdAt')::bigint ASC, id ASC
     `, [conversationId, Math.trunc(beforeCreatedAt), excludeId]);
     return rows.map(row => row.record);

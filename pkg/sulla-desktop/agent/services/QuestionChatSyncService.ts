@@ -37,8 +37,6 @@ export interface QuestionChatSyncCallbacks {
 export class QuestionChatSyncService {
   private static readonly LEGACY_ASK_USER_QUESTION_PAYLOAD_KEYS: ReadonlySet<string> = new Set([
     'answerRoute',
-    'askerJobId',
-    'askerTaskIndex',
   ]);
 
   constructor(
@@ -48,13 +46,23 @@ export class QuestionChatSyncService {
     private readonly clock: { now(): number } = { now: () => Date.now() },
   ) {}
 
-  isPlainNonTaskQuestion(record: Pick<DecisionRecord, 'kind' | 'questions' | 'payload'> | null | undefined): boolean {
+  private isDelegatedOrRoutedQuestion(record: Pick<DecisionRecord, 'payload' | 'route' | 'requestedBy'>): boolean {
+    const askerJobId = record.payload?.askerJobId;
+    if (typeof askerJobId === 'string' ? askerJobId.trim().length > 0 : Boolean(askerJobId)) return true;
+    const requestedJobId = record.requestedBy?.jobId;
+    if (typeof requestedJobId === 'string' ? requestedJobId.trim().length > 0 : Boolean(requestedJobId)) return true;
+    if (record.route?.chain?.some(entry => entry.kind === 'agent')) return true;
+    return false;
+  }
+
+  isPlainNonTaskQuestion(record: Pick<DecisionRecord, 'kind' | 'questions' | 'payload' | 'route' | 'requestedBy'> | null | undefined): boolean {
     if (!record || record.kind !== 'question') return false;
     const payload = record.payload;
     if (!payload || payload.answerRoute !== 'inbox') return false;
     if (payload.task === true) return false;
     if (payload.filesPublishRequestId || payload.publishBatch) return false;
     if (record.questions?.some(question => question?.task === true)) return false;
+    if (this.isDelegatedOrRoutedQuestion(record)) return false;
     if (payload.askedVia === 'ask_user_question') return true;
     return Object.keys(payload).every(key => QuestionChatSyncService.LEGACY_ASK_USER_QUESTION_PAYLOAD_KEYS.has(key));
   }
@@ -87,6 +95,9 @@ export class QuestionChatSyncService {
     }
     if (record.payload?.task === true || record.questions?.some(question => question?.task === true)) {
       return { settled: false, reason: 'Human-action task cards cannot be resolved from chat; the human must confirm completion on the card.' };
+    }
+    if (this.isDelegatedOrRoutedQuestion(record)) {
+      return { settled: false, reason: 'Delegated agent questions routed through an agent hierarchy cannot be resolved from chat.' };
     }
     if (!this.isPlainNonTaskQuestion(record)) {
       return { settled: false, reason: 'Only plain ask_user_question cards can be resolved from chat.' };
