@@ -49,7 +49,10 @@ key never overwrites the existing row; dependent source rows are quarantined.
 If a concurrent write changes a preflight result, the sink must abort the whole
 transaction so a retry can reconcile again. Rollback iterates only that run's
 ownership ledger and makes an imported row ineligible only while its value hash
-is unchanged; changed or writer-owned rows are preserved.
+is unchanged; changed or writer-owned rows are preserved, including a
+writer-origin touch that leaves the value hash unchanged. Replaying the same
+source after rollback is rejected rather than silently reactivating rows; any
+future reactivation path requires an explicit protocol.
 
 This branch does not yet provide a concrete target adapter or the required
 behavioral tests. Until both exist and pass against a synthetic rehearsal store,

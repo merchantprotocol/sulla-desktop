@@ -52,6 +52,9 @@ export class V7OfflineReplayService {
       if (latest?.state === 'incomplete') {
         throw new Error(`Replay ${latest.replayId} is incomplete; refusing a second writer`);
       }
+      if (latest?.state === 'rolled_back') {
+        throw new Error('This source digest was rolled back; refusing to reactivate it implicitly');
+      }
 
       const replayId = await tx.createRun(this.metadata(source, plan));
       let insertedRows = 0;
