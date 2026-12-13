@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { V7MemoryOutputUnwrapper } from './V7MemoryOutputUnwrapper';
+
 import type {
   DreamBatch, DreamContext, DreamWriteEvidence, DreamWriteItem, ValidatedDreamWrite,
 } from './V7Dreamer';
@@ -81,10 +83,7 @@ export class DreamOutputValidator {
   }
 
   private parse(response: string): unknown {
-    const trimmed = response.trim();
-    const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
-
-    return JSON.parse(fenced?.[1] ?? trimmed);
+    return JSON.parse(V7MemoryOutputUnwrapper.unwrap(response));
   }
 
   private asRecord(value: unknown, label: string): Record<string, unknown> {

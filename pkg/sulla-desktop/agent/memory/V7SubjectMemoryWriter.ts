@@ -5,6 +5,7 @@
 
 import { postgresClient } from '../database/PostgresClient';
 import { CheckinIdentity } from './CheckinIdentity';
+import { V7MemoryOutputUnwrapper } from './V7MemoryOutputUnwrapper';
 
 const SOURCES = new Set(['user', 'model', 'software', 'observed']);
 const SENTIMENTS = new Set([
@@ -138,10 +139,7 @@ export async function buildV7ElephantContext(
 }
 
 function parseOutput(response: string): unknown {
-  const trimmed = response.trim();
-  const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
-
-  return JSON.parse(fenced?.[1] ?? trimmed);
+  return JSON.parse(V7MemoryOutputUnwrapper.unwrap(response));
 }
 
 function asRecord(value: unknown, label: string): Record<string, unknown> {

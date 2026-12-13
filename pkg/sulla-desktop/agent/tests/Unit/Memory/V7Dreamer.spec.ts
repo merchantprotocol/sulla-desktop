@@ -224,6 +224,11 @@ describe('DreamOutputValidator', () => {
     // risk: data accuracy — "nothing durable" is a valid outcome, not an error
     expect(validator.validate('```json\n{"items":[]}\n```', batch, CONTEXT, NOW)).toEqual({ items: [], evidence: [] });
   });
+
+  it('unwraps <AGENT_DONE> tags around valid JSON replies', () => {
+    expect(validator.validate('<AGENT_DONE>\n{"items":[]}\n</AGENT_DONE>', batch, CONTEXT, NOW)).toEqual({ items: [], evidence: [] });
+    expect(validator.validate(`<AGENT_DONE>\n\`\`\`json\n${ GOOD_REPLY }\n\`\`\`\n</AGENT_DONE>`, batch, CONTEXT, NOW).items).toHaveLength(1);
+  });
 });
 
 

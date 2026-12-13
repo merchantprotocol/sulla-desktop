@@ -36,8 +36,15 @@ export interface SubconsciousWriterGateOptions {
   now?:           () => number;
 }
 
+export type WriterGatePriority = 'high' | 'normal';
+
+export interface WriterGateRunOptions {
+  priority?: WriterGatePriority;
+}
+
 interface Waiter {
   enqueuedAt: number;
+  priority:   WriterGatePriority;
   start:      () => void;
   reject:     (error: WriterGateRejectedError) => void;
 }
@@ -58,8 +65,8 @@ export class SubconsciousWriterGate {
   }
 
   /** Runs `task` once a slot is free; rejects if it is dropped or expires while queued. */
-  async run<T>(task: () => Promise<T>): Promise<T> {
-    await this.acquire();
+  async run<T>(task: () => Promise<T>, options: WriterGateRunOptions = {}): Promise<T> {
+    await this.acquire(options.priority ?? 'normal');
     try {
       return await task();
     } finally {
@@ -71,7 +78,7 @@ export class SubconsciousWriterGate {
     return { active: this.active, waiting: this.waiters.length };
   }
 
-  private acquire(): Promise<void> {
+  private acquire(priority: WriterGatePriority): Promise<void> {
     this.expireStale();
     if (this.active < this.maxConcurrent) {
       this.active++;
@@ -79,15 +86,27 @@ export class SubconsciousWriterGate {
     }
     return new Promise<void>((resolve, reject) => {
       if (this.waiters.length >= this.maxQueue) {
-        const oldest = this.waiters.shift();
-        if (oldest) oldest.reject(new WriterGateRejectedError('dropped', this.now() - oldest.enqueuedAt));
+        // Evict the oldest normal-priority waiter first so high-priority
+        // callers (hourly Dreamer) aren't displaced by per-turn writer bursts.
+        const evictIndex = this.waiters.findIndex(w => w.priority === 'normal');
+        const index = evictIndex >= 0 ? evictIndex : 0;
+        const [evicted] = this.waiters.splice(index, 1);
+        if (evicted) evicted.reject(new WriterGateRejectedError('dropped', this.now() - evicted.enqueuedAt));
         else return reject(new WriterGateRejectedError('dropped', 0));
       }
-      this.waiters.push({
+      const waiter: Waiter = {
         enqueuedAt: this.now(),
+        priority,
         start:      () => { this.active++; resolve() },
         reject,
-      });
+      };
+      if (priority === 'high') {
+        const firstNormal = this.waiters.findIndex(w => w.priority === 'normal');
+        if (firstNormal >= 0) this.waiters.splice(firstNormal, 0, waiter);
+        else this.waiters.push(waiter);
+      } else {
+        this.waiters.push(waiter);
+      }
     });
   }
 
@@ -100,9 +119,11 @@ export class SubconsciousWriterGate {
 
   private expireStale(): void {
     const now = this.now();
-    while (this.waiters.length && now - this.waiters[0].enqueuedAt > this.maxWaitMs) {
-      const stale = this.waiters.shift() as Waiter;
-      stale.reject(new WriterGateRejectedError('expired', now - stale.enqueuedAt));
+    for (let i = this.waiters.length - 1; i >= 0; i--) {
+      if (now - this.waiters[i].enqueuedAt > this.maxWaitMs) {
+        const [stale] = this.waiters.splice(i, 1);
+        stale.reject(new WriterGateRejectedError('expired', now - stale.enqueuedAt));
+      }
     }
   }
 }
@@ -111,6 +132,6 @@ export class SubconsciousWriterGate {
 export const subconsciousWriterGate = new SubconsciousWriterGate();
 
 /** Runs `run` through the process-wide gate. */
-export function runThroughWriterGate<T>(run: () => Promise<T>): Promise<T> {
-  return subconsciousWriterGate.run(run);
+export function runThroughWriterGate<T>(run: () => Promise<T>, options?: WriterGateRunOptions): Promise<T> {
+  return subconsciousWriterGate.run(run, options);
 }

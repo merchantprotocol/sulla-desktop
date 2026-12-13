@@ -121,12 +121,13 @@ export class SubconsciousAgentNode extends BaseNode {
   }
 
   async execute(state: BaseThreadState): Promise<NodeResult<BaseThreadState>> {
-    // Build system prompt: caller's prompt + completion wrappers
-    const callerPrompt = (state.metadata as any).systemPrompt || '';
-    const systemPrompt = callerPrompt + COMPLETION_WRAPPER_PROMPT;
+    // Build system prompt: caller's prompt + completion wrappers (omitted for
+    // pure-JSON v7 memory/dreamer passes so the wrapper never contradicts JSON-only rules).
+    const meta = state.metadata as any;
+    const callerPrompt = meta.systemPrompt || '';
+    const systemPrompt = meta.omitCompletionWrapper ? callerPrompt : callerPrompt + COMPLETION_WRAPPER_PROMPT;
 
     // LLM call options from metadata
-    const meta = state.metadata as any;
     const allowedToolNames: string[] | undefined = meta.allowedToolNames;
 
     // An explicitly empty allowlist (summarizer / digester are pure-text) means

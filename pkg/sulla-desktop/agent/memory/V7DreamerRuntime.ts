@@ -90,7 +90,7 @@ export class SubconsciousDreamModel implements DreamModel {
       const output = (created.state.metadata as any).v7DreamerOutput;
 
       return typeof output === 'string' ? output : null;
-    });
+    }, { priority: 'high' });
   }
 }
 

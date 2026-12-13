@@ -86,14 +86,17 @@ export class OpenAICompatibleService extends BaseLanguageModel {
     const nodeName = typeof options?.nodeName === 'string' ? options.nodeName : undefined;
 
     let lastError: unknown = null;
+    let nextRetryDelayMs: number | null = null;
 
     for (let attempt = 0; attempt <= this.retryCount; attempt++) {
       try {
         if (options?.signal?.aborted) throw new DOMException('Operation aborted', 'AbortError');
 
         if (attempt > 0) {
-          console.log(`[${ this.constructor.name }] Retry ${ attempt }/${ this.retryCount } after ${ Math.pow(2, attempt - 1) }s backoff`);
-          await new Promise(r => setTimeout(r, Math.pow(2, attempt - 1) * 1000));
+          const delayMs = nextRetryDelayMs ?? Math.pow(2, attempt - 1) * 1000;
+          nextRetryDelayMs = null;
+          console.log(`[${ this.constructor.name }] Retry ${ attempt }/${ this.retryCount } after ${ Math.round(delayMs / 1000) }s backoff`);
+          await new Promise(r => setTimeout(r, delayMs));
           if (options?.signal?.aborted) throw new DOMException('Aborted during retry backoff', 'AbortError');
         }
 
@@ -121,6 +124,7 @@ export class OpenAICompatibleService extends BaseLanguageModel {
           }
 
           if (res.status === 429 || (res.status >= 500 && res.status < 600)) {
+            nextRetryDelayMs = res.status === 429 ? this.parseRetryAfterMs(res.headers?.get?.('retry-after')) : null;
             lastError = new Error(`HTTP ${ res.status }: ${ text || res.statusText }`);
             console.warn(`[${ this.constructor.name }] ${ res.status } on attempt ${ attempt + 1 }/${ this.retryCount + 1 }: ${ text || res.statusText }`);
             continue;
@@ -170,6 +174,22 @@ export class OpenAICompatibleService extends BaseLanguageModel {
     throw lastError ?? new Error(`All retries failed for ${ this.model }`);
   }
 
+  protected parseRetryAfterMs(header: string | null | undefined): number | null {
+    if (!header) return null;
+    const trimmed = header.trim();
+    if (!trimmed) return null;
+    const seconds = Number(trimmed);
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return Math.min(60_000, Math.max(1_000, Math.ceil(seconds * 1_000)));
+    }
+    const targetMs = Date.parse(trimmed);
+    if (Number.isFinite(targetMs)) {
+      const delta = targetMs - Date.now();
+      if (delta > 0) return Math.min(60_000, Math.max(1_000, delta));
+    }
+    return null;
+  }
+
   // ─────────────────────────────────────────────────────────────
   // Streaming support
   // ─────────────────────────────────────────────────────────────
@@ -194,6 +214,7 @@ export class OpenAICompatibleService extends BaseLanguageModel {
     body.stream = true;
 
     let lastError: unknown = null;
+    let nextRetryDelayMs: number | null = null;
 
     for (let attempt = 0; attempt <= this.retryCount; attempt++) {
       try {
@@ -202,8 +223,10 @@ export class OpenAICompatibleService extends BaseLanguageModel {
         }
 
         if (attempt > 0) {
-          console.log(`[${ this.constructor.name }] Stream retry ${ attempt }/${ this.retryCount }`);
-          await new Promise(r => setTimeout(r, Math.pow(2, attempt - 1) * 1000));
+          const delayMs = nextRetryDelayMs ?? Math.pow(2, attempt - 1) * 1000;
+          nextRetryDelayMs = null;
+          console.log(`[${ this.constructor.name }] Stream retry ${ attempt }/${ this.retryCount } after ${ Math.round(delayMs / 1000) }s backoff`);
+          await new Promise(r => setTimeout(r, delayMs));
           if (options?.signal?.aborted) {
             throw new DOMException('Aborted during retry backoff', 'AbortError');
           }
@@ -235,6 +258,7 @@ export class OpenAICompatibleService extends BaseLanguageModel {
           }
 
           if (res.status === 429 || (res.status >= 500 && res.status < 600)) {
+            nextRetryDelayMs = res.status === 429 ? this.parseRetryAfterMs(res.headers?.get?.('retry-after')) : null;
             console.warn(`[${ this.constructor.name }] Stream ${ res.status } on attempt ${ attempt + 1 }/${ this.retryCount + 1 }: ${ text || res.statusText }`);
             continue;
           }

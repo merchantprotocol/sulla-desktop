@@ -23,6 +23,7 @@
 import { isCliManagedLoop } from '../languagemodels/BaseLanguageModel';
 import { v7MemoryScheduler } from '../memory/V7MemoryAgents';
 import { recallV7SubjectMemory } from '../memory/V7SubjectMemory';
+import { V7MemoryWriteFilter } from '../memory/V7MemoryOutputUnwrapper';
 import { MEMORY_CHAR_BUDGET, measureInjectedMemoryBlocks } from '../memory/MemoryBudget';
 import { GraphRegistry, type DigestibleToolResult } from '../services/GraphRegistry';
 import { resolveAgentIdentity } from '../utils/agentIdentity';
@@ -449,6 +450,7 @@ export function runV7MemoryWriter(
 
   const threadId = String(meta.threadId || meta.conversationId || '');
   if (!threadId) return;
+  if (V7MemoryWriteFilter.shouldSkip(threadId, state.messages)) return;
   v7MemoryScheduler.submit(threadId, state, String(meta.turnId || `m${ state.messages.length }`));
 }
 

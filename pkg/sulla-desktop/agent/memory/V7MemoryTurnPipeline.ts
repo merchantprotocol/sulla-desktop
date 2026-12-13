@@ -28,6 +28,7 @@
 import { latestUserText } from '../utils/latestUserText';
 
 import { GoldfishFeedbackParser } from './GoldfishFeedbackParser';
+import { V7MemoryOutputUnwrapper } from './V7MemoryOutputUnwrapper';
 import type { ElephantAppendResult, ElephantWrite, V7ElephantValidation } from './V7SubjectMemoryWriter';
 
 export { GOLDFISH_ISSUE_KINDS, GoldfishFeedbackParser } from './GoldfishFeedbackParser';
@@ -85,10 +86,12 @@ export type V7MemorySequenceOutcome =
   | 'failed';          // the append itself failed
 
 export interface V7MemorySequenceResult {
-  outcome: V7MemorySequenceOutcome;
-  calls:   number;
+  outcome:       V7MemorySequenceOutcome;
+  calls:         number;
   /** True when the transcript span is covered (written, or legitimately empty). */
-  covered: boolean;
+  covered:       boolean;
+  /** True when the sequence failed due to a provider/transport error (e.g. 429). */
+  providerError?: boolean;
 }
 
 export interface V7MemoryTurnPipelineOptions {
@@ -140,12 +143,14 @@ export class V7MemoryTurnPipeline {
     const draft = await this.stage('elephant-draft', input, this.draftTimeoutMs, abort => this.agents.elephantDraft(input, abort));
     if (!draft.value) {
       this.logStage('elephant-draft', input, draft);
-      return { outcome: 'rejected', calls, covered: false };
+      return { outcome: 'rejected', calls, covered: false, providerError: draft.outcome === 'error' || draft.outcome === 'timeout' };
     }
 
     const draftValidation = await this.store.validate(draft.value);
     if (!draftValidation.ok) {
-      this.logStage('elephant-draft', input, { ...draft, outcome: 'error', reason: 'invalid output' });
+      this.logStage('elephant-draft', input, { ...draft, outcome: 'error', reason: 'invalid output' }, {
+        validationCode: V7MemoryOutputUnwrapper.classifyValidationReason(draftValidation.reason),
+      });
       // Repair once: the elephant rewrites its own draft from the validator's
       // reason. Goldfish has nothing valid to review, so it is not called.
       calls++;
@@ -189,7 +194,9 @@ export class V7MemoryTurnPipeline {
     }
     const validation = await this.store.validate(stage.value);
     if (!validation.ok) {
-      this.logStage('elephant-final', input, { ...stage, outcome: 'error', reason: 'invalid output' });
+      this.logStage('elephant-final', input, { ...stage, outcome: 'error', reason: 'invalid output' }, {
+        validationCode: V7MemoryOutputUnwrapper.classifyValidationReason(validation.reason),
+      });
       return null;
     }
     this.logStage('elephant-final', input, stage, this.counts(validation.write));
@@ -256,10 +263,12 @@ export interface V7MemoryGate {
 }
 
 export interface V7MemorySchedulerOptions {
-  baseWindow?:     number;
-  maxWindow?:      number;
+  baseWindow?:        number;
+  maxWindow?:         number;
   maxTrackedThreads?: number;
-  now?:            () => number;
+  baseCooldownMs?:    number;
+  maxCooldownMs?:     number;
+  now?:               () => number;
 }
 
 interface PendingTurn {
@@ -269,10 +278,11 @@ interface PendingTurn {
 }
 
 interface ConversationSlot {
-  running:          boolean;
-  pending:          PendingTurn | null;
+  running:                boolean;
+  pending:                PendingTurn | null;
   /** state.messages.length at the start of the last run that covered its span. */
-  rememberedThrough: number | null;
+  rememberedThrough:      number | null;
+  lastRunWasProviderError: boolean;
 }
 
 /**
@@ -288,7 +298,11 @@ export class V7MemoryScheduler {
   private readonly baseWindow: number;
   private readonly maxWindow: number;
   private readonly maxTrackedThreads: number;
+  private readonly baseCooldownMs: number;
+  private readonly maxCooldownMs: number;
   private readonly now: () => number;
+  private consecutiveProviderErrors = 0;
+  private cooldownUntilMs = 0;
 
   constructor(
     private readonly pipeline: Pick<V7MemoryTurnPipeline, 'run'>,
@@ -299,18 +313,25 @@ export class V7MemoryScheduler {
     this.baseWindow = options.baseWindow ?? 30;
     this.maxWindow = Math.max(this.baseWindow, options.maxWindow ?? 120);
     this.maxTrackedThreads = options.maxTrackedThreads ?? 500;
+    this.baseCooldownMs = Math.max(0, options.baseCooldownMs ?? 30_000);
+    this.maxCooldownMs = Math.max(this.baseCooldownMs, options.maxCooldownMs ?? 300_000);
     this.now = options.now ?? Date.now;
   }
 
   /** Messages the next run must see so no turn since the last covered run is skipped. */
-  windowFor(currentLength: number, rememberedThrough: number | null): number {
-    if (rememberedThrough === null || currentLength <= rememberedThrough) return this.baseWindow;
+  windowFor(currentLength: number, rememberedThrough: number | null, capToBase = false): number {
+    if (capToBase || rememberedThrough === null || currentLength <= rememberedThrough) return this.baseWindow;
     // +2 keeps the exchange just before the new span for context.
     return Math.min(this.maxWindow, Math.max(this.baseWindow, currentLength - rememberedThrough + 2));
   }
 
   /** Called once per completed turn. Never throws; never blocks the caller. */
   submit(threadId: string, state: V7MemoryTurnInput['state'], turnId: string): void {
+    const remainingMs = this.cooldownUntilMs - this.now();
+    if (remainingMs > 0) {
+      this.log.write({ agent: 'scheduler', thread: threadId, turn: turnId, ms: 0, outcome: 'cooldown-skipped', remainingMs });
+      return;
+    }
     const slot = this.slotFor(threadId);
     if (slot.running) {
       const coalescedTurns = (slot.pending?.coalescedTurns ?? 0) + 1;
@@ -322,9 +343,9 @@ export class V7MemoryScheduler {
   }
 
   /** Test/inspection hook. */
-  snapshot(threadId: string): { running: boolean; pendingTurns: number; rememberedThrough: number | null } | null {
+  snapshot(threadId: string): { running: boolean; pendingTurns: number; rememberedThrough: number | null; cooldownUntilMs: number } | null {
     const slot = this.slots.get(threadId);
-    return slot ? { running: slot.running, pendingTurns: slot.pending?.coalescedTurns ?? 0, rememberedThrough: slot.rememberedThrough } : null;
+    return slot ? { running: slot.running, pendingTurns: slot.pending?.coalescedTurns ?? 0, rememberedThrough: slot.rememberedThrough, cooldownUntilMs: this.cooldownUntilMs } : null;
   }
 
   private start(threadId: string, slot: ConversationSlot, turn: PendingTurn): void {
@@ -335,14 +356,22 @@ export class V7MemoryScheduler {
     this.gate.run(() => {
       // Read the transcript only once a slot is free: latest wins.
       startLength = turn.state.messages.length;
-      const contextWindow = this.windowFor(startLength, slot.rememberedThrough);
-      truncated = slot.rememberedThrough !== null && startLength - slot.rememberedThrough + 2 > contextWindow;
+      const contextWindow = this.windowFor(startLength, slot.rememberedThrough, slot.lastRunWasProviderError);
+      truncated = !slot.lastRunWasProviderError && slot.rememberedThrough !== null && startLength - slot.rememberedThrough + 2 > contextWindow;
       if (truncated) this.log.write({ agent: 'scheduler', thread: threadId, turn: turn.turnId, ms: 0, outcome: 'window-capped', uncovered: startLength - (slot.rememberedThrough as number) + 2 - contextWindow });
       // Keep draft/review/final on the same completed transcript span. New
       // messages remain available to the coalesced next run, not this sequence.
       const state = { ...turn.state, messages: [...turn.state.messages], metadata: { ...turn.state.metadata } };
       return this.pipeline.run({ state, threadId, turnId: turn.turnId, contextWindow, coalescedTurns: turn.coalescedTurns });
     }).then((result) => {
+      if (result.providerError) {
+        slot.lastRunWasProviderError = true;
+        this.recordProviderError();
+        return;
+      }
+      slot.lastRunWasProviderError = false;
+      this.consecutiveProviderErrors = 0;
+      this.cooldownUntilMs = 0;
       if (result.covered) slot.rememberedThrough = startLength;
     }).catch((error) => {
       const reason = (error as any)?.reason;
@@ -351,8 +380,15 @@ export class V7MemoryScheduler {
       slot.running = false;
       const next = slot.pending;
       slot.pending = null;
-      if (next) this.start(threadId, slot, next);
+      if (next && this.now() >= this.cooldownUntilMs) this.start(threadId, slot, next);
     });
+  }
+
+  private recordProviderError(): void {
+    if (this.baseCooldownMs <= 0) return;
+    this.consecutiveProviderErrors += 1;
+    const backoff = Math.min(this.maxCooldownMs, this.baseCooldownMs * Math.pow(2, this.consecutiveProviderErrors - 1));
+    this.cooldownUntilMs = this.now() + backoff;
   }
 
   private slotFor(threadId: string): ConversationSlot {
@@ -363,7 +399,7 @@ export class V7MemoryScheduler {
       this.slots.set(threadId, slot);
       return slot;
     }
-    slot = { running: false, pending: null, rememberedThrough: null };
+    slot = { running: false, pending: null, rememberedThrough: null, lastRunWasProviderError: false };
     this.slots.set(threadId, slot);
     if (this.slots.size > this.maxTrackedThreads) {
       for (const [key, candidate] of this.slots) {

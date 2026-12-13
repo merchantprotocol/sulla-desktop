@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { V7MemoryOutputUnwrapper } from './V7MemoryOutputUnwrapper';
+
 export const GOLDFISH_ISSUE_KINDS = [
   'missing_episode', 'missing_item', 'unsupported_item', 'wrong_item', 'vague_text',
   'missing_keys', 'missing_refs', 'missing_evidence', 'contradiction', 'other',
@@ -26,9 +28,7 @@ export class GoldfishFeedbackParser {
     if (!response) return null;
     let raw: unknown;
     try {
-      const trimmed = response.trim();
-      const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
-      raw = JSON.parse(fenced?.[1] ?? trimmed);
+      raw = JSON.parse(V7MemoryOutputUnwrapper.unwrap(response));
     } catch {
       return null;
     }

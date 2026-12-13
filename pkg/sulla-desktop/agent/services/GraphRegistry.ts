@@ -24,6 +24,7 @@ import { buildV7MemoryTranscriptMessage } from '../utils/v7MemoryTranscript';
 import { DEFAULT_CORE_ROUTINE_AGENT_ID } from '../routines/core/defaultCoreAgent';
 import { agentDefinitionService } from './AgentDefinitionService';
 import { buildV7ElephantContext } from '../memory/V7SubjectMemoryWriter';
+import { V7MemoryOutputUnwrapper } from '../memory/V7MemoryOutputUnwrapper';
 
 // Back-compat re-export
 export type { AgentGraphState as OverlordThreadState } from '../nodes/Graph';
@@ -254,11 +255,11 @@ async function buildV7MemoryGraph(parentState: BaseThreadState, options: V7Memor
     systemPrompt, tools: [], userMessage,
     messages: [...parentState.messages], contextWindow: options.contextWindow, asV7MemoryTranscript: true,
     parentAbortSignal: options.abort,
-    agentLabel, silent: true,
+    agentLabel, silent: true, omitCompletionWrapper: true,
     parentWsChannel: String(parentState.metadata.wsChannel || ''),
     parentConversationId: (parentState.metadata as any).threadId || (parentState.metadata as any).conversationId,
     responseHandler(response: string, responseState: BaseThreadState) {
-      (responseState.metadata as any).v7MemoryOutput = response;
+      (responseState.metadata as any).v7MemoryOutput = V7MemoryOutputUnwrapper.unwrap(response);
     },
   });
   return { graph, state, threadId: state.metadata.threadId };
@@ -515,9 +516,9 @@ export const GraphRegistry = {
     const graph = createSubconsciousGraph();
     const state = await buildSubconsciousState({
       systemPrompt, tools: [], userMessage,
-      agentLabel: 'v7-dreamer', silent: true,
+      agentLabel: 'v7-dreamer', silent: true, omitCompletionWrapper: true,
       responseHandler(response: string, responseState: BaseThreadState) {
-        (responseState.metadata as any).v7DreamerOutput = response;
+        (responseState.metadata as any).v7DreamerOutput = V7MemoryOutputUnwrapper.unwrap(response);
       },
     });
     return { graph, state, threadId: state.metadata.threadId };
@@ -1085,6 +1086,8 @@ async function buildSubconsciousState(opts: {
    * inform it) stay non-silent so their progress is still visible.
    */
   silent?:               boolean;
+  /** Skip appending COMPLETION_WRAPPER_PROMPT (<AGENT_DONE>) for pure-JSON passes. */
+  omitCompletionWrapper?: boolean;
   /** Parent conversation ID for log tracing */
   parentConversationId?: string;
   /** Parent's WebSocket channel — subconscious agents push thinking messages here */
@@ -1139,6 +1142,7 @@ async function buildSubconsciousState(opts: {
       deferParentThinkingComplete: !!opts.deferParentThinkingComplete,
       agentLabel:           opts.agentLabel,
       subconsciousSilent:   !!opts.silent,
+      omitCompletionWrapper: !!opts.omitCompletionWrapper,
       wsChannel:            opts.agentLabel ? `subconscious:${ opts.agentLabel }` : 'subconscious',
       cycleComplete:        false,
       waitingForUser:       false,
