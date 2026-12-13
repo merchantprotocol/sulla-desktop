@@ -75,8 +75,7 @@ dbDescribe('MultiDomainObservationWriter with isolated Postgres', () => {
 
   beforeAll(async() => {
     await testDatabase.initialize();
-    process.env.SULLA_DATABASE_URL = testDatabase.url;
-    process.env.PGOPTIONS = `-c search_path=${ testDatabase.schema },public`;
+    process.env.SULLA_DATABASE_URL = testDatabase.appUrl();
     database = new PostgresClient();
     await database.initialize();
     repository = new MultiDomainObservationRepository(database);
