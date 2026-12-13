@@ -358,7 +358,8 @@ describe('stripProtocolTags code-span protection', () => {
     const repro3c = 'x\n```\ncode\n<AGENT_DONE>\nSECRET\n</AGENT_DONE>\ntrailing';
     expect(stripProtocolTags(repro3c)).toBe('x\n```\ncode\n\ntrailing');
     expect(stripProtocolTagsForUi(repro3c)).toBe('x\n```\ncode\n\ntrailing');
-    expect(stripProtocolTagsStreaming(repro3c)).toBe('x\n```\ncode\n\ntrailing');
+    // Unclosed-fence streaming holds back after the wrapper opener until the fence closes or completed-output sanitization runs (zero SECRET leak).
+    expect(stripProtocolTagsStreaming(repro3c)).toBe('x\n```\ncode');
 
     const repro3d = 'x\n```\ncode\nDone. <AGENT_DONE>SECRET</AGENT_DONE>';
     expect(stripProtocolTags(repro3d)).toBe('x\n```\ncode\nDone. ');
@@ -909,8 +910,9 @@ describe('stripProtocolTags code-span protection', () => {
         forbiddenTokens: ['<AGENT_DONE', 'Summary', 'Needs user input', '</AGENT_DONE'],
       },
       {
+        // Unclosed-fence streaming holds back after the wrapper opener until the fence closes or completed-output sanitization runs (zero SECRET leak).
         input:           'x\n```\ncode\n<AGENT_DONE>\nSECRET\n</AGENT_DONE>\ntrailing',
-        expected:        'x\n```\ncode\n\ntrailing',
+        expected:        'x\n```\ncode',
         forbiddenTokens: ['<AGENT_DONE', 'SECRET', '</AGENT_DONE'],
       },
       {
@@ -989,5 +991,152 @@ describe('stripProtocolTags code-span protection', () => {
       expect(stripProtocolTagsStreaming(input)).toBe(expected);
       expect(stripProtocolTagsForUi(input)).toBe(expected);
     }
+  });
+
+  it('strips unclosed answer fences closed by a fence line inside a real wrapper body across tags and fence styles (N1)', () => {
+    // risk: treating every closed_fence without a following open fence or nested info-string opener as documentation leaked real wrappers when an unclosed answer fence paired with a fence line inside the wrapper body.
+    const cases: {
+      input:        string;
+      expectedRaw:  string;
+      expectedUi:   string;
+      isOverheard?: boolean;
+    }[] = [
+      {
+        input:       'Here:\n```js\nconst a = 1;\n<AGENT_DONE>\nSECRET\n```\n</AGENT_DONE>',
+        expectedRaw: 'Here:\n```js\nconst a = 1;\n',
+        expectedUi:  'Here:\n```js\nconst a = 1;',
+      },
+      {
+        input:       'Here:\n```\ncode\n\n<overheard>\nSECRET note\n```\nSECRET more\n</overheard>',
+        expectedRaw: 'Here:\n```\ncode\n\n',
+        expectedUi:  'Here:\n```\ncode',
+        isOverheard: true,
+      },
+      {
+        input:       'Intro\n```sh\nls\n<speak>SECRET spoken\n```\n</speak>',
+        expectedRaw: 'Intro\n```sh\nls\n',
+        expectedUi:  'Intro\n```sh\nls',
+      },
+      {
+        input:       'Here:\n```js\nconst a = 1;\n<AGENT_BLOCKED>\n<BLOCKER_REASON>SECRET</BLOCKER_REASON>\n```\n</AGENT_BLOCKED>',
+        expectedRaw: 'Here:\n```js\nconst a = 1;\n',
+        expectedUi:  'Here:\n```js\nconst a = 1;',
+      },
+      {
+        input:       'Here:\n```js\nconst a = 1;\n<citations>\n<source num="1" title="SECRET" origin="repo" />\n```\n</citations>',
+        expectedRaw: 'Here:\n```js\nconst a = 1;\n',
+        expectedUi:  'Here:\n```js\nconst a = 1;',
+      },
+      {
+        input:       'Here:\n~~~js\nconst a = 1;\n<AGENT_DONE>\nSECRET\n~~~\n</AGENT_DONE>',
+        expectedRaw: 'Here:\n~~~js\nconst a = 1;\n',
+        expectedUi:  'Here:\n~~~js\nconst a = 1;',
+      },
+    ];
+
+    for (const { input, expectedRaw, expectedUi, isOverheard } of cases) {
+      expect(stripProtocolTags(input), `stripProtocolTags failed for ${ JSON.stringify(input) }`).toBe(expectedRaw);
+      expect(stripProtocolTagsForUi(input), `stripProtocolTagsForUi failed for ${ JSON.stringify(input) }`).toBe(expectedUi);
+      expect(stripProtocolTagsStreaming(input), `stripProtocolTagsStreaming failed for ${ JSON.stringify(input) }`).toBe(expectedUi);
+      if (isOverheard) {
+        expect(isOverheardProtocolTurn(input)).toBe(true);
+      }
+    }
+  });
+
+  it('streams fenced code blocks with trailing code after an inner wrapper monotonically without mid-stream rewrites (N2)', () => {
+    // risk: failing to hold back the full tail after streamingOpenHoldback caused mid-stream rewrites when code followed an inner wrapper inside an open fence.
+    const cases = [
+      'D:\n```xml\n<AGENT_DONE>\nx\n</AGENT_DONE>\nmore code\n```\nafter',
+      'D:\n```\n<!-- c -->\n<AGENT_DONE>text</AGENT_DONE>\nmore\n```\nafter',
+    ];
+
+    for (const s of cases) {
+      let prev = '';
+      for (let len = 1; len <= s.length; len++) {
+        const streamed = stripProtocolTagsStreaming(s.slice(0, len));
+        expect(s.startsWith(streamed), `non-prefix output at len=${ len }: ${ JSON.stringify(streamed) }`).toBe(true);
+        expect(streamed.length >= prev.length && streamed.startsWith(prev), `stream shrank at len=${ len }: ${ JSON.stringify(prev) } -> ${ JSON.stringify(streamed) }`).toBe(true);
+        prev = streamed;
+      }
+      expect(stripProtocolTagsStreaming(s)).toBe(s);
+      expect(stripProtocolTags(s)).toBe(s);
+      expect(stripProtocolTagsForUi(s)).toBe(s);
+    }
+  });
+
+  it('streams 4+ char fenced code blocks containing wrappers monotonically without 3-char partial closer flickers (N3)', () => {
+    // risk: continuing code-range scanning after streamingOpenHoldback misparsed a 3-char partial closer inside a 4-char fence as a new fence and flickered.
+    const cases = [
+      'D:\n````md\n<AGENT_DONE>\nb\n</AGENT_DONE>\n````\nafter',
+      'D:\n~~~~md\n<AGENT_DONE>\nb\n</AGENT_DONE>\n~~~~\nafter',
+    ];
+
+    for (const s of cases) {
+      let prev = '';
+      for (let len = 1; len <= s.length; len++) {
+        const streamed = stripProtocolTagsStreaming(s.slice(0, len));
+        expect(s.startsWith(streamed), `non-prefix output at len=${ len }: ${ JSON.stringify(streamed) }`).toBe(true);
+        expect(streamed.length >= prev.length && streamed.startsWith(prev), `stream shrank at len=${ len }: ${ JSON.stringify(prev) } -> ${ JSON.stringify(streamed) }`).toBe(true);
+        prev = streamed;
+      }
+      expect(stripProtocolTagsStreaming(s)).toBe(s);
+      expect(stripProtocolTags(s)).toBe(s);
+      expect(stripProtocolTagsForUi(s)).toBe(s);
+    }
+  });
+
+  it('streams two-block bare fence tag mentions monotonically without mid-stream collapse (N4)', () => {
+    // risk: a bare second open fence containing </AGENT_DONE> caused hasFollowingOpenFence to unmask the first pure fenced <AGENT_DONE> mention mid-stream.
+    const cases = [
+      'B1:\n~~~\n<AGENT_DONE>\n~~~\nB2:\n~~~\n</AGENT_DONE>\n~~~\nAfter.',
+      'B1:\n```\n<AGENT_DONE>\n```\nB2:\n```\n</AGENT_DONE>\n```\nAfter.',
+    ];
+
+    for (const s of cases) {
+      let prev = '';
+      for (let len = 1; len <= s.length; len++) {
+        const streamed = stripProtocolTagsStreaming(s.slice(0, len));
+        expect(s.startsWith(streamed), `non-prefix output at len=${ len }: ${ JSON.stringify(streamed) }`).toBe(true);
+        expect(streamed.length >= prev.length && streamed.startsWith(prev), `stream shrank at len=${ len }: ${ JSON.stringify(prev) } -> ${ JSON.stringify(streamed) }`).toBe(true);
+        prev = streamed;
+      }
+      expect(stripProtocolTagsStreaming(s)).toBe(s);
+      expect(stripProtocolTags(s)).toBe(s);
+      expect(stripProtocolTagsForUi(s)).toBe(s);
+    }
+  });
+
+  it('never leaks wrapper body during streaming when </AGENT_DONE> is glued directly to a closing fence line inside a leading <AGENT_DONE> (N5)', () => {
+    // risk: a closing fence line glued to </AGENT_DONE> paired with a later stray fence, hiding </AGENT_DONE> during streaming and letting unwrapFormattedDoneReply absorb formatting after the wrapper.
+    const n5 = '<AGENT_DONE>SECRET\n~~~\nSECRETc\n~~~</AGENT_DONE>\n\nDOC:\n```\n<citations>\nx\n</citations>\n```\n\n~~~\nstray code\n\n**Bold** and `code`.';
+
+    for (let len = 1; len <= n5.length; len++) {
+      const streamed = stripProtocolTagsStreaming(n5.slice(0, len));
+      for (const token of ['SECRET', 'SECRETc', '</AGENT_DONE>']) {
+        expect(streamed, `leaked "${ token }" at prefix len=${ len }: ${ JSON.stringify(n5.slice(0, len)) }`).not.toContain(token);
+      }
+    }
+
+    const uiOut = stripProtocolTagsForUi(n5);
+    expect(uiOut).not.toContain('SECRET');
+    expect(uiOut).not.toContain('SECRETc');
+    expect(uiOut).not.toContain('</AGENT_DONE>');
+  });
+
+  it('does not hold back JSX/HTML tags with attributes inside open code fences during streaming (N6)', () => {
+    // risk: word-boundary matching in findOpenFenceStreamingHoldback froze streaming on JSX tags like <Citations items={x} />.
+    const jsx = 'Example:\n```tsx\nreturn <Citations items={x} />;\nconst y = 2;';
+
+    let prev = '';
+    for (let len = 1; len <= jsx.length; len++) {
+      const streamed = stripProtocolTagsStreaming(jsx.slice(0, len));
+      expect(jsx.startsWith(streamed), `non-prefix output at len=${ len }: ${ JSON.stringify(streamed) }`).toBe(true);
+      expect(streamed.length >= prev.length && streamed.startsWith(prev), `stream shrank at len=${ len }: ${ JSON.stringify(prev) } -> ${ JSON.stringify(streamed) }`).toBe(true);
+      prev = streamed;
+    }
+    expect(stripProtocolTagsStreaming(jsx)).toBe(jsx);
+    expect(stripProtocolTags(jsx)).toBe(jsx);
+    expect(stripProtocolTagsForUi(jsx)).toBe(jsx);
   });
 });

@@ -55,9 +55,6 @@ interface CodeRange extends CodeSegmentMeta {
 
 interface OpenFenceHoldback {
   segmentIndex: number;
-  fenceChar:    FenceChar;
-  fenceLen:     number;
-  quoteDepth:   number;
 }
 
 interface MaskedSegments {
@@ -102,6 +99,8 @@ const PROTOCOL_WRAPPER_TAGS = [
  *  tag alone is a complete signal to stop rendering, even before the close
  *  arrives. */
 const PARTIAL_WRAPPER_START_RE = /<(AGENT_DONE|AGENT_BLOCKED|AGENT_CONTINUE|ABORT_WORKFLOW|overheard|speak|citations)\b/i;
+
+const STRICT_WRAPPER_OPEN_RE = /<(AGENT_DONE|AGENT_BLOCKED|AGENT_CONTINUE|ABORT_WORKFLOW|overheard|speak|citations)>/i;
 
 const WRAPPER_OPENERS = ['<agent_done', '<agent_blocked', '<agent_continue', '<abort_workflow', '<overheard', '<speak', '<citations'];
 
@@ -336,7 +335,7 @@ function findInlineCodeClose(text: string, from: number, ticks: number): number 
 
 function findOpenFenceStreamingHoldback(text: string, contentStart: number): number | null {
   const body = text.slice(contentStart);
-  const match = PARTIAL_WRAPPER_START_RE.exec(body);
+  const match = STRICT_WRAPPER_OPEN_RE.exec(body);
   if (match) {
     return contentStart + match.index;
   }
@@ -348,28 +347,6 @@ function findOpenFenceStreamingHoldback(text: string, contentStart: number): num
     }
   }
   return null;
-}
-
-function isPartialClosingFenceTail(
-  tail: string,
-  fenceChar: FenceChar,
-  fenceLen: number,
-  quoteDepth: number,
-): boolean {
-  if (tail.length === 0) return false;
-  const lastNl = tail.lastIndexOf('\n');
-  if (lastNl >= 0 && !/^[ \t\r\n]*$/.test(tail.slice(0, lastNl + 1))) {
-    return false;
-  }
-  const lastLine = lastNl >= 0 ? tail.slice(lastNl + 1) : tail;
-  const prefix = parseFenceLinePrefix(lastLine, 0, lastLine.length);
-  if (prefix.quoteDepth < quoteDepth) {
-    return prefix.pos === lastLine.length;
-  }
-  if (prefix.quoteDepth !== quoteDepth) return false;
-  let pos = prefix.pos;
-  while (pos < lastLine.length && lastLine[pos] === fenceChar) pos++;
-  return pos === lastLine.length && pos - prefix.pos < fenceLen;
 }
 
 function findMarkdownCodeRanges(text: string, streaming: boolean, options: MaskMarkdownCodeOptions = {}): CodeRange[] {
@@ -463,6 +440,7 @@ function findMarkdownCodeRanges(text: string, streaming: boolean, options: MaskM
               quoteDepth: openPrefix.quoteDepth,
               ...(streamingOpenHoldback ? { streamingOpenHoldback: true } : {}),
             });
+            if (streamingOpenHoldback) break;
             i = blockEnd;
             continue;
           }
@@ -557,6 +535,68 @@ function hasNestedFenceOpener(
   return false;
 }
 
+function isPureFencedTagMention(seg: string, openTag: string, quoteDepth = 0): boolean {
+  const firstNl = seg.indexOf('\n');
+  if (firstNl === -1) return false;
+  const lastNl = seg.lastIndexOf('\n');
+  if (lastNl <= firstNl) return false;
+  let interior = seg.slice(firstNl + 1, lastNl);
+  if (quoteDepth > 0) {
+    interior = interior.split('\n').map(line => line.replace(/^(?:[ \t]*>)*/, '')).join('\n');
+  }
+  return asciiLower(interior.trim()) === openTag;
+}
+
+function hasFenceBodyAfterOpener(seg: string, lastOpen: number, openTagLen: number, quoteDepth = 0): boolean {
+  const lastNl = seg.lastIndexOf('\n');
+  if (lastNl === -1 || lastOpen + openTagLen >= lastNl) return false;
+  let after = seg.slice(lastOpen + openTagLen, lastNl);
+  if (quoteDepth > 0) {
+    after = after.replace(/\n(?:[ \t]*>)+/g, '\n');
+  }
+  return after.trim().length > 0;
+}
+
+function isStandaloneLineAt(text: string, start: number, end: number): boolean {
+  const prevNl = start > 0 ? text.lastIndexOf('\n', start - 1) : -1;
+  const lineStart = prevNl === -1 ? 0 : prevNl + 1;
+  const nextNl = text.indexOf('\n', end);
+  const lineEnd = nextNl === -1 ? text.length : nextNl;
+  return /^[ \t]*$/.test(text.slice(lineStart, start)) && /^[ \t]*\r?$/.test(text.slice(end, lineEnd));
+}
+
+function hasGluedFenceDoneClose(
+  seg: string,
+  fenceChar: FenceChar | undefined,
+  fenceLen: number | undefined,
+  quoteDepth: number | undefined,
+): boolean {
+  if (!fenceChar || fenceLen === undefined || quoteDepth === undefined) return false;
+  const segLower = asciiLower(seg);
+  if (segLower.includes('<agent_done>') || !segLower.includes('</agent_done>')) return false;
+  const firstNl = seg.indexOf('\n');
+  if (firstNl === -1) return false;
+  const lastNl = seg.lastIndexOf('\n');
+  if (lastNl <= firstNl) return false;
+
+  let lineStart = firstNl + 1;
+  while (lineStart < lastNl) {
+    const nextNl = seg.indexOf('\n', lineStart);
+    const lineEnd = nextNl === -1 || nextNl > lastNl ? lastNl : nextNl;
+    const prefix = parseFenceLinePrefix(seg, lineStart, lineEnd);
+    if (prefix.quoteDepth === quoteDepth) {
+      let fenceEnd = prefix.pos;
+      while (fenceEnd < lineEnd && seg[fenceEnd] === fenceChar) fenceEnd++;
+      if (fenceEnd - prefix.pos >= fenceLen && segLower.startsWith('</agent_done>', fenceEnd)) {
+        return true;
+      }
+    }
+    if (nextNl === -1) break;
+    lineStart = nextNl + 1;
+  }
+  return false;
+}
+
 function unmaskBrokenProtocolWrappers(
   masked: MaskedSegments,
   implicitLeadingDoneOpen: boolean,
@@ -602,17 +642,21 @@ function unmaskBrokenProtocolWrappers(
             const idx = preceding[p];
             const segMeta = meta[idx];
             const seg = segments[idx] ?? '';
-            if (
-              segMeta?.kind === 'closed_fence' &&
-              !hasFollowingOpenFence(preceding, p, segMeta.fenceChar, meta) &&
-              !hasNestedFenceOpener(seg, segMeta.fenceChar, segMeta.fenceLen, segMeta.quoteDepth)
-            ) {
+            if (PURE_INLINE_TAG_MENTION_RE.test(seg)) continue;
+            if (segMeta?.kind === 'closed_fence' && isPureFencedTagMention(seg, openTag, segMeta.quoteDepth)) {
               continue;
             }
-            if (PURE_INLINE_TAG_MENTION_RE.test(seg)) continue;
             const segLower = asciiLower(seg);
             const lastOpen = segLower.lastIndexOf(openTag);
             if (lastOpen === -1) continue;
+            if (
+              segMeta?.kind === 'closed_fence' &&
+              !hasFollowingOpenFence(preceding, p, segMeta.fenceChar, meta) &&
+              !hasNestedFenceOpener(seg, segMeta.fenceChar, segMeta.fenceLen, segMeta.quoteDepth) &&
+              (!hasFenceBodyAfterOpener(seg, lastOpen, openTag.length, segMeta.quoteDepth) || !isStandaloneLineAt(text, match.index, tokenEnd))
+            ) {
+              continue;
+            }
             if (lastOpen > segLower.lastIndexOf(closeTag)) {
               candidate = idx;
               break;
@@ -621,6 +665,21 @@ function unmaskBrokenProtocolWrappers(
           }
           if (candidate !== -1) toUnmask.add(candidate);
           lastCloseEnd = tokenEnd;
+        }
+      }
+
+      if (implicitOpenPending && openPos === null) {
+        const remaining = collectPlaceholders(text, masked.sentinel);
+        for (const idx of remaining) {
+          const segMeta = meta[idx];
+          const seg = segments[idx] ?? '';
+          if (
+            segMeta?.kind === 'closed_fence' &&
+            hasGluedFenceDoneClose(seg, segMeta.fenceChar, segMeta.fenceLen, segMeta.quoteDepth)
+          ) {
+            toUnmask.add(idx);
+            break;
+          }
         }
       }
 
@@ -676,19 +735,8 @@ function maskMarkdownCode(text: string, streaming: boolean, options: MaskMarkdow
       fenceLen:   range.fenceLen,
       quoteDepth: range.quoteDepth,
     });
-    if (
-      range.streamingOpenHoldback &&
-      openFenceHoldback === undefined &&
-      range.fenceChar &&
-      range.fenceLen !== undefined &&
-      range.quoteDepth !== undefined
-    ) {
-      openFenceHoldback = {
-        segmentIndex: index,
-        fenceChar:    range.fenceChar,
-        fenceLen:     range.fenceLen,
-        quoteDepth:   range.quoteDepth,
-      };
+    if (range.streamingOpenHoldback && openFenceHoldback === undefined) {
+      openFenceHoldback = { segmentIndex: index };
     }
     out += `${ sentinel }${ index }\u0000`;
     cursor = range.end;
@@ -847,14 +895,10 @@ export function stripProtocolTagsStreaming(text: string | null | undefined): str
   const match = PARTIAL_WRAPPER_START_RE.exec(cleaned);
   let bounded = match ? cleaned.slice(0, match.index) : holdBackPartialOpener(cleaned);
   if (maskedCode.openFenceHoldback) {
-    const { segmentIndex, fenceChar, fenceLen, quoteDepth } = maskedCode.openFenceHoldback;
-    const token = `${ maskedCode.sentinel }${ segmentIndex }\u0000`;
+    const token = `${ maskedCode.sentinel }${ maskedCode.openFenceHoldback.segmentIndex }\u0000`;
     const tokenPos = bounded.indexOf(token);
     if (tokenPos !== -1) {
-      const afterFencePos = tokenPos + token.length;
-      if (isPartialClosingFenceTail(bounded.slice(afterFencePos), fenceChar, fenceLen, quoteDepth)) {
-        bounded = bounded.slice(0, afterFencePos);
-      }
+      bounded = bounded.slice(0, tokenPos + token.length);
     }
   }
   return restoreSegments(restoreSegments(bounded, maskedA2a), maskedCode).trim();
