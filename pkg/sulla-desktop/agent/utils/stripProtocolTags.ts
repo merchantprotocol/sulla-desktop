@@ -72,7 +72,17 @@ const PROTOCOL_WRAPPER_TAGS = [
   'citations',
 ] as const;
 
+/** Protocol tags that wrap the "end of turn" — everything after the opening
+ *  tag is an internal control payload the user must never see. The opening
+ *  tag alone is a complete signal to stop rendering, even before the close
+ *  arrives. */
+const PARTIAL_WRAPPER_START_RE = /<(AGENT_DONE|AGENT_BLOCKED|AGENT_CONTINUE|ABORT_WORKFLOW|overheard|speak|citations)\b/i;
+
+const WRAPPER_OPENERS = ['<agent_done', '<agent_blocked', '<agent_continue', '<abort_workflow', '<overheard', '<speak', '<citations'];
+
 const LINE_PROTOCOL_WRAPPER_RE = /^[ \t]*<(?:(?:AGENT_DONE|AGENT_BLOCKED|AGENT_CONTINUE|ABORT_WORKFLOW|overheard|speak|citations)\b|\/(?:AGENT_DONE|AGENT_BLOCKED|AGENT_CONTINUE|ABORT_WORKFLOW|overheard|speak|citations)>)/i;
+
+const PURE_INLINE_TAG_MENTION_RE = /^`+\s*`?<[a-z_]+>`?\s*`+$/i;
 
 interface MaskMarkdownCodeOptions {
   unmaskTrailingDoneClose?: boolean;
@@ -103,51 +113,49 @@ function parseFenceLinePrefix(text: string, lineStart: number, lineEnd: number):
   return { pos, quoteDepth };
 }
 
-function findTrailingProtocolWrappersStart(text: string, from: number): number {
+function findEarliestCompleteProtocolWrapperStart(text: string, from: number): number {
   const lower = asciiLower(text);
-  let cursor = text.length;
-  let bestStart = text.length;
+  let earliest = text.length;
 
-  while (cursor > from) {
-    while (cursor > from && (text[cursor - 1] === ' ' || text[cursor - 1] === '\t' || text[cursor - 1] === '\n' || text[cursor - 1] === '\r')) {
-      cursor--;
+  for (const tag of PROTOCOL_WRAPPER_TAGS) {
+    const openTag = `<${ tag }>`;
+    const closeTag = `</${ tag }>`;
+    const openIdx = lower.indexOf(openTag, from);
+    if (openIdx === -1 || openIdx >= earliest) continue;
+    if (lower.includes(closeTag, openIdx + openTag.length)) {
+      earliest = openIdx;
     }
-    if (cursor <= from || text[cursor - 1] !== '>') break;
-
-    let matchedTag: string | null = null;
-    for (const tag of PROTOCOL_WRAPPER_TAGS) {
-      const closeTag = `</${ tag }>`;
-      if (cursor - closeTag.length >= from && lower.startsWith(closeTag, cursor - closeTag.length)) {
-        matchedTag = tag;
-        break;
-      }
-    }
-    if (!matchedTag) break;
-
-    const closeTag = `</${ matchedTag }>`;
-    const closeStart = cursor - closeTag.length;
-    const openTag = `<${ matchedTag }>`;
-    let lineStartOpen = -1;
-    let searchFrom = closeStart - openTag.length;
-    while (searchFrom >= from) {
-      const openStart = lower.lastIndexOf(openTag, searchFrom);
-      if (openStart < from) break;
-      const firstCloseAfterOpen = lower.indexOf(closeTag, openStart + openTag.length);
-      if (firstCloseAfterOpen !== closeStart) break;
-      if (isLineStart(text, from, openStart)) {
-        lineStartOpen = openStart;
-        break;
-      }
-      if (openStart === 0) break;
-      searchFrom = openStart - 1;
-    }
-    if (lineStartOpen === -1) break;
-
-    bestStart = lineStartOpen;
-    cursor = lineStartOpen;
   }
 
-  return bestStart;
+  return earliest;
+}
+
+function hasCompleteProtocolWrapper(text: string): boolean {
+  return findEarliestCompleteProtocolWrapperStart(text, 0) < text.length;
+}
+
+function isStrayInlineWrapperPrefix(prefix: string, ticks: number): boolean {
+  return prefix.includes('\n') || /[.!?]\s/.test(prefix) || (ticks === 1 && /^\s/.test(prefix));
+}
+
+function isStrayInlineWrapperSpan(body: string, ticks: number): boolean {
+  const openerRe = new RegExp(PARTIAL_WRAPPER_START_RE.source, 'gi');
+  let match: RegExpExecArray | null;
+  while ((match = openerRe.exec(body)) !== null) {
+    if (isStrayInlineWrapperPrefix(body.slice(0, match.index), ticks)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasProsePartialWrapperOpener(tail: string): boolean {
+  const lt = tail.lastIndexOf('<');
+  if (lt <= 0) return false;
+  if (!/[.!?]\s/.test(tail.slice(0, lt))) return false;
+  const fragment = asciiLower(tail.slice(lt));
+  if (/\s/.test(fragment)) return false;
+  return WRAPPER_OPENERS.some(opener => opener.startsWith(fragment));
 }
 
 function findUnmatchedProtocolCloseInInlineTail(text: string, from: number): number {
@@ -177,29 +185,56 @@ function findUnmatchedProtocolCloseInInlineTail(text: string, from: number): num
   return earliest;
 }
 
-function findTrailingDoneCloseStart(text: string, from: number, limit: number, streaming: boolean): number {
-  let end = limit;
-  while (end > from && (text[end - 1] === ' ' || text[end - 1] === '\t' || text[end - 1] === '\n' || text[end - 1] === '\r')) {
-    end--;
-  }
-  const closeTag = '</agent_done>';
-  if (end - closeTag.length >= from) {
-    const start = end - closeTag.length;
-    if (asciiLower(text.slice(start, end)) === closeTag && isLineStart(text, from, start)) {
-      return start;
+function findTrailingProtocolCloseStart(
+  text: string,
+  from: number,
+  limit: number,
+  streaming: boolean,
+  unmaskTrailingDoneClose: boolean,
+): number {
+  const lower = asciiLower(text);
+  let bestEnd = limit;
+  let cursor = limit;
+
+  while (cursor > from) {
+    let end = cursor;
+    while (end > from && (text[end - 1] === ' ' || text[end - 1] === '\t' || text[end - 1] === '\n' || text[end - 1] === '\r')) {
+      end--;
     }
-  }
-  if (streaming && limit === text.length && end > from) {
-    const lastNl = text.lastIndexOf('\n', end - 1);
-    const lineStart = lastNl >= from ? lastNl + 1 : from;
-    let tagStart = lineStart;
-    while (tagStart < end && (text[tagStart] === ' ' || text[tagStart] === '\t')) tagStart++;
-    const tail = text.slice(tagStart, end);
-    if (tail.startsWith('</') && closeTag.startsWith(asciiLower(tail))) {
-      return tagStart;
+
+    let matchedStart = -1;
+    for (const tag of PROTOCOL_WRAPPER_TAGS) {
+      const closeTag = `</${ tag }>`;
+      if (end - closeTag.length >= from) {
+        const start = end - closeTag.length;
+        if (lower.startsWith(closeTag, start) && isLineStart(text, from, start)) {
+          matchedStart = start;
+          break;
+        }
+      }
     }
+
+    if (matchedStart !== -1) {
+      bestEnd = matchedStart;
+      cursor = matchedStart;
+      continue;
+    }
+
+    if (unmaskTrailingDoneClose && streaming && cursor === text.length && end > from) {
+      const lastNl = text.lastIndexOf('\n', end - 1);
+      const lineStart = lastNl >= from ? lastNl + 1 : from;
+      let tagStart = lineStart;
+      while (tagStart < end && (text[tagStart] === ' ' || text[tagStart] === '\t')) tagStart++;
+      const tail = text.slice(tagStart, end);
+      if (tail.startsWith('</') && '</agent_done>'.startsWith(asciiLower(tail))) {
+        return tagStart;
+      }
+    }
+
+    break;
   }
-  return limit;
+
+  return bestEnd;
 }
 
 function findInlineCodeClose(text: string, from: number, ticks: number): number {
@@ -226,7 +261,12 @@ function findInlineCodeClose(text: string, from: number, ticks: number): number 
     if (text[j] === '`') {
       let runEnd = j;
       while (runEnd < text.length && text[runEnd] === '`') runEnd++;
-      if (runEnd - j === ticks) return runEnd;
+      if (runEnd - j === ticks) {
+        if (isStrayInlineWrapperSpan(text.slice(from, j), ticks)) {
+          return -1;
+        }
+        return runEnd;
+      }
       j = runEnd;
       continue;
     }
@@ -281,10 +321,15 @@ function findMarkdownCodeRanges(text: string, streaming: boolean, options: MaskM
                 lineStart = nextNl + 1;
               }
               if (!closed) {
-                const trailingWrappersStart = findTrailingProtocolWrappersStart(text, contentStart);
-                blockEnd = options.unmaskTrailingDoneClose
-                  ? findTrailingDoneCloseStart(text, contentStart, trailingWrappersStart, streaming)
-                  : trailingWrappersStart;
+                const earliestWrapperStart = findEarliestCompleteProtocolWrapperStart(text, contentStart);
+                blockEnd = Math.min(blockEnd, earliestWrapperStart);
+                blockEnd = findTrailingProtocolCloseStart(
+                  text,
+                  contentStart,
+                  blockEnd,
+                  streaming,
+                  Boolean(options.unmaskTrailingDoneClose),
+                );
               }
             }
             ranges.push([i, blockEnd]);
@@ -306,11 +351,18 @@ function findMarkdownCodeRanges(text: string, streaming: boolean, options: MaskM
         continue;
       }
       if (streaming && !text.includes('\n', openEnd)) {
-        const unmatchedClose = findUnmatchedProtocolCloseInInlineTail(text, openEnd);
-        const spanEnd = unmatchedClose === -1 ? text.length : unmatchedClose;
-        ranges.push([i, spanEnd]);
-        i = spanEnd;
-        continue;
+        const tail = text.slice(openEnd);
+        const strayStreamingSpan = hasCompleteProtocolWrapper(tail) ||
+          isStrayInlineWrapperSpan(tail, ticks) ||
+          (ticks === 1 && /^\s/.test(tail) && tail.includes('<')) ||
+          hasProsePartialWrapperOpener(tail);
+        if (!strayStreamingSpan) {
+          const unmatchedClose = findUnmatchedProtocolCloseInInlineTail(text, openEnd);
+          const spanEnd = unmatchedClose === -1 || unmatchedClose === openEnd ? text.length : unmatchedClose;
+          ranges.push([i, spanEnd]);
+          i = spanEnd;
+          continue;
+        }
       }
       i = openEnd;
       continue;
@@ -332,7 +384,11 @@ function collectPlaceholders(slice: string, sentinel: string): number[] {
   return indices;
 }
 
-function unmaskBrokenProtocolWrappers(masked: MaskedSegments, implicitLeadingDoneOpen: boolean): MaskedSegments {
+function unmaskBrokenProtocolWrappers(
+  masked: MaskedSegments,
+  implicitLeadingDoneOpen: boolean,
+  streaming: boolean,
+): MaskedSegments {
   if (masked.segments.length === 0) return masked;
 
   const placeholderRe = new RegExp(`${ escapeRegExp(masked.sentinel) }(\\d+)\u0000`, 'g');
@@ -370,7 +426,9 @@ function unmaskBrokenProtocolWrappers(masked: MaskedSegments, implicitLeadingDon
           let candidate = -1;
           for (let p = preceding.length - 1; p >= 0; p--) {
             const idx = preceding[p];
-            const segLower = asciiLower(segments[idx] ?? '');
+            const seg = segments[idx] ?? '';
+            if (PURE_INLINE_TAG_MENTION_RE.test(seg)) continue;
+            const segLower = asciiLower(seg);
             const lastOpen = segLower.lastIndexOf(openTag);
             if (lastOpen === -1) continue;
             if (lastOpen > segLower.lastIndexOf(closeTag)) {
@@ -384,7 +442,7 @@ function unmaskBrokenProtocolWrappers(masked: MaskedSegments, implicitLeadingDon
         }
       }
 
-      if (openPos !== null) {
+      if (!streaming && openPos !== null) {
         const following = collectPlaceholders(text.slice(openPos + openTag.length), masked.sentinel);
         let candidate = -1;
         for (const idx of following) {
@@ -435,6 +493,7 @@ function maskMarkdownCode(text: string, streaming: boolean, options: MaskMarkdow
   return unmaskBrokenProtocolWrappers(
     { text: out, sentinel, segments },
     Boolean(options.unmaskTrailingDoneClose),
+    streaming,
   );
 }
 
@@ -548,12 +607,6 @@ export function stripProtocolTags(text: string | null | undefined): string {
   return restoreSegments(stripped, maskedCode);
 }
 
-/** Protocol tags that wrap the "end of turn" — everything after the opening
- *  tag is an internal control payload the user must never see. The opening
- *  tag alone is a complete signal to stop rendering, even before the close
- *  arrives. */
-const PARTIAL_WRAPPER_START_RE = /<(AGENT_DONE|AGENT_BLOCKED|AGENT_CONTINUE|ABORT_WORKFLOW|overheard|speak|citations)\b/i;
-
 /**
  * Streaming-aware strip. Runs the same pair-removal as `stripProtocolTags`
  * and additionally truncates the buffer at the first opening protocol tag,
@@ -580,8 +633,6 @@ export function stripProtocolTagsStreaming(text: string | null | undefined): str
   const bounded = match ? cleaned.slice(0, match.index) : holdBackPartialOpener(cleaned);
   return restoreSegments(restoreSegments(bounded, maskedA2a), maskedCode).trim();
 }
-
-const WRAPPER_OPENERS = ['<agent_done', '<agent_blocked', '<agent_continue', '<abort_workflow', '<overheard', '<speak', '<citations'];
 
 /** A flush can land mid-tag (`…answer. <AGE`). Emitting that and then the
  *  truncated `…answer.` on the next flush shrinks the stream, and consumers

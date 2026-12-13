@@ -239,4 +239,137 @@ describe('stripProtocolTags code-span protection', () => {
     expect(stripProtocolTagsForUi(repro5)).toBe('x\n```\ncode');
     expect(stripProtocolTagsStreaming(repro5)).toBe('x\n```\ncode');
   });
+
+  it('never leaks protocol wrappers or bodies across any streamed prefix after a stray backtick (R3-1)', () => {
+    // risk: streaming an unclosed inline code span after a stray backtick masked the rest of the line and leaked complete or partial wrappers.
+    const cases: {
+      input:           string;
+      expected:        string;
+      expectedRaw:     string;
+      forbiddenTokens: string[];
+    }[] = [
+      {
+        input:           'Press the ` key. <AGENT_DONE>Task finished.</AGENT_DONE>',
+        expected:        'Press the ` key.',
+        expectedRaw:     'Press the ` key. ',
+        forbiddenTokens: ['<AGENT_DONE', 'Task finished', '</AGENT_DONE'],
+      },
+      {
+        input:           'Press the ` key. <AGENT_BLOCKED><BLOCKER_REASON>no token</BLOCKER_REASON></AGENT_BLOCKED>',
+        expected:        'Press the ` key.',
+        expectedRaw:     'Press the ` key. ',
+        forbiddenTokens: ['<AGENT_BLOCKED', '<BLOCKER_REASON', 'no token', '</AGENT_BLOCKED'],
+      },
+      {
+        input:           'Press the ` key [1]. <citations><source num="1" title="t" origin="o" /></citations>',
+        expected:        'Press the ` key [1].',
+        expectedRaw:     'Press the ` key [1]. ',
+        forbiddenTokens: ['<citations', '<source', 'title="t"', '</citations'],
+      },
+      {
+        input:           'Press the ` key.\nAll set. <AGENT_DONE>\nRan `ls` fine\nNeeds user input: no\n</AGENT_DONE>',
+        expected:        'Press the ` key.\nAll set.',
+        expectedRaw:     'Press the ` key.\nAll set. ',
+        forbiddenTokens: ['<AGENT_DONE', 'Ran', '`ls`', 'Needs user input', '</AGENT_DONE'],
+      },
+      {
+        input:           'Press ` key. <AGENT_DONE>Ran `ls` ok</AGENT_DONE>',
+        expected:        'Press ` key.',
+        expectedRaw:     'Press ` key. ',
+        forbiddenTokens: ['<AGENT_DONE', 'Ran', '`ls`', 'ok', '</AGENT_DONE'],
+      },
+    ];
+
+    for (const { input, expected, expectedRaw, forbiddenTokens } of cases) {
+      for (let len = 1; len <= input.length; len++) {
+        const streamed = stripProtocolTagsStreaming(input.slice(0, len));
+        for (const token of forbiddenTokens) {
+          expect(streamed, `leaked "${ token }" at prefix len=${ len }: ${ JSON.stringify(input.slice(0, len)) }`).not.toContain(token);
+        }
+        expect(expected.startsWith(streamed), `unexpected prefix growth at len=${ len }: ${ JSON.stringify(streamed) }`).toBe(true);
+      }
+      expect(stripProtocolTags(input)).toBe(expectedRaw);
+      expect(stripProtocolTagsForUi(input)).toBe(expected);
+      expect(stripProtocolTagsStreaming(input)).toBe(expected);
+    }
+
+    // Multi-backtick inline spans still stream chunk-by-chunk with zero truncation.
+    const multiInline = 'Use `` `<AGENT_DONE>` `` inline.';
+    for (let len = 1; len <= multiInline.length; len++) {
+      const chunk = multiInline.slice(0, len);
+      expect(stripProtocolTagsStreaming(chunk)).toBe(chunk.trim());
+    }
+  });
+
+  it('never leaks wrapper bodies mid-stream when the wrapper mentions its own closing tag in inline code (R3-2)', () => {
+    // risk: unmasking a following inline `</TAG>` during streaming caused premature pair-closing and leaked the remainder of the wrapper body.
+    const cases: {
+      input:           string;
+      expected:        string;
+      expectedRaw:     string;
+      forbiddenTokens: string[];
+    }[] = [
+      {
+        input:           'Answer.\n\n<AGENT_DONE>\nI explained `</AGENT_DONE>` usage.\nNeeds user input: no\n</AGENT_DONE>',
+        expected:        'Answer.',
+        expectedRaw:     'Answer.\n\n',
+        forbiddenTokens: ['<AGENT_DONE', 'I explained', '</AGENT_DONE', 'usage.', 'Needs user input'],
+      },
+      {
+        input:           'Answer.\n\n<AGENT_BLOCKED>\n<BLOCKER_REASON>parser choked on `</AGENT_BLOCKED>` token</BLOCKER_REASON>\n</AGENT_BLOCKED>',
+        expected:        'Answer.',
+        expectedRaw:     'Answer.\n\n',
+        forbiddenTokens: ['<AGENT_BLOCKED', '<BLOCKER_REASON', 'parser choked', '</AGENT_BLOCKED', 'token'],
+      },
+    ];
+
+    for (const { input, expected, expectedRaw, forbiddenTokens } of cases) {
+      for (let len = 1; len <= input.length; len++) {
+        const streamed = stripProtocolTagsStreaming(input.slice(0, len));
+        for (const token of forbiddenTokens) {
+          expect(streamed, `leaked "${ token }" at prefix len=${ len }: ${ JSON.stringify(input.slice(0, len)) }`).not.toContain(token);
+        }
+        expect(expected.startsWith(streamed), `unexpected prefix output at len=${ len }: ${ JSON.stringify(streamed) }`).toBe(true);
+      }
+      expect(stripProtocolTags(input)).toBe(expectedRaw);
+      expect(stripProtocolTagsForUi(input)).toBe(expected);
+      expect(stripProtocolTagsStreaming(input)).toBe(expected);
+    }
+  });
+
+  it('strips real wrappers after an unclosed prose fence across all four wrapper shapes (R3-3)', () => {
+    // risk: unclosed prose fences hid wrappers that contained nested fences, inline closing-tag mentions, trailing prose, or mid-line openers.
+    const repro3a = 'Output:\n```\ncode\n<AGENT_DONE>\nRan:\n```\nls\n```\nNeeds user input: no\n</AGENT_DONE>';
+    expect(stripProtocolTags(repro3a)).toBe('Output:\n```\ncode\n');
+    expect(stripProtocolTagsForUi(repro3a)).toBe('Output:\n```\ncode');
+    expect(stripProtocolTagsStreaming(repro3a)).toBe('Output:\n```\ncode');
+
+    const repro3b = 'Output:\n```\ncode\n<AGENT_DONE>\nexplained `</AGENT_DONE>`\n</AGENT_DONE>';
+    expect(stripProtocolTags(repro3b)).toBe('Output:\n```\ncode\n');
+    expect(stripProtocolTagsForUi(repro3b)).toBe('Output:\n```\ncode');
+    expect(stripProtocolTagsStreaming(repro3b)).toBe('Output:\n```\ncode');
+
+    const repro3c = 'x\n```\ncode\n<AGENT_DONE>\nSECRET\n</AGENT_DONE>\ntrailing';
+    expect(stripProtocolTags(repro3c)).toBe('x\n```\ncode\n\ntrailing');
+    expect(stripProtocolTagsForUi(repro3c)).toBe('x\n```\ncode\n\ntrailing');
+    expect(stripProtocolTagsStreaming(repro3c)).toBe('x\n```\ncode\n\ntrailing');
+
+    const repro3d = 'x\n```\ncode\nDone. <AGENT_DONE>SECRET</AGENT_DONE>';
+    expect(stripProtocolTags(repro3d)).toBe('x\n```\ncode\nDone. ');
+    expect(stripProtocolTagsForUi(repro3d)).toBe('x\n```\ncode\nDone.');
+    expect(stripProtocolTagsStreaming(repro3d)).toBe('x\n```\ncode\nDone.');
+  });
+
+  it('does not unmask a pure self-contained inline tag mention when a bare closing tag follows in prose (R3-4)', () => {
+    // risk: unmasking a pure `<AGENT_DONE>` inline code mention caused a later bare </AGENT_DONE> to delete the prose between them.
+    const singleBacktick = 'Use `<AGENT_DONE>` to finish. A bare </AGENT_DONE> closes it.';
+    expect(stripProtocolTags(singleBacktick)).toBe(singleBacktick);
+    expect(stripProtocolTagsForUi(singleBacktick)).toBe(singleBacktick);
+    expect(stripProtocolTagsStreaming(singleBacktick)).toBe(singleBacktick);
+
+    const doubleBacktick = 'Use `` `<AGENT_DONE>` `` to finish. A bare </AGENT_DONE> closes it.';
+    expect(stripProtocolTags(doubleBacktick)).toBe(doubleBacktick);
+    expect(stripProtocolTagsForUi(doubleBacktick)).toBe(doubleBacktick);
+    expect(stripProtocolTagsStreaming(doubleBacktick)).toBe(doubleBacktick);
+  });
 });
