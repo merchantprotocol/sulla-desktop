@@ -84,6 +84,10 @@ const LINE_PROTOCOL_WRAPPER_RE = /^[ \t]*<(?:(?:AGENT_DONE|AGENT_BLOCKED|AGENT_C
 
 const PURE_INLINE_TAG_MENTION_RE = /^`+\s*`?<[a-z_]+>`?\s*`+$/i;
 
+const INLINE_TAG_OPEN_RE = /^[ \t`]*</;
+
+const INLINE_TAG_CLOSE_TRAIL_RE = /^[ \t`]*$/;
+
 interface MaskMarkdownCodeOptions {
   unmaskTrailingDoneClose?: boolean;
 }
@@ -113,49 +117,42 @@ function parseFenceLinePrefix(text: string, lineStart: number, lineEnd: number):
   return { pos, quoteDepth };
 }
 
-function findEarliestCompleteProtocolWrapperStart(text: string, from: number): number {
+function findEarliestCompleteProtocolWrapper(text: string, from: number): { start: number; end: number } | null {
   const lower = asciiLower(text);
-  let earliest = text.length;
+  let earliestStart = text.length;
+  let earliestEnd = -1;
 
   for (const tag of PROTOCOL_WRAPPER_TAGS) {
     const openTag = `<${ tag }>`;
     const closeTag = `</${ tag }>`;
     const openIdx = lower.indexOf(openTag, from);
-    if (openIdx === -1 || openIdx >= earliest) continue;
-    if (lower.includes(closeTag, openIdx + openTag.length)) {
-      earliest = openIdx;
+    if (openIdx === -1 || openIdx >= earliestStart) continue;
+    const closeIdx = lower.indexOf(closeTag, openIdx + openTag.length);
+    if (closeIdx !== -1) {
+      earliestStart = openIdx;
+      earliestEnd = closeIdx + closeTag.length;
     }
   }
 
-  return earliest;
+  return earliestEnd === -1 ? null : { start: earliestStart, end: earliestEnd };
 }
 
-function hasCompleteProtocolWrapper(text: string): boolean {
-  return findEarliestCompleteProtocolWrapperStart(text, 0) < text.length;
+function findEarliestCompleteProtocolWrapperStart(text: string, from: number): number {
+  return findEarliestCompleteProtocolWrapper(text, from)?.start ?? text.length;
 }
 
-function isStrayInlineWrapperPrefix(prefix: string, ticks: number): boolean {
-  return prefix.includes('\n') || /[.!?]\s/.test(prefix) || (ticks === 1 && /^\s/.test(prefix));
-}
-
-function isStrayInlineWrapperSpan(body: string, ticks: number): boolean {
+function hasUnclosedProtocolWrapperOpener(body: string): boolean {
   const openerRe = new RegExp(PARTIAL_WRAPPER_START_RE.source, 'gi');
+  const lower = asciiLower(body);
   let match: RegExpExecArray | null;
   while ((match = openerRe.exec(body)) !== null) {
-    if (isStrayInlineWrapperPrefix(body.slice(0, match.index), ticks)) {
+    const tag = asciiLower(match[1]);
+    const closeTag = `</${ tag }>`;
+    if (!lower.includes(closeTag, match.index + match[0].length)) {
       return true;
     }
   }
   return false;
-}
-
-function hasProsePartialWrapperOpener(tail: string): boolean {
-  const lt = tail.lastIndexOf('<');
-  if (lt <= 0) return false;
-  if (!/[.!?]\s/.test(tail.slice(0, lt))) return false;
-  const fragment = asciiLower(tail.slice(lt));
-  if (/\s/.test(fragment)) return false;
-  return WRAPPER_OPENERS.some(opener => opener.startsWith(fragment));
 }
 
 function findUnmatchedProtocolCloseInInlineTail(text: string, from: number): number {
@@ -262,7 +259,8 @@ function findInlineCodeClose(text: string, from: number, ticks: number): number 
       let runEnd = j;
       while (runEnd < text.length && text[runEnd] === '`') runEnd++;
       if (runEnd - j === ticks) {
-        if (isStrayInlineWrapperSpan(text.slice(from, j), ticks)) {
+        const body = text.slice(from, j);
+        if (hasUnclosedProtocolWrapperOpener(body) && (body.includes('\n') || !INLINE_TAG_OPEN_RE.test(body))) {
           return -1;
         }
         return runEnd;
@@ -352,16 +350,17 @@ function findMarkdownCodeRanges(text: string, streaming: boolean, options: MaskM
       }
       if (streaming && !text.includes('\n', openEnd)) {
         const tail = text.slice(openEnd);
-        const strayStreamingSpan = hasCompleteProtocolWrapper(tail) ||
-          isStrayInlineWrapperSpan(tail, ticks) ||
-          (ticks === 1 && /^\s/.test(tail) && tail.includes('<')) ||
-          hasProsePartialWrapperOpener(tail);
-        if (!strayStreamingSpan) {
-          const unmatchedClose = findUnmatchedProtocolCloseInInlineTail(text, openEnd);
-          const spanEnd = unmatchedClose === -1 || unmatchedClose === openEnd ? text.length : unmatchedClose;
-          ranges.push([i, spanEnd]);
-          i = spanEnd;
-          continue;
+        if (INLINE_TAG_OPEN_RE.test(tail)) {
+          const completeWrapper = findEarliestCompleteProtocolWrapper(tail, 0);
+          if (completeWrapper === null || INLINE_TAG_CLOSE_TRAIL_RE.test(tail.slice(completeWrapper.end))) {
+            const unmatchedClose = findUnmatchedProtocolCloseInInlineTail(text, openEnd);
+            const spanEnd = unmatchedClose === -1 || INLINE_TAG_CLOSE_TRAIL_RE.test(text.slice(openEnd, unmatchedClose))
+              ? text.length
+              : unmatchedClose;
+            ranges.push([i, spanEnd]);
+            i = spanEnd;
+            continue;
+          }
         }
       }
       i = openEnd;

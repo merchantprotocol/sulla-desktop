@@ -372,4 +372,121 @@ describe('stripProtocolTags code-span protection', () => {
     expect(stripProtocolTagsForUi(doubleBacktick)).toBe(doubleBacktick);
     expect(stripProtocolTagsStreaming(doubleBacktick)).toBe(doubleBacktick);
   });
+
+  it('never leaks wrappers or bodies across any streamed prefix for stray backticks without punctuation (R4-1)', () => {
+    // risk: stray backticks inside words, identifiers, parens, or multi-backtick prose skipped punctuation heuristics and masked trailing wrappers.
+    const completeCases: {
+      input:           string;
+      expected:        string;
+      expectedRaw:     string;
+      forbiddenTokens: string[];
+    }[] = [
+      {
+        input:           'Don`t worry <AGENT_DONE>SECRET</AGENT_DONE>',
+        expected:        'Don`t worry',
+        expectedRaw:     'Don`t worry ',
+        forbiddenTokens: ['<AGENT_DONE', 'SECRET', '</AGENT_DONE'],
+      },
+      {
+        input:           'The `key is here <AGENT_DONE>SECRET</AGENT_DONE>',
+        expected:        'The `key is here',
+        expectedRaw:     'The `key is here ',
+        forbiddenTokens: ['<AGENT_DONE', 'SECRET', '</AGENT_DONE'],
+      },
+      {
+        input:           'Run `ls now <AGENT_DONE>SECRET `ls` SECRET</AGENT_DONE>',
+        expected:        'Run `ls now',
+        expectedRaw:     'Run `ls now ',
+        forbiddenTokens: ['<AGENT_DONE', 'SECRET', '`ls`', '</AGENT_DONE'],
+      },
+      {
+        input:           'The `x <AGENT_BLOCKED><BLOCKER_REASON>SECRET</BLOCKER_REASON><UNBLOCK_REQUIREMENTS>SECRET</UNBLOCK_REQUIREMENTS></AGENT_BLOCKED>',
+        expected:        'The `x',
+        expectedRaw:     'The `x ',
+        forbiddenTokens: ['<AGENT_BLOCKED', '<BLOCKER_REASON', '<UNBLOCK_REQUIREMENTS', 'SECRET', '</AGENT_BLOCKED'],
+      },
+      {
+        input:           'See the `x [1] <citations><source num="1" title="SECRET" origin="o" /></citations>',
+        expected:        'See the `x [1]',
+        expectedRaw:     'See the `x [1] ',
+        forbiddenTokens: ['<citations', '<source', 'SECRET', '</citations'],
+      },
+      {
+        input:           'Working on `it <AGENT_CONTINUE><STATUS_REPORT>SECRET</STATUS_REPORT></AGENT_CONTINUE>',
+        expected:        'Working on `it',
+        expectedRaw:     'Working on `it ',
+        forbiddenTokens: ['<AGENT_CONTINUE', '<STATUS_REPORT', 'SECRET', '</AGENT_CONTINUE'],
+      },
+      {
+        input:           'Press (`) <AGENT_DONE>SECRET</AGENT_DONE>',
+        expected:        'Press (`)',
+        expectedRaw:     'Press (`) ',
+        forbiddenTokens: ['<AGENT_DONE', 'SECRET', '</AGENT_DONE'],
+      },
+      {
+        input:           'Type `` to quote <AGENT_DONE>SECRET</AGENT_DONE>',
+        expected:        'Type `` to quote',
+        expectedRaw:     'Type `` to quote ',
+        forbiddenTokens: ['<AGENT_DONE', 'SECRET', '</AGENT_DONE'],
+      },
+      {
+        input:           'It`s fine <speak>SECRET</speak> and <AGENT_DONE>SECRET</AGENT_DONE>',
+        expected:        'It`s fine  and',
+        expectedRaw:     'It`s fine  and ',
+        forbiddenTokens: ['<speak', '</speak', '<AGENT_DONE', '</AGENT_DONE', 'SECRET'],
+      },
+    ];
+
+    for (const { input, expected, expectedRaw, forbiddenTokens } of completeCases) {
+      for (let len = 1; len <= input.length; len++) {
+        const streamed = stripProtocolTagsStreaming(input.slice(0, len));
+        for (const token of forbiddenTokens) {
+          expect(streamed, `leaked "${ token }" at prefix len=${ len }: ${ JSON.stringify(input.slice(0, len)) }`).not.toContain(token);
+        }
+        expect(expected.startsWith(streamed), `unexpected prefix output at len=${ len }: ${ JSON.stringify(streamed) }`).toBe(true);
+      }
+      expect(stripProtocolTags(input)).toBe(expectedRaw);
+      expect(stripProtocolTagsForUi(input)).toBe(expected);
+      expect(stripProtocolTagsStreaming(input)).toBe(expected);
+    }
+
+    // Cut-off turn with unclosed wrapper after a stray backtick truncates cleanly on every prefix.
+    const cutoff = 'The `key is here <AGENT_DONE>SECRET and more SECRET';
+    const expectedCutoff = 'The `key is here';
+    for (let len = 1; len <= cutoff.length; len++) {
+      const streamed = stripProtocolTagsStreaming(cutoff.slice(0, len));
+      for (const token of ['<AGENT_DONE', 'SECRET', 'and more']) {
+        expect(streamed, `leaked "${ token }" at prefix len=${ len }: ${ JSON.stringify(cutoff.slice(0, len)) }`).not.toContain(token);
+      }
+      expect(expectedCutoff.startsWith(streamed), `unexpected prefix output at len=${ len }: ${ JSON.stringify(streamed) }`).toBe(true);
+    }
+    expect(stripProtocolTagsStreaming(cutoff)).toBe(expectedCutoff);
+
+    // Valid closed inline spans with paired tags embedded in prose remain intact.
+    const validPairedWithProse = 'Example: `foo <AGENT_DONE>example</AGENT_DONE> bar` stays visible.';
+    expect(stripProtocolTags(validPairedWithProse)).toBe(validPairedWithProse);
+    expect(stripProtocolTagsForUi(validPairedWithProse)).toBe(validPairedWithProse);
+    expect(stripProtocolTagsStreaming(validPairedWithProse)).toBe(validPairedWithProse);
+  });
+
+  it('streams paired inline protocol-tag spans monotonically with zero flicker before the closing backtick (R4-3)', () => {
+    // risk: treating a complete wrapper at the end of an unclosed inline span as stray caused a 1-frame shrink right before the closing backtick arrived.
+    const cases = [
+      'The `<AGENT_DONE>summary</AGENT_DONE>` wrapper',
+      'The `` `<AGENT_DONE>summary</AGENT_DONE>` `` wrapper',
+    ];
+
+    for (const s of cases) {
+      let prev = '';
+      for (let len = 1; len <= s.length; len++) {
+        const prefix = s.slice(0, len);
+        const streamed = stripProtocolTagsStreaming(prefix);
+        expect(streamed, `flicker at prefix len=${ len }: ${ JSON.stringify(prefix) }`).toBe(prefix.trim());
+        expect(streamed.length >= prev.length && streamed.startsWith(prev), `stream shrank at len=${ len }: ${ JSON.stringify(prev) } -> ${ JSON.stringify(streamed) }`).toBe(true);
+        prev = streamed;
+      }
+      expect(stripProtocolTags(s)).toBe(s);
+      expect(stripProtocolTagsForUi(s)).toBe(s);
+    }
+  });
 });
