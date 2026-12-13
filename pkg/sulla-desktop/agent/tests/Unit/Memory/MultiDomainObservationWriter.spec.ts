@@ -193,7 +193,7 @@ dbDescribe('MultiDomainObservationWriter with isolated Postgres', () => {
     expect(results.map(result => result.applied).sort()).toEqual([0, 1]);
     expect(results.map(result => result.ignored).sort()).toEqual([0, 1]);
     const claims = await testDatabase.query(`SELECT claim_id, head_revision_id FROM multi_domain_observation_claims
-      WHERE subject_id=$1 AND agent_id=$2 AND workspace_id=$3 AND auth_epoch=$4 AND domain='projects'`,
+      WHERE subject_id=$1 AND agent_id=$2 AND workspace_id=$3 AND auth_epoch=$4 AND domain='projects' AND claim_subject='cas project'`,
     [scope.subjectId, scope.agentId, scope.workspaceId, scope.authEpoch]);
     expect(claims).toHaveLength(1);
     expect(await testDatabase.query(`SELECT revision_id FROM multi_domain_observation_revisions WHERE source_id=ANY($1::text[])`, [[first.sourceId, second.sourceId]])).toHaveLength(1);
