@@ -889,6 +889,21 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     return;
   }
 
+  if (kindRaw === 'status_report') {
+    const text = content.trim();
+    if (!text) return;
+    ctx.messages.push({
+      id:        chatEventMessageId(ctx, agentId, msgThreadId, msg, 'status_report'),
+      ...creationTime,
+      channelId: agentId,
+      threadId:  msgThreadId,
+      role:      'assistant',
+      kind:      'status_report',
+      content:   text,
+    });
+    return;
+  }
+
   if (!content.trim()) {
     console.warn(`⚠️ [MessageDispatcher] EMPTY CONTENT assistant message dropped`, {
       msgType: msg.type, channel: agentId, threadId: msgThreadId,

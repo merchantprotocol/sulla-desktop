@@ -2485,7 +2485,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     // `extras` with intentionally empty content. Don't drop them here —
     // the renderer needs them to close bubbles or render cards.
     const isSentinelKind = kind === 'streaming_complete' || kind === 'thinking_complete' || kind === 'reply_attempt_superseded';
-    const isStructuredKind = extras?.readinessWaitId !== undefined || kind === 'citation' || kind === 'chat_tool_activity' || kind === 'workflow_document' || kind === 'tool_approval' || kind === 'tool_question' || kind === 'file_patch' || kind === 'inline_file_reference';
+    const isStructuredKind = extras?.readinessWaitId !== undefined || kind === 'citation' || kind === 'chat_tool_activity' || kind === 'workflow_document' || kind === 'tool_approval' || kind === 'tool_question' || kind === 'file_patch' || kind === 'inline_file_reference' || kind === 'status_report';
     if (!content && !isSentinelKind && !isStructuredKind) {
       return false;
     }
@@ -2508,7 +2508,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     // caller is responsible for logging the assembled final text once the
     // turn completes, even when it skips re-sending it over the WebSocket
     // because streaming already displayed it — see logConversationMessage).
-    if (kind !== 'thinking' && kind !== 'streaming' && content.trim()) {
+    if (kind !== 'thinking' && kind !== 'streaming' && kind !== 'status_report' && content.trim()) {
       const producer = extras?.producer;
       this.logConversationMessage(state, role, content,
         producer && typeof producer === 'object' ? { producer: producer as ProducerIdentity } : undefined);
@@ -2556,7 +2556,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
 
     if (!sent) {
       console.warn(`[Agent:${ this.name }] Failed to send chat message via WebSocket (kind=${ kind })`);
-    } else if (!extras?.readinessWaitId) {
+    } else if (!extras?.readinessWaitId && kind !== 'status_report') {
       state.metadata.hadUserMessages = true;
     }
     // If this agent is running inside a workflow, also emit a node_thinking

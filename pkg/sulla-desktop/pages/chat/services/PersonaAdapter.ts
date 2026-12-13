@@ -100,6 +100,8 @@ export class PersonaAdapter {
   get backendThreadId(): string | undefined { return this.ci.threadId.value }
   /** Backend ids we've seen (so we don't re-append duplicates on watcher fires). */
   private seen = new Set<string>();
+  /** Backend status_report message ids already applied to ChatController.statusReport. */
+  private seenStatusReports?: Set<string>;
   /** Stable createdAt timestamps keyed by backend message id. */
   private firstSeenAt = new Map<string, number>();
   /** Wall-clock ms when a thinking bubble's `completed` flipped true. Stamped
@@ -686,6 +688,7 @@ export class PersonaAdapter {
     this.loadPersistentArtifacts(this.ci.threadId.value ?? '').catch(err =>
       console.warn('[PersonaAdapter] artifact load failed:', err));
     this.seen.clear();
+    this.seenStatusReports?.clear();
     this.firstSeenAt.clear();
     this.firstCompletedAt.clear();
     this.seenRunning.clear();
@@ -715,6 +718,7 @@ export class PersonaAdapter {
     this.staticWorkflowArtifacts.clear();
     this.persistentArtifacts.clear();
     this.seen.clear();
+    this.seenStatusReports?.clear();
     this.ci.dispose();
   }
 
@@ -802,6 +806,7 @@ export class PersonaAdapter {
     let supersessionSeen = false;
     const liveIds = new Set(backend.filter(message => message?.id).map(message => message.id));
     for (const id of this.seen) if (!liveIds.has(id)) this.seen.delete(id);
+    if (this.seenStatusReports) for (const id of this.seenStatusReports) if (!liveIds.has(id)) this.seenStatusReports.delete(id);
     for (const map of [this.lastRawSignature, this.lastMappedHash, this.firstSeenAt, this.firstCompletedAt]) {
       for (const id of map.keys()) if (!liveIds.has(id)) map.delete(id);
     }
@@ -1059,6 +1064,15 @@ export class PersonaAdapter {
   }
 
   private mapBackendMessage(b: BackendMessage): Message | null {
+    if (b.kind === 'status_report') {
+      this.seenStatusReports ??= new Set<string>();
+      if (!this.seenStatusReports.has(b.id)) {
+        this.seenStatusReports.add(b.id);
+        this.controller.setStatusReport((b.content ?? '').trim() || null);
+      }
+      return null;
+    }
+
     const projected = this.backendMessageProjector.project(b, {
       graphRunning: this.ci?.graphRunning?.value ?? false,
       stableCreatedAt: (backendId, createdAt) => this.stableCreatedAt(backendId, createdAt),

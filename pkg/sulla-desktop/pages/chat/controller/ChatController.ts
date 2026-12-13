@@ -226,8 +226,9 @@ export class ChatController {
   readonly sidebar:    Ref<SidebarState>;
   readonly connection: Ref<ConnectionState>;
   readonly model:      Ref<ModelDescriptor>;
-  readonly usage:      Ref<TokenUsage>;
-  readonly heartbeat:  Ref<ChatHeartbeatStatus | null>;
+  readonly usage:        Ref<TokenUsage>;
+  readonly heartbeat:    Ref<ChatHeartbeatStatus | null>;
+  readonly statusReport: Ref<string | null>;
 
   // Derived views — read-only computed helpers components can consume.
   readonly messages:       ComputedRef<Message[]>;
@@ -311,6 +312,7 @@ export class ChatController {
     if (opts.threadId && !opts.hydrateFrom) this.liveEdits.begin();
     this.usage = ref(emptyTokenUsage());
     this.heartbeat = ref(null);
+    this.statusReport = ref(null);
 
     this.messages = computed(() => this.thread.value.messages.filter(message => message.superseded !== true));
     this.isRunning = computed(() => isRunning(this.runState.value));
@@ -358,6 +360,7 @@ export class ChatController {
     this.popover.value = blank.popover;
     this.modals.value = blank.modals;
     this.heartbeat.value = null;
+    this.statusReport.value = null;
     this.bus.emit({ kind: 'threadHydrated', threadId: this.thread.value.id });
   }
 
@@ -871,6 +874,11 @@ export class ChatController {
     if (current?.threadId === status.threadId && (current.revision ?? 0) > (status.revision ?? 0)) return false;
     this.heartbeat.value = status;
     return true;
+  }
+
+  setStatusReport(report: string | null): void {
+    const normalized = typeof report === 'string' ? report.trim() : '';
+    this.statusReport.value = normalized || null;
   }
 
   setBackendThreadId(threadId: string): void {
@@ -1651,6 +1659,8 @@ export class ChatController {
     // The backend thread belongs to this tab's persona, not the stored blob.
     // DB-restored blobs often lack it; dropping it left per-chat features
     // (heartbeat, sub-agent cards) unable to find their backend thread.
+    const previousThreadId = this.thread.value.id;
+    const previousBackendThreadId = this.thread.value.backendThreadId;
     const backendThreadId = this.thread.value.backendThreadId ?? state.thread.backendThreadId;
     const mergedMessages = this.mergeMessagesByProducerKey(state.thread.messages, state.thread.messages);
     // Keep every row in a paged database result: its cursor is anchored before
@@ -1679,6 +1689,9 @@ export class ChatController {
     // A hydrated state is a whole thread, settings included.
     this.liveEdits.end();
     if (this.heartbeat.value?.threadId !== state.thread.backendThreadId) this.heartbeat.value = null;
+    if (previousThreadId !== state.thread.id || (state.thread.backendThreadId && previousBackendThreadId !== state.thread.backendThreadId)) {
+      this.statusReport.value = null;
+    }
     this.bus.emit({ kind: 'threadHydrated', threadId: state.thread.id });
   }
 

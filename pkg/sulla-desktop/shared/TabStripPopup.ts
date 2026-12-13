@@ -13,7 +13,7 @@ export interface TabAttentionRow {
   id:        string;
   title:     string;
   reason:    string;
-  state:     'you' | 'stalled' | 'working' | 'waiting' | 'quiet' | 'idle';
+  state:     'you' | 'stalled' | 'working' | 'waiting' | 'monitoring' | 'quiet' | 'idle';
   iconPath?: string;
 }
 

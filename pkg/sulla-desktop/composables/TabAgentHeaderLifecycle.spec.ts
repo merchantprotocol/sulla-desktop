@@ -63,7 +63,8 @@ async function mountShell(count = 1, toggleTheme: () => void = () => {}, useReal
     routes:  [{ path: '/Browser/:id', component: { render: () => null } }],
   });
 
-  await router.push(`/Browser/${ store.tabs[0].id }`);
+  const activeTab = store.tabs[0] ?? store.ensureOneTab();
+  await router.push(`/Browser/${ activeTab.id }`);
   const generation = ref(0);
   const tabProps = new Map<string, InstanceType<typeof TabStripTab>['$props']>();
   const state = new WindowTabStripState(window, ipc.events!);
@@ -140,6 +141,14 @@ describe('window tab state with real AgentHeaders', () => {
     ipc.events!.emit('internal-tab-view:chat-running', {}, chat.id, false);
     await nextTick();
     expect(replacement?.tab).toMatchObject({ working: false, activity: 'you' });
+
+    ipc.events!.emit('internal-tab-view:chat-running', {}, chat.id, false, { state: 'monitoring', detail: 'Heartbeat every 15m' });
+    await nextTick();
+    const tabLink = shell.root.querySelector(`[data-tab-id="${ headerTabId }"]`);
+    expect(replacement?.tab).toMatchObject({ working: false, activity: 'monitoring' });
+    expect(tabLink?.classList.contains('tab-busy')).toBe(true);
+    expect(tabLink?.classList.contains('tab-idle')).toBe(false);
+    expect(tabLink?.querySelector('.tab-activity-monitoring')).not.toBeNull();
   });
 
   it('invokes the mode change from the accessible native button click', async() => {

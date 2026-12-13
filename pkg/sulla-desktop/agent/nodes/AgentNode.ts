@@ -213,6 +213,14 @@ export class AgentNode extends BaseNode {
       }
     }
 
+    if (agentOutcome.status === 'continue' && agentOutcome.statusReport) {
+      try {
+        await this.wsChatMessage(state, agentOutcome.statusReport, 'assistant', 'status_report');
+      } catch (error) {
+        console.warn('[AgentNode] Failed to emit status_report:', error);
+      }
+    }
+
     // Store outcome on metadata
     const statusNote = this.toOneLineStatusNote(
       agentOutcome.statusReport ||
@@ -603,7 +611,7 @@ export class AgentNode extends BaseNode {
         ? stripProtocolTags(formattedReply)
         : proseWithoutWrappers || outcome.summary || '';
     } else if (outcome.status === 'continue') {
-      visibleMessage = proseWithoutWrappers || outcome.statusReport || outcome.summary || 'Continuing.';
+      visibleMessage = stripProtocolTags(proseWithoutWrappers).trim();
     } else if (outcome.status === 'blocked') {
       // Preserve any prose the agent wrote before the AGENT_BLOCKED wrapper —
       // this is the agent's explanation or question to the user, critical for

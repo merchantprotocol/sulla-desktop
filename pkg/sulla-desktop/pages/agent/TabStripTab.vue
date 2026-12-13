@@ -21,7 +21,7 @@
         'tab-working': tab.working || tab.activity === 'working',
         'tab-pointer-dragging': dragging,
         'tab-preview': tab.preview,
-        'tab-busy': tab.working || ['you', 'stalled', 'working', 'waiting'].includes(tab.activity ?? ''),
+        'tab-busy': tab.working || ['you', 'stalled', 'working', 'waiting', 'monitoring'].includes(tab.activity ?? ''),
         'tab-idle': !renaming && !tab.working && (!tab.activity || tab.activity === 'idle' || tab.activity === 'quiet'),
         'tab-compact': compact,
         'tab-size-icon': iconOnly,
