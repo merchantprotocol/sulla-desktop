@@ -66,6 +66,17 @@ class SyntheticExtractor implements MultiDomainObservationExtractor {
   }
 }
 
+/** PostgresClient.connect resets search_path, so restore the disposable schema on every checkout. */
+class ScopedPostgresClient extends PostgresClient {
+  constructor(private readonly schema: string) { super() }
+
+  override async getClient() {
+    const client = await super.getClient();
+    await client.query("SELECT set_config('search_path', format('%I, public', $1), false)", [this.schema]);
+    return client;
+  }
+}
+
 dbDescribe('MultiDomainObservationWriter with isolated Postgres', () => {
   const testDatabase = new TestDatabase();
   let database: PostgresClient;
@@ -76,7 +87,7 @@ dbDescribe('MultiDomainObservationWriter with isolated Postgres', () => {
   beforeAll(async() => {
     await testDatabase.initialize();
     process.env.SULLA_DATABASE_URL = testDatabase.appUrl();
-    database = new PostgresClient();
+    database = new ScopedPostgresClient(testDatabase.schema);
     await database.initialize();
     repository = new MultiDomainObservationRepository(database);
     reader = new MultiDomainObservationReadRepository(database);
