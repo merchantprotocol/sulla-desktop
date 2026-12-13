@@ -42,7 +42,9 @@ const STRICT_WRAPPER_OPEN_RE = new RegExp(`<(?:${ WRAPPER_TAG_ALT })>`, 'i');
 const PARTIAL_WRAPPER_START_RE = new RegExp(`<(${ WRAPPER_TAG_ALT })\\b`, 'i');
 const LINE_PROTOCOL_WRAPPER_RE = new RegExp(`^[ \\t]*<(?:(?:${ WRAPPER_TAG_ALT })\\b|/(?:${ WRAPPER_TAG_ALT })>)`, 'i');
 const GLUED_CLOSER_TRAIL_RE = new RegExp(`^[ \\t]*</(?:${ INLINE_STREAM_TAG_ALT })>`, 'i');
-const GLUED_FENCE_CLOSER_PREFIX_RE = /^(?:[ \t]*>)*[ \t]*(?:`{3,}|~{3,})[ \t]*$/;
+const GLUED_FENCE_CLOSER_PREFIX_RE = new RegExp(
+  `^(?:[ \\t]*>)*[ \\t]*(?:\`{3,}|~{3,})[ \\t]*(?:</?(?:${ INLINE_STREAM_TAG_ALT })>[ \\t]*)*$`, 'i',
+);
 const PROTOCOL_CLOSER_LINE_PREFIX_RE = new RegExp(
   `^(?:(?:[ \\t]*>)*[ \\t]*(?:\`{3,}|~{3,}))?[ \\t]*(?:</?(?:${ INLINE_STREAM_TAG_ALT })>[ \\t]*)*$`, 'i',
 );
@@ -96,13 +98,16 @@ interface ClosingBucket {
 interface FenceIndex {
   fenceLineByStart:    Map<number, ParsedFenceLine>;
   buckets:             Map<string, ClosingBucket>;
+  infoOpenerBuckets:   Map<string, ClosingBucket>;
   partialEofCandidate: PartialEofCandidate | null;
 }
 
 interface CloserLookaheadOptions {
-  requireCloserLine: boolean;
-  trackOpenPairing:  boolean;
-  streaming:         boolean;
+  requireCloserLine:            boolean;
+  trackOpenPairing:             boolean;
+  streaming:                    boolean;
+  allowTrailingTextOnCloser?:   boolean;
+  allowTrailingInUnclosedChar?: FenceChar;
 }
 
 interface LeadingDoneScanResult {
@@ -129,23 +134,57 @@ function isEscapedAt(text: string, index: number): boolean {
   return backslashes % 2 === 1;
 }
 
-function isBalancedTagInside(bodyLower: string, openTag: string, closeTag: string): { hasClose: boolean; balanced: boolean } {
-  const firstClose = bodyLower.indexOf(closeTag);
-  if (firstClose === -1) return { hasClose: false, balanced: false };
-  const firstOpen = bodyLower.indexOf(openTag);
-  return { hasClose: true, balanced: firstOpen !== -1 && firstOpen < firstClose };
+const EMPTY_POSITIONS: number[] = [];
+
+function collectPositions(lower: string, needle: string): number[] {
+  let idx = lower.indexOf(needle);
+  if (idx === -1) return EMPTY_POSITIONS;
+  const positions: number[] = [];
+  const step = needle.length;
+  while (idx !== -1) {
+    positions.push(idx);
+    idx = lower.indexOf(needle, idx + step);
+  }
+  return positions;
+}
+
+function firstPosInRange(positions: number[], start: number, endExclusive: number): number {
+  if (positions.length === 0 || start >= endExclusive) return -1;
+  let lo = 0;
+  let hi = positions.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (positions[mid] < start) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < positions.length && positions[lo] < endExclusive ? positions[lo] : -1;
+}
+
+function lastPosInRange(positions: number[], start: number, endExclusive: number): number {
+  if (positions.length === 0 || start >= endExclusive) return -1;
+  let lo = 0;
+  let hi = positions.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (positions[mid] < endExclusive) lo = mid + 1;
+    else hi = mid;
+  }
+  const idx = lo - 1;
+  return idx >= 0 && positions[idx] >= start ? positions[idx] : -1;
 }
 
 function isBalancedTagInsideRange(
-  lower: string,
+  ctx: ScanContext,
   start: number,
   end: number,
-  lastCloseIdx: number,
-  openTag: string,
-  closeTag: string,
+  tag: ProtocolWrapperTag,
 ): { hasClose: boolean; balanced: boolean } {
-  if (start >= end || lastCloseIdx < start) return { hasClose: false, balanced: false };
-  return isBalancedTagInside(lower.slice(start, end), openTag, closeTag);
+  if (start >= end) return { hasClose: false, balanced: false };
+  const closeLimit = end - (tag.length + 3) + 1;
+  const firstClose = firstPosInRange(ctx.getTagClosePositions(tag), start, closeLimit);
+  if (firstClose === -1) return { hasClose: false, balanced: false };
+  const firstOpen = firstPosInRange(ctx.getTagOpenPositions(tag), start, firstClose);
+  return { hasClose: true, balanced: firstOpen !== -1 };
 }
 
 function findGluedCloserEnd(text: string, lower: string, pos: number, closeTag: string): number {
@@ -228,9 +267,11 @@ class ScanContext {
   private fenceIndex: FenceIndex | null = null;
   private readonly fenceCache = new Map<number, ScannedFence | null>();
   private readonly fenceCachePartial = new Map<number, ScannedFence | null>();
-  private readonly lastCloseIdxByTag = new Map<ProtocolWrapperTag, number>();
+  private readonly tagOpenPositions = new Map<ProtocolWrapperTag, number[]>();
+  private readonly tagClosePositions = new Map<ProtocolWrapperTag, number[]>();
   private readonly closerLookaheadMemo = new Map<string, Map<number, boolean>>();
   private readonly hiddenCloseMemo = new Map<string, Map<number, number>>();
+  private readonly parityOpenerMemo = new Map<string, number>();
 
   constructor(text: string) {
     this.text = text;
@@ -238,17 +279,31 @@ class ScanContext {
     this.hasAnyFenceToken = text.includes('```') || text.includes('~~~');
   }
 
-  getLastCloseIdx(tag: ProtocolWrapperTag): number {
-    let idx = this.lastCloseIdxByTag.get(tag);
-    if (idx === undefined) {
-      idx = this.lower.lastIndexOf(`</${ tag }>`);
-      this.lastCloseIdxByTag.set(tag, idx);
+  getTagOpenPositions(tag: ProtocolWrapperTag): number[] {
+    let positions = this.tagOpenPositions.get(tag);
+    if (!positions) {
+      positions = collectPositions(this.lower, `<${ tag }>`);
+      this.tagOpenPositions.set(tag, positions);
     }
-    return idx;
+    return positions;
+  }
+
+  getTagClosePositions(tag: ProtocolWrapperTag): number[] {
+    let positions = this.tagClosePositions.get(tag);
+    if (!positions) {
+      positions = collectPositions(this.lower, `</${ tag }>`);
+      this.tagClosePositions.set(tag, positions);
+    }
+    return positions;
+  }
+
+  getLastCloseIdx(tag: ProtocolWrapperTag): number {
+    const positions = this.getTagClosePositions(tag);
+    return positions.length > 0 ? positions[positions.length - 1] : -1;
   }
 
   getCloserLookaheadMemo(tag: ProtocolWrapperTag, opts: CloserLookaheadOptions): Map<number, boolean> {
-    const key = `${ tag }:${ opts.requireCloserLine ? 1 : 0 }:${ opts.trackOpenPairing ? 1 : 0 }:${ opts.streaming ? 1 : 0 }`;
+    const key = `${ tag }:${ opts.requireCloserLine ? 1 : 0 }:${ opts.trackOpenPairing ? 1 : 0 }:${ opts.streaming ? 1 : 0 }:${ opts.allowTrailingTextOnCloser ? 1 : 0 }:${ opts.allowTrailingInUnclosedChar ?? '' }`;
     let memo = this.closerLookaheadMemo.get(key);
     if (!memo) {
       memo = new Map<number, boolean>();
@@ -267,6 +322,14 @@ class ScanContext {
     return memo;
   }
 
+  getParityOpenerCached(lineStart: number, streaming: boolean): number | undefined {
+    return this.parityOpenerMemo.get(`${ lineStart }:${ streaming ? 1 : 0 }`);
+  }
+
+  setParityOpenerCached(lineStart: number, streaming: boolean, result: number): void {
+    this.parityOpenerMemo.set(`${ lineStart }:${ streaming ? 1 : 0 }`, result);
+  }
+
   getFenceCache(allowPartialDoneAtEof: boolean): Map<number, ScannedFence | null> {
     return allowPartialDoneAtEof ? this.fenceCachePartial : this.fenceCache;
   }
@@ -277,6 +340,7 @@ class ScanContext {
     const textLen = text.length;
     const fenceLineByStart = new Map<number, ParsedFenceLine>();
     const rawBuckets = new Map<string, ClosingCandidate[]>();
+    const rawInfoBuckets = new Map<string, ClosingCandidate[]>();
     let partialEofCandidate: PartialEofCandidate | null = null;
 
     let lineStart = 0;
@@ -286,8 +350,8 @@ class ScanContext {
       const parsed = parseFenceLine(text, lineStart, lineEnd);
       if (parsed) {
         fenceLineByStart.set(lineStart, parsed);
+        const key = `${ parsed.quoteDepth }:${ parsed.fenceChar }`;
         if (/^[ \t]*$/.test(parsed.trail)) {
-          const key = `${ parsed.quoteDepth }:${ parsed.fenceChar }`;
           let list = rawBuckets.get(key);
           if (!list) {
             list = [];
@@ -295,24 +359,33 @@ class ScanContext {
           }
           list.push({ lineStart, fenceLen: parsed.fenceLen, end: parsed.lineEnd, gluedCloser: false });
         } else if (GLUED_CLOSER_TRAIL_RE.test(parsed.trail)) {
-          const key = `${ parsed.quoteDepth }:${ parsed.fenceChar }`;
           let list = rawBuckets.get(key);
           if (!list) {
             list = [];
             rawBuckets.set(key, list);
           }
           list.push({ lineStart, fenceLen: parsed.fenceLen, end: parsed.fenceEnd, gluedCloser: true });
-        } else if (lineEnd === textLen) {
-          const trimmed = parsed.trail.replace(/^[ \t]+/, '');
-          if (trimmed.startsWith('<') && '</agent_done>'.startsWith(asciiLower(trimmed))) {
-            partialEofCandidate = {
-              lineStart,
-              quoteDepth:  parsed.quoteDepth,
-              fenceChar:   parsed.fenceChar,
-              fenceLen:    parsed.fenceLen,
-              end:         parsed.fenceEnd,
-              gluedCloser: true,
-            };
+        } else {
+          if (isValidFenceOpener(parsed)) {
+            let infoList = rawInfoBuckets.get(key);
+            if (!infoList) {
+              infoList = [];
+              rawInfoBuckets.set(key, infoList);
+            }
+            infoList.push({ lineStart, fenceLen: parsed.fenceLen, end: parsed.lineEnd, gluedCloser: false });
+          }
+          if (lineEnd === textLen) {
+            const trimmed = parsed.trail.replace(/^[ \t]+/, '');
+            if (trimmed.startsWith('<') && '</agent_done>'.startsWith(asciiLower(trimmed))) {
+              partialEofCandidate = {
+                lineStart,
+                quoteDepth:  parsed.quoteDepth,
+                fenceChar:   parsed.fenceChar,
+                fenceLen:    parsed.fenceLen,
+                end:         parsed.fenceEnd,
+                gluedCloser: true,
+              };
+            }
           }
         }
       }
@@ -324,8 +397,12 @@ class ScanContext {
     for (const [key, candidates] of rawBuckets) {
       buckets.set(key, buildClosingBucket(candidates));
     }
+    const infoOpenerBuckets = new Map<string, ClosingBucket>();
+    for (const [key, candidates] of rawInfoBuckets) {
+      infoOpenerBuckets.set(key, buildClosingBucket(candidates));
+    }
 
-    this.fenceIndex = { fenceLineByStart, buckets, partialEofCandidate };
+    this.fenceIndex = { fenceLineByStart, buckets, infoOpenerBuckets, partialEofCandidate };
     return this.fenceIndex;
   }
 }
@@ -422,17 +499,25 @@ function scanFenceFrom(ctx: ScanContext, start: number, allowPartialDoneAtEof = 
   return scanned;
 }
 
-function isProtocolCloserLineAt(text: string, start: number, end: number): boolean {
+function isProtocolCloserLineAt(text: string, start: number, end: number, allowTrailingText = false): boolean {
   const prevNl = start > 0 ? text.lastIndexOf('\n', start - 1) : -1;
   const lineStart = prevNl === -1 ? 0 : prevNl + 1;
   const prefix = text.slice(lineStart, start);
   if (GLUED_FENCE_CLOSER_PREFIX_RE.test(prefix)) return true;
+  if (!PROTOCOL_CLOSER_LINE_PREFIX_RE.test(prefix)) return false;
+  if (allowTrailingText) return true;
   const nextNl = text.indexOf('\n', end);
   const lineEnd = nextNl === -1 ? text.length : nextNl;
-  return (
-    PROTOCOL_CLOSER_LINE_PREFIX_RE.test(prefix) &&
-    PROTOCOL_CLOSER_LINE_SUFFIX_RE.test(text.slice(end, lineEnd))
-  );
+  return PROTOCOL_CLOSER_LINE_SUFFIX_RE.test(text.slice(end, lineEnd));
+}
+
+function hasNestedInfoFenceOpenerInRange(ctx: ScanContext, fence: ScannedFence, afterPos: number): boolean {
+  const bucket = ctx.getFenceIndex().infoOpenerBuckets.get(`${ fence.open.quoteDepth }:${ fence.open.fenceChar }`);
+  if (!bucket) return false;
+  const lo = lowerBoundLineStart(bucket.candidates, afterPos);
+  if (lo >= bucket.candidates.length) return false;
+  const match = findFirstAtLeast(bucket, lo, fence.open.fenceLen);
+  return match !== null && match.lineStart < fence.closeLineStart;
 }
 
 function isPureFencedMention(text: string, fence: ScannedFence, tagTokenLower: string): boolean {
@@ -579,7 +664,7 @@ function hasProtocolCloserAfter(
         const hasInfo = fence.open.trail.trim().length > 0;
         if (fence.closed) {
           const { hasClose, balanced } = isBalancedTagInsideRange(
-            lower, fence.contentStart, fence.closeLineStart, lastCloseIdx, openTag, closeTag,
+            ctx, fence.contentStart, fence.closeLineStart, tag,
           );
           if (!hasClose || hasInfo || (opts.requireCloserLine ? isPureFencedMention(text, fence, closeTag) : balanced)) {
             if (fence.gluedCloser) {
@@ -605,6 +690,19 @@ function hasProtocolCloserAfter(
         }
         // Invariant I5/I6: during streaming never peek into an unclosed info-string fence.
         if (opts.requireCloserLine && opts.streaming && hasInfo) return finish(false);
+        if (
+          opts.requireCloserLine &&
+          !opts.allowTrailingTextOnCloser &&
+          opts.allowTrailingInUnclosedChar === fence.open.fenceChar &&
+          openDepth === 0
+        ) {
+          return finish(hasProtocolCloserAfter(ctx, tag, fence.contentStart, {
+            requireCloserLine:         true,
+            trackOpenPairing:          opts.trackOpenPairing,
+            streaming:                 opts.streaming,
+            allowTrailingTextOnCloser: true,
+          }));
+        }
         i = fence.contentStart;
         recordNext = true;
         continue;
@@ -627,7 +725,7 @@ function hasProtocolCloserAfter(
       }
       if (lower.startsWith(closeTag, i)) {
         const end = i + closeTag.length;
-        if (!opts.requireCloserLine || isProtocolCloserLineAt(text, i, end)) {
+        if (!opts.requireCloserLine || isProtocolCloserLineAt(text, i, end, Boolean(opts.allowTrailingTextOnCloser))) {
           sawAnyCloser = true;
           if (opts.trackOpenPairing && openDepth > 0) {
             openDepth--;
@@ -655,25 +753,38 @@ function findUnclosedWrapperWithCloserAfter(
   opts: CloserLookaheadOptions,
   skipTag?: (tag: ProtocolWrapperTag) => boolean,
   gluedCloserAtAfter = false,
+  allowTrailingForOpener?: (openPos: number) => boolean,
 ): number {
+  if (bodyStart >= bodyEnd) return -1;
   const { text, lower } = ctx;
-  const bodyLower = lower.slice(bodyStart, bodyEnd);
-  if (!STRICT_WRAPPER_OPEN_RE.test(bodyLower)) return -1;
 
-  const checked = new Set<string>();
-  const re = new RegExp(`<(${ WRAPPER_TAG_ALT })>`, 'g');
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(bodyLower)) !== null) {
-    const tag = match[1] as ProtocolWrapperTag;
-    const closeTag = `</${ tag }>`;
-    if (checked.has(tag) || bodyLower.includes(closeTag, match.index + match[0].length)) continue;
-    checked.add(tag);
-    if (skipTag?.(tag)) continue;
-    if (gluedCloserAtAfter && findGluedCloserEnd(text, lower, afterPos, closeTag) !== -1) {
-      return bodyStart + match.index;
+  const candidates: { tag: ProtocolWrapperTag; openPos: number }[] = [];
+  for (let t = 0; t < PROTOCOL_WRAPPER_TAGS.length; t++) {
+    const tag = PROTOCOL_WRAPPER_TAGS[t];
+    const openPositions = ctx.getTagOpenPositions(tag);
+    if (openPositions.length === 0) continue;
+    const closeLen = tag.length + 3;
+    const lastClose = lastPosInRange(ctx.getTagClosePositions(tag), bodyStart, bodyEnd - closeLen + 1);
+    const searchFrom = lastClose === -1 ? bodyStart : lastClose + closeLen;
+    const openPos = firstPosInRange(openPositions, searchFrom, bodyEnd - (tag.length + 2) + 1);
+    if (openPos !== -1 && !skipTag?.(tag)) {
+      candidates.push({ tag, openPos });
     }
-    if (hasProtocolCloserAfter(ctx, tag, afterPos, opts)) {
-      return bodyStart + match.index;
+  }
+  if (candidates.length === 0) return -1;
+  if (candidates.length > 1) candidates.sort((a, b) => a.openPos - b.openPos);
+
+  for (let c = 0; c < candidates.length; c++) {
+    const { tag, openPos } = candidates[c];
+    const closeTag = `</${ tag }>`;
+    if (gluedCloserAtAfter && findGluedCloserEnd(text, lower, afterPos, closeTag) !== -1) {
+      return openPos;
+    }
+    const effectiveOpts = allowTrailingForOpener?.(openPos)
+      ? { ...opts, allowTrailingTextOnCloser: true, allowTrailingInUnclosedChar: undefined }
+      : opts;
+    if (hasProtocolCloserAfter(ctx, tag, afterPos, effectiveOpts)) {
+      return openPos;
     }
   }
   return -1;
@@ -721,7 +832,7 @@ function findHiddenWrapperCloseEnd(
       if (fence) {
         if (fence.closed) {
           const { hasClose, balanced } = isBalancedTagInsideRange(
-            lower, fence.contentStart, fence.closeLineStart, lastCloseIdx, openTag, closeTag,
+            ctx, fence.contentStart, fence.closeLineStart, tag,
           );
           // Invariant I3: skip closed fence only if balanced or another unquoted </TAG> follows.
           if (!hasClose || balanced || hasProtocolCloserAfter(ctx, tag, fence.blockEnd, unquotedOpts)) {
@@ -741,7 +852,7 @@ function findHiddenWrapperCloseEnd(
       const span = scanInlineSpan(text, i);
       if (span.closeEnd !== -1) {
         const { hasClose, balanced } = isBalancedTagInsideRange(
-          lower, span.openEnd, span.closeEnd - span.ticks, lastCloseIdx, openTag, closeTag,
+          ctx, span.openEnd, span.closeEnd - span.ticks, tag,
         );
         if (!hasClose || streaming || balanced || hasProtocolCloserAfter(ctx, tag, span.closeEnd, unquotedOpts)) {
           i = span.closeEnd;
@@ -761,16 +872,27 @@ function findHiddenWrapperCloseEnd(
 }
 
 function findFenceParityInversionOpener(ctx: ScanContext, fence: ScannedFence, streaming: boolean): number {
+  const cached = ctx.getParityOpenerCached(fence.open.lineStart, streaming);
+  if (cached !== undefined) return cached;
+
   const hasInfo = fence.open.trail.trim().length > 0;
-  return findUnclosedWrapperWithCloserAfter(
+  const result = findUnclosedWrapperWithCloserAfter(
     ctx,
     fence.contentStart,
     fence.closeLineStart,
     fence.blockEnd,
-    { requireCloserLine: true, trackOpenPairing: true, streaming },
+    {
+      requireCloserLine:           true,
+      trackOpenPairing:            true,
+      streaming,
+      allowTrailingInUnclosedChar: hasInfo ? undefined : fence.open.fenceChar,
+    },
     tag => hasInfo && isPureFencedMention(ctx.text, fence, `<${ tag }>`),
     fence.gluedCloser,
+    openPos => hasNestedInfoFenceOpenerInRange(ctx, fence, openPos),
   );
+  ctx.setParityOpenerCached(fence.open.lineStart, streaming, result);
+  return result;
 }
 
 function isBrokenInlineSpanSwallowingWrapper(
@@ -821,7 +943,6 @@ function findOpenFenceStreamingHoldback(ctx: ScanContext, contentStart: number):
 function scanLeadingDoneTail(tail: string, streaming: boolean): LeadingDoneScanResult {
   const ctx = new ScanContext(tail);
   const { lower } = ctx;
-  const lastDoneCloseIdx = ctx.getLastCloseIdx('agent_done');
   const forbiddenAtRe = new RegExp(DONE_FORBIDDEN_TAG_SRC, 'y');
   const citationsAtRe = /<citations\b/y;
   const a2aAtRe = new RegExp(A2A_MARKER_RE.source, 'y');
@@ -842,7 +963,7 @@ function scanLeadingDoneTail(tail: string, streaming: boolean): LeadingDoneScanR
       if (fence) {
         if (fence.closed) {
           const { hasClose, balanced } = isBalancedTagInsideRange(
-            lower, fence.contentStart, fence.closeLineStart, lastDoneCloseIdx, '<agent_done>', '</agent_done>',
+            ctx, fence.contentStart, fence.closeLineStart, 'agent_done',
           );
           if (hasClose && !balanced && !isPureFencedMention(tail, fence, '</agent_done>')) {
             const absClose = lower.indexOf('</agent_done>', fence.contentStart);

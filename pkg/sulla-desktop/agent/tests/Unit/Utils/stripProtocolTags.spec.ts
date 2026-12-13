@@ -1751,6 +1751,18 @@ describe('stripProtocolTags code-span protection', () => {
         expectedRaw: '```js\nx\n trailing\n',
         expectedUi:  '```js\nx\n trailing',
       },
+      {
+        label:       'glued inner closer + wrapper closer + trailing words (LOW-2)',
+        input:       '```js\nx\n<AGENT_BLOCKED>\n```\nSECRET\n```</BLOCKER_REASON></AGENT_BLOCKED> trailing words\n',
+        expectedRaw: '```js\nx\n trailing words\n',
+        expectedUi:  '```js\nx\n trailing words',
+      },
+      {
+        label:       'glued inner closer + spaces + wrapper closer + trailing words CRLF (LOW-2)',
+        input:       '```js\r\nx\r\n<AGENT_BLOCKED>\r\n```\r\nSECRET\r\n``` </BLOCKER_REASON> </AGENT_BLOCKED> trailing words\r\n',
+        expectedRaw: '```js\r\nx\r\n trailing words\r\n',
+        expectedUi:  '```js\r\nx\r\n trailing words',
+      },
     ];
 
     for (const { label, input, expectedRaw, expectedUi } of cases) {
@@ -1768,6 +1780,32 @@ describe('stripProtocolTags code-span protection', () => {
         expect(out, `leaked <AGENT_BLOCKED (${ label })`).not.toContain('<AGENT_BLOCKED');
         expect(out, `leaked </AGENT_BLOCKED (${ label })`).not.toContain('</AGENT_BLOCKED');
         expect(out, `leaked </BLOCKER_REASON (${ label })`).not.toContain('</BLOCKER_REASON');
+      }
+    }
+
+    // NEW-MEDIUM-1: bare fence before wrapper whose closer has same-line trailing text (all 7 wrapper tags, nested info fence + bare fence).
+    const allTags = ['AGENT_DONE', 'AGENT_BLOCKED', 'AGENT_CONTINUE', 'ABORT_WORKFLOW', 'overheard', 'speak', 'citations'] as const;
+    for (const tag of allTags) {
+      const shapes = [
+        `Here:\n\`\`\`\n<${ tag }>\n\`\`\`js\nSECRET\n\`\`\`\n</${ tag }> trailing\n`,
+        `Here:\n\`\`\`\n<${ tag }>\n\`\`\`\nSECRET\n\`\`\`\n</${ tag }> trailing\n`,
+      ];
+      for (const input of shapes) {
+        const rawOut = stripProtocolTags(input);
+        const uiOut = stripProtocolTagsForUi(input);
+        const streamOut = stripProtocolTagsStreaming(input);
+
+        expect(rawOut, `NEW-MEDIUM-1 raw (${ tag })`).toBe('Here:\n```\n trailing\n');
+        expect(uiOut, `NEW-MEDIUM-1 ui (${ tag })`).toBe('Here:\n```\n trailing');
+        expect(streamOut, `NEW-MEDIUM-1 stream (${ tag })`).toBe('Here:\n```\n trailing');
+        for (const out of [rawOut, uiOut, streamOut]) {
+          expect(out).not.toContain('SECRET');
+          expect(out).not.toContain(`<${ tag }`);
+          expect(out).not.toContain(`</${ tag }`);
+        }
+        if (tag === 'overheard') {
+          expect(isOverheardProtocolTurn(input)).toBe(true);
+        }
       }
     }
   });
@@ -1859,6 +1897,26 @@ describe('stripProtocolTags code-span protection', () => {
       {
         label: 'DoS-6 interleaved <AGENT_DONE> + closed fences + late inline closer',
         input: `${ '```js\n<AGENT_DONE>\n```\n<AGENT_DONE>\n'.repeat(1500) }\`</AGENT_DONE>\``,
+      },
+      {
+        label: 'DoS-7 overlapping info fences sharing one far closer w/ inline tags (NEW-HIGH-1)',
+        input: `\`\`\`\`x\n${ '~~~a\n`<speak>`\n'.repeat(1000) }\`<overheard>\`\n</speak>\n~~~\n</overheard>\n`,
+      },
+      {
+        label: 'DoS-8 overlapping info fences sharing one far closer w/ raw tags (NEW-HIGH-1)',
+        input: `\`\`\`\`x\n${ '~~~a\n<speak>\n'.repeat(1000) }<overheard>\n</speak>\n~~~\n</overheard>\n`,
+      },
+      {
+        label: 'DoS-9 overlapping ~~~a inside <AGENT_DONE> w/ partial closers (LOW-1a)',
+        input: `<AGENT_DONE>\n${ '~~~a\n</agent_don\n'.repeat(3700) }</AGENT_DONE>\n~~~\n`,
+      },
+      {
+        label: 'DoS-10 repeated <speak> inside closed fence (LOW-1b)',
+        input: `\`\`\`\n${ '<speak>'.repeat(9000) }\n</speak>\n\`\`\`\n`,
+      },
+      {
+        label: 'DoS-11 overlapping ~~~a <SPEAK> sharing one closer (LOW-1c)',
+        input: `${ '~~~a\n<SPEAK>\n'.repeat(4500) }</SPEAK>\n~~~\n`,
       },
     ];
 
