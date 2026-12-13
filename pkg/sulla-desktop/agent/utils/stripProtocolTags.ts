@@ -41,20 +41,31 @@ type CodeSegmentKind = 'closed_fence' | 'open_fence' | 'inline';
 type FenceChar = '`' | '~';
 
 interface CodeSegmentMeta {
-  kind:       CodeSegmentKind;
-  fenceChar?: FenceChar;
+  kind:        CodeSegmentKind;
+  fenceChar?:  FenceChar;
+  fenceLen?:   number;
+  quoteDepth?: number;
 }
 
 interface CodeRange extends CodeSegmentMeta {
-  start: number;
-  end:   number;
+  start:                  number;
+  end:                    number;
+  streamingOpenHoldback?: boolean;
+}
+
+interface OpenFenceHoldback {
+  segmentIndex: number;
+  fenceChar:    FenceChar;
+  fenceLen:     number;
+  quoteDepth:   number;
 }
 
 interface MaskedSegments {
-  text:     string;
-  sentinel: string;
-  segments: string[];
-  meta?:    CodeSegmentMeta[];
+  text:               string;
+  sentinel:           string;
+  segments:           string[];
+  meta?:              CodeSegmentMeta[];
+  openFenceHoldback?: OpenFenceHoldback;
 }
 
 function createSentinel(text: string, label: string): string {
@@ -112,6 +123,8 @@ const INLINE_STREAM_PROTOCOL_TAGS = [
 ] as const;
 
 const INLINE_STREAM_PROTOCOL_OPENERS = INLINE_STREAM_PROTOCOL_TAGS.map(tag => `<${ tag }`);
+
+const INLINE_STREAM_INNER_CLOSING_OPENERS = INLINE_STREAM_INNER_PROTOCOL_TAGS.map(tag => `</${ tag }`);
 
 const INLINE_STREAM_COMPLETE_TAG_RE = new RegExp(
   `^<(?:${ INLINE_STREAM_PROTOCOL_TAGS.join('|') })>[ \\t\`]*$`,
@@ -213,6 +226,13 @@ function shouldMaskUnclosedStreamingInlineSpan(tail: string, ticks: number): boo
     return true;
   }
 
+  if (
+    /^<\/[a-z_]*$/.test(candidateLower) &&
+    INLINE_STREAM_INNER_CLOSING_OPENERS.some(opener => opener.startsWith(candidateLower))
+  ) {
+    return true;
+  }
+
   if (INLINE_STREAM_COMPLETE_TAG_RE.test(candidateLower)) {
     return true;
   }
@@ -264,7 +284,7 @@ function findTrailingProtocolCloseStart(
       let tagStart = lineStart;
       while (tagStart < end && (text[tagStart] === ' ' || text[tagStart] === '\t')) tagStart++;
       const tail = text.slice(tagStart, end);
-      if (tail.startsWith('</') && '</agent_done>'.startsWith(asciiLower(tail))) {
+      if (tail.startsWith('<') && '</agent_done>'.startsWith(asciiLower(tail))) {
         return tagStart;
       }
     }
@@ -314,6 +334,44 @@ function findInlineCodeClose(text: string, from: number, ticks: number): number 
   return -1;
 }
 
+function findOpenFenceStreamingHoldback(text: string, contentStart: number): number | null {
+  const body = text.slice(contentStart);
+  const match = PARTIAL_WRAPPER_START_RE.exec(body);
+  if (match) {
+    return contentStart + match.index;
+  }
+  const lt = body.lastIndexOf('<');
+  if (lt >= 0) {
+    const tail = asciiLower(body.slice(lt));
+    if (!/\s/.test(tail) && WRAPPER_OPENERS.some(opener => opener.startsWith(tail))) {
+      return contentStart + lt;
+    }
+  }
+  return null;
+}
+
+function isPartialClosingFenceTail(
+  tail: string,
+  fenceChar: FenceChar,
+  fenceLen: number,
+  quoteDepth: number,
+): boolean {
+  if (tail.length === 0) return false;
+  const lastNl = tail.lastIndexOf('\n');
+  if (lastNl >= 0 && !/^[ \t\r\n]*$/.test(tail.slice(0, lastNl + 1))) {
+    return false;
+  }
+  const lastLine = lastNl >= 0 ? tail.slice(lastNl + 1) : tail;
+  const prefix = parseFenceLinePrefix(lastLine, 0, lastLine.length);
+  if (prefix.quoteDepth < quoteDepth) {
+    return prefix.pos === lastLine.length;
+  }
+  if (prefix.quoteDepth !== quoteDepth) return false;
+  let pos = prefix.pos;
+  while (pos < lastLine.length && lastLine[pos] === fenceChar) pos++;
+  return pos === lastLine.length && pos - prefix.pos < fenceLen;
+}
+
 function findMarkdownCodeRanges(text: string, streaming: boolean, options: MaskMarkdownCodeOptions = {}): CodeRange[] {
   const ranges: CodeRange[] = [];
   let i = 0;
@@ -335,6 +393,7 @@ function findMarkdownCodeRanges(text: string, streaming: boolean, options: MaskM
           if (fenceChar === '~' || !info.includes('`')) {
             let blockEnd = text.length;
             let closed = false;
+            let streamingOpenHoldback = false;
             if (lineEnd !== -1) {
               const contentStart = lineEnd + 1;
               let lineStart = contentStart;
@@ -370,25 +429,39 @@ function findMarkdownCodeRanges(text: string, streaming: boolean, options: MaskM
                     false,
                     Boolean(options.unmaskTrailingDoneClose),
                   );
-                } else if (
-                  options.unmaskTrailingDoneClose &&
-                  !asciiLower(text.slice(contentStart)).includes('<agent_done>')
-                ) {
-                  blockEnd = findTrailingProtocolCloseStart(
-                    text,
-                    contentStart,
-                    blockEnd,
-                    true,
-                    true,
-                  );
+                } else {
+                  const holdbackPos = findOpenFenceStreamingHoldback(text, contentStart);
+                  if (holdbackPos !== null) {
+                    blockEnd = holdbackPos;
+                    streamingOpenHoldback = true;
+                  } else if (options.unmaskTrailingDoneClose) {
+                    blockEnd = findTrailingProtocolCloseStart(
+                      text,
+                      contentStart,
+                      blockEnd,
+                      true,
+                      true,
+                    );
+                  } else if (info.trim() === '') {
+                    blockEnd = findTrailingProtocolCloseStart(
+                      text,
+                      contentStart,
+                      blockEnd,
+                      true,
+                      false,
+                    );
+                  }
                 }
               }
             }
             ranges.push({
-              start: i,
-              end:   blockEnd,
-              kind:  closed ? 'closed_fence' : 'open_fence',
+              start:      i,
+              end:        blockEnd,
+              kind:       closed ? 'closed_fence' : 'open_fence',
               fenceChar,
+              fenceLen,
+              quoteDepth: openPrefix.quoteDepth,
+              ...(streamingOpenHoldback ? { streamingOpenHoldback: true } : {}),
             });
             i = blockEnd;
             continue;
@@ -451,6 +524,39 @@ function hasFollowingOpenFence(
   return false;
 }
 
+function hasNestedFenceOpener(
+  seg: string,
+  fenceChar: FenceChar | undefined,
+  fenceLen: number | undefined,
+  quoteDepth: number | undefined,
+): boolean {
+  if (!fenceChar || fenceLen === undefined || quoteDepth === undefined) return false;
+  const firstNl = seg.indexOf('\n');
+  if (firstNl === -1) return false;
+  const lastNl = seg.lastIndexOf('\n');
+  if (lastNl <= firstNl) return false;
+
+  let lineStart = firstNl + 1;
+  while (lineStart < lastNl) {
+    const nextNl = seg.indexOf('\n', lineStart);
+    const lineEnd = nextNl === -1 || nextNl > lastNl ? lastNl : nextNl;
+    const prefix = parseFenceLinePrefix(seg, lineStart, lineEnd);
+    if (prefix.quoteDepth === quoteDepth) {
+      let fenceEnd = prefix.pos;
+      while (fenceEnd < lineEnd && seg[fenceEnd] === fenceChar) fenceEnd++;
+      if (fenceEnd - prefix.pos >= fenceLen) {
+        const info = seg.slice(fenceEnd, lineEnd);
+        if ((fenceChar === '~' || !info.includes('`')) && info.trim().length > 0) {
+          return true;
+        }
+      }
+    }
+    if (nextNl === -1) break;
+    lineStart = nextNl + 1;
+  }
+  return false;
+}
+
 function unmaskBrokenProtocolWrappers(
   masked: MaskedSegments,
   implicitLeadingDoneOpen: boolean,
@@ -495,13 +601,14 @@ function unmaskBrokenProtocolWrappers(
           for (let p = preceding.length - 1; p >= 0; p--) {
             const idx = preceding[p];
             const segMeta = meta[idx];
+            const seg = segments[idx] ?? '';
             if (
               segMeta?.kind === 'closed_fence' &&
-              !hasFollowingOpenFence(preceding, p, segMeta.fenceChar, meta)
+              !hasFollowingOpenFence(preceding, p, segMeta.fenceChar, meta) &&
+              !hasNestedFenceOpener(seg, segMeta.fenceChar, segMeta.fenceLen, segMeta.quoteDepth)
             ) {
               continue;
             }
-            const seg = segments[idx] ?? '';
             if (PURE_INLINE_TAG_MENTION_RE.test(seg)) continue;
             const segLower = asciiLower(seg);
             const lastOpen = segLower.lastIndexOf(openTag);
@@ -521,7 +628,6 @@ function unmaskBrokenProtocolWrappers(
         const following = collectPlaceholders(text.slice(openPos + openTag.length), masked.sentinel);
         let candidate = -1;
         for (const idx of following) {
-          if (meta[idx]?.kind === 'closed_fence') continue;
           const segLower = asciiLower(segments[idx] ?? '');
           const firstClose = segLower.indexOf(closeTag);
           if (firstClose === -1) continue;
@@ -548,7 +654,7 @@ function unmaskBrokenProtocolWrappers(
     });
   }
 
-  return { text, sentinel: masked.sentinel, segments, meta };
+  return { text, sentinel: masked.sentinel, segments, meta, openFenceHoldback: masked.openFenceHoldback };
 }
 
 function maskMarkdownCode(text: string, streaming: boolean, options: MaskMarkdownCodeOptions = {}): MaskedSegments {
@@ -558,18 +664,38 @@ function maskMarkdownCode(text: string, streaming: boolean, options: MaskMarkdow
   const sentinel = createSentinel(text, 'CODE');
   const segments: string[] = [];
   const meta: CodeSegmentMeta[] = [];
+  let openFenceHoldback: OpenFenceHoldback | undefined;
   let out = '';
   let cursor = 0;
   for (const range of ranges) {
     out += text.slice(cursor, range.start);
     const index = segments.push(text.slice(range.start, range.end)) - 1;
-    meta.push({ kind: range.kind, fenceChar: range.fenceChar });
+    meta.push({
+      kind:       range.kind,
+      fenceChar:  range.fenceChar,
+      fenceLen:   range.fenceLen,
+      quoteDepth: range.quoteDepth,
+    });
+    if (
+      range.streamingOpenHoldback &&
+      openFenceHoldback === undefined &&
+      range.fenceChar &&
+      range.fenceLen !== undefined &&
+      range.quoteDepth !== undefined
+    ) {
+      openFenceHoldback = {
+        segmentIndex: index,
+        fenceChar:    range.fenceChar,
+        fenceLen:     range.fenceLen,
+        quoteDepth:   range.quoteDepth,
+      };
+    }
     out += `${ sentinel }${ index }\u0000`;
     cursor = range.end;
   }
   out += text.slice(cursor);
   return unmaskBrokenProtocolWrappers(
-    { text: out, sentinel, segments, meta },
+    { text: out, sentinel, segments, meta, openFenceHoldback },
     Boolean(options.unmaskTrailingDoneClose),
     streaming,
   );
@@ -616,11 +742,19 @@ export function unwrapFormattedDoneReply(text: string, streaming = false): strin
   if (!leading) return null;
   const tail = text.slice(leading[0].length);
   const maskedTail = maskMarkdownCode(tail, streaming, { unmaskTrailingDoneClose: true });
-  const close = /<\/AGENT_DONE>/i.exec(maskedTail.text);
-  if (!streaming && !close) return null;
+  let close = /<\/AGENT_DONE>/i.exec(maskedTail.text);
   let maskedBody = close ? maskedTail.text.slice(0, close.index) : maskedTail.text;
+  if (streaming && maskedTail.openFenceHoldback) {
+    const token = `${ maskedTail.sentinel }${ maskedTail.openFenceHoldback.segmentIndex }\u0000`;
+    const tokenPos = maskedTail.text.indexOf(token);
+    if (tokenPos !== -1 && (!close || close.index >= tokenPos + token.length)) {
+      close = null;
+      maskedBody = maskedTail.text.slice(0, tokenPos + token.length);
+    }
+  }
+  if (!streaming && !close) return null;
   if (!close) {
-    const lastTag = maskedBody.lastIndexOf('</');
+    const lastTag = maskedBody.lastIndexOf('<');
     if (lastTag >= 0 && '</agent_done>'.startsWith(maskedBody.slice(lastTag).toLowerCase())) {
       maskedBody = maskedBody.slice(0, lastTag);
     }
@@ -711,7 +845,18 @@ export function stripProtocolTagsStreaming(text: string | null | undefined): str
   const maskedA2a = maskA2aMarkers(maskedCode.text);
   const cleaned = stripUnmaskedProtocolTags(maskedA2a.text, false);
   const match = PARTIAL_WRAPPER_START_RE.exec(cleaned);
-  const bounded = match ? cleaned.slice(0, match.index) : holdBackPartialOpener(cleaned);
+  let bounded = match ? cleaned.slice(0, match.index) : holdBackPartialOpener(cleaned);
+  if (maskedCode.openFenceHoldback) {
+    const { segmentIndex, fenceChar, fenceLen, quoteDepth } = maskedCode.openFenceHoldback;
+    const token = `${ maskedCode.sentinel }${ segmentIndex }\u0000`;
+    const tokenPos = bounded.indexOf(token);
+    if (tokenPos !== -1) {
+      const afterFencePos = tokenPos + token.length;
+      if (isPartialClosingFenceTail(bounded.slice(afterFencePos), fenceChar, fenceLen, quoteDepth)) {
+        bounded = bounded.slice(0, afterFencePos);
+      }
+    }
+  }
   return restoreSegments(restoreSegments(bounded, maskedA2a), maskedCode).trim();
 }
 
