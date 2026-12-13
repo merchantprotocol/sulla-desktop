@@ -197,4 +197,46 @@ describe('stripProtocolTags code-span protection', () => {
     expect(stripProtocolTagsForUi(quoteInline)).toBe('> ```<AGENT_DONE>```');
     expect(stripProtocolTagsStreaming(quoteInline)).toBe('> ```<AGENT_DONE>```');
   });
+
+  it('unmasks broken inline code spans when a stray backtick swallows a mid-line wrapper opener (R2-1)', () => {
+    // risk: a stray backtick in prose paired with backticks inside a mid-line wrapper opener, leaking the wrapper body and closing tag.
+    const repro1 = 'Press the ` key.\nAll set. <AGENT_DONE>\nRan `ls` fine\nNeeds user input: no\n</AGENT_DONE>';
+    expect(stripProtocolTags(repro1)).toBe('Press the ` key.\nAll set. ');
+    expect(stripProtocolTagsForUi(repro1)).toBe('Press the ` key.\nAll set.');
+    expect(stripProtocolTagsStreaming(repro1)).toBe('Press the ` key.\nAll set.');
+
+    const repro2 = 'Press ` key. <AGENT_DONE>Ran `ls` ok</AGENT_DONE>';
+    expect(stripProtocolTags(repro2)).toBe('Press ` key. ');
+    expect(stripProtocolTagsForUi(repro2)).toBe('Press ` key.');
+    expect(stripProtocolTagsStreaming(repro2)).toBe('Press ` key.');
+
+    // Earlier valid inline code span documenting <AGENT_DONE> stays intact when a later stray backtick breaks a mid-line wrapper.
+    const earlierValidInline = 'Use `<AGENT_DONE>` carefully. Press the ` key.\nAll set. <AGENT_DONE>\nRan `ls` fine\n</AGENT_DONE>';
+    expect(stripProtocolTags(earlierValidInline)).toBe('Use `<AGENT_DONE>` carefully. Press the ` key.\nAll set. ');
+    expect(stripProtocolTagsForUi(earlierValidInline)).toBe('Use `<AGENT_DONE>` carefully. Press the ` key.\nAll set.');
+    expect(stripProtocolTagsStreaming(earlierValidInline)).toBe('Use `<AGENT_DONE>` carefully. Press the ` key.\nAll set.');
+
+    // Leading formatted AGENT_DONE documenting `<AGENT_DONE>` inline still unwraps cleanly.
+    const leadingFormattedWithDoneCode = '<AGENT_DONE>\n**Summary** documents `<AGENT_DONE>`.\n\n**Next** done.\n</AGENT_DONE>';
+    expect(stripProtocolTagsForUi(leadingFormattedWithDoneCode)).toBe('**Summary** documents `<AGENT_DONE>`.\n\n**Next** done.');
+    expect(stripProtocolTagsStreaming(leadingFormattedWithDoneCode)).toBe('**Summary** documents `<AGENT_DONE>`.\n\n**Next** done.');
+  });
+
+  it('strips non-leading wrappers containing unclosed fences and trailing wrappers mentioning a second literal opener (R2-2)', () => {
+    // risk: an unclosed fence inside a non-leading wrapper trapped its closing tag, and a second literal opener inside a trailing wrapper after an unclosed fence hid the real line-start opener.
+    const repro3 = 'Answer.\n\n<AGENT_DONE>\nRan:\n```\nls\nNeeds user input: no\n</AGENT_DONE>';
+    expect(stripProtocolTags(repro3)).toBe('Answer.\n\n');
+    expect(stripProtocolTagsForUi(repro3)).toBe('Answer.');
+    expect(stripProtocolTagsStreaming(repro3)).toBe('Answer.');
+
+    const repro4 = 'Answer.\n\n<AGENT_BLOCKED>\n<BLOCKER_REASON>\n```\nerr\n</BLOCKER_REASON>\n</AGENT_BLOCKED>';
+    expect(stripProtocolTags(repro4)).toBe('Answer.\n\n');
+    expect(stripProtocolTagsForUi(repro4)).toBe('Answer.');
+    expect(stripProtocolTagsStreaming(repro4)).toBe('Answer.');
+
+    const repro5 = 'x\n```\ncode\n<AGENT_DONE>\nuse <AGENT_DONE> tag\n</AGENT_DONE>';
+    expect(stripProtocolTags(repro5)).toBe('x\n```\ncode\n');
+    expect(stripProtocolTagsForUi(repro5)).toBe('x\n```\ncode');
+    expect(stripProtocolTagsStreaming(repro5)).toBe('x\n```\ncode');
+  });
 });

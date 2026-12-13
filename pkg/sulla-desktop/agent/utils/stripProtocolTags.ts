@@ -127,19 +127,54 @@ function findTrailingProtocolWrappersStart(text: string, from: number): number {
     const closeTag = `</${ matchedTag }>`;
     const closeStart = cursor - closeTag.length;
     const openTag = `<${ matchedTag }>`;
-    if (closeStart - openTag.length < from) break;
-    const openStart = lower.lastIndexOf(openTag, closeStart - openTag.length);
-    if (openStart < from) break;
-    const firstCloseAfterOpen = lower.indexOf(closeTag, openStart + openTag.length);
-    if (firstCloseAfterOpen !== closeStart) break;
-
-    cursor = openStart;
-    if (isLineStart(text, from, openStart)) {
-      bestStart = openStart;
+    let lineStartOpen = -1;
+    let searchFrom = closeStart - openTag.length;
+    while (searchFrom >= from) {
+      const openStart = lower.lastIndexOf(openTag, searchFrom);
+      if (openStart < from) break;
+      const firstCloseAfterOpen = lower.indexOf(closeTag, openStart + openTag.length);
+      if (firstCloseAfterOpen !== closeStart) break;
+      if (isLineStart(text, from, openStart)) {
+        lineStartOpen = openStart;
+        break;
+      }
+      if (openStart === 0) break;
+      searchFrom = openStart - 1;
     }
+    if (lineStartOpen === -1) break;
+
+    bestStart = lineStartOpen;
+    cursor = lineStartOpen;
   }
 
   return bestStart;
+}
+
+function findUnmatchedProtocolCloseInInlineTail(text: string, from: number): number {
+  const tailLower = asciiLower(text.slice(from));
+  let earliest = -1;
+
+  for (const tag of PROTOCOL_WRAPPER_TAGS) {
+    const openTag = `<${ tag }>`;
+    const re = new RegExp(`</?${ tag }>`, 'g');
+    let open = false;
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(tailLower)) !== null) {
+      if (match[0] === openTag) {
+        open = true;
+      } else if (open) {
+        open = false;
+      } else {
+        const absIdx = from + match.index;
+        if (earliest === -1 || absIdx < earliest) {
+          earliest = absIdx;
+        }
+        break;
+      }
+    }
+  }
+
+  return earliest;
 }
 
 function findTrailingDoneCloseStart(text: string, from: number, limit: number, streaming: boolean): number {
@@ -271,8 +306,10 @@ function findMarkdownCodeRanges(text: string, streaming: boolean, options: MaskM
         continue;
       }
       if (streaming && !text.includes('\n', openEnd)) {
-        ranges.push([i, text.length]);
-        i = text.length;
+        const unmatchedClose = findUnmatchedProtocolCloseInInlineTail(text, openEnd);
+        const spanEnd = unmatchedClose === -1 ? text.length : unmatchedClose;
+        ranges.push([i, spanEnd]);
+        i = spanEnd;
         continue;
       }
       i = openEnd;
@@ -283,6 +320,101 @@ function findMarkdownCodeRanges(text: string, streaming: boolean, options: MaskM
   }
 
   return ranges;
+}
+
+function collectPlaceholders(slice: string, sentinel: string): number[] {
+  const pattern = new RegExp(`${ escapeRegExp(sentinel) }(\\d+)\u0000`, 'g');
+  const indices: number[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(slice)) !== null) {
+    indices.push(Number(match[1]));
+  }
+  return indices;
+}
+
+function unmaskBrokenProtocolWrappers(masked: MaskedSegments, implicitLeadingDoneOpen: boolean): MaskedSegments {
+  if (masked.segments.length === 0) return masked;
+
+  const placeholderRe = new RegExp(`${ escapeRegExp(masked.sentinel) }(\\d+)\u0000`, 'g');
+  let text = masked.text;
+  const segments = [...masked.segments];
+
+  for (let pass = 0; pass < segments.length; pass++) {
+    const lower = asciiLower(text);
+    const toUnmask = new Set<number>();
+
+    for (const tag of PROTOCOL_WRAPPER_TAGS) {
+      const openTag = `<${ tag }>`;
+      const closeTag = `</${ tag }>`;
+      const tokenRe = new RegExp(`</?${ tag }>`, 'g');
+      let openPos: number | null = null;
+      let lastCloseEnd = 0;
+      let implicitOpenPending = implicitLeadingDoneOpen && tag === 'agent_done';
+      let match: RegExpExecArray | null;
+
+      while ((match = tokenRe.exec(lower)) !== null) {
+        const tokenEnd = match.index + match[0].length;
+        if (match[0] === openTag) {
+          if (openPos === null) {
+            openPos = match.index;
+            implicitOpenPending = false;
+          }
+        } else if (openPos !== null) {
+          openPos = null;
+          lastCloseEnd = tokenEnd;
+        } else if (implicitOpenPending) {
+          implicitOpenPending = false;
+          lastCloseEnd = tokenEnd;
+        } else {
+          const preceding = collectPlaceholders(text.slice(lastCloseEnd, match.index), masked.sentinel);
+          let candidate = -1;
+          for (let p = preceding.length - 1; p >= 0; p--) {
+            const idx = preceding[p];
+            const segLower = asciiLower(segments[idx] ?? '');
+            const lastOpen = segLower.lastIndexOf(openTag);
+            if (lastOpen === -1) continue;
+            if (lastOpen > segLower.lastIndexOf(closeTag)) {
+              candidate = idx;
+              break;
+            }
+            if (candidate === -1) candidate = idx;
+          }
+          if (candidate !== -1) toUnmask.add(candidate);
+          lastCloseEnd = tokenEnd;
+        }
+      }
+
+      if (openPos !== null) {
+        const following = collectPlaceholders(text.slice(openPos + openTag.length), masked.sentinel);
+        let candidate = -1;
+        for (const idx of following) {
+          const segLower = asciiLower(segments[idx] ?? '');
+          const firstClose = segLower.indexOf(closeTag);
+          if (firstClose === -1) continue;
+          const firstOpen = segLower.indexOf(openTag);
+          if (firstOpen === -1 || firstClose < firstOpen) {
+            candidate = idx;
+            break;
+          }
+          if (candidate === -1) candidate = idx;
+        }
+        if (candidate !== -1) toUnmask.add(candidate);
+      }
+    }
+
+    if (toUnmask.size === 0) break;
+
+    placeholderRe.lastIndex = 0;
+    text = text.replace(placeholderRe, (placeholder, rawIndex: string) => {
+      const idx = Number(rawIndex);
+      if (!toUnmask.has(idx)) return placeholder;
+      const original = segments[idx] ?? '';
+      segments[idx] = '';
+      return original;
+    });
+  }
+
+  return { text, sentinel: masked.sentinel, segments };
 }
 
 function maskMarkdownCode(text: string, streaming: boolean, options: MaskMarkdownCodeOptions = {}): MaskedSegments {
@@ -300,7 +432,10 @@ function maskMarkdownCode(text: string, streaming: boolean, options: MaskMarkdow
     cursor = end;
   }
   out += text.slice(cursor);
-  return { text: out, sentinel, segments };
+  return unmaskBrokenProtocolWrappers(
+    { text: out, sentinel, segments },
+    Boolean(options.unmaskTrailingDoneClose),
+  );
 }
 
 function maskA2aMarkers(text: string): MaskedSegments {
