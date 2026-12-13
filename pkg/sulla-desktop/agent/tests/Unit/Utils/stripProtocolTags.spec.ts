@@ -155,11 +155,13 @@ describe('stripProtocolTags code-span protection', () => {
 
     expect(stripProtocolTags(reproA)).toBe('Here:\n```js\nconst a = 1;\n\nDone.\n\n');
     expect(stripProtocolTagsForUi(reproA)).toBe('Here:\n```js\nconst a = 1;\n\nDone.');
-    expect(stripProtocolTagsStreaming(reproA)).toBe('Here:\n```js\nconst a = 1;\n\nDone.');
+    // Streaming keeps open fences monotonic until the closing fence or completed-output sanitization runs.
+    expect(stripProtocolTagsStreaming(reproA)).toBe(reproA);
 
     const multiTrailing = 'Here:\n```js\nconst a = 1;\n\n<citations>\n<source num="1" title="Doc" origin="repo" />\n</citations>\n\n<AGENT_DONE>\nSummary\n</AGENT_DONE>';
+    expect(stripProtocolTags(multiTrailing)).toBe('Here:\n```js\nconst a = 1;\n\n\n\n');
     expect(stripProtocolTagsForUi(multiTrailing)).toBe('Here:\n```js\nconst a = 1;');
-    expect(stripProtocolTagsStreaming(multiTrailing)).toBe('Here:\n```js\nconst a = 1;');
+    expect(stripProtocolTagsStreaming(multiTrailing)).toBe(multiTrailing);
 
     const reproB = '<AGENT_DONE>\n**Title**\n\nUse `x`:\n```\ncode\n</AGENT_DONE>';
     const expectedB = '**Title**\n\nUse `x`:\n```\ncode';
@@ -237,7 +239,8 @@ describe('stripProtocolTags code-span protection', () => {
     const repro5 = 'x\n```\ncode\n<AGENT_DONE>\nuse <AGENT_DONE> tag\n</AGENT_DONE>';
     expect(stripProtocolTags(repro5)).toBe('x\n```\ncode\n');
     expect(stripProtocolTagsForUi(repro5)).toBe('x\n```\ncode');
-    expect(stripProtocolTagsStreaming(repro5)).toBe('x\n```\ncode');
+    // Streaming keeps open fences monotonic; completed-output paths strip the trailing wrapper cleanly.
+    expect(stripProtocolTagsStreaming(repro5)).toBe(repro5);
   });
 
   it('never leaks protocol wrappers or bodies across any streamed prefix after a stray backtick (R3-1)', () => {
@@ -339,25 +342,26 @@ describe('stripProtocolTags code-span protection', () => {
 
   it('strips real wrappers after an unclosed prose fence across all four wrapper shapes (R3-3)', () => {
     // risk: unclosed prose fences hid wrappers that contained nested fences, inline closing-tag mentions, trailing prose, or mid-line openers.
+    // Completed-output paths strip all four shapes after an unclosed prose fence; streaming keeps open fences monotonic.
     const repro3a = 'Output:\n```\ncode\n<AGENT_DONE>\nRan:\n```\nls\n```\nNeeds user input: no\n</AGENT_DONE>';
     expect(stripProtocolTags(repro3a)).toBe('Output:\n```\ncode\n');
     expect(stripProtocolTagsForUi(repro3a)).toBe('Output:\n```\ncode');
-    expect(stripProtocolTagsStreaming(repro3a)).toBe('Output:\n```\ncode');
+    expect(stripProtocolTagsStreaming(repro3a)).toBe(repro3a);
 
     const repro3b = 'Output:\n```\ncode\n<AGENT_DONE>\nexplained `</AGENT_DONE>`\n</AGENT_DONE>';
     expect(stripProtocolTags(repro3b)).toBe('Output:\n```\ncode\n');
     expect(stripProtocolTagsForUi(repro3b)).toBe('Output:\n```\ncode');
-    expect(stripProtocolTagsStreaming(repro3b)).toBe('Output:\n```\ncode');
+    expect(stripProtocolTagsStreaming(repro3b)).toBe(repro3b);
 
     const repro3c = 'x\n```\ncode\n<AGENT_DONE>\nSECRET\n</AGENT_DONE>\ntrailing';
     expect(stripProtocolTags(repro3c)).toBe('x\n```\ncode\n\ntrailing');
     expect(stripProtocolTagsForUi(repro3c)).toBe('x\n```\ncode\n\ntrailing');
-    expect(stripProtocolTagsStreaming(repro3c)).toBe('x\n```\ncode\n\ntrailing');
+    expect(stripProtocolTagsStreaming(repro3c)).toBe(repro3c);
 
     const repro3d = 'x\n```\ncode\nDone. <AGENT_DONE>SECRET</AGENT_DONE>';
     expect(stripProtocolTags(repro3d)).toBe('x\n```\ncode\nDone. ');
     expect(stripProtocolTagsForUi(repro3d)).toBe('x\n```\ncode\nDone.');
-    expect(stripProtocolTagsStreaming(repro3d)).toBe('x\n```\ncode\nDone.');
+    expect(stripProtocolTagsStreaming(repro3d)).toBe(repro3d);
   });
 
   it('does not unmask a pure self-contained inline tag mention when a bare closing tag follows in prose (R3-4)', () => {
@@ -604,5 +608,241 @@ describe('stripProtocolTags code-span protection', () => {
       expect(stripProtocolTagsForUi(`${ prose }\n\n<AGENT_DONE>\nDone\n</AGENT_DONE>`)).toBe(prose);
       expect(stripProtocolTagsStreaming(`${ prose }\n\n<AGENT_DONE>\nDone\n</AGENT_DONE>`)).toBe(prose);
     }
+  });
+
+  it('unwraps leading formatted AGENT_DONE replies when <citations> appears in inline or fenced code (T1-8)', () => {
+    // risk: splitting restored body on <citations> instead of maskedBody wiped leading formatted replies documenting <citations>.
+    const inlineCitations = '<AGENT_DONE>\n**Summary** documents `<citations>`.\n\n**Next** done.\n</AGENT_DONE>';
+    const expectedInline = '**Summary** documents `<citations>`.\n\n**Next** done.';
+
+    expect(stripProtocolTagsForUi(inlineCitations)).toBe(expectedInline);
+    expect(stripProtocolTagsStreaming(inlineCitations)).toBe(expectedInline);
+
+    const fencedCitations = [
+      '<AGENT_DONE>',
+      '**Summary** shows:',
+      '',
+      '```xml',
+      '<citations><source num="1" title="Doc" origin="repo" /></citations>',
+      '```',
+      '',
+      'Use `x`.',
+      '</AGENT_DONE>',
+    ].join('\n');
+    const expectedFenced = [
+      '**Summary** shows:',
+      '',
+      '```xml',
+      '<citations><source num="1" title="Doc" origin="repo" /></citations>',
+      '```',
+      '',
+      'Use `x`.',
+    ].join('\n');
+
+    expect(stripProtocolTagsForUi(fencedCitations)).toBe(expectedFenced);
+    expect(stripProtocolTagsStreaming(fencedCitations)).toBe(expectedFenced);
+
+    // Real trailing <citations> outside code is still stripped while inline `<citations>` stays intact.
+    const inlinePlusRealCitations = [
+      '<AGENT_DONE>',
+      '**Summary** documents `<citations>`.',
+      '',
+      '**Next** done.',
+      '',
+      '<citations><source num="1" title="Doc" origin="repo" /></citations>',
+      '</AGENT_DONE>',
+    ].join('\n');
+    expect(stripProtocolTagsForUi(inlinePlusRealCitations)).toBe(expectedInline);
+    expect(stripProtocolTagsStreaming(inlinePlusRealCitations)).toBe(expectedInline);
+
+    // Formatting tokens inside a real trailing <citations> block must not pass the formatting guard.
+    const onlyCitationsFormatted = '<AGENT_DONE>\nPlain summary only.\n\n<citations><source num="1" title="**Bold** `code`" origin="repo" /></citations>\n</AGENT_DONE>';
+    expect(stripProtocolTagsForUi(onlyCitationsFormatted)).toBe('');
+    expect(stripProtocolTagsStreaming(onlyCitationsFormatted)).toBe('');
+  });
+
+  it('streams inline code spans containing closing inner protocol tags without a 1-chunk blink while still stripping unquoted closing tags (T1-8)', () => {
+    // risk: unclosed streaming inline spans with closing inner tags like `</STATUS_REPORT>` shrank for one chunk before the closing backtick arrived.
+    const monotonicCases = [
+      'We strip `</STATUS_REPORT>` cleanly.',
+      'We strip `</STATUS_MESSAGE>` cleanly.',
+      'We strip `</KEY_RESULT>` cleanly.',
+      'We strip `</BLOCKER_REASON>` cleanly.',
+      'We strip `</UNBLOCK_REQUIREMENTS>` cleanly.',
+      'We strip `` `</STATUS_REPORT>` `` cleanly.',
+      'We strip `` `</BLOCKER_REASON>` `` cleanly.',
+    ];
+
+    for (const s of monotonicCases) {
+      let prev = '';
+      for (let len = 1; len <= s.length; len++) {
+        const prefix = s.slice(0, len);
+        const streamed = stripProtocolTagsStreaming(prefix);
+        expect(streamed, `blink at prefix len=${ len }: ${ JSON.stringify(prefix) }`).toBe(prefix.trim());
+        expect(streamed.length >= prev.length && streamed.startsWith(prev), `stream shrank at len=${ len }: ${ JSON.stringify(prev) } -> ${ JSON.stringify(streamed) }`).toBe(true);
+        prev = streamed;
+      }
+      expect(stripProtocolTags(s)).toBe(s);
+      expect(stripProtocolTagsForUi(s)).toBe(s);
+    }
+
+    // Real standalone closing inner tags outside code and after stray backticks still fail closed and strip cleanly.
+    expect(stripProtocolTags('We strip </STATUS_REPORT> cleanly.')).toBe('We strip  cleanly.');
+    expect(stripProtocolTagsForUi('We strip </STATUS_REPORT> cleanly.')).toBe('We strip  cleanly.');
+    expect(stripProtocolTagsStreaming('We strip </STATUS_REPORT> cleanly.')).toBe('We strip  cleanly.');
+
+    expect(stripProtocolTags('We strip ` </STATUS_REPORT>')).toBe('We strip ` ');
+    expect(stripProtocolTagsForUi('We strip ` </STATUS_REPORT>')).toBe('We strip `');
+    expect(stripProtocolTagsStreaming('We strip ` </STATUS_REPORT>')).toBe('We strip `');
+
+    expect(stripProtocolTags('We strip `</STATUS_REPORT> foo')).toBe('We strip ` foo');
+    expect(stripProtocolTagsForUi('We strip `</STATUS_REPORT> foo')).toBe('We strip ` foo');
+    expect(stripProtocolTagsStreaming('We strip `</STATUS_REPORT> foo')).toBe('We strip ` foo');
+  });
+
+  it('preserves closed fenced code blocks verbatim when a bare closing protocol tag appears later in prose (T1-9)', () => {
+    // risk: unmaskBrokenProtocolWrappers unmasked closed fenced code blocks on a later bare closing tag, deleting the fence and prose.
+    const verbatimCases = [
+      'Opener:\n```xml\n<AGENT_DONE>\n```\nAnd closer is </AGENT_DONE> in prose.',
+      'Opener:\n~~~xml\n<AGENT_DONE>\n~~~\nAnd closer is </AGENT_DONE> in prose.',
+      'Opener:\n```\n<AGENT_DONE>\n```\nAnd closer is </AGENT_DONE> in prose.',
+      'Opener:\n```xml\n<!-- wrapper -->\n<AGENT_DONE>\nsummary\n```\nAnd closer is </AGENT_DONE> in prose.',
+      'Opener:\n```xml\n<AGENT_DONE>\n```\n</AGENT_DONE>',
+      'Opener:\n```xml\n<AGENT_BLOCKED>\n```\nAnd closer is </AGENT_BLOCKED> in prose.',
+      'Opener:\n```xml\n<AGENT_DONE>\n```\n~~~\ncode\n</AGENT_DONE>',
+    ];
+
+    for (const input of verbatimCases) {
+      expect(stripProtocolTags(input), `stripProtocolTags mutated: ${ JSON.stringify(input) }`).toBe(input);
+      expect(stripProtocolTagsForUi(input), `stripProtocolTagsForUi mutated: ${ JSON.stringify(input) }`).toBe(input);
+      expect(stripProtocolTagsStreaming(input), `stripProtocolTagsStreaming mutated: ${ JSON.stringify(input) }`).toBe(input);
+    }
+
+    // A closed fence containing a closing tag inside a real wrapper must not prematurely close the wrapper.
+    const wrappedWithClosedFenceCloser = 'Answer.\n\n<AGENT_DONE>\nDocs:\n```xml\n</AGENT_DONE>\n```\nReal summary\n</AGENT_DONE>';
+    expect(stripProtocolTags(wrappedWithClosedFenceCloser)).toBe('Answer.\n\n');
+    expect(stripProtocolTagsForUi(wrappedWithClosedFenceCloser)).toBe('Answer.');
+    expect(stripProtocolTagsStreaming(wrappedWithClosedFenceCloser)).toBe('Answer.');
+  });
+
+  it('streams fenced code blocks containing complete protocol wrappers monotonically with zero mid-stream collapse (T1-9)', () => {
+    // risk: running unclosed-fence wrapper stripping while streaming caused 105->23 char collapses before the closing fence arrived.
+    const monotonicCases = [
+      [
+        'Example wrapper:',
+        '```xml',
+        '<AGENT_CONTINUE>',
+        '<STATUS_REPORT>Waiting on build</STATUS_REPORT>',
+        '</AGENT_CONTINUE>',
+        '```',
+        'And prose after the fence.',
+      ].join('\n'),
+      [
+        'Tilde fence:',
+        '   ~~~~xml',
+        '<AGENT_BLOCKED>',
+        '<BLOCKER_REASON>Need token</BLOCKER_REASON>',
+        '~~~',
+        '</AGENT_BLOCKED>',
+        '   ~~~~   ',
+        'After tilde fence.',
+      ].join('\n'),
+      [
+        'Example:',
+        '```xml',
+        '<AGENT_DONE>',
+        'Inside fence',
+        '</AGENT_DONE>',
+        '```',
+      ].join('\n'),
+      [
+        'Example:',
+        '```xml',
+        '<!-- comment -->',
+        '<AGENT_CONTINUE>',
+        '<STATUS_REPORT>hi</STATUS_REPORT>',
+        '</AGENT_CONTINUE>',
+        '```',
+        'After.',
+      ].join('\n'),
+      [
+        'Block 1:',
+        '```xml',
+        '<AGENT_DONE>',
+        '```',
+        'Block 2:',
+        '```xml',
+        '</AGENT_DONE>',
+        '```',
+        'After.',
+      ].join('\n'),
+    ];
+
+    for (const s of monotonicCases) {
+      let prev = '';
+      for (let len = 1; len <= s.length; len++) {
+        const prefix = s.slice(0, len);
+        const streamed = stripProtocolTagsStreaming(prefix);
+        expect(streamed, `collapse at prefix len=${ len }: ${ JSON.stringify(prefix) }`).toBe(prefix.trim());
+        expect(streamed.length >= prev.length && streamed.startsWith(prev), `stream shrank at len=${ len }: ${ JSON.stringify(prev) } -> ${ JSON.stringify(streamed) }`).toBe(true);
+        prev = streamed;
+      }
+      expect(stripProtocolTags(s)).toBe(s);
+      expect(stripProtocolTagsForUi(s)).toBe(s);
+    }
+
+    // Leading formatted AGENT_DONE streaming a fenced <AGENT_DONE>...</AGENT_DONE> must not prematurely close mid-stream.
+    const formattedWithFencedDone = [
+      '<AGENT_DONE>',
+      '**Summary** uses `x`:',
+      '',
+      '```xml',
+      '<AGENT_DONE>',
+      'Inside example',
+      '</AGENT_DONE>',
+      '```',
+      '',
+      '**Done** cleanly.',
+      '</AGENT_DONE>',
+    ].join('\n');
+    const partialMidFence = formattedWithFencedDone.slice(0, formattedWithFencedDone.indexOf('\n```\n'));
+    expect(stripProtocolTagsStreaming(partialMidFence)).toBe(
+      '**Summary** uses `x`:\n\n```xml\n<AGENT_DONE>\nInside example\n</AGENT_DONE>',
+    );
+    const expectedFormattedFencedDone = [
+      '**Summary** uses `x`:',
+      '',
+      '```xml',
+      '<AGENT_DONE>',
+      'Inside example',
+      '</AGENT_DONE>',
+      '```',
+      '',
+      '**Done** cleanly.',
+    ].join('\n');
+    expect(stripProtocolTagsForUi(formattedWithFencedDone)).toBe(expectedFormattedFencedDone);
+    expect(stripProtocolTagsStreaming(formattedWithFencedDone)).toBe(expectedFormattedFencedDone);
+
+    // Leading formatted AGENT_DONE streaming a fenced <AGENT_CONTINUE>...</AGENT_CONTINUE> must not collapse mid-fence.
+    const formattedWithFencedContinue = [
+      '<AGENT_DONE>',
+      '**Summary** uses `x`:',
+      '',
+      '```xml',
+      '<AGENT_CONTINUE>',
+      '<STATUS_REPORT>hi</STATUS_REPORT>',
+      '</AGENT_CONTINUE>',
+      '```',
+      '',
+      '**Done** cleanly.',
+      '</AGENT_DONE>',
+    ].join('\n');
+    const partialMidContinueFence = formattedWithFencedContinue.slice(0, formattedWithFencedContinue.indexOf('\n```\n'));
+    expect(stripProtocolTagsStreaming(partialMidContinueFence)).toBe(
+      '**Summary** uses `x`:\n\n```xml\n<AGENT_CONTINUE>\n<STATUS_REPORT>hi</STATUS_REPORT>\n</AGENT_CONTINUE>',
+    );
+    expect(stripProtocolTagsForUi(formattedWithFencedContinue)).toBe(
+      '**Summary** uses `x`:\n\n```xml\n<AGENT_CONTINUE>\n<STATUS_REPORT>hi</STATUS_REPORT>\n</AGENT_CONTINUE>\n```\n\n**Done** cleanly.',
+    );
   });
 });
