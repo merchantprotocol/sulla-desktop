@@ -139,4 +139,62 @@ describe('stripProtocolTags code-span protection', () => {
     expect(isOverheardProtocolTurn('We mention `<overheard>` in docs.')).toBe(false);
     expect(isOverheardProtocolTurn('<overheard>private</overheard>')).toBe(true);
   });
+
+  it('does not let a stray backtick without a blank line pair with backticks inside a trailing wrapper', () => {
+    // risk: a stray backtick in prose before \n<AGENT_DONE> paired with inline backticks inside the wrapper, leaking the control block.
+    const input = 'Press the ` key to open.\n<AGENT_DONE>\nRan `ls` fine\nNeeds user input: no\n</AGENT_DONE>';
+
+    expect(stripProtocolTags(input)).toBe('Press the ` key to open.\n');
+    expect(stripProtocolTagsForUi(input)).toBe('Press the ` key to open.');
+    expect(stripProtocolTagsStreaming(input)).toBe('Press the ` key to open.');
+  });
+
+  it('strips real trailing protocol wrappers after an unclosed fenced code block and unwraps formatted AGENT_DONE containing an unclosed fence', () => {
+    // risk: an unclosed code fence extended protection to EOF, leaking real trailing wrappers or breaking leading formatted AGENT_DONE unwrapping.
+    const reproA = 'Here:\n```js\nconst a = 1;\n\nDone.\n\n<AGENT_DONE>\nSummary\nNeeds user input: no\n</AGENT_DONE>';
+
+    expect(stripProtocolTags(reproA)).toBe('Here:\n```js\nconst a = 1;\n\nDone.\n\n');
+    expect(stripProtocolTagsForUi(reproA)).toBe('Here:\n```js\nconst a = 1;\n\nDone.');
+    expect(stripProtocolTagsStreaming(reproA)).toBe('Here:\n```js\nconst a = 1;\n\nDone.');
+
+    const multiTrailing = 'Here:\n```js\nconst a = 1;\n\n<citations>\n<source num="1" title="Doc" origin="repo" />\n</citations>\n\n<AGENT_DONE>\nSummary\n</AGENT_DONE>';
+    expect(stripProtocolTagsForUi(multiTrailing)).toBe('Here:\n```js\nconst a = 1;');
+    expect(stripProtocolTagsStreaming(multiTrailing)).toBe('Here:\n```js\nconst a = 1;');
+
+    const reproB = '<AGENT_DONE>\n**Title**\n\nUse `x`:\n```\ncode\n</AGENT_DONE>';
+    const expectedB = '**Title**\n\nUse `x`:\n```\ncode';
+    expect(stripProtocolTagsForUi(reproB)).toBe(expectedB);
+    expect(stripProtocolTagsStreaming(reproB)).toBe(expectedB);
+
+    // Streaming partial closer on an unclosed fence inside a leading formatted AGENT_DONE is also held back cleanly.
+    expect(stripProtocolTagsStreaming('<AGENT_DONE>\n**Title**\n\nUse `x`:\n```\ncode\n</AGENT_DO')).toBe(expectedB);
+
+    // Closed fences containing protocol wrappers remain 100% verbatim.
+    const closedWithDone = 'Example:\n```xml\n<AGENT_DONE>\nInside fence\n</AGENT_DONE>\n```';
+    expect(stripProtocolTags(closedWithDone)).toBe(closedWithDone);
+    expect(stripProtocolTagsForUi(closedWithDone)).toBe(closedWithDone);
+    expect(stripProtocolTagsStreaming(closedWithDone)).toBe(closedWithDone);
+  });
+
+  it('protects 4-space list-indented fences and blockquoted fences containing protocol tags and blank lines', () => {
+    // risk: list-indented (4+ spaces) and blockquoted (> ```) fences were not recognized, truncating protocol tags inside them.
+    const listVisible = '1. Step:\n\n    ```bash\n    echo hi\n\n    echo \'<AGENT_DONE>\'\n    ```\n\nok';
+    const listFull = `${ listVisible }\n\n<AGENT_DONE>\ns\n</AGENT_DONE>`;
+
+    expect(stripProtocolTags(listFull)).toBe(`${ listVisible }\n\n`);
+    expect(stripProtocolTagsForUi(listFull)).toBe(listVisible);
+    expect(stripProtocolTagsStreaming(listFull)).toBe(listVisible);
+
+    const quoteVisible = '> ```xml\n> <AGENT_DONE>\n>\n> hi\n> ```\n\nok';
+    const quoteFull = `${ quoteVisible }\n\n<AGENT_DONE>\ns\n</AGENT_DONE>`;
+
+    expect(stripProtocolTags(quoteFull)).toBe(`${ quoteVisible }\n\n`);
+    expect(stripProtocolTagsForUi(quoteFull)).toBe(quoteVisible);
+    expect(stripProtocolTagsStreaming(quoteFull)).toBe(quoteVisible);
+
+    // Blockquoted inline multi-backtick span still obeys CommonMark info-string rule and does not open an unclosed fence.
+    const quoteInline = '> ```<AGENT_DONE>```\n\n<AGENT_DONE>\ns\n</AGENT_DONE>';
+    expect(stripProtocolTagsForUi(quoteInline)).toBe('> ```<AGENT_DONE>```');
+    expect(stripProtocolTagsStreaming(quoteInline)).toBe('> ```<AGENT_DONE>```');
+  });
 });

@@ -62,15 +62,128 @@ function isEscapedAt(text: string, index: number): boolean {
   return backslashes % 2 === 1;
 }
 
+const PROTOCOL_WRAPPER_TAGS = [
+  'agent_done',
+  'agent_blocked',
+  'agent_continue',
+  'abort_workflow',
+  'overheard',
+  'speak',
+  'citations',
+] as const;
+
+const LINE_PROTOCOL_WRAPPER_RE = /^[ \t]*<(?:(?:AGENT_DONE|AGENT_BLOCKED|AGENT_CONTINUE|ABORT_WORKFLOW|overheard|speak|citations)\b|\/(?:AGENT_DONE|AGENT_BLOCKED|AGENT_CONTINUE|ABORT_WORKFLOW|overheard|speak|citations)>)/i;
+
+interface MaskMarkdownCodeOptions {
+  unmaskTrailingDoneClose?: boolean;
+}
+
+function asciiLower(value: string): string {
+  return value.replace(/[A-Z]/g, ch => ch.toLowerCase());
+}
+
+function isLineStart(text: string, from: number, index: number): boolean {
+  let k = index;
+  while (k > from && (text[k - 1] === ' ' || text[k - 1] === '\t')) k--;
+  return k === from || text[k - 1] === '\n';
+}
+
+function parseFenceLinePrefix(text: string, lineStart: number, lineEnd: number): { pos: number; quoteDepth: number } {
+  let pos = lineStart;
+  let quoteDepth = 0;
+  while (pos < lineEnd) {
+    while (pos < lineEnd && (text[pos] === ' ' || text[pos] === '\t')) pos++;
+    if (pos < lineEnd && text[pos] === '>') {
+      quoteDepth++;
+      pos++;
+      continue;
+    }
+    break;
+  }
+  return { pos, quoteDepth };
+}
+
+function findTrailingProtocolWrappersStart(text: string, from: number): number {
+  const lower = asciiLower(text);
+  let cursor = text.length;
+  let bestStart = text.length;
+
+  while (cursor > from) {
+    while (cursor > from && (text[cursor - 1] === ' ' || text[cursor - 1] === '\t' || text[cursor - 1] === '\n' || text[cursor - 1] === '\r')) {
+      cursor--;
+    }
+    if (cursor <= from || text[cursor - 1] !== '>') break;
+
+    let matchedTag: string | null = null;
+    for (const tag of PROTOCOL_WRAPPER_TAGS) {
+      const closeTag = `</${ tag }>`;
+      if (cursor - closeTag.length >= from && lower.startsWith(closeTag, cursor - closeTag.length)) {
+        matchedTag = tag;
+        break;
+      }
+    }
+    if (!matchedTag) break;
+
+    const closeTag = `</${ matchedTag }>`;
+    const closeStart = cursor - closeTag.length;
+    const openTag = `<${ matchedTag }>`;
+    if (closeStart - openTag.length < from) break;
+    const openStart = lower.lastIndexOf(openTag, closeStart - openTag.length);
+    if (openStart < from) break;
+    const firstCloseAfterOpen = lower.indexOf(closeTag, openStart + openTag.length);
+    if (firstCloseAfterOpen !== closeStart) break;
+
+    cursor = openStart;
+    if (isLineStart(text, from, openStart)) {
+      bestStart = openStart;
+    }
+  }
+
+  return bestStart;
+}
+
+function findTrailingDoneCloseStart(text: string, from: number, limit: number, streaming: boolean): number {
+  let end = limit;
+  while (end > from && (text[end - 1] === ' ' || text[end - 1] === '\t' || text[end - 1] === '\n' || text[end - 1] === '\r')) {
+    end--;
+  }
+  const closeTag = '</agent_done>';
+  if (end - closeTag.length >= from) {
+    const start = end - closeTag.length;
+    if (asciiLower(text.slice(start, end)) === closeTag && isLineStart(text, from, start)) {
+      return start;
+    }
+  }
+  if (streaming && limit === text.length && end > from) {
+    const lastNl = text.lastIndexOf('\n', end - 1);
+    const lineStart = lastNl >= from ? lastNl + 1 : from;
+    let tagStart = lineStart;
+    while (tagStart < end && (text[tagStart] === ' ' || text[tagStart] === '\t')) tagStart++;
+    const tail = text.slice(tagStart, end);
+    if (tail.startsWith('</') && closeTag.startsWith(asciiLower(tail))) {
+      return tagStart;
+    }
+  }
+  return limit;
+}
+
 function findInlineCodeClose(text: string, from: number, ticks: number): number {
   let j = from;
   while (j < text.length) {
     if (text[j] === '\n') {
-      // Inline code spans cannot cross a paragraph break (blank line).
+      // Inline code spans cannot cross a paragraph break (blank line) or a
+      // line-starting protocol wrapper opener/closer.
       let k = j + 1;
       while (k < text.length && (text[k] === ' ' || text[k] === '\t')) k++;
       if (k < text.length && (text[k] === '\n' || (text[k] === '\r' && text[k + 1] === '\n'))) {
         return -1;
+      }
+      if (k < text.length && text[k] === '<') {
+        const nextNl = text.indexOf('\n', k);
+        const line = text.slice(k, nextNl === -1 ? text.length : nextNl);
+        if (LINE_PROTOCOL_WRAPPER_RE.test(line)) {
+          return -1;
+        }
       }
       j++;
       continue;
@@ -87,46 +200,56 @@ function findInlineCodeClose(text: string, from: number, ticks: number): number 
   return -1;
 }
 
-function findMarkdownCodeRanges(text: string, streaming: boolean): Array<[number, number]> {
-  const ranges: Array<[number, number]> = [];
+function findMarkdownCodeRanges(text: string, streaming: boolean, options: MaskMarkdownCodeOptions = {}): [number, number][] {
+  const ranges: [number, number][] = [];
   let i = 0;
 
   while (i < text.length) {
     if (i === 0 || text[i - 1] === '\n') {
-      let p = i;
-      while (p < text.length && p - i < 3 && text[p] === ' ') p++;
+      const lineEnd = text.indexOf('\n', i);
+      const curHeaderEnd = lineEnd === -1 ? text.length : lineEnd;
+      const openPrefix = parseFenceLinePrefix(text, i, curHeaderEnd);
+      const p = openPrefix.pos;
       const fenceChar = text[p];
       if (fenceChar === '`' || fenceChar === '~') {
         let fenceEnd = p;
-        while (fenceEnd < text.length && text[fenceEnd] === fenceChar) fenceEnd++;
+        while (fenceEnd < curHeaderEnd && text[fenceEnd] === fenceChar) fenceEnd++;
         const fenceLen = fenceEnd - p;
         if (fenceLen >= 3) {
-          const lineEnd = text.indexOf('\n', fenceEnd);
-          const infoEnd = lineEnd === -1 ? text.length : lineEnd;
-          const info = text.slice(fenceEnd, infoEnd);
+          const info = text.slice(fenceEnd, curHeaderEnd);
           // CommonMark: backtick fence info strings cannot contain backticks.
           if (fenceChar === '~' || !info.includes('`')) {
             let blockEnd = text.length;
+            let closed = false;
             if (lineEnd !== -1) {
-              let lineStart = lineEnd + 1;
+              const contentStart = lineEnd + 1;
+              let lineStart = contentStart;
               while (lineStart < text.length) {
                 const nextNl = text.indexOf('\n', lineStart);
                 const curLineEnd = nextNl === -1 ? text.length : nextNl;
-                let q = lineStart;
-                while (q < curLineEnd && q - lineStart < 3 && text[q] === ' ') q++;
-                let closeEnd = q;
-                while (closeEnd < curLineEnd && text[closeEnd] === fenceChar) closeEnd++;
-                const closeLen = closeEnd - q;
-                if (closeLen >= fenceLen) {
-                  let trail = closeEnd;
-                  while (trail < curLineEnd && (text[trail] === ' ' || text[trail] === '\t' || text[trail] === '\r')) trail++;
-                  if (trail === curLineEnd) {
-                    blockEnd = curLineEnd;
-                    break;
+                const closePrefix = parseFenceLinePrefix(text, lineStart, curLineEnd);
+                if (closePrefix.quoteDepth === openPrefix.quoteDepth) {
+                  let closeEnd = closePrefix.pos;
+                  while (closeEnd < curLineEnd && text[closeEnd] === fenceChar) closeEnd++;
+                  const closeLen = closeEnd - closePrefix.pos;
+                  if (closeLen >= fenceLen) {
+                    let trail = closeEnd;
+                    while (trail < curLineEnd && (text[trail] === ' ' || text[trail] === '\t' || text[trail] === '\r')) trail++;
+                    if (trail === curLineEnd) {
+                      blockEnd = curLineEnd;
+                      closed = true;
+                      break;
+                    }
                   }
                 }
                 if (nextNl === -1) break;
                 lineStart = nextNl + 1;
+              }
+              if (!closed) {
+                const trailingWrappersStart = findTrailingProtocolWrappersStart(text, contentStart);
+                blockEnd = options.unmaskTrailingDoneClose
+                  ? findTrailingDoneCloseStart(text, contentStart, trailingWrappersStart, streaming)
+                  : trailingWrappersStart;
               }
             }
             ranges.push([i, blockEnd]);
@@ -162,8 +285,8 @@ function findMarkdownCodeRanges(text: string, streaming: boolean): Array<[number
   return ranges;
 }
 
-function maskMarkdownCode(text: string, streaming: boolean): MaskedSegments {
-  const ranges = findMarkdownCodeRanges(text, streaming);
+function maskMarkdownCode(text: string, streaming: boolean, options: MaskMarkdownCodeOptions = {}): MaskedSegments {
+  const ranges = findMarkdownCodeRanges(text, streaming, options);
   if (ranges.length === 0) return { text, sentinel: '', segments: [] };
 
   const sentinel = createSentinel(text, 'CODE');
@@ -205,9 +328,9 @@ export function a2aMarkersToText(text: string | null | undefined): string {
     try {
       const json = Buffer.from(encoded.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
       const card = JSON.parse(json);
-      const destination = `${card.to || 'agent'}${card.targetId ? `#${card.targetId}` : ''}`;
-      return `[a2a → ${destination}: ${String(card.body || '')}]`;
-    } catch { return marker; }
+      const destination = `${ card.to || 'agent' }${ card.targetId ? `#${ card.targetId }` : '' }`;
+      return `[a2a → ${ destination }: ${ String(card.body || '') }]`;
+    } catch { return marker }
   });
 }
 
@@ -220,7 +343,7 @@ export function unwrapFormattedDoneReply(text: string, streaming = false): strin
   const leading = /^\s*<AGENT_DONE>/i.exec(text);
   if (!leading) return null;
   const tail = text.slice(leading[0].length);
-  const maskedTail = maskMarkdownCode(tail, streaming);
+  const maskedTail = maskMarkdownCode(tail, streaming, { unmaskTrailingDoneClose: true });
   const close = /<\/AGENT_DONE>/i.exec(maskedTail.text);
   if (!streaming && !close) return null;
   let maskedBody = close ? maskedTail.text.slice(0, close.index) : maskedTail.text;
@@ -254,7 +377,6 @@ export function stripProtocolTagsForUi(text: string | null | undefined): string 
   const restored = restoreSegments(restoreSegments(stripped, maskedA2a), maskedCode);
   return formattedReply !== null || stripped !== maskedA2a.text ? restored.trim() : restored;
 }
-
 
 // Inner tags (can appear standalone if the LLM partially formats)
 const KEY_RESULT_RE = /<\/?KEY_RESULT>/gi;
@@ -319,7 +441,7 @@ export function stripProtocolTagsStreaming(text: string | null | undefined): str
   const maskedCode = maskMarkdownCode(source, true);
   const maskedA2a = maskA2aMarkers(maskedCode.text);
   const cleaned = stripUnmaskedProtocolTags(maskedA2a.text, false);
-  const match = cleaned.match(PARTIAL_WRAPPER_START_RE);
+  const match = PARTIAL_WRAPPER_START_RE.exec(cleaned);
   const bounded = match ? cleaned.slice(0, match.index) : holdBackPartialOpener(cleaned);
   return restoreSegments(restoreSegments(bounded, maskedA2a), maskedCode).trim();
 }

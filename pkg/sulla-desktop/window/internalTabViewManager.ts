@@ -523,10 +523,20 @@ export class InternalTabViewManager {
     return null;
   }
 
-  /** True when sender is a registered tab host that is currently hidden, crashed, or releasing. */
+  /** True when sender is a registered tab host that is currently hidden, crashed, releasing, or transferring. */
   isHiddenHost(sender: Electron.WebContents): boolean {
     for (const tab of this.tabs.values()) {
-      if (tab.view?.webContents === sender) return !tab.visible || tab.crashed || tab.releasing;
+      if (tab.view?.webContents === sender) return !tab.visible || tab.crashed || tab.releasing || tab.transferring;
+    }
+    return false;
+  }
+
+  /** True when another visible tab host in the same owner window currently holds keyboard focus. */
+  hasOtherFocusedVisibleHost(sender: Electron.WebContents, owner: Electron.BrowserWindow): boolean {
+    for (const tab of this.tabs.values()) {
+      if (tab.owner !== owner || !tab.visible || tab.crashed || tab.releasing || tab.transferring) continue;
+      const wc = tab.view?.webContents;
+      if (wc && wc !== sender && !wc.isDestroyed() && wc.isFocused()) return true;
     }
     return false;
   }
