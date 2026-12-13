@@ -109,6 +109,7 @@ export function initSullaEvents(): void {
   ipcControllers.conversationMessages.register();
   ipcControllers.chatArtifacts.register();
   ipcControllers.chatHeartbeat.register();
+  ipcControllers.remoteAccess.register();
   initClaudeOAuthEvents();
   initIntegrationOAuthEvents();
   initClaudeCodeTestEvents();

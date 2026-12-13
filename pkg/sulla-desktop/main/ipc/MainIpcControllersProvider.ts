@@ -29,6 +29,8 @@ import { agentWindowFromSender } from '@pkg/window/agentWindowTrust';
 import { ModelDefaultsIpcController } from '../modelDefaultsIpc';
 import { ModelRoutingIpcController } from '../modelRoutingIpc';
 import { OrgConversationsIpcController } from '../orgConversationsIpc';
+import { RemoteAccessIpcController } from '../remoteWeb/RemoteAccessIpcController';
+import { remoteAccessProvider } from '../remoteWeb/RemoteAccessServiceProvider';
 import { LazyBundleMarketplace, SullaBundleIpcController } from '../sullaBundleEvents';
 import { SullaPatchIpcController } from '../sullaPatchEvents';
 import { SupportSessionCloudClient, SupportSessionIpcController } from '../supportSessionIpc';
@@ -89,6 +91,7 @@ export class MainIpcControllersProvider {
   readonly usage:                UsageIpcController;
   readonly sullaBundle:          SullaBundleIpcController;
   readonly sullaPatch:           SullaPatchIpcController;
+  readonly remoteAccess:         RemoteAccessIpcController;
 
   constructor(raw: IpcMainRegistrar = ipcMain as unknown as IpcMainRegistrar, proxy: IpcRegistrar = getIpcMainProxy(Logging.background) as unknown as IpcRegistrar) {
     initializeMainClaudeModelCatalogBoundary();
@@ -186,5 +189,10 @@ export class MainIpcControllersProvider {
     });
     this.sullaBundle = new SullaBundleIpcController(proxy, new LazyBundleMarketplace(), log);
     this.sullaPatch = new SullaPatchIpcController(raw, fs, log);
+    this.remoteAccess = new RemoteAccessIpcController(raw, {
+      coordinator: remoteAccessProvider.getCoordinator(),
+      tabs:        remoteAccessProvider.getTabRegistry(),
+      broadcast:   broadcastToWindows,
+    });
   }
 }

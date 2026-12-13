@@ -215,5 +215,17 @@ export class ApplicationServiceRegistrations implements LifecycleRegistrationPro
         getSullaAccountsClient().shutdown();
       },
     );
+
+    lifecycle.registerOnce('remote-web', ['database-manager'],
+      async() => {
+        const { remoteAccessProvider } = await import('@pkg/main/remoteWeb/RemoteAccessServiceProvider');
+        await remoteAccessProvider.getCoordinator().initialize();
+        console.log('[Background] Tailscale Remote Access service initialized');
+      },
+      async() => {
+        const { remoteAccessProvider } = await import('@pkg/main/remoteWeb/RemoteAccessServiceProvider');
+        await remoteAccessProvider.getCoordinator().shutdown();
+      },
+    );
   }
 }

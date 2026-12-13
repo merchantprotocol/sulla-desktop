@@ -147,6 +147,7 @@ import { BookmarksPaneOpener } from '@pkg/pages/BookmarksPaneOpener';
 import { FilesOpenDestinationRouter } from '@pkg/pages/files/FilesOpenDestinationRouter';
 import { FilesOpenCommandHandler } from '@pkg/pages/files/FilesOpenCommandHandler';
 import { shouldShowVaultUnlockOverlay, useVaultUnlock } from '@pkg/composables/useVaultUnlock';
+import { useRemoteChatTabsSync } from '@pkg/composables/useRemoteChatTabsSync';
 import { restoreChatFromHistory } from '@pkg/pages/chat/services/historyRestore';
 import { OwnerChatNavigationHandler, type OwnerChatNavigationIpc } from '@pkg/pages/chat/decisions/OwnerChatNavigationHandler';
 import { ChatFilesRailBridge } from '@pkg/pages/chat/services/ChatFilesDrawerState';
@@ -173,7 +174,7 @@ const ownerChatNavigation = new OwnerChatNavigationHandler(
   tabId => router.push(`/Browser/${ tabId }`).then(failure => !failure || isNavigationFailure(failure, NavigationFailureType.duplicated)),
 );
 const filesOpenDestinationRouter = new FilesOpenDestinationRouter();
-const { tabs: browserTabs, tabOrder, pinnedTabIds, createTab, ensureOneTab, restoreClosedTab, updateTab, adoptTab, releaseTab } = useBrowserTabs();
+const { tabs: browserTabs, tabOrder, pinnedTabIds, createTab, closeTab, ensureOneTab, restoreClosedTab, updateTab, adoptTab, releaseTab } = useBrowserTabs();
 const filesOpenCommandHandler = new FilesOpenCommandHandler({
   hasWindow: () => typeof window !== 'undefined',
   openDocumentTab,
@@ -444,6 +445,18 @@ watch(visualTabOrderKey, () => {
 
   const nextId = selectTabAfterRemoval(previousOrder, activeId, remainingIds) ?? remainingIds[0];
   router.replace(`/Browser/${ nextId }`);
+});
+
+useRemoteChatTabsSync({
+  tabs:        browserTabs,
+  tabOrder,
+  pinnedTabIds,
+  route,
+  router,
+  createTab,
+  closeTab,
+  updateTab,
+  orderVisual: () => orderPinnedFirst(tabOrder.value, pinnedTabIds.value),
 });
 
 // ── Global ModeRail wiring ──
