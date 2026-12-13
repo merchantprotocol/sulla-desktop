@@ -42,9 +42,13 @@ const source = (id: string, committedAt: string, evidenceSuffix = id): MultiDoma
   };
 };
 
-const proposal = (sourceValue: MultiDomainObservationCommittedSource, statement = 'The synthetic project is ready for verification.'): MultiDomainObservationProposal => ({
+const proposal = (
+  sourceValue: MultiDomainObservationCommittedSource,
+  statement = 'The synthetic project is ready for verification.',
+  claimSubject = 'synthetic project',
+): MultiDomainObservationProposal => ({
   disposition: 'support',
-  operation: 'upsert', domain: 'projects', scope, claimSubject: 'synthetic project', claimPredicate: 'verification status',
+  operation: 'upsert', domain: 'projects', scope, claimSubject, claimPredicate: 'verification status',
   statement, priority: true, context: 'Synthetic project lifecycle.',
   provenance: 'Synthetic committed user evidence.', evidenceIds: [sourceValue.evidence[0].id],
 });
@@ -110,7 +114,7 @@ dbDescribe('MultiDomainObservationWriter with isolated Postgres', () => {
   it('retries the same job after worker failure and fences the expired lease', async() => {
     const committed = source('source-retry', '2026-12-11T20:10:00.000Z');
     sources.sources.set(committed.sourceId, committed);
-    const extractor = new SyntheticExtractor(value => [proposal(value)]);
+    const extractor = new SyntheticExtractor(value => [proposal(value, undefined, 'retry project')]);
     extractor.failures = 1;
     const writer = new MultiDomainObservationWriter(repository, sources, extractor, undefined, () => new Date('2026-12-11T20:20:00.000Z'));
     const queued = await writer.enqueueCommittedSource(committed.sourceId, 'same-ingest-key');
@@ -137,7 +141,7 @@ dbDescribe('MultiDomainObservationWriter with isolated Postgres', () => {
   it('merges repeated evidence delivery into one revision and one visible fact', async() => {
     const committed = source('source-repeat', '2026-12-11T20:30:00.000Z');
     sources.sources.set(committed.sourceId, committed);
-    const writer = new MultiDomainObservationWriter(repository, sources, new SyntheticExtractor(value => [proposal(value)]));
+    const writer = new MultiDomainObservationWriter(repository, sources, new SyntheticExtractor(value => [proposal(value, undefined, 'repeat project')]));
 
     await writer.enqueueCommittedSource(committed.sourceId, 'delivery-one');
     expect(await writer.processNext('worker-repeat-one')).toMatchObject({ status: 'completed', applied: 1 });
@@ -160,7 +164,7 @@ dbDescribe('MultiDomainObservationWriter with isolated Postgres', () => {
     sources.sources.set(seed.sourceId, seed);
     sources.sources.set(first.sourceId, first);
     sources.sources.set(second.sourceId, second);
-    const writer = new MultiDomainObservationWriter(repository, sources, new SyntheticExtractor(value => [proposal(value)]));
+    const writer = new MultiDomainObservationWriter(repository, sources, new SyntheticExtractor(value => [proposal(value, undefined, 'cas project')]));
     await writer.enqueueCommittedSource(seed.sourceId, 'cas-seed');
     expect(await writer.processNext('worker-cas-seed')).toMatchObject({ status: 'completed', applied: 1 });
     const seedRevision = (await reader.snapshot(scope)).rows.find(row => row.source.id === seed.sourceId)?.revision;
@@ -173,7 +177,7 @@ dbDescribe('MultiDomainObservationWriter with isolated Postgres', () => {
       if (arrivals === 2) release();
       return [{
         disposition: 'correction', operation: 'upsert', domain: 'projects', scope,
-        claimSubject: 'synthetic project', claimPredicate: 'verification status',
+        claimSubject: 'cas project', claimPredicate: 'verification status',
         statement: `The synthetic project status came from ${ asyncSource.sourceId }.`,
         priority: true, context: 'Synthetic project lifecycle.', provenance: 'Synthetic committed user evidence.',
         evidenceIds: [asyncSource.evidence[0].id], targetRevisionId: seedRevision!,
@@ -210,15 +214,15 @@ dbDescribe('MultiDomainObservationWriter with isolated Postgres', () => {
     };
     sources.sources.set(withBothEvidence.sourceId, withBothEvidence);
     const writer = new MultiDomainObservationWriter(repository, sources, new SyntheticExtractor(value => [
-      proposal(value),
-      { ...proposal(value), evidenceIds: [secondEvidence.id] },
+      proposal(value, undefined, 'batch project'),
+      { ...proposal(value, undefined, 'batch project'), evidenceIds: [secondEvidence.id] },
     ]));
 
     await writer.enqueueCommittedSource(withBothEvidence.sourceId, 'same-batch-distinct-evidence');
     await writer.processNext('worker-batch-evidence');
 
     const claims = await testDatabase.query<{ claim_id: string }>(`SELECT claim_id::text AS claim_id FROM multi_domain_observation_claims
-      WHERE subject_id=$1 AND agent_id=$2 AND workspace_id=$3 AND auth_epoch=$4 AND domain='projects' AND claim_subject='synthetic project'`,
+      WHERE subject_id=$1 AND agent_id=$2 AND workspace_id=$3 AND auth_epoch=$4 AND domain='projects' AND claim_subject='batch project'`,
     [scope.subjectId, scope.agentId, scope.workspaceId, scope.authEpoch]);
     expect(claims).toHaveLength(1);
     const evidence = await testDatabase.query<{ evidence_id: string }>(`SELECT evidence_id FROM multi_domain_observation_claim_evidence
@@ -243,7 +247,14 @@ dbDescribe('MultiDomainObservationWriter with isolated Postgres', () => {
     sources.sources.set(revoked.sourceId, revoked);
     sources.sources.set(other.sourceId, other);
     const extractor = new SyntheticExtractor(value => [
-      { ...proposal(value, value.sourceId === revoked.sourceId ? revokedStatement : otherStatement), scope: value.scopes[0] },
+      {
+        ...proposal(
+          value,
+          value.sourceId === revoked.sourceId ? revokedStatement : otherStatement,
+          value.sourceId === revoked.sourceId ? 'delta revoked project' : 'delta other project',
+        ),
+        scope: value.scopes[0],
+      },
     ]);
     const writer = new MultiDomainObservationWriter(repository, sources, extractor);
     const revokedBefore = await reader.snapshot(scope);
@@ -275,7 +286,7 @@ dbDescribe('MultiDomainObservationWriter with isolated Postgres', () => {
   it('removes a revoked source from snapshot and current visibility', async() => {
     const committed = source('source-revoke', '2026-12-11T20:50:00.000Z');
     sources.sources.set(committed.sourceId, committed);
-    const writer = new MultiDomainObservationWriter(repository, sources, new SyntheticExtractor(value => [proposal(value)]));
+    const writer = new MultiDomainObservationWriter(repository, sources, new SyntheticExtractor(value => [proposal(value, undefined, 'revoke project')]));
     await writer.enqueueCommittedSource(committed.sourceId, 'revoke-delivery');
     await writer.processNext('worker-revoke');
     const before = await reader.snapshot(scope);
