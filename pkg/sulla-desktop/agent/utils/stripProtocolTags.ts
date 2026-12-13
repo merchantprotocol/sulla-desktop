@@ -411,6 +411,15 @@ function findMarkdownCodeRanges(text: string, streaming: boolean, options: MaskM
                   if (holdbackPos !== null) {
                     blockEnd = holdbackPos;
                     streamingOpenHoldback = true;
+                    if (!options.unmaskTrailingDoneClose && info.trim() === '') {
+                      blockEnd = findTrailingProtocolCloseStart(
+                        text,
+                        contentStart,
+                        blockEnd,
+                        true,
+                        false,
+                      );
+                    }
                   } else if (options.unmaskTrailingDoneClose) {
                     blockEnd = findTrailingProtocolCloseStart(
                       text,

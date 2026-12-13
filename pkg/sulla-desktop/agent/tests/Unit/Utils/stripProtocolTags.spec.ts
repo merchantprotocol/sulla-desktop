@@ -1139,4 +1139,59 @@ describe('stripProtocolTags code-span protection', () => {
     expect(stripProtocolTags(jsx)).toBe(jsx);
     expect(stripProtocolTagsForUi(jsx)).toBe(jsx);
   });
+
+  it('never leaks a fenced-body wrapper followed by a second wrapper after an unclosed answer fence during streaming (NF1)', () => {
+    // risk: streaming open-fence holdback skipped trailing closer unmasking on a bare open fence, leaving the first wrapper closer masked and leaking the first wrapper and its body.
+    const completeCases = [
+      'Answer:\n```js\ncode\n<AGENT_CONTINUE>\nSECRET a\n```\nSECRET b\n```\n</AGENT_CONTINUE>\n\n<AGENT_DONE>\nSECRET d\n</AGENT_DONE>',
+      'Answer:\n```js\ncode\n<citations>\nSECRET a\n```\nSECRET b\n```\n</citations>\n\n<AGENT_DONE>\nSECRET d\n</AGENT_DONE>',
+      'Answer:\n```js\ncode\n<speak>\nSECRET a\n```\nSECRET b\n```\n</speak>\n\n<AGENT_DONE>\nSECRET d\n</AGENT_DONE>',
+    ];
+
+    const forbiddenTokens = [
+      'SECRET a',
+      'SECRET b',
+      'SECRET d',
+      '<AGENT_CONTINUE',
+      '</AGENT_CONTINUE',
+      '<citations',
+      '</citations',
+      '<speak',
+      '</speak',
+      '<AGENT_DONE',
+      '</AGENT_DONE',
+    ];
+
+    for (const input of completeCases) {
+      const rawOut = stripProtocolTags(input);
+      const uiOut = stripProtocolTagsForUi(input);
+      const streamOut = stripProtocolTagsStreaming(input);
+
+      expect(rawOut, `stripProtocolTags failed for ${ JSON.stringify(input) }`).toBe('Answer:\n```js\ncode\n\n\n');
+      expect(uiOut, `stripProtocolTagsForUi failed for ${ JSON.stringify(input) }`).toBe('Answer:\n```js\ncode');
+      expect(streamOut, `stripProtocolTagsStreaming failed for ${ JSON.stringify(input) }`).toBe('Answer:\n```js\ncode');
+
+      for (const token of forbiddenTokens) {
+        expect(rawOut).not.toContain(token);
+        expect(uiOut).not.toContain(token);
+        expect(streamOut).not.toContain(token);
+      }
+    }
+
+    // Partial / still-streaming second wrapper variants must also strip the first wrapper cleanly with zero leak.
+    const partialSecondWrapperCases = [
+      'Answer:\n```js\ncode\n<AGENT_CONTINUE>\nSECRET a\n```\nSECRET b\n```\n</AGENT_CONTINUE>\n\n<AGENT_DONE>\nSECRET d',
+      'Answer:\n```js\ncode\n<AGENT_CONTINUE>\nSECRET a\n```\nSECRET b\n```\n</AGENT_CONTINUE>\n\n<AGENT_DO',
+      'Answer:\n```js\ncode\n<citations>\nSECRET a\n```\nSECRET b\n```\n</citations>\n\n<AGENT_DONE>\nSECRET d',
+      'Answer:\n```js\ncode\n<speak>\nSECRET a\n```\nSECRET b\n```\n</speak>\n\n<AGENT_DONE>\nSECRET d',
+    ];
+
+    for (const input of partialSecondWrapperCases) {
+      const streamOut = stripProtocolTagsStreaming(input);
+      expect(streamOut, `partial streaming failed for ${ JSON.stringify(input) }`).toBe('Answer:\n```js\ncode');
+      for (const token of forbiddenTokens) {
+        expect(streamOut).not.toContain(token);
+      }
+    }
+  });
 });
