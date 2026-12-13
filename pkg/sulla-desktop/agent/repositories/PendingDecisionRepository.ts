@@ -145,14 +145,17 @@ export class PendingDecisionRepository {
 
   async taskForThread(threadId: string): Promise<AgentJobTaskTarget | null> {
     const rows = await this.client.query<AgentJobTaskTarget>(`WITH candidate_tasks AS MATERIALIZED (
-        SELECT job_id, task_index, thread_id, label, agent_id FROM agent_job_tasks
+        SELECT job_id, task_index, thread_id, label, agent_id, visibility FROM agent_job_tasks
         WHERE thread_id = $1 AND thread_id IS NOT NULL
       )
       SELECT j.job_id AS "jobId", j.status AS "jobStatus", candidate.task_index AS "taskIndex",
         (j.tasks -> candidate.task_index)->>'status' AS "taskStatus", candidate.thread_id AS "threadId",
         j.parent_channel AS "parentChannel", j.parent_thread_id AS "parentThreadId",
         j.parent_job_id AS "parentJobId", (j.tasks -> candidate.task_index)->>'spawnMode' AS "spawnMode",
-        candidate.label AS label, candidate.agent_id AS "agentId"
+        candidate.label AS label, candidate.agent_id AS "agentId",
+        COALESCE(candidate.visibility, j.visibility) AS visibility,
+        COALESCE(((j.tasks -> candidate.task_index)->>'promotedToTab')::boolean, FALSE) AS "promotedToTab",
+        (j.visibility = 'tab' OR candidate.visibility = 'tab' OR COALESCE(((j.tasks -> candidate.task_index)->>'promotedToTab')::boolean, FALSE)) AS visible
       FROM candidate_tasks candidate JOIN agent_jobs j ON j.job_id = candidate.job_id
       ORDER BY j.created_at DESC, candidate.task_index ASC LIMIT 1`, [threadId]);
     return rows[0] ? { ...rows[0], taskIndex: Number(rows[0].taskIndex) } : null;

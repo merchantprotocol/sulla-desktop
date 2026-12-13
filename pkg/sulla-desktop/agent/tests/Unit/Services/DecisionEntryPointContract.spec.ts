@@ -419,7 +419,7 @@ const ENTRY_POINTS: EntryPoint[] = [
     run: store => askWorker(store, 'grandchild', 'worker-channel').call({ questions: plain }),
   },
   {
-    name: 'ask_user_question from an agent tab routes to its direct parent', thread: 'root-chat', channel: 'sulla-desktop', kind: 'tool_question',
+    name: 'ask_user_question from an agent tab stays in its own tab', thread: 'tab-thread', channel: 'tab-channel', kind: 'tool_question',
     hops: { 'tab-thread': { visible: true, parentThreadId: 'root-chat', parentChannel: 'sulla-desktop' } },
     run: store => askWorker(store, 'tab-thread', 'tab-channel').call({ questions: plain }),
   },

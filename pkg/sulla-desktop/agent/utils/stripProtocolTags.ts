@@ -37,6 +37,167 @@ const CITATIONS_RE = /<citations>([\s\S]*?)<\/citations>/gi;
 
 const A2A_MARKER_RE = /⟦SULLA_A2A:([A-Za-z0-9_-]+)⟧/g;
 
+interface MaskedSegments {
+  text:     string;
+  sentinel: string;
+  segments: string[];
+}
+
+function createSentinel(text: string, label: string): string {
+  let sentinel = `\u0000SULLA_${ label }_`;
+  let suffix = 0;
+  while (text.includes(sentinel)) {
+    sentinel = `\u0000SULLA_${ label }_${ ++suffix }_`;
+  }
+  return sentinel;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function isEscapedAt(text: string, index: number): boolean {
+  let backslashes = 0;
+  for (let i = index - 1; i >= 0 && text[i] === '\\'; i--) backslashes++;
+  return backslashes % 2 === 1;
+}
+
+function findInlineCodeClose(text: string, from: number, ticks: number): number {
+  let j = from;
+  while (j < text.length) {
+    if (text[j] === '\n') {
+      // Inline code spans cannot cross a paragraph break (blank line).
+      let k = j + 1;
+      while (k < text.length && (text[k] === ' ' || text[k] === '\t')) k++;
+      if (k < text.length && (text[k] === '\n' || (text[k] === '\r' && text[k + 1] === '\n'))) {
+        return -1;
+      }
+      j++;
+      continue;
+    }
+    if (text[j] === '`') {
+      let runEnd = j;
+      while (runEnd < text.length && text[runEnd] === '`') runEnd++;
+      if (runEnd - j === ticks) return runEnd;
+      j = runEnd;
+      continue;
+    }
+    j++;
+  }
+  return -1;
+}
+
+function findMarkdownCodeRanges(text: string, streaming: boolean): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  let i = 0;
+
+  while (i < text.length) {
+    if (i === 0 || text[i - 1] === '\n') {
+      let p = i;
+      while (p < text.length && p - i < 3 && text[p] === ' ') p++;
+      const fenceChar = text[p];
+      if (fenceChar === '`' || fenceChar === '~') {
+        let fenceEnd = p;
+        while (fenceEnd < text.length && text[fenceEnd] === fenceChar) fenceEnd++;
+        const fenceLen = fenceEnd - p;
+        if (fenceLen >= 3) {
+          const lineEnd = text.indexOf('\n', fenceEnd);
+          const infoEnd = lineEnd === -1 ? text.length : lineEnd;
+          const info = text.slice(fenceEnd, infoEnd);
+          // CommonMark: backtick fence info strings cannot contain backticks.
+          if (fenceChar === '~' || !info.includes('`')) {
+            let blockEnd = text.length;
+            if (lineEnd !== -1) {
+              let lineStart = lineEnd + 1;
+              while (lineStart < text.length) {
+                const nextNl = text.indexOf('\n', lineStart);
+                const curLineEnd = nextNl === -1 ? text.length : nextNl;
+                let q = lineStart;
+                while (q < curLineEnd && q - lineStart < 3 && text[q] === ' ') q++;
+                let closeEnd = q;
+                while (closeEnd < curLineEnd && text[closeEnd] === fenceChar) closeEnd++;
+                const closeLen = closeEnd - q;
+                if (closeLen >= fenceLen) {
+                  let trail = closeEnd;
+                  while (trail < curLineEnd && (text[trail] === ' ' || text[trail] === '\t' || text[trail] === '\r')) trail++;
+                  if (trail === curLineEnd) {
+                    blockEnd = curLineEnd;
+                    break;
+                  }
+                }
+                if (nextNl === -1) break;
+                lineStart = nextNl + 1;
+              }
+            }
+            ranges.push([i, blockEnd]);
+            i = blockEnd;
+            continue;
+          }
+        }
+      }
+    }
+
+    if (text[i] === '`' && !isEscapedAt(text, i)) {
+      let openEnd = i;
+      while (openEnd < text.length && text[openEnd] === '`') openEnd++;
+      const ticks = openEnd - i;
+      const closeEnd = findInlineCodeClose(text, openEnd, ticks);
+      if (closeEnd !== -1) {
+        ranges.push([i, closeEnd]);
+        i = closeEnd;
+        continue;
+      }
+      if (streaming && !text.includes('\n', openEnd)) {
+        ranges.push([i, text.length]);
+        i = text.length;
+        continue;
+      }
+      i = openEnd;
+      continue;
+    }
+
+    i++;
+  }
+
+  return ranges;
+}
+
+function maskMarkdownCode(text: string, streaming: boolean): MaskedSegments {
+  const ranges = findMarkdownCodeRanges(text, streaming);
+  if (ranges.length === 0) return { text, sentinel: '', segments: [] };
+
+  const sentinel = createSentinel(text, 'CODE');
+  const segments: string[] = [];
+  let out = '';
+  let cursor = 0;
+  for (const [start, end] of ranges) {
+    out += text.slice(cursor, start);
+    const index = segments.push(text.slice(start, end)) - 1;
+    out += `${ sentinel }${ index }\u0000`;
+    cursor = end;
+  }
+  out += text.slice(cursor);
+  return { text: out, sentinel, segments };
+}
+
+function maskA2aMarkers(text: string): MaskedSegments {
+  if (!A2A_MARKER_RE.test(text)) {
+    A2A_MARKER_RE.lastIndex = 0;
+    return { text, sentinel: '', segments: [] };
+  }
+  A2A_MARKER_RE.lastIndex = 0;
+  const sentinel = createSentinel(text, 'A2A');
+  const segments: string[] = [];
+  const replaced = text.replace(A2A_MARKER_RE, marker => `${ sentinel }${ segments.push(marker) - 1 }\u0000`);
+  return { text: replaced, sentinel, segments };
+}
+
+function restoreSegments(text: string, masked: MaskedSegments): string {
+  if (masked.segments.length === 0) return text;
+  const pattern = new RegExp(`${ escapeRegExp(masked.sentinel) }(\\d+)\u0000`, 'g');
+  return text.replace(pattern, (_placeholder, index: string) => masked.segments[Number(index)] ?? '');
+}
+
 /** Replace UI-only durable A2A card payloads with readable conversation text. */
 export function a2aMarkersToText(text: string | null | undefined): string {
   if (!text) return '';
@@ -59,30 +220,39 @@ export function unwrapFormattedDoneReply(text: string, streaming = false): strin
   const leading = /^\s*<AGENT_DONE>/i.exec(text);
   if (!leading) return null;
   const tail = text.slice(leading[0].length);
-  const close = /<\/AGENT_DONE>/i.exec(tail);
+  const maskedTail = maskMarkdownCode(tail, streaming);
+  const close = /<\/AGENT_DONE>/i.exec(maskedTail.text);
   if (!streaming && !close) return null;
-  let body = close ? tail.slice(0, close.index) : tail;
+  let maskedBody = close ? maskedTail.text.slice(0, close.index) : maskedTail.text;
   if (!close) {
-    const lastTag = body.lastIndexOf('</');
-    if (lastTag >= 0 && '</agent_done>'.startsWith(body.slice(lastTag).toLowerCase())) body = body.slice(0, lastTag);
+    const lastTag = maskedBody.lastIndexOf('</');
+    if (lastTag >= 0 && '</agent_done>'.startsWith(maskedBody.slice(lastTag).toLowerCase())) {
+      maskedBody = maskedBody.slice(0, lastTag);
+    }
   }
-  if (/<(?:overheard|AGENT_DONE|AGENT_BLOCKED|AGENT_CONTINUE|ABORT_WORKFLOW|speak|KEY_RESULT|BLOCKER_REASON|UNBLOCK_REQUIREMENTS|STATUS_REPORT|STATUS_MESSAGE)\b/i.test(body)) return null;
+  if (/<(?:overheard|AGENT_DONE|AGENT_BLOCKED|AGENT_CONTINUE|ABORT_WORKFLOW|speak|KEY_RESULT|BLOCKER_REASON|UNBLOCK_REQUIREMENTS|STATUS_REPORT|STATUS_MESSAGE)\b/i.test(maskedBody)) {
+    return null;
+  }
+  let body = restoreSegments(maskedBody, maskedTail);
   // The prompt requests this footer as control metadata, not reply text.
   body = body.replace(/^[\t ]*Needs user input:[^\r\n]*(?:\r?\n|$)/gim, '');
   const prose = body.split(/<citations\b/i, 1)[0].trim();
   if (!/\r?\n[\t ]*\r?\n/.test(prose) || !/\*\*[^*\r\n]+\*\*/.test(prose) || !/`[^`\r\n]+`/.test(prose)) return null;
-  return close ? body + tail.slice(close.index + close[0].length) : body;
+  if (!close) return body;
+  const rest = restoreSegments(maskedTail.text.slice(close.index + close[0].length), maskedTail);
+  return body + rest;
 }
 
 /** Strip protocol wrappers for durable UI history without flattening A2A cards. */
 export function stripProtocolTagsForUi(text: string | null | undefined): string {
   if (!text) return '';
   const formattedReply = unwrapFormattedDoneReply(text);
-  const markers: string[] = [];
-  const preserved = (formattedReply ?? text).replace(A2A_MARKER_RE, marker => `\u0000A2A${markers.push(marker) - 1}\u0000`);
-  const stripped = stripProtocolTags(preserved);
-  const restored = stripped.replace(/\u0000A2A(\d+)\u0000/g, (_placeholder, index: string) => markers[Number(index)] ?? '');
-  return formattedReply !== null || stripped !== preserved ? restored.trim() : restored;
+  const source = formattedReply ?? text;
+  const maskedCode = maskMarkdownCode(source, false);
+  const maskedA2a = maskA2aMarkers(maskedCode.text);
+  const stripped = stripUnmaskedProtocolTags(maskedA2a.text, false);
+  const restored = restoreSegments(restoreSegments(stripped, maskedA2a), maskedCode);
+  return formattedReply !== null || stripped !== maskedA2a.text ? restored.trim() : restored;
 }
 
 
@@ -93,13 +263,8 @@ const UNBLOCK_REQUIREMENTS_RE = /<\/?UNBLOCK_REQUIREMENTS>/gi;
 const STATUS_REPORT_RE = /<\/?STATUS_REPORT>/gi;
 const STATUS_MESSAGE_RE = /<\/?STATUS_MESSAGE>/gi;
 
-/**
- * Strip all agent-protocol XML tags from a string without altering producer
- * whitespace. If the input is falsy, returns ''.
- */
-export function stripProtocolTags(text: string | null | undefined): string {
-  if (!text) return '';
-  return text
+function stripUnmaskedProtocolTags(text: string, convertA2a: boolean): string {
+  const stripped = text
     .replace(AGENT_DONE_RE, '')
     .replace(AGENT_BLOCKED_RE, '')
     .replace(AGENT_CONTINUE_RE, '')
@@ -111,8 +276,19 @@ export function stripProtocolTags(text: string | null | undefined): string {
     .replace(BLOCKER_REASON_RE, '')
     .replace(UNBLOCK_REQUIREMENTS_RE, '')
     .replace(STATUS_REPORT_RE, '')
-    .replace(STATUS_MESSAGE_RE, '')
-    .replace(A2A_MARKER_RE, marker => a2aMarkersToText(marker))
+    .replace(STATUS_MESSAGE_RE, '');
+  return convertA2a ? stripped.replace(A2A_MARKER_RE, marker => a2aMarkersToText(marker)) : stripped;
+}
+
+/**
+ * Strip all agent-protocol XML tags from a string without altering producer
+ * whitespace. If the input is falsy, returns ''.
+ */
+export function stripProtocolTags(text: string | null | undefined): string {
+  if (!text) return '';
+  const maskedCode = maskMarkdownCode(text, false);
+  const stripped = stripUnmaskedProtocolTags(maskedCode.text, true);
+  return restoreSegments(stripped, maskedCode);
 }
 
 /** Protocol tags that wrap the "end of turn" — everything after the opening
@@ -139,10 +315,13 @@ export function stripProtocolTagsStreaming(text: string | null | undefined): str
   // readable model-history text here leaks their private body into Standard
   // and Brief; the renderer uses the marker to hide the bubble and build a
   // Detailed agent-message row instead.
-  const cleaned = stripProtocolTagsForUi(unwrapFormattedDoneReply(text, true) ?? text);
+  const source = unwrapFormattedDoneReply(text, true) ?? text;
+  const maskedCode = maskMarkdownCode(source, true);
+  const maskedA2a = maskA2aMarkers(maskedCode.text);
+  const cleaned = stripUnmaskedProtocolTags(maskedA2a.text, false);
   const match = cleaned.match(PARTIAL_WRAPPER_START_RE);
-  if (match) return cleaned.slice(0, match.index).trim();
-  return holdBackPartialOpener(cleaned).trim();
+  const bounded = match ? cleaned.slice(0, match.index) : holdBackPartialOpener(cleaned);
+  return restoreSegments(restoreSegments(bounded, maskedA2a), maskedCode).trim();
 }
 
 const WRAPPER_OPENERS = ['<agent_done', '<agent_blocked', '<agent_continue', '<abort_workflow', '<overheard', '<speak', '<citations'];
@@ -163,6 +342,7 @@ function holdBackPartialOpener(text: string): string {
 /** True when a model response deliberately represents an overheard, silent turn. */
 export function isOverheardProtocolTurn(text: string | null | undefined): boolean {
   if (!text) return false;
+  const maskedCode = maskMarkdownCode(text, false);
   OVERHEARD_RE.lastIndex = 0;
-  return OVERHEARD_RE.test(text);
+  return OVERHEARD_RE.test(maskedCode.text);
 }

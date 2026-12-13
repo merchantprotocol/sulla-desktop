@@ -536,3 +536,29 @@ it('refuses hidden-tab release for a draft or IPC activity but allows a truly id
   tab.activity = { state: 'idle', detail: 'nothing running or scheduled' };
   expect(instance.canReleaseHiddenTab('draft-chat')).toBe(true);
 });
+
+it('reports isHiddenHost true for hidden, crashed, or releasing tab hosts and false for visible or unknown senders', () => {
+  // risk: focus-guard reclaim — a hidden/crashed/releasing InternalTabView must never steal focus back from the active tab.
+  const owner = ownerWindow(901);
+  const instance = manager() as any;
+  instance.activate(owner, 'chat-tab', 'main', { x: 0, y: 0, width: 20, height: 20 }, { mode: 'chat' });
+  const tab = instance.tabs.get('chat-tab');
+  const sender = tab.view.webContents;
+  const unregistered = { isDestroyed: () => false } as unknown as Electron.WebContents;
+
+  expect(instance.isHiddenHost(sender)).toBe(false);
+  expect(instance.isHiddenHost(unregistered)).toBe(false);
+
+  instance.setVisible(owner, 'chat-tab', false);
+  expect(instance.isHiddenHost(sender)).toBe(true);
+
+  instance.setVisible(owner, 'chat-tab', true);
+  expect(instance.isHiddenHost(sender)).toBe(false);
+
+  tab.crashed = true;
+  expect(instance.isHiddenHost(sender)).toBe(true);
+  tab.crashed = false;
+
+  tab.releasing = true;
+  expect(instance.isHiddenHost(sender)).toBe(true);
+});

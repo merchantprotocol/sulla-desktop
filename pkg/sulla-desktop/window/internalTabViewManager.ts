@@ -523,6 +523,14 @@ export class InternalTabViewManager {
     return null;
   }
 
+  /** True when sender is a registered tab host that is currently hidden, crashed, or releasing. */
+  isHiddenHost(sender: Electron.WebContents): boolean {
+    for (const tab of this.tabs.values()) {
+      if (tab.view?.webContents === sender) return !tab.visible || tab.crashed || tab.releasing;
+    }
+    return false;
+  }
+
   /** Resolve only the registered tab host that owns this renderer. */
   hostViewForSender(sender: Electron.WebContents): WebContentsView | null {
     for (const tab of this.tabs.values()) {

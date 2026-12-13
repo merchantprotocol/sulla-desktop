@@ -6,6 +6,9 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { DecisionService } from '../../../services/DecisionService';
+import { DecisionCardTargetResolver } from '../../../services/DecisionCardTargetResolver';
+import { DecisionRouteResolver } from '../../../services/DecisionRouteResolver';
+import { LateDecisionAnswerHandler } from '../../../services/LateDecisionAnswerHandler';
 import type { DecisionRouteEntry, DecisionRecord } from '@pkg/shared/decisions';
 
 const chain: DecisionRouteEntry[] = [
@@ -68,5 +71,81 @@ describe('decision route creation', () => {
     expect(decisions.settle).toHaveBeenCalledWith(approval.record.id, 'approved', expect.objectContaining({ answeredBy: { kind: 'human' } }), expect.any(String));
     expect(decisions.settle.mock.calls[0][2]).toMatchObject({ route: { authority: 'any', chain, holderIndex: 0 } });
     expect(escalation.historyForAction).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a promoted tab question in its own tab with no parent escalation and delivers human answers straight to its job mailbox', async() => {
+    // risk: routing — promoted tabs must neither leak decisions to their originating parent nor lose human answer delivery.
+    const stored = new Map<string, DecisionRecord>();
+    const deliveredCards: Array<{ threadId: string; channel: string; decisionId: string }> = [];
+    const jobMailbox: Array<{ jobId: string; taskIndex: number; body: string }> = [];
+    const promotedTask = {
+      jobId: 'job-promoted', taskIndex: 0, jobStatus: 'running', taskStatus: 'running',
+      threadId: 'promoted-tab', parentThreadId: 'origin-root', parentChannel: 'sulla-desktop',
+      parentJobId: null, label: 'Spin-off lead', agentId: 'builder',
+      visibility: 'tab', promotedToTab: true, visible: true,
+    };
+    const pending = {
+      ancestry: vi.fn(async() => ['promoted-tab', 'origin-root']),
+      cardHop: vi.fn(async(threadId: string) => threadId === 'promoted-tab'
+        ? { visible: true, parentThreadId: 'origin-root', parentChannel: 'sulla-desktop' }
+        : null),
+      taskForThread: vi.fn(async(threadId: string) => threadId === 'promoted-tab' ? promotedTask : null),
+      findOpenQuestion: vi.fn(async() => undefined),
+      findById: vi.fn(async(id: string) => structuredClone(stored.get(id))),
+      recordJobAnswer: vi.fn(async(record: DecisionRecord, answers: DecisionRecord['answers']) => {
+        const next: DecisionRecord = { ...record, status: 'answered', attention: 'answered', answers, answerDelivery: 'queued', answeredBy: { kind: 'human' } };
+        stored.set(record.id, next);
+        return structuredClone(next);
+      }),
+      markJobAnswerDelivered: vi.fn(async(id: string) => {
+        const row = stored.get(id);
+        if (!row) return false;
+        stored.set(id, { ...row, answerDelivery: 'delivered' });
+        return true;
+      }),
+      markJobAnswerUnavailable: vi.fn(async() => undefined),
+      queueLateAnswer: vi.fn(),
+    };
+    const decisions = {
+      insert: vi.fn(async(record: DecisionRecord) => { stored.set(record.id, structuredClone(record)) }),
+    };
+    const escalation = {
+      start: vi.fn(async() => undefined), reconcile: vi.fn(async() => undefined), answerAsAgent: vi.fn(),
+      authorize: vi.fn(async() => true), passFromResolveAs: vi.fn(async() => true), historyForAction: vi.fn(() => []),
+    };
+    const lateAnswers = new LateDecisionAnswerHandler(
+      pending as any,
+      { send: vi.fn(async() => true) },
+      { send: vi.fn(async(jobId: string, taskIndex: number, body: string) => { jobMailbox.push({ jobId, taskIndex, body }); return true }) },
+    );
+    const service = new DecisionService(lateAnswers, {
+      pendingDecisions: pending as any,
+      decisions: decisions as any,
+      routeResolver: new DecisionRouteResolver(pending),
+      cardTargets: new DecisionCardTargetResolver(pending),
+      cardWriter: { deliver: vi.fn(async(card: any) => { deliveredCards.push(card); return true }) } as any,
+      escalation: escalation as any,
+    });
+
+    const { record } = await service.requestQuestion({
+      conversationId: 'promoted-tab', channel: 'sulla-desktop', title: 'Ship Track 1?',
+      questions: [{ question: 'Ready to ship?', options: [{ label: 'Yes' }, { label: 'Hold' }] }],
+    });
+
+    expect(record.route).toBeUndefined();
+    expect(record.cardConversationId).toBe('promoted-tab');
+    expect(escalation.start).not.toHaveBeenCalled();
+    expect(deliveredCards).toEqual([expect.objectContaining({ decisionId: record.id, threadId: 'promoted-tab', channel: 'sulla-desktop' })]);
+
+    const receipt = await service.resolve({
+      id: record.id, conversationId: 'promoted-tab', action: 'answered',
+      answers: [{ question: 'Ready to ship?', selected: ['Yes'] }],
+    }, { kind: 'human' });
+
+    expect(receipt).toMatchObject({ settled: true, conversationId: 'promoted-tab' });
+    expect(jobMailbox).toHaveLength(1);
+    expect(jobMailbox[0]).toMatchObject({ jobId: 'job-promoted', taskIndex: 0 });
+    expect(jobMailbox[0].body).toContain('Answer: Yes');
+    expect(stored.get(record.id)).toMatchObject({ status: 'answered', attention: 'answered', answerDelivery: 'delivered' });
   });
 });
