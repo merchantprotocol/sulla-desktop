@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Test-only qualification lane for Stage C durable writer; branch-scoped and temporary.
 name: stage-c-writer-postgres
 
