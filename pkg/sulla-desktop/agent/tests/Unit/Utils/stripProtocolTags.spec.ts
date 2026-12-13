@@ -394,12 +394,6 @@ describe('stripProtocolTags code-span protection', () => {
         forbiddenTokens: ['<AGENT_DONE', 'SECRET', '</AGENT_DONE'],
       },
       {
-        input:           'Run `ls now <AGENT_DONE>SECRET `ls` SECRET</AGENT_DONE>',
-        expected:        'Run `ls now',
-        expectedRaw:     'Run `ls now ',
-        forbiddenTokens: ['<AGENT_DONE', 'SECRET', '`ls`', '</AGENT_DONE'],
-      },
-      {
         input:           'The `x <AGENT_BLOCKED><BLOCKER_REASON>SECRET</BLOCKER_REASON><UNBLOCK_REQUIREMENTS>SECRET</UNBLOCK_REQUIREMENTS></AGENT_BLOCKED>',
         expected:        'The `x',
         expectedRaw:     'The `x ',
@@ -450,6 +444,13 @@ describe('stripProtocolTags code-span protection', () => {
       expect(stripProtocolTagsStreaming(input)).toBe(expected);
     }
 
+    // R4-1 case 3: stray backtick before prose without punctuation pairing with backticks inside the wrapper
+    // still strips 100% cleanly on completed output via unmaskBrokenProtocolWrappers.
+    const strayNoPunctWithInnerTicks = 'Run `ls now <AGENT_DONE>SECRET `ls` SECRET</AGENT_DONE>';
+    expect(stripProtocolTags(strayNoPunctWithInnerTicks)).toBe('Run `ls now ');
+    expect(stripProtocolTagsForUi(strayNoPunctWithInnerTicks)).toBe('Run `ls now');
+    expect(stripProtocolTagsStreaming(strayNoPunctWithInnerTicks)).toBe('Run `ls now');
+
     // Cut-off turn with unclosed wrapper after a stray backtick truncates cleanly on every prefix.
     const cutoff = 'The `key is here <AGENT_DONE>SECRET and more SECRET';
     const expectedCutoff = 'The `key is here';
@@ -469,14 +470,25 @@ describe('stripProtocolTags code-span protection', () => {
     expect(stripProtocolTagsStreaming(validPairedWithProse)).toBe(validPairedWithProse);
   });
 
-  it('streams paired inline protocol-tag spans monotonically with zero flicker before the closing backtick (R4-3)', () => {
-    // risk: treating a complete wrapper at the end of an unclosed inline span as stray caused a 1-frame shrink right before the closing backtick arrived.
-    const cases = [
+  it('preserves completed paired inline wrappers and streams unpaired inline tag mentions monotonically (R4-3, T1-8)', () => {
+    // risk: fail-closed unclosed-span rules must keep completed paired inline wrappers intact and stream unpaired tag mentions with zero flicker.
+    const completedPaired = [
       'The `<AGENT_DONE>summary</AGENT_DONE>` wrapper',
       'The `` `<AGENT_DONE>summary</AGENT_DONE>` `` wrapper',
     ];
 
-    for (const s of cases) {
+    for (const s of completedPaired) {
+      expect(stripProtocolTags(s)).toBe(s);
+      expect(stripProtocolTagsForUi(s)).toBe(s);
+      expect(stripProtocolTagsStreaming(s)).toBe(s);
+    }
+
+    const unpairedMentions = [
+      'The `<AGENT_DONE>` wrapper',
+      'The `` `<AGENT_DONE>` `` wrapper',
+    ];
+
+    for (const s of unpairedMentions) {
       let prev = '';
       for (let len = 1; len <= s.length; len++) {
         const prefix = s.slice(0, len);
@@ -487,6 +499,110 @@ describe('stripProtocolTags code-span protection', () => {
       }
       expect(stripProtocolTags(s)).toBe(s);
       expect(stripProtocolTagsForUi(s)).toBe(s);
+    }
+  });
+
+  it('fails closed on unclosed streaming inline spans after stray backticks and non-protocol HTML tags (R5-1, R5-3)', () => {
+    // risk: overly permissive unclosed inline-span masking allowed stray backticks followed by whitespace, HTML tags, or complete wrappers to leak wrapper bodies.
+    const strictCompleteCases: {
+      input:           string;
+      expected:        string;
+      expectedRaw:     string;
+      forbiddenTokens: string[];
+      checkMonotonic?: boolean;
+    }[] = [
+      {
+        input:           'Press ` <AGENT_DONE>SECRET</AGENT_DONE>',
+        expected:        'Press `',
+        expectedRaw:     'Press ` ',
+        forbiddenTokens: ['<AGENT_DONE', 'SECRET', '</AGENT_DONE'],
+      },
+      {
+        input:           'see `<b> tag <AGENT_DONE>SECRET</AGENT_DONE>',
+        expected:        'see `<b> tag',
+        expectedRaw:     'see `<b> tag ',
+        forbiddenTokens: ['<AGENT_DONE', 'SECRET', '</AGENT_DONE'],
+      },
+      {
+        input:           'Markdown uses ` <citations><source num="1" title="SECRET" origin="o" /></citations>',
+        expected:        'Markdown uses `',
+        expectedRaw:     'Markdown uses ` ',
+        forbiddenTokens: ['<citations', '<source', 'SECRET', '</citations'],
+      },
+      {
+        input:           'Quote char: ` <AGENT_BLOCKED><BLOCKER_REASON>SECRET</BLOCKER_REASON></AGENT_BLOCKED>',
+        expected:        'Quote char: `',
+        expectedRaw:     'Quote char: ` ',
+        forbiddenTokens: ['<AGENT_BLOCKED', '<BLOCKER_REASON', 'SECRET', '</AGENT_BLOCKED'],
+      },
+      {
+        input:           'The backtick key is ` <AGENT_DONE>\nSECRET\nNeeds user input: no\n</AGENT_DONE>',
+        expected:        'The backtick key is `',
+        expectedRaw:     'The backtick key is ` ',
+        forbiddenTokens: ['<AGENT_DONE', 'SECRET', 'Needs user input', '</AGENT_DONE'],
+        checkMonotonic:  true,
+      },
+    ];
+
+    for (const { input, expected, expectedRaw, forbiddenTokens, checkMonotonic } of strictCompleteCases) {
+      let prev = '';
+      for (let len = 1; len <= input.length; len++) {
+        const streamed = stripProtocolTagsStreaming(input.slice(0, len));
+        for (const token of forbiddenTokens) {
+          expect(streamed, `leaked "${ token }" at prefix len=${ len }: ${ JSON.stringify(input.slice(0, len)) }`).not.toContain(token);
+        }
+        expect(expected.startsWith(streamed), `unexpected prefix output at len=${ len }: ${ JSON.stringify(streamed) }`).toBe(true);
+        if (checkMonotonic) {
+          expect(streamed.length >= prev.length && streamed.startsWith(prev), `stream shrank at len=${ len }: ${ JSON.stringify(prev) } -> ${ JSON.stringify(streamed) }`).toBe(true);
+          prev = streamed;
+        }
+      }
+      expect(stripProtocolTags(input)).toBe(expectedRaw);
+      expect(stripProtocolTagsForUi(input)).toBe(expected);
+      expect(stripProtocolTagsStreaming(input)).toBe(expected);
+    }
+
+    // Repro 5: cut-off turn after 1-tick stray backtick + space never leaks wrapper or body.
+    const cutoffSpace = 'Press ` <AGENT_DONE>SECRET and cut off';
+    const expectedCutoffSpace = 'Press `';
+    for (let len = 1; len <= cutoffSpace.length; len++) {
+      const streamed = stripProtocolTagsStreaming(cutoffSpace.slice(0, len));
+      for (const token of ['<AGENT_DONE', 'SECRET', 'and cut off']) {
+        expect(streamed, `leaked "${ token }" at prefix len=${ len }: ${ JSON.stringify(cutoffSpace.slice(0, len)) }`).not.toContain(token);
+      }
+      expect(expectedCutoffSpace.startsWith(streamed), `unexpected prefix output at len=${ len }: ${ JSON.stringify(streamed) }`).toBe(true);
+    }
+    expect(stripProtocolTagsStreaming(cutoffSpace)).toBe(expectedCutoffSpace);
+
+    // Repro 6: stray backtick directly touching a complete wrapper fails closed with zero body leaks.
+    const touchingWrapper = 'x`<AGENT_DONE>SECRET</AGENT_DONE>';
+    for (let len = 1; len <= touchingWrapper.length; len++) {
+      const streamed = stripProtocolTagsStreaming(touchingWrapper.slice(0, len));
+      for (const token of ['SECRET', '</AGENT_DONE']) {
+        expect(streamed, `leaked "${ token }" at prefix len=${ len }: ${ JSON.stringify(touchingWrapper.slice(0, len)) }`).not.toContain(token);
+      }
+    }
+    expect(stripProtocolTags(touchingWrapper)).toBe('x`');
+    expect(stripProtocolTagsForUi(touchingWrapper)).toBe('x`');
+    expect(stripProtocolTagsStreaming(touchingWrapper)).toBe('x`');
+  });
+
+  it('preserves closed inline code spans containing text before an unpaired protocol tag opener (R5-2, R5-3)', () => {
+    // risk: rejecting closed inline spans that did not start directly with `<` broke valid shell/regex/code examples mentioning protocol tags.
+    const cases = [
+      'Use `grep "<AGENT_DONE>" file` to find it. More prose here.',
+      'The regex `/<AGENT_DONE\\b/` matches openers. More prose.',
+      "Call `text.includes('<AGENT_DONE>')` first, then continue.",
+      'Emit `foo <AGENT_DONE> bar` to end. Then more.',
+      'Use `x = "<citations>"` in code. Then more.',
+    ];
+
+    for (const prose of cases) {
+      expect(stripProtocolTags(prose)).toBe(prose);
+      expect(stripProtocolTagsForUi(prose)).toBe(prose);
+      expect(stripProtocolTagsStreaming(prose)).toBe(prose);
+      expect(stripProtocolTagsForUi(`${ prose }\n\n<AGENT_DONE>\nDone\n</AGENT_DONE>`)).toBe(prose);
+      expect(stripProtocolTagsStreaming(`${ prose }\n\n<AGENT_DONE>\nDone\n</AGENT_DONE>`)).toBe(prose);
     }
   });
 });

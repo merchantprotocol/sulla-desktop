@@ -84,9 +84,26 @@ const LINE_PROTOCOL_WRAPPER_RE = /^[ \t]*<(?:(?:AGENT_DONE|AGENT_BLOCKED|AGENT_C
 
 const PURE_INLINE_TAG_MENTION_RE = /^`+\s*`?<[a-z_]+>`?\s*`+$/i;
 
-const INLINE_TAG_OPEN_RE = /^[ \t`]*</;
+const INLINE_STREAM_PROTOCOL_TAGS = [
+  'agent_done',
+  'agent_blocked',
+  'agent_continue',
+  'abort_workflow',
+  'overheard',
+  'speak',
+  'citations',
+  'status_report',
+  'status_message',
+  'key_result',
+  'blocker_reason',
+  'unblock_requirements',
+] as const;
 
-const INLINE_TAG_CLOSE_TRAIL_RE = /^[ \t`]*$/;
+const INLINE_STREAM_PROTOCOL_OPENERS = INLINE_STREAM_PROTOCOL_TAGS.map(tag => `<${ tag }`);
+
+const INLINE_STREAM_COMPLETE_TAG_RE = new RegExp(
+  `^<(?:${ INLINE_STREAM_PROTOCOL_TAGS.join('|') })>[ \\t\`]*$`,
+);
 
 interface MaskMarkdownCodeOptions {
   unmaskTrailingDoneClose?: boolean;
@@ -141,7 +158,11 @@ function findEarliestCompleteProtocolWrapperStart(text: string, from: number): n
   return findEarliestCompleteProtocolWrapper(text, from)?.start ?? text.length;
 }
 
-function hasUnclosedProtocolWrapperOpener(body: string): boolean {
+function hasCompleteProtocolWrapper(text: string): boolean {
+  return findEarliestCompleteProtocolWrapper(text, 0) !== null;
+}
+
+function shouldRejectClosedInlineSpan(body: string, ticks: number): boolean {
   const openerRe = new RegExp(PARTIAL_WRAPPER_START_RE.source, 'gi');
   const lower = asciiLower(body);
   let match: RegExpExecArray | null;
@@ -149,37 +170,30 @@ function hasUnclosedProtocolWrapperOpener(body: string): boolean {
     const tag = asciiLower(match[1]);
     const closeTag = `</${ tag }>`;
     if (!lower.includes(closeTag, match.index + match[0].length)) {
-      return true;
+      if (body.includes('\n')) return true;
+      const prefix = body.slice(0, match.index);
+      if (/[.!?]\s/.test(prefix)) return true;
+      if (ticks === 1 && /^[ \t]/.test(prefix)) return true;
     }
   }
   return false;
 }
 
-function findUnmatchedProtocolCloseInInlineTail(text: string, from: number): number {
-  const tailLower = asciiLower(text.slice(from));
-  let earliest = -1;
+function shouldMaskUnclosedStreamingInlineSpan(tail: string, ticks: number): boolean {
+  if (ticks === 1 && /^[ \t]/.test(tail)) return false;
+  if (hasCompleteProtocolWrapper(tail)) return false;
 
-  for (const tag of PROTOCOL_WRAPPER_TAGS) {
-    const openTag = `<${ tag }>`;
-    const re = new RegExp(`</?${ tag }>`, 'g');
-    let open = false;
-    let match: RegExpExecArray | null;
-    while ((match = re.exec(tailLower)) !== null) {
-      if (match[0] === openTag) {
-        open = true;
-      } else if (open) {
-        open = false;
-      } else {
-        const absIdx = from + match.index;
-        if (earliest === -1 || absIdx < earliest) {
-          earliest = absIdx;
-        }
-        break;
-      }
-    }
+  const candidate = ticks === 1 ? tail : tail.replace(/^[ \t`]+/, '');
+  const candidateLower = asciiLower(candidate);
+
+  if (
+    /^<[a-z_]*$/.test(candidateLower) &&
+    INLINE_STREAM_PROTOCOL_OPENERS.some(opener => opener.startsWith(candidateLower))
+  ) {
+    return true;
   }
 
-  return earliest;
+  return INLINE_STREAM_COMPLETE_TAG_RE.test(candidateLower);
 }
 
 function findTrailingProtocolCloseStart(
@@ -260,7 +274,7 @@ function findInlineCodeClose(text: string, from: number, ticks: number): number 
       while (runEnd < text.length && text[runEnd] === '`') runEnd++;
       if (runEnd - j === ticks) {
         const body = text.slice(from, j);
-        if (hasUnclosedProtocolWrapperOpener(body) && (body.includes('\n') || !INLINE_TAG_OPEN_RE.test(body))) {
+        if (shouldRejectClosedInlineSpan(body, ticks)) {
           return -1;
         }
         return runEnd;
@@ -350,17 +364,10 @@ function findMarkdownCodeRanges(text: string, streaming: boolean, options: MaskM
       }
       if (streaming && !text.includes('\n', openEnd)) {
         const tail = text.slice(openEnd);
-        if (INLINE_TAG_OPEN_RE.test(tail)) {
-          const completeWrapper = findEarliestCompleteProtocolWrapper(tail, 0);
-          if (completeWrapper === null || INLINE_TAG_CLOSE_TRAIL_RE.test(tail.slice(completeWrapper.end))) {
-            const unmatchedClose = findUnmatchedProtocolCloseInInlineTail(text, openEnd);
-            const spanEnd = unmatchedClose === -1 || INLINE_TAG_CLOSE_TRAIL_RE.test(text.slice(openEnd, unmatchedClose))
-              ? text.length
-              : unmatchedClose;
-            ranges.push([i, spanEnd]);
-            i = spanEnd;
-            continue;
-          }
+        if (shouldMaskUnclosedStreamingInlineSpan(tail, ticks)) {
+          ranges.push([i, text.length]);
+          i = text.length;
+          continue;
         }
       }
       i = openEnd;
