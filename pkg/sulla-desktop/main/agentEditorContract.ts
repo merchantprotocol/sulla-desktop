@@ -33,6 +33,7 @@ const MODEL_CLASSES = new Set<ModelClass>([
   'standard',
   'fast',
   'coding',
+  'subconscious',
   'local',
 ]);
 const COST_TIERS = new Set<AgentCostTier>(['low', 'medium', 'high']);

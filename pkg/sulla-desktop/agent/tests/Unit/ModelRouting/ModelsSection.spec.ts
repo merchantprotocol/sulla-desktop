@@ -52,8 +52,8 @@ import { MODEL_ROUTING_IPC } from '@pkg/agent/languagemodels/modelRoutingTypes';
 
 const savedState = {
   providers: [], agentsList: [], subconsciousList: [],
-  classes: { frontier: [], standard: [], fast: [], coding: [], local: [] },
-  followProviderOrder: { frontier: false, standard: false, fast: false, coding: false, local: false },
+  classes: { frontier: [], standard: [], fast: [], coding: [], subconscious: [], local: [] },
+  followProviderOrder: { frontier: false, standard: false, fast: false, coding: false, subconscious: false, local: false },
   neverUse: [],
 };
 const resetState = { ...savedState, agentsList: [{ provider: 'codex', class: 'coding', enabled: true }] };

@@ -18,7 +18,7 @@ import { CLASS_LABELS, defaultResolution, modelName, providerName, providerOrder
 import {
   MODEL_DEFAULTS_IPC, sameModelDefaults, type DefaultAgentOption, type ModelDefaultChoice, type ModelDefaultKey, type ModelDefaultsState,
 } from '@pkg/agent/languagemodels/modelDefaultsTypes';
-import { MODEL_CLASSES, MODEL_ROUTING_IPC, type AgentModelChoice, type ModelClass, type ModelRoutingState } from '@pkg/agent/languagemodels/modelRoutingTypes';
+import { AGENT_MODEL_CLASSES, MODEL_ROUTING_IPC, type AgentModelChoice, type ModelClass, type ModelRoutingState } from '@pkg/agent/languagemodels/modelRoutingTypes';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 const props = defineProps<{ state: ModelRoutingState; now: number }>();
@@ -325,7 +325,7 @@ onBeforeUnmount(() => { closeMenu(); ipcRenderer.removeListener(MODEL_ROUTING_IP
               Agents list (default)
             </option>
             <option
-              v-for="c in MODEL_CLASSES"
+              v-for="c in AGENT_MODEL_CLASSES"
               :key="c"
               :value="`class:${ c }`"
             >

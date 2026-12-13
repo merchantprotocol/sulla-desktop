@@ -6,7 +6,7 @@ import { CLASS_LABELS, modelName, providerName, resolveChoice } from '../setting
 
 import type { ModelCandidate } from '@pkg/agent/languagemodels/modelRouter';
 import { supportsWorkerSubscription } from '@pkg/shared/providerAccess';
-import { MODEL_CLASSES, type AgentModelChoice, type ModelRoutingState } from '@pkg/agent/languagemodels/modelRoutingTypes';
+import { AGENT_MODEL_CLASSES, type AgentModelChoice, type ModelClass, type ModelRoutingState } from '@pkg/agent/languagemodels/modelRoutingTypes';
 
 const props = defineProps<{ modelValue: AgentModelChoice; baseChoice: AgentModelChoice; fallbacks: ModelCandidate[]; state: ModelRoutingState | null; fallbacksAvailable: boolean }>();
 const emit = defineEmits<{ (event: 'update:modelValue', choice: AgentModelChoice): void; (event: 'update:fallbacks', candidates: ModelCandidate[]): void }>();
@@ -47,7 +47,7 @@ function models(provider: string, selected = '') {
     : verified;
 }
 function efforts(provider: string, model: string) { return props.state?.providers.find(item => item.id === provider)?.models.find(item => item.id === model)?.efforts ?? [] }
-function base(value: string) { emit('update:modelValue', value === 'list' ? { mode: 'list' } : { mode: 'class', class: value as typeof MODEL_CLASSES[number] }) }
+function base(value: string) { emit('update:modelValue', value === 'list' ? { mode: 'list' } : { mode: 'class', class: value as ModelClass }) }
 function toggle() {
   if (pin.value) {
     // Fallbacks belong to a pinned first choice; unpinning hides their editor, so clear them visibly here.
@@ -85,7 +85,7 @@ function move(index: number, delta: number) { const rows = [...props.fallbacks];
         <option value="list">
           Agents list (default)
         </option><option
-          v-for="modelClass in MODEL_CLASSES"
+          v-for="modelClass in AGENT_MODEL_CLASSES"
           :key="modelClass"
           :value="modelClass"
         >

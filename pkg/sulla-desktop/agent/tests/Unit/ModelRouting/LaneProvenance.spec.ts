@@ -5,9 +5,11 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { chipHealth, provenanceText, usedBy } from '@pkg/components/settings/sections/modelRouting/laneLogic';
+import { chipHealth, provenanceText, usedBy, visibleRoles } from '@pkg/components/settings/sections/modelRouting/laneLogic';
+import { traceRoute } from '@pkg/components/settings/sections/modelRouting/routingLogic';
+import { AGENT_MODEL_CLASSES } from '@pkg/agent/languagemodels/modelRoutingTypes';
 
-const recommended = { classes: { frontier: [], standard: [], fast: [{ provider: 'codex', model: 'gpt-5.6-luna' }], coding: [], local: [] } } as any;
+const recommended = { classes: { frontier: [], standard: [], fast: [{ provider: 'codex', model: 'gpt-5.6-luna' }], coding: [], subconscious: [], local: [] } } as any;
 const providers = [
   { id: 'codex', connected: true, models: [{ id: 'gpt-5.6-luna', label: 'GPT-5.6 Luna' }, { id: 'gpt-6-sol', label: 'GPT-6 Sol' }] },
   { id: 'vllm', connected: true, models: [] },
@@ -36,5 +38,20 @@ describe('chip health is honest about what Sulla can verify', () => {
   it('names who uses a role from the lists and agent settings', () => {
     const state = { agentsList: [{ provider: 'codex', class: 'coding', enabled: true }], subconsciousList: [{ provider: 'codex', class: 'coding', enabled: false }], classUsers: { coding: ['Coding Manager'] } } as any;
     expect(usedBy(state, 'coding')).toEqual(['Main agents', 'Coding Manager']);
+    expect(usedBy(state, 'subconscious')).toEqual(['Background memory & recall']);
+  });
+
+  it('exposes Subconscious as a top-level role lane while keeping interactive agent class pickers focused', () => {
+    expect(visibleRoles({ providers })).toContain('subconscious');
+    expect(AGENT_MODEL_CLASSES).not.toContain('subconscious');
+    const trace = traceRoute({
+      providers: [{ id: 'codex', name: 'OpenAI Codex', connected: true, local: false, subscription: true, status: 'ready', coolingUntil: null, lastError: null, models: [{ id: 'gpt-5.6-luna', label: 'GPT-5.6 Luna' }] }],
+      agentsList: [],
+      subconsciousList: [],
+      classes: { frontier: [], standard: [], fast: [], coding: [], subconscious: [{ provider: 'codex', model: 'gpt-5.6-luna' }], local: [] },
+      followProviderOrder: { frontier: false, standard: false, fast: false, coding: false, subconscious: false, local: false },
+      neverUse: [],
+    }, 'subconscious');
+    expect(trace.chosen?.model).toEqual({ provider: 'codex', model: 'gpt-5.6-luna' });
   });
 });

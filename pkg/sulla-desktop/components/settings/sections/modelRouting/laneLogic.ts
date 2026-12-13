@@ -42,11 +42,12 @@ export function visibleRoles(state: Pick<ModelRoutingState, 'providers'>): Model
   return MODEL_CLASSES.filter(c => c !== 'local' || state.providers.some(p => p.local && p.connected));
 }
 
-/** Who uses a role: the main and background lists (when a row asks for it) and agents set to the class. */
-export function usedBy(state: Pick<ModelRoutingState, 'agentsList' | 'subconsciousList' | 'classUsers'>, cls: ModelClass): string[] {
+/** Who uses a role: background memory for Subconscious, the main/legacy lists, and agents set to the class. */
+export function usedBy(state: Pick<ModelRoutingState, 'agentsList' | 'subconsciousList' | 'classUsers'> & Partial<Pick<ModelRoutingState, 'classes'>>, cls: ModelClass): string[] {
   const out: string[] = [];
+  if (cls === 'subconscious') out.push('Background memory & recall');
   if (state.agentsList.some(r => r.enabled && r.class === cls)) out.push('Main agents');
-  if (state.subconsciousList.some(r => r.enabled && r.class === cls)) out.push('Background agents');
+  if (cls !== 'subconscious' && !state.classes?.subconscious?.length && state.subconsciousList.some(r => r.enabled && r.class === cls)) out.push('Background agents');
   return [...out, ...(state.classUsers?.[cls] ?? [])];
 }
 

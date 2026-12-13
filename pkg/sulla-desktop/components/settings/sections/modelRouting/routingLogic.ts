@@ -11,22 +11,36 @@
  */
 
 import {
-  MODEL_CLASSES, type AgentModelChoice, type ClassModel, type ModelClass, type ModelRoutingState, type RoutingProviderInfo, type RoutingRow,
+  AGENT_MODEL_CLASSES, MODEL_CLASSES, type AgentModelChoice, type ClassModel, type ModelClass, type ModelRoutingState, type RoutingProviderInfo, type RoutingRow,
 } from '@pkg/agent/languagemodels/modelRoutingTypes';
 import { modelSelectionModeLabel, providerAccessLabel } from '@pkg/shared/providerAccess';
 
 export type RoutingListKey = 'agents' | 'subconscious';
 
-export const CLASS_LABELS: Record<ModelClass, string> = { frontier: 'Frontier', standard: 'Standard', fast: 'Fast', coding: 'Coding', local: 'Local' };
+export const CLASS_LABELS: Record<ModelClass, string> = {
+  frontier:     'Frontier',
+  standard:     'Standard',
+  fast:         'Fast',
+  coding:       'Coding',
+  subconscious: 'Subconscious',
+  local:        'Local',
+};
 export const CLASS_DESCRIPTIONS: Record<ModelClass, string> = {
-  frontier: 'Hardest reasoning, planning, reviews',
-  standard: 'Everyday chat and most workers',
-  fast:     'Cheap, light, background work',
-  coding:   'Code-writing workers',
-  local:    'Stays on this Mac',
+  frontier:     'Hardest reasoning, planning, reviews',
+  standard:     'Everyday chat and most workers',
+  fast:         'Cheap, light, quick tasks',
+  coding:       'Code-writing workers',
+  subconscious: 'Background memory, recall, and dreaming',
+  local:        'Stays on this Mac',
 };
 /** Where an agent that asks for an empty class goes instead. Local never leaves the Mac. */
-export const CLASS_FALLBACK: Partial<Record<ModelClass, ModelClass>> = { frontier: 'standard', coding: 'standard', fast: 'standard', standard: 'frontier' };
+export const CLASS_FALLBACK: Partial<Record<ModelClass, ModelClass>> = {
+  frontier:     'standard',
+  coding:       'standard',
+  fast:         'standard',
+  subconscious: 'fast',
+  standard:     'frontier',
+};
 
 // ── Provider and model display ────────────────────────────────────────────
 
@@ -135,17 +149,17 @@ export function canUseClass(state: Pick<ModelRoutingState, 'providers'>, modelCl
   return modelClass !== 'local' || !!findProvider(state, providerId)?.local;
 }
 
-/** Classes this provider has at least one model in. */
+/** Classes this provider has at least one model in (for list row pickers). */
 export function modelsForProvider(state: ModelRoutingState, provider: RoutingProviderInfo): ModelClass[] {
-  return MODEL_CLASSES.filter(c => canUseClass(state, c, provider.id) && state.classes[c].some(m => m.provider === provider.id));
+  return AGENT_MODEL_CLASSES.filter(c => canUseClass(state, c, provider.id) && (state.classes[c] ?? []).some(m => m.provider === provider.id));
 }
 
 export interface ClassOption { value: ModelClass; label: string; disabled: boolean }
 
 /** The class selector of one list row: classes the provider has models in, plus the row's own class even if it's empty. */
 export function classOptions(state: ModelRoutingState, rows: readonly RoutingRow[], row: RoutingRow): ClassOption[] {
-  return MODEL_CLASSES.filter(c => canUseClass(state, c, row.provider)).flatMap((c) => {
-    const has = state.classes[c].some(m => m.provider === row.provider);
+  return AGENT_MODEL_CLASSES.filter(c => canUseClass(state, c, row.provider)).flatMap((c) => {
+    const has = (state.classes[c] ?? []).some(m => m.provider === row.provider);
     if (!has && c !== row.class) return [];
     const taken = c !== row.class && rows.some(r => r !== row && r.provider === row.provider && r.class === c);
     return [{ value: c, label: `${ CLASS_LABELS[c] }${ has ? '' : ' (no models)' }${ taken ? ' (in list)' : '' }`, disabled: taken }];
@@ -174,7 +188,8 @@ export function sortByProviderOrder(state: ModelRoutingState, models: readonly C
 }
 
 export function orderedClassModels(state: ModelRoutingState, modelClass: ModelClass): ClassModel[] {
-  return state.followProviderOrder[modelClass] ? sortByProviderOrder(state, state.classes[modelClass]) : [...state.classes[modelClass]];
+  const models = state.classes[modelClass] ?? [];
+  return state.followProviderOrder[modelClass] ? sortByProviderOrder(state, models) : [...models];
 }
 
 /** Class lists re-sorted wherever "Follow provider order" is on, so the saved order is the order Sulla tries. */
@@ -184,7 +199,7 @@ export function applyFollowOrder(state: ModelRoutingState): Record<ModelClass, C
   return out;
 }
 
-export function sameModels(a: readonly ClassModel[], b: readonly ClassModel[]): boolean {
+export function sameModels(a: readonly ClassModel[] = [], b: readonly ClassModel[] = []): boolean {
   return a.length === b.length && a.every((m, i) => modelKey(m) === modelKey(b[i]));
 }
 
@@ -247,6 +262,26 @@ export interface ListTrace { steps: TraceStep[]; chosen?: TraceStep; next?: Trac
  * provider hits a limit (other rows of the same provider would be cooling down too).
  */
 export function traceRoute(state: ModelRoutingState, list: RoutingListKey, now = Date.now()): ListTrace {
+  if (list === 'subconscious') {
+    const lane = orderedClassModels(state, 'subconscious');
+    if (lane.length) {
+      const steps: TraceStep[] = []; const waits: TraceStep[] = []; let chosen: TraceStep | undefined; let next: TraceStep | undefined;
+      for (const [index, model] of lane.entries()) {
+        const row: RoutingRow = { provider: model.provider, class: 'subconscious', enabled: true };
+        const a = availability(state, model.provider, now);
+        if (chosen) {
+          if (a.ok && model.provider !== chosen.row.provider) { next = { index, row, model, kind: 'use', why: '' }; break; }
+          continue;
+        }
+        if (!a.ok) {
+          const step: TraceStep = { index, row, model, kind: a.kind === 'cool' ? 'cool' : a.kind === 'err' ? 'err' : 'off', why: a.why ?? '' };
+          steps.push(step); if (step.kind === 'cool') waits.push(step); continue;
+        }
+        chosen = { index, row, model, kind: 'use', why: '' }; steps.push(chosen);
+      }
+      return { steps, chosen, next, waits };
+    }
+  }
   const rows = list === 'agents' ? state.agentsList : state.subconsciousList;
   const steps: TraceStep[] = []; const waits: TraceStep[] = []; let chosen: TraceStep | undefined; let next: TraceStep | undefined;
   for (const [index, row] of rows.entries()) {

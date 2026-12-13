@@ -19,9 +19,12 @@ const list = ref<RoutingListKey>('agents');
 
 const WHO: Record<RoutingListKey, [string, string]> = { agents: ['Code Reviewer', 'reviewing a pull request'], subconscious: ['Memory curator', 'organizing this conversation'] };
 const listName = computed(() => list.value === 'agents' ? 'Agents' : 'Subconscious');
-const rows = computed(() => list.value === 'agents' ? props.state.agentsList : props.state.subconsciousList);
+const subconsciousRows = computed(() => props.state.classes.subconscious?.length
+  ? props.state.classes.subconscious.map(m => ({ provider: m.provider, class: 'subconscious' as const, enabled: true }))
+  : props.state.subconsciousList);
+const rows = computed(() => list.value === 'agents' ? props.state.agentsList : subconsciousRows.value);
 const trace = computed(() => traceRoute(props.state, list.value, props.now));
-const other = computed(() => list.value === 'agents' ? props.state.subconsciousList : props.state.agentsList);
+const other = computed(() => list.value === 'agents' ? subconsciousRows.value : props.state.agentsList);
 /** Changes whenever the walk changes, so the steps replay their entrance. */
 const signature = computed(() => `${ list.value }|${ trace.value.steps.map(s => `${ s.index }${ s.kind }${ s.model?.model ?? '' }`).join(',') }|${ trace.value.next?.index ?? '' }`);
 
@@ -46,10 +49,9 @@ const both = computed(() => !!trace.value.chosen && other.value.some(r => r.prov
     </div>
     <div class="mr-route">
       <p class="mr-rule">
-        A request walks its list top to bottom: <b>Agents</b> for main agents, <b>Subconscious</b> for background ones.
-        Each row turns its provider and class into that provider’s first ready model in the class. Sulla skips rows that are
-        turned off, have no model in their class, or whose provider is cooling down or erroring, and <b>uses the first ready row</b>.
-        If that row hits a usage limit, its provider cools down in both lists and Sulla moves to the next row. Once the limit
+        A request walks its configured providers top to bottom: the <b>Agents</b> list for main agents, and the <b>Subconscious</b> role for background memory and recall.
+        Sulla skips providers that are turned off, have no model in the chosen class, or are cooling down or erroring, and <b>uses the first ready model</b>.
+        If that provider hits a usage limit, it cools down across all roles and Sulla moves to the next provider. Once the limit
         resets, it starts from the top again.
       </p>
       <div class="mr-ask">
@@ -77,7 +79,7 @@ const both = computed(() => !!trace.value.chosen && other.value.some(r => r.prov
             Subconscious
           </button>
         </div>
-        <span class="mr-who-line"><b>{{ WHO[list][0] }}</b> is {{ WHO[list][1] }} and walks the <b>{{ listName }}</b> list</span>
+        <span class="mr-who-line"><b>{{ WHO[list][0] }}</b> is {{ WHO[list][1] }} and walks the <b>{{ listName }}</b> {{ list === 'agents' ? 'list' : 'role' }}</span>
       </div>
       <ol
         :key="signature"

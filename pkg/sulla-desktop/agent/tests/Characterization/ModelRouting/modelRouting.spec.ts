@@ -22,10 +22,10 @@ const state: EditableState = {
   ],
   subconsciousList: [],
   classes: {
-    frontier: [], fast: [], coding: [], local: [],
+    frontier: [], fast: [], coding: [], subconscious: [], local: [],
     standard: [{ provider: 'openai', model: 'top' }, { provider: 'anthropic', model: 'next' }],
   },
-  followProviderOrder: { frontier: true, standard: true, fast: true, coding: true, local: true },
+  followProviderOrder: { frontier: true, standard: true, fast: true, coding: true, subconscious: true, local: true },
   neverUse: [],
 };
 
@@ -123,5 +123,45 @@ describe('vault discovery outages', () => {
     // risk: availability, because a status-lookup outage must not hide a configured provider; a plain disconnect still does.
     expect(await subject.resolve('agents')).toEqual([{ provider: 'openai', model: 'top' }]);
     expect((await subject.providerInfo()).find(provider => provider.id === 'openai')).toMatchObject({ connected: false, status: 'error' });
+  });
+});
+
+describe('top-level Subconscious role lane routing', () => {
+  it('routes subconscious directly from classes.subconscious when configured, with effort and backoff', async () => {
+    const subState: EditableState = {
+      ...state,
+      subconsciousList: [{ provider: 'anthropic', class: 'standard', enabled: true }],
+      classes: {
+        ...state.classes,
+        subconscious: [
+          { provider: 'openai', model: 'top', effort: 'low' },
+          { provider: 'anthropic', model: 'next' },
+        ],
+      },
+    };
+    vi.spyOn(SullaSettingsModel, 'get').mockImplementation(async (key: string, fallback: any) => key === 'modelRouting' ? subState : fallback);
+    const subject = router();
+    expect(await subject.resolve('subconscious')).toEqual([
+      { provider: 'openai', model: 'top', effort: 'low' },
+      { provider: 'anthropic', model: 'next' },
+    ]);
+    for (let i = 0; i <= BACKOFF_FREE_FAILURES; i++) await subject.markFailure('openai', new Error('down'));
+    expect((await subject.resolve('subconscious'))[0]).toEqual({ provider: 'anthropic', model: 'next' });
+  });
+
+  it('falls back to legacy subconsciousList and then fast/standard when classes.subconscious is empty', async () => {
+    const legacyState: EditableState = {
+      ...state,
+      subconsciousList: [{ provider: 'anthropic', class: 'standard', enabled: true }],
+    };
+    vi.spyOn(SullaSettingsModel, 'get').mockImplementation(async (key: string, fallback: any) => key === 'modelRouting' ? legacyState : fallback);
+    expect(await router().resolve('subconscious')).toEqual([{ provider: 'anthropic', model: 'next' }]);
+
+    vi.spyOn(SullaSettingsModel, 'get').mockImplementation(async (key: string, fallback: any) => key === 'modelRouting' ? state : fallback);
+    // When both classes.subconscious and subconsciousList are empty, falls back along subconscious → fast → standard.
+    expect(await router().resolve('subconscious')).toEqual([
+      { provider: 'openai', model: 'top' },
+      { provider: 'anthropic', model: 'next' },
+    ]);
   });
 });

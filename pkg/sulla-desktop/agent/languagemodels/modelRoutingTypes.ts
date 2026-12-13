@@ -9,8 +9,10 @@
  * Main process owns the state; the renderer reads and writes it over IPC.
  */
 
-export type ModelClass = 'frontier' | 'standard' | 'fast' | 'coding' | 'local';
-export const MODEL_CLASSES: readonly ModelClass[] = ['frontier', 'standard', 'fast', 'coding', 'local'];
+export type ModelClass = 'frontier' | 'standard' | 'fast' | 'coding' | 'subconscious' | 'local';
+export const MODEL_CLASSES: readonly ModelClass[] = ['frontier', 'standard', 'fast', 'coding', 'subconscious', 'local'];
+/** Classes selectable by interactive chats and agents (Subconscious is dedicated to background memory/recall). */
+export const AGENT_MODEL_CLASSES: readonly ModelClass[] = ['frontier', 'standard', 'fast', 'coding', 'local'];
 
 /** One row of the Agents or Subconscious list: a provider used at one class. */
 export interface RoutingRow {

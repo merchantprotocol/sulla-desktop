@@ -306,20 +306,6 @@ onBeforeUnmount(() => {
       />
       <details class="mr-more">
         <summary>More routing settings</summary>
-      <RoutingList
-        list-key="subconscious"
-        title="Subconscious agents"
-        subtitle="Models for memory and background tasks."
-        reset-label="Reset to default"
-        foot-hint=""
-        :who="['Memory curators', 'Observers', 'Background watchers', 'The Brain']"
-        :state="state"
-        :rows="state.subconsciousList"
-        :now="now"
-        @update="setList('subconsciousList', $event)"
-        @reset="reset('subconscious')"
-        @toast="toast"
-      />
       <RouteTrace
         :state="state"
         :now="now"
