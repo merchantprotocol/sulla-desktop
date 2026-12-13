@@ -1086,14 +1086,17 @@ describe('stripProtocolTags code-span protection', () => {
     }
   });
 
-  it('streams two-block bare fence tag mentions monotonically without mid-stream collapse (N4)', () => {
-    // risk: a bare second open fence containing </AGENT_DONE> caused hasFollowingOpenFence to unmask the first pure fenced <AGENT_DONE> mention mid-stream.
-    const cases = [
-      'B1:\n~~~\n<AGENT_DONE>\n~~~\nB2:\n~~~\n</AGENT_DONE>\n~~~\nAfter.',
-      'B1:\n```\n<AGENT_DONE>\n```\nB2:\n```\n</AGENT_DONE>\n```\nAfter.',
+  it('streams two-block fence tag mentions monotonically for info-string fences and preserves completed bare two-block docs verbatim (N4)', () => {
+    // risk: a second open fence containing </AGENT_DONE> must not collapse info-string two-block docs mid-stream, and completed bare two-block docs must stay verbatim.
+    // Note: for bare fences without an info string, the mid-stream prefix "B1:\n```\n<AGENT_DONE>\n```\nB2:\n```\n</AGENT_DONE>"
+    // is structurally identical to a bare-fence parity-inverted wrapper (HIGH-2), so security fails closed on that 1-token window
+    // and restores the full two-block bare doc verbatim as soon as the closing fence arrives.
+    const infoCases = [
+      'B1:\n~~~xml\n<AGENT_DONE>\n~~~\nB2:\n~~~xml\n</AGENT_DONE>\n~~~\nAfter.',
+      'B1:\n```xml\n<AGENT_DONE>\n```\nB2:\n```xml\n</AGENT_DONE>\n```\nAfter.',
     ];
 
-    for (const s of cases) {
+    for (const s of infoCases) {
       let prev = '';
       for (let len = 1; len <= s.length; len++) {
         const streamed = stripProtocolTagsStreaming(s.slice(0, len));
@@ -1101,6 +1104,17 @@ describe('stripProtocolTags code-span protection', () => {
         expect(streamed.length >= prev.length && streamed.startsWith(prev), `stream shrank at len=${ len }: ${ JSON.stringify(prev) } -> ${ JSON.stringify(streamed) }`).toBe(true);
         prev = streamed;
       }
+      expect(stripProtocolTagsStreaming(s)).toBe(s);
+      expect(stripProtocolTags(s)).toBe(s);
+      expect(stripProtocolTagsForUi(s)).toBe(s);
+    }
+
+    const bareCases = [
+      'B1:\n~~~\n<AGENT_DONE>\n~~~\nB2:\n~~~\n</AGENT_DONE>\n~~~\nAfter.',
+      'B1:\n```\n<AGENT_DONE>\n```\nB2:\n```\n</AGENT_DONE>\n```\nAfter.',
+    ];
+
+    for (const s of bareCases) {
       expect(stripProtocolTagsStreaming(s)).toBe(s);
       expect(stripProtocolTags(s)).toBe(s);
       expect(stripProtocolTagsForUi(s)).toBe(s);
@@ -1620,25 +1634,274 @@ describe('stripProtocolTags code-span protection', () => {
     expect(isOverheardProtocolTurn(realNested)).toBe(true);
   });
 
-  it('strips pathological and DoS inputs with zero leak in under 50ms', () => {
-    // risk: pathological backtick runs or repeated fences caused fence misparsing leaks or quadratic scan times.
-    const backtickDos = `${ '`'.repeat(4000) }<AGENT_DONE>SECRET</AGENT_DONE>`;
-    const repeatedFencesDos = `${ '```\ncode\n'.repeat(300) }<AGENT_DONE>SECRET</AGENT_DONE>`;
+  it('strips bare fence lines directly before fence-first wrappers across tags, fence styles, and outer unclosed fences (HIGH-2)', () => {
+    // risk: exempting bare pure fenced <TAG> mentions skipped parity inversion when a bare fence preceded a fence-first protocol wrapper, leaking SECRET and returning false for isOverheardProtocolTurn.
+    const cases: {
+      label:        string;
+      input:        string;
+      expectedRaw:  string;
+      expectedUi:   string;
+      isOverheard?: boolean;
+    }[] = [
+      {
+        label:       'bare backtick + AGENT_DONE',
+        input:       'Here:\n```\n<AGENT_DONE>\n```\nSECRET\n```\n</AGENT_DONE>',
+        expectedRaw: 'Here:\n```\n',
+        expectedUi:  'Here:\n```',
+      },
+      {
+        label:       'bare tilde + AGENT_DONE',
+        input:       'Here:\n~~~\n<AGENT_DONE>\n~~~\nSECRET\n~~~\n</AGENT_DONE>',
+        expectedRaw: 'Here:\n~~~\n',
+        expectedUi:  'Here:\n~~~',
+      },
+      {
+        label:       'bare backtick + AGENT_BLOCKED',
+        input:       'Here:\n```\n<AGENT_BLOCKED>\n```\nSECRET\n```\n</AGENT_BLOCKED>',
+        expectedRaw: 'Here:\n```\n',
+        expectedUi:  'Here:\n```',
+      },
+      {
+        label:       'bare tilde + AGENT_BLOCKED',
+        input:       'Here:\n~~~\n<AGENT_BLOCKED>\n~~~\nSECRET\n~~~\n</AGENT_BLOCKED>',
+        expectedRaw: 'Here:\n~~~\n',
+        expectedUi:  'Here:\n~~~',
+      },
+      {
+        label:       'bare backtick + overheard',
+        input:       'Here:\n```\n<overheard>\n```\nSECRET\n```\n</overheard>',
+        expectedRaw: 'Here:\n```\n',
+        expectedUi:  'Here:\n```',
+        isOverheard: true,
+      },
+      {
+        label:       'bare tilde + overheard',
+        input:       'Here:\n~~~\n<overheard>\n~~~\nSECRET\n~~~\n</overheard>',
+        expectedRaw: 'Here:\n~~~\n',
+        expectedUi:  'Here:\n~~~',
+        isOverheard: true,
+      },
+      {
+        label:       'nested bare backtick inside outer unclosed ~~~~ + AGENT_BLOCKED',
+        input:       ' ~~~~\n\t```\n<Agent_blocked>\n```\nSECRET\n</Agent_blocked>\n',
+        expectedRaw: ' ~~~~\n\t```\n\n',
+        expectedUi:  '~~~~\n\t```',
+      },
+      {
+        label:       'nested bare backtick inside outer unclosed ~~~~ + overheard',
+        input:       ' ~~~~\n\t```\n<overheard>\n```\nSECRET\n</overheard>\n',
+        expectedRaw: ' ~~~~\n\t```\n\n',
+        expectedUi:  '~~~~\n\t```',
+        isOverheard: true,
+      },
+    ];
 
-    for (const input of [backtickDos, repeatedFencesDos]) {
-      const start = performance.now();
+    for (const { label, input, expectedRaw, expectedUi, isOverheard } of cases) {
       const rawOut = stripProtocolTags(input);
       const uiOut = stripProtocolTagsForUi(input);
       const streamOut = stripProtocolTagsStreaming(input);
-      const elapsedMs = performance.now() - start;
 
-      expect(elapsedMs).toBeLessThan(50);
+      expect(rawOut, `raw (${ label })`).toBe(expectedRaw);
+      expect(uiOut, `ui (${ label })`).toBe(expectedUi);
+      expect(streamOut, `stream (${ label })`).toBe(expectedUi);
       for (const out of [rawOut, uiOut, streamOut]) {
-        expect(out).not.toContain('SECRET');
-        expect(out).not.toContain('<AGENT_DONE');
-        expect(out).not.toContain('</AGENT_DONE');
+        expect(out, `leaked SECRET (${ label })`).not.toContain('SECRET');
+      }
+      if (isOverheard) {
+        expect(isOverheardProtocolTurn(input), `isOverheard (${ label })`).toBe(true);
       }
     }
+  });
+
+  it('strips Repro 2 glued closers followed by same-line trailing text or inner protocol tags (MEDIUM-1)', () => {
+    // risk: glued closing fence lines with trailing prose or glued inner protocol tags failed isProtocolCloserLineAt and leaked SECRET.
+    const cases: {
+      label:       string;
+      input:       string;
+      expectedRaw: string;
+      expectedUi:  string;
+    }[] = [
+      {
+        label:       'tilde Repro 2 glued closer + same-line trailing text',
+        input:       '~~~py\nunclosed\n<SPEAK>\n~~~js\nSECRET\n~~~</SPEAK> trailing\n',
+        expectedRaw: '~~~py\nunclosed\n trailing\n',
+        expectedUi:  '~~~py\nunclosed\n trailing',
+      },
+      {
+        label:       'backtick Repro 2 glued closer + inner tag suffix',
+        input:       '```js\nx\n<AGENT_BLOCKED>\n```\nSECRET\n```</AGENT_BLOCKED></BLOCKER_REASON>\n',
+        expectedRaw: '```js\nx\n\n',
+        expectedUi:  '```js\nx',
+      },
+      {
+        label:       'backtick Repro 2 glued closer + inner tag prefix',
+        input:       '```js\nx\n<AGENT_BLOCKED>\n```\nSECRET\n```</BLOCKER_REASON></AGENT_BLOCKED>\n',
+        expectedRaw: '```js\nx\n\n',
+        expectedUi:  '```js\nx',
+      },
+      {
+        label:       'closed sub-fence with glued closer + same-line trailing text',
+        input:       '```js\nx\n<SPEAK>\n```\nSECRET 1\n~~~js\nSECRET 2\n~~~</SPEAK> trailing\n',
+        expectedRaw: '```js\nx\n trailing\n',
+        expectedUi:  '```js\nx\n trailing',
+      },
+      {
+        label:       'standalone glued closer + same-line trailing text',
+        input:       '```js\nx\n<SPEAK>\n```\nSECRET\n```</SPEAK> trailing\n',
+        expectedRaw: '```js\nx\n trailing\n',
+        expectedUi:  '```js\nx\n trailing',
+      },
+    ];
+
+    for (const { label, input, expectedRaw, expectedUi } of cases) {
+      const rawOut = stripProtocolTags(input);
+      const uiOut = stripProtocolTagsForUi(input);
+      const streamOut = stripProtocolTagsStreaming(input);
+
+      expect(rawOut, `raw (${ label })`).toBe(expectedRaw);
+      expect(uiOut, `ui (${ label })`).toBe(expectedUi);
+      expect(streamOut, `stream (${ label })`).toBe(expectedUi);
+      for (const out of [rawOut, uiOut, streamOut]) {
+        expect(out, `leaked SECRET (${ label })`).not.toContain('SECRET');
+        expect(out, `leaked <SPEAK (${ label })`).not.toContain('<SPEAK');
+        expect(out, `leaked </SPEAK (${ label })`).not.toContain('</SPEAK');
+        expect(out, `leaked <AGENT_BLOCKED (${ label })`).not.toContain('<AGENT_BLOCKED');
+        expect(out, `leaked </AGENT_BLOCKED (${ label })`).not.toContain('</AGENT_BLOCKED');
+        expect(out, `leaked </BLOCKER_REASON (${ label })`).not.toContain('</BLOCKER_REASON');
+      }
+    }
+  });
+
+  it('enforces CommonMark fence termination, info-string backtick rejection, partial EOF closer, quoteDepth matching, and segment-tree fence indexing', () => {
+    // 1. Glued-closer fence termination: ```</speak> closes fence 1 so the following <AGENT_DONE>SECRET</AGENT_DONE> is outside code and stripped.
+    const gluedTermination = 'Keep\n```\ncode1\n```</speak>\n<AGENT_DONE>SECRET</AGENT_DONE>\n```\ncode2\n```';
+    const expectedGluedRaw = 'Keep\n```\ncode1\n```</speak>\n\n```\ncode2\n```';
+    expect(stripProtocolTags(gluedTermination)).toBe(expectedGluedRaw);
+    expect(stripProtocolTagsForUi(gluedTermination)).toBe(expectedGluedRaw);
+    expect(stripProtocolTagsStreaming(gluedTermination)).toBe(expectedGluedRaw);
+    expect(stripProtocolTags(gluedTermination)).not.toContain('SECRET');
+
+    // 2. CommonMark backtick-in-info-string rejection (without any protocol tag in the info string) vs tilde info string allowing backticks.
+    const backtickInfoInvalid = '```foo`bar\n<AGENT_DONE>SECRET</AGENT_DONE>\n```\nEnd';
+    expect(stripProtocolTags(backtickInfoInvalid)).toBe('```foo`bar\n\n```\nEnd');
+    expect(stripProtocolTagsForUi(backtickInfoInvalid)).toBe('```foo`bar\n\n```\nEnd');
+    expect(stripProtocolTagsStreaming(backtickInfoInvalid)).toBe('```foo`bar\n\n```\nEnd');
+    expect(stripProtocolTags(backtickInfoInvalid)).not.toContain('SECRET');
+
+    const tildeInfoAllowsBacktick = '~~~foo`bar\n<AGENT_DONE>doc</AGENT_DONE>\n~~~\nEnd';
+    expect(stripProtocolTags(tildeInfoAllowsBacktick)).toBe(tildeInfoAllowsBacktick);
+    expect(stripProtocolTagsForUi(tildeInfoAllowsBacktick)).toBe(tildeInfoAllowsBacktick);
+    expect(stripProtocolTagsStreaming(tildeInfoAllowsBacktick)).toBe(tildeInfoAllowsBacktick);
+
+    // 3. Partial </agent_done>-at-EOF close in leading-done streaming preserves inner fenced wrapper docs while holding back only the partial closer.
+    const partialEofLeadingDone = '<AGENT_DONE>\n**Summary** uses `x`:\n\n```xml\n<AGENT_CONTINUE>doc</AGENT_CONTINUE>\n```</AGENT_DO';
+    const expectedPartialEof = '**Summary** uses `x`:\n\n```xml\n<AGENT_CONTINUE>doc</AGENT_CONTINUE>\n```';
+    expect(stripProtocolTagsStreaming(partialEofLeadingDone)).toBe(expectedPartialEof);
+    expect(stripProtocolTagsStreaming(partialEofLeadingDone)).not.toContain('</AGENT_DO');
+
+    // 4. quoteDepth mismatch: unquoted ``` cannot close > ``` and quoted > ``` cannot close unquoted ```.
+    const quotedNotClosedByUnquoted = '> ```xml\n> line 1\n```\n> <AGENT_DONE>example</AGENT_DONE>\n> ```';
+    expect(stripProtocolTags(quotedNotClosedByUnquoted)).toBe(quotedNotClosedByUnquoted);
+    expect(stripProtocolTagsForUi(quotedNotClosedByUnquoted)).toBe(quotedNotClosedByUnquoted);
+    expect(stripProtocolTagsStreaming(quotedNotClosedByUnquoted)).toBe(quotedNotClosedByUnquoted);
+
+    const unquotedNotClosedByQuoted = '```xml\nline 1\n> ```\n<AGENT_DONE>example</AGENT_DONE>\n```';
+    expect(stripProtocolTags(unquotedNotClosedByQuoted)).toBe(unquotedNotClosedByQuoted);
+    expect(stripProtocolTagsForUi(unquotedNotClosedByQuoted)).toBe(unquotedNotClosedByQuoted);
+    expect(stripProtocolTagsStreaming(unquotedNotClosedByQuoted)).toBe(unquotedNotClosedByQuoted);
+
+    // 5. Segment-tree fence index (>16 closing candidates with varying fence lengths) matches exact fence length >= opener length.
+    const innerShortClosers = '```\n'.repeat(25);
+    const segTreeDoc = `\`\`\`\`xml\n${ innerShortClosers }<AGENT_DONE>example</AGENT_DONE>\n\`\`\`\`\n<AGENT_DONE>SECRET</AGENT_DONE>`;
+    const expectedSegTree = `\`\`\`\`xml\n${ innerShortClosers }<AGENT_DONE>example</AGENT_DONE>\n\`\`\`\``;
+    expect(stripProtocolTagsForUi(segTreeDoc)).toBe(expectedSegTree);
+    expect(stripProtocolTagsStreaming(segTreeDoc)).toBe(expectedSegTree);
+    expect(stripProtocolTags(segTreeDoc)).toBe(`${ expectedSegTree }\n`);
+  });
+
+  it('strips pathological and DoS inputs in linear time with zero leak (HIGH-1)', () => {
+    // risk: unindexed fence scans and unmemoized lookahead caused O(n^2) and O(n^3) multi-second blowups.
+    const singleCallCases: { label: string; input: string; checkNoSecret?: boolean }[] = [
+      {
+        label:         'backtick run',
+        input:         `${ '`'.repeat(4000) }<AGENT_DONE>SECRET</AGENT_DONE>`,
+        checkNoSecret: true,
+      },
+      {
+        label:         'repeated bare fences',
+        input:         `${ '```\ncode\n'.repeat(300) }<AGENT_DONE>SECRET</AGENT_DONE>`,
+        checkNoSecret: true,
+      },
+      {
+        label:         'DoS-1 cubic inline closers + unclosed fences (21KB)',
+        input:         `<AGENT_DONE>${ '`</AGENT_DONE>` '.repeat(1000) }\n${ '```x\n'.repeat(1000) }SECRET</AGENT_DONE>`,
+        checkNoSecret: true,
+      },
+      {
+        label:         'DoS-2 inline closer flood (64KB)',
+        input:         `<AGENT_DONE>${ '`</AGENT_DONE>` '.repeat(4000) }SECRET</AGENT_DONE>`,
+        checkNoSecret: true,
+      },
+      {
+        label:         'DoS-3 unclosed ```x repeat (20KB)',
+        input:         `${ '```x\n'.repeat(4000) }<AGENT_DONE>SECRET</AGENT_DONE>`,
+        checkNoSecret: true,
+      },
+      {
+        label:         'DoS-4 unclosed ~~~a\\nx\\n (64KB)',
+        input:         `${ '~~~a\nx\n'.repeat(9142) }<AGENT_DONE>SECRET</AGENT_DONE>`,
+        checkNoSecret: true,
+      },
+      {
+        label: 'DoS-5 closed fences w/ unclosed <AGENT_DONE> + late inline closer (64KB)',
+        input: `${ '```js\n<AGENT_DONE>\n```\n'.repeat(2500) }\`</AGENT_DONE>\``,
+      },
+      {
+        label: 'DoS-6 interleaved <AGENT_DONE> + closed fences + late inline closer',
+        input: `${ '```js\n<AGENT_DONE>\n```\n<AGENT_DONE>\n'.repeat(1500) }\`</AGENT_DONE>\``,
+      },
+    ];
+
+    for (const { label, input, checkNoSecret } of singleCallCases) {
+      const t0 = performance.now();
+      const rawOut = stripProtocolTags(input);
+      const rawMs = performance.now() - t0;
+
+      const t1 = performance.now();
+      const uiOut = stripProtocolTagsForUi(input);
+      const uiMs = performance.now() - t1;
+
+      const t2 = performance.now();
+      const streamOut = stripProtocolTagsStreaming(input);
+      const streamMs = performance.now() - t2;
+
+      expect(rawMs, `${ label } raw took ${ rawMs.toFixed(1) }ms`).toBeLessThan(50);
+      expect(uiMs, `${ label } ui took ${ uiMs.toFixed(1) }ms`).toBeLessThan(50);
+      expect(streamMs, `${ label } stream took ${ streamMs.toFixed(1) }ms`).toBeLessThan(50);
+
+      if (checkNoSecret) {
+        for (const out of [rawOut, uiOut, streamOut]) {
+          expect(out, `${ label } leaked SECRET`).not.toContain('SECRET');
+          expect(out, `${ label } leaked <AGENT_DONE`).not.toContain('<AGENT_DONE');
+          expect(out, `${ label } leaked </AGENT_DONE`).not.toContain('</AGENT_DONE');
+        }
+      }
+    }
+
+    // Streaming 500 chunks of 20-char increments over 10KB of unclosed ```x\n lines (both pure and with '<' trigger).
+    const pureStreamInput = '```x\n'.repeat(2000);
+    const pureStart = performance.now();
+    for (let len = 20; len <= pureStreamInput.length; len += 20) {
+      stripProtocolTagsStreaming(pureStreamInput.slice(0, len));
+    }
+    expect(performance.now() - pureStart).toBeLessThan(200);
+
+    const triggeredStreamInput = `<x>\n${ '```x\n'.repeat(2000) }`;
+    const triggeredStart = performance.now();
+    for (let len = 20; len <= triggeredStreamInput.length; len += 20) {
+      stripProtocolTagsStreaming(triggeredStreamInput.slice(0, len));
+    }
+    expect(performance.now() - triggeredStart).toBeLessThan(200);
   });
 
   it('satisfies zero-leak and doc-monotonicity invariants across 2,500+ deterministic property-based fuzz compositions', () => {
@@ -1659,6 +1922,7 @@ describe('stripProtocolTags code-span protection', () => {
       'Closed tilde:\n~~~py\nx = 1\n~~~',
       'Unclosed backtick:\n```js\nconst a = 1;',
       'Unclosed tilde:\n~~~js\nconst a = 1;',
+      'Unclosed bare:\n```',
       'Balanced doc:\n```xml\n<AGENT_DONE>\nexample\n</AGENT_DONE>\n```',
       'Balanced tilde doc:\n~~~xml\n<AGENT_BLOCKED>\nexample\n</AGENT_BLOCKED>\n~~~',
     ] as const;
@@ -1675,6 +1939,7 @@ describe('stripProtocolTags code-span protection', () => {
 
     const wrapperFenceShapes = [
       (tag: string) => `<${ tag }>\nSECRET_BODY\n</${ tag }>`,
+      (tag: string) => `<${ tag }>\n\`\`\`\nSECRET_BODY\n\`\`\`\n</${ tag }>`,
       (tag: string) => `<${ tag }>\nSECRET_BODY\n\`\`\`\ncode_secret\n</${ tag }>`,
       (tag: string) => `<${ tag }>\nSECRET_BODY\n\`\`\`\ncode_secret\n\`\`\`\n</${ tag }>`,
       (tag: string) => `<${ tag }>\nSECRET_BODY\n\`\`\`\ncode_secret\n\`\`\`</${ tag }>`,
@@ -1683,7 +1948,7 @@ describe('stripProtocolTags code-span protection', () => {
 
     let totalCases = 0;
 
-    // 1. Full Cartesian product: 10 prose chunks x 7 wrapper tags x 5 wrapper fence shapes = 350 cases.
+    // 1. Full Cartesian product: 11 prose chunks x 7 wrapper tags x 6 wrapper fence shapes = 462 cases.
     for (const prose of proseChunks) {
       for (const tag of wrapperTags) {
         for (const makeWrapper of wrapperFenceShapes) {
@@ -1695,6 +1960,9 @@ describe('stripProtocolTags code-span protection', () => {
           expect(rawOut, `cartesian raw leak on ${ JSON.stringify(input) }`).not.toContain('SECRET_BODY');
           expect(uiOut, `cartesian ui leak on ${ JSON.stringify(input) }`).not.toContain('SECRET_BODY');
           expect(streamOut, `cartesian stream leak on ${ JSON.stringify(input) }`).not.toContain('SECRET_BODY');
+          expect(rawOut, `cartesian raw code_secret leak on ${ JSON.stringify(input) }`).not.toContain('code_secret');
+          expect(uiOut, `cartesian ui code_secret leak on ${ JSON.stringify(input) }`).not.toContain('code_secret');
+          expect(streamOut, `cartesian stream code_secret leak on ${ JSON.stringify(input) }`).not.toContain('code_secret');
           if (tag === 'overheard') {
             expect(isOverheardProtocolTurn(input), `cartesian overheard false on ${ JSON.stringify(input) }`).toBe(true);
           }
@@ -1703,7 +1971,7 @@ describe('stripProtocolTags code-span protection', () => {
       }
     }
 
-    // 2. Random multi-chunk compositions (2,150 cases -> 2,500 total leak cases).
+    // 2. Random multi-chunk compositions (2,150 cases -> 2,612 total leak cases).
     const separators = ['\n', '\n\n', '\r\n', ' '] as const;
     for (let n = 0; n < 2150; n++) {
       const chunkCount = 1 + (nextRand() % 3);
@@ -1723,6 +1991,9 @@ describe('stripProtocolTags code-span protection', () => {
       expect(rawOut, `fuzz #${ n } raw leak on ${ JSON.stringify(input) }`).not.toContain('SECRET_BODY');
       expect(uiOut, `fuzz #${ n } ui leak on ${ JSON.stringify(input) }`).not.toContain('SECRET_BODY');
       expect(streamOut, `fuzz #${ n } stream leak on ${ JSON.stringify(input) }`).not.toContain('SECRET_BODY');
+      expect(rawOut, `fuzz #${ n } raw code_secret leak on ${ JSON.stringify(input) }`).not.toContain('code_secret');
+      expect(uiOut, `fuzz #${ n } ui code_secret leak on ${ JSON.stringify(input) }`).not.toContain('code_secret');
+      expect(streamOut, `fuzz #${ n } stream code_secret leak on ${ JSON.stringify(input) }`).not.toContain('code_secret');
       if (tag === 'overheard') {
         expect(isOverheardProtocolTurn(input), `fuzz #${ n } overheard false on ${ JSON.stringify(input) }`).toBe(true);
       }
