@@ -64,6 +64,8 @@ export class V7MemoryWriteFilter {
     /^\[parent message from [^\]]+\]\s*(?:\[)?Direct child lifecycle notice/i,
     /^Orphaned child result:/i,
     /^Automatic\s+\d+-minute\s+heartbeat\b/i,
+    /^Orchestrator heartbeat\b/i,
+    /^Orchestrator wait completed:/i,
   ];
 
   static shouldSkip(threadId: string, messages: any[] | undefined): string | null {

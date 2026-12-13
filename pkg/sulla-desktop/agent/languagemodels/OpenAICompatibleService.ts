@@ -117,8 +117,8 @@ export class OpenAICompatibleService extends BaseLanguageModel {
         if (!res.ok) {
           const text = await res.text().catch(() => '');
 
-          // 429 with insufficient_quota is permanent — don't retry
-          if (res.status === 429 && text.includes('insufficient_quota')) {
+          // 429 with permanent/rolling quota exhaustion — don't retry
+          if (res.status === 429 && this.isQuotaExhausted429(text)) {
             const parsed = this.parseProviderError(text);
             throw new Error(`Quota exhausted for ${ this.model }: ${ parsed }`);
           }
@@ -172,6 +172,10 @@ export class OpenAICompatibleService extends BaseLanguageModel {
     }
 
     throw lastError ?? new Error(`All retries failed for ${ this.model }`);
+  }
+
+  protected isQuotaExhausted429(text: string): boolean {
+    return /insufficient_quota|free-usage-exhausted|usage-exhausted|quota_exceeded/i.test(text);
   }
 
   protected parseRetryAfterMs(header: string | null | undefined): number | null {
@@ -251,8 +255,8 @@ export class OpenAICompatibleService extends BaseLanguageModel {
         if (!res.ok) {
           const text = await res.text().catch(() => '');
 
-          // 429 with insufficient_quota is permanent — don't retry, throw immediately
-          if (res.status === 429 && text.includes('insufficient_quota')) {
+          // 429 with permanent/rolling quota exhaustion — don't retry, throw immediately
+          if (res.status === 429 && this.isQuotaExhausted429(text)) {
             const parsed = this.parseProviderError(text);
             throw new Error(`Quota exhausted for ${ this.model }: ${ parsed }`);
           }

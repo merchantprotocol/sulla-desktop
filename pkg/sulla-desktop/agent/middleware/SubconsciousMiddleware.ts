@@ -665,46 +665,52 @@ function recentUserTexts(state: BaseThreadState, count: number): string[] {
   return out;
 }
 
-/** Best effort: a query failure just means no team block this turn. */
+/** Best effort: a query failure leaves teamDirectoryContext empty and surfaces in settled failure counts. */
 async function runTeamRecall(state: BaseThreadState, agentSlug: string): Promise<void> {
   try {
-    const [{ buildTeamRecallContext }, { IpcUseCaseSuggestionQuery }] = await Promise.all([
+    const [{ buildTeamRecallContext }, { UseCaseSuggestionQueryResolver }] = await Promise.all([
       import('../services/AgentTeamRecall'), import('../services/UseCaseSuggestionQueryClient'),
     ]);
     const { resolveAgentDepth } = await import('../tools/agents/jobRegistry');
-    // Lazy: the renderer IPC bridge only exists inside the app, so loading this middleware must not require it.
-    const { ipcRenderer } = await import('@pkg/utils/ipcRenderer');
+    // Lazy: renderer IPC only exists in renderer contexts; in Electron main this falls back to the watcher-owned index.
+    const { ipcRenderer } = await import('@pkg/utils/ipcRenderer').catch(() => ({ ipcRenderer: undefined }));
     const meta = state.metadata as any;
     (state.metadata as any).teamDirectoryContext = await buildTeamRecallContext({
       agentSlug,
       text:  latestUserText(state.messages),
       depth: await resolveAgentDepth(meta.subAgentDepth, meta.threadId),
-    }, new IpcUseCaseSuggestionQuery(ipcRenderer as any));
+    }, UseCaseSuggestionQueryResolver.resolve(ipcRenderer as any));
   } catch (err) {
+    (state.metadata as any).teamDirectoryContext = '';
     console.warn('[SubconsciousMiddleware] team recall failed:', err instanceof Error ? err.message : err);
+    throw err;
   }
 }
 
-/** Best effort: a suggestion query failure just means no installed-skills block this turn. */
+/** Best effort: a suggestion query failure leaves skillRecallContext empty and surfaces in settled failure counts. */
 async function runSkillRecall(state: BaseThreadState): Promise<void> {
   try {
-    const [{ SkillRecallService }, { IpcUseCaseSuggestionQuery }] = await Promise.all([
+    const [{ SkillRecallService }, { UseCaseSuggestionQueryResolver }] = await Promise.all([
       import('../services/SkillRecall'), import('../services/UseCaseSuggestionQueryClient'),
     ]);
-    const { ipcRenderer } = await import('@pkg/utils/ipcRenderer');
-    (state.metadata as any).skillRecallContext = await new SkillRecallService(new IpcUseCaseSuggestionQuery(ipcRenderer as any))
+    const { ipcRenderer } = await import('@pkg/utils/ipcRenderer').catch(() => ({ ipcRenderer: undefined }));
+    (state.metadata as any).skillRecallContext = await new SkillRecallService(UseCaseSuggestionQueryResolver.resolve(ipcRenderer as any))
       .buildContext(recentUserTexts(state, 2).join('\n'));
   } catch (err) {
+    (state.metadata as any).skillRecallContext = '';
     console.warn('[SubconsciousMiddleware] skill recall failed:', err instanceof Error ? err.message : err);
+    throw err;
   }
 }
 
-/** Best effort: a job read failure just means no subagent block this turn. */
+/** Best effort: a job read failure leaves subagentDirectoryContext empty and surfaces in settled failure counts. */
 async function runSubagentDirectory(state: BaseThreadState): Promise<void> {
   try {
     const { buildSubagentDirectoryContext } = await import('../services/SubagentDirectory');
     (state.metadata as any).subagentDirectoryContext = await buildSubagentDirectoryContext((state.metadata as any).threadId);
   } catch (err) {
+    (state.metadata as any).subagentDirectoryContext = '';
     console.warn('[SubconsciousMiddleware] subagent directory failed:', err instanceof Error ? err.message : err);
+    throw err;
   }
 }

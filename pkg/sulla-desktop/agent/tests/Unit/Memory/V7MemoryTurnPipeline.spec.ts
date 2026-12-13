@@ -124,6 +124,8 @@ describe('v7 per-turn memory behavior', () => {
     expect(V7MemoryWriteFilter.shouldSkip('thread_1', [{ role: 'user', content: 'Real human prompt' }, { role: 'user', content: 'Automatic 15-minute heartbeat (not typed by the manager)' }])).toBe('automated-ping');
     expect(V7MemoryWriteFilter.shouldSkip('thread_1', [{ role: 'user', content: '[parent message from sulla-desktop] Direct child lifecycle notice: child entered idle' }])).toBe('automated-ping');
     expect(V7MemoryWriteFilter.shouldSkip('thread_1', [{ role: 'user', content: 'Orphaned child result: job agent-job-1 settled' }])).toBe('automated-ping');
+    expect(V7MemoryWriteFilter.shouldSkip('thread_1', [{ role: 'user', content: 'Orchestrator heartbeat (automatic, set Dec 12, 2026 1:11 PM CST, every 15 minutes): check two active jobs' }])).toBe('automated-ping');
+    expect(V7MemoryWriteFilter.shouldSkip('thread_1', [{ role: 'user', content: 'Orchestrator wait completed: still waiting for quick-fixer' }])).toBe('automated-ping');
 
     // Real human turns in desktop threads AND interactive spawn-agent tabs stay enabled.
     expect(V7MemoryWriteFilter.shouldSkip('thread_1796834569601_ukb3lk', [{ role: 'user', content: 'Summarize the model allocation updates in order.' }])).toBeNull();
