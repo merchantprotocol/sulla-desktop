@@ -1297,4 +1297,464 @@ describe('stripProtocolTags code-span protection', () => {
       expect(stripProtocolTagsStreaming(input), `stripProtocolTagsStreaming mutated prose closer: ${ JSON.stringify(input) }`).toBe(input);
     }
   });
+
+  it('matches main parity with zero leak and monotonic streaming for leading AGENT_DONE containing an open fence followed by formatted prose (Repro 1a)', () => {
+    // risk: unclosed fence inside leading <AGENT_DONE> let trailing formatted prose satisfy unwrapFormattedDoneReply and leak SECRET + </AGENT_DONE>.
+    const variants = [
+      { name: 'backtick fence', fence: '```js' },
+      { name: 'bare backtick fence', fence: '```' },
+      { name: 'tilde fence', fence: '~~~js' },
+      { name: '4-char backtick fence', fence: '````ts' },
+      { name: '4-char tilde fence', fence: '~~~~py' },
+      { name: 'blockquoted backtick fence', fence: '> ```js' },
+      { name: 'blockquoted tilde fence', fence: '> ~~~' },
+    ];
+
+    for (const eol of ['\n', '\r\n']) {
+      for (const { name, fence } of variants) {
+        const trailing = '**Bold** and `code`.';
+        const input = `<AGENT_DONE>${ eol }SECRET${ eol }${ fence }${ eol }code${ eol }</AGENT_DONE>${ eol }${ eol }${ trailing }`;
+        const expectedRaw = `${ eol }${ eol }${ trailing }`;
+
+        expect(stripProtocolTags(input), `raw parity (${ name }, eol=${ JSON.stringify(eol) })`).toBe(expectedRaw);
+        expect(stripProtocolTagsForUi(input), `ui parity (${ name }, eol=${ JSON.stringify(eol) })`).toBe(trailing);
+        expect(stripProtocolTagsStreaming(input), `stream parity (${ name }, eol=${ JSON.stringify(eol) })`).toBe(trailing);
+
+        let prev = '';
+        for (let len = 1; len <= input.length; len++) {
+          const streamed = stripProtocolTagsStreaming(input.slice(0, len));
+          expect(streamed, `leaked SECRET (${ name }) at len=${ len }`).not.toContain('SECRET');
+          expect(streamed, `leaked <AGENT_DONE (${ name }) at len=${ len }`).not.toContain('<AGENT_DONE');
+          expect(streamed, `leaked </AGENT_DONE (${ name }) at len=${ len }`).not.toContain('</AGENT_DONE');
+          expect(streamed.length >= prev.length && streamed.startsWith(prev), `shrank (${ name }) at len=${ len }: ${ JSON.stringify(prev) } -> ${ JSON.stringify(streamed) }`).toBe(true);
+          prev = streamed;
+        }
+      }
+    }
+  });
+
+  it('matches main parity with zero leak and monotonic streaming for leading AGENT_DONE with glued closing fence and trailing formatted prose (Repro 1b)', () => {
+    // risk: glued fence+closer lines (```</AGENT_DONE>, ~~~</AGENT_DONE>) left the fence open and leaked SECRET + </AGENT_DONE>.
+    const shapes = [
+      { name: 'tilde glued', open: '~~~', close: '~~~</AGENT_DONE>' },
+      { name: 'backtick glued', open: '```', close: '```</AGENT_DONE>' },
+      { name: 'backtick space glued', open: '```', close: '``` </AGENT_DONE>' },
+    ];
+
+    for (const eol of ['\n', '\r\n']) {
+      for (const { name, open, close } of shapes) {
+        const cases = [
+          {
+            label:       `${ name } newline trailing`,
+            input:       `<AGENT_DONE>${ eol }SECRET${ eol }${ open }${ eol }SECRETc${ eol }${ close }${ eol }${ eol }**Bold** and \`code\`.`,
+            expectedRaw: `${ eol }${ eol }**Bold** and \`code\`.`,
+            expectedUi:  '**Bold** and `code`.',
+          },
+          {
+            label:       `${ name } same-line trailing`,
+            input:       `<AGENT_DONE>${ eol }SECRET${ eol }${ open }${ eol }SECRETc${ eol }${ close } trailing${ eol }${ eol }**Bold** and \`code\`.`,
+            expectedRaw: ` trailing${ eol }${ eol }**Bold** and \`code\`.`,
+            expectedUi:  `trailing${ eol }${ eol }**Bold** and \`code\`.`,
+          },
+        ];
+
+        for (const { label, input, expectedRaw, expectedUi } of cases) {
+          expect(stripProtocolTags(input), `raw parity (${ label })`).toBe(expectedRaw);
+          expect(stripProtocolTagsForUi(input), `ui parity (${ label })`).toBe(expectedUi);
+          expect(stripProtocolTagsStreaming(input), `stream parity (${ label })`).toBe(expectedUi);
+
+          let prev = '';
+          for (let len = 1; len <= input.length; len++) {
+            const streamed = stripProtocolTagsStreaming(input.slice(0, len));
+            expect(streamed, `leaked SECRET (${ label }) at len=${ len }`).not.toContain('SECRET');
+            expect(streamed, `leaked </AGENT_DONE (${ label }) at len=${ len }`).not.toContain('</AGENT_DONE');
+            expect(streamed, `leaked <AGENT_DONE (${ label }) at len=${ len }`).not.toContain('<AGENT_DONE');
+            expect(streamed.length >= prev.length && streamed.startsWith(prev), `shrank (${ label }) at len=${ len }: ${ JSON.stringify(prev) } -> ${ JSON.stringify(streamed) }`).toBe(true);
+            prev = streamed;
+          }
+        }
+      }
+    }
+  });
+
+  it('preserves leading formatted AGENT_DONE ending in a glued closing fence with zero closer leak and monotonic streaming (Repro 1c)', () => {
+    // risk: glued closing fence at EOF made unwrapFormattedDoneReply return null, wiping the reply in UI and leaking </AGENT_DONE> in streaming.
+    const shapes = [
+      { name: '3-backtick glued', open: '```', close: '```', glued: '```</AGENT_DONE>' },
+      { name: '3-tilde glued', open: '~~~', close: '~~~', glued: '~~~</AGENT_DONE>' },
+      { name: '4-backtick glued', open: '````', close: '````', glued: '````</AGENT_DONE>' },
+      { name: '3-backtick space glued', open: '```', close: '```', glued: '``` </AGENT_DONE>' },
+    ];
+
+    for (const eol of ['\n', '\r\n']) {
+      for (const { name, open, close, glued } of shapes) {
+        const expected = `**Summary** uses \`x\`:${ eol }${ eol }${ open }${ eol }const a = 1;${ eol }${ close }`;
+        const input = `<AGENT_DONE>${ eol }**Summary** uses \`x\`:${ eol }${ eol }${ open }${ eol }const a = 1;${ eol }${ glued }`;
+
+        expect(stripProtocolTagsForUi(input), `ui (${ name }, eol=${ JSON.stringify(eol) })`).toBe(expected);
+        expect(stripProtocolTagsStreaming(input), `stream (${ name }, eol=${ JSON.stringify(eol) })`).toBe(expected);
+        expect(stripProtocolTagsForUi(input)).not.toContain('</AGENT_DONE>');
+        expect(stripProtocolTagsStreaming(input)).not.toContain('</AGENT_DONE>');
+
+        let prev = '';
+        for (let len = 1; len <= input.length; len++) {
+          const streamed = stripProtocolTagsStreaming(input.slice(0, len));
+          expect(streamed, `leaked </AGENT_DONE (${ name }) at len=${ len }`).not.toContain('</AGENT_DONE>');
+          expect(streamed.length >= prev.length && streamed.startsWith(prev), `shrank (${ name }) at len=${ len }: ${ JSON.stringify(prev) } -> ${ JSON.stringify(streamed) }`).toBe(true);
+          prev = streamed;
+        }
+      }
+    }
+  });
+
+  it('strips all 7 protocol wrappers after an unclosed prose fence when the wrapper ends with a glued closing fence (Repro 2)', () => {
+    // risk: fence parity inversion combined with glued ```</TAG> hid both <TAG> and </TAG>, leaking the entire wrapper across all 3 functions.
+    const wrapperTags = [
+      'AGENT_DONE',
+      'AGENT_BLOCKED',
+      'AGENT_CONTINUE',
+      'ABORT_WORKFLOW',
+      'overheard',
+      'speak',
+      'citations',
+    ] as const;
+
+    const proseFences = [
+      { open: '```js', fence: '```' },
+      { open: '```', fence: '```' },
+      { open: '~~~js', fence: '~~~' },
+    ];
+
+    for (const eol of ['\n', '\r\n']) {
+      for (const { open, fence } of proseFences) {
+        for (const tag of wrapperTags) {
+          const variants = [
+            {
+              label: `${ open } / ${ tag } / glued same-char`,
+              input: `Here:${ eol }${ open }${ eol }const a = 1;${ eol }<${ tag }>${ eol }SECRET 1${ eol }${ fence }${ eol }SECRET 2${ eol }${ fence }</${ tag }>`,
+            },
+            {
+              label: `${ open } / ${ tag } / glued with citations`,
+              input: `Here:${ eol }${ open }${ eol }const a = 1;${ eol }<${ tag }>${ eol }SECRET 1${ eol }${ fence }${ eol }SECRET 2${ eol }${ fence }</${ tag }><citations><source num="1" title="SECRET 3" origin="o" /></citations>`,
+            },
+            {
+              label: `${ open } / ${ tag } / glued cross-char`,
+              input: `Here:${ eol }${ open }${ eol }const a = 1;${ eol }<${ tag }>${ eol }SECRET 1${ eol }~~~${ eol }SECRET 2${ eol }~~~</${ tag }>`,
+            },
+          ];
+
+          for (const { label, input } of variants) {
+            const expectedRaw = `Here:${ eol }${ open }${ eol }const a = 1;${ eol }`;
+            const expectedUi = `Here:${ eol }${ open }${ eol }const a = 1;`;
+
+            const rawOut = stripProtocolTags(input);
+            const uiOut = stripProtocolTagsForUi(input);
+            const streamOut = stripProtocolTagsStreaming(input);
+
+            expect(rawOut, `raw (${ label })`).toBe(expectedRaw);
+            expect(uiOut, `ui (${ label })`).toBe(expectedUi);
+            expect(streamOut, `stream (${ label })`).toBe(expectedUi);
+
+            for (const secret of ['SECRET 1', 'SECRET 2', 'SECRET 3', `<${ tag }`, `</${ tag }`]) {
+              expect(rawOut, `raw leaked ${ secret } (${ label })`).not.toContain(secret);
+              expect(uiOut, `ui leaked ${ secret } (${ label })`).not.toContain(secret);
+              expect(streamOut, `stream leaked ${ secret } (${ label })`).not.toContain(secret);
+            }
+
+            if (tag === 'overheard') {
+              expect(isOverheardProtocolTurn(input), `isOverheard (${ label })`).toBe(true);
+            }
+          }
+        }
+      }
+    }
+  });
+
+  it('streams leading formatted AGENT_DONE with inline closer mentions and fenced mid-line closers strictly monotonically and fails closed on stray backtick before closer (Repro 3)', () => {
+    // risk: speculative inline masking flip-flop on `</` vs `</A` shrank the stream by 2 chars; stray backtick directly before </AGENT_DONE> must fail closed.
+    const doc = [
+      '<AGENT_DONE>',
+      '**Summary** documents `</AGENT_DONE>`, `` `</AGENT_DONE>` ``, `<AGENT_DONE>`, `<citations>`, and `</STATUS_REPORT>`.',
+      '',
+      '```txt',
+      'foo</AGENT_DONE>bar',
+      '```',
+      '',
+      '**Done** cleanly.',
+      '</AGENT_DONE>',
+    ].join('\n');
+
+    const expected = [
+      '**Summary** documents `</AGENT_DONE>`, `` `</AGENT_DONE>` ``, `<AGENT_DONE>`, `<citations>`, and `</STATUS_REPORT>`.',
+      '',
+      '```txt',
+      'foo</AGENT_DONE>bar',
+      '```',
+      '',
+      '**Done** cleanly.',
+    ].join('\n');
+
+    let prev = '';
+    for (let len = 1; len <= doc.length; len++) {
+      const streamed = stripProtocolTagsStreaming(doc.slice(0, len));
+      expect(streamed.length >= prev.length && streamed.startsWith(prev), `Repro 3 shrank at len=${ len }: ${ JSON.stringify(prev) } -> ${ JSON.stringify(streamed) }`).toBe(true);
+      prev = streamed;
+    }
+    expect(stripProtocolTagsStreaming(doc)).toBe(expected);
+    expect(stripProtocolTagsForUi(doc)).toBe(expected);
+
+    // Fail-closed: stray backtick directly preceding the real closing </AGENT_DONE> never leaks </AGENT_DONE>.
+    const strayBeforeCloser = '<AGENT_DONE>\n**Summary** uses `x`.\n\n**Next** stray `</AGENT_DONE>';
+    const expectedStray = '**Summary** uses `x`.\n\n**Next** stray `';
+    let prevStray = '';
+    for (let len = 1; len <= strayBeforeCloser.length; len++) {
+      const streamed = stripProtocolTagsStreaming(strayBeforeCloser.slice(0, len));
+      expect(streamed, `stray leaked </AGENT_DONE> at len=${ len }`).not.toContain('</AGENT_DONE>');
+      expect(streamed.length >= prevStray.length && streamed.startsWith(prevStray), `stray shrank at len=${ len }: ${ JSON.stringify(prevStray) } -> ${ JSON.stringify(streamed) }`).toBe(true);
+      prevStray = streamed;
+    }
+    expect(stripProtocolTagsStreaming(strayBeforeCloser)).toBe(expectedStray);
+    expect(stripProtocolTagsForUi(strayBeforeCloser)).toBe(expectedStray);
+  });
+
+  it('streams two-block non-pure documentation monotonically with and without a trailing real AGENT_DONE wrapper', () => {
+    // risk: peeking into an open info-string Block 2 or failing to pair a trailing real wrapper collapsed Block 1 mid-stream.
+    const twoBlockDoc = [
+      'Opener:',
+      '```xml',
+      '<!-- comment -->',
+      '<AGENT_DONE>',
+      '```',
+      'Block 2:',
+      '```xml',
+      '</AGENT_DONE>',
+      '```',
+      'After.',
+    ].join('\n');
+
+    let prev = '';
+    for (let len = 1; len <= twoBlockDoc.length; len++) {
+      const streamed = stripProtocolTagsStreaming(twoBlockDoc.slice(0, len));
+      expect(twoBlockDoc.startsWith(streamed), `non-prefix at len=${ len }: ${ JSON.stringify(streamed) }`).toBe(true);
+      expect(streamed.length >= prev.length && streamed.startsWith(prev), `shrank at len=${ len }: ${ JSON.stringify(prev) } -> ${ JSON.stringify(streamed) }`).toBe(true);
+      prev = streamed;
+    }
+    expect(stripProtocolTags(twoBlockDoc)).toBe(twoBlockDoc);
+    expect(stripProtocolTagsForUi(twoBlockDoc)).toBe(twoBlockDoc);
+    expect(stripProtocolTagsStreaming(twoBlockDoc)).toBe(twoBlockDoc);
+
+    const withTrailingReal = `${ twoBlockDoc }\n\n<AGENT_DONE>\nSECRET\n</AGENT_DONE>`;
+    let prevTrailing = '';
+    for (let len = 1; len <= withTrailingReal.length; len++) {
+      const streamed = stripProtocolTagsStreaming(withTrailingReal.slice(0, len));
+      expect(streamed, `leaked SECRET at len=${ len }`).not.toContain('SECRET');
+      expect(streamed.length >= prevTrailing.length && streamed.startsWith(prevTrailing), `trailing shrank at len=${ len }: ${ JSON.stringify(prevTrailing) } -> ${ JSON.stringify(streamed) }`).toBe(true);
+      prevTrailing = streamed;
+    }
+    expect(stripProtocolTags(withTrailingReal)).toBe(`${ twoBlockDoc }\n\n`);
+    expect(stripProtocolTagsForUi(withTrailingReal)).toBe(twoBlockDoc);
+    expect(stripProtocolTagsStreaming(withTrailingReal)).toBe(twoBlockDoc);
+  });
+
+  it('handles cross-fence-char and stray-backtick compositions without leaking trailing wrappers or stealing balanced closers', () => {
+    // risk: fuzz discoveries where an unclosed ~~~py fence or stray backtick before a valid ```xml <AGENT_DONE>...</AGENT_DONE> ``` stole </AGENT_DONE> or leaked the trailing wrapper.
+    const balancedFence = '```xml\n<AGENT_DONE>\nexample\n</AGENT_DONE>\n```';
+
+    for (const tag of ['AGENT_BLOCKED', 'overheard', 'speak'] as const) {
+      const crossFence = `~~~py\ncode\n${ balancedFence }\n<${ tag }>SECRET</${ tag }>`;
+      const expectedUi = `~~~py\ncode\n${ balancedFence }`;
+
+      expect(stripProtocolTags(crossFence), `cross-fence raw (${ tag })`).toBe(`${ expectedUi }\n`);
+      expect(stripProtocolTagsForUi(crossFence), `cross-fence ui (${ tag })`).toBe(expectedUi);
+      expect(stripProtocolTagsStreaming(crossFence), `cross-fence stream (${ tag })`).toBe(expectedUi);
+      for (const out of [stripProtocolTags(crossFence), stripProtocolTagsForUi(crossFence), stripProtocolTagsStreaming(crossFence)]) {
+        expect(out).not.toContain('SECRET');
+        expect(out).not.toContain(`<${ tag }`);
+        expect(out).toContain(balancedFence);
+      }
+      if (tag === 'overheard') {
+        expect(isOverheardProtocolTurn(crossFence)).toBe(true);
+      }
+    }
+
+    // Blockquoted unclosed fence followed by unquoted balanced ```xml doc and trailing wrapper.
+    const quotedCross = `> \`\`\`js\nunclosed quote\n\n${ balancedFence }\n<citations>\n\`\`\`\nSECRET\n\`\`\`\n</citations>`;
+    for (const out of [stripProtocolTags(quotedCross), stripProtocolTagsForUi(quotedCross), stripProtocolTagsStreaming(quotedCross)]) {
+      expect(out).not.toContain('SECRET');
+      expect(out).toContain(balancedFence);
+    }
+
+    // Leading <AGENT_DONE> with an unclosed info fence later closed by another fence before trailing formatted prose.
+    const leadingLaterFence = '<AGENT_DONE>\nSECRET\n```js\ncode\n</AGENT_DONE>\n\n```ts\nlater\n```\n**Bold** and `code`.';
+    for (let len = 1; len <= leadingLaterFence.length; len++) {
+      const streamed = stripProtocolTagsStreaming(leadingLaterFence.slice(0, len));
+      expect(streamed, `leadingLaterFence leaked at len=${ len }`).not.toContain('SECRET');
+      expect(streamed, `leadingLaterFence leaked closer at len=${ len }`).not.toContain('</AGENT_DONE');
+    }
+    expect(stripProtocolTagsForUi(leadingLaterFence)).toBe('```ts\nlater\n```\n**Bold** and `code`.');
+    expect(stripProtocolTagsStreaming(leadingLaterFence)).toBe('```ts\nlater\n```\n**Bold** and `code`.');
+
+    const strayComposition = `Press \` key and \`<AGENT_DONE>\` here.\n${ balancedFence }\n<AGENT_CONTINUE>SECRET</AGENT_CONTINUE>`;
+    const rawOut = stripProtocolTags(strayComposition);
+    const uiOut = stripProtocolTagsForUi(strayComposition);
+    const streamOut = stripProtocolTagsStreaming(strayComposition);
+
+    for (const out of [rawOut, uiOut, streamOut]) {
+      expect(out).not.toContain('SECRET');
+      expect(out).not.toContain('<AGENT_CONTINUE');
+      expect(out).not.toContain('</AGENT_CONTINUE');
+    }
+    // Non-streaming preserves the balanced ```xml <AGENT_DONE>...</AGENT_DONE> ``` block intact without stealing its closer.
+    expect(rawOut).toContain(balancedFence);
+    expect(uiOut).toContain(balancedFence);
+  });
+
+  it('does not falsely classify code-quoted <overheard> inside an <AGENT_DONE> wrapper as an overheard turn', () => {
+    // risk: checking nested overheard with a raw regex falsely triggered isOverheardProtocolTurn when <AGENT_DONE> documented `<overheard>x</overheard>`.
+    const inlineQuoted = '<AGENT_DONE>\nI documented `<overheard>private</overheard>` in prose.\n</AGENT_DONE>';
+    const fencedQuoted = '<AGENT_DONE>\nExample:\n```xml\n<overheard>private</overheard>\n```\n</AGENT_DONE>';
+    const realNested = '<AGENT_DONE>\nSummary\n<overheard>private</overheard>\n</AGENT_DONE>';
+
+    expect(isOverheardProtocolTurn(inlineQuoted)).toBe(false);
+    expect(isOverheardProtocolTurn(fencedQuoted)).toBe(false);
+    expect(isOverheardProtocolTurn(realNested)).toBe(true);
+  });
+
+  it('strips pathological and DoS inputs with zero leak in under 50ms', () => {
+    // risk: pathological backtick runs or repeated fences caused fence misparsing leaks or quadratic scan times.
+    const backtickDos = `${ '`'.repeat(4000) }<AGENT_DONE>SECRET</AGENT_DONE>`;
+    const repeatedFencesDos = `${ '```\ncode\n'.repeat(300) }<AGENT_DONE>SECRET</AGENT_DONE>`;
+
+    for (const input of [backtickDos, repeatedFencesDos]) {
+      const start = performance.now();
+      const rawOut = stripProtocolTags(input);
+      const uiOut = stripProtocolTagsForUi(input);
+      const streamOut = stripProtocolTagsStreaming(input);
+      const elapsedMs = performance.now() - start;
+
+      expect(elapsedMs).toBeLessThan(50);
+      for (const out of [rawOut, uiOut, streamOut]) {
+        expect(out).not.toContain('SECRET');
+        expect(out).not.toContain('<AGENT_DONE');
+        expect(out).not.toContain('</AGENT_DONE');
+      }
+    }
+  });
+
+  it('satisfies zero-leak and doc-monotonicity invariants across 2,500+ deterministic property-based fuzz compositions', () => {
+    // risk: unexpected compositions of prose code shapes, wrapper tags, and wrapper fence shapes could reintroduce leaks or streaming shrinks.
+    let seed = 0x51a7c0de;
+    const nextRand = (): number => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed;
+    };
+    const pick = <T>(arr: readonly T[]): T => arr[nextRand() % arr.length];
+
+    const proseChunks = [
+      'Plain answer.',
+      'Press ` key in prose.',
+      'Use `<AGENT_DONE>` inline.',
+      'Use `foo <AGENT_DONE>x</AGENT_DONE> bar` inline.',
+      'Closed backtick:\n```ts\nconst x = 1;\n```',
+      'Closed tilde:\n~~~py\nx = 1\n~~~',
+      'Unclosed backtick:\n```js\nconst a = 1;',
+      'Unclosed tilde:\n~~~js\nconst a = 1;',
+      'Balanced doc:\n```xml\n<AGENT_DONE>\nexample\n</AGENT_DONE>\n```',
+      'Balanced tilde doc:\n~~~xml\n<AGENT_BLOCKED>\nexample\n</AGENT_BLOCKED>\n~~~',
+    ] as const;
+
+    const wrapperTags = [
+      'AGENT_DONE',
+      'AGENT_BLOCKED',
+      'AGENT_CONTINUE',
+      'ABORT_WORKFLOW',
+      'overheard',
+      'speak',
+      'citations',
+    ] as const;
+
+    const wrapperFenceShapes = [
+      (tag: string) => `<${ tag }>\nSECRET_BODY\n</${ tag }>`,
+      (tag: string) => `<${ tag }>\nSECRET_BODY\n\`\`\`\ncode_secret\n</${ tag }>`,
+      (tag: string) => `<${ tag }>\nSECRET_BODY\n\`\`\`\ncode_secret\n\`\`\`\n</${ tag }>`,
+      (tag: string) => `<${ tag }>\nSECRET_BODY\n\`\`\`\ncode_secret\n\`\`\`</${ tag }>`,
+      (tag: string) => `<${ tag }>\nSECRET_BODY\n~~~js\ncode_secret\n~~~\n</${ tag }>`,
+    ] as const;
+
+    let totalCases = 0;
+
+    // 1. Full Cartesian product: 10 prose chunks x 7 wrapper tags x 5 wrapper fence shapes = 350 cases.
+    for (const prose of proseChunks) {
+      for (const tag of wrapperTags) {
+        for (const makeWrapper of wrapperFenceShapes) {
+          const input = `${ prose }\n${ makeWrapper(tag) }`;
+          const rawOut = stripProtocolTags(input);
+          const uiOut = stripProtocolTagsForUi(input);
+          const streamOut = stripProtocolTagsStreaming(input);
+
+          expect(rawOut, `cartesian raw leak on ${ JSON.stringify(input) }`).not.toContain('SECRET_BODY');
+          expect(uiOut, `cartesian ui leak on ${ JSON.stringify(input) }`).not.toContain('SECRET_BODY');
+          expect(streamOut, `cartesian stream leak on ${ JSON.stringify(input) }`).not.toContain('SECRET_BODY');
+          if (tag === 'overheard') {
+            expect(isOverheardProtocolTurn(input), `cartesian overheard false on ${ JSON.stringify(input) }`).toBe(true);
+          }
+          totalCases++;
+        }
+      }
+    }
+
+    // 2. Random multi-chunk compositions (2,150 cases -> 2,500 total leak cases).
+    const separators = ['\n', '\n\n', '\r\n', ' '] as const;
+    for (let n = 0; n < 2150; n++) {
+      const chunkCount = 1 + (nextRand() % 3);
+      const parts: string[] = [];
+      for (let c = 0; c < chunkCount; c++) {
+        parts.push(pick(proseChunks));
+      }
+      const tag = pick(wrapperTags);
+      const makeWrapper = pick(wrapperFenceShapes);
+      const wrapper = makeWrapper(tag);
+      const input = `${ parts.join(pick(separators)) }\n${ wrapper }`;
+
+      const rawOut = stripProtocolTags(input);
+      const uiOut = stripProtocolTagsForUi(input);
+      const streamOut = stripProtocolTagsStreaming(input);
+
+      expect(rawOut, `fuzz #${ n } raw leak on ${ JSON.stringify(input) }`).not.toContain('SECRET_BODY');
+      expect(uiOut, `fuzz #${ n } ui leak on ${ JSON.stringify(input) }`).not.toContain('SECRET_BODY');
+      expect(streamOut, `fuzz #${ n } stream leak on ${ JSON.stringify(input) }`).not.toContain('SECRET_BODY');
+      if (tag === 'overheard') {
+        expect(isOverheardProtocolTurn(input), `fuzz #${ n } overheard false on ${ JSON.stringify(input) }`).toBe(true);
+      }
+      totalCases++;
+    }
+
+    // 3. Doc-only compositions (valid closed Markdown docs without real wrappers): prefix monotonicity + verbatim preservation.
+    const docChunks = [
+      'Plain text.',
+      'Use `<AGENT_DONE>` inline.',
+      'Use `` `<AGENT_CONTINUE>` `` inline.',
+      'Use `</STATUS_REPORT>` inline.',
+      'Example:\n```xml\n<AGENT_DONE>\nsample\n</AGENT_DONE>\n```',
+      'Example:\n~~~xml\n<AGENT_BLOCKED>\nsample\n</AGENT_BLOCKED>\n~~~',
+      'Two-part:\n```xml\n<!-- c -->\n<AGENT_DONE>\n```\nAnd:\n```xml\n</AGENT_DONE>\n```',
+    ] as const;
+
+    for (let n = 0; n < 60; n++) {
+      const doc = `${ pick(docChunks) }\n\n${ pick(docChunks) }`;
+      expect(stripProtocolTags(doc), `doc #${ n } raw mutated`).toBe(doc);
+      expect(stripProtocolTagsForUi(doc), `doc #${ n } ui mutated`).toBe(doc);
+      expect(stripProtocolTagsStreaming(doc), `doc #${ n } stream mutated`).toBe(doc);
+
+      let prev = '';
+      for (let len = 1; len <= doc.length; len++) {
+        const streamed = stripProtocolTagsStreaming(doc.slice(0, len));
+        expect(streamed.length >= prev.length && streamed.startsWith(prev), `doc #${ n } shrank at len=${ len }: ${ JSON.stringify(prev) } -> ${ JSON.stringify(streamed) }`).toBe(true);
+        prev = streamed;
+      }
+      totalCases++;
+    }
+
+    expect(totalCases).toBeGreaterThanOrEqual(2500);
+  });
 });
