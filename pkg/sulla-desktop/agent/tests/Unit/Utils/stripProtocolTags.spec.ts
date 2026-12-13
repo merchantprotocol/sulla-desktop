@@ -1194,4 +1194,107 @@ describe('stripProtocolTags code-span protection', () => {
       }
     }
   });
+
+  it('strips unclosed answer fences closed immediately after a wrapper opener when the wrapper body starts with a fenced block (NF3)', () => {
+    // risk: checking !hasFenceBodyAfterOpener falsely exempted non-pure fences whose wrapper body started directly with a fence line, leaking the wrapper and secrets.
+    const twoWrapperRepro = 'Answer:\n```js\ncode\n<AGENT_BLOCKED>\n```\nSECRET 1\n```\n</AGENT_BLOCKED>\n\n<AGENT_DONE>\n```\nSECRET 2\n```\n</AGENT_DONE>\n';
+    const forbiddenTokens = [
+      'SECRET 1',
+      'SECRET 2',
+      '<AGENT_BLOCKED',
+      '</AGENT_BLOCKED',
+      '<AGENT_DONE',
+      '</AGENT_DONE',
+      '<overheard',
+      '</overheard',
+    ];
+
+    const rawOut = stripProtocolTags(twoWrapperRepro);
+    const uiOut = stripProtocolTagsForUi(twoWrapperRepro);
+    const streamOut = stripProtocolTagsStreaming(twoWrapperRepro);
+
+    expect(rawOut).toBe('Answer:\n```js\ncode\n\n\n\n');
+    expect(uiOut).toBe('Answer:\n```js\ncode');
+    expect(streamOut).toBe('Answer:\n```js\ncode');
+    for (const token of forbiddenTokens) {
+      expect(rawOut).not.toContain(token);
+      expect(uiOut).not.toContain(token);
+      expect(streamOut).not.toContain(token);
+    }
+
+    // Single wrapper starting directly with an unclosed fence line right after the opener.
+    const singleWrapperRepro = 'Answer:\n```js\ncode\n<AGENT_DONE>\n```\nSECRET 1\n</AGENT_DONE>';
+    expect(stripProtocolTags(singleWrapperRepro)).toBe('Answer:\n```js\ncode\n');
+    expect(stripProtocolTagsForUi(singleWrapperRepro)).toBe('Answer:\n```js\ncode');
+    expect(stripProtocolTagsStreaming(singleWrapperRepro)).toBe('Answer:\n```js\ncode');
+
+    // Overheard variant must also be detected as an overheard turn and stripped cleanly.
+    const overheardRepro = 'Answer:\n```js\ncode\n<overheard>\n```\nSECRET 1\n```\n</overheard>\n\n<AGENT_DONE>\n```\nSECRET 2\n```\n</AGENT_DONE>\n';
+    expect(isOverheardProtocolTurn(overheardRepro)).toBe(true);
+    expect(stripProtocolTagsForUi(overheardRepro)).toBe('Answer:\n```js\ncode');
+    expect(stripProtocolTagsStreaming(overheardRepro)).toBe('Answer:\n```js\ncode');
+  });
+
+  it('strips unclosed answer fences when the closing wrapper tag is glued to another protocol tag on the same line while preserving prose-embedded closers (NF4)', () => {
+    // risk: isStandaloneLineAt rejected glued protocol tags like </AGENT_DONE><citations>, leaving the closed fence masked and leaking secrets.
+    const cases: {
+      input:           string;
+      expectedRaw:     string;
+      expectedUi:      string;
+      forbiddenTokens: string[];
+      isOverheard?:    boolean;
+    }[] = [
+      {
+        input:           '```js\ncode\n<AGENT_DONE>\nSECRET 1\n```\nSECRET 2\n</AGENT_DONE><citations>\n<source num="1" title="SECRET 3" />\n</citations>',
+        expectedRaw:     '```js\ncode\n',
+        expectedUi:      '```js\ncode',
+        forbiddenTokens: ['SECRET 1', 'SECRET 2', 'SECRET 3', '<AGENT_DONE', '</AGENT_DONE', '<citations', '</citations', '<source'],
+      },
+      {
+        input:           '```js\ncode\n<overheard>\nSECRET 1\n```\nSECRET 2\n</overheard><AGENT_DONE>SECRET 3</AGENT_DONE>',
+        expectedRaw:     '```js\ncode\n',
+        expectedUi:      '```js\ncode',
+        forbiddenTokens: ['SECRET 1', 'SECRET 2', 'SECRET 3', '<overheard', '</overheard', '<AGENT_DONE', '</AGENT_DONE'],
+        isOverheard:     true,
+      },
+      {
+        input:           '```js\ncode\n<overheard>\n<AGENT_DONE>\nSECRET 1\n```\nSECRET 2\n</AGENT_DONE></overheard>',
+        expectedRaw:     '```js\ncode\n',
+        expectedUi:      '```js\ncode',
+        forbiddenTokens: ['SECRET 1', 'SECRET 2', '<overheard', '</overheard', '<AGENT_DONE', '</AGENT_DONE'],
+        isOverheard:     true,
+      },
+    ];
+
+    for (const { input, expectedRaw, expectedUi, forbiddenTokens, isOverheard } of cases) {
+      const rawOut = stripProtocolTags(input);
+      const uiOut = stripProtocolTagsForUi(input);
+      const streamOut = stripProtocolTagsStreaming(input);
+
+      expect(rawOut, `stripProtocolTags failed for ${ JSON.stringify(input) }`).toBe(expectedRaw);
+      expect(uiOut, `stripProtocolTagsForUi failed for ${ JSON.stringify(input) }`).toBe(expectedUi);
+      expect(streamOut, `stripProtocolTagsStreaming failed for ${ JSON.stringify(input) }`).toBe(expectedUi);
+      for (const token of forbiddenTokens) {
+        expect(rawOut).not.toContain(token);
+        expect(uiOut).not.toContain(token);
+        expect(streamOut).not.toContain(token);
+      }
+      if (isOverheard) {
+        expect(isOverheardProtocolTurn(input)).toBe(true);
+      }
+    }
+
+    // Prose-embedded closers must still stay 100% verbatim.
+    const proseVerbatimCases = [
+      'Opener:\n```xml\n<!-- wrapper -->\n<AGENT_DONE>\nsummary\n```\nAnd closer is </AGENT_DONE> in prose.',
+      'Opener:\n```xml\n<!-- wrapper -->\n<AGENT_DONE>\nsummary\n```\n</AGENT_DONE> in prose.',
+      'Opener:\n```xml\n<!-- wrapper -->\n<AGENT_DONE>\nsummary\n```\nAnd closer is </AGENT_DONE>',
+    ];
+
+    for (const input of proseVerbatimCases) {
+      expect(stripProtocolTags(input), `stripProtocolTags mutated prose closer: ${ JSON.stringify(input) }`).toBe(input);
+      expect(stripProtocolTagsForUi(input), `stripProtocolTagsForUi mutated prose closer: ${ JSON.stringify(input) }`).toBe(input);
+      expect(stripProtocolTagsStreaming(input), `stripProtocolTagsStreaming mutated prose closer: ${ JSON.stringify(input) }`).toBe(input);
+    }
+  });
 });

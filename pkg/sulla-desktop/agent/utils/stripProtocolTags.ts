@@ -556,22 +556,18 @@ function isPureFencedTagMention(seg: string, openTag: string, quoteDepth = 0): b
   return asciiLower(interior.trim()) === openTag;
 }
 
-function hasFenceBodyAfterOpener(seg: string, lastOpen: number, openTagLen: number, quoteDepth = 0): boolean {
-  const lastNl = seg.lastIndexOf('\n');
-  if (lastNl === -1 || lastOpen + openTagLen >= lastNl) return false;
-  let after = seg.slice(lastOpen + openTagLen, lastNl);
-  if (quoteDepth > 0) {
-    after = after.replace(/\n(?:[ \t]*>)+/g, '\n');
-  }
-  return after.trim().length > 0;
-}
+const PROTOCOL_CLOSER_LINE_PREFIX_RE = /^[ \t]*(?:<\/?(?:AGENT_DONE|AGENT_BLOCKED|AGENT_CONTINUE|ABORT_WORKFLOW|overheard|speak|citations)>[ \t]*)*$/i;
+const PROTOCOL_CLOSER_LINE_SUFFIX_RE = /^[ \t]*(?:\r?$|<\/?(?:AGENT_DONE|AGENT_BLOCKED|AGENT_CONTINUE|ABORT_WORKFLOW|overheard|speak|citations)>)/i;
 
-function isStandaloneLineAt(text: string, start: number, end: number): boolean {
+function isProtocolCloserLineAt(text: string, start: number, end: number): boolean {
   const prevNl = start > 0 ? text.lastIndexOf('\n', start - 1) : -1;
   const lineStart = prevNl === -1 ? 0 : prevNl + 1;
   const nextNl = text.indexOf('\n', end);
   const lineEnd = nextNl === -1 ? text.length : nextNl;
-  return /^[ \t]*$/.test(text.slice(lineStart, start)) && /^[ \t]*\r?$/.test(text.slice(end, lineEnd));
+  return (
+    PROTOCOL_CLOSER_LINE_PREFIX_RE.test(text.slice(lineStart, start)) &&
+    PROTOCOL_CLOSER_LINE_SUFFIX_RE.test(text.slice(end, lineEnd))
+  );
 }
 
 function hasGluedFenceDoneClose(
@@ -662,7 +658,7 @@ function unmaskBrokenProtocolWrappers(
               segMeta?.kind === 'closed_fence' &&
               !hasFollowingOpenFence(preceding, p, segMeta.fenceChar, meta) &&
               !hasNestedFenceOpener(seg, segMeta.fenceChar, segMeta.fenceLen, segMeta.quoteDepth) &&
-              (!hasFenceBodyAfterOpener(seg, lastOpen, openTag.length, segMeta.quoteDepth) || !isStandaloneLineAt(text, match.index, tokenEnd))
+              !isProtocolCloserLineAt(text, match.index, tokenEnd)
             ) {
               continue;
             }
