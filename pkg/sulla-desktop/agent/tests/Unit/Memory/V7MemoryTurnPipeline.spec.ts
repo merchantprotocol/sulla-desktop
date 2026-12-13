@@ -176,4 +176,35 @@ describe('v7 per-turn memory behavior', () => {
     expect(runs[2].contextWindow).toBe(30);
     expect(scheduler.snapshot('t1')?.cooldownUntilMs).toBe(0);
   });
+
+  it('jumps immediately to a 15-minute cooldown on quota exhaustion without leaking error text', async () => {
+    let now = 50_000;
+    const logLines: string[] = [];
+    const pipeline = new V7MemoryTurnPipeline(
+      agents({
+        elephantDraft: vi.fn(async () => {
+          throw new Error('Quota exhausted for grok-4.7: private-account-details subscription:free-usage-exhausted');
+        }),
+      }),
+      store(),
+      new V7MemoryRunLog(line => logLines.push(line)),
+      { now: () => now },
+    );
+    const scheduler = new V7MemoryScheduler(pipeline, { run: task => task() }, new V7MemoryRunLog(line => logLines.push(line)), {
+      baseCooldownMs: 30_000, maxCooldownMs: 300_000, now: () => now,
+    });
+    const state = { messages: [{ role: 'user', content: 'Hello there' }], metadata: {} };
+
+    scheduler.submit('t-quota', state, 'turn-q1');
+    await vi.waitFor(() => expect(scheduler.snapshot('t-quota')?.cooldownUntilMs).toBe(50_000 + 900_000));
+
+    const combined = logLines.join('\n');
+    expect(combined).toContain('"reason":"quota-exhausted"');
+    expect(combined).not.toContain('private-account-details');
+
+    // Subsequent turns during the 15-minute cooldown are skipped cleanly.
+    now = 50_000 + 600_000;
+    scheduler.submit('t-quota', state, 'turn-q2');
+    expect(logLines.join('\n')).toContain('"outcome":"cooldown-skipped"');
+  });
 });

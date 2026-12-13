@@ -164,8 +164,8 @@ export class OpenAICompatibleService extends BaseLanguageModel {
           break;
         }
 
-        // Do not retry non-rate-limit 4xx client errors
-        if (err instanceof Error && /HTTP 4\d\d:/.test(err.message) && !err.message.startsWith('HTTP 429:')) {
+        // Do not retry permanent/rolling quota exhaustion or non-rate-limit 4xx client errors
+        if (err instanceof Error && (err.message.startsWith('Quota exhausted for ') || (/HTTP 4\d\d:/.test(err.message) && !err.message.startsWith('HTTP 429:')))) {
           break;
         }
       }
@@ -276,8 +276,9 @@ export class OpenAICompatibleService extends BaseLanguageModel {
         if (err instanceof Error && err.message.startsWith('HTTP 401:') && attempt === 0) {
           if (await this.refreshCredentials()) continue;
         }
-        if (err instanceof Error && /HTTP 4\d\d:/.test(err.message) && !err.message.startsWith('HTTP 429:')) {
-          // Preserve the HTTP body for Grok's unsupported-native-tools fallback.
+        if (err instanceof Error && (err.message.startsWith('Quota exhausted for ') || (/HTTP 4\d\d:/.test(err.message) && !err.message.startsWith('HTTP 429:')))) {
+          // Preserve the HTTP body for Grok's unsupported-native-tools fallback,
+          // and never fall back to non-streaming on quota exhaustion.
           throw err;
         }
         if (options?.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;

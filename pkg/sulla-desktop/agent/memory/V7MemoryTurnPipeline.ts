@@ -92,6 +92,8 @@ export interface V7MemorySequenceResult {
   covered:       boolean;
   /** True when the sequence failed due to a provider/transport error (e.g. 429). */
   providerError?: boolean;
+  /** True when the provider reported quota/usage exhaustion (triggers longer cooldown). */
+  quotaExhausted?: boolean;
 }
 
 export interface V7MemoryTurnPipelineOptions {
@@ -104,10 +106,11 @@ export interface V7MemoryTurnPipelineOptions {
 }
 
 interface StageResult {
-  value:   string | null;
-  outcome: 'ok' | 'empty' | 'timeout' | 'error';
-  ms:      number;
-  reason?: string;
+  value:           string | null;
+  outcome:         'ok' | 'empty' | 'timeout' | 'error';
+  ms:              number;
+  reason?:         string;
+  quotaExhausted?: boolean;
 }
 
 export class V7MemoryTurnPipeline {
@@ -143,7 +146,13 @@ export class V7MemoryTurnPipeline {
     const draft = await this.stage('elephant-draft', input, this.draftTimeoutMs, abort => this.agents.elephantDraft(input, abort));
     if (!draft.value) {
       this.logStage('elephant-draft', input, draft);
-      return { outcome: 'rejected', calls, covered: false, providerError: draft.outcome === 'error' || draft.outcome === 'timeout' };
+      return {
+        outcome:       'rejected',
+        calls,
+        covered:       false,
+        providerError: draft.outcome === 'error' || draft.outcome === 'timeout',
+        ...(draft.quotaExhausted ? { quotaExhausted: true } : {}),
+      };
     }
 
     const draftValidation = await this.store.validate(draft.value);
@@ -233,7 +242,14 @@ export class V7MemoryTurnPipeline {
       return { value: text, outcome: text ? 'ok' : 'empty', ms: this.now() - started };
     } catch (error) {
       // Error messages from model providers may contain prompts or response excerpts.
-      return { value: null, outcome: 'error', ms: this.now() - started, reason: error instanceof Error ? error.name : 'unknown error' };
+      const quotaExhausted = V7MemoryTurnPipeline.isQuotaError(error);
+      return {
+        value:   null,
+        outcome: 'error',
+        ms:      this.now() - started,
+        reason:  quotaExhausted ? 'quota-exhausted' : (error instanceof Error ? error.name : 'unknown error'),
+        ...(quotaExhausted ? { quotaExhausted: true } : {}),
+      };
     } finally {
       if (timer) clearTimeout(timer);
     }
@@ -256,6 +272,14 @@ export class V7MemoryTurnPipeline {
     if (write.items.length > 0 || input.coalescedTurns > 1) return false;
     return latestUserText(input.state.messages).length < this.trivialTextChars;
   }
+
+  private static isQuotaError(error: unknown): boolean {
+    if (!error) return false;
+    const name = (error as any)?.name;
+    if (name === 'QuotaExceeded') return true;
+    const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+    return /quota exhausted|insufficient_quota|free-usage-exhausted|usage-exhausted|quota_exceeded/i.test(message);
+  }
 }
 
 export interface V7MemoryGate {
@@ -268,6 +292,7 @@ export interface V7MemorySchedulerOptions {
   maxTrackedThreads?: number;
   baseCooldownMs?:    number;
   maxCooldownMs?:     number;
+  quotaCooldownMs?:   number;
   now?:               () => number;
 }
 
@@ -300,6 +325,7 @@ export class V7MemoryScheduler {
   private readonly maxTrackedThreads: number;
   private readonly baseCooldownMs: number;
   private readonly maxCooldownMs: number;
+  private readonly quotaCooldownMs: number;
   private readonly now: () => number;
   private consecutiveProviderErrors = 0;
   private cooldownUntilMs = 0;
@@ -315,6 +341,9 @@ export class V7MemoryScheduler {
     this.maxTrackedThreads = options.maxTrackedThreads ?? 500;
     this.baseCooldownMs = Math.max(0, options.baseCooldownMs ?? 30_000);
     this.maxCooldownMs = Math.max(this.baseCooldownMs, options.maxCooldownMs ?? 300_000);
+    this.quotaCooldownMs = options.quotaCooldownMs !== undefined
+      ? Math.max(0, options.quotaCooldownMs)
+      : (this.baseCooldownMs > 0 ? Math.max(this.maxCooldownMs, 900_000) : 0);
     this.now = options.now ?? Date.now;
   }
 
@@ -366,7 +395,7 @@ export class V7MemoryScheduler {
     }).then((result) => {
       if (result.providerError) {
         slot.lastRunWasProviderError = true;
-        this.recordProviderError();
+        this.recordProviderError(result.quotaExhausted === true);
         return;
       }
       slot.lastRunWasProviderError = false;
@@ -384,7 +413,12 @@ export class V7MemoryScheduler {
     });
   }
 
-  private recordProviderError(): void {
+  private recordProviderError(quotaExhausted = false): void {
+    if (quotaExhausted && this.quotaCooldownMs > 0) {
+      this.consecutiveProviderErrors += 1;
+      this.cooldownUntilMs = Math.max(this.cooldownUntilMs, this.now() + this.quotaCooldownMs);
+      return;
+    }
     if (this.baseCooldownMs <= 0) return;
     this.consecutiveProviderErrors += 1;
     const backoff = Math.min(this.maxCooldownMs, this.baseCooldownMs * Math.pow(2, this.consecutiveProviderErrors - 1));
