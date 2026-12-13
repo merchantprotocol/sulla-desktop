@@ -312,7 +312,7 @@ export class ChatController {
     if (opts.threadId && !opts.hydrateFrom) this.liveEdits.begin();
     this.usage = ref(emptyTokenUsage());
     this.heartbeat = ref(null);
-    this.statusReport = ref(null);
+    this.statusReport = ref(initial.thread.statusReport ?? null);
 
     this.messages = computed(() => this.thread.value.messages.filter(message => message.superseded !== true));
     this.isRunning = computed(() => isRunning(this.runState.value));
@@ -396,6 +396,8 @@ export class ChatController {
     }
     const trimmed = text.trim();
     if (!trimmed && attachments.length === 0) return;
+
+    this.setStatusReport(null);
 
     // Delegation mode — the backend owns message creation & runState.
     // Clear local staging so the composer resets; everything else flows
@@ -878,7 +880,11 @@ export class ChatController {
 
   setStatusReport(report: string | null): void {
     const normalized = typeof report === 'string' ? report.trim() : '';
-    this.statusReport.value = normalized || null;
+    const next = normalized || null;
+    if (this.statusReport.value === next && (this.thread.value.statusReport ?? null) === next) return;
+    this.statusReport.value = next;
+    this.thread.value = { ...this.thread.value, statusReport: next };
+    this.persist();
   }
 
   setBackendThreadId(threadId: string): void {
@@ -1689,8 +1695,14 @@ export class ChatController {
     // A hydrated state is a whole thread, settings included.
     this.liveEdits.end();
     if (this.heartbeat.value?.threadId !== state.thread.backendThreadId) this.heartbeat.value = null;
-    if (previousThreadId !== state.thread.id || (state.thread.backendThreadId && previousBackendThreadId !== state.thread.backendThreadId)) {
+    const sameThread = previousThreadId === state.thread.id
+      && (!state.thread.backendThreadId || !previousBackendThreadId || previousBackendThreadId === state.thread.backendThreadId);
+    if (state.thread.statusReport !== undefined) {
+      this.statusReport.value = state.thread.statusReport ?? null;
+    } else if (!sameThread) {
       this.statusReport.value = null;
+    } else if (this.statusReport.value !== null) {
+      this.thread.value = { ...this.thread.value, statusReport: this.statusReport.value };
     }
     this.bus.emit({ kind: 'threadHydrated', threadId: state.thread.id });
   }

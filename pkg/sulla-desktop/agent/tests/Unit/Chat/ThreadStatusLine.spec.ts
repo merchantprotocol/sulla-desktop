@@ -10,6 +10,7 @@ import { computed, nextTick, ref } from 'vue';
 
 import { WindowTabStripState, windowTabStripKey } from '@pkg/composables/WindowTabStripState';
 import ThreadStatusLine from '@pkg/pages/chat/components/composer/ThreadStatusLine.vue';
+import { THREAD_AGENT_ACTIVITY_KEY } from '@pkg/pages/chat/composables/useThreadAgentActivity';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
 import { AGENT_STATE_CLIENT_KEY } from '@pkg/services/agentState/AgentStateInjection';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
@@ -50,6 +51,7 @@ function mountLine(rows: any[], opts: {
   statusReport?:    string | null;
   tabStrip?:        WindowTabStripState;
   backendThreadId?: string;
+  threadActivity?:  any;
 } = {}) {
   const heartbeatValue = typeof opts.heartbeat === 'number'
     ? { intervalMinutes: opts.heartbeat }
@@ -64,16 +66,18 @@ function mountLine(rows: any[], opts: {
   };
   const client = { snapshot: ref({ version: 1, generatedAt: '', rows }), apply: vi.fn() };
   const backendThreadId = ref<string | undefined>(opts.backendThreadId ?? 'thread-1');
+  const provide: Record<PropertyKey, unknown> = {
+    [ChatControllerKey as symbol]:      controller,
+    [AGENT_STATE_CLIENT_KEY as symbol]: client,
+    [windowTabStripKey as symbol]:      opts.tabStrip ?? new WindowTabStripState(window, ipcRenderer),
+    'chat:activity-context':            { tabId: 'tab-1', backendThreadId },
+  };
+  if (opts.threadActivity) {
+    provide[THREAD_AGENT_ACTIVITY_KEY as symbol] = opts.threadActivity;
+  }
   const wrapper = mount(ThreadStatusLine, {
     attachTo: document.body,
-    global:   {
-      provide: {
-        [ChatControllerKey as symbol]:      controller,
-        [AGENT_STATE_CLIENT_KEY as symbol]: client,
-        [windowTabStripKey as symbol]:      opts.tabStrip ?? new WindowTabStripState(window, ipcRenderer),
-        'chat:activity-context':            { tabId: 'tab-1', backendThreadId },
-      },
-    },
+    global:   { provide },
   });
   return Object.assign(wrapper, { controller, client, backendThreadId });
 }
@@ -181,11 +185,11 @@ describe('the activity line above the message box', () => {
     await nextTick();
     expect(w.find('.ta-countdown').text()).toBe('next check in 11m 41s');
 
-    // Transition to idle clears strip and resets statusReport.
+    // Transition to idle hides the strip without mutating controller.statusReport from the view watcher (M1).
     w.controller.heartbeat.value = { enabled: false, intervalMinutes: 15, nextAt: null };
     await nextTick();
     expect(w.find('.ta').exists()).toBe(false);
-    expect(w.controller.setStatusReport).toHaveBeenCalledWith(null);
+    expect(w.controller.setStatusReport).not.toHaveBeenCalled();
     expect(tabStrip.readActivity('tab-1').snapshot?.state).toBe('idle');
 
     w.unmount();
@@ -211,14 +215,17 @@ describe('the activity line above the message box', () => {
     // Open tray via window custom event from milestone pill.
     window.dispatchEvent(new CustomEvent('chat:open-status-tray', { detail: { threadId: 'thread-1', agentKey: 'job-1:0' } }));
     await nextTick();
-    expect(w.find('#ta-tray').exists()).toBe(true);
+    const tray = w.find('.ta-tray');
+    expect(tray.exists()).toBe(true);
+    expect(tray.attributes('id')).toBeTruthy();
+    expect(w.find('.ta-line').attributes('aria-controls')).toBe(tray.attributes('id'));
     expect(w.find('.ta-facts').text()).toContain('Wait reason');
     expect(w.find('.ta-facts').text()).toContain('Scheduled wake');
 
     // Switching thread resets open tray and cleans up previous interval.
     w.backendThreadId.value = 'thread-2';
     await nextTick();
-    expect(w.find('#ta-tray').exists()).toBe(false);
+    expect(w.find('.ta-tray').exists()).toBe(false);
     expect(clearIntervalSpy).toHaveBeenCalled();
 
     w.unmount();
@@ -301,5 +308,44 @@ describe('the activity line above the message box', () => {
     await w.find('.ta-msg').trigger('submit');
     expect(invoke).toHaveBeenCalledWith('agents:message-job', 'job-1', 0, 'skip docs-only PRs');
     w.unmount();
+  });
+
+  it('shows spawned children on a promoted child-agent tab whose rootThreadId differs from backendThreadId (M6) and assigns unique tray ids (L6)', async() => {
+    const promotedSelf = row('parked', {
+      key:               'mgr:0',
+      jobId:             'mgr',
+      rootThreadId:      'thread-root',
+      threadId:          'thread-child-mgr',
+      waitingOnChildren: 1,
+      label:             'Coding Manager',
+    });
+    const childWorker = row('working', {
+      key:             'worker:0',
+      jobId:           'worker',
+      parentJobId:     'mgr',
+      parentTaskIndex: 0,
+      rootThreadId:    'thread-root',
+      threadId:        'thread-worker',
+      depth:           1,
+      label:           'Builder Worker',
+    });
+    const threadActivity = {
+      projection:    ref({ agents: [{ row: promotedSelf }, { row: childWorker }], roots: [] }),
+      snapshotClock: ref(Date.now()),
+      actionStatus:  ref(null),
+    };
+
+    const w1 = mountLine([], { backendThreadId: 'thread-child-mgr', threadActivity });
+    const w2 = mountLine([row('working')], { backendThreadId: 'thread-1' });
+
+    expect(w1.find('.ta').classes()).toContain('state-working');
+    expect(w1.find('.ta-line').text()).toContain('Builder Worker');
+    await w1.find('.ta-line').trigger('click');
+    await w2.find('.ta-line').trigger('click');
+    expect(w1.find('.ta-name').text()).toContain('Builder Worker');
+    expect(w1.find('.ta-tray').attributes('id')).not.toBe(w2.find('.ta-tray').attributes('id'));
+
+    w1.unmount();
+    w2.unmount();
   });
 });

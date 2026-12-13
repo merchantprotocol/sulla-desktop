@@ -22,7 +22,7 @@
     <!-- Expandable Detail Tray opens UPWARD above the strip so the strip stays anchored to the composer -->
     <div
       v-if="open && hasItems"
-      id="ta-tray"
+      :id="trayId"
       class="ta-tray"
       role="region"
       aria-label="Activity in this thread"
@@ -187,7 +187,7 @@
         class="ta-line"
         :class="`ta-${statusLineActivity.state}`"
         :aria-expanded="open"
-        aria-controls="ta-tray"
+        :aria-controls="trayId"
         :disabled="!hasItems"
         @click="open = !open"
       >
@@ -294,6 +294,7 @@ const browserActivity = computed(() => {
   return rootThreadId ? inlineBrowserActivityMapper.activity(inlineBrowserSessions?.forThread(rootThreadId) ?? []) : undefined;
 });
 
+const trayId = `ta-tray-${ typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : Math.random().toString(36).slice(2, 10) }`;
 const localNow = ref(Date.now());
 let tickTimer: ReturnType<typeof setInterval> | null = null;
 const open = ref(false);
@@ -305,12 +306,24 @@ const inputs: Record<string, HTMLInputElement> = {};
 const confirmStop = ref('');
 
 const activityRows = computed(() => threadActivity?.projection.value.agents.map(agent => agent.row) ?? client.snapshot.value.rows);
-const tree = computed(() => context.backendThreadId.value
-  ? new AgentTreeBuilder(activityRows.value).forThread(context.backendThreadId.value)
-  : []);
+const tree = computed(() => {
+  const threadId = context.backendThreadId.value;
+  const directTree = threadId ? new AgentTreeBuilder(activityRows.value).forThread(threadId) : [];
+  if (directTree.length > 0 || !threadActivity || !activityRows.value.length) return directTree;
+  // Promoted child-agent tabs have rows scoped by ThreadAgentActivityPresenter whose rootThreadId !== backendThreadId.
+  const descendants = threadId
+    ? activityRows.value.filter(row => !(row.threadId === threadId && row.rootThreadId !== threadId))
+    : activityRows.value;
+  const scoped = descendants.length > 0 ? descendants : activityRows.value;
+  const grouped = new AgentTreeBuilder(scoped).groups().flatMap(group => group.tree);
+  return grouped.length > 0 ? grouped : scoped.map(row => ({ row, children: [], depth: 0 }));
+});
 // Show every live descendant as a row without requiring its parent to expand.
 const agentNodes = computed(() => new AgentTreeBuilder([]).flatten(tree.value).filter(node => LIVE.has(node.row.state)));
 const liveRows = computed(() => agentNodes.value.map(node => node.row));
+const nonDecisionMessages = computed(() =>
+  controller.messages.value.filter(message => !['tool_question', 'tool_approval'].includes(message.kind)),
+);
 
 const heartbeatInput = computed<ThreadActivityHeartbeatInput | null>(() => {
   const raw = controller.heartbeat?.value as Partial<ChatHeartbeatStatus> | null | undefined;
@@ -386,7 +399,7 @@ const heartbeatTrayLead = computed(() => {
 // Requests waiting on the human are answerable cards in this chat and rows in Decide, not on this line.
 const activity = computed(() => deriveThreadActivity({
   running:          controller.isRunning.value,
-  messages:         controller.messages.value.filter(message => !['tool_question', 'tool_approval'].includes(message.kind)),
+  messages:         nonDecisionMessages.value,
   agents:           liveRows.value,
   heartbeatMinutes: armedHeartbeat.value?.intervalMinutes ?? null,
   heartbeat:        heartbeatInput.value,
@@ -562,13 +575,10 @@ watch(needsLiveTick, shouldTick => {
   syncTickTimer(shouldTick);
 }, { immediate: true });
 
-watch(() => activity.value.state, (state, previous) => {
+watch(() => activity.value.state, state => {
   if (state === 'idle') {
     stopTickTimer();
     open.value = false;
-    if (previous !== undefined && previous !== 'idle') {
-      controller.setStatusReport?.(null);
-    }
   }
 });
 

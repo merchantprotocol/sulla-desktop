@@ -9,8 +9,9 @@ import { nextTick, ref } from 'vue';
 
 import type { AgentTraceHistoryData } from '@pkg/agent/app/Services/AgentTraceHistory';
 import ChildJobMilestonePill from '@pkg/pages/chat/components/transcript/ChildJobMilestonePill.vue';
-import { ChildJobMilestoneProjection } from '@pkg/pages/chat/components/transcript/ChildJobMilestoneProjection';
+import { ChildJobMilestoneExpansionState, ChildJobMilestoneProjection } from '@pkg/pages/chat/components/transcript/ChildJobMilestoneProjection';
 import Transcript from '@pkg/pages/chat/components/transcript/Transcript.vue';
+import { THREAD_AGENT_ACTIVITY_KEY } from '@pkg/pages/chat/composables/useThreadAgentActivity';
 import { ChatController } from '@pkg/pages/chat/controller/ChatController';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
 import type { Message } from '@pkg/pages/chat/models/Message';
@@ -235,6 +236,225 @@ describe('ChildJobMilestoneProjection (T2-9, T2-10, T2-11, BI-1..BI-3)', () => {
 
     expect(projected.map(e => e.id)).toEqual(['u1', 'milestone:job-1:0', 's1']);
   });
+
+  it('persists Done/Stopped/Failed/Blocked milestone pills from subagent_exchange and proactive messages when agents snapshot is empty (H1)', () => {
+    const start = Date.parse('2026-12-13T18:00:00Z');
+    const messages = [
+      {
+        id:             asMessageId('ex-launch-1'),
+        kind:           'subagent_exchange',
+        createdAt:      start,
+        direction:      'to_agent',
+        agentId:        'codex-sol-worker',
+        label:          'CI Watcher',
+        summary:        'Watch FE CI on cecd3fb',
+        detail:         'Full brief',
+        status:         'running',
+        jobId:          'job-done',
+        taskIndex:      0,
+        conversationId: 'thread-done',
+      },
+      {
+        id:        asMessageId('pro-done'),
+        kind:      'proactive',
+        createdAt: start + 180_000,
+        headline:  'Background agents finished',
+        body:      'Done.',
+        result:    {
+          items: [
+            {
+              jobId:     'job-done',
+              taskIndex: 0,
+              threadId:  'thread-done',
+              label:     'CI Watcher',
+              status:    'completed',
+              endedAt:   start + 180_000,
+              purpose:   'build',
+              verdict:   'Done',
+              tone:      'ok',
+              outcome:   'All 4 checks green on cecd3fb',
+              report:    'Full report',
+            },
+            {
+              jobId:     'job-fail',
+              taskIndex: 0,
+              threadId:  'thread-fail',
+              label:     'Lint Worker',
+              status:    'error',
+              endedAt:   start + 200_000,
+              purpose:   'lint',
+              verdict:   'Failed',
+              tone:      'error',
+              outcome:   'ESLint exited with 2 errors',
+              report:    'Error log',
+            },
+          ],
+        },
+      },
+      {
+        id:             asMessageId('ex-stop'),
+        kind:           'subagent_exchange',
+        createdAt:      start + 210_000,
+        direction:      'from_agent',
+        agentId:        'haiku-worker',
+        label:          'Cancelled Worker',
+        summary:        'Stopped by human request',
+        detail:         '',
+        status:         'stopped',
+        jobId:          'job-stop',
+        taskIndex:      0,
+        conversationId: 'thread-stop',
+      },
+    ] as unknown as Message[];
+
+    const milestones = projector.buildMilestones({
+      rootThreadId: 'thread-root',
+      agents:       [],
+      messages,
+      now:          start + 600_000,
+    });
+
+    expect(milestones).toHaveLength(3);
+    expect(milestones[0]).toMatchObject({
+      key:         'job-done:0',
+      agent:       'CI Watcher',
+      phase:       'done',
+      chip:        'Done',
+      summary:     'All 4 checks green on cecd3fb',
+      startedAtMs: start,
+      endedAtMs:   start + 180_000,
+      isActive:    false,
+    });
+    expect(milestones[0].steps.map(s => s.label)).toEqual(['Started', 'Done']);
+    expect(milestones[1]).toMatchObject({
+      key:     'job-fail:0',
+      agent:   'Lint Worker',
+      phase:   'failed',
+      chip:    'Failed',
+      summary: 'ESLint exited with 2 errors',
+    });
+    expect(milestones[2]).toMatchObject({
+      key:     'job-stop:0',
+      agent:   'Cancelled Worker',
+      phase:   'stopped',
+      chip:    'Stopped',
+      summary: 'Stopped by human request',
+    });
+  });
+
+  it('supports promoted child-agent tabs with alreadyScoped rows and renders their spawned workers as top-level pills (M6)', () => {
+    const start = Date.parse('2026-12-13T18:00:00Z');
+    const promotedSelf = agentRow({
+      key:               'mgr:0',
+      jobId:             'mgr',
+      rootThreadId:      'thread-root',
+      threadId:          'thread-child-mgr',
+      depth:             0,
+      label:             'Coding Manager',
+      state:             'parked',
+      waitingOnChildren: 2,
+    });
+    const workerA = agentRow({
+      key:                'w-a:0',
+      jobId:              'w-a',
+      parentJobId:        'mgr',
+      parentTaskIndex:    0,
+      rootThreadId:       'thread-root',
+      threadId:           'thread-w-a',
+      depth:              1,
+      label:              'Builder Worker',
+      state:              'working',
+      lastCheckinSummary: 'Implementing review fixes',
+    });
+    const workerB = agentRow({
+      key:                'w-b:0',
+      jobId:              'w-b',
+      parentJobId:        'mgr',
+      parentTaskIndex:    0,
+      rootThreadId:       'thread-root',
+      threadId:           'thread-w-b',
+      depth:              1,
+      label:              'QA Worker',
+      state:              'parked',
+      waitReason:         'Waiting for CI matrix',
+      wakeAt:             new Date(start + 120_000).toISOString(),
+    });
+
+    const milestones = projector.buildMilestones({
+      rootThreadId:  'thread-child-mgr',
+      agents:        [promotedSelf, workerA, workerB],
+      alreadyScoped: true,
+      now:           start + 10_000,
+    });
+
+    expect(milestones.map(m => m.key)).toEqual(['w-a:0', 'w-b:0']);
+    expect(milestones[0]).toMatchObject({ agent: 'Builder Worker', phase: 'working', chip: 'Working' });
+    expect(milestones[1]).toMatchObject({ agent: 'QA Worker', phase: 'waiting', summary: 'Waiting for CI matrix' });
+  });
+
+  it('classifies stalled quiet rows as No progress and idle-parked rows as neutral Idle rather than green Done (L1)', () => {
+    const start = Date.parse('2026-12-13T18:00:00Z');
+    const stalled = agentRow({
+      key:            'stalled:0',
+      jobId:          'stalled',
+      label:          'Stalled Worker',
+      state:          'quiet',
+      runtimeAlive:   false,
+      lastActivityAt: new Date(start - 300_000).toISOString(),
+    });
+    const parkedIdle = agentRow({
+      key:               'parked-idle:0',
+      jobId:             'parked-idle',
+      label:             'Idle Parked Worker',
+      state:             'parked',
+      waitReason:        null,
+      wakeAt:            null,
+      waitingOnChildren: 0,
+      stateReason:       null,
+    });
+
+    const milestones = projector.buildMilestones({
+      rootThreadId: 'thread-root',
+      agents:       [stalled, parkedIdle],
+      now:          start,
+    });
+
+    const stalledMilestone = milestones.find(m => m.key === 'stalled:0')!;
+    expect(stalledMilestone).toMatchObject({
+      phase:    'stalled',
+      chip:     'No progress',
+      isActive: true,
+    });
+    expect(stalledMilestone.chip).not.toBe('Working');
+
+    const idleMilestone = milestones.find(m => m.key === 'parked-idle:0')!;
+    expect(idleMilestone).toMatchObject({
+      phase:    'stopped',
+      chip:     'Idle',
+      isActive: false,
+    });
+    expect(idleMilestone.phase).not.toBe('done');
+    expect(idleMilestone.chip).not.toBe('Done');
+  });
+
+  it('tracks expanded milestone pills across windowing via ChildJobMilestoneExpansionState and clears on thread switch (L5)', () => {
+    const start = Date.parse('2026-12-13T18:00:00Z');
+    const expansion = new ChildJobMilestoneExpansionState();
+    expansion.sync('thread-root');
+    expect(expansion.isExpanded('job-1:0')).toBe(false);
+
+    expansion.toggle('job-1:0');
+    const projected = projector.project([], {
+      rootThreadId: 'thread-root',
+      agents:       [agentRow({ startedAt: new Date(start).toISOString() })],
+      now:          start + 10_000,
+    }, expansion);
+
+    expect(projected[0]).toMatchObject({ kind: 'milestone', expanded: true });
+
+    expansion.sync('thread-other');
+    expect(expansion.isExpanded('job-1:0')).toBe(false);
+  });
 });
 
 describe('ChildJobMilestonePill component (T2-9..T2-11, BI-1, BI-2)', () => {
@@ -366,6 +586,143 @@ describe('ChildJobMilestonePill component (T2-9..T2-11, BI-1, BI-2)', () => {
     expect(wrapper.find('.mp').classes()).toContain('mp-done');
     expect(wrapper.find('.mp-chip').text()).toBe('Done');
     expect(wrapper.find('.mp-summary').text()).toBe('All 4 CI checks green');
+
+    // Expand pill through Transcript's ChildJobMilestoneExpansionState (L5).
+    await wrapper.find('.mp-head').trigger('click');
+    expect(wrapper.find('.mp-body').exists()).toBe(true);
+
+    // Simulate AgentStateProjector dropping terminal row after terminalTtlMs with persisted proactive result (H1).
+    controller.appendMessage({
+      id:        asMessageId('pro-persist'),
+      kind:      'proactive',
+      createdAt: Date.now(),
+      headline:  'Background agents finished',
+      body:      'Done.',
+      result:    {
+        items: [{
+          jobId:     'job-1',
+          taskIndex: 0,
+          threadId:  'thread-child-1',
+          label:     'Coding Manager',
+          status:    'completed',
+          endedAt:   Date.now(),
+          purpose:   'build',
+          verdict:   'Done',
+          tone:      'ok',
+          outcome:   'All 4 CI checks green',
+          report:    'Report',
+        }],
+      },
+    } as unknown as Message);
+    snapshot.value = { version: 3, generatedAt: '', rows: [] };
+    await nextTick();
+
+    expect(wrapper.findAll('.mp')).toHaveLength(1);
+    expect(wrapper.find('.mp').classes()).toContain('mp-done');
+    expect(wrapper.find('.mp-chip').text()).toBe('Done');
+    expect(wrapper.find('.mp-summary').text()).toBe('All 4 CI checks green');
+    expect(wrapper.find('.mp-body').exists()).toBe(true);
+
+    wrapper.unmount();
+    controller.dispose();
+  });
+
+  it('truncates 80+ character agent and subworker labels with full title tooltips (M5, BI-1, BI-4)', async() => {
+    const start = Date.parse('2026-12-13T18:00:00Z');
+    const longAgent = 'Ultra-Long-Orchestration-Manager-Label-For-Verification-Of-Horizontal-Overflow-Guard-9000';
+    const longSubworker = 'Ultra-Long-Subworker-Label-For-Verification-Of-Nested-Row-Overflow-Protection-In-Timeline-9001';
+    expect(longAgent.length).toBeGreaterThan(80);
+    expect(longSubworker.length).toBeGreaterThan(80);
+
+    const [milestone] = projector.buildMilestones({
+      rootThreadId: 'thread-root',
+      agents:       [
+        agentRow({
+          key:               'mgr-long:0',
+          jobId:             'mgr-long',
+          label:             longAgent,
+          state:             'parked',
+          waitingOnChildren: 1,
+        }),
+        agentRow({
+          key:             'kid-long:0',
+          jobId:           'kid-long',
+          parentJobId:     'mgr-long',
+          parentTaskIndex: 0,
+          depth:           1,
+          label:           longSubworker,
+          state:           'working',
+        }),
+      ],
+      now: start + 10_000,
+    });
+
+    const wrapper = mount(ChildJobMilestonePill, {
+      props: { milestone, rootThreadId: 'thread-root' },
+    });
+    expect(wrapper.find('.mp-agent').text()).toBe(longAgent);
+    expect(wrapper.find('.mp-agent').attributes('title')).toBe(longAgent);
+
+    await wrapper.find('.mp-head').trigger('click');
+    expect(wrapper.find('.mp-subworker-name').text()).toBe(longSubworker);
+    expect(wrapper.find('.mp-subworker-name').attributes('title')).toBe(longSubworker);
+
+    wrapper.unmount();
+  });
+
+  it('renders spawned workers for a promoted child-agent tab inside Transcript.vue when threadAgentActivity is provided (M6)', async() => {
+    const controller = new ChatController();
+    controller.setBackendThreadId('thread-child-mgr');
+    const promotedSelf = agentRow({
+      key:               'mgr:0',
+      jobId:             'mgr',
+      rootThreadId:      'thread-root',
+      threadId:          'thread-child-mgr',
+      label:             'Coding Manager',
+      state:             'parked',
+      waitingOnChildren: 1,
+    });
+    const spawnedWorker = agentRow({
+      key:                'kid:0',
+      jobId:              'kid',
+      parentJobId:        'mgr',
+      parentTaskIndex:    0,
+      rootThreadId:       'thread-root',
+      threadId:           'thread-kid',
+      depth:              1,
+      label:              'Child Builder',
+      state:              'working',
+      lastCheckinSummary: 'Running Vitest',
+    });
+    const threadAgentActivity = {
+      projection: ref({
+        threadId:        'thread-child-mgr',
+        scope:           'child',
+        decisionIds:     [],
+        openDecisionIds: [],
+        roots:           [],
+        agents:          [{ row: promotedSelf }, { row: spawnedWorker }],
+      }),
+      traceHistories: ref(new Map()),
+    };
+
+    const wrapper = mount(Transcript, {
+      props:  { reportingLevel: 'info' },
+      global: {
+        provide: {
+          [ChatControllerKey as symbol]:                controller,
+          [AGENT_STATE_CLIENT_KEY as symbol]:           { snapshot: ref({ version: 1, generatedAt: '', rows: [] }) },
+          [THREAD_AGENT_ACTIVITY_KEY as symbol]:        threadAgentActivity,
+          [INLINE_BROWSER_SESSION_STORE_KEY as symbol]: new InlineBrowserSessionStore({ invoke: () => Promise.resolve([]), on: () => undefined } as any),
+          [CHAT_ACTION_TOAST_KEY as symbol]:            new ChatActionToastController(),
+        },
+      },
+    });
+    await nextTick();
+
+    expect(wrapper.findAll('.mp')).toHaveLength(1);
+    expect(wrapper.find('.mp-agent').text()).toBe('Child Builder');
+    expect(wrapper.find('.mp-summary').text()).toBe('Running Vitest');
 
     wrapper.unmount();
     controller.dispose();

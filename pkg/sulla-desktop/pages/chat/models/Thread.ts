@@ -100,6 +100,8 @@ export interface Thread {
   providerId?:      string | null;
   runLocation?: 'vm' | 'container';
   remote?: RemoteThreadBinding;
+  /** Latest non-prose AGENT_CONTINUE STATUS_REPORT shown in the pinned live status strip. */
+  statusReport?: string | null;
 }
 
 /** The full saveable state of a live chat session. */

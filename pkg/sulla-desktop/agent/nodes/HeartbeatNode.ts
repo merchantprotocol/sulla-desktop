@@ -381,7 +381,7 @@ export class HeartbeatNode extends BaseNode {
     }
 
     if (outcome.status === 'continue') {
-      return proseWithoutWrappers || outcome.statusReport || outcome.summary || 'Continuing.';
+      return stripProtocolTags(proseWithoutWrappers).trim();
     }
 
     if (outcome.status === 'blocked') {

@@ -3,17 +3,20 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { parkedActivity, runningDetail, waitTarget } from '../../messages/threadActivity';
+import { shallowRef } from 'vue';
+
+import { parkedActivity, quietDetail, runningDetail, waitTarget } from '../../messages/threadActivity';
 
 import type { AgentTraceHistoryData } from '@pkg/agent/app/Services/AgentTraceHistory';
 import type { AgentJobCheckin } from '@pkg/agent/database/models/AgentJobMessagingModel';
 import type { AgentResultItem } from '@pkg/shared/agentResults/AgentResultCard';
+import { AgentStallClassification } from '@pkg/shared/agentState/AgentStallClassification';
 import type { AgentStateRow } from '@pkg/shared/agentState/AgentStateSnapshot';
 
 import type { Message, ProactiveMessage, SubAgentExchangeMessage } from '../../models/Message';
 import type { RenderedTranscriptEntry } from '../../services/browser/InlineBrowserTranscriptProjection';
 
-export type ChildJobMilestonePhase = 'working' | 'waiting' | 'done' | 'failed' | 'stopped';
+export type ChildJobMilestonePhase = 'working' | 'waiting' | 'stalled' | 'done' | 'failed' | 'stopped';
 
 export interface ChildJobMilestoneSubworker {
   key:               string;
@@ -63,6 +66,7 @@ export interface ChildJobMilestoneTranscriptEntry {
   id:        string;
   createdAt: number;
   milestone: ChildJobMilestone;
+  expanded:  boolean;
 }
 
 export type StandardTranscriptEntry = RenderedTranscriptEntry | ChildJobMilestoneTranscriptEntry;
@@ -73,6 +77,34 @@ export interface ChildJobMilestoneInput {
   traceHistories?: ReadonlyMap<string, AgentTraceHistoryData>;
   messages?:       readonly Message[];
   now?:            number;
+  /** True when `agents` is already thread-scoped (e.g. from ThreadAgentActivityPresenter for root or promoted child tabs). */
+  alreadyScoped?:  boolean;
+}
+
+/** Preserves user-expanded milestone pills across transcript windowing scroll. */
+export class ChildJobMilestoneExpansionState {
+  readonly expandedKeys = shallowRef<ReadonlySet<string>>(new Set());
+
+  private activeThreadId: string | undefined;
+
+  sync(rootThreadId?: string): void {
+    if (this.activeThreadId === rootThreadId) return;
+    this.activeThreadId = rootThreadId;
+    if (this.expandedKeys.value.size > 0) {
+      this.expandedKeys.value = new Set();
+    }
+  }
+
+  isExpanded(key: string): boolean {
+    return this.expandedKeys.value.has(key);
+  }
+
+  toggle(key: string): void {
+    const next = new Set(this.expandedKeys.value);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    this.expandedKeys.value = next;
+  }
 }
 
 interface CorrelatedJob {
@@ -98,6 +130,7 @@ export class ChildJobMilestoneProjection {
   project(
     entries: readonly RenderedTranscriptEntry[],
     input: ChildJobMilestoneInput,
+    expansion?: ChildJobMilestoneExpansionState,
   ): StandardTranscriptEntry[] {
     const milestones = this.buildMilestones(input);
     if (!milestones.length) return [...entries];
@@ -107,6 +140,7 @@ export class ChildJobMilestoneProjection {
       id:        `milestone:${ milestone.key }`,
       createdAt: milestone.startedAtMs,
       milestone,
+      expanded:  expansion ? expansion.isExpanded(milestone.key) : false,
     }));
 
     return [
@@ -119,11 +153,14 @@ export class ChildJobMilestoneProjection {
 
   buildMilestones(input: ChildJobMilestoneInput): ChildJobMilestone[] {
     const now = input.now ?? Date.now();
-    const scopedRows = input.agents.filter(row => row.rootThreadId === input.rootThreadId);
+    const scopedRows = input.alreadyScoped
+      ? input.agents.filter(row => !(row.threadId === input.rootThreadId && row.rootThreadId !== input.rootThreadId))
+      : input.agents.filter(row => row.rootThreadId === input.rootThreadId);
     const byKey = new Map<string, AgentStateRow>();
     for (const row of scopedRows) byKey.set(row.key, row);
 
     const topLevelByKey = new Map<string, CorrelatedJob>();
+    const descendantKeys = new Set<string>();
     const ensureJob = (key: string, jobId: string, taskIndex: number): CorrelatedJob => {
       let existing = topLevelByKey.get(key);
       if (!existing) {
@@ -167,20 +204,23 @@ export class ChildJobMilestoneProjection {
           const job = ensureJob(ancestor.key, ancestor.jobId, ancestor.taskIndex);
           job.row ??= ancestor;
           job.descendants.push(row);
+          descendantKeys.add(row.key);
         } else {
-          // Live orphan child whose parent row is no longer in the snapshot: keep it visible.
+          // Live orphan child whose parent row is no longer in the snapshot (or promoted child tab's worker): keep visible.
           const job = ensureJob(row.key, row.jobId, row.taskIndex);
           job.row = row;
         }
       }
     }
 
-    // Correlate transcript subagent_exchange and proactive result messages onto existing jobs.
+    // Correlate transcript subagent_exchange and proactive result messages onto live jobs,
+    // and seed terminal/persisted jobs when AgentStateProjector has dropped them after TTL or reload.
     for (const message of input.messages ?? []) {
       if (message.kind === 'subagent_exchange' && message.jobId) {
-        const key = this.taskKey(message.jobId, message.taskIndex ?? 0);
-        const job = topLevelByKey.get(key);
-        if (!job) continue;
+        const taskIndex = message.taskIndex ?? 0;
+        const key = this.taskKey(message.jobId, taskIndex);
+        if (descendantKeys.has(key)) continue;
+        const job = ensureJob(key, message.jobId, taskIndex);
         if (message.direction === 'to_agent') {
           if (!job.launch || message.createdAt < job.launch.createdAt) job.launch = message;
         } else if (!job.reply || message.createdAt >= job.reply.createdAt) {
@@ -188,9 +228,11 @@ export class ChildJobMilestoneProjection {
         }
       } else if (message.kind === 'proactive' && message.result?.items?.length) {
         for (const item of message.result.items) {
-          const key = this.taskKey(item.jobId, item.taskIndex ?? 0);
-          const job = topLevelByKey.get(key);
-          if (!job) continue;
+          if (!item.jobId) continue;
+          const taskIndex = item.taskIndex ?? 0;
+          const key = this.taskKey(item.jobId, taskIndex);
+          if (descendantKeys.has(key)) continue;
+          const job = ensureJob(key, item.jobId, taskIndex);
           const prevEnded = job.result?.item.endedAt ?? job.result?.message.createdAt ?? 0;
           const nextEnded = item.endedAt ?? message.createdAt;
           if (!job.result || nextEnded >= prevEnded) {
@@ -213,23 +255,32 @@ export class ChildJobMilestoneProjection {
     const wakeAtMs = this.parseTimestamp(row?.wakeAt);
     const waitReason = row?.waitReason ? this.shortenShas(row.waitReason) : null;
     const waitingOnChildren = row?.waitingOnChildren ?? 0;
-    const agent = (row?.label || job.result?.item.label || job.launch?.label || row?.agentId || 'Sub-agent').trim();
+    const agent = (
+      row?.label ||
+      job.result?.item.label ||
+      job.reply?.label ||
+      job.launch?.label ||
+      row?.agentId ||
+      job.reply?.agentId ||
+      job.launch?.agentId ||
+      'Sub-agent'
+    ).trim();
     const startedAtMs = this.resolveStartedAt(job, now);
     const endedAtMs = this.resolveEndedAt(job, phase);
-    const isActive = phase === 'working' || phase === 'waiting';
+    const isActive = phase === 'working' || phase === 'waiting' || phase === 'stalled';
     const subworkers = this.buildSubworkers(job.descendants, now);
     const chip = this.resolveChip(job, phase, wakeAtMs, waitingOnChildren, now);
     const summary = this.resolveSummary(job, phase, waitReason, waitingOnChildren, now);
     const steps = this.buildSteps(job, phase, agent, startedAtMs, endedAtMs, waitReason, wakeAtMs, waitingOnChildren, summary, subworkers);
-    const footer = this.resolveFooter(phase, steps.length, waitingOnChildren);
+    const footer = this.resolveFooter(phase, steps.length, waitingOnChildren, row?.state === 'parked');
 
     return {
       key:       job.key,
       jobId:     job.jobId,
       taskIndex: job.taskIndex,
-      threadId:  row?.threadId ?? job.result?.item.threadId ?? null,
+      threadId:  row?.threadId ?? job.result?.item.threadId ?? job.reply?.conversationId ?? job.launch?.conversationId ?? null,
       agent,
-      agentId:   row?.agentId ?? job.launch?.agentId ?? null,
+      agentId:   row?.agentId ?? job.reply?.agentId ?? job.launch?.agentId ?? null,
       phase,
       chip,
       summary,
@@ -251,10 +302,11 @@ export class ChildJobMilestoneProjection {
       switch (row.state) {
       case 'queued':
       case 'working':
-      case 'quiet':
         return 'working';
+      case 'quiet':
+        return AgentStallClassification.isStalled(row.state, row.runtimeAlive) ? 'stalled' : 'working';
       case 'parked':
-        return parkedActivity(row).state === 'waiting' ? 'waiting' : 'done';
+        return parkedActivity(row).state === 'waiting' ? 'waiting' : 'stopped';
       case 'blocked':
         return 'waiting';
       case 'done':
@@ -274,6 +326,9 @@ export class ChildJobMilestoneProjection {
     if (job.reply?.status === 'done') return 'done';
     if (job.reply?.status === 'stopped') return 'stopped';
     if (job.reply?.status === 'failed') return 'failed';
+    if (job.launch?.status === 'done') return 'done';
+    if (job.launch?.status === 'stopped') return 'stopped';
+    if (job.launch?.status === 'failed') return 'failed';
     return 'working';
   }
 
@@ -285,16 +340,17 @@ export class ChildJobMilestoneProjection {
     now: number,
   ): string {
     const row = job.row;
+    if (phase === 'stalled') return 'No progress';
     if (phase === 'working') return row?.state === 'queued' ? 'Starting' : 'Working';
     if (phase === 'waiting') {
       if (wakeAtMs !== null && wakeAtMs <= now) return 'Waking';
       if (row && waitTarget(row) === 'github') return 'Waiting · CI';
       if (waitingOnChildren > 0) return `Waiting · ${ waitingOnChildren } ${ waitingOnChildren === 1 ? 'agent' : 'agents' }`;
-      if (row?.state === 'blocked') return 'Blocked';
+      if (row?.state === 'blocked' || job.result?.item.status === 'blocked') return 'Blocked';
       return 'Waiting';
     }
     if (phase === 'done') return 'Done';
-    if (phase === 'stopped') return 'Stopped';
+    if (phase === 'stopped') return row?.state === 'parked' ? 'Idle' : 'Stopped';
     return 'Failed';
   }
 
@@ -306,14 +362,20 @@ export class ChildJobMilestoneProjection {
     now: number,
   ): string {
     const row = job.row;
+    if (phase === 'stalled') {
+      const detail = (row ? quietDetail(row, now) : '') || row?.stateReason?.trim() || row?.lastCheckinSummary?.trim() || 'Stopped responding';
+      return this.shortenShas(detail);
+    }
     if (phase === 'waiting') {
       if (waitReason) return waitReason;
       if (waitingOnChildren > 0) {
         const latest = row?.lastCheckinSummary?.trim();
         return latest || `Waiting on ${ waitingOnChildren } active ${ waitingOnChildren === 1 ? 'agent' : 'agents' }`;
       }
-      if (row?.state === 'blocked') return (row.stateReason || row.lastCheckinSummary || 'Reported a blocker').trim();
-      return (row?.stateReason || 'Waiting for scheduled check').trim();
+      if (row?.state === 'blocked' || job.result?.item.status === 'blocked') {
+        return this.shortenShas((job.result?.item.outcome || job.reply?.summary || row?.stateReason || row?.lastCheckinSummary || 'Reported a blocker').trim());
+      }
+      return this.shortenShas((row?.stateReason || job.result?.item.outcome || job.reply?.summary || 'Waiting for scheduled check').trim());
     }
     if (phase === 'working') {
       const running = row ? runningDetail(row, now) : undefined;
@@ -323,6 +385,10 @@ export class ChildJobMilestoneProjection {
       if (row?.lastAction?.label) return row.lastAction.label;
       if (row?.stateReason) return row.stateReason;
       return row?.state === 'queued' ? 'Starting…' : 'Working…';
+    }
+    if (phase === 'stopped' && row?.state === 'parked') {
+      const idleSummary = row.lastCheckinSummary?.trim() || row.stateReason?.trim() || 'Idle';
+      return this.shortenShas(idleSummary);
     }
     // Terminal phase: prefer structured result outcome, then reply summary, then check-in/reason.
     const outcome = job.result?.item.outcome?.trim() ||
@@ -344,16 +410,21 @@ export class ChildJobMilestoneProjection {
           ? 'stopped'
           : child.state === 'failed' || child.state === 'lost'
             ? 'failed'
-            : child.state === 'parked' || child.state === 'blocked'
-              ? 'waiting'
-              : 'working';
+            : child.state === 'quiet' && AgentStallClassification.isStalled(child.state, child.runtimeAlive)
+              ? 'stalled'
+              : child.state === 'parked'
+                ? (parkedActivity(child).state === 'waiting' ? 'waiting' : 'stopped')
+                : child.state === 'blocked'
+                  ? 'waiting'
+                  : 'working';
       const step = (
+        (state === 'stalled' ? (quietDetail(child, now) || child.stateReason?.trim() || 'Stopped responding') : undefined) ||
         (state === 'waiting' && child.waitReason ? this.shortenShas(child.waitReason) : undefined) ||
         runningDetail(child, now) ||
         child.lastCheckinSummary?.trim() ||
         child.lastAction?.label ||
         child.stateReason?.trim() ||
-        (state === 'done' ? 'Completed' : state === 'working' ? 'Working…' : 'Waiting')
+        (state === 'done' ? 'Completed' : state === 'working' ? 'Working…' : state === 'stopped' ? 'Idle' : 'Waiting')
       );
       return {
         key:              child.key,
@@ -417,7 +488,11 @@ export class ChildJobMilestoneProjection {
     const normalizedSummary = summary.replace(/\s+/g, ' ').toLowerCase();
 
     if (phase === 'waiting') {
-      const waitTime = this.parseTimestamp(row?.lastActivityAt) ?? startedAtMs;
+      const waitTime = this.parseTimestamp(row?.lastActivityAt) ??
+        job.result?.item.endedAt ??
+        job.result?.message.createdAt ??
+        job.reply?.createdAt ??
+        startedAtMs;
       if (waitingOnChildren > 0) {
         steps.push({
           id:        `${ job.key }:waiting-children`,
@@ -433,12 +508,22 @@ export class ChildJobMilestoneProjection {
           id:        `${ job.key }:waiting`,
           timeMs:    waitTime,
           timeLabel: this.clock(waitTime),
-          label:     row?.state === 'blocked' ? 'Blocked' : 'Waiting',
+          label:     row?.state === 'blocked' || job.result?.item.status === 'blocked' ? 'Blocked' : 'Waiting',
           text:      waitReason || summary,
           sub:       wakeAtMs ? 'Parked via agents/wait' : undefined,
           current:   true,
         });
       }
+    } else if (phase === 'stalled') {
+      const stallTime = this.parseTimestamp(row?.lastActivityAt) ?? startedAtMs;
+      steps.push({
+        id:        `${ job.key }:stalled`,
+        timeMs:    stallTime,
+        timeLabel: this.clock(stallTime),
+        label:     'No progress',
+        text:      summary,
+        current:   true,
+      });
     } else if (phase === 'working') {
       const sameAsLast = lastStep && lastStep.label !== 'Started' &&
         lastStep.text.replace(/\s+/g, ' ').toLowerCase() === normalizedSummary;
@@ -457,7 +542,11 @@ export class ChildJobMilestoneProjection {
       }
     } else {
       const doneTime = endedAtMs ?? this.parseTimestamp(row?.lastActivityAt) ?? startedAtMs;
-      const doneLabel = phase === 'done' ? 'Done' : phase === 'stopped' ? 'Stopped' : 'Failed';
+      const doneLabel = phase === 'done'
+        ? 'Done'
+        : phase === 'stopped'
+          ? (row?.state === 'parked' ? 'Idle' : 'Stopped')
+          : 'Failed';
       steps.push({
         id:        `${ job.key }:terminal`,
         timeMs:    doneTime,
@@ -511,26 +600,28 @@ export class ChildJobMilestoneProjection {
       job.launch?.createdAt ?? null,
       job.history?.checkins[0]?.createdAt ?? null,
       this.parseTimestamp(job.row?.lastActivityAt),
+      job.reply?.createdAt ?? null,
       job.result?.message.createdAt ?? null,
     ].filter((v): v is number => v !== null && Number.isFinite(v));
     return candidates.length ? Math.min(...candidates) : now;
   }
 
   private resolveEndedAt(job: CorrelatedJob, phase: ChildJobMilestonePhase): number | null {
-    if (phase === 'working' || phase === 'waiting') return null;
+    if (phase === 'working' || phase === 'waiting' || phase === 'stalled') return null;
     return this.parseTimestamp(job.row?.endedAt) ??
       job.result?.item.endedAt ??
       job.reply?.createdAt ??
       this.parseTimestamp(job.row?.lastActivityAt);
   }
 
-  private resolveFooter(phase: ChildJobMilestonePhase, stepCount: number, waitingOnChildren: number): string {
+  private resolveFooter(phase: ChildJobMilestonePhase, stepCount: number, waitingOnChildren: number, parkedIdle = false): string {
     if (phase === 'waiting' && waitingOnChildren > 0) {
       return `Manager parked · ${ waitingOnChildren } active ${ waitingOnChildren === 1 ? 'descendant' : 'descendants' } tracked live`;
     }
     if (phase === 'waiting') return 'Single pill updated in place · zero parent chat spam';
+    if (phase === 'stalled') return 'No progress detected · inspect in tray to nudge or stop';
     if (phase === 'working') return 'Active · updates in place on each runtime event';
-    const label = phase === 'done' ? 'Completed' : phase === 'stopped' ? 'Stopped' : 'Failed';
+    const label = phase === 'done' ? 'Completed' : phase === 'stopped' ? (parkedIdle ? 'Idle' : 'Stopped') : 'Failed';
     return `${ label } · ${ stepCount } ${ stepCount === 1 ? 'milestone' : 'milestones' } collapsed in place`;
   }
 

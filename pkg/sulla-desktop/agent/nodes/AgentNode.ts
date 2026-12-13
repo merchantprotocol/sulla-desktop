@@ -219,6 +219,15 @@ export class AgentNode extends BaseNode {
       } catch (error) {
         console.warn('[AgentNode] Failed to emit status_report:', error);
       }
+    } else if (
+      (agentOutcome.status === 'done' || agentOutcome.status === 'blocked')
+      && !isOverheardProtocolTurn(agentResultText)
+    ) {
+      try {
+        await this.wsChatMessage(state, '', 'assistant', 'status_report', { clearStatusReport: true });
+      } catch (error) {
+        console.warn('[AgentNode] Failed to clear status_report:', error);
+      }
     }
 
     // Store outcome on metadata

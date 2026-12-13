@@ -1068,7 +1068,8 @@ export class PersonaAdapter {
       this.seenStatusReports ??= new Set<string>();
       if (!this.seenStatusReports.has(b.id)) {
         this.seenStatusReports.add(b.id);
-        this.controller.setStatusReport((b.content ?? '').trim() || null);
+        const next = b.clearStatusReport ? null : ((b.content ?? '').trim() || null);
+        this.controller.setStatusReport(next);
       }
       return null;
     }

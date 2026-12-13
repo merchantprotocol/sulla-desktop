@@ -20,14 +20,17 @@
       type="button"
       class="mp-head"
       :aria-expanded="isOpen"
-      @click="isOpen = !isOpen"
+      @click="toggleOpen"
     >
       <span
         class="mp-dot"
         :class="milestone.phase"
         aria-hidden="true"
       />
-      <span class="mp-agent">{{ milestone.agent }}</span>
+      <span
+        class="mp-agent"
+        :title="milestone.agent"
+      >{{ milestone.agent }}</span>
       <span
         class="mp-chip"
         :class="milestone.phase"
@@ -98,7 +101,10 @@
                   :class="sw.state"
                   aria-hidden="true"
                 />
-                <span class="mp-subworker-name">{{ sw.name }}</span>
+                <span
+                  class="mp-subworker-name"
+                  :title="sw.name"
+                >{{ sw.name }}</span>
                 <span
                   class="mp-subworker-step"
                   :title="sw.step"
@@ -138,14 +144,31 @@ import { formatCountdown, formatElapsed } from '../../messages/threadActivity';
 
 import type { ChildJobMilestone, ChildJobMilestoneStep, ChildJobMilestoneSubworker } from './ChildJobMilestoneProjection';
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   milestone:     ChildJobMilestone;
   rootThreadId?: string;
+  expanded?:     boolean;
+}>(), {
+  rootThreadId: undefined,
+  expanded:     undefined,
+});
+
+const emit = defineEmits<{
+  toggle: [key: string];
 }>();
 
-const isOpen = ref(false);
+const localOpen = ref(false);
+const isOpen = computed(() => props.expanded !== undefined ? props.expanded : localOpen.value);
 const now = ref(Date.now());
 let timer: ReturnType<typeof setInterval> | null = null;
+
+function toggleOpen(): void {
+  if (props.expanded !== undefined) {
+    emit('toggle', props.milestone.key);
+  } else {
+    localOpen.value = !localOpen.value;
+  }
+}
 
 const needsTick = computed(() => {
   if (props.milestone.phase === 'working') return true;
@@ -175,7 +198,7 @@ function syncTimer(shouldTick: boolean): void {
 
 watch(needsTick, syncTimer, { immediate: true });
 watch(() => props.rootThreadId, () => {
-  isOpen.value = false;
+  localOpen.value = false;
   stopTimer();
   if (needsTick.value) syncTimer(true);
 });
@@ -207,6 +230,9 @@ const countdownBadge = computed<{ text: string; cssClass: string } | null>(() =>
   }
   if (m.phase === 'working') {
     return { text: formatElapsed(Math.max(0, now.value - m.startedAtMs)), cssClass: 'working' };
+  }
+  if (m.phase === 'stalled') {
+    return { text: formatElapsed(Math.max(0, now.value - m.startedAtMs)), cssClass: 'stalled' };
   }
   if (m.endedAtMs && m.endedAtMs >= m.startedAtMs) {
     return { text: formatElapsed(m.endedAtMs - m.startedAtMs), cssClass: m.phase };
@@ -276,7 +302,8 @@ function inspectInTray(): void {
   border-color: var(--border-default);
   background: var(--bg-page);
 }
-.mp.mp-failed {
+.mp.mp-failed,
+.mp.mp-stalled {
   border-color: color-mix(in srgb, var(--status-error) 34%, var(--border-default));
   background: color-mix(in srgb, var(--status-error) 4%, var(--bg-page));
 }
@@ -326,7 +353,8 @@ function inspectInTray(): void {
 .mp-dot.done {
   background: var(--status-success);
 }
-.mp-dot.failed {
+.mp-dot.failed,
+.mp-dot.stalled {
   background: var(--status-error);
 }
 .mp-dot.stopped {
@@ -336,8 +364,12 @@ function inspectInTray(): void {
 .mp-agent {
   font-weight: 650;
   color: var(--text-primary);
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
-  flex: none;
 }
 
 .mp-chip {
@@ -365,7 +397,8 @@ function inspectInTray(): void {
   background: color-mix(in srgb, var(--status-success) 14%, transparent);
   color: var(--status-success);
 }
-.mp-chip.failed {
+.mp-chip.failed,
+.mp-chip.stalled {
   background: color-mix(in srgb, var(--status-error) 14%, transparent);
   color: var(--status-error);
 }
@@ -418,6 +451,7 @@ function inspectInTray(): void {
 }
 .mp-countdown.done,
 .mp-countdown.failed,
+.mp-countdown.stalled,
 .mp-countdown.stopped {
   color: var(--mp-ink-3);
   background: transparent;
@@ -508,7 +542,8 @@ function inspectInTray(): void {
   background: var(--status-success);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--status-success) 16%, transparent);
 }
-.mp-step.is-current .mp-step-node.failed {
+.mp-step.is-current .mp-step-node.failed,
+.mp-step.is-current .mp-step-node.stalled {
   background: var(--status-error);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--status-error) 16%, transparent);
 }
@@ -556,6 +591,11 @@ function inspectInTray(): void {
 .mp-subworker-name {
   font-weight: 600;
   color: var(--text-primary);
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 .mp-subworker-step {

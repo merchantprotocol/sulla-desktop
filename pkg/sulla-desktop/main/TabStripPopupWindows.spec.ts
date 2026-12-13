@@ -210,4 +210,34 @@ describe('native tab strip popups', () => {
     expect(popup.visible).toBe(false);
   });
 
+  it('opens the attention tab-list popup when an item is in the monitoring state', async() => {
+    const owner = opener();
+    const request: TabContextMenuRequest = {
+      requestId: 'attention-monitoring',
+      update:    false,
+      attention: {
+        anchor:  { x: 24, y: 32 },
+        palette: { 'bg-elevated': '#ffffff', 'text-primary': '#111111' },
+        title:   'Active tabs',
+      },
+      items: [
+        { id: 'browser-tab-1', title: 'CI Watcher', reason: 'Heartbeat every 15m', state: 'monitoring' },
+      ],
+    };
+
+    emit('tab-context-menu:show', owner, request);
+    await vi.advanceTimersByTimeAsync(0);
+    const [popup] = popups;
+
+    expect(popup).toBeDefined();
+    expect(popup.visible).toBe(true);
+    expect(popup.webContents.send).toHaveBeenCalledWith('tab-context-menu:data', expect.objectContaining({
+      requestId: 'attention-monitoring',
+      items:     request.items,
+    }));
+
+    emit('tab-context-menu:action', popup, request.requestId, 'attention:browser-tab-1');
+    expect(owner.webContents.send).toHaveBeenCalledExactlyOnceWith('tab-context-menu:selected', request.requestId, 'attention:browser-tab-1');
+    expect(popup.visible).toBe(false);
+  });
 });

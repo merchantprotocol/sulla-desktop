@@ -75,6 +75,8 @@
               <ChildJobMilestonePill
                 :milestone="entry.milestone"
                 :root-thread-id="rootThreadId"
+                :expanded="entry.expanded"
+                @toggle="milestoneExpansion.toggle($event)"
               />
             </div>
             <div
@@ -152,7 +154,7 @@ import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 import AgentBrowserCard from '../browser/AgentBrowserCard.vue';
 import ChildJobMilestonePill from './ChildJobMilestonePill.vue';
-import { ChildJobMilestoneProjection, type StandardTranscriptEntry } from './ChildJobMilestoneProjection';
+import { ChildJobMilestoneExpansionState, ChildJobMilestoneProjection, type StandardTranscriptEntry } from './ChildJobMilestoneProjection';
 import MessageRouter from './MessageRouter.vue';
 import DetailedTimeline from './DetailedTimeline.vue';
 import CitationRow from '../citation/CitationRow.vue';
@@ -194,10 +196,14 @@ const actionToasts = inject(CHAT_ACTION_TOAST_KEY);
 if (!actionToasts) throw new Error('Transcript requires the ChatPage chat action toast controller.');
 const browserExpansion = new InlineBrowserCardExpansionState();
 const browserProjection = new InlineBrowserTranscriptProjection();
+const milestoneExpansion = new ChildJobMilestoneExpansionState();
 const milestoneProjection = new ChildJobMilestoneProjection();
 const rootThreadId = computed(() => controller.thread.value.backendThreadId ?? controller.thread.value.id);
 const chatBrowserSessions = computed(() => browserSessions.forThread(rootThreadId.value));
-watch(rootThreadId, rootId => { void browserSessions.load(rootId); }, { immediate: true });
+watch(rootThreadId, rootId => {
+  milestoneExpansion.sync(rootId);
+  void browserSessions.load(rootId);
+}, { immediate: true });
 watch(chatBrowserSessions, sessions => browserExpansion.sync(sessions, rootThreadId.value), { immediate: true });
 const scroller = ref<HTMLElement | null>(null);
 const dialogue = ref<HTMLElement | null>(null);
@@ -253,7 +259,9 @@ const renderedEntries = computed<StandardTranscriptEntry[]>(() => milestoneProje
     agents: milestoneAgents.value,
     traceHistories: threadAgentActivity?.traceHistories.value,
     messages: transcriptMessages.value,
+    alreadyScoped: Boolean(threadAgentActivity),
   },
+  milestoneExpansion,
 ));
 const replyCitations = computed(() => citationProjection.project(transcriptEntries.value));
 function reportLabelVisible(entry: TranscriptEntry): boolean {
@@ -422,7 +430,7 @@ const standardWindowing = new TranscriptWindowingController<StandardTranscriptEn
   anchorMessageIdOf: entry => (entry.kind === 'browser' || entry.kind === 'milestone') ? undefined : entry.sourceId,
   estimateHeightOf: entry => {
     if (entry.kind === 'browser') return entry.expanded ? 320 : 74;
-    if (entry.kind === 'milestone') return 52;
+    if (entry.kind === 'milestone') return entry.expanded ? 220 : 52;
     if (entry.kind === 'activity') return 36;
     switch (entry.message.kind) {
       case 'user': return 68;
