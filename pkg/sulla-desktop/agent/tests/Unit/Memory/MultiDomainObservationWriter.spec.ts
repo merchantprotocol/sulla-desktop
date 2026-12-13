@@ -72,7 +72,7 @@ class ScopedPostgresClient extends PostgresClient {
 
   override async getClient() {
     const client = await super.getClient();
-    await client.query("SELECT set_config('search_path', format('%I, public', $1), false)", [this.schema]);
+    await client.query("SELECT set_config('search_path', format('%I, public', $1::text), false)", [this.schema]);
     return client;
   }
 }
