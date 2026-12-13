@@ -45,6 +45,8 @@ const row = (state: string, extra: Record<string, unknown> = {}) => ({
   ...extra,
 });
 
+const mountedWrappers: { unmount: () => void }[] = [];
+
 function mountLine(rows: any[], opts: {
   running?:         boolean;
   heartbeat?:       number | { enabled: boolean; intervalMinutes: number | null; nextAt?: number | null; paused?: boolean } | null;
@@ -79,10 +81,14 @@ function mountLine(rows: any[], opts: {
     attachTo: document.body,
     global:   { provide },
   });
+  mountedWrappers.push(wrapper);
   return Object.assign(wrapper, { controller, client, backendThreadId });
 }
 
 afterEach(() => {
+  while (mountedWrappers.length > 0) {
+    mountedWrappers.pop()?.unmount();
+  }
   document.body.innerHTML = '';
   invoke.mockClear();
   vi.useRealTimers();

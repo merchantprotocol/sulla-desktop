@@ -727,4 +727,169 @@ describe('ChildJobMilestonePill component (T2-9..T2-11, BI-1, BI-2)', () => {
     wrapper.unmount();
     controller.dispose();
   });
+
+  it('does not seed a ticking Working pill for a rowless launch-only running subagent_exchange while keeping persisted terminal pills (N1, H1)', async() => {
+    const start = Date.parse('2026-12-13T18:00:00Z');
+    const setIntervalSpy = vi.spyOn(globalThis, 'setInterval');
+    try {
+      const launchOnlyMessage = {
+        id:        asMessageId('launch-only-1'),
+        kind:      'subagent_exchange',
+        createdAt: start,
+        direction: 'to_agent',
+        agentId:   'codex-sol-worker',
+        label:     'Stale Launch Worker',
+        summary:   'Fix flaky test',
+        detail:    'Full brief',
+        status:    'running',
+        jobId:     'job-stale-launch',
+        taskIndex: 0,
+      } as unknown as Message;
+
+      // Pure projector check: rowless launch-only running exchange emits nothing.
+      expect(projector.buildMilestones({
+        rootThreadId: 'thread-root',
+        agents:       [],
+        messages:     [launchOnlyMessage],
+        now:          start + 60_000,
+      })).toEqual([]);
+
+      // Rowless launch + terminal proactive result, rowless from_agent reply, and rowless blocked result STILL render non-ticking pills.
+      const completedLaunch = {
+        id:        asMessageId('launch-done-1'),
+        kind:      'subagent_exchange',
+        createdAt: start + 1_000,
+        direction: 'to_agent',
+        agentId:   'builder',
+        label:     'Completed Worker',
+        summary:   'Implement feature',
+        detail:    'Brief',
+        status:    'running',
+        jobId:     'job-done',
+        taskIndex: 0,
+      } as unknown as Message;
+      const completedResult = {
+        id:        asMessageId('pro-done-1'),
+        kind:      'proactive',
+        createdAt: start + 30_000,
+        headline:  'Background agents finished',
+        body:      'Done.',
+        result:    {
+          items: [{
+            jobId:     'job-done',
+            taskIndex: 0,
+            threadId:  'thread-child-done',
+            label:     'Completed Worker',
+            status:    'completed',
+            endedAt:   start + 30_000,
+            purpose:   'build',
+            verdict:   'Done',
+            tone:      'ok',
+            outcome:   'PR #3795 updated',
+            report:    'Report',
+          }],
+        },
+      } as unknown as Message;
+      const failedReply = {
+        id:        asMessageId('reply-failed-1'),
+        kind:      'subagent_exchange',
+        createdAt: start + 40_000,
+        direction: 'from_agent',
+        agentId:   'builder',
+        label:     'Failed Worker',
+        summary:   'Build failed on lint',
+        detail:    'Lint error',
+        status:    'failed',
+        jobId:     'job-failed',
+        taskIndex: 0,
+      } as unknown as Message;
+      const blockedResult = {
+        id:        asMessageId('pro-blocked-1'),
+        kind:      'proactive',
+        createdAt: start + 50_000,
+        headline:  'Background agent blocked',
+        body:      'Blocked.',
+        result:    {
+          items: [{
+            jobId:     'job-blocked',
+            taskIndex: 0,
+            threadId:  'thread-child-blocked',
+            label:     'Blocked Worker',
+            status:    'blocked',
+            endedAt:   start + 50_000,
+            purpose:   'deploy',
+            verdict:   'Blocked',
+            tone:      'warn',
+            outcome:   'Needs API token',
+            report:    'Report',
+          }],
+        },
+      } as unknown as Message;
+
+      const milestones = projector.buildMilestones({
+        rootThreadId: 'thread-root',
+        agents:       [],
+        messages:     [launchOnlyMessage, completedLaunch, completedResult, failedReply, blockedResult],
+        now:          start + 120_000,
+      });
+      expect(milestones.map(m => ({ jobId: m.jobId, phase: m.phase, chip: m.chip }))).toEqual([
+        { jobId: 'job-done', phase: 'done', chip: 'Done' },
+        { jobId: 'job-failed', phase: 'failed', chip: 'Failed' },
+        { jobId: 'job-blocked', phase: 'waiting', chip: 'Blocked' },
+      ]);
+      expect(milestones.every(m => m.phase !== 'working')).toBe(true);
+      expect(milestones.find(m => m.jobId === 'job-blocked')?.wakeAtMs).toBeNull();
+
+      // Verify none of the persisted rowless pills starts a 1s ticking interval when mounted.
+      setIntervalSpy.mockClear();
+      for (const milestone of milestones) {
+        const pillWrapper = mount(ChildJobMilestonePill, {
+          props: { milestone, rootThreadId: 'thread-root' },
+        });
+        expect(pillWrapper.find('.mp').classes()).not.toContain('mp-working');
+        pillWrapper.unmount();
+      }
+      expect(setIntervalSpy).not.toHaveBeenCalled();
+
+      // Mount in Transcript.vue with empty agents array and confirm no pill for the rowless launch-only job.
+      const prevScrollTo = HTMLElement.prototype.scrollTo;
+      if (typeof prevScrollTo !== 'function') {
+        HTMLElement.prototype.scrollTo = () => {};
+      }
+      const controller = new ChatController();
+      controller.setBackendThreadId('thread-root');
+      controller.appendMessage(launchOnlyMessage);
+      controller.appendMessage(completedLaunch);
+      controller.appendMessage(completedResult);
+      controller.appendMessage(failedReply);
+      controller.appendMessage(blockedResult);
+
+      const wrapper = mount(Transcript, {
+        props:  { reportingLevel: 'info' },
+        global: {
+          provide: {
+            [ChatControllerKey as symbol]:                controller,
+            [AGENT_STATE_CLIENT_KEY as symbol]:           { snapshot: ref({ version: 1, generatedAt: '', rows: [] }) },
+            [INLINE_BROWSER_SESSION_STORE_KEY as symbol]: new InlineBrowserSessionStore({ invoke: () => Promise.resolve([]), on: () => undefined } as any),
+            [CHAT_ACTION_TOAST_KEY as symbol]:            new ChatActionToastController(),
+          },
+        },
+      });
+      await nextTick();
+
+      const pills = wrapper.findAll('.mp');
+      expect(pills).toHaveLength(3);
+      expect(pills.some(pill => pill.classes().includes('mp-working'))).toBe(false);
+      expect(pills.map(pill => pill.find('.mp-agent').text())).toEqual(['Completed Worker', 'Failed Worker', 'Blocked Worker']);
+      expect(pills.map(pill => pill.find('.mp-chip').text())).toEqual(['Done', 'Failed', 'Blocked']);
+
+      wrapper.unmount();
+      controller.dispose();
+      if (typeof prevScrollTo !== 'function') {
+        delete (HTMLElement.prototype as { scrollTo?: unknown }).scrollTo;
+      }
+    } finally {
+      setIntervalSpy.mockRestore();
+    }
+  });
 });

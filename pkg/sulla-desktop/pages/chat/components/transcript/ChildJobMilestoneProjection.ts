@@ -244,9 +244,20 @@ export class ChildJobMilestoneProjection {
 
     const milestones: ChildJobMilestone[] = [];
     for (const job of topLevelByKey.values()) {
+      if (!job.row && !this.hasPersistedTerminalEvidence(job)) continue;
       milestones.push(this.toMilestone(job, now));
     }
     return milestones.sort((a, b) => a.startedAtMs - b.startedAtMs || a.key.localeCompare(b.key));
+  }
+
+  private hasPersistedTerminalEvidence(job: CorrelatedJob): boolean {
+    if (job.result || job.reply) return true;
+    const launchStatus = job.launch?.status as string | undefined;
+    return launchStatus === 'done' ||
+      launchStatus === 'completed' ||
+      launchStatus === 'failed' ||
+      launchStatus === 'stopped' ||
+      launchStatus === 'blocked';
   }
 
   private toMilestone(job: CorrelatedJob, now: number): ChildJobMilestone {
@@ -326,10 +337,14 @@ export class ChildJobMilestoneProjection {
     if (job.reply?.status === 'done') return 'done';
     if (job.reply?.status === 'stopped') return 'stopped';
     if (job.reply?.status === 'failed') return 'failed';
-    if (job.launch?.status === 'done') return 'done';
-    if (job.launch?.status === 'stopped') return 'stopped';
-    if (job.launch?.status === 'failed') return 'failed';
-    return 'working';
+    const launchStatus = job.launch?.status as string | undefined;
+    if (launchStatus === 'done' || launchStatus === 'completed') return 'done';
+    if (launchStatus === 'stopped') return 'stopped';
+    if (launchStatus === 'failed') return 'failed';
+    if (launchStatus === 'blocked') return 'waiting';
+    // Rowless jobs are persisted transcript history and must never fall through to a ticking 'working' pill.
+    if (job.reply) return 'done';
+    return 'stopped';
   }
 
   private resolveChip(

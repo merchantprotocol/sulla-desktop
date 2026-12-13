@@ -297,6 +297,7 @@ const browserActivity = computed(() => {
 const trayId = `ta-tray-${ typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : Math.random().toString(36).slice(2, 10) }`;
 const localNow = ref(Date.now());
 let tickTimer: ReturnType<typeof setInterval> | null = null;
+const flashTimers = new Set<ReturnType<typeof setTimeout>>();
 const open = ref(false);
 const expanded = reactive(new Set<string>());
 const busy = reactive(new Set<string>());
@@ -510,7 +511,11 @@ function clock(iso: string): string {
 function toggle(key: string): void { if (expanded.has(key)) expanded.delete(key); else expanded.add(key); }
 function flash(key: string, text: string): void {
   notice[key] = text;
-  setTimeout(() => { if (notice[key] === text) delete notice[key]; }, 4000);
+  const handle = setTimeout(() => {
+    flashTimers.delete(handle);
+    if (notice[key] === text) delete notice[key];
+  }, 4000);
+  flashTimers.add(handle);
 }
 
 async function message(row: AgentStateRow, text: string): Promise<boolean> {
@@ -607,6 +612,8 @@ onMounted(() => {
 });
 onBeforeUnmount(() => {
   stopTickTimer();
+  for (const handle of flashTimers) clearTimeout(handle);
+  flashTimers.clear();
   window.removeEventListener('click', clearConfirm);
   window.removeEventListener('chat:open-status-tray', onOpenStatusTray);
   if (context.tabId) {
