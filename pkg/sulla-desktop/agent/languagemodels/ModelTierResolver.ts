@@ -48,6 +48,7 @@ const TIER_PATTERNS: Record<ModelTier, RegExp[]> = {
   ],
   powerful: [
     /opus/i,
+    /astra/i,
     /\blarge\b/i,
     /ultra/i,
     /\bpro\b/i,
