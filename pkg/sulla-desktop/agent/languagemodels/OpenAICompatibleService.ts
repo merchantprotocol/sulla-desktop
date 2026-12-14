@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { BaseLanguageModel, type ChatMessage, type NormalizedResponse, type StreamCallbacks, type LLMServiceConfig, FinishReason } from './BaseLanguageModel';
+import { QuotaExceeded } from './failures';
 import { ModelDetectionService } from './ModelDetectionService';
 import { readSSEEvents } from './SSEStreamReader';
 import { providerFetch } from './providerBroker';
@@ -96,8 +97,7 @@ export class OpenAICompatibleService extends BaseLanguageModel {
           const delayMs = nextRetryDelayMs ?? Math.pow(2, attempt - 1) * 1000;
           nextRetryDelayMs = null;
           console.log(`[${ this.constructor.name }] Retry ${ attempt }/${ this.retryCount } after ${ Math.round(delayMs / 1000) }s backoff`);
-          await new Promise(r => setTimeout(r, delayMs));
-          if (options?.signal?.aborted) throw new DOMException('Aborted during retry backoff', 'AbortError');
+          await this.sleepWithAbort(delayMs, options?.signal);
         }
 
         const timeoutMs = options?.timeoutSeconds ? options.timeoutSeconds * 1000 : this.defaultTimeoutMs;
@@ -117,10 +117,15 @@ export class OpenAICompatibleService extends BaseLanguageModel {
         if (!res.ok) {
           const text = await res.text().catch(() => '');
 
-          // 429 with permanent/rolling quota exhaustion — don't retry
+          // 429 with permanent/rolling quota exhaustion — throw typed QuotaExceeded immediately
           if (res.status === 429 && this.isQuotaExhausted429(text)) {
             const parsed = this.parseProviderError(text);
-            throw new Error(`Quota exhausted for ${ this.model }: ${ parsed }`);
+            const retryAfterSeconds = this.parseRetryAfterSeconds(res.headers?.get?.('retry-after'));
+            throw new QuotaExceeded(
+              this.providerId ?? this.config.id,
+              { status: 429, ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}) },
+              `Quota exhausted for ${ this.model }: ${ parsed }`,
+            );
           }
 
           if (res.status === 429 || (res.status >= 500 && res.status < 600)) {
@@ -164,8 +169,11 @@ export class OpenAICompatibleService extends BaseLanguageModel {
           break;
         }
 
-        // Do not retry permanent/rolling quota exhaustion or non-rate-limit 4xx client errors
-        if (err instanceof Error && (err.message.startsWith('Quota exhausted for ') || (/HTTP 4\d\d:/.test(err.message) && !err.message.startsWith('HTTP 429:')))) {
+        // Do not retry aborts, permanent/rolling quota exhaustion, or non-rate-limit 4xx client errors
+        if (options?.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+          break;
+        }
+        if (err instanceof QuotaExceeded || (err instanceof Error && (err.message.startsWith('Quota exhausted for ') || (/HTTP 4\d\d:/.test(err.message) && !err.message.startsWith('HTTP 429:'))))) {
           break;
         }
       }
@@ -178,20 +186,40 @@ export class OpenAICompatibleService extends BaseLanguageModel {
     return /insufficient_quota|free-usage-exhausted|usage-exhausted|quota_exceeded/i.test(text);
   }
 
-  protected parseRetryAfterMs(header: string | null | undefined): number | null {
-    if (!header) return null;
+  protected parseRetryAfterSeconds(header: string | null | undefined): number | undefined {
+    if (!header) return undefined;
     const trimmed = header.trim();
-    if (!trimmed) return null;
+    if (!trimmed) return undefined;
     const seconds = Number(trimmed);
-    if (Number.isFinite(seconds) && seconds > 0) {
-      return Math.min(60_000, Math.max(1_000, Math.ceil(seconds * 1_000)));
-    }
+    if (Number.isFinite(seconds) && seconds > 0) return Math.ceil(seconds);
     const targetMs = Date.parse(trimmed);
     if (Number.isFinite(targetMs)) {
-      const delta = targetMs - Date.now();
-      if (delta > 0) return Math.min(60_000, Math.max(1_000, delta));
+      const deltaSec = Math.ceil((targetMs - Date.now()) / 1_000);
+      if (deltaSec > 0) return deltaSec;
     }
-    return null;
+    return undefined;
+  }
+
+  protected parseRetryAfterMs(header: string | null | undefined): number | null {
+    const seconds = this.parseRetryAfterSeconds(header);
+    if (seconds === undefined) return null;
+    // Cap per-retry sleep at 15s so interactive turns remain responsive and let routing fall back on long waits.
+    return Math.min(15_000, Math.max(1_000, seconds * 1_000));
+  }
+
+  protected sleepWithAbort(delayMs: number, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.reject(new DOMException('Aborted during retry backoff', 'AbortError'));
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(new DOMException('Aborted during retry backoff', 'AbortError'));
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, delayMs);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
   }
 
   // ─────────────────────────────────────────────────────────────
@@ -230,10 +258,7 @@ export class OpenAICompatibleService extends BaseLanguageModel {
           const delayMs = nextRetryDelayMs ?? Math.pow(2, attempt - 1) * 1000;
           nextRetryDelayMs = null;
           console.log(`[${ this.constructor.name }] Stream retry ${ attempt }/${ this.retryCount } after ${ Math.round(delayMs / 1000) }s backoff`);
-          await new Promise(r => setTimeout(r, delayMs));
-          if (options?.signal?.aborted) {
-            throw new DOMException('Aborted during retry backoff', 'AbortError');
-          }
+          await this.sleepWithAbort(delayMs, options?.signal);
         }
 
         const timeoutMs = options?.timeoutSeconds
@@ -255,10 +280,15 @@ export class OpenAICompatibleService extends BaseLanguageModel {
         if (!res.ok) {
           const text = await res.text().catch(() => '');
 
-          // 429 with permanent/rolling quota exhaustion — don't retry, throw immediately
+          // 429 with permanent/rolling quota exhaustion — throw typed QuotaExceeded immediately
           if (res.status === 429 && this.isQuotaExhausted429(text)) {
             const parsed = this.parseProviderError(text);
-            throw new Error(`Quota exhausted for ${ this.model }: ${ parsed }`);
+            const retryAfterSeconds = this.parseRetryAfterSeconds(res.headers?.get?.('retry-after'));
+            throw new QuotaExceeded(
+              this.providerId ?? this.config.id,
+              { status: 429, ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}) },
+              `Quota exhausted for ${ this.model }: ${ parsed }`,
+            );
           }
 
           if (res.status === 429 || (res.status >= 500 && res.status < 600)) {
@@ -276,7 +306,7 @@ export class OpenAICompatibleService extends BaseLanguageModel {
         if (err instanceof Error && err.message.startsWith('HTTP 401:') && attempt === 0) {
           if (await this.refreshCredentials()) continue;
         }
-        if (err instanceof Error && (err.message.startsWith('Quota exhausted for ') || (/HTTP 4\d\d:/.test(err.message) && !err.message.startsWith('HTTP 429:')))) {
+        if (err instanceof QuotaExceeded || (err instanceof Error && (err.message.startsWith('Quota exhausted for ') || (/HTTP 4\d\d:/.test(err.message) && !err.message.startsWith('HTTP 429:'))))) {
           // Preserve the HTTP body for Grok's unsupported-native-tools fallback,
           // and never fall back to non-streaming on quota exhaustion.
           throw err;

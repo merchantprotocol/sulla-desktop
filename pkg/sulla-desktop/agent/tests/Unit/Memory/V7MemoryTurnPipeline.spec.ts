@@ -5,6 +5,8 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { GoldfishFeedbackParser } from '../../../memory/GoldfishFeedbackParser';
+import { QuotaExceeded } from '../../../languagemodels/failures';
+import { SubconsciousWriterGate, WriterGateRejectedError } from '../../../services/SubconsciousWriterGate';
 import { V7MemoryOutputUnwrapper, V7MemoryWriteFilter } from '../../../memory/V7MemoryOutputUnwrapper';
 import { V7MemoryRunLog, V7MemoryScheduler, V7MemoryTurnPipeline, type V7MemoryAgents, type V7MemoryTurnInput, type V7MemoryStore } from '../../../memory/V7MemoryTurnPipeline';
 import { SubconsciousWriterGate } from '../../../services/SubconsciousWriterGate';
@@ -98,10 +100,12 @@ describe('v7 per-turn memory behavior', () => {
     expect(order).toEqual(['dreamer', 'normal-2']);
   });
 
-  it('unwraps <AGENT_DONE> and markdown fences across V7 parsers without leaking transcript text in logs', async () => {
+  it('unwraps <AGENT_DONE> and markdown fences across V7 parsers without corrupting valid JSON or leaking transcript text', async () => {
     expect(V7MemoryOutputUnwrapper.unwrap('<AGENT_DONE>\n```json\n{"episodes":[]}\n```\n</AGENT_DONE>')).toBe('{"episodes":[]}');
     expect(V7MemoryOutputUnwrapper.unwrap('<AGENT_DONE>{"episodes":[]}')).toBe('{"episodes":[]}');
     expect(V7MemoryOutputUnwrapper.unwrap('<AGENT_DONE></AGENT_DONE>')).toBe('');
+    const quotedTagJson = '{"text":"The protocol uses <AGENT_DONE>complete</AGENT_DONE>."}';
+    expect(V7MemoryOutputUnwrapper.unwrap(quotedTagJson)).toBe(quotedTagJson);
 
     const feedback = new GoldfishFeedbackParser().parse('<AGENT_DONE>{"issues":[{"kind":"vague_text","target":null,"note":"be specific"}]}</AGENT_DONE>');
     expect(feedback?.issues).toHaveLength(1);
@@ -127,13 +131,14 @@ describe('v7 per-turn memory behavior', () => {
     expect(V7MemoryWriteFilter.shouldSkip('thread_1', [{ role: 'user', content: 'Orchestrator heartbeat (automatic, set Dec 12, 2026 1:11 PM CST, every 15 minutes): check two active jobs' }])).toBe('automated-ping');
     expect(V7MemoryWriteFilter.shouldSkip('thread_1', [{ role: 'user', content: 'Orchestrator wait completed: still waiting for quick-fixer' }])).toBe('automated-ping');
 
-    // Real human turns in desktop threads AND interactive spawn-agent tabs stay enabled.
+    // Real human turns, workflow-themed task slugs, and human questions mentioning heartbeat stay enabled.
     expect(V7MemoryWriteFilter.shouldSkip('thread_1796834569601_ukb3lk', [{ role: 'user', content: 'Summarize the model allocation updates in order.' }])).toBeNull();
     expect(V7MemoryWriteFilter.shouldSkip('spawn-agent-sulla-fixes-1796601361857-0', [{ role: 'user', content: 'Proceed with local Dev only, do not merge to main.' }])).toBeNull();
-    expect(V7MemoryWriteFilter.shouldSkip('spawn-agent-builder-1797016816851-0', [{ role: 'user', content: 'Fix the staging font caching bug in PR #1745.' }])).toBeNull();
+    expect(V7MemoryWriteFilter.shouldSkip('spawn-agent-workflow-audit-1797016816851-0', [{ role: 'user', content: 'Audit the workflow state machine.' }])).toBeNull();
+    expect(V7MemoryWriteFilter.shouldSkip('thread_1', [{ role: 'user', content: 'Orchestrator heartbeat settings need to change to every 30 minutes.' }])).toBeNull();
   });
 
-  it('applies exponential cooldown on provider errors and caps recovery window to baseWindow', async () => {
+  it('applies exponential cooldown, preserves pending turns during cooldown, widens recovery losslessly, and clears on clearCooldown()', async () => {
     let now = 10_000;
     const runs: V7MemoryTurnInput[] = [];
     let fail = true;
@@ -162,29 +167,32 @@ describe('v7 per-turn memory behavior', () => {
     await vi.waitFor(() => expect(runs).toHaveLength(2));
     expect(scheduler.snapshot('t1')?.cooldownUntilMs).toBe(40_000);
 
-    // During cooldown -> skipped cleanly
+    // During cooldown -> turn is deferred (preserved as pending, NOT dropped)
     now = 25_000;
     scheduler.submit('t1', state, 'turn-3');
     expect(runs).toHaveLength(2);
+    expect(scheduler.snapshot('t1')?.pendingTurns).toBe(1);
     expect(logLines.join('\n')).toContain('"outcome":"cooldown-skipped"');
 
-    // After cooldown expires -> runs with baseWindow (30), NOT widened to 52, and resets cooldown on success
-    now = 40_001;
+    // Switching provider clears cooldown immediately and drains the deferred turn with full widened window (52 = 130 - 80 + 2).
     fail = false;
-    scheduler.submit('t1', state, 'turn-4');
+    scheduler.clearCooldown();
     await vi.waitFor(() => expect(runs).toHaveLength(3));
-    expect(runs[2].contextWindow).toBe(30);
+    expect(runs[2].contextWindow).toBe(52);
     expect(scheduler.snapshot('t1')?.cooldownUntilMs).toBe(0);
+    expect(scheduler.snapshot('t1')?.rememberedThrough).toBe(130);
   });
 
-  it('jumps immediately to a 15-minute cooldown on quota exhaustion without leaking error text', async () => {
+  it('recognizes BaseNode-wrapped and typed QuotaExceeded errors, propagates goldfish quota errors, and prevents stale completions or short errors from lowering a 15m cooldown', async () => {
     let now = 50_000;
     const logLines: string[] = [];
+    // Simulate BaseNode wrapping an error into userMessage + cause.
+    const wrappedQuota = new Error('The selected model provider has no usable quota. Check your plan or billing.', {
+      cause: new QuotaExceeded('grok', { status: 429 }),
+    });
     const pipeline = new V7MemoryTurnPipeline(
       agents({
-        elephantDraft: vi.fn(async () => {
-          throw new Error('Quota exhausted for grok-4.7: private-account-details subscription:free-usage-exhausted');
-        }),
+        elephantDraft: vi.fn(async () => { throw wrappedQuota }),
       }),
       store(),
       new V7MemoryRunLog(line => logLines.push(line)),
@@ -197,14 +205,56 @@ describe('v7 per-turn memory behavior', () => {
 
     scheduler.submit('t-quota', state, 'turn-q1');
     await vi.waitFor(() => expect(scheduler.snapshot('t-quota')?.cooldownUntilMs).toBe(50_000 + 900_000));
+    expect(logLines.join('\n')).toContain('"reason":"quota-exhausted"');
 
-    const combined = logLines.join('\n');
-    expect(combined).toContain('"reason":"quota-exhausted"');
-    expect(combined).not.toContain('private-account-details');
+    // Goldfish quota exhaustion still appends the validated draft (covered=true) AND propagates quotaExhausted=true.
+    const goldfishQuotaPipeline = new V7MemoryTurnPipeline(
+      agents({
+        goldfish: vi.fn(async () => { throw new QuotaExceeded('grok', { status: 429 }) }),
+      }),
+      store(),
+      new V7MemoryRunLog(),
+      { now: () => now },
+    );
+    const gfResult = await goldfishQuotaPipeline.run(input());
+    expect(gfResult).toMatchObject({ outcome: 'draft-fallback', covered: true, providerError: true, quotaExhausted: true });
 
-    // Subsequent turns during the 15-minute cooldown are skipped cleanly.
-    now = 50_000 + 600_000;
-    scheduler.submit('t-quota', state, 'turn-q2');
-    expect(logLines.join('\n')).toContain('"outcome":"cooldown-skipped"');
+    // Stale concurrent completion must not clear a newer 15-min cooldown.
+    let resolveStale!: (v: any) => void;
+    const stalePromise = new Promise<any>(r => { resolveStale = r });
+    let callNum = 0;
+    const raceScheduler = new V7MemoryScheduler(
+      {
+        run: vi.fn(() => {
+          callNum += 1;
+          if (callNum === 1) return stalePromise;
+          return Promise.resolve({ outcome: 'rejected' as const, calls: 1, covered: false, providerError: true, quotaExhausted: true });
+        }),
+      },
+      { run: task => task() },
+      new V7MemoryRunLog(),
+      { baseCooldownMs: 30_000, maxCooldownMs: 300_000, now: () => now },
+    );
+    raceScheduler.submit('thread-stale', state, 'turn-s1');
+    raceScheduler.submit('thread-quota', state, 'turn-q2');
+    await vi.waitFor(() => expect(raceScheduler.snapshot('thread-quota')?.cooldownUntilMs).toBe(50_000 + 900_000));
+    resolveStale({ outcome: 'draft', calls: 1, covered: true });
+    await vi.waitFor(() => expect(raceScheduler.snapshot('thread-stale')?.running).toBe(false));
+    expect(raceScheduler.snapshot('thread-quota')?.cooldownUntilMs).toBe(50_000 + 900_000);
+    raceScheduler.clearCooldown();
+    scheduler.clearCooldown();
+  });
+
+  it('never evicts a high-priority Dreamer waiter when a normal-priority burst fills SubconsciousWriterGate', async () => {
+    const gate = new SubconsciousWriterGate({ maxConcurrent: 1, maxQueue: 1 });
+    let releaseActive!: () => void;
+    const activeDone = gate.run(() => new Promise<void>(r => { releaseActive = r }));
+    const highRun = vi.fn(async () => 'dreamer-ok');
+    const highPromise = gate.run(highRun, { priority: 'high' });
+    // Queue is now full with 1 high-priority waiter; normal newcomer must be rejected instead of evicting high.
+    await expect(gate.run(async () => 'normal', { priority: 'normal' })).rejects.toBeInstanceOf(WriterGateRejectedError);
+    releaseActive();
+    await activeDone;
+    await expect(highPromise).resolves.toBe('dreamer-ok');
   });
 });

@@ -11,18 +11,31 @@ import { latestUserText } from '../utils/latestUserText';
  * fixed-vocabulary codes that never leak transcript content into logs.
  */
 export class V7MemoryOutputUnwrapper {
+  private static readonly AGENT_DONE_ANCHORED = /^<AGENT_DONE>\s*([\s\S]*?)\s*<\/AGENT_DONE>$/i;
   private static readonly AGENT_DONE_COMPLETE = /<AGENT_DONE>([\s\S]*?)<\/AGENT_DONE>/i;
   private static readonly AGENT_DONE_TRUNCATED = /^<AGENT_DONE>\s*([\s\S]*)$/i;
   private static readonly CODE_FENCE = /^```(?:json)?\s*([\s\S]*?)\s*```$/i;
 
   static unwrap(response: string): string {
     let text = response.trim();
-    const complete = V7MemoryOutputUnwrapper.AGENT_DONE_COMPLETE.exec(text);
-    if (complete) {
-      text = complete[1].trim();
+    // Preserve already-valid JSON verbatim so literal <AGENT_DONE> strings inside JSON are never mangled.
+    if (text.startsWith('{') && text.endsWith('}')) {
+      try {
+        JSON.parse(text);
+        return text;
+      } catch { /* fall through to wrapper unwrapping */ }
+    }
+    const anchored = V7MemoryOutputUnwrapper.AGENT_DONE_ANCHORED.exec(text);
+    if (anchored) {
+      text = anchored[1].trim();
     } else {
-      const truncated = V7MemoryOutputUnwrapper.AGENT_DONE_TRUNCATED.exec(text);
-      if (truncated) text = truncated[1].trim();
+      const complete = V7MemoryOutputUnwrapper.AGENT_DONE_COMPLETE.exec(text);
+      if (complete) {
+        text = complete[1].trim();
+      } else {
+        const truncated = V7MemoryOutputUnwrapper.AGENT_DONE_TRUNCATED.exec(text);
+        if (truncated) text = truncated[1].trim();
+      }
     }
     const fenced = V7MemoryOutputUnwrapper.CODE_FENCE.exec(text);
     if (fenced) text = fenced[1].trim();
@@ -55,7 +68,7 @@ export class V7MemoryOutputUnwrapper {
  */
 export class V7MemoryWriteFilter {
   private static readonly WORKFLOW_THREAD_PREFIXES = [
-    'spawn-agent-workflow-',
+    'spawn-agent-workflow-node-',
     'workflow-subwf-',
   ];
 
@@ -64,7 +77,7 @@ export class V7MemoryWriteFilter {
     /^\[parent message from [^\]]+\]\s*(?:\[)?Direct child lifecycle notice/i,
     /^Orphaned child result:/i,
     /^Automatic\s+\d+-minute\s+heartbeat\b/i,
-    /^Orchestrator heartbeat\b/i,
+    /^Orchestrator heartbeat\s*\(automatic\b/i,
     /^Orchestrator wait completed:/i,
   ];
 

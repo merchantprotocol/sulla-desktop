@@ -13,13 +13,14 @@ vi.mock('../../../languagemodels/providerBroker', () => ({
   providerFetch: providerFetchMock,
 }));
 
+import { QuotaExceeded } from '../../../languagemodels/failures';
 import { OpenAICompatibleService } from '../../../languagemodels/OpenAICompatibleService';
 
 class TestOpenAICompatibleService extends OpenAICompatibleService {
   constructor() {
     super({
-      id:           'test-openai-compat',
-      name:         'Test',
+      id:           'grok',
+      name:         'Grok',
       model:        'grok-4.7',
       defaultModel: 'grok-4.7',
       baseUrl:      'https://example.invalid/v1',
@@ -42,6 +43,10 @@ class TestOpenAICompatibleService extends OpenAICompatibleService {
   invokeStreamRequest(messages: any[], options: any = {}) {
     return this.sendStreamRequest(messages, options);
   }
+
+  invokeSleepWithAbort(delayMs: number, signal?: AbortSignal) {
+    return this.sleepWithAbort(delayMs, signal);
+  }
 }
 
 describe('OpenAICompatibleService 429 quota & Retry-After handling', () => {
@@ -58,44 +63,58 @@ describe('OpenAICompatibleService 429 quota & Retry-After handling', () => {
     expect(service.checkQuotaExhausted('{"error":"Rate limit reached, try again in 5s"}')).toBe(false);
   });
 
-  it('parses Retry-After seconds and clamps within 1s..60s', () => {
+  it('parses Retry-After seconds and clamps interactive sleep within 1s..15s', () => {
     expect(service.checkRetryAfter('12')).toBe(12_000);
     expect(service.checkRetryAfter('0.2')).toBe(1_000);
-    expect(service.checkRetryAfter('600')).toBe(60_000);
+    expect(service.checkRetryAfter('600')).toBe(15_000);
     expect(service.checkRetryAfter('')).toBeNull();
     expect(service.checkRetryAfter(null)).toBeNull();
   });
 
-  it('aborts sendRawRequest immediately on quota-exhausted 429 without retrying', async () => {
+  it('aborts sleepWithAbort immediately when signal aborts', async () => {
+    const controller = new AbortController();
+    const pending = service.invokeSleepWithAbort(15_000, controller.signal);
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('aborts sendRawRequest immediately with typed QuotaExceeded and retry-after header', async () => {
     providerFetchMock.mockResolvedValue({
       ok:         false,
       status:     429,
       statusText: 'Too Many Requests',
       text:       async () => '{"code":"subscription:free-usage-exhausted","error":"You have used all included free usage"}',
-      headers:    new Headers(),
+      headers:    new Headers({ 'retry-after': '1800' }),
     });
 
-    await expect(service.invokeRawRequest([{ role: 'user', content: 'hi' }])).rejects.toThrow(/Quota exhausted for grok-4\.7/);
+    const err = await service.invokeRawRequest([{ role: 'user', content: 'hi' }]).catch(e => e);
+    expect(err).toBeInstanceOf(QuotaExceeded);
+    expect(err.message).toMatch(/Quota exhausted for grok-4\.7/);
+    expect((err as QuotaExceeded).retryAfterSeconds).toBe(1800);
+    expect((err as QuotaExceeded).headers?.['retry-after']).toBe('1800');
     expect(providerFetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('throws immediately from sendStreamRequest and chatStream on quota-exhausted 429 without falling back to non-streaming', async () => {
+  it('throws typed QuotaExceeded immediately from sendStreamRequest and chatStream without non-streaming fallback', async () => {
     providerFetchMock.mockResolvedValue({
       ok:         false,
       status:     429,
       statusText: 'Too Many Requests',
       text:       async () => '{"code":"subscription:free-usage-exhausted","error":"You have used all included free usage"}',
-      headers:    new Headers(),
+      headers:    new Headers({ 'retry-after': '900' }),
     });
 
-    await expect(service.invokeStreamRequest([{ role: 'user', content: 'hi' }])).rejects.toThrow(/Quota exhausted for grok-4\.7/);
+    const streamErr = await service.invokeStreamRequest([{ role: 'user', content: 'hi' }]).catch(e => e);
+    expect(streamErr).toBeInstanceOf(QuotaExceeded);
+    expect((streamErr as QuotaExceeded).retryAfterSeconds).toBe(900);
     expect(providerFetchMock).toHaveBeenCalledTimes(1);
 
     providerFetchMock.mockClear();
-    await expect(service.chatStream(
+    const chatErr = await service.chatStream(
       [{ role: 'user', content: 'hi' }],
       { onToken: () => {}, onDone: () => {} },
-    )).rejects.toThrow(/Quota exhausted for grok-4\.7/);
+    ).catch(e => e);
+    expect(chatErr).toBeInstanceOf(QuotaExceeded);
     expect(providerFetchMock).toHaveBeenCalledTimes(1);
   });
 });

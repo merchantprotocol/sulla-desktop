@@ -88,11 +88,18 @@ export class SubconsciousWriterGate {
       if (this.waiters.length >= this.maxQueue) {
         // Evict the oldest normal-priority waiter first so high-priority
         // callers (hourly Dreamer) aren't displaced by per-turn writer bursts.
+        // If only high-priority waiters are queued, reject a normal newcomer rather than evicting high-priority work.
         const evictIndex = this.waiters.findIndex(w => w.priority === 'normal');
-        const index = evictIndex >= 0 ? evictIndex : 0;
-        const [evicted] = this.waiters.splice(index, 1);
-        if (evicted) evicted.reject(new WriterGateRejectedError('dropped', this.now() - evicted.enqueuedAt));
-        else return reject(new WriterGateRejectedError('dropped', 0));
+        if (evictIndex >= 0) {
+          const [evicted] = this.waiters.splice(evictIndex, 1);
+          evicted.reject(new WriterGateRejectedError('dropped', this.now() - evicted.enqueuedAt));
+        } else if (priority === 'normal') {
+          return reject(new WriterGateRejectedError('dropped', 0));
+        } else {
+          const [evicted] = this.waiters.splice(0, 1);
+          if (evicted) evicted.reject(new WriterGateRejectedError('dropped', this.now() - evicted.enqueuedAt));
+          else return reject(new WriterGateRejectedError('dropped', 0));
+        }
       }
       const waiter: Waiter = {
         enqueuedAt: this.now(),

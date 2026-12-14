@@ -25,6 +25,8 @@
  * successful run (capped), so coalescing does not skip turns.
  */
 
+import { QuotaExceeded } from '../languagemodels/failures';
+import { classifyLLMFailure } from '../languagemodels/providerRecovery';
 import { latestUserText } from '../utils/latestUserText';
 
 import { GoldfishFeedbackParser } from './GoldfishFeedbackParser';
@@ -86,14 +88,16 @@ export type V7MemorySequenceOutcome =
   | 'failed';          // the append itself failed
 
 export interface V7MemorySequenceResult {
-  outcome:       V7MemorySequenceOutcome;
-  calls:         number;
+  outcome:        V7MemorySequenceOutcome;
+  calls:          number;
   /** True when the transcript span is covered (written, or legitimately empty). */
-  covered:       boolean;
-  /** True when the sequence failed due to a provider/transport error (e.g. 429). */
+  covered:        boolean;
+  /** True when any stage hit a provider/transport error (e.g. 429). */
   providerError?: boolean;
   /** True when the provider reported quota/usage exhaustion (triggers longer cooldown). */
   quotaExhausted?: boolean;
+  /** Internal scheduler marker when a queued run was re-deferred due to an active cooldown. */
+  deferred?:      boolean;
 }
 
 export interface V7MemoryTurnPipelineOptions {
@@ -165,8 +169,16 @@ export class V7MemoryTurnPipeline {
       calls++;
       const repairFeedback = JSON.stringify({ issues: [{ kind: 'other', target: null, note: `Desktop rejected the draft: ${ draftValidation.reason }` }] });
       const repaired = await this.final(input, draft.value, repairFeedback);
-      if (!repaired) return { outcome: 'rejected', calls, covered: false };
-      return this.append(input, repaired, 'final', calls);
+      if (!repaired.write) {
+        return {
+          outcome: 'rejected',
+          calls,
+          covered: false,
+          ...(repaired.providerError ? { providerError: true } : {}),
+          ...(repaired.quotaExhausted ? { quotaExhausted: true } : {}),
+        };
+      }
+      return this.append(input, repaired.write, 'final', calls);
     }
     this.logStage('elephant-draft', input, draft, this.counts(draftValidation.write));
 
@@ -183,46 +195,69 @@ export class V7MemoryTurnPipeline {
     const feedback = review.outcome === 'ok' ? this.feedbackParser.parse(review.value) : null;
     if (!feedback) {
       this.logStage('goldfish', input, review.outcome === 'ok' ? { ...review, outcome: 'error', reason: 'invalid feedback JSON' } : review);
-      return this.append(input, write, 'draft-fallback', calls);
+      const reviewProviderError = review.outcome === 'error' || review.outcome === 'timeout';
+      return this.append(input, write, 'draft-fallback', calls, {
+        ...(reviewProviderError ? { providerError: true } : {}),
+        ...(review.quotaExhausted ? { quotaExhausted: true } : {}),
+      });
     }
     this.logStage('goldfish', input, review, { issues: feedback.issues.length });
     if (!feedback.issues.length) return this.append(input, write, 'draft', calls);
 
     calls++;
-    const finalWrite = await this.final(input, draftJson, JSON.stringify(feedback));
-    if (!finalWrite || this.isEmpty(finalWrite)) return this.append(input, write, 'draft-fallback', calls);
-    return this.append(input, finalWrite, 'final', calls);
+    const finalResult = await this.final(input, draftJson, JSON.stringify(feedback));
+    if (!finalResult.write || this.isEmpty(finalResult.write)) {
+      return this.append(input, write, 'draft-fallback', calls, {
+        ...(finalResult.providerError ? { providerError: true } : {}),
+        ...(finalResult.quotaExhausted ? { quotaExhausted: true } : {}),
+      });
+    }
+    return this.append(input, finalResult.write, 'final', calls);
   }
 
-  /** elephant-final: one call, validated; null on any failure so the caller falls back. */
-  private async final(input: V7MemoryTurnInput, draftJson: string, feedbackJson: string): Promise<ElephantWrite | null> {
+  /** elephant-final: one call, validated; null write on any failure so the caller falls back while preserving error signals. */
+  private async final(
+    input: V7MemoryTurnInput,
+    draftJson: string,
+    feedbackJson: string,
+  ): Promise<{ write: ElephantWrite | null; providerError: boolean; quotaExhausted: boolean }> {
     const stage = await this.stage('elephant-final', input, this.finalTimeoutMs, abort => this.agents.elephantFinal(input, draftJson, feedbackJson, abort));
     if (!stage.value) {
       this.logStage('elephant-final', input, stage);
-      return null;
+      return {
+        write:          null,
+        providerError:  stage.outcome === 'error' || stage.outcome === 'timeout',
+        quotaExhausted: stage.quotaExhausted === true,
+      };
     }
     const validation = await this.store.validate(stage.value);
     if (!validation.ok) {
       this.logStage('elephant-final', input, { ...stage, outcome: 'error', reason: 'invalid output' }, {
         validationCode: V7MemoryOutputUnwrapper.classifyValidationReason(validation.reason),
       });
-      return null;
+      return { write: null, providerError: false, quotaExhausted: false };
     }
     this.logStage('elephant-final', input, stage, this.counts(validation.write));
-    return validation.write;
+    return { write: validation.write, providerError: false, quotaExhausted: false };
   }
 
-  private async append(input: V7MemoryTurnInput, write: ElephantWrite, outcome: V7MemorySequenceOutcome, calls: number): Promise<V7MemorySequenceResult> {
+  private async append(
+    input: V7MemoryTurnInput,
+    write: ElephantWrite,
+    outcome: V7MemorySequenceOutcome,
+    calls: number,
+    signals: { providerError?: boolean; quotaExhausted?: boolean } = {},
+  ): Promise<V7MemorySequenceResult> {
     try {
       const appended = await this.store.append(write);
       if (!appended.accepted) {
         this.log.write({ agent: 'sequence', thread: input.threadId, turn: input.turnId, ms: 0, outcome: 'append-rejected', reason: 'writer rejected append' });
-        return { outcome: 'failed', calls, covered: false };
+        return { outcome: 'failed', calls, covered: false, ...signals };
       }
-      return { outcome, calls, covered: true };
+      return { outcome, calls, covered: true, ...signals };
     } catch (error) {
       this.log.write({ agent: 'sequence', thread: input.threadId, turn: input.turnId, ms: 0, outcome: 'append-failed', reason: error instanceof Error ? error.name : 'unknown error' });
-      return { outcome: 'failed', calls, covered: false };
+      return { outcome: 'failed', calls, covered: false, ...signals };
     }
   }
 
@@ -274,11 +309,17 @@ export class V7MemoryTurnPipeline {
   }
 
   private static isQuotaError(error: unknown): boolean {
-    if (!error) return false;
-    const name = (error as any)?.name;
-    if (name === 'QuotaExceeded') return true;
-    const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
-    return /quota exhausted|insufficient_quota|free-usage-exhausted|usage-exhausted|quota_exceeded/i.test(message);
+    let current: unknown = error;
+    for (let depth = 0; current && depth < 6; depth++) {
+      if (current instanceof QuotaExceeded) return true;
+      if (classifyLLMFailure(current).kind === 'quota') return true;
+      const message = current instanceof Error ? current.message : typeof current === 'string' ? current : '';
+      if (/quota exhausted|has no usable quota|insufficient_quota|free-usage-exhausted|usage-exhausted|quota_exceeded/i.test(message)) {
+        return true;
+      }
+      current = (current as { cause?: unknown })?.cause;
+    }
+    return false;
   }
 }
 
@@ -303,11 +344,10 @@ interface PendingTurn {
 }
 
 interface ConversationSlot {
-  running:                boolean;
-  pending:                PendingTurn | null;
+  running:           boolean;
+  pending:           PendingTurn | null;
   /** state.messages.length at the start of the last run that covered its span. */
-  rememberedThrough:      number | null;
-  lastRunWasProviderError: boolean;
+  rememberedThrough: number | null;
 }
 
 /**
@@ -329,6 +369,8 @@ export class V7MemoryScheduler {
   private readonly now: () => number;
   private consecutiveProviderErrors = 0;
   private cooldownUntilMs = 0;
+  private cooldownEpoch = 0;
+  private drainTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     private readonly pipeline: Pick<V7MemoryTurnPipeline, 'run'>,
@@ -348,20 +390,24 @@ export class V7MemoryScheduler {
   }
 
   /** Messages the next run must see so no turn since the last covered run is skipped. */
-  windowFor(currentLength: number, rememberedThrough: number | null, capToBase = false): number {
-    if (capToBase || rememberedThrough === null || currentLength <= rememberedThrough) return this.baseWindow;
+  windowFor(currentLength: number, rememberedThrough: number | null): number {
+    if (rememberedThrough === null || currentLength <= rememberedThrough) return this.baseWindow;
     // +2 keeps the exchange just before the new span for context.
     return Math.min(this.maxWindow, Math.max(this.baseWindow, currentLength - rememberedThrough + 2));
   }
 
   /** Called once per completed turn. Never throws; never blocks the caller. */
   submit(threadId: string, state: V7MemoryTurnInput['state'], turnId: string): void {
+    const slot = this.slotFor(threadId);
     const remainingMs = this.cooldownUntilMs - this.now();
     if (remainingMs > 0) {
-      this.log.write({ agent: 'scheduler', thread: threadId, turn: turnId, ms: 0, outcome: 'cooldown-skipped', remainingMs });
+      // Preserve one coalesced pending turn per thread so idle threads are not dropped during outages.
+      const coalescedTurns = (slot.pending?.coalescedTurns ?? 0) + 1;
+      slot.pending = { state, turnId, coalescedTurns };
+      this.scheduleDrain();
+      this.log.write({ agent: 'scheduler', thread: threadId, turn: turnId, ms: 0, outcome: 'cooldown-skipped', deferred: true, remainingMs });
       return;
     }
-    const slot = this.slotFor(threadId);
     if (slot.running) {
       const coalescedTurns = (slot.pending?.coalescedTurns ?? 0) + 1;
       slot.pending = { state, turnId, coalescedTurns };
@@ -369,6 +415,18 @@ export class V7MemoryScheduler {
       return;
     }
     this.start(threadId, slot, { state, turnId, coalescedTurns: 1 });
+  }
+
+  /** Clear active provider cooldown (e.g., when the owner changes Subconscious routing) and drain deferred turns. */
+  clearCooldown(): void {
+    this.cooldownEpoch += 1;
+    this.consecutiveProviderErrors = 0;
+    this.cooldownUntilMs = 0;
+    if (this.drainTimer) {
+      clearTimeout(this.drainTimer);
+      this.drainTimer = null;
+    }
+    this.drainPending();
   }
 
   /** Test/inspection hook. */
@@ -380,49 +438,101 @@ export class V7MemoryScheduler {
   private start(threadId: string, slot: ConversationSlot, turn: PendingTurn): void {
     slot.running = true;
     const queuedAt = this.now();
+    const runEpoch = this.cooldownEpoch;
     let startLength = 0;
-    let truncated = false;
     this.gate.run(() => {
+      // Recheck cooldown after acquiring the writer gate so tasks queued before a quota failure don't fire into it.
+      const remainingMs = this.cooldownUntilMs - this.now();
+      if (remainingMs > 0) {
+        if (!slot.pending) {
+          slot.pending = turn;
+        } else {
+          slot.pending = { ...slot.pending, coalescedTurns: slot.pending.coalescedTurns + turn.coalescedTurns };
+        }
+        this.scheduleDrain();
+        this.log.write({ agent: 'scheduler', thread: threadId, turn: turn.turnId, ms: 0, outcome: 'cooldown-skipped', deferred: true, remainingMs });
+        return Promise.resolve<V7MemorySequenceResult>({ outcome: 'rejected', calls: 0, covered: false, deferred: true });
+      }
       // Read the transcript only once a slot is free: latest wins.
       startLength = turn.state.messages.length;
-      const contextWindow = this.windowFor(startLength, slot.rememberedThrough, slot.lastRunWasProviderError);
-      truncated = !slot.lastRunWasProviderError && slot.rememberedThrough !== null && startLength - slot.rememberedThrough + 2 > contextWindow;
+      const contextWindow = this.windowFor(startLength, slot.rememberedThrough);
+      const truncated = slot.rememberedThrough !== null && startLength - slot.rememberedThrough + 2 > contextWindow;
       if (truncated) this.log.write({ agent: 'scheduler', thread: threadId, turn: turn.turnId, ms: 0, outcome: 'window-capped', uncovered: startLength - (slot.rememberedThrough as number) + 2 - contextWindow });
       // Keep draft/review/final on the same completed transcript span. New
       // messages remain available to the coalesced next run, not this sequence.
       const state = { ...turn.state, messages: [...turn.state.messages], metadata: { ...turn.state.metadata } };
       return this.pipeline.run({ state, threadId, turnId: turn.turnId, contextWindow, coalescedTurns: turn.coalescedTurns });
     }).then((result) => {
+      if (result.deferred) return;
+      if (result.covered) slot.rememberedThrough = startLength;
       if (result.providerError) {
-        slot.lastRunWasProviderError = true;
         this.recordProviderError(result.quotaExhausted === true);
         return;
       }
-      slot.lastRunWasProviderError = false;
-      this.consecutiveProviderErrors = 0;
-      this.cooldownUntilMs = 0;
-      if (result.covered) slot.rememberedThrough = startLength;
+      // Only a run from the current cooldown epoch may clear cooldown; stale concurrent completions must not wipe a newer failure.
+      if (runEpoch === this.cooldownEpoch) {
+        this.consecutiveProviderErrors = 0;
+        this.cooldownUntilMs = 0;
+        if (this.drainTimer) {
+          clearTimeout(this.drainTimer);
+          this.drainTimer = null;
+        }
+      }
     }).catch((error) => {
       const reason = (error as any)?.reason;
       this.log.write({ agent: 'scheduler', thread: threadId, turn: turn.turnId, ms: this.now() - queuedAt, outcome: reason === 'dropped' || reason === 'expired' ? reason : 'failed', reason: reason === 'dropped' || reason === 'expired' ? reason : error instanceof Error ? error.name : 'unknown error' });
     }).finally(() => {
       slot.running = false;
       const next = slot.pending;
-      slot.pending = null;
-      if (next && this.now() >= this.cooldownUntilMs) this.start(threadId, slot, next);
+      if (!next) return;
+      if (this.now() >= this.cooldownUntilMs) {
+        slot.pending = null;
+        this.start(threadId, slot, next);
+      } else {
+        // Keep slot.pending intact until cooldown expires or is cleared.
+        this.scheduleDrain();
+      }
     });
   }
 
   private recordProviderError(quotaExhausted = false): void {
+    this.cooldownEpoch += 1;
     if (quotaExhausted && this.quotaCooldownMs > 0) {
       this.consecutiveProviderErrors += 1;
       this.cooldownUntilMs = Math.max(this.cooldownUntilMs, this.now() + this.quotaCooldownMs);
+      this.scheduleDrain();
       return;
     }
     if (this.baseCooldownMs <= 0) return;
     this.consecutiveProviderErrors += 1;
     const backoff = Math.min(this.maxCooldownMs, this.baseCooldownMs * Math.pow(2, this.consecutiveProviderErrors - 1));
-    this.cooldownUntilMs = this.now() + backoff;
+    this.cooldownUntilMs = Math.max(this.cooldownUntilMs, this.now() + backoff);
+    this.scheduleDrain();
+  }
+
+  private scheduleDrain(): void {
+    const remainingMs = this.cooldownUntilMs - this.now();
+    if (remainingMs <= 0) return;
+    if (this.drainTimer) clearTimeout(this.drainTimer);
+    this.drainTimer = setTimeout(() => {
+      this.drainTimer = null;
+      this.drainPending();
+    }, remainingMs);
+    this.drainTimer.unref?.();
+  }
+
+  private drainPending(): void {
+    if (this.now() < this.cooldownUntilMs) {
+      this.scheduleDrain();
+      return;
+    }
+    for (const [threadId, slot] of this.slots) {
+      if (!slot.running && slot.pending) {
+        const next = slot.pending;
+        slot.pending = null;
+        this.start(threadId, slot, next);
+      }
+    }
   }
 
   private slotFor(threadId: string): ConversationSlot {
@@ -433,7 +543,7 @@ export class V7MemoryScheduler {
       this.slots.set(threadId, slot);
       return slot;
     }
-    slot = { running: false, pending: null, rememberedThrough: null, lastRunWasProviderError: false };
+    slot = { running: false, pending: null, rememberedThrough: null };
     this.slots.set(threadId, slot);
     if (this.slots.size > this.maxTrackedThreads) {
       for (const [key, candidate] of this.slots) {
