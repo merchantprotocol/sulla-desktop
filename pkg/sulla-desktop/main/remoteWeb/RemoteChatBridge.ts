@@ -196,7 +196,7 @@ export class RemoteChatBridge {
       createdAt: Date.now(),
     };
     this.pushLiveMessage(threadId, userMessage);
-    const persistIds = [tab?.chatThreadId, tab?.tabId, threadId].filter((v): v is string => Boolean(v));
+    const persistIds = [threadId, tab?.chatThreadId, tab?.tabId].filter((v): v is string => Boolean(v));
     await this.history.appendUserMessage?.(persistIds, userMessage).catch(() => undefined);
     this.runningThreads.add(threadId);
     this.sleepHold.acquire(`remote-web:${ threadId }`);
