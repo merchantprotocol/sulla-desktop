@@ -5,10 +5,11 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { AgentWorkspaceRemovalGate } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
+import type { SavedWorkspaceRecord } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceSaveTypes';
 import { AgentContainerLifecyclePolicy } from '@pkg/main/agentContainerPrune/AgentContainerLifecyclePolicy';
 import { AgentContainerPruneConfig } from '@pkg/main/agentContainerPrune/AgentContainerPruneConfig';
 import { AgentContainerPruneEligibilityPolicy } from '@pkg/main/agentContainerPrune/AgentContainerPruneEligibilityPolicy';
-import { AgentContainerPruner, type AgentContainerPruneLogger } from '@pkg/main/agentContainerPrune/AgentContainerPruner';
+import { AgentContainerPruner } from '@pkg/main/agentContainerPrune/AgentContainerPruner';
 import { AgentContainerSaveThenRemove } from '@pkg/main/agentContainerPrune/AgentContainerSaveThenRemove';
 import { AgentWorkspaceGitStateReporter } from '@pkg/main/agentContainerPrune/AgentWorkspaceGitStateReporter';
 import type { AgentWorkspaceOwnershipInput } from '@pkg/main/agentContainerPrune/AgentWorkspaceOwnershipResolver';
@@ -29,6 +30,8 @@ const HOUR = 60 * 60 * 1_000;
 const HASH = 'b'.repeat(32);
 const CONTAINER_ID = '0123456789abcdef';
 const JOB_STATE: AgentContainerJobState = { status: 'found', jobStatus: 'failed', taskStatus: 'error' };
+
+type SavedWorkspaceRecordFinder = (persistenceHash: string) => Promise<SavedWorkspaceRecord | null>;
 
 const OLD_GIT_STATE: AgentWorkspaceGitState = {
   version: 1,
@@ -83,9 +86,21 @@ function lifecycleSettings(enabled: boolean): AgentContainerLifecycleSettings {
   };
 }
 
-function createHarness(lifecycleEnabled: boolean | undefined) {
+function savedRecord(savedAtMs: number): SavedWorkspaceRecord {
+  return {
+    persistenceHash: HASH,
+    kind: 'delegated',
+    jobId: 'job-1',
+    taskIndex: 0,
+    repos: [],
+    savedAt: new Date(savedAtMs).toISOString(),
+    reason: 'failed',
+  };
+}
+
+function createHarness(lifecycleEnabled: boolean | undefined, findSavedRecord: SavedWorkspaceRecordFinder = async() => null) {
   const item = container();
-  const logger: AgentContainerPruneLogger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+  const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
   const inventory = {
     listAgentContainers: vi.fn(async() => [item]),
     inspect: vi.fn(async(_id: string) => item),
@@ -117,12 +132,14 @@ function createHarness(lifecycleEnabled: boolean | undefined) {
       referencedByContainer: false,
     }]))),
   };
+  const savedWorkspaceRecords = { find: vi.fn(findSavedRecord) };
   const workspaces = new AgentWorkspaceSweeper({
     directories,
     references: { listWorkspaceReferences: vi.fn(async() => []) },
     owners,
     policy: new AgentWorkspaceRetentionPolicy(0),
     reporter: new AgentWorkspaceGitStateReporter(logger),
+    savedWorkspaceRecords,
     logger,
     now: () => NOW,
   });
@@ -162,7 +179,7 @@ function createHarness(lifecycleEnabled: boolean | undefined) {
     now: () => NOW,
   });
 
-  return { pruner, inventory, directories, save, writeRecord, logger };
+  return { pruner, inventory, directories, save, writeRecord, savedWorkspaceRecords, logger };
 }
 
 describe('AgentWorkspaceSweepPass save-proof guard', () => {
@@ -176,9 +193,9 @@ describe('AgentWorkspaceSweepPass save-proof guard', () => {
     expect(harness.directories.remove).not.toHaveBeenCalled();
     expect(result.workspaces).toMatchObject({
       removed: [],
-      skippedCounts: { 'verified-save-missing': 1 },
+      skippedCounts: { 'saved-record-missing': 1 },
     });
-    expect(harness.logger.warn).toHaveBeenCalledWith(expect.stringContaining('no verified save-then-remove outcome'));
+    expect(harness.logger.warn).toHaveBeenCalledWith(expect.stringContaining('no readable durable saved-workspace record'));
   });
 
   // risk: data loss — the same-pass sweep is permitted only after SaveThenRemove verified and removed the container.
@@ -189,11 +206,76 @@ describe('AgentWorkspaceSweepPass save-proof guard', () => {
 
     expect(harness.save).toHaveBeenCalledTimes(1);
     expect(harness.writeRecord).toHaveBeenCalledTimes(1);
+    expect(harness.savedWorkspaceRecords.find).not.toHaveBeenCalled();
     expect(harness.inventory.removeStopped).toHaveBeenCalledWith(CONTAINER_ID);
     expect(harness.directories.remove).toHaveBeenCalledTimes(1);
     expect(result.workspaces).toMatchObject({
       removed: [{ hash: HASH, gitState: 'unpushed' }],
       skippedCounts: {},
     });
+  });
+
+  // risk: data loss — an earlier verified save must only authorize deletion if it covers the latest workspace contents.
+  it('deletes an earlier-pass workspace when its durable save record is newer than the workspace mtime', async() => {
+    const findSavedRecord = vi.fn(async() => savedRecord(NOW - HOUR));
+    const harness = createHarness(undefined, findSavedRecord);
+
+    const result = await harness.pruner.runScheduledPass();
+
+    expect(findSavedRecord).toHaveBeenCalledWith(HASH);
+    expect(harness.directories.remove).toHaveBeenCalledTimes(1);
+    expect(result.workspaces).toMatchObject({
+      removed: [{ hash: HASH, gitState: 'unpushed' }],
+      skippedCounts: {},
+    });
+  });
+
+  // risk: data loss — stale save evidence must not discard workspace changes made after the save.
+  it('keeps an earlier-pass workspace when its durable save record predates the workspace mtime', async() => {
+    const findSavedRecord = vi.fn(async() => savedRecord(NOW - 3 * HOUR));
+    const harness = createHarness(undefined, findSavedRecord);
+
+    const result = await harness.pruner.runScheduledPass();
+
+    expect(harness.directories.remove).not.toHaveBeenCalled();
+    expect(result.workspaces).toMatchObject({ removed: [], skippedCounts: { 'saved-record-stale': 1 } });
+    expect(harness.logger.warn).toHaveBeenCalledWith(expect.stringContaining('record predates the newest workspace modification'));
+    const staleRecordWarnings = harness.logger.warn.mock.calls.filter(([message]) =>
+      String(message).includes('record predates the newest workspace modification'));
+    expect(staleRecordWarnings).toHaveLength(1);
+  });
+
+  // risk: data loss — absence of a durable save receipt must leave an orphan workspace intact.
+  it('keeps an earlier-pass workspace when no durable save record exists', async() => {
+    const findSavedRecord = vi.fn(async() => null);
+    const harness = createHarness(undefined, findSavedRecord);
+
+    const result = await harness.pruner.runScheduledPass();
+
+    expect(findSavedRecord).toHaveBeenCalledWith(HASH);
+    expect(harness.directories.remove).not.toHaveBeenCalled();
+    expect(result.workspaces).toMatchObject({ removed: [], skippedCounts: { 'saved-record-missing': 1 } });
+    expect(harness.logger.warn).toHaveBeenCalledWith(expect.stringContaining('no readable durable saved-workspace record'));
+    const missingRecordWarnings = harness.logger.warn.mock.calls.filter(([message]) =>
+      String(message).includes('no readable durable saved-workspace record'));
+    expect(missingRecordWarnings).toHaveLength(1);
+  });
+
+  // risk: data loss — a saved-record store read failure must fail closed rather than authorize deletion.
+  it('keeps an earlier-pass workspace when reading its durable save record fails', async() => {
+    const findSavedRecord = vi.fn(async(): Promise<SavedWorkspaceRecord | null> => {
+      throw new Error('record read failed');
+    });
+    const harness = createHarness(undefined, findSavedRecord);
+
+    const result = await harness.pruner.runScheduledPass();
+
+    expect(findSavedRecord).toHaveBeenCalledWith(HASH);
+    expect(harness.directories.remove).not.toHaveBeenCalled();
+    expect(result.workspaces).toMatchObject({ removed: [], skippedCounts: { 'saved-record-read-failed': 1 } });
+    expect(harness.logger.warn).toHaveBeenCalledWith(expect.stringContaining('saved-workspace record could not be read'));
+    const readFailureWarnings = harness.logger.warn.mock.calls.filter(([message]) =>
+      String(message).includes('saved-workspace record could not be read'));
+    expect(readFailureWarnings).toHaveLength(1);
   });
 });

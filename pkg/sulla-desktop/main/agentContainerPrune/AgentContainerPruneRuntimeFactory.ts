@@ -165,12 +165,17 @@ export class AgentContainerPruneRuntimeFactory {
     inventory: AgentContainerInventory,
     hasher: PersistenceKeyHasher,
   ): AgentWorkspaceSweeper {
+    const savedWorkspaceRecords = new AgentWorkspaceSaveRecordStore(
+      path.join(this.userDataPath, AGENT_WORKSPACE_SAVE_RECORD_DIRECTORY),
+    );
+
     return new AgentWorkspaceSweeper({
       directories: new GuestConversationWorkspaceRemover(this.guestScript, this.conversationsRoot),
       references:  inventory,
       owners:      new AgentWorkspaceOwnershipResolver(this.taskThreads(), hasher),
       policy:      new AgentWorkspaceRetentionPolicy(config.retentionMs),
       reporter:    new AgentWorkspaceGitStateReporter(this.logger),
+      savedWorkspaceRecords,
       logger:      this.logger,
     });
   }
