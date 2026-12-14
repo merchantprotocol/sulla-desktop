@@ -52,3 +52,51 @@ export class AgentWorkspaceGitStateReporter {
     return { verdict: 'clean', message };
   }
 }
+
+export type AgentWorkspaceGitStateSaveProofResult =
+  | { proven: true; message: string }
+  | { proven: false; reason: string; message: string };
+
+/**
+ * Decides whether a workspace's `.workspace-git-state.json` receipt proves its work is on GitHub:
+ * a readable receipt without a probe error, at least one repo, every repo with zero dirty files
+ * (git status --porcelain, so untracked files count), zero unpushed commits and an upstream, and
+ * a checkedAt no older than the workspace's newest modification. Anything else is not proof.
+ */
+export class AgentWorkspaceGitStateSaveProof {
+  evaluate(reading: AgentWorkspaceGitStateReading | undefined, newestMtimeMs: number | null): AgentWorkspaceGitStateSaveProofResult {
+    const gitState = reading?.gitState ?? null;
+    if (!gitState) {
+      return reading?.gitStateError
+        ? this.notProven('unreadable', `git-state receipt unreadable (${ reading.gitStateError })`)
+        : this.notProven('missing', 'no .workspace-git-state.json receipt');
+    }
+    if (gitState.error) return this.notProven('unknown', `git-state receipt recorded an error (${ gitState.error })`);
+    if (!gitState.repos.length) return this.notProven('no-repos', 'git-state receipt lists no repos, so nothing proves the work is on GitHub');
+
+    const dirty = gitState.repos.filter(repo => repo.dirtyFiles !== 0);
+    if (dirty.length) return this.notProven('dirty', `git-state receipt has dirty or untracked files in ${ this.paths(dirty) }`);
+    const unpushed = gitState.repos.filter(repo => repo.unpushedCommits !== 0);
+    if (unpushed.length) return this.notProven('unpushed', `git-state receipt has unpushed commits in ${ this.paths(unpushed) }`);
+    const untracked = gitState.repos.filter(repo => !repo.upstream);
+    if (untracked.length) return this.notProven('no-upstream', `git-state receipt has no upstream for ${ this.paths(untracked) }`);
+
+    const checkedAt = gitState.checkedAt;
+    if (newestMtimeMs === null || !Number.isFinite(newestMtimeMs) || newestMtimeMs <= 0) {
+      return this.notProven('stale', 'newest workspace modification time is unknown');
+    }
+    if (!Number.isFinite(checkedAt) || checkedAt <= 0 || checkedAt < newestMtimeMs) {
+      return this.notProven('stale', `git-state receipt checkedAt ${ checkedAt } predates the newest workspace modification ${ newestMtimeMs }`);
+    }
+
+    return { proven: true, message: `clean git-state receipt (${ gitState.repos.length } repos pushed, checkedAt ${ checkedAt })` };
+  }
+
+  private paths(repos: { path: string }[]): string {
+    return repos.map(repo => repo.path).join(', ');
+  }
+
+  private notProven(reason: string, message: string): AgentWorkspaceGitStateSaveProofResult {
+    return { proven: false, reason, message };
+  }
+}

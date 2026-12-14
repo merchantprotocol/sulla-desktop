@@ -22,7 +22,7 @@ import type {
   RemovedAgentWorkspace,
 } from './AgentContainerPruneTypes';
 import type { AgentContainerRemovalOutcome } from './AgentContainerLifecycleTypes';
-import type { AgentWorkspaceGitStateReporter } from './AgentWorkspaceGitStateReporter';
+import type { AgentWorkspaceGitStateReporter, AgentWorkspaceGitStateSaveProof } from './AgentWorkspaceGitStateReporter';
 import type { AgentWorkspaceDelegatedEvidence, AgentWorkspaceOwnership, AgentWorkspaceOwnershipResolver } from './AgentWorkspaceOwnershipResolver';
 import type { AgentWorkspaceRetentionPolicy } from './AgentWorkspaceRetentionPolicy';
 import type { AgentWorkspaceDirectoryPort } from './GuestConversationWorkspaceRemover';
@@ -36,6 +36,8 @@ export interface AgentWorkspaceSweeperDependencies {
   policy: Pick<AgentWorkspaceRetentionPolicy, 'assess'>;
   reporter: AgentWorkspaceGitStateReporter;
   savedWorkspaceRecords?: Pick<SavedWorkspaceLookup, 'find'>;
+  /** Legacy fallback: a clean git-state receipt newer than the last modification proves the work is on GitHub. */
+  gitStateProof?: Pick<AgentWorkspaceGitStateSaveProof, 'evaluate'>;
   logger: AgentContainerPruneLogger;
   now?: () => number;
   maxRemovalsPerPass?: number;
@@ -120,7 +122,8 @@ export class AgentWorkspaceSweepPass {
    * Records a pruned container's identity (its labels die with it) for the batched sweep.
    * A successful save-then-remove outcome proves the workspace may be deleted this pass. A
    * durable save record from an earlier pass also proves it, but only when it covers the latest
-   * workspace modification; a legacy Docker removal or git-state receipt is not save proof.
+   * workspace modification. For legacy workspaces without a record, a clean git-state receipt
+   * checked no earlier than the latest modification is the last proof; a Docker removal alone is not.
    */
   async sweepPrunedContainer(container: AgentContainerInventoryItem, verifiedRemoval?: VerifiedContainerRemoval): Promise<void> {
     const jobId = this.delegatedJobId(container);
@@ -263,7 +266,12 @@ export class AgentWorkspaceSweepPass {
     });
   }
 
-  /** Same-pass save/remove is the fast path; otherwise a durable receipt must cover current data. */
+  /**
+   * Same-pass save/remove is the fast path; otherwise a durable save record must cover current data.
+   * Without one, a clean git-state receipt that covers current data proves the work is on GitHub.
+   * Ownership and container references were already checked by the policy and are re-checked
+   * before removal. A kept workspace logs exactly one line.
+   */
   private async hasVerifiedSaveProof(listing: AgentWorkspaceDirectoryListing): Promise<boolean> {
     if (this.verifiedSavedHashes.has(listing.hash)) return true;
     if (this.remainingBudgetMs() <= 0) {
@@ -271,21 +279,36 @@ export class AgentWorkspaceSweepPass {
       return false;
     }
 
+    const recordFailure = await this.savedRecordFailure(listing);
+    if (!recordFailure) return true;
+
+    const proof = this.dependencies.gitStateProof;
+    if (!proof) {
+      this.increment(recordFailure.reason);
+      this.dependencies.logger.warn(`Kept agent workspace ${ listing.hash }: ${ recordFailure.message }`);
+      return false;
+    }
+
+    const receipt = proof.evaluate(listing, listing.newestShallowMtimeMs);
+    if (receipt.proven) {
+      this.dependencies.logger.info(`Agent workspace ${ listing.hash } may be removed without a saved-workspace record: ${ receipt.message }`);
+      return true;
+    }
+    this.increment(recordFailure.reason);
+    this.increment(`git-state-receipt-${ receipt.reason }`);
+    this.dependencies.logger.warn(`Kept agent workspace ${ listing.hash }: ${ recordFailure.message }; ${ receipt.message }`);
+    return false;
+  }
+
+  /** Undefined when a durable save record covers the newest workspace modification. */
+  private async savedRecordFailure(listing: AgentWorkspaceDirectoryListing): Promise<{ reason: string; message: string } | undefined> {
     let record: Awaited<ReturnType<SavedWorkspaceLookup['find']>> | undefined;
     try {
       record = await this.dependencies.savedWorkspaceRecords?.find(listing.hash);
     } catch {
-      this.increment('saved-record-read-failed');
-      this.dependencies.logger.warn(
-        `Kept agent workspace ${ listing.hash }: saved-workspace record could not be read`,
-      );
-      return false;
+      return { reason: 'saved-record-read-failed', message: 'saved-workspace record could not be read' };
     }
-    if (!record) {
-      this.increment('saved-record-missing');
-      this.dependencies.logger.warn(`Kept agent workspace ${ listing.hash }: no readable durable saved-workspace record`);
-      return false;
-    }
+    if (!record) return { reason: 'saved-record-missing', message: 'no readable durable saved-workspace record' };
 
     const savedAtMs = Date.parse(record.savedAt);
     const newestMtimeMs = listing.newestShallowMtimeMs;
@@ -293,14 +316,10 @@ export class AgentWorkspaceSweepPass {
       newestMtimeMs === null || newestMtimeMs <= 0 || !Number.isFinite(newestMtimeMs) ||
       !Number.isFinite(savedAtMs) || savedAtMs < newestMtimeMs
     ) {
-      this.increment('saved-record-stale');
-      this.dependencies.logger.warn(
-        `Kept agent workspace ${ listing.hash }: saved-workspace record predates the newest workspace modification`,
-      );
-      return false;
+      return { reason: 'saved-record-stale', message: 'saved-workspace record predates the newest workspace modification' };
     }
 
-    return true;
+    return undefined;
   }
 
   /**
