@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { ThreadStateIcons } from './stateIcons.js';
-import { TranscriptFormatter } from './transcript.js';
+import { ThreadStateIcons } from './stateIcons.js?v=23';
+import { TranscriptFormatter } from './transcript.js?v=23';
 
 export class RemoteViewsRenderer {
   constructor(transcript = new TranscriptFormatter(), heartbeat = null) {
@@ -112,7 +112,7 @@ export class RemoteViewsRenderer {
           <button class="btn primary" data-action="run-diagnostics" ${ state.busy ? 'disabled' : '' }>
             ${ state.busy ? 'Checking…' : 'Confirm Tailscale & Sulla' }
           </button>
-          <button class="btn" data-action="refresh-pwa">↻ Refresh App</button>
+          <button class="btn" data-action="refresh-pwa">↻ Refresh App (v23)</button>
         </div>
 
         ${ state.error ? `<div class="error-banner">${ this.escapeHtml(state.error) }</div>` : '' }

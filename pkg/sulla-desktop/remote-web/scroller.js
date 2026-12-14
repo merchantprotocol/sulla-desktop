@@ -23,7 +23,7 @@ export class TranscriptScroller {
     this.viewportBound = true;
     const syncHeight = () => {
       const vv = window.visualViewport;
-      if (!vv) return;
+      if (!vv || !Number.isFinite(vv.height) || vv.height < 200) return;
       document.documentElement.style.setProperty('--vvh', `${ Math.round(vv.height) }px`);
       document.documentElement.classList.toggle('kb-open', vv.height < window.innerHeight - 100);
       window.scrollTo(0, 0);

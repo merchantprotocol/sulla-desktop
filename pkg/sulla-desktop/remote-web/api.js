@@ -148,10 +148,10 @@ export class RemoteApiClient {
       }
       if ('serviceWorker' in navigator) {
         const regs = await navigator.serviceWorker.getRegistrations();
-        await Promise.all(regs.map(r => r.update().catch(() => undefined)));
+        await Promise.all(regs.map(r => r.unregister().catch(() => undefined)));
       }
     } finally {
-      window.location.reload();
+      window.location.replace(`/?r=${ Date.now() }`);
     }
   }
 

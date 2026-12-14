@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-const CACHE_NAME = 'sulla-remote-shell-v22';
-const SHELL_ASSETS = ['/', '/index.html', '/styles.css', '/api.js', '/decisions.js', '/heartbeat.js', '/scroller.js', '/stateIcons.js', '/sync.js', '/transcript.js', '/views.js', '/app.js', '/icon-180.png', '/icon-192.png', '/icon-512.png', '/manifest.webmanifest'];
+const CACHE_NAME = 'sulla-remote-shell-v23';
+const SHELL_ASSETS = ['/', '/index.html', '/styles.css?v=23', '/api.js?v=23', '/decisions.js?v=23', '/heartbeat.js?v=23', '/scroller.js?v=23', '/stateIcons.js?v=23', '/sync.js?v=23', '/transcript.js?v=23', '/views.js?v=23', '/app.js?v=23', '/icon-180.png', '/icon-192.png', '/icon-512.png', '/manifest.webmanifest'];
 
 class RemotePwaServiceWorker {
   register(scope) {
@@ -28,7 +28,7 @@ class RemotePwaServiceWorker {
         return;
       }
       event.respondWith(
-        fetch(event.request)
+        fetch(event.request, { cache: 'no-store' })
           .then((response) => {
             if (response.ok && url.origin === scope.location.origin) {
               const copy = response.clone();

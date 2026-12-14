@@ -189,7 +189,7 @@ export class RemoteAccessServer {
       etag:       true,
       maxAge:     0,
       setHeaders: (res, filePath) => {
-        if (filePath.endsWith('sw.js') || filePath.endsWith('index.html')) {
+        if (filePath.endsWith('sw.js') || filePath.endsWith('index.html') || filePath.endsWith('.js') || filePath.endsWith('.css')) {
           res.setHeader('Cache-Control', 'no-cache');
         }
       },
