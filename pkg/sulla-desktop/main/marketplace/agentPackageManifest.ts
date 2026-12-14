@@ -37,6 +37,7 @@ export function readAgentPackage(files: Record<string, string>, slug: string): {
         ...(exactModel ? { provider: value.provider, model: value.model } : {}),
         ...(value.modelSlot === undefined ? {} : { modelSlot: value.modelSlot }),
         ...(value.modelChoice === undefined ? {} : { modelChoice: value.modelChoice }),
+        ...(value.models === undefined ? {} : { models: value.models }),
         ...(typeof value.enabled === 'boolean' ? { enabled: value.enabled } : {}),
         ...(typeof value.agentAwareness === 'boolean' ? { agentAwareness: value.agentAwareness } : {}),
         ...(value.runLocation === undefined ? {} : { runLocation: value.runLocation }),
@@ -59,6 +60,58 @@ export function readAgentPackage(files: Record<string, string>, slug: string): {
       ...(value.models !== undefined ? { models: value.models } : {}),
       config: value.config ?? {}, promptFiles: {}, directory },
   });
+}
+
+/** Runtime-only row values that the sulla/v3 export manifest does not carry. */
+export interface ConfigYamlRuntimeFields {
+  runLocation?: 'vm' | 'container';
+  modelSlot?: string | null;
+}
+
+/**
+ * Serialize a sulla/v3 agent manifest into the canonical config.yaml package layout that
+ * readAgentPackage() reads back: config.yaml carries every field, Markdown siblings carry prompts.
+ */
+export function configYamlAgentPackage(manifest: Record<string, any>, runtime: ConfigYamlRuntimeFields = {}): Record<string, string> {
+  const metadata = manifest.metadata ?? {};
+  const spec = manifest.spec ?? {};
+  const directory = spec.directory ?? {};
+  const { removedFromEditor: _removed, ...baseConfig } = (spec.config && typeof spec.config === 'object' && !Array.isArray(spec.config)) ? spec.config : {} as Record<string, unknown>;
+  const defined = (entries: Record<string, unknown>) => Object.fromEntries(Object.entries(entries).filter(([, value]) => value !== undefined));
+  const config = {
+    ...baseConfig,
+    ...defined({
+      name:          metadata.title,
+      description:   metadata.description ?? '',
+      version:       metadata.version,
+      enabled:       spec.enabled,
+      agentAwareness: spec.agentAwareness,
+      provider:      spec.provider,
+      model:         spec.model,
+      modelSlot:     runtime.modelSlot ?? spec.modelSlot,
+      modelChoice:   spec.modelChoice,
+      models:        spec.models,
+      runLocation:   runtime.runLocation ?? spec.runLocation,
+      tools:         spec.tools ?? [],
+      skills:        spec.skills ?? [],
+      routines:      spec.routines ?? [],
+      whenToCall:    directory.whenToCall ?? '',
+      whenNotToCall: directory.whenNotToCall ?? '',
+      send:          directory.send ?? '',
+      returns:       directory.returns ?? '',
+      costTier:      directory.costTier ?? null,
+      canCall:       directory.canCall ?? [],
+      frontDoor:     directory.frontDoor,
+    }),
+  };
+  const promptFiles = Object.fromEntries(Object.entries(spec.promptFiles ?? {})
+    .filter(([name, value]) => !name.includes('/') && name.endsWith('.md') && name !== 'environment.md' && typeof value === 'string')) as Record<string, string>;
+  const files: Record<string, string> = { ...promptFiles };
+  if (files['prompt.md'] === undefined && typeof spec.prompt === 'string') files['prompt.md'] = spec.prompt;
+  if (files['soul.md'] === undefined && typeof spec.soul === 'string' && spec.soul) files['soul.md'] = spec.soul;
+  if (files['goals.md'] === undefined && typeof spec.goals === 'string' && spec.goals) files['goals.md'] = spec.goals;
+  files['config.yaml'] = yaml.stringify(config);
+  return files;
 }
 
 function legacyDirectoryFields(value: Record<string, any>): Record<string, any> {
