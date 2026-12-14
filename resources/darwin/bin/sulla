@@ -6,16 +6,28 @@
 # MCP call:      sulla <account_id>/mcp/<tool> '<json>'
 # Bare tool:     sulla <tool_name> '<json>'
 
-# Load defaults from environment file; existing env vars win.
-if [ -f /etc/sulla-env ]; then
+# A workflow VM exec gets only its per-run manager credential. Do not load the
+# guest-wide Desktop API bearer for this mode; run calls go through manager's
+# /internal/tools gate, which revalidates the run and issues one-tool scopes.
+WORKFLOW_RUN=0
+if [ -n "${SULLA_WORKFLOW_RUN_TOKEN:-}" ]; then WORKFLOW_RUN=1; fi
+if [ "$WORKFLOW_RUN" = 1 ]; then
+  unset SULLA_API_TOKEN SULLA_MCP_SESSION_TOKEN SULLA_TOOL_SESSION SULLA_CONTAINER_CLI
+fi
+
+# Load defaults from environment file; existing env vars win. Workflow mode
+# deliberately skips this file so it cannot fall back to the Desktop bearer.
+if [ "$WORKFLOW_RUN" = 0 ] && [ -f /etc/sulla-env ]; then
   [ -z "$SULLA_API_TOKEN" ] || _existing_token="$SULLA_API_TOKEN"
   [ -z "$SULLA_HOST" ]      || _existing_host="$SULLA_HOST"
   [ -z "$SULLA_TOOL_API_URL" ] || _existing_tool_api_url="$SULLA_TOOL_API_URL"
+  [ -z "$SULLA_API_PORT" ]  || _existing_api_port="$SULLA_API_PORT"
   . /etc/sulla-env
   [ -n "$_existing_token" ] && SULLA_API_TOKEN="$_existing_token"
   [ -n "$_existing_host" ]  && SULLA_HOST="$_existing_host"
   [ -n "$_existing_tool_api_url" ] && SULLA_TOOL_API_URL="$_existing_tool_api_url"
-  unset _existing_token _existing_host _existing_tool_api_url
+  [ -n "$_existing_api_port" ] && SULLA_API_PORT="$_existing_api_port"
+  unset _existing_token _existing_host _existing_tool_api_url _existing_api_port
   export SULLA_API_TOKEN SULLA_HOST SULLA_TOOL_API_URL
 fi
 
@@ -51,7 +63,7 @@ fi
 # return_result, contracts). Some agent shells don't pass it down — Codex's
 # exec kernel drops it on resumed turns — so take it from the nearest
 # ancestor process that has it (the agent process itself always does).
-if [ -z "$SULLA_TOOL_SESSION" ] && [ -r "/proc/$$/status" ]; then
+if [ "$WORKFLOW_RUN" != 1 ] && [ -z "$SULLA_TOOL_SESSION" ] && [ -r "/proc/$$/status" ]; then
   _p=$PPID; _n=0
   while [ -n "$_p" ] && [ "$_p" -gt 1 ] && [ "$_n" -lt 25 ]; do
     _s=$(tr '\0' '\n' < "/proc/$_p/environ" 2>/dev/null | sed -n 's/^SULLA_TOOL_SESSION=//p' | head -n 1)
@@ -60,7 +72,7 @@ if [ -z "$SULLA_TOOL_SESSION" ] && [ -r "/proc/$$/status" ]; then
   done
   unset _p _n _s
 fi
-if [ "${SULLA_CONTAINER_CLI:-}" = 1 ]; then
+if [ "$WORKFLOW_RUN" != 1 ] && [ "${SULLA_CONTAINER_CLI:-}" = 1 ]; then
   . /usr/local/libexec/sulla-secret-env.sh || exit 77
   load_sulla_tool_session /run/secrets/sulla-agent &&
     load_sulla_api_token /run/secrets/sulla-agent || { echo "No current lease for this tool session" >&2; exit 77; }
@@ -87,6 +99,34 @@ fi
 tool_api_curl() {
   _path="$1"
   shift
+  if [ "$WORKFLOW_RUN" = 1 ]; then
+    _manager_url="${SULLA_WORKFLOW_MANAGER_URL:-http://127.0.0.1:30122}"
+    _manager_url="${_manager_url%/}"
+    _workflow_token="$SULLA_WORKFLOW_RUN_TOKEN"
+    unset SULLA_WORKFLOW_RUN_TOKEN
+    case "$_workflow_token" in
+      ''|*[!A-Za-z0-9_-]*) printf '%s\n' 'Invalid workflow run credential.' >&2; return 77 ;;
+    esac
+    [ "${#_workflow_token}" -eq 43 ] || { printf '%s\n' 'Invalid workflow run credential.' >&2; return 77; }
+    case "$_manager_url" in
+      http://127.0.0.1:*)
+        _manager_port="${_manager_url##*:}"
+        case "$_manager_port" in ''|*[!0-9]*) printf '%s\n' 'Workflow manager URL must use loopback and a numeric port.' >&2; return 77 ;; esac
+        ;;
+      *) printf '%s\n' 'Workflow manager URL must use loopback HTTP.' >&2; return 77 ;;
+    esac
+    # Send the bearer through a pipe, never argv, environment or a file.
+    if [ "$BODY_FROM_STDIN" = 1 ]; then
+      exec 4<&0
+      printf 'Authorization: Bearer %s\n' "$_workflow_token" | curl -q --noproxy '*' --max-time 120 --header @- "$@" "${_manager_url}${_path}"
+      _curl_status=$?
+      exec 4<&-
+      return "$_curl_status"
+    fi
+    printf 'Authorization: Bearer %s\n' "$_workflow_token" | curl -q --noproxy '*' --max-time 120 --header @- "$@" "${_manager_url}${_path}"
+    return $?
+  fi
+
   if [ "$LOCAL_DESKTOP" = 1 ]; then
     case "$desktop_pid" in ''|0*|*[!0-9]*) desktop_pid='' ;; esac
     if [ -z "$SULLA_TOOL_API_URL" ] || [ -z "$desktop_pid" ] || ! kill -0 "$desktop_pid" 2>/dev/null ||
@@ -118,7 +158,12 @@ AUTH
   elif [ -S "$SOCKET" ]; then
     exec curl --unix-socket "$SOCKET" "$@" "http://localhost${_path}"
   else
-    exec curl "$@" "http://${SULLA_HOST}:3000${_path}"
+    # Desktop may not own 3000 on the Mac; /etc/sulla-env publishes its real
+    # port as SULLA_API_PORT. Anything that is not a valid port keeps 3000.
+    _api_port="${SULLA_API_PORT:-3000}"
+    case "$_api_port" in ''|0*|*[!0-9]*|??????*) _api_port=3000 ;; esac
+    [ "$_api_port" -le 65535 ] || _api_port=3000
+    exec curl "$@" "http://${SULLA_HOST}:${_api_port}${_path}"
   fi
 }
 
@@ -142,6 +187,18 @@ is_tool_category() {
 # for the live category list so new categories surface without needing a
 # CLI rebuild.
 if [ -z "$FIRST" ] || [ "$FIRST" = "--help" ] || [ "$FIRST" = "-h" ] || [ "$FIRST" = "help" ]; then
+  if [ "$WORKFLOW_RUN" = 1 ]; then
+    cat <<'HELP'
+sulla — workflow run CLI
+
+Usage:
+  sulla <category>/<tool> '<json>'
+
+Calls are authorized by the active workflow run through its manager. Live tool
+catalog and proxy/MCP discovery are not available in this run-scoped mode.
+HELP
+    exit 0
+  fi
   _help_url="/v1/tools/help"
   _live=$(tool_api_curl "$_help_url" -fsS --max-time 2 2>/dev/null)
   if [ "$?" = 69 ] && [ "$LOCAL_DESKTOP" = 1 ]; then printf '%s\n' 'Sulla Desktop is not running. Start it and retry.' >&2; exit 69; fi
@@ -171,6 +228,10 @@ HELP
   exit 0
 # sulla <category> --help  (e.g. sulla bridge --help)
 elif [ "$BODY" = "--help" ] || [ "$BODY" = "-h" ]; then
+  if [ "$WORKFLOW_RUN" = 1 ]; then
+    printf '%s\n' 'Workflow run mode supports tool calls only; catalog discovery is unavailable.' >&2
+    exit 2
+  fi
   METHOD="GET"
   URL="/v1/tools/help/${FIRST}"
   BODY=""
@@ -186,11 +247,32 @@ else
   elif [ -n "$BODY_FROM_STDIN" ]; then
     DATA_FLAG="--data-binary"
     DATA_ARG='@-'
+    if [ "$WORKFLOW_RUN" = 1 ]; then DATA_ARG='@/dev/fd/4'; fi
   else
     DATA_ARG="$BODY"
   fi
 
-  case "$FIRST" in
+  if [ "$WORKFLOW_RUN" = 1 ]; then
+    case "$FIRST" in
+      */*/*|*[!A-Za-z0-9_/-]*)
+        printf '%s\n' 'Workflow run mode accepts only category/tool calls.' >&2
+        exit 2
+        ;;
+      */*)
+        PART1="${FIRST%%/*}"
+        PART2="${FIRST#*/}"
+        if [ -z "$PART1" ] || [ -z "$PART2" ]; then
+          printf '%s\n' 'Workflow run mode accepts only category/tool calls.' >&2
+          exit 2
+        fi
+        URL="/internal/tools/${PART1}/${PART2}"
+        ;;
+      *)
+        printf '%s\n' 'Workflow run mode requires category/tool syntax.' >&2
+        exit 2
+        ;;
+    esac
+  else case "$FIRST" in
     */mcp/*)
       # MCP tool: account_id/mcp/tool_name
       ACCOUNT="${FIRST%%/mcp/*}"
@@ -223,17 +305,22 @@ else
       fi
       ;;
   esac
+  fi
 fi
 
 # ── Execute ──────────────────────────────────────────────────────
 set -- -s
 if [ "$LOCAL_DESKTOP" = 1 ]; then
   set -- -sS --fail-with-body
+elif [ "$WORKFLOW_RUN" = 1 ]; then
+  set -- -sS --fail-with-body
 fi
 if [ "$METHOD" = "POST" ]; then
   set -- "$@" -X POST \
     -H "Content-Type: application/json" \
-    -H "X-Sulla-Tool-Session: ${SULLA_TOOL_SESSION:-}" \
     "$DATA_FLAG" "$DATA_ARG"
+  if [ "$WORKFLOW_RUN" != 1 ]; then
+    set -- "$@" -H "X-Sulla-Tool-Session: ${SULLA_TOOL_SESSION:-}"
+  fi
 fi
 tool_api_curl "$URL" "$@"
