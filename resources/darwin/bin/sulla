@@ -21,11 +21,13 @@ if [ "$WORKFLOW_RUN" = 0 ] && [ -f /etc/sulla-env ]; then
   [ -z "$SULLA_API_TOKEN" ] || _existing_token="$SULLA_API_TOKEN"
   [ -z "$SULLA_HOST" ]      || _existing_host="$SULLA_HOST"
   [ -z "$SULLA_TOOL_API_URL" ] || _existing_tool_api_url="$SULLA_TOOL_API_URL"
+  [ -z "$SULLA_API_PORT" ]  || _existing_api_port="$SULLA_API_PORT"
   . /etc/sulla-env
   [ -n "$_existing_token" ] && SULLA_API_TOKEN="$_existing_token"
   [ -n "$_existing_host" ]  && SULLA_HOST="$_existing_host"
   [ -n "$_existing_tool_api_url" ] && SULLA_TOOL_API_URL="$_existing_tool_api_url"
-  unset _existing_token _existing_host _existing_tool_api_url
+  [ -n "$_existing_api_port" ] && SULLA_API_PORT="$_existing_api_port"
+  unset _existing_token _existing_host _existing_tool_api_url _existing_api_port
   export SULLA_API_TOKEN SULLA_HOST SULLA_TOOL_API_URL
 fi
 
@@ -116,7 +118,7 @@ tool_api_curl() {
     # Send the bearer through a pipe, never argv, environment or a file.
     if [ "$BODY_FROM_STDIN" = 1 ]; then
       exec 4<&0
-      printf 'Authorization: Bearer %s\n' "$_workflow_token" | curl -q --noproxy '*' --max-time 120 --header @- "$@" "${_manager_url}${_path}" 4<&4
+      printf 'Authorization: Bearer %s\n' "$_workflow_token" | curl -q --noproxy '*' --max-time 120 --header @- "$@" "${_manager_url}${_path}"
       _curl_status=$?
       exec 4<&-
       return "$_curl_status"
@@ -156,7 +158,12 @@ AUTH
   elif [ -S "$SOCKET" ]; then
     exec curl --unix-socket "$SOCKET" "$@" "http://localhost${_path}"
   else
-    exec curl "$@" "http://${SULLA_HOST}:3000${_path}"
+    # Desktop may not own 3000 on the Mac; /etc/sulla-env publishes its real
+    # port as SULLA_API_PORT. Anything that is not a valid port keeps 3000.
+    _api_port="${SULLA_API_PORT:-3000}"
+    case "$_api_port" in ''|0*|*[!0-9]*|??????*) _api_port=3000 ;; esac
+    [ "$_api_port" -le 65535 ] || _api_port=3000
+    exec curl "$@" "http://${SULLA_HOST}:${_api_port}${_path}"
   fi
 }
 

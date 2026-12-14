@@ -86,6 +86,12 @@ export class ExecWorker extends BaseTool {
     // Prepend cd if a working directory was requested
     let finalCommand = cwd ? `cd ${ cwd } && ${ command }` : command;
 
+    // Only the authenticated tool API binds a runner credential, and only for a
+    // workflow-manager VM exec call (see chatCompletionsServer). When the
+    // manager is down, WorkflowSchedulerService's in-process fallback runs
+    // workflows inside Desktop and calls this tool directly: there is no run
+    // credential, so the command takes the existing path below and the guest
+    // CLI keeps using the guest-wide /etc/sulla-env bearer, as before.
     if (workflowRunnerCredential) {
       // The workflow runner secret enters the guest over stdin, never argv or a file.
       // Shell children (including Python subprocesses) inherit it as an environment variable.

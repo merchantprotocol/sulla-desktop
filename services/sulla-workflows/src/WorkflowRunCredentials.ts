@@ -12,7 +12,20 @@ import type { WorkflowRunnerIdentity, WorkflowRunTokenRepository } from './Repos
 export { PostgresWorkflowRunTokenRepository } from './Repositories/WorkflowRunTokenRepository.js';
 export type { WorkflowRunnerIdentity, WorkflowRunTokenRepository } from './Repositories/WorkflowRunTokenRepository.js';
 
+export interface ToolCapabilityOptions {
+  /** Capability lifetime; defaults to {@link WorkflowRunCredentials.TOOL_CAPABILITY_TTL_SECONDS}. */
+  ttlSeconds?: number;
+}
+
 export class WorkflowRunCredentials {
+  /** Default lifetime of a per-call tool capability (unchanged from before VM exec support). */
+  static readonly TOOL_CAPABILITY_TTL_SECONDS = 3600;
+  /**
+   * A VM exec call also carries the runner credential, and the gateway bounds
+   * that request to 120 seconds, so its capability lives no longer than the call.
+   */
+  static readonly VM_EXEC_CAPABILITY_TTL_SECONDS = 120;
+
   constructor(
     private readonly repository: WorkflowRunTokenRepository,
     private readonly capabilitySigningKey: string | Buffer,
@@ -34,7 +47,7 @@ export class WorkflowRunCredentials {
       : Promise.resolve(null);
   }
 
-  issueToolCapability(identity: WorkflowRunnerIdentity, scope: string): string {
+  issueToolCapability(identity: WorkflowRunnerIdentity, scope: string, options: ToolCapabilityOptions = {}): string {
     if (!this.capabilitySigningKey) throw new Error('Workflow manager requires SULLA_CAPABILITY_SIGNING_KEY or SULLA_API_TOKEN');
     return issueCapabilityToken({
       sub:                   identity.subject,
@@ -42,9 +55,7 @@ export class WorkflowRunCredentials {
       agent_id:              `workflow:${ identity.executionId }`,
       workflow_execution_id: identity.executionId,
       scopes:                [scope],
-      // The gateway request itself is bounded to 120 seconds; keep its
-      // downstream capability no longer-lived than that one tool call.
-      expiresInSeconds:      120,
+      expiresInSeconds:      options.ttlSeconds ?? WorkflowRunCredentials.TOOL_CAPABILITY_TTL_SECONDS,
     }, this.capabilitySigningKey, 'sulla-workflow-manager');
   }
 

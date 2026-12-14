@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { ToolRequestArguments } from '../../../packages/runtime-protocol/src/toolRequestArguments.js';
+
 import { WorkflowRunCredentials } from './WorkflowRunCredentials.js';
 
 export class WorkflowToolGateway {
@@ -16,9 +18,13 @@ export class WorkflowToolGateway {
     const runner = await this.credentials.authenticateRunner(runnerCredential);
     if (!runner) return null;
 
-    const capability = this.credentials.issueToolCapability(runner, `${ category }/${ tool }`);
-    const args = input && typeof input === 'object' && !Array.isArray(input) ? input as Record<string, unknown> : undefined;
-    const isVmExec = category === 'meta' && tool === 'exec' && args?.target === 'vm';
+    // Read arguments exactly as the Desktop tool API will (it unwraps a lone
+    // `{ params: {...} }` envelope), so both call shapes get the same decision.
+    const args = ToolRequestArguments.normalize(input);
+    const isVmExec = category === 'meta' && tool === 'exec' && args.target === 'vm';
+    const capability = this.credentials.issueToolCapability(runner, `${ category }/${ tool }`, {
+      ttlSeconds: isVmExec ? WorkflowRunCredentials.VM_EXEC_CAPABILITY_TTL_SECONDS : WorkflowRunCredentials.TOOL_CAPABILITY_TTL_SECONDS,
+    });
     return this.request(`${ this.toolApiUrl }/v1/tools/internal/${ encodeURIComponent(category) }/${ encodeURIComponent(tool) }/call`, {
       method:  'POST',
       headers: {
