@@ -25,4 +25,4 @@ images:
   - { name: sulla-python-runtime, source: ghcr.io/merchantprotocol/sulla-python-runtime:latest }
   - { name: sulla-shell-runtime, source: ghcr.io/merchantprotocol/sulla-shell-runtime:latest }
   - { name: sulla-node-runtime, source: ghcr.io/merchantprotocol/sulla-node-runtime:latest }
-  - { name: sulla-agent, source: ghcr.io/merchantprotocol/sulla-agent:sha-3e9c03b8750a97ec4b7ed841046e613e7870e980, onDemand: true }
+  - { name: sulla-agent, source: ghcr.io/merchantprotocol/sulla-agent:sha-97a2497d23f0de2320924de8e9a7bce560c17394, onDemand: true }
