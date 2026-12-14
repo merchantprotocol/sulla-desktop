@@ -7,7 +7,7 @@
 <script setup lang="ts">
 /**
  * Preferences → AI models. Approved mockup: Projects/sulla-desktop/mockups/model-routing.
- * Defaults → Models for each role (ledger) → Agents → More routing settings (Subconscious agents, routing, request settings).
+ * Defaults → Models for each role (ledger, including Subconscious) → Agents → More routing settings (routing trace, request settings).
  */
 import { onBeforeUnmount, onMounted, ref } from 'vue';
 
@@ -122,15 +122,13 @@ function save(patch: Patch) {
   saveTimer = setTimeout(() => { void flushPendingSave().catch(() => undefined) }, 300);
 }
 
-function setList(key: 'agentsList' | 'subconsciousList', rows: RoutingRow[]) {
+function setList(key: 'agentsList', rows: RoutingRow[]) {
   if (!state.value) return;
   state.value[key] = rows;
   const patch: Patch = { [key]: rows };
-  if (key === 'agentsList') {
-    // Classes that follow provider order re-sort with the Agents list, so the saved order is the order Sulla tries.
-    const classes = applyFollowOrder(state.value);
-    if (MODEL_CLASSES.some(c => !sameModels(classes[c], state.value!.classes[c]))) { state.value.classes = classes; patch.classes = classes; }
-  }
+  // Classes that follow provider order re-sort with the Agents list, so the saved order is the order Sulla tries.
+  const classes = applyFollowOrder(state.value);
+  if (MODEL_CLASSES.some(c => !sameModels(classes[c], state.value!.classes[c]))) { state.value.classes = classes; patch.classes = classes; }
   save(patch);
 }
 function saveLanes(patch: Pick<ModelRoutingState, 'classes' | 'followProviderOrder' | 'neverUse'>) {
@@ -155,7 +153,7 @@ async function updateCli(row: import('@pkg/backend/providerCliUpdates').Provider
     updatingCli.value = '';
   }
 }
-async function reset(section: 'agents' | 'subconscious' | 'classes', modelClass?: ModelClass) {
+async function reset(section: 'agents' | 'classes', modelClass?: ModelClass) {
   if (!state.value) return;
   error.value = '';
   try {
@@ -164,8 +162,7 @@ async function reset(section: 'agents' | 'subconscious' | 'classes', modelClass?
       stateRefresh.apply(next);
       flashSaved();
       toast(section === 'agents' ? 'Agents are back to the default: subscriptions first, then API keys, then on this Mac, each on its strongest class.'
-        : section === 'subconscious' ? 'Subconscious is back to the default: on this Mac first, then the cheapest online providers, all on Fast.'
-          : `${ modelClass ? modelClass[0].toUpperCase() + modelClass.slice(1) : 'Every class' } is back on the recommended models, in provider order.`);
+        : `${ modelClass ? modelClass[0].toUpperCase() + modelClass.slice(1) : 'Every class' } is back on the recommended models, in provider order.`);
     });
   } catch (e) {
     showError(e instanceof Error ? e.message : String(e));

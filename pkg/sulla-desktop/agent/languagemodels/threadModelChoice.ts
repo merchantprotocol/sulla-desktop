@@ -3,14 +3,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { MODEL_CLASSES, type AgentModelChoice } from './modelRoutingTypes';
+import { AGENT_MODEL_CLASSES, type AgentModelChoice } from './modelRoutingTypes';
 
-/** True when `value` is a well-formed AgentModelChoice (list, a known class, or a provider + model pin). */
+/** True when `value` is a well-formed AgentModelChoice (list, a known interactive class, or a provider + model pin). */
 export function isAgentModelChoice(value: unknown): value is AgentModelChoice {
   const v = value as Record<string, unknown> | null | undefined;
   if (!v || typeof v !== 'object') return false;
   if (v.mode === 'list') return true;
-  if (v.mode === 'class') return MODEL_CLASSES.includes(v.class as any);
+  if (v.mode === 'class') return AGENT_MODEL_CLASSES.includes(v.class as any);
   return (v.effort === undefined || (typeof v.effort === 'string' && /^[a-z]{2,10}$/.test(v.effort))) && v.mode === 'pin' && typeof v.provider === 'string' && !!v.provider.trim() && typeof v.model === 'string' && !!v.model.trim();
 }
 

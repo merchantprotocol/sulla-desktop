@@ -10,6 +10,7 @@
  * and trace on the page comes from one source.
  */
 
+import { effectiveEffort, isPairBlocked } from '@pkg/agent/languagemodels/modelCatalogRules';
 import {
   AGENT_MODEL_CLASSES, MODEL_CLASSES, type AgentModelChoice, type ClassModel, type ModelClass, type ModelRoutingState, type RoutingProviderInfo, type RoutingRow,
 } from '@pkg/agent/languagemodels/modelRoutingTypes';
@@ -262,43 +263,71 @@ export interface ListTrace { steps: TraceStep[]; chosen?: TraceStep; next?: Trac
  * provider hits a limit (other rows of the same provider would be cooling down too).
  */
 export function traceRoute(state: ModelRoutingState, list: RoutingListKey, now = Date.now()): ListTrace {
+  const traceModels = (models: readonly ClassModel[], cls: ModelClass): ListTrace => {
+    const steps: TraceStep[] = []; const waits: TraceStep[] = []; let chosen: TraceStep | undefined; let next: TraceStep | undefined;
+    for (const [index, model] of models.entries()) {
+      const row: RoutingRow = { provider: model.provider, class: cls, enabled: true };
+      const provider = findProvider(state, model.provider);
+      const blocked = isPairBlocked(state.neverUse ?? [], model.provider, model.model, effectiveEffort(model, provider?.models ?? []));
+      const a = availability(state, model.provider, now);
+      if (chosen) {
+        if (!blocked && a.ok && model.provider !== chosen.row.provider) { next = { index, row, model, kind: 'use', why: '' }; break; }
+        continue;
+      }
+      if (blocked) {
+        steps.push({ index, row, model, kind: 'off', why: 'Blocked by never-use list' }); continue;
+      }
+      if (!a.ok) {
+        const step: TraceStep = { index, row, model, kind: a.kind === 'cool' ? 'cool' : a.kind === 'err' ? 'err' : 'off', why: a.why ?? '' };
+        steps.push(step); if (step.kind === 'cool') waits.push(step); continue;
+      }
+      chosen = { index, row, model, kind: 'use', why: '' }; steps.push(chosen);
+    }
+    return { steps, chosen, next, waits };
+  };
+
+  const traceListRows = (rows: readonly RoutingRow[]): ListTrace => {
+    const steps: TraceStep[] = []; const waits: TraceStep[] = []; let chosen: TraceStep | undefined; let next: TraceStep | undefined;
+    for (const [index, row] of rows.entries()) {
+      const model = resolvedModel(state, row);
+      const provider = findProvider(state, row.provider);
+      const blocked = !!model && isPairBlocked(state.neverUse ?? [], model.provider, model.model, effectiveEffort(model, provider?.models ?? []));
+      const a = availability(state, row.provider, now);
+      if (chosen) {
+        if (row.enabled && model && !blocked && a.ok && row.provider !== chosen.row.provider) { next = { index, row, model, kind: 'use', why: '' }; break; }
+        continue;
+      }
+      if (!row.enabled) { steps.push({ index, row, model, kind: 'off', why: 'Turned off' }); continue; }
+      if (!model) { steps.push({ index, row, kind: 'missing', why: `No ${ CLASS_LABELS[row.class] } model` }); continue; }
+      if (blocked) { steps.push({ index, row, model, kind: 'off', why: 'Blocked by never-use list' }); continue; }
+      if (!a.ok) {
+        const step: TraceStep = { index, row, model, kind: a.kind === 'cool' ? 'cool' : a.kind === 'err' ? 'err' : 'off', why: a.why ?? '' };
+        steps.push(step); if (step.kind === 'cool') waits.push(step); continue;
+      }
+      chosen = { index, row, model, kind: 'use', why: '' }; steps.push(chosen);
+    }
+    return { steps, chosen, next, waits };
+  };
+
   if (list === 'subconscious') {
     const lane = orderedClassModels(state, 'subconscious');
     if (lane.length) {
-      const steps: TraceStep[] = []; const waits: TraceStep[] = []; let chosen: TraceStep | undefined; let next: TraceStep | undefined;
-      for (const [index, model] of lane.entries()) {
-        const row: RoutingRow = { provider: model.provider, class: 'subconscious', enabled: true };
-        const a = availability(state, model.provider, now);
-        if (chosen) {
-          if (a.ok && model.provider !== chosen.row.provider) { next = { index, row, model, kind: 'use', why: '' }; break; }
-          continue;
-        }
-        if (!a.ok) {
-          const step: TraceStep = { index, row, model, kind: a.kind === 'cool' ? 'cool' : a.kind === 'err' ? 'err' : 'off', why: a.why ?? '' };
-          steps.push(step); if (step.kind === 'cool') waits.push(step); continue;
-        }
-        chosen = { index, row, model, kind: 'use', why: '' }; steps.push(chosen);
-      }
-      return { steps, chosen, next, waits };
+      const laneTrace = traceModels(lane, 'subconscious');
+      if (laneTrace.chosen || laneTrace.waits.length) return laneTrace;
     }
+    if (state.subconsciousList.length) {
+      const legacyTrace = traceListRows(state.subconsciousList);
+      if (legacyTrace.chosen || legacyTrace.waits.length) return legacyTrace;
+    }
+    for (const fbClass of fallbackChain('subconscious').slice(1)) {
+      const fbModels = orderedClassModels(state, fbClass);
+      if (!fbModels.length) continue;
+      const fbTrace = traceModels(fbModels, fbClass);
+      if (fbTrace.chosen || fbTrace.waits.length) return fbTrace;
+    }
+    return lane.length ? traceModels(lane, 'subconscious') : traceListRows(state.subconsciousList);
   }
-  const rows = list === 'agents' ? state.agentsList : state.subconsciousList;
-  const steps: TraceStep[] = []; const waits: TraceStep[] = []; let chosen: TraceStep | undefined; let next: TraceStep | undefined;
-  for (const [index, row] of rows.entries()) {
-    const model = resolvedModel(state, row); const a = availability(state, row.provider, now);
-    if (chosen) {
-      if (row.enabled && model && a.ok && row.provider !== chosen.row.provider) { next = { index, row, model, kind: 'use', why: '' }; break; }
-      continue;
-    }
-    if (!row.enabled) { steps.push({ index, row, model, kind: 'off', why: 'Turned off' }); continue; }
-    if (!model) { steps.push({ index, row, kind: 'missing', why: `No ${ CLASS_LABELS[row.class] } model` }); continue; }
-    if (!a.ok) {
-      const step: TraceStep = { index, row, model, kind: a.kind === 'cool' ? 'cool' : a.kind === 'err' ? 'err' : 'off', why: a.why ?? '' };
-      steps.push(step); if (step.kind === 'cool') waits.push(step); continue;
-    }
-    chosen = { index, row, model, kind: 'use', why: '' }; steps.push(chosen);
-  }
-  return { steps, chosen, next, waits };
+  return traceListRows(state.agentsList);
 }
 
 export interface ClassStep { model: ClassModel; kind: 'use' | 'cool' | 'err' | 'off'; why: string }

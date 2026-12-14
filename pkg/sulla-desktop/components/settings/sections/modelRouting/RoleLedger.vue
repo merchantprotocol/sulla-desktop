@@ -282,7 +282,15 @@ function sourceText(c: ModelClass, i: number): string {
         v-if="!lines(c).length"
         class="ld-grid ld-line ld-empty"
       >
-        <span /><span class="ld-empty-t">No connected providers. Agents use another role.</span>
+        <span />
+        <span
+          v-if="c === 'subconscious' && addable(c).length"
+          class="ld-empty-t"
+        >No dedicated Subconscious models set — falls back to existing background settings or Fast. Use + Add to set an explicit order.</span>
+        <span
+          v-else
+          class="ld-empty-t"
+        >No connected providers. Agents use another role.</span>
       </p>
 
       <div class="ld-role-rows" :aria-label="`${CLASS_LABELS[c]} provider order`">

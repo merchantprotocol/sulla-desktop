@@ -164,4 +164,26 @@ describe('top-level Subconscious role lane routing', () => {
       { provider: 'anthropic', model: 'next' },
     ]);
   });
+
+  it('falls through stale disconnected legacy rows and blocked subconscious lane entries to runnable fast/standard models', async () => {
+    const staleLegacyState: EditableState = {
+      ...state,
+      subconsciousList: [{ provider: 'openai', class: 'standard', enabled: true }],
+      classes: {
+        ...state.classes,
+        subconscious: [{ provider: 'openai', model: 'top' }],
+        fast:         [{ provider: 'anthropic', model: 'next' }],
+      },
+    };
+    vi.spyOn(SullaSettingsModel, 'get').mockImplementation(async (key: string, fallback: any) => key === 'modelRouting' ? staleLegacyState : fallback);
+    const partialConnected = new ModelRouter(() => ({
+      getAvailableProviders: async () => [
+        { id: 'openai', connected: false },
+        { id: 'anthropic', connected: true },
+      ],
+      getModelsForProvider: async (id: string) => [{ id: id === 'openai' ? 'top' : 'next' }],
+    }));
+    expect(await partialConnected.resolve('subconscious')).toEqual([{ provider: 'anthropic', model: 'next' }]);
+    expect(() => partialConnected.validatePatch({ agentsList: [{ provider: 'anthropic', class: 'subconscious', enabled: true }] })).toThrow(/Unknown model class/);
+  });
 });

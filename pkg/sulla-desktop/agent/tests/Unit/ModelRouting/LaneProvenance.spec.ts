@@ -5,6 +5,8 @@
 
 import { describe, expect, it } from 'vitest';
 
+import { AgentModelCategoryPolicy } from '@pkg/agent/languagemodels/AgentModelCategoryPolicy';
+import { isAgentModelChoice } from '@pkg/agent/languagemodels/threadModelChoice';
 import { chipHealth, provenanceText, usedBy, visibleRoles } from '@pkg/components/settings/sections/modelRouting/laneLogic';
 import { traceRoute } from '@pkg/components/settings/sections/modelRouting/routingLogic';
 import { AGENT_MODEL_CLASSES } from '@pkg/agent/languagemodels/modelRoutingTypes';
@@ -53,5 +55,21 @@ describe('chip health is honest about what Sulla can verify', () => {
       neverUse: [],
     }, 'subconscious');
     expect(trace.chosen?.model).toEqual({ provider: 'codex', model: 'gpt-5.6-luna' });
+
+    // Trace mirrors runtime fallback to fast when subconscious lane is blocked by neverUse.
+    const fallbackTrace = traceRoute({
+      providers: [{ id: 'codex', name: 'OpenAI Codex', connected: true, local: false, subscription: true, status: 'ready', coolingUntil: null, lastError: null, models: [{ id: 'gpt-5.6-luna', label: 'GPT-5.6 Luna' }, { id: 'gpt-6-sol', label: 'GPT-6 Sol' }] }],
+      agentsList: [],
+      subconsciousList: [],
+      classes: { frontier: [], standard: [], fast: [{ provider: 'codex', model: 'gpt-6-sol' }], coding: [], subconscious: [{ provider: 'codex', model: 'gpt-5.6-luna' }], local: [] },
+      followProviderOrder: { frontier: false, standard: false, fast: false, coding: false, subconscious: false, local: false },
+      neverUse: [{ provider: 'codex', model: 'gpt-5.6-luna', effort: 'any' }],
+    }, 'subconscious');
+    expect(fallbackTrace.chosen?.model).toEqual({ provider: 'codex', model: 'gpt-6-sol' });
+
+    // Interactive validators reject 'subconscious' and preserve legacy slot/model mapping.
+    expect(isAgentModelChoice({ mode: 'class', class: 'subconscious' })).toBe(false);
+    expect(new AgentModelCategoryPolicy().resolve({ slot: 'subconscious' })).toEqual({ mode: 'class', class: 'fast' });
+    expect(new AgentModelCategoryPolicy().resolve({ model: 'subconscious' })).toEqual({ mode: 'class', class: 'standard' });
   });
 });

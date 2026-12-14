@@ -9,7 +9,7 @@ import { PROVIDER_FACTORIES } from './index';
 import { candidateKey, cleanAgentModelTiers, tierEntries, type AgentModelTiers } from './agentModelTiers';
 import { applyRules, compareCatalogs, effectiveEffort, isPairBlocked } from './modelCatalogRules';
 import { LiveProviderSnapshot, type LiveProviderMap } from './LiveProviderSnapshot';
-import { MODEL_CLASSES, type AgentModelChoice, type ClassModel, type EditableRoutingState, type ModelCatalogReport, type ModelClass, type RoutingModelInfo, type RoutingProviderInfo, type RoutingRow } from './modelRoutingTypes';
+import { AGENT_MODEL_CLASSES, MODEL_CLASSES, type AgentModelChoice, type ClassModel, type EditableRoutingState, type ModelCatalogReport, type ModelClass, type RoutingModelInfo, type RoutingProviderInfo, type RoutingRow } from './modelRoutingTypes';
 import { classifyLLMFailure, redactLLMFailureMessage } from './providerRecovery';
 import { copyWorkerBindings, fileOwnedBinding } from './workerModelBindings';
 import type { WorkerInheritanceChoices, WorkerModelBinding } from './workerModelBindings';
@@ -191,12 +191,12 @@ export class ModelRouter {
 
   validatePatch(patch: Partial<EditableState>): void {
     const providers = new Set(providerOrder);
-    const validateRows = (rows?: RoutingRow[]) => rows?.forEach(row => {
+    const validateRows = (rows: RoutingRow[] | undefined, allowedClasses: readonly ModelClass[]) => rows?.forEach(row => {
       if (!providers.has(row.provider)) throw new Error(`Unknown model provider: ${row.provider}`);
-      if (!MODEL_CLASSES.includes(row.class)) throw new Error(`Unknown model class: ${row.class}`);
+      if (!allowedClasses.includes(row.class)) throw new Error(`Unknown model class: ${row.class}`);
       if (row.class === 'local' && !localProviders.has(row.provider)) throw new Error(`Provider ${row.provider} cannot use the local class`);
     });
-    validateRows(patch.agentsList); validateRows(patch.subconsciousList);
+    validateRows(patch.agentsList, AGENT_MODEL_CLASSES); validateRows(patch.subconsciousList, MODEL_CLASSES);
     if (patch.classes) for (const [cls, models] of Object.entries(patch.classes)) {
       if (!MODEL_CLASSES.includes(cls as ModelClass)) throw new Error(`Unknown model class: ${cls}`);
       for (const item of models || []) {
@@ -570,45 +570,65 @@ export class ModelRouter {
     // Rules pick from the live lists; never-use models are skipped everywhere except an explicit pin above.
     const liveModels = new Map([...live].map(([id, p]) => [id, p.models] as const));
     const classes = applyRules(state.classes, liveModels, state.neverUse).classes;
-    // A list row uses its provider's first model in the row's own class. If that class has no model for the
-    // provider the row is skipped: it never silently changes class. Subconscious routes directly from the
-    // top-level Subconscious lane when configured, falling back to legacy subconsciousList rows and then the
-    // subconscious class fallback chain (fast → standard → frontier).
-    const source = choice.mode === 'class'
-      ? classWithFallback(classes, choice.class)
-      : target === 'subconscious'
-        ? (classes.subconscious.length
-          ? classes.subconscious
-          : (() => {
-            const fromList = state.subconsciousList
-              .filter(row => row.enabled)
-              .flatMap(row => classes[row.class].filter(item => item.provider === row.provider).slice(0, 1));
-            return fromList.length ? fromList : classWithFallback(classes, 'subconscious');
-          })())
-        : state.agentsList.filter(row => row.enabled).flatMap(row => classes[row.class].filter(item => item.provider === row.provider).slice(0, 1));
     // Every connected provider stays in the result. Backed-off providers keep their relative order but move
     // behind the healthy ones, so they are still tried as a last resort instead of producing "no provider".
     if (!previewState) await this.loadHealth();
-    const now = Date.now(); const healthy: ModelCandidate[] = []; const backedOff: ModelCandidate[] = []; const skipped: string[] = [];
-    for (let item of source) {
-      const provider = live.get(item.provider);
-      // Discovery is advisory; unknown status still enters authenticated execution.
-      if (!provider?.connected && !provider?.connectionUnknown) continue;
-      const advertised = provider?.models.find(model => model.id === item.model);
-      if (!advertised) continue;
-      // One provider's missing or outdated CLI must not sink the whole list: record why and try the next row.
-      const incompatible = await this.clientCompatibility.assertClient(item.provider, advertised).then(() => undefined, (error: unknown) => redactLLMFailureMessage(error));
-      if (incompatible) {
-        skipped.push(`${ item.provider }/${ item.model }: ${ incompatible }`);
-        console.warn(`[ModelRouter] skipped ${ item.provider }/${ item.model }: ${ incompatible }`);
-        continue;
+    const now = Date.now();
+    const skipped: string[] = [];
+    const evaluate = async (items: readonly ClassModel[]): Promise<{ healthy: ModelCandidate[]; backedOff: ModelCandidate[] }> => {
+      const healthy: ModelCandidate[] = []; const backedOff: ModelCandidate[] = [];
+      for (let item of items) {
+        const provider = live.get(item.provider);
+        // Discovery is advisory; unknown status still enters authenticated execution.
+        if (!provider?.connected && !provider?.connectionUnknown) continue;
+        const advertised = provider?.models.find(model => model.id === item.model);
+        if (!advertised) continue;
+        // One provider's missing or outdated CLI must not sink the whole list: record why and try the next row.
+        const incompatible = await this.clientCompatibility.assertClient(item.provider, advertised).then(() => undefined, (error: unknown) => redactLLMFailureMessage(error));
+        if (incompatible) {
+          skipped.push(`${ item.provider }/${ item.model }: ${ incompatible }`);
+          console.warn(`[ModelRouter] skipped ${ item.provider }/${ item.model }: ${ incompatible }`);
+          continue;
+        }
+        // A never-use pair is skipped whole: that model is never run at that effort.
+        if (isPairBlocked(state.neverUse, item.provider, item.model, effectiveEffort(item, provider?.models ?? []))) continue;
+        item = { provider: item.provider, model: item.model, ...(item.effort ? { effort: item.effort } : {}) };
+        if ([...healthy, ...backedOff].some(x => x.provider === item.provider && x.model === item.model)) continue;
+        (this.backedOff(item.provider, now) ? backedOff : healthy).push(item);
       }
-      // A never-use pair is skipped whole: that model is never run at that effort.
-      if (isPairBlocked(state.neverUse, item.provider, item.model, effectiveEffort(item, provider?.models ?? []))) continue;
-      item = { provider: item.provider, model: item.model, ...(item.effort ? { effort: item.effort } : {}) };
-      if ([...healthy, ...backedOff].some(x => x.provider === item.provider && x.model === item.model)) continue;
-      (this.backedOff(item.provider, now) ? backedOff : healthy).push(item);
+      return { healthy, backedOff };
+    };
+
+    // A list row uses its provider's first model in the row's own class. If that class has no model for the
+    // provider the row is skipped: it never silently changes class. Subconscious routes directly from the
+    // top-level Subconscious lane when runnable, falling through to enabled legacy subconsciousList rows
+    // and then the subconscious class fallback chain (fast → standard → frontier) if none are runnable.
+    let result: { healthy: ModelCandidate[]; backedOff: ModelCandidate[] };
+    if (choice.mode === 'class') {
+      result = await evaluate(classWithFallback(classes, choice.class));
+    } else if (target === 'subconscious') {
+      result = classes.subconscious.length ? await evaluate(classes.subconscious) : { healthy: [], backedOff: [] };
+      if (!result.healthy.length && !result.backedOff.length) {
+        const fromList = state.subconsciousList
+          .filter(row => row.enabled)
+          .flatMap(row => (classes[row.class] ?? []).filter(item => item.provider === row.provider).slice(0, 1));
+        if (fromList.length) result = await evaluate(fromList);
+      }
+      if (!result.healthy.length && !result.backedOff.length) {
+        for (const fbClass of classFallbackChain('subconscious').slice(1)) {
+          if (!classes[fbClass]?.length) continue;
+          result = await evaluate(classes[fbClass]);
+          if (result.healthy.length || result.backedOff.length) break;
+        }
+      }
+    } else {
+      const agentItems = state.agentsList
+        .filter(row => row.enabled)
+        .flatMap(row => (classes[row.class] ?? []).filter(item => item.provider === row.provider).slice(0, 1));
+      result = await evaluate(agentItems);
     }
+
+    const { healthy, backedOff } = result;
     // If every connected candidate is backed off, health has stopped being useful. Reset it so the next
     // message starts from the configured top rather than preserving a de-facto lockout.
     if (!previewState && !healthy.length && backedOff.length) {

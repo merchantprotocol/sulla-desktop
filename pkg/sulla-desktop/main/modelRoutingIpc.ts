@@ -123,6 +123,7 @@ export class ModelRoutingIpcController implements IpcController {
       if (patch && ['workerBindings', 'workerInheritance'].some(key => Object.hasOwn(patch, key))) throw new Error('Save an individual worker mapping through its dedicated control.');
       await this.deps.whenReady?.();
       await router.set(patch || {});
+      void import('../agent/memory/V7MemoryAgents').then(m => m.v7MemoryScheduler?.clearCooldown?.()).catch(() => undefined);
       this.deps.broadcast(MODEL_ROUTING_IPC.changed, undefined);
 
       return this.state();
@@ -131,6 +132,7 @@ export class ModelRoutingIpcController implements IpcController {
       if (!target || !['agents', 'subconscious', 'classes'].includes(target.section)) throw new Error('Invalid model routing reset target');
       await this.deps.whenReady?.();
       await router.reset(target);
+      void import('../agent/memory/V7MemoryAgents').then(m => m.v7MemoryScheduler?.clearCooldown?.()).catch(() => undefined);
       this.deps.broadcast(MODEL_ROUTING_IPC.changed, undefined);
 
       return this.state();
