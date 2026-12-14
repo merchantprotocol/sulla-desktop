@@ -89,8 +89,23 @@ export class TranscriptFormatter {
       .replace(/"/g, '&quot;');
   }
 
+  cleanContent(value) {
+    return String(value ?? '')
+      .replace(/<\/?(?:AGENT_CONTINUE|AGENT_DONE|AGENT_WAIT|SULLA_INTERNAL)[^>]*>/gi, '')
+      .replace(/⟦SULLA_A2A:[\s\S]*?⟧/g, '')
+      .trim();
+  }
+
+  messagesFingerprint(messages, running, streaming) {
+    const list = messages || [];
+    const last = list.length ? list[list.length - 1] : null;
+    return `${ list.length }|${ list[0]?.id || '' }|${ last?.id || '' }|${ String(last?.content || '').length }|${ running ? 1 : 0 }|${ String(streaming || '').length }`;
+  }
+
   filterMessages(messages, detailLevel) {
-    const nonEmpty = (messages || []).filter(m => m && typeof m.content === 'string' && m.content.trim().length > 0);
+    const nonEmpty = (messages || [])
+      .map(m => (m ? { ...m, content: this.cleanContent(m.content) } : null))
+      .filter(m => m && m.content.length > 0);
     if (detailLevel === 'detailed') {
       return nonEmpty.filter(m => this.standardKinds.has(m.kind) || this.traceKinds.has(m.kind) || m.role === 'user' || m.role === 'assistant');
     }

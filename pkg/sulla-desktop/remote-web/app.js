@@ -6,6 +6,7 @@
 import { RemoteApiClient } from './api.js';
 import { DecisionInteractionController } from './decisions.js';
 import { TranscriptScroller } from './scroller.js';
+import { ThreadSyncController } from './sync.js';
 import { TranscriptFormatter } from './transcript.js';
 import { RemoteViewsRenderer } from './views.js';
 
@@ -47,6 +48,10 @@ export class SullaRemotePwaApp {
       fontSize:              this.transcript.loadFontSize(),
     };
     this.decisionCtrl = new DecisionInteractionController(this.api, this.state, () => this.render());
+    this.syncCtrl = new ThreadSyncController(this.api, this.state, this.transcript, this.scroller, {
+      render:    () => this.render(),
+      selectTab: (id, focus) => this.selectTab(id, focus),
+    });
   }
 
   async start() {
@@ -58,8 +63,9 @@ export class SullaRemotePwaApp {
     });
     this.consumePairFragment();
     this.bindEvents();
+    this.syncCtrl.start();
     this.api.onConnectionState((connected) => { this.state.wsConnected = connected; this.render(); });
-    this.api.onEvent(event => this.handleServerEvent(event));
+    this.api.onEvent(event => this.syncCtrl.handleServerEvent(event));
     await this.refreshAuthAndBoot();
   }
 
@@ -112,25 +118,7 @@ export class SullaRemotePwaApp {
     this.scroller.pinToBottom();
     this.render();
     if (focusOnDesktop) this.api.focusTab(tab.tabId).catch(() => undefined);
-    await this.loadMessages(this.state.selectedThreadId);
-  }
-
-  async loadMessages(threadId) {
-    if (!threadId) return;
-    try {
-      const res = await this.api.getMessages(threadId);
-      const canonical = res.threadId || threadId;
-      this.state.selectedThreadId = canonical;
-      this.state.messagesByThread.set(canonical, res.messages || []);
-      if (res.running) this.state.runningThreads.add(canonical); else this.state.runningThreads.delete(canonical);
-      if (res.streaming) this.state.streamingByThread.set(canonical, res.streaming); else this.state.streamingByThread.delete(canonical);
-      this.scroller.pinToBottom();
-      this.render();
-      this.scroller.scrollToBottom(false);
-    } catch (error) {
-      this.state.error = error.message;
-      this.render();
-    }
+    await this.syncCtrl.loadMessages(this.state.selectedThreadId, false);
   }
 
   async runDiagnostics() {
@@ -149,68 +137,6 @@ export class SullaRemotePwaApp {
       this.state.error = error.message;
     } finally {
       this.state.busy = false;
-      this.render();
-    }
-  }
-
-  handleServerEvent(event) {
-    if (!event?.type) return;
-    if (event.type === 'session.revoked') {
-      this.state.authenticated = false;
-      this.state.error = 'This device session was revoked on Sulla Desktop. Pair again to reconnect.';
-      this.render();
-      return;
-    }
-    if (event.type === 'hello' || event.type === 'tabs.updated') {
-      const nextTabs = event.tabs || [];
-      const tabsChanged = JSON.stringify(nextTabs) !== JSON.stringify(this.state.tabs);
-      const decisionsChanged = Array.isArray(event.decisions) && JSON.stringify(event.decisions) !== JSON.stringify(this.state.decisions);
-      this.state.tabs = nextTabs;
-      if (Array.isArray(event.decisions)) this.state.decisions = event.decisions;
-      if (!this.state.selectedTabId && this.state.tabs.length) {
-        const active = this.state.tabs.find(t => t.tabId === event.activeTabId) || this.state.tabs[0];
-        void this.selectTab(active.tabId, false);
-        return;
-      }
-      if (event.type === 'hello' || tabsChanged || decisionsChanged) this.render();
-      return;
-    }
-    if (event.type === 'chat.stream' || event.type === 'chat.activity') {
-      this.state.runningThreads.add(event.threadId);
-      if (event.type === 'chat.stream') this.state.streamingByThread.set(event.threadId, event.delta || '');
-      else this.state.activityByThread.set(event.threadId, event.message || '');
-      if (event.threadId === this.state.selectedThreadId) {
-        const level = this.state.detailLevel;
-        const streamHtml = level === 'brief' ? '' : this.transcript.renderMarkdown(this.state.streamingByThread.get(event.threadId) || '');
-        const actText = this.transcript.resolveActivityBarText(level, this.state.activityByThread.get(event.threadId) || '', 'working', 'Working', true);
-        this.scroller.patchLiveStream(streamHtml, actText, true);
-      }
-      return;
-    }
-    if (event.type === 'chat.message') {
-      const list = this.state.messagesByThread.get(event.threadId) || [];
-      if (!list.some(m => m.id === event.message.id)) {
-        list.push(event.message);
-        this.state.messagesByThread.set(event.threadId, list);
-      }
-      if (event.message.role === 'assistant') this.state.streamingByThread.delete(event.threadId);
-      if (event.threadId === this.state.selectedThreadId) { this.render(); }
-      return;
-    }
-    if (event.type === 'chat.done' || event.type === 'chat.stopped') {
-      this.state.runningThreads.delete(event.threadId);
-      this.state.streamingByThread.delete(event.threadId);
-      this.state.activityByThread.delete(event.threadId);
-      if (event.threadId === this.state.selectedThreadId) this.render();
-      return;
-    }
-    if (event.type === 'decision.pending' && event.decision && !this.state.decisions.some(d => d.id === event.decision.id)) {
-      this.state.decisions.push(event.decision);
-      this.render();
-      return;
-    }
-    if (event.type === 'decision.resolved') {
-      this.state.decisions = this.state.decisions.filter(d => d.id !== event.id);
       this.render();
     }
   }

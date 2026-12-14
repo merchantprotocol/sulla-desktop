@@ -13,6 +13,7 @@ import { ApprovalService } from '@pkg/agent/services/ApprovalService';
 import { getBackendGraphWebSocketService } from '@pkg/agent/services/BackendGraphWebSocketService';
 import { getChatHeartbeatService } from '@pkg/agent/services/ChatHeartbeatService';
 import { decisionService } from '@pkg/agent/services/DecisionService';
+import { stripProtocolTags } from '@pkg/agent/utils/stripProtocolTags';
 import { getWebSocketClientService } from '@pkg/agent/services/WebSocketClientService';
 import { acquireChatActivity, releaseChatActivity } from '@pkg/main/SleepPreventionService';
 import type { RemoteChatMessage, RemotePendingDecision, RemoteTabCommand, RemoteThreadActivityState } from '@pkg/shared/remoteAccess';
@@ -77,13 +78,34 @@ export class PostgresRemoteHistoryStore implements RemoteHistoryStore {
   }
 
   async loadThreadMessages(ids: string[], limit: number): Promise<RemoteChatMessage[]> {
+    const conversationKinds = new Set(['user', 'sulla', 'streaming', 'html', 'proactive', 'assistant', 'error', 'notice']);
     for (const id of ids) {
       try {
         const state = await ConversationThreadStore.loadThreadState(id);
         const rawMessages = state?.thread?.messages;
         if (!Array.isArray(rawMessages) || rawMessages.length === 0) continue;
-        const active = rawMessages.filter((m: any) => m && !m.superseded);
-        return active.slice(-limit).map((m: any, idx: number) => this.normalizeMessage(m, idx));
+        const active = rawMessages
+          .filter((m: any) => m && !m.superseded)
+          .map((m: any, idx: number) => this.normalizeMessage(m, idx))
+          .filter(m => m.content.trim().length > 0);
+        // Preserve full conversation history even on long tool-heavy threads:
+        // keep up to 250 conversation turns plus up to 150 recent trace rows in order.
+        const maxConv = Math.max(250, Math.min(limit, 400));
+        const maxTrace = 150;
+        let convSeen = 0;
+        let traceSeen = 0;
+        const kept: RemoteChatMessage[] = [];
+        for (let i = active.length - 1; i >= 0; i--) {
+          const msg = active[i];
+          const isConv = conversationKinds.has(msg.kind) || msg.role === 'user';
+          if (isConv) {
+            if (convSeen < maxConv) { kept.push(msg); convSeen++; }
+          } else if (traceSeen < maxTrace) {
+            kept.push(msg); traceSeen++;
+          }
+          if (convSeen >= maxConv && traceSeen >= maxTrace) break;
+        }
+        return kept.reverse();
       } catch {
         continue;
       }
@@ -108,7 +130,15 @@ export class PostgresRemoteHistoryStore implements RemoteHistoryStore {
     let content = '';
     if (kind === 'proactive') {
       const parts = [m?.headline, m?.body, m?.text, m?.content].filter((v: unknown) => typeof v === 'string' && v.trim());
-      content = parts.join('\n\n');
+      if (m?.result && Array.isArray(m.result.items)) {
+        const itemsText = m.result.items
+          .map((item: any) => [item?.label, item?.report].filter((v: unknown) => typeof v === 'string' && v.trim()).join(': '))
+          .filter(Boolean)
+          .join('\n');
+        content = stripProtocolTags(itemsText || parts.join('\n\n'));
+      } else {
+        content = stripProtocolTags(parts.join('\n\n'));
+      }
     } else if (kind === 'tool') {
       const toolLabel = typeof m?.recordedToolName === 'string' ? m.recordedToolName : (typeof m?.tool === 'string' ? m.tool : 'Tool');
       const desc = typeof m?.desc === 'string' && m.desc.trim() ? m.desc.trim() : '';
@@ -117,10 +147,10 @@ export class PostgresRemoteHistoryStore implements RemoteHistoryStore {
     } else if (kind === 'thinking') {
       if (Array.isArray(m?.thoughts)) content = m.thoughts.filter((t: unknown) => typeof t === 'string').join('\n');
       else if (typeof m?.text === 'string') content = m.text;
-    } else if (typeof m?.text === 'string') content = m.text;
-    else if (typeof m?.content === 'string') content = m.content;
-    else if (typeof m?.message === 'string') content = m.message;
-    else if (typeof m?.desc === 'string') content = m.desc;
+    } else if (typeof m?.text === 'string') content = stripProtocolTags(m.text);
+    else if (typeof m?.content === 'string') content = stripProtocolTags(m.content);
+    else if (typeof m?.message === 'string') content = stripProtocolTags(m.message);
+    else if (typeof m?.desc === 'string') content = stripProtocolTags(m.desc);
 
     return {
       id:        String(m?.id ?? `msg_${ idx }`),
