@@ -17,31 +17,45 @@ export class TranscriptScroller {
     this.savedComposerFocused = false;
     this.viewportBound = false;
     this.lastVvh = 0;
+    this.lastVvt = -1;
   }
 
   bindVisualViewport() {
     if (this.viewportBound || typeof window === 'undefined' || !window.visualViewport) return;
     this.viewportBound = true;
     let rafId = 0;
-    const syncHeight = () => {
+    const syncViewport = () => {
       if (rafId) return;
       rafId = requestAnimationFrame(() => {
         rafId = 0;
         const vv = window.visualViewport;
         if (!vv || !Number.isFinite(vv.height) || vv.height < 200) return;
         const nextH = Math.round(vv.height);
-        if (Math.abs(nextH - this.lastVvh) < 4) return;
+        const nextT = Math.max(0, Math.round(vv.offsetTop || 0));
+        const hChanged = Math.abs(nextH - this.lastVvh) >= 2;
+        const tChanged = Math.abs(nextT - this.lastVvt) >= 2;
+        if (!hChanged && !tChanged) return;
         this.lastVvh = nextH;
+        this.lastVvt = nextT;
         document.documentElement.style.setProperty('--vvh', `${ nextH }px`);
+        document.documentElement.style.setProperty('--vvt', `${ nextT }px`);
         document.documentElement.classList.toggle('kb-open', nextH < window.innerHeight - 100);
-        if (this.stickToBottom) {
+        if (hChanged && this.stickToBottom) {
           const el = document.getElementById('transcript');
           if (el) el.scrollTop = el.scrollHeight;
         }
       });
     };
-    window.visualViewport.addEventListener('resize', syncHeight);
-    syncHeight();
+    const scheduleResync = () => {
+      syncViewport();
+      setTimeout(syncViewport, 80);
+      setTimeout(syncViewport, 300);
+    };
+    window.visualViewport.addEventListener('resize', syncViewport);
+    window.visualViewport.addEventListener('scroll', syncViewport);
+    document.addEventListener('focusin', scheduleResync);
+    document.addEventListener('focusout', scheduleResync);
+    syncViewport();
   }
 
   pinToBottom() {
