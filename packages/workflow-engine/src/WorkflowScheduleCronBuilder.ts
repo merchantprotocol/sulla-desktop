@@ -45,7 +45,7 @@ export class WorkflowScheduleCronBuilder {
     case 'daily':
       return this.armed(`${ minute } ${ hour } * * *`);
     case 'weekly':
-      return this.armed(`${ minute } ${ hour } ${ Number(config.dayOfWeek ?? 1) } * *`);
+      return this.armed(`${ minute } ${ hour } * * ${ Number(config.dayOfWeek ?? 1) }`);
     case 'monthly':
       return this.armed(`${ minute } ${ hour } ${ Number(config.dayOfMonth ?? 1) } * *`);
     default:
