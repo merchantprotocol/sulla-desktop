@@ -584,7 +584,7 @@ const hasTranscript = computed(() => adapter.hasSentMessage.value || controller.
 const tabOpenTelemetry = inject(TAB_OPEN_TELEMETRY_KEY, null);
 onMounted(() => {
   if (tabOpenTelemetry && typeof requestAnimationFrame === 'function') {
-    requestAnimationFrame(() => tabOpenTelemetry.mark('firstChatPaint'));
+    requestAnimationFrame(() => requestAnimationFrame(() => tabOpenTelemetry.mark('firstChatPaint')));
   }
 });
 const historyOpen    = computed(() => controller.sidebar.value.historyOpen);
