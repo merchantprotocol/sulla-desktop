@@ -18,7 +18,6 @@
 */
 
 import { ref, onMounted, onBeforeUnmount, watch, nextTick, type Ref } from 'vue';
-import { PaintOrTimeoutGate } from '../services/PaintOrTimeoutGate';
 
 /** Within this distance of the bottom counts as "at the bottom". */
 const PIN_THRESHOLD_PX = 80;
@@ -44,7 +43,6 @@ export function useScrollAnchor(
   let contentObserver: ResizeObserver | null = null;
   let lastGestureAt = 0;
   let followGeneration = 0;
-  const paintGate = new PaintOrTimeoutGate(undefined, 50);
 
   /** Jump without animation so following never leaves the view mid-scroll. */
   function follow(el: HTMLElement) {
@@ -52,13 +50,14 @@ export function useScrollAnchor(
   }
 
   /** "Jump to newest" and first open: the reader asked to be at the bottom. */
-  async function scrollToBottom(): Promise<void> {
+  function scrollToBottom(): Promise<void> {
     const generation = ++followGeneration;
     pinned = true;
-    await paintGate.wait();
-    if (generation !== followGeneration || !pinned) return;
-    const el = scrollerRef.value;
-    if (el) follow(el);
+    if (generation === followGeneration && pinned) {
+      const el = scrollerRef.value;
+      if (el?.clientHeight) follow(el);
+    }
+    return Promise.resolve();
   }
 
   function onScroll() {
@@ -103,7 +102,6 @@ export function useScrollAnchor(
 
   onMounted(() => {
     attach();
-    void scrollToBottom();
   });
 
   watch(scrollerRef, (el) => { if (el) attach(); });

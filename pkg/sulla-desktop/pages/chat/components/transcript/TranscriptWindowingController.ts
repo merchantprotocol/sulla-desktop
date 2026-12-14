@@ -289,8 +289,9 @@ export class TranscriptWindowingController<T> {
   }
 
   private rowHeight(index: number): number {
-    const item = this.items[index];
-    if (!item) return 0;
+    if (index < 0 || index >= this.items.length) return 0;
+    const item = this.items[index]!;
+    // Zero and other falsy values are valid rows; bounds checks detect absence.
     const id = this.options.idOf(item);
     return this.estimates.get(id) ?? Math.max(1, this.options.estimateHeightOf(item));
   }
