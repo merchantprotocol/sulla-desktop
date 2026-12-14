@@ -110,8 +110,11 @@ export class InternalTabViewManager {
     tab.activityForwarded = false;
     this.tabOpenTelemetry.mark(tabId, 'viewCreated');
     view.setVisible(tab.visible);
-    view.webContents.on('did-start-loading', () => {
+    // Only a new top-level document resets load state. did-start-loading also fires for
+    // iframes (HTML messages, artifacts), and did-finish-load never follows those.
+    view.webContents.on('did-start-navigation', (_event: unknown, _url: string, isInPlace: boolean, isMainFrame: boolean) => {
       if (this.tabs.get(tabId) !== tab || tab.view !== view) return;
+      if (!isMainFrame || isInPlace) return;
       tab.loadFinished = false;
       tab.repaintedForAttachment = false;
     });
@@ -265,10 +268,10 @@ export class InternalTabViewManager {
     if (this.shuttingDown || tab.owner.isDestroyed() || tab.crashed || !tab.visible || !view || tab.releasing) return;
     const chatView = this.isReleasableChatTab(tab);
     if (chatView) view.webContents.setBackgroundThrottling(false);
-    else {
-      view.setVisible(true);
-      view.webContents.send('internal-tab-view:visibility', true);
-    }
+    else view.setVisible(true);
+    // Every attach tells the renderer it is visible; a loaded chat view also gets one
+    // post-bounds repaint below.
+    view.webContents.send('internal-tab-view:visibility', true);
     tab.owner.contentView.addChildView(view);
     tab.attached = true;
     if (chatView) view.setVisible(true);
