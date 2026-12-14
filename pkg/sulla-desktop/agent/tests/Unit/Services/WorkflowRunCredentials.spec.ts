@@ -100,4 +100,49 @@ describe('workflow runner credentials', () => {
     await expect(verifyCapabilityToken(bearer, signingKey, { category: 'memory', tool: 'dream_recent_memories' }))
       .resolves.toMatchObject({ workflow_execution_id: identity.executionId });
   });
+
+  // Story: Jonathon's VM workflow call accepts the same params envelope as Desktop and gets only a short-lived run-scoped capability
+  // Asked: 2026-12-14 · Source: scheduled approvals resume brief / PR #3827 review notes
+  // Catches: wrapped VM exec input missing its runner credential or receiving the ordinary one-hour capability
+  it('normalizes wrapped VM exec input and bounds its delegated capability to 120 seconds', async() => {
+    const identity: WorkflowRunnerIdentity = {
+      executionId: 'workflow-run-vm', issuer: 'urn:sulla:desktop', subject: 'fixture-owner', authorityId: null, organizationId: null,
+    };
+    const signingKey = Buffer.alloc(32, 3);
+    const credentials = new WorkflowRunCredentials(new InMemoryWorkflowRunTokenRepository(identity), signingKey);
+    const runnerCredential = await credentials.issueRunnerCredential(identity.executionId);
+    let requestInit: RequestInit | undefined;
+    const gateway = new WorkflowToolGateway(credentials, 'http://tool-api.test', async(_input, init) => {
+      requestInit = init;
+      return Response.json({ accepted: true });
+    });
+    const issuedAtSeconds = 2_000_000_000;
+    vi.spyOn(Date, 'now').mockReturnValue(issuedAtSeconds * 1_000);
+
+    await gateway.forward(runnerCredential, 'meta', 'exec', { params: { target: 'vm', command: 'printf ok' } });
+
+    const headers = new Headers(requestInit?.headers);
+    expect(headers.get('x-sulla-workflow-runner-credential')).toBe(runnerCredential);
+    const bearer = headers.get('authorization')?.replace(/^Bearer\s+/i, '') ?? '';
+    await expect(verifyCapabilityToken(bearer, signingKey, { category: 'meta', tool: 'exec' }))
+      .resolves.toMatchObject({ workflow_execution_id: identity.executionId, exp: issuedAtSeconds + 120 });
+  });
+
+  // Story: Jonathon's completed scheduled run cannot keep using or rotate its VM CLI credential
+  // Asked: 2026-12-14 · Source: scheduled approvals resume brief / PR #3827 review notes
+  // Catches: the gateway forwarding a tool call after the repository marks the workflow run inactive
+  it('does not forward a VM call after the run stops', async() => {
+    const identity: WorkflowRunnerIdentity = {
+      executionId: 'workflow-run-ended', issuer: 'urn:sulla:desktop', subject: 'fixture-owner', authorityId: null, organizationId: null,
+    };
+    const repository = new InMemoryWorkflowRunTokenRepository(identity);
+    const credentials = new WorkflowRunCredentials(repository, Buffer.alloc(32, 4));
+    const runnerCredential = await credentials.issueRunnerCredential(identity.executionId);
+    repository.stopRun();
+    const request = vi.fn<typeof fetch>();
+    const gateway = new WorkflowToolGateway(credentials, 'http://tool-api.test', request);
+
+    await expect(gateway.forward(runnerCredential, 'meta', 'exec', { target: 'vm', command: 'true' })).resolves.toBeNull();
+    expect(request).not.toHaveBeenCalled();
+  });
 });
