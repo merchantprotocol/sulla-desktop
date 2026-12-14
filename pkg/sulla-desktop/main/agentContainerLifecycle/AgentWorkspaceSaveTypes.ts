@@ -87,7 +87,7 @@ export type AgentWorkspaceSaveOutcome =
     repos: SavedWorkspaceRepo[];
     states: AgentWorkspaceSaveRepoState[];
     bundles?: SavedWorkspaceBundle[];
-    /** Untracked files that were NOT saved; the caller lists them in the record's unsavedNotes. */
+    /** Untracked files that were NOT saved; a removal caller must fail closed when any are present. */
     excluded?: AgentWorkspaceExcludedFile[];
   }
   | { ok: false; reason: string; states: AgentWorkspaceSaveRepoState[] };
@@ -101,9 +101,9 @@ export interface AgentWorkspaceSaveOptions {
    */
   bundleOnPushFailure?: boolean;
   /**
-   * Parked only: an untracked secret-like or oversized file that the WIP
-   * commit leaves out counts as unsaved work, so the save fails and the
-   * container is kept.
+   * An untracked secret-like or oversized file that the WIP commit leaves out
+   * counts as unsaved work, so the save fails before pushing and the container
+   * is kept.
    */
   failOnExcludedFiles?: boolean;
 }

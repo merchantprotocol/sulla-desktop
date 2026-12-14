@@ -12,6 +12,7 @@ import { AgentWorkspaceRemovalGate } from '@pkg/main/agentContainerLifecycle/Age
 import { AgentWorkspaceSaveRecordStore } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceSaveRecordStore';
 import type { AgentWorkspaceRemovalGatePort, SavedWorkspaceLookup } from '@pkg/agent/services/AgentWorkspaceRestoreTypes';
 import type {
+  AgentWorkspaceExcludedFile,
   AgentWorkspaceSaveOptions,
   AgentWorkspaceSaveOutcome,
   AgentWorkspaceSaverPort,
@@ -406,31 +407,58 @@ describe('C6 low disk overrides the timers', () => {
 });
 
 describe('Untracked secret-like / oversized files', () => {
-  // risk: data loss on parked — parked saves treat excluded files as unsaved work; stopped saves do not.
-  it('asks the saver to fail on excluded files for parked only', async() => {
-    rig.world.add(agent('d1', 2 * 60 * MIN), PARKED).add(agent('e1', 10 * MIN), STOPPED);
+  // risk: data loss — every lifecycle removal treats excluded files as unsaved work, not only parked saves.
+  it('asks the saver to fail on excluded files for every removal state', async() => {
+    rig.world
+      .add(agent('parked-excluded-option', 61 * MIN), PARKED)
+      .add(agent('finished-excluded-option', 121 * MIN), FINISHED)
+      .add(agent('stopped-excluded-option', 6 * MIN), STOPPED)
+      .add(agent('failed-excluded-option', 6 * MIN), FAILED);
 
     await rig.pruner().runScheduledPass();
 
-    expect(rig.saver.failOnExcluded.get('d1')).toBe(true);
-    expect(rig.saver.failOnExcluded.get('e1')).toBe(false);
+    for (const id of ['parked-excluded-option', 'finished-excluded-option', 'stopped-excluded-option', 'failed-excluded-option']) {
+      expect(rig.saver.failOnExcluded.get(id)).toBe(true);
+    }
   });
 
-  // risk: silent loss — files left out of the WIP commit are named in the record before the container is removed.
-  it('stopped: the record lists the excluded files in unsavedNotes', async() => {
-    rig.world.add(agent('s2', 10 * MIN), STOPPED);
-    rig.saver.outcomes.set('s2', {
-      ok: true,
-      repos: [{ relativePath: 'app', remoteUrl: 'https://github.com/acme/app.git', branch: 'sulla/wip/x', head: 'a'.repeat(40) }],
-      states: [],
-      excluded: [{ relativePath: 'app', file: '.env', reason: 'secret-like' }],
-    });
+  // risk: data loss and secret leakage — a lying/injected saver cannot authorize deletion when it reports exclusions.
+  it('keeps finished, stopped and failed containers when the saver returns ok with excluded files', async() => {
+    const cases = [
+      { id: 'finished-excluded', ageMs: 121 * MIN, state: FINISHED },
+      { id: 'stopped-excluded', ageMs: 10 * MIN, state: STOPPED },
+      { id: 'failed-excluded', ageMs: 10 * MIN, state: FAILED },
+    ];
+    const excluded = [
+      { relativePath: 'app', file: '.env', reason: 'secret-like', content: 'synthetic-secret-content' },
+      { relativePath: 'app', file: 'backup.bin', reason: 'larger than 1024 bytes', content: 'synthetic-oversized-content' },
+    ] as unknown as AgentWorkspaceExcludedFile[];
 
-    await rig.pruner().runScheduledPass();
+    for (const { id, ageMs, state } of cases) {
+      rig.world.add(agent(id, ageMs), state);
+      rig.saver.outcomes.set(id, {
+        ok: true,
+        repos: [{ relativePath: 'app', remoteUrl: 'https://github.com/acme/app.git', branch: 'sulla/wip/x', head: 'a'.repeat(40) }],
+        states: [],
+        excluded,
+      });
+    }
 
-    expect(rig.world.removed).toEqual(['s2']);
-    const record = JSON.parse(readFileSync(path.join(rig.recordDir, `${ hashOf('s2') }.json`), 'utf8'));
-    expect(record.unsavedNotes).toContain('app/.env (secret-like)');
+    const result = await rig.pruner().runScheduledPass();
+
+    expect(result.skippedCounts['save-failed']).toBe(cases.length);
+    expect(rig.world.removed).toEqual([]);
+    expect(rig.world.events.some(event => event.startsWith('record:') || event.startsWith('rm:'))).toBe(false);
+    for (const { id } of cases) {
+      expect(rig.world.containers.has(id)).toBe(true);
+      expect(await rig.records.find(hashOf(id))).toBeNull();
+      expect(rig.logs.matching(new RegExp(`Kept sulla-agent-${ id }-0-gen`))).toHaveLength(1);
+    }
+    const logged = rig.logs.lines.map(line => line.message).join('\n');
+    expect(logged).not.toContain('synthetic-secret-content');
+    expect(logged).not.toContain('synthetic-oversized-content');
+    expect(logged).not.toContain('.env');
+    expect(logged).not.toContain('backup.bin');
   });
 });
 

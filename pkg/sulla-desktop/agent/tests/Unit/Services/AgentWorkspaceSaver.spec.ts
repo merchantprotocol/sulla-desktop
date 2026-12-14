@@ -559,8 +559,8 @@ describe('SHOULD-FIX: secret-like and oversized untracked files are never pushed
     ]);
   });
 
-  // risk: data loss on parked — excluded files are unsaved work, so the parked container is kept.
-  it('parked (failOnExcludedFiles): the save fails and nothing is pushed', async() => {
+  // risk: secret leak and data loss — strict removal saves fail before push if any untracked file is excluded.
+  it('failOnExcludedFiles: the save fails and nothing is pushed', async() => {
     plantSecrets();
 
     const outcome = await fixture.saver({ limits: { untrackedFileBytes: 1024 } }).save(target, { failOnExcludedFiles: true });

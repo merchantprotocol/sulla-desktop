@@ -237,4 +237,46 @@ describe('AgentWorkspaceSweeper', () => {
       removed: [{ hash: HASH, jobId: 'job-1', taskIndex: 0, gitState: 'unpushed' }],
     });
   });
+
+  // risk: data loss — a later orphan sweep must not delete a terminal workspace while the retained container still references it.
+  it('keeps the workspace for a terminal container whose excluded file blocked removal', async() => {
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const remove = vi.fn(async() => []);
+    const references = {
+      listWorkspaceReferences: vi.fn(async() => [{
+        id: 'retained-container',
+        name: 'sulla-agent-job-1-0',
+        labels: { 'com.sulla.job-id': 'job-1', 'com.sulla.persistence-hash': HASH },
+        mountSources: [],
+        persistenceHash: HASH,
+      }]),
+    };
+    const resolve = vi.fn(async(input: Parameters<AgentWorkspaceOwnershipResolver['resolve']>[0]) => new Map(input.hashes.map(hash => [hash, {
+      owner: { kind: 'delegated' as const, tasks: [task({ jobStatus: 'failed', taskStatus: 'error', finishedAtMs: NOW - HOUR })] },
+      referencedByContainer: input.references.some(reference => reference.persistenceHash === hash),
+    }] as const)));
+    const sweeper = new AgentWorkspaceSweeper({
+      directories: {
+        list: vi.fn(async() => [{ hash: HASH, newestShallowMtimeMs: NOW - HOUR, legacyRepoPresent: false, unsafe: false, gitState: null }]),
+        readGitStates: vi.fn(async() => new Map()),
+        remove,
+      },
+      references,
+      owners: { resolve },
+      policy: new AgentWorkspaceRetentionPolicy(DAY),
+      reporter: new AgentWorkspaceGitStateReporter(logger),
+      logger,
+      now: () => NOW,
+    });
+
+    const pass = sweeper.beginPass({ dryRun: false, path: 'timer' });
+    await pass.sweepOrphans();
+
+    expect(references.listWorkspaceReferences).toHaveBeenCalledOnce();
+    expect(resolve).toHaveBeenCalledWith(expect.objectContaining({
+      references: expect.arrayContaining([expect.objectContaining({ id: 'retained-container', persistenceHash: HASH })]),
+    }));
+    expect(remove).not.toHaveBeenCalled();
+    expect(pass.receipt().skippedCounts['container-references-workspace']).toBe(1);
+  });
 });

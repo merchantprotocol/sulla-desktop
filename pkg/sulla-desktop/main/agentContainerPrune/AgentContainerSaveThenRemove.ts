@@ -4,7 +4,6 @@
 
 import type { AgentWorkspaceRemovalGate } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
 import type {
-  AgentWorkspaceExcludedFile,
   AgentWorkspaceSaveOutcome,
   AgentWorkspaceSaveRepoState,
   AgentWorkspaceSaverPort,
@@ -44,11 +43,13 @@ export interface AgentContainerSaveThenRemoveDependencies {
  * re-check -> save to GitHub and verify -> write the durable record -> re-check
  * -> docker rm -v. Any failure keeps the container and logs one line; the next
  * pass retries. Absolute rule: nothing is removed unless its work is on GitHub
- * or recorded as the work itself. When a push is impossible for stopped/failed
- * work (C5), or finished work under disk pressure (C6 / legacy pressure), the
- * repo is kept as a verified git bundle next to the record; if that bundle
- * cannot be written, verified, archived or is over the cap, the container is
- * kept. Parked containers (C2) are never bundled: a failed push keeps them.
+ * or recorded as the work itself. An untracked file excluded from a save is
+ * unsaved work for every lifecycle state, so the container stays. When a push
+ * is impossible for stopped/failed work (C5), or finished work under disk
+ * pressure (C6 / legacy pressure), the repo is kept as a verified git bundle
+ * next to the record; if that bundle cannot be written, verified, archived or
+ * is over the cap, the container is kept. Parked containers (C2) are never
+ * bundled: a failed push keeps them.
  * A launch queued on the gate after the save or after the record abandons
  * the removal (the work is already saved). Every step is idempotent, so an
  * app restart mid-removal is safe.
@@ -91,7 +92,7 @@ export class AgentContainerSaveThenRemove {
     try {
       saved = await this.dependencies.saver.save(
         { containerId: current.id, containerName: name, persistenceHash: key },
-        { bundleOnPushFailure: this.bundleAllowed(request), failOnExcludedFiles: request.state === 'parked' },
+        { bundleOnPushFailure: this.bundleAllowed(request), failOnExcludedFiles: true },
       );
     } catch (error) {
       saved = { ok: false, reason: `save threw: ${ String(error) }`, states: [] };
@@ -101,9 +102,13 @@ export class AgentContainerSaveThenRemove {
       this.dependencies.logger.warn(`Kept ${ name } (${ request.reason }): its work is not safely on GitHub or in a verified bundle — ${ saved.reason }. Nothing was removed; retrying next pass.`);
       return { status: 'skipped', reason: 'save-failed' };
     }
+    if (saved.excluded?.length) {
+      this.dependencies.logger.warn(`Kept ${ name } (${ request.reason }): the saver reported excluded untracked files despite success. Nothing was removed; retrying next pass.`);
+      return { status: 'skipped', reason: 'save-failed' };
+    }
     if (this.launchQueued(key, name, 'after the save')) return { status: 'skipped', reason: 'launch-waiting' };
     const bundles = saved.bundles ?? [];
-    const notes = this.unsavedNotes(bundles, saved.states, saved.excluded ?? []);
+    const notes = this.unsavedNotes(bundles, saved.states);
     const record: SavedWorkspaceRecord = {
       ...this.record(request, current, key, saved.repos),
       ...(bundles.length ? { bundles } : {}),
@@ -185,8 +190,8 @@ export class AgentContainerSaveThenRemove {
     return request.state === 'finished' && request.reason === 'low-disk';
   }
 
-  /** Human summary only: what is in bundles rather than on GitHub, and which untracked files were left out. */
-  private unsavedNotes(bundles: SavedWorkspaceBundle[], states: AgentWorkspaceSaveRepoState[], excluded: AgentWorkspaceExcludedFile[]): string | undefined {
+  /** Human summary only: what is in bundles rather than on GitHub. */
+  private unsavedNotes(bundles: SavedWorkspaceBundle[], states: AgentWorkspaceSaveRepoState[]): string | undefined {
     const parts: string[] = [];
     if (bundles.length) {
       const lines = bundles.map(bundle => {
@@ -195,9 +200,6 @@ export class AgentContainerSaveThenRemove {
         return `${ bundle.relativePath } branch=${ bundle.branch } head=${ bundle.head.slice(0, 12) }${ before } (push impossible: ${ bundle.pushFailure }) -> bundle ${ bundle.path }`;
       });
       parts.push(`Not on GitHub; kept as verified git bundles: ${ lines.join('; ') }`);
-    }
-    if (excluded.length) {
-      parts.push(`Untracked files NOT saved (secret-like or oversized): ${ excluded.map(file => `${ file.relativePath }/${ file.file } (${ file.reason })`).join(', ') }`);
     }
 
     return parts.length ? parts.join('. ').slice(0, 4_000) : undefined;
