@@ -229,6 +229,18 @@ describe('AgentWorkspaceSweeper', () => {
     });
 
     const pass = sweeper.beginPass({ dryRun: false, path: 'timer' });
+    await pass.sweepPrunedContainer({
+      id: 'container-1',
+      name: 'sulla-agent-job-1-0',
+      labels: { 'com.sulla.job-id': 'job-1', 'com.sulla.task-index': '0' },
+      running: false,
+      status: 'exited',
+      finishedAtMs: NOW - HOUR,
+      createdAtMs: NOW - HOUR,
+      startedAt: null,
+      sizeRwBytes: 10,
+      persistenceHash: HASH,
+    }, { status: 'removed', saved: 'pushed', sizeRwBytes: 10 });
     await pass.sweepOrphans();
 
     expect(events).toEqual(['warn', 'remove']);
