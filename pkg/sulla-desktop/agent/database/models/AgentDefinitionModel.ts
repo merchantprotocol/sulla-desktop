@@ -416,6 +416,11 @@ export class AgentDefinitionModel {
     return rowToDefinition(row);
   }
 
+  /** Persist a Files manifest's explicit run location inside the activation transaction. */
+  static async updateRunLocation(client: PoolClient, id: string, runLocation: AgentRunLocation): Promise<void> {
+    await client.query('UPDATE agent_definitions SET run_location=$2 WHERE id=$1', [id,runLocation]);
+  }
+
   /**
    * Set front_door only while it is still unset. The explicit-null marker is
    * checked in this UPDATE, so a save that lands after the seed read still wins.

@@ -360,7 +360,7 @@ export class SullaUseCaseFiles {
         if (!registered.rows.length || String(registered.rows[0]?.id ?? '') !== agentId) {
           throw new Error(`agents/${ slug } ${ pending ? 'was registered concurrently' : 'changed during activation' }; the newer definition was preserved`);
         }
-        if (runLocation !== null) await client.query('UPDATE agent_definitions SET run_location=$2 WHERE id=$1', [agentId,runLocation]);
+        if (runLocation !== null) await AgentDefinitionModel.updateRunLocation(client, agentId, runLocation);
       } else if (kind === 'skill') {
         const parsed = this.publishedSkillDocument.parse(files, slug);
         if (!parsed || parsed.slug !== slug) throw new Error(`skills/${ slug } has an invalid SKILL.md`);

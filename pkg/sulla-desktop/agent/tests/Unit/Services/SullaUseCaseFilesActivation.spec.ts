@@ -30,6 +30,7 @@ vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: {
     release: vi.fn(),
   })),
   transaction: vi.fn(async(work: (client: any) => Promise<unknown>) => work({ query: async(sql: string, params: any[] = []) => {
+    if (sql.includes('UPDATE agent_definitions SET run_location')) return db.query(sql, params);
     if (!sql.includes('INSERT INTO agent_definitions')) return { rows: [] };
     f.insertParams.push(params);
     f.insertSql.push(sql);
