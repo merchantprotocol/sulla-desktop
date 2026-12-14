@@ -287,6 +287,7 @@ describe('Claude Code 2.1.347 launch contract', () => {
       systemPromptPath: '/synthetic/system.md',
     });
     expect(command.executable).toBe('claude');
+    expect(command.env).toMatchObject({ CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG: '1' });
     expect(command.args).toEqual([
       '-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
       '--dangerously-skip-permissions', '--disallowedTools', 'AskUserQuestion,TaskCreate',
