@@ -96,6 +96,12 @@ export class TranscriptWindowingController<T> {
 
   /** Recalculate the visible indices from the scroll container's current position. */
   refreshViewport(scroller: HTMLElement, listStart: number): void {
+    // First measurement of a new scroller starts observing its own size, so a
+    // tab that mounts at 0px fills its window once the view gets real bounds.
+    if (this.observedScroller !== scroller) {
+      this.attachScroller(scroller, listStart);
+      return;
+    }
     const previousHeight = this.viewportHeight;
     if (this.updateViewport(scroller, listStart) || previousHeight !== this.viewportHeight) this.options.onChange();
     if (scroller === this.observedScroller) this.notifyScrollerReady(scroller);
