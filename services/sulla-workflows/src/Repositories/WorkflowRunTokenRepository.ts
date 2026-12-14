@@ -24,7 +24,10 @@ export class PostgresWorkflowRunTokenRepository implements WorkflowRunTokenRepos
 
   async create(tokenHash: string, executionId: string): Promise<void> {
     await this.pool.query(
-      'INSERT INTO workflow_run_tokens (token_hash, execution_id) VALUES ($1, $2)',
+      `WITH revoked AS (
+         DELETE FROM workflow_run_tokens WHERE execution_id=$2 RETURNING token_hash
+       )
+       INSERT INTO workflow_run_tokens (token_hash, execution_id) VALUES ($1, $2)`,
       [tokenHash, executionId],
     );
   }

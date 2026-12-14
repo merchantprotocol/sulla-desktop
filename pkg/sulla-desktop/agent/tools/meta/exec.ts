@@ -8,6 +8,7 @@ import { runCommand } from '../util/CommandRunner';
 import { normalizeTimeoutMs } from '../util/timeoutUnits';
 import { ExecVmAuditLogger, type ExecVmAuditPort } from './ExecVmAuditLogger';
 import type { BaseThreadState } from '../../nodes/Graph';
+import { hostPort } from '@pkg/utils/instance';
 
 export interface ExecCliSession {
   id: string;
@@ -38,6 +39,7 @@ export class McpExecCliSessionRegistrar implements ExecCliSessionRegistrar {
 export class ExecWorker extends BaseTool {
   name = '';
   description = '';
+  private workflowRunnerCredential?: string;
 
   schemaDef = {
     command:     { type: 'string' as const, optional: true, description: 'The exact shell command to run' },
@@ -57,7 +59,16 @@ export class ExecWorker extends BaseTool {
     super();
   }
 
+  /** A workflow run credential is bound by the authenticated tool API, not exposed in the tool schema. */
+  bindWorkflowRunnerCredential(credential: string): void {
+    this.workflowRunnerCredential = credential;
+  }
+
   protected async _validatedCall(input: any): Promise<ToolResponse> {
+    const target = input.target === 'vm' ? 'vm' : undefined;
+    const workflowRunnerCredential = target === 'vm' ? this.workflowRunnerCredential : undefined;
+    this.workflowRunnerCredential = undefined;
+
     const command = String(input.command ?? input.cmd ?? '').trim();
 
     if (!command) {
@@ -70,13 +81,22 @@ export class ExecWorker extends BaseTool {
     const cwd = input.cwd ? String(input.cwd).trim() : undefined;
     const timeoutMs = normalizeTimeoutMs(input.timeout, 120_000);
     const stdin = input.stdin ? String(input.stdin) : undefined;
+    let commandInput = stdin;
 
     // Prepend cd if a working directory was requested
     let finalCommand = cwd ? `cd ${ cwd } && ${ command }` : command;
 
+    if (workflowRunnerCredential) {
+      // The workflow runner secret enters the guest over stdin, never argv or a file.
+      // Shell children (including Python subprocesses) inherit it as an environment variable.
+      const managerUrl = `http://127.0.0.1:${ hostPort(30122) }`;
+      finalCommand = `IFS= read -r SULLA_WORKFLOW_RUN_TOKEN || exit 126; export SULLA_WORKFLOW_RUN_TOKEN; SULLA_WORKFLOW_MANAGER_URL='${ managerUrl }'; export SULLA_WORKFLOW_MANAGER_URL; unset SULLA_TOOL_SESSION SULLA_MCP_SESSION_TOKEN SULLA_API_TOKEN SULLA_TOOL_API_URL; ${ finalCommand }`;
+      commandInput = `${ workflowRunnerCredential }\n${ stdin ?? '' }`;
+    }
+
     let revoke: (() => void) | undefined;
     try {
-      if (this.state?.metadata?.threadId) {
+      if (!workflowRunnerCredential && this.state?.metadata?.threadId) {
         const session = await this.sessionRegistrar.register(this.state, timeoutMs + 60_000);
         if (session) {
           revoke = session.revoke;
@@ -85,7 +105,6 @@ export class ExecWorker extends BaseTool {
           finalCommand = `export SULLA_TOOL_SESSION=${ quoted }; ${ finalCommand }`;
         }
       }
-      const target = input.target === 'vm' ? 'vm' : undefined;
       if (target === 'vm') {
         const metadata = this.state?.metadata as Record<string, any> | undefined;
         await this.auditLogger.record(
@@ -100,26 +119,34 @@ export class ExecWorker extends BaseTool {
         maxOutputChars: 160_000,
         runInGuest: true,
         ...(target ? { target } : {}),
-        stdin,
+        stdin: commandInput,
       });
+
+      const stdout = this.redactWorkflowCredential(res.stdout, workflowRunnerCredential);
+      const stderr = this.redactWorkflowCredential(res.stderr, workflowRunnerCredential);
 
       if (res.exitCode !== 0) {
         return {
           successBoolean: false,
-          responseString: `Command failed with exit code ${ res.exitCode }:\n${ res.stderr || res.stdout }`,
+          responseString: `Command failed with exit code ${ res.exitCode }:\n${ stderr || stdout }`,
         };
       }
 
       return {
         successBoolean: true,
-        responseString: res.stdout || '(no output)',
+        responseString: stdout || '(no output)',
       };
     } catch (error) {
+      const message = this.redactWorkflowCredential(error instanceof Error ? error.message : String(error), workflowRunnerCredential);
       return {
         successBoolean: false,
-        responseString: `Error executing command: ${ (error as Error).message }`,
+        responseString: `Error executing command: ${ message }`,
       };
     } finally { revoke?.(); }
+  }
+
+  private redactWorkflowCredential(value: string, credential?: string): string {
+    return credential ? value.split(credential).join('[REDACTED workflow run credential]') : value;
   }
 
 }

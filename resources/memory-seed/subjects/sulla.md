@@ -12,7 +12,7 @@ Sulla Desktop is an Electron application and agent harness. Its host process run
 ## Facts
 - Sulla Desktop has three main execution layers: the Electron main process, the Linux Sulla VM, and Vue renderer windows.
 - In v7 recall mode, environment knowledge belongs in recalled `sulla.md`, `project-<subject>.md`, and `skills.md` pages rather than duplicated system-prompt boilerplate.
-- The Sulla CLI is `/usr/local/bin/sulla` in the VM and uses `sulla <category>/<tool> '<json>'` for built-in tools.
+- Desktop installs the bundled POSIX-shell Sulla CLI at `/usr/local/bin/sulla` in the VM during startup; workflow mode uses `curl`, not Node.js. A workflow `meta/exec` targeting the VM receives its active runner credential as `SULLA_WORKFLOW_RUN_TOKEN` for that command; `sulla <category>/<tool> '<json>'` forwards calls through the workflow manager's `/internal/tools` gate, which scopes each call to one tool and the workflow owner's execution. Workflow CLI mode skips the guest-wide env file and agent-session lookup; it does not copy an agent-container session token into the VM. The VM's existing guest env remains separately readable by root exec commands.
 - Integrations use `sulla <account_id>/<slug> '<json>'`; MCP tools use `sulla <account_id>/mcp/<tool> '<json>'`.
 
 ## Rules

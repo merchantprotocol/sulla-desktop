@@ -42,7 +42,9 @@ export class WorkflowRunCredentials {
       agent_id:              `workflow:${ identity.executionId }`,
       workflow_execution_id: identity.executionId,
       scopes:                [scope],
-      expiresInSeconds:      3600,
+      // The gateway request itself is bounded to 120 seconds; keep its
+      // downstream capability no longer-lived than that one tool call.
+      expiresInSeconds:      120,
     }, this.capabilitySigningKey, 'sulla-workflow-manager');
   }
 

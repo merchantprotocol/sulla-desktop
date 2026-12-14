@@ -598,10 +598,7 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
     await this.runtimeCommand(['copy', `guest:${ vmPath }`, hostPath]);
   }
 
-  /**
-   * Write the host-side API token and the guest's /etc/sulla-env. The runtime
-   * guest has no Node.js, so the in-guest sulla CLI and daemon are not installed.
-   */
+  /** Write the host-side API token and the guest's `/etc/sulla-env`. */
   protected async writeGuestSullaEnv() {
     // --- Ensure the host-side API token file exists (independent of VM state) ---
     const crypto = await import('node:crypto');
@@ -632,6 +629,16 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
 
     await this.writeFile('/etc/sulla-env', sullaEnv, 0o644);
     console.log('[sulla-runtime] wrote /etc/sulla-env');
+  }
+
+  /** Install the bundled POSIX CLI in the guest; safe to repeat on every boot. */
+  private async installGuestSullaCli(): Promise<void> {
+    const source = path.join(paths.resources, 'darwin', 'bin', 'sulla');
+    await fs.promises.access(source, fs.constants.R_OK);
+    const target = '/usr/local/bin/sulla';
+    await this.execCommand({ root: true }, 'mkdir', '-p', '/usr/local/bin');
+    await this.runtimeCommand(['copy', source, `guest:${ target }`]);
+    await this.execCommand({ root: true }, 'chmod', '0755', target);
   }
 
 
@@ -845,6 +852,7 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
     this.#sullaRuntimeForwarder.start();
 
     await this.progressTracker.action('Writing sulla environment', 50, this.writeGuestSullaEnv());
+    await this.progressTracker.action('Installing sulla CLI', 50, this.installGuestSullaCli());
     // Bounded twice: the probe stops polling at the deadline, and a single
     // `docker system info` that hangs on a wedged socket cannot hold it either.
     let dockerApiTimer: NodeJS.Timeout | undefined;
