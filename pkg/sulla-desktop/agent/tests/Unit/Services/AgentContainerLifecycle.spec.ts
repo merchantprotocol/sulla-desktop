@@ -6,25 +6,35 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AgentWorkspaceRemovalGate } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
 import { AgentWorkspaceSaveRecordStore } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceSaveRecordStore';
 import type { AgentWorkspaceRemovalGatePort, SavedWorkspaceLookup } from '@pkg/agent/services/AgentWorkspaceRestoreTypes';
 import type {
+  AgentWorkspaceExcludedFile,
   AgentWorkspaceSaveOptions,
   AgentWorkspaceSaveOutcome,
   AgentWorkspaceSaverPort,
   AgentWorkspaceSaveTarget,
   SavedWorkspaceBundle,
 } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceSaveTypes';
-import type { AgentContainerInventoryPort } from '@pkg/main/agentContainerPrune/AgentContainerInventory';
+import type { AgentContainerInventoryPort, AgentWorkspaceContainerReferencePort } from '@pkg/main/agentContainerPrune/AgentContainerInventory';
+import { AgentWorkspaceGitStateReporter } from '@pkg/main/agentContainerPrune/AgentWorkspaceGitStateReporter';
+import { AgentWorkspaceOwnershipResolver } from '@pkg/main/agentContainerPrune/AgentWorkspaceOwnershipResolver';
+import { AgentWorkspaceRetentionPolicy } from '@pkg/main/agentContainerPrune/AgentWorkspaceRetentionPolicy';
+import { AgentWorkspaceSweeper } from '@pkg/main/agentContainerPrune/AgentWorkspaceSweeper';
 import { AgentContainerLifecyclePolicy } from '@pkg/main/agentContainerPrune/AgentContainerLifecyclePolicy';
 import type { AgentContainerDependencyReclaimerPort, AgentContainerLifecycleSettings } from '@pkg/main/agentContainerPrune/AgentContainerLifecycleTypes';
 import { AgentContainerPruneConfig } from '@pkg/main/agentContainerPrune/AgentContainerPruneConfig';
 import { AgentContainerPruneEligibilityPolicy } from '@pkg/main/agentContainerPrune/AgentContainerPruneEligibilityPolicy';
 import { AgentContainerPruner } from '@pkg/main/agentContainerPrune/AgentContainerPruner';
-import type { AgentContainerInventoryItem, AgentContainerJobState, DiskUsageSnapshot } from '@pkg/main/agentContainerPrune/AgentContainerPruneTypes';
+import type {
+  AgentContainerInventoryItem,
+  AgentContainerJobState,
+  AgentWorkspaceContainerReference,
+  DiskUsageSnapshot,
+} from '@pkg/main/agentContainerPrune/AgentContainerPruneTypes';
 import { AgentContainerSaveThenRemove } from '@pkg/main/agentContainerPrune/AgentContainerSaveThenRemove';
 
 const NOW = Date.parse('2026-12-11T12:00:00.000Z');
@@ -81,7 +91,7 @@ function chat(id: string, idleMs: number): AgentContainerInventoryItem {
 }
 
 /** A Docker stand-in: removing a container frees its SizeRw on the VM disk. */
-class World implements AgentContainerInventoryPort {
+class World implements AgentContainerInventoryPort, AgentWorkspaceContainerReferencePort {
   readonly containers = new Map<string, AgentContainerInventoryItem>();
   readonly jobs = new Map<string, AgentContainerJobState>();
   readonly removed: string[] = [];
@@ -98,6 +108,16 @@ class World implements AgentContainerInventoryPort {
 
   async listAgentContainers(): Promise<AgentContainerInventoryItem[]> {
     return [...this.containers.values()].map(item => ({ ...item }));
+  }
+
+  async listWorkspaceReferences(): Promise<AgentWorkspaceContainerReference[]> {
+    return [...this.containers.values()].map(item => ({
+      id: item.id,
+      name: item.name,
+      labels: item.labels,
+      mountSources: item.mountSources ?? [],
+      persistenceHash: item.persistenceHash ?? null,
+    }));
   }
 
   async inspect(id: string): Promise<AgentContainerInventoryItem> {
@@ -186,7 +206,7 @@ class Rig {
     },
   };
 
-  pruner(settings: Partial<AgentContainerLifecycleSettings> = {}): AgentContainerPruner {
+  pruner(settings: Partial<AgentContainerLifecycleSettings> = {}, workspaces?: AgentWorkspaceSweeper): AgentContainerPruner {
     const lifecycleSettings = { ...SETTINGS, ...settings };
     const recordsWithEvents = {
       write: async(record: Parameters<AgentWorkspaceSaveRecordStore['write']>[0]) => {
@@ -203,6 +223,7 @@ class Rig {
       lock: this.lock,
       logger: this.logs,
       config: new AgentContainerPruneConfig(lifecycleSettings.finishedRetentionMs, 90),
+      workspaces,
       now: () => NOW,
       lifecycle: {
         settings: lifecycleSettings,
@@ -406,31 +427,96 @@ describe('C6 low disk overrides the timers', () => {
 });
 
 describe('Untracked secret-like / oversized files', () => {
-  // risk: data loss on parked — parked saves treat excluded files as unsaved work; stopped saves do not.
-  it('asks the saver to fail on excluded files for parked only', async() => {
-    rig.world.add(agent('d1', 2 * 60 * MIN), PARKED).add(agent('e1', 10 * MIN), STOPPED);
+  // risk: data loss — every lifecycle removal treats excluded files as unsaved work, not only parked saves.
+  it('asks the saver to fail on excluded files for every removal state', async() => {
+    rig.world
+      .add(agent('parked-excluded-option', 61 * MIN), PARKED)
+      .add(agent('finished-excluded-option', 121 * MIN), FINISHED)
+      .add(agent('stopped-excluded-option', 6 * MIN), STOPPED)
+      .add(agent('failed-excluded-option', 6 * MIN), FAILED);
 
     await rig.pruner().runScheduledPass();
 
-    expect(rig.saver.failOnExcluded.get('d1')).toBe(true);
-    expect(rig.saver.failOnExcluded.get('e1')).toBe(false);
+    for (const id of ['parked-excluded-option', 'finished-excluded-option', 'stopped-excluded-option', 'failed-excluded-option']) {
+      expect(rig.saver.failOnExcluded.get(id)).toBe(true);
+    }
   });
 
-  // risk: silent loss — files left out of the WIP commit are named in the record before the container is removed.
-  it('stopped: the record lists the excluded files in unsavedNotes', async() => {
-    rig.world.add(agent('s2', 10 * MIN), STOPPED);
-    rig.saver.outcomes.set('s2', {
+  // risk: data loss and secret leakage — a lying/injected saver cannot authorize deletion when it reports exclusions.
+  it('keeps finished, stopped and failed containers when the saver returns ok with excluded files', async() => {
+    const cases = [
+      { id: 'finished-excluded', ageMs: 121 * MIN, state: FINISHED },
+      { id: 'stopped-excluded', ageMs: 10 * MIN, state: STOPPED },
+      { id: 'failed-excluded', ageMs: 10 * MIN, state: FAILED },
+    ];
+    const excluded = [
+      { relativePath: 'app', file: '.env', reason: 'secret-like', content: 'synthetic-secret-content' },
+      { relativePath: 'app', file: 'backup.bin', reason: 'larger than 1024 bytes', content: 'synthetic-oversized-content' },
+    ] as unknown as AgentWorkspaceExcludedFile[];
+
+    for (const { id, ageMs, state } of cases) {
+      rig.world.add(agent(id, ageMs), state);
+      rig.saver.outcomes.set(id, {
+        ok: true,
+        repos: [{ relativePath: 'app', remoteUrl: 'https://github.com/acme/app.git', branch: 'sulla/wip/x', head: 'a'.repeat(40) }],
+        states: [],
+        excluded,
+      });
+    }
+
+    const result = await rig.pruner().runScheduledPass();
+
+    expect(result.skippedCounts['save-failed']).toBe(cases.length);
+    expect(rig.world.removed).toEqual([]);
+    expect(rig.world.events.some(event => event.startsWith('record:') || event.startsWith('rm:'))).toBe(false);
+    for (const { id } of cases) {
+      expect(rig.world.containers.has(id)).toBe(true);
+      expect(await rig.records.find(hashOf(id))).toBeNull();
+      expect(rig.logs.matching(new RegExp(`Kept sulla-agent-${ id }-0-gen`))).toHaveLength(1);
+    }
+    const logged = rig.logs.lines.map(line => line.message).join('\n');
+    expect(logged).not.toContain('synthetic-secret-content');
+    expect(logged).not.toContain('synthetic-oversized-content');
+    expect(logged).not.toContain('.env');
+    expect(logged).not.toContain('backup.bin');
+  });
+
+  // risk: data loss — after an excluded-file save blocks removal, the subsequent orphan sweep must still see the retained container.
+  it('does not sweep the retained workspace after an excluded-file save blocks container removal', async() => {
+    const id = 'workspace-excluded';
+    const hash = hashOf(id);
+    rig.world.add(agent(id, 10 * MIN), STOPPED);
+    rig.saver.outcomes.set(id, {
       ok: true,
-      repos: [{ relativePath: 'app', remoteUrl: 'https://github.com/acme/app.git', branch: 'sulla/wip/x', head: 'a'.repeat(40) }],
+      repos: [],
       states: [],
       excluded: [{ relativePath: 'app', file: '.env', reason: 'secret-like' }],
     });
+    const removeWorkspace = vi.fn(async() => []);
+    const workspaces = new AgentWorkspaceSweeper({
+      directories: {
+        list: vi.fn(async() => [{ hash, newestShallowMtimeMs: NOW - 8 * 24 * 60 * MIN, legacyRepoPresent: false, unsafe: false, gitState: null }]),
+        readGitStates: vi.fn(async() => new Map()),
+        remove: removeWorkspace,
+      },
+      references: rig.world,
+      owners: new AgentWorkspaceOwnershipResolver({
+        taskThreads: vi.fn(async() => []),
+        existingJobIds: vi.fn(async() => new Set<string>()),
+      }),
+      policy: new AgentWorkspaceRetentionPolicy(24 * 60 * MIN),
+      reporter: new AgentWorkspaceGitStateReporter(rig.logs),
+      logger: rig.logs,
+      now: () => NOW,
+    });
 
-    await rig.pruner().runScheduledPass();
+    const result = await rig.pruner({}, workspaces).runScheduledPass();
 
-    expect(rig.world.removed).toEqual(['s2']);
-    const record = JSON.parse(readFileSync(path.join(rig.recordDir, `${ hashOf('s2') }.json`), 'utf8'));
-    expect(record.unsavedNotes).toContain('app/.env (secret-like)');
+    expect(result.skippedCounts['save-failed']).toBe(1);
+    expect(rig.world.containers.has(id)).toBe(true);
+    expect(rig.world.removed).toEqual([]);
+    expect(result.workspaces?.skippedCounts['container-references-workspace']).toBe(1);
+    expect(removeWorkspace).not.toHaveBeenCalled();
   });
 });
 
