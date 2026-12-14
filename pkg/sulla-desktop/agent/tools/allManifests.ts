@@ -19,6 +19,7 @@ import { clerkToolManifests } from './clerk/manifests';
 import { conversationServersToolManifests } from './conversation_servers/manifests';
 import { desktopToolManifests } from './desktop/manifests';
 import { dockerToolManifests } from './docker/manifests';
+import { domainMemoryToolManifests } from './domainmemory/manifests';
 import { episodicToolManifests } from './episodic/manifests';
 import { extensionsToolManifests } from './extensions/manifests';
 import { filesToolManifests } from './files/manifests';
@@ -64,6 +65,7 @@ export const allToolManifests: ToolManifest[] = [
   ...captureToolManifests,
   ...desktopToolManifests,
   ...dockerToolManifests,
+  ...domainMemoryToolManifests,
   ...extensionsToolManifests,
   ...episodicToolManifests,
   ...functionToolManifests,
