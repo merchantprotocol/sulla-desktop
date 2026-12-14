@@ -21,6 +21,7 @@
  */
 
 import { isCliManagedLoop } from '../languagemodels/BaseLanguageModel';
+import { memorySystemPolicy, type MemorySystemPolicy } from '../memory/MemorySystemPolicy';
 import { v7MemoryScheduler } from '../memory/V7MemoryAgents';
 import { recallV7SubjectMemory } from '../memory/V7SubjectMemory';
 import { MEMORY_CHAR_BUDGET, measureInjectedMemoryBlocks } from '../memory/MemoryBudget';
@@ -161,6 +162,8 @@ const estimateTokensFromChars = (chars: number) => Math.ceil(Math.max(0, chars) 
 export interface SubconsciousMiddlewareOptions {
   /** Whether v7 memory/skill recall and the v7 writer run (false for planning agents). */
   includeObservations: boolean;
+  /** Optional policy override for tests; defaults to the persisted MemorySystemPolicy. */
+  memoryPolicy?:       Pick<MemorySystemPolicy, 'decideRecall'>;
   /**
    * Live progress sink. The awaited subconscious phase blocks the primary
    * agent (recall is never time-limited by design), so without a signal the
@@ -345,28 +348,40 @@ export async function runSubconsciousMiddleware(
   // ends, so it observes the COMPLETED exchange and never competes with the
   // reply for the model.
 
-  // Memory recall is v7 subject memory only: one deterministic lookup, no
-  // LLM call. Any stored subconsciousRecallMode value now behaves as v7.
+  // Memory recall honors the owner's selected Memory System preference
+  // (files-only, compact-file, or v7-subject-memory).
   if (options.includeObservations && analyzable) {
-    launched.push('v7-subject-memory');
-    const threadId = String(meta.threadId || meta.conversationId || 'unknown');
-    // A provider compaction or Sulla summary means the model no longer holds
-    // the earlier injection, so clear this conversation's sent ledger.
-    const reset = Boolean(meta.cliCompactedAt && meta.v7LedgerCompactedAt !== meta.cliCompactedAt) || Boolean(meta.v7LedgerSummarizedAt && meta.v7LedgerSummarizedAt !== meta.lastV7LedgerSummaryReset);
-    const brainBudget = MEMORY_CHAR_BUDGET - 500;
-    const measureBrain = (brain: string) => measureInjectedMemoryBlocks(brain);
-    awaitedTasks.push(timed('v7-subject-memory', 'Recalling subject memory', recallV7SubjectMemory(
-      recentUserTexts(recallState, 3), threadId, reset, { budget: brainBudget, measureBrain }
-    ).then(result => {
-      recallMeta.brainMemoryContext = result?.text || '';
-      recallMeta.brainMemoryStats = result?.stats;
-      if (reset) { recallMeta.v7LedgerCompactedAt = recallMeta.cliCompactedAt; recallMeta.lastV7LedgerSummaryReset = recallMeta.v7LedgerSummarizedAt }
-    }).catch((error) => {
-      // Never fall back silently to the previous turn's brain-memory block.
-      console.warn('[SubconsciousMiddleware] v7 subject-memory recall failed:', error instanceof Error ? error.message : error);
+    const policy = options.memoryPolicy ?? memorySystemPolicy;
+    const recallDecision = await policy.decideRecall(meta);
+    if (recallDecision.kind === 'v7-subject-memory') {
+      launched.push('v7-subject-memory');
+      const threadId = String(meta.threadId || meta.conversationId || 'unknown');
+      // A provider compaction or Sulla summary means the model no longer holds
+      // the earlier injection, so clear this conversation's sent ledger.
+      const reset = Boolean(meta.cliCompactedAt && meta.v7LedgerCompactedAt !== meta.cliCompactedAt) || Boolean(meta.v7LedgerSummarizedAt && meta.v7LedgerSummarizedAt !== meta.lastV7LedgerSummaryReset);
+      const brainBudget = MEMORY_CHAR_BUDGET - 500;
+      const measureBrain = (brain: string) => measureInjectedMemoryBlocks(brain);
+      awaitedTasks.push(timed('v7-subject-memory', 'Recalling subject memory', recallV7SubjectMemory(
+        recentUserTexts(recallState, 3), threadId, reset, { budget: brainBudget, measureBrain }
+      ).then(result => {
+        recallMeta.brainMemoryContext = result?.text || '';
+        recallMeta.brainMemoryStats = result?.stats;
+        if (reset) { recallMeta.v7LedgerCompactedAt = recallMeta.cliCompactedAt; recallMeta.lastV7LedgerSummaryReset = recallMeta.v7LedgerSummarizedAt }
+      }).catch((error) => {
+        // Never fall back silently to the previous turn's brain-memory block.
+        console.warn('[SubconsciousMiddleware] v7 subject-memory recall failed:', error instanceof Error ? error.message : error);
+        recallMeta.brainMemoryContext = '';
+        recallMeta.brainMemoryStats = undefined;
+      })));
+    } else if (recallDecision.kind === 'compact-file') {
+      launched.push('compact-memory-file');
+      recallMeta.brainMemoryContext = recallDecision.text || '';
+      recallMeta.brainMemoryStats = undefined;
+    } else {
+      skipped.push(`brain-memory:${ recallDecision.reason || 'disabled' }`);
       recallMeta.brainMemoryContext = '';
       recallMeta.brainMemoryStats = undefined;
-    })));
+    }
   }
   // R10. Team recall — lead agents (non-empty can_call) get a Team directory
   // ranked by the current situation (plus the shared "Calling your team"
@@ -437,7 +452,7 @@ export async function runSubconsciousMiddleware(
  */
 export function runV7MemoryWriter(
   state: BaseThreadState,
-  options: { includeObservations: boolean },
+  options: { includeObservations: boolean; memoryPolicy?: Pick<MemorySystemPolicy, 'shouldRunV7Writer'> },
 ): void {
   const meta = state.metadata as any;
   if (meta.workflowNodeId || meta.activeWorkflow || meta.scopedWorkflowId) {
@@ -449,7 +464,10 @@ export function runV7MemoryWriter(
 
   const threadId = String(meta.threadId || meta.conversationId || '');
   if (!threadId) return;
-  v7MemoryScheduler.submit(threadId, state, String(meta.turnId || `m${ state.messages.length }`));
+  const policy = options.memoryPolicy ?? memorySystemPolicy;
+  void policy.shouldRunV7Writer(meta).then((enabled) => {
+    if (enabled) v7MemoryScheduler.submit(threadId, state, String(meta.turnId || `m${ state.messages.length }`));
+  }).catch(() => undefined);
 }
 
 

@@ -523,9 +523,11 @@ export interface IpcMainInvokeEvents {
     button?:     'left' | 'right' | 'middle' | 'none';
     clickCount?: number;
   }) => boolean;
-  'sulla-settings-get':    (property: string, defaultValue?: any) => any;
-  'sulla-settings-set':    (property: string, value: any, cast?: string) => void;
-  'sulla-settings-delete': (property: string) => void;
+  'sulla-settings-get':               (property: string, defaultValue?: any) => any;
+  'sulla-settings-set':               (property: string, value: any, cast?: string) => void;
+  'sulla-settings-delete':            (property: string) => void;
+  'memory-system:status':             () => import('@pkg/agent/memory/MemorySystemPolicy').MemorySystemStatus;
+  'memory-system:ensure-compact-file': () => { created: boolean; resolvedPath: string };
   'open-capture-studio':   () => void;
   'sulla-settings:get':    (key: string) => any;
   'sulla-settings:set':    (key: string, value: any, cast?: string) => any;

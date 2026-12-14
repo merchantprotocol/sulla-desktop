@@ -19,6 +19,7 @@ import {
   type DreamCursorStore,
   type DreamModel,
 } from './V7Dreamer';
+import { memorySystemPolicy } from './MemorySystemPolicy';
 import { DreamDuplicateSweeper, type DuplicateSweepCursor, type SweepCursorValue } from './V7DuplicateSweeper';
 
 export const DREAMER_INTERVAL_SETTING = 'dreamerIntervalMinutes';
@@ -103,9 +104,10 @@ export class V7DreamerRuntime {
       const store = new V7DreamRepository();
       V7DreamerRuntime.instance = new V7Dreamer({
         store,
-        cursor:  new SettingsDreamCursor(),
-        model:   new SubconsciousDreamModel(),
-        sweeper: new DreamDuplicateSweeper(store, new SettingsDreamSweepCursor()),
+        cursor:    new SettingsDreamCursor(),
+        model:     new SubconsciousDreamModel(),
+        sweeper:   new DreamDuplicateSweeper(store, new SettingsDreamSweepCursor()),
+        isEnabled: () => memorySystemPolicy.shouldRunV7Dreamer(),
       });
     }
 

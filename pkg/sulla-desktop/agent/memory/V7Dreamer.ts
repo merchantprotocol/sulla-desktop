@@ -128,6 +128,7 @@ export interface DreamModel {
 
 export type DreamOutcome =
   | 'dreamed'
+  | 'skipped_disabled'
   | 'skipped_in_flight'
   | 'skipped_not_due'
   | 'skipped_empty'
@@ -235,6 +236,7 @@ export interface V7DreamerDeps {
   validator?: DreamOutputValidator;
   prompts?:   DreamPromptBuilder;
   sweeper?:   DuplicateSweepRunner;
+  isEnabled?: () => Promise<boolean>;
 }
 
 export class V7Dreamer {
@@ -277,6 +279,9 @@ export class V7Dreamer {
     let memoriesRead = { episodes: 0, items: 0 };
     let modelCalls = 0;
     try {
+      if (this.deps.isEnabled && !(await this.deps.isEnabled())) {
+        return this.finish(options, startedAt, { outcome: 'skipped_disabled', window: null, reason: 'disabled by memory system setting' });
+      }
       const [lastWindowEnd, intervalMinutes] = await Promise.all([
         this.deps.cursor.getLastWindowEnd(),
         this.deps.cursor.getIntervalMinutes(),

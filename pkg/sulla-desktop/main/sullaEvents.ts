@@ -192,6 +192,18 @@ export function initSullaEvents(): void {
     }
   });
 
+  ipcMainProxy.handle('memory-system:status', async() => {
+    const { memorySystemPolicy } = await import('@pkg/agent/memory/MemorySystemPolicy');
+
+    return memorySystemPolicy.getStatus();
+  });
+
+  ipcMainProxy.handle('memory-system:ensure-compact-file', async() => {
+    const { memorySystemPolicy } = await import('@pkg/agent/memory/MemorySystemPolicy');
+
+    return memorySystemPolicy.ensureCompactFile();
+  });
+
   // ─────────────────────────────────────────────────────────────
   // System Prompt sections — DB-backed editable core of the agent
   // system prompt (see SystemPromptSectionModel / migration 0048).

@@ -8,6 +8,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 
+import MemorySystemCard from './MemorySystemCard.vue';
 import PrefCard from '../PrefCard.vue';
 import PrefRow from '../PrefRow.vue';
 import PrefToggle from '../PrefToggle.vue';
@@ -149,6 +150,8 @@ function saveName(setting: typeof botName, event: Event) {
         >
       </PrefRow>
     </PrefCard>
+
+    <MemorySystemCard />
 
     <PrefCard
       v-if="prompts.edits.value.length"
