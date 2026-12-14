@@ -105,11 +105,18 @@ describe('spawn_agent worker mapping identity', () => {
   // Story: Jonathon keeps older and automatic Codex choices working while GPT-6.3 Astra is added
   // Asked: 2026-12-14 · Source: Sulla chat and ACCEPTANCE A5
   // Catches: catalog-policy changes that make a previously usable Codex choice fail at spawn
-  it.each(['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-5.6-luna', 'codex'])('still launches the existing Codex choice %s', async model => {
+  it.each(['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-5.6-luna'])('still launches the existing Codex choice %s', async model => {
     const { worker, launch } = harness();
     const result = await worker.call({ tasks: [{ prompt: 'synthetic work', model }] });
     expect(result.success, JSON.stringify(result)).toBe(true);
     expect((launch.mock.calls[0][0] as any[])[0].model).toBe(model);
+  });
+
+  it('still launches Auto without forcing a model override', async() => {
+    const { worker, launch } = harness();
+    const result = await worker.call({ tasks: [{ prompt: 'synthetic work' }] });
+    expect(result.success, JSON.stringify(result)).toBe(true);
+    expect((launch.mock.calls[0][0] as any[])[0].model).toBeUndefined();
   });
 
   it('lets a pending mapping registration coexist with a valid explicit override', async() => {
