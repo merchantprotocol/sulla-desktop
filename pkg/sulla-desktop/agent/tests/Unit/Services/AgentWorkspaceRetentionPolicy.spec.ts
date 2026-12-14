@@ -251,10 +251,10 @@ describe('AgentWorkspaceSweeper', () => {
         persistenceHash: HASH,
       }]),
     };
-    const resolve = vi.fn(async(input: Parameters<AgentWorkspaceOwnershipResolver['resolve']>[0]) => new Map(input.hashes.map(hash => [hash, {
+    const resolve = vi.fn(async(input: Parameters<AgentWorkspaceOwnershipResolver['resolve']>[0]) => new Map<string, Awaited<ReturnType<AgentWorkspaceOwnershipResolver['resolve']>> extends Map<string, infer Ownership> ? Ownership : never>(input.hashes.map(hash => [hash, {
       owner: { kind: 'delegated' as const, tasks: [task({ jobStatus: 'failed', taskStatus: 'error', finishedAtMs: NOW - HOUR })] },
       referencedByContainer: input.references.some(reference => reference.persistenceHash === hash),
-    }] as const)));
+    }])));
     const sweeper = new AgentWorkspaceSweeper({
       directories: {
         list: vi.fn(async() => [{ hash: HASH, newestShallowMtimeMs: NOW - HOUR, legacyRepoPresent: false, unsafe: false, gitState: null }]),
