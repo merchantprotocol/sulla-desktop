@@ -137,6 +137,25 @@ export interface RemotePendingDecision {
   createdAt?:     string;
 }
 
+export interface RemoteHeartbeatStatus {
+  threadId:        string;
+  enabled:         boolean;
+  intervalMinutes: number | null;
+  message:         string;
+  nextAt:          number | null;
+  startedAt:       number | null;
+  expiresAt:       number | null;
+  paused:          boolean;
+  actor:           string | null;
+  defaultMessage:  string;
+}
+
+export interface RemoteHeartbeatUpdateInput {
+  intervalMinutes: number | null;
+  message?:        string;
+  expiresAt?:      number | null;
+}
+
 export interface RemoteDiagnosticsReport {
   ok:             boolean;
   checkedAt:      string;

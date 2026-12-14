@@ -10,6 +10,7 @@ import type { Express, NextFunction, Request, Response } from 'express';
 import type { RemoteDiagnosticsReport, TailscaleStatusSnapshot } from '@pkg/shared/remoteAccess';
 
 import type { AuthVerificationResult, RemoteAccessAuth } from './RemoteAccessAuth';
+import type { RemoteHeartbeatController } from './RemoteAccessRuntimeAdapters';
 import type { RemoteChatBridge } from './RemoteChatBridge';
 import type { RemoteTabRegistry } from './RemoteTabRegistry';
 
@@ -19,10 +20,12 @@ export interface RemoteAccessRoutesDeps {
   auth:               RemoteAccessAuth;
   tabs:               RemoteTabRegistry;
   chat:               RemoteChatBridge;
+  heartbeat?:         RemoteHeartbeatController;
   getTailscaleStatus: () => TailscaleStatusSnapshot;
   getAppVersion:      () => string;
   isSecureRequest:    (req: Request) => boolean;
   disconnectSession:  (sessionId: string) => void;
+  notifyTabsChanged?: () => void;
 }
 
 /**
@@ -210,8 +213,51 @@ export class RemoteAccessRoutes {
     });
 
     app.get('/api/remote/v1/threads/:threadId/messages', requireAuth, async(req: Request, res: Response) => {
-      const limit = Number(req.query.limit) || 200;
+      const limit = Number(req.query.limit) || 400;
       res.json(await this.deps.chat.getThreadMessages(String(req.params.threadId), limit));
+    });
+
+    app.get('/api/remote/v1/threads/:threadId/heartbeat', requireAuth, async(req: Request, res: Response) => {
+      if (!this.deps.heartbeat) { res.status(501).json({ ok: false, error: 'Heartbeat control unavailable' }); return; }
+      const rawId = String(req.params.threadId || '').trim();
+      const tab = this.deps.tabs.findByThreadId(rawId) ?? this.deps.tabs.findByTabId(rawId);
+      const primary = tab?.backendThreadId || rawId;
+      const fallbacks = [tab?.chatThreadId, tab?.tabId, rawId].filter((v): v is string => Boolean(v && v !== primary));
+      try {
+        const heartbeat = await this.deps.heartbeat.get(primary, fallbacks);
+        res.json({ ok: true, heartbeat });
+      } catch (error) {
+        res.status(500).json({ ok: false, error: error instanceof Error ? error.message : 'Failed to load heartbeat' });
+      }
+    });
+
+    app.put('/api/remote/v1/threads/:threadId/heartbeat', requireAuth, async(req: Request, res: Response) => {
+      if (!this.deps.heartbeat) { res.status(501).json({ ok: false, error: 'Heartbeat control unavailable' }); return; }
+      const rawId = String(req.params.threadId || '').trim();
+      const tab = this.deps.tabs.findByThreadId(rawId) ?? this.deps.tabs.findByTabId(rawId);
+      const primary = tab?.backendThreadId || rawId;
+      const rawMins = req.body?.intervalMinutes;
+      const intervalMinutes = rawMins === null || rawMins === undefined || rawMins === ''
+        ? null
+        : Number(rawMins);
+      if (intervalMinutes !== null && (!Number.isFinite(intervalMinutes) || intervalMinutes < 0.1 || intervalMinutes > 1440)) {
+        res.status(400).json({ ok: false, error: 'intervalMinutes must be null or between 0.1 and 1440' });
+        return;
+      }
+      const message = typeof req.body?.message === 'string' ? req.body.message : undefined;
+      const hasExpiry = Object.prototype.hasOwnProperty.call(req.body ?? {}, 'expiresAt');
+      const expiresAt = req.body?.expiresAt === null ? null : (typeof req.body?.expiresAt === 'number' && Number.isFinite(req.body.expiresAt) ? req.body.expiresAt : undefined);
+      try {
+        const heartbeat = await this.deps.heartbeat.set(primary, {
+          intervalMinutes,
+          message,
+          ...(hasExpiry ? { expiresAt: expiresAt ?? null } : {}),
+        });
+        this.deps.notifyTabsChanged?.();
+        res.json({ ok: true, heartbeat });
+      } catch (error) {
+        res.status(500).json({ ok: false, error: error instanceof Error ? error.message : 'Failed to update heartbeat' });
+      }
     });
 
     app.post('/api/remote/v1/threads/:threadId/messages', requireAuth, async(req: Request, res: Response) => {

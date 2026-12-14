@@ -15,6 +15,7 @@ export class ThreadSyncController {
     this.scroller = scroller;
     this.onRender = callbacks.render;
     this.onSelectTab = callbacks.selectTab;
+    this.onRefreshHeartbeat = callbacks.refreshHeartbeat;
     this.syncing = false;
   }
 
@@ -22,10 +23,11 @@ export class ThreadSyncController {
     const sync = () => {
       if (document.hidden || !this.state.authenticated || this.state.view !== 'chat' || !this.state.selectedThreadId) return;
       void this.loadMessages(this.state.selectedThreadId, true);
+      if (!this.state.hbSheetOpen) void this.onRefreshHeartbeat?.(this.state.selectedThreadId);
     };
     document.addEventListener('visibilitychange', sync);
     window.addEventListener('focus', sync);
-    setInterval(() => { if (!this.state.tabPickerOpen) sync(); }, 4000);
+    setInterval(() => { if (!this.state.tabPickerOpen && !this.state.hbSheetOpen) sync(); }, 4000);
   }
 
   matchesActiveThread(threadId) {
@@ -83,7 +85,10 @@ export class ThreadSyncController {
         void this.onSelectTab(active.tabId, false);
         return;
       }
-      if (event.type === 'hello' || tabsChanged || decisionsChanged) this.onRender();
+      if (event.type === 'hello' || tabsChanged || decisionsChanged) {
+        if (!this.state.hbSheetOpen) this.onRender();
+        if (this.state.selectedThreadId && !this.state.hbSheetOpen) void this.onRefreshHeartbeat?.(this.state.selectedThreadId);
+      }
       if (event.type === 'hello' && this.state.selectedThreadId) void this.loadMessages(this.state.selectedThreadId, true);
       return;
     }

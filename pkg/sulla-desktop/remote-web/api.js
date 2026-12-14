@@ -60,6 +60,12 @@ export class RemoteApiClient {
     return this.request('POST', `/api/remote/v1/threads/${ encodeURIComponent(threadId) }/messages`, { content, agentId, inject });
   }
   stopRun(threadId) { return this.request('POST', `/api/remote/v1/threads/${ encodeURIComponent(threadId) }/stop`); }
+  getHeartbeat(threadId) {
+    return this.request('GET', `/api/remote/v1/threads/${ encodeURIComponent(threadId) }/heartbeat`);
+  }
+  setHeartbeat(threadId, payload) {
+    return this.request('PUT', `/api/remote/v1/threads/${ encodeURIComponent(threadId) }/heartbeat`, payload);
+  }
   listAgents() { return this.request('GET', '/api/remote/v1/agents'); }
   listDecisions() { return this.request('GET', '/api/remote/v1/decisions'); }
   resolveDecision(id, payload) {

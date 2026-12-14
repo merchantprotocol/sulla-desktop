@@ -16,6 +16,7 @@ import {
   DesktopRemoteAgentChannelAdapter,
   DesktopRemoteAgentsCatalog,
   DesktopRemoteDecisionBroker,
+  DesktopRemoteHeartbeatController,
   DesktopRemoteSleepHold,
   DesktopRemoteThreadActivityProvider,
   ElectronRemoteTabWindowDispatcher,
@@ -68,6 +69,7 @@ export class RemoteAccessServiceProvider {
       auth,
       tabs,
       chat,
+      heartbeat:          new DesktopRemoteHeartbeatController(),
       staticDir:          this.resolvePwaStaticDir(),
       getTailscaleStatus: () => coordinatorRef!.getLastTailscaleStatus(),
       getAppVersion:      () => {

@@ -15,6 +15,7 @@ import type { TailscaleStatusSnapshot } from '@pkg/shared/remoteAccess';
 
 import type { RemoteAccessAuth } from './RemoteAccessAuth';
 import { RemoteAccessRoutes } from './RemoteAccessRoutes';
+import type { RemoteHeartbeatController } from './RemoteAccessRuntimeAdapters';
 import type { RemoteChatBridge } from './RemoteChatBridge';
 import type { RemoteTabRegistry } from './RemoteTabRegistry';
 
@@ -27,6 +28,7 @@ export interface RemoteAccessServerOptions {
   auth:               RemoteAccessAuth;
   tabs:               RemoteTabRegistry;
   chat:               RemoteChatBridge;
+  heartbeat?:         RemoteHeartbeatController;
   staticDir:          string;
   getTailscaleStatus: () => TailscaleStatusSnapshot;
   getAppVersion:      () => string;
@@ -55,10 +57,12 @@ export class RemoteAccessServer {
       auth:               options.auth,
       tabs:               options.tabs,
       chat:               options.chat,
+      heartbeat:          options.heartbeat,
       getTailscaleStatus: options.getTailscaleStatus,
       getAppVersion:      options.getAppVersion,
       isSecureRequest:    req => this.isSecureRequest(req),
       disconnectSession:  sessionId => this.disconnectSession(sessionId),
+      notifyTabsChanged:  () => { void this.broadcastTabs(); },
     }).mount(this.app);
     this.setupStaticPwa();
   }

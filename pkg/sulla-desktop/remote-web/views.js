@@ -7,9 +7,10 @@ import { ThreadStateIcons } from './stateIcons.js';
 import { TranscriptFormatter } from './transcript.js';
 
 export class RemoteViewsRenderer {
-  constructor(transcript = new TranscriptFormatter()) {
+  constructor(transcript = new TranscriptFormatter(), heartbeat = null) {
     this.icons = new ThreadStateIcons();
     this.transcript = transcript;
+    this.heartbeat = heartbeat;
   }
   escapeHtml(value) {
     return String(value ?? '')
@@ -262,6 +263,7 @@ export class RemoteViewsRenderer {
                 <span class="tab-popover-label">Text</span>
                 ${ this.transcript.renderTextSizeControl(state.fontSize) }
               </div>
+              ${ this.heartbeat ? this.heartbeat.renderDropdownRow(state) : '' }
               <div class="tab-popover-row tab-popover-actions">
                 <button class="mini-btn" data-action="focus-tab" data-tab-id="${ this.escapeHtml(activeTab.tabId) }">Focus Mac</button>
                 <button class="mini-btn" data-action="rename-tab" data-tab-id="${ this.escapeHtml(activeTab.tabId) }">Rename</button>
@@ -284,10 +286,12 @@ export class RemoteViewsRenderer {
       </div>
       <div id="activity-bar" class="activity-bar" ${ activityBarText ? '' : 'style="display:none;"' }>${ this.escapeHtml(activityBarText) }</div>
       <form class="composer" data-form="send">
+        ${ this.heartbeat ? this.heartbeat.renderComposerButton(state) : '' }
         <textarea id="composer-input" name="content" rows="1" placeholder="${ running ? 'Send follow-up to inject…' : 'Message Sulla…' }"></textarea>
         ${ running ? '<button class="btn danger" type="button" data-action="stop-run">Stop</button>' : '' }
         <button class="btn primary" type="submit">${ running ? 'Inject' : 'Send' }</button>
       </form>
+      ${ this.heartbeat ? this.heartbeat.renderSheet(state) : '' }
     `;
   }
 

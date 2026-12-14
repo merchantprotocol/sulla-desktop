@@ -5,6 +5,7 @@
 
 import { RemoteApiClient } from './api.js';
 import { DecisionInteractionController } from './decisions.js';
+import { HeartbeatSheetController } from './heartbeat.js';
 import { TranscriptScroller } from './scroller.js';
 import { ThreadSyncController } from './sync.js';
 import { TranscriptFormatter } from './transcript.js';
@@ -15,7 +16,6 @@ export class SullaRemotePwaApp {
     this.root = root;
     this.api = new RemoteApiClient();
     this.transcript = new TranscriptFormatter();
-    this.views = new RemoteViewsRenderer(this.transcript);
     this.scroller = new TranscriptScroller();
     this.state = {
       authenticated:         false,
@@ -34,6 +34,7 @@ export class SullaRemotePwaApp {
       messagesByThread:      new Map(),
       streamingByThread:     new Map(),
       activityByThread:      new Map(),
+      heartbeatByThread:     new Map(),
       runningThreads:        new Set(),
       decisions:             [],
       questionAnswers:       new Map(),
@@ -44,13 +45,20 @@ export class SullaRemotePwaApp {
       deferredInstallPrompt: null,
       showJumpBottom:        false,
       tabPickerOpen:         false,
+      hbSheetOpen:           false,
+      hbDraft:               null,
+      hbSaving:              false,
+      hbError:               null,
       detailLevel:           this.transcript.loadDetailLevel(),
       fontSize:              this.transcript.loadFontSize(),
     };
     this.decisionCtrl = new DecisionInteractionController(this.api, this.state, () => this.render());
+    this.heartbeatCtrl = new HeartbeatSheetController(this.api, this.state, () => this.render());
+    this.views = new RemoteViewsRenderer(this.transcript, this.heartbeatCtrl);
     this.syncCtrl = new ThreadSyncController(this.api, this.state, this.transcript, this.scroller, {
-      render:    () => this.render(),
-      selectTab: (id, focus) => this.selectTab(id, focus),
+      render:           () => this.render(),
+      selectTab:        (id, focus) => this.selectTab(id, focus),
+      refreshHeartbeat: id => this.heartbeatCtrl.refresh(id, true),
     });
   }
 
@@ -64,6 +72,7 @@ export class SullaRemotePwaApp {
     this.consumePairFragment();
     this.bindEvents();
     this.syncCtrl.start();
+    this.heartbeatCtrl.startTicker();
     this.api.onConnectionState((connected) => { this.state.wsConnected = connected; this.render(); });
     this.api.onEvent(event => this.syncCtrl.handleServerEvent(event));
     await this.refreshAuthAndBoot();
@@ -118,6 +127,7 @@ export class SullaRemotePwaApp {
     this.scroller.pinToBottom();
     this.render();
     if (focusOnDesktop) this.api.focusTab(tab.tabId).catch(() => undefined);
+    void this.heartbeatCtrl.refresh(this.state.selectedThreadId, true);
     await this.syncCtrl.loadMessages(this.state.selectedThreadId, false);
   }
 
@@ -149,6 +159,8 @@ export class SullaRemotePwaApp {
     this.root.addEventListener('input', (e) => {
       const input = e.target.closest('input[data-question-custom]');
       if (input) this.decisionCtrl.updateCustomInput(input.dataset.id, Number(input.dataset.qi), input.value);
+      const hbField = e.target.closest('[data-hb-input]');
+      if (hbField) this.heartbeatCtrl.handleInput(hbField.dataset.hbInput, hbField.value);
     });
     this.root.addEventListener('submit', (e) => {
       const form = e.target.closest('form[data-form]');
@@ -161,6 +173,7 @@ export class SullaRemotePwaApp {
   async handleAction(action, data) {
     this.state.error = null;
     this.state.notice = null;
+    if (action && action.startsWith('hb-')) return this.heartbeatCtrl.handleAction(action, data);
     if (action === 'recheck-auth') return this.refreshAuthAndBoot();
     if (action === 'toggle-settings') {
       if (!this.state.authenticated) return;
