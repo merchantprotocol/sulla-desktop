@@ -7,12 +7,20 @@ export type ScheduleCronBuildResult =
   | { ok: true; cronExpression: string }
   | { ok: false; reason: string };
 
+/** A production schedule trigger that could not be armed, with the reason it was skipped. */
+export interface UnarmedSchedule {
+  workflowId:   string;
+  workflowName: string;
+  nodeId:       string;
+  reason:       string;
+}
+
 /** Builds the cron expressions shared by the Desktop and workflow manager schedulers. */
 export class WorkflowScheduleCronBuilder {
   private readonly supportedLongIntervals = [60, 120, 180, 240, 360, 480, 720, 1440];
 
   build(config: Record<string, unknown>): ScheduleCronBuildResult {
-    const frequency = String(config.frequency ?? 'daily');
+    const frequency = String(config.frequency || 'daily');
     const minute = Number(config.minute ?? 0);
     const hour = Number(config.hour ?? 9);
 
