@@ -155,7 +155,7 @@ export class MemoryWriterInboxService {
     const claimedAt = this.now();
     this.outstanding.set(batchId, { domain: lane, size: threads.length, at: claimedAt });
     this.lastClaims.set(lane, { batchId, size: threads.length, at: claimedAt });
-    const oldest = Math.min(...threads.map(thread => thread.firstNotifiedAt.getTime()));
+    const oldest = threads.reduce((min, thread) => Math.min(min, thread.firstNotifiedAt.getTime()), Number.POSITIVE_INFINITY);
     this.log('claim', {
       domain:      lane,
       batchId,

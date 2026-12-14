@@ -68,7 +68,7 @@ export class MemoryWriterInboxRepository {
       WHERE (inbox.domain, inbox.thread_id) IN (
         SELECT domain, thread_id FROM memory_writer_inbox
         WHERE domain = $1 AND claimed_batch_id IS NULL
-          AND last_notified_at <= now() - ($4 * interval '1 millisecond')
+          AND last_notified_at <= now() - ($4::int * interval '1 millisecond')
           AND (not_before IS NULL OR not_before <= now())
         ORDER BY first_notified_at
         FOR UPDATE SKIP LOCKED
@@ -109,7 +109,7 @@ export class MemoryWriterInboxRepository {
     if (!threadIds.length) return [];
     const rows = await this.database.query<any>(`UPDATE memory_writer_inbox SET
         claimed_batch_id = NULL, claimed_by = NULL, claimed_at = NULL, claimed_generation = NULL,
-        not_before = now() + ($3 * interval '1 millisecond')
+        not_before = now() + ($3::int * interval '1 millisecond')
       WHERE claimed_batch_id = $1 AND thread_id = ANY($2::text[]) AND attempts < $4
       RETURNING thread_id`, [batchId, [...threadIds], Math.max(0, Math.floor(delayMs)), maxAttempts]);
 
@@ -126,7 +126,7 @@ export class MemoryWriterInboxRepository {
     const rows = await this.database.query<any>(`UPDATE memory_writer_inbox SET
         claimed_batch_id = NULL, claimed_by = NULL, claimed_at = NULL, claimed_generation = NULL
       WHERE claimed_batch_id IS NOT NULL
-        AND (claimed_by <> $1 OR claimed_at <= now() - ($2 * interval '1 millisecond'))
+        AND (claimed_by <> $1 OR claimed_at <= now() - ($2::int * interval '1 millisecond'))
       RETURNING domain, thread_id`, [currentOwnerId, Math.max(0, Math.floor(leaseMs))]);
 
     return rows.map(row => ({ domain: row.domain as MemoryDomain, threadId: String(row.thread_id) }));
@@ -136,12 +136,12 @@ export class MemoryWriterInboxRepository {
     const rows = await this.database.query<any>(`SELECT domain,
         count(*) FILTER (WHERE claimed_batch_id IS NULL)::int AS pending,
         count(*) FILTER (WHERE claimed_batch_id IS NULL
-          AND last_notified_at <= now() - ($1 * interval '1 millisecond')
+          AND last_notified_at <= now() - ($1::int * interval '1 millisecond')
           AND (not_before IS NULL OR not_before <= now()))::int AS eligible,
         count(*) FILTER (WHERE claimed_batch_id IS NOT NULL)::int AS claimed,
         (EXTRACT(EPOCH FROM (now() - min(first_notified_at) FILTER (WHERE claimed_batch_id IS NULL))) * 1000)::bigint AS oldest_pending_age_ms,
         (EXTRACT(EPOCH FROM (min(GREATEST(
-          last_notified_at + ($1 * interval '1 millisecond'), COALESCE(not_before, last_notified_at)
+          last_notified_at + ($1::int * interval '1 millisecond'), COALESCE(not_before, last_notified_at)
         )) FILTER (WHERE claimed_batch_id IS NULL) - now())) * 1000)::bigint AS next_eligible_in_ms
       FROM memory_writer_inbox GROUP BY domain`, [Math.max(0, Math.floor(settleMs))]);
 
@@ -159,7 +159,7 @@ export class MemoryWriterInboxRepository {
     const rows = await this.database.query<any>(`UPDATE memory_writer_inbox SET
         claimed_batch_id = NULL, claimed_by = NULL, claimed_at = NULL, claimed_generation = NULL,
         attempts = CASE WHEN $4::boolean THEN 0 ELSE attempts END,
-        not_before = CASE WHEN $3::int > 0 THEN now() + ($3 * interval '1 millisecond') ELSE not_before END
+        not_before = CASE WHEN $3::int > 0 THEN now() + ($3::int * interval '1 millisecond') ELSE not_before END
       WHERE claimed_batch_id = $1 AND ($2::text[] IS NULL OR thread_id = ANY($2::text[]))
       RETURNING thread_id`, [batchId, threadIds ? [...threadIds] : null, Math.max(0, Math.floor(delayMs)), resetAttempts]);
 
