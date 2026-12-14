@@ -126,9 +126,14 @@ export async function openAgentTab(input: OpenAgentTabInput): Promise<void> {
   const precedence = resolveLaunchModelPrecedence({ override: input.runOverrides, workerModelRoute: input.workerModelRoute });
   installWorkerRoute(state, precedence.workerModelRoute, { jobId: input.jobId, taskIndex: 0 });
   meta.agent = { ...(meta.agent ?? {}), ...Object.fromEntries(Object.entries(input.runOverrides ?? {}).filter(([, value]) => value !== undefined)) };
-  if (precedence.step === 'override') await modelRouter.resolve('agents', precedence.choice).catch(() => {
+  if (precedence.step === 'override') await modelRouter.resolve('agents', precedence.choice).catch(error => {
     const requested = precedence.requested!;
-    throw new Error(`Requested model ${ requested.provider }/${ requested.model } is not available (not connected or unknown); refusing to run a different model.`);
+    const reason = error instanceof Error ? error.message : String(error);
+    const detail = reason.includes('is unavailable in the validated catalog')
+      ? 'it is not in the model catalog'
+      : reason;
+    const guidance = reason.includes('requires client') ? " Update the selected provider's CLI in Preferences → AI Models." : '';
+    throw new Error(`Requested model ${ requested.provider }/${ requested.model } can't run: ${ detail }.${ guidance } Refusing to run a different model.`);
   });
   meta.modelDecision = input.modelDecision ?? { requested: precedence.requested, ran: null, step: precedence.step, ...(precedence.reason ? { reason: precedence.reason } : {}) };
   if (input.modelOverride) meta.modelOverride = input.modelOverride;

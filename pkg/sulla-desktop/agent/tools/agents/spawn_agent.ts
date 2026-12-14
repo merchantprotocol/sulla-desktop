@@ -432,8 +432,13 @@ export class SpawnAgentWorker extends BaseTool {
         if (precedence.step === 'override') {
           const { modelRouter } = await import('../../languagemodels/modelRouter');
           const requested = precedence.requested!;
-          try { await modelRouter.resolve('agents', precedence.choice); } catch {
-            throw new Error(`Requested model ${ requested.provider }/${ requested.model } is not available (not connected or unknown); refusing to run a different model.`);
+          try { await modelRouter.resolve('agents', precedence.choice); } catch (error) {
+            const reason = error instanceof Error ? error.message : String(error);
+            const detail = reason.includes('is unavailable in the validated catalog')
+              ? 'it is not in the model catalog'
+              : reason;
+            const guidance = reason.includes('requires client') ? " Update the selected provider's CLI in Preferences → AI Models." : '';
+            throw new Error(`Requested model ${ requested.provider }/${ requested.model } can't run: ${ detail }.${ guidance } Refusing to run a different model.`);
           }
           tasks[i].provider = requested.provider;
           tasks[i].model = requested.model;
@@ -836,8 +841,13 @@ export class SpawnAgentWorker extends BaseTool {
           const { modelRouter } = await import('../../languagemodels/modelRouter');
           const precedence = resolveLaunchModelPrecedence({ override: { provider: task.provider, model: task.model, effort: task.effort } });
           const requested = precedence.requested!;
-          await modelRouter.resolve('agents', precedence.choice).catch(() => {
-            throw new Error(`Requested model ${ requested.provider }/${ requested.model } is not available (not connected or unknown); refusing to run a different model.`);
+          await modelRouter.resolve('agents', precedence.choice).catch(error => {
+            const reason = error instanceof Error ? error.message : String(error);
+            const detail = reason.includes('is unavailable in the validated catalog')
+              ? 'it is not in the model catalog'
+              : reason;
+            const guidance = reason.includes('requires client') ? " Update the selected provider's CLI in Preferences → AI Models." : '';
+            throw new Error(`Requested model ${ requested.provider }/${ requested.model } can't run: ${ detail }.${ guidance } Refusing to run a different model.`);
           });
         }
 
