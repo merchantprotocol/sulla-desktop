@@ -271,3 +271,28 @@ describe('ClaudeCodeService assistant message stream reconciliation', () => {
     expect(text).toBe('Before\n\nAfter');
   });
 });
+
+
+describe('Claude Code 2.1.347 launch contract', () => {
+  // Story: Jonathon can still launch Claude Code after its CLI is upgraded
+  // Asked: 2026-12-14 · Source: Sulla chat and ACCEPTANCE A7
+  // Catches: Sulla emitting an obsolete or incomplete streaming argv that the upgraded CLI rejects
+  it('builds the supported non-interactive stream-json argument contract', () => {
+    const service = new ClaudeCodeService() as any;
+    const command = service.buildProviderCommand({
+      existingSession: 'synthetic-session',
+      mcpConfigPath: '/synthetic/mcp.json',
+      disallowedTools: 'AskUserQuestion,TaskCreate',
+      scopedSupport: false,
+      systemPromptPath: '/synthetic/system.md',
+    });
+    expect(command.executable).toBe('claude');
+    expect(command.args).toEqual([
+      '-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+      '--dangerously-skip-permissions', '--disallowedTools', 'AskUserQuestion,TaskCreate',
+      '--input-format', 'stream-json', '--replay-user-messages',
+      '--settings', expect.any(String), '--resume', 'synthetic-session',
+      '--mcp-config', '/synthetic/mcp.json', '--append-system-prompt-file', '/synthetic/system.md',
+    ]);
+  });
+});
