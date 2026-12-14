@@ -5,8 +5,7 @@
 
 import { RoutineReportRepository } from '../../app/Repositories/RoutineReportRepository';
 import { postgresClient } from '../../database/PostgresClient';
-import { WorkflowModel } from '../../database/models/WorkflowModel';
-import { WorkflowScheduleCronBuilder } from '../../../../packages/workflow-engine/src/WorkflowScheduleCronBuilder.js';
+import { WorkflowScheduleCronBuilder } from '../../../../../packages/workflow-engine/src/WorkflowScheduleCronBuilder.js';
 import { BaseTool, ToolResponse } from '../base';
 import { SCHEDULE_TRIGGER } from '@pkg/pages/editor/workflow/types';
 
@@ -31,6 +30,7 @@ function renderReasons(raw: any): string {
  * error — callers decide whether to surface or silently skip.
  */
 export async function buildRoutinesDigest(): Promise<string> {
+  const { WorkflowModel } = await import('../../database/models/WorkflowModel');
   const repository = new RoutineReportRepository(postgresClient);
   const scheduleScanner = new UnarmableScheduleScanner(
     () => WorkflowModel.listByStatus('production'),
