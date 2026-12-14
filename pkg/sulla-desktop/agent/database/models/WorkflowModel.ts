@@ -29,7 +29,7 @@ interface WorkflowAttributes {
    * disable-able, but cannot be edited or deleted through any user surface.
    */
   system:               boolean;
-  /** sha-256 of the seeded definition + notes — drift detection for `system` rows. */
+  /** sha-256 of the canonical source definition; Files-linked rows use the approved manifest. */
   content_hash:         string | null;
   location:             'desktop' | 'server';
   created_at:           Date;
