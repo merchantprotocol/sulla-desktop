@@ -23,6 +23,7 @@ import type {
   AgentContainerDependencyReclaimerPort,
   AgentContainerLifecycleCandidate,
   AgentContainerLifecycleMode,
+  AgentContainerRemovalOutcome,
   AgentContainerLifecycleSettings,
   AgentContainerLifecycleState,
 } from './AgentContainerLifecycleTypes';
@@ -209,6 +210,7 @@ export class AgentContainerPruner {
         if (!current) continue;
         await this.reportWorkspaceBeforeRemoval(workspaces, current.container);
         const lifecycle = this.dependencies.lifecycle;
+        let verifiedRemoval: Extract<AgentContainerRemovalOutcome, { status: 'removed' }> | undefined;
         if (lifecycle) {
           // B2: even with the lifecycle timers off, nothing is removed before it is saved or recorded.
           const state = lifecycle.policy.stateFor(await this.readPruneEvidence(current.container));
@@ -224,6 +226,7 @@ export class AgentContainerPruner {
             this.increment(skippedCounts, outcome.reason);
             continue;
           }
+          verifiedRemoval = outcome;
         } else {
           try {
             await this.dependencies.inventory.removeStopped(current.container.id);
@@ -237,7 +240,7 @@ export class AgentContainerPruner {
         removed.push(record);
         sizeRwBytes += current.container.sizeRwBytes ?? 0;
         this.dependencies.logger.info(`Removed agent container name=${ record.name } job=${ record.jobId } task=${ record.taskIndex ?? 'chat' } finishedAt=${ record.finishedAt } SizeRw=${ String(record.sizeRwBytes) }`);
-        await this.sweepPrunedWorkspace(workspaces, current.container);
+        await this.sweepPrunedWorkspace(workspaces, current.container, verifiedRemoval);
 
         if (path === 'pressure') {
           after = await this.readUsage(simulatedUsagePercent);
@@ -342,7 +345,7 @@ export class AgentContainerPruner {
         }
         removed.push(this.lifecycleRecord(candidate));
         sizeRwBytes += outcome.sizeRwBytes ?? 0;
-        await this.sweepPrunedWorkspace(workspaces, candidate.container);
+        await this.sweepPrunedWorkspace(workspaces, candidate.container, outcome);
         if (mode === 'low-disk') {
           after = await this.readUsage(simulatedUsagePercent);
           const freeNow = this.vmFreeBytes(after);
@@ -441,10 +444,11 @@ export class AgentContainerPruner {
   private async sweepPrunedWorkspace(
     workspaces: AgentWorkspaceSweepPass | undefined,
     container: AgentContainerInventoryItem,
+    verifiedRemoval?: Extract<AgentContainerRemovalOutcome, { status: 'removed' }>,
   ): Promise<void> {
     if (!workspaces) return;
     try {
-      await workspaces.sweepPrunedContainer(container);
+      await workspaces.sweepPrunedContainer(container, verifiedRemoval);
     } catch (error) {
       this.dependencies.logger.warn(`Agent workspace sweep for ${ container.name } failed: ${ String(error) }`);
     }

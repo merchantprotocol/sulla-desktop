@@ -19,6 +19,7 @@ import type {
   AgentWorkspaceSweepReceipt,
   RemovedAgentWorkspace,
 } from './AgentContainerPruneTypes';
+import type { AgentContainerRemovalOutcome } from './AgentContainerLifecycleTypes';
 import type { AgentWorkspaceGitStateReporter } from './AgentWorkspaceGitStateReporter';
 import type { AgentWorkspaceDelegatedEvidence, AgentWorkspaceOwnership, AgentWorkspaceOwnershipResolver } from './AgentWorkspaceOwnershipResolver';
 import type { AgentWorkspaceRetentionPolicy } from './AgentWorkspaceRetentionPolicy';
@@ -57,6 +58,8 @@ interface PlannedRemoval {
   decision: AgentWorkspaceRetentionDecision & { notModifiedAfterMs: number };
 }
 
+type VerifiedContainerRemoval = Extract<AgentContainerRemovalOutcome, { status: 'removed' }>;
+
 /**
  * One sweep of conversation-workspace directories inside a single-flight prune pass. Containers
  * pruned in this pass only contribute evidence while the container loop runs; one batched sweep
@@ -71,6 +74,7 @@ export class AgentWorkspaceSweepPass {
   private readonly timeBudgetMs: number;
   private readonly ignoredContainerIds = new Set<string>();
   private readonly delegatedEvidence = new Map<string, AgentWorkspaceDelegatedEvidence>();
+  private readonly verifiedSavedHashes = new Set<string>();
   private readonly removed: RemovedAgentWorkspace[] = [];
   private readonly planned: RemovedAgentWorkspace[] = [];
   private readonly skippedCounts: Record<string, number> = {};
@@ -109,8 +113,12 @@ export class AgentWorkspaceSweepPass {
     if (report.verdict !== 'clean') this.warnings.push(report.message);
   }
 
-  /** Records a pruned container's identity (its labels die with it) for the batched sweep. */
-  async sweepPrunedContainer(container: AgentContainerInventoryItem): Promise<void> {
+  /**
+   * Records a pruned container's identity (its labels die with it) for the batched sweep.
+   * Only a successful save-then-remove outcome proves the workspace may be deleted this pass;
+   * a legacy Docker removal or a persisted git-state receipt is not save proof.
+   */
+  async sweepPrunedContainer(container: AgentContainerInventoryItem, verifiedRemoval?: VerifiedContainerRemoval): Promise<void> {
     const jobId = this.delegatedJobId(container);
     const hash = container.persistenceHash ?? null;
     if (!jobId || !hash) return;
@@ -121,6 +129,7 @@ export class AgentWorkspaceSweepPass {
       ...(taskText !== undefined && /^\d+$/.test(taskText) ? { taskIndex: Number(taskText) } : {}),
       ...(persistenceKind ? { persistenceKind } : {}),
     });
+    if (verifiedRemoval?.status === 'removed') this.verifiedSavedHashes.add(hash);
     // A dry run plans as if the planned container removal had happened.
     if (this.options.dryRun) this.ignoredContainerIds.add(container.id);
   }
@@ -170,6 +179,11 @@ export class AgentWorkspaceSweepPass {
           if (decision.reason === 'legacy-repo-present') {
             this.dependencies.logger.info(`Kept agent workspace ${ listing.hash }: legacy-repo-present (left for the Storage cleanup UI)`);
           }
+          continue;
+        }
+        if (!this.verifiedSavedHashes.has(listing.hash)) {
+          this.increment('verified-save-missing');
+          this.dependencies.logger.warn(`Kept agent workspace ${ listing.hash }: no verified save-then-remove outcome in this prune pass`);
           continue;
         }
         candidates.push({ listing, decision: { ...decision, notModifiedAfterMs: decision.notModifiedAfterMs } });
