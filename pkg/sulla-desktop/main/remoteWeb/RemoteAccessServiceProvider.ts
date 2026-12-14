@@ -16,7 +16,6 @@ import {
   DesktopRemoteAgentChannelAdapter,
   DesktopRemoteAgentsCatalog,
   DesktopRemoteDecisionBroker,
-  DesktopRemoteHeartbeatController,
   DesktopRemoteSleepHold,
   DesktopRemoteThreadActivityProvider,
   ElectronRemoteTabWindowDispatcher,
@@ -25,6 +24,7 @@ import {
 } from './RemoteAccessRuntimeAdapters';
 import { RemoteAccessServer } from './RemoteAccessServer';
 import { RemoteChatBridge } from './RemoteChatBridge';
+import { DesktopRemoteHeartbeatController } from './RemoteHeartbeatAdapter';
 import { RemoteTabRegistry } from './RemoteTabRegistry';
 import { TailscaleServeService } from './TailscaleServeService';
 

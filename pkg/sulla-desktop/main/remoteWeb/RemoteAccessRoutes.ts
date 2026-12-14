@@ -10,7 +10,7 @@ import type { Express, NextFunction, Request, Response } from 'express';
 import type { RemoteDiagnosticsReport, TailscaleStatusSnapshot } from '@pkg/shared/remoteAccess';
 
 import type { AuthVerificationResult, RemoteAccessAuth } from './RemoteAccessAuth';
-import type { RemoteHeartbeatController } from './RemoteAccessRuntimeAdapters';
+import type { RemoteHeartbeatController } from './RemoteHeartbeatAdapter';
 import type { RemoteChatBridge } from './RemoteChatBridge';
 import type { RemoteTabRegistry } from './RemoteTabRegistry';
 

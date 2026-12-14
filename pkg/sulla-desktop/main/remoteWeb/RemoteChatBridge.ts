@@ -39,6 +39,7 @@ export interface RemoteHistoryStore {
     pinned:        boolean;
   }>>;
   loadThreadMessages(ids: string[], limit: number): Promise<RemoteChatMessage[]>;
+  appendUserMessage?(ids: string[], msg: RemoteChatMessage): Promise<void>;
   updateTitle(id: string, title: string): Promise<void>;
   isReady(): boolean;
 }
@@ -195,6 +196,8 @@ export class RemoteChatBridge {
       createdAt: Date.now(),
     };
     this.pushLiveMessage(threadId, userMessage);
+    const persistIds = [tab?.chatThreadId, tab?.tabId, threadId].filter((v): v is string => Boolean(v));
+    await this.history.appendUserMessage?.(persistIds, userMessage).catch(() => undefined);
     this.runningThreads.add(threadId);
     this.sleepHold.acquire(`remote-web:${ threadId }`);
     this.emit({ type: 'chat.message', threadId, message: userMessage });
@@ -373,11 +376,11 @@ export class RemoteChatBridge {
   private extractDecision(threadId: string, kind: string, data: Record<string, any>): RemotePendingDecision | null {
     if (kind === 'tool_approval' && data.toolApproval?.approvalId) {
       return {
-        id:             String(data.toolApproval.approvalId),
-        kind:           'approval',
+        id:          String(data.toolApproval.approvalId),
+        kind:        'approval',
         conversationId: threadId,
-        title:          String(data.toolApproval.toolName || data.headline || 'Tool approval required'),
-        description:    String(data.toolApproval.description || data.content || ''),
+        title:       String(data.toolApproval.toolName || data.headline || 'Tool approval required'),
+        description: String(data.toolApproval.description || data.content || ''),
       };
     }
     if (kind === 'tool_question' && data.toolQuestion?.questionId) {
@@ -393,7 +396,5 @@ export class RemoteChatBridge {
     return null;
   }
 
-  private emit(event: RemoteChatEvent): void {
-    this.emitter.emit('event', event);
-  }
+  private emit(event: RemoteChatEvent): void { this.emitter.emit('event', event); }
 }

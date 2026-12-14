@@ -15,7 +15,7 @@ import type { TailscaleStatusSnapshot } from '@pkg/shared/remoteAccess';
 
 import type { RemoteAccessAuth } from './RemoteAccessAuth';
 import { RemoteAccessRoutes } from './RemoteAccessRoutes';
-import type { RemoteHeartbeatController } from './RemoteAccessRuntimeAdapters';
+import type { RemoteHeartbeatController } from './RemoteHeartbeatAdapter';
 import type { RemoteChatBridge } from './RemoteChatBridge';
 import type { RemoteTabRegistry } from './RemoteTabRegistry';
 

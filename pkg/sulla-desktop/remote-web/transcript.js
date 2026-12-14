@@ -125,9 +125,7 @@ export class TranscriptFormatter {
     let turnReplies = [];
     const flushTurn = () => {
       if (!turnReplies.length) return;
-      const explicit = turnReplies.filter(m => m.agentReporting === 'brief' || m.replyDisposition === 'final');
-      if (explicit.length) out.push(...explicit);
-      else out.push(turnReplies[turnReplies.length - 1]);
+      out.push(turnReplies[turnReplies.length - 1]);
       turnReplies = [];
     };
 
@@ -139,7 +137,13 @@ export class TranscriptFormatter {
         flushTurn();
         out.push(msg);
       } else if (msg.role === 'assistant' || msg.kind === 'sulla' || msg.kind === 'html' || msg.kind === 'proactive') {
-        if (msg.kind !== 'streaming') turnReplies.push(msg);
+        if (msg.kind === 'streaming') continue;
+        if (msg.agentReporting === 'brief' || msg.replyDisposition === 'final') {
+          turnReplies = [];
+          out.push(msg);
+        } else {
+          turnReplies.push(msg);
+        }
       }
     }
     flushTurn();
