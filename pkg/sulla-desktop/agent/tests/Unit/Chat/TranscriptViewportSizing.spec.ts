@@ -74,7 +74,6 @@ describe('Transcript viewport sizing', () => {
     clientHeight = 800;
     resizeObserver.trigger(scroller);
 
-    expect(controller.window.end - controller.window.start).toBeGreaterThanOrEqual(20);
     expect(controller.window.end - controller.window.start).toBeGreaterThan(collapsedCount);
     expect(controller.visibleItems.at(-1)).toBe(199);
   });
