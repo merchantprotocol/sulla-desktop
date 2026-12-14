@@ -7,13 +7,7 @@ import parser from 'cron-parser';
 
 import { BaseTool, ToolResponse } from '../base';
 import { SCHEDULE_TRIGGER } from '@pkg/pages/editor/workflow/types';
-
-interface UnarmedSchedule {
-  workflowId:   string;
-  workflowName: string;
-  nodeId:       string;
-  reason:       string;
-}
+import type { UnarmedSchedule } from '../../../../../packages/workflow-engine/src/WorkflowScheduleCronBuilder.js';
 
 /**
  * catch_up_schedules — detect and recover missed scheduled fires.
