@@ -27,6 +27,10 @@ import { emitEvent } from './events.js';
 import { createWorkflowLauncher } from './launcher.js';
 import { settleUnownedRun, waitForRunnerHandshake } from './managerLifecycle.js';
 import { createPlaybookState, resolveDecision } from '../../../packages/workflow-engine/src/WorkflowPlaybook.js';
+import {
+  WorkflowScheduleCronBuilder,
+  type ScheduleCronBuildResult,
+} from '../../../packages/workflow-engine/src/WorkflowScheduleCronBuilder.js';
 import { workflowConcurrencyLimit } from '../../../packages/workflow-engine/src/workflowConcurrency.js';
 import { AbandonedRunReaper } from './AbandonedRunReaper.js';
 import { ProcessGuard } from './ProcessGuard.js';
@@ -64,19 +68,8 @@ const abandonedRuns = new AbandonedRunReaper({
   location:          'desktop',
 });
 
-function cronFor(configValue: Record<string, unknown>): string | null {
-  const frequency = String(configValue.frequency ?? 'daily');
-  const minute = Number(configValue.minute ?? 0);
-  const hour = Number(configValue.hour ?? 9);
-  if (frequency === 'every-minutes') {
-    const interval = Number(configValue.intervalMinutes ?? 15);
-    return interval > 0 && interval <= 59 ? `*/${ interval } * * * *` : null;
-  }
-  if (frequency === 'hourly') return `${ minute } * * * *`;
-  if (frequency === 'daily') return `${ minute } ${ hour } * * *`;
-  if (frequency === 'weekly') return `${ minute } ${ hour } * * ${ Number(configValue.dayOfWeek ?? 1) }`;
-  if (frequency === 'monthly') return `${ minute } ${ hour } ${ Number(configValue.dayOfMonth ?? 1) } * *`;
-  return null;
+function cronFor(configValue: Record<string, unknown>): ScheduleCronBuildResult {
+  return new WorkflowScheduleCronBuilder().build(configValue);
 }
 
 function identityFromRow(row: any, kind: 'owner' | 'runner' = 'owner'): RequestIdentity {
@@ -291,8 +284,8 @@ function cancelSchedules(visibleTo?: RequestIdentity): void {
   }
 }
 
-async function refreshSchedules(visibleTo?: RequestIdentity): Promise<any[]> {
-  if (!schedulerLeader) return [];
+async function refreshSchedules(visibleTo?: RequestIdentity): Promise<{ schedules: any[]; unarmed: any[] }> {
+  if (!schedulerLeader) return { schedules: [], unarmed: [] };
   cancelSchedules(visibleTo);
   const scheduledWorkflows = visibleTo
     ? await pool.query(
@@ -306,32 +299,50 @@ async function refreshSchedules(visibleTo?: RequestIdentity): Promise<any[]> {
     );
   const rows = scheduledWorkflows.rows;
   const armed: any[] = [];
+  const unarmed: any[] = [];
   for (const workflow of rows) {
     for (const node of workflow.definition?.nodes ?? []) {
       if (node?.data?.category !== 'trigger' || node?.data?.subtype !== 'schedule') continue;
-      const cron = cronFor(node.data.config ?? {});
-      if (!cron) continue;
+      const cronResult = cronFor(node.data.config ?? {});
+      if (!cronResult.ok) {
+        console.error(`[workflow-manager] Could not arm schedule workflow ${ workflow.id } "${ workflow.name }" node ${ node.id }: ${ cronResult.reason }`);
+        unarmed.push({ workflowId: workflow.id, workflowName: workflow.name, nodeId: node.id, reason: cronResult.reason });
+        continue;
+      }
+      const cron = cronResult.cronExpression;
       const timezone = String(node.data.config?.timezone ?? '').trim() || 'UTC';
       const key = `${ workflow.id }:${ node.id }`;
-      const job = schedule.scheduleJob({ rule: cron, tz: timezone }, async(fireDate: Date) => {
-        const triggerKey = `schedule:${ key }:${ fireDate.toISOString() }`;
-        try {
-          await startRun({
-            workflowId:               workflow.id,
-            message:                  `Scheduled trigger ${ node.data.label ?? node.id }`,
-            triggerKey,
-          }, identityFromRow(workflow));
-        } catch (error) {
-          console.error(`[workflow-manager] Schedule ${ key } failed:`, error);
-        }
-      });
+      let job: schedule.Job | null;
+      try {
+        job = schedule.scheduleJob({ rule: cron, tz: timezone }, async(fireDate: Date) => {
+          const triggerKey = `schedule:${ key }:${ fireDate.toISOString() }`;
+          try {
+            await startRun({
+              workflowId:               workflow.id,
+              message:                  `Scheduled trigger ${ node.data.label ?? node.id }`,
+              triggerKey,
+            }, identityFromRow(workflow));
+          } catch (error) {
+            console.error(`[workflow-manager] Schedule ${ key } failed:`, error);
+          }
+        });
+      } catch (error) {
+        const reason = `scheduler rejected cron "${ cron }" for timezone "${ timezone }": ${ error instanceof Error ? error.message : String(error) }`;
+        console.error(`[workflow-manager] Could not arm schedule workflow ${ workflow.id } "${ workflow.name }" node ${ node.id }: ${ reason }`);
+        unarmed.push({ workflowId: workflow.id, workflowName: workflow.name, nodeId: node.id, reason });
+        continue;
+      }
       if (job) {
         jobs.set(key, { job, identity: identityFromRow(workflow) });
         armed.push({ workflowId: workflow.id, workflowName: workflow.name, nodeId: node.id, cronExpression: cron, timezone, nextInvocation: job.nextInvocation()?.toISOString() ?? null });
+      } else {
+        const reason = `scheduler rejected cron "${ cron }" for timezone "${ timezone }"`;
+        console.error(`[workflow-manager] Could not arm schedule workflow ${ workflow.id } "${ workflow.name }" node ${ node.id }: ${ reason }`);
+        unarmed.push({ workflowId: workflow.id, workflowName: workflow.name, nodeId: node.id, reason });
       }
     }
   }
-  return armed;
+  return { schedules: armed, unarmed };
 }
 
 async function catchUp(identity: RequestIdentity, dryRun = false, lookbackDays = 7): Promise<any> {
@@ -345,8 +356,18 @@ async function catchUp(identity: RequestIdentity, dryRun = false, lookbackDays =
     try {
       for (const node of workflow.definition?.nodes ?? []) {
         if (node?.data?.category !== 'trigger' || node?.data?.subtype !== 'schedule') continue;
-        const cron = cronFor(node.data.config ?? {});
-        if (!cron) continue;
+        const cronResult = cronFor(node.data.config ?? {});
+        if (!cronResult.ok) {
+          results.push({
+            workflowId: workflow.id,
+            workflowName: workflow.name,
+            nodeId: node.id,
+            status: 'skipped',
+            reason: cronResult.reason,
+          });
+          continue;
+        }
+        const cron = cronResult.cronExpression;
         const timezone = String(node.data.config?.timezone ?? '').trim() || 'UTC';
         const previous = cronParser.parseExpression(cron, { tz: timezone, currentDate: now }).prev().toDate();
         if (now.getTime() - previous.getTime() > Math.min(Math.max(lookbackDays, 1), 31) * 86_400_000) continue;
@@ -649,7 +670,7 @@ app.post('/v1/runs/:id/restart', requireOwner, requireMutationRole, async(reques
 app.post('/v1/schedules/refresh', requireOwner, requireMutationRole, async(request: AuthenticatedRequest, response, next) => {
   try {
     const identity = request.identity!;
-    response.json({ schedules: await refreshSchedules(identity) });
+    response.json(await refreshSchedules(identity));
   } catch (error) { next(error) }
 });
 app.post('/v1/schedules/catch-up', requireOwner, requireMutationRole, async(request: AuthenticatedRequest, response, next) => {

@@ -166,8 +166,9 @@ export function nextScheduledFire(nodes: unknown, defaultTz: string, now = new D
   for (const node of triggerNodes(nodes)) {
     if (node.data.subtype !== 'schedule') continue;
     const config = node.data.config ?? {};
-    const cron = buildCronExpression(config);
-    if (!cron) continue;
+    const cronResult = buildCronExpression(config);
+    if (!cronResult.ok) continue;
+    const cron = cronResult.cronExpression;
     try {
       const tz = String(config.timezone ?? '').trim() || defaultTz;
       const next = parser.parseExpression(cron, { tz, currentDate: now }).next().toDate();
