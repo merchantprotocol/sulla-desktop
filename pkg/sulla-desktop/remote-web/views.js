@@ -186,7 +186,7 @@ export class RemoteViewsRenderer {
     `;
   }
 
-  renderChatWorkspace(state) {
+  buildChatParts(state) {
     const tabs = state.tabs || [];
     const activeTab = tabs.find(t => t.tabId === state.selectedTabId) || null;
     const threadId = state.selectedThreadId;
@@ -230,8 +230,7 @@ export class RemoteViewsRenderer {
       : `<div class="empty-state">${ threadId ? 'Send a message to start or continue this chat thread. Everything stays synced with Sulla Desktop.' : 'Select an open chat tab above or tap + New.' }</div><div id="transcript-streaming" class="msg assistant md streaming" style="display:none;"></div>`;
 
     const decisionsHtml = decisions.map(d => this.renderDecisionCard(d, state)).join('');
-
-    return `
+    const headerHtml = `
       ${ this.renderTopBar(state) }
       <div class="tab-picker-bar">
         <button type="button" class="tab-picker-btn" data-action="toggle-tab-picker" aria-expanded="${ state.tabPickerOpen ? 'true' : 'false' }">
@@ -248,21 +247,13 @@ export class RemoteViewsRenderer {
         <div class="tab-dropdown-backdrop" data-action="close-tab-picker"></div>
         <div class="tab-dropdown-menu" role="dialog" aria-label="Threads and controls">
           <div class="tab-dropdown-section-label">Open Threads</div>
-          <div class="tab-dropdown-list" role="listbox" aria-label="Open chat tabs">
-            ${ tabItemsHtml }
-          </div>
+          <div class="tab-dropdown-list" role="listbox" aria-label="Open chat tabs">${ tabItemsHtml }</div>
           ${ activeTab ? `
             <div class="tab-dropdown-divider"></div>
             <div class="tab-dropdown-section-label">This Thread</div>
             <div class="tab-dropdown-controls">
-              <div class="tab-popover-row">
-                <span class="tab-popover-label">View</span>
-                ${ this.transcript.renderDetailControl(detailLevel, true) }
-              </div>
-              <div class="tab-popover-row">
-                <span class="tab-popover-label">Text</span>
-                ${ this.transcript.renderTextSizeControl(state.fontSize) }
-              </div>
+              <div class="tab-popover-row"><span class="tab-popover-label">View</span>${ this.transcript.renderDetailControl(detailLevel, true) }</div>
+              <div class="tab-popover-row"><span class="tab-popover-label">Text</span>${ this.transcript.renderTextSizeControl(state.fontSize) }</div>
               ${ this.heartbeat ? this.heartbeat.renderDropdownRow(state) : '' }
               <div class="tab-popover-row tab-popover-actions">
                 <button class="mini-btn" data-action="focus-tab" data-tab-id="${ this.escapeHtml(activeTab.tabId) }">Focus Mac</button>
@@ -274,24 +265,29 @@ export class RemoteViewsRenderer {
         </div>
       ` : '' }
       ${ state.error ? `<div class="error-banner" style="margin:8px 12px 0;">${ this.escapeHtml(state.error) }</div>` : '' }
-      <div class="transcript-wrap">
-        <section id="transcript" class="transcript">
-          ${ transcriptHtml }
-          ${ decisionsHtml }
-          <div id="transcript-end" class="transcript-end"></div>
-        </section>
-        <button id="jump-bottom-btn" type="button" class="jump-bottom-btn ${ state.showJumpBottom ? '' : 'hidden' }" data-action="scroll-bottom" aria-label="Jump to latest message">
-          ↓ Latest
-        </button>
-      </div>
-      <div id="activity-bar" class="activity-bar" ${ activityBarText ? '' : 'style="display:none;"' }>${ this.escapeHtml(activityBarText) }</div>
+    `;
+    const bodyHtml = `
+      <section id="transcript" class="transcript">${ transcriptHtml }${ decisionsHtml }<div id="transcript-end" class="transcript-end"></div></section>
+      <button id="jump-bottom-btn" type="button" class="jump-bottom-btn ${ state.showJumpBottom ? '' : 'hidden' }" data-action="scroll-bottom" aria-label="Jump to latest message">↓ Latest</button>
+    `;
+    const hbBtnHtml = this.heartbeat ? this.heartbeat.renderComposerButton(state) : '';
+    const composerActionsHtml = `${ running ? '<button class="btn danger" type="button" data-action="stop-run">Stop</button>' : '' }<button class="btn primary" type="submit">${ running ? 'Inject' : 'Send' }</button>`;
+    const sheetHtml = this.heartbeat ? this.heartbeat.renderSheet(state) : '';
+    return { headerHtml, bodyHtml, activityBarText, hbBtnHtml, composerActionsHtml, sheetHtml, running };
+  }
+
+  renderChatWorkspace(state) {
+    const p = this.buildChatParts(state);
+    return `
+      <div id="chat-header-slot">${ p.headerHtml }</div>
+      <div id="chat-body-slot" class="transcript-wrap">${ p.bodyHtml }</div>
+      <div id="activity-bar" class="activity-bar" ${ p.activityBarText ? '' : 'style="display:none;"' }>${ this.escapeHtml(p.activityBarText) }</div>
       <form class="composer" data-form="send">
-        ${ this.heartbeat ? this.heartbeat.renderComposerButton(state) : '' }
-        <textarea id="composer-input" name="content" rows="1" placeholder="${ running ? 'Send follow-up to inject…' : 'Message Sulla…' }"></textarea>
-        ${ running ? '<button class="btn danger" type="button" data-action="stop-run">Stop</button>' : '' }
-        <button class="btn primary" type="submit">${ running ? 'Inject' : 'Send' }</button>
+        <span id="hb-slot">${ p.hbBtnHtml }</span>
+        <textarea id="composer-input" name="content" rows="1" placeholder="${ p.running ? 'Send follow-up to inject…' : 'Message Sulla…' }"></textarea>
+        <span id="composer-actions-slot" class="composer-actions">${ p.composerActionsHtml }</span>
       </form>
-      ${ this.heartbeat ? this.heartbeat.renderSheet(state) : '' }
+      <div id="hb-sheet-slot">${ p.sheetHtml }</div>
     `;
   }
 

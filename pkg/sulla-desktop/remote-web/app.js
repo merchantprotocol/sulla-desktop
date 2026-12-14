@@ -71,6 +71,7 @@ export class SullaRemotePwaApp {
     });
     this.consumePairFragment();
     this.bindEvents();
+    this.scroller.bindVisualViewport();
     this.syncCtrl.start();
     this.heartbeatCtrl.startTicker();
     this.api.onConnectionState((connected) => { this.state.wsConnected = connected; this.render(); });
@@ -321,12 +322,33 @@ export class SullaRemotePwaApp {
   render() {
     this.scroller.captureBeforeRender();
     this.state.showJumpBottom = this.scroller.showJumpBottom;
+    const isChat = this.state.authenticated && this.state.view !== 'settings';
+    const headerSlot = isChat ? document.getElementById('chat-header-slot') : null;
+    const bodySlot = isChat ? document.getElementById('chat-body-slot') : null;
+    if (isChat && headerSlot && bodySlot && document.getElementById('composer-input')) {
+      const p = this.views.buildChatParts(this.state);
+      headerSlot.innerHTML = p.headerHtml;
+      const active = document.activeElement;
+      if (!active || !bodySlot.contains(active)) bodySlot.innerHTML = p.bodyHtml;
+      const actEl = document.getElementById('activity-bar');
+      if (actEl) { actEl.textContent = p.activityBarText || ''; actEl.style.display = p.activityBarText ? '' : 'none'; }
+      const hbSlot = document.getElementById('hb-slot');
+      if (hbSlot) hbSlot.innerHTML = p.hbBtnHtml;
+      const actionsSlot = document.getElementById('composer-actions-slot');
+      if (actionsSlot) actionsSlot.innerHTML = p.composerActionsHtml;
+      const input = document.getElementById('composer-input');
+      if (input) input.placeholder = p.running ? 'Send follow-up to inject…' : 'Message Sulla…';
+      const sheetSlot = document.getElementById('hb-sheet-slot');
+      if (sheetSlot && (!active || !sheetSlot.contains(active))) sheetSlot.innerHTML = p.sheetHtml;
+      this.scroller.attachAfterRender(true);
+      return;
+    }
     this.root.innerHTML = !this.state.authenticated
       ? this.views.renderConnectView(this.state)
       : this.state.view === 'settings'
         ? this.views.renderSettingsView(this.state)
         : this.views.renderChatWorkspace(this.state);
-    this.scroller.attachAfterRender();
+    this.scroller.attachAfterRender(false);
   }
 }
 

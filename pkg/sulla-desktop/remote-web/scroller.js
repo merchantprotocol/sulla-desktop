@@ -15,6 +15,23 @@ export class TranscriptScroller {
     this.showJumpBottom = false;
     this.savedDraft = '';
     this.savedComposerFocused = false;
+    this.viewportBound = false;
+  }
+
+  bindVisualViewport() {
+    if (this.viewportBound || typeof window === 'undefined' || !window.visualViewport) return;
+    this.viewportBound = true;
+    const syncHeight = () => {
+      const vv = window.visualViewport;
+      if (!vv) return;
+      document.documentElement.style.setProperty('--vvh', `${ Math.round(vv.height) }px`);
+      document.documentElement.classList.toggle('kb-open', vv.height < window.innerHeight - 100);
+      window.scrollTo(0, 0);
+      if (this.stickToBottom) this.scrollToBottom(false);
+    };
+    window.visualViewport.addEventListener('resize', syncHeight);
+    window.visualViewport.addEventListener('scroll', () => window.scrollTo(0, 0));
+    syncHeight();
   }
 
   pinToBottom() {
@@ -40,11 +57,13 @@ export class TranscriptScroller {
     this.savedDraft = '';
   }
 
-  attachAfterRender() {
-    const input = document.getElementById('composer-input');
-    if (input && this.savedDraft) {
-      input.value = this.savedDraft;
-      if (this.savedComposerFocused) input.focus({ preventScroll: true });
+  attachAfterRender(composerPreserved = false) {
+    if (!composerPreserved) {
+      const input = document.getElementById('composer-input');
+      if (input) {
+        if (this.savedDraft) input.value = this.savedDraft;
+        if (this.savedComposerFocused) input.focus({ preventScroll: true });
+      }
     }
 
     const el = document.getElementById('transcript');

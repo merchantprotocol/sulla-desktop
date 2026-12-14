@@ -27,10 +27,12 @@ body { overflow: hidden; }
 .app-shell {
   display: flex;
   flex-direction: column;
-  height: 100dvh;
+  height: var(--vvh, 100dvh);
   padding-top: env(safe-area-inset-top);
   padding-bottom: env(safe-area-inset-bottom);
+  overflow: hidden;
 }
+.kb-open .app-shell { padding-bottom: 0; }
 
 .topbar {
   display: flex;
@@ -431,7 +433,7 @@ body { overflow: hidden; }
   background: var(--bg);
   color: var(--text);
   font: inherit;
-  font-size: 13.5px;
+  font-size: 16px;
 }
 .decision-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 
@@ -443,18 +445,19 @@ body { overflow: hidden; }
   background: var(--surface);
   border-top: 1px solid var(--border);
 }
+.composer-actions { display: inline-flex; align-items: flex-end; gap: 6px; flex-shrink: 0; }
 .composer textarea {
   flex: 1;
   min-height: 42px;
   max-height: 130px;
   resize: none;
-  padding: 10px 12px;
+  padding: 9px 12px;
   border-radius: 12px;
   border: 1px solid var(--border);
   background: var(--bg);
   color: var(--text);
   font: inherit;
-  font-size: 15px;
+  font-size: 16px;
 }
 .btn {
   padding: 10px 14px;
@@ -490,7 +493,7 @@ body { overflow: hidden; }
   border: 1px solid var(--border);
   background: var(--bg);
   color: var(--text);
-  font-size: 15px;
+  font-size: 16px;
 }
 
 .check-row {
@@ -619,7 +622,7 @@ body { overflow: hidden; }
   background: var(--bg);
   color: var(--text);
   font: inherit;
-  font-size: 14px;
+  font-size: 16px;
   line-height: 1.45;
 }
 .hb-textarea { resize: vertical; min-height: 86px; }
