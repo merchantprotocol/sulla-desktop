@@ -1536,7 +1536,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         // session must survive so the conversation resumes once codex is
         // re-provisioned).
         if (code === 127) {
-          import('./providerRecovery').then(({ InfrastructureFailure }) => reject(new InfrastructureFailure('codex CLI is not installed in the VM yet. Restart Sulla Desktop to re-provision, or run: npm install --prefix /mnt/data/npm-global -g @openai/codex')));
+          import('./providerRecovery').then(({ InfrastructureFailure }) => reject(new InfrastructureFailure('codex CLI is not installed in the VM yet. Restart Sulla Desktop to re-provision, or run: npm install --prefix /mnt/data/npm-global -g @openai/codex@0.177.4')));
           return;
         }
 
