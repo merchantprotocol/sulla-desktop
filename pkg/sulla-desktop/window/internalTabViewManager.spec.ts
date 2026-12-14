@@ -250,6 +250,37 @@ describe('InternalTabViewManager', () => {
     expect(view.webContents.invalidate.mock.invocationCallOrder[0]).toBeGreaterThan(boundedAt);
   });
 
+  // Story: Jonathon can return to a loaded chat after it renders an HTML message or artifact so that the tab paints without a reload
+  // Asked: 2026-12-14 · Source: PR #3825 regression brief
+  // Catches: an iframe navigation incorrectly clearing the loaded state, preventing the reattached chat from being repainted and told it is visible
+  it('a loaded chat view is told it is visible again after an iframe navigation, hide and re-show', () => {
+    const owner = ownerWindow(111);
+    const instance = manager() as any;
+    const bounds = { x: 6, y: 10, width: 680, height: 500 };
+    instance.markChromeReady(owner);
+    instance.activate(owner, 'iframe-chat', 'main', bounds, { mode: 'chat' });
+    const view = instance.tabs.get('iframe-chat').view;
+
+    view.webContents.listeners['did-finish-load']();
+    view.webContents.listeners['did-start-navigation']({}, 'app://./artifact.html', false, false);
+    instance.setVisible(owner, 'iframe-chat', false);
+    view.webContents.send.mockClear();
+    instance.setVisible(owner, 'iframe-chat', true);
+
+    expect(view.webContents.send).toHaveBeenCalledWith('internal-tab-view:visibility', true);
+    expect(view.webContents.invalidate).toHaveBeenCalledTimes(2);
+    const reattachedBoundsAt = view.setBounds.mock.invocationCallOrder.at(-1)!;
+    expect(view.webContents.invalidate.mock.invocationCallOrder.at(-1)).toBeGreaterThan(reattachedBoundsAt);
+
+    view.webContents.listeners['did-start-navigation']({}, 'app://./next-chat.html', false, true);
+    instance.setVisible(owner, 'iframe-chat', false);
+    instance.setVisible(owner, 'iframe-chat', true);
+    expect(view.webContents.invalidate).toHaveBeenCalledTimes(2);
+
+    view.webContents.listeners['did-finish-load']();
+    expect(view.webContents.invalidate).toHaveBeenCalledTimes(3);
+  });
+
   it('keeps activated views detached until chrome readiness and attaches them together on signal', () => {
     // risk: startup tab content must not cover the rail and tab strip before the shell paints
     const owner = ownerWindow(101);
