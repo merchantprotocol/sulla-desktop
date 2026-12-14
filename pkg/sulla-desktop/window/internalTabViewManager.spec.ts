@@ -12,6 +12,7 @@ vi.mock('electron', () => ({
     webContents = {
       loadURL: vi.fn().mockResolvedValue(undefined),
       send: vi.fn(),
+      invalidate: vi.fn(),
       setBackgroundThrottling: vi.fn(),
       on: vi.fn((event: string, listener: (...args: any[]) => void) => { (this as any).webContents.listeners[event] = listener; }),
       listeners: {} as Record<string, (...args: any[]) => void>,
@@ -196,6 +197,57 @@ describe('InternalTabViewManager', () => {
     instance.setVisible(owner, 'one', true);
     expect(tab.view.setBounds).toHaveBeenLastCalledWith({ ...bounds, width: 700 });
     expect(tab.view.webContents.focus).not.toHaveBeenCalled();
+  });
+
+  // Story: Jonathon sees a newly opened chat immediately when its detached renderer is attached so that he does not have to reload the tab
+  // Asked: 2026-12-14 · Source: chat-tab opening regression brief
+  // Catches: a chat renderer that finishes loading while detached is attached without a post-bounds repaint and visibility signal
+  it('a chat view that finished loading while detached is repainted and told it is visible once attached', () => {
+    const owner = ownerWindow(109);
+    const instance = manager() as any;
+    const bounds = { x: 8, y: 12, width: 640, height: 480 };
+    instance.activate(owner, 'detached-chat', 'main', bounds, { mode: 'chat' });
+    const view = instance.tabs.get('detached-chat').view;
+
+    view.webContents.listeners['did-finish-load']();
+    instance.markChromeReady(owner);
+
+    expect(owner.contentView.addChildView).toHaveBeenCalledWith(view);
+    expect(view.setBounds).toHaveBeenCalledWith(bounds);
+    expect(view.webContents.invalidate).toHaveBeenCalledOnce();
+    const attachedAt = owner.contentView.addChildView.mock.invocationCallOrder[0];
+    const boundedAt = view.setBounds.mock.invocationCallOrder[0];
+    const paintedAt = view.webContents.invalidate.mock.invocationCallOrder[0];
+    const visibleAfterBounds = view.webContents.send.mock.calls
+      .map((call: any[], index: number) => ({ call, order: view.webContents.send.mock.invocationCallOrder[index] }))
+      .filter(({ call, order }: any) => call[0] === 'internal-tab-view:visibility' && call[1] === true && order > boundedAt);
+    expect(attachedAt).toBeLessThan(boundedAt);
+    expect(boundedAt).toBeLessThan(paintedAt);
+    expect(visibleAfterBounds).toHaveLength(1);
+  });
+
+  // Story: Jonathon sees a newly opened chat immediately when its renderer finishes after attachment so that he does not have to reload the tab
+  // Asked: 2026-12-14 · Source: chat-tab opening regression brief
+  // Catches: an attached chat renderer finishing its load without a fresh repaint and visibility signal
+  it('a chat view attached before it finished loading is repainted when the load completes', () => {
+    const owner = ownerWindow(110);
+    const instance = manager() as any;
+    const bounds = { x: 4, y: 6, width: 720, height: 520 };
+    instance.markChromeReady(owner);
+    instance.activate(owner, 'attached-chat', 'main', bounds, { mode: 'chat' });
+    const view = instance.tabs.get('attached-chat').view;
+    const attachedAt = owner.contentView.addChildView.mock.invocationCallOrder[0];
+    const boundedAt = view.setBounds.mock.invocationCallOrder[0];
+
+    view.webContents.listeners['did-finish-load']();
+
+    const postLoadVisibleCalls = view.webContents.send.mock.calls
+      .map((call: any[], index: number) => ({ call, order: view.webContents.send.mock.invocationCallOrder[index] }))
+      .filter(({ call, order }: any) => call[0] === 'internal-tab-view:visibility' && call[1] === true && order > boundedAt);
+    expect(attachedAt).toBeLessThan(boundedAt);
+    expect(postLoadVisibleCalls).toHaveLength(1);
+    expect(view.webContents.invalidate).toHaveBeenCalledOnce();
+    expect(view.webContents.invalidate.mock.invocationCallOrder[0]).toBeGreaterThan(boundedAt);
   });
 
   it('keeps activated views detached until chrome readiness and attaches them together on signal', () => {
