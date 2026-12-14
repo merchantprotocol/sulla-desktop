@@ -8,6 +8,13 @@ import parser from 'cron-parser';
 import { BaseTool, ToolResponse } from '../base';
 import { SCHEDULE_TRIGGER } from '@pkg/pages/editor/workflow/types';
 
+interface UnarmedSchedule {
+  workflowId:   string;
+  workflowName: string;
+  nodeId:       string;
+  reason:       string;
+}
+
 /**
  * catch_up_schedules — detect and recover missed scheduled fires.
  *
@@ -27,6 +34,7 @@ export interface CatchUpScanResult {
   lines:           string[];
   missedCount:     number;
   dispatchedCount: number;
+  unarmed:         UnarmedSchedule[];
 }
 
 /**
@@ -62,6 +70,7 @@ export async function runCatchUpScan(
   const rows: any[] = await WorkflowModel.listByStatus('production');
 
   const lines: string[] = [];
+  const unarmed: UnarmedSchedule[] = [];
   let missedCount = 0;
   let dispatchedCount = 0;
 
@@ -76,11 +85,14 @@ export async function runCatchUpScan(
       if (node?.data?.category !== SCHEDULE_TRIGGER.category || node?.data?.subtype !== SCHEDULE_TRIGGER.subtype) continue;
 
       const config = node.data?.config || {};
-      const cron = buildCronExpression(config);
-      if (!cron) {
-        lines.push(`  • ${ name } — SKIP: could not build cron from schedule config`);
+      const cronResult = buildCronExpression(config);
+      if (!cronResult.ok) {
+        const unarmedSchedule = { workflowId: id, workflowName: name, nodeId: node.id, reason: cronResult.reason };
+        unarmed.push(unarmedSchedule);
+        lines.push(`  • NOT armed: ${ name } — ${ cronResult.reason } (node ${ node.id })`);
         continue;
       }
+      const cron = cronResult.cronExpression;
       const tz = (config.timezone as string || '').trim() || Intl.DateTimeFormat().resolvedOptions().timeZone;
 
       let prevFire: Date;
@@ -139,7 +151,7 @@ export async function runCatchUpScan(
     }
   }
 
-  return { lines, missedCount, dispatchedCount };
+  return { lines, missedCount, dispatchedCount, unarmed };
 }
 
 export class CatchUpSchedulesWorker extends BaseTool {
@@ -167,9 +179,16 @@ export class CatchUpSchedulesWorker extends BaseTool {
         const result = await manager.request<{ results: any[] }>('POST', '/v1/schedules/catch-up', input);
         const missed = result.results.filter(item => item.status === 'missed' || item.status === 'dispatched');
         const dispatched = result.results.filter(item => item.status === 'dispatched');
+        const lines = result.results.map(item => {
+          const name = item.workflowName ?? item.workflowId;
+          const node = item.nodeId ? ` (node ${ item.nodeId })` : '';
+          const reason = item.reason || item.error ? `: ${ item.reason ?? item.error }` : '';
+          const expectedAt = item.expectedAt ? ` (${ item.expectedAt })` : '';
+          return `  • ${ name }${ node } — ${ item.status }${ reason }${ expectedAt }`;
+        });
         return {
           successBoolean: true,
-          responseString: `Workflow manager catch-up: ${ missed.length } missed fire(s), ${ dispatched.length } dispatched.\n${ result.results.map(item => `  • ${ item.workflowId } — ${ item.status }${ item.reason || item.error ? `: ${ item.reason ?? item.error }` : '' } (${ item.expectedAt })`).join('\n') }`,
+          responseString: `Workflow manager catch-up: ${ missed.length } missed fire(s), ${ dispatched.length } dispatched.${ lines.length ? `\n${ lines.join('\n') }` : '' }`,
         };
       }
       manager.logFallback('schedule catch-up');

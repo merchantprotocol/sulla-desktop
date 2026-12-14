@@ -17,6 +17,10 @@ import schedule from 'node-schedule';
 
 import { SCHEDULE_TRIGGER } from '@pkg/pages/editor/workflow/types';
 import Logging from '@pkg/utils/logging';
+import {
+  WorkflowScheduleCronBuilder,
+  type ScheduleCronBuildResult,
+} from '../../../../packages/workflow-engine/src/WorkflowScheduleCronBuilder.js';
 
 // Persisted logger: with plain console, cron fires and scheduled-run failures
 // never reached a log file, so a routine that silently stopped running (e.g.
@@ -44,6 +48,13 @@ interface ScheduledWorkflowJob {
   job:            schedule.Job;
 }
 
+interface UnarmedSchedule {
+  workflowId:   string;
+  workflowName: string;
+  nodeId:       string;
+  reason:       string;
+}
+
 interface ProductionRow {
   attributes: {
     id:         string;
@@ -56,8 +67,8 @@ interface ProductionRow {
 // ── Cron builder ──
 
 /**
- * Convert user-friendly schedule config into a cron expression.
- *   every-minutes → *\/N * * * *
+ * Convert user-friendly schedule config into a cron expression or an actionable failure.
+ *   every-minutes → *\/N * * * * (sub-hour), or M *\/H * * * (hour-aligned)
  *   hourly        → M * * * *
  *   daily         → M H * * *
  *   weekly        → M H * * D
@@ -66,35 +77,8 @@ interface ProductionRow {
  * Exported so tools that reason about schedules (e.g. catch_up_schedules)
  * derive the exact same cron the scheduler arms — one source of truth.
  */
-export function buildCronExpression(config: Record<string, unknown>): string | null {
-  const freq = (config.frequency as string) || 'daily';
-  const minute = Number(config.minute ?? 0);
-  const hour = Number(config.hour ?? 9);
-
-  switch (freq) {
-  case 'every-minutes': {
-    const interval = Number(config.intervalMinutes ?? 15);
-    if (interval <= 0 || interval > 59) return null;
-
-    return `*/${ interval } * * * *`;
-  }
-  case 'hourly':
-    return `${ minute } * * * *`;
-  case 'daily':
-    return `${ minute } ${ hour } * * *`;
-  case 'weekly': {
-    const dow = Number(config.dayOfWeek ?? 1);
-
-    return `${ minute } ${ hour } * * ${ dow }`;
-  }
-  case 'monthly': {
-    const dom = Number(config.dayOfMonth ?? 1);
-
-    return `${ minute } ${ hour } ${ dom } * *`;
-  }
-  default:
-    return null;
-  }
+export function buildCronExpression(config: Record<string, unknown>): ScheduleCronBuildResult {
+  return new WorkflowScheduleCronBuilder().build(config);
 }
 
 // ── Singleton ──
@@ -113,6 +97,7 @@ export function getWorkflowSchedulerService(): WorkflowSchedulerService {
 export class WorkflowSchedulerService {
   private initialized = false;
   private scheduledJobs = new Map<string, ScheduledWorkflowJob>();
+  private unarmedSchedules: UnarmedSchedule[] = [];
   private containerOwned = false;
   private recoveryMonitor: ReturnType<typeof setInterval> | null = null;
 
@@ -176,7 +161,8 @@ export class WorkflowSchedulerService {
     try {
       if (await manager.isHealthy(true)) {
         this.cancelAll();
-        await manager.request('POST', '/v1/schedules/refresh', {});
+        const result = await manager.request<{ unarmed?: UnarmedSchedule[] }>('POST', '/v1/schedules/refresh', {});
+        this.unarmedSchedules = result.unarmed ?? [];
         this.containerOwned = true;
         console.log('[WorkflowSchedulerService] Workflow manager is healthy; in-process scheduling is disabled');
         return;
@@ -251,6 +237,10 @@ export class WorkflowSchedulerService {
     }));
   }
 
+  getUnarmedSchedules(): UnarmedSchedule[] {
+    return this.unarmedSchedules.map(scheduleInfo => ({ ...scheduleInfo }));
+  }
+
   // ── Private ──
 
   private async enableFallback(operation: string, err?: unknown): Promise<void> {
@@ -295,6 +285,7 @@ export class WorkflowSchedulerService {
    * sullaRoutineTemplateEvents.ts.
    */
   private async scanAndSchedule(): Promise<void> {
+    this.unarmedSchedules = [];
     this.cancelAll();
 
     let rows: ProductionRow[] = [];
@@ -331,45 +322,53 @@ export class WorkflowSchedulerService {
     node:         ScheduleNode,
   ): boolean {
     const config = node.data?.config || {};
-    const cronExpression = buildCronExpression(config);
+    const cronResult = buildCronExpression(config);
 
-    if (!cronExpression) {
-      console.warn(`[WorkflowSchedulerService] Skipping schedule trigger "${ node.data?.label ?? node.id }" in "${ workflowName }" — could not build cron from config`);
+    if (!cronResult.ok) {
+      this.recordUnarmedSchedule(workflowId, workflowName, node.id, cronResult.reason);
       return false;
     }
+    const cronExpression = cronResult.cronExpression;
 
     const timezone = (config.timezone as string || '').trim() || Intl.DateTimeFormat().resolvedOptions().timeZone;
     const jobKey = `${ workflowId }:${ node.id }`;
 
-    const job = schedule.scheduleJob(
-      { rule: cronExpression, tz: timezone },
-      async() => {
-        console.log(`[WorkflowSchedulerService] Cron fired for workflow "${ workflowName }" (node ${ node.id })`);
-        try {
-          const { getModelProviderService } = await import('./ModelProviderService');
-          if (!getModelProviderService().getPrimaryProvider().trim()) {
-            console.log(`[WorkflowSchedulerService] Skipped scheduled run of "${ workflowName }": no AI provider is connected`);
-            return;
+    let job: schedule.Job | null;
+    try {
+      job = schedule.scheduleJob(
+        { rule: cronExpression, tz: timezone },
+        async() => {
+          console.log(`[WorkflowSchedulerService] Cron fired for workflow "${ workflowName }" (node ${ node.id })`);
+          try {
+            const { getModelProviderService } = await import('./ModelProviderService');
+            if (!getModelProviderService().getPrimaryProvider().trim()) {
+              console.log(`[WorkflowSchedulerService] Skipped scheduled run of "${ workflowName }": no AI provider is connected`);
+              return;
+            }
+            if (await this.takeContainerOwnershipIfHealthy()) {
+              console.log(`[WorkflowSchedulerService] Skipped local fire for "${ workflowName }" because the manager owns schedules`);
+              return;
+            }
+            // Dynamic import — avoids a hard cycle between the scheduler
+            // (agent-layer) and the routine execution helper (main-layer).
+            const { executeRoutine } = await import('@pkg/main/sullaRoutineTemplateEvents');
+            const result = await executeRoutine(workflowId, `Scheduled trigger fired for routine ${ workflowName }`);
+            if (result?.skipped) {
+              console.log(`[WorkflowSchedulerService] Scheduled run of "${ workflowName }" skipped: ${ result.skipped }`);
+            }
+          } catch (err) {
+            console.error(`[WorkflowSchedulerService] Failed to execute scheduled routine "${ workflowName }":`, err);
           }
-          if (await this.takeContainerOwnershipIfHealthy()) {
-            console.log(`[WorkflowSchedulerService] Skipped local fire for "${ workflowName }" because the manager owns schedules`);
-            return;
-          }
-          // Dynamic import — avoids a hard cycle between the scheduler
-          // (agent-layer) and the routine execution helper (main-layer).
-          const { executeRoutine } = await import('@pkg/main/sullaRoutineTemplateEvents');
-          const result = await executeRoutine(workflowId, `Scheduled trigger fired for routine ${ workflowName }`);
-          if (result?.skipped) {
-            console.log(`[WorkflowSchedulerService] Scheduled run of "${ workflowName }" skipped: ${ result.skipped }`);
-          }
-        } catch (err) {
-          console.error(`[WorkflowSchedulerService] Failed to execute scheduled routine "${ workflowName }":`, err);
-        }
-      },
-    );
+        },
+      );
+    } catch (error) {
+      const reason = `scheduler rejected cron "${ cronExpression }" for timezone "${ timezone }": ${ error instanceof Error ? error.message : String(error) }`;
+      this.recordUnarmedSchedule(workflowId, workflowName, node.id, reason);
+      return false;
+    }
 
     if (!job) {
-      console.warn(`[WorkflowSchedulerService] Invalid cron "${ cronExpression }" for "${ workflowName }"`);
+      this.recordUnarmedSchedule(workflowId, workflowName, node.id, `scheduler rejected cron "${ cronExpression }" for timezone "${ timezone }"`);
       return false;
     }
 
@@ -394,5 +393,11 @@ export class WorkflowSchedulerService {
       console.log(`[WorkflowSchedulerService] Cancelled job: ${ key }`);
     }
     this.scheduledJobs.clear();
+    this.unarmedSchedules = [];
+  }
+
+  private recordUnarmedSchedule(workflowId: string, workflowName: string, nodeId: string, reason: string): void {
+    this.unarmedSchedules.push({ workflowId, workflowName, nodeId, reason });
+    console.error(`[WorkflowSchedulerService] Could not arm schedule workflow ${ workflowId } "${ workflowName }" node ${ nodeId }: ${ reason }`);
   }
 }
