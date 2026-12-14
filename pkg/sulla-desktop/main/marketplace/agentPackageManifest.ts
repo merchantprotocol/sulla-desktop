@@ -9,15 +9,47 @@ import type { WorkerModelBinding } from '@pkg/agent/languagemodels/workerModelBi
 /** Normalize already-published agent packages, without rewriting their Files versions. */
 export function readAgentPackage(files: Record<string, string>, slug: string): { anchor: string; manifest: Record<string, any> } {
   if (files['agent.json']) return parsedAgentPackage('agent.json', JSON.parse(files['agent.json']));
-  const anchor = files['agent.yaml'] ? 'agent.yaml' : files['agent.yml'] ? 'agent.yml' : '';
-  if (!anchor) throw new Error(`${ slug } is missing agent.json (or agent.yaml)`);
+  const anchor = files['agent.yaml'] ? 'agent.yaml' : files['agent.yml'] ? 'agent.yml' : files['config.yaml'] ? 'config.yaml' : '';
+  if (!anchor) throw new Error(`${ slug } is missing agent.json, agent.yaml, agent.yml, or config.yaml`);
   const value = yaml.parse(files[anchor]);
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`${ slug } has an invalid ${ anchor }`);
-  if (value.apiVersion) return parsedAgentPackage(anchor, value);
+  if (anchor !== 'config.yaml' && value.apiVersion) return parsedAgentPackage(anchor, value);
+  if (anchor === 'config.yaml') {
+    const promptFiles = Object.fromEntries(Object.entries(files).filter(([name]) =>
+      !name.includes('/') && name.endsWith('.md') && name !== 'environment.md'));
+    const exactModel = typeof value.provider === 'string' && !!value.provider.trim() &&
+      typeof value.model === 'string' && !!value.model.trim();
+    const directoryFields = legacyDirectoryFields(value);
+    const nestedDirectory = value.directory && typeof value.directory === 'object' && !Array.isArray(value.directory)
+      ? legacyDirectoryFields(value.directory)
+      : {};
+    const directory = { ...directoryFields, ...nestedDirectory };
+    return parsedAgentPackage(anchor, {
+      apiVersion: 'sulla/v3', kind: 'Agent', manifestVersion: 1,
+      metadata: { slug, title: String(value.name || slug), description: String(value.description || ''), version: String(value.version || '1.0.0') },
+      spec: {
+        prompt: promptFiles['prompt.md'] ?? '',
+        soul: promptFiles['soul.md'] ?? '',
+        goals: promptFiles['goals.md'] ?? '',
+        tools: value.tools ?? [],
+        skills: value.skills ?? [],
+        routines: value.routines ?? [],
+        ...(exactModel ? { provider: value.provider, model: value.model } : {}),
+        ...(value.modelSlot === undefined ? {} : { modelSlot: value.modelSlot }),
+        ...(value.modelChoice === undefined ? {} : { modelChoice: value.modelChoice }),
+        ...(typeof value.enabled === 'boolean' ? { enabled: value.enabled } : {}),
+        ...(typeof value.agentAwareness === 'boolean' ? { agentAwareness: value.agentAwareness } : {}),
+        ...(value.runLocation === undefined ? {} : { runLocation: value.runLocation }),
+        config: value,
+        promptFiles,
+        directory,
+      },
+    });
+  }
   if (value.slug !== slug || typeof value.name !== 'string' || !value.name.trim() || typeof value.systemPrompt !== 'string' || !value.systemPrompt.trim()) {
     throw new Error(`${ slug } requires a matching slug, name, and systemPrompt in ${ anchor }`);
   }
-  const directory = Object.fromEntries(['whenToCall', 'whenNotToCall', 'send', 'returns', 'costTier', 'canCall', 'frontDoor'].filter(key => value[key] !== undefined).map(key => [key, value[key]]));
+  const directory = legacyDirectoryFields(value);
   return parsedAgentPackage(anchor, {
     apiVersion: 'sulla/v3', kind: 'Agent', manifestVersion: 1,
     metadata: { slug, title: value.name, description: value.description ?? '', version: value.version ?? '1.0.0' },
@@ -27,6 +59,12 @@ export function readAgentPackage(files: Record<string, string>, slug: string): {
       ...(value.models !== undefined ? { models: value.models } : {}),
       config: value.config ?? {}, promptFiles: {}, directory },
   });
+}
+
+function legacyDirectoryFields(value: Record<string, any>): Record<string, any> {
+  return Object.fromEntries(['whenToCall', 'whenNotToCall', 'send', 'returns', 'costTier', 'canCall', 'frontDoor']
+    .filter(key => value[key] !== undefined)
+    .map(key => [key, value[key]]));
 }
 
 function parsedAgentPackage(anchor: string, manifest: Record<string, any>) {

@@ -72,7 +72,9 @@ vi.mock('@pkg/agent/services/WorkerModelRouting', () => ({ workerModelRouting: {
 
 import { SullaUseCaseFiles } from '@pkg/main/sullaUseCaseFiles';
 
-const packageRows = [{ id: 'grok-file', path: 'Use Cases/agents/grok-pr-reviewer/agent.json', published_version_id: 'published-v1', draft_version_id: 'draft-v2' }];
+type PackageRow = { id: string; path: string; published_version_id?: string | null; draft_version_id?: string | null; current_version_id?: string | null };
+const defaultPackageRow: PackageRow = { id: 'grok-file', path: 'Use Cases/agents/grok-pr-reviewer/agent.json', published_version_id: 'published-v1', draft_version_id: 'draft-v2' };
+const packageRows: PackageRow[] = [{ ...defaultPackageRow }];
 const packageText = JSON.stringify({
   apiVersion: 'sulla/v3', kind: 'Agent', manifestVersion: 1,
   metadata: { slug: 'grok-pr-reviewer', title: 'Grok PR Reviewer', description: 'Reviews PRs.', version: '1.0.0' },
@@ -80,17 +82,26 @@ const packageText = JSON.stringify({
 });
 let currentPackageText = packageText;
 const versions = new Map<string, string>();
+const versionContents = new Map<string, string>();
+const versionKey = (fileId: string, versionId: string) => `${ fileId }\0${ versionId }`;
 
 function response(value: unknown): Response { return new Response(JSON.stringify(value), { status: 200 }); }
 
 function request(endpoint: string): Promise<Response> {
   if (endpoint === '/v1/local/system-areas') return Promise.resolve(response([{ id: 'home', systemArea: 'sulla' }]));
   if (endpoint.startsWith('/v1/files?')) return Promise.resolve(response(packageRows));
-  if (endpoint === '/v1/files/grok-file') return Promise.resolve(response(packageRows[0]));
-  const preview = '/v1/files/grok-file/preview?versionId=';
-  if (endpoint === preview + 'published-v1') return Promise.resolve(new Response(currentPackageText));
-  if (endpoint.startsWith(preview) && versions.has(endpoint.slice(preview.length))) {
-    return Promise.resolve(new Response(versions.get(endpoint.slice(preview.length))));
+  const preview = endpoint.match(/^\/v1\/files\/([^/]+)\/preview\?versionId=(.+)$/);
+  if (preview) {
+    const fileId = decodeURIComponent(preview[1]);
+    const versionId = decodeURIComponent(preview[2]);
+    const content = versionContents.get(versionKey(fileId, versionId)) ??
+      (fileId === 'grok-file' && versionId === 'published-v1' ? currentPackageText : fileId === 'grok-file' ? versions.get(versionId) : undefined);
+    if (content !== undefined) return Promise.resolve(new Response(content));
+  }
+  const detail = endpoint.match(/^\/v1\/files\/([^/?]+)$/);
+  if (detail) {
+    const row = packageRows.find(candidate => candidate.id === decodeURIComponent(detail[1]));
+    if (row) return Promise.resolve(response(row));
   }
   if (endpoint === '/v1/local/system-areas/audit') return Promise.resolve(response({ ok: true }));
   throw new Error(`Unexpected Files request ${ endpoint }`);
@@ -109,7 +120,7 @@ describe('published legacy agent registration retry', () => {
       goals_content text, prompt_files jsonb, provider text, model text, model_slot text, source_kind text,
       when_to_call text, when_not_to_call text, send text, returns text, cost_tier text, can_call text[],
       front_door boolean, use_case_file_id text, use_case_version_id text, agent_awareness boolean,
-      model_choice jsonb, user_edited boolean DEFAULT false, updated_at timestamptz
+      model_choice jsonb, run_location text DEFAULT 'container', user_edited boolean DEFAULT false, updated_at timestamptz
     )`);
   });
   afterAll(async() => { await db.close() });
@@ -121,7 +132,8 @@ describe('published legacy agent registration retry', () => {
     f.insertSql = [];
     currentPackageText = packageText;
     versions.clear();
-    packageRows[0].published_version_id = 'published-v1';
+    versionContents.clear();
+    packageRows.splice(0, packageRows.length, { ...defaultPackageRow });
     f.initializedRoutes = [];
     f.routeCreated = false;
   });
@@ -240,5 +252,102 @@ describe('published legacy agent registration retry', () => {
     await service.scan();
     expect((await db.query('SELECT enabled, use_case_version_id FROM agent_definitions')).rows)
       .toEqual([{ enabled: false, use_case_version_id: 'published-v3' }]);
+  });
+
+  it('projects a published config.yaml package and its sibling markdown into an enabled runtime definition', async() => {
+    // risk: canonical Files agents silently fail activation or lose their model, run-location, tool, skill, or prompt configuration.
+    const slug = 'budgeter-config-test';
+    const config = `name: Budgeter from config\ndescription: Projects team budgets.\ntype: budgeter\nmodelChoice:\n  mode: class\n  class: coding\nrunLocation: vm\nenabled: true\nagentAwareness: false\nmodelSlot: primary\ntools:\n  - budget-review\nskills:\n  - budget-skill\nroutines:\n  - weekly-budget\nwhenToCall: Review a budget before an approval.\nwhenNotToCall: Do not make financial decisions.\nsend: The proposed budget and variance.\nreturns: A reviewed budget.\ncostTier: medium\ncanCall:\n  - codex-sol-worker\nfrontDoor: false\n`;
+    const prompt = 'Review the budget documents before suggesting changes.';
+    const soul = 'Be precise with totals and assumptions.';
+    const goals = 'Flag unexplained budget variance.';
+    packageRows.splice(0, packageRows.length);
+    for (const [id, name, content] of [
+      ['config-file', 'config.yaml', config],
+      ['prompt-file', 'prompt.md', prompt],
+      ['soul-file', 'soul.md', soul],
+      ['goals-file', 'goals.md', goals],
+      ['extra-file', 'review-notes.md', 'Extra prompt reference.'],
+      ['environment-file', 'environment.md', 'Excluded environment notes.'],
+    ]) {
+      const versionId = `${ id }-v1`;
+      packageRows.push({ id, path: `Use Cases/agents/${ slug }/${ name }`, published_version_id: versionId, current_version_id: versionId });
+      versionContents.set(versionKey(id, versionId), content);
+    }
+    f.failRegistrations = 0;
+
+    await new SullaUseCaseFiles(request).scan();
+
+    const projected = (await db.query(`SELECT slug,name,description,enabled,status,source_kind,system_prompt,soul_content,goals_content,
+      allowed_tools,skill_refs,routine_refs,prompt_files,config->>'type' AS type,config->'modelChoice' AS config_model_choice,
+      model_choice,run_location,agent_awareness,when_to_call,when_not_to_call,send,returns,cost_tier,can_call,front_door
+      FROM agent_definitions WHERE slug=$1`, [slug])).rows[0];
+    expect(projected).toMatchObject({
+      slug,
+      name: 'Budgeter from config',
+      description: 'Projects team budgets.',
+      enabled: true,
+      status: 'production',
+      source_kind: 'local',
+      system_prompt: prompt,
+      soul_content: soul,
+      goals_content: goals,
+      allowed_tools: ['budget-review'],
+      skill_refs: ['budget-skill'],
+      routine_refs: ['weekly-budget'],
+      type: 'budgeter',
+      config_model_choice: { mode: 'class', class: 'coding' },
+      model_choice: { mode: 'class', class: 'coding' },
+      run_location: 'vm',
+      agent_awareness: false,
+      when_to_call: 'Review a budget before an approval.',
+      when_not_to_call: 'Do not make financial decisions.',
+      send: 'The proposed budget and variance.',
+      returns: 'A reviewed budget.',
+      cost_tier: 'medium',
+      can_call: ['codex-sol-worker'],
+      front_door: false,
+    });
+    expect(projected.prompt_files).toEqual({
+      'prompt.md': prompt,
+      'soul.md': soul,
+      'goals.md': goals,
+      'review-notes.md': 'Extra prompt reference.',
+    });
+  });
+
+  it('does not activate a config.yaml package that only has a draft version', async() => {
+    // risk: unpublished agent drafts becoming runnable before an owner publishes them.
+    const slug = 'draft-config-test';
+    packageRows.splice(0, packageRows.length, {
+      id: 'draft-config-file',
+      path: `Use Cases/agents/${ slug }/config.yaml`,
+      current_version_id: 'draft-config-v1',
+      published_version_id: null,
+      draft_version_id: 'draft-config-v1',
+    });
+    versionContents.set(versionKey('draft-config-file', 'draft-config-v1'), 'name: Draft Agent\n');
+    f.failRegistrations = 0;
+
+    await new SullaUseCaseFiles(request).scan();
+
+    expect((await db.query('SELECT slug FROM agent_definitions WHERE slug=$1', [slug])).rows).toEqual([]);
+    expect(f.initializedRoutes).toEqual([]);
+  });
+
+  it('keeps agent.yaml ahead of config.yaml when both published root manifests exist', async() => {
+    // risk: adding the canonical config root silently changing existing agent.yaml package ownership or content.
+    const slug = 'manifest-precedence-test';
+    packageRows.splice(0, packageRows.length,
+      { id: 'legacy-agent-yaml', path: `Use Cases/agents/${ slug }/agent.yaml`, published_version_id: 'agent-yaml-v1', current_version_id: 'agent-yaml-v1' },
+      { id: 'canonical-config-yaml', path: `Use Cases/agents/${ slug }/config.yaml`, published_version_id: 'config-yaml-v1', current_version_id: 'config-yaml-v1' });
+    versionContents.set(versionKey('legacy-agent-yaml', 'agent-yaml-v1'), `slug: ${ slug }\nname: Agent YAML Winner\nsystemPrompt: Keep the existing manifest precedence.\n`);
+    versionContents.set(versionKey('canonical-config-yaml', 'config-yaml-v1'), 'name: Config YAML Loser\n');
+    f.failRegistrations = 0;
+
+    await new SullaUseCaseFiles(request).scan();
+
+    expect((await db.query('SELECT name,system_prompt,use_case_file_id FROM agent_definitions WHERE slug=$1', [slug])).rows)
+      .toEqual([{ name: 'Agent YAML Winner', system_prompt: 'Keep the existing manifest precedence.', use_case_file_id: 'legacy-agent-yaml' }]);
   });
 });
