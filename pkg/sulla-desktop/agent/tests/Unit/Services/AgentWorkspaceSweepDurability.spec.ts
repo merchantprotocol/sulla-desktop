@@ -28,7 +28,7 @@ const NOW = Date.parse('2026-12-10T18:00:00.000Z');
 const HOUR = 60 * 60 * 1_000;
 const HASH = 'b'.repeat(32);
 const CONTAINER_ID = '0123456789abcdef';
-const JOB_STATE: AgentContainerJobState = { status: 'found', jobStatus: 'failed', taskStatus: 'failed' };
+const JOB_STATE: AgentContainerJobState = { status: 'found', jobStatus: 'failed', taskStatus: 'error' };
 
 const OLD_GIT_STATE: AgentWorkspaceGitState = {
   version: 1,
@@ -112,7 +112,7 @@ function createHarness(lifecycleEnabled: boolean | undefined) {
     resolve: vi.fn(async(input: AgentWorkspaceOwnershipInput) => new Map(input.hashes.map(hash => [hash, {
       owner: {
         kind: 'delegated' as const,
-        tasks: [{ jobId: 'job-1', taskIndex: 0, jobStatus: 'failed', taskStatus: 'failed', finishedAtMs: NOW - HOUR, visibility: 'hidden' }],
+        tasks: [{ jobId: 'job-1', taskIndex: 0, jobStatus: 'failed', taskStatus: 'error', finishedAtMs: NOW - HOUR, visibility: 'hidden' }],
       },
       referencedByContainer: false,
     }]))),
