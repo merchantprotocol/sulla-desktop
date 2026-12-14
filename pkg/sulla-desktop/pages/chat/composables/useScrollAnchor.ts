@@ -18,6 +18,7 @@
 */
 
 import { ref, onMounted, onBeforeUnmount, watch, nextTick, type Ref } from 'vue';
+import { PaintOrTimeoutGate } from '../services/PaintOrTimeoutGate';
 
 /** Within this distance of the bottom counts as "at the bottom". */
 const PIN_THRESHOLD_PX = 80;
@@ -26,7 +27,8 @@ const USER_GESTURE_MS = 800;
 
 export interface ScrollAnchor {
   showPill: Ref<boolean>;
-  scrollToBottom: () => void;
+  scrollToBottom: () => Promise<void>;
+  isFollowingBottom: () => boolean;
 }
 
 export function useScrollAnchor(
@@ -41,6 +43,8 @@ export function useScrollAnchor(
   let pinned = true;
   let contentObserver: ResizeObserver | null = null;
   let lastGestureAt = 0;
+  let followGeneration = 0;
+  const paintGate = new PaintOrTimeoutGate(undefined, 50);
 
   /** Jump without animation so following never leaves the view mid-scroll. */
   function follow(el: HTMLElement) {
@@ -48,19 +52,23 @@ export function useScrollAnchor(
   }
 
   /** "Jump to newest" and first open: the reader asked to be at the bottom. */
-  function scrollToBottom() {
+  async function scrollToBottom(): Promise<void> {
+    const generation = ++followGeneration;
     pinned = true;
-    requestAnimationFrame(() => {
-      const el = scrollerRef.value;
-      if (el) follow(el);
-    });
+    await paintGate.wait();
+    if (generation !== followGeneration || !pinned) return;
+    const el = scrollerRef.value;
+    if (el) follow(el);
   }
 
   function onScroll() {
     const el = scrollerRef.value; if (!el) return;
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
     if (dist <= PIN_THRESHOLD_PX) pinned = true;
-    else if (performance.now() - lastGestureAt < USER_GESTURE_MS) pinned = false;
+    else if (performance.now() - lastGestureAt < USER_GESTURE_MS) {
+      pinned = false;
+      followGeneration++;
+    }
     showPill.value = !pinned && dist > 220;
   }
 
@@ -76,8 +84,8 @@ export function useScrollAnchor(
 
   function attach() {
     const el = scrollerRef.value; if (!el) return;
-    const start = () => { userScrolling = true; lastGestureAt = performance.now(); };
-    const gesture = () => { lastGestureAt = performance.now(); };
+    const start = () => { userScrolling = true; lastGestureAt = performance.now(); followGeneration++; };
+    const gesture = () => { lastGestureAt = performance.now(); followGeneration++; };
     const end = () => {
       if (endScrollTimer) clearTimeout(endScrollTimer);
       endScrollTimer = setTimeout(() => { userScrolling = false; }, 150);
@@ -95,7 +103,7 @@ export function useScrollAnchor(
 
   onMounted(() => {
     attach();
-    scrollToBottom();
+    void scrollToBottom();
   });
 
   watch(scrollerRef, (el) => { if (el) attach(); });
@@ -112,5 +120,5 @@ export function useScrollAnchor(
     contentObserver?.disconnect();
   });
 
-  return { showPill, scrollToBottom };
+  return { showPill, scrollToBottom, isFollowingBottom: () => pinned };
 }
