@@ -25,9 +25,13 @@ export class RemoteApiClient {
   }
 
   async request(method, path, body) {
-    const res = await fetch(path, {
+    const url = method === 'GET'
+      ? `${ path }${ path.includes('?') ? '&' : '?' }_t=${ Date.now() }`
+      : path;
+    const res = await fetch(url, {
       method,
       credentials: 'same-origin',
+      cache:       'no-store',
       headers:     body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
       body:        body !== undefined ? JSON.stringify(body) : undefined,
     });

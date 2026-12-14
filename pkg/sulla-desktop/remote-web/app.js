@@ -3,13 +3,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { RemoteApiClient } from './api.js?v=25';
-import { DecisionInteractionController } from './decisions.js?v=25';
-import { HeartbeatSheetController } from './heartbeat.js?v=25';
-import { TranscriptScroller } from './scroller.js?v=25';
-import { ThreadSyncController } from './sync.js?v=25';
-import { TranscriptFormatter } from './transcript.js?v=25';
-import { RemoteViewsRenderer } from './views.js?v=25';
+import { RemoteApiClient } from './api.js?v=26';
+import { DecisionInteractionController } from './decisions.js?v=26';
+import { HeartbeatSheetController } from './heartbeat.js?v=26';
+import { TranscriptScroller } from './scroller.js?v=26';
+import { ThreadSyncController } from './sync.js?v=26';
+import { TranscriptFormatter } from './transcript.js?v=26';
+import { RemoteViewsRenderer } from './views.js?v=26';
 
 export class SullaRemotePwaApp {
   constructor(root) {

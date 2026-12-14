@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { ThreadStateIcons } from './stateIcons.js?v=25';
-import { TranscriptFormatter } from './transcript.js?v=25';
+import { ThreadStateIcons } from './stateIcons.js?v=26';
+import { TranscriptFormatter } from './transcript.js?v=26';
 
 export class RemoteViewsRenderer {
   constructor(transcript = new TranscriptFormatter(), heartbeat = null) {
@@ -112,7 +112,7 @@ export class RemoteViewsRenderer {
           <button class="btn primary" data-action="run-diagnostics" ${ state.busy ? 'disabled' : '' }>
             ${ state.busy ? 'Checking…' : 'Confirm Tailscale & Sulla' }
           </button>
-          <button class="btn" data-action="refresh-pwa">↻ Refresh App (v25)</button>
+          <button class="btn" data-action="refresh-pwa">↻ Refresh App (v26)</button>
         </div>
 
         ${ state.error ? `<div class="error-banner">${ this.escapeHtml(state.error) }</div>` : '' }
@@ -152,6 +152,7 @@ export class RemoteViewsRenderer {
             </div>
             <span class="badge ${ state.wsConnected ? 'ok' : 'bad' }">${ state.wsConnected ? (ping?.ok ? `${ ping.rttMs }ms` : 'Open') : 'Offline' }</span>
           </div>
+          ${ state.lastSyncSummary ? `<div class="check-sub" style="margin-top:8px;word-break:break-word;">Last sync (${ this.escapeHtml(state.detailLevel || 'standard') }): ${ this.escapeHtml(state.lastSyncSummary) }</div>` : '' }
         </section>
 
         <section class="card">

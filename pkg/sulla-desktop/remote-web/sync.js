@@ -84,6 +84,8 @@ export class ThreadSyncController {
       const nextFp = this.transcript.messagesFingerprint(nextMsgs, nextRunning, nextStream);
       this.state.selectedThreadId = canonical;
       this.state.messagesByThread.set(canonical, nextMsgs);
+      const lastAsst = [...nextMsgs].reverse().find(m => m && m.role === 'assistant');
+      this.state.lastSyncSummary = `${ canonical } · ${ rawNextMsgs.length } raw · last reply: ${ lastAsst ? String(lastAsst.content || '').slice(0, 48).replace(/\s+/g, ' ') : 'none' }`;
       if (nextRunning) this.state.runningThreads.add(canonical); else this.state.runningThreads.delete(canonical);
       if (nextStream) this.state.streamingByThread.set(canonical, nextStream); else this.state.streamingByThread.delete(canonical);
       if (!silent) {

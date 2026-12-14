@@ -168,6 +168,7 @@ export class RemoteAccessServer {
     this.app.use((req: Request, res: Response, next: NextFunction) => {
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Referrer-Policy', 'no-referrer');
+      if (req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
       const hostCheck = this.options.auth.verifyHostAndOrigin(req.headers);
       if (!hostCheck.ok) {
         res.status(403).json({ ok: false, error: hostCheck.reason ?? 'Forbidden host' });

@@ -98,8 +98,8 @@ export class TranscriptFormatter {
 
   messagesFingerprint(messages, running, streaming) {
     const list = messages || [];
-    const last = list.length ? list[list.length - 1] : null;
-    return `${ list.length }|${ list[0]?.id || '' }|${ last?.id || '' }|${ String(last?.content || '').length }|${ running ? 1 : 0 }|${ String(streaming || '').length }`;
+    const tail = list.slice(-6).map(m => `${ m?.id || '' }:${ String(m?.content || '').length }`).join(',');
+    return `${ list.length }|${ list[0]?.id || '' }|${ tail }|${ running ? 1 : 0 }|${ String(streaming || '').length }`;
   }
 
   filterMessages(messages, detailLevel) {
