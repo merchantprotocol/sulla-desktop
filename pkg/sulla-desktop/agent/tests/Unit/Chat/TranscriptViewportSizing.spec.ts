@@ -74,6 +74,8 @@ describe('Transcript viewport sizing', () => {
     clientHeight = 800;
     resizeObserver.trigger(scroller);
 
+    // 800px at 40px per row must expose all 20 rows; 19 leaves a visible viewport gap.
+    expect(controller.window.end - controller.window.start).toBe(20);
     expect(controller.window.end - controller.window.start).toBeGreaterThan(collapsedCount);
     expect(controller.visibleItems.at(-1)).toBe(199);
   });
