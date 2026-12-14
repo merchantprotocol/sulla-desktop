@@ -20,6 +20,7 @@ import Logging from '@pkg/utils/logging';
 import {
   WorkflowScheduleCronBuilder,
   type ScheduleCronBuildResult,
+  type UnarmedSchedule,
 } from '../../../../packages/workflow-engine/src/WorkflowScheduleCronBuilder.js';
 
 // Persisted logger: with plain console, cron fires and scheduled-run failures
@@ -46,13 +47,6 @@ interface ScheduledWorkflowJob {
   cronExpression: string;
   timezone:       string;
   job:            schedule.Job;
-}
-
-interface UnarmedSchedule {
-  workflowId:   string;
-  workflowName: string;
-  nodeId:       string;
-  reason:       string;
 }
 
 interface ProductionRow {
@@ -262,8 +256,9 @@ export class WorkflowSchedulerService {
     const manager = getWorkflowManagerClient();
     if (!await manager.isHealthy(true)) return false;
     try {
-      await manager.request('POST', '/v1/schedules/refresh', {});
+      const result = await manager.request<{ unarmed?: UnarmedSchedule[] }>('POST', '/v1/schedules/refresh', {});
       this.cancelAll();
+      this.unarmedSchedules = result?.unarmed ?? [];
       this.containerOwned = true;
       console.log('[WorkflowSchedulerService] Workflow manager recovered; transferred schedule ownership and disabled in-process jobs');
       return true;
@@ -393,7 +388,6 @@ export class WorkflowSchedulerService {
       console.log(`[WorkflowSchedulerService] Cancelled job: ${ key }`);
     }
     this.scheduledJobs.clear();
-    this.unarmedSchedules = [];
   }
 
   private recordUnarmedSchedule(workflowId: string, workflowName: string, nodeId: string, reason: string): void {
