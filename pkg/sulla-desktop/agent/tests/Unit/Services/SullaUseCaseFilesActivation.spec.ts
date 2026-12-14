@@ -282,7 +282,7 @@ describe('published legacy agent registration retry', () => {
     const projected = (await db.query(`SELECT slug,name,description,enabled,status,source_kind,system_prompt,soul_content,goals_content,
       allowed_tools,skill_refs,routine_refs,prompt_files,config->>'type' AS type,config->'modelChoice' AS config_model_choice,
       model_choice,run_location,agent_awareness,when_to_call,when_not_to_call,send,returns,cost_tier,can_call,front_door
-      FROM agent_definitions WHERE slug=$1`, [slug])).rows[0];
+      FROM agent_definitions WHERE slug=$1`, [slug])).rows[0] as Record<string, unknown>;
     expect(projected).toMatchObject({
       slug,
       name: 'Budgeter from config',
