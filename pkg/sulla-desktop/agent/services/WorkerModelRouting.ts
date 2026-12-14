@@ -174,6 +174,9 @@ export class WorkerModelRoutingService extends WorkerModelSelection {
           import('../languagemodels/antigravityProfile'),
         ]);
         const status = await getCliStatus('antigravity');
+        if (status.unavailable) {
+          throw new AccountAuthorityUnavailable(status.error || 'The Google Antigravity account authority is temporarily unavailable.');
+        }
         if (!status.installed || status.authenticated !== true) {
           throw new InfrastructureFailure('This worker requires an existing connected Google Antigravity account.');
         }
