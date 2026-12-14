@@ -43,6 +43,7 @@ import { up as up_0179, down as down_0179 } from './0179_agent_job_live_parent_r
 import { up as up_0185, down as down_0185 } from './0185_agent_task_wait_claim_leases';
 import { up as up_0190, down as down_0190 } from './0190_create_consumed_input_registry';
 import { up as up_0191, down as down_0191 } from './0191_create_multi_domain_observation_storage';
+import { up as up_0192, down as down_0192 } from './0192_create_memory_writer_inbox';
 import { up as up_0166, down as down_0166 } from './0166_agent_job_custody';
 import { up as up_0106, down as down_0106 } from './0106_create_chat_artifacts';
 import { up as up_0107, down as down_0107 } from './0107_create_work_file_claims';
@@ -355,4 +356,5 @@ export const migrationsRegistry = [
   { name: '0189_consume_agent_task_waits', up: up_0189, down: down_0189 },
   { name: '0190_create_consumed_input_registry', up: up_0190, down: down_0190 },
   { name: '0191_create_multi_domain_observation_storage', up: up_0191, down: down_0191 },
+  { name: '0192_create_memory_writer_inbox', up: up_0192, down: down_0192 },
 ] as const;
