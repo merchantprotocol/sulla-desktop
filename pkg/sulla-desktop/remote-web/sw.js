@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-const CACHE_NAME = 'sulla-remote-shell-v23';
-const SHELL_ASSETS = ['/', '/index.html', '/styles.css?v=23', '/api.js?v=23', '/decisions.js?v=23', '/heartbeat.js?v=23', '/scroller.js?v=23', '/stateIcons.js?v=23', '/sync.js?v=23', '/transcript.js?v=23', '/views.js?v=23', '/app.js?v=23', '/icon-180.png', '/icon-192.png', '/icon-512.png', '/manifest.webmanifest'];
+const CACHE_NAME = 'sulla-remote-shell-v24';
+const SHELL_ASSETS = ['/', '/index.html', '/styles.css?v=24', '/api.js?v=24', '/decisions.js?v=24', '/heartbeat.js?v=24', '/scroller.js?v=24', '/stateIcons.js?v=24', '/sync.js?v=24', '/transcript.js?v=24', '/views.js?v=24', '/app.js?v=24', '/icon-180.png', '/icon-192.png', '/icon-512.png', '/manifest.webmanifest'];
 
 class RemotePwaServiceWorker {
   register(scope) {

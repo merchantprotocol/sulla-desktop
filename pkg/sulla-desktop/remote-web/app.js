@@ -3,13 +3,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { RemoteApiClient } from './api.js?v=23';
-import { DecisionInteractionController } from './decisions.js?v=23';
-import { HeartbeatSheetController } from './heartbeat.js?v=23';
-import { TranscriptScroller } from './scroller.js?v=23';
-import { ThreadSyncController } from './sync.js?v=23';
-import { TranscriptFormatter } from './transcript.js?v=23';
-import { RemoteViewsRenderer } from './views.js?v=23';
+import { RemoteApiClient } from './api.js?v=24';
+import { DecisionInteractionController } from './decisions.js?v=24';
+import { HeartbeatSheetController } from './heartbeat.js?v=24';
+import { TranscriptScroller } from './scroller.js?v=24';
+import { ThreadSyncController } from './sync.js?v=24';
+import { TranscriptFormatter } from './transcript.js?v=24';
+import { RemoteViewsRenderer } from './views.js?v=24';
 
 export class SullaRemotePwaApp {
   constructor(root) {
@@ -60,6 +60,9 @@ export class SullaRemotePwaApp {
       selectTab:        (id, focus) => this.selectTab(id, focus),
       refreshHeartbeat: id => this.heartbeatCtrl.refresh(id, true),
     });
+    this.lastHeaderHtml = '';
+    this.lastBodyHtml = '';
+    this.lastSheetHtml = '';
   }
 
   async start() {
@@ -327,9 +330,16 @@ export class SullaRemotePwaApp {
     const bodySlot = isChat ? document.getElementById('chat-body-slot') : null;
     if (isChat && headerSlot && bodySlot && document.getElementById('composer-input')) {
       const p = this.views.buildChatParts(this.state);
-      headerSlot.innerHTML = p.headerHtml;
+      if (p.headerHtml !== this.lastHeaderHtml) {
+        headerSlot.innerHTML = p.headerHtml;
+        this.lastHeaderHtml = p.headerHtml;
+      }
       const active = document.activeElement;
-      if (!active || !bodySlot.contains(active)) bodySlot.innerHTML = p.bodyHtml;
+      const bodyChanged = p.bodyHtml !== this.lastBodyHtml && (!active || !bodySlot.contains(active));
+      if (bodyChanged) {
+        bodySlot.innerHTML = p.bodyHtml;
+        this.lastBodyHtml = p.bodyHtml;
+      }
       const actEl = document.getElementById('activity-bar');
       if (actEl) { actEl.textContent = p.activityBarText || ''; actEl.style.display = p.activityBarText ? '' : 'none'; }
       const hbSlot = document.getElementById('hb-slot');
@@ -339,10 +349,16 @@ export class SullaRemotePwaApp {
       const input = document.getElementById('composer-input');
       if (input) input.placeholder = p.running ? 'Send follow-up to inject…' : 'Message Sulla…';
       const sheetSlot = document.getElementById('hb-sheet-slot');
-      if (sheetSlot && (!active || !sheetSlot.contains(active))) sheetSlot.innerHTML = p.sheetHtml;
-      this.scroller.attachAfterRender(true);
+      if (sheetSlot && p.sheetHtml !== this.lastSheetHtml && (!active || !sheetSlot.contains(active))) {
+        sheetSlot.innerHTML = p.sheetHtml;
+        this.lastSheetHtml = p.sheetHtml;
+      }
+      if (bodyChanged) this.scroller.attachAfterRender(true);
       return;
     }
+    this.lastHeaderHtml = '';
+    this.lastBodyHtml = '';
+    this.lastSheetHtml = '';
     this.root.innerHTML = !this.state.authenticated
       ? this.views.renderConnectView(this.state)
       : this.state.view === 'settings'
