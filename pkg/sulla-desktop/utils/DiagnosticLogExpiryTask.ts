@@ -131,7 +131,13 @@ export class DiagnosticLogExpiryTask {
     for (const category of ['conversation', 'application'] as const) {
       if (!await this.isEnabled(request)) return this.receipt('blocked', bytesFreed, [...notes, 'disabled-or-cancelled']);
       let inventory: DiagnosticLogInventory;
-      try { inventory = this.inspectCategory(category, this.roots[category]) } catch {
+      const rootDirectory = this.realpathRoot(this.roots[category]);
+      if (!rootDirectory) {
+        blocked = true;
+        notes.push(`${ category }:log-root-unavailable`);
+        continue;
+      }
+      try { inventory = this.inspectCategory(category, rootDirectory) } catch {
         blocked = true;
         notes.push(`${ category }:inventory-failed`);
         continue;
@@ -141,8 +147,7 @@ export class DiagnosticLogExpiryTask {
         blocked = true;
         continue;
       }
-      const files = this.snapshotLiveness(inventory.files);
-      const result = await this.expireCategory(category, files, policy[category], startedAt, request);
+      const result = await this.expireCategory(category, inventory.files, policy[category], startedAt, request);
       bytesFreed += result.bytesFreed;
       notes.push(...result.notes);
       if (!Number.isSafeInteger(bytesFreed)) return this.receipt('blocked', 0, [...notes, 'size-overflow']);
@@ -154,7 +159,7 @@ export class DiagnosticLogExpiryTask {
     return this.receipt(status, bytesFreed, notes);
   }
 
-  private expireCategory(
+  private async expireCategory(
     category: DiagnosticLogExpiryCategory,
     files: readonly DiagnosticLogFileIdentity[],
     policy: DiagnosticLogCategoryRetentionPolicy,
@@ -168,23 +173,20 @@ export class DiagnosticLogExpiryTask {
       if (!Number.isSafeInteger(usedBytes)) return { bytesFreed: 0, notes: [`${ category }:size-overflow`], blocked: true };
     }
 
-    const eligible = files.filter(file => file.liveness === false).slice().sort((left, right) =>
+    const ordered = files.slice().sort((left, right) =>
       left.modifiedAtMs - right.modifiedAtMs || left.relativePath.localeCompare(right.relativePath));
-    const knownOpenCount = files.filter(file => file.liveness === true).length;
-    const initialUnknownLivenessCount = files.filter(file => file.liveness === undefined).length;
-    if (initialUnknownLivenessCount > 0) notes.push(`${ category }:open-status-unknown=${ initialUnknownLivenessCount }`);
     const cutoff = now - policy.maxAgeMs;
     if (!Number.isFinite(cutoff)) return { bytesFreed: 0, notes: [`${ category }:invalid-cutoff`], blocked: true };
 
     const selected = new Set<string>();
     let projectedBytes = usedBytes;
-    for (const file of eligible) {
+    for (const file of ordered) {
       if (file.modifiedAtMs > cutoff) continue;
       selected.add(file.absolutePath);
       projectedBytes -= file.sizeBytes;
     }
     if (projectedBytes > policy.maxBytes) {
-      for (const file of eligible) {
+      for (const file of ordered) {
         if (selected.has(file.absolutePath)) continue;
         selected.add(file.absolutePath);
         projectedBytes -= file.sizeBytes;
@@ -192,7 +194,29 @@ export class DiagnosticLogExpiryTask {
       }
     }
 
-    const candidates = eligible.filter(file => selected.has(file.absolutePath));
+    let checkedFiles = this.snapshotLiveness(files.filter(file => selected.has(file.absolutePath)));
+    const totalDeletableBytes = (): number => checkedFiles.reduce(
+      (total, file) => total + (file.liveness === false ? file.sizeBytes : 0), 0,
+    );
+    let nextIndex = 0;
+    while (usedBytes - totalDeletableBytes() > policy.maxBytes) {
+      while (nextIndex < ordered.length && selected.has(ordered[nextIndex].absolutePath)) nextIndex += 1;
+      if (nextIndex >= ordered.length) break;
+      const batch: DiagnosticLogFileIdentity[] = [];
+      while (nextIndex < ordered.length && batch.length < LIVENESS_BATCH_SIZE) {
+        const file = ordered[nextIndex++];
+        if (selected.has(file.absolutePath)) continue;
+        selected.add(file.absolutePath);
+        batch.push(file);
+      }
+      const snapshot = this.snapshotLiveness(batch);
+      checkedFiles = checkedFiles.concat(snapshot);
+    }
+
+    const candidates = checkedFiles.filter(file => file.liveness === false);
+    const knownOpenCount = checkedFiles.filter(file => file.liveness === true).length;
+    const initialUnknownLivenessCount = checkedFiles.filter(file => file.liveness === undefined).length;
+    if (initialUnknownLivenessCount > 0) notes.push(`${ category }:open-status-unknown=${ initialUnknownLivenessCount }`);
     if (request.dryRun) {
       const plannedBytes = candidates.reduce((total, file) => total + file.sizeBytes, 0);
       if (plannedBytes > 0) notes.push(`${ category }:would-expire=${ candidates.length }`);
@@ -309,6 +333,13 @@ export class DiagnosticLogExpiryTask {
     return result;
   }
 
+  private realpathRoot(rootDirectory: string): string | undefined {
+    try { return this.fileSystem.realpathSync(rootDirectory) } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return rootDirectory;
+      return undefined;
+    }
+  }
+
   private inspectCategory(category: DiagnosticLogExpiryCategory, rootDirectory: string): DiagnosticLogInventory {
     const files: DiagnosticLogFileIdentity[] = [];
     const notes: string[] = [];
@@ -371,6 +402,11 @@ export class DiagnosticLogExpiryTask {
     }
     for (const topicName of topicNames) {
       if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$/.test(topicName)) {
+        complete = false;
+        notes.push(`${ category }:unowned-topic-directory`);
+        continue;
+      }
+      if (!this.isDiagnosticFilename(`${ topicName }.log`, category)) {
         complete = false;
         notes.push(`${ category }:unowned-topic-directory`);
         continue;
@@ -555,7 +591,26 @@ export class DiagnosticLogExpiryTask {
   }
 
   private isSafePath(rootDirectory: string, candidatePath: string): boolean {
-    try { return this.pathSafety.isMountedPath(rootDirectory, candidatePath) === false } catch { return false }
+    try {
+      const root = this.fileSystem.realpathSync(rootDirectory);
+      const candidate = path.resolve(candidatePath);
+      const relative = path.relative(root, candidate);
+      if (relative === '..' || relative.startsWith(`..${ path.sep }`) || path.isAbsolute(relative)) return false;
+
+      // Refuse symlink traversal below the configured, realpathed root even
+      // when the link happens to point back into that root.
+      let current = root;
+      for (const segment of relative.split(path.sep).filter(Boolean)) {
+        current = path.join(current, segment);
+        if (this.fileSystem.lstatSync(current).isSymbolicLink()) return false;
+      }
+
+      const canonicalCandidate = this.fileSystem.realpathSync(candidate);
+      const canonicalRelative = path.relative(root, canonicalCandidate);
+      if (canonicalRelative === '..' || canonicalRelative.startsWith(`..${ path.sep }`)
+        || path.isAbsolute(canonicalRelative)) return false;
+      return this.pathSafety.isMountedPath(root, canonicalCandidate) === false;
+    } catch { return false }
   }
 
   private async isEnabled(request: DiagnosticLogExpiryRequest): Promise<boolean> {
