@@ -65,9 +65,10 @@ interface CachedGuestMemory {
 /**
  * Shared integration API for wake memory sampling. Construct one instance and
  * pass it to ResourceRecorder through a late-bound getter. `read(signal)` is
- * single-flight, runs guest `/proc/meminfo` and Darwin `ps` concurrently, caches
- * only successful scalar guest values for two seconds, and never logs command
- * output. Aborting the caller signal SIGKILLs both bounded subprocesses.
+ * single-flight, runs guest `/proc/meminfo` and Darwin `ps` concurrently, and
+ * reuses the scalar flight also exposed by `readGuestMemory(signal)`. Successful
+ * guest values are cached for two seconds. Aborting the caller signal SIGKILLs
+ * and reaps the bounded subprocesses.
  */
 export class GuestMemoryReader {
   private readonly cacheDurationMs = 2_000;
@@ -79,7 +80,16 @@ export class GuestMemoryReader {
   private readonly now: () => number;
   private readonly spawnProcess: typeof spawn;
   private successfulMemory: CachedGuestMemory | null = null;
-  private inFlight: Promise<WakeMemorySnapshot> | null = null;
+  private snapshotInFlight: {
+    generation: number;
+    promise: Promise<WakeMemorySnapshot>;
+  } | null = null;
+  private guestMemoryGeneration = 0;
+  private guestMemoryInFlight: {
+    generation: number;
+    controller: AbortController;
+    promise: Promise<GuestMemoryReadResult>;
+  } | null = null;
 
   constructor(private readonly options: GuestMemoryReaderOptions) {
     this.platform = options.platform ?? process.platform;
@@ -92,24 +102,67 @@ export class GuestMemoryReader {
    * tied to suspend/stop so probes cannot outlive the wake window or recorder.
    */
   read(signal?: AbortSignal): Promise<WakeMemorySnapshot> {
-    if (this.inFlight) return this.inFlight;
-    const request = Promise.resolve().then(() => this.readBoth(signal)).finally(() => {
-      if (this.inFlight === request) this.inFlight = null;
+    const generation = this.guestMemoryGeneration;
+    const active = this.snapshotInFlight;
+    if (active) {
+      if (active.generation === generation) return active.promise;
+      return active.promise.then(() => this.read(signal));
+    }
+    const request = Promise.resolve().then(() => this.readBoth(signal, generation)).finally(() => {
+      if (this.snapshotInFlight?.promise === request) this.snapshotInFlight = null;
     });
-    this.inFlight = request;
+    this.snapshotInFlight = { generation, promise: request };
     return request;
   }
 
-  private async readBoth(signal?: AbortSignal): Promise<WakeMemorySnapshot> {
+  /** Read only guest memory for admission without starting the host `ps` probe. */
+  readGuestMemory(signal?: AbortSignal): Promise<GuestMemoryReadResult> {
+    if (signal?.aborted) return Promise.resolve(this.unavailableGuest('aborted'));
+
+    const generation = this.guestMemoryGeneration;
+    const active = this.guestMemoryInFlight;
+    if (active) {
+      if (active.generation === generation) return active.promise;
+      // An invalidated probe is being killed and reaped. Do not overlap it with
+      // a new wake generation; retry only after its close event has settled.
+      return active.promise.then(() => this.readGuestMemory(signal));
+    }
+
+    const controller = new AbortController();
+    const abortFromCaller = (): void => controller.abort();
+    signal?.addEventListener('abort', abortFromCaller, { once: true });
+    const request = Promise.resolve().then(() => this.readGuestMemoryForGeneration(controller.signal, generation)).finally(() => {
+      signal?.removeEventListener('abort', abortFromCaller);
+      if (this.guestMemoryInFlight?.promise === request) this.guestMemoryInFlight = null;
+    });
+    this.guestMemoryInFlight = { generation, controller, promise: request };
+    return request;
+  }
+
+  /** Invalidate cached values and abort any old-generation guest probe. */
+  invalidateGuestMemory(): void {
+    this.guestMemoryGeneration++;
+    this.successfulMemory = null;
+    this.guestMemoryInFlight?.controller.abort();
+  }
+
+  private async readBoth(signal: AbortSignal | undefined, generation: number): Promise<WakeMemorySnapshot> {
     const [guestMemory, hostTopProcesses] = await Promise.all([
       this.readGuestMemory(signal).catch(() => this.unavailableGuest('probe_failed')),
       this.readHostTopProcesses(signal).catch(() => this.unavailableHost('probe_failed')),
     ]);
+    if (signal?.aborted || generation !== this.guestMemoryGeneration) {
+      return {
+        guestMemory: this.unavailableGuest(signal?.aborted ? 'aborted' : 'stale_generation'),
+        hostTopProcesses: this.unavailableHost(signal?.aborted ? 'aborted' : 'stale_generation'),
+      };
+    }
     return { guestMemory, hostTopProcesses };
   }
 
-  private async readGuestMemory(signal?: AbortSignal): Promise<GuestMemoryReadResult> {
+  private async readGuestMemoryForGeneration(signal: AbortSignal, generation: number): Promise<GuestMemoryReadResult> {
     if (signal?.aborted) return this.unavailableGuest('aborted');
+    if (generation !== this.guestMemoryGeneration) return this.unavailableGuest('stale_generation');
 
     let backendStarted = false;
     try {
@@ -147,6 +200,7 @@ export class GuestMemoryReader {
     );
     if (result.status === 'unavailable') return this.unavailableGuest(result.reason);
     if (signal?.aborted) return this.unavailableGuest('aborted');
+    if (generation !== this.guestMemoryGeneration) return this.unavailableGuest('stale_generation');
 
     const memory = this.parseGuestMemory(result.output);
     if (!memory) return this.unavailableGuest('invalid_meminfo');
@@ -154,6 +208,7 @@ export class GuestMemoryReader {
     // Do not retain measurements for a backend/runtime that stopped or changed
     // while the bounded subprocess was running.
     try {
+      if (generation !== this.guestMemoryGeneration) return this.unavailableGuest('stale_generation');
       if (!this.options.backendStarted()) return this.unavailableGuest('backend_not_started');
       if (this.options.runtimePid() !== runtimePid) return this.unavailableGuest('runtime_changed');
     } catch {
