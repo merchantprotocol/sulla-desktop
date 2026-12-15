@@ -871,4 +871,29 @@ dbDescribe('parked manager wake, replay and restart lifecycle (real Postgres)', 
     expect(wakeParkedAgent).toHaveBeenCalledTimes(1);
   });
 
+  // Story: A parked manager handles ten children finishing together without losing a late result or launching a burst of turns
+  // Asked: 2026-12-14 · Source: MESSAGE-WAKE-BRIEF.md W6
+  // Catches: a completion hint arriving during a failed batch attaching to the old flight and never receiving a retry
+  it('retries a pending completion hint when the active batch fails', async() => {
+    const actual = await vi.importActual<typeof import('../../../services/BackendGraphWebSocketService')>(
+      '../../../services/BackendGraphWebSocketService',
+    );
+    const service = Object.create(actual.BackendGraphWebSocketService.prototype) as any;
+    service.completionWakeFlights = new Map();
+    service.recoveryAbort = new AbortController();
+    let attempts = 0;
+    service.dispatchCompletionWakeBatch = vi.fn(async() => {
+      attempts++;
+      if (attempts === 1) {
+        void service.handleCompletionWake('coding-manager', 'manager-thread');
+        throw new Error('first batch failed');
+      }
+    });
+
+    await expect(service.handleCompletionWake('coding-manager', 'manager-thread')).resolves.toBeUndefined();
+
+    expect(service.dispatchCompletionWakeBatch).toHaveBeenCalledTimes(2);
+    expect(service.completionWakeFlights).toHaveProperty('size', 0);
+  });
+
 });
