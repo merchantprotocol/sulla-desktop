@@ -6,6 +6,7 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 import { PROVIDER_BRIDGE_RETRY_AFTER_SECONDS, ProviderBridgeRequestError } from './ProviderBridgeErrors';
+import { VaultBusyRetryPolicy } from './VaultBusyRetryPolicy';
 import { ProviderBridgeRevokedError, ProviderCliBridgeTools, ProviderCliBridgeResponsePolicy, ProviderCliBridgeFailurePolicy } from './providerCliBridge';
 import { configuredVaultBrokerProvider } from './VaultBrokerServiceProvider';
 import { vaultHealthMonitor, VaultHealthMonitor } from './vaultHealth';
@@ -158,6 +159,7 @@ export class ProviderCliBridgeService {
   const runId = options.runId?.trim() || options.turnTiming?.runId || crypto.randomUUID();
 
   const broker = options.broker ?? this.requireBroker();
+  const vaultBusyRetry = new VaultBusyRetryPolicy();
   const capability = crypto.randomBytes(32).toString('base64url');
   const opaqueConfigRef = crypto.randomUUID();
   const scopedPrefix = `/${ crypto.randomBytes(24).toString('base64url') }`;
@@ -291,11 +293,11 @@ export class ProviderCliBridgeService {
         injections:   [...definition.injections],
         responseType: 'stream',
       });
-      const upstream = await broker.executeProviderStream(vaultRequest, requestAbort.signal, callId, () => {
+      const upstream = await vaultBusyRetry.run(() => broker.executeProviderStream(vaultRequest, requestAbort.signal, callId, () => {
         const sentAt = performance.now();
         vaultRequestSentAt = sentAt;
         timeToVaultMs = sentAt - startedAt;
-      });
+      }), requestAbort.signal);
       if (vaultRequestSentAt !== undefined) {
         vaultHeadersMs = performance.now() - vaultRequestSentAt;
         vaultHeadersReceived = true;
