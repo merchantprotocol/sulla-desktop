@@ -376,4 +376,114 @@ describe('broker credential read cache', () => {
     await cache.getOrLoad('c', async() => { reloads++; return 'synthetic-c2'; });
     expect(reloads).toBe(2);
   });
+  // Story: Jonathon can opt hot credential reads into one shared bounded load so request bursts do not multiply Vault reads
+  // Asked: 2026-12-14 · Source: delegated Vault hot-cache foundation brief (job agent-job-1797313760416-45)
+  // Catches: equivalent concurrent hot reads invoking the backing loader more than once or returning inconsistent rows
+  it('shares one hot load across 50 equivalent concurrent callers', async() => {
+    const cache = new CredentialReadCache();
+    let release!: (value: { marker: string }) => void;
+    const pending = new Promise<{ marker: string }>(resolve => { release = resolve; });
+    let loads = 0;
+
+    const callers = Array.from({ length: 50 }, () => cache.getOrLoadHot('synthetic-hot-burst', () => {
+      loads++;
+      return pending;
+    }));
+    await Promise.resolve();
+    release({ marker: 'synthetic-shared' });
+
+    const results = await Promise.all(callers);
+    expect(loads).toBe(1);
+    expect(results.every(result => result.status === 'loaded' && result.value.marker === 'synthetic-shared')).toBe(true);
+    expect(results.filter(result => result.status === 'loaded' && result.cacheHit)).toHaveLength(49);
+  });
+
+  // Story: Jonathon can keep positive encrypted Vault rows hot until explicit invalidation so repeated AI access avoids the old short TTL
+  // Asked: 2026-12-14 · Source: delegated Vault hot-cache foundation brief (job agent-job-1797313760416-45)
+  // Catches: a positive hot row expiring on the legacy TTL and causing another backing read
+  it('retains a positive hot row beyond the legacy TTL', async() => {
+    let now = 0;
+    const cache = new CredentialReadCache({ ttlMs: 5, now: () => now });
+    let loads = 0;
+    const loader = async() => ({ marker: `synthetic-${++loads}` });
+
+    const initial = await cache.getOrLoadHot('synthetic-hot-row', loader);
+    now = 60_000;
+    const warm = await cache.getOrLoadHot('synthetic-hot-row', loader);
+
+    expect(initial).toMatchObject({ status: 'loaded', value: { marker: 'synthetic-1' }, cacheHit: false });
+    expect(warm).toMatchObject({ status: 'loaded', value: { marker: 'synthetic-1' }, cacheHit: true });
+    expect(loads).toBe(1);
+  });
+
+  // Story: Jonathon can use the hot Vault cache without turning absent credentials or transient failures into persistent answers
+  // Asked: 2026-12-14 · Source: delegated Vault hot-cache foundation brief (job agent-job-1797313760416-45)
+  // Catches: a null result or rejected read being retained instead of allowing the next request to retry
+  it('does not retain hot not-found results or loader rejections', async() => {
+    const cache = new CredentialReadCache();
+    let missingLoads = 0;
+    await expect(cache.getOrLoadHot('synthetic-missing', async() => { missingLoads++; return null; }))
+      .resolves.toMatchObject({ status: 'loaded', value: null, cacheHit: false });
+    await expect(cache.getOrLoadHot('synthetic-missing', async() => { missingLoads++; return { marker: 'synthetic-found' }; }))
+      .resolves.toMatchObject({ status: 'loaded', value: { marker: 'synthetic-found' }, cacheHit: false });
+    expect(missingLoads).toBe(2);
+
+    let rejectedLoads = 0;
+    await expect(cache.getOrLoadHot('synthetic-rejection', async() => {
+      rejectedLoads++;
+      throw new Error('synthetic transient failure');
+    })).rejects.toThrow('synthetic transient failure');
+    await expect(cache.getOrLoadHot('synthetic-rejection', async() => {
+      rejectedLoads++;
+      return { marker: 'synthetic-recovered' };
+    })).resolves.toMatchObject({ status: 'loaded', value: { marker: 'synthetic-recovered' }, cacheHit: false });
+    expect(rejectedLoads).toBe(2);
+  });
+
+  // Story: Jonathon can clear hot Vault state during credential churn without a late load leaking a stale value
+  // Asked: 2026-12-14 · Source: delegated Vault hot-cache foundation brief (job agent-job-1797313760416-45)
+  // Catches: generation churn returning or retaining the final late value after the bounded retry budget is exhausted
+  it('returns a value-free stale result when clear races every hot retry', async() => {
+    const cache = new CredentialReadCache();
+    const loads = Array.from({ length: 3 }, () => {
+      let resolve!: (value: { marker: string }) => void;
+      let started!: () => void;
+      const startedPromise = new Promise<void>(done => { started = done; });
+      const promise = new Promise<{ marker: string }>(done => { resolve = done; });
+      return { promise, resolve, started, startedPromise };
+    });
+    let loadIndex = 0;
+    const read = cache.getOrLoadHot('synthetic-churn', () => {
+      const load = loads[loadIndex++];
+      load.started();
+      return load.promise;
+    });
+
+    for (const [index, load] of loads.entries()) {
+      await load.startedPromise;
+      cache.invalidateAll();
+      load.resolve({ marker: `synthetic-late-${index}` });
+    }
+
+    await expect(read).resolves.toEqual({ status: 'stale', generation: 2 });
+    expect(loadIndex).toBe(3);
+    expect(cache.size).toBe(0);
+  });
+
+  // Story: Jonathon can disable the credential cache as a compatibility rollback without changing the hot-read API
+  // Asked: 2026-12-14 · Source: delegated Vault hot-cache foundation brief (job agent-job-1797313760416-45)
+  // Catches: the disabled path retaining a hot value or reporting a cache hit
+  it('keeps getOrLoadHot uncached when the compatibility switch is off', async() => {
+    const cache = new CredentialReadCache({ enabled: false });
+    let loads = 0;
+    const loader = async() => ({ marker: `synthetic-${++loads}` });
+
+    await expect(cache.getOrLoadHot('synthetic-disabled', loader))
+      .resolves.toMatchObject({ status: 'loaded', value: { marker: 'synthetic-1' }, cacheHit: false });
+    await expect(cache.getOrLoadHot('synthetic-disabled', loader))
+      .resolves.toMatchObject({ status: 'loaded', value: { marker: 'synthetic-2' }, cacheHit: false });
+    expect(loads).toBe(2);
+    expect(cache.size).toBe(0);
+  });
+
 });
