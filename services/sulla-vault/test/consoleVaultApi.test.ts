@@ -14,6 +14,8 @@ import { AuditEventFormatter } from '../console/local/app/AuditEventFormatter.js
 import { VaultState } from '../console/local/app/VaultState.js';
 // @ts-expect-error plain browser JS module without type declarations
 import { VaultFormat } from '../console/local/app/VaultFormat.js';
+// @ts-expect-error plain browser JS module without type declarations
+import { ConnectView } from '../console/local/app/ConnectView.js';
 
 type Call = { path: string; init: RequestInit & { headers: Headers } };
 
@@ -118,5 +120,46 @@ describe('VaultFormat.policy', () => {
     expect(VaultFormat.policy(undefined)).toEqual({ mode: 'only_me', level: 'metadata', agents: [], sites: [], expiresAt: null, askFirst: false, allowServerAgents: false });
     expect(VaultFormat.policy({ agentPolicy: { mode: 'agents', level: 'autofill' } })).toMatchObject({ mode: 'agents', level: 'autofill', askFirst: false, allowServerAgents: false });
     expect(VaultFormat.sites(' Example.COM, ,api.example.com ')).toEqual(['example.com', 'api.example.com']);
+  });
+});
+
+describe('ConnectView owner account handoff', () => {
+  // Story: Jonathon can edit exactly the requested existing integration account without creating or opening another account
+  // Asked: 2026-12-14 · Source: ACCEPTANCE-vault-hands-over-values.md V5/V6/V7
+  // Catches: broad account matching, duplicate reveals, or missing/ambiguous hints creating or opening an item
+  it('reveals and opens only one exact account among 200+ fixtures, and refuses missing or ambiguous matches', async() => {
+    const exact = (id: string) => ({ id, integration: { integrationId: 'github', accountId: 'owner' } });
+    const fixtures = Array.from({ length: 220 }, (_, index) => ({
+      id: `other-${ index }`,
+      integration: { integrationId: index % 2 ? 'github' : 'gitlab', accountId: `account-${ index }` },
+    }));
+    const messages: string[] = [];
+    const reveals: string[] = [];
+    const opened: unknown[] = [];
+    const state = { items: [...fixtures, exact('owner-item')] };
+    const view = new ConnectView(
+      { message: (message: string) => messages.push(message) },
+      { revealItem: async(id: string) => { reveals.push(id); return { id, revision: 7, item: exact(id) }; } },
+      state,
+      { integrationHint: 'github', accountHint: 'owner' },
+      { open: async(item: unknown) => { opened.push(item); } },
+      { href: '' },
+    );
+
+    await view.openIntegrationHint();
+    expect(reveals).toEqual(['owner-item']);
+    expect(opened).toEqual([expect.objectContaining({ id: 'owner-item', revision: 7 })]);
+
+    state.items = fixtures;
+    await view.openIntegrationHint();
+    state.items = [...fixtures, exact('duplicate-a'), exact('duplicate-b')];
+    await view.openIntegrationHint();
+
+    expect(reveals).toEqual(['owner-item']);
+    expect(opened).toHaveLength(1);
+    expect(messages).toEqual([
+      'No existing Vault account matches this hint. No new item was created.',
+      'More than one Vault account matches this hint. No item was opened.',
+    ]);
   });
 });
