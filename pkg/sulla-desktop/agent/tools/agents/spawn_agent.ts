@@ -489,6 +489,11 @@ export class SpawnAgentWorker extends BaseTool {
         tabLaunchEnabled:  this.allowVisibleTabs,
         callerThreadId:    parentThreadId,
       });
+      if (tasks[i].workspacePath && decision.visibility === 'tab') {
+        const reason = 'workspacePath seeding is unsupported for visible agent tabs; use a hidden container task.';
+        await this.rejectTasks([tasks[i]], reason);
+        return { successBoolean: false, responseString: `Task at index ${ i }: ${ reason }` };
+      }
       plans.push({ decision, routable });
 
       // A downgraded tab runs hidden, so it still needs a real agent selector.
