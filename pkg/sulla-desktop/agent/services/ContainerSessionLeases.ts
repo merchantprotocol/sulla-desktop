@@ -39,6 +39,16 @@ export class ContainerSessionLeases {
     return !this.closed && this.launcher?.id === id && this.launcher.owned();
   }
 
+  private scopesForLease(): string[] {
+    const scopes = [...new Set(this.scopes)];
+    // `*` already authorizes every category; carry the new proxy capability explicitly
+    // only on those unrestricted credentials. Narrow tool allowlists remain unchanged.
+    if (scopes.includes('*') && !scopes.includes('integration_proxy/request')) {
+      scopes.push('integration_proxy/request');
+    }
+    return scopes;
+  }
+
   /** Establish the single launcher default. Process leases never acquire ownership. */
   issue(id: string): string {
     if (this.launcher && (this.launcher.id !== id || !this.launcher.owned())) throw new Error('Launcher session not owned');
@@ -63,7 +73,7 @@ export class ContainerSessionLeases {
     // The v2 generation binds ordinary CLI traffic; signing must never grant Clerk.
     return issueCapabilityToken({
       sub: b.subject, org_id: b.orgId, agent_id: b.agentId, pod_id: b.podId, thread_id: b.threadId,
-      job_id: b.jobId, task_index: b.taskIndex, device_id: b.deviceId, scopes: this.scopes,
+      job_id: b.jobId, task_index: b.taskIndex, device_id: b.deviceId, scopes: this.scopesForLease(),
       ...(this.version === '2' ? { tool_session_generation: ctx.jti } : {}), jti: this.lifecycleId, expiresInSeconds: exp - now,
     }, this.signingKey);
   }
