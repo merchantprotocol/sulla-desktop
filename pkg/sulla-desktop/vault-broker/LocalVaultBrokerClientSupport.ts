@@ -5,7 +5,7 @@
 
 import type { ToolExecutionContext } from '@pkg/agent/tools/executionContext';
 
-import type { BrokerAgentIntegrationMetadataRequest, BrokerClaims, LocalVaultErrorResponse } from '../../../services/sulla-vault/src/contracts';
+import type { BrokerAgentIntegrationMetadataRequest, BrokerAgentIntegrationPresenceRequest, BrokerClaims, LocalVaultErrorResponse } from '../../../services/sulla-vault/src/contracts';
 import { VaultBrokerError } from './VaultBrokerError';
 
 /** Shared validation and error mapping for the container-backed broker client. */
@@ -52,6 +52,41 @@ export class LocalVaultBrokerClientSupport {
     return {
       path:  `/v1/broker/integrations/${ encodeURIComponent(integrationId) }/agent-metadata`,
       input: { claims, ...(accountId ? { accountId } : {}) },
+    };
+  }
+
+  /** Bind only a verified runtime identity to one exact account; never widen a caller scope. */
+  static agentIntegrationPresenceRequest(
+    ctx: ToolExecutionContext,
+    integrationId: string,
+    accountId: string,
+    excludedPropertyNames: string[] = [],
+  ): { path: string; input: BrokerAgentIntegrationPresenceRequest } {
+    if (!/^[A-Za-z0-9._-]{1,128}$/.test(integrationId) ||
+      !/^[A-Za-z0-9._-]{1,128}$/.test(accountId) ||
+      !ctx || typeof ctx.agent_id !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(ctx.agent_id) ||
+      !Array.isArray(excludedPropertyNames) || excludedPropertyNames.length > 512 ||
+      excludedPropertyNames.some(name => typeof name !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(name))) {
+      throw new VaultBrokerError('invalid_operation', 'Agent integration presence reference is invalid', 400);
+    }
+    const claims = LocalVaultBrokerClientSupport.claimsFromContext(ctx);
+    const rawScope = claims.credential_scope as unknown;
+    let scope: Record<string, unknown> | undefined;
+    if (rawScope !== undefined) {
+      if (!rawScope || typeof rawScope !== 'object' || Array.isArray(rawScope)) {
+        throw new VaultBrokerError('policy_denied', 'Verified integration scope is invalid', 403);
+      }
+      scope = rawScope as Record<string, unknown>;
+      if (Object.keys(scope).some(key => key !== 'integration_id' && key !== 'account_id') ||
+        (scope.integration_id !== undefined && scope.integration_id !== integrationId) ||
+        (scope.account_id !== undefined && scope.account_id !== accountId)) {
+        throw new VaultBrokerError('policy_denied', 'Verified integration scope does not match this presence read', 403);
+      }
+    }
+    claims.credential_scope = { integration_id: integrationId, account_id: accountId };
+    return {
+      path: '/v1/broker/integrations/' + encodeURIComponent(integrationId) + '/presence',
+      input: { claims, accountId, excludedPropertyNames },
     };
   }
 

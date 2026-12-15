@@ -64,6 +64,19 @@ export class BrokerItemRoutes {
         body.accountId === undefined ? undefined : requiredString(body.accountId, 'accountId'),
       ));
     });
+    app.post('/v1/broker/integrations/:integrationId/presence', async(request, response) => {
+      const identity = serviceIdentity(request);
+      const body = requiredObject(request.body, 'body');
+      const claims = requiredObject(body.claims, 'claims') as unknown as BrokerClaims;
+      response.json(await localAuthority.integrationPresenceForAgent(
+        identity.serviceId,
+        identity.token,
+        claims,
+        requiredString(request.params.integrationId, 'integrationId'),
+        requiredString(body.accountId, 'accountId'),
+        body.excludedPropertyNames === undefined ? [] : body.excludedPropertyNames as string[],
+      ));
+    });
     app.post('/v1/broker/website-login/fill-action', async(request, response) => {
       const identity = serviceIdentity(request);
       response.json(await localAuthority.prepareWebsiteLoginFill(identity.serviceId, identity.token, {

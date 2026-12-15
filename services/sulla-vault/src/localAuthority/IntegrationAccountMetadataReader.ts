@@ -5,7 +5,7 @@
 
 import type { VaultItemPlaintext } from '@sulla/vault-crypto';
 
-import type { BrokerIntegrationMetadataResponse } from '../contracts.js';
+import type { BrokerIntegrationMetadataResponse, BrokerIntegrationPresenceResponse } from '../contracts.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
 import { CREDENTIAL_PROPERTY_PATTERN } from './LocalAuthorityLimits.js';
 import type { ItemRow } from './LocalAuthorityTypes.js';
@@ -15,6 +15,7 @@ import { HumanWebsiteLoginAccountProjector } from './HumanWebsiteLoginAccountPro
 import { HumanWebsiteLoginPolicy } from './HumanWebsiteLoginPolicy.js';
 import { HumanWebsiteLoginResolver } from './HumanWebsiteLoginResolver.js';
 import { WebsiteLoginMetadata } from './WebsiteLoginMetadata.js';
+import { AgentPolicyGate } from './AgentPolicyGate.js';
 
 /** Reads and projects integration metadata after the account service has authenticated the caller. */
 export class IntegrationAccountMetadataReader {
@@ -24,6 +25,7 @@ export class IntegrationAccountMetadataReader {
     private readonly humanWebsiteLoginProjector: HumanWebsiteLoginAccountProjector = new HumanWebsiteLoginAccountProjector(websiteLoginMetadata),
     private readonly humanWebsiteLoginResolver: HumanWebsiteLoginResolver = new HumanWebsiteLoginResolver(websiteLoginMetadata),
     private readonly itemAccessLevel: HumanWebsiteLoginPolicy = new HumanWebsiteLoginPolicy(),
+    private readonly agentPolicyGate: AgentPolicyGate = AgentPolicyGate.shared(),
   ) {}
 
   async read(
@@ -132,6 +134,60 @@ export class IntegrationAccountMetadataReader {
       ? activeAccountId
       : undefined;
     return { integrationId, activeAccountId: visibleActive, accounts: visibleActive ? accounts : accounts.map(account => ({ ...account, active: false })) };
+  }
+
+  /**
+   * Reads presence from one exact integration account after applying the real item policy.
+   * Only unknown-to-caller property names and non-empty booleans are returned.
+   */
+  async readPresence(
+    integrationId: string,
+    accountId: string,
+    agentId: string,
+    excludedPropertyNames: readonly string[] = [],
+  ): Promise<BrokerIntegrationPresenceResponse> {
+    if (!/^[A-Za-z0-9._-]{1,128}$/.test(integrationId) ||
+      !/^[A-Za-z0-9._-]{1,128}$/.test(accountId) ||
+      !/^[A-Za-z0-9_.:-]{1,128}$/.test(agentId) ||
+      !Array.isArray(excludedPropertyNames) || excludedPropertyNames.length > 512 ||
+      excludedPropertyNames.some(name => typeof name !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(name))) {
+      throw new LocalVaultError('invalid_operation', 400, 'Integration presence reference is invalid.');
+    }
+    const keys = this.host.requireKeys();
+    const generation = this.host.generation;
+    const integrationRef = `${ integrationId }/${ accountId }`;
+    const result = await this.host.itemRepository.listIntegrationMetadata<ItemRow & { integration_ref: string | null }>([
+      keys.userId, integrationId, accountId,
+    ]);
+    this.host.requireGeneration(generation);
+    const excluded = new Set(excludedPropertyNames);
+    const properties: Record<string, boolean> = Object.create(null) as Record<string, boolean>;
+    let authorized = false;
+    for (const item of result.rows) {
+      if (item.integration_ref !== integrationRef) continue;
+      const plaintext = JSON.parse(await this.host.openItemText(
+        { version: 1, ciphertext: item.ciphertext, encryptedItemKey: item.encrypted_item_key },
+        keys.userKey,
+        { itemId: item.id, ownerId: keys.userId },
+      )) as VaultItemPlaintext;
+      this.host.requireGeneration(generation);
+      if (plaintext.integration?.integrationId !== integrationId || plaintext.integration.accountId !== accountId) continue;
+      const itemPolicy = plaintext.agentPolicy ?? item.agent_policy;
+      if (!this.agentPolicyGate.allows(itemPolicy, { agentId, level: 'metadata' }).allowed) continue;
+      authorized = true;
+      const source = plaintext.integration.properties;
+      if (!source || typeof source !== 'object' || Array.isArray(source)) continue;
+      for (const [name, value] of Object.entries(source)) {
+        if (!/^[A-Za-z0-9._-]{1,128}$/.test(name) || excluded.has(name)) continue;
+        const present = typeof value === 'string' && value.length > 0;
+        properties[name] = properties[name] === true || present;
+      }
+    }
+    this.host.requireGeneration(generation);
+    return {
+      integrationId,
+      accounts: authorized ? [{ accountId, properties }] : [],
+    };
   }
 
   private projectHumanLogin(item: ItemRow, plaintext: VaultItemPlaintext, agentId: string, activeAccountId?: string, accountIdOverride?: string) {

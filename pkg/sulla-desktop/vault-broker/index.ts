@@ -211,6 +211,20 @@ export class LocalVaultBrokerClient {
     return (await this.request(path, 'POST', input, signal)).json() as Promise<BrokerIntegrationMetadataResponse>;
   }
 
+  /** Presence-only supplemental read for one exact account. */
+  async integrationPresenceForAgent(
+    ctx: ToolExecutionContext,
+    integrationId: string,
+    accountId: string,
+    excludedPropertyNames: string[] = [],
+    signal?: AbortSignal,
+  ): Promise<import('../../../services/sulla-vault/src/contracts').BrokerIntegrationPresenceResponse> {
+    const { path, input } = LocalVaultBrokerClientSupport.agentIntegrationPresenceRequest(
+      ctx, integrationId, accountId, excludedPropertyNames,
+    );
+    return (await this.request(path, 'POST', input, signal)).json() as Promise<import('../../../services/sulla-vault/src/contracts').BrokerIntegrationPresenceResponse>;
+  }
+
   async setActiveIntegrationAccount(
     integrationId: string,
     accountId: string,
