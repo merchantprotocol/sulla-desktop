@@ -79,7 +79,7 @@ export interface LocalAuthoritySeam {
   readonly profileContext: ProfileContext;
   /** Legacy cache remains valid; managed warm reads are an optional capability. */
   readonly credentialReadCache: CredentialReadCachePort & Partial<
-    Pick<CredentialReadCacheManagedHotPathPort, 'getOrLoadManaged' | 'isGenerationCurrent'>
+    Pick<CredentialReadCacheManagedHotPathPort, 'getOrLoadManaged' | 'isGenerationCurrent' | 'isEnabled'>
   >;
   assertProfileCurrent(profileId: string, generation: ProfileContext['generation']): void;
   readonly inFlight:         Set<ClientRequest>;
