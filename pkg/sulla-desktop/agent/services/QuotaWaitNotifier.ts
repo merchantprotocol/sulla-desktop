@@ -26,14 +26,31 @@ export interface QuotaWaitNotifierActions {
   reportAction?(message: string): Promise<void>;
 }
 
+interface QuotaWaitEpisodeStart { sinceMs: number; lastUntilMs: number }
+interface QuotaWaitBlockedEvent {
+  type: 'blocked';
+  providerId: string;
+  accountRef?: string;
+  kind: 'quota' | 'rate_limit';
+  untilMs: number;
+  reason: string;
+  sinceMs?: number;
+}
+
 /** One human-facing Decide notice for each provider/account wait episode. */
 export class QuotaWaitNotifier {
   private static readonly ANNOUNCED_SETTING = 'providerQuotaWait:announcedEpisodes';
+  private static readonly EPISODE_STARTS_SETTING = 'providerQuotaWait:episodeStarts';
+  private static readonly EPISODE_MEMORY_MS = 60 * 60_000;
   private readonly formatter = new QuotaReasonFormatter();
   private readonly announced = new Set<string>();
   private readonly inFlight = new Set<string>();
+  private readonly episodeStarts = new Map<string, QuotaWaitEpisodeStart>();
   private unsubscribe?: () => void;
   private unsubscribeDecision?: () => void;
+  private replayRetry?: ReturnType<typeof setTimeout>;
+  private started = false;
+  private disposed = false;
   private readonly handledDecisions = new Set<string>();
   private ledgerWrites: Promise<void> = Promise.resolve();
 
@@ -48,31 +65,61 @@ export class QuotaWaitNotifier {
   ) {}
 
   async start(): Promise<void> {
+    this.disposed = false;
     this.unsubscribe ??= this.gate.onChange(event => {
-      if (event.type === 'blocked') void this.notify(event).catch(error => this.warn('[QuotaWaitNotifier] Could not deliver quota notice.', error));
+      if (event.type === 'blocked') void this.notify(event).catch(error => {
+        this.warn('[QuotaWaitNotifier] Could not deliver quota notice; replaying the active waits.', error);
+        this.replayNotices();
+      });
+      if (event.type === 'cleared' && event.cause !== 'expired') {
+        void this.clearEpisode(event.providerId, event.accountRef).catch(error => this.warn('[QuotaWaitNotifier] Could not clear quota episode.', error));
+      }
     });
     this.unsubscribeDecision ??= this.decisions.subscribe?.(record => {
       void this.handleAnswer(record).catch(error => this.warn('[QuotaWaitNotifier] Could not apply quota choice.', error));
     });
+    if (this.started) return;
+    this.started = true;
+    this.replayNotices();
+  }
+
+  private replayNotices(): void {
+    void this.replay().catch(error => {
+      this.warn('[QuotaWaitNotifier] Could not replay quota notices; retrying in 5 seconds.', error);
+      if (this.disposed || this.replayRetry) return;
+      this.replayRetry = setTimeout(() => {
+        this.replayRetry = undefined;
+        this.replayNotices();
+      }, 5_000);
+      this.replayRetry.unref?.();
+    });
+  }
+
+  private async replay(): Promise<void> {
     await this.gate.init();
     for (const entry of this.gate.activeEntries()) {
       await this.notify({
         type: 'blocked', providerId: entry.providerId, accountRef: entry.accountRef,
         kind: entry.kind, untilMs: entry.untilMs, reason: this.formatter.reason(entry),
-      }).catch(error => this.warn('[QuotaWaitNotifier] Could not replay quota notice.', error));
+        sinceMs: entry.sinceMs,
+      });
     }
   }
 
   dispose(): void {
+    this.disposed = true;
+    this.started = false;
+    if (this.replayRetry) clearTimeout(this.replayRetry);
+    this.replayRetry = undefined;
     this.unsubscribe?.();
     this.unsubscribe = undefined;
     this.unsubscribeDecision?.();
     this.unsubscribeDecision = undefined;
   }
 
-  private async notify(event: Extract<QuotaGateEvent, { type: 'blocked' }>): Promise<void> {
+  private async notify(event: QuotaWaitBlockedEvent): Promise<void> {
     if (event.kind !== 'quota') return;
-    const episode = `${event.providerId.toLowerCase()}:${event.accountRef ?? 'provider'}:${event.untilMs}`;
+    const episode = await this.episodeFor(event);
     if (this.announced.has(episode) || this.inFlight.has(episode)) return;
     this.inFlight.add(episode);
     try {
@@ -119,6 +166,84 @@ export class QuotaWaitNotifier {
   private wasAnnounced(episode: string): Promise<boolean> {
     if (!this.ledger) return Promise.resolve(false);
     return this.serializeLedger(async() => (await this.readEpisodes()).includes(episode));
+  }
+
+  private async episodeFor(event: QuotaWaitBlockedEvent): Promise<string> {
+    const identity = this.episodeIdentity(event.providerId, event.accountRef);
+    const persistedStart = this.episodeStarts.get(identity) ?? await this.readEpisodeStart(identity);
+    const observedStart = this.eventSinceMs(event) ?? this.gate.activeEntries().find(entry =>
+      entry.providerId.toLowerCase() === event.providerId.toLowerCase()
+      && (entry.accountRef ?? '') === (event.accountRef ?? ''))?.sinceMs;
+    const now = Date.now();
+    const sameEpisode = persistedStart !== undefined
+      && now - persistedStart.lastUntilMs <= QuotaWaitNotifier.EPISODE_MEMORY_MS;
+    const episode = {
+      sinceMs: sameEpisode ? persistedStart.sinceMs : observedStart ?? now,
+      lastUntilMs: event.untilMs,
+    };
+    this.episodeStarts.set(identity, episode);
+    await this.rememberEpisodeStart(identity, episode);
+    return `${identity}:${episode.sinceMs}`;
+  }
+
+  private eventSinceMs(event: QuotaWaitBlockedEvent): number | undefined {
+    const value = (event as typeof event & { sinceMs?: unknown }).sinceMs;
+    return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+  }
+
+  private async readEpisodeStart(identity: string): Promise<QuotaWaitEpisodeStart | undefined> {
+    if (!this.ledger) return undefined;
+    let value = await this.ledger.get(QuotaWaitNotifier.EPISODE_STARTS_SETTING, {});
+    if (typeof value === 'string') { try { value = JSON.parse(value) } catch { value = {} } }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+    const start = (value as Record<string, unknown>)[identity];
+    if (typeof start === 'number' && Number.isFinite(start)) return { sinceMs: start, lastUntilMs: start };
+    if (!start || typeof start !== 'object' || Array.isArray(start)) return undefined;
+    const record = start as Record<string, unknown>;
+    return typeof record.sinceMs === 'number' && Number.isFinite(record.sinceMs)
+      && typeof record.lastUntilMs === 'number' && Number.isFinite(record.lastUntilMs)
+      ? { sinceMs: record.sinceMs, lastUntilMs: record.lastUntilMs } : undefined;
+  }
+
+  private rememberEpisodeStart(identity: string, episode: QuotaWaitEpisodeStart): Promise<void> {
+    if (!this.ledger) return Promise.resolve();
+    return this.serializeLedger(async() => {
+      let value = await this.ledger!.get(QuotaWaitNotifier.EPISODE_STARTS_SETTING, {});
+      if (typeof value === 'string') { try { value = JSON.parse(value) } catch { value = {} } }
+      const starts = value && typeof value === 'object' && !Array.isArray(value)
+        ? value as Record<string, unknown> : {};
+      const next: Record<string, QuotaWaitEpisodeStart> = {};
+      for (const [key, value] of Object.entries(starts).slice(-255)) {
+        if (typeof value === 'number' && Number.isFinite(value)) next[key] = { sinceMs: value, lastUntilMs: value };
+        else if (value && typeof value === 'object' && !Array.isArray(value)) {
+          const record = value as Record<string, unknown>;
+          if (typeof record.sinceMs === 'number' && Number.isFinite(record.sinceMs)
+              && typeof record.lastUntilMs === 'number' && Number.isFinite(record.lastUntilMs)) {
+            next[key] = { sinceMs: record.sinceMs, lastUntilMs: record.lastUntilMs };
+          }
+        }
+      }
+      next[identity] = episode;
+      await this.ledger!.set(QuotaWaitNotifier.EPISODE_STARTS_SETTING, next, 'json');
+    });
+  }
+
+  private clearEpisode(providerId: string, accountRef?: string): Promise<void> {
+    const identity = this.episodeIdentity(providerId, accountRef);
+    this.episodeStarts.delete(identity);
+    if (!this.ledger) return Promise.resolve();
+    return this.serializeLedger(async() => {
+      let value = await this.ledger!.get(QuotaWaitNotifier.EPISODE_STARTS_SETTING, {});
+      if (typeof value === 'string') { try { value = JSON.parse(value) } catch { value = {} } }
+      if (!value || typeof value !== 'object' || Array.isArray(value) || !(identity in value)) return;
+      const starts = { ...(value as Record<string, unknown>) };
+      delete starts[identity];
+      await this.ledger!.set(QuotaWaitNotifier.EPISODE_STARTS_SETTING, starts, 'json');
+    });
+  }
+
+  private episodeIdentity(providerId: string, accountRef?: string): string {
+    return `${providerId.toLowerCase()}:${accountRef ?? 'provider'}`;
   }
 
   private remember(episode: string): Promise<void> {

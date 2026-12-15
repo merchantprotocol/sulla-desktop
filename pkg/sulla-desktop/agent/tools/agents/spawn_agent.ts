@@ -252,13 +252,13 @@ export class SpawnAgentWorker extends BaseTool {
 
   private async appendQuotaWaitNotice(state: any, policy: QuotaWaitParkingPolicy,
     context: import('../../services/QuotaWaitParkingPolicy').QuotaWaitContext, stillWaiting: boolean): Promise<void> {
-    const episode = `${ context.providerId.toLowerCase() }:${ context.accountRef ?? 'provider' }:${ context.decision.untilMs }`;
     const previous = state.metadata.quotaWaitNotice as { episode?: string } | undefined;
+    const episode = policy.noticeEpisode(context, previous?.episode);
     const text = policy.statusText(context, stillWaiting);
-    state.metadata.quotaWaitNotice = { episode, at: Date.now() };
+    if (!context.quiet) state.metadata.quotaWaitNotice = { episode, at: Date.now() };
     state.metadata.agent = { ...(state.metadata.agent ?? {}), status: 'blocked', blocker_reason: context.statusText };
     state.metadata.waitingForUser = false;
-    if (stillWaiting || previous?.episode !== episode) {
+    if (!context.quiet && (stillWaiting || previous?.episode !== episode)) {
       state.messages.push({ role: 'assistant', content: text, metadata: { nodeId: 'agent', kind: 'quota_wait', timestamp: Date.now() } });
       await saveThreadState(state);
     }

@@ -461,7 +461,8 @@ export class AgentNode extends BaseNode {
 
       // The model diagnostics layer records the provider wait before this
       // catch. Surface it as a durable parked state, not a generic retry hint.
-      const quotaWait = await new QuotaWaitParkingPolicy().recordRefusal(state, error);
+      const quotaWaitPolicy = new QuotaWaitParkingPolicy();
+      const quotaWait = await quotaWaitPolicy.recordRefusal(state, error);
       if (quotaWait) {
         const statusText = quotaWait.statusText;
         const resetTime = statusText.slice(statusText.lastIndexOf(' at ') + 4);
@@ -473,6 +474,7 @@ export class AgentNode extends BaseNode {
           ...(quotaWait.accountRef ? { accountRef: quotaWait.accountRef } : {}),
           untilMs: quotaWait.decision.untilMs,
           reason: quotaWait.decision.reason,
+          ...(quotaWait.quiet ? { quiet: true } : {}),
           modelOverride: {
             ...(typeof modelOverride?.provider === 'string' ? { provider: modelOverride.provider } : {}),
             ...(typeof modelOverride?.model === 'string' ? { model: modelOverride.model } : {}),
@@ -482,19 +484,24 @@ export class AgentNode extends BaseNode {
             ...(typeof agentModel?.model === 'string' ? { model: agentModel.model } : {}),
           },
         };
-        (state.metadata as any).quotaWaitNotice = {
-          episode: `${ quotaWait.providerId.toLowerCase() }:${ quotaWait.accountRef ?? 'provider' }:${ quotaWait.decision.untilMs }`,
-          at: Date.now(),
-        };
+        if (!quotaWait.quiet) {
+          const previous = (state.metadata as any).quotaWaitNotice as { episode?: string } | undefined;
+          (state.metadata as any).quotaWaitNotice = {
+            episode: quotaWaitPolicy.noticeEpisode(quotaWait, previous?.episode),
+            at: Date.now(),
+          };
+        }
         (state.metadata as any).agent = {
           ...((state.metadata as any).agent || {}), status: 'blocked', blocker_reason: statusText, updatedAt: Date.now(),
         };
         state.metadata.cycleComplete = true;
         state.metadata.waitingForUser = !(state.metadata as any).isSubAgent;
-        state.messages.push({ role: 'assistant', content: statusText, metadata: {
-          nodeId: this.id, nodeName: this.name, kind: 'quota_wait', timestamp: Date.now(),
-        } } as ChatMessage);
-        await this.wsChatMessage(state, statusText, 'assistant');
+        if (!quotaWait.quiet) {
+          state.messages.push({ role: 'assistant', content: statusText, metadata: {
+            nodeId: this.id, nodeName: this.name, kind: 'quota_wait', timestamp: Date.now(),
+          } } as ChatMessage);
+          await this.wsChatMessage(state, statusText, 'assistant');
+        }
         return `<AGENT_BLOCKED><BLOCKER_REASON>${ statusText }</BLOCKER_REASON><UNBLOCK_REQUIREMENTS>${ unblockText }</UNBLOCK_REQUIREMENTS></AGENT_BLOCKED>`;
       }
 

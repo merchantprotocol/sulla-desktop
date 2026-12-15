@@ -285,6 +285,7 @@ export class BackendGraphWebSocketService {
   private readonly orgMessengerFleet: OrgMessengerFleet;
   private orgMessagingAbort?: AbortController;
   private quotaWaitHandling?: Promise<void>;
+  private readonly quotaWaitServiceRetries = new Map<string, ReturnType<typeof setTimeout>>();
   private quotaWaitPolicy?: QuotaWaitParkingPolicy;
   private quotaWaitChatQueue?: QuotaWaitChatQueue;
   private quotaWaitResume?: QuotaWaitResumeCoordinator;
@@ -1540,6 +1541,8 @@ export class BackendGraphWebSocketService {
     this.quotaWaitNotifier?.dispose();
     this.quotaWaitResume?.dispose();
     this.quotaWaitHandling = undefined;
+    for (const retry of this.quotaWaitServiceRetries.values()) clearTimeout(retry);
+    this.quotaWaitServiceRetries.clear();
     this.orgMessagingAbort?.abort();
     this.orgMessagingAbort = undefined;
     this.decisionAnswerGeneration++;
@@ -1919,8 +1922,10 @@ export class BackendGraphWebSocketService {
    */
   private async recordedQuotaWait(state: { metadata?: Record<string, unknown> } | undefined) {
     if (!state?.metadata?.quotaWait) return undefined;
+    // Services are best-effort background work: notifier/DB startup must not
+    // hold a dispatch that can be checked synchronously against the gate.
     try {
-      await this.startQuotaWaitHandling();
+      void this.startQuotaWaitHandling().catch(() => undefined);
     } catch {
       // The gate itself is still shared and persisted; check it directly.
     }
@@ -1978,13 +1983,31 @@ export class BackendGraphWebSocketService {
         },
         SullaSettingsModel,
       );
-      await Promise.all([notifier.start(), resume.start()]);
+      this.startQuotaWaitService('notifier', () => notifier.start());
+      this.startQuotaWaitService('resume', () => resume.start());
     })().catch(error => {
       this.quotaWaitHandling = undefined;
-      console.warn('[BackendGraphWS] Quota-wait handling could not initialize; next dispatch will retry.', error);
-      throw error;
+      this.scheduleQuotaWaitServiceRetry('setup', () => this.startQuotaWaitHandling(), error);
     });
     return this.quotaWaitHandling;
+  }
+
+  private startQuotaWaitService(name: string, start: () => Promise<void>): void {
+    const retry = this.quotaWaitServiceRetries.get(name);
+    if (retry) clearTimeout(retry);
+    this.quotaWaitServiceRetries.delete(name);
+    void start().catch(error => this.scheduleQuotaWaitServiceRetry(name, start, error));
+  }
+
+  private scheduleQuotaWaitServiceRetry(name: string, start: () => Promise<void>, error: unknown): void {
+    console.warn(`[BackendGraphWS] Quota-wait ${ name } initialization failed; retrying in 5 seconds.`, error);
+    if (this.quotaWaitServiceRetries.has(name)) return;
+    const retry = setTimeout(() => {
+      this.quotaWaitServiceRetries.delete(name);
+      this.startQuotaWaitService(name, start);
+    }, 5_000);
+    retry.unref?.();
+    this.quotaWaitServiceRetries.set(name, retry);
   }
 
   private async quotaNoticeTarget(): Promise<{ conversationId: string; channel: string } | undefined> {
@@ -2112,11 +2135,31 @@ export class BackendGraphWebSocketService {
     this.emitMessage(target.channel, 'assistant_message', { content: message, role: 'assistant', thread_id: target.conversationId, kind: 'notice' });
   }
 
+  /**
+   * Boot-time quota recovery runs only after automatic agent execution is
+   * released and only when there is quota work to recover (a live wait or a
+   * queued chat input). Ordinary boots and heartbeat restarts therefore keep
+   * their original wake timing, and parked tasks still have their own wake
+   * timer as a fallback.
+   */
+  private async reconcileQuotaWaitsAtBoot(): Promise<void> {
+    try {
+      await waitForAutomaticAgentExecution(this.recoveryAbort.signal);
+      const gate = ProviderQuotaGateHolder.shared();
+      await gate.init();
+      const chats = this.quotaWaitChatQueue ??= new QuotaWaitChatQueue(SullaSettingsModel);
+      const hasQuotaWork = gate.activeEntries().length > 0 || (await chats.pending()).length > 0;
+      if (!hasQuotaWork) return;
+      await this.startQuotaWaitHandling();
+      await this.quotaWaitResume?.reconcilePendingWaits();
+    } catch {
+      // Recovery is best effort; the gate still refuses blocked runs at the chokepoint.
+    }
+  }
+
   private initialize(recover = true): void {
     this.parentLifecycleNotices.start();
-    void this.startQuotaWaitHandling()
-      .then(() => this.quotaWaitResume?.reconcilePendingWaits())
-      .catch(() => undefined);
+    void this.reconcileQuotaWaitsAtBoot();
     const subscriptionGeneration = this.decisionAnswerGeneration;
     import('./DecisionService').then(({ decisionService }) => {
       if (subscriptionGeneration !== this.decisionAnswerGeneration) return;
@@ -3576,20 +3619,20 @@ export class BackendGraphWebSocketService {
 
       const quotaWait = await this.recordedQuotaWait(state);
       if (quotaWait) {
-        const episode = `${ quotaWait.providerId.toLowerCase() }:${ quotaWait.accountRef ?? 'provider' }:${ quotaWait.decision.untilMs }`;
         const previous = (state.metadata as any).quotaWaitNotice as { episode?: string } | undefined;
+        const episode = this.quotaWaitPolicy!.noticeEpisode(quotaWait, previous?.episode);
         const statusText = quotaWait.statusText;
         state.metadata.cycleComplete = true;
         state.metadata.waitingForUser = !parkedIdentity;
-        (state.metadata as any).quotaWaitNotice = { episode, at: Date.now() };
-        if (previous?.episode !== episode) {
+        if (!quotaWait.quiet) (state.metadata as any).quotaWaitNotice = { episode, at: Date.now() };
+        if (!quotaWait.quiet && previous?.episode !== episode) {
           state.messages.push({ role: 'assistant', content: statusText, metadata: {
             nodeId: 'agent', kind: 'quota_wait', timestamp: Date.now(),
           } } as any);
           this.emitMessage(channelId, 'assistant_message', {
             content: statusText, role: 'assistant', kind: 'notice', thread_id: threadId,
           });
-        } else if (parkedIdentity && !heartbeat) {
+        } else if (!quotaWait.quiet && parkedIdentity && !heartbeat) {
           const stillWaiting = this.quotaWaitPolicy!.statusText(quotaWait, true);
           state.messages.push({ role: 'assistant', content: stillWaiting, metadata: {
             nodeId: 'agent', kind: 'quota_wait', timestamp: Date.now(),
