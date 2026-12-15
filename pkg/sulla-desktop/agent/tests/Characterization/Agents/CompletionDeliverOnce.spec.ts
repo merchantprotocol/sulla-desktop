@@ -185,4 +185,121 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
     expect((await registry.getJob(jobId))?.tasks[0].completionDeliveredAt).toBeTruthy();
   });
 
+
+  // Story: A manager receives every substantive helper result once while its active turn keeps ownership
+  // Asked: 2026-12-14 · Source: MESSAGE-WAKE-BRIEF.md W2/W4/W6
+  // Catches: mixed completion vetting dropping claim metadata, injecting an empty steer, or acknowledging a failed handoff instead of bounded retry
+  it('MF1 vets mixed completion claims before handing only substantive payload to the active owner', async() => {
+    const threadId = 'mf1-vetted-active-owner';
+    const { entry: eligible } = await finishedChild(threadId, 'eligible result');
+    const stale = {
+      jobId: 'stale-advisory', taskIndex: 0, results: [], notice: '', noticeKind: 'stall' as const,
+      stall: { childThread: 'finished-child', baseline: 'old' }, dedupeKey: 'mf1-stale', queuedAtMs: 2,
+    };
+    const state: any = { metadata: { threadId, wsChannel: channelId, options: {}, agent: {} }, messages: [] };
+    vi.spyOn(agentDefinitionService, 'findBySlug').mockResolvedValue({ slug: 'coding-manager', enabled: true, status: 'production', run_location: 'vm' } as any);
+    vi.spyOn(GraphRegistry, 'getOrCreateAgentGraph').mockResolvedValue({ graph: { execute: vi.fn() }, state } as any);
+    vi.spyOn(GraphRegistry, 'get').mockReturnValue({ graph: {} as any, state } as any);
+    inbox.completionInboxStore.registerStallValidator(async() => false);
+
+    const service = bareInstance() as any;
+    service.activeCompletionConsumptions = new Map();
+    service.activeAborts.set(`${ channelId }|${ threadId }`, new AbortService());
+    const handedOff: any[] = [];
+    const receipt = await service.dispatchToAgent(channelId, 'sulla-desktop', '', threadId, undefined, 'coding-manager', 'system', {
+      source: 'sub_agent_completion', completionEntries: [stale, eligible], renderCompletionEntries: true,
+    }, undefined, undefined, undefined, undefined, (entries: any[]) => handedOff.push(...entries));
+
+    expect(receipt).toBe('deferred');
+    expect(state.messages).toHaveLength(1);
+    expect(state.messages[0].content).toContain('eligible result');
+    expect(state.messages[0].content).not.toContain('stale-advisory');
+    expect(state.messages[0].metadata.completionEntries).toEqual([eligible]);
+    expect(handedOff).toEqual([eligible]);
+
+    state.messages.length = 0;
+    const emptyReceipt = await service.dispatchToAgent(channelId, 'sulla-desktop', '', threadId, undefined, 'coding-manager', 'system', {
+      source: 'sub_agent_completion', completionEntries: [stale], renderCompletionEntries: true,
+    }, undefined, undefined, undefined, undefined, (entries: any[]) => handedOff.push(...entries));
+    expect(emptyReceipt).toBe('accepted');
+    expect(state.messages).toEqual([]);
+    expect(handedOff).toEqual([eligible]);
+
+    const failed = (await finishedChild(threadId, 'retry me')).entry;
+    const { agentCompletionProvider } = await import('../../../app/Providers/AgentCompletionServiceProvider');
+    const retry = vi.spyOn(agentCompletionProvider.inbox, 'requeueAfterFailure');
+    vi.mocked(GraphRegistry.get).mockReturnValue(undefined);
+    Object.assign(service, {
+      completionWakeFlights: new Map(), completionWakeSettlements: new Set(), recoveryAbort: new AbortController(),
+    });
+    inbox.enqueueAgentCompletion(channelId, threadId, failed);
+    await expect(service.handleCompletionWake(channelId, threadId)).resolves.toBeUndefined();
+    expect(retry).toHaveBeenCalledWith(channelId, threadId, expect.objectContaining({ jobId: failed.jobId }));
+    expect(retry.mock.results[0].value).toBe(1_000);
+    expect(inbox.takeAgentCompletions(channelId, threadId)).toEqual([]);
+  });
+
+  // Story: A parked manager receives a helper result that arrives while its wake turn is starting without waiting for the first handler to finish
+  // Asked: 2026-12-14 · Source: MESSAGE-WAKE-BRIEF.md W4/W6
+  // Catches: startup coalescing self-awaiting, losing the second result, or leaving it claimed after the live graph owns the thread
+  it('MF2 drains a second startup arrival into the live graph before the original wake handler settles', async() => {
+    const threadId = 'mf2-start-boundary';
+    const first = (await finishedChild(threadId, 'first result')).entry;
+    const second = (await finishedChild(threadId, 'second result')).entry;
+    const started = { resolve: undefined as undefined | (() => void), promise: undefined as any };
+    started.promise = new Promise<void>(resolve => { started.resolve = resolve });
+    const finish = { resolve: undefined as undefined | (() => void), promise: undefined as any };
+    finish.promise = new Promise<void>(resolve => { finish.resolve = resolve });
+    const startupEntered = { resolve: undefined as undefined | (() => void), promise: undefined as any };
+    startupEntered.promise = new Promise<void>(resolve => { startupEntered.resolve = resolve });
+    const releaseStartup = { resolve: undefined as undefined | (() => void), promise: undefined as any };
+    releaseStartup.promise = new Promise<void>(resolve => { releaseStartup.resolve = resolve });
+    const state: any = { metadata: { threadId, wsChannel: channelId, options: {}, agent: {} }, messages: [] };
+    const graph = { execute: vi.fn(async() => { started.resolve?.(); await finish.promise }) };
+    vi.spyOn(agentDefinitionService, 'findBySlug').mockImplementation(async() => {
+      startupEntered.resolve?.();
+      await releaseStartup.promise;
+      return { slug: 'coding-manager', enabled: true, status: 'production', run_location: 'vm' } as any;
+    });
+    vi.spyOn(GraphRegistry, 'getOrCreateAgentGraph').mockResolvedValue({ graph, state } as any);
+    vi.spyOn(GraphRegistry, 'get').mockReturnValue({ graph, state } as any);
+    const { parkedAgentRehydrator } = await import('../../../services/ParkedAgentRehydrator');
+    vi.spyOn(parkedAgentRehydrator, 'isTerminalDelegatedThread').mockResolvedValue(false);
+    vi.spyOn(parkedAgentRehydrator, 'resolve').mockResolvedValue(undefined);
+
+    const service = bareInstance() as any;
+    Object.assign(service, {
+      activeCompletionConsumptions: new Map(), completionWakeFlights: new Map(), completionWakeSettlements: new Set(),
+      recoveryAbort: new AbortController(), runLocationResolver: { resolve: () => 'vm' },
+    });
+    inbox.enqueueAgentCompletion(channelId, threadId, first);
+    let originalSettled = false;
+    const originalWake = service.handleCompletionWake(channelId, threadId);
+    void originalWake.then(() => { originalSettled = true }, () => { originalSettled = true });
+    await startupEntered.promise;
+    inbox.enqueueAgentCompletion(channelId, threadId, second);
+    let coalescedSettled = false;
+    const coalescedWake = service.handleCompletionWake(channelId, threadId);
+    void coalescedWake.then(() => { coalescedSettled = true }, () => { coalescedSettled = true });
+    releaseStartup.resolve?.();
+
+    try {
+      await started.promise;
+      await vi.waitFor(() => expect(state.messages.some((message: any) =>
+        message.metadata?.completionEntries?.some((entry: any) => entry.jobId === second.jobId))).toBe(true));
+      expect(originalSettled).toBe(false);
+      expect(coalescedSettled).toBe(false);
+      const secondSteer = state.messages.find((message: any) =>
+        message.metadata?.completionEntries?.some((entry: any) => entry.jobId === second.jobId));
+      const { markSteerDelivered } = await import('../../../utils/steerChannel');
+      markSteerDelivered(secondSteer, 'api_prompt');
+      expect(graph.execute).toHaveBeenCalledTimes(1);
+    } finally {
+      finish.resolve?.();
+    }
+    await expect(originalWake).resolves.toBeUndefined();
+    await expect(coalescedWake).resolves.toBeUndefined();
+    expect(inbox.takeAgentCompletions(channelId, threadId)).toEqual([]);
+  });
+
 });
