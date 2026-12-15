@@ -100,15 +100,13 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
       responseString += `Accounts: ${ accounts.length }\n\n`;
 
       for (const acct of accounts) {
-        // This read is scoped to the already-authorized account. It supplies access metadata and
-        // field-presence metadata only; values are never emitted for dynamic fields.
-        const metadataValues = await service.getMetadataValues(account_type, acct.account_id, metadataOptions);
-        const metadataStoredValues = new Map<string, string>();
-        for (const value of metadataValues) {
-          metadataStoredValues.set(value.property, value.value);
-        }
-
-        const llmAccess = this.credentialAccess.levelFor({ storedLevel: metadataStoredValues.get('llm_access'), agentId });
+        // Preserve the established agent-facing access path. A settings/metadata
+        // read alone does not prove that this account is authorized for the caller.
+        const accessFormValues = await service.getFormValues(account_type, acct.account_id, metadataOptions);
+        const llmAccess = this.credentialAccess.levelFor({
+          storedLevel: accessFormValues.find(value => value.property === 'llm_access')?.value,
+          agentId,
+        });
 
         // None accounts expose no account metadata or credential fields.
         if (llmAccess === 'none') {
@@ -118,10 +116,18 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
           continue;
         }
 
+        // This read is scoped to the already-authorized account. It supplies access metadata and
+        // field-presence metadata only; values are never emitted for dynamic fields.
+        const metadataValues = await service.getMetadataValues(account_type, acct.account_id, metadataOptions);
+        const metadataStoredValues = new Map<string, string>();
+        for (const value of metadataValues) {
+          metadataStoredValues.set(value.property, value.value);
+        }
+
         const status = await service.getConnectionStatus(account_type, acct.account_id, metadataOptions);
         const canReadDeclaredValues = (llmAccess === 'full' || llmAccess === 'autofill') && catalogProperties.length > 0;
         const formValues = canReadDeclaredValues
-          ? await service.getFormValues(account_type, acct.account_id, metadataOptions)
+          ? accessFormValues
           : [];
 
         // Keep Full/Autofill egress scoped to catalog-declared fields, never dynamic fields.
