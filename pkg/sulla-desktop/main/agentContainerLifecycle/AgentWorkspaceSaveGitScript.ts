@@ -114,7 +114,7 @@ export class AgentWorkspaceSaveGitScript {
    */
   static readonly COMMIT = [
     ...AgentWorkspaceSaveGitScript.SANDBOX_PRELUDE,
-    'repo=$1; ref=$2; msg=$3; stale=$4; cap=$5',
+    'repo=$1; ref=$2; msg=$3; stale=$4; cap=$5; tab="$(printf "\\t")"',
     'fail() { printf "F\\t%s\\n" "$1"; exit 0; }',
     'g() { git -c safe.directory="*" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c commit.gpgSign=false -c core.untrackedCache=false "$@"; }',
     'cd "$repo" 2>/dev/null || fail "cannot enter the checkout"',
