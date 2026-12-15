@@ -1787,15 +1787,22 @@ export class BackendGraphWebSocketService {
     const flight: CompletionWakeFlight = { pending: false, acknowledgedKeys: new Set(), promise: Promise.resolve() };
     this.completionWakeFlights.set(wakeKey, flight);
     flight.promise = (async() => {
-      do {
-        flight.pending = false;
-        await this.dispatchCompletionWakeBatch(channelId, threadId, flight);
-      } while (flight.pending);
-    })()
-      .catch(error => console.error('[BackendGraphWS] Failed to drain completion wake:', error))
-      .finally(() => {
+      try {
+        do {
+          flight.pending = false;
+          try {
+            await this.dispatchCompletionWakeBatch(channelId, threadId, flight);
+          } catch (error) {
+            console.error('[BackendGraphWS] Failed to drain completion wake:', error);
+            if (this.recoveryAbort.signal.aborted) break;
+          }
+        } while (flight.pending);
+      } finally {
+        // Retire the flight in this continuation so a new hint cannot attach
+        // after the final pending check but before a chained finally runs.
         if (this.completionWakeFlights.get(wakeKey) === flight) this.completionWakeFlights.delete(wakeKey);
-      });
+      }
+    })();
     return flight.promise;
   }
 
