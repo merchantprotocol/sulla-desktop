@@ -127,7 +127,12 @@ export class BrokerStreamSender {
             status: response.statusCode ?? 502,
             headers: outputHeaders,
             signal: abortController.signal,
-            beforeFinish: () => this.host.requireGeneration(prepared.generation),
+            beforeStart: () => this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared),
+            beforeChunk: () => this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared),
+            beforeFinish: () => {
+              this.host.requireGeneration(prepared.generation);
+              this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared);
+            },
             onStarted: () => { outputStarted = true; },
           }).then(() => {
             this.host.inFlight.delete(request);
