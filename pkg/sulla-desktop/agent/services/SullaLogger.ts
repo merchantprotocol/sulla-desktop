@@ -306,8 +306,13 @@ export class TopicLog {
 
   constructor(topic: string, dir: string, options: { maxBytes?: number; backupCount?: number; rotationIntervalMs?: number; now?: () => number } = {}) {
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/.test(topic)) throw new Error('Invalid diagnostic log topic');
+    // Keep transcript and per-conversation paths out of the dynamic topic namespace.
+    if (topic === 'index' || ConversationDiagnosticLogPath.isDiagnosticFilename(`${ topic }.log`)) {
+      throw new Error('Reserved diagnostic log topic');
+    }
     this.writer = new DiagnosticLogFileWriter(path.resolve(dir, `${ topic }.log`), {
       maxBytes: options.maxBytes ?? DIAGNOSTIC_LOG_MAX_BYTES,
+      maxSegments: options.backupCount ?? 2,
       rotationIntervalMs: options.rotationIntervalMs,
       now: options.now,
     });
@@ -456,7 +461,11 @@ class SullaLogger extends EventEmitter {
   private closeDiagnosticFile(conversationId: string): void {
     const filePath = this.filePaths.get(conversationId);
     if (!filePath || !this.eventAppender.closeDiagnostic) return;
-    try { this.eventAppender.closeDiagnostic(filePath) } catch (error) {
+    try {
+      void Promise.resolve(this.eventAppender.closeDiagnostic(filePath)).catch(error => {
+        globalThis.console.error('[SullaLogger] Failed to close diagnostic conversation log:', error);
+      });
+    } catch (error) {
       globalThis.console.error('[SullaLogger] Failed to close diagnostic conversation log:', error);
     }
   }
