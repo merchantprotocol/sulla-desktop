@@ -4,11 +4,15 @@
 
 import '../../Support/TestHomeEnv';
 
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { TestDatabase } from '../../Support/TestDatabase';
+import { SullaSettingsModel } from '../../../database/models/SullaSettingsModel';
+import { modelRouter, recommendedState } from '../../../languagemodels/modelRouter';
 import { AbortService } from '../../../services/AbortService';
 import { ChatRunLoopGuard } from '../../../services/ChatRunLoopGuard';
 
@@ -27,6 +31,7 @@ const dbDescribe = TestDatabase.available() ? describe : process.env.CI ? descri
 dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgres)', () => {
   const database = new TestDatabase();
   const channelId = 'sulla-desktop';
+  let settingsDirectory: string | undefined;
   let registry: typeof import('../../../tools/agents/jobRegistry');
   let inbox: typeof import('../../../services/AgentCompletionInbox');
   let BackendGraphWebSocketService: typeof import('../../../services/BackendGraphWebSocketService').BackendGraphWebSocketService;
@@ -34,6 +39,10 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
   let agentDefinitionService: typeof import('../../../services/AgentDefinitionService').agentDefinitionService;
 
   beforeAll(async() => {
+    // The dispatch path reads model routing through the settings model; outside the
+    // app it has no installation file, so give it an isolated one (as ParkedManagerInProcessWake does).
+    settingsDirectory = await mkdtemp(join(tmpdir(), 'sulla-completion-deliver-once-'));
+    SullaSettingsModel.setFallbackFilePath(join(settingsDirectory, 'settings.json'));
     await database.initialize();
     process.env.SULLA_DATABASE_URL = database.appUrl();
     process.env.PGOPTIONS = `-csearch_path=${ database.schema },public`;
@@ -48,7 +57,12 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
     GraphRegistry = (await import('../../../services/GraphRegistry')).GraphRegistry;
     agentDefinitionService = (await import('../../../services/AgentDefinitionService')).agentDefinitionService;
   }, 60_000);
-  afterAll(async() => database.dispose());
+  afterAll(async() => {
+    await database.dispose();
+    if (settingsDirectory) await rm(settingsDirectory, { recursive: true, force: true });
+  });
+  // Keep the scripted graphs independent of persisted user model settings.
+  beforeEach(() => { vi.spyOn(modelRouter, 'getEditableState').mockResolvedValue(recommendedState()) });
   afterEach(() => {
     vi.restoreAllMocks();
     inbox.registerCompletionIdleDispatcher(() => undefined);
