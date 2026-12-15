@@ -55,6 +55,8 @@ export class BrokerExecutionService {
       if (input.responseType === 'stream' || input.responseType === 'binary-stream') {
         throw new LocalVaultError('invalid_operation', 400, 'Use execute-stream for streaming operations');
       }
+      // Captured outside the stale-recovery closure so the non-stream narrowing survives.
+      const responseType = input.responseType ?? 'json';
       if (['oauth.exchange', 'oauth.adopt', 'oauth.refresh', 'oauth.revoke', 'oauth.register'].includes(input.operation)) {
         return await this.executeOAuthMutation(input, serviceId, token, timeline);
       }
@@ -69,7 +71,7 @@ export class BrokerExecutionService {
         attempt.markSending();
         const result = await this.host.parts.upstream.send(
           prepared.target, brokerInput.method, prepared.headers, prepared.body,
-          brokerInput.responseType ?? 'json', prepared.generation, prepared.maxRequestBytes, timeline, signal, true,
+          responseType, prepared.generation, prepared.maxRequestBytes, timeline, signal, true,
           attempt.guardBeforeAttempt(() => this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared)),
         );
         return { prepared, result };

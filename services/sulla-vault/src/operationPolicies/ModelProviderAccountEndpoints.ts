@@ -34,7 +34,8 @@ export class HttpsUrlPropertyAccountEndpoint implements ModelProviderAccountEndp
     } catch {
       return null;
     }
-    if (url.protocol !== 'https:' || url.username || url.password || url.port || url.search || url.hash || !url.hostname) return null;
+    // A non-default port is allowed: url.origin carries it, so the route stays bound to it.
+    if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash || !url.hostname) return null;
     const host = url.hostname.toLowerCase();
     if (this.hostSuffixes.length > 0 && !this.hostSuffixes.some(suffix => host.endsWith(suffix))) return null;
     return url.origin;
@@ -52,7 +53,7 @@ export class RegionalHostAccountEndpoint implements ModelProviderAccountEndpoint
 
   originFor(properties: Readonly<Record<string, unknown>> | undefined): string | null {
     const stored = properties?.region;
-    const region = typeof stored === 'string' && stored ? stored : this.defaultRegion;
+    const region = typeof stored === 'string' && stored ? stored.trim().toLowerCase() : this.defaultRegion;
     if (!region || !this.regionPattern.test(region)) return null;
     try {
       const url = new URL(`https://${ this.hostPrefix }${ region }${ this.hostSuffix }`);
