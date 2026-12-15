@@ -12,6 +12,11 @@ export interface CredentialCacheHotLoaded<T> {
   status: 'loaded';
   value: T;
   cacheHit: boolean;
+  /**
+   * True when this caller joined another caller's in-flight cold fill instead of
+   * reading a warm entry. Such a read is neither a warm hit nor its own miss.
+   */
+  joinedFill?: boolean;
   /** Cache generation observed by this read; validate it again at authority delivery. */
   generation: number;
 }
@@ -193,8 +198,8 @@ export class CredentialReadCache implements CredentialReadCacheManagedHotPathPor
   ): Promise<CredentialCacheHotRead<Readonly<TCaller>>> {
     const scopedKey = this.scopedKey(key, 'managed');
     return this.enabled
-      ? this.loadManagedForCaller(scopedKey, loader, owner)
-      : this.loadManagedUncached(loader, owner);
+      ? this.loadManagedForCaller(scopedKey, loader, owner, 0)
+      : this.loadManagedUncached(loader, owner, 0);
   }
 
   /** Validate a hot result immediately before it is used or delivered to an authority caller. */
@@ -236,6 +241,15 @@ export class CredentialReadCache implements CredentialReadCacheManagedHotPathPor
   private async loadManagedUncached<TManaged extends object, TCaller>(
     loader: () => Promise<TManaged>,
     owner: CredentialReadCacheManagedValueOwner<TManaged, TCaller>,
+    retries: number,
+  ): Promise<CredentialCacheHotRead<Readonly<TCaller>>> {
+    const result = await this.loadManagedUncachedOnce(loader, owner);
+    return this.retryManagedStale(result, retries, () => this.loadManagedUncached(loader, owner, retries + 1));
+  }
+
+  private async loadManagedUncachedOnce<TManaged extends object, TCaller>(
+    loader: () => Promise<TManaged>,
+    owner: CredentialReadCacheManagedValueOwner<TManaged, TCaller>,
   ): Promise<CredentialCacheHotRead<Readonly<TCaller>>> {
     const generation = this.generation;
     const managed = new CredentialCacheManagedValue(await loader(), owner);
@@ -261,7 +275,35 @@ export class CredentialReadCache implements CredentialReadCacheManagedHotPathPor
     }
   }
 
+  /**
+   * A generation-stale managed read is retried from scratch under the new
+   * generation (bounded like loadLegacy/loadHot). Each retry is a complete
+   * read: it re-captures the generation and re-checks it after load, after
+   * rememberManaged, after acquire and after copy. Nothing from the discarded
+   * read is reused, so a load that started before an invalidation is never
+   * cached or delivered; joined waiters reload fresh material instead of failing.
+   */
   private async loadManagedForCaller<TManaged extends object, TCaller>(
+    key: string,
+    loader: () => Promise<TManaged>,
+    owner: CredentialReadCacheManagedValueOwner<TManaged, TCaller>,
+    retries: number,
+  ): Promise<CredentialCacheHotRead<Readonly<TCaller>>> {
+    const result = await this.loadManagedForCallerOnce(key, loader, owner);
+    return this.retryManagedStale(result, retries, () => this.loadManagedForCaller(key, loader, owner, retries + 1));
+  }
+
+  private retryManagedStale<T>(
+    result: CredentialCacheHotRead<T>,
+    retries: number,
+    retry: () => Promise<CredentialCacheHotRead<T>>,
+  ): CredentialCacheHotRead<T> | Promise<CredentialCacheHotRead<T>> {
+    if (result.status !== 'stale') return result;
+    if (retries >= CredentialReadCache.MAX_GENERATION_RETRIES) return result;
+    return retry();
+  }
+
+  private async loadManagedForCallerOnce<TManaged extends object, TCaller>(
     key: string,
     loader: () => Promise<TManaged>,
     owner: CredentialReadCacheManagedValueOwner<TManaged, TCaller>,
@@ -281,7 +323,9 @@ export class CredentialReadCache implements CredentialReadCacheManagedHotPathPor
         managed.disposeCallerCopy(value);
         return this.stale(result.generation);
       }
-      return this.loaded(value, result.cacheHit, result.generation);
+      return result.joinedFill
+        ? this.joined(value, result.generation)
+        : this.loaded(value, result.cacheHit, result.generation);
     } finally {
       managed.release();
     }
@@ -387,6 +431,11 @@ export class CredentialReadCache implements CredentialReadCacheManagedHotPathPor
     return { status: 'loaded', value, cacheHit, generation };
   }
 
+  /** A waiter served by another caller's cold fill: not a warm hit, not its own miss. */
+  private joined<T>(value: T, generation: number): CredentialCacheHotLoaded<T> {
+    return { status: 'loaded', value, cacheHit: false, joinedFill: true, generation };
+  }
+
   private stale(generation: number): CredentialCacheHotStale {
     return { status: 'stale', generation };
   }
@@ -405,7 +454,7 @@ export class CredentialReadCache implements CredentialReadCacheManagedHotPathPor
     result: CredentialCacheHotRead<CredentialCacheManagedValue<TManaged, TCaller>>,
   ): CredentialCacheHotRead<CredentialCacheManagedValue<TManaged, TCaller>> {
     if (result.status === 'stale' || !this.isGenerationCurrent(result.generation)) return this.stale(result.generation);
-    return this.loaded(result.value, true, result.generation);
+    return this.joined(result.value, result.generation);
   }
 
   private forManagedOwner<TManaged extends object, TCaller>(
