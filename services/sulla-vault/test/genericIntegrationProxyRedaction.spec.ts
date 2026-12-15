@@ -62,6 +62,24 @@ describe('authenticated generic integration proxy response custody', () => {
     });
   });
 
+  // Story: Jonathon can use the integration proxy without an upstream failure echoing an injected credential
+  // Asked: 2026-12-14 · Source: ACCEPTANCE-vault-hands-over-values.md V2/V4
+  // Catches: an upstream error body bypassing the generic proxy's credential scrubber
+  it('scrubs an injected marker from an upstream error response', async() => {
+    const input = request('generic-integration-proxy');
+    const upstream = {
+      status: 401,
+      headers: { 'content-type': 'application/json' },
+      body: { error: 'upstream rejected Bearer synthetic-secret', marker: 'synthetic-secret' },
+    };
+
+    const result = await serviceFor(input, upstream).execute(input, 'synthetic-service', 'synthetic-token');
+
+    expect(result.status).toBe(401);
+    expect(JSON.stringify(result.body)).not.toContain('synthetic-secret');
+    expect(result.body).toEqual({ error: 'upstream rejected [REDACTED]', marker: '[REDACTED]' });
+  });
+
   // Story: Jonathon's existing lower-policy credential routes retain their response bytes and behavior
   // Asked: 2026-12-14 · Source: ACCEPTANCE-vault-hands-over-values.md V3/V5/V6/V7
   // Catches: the new generic-proxy scrubber rewriting unrelated buffered binary responses
