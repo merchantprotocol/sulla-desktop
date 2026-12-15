@@ -20,6 +20,7 @@ import { lazyScreen } from '../pages/agent/lazyScreen';
 
 import { AgentStateClient } from '@pkg/services/agentState/AgentStateClient';
 import { AGENT_STATE_CLIENT_KEY } from '@pkg/services/agentState/AgentStateInjection';
+import { TAB_OPEN_TELEMETRY_KEY, TabOpenTelemetryClient } from './TabOpenTelemetryClient';
 import { ThemeStore } from '@pkg/composables/useTheme';
 import type { ChatTabActivitySnapshot } from '@pkg/shared/ChatTabActivity';
 import { startWindowContextHydration } from '@pkg/sulla';
@@ -58,6 +59,9 @@ const router = createRouter({
 
 const tabHost = new URLSearchParams(window.location.search).get('tabHost') === '1';
 const hostedTabId = new URLSearchParams(window.location.search).get('tabId') || '';
+const tabOpenTimingEnabled = tabHost && new URLSearchParams(window.location.search).get('tabOpenTiming') === '1';
+const tabOpenTelemetry = new TabOpenTelemetryClient(tabOpenTimingEnabled ? hostedTabId : '', ipcRenderer);
+tabOpenTelemetry.mark('rendererEntryStart', windowBootStartedAt);
 if (tabHost && hostedTabId) {
   let graphRunning = false;
   const activityForwarder = new ChatActivityForwarder({
@@ -85,6 +89,7 @@ const TabHost = {
   render: () => h('div', { class: 'internal-tab-host', style: { position: 'fixed', inset: '0' } }, [h(BrowserTab, { tabId: hostedTabId, isVisible: true })]),
 };
 const app = createApp(tabHost ? TabHost : AgentRouter);
+app.provide(TAB_OPEN_TELEMETRY_KEY, tabOpenTimingEnabled ? tabOpenTelemetry : null);
 // Live Agents (Studio) and the chat sub-agent drawer inject this client; this
 // window hosts both, so it must provide it (entry/index.ts does the same).
 const agentStateClient = new AgentStateClient(ipcRenderer as any, window as any);
@@ -97,8 +102,10 @@ app.use(router);
 app.use(store);
 
 app.mount('#app');
+tabOpenTelemetry.mark('vueMounted');
 console.info(`[WindowBoot] renderer mounted after ${ Date.now() - windowBootStartedAt }ms`);
 requestAnimationFrame(() => requestAnimationFrame(() => {
+  tabOpenTelemetry.mark('firstContentFrame');
   console.info(`[WindowBoot] first content frame after ${ Date.now() - windowBootStartedAt }ms`);
   if (!tabHost) {
     window.dispatchEvent(new Event('sulla:chrome-ready'));

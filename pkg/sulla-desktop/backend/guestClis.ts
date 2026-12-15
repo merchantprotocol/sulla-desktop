@@ -21,8 +21,8 @@ import { sullaRuntimeDirectory } from './sullaRuntime/artifacts';
 const log = Logging.background;
 
 export const GUEST_CLI_PACKAGES = {
-  claude: '@anthropic-ai/claude-code@2.1.329',
-  codex:  '@openai/codex@0.170.0',
+  claude: '@anthropic-ai/claude-code@2.1.347',
+  codex:  '@openai/codex@0.177.4',
 } as const;
 
 export type GuestCli = keyof typeof GUEST_CLI_PACKAGES | 'antigravity';
