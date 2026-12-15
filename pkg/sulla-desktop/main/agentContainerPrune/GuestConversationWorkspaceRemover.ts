@@ -42,6 +42,7 @@ import hashlib, json, os, re, shutil, stat, subprocess, sys, time
 HASH = re.compile(r"[0-9a-f]{32}")
 TRASH = re.compile(r"\.sulla-removing-[0-9a-f]{32}-[0-9]+")
 RECEIPT = ".workspace-git-state.json"
+RECEIPT_TEMP = re.compile(r"\.\.workspace-git-state\.json\.[0-9]+\.tmp")
 RECEIPT_MAX = 262144
 TRASH_AGE_S = 600
 
@@ -134,6 +135,19 @@ def shallow(dir_fd, info):
             newest = max(newest, child.st_mtime_ns)
     return newest
 
+def shallow_content(dir_fd):
+    # Newest direct-child mtime, excluding the git-state receipt, its atomic-write temp files and the
+    # directory's own mtime: writing the receipt bumps all three after its checkedAt. None when no
+    # other child exists, so the receipt proof fails closed.
+    newest = None
+    for name in os.listdir(dir_fd):
+        if name == RECEIPT or RECEIPT_TEMP.fullmatch(name):
+            continue
+        child = lstat_at(dir_fd, name)
+        if child is not None:
+            newest = child.st_mtime_ns if newest is None else max(newest, child.st_mtime_ns)
+    return None if newest is None else newest // 1000000
+
 def measure(dir_fd, dev, totals):
     for name in os.listdir(dir_fd):
         info = lstat_at(dir_fd, name)
@@ -221,18 +235,19 @@ def list_mode(request):
                 if info is None:
                     continue
                 if not stat.S_ISDIR(info.st_mode) or info.st_dev != root_info.st_dev:
-                    entries.append({"hash": name, "unsafe": True, "legacyRepoPresent": False, "newestShallowMtimeMs": None, "gitState": None, "gitStateError": None})
+                    entries.append({"hash": name, "unsafe": True, "legacyRepoPresent": False, "newestShallowMtimeMs": None, "newestShallowContentMtimeMs": None, "gitState": None, "gitStateError": None})
                     continue
                 fd = open_dir(root_fd, name, info)
                 try:
                     receipt, error = read_receipt(fd)
                     entries.append({"hash": name, "unsafe": False, "legacyRepoPresent": legacy_repo(fd),
-                        "newestShallowMtimeMs": shallow(fd, info) // 1000000, "gitState": receipt, "gitStateError": error})
+                        "newestShallowMtimeMs": shallow(fd, info) // 1000000,
+                        "newestShallowContentMtimeMs": shallow_content(fd), "gitState": receipt, "gitStateError": error})
                 finally:
                     os.close(fd)
             except Exception as exc:
                 errors.append(name + ": " + str(exc))
-                entries.append({"hash": name, "unsafe": True, "legacyRepoPresent": False, "newestShallowMtimeMs": None, "gitState": None, "gitStateError": None})
+                entries.append({"hash": name, "unsafe": True, "legacyRepoPresent": False, "newestShallowMtimeMs": None, "newestShallowContentMtimeMs": None, "gitState": None, "gitStateError": None})
     finally:
         os.close(root_fd)
     return {"entries": entries, "errors": errors}
@@ -387,13 +402,12 @@ main()
 
     return entries.flatMap((raw: Record<string, unknown>) => {
       if (typeof raw?.hash !== 'string') return [];
-      const mtime = Number(raw.newestShallowMtimeMs);
-
       return [{
-        hash:                 raw.hash,
-        newestShallowMtimeMs: raw.newestShallowMtimeMs !== null && Number.isFinite(mtime) && mtime > 0 ? mtime : null,
-        legacyRepoPresent:    raw.legacyRepoPresent !== false,
-        unsafe:               raw.unsafe !== false,
+        hash:                        raw.hash,
+        newestShallowMtimeMs:        this.positiveMtime(raw.newestShallowMtimeMs),
+        newestShallowContentMtimeMs: this.positiveMtime(raw.newestShallowContentMtimeMs),
+        legacyRepoPresent:           raw.legacyRepoPresent !== false,
+        unsafe:                      raw.unsafe !== false,
         ...this.gitStateReading(raw.gitState, raw.gitStateError),
       }];
     });
@@ -443,6 +457,14 @@ main()
     if (!decoded || typeof decoded !== 'object') throw new Error(`Conversation workspace ${ mode } returned no result`);
 
     return decoded as Record<string, any>;
+  }
+
+  /** A finite, positive millisecond mtime; anything else (missing, null, NaN, zero) is unknown. */
+  private positiveMtime(raw: unknown): number | null {
+    if (raw === null || raw === undefined) return null;
+    const mtime = Number(raw);
+
+    return Number.isFinite(mtime) && mtime > 0 ? mtime : null;
   }
 
   private gitStateReading(raw: unknown, error: unknown): AgentWorkspaceGitStateReading {

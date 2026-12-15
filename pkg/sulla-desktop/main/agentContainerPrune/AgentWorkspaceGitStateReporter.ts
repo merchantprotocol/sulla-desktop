@@ -61,10 +61,12 @@ export type AgentWorkspaceGitStateSaveProofResult =
  * Decides whether a workspace's `.workspace-git-state.json` receipt proves its work is on GitHub:
  * a readable receipt without a probe error, at least one repo, every repo with zero dirty files
  * (git status --porcelain, so untracked files count), zero unpushed commits and an upstream, and
- * a checkedAt no older than the workspace's newest modification. Anything else is not proof.
+ * a checkedAt no older than the workspace's newest content modification (newestContentMtimeMs: direct
+ * children only, excluding the receipt, its temp files and the directory's own mtime). Anything else
+ * is not proof, including an unknown content mtime.
  */
 export class AgentWorkspaceGitStateSaveProof {
-  evaluate(reading: AgentWorkspaceGitStateReading | undefined, newestMtimeMs: number | null): AgentWorkspaceGitStateSaveProofResult {
+  evaluate(reading: AgentWorkspaceGitStateReading | undefined, newestContentMtimeMs: number | null | undefined): AgentWorkspaceGitStateSaveProofResult {
     const gitState = reading?.gitState ?? null;
     if (!gitState) {
       return reading?.gitStateError
@@ -82,11 +84,11 @@ export class AgentWorkspaceGitStateSaveProof {
     if (untracked.length) return this.notProven('no-upstream', `git-state receipt has no upstream for ${ this.paths(untracked) }`);
 
     const checkedAt = gitState.checkedAt;
-    if (newestMtimeMs === null || !Number.isFinite(newestMtimeMs) || newestMtimeMs <= 0) {
-      return this.notProven('stale', 'newest workspace modification time is unknown');
+    if (typeof newestContentMtimeMs !== 'number' || !Number.isFinite(newestContentMtimeMs) || newestContentMtimeMs <= 0) {
+      return this.notProven('content-mtime-unknown', 'newest workspace content modification time is unknown');
     }
-    if (!Number.isFinite(checkedAt) || checkedAt <= 0 || checkedAt < newestMtimeMs) {
-      return this.notProven('stale', `git-state receipt checkedAt ${ checkedAt } predates the newest workspace modification ${ newestMtimeMs }`);
+    if (typeof checkedAt !== 'number' || !Number.isFinite(checkedAt) || checkedAt <= 0 || checkedAt < newestContentMtimeMs) {
+      return this.notProven('stale', `git-state receipt checkedAt ${ checkedAt } predates the newest workspace content modification ${ newestContentMtimeMs }`);
     }
 
     return { proven: true, message: `clean git-state receipt (${ gitState.repos.length } repos pushed, checkedAt ${ checkedAt })` };

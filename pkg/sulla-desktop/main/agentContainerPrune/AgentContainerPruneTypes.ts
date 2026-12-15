@@ -137,6 +137,12 @@ export interface AgentWorkspaceDirectoryListing extends AgentWorkspaceGitStateRe
   hash: string;
   /** Newest mtime of the directory and its direct children; the remover re-checks the full tree. */
   newestShallowMtimeMs: number | null;
+  /**
+   * Newest mtime of the direct children only, excluding the git-state receipt, its temp-rename
+   * siblings and the directory itself (writing the receipt bumps those after its checkedAt). Used
+   * only by the legacy receipt save proof; missing or null keeps the workspace.
+   */
+  newestShallowContentMtimeMs?: number | null;
   legacyRepoPresent: boolean;
   /** Symlinked, non-directory or cross-device entry: never removed. */
   unsafe: boolean;

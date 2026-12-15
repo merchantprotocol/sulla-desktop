@@ -268,7 +268,10 @@ export class AgentWorkspaceSweepPass {
 
   /**
    * Same-pass save/remove is the fast path; otherwise a durable save record must cover current data.
-   * Without one, a clean git-state receipt that covers current data proves the work is on GitHub.
+   * Without one, a clean git-state receipt checked no earlier than the newest content modification
+   * (the receipt file and directory mtimes are excluded because writing the receipt bumps them)
+   * proves the work is on GitHub. The scan is shallow; the receipt's own clean/pushed counts and the
+   * terminal, unreferenced owner checks cover nested edits it cannot see.
    * Ownership and container references were already checked by the policy and are re-checked
    * before removal. A kept workspace logs exactly one line.
    */
@@ -289,7 +292,7 @@ export class AgentWorkspaceSweepPass {
       return false;
     }
 
-    const receipt = proof.evaluate(listing, listing.newestShallowMtimeMs);
+    const receipt = proof.evaluate(listing, listing.newestShallowContentMtimeMs ?? null);
     if (receipt.proven) {
       this.dependencies.logger.info(`Agent workspace ${ listing.hash } may be removed without a saved-workspace record: ${ receipt.message }`);
       return true;
