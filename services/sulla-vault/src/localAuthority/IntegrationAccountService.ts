@@ -7,7 +7,12 @@ import { randomUUID } from 'node:crypto';
 
 import type { VaultItemPlaintext } from '@sulla/vault-crypto';
 
-import type { BrokerClaims, BrokerIntegrationAccountImportRequest, BrokerOAuthAccountRequest } from '../contracts.js';
+import type {
+  BrokerAgentIntegrationCredentialReadResponse,
+  BrokerClaims,
+  BrokerIntegrationAccountImportRequest,
+  BrokerOAuthAccountRequest,
+} from '../contracts.js';
 import { isNativeOAuthIntegration } from '../oauthPolicy.js';
 import { trustedOriginsForIntegration } from '../operationPolicy.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
@@ -16,6 +21,7 @@ import { LocalVaultError } from './LocalVaultError.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { ClerkAuthority, ClerkSavedPairRejectedError } from './ClerkAuthority.js';
 import { IntegrationAccountMetadataReader } from './IntegrationAccountMetadataReader.js';
+import { IntegrationCredentialReadService } from './IntegrationCredentialReadService.js';
 
 /**
  * Integration accounts: safe metadata reads, the active-account choice, Desktop-imported and
@@ -23,10 +29,15 @@ import { IntegrationAccountMetadataReader } from './IntegrationAccountMetadataRe
  * Moved verbatim from LocalVaultAuthority (E9); vault state lives on the host.
  */
 export class IntegrationAccountService {
+  private readonly credentialReader: IntegrationCredentialReadService;
+
   constructor(
     private readonly host: LocalAuthorityHost,
     private readonly metadataReader: IntegrationAccountMetadataReader = new IntegrationAccountMetadataReader(host),
-  ) {}
+    credentialReader?: IntegrationCredentialReadService,
+  ) {
+    this.credentialReader = credentialReader ?? new IntegrationCredentialReadService(host, metadataReader);
+  }
 
   /** Narrow backup-only egress: personal items, fixed field allowlist, and a bound destination. */
   async backupCredentials(itemId:string,kind:'s3'|'nas',target:string):Promise<Record<string,string>> {
@@ -73,6 +84,17 @@ export class IntegrationAccountService {
     }
     const requestingAgentId = typeof claims?.agent_id === 'string' ? claims.agent_id : undefined;
     return this.metadataReader.read(integrationId, accountId, requestingAgentId);
+  }
+
+  /** Read integration credential values only for the authenticated agent's exact account scope. */
+  async integrationCredentialsForAgent(
+    callerId: string,
+    token: string | undefined,
+    claims: BrokerClaims | undefined,
+    integrationId: string,
+    accountId: string,
+  ): Promise<BrokerAgentIntegrationCredentialReadResponse> {
+    return this.credentialReader.readForAgent(callerId, token, claims, integrationId, accountId);
   }
 
   async setActiveIntegrationAccount(

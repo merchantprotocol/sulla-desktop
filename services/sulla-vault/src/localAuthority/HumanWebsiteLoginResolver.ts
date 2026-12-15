@@ -18,6 +18,7 @@ export interface HumanWebsiteLoginListing {
   origins: string[];
   policy: AgentPolicy;
   connected: boolean;
+  credentialProperties: string[];
   name?: string;
   url?: string;
   username?: string;
@@ -38,6 +39,10 @@ export class HumanWebsiteLoginResolver {
       origins: resolved.origins,
       policy: resolved.policy,
       connected: this.isComplete(resolved),
+      credentialProperties: [
+        ...(typeof resolved.username === 'string' && resolved.username ? ['username'] : []),
+        ...(typeof resolved.password === 'string' && resolved.password ? ['password'] : []),
+      ],
     };
     if (typeof item.name === 'string') listing.name = item.name;
     if (resolved.policy.level === 'full') {
