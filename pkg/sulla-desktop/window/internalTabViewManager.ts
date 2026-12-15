@@ -46,6 +46,8 @@ export interface InternalTabViewManagerOptions {
   hiddenTabTimeoutMs?: number;
   hiddenTabRetryMs?: number;
   beforeUnloadTimeoutMs?: number;
+  /** How long a window waits for the shell's chrome-ready signal before revealing its tabs anyway. */
+  chromeReadyFallbackMs?: number;
   clock?: HiddenTabReleaseClock;
 }
 
@@ -56,12 +58,15 @@ export class InternalTabViewManager {
   private readonly hostLayoutListeners = new Map<InternalTabView, Set<HostLayoutListener>>();
   private readonly hostDisposalListeners = new Map<string, Set<() => void>>();
   private readonly chromeReadyOwners = new Set<number>();
+  /** Windows whose shell is showing a DOM overlay (vault unlock, shutdown) that native tab views must not cover. */
+  private readonly shellOverlayOwners = new Set<number>();
   private readonly selectedTabIds = new Map<number, string>();
   private shuttingDown = false;
   private readonly chromeReadyTimers = new Map<number, ReturnType<typeof setTimeout>>();
   private readonly clock: HiddenTabReleaseClock;
   private readonly hiddenTabReleaser: HiddenTabReleaser;
   private readonly beforeUnloadTimeoutMs: number;
+  private readonly chromeReadyFallbackMs: number;
   private readonly tabOpenTelemetry: TabOpenTelemetry;
 
   static getInstance(): InternalTabViewManager {
@@ -76,6 +81,7 @@ export class InternalTabViewManager {
       clearTimeout: handle => globalThis.clearTimeout(handle as ReturnType<typeof globalThis.setTimeout>),
     };
     this.beforeUnloadTimeoutMs = Math.max(0, options.beforeUnloadTimeoutMs ?? 3_000);
+    this.chromeReadyFallbackMs = Math.max(0, options.chromeReadyFallbackMs ?? 3_000);
     this.tabOpenTelemetry = new TabOpenTelemetry(line => Logging.sulla.info(line), () => Date.now());
     this.hiddenTabReleaser = new HiddenTabReleaser(this.clock, {
       timeoutMs: options.hiddenTabTimeoutMs,
@@ -220,7 +226,11 @@ export class InternalTabViewManager {
     this.tabOpenTelemetry.mark(tabId, mark as TabOpenRendererMark, timestamp);
   }
 
-  /** Called after the shell chrome has mounted and its first frame has painted. */
+  /**
+   * Called as soon as the shell chrome has painted its first frame. It does not wait for
+   * backends, the startup overlay or the vault: a restored tab shows right away, and a shell
+   * overlay that must stay in front uses setShellOverlay() instead.
+   */
   markChromeReady(owner: Electron.BrowserWindow): void {
     if (owner.isDestroyed() || this.shuttingDown) return;
     this.chromeReadyOwners.add(owner.id);
@@ -234,6 +244,35 @@ export class InternalTabViewManager {
       if (tab.visible) this.attach(tab);
       this.refreshChatDecisions(tab);
       this.forwardChatActivity(tabId, tab);
+    }
+  }
+
+  /**
+   * While the shell shows a DOM overlay that must be visible and usable (vault unlock),
+   * detach this window's native tab views; reattach the visible ones when it closes.
+   */
+  setShellOverlay(owner: Electron.BrowserWindow, visible: boolean): void {
+    if (owner.isDestroyed()) return;
+    if (visible === this.shellOverlayOwners.has(owner.id)) return;
+    if (visible) {
+      this.trackOwner(owner);
+      this.shellOverlayOwners.add(owner.id);
+      for (const tab of this.tabs.values()) {
+        if (tab.owner !== owner) continue;
+        if (tab.view) {
+          try { owner.contentView.removeChildView(tab.view); } catch { /* already detached */ }
+        }
+        tab.attached = false;
+        tab.repaintedForAttachment = false;
+        this.notifyHostLayout(tab);
+      }
+      return;
+    }
+    this.shellOverlayOwners.delete(owner.id);
+    if (this.shuttingDown || !this.chromeReadyOwners.has(owner.id)) return;
+    for (const tab of this.tabs.values()) {
+      if (tab.owner !== owner || !tab.visible || tab.releasing || tab.crashed || !tab.view) continue;
+      this.attach(tab);
     }
   }
 
@@ -256,9 +295,9 @@ export class InternalTabViewManager {
     const timer = setTimeout(() => {
       this.chromeReadyTimers.delete(owner.id);
       if (owner.isDestroyed() || this.chromeReadyOwners.has(owner.id)) return;
-      console.warn(`[InternalTabViewManager] shell startup readiness timed out after 5 minutes for window ${ owner.id }; revealing tabs`);
+      console.warn(`[InternalTabViewManager] shell paint signal timed out after ${ this.chromeReadyFallbackMs } ms for window ${ owner.id }; revealing tabs`);
       this.markChromeReady(owner);
-    }, 5 * 60_000);
+    }, this.chromeReadyFallbackMs);
     (timer as any).unref?.();
     this.chromeReadyTimers.set(owner.id, timer);
   }
@@ -266,6 +305,8 @@ export class InternalTabViewManager {
   private attach(tab: InternalTabView): void {
     const view = tab.view;
     if (this.shuttingDown || tab.owner.isDestroyed() || tab.crashed || !tab.visible || !view || tab.releasing) return;
+    // A shell overlay (vault unlock) stays in front; setShellOverlay(false) attaches the tab.
+    if (this.shellOverlayOwners.has(tab.owner.id)) return;
     const chatView = this.isReleasableChatTab(tab);
     if (chatView) view.webContents.setBackgroundThrottling(false);
     else view.setVisible(true);
@@ -647,6 +688,7 @@ export class InternalTabViewManager {
 
   private hostBounds(tab: InternalTabView): Electron.Rectangle | null {
     return !this.shuttingDown && tab.visible && !tab.crashed && this.chromeReadyOwners.has(tab.owner.id)
+      && !this.shellOverlayOwners.has(tab.owner.id)
       ? tab.bounds
       : null;
   }
@@ -744,6 +786,7 @@ export class InternalTabViewManager {
     owner.once('closed', () => {
       this.owners.delete(owner.id);
       this.chromeReadyOwners.delete(owner.id);
+      this.shellOverlayOwners.delete(owner.id);
       const timer = this.chromeReadyTimers.get(owner.id);
       if (timer) clearTimeout(timer);
       this.chromeReadyTimers.delete(owner.id);

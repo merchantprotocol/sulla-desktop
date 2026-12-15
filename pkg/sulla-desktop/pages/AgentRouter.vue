@@ -122,6 +122,7 @@ import { isNavigationFailure, NavigationFailureType, useRoute, useRouter } from 
 
 import AgentHeader from './agent/AgentHeader.vue';
 import StartupOverlay from './agent/StartupOverlay.vue';
+import { ShellTabRevealGate, type ShellTabRevealIpc } from './agent/ShellTabRevealGate';
 import VaultUnlockScreen from './agent/VaultUnlockScreen.vue';
 import { lazyScreen } from './agent/lazyScreen';
 import { useStartupProgress } from './agent/useStartupProgress';
@@ -225,14 +226,12 @@ watch(sidePanelBlocked, (blocked) => {
 
 const isBrowserRoute = computed(() => route.path.startsWith('/Browser/'));
 const chromePainted = ref(false);
-let tabViewsRevealed = false;
 const onChromeReady = () => { chromePainted.value = true; };
-watch([chromePainted, systemReady, startupOverlayVisible, vaultUnlockVisible, shutdownMode], ([painted, ready, startupVisible, vaultVisible, shuttingDown]) => {
-  if (!painted || !ready || startupVisible || vaultVisible || shuttingDown || tabViewsRevealed) return;
-  tabViewsRevealed = true;
-  void ipcRenderer.invoke('internal-tab-view:chrome-ready' as any).catch(error => {
-    console.warn('[AgentRouter] unable to signal tab view readiness', error);
-  });
+// Reveal the restored tab as soon as the shell paints; backends and the startup overlay
+// never hold it back. The vault unlock screen and shutdown keep tab views detached while up.
+const shellTabRevealGate = new ShellTabRevealGate(ipcRenderer as unknown as ShellTabRevealIpc);
+watch([chromePainted, shutdownMode, vaultUnlockVisible], ([painted, shuttingDown, vaultVisible]) => {
+  shellTabRevealGate.update({ painted, shuttingDown, vaultUnlockVisible: vaultVisible });
 }, { immediate: true });
 // Keep a tab's page tree unmounted until the user first opens it. Once opened,
 // retain its existing renderer-local state while switching between tabs.
@@ -525,7 +524,9 @@ function openRailApp(slug: string) {
 // ── Bookmarks pane ──
 const BOOKMARKS_OPEN_KEY = 'sulla:bookmarks-pane-open';
 const bookmarksOpen = ref(localStorage.getItem(BOOKMARKS_OPEN_KEY) === '1');
-const shellOverlayVisible = computed(() => vaultUnlockVisible.value || startupOverlayVisible.value || bookmarksOpen.value || !!permissionPrompt.value || modeRailOverlayOpen.value || noAiBannerVisible.value);
+// The vault unlock screen is handled by ShellTabRevealGate (detach without hiding the tab);
+// the startup overlay may be covered by the chat, which shows its own starting state.
+const shellOverlayVisible = computed(() => bookmarksOpen.value || !!permissionPrompt.value || modeRailOverlayOpen.value || noAiBannerVisible.value);
 watch(shellOverlayVisible, (visible) => {
   const id = /^\/Browser\/(.+)$/.exec(route.path)?.[1];
   if (!id || !internalTabRoute(id)) return;
