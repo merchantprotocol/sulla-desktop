@@ -37,6 +37,11 @@ export class FilesKeyring {
   /** Collection keys are cached per Cloud profile so one account's sign-out never drops another's. */
   private readonly cache = new Map<string, CollectionKeys>();
   private readonly profileEpochs = new Map<string, number>();
+  private readonly wrappedKeyReadAttempts = {
+    cacheMiss: 0,
+    fresh: 0,
+    unlockBulk: 0,
+  };
   constructor(
     private readonly db:pg.Pool,
     private readonly collectionKeys = new CollectionKeyRepository(db),
@@ -48,6 +53,27 @@ export class FilesKeyring {
     private readonly profileOf:()=>string=()=>UNSCOPED_PROFILE_ID,
   ) {}
   get unlocked():boolean { return Boolean(this.master) }
+
+  /**
+   * Safe numeric snapshot for synthetic in-process tests; it exposes no collection,
+   * profile, label, key value or cache state. Take one after a collection is warm,
+   * then another after 20 ordinary file operations and assert
+   * after.cacheMissReadAttempts - before.cacheMissReadAttempts === 0. Explicit
+   * keysFresh() calls increment freshReadAttempts; they are not zero-read warm
+   * operations. unlockBulkReadAttempts
+   * counts the separate wrapped-row query made during unlock verification/migration.
+   */
+  readCounterSnapshot():Readonly<{
+    cacheMissReadAttempts:number;
+    freshReadAttempts:number;
+    unlockBulkReadAttempts:number;
+  }> {
+    return Object.freeze({
+      cacheMissReadAttempts: this.wrappedKeyReadAttempts.cacheMiss,
+      freshReadAttempts: this.wrappedKeyReadAttempts.fresh,
+      unlockBulkReadAttempts: this.wrappedKeyReadAttempts.unlockBulk,
+    });
+  }
 
   async unlock(master:Buffer, legacySigningKey:SigningKey | CapabilityKeyCandidates):Promise<void> {
     return this.unlockInternal(master, CapabilityKeyCandidates.of(legacySigningKey));
@@ -77,6 +103,7 @@ export class FilesKeyring {
           try { check = await decrypt(verifier, master, CONTEXT) } catch (error) { throw new FilesMasterKeyRejectedError(error) }
           try { if (!Buffer.from(check).equals(CHECK)) throw new FilesMasterKeyRejectedError() } finally { check.fill(0) }
           // Never overwrite damaged wrapped keys or silently derive replacements.
+          this.wrappedKeyReadAttempts.unlockBulk++;
           const rows = await this.collectionKeys.publishedWrappedKeys(client);
           for (const row of rows) {
             const keys = await this.unwrap(row.collection_id, row.data_key, row.dedup_key, master);
@@ -86,6 +113,7 @@ export class FilesKeyring {
           // Only migration-classified native rows are known to have used the
           // historical signing-derived scheme. Ambiguous/external rows remain
           // unkeyed until the separate secure import flow proves their origin.
+          this.wrappedKeyReadAttempts.unlockBulk++;
           const rows = await this.collectionKeys.lockNativeCollectionsForLegacyMigration(client);
           for (const row of rows) {
             // The legacy master.key wrapped metadata only; content used these deterministic keys.
@@ -129,6 +157,7 @@ export class FilesKeyring {
     const cached = this.cache.get(cacheKey); if (cached) return { data: Buffer.from(cached.data), dedup: Buffer.from(cached.dedup) };
     const epoch = this.epoch; const profileEpoch = this.profileEpoch(profile); const master = Buffer.from(this.master);
     try {
+      this.wrappedKeyReadAttempts.cacheMiss++;
       const row = await this.collectionKeys.findWrappedKeys(id, queryable);
       if (!row) throw new Error('Collection key unavailable; secure key exchange is required');
       const keys = await this.unwrap(id, row.data_key, row.dedup_key, master);
@@ -146,6 +175,7 @@ export class FilesKeyring {
     const epoch = this.epoch; const profile = this.profileOf(); const profileEpoch = this.profileEpoch(profile);
     const master = Buffer.from(this.master);
     try {
+      this.wrappedKeyReadAttempts.fresh++;
       const row = await this.collectionKeys.findWrappedKeys(id, this.db);
       if (!row) throw Object.assign(new Error('Collection key unavailable'), { status:503, code:'collection_key_unavailable' });
       const keys = await this.unwrap(id, row.data_key, row.dedup_key, master);
