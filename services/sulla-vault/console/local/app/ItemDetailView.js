@@ -26,6 +26,7 @@ export class ItemDetailView {
     this.state.editingItem = null;
     if (clearSelection) this.state.selectedId = '';
     byId('edit-item').onclick = null;
+    byId('edit-item').disabled = true;
     byId('detail-fields').replaceChildren();
     byId('detail-activity').replaceChildren();
     byId('activity-count').textContent = '0';
@@ -68,16 +69,19 @@ export class ItemDetailView {
     state.selectedId = id; this.list.render();
     state.editingItem = null;
     byId('detail-empty').hidden = true; byId('detail-content').hidden = false;
+    byId('edit-item').onclick = null;
+    byId('edit-item').disabled = true;
+    byId('activity-count').textContent = '…';
+    byId('detail-activity').textContent = 'Loading activity…';
     try {
-      const [revealed, activity] = await Promise.all([
-        this.api.revealItem(id),
-        this.api.request(`/v1/human/activity?item=${encodeURIComponent(id)}`),
-      ]);
+      const revealed = await this.api.revealItem(id);
       if (generation !== state.detailGeneration || state.selectedId !== id) return;
       const item = { ...revealed.item, id: revealed.id, revision: revealed.revision };
       state.editingItem = JSON.parse(JSON.stringify(item));
-      this.renderItem(id, item, activity);
+      this.renderItem(id, item);
       byId('edit-item').onclick = () => { void this.onEdit(item); };
+      byId('edit-item').disabled = false;
+      void this.loadActivity(id, generation);
     } catch (error) {
       if (generation !== state.detailGeneration || state.selectedId !== id) return;
       this.invalidate(false);
@@ -85,8 +89,20 @@ export class ItemDetailView {
     }
   }
 
-  renderItem(id, item, activity) {
-    const byId = elementId => this.dom.byId(elementId); const esc = VaultFormat.esc; const audit = this.auditFormatter;
+  async loadActivity(id, generation) {
+    try {
+      const activity = await this.api.request(`/v1/human/activity?item=${encodeURIComponent(id)}`);
+      if (generation !== this.state.detailGeneration || this.state.selectedId !== id) return;
+      this.renderActivity(activity);
+    } catch {
+      if (generation !== this.state.detailGeneration || this.state.selectedId !== id) return;
+      this.dom.byId('activity-count').textContent = '—';
+      this.dom.byId('detail-activity').textContent = 'Activity could not be loaded.';
+    }
+  }
+
+  renderItem(id, item) {
+    const byId = elementId => this.dom.byId(elementId);
     const itemPolicy = VaultFormat.policy(item);
     byId('detail-tile').textContent = VaultFormat.initials(item); byId('detail-tile').className = `tile xl${VaultFormat.tileTint(item)}`; byId('detail-name').textContent = item.name || 'Untitled';
     byId('detail-meta').textContent = `${VaultFormat.typeLabel(item.type)} · edited ${VaultFormat.dateText(this.state.itemById(id)?.updatedAt)}`;
@@ -105,7 +121,12 @@ export class ItemDetailView {
     [...byId('detail-ladder').children].forEach((node, index) => node.classList.toggle('on', index === (enabled ? { metadata: 1, autofill: 2, full: 3 }[itemPolicy.level] : 0)));
     byId('detail-sites').textContent = itemPolicy.sites.length ? itemPolicy.sites.join(', ') : 'Any registered destination';
     byId('detail-expiry').textContent = VaultFormat.dateText(itemPolicy.expiresAt); byId('detail-ask').textContent = itemPolicy.askFirst ? 'Every use' : 'No';
-    const events = activity.events || []; byId('activity-count').textContent = String(events.length);
+  }
+
+  renderActivity(activity) {
+    const byId = elementId => this.dom.byId(elementId); const esc = VaultFormat.esc; const audit = this.auditFormatter;
+    const events = Array.isArray(activity?.events) ? activity.events : [];
+    byId('activity-count').textContent = String(events.length);
     byId('detail-activity').innerHTML = events.length ? events.slice(0, 6).map(event => `<div class="activity-event"><b>${esc(audit.action(event))}</b><span>${esc(VaultFormat.dateText(event.created_at))}</span><span>${esc(audit.isAgent(event) ? event.metadata?.agentId || 'Agent' : 'You')}</span><span>${esc(audit.result(event))}</span></div>`).join('') : '<div class="honest-state">No recorded activity for this item.</div>';
   }
 }
