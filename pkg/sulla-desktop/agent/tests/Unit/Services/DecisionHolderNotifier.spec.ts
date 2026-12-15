@@ -12,7 +12,11 @@ const record = { id: 'decision-1', conversationId: 'worker-thread', channel: 'su
 
 function delivery(overrides: Partial<DecisionHolderDelivery> = {}): DecisionHolderDelivery {
   return {
-    sendJob: vi.fn(async() => ({ successBoolean: true, responseString: '{"messageIdsByTask":[{"taskIndex":2,"id":"decision-message","threadId":"manager-thread"}]}' })),
+    sendJob: vi.fn(async() => ({
+      successBoolean: true,
+      responseString: 'Decision queued for the manager.',
+      result: { messageIdsByTask: [{ taskIndex: 2, id: 'decision-message', threadId: 'manager-thread' }] },
+    })),
     enqueueChat: vi.fn(() => true),
     ...overrides,
   };
@@ -40,7 +44,8 @@ describe('DecisionHolderNotifier', () => {
   it('accepts a durably queued decision from its message id without a wake outcome or legacy numeric counters', async() => {
     const transport = delivery({ sendJob: vi.fn(async() => ({
       successBoolean: true,
-      responseString: '{"messageIdsByTask":[{"taskIndex":2,"id":"decision-message","threadId":"manager-thread"}]}',
+      responseString: 'Decision queued for the manager.',
+      result: { messageIdsByTask: [{ taskIndex: 2, id: 'decision-message', threadId: 'manager-thread' }] },
     })) });
     const notifier = new DecisionHolderNotifier(transport);
 
@@ -54,7 +59,8 @@ describe('DecisionHolderNotifier', () => {
   it('rejects a nonblocking decision receipt with no queued message id', async() => {
     const transport = delivery({ sendJob: vi.fn(async() => ({
       successBoolean: true,
-      responseString: '{"messageIdsByTask":[]}',
+      responseString: 'Decision was not queued.',
+      result: { messageIdsByTask: [] },
     })) });
 
     await expect(new DecisionHolderNotifier(transport).deliver(record as any, parent)).resolves.toBe(false);

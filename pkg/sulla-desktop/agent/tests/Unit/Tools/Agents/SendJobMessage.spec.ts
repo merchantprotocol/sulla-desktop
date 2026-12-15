@@ -75,11 +75,11 @@ describe('sendJobMessage', () => {
     expect(runtime.queueMessage).toHaveBeenCalledOnce();
     expect(runtime.queueMessage).toHaveBeenCalledWith(expect.anything(), '[Decision from child] Choose?', 'decision');
     expect(runtime.wakeParkedAgent).toHaveBeenCalledWith('sulla-desktop', 'parent-thread', expect.any(String), 'manager', expect.objectContaining({ jobMessageId: 'queued-message', jobMessageKind: 'decision' }));
-    expect(JSON.parse(response.responseString)).toMatchObject({
+    expect(response.result).toMatchObject({
       targetedTasks: [0],
       messageIdsByTask: [{ taskIndex: 0, id: 'queued-message', threadId: 'parent-thread' }],
     });
-    expect(JSON.parse(response.responseString)).not.toHaveProperty('outcomes');
+    expect(response.result).not.toHaveProperty('outcomes');
   });
 
   it('labels an ordinary message as orchestrator even when its text starts with a decision marker', async() => {
@@ -111,7 +111,8 @@ describe('sendJobMessage', () => {
     }));
     expect(injectSteer).not.toHaveBeenCalled();
     expect(runtime.markMessagesDelivered).not.toHaveBeenCalled();
-    expect(JSON.parse(response.responseString)).toMatchObject({
+    expect(response.responseString).toMatch(/working.+next step/i);
+    expect(response.result).toMatchObject({
       outcomes: [{ taskIndex: 0, disposition: 'running_next_step', queued: true }],
     });
   });
@@ -128,7 +129,7 @@ describe('sendJobMessage', () => {
     const response = await sendJobMessage({ jobId: 'parent-job', taskIndex: 0, message: 'manager update' });
 
     expect(runtime.messagesForTask).toHaveBeenCalledWith('parent-job', 0);
-    expect(JSON.parse(response.responseString)).toMatchObject({
+    expect(response.result).toMatchObject({
       outcomes: [{ taskIndex: 0, disposition: 'running_next_step', queued: false }],
     });
   });
@@ -140,7 +141,8 @@ describe('sendJobMessage', () => {
     const response = await sendJobMessage({ jobId: 'parent-job', taskIndex: 0, message: 'continue' });
 
     expect(runtime.wakeParkedAgent).toHaveBeenCalledOnce();
-    expect(JSON.parse(response.responseString)).toMatchObject({
+    expect(response.responseString).toMatch(/woken now/i);
+    expect(response.result).toMatchObject({
       outcomes: [{ taskIndex: 0, disposition: 'woken_now', queued: true }],
     });
   });
@@ -155,14 +157,17 @@ describe('sendJobMessage', () => {
     const response = await sendJobMessage({ jobId: 'missing-job', message: 'continue' });
 
     expect(response.successBoolean).toBe(false);
-    expect(response.responseString).toContain('has no queued or running tasks');
+    expect(response.responseString).toMatch(/job .+ not found/i);
     expect(runtime.queueMessage).not.toHaveBeenCalled();
   });
 
   // Story: An orchestrator gets an honest failure when it messages a finished or stopped job so that it never mistakes a dropped message for delivery
   // Asked: 2026-12-14 · Source: MESSAGE-WAKE-BRIEF.md W3
   // Catches: a terminal task accepting and queueing a message after it can no longer consume one
-  it.each(['completed', 'stopped'] as const)('rejects a %s task without queueing a message', async(status) => {
+  it.each([
+    { status: 'completed' as const, reason: /completed|finished/i },
+    { status: 'stopped' as const, reason: /stopped/i },
+  ])('rejects a $status task without queueing a message', async({ status, reason }) => {
     runtime.targetsForJob.mockResolvedValue([{
       jobId: 'terminal-job', taskIndex: 0, jobStatus: status, taskStatus: status, threadId: 'terminal-thread',
     }]);
@@ -170,7 +175,7 @@ describe('sendJobMessage', () => {
     const response = await sendJobMessage({ jobId: 'terminal-job', taskIndex: 0, message: 'continue' });
 
     expect(response.successBoolean).toBe(false);
-    expect(response.responseString).toContain('is no longer running');
+    expect(response.responseString).toMatch(reason);
     expect(runtime.queueMessage).not.toHaveBeenCalled();
   });
 
