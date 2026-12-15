@@ -10,6 +10,7 @@ export interface VmStoragePressureDiskReading {
   status: 'measured' | 'unknown';
   totalBytes: number | null;
   freeBytes: number | null;
+  /** Source timestamp; accepted only when fresh, not future-dated, and strictly newer than the last accepted observation. */
   observedAtMs: number;
   absoluteLowDiskMode?: boolean;
 }
@@ -33,6 +34,7 @@ export interface VmStoragePressureAssessment {
 export class VmStoragePressurePolicy {
   private tier: VmStoragePressureTier = 'normal';
   private lastSampleAtMs?: number;
+  private lastObservedAtMs?: number;
   private recoverySamples = 0;
   private assessment: VmStoragePressureAssessment = {
     status: 'unknown',
@@ -58,20 +60,11 @@ export class VmStoragePressurePolicy {
   observe(reading: VmStoragePressureDiskReading, settings: VmStorageMaintenanceSettings, sampledAtMs: number): VmStoragePressureAssessment {
     if (!this.isSampleDue(settings, sampledAtMs)) return this.snapshot();
     this.lastSampleAtMs = sampledAtMs;
-    const measured = this.measuredReading(reading);
-    if (!measured) {
-      this.assessment = {
-        status: 'unknown',
-        tier: this.tier,
-        totalBytes: null,
-        freeBytes: null,
-        usedPercent: null,
-        observedAtMs: typeof reading?.observedAtMs === 'number' && Number.isFinite(reading.observedAtMs) ? reading.observedAtMs : null,
-        sampledAtMs,
-        ...(reading?.absoluteLowDiskMode === undefined ? {} : { absoluteLowDiskMode: reading.absoluteLowDiskMode }),
-      };
-      return this.snapshot();
+    const measured = this.measuredReading(reading, settings, sampledAtMs);
+    if (!measured || (this.lastObservedAtMs !== undefined && measured.observedAtMs <= this.lastObservedAtMs)) {
+      return this.observeUnknown(reading, sampledAtMs);
     }
+    this.lastObservedAtMs = measured.observedAtMs;
 
     const desiredTier = this.tierForReading(measured, settings);
     if (this.severity(desiredTier) > this.severity(this.tier)) {
@@ -113,6 +106,7 @@ export class VmStoragePressurePolicy {
   reset(): void {
     this.tier = 'normal';
     this.lastSampleAtMs = undefined;
+    this.lastObservedAtMs = undefined;
     this.recoverySamples = 0;
     this.assessment = {
       status: 'unknown',
@@ -125,7 +119,11 @@ export class VmStoragePressurePolicy {
     };
   }
 
-  private measuredReading(reading: VmStoragePressureDiskReading): {
+  private measuredReading(
+    reading: VmStoragePressureDiskReading,
+    settings: VmStorageMaintenanceSettings,
+    sampledAtMs: number,
+  ): {
     totalBytes: number;
     freeBytes: number;
     usedPercent: number;
@@ -137,6 +135,7 @@ export class VmStoragePressurePolicy {
     if (typeof totalBytes !== 'number' || typeof freeBytes !== 'number' || typeof observedAtMs !== 'number') return undefined;
     if (!Number.isFinite(totalBytes) || !Number.isFinite(freeBytes) || !Number.isFinite(observedAtMs)) return undefined;
     if (totalBytes === null || freeBytes === null || totalBytes <= 0 || freeBytes < 0 || freeBytes > totalBytes) return undefined;
+    if (observedAtMs > sampledAtMs || sampledAtMs - observedAtMs > settings.pressureSampleIntervalMs) return undefined;
     return {
       totalBytes,
       freeBytes,
@@ -144,6 +143,21 @@ export class VmStoragePressurePolicy {
       observedAtMs,
       ...(reading.absoluteLowDiskMode === undefined ? {} : { absoluteLowDiskMode: reading.absoluteLowDiskMode }),
     };
+  }
+
+  private observeUnknown(reading: VmStoragePressureDiskReading, sampledAtMs: number): VmStoragePressureAssessment {
+    this.recoverySamples = 0;
+    this.assessment = {
+      status: 'unknown',
+      tier: this.tier,
+      totalBytes: null,
+      freeBytes: null,
+      usedPercent: null,
+      observedAtMs: typeof reading?.observedAtMs === 'number' && Number.isFinite(reading.observedAtMs) ? reading.observedAtMs : null,
+      sampledAtMs,
+      ...(reading?.absoluteLowDiskMode === undefined ? {} : { absoluteLowDiskMode: reading.absoluteLowDiskMode }),
+    };
+    return this.snapshot();
   }
 
   private tierForReading(
