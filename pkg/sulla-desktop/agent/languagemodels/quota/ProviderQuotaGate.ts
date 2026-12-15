@@ -52,7 +52,7 @@ export class ProviderQuotaGate {
   /** Backoff memory after a wait ends; a failure after this long starts again at the first step. */
   static readonly ATTEMPT_MEMORY_MS = 60 * 60_000;
 
-  private readonly store: QuotaGateStore;
+  private store: QuotaGateStore;
   private readonly clock: Clock;
   private readonly timer: QuotaGateTimer;
   private readonly policy: QuotaBackoffPolicy;
@@ -92,6 +92,18 @@ export class ProviderQuotaGate {
    */
   init(): Promise<void> {
     this.initializing ??= this.restore();
+    return this.initializing;
+  }
+
+  /**
+   * Moves a gate that was created before startup configured persistence onto
+   * the persistent store. Saved waits are merged with the live ones (the later
+   * end wins), the merged set is saved, and only waits not yet announced emit
+   * 'blocked'.
+   */
+  adoptStore(store: QuotaGateStore): Promise<void> {
+    this.store = store;
+    this.initializing = this.restore();
     return this.initializing;
   }
 
