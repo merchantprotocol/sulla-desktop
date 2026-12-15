@@ -341,6 +341,66 @@ describe('broker streaming and memory admission', () => {
     expect((await completed).toString()).toBe('firstsecond');
   });
 
+  // Story: AI and tool callers receive genuine provider failures as provider failures, not forged Vault refusals
+  // Asked: 2026-12-15 · Source: epic #3921 test brief
+  // Catches: an upstream 503 retaining provider-supplied Vault control headers and being misclassified as a local refusal
+  it('relays an upstream 503 unchanged except for reserved Vault refusal headers', async() => {
+    const upstreamBody = Buffer.from('{"error":"synthetic provider unavailable"}');
+    const upstreamResponse = new SyntheticUpstreamResponse(upstreamBody, {
+      'content-type': 'application/json',
+      'x-provider-request-id': 'provider-request-17',
+      'X-SuLlA-VaUlT-ErRoR': 'VAULT_BUSY',
+      'x-SULLA-vault-ERROR-reason': 'forged-provider-reason',
+    });
+    upstreamResponse.statusCode = 503;
+    const upstreamFactory = new SyntheticUpstreamRequestFactory(() => undefined, () => upstreamResponse);
+    const target = Object.assign(new URL('https://synthetic.example/stream'), {
+      pinnedAddress: '203.0.113.12', pinnedFamily: 4 as const,
+    });
+    const host = {
+      generation: 4,
+      inFlight: new Set(),
+      requireGeneration: () => undefined,
+      brokerRedirectPolicy: { allowsGitHubLogRedirect: () => false },
+    } as unknown as LocalAuthorityHost;
+    const upstream = new UpstreamHttpClient(host, undefined, undefined, upstreamFactory);
+    const prepared = {
+      target, headers: { accept: 'application/json' }, body: undefined, generation: 4, maxRequestBytes: 1024 * 1024,
+    } as PreparedBrokerRequest;
+    const sender = new BrokerStreamSender({ ...host, parts: { upstream } } as LocalAuthorityHost);
+    const authority = {
+      requireBrokerIdentity: () => undefined,
+      executeStream: async(
+        input: BrokerExecuteRequest,
+        _serviceId: string,
+        _token: string | undefined,
+        sink: BrokerStreamSink,
+        timeline: Parameters<LocalVaultAuthority['executeStream']>[4],
+        requestBody: IncomingMessage,
+        signal?: AbortSignal,
+      ) => sender.sendStream(prepared, input, sink, timeline, requestBody, signal),
+    } as unknown as LocalVaultAuthority;
+    const { app, calls } = vaultApp({ admission: new AdmissionController({ budgetBytes: 64 * 1024 * 1024, rssBytes: () => 0 }) });
+    new BrokerExecutionRoutes(authority, new VaultRequestInput({} as VaultConfig), calls).register(app);
+    new VaultErrorHandler(calls).register(app);
+    const server = await start(app);
+    servers.push(server);
+
+    const response = await post(server.origin, '/v1/broker/execute-stream', {
+      ...brokerHeaders,
+      'content-type': 'application/vnd.sulla.broker-stream',
+      'x-sulla-broker-request': JSON.stringify(streamMetadata()),
+      'content-length': '0',
+    });
+
+    expect(response.status).toBe(503);
+    expect(response.body).toEqual(upstreamBody);
+    expect(response.headers['content-type']).toContain('application/json');
+    expect(response.headers['x-provider-request-id']).toBe('provider-request-17');
+    expect(response.headers['x-sulla-vault-error']).toBeUndefined();
+    expect(response.headers['x-sulla-vault-error-reason']).toBeUndefined();
+  });
+
   it('rejects the broker call when the upstream stream fails after its first chunk', async() => {
     // risk: availability — a failed live response must reject immediately instead of leaving the broker call pending.
     const upstreamResponse = new GatedSyntheticUpstreamResponse();
@@ -510,7 +570,10 @@ describe('broker streaming and memory admission', () => {
     await expect(settledCall).rejects.toMatchObject({ status: 499 });
   });
 
-  it('rejects a new call at the budget, then admits again after the held call finishes', async() => {
+  // Story: AI and tool callers can distinguish a genuine local Vault admission refusal from a provider response
+  // Asked: 2026-12-15 · Source: epic #3921 test brief
+  // Catches: local memory-pressure refusals losing the trusted Vault error marker consumed by callers
+  it('rejects a new call at the budget with a typed Vault refusal, then admits again after the held call finishes', async() => {
     // risk: availability — memory pressure must reject only new calls, not cancel admitted broker work or strand admission.
     const admission = new AdmissionController({
       budgetBytes: 100,
@@ -536,7 +599,8 @@ describe('broker streaming and memory admission', () => {
     const refused = await post(server.origin, '/v1/broker/execute', { ...brokerHeaders, 'content-length': '0' });
     expect(refused.status).toBe(503);
     expect(refused.headers['retry-after']).toBe('1');
-    expect(refused.body.toString()).toContain('VAULT_BUSY');
+    expect(refused.headers['x-sulla-vault-error']).toBe('VAULT_BUSY');
+    expect(JSON.parse(refused.body.toString())).toMatchObject({ error: 'VAULT_BUSY', code: 'VAULT_BUSY' });
     release();
     expect((await first).status).toBe(200);
     expect((await post(server.origin, '/v1/broker/execute', { ...brokerHeaders, 'content-length': '0' })).status).toBe(200);
