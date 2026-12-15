@@ -9,7 +9,6 @@ import type {
   AgentTranscriptMessageInput,
   AgentTranscriptRepositoryPort,
 } from '../database/models/AgentTranscriptRepository';
-import { AgentTranscriptStorageCapacityError } from '../database/models/AgentTranscriptRepository';
 import type { TranscriptReadBatch } from './AgentTranscriptFileReader';
 import type { AgentTranscriptDiskSpaceGuard } from './AgentTranscriptDiskSpaceGuard';
 import { AgentTranscriptPayloadSanitizer } from './AgentTranscriptPayloadSanitizer';
@@ -38,7 +37,6 @@ export interface TranscriptDrainSummary {
   skippedWallet: number;
   hasMore: boolean;
   pausedForDisk?: boolean;
-  pausedForCapacity?: boolean;
 }
 
 export class AgentTranscriptIngestor {
@@ -46,7 +44,6 @@ export class AgentTranscriptIngestor {
   private readonly batchLines = 100;
   private readonly batchBytes = 1024 * 1024;
   private readonly maxBatchesPerDrain = 25;
-  private capacityPauseWarned = false;
 
   constructor(
     private readonly repository: AgentTranscriptRepositoryPort,
@@ -145,22 +142,10 @@ export class AgentTranscriptIngestor {
         forceReset,
         skippedWallet,
         walletCallIds: this.walletFilter.getThreadCallIds(threadId),
-        maxStorageBytes: this.storagePolicy.maxStorageBytes,
         jobTask,
         messages,
       });
-      this.capacityPauseWarned = false;
     } catch (error) {
-      if (error instanceof AgentTranscriptStorageCapacityError) {
-        if (!this.capacityPauseWarned) {
-          this.logger.warn(`[AgentTranscriptStorage] ingestion paused at the ${ this.storagePolicy.maxStorageBytes } byte live-storage cap`);
-          this.capacityPauseWarned = true;
-        }
-        return {
-          lines: read.lines.length, inserted: 0, skipped: read.lines.length, malformed,
-          skippedWallet, hasMore: true, pausedForCapacity: true,
-        };
-      }
       await this.repository.recordError(threadId, error).catch(() => undefined);
       const errorName = error instanceof Error ? error.name : 'UnknownError';
       this.logger.error(`[AgentTranscriptIngestor] Postgres transcript batch failed (${ errorName }); cursor retained for retry (${ threadId })`);
@@ -204,9 +189,8 @@ export class AgentTranscriptIngestor {
         total.skippedWallet += result.skippedWallet;
         total.hasMore = result.hasMore;
         batchIndex += 1;
-        if (result.pausedForDisk || result.pausedForCapacity) {
+        if (result.pausedForDisk) {
           total.pausedForDisk = result.pausedForDisk;
-          total.pausedForCapacity = result.pausedForCapacity;
           total.hasMore = true;
           return total;
         }
@@ -249,15 +233,14 @@ export class AgentTranscriptIngestor {
       total.malformed += result.malformed;
       total.skippedWallet += result.skippedWallet;
       total.hasMore = result.hasMore;
-      if (result.pausedForDisk || result.pausedForCapacity) {
+      if (result.pausedForDisk) {
         total.pausedForDisk = result.pausedForDisk;
-        total.pausedForCapacity = result.pausedForCapacity;
         total.hasMore = true;
         break;
       }
       if (!result.hasMore) break;
     }
-    if (total.hasMore && !total.pausedForDisk && !total.pausedForCapacity) {
+    if (total.hasMore && !total.pausedForDisk) {
       this.logger.warn(`[AgentTranscriptIngestor] Bounded drain yielded for retry (${ threadId }, ${ this.clock.now().toISOString() })`);
     }
     return total;
