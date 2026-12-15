@@ -968,7 +968,7 @@ export class SpawnAgentWorker extends BaseTool {
         // worker can schedule any number of waits on the same thread.
         const executeGraph = async() => {
           if (agentExecutionReadiness.active) await agentExecutionReadiness.wait(combined?.signal ?? taskAbortSignal);
-          const quotaWait = await quotaWaitPolicy.check(subState);
+          const quotaWait = await quotaWaitPolicy.checkRecordedWait(subState);
           if (quotaWait) {
             await this.appendQuotaWaitNotice(subState, quotaWaitPolicy, quotaWait, Boolean((subState.metadata as any).quotaWaitNotice));
             return subState;
@@ -1016,7 +1016,7 @@ export class SpawnAgentWorker extends BaseTool {
           const taskStillParked = (await getJob(activityJobId))?.tasks[index]?.status === 'parked';
           const turnOutcome = extractAgentTurnOutcome(finalState, task.prompt);
           const hadQuotaWait = Boolean((subState.metadata as any).quotaWait);
-          const quotaWait = hadQuotaWait ? await quotaWaitPolicy.check(subState) : undefined;
+          const quotaWait = hadQuotaWait ? await quotaWaitPolicy.checkRecordedWait(subState) : undefined;
           if (!returned && hadQuotaWait && !quotaWait) {
             // A reset may pass between the refusal and settlement. Clear the
             // stale blocker and make one ordinary run instead of completing a
@@ -1043,7 +1043,7 @@ export class SpawnAgentWorker extends BaseTool {
             if (returned) continue;
             await agentJobLifecycle.resume(activityJobId, index);
             await agentWaitProvider.cancel(activityJobId, index);
-            const stillBlocked = await quotaWaitPolicy.check(subState);
+            const stillBlocked = await quotaWaitPolicy.checkRecordedWait(subState);
             if (stillBlocked) {
               // The next executeGraph admission check appends one concise note
               // for this wake before immediately re-parking without a run.

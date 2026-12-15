@@ -22,9 +22,16 @@ interface AgentModelMetadata {
   provider?: string;
   model?: string;
   workerModelRoute?: { selected?: number; candidates?: Array<{ provider?: string }>; connections?: Record<string, string> };
-  modelOverride?: { provider?: string; connections?: Record<string, string> };
+  modelOverride?: { provider?: string; model?: string; connections?: Record<string, string> };
   agent?: { provider?: string; model?: string; status?: string; blocker_reason?: string };
-  quotaWait?: { providerId?: string; accountRef?: string; untilMs?: number; reason?: string };
+  quotaWait?: {
+    providerId?: string;
+    accountRef?: string;
+    untilMs?: number;
+    reason?: string;
+    modelOverride?: { provider?: string; model?: string };
+    agentModel?: { provider?: string; model?: string };
+  };
 }
 
 /** Shared model-route, wait-state and durable-wait policy for quota parking. */
@@ -39,25 +46,90 @@ export class QuotaWaitParkingPolicy {
     private readonly now: () => number = () => Date.now(),
   ) {}
 
-  /** Resolves known subscription identity, then checks the shared provider/account gate. */
-  async check(state: { metadata?: Record<string, unknown> }, error?: unknown): Promise<QuotaWaitContext | undefined> {
+  /**
+   * Checks the currently resolved route for secondary model work. This is a
+   * read-only hint: route guesses must never become durable parking state.
+   */
+  async check(state: { metadata?: Record<string, unknown> }): Promise<QuotaWaitContext | undefined> {
     const meta = (state.metadata ?? {}) as AgentModelMetadata;
-    const refusal = error && typeof error === 'object' ? error as { name?: unknown; providerId?: unknown; accountKey?: unknown } : undefined;
-    const isGateRefusal = refusal?.name === 'ProviderQuotaWaitActive';
-    const providerId = isGateRefusal && typeof refusal?.providerId === 'string' ? refusal.providerId : this.providerFor(meta);
+    const providerId = this.providerFor(meta);
     if (!providerId) return undefined;
-    const accountKey = (isGateRefusal && typeof refusal?.accountKey === 'string' ? refusal.accountKey : undefined)
-      ?? this.accountKeyFor(meta, providerId) ?? await this.resolveActiveAccount(providerId);
-    return this.applyDecision(state, providerId, accountKey, this.gate.check(providerId, accountKey));
+    const accountKey = this.accountKeyFor(meta, providerId) ?? await this.resolveActiveAccount(providerId);
+    return this.contextFor(providerId, accountKey, this.gate.check(providerId, accountKey));
   }
 
-  /** Fast metadata-only check for synchronous background writers. */
+  /**
+   * Turns an actual chokepoint refusal into a parking context. Only this path
+   * may be used to create a durable quotaWait marker.
+   */
+  async recordRefusal(state: { metadata?: Record<string, unknown> }, error: unknown): Promise<QuotaWaitContext | undefined> {
+    const meta = (state.metadata ?? {}) as AgentModelMetadata;
+    const refusal = error && typeof error === 'object' ? error as { name?: unknown; providerId?: unknown; accountKey?: unknown } : undefined;
+    if (refusal?.name !== 'ProviderQuotaWaitActive' || typeof refusal.providerId !== 'string') return undefined;
+    const providerId = refusal.providerId;
+    const accountKey = (typeof refusal.accountKey === 'string' ? refusal.accountKey : undefined)
+      ?? this.accountKeyFor(meta, providerId) ?? await this.resolveActiveAccount(providerId);
+    const context = this.contextFor(providerId, accountKey, this.gate.check(providerId, accountKey));
+    if (!context) this.clearState(state);
+    return context;
+  }
+
+  /** Checks only a wait recorded after an actual refusal before admitting a graph turn. */
+  async checkRecordedWait(state: { metadata?: Record<string, unknown> }): Promise<QuotaWaitContext | undefined> {
+    const meta = (state.metadata ?? {}) as AgentModelMetadata;
+    const wait = meta.quotaWait;
+    if (!wait) return undefined;
+    if (!wait.providerId || !this.modelOverrideMatches(meta, wait.modelOverride) || !this.agentModelMatches(meta, wait.agentModel)) {
+      this.clearState(state);
+      return undefined;
+    }
+
+    const providerId = wait.providerId;
+    const accountRef = wait.accountRef || undefined;
+    const provider = this.keys.normalizeProvider(providerId);
+    const entry = this.gate.activeEntries().find(candidate =>
+      this.keys.normalizeProvider(candidate.providerId) === provider && candidate.accountRef === accountRef);
+    if (!entry) {
+      this.clearState(state);
+      return undefined;
+    }
+
+    let accountKey: string | undefined;
+    if (accountRef) {
+      accountKey = this.accountKeyFor(meta, providerId) ?? await this.resolveActiveAccount(providerId);
+      if (!accountKey || this.keys.accountRef(accountKey) !== accountRef) {
+        this.clearState(state);
+        return undefined;
+      }
+    }
+
+    const decision: QuotaGateDecision = {
+      blocked: true,
+      kind: entry.kind,
+      untilMs: entry.untilMs,
+      reason: this.formatter.reason(entry),
+      providerId: entry.providerId,
+      ...(accountKey ? { accountKey } : {}),
+    };
+    const context = this.contextFor(entry.providerId, accountKey, decision, entry.accountRef);
+    if (!context) {
+      this.clearState(state);
+      return undefined;
+    }
+
+    wait.untilMs = entry.untilMs;
+    wait.reason = decision.reason;
+    meta.agent = { ...(meta.agent ?? {}), status: 'blocked', blocker_reason: context.statusText };
+    return context;
+  }
+
+  /** Fast metadata-only route check for synchronous background writers. */
   checkKnownRoute(state: { metadata?: Record<string, unknown> }): QuotaWaitContext | undefined {
     const meta = (state.metadata ?? {}) as AgentModelMetadata;
     const providerId = this.providerFor(meta);
     if (!providerId) return undefined;
     const accountKey = this.accountKeyFor(meta, providerId);
-    return this.applyDecision(state, providerId, accountKey, this.gate.check(providerId, accountKey));
+    return this.contextFor(providerId, accountKey, this.gate.check(providerId, accountKey));
   }
 
   clearState(state: { metadata?: Record<string, unknown> }): void {
@@ -100,36 +172,31 @@ export class QuotaWaitParkingPolicy {
     return { providerId: decodeURIComponent(match[1]).toLowerCase(), ...(match[2] !== 'provider' ? { accountRef: match[2] } : {}) };
   }
 
-  private applyDecision(
-    state: { metadata?: Record<string, unknown> },
+  private contextFor(
     providerId: string,
     accountKey: string | undefined,
     decision: QuotaGateDecision,
+    knownAccountRef?: string,
   ): QuotaWaitContext | undefined {
-    const meta = (state.metadata ?? {}) as AgentModelMetadata;
-    if (!decision.blocked) {
-      this.clearState(state);
-      return undefined;
-    }
+    if (!decision.blocked) return undefined;
     const normalizedProvider = decision.providerId || providerId;
-    const accountRef = this.keys.accountRef(accountKey);
+    const accountRef = knownAccountRef ?? this.keys.accountRef(accountKey);
     const provider = this.formatter.providerLabel(normalizedProvider);
     const reset = this.formatter.localTime(decision.untilMs);
     const statusText = decision.kind === 'rate_limit'
       ? `Waiting for ${provider} rate limit to clear at ${reset}`
       : `Waiting for ${provider} quota reset at ${reset}`;
-    meta.quotaWait = {
-      providerId: normalizedProvider,
-      ...(accountRef ? { accountRef } : {}),
-      untilMs: decision.untilMs,
-      reason: decision.reason,
-    };
-    meta.agent = {
-      ...(meta.agent ?? {}),
-      status: 'blocked',
-      blocker_reason: statusText,
-    };
     return { providerId: normalizedProvider, ...(accountKey ? { accountKey } : {}), ...(accountRef ? { accountRef } : {}), decision, statusText };
+  }
+
+  private modelOverrideMatches(meta: AgentModelMetadata, recorded: { provider?: string; model?: string } | undefined): boolean {
+    if (!recorded || typeof recorded !== 'object') return false;
+    return recorded.provider === meta.modelOverride?.provider && recorded.model === meta.modelOverride?.model;
+  }
+
+  private agentModelMatches(meta: AgentModelMetadata, recorded: { provider?: string; model?: string } | undefined): boolean {
+    if (!recorded || typeof recorded !== 'object') return false;
+    return recorded.provider === meta.agent?.provider && recorded.model === meta.agent?.model;
   }
 
   private providerFor(meta: AgentModelMetadata): string {

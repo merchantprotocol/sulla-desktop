@@ -450,7 +450,7 @@ export class BackendGraphWebSocketService {
     if (heartbeat) {
       await this.startQuotaWaitHandling();
       const heartbeatState = GraphRegistry.get(threadId)?.state ?? await loadThreadState(threadId).catch(() => undefined);
-      if (heartbeatState && await this.quotaWaitPolicy?.check(heartbeatState)) return false;
+      if (heartbeatState && await this.quotaWaitPolicy?.checkRecordedWait(heartbeatState)) return false;
     }
     // The authority's busy bit is a routing hint, not a dispatch veto. Try the
     // existing owner first; a stale hint falls through to normal wake routing.
@@ -3258,7 +3258,7 @@ export class BackendGraphWebSocketService {
       // appending a synthetic user message or recording a delivered beat.
       if (heartbeat) {
         await this.startQuotaWaitHandling();
-        if (await this.quotaWaitPolicy?.check(state)) return 'deferred';
+        if (await this.quotaWaitPolicy?.checkRecordedWait(state)) return 'deferred';
       }
 
       // Notify frontend of the threadId so it can maintain the conversation
@@ -3560,7 +3560,7 @@ export class BackendGraphWebSocketService {
       }
 
       await this.startQuotaWaitHandling();
-      const quotaWait = await this.quotaWaitPolicy?.check(state);
+      const quotaWait = await this.quotaWaitPolicy?.checkRecordedWait(state);
       if (quotaWait) {
         const episode = `${ quotaWait.providerId.toLowerCase() }:${ quotaWait.accountRef ?? 'provider' }:${ quotaWait.decision.untilMs }`;
         const previous = (state.metadata as any).quotaWaitNotice as { episode?: string } | undefined;

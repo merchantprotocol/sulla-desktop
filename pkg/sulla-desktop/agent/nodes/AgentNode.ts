@@ -461,16 +461,26 @@ export class AgentNode extends BaseNode {
 
       // The model diagnostics layer records the provider wait before this
       // catch. Surface it as a durable parked state, not a generic retry hint.
-      const quotaWait = await new QuotaWaitParkingPolicy().check(state, error);
+      const quotaWait = await new QuotaWaitParkingPolicy().recordRefusal(state, error);
       if (quotaWait) {
         const statusText = quotaWait.statusText;
         const resetTime = statusText.slice(statusText.lastIndexOf(' at ') + 4);
         const unblockText = `Sulla will resume this agent automatically after the provider wait clears. Next eligible time: ${ resetTime }.`;
+        const modelOverride = (state.metadata as any).modelOverride;
+        const agentModel = state.metadata.agent;
         (state.metadata as any).quotaWait = {
           providerId: quotaWait.providerId,
           ...(quotaWait.accountRef ? { accountRef: quotaWait.accountRef } : {}),
           untilMs: quotaWait.decision.untilMs,
           reason: quotaWait.decision.reason,
+          modelOverride: {
+            ...(typeof modelOverride?.provider === 'string' ? { provider: modelOverride.provider } : {}),
+            ...(typeof modelOverride?.model === 'string' ? { model: modelOverride.model } : {}),
+          },
+          agentModel: {
+            ...(typeof agentModel?.provider === 'string' ? { provider: agentModel.provider } : {}),
+            ...(typeof agentModel?.model === 'string' ? { model: agentModel.model } : {}),
+          },
         };
         (state.metadata as any).quotaWaitNotice = {
           episode: `${ quotaWait.providerId.toLowerCase() }:${ quotaWait.accountRef ?? 'provider' }:${ quotaWait.decision.untilMs }`,
