@@ -76,6 +76,7 @@ describe('quota wait parking, notice, and resume business rules', () => {
     const queue = new QuotaWaitChatQueue(settings);
     const policy = new QuotaWaitParkingPolicy(gate, () => clock.time);
     const resumed: string[] = [];
+    const pauses: number[] = [];
     let jobs: Array<{ jobId: string; parentChannel: string; tasks: Array<{ status: string; threadId: string; waitReason: string }> }> = [];
     const coordinator = new QuotaWaitResumeCoordinator(gate, queue, {
       async liveJobs() { return jobs },
@@ -83,24 +84,29 @@ describe('quota wait parking, notice, and resume business rules', () => {
       async wakeTask(target) { resumed.push(target.jobId); return true },
       async wakeChat() { return true },
       async ready() {},
-      async pause() {},
+      async pause(ms) { pauses.push(ms) },
     });
     await coordinator.start();
 
     gate.recordFailure('codex', 'account-a', quota429(60));
     const first = await policy.check({ metadata: { modelOverride: { provider: 'codex', model: 'gpt', connections: { codex: 'account-a' } } } });
-    jobs = [{ jobId: 'expired-job', parentChannel: 'sulla-desktop', tasks: [{ status: 'parked', threadId: 'expired-thread', waitReason: policy.waitReason(first!) }] }];
+    jobs = [
+      { jobId: 'expired-job-a', parentChannel: 'sulla-desktop', tasks: [{ status: 'parked', threadId: 'expired-thread-a', waitReason: policy.waitReason(first!) }] },
+      { jobId: 'expired-job-b', parentChannel: 'sulla-desktop', tasks: [{ status: 'parked', threadId: 'expired-thread-b', waitReason: policy.waitReason(first!) }] },
+    ];
     clock.advance(60_000);
     gate.sweep();
     await settle();
-    expect(resumed).toEqual(['expired-job']);
+    expect(resumed).toEqual(['expired-job-a', 'expired-job-b']);
+    expect(pauses).toEqual([2_000]);
 
     gate.recordFailure('codex', 'account-b', quota429(300));
     const second = await policy.check({ metadata: { modelOverride: { provider: 'codex', model: 'gpt', connections: { codex: 'account-b' } } } });
     jobs = [{ jobId: 'try-now-job', parentChannel: 'sulla-desktop', tasks: [{ status: 'parked', threadId: 'try-now-thread', waitReason: policy.waitReason(second!) }] }];
     gate.clear('codex', 'account-b');
     await settle();
-    expect(resumed).toEqual(['expired-job', 'try-now-job']);
+    expect(resumed).toEqual(['expired-job-a', 'expired-job-b', 'try-now-job']);
+    expect(pauses).toEqual([2_000]);
     coordinator.dispose();
   });
 
@@ -154,4 +160,30 @@ describe('quota wait parking, notice, and resume business rules', () => {
     expect(await policy.checkRecordedWait(state)).toMatchObject({ providerId: 'codex', accountRef, decision: { blocked: true } });
     expect(state.metadata.quotaWait).toBeDefined();
   });
+
+  // Story: Changing a parked agent's model override releases its recorded wait so the alternate route can run
+  // Asked: 2026-12-14 · Source: quota-wait epic brief Q5 and Stage 2b manager brief
+  // Catches: a stale quota marker keeping an agent blocked after Jonathon switches its provider or model
+  it('clears a recorded wait when the model override changes', async () => {
+    const clock = new FakeTime(5_000_000);
+    const gate = gateAt(clock);
+    const policy = new QuotaWaitParkingPolicy(gate, () => clock.time);
+    const accountKey = 'connected-account';
+    const accountRef = new QuotaGateKey().accountRef(accountKey)!;
+    gate.recordFailure('codex', accountKey, quota429(300));
+    const state = { metadata: {
+      modelOverride: { provider: 'claude-code', model: 'claude-opus', connections: { codex: accountKey } },
+      agent: { provider: 'claude-code', model: 'claude-opus', status: 'blocked', blocker_reason: 'old wait' },
+      quotaWait: {
+        providerId: 'codex', accountRef, untilMs: clock.time + 300_000, reason: 'quota',
+        modelOverride: { provider: 'codex', model: 'gpt-6' }, agentModel: { provider: 'codex', model: 'gpt-6' },
+      },
+    } };
+
+    expect(await policy.checkRecordedWait(state)).toBeUndefined();
+    expect(state.metadata.quotaWait).toBeUndefined();
+    expect(state.metadata.agent).toMatchObject({ provider: 'claude-code', model: 'claude-opus', status: 'in_progress' });
+    expect(state.metadata.agent).not.toHaveProperty('blocker_reason');
+  });
+
 });
