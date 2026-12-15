@@ -693,9 +693,9 @@ export class ContainerWorkspaceSeeder {
         'docker', 'exec', '--user', String(identity.uid) + ':' + String(identity.gid), sourceContainerId,
         'sh', '-c', [
           'set +e',
-          'git -C "$1" show-ref --verify --hash "$2" 2>/dev/null',
+          'git -C "$1" show-ref --verify --quiet "$2" 2>/dev/null',
           'status=$?',
-          'if [ "$status" -eq 0 ]; then exit 0; fi',
+          'if [ "$status" -eq 0 ]; then git -C "$1" show-ref --verify --hash "$2"; exit "$?"; fi',
           'if [ "$status" -eq 1 ]; then printf missing; exit 0; fi',
           'exit "$status"',
         ].join('; '),
