@@ -5,12 +5,17 @@
 
 import '../../Support/TestHomeEnv';
 
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { TestDatabase } from '../../Support/TestDatabase';
+import { SullaSettingsModel } from '../../../database/models/SullaSettingsModel';
+import { modelRouter, recommendedState } from '../../../languagemodels/modelRouter';
 import { AbortService } from '../../../services/AbortService';
+import { ChatRunLoopGuard } from '../../../services/ChatRunLoopGuard';
 import { AgentOrchestratorMessageFormatter } from '../../../services/AgentOrchestratorMessageFormatter';
 import { RecoveryScheduler } from '../../../services/RecoveryScheduler';
 import { ParentInputWaitRecorder } from '../../../services/ParentInputWaitRecorder';
@@ -44,6 +49,7 @@ const dbDescribe = TestDatabase.available() ? describe : process.env.CI ? descri
 
 dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgres)', () => {
   const database = new TestDatabase();
+  let settingsDirectory: string | undefined;
   let registry: typeof import('../../../tools/agents/jobRegistry');
   let messaging: typeof import('../../../database/models/AgentJobMessagingModel');
   let BackendGraphWebSocketService: typeof import('../../../services/BackendGraphWebSocketService').BackendGraphWebSocketService;
@@ -51,6 +57,9 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
   let agentDefinitionService: typeof import('../../../services/AgentDefinitionService').agentDefinitionService;
 
   beforeAll(async() => {
+    // The dispatch path reads model routing through settings; isolate it from any installation file.
+    settingsDirectory = await mkdtemp(join(tmpdir(), 'sulla-parked-manager-busy-guard-'));
+    SullaSettingsModel.setFallbackFilePath(join(settingsDirectory, 'settings.json'));
     await database.initialize();
     process.env.SULLA_DATABASE_URL = database.appUrl();
     process.env.PGOPTIONS = `-csearch_path=${ database.schema },public`;
@@ -65,7 +74,12 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
     GraphRegistry = (await import('../../../services/GraphRegistry')).GraphRegistry;
     agentDefinitionService = (await import('../../../services/AgentDefinitionService')).agentDefinitionService;
   }, 60_000);
-  afterAll(async() => database.dispose());
+  afterAll(async() => {
+    await database.dispose();
+    if (settingsDirectory) await rm(settingsDirectory, { recursive: true, force: true });
+  });
+  // Keep the scripted graphs independent of persisted user model settings.
+  beforeEach(() => { vi.spyOn(modelRouter, 'getEditableState').mockResolvedValue(recommendedState()) });
   afterEach(() => vi.restoreAllMocks());
 
   /**
@@ -92,6 +106,8 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
       async() => 'stale' as const, { hasPendingDecision: async() => false }, undefined, (instance as any).recoveryScheduler,
     );
     (instance as any).parentInputWaitRecorder = new ParentInputWaitRecorder();
+    // Object.create skips constructor collaborators used by the run path.
+    (instance as any).chatRunLoopGuard = new ChatRunLoopGuard();
     (instance as any).wsService = { send: () => undefined, connect: () => undefined, onMessage: () => undefined };
     return instance;
   }
