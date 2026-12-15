@@ -4,7 +4,7 @@
 
 import { Service } from '@sulla/foundation';
 import type { AgentJob, AgentJobResult, AgentJobTask } from '../../tools/agents/jobRegistry';
-import { AgentCompletionInboxService } from './AgentCompletionInboxService';
+import { AgentCompletionInboxService, type CompletionRecoveryOwnershipGuard, type PendingCompletion } from './AgentCompletionInboxService';
 import { CompletionKey } from './CompletionKey';
 
 export interface PendingCompletionSource {
@@ -35,6 +35,7 @@ export class CompletionDeliveryPolicy {
 export class AgentCompletionRecoveryService extends Service {
   private recoveryPromise: Promise<void> | null = null;
   private readonly inFlight = new Set<string>();
+  private recoveryOwnershipGuard?: CompletionRecoveryOwnershipGuard;
 
   constructor(
     private readonly source: PendingCompletionSource,
@@ -44,6 +45,15 @@ export class AgentCompletionRecoveryService extends Service {
     private readonly timer: CompletionRecoveryTimer = new SystemCompletionRecoveryTimer(),
   ) {
     super();
+  }
+
+  /**
+   * Registers the authoritative synchronous owner check used only by recovery
+   * when ordinary replay is blocked by a stale in-memory claim. It must include
+   * live executions, handoffs, and queued admission; absent evidence fails closed.
+   */
+  registerRecoveryOwnershipGuard(guard: CompletionRecoveryOwnershipGuard): void {
+    this.recoveryOwnershipGuard = guard;
   }
 
   start(intervalMs = 120_000, minimumAgeMs = 120_000): void {
@@ -119,7 +129,7 @@ export class AgentCompletionRecoveryService extends Service {
     for (const { job, task, taskIndex, result, queuedAtMs } of pending) {
       const channel = job.parentChannel!;
       const threadId = job.parentThreadId!;
-      this.inbox.replay(channel, threadId, {
+      const completion: PendingCompletion = {
         jobId: job.jobId,
         taskIndex,
         inputProducerId: CompletionKey.inputProducerId({ jobId: job.jobId, taskIndex }),
@@ -129,7 +139,18 @@ export class AgentCompletionRecoveryService extends Service {
         notice: task.completionFirstDeliveredAt
           ? `[re-delivery: first delivered at ${new Date(task.completionFirstDeliveredAt).toISOString()}] [job state: ${job.status}]\n\n${result.output}`
           : undefined,
-      }, false);
+      };
+      const inserted = this.inbox.replay(channel, threadId, completion, false);
+      if (!inserted && this.recoveryOwnershipGuard) {
+        this.inbox.replayExpiredClaim(
+          channel,
+          threadId,
+          completion,
+          this.recoveryOwnershipGuard,
+          AgentCompletionInboxService.CLAIM_RECOVERY_MINIMUM_AGE_MS,
+          false,
+        );
+      }
       recipients.set(`${ channel }|${ threadId }`, { channel, threadId });
     }
     for (const recipient of recipients.values()) this.inbox.notifyReady(recipient.channel, recipient.threadId);
