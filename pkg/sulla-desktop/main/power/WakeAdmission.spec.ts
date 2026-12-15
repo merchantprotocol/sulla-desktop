@@ -122,6 +122,29 @@ describe('WakeAdmission requested wake safety', () => {
     expect(order).toEqual(['human-1', 'human-2', 'automatic-1', 'automatic-2']);
   });
 
+  // Story: Jonathon can message a queued agent during wake and have that human-requested start proceed promptly without consuming the automatic burst allowance
+  // Asked: 2026-12-14 · Source: ACCEPTANCE-wake-container-burst.md break-it charter
+  // Catches: treating direct human demand as another automatic wake start or leaving it behind the rate-limited backlog
+  it('admits fresh human demand ahead of a post-wake automatic backlog without charging the automatic window', async() => {
+    const { admission } = harness();
+    admission.onResume();
+    const order:string[] = [];
+    const automatic = [
+      admission.admitStart({ kind: 'container' }, async() => { order.push('automatic-1') }),
+      admission.admitStart({ kind: 'container' }, async() => { order.push('automatic-2') }),
+      admission.admitStart({ kind: 'container' }, async() => { order.push('automatic-3') }),
+    ];
+    await settle();
+    expect(order).toEqual(['automatic-1', 'automatic-2']);
+    expect(admission.status()).toMatchObject({ waitingFor: 'wake-rate', automaticStartsInWindow: 2 });
+
+    await admission.admitStart({ kind: 'container', priority: 'human' }, async() => { order.push('human') });
+    expect(order).toEqual(['automatic-1', 'automatic-2', 'human']);
+    expect(admission.status().automaticStartsInWindow).toBe(2);
+
+    expect(automatic).toHaveLength(3);
+  });
+
   // Story: Jonathon can replay the observed 17-start wake trace and see the fixed scheduler spread it instead of reproducing seven-second overload
   // Asked: 2026-12-14 · Source: ACCEPTANCE-wake-container-burst.md W5
   // Catches: the old 17-start-in-7-seconds trace being admitted unchanged after resume
