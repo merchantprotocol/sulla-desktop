@@ -8,7 +8,6 @@ import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 
 import {
-  AgentTranscriptStorageCapacityError,
   type AgentTranscriptCursor,
   type AgentTranscriptJobTask,
   type AgentTranscriptMessageInput,
@@ -28,7 +27,6 @@ class InMemoryTranscriptRepository implements AgentTranscriptRepositoryPort {
   cursor: AgentTranscriptCursor | null = null;
   jobTask: AgentTranscriptJobTask | null = null;
   failNextAppend = false;
-  capacityExceeded = false;
   appendCalls = 0;
   conversationLogFiles: Array<{ thread_id: string; log_file: string }> = [];
 
@@ -74,7 +72,6 @@ class InMemoryTranscriptRepository implements AgentTranscriptRepositoryPort {
       this.failNextAppend = false;
       throw new Error('synthetic database outage');
     }
-    if (this.capacityExceeded) throw new AgentTranscriptStorageCapacityError();
     if (input.jobTask) {
       for (const row of this.rows) {
         if (row.thread_id === input.threadId && row.job_id === null) {
@@ -119,8 +116,8 @@ class InMemoryTranscriptRepository implements AgentTranscriptRepositoryPort {
 class MutableTranscriptFreeSpaceProbe implements TranscriptFreeSpaceProbe {
   constructor(public freeBytes: number) {}
 
-  async availableBytes(): Promise<number> {
-    return this.freeBytes;
+  async read(): Promise<{ state: 'measured'; totalBytes: number; availableBytes: number }> {
+    return { state: 'measured', totalBytes: 10 * 1024 ** 3, availableBytes: this.freeBytes };
   }
 }
 
@@ -310,7 +307,9 @@ it('enriches transcript rows with job/task, graph agent, model and provider', as
   expect(repo.rows[3]).toMatchObject({ model: 'cli-model', provider: 'cli-provider' });
 });
 
-// risk: crypto-wallet confidentiality — wallet-app tool calls and their embedded result never enter the transcript table.
+// Story: Wallet-origin tool calls and their results never enter transcript storage
+// Asked: 2026-12-15 · Source: ACCEPTANCE-transcript-rolling-trim.md A8
+// Catches: rolling-retention changes bypassing wallet filtering or persisting wallet payloads
 it('skips only tool calls targeting the local wallet origin and counts them without content', async() => {
   const { logFile, repo, ingestor } = await fixture();
   const walletCall = { type: 'tool_call', toolName: 'fetch', args: { url: 'http://localhost:4777/api' }, result: 'wallet-result' };
@@ -495,82 +494,21 @@ it('resets when an in-place rewrite regrows beyond the old cursor but changes it
   ]);
 });
 
-// risk: storage exhaustion — low disk pauses both backfill and ingestion without advancing the cursor, then resumes with hysteresis.
-it('pauses backfill below the disk floor and resumes only after the hysteresis threshold', async() => {
-  const { directory, logFile, repo } = await fixture();
+// Story: Only verified low disk selects the fixed emergency horizon; unknown telemetry stays normal
+// Asked: 2026-12-15 · Source: ACCEPTANCE-transcript-rolling-trim.md A7
+// Catches: probe failures triggering emergency retention or measured low space failing to select emergency mode
+it('distinguishes measured low disk from unknown telemetry', async() => {
   const logger = { warn: vi.fn(), error: vi.fn() };
-  const probe = new MutableTranscriptFreeSpaceProbe(99);
-  const policy = new AgentTranscriptStoragePolicy(14, 1024 * 1024, 100, 120, 32 * 1024, 10, 60_000);
-  const guard = new AgentTranscriptDiskSpaceGuard(probe, policy, logger);
-  const ingestor = new AgentTranscriptIngestor(
-    repo, new AgentTranscriptFileReader(), new RepositoryTranscriptJobTaskLookup(repo),
-    new WalletProvenanceFilter(), logger,
-    { now: () => new Date('2026-12-08T12:00:00.000Z') },
-    new AgentTranscriptPayloadSanitizer(policy.maxPayloadBytes), guard, policy,
-  );
-  const backfill = new AgentTranscriptBackfillService(
-    directory, ingestor, repo, logger, { now: () => new Date('2026-12-08T12:00:00.000Z') },
-  );
-  await writeFile(logFile, `${ JSON.stringify({ type: 'message', content: 'resume safely' }) }\n`, 'utf8');
+  const now = { value: new Date('2026-12-15T00:00:00.000Z'), now() { return this.value } };
+  const policy = new AgentTranscriptStoragePolicy();
+  const measured = new MutableTranscriptFreeSpaceProbe(policy.diskFloorBytes - 1);
+  const measuredGuard = new AgentTranscriptDiskSpaceGuard(measured, policy, logger, now);
+  await expect(measuredGuard.observe()).resolves.toBe('emergency');
 
-  const firstPause = await backfill.backfill();
-  const repeatedPause = await backfill.backfill();
-  expect(firstPause.pausedForDisk).toBe(true);
-  expect(repeatedPause.pausedForDisk).toBe(true);
-  expect(repo.cursor).toBeNull();
-  expect(repo.rows).toHaveLength(0);
-  expect(logger.warn.mock.calls.filter(([message]) => String(message).includes('ingestion paused'))).toHaveLength(1);
-
-  probe.freeBytes = 119;
-  expect((await backfill.backfill()).pausedForDisk).toBe(true);
-  probe.freeBytes = 120;
-  const resumed = await backfill.backfill();
-  expect(resumed.inserted).toBe(1);
-  expect(repo.rows).toHaveLength(1);
-  expect(repo.cursor?.byte_offset).toBeGreaterThan(0);
-});
-
-// risk: disk exhaustion — a paused batch must not reread the transcript or move its cursor.
-it('does not read a transcript file while the disk guard is paused', async() => {
-  const { logFile, repo } = await fixture();
-  const logger = { warn: vi.fn(), error: vi.fn() };
-  const probe = new MutableTranscriptFreeSpaceProbe(99);
-  const policy = new AgentTranscriptStoragePolicy(14, 1024 * 1024, 100, 120, 32 * 1024, 10, 60_000);
-  const guard = new AgentTranscriptDiskSpaceGuard(probe, policy, logger);
-  const fileReader = new AgentTranscriptFileReader();
-  const readBatch = vi.spyOn(fileReader, 'readBatch');
-  const ingestor = new AgentTranscriptIngestor(
-    repo, fileReader, new RepositoryTranscriptJobTaskLookup(repo), new WalletProvenanceFilter(), logger,
-    { now: () => new Date('2026-12-08T12:00:00.000Z') },
-    new AgentTranscriptPayloadSanitizer(policy.maxPayloadBytes), guard, policy,
-  );
-  await writeFile(logFile, `${ JSON.stringify({ type: 'message', content: 'must remain pending' }) }\n`, 'utf8');
-
-  const result = await ingestor.ingestNextBatch('thread-1', logFile);
-
-  expect(result.pausedForDisk).toBe(true);
-  expect(readBatch).not.toHaveBeenCalled();
-  expect(repo.cursor).toBeNull();
-  expect(repo.rows).toHaveLength(0);
-});
-
-// risk: storage exhaustion — capacity pause keeps the durable cursor at the last committed offset for retry.
-it('keeps the cursor when a batch pauses at the live-storage cap', async() => {
-  const { logFile, repo, ingestor } = await fixture();
-  await writeFile(logFile, `${ JSON.stringify({ type: 'message', content: 'retry after retention' }) }\n`, 'utf8');
-  const fileIdentity = (await new AgentTranscriptFileReader().inspect(logFile)).fileIdentity;
-  repo.cursor = {
-    thread_id: 'thread-1', log_file: logFile, file_identity: fileIdentity,
-    byte_offset: 0, skipped_wallet: 0, wallet_call_ids: [], last_error: null,
-  };
-  repo.capacityExceeded = true;
-
-  const result = await ingestor.ingestNextBatch('thread-1', logFile);
-
-  expect(result.pausedForCapacity).toBe(true);
-  expect(result.hasMore).toBe(true);
-  expect(repo.cursor?.byte_offset).toBe(0);
-  expect(repo.rows).toHaveLength(0);
+  const unknownProbe: TranscriptFreeSpaceProbe = { read: async() => ({ state: 'unknown' }) };
+  const unknownGuard = new AgentTranscriptDiskSpaceGuard(unknownProbe, policy, logger, now);
+  await expect(unknownGuard.observe()).resolves.toBe('unknown');
+  await expect(unknownGuard.canIngest()).resolves.toBe(true);
 });
 
 // risk: parent custody — a late job/task mapping must backfill the prompt and first transcript rows.
