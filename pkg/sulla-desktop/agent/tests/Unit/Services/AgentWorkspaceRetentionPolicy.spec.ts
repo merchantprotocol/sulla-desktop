@@ -41,7 +41,7 @@ function candidate(overrides: Partial<AgentWorkspaceCandidate> = {}): AgentWorks
 }
 
 describe('AgentWorkspaceRetentionPolicy', () => {
-  const policy = new AgentWorkspaceRetentionPolicy(DAY);
+  const policy = new AgentWorkspaceRetentionPolicy();
 
   // Story: A running or parked agent keeps its workspace through restart and resume so that in-progress work is not lost
   // Asked: 2026-12-10 · Source: ACCEPTANCE-agent-workspace-isolation.md, L2 and break-it cases
@@ -59,13 +59,15 @@ describe('AgentWorkspaceRetentionPolicy', () => {
       .toMatchObject({ remove: false, reason: 'conversation-owned' });
   });
 
-  // Story: A completed agent can be reopened for 24 hours before its workspace is removed
+  // Story: A completed agent can be reopened for 1 hour before its workspace is removed
   // Asked: 2026-12-10 · Source: ACCEPTANCE-agent-workspace-isolation.md, L1/L2 retention requirement
   // Catches: cleanup deleting a recently completed workspace before its reopen window expires
-  it('keeps a completed workspace until the 24-hour reopen window ends', () => {
-    const owner = { kind: 'delegated' as const, tasks: [task({ finishedAtMs: NOW - DAY + 1 })] };
+  it('keeps a completed workspace until the one-hour reopen window ends', () => {
+    const owner = { kind: 'delegated' as const, tasks: [task({ finishedAtMs: NOW - HOUR + 1 })] };
+    const expiredOwner = { kind: 'delegated' as const, tasks: [task({ finishedAtMs: NOW - HOUR })] };
 
     expect(policy.assess(candidate({ owner }), NOW, 'timer')).toMatchObject({ remove: false, reason: 'reopen-window' });
+    expect(policy.assess(candidate({ owner: expiredOwner }), NOW, 'timer')).toMatchObject({ remove: true, reason: 'eligible' });
   });
 
   // Story: Failed and stopped agents leave no orphan workspace after the safety grace period

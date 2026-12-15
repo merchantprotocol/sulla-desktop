@@ -390,7 +390,7 @@ describe('C3 manual docker rm: no record, git-state receipt fallback', () => {
   });
 });
 
-describe('C4 reopen after 2h: finished task whose container was removed is re-cloned like C3', () => {
+describe('C4 reopen after 1h: finished task whose container was removed is re-cloned like C3', () => {
   let fixture: GitRemoteFixture;
   beforeEach(() => { fixture = new GitRemoteFixture() });
   afterEach(() => fixture.dispose());

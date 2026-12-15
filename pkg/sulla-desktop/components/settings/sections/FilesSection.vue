@@ -120,7 +120,7 @@ function byteSize(value:number | null | undefined) {
 
 const agentContainerPruneStatusText = computed(() => {
   const config = agentContainerPruneStatus.value?.config;
-  const retentionHours = config ? config.retentionMs / (60 * 60 * 1_000) : 24;
+  const retentionHours = config ? config.retentionMs / (60 * 60 * 1_000) : 1;
   const retentionLabel = Number.isInteger(retentionHours) ? String(retentionHours) : retentionHours.toFixed(1);
   const threshold = config?.thresholdPercent ?? 90;
   const lastResult = agentContainerPruneStatus.value?.lastResult;

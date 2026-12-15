@@ -309,10 +309,10 @@ describe('C2 parked save-and-remove', () => {
   });
 });
 
-describe('C4 finished removal after 2 h', () => {
-  // risk: reopen breakage — inside the 2 h reopen window the container stays so a reopen reuses it.
-  it('keeps a finished container for the 2 h reopen window, then saves and removes it', async() => {
-    rig.world.add(agent('f1', 119 * MIN), FINISHED).add(agent('f2', 121 * MIN), FINISHED);
+describe('C4 finished removal after 1 h', () => {
+  // risk: reopen breakage — inside the 1 h reopen window the container stays so a reopen reuses it.
+  it('keeps a finished container for the 1 h reopen window, then saves and removes it', async() => {
+    rig.world.add(agent('f1', 59 * MIN), FINISHED).add(agent('f2', 61 * MIN), FINISHED);
 
     const result = await rig.pruner().runScheduledPass();
 

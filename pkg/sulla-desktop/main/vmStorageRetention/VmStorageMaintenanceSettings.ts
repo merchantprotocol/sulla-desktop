@@ -77,7 +77,7 @@ export const VM_STORAGE_MAINTENANCE_DEFAULTS: Readonly<VmStorageMaintenanceSetti
   dockerPruneEnabled:           true,
   dockerPruneIntervalHours:     24,
   finishedAgentContainers:      true,
-  agentContainerRetentionHours: 2,
+  agentContainerRetentionHours: 1,
   unusedImages:                 true,
   buildCache:                   true,
   buildCacheKeepGb:             2,

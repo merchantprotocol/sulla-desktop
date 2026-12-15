@@ -174,7 +174,7 @@ describe('C2 parked: deps deleted at once', () => {
 
 describe('C4 finished: deps deleted at once on return', () => {
   it('deletes deps when the task returns its result and the container closes, keeping unpushed work', async() => {
-    // risk: finished containers sit on gigabytes of deps for the 2 h retention window
+    // risk: finished containers sit on gigabytes of deps for the 1 h retention window
     const h = setup();
 
     await h.hook().beforeStop({ containerName: 'sulla-agent-job-7-0', persistenceHash: HASH, reason: 'close' });
