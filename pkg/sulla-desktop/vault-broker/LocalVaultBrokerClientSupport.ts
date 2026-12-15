@@ -5,7 +5,12 @@
 
 import type { ToolExecutionContext } from '@pkg/agent/tools/executionContext';
 
-import type { BrokerAgentIntegrationMetadataRequest, BrokerClaims, LocalVaultErrorResponse } from '../../../services/sulla-vault/src/contracts';
+import type {
+  BrokerAgentIntegrationCredentialReadRequest,
+  BrokerAgentIntegrationMetadataRequest,
+  BrokerClaims,
+  LocalVaultErrorResponse,
+} from '../../../services/sulla-vault/src/contracts';
 import { VaultBrokerError } from './VaultBrokerError';
 
 /** Shared validation and error mapping for the container-backed broker client. */
@@ -52,6 +57,35 @@ export class LocalVaultBrokerClientSupport {
     return {
       path:  `/v1/broker/integrations/${ encodeURIComponent(integrationId) }/agent-metadata`,
       input: { claims, ...(accountId ? { accountId } : {}) },
+    };
+  }
+
+  /** Bind reads to one account while refusing to widen an existing item or repository scope. */
+  static agentCredentialReadRequest(
+    ctx: ToolExecutionContext,
+    integrationId: string,
+    accountId: string,
+  ): { path: string; input: BrokerAgentIntegrationCredentialReadRequest } {
+    if (!/^[A-Za-z0-9._-]{1,128}$/.test(integrationId) || !/^[A-Za-z0-9._-]{1,128}$/.test(accountId)) {
+      throw new VaultBrokerError('invalid_operation', 'Agent credential reference is invalid', 400);
+    }
+    const claims = LocalVaultBrokerClientSupport.claimsFromContext(ctx);
+    const scope = claims.credential_scope as unknown;
+    if (scope !== undefined) {
+      if (!scope || typeof scope !== 'object' || Array.isArray(scope)) {
+        throw new VaultBrokerError('policy_denied', 'Verified credential scope does not match this integration account', 403);
+      }
+      const existing = scope as Record<string, unknown>;
+      if (Object.keys(existing).some(key => key !== 'integration_id' && key !== 'account_id') ||
+          (existing.integration_id !== undefined && existing.integration_id !== integrationId) ||
+          (existing.account_id !== undefined && existing.account_id !== accountId)) {
+        throw new VaultBrokerError('policy_denied', 'Verified credential scope does not match this integration account', 403);
+      }
+    }
+    claims.credential_scope = { integration_id: integrationId, account_id: accountId };
+    return {
+      path:  `/v1/broker/integrations/${ encodeURIComponent(integrationId) }/agent-credentials`,
+      input: { claims, accountId },
     };
   }
 

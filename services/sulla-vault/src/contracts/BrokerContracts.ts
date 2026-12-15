@@ -108,6 +108,8 @@ export interface BrokerIntegrationMetadataResponse {
     active:     boolean;
     revision:   number;
     properties: Record<string, string>;
+    /** Names of stored credential fields; never includes their plaintext values. */
+    credentialProperties?: string[];
     /** True only for a personal human Login projected into the website integration. */
     humanItem?: boolean;
     /** Non-secret Clerk policy metadata; an empty list means every agent is allowed. */
@@ -119,6 +121,21 @@ export interface BrokerIntegrationMetadataResponse {
 export interface BrokerAgentIntegrationMetadataRequest {
   claims: BrokerClaims;
   accountId?: string;
+}
+
+/** Caller- and account-bound request for the credential values an agent may read. */
+export interface BrokerAgentIntegrationCredentialReadRequest {
+  claims: BrokerClaims;
+  accountId: string;
+}
+
+/** Presence is safe at metadata access; plaintext values are present only at Full access. */
+export interface BrokerAgentIntegrationCredentialReadResponse {
+  integrationId: string;
+  accountId: string;
+  accessLevel: 'none' | 'metadata' | 'autofill' | 'full';
+  credentialProperties: string[];
+  values: Record<string, string>;
 }
 
 /**

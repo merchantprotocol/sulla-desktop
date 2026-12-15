@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type { VaultItemPlaintext } from '@sulla/vault-crypto';
+import { agentPolicyFromLegacyLlmAccess, type VaultItemPlaintext } from '@sulla/vault-crypto';
 
 import type { BrokerIntegrationMetadataResponse } from '../contracts.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
@@ -12,7 +12,6 @@ import type { ItemRow } from './LocalAuthorityTypes.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { HumanWebsiteLoginAccountProjector } from './HumanWebsiteLoginAccountProjector.js';
-import { HumanWebsiteLoginPolicy } from './HumanWebsiteLoginPolicy.js';
 import { HumanWebsiteLoginResolver } from './HumanWebsiteLoginResolver.js';
 import { WebsiteLoginMetadata } from './WebsiteLoginMetadata.js';
 
@@ -23,7 +22,6 @@ export class IntegrationAccountMetadataReader {
     private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
     private readonly humanWebsiteLoginProjector: HumanWebsiteLoginAccountProjector = new HumanWebsiteLoginAccountProjector(websiteLoginMetadata),
     private readonly humanWebsiteLoginResolver: HumanWebsiteLoginResolver = new HumanWebsiteLoginResolver(websiteLoginMetadata),
-    private readonly itemAccessLevel: HumanWebsiteLoginPolicy = new HumanWebsiteLoginPolicy(),
   ) {}
 
   async read(
@@ -90,11 +88,11 @@ export class IntegrationAccountMetadataReader {
       }
       const sourceProperties = plaintext.integration?.properties ?? {};
       const accessLevel = this.accessLevelForItem(item, plaintext);
-      const properties = BrokerCredentialFields.safeIntegrationMetadata(
-        sourceProperties, integrationId, accessLevel === 'full',
-      );
+      // Display metadata never carries credential plaintext. Authorized reads use the
+      // separate agent-credentials broker route, which re-checks the persisted policy.
+      const properties = BrokerCredentialFields.safeIntegrationMetadata(sourceProperties, integrationId);
       properties.llm_access = accessLevel;
-      if (accessLevel === 'full') Object.assign(properties, this.fullCredentialProperties(plaintext));
+      const credentialProperties = this.credentialProperties(plaintext, sourceProperties);
       const websiteTitle = typeof sourceProperties.account_label === 'string' && sourceProperties.account_label
         ? sourceProperties.account_label
         : typeof plaintext.name === 'string' && plaintext.name ? plaintext.name : accountId;
@@ -113,6 +111,7 @@ export class IntegrationAccountMetadataReader {
         active: accountId === activeAccountId,
         revision: item.revision,
         properties,
+        credentialProperties,
         ...(integrationId === 'clerk' && !requestingAgentId
           ? {
           allowedAgentIds: Array.isArray(item.agent_policy?.agents)
@@ -149,22 +148,21 @@ export class IntegrationAccountMetadataReader {
     return this.websiteLoginMetadata.humanItemIdFromAccountId(accountId);
   }
 
-  private accessLevelForItem(item: ItemRow, plaintext: VaultItemPlaintext): 'metadata' | 'autofill' | 'full' {
-    const itemSetting = plaintext.agentPolicy ?? item.agent_policy;
-    if (itemSetting !== undefined) return this.itemAccessLevel.parse(itemSetting).level;
-    return this.itemAccessLevel.parse(plaintext.integration?.properties?.llm_access).level;
+  private accessLevelForItem(item: ItemRow, plaintext: VaultItemPlaintext): 'none' | 'metadata' | 'autofill' | 'full' {
+    const itemSetting = item.agent_policy ?? plaintext.agentPolicy;
+    const policy = itemSetting ?? agentPolicyFromLegacyLlmAccess(plaintext.integration?.properties?.llm_access);
+    if (!policy || policy.mode !== 'agents' || !['metadata', 'autofill', 'full'].includes(policy.level)) return 'none';
+    return policy.level;
   }
 
-  private fullCredentialProperties(item: VaultItemPlaintext): Record<string, string> {
-    const properties: Record<string, string> = {};
-    const source = item.integration?.properties ?? {};
-    for (const [name, value] of Object.entries(source)) {
-      if (CREDENTIAL_PROPERTY_PATTERN.test(name) && typeof value === 'string') properties[name] = value;
+  private credentialProperties(item: VaultItemPlaintext, source: Record<string, unknown>): string[] {
+    const properties = new Set(Object.entries(source)
+      .filter(([name, value]) => CREDENTIAL_PROPERTY_PATTERN.test(name) && typeof value === 'string' && value.length > 0)
+      .map(([name]) => name));
+    for (const field of ['username', 'password'] as const) {
+      const value = BrokerCredentialFields.credentialField(item, field);
+      if (typeof value === 'string' && value.length > 0) properties.add(field);
     }
-    const username = BrokerCredentialFields.credentialField(item, 'username');
-    const password = BrokerCredentialFields.credentialField(item, 'password');
-    if (typeof username === 'string') properties.username = username;
-    if (typeof password === 'string') properties.password = password;
-    return properties;
+    return [...properties].sort();
   }
 }

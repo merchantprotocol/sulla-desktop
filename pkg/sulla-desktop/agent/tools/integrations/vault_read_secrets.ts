@@ -31,6 +31,7 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
     const { account_type } = input;
 
     try {
+      if (!this.executionContext) throw new Error('Vault reads require a verified execution context');
       const service = getIntegrationService();
       const baseIntegrations = integrations;
 
@@ -80,15 +81,18 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
       for (const acct of accounts) {
         const status = await service.getConnectionStatus(account_type, acct.account_id, metadataOptions);
         const formValues = await service.getFormValues(account_type, acct.account_id, metadataOptions);
+        const credentialRead = await service.getAgentCredentialValues(account_type, acct.account_id, this.executionContext);
 
-        // Build a map of property key -> stored value
-        const storedValues: Record<string, string> = {};
+        // Display metadata and authorized values use separate Vault responses.
+        const storedValues: Record<string, string> = Object.create(null) as Record<string, string>;
         for (const fv of formValues) {
           storedValues[fv.property] = fv.value;
         }
+        Object.assign(storedValues, credentialRead.values);
 
-        // Check LLM access level for this account
-        const llmAccess = this.credentialAccess.levelFor({ storedLevel: storedValues['llm_access'], agentId });
+        // Vault is authoritative: it checks the persisted item policy, including owner-only,
+        // agent allow-list, expiry and access level. A stale display field cannot raise access.
+        const llmAccess = credentialRead.accessLevel;
 
         // If access is 'none', skip this account entirely
         if (llmAccess === 'none') {
@@ -106,37 +110,39 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
         responseString += `AI Access: ${ llmAccess }\n`;
         responseString += `Credentials:\n`;
 
+        const renderedProperties = new Set<string>();
         catalogProperties.forEach(prop => {
           // Skip llm_access from display — it's shown in the header above
           if (prop.key === 'llm_access') return;
 
-          const hasValue = prop.key in storedValues;
+          renderedProperties.add(prop.key);
+          const hasValue = Object.hasOwn(storedValues, prop.key) && storedValues[prop.key] !== '';
+          const hasCredential = credentialRead.credentialProperties.includes(prop.key);
           let displayValue = '[NOT SET]';
-          if (hasValue || (secretKeys.has(prop.key) && llmAccess !== 'full' && status.connected)) {
-            const raw = String(storedValues[prop.key]);
-
-            // Apply LLM access restrictions
-            if (llmAccess === 'metadata') {
-              // Metadata-only: show non-secret fields, mask secrets
-              if (secretKeys.has(prop.key)) {
-                displayValue = '[VAULT PROTECTED]';
-              } else {
-                displayValue = raw;
-              }
-            } else if (llmAccess === 'autofill') {
-              // Autofill: same as metadata — agent can trigger autofill but not see passwords
-              if (secretKeys.has(prop.key)) {
-                displayValue = '[VAULT PROTECTED — use vault/autofill tool to fill this]';
-              } else {
-                displayValue = raw;
-              }
-            } else {
-              // Full access returns the Vault value without a second masking layer.
-              displayValue = raw;
+          if (secretKeys.has(prop.key) || hasCredential) {
+            if (llmAccess === 'full' && hasValue) {
+              displayValue = storedValues[prop.key];
+            } else if (hasCredential) {
+              displayValue = llmAccess === 'autofill'
+                ? '[VAULT PROTECTED — use vault/autofill tool to fill this]'
+                : '[VAULT PROTECTED]';
             }
+          } else if (hasValue) {
+            displayValue = storedValues[prop.key];
           }
           responseString += `- ${ prop.title } (${ prop.key }): ${ displayValue } (${ prop.required ? 'Required' : 'Optional' })\n`;
         });
+
+        for (const property of credentialRead.credentialProperties) {
+          if (renderedProperties.has(property)) continue;
+          const hasValue = Object.hasOwn(credentialRead.values, property) && credentialRead.values[property] !== '';
+          const displayValue = llmAccess === 'full' && hasValue
+            ? credentialRead.values[property]
+            : llmAccess === 'autofill'
+              ? '[VAULT PROTECTED — use vault/autofill tool to fill this]'
+              : '[VAULT PROTECTED]';
+          responseString += `- ${ property } (${ property }): ${ displayValue } (Optional)\n`;
+        }
 
         responseString += `\n`;
       }

@@ -11,6 +11,7 @@ import { VaultBrokerError } from './VaultBrokerError';
 export { VaultBrokerError } from './VaultBrokerError';
 
 import type {
+  BrokerAgentIntegrationCredentialReadResponse,
   BrokerApprovalResponse,
   BrokerExecuteRequest,
   BrokerExecuteResponse,
@@ -36,6 +37,8 @@ import type {
 } from '../../../services/sulla-vault/src/contracts';
 
 export type {
+  BrokerAgentIntegrationCredentialReadRequest,
+  BrokerAgentIntegrationCredentialReadResponse,
   BrokerApprovalResponse,
   BrokerClaims,
   BrokerCredentialRef,
@@ -209,6 +212,18 @@ export class LocalVaultBrokerClient {
   async integrationMetadataForAgent(ctx: ToolExecutionContext, integrationId: string, accountId?: string, signal?: AbortSignal) {
     const { path, input } = LocalVaultBrokerClientSupport.agentMetadataRequest(ctx, integrationId, accountId);
     return (await this.request(path, 'POST', input, signal)).json() as Promise<BrokerIntegrationMetadataResponse>;
+  }
+
+  /** Caller- and account-scoped credential read; Vault decides whether plaintext is allowed. */
+  async integrationCredentialsForAgent(
+    ctx: ToolExecutionContext,
+    integrationId: string,
+    accountId: string,
+    signal?: AbortSignal,
+  ): Promise<BrokerAgentIntegrationCredentialReadResponse> {
+    const { path, input } = LocalVaultBrokerClientSupport.agentCredentialReadRequest(ctx, integrationId, accountId);
+    const response = await this.request(path, 'POST', input, signal);
+    return response.json() as Promise<BrokerAgentIntegrationCredentialReadResponse>;
   }
 
   async setActiveIntegrationAccount(

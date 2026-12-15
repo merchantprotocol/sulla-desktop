@@ -8,7 +8,12 @@
 // Supports multiple accounts per integration via account_id
 
 import { normalizeVaultCredentialValues, type VaultCredentialReadResult } from './vaultCredentialSchema';
-import { usesContainerVaultAuthority, type BrokerIntegrationMetadataResponse, configuredVaultBrokerProvider } from '../../vault-broker';
+import {
+  usesContainerVaultAuthority,
+  type BrokerAgentIntegrationCredentialReadResponse,
+  type BrokerIntegrationMetadataResponse,
+  configuredVaultBrokerProvider,
+} from '../../vault-broker';
 import { IntegrationValueModel } from '../database/models/IntegrationValueModel';
 import { getSelectBoxProvider, type SelectOption } from '../integrations/select_box';
 import type { ToolExecutionContext } from '../tools/executionContext';
@@ -584,6 +589,19 @@ export class IntegrationService {
 
     console.log(`[IntegrationService] Fetched ${ models.length } form values for ${ integrationId }/${ acctId }`);
     return models.map(m => this.modelToValue(m));
+  }
+
+  /** Read values through Vault's caller-scoped policy gate; form/display metadata stays value-free. */
+  async getAgentCredentialValues(
+    integrationId: string,
+    accountId: string,
+    agentContext: ToolExecutionContext,
+  ): Promise<BrokerAgentIntegrationCredentialReadResponse> {
+    this.validateLocalMetadataIds(integrationId, accountId);
+    if (!agentContext || typeof agentContext !== 'object') throw new Error('Verified agent context is required to read integration credentials');
+    if (!usesContainerVaultAuthority()) throw new Error('Agent credential reads require the local Vault authority');
+    return configuredVaultBrokerProvider.requireConfiguredCredentialBroker()
+      .integrationCredentialsForAgent(agentContext, integrationId, accountId);
   }
 
   /**
