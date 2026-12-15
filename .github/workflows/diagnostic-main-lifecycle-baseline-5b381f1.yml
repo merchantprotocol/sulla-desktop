@@ -1,0 +1,97 @@
+# TEST-ONLY diagnostic. Never merge.
+name: diagnostic-main-lifecycle-baseline-5b381f1
+
+on:
+  push:
+    branches:
+      - diagnostic/main-lifecycle-baseline-5b381f1
+
+permissions:
+  contents: read
+
+concurrency:
+  group: diagnostic-main-lifecycle-baseline-5b381f1
+  cancel-in-progress: false
+
+jobs:
+  exact-lifecycle-baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.1-pg16
+        env:
+          POSTGRES_USER: sulla
+          POSTGRES_PASSWORD: sulla-ci
+          POSTGRES_DB: sulla_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U sulla -d sulla_test"
+          --health-interval 2s --health-timeout 2s --health-retries 15
+    env:
+      SULLA_TEST_DATABASE_URL: postgres://sulla:sulla-ci@127.0.0.1:5432/sulla_test
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 5b381f1bb69b356cf3f13cb8a182053f04e476a6
+          fetch-depth: 0
+      - name: Prove pinned source
+        run: |
+          echo "PINNED_SOURCE=$(git rev-parse HEAD)"
+          test "$(git rev-parse HEAD)" = "5b381f1bb69b356cf3f13cb8a182053f04e476a6"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+          cache: yarn
+      - name: Restore exact dependency tree
+        id: dependency-cache
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: agent-tests-${{ runner.os }}-node-${{ hashFiles('yarn.lock') }}
+      - name: Install dependencies on cache miss
+        if: steps.dependency-cache.outputs.cache-hit != 'true'
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+        run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
+      - name: Run five exact lifecycle files
+        id: lifecycle
+        continue-on-error: true
+        env:
+          REPORT: ${{ runner.temp }}/lifecycle-baseline.json
+        run: |
+          yarn vitest run --config vitest.agent.config.mts \
+            pkg/sulla-desktop/agent/tests/Characterization/Agents/ParkedManagerInProcessWake.spec.ts \
+            pkg/sulla-desktop/agent/tests/Characterization/Agents/JobRegistry.spec.ts \
+            pkg/sulla-desktop/agent/tests/Characterization/Agents/DormantWakeReturnSettlement.spec.ts \
+            pkg/sulla-desktop/agent/tests/Characterization/Agents/DelegatedWorkerWaitLifecycle.spec.ts \
+            pkg/sulla-desktop/agent/tests/Characterization/Agents/CompletionDeliverOnce.spec.ts \
+            --reporter=default --reporter=github-actions --reporter=json --outputFile="$REPORT"
+      - name: Print exact selected and failing test names
+        if: always()
+        env:
+          REPORT: ${{ runner.temp }}/lifecycle-baseline.json
+          TEST_OUTCOME: ${{ steps.lifecycle.outcome }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { existsSync, readFileSync } from 'node:fs';
+          if (!existsSync(process.env.REPORT)) {
+            console.error('Vitest JSON report missing');
+            process.exit(1);
+          }
+          const report = JSON.parse(readFileSync(process.env.REPORT, 'utf8'));
+          let selected = 0;
+          let failed = 0;
+          let skipped = 0;
+          for (const file of report.testResults ?? []) {
+            for (const assertion of file.assertionResults ?? []) {
+              selected += 1;
+              const name = [...(assertion.ancestorTitles ?? []), assertion.title].filter(Boolean).join(' > ');
+              console.log(`EXACT_TEST ${assertion.status.toUpperCase()} ${name}`);
+              if (assertion.status === 'failed') failed += 1;
+              if (['pending', 'skipped', 'todo', 'disabled'].includes(assertion.status)) skipped += 1;
+            }
+          }
+          console.log(`EXACT_COUNTS selected=${selected} passed=${selected - failed - skipped} failed=${failed} skipped=${skipped}`);
+          if (process.env.TEST_OUTCOME !== 'success' || failed > 0 || skipped > 0 || selected === 0) process.exit(1);
+          NODE
