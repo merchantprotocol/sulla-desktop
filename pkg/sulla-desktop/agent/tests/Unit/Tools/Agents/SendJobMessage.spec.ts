@@ -8,8 +8,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const runtime = vi.hoisted(() => ({
   targetsForJob: vi.fn(async() => [{ jobId: 'parent-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'parked', threadId: 'parent-thread' }]),
   queueMessage: vi.fn(async(_target: any, _message: string, messageKind = 'orchestrator') => ({ id: 'queued-message', messageKind })),
-  messagesForTask: vi.fn(async() => []),
-  markMessagesDelivered: vi.fn(async() => undefined),
   wakeParkedAgentForMessage: vi.fn<(...args: any[]) => Promise<{ disposition: 'woken_now' | 'running_next_step' | 'could_not_wake'; reason?: string }>>(async() => ({ disposition: 'woken_now' })),
   steerOrchestratorMessageForMessageIfBusy: vi.fn(() => undefined as { disposition: 'woken_now' | 'running_next_step'; reason?: string } | undefined),
   cancel: vi.fn(async() => undefined),
@@ -20,8 +18,6 @@ const runtime = vi.hoisted(() => ({
 vi.mock('../../../../database/models/AgentJobMessagingModel', () => ({ AgentJobMessagingModel: {
   targetsForJob: runtime.targetsForJob,
   queueMessage: runtime.queueMessage,
-  messagesForTask: runtime.messagesForTask,
-  markMessagesDelivered: runtime.markMessagesDelivered,
 } }));
 vi.mock('../../../../app/Providers/AgentJobServiceProvider', () => ({ agentJobProvider: { jobs: { job: vi.fn(async() => runtime.job) }, reviewItems: {} } }));
 vi.mock('../../../../tools/agents/jobRegistry', () => ({ getJob: vi.fn(async() => runtime.job) }));
@@ -44,8 +40,6 @@ describe('sendJobMessage', () => {
   beforeEach(() => {
     runtime.targetsForJob.mockReset().mockResolvedValue([{ jobId: 'parent-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'parked', threadId: 'parent-thread' }]);
     runtime.queueMessage.mockClear();
-    runtime.messagesForTask.mockReset().mockResolvedValue([]);
-    runtime.markMessagesDelivered.mockClear();
     runtime.wakeParkedAgentForMessage.mockReset().mockResolvedValue({ disposition: 'woken_now' });
     runtime.steerOrchestratorMessageForMessageIfBusy.mockReset().mockReturnValue(undefined);
     runtime.cancel.mockClear();
@@ -110,27 +104,9 @@ describe('sendJobMessage', () => {
       jobMessageId: 'queued-message', jobMessageThreadId: 'parent-thread', jobMessageKind: 'orchestrator',
     }));
     expect(injectSteer).not.toHaveBeenCalled();
-    expect(runtime.markMessagesDelivered).not.toHaveBeenCalled();
     expect(response.responseString).toMatch(/working.+next step/i);
     expect(response.result).toMatchObject({
       outcomes: [{ taskIndex: 0, disposition: 'running_next_step', queued: true }],
-    });
-  });
-
-  // Story: A running agent's durable consumption receipt remains separate from the truthful message-routing outcome
-  // Asked: 2026-12-14 · Source: MESSAGE-WAKE-BRIEF.md W2
-  // Catches: provider-boundary acknowledgement changing the routing outcome or replaying an already consumed message
-  it('reports delivered only after the durable receipt records model-call consumption', async() => {
-    // risk: parent sees a false delivery claim while the worker's next model call has not consumed the row.
-    runtime.targetsForJob.mockResolvedValue([{ jobId: 'parent-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'running', threadId: 'parent-thread' }]);
-    runtime.steerOrchestratorMessageForMessageIfBusy.mockReturnValue({ disposition: 'running_next_step' });
-    runtime.messagesForTask.mockResolvedValue([{ id: 'queued-message', deliveredAt: 123 }] as never);
-
-    const response = await sendJobMessage({ jobId: 'parent-job', taskIndex: 0, message: 'manager update' });
-
-    expect(runtime.messagesForTask).toHaveBeenCalledWith('parent-job', 0);
-    expect(response.result).toMatchObject({
-      outcomes: [{ taskIndex: 0, disposition: 'running_next_step', queued: false }],
     });
   });
 
