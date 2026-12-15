@@ -334,12 +334,14 @@ onMounted(async () => {
   await restoreSavedScrollPosition(controller.thread.value.id);
 });
 onActivated(() => {
+  document.addEventListener('visibilitychange', onDocumentVisibilityChange);
   scrollReleaseSaver.attach();
   attachWindowingObservers();
   refreshWindowing();
   void restoreSavedScrollPosition(controller.thread.value.id);
 });
 onDeactivated(() => {
+  document.removeEventListener('visibilitychange', onDocumentVisibilityChange);
   saveScrollPosition(controller.thread.value.id);
   detachWindowingObservers();
   // A kept-alive, detached transcript has no live layout to capture on a later release.
@@ -519,12 +521,19 @@ function onScrollerReady(el: HTMLElement): void {
   if (height <= 0 || height === lastReadyScrollerHeight) return;
   lastReadyScrollerHeight = height;
   const threadId = controller.thread.value.id;
-  if (pendingRestoreThreadId === threadId || scrollMemory.get(threadId)) {
-    pendingRestoreThreadId = threadId;
-    void restoreSavedScrollPosition(threadId);
-  } else if (isFollowingBottom()) {
-    void scrollToBottom();
-  }
+  const restoreEpoch = restoreGeneration;
+  // The scroller's ResizeObserver runs before Vue paints the newly-sized
+  // window. Wait for that render before pinning the virtual window at the end.
+  void nextTick().then(() => {
+    if (scroller.value !== el || el.clientHeight <= 0 || height !== lastReadyScrollerHeight ||
+      threadId !== controller.thread.value.id || restoreEpoch !== restoreGeneration) return;
+    if (pendingRestoreThreadId === threadId || scrollMemory.get(threadId)) {
+      pendingRestoreThreadId = threadId;
+      void restoreSavedScrollPosition(threadId);
+    } else if (isFollowingBottom()) {
+      scrollToBottom();
+    }
+  });
 }
 
 function onDocumentVisibilityChange(): void {
@@ -570,13 +579,13 @@ async function loadPagesUntilAnchor(threadId: string, anchorMessageId: string, g
     activeWindowing().indexOfAnchorMessage(anchorMessageId) === undefined) {
     if (controller.messages.value.some(message => String(message.id) === anchorMessageId)) {
       scrollMemory.forget(threadId);
-      scrollToBottom();
+      void scrollToBottom();
       return;
     }
     if (!controller.hasMoreOlder) {
       historyExhausted = true;
       scrollMemory.forget(threadId);
-      scrollToBottom();
+      void scrollToBottom();
       return;
     }
     if (pagesLoaded >= maxPages || rowsLoaded >= maxRows) break;
@@ -591,7 +600,7 @@ async function loadPagesUntilAnchor(threadId: string, anchorMessageId: string, g
   if (generation === restoreGeneration && controller.thread.value.id === threadId &&
     activeWindowing().indexOfAnchorMessage(anchorMessageId) === undefined) {
     scrollMemory.forget(threadId);
-    scrollToBottom();
+    void scrollToBottom();
   }
 }
 
@@ -625,9 +634,10 @@ async function restoreSavedScrollPosition(threadId: string): Promise<void> {
   }
 }
 
-async function scrollToBottom(): Promise<void> {
-  await followToBottom();
-  refreshWindowing();
+function scrollToBottom(): void {
+  void followToBottom();
+  const el = scroller.value;
+  if (el?.clientHeight) activeWindowing().pinWindowToEnd(el);
 }
 
 function registerStandardRow(id: string, element: unknown): void {
