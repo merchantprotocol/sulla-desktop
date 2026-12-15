@@ -11,6 +11,10 @@ import path from 'path';
 import { DirectorySizeSampler } from './DirectorySizeSampler';
 import { FileWriteMonitor } from './FileWriteMonitor';
 import { RecorderLog } from './RecorderLog';
+import type { GuestMemoryReader, WakeMemorySnapshot } from '@pkg/backend/sullaRuntime/GuestMemoryReader';
+
+type WakeTrigger = 'resume' | 'unlock';
+type SampleTrigger = 'launch' | 'resume' | 'unlock' | 'resume+unlock' | 'interval';
 
 type PowerMonitorPort = Pick<Electron.PowerMonitor, 'on' | 'removeListener'>;
 
@@ -93,6 +97,7 @@ export class ResourceRecorder {
   private readonly normalSamplingMs = 15_000;
   private readonly fastSamplingDurationMs = 2 * 60_000;
   private readonly writeSummaryDurationMs = 5 * 60_000;
+  private readonly wakeProbeDurationMs = 3 * 60_000;
   // Directory trees are walked at most once a minute and never in the fast window.
   private readonly directorySampleIntervalMs = 60_000;
   private readonly pressureSampleIntervalMs = 60_000;
@@ -118,11 +123,15 @@ export class ResourceRecorder {
   private started = false;
   private sampleInProgress = false;
   private fastSamplingUntil = 0;
+  private wakeProbeUntil = 0;
   private writeSummaryUntil = 0;
   private nextWriteSummaryAt = 0;
   private writeSummaryWindowStart = 0;
   private lastSampleStartedAt = 0;
   private previousFsCounters: { fsRead: number; fsWrite: number } | null = null;
+  private wakeProbeAbortController: AbortController | null = null;
+  private readonly pendingWakeTriggers = new Set<WakeTrigger>();
+  private getGuestMemoryReader: () => GuestMemoryReader | null = () => null;
 
   constructor(
     private readonly app: AppMetricsPort,
@@ -140,6 +149,11 @@ export class ResourceRecorder {
     private readonly now: () => number = Date.now,
     private readonly directorySizes: DirectorySizeSampler = new DirectorySizeSampler(filesystem.promises, 5_000, 2),
   ) {}
+
+  /** Bind the backend service late; the wake recorder is constructed before the backend. */
+  setGuestMemoryReaderGetter(getter: () => GuestMemoryReader | null): void {
+    this.getGuestMemoryReader = getter;
+  }
 
   adoptEarlyWriteMonitor(monitor: FileWriteMonitor | null, initialUsage: ProcessUsageSnapshot | null): void {
     this.writeMonitor = monitor;
@@ -191,7 +205,7 @@ export class ResourceRecorder {
     this.powerMonitor.on('resume', this.onResume);
     this.powerMonitor.on('lock-screen', this.onLock);
     this.powerMonitor.on('unlock-screen', this.onUnlock);
-    void this.captureSample('launch').finally(() => this.scheduleNextSample());
+    this.requestSample('launch');
   }
 
   stop(): void {
@@ -202,8 +216,10 @@ export class ResourceRecorder {
       return;
     }
     this.started = false;
-    if (this.sampleTimer) clearTimeout(this.sampleTimer);
-    this.sampleTimer = null;
+    this.wakeProbeUntil = 0;
+    this.pendingWakeTriggers.clear();
+    this.abortWakeProbe();
+    this.clearSampleTimer();
     this.powerMonitor.removeListener('suspend', this.onSuspend);
     this.powerMonitor.removeListener('resume', this.onResume);
     this.powerMonitor.removeListener('lock-screen', this.onLock);
@@ -220,6 +236,10 @@ export class ResourceRecorder {
     if (!this.started || !this.log) return;
     this.log.write({ event: 'power_event', powerEvent: 'suspend' });
     this.log.flush();
+    this.wakeProbeUntil = 0;
+    this.pendingWakeTriggers.clear();
+    this.abortWakeProbe();
+    this.clearSampleTimer();
   };
 
   private readonly onResume = (): void => {
@@ -227,9 +247,9 @@ export class ResourceRecorder {
     const now = this.now();
     this.log.write({ event: 'power_event', powerEvent: 'resume' });
     this.beginBurstWindow(now);
-    if (this.sampleTimer) clearTimeout(this.sampleTimer);
-    this.sampleTimer = null;
-    void this.captureSample('resume').finally(() => this.scheduleNextSample());
+    this.beginWakeProbeWindow(now);
+    this.clearSampleTimer();
+    this.requestSample('resume');
   };
 
   private readonly onLock = (): void => {
@@ -237,7 +257,12 @@ export class ResourceRecorder {
   };
 
   private readonly onUnlock = (): void => {
-    if (this.started) this.log?.write({ event: 'power_event', powerEvent: 'unlock-screen' });
+    if (!this.started || !this.log) return;
+    const now = this.now();
+    this.log.write({ event: 'power_event', powerEvent: 'unlock-screen' });
+    this.beginWakeProbeWindow(now);
+    this.clearSampleTimer();
+    this.requestSample('unlock');
   };
 
   private beginBurstWindow(now: number): void {
@@ -248,23 +273,78 @@ export class ResourceRecorder {
     this.writeMonitor?.resetMinuteTotals();
   }
 
+  private beginWakeProbeWindow(now: number): void {
+    this.wakeProbeUntil = Math.max(this.wakeProbeUntil, now + this.wakeProbeDurationMs);
+  }
+
   private disabledByEnvironment(): boolean {
     const value = process.env.SULLA_RESOURCE_RECORDER?.trim().toLowerCase();
     return value === '0' || value === 'false' || value === 'off';
   }
 
   private scheduleNextSample(): void {
-    if (!this.started || this.sampleTimer) return;
+    if (!this.started || this.sampleTimer || this.sampleInProgress) return;
     const now = this.now();
-    const interval = now < this.fastSamplingUntil ? this.fastSamplingMs : this.normalSamplingMs;
+    const interval = this.samplingIntervalMs(now);
     const dueAt = this.lastSampleStartedAt + interval;
     this.sampleTimer = setTimeout(() => {
       this.sampleTimer = null;
-      void this.captureSample('interval').finally(() => this.scheduleNextSample());
+      this.requestSample('interval');
     }, Math.max(0, dueAt - now));
   }
 
-  private async captureSample(trigger: 'launch' | 'resume' | 'interval'): Promise<void> {
+  private requestSample(trigger: SampleTrigger): void {
+    if (!this.started || !this.log) return;
+    if (this.sampleInProgress) {
+      if (trigger === 'resume' || trigger === 'unlock') this.pendingWakeTriggers.add(trigger);
+      else if (trigger === 'resume+unlock') {
+        this.pendingWakeTriggers.add('resume');
+        this.pendingWakeTriggers.add('unlock');
+      }
+      return;
+    }
+    void this.captureSample(trigger);
+  }
+
+  private samplingIntervalMs(now: number): number {
+    return now < this.fastSamplingUntil || now < this.wakeProbeUntil ? this.fastSamplingMs : this.normalSamplingMs;
+  }
+
+  private clearSampleTimer(): void {
+    if (this.sampleTimer) clearTimeout(this.sampleTimer);
+    this.sampleTimer = null;
+  }
+
+  private abortWakeProbe(): void {
+    this.wakeProbeAbortController?.abort();
+  }
+
+  private async captureWakeMemory(): Promise<WakeMemorySnapshot | null> {
+    if (!this.started || this.now() >= this.wakeProbeUntil || this.wakeProbeAbortController) return null;
+    const controller = new AbortController();
+    this.wakeProbeAbortController = controller;
+    try {
+      const reader = this.getGuestMemoryReader();
+      if (!reader) {
+        return {
+          guestMemory: { status: 'unavailable', reason: 'reader_unavailable' },
+          hostTopProcesses: { status: 'unavailable', reason: 'reader_unavailable', processes: [] },
+        };
+      }
+      const snapshot = await reader.read(controller.signal);
+      return controller.signal.aborted ? null : snapshot;
+    } catch {
+      if (controller.signal.aborted) return null;
+      return {
+        guestMemory: { status: 'unavailable', reason: 'probe_failed' },
+        hostTopProcesses: { status: 'unavailable', reason: 'probe_failed', processes: [] },
+      };
+    } finally {
+      if (this.wakeProbeAbortController === controller) this.wakeProbeAbortController = null;
+    }
+  }
+
+  private async captureSample(trigger: SampleTrigger): Promise<void> {
     if (!this.started || !this.log || this.sampleInProgress) return;
     this.sampleInProgress = true;
     const sampledAt = this.now();
@@ -281,8 +361,11 @@ export class ResourceRecorder {
       const allocationGrowth = this.knownAllocatedGrowth(fileSizes, directoryAllocations);
       const writeWindow = this.observeWriteSample(sampledAt, resourceUsage?.fsWriteBytes ?? 0, allocationGrowth, writeAttribution);
       const runtimeChildPid = this.readRuntimePid();
-      const vmProcesses = await this.readVmProcesses(runtimeChildPid);
-      const systemPressure = await this.readSystemPressure(sampledAt);
+      const [vmProcesses, systemPressure, wakeMemory] = await Promise.all([
+        this.readVmProcesses(runtimeChildPid),
+        this.readSystemPressure(sampledAt),
+        this.captureWakeMemory(),
+      ]);
       const webContentsByType = this.readWebContentsCounts();
       if (!this.started || !this.log) return;
       await this.captureUnattributedWriteBurst(writeWindow, runtimeChildPid, sampledAt);
@@ -291,7 +374,7 @@ export class ResourceRecorder {
         trigger,
         sampleStartedAt: new Date(sampledAt).toISOString(),
         pid: this.nodeProcess.pid,
-        sampleIntervalMs: sampledAt < this.fastSamplingUntil ? this.fastSamplingMs : this.normalSamplingMs,
+        sampleIntervalMs: this.samplingIntervalMs(sampledAt),
         appProcesses,
         mainProcess: {
           memoryBytes: {
@@ -318,6 +401,7 @@ export class ResourceRecorder {
         },
         fileSizes,
         directoryAllocations,
+        ...(wakeMemory ? { wakeMemory } : {}),
       });
       if (topPathsRecord) this.log.write(topPathsRecord);
       this.log.flushIfDue();
@@ -325,6 +409,18 @@ export class ResourceRecorder {
       this.log?.write({ event: 'sample_error', trigger, reason: 'resource_snapshot_unavailable' });
     } finally {
       this.sampleInProgress = false;
+      if (!this.started || !this.log) {
+        this.pendingWakeTriggers.clear();
+        return;
+      }
+      if (this.pendingWakeTriggers.size) {
+        const pendingTriggers = [...this.pendingWakeTriggers];
+        this.pendingWakeTriggers.clear();
+        const pendingTrigger: SampleTrigger = pendingTriggers.length > 1 ? 'resume+unlock' : pendingTriggers[0] as WakeTrigger;
+        void this.captureSample(pendingTrigger);
+      } else {
+        this.scheduleNextSample();
+      }
     }
   }
 
