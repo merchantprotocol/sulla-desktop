@@ -880,6 +880,7 @@ dbDescribe('parked manager wake, replay and restart lifecycle (real Postgres)', 
     );
     const service = Object.create(actual.BackendGraphWebSocketService.prototype) as any;
     service.completionWakeFlights = new Map();
+    service.completionWakeSettlements = new Set();
     service.recoveryAbort = new AbortController();
     let attempts = 0;
     service.dispatchCompletionWakeBatch = vi.fn(async() => {
