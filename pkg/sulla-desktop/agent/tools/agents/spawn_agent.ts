@@ -117,7 +117,7 @@ interface SpawnTask {
   label?:     string;
   /** Optional legacy task correlation id. */
   projectTaskId?: string;
-  /** Existing worktree to clone into the container job's retained workspace. */
+  /** Clean Git checkout inside the live caller container; never a VM /mnt/worktrees path. */
   workspacePath?: string;
   /** What the child must return. Omit for the default {status, summary, output}. */
   contract?:   unknown;
@@ -241,11 +241,11 @@ export class SpawnAgentWorker extends BaseTool {
     this.terminalErrors = terminalErrors;
   }
 
-  private async operationalSnapshot(workspacePath: string | undefined, state: unknown): Promise<{
+  private async operationalSnapshot(workspacePath: string | undefined, state: unknown, containerWorkspace = false): Promise<{
     branch?: string;
     lastState: ReturnType<AgentTaskLastStateSnapshot['capture']>;
   }> {
-    const branch = await this.workspaceInspector.branch(workspacePath);
+    const branch = containerWorkspace ? undefined : await this.workspaceInspector.branch(workspacePath);
     return { ...(branch ? { branch } : {}), lastState: this.lastStateSnapshot.capture(state) };
   }
 
@@ -703,7 +703,12 @@ export class SpawnAgentWorker extends BaseTool {
     const parentThreadId: string | undefined = (this.state as any)?.metadata?.threadId;
     const parentAgentId = resolveAgentIdentity((this.state as any)?.metadata) || undefined;
     const contracts: AgentContractSpec[] = tasks.map(task => normalizeContract(task.contract));
-    const workspaceBranches = await Promise.all(tasks.map(task => this.workspaceInspector.branch(task.workspacePath)));
+    const workspaceBranches = await Promise.all(tasks.map(async task => {
+      const selector = taskAgentSelector(task);
+      const definition = selector ? await agentDefinitionService.findBySlug(selector) : null;
+      const location = effectiveAgentRunLocation(String(task.runLocation ?? definition?.run_location ?? DEFAULT_AGENT_RUN_LOCATION));
+      return location === 'container' ? undefined : this.workspaceInspector.branch(task.workspacePath);
+    }));
     const jobTasks: AgentJobTask[] = tasks.map((task, index) => {
       const agentId = taskAgentSelector(task) || parentChannel;
       return {
@@ -782,6 +787,7 @@ export class SpawnAgentWorker extends BaseTool {
 
       let subStateRef: any;
       let containerLifecycle: ParkedContainerLifecycle | undefined;
+      let runLocation: 'vm' | 'container' = 'container';
       let taskResult: AgentJobResult | undefined;
       const returnedTask = async() => {
         if (!activityJobId) return undefined;
@@ -909,7 +915,9 @@ export class SpawnAgentWorker extends BaseTool {
           if (!active.includes(threadId)) active.push(threadId);
         }
 
-        const runLocation = effectiveAgentRunLocation(String(subState.metadata.agent?.runLocation ?? DEFAULT_AGENT_RUN_LOCATION));
+        runLocation = effectiveAgentRunLocation(String(subState.metadata.agent?.runLocation ?? DEFAULT_AGENT_RUN_LOCATION)) === 'vm'
+          ? 'vm'
+          : 'container';
         if (runLocation === 'container') {
           const { modelRouter } = await import('../../languagemodels/modelRouter');
           const { effectiveModelChoice } = await import('../../languagemodels/threadModelChoice');
@@ -919,7 +927,7 @@ export class SpawnAgentWorker extends BaseTool {
           if (!activityJobId) throw new Error('Container agents require a durable job identity');
           const promptMessage = subState.messages[subState.messages.length - 1];
           if (typeof promptMessage?.content === 'string') {
-            promptMessage.content += '\n\n[Container workspace] Agent-local file, shell, and Git work runs in the bounded job workspace shown by pwd. The workspace survives container exit; the container itself is removed when this job ends.';
+            promptMessage.content += '\n\n[Container workspace] Agent-local file, shell, and Git work runs in this container. Save important work to Sulla Files or a pushed GitHub branch; local workspace and provider homes may be removed with the container.';
           }
           const { createAgentContainerLifecycle } = await import('../../services/AgentContainerLauncher');
           const { delegatedThreadPersistenceKey } = await import('../../services/DelegatedContainerKey');
@@ -937,9 +945,9 @@ export class SpawnAgentWorker extends BaseTool {
               workspacePath:  task.workspacePath,
               state: subState,
               signal: combined?.signal ?? taskAbortSignal,
-              // A scheduled wait may exceed the container idle limit. Its
-              // replacement resumes the same retained workspace and home;
-              // the first launch of each task starts fresh.
+              // A scheduled wait may exceed the container idle limit. Resume
+              // the exact retained container when it still exists; if cleanup
+              // removed it, recover only from Files or the pushed Git branch.
               recoverExistingWorkspace,
               persistenceKey: delegatedThreadPersistenceKey(threadId),
             });
@@ -953,7 +961,7 @@ export class SpawnAgentWorker extends BaseTool {
         const executeGraph = async() => {
           if (agentExecutionReadiness.active) await agentExecutionReadiness.wait(combined?.signal ?? taskAbortSignal);
           const result = containerLifecycle ? await containerLifecycle.execute(() => graph.execute(subState)) : await graph.execute(subState);
-          if (activityJobId) await updateJobTask(activityJobId, index, await this.operationalSnapshot(task.workspacePath, result));
+          if (activityJobId) await updateJobTask(activityJobId, index, await this.operationalSnapshot(task.workspacePath, result, runLocation === 'container'));
           if ((agentExecutionReadiness.draining || subState.metadata.runtimeInterrupted) && !await returnedTask()) throw Object.assign(executionAbort(), { runtimeInterrupted: true });
           return result;
         };
@@ -1077,7 +1085,7 @@ export class SpawnAgentWorker extends BaseTool {
         });
         if (activityJobId) {
           await updateJobTask(activityJobId, index, {
-            status: taskResult.status, threadId, finishedAt: Date.now(), ...await this.operationalSnapshot(task.workspacePath, finalState),
+            status: taskResult.status, threadId, finishedAt: Date.now(), ...await this.operationalSnapshot(task.workspacePath, finalState, runLocation === 'container'),
           });
           await emitSubAgentExchange(parentChannel, parentThreadId, {
             direction: 'from_agent',
@@ -1103,7 +1111,7 @@ export class SpawnAgentWorker extends BaseTool {
           if (activityJobId) {
             await updateJobTask(activityJobId, index, {
               status: taskResult.status, threadId, finishedAt: Date.now(),
-              ...(subStateRef ? await this.operationalSnapshot(task.workspacePath, subStateRef) : {}),
+              ...(subStateRef ? await this.operationalSnapshot(task.workspacePath, subStateRef, runLocation === 'container') : {}),
             });
           }
           return taskResult;
@@ -1124,7 +1132,7 @@ export class SpawnAgentWorker extends BaseTool {
         if (activityJobId) {
           await updateJobTask(activityJobId, index, {
             status: stopped ? 'stopped' : 'error', threadId, finishedAt: Date.now(),
-            ...(subStateRef ? await this.operationalSnapshot(task.workspacePath, subStateRef) : {}),
+            ...(subStateRef ? await this.operationalSnapshot(task.workspacePath, subStateRef, runLocation === 'container') : {}),
           });
           await emitSubAgentExchange(parentChannel, parentThreadId, {
             direction: 'from_agent',

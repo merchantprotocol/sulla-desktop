@@ -5,6 +5,7 @@
 
 import crypto from 'node:crypto';
 
+import { AgentContainerMountCompatibilityError, AgentContainerWorkspacePolicy } from './AgentContainerWorkspacePolicy';
 import { AgentProviderWorkspaceResolver } from './AgentProviderWorkspace';
 
 import type { ContainerRuntimeDriver } from '@pkg/runtime/containerRuntime';
@@ -54,11 +55,13 @@ export class AgentContainerWorkspaceRecovery {
   constructor(
     private readonly runtime: ContainerRuntimeDriver,
     private readonly workspaceResolver = new AgentProviderWorkspaceResolver(),
+    private readonly workspacePolicy = new AgentContainerWorkspacePolicy(),
   ) {}
 
   async find(identity: RetainedAgentContainerIdentity): Promise<RetainedAgentContainer | undefined> {
     const entries = await this.runtime.list('com.sulla.workload=agent');
     const candidates: RetainedAgentContainer[] = [];
+    const unsupported: Array<{ details: any }> = [];
     for (const entry of entries) {
       const listedId = entry.ID ?? entry.Id;
       if (!listedId) continue;
@@ -70,36 +73,64 @@ export class AgentContainerWorkspaceRecovery {
         throw error;
       }
       const labels = details?.Config?.Labels ?? {};
-      if (labels['com.sulla.workload'] !== 'agent' || labels['com.sulla.launch-kind'] !== identity.launchKind ||
-        labels['com.sulla.workspace-mode'] !== 'container-local-v1' || labels['com.sulla.job-id'] !== identity.jobId ||
-        labels['com.sulla.task-index'] !== String(identity.taskIndex) || !labels['com.sulla.capability-jti'] ||
-        labels['com.sulla.thread-id'] !== identity.threadId || labels['com.sulla.subject'] !== identity.subject ||
-        labels['com.sulla.device-id'] !== identity.deviceId ||
-        (identity.agentId && labels['com.sulla.agent-id'] !== identity.agentId) ||
-        (labels['com.sulla.org-id'] ?? '') !== (identity.orgId ?? '')) continue;
+      if (!this.matchesIdentity(labels, identity)) continue;
+
+      const name = details.Name?.replace(/^\//, '') ?? entry.Names;
+      if (!name) continue;
+      if (details?.State?.Running === true || details?.State?.Status === 'running' || details?.State?.Restarting === true) {
+        throw new AgentContainerAlreadyRunningError(name);
+      }
+      if (labels['com.sulla.workspace-mode'] !== 'container-local-v1') {
+        unsupported.push({ details });
+        continue;
+      }
+
+      try {
+        this.workspacePolicy.assertContainerMounts(details);
+      } catch (error) {
+        if (!(error instanceof AgentContainerMountCompatibilityError)) throw error;
+        unsupported.push({ details });
+        continue;
+      }
 
       const workingDir = details?.Config?.WorkingDir ?? '';
       try {
         this.workspaceResolver.containerLocalPathFromInventory(workingDir);
       } catch {
+        unsupported.push({ details });
         continue;
       }
       const mountedWorkspace = details?.Mounts?.some((mount: any) => {
         const destination = mount.Destination ?? '';
         return destination === workingDir || workingDir.startsWith(`${ destination }/`) || destination.startsWith(`${ workingDir }/`);
       });
-      if (mountedWorkspace) continue;
+      if (mountedWorkspace) {
+        unsupported.push({ details });
+        continue;
+      }
 
-      const name = details.Name?.replace(/^\//, '') ?? entry.Names;
-      if (!name) continue;
       candidates.push({ id: details.Id ?? listedId, name, capabilityJti: labels['com.sulla.capability-jti'], details });
     }
 
     const running = candidates.find(candidate => candidate.details?.State?.Running === true || candidate.details?.State?.Status === 'running');
     if (running) throw new AgentContainerAlreadyRunningError(running.name);
-    return candidates
+    const retained = candidates
       .filter(candidate => candidate.details?.State?.Running === false && candidate.details?.State?.Status === 'exited' && candidate.details?.State?.Restarting !== true)
       .sort((left, right) => String(right.details?.Created ?? '').localeCompare(String(left.details?.Created ?? '')))[0];
+    const newestUnsupported = unsupported.sort((left, right) => String(right.details?.Created ?? '').localeCompare(String(left.details?.Created ?? '')))[0];
+    if (newestUnsupported && (!retained || String(newestUnsupported.details?.Created ?? '') >= String(retained.details?.Created ?? ''))) {
+      throw new AgentContainerMountCompatibilityError('/workspace', 'the newest matching retained container uses an unsupported mount or workspace layout; it remains untouched');
+    }
+    return retained;
+  }
+
+  private matchesIdentity(labels: Record<string, string>, identity: RetainedAgentContainerIdentity): boolean {
+    return labels['com.sulla.workload'] === 'agent' && labels['com.sulla.launch-kind'] === identity.launchKind &&
+      labels['com.sulla.job-id'] === identity.jobId && labels['com.sulla.task-index'] === String(identity.taskIndex) &&
+      Boolean(labels['com.sulla.capability-jti']) && labels['com.sulla.thread-id'] === identity.threadId &&
+      labels['com.sulla.subject'] === identity.subject && labels['com.sulla.device-id'] === identity.deviceId &&
+      (!identity.agentId || labels['com.sulla.agent-id'] === identity.agentId) &&
+      (labels['com.sulla.org-id'] ?? '') === (identity.orgId ?? '');
   }
 
   async findForResume(

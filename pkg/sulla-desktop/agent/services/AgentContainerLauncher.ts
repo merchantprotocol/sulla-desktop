@@ -19,7 +19,7 @@ import {
   GuestProviderWorkspaceMarkerStore,
   ProviderWorkspaceSessionDetector,
 } from './AgentProviderWorkspace';
-import { AgentContainerWorkspacePolicy } from './AgentContainerWorkspacePolicy';
+import { AgentContainerMountCompatibilityError, AgentContainerWorkspacePolicy } from './AgentContainerWorkspacePolicy';
 import { AgentContainerAlreadyRunningError, AgentContainerNameGenerator, AgentContainerWorkspaceRecovery, type RetainedAgentContainer } from './AgentContainerWorkspaceRecovery';
 import { probeAgentMcpHost, retryIdempotent, STARTUP_RETRY_DELAYS_MS } from './AgentContainerStartupRetry';
 import { currentAgentContainerRuntime, registerAgentContainerRuntime, withAgentContainerRuntime, type AgentContainerRuntimeBinding, type AgentContainerRuntimeSupervisor } from './AgentContainerRuntimeRegistry';
@@ -274,7 +274,7 @@ export interface AgentContainerRun {
   providerCliSnapshot?: ProviderCliSnapshot;
   prompt:         string;
   instructions:   string;
-  /** Explicit existing worktree used only to seed this job's isolated clone. */
+  /** Clean Git checkout inside the live caller container; VM worktree paths are rejected. */
   workspacePath?: string;
   /** True when this execution is a wake of an existing task rather than its first launch. */
   recoverExistingWorkspace?: boolean;
@@ -312,7 +312,7 @@ export interface AgentContainerLifecycle {
 
 export type AgentContainerLifecycleRun = Omit<AgentContainerRun, 'prompt' | 'instructions'> & {
   kind: 'chat' | 'delegated';
-  /** Stable key for long-lived chat state. Workspace and provider homes survive container reaping. */
+  /** Stable key for app-owned workspace metadata; mutable provider homes stay in the container. */
   persistenceKey?: string;
   /** Old container identity used for delegated conversations before job-scoped WebSocket launches. */
   legacyConversationJobId?: string;
@@ -824,7 +824,7 @@ exit 1`;
       '--label', `${ HOST_RELAY_VERSION_LABEL }=${ bridgeVersion }`,
       '--label', 'com.docker.compose.project=sulla',
       '--label', 'com.docker.compose.service=host-relay', ...healthArgs,
-      '--network', AGENT_NETWORK, ...(nativeRuntime ? [] : ['--volume', '/run/sulla-host-relay:/run/sulla-host-relay']),
+      '--network', AGENT_NETWORK, ...(nativeRuntime ? [] : ['--volume', '/run/sulla-host-relay:/run/sulla-host-relay:ro']),
       '--entrypoint', 'node', image, '-e', bridge]);
   } catch (error) {
     // Another Desktop process (or a stale one) may have created the relay
@@ -1554,6 +1554,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
           WORKSPACE_RECOVERY_NOTICE,
         );
       } catch (error) {
+        if (error instanceof AgentContainerMountCompatibilityError) throw error;
         const detail = error instanceof Error ? `${ error.name }: ${ error.message }` : String(error);
         if (error instanceof AgentContainerAlreadyRunningError) {
           log.warn(`[AgentContainer] Workspace resume rejected because its matching container is running: ${ detail }`);
@@ -1593,7 +1594,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     const dirsTask = phase('dirs', async() => {
       if (!stableKey) {
         return {
-          workspace: AgentContainerWorkspacePolicy.WORKSPACE_ROOT, claudeHome: undefined, codexHome: undefined, antigravityHome: undefined, persistentRoot: undefined,
+          workspace: AgentContainerWorkspacePolicy.WORKSPACE_ROOT, persistentRoot: undefined,
         };
       }
       // Touch first: `install -d` alone leaves the tree's mtimes old, so a racing prune sweep could delete it.
@@ -1603,13 +1604,10 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
           .touch(stableKey)
           .catch(error => log.warn(`[AgentContainer] ${ containerName } workspace launch lease failed: ${ (error as Error)?.message ?? String(error) }`));
       }
-      const [persistentRoot, , claudeHome, codexHome, antigravityHome] = await ensureGuestRuntimeDirectories(
-        GUEST_CONVERSATIONS_ROOT,
-        [stableKey, `${ stableKey }/home`, `${ stableKey }/home/claude`, `${ stableKey }/home/codex`, `${ stableKey }/home/antigravity`],
-      );
+      const [persistentRoot] = await ensureGuestRuntimeDirectories(GUEST_CONVERSATIONS_ROOT, [stableKey]);
       // Keep the historical in-container pathname, but do not create a matching
       // VM workspace directory or bind it into this container.
-      return { workspace: path.posix.join(persistentRoot, 'workspace'), claudeHome, codexHome, antigravityHome, persistentRoot };
+      return { workspace: path.posix.join(persistentRoot, 'workspace'), persistentRoot };
     });
     const memorySeedMount = retainedContainer?.details?.Mounts?.find((mount: any) => mount.Destination === '/opt/sulla-memory-seed')?.Source;
     const memorySeedTask = phase('memorySeed', () => memorySeedMount
@@ -1690,9 +1688,6 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       `${ secretDir }:/run/secrets/sulla-agent:ro`,
       providerFiles.bindMount,
       `${ memorySeedPath }:/opt/sulla-memory-seed:ro`,
-      ...(dirs.claudeHome ? [`${ dirs.claudeHome }:/home/sulla/.claude:rw`] : []),
-      ...(dirs.codexHome ? [`${ dirs.codexHome }:/home/sulla/.codex:rw`] : []),
-      ...(dirs.antigravityHome ? [`${ dirs.antigravityHome }:${ ANTIGRAVITY_CONTAINER_GEMINI_DIR }:rw`] : []),
       ...(antigravityBinDir ? [`${ antigravityBinDir }:${ ANTIGRAVITY_CONTAINER_BIN_DIR }:ro`] : []),
       ...sullaFilesGuestBinds(),
       ...egress.binds,
@@ -1734,7 +1729,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
         extraHosts:  [`host.sulla.internal:${ SULLA_RUNTIME_HOST_GATEWAY }`],
         workingDir:  providerWorkspace,
         user:        `${ identity.uid }:${ identity.gid }`,
-        tmpfs:       dirs.persistentRoot ? undefined : {
+        tmpfs:       {
           '/home/sulla/.claude': `rw,uid=${ identity.uid },gid=${ identity.gid },mode=0700`,
           '/home/sulla/.codex':  `rw,uid=${ identity.uid },gid=${ identity.gid },mode=0700`,
           [ANTIGRAVITY_CONTAINER_GEMINI_DIR]: `rw,uid=${ identity.uid },gid=${ identity.gid },mode=0700`,
@@ -1744,6 +1739,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
         oomScoreAdj: AGENT_OOM_SCORE_ADJ,
       }))));
     }
+    if (!retainedContainer) workspacePolicy.assertContainerMounts(await runtime.inspect(containerId!));
     await Promise.all([
       phase('filesActor', () => registerSullaFilesActor(containerId!, agentId, run.jobId)),
       phase('network', () => connectServiceNetwork(containerName)),
@@ -1751,6 +1747,10 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     const startWorker = () => phase('start', () => retryIdempotent(async() => {
       if (retainedContainer) await workspaceRecovery.start(retainedContainer);
       else await runtime.start(containerId!);
+    }, STARTUP_RETRY_DELAYS_MS, 'agent container start', message => log.warn(`[AgentContainer] ${ message }`)));
+    const startAndValidateWorker = async() => {
+      await startWorker();
+      workspacePolicy.assertContainerMounts(await runtime.inspect(containerId!));
       liveAgentContainerNames.add(containerName);
       if (dirs.persistentRoot) {
         gitStateTarget = {
@@ -1762,10 +1762,10 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
           persistenceKind: persistence?.kind ?? null,
         };
       }
-    }, STARTUP_RETRY_DELAYS_MS, 'agent container start', message => log.warn(`[AgentContainer] ${ message }`)));
+    };
     const workspaceSeedSource = !retainedContainer && !run.recoverExistingWorkspace ? run.workspacePath : undefined;
     await workspaceSeeder.startWithSeed(
-      containerId!, providerWorkspace, identity, startWorker,
+      containerId!, providerWorkspace, identity, startAndValidateWorker,
       workspaceSeedSource,
       workspaceSourceBinding, run.jobId, Boolean(retainedContainer),
     );
@@ -2076,6 +2076,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
         }, run.state.messages as Array<{ role?: string; content?: unknown }>,
         WORKSPACE_RECOVERY_NOTICE);
       } catch (error) {
+        if (error instanceof AgentContainerMountCompatibilityError) throw error;
         if (error instanceof AgentContainerAlreadyRunningError) throw error;
         const detail = error instanceof Error ? `${ error.name }: ${ error.message }` : String(error);
         workspaceRecoveryInventoryFailed = true;
@@ -2120,7 +2121,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       ? { binds: [], env: {}, caPresent: retainedContainer.details.Config?.Labels?.['sulla.threat-proxy.ca'] === 'present' }
       : await prepareAgentEgress();
     const binds = [
-      `${ secretDir }:/run/secrets/sulla-agent:rw`,
+      `${ secretDir }:/run/secrets/sulla-agent:ro`,
       `${ memorySeedPath }:/opt/sulla-memory-seed:ro`,
       ...sullaFilesGuestBinds(),
       ...egress.binds,
@@ -2155,6 +2156,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
         tmpfs:       {
           '/home/sulla/.claude': `rw,uid=${ identity.uid },gid=${ identity.gid },mode=0700`,
           '/home/sulla/.codex':  `rw,uid=${ identity.uid },gid=${ identity.gid },mode=0700`,
+          [ANTIGRAVITY_CONTAINER_GEMINI_DIR]: `rw,uid=${ identity.uid },gid=${ identity.gid },mode=0700`,
         },
         memoryLimit: MEMORY,
         cpuLimit:    CPUS,
@@ -2162,6 +2164,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       })));
     }
     const startedContainerId = containerId!;
+    if (!retainedContainer) workspacePolicy.assertContainerMounts(await runtime.inspect(startedContainerId));
     await registerSullaFilesActor(startedContainerId, metadata.agentId ?? run.state.metadata.wsChannel, run.jobId);
     await connectServiceNetwork(containerName);
     const binding = { ...toolBinding, workspacePath };
@@ -2172,6 +2175,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       async() => {
         if (retainedContainer) await workspaceRecovery.start(retainedContainer);
         else await runtime.start(startedContainerId);
+        workspacePolicy.assertContainerMounts(await runtime.inspect(startedContainerId));
         liveAgentContainerNames.add(containerName);
       },
       workspaceSeedSource,
