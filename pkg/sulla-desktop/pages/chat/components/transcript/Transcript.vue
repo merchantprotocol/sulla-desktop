@@ -523,7 +523,7 @@ function onScrollerReady(el: HTMLElement): void {
   const threadId = controller.thread.value.id;
   const restoreEpoch = restoreGeneration;
   // The scroller's ResizeObserver runs before Vue paints the newly-sized
-  // window. Wait for that render before the bottom follow remeasures it.
+  // window. Wait for that render before pinning the virtual window at the end.
   void nextTick().then(() => {
     if (scroller.value !== el || el.clientHeight <= 0 || height !== lastReadyScrollerHeight ||
       threadId !== controller.thread.value.id || restoreEpoch !== restoreGeneration) return;
@@ -636,7 +636,8 @@ async function restoreSavedScrollPosition(threadId: string): Promise<void> {
 
 function scrollToBottom(): void {
   void followToBottom();
-  refreshWindowing();
+  const el = scroller.value;
+  if (el?.clientHeight) activeWindowing().pinWindowToEnd(el);
 }
 
 function registerStandardRow(id: string, element: unknown): void {

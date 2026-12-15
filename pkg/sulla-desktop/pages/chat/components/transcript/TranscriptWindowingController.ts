@@ -107,6 +107,20 @@ export class TranscriptWindowingController<T> {
     if (scroller === this.observedScroller) this.notifyScrollerReady(scroller);
   }
 
+  /** Pin the virtual window to the newest rows without trusting a stale DOM position. */
+  pinWindowToEnd(scroller: HTMLElement): void {
+    const previousHeight = this.viewportHeight;
+    const previousStart = this.visibleStart;
+    const previousEnd = this.visibleEnd;
+    this.viewportHeight = Math.max(1, scroller.clientHeight);
+    this.viewportStart = Math.max(0, this.totalHeight() - this.viewportHeight);
+    this.updateRange();
+    if (previousHeight !== this.viewportHeight || previousStart !== this.visibleStart ||
+      previousEnd !== this.visibleEnd) {
+      this.options.onChange();
+    }
+  }
+
   /** Observe the scroller itself so a delayed WebContentsView size updates the window without scrolling. */
   attachScroller(scroller: HTMLElement, listStart: number | (() => number)): void {
     const getListStart = typeof listStart === 'function' ? listStart : () => listStart;
@@ -252,8 +266,8 @@ export class TranscriptWindowingController<T> {
     }
     if (changed || scrollerChanged) this.options.onChange();
     // Publish the resized window before letting the transcript follow the
-    // bottom. Its ready callback waits for Vue's next tick before measuring
-    // again, so it cannot re-window against stale mounted rows.
+    // bottom. Its ready callback waits for Vue's next tick before it pins the
+    // virtual window to the newest rows, independent of stale mounted geometry.
     if (readyScroller) this.notifyScrollerReady(readyScroller);
   }
 
