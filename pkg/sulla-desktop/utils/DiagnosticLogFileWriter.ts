@@ -32,11 +32,20 @@ export const CONVERSATION_DIAGNOSTIC_LOG_NAMES = CONVERSATION_DIAGNOSTIC_LOG_TOP
 const SAFE_LOG_BASENAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.log$/;
 const RESERVATION_ATTEMPTS = 4;
 const TRUNCATION_SUFFIX = Buffer.from('\n...[diagnostic log entry truncated]\n', 'utf8');
+const STALE_LOCK_AGE_MS = 30_000;
+
+interface DiagnosticLogLockOwner {
+  readonly pid: number;
+  readonly acquiredAt: number;
+  readonly token: string;
+}
 
 export interface DiagnosticLogFileWriterOptions {
   fileSystem?: typeof fs;
   now?: () => number;
   maxBytes?: number;
+  /** Maximum number of closed rotated segments retained beside the active file. */
+  maxSegments?: number;
   rotationIntervalMs?: number;
   segmentId?: () => string;
 }
@@ -46,7 +55,10 @@ export class DiagnosticLogPathLock {
   private readonly filePath: string;
   private readonly lockRoot: string;
   private readonly lockDirectory: string;
+  private readonly ownerFile: string;
+  private readonly reclaimDirectory: string;
   private acquired = false;
+  private ownerToken: string | undefined;
 
   constructor(filePath: string, private readonly fileSystem: typeof fs = fs) {
     this.filePath = path.resolve(filePath);
@@ -56,20 +68,18 @@ export class DiagnosticLogPathLock {
     this.lockRoot = path.join(root, '.sulla-diagnostic-locks');
     const key = createHash('sha256').update(this.filePath).digest('hex');
     this.lockDirectory = path.join(this.lockRoot, key);
+    this.ownerFile = path.join(this.lockDirectory, 'owner.json');
+    this.reclaimDirectory = path.join(this.lockRoot, `${ key }.reclaim`);
   }
 
   acquire(): boolean {
-    try {
-      this.fileSystem.mkdirSync(this.lockRoot, { recursive: true, mode: 0o700 });
-      const rootStat = this.fileSystem.lstatSync(this.lockRoot);
-      if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return false;
-      this.fileSystem.mkdirSync(this.lockDirectory, { mode: 0o700 });
-      this.acquired = true;
-      return true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
-      throw error;
-    }
+    this.fileSystem.mkdirSync(this.lockRoot, { recursive: true, mode: 0o700 });
+    const rootStat = this.fileSystem.lstatSync(this.lockRoot);
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return false;
+    if (this.createLockDirectory()) return true;
+    if (!this.reclaimStaleLock()) return false;
+    // A writer can win the newly freed path first; never steal that lock.
+    return this.createLockDirectory();
   }
 
   isHeldFor(filePath: string): boolean {
@@ -79,7 +89,109 @@ export class DiagnosticLogPathLock {
   release(): void {
     if (!this.acquired) return;
     this.acquired = false;
-    try { this.fileSystem.rmdirSync(this.lockDirectory) } catch { /* leave an unexpected lock path untouched */ }
+    const ownerToken = this.ownerToken;
+    this.ownerToken = undefined;
+    if (!ownerToken || !this.ownsLock(ownerToken)) return;
+    try {
+      this.fileSystem.unlinkSync(this.ownerFile);
+      this.fileSystem.rmdirSync(this.lockDirectory);
+    } catch { /* leave an unexpected or replaced lock path untouched */ }
+  }
+
+  private createLockDirectory(): boolean {
+    try {
+      this.fileSystem.mkdirSync(this.lockDirectory, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+      throw error;
+    }
+
+    const owner: DiagnosticLogLockOwner = {
+      pid: process.pid,
+      acquiredAt: Date.now(),
+      token: randomUUID(),
+    };
+    try {
+      this.fileSystem.writeFileSync(this.ownerFile, JSON.stringify(owner), { flag: 'wx', mode: 0o600 });
+      this.ownerToken = owner.token;
+      this.acquired = true;
+      return true;
+    } catch {
+      // The directory is ours only while it is empty. If an unexpected owner
+      // record appeared, leave it alone rather than deleting another lock.
+      try {
+        this.fileSystem.lstatSync(this.ownerFile);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          try { this.fileSystem.rmdirSync(this.lockDirectory) } catch { /* fail closed */ }
+        }
+      }
+      return false;
+    }
+  }
+
+  private reclaimStaleLock(): boolean {
+    // One synchronous reclaimer per path. If the guard is left behind by a
+    // crashed reclaimer, treat it as unknown and fail closed.
+    try { this.fileSystem.mkdirSync(this.reclaimDirectory, { mode: 0o700 }) } catch { return false }
+    try {
+      const initial = this.readLockOwner();
+      if (!initial || Date.now() - initial.owner.acquiredAt < STALE_LOCK_AGE_MS
+        || this.isProcessAlive(initial.owner.pid) !== false) return false;
+
+      const current = this.readLockOwner();
+      if (!current || current.raw !== initial.raw
+        || current.directory.dev !== initial.directory.dev || current.directory.ino !== initial.directory.ino
+        || current.ownerFile.dev !== initial.ownerFile.dev || current.ownerFile.ino !== initial.ownerFile.ino
+        || this.isProcessAlive(current.owner.pid) !== false) return false;
+
+      // The path remains present until both operations finish, so no new writer
+      // can acquire it between deleting its confirmed-dead owner and rmdir.
+      this.fileSystem.unlinkSync(this.ownerFile);
+      this.fileSystem.rmdirSync(this.lockDirectory);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      try { this.fileSystem.rmdirSync(this.reclaimDirectory) } catch { /* unknown guard is never removed */ }
+    }
+  }
+
+  private readLockOwner(): {
+    owner: DiagnosticLogLockOwner;
+    raw: string;
+    directory: fs.Stats;
+    ownerFile: fs.Stats;
+  } | undefined {
+    try {
+      const directory = this.fileSystem.lstatSync(this.lockDirectory);
+      const ownerFile = this.fileSystem.lstatSync(this.ownerFile);
+      if (!directory.isDirectory() || directory.isSymbolicLink() || !ownerFile.isFile()
+        || ownerFile.isSymbolicLink() || ownerFile.nlink !== 1) return undefined;
+      const raw = this.fileSystem.readFileSync(this.ownerFile, 'utf8');
+      const owner = JSON.parse(raw) as Partial<DiagnosticLogLockOwner>;
+      if (!Number.isSafeInteger(owner.pid) || (owner.pid as number) <= 0
+        || !Number.isFinite(owner.acquiredAt) || typeof owner.token !== 'string'
+        || !/^[0-9a-f-]{36}$/i.test(owner.token)) return undefined;
+      return { owner: owner as DiagnosticLogLockOwner, raw, directory, ownerFile };
+    } catch {
+      return undefined;
+    }
+  }
+
+  private isProcessAlive(pid: number): boolean | undefined {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
+      return undefined;
+    }
+  }
+
+  private ownsLock(token: string): boolean {
+    const current = this.readLockOwner();
+    return current?.owner.pid === process.pid && current.owner.token === token;
   }
 }
 
@@ -90,6 +202,7 @@ export class DiagnosticLogSegmentRotator {
     private readonly now: () => number = Date.now,
     private readonly segmentId: () => string = randomUUID,
     private readonly maxSegmentBytes = DIAGNOSTIC_LOG_MAX_BYTES,
+    private readonly maxSegments = 2,
   ) {}
 
   rotateFile(activePath: string, at = this.now()): string | undefined {
@@ -159,16 +272,19 @@ export class DiagnosticLogSegmentRotator {
         this.removeEmptyDirectory(segmentDirectory);
         return undefined;
       }
+      let rotatedPath: string | undefined;
       try {
         this.fileSystem.renameSync(resolved, destination);
         const moved = this.regularFileStat(destination);
         if (!moved || moved.dev !== before.dev || moved.ino !== before.ino) return undefined;
         this.capSegment(destination, moved);
-        return destination;
+        rotatedPath = destination;
       } catch {
         this.removeEmptyDirectory(segmentDirectory);
         return undefined;
       } finally { destinationLock.release() }
+      if (rotatedPath) this.pruneSegmentsForFile(resolved);
+      return rotatedPath;
     }
     return undefined;
   }
@@ -185,6 +301,62 @@ export class DiagnosticLogSegmentRotator {
       if (segment) rotated.push(segment);
     }
     return rotated;
+  }
+
+  /** Best-effort cap of only this writer's closed, structurally valid segment files. */
+  pruneSegmentsForFile(activePath: string, protectedSegment?: string): void {
+    const resolved = path.resolve(activePath);
+    if (!SAFE_LOG_BASENAME.test(path.basename(resolved)) || !this.isSafeDirectory(path.dirname(resolved))) return;
+    const segmentsRoot = path.join(path.dirname(resolved), DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY);
+    const topicRoot = path.join(path.dirname(resolved), DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY, path.basename(resolved, '.log'));
+    if (!this.isSafeDirectory(segmentsRoot) || !this.isSafeDirectory(topicRoot)) return;
+
+    let names: string[];
+    try { names = this.fileSystem.readdirSync(topicRoot) } catch { return }
+    const valid = names.flatMap(name => {
+      if (!/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-[A-Za-z0-9-]{8,80}$/.test(name)) return [];
+      const directory = path.join(topicRoot, name);
+      const segmentPath = path.join(directory, path.basename(resolved));
+      try {
+        const dirStat = this.fileSystem.lstatSync(directory);
+        const fileStat = this.fileSystem.lstatSync(segmentPath);
+        if (!dirStat.isDirectory() || dirStat.isSymbolicLink() || !fileStat.isFile()
+          || fileStat.isSymbolicLink() || fileStat.nlink !== 1) return [];
+        return [{
+          directory,
+          segmentPath,
+          directoryDevice: dirStat.dev,
+          directoryInode: dirStat.ino,
+          device: fileStat.dev,
+          inode: fileStat.ino,
+          size: fileStat.size,
+          modifiedAtMs: fileStat.mtimeMs,
+        }];
+      } catch { return [] }
+    }).sort((left, right) => right.modifiedAtMs - left.modifiedAtMs || right.segmentPath.localeCompare(left.segmentPath));
+
+    const protectedPath = protectedSegment ? path.resolve(protectedSegment) : undefined;
+    const protectedEntry = protectedPath ? valid.find(entry => entry.segmentPath === protectedPath) : undefined;
+    const retainedOthers = Math.max(0, this.maxSegments - (protectedEntry ? 1 : 0));
+    const keep = new Set(valid.filter(entry => entry !== protectedEntry).slice(0, retainedOthers));
+    if (protectedEntry) keep.add(protectedEntry);
+    for (const entry of valid) {
+      if (keep.has(entry)) continue;
+      const lock = new DiagnosticLogPathLock(entry.segmentPath, this.fileSystem);
+      if (!lock.acquire()) continue;
+      try {
+        const current = this.regularFileStat(entry.segmentPath);
+        const currentDirectory = this.fileSystem.lstatSync(entry.directory);
+        if (!current || !currentDirectory.isDirectory() || currentDirectory.isSymbolicLink()
+          || current.dev !== entry.device || current.ino !== entry.inode || current.size !== entry.size
+          || current.mtimeMs !== entry.modifiedAtMs || current.nlink !== 1
+          || currentDirectory.dev !== entry.directoryDevice || currentDirectory.ino !== entry.directoryInode) continue;
+        this.fileSystem.unlinkSync(entry.segmentPath);
+        this.removeEmptyDirectory(entry.directory);
+      } catch {
+        // A segment that changed or could not be safely removed remains intact.
+      } finally { lock.release() }
+    }
   }
 
   private regularFileStat(filePath: string): fs.Stats | undefined {
@@ -278,6 +450,7 @@ export class DiagnosticLogFileWriter {
   private readonly fileSystem: typeof fs;
   private readonly now: () => number;
   private readonly maxBytes: number;
+  private readonly maxSegments: number;
   private readonly rotationIntervalMs: number;
   private readonly rotator: DiagnosticLogSegmentRotator;
   private segmentStartedAt: number;
@@ -292,12 +465,15 @@ export class DiagnosticLogFileWriter {
     this.fileSystem = options.fileSystem ?? fs;
     this.now = options.now ?? Date.now;
     this.maxBytes = Math.max(1, Math.floor(options.maxBytes ?? DIAGNOSTIC_LOG_MAX_BYTES));
+    this.maxSegments = Number.isFinite(options.maxSegments)
+      ? Math.max(0, Math.floor(options.maxSegments as number)) : 2;
     this.rotationIntervalMs = Math.max(1, Math.floor(options.rotationIntervalMs ?? DIAGNOSTIC_LOG_ROTATION_INTERVAL_MS));
     this.rotator = new DiagnosticLogSegmentRotator(
       this.fileSystem,
       this.now,
       options.segmentId,
       this.maxBytes,
+      this.maxSegments,
     );
     this.segmentStartedAt = this.now();
   }
@@ -317,6 +493,13 @@ export class DiagnosticLogFileWriter {
     try { this.appendUnderLock(payload, now, lock) } finally { lock.release() }
   }
 
+  /** Promise-based queue adapter; the caller is yielded before filesystem work starts. */
+  appendAsync(contents: string | Buffer): Promise<void> {
+    return new Promise((resolve, reject) => setImmediate(() => {
+      try { this.append(contents); resolve() } catch (error) { reject(error) }
+    }));
+  }
+
   /** Finish a conversation-owned diagnostic file after its lifecycle is closed. */
   closeSegment(): void {
     const lock = new DiagnosticLogPathLock(this.filePath, this.fileSystem);
@@ -329,6 +512,12 @@ export class DiagnosticLogFileWriter {
       this.segmentStartedAt = now;
       this.firstWrite = true;
     } finally { lock.release() }
+  }
+
+  closeSegmentAsync(): Promise<void> {
+    return new Promise((resolve, reject) => setImmediate(() => {
+      try { this.closeSegment(); resolve() } catch (error) { reject(error) }
+    }));
   }
 
   private appendUnderLock(payload: Buffer, now: number, lock: DiagnosticLogPathLock): void {
@@ -387,6 +576,7 @@ export class DiagnosticLogFileWriter {
           throw new Error('Unsafe fallback diagnostic segment');
         }
         this.fallbackSegmentPath = segmentPath;
+        this.rotator.pruneSegmentsForFile(this.filePath, segmentPath);
         return;
       } finally {
         if (descriptor !== undefined) this.fileSystem.closeSync(descriptor);
