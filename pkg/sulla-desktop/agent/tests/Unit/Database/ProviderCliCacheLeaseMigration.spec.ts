@@ -37,7 +37,7 @@ describe('provider CLI cache lease migration', () => {
 
     await database.exec(dropProviderCliCacheLeases);
     await database.exec(dropProviderCliCacheLeases);
-    const table = await database.query<{ exists: boolean }>(
+    const table = await database.query<{ table_exists: boolean }>(
       `SELECT to_regclass('provider_cli_cache_leases') IS NOT NULL AS table_exists`,
     );
     expect(table.rows[0]?.table_exists).toBe(false);
