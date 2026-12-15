@@ -10,7 +10,8 @@ export class DesktopFilesMountReadinessProbe implements ScheduledDispatchReadine
   async isReady(): Promise<boolean> {
     const { getSullaFilesMountManager } = await import('@pkg/main/sullaFilesMountManager');
     const { sullaFilesNativeSourceRolloutRequested } = await import('@pkg/utils/sullaFilesNativeSource');
+    const mountManager = getSullaFilesMountManager();
 
-    return !sullaFilesNativeSourceRolloutRequested() || getSullaFilesMountManager().status().ready;
+    return !sullaFilesNativeSourceRolloutRequested() || !mountManager.guestMountAvailable() || mountManager.status().ready;
   }
 }

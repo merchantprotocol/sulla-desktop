@@ -70,6 +70,7 @@ export async function runCatchUpScan(
   const unarmed: UnarmedSchedule[] = [];
   let missedCount = 0;
   let dispatchedCount = 0;
+  let filesReadinessChecked = false;
   let filesReadinessFailure: string | undefined;
 
   for (const row of rows) {
@@ -128,7 +129,8 @@ export async function runCatchUpScan(
         continue;
       }
 
-      if (!filesReadinessFailure) {
+      if (!filesReadinessChecked && !filesReadinessFailure) {
+        filesReadinessChecked = true;
         try {
           await scheduledDispatchReadiness.waitUntilReady();
         } catch (error) {

@@ -356,6 +356,7 @@ async function catchUp(identity: RequestIdentity, dryRun = false, lookbackDays =
   )).rows;
   const results: any[] = [];
   const now = new Date();
+  let filesReadinessChecked = false;
   let filesReadinessFailure: string | undefined;
 
   for (const workflow of rows) {
@@ -387,7 +388,8 @@ async function catchUp(identity: RequestIdentity, dryRun = false, lookbackDays =
         });
         else if (dryRun) results.push({ workflowId: workflow.id, expectedAt: previous.toISOString(), status: 'missed' });
         else {
-          if (config.filesGuestMount && !filesReadinessFailure) {
+          if (config.filesGuestMount && !filesReadinessChecked && !filesReadinessFailure) {
+            filesReadinessChecked = true;
             try {
               await scheduledDispatchReadiness.waitUntilReady();
             } catch (error) {
