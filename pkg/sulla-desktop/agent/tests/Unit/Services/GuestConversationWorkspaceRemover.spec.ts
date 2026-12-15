@@ -313,7 +313,7 @@ else:
     await setMtime(path.join(workspace, 'workspace'), checkedAt - 10_000);
     await setMtime(path.join(workspace, '.workspace-git-state.json'), checkedAt + 1_000);
     await setMtime(fakeReceiptTemp, newerContentAt);
-    const actualNewerContentMtime = (await fs.stat(fakeReceiptTemp)).mtimeMs;
+    const actualNewerContentMtime = Math.floor((await fs.stat(fakeReceiptTemp)).mtimeMs);
     const remover = new GuestConversationWorkspaceRemover(runner, root);
 
     const [listing] = await remover.list();
