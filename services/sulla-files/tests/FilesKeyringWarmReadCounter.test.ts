@@ -25,6 +25,12 @@ describe('Files encryption key warm-read counter', () => {
     expect(after.cacheMissReadAttempts - before.cacheMissReadAttempts).toBe(0);
     expect(after.freshReadAttempts - before.freshReadAttempts).toBe(0);
     expect(after.unlockBulkReadAttempts - before.unlockBulkReadAttempts).toBe(0);
+    console.info('VAULT_CACHE_CI C2', {
+      keyResolutions: operationKeys.length,
+      cacheMissSqlAttempts: after.cacheMissReadAttempts - before.cacheMissReadAttempts,
+      freshSqlAttempts: after.freshReadAttempts - before.freshReadAttempts,
+      unlockBulkSqlAttempts: after.unlockBulkReadAttempts - before.unlockBulkReadAttempts,
+    });
     for (const keys of operationKeys) { keys.data.fill(0); keys.dedup.fill(0); }
     keyring.close();
   });

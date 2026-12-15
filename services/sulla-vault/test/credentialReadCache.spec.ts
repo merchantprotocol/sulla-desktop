@@ -228,12 +228,21 @@ describe('broker credential read cache', () => {
   it('serves ten sequential broker requests with one read and decrypt per cache lifetime', async() => {
     const harness = new BrokerCredentialHarness();
     const elapsedMs: number[] = [];
+    let coldAcquisitions = 0;
+    let coldDecryptions = 0;
 
     for (let launch = 0; launch < 10; launch++) {
       const startedAt = performance.now();
       await harness.execute();
       elapsedMs.push(performance.now() - startedAt);
+      if (launch === 0) {
+        coldAcquisitions = harness.database.acquisitions;
+        coldDecryptions = harness.decryptions;
+      }
     }
+
+    const warmAcquisitions = harness.database.acquisitions - coldAcquisitions;
+    const warmDecryptions = harness.decryptions - coldDecryptions;
 
     expect(harness.database.acquisitions).toBe(1);
     expect(harness.decryptions).toBe(1);
@@ -242,6 +251,16 @@ describe('broker credential read cache', () => {
     expect(harness.upstreamRequests.every(request => request.headers['x-api-key'] === 'synthetic-model-secret')).toBe(true);
     expect(elapsedMs).toHaveLength(10);
     expect(elapsedMs.every(Number.isFinite)).toBe(true);
+    console.info('VAULT_CACHE_CI C1', {
+      sequentialLaunches: elapsedMs.length,
+      coldSqlAcquisitions: coldAcquisitions,
+      warmSqlAcquisitions: warmAcquisitions,
+      coldDecryptions,
+      warmDecryptions,
+      coldLatencyMs: Number(elapsedMs[0].toFixed(3)),
+      warmTotalLatencyMs: Number(elapsedMs.slice(1).reduce((sum, elapsed) => sum + elapsed, 0).toFixed(3)),
+      warmAverageLatencyMs: Number((elapsedMs.slice(1).reduce((sum, elapsed) => sum + elapsed, 0) / 9).toFixed(3)),
+    });
   });
 
   // Story: Model credentials are sent only to their production-authoritative provider host,
@@ -267,6 +286,11 @@ describe('broker credential read cache', () => {
     expect(burst.database.acquisitions).toBe(1);
     expect(burst.decryptions).toBe(1);
     expect(burst.upstreamRequests).toHaveLength(50);
+    console.info('VAULT_CACHE_CI C7', {
+      coldParallelLaunches: burst.upstreamRequests.length,
+      sqlAcquisitions: burst.database.acquisitions,
+      decryptions: burst.decryptions,
+    });
 
     for (const enabled of [true, false]) {
       const harness = new BrokerCredentialHarness(enabled);
