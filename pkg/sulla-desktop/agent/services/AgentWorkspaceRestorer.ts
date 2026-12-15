@@ -43,6 +43,12 @@ interface RestorePlan {
   lostWork?:         LostWorkSummary;
   originalBranches?: Record<string, string>;
   extraPushedBranches?: string[];
+  savedStashEntries?: string[];
+}
+
+interface PushedBranchNotice {
+  ref: string;
+  display: string;
 }
 
 /**
@@ -114,6 +120,7 @@ export class AgentWorkspaceRestorer {
         return {
           status: 'failed', reason, durationMs: elapsed(), repoResults,
           ...(plan.extraPushedBranches?.length ? { extraPushedBranches: plan.extraPushedBranches } : {}),
+          ...(plan.savedStashEntries?.length ? { savedStashEntries: plan.savedStashEntries } : {}),
         };
       }
       if (plan.source === 'record' && !failures.length) {
@@ -127,6 +134,7 @@ export class AgentWorkspaceRestorer {
         ...(plan.lostWork ? { lostWork: plan.lostWork } : {}),
         ...(plan.originalBranches ? { originalBranches: plan.originalBranches } : {}),
         ...(plan.extraPushedBranches?.length ? { extraPushedBranches: plan.extraPushedBranches } : {}),
+        ...(plan.savedStashEntries?.length ? { savedStashEntries: plan.savedStashEntries } : {}),
       };
     } catch (error) {
       const reason = this.message(error);
@@ -162,12 +170,12 @@ export class AgentWorkspaceRestorer {
         : '';
       return `Your container was removed while you waited, and your workspace was re-cloned automatically from GitHub: ${ repos }. ` +
         `${ outcome.source === 'record' ? 'Any WIP commit is kept as a normal commit. ' : '' }` +
-        `Installed dependencies and build output were not restored; reinstall them if you need them.${ lostText }${ this.extraBranchesNotice(outcome.extraPushedBranches) }`;
+        `Installed dependencies and build output were not restored; reinstall them if you need them.${ lostText }${ this.extraBranchesNotice(outcome.extraPushedBranches, outcome.savedStashEntries) }`;
     }
     case 'no-record':
       return AgentWorkspaceRestorer.UNAVAILABLE_NOTICE;
     case 'failed':
-      return `Automatic workspace restore failed: ${ outcome.reason }${ outcome.repoResults?.length ? `. Repositories: ${ outcome.repoResults.map(repo => this.repoNotice(repo)).join('; ') }` : '' }.${ this.extraBranchesNotice(outcome.extraPushedBranches) } ${ AgentWorkspaceRestorer.UNAVAILABLE_NOTICE }`;
+      return `Automatic workspace restore failed: ${ outcome.reason }${ outcome.repoResults?.length ? `. Repositories: ${ outcome.repoResults.map(repo => this.repoNotice(repo)).join('; ') }` : '' }.${ this.extraBranchesNotice(outcome.extraPushedBranches, outcome.savedStashEntries) } ${ AgentWorkspaceRestorer.UNAVAILABLE_NOTICE }`;
     }
   }
 
@@ -181,7 +189,9 @@ export class AgentWorkspaceRestorer {
       const originalBranches = Object.fromEntries([...record.repos, ...bundles]
         .filter(repo => repo.originalBranch && repo.originalBranch !== repo.branch)
         .map(repo => [repo.relativePath, repo.originalBranch!]));
-      const extraPushedBranches = this.extraPushedBranches(record);
+      const branchNotices = this.pushedBranchNotices(record);
+      const extraPushedBranches = [...new Set(branchNotices.filter(item => !this.isSavedStashRef(item.ref)).map(item => item.display))];
+      const savedStashEntries = [...new Set(branchNotices.filter(item => this.isSavedStashRef(item.ref)).map(item => item.ref))];
       return {
         source: 'record',
         steps:  [
@@ -197,6 +207,7 @@ export class AgentWorkspaceRestorer {
         ],
         ...(Object.keys(originalBranches).length ? { originalBranches } : {}),
         ...(extraPushedBranches.length ? { extraPushedBranches } : {}),
+        ...(savedStashEntries.length ? { savedStashEntries } : {}),
       };
     }
     const receipt = await this.dependencies.receipts.read(target.persistenceHash);
@@ -256,25 +267,26 @@ export class AgentWorkspaceRestorer {
   }
 
   /** Read future pushed-branch metadata without assuming a particular writer representation. */
-  private extraPushedBranches(value: unknown): string[] {
+  private pushedBranchNotices(value: unknown): PushedBranchNotice[] {
     if (!value || typeof value !== 'object') return [];
     const record = value as Record<string, unknown>;
     const raw = record.extraBranches ?? record.pushedBranches ?? record.additionalBranches;
-    const formatted: string[] = [];
+    const formatted: PushedBranchNotice[] = [];
     const append = (item: unknown, key?: string): void => {
       if (typeof item === 'string') {
-        const branch = item.trim();
-        if (branch) formatted.push(key ? `${ key } @ ${ branch.slice(0, 12) }` : branch);
+        const value = item.trim();
+        const ref = key?.trim() || value;
+        if (ref) formatted.push({ ref, display: key ? `${ ref } @ ${ value.slice(0, 12) }` : ref });
         return;
       }
       if (!item || typeof item !== 'object' || Array.isArray(item)) return;
       const details = item as Record<string, unknown>;
       const branchValue = [details.branch, details.name, details.ref].find(candidate => typeof candidate === 'string');
-      const branch = typeof branchValue === 'string' ? branchValue : key;
-      if (!branch?.trim()) return;
+      const ref = (typeof branchValue === 'string' ? branchValue : key)?.trim();
+      if (!ref) return;
       const shaValue = [details.sha, details.head, details.commit].find(candidate => typeof candidate === 'string');
       const sha = typeof shaValue === 'string' ? shaValue.trim() : '';
-      formatted.push(`${ branch.trim() }${ sha ? ` @ ${ sha.slice(0, 12) }` : '' }`);
+      formatted.push({ ref, display: `${ ref }${ sha ? ` @ ${ sha.slice(0, 12) }` : '' }` });
     };
     if (typeof raw === 'string') append(raw);
     else if (Array.isArray(raw)) raw.forEach(item => append(item));
@@ -293,10 +305,17 @@ export class AgentWorkspaceRestorer {
       if (!Array.isArray(repo.additionalBranches)) continue;
       const repoPath = typeof repo.relativePath === 'string' && repo.relativePath.trim() ? `${ repo.relativePath.trim() }: ` : '';
       for (const branch of repo.additionalBranches) {
-        if (typeof branch === 'string' && branch.trim()) formatted.push(`${ repoPath }${ branch.trim() }`);
+        if (typeof branch === 'string' && branch.trim()) {
+          const ref = branch.trim();
+          formatted.push({ ref, display: `${ repoPath }${ ref }` });
+        }
       }
     }
-    return [...new Set(formatted)];
+    return [...new Map(formatted.map(item => [item.display, item])).values()];
+  }
+
+  private isSavedStashRef(ref: string): boolean {
+    return /(?:^|\/)stash(?:\/\d+)?$/.test(ref);
   }
 
   private repoNotice(repo: WorkspaceRepoRestoreResult, originalBranches?: Record<string, string>): string {
@@ -310,8 +329,13 @@ export class AgentWorkspaceRestorer {
     return `${ base } (restored${ checkedOut })${ original ? ` (your work was saved here from ${ original })` : '' }${ source }${ relation }`;
   }
 
-  private extraBranchesNotice(branches?: string[]): string {
-    return branches?.length ? ` Extra pushed branches: ${ branches.join(', ')}.` : '';
+  private extraBranchesNotice(branches?: string[], savedStashEntries?: string[]): string {
+    const extras = branches?.length ? ` Extra pushed branches: ${ branches.join(', ')}.` : '';
+    const stashes = savedStashEntries?.length
+      ? ` Saved stash entries: ${ savedStashEntries.map(branch => `${ branch } (apply with: git fetch origin ${ branch } && git stash apply FETCH_HEAD)`).join('; ')}.`
+      : '';
+
+    return `${ extras }${ stashes }`;
   }
 
   private message(error: unknown): string {

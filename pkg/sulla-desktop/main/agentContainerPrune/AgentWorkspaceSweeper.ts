@@ -79,7 +79,7 @@ export class AgentWorkspaceSweepPass {
   private readonly timeBudgetMs: number;
   private readonly ignoredContainerIds = new Set<string>();
   private readonly delegatedEvidence = new Map<string, AgentWorkspaceDelegatedEvidence>();
-  private readonly verifiedSavedHashes = new Set<string>();
+  private readonly verifiedSaveTimes = new Map<string, number>();
   private readonly removed: RemovedAgentWorkspace[] = [];
   private readonly planned: RemovedAgentWorkspace[] = [];
   private readonly skippedCounts: Record<string, number> = {};
@@ -136,7 +136,7 @@ export class AgentWorkspaceSweepPass {
       ...(taskText !== undefined && /^\d+$/.test(taskText) ? { taskIndex: Number(taskText) } : {}),
       ...(persistenceKind ? { persistenceKind } : {}),
     });
-    if (verifiedRemoval?.status === 'removed') this.verifiedSavedHashes.add(hash);
+    if (verifiedRemoval?.status === 'removed') this.verifiedSaveTimes.set(hash, verifiedRemoval.savedAtMs);
     // A dry run plans as if the planned container removal had happened.
     if (this.options.dryRun) this.ignoredContainerIds.add(container.id);
   }
@@ -188,8 +188,9 @@ export class AgentWorkspaceSweepPass {
           }
           continue;
         }
-        if (!await this.hasVerifiedSaveProof(listing)) continue;
-        candidates.push({ listing, decision: { ...decision, notModifiedAfterMs: decision.notModifiedAfterMs } });
+        const proofTimeMs = await this.verifiedSaveProofTime(listing);
+        if (proofTimeMs === undefined) continue;
+        candidates.push({ listing, decision: { ...decision, notModifiedAfterMs: Math.min(decision.notModifiedAfterMs, proofTimeMs) } });
       }
       candidates.sort((left, right) => (left.listing.newestShallowMtimeMs ?? 0) - (right.listing.newestShallowMtimeMs ?? 0));
 
@@ -275,36 +276,42 @@ export class AgentWorkspaceSweepPass {
    * Ownership and container references were already checked by the policy and are re-checked
    * before removal. A kept workspace logs exactly one line.
    */
-  private async hasVerifiedSaveProof(listing: AgentWorkspaceDirectoryListing): Promise<boolean> {
-    if (this.verifiedSavedHashes.has(listing.hash)) return true;
+  private async verifiedSaveProofTime(listing: AgentWorkspaceDirectoryListing): Promise<number | undefined> {
+    const samePassSavedAtMs = this.verifiedSaveTimes.get(listing.hash);
+    if (typeof samePassSavedAtMs === 'number' && Number.isFinite(samePassSavedAtMs) && samePassSavedAtMs > 0) return samePassSavedAtMs;
     if (this.remainingBudgetMs() <= 0) {
       this.increment('time-budget-exhausted');
-      return false;
+      return undefined;
     }
 
-    const recordFailure = await this.savedRecordFailure(listing);
-    if (!recordFailure) return true;
+    const savedRecord = await this.savedRecordProof(listing);
+    if ('savedAtMs' in savedRecord) return savedRecord.savedAtMs;
 
     const proof = this.dependencies.gitStateProof;
     if (!proof) {
-      this.increment(recordFailure.reason);
-      this.dependencies.logger.warn(`Kept agent workspace ${ listing.hash }: ${ recordFailure.message }`);
-      return false;
+      this.increment(savedRecord.reason);
+      this.dependencies.logger.warn(`Kept agent workspace ${ listing.hash }: ${ savedRecord.message }`);
+      return undefined;
     }
 
     const receipt = proof.evaluate(listing, listing.newestShallowContentMtimeMs ?? null);
     if (receipt.proven) {
       this.dependencies.logger.info(`Agent workspace ${ listing.hash } may be removed without a saved-workspace record: ${ receipt.message }`);
-      return true;
+      const checkedAtMs = listing.gitState?.checkedAt;
+      if (typeof checkedAtMs === 'number' && Number.isFinite(checkedAtMs) && checkedAtMs > 0) return checkedAtMs;
+      this.increment(savedRecord.reason);
+      this.increment('git-state-receipt-invalid-checked-at');
+      this.dependencies.logger.warn(`Kept agent workspace ${ listing.hash }: ${ savedRecord.message }; git-state receipt has no valid checkedAt`);
+      return undefined;
     }
-    this.increment(recordFailure.reason);
+    this.increment(savedRecord.reason);
     this.increment(`git-state-receipt-${ receipt.reason }`);
-    this.dependencies.logger.warn(`Kept agent workspace ${ listing.hash }: ${ recordFailure.message }; ${ receipt.message }`);
-    return false;
+    this.dependencies.logger.warn(`Kept agent workspace ${ listing.hash }: ${ savedRecord.message }; ${ receipt.message }`);
+    return undefined;
   }
 
-  /** Undefined when a durable save record covers the newest workspace modification. */
-  private async savedRecordFailure(listing: AgentWorkspaceDirectoryListing): Promise<{ reason: string; message: string } | undefined> {
+  /** Returns the save time only when a durable record covers the newest workspace modification. */
+  private async savedRecordProof(listing: AgentWorkspaceDirectoryListing): Promise<{ savedAtMs: number } | { reason: string; message: string }> {
     let record: Awaited<ReturnType<SavedWorkspaceLookup['find']>> | undefined;
     try {
       record = await this.dependencies.savedWorkspaceRecords?.find(listing.hash);
@@ -322,7 +329,7 @@ export class AgentWorkspaceSweepPass {
       return { reason: 'saved-record-stale', message: 'saved-workspace record predates the newest workspace modification' };
     }
 
-    return undefined;
+    return { savedAtMs };
   }
 
   /**

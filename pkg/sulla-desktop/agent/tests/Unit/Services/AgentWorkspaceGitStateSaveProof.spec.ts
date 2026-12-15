@@ -136,7 +136,7 @@ describe('AgentWorkspaceGitStateSaveProof through the workspace sweep', () => {
 
     expect(harness.evaluate).toHaveBeenCalledWith(entry, CONTENT_MTIME);
     expect(harness.directories.remove).toHaveBeenCalledTimes(1);
-    expect(harness.directories.remove).toHaveBeenCalledWith([{ hash: HASH, notModifiedAfterMs: NOW - 10 * MINUTE }], expect.any(Number));
+    expect(harness.directories.remove).toHaveBeenCalledWith([{ hash: HASH, notModifiedAfterMs: CHECKED_AT }], expect.any(Number));
     expect(receipt).toMatchObject({ status: 'completed', removed: [{ hash: HASH, jobId: 'job-legacy', gitState: 'clean', bytes: 8_192 }], skippedCounts: {} });
   });
 

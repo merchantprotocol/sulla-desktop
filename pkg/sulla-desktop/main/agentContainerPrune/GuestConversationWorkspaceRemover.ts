@@ -181,7 +181,7 @@ def shallow_entries(dir_fd):
     except Exception:
         return None
 
-def measure(dir_fd, dev, totals):
+def measure(dir_fd, dev, totals, root=False):
     for name in os.listdir(dir_fd):
         info = lstat_at(dir_fd, name)
         if info is None:
@@ -189,7 +189,9 @@ def measure(dir_fd, dev, totals):
         if info.st_dev != dev:
             raise CrossDevice()
         totals["bytes"] += getattr(info, "st_blocks", 0) * 512
-        totals["newest"] = max(totals["newest"], info.st_mtime_ns)
+        receipt_metadata = root and stat.S_ISREG(info.st_mode) and (name == RECEIPT or RECEIPT_TEMP.fullmatch(name))
+        if not receipt_metadata:
+            totals["newest"] = max(totals["newest"], info.st_mtime_ns)
         if stat.S_ISDIR(info.st_mode):
             child = open_dir(dir_fd, name, info)
             try:
@@ -354,9 +356,10 @@ def remove_one(root, root_fd, root_info, item, docker, mounts):
             return skip("path-moved")
         if legacy_repo(fd):
             return skip("legacy-repo-present")
-        totals = {"bytes": getattr(info, "st_blocks", 0) * 512, "newest": info.st_mtime_ns}
+        # The root directory mtime and root receipt writes are save-proof side effects, not content.
+        totals = {"bytes": getattr(info, "st_blocks", 0) * 512, "newest": 0}
         try:
-            measure(fd, info.st_dev, totals)
+            measure(fd, info.st_dev, totals, root=True)
         except CrossDevice:
             return skip("mount-point")
         if totals["newest"] > cutoff * 1000000:
