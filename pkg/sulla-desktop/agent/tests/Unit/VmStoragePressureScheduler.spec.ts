@@ -27,11 +27,14 @@ const settings = (patch: Record<string, unknown> = {}) => VmStorageMaintenanceSe
 
 class FakeTimers implements VmStorageRetentionTimers {
   pending: Array<{ callback: () => void; milliseconds: number; cancelled: boolean }> = [];
+  private readonly armWaiters: Array<() => void> = [];
   setTimeout(callback: () => void, milliseconds: number): ReturnType<typeof setTimeout> {
     const timer = { callback, milliseconds, cancelled: false };
     this.pending.push(timer);
+    this.armWaiters.shift()?.();
     return timer as unknown as ReturnType<typeof setTimeout>;
   }
+  waitForNextArm(): Promise<void> { return new Promise(resolve => this.armWaiters.push(resolve)); }
   clearTimeout(timer: ReturnType<typeof setTimeout>): void { (timer as unknown as { cancelled: boolean }).cancelled = true; }
   setInterval(): ReturnType<typeof setInterval> { throw new Error('scheduler must use one timeout'); }
   clearInterval(): void { throw new Error('scheduler must use one timeout'); }
@@ -63,11 +66,11 @@ it('requires distinct fresh observations and resets recovery progress on unknown
   const observed = (freeGb: number, observedAtMs: number): VmStoragePressureDiskReading => ({ status: 'measured', totalBytes: 100 * GiB, freeBytes: freeGb * GiB, observedAtMs });
 
   expect(policy.observe(observed(2, 1_000), configured, 1_000).tier).toBe('tier95');
-  expect(policy.observe(observed(20, 2_000), configured, 2_000).tier).toBe('tier95');
+  expect(policy.observe(observed(21, 2_000), configured, 2_000).tier).toBe('tier95');
   expect(policy.observe({ status: 'unknown', totalBytes: null, freeBytes: null, observedAtMs: 3_000 }, configured, 3_000)).toMatchObject({ status: 'unknown', tier: 'tier95' });
-  expect(policy.observe(observed(20, 2_000), configured, 4_000)).toMatchObject({ status: 'unknown', tier: 'tier95' });
-  expect(policy.observe(observed(20, 5_000), configured, 5_000).tier).toBe('tier95');
-  expect(policy.observe(observed(20, 6_000), configured, 6_000).tier).toBe('normal');
+  expect(policy.observe(observed(21, 2_000), configured, 4_000)).toMatchObject({ status: 'unknown', tier: 'tier95' });
+  expect(policy.observe(observed(21, 5_000), configured, 5_000).tier).toBe('tier95');
+  expect(policy.observe(observed(21, 6_000), configured, 6_000).tier).toBe('normal');
 });
 
 // Story: Jonathon can disable and re-enable maintenance without an old pressure sample or pass being admitted into the new scheduler generation
@@ -98,9 +101,10 @@ it('discards deferred work from a stale disable/re-enable generation', async() =
 // Catches: two callers both passing an in-flight check before either claims the shared pass slot
 it('claims one admission before awaited work and serializes concurrent callers', async() => {
   const first = deferred<typeof result>();
+  const entered = deferred<void>();
   let active = 0; let maximum = 0; let calls = 0;
   const runner = { runPass: vi.fn(async() => {
-    active += 1; maximum = Math.max(maximum, active); calls += 1;
+    active += 1; maximum = Math.max(maximum, active); calls += 1; entered.resolve();
     const value = calls === 1 ? await first.promise : result;
     active -= 1; return value;
   }) };
@@ -110,7 +114,7 @@ it('claims one admission before awaited work and serializes concurrent callers',
 
   const scheduled = scheduler.runScheduled();
   const manual = scheduler.runNow({ dryRun: false });
-  await Promise.resolve(); await Promise.resolve();
+  await entered.promise;
   expect(runner.runPass).toHaveBeenCalledTimes(1);
   first.resolve(result);
   await Promise.all([scheduled, manual]);
@@ -124,9 +128,10 @@ it('claims one admission before awaited work and serializes concurrent callers',
 // Catches: immediate retry loops, unbounded delay, or no retry after a transient failure
 it('backs off startup reads and failed passes on the single scheduler timer', async() => {
   let now = 0; let reads = 0; let passes = 0;
+  const passEntered = deferred<void>();
   const timers = new FakeTimers();
   const enabled = settings();
-  const scheduler = new VmStorageRetentionScheduler({ runPass: vi.fn(async() => { passes += 1; throw new Error('synthetic pass failure'); }) }, {
+  const scheduler = new VmStorageRetentionScheduler({ runPass: vi.fn(async() => { passes += 1; passEntered.resolve(); throw new Error('synthetic pass failure'); }) }, {
     read: vi.fn(async() => { reads += 1; if (reads === 1) throw new Error('synthetic settings failure'); return enabled; }),
     onChange: () => vi.fn(),
   }, logger, 0, 60_000, timers, 0, 1, () => now);
@@ -134,8 +139,10 @@ it('backs off startup reads and failed passes on the single scheduler timer', as
   await scheduler.start();
   const startupRetry = timers.take();
   expect(startupRetry.milliseconds).toBe(5_000);
+  const passRetryArmed = timers.waitForNextArm();
   now += startupRetry.milliseconds; startupRetry.callback();
-  await Promise.resolve(); await Promise.resolve();
+  await passEntered.promise;
+  await passRetryArmed;
   expect(reads).toBeGreaterThanOrEqual(2);
   expect(passes).toBe(1);
   const passRetry = timers.take();
