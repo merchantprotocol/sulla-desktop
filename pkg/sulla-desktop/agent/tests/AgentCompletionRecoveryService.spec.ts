@@ -292,6 +292,75 @@ describe('AgentCompletionRecoveryService', () => {
     recovery.dispose();
   });
 
+  // Story: Recovery never steals a completion claim from a live or different parent route
+  // Asked: 2026-12-14 · Source: MESSAGE-WAKE-BRIEF.md W5
+  // Catches: an expiry sweep racing an active parent turn or reclaiming another channel/thread's claim
+  it('keeps an aged claim with its active parent owner and exact route', async() => {
+    let now = 1;
+    const completion = result('owned completion');
+    const job: any = {
+      jobId: 'job-owned-claim', status: 'completed', createdAt: 1, finishedAt: 10, taskCount: 1,
+      tasks: [{ completion, returnedAt: 10 }], results: [completion],
+      parentChannel: 'parent', parentThreadId: 'thread',
+    };
+    const source = { getPendingCompletions: vi.fn().mockResolvedValue([job]) };
+    const inbox = new AgentCompletionInboxService(
+      new CompletionIdleDispatcher(), new CompletionFormatter(8_000), undefined, () => now,
+    );
+    const recovery = new AgentCompletionRecoveryService(source, inbox, undefined, () => now);
+    const ownerGuard = vi.fn((channel: string, threadId: string) => channel === 'parent' && threadId === 'thread');
+    recovery.registerRecoveryOwnershipGuard(ownerGuard);
+
+    await recovery.recover();
+    const [ownedClaim] = inbox.take('parent', 'thread');
+    now += AgentCompletionInboxService.CLAIM_RECOVERY_MINIMUM_AGE_MS + 1;
+    await recovery.recover();
+
+    expect(ownerGuard).toHaveBeenCalledWith('parent', 'thread');
+    expect(inbox.take('parent', 'thread')).toEqual([]);
+    expect(inbox.take('other-parent', 'other-thread')).toEqual([]);
+    inbox.requeueQuietly('parent', 'thread', ownedClaim);
+    expect(inbox.take('parent', 'thread')).toEqual([ownedClaim]);
+  });
+
+  // Story: Recovery never steals a completion claim from a live or different parent route
+  // Asked: 2026-12-14 · Source: MESSAGE-WAKE-BRIEF.md W5
+  // Catches: a recovery caller moving an expired claim into a channel/thread that never owned it
+  it('refuses to replay an expired claim through the wrong parent route', () => {
+    let now = 1;
+    const inbox = new AgentCompletionInboxService(
+      new CompletionIdleDispatcher(), new CompletionFormatter(8_000), undefined, () => now,
+    );
+    const completion = { jobId: 'job-route-bound', taskIndex: 0, results: [result('route bound')] };
+    inbox.enqueueQuietly('parent', 'thread', completion);
+    const [ownedClaim] = inbox.take('parent', 'thread');
+    now += AgentCompletionInboxService.CLAIM_RECOVERY_MINIMUM_AGE_MS + 1;
+
+    expect(inbox.replayExpiredClaim('other-parent', 'other-thread', completion, () => false)).toBe(false);
+    expect(inbox.take('other-parent', 'other-thread')).toEqual([]);
+    inbox.requeueQuietly('parent', 'thread', ownedClaim);
+    expect(inbox.take('parent', 'thread')).toEqual([ownedClaim]);
+  });
+
+  // Story: A late handler cannot release or acknowledge a newer completion claim
+  // Asked: 2026-12-14 · Source: MESSAGE-WAKE-BRIEF.md W5
+  // Catches: stale object references erasing a requeued result that a newer parent turn now owns
+  it('rejects release and acknowledgement from a stale claim reference after a quiet requeue and second take', () => {
+    const inbox = new AgentCompletionInboxService(new CompletionIdleDispatcher(), new CompletionFormatter(8_000));
+    const completion = { jobId: 'job-stale-reference', taskIndex: 0, results: [result('new owner')] };
+    inbox.enqueueQuietly('parent', 'thread', completion);
+    const [firstClaim] = inbox.take('parent', 'thread');
+    inbox.requeueQuietly('parent', 'thread', firstClaim);
+    const [secondClaim] = inbox.take('parent', 'thread');
+
+    expect(secondClaim).not.toBe(firstClaim);
+    inbox.releaseClaim(firstClaim);
+    inbox.acknowledge(firstClaim);
+    inbox.requeueQuietly('parent', 'thread', secondClaim);
+
+    expect(inbox.take('parent', 'thread')).toEqual([secondClaim]);
+  });
+
   it('does not arm the background sweep timer on provider construction until a dispatcher or recovery starts it', () => {
     // risk: non-Desktop processes (such as sulla-tools) import AgentCompletionInbox transitively via DecisionService;
     // starting a 2-minute sweep on import pulls Desktop's jobRegistry graph into containers that have no dispatcher.
