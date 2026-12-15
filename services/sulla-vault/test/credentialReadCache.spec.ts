@@ -4,7 +4,7 @@
 
 import { EventEmitter } from 'node:events';
 import type pg from 'pg';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { CredentialReadCache } from '../src/localAuthority/CredentialReadCache.js';
 import { LocalVaultAuthority } from '../src/localAuthority.js';
@@ -37,14 +37,14 @@ class SyntheticItemDatabase extends EventEmitter {
       mode: 'agents',
       level: 'autofill',
       agents: ['synthetic-agent'],
-      sites: [],
+      sites: ['api.anthropic.com'],
       expiresAt: null,
       askFirst: false,
       allowServerAgents: false,
     },
     revision: 1,
     item_type: 'login',
-    integration_ref: 'synthetic-integration/synthetic-account',
+    integration_ref: 'anthropic/synthetic-account',
     org_id: null,
     role: null,
     can_use_by_agents: null,
@@ -134,12 +134,15 @@ class BrokerCredentialHarness {
       sub: USER_ID,
       agent_id: 'synthetic-agent',
       pod_id: 'synthetic-pod',
-      credential_scope: { integration_id: 'synthetic-integration', account_id: 'synthetic-account' },
+      credential_scope: { integration_id: 'anthropic', account_id: 'synthetic-account' },
     },
-    ref: { integrationId: 'synthetic-integration', accountId: 'synthetic-account' },
-    injections: [],
-    url: 'https://synthetic.example/execute',
+    ref: { integrationId: 'anthropic', accountId: 'synthetic-account' },
+    injections: [{ target: 'header', name: 'x-api-key', field: 'api_key', scheme: 'raw' }],
+    url: 'https://api.anthropic.com/v1/messages',
   };
+  decryptions = 0;
+  readonly upstreamRequests: Array<{ url: string; method: string; headers: Record<string, string> }> = [];
+  private nextUpstreamGate?: { started(): void; wait: Promise<void> };
 
   constructor(cacheEnabled = true) {
     const session = new VaultProfileSession({ profileId: 'synthetic-profile', generation: new ProfileGeneration(1) }, this.database as unknown as Database);
@@ -154,9 +157,37 @@ class BrokerCredentialHarness {
       approvalServiceToken: 'synthetic-approval-token-00000000000000',
       brokerServiceToken: 'synthetic-broker-token-0000000000000000',
       filesServiceToken: 'synthetic-files-token-00000000000000000',
+      brokerServiceId: 'synthetic-broker',
       credentialReadCacheEnabled: cacheEnabled,
-    }, undefined, repositories);
+    }, undefined, repositories, undefined, undefined, undefined, host => ({
+      validateTarget: async(raw: string) => Object.assign(new URL(raw), {
+        pinnedAddress: '192.0.2.1', pinnedFamily: 4 as const, pinnedAddresses: [{ address: '192.0.2.1', family: 4 as const }],
+      }),
+      send: async(target: URL, method: string, headers: Record<string, string>) => {
+        this.upstreamRequests.push({ url: target.toString(), method, headers: { ...headers } });
+        const gate = this.nextUpstreamGate;
+        this.nextUpstreamGate = undefined;
+        if (gate) { gate.started(); await gate.wait; }
+        return { status: 200, headers: {}, body: { ok: true } };
+      },
+    } as never));
     this.installUnlockedKeys();
+    this.authority.openItemText = async() => {
+      this.decryptions++;
+      return JSON.stringify({
+        type: 'login', name: 'Synthetic model credential', api_key: 'synthetic-model-secret',
+        agentPolicy: this.database.row.agent_policy,
+      });
+    };
+  }
+
+  holdNextUpstreamResponse(): { started: Promise<void>; release(): void } {
+    let signalStarted!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>(resolve => { signalStarted = resolve; });
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    this.nextUpstreamGate = { started: signalStarted, wait };
+    return { started, release };
   }
 
   async read(host: string | null = null, timeline?: CallTimeline): Promise<ItemRow> {
@@ -172,9 +203,179 @@ class BrokerCredentialHarness {
     };
     (this.authority as unknown as { keys: UnlockedKeys }).keys = keys;
   }
+
+  async execute(signal?: AbortSignal): Promise<void> {
+    await this.authority.execute(this.input, 'synthetic-broker', 'synthetic-broker-token-0000000000000000', undefined, signal);
+  }
 }
 
 describe('broker credential read cache', () => {
+  // Story: Agents can launch ten model sessions while the unlocked Vault serves the common
+  // model credential from memory after the first database read and decrypt.
+  // Asked: 2026-12-14 · Source: VAULT-CACHE-BRIEF.md and acceptance C1
+  // Catches: the real broker request path consulting Postgres or decrypting again on warm launches
+  it('serves ten sequential broker requests with one read and decrypt per cache lifetime', async() => {
+    const harness = new BrokerCredentialHarness();
+    const elapsedMs: number[] = [];
+
+    for (let launch = 0; launch < 10; launch++) {
+      const startedAt = performance.now();
+      await harness.execute();
+      elapsedMs.push(performance.now() - startedAt);
+    }
+
+    expect(harness.database.acquisitions).toBe(1);
+    expect(harness.decryptions).toBe(1);
+    expect(harness.upstreamRequests).toHaveLength(10);
+    expect(harness.upstreamRequests.every(request => request.url === 'https://api.anthropic.com/v1/messages' && request.method === 'POST')).toBe(true);
+    expect(harness.upstreamRequests.every(request => request.headers['x-api-key'] === 'synthetic-model-secret')).toBe(true);
+    expect(elapsedMs).toHaveLength(10);
+    expect(elapsedMs.every(Number.isFinite)).toBe(true);
+  });
+
+  // Story: Model credentials are sent only to their production-authoritative provider host,
+  // even when an otherwise valid broker request names a legacy synthetic destination.
+  // Asked: 2026-12-15 · Source: delegated broker verification brief (job agent-job-1797324327489-131)
+  // Catches: a provider credential being injected into a host outside its Vault item policy
+  it('denies the legacy synthetic provider URL before credential injection or upstream dispatch', async() => {
+    const harness = new BrokerCredentialHarness();
+    harness.input.url = 'https://synthetic.example/execute';
+
+    await expect(harness.execute()).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+    expect(harness.upstreamRequests).toHaveLength(0);
+  });
+
+  // Story: Fifty parallel model launches share one cold Vault read/decrypt without exposing the
+  // credential, while the cache-off rollback keeps the broker's permission outcome unchanged.
+  // Asked: 2026-12-14 · Source: VAULT-CACHE-BRIEF.md break-it charter and acceptance C6-C8
+  // Catches: a cold broker burst multiplying SQL/decrypt work or cache mode bypassing an access downgrade
+  it('coalesces fifty cold broker requests and preserves disabled-cache permission parity', async() => {
+    const burst = new BrokerCredentialHarness();
+    await Promise.all(Array.from({ length: 50 }, () => burst.execute()));
+
+    expect(burst.database.acquisitions).toBe(1);
+    expect(burst.decryptions).toBe(1);
+    expect(burst.upstreamRequests).toHaveLength(50);
+
+    for (const enabled of [true, false]) {
+      const harness = new BrokerCredentialHarness(enabled);
+      harness.database.row.agent_policy = {
+        ...harness.database.row.agent_policy,
+        mode: 'only_me', level: 'metadata', agents: [],
+      };
+      await expect(harness.execute()).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+      expect(harness.upstreamRequests).toHaveLength(0);
+    }
+  });
+
+  // Story: One model caller cancelling while a shared cold Vault read is in flight must not
+  // cancel that load for another viable caller waiting on the same credential.
+  // Asked: 2026-12-15 · Source: delegated Vault cache completion review, finding M4
+  // Catches: the first caller's AbortSignal poisoning the coalesced load and failing every joiner
+  it('lets a viable coalesced joiner finish when the first cold caller aborts', async() => {
+    const harness = new BrokerCredentialHarness();
+    const readGate = harness.database.holdNextItemRead();
+    const firstController = new AbortController();
+
+    const first = harness.execute(firstController.signal);
+    await readGate.started;
+    const joiner = harness.execute();
+    await Promise.resolve();
+    firstController.abort(new DOMException('Synthetic caller disconnected', 'AbortError'));
+    readGate.release();
+
+    await expect(first).rejects.toMatchObject({ name: 'AbortError' });
+    await expect(joiner).resolves.toBeUndefined();
+    expect(harness.database.acquisitions).toBe(1);
+    expect(harness.decryptions).toBe(1);
+    expect(harness.upstreamRequests).toHaveLength(1);
+  });
+
+  // Story: An unrelated credential-cache invalidation after an outbound request is already on
+  // the wire must not truncate its response or duplicate its audit, while lock and profile
+  // retirement still fence delivery from the same dispatch boundary.
+  // Asked: 2026-12-15 · Source: delegated Vault cache completion review, finding M2
+  // Catches: treating every cache generation change as an in-flight response cancellation, or
+  // removing the authority/profile fences together with that over-broad cache fence
+  it('finishes an already-dispatched response across unrelated cache invalidation but still fences authority retirement', async() => {
+    const unrelated = new BrokerCredentialHarness();
+    const unrelatedGate = unrelated.holdNextUpstreamResponse();
+    const unrelatedAudit = vi.spyOn(unrelated.authority.parts.brokerAudit, 'audit');
+    const unaffected = unrelated.execute();
+    await unrelatedGate.started;
+    unrelated.authority.credentialReadCache.invalidateAll();
+    unrelatedGate.release();
+
+    await expect(unaffected).resolves.toBeUndefined();
+    expect(unrelated.upstreamRequests).toHaveLength(1);
+    expect(unrelatedAudit).toHaveBeenCalledTimes(1);
+
+    const locked = new BrokerCredentialHarness();
+    const lockedGate = locked.holdNextUpstreamResponse();
+    const lockedAudit = vi.spyOn(locked.authority.parts.brokerAudit, 'audit');
+    const fenced = locked.execute();
+    await lockedGate.started;
+    locked.authority.lockNow();
+    lockedGate.release();
+
+    await expect(fenced).rejects.toMatchObject({ code: 'vault_locked', status: 423 });
+    expect(locked.upstreamRequests).toHaveLength(1);
+    expect(lockedAudit).not.toHaveBeenCalled();
+
+    const retiredProfile = new BrokerCredentialHarness();
+    const profileGate = retiredProfile.holdNextUpstreamResponse();
+    const profileAudit = vi.spyOn(retiredProfile.authority.parts.brokerAudit, 'audit');
+    const profileFenced = retiredProfile.execute();
+    await profileGate.started;
+    retiredProfile.authority.vaultRepositories.session.invalidate();
+    profileGate.release();
+
+    await expect(profileFenced).rejects.toThrow(/stale vault profile/i);
+    expect(retiredProfile.upstreamRequests).toHaveLength(1);
+    expect(profileAudit).not.toHaveBeenCalled();
+  });
+
+  // Story: Lock, relock, and account/profile switches clear every warm broker credential so a
+  // later request cannot reuse bytes belonging to the prior unlocked lifetime or identity.
+  // Asked: 2026-12-14 · Source: VAULT-CACHE-BRIEF.md safety rules and acceptance C5
+  // Catches: the real broker path retaining a credential row or decrypted value across lifecycle boundaries
+  it('starts a new broker cache lifetime after lock and clears it on profile switch', async() => {
+    const locked = new BrokerCredentialHarness();
+    await locked.execute();
+    await locked.execute();
+    expect(locked.database.acquisitions).toBe(1);
+    expect(locked.decryptions).toBe(1);
+
+    locked.authority.lockProfileSecrets('synthetic-profile');
+    locked.installUnlockedKeys();
+    await locked.execute();
+    expect(locked.database.acquisitions).toBe(2);
+    expect(locked.decryptions).toBe(2);
+
+    const switched = new BrokerCredentialHarness();
+    await switched.execute();
+    expect(switched.authority.credentialReadCache.size).toBeGreaterThan(0);
+    expect(() => switched.authority.assertProfileCurrent('replacement-profile', new ProfileGeneration(1)))
+      .toThrow(/profile changed/i);
+    expect(switched.authority.credentialReadCache.size).toBe(0);
+  });
+
+  // Story: Jonathon can disable memory caching as a rollback while model broker requests keep the
+  // same credential injection and authorization behavior as the uncached path.
+  // Asked: 2026-12-14 · Source: VAULT-CACHE-BRIEF.md safety rules and acceptance C8
+  // Catches: the cache-off switch accidentally retaining model credentials or changing broker output
+  it('uses the uncached broker path on every request when the rollback switch is off', async() => {
+    const harness = new BrokerCredentialHarness(false);
+    await harness.execute();
+    await harness.execute();
+
+    expect(harness.database.acquisitions).toBe(2);
+    expect(harness.decryptions).toBe(2);
+    expect(harness.authority.credentialReadCache.size).toBe(0);
+    expect(harness.upstreamRequests).toHaveLength(2);
+    expect(harness.upstreamRequests.map(request => request.headers['x-api-key'])).toEqual(['synthetic-model-secret', 'synthetic-model-secret']);
+  });
+
   it('coalesces concurrent real repository reads and observes transactionally rotated credentials next call', async() => {
     // risk: credential integrity and availability — a burst must share one pool acquisition, and a rotation must not return a cached prior row.
     const harness = new BrokerCredentialHarness();
