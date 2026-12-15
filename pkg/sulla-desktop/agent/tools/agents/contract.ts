@@ -122,8 +122,10 @@ export function contractCandidate(contract: AgentContractSpec, input: {
   output?:  unknown;
   [field: string]: unknown;
 }): unknown {
+  // An explicit result is the contract payload. Do not wrap it again in the
+  // default contract's status/summary/output envelope.
+  if (input.result !== undefined) return input.result;
   if (contract.schema) {
-    if (input.result !== undefined) return input.result;
     const { jobId: _jobId, contractId: _contractId, ...fields } = input;
     return fields;
   }

@@ -14,6 +14,7 @@ export interface ChildDependencyCounter { openChildrenForThread(threadId: string
 export class AgentJobLifecycleService {
   private readonly waiters = new Map<string, ParkedWaiter>();
   private readonly pendingWakes = new Map<string, number>();
+  private readonly dormantWakeTurns = new Set<string>();
   private static readonly PENDING_WAKE_TTL_MS = 5 * 60_000;
   private static readonly MAX_PENDING_WAKES = 1_000;
 
@@ -46,6 +47,10 @@ export class AgentJobLifecycleService {
    */
   hasLiveWaiter(threadId: string): boolean {
     return this.waiters.has(threadId);
+  }
+
+  isDormantWakeTurn(jobId: string, taskIndex: number): boolean {
+    return this.dormantWakeTurns.has(`${ jobId }#${ taskIndex }`);
   }
 
   async waitForWake(threadId: string, signal?: AbortSignal): Promise<void> {
@@ -90,6 +95,7 @@ export class AgentJobLifecycleService {
    */
   async beginWakeTurn(jobId: string, taskIndex: number): Promise<void> {
     await this.resumeTask(jobId, taskIndex);
+    this.dormantWakeTurns.add(`${ jobId }#${ taskIndex }`);
   }
 
   /** Re-park only if the woken turn ended without completing the job (still 'running'). */
@@ -105,12 +111,16 @@ export class AgentJobLifecycleService {
    */
   async endDormantWakeTurn(jobId: string, taskIndex: number): Promise<void> {
     try {
-      if (await this.settleReturn(jobId, taskIndex)) return;
-    } catch (error) {
-      // Parked with its return still recorded; the startup sweep settles it.
-      console.warn(`[AgentJobLifecycle] Failed to settle returned task ${ jobId }#${ taskIndex } after its wake turn:`, error);
+      try {
+        if (await this.settleReturn(jobId, taskIndex)) return;
+      } catch (error) {
+        // Parked with its return still recorded; the startup sweep settles it.
+        console.warn(`[AgentJobLifecycle] Failed to settle returned task ${ jobId }#${ taskIndex } after its wake turn:`, error);
+      }
+      await this.parkTask(jobId, taskIndex, 0);
+    } finally {
+      this.dormantWakeTurns.delete(`${ jobId }#${ taskIndex }`);
     }
-    await this.parkTask(jobId, taskIndex, 0);
   }
 }
 
