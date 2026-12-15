@@ -80,12 +80,10 @@ describe('Transcript viewport sizing', () => {
     expect(controller.visibleItems.at(-1)).toBe(199);
   });
 
-  // Story: Jonathon sees a new chat's transcript immediately when its tab becomes visible
-  // Asked: 2026-12-14 · Source: owner report in epic/new-chat-tab-opens-fast brief
-  // Catches: the mounted transcript remains nearly blank until a scroll/reload because sizing and bottom-follow wait on a paint callback
-  it('fills and bottom-follows after its mounted scroller is sized even when animation frames never fire', async() => {
+  function mountSizedTranscript() {
     vi.stubGlobal('ResizeObserver', CapturingResizeObserver);
-    vi.stubGlobal('requestAnimationFrame', vi.fn(() => 1));
+    let animationFramesRun = 0;
+    vi.stubGlobal('requestAnimationFrame', vi.fn((_callback: FrameRequestCallback) => 1));
     const chat = new ChatController();
     for (let index = 0; index < 200; index += 1) {
       chat.appendMessage({
@@ -106,26 +104,84 @@ describe('Transcript viewport sizing', () => {
       } },
     });
     const scroller = wrapper.get('.scroller').element as HTMLElement;
+    const marker = wrapper.get('.time-marker').element as HTMLElement;
     let clientHeight = 0;
     Object.defineProperty(scroller, 'clientHeight', { configurable: true, get: () => clientHeight });
-    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, get: () => 30_000 });
+    // Mirror the controller's mounted virtual page: 200 estimated 68px user rows,
+    // 199 inter-row 18px gaps, plus the fixed 40px list origin.
+    const syntheticPageHeight = (200 * 68) + (199 * 18) + 40;
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, get: () => syntheticPageHeight });
+    Object.defineProperty(scroller, 'getBoundingClientRect', {
+      configurable: true,
+      value: () => ({ top: 100 } as DOMRect),
+    });
+    Object.defineProperty(marker, 'getBoundingClientRect', {
+      configurable: true,
+      value: () => ({ bottom: 122 - scroller.scrollTop } as DOMRect),
+    });
     Object.defineProperty(scroller, 'scrollTo', {
       configurable: true,
-      value: ({ top }: ScrollToOptions) => { scroller.scrollTop = Number(top ?? 0); },
+      value: ({ top }: ScrollToOptions) => {
+        scroller.scrollTop = Number(top ?? 0);
+        scroller.dispatchEvent(new Event('scroll'));
+      },
     });
-    scroller.scrollTop = 30_000;
+    scroller.scrollTop = 0;
+    return {
+      wrapper, chat, scroller,
+      size: () => { clientHeight = 800; },
+      animationFramesRun: () => animationFramesRun,
+    };
+  }
+
+  // Story: Jonathon sees a new chat's transcript immediately when its tab becomes visible
+  // Asked: 2026-12-14 · Source: owner report in epic/new-chat-tab-opens-fast brief
+  // Catches: the mounted transcript remains nearly blank until a scroll/reload because sizing and bottom-follow wait on a paint callback
+  it('fills and bottom-follows from physical scroll zero after its mounted scroller is sized even when animation frames never fire', async() => {
+    const fixture = mountSizedTranscript();
+    const { wrapper, chat, scroller } = fixture;
     await wrapper.vm.$nextTick();
     await wrapper.vm.$nextTick();
     const collapsedCount = wrapper.findAll('.report-entry').length;
+    expect(scroller.scrollTop).toBe(0);
 
-    clientHeight = 800;
+    fixture.size();
     for (const observer of CapturingResizeObserver.instances) observer.trigger(scroller);
     await wrapper.vm.$nextTick();
     // The ready callback follows bottom after Vue has rendered the resized range.
     await wrapper.vm.$nextTick();
 
+    expect(scroller.scrollTop).toBeGreaterThan(0);
     expect(wrapper.findAll('.report-entry').length).toBeGreaterThan(collapsedCount);
     expect(wrapper.text()).toContain('Synthetic message 199');
+    expect(fixture.animationFramesRun()).toBe(0);
+
+    wrapper.unmount();
+    chat.dispose();
+  });
+
+  // Story: Jonathon keeps their reading position when they interact with a newly opened chat before its hidden scroller is sized
+  // Asked: 2026-12-14 · Source: owner direction for the S2 mounted-geometry diagnostic
+  // Catches: delayed sizing overrides a real reader gesture and jumps an intentionally unpinned transcript to the newest message
+  it('does not bottom-follow a user-inhibited mounted scroller when delayed sizing arrives', async() => {
+    const fixture = mountSizedTranscript();
+    const { wrapper, chat, scroller } = fixture;
+    await wrapper.vm.$nextTick();
+    await wrapper.vm.$nextTick();
+    const collapsedCount = wrapper.findAll('.report-entry').length;
+    expect(scroller.scrollTop).toBe(0);
+
+    scroller.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -120 }));
+    scroller.dispatchEvent(new Event('scroll'));
+    fixture.size();
+    for (const observer of CapturingResizeObserver.instances) observer.trigger(scroller);
+    await wrapper.vm.$nextTick();
+    await wrapper.vm.$nextTick();
+
+    expect(scroller.scrollTop).toBe(0);
+    expect(wrapper.findAll('.report-entry').length).toBeGreaterThan(collapsedCount);
+    expect(wrapper.text()).not.toContain('Synthetic message 199');
+    expect(fixture.animationFramesRun()).toBe(0);
 
     wrapper.unmount();
     chat.dispose();
