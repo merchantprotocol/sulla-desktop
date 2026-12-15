@@ -35,6 +35,33 @@ export interface CredentialReadCacheHotPathPort extends CredentialReadCachePort 
   isGenerationCurrent(generation: number): boolean;
 }
 
+/**
+ * Adapter for an opt-in disposable managed value. A concrete holder stays out of
+ * this module's dependency graph; its owner supplies projection and disposal.
+ */
+export interface CredentialReadCacheManagedValueOwner<TManaged extends object, TCaller> {
+  /**
+   * Synchronously derive a caller-owned immutable projection from the cached
+   * material. On a warm read this must not query SQL or decrypt, and must not
+   * retain/return holder-owned objects or buffers, serialize material, or cache
+   * authorization decisions. Only bytes owned by the caller may be copied.
+   */
+  copyForCaller(value: Readonly<TManaged>): Readonly<TCaller>;
+  /** Wipe only the managed value's bytes. This callback must not throw. */
+  dispose(value: TManaged): void;
+  /** Wipe an undelivered projection if a re-entrant invalidation makes it stale. */
+  disposeCallerCopy(value: Readonly<TCaller>): void;
+}
+
+/** Optional opt-in for callers that own disposable encrypted-row material. */
+export interface CredentialReadCacheManagedHotPathPort extends CredentialReadCacheHotPathPort {
+  getOrLoadManaged<TManaged extends object, TCaller>(
+    key: string,
+    loader: () => Promise<TManaged>,
+    owner: CredentialReadCacheManagedValueOwner<TManaged, TCaller>,
+  ): Promise<CredentialCacheHotRead<Readonly<TCaller>>>;
+}
+
 export interface CredentialReadCacheOptions {
   enabled?: boolean;
   maxEntries?: number;
@@ -46,14 +73,67 @@ interface CredentialCacheEntry {
   value: unknown;
   /** null means the hot row lives until invalidation or bounded LRU eviction. */
   expiresAt: number | null;
+  /** Present only for a value whose bytes have an explicit cache owner. */
+  dispose?: () => void;
 }
 
 interface CredentialCacheFill<T> {
   promise: Promise<T>;
 }
 
-/** Bounded cache for encrypted credential lookup rows; never stores plaintext values. */
-export class CredentialReadCache implements CredentialReadCacheHotPathPort {
+/**
+ * A cache-owned material handle. Active synchronous projections pin the bytes so
+ * invalidation/eviction can request disposal without wiping an in-progress read.
+ */
+class CredentialCacheManagedValue<TManaged extends object, TCaller> {
+  private activeUses = 0;
+  private disposalRequested = false;
+  private disposed = false;
+
+  constructor(
+    private readonly material: TManaged,
+    private readonly owner: CredentialReadCacheManagedValueOwner<TManaged, TCaller>,
+  ) {}
+
+  acquire(): boolean {
+    if (this.disposed) return false;
+    this.activeUses++;
+    return true;
+  }
+
+  copyForCaller(): Readonly<TCaller> {
+    if (this.disposed || this.activeUses === 0) {
+      throw new Error('Managed credential cache value used without an active lease');
+    }
+    return this.owner.copyForCaller(this.material);
+  }
+
+  disposeCallerCopy(value: Readonly<TCaller>): void {
+    this.owner.disposeCallerCopy(value);
+  }
+
+  release(): void {
+    if (this.activeUses === 0) return;
+    this.activeUses--;
+    this.disposeWhenUnused();
+  }
+
+  dispose(): void {
+    if (this.disposalRequested || this.disposed) return;
+    this.disposalRequested = true;
+    this.disposeWhenUnused();
+  }
+
+  private disposeWhenUnused(): void {
+    if (!this.disposalRequested || this.activeUses > 0 || this.disposed) return;
+    // Set first so re-entrancy or a throwing disposer cannot invoke it twice.
+    this.disposed = true;
+    this.owner.dispose(this.material);
+  }
+}
+
+/** Bounded cache for encrypted credential rows and explicitly managed projections. */
+export class CredentialReadCache implements CredentialReadCacheManagedHotPathPort {
   private static readonly MAX_TTL_MS = 5_000;
   private static readonly MAX_ENTRIES = 512;
   private static readonly MAX_GENERATION_RETRIES = 2;
@@ -93,6 +173,23 @@ export class CredentialReadCache implements CredentialReadCacheHotPathPort {
     return this.loadHot(this.scopedKey(key, 'hot'), loader, 0);
   }
 
+  /**
+   * Opts one positive managed value into the existing bounded cache. The cache
+   * owns the loaded material; each caller receives a fresh owner-derived view.
+   * A key must always identify one managed/projection type; the first owner kept
+   * by that entry remains responsible for its projection and disposal.
+   */
+  getOrLoadManaged<TManaged extends object, TCaller>(
+    key: string,
+    loader: () => Promise<TManaged>,
+    owner: CredentialReadCacheManagedValueOwner<TManaged, TCaller>,
+  ): Promise<CredentialCacheHotRead<Readonly<TCaller>>> {
+    const scopedKey = this.scopedKey(key, 'managed');
+    return this.enabled
+      ? this.loadManagedForCaller(scopedKey, loader, owner, 0)
+      : this.loadManagedUncached(loader, owner);
+  }
+
   /** Validate a hot result immediately before it is used or delivered to an authority caller. */
   isGenerationCurrent(generation: number): boolean {
     return generation === this.generation;
@@ -124,6 +221,109 @@ export class CredentialReadCache implements CredentialReadCacheHotPathPort {
     this.fills.set(key, fill as CredentialCacheFill<unknown>);
     try {
       return await fill.promise;
+    } finally {
+      if (this.fills.get(key) === fill) this.fills.delete(key);
+    }
+  }
+
+  private async loadManagedUncached<TManaged extends object, TCaller>(
+    loader: () => Promise<TManaged>,
+    owner: CredentialReadCacheManagedValueOwner<TManaged, TCaller>,
+  ): Promise<CredentialCacheHotRead<Readonly<TCaller>>> {
+    const generation = this.generation;
+    const managed = new CredentialCacheManagedValue(await loader(), owner);
+    if (!this.isGenerationCurrent(generation)) {
+      managed.dispose();
+      return this.stale(generation);
+    }
+    if (!managed.acquire()) {
+      managed.dispose();
+      return this.stale(generation);
+    }
+    try {
+      if (!this.isGenerationCurrent(generation)) return this.stale(generation);
+      const value = managed.copyForCaller();
+      if (!this.isGenerationCurrent(generation)) {
+        managed.disposeCallerCopy(value);
+        return this.stale(generation);
+      }
+      return this.loaded(value, false, generation);
+    } finally {
+      managed.release();
+      managed.dispose();
+    }
+  }
+
+  private async loadManagedForCaller<TManaged extends object, TCaller>(
+    key: string,
+    loader: () => Promise<TManaged>,
+    owner: CredentialReadCacheManagedValueOwner<TManaged, TCaller>,
+    retries: number,
+  ): Promise<CredentialCacheHotRead<Readonly<TCaller>>> {
+    const result = await this.loadManaged(key, loader, owner, retries);
+    if (result.status === 'stale' || !this.isGenerationCurrent(result.generation)) {
+      return this.stale(result.generation);
+    }
+
+    const managed = result.value;
+    if (!managed.acquire()) {
+      if (retries >= CredentialReadCache.MAX_GENERATION_RETRIES) return this.stale(result.generation);
+      return this.loadManagedForCaller(key, loader, owner, retries + 1);
+    }
+
+    try {
+      if (!this.isGenerationCurrent(result.generation)) return this.stale(result.generation);
+      const value = managed.copyForCaller();
+      if (!this.isGenerationCurrent(result.generation)) {
+        managed.disposeCallerCopy(value);
+        return this.stale(result.generation);
+      }
+      return this.loaded(value, result.cacheHit, result.generation);
+    } finally {
+      managed.release();
+    }
+  }
+
+  private async loadManaged<TManaged extends object, TCaller>(
+    key: string,
+    loader: () => Promise<TManaged>,
+    owner: CredentialReadCacheManagedValueOwner<TManaged, TCaller>,
+    retries: number,
+  ): Promise<CredentialCacheHotRead<CredentialCacheManagedValue<TManaged, TCaller>>> {
+    const generation = this.generation;
+    const cached = this.find(key);
+    if (cached.found) {
+      const managed = cached.value as CredentialCacheManagedValue<TManaged, TCaller>;
+      return this.isGenerationCurrent(generation)
+        ? this.loaded(managed, true, generation)
+        : this.stale(generation);
+    }
+
+    const activeFill = this.fills.get(key) as CredentialCacheFill<CredentialCacheHotRead<CredentialCacheManagedValue<TManaged, TCaller>>> | undefined;
+    if (activeFill) return this.forManagedJoin(await activeFill.promise);
+
+    const fill: CredentialCacheFill<CredentialCacheHotRead<CredentialCacheManagedValue<TManaged, TCaller>>> = {
+      promise: Promise.resolve().then(loader).then(value => {
+        const managed = new CredentialCacheManagedValue(value, owner);
+        if (!this.isGenerationCurrent(generation)) {
+          managed.dispose();
+          if (retries >= CredentialReadCache.MAX_GENERATION_RETRIES) return this.stale(generation);
+          return this.loadManaged(key, loader, owner, retries + 1);
+        }
+
+        this.rememberManaged(key, managed);
+        if (!this.isGenerationCurrent(generation)) {
+          this.deleteManagedEntry(key, managed);
+          managed.dispose();
+          if (retries >= CredentialReadCache.MAX_GENERATION_RETRIES) return this.stale(generation);
+          return this.loadManaged(key, loader, owner, retries + 1);
+        }
+        return this.loaded(managed, false, generation);
+      }),
+    };
+    this.fills.set(key, fill as CredentialCacheFill<unknown>);
+    try {
+      return this.forManagedOwner(await fill.promise);
     } finally {
       if (this.fills.get(key) === fill) this.fills.delete(key);
     }
@@ -167,15 +367,15 @@ export class CredentialReadCache implements CredentialReadCacheHotPathPort {
   /** Invalidates cached rows and makes every earlier in-flight fill generation-stale. */
   invalidateAll(): void {
     this.generation++;
-    this.entries.clear();
     this.fills.clear();
+    for (const key of Array.from(this.entries.keys())) this.deleteEntry(key);
   }
 
   private find(key: string): { found: true; value: unknown } | { found: false } {
     const entry = this.entries.get(key);
     if (!entry) return { found: false };
     if (entry.expiresAt !== null && entry.expiresAt <= this.now()) {
-      this.entries.delete(key);
+      this.deleteEntry(key);
       return { found: false };
     }
     this.entries.delete(key);
@@ -201,29 +401,71 @@ export class CredentialReadCache implements CredentialReadCacheHotPathPort {
     return result;
   }
 
+  private forManagedJoin<TManaged extends object, TCaller>(
+    result: CredentialCacheHotRead<CredentialCacheManagedValue<TManaged, TCaller>>,
+  ): CredentialCacheHotRead<CredentialCacheManagedValue<TManaged, TCaller>> {
+    if (result.status === 'stale' || !this.isGenerationCurrent(result.generation)) return this.stale(result.generation);
+    return this.loaded(result.value, true, result.generation);
+  }
+
+  private forManagedOwner<TManaged extends object, TCaller>(
+    result: CredentialCacheHotRead<CredentialCacheManagedValue<TManaged, TCaller>>,
+  ): CredentialCacheHotRead<CredentialCacheManagedValue<TManaged, TCaller>> {
+    if (result.status === 'stale' || !this.isGenerationCurrent(result.generation)) return this.stale(result.generation);
+    return result;
+  }
+
   private isHotPositive(value: unknown): boolean {
     return value !== null && value !== undefined;
   }
 
-  private scopedKey(key: string, policy: 'legacy' | 'hot'): string {
+  private scopedKey(key: string, policy: 'legacy' | 'hot' | 'managed'): string {
     return JSON.stringify([policy, key]);
   }
 
   private remember(key: string, value: unknown, ttlMs: number | null): void {
     this.removeExpired();
-    this.entries.delete(key);
+    this.deleteEntry(key);
     this.entries.set(key, { value: structuredClone(value), expiresAt: ttlMs === null ? null : this.now() + ttlMs });
+    this.evictToCapacity();
+  }
+
+  private rememberManaged<TManaged extends object, TCaller>(
+    key: string,
+    value: CredentialCacheManagedValue<TManaged, TCaller>,
+  ): void {
+    this.removeExpired();
+    this.deleteEntry(key);
+    this.entries.set(key, { value, expiresAt: null, dispose: () => value.dispose() });
+    this.evictToCapacity();
+  }
+
+  private evictToCapacity(): void {
     while (this.entries.size > this.maxEntries) {
       const oldest = this.entries.keys().next().value as string | undefined;
       if (oldest === undefined) return;
-      this.entries.delete(oldest);
+      this.deleteEntry(oldest);
     }
+  }
+
+  private deleteEntry(key: string): void {
+    const entry = this.entries.get(key);
+    if (!entry) return;
+    this.entries.delete(key);
+    entry.dispose?.();
+  }
+
+  private deleteManagedEntry<TManaged extends object, TCaller>(
+    key: string,
+    expected: CredentialCacheManagedValue<TManaged, TCaller>,
+  ): void {
+    if (this.entries.get(key)?.value === expected) this.deleteEntry(key);
   }
 
   private removeExpired(): void {
     const now = this.now();
     for (const [key, entry] of this.entries) {
-      if (entry.expiresAt !== null && entry.expiresAt <= now) this.entries.delete(key);
+      if (entry.expiresAt !== null && entry.expiresAt <= now) this.deleteEntry(key);
     }
   }
 }
