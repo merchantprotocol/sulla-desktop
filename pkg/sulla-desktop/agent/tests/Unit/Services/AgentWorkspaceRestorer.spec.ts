@@ -470,7 +470,7 @@ describe('C3 stopped/failed work kept as a bundle comes back on wake', () => {
     expect(fixture.inWorkspace('repo', 'rev-parse', 'HEAD')).toBe(fixture.wipCommit);
     expect(streams.containers).toEqual([target.containerName]);
     expect(lookup.restored).toEqual([HASH]);
-    expect(restorer.noticeFor(outcome)).toContain('local on agent/unpushed');
+    expect(restorer.noticeFor(outcome)).toContain(`local -> agent/unpushed @ ${ fixture.unpushedCommit.slice(0, 12) }`);
     expect(restorer.noticeFor(outcome)).toContain('never pushed, so push it when you can');
   });
 
