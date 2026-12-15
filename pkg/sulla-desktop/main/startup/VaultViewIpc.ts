@@ -11,7 +11,6 @@ import { VaultStatusMonitor } from './VaultStatusMonitor';
 import { agentWindowFromSender } from '@pkg/window/agentWindowTrust';
 import { InternalTabViewManager } from '@pkg/window/internalTabViewManager';
 import { VaultOpenSignal } from '@pkg/window/VaultOpenSignal';
-import { OwnerVaultIntegrationAccountBridge } from './OwnerVaultIntegrationAccountBridge';
 
 const console = Logging.sulla;
 
@@ -84,7 +83,6 @@ export class VaultViewIpc implements MainProcessIpcStep {
   async register(ctx: MainProcessIpcContext): Promise<void> {
     const { ipc, window, vaultViewManager } = ctx;
     const policy = new VaultIpcInputPolicy(window);
-    const ownerAccountBridge = new OwnerVaultIntegrationAccountBridge();
 
     // ── Vault: key management IPC handlers (main-process only — safeStorage) ──
     const { getVaultKeyService } = await import('@pkg/agent/services/VaultKeyService');
@@ -106,24 +104,6 @@ export class VaultViewIpc implements MainProcessIpcStep {
     ctx.vaultStatus = vaultStatus;
 
     ipc.handle('vault:status', () => vaultStatus.refresh());
-
-    // Narrow account-edit bridge: calls the existing owner-authenticated human Vault
-    // item API inside a temporary isolated renderer. Only the item revision returns.
-    ipc.handle('vault:integration-account-revision', async(
-      event: Electron.IpcMainInvokeEvent,
-      input: { integrationId: string; accountId: string },
-    ) => {
-      const ownerWindow = this.requireMainAccountEditor(event, window);
-      return ownerAccountBridge.readRevision(ownerWindow, input);
-    });
-
-    ipc.handle('vault:save-integration-account', async(
-      event: Electron.IpcMainInvokeEvent,
-      input: unknown,
-    ) => {
-      const ownerWindow = this.requireMainAccountEditor(event, window);
-      return ownerAccountBridge.save(ownerWindow, input);
-    });
 
     // Narrow metadata-only bridge for renderer integration settings. The broker
     // response is pre-sanitized by the vault and contains no credential fields.
@@ -393,19 +373,6 @@ export class VaultViewIpc implements MainProcessIpcStep {
   /** Logs bounded lifecycle metadata only; never log URLs, query/fragment or error text. */
   private logOpenExit(reason: VaultOpenExitReason, startedAt: number): void {
     console.info(`[VaultView] IPC open cancelled reason=${ reason } elapsedMs=${ Math.max(0, Math.round(performance.now() - startedAt)) }`);
-  }
-
-  /** Account saves are owner-only; agent windows may read safe metadata but cannot mutate an account. */
-  private requireMainAccountEditor(
-    event: Electron.IpcMainInvokeEvent,
-    windows: MainProcessIpcContext['window'],
-  ): Electron.BrowserWindow {
-    const mainWindow = windows.getWindow('main-agent');
-    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents ||
-        event.senderFrame !== event.sender.mainFrame) {
-      throw new Error('Untrusted integration account editor caller');
-    }
-    return mainWindow;
   }
 
   private safeMetadata(value: unknown): string | undefined {

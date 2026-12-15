@@ -7,7 +7,6 @@ import { AuditEventFormatter } from './AuditEventFormatter.js';
 import { AuditView } from './AuditView.js';
 import { ConnectView } from './ConnectView.js';
 import { CustomFieldEditor } from './CustomFieldEditor.js';
-import { HumanIntegrationAccountWriter } from './HumanIntegrationAccountWriter.js';
 import { IntegrationPropertiesEditor, ProxyRulesEditor } from './ItemEditorSections.js';
 import { ItemDetailView } from './ItemDetailView.js';
 import { ItemEditorView } from './ItemEditorView.js';
@@ -28,7 +27,6 @@ export class VaultConsoleApp {
     this.dom = new VaultDom(window.document);
     this.api = new VaultApi();
     this.state = new VaultState();
-    this.integrationAccountWriter = new HumanIntegrationAccountWriter(this.api);
     const auditFormatter = new AuditEventFormatter(this.state);
     const customFields = new CustomFieldEditor(this.dom, this.state, customFieldRules);
     this.list = new ItemListView(this.dom, this.state);
@@ -85,8 +83,6 @@ export class VaultConsoleApp {
 
   run() {
     this.bind();
-    this.window.__sullaVaultOwnerAccountBridge = request => this.integrationAccountWriter.execute(request);
-    this.window.__sullaVaultOwnerAccountBridgeReady = this.session.start().catch(error => this.session.showUnavailable(error));
-    return this.window.__sullaVaultOwnerAccountBridgeReady;
+    return this.session.start().catch(error => this.session.showUnavailable(error));
   }
 }
