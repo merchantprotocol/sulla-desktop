@@ -33,7 +33,7 @@
         @close="shelfRequest = null"
       />
       <!-- While the backend boots, say so above the message box; drafts stay editable. -->
-      <ChatStartingStrip :message="backendWaitMessage" :reason="backendReadiness?.reason.value ?? null" />
+      <ChatStartingStrip :message="backendWaitMessage" :reason="backendWaitReason" :hint="backendWaitHint" />
       <!-- The status line above the message box: the agents' live actions. It also drives the tab dots. -->
       <div class="composer-up-row">
         <div class="dock-status">
@@ -300,8 +300,6 @@ const activityContext = inject<{ tabId?: string; backendThreadId?: Ref<string | 
 const threadActivity = inject(THREAD_AGENT_ACTIVITY_KEY, null);
 // Absent outside ChatPage (no provider): treat the backend as ready, as before.
 const backendReadiness = inject(CHAT_BACKEND_READINESS_KEY, null);
-const backendReady = computed(() => backendReadiness?.ready.value ?? true);
-const backendWaitMessage = computed(() => backendReadiness?.message.value ?? '');
 const statusThreadId = computed(() => activityContext.backendThreadId?.value);
 const statusCheckIns = computed(() => threadActivity?.checkIns.value ?? []);
 const remoteTransport: RemoteChatTransport = {
@@ -317,6 +315,12 @@ const remoteTransport: RemoteChatTransport = {
 const remoteChat = new RemoteChatSession(controller, remoteTransport, text => {
   if (draft.value.trim() === text) draft.value = '';
 }, () => tabActive?.value !== false, inject(PENDING_THREAD_RESTORE, null));
+// A remote-device chat runs on that device, so local boot never holds it.
+const backendGated = computed(() => !!backendReadiness && !remoteChat.remote.value);
+const backendReady = computed(() => !backendGated.value || (backendReadiness?.ready.value ?? true));
+const backendWaitReason = computed(() => backendGated.value ? (backendReadiness?.reason.value ?? null) : null);
+const backendWaitMessage = computed(() => backendGated.value ? (backendReadiness?.message.value ?? '') : '');
+const backendWaitHint = computed(() => backendGated.value ? (backendReadiness?.hint.value ?? '') : '');
 const statusRunActive = computed(() => remoteChat.remote.value ? remoteChat.running.value : controller.isRunning.value);
 // The status line, glow and typing bubble share one rule: this chat's own turn or any working sub-agent.
 const isRunActive = computed(() => ComposerGlow.isRunning(statusRunActive.value, threadActivity?.projection.value.agents ?? []));
