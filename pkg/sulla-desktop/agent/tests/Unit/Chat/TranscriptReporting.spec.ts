@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Diagnostic selection: unchanged main baseline for PR #3828 comparison; no test behavior change.
 // @vitest-environment jsdom
 
 import '../../Support/TestHomeEnv';
