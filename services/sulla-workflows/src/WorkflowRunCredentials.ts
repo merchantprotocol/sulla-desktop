@@ -21,8 +21,9 @@ export class WorkflowRunCredentials {
   /** Default lifetime of a per-call tool capability (unchanged from before VM exec support). */
   static readonly TOOL_CAPABILITY_TTL_SECONDS = 3600;
   /**
-   * A VM exec call also carries the runner credential, and the gateway bounds
-   * that request to 120 seconds, so its capability lives no longer than the call.
+   * The tool API checks this signed capability at request entry. VM exec may run
+   * longer than this TTL, so 120 seconds limits the capability's replay window;
+   * it is not the execution deadline.
    */
   static readonly VM_EXEC_CAPABILITY_TTL_SECONDS = 120;
 
