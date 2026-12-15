@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { createVitest } from 'vitest/node';
-import { AgentRelatedPlan } from './agent-related-plan.mjs';
+import { AGENT_TEST_DIRECT_EXCLUDED_PATH, AgentRelatedPlan } from './agent-related-plan.mjs';
 import { PerPrTestRunner } from './test-pr.mjs';
 
 class InventoryFixture {
@@ -75,6 +75,21 @@ test('real Vitest discovery separates direct resolved imports from transitive im
     await ctx?.close();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('overflow direct inventory excludes the heartbeat spec kept in its isolated lane', async() => {
+  // Story: Jonathon can merge quota-wait changes without the agent-test shards crashing before they run
+  // Asked: 2026-12-15 · Source: quota-wait CI fix brief
+  // Catches: the planner expecting the heartbeat spec after the direct lane excludes it
+  const fixture = new InventoryFixture();
+  const input = fixture.make(121, 0);
+  input.specs[0].moduleId = join(input.root, AGENT_TEST_DIRECT_EXCLUDED_PATH);
+  input.changed = [AGENT_TEST_DIRECT_EXCLUDED_PATH];
+  const plan = await AgentRelatedPlan.create({ ...input, imports: { read: async() => [] } });
+  assert.equal(plan.route, 'overflow');
+  assert(!plan.direct.includes(AGENT_TEST_DIRECT_EXCLUDED_PATH));
+  AgentRelatedPlan.verifyInventory(plan, 'direct', input.root, []);
+  assert.throws(() => AgentRelatedPlan.verifyInventory(plan, 'direct', input.root, [input.specs[0]]), /different.*selection/);
 });
 
 test('required aggregate rejects missing, failed, stale or different overflow results', async() => {
