@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { SavedWorkspaceLookup } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceSaveTypes';
+import { AgentWorkspaceRemovalGateRegistry, type AgentWorkspaceRemovalGate } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
 
 import { AGENT_PERSISTENCE_KIND_LABEL } from './AgentContainerInventory';
 import { AGENT_WORKSPACE_REMOVE_BATCH_LIMIT } from './GuestConversationWorkspaceRemover';
@@ -36,8 +37,9 @@ export interface AgentWorkspaceSweeperDependencies {
   policy: Pick<AgentWorkspaceRetentionPolicy, 'assess'>;
   reporter: AgentWorkspaceGitStateReporter;
   savedWorkspaceRecords?: Pick<SavedWorkspaceLookup, 'find'>;
-  /** Legacy fallback: a clean git-state receipt newer than the last modification proves the work is on GitHub. */
+  /** Receipt evidence is diagnostic only; durable save records are the only prior-pass proof. */
   gitStateProof?: Pick<AgentWorkspaceGitStateSaveProof, 'evaluate'>;
+  removalGate?: Pick<AgentWorkspaceRemovalGate, 'hasWaiter' | 'tryRunExclusive'>;
   logger: AgentContainerPruneLogger;
   now?: () => number;
   maxRemovalsPerPass?: number;
@@ -77,6 +79,7 @@ export class AgentWorkspaceSweepPass {
   private readonly now: () => number;
   private readonly maxRemovals: number;
   private readonly timeBudgetMs: number;
+  private readonly removalGate: Pick<AgentWorkspaceRemovalGate, 'hasWaiter' | 'tryRunExclusive'>;
   private readonly ignoredContainerIds = new Set<string>();
   private readonly delegatedEvidence = new Map<string, AgentWorkspaceDelegatedEvidence>();
   private readonly verifiedSaveTimes = new Map<string, number>();
@@ -96,6 +99,7 @@ export class AgentWorkspaceSweepPass {
     this.now = dependencies.now ?? Date.now;
     this.maxRemovals = Math.min(dependencies.maxRemovalsPerPass ?? AGENT_WORKSPACE_REMOVE_BATCH_LIMIT, AGENT_WORKSPACE_REMOVE_BATCH_LIMIT);
     this.timeBudgetMs = dependencies.timeBudgetMs ?? AGENT_WORKSPACE_SWEEP_TIME_BUDGET_MS;
+    this.removalGate = dependencies.removalGate ?? AgentWorkspaceRemovalGateRegistry.shared();
   }
 
   /**
@@ -122,8 +126,7 @@ export class AgentWorkspaceSweepPass {
    * Records a pruned container's identity (its labels die with it) for the batched sweep.
    * A successful save-then-remove outcome proves the workspace may be deleted this pass. A
    * durable save record from an earlier pass also proves it, but only when it covers the latest
-   * workspace modification. For legacy workspaces without a record, a clean git-state receipt
-   * checked no earlier than the latest modification is the last proof; a Docker removal alone is not.
+   * workspace modification. Git-state receipts are diagnostic only; a Docker removal alone is not proof.
    */
   async sweepPrunedContainer(container: AgentContainerInventoryItem, verifiedRemoval?: VerifiedContainerRemoval): Promise<void> {
     const jobId = this.delegatedJobId(container);
@@ -219,42 +222,60 @@ export class AgentWorkspaceSweepPass {
     const batch = candidates.slice(0, Math.max(0, remaining));
     for (let index = batch.length; index < candidates.length; index++) this.increment('batch-limit-reached');
     if (!batch.length) return;
-    if (this.remainingBudgetMs() <= 0) {
-      batch.forEach(() => this.increment('time-budget-exhausted'));
-      return;
-    }
-    const confirmed = await this.recheckOwners(batch);
-    if (!confirmed.length) return;
-
-    // Log first: unpushed or unknown git state is visible before anything is deleted.
-    const verdicts = new Map<string, RemovedAgentWorkspace['gitState']>();
-    for (const candidate of confirmed) {
-      const report = this.dependencies.reporter.report(`agent workspace ${ candidate.listing.hash }`, candidate.decision.jobId, candidate.listing);
-      verdicts.set(candidate.listing.hash, report.verdict);
-      if (report.verdict !== 'clean') this.warnings.push(report.message);
-    }
-
-    const requests: AgentWorkspaceRemovalRequest[] = confirmed.map(candidate => ({
-      hash:               candidate.listing.hash,
-      notModifiedAfterMs: candidate.decision.notModifiedAfterMs,
-    }));
-    const remainingMs = this.remainingBudgetMs();
-    if (remainingMs <= 0) {
-      confirmed.forEach(() => this.increment('time-budget-exhausted'));
-      return;
-    }
-    const results = new Map((await this.dependencies.directories.remove(requests, remainingMs)).map(result => [result.hash, result]));
-    for (const candidate of confirmed) {
-      const result = results.get(candidate.listing.hash);
-      if (!result?.removed) {
-        const reason = result?.skippedReason ?? 'not-returned';
-        this.increment(`guest-${ reason.split(':')[0] }`);
-        this.dependencies.logger.info(`Kept agent workspace ${ candidate.listing.hash } after the final guest check: ${ reason }`);
+    for (const candidate of batch) {
+      const hash = candidate.listing.hash;
+      if (this.remainingBudgetMs() <= 0) {
+        this.increment('time-budget-exhausted');
         continue;
       }
-      const record = this.record(candidate, result.bytes, verdicts.get(candidate.listing.hash) ?? 'unknown');
-      this.removed.push(record);
-      this.dependencies.logger.info(`Removed agent workspace ${ record.hash } job=${ record.jobId ?? 'unknown' } task=${ record.taskIndex ?? 'unknown' } bytes=${ record.bytes } gitState=${ record.gitState }`);
+      if (this.removalGate.hasWaiter(hash)) {
+        this.increment('workspace-removal-waiter-pending');
+        this.dependencies.logger.info(`Kept agent workspace ${ hash }: workspace launch or wake is waiting for removal gate`);
+        continue;
+      }
+
+      const attempt = await this.removalGate.tryRunExclusive(hash, async() => {
+        // A launch can queue after tryRunExclusive reserves this hash but before its callback runs.
+        if (this.removalGate.hasWaiter(hash)) {
+          this.increment('workspace-removal-waiter-pending');
+          this.dependencies.logger.info(`Kept agent workspace ${ hash }: workspace launch or wake is waiting for removal gate`);
+          return;
+        }
+
+        // Keep ownership validation, guest deep-mtime validation and the final rename inside the
+        // same per-hash critical section as wake/launch. Guest removal rechecks the waiter state
+        // after its deep scan, immediately before the rename phase starts.
+        const [confirmed] = await this.recheckOwners([candidate]);
+        if (!confirmed) return;
+
+        const report = this.dependencies.reporter.report(`agent workspace ${ hash }`, candidate.decision.jobId, candidate.listing);
+        if (report.verdict !== 'clean') this.warnings.push(report.message);
+        const remainingMs = this.remainingBudgetMs();
+        if (remainingMs <= 0) {
+          this.increment('time-budget-exhausted');
+          return;
+        }
+        const request: AgentWorkspaceRemovalRequest = {
+          hash,
+          notModifiedAfterMs: candidate.decision.notModifiedAfterMs,
+        };
+        const [result] = await this.dependencies.directories.remove([request], remainingMs, () => !this.removalGate.hasWaiter(hash));
+        if (!result?.removed) {
+          const reason = result?.skippedReason ?? 'not-returned';
+          this.increment(`guest-${ reason.split(':')[0] }`);
+          this.dependencies.logger.info(`Kept agent workspace ${ hash } after the final guest check: ${ reason }`);
+          return;
+        }
+        const record = this.record(candidate, result.bytes, report.verdict);
+        this.removed.push(record);
+        this.dependencies.logger.info(`Removed agent workspace ${ record.hash } job=${ record.jobId ?? 'unknown' } task=${ record.taskIndex ?? 'unknown' } bytes=${ record.bytes } gitState=${ record.gitState }`);
+      }, 'removal');
+
+      if (!attempt.ran) {
+        const reason = this.removalGate.hasWaiter(hash) ? 'workspace-removal-waiter-pending' : 'workspace-removal-gate-held';
+        this.increment(reason);
+        this.dependencies.logger.info(`Kept agent workspace ${ hash }: ${ reason }`);
+      }
     }
   }
 
@@ -269,10 +290,9 @@ export class AgentWorkspaceSweepPass {
 
   /**
    * Same-pass save/remove is the fast path; otherwise a durable save record must cover current data.
-   * Without one, a clean git-state receipt checked no earlier than the newest content modification
-   * (the receipt file and directory mtimes are excluded because writing the receipt bumps them)
-   * proves the work is on GitHub. The scan is shallow; the receipt's own clean/pushed counts and the
-   * terminal, unreferenced owner checks cover nested edits it cannot see.
+   * Without one, git-state receipts are evaluated for diagnostics only and cannot prove deletion is
+   * safe. The scan is shallow; only the guest's final deep-mtime and no-reference checks authorize
+   * removing data after a durable save record.
    * Ownership and container references were already checked by the policy and are re-checked
    * before removal. A kept workspace logs exactly one line.
    */
@@ -296,12 +316,8 @@ export class AgentWorkspaceSweepPass {
 
     const receipt = proof.evaluate(listing, listing.newestShallowContentMtimeMs ?? null);
     if (receipt.proven) {
-      this.dependencies.logger.info(`Agent workspace ${ listing.hash } may be removed without a saved-workspace record: ${ receipt.message }`);
-      const checkedAtMs = listing.gitState?.checkedAt;
-      if (typeof checkedAtMs === 'number' && Number.isFinite(checkedAtMs) && checkedAtMs > 0) return checkedAtMs;
-      this.increment(savedRecord.reason);
-      this.increment('git-state-receipt-invalid-checked-at');
-      this.dependencies.logger.warn(`Kept agent workspace ${ listing.hash }: ${ savedRecord.message }; git-state receipt has no valid checkedAt`);
+      this.increment('receipt-proof-disabled');
+      this.dependencies.logger.info(`Kept agent workspace ${ listing.hash }: receipt-proof-disabled (${ receipt.message })`);
       return undefined;
     }
     this.increment(savedRecord.reason);

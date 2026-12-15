@@ -67,7 +67,9 @@ export type AgentWorkspaceGitStateSaveProofResult =
   | { proven: false; reason: string; message: string };
 
 /**
- * Decides whether a workspace's `.workspace-git-state.json` receipt proves its work is on GitHub:
+ * Evaluates whether a workspace's `.workspace-git-state.json` receipt appears clean and complete
+ * enough for diagnostics. Receipt evidence is never deletion authority because it cannot establish
+ * that the recorded commits still exist on GitHub:
  * a readable receipt without a probe error, at least one repo, every repo with zero dirty files
  * (git status --porcelain, so untracked files count), zero unpushed commits and an upstream, and
  * a checkedAt no older than the workspace's newest content modification (newestContentMtimeMs: direct

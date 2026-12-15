@@ -4,6 +4,8 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
+import type { AgentWorkspaceRemovalGate } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
+import type { SavedWorkspaceRecord } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceSaveTypes';
 import { AgentWorkspaceGitStateReporter, AgentWorkspaceGitStateSaveProof } from '@pkg/main/agentContainerPrune/AgentWorkspaceGitStateReporter';
 import type { AgentWorkspaceOwnership } from '@pkg/main/agentContainerPrune/AgentWorkspaceOwnershipResolver';
 import { AgentWorkspaceRetentionPolicy } from '@pkg/main/agentContainerPrune/AgentWorkspaceRetentionPolicy';
@@ -75,6 +77,8 @@ const TERMINAL_OWNER: AgentWorkspaceOwnership = {
 interface HarnessOptions {
   owners?: AgentWorkspaceOwnership[];
   withProof?: boolean;
+  removalGate?: AgentWorkspaceRemovalGate;
+  savedRecord?: SavedWorkspaceRecord | null;
 }
 
 function createHarness(entry: AgentWorkspaceDirectoryListing, options: HarnessOptions = {}) {
@@ -108,8 +112,9 @@ function createHarness(entry: AgentWorkspaceDirectoryListing, options: HarnessOp
     owners,
     policy: new AgentWorkspaceRetentionPolicy(0),
     reporter: new AgentWorkspaceGitStateReporter(logger),
-    savedWorkspaceRecords: { find: vi.fn(async() => null) },
+    savedWorkspaceRecords: { find: vi.fn(async() => options.savedRecord ?? null) },
     ...(options.withProof === false ? {} : { gitStateProof: proof }),
+    ...(options.removalGate ? { removalGate: options.removalGate } : {}),
     logger,
     now: () => NOW,
   });
@@ -125,9 +130,8 @@ function createHarness(entry: AgentWorkspaceDirectoryListing, options: HarnessOp
 }
 
 describe('AgentWorkspaceGitStateSaveProof through the workspace sweep', () => {
-  // risk: disk leak — writing the receipt bumps the receipt and directory mtimes after checkedAt; a
-  // clean receipt must still prove a legacy workspace saved when its content predates checkedAt.
-  it('removes a legacy workspace whose clean receipt is newer than its content even though the directory and receipt mtimes are later', async() => {
+  // risk: data loss — a clean receipt cannot prove commits still exist on GitHub or cover all workspace state.
+  it('keeps a legacy workspace when the only save proof is a clean receipt', async() => {
     const entry = listing();
     expect(entry.newestShallowMtimeMs).toBeGreaterThan(CHECKED_AT);
     const harness = createHarness(entry);
@@ -135,9 +139,9 @@ describe('AgentWorkspaceGitStateSaveProof through the workspace sweep', () => {
     const receipt = await harness.run();
 
     expect(harness.evaluate).toHaveBeenCalledWith(entry, CONTENT_MTIME);
-    expect(harness.directories.remove).toHaveBeenCalledTimes(1);
-    expect(harness.directories.remove).toHaveBeenCalledWith([{ hash: HASH, notModifiedAfterMs: CHECKED_AT }], expect.any(Number));
-    expect(receipt).toMatchObject({ status: 'completed', removed: [{ hash: HASH, jobId: 'job-legacy', gitState: 'clean', bytes: 8_192 }], skippedCounts: {} });
+    expect(harness.directories.remove).not.toHaveBeenCalled();
+    expect(receipt).toMatchObject({ status: 'completed', removed: [], skippedCounts: { 'receipt-proof-disabled': 1 } });
+    expect(harness.logger.info).toHaveBeenCalledWith(expect.stringContaining('receipt-proof-disabled'));
   });
 
   // risk: data loss — content written after the receipt probe may not be on GitHub.
@@ -204,12 +208,24 @@ describe('AgentWorkspaceGitStateSaveProof through the workspace sweep', () => {
   });
 
   // risk: data loss — a container that starts using the workspace between listing and removal keeps it.
-  it('keeps a clean-receipt workspace when the recheck before removal finds a container reference', async() => {
-    const harness = createHarness(listing(), { owners: [TERMINAL_OWNER, { ...TERMINAL_OWNER, referencedByContainer: true }] });
+  it('keeps a durably saved workspace when the recheck before removal finds a container reference', async() => {
+    const savedRecord: SavedWorkspaceRecord = {
+      persistenceHash: HASH,
+      kind: 'delegated',
+      jobId: 'job-legacy',
+      taskIndex: 0,
+      repos: [],
+      savedAt: new Date(RECEIPT_WRITE_MTIME + 1_000).toISOString(),
+      reason: 'failed',
+    };
+    const harness = createHarness(listing(), {
+      owners: [TERMINAL_OWNER, { ...TERMINAL_OWNER, referencedByContainer: true }],
+      savedRecord,
+    });
 
     const receipt = await harness.run();
 
-    expect(harness.evaluate).toHaveBeenCalledTimes(1);
+    expect(harness.evaluate).not.toHaveBeenCalled();
     expect(harness.directories.remove).not.toHaveBeenCalled();
     expect(receipt).toMatchObject({ removed: [], skippedCounts: { 'recheck-container-references-workspace': 1 } });
   });
@@ -243,18 +259,18 @@ describe('AgentWorkspaceGitStateSaveProof through the workspace sweep', () => {
     expect(harness.logger.warn).toHaveBeenCalledWith(expect.stringContaining('entries the git-state receipt does not cover'));
   });
 
-  // risk: disk leak — a legacy workspace whose only content is a listed, clean, pushed repo is reclaimed.
+  // risk: data loss — even a receipt covering every listed repo remains diagnostic, not deletion authority.
   it.each([
     ['legacy workspace/ repo', LEGACY_REPO_PATH, [{ path: 'workspace', directory: true }, { path: 'workspace/repo', directory: true }]],
     ['top-level repo (trailing slash, unnormalised path)', `${ ROOT }//${ HASH }/repo/`, [{ path: 'repo', directory: true }]],
-  ] as const)('removes a workspace whose only content besides runtime state is a listed repo (%s)', async(_label, repoPath, extra) => {
+  ] as const)('keeps a workspace whose only proof besides runtime state is a listed repo receipt (%s)', async(_label, repoPath, extra) => {
     const gitState = cleanGitState({ repos: [{ path: repoPath, branch: 'feature', head: 'abc', dirtyFiles: 0, unpushedCommits: 0, upstream: 'origin/feature' }] });
     const harness = createHarness(listing({ gitState, shallowEntries: [...RUNTIME_ENTRIES, ...extra] }));
 
     const receipt = await harness.run();
 
-    expect(harness.directories.remove).toHaveBeenCalledTimes(1);
-    expect(receipt).toMatchObject({ removed: [{ hash: HASH }], skippedCounts: {} });
+    expect(harness.directories.remove).not.toHaveBeenCalled();
+    expect(receipt).toMatchObject({ removed: [], skippedCounts: { 'receipt-proof-disabled': 1 } });
   });
 
   // risk: data loss — a repo path from another workspace hash must not cover this workspace's directory.

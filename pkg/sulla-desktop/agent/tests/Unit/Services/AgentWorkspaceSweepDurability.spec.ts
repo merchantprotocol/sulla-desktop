@@ -210,7 +210,9 @@ describe('AgentWorkspaceSweepPass save-proof guard', () => {
     expect(harness.savedWorkspaceRecords.find).not.toHaveBeenCalled();
     expect(harness.inventory.removeStopped).toHaveBeenCalledWith(CONTAINER_ID);
     expect(harness.directories.remove).toHaveBeenCalledTimes(1);
-    expect(harness.directories.remove).toHaveBeenCalledWith([{ hash: HASH, notModifiedAfterMs: SAME_PASS_SAVED_AT }], expect.any(Number));
+    expect(harness.directories.remove).toHaveBeenCalledWith(
+      [{ hash: HASH, notModifiedAfterMs: SAME_PASS_SAVED_AT }], expect.any(Number), expect.any(Function),
+    );
     expect(result.workspaces).toMatchObject({
       removed: [{ hash: HASH, gitState: 'unpushed' }],
       skippedCounts: {},
@@ -226,7 +228,9 @@ describe('AgentWorkspaceSweepPass save-proof guard', () => {
 
     expect(findSavedRecord).toHaveBeenCalledWith(HASH);
     expect(harness.directories.remove).toHaveBeenCalledTimes(1);
-    expect(harness.directories.remove).toHaveBeenCalledWith([{ hash: HASH, notModifiedAfterMs: NOW - HOUR }], expect.any(Number));
+    expect(harness.directories.remove).toHaveBeenCalledWith(
+      [{ hash: HASH, notModifiedAfterMs: NOW - HOUR }], expect.any(Number), expect.any(Function),
+    );
     expect(result.workspaces).toMatchObject({
       removed: [{ hash: HASH, gitState: 'unpushed' }],
       skippedCounts: {},
