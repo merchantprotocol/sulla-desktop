@@ -127,3 +127,41 @@ never accepts a controlled reconstruction as the historical arm. If a
 controlled reconstruction is added later, keep it in a separate diagnostic
 whose outputs are excluded from historical arm rows, paired comparisons, and
 qualification. A mock cannot turn a pilot into a qualification result.
+
+## Retrieval-only pilot on the multi-domain observation rows
+
+`retrieval-benchmark.ts` compares three real retrievers on
+`synthetic-observation-corpus.json` and never touches a database:
+
+- **candidate**: `MultiDomainRecallEngine` reading through
+  `MultiDomainObservationRecallSource`, which serves the eight domains as
+  separate partitions of current revisions of active observations (the same
+  rows `MultiDomainObservationReadRepository.list` returns). It runs twice,
+  lexical-only (default) and dense after an explicit foreground prewarm. The
+  separate conversation lookup is a synthetic in-memory
+  `AuthorizedConversationSource`.
+- **v7**: the live reader `recallV7SubjectMemory`. v7 has no observation rows,
+  so each current observation becomes a global v7 conclusion item and each
+  conversation excerpt a v7 episode.
+- **legacy ranker**: `RankedRecallIndex.searchPerDomain` (`rankedRecall.ts`
+  and `ranker_v1.json` are byte-identical to `821d5cd77`), hits merged by score.
+  It has no conversation lane.
+
+All arms are rendered and scored with this folder's `EvidenceContextRenderer`
+and `EvidenceMetricScorer` at the same evidence token budget (2,000 and 10,000;
+tokens counted as characters / 4). No answer model is called, so there are no
+factual-answer scores. This is a nonqualifying pilot, not the frozen
+orchestrator run, and the historical recall agent is not included.
+
+```sh
+POTION_MODEL_DIR=<dir with model.int8.bin + tokenizer.json> \
+  yarn tsx scripts/multi-domain-memory-eval/retrieval-benchmark.ts --json /tmp/recall-pilot.json
+```
+
+The corpus is fictional and deterministic (seed 20261214). It has 405 stored
+revisions (401 current and active), skewed across domains (projects 144, human 74,
+agent 64, environment 54, world 33, business 24, skills 5, observation 3), plus
+superseded and archived revisions and 16 conversation excerpts. Its 35 cases are
+direct, paraphrase, quiet-domain-under-noise, multi-domain, correction, no-answer
+and conversation-only. No row is marked priority, because storage 0191 has no
+priority signal. **The priority lane is not exercised.**
