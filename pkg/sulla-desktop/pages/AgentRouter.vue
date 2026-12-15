@@ -952,6 +952,7 @@ onMounted(async() => {
 });
 
 onUnmounted(() => {
+  shellTabRevealGate.dispose();
   legacyHiddenTabReleaser.dispose();
   window.removeEventListener(HiddenChatTabPageState.ACTIVITY_EVENT, onHiddenChatPageActivity);
   ownerChatNavigation.stop();
