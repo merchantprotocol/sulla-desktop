@@ -43,7 +43,7 @@ export interface AgentContainerSaveThenRemoveDependencies {
  * re-check -> save to GitHub and verify -> write the durable record -> re-check
  * -> docker rm -v. Any failure keeps the container and logs one line; the next
  * pass retries. Absolute rule: nothing is removed unless its work is on GitHub
- * or recorded as the work itself. An untracked file excluded from a save is
+ * or recorded as the work itself. Any path excluded from a save is
  * unsaved work for every lifecycle state, so the container stays. When a push
  * is impossible for stopped/failed work (C5), or finished work under disk
  * pressure (C6 / legacy pressure), the repo is kept as a verified git bundle
@@ -103,7 +103,7 @@ export class AgentContainerSaveThenRemove {
       return { status: 'skipped', reason: 'save-failed' };
     }
     if (saved.excluded?.length) {
-      this.dependencies.logger.warn(`Kept ${ name } (${ request.reason }): the saver reported excluded untracked files despite success. Nothing was removed; retrying next pass.`);
+      this.dependencies.logger.warn(`Kept ${ name } (${ request.reason }): the saver reported excluded work paths despite success. Nothing was removed; retrying next pass.`);
       return { status: 'skipped', reason: 'save-failed' };
     }
     if (this.launchQueued(key, name, 'after the save')) return { status: 'skipped', reason: 'launch-waiting' };
@@ -127,6 +127,10 @@ export class AgentContainerSaveThenRemove {
     if (!beforeRemove) return { status: 'skipped', reason: 'container-disappeared' };
     if (beforeRemove.running) {
       this.dependencies.logger.info(`Kept ${ name }: it started again during the save; its record stays for the next pass.`);
+      return { status: 'skipped', reason: 'recheck-not-removable' };
+    }
+    if (!this.sameInspectedRun(current, beforeRemove)) {
+      this.dependencies.logger.info(`Kept ${ name }: its StartedAt or FinishedAt state changed during the save; its record stays for the next pass.`);
       return { status: 'skipped', reason: 'recheck-not-removable' };
     }
     try {
@@ -159,6 +163,14 @@ export class AgentContainerSaveThenRemove {
     } catch {
       return undefined;
     }
+  }
+
+  private sameInspectedRun(before: AgentContainerInventoryItem, after: AgentContainerInventoryItem): boolean {
+    const sameFinishedAt = before.finishedAt !== undefined || after.finishedAt !== undefined
+      ? before.finishedAt === after.finishedAt
+      : before.finishedAtMs === after.finishedAtMs;
+
+    return before.startedAt === after.startedAt && sameFinishedAt;
   }
 
   private record(

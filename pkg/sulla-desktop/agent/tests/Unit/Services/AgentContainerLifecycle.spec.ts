@@ -286,6 +286,27 @@ describe('C2 parked save-and-remove', () => {
     expect(lines).toHaveLength(1);
     expect(lines[0]).toMatch(/Kept sulla-agent-p3-0-gen \(parked\): its work is not safely on GitHub or in a verified bundle — app: push failed: Could not resolve host/);
   });
+
+  // risk: data loss — a different Docker run must not be removed using a save record from the prior run.
+  it.each([
+    ['StartedAt', { startedAt: '2026-12-11T11:59:59.000Z' }],
+    ['FinishedAt', { finishedAt: '2026-12-11T11:59:59.123456789Z' }],
+  ] as const)('keeps a container when %s changes after saving', async(_field, change) => {
+    rig.world.add(agent('state-race', 61 * MIN), PARKED);
+    const inspect = rig.world.inspect.bind(rig.world);
+    let inspectionCount = 0;
+    rig.world.inspect = vi.fn(async(id: string) => {
+      const result = await inspect(id);
+      inspectionCount++;
+      return inspectionCount === 2 ? { ...result, ...change } : result;
+    });
+
+    await rig.pruner().runScheduledPass();
+
+    expect(rig.world.containers.has('state-race')).toBe(true);
+    expect(rig.world.removed).toEqual([]);
+    expect(rig.logs.matching(/StartedAt or FinishedAt state changed during the save/)).toHaveLength(1);
+  });
 });
 
 describe('C4 finished removal after 2 h', () => {

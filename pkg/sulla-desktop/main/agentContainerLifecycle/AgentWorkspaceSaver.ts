@@ -121,7 +121,7 @@ type RepoAttempt =
  *   A. a no-network, no-token sandbox builds the WIP commit with a temp index
  *      (HEAD, index and the agent's branch untouched) under refs/sulla/wip/<tag>-<ts>;
  *   B. a push sandbox copies that ref into a fresh bare repo and pushes it to
- *      `sulla/wip/<tag>-<ts>` on github.com only, then verifies it with ls-remote
+ *      `sulla/wip/<tag>-<ts>-head` on github.com only, then verifies it with ls-remote
  *      (a clean HEAD that is already a remote branch tip is recorded as-is);
  *   C. when the push is impossible and the caller allows it (stopped/failed
  *      work), a no-network sandbox writes a verified bundle that is archived on the Mac.
@@ -253,7 +253,11 @@ class AgentWorkspaceSaveAttempt {
   private async discover(): Promise<{ repos: DiscoveredRepo[] } | { reason: string }> {
     let output: string;
     try {
-      output = await this.shell.run(['sh', '-c', AgentWorkspaceSaveGitScript.DISCOVER, 'sulla-workspace-discover', this.context.layer.upperDir], '', this.context.timeoutMs);
+      output = await this.shell.run(
+        ['sh', '-c', AgentWorkspaceSaveGitScript.DISCOVER, 'sulla-workspace-discover', this.context.layer.upperDir, this.context.layer.workingDir],
+        '',
+        this.context.timeoutMs,
+      );
     } catch (error) {
       return { reason: `could not search the writable layer for repos: ${ this.message(error) }` };
     }
@@ -264,6 +268,7 @@ class AgentWorkspaceSaveAttempt {
       const fields = line.split('\t');
       if (fields[0] === 'R' && fields.length === 3) repos.push({ containerPath: fields[1], owner: fields[2] });
       else if (fields[0] === 'F' && fields.length >= 3) failures.push(`${ this.relative(fields[1]) }: ${ fields.slice(2).join(' ') }`);
+      else if (fields[0] === 'L' && fields.length >= 2) failures.push(fields.slice(1).join(' '));
       else if (fields[0] === 'D' && fields.length === 2) dataBytes = Number.parseInt(fields[1], 10) || 0;
     }
     if (failures.length) return { reason: failures.join('; ') };
@@ -276,9 +281,18 @@ class AgentWorkspaceSaveAttempt {
 
   private async saveRepo(found: DiscoveredRepo, index: number): Promise<RepoAttempt> {
     const relativePath = this.relative(found.containerPath);
+    let absolutePath: string | undefined;
+    try {
+      absolutePath = this.absolutePathForRestore(found.containerPath);
+    } catch (error) {
+      return { kind: 'failed', reason: this.message(error) };
+    }
     const repo: AgentWorkspaceSandboxRepo = { upperDir: this.context.layer.upperDir, image: this.context.layer.image, containerPath: found.containerPath, owner: found.owner };
     const wipRef = `refs/sulla/wip/${ this.tag }-${ this.context.timestamp }`;
-    const wipBranch = `sulla/wip/${ this.tag }-${ this.context.timestamp }${ index ? `-${ index }` : '' }`;
+    const remoteWipBase = `sulla/wip/${ this.tag }-${ this.context.timestamp }${ index ? `-${ index }` : '' }`;
+    // Keep the HEAD ref beside the per-branch namespace: Git cannot store a branch
+    // and child refs such as <tag>/<branch> at the same time.
+    const wipBranch = `${ remoteWipBase }-head`;
 
     let commitOutput: string;
     try {
@@ -288,6 +302,8 @@ class AgentWorkspaceSaveAttempt {
       return { kind: 'failed', reason: `the commit sandbox could not run: ${ this.message(error) }` };
     }
     let committed: { url: string; branch: string; head: string; wip: string } | undefined;
+    let commitFailure: string | undefined;
+    const additionalBranches: Array<{ wipRef: string; originalBranch: string; head: string; kind: 'branch' | 'stash' }> = [];
     const excludedHere: AgentWorkspaceExcludedFile[] = [];
     for (const line of commitOutput.split('\n')) {
       const fields = line.split('\t');
@@ -297,13 +313,22 @@ class AgentWorkspaceSaveAttempt {
         excludedHere.push({ relativePath, file: fields[1], reason: fields[2] });
       } else if (fields[0] === 'C' && fields.length === 5) {
         committed = { url: fields[1], branch: fields[2], head: fields[3], wip: fields[4] };
+      } else if (fields[0] === 'B' && fields.length === 4) {
+        additionalBranches.push({ wipRef: fields[1], originalBranch: fields[2], head: fields[3], kind: 'branch' });
+      } else if (fields[0] === 'T' && fields.length === 3) {
+        additionalBranches.push({ wipRef: fields[1], originalBranch: 'stash', head: fields[2], kind: 'stash' });
       } else if (fields[0] === 'F' && fields.length >= 2) {
-        return { kind: 'failed', reason: fields.slice(1).join(' ') };
+        commitFailure = fields.slice(1).join(' ');
       }
     }
-    if (excludedHere.length && this.context.options.failOnExcludedFiles) {
-      return { kind: 'failed', reason: `untracked files would not be saved: ${ excludedHere.map(file => `${ file.file } (${ file.reason })`).join(', ').slice(0, 1_000) }` };
+    const secretLike = excludedHere.filter(file => file.reason === 'secret-like');
+    if (secretLike.length) {
+      return { kind: 'failed', reason: `secret-like: ${ secretLike.map(file => file.file).join(', ').slice(0, 1_000) }` };
     }
+    if (excludedHere.length && this.context.options.failOnExcludedFiles) {
+      return { kind: 'failed', reason: `excluded files would not be saved: ${ excludedHere.map(file => `${ file.file } (${ file.reason })`).join(', ').slice(0, 1_000) }` };
+    }
+    if (commitFailure) return { kind: 'failed', reason: commitFailure };
     this.excluded.push(...excludedHere);
     if (!committed) {
       return commitOutput.split('\n').some(line => line.startsWith('K\t')) ? { kind: 'nothing' } : { kind: 'failed', reason: 'the commit sandbox reported no result' };
@@ -321,6 +346,25 @@ class AgentWorkspaceSaveAttempt {
     } else {
       const pushed = await this.push(repo, { wipRef, sha: committed.wip, url, branch: wipBranch, originalBranch: committed.branch, clean: committed.wip === committed.head });
       if ('branch' in pushed) {
+        const pushedBranches: string[] = [];
+        for (const extra of additionalBranches) {
+          const target = extra.kind === 'stash' ? `${ remoteWipBase }/stash` : `${ remoteWipBase }/${ extra.originalBranch }`;
+          const branchPush = await this.push(repo, {
+            wipRef: extra.wipRef,
+            sha: extra.head,
+            url,
+            branch: target,
+            originalBranch: extra.originalBranch,
+            // This ref is deliberately outside the checkout's fetched remote refs;
+            // always push the requested WIP destination and verify that exact ref.
+            clean: false,
+          });
+          if (!('branch' in branchPush)) {
+            return { kind: 'failed', reason: `local ${ extra.kind } ${ extra.originalBranch } could not be saved: ${ branchPush.reason }` };
+          }
+          pushedBranches.push(branchPush.branch);
+        }
+
         return {
           kind: 'saved',
           repo: {
@@ -330,6 +374,8 @@ class AgentWorkspaceSaveAttempt {
             head: committed.wip,
             ...(committed.wip !== committed.head ? { wipCommit: committed.wip } : {}),
             ...(committed.branch && committed.branch !== pushed.branch ? { originalBranch: committed.branch } : {}),
+            ...(pushedBranches.length ? { additionalBranches: pushedBranches } : {}),
+            ...(absolutePath ? { absolutePath } : {}),
           },
         };
       }
@@ -337,7 +383,7 @@ class AgentWorkspaceSaveAttempt {
     }
     if (!this.context.bundling) return { kind: 'failed', reason: impossible };
 
-    return this.bundle(repo, relativePath, wipRef, wipBranch, impossible, { ...committed, url: url ?? this.stripCredentials(committed.url) });
+    return this.bundle(repo, relativePath, absolutePath, wipRef, wipBranch, impossible, { ...committed, url: url ?? this.stripCredentials(committed.url) });
   }
 
   private async push(repo: AgentWorkspaceSandboxRepo, args: Parameters<AgentWorkspaceSaveSandbox['push']>[1]): Promise<{ branch: string } | { reason: string }> {
@@ -359,6 +405,7 @@ class AgentWorkspaceSaveAttempt {
   private async bundle(
     repo: AgentWorkspaceSandboxRepo,
     relativePath: string,
+    absolutePath: string | undefined,
     wipRef: string,
     wipBranch: string,
     pushFailure: string,
@@ -386,6 +433,7 @@ class AgentWorkspaceSaveAttempt {
           staged: { guestPath: measured[1], bytes, sha256: measured[3] },
           bundle: {
             relativePath,
+            ...(absolutePath ? { absolutePath } : {}),
             ...(committed.url ? { remoteUrl: committed.url } : {}),
             branch: wipBranch,
             head: committed.wip,
@@ -417,6 +465,21 @@ class AgentWorkspaceSaveAttempt {
 
   private relative(containerPath: string): string {
     return path.posix.relative(this.context.layer.workingDir || '/', containerPath) || '.';
+  }
+
+  /** The restorer can safely recreate escaping paths only under these container roots. */
+  private absolutePathForRestore(containerPath: string): string | undefined {
+    const absolute = path.posix.resolve(containerPath);
+    const workingDir = path.posix.resolve(this.context.layer.workingDir || '/');
+    const relative = path.posix.relative(workingDir, absolute);
+    const outsideWorkingDir = relative === '..' || relative.startsWith('../') || path.posix.isAbsolute(relative);
+    if (!outsideWorkingDir) return undefined;
+
+    if (!['/home/sulla', '/tmp'].some(root => absolute.startsWith(root + '/'))) {
+      throw new Error('repository at ' + absolute + ' is outside WorkingDir and cannot be restored under /home/sulla or /tmp');
+    }
+
+    return absolute;
   }
 
   private host(remoteUrl: string): string {
