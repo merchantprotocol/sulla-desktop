@@ -130,11 +130,8 @@ export class QuotaWaitNotifier {
       const count = Math.max(1, await this.affectedAgentCount(event.providerId, event.accountRef));
       const noun = count === 1 ? 'agent' : 'agents';
       const reset = this.formatter.localTime(event.untilMs);
-      const kind = event.kind === 'rate_limit' ? 'rate limit' : 'quota';
-      const title = `${provider} ${kind} wait until ${reset}`;
-      const condition = event.kind === 'rate_limit'
-        ? `${provider} is rate-limited on the connected account`
-        : `${provider} quota is used up on the connected account`;
+      const title = `${provider} quota wait until ${reset}`;
+      const condition = `${provider} quota is used up on the connected account`;
       const question = `${condition}. Sulla paused ${count} ${noun} until ${reset}. Options: wait / switch those agents to another provider (e.g. Claude) / try now.`;
       await this.decisions.requestQuestion({
         conversationId: target.conversationId,
