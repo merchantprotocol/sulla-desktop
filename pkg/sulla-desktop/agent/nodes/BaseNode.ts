@@ -635,10 +635,10 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       await stage('modelDecision.persist', () => this.persistModelDecision(state, provider));
       if ((state.metadata as any).delegatedJobId) {
         const service = provider;
-        const provider = service.getProviderId?.();
+        const providerId = service.getProviderId?.();
         const model = service.getModel();
         const effort = service.getEffort?.();
-        const inheritedSelection = selected ?? (provider && model ? { provider, model, ...(effort ? { effort } : {}) } : undefined);
+        const inheritedSelection = selected ?? (providerId && model ? { provider: providerId, model, ...(effort ? { effort } : {}) } : undefined);
         if (inheritedSelection) await stage('workerModelRouting.recordInheritedSelection', () => workerModelRouting.recordInheritedSelection(state, inheritedSelection));
       }
       return provider;
