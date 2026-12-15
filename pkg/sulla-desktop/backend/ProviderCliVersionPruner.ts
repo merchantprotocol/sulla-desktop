@@ -29,9 +29,21 @@ export interface ProviderCliVersionDirectory {
   delete(root: string, names: readonly string[], dryRun: boolean): Promise<GuestDeletionOutcome[]>;
 }
 
-/** Rechecked for each single delete batch while the exclusive ownership lease is held. */
+/** Rechecked asynchronously immediately before every single-version delete. */
 export interface ProviderCliPruneMutationGuard {
-  assertMutationAllowed(context: { provider: VersionedProviderCliId; root: string; versions: readonly string[] }): Promise<void>;
+  /** Return false or throw to retain the candidate; void/true permits the delete. */
+  assertMutationAllowed(context: { provider: VersionedProviderCliId; root: string; versions: readonly string[] }): Promise<void | boolean>;
+}
+
+/** Dependencies accepted by the options-object constructor. */
+export interface ProviderCliVersionPrunerOptions {
+  selections: ProviderCliSelectionSource;
+  directory: ProviderCliVersionDirectory;
+  isNewer: ProviderCliReleaseComparator;
+  pins: ProviderCliPinnedVersionSource;
+  root?: string;
+  ownership?: ProviderCliCacheOwnership;
+  mutationGuard?: ProviderCliPruneMutationGuard;
 }
 
 /** Orders release strings; true when `candidate` is newer than `current`. */
@@ -50,23 +62,60 @@ export interface ProviderCliPruneProviderResult {
  * the selection (an install may be between activation and its settings save).
  * Durable task pins and complete owner inventories are also retained. Pruning
  * is disabled unless a crash-visible cross-process lease can fence every
- * resolver/installer/launcher through this entire operation; the mutation guard
- * is checked before every 100-version delete batch and GuestDirectoryJanitor
- * still re-reads every container mount immediately before its guarded removal.
+ * resolver/installer/launcher through this entire operation; the async mutation
+ * guard is checked immediately before each single-version delete and
+ * GuestDirectoryJanitor still re-reads every container mount immediately before
+ * its guarded removal.
  * Staging dirs (.install-*) are never touched.
  */
 export class ProviderCliVersionPruner {
-  private static readonly DELETE_BATCH_SIZE = 100;
+  private readonly selections: ProviderCliSelectionSource;
+  private readonly directory: ProviderCliVersionDirectory;
+  private readonly isNewer: ProviderCliReleaseComparator;
+  private readonly pins: ProviderCliPinnedVersionSource;
+  private readonly root: string;
+  private readonly ownership?: ProviderCliCacheOwnership;
+  private readonly mutationGuard?: ProviderCliPruneMutationGuard;
 
+  constructor(options: ProviderCliVersionPrunerOptions);
+  /** Legacy positional form retained for existing runtime and test callers. */
   constructor(
-    private readonly selections: ProviderCliSelectionSource,
-    private readonly directory: ProviderCliVersionDirectory,
-    private readonly isNewer: ProviderCliReleaseComparator,
-    private readonly pins: ProviderCliPinnedVersionSource,
-    private readonly root = PROVIDER_CLI_ROOT,
-    private readonly ownership?: ProviderCliCacheOwnership,
-    private readonly mutationGuard?: ProviderCliPruneMutationGuard,
-  ) {}
+    selections: ProviderCliSelectionSource,
+    directory: ProviderCliVersionDirectory,
+    isNewer: ProviderCliReleaseComparator,
+    pins: ProviderCliPinnedVersionSource,
+    root?: string,
+    ownership?: ProviderCliCacheOwnership,
+    mutationGuard?: ProviderCliPruneMutationGuard,
+  );
+  constructor(
+    optionsOrSelections: ProviderCliVersionPrunerOptions | ProviderCliSelectionSource,
+    directory?: ProviderCliVersionDirectory,
+    isNewer?: ProviderCliReleaseComparator,
+    pins?: ProviderCliPinnedVersionSource,
+    root = PROVIDER_CLI_ROOT,
+    ownership?: ProviderCliCacheOwnership,
+    mutationGuard?: ProviderCliPruneMutationGuard,
+  ) {
+    if ('selections' in optionsOrSelections) {
+      this.selections = optionsOrSelections.selections;
+      this.directory = optionsOrSelections.directory;
+      this.isNewer = optionsOrSelections.isNewer;
+      this.pins = optionsOrSelections.pins;
+      this.root = optionsOrSelections.root ?? PROVIDER_CLI_ROOT;
+      this.ownership = optionsOrSelections.ownership;
+      this.mutationGuard = optionsOrSelections.mutationGuard;
+      return;
+    }
+    if (!directory || !isNewer || !pins) throw new Error('ProviderCliVersionPruner requires selection, directory, comparator, and pins dependencies.');
+    this.selections = optionsOrSelections;
+    this.directory = directory;
+    this.isNewer = isNewer;
+    this.pins = pins;
+    this.root = root;
+    this.ownership = ownership;
+    this.mutationGuard = mutationGuard;
+  }
 
   async prune(options: { dryRun?: boolean } = {}): Promise<ProviderCliPruneProviderResult[]> {
     if (!this.ownership) return await this.retainAll('cross-process-lease-unavailable');
@@ -102,7 +151,6 @@ export class ProviderCliVersionPruner {
       }
     }
 
-    const ownerPrefixes = new Set(owners.pinnedPrefixes);
     const results: ProviderCliPruneProviderResult[] = [];
     for (const provider of VERSIONED_PROVIDER_CLI_IDS) {
       const providerRoot = `${ this.root }/${ provider }`;
@@ -116,7 +164,9 @@ export class ProviderCliVersionPruner {
       }
       const selection = typeof choice === 'string' && VERSION.test(choice) ? choice : undefined;
       const keep = new Set<string>(pinned.get(provider) ?? []);
-      const ownerPinnedHere = versions.filter(version => ownerPrefixes.has(`${ providerRoot }/${ version }`));
+      const ownerPinnedHere = owners.pinnedVersions
+        .filter(pin => pin.provider === provider && versions.includes(pin.version))
+        .map(pin => pin.version);
       ownerPinnedHere.forEach(version => keep.add(version));
       if (selection) {
         keep.add(selection);
@@ -130,15 +180,30 @@ export class ProviderCliVersionPruner {
       const pinnedHere = [...(pinned.get(provider) ?? [])].filter(version => versions.includes(version));
       const candidates = newestFirst.filter(version => !keep.has(version));
       const outcomes: GuestDeletionOutcome[] = [];
-      for (let index = 0; index < candidates.length; index += ProviderCliVersionPruner.DELETE_BATCH_SIZE) {
-        const batch = candidates.slice(index, index + ProviderCliVersionPruner.DELETE_BATCH_SIZE);
-        if (!dryRun) await mutationGuard.assertMutationAllowed({ provider, root: providerRoot, versions: batch });
-        outcomes.push(...await this.directory.delete(providerRoot, batch, dryRun));
+      let mutationGuardBlocked = 0;
+      for (const version of candidates) {
+        if (!dryRun) {
+          try {
+            const allowed = await mutationGuard.assertMutationAllowed({ provider, root: providerRoot, versions: [version] });
+            if (allowed === false) {
+              keep.add(version);
+              mutationGuardBlocked += 1;
+              continue;
+            }
+          } catch {
+            // A failed final policy check is not permission to mutate.
+            keep.add(version);
+            mutationGuardBlocked += 1;
+            continue;
+          }
+        }
+        outcomes.push(...await this.directory.delete(providerRoot, [version], dryRun));
       }
       const notes = [
         ...(selection ? [] : ['no-selection-kept-newest']),
         ...(pinnedHere.length ? [`task-pinned:${ pinnedHere.length }`] : []),
         ...(ownerPinnedHere.length ? [`other-owner-pinned:${ ownerPinnedHere.length }`] : []),
+        ...(mutationGuardBlocked ? [`mutation-guard-blocked:${ mutationGuardBlocked }`] : []),
       ];
       results.push({ provider, kept: newestFirst.filter(version => keep.has(version)), outcomes, ...(notes.length ? { note: notes.join(':') } : {}) });
     }
