@@ -8,6 +8,7 @@ import type {
   AgentWorkspaceGitStateReading,
   AgentWorkspaceRemovalRequest,
   AgentWorkspaceRemovalResult,
+  AgentWorkspaceShallowEntry,
 } from './AgentContainerPruneTypes';
 
 /** runGuest(args, stdin, timeoutMs) seam; the request JSON goes on stdin so argv never overflows. */
@@ -148,6 +149,38 @@ def shallow_content(dir_fd):
             newest = child.st_mtime_ns if newest is None else max(newest, child.st_mtime_ns)
     return None if newest is None else newest // 1000000
 
+ENTRY_LIMIT = 512
+SECOND_LEVEL = ("home", "workspace")
+
+def shallow_entries(dir_fd):
+    # Direct children (minus the receipt, its temp files and removal trash) plus the children of
+    # home/ and workspace/, so the receipt proof can require every entry to be covered. None when
+    # the listing fails or is too large: the proof then keeps the workspace.
+    try:
+        entries = []
+        for name in sorted(os.listdir(dir_fd)):
+            if name == RECEIPT or RECEIPT_TEMP.fullmatch(name) or TRASH.fullmatch(name):
+                continue
+            info = lstat_at(dir_fd, name)
+            if info is None:
+                continue
+            directory = stat.S_ISDIR(info.st_mode)
+            entries.append({"path": name, "directory": directory})
+            if directory and name in SECOND_LEVEL:
+                child = open_dir(dir_fd, name, info)
+                try:
+                    for sub in sorted(os.listdir(child)):
+                        sub_info = lstat_at(child, sub)
+                        if sub_info is not None:
+                            entries.append({"path": name + "/" + sub, "directory": stat.S_ISDIR(sub_info.st_mode)})
+                finally:
+                    os.close(child)
+            if len(entries) > ENTRY_LIMIT:
+                return None
+        return entries
+    except Exception:
+        return None
+
 def measure(dir_fd, dev, totals):
     for name in os.listdir(dir_fd):
         info = lstat_at(dir_fd, name)
@@ -235,19 +268,20 @@ def list_mode(request):
                 if info is None:
                     continue
                 if not stat.S_ISDIR(info.st_mode) or info.st_dev != root_info.st_dev:
-                    entries.append({"hash": name, "unsafe": True, "legacyRepoPresent": False, "newestShallowMtimeMs": None, "newestShallowContentMtimeMs": None, "gitState": None, "gitStateError": None})
+                    entries.append({"hash": name, "unsafe": True, "legacyRepoPresent": False, "newestShallowMtimeMs": None, "newestShallowContentMtimeMs": None, "shallowEntries": None, "gitState": None, "gitStateError": None})
                     continue
                 fd = open_dir(root_fd, name, info)
                 try:
                     receipt, error = read_receipt(fd)
                     entries.append({"hash": name, "unsafe": False, "legacyRepoPresent": legacy_repo(fd),
                         "newestShallowMtimeMs": shallow(fd, info) // 1000000,
-                        "newestShallowContentMtimeMs": shallow_content(fd), "gitState": receipt, "gitStateError": error})
+                        "newestShallowContentMtimeMs": shallow_content(fd), "shallowEntries": shallow_entries(fd),
+                        "gitState": receipt, "gitStateError": error})
                 finally:
                     os.close(fd)
             except Exception as exc:
                 errors.append(name + ": " + str(exc))
-                entries.append({"hash": name, "unsafe": True, "legacyRepoPresent": False, "newestShallowMtimeMs": None, "newestShallowContentMtimeMs": None, "gitState": None, "gitStateError": None})
+                entries.append({"hash": name, "unsafe": True, "legacyRepoPresent": False, "newestShallowMtimeMs": None, "newestShallowContentMtimeMs": None, "shallowEntries": None, "gitState": None, "gitStateError": None})
     finally:
         os.close(root_fd)
     return {"entries": entries, "errors": errors}
@@ -406,6 +440,7 @@ main()
         hash:                        raw.hash,
         newestShallowMtimeMs:        this.positiveMtime(raw.newestShallowMtimeMs),
         newestShallowContentMtimeMs: this.positiveMtime(raw.newestShallowContentMtimeMs),
+        shallowEntries:              this.shallowEntries(raw.shallowEntries),
         legacyRepoPresent:           raw.legacyRepoPresent !== false,
         unsafe:                      raw.unsafe !== false,
         ...this.gitStateReading(raw.gitState, raw.gitStateError),
@@ -457,6 +492,20 @@ main()
     if (!decoded || typeof decoded !== 'object') throw new Error(`Conversation workspace ${ mode } returned no result`);
 
     return decoded as Record<string, any>;
+  }
+
+  /** Any malformed entry makes the whole list unknown (null), so the receipt proof keeps the workspace. */
+  private shallowEntries(raw: unknown): AgentWorkspaceShallowEntry[] | null {
+    if (!Array.isArray(raw)) return null;
+    const entries: AgentWorkspaceShallowEntry[] = [];
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') return null;
+      const { path: entryPath, directory } = item as Record<string, unknown>;
+      if (typeof entryPath !== 'string' || !entryPath || typeof directory !== 'boolean') return null;
+      entries.push({ path: entryPath, directory });
+    }
+
+    return entries;
   }
 
   /** A finite, positive millisecond mtime; anything else (missing, null, NaN, zero) is unknown. */

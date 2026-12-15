@@ -176,7 +176,7 @@ export class AgentContainerPruneRuntimeFactory {
       policy:      new AgentWorkspaceRetentionPolicy(config.retentionMs),
       reporter:    new AgentWorkspaceGitStateReporter(this.logger),
       savedWorkspaceRecords,
-      gitStateProof: new AgentWorkspaceGitStateSaveProof(),
+      gitStateProof: new AgentWorkspaceGitStateSaveProof(this.conversationsRoot),
       logger:      this.logger,
     });
   }

@@ -137,4 +137,31 @@ describe('GuestConversationWorkspaceRemover safety fixture', () => {
     expect(listed.newestShallowContentMtimeMs).toBeNull();
     expect(listed.newestShallowMtimeMs).toBeGreaterThan(0);
   });
+
+  // Catches: the guest listing hiding a loose file or unlisted directory from the receipt coverage check
+  // risk: data loss — the receipt proof can only refuse what the listing reports
+  it('lists direct entries plus the children of home/ and workspace/, without the receipt or its temp files', async() => {
+    const root = await fixture();
+    const hash = 'f'.repeat(32);
+    const workspace = path.join(root, hash);
+    await fs.mkdir(path.join(workspace, 'home', 'claude'), { recursive: true });
+    await fs.mkdir(path.join(workspace, 'workspace', 'repo', 'src'), { recursive: true });
+    await fs.writeFile(path.join(workspace, 'workspace', 'repo', 'src', 'deep.ts'), 'nested');
+    await fs.writeFile(path.join(workspace, 'notes.md'), 'loose');
+    await fs.writeFile(path.join(workspace, '.launch-lease'), '1');
+    await fs.writeFile(path.join(workspace, '.workspace-git-state.json'), '{}');
+    await fs.writeFile(path.join(workspace, '..workspace-git-state.json.17.tmp'), '{}');
+    const remover = new GuestConversationWorkspaceRemover(runner, root);
+
+    const [listed] = await remover.list();
+
+    expect(listed.shallowEntries).toEqual([
+      { path: '.launch-lease', directory: false },
+      { path: 'home', directory: true },
+      { path: 'home/claude', directory: true },
+      { path: 'notes.md', directory: false },
+      { path: 'workspace', directory: true },
+      { path: 'workspace/repo', directory: true },
+    ]);
+  });
 });

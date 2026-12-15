@@ -132,6 +132,12 @@ export interface AgentWorkspaceGitStateReading {
   gitStateError?: string;
 }
 
+/** One entry of a workspace directory, relative to `<conversations root>/<hash>`. */
+export interface AgentWorkspaceShallowEntry {
+  path: string;
+  directory: boolean;
+}
+
 /** Cheap per-directory facts gathered by one guest listing. */
 export interface AgentWorkspaceDirectoryListing extends AgentWorkspaceGitStateReading {
   hash: string;
@@ -143,6 +149,11 @@ export interface AgentWorkspaceDirectoryListing extends AgentWorkspaceGitStateRe
    * only by the legacy receipt save proof; missing or null keeps the workspace.
    */
   newestShallowContentMtimeMs?: number | null;
+  /**
+   * Direct children (minus the receipt, its temp files and removal trash) plus the children of
+   * `home/` and `workspace/`. Used only by the legacy receipt save proof; missing or null keeps it.
+   */
+  shallowEntries?: AgentWorkspaceShallowEntry[] | null;
   legacyRepoPresent: boolean;
   /** Symlinked, non-directory or cross-device entry: never removed. */
   unsafe: boolean;

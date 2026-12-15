@@ -19,6 +19,17 @@ const NOW = Date.parse('2026-12-14T18:00:00.000Z');
 const MINUTE = 60 * 1_000;
 const HOUR = 60 * MINUTE;
 const HASH = 'd'.repeat(32);
+const ROOT = '/mnt/data/sulla/runtime/conversations';
+const LEGACY_REPO_PATH = `${ ROOT }/${ HASH }/workspace/repo`;
+// What a container-local workspace directory really holds besides the receipt: Sulla runtime state.
+const RUNTIME_ENTRIES = [
+  { path: '.launch-lease', directory: false },
+  { path: `.provider-workspace-layout-${ 'a'.repeat(32) }.marker`, directory: false },
+  { path: 'home', directory: true },
+  { path: 'home/antigravity', directory: true },
+  { path: 'home/claude', directory: true },
+  { path: 'home/codex', directory: true },
+];
 
 // Timeline of a legacy workspace: content last written, then the receipt probe ran (checkedAt), then
 // the receipt was written with tmp+rename, which bumped the receipt and directory mtimes.
@@ -45,6 +56,7 @@ function listing(overrides: Partial<AgentWorkspaceDirectoryListing> = {}): Agent
     hash: HASH,
     newestShallowMtimeMs: RECEIPT_WRITE_MTIME,
     newestShallowContentMtimeMs: CONTENT_MTIME,
+    shallowEntries: RUNTIME_ENTRIES,
     legacyRepoPresent: false,
     unsafe: false,
     gitState: cleanGitState(),
@@ -88,7 +100,7 @@ function createHarness(entry: AgentWorkspaceDirectoryListing, options: HarnessOp
       return new Map(input.hashes.map(hash => [hash, ownership]));
     }),
   };
-  const proof = new AgentWorkspaceGitStateSaveProof();
+  const proof = new AgentWorkspaceGitStateSaveProof(ROOT);
   const evaluate = vi.spyOn(proof, 'evaluate');
   const sweeper = new AgentWorkspaceSweeper({
     directories,
@@ -210,5 +222,65 @@ describe('AgentWorkspaceGitStateSaveProof through the workspace sweep', () => {
 
     expect(harness.directories.remove).not.toHaveBeenCalled();
     expect(receipt).toMatchObject({ removed: [], skippedCounts: { 'saved-record-missing': 1 } });
+  });
+
+  // risk: data loss — the receipt only covers git repos; anything else in the workspace directory
+  // (loose notes, a scratch dir, a repo the receipt does not list) must keep it.
+  it.each<[string, { path: string; directory: boolean }[]]>([
+    ['a loose notes.md', [{ path: 'notes.md', directory: false }]],
+    ['a scratch dir without .git', [{ path: 'scratch', directory: true }]],
+    ['an unlisted repo dir', [{ path: 'workspace', directory: true }, { path: 'workspace/other-repo', directory: true }]],
+    ['a loose file in the legacy workspace', [{ path: 'workspace', directory: true }, { path: 'workspace/repo', directory: true }, { path: 'workspace/todo.txt', directory: false }]],
+    ['an unknown entry under home', [{ path: 'home/projects', directory: true }]],
+  ])('keeps a clean-receipt workspace that also holds %s', async(_label, extra) => {
+    const gitState = cleanGitState({ repos: [{ path: LEGACY_REPO_PATH, branch: 'feature', head: 'abc', dirtyFiles: 0, unpushedCommits: 0, upstream: 'origin/feature' }] });
+    const harness = createHarness(listing({ gitState, shallowEntries: [...RUNTIME_ENTRIES, ...extra] }));
+
+    const receipt = await harness.run();
+
+    expect(harness.directories.remove).not.toHaveBeenCalled();
+    expect(receipt).toMatchObject({ removed: [], skippedCounts: { 'saved-record-missing': 1, 'git-state-receipt-uncovered-entries': 1 } });
+    expect(harness.logger.warn).toHaveBeenCalledWith(expect.stringContaining('entries the git-state receipt does not cover'));
+  });
+
+  // risk: disk leak — a legacy workspace whose only content is a listed, clean, pushed repo is reclaimed.
+  it.each([
+    ['legacy workspace/ repo', LEGACY_REPO_PATH, [{ path: 'workspace', directory: true }, { path: 'workspace/repo', directory: true }]],
+    ['top-level repo (trailing slash, unnormalised path)', `${ ROOT }//${ HASH }/repo/`, [{ path: 'repo', directory: true }]],
+  ] as const)('removes a workspace whose only content besides runtime state is a listed repo (%s)', async(_label, repoPath, extra) => {
+    const gitState = cleanGitState({ repos: [{ path: repoPath, branch: 'feature', head: 'abc', dirtyFiles: 0, unpushedCommits: 0, upstream: 'origin/feature' }] });
+    const harness = createHarness(listing({ gitState, shallowEntries: [...RUNTIME_ENTRIES, ...extra] }));
+
+    const receipt = await harness.run();
+
+    expect(harness.directories.remove).toHaveBeenCalledTimes(1);
+    expect(receipt).toMatchObject({ removed: [{ hash: HASH }], skippedCounts: {} });
+  });
+
+  // risk: data loss — a repo path from another workspace hash must not cover this workspace's directory.
+  it('keeps the workspace when the listed repo belongs to a different workspace hash', async() => {
+    const gitState = cleanGitState({ repos: [{ path: `${ ROOT }/${ 'f'.repeat(32) }/workspace/repo`, branch: 'feature', head: 'abc', dirtyFiles: 0, unpushedCommits: 0, upstream: 'origin/feature' }] });
+    const harness = createHarness(listing({ gitState, shallowEntries: [...RUNTIME_ENTRIES, { path: 'workspace', directory: true }, { path: 'workspace/repo', directory: true }] }));
+
+    const receipt = await harness.run();
+
+    expect(harness.directories.remove).not.toHaveBeenCalled();
+    expect(receipt).toMatchObject({ skippedCounts: { 'git-state-receipt-uncovered-entries': 1 } });
+  });
+
+  // risk: data loss — an older guest listing without the entry list, or a failed/oversized scan, keeps the workspace.
+  it.each([
+    ['missing', undefined],
+    ['null', null],
+  ] as const)('keeps the workspace when the entry list is %s', async(_label, value) => {
+    const entry = listing();
+    if (value === undefined) delete entry.shallowEntries;
+    else entry.shallowEntries = value;
+    const harness = createHarness(entry);
+
+    const receipt = await harness.run();
+
+    expect(harness.directories.remove).not.toHaveBeenCalled();
+    expect(receipt).toMatchObject({ removed: [], skippedCounts: { 'git-state-receipt-entries-unknown': 1 } });
   });
 });
