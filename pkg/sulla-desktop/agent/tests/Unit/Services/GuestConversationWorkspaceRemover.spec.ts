@@ -90,4 +90,51 @@ describe('GuestConversationWorkspaceRemover safety fixture', () => {
     ]);
     await expect(fs.readFile(path.join(workspace, 'work.txt'), 'utf8')).resolves.toBe('unfinished');
   });
+
+  // Story: A clean git-state receipt can prove a legacy workspace saved even though writing it bumps the directory mtime
+  // Asked: 2026-12-14 · Source: PR #3831 legacy receipt save proof
+  // Catches: the listing counting the receipt, its tmp+rename sibling or the directory itself as workspace content
+  // risk: disk leak (proof never passes) and data loss (a real content edit hidden from the proof)
+  it('lists a content mtime that ignores the receipt, its temp files and the directory itself', async() => {
+    const root = await fixture();
+    const hash = 'c'.repeat(32);
+    const workspace = path.join(root, hash);
+    await fs.mkdir(path.join(workspace, 'workspace'), { recursive: true });
+    const contentAt = new Date(Date.parse('2026-12-14T10:00:00.000Z'));
+    await fs.utimes(path.join(workspace, 'workspace'), contentAt, contentAt);
+    // Same shape as the atomic receipt writer: '.<name>.<pid>.tmp' renamed over the receipt.
+    await fs.writeFile(path.join(workspace, '..workspace-git-state.json.4242.tmp'), '{}');
+    await fs.rename(path.join(workspace, '..workspace-git-state.json.4242.tmp'), path.join(workspace, '.workspace-git-state.json'));
+    await fs.writeFile(path.join(workspace, '..workspace-git-state.json.4343.tmp'), '{}');
+    const remover = new GuestConversationWorkspaceRemover(runner, root);
+
+    const [listed] = await remover.list();
+
+    expect(listed.hash).toBe(hash);
+    expect(listed.newestShallowContentMtimeMs).toBe(contentAt.getTime());
+    expect(listed.newestShallowMtimeMs).toBeGreaterThan(contentAt.getTime());
+
+    const editedAt = new Date(contentAt.getTime() + 60_000);
+    await fs.writeFile(path.join(workspace, 'notes.txt'), 'edited after the receipt');
+    await fs.utimes(path.join(workspace, 'notes.txt'), editedAt, editedAt);
+
+    const [afterEdit] = await remover.list();
+
+    expect(afterEdit.newestShallowContentMtimeMs).toBe(editedAt.getTime());
+  });
+
+  // Catches: a workspace holding only its receipt yielding a content mtime that would trivially pass the proof
+  // risk: data loss — the receipt proof must fail closed when there is no content to compare
+  it('lists a null content mtime when the workspace holds only its receipt', async() => {
+    const root = await fixture();
+    const hash = 'e'.repeat(32);
+    await fs.mkdir(path.join(root, hash));
+    await fs.writeFile(path.join(root, hash, '.workspace-git-state.json'), '{}');
+    const remover = new GuestConversationWorkspaceRemover(runner, root);
+
+    const [listed] = await remover.list();
+
+    expect(listed.newestShallowContentMtimeMs).toBeNull();
+    expect(listed.newestShallowMtimeMs).toBeGreaterThan(0);
+  });
 });
