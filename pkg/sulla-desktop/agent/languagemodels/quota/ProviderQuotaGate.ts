@@ -387,6 +387,14 @@ export class ProviderQuotaGate {
     if (wasAnnounced) this.emit({ type: 'cleared', ...this.identity(entry), cause });
   }
 
+  /** Event identity: provider and hashed account only; raw account keys never leave the gate. */
+  private identity(entry: QuotaGateEntry): { providerId: string; accountRef?: string } {
+    return {
+      providerId: entry.providerId,
+      ...(entry.accountRef ? { accountRef: entry.accountRef } : {}),
+    };
+  }
+
   private matchingEntries(providerId: string, accountRef?: string): QuotaGateEntry[] {
     const provider = this.keys.normalizeProvider(providerId);
     return accountRef
