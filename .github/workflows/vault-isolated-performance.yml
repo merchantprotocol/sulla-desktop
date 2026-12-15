@@ -85,7 +85,7 @@ jobs:
           PGPASSWORD=synthetic-only createdb -h 127.0.0.1 -U postgres vault_stall
           node_modules/.bin/tsx --tsconfig services/sulla-vault/scripts/load/tsconfig.load.json \
             services/sulla-vault/scripts/load/test-load.ts \
-            --scenario stall --body-shape codex --concurrency 1 --body-bytes 1024 --hold-seconds 1 --cancel 0 \
+            --scenario stall --body-shape padded --concurrency 1 --body-bytes 1024 --hold-seconds 1 --cancel 0 \
             > artifacts/physical-stall-50.json
       - name: Report measured fidelity, success, upstream, RSS and child event-loop p99
         run: |
@@ -121,6 +121,7 @@ jobs:
             && printf '%s\n' '{"sourceFrameAttribution":"omitted: structured Codex candidate did not reproduce >=200 ms child event-loop p99 or request failure"}' > artifacts/cpu-summary.json \
             || { code=$?; if [ "$code" -eq 42 ]; then node services/sulla-vault/scripts/load/summarize-profile.mjs artifacts/cpu-profile artifacts/cpu-summary.json; else exit "$code"; fi; }
       - name: Upload synthetic metrics and CPU profile
+        if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
           name: vault-isolated-performance-${{ github.sha }}
