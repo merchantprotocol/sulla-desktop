@@ -4,12 +4,15 @@
 
 import type { VmStorageMaintenanceSettings } from './VmStorageMaintenanceSettings';
 import type { VmStorageRetentionStateStore } from './VmStorageRetentionStateStore';
-import type {
-  VmRetentionTask,
-  VmRetentionTaskResult,
-  VmStorageRetentionLogger,
-  VmStorageRetentionPassResult,
+import {
+  VmStorageMaintenanceDisabledError,
+  type VmRetentionTask,
+  type VmRetentionTaskResult,
+  type VmStorageRetentionLogger,
+  type VmStorageRetentionPassResult,
+  type VmStorageMutationGuard,
 } from './VmStorageRetentionTypes';
+import type { VmStoragePressureAssessment } from './VmStoragePressurePolicy';
 
 export interface VmStorageRetentionPassRequest {
   trigger: 'scheduled' | 'manual';
@@ -18,6 +21,10 @@ export interface VmStorageRetentionPassRequest {
   lightOnly?: boolean;
   /** Checked before every task; once aborted the remaining tasks are skipped as `cancelled`. */
   signal?: AbortSignal;
+  /** Re-reads the master setting before every runnable task. */
+  mutationGuard?: VmStorageMutationGuard;
+  /** Most recent typed pressure observation, if an optional source is connected. */
+  pressure?: VmStoragePressureAssessment;
 }
 
 /**
@@ -71,7 +78,20 @@ export class VmStorageRetentionRunner {
         continue;
       }
       try {
-        const receipt = await task.run({ dryRun: request.dryRun, settings, freedSoFarBytes: freed, manual: request.trigger === 'manual' });
+        await request.mutationGuard?.assertAllowed();
+        if (request.signal?.aborted) {
+          results.push({ name: task.name, status: 'skipped', bytesFreed: 0, notes: ['cancelled'], durationMs: this.now() - started });
+          continue;
+        }
+        const receipt = await task.run({
+          dryRun: request.dryRun,
+          settings,
+          freedSoFarBytes: freed,
+          manual: request.trigger === 'manual',
+          signal: request.signal,
+          mutationGuard: request.mutationGuard,
+          pressure: request.pressure,
+        });
         const bytesFreed = Number.isFinite(receipt.bytesFreed) && receipt.bytesFreed > 0 ? Math.trunc(receipt.bytesFreed) : 0;
         results.push({ name: task.name, status: receipt.status, bytesFreed, notes: receipt.notes.slice(0, 40), durationMs: this.now() - started });
         if (!request.dryRun) {
@@ -79,7 +99,15 @@ export class VmStorageRetentionRunner {
           if (receipt.status === 'completed') state.taskLastRunAt[task.name] = this.now();
         }
       } catch (error) {
-        results.push({ name: task.name, status: 'failed', bytesFreed: 0, notes: [this.reason(error)], durationMs: this.now() - started });
+        const maintenanceDisabled = error instanceof VmStorageMaintenanceDisabledError;
+        const cancelled = request.signal?.aborted === true;
+        results.push({
+          name: task.name,
+          status: maintenanceDisabled || cancelled ? 'skipped' : 'failed',
+          bytesFreed: 0,
+          notes: [cancelled ? 'cancelled' : maintenanceDisabled ? 'maintenance-disabled' : this.reason(error)],
+          durationMs: this.now() - started,
+        });
       }
     }
 
