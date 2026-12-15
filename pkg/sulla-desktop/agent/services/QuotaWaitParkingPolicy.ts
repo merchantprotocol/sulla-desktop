@@ -86,38 +86,33 @@ export class QuotaWaitParkingPolicy {
 
     const providerId = wait.providerId;
     const accountRef = wait.accountRef || undefined;
-    const provider = this.keys.normalizeProvider(providerId);
-    const entry = this.gate.activeEntries().find(candidate =>
-      this.keys.normalizeProvider(candidate.providerId) === provider && candidate.accountRef === accountRef);
-    if (!entry) {
-      this.clearState(state);
-      return undefined;
-    }
-
     let accountKey: string | undefined;
     if (accountRef) {
       accountKey = this.accountKeyFor(meta, providerId) ?? await this.resolveActiveAccount(providerId);
-      if (!accountKey || this.keys.accountRef(accountKey) !== accountRef) {
+      // A different connected account means the human switched accounts: run.
+      // An unreadable identity is not a switch; fall back to the provider-level
+      // check below instead of clearing into another refused run.
+      if (accountKey && this.keys.accountRef(accountKey) !== accountRef) {
         this.clearState(state);
         return undefined;
       }
     }
 
-    const decision: QuotaGateDecision = {
-      blocked: true,
-      kind: entry.kind,
-      untilMs: entry.untilMs,
-      reason: this.formatter.reason(entry),
-      providerId: entry.providerId,
-      ...(accountKey ? { accountKey } : {}),
-    };
-    const context = this.contextFor(entry.providerId, accountKey, decision, entry.accountRef);
+    // gate.check honors a provider-wide wait for an account as well as an
+    // account wait, so a recorded refusal and the live gate always agree and a
+    // still-blocked task can never be cleared into another refused run.
+    const decision = this.gate.check(providerId, accountKey);
+    if (!decision.blocked) {
+      this.clearState(state);
+      return undefined;
+    }
+    const context = this.contextFor(decision.providerId, accountKey, decision, accountRef);
     if (!context) {
       this.clearState(state);
       return undefined;
     }
 
-    wait.untilMs = entry.untilMs;
+    wait.untilMs = decision.untilMs;
     wait.reason = decision.reason;
     meta.agent = { ...(meta.agent ?? {}), status: 'blocked', blocker_reason: context.statusText };
     return context;
