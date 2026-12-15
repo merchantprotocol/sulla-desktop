@@ -15,6 +15,8 @@ export type SavedWorkspaceReason = RestoreSavedWorkspaceRecord['reason'];
 export interface SavedWorkspaceRepo extends RestoreSavedWorkspaceRepo {
   /** Other branch names pushed for this repository while the workspace was saved. */
   additionalBranches?: string[];
+  /** Original container path for repos outside WorkingDir, when the restorer allows it. */
+  absolutePath?: string;
 }
 
 /** Hard cap for one repo's git bundle; a bigger one keeps the container instead. */
@@ -25,6 +27,8 @@ export const AGENT_WORKSPACE_BUNDLE_MAX_BYTES = 500 * 1024 * 1024;
  * branch plus the WIP commit) in durable Mac storage next to the record.
  */
 export interface SavedWorkspaceBundle {
+  /** Original container path for repos outside WorkingDir, when the restorer allows it. */
+  absolutePath?: string;
   /** Repo path relative to the workspace root (`.` for the root itself). */
   relativePath: string;
   /** Credential-free origin URL; absent when the repo had no origin. */

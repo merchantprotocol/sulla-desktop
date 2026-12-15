@@ -107,7 +107,7 @@ export class AgentWorkspaceSaveGitScript {
    * Builds the WIP commit with a temp index and commit-tree: HEAD, the real
    * index and the working branch are never touched.
    *   N branch head dirty unpushed   state before the attempt
-   *   X path reason                  untracked file left out of the WIP commit
+   *   X path reason                  file/path left out of the WIP commit
    *   W note
    *   C originUrl branch head wip    WIP commit stored under $2 (wip = head when clean)
    *   K reason | F reason
@@ -151,11 +151,13 @@ export class AgentWorkspaceSaveGitScript {
     '  grep -Fqx -- "$f" "$reported" 2>/dev/null && return 0',
     '  printf "%s\\n" "$f" >> "$reported"',
     '  printf "X\\t%s\\t%s\\n" "$(one "$f")" "$why"',
-    '  printf ":(exclude,literal)%s\\0" "$f" >> "$pf"',
+    '  [ "$why" = ignored ] || printf ":(exclude,literal)%s\\0" "$f" >> "$pf"',
     '}',
     'g ls-files --others --exclude-standard -z > "$work/untracked.nul" 2>/dev/null || fail "could not enumerate untracked files"',
     'tr "\\0" "\\n" < "$work/untracked.nul" > "$work/untracked"',
-    'if [ -n "$head" ]; then g diff --name-only --diff-filter=ACMR -z "$head" -- > "$work/modified.nul" 2>/dev/null || fail "could not enumerate modified files"; else g ls-files --cached -z > "$work/modified.nul" 2>/dev/null || fail "could not enumerate staged files"; fi',
+    // Scan unstaged tracked files directly and staged paths separately. The union
+    // covers both sides of the index without relying on a worktree-vs-HEAD diff.
+    'if [ -n "$head" ]; then g ls-files --modified -z > "$work/modified.nul" 2>/dev/null || fail "could not enumerate modified files"; g diff --cached --name-only --diff-filter=ACMR -z "$head" -- >> "$work/modified.nul" 2>/dev/null || fail "could not enumerate staged files"; else g ls-files --cached -z > "$work/modified.nul" 2>/dev/null || fail "could not enumerate staged files"; fi',
     'tr "\\0" "\\n" < "$work/modified.nul" > "$work/modified"',
     'g ls-files --others --ignored --exclude-standard --directory -z > "$work/ignored.nul" 2>/dev/null || fail "could not enumerate ignored files"',
     'tr "\\0" "\\n" < "$work/ignored.nul" > "$work/ignored"',

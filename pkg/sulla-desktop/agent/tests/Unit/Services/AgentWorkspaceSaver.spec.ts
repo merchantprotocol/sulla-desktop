@@ -13,6 +13,7 @@ import path from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { AgentWorkspaceBundleArchive, type AgentWorkspaceBundleTransferPort } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceBundleArchive';
+import { AgentWorkspaceSaveRecordStore } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceSaveRecordStore';
 import { GitHubRemoteUrl } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceSaveSandbox';
 import { CONTAINER_GIT_CACHE_ROOT, VM_GIT_CACHE_ROOT } from '@pkg/agent/services/gitCache/GitCachePaths';
 import {
@@ -405,9 +406,9 @@ describe('MUST-FIX 2: the token only ever goes to github.com', () => {
 });
 
 describe('MUST-FIX 3: repos anywhere in the layer; data without a repo keeps the container', () => {
-  // risk: data loss — a checkout under /mnt/worktrees, deeper than the old depth-5 roots, is found and saved.
-  it('finds a deep repo outside the old roots', async() => {
-    const deep = path.join(fixture.upper, 'mnt', 'worktrees', 'a', 'b', 'c', 'd', 'e', 'app-fix');
+  // risk: data loss — an external repo under /tmp is recorded with the absolute path the restorer needs.
+  it('finds and records a deep repo outside WorkingDir under /tmp', async() => {
+    const deep = path.join(fixture.upper, 'tmp', 'worktrees', 'a', 'b', 'c', 'd', 'e', 'app-fix');
     fixture.cloneTo(deep);
     fixture.git(deep, 'switch', '-q', '-c', 'agent/deep');
     writeFileSync(path.join(deep, 'deep.txt'), 'deep work\n');
@@ -416,9 +417,33 @@ describe('MUST-FIX 3: repos anywhere in the layer; data without a repo keeps the
 
     expect(outcome.ok).toBe(true);
     if (!outcome.ok) return;
-    const saved = outcome.repos.find(repo => repo.relativePath === '../mnt/worktrees/a/b/c/d/e/app-fix');
+    const saved = outcome.repos.find(repo => repo.relativePath === '../tmp/worktrees/a/b/c/d/e/app-fix');
     expect(saved).toBeDefined();
+    expect(saved!.absolutePath).toBe('/tmp/worktrees/a/b/c/d/e/app-fix');
+    const recordStore = new AgentWorkspaceSaveRecordStore(path.join(fixture.root, 'workspace-records'), () => NOW);
+    await recordStore.write({
+      persistenceHash: HASH,
+      kind: 'delegated',
+      repos: [saved!],
+      savedAt: new Date(NOW).toISOString(),
+      reason: 'parked',
+    });
+    expect((await recordStore.find(HASH))?.repos[0].absolutePath).toBe('/tmp/worktrees/a/b/c/d/e/app-fix');
     expect(fixture.git(fixture.root, '--git-dir', fixture.remote, 'show', `${ saved!.head }:deep.txt`)).toBe('deep work');
+  });
+
+  // risk: data loss — repos outside WorkingDir must stay in place when the restorer rejects their original root.
+  it('keeps an external repo outside the restorer allowed roots', async() => {
+    const external = path.join(fixture.upper, 'mnt', 'worktrees', 'external');
+    fixture.cloneTo(external);
+    writeFileSync(path.join(external, 'work.txt'), 'unsaved external work\n');
+
+    const outcome = await fixture.saver().save(target);
+
+    expect(outcome).toMatchObject({ ok: false });
+    if (outcome.ok) return;
+    expect(outcome.reason).toContain('repository at /mnt/worktrees/external is outside WorkingDir and cannot be restored under /home/sulla or /tmp');
+    expect(fixture.remoteHead(WIP_BRANCH)).toBe('');
   });
 
   // risk: data loss — a repo does not make sibling files under WorkingDir safe to discard.
@@ -562,7 +587,7 @@ describe('SHOULD-FIX: WIP never touches the agent branch, HEAD or index', () => 
     fixture.git(fixture.checkout, 'add', '.');
     fixture.commit(fixture.checkout, 'side work');
     const sideHead = fixture.git(fixture.checkout, 'rev-parse', 'HEAD');
-    fixture.git(fixture.root, '--git-dir', fixture.remote, 'update-ref', 'refs/heads/legacy/side', sideHead);
+    fixture.git(fixture.checkout, 'push', '-q', fixture.remote, 'agent/side:refs/heads/legacy/side');
     fixture.git(fixture.checkout, 'switch', '-q', 'main');
     writeFileSync(path.join(fixture.checkout, 'head.txt'), 'head work\n');
 
@@ -803,7 +828,7 @@ describe('Push impossible for stopped/failed work: a verified bundle, staged per
     expect(bundle.wipCommit).toBe(bundle.head);
     expect(fixture.archivedBundles()).toEqual([bundle.path]);
     expect(statSync(bundle.path).size).toBe(bundle.bytes);
-    expect(fixture.git(fixture.root, 'bundle', 'list-heads', bundle.path).split('\n')).toContain(`${ stashHead }\trefs/heads/sulla-saved-stash`);
+    expect(fixture.git(fixture.root, 'bundle', 'list-heads', bundle.path).split('\n')).toContain(stashHead + ' refs/heads/sulla-saved-stash');
     const restored = path.join(fixture.root, 'restored');
     fixture.git(fixture.root, 'clone', '-q', '-b', WIP_BRANCH, bundle.path, restored);
     expect(readFileSync(path.join(restored, 'dirty.txt'), 'utf8')).toBe('uncommitted work\n');

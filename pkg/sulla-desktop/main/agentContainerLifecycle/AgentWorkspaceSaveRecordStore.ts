@@ -85,13 +85,21 @@ export class AgentWorkspaceSaveRecordStore implements SavedWorkspaceLookup, Save
 
     return record.repos.every(repo => !!repo && typeof repo.relativePath === 'string' && typeof repo.remoteUrl === 'string' &&
       typeof repo.branch === 'string' && typeof repo.head === 'string' &&
-      (repo.wipCommit === undefined || typeof repo.wipCommit === 'string'));
+      (repo.wipCommit === undefined || typeof repo.wipCommit === 'string') &&
+      (repo.absolutePath === undefined || AgentWorkspaceSaveRecordStore.isSafeOriginalContainerPath(repo.absolutePath)));
+  }
+
+  private static isSafeOriginalContainerPath(value: unknown): value is string {
+    if (typeof value !== 'string' || !path.posix.isAbsolute(value)) return false;
+    const absolute = path.posix.resolve(value);
+    return ['/home/sulla', '/tmp'].some(root => absolute.startsWith(root + '/'));
   }
 
   private static isBundle(value: unknown): value is SavedWorkspaceBundle {
     if (!value || typeof value !== 'object') return false;
     const bundle = value as Partial<SavedWorkspaceBundle>;
     return typeof bundle.relativePath === 'string' && typeof bundle.branch === 'string' && typeof bundle.head === 'string' &&
+      (bundle.absolutePath === undefined || AgentWorkspaceSaveRecordStore.isSafeOriginalContainerPath(bundle.absolutePath)) &&
       typeof bundle.path === 'string' && path.isAbsolute(bundle.path) && typeof bundle.sha256 === 'string' &&
       typeof bundle.bytes === 'number' && Number.isSafeInteger(bundle.bytes) && bundle.bytes > 0 && typeof bundle.pushFailure === 'string';
   }
