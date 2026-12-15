@@ -328,10 +328,10 @@ export class AgentContainerWorkspacePolicy {
   /** Docker may expose these generated binds as rw; trust RW only when Mode agrees. */
   private dockerRuntimeMetadataMode(mount: InspectedMount, target: string, expectedSource: string): string {
     if (mount.Type !== 'bind' || mount.Destination !== target || mount.Source !== expectedSource || typeof mount.RW !== 'boolean' ||
-      (mount.Mode !== undefined && typeof mount.Mode !== 'string')) {
+      typeof mount.Mode !== 'string') {
       throw new AgentContainerMountCompatibilityError(target, 'Docker metadata mount does not match inspect source, target, or access evidence');
     }
-    const mode = mount.Mode ?? '';
+    const mode = mount.Mode;
     const accessMode = mount.RW ? 'rw' : 'ro';
     if (mode !== '' && mode !== accessMode) {
       throw new AgentContainerMountCompatibilityError(target, 'Docker metadata mount mode disagrees with inspect access evidence');
