@@ -315,8 +315,8 @@ class AgentWorkspaceSaveAttempt {
         committed = { url: fields[1], branch: fields[2], head: fields[3], wip: fields[4] };
       } else if (fields[0] === 'B' && fields.length === 4) {
         additionalBranches.push({ wipRef: fields[1], originalBranch: fields[2], head: fields[3], kind: 'branch' });
-      } else if (fields[0] === 'T' && fields.length === 3) {
-        additionalBranches.push({ wipRef: fields[1], originalBranch: 'stash', head: fields[2], kind: 'stash' });
+      } else if (fields[0] === 'T' && fields.length === 4) {
+        additionalBranches.push({ wipRef: fields[1], originalBranch: fields[2], head: fields[3], kind: 'stash' });
       } else if (fields[0] === 'F' && fields.length >= 2) {
         commitFailure = fields.slice(1).join(' ');
       }
@@ -344,19 +344,18 @@ class AgentWorkspaceSaveAttempt {
     } else if (!url) {
       impossible = `origin is not a github.com repository (${ this.host(committed.url) }); the token is never offered to it`;
     } else {
-      const pushed = await this.push(repo, { wipRef, sha: committed.wip, url, branch: wipBranch, originalBranch: committed.branch, clean: committed.wip === committed.head });
+      const pushed = await this.push(repo, { wipRef, sha: committed.wip, url, branch: wipBranch, originalBranch: `${ committed.branch ?? '' }:${ this.context.limits.untrackedFileBytes }`, clean: committed.wip === committed.head });
       if ('branch' in pushed) {
         const pushedBranches: string[] = [];
         for (const extra of additionalBranches) {
-          const target = extra.kind === 'stash' ? `${ remoteWipBase }/stash` : `${ remoteWipBase }/${ extra.originalBranch }`;
+          const target = `${ remoteWipBase }/${ extra.originalBranch }`;
           const branchPush = await this.push(repo, {
             wipRef: extra.wipRef,
             sha: extra.head,
             url,
             branch: target,
-            originalBranch: extra.originalBranch,
-            // This ref is deliberately outside the checkout's fetched remote refs;
-            // always push the requested WIP destination and verify that exact ref.
+            // Only local branch tips may be satisfied by an exact live GitHub ref.
+            originalBranch: `${ extra.kind === 'branch' ? '__local_branch_extra__' : '__stash_entry__' }:${ this.context.limits.untrackedFileBytes }`,
             clean: false,
           });
           if (!('branch' in branchPush)) {
@@ -378,6 +377,9 @@ class AgentWorkspaceSaveAttempt {
             ...(absolutePath ? { absolutePath } : {}),
           },
         };
+      }
+      if ('reason' in pushed && /^(?:secret-like|fail-closed):/.test(pushed.reason)) {
+        return { kind: 'failed', reason: pushed.reason };
       }
       impossible = pushed.reason;
     }
