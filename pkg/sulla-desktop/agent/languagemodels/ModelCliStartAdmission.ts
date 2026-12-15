@@ -8,7 +8,11 @@ import type * as childProcess from 'node:child_process';
 import { getWakeAdmission } from '@pkg/main/power/WakeAdmissionRuntime';
 import type { WakeAdmissionPriority } from '@pkg/main/power/WakeAdmissionTypes';
 
-/** Holds the shared admission slot only until a model CLI process has spawned. */
+/**
+ * Holds admission until the returned local ChildProcess emits 'spawn'.
+ * For VM/container transports this confirms helper creation only, not that
+ * guest provider execution is live.
+ */
 export class ModelCliStartAdmission {
   constructor(private readonly getAdmission: typeof getWakeAdmission = getWakeAdmission) {}
 
