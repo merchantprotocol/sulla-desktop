@@ -38,6 +38,7 @@ import { settleHiddenAgentRuns } from './HiddenAgentRuns';
 import { AbortService, throwIfAborted } from './AbortService';
 import { completionInboxStore, enqueueAgentCompletion, formatCompletionBatch, registerCompletionIdleDispatcher, releaseAgentCompletionClaim, requeueAgentCompletionAfterFailure, requeueAgentCompletionQuietly, setCompletionInboxStopped, takeAgentCompletions, type PendingCompletion } from './AgentCompletionInbox';
 import { recoverPendingAgentCompletions } from './AgentCompletionRecoveryService';
+import { agentCompletionProvider } from '../app/Providers/AgentCompletionServiceProvider';
 import { agentDefinitionService } from './AgentDefinitionService';
 import { chatHeartbeatProvider } from '../app/Providers/ChatHeartbeatServiceProvider';
 import type { ChatHeartbeatDeliveryOptions } from './ChatHeartbeatScheduler';
@@ -589,11 +590,25 @@ export class BackendGraphWebSocketService {
 
   /** Scheduler probe: inspect ownership without starting the WebSocket service. */
   static isThreadExecutionOwned(threadId: string): boolean {
-    const service = backendGraphWebSocketServiceInstance;
-    return (service?.hasActiveRunForThread(threadId) ?? false)
-      || (service?.hasReadinessWaitForThread(threadId) ?? false)
-      || (service?.hasCompletionWakeFlightForThread(threadId) ?? false)
+    return (backendGraphWebSocketServiceInstance?.hasActiveRunForThread(threadId) ?? false)
       || BackendGraphWebSocketService.hasRuntimeOwner(threadId);
+  }
+
+  /** Completion recovery must preserve the live turn, its handoffs, and queued admission. */
+  static isCompletionRecoveryOwned(channelId: string, threadId: string): boolean {
+    const service = backendGraphWebSocketServiceInstance;
+    if (!service) return true;
+    try {
+      return service.hasActiveRun(channelId, threadId)
+        || service.hasActiveRunOnAnotherChannel(channelId, threadId)
+        || service.hasReadinessWaitForThread(threadId)
+        || service.hasCompletionWakeFlightForThread(threadId)
+        || BackendGraphWebSocketService.hasPendingCompletionHandoff(threadId)
+        || BackendGraphWebSocketService.hasRuntimeOwner(threadId);
+    } catch {
+      // Missing ownership evidence must never release a possibly live claim.
+      return true;
+    }
   }
 
   private static hasRuntimeOwner(threadId: string, state = GraphRegistry.get(threadId)?.state): boolean {
@@ -617,6 +632,21 @@ export class BackendGraphWebSocketService {
   private hasCompletionWakeFlightForThread(threadId: string): boolean {
     const suffix = `|${ threadId }`;
     return [...this.completionWakeFlights.keys()].some(key => key.endsWith(suffix));
+  }
+
+  /** A pending completion steer already owns its parent-input handoff. */
+  private static hasPendingCompletionHandoff(threadId: string): boolean {
+    const messages = GraphRegistry.get(threadId)?.state?.messages;
+    if (!Array.isArray(messages)) return false;
+    return messages.some((message: any) => {
+      const metadata = message?.metadata;
+      if (metadata?.steerPending !== true) return false;
+      const waits = Array.isArray(metadata.parentInputWait) ? metadata.parentInputWait as ParentInputWaitRecord[] : [];
+      if (waits.some(wait => wait?.kind === 'completion')) return true;
+      const completionEntries = Array.isArray(metadata.completionEntries) && metadata.completionEntries.length > 0;
+      const deferredStalls = DeferredStallInput.read(message)?.entries;
+      return metadata.source === 'sub_agent_completion' && (completionEntries || Boolean(deferredStalls?.length));
+    });
   }
 
   private hasParentInputRun(channelId: string, threadId: string, state = GraphRegistry.get(threadId)?.state): boolean {
@@ -921,6 +951,8 @@ export class BackendGraphWebSocketService {
       ),
       { userId: () => orgSession.userId(), activeOrgId: () => orgSession.orgId() },
     );
+    agentCompletionProvider.recovery.registerRecoveryOwnershipGuard((channelId, threadId) =>
+      BackendGraphWebSocketService.isCompletionRecoveryOwned(channelId, threadId));
     registerCompletionIdleDispatcher((channelId, threadId) => this.handleCompletionWake(channelId, threadId));
     this.initialize();
   }
