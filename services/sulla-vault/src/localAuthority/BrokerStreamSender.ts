@@ -14,8 +14,13 @@ import { LocalVaultError } from './LocalVaultError.js';
 import { BrokerHttpBody } from './BrokerHttpBody.js';
 import { BrokerResponseStreamRelay } from './BrokerResponseStreamRelay.js';
 
-/** Sends prepared requests and relays each upstream response without inspecting or rewriting it. */
+/** Sends prepared requests and relays upstream streams without trusting provider-supplied Vault control headers. */
 export class BrokerStreamSender {
+  private readonly reservedVaultErrorResponseHeaders: ReadonlySet<string> = new Set([
+    'x-sulla-vault-error',
+    'x-sulla-vault-error-reason',
+  ]);
+
   constructor(
     private readonly host: LocalAuthorityHost,
     private readonly responseRelay = new BrokerResponseStreamRelay(),
@@ -117,6 +122,9 @@ export class BrokerStreamSender {
           }
           const outputHeaders: Record<string, string | string[]> = {};
           for (const [name, value] of Object.entries(response.headers)) {
+            // Vault's error markers carry trusted pre-dispatch admission results;
+            // an upstream provider cannot assert them for a dispatched request.
+            if (this.reservedVaultErrorResponseHeaders.has(name.toLowerCase())) continue;
             if (typeof value === 'string' || Array.isArray(value)) outputHeaders[name] = value;
           }
           timeline?.setStatus(response.statusCode ?? 502);
