@@ -15,15 +15,23 @@ import type { ProviderQuotaGateDeps } from './ProviderQuotaGate';
  */
 export class ProviderQuotaGateHolder {
   private static instance: ProviderQuotaGate | undefined;
+  /** True once a caller supplied a store; false for the in-memory fallback from shared(). */
+  private static persistent = false;
 
   /**
    * Creates the shared gate with these dependencies and starts loading saved
-   * waits. A second call returns the existing gate unchanged.
+   * waits. If shared() already created an in-memory gate, that gate adopts
+   * the given store so live waits and listeners are kept and nothing is lost.
+   * Otherwise a second call returns the existing gate unchanged.
    */
   static configure(deps: ProviderQuotaGateDeps = {}): ProviderQuotaGate {
     if (!this.instance) {
       this.instance = new ProviderQuotaGate(deps);
+      this.persistent = deps.store !== undefined;
       void this.instance.init();
+    } else if (!this.persistent && deps.store) {
+      this.persistent = true;
+      void this.instance.adoptStore(deps.store);
     }
     return this.instance;
   }
@@ -42,5 +50,6 @@ export class ProviderQuotaGateHolder {
   static reset(): void {
     this.instance?.dispose();
     this.instance = undefined;
+    this.persistent = false;
   }
 }
