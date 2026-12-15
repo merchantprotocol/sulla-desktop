@@ -24,14 +24,7 @@ export class AgentDefinitionToolPolicy {
 
   scopes(metadata: unknown): string[] {
     const tools = this.definitionToolNames(metadata);
-    const scopes = tools ?? ['*'];
-    // Generic integration proxy is part of the existing unrestricted CLI
-    // surface. Keep the explicit capability on every issuer using this policy
-    // while leaving user-authored tool allowlists untouched.
-    if (scopes.includes('*') && !scopes.includes('integration_proxy/request')) {
-      scopes.push('integration_proxy/request');
-    }
-    return scopes;
+    return tools ?? ['*'];
   }
 
   allows(metadata: unknown, toolName: string): boolean {
