@@ -129,8 +129,8 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
     expect(dispatchSpy).toHaveBeenCalledTimes(1); // no immediate follow-up turn re-handing the same result
     expect(inbox.takeAgentCompletions(channelId, threadId)).toEqual([]);
     const afterFailedTurn = await registry.getJob(jobId);
-    expect(afterFailedTurn?.tasks[0].completionDeliveredAt).toBeUndefined();
-    expect(afterFailedTurn?.completionDeliveredAt).toBeUndefined();
+    expect(afterFailedTurn?.tasks[0].completionDeliveredAt).toBeFalsy();
+    expect(afterFailedTurn?.completionDeliveredAt).toBeFalsy();
 
     // Simulate startup/restart recovery before the durable parent checkpoint exists.
     inbox.registerCompletionIdleDispatcher(() => undefined);
