@@ -19,11 +19,18 @@ import { applyThreadAgentRoute, resolveDefaultRouteAgent, SULLA_DESKTOP_CHANNEL_
 import { LocalA2aAgentIdentity } from './LocalA2aAgentIdentity';
 import { A2aVisibleThreadRepository, DefaultSullaChatThreadRecorder, HumanTurnSequence, type ObservedChatTurn } from './A2aVisibleDmThread';
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
+import { ProviderQuotaGateHolder } from '../languagemodels/quota/ProviderQuotaGateHolder';
+import { QuotaGateKey } from '../languagemodels/quota/QuotaGateKey';
+import { QuotaWaitChatQueue } from './QuotaWaitChatQueue';
+import { QuotaWaitNotifier } from './QuotaWaitNotifier';
+import { QuotaWaitParkingPolicy } from './QuotaWaitParkingPolicy';
+import { QuotaWaitResumeCoordinator } from './QuotaWaitResumeCoordinator';
 import { GraphRegistry, getAgentIdForTrigger, nextThreadId, nextMessageId } from './GraphRegistry';
 import { WorkflowDecisionResumer } from '../workflow/WorkflowDecisionResumer';
 import { GraphRegistryWorkflowResumeThreads } from '../workflow/GraphRegistryWorkflowResumeThreads';
 import { InterruptedAgentRecoveryService } from './InterruptedAgentRecoveryService';
 import { agentWaitProvider } from './AgentWaitServices';
+import { AgentWaitRequest } from './AgentWaitRequest';
 import { RunActivity } from './RunActivity';
 import { ChatRunLoopGuard, type ChatRunCompletionDecision, type ChatRunStartDecision } from './ChatRunLoopGuard';
 import { TurnOutputCounter } from './TurnOutputCounter';
@@ -277,6 +284,11 @@ export class BackendGraphWebSocketService {
   private readonly chatRunLoopGuard: ChatRunLoopGuard;
   private readonly orgMessengerFleet: OrgMessengerFleet;
   private orgMessagingAbort?: AbortController;
+  private quotaWaitHandling?: Promise<void>;
+  private quotaWaitPolicy?: QuotaWaitParkingPolicy;
+  private quotaWaitChatQueue?: QuotaWaitChatQueue;
+  private quotaWaitResume?: QuotaWaitResumeCoordinator;
+  private quotaWaitNotifier?: QuotaWaitNotifier;
 
   /** The fallback supports prototype-only characterization harnesses that intentionally skip constructor side effects. */
   private prepareFreshTurn(state: AgentGraphState): void {
@@ -435,6 +447,11 @@ export class BackendGraphWebSocketService {
     // lets a busy turn finish and schedule its own continuation before this
     // wake decides to start another graph for the same input.
     if (heartbeat && !heartbeat.canDispatch?.()) return false;
+    if (heartbeat) {
+      await this.startQuotaWaitHandling();
+      const heartbeatState = GraphRegistry.get(threadId)?.state ?? await loadThreadState(threadId).catch(() => undefined);
+      if (heartbeatState && await this.quotaWaitPolicy?.checkRecordedWait(heartbeatState)) return false;
+    }
     // The authority's busy bit is a routing hint, not a dispatch veto. Try the
     // existing owner first; a stale hint falls through to normal wake routing.
     if (heartbeat && this.heartbeatBusyHint(heartbeat)
@@ -1519,6 +1536,9 @@ export class BackendGraphWebSocketService {
 
   dispose(): void {
     this.parentLifecycleNotices.stop();
+    this.quotaWaitNotifier?.dispose();
+    this.quotaWaitResume?.dispose();
+    this.quotaWaitHandling = undefined;
     this.orgMessagingAbort?.abort();
     this.orgMessagingAbort = undefined;
     this.decisionAnswerGeneration++;
@@ -1890,8 +1910,195 @@ export class BackendGraphWebSocketService {
     this.retryDecisionAnswers();
   }
 
+  private startQuotaWaitHandling(): Promise<void> {
+    if (this.quotaWaitHandling) return this.quotaWaitHandling;
+    this.quotaWaitHandling = (async() => {
+      // Configure the shared gate before any quota policy calls shared(); the
+      // userData-backed store is what makes waits survive app restarts.
+      const { app } = await import('electron');
+      const gate = ProviderQuotaGateHolder.configureForDirectory(app.getPath('userData'));
+      const chats = this.quotaWaitChatQueue ??= new QuotaWaitChatQueue(SullaSettingsModel);
+      const policy = this.quotaWaitPolicy ??= new QuotaWaitParkingPolicy(gate);
+      const resume = this.quotaWaitResume ??= new QuotaWaitResumeCoordinator(gate, chats, {
+        liveJobs: () => agentJobProvider.jobs.liveJobs(),
+        cancelWait: (jobId, taskIndex) => agentWaitProvider.cancel(jobId, taskIndex),
+        wakeTask: target => this.wakeParkedAgent(target.channel, target.threadId,
+          `[Provider quota cleared] Resume this task now.`, target.agentId,
+          { jobId: target.jobId, taskIndex: target.taskIndex, source: 'provider_quota_cleared' }),
+        retryTask: async target => {
+          const { getJob } = await import('../tools/agents/jobRegistry');
+          const task = (await getJob(target.jobId))?.tasks[target.taskIndex];
+          if (task?.status !== 'parked') return;
+          await agentWaitProvider.parking.park(target.jobId, target.taskIndex,
+            AgentWaitRequest.create(60, target.waitReason || 'Provider quota wait cleared; retrying the wake.'));
+        },
+        wakeChat: async target => {
+          const receipt = await this.dispatchToAgent(target.channel,
+            target.channel === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop',
+            '[Provider quota cleared] Resume the queued conversation input.', target.threadId,
+            undefined, target.agentId, 'system', { source: 'provider_quota_resume' });
+          return receipt === 'accepted' || receipt === 'queued';
+        },
+        ready: () => waitForAutomaticAgentExecution(this.recoveryAbort.signal),
+        pause: ms => new Promise(resolve => setTimeout(resolve, ms)),
+      });
+      const { decisionService } = await import('./DecisionService');
+      const notifier = this.quotaWaitNotifier ??= new QuotaWaitNotifier(
+        gate,
+        decisionService,
+        () => this.quotaNoticeTarget(),
+        (providerId, accountRef) => this.countQuotaWaitAgents(providerId, accountRef),
+        (message, error) => console.warn(message, error),
+        {
+          resolveAccountKey: (providerId, accountRef) => policy.resolveAccountKey(providerId).then(key => {
+            if (!accountRef) return key;
+            return new QuotaGateKey().accountRef(key) === accountRef ? key : undefined;
+          }),
+          switchAgents: (providerId, accountRef) => this.switchQuotaWaitAgents(providerId, accountRef),
+          resumeSwitched: (providerId, accountRef) => resume.resumeSwitched(providerId, accountRef),
+          reportAction: message => this.reportQuotaAction(message),
+        },
+        SullaSettingsModel,
+      );
+      await Promise.all([notifier.start(), resume.start()]);
+    })().catch(error => {
+      this.quotaWaitHandling = undefined;
+      console.warn('[BackendGraphWS] Quota-wait handling could not initialize; next dispatch will retry.', error);
+      throw error;
+    });
+    return this.quotaWaitHandling;
+  }
+
+  private async quotaNoticeTarget(): Promise<{ conversationId: string; channel: string } | undefined> {
+    const repository = new A2aVisibleThreadRepository(SullaSettingsModel);
+    const remembered = await repository.defaultSullaChatThread();
+    const threadId = remembered || GraphRegistry.findThreadByChannel(SULLA_DESKTOP_CHANNEL_ID);
+    return threadId ? { conversationId: threadId, channel: SULLA_DESKTOP_CHANNEL_ID } : undefined;
+  }
+
+  private async countQuotaWaitAgents(providerId: string, accountRef?: string): Promise<number> {
+    const provider = providerId.toLowerCase();
+    const keys = new QuotaGateKey();
+    const seen = new Set<string>();
+    const jobs = await agentJobProvider.jobs.liveJobs();
+    for (const job of jobs) for (const task of job.tasks) {
+      if (!['queued', 'running', 'parked', 'blocked'].includes(task.status)) continue;
+      const route = task.workerModelRoute;
+      const selected = route?.candidates?.[route.selected ?? 0];
+      const taskProvider = String(task.modelOverride?.provider || selected?.provider || task.provider || task.inheritedModel?.provider || '').toLowerCase();
+      if (taskProvider !== provider) continue;
+      const account = task.modelOverride?.connections?.[provider] || route?.connections?.[provider];
+      if (accountRef && keys.accountRef(account) !== accountRef) continue;
+      seen.add(task.threadId || `${job.jobId}#${job.tasks.indexOf(task)}`);
+    }
+    for (const chat of await this.quotaWaitChatQueue?.pending() ?? []) {
+      if (chat.providerId.toLowerCase() === provider && (!accountRef || chat.accountRef === accountRef)) seen.add(chat.threadId);
+    }
+    return Math.max(1, seen.size);
+  }
+
+  private async alternativeQuotaModel(providerId: string): Promise<{ provider: string; model: string; effort?: string } | undefined> {
+    const blocked = providerId.toLowerCase();
+    const { modelRouter } = await import('../languagemodels/modelRouter');
+    const preferred = (await modelRouter.resolve('agents').catch(() => []))
+      .filter(candidate => candidate.provider.toLowerCase() !== blocked);
+    const sort = (candidates: Array<{ provider: string; model: string; effort?: string }>) => candidates.sort((left, right) =>
+      Number(right.provider === 'claude-code') - Number(left.provider === 'claude-code'));
+    if (preferred.length) return sort(preferred)[0];
+    const providers = await modelRouter.providerInfo();
+    for (const provider of providers.filter(row => row.connected && row.id.toLowerCase() !== blocked)
+      .sort((left, right) => Number(right.id === 'claude-code') - Number(left.id === 'claude-code'))) {
+      for (const model of provider.models.filter(row => !row.unverified && row.id !== provider.id)) {
+        try {
+          return (await modelRouter.resolve('agents', { mode: 'pin', provider: provider.id, model: model.id }))[0];
+        } catch { /* Keep looking for an already-connected, validated alternative. */ }
+      }
+    }
+    return undefined;
+  }
+
+  private async quotaRoute(agentId: string, route: any, candidate: { provider: string; model: string; effort?: string }): Promise<any> {
+    const selected = route?.candidates?.findIndex((row: any, index: number) => index >= (route.selected ?? 0)
+      && String(row.provider).toLowerCase() === candidate.provider.toLowerCase() && row.model === candidate.model);
+    if (route && selected !== undefined && selected >= 0) return { ...route, selected };
+    const connections = await workerModelRouting.subscriptionConnections([candidate]);
+    return {
+      ...(route ?? {}), version: 1, slug: route?.slug || agentId, agentId: route?.agentId || agentId,
+      revision: route?.revision || 1, candidates: [candidate], connections, selected: 0, requestedModel: candidate,
+      modelTiers: undefined, candidateTiers: undefined,
+    };
+  }
+
+  private async switchQuotaWaitAgents(providerId: string, accountRef?: string): Promise<{ count: number; providerId?: string }> {
+    const alternative = await this.alternativeQuotaModel(providerId);
+    if (!alternative) return { count: 0 };
+    const provider = providerId.toLowerCase();
+    const keys = new QuotaGateKey();
+    let count = 0;
+    for (const job of await agentJobProvider.jobs.liveJobs()) {
+      for (let taskIndex = 0; taskIndex < job.tasks.length; taskIndex++) {
+        const task = job.tasks[taskIndex];
+        if (!['queued', 'running', 'parked', 'blocked'].includes(task.status)) continue;
+        const route = task.workerModelRoute;
+        const selected = route?.candidates?.[route.selected ?? 0];
+        const taskProvider = String(task.modelOverride?.provider || selected?.provider || task.provider || task.inheritedModel?.provider || '').toLowerCase();
+        if (taskProvider !== provider) continue;
+        const account = task.modelOverride?.connections?.[provider] || route?.connections?.[provider];
+        if (accountRef && keys.accountRef(account) !== accountRef) continue;
+        const switchedRoute = await this.quotaRoute(task.agentId, route, alternative).catch(() => undefined);
+        if (!switchedRoute) continue;
+        const updated = await agentJobProvider.states.mutateJob(job.jobId, current => {
+          const currentTask = current.tasks[taskIndex];
+          if (!currentTask || !['queued', 'running', 'parked', 'blocked'].includes(currentTask.status)) return undefined;
+          const tasks = current.tasks.map((row, index) => index === taskIndex ? {
+            ...row, workerModelRoute: switchedRoute, provider: undefined, model: undefined, effort: undefined,
+            modelOverride: undefined, inheritedModel: undefined, providerCliSnapshot: undefined,
+            modelDecision: { requested: { provider: alternative.provider, model: alternative.model, ...(alternative.effort ? { effort: alternative.effort } : {}) }, ran: null, step: 'agent-mapping' as const },
+          } : row);
+          return { ...current, tasks };
+        });
+        if (!updated) continue;
+        count++;
+        if (task.threadId) {
+          const state = GraphRegistry.get(task.threadId)?.state ?? await loadThreadState(task.threadId).catch(() => undefined);
+          if (state) {
+            state.metadata.workerModelRoute = switchedRoute;
+            state.metadata.modelDecision = { requested: { provider: alternative.provider, model: alternative.model, ...(alternative.effort ? { effort: alternative.effort } : {}) }, ran: null, step: 'agent-mapping' };
+            state.metadata.agent = { ...(state.metadata.agent ?? {}), provider: alternative.provider, model: alternative.model, ...(alternative.effort ? { effort: alternative.effort } : {}) };
+            delete state.metadata.modelOverride;
+            await saveThreadState(state);
+          }
+        }
+      }
+    }
+    for (const chat of await this.quotaWaitChatQueue?.pending() ?? []) {
+      if (chat.providerId.toLowerCase() !== provider || (accountRef && chat.accountRef !== accountRef)) continue;
+      const state = GraphRegistry.get(chat.threadId)?.state ?? await loadThreadState(chat.threadId).catch(() => undefined);
+      if (!state) continue;
+      const route = (state.metadata as any).workerModelRoute;
+      const switchedRoute = route ? await this.quotaRoute(chat.agentId || resolveAgentIdentity(state.metadata), route, alternative).catch(() => undefined) : undefined;
+      if (switchedRoute) (state.metadata as any).workerModelRoute = switchedRoute;
+      else delete (state.metadata as any).workerModelRoute;
+      state.metadata.agent = { ...(state.metadata.agent ?? {}), provider: alternative.provider, model: alternative.model, ...(alternative.effort ? { effort: alternative.effort } : {}) };
+      delete (state.metadata as any).modelChoice;
+      delete (state.metadata as any).modelOverride;
+      await saveThreadState(state);
+      count++;
+    }
+    return { count, providerId: alternative.provider };
+  }
+
+  private async reportQuotaAction(message: string): Promise<void> {
+    const target = await this.quotaNoticeTarget();
+    if (!target) { console.info(`[BackendGraphWS] ${message}`); return; }
+    this.emitMessage(target.channel, 'assistant_message', { content: message, role: 'assistant', thread_id: target.conversationId, kind: 'notice' });
+  }
+
   private initialize(recover = true): void {
     this.parentLifecycleNotices.start();
+    void this.startQuotaWaitHandling()
+      .then(() => this.quotaWaitResume?.reconcilePendingWaits())
+      .catch(() => undefined);
     const subscriptionGeneration = this.decisionAnswerGeneration;
     import('./DecisionService').then(({ decisionService }) => {
       if (subscriptionGeneration !== this.decisionAnswerGeneration) return;
@@ -2847,6 +3054,13 @@ export class BackendGraphWebSocketService {
         if (gate?.idle) this.heartbeatTurnGates?.delete(threadId);
         waiters.delete(controller);
         if (!waiters.size) this.readinessWaits.delete(key);
+        const pendingQuotaWait = GraphRegistry.get(threadId)?.state.metadata?.quotaWait as { providerId?: unknown; accountRef?: unknown } | undefined;
+        if (!heartbeat && typeof pendingQuotaWait?.providerId === 'string') {
+          void this.quotaWaitResume?.resumeIfClear(
+            pendingQuotaWait.providerId,
+            typeof pendingQuotaWait.accountRef === 'string' ? pendingQuotaWait.accountRef : undefined,
+          ).catch(error => console.warn('[BackendGraphWS] Could not reconcile a cleared quota wait after dispatch.', error));
+        }
         const deliverableHeartbeats = unconsumedHeartbeats.filter(item => item.options.canDispatch?.() !== false);
         if (deliverableHeartbeats.length) {
           const latest = deliverableHeartbeats.at(-1)!;
@@ -3038,6 +3252,13 @@ export class BackendGraphWebSocketService {
 
       if (metadata?.runLocation === 'vm' || metadata?.runLocation === 'container') {
         state.metadata.agent = { ...(state.metadata.agent ?? {}), runLocation: metadata.runLocation };
+      }
+
+      // Heartbeats are disposable while a provider is parked: skip them before
+      // appending a synthetic user message or recording a delivered beat.
+      if (heartbeat) {
+        await this.startQuotaWaitHandling();
+        if (await this.quotaWaitPolicy?.checkRecordedWait(state)) return 'deferred';
       }
 
       // Notify frontend of the threadId so it can maintain the conversation
@@ -3323,6 +3544,66 @@ export class BackendGraphWebSocketService {
       const runLocation = parkedIdentity && state.metadata.agent?.runLocation
         ? effectiveAgentRunLocation(state.metadata.agent.runLocation)
         : this.resolveRunLocation(state, channelId);
+
+      if (decisionTurn) {
+        const { decisionService } = await import('./DecisionService');
+        const quotaAnswers = await Promise.all(answerInputs.map(input => decisionService.find(input.id)));
+        if (quotaAnswers.length && quotaAnswers.every(record => Boolean(record?.payload?.quotaWait))) {
+          // The notifier applies wait/switch/try-now directly. Do not spend a
+          // provider run just to narrate the already-settled choice.
+          await saveThreadState(state);
+          await decisionService.finishAnswers(answerInputs, threadId, true);
+          turnConsumedInput = true;
+          completionConsumption.confirmSeen();
+          return 'accepted';
+        }
+      }
+
+      await this.startQuotaWaitHandling();
+      const quotaWait = await this.quotaWaitPolicy?.checkRecordedWait(state);
+      if (quotaWait) {
+        const episode = `${ quotaWait.providerId.toLowerCase() }:${ quotaWait.accountRef ?? 'provider' }:${ quotaWait.decision.untilMs }`;
+        const previous = (state.metadata as any).quotaWaitNotice as { episode?: string } | undefined;
+        const statusText = quotaWait.statusText;
+        state.metadata.cycleComplete = true;
+        state.metadata.waitingForUser = !parkedIdentity;
+        (state.metadata as any).quotaWaitNotice = { episode, at: Date.now() };
+        if (previous?.episode !== episode) {
+          state.messages.push({ role: 'assistant', content: statusText, metadata: {
+            nodeId: 'agent', kind: 'quota_wait', timestamp: Date.now(),
+          } } as any);
+          this.emitMessage(channelId, 'assistant_message', {
+            content: statusText, role: 'assistant', kind: 'notice', thread_id: threadId,
+          });
+        } else if (parkedIdentity && !heartbeat) {
+          const stillWaiting = this.quotaWaitPolicy!.statusText(quotaWait, true);
+          state.messages.push({ role: 'assistant', content: stillWaiting, metadata: {
+            nodeId: 'agent', kind: 'quota_wait', timestamp: Date.now(),
+          } } as any);
+          this.emitMessage(channelId, 'assistant_message', {
+            content: stillWaiting, role: 'assistant', kind: 'notice', thread_id: threadId,
+          });
+        }
+        if (parkedIdentity) {
+          await agentWaitProvider.parking.park(parkedIdentity.job.jobId, parkedIdentity.taskIndex, this.quotaWaitPolicy!.waitRequest(quotaWait));
+        } else {
+          await this.quotaWaitChatQueue!.enqueue({
+            providerId: quotaWait.providerId, ...(quotaWait.accountRef ? { accountRef: quotaWait.accountRef } : {}),
+            channel: channelId, threadId, agentId,
+          });
+        }
+        await saveThreadState(state);
+        for (const entry of turnCompletions) {
+          if (CompletionKey.isTaskCompletion(entry)) {
+            await agentJobProvider.service.markTaskCompletionFirstDelivered(entry.jobId, entry.taskIndex, Date.now());
+          }
+          await agentJobProvider.completionAcknowledgements.acknowledge(entry);
+          completionConsumption.confirmConsumed([entry]);
+        }
+        turnConsumedInput = true;
+        completionConsumption.confirmSeen();
+        return 'accepted';
+      }
       const tracedProvider = String(state.metadata.agent?.provider || '').trim();
       const runId = randomUUID();
       // Only actual peer inbox messages (local agent-to-agent or remote A2A)
@@ -3401,6 +3682,17 @@ export class BackendGraphWebSocketService {
         await turnTimingLifecycle.executeGraph(() => graph.execute(state, startNode), runAbort?.signal);
       }
       assertDecisionOwner();
+      const quotaWaitState = (state.metadata as any).quotaWait as { providerId?: unknown; accountRef?: unknown } | undefined;
+      if (quotaWaitState && !heartbeat && !(state.metadata as any).isSubAgent && !parkedIdentity
+          && typeof quotaWaitState.providerId === 'string') {
+        // The first run discovers the limit by failing; preserve its original
+        // chat input too, so it can be replayed after the shared wait clears.
+        await this.quotaWaitChatQueue?.enqueue({
+          providerId: quotaWaitState.providerId,
+          ...(typeof quotaWaitState.accountRef === 'string' ? { accountRef: quotaWaitState.accountRef } : {}),
+          channel: channelId, threadId, agentId,
+        });
+      }
       const guardCompletion: ChatRunCompletionDecision = this.chatRunLoopGuard.completeRun({
         threadId,
         metadata: state.metadata as any,
