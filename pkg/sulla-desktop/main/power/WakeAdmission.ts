@@ -35,6 +35,7 @@ export class WakeAdmission {
   private protectionUntilMs: number;
   private generation = 0;
   private nextSequence = 0;
+  private protectedThroughSequence = 0;
   private lastObservedNow: number;
   private memoryObservation?: WakeAdmissionMemoryObservation;
   private memoryProbe?: WakeAdmissionSharedProbe;
@@ -82,6 +83,7 @@ export class WakeAdmission {
     if (priority !== 'automatic' && priority !== 'human') return Promise.reject(new TypeError('Unsupported launch priority.'));
 
     return new Promise<T>((resolve, reject) => {
+      const now = this.readClock();
       const item: WakeAdmissionQueuedLaunch = {
         sequence: ++this.nextSequence,
         kind: request.kind,
@@ -99,6 +101,7 @@ export class WakeAdmission {
       }
       this.queue.push(item);
       this.queue.sort((left, right) => Number(right.priority === 'human') - Number(left.priority === 'human') || left.sequence - right.sequence);
+      if (now < this.protectionUntilMs) this.protectedThroughSequence = item.sequence;
       if (item.signal.aborted) this.cancelQueued(item);
       this.requestPump();
     });
@@ -159,12 +162,14 @@ export class WakeAdmission {
   onResume(): void {
     this.powerState = 'awake';
     this.invalidateMemoryObservation();
+    this.protectedThroughSequence = Math.max(this.protectedThroughSequence, this.nextSequence);
     this.extendProtection(this.wakeProtectionMs);
     this.requestPump();
   }
 
   onUnlock(): void {
     this.invalidateMemoryObservation();
+    this.protectedThroughSequence = Math.max(this.protectedThroughSequence, this.nextSequence);
     this.extendProtection(this.wakeProtectionMs);
     if (this.powerState === 'awake') this.requestPump();
   }
@@ -298,7 +303,7 @@ export class WakeAdmission {
   private isWakeRateLimited(item: WakeAdmissionQueuedLaunch, now = this.readClock()): boolean {
     if (item.kind !== 'container' || item.priority !== 'automatic') return false;
     this.pruneAutomaticStarts(now);
-    const rateProtected = now < this.protectionUntilMs || this.queue.some(candidate => candidate.kind === 'container' && candidate.priority === 'automatic');
+    const rateProtected = now < this.protectionUntilMs || item.sequence <= this.protectedThroughSequence;
     return rateProtected && this.automaticContainerStarts.length >= this.maxAutomaticContainerStarts;
   }
 
