@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { randomUUID } from 'node:crypto';
+import { LocalVaultBrokerClient } from '../../../../pkg/sulla-desktop/vault-broker/index.js';
 import type { DesktopVaultTransport } from '../../../../pkg/sulla-desktop/vault-broker/desktopTransport.js';
 import type { SyntheticServiceIdentities } from './TestVaultInstance.js';
 
@@ -73,6 +74,17 @@ export class DesktopStreamClient {
     if (!this.transport) return;
     const internal = this.transport as unknown as { nodeStreamDispatcher?: { close(): Promise<void> } };
     await internal.nodeStreamDispatcher?.close();
+  }
+
+  /** A broker wired to this fixture's real pinned Node transport and synthetic service identity. */
+  brokerClient(): LocalVaultBrokerClient {
+    if (!this.transport) throw new Error('Desktop stream client was not initialized');
+    return new LocalVaultBrokerClient(
+      this.vaultOrigin,
+      { serviceId: 'sulla-tools', serviceToken: this.identities.broker },
+      this.transport.fetch,
+      this.transport.fetchStream,
+    );
   }
 }
 

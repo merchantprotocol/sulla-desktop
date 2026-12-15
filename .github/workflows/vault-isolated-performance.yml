@@ -5,6 +5,7 @@ on:
   pull_request:
     paths:
       - 'services/sulla-vault/scripts/load/**'
+      - 'scripts/vault-provider-bridge-comparison.ts'
       - '.github/workflows/vault-isolated-performance.yml'
   workflow_dispatch:
 
@@ -59,12 +60,37 @@ jobs:
       - name: Compare real Desktop provider bridge with direct Vault stream transport
         env:
           SULLA_LOAD_SYNTHETIC_MEMORY_BUDGET_BYTES: '671088640'
-          SULLA_LOAD_DATABASE_URL: postgres://postgres:synthetic-only@127.0.0.1:5432/postgres
+          SULLA_LOAD_DATABASE_URL_PAIR_1: postgres://postgres:synthetic-only@127.0.0.1:5432/vault_bridge_pair_1
+          SULLA_LOAD_DATABASE_URL_PAIR_2: postgres://postgres:synthetic-only@127.0.0.1:5432/vault_bridge_pair_2
         run: |
           mkdir -p artifacts/bridge-profile
+          PGPASSWORD=synthetic-only createdb -h 127.0.0.1 -U postgres vault_bridge_pair_1
+          PGPASSWORD=synthetic-only createdb -h 127.0.0.1 -U postgres vault_bridge_pair_2
           node --cpu-prof --cpu-prof-dir=artifacts/bridge-profile \
             node_modules/tsx/dist/cli.mjs scripts/vault-provider-bridge-comparison.ts \
             > artifacts/provider-bridge-comparison.json
+
+      - name: Publish bounded bridge and child timing summary
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const r = require('./artifacts/provider-bridge-comparison.json');
+          if (r.topology.inMemorySseStub !== false || r.limits.measuredBridgeRequests !== 60 || r.limits.measuredDirectRequests !== 60) {
+            throw new Error('Bridge comparison lost its real topology or exact measured counts');
+          }
+          const fixed = value => Number(value).toFixed(2);
+          const rows = r.phases.map(phase =>
+            `| ${phase.pair} | ${phase.order} | ${phase.mode} | ${phase.requests} | ${fixed(phase.wall.p50Ms)} | ${fixed(phase.wall.p95Ms)} | ${fixed(phase.childReceivedToUpstream.p50Ms)} | ${fixed(phase.childReceivedToUpstream.p95Ms)} |`);
+          const bridge = r.bridgeTimingByPair.map((timing, index) =>
+            `| ${index + 1} | ${timing.samples} | ${fixed(timing.timeToVault.p50Ms)} | ${fixed(timing.timeToVault.p95Ms)} | ${fixed(timing.vaultHeaders.p50Ms)} | ${fixed(timing.vaultHeaders.p95Ms)} |`);
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,
+            `## Real pinned Vault bridge comparison\n\n` +
+            `Two isolated child pairs; 30 × 2,097,152 bytes per phase. Preflights reached each pair's real HTTPS upstream before counters reset.\n\n` +
+            `| Pair | Order | Mode | Requests | Wall p50 ms | Wall p95 ms | Child→upstream p50 ms | Child→upstream p95 ms |\n` +
+            `|---:|---:|:---|---:|---:|---:|---:|---:|\n${rows.join('\n')}\n\n` +
+            `| Pair | Bridge samples | To Vault p50 ms | To Vault p95 ms | Vault headers p50 ms | Vault headers p95 ms |\n` +
+            `|---:|---:|---:|---:|---:|---:|\n${bridge.join('\n')}\n`);
+          NODE
 
       - name: Independent low-budget memory-refusal control
         env:
