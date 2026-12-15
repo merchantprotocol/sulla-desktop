@@ -23,6 +23,7 @@ import {
   type UnarmedSchedule,
 } from '../../../../packages/workflow-engine/src/WorkflowScheduleCronBuilder.js';
 import { ScheduledDispatchReadiness } from '../../../../packages/workflow-engine/src/ScheduledDispatchReadiness.js';
+import { ScheduledWorkflowFilesDependencyClassifier } from '../../../../packages/workflow-engine/src/ScheduledWorkflowFilesDependencyClassifier.js';
 import { DesktopFilesMountReadinessProbe } from './DesktopFilesMountReadinessProbe';
 
 // Persisted logger: with plain console, cron fires and scheduled-run failures
@@ -96,6 +97,10 @@ export class WorkflowSchedulerService {
   private unarmedSchedules: UnarmedSchedule[] = [];
   private containerOwned = false;
   private recoveryMonitor: ReturnType<typeof setInterval> | null = null;
+  private filesMountChangeCleanup?: () => void;
+  private filesMountCatchUp?: Promise<void>;
+  private filesMountCatchUpQueued = false;
+  private readonly filesDependencyClassifier = new ScheduledWorkflowFilesDependencyClassifier();
   private readonly scheduledDispatchReadiness = new ScheduledDispatchReadiness(
     new DesktopFilesMountReadinessProbe(),
   );
@@ -118,6 +123,7 @@ export class WorkflowSchedulerService {
     } else {
       await this.catchUpMissedFires();
     }
+    await this.bindFilesMountReadyCatchUp();
     this.recoveryMonitor = setInterval(() => void this.takeContainerOwnershipIfHealthy(), 5_000);
     this.recoveryMonitor.unref();
   }
@@ -150,6 +156,48 @@ export class WorkflowSchedulerService {
     } catch (err) {
       console.warn('[WorkflowSchedulerService] Catch-up scan failed (schedules still armed):', err);
     }
+  }
+
+  private async bindFilesMountReadyCatchUp(): Promise<void> {
+    try {
+      const { getSullaFilesMountManager } = await import('@pkg/main/sullaFilesMountManager');
+      const mountManager = getSullaFilesMountManager();
+      let wasReady = false;
+      const onChanged = (status: { ready: boolean }): void => {
+        if (!status.ready) {
+          wasReady = false;
+          return;
+        }
+        if (wasReady) return;
+        wasReady = true;
+        this.requestFilesMountCatchUp();
+      };
+
+      mountManager.on('changed', onChanged);
+      this.filesMountChangeCleanup = () => mountManager.off('changed', onChanged);
+      onChanged(mountManager.status());
+    } catch (error) {
+      console.warn('[WorkflowSchedulerService] Could not attach Files-ready schedule recovery:', error);
+    }
+  }
+
+  private requestFilesMountCatchUp(): void {
+    this.filesMountCatchUpQueued = true;
+    if (this.filesMountCatchUp) return;
+
+    const pending = (async() => {
+      while (this.filesMountCatchUpQueued) {
+        this.filesMountCatchUpQueued = false;
+        await this.resumeCatchUp();
+      }
+    })();
+    this.filesMountCatchUp = pending;
+    void pending.catch(err => {
+      console.warn('[WorkflowSchedulerService] Files-ready schedule catch-up failed:', err);
+    }).finally(() => {
+      if (this.filesMountCatchUp === pending) this.filesMountCatchUp = undefined;
+      if (this.filesMountCatchUpQueued) this.requestFilesMountCatchUp();
+    });
   }
 
   /**
@@ -212,6 +260,9 @@ export class WorkflowSchedulerService {
    */
   shutdown(): void {
     this.cancelAll();
+    this.filesMountChangeCleanup?.();
+    this.filesMountChangeCleanup = undefined;
+    this.filesMountCatchUpQueued = false;
     if (this.recoveryMonitor) clearInterval(this.recoveryMonitor);
     this.recoveryMonitor = null;
     this.initialized = false;
@@ -309,11 +360,12 @@ export class WorkflowSchedulerService {
 
       const { id, name } = row.attributes;
       const definition = row.attributes.definition || {};
+      const workflowUsesFilesMount = this.filesDependencyClassifier.requiresFilesMount(definition);
       const nodes = Array.isArray((definition as any).nodes) ? (definition as any).nodes as ScheduleNode[] : [];
 
       for (const node of nodes) {
         if (node?.data?.category !== SCHEDULE_TRIGGER.category || node?.data?.subtype !== SCHEDULE_TRIGGER.subtype) continue;
-        if (this.registerScheduleNode(id, name, node)) count++;
+        if (this.registerScheduleNode(id, name, node, workflowUsesFilesMount)) count++;
       }
     }
 
@@ -324,6 +376,7 @@ export class WorkflowSchedulerService {
     workflowId:   string,
     workflowName: string,
     node:         ScheduleNode,
+    workflowUsesFilesMount: boolean,
   ): boolean {
     const config = node.data?.config || {};
     const cronResult = buildCronExpression(config);
@@ -353,7 +406,7 @@ export class WorkflowSchedulerService {
               console.log(`[WorkflowSchedulerService] Skipped local fire for "${ workflowName }" because the manager owns schedules`);
               return;
             }
-            await this.scheduledDispatchReadiness.waitUntilReady();
+            if (workflowUsesFilesMount) await this.scheduledDispatchReadiness.waitUntilReady();
             // Dynamic import — avoids a hard cycle between the scheduler
             // (agent-layer) and the routine execution helper (main-layer).
             const { executeRoutine } = await import('@pkg/main/sullaRoutineTemplateEvents');

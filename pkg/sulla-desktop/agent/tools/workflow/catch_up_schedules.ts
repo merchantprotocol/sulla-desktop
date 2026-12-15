@@ -9,6 +9,7 @@ import { BaseTool, ToolResponse } from '../base';
 import { SCHEDULE_TRIGGER } from '@pkg/pages/editor/workflow/types';
 import type { UnarmedSchedule } from '../../../../../packages/workflow-engine/src/WorkflowScheduleCronBuilder.js';
 import { ScheduledDispatchReadiness } from '../../../../../packages/workflow-engine/src/ScheduledDispatchReadiness.js';
+import { ScheduledWorkflowFilesDependencyClassifier } from '../../../../../packages/workflow-engine/src/ScheduledWorkflowFilesDependencyClassifier.js';
 import { DesktopFilesMountReadinessProbe } from '../../services/DesktopFilesMountReadinessProbe';
 
 /**
@@ -65,6 +66,7 @@ export async function runCatchUpScan(
   const { buildCronExpression } = await import('../../services/WorkflowSchedulerService');
 
   const rows: any[] = await WorkflowModel.listByStatus('production');
+  const filesDependencyClassifier = new ScheduledWorkflowFilesDependencyClassifier();
 
   const lines: string[] = [];
   const unarmed: UnarmedSchedule[] = [];
@@ -78,6 +80,7 @@ export async function runCatchUpScan(
 
     const { id, name } = row.attributes;
     const definition = row.attributes.definition || {};
+    const workflowUsesFilesMount = filesDependencyClassifier.requiresFilesMount(definition);
     const nodes = Array.isArray((definition as any).nodes) ? (definition as any).nodes : [];
 
     for (const node of nodes) {
@@ -129,7 +132,7 @@ export async function runCatchUpScan(
         continue;
       }
 
-      if (!filesReadinessChecked && !filesReadinessFailure) {
+      if (workflowUsesFilesMount && !filesReadinessChecked && !filesReadinessFailure) {
         filesReadinessChecked = true;
         try {
           await scheduledDispatchReadiness.waitUntilReady();
@@ -137,7 +140,7 @@ export async function runCatchUpScan(
           filesReadinessFailure = error instanceof Error ? error.message : String(error);
         }
       }
-      if (filesReadinessFailure) {
+      if (workflowUsesFilesMount && filesReadinessFailure) {
         lines.push(`  • ${ name } — MISSED ${ prevFire.toISOString() } but dispatch deferred: ${ filesReadinessFailure }`);
         continue;
       }
