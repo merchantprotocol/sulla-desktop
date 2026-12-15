@@ -22,8 +22,41 @@ export class ConnectView {
   async openIntegrationHint() {
     const { integrationHint, accountHint, connectSpec } = this.launch;
     if (!integrationHint) return;
-    if (accountHint) for (const item of this.state.items.slice(0, 200)) { const revealed = await this.api.revealItem(item.id); if (revealed.item?.integration?.integrationId === integrationHint && revealed.item?.integration?.accountId === accountHint) { await this.editor.open({ ...revealed.item, id: revealed.id, revision: revealed.revision }); return; } }
-    if (!accountHint && connectSpec) { this.open(); return; }
+
+    if (accountHint) {
+      const matches = [];
+      for (const item of this.state.items) {
+        if (!item?.id) {
+          this.dom.message('Could not verify the hinted Vault account. No item was opened.', true);
+          return;
+        }
+
+        let revealed;
+        try {
+          revealed = await this.api.revealItem(item.id);
+        } catch {
+          this.dom.message('Could not verify the hinted Vault account. No item was opened.', true);
+          return;
+        }
+
+        if (revealed?.item?.integration?.integrationId !== integrationHint || revealed?.item?.integration?.accountId !== accountHint) continue;
+        matches.push({ ...revealed.item, id: revealed.id, revision: revealed.revision });
+        if (matches.length > 1) {
+          this.dom.message('More than one Vault account matches this hint. No item was opened.', true);
+          return;
+        }
+      }
+
+      if (matches.length === 1) {
+        await this.editor.open(matches[0]);
+        return;
+      }
+
+      this.dom.message('No existing Vault account matches this hint. No new item was created.', true);
+      return;
+    }
+
+    if (connectSpec) { this.open(); return; }
     await this.editor.open({ type: 'apiKey', name: integrationHint, integration: { integrationId: integrationHint, accountId: accountHint || 'default', properties: {} } });
   }
 
