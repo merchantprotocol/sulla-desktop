@@ -138,7 +138,7 @@ describe('Vault outbound retry generation fence', () => {
     await harness.client.freshResolutionStarted;
     expect(harness.factory.requests).toHaveLength(1);
     harness.cacheGeneration++;
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(250);
     await vi.advanceTimersByTimeAsync(250);
 
     await expect(failed).resolves.toMatchObject({
@@ -159,7 +159,7 @@ describe('Vault outbound retry generation fence', () => {
     void harness.open(true);
 
     await harness.client.freshResolutionStarted;
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(250);
     await vi.advanceTimersByTimeAsync(250);
 
     expect(harness.factory.requests).toHaveLength(2);
@@ -175,7 +175,7 @@ describe('Vault outbound retry generation fence', () => {
 
     await harness.client.freshResolutionStarted;
     harness.cacheGeneration++;
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(250);
     await vi.advanceTimersByTimeAsync(250);
 
     expect(harness.factory.requests).toHaveLength(2);
