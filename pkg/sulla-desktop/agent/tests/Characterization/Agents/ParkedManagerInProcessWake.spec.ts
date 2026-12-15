@@ -117,6 +117,20 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
     return instance;
   }
 
+  /**
+   * The real constructor registers handleCompletionWake as the completion idle
+   * dispatcher; bareInstance() skips it, so a backed-off retry would have no
+   * receiver. Stand in for it the same way CompletionDeliverOnce.spec.ts does.
+   */
+  function routeCompletionRetries(service: InstanceType<typeof BackendGraphWebSocketService>) {
+    inbox.registerCompletionIdleDispatcher((channel, thread) => {
+      const entries = inbox.takeAgentCompletions(channel, thread);
+      if (entries.length) void (service as any).dispatchToAgent(channel, 'sulla-desktop', inbox.formatCompletionBatch(entries), thread, undefined, 'coding-manager', 'system', {
+        source: 'sub_agent_completion', completionEntries: entries,
+      });
+    });
+  }
+
   async function attachRealLifecycleInbox(service: InstanceType<typeof BackendGraphWebSocketService>) {
     const [{ AgentInbox }, { PostgresAgentInboxRepository }, { DesktopPostgresConnection }, { AgentParentLifecycleNoticeService },
       { AgentParentLifecycleWakePolicy }, { ReceiverRunGuard }, { ParentInputWaitRecorder }, { agentJobProvider },
@@ -178,6 +192,7 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
     vi.spyOn(GraphRegistry, 'getOrCreateAgentGraph').mockResolvedValue({ graph, state } as any);
     vi.spyOn(GraphRegistry, 'get').mockReturnValue({ graph, state } as any);
     const service = bareInstance();
+    routeCompletionRetries(service);
 
     await (service as any).dispatchToAgent(
       'coding-manager', 'sulla-desktop', 'child finished', parentThread,
@@ -221,7 +236,9 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
     vi.spyOn(GraphRegistry, 'getOrCreateAgentGraph').mockResolvedValue({ graph, state } as any);
     vi.spyOn(GraphRegistry, 'get').mockReturnValue({ graph, state } as any);
 
-    await (bareInstance() as any).dispatchToAgent('coding-manager', 'sulla-desktop', 'resume', parentThread,
+    const service = bareInstance();
+    routeCompletionRetries(service);
+    await (service as any).dispatchToAgent('coding-manager', 'sulla-desktop', 'resume', parentThread,
       undefined, 'coding-manager', 'system', {});
 
     await vi.waitFor(() => expect(graph.execute).toHaveBeenCalledTimes(2), { timeout: 2_000, interval: 10 });

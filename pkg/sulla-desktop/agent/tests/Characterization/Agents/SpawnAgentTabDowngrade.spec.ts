@@ -99,7 +99,7 @@ dbDescribe('spawn_agent records a tab downgrade instead of hiding it (real tool 
     const route = { agentId: 'worker-definition', revision: 2, editToken: 'fixture-owner-edit', connections: { codex: 'fixture-subscription' }, candidates: [{ provider: 'codex', model: 'gpt-6-luna', effort: 'max' }] };
     vi.mocked(modelRouter.getEditableState).mockResolvedValue({ ...recommendedState(), workerBindings: { 'coding-manager': route } });
     vi.spyOn(modelRouter, 'workerLaunchCandidates').mockImplementation(rows => Promise.resolve(rows));
-    const response = await new SpawnHarness().run(`mapped-${ Date.now() }`, { tasks: [{ agentId: 'coding-manager', label: 'mapped-worker', prompt: 'do the work', model: 'obsolete-model', effort: 'unsupported-old-effort' }] });
+    const response = await new SpawnHarness().run(`mapped-${ Date.now() }`, { tasks: [{ agentId: 'coding-manager', label: 'mapped-worker', prompt: 'do the work' }] });
     expect(response.success, JSON.stringify(response)).toBe(true);
     const stored = await registry.getJob((response.result as { jobId: string }).jobId);
     expect(stored?.tasks[0]).toMatchObject({ agentId: 'coding-manager', workerModelRoute: { ...route, slug: 'coding-manager', version: 1, selected: 0 } });

@@ -10,6 +10,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 
 import { TestDatabase } from '../../Support/TestDatabase';
 import { AbortService } from '../../../services/AbortService';
+import { ChatRunLoopGuard } from '../../../services/ChatRunLoopGuard';
 
 vi.mock('../../../services/ModelProviderService', () => ({
   getModelProviderService: () => ({ isInitialized: () => true, getPrimaryProvider: () => 'anthropic' }),
@@ -62,6 +63,9 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
     // Class-field initializers skipped by Object.create; the run path reads both.
     (instance as any).activeCompletionConsumptions = new Map();
     (instance as any).recoveryAbort = new AbortController();
+    // Constructor-assigned collaborators the dispatch path reads (same seeds as ParkedManagerInProcessWake).
+    (instance as any).chatRunLoopGuard = new ChatRunLoopGuard();
+    (instance as any).runLocationResolver = { resolve: () => 'vm' };
     (instance as any).wsService = { send: () => undefined, connect: () => undefined, onMessage: () => undefined };
     return instance;
   }
