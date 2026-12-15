@@ -94,6 +94,7 @@ export class VaultLoadRunner {
         upstreamCertificatePath: certificates.upstreamCertificatePath,
         upstreamOrigin: upstreamAddress.origin,
         identities,
+        cpuProfileDirectory: this.options.cpuProfileDirectory,
       });
       await vault.start();
       const { principalId } = await vault.provisionSyntheticCredential();
@@ -102,7 +103,10 @@ export class VaultLoadRunner {
       await streamClient.create();
       probes = new VaultProbeClient(vault.origin, upstreamAddress.origin, principalId, identities, certificates.vaultCertificatePem);
 
-      const body = this.syntheticProviderBody(this.options.bodyKb);
+      const physicalStall = this.options.scenario === 'stall'
+        ? await this.physicalStallCheck(streamClient, vault, this.syntheticProviderBody(1_024))
+        : null;
+      const body = this.syntheticProviderBody(this.options.bodyBytes);
       const baseline = await this.singleCallBaseline(streamClient, vault, upstream, body);
       const mainHoldSeconds = this.options.durationSeconds || this.options.holdSeconds;
       const main = await this.saturationRun(streamClient, vault, upstream, probes, body, baseline, mainHoldSeconds);
@@ -153,6 +157,10 @@ export class VaultLoadRunner {
           concurrency: this.options.concurrency,
           holdSeconds: this.options.holdSeconds,
           bodyKb: this.options.bodyKb,
+          bodyBytes: this.options.bodyBytes,
+          actualSerializedBodyBytes: Buffer.byteLength(JSON.stringify(body)),
+          scenario: this.options.scenario,
+          cpuProfileEnabled: this.options.cpuProfileDirectory !== null,
           cancelCount: this.options.cancelCount,
           durationSeconds: this.options.durationSeconds,
           effectiveMainHoldSeconds: mainHoldSeconds,
@@ -184,6 +192,7 @@ export class VaultLoadRunner {
           },
         },
         baseline,
+        physicalStall,
         saturation: {
           ...main.phase,
           shortCalls: main.probes,
@@ -216,6 +225,7 @@ export class VaultLoadRunner {
           vaultRssWithin768MiB: resource.vaultRssPeakMiB === null ? null : resource.vaultRssPeakMiB < SOFT_VAULT_LIMIT_MIB,
           vaultHeapOom: processStatus.heapOom,
           clientProcessNodeVersion: process.version,
+          eventLoopLagP99Ms: Number(vaultRuntimeMetrics.eventLoopLagP99Ms ?? NaN),
         },
         cancellationRecovery: cancellation,
         socketAudit: {
@@ -339,6 +349,7 @@ export class VaultLoadRunner {
     body: Record<string, unknown>,
     cancelCount: number,
   ): Promise<Record<string, unknown>> {
+    if (cancelCount === 0) return { cancellation: { requested: 0, skipped: true }, recovery: { requested: 0, skipped: true } };
     const beforeClient = await new ProcessHandleReader().read(process.pid);
     const vaultPid = vault.pid;
     const beforeVault = vaultPid ? await new ProcessHandleReader().read(vaultPid) : { fdCount: null, socketCount: null };
@@ -416,12 +427,37 @@ export class VaultLoadRunner {
     return Array.from({ length: count }, () => client.open({ holdSeconds, body }));
   }
 
-  private syntheticProviderBody(bodyKb: number): Record<string, unknown> {
-    const targetBytes = bodyKb * 1_000;
+  private syntheticProviderBody(targetBytes: number): Record<string, unknown> {
     const empty = JSON.stringify({ model: 'gpt-4.1', input: '', stream: true });
     const inputBytes = targetBytes - Buffer.byteLength(empty);
     if (inputBytes < 1) throw new Error('Synthetic provider JSON size is too small');
     return { model: 'gpt-4.1', input: 'x'.repeat(inputBytes), stream: true };
+  }
+
+  // Story: Jonathon's Vault calls wait through an event-loop hiccup instead of failing as VAULT_BUSY.
+  // Asked: 2026-12-14 · Source: Projects/sulla-desktop/VAULT-BUSY-BRIEF.md
+  // Catches: any of 25 calls queued during a physical 3 s stall or 25 sent after it returning a failure.
+  private async physicalStallCheck(client: DesktopStreamClient, vault: TestVaultInstance, body: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const stall = vault.stallEventLoop(3_000);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    const during = this.makeCalls(client, 25, 1, body);
+    await stall;
+    const after = this.makeCalls(client, 25, 1, body);
+    const duringOutcomes = await Promise.all(during.map(call => call.done));
+    const afterOutcomes = await Promise.all(after.map(call => call.done));
+    const outcomes = [...duringOutcomes, ...afterOutcomes];
+    return {
+      requested: outcomes.length,
+      queuedDuringStall: during.length,
+      sentAfterStall: after.length,
+      stallMilliseconds: 3_000,
+      requestBodyBytes: Buffer.byteLength(JSON.stringify(body)),
+      headersReceived: outcomes.filter(outcome => outcome.elapsedMs !== null).length,
+      failures: outcomes.filter(outcome => outcome.failed).length,
+      statusCodes: this.statusCounts(outcomes),
+      failureKinds: this.failureCounts(outcomes),
+      timeToHeaders: LoadReport.latency(outcomes.map(outcome => outcome.elapsedMs).filter((value): value is number => value !== null)),
+    };
   }
 
   private syntheticIdentities(): SyntheticServiceIdentities {

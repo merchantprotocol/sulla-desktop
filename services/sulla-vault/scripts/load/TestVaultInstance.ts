@@ -28,6 +28,7 @@ export interface TestVaultOptions {
   upstreamCertificatePath: string;
   upstreamOrigin: string;
   identities: SyntheticServiceIdentities;
+  cpuProfileDirectory?: string | null;
 }
 
 export interface TestVaultProcessStatus {
@@ -83,16 +84,33 @@ export class TestVaultInstance {
       SULLA_LOAD_FILES_TOKEN: this.identities.files,
       SULLA_LOAD_BOOTSTRAP_TOKEN: this.identities.bootstrap,
     };
-    const child = spawn(tsx, [
-      '--tsconfig', resolve(this.scriptDir, 'tsconfig.load.json'),
-      resolve(this.scriptDir, 'test-vault.ts'),
-    ], { cwd: this.repoRoot, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const scriptArgs = ['--tsconfig', resolve(this.scriptDir, 'tsconfig.load.json'), resolve(this.scriptDir, 'test-vault.ts')];
+    const profileDirectory = this.options.cpuProfileDirectory;
+    const command = profileDirectory ? process.execPath : tsx;
+    const args = profileDirectory ? ['--cpu-prof', `--cpu-prof-dir=${ profileDirectory }`, tsx, ...scriptArgs] : scriptArgs;
+    const child = spawn(command, args, { cwd: this.repoRoot, env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
     this.child = child;
     this.processId = child.pid;
     child.stdout.on('data', chunk => { this.output = (this.output + chunk.toString()).slice(-64_000); });
     child.stderr.on('data', chunk => { this.errorOutput = (this.errorOutput + chunk.toString()).slice(-64_000); });
     child.once('exit', (code, signal) => { this.exitCode = code; this.exitSignal = signal; });
     await this.waitForReady(child);
+  }
+
+  async stallEventLoop(milliseconds: number): Promise<void> {
+    const child = this.child;
+    if (!child?.connected) throw new Error('Synthetic vault IPC is unavailable');
+    await new Promise<void>((resolveStall, reject) => {
+      const timeout = setTimeout(() => reject(new Error('Synthetic vault did not acknowledge the physical stall')), milliseconds + 5_000);
+      const listener = (message: unknown) => {
+        if ((message as { event?: string }).event !== 'load-stall-complete') return;
+        clearTimeout(timeout);
+        child.off('message', listener);
+        resolveStall();
+      };
+      child.on('message', listener);
+      child.send({ command: 'load-stall', milliseconds });
+    });
   }
 
   async provisionSyntheticCredential(): Promise<{ principalId: string }> {

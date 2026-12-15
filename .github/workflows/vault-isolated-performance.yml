@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: Vault isolated performance evidence
+
+on:
+  pull_request:
+    paths:
+      - 'services/sulla-vault/scripts/load/**'
+      - '.github/workflows/vault-isolated-performance.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic-evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: yarn
+      - name: Install checked-in dependencies
+        run: yarn install --frozen-lockfile --ignore-scripts
+      - name: Unprofiled 30 x 2 MiB warm baseline
+        run: |
+          mkdir -p artifacts
+          node_modules/.bin/tsx --tsconfig services/sulla-vault/scripts/load/tsconfig.load.json \
+            services/sulla-vault/scripts/load/test-load.ts \
+            --scenario load --concurrency 30 --body-bytes 2097152 --hold-seconds 1 --cancel 0 \
+            > artifacts/unprofiled-30x2mib.json
+      - name: CPU-profiled 30 x 2 MiB pass without deliberate stall
+        run: |
+          mkdir -p artifacts/cpu-profile
+          node_modules/.bin/tsx --tsconfig services/sulla-vault/scripts/load/tsconfig.load.json \
+            services/sulla-vault/scripts/load/test-load.ts \
+            --scenario load --concurrency 30 --body-bytes 2097152 --hold-seconds 1 --cancel 0 \
+            --cpu-profile-directory artifacts/cpu-profile \
+            > artifacts/profiled-30x2mib.json
+      - name: Separate physical 3-second stall check (25 during + 25 after)
+        run: |
+          node_modules/.bin/tsx --tsconfig services/sulla-vault/scripts/load/tsconfig.load.json \
+            services/sulla-vault/scripts/load/test-load.ts \
+            --scenario stall --concurrency 1 --body-bytes 1024 --hold-seconds 1 --cancel 0 \
+            > artifacts/physical-stall-50.json
+      - name: Upload synthetic metrics and CPU profile
+        uses: actions/upload-artifact@v4
+        with:
+          name: vault-isolated-performance-${{ github.sha }}
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 14

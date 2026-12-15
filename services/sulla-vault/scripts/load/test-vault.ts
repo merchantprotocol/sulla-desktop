@@ -9,6 +9,7 @@ import express from 'express';
 import { readFile } from 'node:fs/promises';
 import https from 'node:https';
 import v8 from 'node:v8';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import type { PoolClient, QueryResult } from 'pg';
 
 import type { VaultConfig } from '../../src/config.js';
@@ -54,6 +55,8 @@ class TestVaultProcess {
   constructor(private readonly environment: NodeJS.ProcessEnv = process.env) {}
 
   async run(): Promise<void> {
+    const eventLoopDelay = monitorEventLoopDelay({ resolution: 10 });
+    eventLoopDelay.enable();
     const dbPath = this.required('SULLA_LOAD_DB_DIR');
     const vaultCertificatePath = this.required('SULLA_LOAD_VAULT_CERT');
     const vaultPrivateKeyPath = this.required('SULLA_LOAD_VAULT_KEY');
@@ -97,6 +100,7 @@ class TestVaultProcess {
       outboundAgentKeepAlive: https.globalAgent.options.keepAlive || false,
       uvThreadpoolSize: Number(process.env.UV_THREADPOOL_SIZE ?? 4),
       httpsServerMaxConnections: serverMaxConnections,
+      eventLoopLagP99Ms: Number(eventLoopDelay.percentile(99)) / 1_000_000,
     }));
     app.get('/_load/timings', (_request, response) => response.json({ receivedAtNs: requestTimings.snapshot() }));
     app.use(routes);
@@ -116,9 +120,17 @@ class TestVaultProcess {
       });
     });
     process.stdout.write(`${ JSON.stringify({ event: 'ready', pid: process.pid, host: TEST_VAULT_HOST, port: TEST_VAULT_PORT }) }\n`);
+    process.on('message', message => {
+      const command = message as { command?: string; milliseconds?: number };
+      if (command.command !== 'load-stall') return;
+      const milliseconds = Math.min(3_000, Math.max(1, Number(command.milliseconds ?? 0)));
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
+      process.send?.({ event: 'load-stall-complete', milliseconds });
+    });
 
     const close = async() => {
       vitals.stop();
+      eventLoopDelay.disable();
       server.closeIdleConnections();
       await new Promise<void>(resolve => server.close(() => resolve()));
       await authority.outboundAuditSink.close();
