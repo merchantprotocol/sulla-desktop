@@ -4,6 +4,7 @@
 
 import { VERSIONED_PROVIDER_CLI_IDS, type VersionedProviderCliId } from '@pkg/shared/providerCliSelection';
 import type { GuestDeletionOutcome, GuestDirectoryEntry } from '@pkg/main/vmStorageRetention/GuestShellScripts';
+import { ProviderCliCacheOwnershipUnavailableError, type ProviderCliCacheOwnerSnapshot, type ProviderCliCacheOwnership } from './ProviderCliCacheOwnership';
 
 export const PROVIDER_CLI_ROOT = '/mnt/data/sulla/provider-clis';
 const VERSION = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/;
@@ -28,6 +29,23 @@ export interface ProviderCliVersionDirectory {
   delete(root: string, names: readonly string[], dryRun: boolean): Promise<GuestDeletionOutcome[]>;
 }
 
+/** Rechecked asynchronously immediately before every single-version delete. */
+export interface ProviderCliPruneMutationGuard {
+  /** Only an explicit true permits a delete; false, missing values, or throws retain it. */
+  assertMutationAllowed(context: { provider: VersionedProviderCliId; root: string; versions: readonly string[] }): Promise<boolean>;
+}
+
+/** Dependencies accepted by the options-object constructor. */
+export interface ProviderCliVersionPrunerOptions {
+  selections: ProviderCliSelectionSource;
+  directory: ProviderCliVersionDirectory;
+  isNewer: ProviderCliReleaseComparator;
+  pins: ProviderCliPinnedVersionSource;
+  root?: string;
+  ownership?: ProviderCliCacheOwnership;
+  mutationGuard?: ProviderCliPruneMutationGuard;
+}
+
 /** Orders release strings; true when `candidate` is newer than `current`. */
 export type ProviderCliReleaseComparator = (current: string | undefined, candidate: string) => boolean;
 
@@ -42,29 +60,105 @@ export interface ProviderCliPruneProviderResult {
  * Keeps the selected version plus one previous version per provider (or the
  * newest one when nothing is selected) and never deletes a version newer than
  * the selection (an install may be between activation and its settings save).
- * Every version a live or still-reopenable task pinned in its
- * providerCliSnapshot is kept too; when those pins cannot be read nothing is
- * deleted (fail closed). Staging dirs (.install-*) are never touched. Each delete goes through the
- * guest guard, which re-checks every container's mounts (any state) first.
+ * Durable task pins and complete owner inventories are also retained. Pruning
+ * is disabled unless a crash-visible cross-process lease can fence every
+ * resolver/installer/launcher through this entire operation; the async mutation
+ * guard is checked immediately before each single-version delete and
+ * GuestDirectoryJanitor still re-reads every container mount immediately before
+ * its guarded removal.
+ * Staging dirs (.install-*) are never touched.
  */
 export class ProviderCliVersionPruner {
+  private readonly selections: ProviderCliSelectionSource;
+  private readonly directory: ProviderCliVersionDirectory;
+  private readonly isNewer: ProviderCliReleaseComparator;
+  private readonly pins: ProviderCliPinnedVersionSource;
+  private readonly root: string;
+  private readonly ownership?: ProviderCliCacheOwnership;
+  private readonly mutationGuard?: ProviderCliPruneMutationGuard;
+
+  constructor(options: ProviderCliVersionPrunerOptions);
+  /** Legacy positional form retained for existing runtime and test callers. */
   constructor(
-    private readonly selections: ProviderCliSelectionSource,
-    private readonly directory: ProviderCliVersionDirectory,
-    private readonly isNewer: ProviderCliReleaseComparator,
-    private readonly pins: ProviderCliPinnedVersionSource,
-    private readonly root = PROVIDER_CLI_ROOT,
-  ) {}
+    selections: ProviderCliSelectionSource,
+    directory: ProviderCliVersionDirectory,
+    isNewer: ProviderCliReleaseComparator,
+    pins: ProviderCliPinnedVersionSource,
+    root?: string,
+    ownership?: ProviderCliCacheOwnership,
+    mutationGuard?: ProviderCliPruneMutationGuard,
+  );
+  constructor(
+    optionsOrSelections: ProviderCliVersionPrunerOptions | ProviderCliSelectionSource,
+    directory?: ProviderCliVersionDirectory,
+    isNewer?: ProviderCliReleaseComparator,
+    pins?: ProviderCliPinnedVersionSource,
+    root = PROVIDER_CLI_ROOT,
+    ownership?: ProviderCliCacheOwnership,
+    mutationGuard?: ProviderCliPruneMutationGuard,
+  ) {
+    if ('selections' in optionsOrSelections) {
+      this.selections = optionsOrSelections.selections;
+      this.directory = optionsOrSelections.directory;
+      this.isNewer = optionsOrSelections.isNewer;
+      this.pins = optionsOrSelections.pins;
+      this.root = optionsOrSelections.root ?? PROVIDER_CLI_ROOT;
+      this.ownership = optionsOrSelections.ownership;
+      this.mutationGuard = optionsOrSelections.mutationGuard;
+      return;
+    }
+    if (!directory || !isNewer || !pins) throw new Error('ProviderCliVersionPruner requires selection, directory, comparator, and pins dependencies.');
+    this.selections = optionsOrSelections;
+    this.directory = directory;
+    this.isNewer = isNewer;
+    this.pins = pins;
+    this.root = root;
+    this.ownership = ownership;
+    this.mutationGuard = mutationGuard;
+  }
 
   async prune(options: { dryRun?: boolean } = {}): Promise<ProviderCliPruneProviderResult[]> {
-    const selected = await this.selections.read();
-    if (!selected || typeof selected !== 'object' || Array.isArray(selected)) throw new Error('provider-cli-selection-invalid');
-    let pinned: ReadonlyMap<VersionedProviderCliId, ReadonlySet<string>>;
+    if (!this.ownership) return await this.retainAll('cross-process-lease-unavailable');
+    const mutationGuard = this.mutationGuard;
+    if (!mutationGuard) return await this.retainAll('mutation-guard-unavailable');
     try {
-      pinned = await this.pins.pinnedVersions();
-    } catch {
-      throw new Error('provider-cli-task-pins-unreadable');
+      return await this.ownership.withCleanupLease(async owners => await this.pruneWithOwners(owners, options.dryRun === true, mutationGuard));
+    } catch (error) {
+      if (!(error instanceof ProviderCliCacheOwnershipUnavailableError)) throw error;
+      return await this.retainAll(error.reason);
     }
+  }
+
+  private async pruneWithOwners(
+    owners: Extract<ProviderCliCacheOwnerSnapshot, { ready: true }>,
+    dryRun: boolean,
+    mutationGuard: ProviderCliPruneMutationGuard,
+  ): Promise<ProviderCliPruneProviderResult[]> {
+    let selected: Record<string, unknown>;
+    try { selected = await this.selections.read() }
+    catch { throw new ProviderCliCacheOwnershipUnavailableError('provider-cli-selection-unavailable') }
+    if (!selected || typeof selected !== 'object' || Array.isArray(selected)) {
+      throw new ProviderCliCacheOwnershipUnavailableError('provider-cli-selection-invalid');
+    }
+    let pinned: ReadonlyMap<VersionedProviderCliId, ReadonlySet<string>>;
+    try { pinned = await this.pins.pinnedVersions() }
+    catch { throw new ProviderCliCacheOwnershipUnavailableError('provider-cli-pins-unavailable') }
+    if (!pinned || typeof pinned.get !== 'function') throw new ProviderCliCacheOwnershipUnavailableError('provider-cli-pins-unavailable');
+    for (const provider of VERSIONED_PROVIDER_CLI_IDS) {
+      const versions = pinned.get(provider);
+      if (!versions || typeof versions[Symbol.iterator] !== 'function' || [...versions].some(version => typeof version !== 'string' || !VERSION.test(version))) {
+        throw new ProviderCliCacheOwnershipUnavailableError('provider-cli-pins-unavailable');
+      }
+    }
+
+    // Validate the complete settings snapshot before any provider can be mutated.
+    for (const provider of VERSIONED_PROVIDER_CLI_IDS) {
+      const choice = selected[provider];
+      if (choice !== undefined && choice !== null && (typeof choice !== 'string' || !VERSION.test(choice))) {
+        throw new ProviderCliCacheOwnershipUnavailableError('provider-cli-selection-invalid');
+      }
+    }
+
     const results: ProviderCliPruneProviderResult[] = [];
     for (const provider of VERSIONED_PROVIDER_CLI_IDS) {
       const providerRoot = `${ this.root }/${ provider }`;
@@ -75,6 +169,10 @@ export class ProviderCliVersionPruner {
       const choice = selected[provider];
       const selection = typeof choice === 'string' && VERSION.test(choice) ? choice : undefined;
       const keep = new Set<string>(pinned.get(provider) ?? []);
+      const ownerPinnedHere = owners.pinnedVersions
+        .filter(pin => pin.provider === provider && versions.includes(pin.version))
+        .map(pin => pin.version);
+      ownerPinnedHere.forEach(version => keep.add(version));
       if (selection) {
         keep.add(selection);
         // isNewer(a, b) means b is newer than a.
@@ -86,9 +184,44 @@ export class ProviderCliVersionPruner {
       }
       const pinnedHere = [...(pinned.get(provider) ?? [])].filter(version => versions.includes(version));
       const candidates = newestFirst.filter(version => !keep.has(version));
-      const outcomes = candidates.length ? await this.directory.delete(providerRoot, candidates, options.dryRun === true) : [];
-      const notes = [...(selection ? [] : ['no-selection-kept-newest']), ...(pinnedHere.length ? [`task-pinned:${ pinnedHere.length }`] : [])];
+      const outcomes: GuestDeletionOutcome[] = [];
+      let mutationGuardBlocked = 0;
+      for (const version of candidates) {
+        if (!dryRun) {
+          try {
+            const allowed = await mutationGuard.assertMutationAllowed({ provider, root: providerRoot, versions: [version] });
+            if (allowed !== true) {
+              keep.add(version);
+              mutationGuardBlocked += 1;
+              continue;
+            }
+          } catch {
+            // A failed final policy check is not permission to mutate.
+            keep.add(version);
+            mutationGuardBlocked += 1;
+            continue;
+          }
+        }
+        outcomes.push(...await this.directory.delete(providerRoot, [version], dryRun));
+      }
+      const notes = [
+        ...(selection ? [] : ['no-selection-kept-newest']),
+        ...(pinnedHere.length ? [`task-pinned:${ pinnedHere.length }`] : []),
+        ...(ownerPinnedHere.length ? [`other-owner-pinned:${ ownerPinnedHere.length }`] : []),
+        ...(mutationGuardBlocked ? [`mutation-guard-blocked:${ mutationGuardBlocked }`] : []),
+      ];
       results.push({ provider, kept: newestFirst.filter(version => keep.has(version)), outcomes, ...(notes.length ? { note: notes.join(':') } : {}) });
+    }
+    return results;
+  }
+
+  /** No authoritative owner fence means a read-only inventory and no deletion. */
+  private async retainAll(reason: string): Promise<ProviderCliPruneProviderResult[]> {
+    const results: ProviderCliPruneProviderResult[] = [];
+    for (const provider of VERSIONED_PROVIDER_CLI_IDS) {
+      const entries = await this.directory.list(`${ this.root }/${ provider }`);
+      const kept = entries?.filter(entry => entry.type === 'd' && VERSION.test(entry.name)).map(entry => entry.name) ?? [];
+      results.push({ provider, kept, outcomes: [], note: `ownership-unavailable:${ reason }` });
     }
     return results;
   }
