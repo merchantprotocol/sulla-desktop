@@ -8,9 +8,10 @@ import { createHash } from 'node:crypto';
 /** One canonical basename rule shared by the conversation writer and its retention owner. */
 export class ConversationDiagnosticLogPath {
   static isDiagnosticFilename(filename: string): boolean {
-    // Conversation-owned files use a reserved prefix; an arbitrary `a_b.log`
-    // in the shared logs directory is never sufficient evidence of ownership.
-    return /^conv_[A-Za-z0-9._-]{1,200}\.log$/.test(filename);
+    // Only accept the bounded basename language this producer can emit. In
+    // particular, a generic `conv_` prefix or an overlong filename is not
+    // ownership evidence for the retention pass.
+    return /^conv_[A-Za-z0-9._-]{1,111}\.log$/.test(filename);
   }
 
   static basename(id: string, channel?: string | null): string {
@@ -33,6 +34,7 @@ export class ConversationDiagnosticLogPath {
     const safeId = id.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 200) || 'unknown';
     if (safeId === id && (filename === `conv_${ safeId }.log` || filename.endsWith(`_${ safeId }.log`))) return true;
     const idDigest = createHash('sha256').update(id).digest('hex').slice(0, 32);
-    return filename.includes(`-${ idDigest }-`) && new RegExp(`-${ idDigest }-[a-f0-9]{16}\\.log$`).test(filename);
+    return new RegExp(`-${ idDigest }-[a-f0-9]{16}\\.log$`).test(filename);
   }
 }
+
