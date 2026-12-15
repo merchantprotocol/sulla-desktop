@@ -107,7 +107,10 @@ describe('Transcript viewport sizing', () => {
     const marker = wrapper.get('.time-marker').element as HTMLElement;
     let clientHeight = 0;
     Object.defineProperty(scroller, 'clientHeight', { configurable: true, get: () => clientHeight });
-    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, get: () => 30_000 });
+    // Mirror the controller's mounted virtual page: 200 estimated 68px user rows,
+    // 199 inter-row 18px gaps, plus the fixed 40px list origin.
+    const syntheticPageHeight = (200 * 68) + (199 * 18) + 40;
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, get: () => syntheticPageHeight });
     Object.defineProperty(scroller, 'getBoundingClientRect', {
       configurable: true,
       value: () => ({ top: 100 } as DOMRect),
