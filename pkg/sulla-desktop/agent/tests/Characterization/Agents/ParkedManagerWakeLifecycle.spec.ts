@@ -837,4 +837,34 @@ dbDescribe('parked manager wake, replay and restart lifecycle (real Postgres)', 
     expect(wakeParkedAgent).toHaveBeenCalledTimes(1);
   });
 
+  // Story: A parked manager handles ten children finishing together without launching a burst of manager turns or containers
+  // Asked: 2026-12-14 · Source: MESSAGE-WAKE-BRIEF.md W6
+  // Catches: simultaneous durable results being dropped, duplicated, routed to the wrong parent, or requesting one wake per child
+  it('coalesces ten simultaneous durable child completions into one parent wake', async() => {
+    const managerThreadId = 'burst-w6-manager-thread';
+    const manager = await registry.createJob(
+      [{ agentId: 'coding-manager', label: 'manager', prompt: 'own', status: 'running', threadId: managerThreadId, depth: 1 }],
+      'sulla-desktop', 'burst-w6-root-thread',
+    );
+    await registry.parkJobTask(manager.jobId, 0, 10);
+
+    const children = await Promise.all(Array.from({ length: 10 }, async(_, index) => registry.createJob(
+      [{ agentId: 'codex-sol-worker', label: `worker-${ index }`, prompt: 'build', status: 'running', threadId: `burst-w6-child-${ index }`, depth: 2 }],
+      'coding-manager', managerThreadId,
+    )));
+    const results = children.map((child, index) => [{
+      label: `worker-${ index }`, status: 'completed' as const, output: `result-${ index }`, threadId: child.tasks[0].threadId!,
+    }]);
+    await Promise.all(children.map((child, index) => registry.completeJob(child.jobId, results[index])));
+
+    await Promise.all(children.map(async(child, index) =>
+      jobDelivery.deliverJobCompletion(await registry.getJob(child.jobId) as any, results[index])));
+
+    const delivered = inbox.takeAgentCompletions('coding-manager', managerThreadId);
+    expect(delivered).toHaveLength(10);
+    expect(delivered.map(entry => entry.jobId).sort()).toEqual(children.map(child => child.jobId).sort());
+    expect(new Set(delivered.map(entry => entry.results[0].output))).toEqual(new Set(results.map(result => result[0].output)));
+    expect(wakeParkedAgent).toHaveBeenCalledTimes(1);
+  });
+
 });
