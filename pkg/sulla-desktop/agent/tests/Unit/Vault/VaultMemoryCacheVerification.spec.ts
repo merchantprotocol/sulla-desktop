@@ -7,3 +7,4 @@
 import '../../../../../../services/sulla-vault/test/credentialManagedLease.spec.js';
 import '../../../../../../services/sulla-vault/test/credentialReadCache.spec.js';
 import '../../../../../../services/sulla-files/tests/FilesKeyringWarmReadCounter.test.js';
+import '../../../../../../services/sulla-vault/test/upstreamRetryGenerationFence.spec.js';
