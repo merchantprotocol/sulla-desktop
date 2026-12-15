@@ -270,12 +270,14 @@ describe('GuestConversationWorkspaceRemover safety fixture', () => {
     await setMtime(path.join(workspace, 'workspace'), checkedAt - 10_000);
     await setMtime(path.join(workspace, '.workspace-git-state.json'), checkedAt + 1_000);
     await setMtime(fakeReceiptTemp, newerContentAt);
+    const actualNewerContentMtime = (await fs.stat(fakeReceiptTemp)).mtimeMs;
     const remover = new GuestConversationWorkspaceRemover(runner, root);
 
     const [listing] = await remover.list();
     const [result] = await remover.remove([{ hash, notModifiedAfterMs: checkedAt }], 5_000);
 
-    expect(listing.newestShallowContentMtimeMs).toBe(newerContentAt);
+    expect(actualNewerContentMtime).toBeGreaterThan(checkedAt);
+    expect(listing.newestShallowContentMtimeMs).toBe(actualNewerContentMtime);
     expect(result).toMatchObject({ hash, removed: false, skippedReason: 'recently-modified' });
     await expect(fs.readFile(fakeReceiptTemp, 'utf8')).resolves.toBe('notes, not a receipt');
   });

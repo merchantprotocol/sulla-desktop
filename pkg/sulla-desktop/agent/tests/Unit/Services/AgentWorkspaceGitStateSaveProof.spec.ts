@@ -5,6 +5,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { AgentWorkspaceRemovalGate } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
+import type { SavedWorkspaceRecord } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceSaveTypes';
 import { AgentWorkspaceGitStateReporter, AgentWorkspaceGitStateSaveProof } from '@pkg/main/agentContainerPrune/AgentWorkspaceGitStateReporter';
 import type { AgentWorkspaceOwnership } from '@pkg/main/agentContainerPrune/AgentWorkspaceOwnershipResolver';
 import { AgentWorkspaceRetentionPolicy } from '@pkg/main/agentContainerPrune/AgentWorkspaceRetentionPolicy';
@@ -77,6 +78,7 @@ interface HarnessOptions {
   owners?: AgentWorkspaceOwnership[];
   withProof?: boolean;
   removalGate?: AgentWorkspaceRemovalGate;
+  savedRecord?: SavedWorkspaceRecord | null;
 }
 
 function createHarness(entry: AgentWorkspaceDirectoryListing, options: HarnessOptions = {}) {
@@ -110,7 +112,7 @@ function createHarness(entry: AgentWorkspaceDirectoryListing, options: HarnessOp
     owners,
     policy: new AgentWorkspaceRetentionPolicy(0),
     reporter: new AgentWorkspaceGitStateReporter(logger),
-    savedWorkspaceRecords: { find: vi.fn(async() => null) },
+    savedWorkspaceRecords: { find: vi.fn(async() => options.savedRecord ?? null) },
     ...(options.withProof === false ? {} : { gitStateProof: proof }),
     ...(options.removalGate ? { removalGate: options.removalGate } : {}),
     logger,
@@ -206,12 +208,24 @@ describe('AgentWorkspaceGitStateSaveProof through the workspace sweep', () => {
   });
 
   // risk: data loss — a container that starts using the workspace between listing and removal keeps it.
-  it('keeps a clean-receipt workspace when the recheck before removal finds a container reference', async() => {
-    const harness = createHarness(listing(), { owners: [TERMINAL_OWNER, { ...TERMINAL_OWNER, referencedByContainer: true }] });
+  it('keeps a durably saved workspace when the recheck before removal finds a container reference', async() => {
+    const savedRecord: SavedWorkspaceRecord = {
+      persistenceHash: HASH,
+      kind: 'delegated',
+      jobId: 'job-legacy',
+      taskIndex: 0,
+      repos: [],
+      savedAt: new Date(RECEIPT_WRITE_MTIME + 1_000).toISOString(),
+      reason: 'failed',
+    };
+    const harness = createHarness(listing(), {
+      owners: [TERMINAL_OWNER, { ...TERMINAL_OWNER, referencedByContainer: true }],
+      savedRecord,
+    });
 
     const receipt = await harness.run();
 
-    expect(harness.evaluate).toHaveBeenCalledTimes(1);
+    expect(harness.evaluate).not.toHaveBeenCalled();
     expect(harness.directories.remove).not.toHaveBeenCalled();
     expect(receipt).toMatchObject({ removed: [], skippedCounts: { 'recheck-container-references-workspace': 1 } });
   });
