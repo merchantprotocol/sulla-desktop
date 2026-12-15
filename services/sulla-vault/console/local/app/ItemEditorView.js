@@ -59,11 +59,38 @@ export class ItemEditorView {
     const existingUris = Array.isArray(item.uris) ? item.uris : [];
     item.type = type === 'integration' ? 'apiKey' : type;
     item.name = byId('name').value.trim(); item.favorite = byId('favorite').checked;
-    item.username = byId('username').value; item.password = byId('item-password').value; item.notes = byId('notes').value;
+    item.username = byId('username').value;
+    // The shared password input is hidden for integration items. Do not let
+    // its empty value erase a password the editor never showed.
+    if (type !== 'integration') item.password = byId('item-password').value;
+    item.notes = byId('notes').value;
     item.uris = origin ? [{ ...(existingUris[0] || {}), uri: origin }, ...existingUris.slice(1)] : existingUris.slice(1);
     item.agentPolicy = { mode: byId('policy-mode').value, level: byId('policy-level').value, agents: Array.isArray(item.agentPolicy?.agents) ? item.agentPolicy.agents : [], sites: VaultFormat.sites(byId('policy-sites').value), expiresAt: expiry ? new Date(expiry).toISOString() : null, askFirst: byId('ask-first').checked, allowServerAgents: byId('allow-server-agents').checked };
-    if (type === 'integration') item.integration = { ...(item.integration || {}), integrationId: byId('integration-id').value.trim(), accountId: byId('account-id').value.trim(), properties: this.properties.read() };
-    else delete item.integration;
+    if (type === 'integration') {
+      const existingProperties = Object.entries(item.integration?.properties || {});
+      const existingPropertyNames = new Set(existingProperties.map(([name]) => name));
+      const visiblePropertyNames = new Set(existingProperties.slice(0, 20).map(([name]) => name));
+      const editedProperties = this.properties.read();
+      const mergedProperties = Object.create(null);
+      for (const [name, value] of existingProperties) {
+        if (!visiblePropertyNames.has(name)) {
+          mergedProperties[name] = Object.hasOwn(editedProperties, name) ? editedProperties[name] : value;
+        } else if (Object.hasOwn(editedProperties, name)) {
+          mergedProperties[name] = editedProperties[name];
+        }
+      }
+      for (const [name, value] of Object.entries(editedProperties)) {
+        if (!existingPropertyNames.has(name)) mergedProperties[name] = value;
+      }
+      item.integration = {
+        ...(item.integration || {}),
+        integrationId: byId('integration-id').value.trim(),
+        accountId: byId('account-id').value.trim(),
+        properties: mergedProperties,
+      };
+    } else {
+      delete item.integration;
+    }
     const customFields = this.customFields.read();
     if (customFields.length) item.customFields = customFields; else delete item.customFields;
     if (['apiKey', 'login'].includes(type)) {

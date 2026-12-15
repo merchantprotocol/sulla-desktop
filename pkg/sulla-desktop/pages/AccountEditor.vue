@@ -197,6 +197,7 @@
                 class="editor-select"
                 :class="{ 'editor-input-error': errors[property.key] }"
                 :disabled="selectOptionsLoading[property.key]"
+                @change="markPropertyTouched(property.key)"
               >
                 <option
                   value=""
@@ -244,6 +245,7 @@
                 class="editor-input editor-input-password"
                 :class="{ 'editor-input-error': errors[property.key] }"
                 @blur="onDependencyFieldBlur(property.key)"
+                @input="markPropertyTouched(property.key)"
               >
               <button
                 type="button"
@@ -309,6 +311,7 @@
               rows="3"
               class="editor-input editor-textarea"
               :class="{ 'editor-input-error': errors[property.key] }"
+              @input="markPropertyTouched(property.key)"
             />
 
             <!-- Standard input -->
@@ -321,6 +324,7 @@
               class="editor-input"
               :class="{ 'editor-input-error': errors[property.key] }"
               @blur="onDependencyFieldBlur(property.key)"
+              @input="markPropertyTouched(property.key)"
             >
 
             <p
@@ -365,7 +369,7 @@
           >
             <div class="editor-inline-row">
               <input
-                v-model="extraUrls[idx]"
+                v-model="extraUrls[idx].value"
                 type="url"
                 placeholder="https://example.com/alternate-login"
                 class="editor-input"
@@ -391,7 +395,7 @@
           <button
             type="button"
             class="editor-add-btn"
-            @click="extraUrls.push('')"
+            @click="extraUrls.push({ value: '' })"
           >
             + Add URL
           </button>
@@ -461,6 +465,26 @@
           </button>
         </div>
 
+        <div
+          v-if="saveFeedback"
+          class="editor-save-feedback"
+        >
+          <p
+            :class="saveFeedback.error ? 'editor-error-text' : 'editor-success-text'"
+            :role="saveFeedback.error ? 'alert' : 'status'"
+          >
+            {{ saveFeedback.message }}
+          </p>
+          <button
+            v-if="saveFeedback.openVault"
+            type="button"
+            class="editor-btn-secondary"
+            @click="openOwnerVaultEditor"
+          >
+            Open in Password Vault
+          </button>
+        </div>
+
         <!-- Actions card -->
         <div class="editor-actions">
           <button
@@ -470,7 +494,7 @@
             @click="handleSave"
           >
             <svg
-              v-if="saving"
+              v-if="saving && !saveFeedback"
               class="animate-spin h-4 w-4"
               fill="none"
               viewBox="0 0 24 24"
@@ -489,7 +513,7 @@
                 d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"
               />
             </svg>
-            {{ saving ? 'Saving...' : (isEditing ? 'Save Changes' : 'Connect Account') }}
+            {{ saveFeedback && !saveFeedback.error ? 'Saved' : (saving ? 'Saving...' : (isEditing ? 'Save Changes' : 'Connect Account')) }}
           </button>
           <button
             type="button"
@@ -587,6 +611,7 @@ import { getIntegrationService } from '@pkg/agent/services/IntegrationService';
 import type { ClaudeReconnectRequiredEvent } from '@pkg/agent/languagemodels/credentials/ClaudeAuthFailureCoordinator';
 import { useOAuthConnection } from '@pkg/composables/useOAuthConnection';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
+import { usesContainerVaultAuthority } from '@pkg/vault-broker';
 
 const props = defineProps<{
   integrationId:    string;
@@ -615,8 +640,12 @@ const isEditing = computed(() => !!props.accountId);
 
 // Form state
 const accountLabel = ref('');
+const originalAccountLabel = ref('');
 const formData = ref<Record<string, string>>({});
+const originalFormData = ref<Record<string, string>>({});
+const touchedProperties = ref(new Set<string>());
 const errors = ref<Record<string, string>>({});
+const saveFeedback = ref<{ message: string; error: boolean; openVault?: boolean } | null>(null);
 const passwordVisible = ref<Record<string, boolean>>({});
 const oauthError = ref('');
 
@@ -625,10 +654,12 @@ const selectOptions = ref<Record<string, { value: string; label: string; descrip
 const selectOptionsLoading = ref<Record<string, boolean>>({});
 
 // Extra URLs (beyond the primary website_url)
-const extraUrls = ref<string[]>([]);
+const extraUrls = ref<{ property?: string; value: string }[]>([]);
+const originalExtraUrls = ref<Record<string, string>>({});
 
 // Custom properties (user-defined key-value pairs)
-const customProperties = ref<{ key: string; value: string }[]>([]);
+const customProperties = ref<{ property?: string; originalKey?: string; key: string; value: string }[]>([]);
+const originalCustomProperties = ref<Record<string, string>>({});
 
 const visibleProperties = computed(() => {
   if (!integration.value?.properties) return [];
@@ -681,18 +712,21 @@ async function loadIntegration() {
     if (props.accountId && integration.value) {
       const formValues = await integrationService.getFormValues(props.integrationId, props.accountId);
       const data: Record<string, string> = {};
-      const loadedExtraUrls: string[] = [];
-      const loadedCustomProps: { key: string; value: string }[] = [];
+      const loadedExtraUrls: { property: string; value: string }[] = [];
+      const loadedCustomProps: { property: string; originalKey: string; key: string; value: string }[] = [];
 
       for (const fv of formValues) {
         // Extra URLs (website_url_2, website_url_3, ...)
         if (fv.property.startsWith('website_url_')) {
-          loadedExtraUrls.push(fv.value);
+          loadedExtraUrls.push({ property: fv.property, value: fv.value });
         // Custom properties (custom_*)
         } else if (fv.property.startsWith('custom_')) {
+          const key = fv.property.replace('custom_', '').replace(/_/g, ' ');
           loadedCustomProps.push({
-            key:   fv.property.replace('custom_', '').replace(/_/g, ' '),
-            value: fv.value,
+            property:    fv.property,
+            originalKey: key,
+            key,
+            value:       fv.value,
           });
         } else {
           data[fv.property] = fv.value;
@@ -700,10 +734,15 @@ async function loadIntegration() {
       }
 
       formData.value = data;
+      originalFormData.value = { ...data };
+      loadedExtraUrls.sort((left, right) => left.property.localeCompare(right.property, undefined, { numeric: true }));
       extraUrls.value = loadedExtraUrls;
+      originalExtraUrls.value = Object.fromEntries(loadedExtraUrls.map(({ property, value }) => [property, value]));
       customProperties.value = loadedCustomProps;
+      originalCustomProperties.value = Object.fromEntries(loadedCustomProps.map(({ property, value }) => [property, value]));
       const label = await integrationService.getAccountLabel(props.integrationId, props.accountId);
       accountLabel.value = label;
+      originalAccountLabel.value = label;
     }
 
     fetchAllSelectOptions();
@@ -749,6 +788,10 @@ function onDependencyFieldBlur(changedKey: string) {
   }
 }
 
+function markPropertyTouched(propertyKey: string) {
+  touchedProperties.value.add(propertyKey);
+}
+
 function validateForm(): boolean {
   errors.value = {};
   let valid = true;
@@ -785,48 +828,139 @@ function validateForm(): boolean {
 }
 
 async function handleSave() {
-  if (!integration.value || !validateForm()) return;
+  saveFeedback.value = null;
+  if (!integration.value) return;
+  if (usesContainerVaultAuthority()) {
+    saveFeedback.value = {
+      message: isEditing.value
+        ? 'This form cannot write credentials while the isolated Vault owns them. Open the owner-safe Password Vault editor to change this account.'
+        : 'This form cannot create credentials while the isolated Vault owns them. Use the guided Integrations connect flow instead.',
+      error:     true,
+      openVault: isEditing.value,
+    };
+    return;
+  }
+  if (!validateForm()) return;
   saving.value = true;
   try {
     const targetAccountId = isEditing.value
       ? props.accountId!
       : accountLabel.value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_');
-    // Always save the label (editable in both create and edit mode)
-    if (accountLabel.value.trim()) {
-      await integrationService.setAccountLabel(props.integrationId, targetAccountId, accountLabel.value.trim());
-    }
-
-    // Save custom properties
-    const customInputs = customProperties.value
-      .filter(cp => cp.key.trim() && cp.value.trim())
-      .map(cp => ({
-        integration_id: props.integrationId,
-        account_id:     targetAccountId,
-        property:       'custom_' + cp.key.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_'),
-        value:          cp.value,
-      }));
-
-    // Save extra URLs
-    const urlInputs = extraUrls.value
-      .filter(u => u.trim())
-      .map((u, i) => ({
-        integration_id: props.integrationId,
-        account_id:     targetAccountId,
-        property:       'website_url_' + (i + 2),
-        value:          u,
-      }));
-
-    const inputs = [
-      ...Object.entries(formData.value).map(([key, value]) => ({
+    const inputs: { integration_id: string; account_id: string; property: string; value: string }[] = [];
+    const visiblePropertyKeys = new Set(visibleProperties.value.map(property => property.key));
+    for (const [key, value] of Object.entries(formData.value)) {
+      if (isEditing.value) {
+        if (!visiblePropertyKeys.has(key) || value === originalFormData.value[key]) continue;
+        // Some legacy form readers return a display mask instead of a secret.
+        // A mask is never an edit unless the user actually typed it.
+        if (/^[•●∙*]{4,}$/u.test(value) && !touchedProperties.value.has(key)) continue;
+      }
+      inputs.push({
         integration_id: props.integrationId,
         account_id:     targetAccountId,
         property:       key,
         value,
-      })),
-      ...customInputs,
-      ...urlInputs,
-    ];
-    await integrationService.setFormValues(inputs);
+      });
+    }
+
+    const propertiesToDelete = new Set<string>();
+    if (isEditing.value) {
+      const currentCustomProperties = new Set(customProperties.value.map(property => property.property).filter((property): property is string => !!property));
+      for (const customProperty of customProperties.value) {
+        const key = customProperty.key.trim();
+        const property = customProperty.property && key === customProperty.originalKey
+          ? customProperty.property
+          : key ? `custom_${ key.toLowerCase().replace(/[^a-z0-9]+/g, '_') }` : '';
+        const originalValue = customProperty.property ? originalCustomProperties.value[customProperty.property] : undefined;
+
+        if (!key) {
+          if (customProperty.property && originalValue !== undefined) propertiesToDelete.add(customProperty.property);
+          continue;
+        }
+        if (!customProperty.value.trim()) {
+          if (customProperty.property && originalValue !== undefined && (property !== customProperty.property || customProperty.value !== originalValue)) {
+            propertiesToDelete.add(customProperty.property);
+          }
+          continue;
+        }
+
+        if (!customProperty.property || property !== customProperty.property) {
+          inputs.push({ integration_id: props.integrationId, account_id: targetAccountId, property, value: customProperty.value });
+          if (customProperty.property) propertiesToDelete.add(customProperty.property);
+        } else if (customProperty.value !== originalValue) {
+          inputs.push({ integration_id: props.integrationId, account_id: targetAccountId, property, value: customProperty.value });
+        }
+      }
+      for (const property of Object.keys(originalCustomProperties.value)) {
+        if (!currentCustomProperties.has(property)) propertiesToDelete.add(property);
+      }
+    } else {
+      for (const customProperty of customProperties.value) {
+        if (!customProperty.key.trim() || !customProperty.value.trim()) continue;
+        inputs.push({
+          integration_id: props.integrationId,
+          account_id:     targetAccountId,
+          property:       `custom_${ customProperty.key.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_') }`,
+          value:          customProperty.value,
+        });
+      }
+    }
+
+    let nextUrlIndex = 2;
+    const usedUrlProperties = new Set([
+      ...Object.keys(originalExtraUrls.value),
+      ...extraUrls.value.map(url => url.property).filter((property): property is string => !!property),
+    ]);
+    const nextUrlProperty = () => {
+      while (usedUrlProperties.has(`website_url_${ nextUrlIndex }`)) nextUrlIndex++;
+      const property = `website_url_${ nextUrlIndex++ }`;
+      usedUrlProperties.add(property);
+      return property;
+    };
+
+    if (isEditing.value) {
+      const currentUrlProperties = new Set(extraUrls.value.map(url => url.property).filter((property): property is string => !!property));
+      for (const url of extraUrls.value) {
+        if (!url.value.trim()) {
+          if (url.property && originalExtraUrls.value[url.property] !== undefined && originalExtraUrls.value[url.property] !== url.value) {
+            propertiesToDelete.add(url.property);
+          }
+          continue;
+        }
+        if (!url.property) {
+          const property = nextUrlProperty();
+          inputs.push({ integration_id: props.integrationId, account_id: targetAccountId, property, value: url.value });
+        } else if (url.value !== originalExtraUrls.value[url.property]) {
+          inputs.push({ integration_id: props.integrationId, account_id: targetAccountId, property: url.property, value: url.value });
+        }
+      }
+      for (const property of Object.keys(originalExtraUrls.value)) {
+        if (!currentUrlProperties.has(property)) propertiesToDelete.add(property);
+      }
+    } else {
+      for (const url of extraUrls.value) {
+        if (!url.value.trim()) continue;
+        inputs.push({
+          integration_id: props.integrationId,
+          account_id:     targetAccountId,
+          property:       `website_url_${ nextUrlIndex++ }`,
+          value:          url.value,
+        });
+      }
+    }
+
+    // setFormValues is an upsert, not a snapshot replacement: omitting an
+    // unchanged field preserves its stored value; intentional row removals use
+    // the explicit delete path instead of replaying stale form snapshots.
+    if (inputs.length > 0) await integrationService.setFormValues(inputs);
+    for (const property of propertiesToDelete) {
+      await integrationService.deleteIntegrationValue(props.integrationId, property, targetAccountId);
+    }
+    const label = accountLabel.value.trim();
+    if (label && (!isEditing.value || label !== originalAccountLabel.value)) {
+      await integrationService.setAccountLabel(props.integrationId, targetAccountId, label);
+    }
+
     if (!isEditing.value) {
       await integrationService.setConnectionStatus(props.integrationId, true, targetAccountId);
       const accounts = await integrationService.getAccounts(props.integrationId);
@@ -834,12 +968,34 @@ async function handleSave() {
         await integrationService.setActiveAccount(props.integrationId, targetAccountId);
       }
     }
+    saveFeedback.value = { message: 'Saved.', error: false };
+    // The current parent navigates away on `saved`; leave the status visible in
+    // this editor long enough to be read before emitting the navigation event.
+    await nextTick();
+    await new Promise<void>(resolve => window.setTimeout(resolve, 1_000));
+    const feedbackEvent = new CustomEvent('sulla:account-save-feedback', {
+      detail:    { message: 'Saved.' },
+      cancelable: true,
+    });
+    window.dispatchEvent(feedbackEvent);
+    if (feedbackEvent.defaultPrevented) saveFeedback.value = null;
     emit('saved', targetAccountId);
   } catch (err) {
-    console.error('[AccountEditor] Save failed:', err);
+    console.error('[AccountEditor] Save failed.');
+    saveFeedback.value = {
+      message: err instanceof Error ? err.message : 'Could not save account. Please try again.',
+      error:   true,
+    };
   } finally {
     saving.value = false;
   }
+}
+
+function openOwnerVaultEditor() {
+  if (!props.accountId) return;
+  window.dispatchEvent(new CustomEvent('sulla:open-secure-vault', {
+    detail: { integrationId: props.integrationId, accountId: props.accountId },
+  }));
 }
 
 async function handleOAuthConnect() {
@@ -936,14 +1092,23 @@ watch(() => props.prefillPassword, (pw) => {
     const pwProp = integration.value?.properties?.find(p => p.type === 'password');
     if (pwProp) {
       formData.value[pwProp.key] = pw;
+      markPropertyTouched(pwProp.key);
     }
   }
 });
 
 watch(() => [props.integrationId, props.accountId], () => {
   formData.value = {};
+  originalFormData.value = {};
+  touchedProperties.value = new Set();
   errors.value = {};
+  saveFeedback.value = null;
   accountLabel.value = '';
+  originalAccountLabel.value = '';
+  extraUrls.value = [];
+  originalExtraUrls.value = {};
+  customProperties.value = [];
+  originalCustomProperties.value = {};
   loadIntegration();
 });
 </script>
@@ -1188,6 +1353,12 @@ watch(() => [props.integrationId, props.accountId], () => {
 .editor-error-text {
   font-size: 12px;
   color: var(--status-error);
+  margin-top: 4px;
+}
+
+.editor-success-text {
+  font-size: 12px;
+  color: var(--status-success);
   margin-top: 4px;
 }
 

@@ -22,11 +22,41 @@ export class ConnectView {
   async openIntegrationHint() {
     const { integrationHint, accountHint, connectSpec } = this.launch;
     if (!integrationHint) return;
-    if (accountHint) for (const item of this.state.items.slice(0, 200)) { const revealed = await this.api.revealItem(item.id); if (revealed.item?.integration?.integrationId === integrationHint && revealed.item?.integration?.accountId === accountHint) { await this.editor.open({ ...revealed.item, id: revealed.id, revision: revealed.revision }); return; } }
-    if (!accountHint && connectSpec) { this.open(); return; }
+
+    if (accountHint) {
+      const matches = this.state.items.filter(item => this.matchesIntegrationAccount(item, integrationHint, accountHint));
+      if (matches.length !== 1) {
+        this.dom.message(matches.length
+          ? 'More than one Vault account matches this hint. No item was opened.'
+          : 'No existing Vault account matches this hint. No new item was created.', true);
+        return;
+      }
+      const match = matches[0];
+      let revealed;
+      try {
+        if (!match.id) throw new Error('Missing item ID');
+        revealed = await this.api.revealItem(match.id);
+      } catch {
+        this.dom.message('Could not verify the hinted Vault account. No item was opened.', true);
+        return;
+      }
+      if (revealed?.id !== match.id || !Number.isSafeInteger(revealed.revision) || revealed.revision < 1 ||
+          !this.matchesIntegrationAccount(revealed.item, integrationHint, accountHint)) {
+        this.dom.message('Could not verify the hinted Vault account. No item was opened.', true);
+        return;
+      }
+      await this.editor.open({ ...revealed.item, id: revealed.id, revision: revealed.revision });
+      return;
+    }
+
+    if (connectSpec) { this.open(); return; }
     await this.editor.open({ type: 'apiKey', name: integrationHint, integration: { integrationId: integrationHint, accountId: accountHint || 'default', properties: {} } });
   }
 
+
+  matchesIntegrationAccount(item, integrationId, accountId) {
+    return item?.integration?.integrationId === integrationId && item.integration.accountId === accountId;
+  }
   show(visible) { const byId = id => this.dom.byId(id); byId('connect-view').hidden = !visible; if (visible) { byId('browser-view').hidden = true; byId('editor-view').hidden = true; byId('audit-view').hidden = true; } }
 
   open() {
