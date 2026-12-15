@@ -51,7 +51,15 @@ function exactCodexBody(): string {
 
 const body = exactCodexBody();
 type Mode = 'bridge' | 'direct';
-type Observation = { mode: Mode; route: string; providerUrl: string; requestBytes: number; responseBytes: number; transportMs: number };
+type Observation = { mode: Mode; route: string; providerUrl: string; requestBytes: number; responseBytes: number; transportMs: number; bodyKind: 'string' | 'object'; bodyParity: boolean };
+
+// Match LocalVaultBrokerClient's sender: string bodies pass through, structured bodies are JSON-serialized.
+function serializeVaultBody(value: unknown): string {
+  if (typeof value === 'string') return value;
+  const serialized = JSON.stringify(value);
+  if (serialized === undefined) throw new Error('UPSTREAM_BODY_NOT_SERIALIZABLE');
+  return serialized;
+}
 const observations: Observation[] = [];
 
 const pinnedSyntheticTransport = async(input: string, init?: RequestInit): Promise<Response> => {
@@ -61,14 +69,17 @@ const pinnedSyntheticTransport = async(input: string, init?: RequestInit): Promi
   if (new Headers(init?.headers).get('x-sulla-service-id') !== SERVICE_ID || new Headers(init?.headers).get('authorization') !== `Bearer ${SERVICE_TOKEN}`) {
     throw new Error('NON_SYNTHETIC_IDENTITY');
   }
-  const envelope = JSON.parse(String(init?.body)) as { url?: string; body?: string; operation?: string; ref?: { integrationId?: string; accountId?: string } };
+  const envelope = JSON.parse(String(init?.body)) as { url?: string; body?: unknown; operation?: string; ref?: { integrationId?: string; accountId?: string } };
   if (envelope.url !== PROVIDER_URL || envelope.operation !== 'provider.cli' || envelope.ref?.integrationId !== 'codex' || envelope.ref?.accountId !== ACCOUNT_ID) {
     throw new Error(`NON_SYNTHETIC_UPSTREAM:${JSON.stringify({ url: envelope.url, operation: envelope.operation, ref: envelope.ref })}`);
   }
-  if (Buffer.byteLength(envelope.body ?? '') !== BODY_BYTES) throw new Error(`UPSTREAM_SIZE_MISMATCH:${Buffer.byteLength(envelope.body ?? '')}`);
-  const responseBody = 'data: {"type":"response.completed","response":{"id":"synthetic"}}\n\ndata: [DONE]\n\n';
+  const serializedBody = serializeVaultBody(envelope.body);
   const mode = new Headers(init?.headers).has('x-sulla-bridge-call-id') ? 'bridge' : 'direct';
-  observations.push({ mode, route: url.pathname, providerUrl: envelope.url, requestBytes: Buffer.byteLength(envelope.body ?? ''), responseBytes: Buffer.byteLength(responseBody), transportMs: performance.now() - started });
+  if (Buffer.byteLength(serializedBody) !== BODY_BYTES) throw new Error(`UPSTREAM_SIZE_MISMATCH:${mode}:${Buffer.byteLength(serializedBody)}`);
+  // Exact string equality checks both property order and content after the real sender's serialization step.
+  if (serializedBody !== body) throw new Error(`UPSTREAM_BODY_PARITY_MISMATCH:${mode}`);
+  const responseBody = 'data: {"type":"response.completed","response":{"id":"synthetic"}}\n\ndata: [DONE]\n\n';
+  observations.push({ mode, route: url.pathname, providerUrl: envelope.url, requestBytes: Buffer.byteLength(serializedBody), responseBytes: Buffer.byteLength(responseBody), transportMs: performance.now() - started, bodyKind: typeof envelope.body === 'string' ? 'string' : 'object', bodyParity: serializedBody === body });
   return new Response(responseBody, { status: 200, headers: { 'content-type': 'text/event-stream' } });
 };
 
@@ -129,6 +140,19 @@ async function directRequest(): Promise<number> {
   return performance.now() - started;
 }
 
+// Preflight the actual HTTP bridge and synthetic SSE roundtrip before any measured wave.
+const bridgePreflightBefore = observations.length;
+await bridgeRequest();
+const bridgePreflight = observations.slice(bridgePreflightBefore);
+if (bridgePreflight.length !== 1 || bridgePreflight[0].mode !== 'bridge' ||
+    bridgePreflight[0].bodyKind !== 'object' || !bridgePreflight[0].bodyParity ||
+    bridgePreflight[0].requestBytes !== BODY_BYTES || bridgePreflight[0].responseBytes === 0) {
+  throw new Error(`ACTUAL_BRIDGE_STREAM_PREFLIGHT_FAILED:${JSON.stringify(bridgePreflight)}`);
+}
+// Exclude both direct and bridge preflights from every measured counter/timing.
+observations.length = 0;
+timings.length = 0;
+
 const percentile = (values: number[], p: number) => [...values].sort((a, b) => a - b)[Math.min(values.length - 1, Math.ceil(values.length * p) - 1)];
 const phases: Array<{ pair: number; order: number; mode: Mode; wallMs: number[] }> = [];
 const lag = monitorEventLoopDelay({ resolution: 10 }); lag.enable();
@@ -148,7 +172,8 @@ const expectedPerMode = REQUESTS * 2;
 for (const mode of ['bridge', 'direct'] as Mode[]) {
   const matching = observations.filter(item => item.mode === mode);
   if (matching.length !== expectedPerMode) throw new Error(`HTTP_COUNT_MISMATCH:${mode}:${matching.length}`);
-  if (matching.some(item => item.requestBytes !== BODY_BYTES || item.route !== VAULT_ROUTE || item.providerUrl !== PROVIDER_URL)) throw new Error(`PARITY_MISMATCH:${mode}`);
+  const expectedBodyKind = mode === 'bridge' ? 'object' : 'string';
+  if (matching.some(item => item.requestBytes !== BODY_BYTES || item.route !== VAULT_ROUTE || item.providerUrl !== PROVIDER_URL || !item.bodyParity || item.bodyKind !== expectedBodyKind)) throw new Error(`PARITY_MISMATCH:${mode}`);
 }
 if (timings.length !== expectedPerMode) throw new Error(`BRIDGE_TIMING_COUNT_MISMATCH:${timings.length}`);
 const bridgeVaultMs = timings.map(line => Number(line.match(/\bvaultHeadersMs=([0-9.]+)/)?.[1])).filter(Number.isFinite);
@@ -163,7 +188,7 @@ const eventLoopLagP99Ms = lag.percentile(99) / 1e6;
 const result = {
   format: 'sulla-desktop-provider-bridge-comparison/v1', syntheticOnly: true,
   limits: { counterbalancedPairs: 2, requestsPerPhase: REQUESTS, exactBodyBytes: BODY_BYTES, totalRequests: observations.length, admissionBudgetBytes: 640 * 1024 * 1024 },
-  parity: { vaultRoute: VAULT_ROUTE, providerUrl: PROVIDER_URL, bridgeHttpRequests: observations.filter(o => o.mode === 'bridge').length, directHttpRequests: observations.filter(o => o.mode === 'direct').length, syntheticUpstreamRequests: observations.length, requestBytesAllExact: observations.every(o => o.requestBytes === BODY_BYTES), responseBytes: [...new Set(observations.map(o => o.responseBytes))] },
+  parity: { vaultRoute: VAULT_ROUTE, providerUrl: PROVIDER_URL, bridgeHttpRequests: observations.filter(o => o.mode === 'bridge').length, directHttpRequests: observations.filter(o => o.mode === 'direct').length, syntheticUpstreamRequests: observations.length, requestBytesAllExact: observations.every(o => o.requestBytes === BODY_BYTES), bodyOrderAndContentExact: observations.every(o => o.bodyParity), bodyKinds: [...new Set(observations.map(o => `${o.mode}:${o.bodyKind}`))], responseBytes: [...new Set(observations.map(o => o.responseBytes))] },
   phases: compactPhases,
   bridgeTiming: { samples: timings.length, timeToVaultP50Ms: percentile(bridgeToVaultMs, .5), timeToVaultP95Ms: percentile(bridgeToVaultMs, .95), vaultHeadersP50Ms: percentile(bridgeVaultMs, .5), vaultHeadersP95Ms: percentile(bridgeVaultMs, .95) },
   vaultTransportTiming: { samples: observations.length, p50Ms: percentile(observations.map(o => o.transportMs), .5), p95Ms: percentile(observations.map(o => o.transportMs), .95) },
