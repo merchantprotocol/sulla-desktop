@@ -465,13 +465,25 @@
           </button>
         </div>
 
-        <p
+        <div
           v-if="saveFeedback"
-          :class="saveFeedback.error ? 'editor-error-text' : 'editor-success-text'"
-          :role="saveFeedback.error ? 'alert' : 'status'"
+          class="editor-save-feedback"
         >
-          {{ saveFeedback.message }}
-        </p>
+          <p
+            :class="saveFeedback.error ? 'editor-error-text' : 'editor-success-text'"
+            :role="saveFeedback.error ? 'alert' : 'status'"
+          >
+            {{ saveFeedback.message }}
+          </p>
+          <button
+            v-if="saveFeedback.openVault"
+            type="button"
+            class="editor-btn-secondary"
+            @click="openOwnerVaultEditor"
+          >
+            Open in Password Vault
+          </button>
+        </div>
 
         <!-- Actions card -->
         <div class="editor-actions">
@@ -599,6 +611,7 @@ import { getIntegrationService } from '@pkg/agent/services/IntegrationService';
 import type { ClaudeReconnectRequiredEvent } from '@pkg/agent/languagemodels/credentials/ClaudeAuthFailureCoordinator';
 import { useOAuthConnection } from '@pkg/composables/useOAuthConnection';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
+import { usesContainerVaultAuthority } from '@pkg/vault-broker';
 
 const props = defineProps<{
   integrationId:    string;
@@ -632,7 +645,7 @@ const formData = ref<Record<string, string>>({});
 const originalFormData = ref<Record<string, string>>({});
 const touchedProperties = ref(new Set<string>());
 const errors = ref<Record<string, string>>({});
-const saveFeedback = ref<{ message: string; error: boolean } | null>(null);
+const saveFeedback = ref<{ message: string; error: boolean; openVault?: boolean } | null>(null);
 const passwordVisible = ref<Record<string, boolean>>({});
 const oauthError = ref('');
 
@@ -816,7 +829,18 @@ function validateForm(): boolean {
 
 async function handleSave() {
   saveFeedback.value = null;
-  if (!integration.value || !validateForm()) return;
+  if (!integration.value) return;
+  if (usesContainerVaultAuthority()) {
+    saveFeedback.value = {
+      message: isEditing.value
+        ? 'This form cannot write credentials while the isolated Vault owns them. Open the owner-safe Password Vault editor to change this account.'
+        : 'This form cannot create credentials while the isolated Vault owns them. Use the guided Integrations connect flow instead.',
+      error:     true,
+      openVault: isEditing.value,
+    };
+    return;
+  }
+  if (!validateForm()) return;
   saving.value = true;
   try {
     const targetAccountId = isEditing.value
@@ -949,6 +973,12 @@ async function handleSave() {
     // this editor long enough to be read before emitting the navigation event.
     await nextTick();
     await new Promise<void>(resolve => window.setTimeout(resolve, 1_000));
+    const feedbackEvent = new CustomEvent('sulla:account-save-feedback', {
+      detail:    { message: 'Saved.' },
+      cancelable: true,
+    });
+    window.dispatchEvent(feedbackEvent);
+    if (feedbackEvent.defaultPrevented) saveFeedback.value = null;
     emit('saved', targetAccountId);
   } catch (err) {
     console.error('[AccountEditor] Save failed.');
@@ -959,6 +989,13 @@ async function handleSave() {
   } finally {
     saving.value = false;
   }
+}
+
+function openOwnerVaultEditor() {
+  if (!props.accountId) return;
+  window.dispatchEvent(new CustomEvent('sulla:open-secure-vault', {
+    detail: { integrationId: props.integrationId, accountId: props.accountId },
+  }));
 }
 
 async function handleOAuthConnect() {
