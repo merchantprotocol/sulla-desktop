@@ -34,6 +34,7 @@ import Logging from '@pkg/utils/logging';
 
 import type { BaseThreadState } from '../nodes/Graph';
 import { turnProviderResolver } from '../nodes/TurnProviderResolver';
+import { QuotaWaitParkingPolicy } from '../services/QuotaWaitParkingPolicy';
 
 // Dedicated perf-timing log (perf.log). The existing console.log lines below
 // never surfaced in any log file — the agent's raw console output isn't
@@ -242,6 +243,13 @@ export async function runSubconsciousMiddleware(
     return;
   }
 
+  // Memory and recall calls are secondary model work. Never fan them out on a
+  // provider/account that has already asked the primary agent to wait.
+  if (await new QuotaWaitParkingPolicy().check(state)) {
+    console.log('[SubconsciousMiddleware] Skipped — provider quota wait is active');
+    return;
+  }
+
   const canSeeOtherAgents = await new AgentAwarenessPolicy({ findBySlug: async slug => (await import('../services/AgentDefinitionService')).agentDefinitionService.findBySlug(slug) }).refreshAgentAwareness(meta, resolveAgentIdentity(state.metadata));
   const conversationalistVoice = String(meta.agentId || meta.wsChannel || '') === 'conversationalist'
     && (inputSource === 'microphone' || inputSource === 'voice');
@@ -440,6 +448,7 @@ export function runV7MemoryWriter(
   options: { includeObservations: boolean },
 ): void {
   const meta = state.metadata as any;
+  if (meta.quotaWait || new QuotaWaitParkingPolicy().checkKnownRoute(state)) return;
   if (meta.workflowNodeId || meta.activeWorkflow || meta.scopedWorkflowId) {
     return; // inside a workflow — the writer stays off, same as the recall pass
   }
