@@ -16,6 +16,13 @@ import { modelRouter, recommendedState } from '../../../languagemodels/modelRout
 import { AbortService } from '../../../services/AbortService';
 import { ChatRunLoopGuard } from '../../../services/ChatRunLoopGuard';
 
+// The run path awaits automatic-execution readiness (services, database, vault),
+// which never opens in a test process; skip it as ParkedManagerInProcessWake does.
+vi.mock('../../../services/AgentExecutionReadiness', async(importOriginal) => ({
+  ...await importOriginal<typeof import('../../../services/AgentExecutionReadiness')>(),
+  waitForAutomaticAgentExecution: async() => {},
+}));
+vi.mock('../../../../main/SleepPreventionService', () => ({ acquireChatActivity: () => {}, releaseChatActivity: () => {} }));
 vi.mock('../../../services/ModelProviderService', () => ({
   getModelProviderService: () => ({ isInitialized: () => true, getPrimaryProvider: () => 'anthropic' }),
 }));
