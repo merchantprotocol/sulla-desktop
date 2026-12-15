@@ -24,6 +24,7 @@ interface WakeAdmissionRuntimeDependencies {
   guestMemoryReaderHolder: GuestMemoryReaderHolderPort;
   hostMemory: HostMemoryPort;
   platform: NodeJS.Platform;
+  now: () => number;
 }
 
 /** Composes the one main-process admission gate with authoritative runtime inputs. */
@@ -32,6 +33,7 @@ export class WakeAdmissionRuntime implements WakeAdmissionMemoryPolicy {
 
   private readonly admission: WakeAdmission;
   private started = false;
+  private lastAuthoritativeWakeAtMs = Number.NEGATIVE_INFINITY;
 
   constructor(private readonly dependencies: WakeAdmissionRuntimeDependencies) {
     this.admission = new WakeAdmission(this, {
@@ -90,24 +92,37 @@ export class WakeAdmissionRuntime implements WakeAdmissionMemoryPolicy {
   };
 
   private readonly onResume = (): void => {
+    this.recordAuthoritativeWake();
     this.invalidateGuestMemory();
     this.admission.onResume();
   };
 
   private readonly onUnlock = (): void => {
+    this.recordAuthoritativeWake();
     this.invalidateGuestMemory();
+    // Unlock is authoritative evidence that the interactive session is awake.
+    // It may be the only full-wake signal Electron delivered after DarkWake.
+    if (this.admission.status().powerState !== 'awake') this.admission.onResume();
     this.admission.onUnlock();
   };
 
   private readonly onObservedSystemSleep = (stall: ClassifiedMainStall): void => {
     if (stall.cause !== 'system-sleep') return;
 
-    // Electron does not identify DarkWake separately. The kernel-backed
-    // monitor can still report a missed sleep/wake boundary; once the main
-    // loop is running again, invalidate and apply normal post-wake protection.
+    // The kernel-backed classifier proves sleep occurred, not that the Mac
+    // completed a FullWake. Keep an unknown/missed-resume wake blocked until
+    // Electron reports resume/unlock; if Electron never delivers either, this
+    // hold intentionally remains fail-closed rather than timing out. Never use
+    // this fallback to clear an explicit suspended or dark-wake state. A recent
+    // authoritative wake in this event-loop gap already handles this boundary.
     this.invalidateGuestMemory();
-    this.admission.onResume();
+    if (this.lastAuthoritativeWakeAtMs >= stall.startMs) return;
+    if (this.admission.status().powerState === 'awake') this.admission.onDarkWake();
   };
+
+  private recordAuthoritativeWake(): void {
+    this.lastAuthoritativeWakeAtMs = this.dependencies.now();
+  }
 
   private invalidateGuestMemory(): void {
     try {
@@ -132,14 +147,30 @@ export class WakeAdmissionRuntime implements WakeAdmissionMemoryPolicy {
   }
 }
 
-const electronMainWakeAdmissionRuntime = new WakeAdmissionRuntime({
-  powerMonitor: Electron.powerMonitor,
-  guestMemoryReaderHolder: resourceRecorderHolder,
-  hostMemory: os,
-  platform: process.platform,
-});
+class ElectronMainWakeAdmissionProvider {
+  private runtime: WakeAdmissionRuntime | null = null;
+
+  getAdmission(): WakeAdmission {
+    if (!Electron.app.isReady()) {
+      throw new Error('Wake admission is unavailable before Electron app readiness.');
+    }
+    if (!this.runtime) {
+      this.runtime = new WakeAdmissionRuntime({
+        powerMonitor: Electron.powerMonitor,
+        guestMemoryReaderHolder: resourceRecorderHolder,
+        hostMemory: os,
+        platform: process.platform,
+        now: () => Date.now(),
+      });
+    }
+
+    return this.runtime.getAdmission();
+  }
+}
+
+const electronMainWakeAdmissionProvider = new ElectronMainWakeAdmissionProvider();
 
 /** The single admission instance shared by physical-launch and provider adapters. */
 export function getWakeAdmission(): WakeAdmission {
-  return electronMainWakeAdmissionRuntime.getAdmission();
+  return electronMainWakeAdmissionProvider.getAdmission();
 }
