@@ -5,7 +5,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 export const DIAGNOSTIC_LOG_MAX_BYTES = 16 * 1024 * 1024;
 /** Historical per-segment ceiling for the application log files in paths.logs. */
@@ -41,6 +41,48 @@ export interface DiagnosticLogFileWriterOptions {
   segmentId?: () => string;
 }
 
+/** Per-path mkdir lock shared by writers, rotators and expiry before file mutation. */
+export class DiagnosticLogPathLock {
+  private readonly filePath: string;
+  private readonly lockRoot: string;
+  private readonly lockDirectory: string;
+  private acquired = false;
+
+  constructor(filePath: string, private readonly fileSystem: typeof fs = fs) {
+    this.filePath = path.resolve(filePath);
+    const marker = `${ path.sep }${ DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY }${ path.sep }`;
+    const markerIndex = this.filePath.lastIndexOf(marker);
+    const root = markerIndex >= 0 ? this.filePath.slice(0, markerIndex) : path.dirname(this.filePath);
+    this.lockRoot = path.join(root, '.sulla-diagnostic-locks');
+    const key = createHash('sha256').update(this.filePath).digest('hex');
+    this.lockDirectory = path.join(this.lockRoot, key);
+  }
+
+  acquire(): boolean {
+    try {
+      this.fileSystem.mkdirSync(this.lockRoot, { recursive: true, mode: 0o700 });
+      const rootStat = this.fileSystem.lstatSync(this.lockRoot);
+      if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return false;
+      this.fileSystem.mkdirSync(this.lockDirectory, { mode: 0o700 });
+      this.acquired = true;
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+      throw error;
+    }
+  }
+
+  isHeldFor(filePath: string): boolean {
+    return this.acquired && this.filePath === path.resolve(filePath);
+  }
+
+  release(): void {
+    if (!this.acquired) return;
+    this.acquired = false;
+    try { this.fileSystem.rmdirSync(this.lockDirectory) } catch { /* leave an unexpected lock path untouched */ }
+  }
+}
+
 /** Renames one closed active diagnostic file to a unique timestamped segment. */
 export class DiagnosticLogSegmentRotator {
   constructor(
@@ -53,7 +95,28 @@ export class DiagnosticLogSegmentRotator {
   rotateFile(activePath: string, at = this.now()): string | undefined {
     const resolved = path.resolve(activePath);
     if (!SAFE_LOG_BASENAME.test(path.basename(resolved)) || !this.isSafeDirectory(path.dirname(resolved))) return undefined;
+    const lock = new DiagnosticLogPathLock(resolved, this.fileSystem);
+    if (!lock.acquire()) return undefined;
+    try { return this.rotateFileUnderLock(resolved, at) } finally { lock.release() }
+  }
 
+  rotateFileWithLock(activePath: string, at: number, lock: DiagnosticLogPathLock): string | undefined {
+    const resolved = path.resolve(activePath);
+    if (!lock.isHeldFor(resolved) || !SAFE_LOG_BASENAME.test(path.basename(resolved))
+      || !this.isSafeDirectory(path.dirname(resolved))) return undefined;
+    return this.rotateFileUnderLock(resolved, at);
+  }
+
+  /** Create the writer-owned topic directory used by expiry as its ownership registry. */
+  ensureTopicDirectory(activePath: string): boolean {
+    const resolved = path.resolve(activePath);
+    if (!SAFE_LOG_BASENAME.test(path.basename(resolved)) || !this.isSafeDirectory(path.dirname(resolved))) return false;
+    const segmentsRoot = path.join(path.dirname(resolved), DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY);
+    const stem = path.basename(resolved, '.log');
+    return this.ensureDirectory(segmentsRoot) && this.ensureDirectory(path.join(segmentsRoot, stem));
+  }
+
+  private rotateFileUnderLock(resolved: string, at: number): string | undefined {
     const before = this.regularFileStat(resolved);
     if (!before || before.nlink !== 1 || before.size === 0) return undefined;
 
@@ -88,6 +151,14 @@ export class DiagnosticLogSegmentRotator {
         this.removeEmptyDirectory(segmentDirectory);
         return undefined;
       }
+      // Expiry locks the segment path, not the active path. Hold that same
+      // destination lock through rename and post-rename capping so expiry
+      // cannot unlink while the rotator is still finalizing the segment.
+      const destinationLock = new DiagnosticLogPathLock(destination, this.fileSystem);
+      if (!destinationLock.acquire()) {
+        this.removeEmptyDirectory(segmentDirectory);
+        return undefined;
+      }
       try {
         this.fileSystem.renameSync(resolved, destination);
         const moved = this.regularFileStat(destination);
@@ -97,7 +168,7 @@ export class DiagnosticLogSegmentRotator {
       } catch {
         this.removeEmptyDirectory(segmentDirectory);
         return undefined;
-      }
+      } finally { destinationLock.release() }
     }
     return undefined;
   }
@@ -211,6 +282,9 @@ export class DiagnosticLogFileWriter {
   private readonly rotator: DiagnosticLogSegmentRotator;
   private segmentStartedAt: number;
   private firstWrite = true;
+  private fallbackSegmentPath: string | undefined;
+  private readonly fallbackInstanceId = randomUUID();
+  private fallbackSegmentSequence = 0;
 
   constructor(filePath: string, options: DiagnosticLogFileWriterOptions = {}) {
     this.filePath = path.resolve(filePath);
@@ -231,15 +305,40 @@ export class DiagnosticLogFileWriter {
   append(contents: string | Buffer): void {
     const now = this.now();
     const payload = this.boundPayload(Buffer.isBuffer(contents) ? contents : Buffer.from(contents));
-    const active = this.safeActiveStat();
+    this.ensureWritableDirectory();
 
+    const lock = new DiagnosticLogPathLock(this.filePath, this.fileSystem);
+    if (!lock.acquire()) {
+      // A peer owns the active path. Preserve this event in a private immutable
+      // segment rather than racing its rotation or dropping the diagnostic row.
+      this.appendToFallbackSegment(payload, now);
+      return;
+    }
+    try { this.appendUnderLock(payload, now, lock) } finally { lock.release() }
+  }
+
+  /** Finish a conversation-owned diagnostic file after its lifecycle is closed. */
+  closeSegment(): void {
+    const lock = new DiagnosticLogPathLock(this.filePath, this.fileSystem);
+    if (!lock.acquire()) throw new Error('Diagnostic log writer is busy');
+    try {
+      const active = this.safeActiveStat();
+      if (!active || active.size === 0) return;
+      const now = this.now();
+      if (!this.rotator.rotateFileWithLock(this.filePath, now, lock)) throw new Error('Failed to close diagnostic log segment');
+      this.segmentStartedAt = now;
+      this.firstWrite = true;
+    } finally { lock.release() }
+  }
+
+  private appendUnderLock(payload: Buffer, now: number, lock: DiagnosticLogPathLock): void {
+    const active = this.safeActiveStat();
     const rotationDue = active && active.size > 0
       && (this.firstWrite || now - this.segmentStartedAt >= this.rotationIntervalMs || active.size + payload.length > this.maxBytes);
     if (rotationDue) {
-      if (!this.rotator.rotateFile(this.filePath, now)) {
-        // Do not silently grow a segment past the hard ceiling or keep writing
-        // into an overdue segment when a safe atomic move could not be made.
-        throw new Error('Failed to rotate active diagnostic log');
+      if (!this.rotator.rotateFileWithLock(this.filePath, now, lock)) {
+        this.appendToFallbackSegment(payload, now);
+        return;
       }
       this.segmentStartedAt = now;
     } else if (now - this.segmentStartedAt >= this.rotationIntervalMs) {
@@ -250,14 +349,91 @@ export class DiagnosticLogFileWriter {
     this.firstWrite = false;
   }
 
-  /** Finish a conversation-owned diagnostic file after its lifecycle is closed. */
-  closeSegment(): void {
-    const active = this.safeActiveStat();
-    if (!active || active.size === 0) return;
-    const now = this.now();
-    if (!this.rotator.rotateFile(this.filePath, now)) throw new Error('Failed to close diagnostic log segment');
-    this.segmentStartedAt = now;
-    this.firstWrite = true;
+  private ensureWritableDirectory(): void {
+    const directory = path.dirname(this.filePath);
+    this.fileSystem.mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const stat = this.fileSystem.lstatSync(directory);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || !this.rotator.ensureTopicDirectory(this.filePath)) {
+      throw new Error('Unsafe diagnostic log directory');
+    }
+  }
+
+  private appendToFallbackSegment(payload: Buffer, now: number): void {
+    if (this.fallbackSegmentPath && this.tryAppendToFallbackSegment(this.fallbackSegmentPath, payload)) return;
+    this.fallbackSegmentPath = undefined;
+
+    if (!this.rotator.ensureTopicDirectory(this.filePath)) throw new Error('Unsafe diagnostic log segment directory');
+    const topicRoot = path.join(path.dirname(this.filePath), DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY, path.basename(this.filePath, '.log'));
+    const timestamp = new Date(Number.isFinite(now) ? now : this.now()).toISOString().replace(/[:.]/g, '-');
+    for (let attempt = 0; attempt < RESERVATION_ATTEMPTS; attempt += 1) {
+      const id = `${ process.pid }-${ this.fallbackInstanceId }-${ this.fallbackSegmentSequence++ }`;
+      const directory = path.join(topicRoot, `${ timestamp }-${ id }`);
+      try { this.fileSystem.mkdirSync(directory, { mode: 0o700 }) } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue;
+        throw error;
+      }
+      const segmentPath = path.join(directory, path.basename(this.filePath));
+      const lock = new DiagnosticLogPathLock(segmentPath, this.fileSystem);
+      if (!lock.acquire()) { this.removeEmptyDirectory(directory); continue }
+      let descriptor: number | undefined;
+      try {
+        const noFollow = fs.constants.O_NOFOLLOW ?? 0;
+        descriptor = this.fileSystem.openSync(segmentPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollow, 0o600);
+        this.writeAll(descriptor, payload);
+        const opened = this.fileSystem.fstatSync(descriptor);
+        const currentPath = this.regularFileStat(segmentPath);
+        if (!opened.isFile() || opened.nlink !== 1 || opened.size > this.maxBytes || !currentPath
+          || currentPath.dev !== opened.dev || currentPath.ino !== opened.ino) {
+          throw new Error('Unsafe fallback diagnostic segment');
+        }
+        this.fallbackSegmentPath = segmentPath;
+        return;
+      } finally {
+        if (descriptor !== undefined) this.fileSystem.closeSync(descriptor);
+        lock.release();
+      }
+    }
+    throw new Error('Could not reserve a fallback diagnostic segment');
+  }
+
+  private tryAppendToFallbackSegment(segmentPath: string, payload: Buffer): boolean {
+    const lock = new DiagnosticLogPathLock(segmentPath, this.fileSystem);
+    if (!lock.acquire()) return false;
+    let descriptor: number | undefined;
+    try {
+      const before = this.regularFileStat(segmentPath);
+      if (!before || before.nlink !== 1 || before.size + payload.length > this.maxBytes) return false;
+      const noFollow = fs.constants.O_NOFOLLOW ?? 0;
+      descriptor = this.fileSystem.openSync(segmentPath, fs.constants.O_WRONLY | fs.constants.O_APPEND | noFollow);
+      const opened = this.fileSystem.fstatSync(descriptor);
+      const currentPath = this.regularFileStat(segmentPath);
+      if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== before.dev || opened.ino !== before.ino
+        || opened.size !== before.size || !currentPath || currentPath.dev !== opened.dev || currentPath.ino !== opened.ino) return false;
+      this.writeAll(descriptor, payload);
+      const after = this.fileSystem.fstatSync(descriptor);
+      return after.isFile() && after.dev === opened.dev && after.ino === opened.ino
+        && after.nlink === 1 && after.size <= this.maxBytes;
+    } catch {
+      return false;
+    } finally {
+      if (descriptor !== undefined) {
+        try { this.fileSystem.closeSync(descriptor) } catch { /* preserve the existing segment */ }
+      }
+      lock.release();
+    }
+  }
+
+  private writeAll(descriptor: number, payload: Buffer): void {
+    let offset = 0;
+    while (offset < payload.length) {
+      const written = this.fileSystem.writeSync(descriptor, payload, offset, payload.length - offset);
+      if (written <= 0) throw new Error('Diagnostic log write made no progress');
+      offset += written;
+    }
+  }
+
+  private removeEmptyDirectory(directory: string): void {
+    try { this.fileSystem.rmdirSync(directory) } catch { /* leave unexpected contents untouched */ }
   }
 
   sync(): void {
@@ -270,6 +446,13 @@ export class DiagnosticLogFileWriter {
     } finally {
       this.fileSystem.closeSync(descriptor);
     }
+  }
+
+  private regularFileStat(filePath: string): fs.Stats | undefined {
+    try {
+      const stat = this.fileSystem.lstatSync(filePath);
+      return stat.isFile() && !stat.isSymbolicLink() ? stat : undefined;
+    } catch { return undefined }
   }
 
   private safeActiveStat(): fs.Stats | undefined {
@@ -353,3 +536,4 @@ export class ApplicationDiagnosticLogFileWriter extends DiagnosticLogFileWriter 
 }
 
 export { DiagnosticLogWriteStream } from './DiagnosticLogWriteStream';
+
