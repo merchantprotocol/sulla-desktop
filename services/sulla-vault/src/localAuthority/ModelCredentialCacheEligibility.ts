@@ -70,8 +70,7 @@ export class ModelCredentialCacheEligibility {
     }
 
     return (
-      typeof scope.integration_id === 'string' &&
-      scope.integration_id.length > 0 &&
+      scope.integration_id === 'anthropic' &&
       typeof scope.account_id === 'string' &&
       scope.account_id.length > 0 &&
       ref.integrationId === scope.integration_id &&
