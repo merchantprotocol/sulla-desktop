@@ -20,9 +20,13 @@ import { DependencyReclaimShellScript } from './DependencyReclaimShellScript';
  * All programs print tab-separated lines and exit 0; the caller reads the lines.
  */
 export class AgentWorkspaceSaveGitScript {
-  private static readonly HEAVY_NAME_FIND_PREDICATE = DependencyReclaimShellScript.HEAVY_NAMES
-    .map(name => `-name '${ name }'`)
-    .join(' -o ');
+  /** Only paths that are unambiguously disposable caches are skipped outside a repository. */
+  private static readonly CACHE_DIRECTORY_FIND_PREDICATE = [
+    '-type d \\(',
+    "-name 'node_modules' -o -name '.pnpm-store' -o -name '.cache' -o",
+    "\\( \\( -name 'venv' -o -name '.venv' \\) -exec test -f '{}/pyvenv.cfg' \\; \\)",
+    '\\)',
+  ].join(' ');
 
   private static readonly HEAVY_PATH_CASE_PATTERN = DependencyReclaimShellScript.HEAVY_NAMES
     .map(name => `*/${ name }/*`)
@@ -35,6 +39,26 @@ export class AgentWorkspaceSaveGitScript {
   ].join('|');
 
   private static readonly SECRET_CONTENT_PATTERN = 'PRIVATE KEY-----|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{30,}|xox[baprs]-|sk-[A-Za-z0-9]{20,}|_authToken';
+
+  /** A newline in a NUL-delimited Git path list cannot be represented by the line protocol. */
+  private static readonly NUL_PATH_HELPER = [
+    'has_newline_path() {',
+    '  n=$(LC_ALL=C tr -cd "\\012" < "$1" 2>/dev/null | wc -c | tr -d " ") || return 2',
+    '  case "$n" in \'\'|*[!0-9]*) return 2 ;; esac',
+    '  [ "$n" -gt 0 ]',
+    '}',
+  ];
+
+  /** Shared by the commit and push sandboxes so staged and historical blobs use the same name policy. */
+  private static readonly SECRET_PATH_SCAN = [
+    'is_secret_path() {',
+    '  secretPath=$(printf "%s" "$1" | tr "[:upper:]" "[:lower:]")',
+    '  case "$secretPath" in .env*|*/.env*|.docker/config.json|*/.docker/config.json) return 0 ;; esac',
+    '  secretBase=${secretPath##*/}',
+    `  case "$secretBase" in ${ AgentWorkspaceSaveGitScript.SECRET_FILE_CASE_PATTERN }) return 0 ;; esac`,
+    '  return 1',
+    '}',
+  ];
 
   /**
    * Sandbox prelude: drop any GIT_* the image set, ignore system/global config
@@ -61,7 +85,7 @@ export class AgentWorkspaceSaveGitScript {
     'upper=$1; workingDir=$2',
     'nl="$(printf "\\n_")"; nl=${nl%_}; tab="$(printf "\\t")"',
     'list=$(mktemp) || { printf "F\\t/\\tcould not create a temp file\\n"; exit 0; }',
-    `find "$upper" -xdev \\( -path "$upper/proc" -o -path "$upper/sys" -o -path "$upper/dev" -o \\( ${ AgentWorkspaceSaveGitScript.HEAVY_NAME_FIND_PREDICATE } \\) \\) -prune -o -name .git -print -prune 2>/dev/null > "$list"`,
+    `find "$upper" -xdev \\( -path "$upper/proc" -o -path "$upper/sys" -o -path "$upper/dev" -o \\( ${ AgentWorkspaceSaveGitScript.CACHE_DIRECTORY_FIND_PREDICATE } \\) \\) -prune -o -name .git -print -prune 2>/dev/null > "$list"`,
     'repos="$list.repos"; candidates="$list.candidates"; loose="$list.loose"; : > "$repos"; : > "$loose"',
     'found=0',
     'while IFS= read -r m; do',
@@ -81,11 +105,14 @@ export class AgentWorkspaceSaveGitScript {
     'case "$workingDir" in /*) ;; *) workingDir=/ ;; esac',
     'working="$upper$workingDir"; [ -n "$workingDir" ] || working="$upper"',
     'if [ -d "$working" ]; then',
-    `  find "$working" -xdev -mindepth 1 \\( -path "$upper/proc" -o -path "$upper/sys" -o -path "$upper/dev" -o \\( -type d \\( ${ AgentWorkspaceSaveGitScript.HEAVY_NAME_FIND_PREDICATE } \\) \\) \\) -prune -o \\( -type f -o \\( -type d ! -empty \\) \\) -print 2>/dev/null > "$candidates" || printf "F\\t%s\\tcould not scan the container WorkingDir\\n" "$workingDir"`,
+    `  find "$working" -xdev -mindepth 1 \\( -path "$upper/proc" -o -path "$upper/sys" -o -path "$upper/dev" -o \\( ${ AgentWorkspaceSaveGitScript.CACHE_DIRECTORY_FIND_PREDICATE } \\) \\) -prune -o \\( -type f -o \\( -type d ! -empty \\) \\) -print 2>/dev/null > "$candidates" || printf "F\\t%s\\tcould not scan the container WorkingDir\\n" "$workingDir"`,
     '  while IFS= read -r p; do',
     '    inRepo=0',
     '    while IFS= read -r d; do case "$p/" in "$d/"*) inRepo=1; break ;; esac; done < "$repos"',
     '    [ "$inRepo" = 0 ] || continue',
+    '    containsRepo=0',
+    '    if [ -d "$p" ]; then while IFS= read -r d; do case "$d/" in "$p/"*) containsRepo=1; break ;; esac; done < "$repos"; fi',
+    '    [ "$containsRepo" = 0 ] || continue',
     '    printf "%s\\n" "${p#"$working"/}" >> "$loose"',
     '  done < "$candidates"',
     '  looseCount=$(wc -l < "$loose" | tr -d " ")',
@@ -93,7 +120,7 @@ export class AgentWorkspaceSaveGitScript {
     'fi',
     'if [ "$found" = 0 ]; then',
     '  bytes=$(find "$upper" -xdev \\( -path "$upper/proc" -o -path "$upper/sys" -o -path "$upper/dev" -o -path "$upper/var/cache" -o -path "$upper/var/lib/apt" -o -path "$upper/var/log" \\',
-    '    -o -path "*/go/pkg" -o -name node_modules -o -name .cache -o -name .npm -o -name .pnpm-store -o -name .yarn -o -name .venv -o -name venv \\',
+    "    -o -path \"*/go/pkg\" -o -name node_modules -o -name .cache -o -name .npm -o -name .pnpm-store -o -name .yarn -o \\( -type d \\( -name .venv -o -name venv \\) -exec test -f '{}/pyvenv.cfg' \\; \\) \\",
     '    -o -name __pycache__ -o -name .gradle -o -name .m2 -o -name .cargo -o -name .rustup -o -name .bun \\) -prune -o -type f -exec stat -c %s {} + 2>/dev/null | awk "{s+=\\$1} END {printf \\"%.0f\\", s}")',
     '  printf "D\\t%s\\n" "${bytes:-0}"',
     'fi',
@@ -114,8 +141,11 @@ export class AgentWorkspaceSaveGitScript {
    */
   static readonly COMMIT = [
     ...AgentWorkspaceSaveGitScript.SANDBOX_PRELUDE,
+    ...AgentWorkspaceSaveGitScript.NUL_PATH_HELPER,
+    ...AgentWorkspaceSaveGitScript.SECRET_PATH_SCAN,
     'repo=$1; ref=$2; msg=$3; stale=$4; cap=$5; tab="$(printf "\\t")"',
     'fail() { printf "F\\t%s\\n" "$1"; exit 0; }',
+    'assert_no_newline() { has_newline_path "$1"; rc=$?; [ "$rc" -ne 2 ] || fail "could not inspect a Git path list"; [ "$rc" -eq 0 ] && fail "a listed path contains a newline"; return 0; }',
     'g() { git -c safe.directory="*" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c commit.gpgSign=false -c core.untrackedCache=false "$@"; }',
     'cd "$repo" 2>/dev/null || fail "cannot enter the checkout"',
     'gd=$(g rev-parse --absolute-git-dir 2>/dev/null) || fail "not a readable git repository"',
@@ -133,17 +163,10 @@ export class AgentWorkspaceSaveGitScript {
     'pf=$work/pathspec; printf ".\\0" > "$pf"',
     'reported=$work/reported; : > "$reported"',
     'is_heavy_path() { f=${1%/}; case "/$f/" in ' + AgentWorkspaceSaveGitScript.HEAVY_PATH_CASE_PATTERN + ') return 0 ;; esac; return 1; }',
-    'is_secret_path() {',
-    '  secretPath=$(printf "%s" "$1" | tr "[:upper:]" "[:lower:]")',
-    '  case "$secretPath" in .env*|*/.env*|.docker/config.json|*/.docker/config.json) return 0 ;; esac',
-    '  secretBase=${secretPath##*/}',
-    `  case "$secretBase" in ${ AgentWorkspaceSaveGitScript.SECRET_FILE_CASE_PATTERN }) return 0 ;; esac`,
-    '  return 1',
-    '}',
     'secret_content() {',
     '  [ -f "$1" ] && [ ! -L "$1" ] || return 1',
     '  size=$(stat -c %s -- "$1" 2>/dev/null) || return 2',
-    '  [ "$size" -lt 1048576 ] || return 1',
+    '  [ "$size" -le "$cap" ] || return 2',
     `  grep -aEq '${ AgentWorkspaceSaveGitScript.SECRET_CONTENT_PATTERN }' -- "$1" 2>/dev/null; rc=$?; [ "$rc" -ne 2 ] || return 2; return "$rc"`,
     '}',
     'report_excluded() {',
@@ -153,13 +176,29 @@ export class AgentWorkspaceSaveGitScript {
     '  printf "X\\t%s\\t%s\\n" "$(one "$f")" "$why"',
     '  [ "$why" = ignored ] || printf ":(exclude,literal)%s\\0" "$f" >> "$pf"',
     '}',
+    // A staged blob and its worktree path must describe the same work. In particular,
+    // a staged addition removed from disk must never be silently absent from the WIP.
+    'g diff --name-only --no-ext-diff --no-textconv -z > "$work/worktree-diff.nul" 2>/dev/null || fail "could not enumerate worktree changes against the index"',
+    'g diff --cached --name-only --no-ext-diff --no-textconv -z > "$work/staged-diff.nul" 2>/dev/null || fail "could not enumerate staged changes"',
+    'assert_no_newline "$work/worktree-diff.nul"',
+    'assert_no_newline "$work/staged-diff.nul"',
+    'g diff --cached --name-only --diff-filter=A --no-ext-diff --no-textconv -z > "$work/staged-additions.nul" 2>/dev/null || fail "could not enumerate staged additions"',
+    'assert_no_newline "$work/staged-additions.nul"',
+    'tr "\\0" "\\n" < "$work/staged-additions.nul" > "$work/staged-additions"',
+    'while IFS= read -r f; do [ -n "$f" ] || continue; [ -e "$f" ] || [ -L "$f" ] || fail "a staged addition is missing from the worktree"; done < "$work/staged-additions"',
+    'tr "\\0" "\\n" < "$work/worktree-diff.nul" | LC_ALL=C sort -u > "$work/worktree-diff"',
+    'tr "\\0" "\\n" < "$work/staged-diff.nul" | LC_ALL=C sort -u > "$work/staged-diff"',
+    'if comm -12 "$work/worktree-diff" "$work/staged-diff" | grep -q .; then fail "a staged path differs between the index and worktree"; fi',
     'g ls-files --others --exclude-standard -z > "$work/untracked.nul" 2>/dev/null || fail "could not enumerate untracked files"',
+    'assert_no_newline "$work/untracked.nul"',
     'tr "\\0" "\\n" < "$work/untracked.nul" > "$work/untracked"',
     // Scan unstaged tracked files directly and staged paths separately. The union
     // covers both sides of the index without relying on a worktree-vs-HEAD diff.
     'if [ -n "$head" ]; then g ls-files --modified -z > "$work/modified.nul" 2>/dev/null || fail "could not enumerate modified files"; g diff --cached --name-only --diff-filter=ACMR -z "$head" -- >> "$work/modified.nul" 2>/dev/null || fail "could not enumerate staged files"; else g ls-files --cached -z > "$work/modified.nul" 2>/dev/null || fail "could not enumerate staged files"; fi',
+    'assert_no_newline "$work/modified.nul"',
     'tr "\\0" "\\n" < "$work/modified.nul" > "$work/modified"',
     'g ls-files --others --ignored --exclude-standard --directory -z > "$work/ignored.nul" 2>/dev/null || fail "could not enumerate ignored files"',
+    'assert_no_newline "$work/ignored.nul"',
     'tr "\\0" "\\n" < "$work/ignored.nul" > "$work/ignored"',
     'while IFS= read -r f; do',
     '  [ -n "$f" ] || continue',
@@ -201,19 +240,26 @@ export class AgentWorkspaceSaveGitScript {
     '  else wip=$(g commit-tree --no-gpg-sign "$tree" -m "$msg" 2>/dev/null) || fail "WIP commit failed"; fi',
     'fi',
     'g update-ref "$ref" "$wip" 2>/dev/null || fail "could not store the WIP commit under $ref"',
-    'g rev-list --branches --not --remotes > "$work/unpushed" 2>/dev/null || fail "could not inspect local branch reachability"',
     'g for-each-ref --format="%(refname:short)%09%(objectname)" refs/heads > "$work/branches" 2>/dev/null || fail "could not enumerate local branches"',
-    'stash=$(g rev-parse --verify --quiet refs/stash 2>/dev/null || true)',
+    'stashes=$work/stashes; : > "$stashes"',
+    'if g show-ref --verify --quiet refs/stash; then g log -g --format=%H refs/stash > "$stashes" 2>/dev/null || fail "could not enumerate stash reflog entries"; fi',
+    'stashCount=$(wc -l < "$stashes" | tr -d " ")',
     'while IFS="$tab" read -r name tip; do',
     '  [ -n "$name" ] && [ -n "$tip" ] || continue',
-    '  grep -Fqx -- "$tip" "$work/unpushed" || continue',
     '  if g merge-base --is-ancestor "$tip" "$wip" >/dev/null 2>&1; then continue; else rc=$?; [ "$rc" -eq 1 ] || fail "could not determine whether a local branch is covered by the WIP commit"; fi',
-    '  [ "$name" != stash ] || [ -z "$stash" ] || fail "local branch stash conflicts with the saved stash ref"',
+    '  [ "$name" != stash ] || [ "${stashCount:-0}" -eq 0 ] || fail "local branch stash conflicts with saved stash entries"',
     '  branchRef="${ref}-branches/$name"',
     '  g update-ref "$branchRef" "$tip" 2>/dev/null || fail "could not stage local branch $name for saving"',
     '  printf "B\\t%s\\t%s\\t%s\\n" "$branchRef" "$(one "$name")" "$tip"',
     'done < "$work/branches"',
-    'if [ -n "$stash" ]; then stashRef="${ref}-stash"; g update-ref "$stashRef" "$stash" 2>/dev/null || fail "could not stage refs/stash for saving"; printf "T\\t%s\\t%s\\n" "$stashRef" "$stash"; fi',
+    'stashIndex=0',
+    'while IFS= read -r stashTip; do',
+    '  [ -n "$stashTip" ] || continue',
+    '  stashRef="${ref}-stash/$stashIndex"',
+    '  g update-ref "$stashRef" "$stashTip" 2>/dev/null || fail "could not stage stash reflog entry $stashIndex for saving"',
+    '  printf "T\\t%s\\t%s\\t%s\\n" "$stashRef" "stash/$stashIndex" "$stashTip"',
+    '  stashIndex=$((stashIndex + 1))',
+    'done < "$stashes"',
     'url=$(g config --get remote.origin.url 2>/dev/null || true)',
     'rm -rf "$work"',
     'printf "C\\t%s\\t%s\\t%s\\t%s\\n" "$(one "$url")" "$branch" "$head" "$wip"',
@@ -222,33 +268,89 @@ export class AgentWorkspaceSaveGitScript {
   /**
    * Step B, in the push sandbox (network, owner uid, upper read-only, token on
    * stdin). $1 repo dir, $2 wip ref, $3 expected sha, $4 https://github.com/o/r.git,
-   * $5 target branch, $6 original branch, $7 1 when the tree was clean.
-   * A FRESH bare repo with Sulla's own config fetches the WIP ref by file://
-   * (upload-pack is git's designated safe path on untrusted repos) and pushes it.
+   * $5 target branch, $6 original branch plus the scan cap (colon-separated), $7 clean-head flag.
+   * A fresh bare repo fetches explicit source refs and verified GitHub heads/tags;
+   * every commit being published is scanned before it is pushed.
    *   S branch   verified on the remote
    *   P reason   push impossible
    */
   static readonly PUSH = [
     ...AgentWorkspaceSaveGitScript.SANDBOX_PRELUDE,
+    ...AgentWorkspaceSaveGitScript.NUL_PATH_HELPER,
+    ...AgentWorkspaceSaveGitScript.SECRET_PATH_SCAN,
     'IFS= read -r tok || true; exec </dev/null',
-    'repo=$1; ref=$2; sha=$3; url=$4; target=$5; orig=$6; clean=$7',
+    'repo=$1; ref=$2; sha=$3; url=$4; target=$5; origAndCap=$6; clean=$7; orig=${origAndCap%%:*}; cap=${origAndCap#*:}',
     'impossible() { printf "P\\t%s\\n" "$(one "$1")"; exit 0; }',
+    'assert_no_newline() { has_newline_path "$1"; rc=$?; [ "$rc" -ne 2 ] || impossible "fail-closed: could not inspect Git path names"; [ "$rc" -eq 0 ] && impossible "fail-closed: a Git path contains a newline"; return 0; }',
     'case "$url" in https://github.com/*) ;; *) impossible "refusing a non-github.com push URL" ;; esac',
+    'case "$cap" in \'\'|*[!0-9]*) impossible "fail-closed: invalid secret scan cap" ;; esac',
     'work=$(mktemp -d) || impossible "could not create a temp dir"; bare=$work/save.git',
     'trap \'rm -rf "$work"\' EXIT',
     'git init -q --bare "$bare" >/dev/null 2>&1 || impossible "could not create a clean push repository"',
     'G() { git --git-dir="$bare" -c core.hooksPath=/dev/null -c protocol.allow=never -c protocol.file.allow=always -c protocol.https.allow=always -c credential.helper= -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 "$@"; }',
     'G fetch -q --no-tags --no-recurse-submodules "file://$repo" "$ref:refs/heads/sulla-save" >/dev/null 2>&1 || impossible "could not read the WIP commit from the checkout"',
     '[ "$(G rev-parse --verify --quiet refs/heads/sulla-save)" = "$sha" ] || impossible "the WIP ref changed during the save"',
+    'localTagHints=$work/local-tag-hints; G ls-remote --tags "file://$repo" > "$localTagHints" 2>/dev/null || impossible "fail-closed: could not inspect local tags"',
+    'if grep -q "refs/tags/" "$localTagHints"; then G fetch -q --no-tags --no-recurse-submodules "file://$repo" "+refs/tags/*:refs/agent-local-tags/*" >/dev/null 2>&1 || impossible "fail-closed: could not fetch local tags"; fi',
     // Nothing agent-controlled runs from here on; only now is the token visible to git.
     'export SULLA_GH_TOKEN="$tok"',
     'A() { if [ -n "$SULLA_GH_TOKEN" ]; then G -c credential.https://github.com.helper="!f(){ test \\"\\$1\\" = get && printf \\"username=x-access-token\\\\npassword=%s\\\\n\\" \\"\\$SULLA_GH_TOKEN\\"; }; f" "$@"; else G "$@"; fi; }',
+    'remoteHeads=$work/remote-heads; A ls-remote --heads "$url" > "$remoteHeads" 2>/dev/null || impossible "fail-closed: could not verify GitHub heads for the secret scan"',
+    'remoteTags=$work/remote-tags; A ls-remote --tags "$url" > "$remoteTags" 2>/dev/null || impossible "fail-closed: could not verify GitHub tags for the secret scan"',
+    'remoteList=$work/remote-refs; cat "$remoteHeads" "$remoteTags" > "$remoteList" || impossible "fail-closed: could not record verified GitHub refs"',
+    'if [ -s "$remoteHeads" ]; then A fetch -q --no-tags --no-recurse-submodules "$url" "+refs/heads/*:refs/remotes/github/*" >/dev/null 2>&1 || impossible "fail-closed: could not fetch verified GitHub heads for the secret scan"; fi',
+    'if [ -s "$remoteTags" ]; then A fetch -q --no-tags --no-recurse-submodules "$url" "+refs/tags/*:refs/remotes/github-tags/*" >/dev/null 2>&1 || impossible "fail-closed: could not fetch verified GitHub tags for the secret scan"; fi',
+    'while IFS="$(printf "\\t")" read -r remoteSha remoteRef; do',
+    '  [ -n "$remoteRef" ] || continue',
+    '  case "$remoteRef" in refs/heads/*) remoteName=${remoteRef#refs/heads/}; fetchedRef=refs/remotes/github/$remoteName ;; *) impossible "fail-closed: malformed GitHub head ref" ;; esac',
+    '  fetchedSha=$(G rev-parse --verify --quiet "$fetchedRef" 2>/dev/null || true)',
+    '  [ "$fetchedSha" = "$remoteSha" ] || impossible "fail-closed: GitHub head changed while verifying the secret scan"',
+    'done < "$remoteHeads"',
+    'while IFS="$(printf "\\t")" read -r remoteSha remoteRef; do',
+    '  [ -n "$remoteRef" ] || continue',
+    '  case "$remoteRef" in *"^{}") continue ;; refs/tags/*) remoteName=${remoteRef#refs/tags/}; fetchedRef=refs/remotes/github-tags/$remoteName ;; *) impossible "fail-closed: malformed GitHub tag ref" ;; esac',
+    '  fetchedSha=$(G rev-parse --verify --quiet "$fetchedRef" 2>/dev/null || true)',
+    '  [ "$fetchedSha" = "$remoteSha" ] || impossible "fail-closed: GitHub tag changed while verifying the secret scan"',
+    'done < "$remoteTags"',
+    'localTags=$work/local-tags; G for-each-ref --format="%(refname)%09%(objectname)" refs/agent-local-tags > "$localTags" 2>/dev/null || impossible "fail-closed: could not inspect local tags"',
+    'while IFS="$(printf "\\t")" read -r localRef tagSha; do',
+    '  [ -n "$localRef" ] || continue',
+    '  tagName=${localRef#refs/agent-local-tags/}; [ "$tagName" != "$localRef" ] || impossible "fail-closed: malformed local tag ref"',
+    '  remoteTag=$(G rev-parse --verify --quiet "refs/remotes/github-tags/$tagName" 2>/dev/null || true)',
+    '  [ "$remoteTag" = "$tagSha" ] || impossible "fail-closed: local tag $tagName is not verified on GitHub origin"',
+    'done < "$localTags"',
+    'remoteTips=$work/remote-tips; G for-each-ref --format="%(refname)" refs/remotes/github refs/remotes/github-tags > "$remoteTips" 2>/dev/null || impossible "fail-closed: could not enumerate verified GitHub refs"',
+    'commits=$work/commits',
+    'if [ -s "$remoteTips" ]; then',
+    '  set --',
+    '  while IFS= read -r remoteTip; do case "$remoteTip" in refs/remotes/github/*|refs/remotes/github-tags/*) set -- "$@" "$remoteTip" ;; *) impossible "fail-closed: malformed verified GitHub ref" ;; esac; done < "$remoteTips"',
+    '  G rev-list "$sha" --not "$@" > "$commits" 2>/dev/null || impossible "fail-closed: could not inspect commits being published"',
+    'else G rev-list "$sha" > "$commits" 2>/dev/null || impossible "fail-closed: could not inspect commits being published"; fi',
+    'while IFS= read -r commit; do',
+    '  [ -n "$commit" ] || continue',
+    '  changed=$work/changed.nul; G diff-tree --no-commit-id --name-only --no-renames -r --root --diff-filter=ACMT -m -z "$commit" > "$changed" 2>/dev/null || impossible "fail-closed: could not enumerate committed paths"',
+    '  assert_no_newline "$changed"',
+    '  tr "\\0" "\\n" < "$changed" > "$work/changed"',
+    '  while IFS= read -r f; do',
+    '    [ -n "$f" ] || continue',
+    '    is_secret_path "$f" && impossible "secret-like: an unpublished commit contains a credential-named path ($(one "$f"))"',
+    '    object="$commit:$f"; objectType=$(G cat-file -t "$object" 2>/dev/null) || impossible "fail-closed: could not inspect a changed blob"',
+    '    [ "$objectType" = blob ] || continue',
+    '    size=$(G cat-file -s "$object" 2>/dev/null) || impossible "fail-closed: could not size a changed blob"',
+    '    case "$size" in \'\'|*[!0-9]*) impossible "fail-closed: invalid changed blob size" ;; esac',
+    '    [ "$size" -le "$cap" ] || impossible "fail-closed: committed blob exceeds the $cap-byte secret scan cap"',
+    '    G cat-file -p "$object" > "$work/blob" 2>/dev/null || impossible "fail-closed: could not read a changed blob"',
+    `    grep -aEq '${ AgentWorkspaceSaveGitScript.SECRET_CONTENT_PATTERN }' -- "$work/blob" 2>/dev/null; rc=$?; [ "$rc" -ne 2 ] || impossible "fail-closed: content scan failed"; [ "$rc" -eq 0 ] && impossible "secret-like: an unpublished commit contains credential-like content in $(one "$f")"`,
+    '  done < "$work/changed"',
+    'done < "$commits"',
+    'hit=',
     'if [ "$clean" = 1 ]; then',
-    '  tips=$(A ls-remote --heads "$url" 2>/dev/null || true)',
-    '  hit=$(printf "%s\\n" "$tips" | awk -v s="$sha" -v b="refs/heads/$orig" "\\$1==s && \\$2==b {print \\$2; exit}")',
-    '  [ -n "$hit" ] || hit=$(printf "%s\\n" "$tips" | awk -v s="$sha" "\\$1==s {print \\$2; exit}")',
-    '  if [ -n "$hit" ]; then printf "S\\t%s\\n" "${hit#refs/heads/}"; rm -rf "$work"; exit 0; fi',
+    '  hit=$(awk -v s="$sha" -v b="refs/heads/$orig" "\\$1 == s && \\$2 == b { print \\$2; exit }" "$remoteList")',
+    '  [ -n "$hit" ] || hit=$(awk -v s="$sha" "\\$1 == s && \\$2 ~ /^refs\\/heads\\// { print \\$2; exit }" "$remoteList")',
+    'elif [ "$orig" = __local_branch_extra__ ]; then',
+    '  hit=$(awk -v s="$sha" "\\$1 == s && substr(\\$2, length(\\$2) - 2) != \\"^{}\\" { print \\$2; exit }" "$remoteList")',
     'fi',
+    'if [ -n "$hit" ]; then case "$hit" in refs/heads/*) hit=${hit#refs/heads/} ;; refs/tags/*) hit=tags/${hit#refs/tags/} ;; esac; printf "S\\t%s\\n" "$hit"; rm -rf "$work"; exit 0; fi',
     'out=$(A push --porcelain "$url" "refs/heads/sulla-save:refs/heads/$target" 2>&1) || { rm -rf "$work"; impossible "push failed: $out"; }',
     'remote=$(A ls-remote "$url" "refs/heads/$target" 2>/dev/null | cut -f1)',
     'rm -rf "$work"',
@@ -260,7 +362,7 @@ export class AgentWorkspaceSaveGitScript {
    * Step C, in the bundle sandbox (no network, owner uid, upper read-only,
    * one staging dir read-write). $1 repo dir, $2 wip ref, $3 output file,
    * $4 byte cap, $5 branch name the WIP gets inside the bundle. Every local
-   * branch, the WIP commit, and an alias for refs/stash are written from a fresh bare repo.
+   * branch, the WIP commit, and every stash reflog entry are written from a fresh bare repo.
    *   B ok | F reason
    */
   static readonly BUNDLE = [
@@ -273,7 +375,12 @@ export class AgentWorkspaceSaveGitScript {
     'G() { git --git-dir="$bare" -c core.hooksPath=/dev/null -c protocol.allow=never -c protocol.file.allow=always "$@"; }',
     'g() { git -C "$repo" -c safe.directory="*" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c commit.gpgSign=false -c core.untrackedCache=false "$@"; }',
     'G fetch -q --no-tags --no-recurse-submodules "file://$repo" "+refs/heads/*:refs/heads/*" "$ref:refs/heads/$name" >/dev/null 2>&1 || fail "could not read the checkout into the bundle repository"',
-    'stashRef="${ref}-stash"; if g show-ref --verify --quiet "$stashRef"; then G fetch -q --no-tags --no-recurse-submodules "file://$repo" "$stashRef:refs/heads/sulla-saved-stash" >/dev/null 2>&1 || fail "could not include refs/stash in the bundle"; fi',
+    'stashRefs=$work/stash-refs; g for-each-ref --format="%(refname)" "${ref}-stash/" > "$stashRefs" 2>/dev/null || fail "could not enumerate staged stash entries"',
+    'while IFS= read -r stashRef; do',
+    '  [ -n "$stashRef" ] || continue',
+    '  stashIndex=${stashRef#${ref}-stash/}; [ "$stashIndex" != "$stashRef" ] || fail "could not identify a staged stash entry"',
+    '  G fetch -q --no-tags --no-recurse-submodules "file://$repo" "$stashRef:refs/heads/sulla-saved-stash/$stashIndex" >/dev/null 2>&1 || fail "could not include stash entry $stashIndex in the bundle"',
+    'done < "$stashRefs"',
     '{ G bundle create - --all 2>/dev/null; echo $? > "$out.rc"; } | head -c $((max + 1)) > "$out.tmp" 2>/dev/null',
     'rc=$(cat "$out.rc" 2>/dev/null || echo 1); rm -f "$out.rc"',
     'bytes=$(stat -c %s "$out.tmp" 2>/dev/null || echo 0)',
