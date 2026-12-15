@@ -3594,7 +3594,7 @@ export class BackendGraphWebSocketService {
           : kind === 'orchestrator' ? [metadata.jobMessageId, ...(Array.isArray(metadata.jobMessageIds) ? metadata.jobMessageIds : [])].filter((id: unknown): id is string => typeof id === 'string')
             : (Array.isArray(metadata.inboxMessageIds) ? metadata.inboxMessageIds : []).filter((id: unknown): id is string => typeof id === 'string');
         const entriesToRender = completionMessageIncludesRegularEntries
-          ? completionEntries.filter(entry => CompletionKey.isStall(entry))
+          ? completionEntries.filter((entry: PendingCompletion) => CompletionKey.isStall(entry))
           : completionEntries;
         const activeHandoffMessage = kind === 'completion' && renderCompletionEntries
           ? [String(message ?? ''), formatCompletionBatch(entriesToRender)].filter(Boolean).join('\n\n')
