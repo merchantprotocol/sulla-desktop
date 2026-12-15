@@ -221,14 +221,22 @@ export class SullaUseCaseFiles {
   }
 
   /** Keep a newer runtime row live and offer its content to the Files author as a draft. */
-  private async exportRuntimeDraft(slug:string, packageRows:FilesRow[], anchor:FilesRow, versionId:string, runtime:AgentRuntimeContentRow):Promise<void> {
-    const area = (await this.areas()).find(item => item.systemArea === OWNER_HOME_AREA);
-    if (!area) throw new Error('Files reported no owner home area for Use Cases');
-    const runLocation = runtime.run_location === 'vm' || runtime.run_location === 'container' ? runtime.run_location : undefined;
-    await this.migration.exportRuntimeDraft(area.id, {
-      slug, packageRows, publishedAnchor:{ id:anchor.id, versionId },
-      runtime:{ runLocation, modelSlot:runtime.model_slot, prompt:this.runtimeComparison.rowPrompt(runtime) },
-    });
+  /** Never throws: returns the failure so the caller keeps the row and the next scan retries the export. */
+  private async exportRuntimeDraft(slug:string, packageRows:FilesRow[], anchor:FilesRow, versionId:string, runtime:AgentRuntimeContentRow):Promise<true | { error:string }> {
+    try {
+      const area = (await this.areas()).find(item => item.systemArea === OWNER_HOME_AREA);
+      if (!area) throw new Error('Files reported no owner home area for Use Cases');
+      const runLocation = runtime.run_location === 'vm' || runtime.run_location === 'container' ? runtime.run_location : undefined;
+      await this.migration.exportRuntimeDraft(area.id, {
+        slug, packageRows, publishedAnchor:{ id:anchor.id, versionId },
+        runtime:{ runLocation, modelSlot:runtime.model_slot, prompt:this.runtimeComparison.rowPrompt(runtime) },
+      });
+      return true;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(`[UseCases] agents/${ slug }: runtime draft export failed; the runtime row was kept: ${ message }`);
+      return { error:message };
+    }
   }
 
   private async publishVersion(fileId:string, versionId:string):Promise<void> {
@@ -373,16 +381,22 @@ export class SullaUseCaseFiles {
         ...(typeof spec.agentAwareness === 'boolean' ? { agentAwareness:spec.agentAwareness } : {}),
         ...(anchorName === 'config.yaml' && (spec.runLocation === 'vm' || spec.runLocation === 'container') ? { runLocation:spec.runLocation } : {}),
       };
-      // Files stays the source of truth, but an unlinked or owner-edited row with different content is newer
-      // runtime state: keep it running and hand it to the Files author as a draft instead of overwriting it.
-      const ownedRuntimeRow = !!observedAgent && !pending && !renamed && ['local', 'filesystem-import', 'user'].includes(observedAgent.source_kind) &&
+      // Files stays the source of truth, but an unlinked or owner-edited row with different content under a
+      // config.yaml package is newer runtime state: keep it running and hand it to the Files author as a config.yaml
+      // draft instead of overwriting it. Legacy agent.json/agent.yaml packages keep projecting as before; a
+      // config.yaml draft beside them would change the package's anchor.
+      const ownedRuntimeRow = anchorName === 'config.yaml' && !!observedAgent && !pending && !renamed &&
+        ['local', 'filesystem-import', 'user'].includes(observedAgent.source_kind) &&
         (observedAgent.use_case_file_id !== anchor.id || observedAgent.user_edited === true);
       if (ownedRuntimeRow) {
         const runtime = await AgentDefinitionModel.findRuntimeContent(slug);
         const changed = runtime ? this.runtimeComparison.differences(runtime, agentContent) : [];
         if (runtime && changed.length) {
-          await this.exportRuntimeDraft(slug, packageRows, anchor, versionId, runtime);
-          this.logPackageOutcome(type, slug, 'skipped', anchor, `kept-runtime; exported draft for review (differs: ${ changed.join(', ') })`);
+          // A failed draft export must not fail the scan or overwrite the row; the next scan retries it.
+          const exported = await this.exportRuntimeDraft(slug, packageRows, anchor, versionId, runtime);
+          this.logPackageOutcome(type, slug, 'skipped', anchor, exported === true
+            ? `kept-runtime; exported draft for review (differs: ${ changed.join(', ') })`
+            : `kept-runtime; draft export failed and will retry (differs: ${ changed.join(', ') }): ${ exported.error }`);
           return false;
         }
       }

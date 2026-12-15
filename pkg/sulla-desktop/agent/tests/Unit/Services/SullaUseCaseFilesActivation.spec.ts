@@ -89,6 +89,7 @@ const versionKey = (fileId: string, versionId: string) => `${ fileId }\0${ versi
 function response(value: unknown): Response { return new Response(JSON.stringify(value), { status: 200 }); }
 
 const ingested: { path: string; body: string }[] = [];
+const ingestFailure = { status: 0 };
 
 /** Files ingest: the bytes become the path's new current (draft) version; the published version is unchanged. */
 function ingest(endpoint: string, init: RequestInit): Response {
@@ -109,7 +110,9 @@ function ingest(endpoint: string, init: RequestInit): Response {
 
 function request(endpoint: string, init: RequestInit = {}): Promise<Response> {
   if (endpoint === '/v1/local/system-areas') return Promise.resolve(response([{ id: 'home', systemArea: 'sulla' }]));
-  if (endpoint.startsWith('/v1/local/system-areas/ingest?') && init.method === 'PUT') return Promise.resolve(ingest(endpoint, init));
+  if (endpoint.startsWith('/v1/local/system-areas/ingest?') && init.method === 'PUT') {
+    return Promise.resolve(ingestFailure.status ? new Response(null, { status: ingestFailure.status }) : ingest(endpoint, init));
+  }
   if (endpoint.startsWith('/v1/files?')) return Promise.resolve(response(packageRows));
   const preview = endpoint.match(/^\/v1\/files\/([^/]+)\/preview\?versionId=(.+)$/);
   if (preview) {
@@ -155,6 +158,7 @@ describe('published legacy agent registration retry', () => {
     versions.clear();
     versionContents.clear();
     ingested.splice(0, ingested.length);
+    ingestFailure.status = 0;
     await db.exec('TRUNCATE use_case_files_export_ledger');
     packageRows.splice(0, packageRows.length, { ...defaultPackageRow });
     f.initializedRoutes = [];
@@ -483,5 +487,31 @@ describe('published legacy agent registration retry', () => {
     expect(ingested).toEqual([]);
     expect((await db.query(`SELECT system_prompt,config,use_case_file_id,use_case_version_id FROM agent_definitions WHERE slug=$1`, [slug])).rows)
       .toEqual([{ system_prompt: 'Same prompt.', config: { type: 'helper' }, use_case_file_id: 'identical-config', use_case_version_id: 'identical-config-v1' }]);
+  });
+  it('keeps the runtime row and finishes the scan when the draft export fails, then exports on the next scan', async() => {
+    // risk: data loss / outage - a Files outage during export failing every scan or overwriting the newer row.
+    const slug = 'export-failure-test';
+    f.failRegistrations = 0;
+    const { modelRouter } = await import('@pkg/agent/languagemodels/modelRouter');
+    vi.spyOn(modelRouter, 'getEditableState').mockResolvedValue({ workerBindings: {} } as any);
+    await db.query(`INSERT INTO agent_definitions (id,slug,name,description,system_prompt,prompt_content,status,enabled,config,source_kind,
+      user_edited,use_case_file_id) VALUES ('export-failure-id',$1,'Failure Worker','','Newer runtime prompt.','Newer runtime prompt.',
+      'production',TRUE,'{}','local',FALSE,NULL)`, [slug]);
+    seedPackage(slug, [
+      ['failure-config', 'config.yaml', 'name: Failure Worker\n', 'failure-config-v1'],
+      ['failure-prompt', 'prompt.md', 'Old Files prompt.', 'failure-prompt-v1'],
+    ]);
+    ingestFailure.status = 503;
+
+    await new SullaUseCaseFiles(request).scan();
+
+    expect((await db.query('SELECT system_prompt,use_case_file_id FROM agent_definitions WHERE slug=$1', [slug])).rows)
+      .toEqual([{ system_prompt: 'Newer runtime prompt.', use_case_file_id: null }]);
+    expect((await db.query('SELECT count(*)::int AS n FROM use_case_files_export_ledger')).rows).toEqual([{ n: 0 }]);
+
+    ingestFailure.status = 0;
+    await new SullaUseCaseFiles(request).scan();
+    expect(ingested.map(item => item.path)).toEqual([`Use Cases/agents/${ slug }/prompt.md`, `Use Cases/agents/${ slug }/config.yaml`]);
+    expect(ingested[0].body).toBe('Newer runtime prompt.');
   });
 });
