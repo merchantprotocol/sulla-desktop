@@ -102,7 +102,7 @@ describe('WakeAdmission requested wake safety', () => {
     const { admission, time } = harness();
     admission.onResume();
     const protectedStarts:number[] = [];
-    const protectedBacklog = Array.from({ length: 14 }, () => admission.admitStart({ kind: 'container' }, async() => {
+    const protectedBacklog = Array.from({ length: 16 }, () => admission.admitStart({ kind: 'container' }, async() => {
       protectedStarts.push(time.now);
     }));
     await settle();
@@ -111,6 +111,9 @@ describe('WakeAdmission requested wake safety', () => {
     expect(protectedStarts).toHaveLength(12);
     await time.advance(1);
     expect(protectedStarts).toHaveLength(14);
+    expect(admission.status()).toMatchObject({ waitingFor: 'wake-rate', queuedLaunches: 2 });
+    await time.advance(10_000);
+    expect(protectedStarts).toHaveLength(16);
     await Promise.all(protectedBacklog);
     for (const startedAt of protectedStarts) {
       expect(protectedStarts.filter(value => value >= startedAt && value < startedAt + 10_000)).toHaveLength(2);
@@ -118,14 +121,17 @@ describe('WakeAdmission requested wake safety', () => {
 
     let active = 0;
     let peak = 0;
+    const freshStartedAt:number[] = [];
     const releases:Array<() => void> = [];
     const freshStarts = Array.from({ length: 3 }, () => admission.admitStart({ kind: 'container' }, () => new Promise<void>(resolve => {
       active++;
       peak = Math.max(peak, active);
+      freshStartedAt.push(time.now);
       releases.push(() => { active--; resolve() });
     })));
     await settle();
     expect(peak).toBe(3);
+    expect(freshStartedAt).toEqual([70_000, 70_000, 70_000]);
     expect(admission.status()).toMatchObject({ activeLaunches: 3, queuedLaunches: 0 });
 
     for (const release of releases) release();
