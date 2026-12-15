@@ -464,7 +464,7 @@ describe('provider bridge never falsely denies a healthy container job', () => {
       expect(response.status).toBe(status);
       expect(timing).toContain(`status=${ status }`);
       expect(timing).toContain('retry_after=9s');
-      expect(timing).toContain('path=/v1/responses');
+      expect(timing).toContain('path=dynamic');
       expect(timing).not.toContain('openai_reason=');
       expect(timing).not.toContain('rate limit details');
       expect(timing).not.toContain(secret);
@@ -657,7 +657,7 @@ describe('provider bridge never falsely denies a healthy container job', () => {
     const { send, timings } = await openBridge({});
     const allowed = await send('{"model":"gpt-5"}', '/responses');
     expect(allowed.status).toBe(200);
-    expect(timings.at(-1)).toContain('path=/v1/responses');
+    expect(timings.at(-1)).toContain('path=dynamic');
 
     const clientPath = '/client-supplied-secret-route';
     const denied = await send('{"model":"gpt-5"}', clientPath);
