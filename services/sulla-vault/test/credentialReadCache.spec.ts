@@ -175,7 +175,8 @@ class BrokerCredentialHarness {
     this.authority.openItemText = async() => {
       this.decryptions++;
       return JSON.stringify({
-        type: 'login', name: 'Synthetic model credential', api_key: 'synthetic-model-secret',
+        type: 'login', name: 'Synthetic model credential',
+        integration: { integrationId: 'anthropic', properties: { api_key: 'synthetic-model-secret' } },
         agentPolicy: this.database.row.agent_policy,
       });
     };
@@ -206,6 +207,16 @@ class BrokerCredentialHarness {
 
   async execute(signal?: AbortSignal): Promise<void> {
     await this.authority.execute(this.input, 'synthetic-broker', 'synthetic-broker-token-0000000000000000', undefined, signal);
+  }
+
+  async waitForUpstreamOrFailure(request: Promise<void>, started: Promise<void>): Promise<void> {
+    await Promise.race([
+      started,
+      request.then(
+        () => Promise.reject(new Error('Synthetic broker request completed before upstream dispatch')),
+        error => Promise.reject(error),
+      ),
+    ]);
   }
 }
 
@@ -302,7 +313,7 @@ describe('broker credential read cache', () => {
     const unrelatedGate = unrelated.holdNextUpstreamResponse();
     const unrelatedAudit = vi.spyOn(unrelated.authority.parts.brokerAudit, 'audit');
     const unaffected = unrelated.execute();
-    await unrelatedGate.started;
+    await unrelated.waitForUpstreamOrFailure(unaffected, unrelatedGate.started);
     unrelated.authority.credentialReadCache.invalidateAll();
     unrelatedGate.release();
 
@@ -314,7 +325,7 @@ describe('broker credential read cache', () => {
     const lockedGate = locked.holdNextUpstreamResponse();
     const lockedAudit = vi.spyOn(locked.authority.parts.brokerAudit, 'audit');
     const fenced = locked.execute();
-    await lockedGate.started;
+    await locked.waitForUpstreamOrFailure(fenced, lockedGate.started);
     locked.authority.lockNow();
     lockedGate.release();
 
@@ -326,7 +337,7 @@ describe('broker credential read cache', () => {
     const profileGate = retiredProfile.holdNextUpstreamResponse();
     const profileAudit = vi.spyOn(retiredProfile.authority.parts.brokerAudit, 'audit');
     const profileFenced = retiredProfile.execute();
-    await profileGate.started;
+    await retiredProfile.waitForUpstreamOrFailure(profileFenced, profileGate.started);
     retiredProfile.authority.vaultRepositories.session.invalidate();
     profileGate.release();
 
@@ -459,8 +470,12 @@ describe('broker credential read cache', () => {
     now = 11;
     await cache.getOrLoad('synthetic-live', async() => 'new');
 
-    const entries = (cache as unknown as { entries: Map<string, unknown> }).entries;
-    expect([...entries.keys()]).toEqual(['synthetic-live']);
+    let expiredReloads = 0;
+    await cache.getOrLoad('synthetic-expired', async() => { expiredReloads++; return 'reloaded'; });
+    expect(expiredReloads).toBe(1);
+    await expect(cache.getOrLoad('synthetic-live', async() => 'unexpected')).resolves.toMatchObject({
+      value: 'new', cacheHit: true,
+    });
   });
 
   it('invalidates after every transaction regardless of SQL wrapper or query shape', async() => {
