@@ -41,10 +41,17 @@ class SyntheticRetryRequest extends EventEmitter {
 
 class SyntheticRetryFactory implements UpstreamHttpRequestFactory {
   readonly requests: SyntheticRetryRequest[] = [];
+  readonly secondRequestStarted: Promise<void>;
+  private markSecondRequestStarted: (() => void) | undefined;
+
+  constructor() {
+    this.secondRequestStarted = new Promise(resolve => { this.markSecondRequestStarted = resolve; });
+  }
 
   request(_options: RequestOptions, _callback: (response: IncomingMessage) => void): ClientRequest {
     const request = new SyntheticRetryRequest(this.requests.length === 0);
     this.requests.push(request);
+    if (this.requests.length === 2) this.markSecondRequestStarted?.();
     return request as unknown as ClientRequest;
   }
 }
@@ -118,12 +125,10 @@ class RetryFenceHarness {
 
 describe('Vault outbound retry generation fence', () => {
   beforeEach(() => {
-    vi.useFakeTimers();
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
   });
 
   afterEach(() => {
-    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -138,9 +143,6 @@ describe('Vault outbound retry generation fence', () => {
     await harness.client.freshResolutionStarted;
     expect(harness.factory.requests).toHaveLength(1);
     harness.cacheGeneration++;
-    await vi.advanceTimersByTimeAsync(250);
-    await vi.advanceTimersByTimeAsync(250);
-
     await expect(failed).resolves.toMatchObject({
       code: 'stale_credential_cache',
       status: 409,
@@ -159,8 +161,7 @@ describe('Vault outbound retry generation fence', () => {
     void harness.open(true);
 
     await harness.client.freshResolutionStarted;
-    await vi.advanceTimersByTimeAsync(250);
-    await vi.advanceTimersByTimeAsync(250);
+    await harness.factory.secondRequestStarted;
 
     expect(harness.factory.requests).toHaveLength(2);
   });
@@ -175,8 +176,7 @@ describe('Vault outbound retry generation fence', () => {
 
     await harness.client.freshResolutionStarted;
     harness.cacheGeneration++;
-    await vi.advanceTimersByTimeAsync(250);
-    await vi.advanceTimersByTimeAsync(250);
+    await harness.factory.secondRequestStarted;
 
     expect(harness.factory.requests).toHaveLength(2);
   });
