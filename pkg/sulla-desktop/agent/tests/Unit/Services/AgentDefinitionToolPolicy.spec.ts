@@ -32,4 +32,16 @@ describe('AgentDefinitionToolPolicy', () => {
     expect(policy.allows(metadata, 'github/list_prs')).toBe(true);
     expect(policy.allows(metadata, 'docker/ps')).toBe(true);
   });
+
+  // Story: Jonathon's spawned workers inherit the generic integration proxy without widening explicit agent allowlists
+  // Asked: 2026-12-14 · Source: ACCEPTANCE-vault-hands-over-values.md V4/V6
+  // Catches: a default or exec-enabled worker receiving a lease that cannot dispatch the proxy, or a restricted worker gaining it
+  it('issues proxy dispatch scope only through the inherited unrestricted catalog', () => {
+    expect(policy.scopes(undefined)).toEqual(['*']);
+    expect(policy.allows(undefined, 'integration_proxy/request')).toBe(true);
+    expect(policy.scopes({ agent: { tools: ['exec'] } })).toEqual(['*']);
+    expect(policy.allows({ agent: { tools: ['exec'] } }, 'integration_proxy/request')).toBe(true);
+    expect(policy.scopes({ agent: { tools: ['files/search'] } })).toEqual(['files/search']);
+    expect(policy.allows({ agent: { tools: ['files/search'] } }, 'integration_proxy/request')).toBe(false);
+  });
 });
