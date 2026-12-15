@@ -123,6 +123,23 @@ export interface BrokerAgentIntegrationMetadataRequest {
   accountId?: string;
 }
 
+/** Exact-account presence projection; stored values never leave Vault. */
+export interface BrokerIntegrationPresenceResponse {
+  integrationId: string;
+  accounts: Array<{
+    accountId: string;
+    /** Stored property name -> non-empty-value presence. */
+    properties: Record<string, boolean>;
+  }>;
+}
+
+/** Presence read bound to a verified agent and one exact integration account. */
+export interface BrokerAgentIntegrationPresenceRequest {
+  claims: BrokerClaims;
+  accountId: string;
+  excludedPropertyNames?: string[];
+}
+
 /**
  * A one-use payload encrypted for a browser renderer. The raw website login is
  * never part of the broker response; only the page holding the private key can

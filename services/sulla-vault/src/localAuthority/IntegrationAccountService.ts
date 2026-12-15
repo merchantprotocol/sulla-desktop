@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 
 import type { VaultItemPlaintext } from '@sulla/vault-crypto';
 
-import type { BrokerClaims, BrokerIntegrationAccountImportRequest, BrokerOAuthAccountRequest } from '../contracts.js';
+import type { BrokerClaims, BrokerIntegrationAccountImportRequest, BrokerIntegrationPresenceResponse, BrokerOAuthAccountRequest } from '../contracts.js';
 import { isNativeOAuthIntegration } from '../oauthPolicy.js';
 import { trustedOriginsForIntegration } from '../operationPolicy.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
@@ -73,6 +73,35 @@ export class IntegrationAccountService {
     }
     const requestingAgentId = typeof claims?.agent_id === 'string' ? claims.agent_id : undefined;
     return this.metadataReader.read(integrationId, accountId, requestingAgentId);
+  }
+
+  async integrationPresenceForAgent(
+    callerId: string,
+    token: string | undefined,
+    claims: BrokerClaims | undefined,
+    integrationId: string,
+    accountId: string,
+    excludedPropertyNames: readonly string[] = [],
+  ): Promise<BrokerIntegrationPresenceResponse> {
+    this.host.requireBrokerIdentity(callerId, token);
+    if (!/^[A-Za-z0-9._-]{1,128}$/.test(integrationId) ||
+      !/^[A-Za-z0-9._-]{1,128}$/.test(accountId)) {
+      throw new LocalVaultError('invalid_operation', 400, 'Agent integration presence reference is invalid.');
+    }
+    const agentId = typeof claims?.agent_id === 'string' ? claims.agent_id : '';
+    if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(agentId)) {
+      throw new LocalVaultError('policy_denied', 403, 'Verified agent identity is required for presence reads.');
+    }
+    const scope = claims?.credential_scope as unknown;
+    if (!scope || typeof scope !== 'object' || Array.isArray(scope)) {
+      throw new LocalVaultError('policy_denied', 403, 'Verified exact-account scope is required for presence reads.');
+    }
+    const scopeFields = scope as Record<string, unknown>;
+    if (scopeFields.integration_id !== integrationId || scopeFields.account_id !== accountId ||
+      Object.keys(scopeFields).some(key => key !== 'integration_id' && key !== 'account_id')) {
+      throw new LocalVaultError('policy_denied', 403, 'Verified account scope does not match this presence read.');
+    }
+    return this.metadataReader.readPresence(integrationId, accountId, agentId, excludedPropertyNames);
   }
 
   async setActiveIntegrationAccount(
