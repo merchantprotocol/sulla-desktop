@@ -136,7 +136,9 @@ qualification. A mock cannot turn a pilot into a qualification result.
 - **candidate**: `MultiDomainRecallEngine` reading through
   `MultiDomainObservationRecallSource`, which serves the eight domains as
   separate partitions of current revisions of active observations (the same
-  rows `MultiDomainObservationReadRepository.list` returns). It runs twice,
+  rows `MultiDomainObservationReadRepository.list` returns) through
+  `MultiDomainObservationRecall`: one partition read per request, per-domain
+  watermarks and incremental per-domain change pages. It runs twice,
   lexical-only (default) and dense after an explicit foreground prewarm. The
   separate conversation lookup is a synthetic in-memory
   `AuthorizedConversationSource`.

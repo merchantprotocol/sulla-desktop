@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { MultiDomainObservationReadRepository } from '../../database/repositories/MultiDomainObservationReadRepository';
+import { MultiDomainObservationRecall } from './MultiDomainObservationRecall';
 import { MultiDomainRecallEngine } from './MultiDomainRecallEngine';
 import {
   MultiDomainObservationRecallSource,
@@ -22,19 +23,21 @@ export interface MultiDomainObservationRecallSettings {
 }
 
 /**
- * Builds a read-only recall engine over the multi-domain observation tables.
+ * Builds a read-only recall over the multi-domain observation tables.
  * Nothing in the runtime calls this yet; recall is not wired into the prompt path.
  */
 export class MultiDomainObservationRecallFactory {
   constructor(private readonly reader: MultiDomainObservationRecordReader = new MultiDomainObservationReadRepository()) {}
 
-  create(settings: MultiDomainObservationRecallSettings): MultiDomainRecallEngine {
-    return new MultiDomainRecallEngine(
-      new MultiDomainObservationRecallSource(this.reader, settings.priorityPolicy),
+  create(settings: MultiDomainObservationRecallSettings): MultiDomainObservationRecall {
+    const source = new MultiDomainObservationRecallSource(this.reader, settings.priorityPolicy);
+    const engine = new MultiDomainRecallEngine(
+      source,
       settings.scope,
       settings.embedder,
       settings.conversationSource ?? null,
       settings.options ?? {},
     );
+    return new MultiDomainObservationRecall(engine, source);
   }
 }

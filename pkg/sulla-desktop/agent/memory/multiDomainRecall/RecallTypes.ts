@@ -47,7 +47,10 @@ export interface AuthorizedRecallSnapshot {
   readonly epoch: string;
   /** Complete snapshot cursor. Opaque; compared for equality only. */
   readonly watermark: string;
-  /** Complete authorized candidate set, capped at 256 rows/domain; never silently truncate. */
+  /**
+   * Authorized candidate set, at most 256 rows per domain (the index rejects more). A source that
+   * windows a larger domain must report it to the caller (MultiDomainObservationRecall.windowedDomains).
+   */
   readonly rows: readonly AuthorizedMemoryRecord[];
 }
 

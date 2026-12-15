@@ -23,6 +23,7 @@ import { fileURLToPath } from 'url';
 import { EvidenceContextRenderer, EvidenceMetricScorer, PercentileCalculator } from './orchestrator.mjs';
 import { MultiDomainRecallEngine } from '../../pkg/sulla-desktop/agent/memory/multiDomainRecall/MultiDomainRecallEngine';
 import { MultiDomainObservationRecallSource } from '../../pkg/sulla-desktop/agent/memory/multiDomainRecall/MultiDomainObservationRecallSource';
+import { MultiDomainObservationRecall } from '../../pkg/sulla-desktop/agent/memory/multiDomainRecall/MultiDomainObservationRecall';
 import { RecallText } from '../../pkg/sulla-desktop/agent/memory/multiDomainRecall/RecallText';
 import { MEMORY_DOMAINS } from '../../pkg/sulla-desktop/agent/memory/multiDomainRecall/RecallTypes';
 import type { AuthorizedConversationRecord, AuthorizedConversationSource, ConversationRevisionReference,
@@ -147,7 +148,7 @@ class EvidenceFactory {
 }
 
 class CandidateArm implements RetrievalArm {
-  private engine: MultiDomainRecallEngine | null = null;
+  private engine: MultiDomainObservationRecall | null = null;
 
   constructor(
     readonly name: string,
@@ -158,12 +159,12 @@ class CandidateArm implements RetrievalArm {
     private readonly dense: boolean,
   ) {}
 
-  private build(): MultiDomainRecallEngine {
-    return new MultiDomainRecallEngine(
-      new MultiDomainObservationRecallSource(new SyntheticObservationReader(this.corpus.observations)),
-      SCOPE_KEY, this.embedder, new SyntheticConversationSource(this.corpus.conversations),
+  private build(): MultiDomainObservationRecall {
+    const source = new MultiDomainObservationRecallSource(new SyntheticObservationReader(this.corpus.observations));
+    return new MultiDomainObservationRecall(new MultiDomainRecallEngine(
+      source, SCOPE_KEY, this.embedder, new SyntheticConversationSource(this.corpus.conversations),
       { renderedBudget: this.renderedBudget, sourceEmbedDeadlineMs: 2_000 },
-    );
+    ), source);
   }
 
   async prepare(): Promise<void> {

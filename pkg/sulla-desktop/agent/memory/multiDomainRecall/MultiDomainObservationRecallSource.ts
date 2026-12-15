@@ -13,6 +13,7 @@ import { RecallText } from './RecallText';
 import {
   MEMORY_DOMAINS,
   type AuthorizedCurrentRevisions,
+  type AuthorizedMemoryChange,
   type AuthorizedMemoryRecord,
   type AuthorizedMemorySource,
   type AuthorizedRecallChangePage,
@@ -27,7 +28,12 @@ export const MULTI_DOMAIN_RECALL_ROWS_PER_DOMAIN = 256;
 
 const MAX_STATEMENT_CHARACTERS = 8_000;
 const MAX_SOURCE_ID_CHARACTERS = 128;
+/** AuthorizedRecallIndex rejects a change page longer than this; a bigger delta becomes a full rebuild. */
+const MAX_CHANGES_PER_PAGE = 1_024;
+/** Served snapshots remembered for diffing; the engine only ever asks about the latest one. */
+const MAX_REMEMBERED_SNAPSHOTS = 4;
 const EPOCH_PREFIX = 'mdm-observations:v1';
+const WATERMARK_PREFIX = 'mdm2';
 
 /** Read-only port onto the multi-domain observation tables. MultiDomainObservationReadRepository satisfies it. */
 export interface MultiDomainObservationRecordReader {
@@ -53,39 +59,77 @@ export class NoMultiDomainRecallPriority implements MultiDomainRecallPriorityPol
 export interface MultiDomainRecallPartition {
   readonly domain: MemoryDomain;
   readonly rows: readonly AuthorizedMemoryRecord[];
-  /** True when the domain holds more active observations than the index window keeps. */
+  /** Per-domain watermark: changes only when this domain's visible rows change. */
+  readonly watermark: string;
+  /** True when the domain holds more active observations than the 256-row window keeps. */
   readonly windowed: boolean;
   /** Stored rows skipped because the index would reject their text or provenance. */
   readonly skipped: number;
 }
 
 /**
+ * How one domain moved since the snapshot the index holds:
+ * - unchanged: nothing to send;
+ * - append: only new observations, sent as upserts;
+ * - reset: a row was superseded, archived or pushed out of the window, so that domain's
+ *   departed rows are removed and its replacements upserted. Other domains are untouched.
+ */
+export type MultiDomainRecallDomainChange = 'unchanged' | 'append' | 'reset';
+
+interface ServedSnapshot {
+  readonly watermark: string;
+  readonly partitions: ReadonlyMap<MemoryDomain, MultiDomainRecallPartition>;
+}
+
+/**
  * Feeds the multi-domain recall engine from the multi-domain observation tables.
  *
- * - Reads only: current revisions of active observations, one list query per domain.
- * - Each of the eight domains is read as its own partition, newest-updated first and
- *   capped at the index's 256-row window so one busy domain cannot crowd out the rest.
- * - Storage has no change feed. `changes` re-reads the partitions and answers either
- *   "nothing changed" or "reset", which makes the index rebuild from a fresh snapshot.
- * - Memory is installation-wide (scope 'global'); the caller's scope only versions the epoch.
+ * - Read-only: current revisions of active observations, one list query per domain.
+ * - Each of the eight domains is its own partition, newest-updated first, capped at the
+ *   index's 256-row window. Windowed domains are reported through `windowedDomains` and
+ *   MultiDomainObservationRecall's result; older active rows beyond the window are not recalled.
+ * - The watermark is per domain. `changes` sends an incremental page that touches only the
+ *   domains whose rows changed (see MultiDomainRecallDomainChange); a full rebuild happens only
+ *   for an unknown cursor, a new epoch, or a delta larger than the index accepts.
+ * - Inside `withRequestSnapshot`, every call shares one partition read (8 queries per request).
  */
 export class MultiDomainObservationRecallSource implements AuthorizedMemorySource {
   private lastWindowedDomains: readonly MemoryDomain[] = [];
+  private lastDomainChanges: ReadonlyMap<MemoryDomain, MultiDomainRecallDomainChange> = new Map();
+  private readonly served = new Map<string, ServedSnapshot>();
+  private requestDepth = 0;
+  private requestPartitions: Promise<MultiDomainRecallPartition[]> | null = null;
 
   constructor(
     private readonly reader: MultiDomainObservationRecordReader,
     private readonly priorityPolicy: MultiDomainRecallPriorityPolicy = new NoMultiDomainRecallPriority(),
   ) {}
 
-  /** Domains whose most recent snapshot was cut to the 256-row window (diagnostic, never silent). */
+  /** Domains whose latest read was cut to the 256-row window. */
   get windowedDomains(): readonly MemoryDomain[] {
     return this.lastWindowedDomains;
   }
 
+  /** Per-domain outcome of the latest incremental `changes` page. */
+  get domainChanges(): ReadonlyMap<MemoryDomain, MultiDomainRecallDomainChange> {
+    return this.lastDomainChanges;
+  }
+
+  /** Runs one recall request with a single shared partition read. */
+  async withRequestSnapshot<T>(work: () => Promise<T>): Promise<T> {
+    this.requestDepth++;
+    try {
+      return await work();
+    } finally {
+      this.requestDepth--;
+      if (this.requestDepth === 0) this.requestPartitions = null;
+    }
+  }
+
   async snapshot(scope: RecallScopeKey, signal?: AbortSignal): Promise<AuthorizedRecallSnapshot> {
-    const partitions = await this.readPartitions(signal);
-    const rows = partitions.flatMap(partition => partition.rows);
-    return { epoch: this.epochFor(scope), watermark: this.watermarkFor(rows), rows };
+    const served = this.remember(await this.partitionsForCall(signal));
+    const rows = [...served.partitions.values()].flatMap(partition => partition.rows);
+    return { epoch: this.epochFor(scope), watermark: served.watermark, rows };
   }
 
   async changes(
@@ -94,11 +138,42 @@ export class MultiDomainObservationRecallSource implements AuthorizedMemorySourc
     signal?: AbortSignal,
   ): Promise<AuthorizedRecallChangePage> {
     const epoch = this.epochFor(scope);
-    const current = await this.snapshot(scope, signal);
-    if (request.epoch === epoch && current.watermark === request.after) {
+    const next = this.remember(await this.partitionsForCall(signal));
+    if (request.epoch === epoch && next.watermark === request.after) {
+      this.lastDomainChanges = new Map(MEMORY_DOMAINS.map(domain => [domain, 'unchanged'] as const));
       return { epoch, from: request.after, to: request.after, changes: [] };
     }
-    return { epoch, from: request.after, to: current.watermark, resetRequired: true, changes: [] };
+    const previous = this.served.get(request.after);
+    if (request.epoch !== epoch || !previous) return this.fullReset(epoch, request.after, next.watermark);
+
+    const changes: AuthorizedMemoryChange[] = [];
+    const domainChanges = new Map<MemoryDomain, MultiDomainRecallDomainChange>();
+    const cursor = () => `${ next.watermark }:${ changes.length + 1 }`;
+    for (const domain of MEMORY_DOMAINS) {
+      const before = previous.partitions.get(domain)!;
+      const after = next.partitions.get(domain)!;
+      if (before.watermark === after.watermark) {
+        domainChanges.set(domain, 'unchanged');
+        continue;
+      }
+      const afterById = new Map(after.rows.map(row => [row.id, row]));
+      const beforeById = new Map(before.rows.map(row => [row.id, row]));
+      let reset = false;
+      for (const row of before.rows) {
+        const replacement = afterById.get(row.id);
+        if (replacement && this.sameRow(row, replacement)) continue;
+        reset = true;
+        changes.push({ cursor: cursor(), kind: 'remove', id: row.id, revision: row.revision });
+        if (replacement) changes.push({ cursor: cursor(), kind: 'upsert', row: replacement });
+      }
+      for (const row of after.rows) {
+        if (!beforeById.has(row.id)) changes.push({ cursor: cursor(), kind: 'upsert', row });
+      }
+      domainChanges.set(domain, reset ? 'reset' : 'append');
+    }
+    if (changes.length > MAX_CHANGES_PER_PAGE) return this.fullReset(epoch, request.after, next.watermark);
+    this.lastDomainChanges = domainChanges;
+    return { epoch, from: request.after, to: next.watermark, changes };
   }
 
   async current(
@@ -108,7 +183,8 @@ export class MultiDomainObservationRecallSource implements AuthorizedMemorySourc
   ): Promise<AuthorizedCurrentRevisions> {
     const epoch = this.epochFor(scope);
     if (request.epoch !== epoch) return { epoch, revisions: [] };
-    const visible = new Set((await this.snapshot(scope, signal)).rows.map(row => this.revisionKey(row.id, row.revision)));
+    const visible = new Set((await this.partitionsForCall(signal))
+      .flatMap(partition => partition.rows).map(row => this.revisionKey(row.id, row.revision)));
     return {
       epoch,
       revisions: request.revisions
@@ -117,7 +193,7 @@ export class MultiDomainObservationRecallSource implements AuthorizedMemorySourc
     };
   }
 
-  /** Reads every domain as its own partition. Exposed for diagnostics and the benchmark. */
+  /** Reads every domain as its own partition (always a fresh read). */
   async readPartitions(signal?: AbortSignal): Promise<MultiDomainRecallPartition[]> {
     const partitions: MultiDomainRecallPartition[] = [];
     for (const domain of MEMORY_DOMAINS) {
@@ -141,11 +217,42 @@ export class MultiDomainObservationRecallSource implements AuthorizedMemorySourc
         seen.add(row.id);
         rows.push(row);
       }
-      partitions.push({ domain, rows, windowed: stored.length > MULTI_DOMAIN_RECALL_ROWS_PER_DOMAIN, skipped });
+      partitions.push({
+        domain, rows, watermark: this.domainWatermark(rows),
+        windowed: stored.length > MULTI_DOMAIN_RECALL_ROWS_PER_DOMAIN, skipped,
+      });
     }
     this.throwIfAborted(signal);
     this.lastWindowedDomains = partitions.filter(partition => partition.windowed).map(partition => partition.domain);
     return partitions;
+  }
+
+  private async partitionsForCall(signal?: AbortSignal): Promise<MultiDomainRecallPartition[]> {
+    if (this.requestDepth === 0) return this.readPartitions(signal);
+    if (!this.requestPartitions) {
+      const read = this.readPartitions(signal);
+      this.requestPartitions = read;
+      // A failed or cancelled read must not be reused by the rest of the request.
+      read.catch(() => {
+        if (this.requestPartitions === read) this.requestPartitions = null;
+      });
+    }
+    return this.requestPartitions;
+  }
+
+  private fullReset(epoch: string, from: string, to: string): AuthorizedRecallChangePage {
+    this.lastDomainChanges = new Map(MEMORY_DOMAINS.map(domain => [domain, 'reset'] as const));
+    return { epoch, from, to, resetRequired: true, changes: [] };
+  }
+
+  private remember(partitions: readonly MultiDomainRecallPartition[]): ServedSnapshot {
+    const byDomain = new Map(partitions.map(partition => [partition.domain, partition] as const));
+    const watermark = `${ WATERMARK_PREFIX }:${ MEMORY_DOMAINS.map(domain => byDomain.get(domain)!.watermark).join('.') }`;
+    const snapshot: ServedSnapshot = { watermark, partitions: byDomain };
+    this.served.delete(watermark);
+    this.served.set(watermark, snapshot);
+    while (this.served.size > MAX_REMEMBERED_SNAPSHOTS) this.served.delete(this.served.keys().next().value as string);
+    return snapshot;
   }
 
   private toRecallRow(record: MultiDomainObservationRecord, domain: MemoryDomain): AuthorizedMemoryRecord | null {
@@ -171,6 +278,11 @@ export class MultiDomainObservationRecallSource implements AuthorizedMemorySourc
     return { kind: 'multi-domain-observation', id: record.observationId };
   }
 
+  private sameRow(left: AuthorizedMemoryRecord, right: AuthorizedMemoryRecord): boolean {
+    return left.revision === right.revision && left.priority === right.priority && left.statement === right.statement &&
+      left.occurredAt === right.occurredAt && left.source.kind === right.source.kind && left.source.id === right.source.id;
+  }
+
   private canonicalUtc(value: string): string | null {
     const parsed = Date.parse(value);
     return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
@@ -184,11 +296,11 @@ export class MultiDomainObservationRecallSource implements AuthorizedMemorySourc
     return `${ EPOCH_PREFIX }:${ createHash('sha256').update(JSON.stringify([scope.authEpoch])).digest('hex') }`;
   }
 
-  /** Changes whenever any current revision is added, superseded, archived or reordered. */
-  private watermarkFor(rows: readonly AuthorizedMemoryRecord[]): string {
+  /** Order-independent: a merge that only bumps updated_at does not move the watermark. */
+  private domainWatermark(rows: readonly AuthorizedMemoryRecord[]): string {
     const hash = createHash('sha256');
-    for (const row of rows) hash.update(`${ row.domain }\u0000${ row.id }\u0000${ row.revision }\u0000${ row.priority ? 1 : 0 }\n`);
-    return hash.digest('hex');
+    for (const key of rows.map(row => `${ row.id }\u0000${ row.revision }\u0000${ row.priority ? 1 : 0 }`).sort()) hash.update(`${ key }\n`);
+    return hash.digest('hex').slice(0, 16);
   }
 
   private revisionKey(id: string, revision: string): string {

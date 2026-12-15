@@ -11,6 +11,7 @@ import type {
   MultiDomainObservationRecord,
 } from '../../../memory/MultiDomainObservationContracts';
 import { MultiDomainRecallEngine } from '../../../memory/multiDomainRecall/MultiDomainRecallEngine';
+import { MultiDomainObservationRecall } from '../../../memory/multiDomainRecall/MultiDomainObservationRecall';
 import {
   MultiDomainObservationRecallSource,
   type MultiDomainRecallPriorityPolicy,
@@ -88,6 +89,26 @@ class ContentPriority implements MultiDomainRecallPriorityPolicy {
   isPriority(record: MultiDomainObservationRecord): boolean {
     return record.content.startsWith('URGENT');
   }
+}
+
+/** Deterministic bag-of-words vectors; counts calls so tests can see whether the index kept its vectors. */
+class CountingEmbedder implements RecallEmbedder {
+  readonly modelVersion = 'synthetic-dense';
+  calls = 0;
+
+  embed(text: string): ArrayLike<number> {
+    this.calls++;
+    const vector = new Array(16).fill(0.01);
+    for (const word of text.toLowerCase().match(/[a-z]+/g) ?? []) vector[word.length % 16] += 1;
+    return vector;
+  }
+}
+
+function recallFor(store: SyntheticRows, embedder: RecallEmbedder = new LexicalOnlyEmbedder()) {
+  const reader = new RecordingReader(store);
+  const source = new MultiDomainObservationRecallSource(reader);
+  const engine = new MultiDomainRecallEngine(source, SCOPE, embedder, null, { renderedBudget: 8_000 });
+  return { reader, source, recall: new MultiDomainObservationRecall(engine, source) };
 }
 
 function engineFor(source: MultiDomainObservationRecallSource): MultiDomainRecallEngine {
@@ -179,17 +200,17 @@ describe('MultiDomainObservationRecallSource', () => {
     expect(result.memoryEvidence.map(item => item.id)).toContain(quiet.observationId);
   });
 
-  // risk: availability — a domain larger than the index window must be windowed, not make all recall unavailable.
-  it('windows an oversized domain to the newest 256 rows and stays ready', async () => {
+  // risk: data accuracy — a domain larger than the window is windowed (not unavailable) and the caller is told.
+  it('windows an oversized domain to the newest 256 rows, stays ready and reports it on the result', async () => {
     const store = new SyntheticRows();
     for (let index = 0; index < 300; index++) store.add('agent', `Synthetic agent habit number ${ index }.`);
     const newest = store.add('agent', 'Synthetic agent habit: attach the rollback command.');
-    const source = new MultiDomainObservationRecallSource(new RecordingReader(store));
+    const { source, recall } = recallFor(store);
 
-    const result = await engineFor(source).retrieve('rollback command');
+    const result = await recall.retrieve('rollback command');
 
     expect(result.status).toBe('ready');
-    expect(source.windowedDomains).toEqual(['agent']);
+    expect(result.windowedDomains).toEqual(['agent']);
     expect((await source.snapshot(SCOPE)).rows).toHaveLength(256);
     expect(result.memoryEvidence.map(item => item.id)).toContain(newest.observationId);
   });
@@ -207,20 +228,115 @@ describe('MultiDomainObservationRecallSource', () => {
     expect(withPolicy.rows.map(row => [row.statement.startsWith('URGENT'), row.priority])).toEqual([[false, false], [true, true]]);
   });
 
-  // risk: stale memory — unchanged storage keeps the index; any write forces a rebuild from a fresh snapshot.
-  it('reports no change when nothing was written and a reset after a write', async () => {
+  // risk: availability — a write in one domain must not reset recall for the other seven.
+  it('sends only an upsert for a write in an unrelated domain', async () => {
     const store = new SyntheticRows();
-    store.add('business', 'Synthetic Harrowgate Kites closes its books on day three.');
+    store.add('human', 'The synthetic user prefers teal dashboards.');
     const source = new MultiDomainObservationRecallSource(new RecordingReader(store));
     const snapshot = await source.snapshot(SCOPE);
 
     const unchanged = await source.changes(SCOPE, { epoch: snapshot.epoch, after: snapshot.watermark });
-    store.add('business', 'Synthetic Harrowgate Kites invoices in euros.');
-    const changed = await source.changes(SCOPE, { epoch: snapshot.epoch, after: snapshot.watermark });
+    const written = store.add('world', 'Synthetic Brindle has a teal river.');
+    const page = await source.changes(SCOPE, { epoch: snapshot.epoch, after: snapshot.watermark });
 
     expect(unchanged).toEqual({ epoch: snapshot.epoch, from: snapshot.watermark, to: snapshot.watermark, changes: [] });
-    expect(changed.resetRequired).toBe(true);
-    expect(changed.to).not.toBe(snapshot.watermark);
+    expect(page.resetRequired).toBeUndefined();
+    expect(page.changes.map(change => [change.kind, change.kind === 'upsert' ? change.row.revision : change.id]))
+      .toEqual([['upsert', written.revisionId]]);
+    expect(source.domainChanges.get('human')).toBe('unchanged');
+    expect(source.domainChanges.get('world')).toBe('append');
+  });
+
+  // risk: availability — appending to a domain is incremental; nothing already indexed is removed.
+  it('treats an append in the same domain as upserts only', async () => {
+    const store = new SyntheticRows();
+    store.add('projects', 'Synthetic project Ironfern renamed its checkout service.');
+    const source = new MultiDomainObservationRecallSource(new RecordingReader(store));
+    const snapshot = await source.snapshot(SCOPE);
+    const first = store.add('projects', 'Synthetic project Bluegill ships on Friday.');
+    const second = store.add('projects', 'Synthetic project Saltmarsh launches in March.');
+
+    const page = await source.changes(SCOPE, { epoch: snapshot.epoch, after: snapshot.watermark });
+
+    expect(page.resetRequired).toBeUndefined();
+    expect(page.changes.map(change => change.kind === 'upsert' ? change.row.revision : `remove ${ change.id }`))
+      .toEqual([second.revisionId, first.revisionId]);
+    expect(source.domainChanges.get('projects')).toBe('append');
+  });
+
+  // risk: stale memory — a supersede must replace the old revision, touching only its own domain.
+  it('resets only the superseded row\'s domain', async () => {
+    const store = new SyntheticRows();
+    const human = store.add('human', 'The synthetic standup is at nine.');
+    const project = store.add('projects', 'Synthetic project Bluegill ships on Friday.');
+    store.add('projects', 'Synthetic project Ironfern renamed its checkout service.');
+    const source = new MultiDomainObservationRecallSource(new RecordingReader(store));
+    const snapshot = await source.snapshot(SCOPE);
+    const corrected = store.supersede(project, 'Synthetic project Bluegill ships on Monday.');
+
+    const page = await source.changes(SCOPE, { epoch: snapshot.epoch, after: snapshot.watermark });
+
+    expect(page.resetRequired).toBeUndefined();
+    expect(page.changes.map(change => change.kind === 'upsert' ? ['upsert', change.row.domain, change.row.revision] : ['remove', change.id, change.revision]))
+      .toEqual([['remove', project.observationId, project.revisionId], ['upsert', 'projects', corrected.revisionId]]);
+    expect(page.changes.some(change => change.kind === 'remove' && change.id === human.observationId)).toBe(false);
+    expect(source.domainChanges.get('projects')).toBe('reset');
+    expect(source.domainChanges.get('human')).toBe('unchanged');
+  });
+
+  // risk: stale memory — a row pushed out of the window or archived is removed from that domain only.
+  it('removes rows that leave the window or are archived', async () => {
+    const store = new SyntheticRows();
+    const oldest = store.add('agent', 'Synthetic agent habit number zero.');
+    for (let index = 1; index < 256; index++) store.add('agent', `Synthetic agent habit number ${ index }.`);
+    const archived = store.add('business', 'Synthetic Harrowgate Kites invoices in euros.');
+    const source = new MultiDomainObservationRecallSource(new RecordingReader(store));
+    const snapshot = await source.snapshot(SCOPE);
+    const newest = store.add('agent', 'Synthetic agent habit: attach the rollback command.');
+    store.rows[store.rows.indexOf(archived)] = { ...archived, status: 'archived' };
+
+    const page = await source.changes(SCOPE, { epoch: snapshot.epoch, after: snapshot.watermark });
+
+    expect(page.changes.map(change => change.kind === 'upsert' ? `upsert ${ change.row.id }` : `remove ${ change.id }`)).toEqual([
+      `remove ${ oldest.observationId }`, `upsert ${ newest.observationId }`, `remove ${ archived.observationId }`,
+    ]);
+    expect(source.domainChanges.get('agent')).toBe('reset');
+    expect(source.domainChanges.get('business')).toBe('reset');
+    expect(source.windowedDomains).toEqual(['agent']);
+  });
+
+  // risk: availability — the index keeps its dense vectors across a write in another domain (no full rebuild).
+  it('keeps indexed vectors when an unrelated domain is written', async () => {
+    const store = new SyntheticRows();
+    for (let index = 0; index < 5; index++) store.add('human', `Synthetic human preference number ${ index }.`);
+    const embedder = new CountingEmbedder();
+    const { recall } = recallFor(store, embedder);
+    expect(await recall.prewarmDense(16)).toBe(5);
+    store.add('world', 'Synthetic Brindle has a teal river.');
+
+    const result = await recall.retrieve('synthetic human preference');
+    const callsAfterRetrieve = embedder.calls;
+    const rewarmed = await recall.prewarmDense(16);
+
+    expect(result.status).toBe('ready');
+    expect(rewarmed).toBe(1);
+    expect(embedder.calls - callsAfterRetrieve).toBe(1);
+  });
+
+  // risk: availability — one recall request reads storage once (8 domain queries), not once per call.
+  it('shares one partition read across sync and revalidation in a request', async () => {
+    const store = new SyntheticRows();
+    store.add('human', 'The synthetic standup is at nine.');
+    const { reader, recall } = recallFor(store);
+
+    await recall.retrieve('synthetic standup');
+    const firstRequest = reader.calls.length;
+    store.add('human', 'The synthetic standup notes go to the wiki.');
+    const second = await recall.retrieve('synthetic standup');
+
+    expect(firstRequest).toBe(8);
+    expect(reader.calls.length).toBe(16);
+    expect(second.memoryEvidence).toHaveLength(2);
   });
 
   // risk: availability — a cancelled request must stop reading instead of returning a partial snapshot.
