@@ -53,6 +53,10 @@ class SyntheticClerkVaultHost {
   readonly item: ItemRow;
   readonly parts: LocalAuthorityHost['parts'];
 
+  get itemRepository() {
+    return this.parts.itemRepository;
+  }
+
   constructor(private readonly accessLevel: 'full' | 'metadata' = 'full') {
     const policy = {
       mode: 'agents',
