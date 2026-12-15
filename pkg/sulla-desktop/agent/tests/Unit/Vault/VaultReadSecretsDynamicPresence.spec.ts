@@ -14,9 +14,11 @@ const { service, getFormValues, integrationPresenceForAgent } = vi.hoisted(() =>
         { property: 'llm_access', value: 'metadata' },
         { property: 'agents', value: '["synthetic-authorized-agent"]' },
       ]);
-  const integrationPresenceForAgent = vi.fn(async() => ({
+  const integrationPresenceForAgent = vi.fn(async(claims: { agent_id?: string }) => ({
     integrationId: 'cloudflare',
-    accounts: [{ accountId: 'synthetic-exact', properties: { synthetic_dynamic_token: true } }],
+    accounts: claims.agent_id === 'synthetic-authorized-agent'
+      ? [{ accountId: 'synthetic-exact', properties: { synthetic_dynamic_token: true } }]
+      : [],
   }));
   return {
     getFormValues,
@@ -81,8 +83,8 @@ describe('vault/read_secrets exact-account dynamic field presence', () => {
 
   // Story: Supplemental Vault presence is available only to the verified named caller
   // Asked: 2026-12-14 · Source: Coding Manager brief for PR #3911
-  // Catches: an execution context for another caller being used to obtain the authorized agent's presence projection
-  it('does not request supplemental presence for a caller that does not match the resolved agent', async() => {
+  // Catches: metadata overriding the verified execution-context identity sent to Vault authority
+  it('sends the verified alternate caller identity and receives no authorized projection', async() => {
     const result = await new TestReadSecretsWorker().read(
       { account_type: 'cloudflare', account_id: 'synthetic-exact' },
       'synthetic-other-agent',
@@ -90,6 +92,21 @@ describe('vault/read_secrets exact-account dynamic field presence', () => {
 
     expect(result.successBoolean).toBe(true);
     expect(result.responseString).not.toContain('synthetic_dynamic_token');
+    expect(integrationPresenceForAgent).toHaveBeenCalledWith(
+      expect.objectContaining({ agent_id: 'synthetic-other-agent' }),
+      'cloudflare',
+      'synthetic-exact',
+      expect.arrayContaining(['llm_access']),
+    );
+  });
+
+  // Story: Omitting account_id preserves the legacy default-account credential read
+  // Asked: 2026-12-14 · Source: Coding Manager review of product draft #3929
+  // Catches: supplemental exact-account presence changing the legacy default or making an unscoped broker request
+  it('does not request supplemental presence when account_id is omitted', async() => {
+    const result = await new TestReadSecretsWorker().read({ account_type: 'cloudflare' });
+
+    expect(result.successBoolean).toBe(true);
     expect(integrationPresenceForAgent).not.toHaveBeenCalled();
   });
 
