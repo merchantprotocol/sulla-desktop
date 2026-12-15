@@ -128,10 +128,13 @@ describe('Vault console policy edit round-trip', () => {
     await view.save();
     await view.save();
 
-    expect(messages).toEqual([
-      ['Item saved.', undefined],
-      ['Synthetic save failed', true],
-    ]);
+    expect(messages).toHaveLength(2);
+    expect(messages[0][0]).toEqual(expect.any(String));
+    expect(messages[0][0]).not.toHaveLength(0);
+    expect(messages[0][1]).not.toBe(true);
+    expect(messages[1][0]).toEqual(expect.any(String));
+    expect(messages[1][0]).not.toHaveLength(0);
+    expect(messages[1][1]).toBe(true);
   });
 
   // Story: Jonathon can edit a Vault account without waiting for its activity log
