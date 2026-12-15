@@ -462,7 +462,9 @@ export class AgentNode extends BaseNode {
       // The model diagnostics layer records the provider wait before this
       // catch. Surface it as a durable parked state, not a generic retry hint.
       const quotaWaitPolicy = new QuotaWaitParkingPolicy();
-      const quotaWait = await quotaWaitPolicy.recordRefusal(state, error);
+      const quotaWait = quotaWaitPolicy.hasActiveWaitRefusal(error)
+        ? await quotaWaitPolicy.recordRefusal(state, error)
+        : undefined;
       if (quotaWait) {
         const statusText = quotaWait.statusText;
         const resetTime = statusText.slice(statusText.lastIndexOf(' at ') + 4);

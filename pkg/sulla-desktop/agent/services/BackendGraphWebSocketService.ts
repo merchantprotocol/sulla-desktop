@@ -452,7 +452,7 @@ export class BackendGraphWebSocketService {
       // Only a thread already parked by a real quota refusal pays for this
       // check; every other heartbeat keeps its original ownership timing.
       const heartbeatState = GraphRegistry.get(threadId)?.state;
-      if (heartbeatState && await this.recordedQuotaWait(heartbeatState)) return false;
+      if (heartbeatState?.metadata?.quotaWait && await this.recordedQuotaWait(heartbeatState)) return false;
     }
     // The authority's busy bit is a routing hint, not a dispatch veto. Try the
     // existing owner first; a stale hint falls through to normal wake routing.
@@ -3318,7 +3318,7 @@ export class BackendGraphWebSocketService {
 
       // Heartbeats are disposable while a provider is parked: skip them before
       // appending a synthetic user message or recording a delivered beat.
-      if (heartbeat && await this.recordedQuotaWait(state)) return 'deferred';
+      if (heartbeat && (state.metadata as any).quotaWait && await this.recordedQuotaWait(state)) return 'deferred';
 
       // Notify frontend of the threadId so it can maintain the conversation
       if (isNewThread) {
@@ -3618,7 +3618,7 @@ export class BackendGraphWebSocketService {
         }
       }
 
-      const quotaWait = await this.recordedQuotaWait(state);
+      const quotaWait = (state.metadata as any).quotaWait ? await this.recordedQuotaWait(state) : undefined;
       if (quotaWait) {
         const previous = (state.metadata as any).quotaWaitNotice as { episode?: string } | undefined;
         const episode = this.quotaWaitPolicy!.noticeEpisode(quotaWait, previous?.episode);

@@ -968,7 +968,9 @@ export class SpawnAgentWorker extends BaseTool {
         // worker can schedule any number of waits on the same thread.
         const executeGraph = async() => {
           if (agentExecutionReadiness.active) await agentExecutionReadiness.wait(combined?.signal ?? taskAbortSignal);
-          const quotaWait = await quotaWaitPolicy.checkRecordedWait(subState);
+          const quotaWait = (subState.metadata as any).quotaWait
+            ? await quotaWaitPolicy.checkRecordedWait(subState)
+            : undefined;
           if (quotaWait) {
             await this.appendQuotaWaitNotice(subState, quotaWaitPolicy, quotaWait, Boolean((subState.metadata as any).quotaWaitNotice));
             return subState;

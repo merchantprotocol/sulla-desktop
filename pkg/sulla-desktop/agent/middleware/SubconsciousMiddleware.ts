@@ -245,9 +245,12 @@ export async function runSubconsciousMiddleware(
 
   // Memory and recall calls are secondary model work. Never fan them out on a
   // provider/account that has already asked the primary agent to wait.
-  if (await new QuotaWaitParkingPolicy().check(state)) {
-    console.log('[SubconsciousMiddleware] Skipped — provider quota wait is active');
-    return;
+  const quotaWaitPolicy = new QuotaWaitParkingPolicy();
+  if (quotaWaitPolicy.hasProviderStateForRoute(state)) {
+    if (await quotaWaitPolicy.check(state)) {
+      console.log('[SubconsciousMiddleware] Skipped — provider quota wait is active');
+      return;
+    }
   }
 
   const canSeeOtherAgents = await new AgentAwarenessPolicy({ findBySlug: async slug => (await import('../services/AgentDefinitionService')).agentDefinitionService.findBySlug(slug) }).refreshAgentAwareness(meta, resolveAgentIdentity(state.metadata));

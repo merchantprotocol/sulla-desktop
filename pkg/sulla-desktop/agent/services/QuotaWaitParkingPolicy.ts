@@ -71,9 +71,16 @@ export class QuotaWaitParkingPolicy {
   async check(state: { metadata?: Record<string, unknown> }): Promise<QuotaWaitContext | undefined> {
     const meta = (state.metadata ?? {}) as AgentModelMetadata;
     const providerId = this.providerFor(meta);
-    if (!providerId) return undefined;
+    if (!providerId || !this.gate.hasProviderState(providerId)) return undefined;
     const accountKey = this.accountKeyFor(meta, providerId) ?? await this.resolveActiveAccount(providerId);
     return this.contextFor(providerId, accountKey, this.gate.check(providerId, accountKey));
+  }
+
+  /** Fast empty-gate check so normal secondary work avoids account resolution and an await. */
+  hasProviderStateForRoute(state: { metadata?: Record<string, unknown> }): boolean {
+    const meta = (state.metadata ?? {}) as AgentModelMetadata;
+    const providerId = this.providerFor(meta);
+    return !!providerId && this.gate.hasProviderState(providerId);
   }
 
   /**
@@ -93,6 +100,11 @@ export class QuotaWaitParkingPolicy {
     if (context) context.quiet = refusal.quiet;
     if (!context) this.clearState(state);
     return context;
+  }
+
+  /** Lets callers preserve the synchronous ordinary-error path. */
+  hasActiveWaitRefusal(error: unknown): boolean {
+    return this.activeWaitRefusal(error) !== undefined;
   }
 
   /** Checks only a wait recorded after an actual refusal before admitting a graph turn. */
