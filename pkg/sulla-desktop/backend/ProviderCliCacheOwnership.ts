@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import {
+  PROVIDER_CLI_IDS,
   VERSIONED_PROVIDER_CLI_IDS,
   providerCliContainerSettings,
   type ProviderCliSnapshot,
@@ -197,17 +198,50 @@ export class ProviderCliCacheOwnerResolver {
     }
   }
 
+  private isCompleteSnapshot(snapshot: unknown): snapshot is ProviderCliSnapshot {
+    if (snapshot === null || typeof snapshot !== 'object' || Array.isArray(snapshot)) return false;
+    const snapshotFields = Object.keys(snapshot);
+    if (
+      snapshotFields.length !== PROVIDER_CLI_IDS.length ||
+      snapshotFields.some(provider => !(PROVIDER_CLI_IDS as readonly string[]).includes(provider))
+    ) {
+      return false;
+    }
+    const snapshotRecord = snapshot as Record<string, unknown>;
+    for (const provider of PROVIDER_CLI_IDS) {
+      if (!Object.prototype.hasOwnProperty.call(snapshotRecord, provider)) return false;
+      const selection = snapshotRecord[provider];
+      if (selection === null || typeof selection !== 'object' || Array.isArray(selection)) return false;
+      const selectionRecord = selection as Record<string, unknown>;
+      const selectionFields = Object.keys(selectionRecord);
+      if (selectionRecord.mode === 'image-default') {
+        if (selectionFields.length !== 1 || selectionFields[0] !== 'mode') return false;
+        continue;
+      }
+      if (
+        selectionRecord.mode !== 'versioned' ||
+        !(VERSIONED_PROVIDER_CLI_IDS as readonly string[]).includes(provider) ||
+        selectionFields.length !== 2 ||
+        !selectionFields.includes('mode') ||
+        !selectionFields.includes('version') ||
+        typeof selectionRecord.version !== 'string'
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   private pinnedVersionsFrom(value: unknown): ProviderCliCachePinnedVersion[] | undefined {
     let snapshot: unknown = value;
     if (typeof snapshot === 'string') {
       try { snapshot = JSON.parse(snapshot) } catch { return undefined }
     }
-    // Empty objects are the explicit image-default snapshot. Missing, null,
-    // falsy primitives, arrays, and JSON strings resolving to those values are
-    // not evidence that a durable owner uses no versioned CLI.
-    if (snapshot === null || typeof snapshot !== 'object' || Array.isArray(snapshot)) return undefined;
+    // Only a complete, schema-valid image-default snapshot proves an owner pins no versioned CLI.
+    // Missing, malformed, or contradictory provider selections cannot authorize cache deletion.
+    if (!this.isCompleteSnapshot(snapshot)) return undefined;
     try {
-      return providerCliContainerSettings(snapshot as ProviderCliSnapshot).pinned.map(({ provider, version }) => ({
+      return providerCliContainerSettings(snapshot).pinned.map(({ provider, version }) => ({
         provider,
         version,
       }));
