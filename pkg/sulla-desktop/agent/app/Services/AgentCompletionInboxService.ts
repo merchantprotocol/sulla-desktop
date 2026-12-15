@@ -217,7 +217,8 @@ export class AgentCompletionInboxService extends Service {
    * Hands a claimed completion back after its delivery FAILED. It returns to
    * the inbox (and wakes the idle dispatcher) only after an exponential,
    * capped delay, so a persistent failure cannot become a hot retry loop.
-   * Returns the delay in ms, or -1 when a retry for it is already pending.
+   * Returns the delay in ms, or -1 when a retry is pending or this delivery
+   * no longer owns the claim.
    */
   requeueAfterFailure(channel: string, threadId: string, entry: PendingCompletion): number {
     const key = this.entryKey(entry);
