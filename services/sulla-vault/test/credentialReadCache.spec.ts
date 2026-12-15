@@ -242,6 +242,47 @@ describe('broker credential read cache', () => {
     }
   });
 
+  // Story: Lock, relock, and account/profile switches clear every warm broker credential so a
+  // later request cannot reuse bytes belonging to the prior unlocked lifetime or identity.
+  // Asked: 2026-12-14 · Source: VAULT-CACHE-BRIEF.md safety rules and acceptance C5
+  // Catches: the real broker path retaining a credential row or decrypted value across lifecycle boundaries
+  it('starts a new broker cache lifetime after lock and clears it on profile switch', async() => {
+    const locked = new BrokerCredentialHarness();
+    await locked.execute();
+    await locked.execute();
+    expect(locked.database.acquisitions).toBe(1);
+    expect(locked.decryptions).toBe(1);
+
+    locked.authority.lockProfileSecrets('synthetic-profile');
+    locked.installUnlockedKeys();
+    await locked.execute();
+    expect(locked.database.acquisitions).toBe(2);
+    expect(locked.decryptions).toBe(2);
+
+    const switched = new BrokerCredentialHarness();
+    await switched.execute();
+    expect(switched.authority.credentialReadCache.size).toBeGreaterThan(0);
+    expect(() => switched.authority.assertProfileCurrent('replacement-profile', new ProfileGeneration(1)))
+      .toThrow(/profile changed/i);
+    expect(switched.authority.credentialReadCache.size).toBe(0);
+  });
+
+  // Story: Jonathon can disable memory caching as a rollback while model broker requests keep the
+  // same credential injection and authorization behavior as the uncached path.
+  // Asked: 2026-12-14 · Source: VAULT-CACHE-BRIEF.md safety rules and acceptance C8
+  // Catches: the cache-off switch accidentally retaining model credentials or changing broker output
+  it('uses the uncached broker path on every request when the rollback switch is off', async() => {
+    const harness = new BrokerCredentialHarness(false);
+    await harness.execute();
+    await harness.execute();
+
+    expect(harness.database.acquisitions).toBe(2);
+    expect(harness.decryptions).toBe(2);
+    expect(harness.authority.credentialReadCache.size).toBe(0);
+    expect(harness.upstreamHeaders).toHaveLength(2);
+    expect(harness.upstreamHeaders.map(headers => Boolean(headers.authorization))).toEqual([true, true]);
+  });
+
   it('coalesces concurrent real repository reads and observes transactionally rotated credentials next call', async() => {
     // risk: credential integrity and availability — a burst must share one pool acquisition, and a rotation must not return a cached prior row.
     const harness = new BrokerCredentialHarness();
