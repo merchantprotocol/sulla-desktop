@@ -4,7 +4,7 @@
 
 import { EventEmitter } from 'node:events';
 import type pg from 'pg';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { CredentialReadCache } from '../src/localAuthority/CredentialReadCache.js';
 import { LocalVaultAuthority } from '../src/localAuthority.js';
@@ -142,6 +142,7 @@ class BrokerCredentialHarness {
   };
   decryptions = 0;
   readonly upstreamRequests: Array<{ url: string; method: string; headers: Record<string, string> }> = [];
+  private nextUpstreamGate?: { started(): void; wait: Promise<void> };
 
   constructor(cacheEnabled = true) {
     const session = new VaultProfileSession({ profileId: 'synthetic-profile', generation: new ProfileGeneration(1) }, this.database as unknown as Database);
@@ -164,6 +165,9 @@ class BrokerCredentialHarness {
       }),
       send: async(target: URL, method: string, headers: Record<string, string>) => {
         this.upstreamRequests.push({ url: target.toString(), method, headers: { ...headers } });
+        const gate = this.nextUpstreamGate;
+        this.nextUpstreamGate = undefined;
+        if (gate) { gate.started(); await gate.wait; }
         return { status: 200, headers: {}, body: { ok: true } };
       },
     } as never));
@@ -175,6 +179,15 @@ class BrokerCredentialHarness {
         agentPolicy: this.database.row.agent_policy,
       });
     };
+  }
+
+  holdNextUpstreamResponse(): { started: Promise<void>; release(): void } {
+    let signalStarted!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>(resolve => { signalStarted = resolve; });
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    this.nextUpstreamGate = { started: signalStarted, wait };
+    return { started, release };
   }
 
   async read(host: string | null = null, timeline?: CallTimeline): Promise<ItemRow> {
@@ -191,8 +204,8 @@ class BrokerCredentialHarness {
     (this.authority as unknown as { keys: UnlockedKeys }).keys = keys;
   }
 
-  async execute(): Promise<void> {
-    await this.authority.execute(this.input, 'synthetic-broker', 'synthetic-broker-token-0000000000000000');
+  async execute(signal?: AbortSignal): Promise<void> {
+    await this.authority.execute(this.input, 'synthetic-broker', 'synthetic-broker-token-0000000000000000', undefined, signal);
   }
 }
 
@@ -253,6 +266,73 @@ describe('broker credential read cache', () => {
       await expect(harness.execute()).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
       expect(harness.upstreamRequests).toHaveLength(0);
     }
+  });
+
+  // Story: One model caller cancelling while a shared cold Vault read is in flight must not
+  // cancel that load for another viable caller waiting on the same credential.
+  // Asked: 2026-12-15 · Source: delegated Vault cache completion review, finding M4
+  // Catches: the first caller's AbortSignal poisoning the coalesced load and failing every joiner
+  it('lets a viable coalesced joiner finish when the first cold caller aborts', async() => {
+    const harness = new BrokerCredentialHarness();
+    const readGate = harness.database.holdNextItemRead();
+    const firstController = new AbortController();
+
+    const first = harness.execute(firstController.signal);
+    await readGate.started;
+    const joiner = harness.execute();
+    await Promise.resolve();
+    firstController.abort(new DOMException('Synthetic caller disconnected', 'AbortError'));
+    readGate.release();
+
+    await expect(first).rejects.toMatchObject({ name: 'AbortError' });
+    await expect(joiner).resolves.toBeUndefined();
+    expect(harness.database.acquisitions).toBe(1);
+    expect(harness.decryptions).toBe(1);
+    expect(harness.upstreamRequests).toHaveLength(1);
+  });
+
+  // Story: An unrelated credential-cache invalidation after an outbound request is already on
+  // the wire must not truncate its response or duplicate its audit, while lock and profile
+  // retirement still fence delivery from the same dispatch boundary.
+  // Asked: 2026-12-15 · Source: delegated Vault cache completion review, finding M2
+  // Catches: treating every cache generation change as an in-flight response cancellation, or
+  // removing the authority/profile fences together with that over-broad cache fence
+  it('finishes an already-dispatched response across unrelated cache invalidation but still fences authority retirement', async() => {
+    const unrelated = new BrokerCredentialHarness();
+    const unrelatedGate = unrelated.holdNextUpstreamResponse();
+    const unrelatedAudit = vi.spyOn(unrelated.authority.parts.brokerAudit, 'audit');
+    const unaffected = unrelated.execute();
+    await unrelatedGate.started;
+    unrelated.authority.credentialReadCache.invalidateAll();
+    unrelatedGate.release();
+
+    await expect(unaffected).resolves.toBeUndefined();
+    expect(unrelated.upstreamRequests).toHaveLength(1);
+    expect(unrelatedAudit).toHaveBeenCalledTimes(1);
+
+    const locked = new BrokerCredentialHarness();
+    const lockedGate = locked.holdNextUpstreamResponse();
+    const lockedAudit = vi.spyOn(locked.authority.parts.brokerAudit, 'audit');
+    const fenced = locked.execute();
+    await lockedGate.started;
+    locked.authority.lockNow();
+    lockedGate.release();
+
+    await expect(fenced).rejects.toMatchObject({ code: 'vault_locked', status: 423 });
+    expect(locked.upstreamRequests).toHaveLength(1);
+    expect(lockedAudit).not.toHaveBeenCalled();
+
+    const retiredProfile = new BrokerCredentialHarness();
+    const profileGate = retiredProfile.holdNextUpstreamResponse();
+    const profileAudit = vi.spyOn(retiredProfile.authority.parts.brokerAudit, 'audit');
+    const profileFenced = retiredProfile.execute();
+    await profileGate.started;
+    retiredProfile.authority.vaultRepositories.session.invalidate();
+    profileGate.release();
+
+    await expect(profileFenced).rejects.toThrow(/stale vault profile/i);
+    expect(retiredProfile.upstreamRequests).toHaveLength(1);
+    expect(profileAudit).not.toHaveBeenCalled();
   });
 
   // Story: Lock, relock, and account/profile switches clear every warm broker credential so a
