@@ -2026,11 +2026,17 @@ export class ChatCompletionsServer {
         return res.status(400).json({ success: false, status: 400, error: 'Proxy destination or path is invalid' });
       }
 
+      // Caller-selected authority headers must not override the configured destination.
+      const callerHeaders = Object.fromEntries(Object.entries(extraHeaders ?? {}).filter(([name]) => {
+        const normalized = name.toLowerCase();
+        return normalized !== 'host' && normalized !== ':authority';
+      }));
+
       // Build headers — inject auth credentials without exposing them
       const headers: Record<string, string> = {
         'Content-Type':  'application/json',
         Accept:          'application/json',
-        ...extraHeaders,
+        ...callerHeaders,
       };
 
       // Grok's subscription proxy 426s any request that lacks the grok-cli
