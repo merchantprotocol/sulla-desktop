@@ -57,6 +57,33 @@ describe('ScheduledDispatchReadiness', () => {
     expect(dispatchCount).toBe(1);
   });
 
+  // Story: Jonathon's scheduled workflows time out even when the Files readiness probe itself gets stuck, so the fire stays recoverable
+  // Asked: 2026-12-15 · Source: corrected scheduled Files readiness brief for PR #3844
+  // Catches: an unresolved adapter inspection holding a scheduled fire forever instead of leaving it unclaimed
+  it('times out a hung probe and allows the next recovery attempt', async () => {
+    vi.useFakeTimers();
+    try {
+      let probeCount = 0;
+      const probe: ScheduledDispatchReadinessProbe = {
+        isReady: vi.fn(() => {
+          probeCount += 1;
+          return probeCount === 1 ? new Promise<boolean>(() => {}) : Promise.resolve(true);
+        }),
+      };
+      const readiness = new ScheduledDispatchReadiness(probe, { maxWaitMs: 1_000 });
+
+      const stuckAttempt = readiness.waitUntilReady();
+      const rejection = expect(stuckAttempt).rejects.toBeInstanceOf(ScheduledDispatchReadinessError);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await rejection;
+
+      await expect(readiness.waitUntilReady()).resolves.toBeUndefined();
+      expect(probe.isReady).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   // Story: Jonathon's scheduled workflows remain unclaimed when Sulla Files never becomes ready, so recovery can safely retry them later
   // Asked: 2026-12-15 · Source: scheduled Files readiness brief for PR #3816
   // Catches: dispatch side effects occurring after the readiness deadline or a timed-out fire being treated as claimed
