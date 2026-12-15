@@ -1927,10 +1927,17 @@ export class ChatCompletionsServer {
 
     const configuredOrigin = configured.origin;
     const relativeDestination = new URL(requestPath, configuredOrigin);
-    if (relativeDestination.origin !== configuredOrigin) throw new Error('Proxy path escaped the configured integration origin');
+    if (relativeDestination.origin !== configuredOrigin || relativeDestination.username || relativeDestination.password || relativeDestination.hash) {
+      throw new Error('Proxy path escaped the configured integration origin');
+    }
 
-    const baseUrl = configured.href.replace(/\/+$/, '');
-    const destination = new URL(`${ baseUrl }${ requestPath }`);
+    // Treat the caller value strictly as a slash-form path, never as a URL to
+    // concatenate with the configured base. Keep the configured path prefix
+    // while taking query syntax only from the parsed relative URL.
+    const destination = new URL(configured.href);
+    const configuredPath = configured.pathname.replace(/\/+$/, '');
+    destination.pathname = `${ configuredPath }${ relativeDestination.pathname }`;
+    destination.search = relativeDestination.search;
     if (query) {
       for (const [key, value] of Object.entries(query)) {
         if (value != null) destination.searchParams.set(key, String(value));
