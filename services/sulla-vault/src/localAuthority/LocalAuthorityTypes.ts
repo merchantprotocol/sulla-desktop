@@ -79,6 +79,8 @@ export interface PreparedBrokerRequest {
   maxRequestBytes: number;
   item?:      ItemRow;
   plaintext?: VaultItemPlaintext;
+  /** Ephemeral values actually inserted into the upstream request; never returned or logged. */
+  injectedCredentialValues?: readonly string[];
 }
 
 export interface BrokerStreamSink {
