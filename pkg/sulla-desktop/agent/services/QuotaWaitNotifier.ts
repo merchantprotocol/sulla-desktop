@@ -67,7 +67,7 @@ export class QuotaWaitNotifier {
   async start(): Promise<void> {
     this.disposed = false;
     this.unsubscribe ??= this.gate.onChange(event => {
-      if (event.type === 'blocked') void this.notify(event).catch(error => {
+      if (event.type === 'blocked') void this.notify({ ...event, type: 'blocked' }).catch(error => {
         this.warn('[QuotaWaitNotifier] Could not deliver quota notice; replaying the active waits.', error);
         this.replayNotices();
       });

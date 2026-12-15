@@ -2103,10 +2103,11 @@ export class BackendGraphWebSocketService {
         if (task.threadId) {
           const state = GraphRegistry.get(task.threadId)?.state ?? await loadThreadState(task.threadId).catch(() => undefined);
           if (state) {
-            state.metadata.workerModelRoute = switchedRoute;
-            state.metadata.modelDecision = { requested: { provider: alternative.provider, model: alternative.model, ...(alternative.effort ? { effort: alternative.effort } : {}) }, ran: null, step: 'agent-mapping' };
-            state.metadata.agent = { ...(state.metadata.agent ?? {}), provider: alternative.provider, model: alternative.model, ...(alternative.effort ? { effort: alternative.effort } : {}) };
-            delete state.metadata.modelOverride;
+            const metadata = state.metadata as any;
+            metadata.workerModelRoute = switchedRoute;
+            metadata.modelDecision = { requested: { provider: alternative.provider, model: alternative.model, ...(alternative.effort ? { effort: alternative.effort } : {}) }, ran: null, step: 'agent-mapping' };
+            metadata.agent = { ...(metadata.agent ?? {}), provider: alternative.provider, model: alternative.model, ...(alternative.effort ? { effort: alternative.effort } : {}) };
+            delete metadata.modelOverride;
             await saveThreadState(state);
           }
         }
@@ -2120,7 +2121,7 @@ export class BackendGraphWebSocketService {
       const switchedRoute = route ? await this.quotaRoute(chat.agentId || resolveAgentIdentity(state.metadata), route, alternative).catch(() => undefined) : undefined;
       if (switchedRoute) (state.metadata as any).workerModelRoute = switchedRoute;
       else delete (state.metadata as any).workerModelRoute;
-      state.metadata.agent = { ...(state.metadata.agent ?? {}), provider: alternative.provider, model: alternative.model, ...(alternative.effort ? { effort: alternative.effort } : {}) };
+      (state.metadata as any).agent = { ...((state.metadata as any).agent ?? {}), provider: alternative.provider, model: alternative.model, ...(alternative.effort ? { effort: alternative.effort } : {}) };
       delete (state.metadata as any).modelChoice;
       delete (state.metadata as any).modelOverride;
       await saveThreadState(state);
@@ -3115,7 +3116,7 @@ export class BackendGraphWebSocketService {
         if (gate?.idle) this.heartbeatTurnGates?.delete(threadId);
         waiters.delete(controller);
         if (!waiters.size) this.readinessWaits.delete(key);
-        const pendingQuotaWait = GraphRegistry.get(threadId)?.state.metadata?.quotaWait as { providerId?: unknown; accountRef?: unknown } | undefined;
+        const pendingQuotaWait = (GraphRegistry.get(threadId)?.state.metadata as any)?.quotaWait as { providerId?: unknown; accountRef?: unknown } | undefined;
         if (!heartbeat && typeof pendingQuotaWait?.providerId === 'string') {
           void this.quotaWaitResume?.resumeIfClear(
             pendingQuotaWait.providerId,
