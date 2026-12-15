@@ -51,11 +51,8 @@ class SyntheticClerkVaultHost {
   readonly upstream = new SyntheticClerkUpstream();
   readonly audit: Array<{ actor: string; itemId: string }> = [];
   readonly item: ItemRow;
+  readonly itemRepository: LocalAuthorityHost['itemRepository'];
   readonly parts: LocalAuthorityHost['parts'];
-
-  get itemRepository() {
-    return this.parts.itemRepository;
-  }
 
   constructor(private readonly accessLevel: 'full' | 'metadata' = 'full') {
     const policy = {
@@ -77,12 +74,13 @@ class SyntheticClerkVaultHost {
       revision: 1,
     } as unknown as ItemRow;
 
+    this.itemRepository = {
+      findOwnedIntegrationAccount: async() => ({ rows: [this.item] }),
+    } as unknown as LocalAuthorityHost['itemRepository'];
+
     const host = this as unknown as LocalAuthorityHost;
     this.parts = {
       brokerRequests: new BrokerRequestPreparer(host),
-      itemRepository: {
-        findOwnedIntegrationAccount: async() => ({ rows: [this.item] }),
-      },
       upstream: this.upstream,
       brokerAudit: {
         auditClerkUse: (input: BrokerExecuteRequest, item: ItemRow) => {
