@@ -37,14 +37,14 @@ class SyntheticItemDatabase extends EventEmitter {
       mode: 'agents',
       level: 'autofill',
       agents: ['synthetic-agent'],
-      sites: [],
+      sites: ['api.anthropic.com'],
       expiresAt: null,
       askFirst: false,
       allowServerAgents: false,
     },
     revision: 1,
     item_type: 'login',
-    integration_ref: 'synthetic-integration/synthetic-account',
+    integration_ref: 'anthropic/synthetic-account',
     org_id: null,
     role: null,
     can_use_by_agents: null,
@@ -134,14 +134,14 @@ class BrokerCredentialHarness {
       sub: USER_ID,
       agent_id: 'synthetic-agent',
       pod_id: 'synthetic-pod',
-      credential_scope: { integration_id: 'synthetic-integration', account_id: 'synthetic-account' },
+      credential_scope: { integration_id: 'anthropic', account_id: 'synthetic-account' },
     },
-    ref: { integrationId: 'synthetic-integration', accountId: 'synthetic-account' },
-    injections: [{ target: 'header', name: 'authorization', field: 'api_key', scheme: 'Bearer' }],
-    url: 'https://synthetic.example/execute',
+    ref: { integrationId: 'anthropic', accountId: 'synthetic-account' },
+    injections: [{ target: 'header', name: 'x-api-key', field: 'api_key', scheme: 'raw' }],
+    url: 'https://api.anthropic.com/v1/messages',
   };
   decryptions = 0;
-  readonly upstreamHeaders: Record<string, string>[] = [];
+  readonly upstreamRequests: Array<{ url: string; method: string; headers: Record<string, string> }> = [];
 
   constructor(cacheEnabled = true) {
     const session = new VaultProfileSession({ profileId: 'synthetic-profile', generation: new ProfileGeneration(1) }, this.database as unknown as Database);
@@ -162,8 +162,8 @@ class BrokerCredentialHarness {
       validateTarget: async(raw: string) => Object.assign(new URL(raw), {
         pinnedAddress: '192.0.2.1', pinnedFamily: 4 as const, pinnedAddresses: [{ address: '192.0.2.1', family: 4 as const }],
       }),
-      send: async(_target: URL, _method: string, headers: Record<string, string>) => {
-        this.upstreamHeaders.push({ ...headers });
+      send: async(target: URL, method: string, headers: Record<string, string>) => {
+        this.upstreamRequests.push({ url: target.toString(), method, headers: { ...headers } });
         return { status: 200, headers: {}, body: { ok: true } };
       },
     } as never));
@@ -171,7 +171,7 @@ class BrokerCredentialHarness {
     this.authority.openItemText = async() => {
       this.decryptions++;
       return JSON.stringify({
-        type: 'login', name: 'Synthetic model credential', password: 'synthetic-model-secret',
+        type: 'login', name: 'Synthetic model credential', api_key: 'synthetic-model-secret',
         agentPolicy: this.database.row.agent_policy,
       });
     };
@@ -213,10 +213,23 @@ describe('broker credential read cache', () => {
 
     expect(harness.database.acquisitions).toBe(1);
     expect(harness.decryptions).toBe(1);
-    expect(harness.upstreamHeaders).toHaveLength(10);
-    expect(harness.upstreamHeaders.every(headers => headers.authorization === 'Bearer synthetic-model-secret')).toBe(true);
+    expect(harness.upstreamRequests).toHaveLength(10);
+    expect(harness.upstreamRequests.every(request => request.url === 'https://api.anthropic.com/v1/messages' && request.method === 'POST')).toBe(true);
+    expect(harness.upstreamRequests.every(request => request.headers['x-api-key'] === 'synthetic-model-secret')).toBe(true);
     expect(elapsedMs).toHaveLength(10);
     expect(elapsedMs.every(Number.isFinite)).toBe(true);
+  });
+
+  // Story: Model credentials are sent only to their production-authoritative provider host,
+  // even when an otherwise valid broker request names a legacy synthetic destination.
+  // Asked: 2026-12-15 · Source: delegated broker verification brief (job agent-job-1797324327489-131)
+  // Catches: a provider credential being injected into a host outside its Vault item policy
+  it('denies the legacy synthetic provider URL before credential injection or upstream dispatch', async() => {
+    const harness = new BrokerCredentialHarness();
+    harness.input.url = 'https://synthetic.example/execute';
+
+    await expect(harness.execute()).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+    expect(harness.upstreamRequests).toHaveLength(0);
   });
 
   // Story: Fifty parallel model launches share one cold Vault read/decrypt without exposing the
@@ -229,7 +242,7 @@ describe('broker credential read cache', () => {
 
     expect(burst.database.acquisitions).toBe(1);
     expect(burst.decryptions).toBe(1);
-    expect(burst.upstreamHeaders).toHaveLength(50);
+    expect(burst.upstreamRequests).toHaveLength(50);
 
     for (const enabled of [true, false]) {
       const harness = new BrokerCredentialHarness(enabled);
@@ -238,7 +251,7 @@ describe('broker credential read cache', () => {
         mode: 'only_me', level: 'metadata', agents: [],
       };
       await expect(harness.execute()).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
-      expect(harness.upstreamHeaders).toHaveLength(0);
+      expect(harness.upstreamRequests).toHaveLength(0);
     }
   });
 
@@ -279,8 +292,8 @@ describe('broker credential read cache', () => {
     expect(harness.database.acquisitions).toBe(2);
     expect(harness.decryptions).toBe(2);
     expect(harness.authority.credentialReadCache.size).toBe(0);
-    expect(harness.upstreamHeaders).toHaveLength(2);
-    expect(harness.upstreamHeaders.map(headers => Boolean(headers.authorization))).toEqual([true, true]);
+    expect(harness.upstreamRequests).toHaveLength(2);
+    expect(harness.upstreamRequests.map(request => request.headers['x-api-key'])).toEqual(['synthetic-model-secret', 'synthetic-model-secret']);
   });
 
   it('coalesces concurrent real repository reads and observes transactionally rotated credentials next call', async() => {
