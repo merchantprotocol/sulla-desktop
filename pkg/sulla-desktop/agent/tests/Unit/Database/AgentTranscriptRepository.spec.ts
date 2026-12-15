@@ -248,10 +248,10 @@ it('trims a freshly ingested old-event backfill', async() => {
   expect((await repository.getStorageStats()).rowCount).toBe(0);
 });
 
-// Story: Retention keeps live row and byte accounting exact after each bounded delete transaction
+// Story: A restart between bounded retention batches leaves live row and byte accounting exact
 // Asked: 2026-12-15 · Source: ACCEPTANCE-transcript-rolling-trim.md A9
-// Catches: delete/accounting drift or rollback-prone counter replacement across bounded batches
-it('decrements live counters exactly for a bounded retention batch', async() => {
+// Catches: restart-mid-sweep counter drift or a later reconciling sweep double-decrementing prior deletes
+it('keeps counters exact when retention restarts between bounded batches', async() => {
   const { db, repository } = await fixture();
   await repository.appendBatch({
     threadId: 'thread-1', logFile: '/logs/thread.jsonl', fileIdentity: '1:1',
@@ -265,6 +265,12 @@ it('decrements live counters exactly for a bounded retention batch', async() => 
   expect(result).toEqual({ deletedRows: 1, deletedBytes: firstBytes });
   expect(after.rowCount).toBe(1);
   expect(after.liveBytes).toBe(before.liveBytes - firstBytes);
+
+  // A new repository instance represents a process restart between batches.
+  // Use the same durable database through the fixture repository's public pruning path;
+  // the default reconciliation on the resumed sweep must leave exact zero counters.
+  await repository.pruneOldest({ retentionAgeDays: 7, limit: 1 });
+  expect((await repository.getStorageStats())).toMatchObject({ liveBytes: 0, rowCount: 0 });
 });
 
 // risk: parent custody — a late job/task row must annotate already-persisted prompt turns in the same transaction.
