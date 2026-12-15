@@ -66,6 +66,8 @@ export class ProviderQuotaGate {
   private readonly accountKeys = new Map<string, string>();
   /** Keys whose current wait has been announced with 'blocked' and not yet 'cleared'. */
   private readonly announced = new Set<string>();
+  /** Compact refusal diagnostics are coalesced across every caller using this process-wide gate. */
+  private readonly lastRefusalLogAt = new Map<string, number>();
   private readonly listeners = new Set<QuotaGateListener>();
   private timerHandle: QuotaGateTimerHandle | undefined;
   private initializing: Promise<void> | undefined;
@@ -96,9 +98,11 @@ export class ProviderQuotaGate {
   check(providerId: string, accountKey?: string): QuotaGateDecision {
     this.sweep();
     const now = this.clock.now();
+    const provider = this.keys.normalizeProvider(providerId);
     const accountRef = this.keys.accountRef(accountKey);
-    const candidates = [this.entries.get(this.keys.key(providerId))];
-    if (accountRef) candidates.push(this.entries.get(this.keys.key(providerId, accountRef)));
+    const candidates = accountRef
+      ? [this.entries.get(this.keys.key(provider, accountRef)), this.entries.get(this.keys.key(provider))]
+      : [...this.entries.values()].filter(entry => this.keys.normalizeProvider(entry.providerId) === provider);
     const active = candidates
       .filter((entry): entry is QuotaGateEntry => !!entry && entry.untilMs > now)
       .sort((left, right) => right.untilMs - left.untilMs)[0];
@@ -111,6 +115,16 @@ export class ProviderQuotaGate {
       providerId: active.providerId,
       ...(accountKey?.trim() ? { accountKey } : {}),
     };
+  }
+
+  /** Allow at most one blocked-run diagnostic per provider per minute. */
+  shouldLogRefusal(providerId: string): boolean {
+    const key = this.keys.normalizeProvider(providerId);
+    const now = this.clock.now();
+    const last = this.lastRefusalLogAt.get(key);
+    if (last !== undefined && now - last < 60_000) return false;
+    this.lastRefusalLogAt.set(key, now);
+    return true;
   }
 
   /**

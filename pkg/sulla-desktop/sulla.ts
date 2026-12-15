@@ -39,13 +39,29 @@ import { SullaStartup } from '@pkg/main/startup/SullaStartup';
 /** The one startup composition root; constructing it does no work. */
 const sullaStartup = new SullaStartup();
 
+/** Restores the provider/account gate before any model or automatic-agent work can start. */
+class ProviderQuotaGateStartup {
+  async initialize(): Promise<void> {
+    try {
+      const { ProviderQuotaGateHolder } = await import('@pkg/agent/languagemodels/quota/ProviderQuotaGateHolder');
+      const { SullaSettingsQuotaGateStore } = await import('@pkg/agent/languagemodels/quota/SullaSettingsQuotaGateStore');
+      await ProviderQuotaGateHolder.configure({ store: new SullaSettingsQuotaGateStore() }).init();
+    } catch (error) {
+      console.warn('[ProviderQuotaGate] saved wait initialization failed; continuing with available fallback state', error instanceof Error ? error.name : 'unknown');
+    }
+  }
+}
+
+const providerQuotaGateStartup = new ProviderQuotaGateStartup();
+
 /** Track whether Sulla services were actually started during this session. */
 export function markSullaDockerServicesStarted(): void {
   sullaStartup.dockerServices.markStarted();
 }
 
-export function initiateWindowContext(): Promise<void> {
-  return sullaStartup.windowContext.initialize();
+export async function initiateWindowContext(): Promise<void> {
+  await sullaStartup.windowContext.initialize();
+  await providerQuotaGateStartup.initialize();
 }
 
 /** Hydrate renderer-only state in the background so the agent shell can paint. */
@@ -74,6 +90,7 @@ export function onVaultUnlocked(): Promise<void> {
  * @see sulla-desktop/background.ts
  */
 export async function instantiateSullaStart(assertCurrent?: () => void): Promise<void> {
+  await providerQuotaGateStartup.initialize();
   const { agentExecutionReadiness } = await import('@pkg/agent/services/AgentExecutionReadiness');
   agentExecutionReadiness.activate();
   return sullaStartup.services.start(assertCurrent);

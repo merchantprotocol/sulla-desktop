@@ -14,7 +14,13 @@ import type { QuotaGateEntry } from './QuotaGateTypes';
 
 interface QuotaGateFile {
   version: number;
+  savedAtMs?: number;
   entries: unknown[];
+}
+
+export interface QuotaGateStoreSnapshot {
+  entries: QuotaGateEntry[];
+  savedAtMs?: number;
 }
 
 /**
@@ -36,28 +42,43 @@ export class FileQuotaGateStore implements QuotaGateStore {
   }
 
   async load(): Promise<QuotaGateEntry[]> {
+    return (await this.loadSnapshot()).entries;
+  }
+
+  async loadSnapshot(): Promise<QuotaGateStoreSnapshot> {
     let raw: string;
     try {
       raw = await fs.readFile(this.filePath, 'utf8');
     } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return [];
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return { entries: [] };
       throw error;
     }
     let parsed: Partial<QuotaGateFile>;
     try {
       parsed = JSON.parse(raw);
     } catch {
-      return [];
+      return { entries: [] };
     }
-    if (!parsed || !Array.isArray(parsed.entries)) return [];
-    return parsed.entries
-      .map(entry => this.sanitize(entry))
-      .filter((entry): entry is QuotaGateEntry => entry !== undefined);
+    if (!parsed || !Array.isArray(parsed.entries)) return { entries: [] };
+    const savedAtMs = typeof parsed.savedAtMs === 'number' && Number.isFinite(parsed.savedAtMs) && parsed.savedAtMs >= 0
+      ? parsed.savedAtMs
+      : undefined;
+    return {
+      entries: parsed.entries
+        .map(entry => this.sanitize(entry))
+        .filter((entry): entry is QuotaGateEntry => entry !== undefined),
+      ...(savedAtMs !== undefined ? { savedAtMs } : {}),
+    };
   }
 
   async save(entries: QuotaGateEntry[]): Promise<void> {
+    await this.saveSnapshot(entries, Date.now());
+  }
+
+  async saveSnapshot(entries: QuotaGateEntry[], savedAtMs: number): Promise<void> {
     const body: QuotaGateFile = {
       version: FileQuotaGateStore.VERSION,
+      ...(Number.isFinite(savedAtMs) && savedAtMs >= 0 ? { savedAtMs } : {}),
       entries: entries
         .map(entry => this.sanitize(entry))
         .filter((entry): entry is QuotaGateEntry => entry !== undefined),
