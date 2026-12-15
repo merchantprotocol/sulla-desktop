@@ -1,0 +1,173 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import { describe, expect, it } from 'vitest';
+
+import { WakeAdmission } from './WakeAdmission';
+import type { WakeAdmissionMemoryReading, WakeAdmissionTimers } from './WakeAdmissionTypes';
+
+class ManualTime {
+  now = 0;
+  private sequence = 0;
+  private readonly pending = new Map<number, { at:number; callback:() => void }>();
+
+  readonly timers:WakeAdmissionTimers = {
+    setTimeout: (callback, milliseconds) => {
+      const id = ++this.sequence;
+      this.pending.set(id, { at: this.now + milliseconds, callback });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    },
+    clearTimeout: timer => { this.pending.delete(timer as unknown as number) },
+  };
+
+  async advance(milliseconds:number):Promise<void> {
+    const target = this.now + milliseconds;
+    while (true) {
+      const next = [...this.pending.entries()].sort((left, right) => left[1].at - right[1].at || left[0] - right[0])[0];
+      if (!next || next[1].at > target) break;
+      this.now = next[1].at;
+      this.pending.delete(next[0]);
+      next[1].callback();
+      await settle();
+    }
+    this.now = target;
+    await settle();
+  }
+}
+
+const MiB = 1024 * 1024;
+const ready:WakeAdmissionMemoryReading = { hostAvailableBytes: 1_000 * MiB, guestAvailableBytes: 1_000 * MiB };
+
+async function settle():Promise<void> {
+  for (let index = 0; index < 12; index++) await Promise.resolve();
+}
+
+function harness(probe:() => Promise<WakeAdmissionMemoryReading> = async() => ready) {
+  const time = new ManualTime();
+  const admission = new WakeAdmission({ probe }, {
+    hostMemoryFloorBytes: 500 * MiB,
+    guestMemoryFloorBytes: 500 * MiB,
+    maxPhysicalLaunches: 3,
+    maxAutomaticContainerStartsPerWindow: 2,
+    automaticContainerWindowMs: 10_000,
+    startupProtectionMs: 60_000,
+    wakeProtectionMs: 60_000,
+    memoryProbeIntervalMs: 1_000,
+    memorySampleMaxAgeMs: 1_000,
+  }, { now: () => time.now }, time.timers);
+  return { admission, time };
+}
+
+describe('WakeAdmission requested wake safety', () => {
+  // Story: Jonathon can wake a Mac with 20 stopped agent containers without a restart burst that exhausts memory
+  // Asked: 2026-12-14 · Source: ACCEPTANCE-wake-container-burst.md W1
+  // Catches: more than two automatic container starts in a rolling ten-second window or more than three physical launches at once
+  it('holds the rolling 2-per-10-second rate and the 3-launch concurrency ceiling', async() => {
+    const rate = harness();
+    const starts:number[] = [];
+    const requests = Array.from({ length: 20 }, () => rate.admission.admitStart({ kind: 'container' }, async() => { starts.push(rate.time.now) }));
+    await settle();
+    while (starts.length < 20) await rate.time.advance(10_000);
+    await Promise.all(requests);
+
+    expect(starts).toHaveLength(20);
+    for (let index = 0; index < starts.length; index++) {
+      expect(starts.filter(value => value >= starts[index]! && value < starts[index]! + 10_000).length).toBeLessThanOrEqual(2);
+    }
+
+    const concurrency = harness();
+    let active = 0;
+    let peak = 0;
+    const releases:Array<() => void> = [];
+    const launches = Array.from({ length: 8 }, () => concurrency.admission.admitStart({ kind: 'model-cli' }, () => new Promise<void>(resolve => {
+      active++;
+      peak = Math.max(peak, active);
+      releases.push(() => { active--; resolve() });
+    })));
+    await settle();
+    expect(peak).toBe(3);
+    while (releases.length) {
+      releases.shift()!();
+      await settle();
+    }
+    await Promise.all(launches);
+    expect(peak).toBe(3);
+  });
+
+  // Story: Jonathon's waiting agents do not start containers or model CLIs below either safe memory floor and resume fairly when memory recovers
+  // Asked: 2026-12-14 · Source: ACCEPTANCE-wake-container-burst.md W2
+  // Catches: a launch below the host or guest floor, an absent waiting reason, or reordering peers in the same priority
+  it('blocks below either memory floor, reports memory waiting, then serves human and automatic queues fairly', async() => {
+    let reading:WakeAdmissionMemoryReading = { hostAvailableBytes: 499 * MiB, guestAvailableBytes: 900 * MiB };
+    const { admission, time } = harness(async() => reading);
+    const order:string[] = [];
+    const requests = [
+      admission.admitStart({ kind: 'container' }, async() => { order.push('automatic-1') }),
+      admission.admitStart({ kind: 'model-cli', priority: 'human' }, async() => { order.push('human-1') }),
+      admission.admitStart({ kind: 'container' }, async() => { order.push('automatic-2') }),
+      admission.admitStart({ kind: 'model-cli', priority: 'human' }, async() => { order.push('human-2') }),
+    ];
+    await settle();
+    expect(order).toEqual([]);
+    expect(admission.status()).toMatchObject({ waitingFor: 'memory', queuedLaunches: 4 });
+
+    reading = { hostAvailableBytes: 900 * MiB, guestAvailableBytes: 499 * MiB };
+    await time.advance(1_000);
+    expect(order).toEqual([]);
+
+    reading = ready;
+    await time.advance(1_000);
+    await Promise.all(requests);
+    expect(order).toEqual(['human-1', 'human-2', 'automatic-1', 'automatic-2']);
+  });
+
+  // Story: Jonathon can replay the observed 17-start wake trace and see the fixed scheduler spread it instead of reproducing seven-second overload
+  // Asked: 2026-12-14 · Source: ACCEPTANCE-wake-container-burst.md W5
+  // Catches: the old 17-start-in-7-seconds trace being admitted unchanged after resume
+  it('spreads the old 17-start wake trace across at least eighty seconds', async() => {
+    const { admission, time } = harness();
+    admission.onSuspend();
+    admission.onDarkWake();
+    admission.onResume();
+    admission.onUnlock();
+    const starts:number[] = [];
+    const replay = Array.from({ length: 17 }, () => admission.admitStart({ kind: 'container' }, async() => { starts.push(time.now) }));
+    await settle();
+    while (starts.length < 17) await time.advance(10_000);
+    await Promise.all(replay);
+
+    expect(starts[16]! - starts[0]!).toBeGreaterThanOrEqual(80_000);
+    expect(starts.filter(value => value < starts[0]! + 7_000)).toHaveLength(2);
+  });
+
+  // Story: Jonathon's wake gate rechecks current memory across DarkWake, resume, and unlock instead of launching from a stale generation
+  // Asked: 2026-12-14 · Source: ACCEPTANCE-wake-container-burst.md W1-W3 generation boundary
+  // Catches: an in-flight pre-wake memory result admitting work after a power-generation change
+  it('discards stale probes at DarkWake, resume, and unlock boundaries', async() => {
+    const probes:Array<(reading:WakeAdmissionMemoryReading) => void> = [];
+    const { admission } = harness(() => new Promise(resolve => probes.push(resolve)));
+    const started:string[] = [];
+    const launch = admission.admitStart({ kind: 'model-cli' }, async() => { started.push('started') });
+    await settle();
+    expect(probes).toHaveLength(1);
+
+    admission.onDarkWake();
+    probes.shift()!(ready);
+    await settle();
+    expect(started).toEqual([]);
+
+    admission.onResume();
+    await settle();
+    expect(probes).toHaveLength(1);
+    admission.onUnlock();
+    probes.shift()!(ready);
+    await settle();
+    expect(started).toEqual([]);
+    expect(probes).toHaveLength(1);
+
+    probes.shift()!(ready);
+    await launch;
+    expect(started).toEqual(['started']);
+  });
+});
