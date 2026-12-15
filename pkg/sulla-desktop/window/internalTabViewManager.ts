@@ -5,6 +5,7 @@
 import Electron, { WebContentsView } from 'electron';
 
 import { agentWindowUrl } from './agentWindowUrl';
+import { ChatViewRepainter } from './ChatViewRepainter';
 import { HiddenTabReleaser, type HiddenTabReleaseClock } from '../shared/HiddenTabReleaser';
 import { TAB_OPEN_RENDERER_MARKS, type TabOpenRendererMark } from '../shared/TabOpenTiming';
 import { isChatTabActivitySnapshot, type ChatTabActivitySnapshot } from '../shared/ChatTabActivity';
@@ -49,6 +50,8 @@ export interface InternalTabViewManagerOptions {
   /** How long a window waits for the shell's chrome-ready signal before revealing its tabs anyway. */
   chromeReadyFallbackMs?: number;
   clock?: HiddenTabReleaseClock;
+  /** Repaints chat views after attachment; injectable so tests control the next tick. */
+  chatViewRepainter?: ChatViewRepainter;
 }
 
 /** Owns one isolated Electron renderer for each mounted internal tab. */
@@ -68,6 +71,7 @@ export class InternalTabViewManager {
   private readonly beforeUnloadTimeoutMs: number;
   private readonly chromeReadyFallbackMs: number;
   private readonly tabOpenTelemetry: TabOpenTelemetry;
+  private readonly chatViewRepainter: ChatViewRepainter;
 
   static getInstance(): InternalTabViewManager {
     this.instance ??= new InternalTabViewManager();
@@ -82,6 +86,7 @@ export class InternalTabViewManager {
     };
     this.beforeUnloadTimeoutMs = Math.max(0, options.beforeUnloadTimeoutMs ?? 3_000);
     this.chromeReadyFallbackMs = Math.max(0, options.chromeReadyFallbackMs ?? 3_000);
+    this.chatViewRepainter = options.chatViewRepainter ?? new ChatViewRepainter();
     this.tabOpenTelemetry = new TabOpenTelemetry(line => Logging.sulla.info(line), () => Date.now());
     this.hiddenTabReleaser = new HiddenTabReleaser(this.clock, {
       timeoutMs: options.hiddenTabTimeoutMs,
@@ -311,24 +316,39 @@ export class InternalTabViewManager {
     if (chatView) view.webContents.setBackgroundThrottling(false);
     else view.setVisible(true);
     // Every attach tells the renderer it is visible; a loaded chat view also gets one
-    // post-bounds repaint below.
+    // next-tick repaint below.
     view.webContents.send('internal-tab-view:visibility', true);
     tab.owner.contentView.addChildView(view);
     tab.attached = true;
     if (chatView) view.setVisible(true);
-    view.setBounds(tab.bounds);
+    const lateChatAttach = chatView && this.needsChatRepaint(tab);
+    // A late attach gets nudged bounds here; the repainter restores the true bounds next tick.
+    if (lateChatAttach) this.repaintLateAttachedChatView(tab, view);
+    else view.setBounds(tab.bounds);
     this.tabOpenTelemetry.mark(tab.id, 'attached');
     this.notifyHostLayout(tab, true);
-    if (chatView) this.repaintChatViewWhenReady(tab);
   }
 
-  /** Chat renderers can complete their first layout while detached; repaint only after load and attachment. */
+  /** The view loaded while detached: unchanged bounds and a same-task invalidate may paint nothing. */
+  private repaintLateAttachedChatView(tab: InternalTabView, view: WebContentsView): void {
+    tab.repaintedForAttachment = true;
+    this.chatViewRepainter.attachedAfterLoad({
+      view,
+      bounds:  () => tab.bounds,
+      isShown: () => this.tabs.get(tab.id) === tab && tab.view === view && tab.visible && tab.attached
+        && !tab.releasing && !tab.owner.isDestroyed(),
+    });
+  }
+
+  private needsChatRepaint(tab: InternalTabView): boolean {
+    return this.isReleasableChatTab(tab) && tab.visible && tab.attached && tab.loadFinished
+      && !tab.repaintedForAttachment && !!tab.view && !tab.view.webContents.isDestroyed();
+  }
+
+  /** A chat view attached before its load finished repaints as soon as the load completes. */
   private repaintChatViewWhenReady(tab: InternalTabView): void {
-    const view = tab.view;
-    if (!this.isReleasableChatTab(tab) || !tab.visible || !tab.attached || !tab.loadFinished
-      || tab.repaintedForAttachment || !view || view.webContents.isDestroyed()) return;
-    view.webContents.invalidate();
-    view.webContents.send('internal-tab-view:visibility', true);
+    if (!this.needsChatRepaint(tab) || !tab.view) return;
+    this.chatViewRepainter.loadedWhileAttached(tab.view);
     tab.repaintedForAttachment = true;
   }
 
