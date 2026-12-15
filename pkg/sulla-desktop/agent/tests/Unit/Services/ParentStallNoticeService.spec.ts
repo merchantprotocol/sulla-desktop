@@ -129,8 +129,9 @@ describe('immediate-parent stall delivery', () => {
       ...(change === 'error' ? { failureReason: 'child failed' } : {}) };
     if (change === 'completed' || change === 'error') {
       expect(h.inbox.enqueue('manager-channel', 'middle-task-1', terminal)).toBe(true);
-      expect(await h.current(h.take())).toEqual([terminal]);
-      await h.acknowledgements.acknowledge(terminal);
+      const current = await h.current(h.take());
+      expect(current).toEqual([terminal]);
+      await h.acknowledgements.acknowledge(current[0]);
       expect(h.marks).toEqual(['delivered:child:0']);
     } else expect(await h.current(h.take())).toEqual([]);
   });

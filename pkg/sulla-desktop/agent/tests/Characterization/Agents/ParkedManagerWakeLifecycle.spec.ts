@@ -13,12 +13,14 @@ import { ReturnAgentTabContractWorker } from '../../../tools/chat/return_contrac
 import { CheckAgentJobsWorker } from '../../../tools/agents/check_agent_jobs';
 import { buildSubagentDirectoryContext } from '../../../services/SubagentDirectory';
 
-const { wakeParkedAgent, steerOrchestratorMessageIfBusy } = vi.hoisted(() => ({
+const { wakeParkedAgent, wakeParkedAgentForMessage, steerOrchestratorMessageIfBusy, steerOrchestratorMessageForMessageIfBusy } = vi.hoisted(() => ({
   wakeParkedAgent: vi.fn(async() => undefined),
+  wakeParkedAgentForMessage: vi.fn<(...args: any[]) => Promise<{ disposition: 'woken_now' | 'running_next_step' | 'could_not_wake'; reason?: string }>>(async() => ({ disposition: 'woken_now' })),
   steerOrchestratorMessageIfBusy: vi.fn(() => false),
+  steerOrchestratorMessageForMessageIfBusy: vi.fn(() => undefined),
 }));
 vi.mock('../../../services/BackendGraphWebSocketService', () => ({
-  getBackendGraphWebSocketService: () => ({ wakeParkedAgent, steerOrchestratorMessageIfBusy }),
+  getBackendGraphWebSocketService: () => ({ wakeParkedAgent, wakeParkedAgentForMessage, steerOrchestratorMessageIfBusy, steerOrchestratorMessageForMessageIfBusy }),
 }));
 
 class CheckAgentJobsHarness extends CheckAgentJobsWorker {
@@ -84,6 +86,7 @@ dbDescribe('parked manager wake, replay and restart lifecycle (real Postgres)', 
   afterEach(async() => {
     inbox.clearCompletionInboxes();
     wakeParkedAgent.mockClear();
+    wakeParkedAgentForMessage.mockReset().mockResolvedValue({ disposition: 'woken_now' });
     // Keep the shared migrated schema fast while isolating restart sweeps from
     // running jobs intentionally left behind by earlier lifecycle scenarios.
     await database.query('TRUNCATE TABLE agent_jobs CASCADE');
@@ -505,26 +508,27 @@ dbDescribe('parked manager wake, replay and restart lifecycle (real Postgres)', 
     // already created 'parked' above so both read as parked task targets.
     await registry.parkJobTask(manager.jobId, 0, 1);
 
-    wakeParkedAgent.mockImplementation((async(_channel: string, threadId: string) => {
-      if (threadId === 'wake-e-thread-a') throw new Error(`Thread ${ threadId } is not a parked agent job.`);
-      return true;
-    }) as any);
+    wakeParkedAgentForMessage.mockImplementation(async(_channel: string, threadId: string) => threadId === 'wake-e-thread-a'
+      ? { disposition: 'could_not_wake', reason: `Thread ${ threadId } is not a parked agent job.` }
+      : { disposition: 'woken_now' });
 
     const response = await sendJobMessage({ jobId: manager.jobId, message: 'continue the same goal' });
 
     expect(response.successBoolean).toBe(true);
-    const parsed = JSON.parse(response.responseString!);
-    expect(parsed.deliveredLive).toBe(1);
-    expect(parsed.notWoken).toEqual([{ taskIndex: 0, reason: expect.stringContaining('not a parked agent job') }]);
-    expect(wakeParkedAgent).toHaveBeenCalledTimes(2);
-    expect(wakeParkedAgent).toHaveBeenCalledWith('sulla-desktop', 'wake-e-thread-b', 'continue the same goal', 'coding-manager', expect.objectContaining({ taskIndex: 1 }));
+    expect(response.responseString).toMatch(/woken now/i);
+    expect(response.result).toMatchObject({ outcomes: [
+      { taskIndex: 0, disposition: 'could_not_wake', queued: true, reason: expect.stringContaining('not a parked agent job') },
+      { taskIndex: 1, disposition: 'woken_now', queued: true },
+    ] });
+    expect(wakeParkedAgentForMessage).toHaveBeenCalledTimes(2);
+    expect(wakeParkedAgentForMessage).toHaveBeenCalledWith('sulla-desktop', 'wake-e-thread-b', 'continue the same goal', 'coding-manager', expect.objectContaining({ taskIndex: 1 }));
 
     // The failed target's message is untouched — still pending, job not
     // resurrected or otherwise mutated by the failure.
     expect(await messaging.AgentJobMessagingModel.pendingMessagesForThread('wake-e-thread-a')).toHaveLength(1);
     expect((await registry.getJob(manager.jobId))?.status).toBe('parked');
 
-    wakeParkedAgent.mockImplementation(async() => undefined);
+    wakeParkedAgentForMessage.mockResolvedValue({ disposition: 'woken_now' });
   });
 
   it('f) a multi-task job keeps its still-running sibling claimable for restart recovery even after another task in the same job parks', async() => {
@@ -835,6 +839,62 @@ dbDescribe('parked manager wake, replay and restart lifecycle (real Postgres)', 
       .toEqual(children.map(child => child.jobId).sort());
     expect(await messaging.AgentJobMessagingModel.pendingMessagesForThread(managerThreadId)).toHaveLength(1);
     expect(wakeParkedAgent).toHaveBeenCalledTimes(1);
+  });
+
+  // Story: A parked manager handles ten children finishing together without launching a burst of manager turns or containers
+  // Asked: 2026-12-14 · Source: MESSAGE-WAKE-BRIEF.md W6
+  // Catches: simultaneous durable results being dropped, duplicated, routed to the wrong parent, or requesting one wake per child
+  it('coalesces ten simultaneous durable child completions into one parent wake', async() => {
+    const managerThreadId = 'burst-w6-manager-thread';
+    const manager = await registry.createJob(
+      [{ agentId: 'coding-manager', label: 'manager', prompt: 'own', status: 'running', threadId: managerThreadId, depth: 1 }],
+      'sulla-desktop', 'burst-w6-root-thread',
+    );
+    await registry.parkJobTask(manager.jobId, 0, 10);
+
+    const children = await Promise.all(Array.from({ length: 10 }, async(_, index) => registry.createJob(
+      [{ agentId: 'codex-sol-worker', label: `worker-${ index }`, prompt: 'build', status: 'running', threadId: `burst-w6-child-${ index }`, depth: 2 }],
+      'coding-manager', managerThreadId,
+    )));
+    const results = children.map((child, index) => [{
+      label: `worker-${ index }`, status: 'completed' as const, output: `result-${ index }`, threadId: child.tasks[0].threadId!,
+    }]);
+    await Promise.all(children.map((child, index) => registry.completeJob(child.jobId, results[index])));
+
+    await Promise.all(children.map(async(child, index) =>
+      jobDelivery.deliverJobCompletion(await registry.getJob(child.jobId) as any, results[index])));
+
+    const delivered = inbox.takeAgentCompletions('coding-manager', managerThreadId);
+    expect(delivered).toHaveLength(10);
+    expect(delivered.map(entry => entry.jobId).sort()).toEqual(children.map(child => child.jobId).sort());
+    expect(new Set(delivered.map(entry => entry.results[0].output))).toEqual(new Set(results.map(result => result[0].output)));
+    expect(wakeParkedAgent).toHaveBeenCalledTimes(1);
+  });
+
+  // Story: A parked manager handles ten children finishing together without losing a late result or launching a burst of turns
+  // Asked: 2026-12-14 · Source: MESSAGE-WAKE-BRIEF.md W6
+  // Catches: a completion hint arriving during a failed batch attaching to the old flight and never receiving a retry
+  it('retries a pending completion hint when the active batch fails', async() => {
+    const actual = await vi.importActual<typeof import('../../../services/BackendGraphWebSocketService')>(
+      '../../../services/BackendGraphWebSocketService',
+    );
+    const service = Object.create(actual.BackendGraphWebSocketService.prototype) as any;
+    service.completionWakeFlights = new Map();
+    service.completionWakeSettlements = new Set();
+    service.recoveryAbort = new AbortController();
+    let attempts = 0;
+    service.dispatchCompletionWakeBatch = vi.fn(async() => {
+      attempts++;
+      if (attempts === 1) {
+        void service.handleCompletionWake('coding-manager', 'manager-thread');
+        throw new Error('first batch failed');
+      }
+    });
+
+    await expect(service.handleCompletionWake('coding-manager', 'manager-thread')).resolves.toBeUndefined();
+
+    expect(service.dispatchCompletionWakeBatch).toHaveBeenCalledTimes(2);
+    expect(service.completionWakeFlights).toHaveProperty('size', 0);
   });
 
 });

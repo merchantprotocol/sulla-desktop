@@ -76,8 +76,8 @@ describe('AgentCompletionInboxService', () => {
     const { inbox } = createInbox();
     const notice = completion('job-acknowledged', 0);
     expect(inbox.enqueue('parent', 'thread', notice)).toBe(true);
-    inbox.take('parent', 'thread');
-    inbox.acknowledge(notice);
+    const [claimed] = inbox.take('parent', 'thread');
+    inbox.acknowledge(claimed);
     expect(inbox.enqueue('parent', 'thread', notice)).toBe(false);
     expect(inbox.pendingCount()).toBe(0);
   });
@@ -86,8 +86,17 @@ describe('AgentCompletionInboxService', () => {
     // risk: unbounded memory growth from completed tasks over a long app lifetime.
     const { inbox } = createInbox();
     const oldest = completion('oldest', 0);
-    inbox.acknowledge(oldest);
-    for (let index = 0; index < 2048; index++) inbox.acknowledge(completion(`job-${ index }`, 0));
+    expect(inbox.enqueue('parent', 'thread', oldest)).toBe(true);
+    const [oldestClaim] = inbox.take('parent', 'thread');
+    inbox.acknowledge(oldestClaim);
+    expect(inbox.enqueue('parent', 'thread', oldest)).toBe(false);
+
+    for (let index = 0; index < 2048; index++) {
+      expect(inbox.enqueue('parent', 'thread', completion(`job-${ index }`, 0))).toBe(true);
+      const [claim] = inbox.take('parent', 'thread');
+      inbox.acknowledge(claim);
+    }
+
     expect(inbox.enqueue('parent', 'thread', oldest)).toBe(true);
   });
 
