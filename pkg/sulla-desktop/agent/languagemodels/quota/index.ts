@@ -7,6 +7,9 @@ export { FileQuotaGateStore } from './FileQuotaGateStore';
 export { ProviderQuotaGate } from './ProviderQuotaGate';
 export type { ProviderQuotaGateDeps, QuotaGateLogger } from './ProviderQuotaGate';
 export { ProviderQuotaGateHolder } from './ProviderQuotaGateHolder';
+export { ModelCliQuotaAccountKeyResolver } from './ModelCliQuotaAccountKeyResolver';
+export { ModelCliQuotaGateService } from './ModelCliQuotaGateService';
+export type { ProviderCandidateLike, ProviderQuotaCandidateFilter } from './ModelCliQuotaGateService';
 export { QuotaBackoffPolicy } from './QuotaBackoffPolicy';
 export type { QuotaBackoffOptions } from './QuotaBackoffPolicy';
 export { QuotaFailureClassifier } from './QuotaFailureClassifier';
@@ -20,3 +23,5 @@ export type {
 } from './QuotaGateTypes';
 export { QuotaReasonFormatter } from './QuotaReasonFormatter';
 export type { QuotaReasonFormatterOptions } from './QuotaReasonFormatter';
+export { ProviderQuotaWaitActive, ProviderQuotaWaitRefusalFactory, ProviderRateLimitWaitActive } from './ProviderQuotaWaitActive';
+export { SullaSettingsQuotaGateStore } from './SullaSettingsQuotaGateStore';
