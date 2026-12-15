@@ -25,6 +25,8 @@ export interface VmStorageRetentionPassRequest {
   mutationGuard?: VmStorageMutationGuard;
   /** Most recent typed pressure observation, if an optional source is connected. */
   pressure?: VmStoragePressureAssessment;
+  /** False when the scheduler generation that admitted this pass has been superseded. */
+  isCurrent?: () => boolean;
 }
 
 /**
@@ -44,14 +46,15 @@ export class VmStorageRetentionRunner {
   ) {}
 
   async runPass(settings: VmStorageMaintenanceSettings, request: VmStorageRetentionPassRequest): Promise<VmStorageRetentionPassResult> {
-    const state = await this.state.read();
+    const storedState = await this.state.read();
+    const state = { ...storedState, taskLastRunAt: { ...storedState.taskLastRunAt } };
     const startedAt = new Date(this.now()).toISOString();
     const results: VmRetentionTaskResult[] = [];
     let freed = 0;
 
     for (const task of this.tasks) {
       const started = this.now();
-      if (request.signal?.aborted) {
+      if (request.signal?.aborted || request.isCurrent?.() === false) {
         results.push({ name: task.name, status: 'skipped', bytesFreed: 0, notes: ['cancelled'], durationMs: 0 });
         continue;
       }
@@ -79,7 +82,7 @@ export class VmStorageRetentionRunner {
       }
       try {
         await request.mutationGuard?.assertAllowed();
-        if (request.signal?.aborted) {
+        if (request.signal?.aborted || request.isCurrent?.() === false) {
           results.push({ name: task.name, status: 'skipped', bytesFreed: 0, notes: ['cancelled'], durationMs: this.now() - started });
           continue;
         }
@@ -94,7 +97,7 @@ export class VmStorageRetentionRunner {
         });
         const bytesFreed = Number.isFinite(receipt.bytesFreed) && receipt.bytesFreed > 0 ? Math.trunc(receipt.bytesFreed) : 0;
         results.push({ name: task.name, status: receipt.status, bytesFreed, notes: receipt.notes.slice(0, 40), durationMs: this.now() - started });
-        if (!request.dryRun) {
+        if (!request.dryRun && !request.signal?.aborted && request.isCurrent?.() !== false) {
           freed += bytesFreed;
           if (receipt.status === 'completed') state.taskLastRunAt[task.name] = this.now();
         }
@@ -119,8 +122,11 @@ export class VmStorageRetentionRunner {
       totalBytesFreed: request.dryRun ? results.reduce((sum, item) => sum + item.bytesFreed, 0) : freed,
       tasks: results,
     };
-    state.lastRun = result;
-    try { await this.state.write(state) } catch (error) { this.logger.warn(`VM storage retention state write failed: ${ this.reason(error) }`) }
+    // Dry-runs and superseded generations never commit runner state.
+    if (!request.dryRun && !request.signal?.aborted && request.isCurrent?.() !== false) {
+      state.lastRun = result;
+      try { await this.state.write(state) } catch (error) { this.logger.warn(`VM storage retention state write failed: ${ this.reason(error) }`) }
+    }
     this.logger.info(this.summaryLine(result));
     return result;
   }
