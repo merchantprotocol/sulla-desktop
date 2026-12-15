@@ -3,14 +3,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { EventEmitter } from 'node:events';
+import type { ClientRequest, IncomingMessage } from 'node:http';
+import { Readable } from 'node:stream';
 import type pg from 'pg';
 import { describe, expect, it, vi } from 'vitest';
 
 import { CredentialReadCache } from '../src/localAuthority/CredentialReadCache.js';
 import { LocalVaultAuthority } from '../src/localAuthority.js';
+import { LocalVaultError } from '../src/localAuthority/LocalVaultError.js';
 import type { BrokerExecuteRequest } from '../src/contracts.js';
 import type { Database } from '../src/db.js';
-import type { ItemRow, UnlockedKeys } from '../src/localAuthority/LocalAuthorityTypes.js';
+import type { BrokerStreamSink, ItemRow, UnlockedKeys } from '../src/localAuthority/LocalAuthorityTypes.js';
 import { CallTimeline, VaultCallMetrics } from '../src/observability/CallTimeline.js';
 import { ProfileGeneration } from '@sulla/vault-profiles';
 import { VaultProfileSession } from '../src/profiles/VaultProfileSession.js';
@@ -141,6 +144,10 @@ class BrokerCredentialHarness {
     url: 'https://api.anthropic.com/v1/messages',
   };
   decryptions = 0;
+  upstreamAttempts = 0;
+  /** Runs before each upstream attempt's guard, so a test can change Vault state at that boundary. */
+  onUpstreamAttempt?: (attempt: { index: number; beforeAttempt(): void; signal?: AbortSignal }) => void | Promise<void>;
+  readonly forwardedBodies: string[] = [];
   readonly upstreamRequests: Array<{ url: string; method: string; headers: Record<string, string> }> = [];
   private nextUpstreamGate?: { started(): void; wait: Promise<void> };
 
@@ -163,12 +170,50 @@ class BrokerCredentialHarness {
       validateTarget: async(raw: string) => Object.assign(new URL(raw), {
         pinnedAddress: '192.0.2.1', pinnedFamily: 4 as const, pinnedAddresses: [{ address: '192.0.2.1', family: 4 as const }],
       }),
-      send: async(target: URL, method: string, headers: Record<string, string>) => {
+      send: async(
+        target: URL, method: string, headers: Record<string, string>, _body: unknown, _responseType: unknown,
+        _generation: unknown, _maxRequestBytes: unknown, _timeline: unknown, signal?: AbortSignal, _allowRetry?: unknown,
+        beforeAttempt?: () => void,
+      ) => {
+        // Like the real upstream client: the per-attempt guard runs before any request exists.
+        await this.onUpstreamAttempt?.({ index: this.upstreamAttempts++, beforeAttempt: beforeAttempt ?? (() => undefined), signal });
+        beforeAttempt?.();
         this.upstreamRequests.push({ url: target.toString(), method, headers: { ...headers } });
         const gate = this.nextUpstreamGate;
         this.nextUpstreamGate = undefined;
         if (gate) { gate.started(); await gate.wait; }
         return { status: 200, headers: {}, body: { ok: true } };
+      },
+      openUpstream: (
+        target: URL,
+        options: { method: string; headers: Record<string, string>; payloadStream?: Readable; beforeAttempt?: () => void },
+        hooks: {
+          onRequest(request: ClientRequest): void;
+          onResponse(request: ClientRequest, response: IncomingMessage): void;
+          onError(request: ClientRequest | undefined, error: Error): void;
+        },
+      ) => {
+        void (async() => {
+          try {
+            await this.onUpstreamAttempt?.({ index: this.upstreamAttempts++, beforeAttempt: options.beforeAttempt ?? (() => undefined) });
+            options.beforeAttempt?.();
+          } catch (error) {
+            hooks.onError(undefined, error as Error);
+            return;
+          }
+          this.upstreamRequests.push({ url: target.toString(), method: options.method, headers: { ...options.headers } });
+          if (options.payloadStream) {
+            const chunks: Buffer[] = [];
+            for await (const chunk of options.payloadStream) chunks.push(Buffer.from(chunk as Buffer));
+            this.forwardedBodies.push(Buffer.concat(chunks).toString('utf8'));
+          }
+          const request = Object.assign(new EventEmitter(), { destroyed: false, destroy() { return request; } }) as unknown as ClientRequest;
+          const response = Object.assign(Readable.from([Buffer.from('data: synthetic-ok\n\n')]), {
+            statusCode: 200, headers: { 'content-type': 'text/event-stream' },
+          }) as unknown as IncomingMessage;
+          hooks.onRequest(request);
+          hooks.onResponse(request, response);
+        })();
       },
     } as never));
     this.installUnlockedKeys();
@@ -207,6 +252,24 @@ class BrokerCredentialHarness {
 
   async execute(signal?: AbortSignal): Promise<void> {
     await this.authority.execute(this.input, 'synthetic-broker', 'synthetic-broker-token-0000000000000000', undefined, signal);
+  }
+
+  async executeStream(requestBody?: IncomingMessage): Promise<string> {
+    const output: Buffer[] = [];
+    let ended = false;
+    const sink: BrokerStreamSink = {
+      start: () => undefined,
+      write: chunk => { output.push(Buffer.from(chunk)); return true; },
+      onceDrain: () => undefined,
+      end: () => { ended = true; },
+      destroy: () => undefined,
+      onAbort: () => undefined,
+    };
+    await this.authority.executeStream(
+      { ...this.input, responseType: 'stream' }, 'synthetic-broker', 'synthetic-broker-token-0000000000000000', sink, undefined, requestBody,
+    );
+    if (!ended) throw new Error('Synthetic broker stream did not end');
+    return Buffer.concat(output).toString('utf8');
   }
 
   async waitForUpstreamOrFailure(request: Promise<void>, started: Promise<void>): Promise<void> {
@@ -328,10 +391,11 @@ describe('broker credential read cache', () => {
 
   // Story: An unrelated credential-cache invalidation after an outbound request is already on
   // the wire must not truncate its response or duplicate its audit, while lock and profile
-  // retirement still fence delivery from the same dispatch boundary.
-  // Asked: 2026-12-15 · Source: delegated Vault cache completion review, finding M2
-  // Catches: treating every cache generation change as an in-flight response cancellation, or
-  // removing the authority/profile fences together with that over-broad cache fence
+  // retirement still fence delivery from the same dispatch boundary. A credential that already
+  // left the Vault is still recorded as used even when that fence then refuses delivery (S1).
+  // Asked: 2026-12-15 · Source: delegated Vault cache completion review, findings M2 and S1
+  // Catches: treating every cache generation change as an in-flight response cancellation,
+  // removing the authority/profile fences, or a sent credential missing its use audit row
   it('finishes an already-dispatched response across unrelated cache invalidation but still fences authority retirement', async() => {
     const unrelated = new BrokerCredentialHarness();
     const unrelatedGate = unrelated.holdNextUpstreamResponse();
@@ -355,7 +419,8 @@ describe('broker credential read cache', () => {
 
     await expect(fenced).rejects.toMatchObject({ code: 'vault_locked', status: 423 });
     expect(locked.upstreamRequests).toHaveLength(1);
-    expect(lockedAudit).not.toHaveBeenCalled();
+    expect(lockedAudit).toHaveBeenCalledTimes(1);
+    expect(lockedAudit.mock.calls[0].slice(2)).toEqual([false, null]);
 
     const retiredProfile = new BrokerCredentialHarness();
     const profileGate = retiredProfile.holdNextUpstreamResponse();
@@ -367,7 +432,8 @@ describe('broker credential read cache', () => {
 
     await expect(profileFenced).rejects.toThrow(/stale vault profile/i);
     expect(retiredProfile.upstreamRequests).toHaveLength(1);
-    expect(profileAudit).not.toHaveBeenCalled();
+    expect(profileAudit).toHaveBeenCalledTimes(1);
+    expect(profileAudit.mock.calls[0].slice(2)).toEqual([false, null]);
   });
 
   // Story: Lock, relock, and account/profile switches clear every warm broker credential so a
@@ -726,4 +792,221 @@ describe('broker credential read cache', () => {
     expect(cache.size).toBe(0);
   });
 
+});
+
+const spyBroker = (harness: BrokerCredentialHarness) => ({
+  prepares: vi.spyOn(harness.authority.parts.brokerRequests, 'prepareBrokerRequest'),
+  useAudit: vi.spyOn(harness.authority.parts.brokerAudit, 'audit'),
+  denialAudit: vi.spyOn(harness.authority.parts.brokerAudit, 'auditBrokerDenial'),
+});
+
+const syntheticRequestBody = (text: string) => Object.assign(Readable.from([Buffer.from(text)]), {
+  headers: { 'content-length': String(Buffer.byteLength(text)) },
+}) as unknown as IncomingMessage;
+
+describe('broker pre-dispatch stale credential recovery', () => {
+  // Story: Model launches keep working when an unrelated Vault write invalidates the credential cache
+  // after a request was prepared but before anything was sent, without ever sending a stale credential.
+  // Asked: 2026-12-15 · Source: Vault cache review finding M1; acceptance C1, C3, C7
+  // Catches: model calls failing with 409 stale_credential_cache under ordinary Vault write load
+  it('re-prepares once when the prepared credential goes stale before dispatch and sends exactly once', async() => {
+    const harness = new BrokerCredentialHarness();
+    const brokerRequests = harness.authority.parts.brokerRequests;
+    const prepare = brokerRequests.prepareBrokerRequest.bind(brokerRequests);
+    const { prepares, useAudit, denialAudit } = spyBroker(harness);
+    prepares.mockImplementationOnce(async(...args) => {
+      const prepared = await prepare(...args);
+      harness.authority.credentialReadCache.invalidateAll();
+      return prepared;
+    });
+
+    await expect(harness.execute()).resolves.toBeUndefined();
+    expect(prepares).toHaveBeenCalledTimes(2);
+    expect(harness.upstreamRequests).toHaveLength(1);
+    expect(harness.upstreamRequests[0].headers['x-api-key']).toBe('synthetic-model-secret');
+    expect(useAudit).toHaveBeenCalledTimes(1);
+    expect(denialAudit).not.toHaveBeenCalled();
+  });
+
+  // Story: Same as above, for an invalidation that lands while the upstream client waits to retry a failed connect.
+  // Asked: 2026-12-15 · Source: Vault cache review finding M1; acceptance C3
+  // Catches: a stale retry attempt failing the call instead of re-preparing once from fresh Vault state
+  it('re-prepares once when the cache is invalidated during the connect-retry delay', async() => {
+    const harness = new BrokerCredentialHarness();
+    const { prepares, useAudit } = spyBroker(harness);
+    harness.onUpstreamAttempt = ({ index, beforeAttempt }) => {
+      if (index !== 0) return;
+      beforeAttempt(); // first connect attempt passed the guard, then failed before TLS
+      harness.authority.credentialReadCache.invalidateAll();
+    };
+
+    await expect(harness.execute()).resolves.toBeUndefined();
+    expect(prepares).toHaveBeenCalledTimes(2);
+    expect(harness.upstreamRequests).toHaveLength(1);
+    expect(useAudit).toHaveBeenCalledTimes(1);
+  });
+
+  // Story: Stale credentials are never sent; a credential that keeps changing fails closed after one re-prepare.
+  // Asked: 2026-12-15 · Source: Vault cache review finding M1; acceptance C3, C4
+  // Catches: unbounded re-prepare loops, or a second stale failure being sent or left unaudited
+  it('fails with 409 and a denial audit when the credential is stale again after the re-prepare', async() => {
+    const harness = new BrokerCredentialHarness();
+    const { prepares, useAudit, denialAudit } = spyBroker(harness);
+    harness.onUpstreamAttempt = () => { harness.authority.credentialReadCache.invalidateAll(); };
+
+    await expect(harness.execute()).rejects.toMatchObject({ code: 'stale_credential_cache', status: 409 });
+    expect(prepares).toHaveBeenCalledTimes(2);
+    expect(harness.upstreamRequests).toHaveLength(0);
+    expect(useAudit).not.toHaveBeenCalled();
+    expect(denialAudit).toHaveBeenCalledWith(expect.anything(), 'stale_credential_cache');
+  });
+
+  // Story: Lock and Vault profile switches fail closed; the stale recovery never re-prepares under new custody.
+  // Asked: 2026-12-15 · Source: Vault cache review finding M1; acceptance C5
+  // Catches: a re-prepare after lock or profile switch sending a credential the caller no longer has custody of
+  it('fails closed with no second prepare when the Vault locks or switches profile before the re-prepare', async() => {
+    for (const [retire, failure] of [
+      [(harness: BrokerCredentialHarness) => harness.authority.lockNow(), { code: 'vault_locked', status: 423 }],
+      // A profile switch surfaces the existing stale-profile custody error, as the post-dispatch fence does.
+      [(harness: BrokerCredentialHarness) => harness.authority.vaultRepositories.session.invalidate(), { message: 'Stale vault profile' }],
+    ] as const) {
+      const harness = new BrokerCredentialHarness();
+      const { prepares } = spyBroker(harness);
+      harness.onUpstreamAttempt = ({ beforeAttempt }) => {
+        harness.authority.credentialReadCache.invalidateAll();
+        try { beforeAttempt(); } finally { retire(harness); }
+      };
+
+      await expect(harness.execute()).rejects.toMatchObject(failure);
+      expect(prepares).toHaveBeenCalledTimes(1);
+      expect(harness.upstreamRequests).toHaveLength(0);
+    }
+  });
+
+  // Story: Lowering a credential's AI Access takes effect on the very next agent read, even mid-call.
+  // Asked: 2026-12-15 · Source: Vault cache review finding M1; acceptance C6
+  // Catches: the re-prepare reusing the pre-change policy and sending a credential the agent may no longer use
+  it('re-evaluates AI Access on the re-prepare and denies with 403 when it was lowered', async() => {
+    const harness = new BrokerCredentialHarness();
+    const { prepares } = spyBroker(harness);
+    harness.onUpstreamAttempt = ({ index }) => {
+      if (index !== 0) return;
+      harness.database.row = {
+        ...harness.database.row,
+        agent_policy: { mode: 'only_me', level: 'metadata', agents: [], sites: [] } as never,
+        revision: 2,
+      };
+      harness.authority.credentialReadCache.invalidateAll();
+    };
+
+    await expect(harness.execute()).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+    expect(prepares).toHaveBeenCalledTimes(2);
+    expect(harness.upstreamRequests).toHaveLength(0);
+  });
+
+  // Story: Locking the Vault during a cold model-credential fill stops every waiting launch; the bounded
+  // managed reload never turns a lock into a successful read.
+  // Asked: 2026-12-15 · Source: Vault cache review finding M1; acceptance C5
+  // Catches: the managed stale retry reloading under a locked Vault, or a pre-lock fill being cached
+  it('fails every waiter of a cold fill with 423 when the Vault locks mid-fill and caches nothing', async() => {
+    const harness = new BrokerCredentialHarness();
+    const gate = harness.database.holdNextItemRead();
+    const launches = [harness.execute(), harness.execute()];
+    await gate.started;
+    harness.authority.lockNow();
+    gate.release();
+
+    const settled = await Promise.allSettled(launches);
+    expect(settled.map(outcome => outcome.status === 'rejected' && (outcome.reason as LocalVaultError).status)).toEqual([423, 423]);
+    expect(harness.upstreamRequests).toHaveLength(0);
+    const acquisitionsAfterLock = harness.database.acquisitions;
+    harness.installUnlockedKeys();
+    await harness.execute();
+    expect(harness.database.acquisitions).toBe(acquisitionsAfterLock + 1);
+    expect(harness.upstreamRequests).toHaveLength(1);
+  });
+
+  // Story: Launch telemetry reports a launch that waited on another launch's cold fill as joined, not as a warm hit.
+  // Asked: 2026-12-15 · Source: Vault cache review finding M1; acceptance C1 and C7 counters
+  // Catches: joined cold-fill waiters inflating the warm-hit counter used to prove C1/C7
+  it('records a joined cold-fill launch as joined on the call timing line', async() => {
+    const harness = new BrokerCredentialHarness();
+    const lines: string[] = [];
+    const timeline = (id: string) => new CallTimeline(id, false, undefined, new VaultCallMetrics(), line => lines.push(line));
+    const timelines = [timeline('33333333-3333-4333-8333-333333333333'), timeline('44444444-4444-4444-8444-444444444444')];
+    const gate = harness.database.holdNextItemRead();
+    const launches = timelines.map(entry => harness.authority.execute(
+      harness.input, 'synthetic-broker', 'synthetic-broker-token-0000000000000000', entry,
+    ));
+    await gate.started;
+    gate.release();
+    await Promise.all(launches);
+    for (const entry of timelines) entry.finish(200);
+
+    const counters = lines.map(line => JSON.parse(line.replace('[VaultCallTiming] ', '')) as Record<string, number>)
+      .map(line => [line.credentialCacheMiss, line.credentialCacheJoined, line.credentialCacheHit]);
+    expect(counters).toEqual([[1, 0, 0], [0, 1, 0]]);
+  });
+
+  // Story: A credential that may already have left the Vault is never sent a second time.
+  // Asked: 2026-12-15 · Source: Vault cache review finding M1; acceptance C3
+  // Catches: re-preparing (and resending) after dispatch because some later error happens to be stale-coded
+  it('does not re-prepare for a stale error raised after dispatch by anything but the pre-attempt guard', async() => {
+    const harness = new BrokerCredentialHarness();
+    const { prepares } = spyBroker(harness);
+    harness.onUpstreamAttempt = ({ beforeAttempt }) => {
+      beforeAttempt();
+      harness.authority.credentialReadCache.invalidateAll();
+      throw new LocalVaultError('stale_credential_cache', 409, 'Synthetic stale error after dispatch');
+    };
+
+    await expect(harness.execute()).rejects.toMatchObject({ code: 'stale_credential_cache', status: 409 });
+    expect(prepares).toHaveBeenCalledTimes(1);
+    expect(harness.upstreamAttempts).toBe(1);
+  });
+
+  // Story: A caller that hung up never triggers more Vault reads or upstream sends.
+  // Asked: 2026-12-15 · Source: Vault cache review finding M1; acceptance C3
+  // Catches: the stale recovery re-preparing for an aborted call
+  it('does not re-prepare an aborted call', async() => {
+    const harness = new BrokerCredentialHarness();
+    const { prepares } = spyBroker(harness);
+    const controller = new AbortController();
+    harness.onUpstreamAttempt = () => {
+      controller.abort(new LocalVaultError('upstream_failed', 499, 'Broker client disconnected'));
+      harness.authority.credentialReadCache.invalidateAll();
+    };
+
+    await expect(harness.execute(controller.signal)).rejects.toBeDefined();
+    expect(prepares).toHaveBeenCalledTimes(1);
+    expect(harness.upstreamAttempts).toBe(1);
+    expect(harness.upstreamRequests).toHaveLength(0);
+  });
+
+  // Story: Streamed model sessions recover from the same pre-dispatch invalidation and still finish.
+  // Asked: 2026-12-15 · Source: Vault cache review finding M1; acceptance C1, C3
+  // Catches: streamed model calls failing with 409 under Vault write load, or the stream ending early
+  it('re-prepares a stream once after a pre-dispatch stale and relays the full response', async() => {
+    const harness = new BrokerCredentialHarness();
+    const { prepares, useAudit } = spyBroker(harness);
+    harness.onUpstreamAttempt = ({ index }) => { if (index === 0) harness.authority.credentialReadCache.invalidateAll(); };
+
+    await expect(harness.executeStream()).resolves.toBe('data: synthetic-ok\n\n');
+    expect(prepares).toHaveBeenCalledTimes(2);
+    expect(harness.upstreamRequests).toHaveLength(1);
+    expect(useAudit).toHaveBeenCalledTimes(1);
+  });
+
+  // Story: A streamed request body (a prompt or upload) reaches the provider exactly once across the recovery.
+  // Asked: 2026-12-15 · Source: Vault cache review finding M1; acceptance C3
+  // Catches: a re-prepare dropping, truncating, or duplicating the caller's request body
+  it('forwards a streamed request body exactly once across the stream re-prepare', async() => {
+    const harness = new BrokerCredentialHarness();
+    const { prepares } = spyBroker(harness);
+    harness.onUpstreamAttempt = ({ index }) => { if (index === 0) harness.authority.credentialReadCache.invalidateAll(); };
+
+    await expect(harness.executeStream(syntheticRequestBody('{"synthetic":"prompt"}'))).resolves.toBe('data: synthetic-ok\n\n');
+    expect(prepares).toHaveBeenCalledTimes(2);
+    expect(harness.forwardedBodies).toEqual(['{"synthetic":"prompt"}']);
+  });
 });
