@@ -42,7 +42,7 @@ export class WorkflowToolClient {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${ this.token }`,
       },
-      body: JSON.stringify(input),
+      body: JSON.stringify(requestPolicy.forwardedInput),
       // The signal remains active through response.json(), covering both headers and body.
       ...(requestPolicy.fetchOptions ?? {}),
     });

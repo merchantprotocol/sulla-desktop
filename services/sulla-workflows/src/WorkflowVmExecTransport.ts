@@ -17,6 +17,7 @@ export interface WorkflowVmExecFetchOptions {
 
 export interface WorkflowToolRequestPolicy {
   isVmExec: boolean;
+  forwardedInput: unknown;
   fetchOptions?: WorkflowVmExecFetchOptions;
 }
 
@@ -44,8 +45,14 @@ export class WorkflowVmExecTransport {
   requestPolicy(category: string, tool: string, input: unknown, hop: WorkflowVmExecHttpHop): WorkflowToolRequestPolicy {
     // Match the tool API's own request-envelope handling for both wrapped and plain inputs.
     const args = ToolRequestArguments.normalize(input);
-    const isVmExec = category === 'meta' && tool === 'exec' && args.target === 'vm';
-    if (!isVmExec) return { isVmExec: false };
+    const isNativeExec = category === 'meta' && tool === 'exec';
+    // The authenticated workflow tool API runs unbound from agent containers, so
+    // legacy native exec already uses Desktop's guest shell (runInGuest: true).
+    // Make that same effective target explicit for its scoped credential and
+    // transport budget; do not override an explicitly supplied target.
+    const legacyGuestExec = isNativeExec && !Object.hasOwn(args, 'target');
+    const isVmExec = isNativeExec && (args.target === 'vm' || legacyGuestExec);
+    if (!isVmExec) return { isVmExec: false, forwardedInput: input };
 
     const gatewayTimeoutMs = this.gatewayTimeoutMs(args);
     const timeoutMs = hop === 'runner'
@@ -54,6 +61,7 @@ export class WorkflowVmExecTransport {
 
     return {
       isVmExec: true,
+      forwardedInput: legacyGuestExec ? { ...args, target: 'vm' } : input,
       fetchOptions: {
         dispatcher: this.dispatcher,
         redirect:   'error',
@@ -76,7 +84,7 @@ export class WorkflowVmExecTransport {
       }
     }
 
-    // This bounds the HTTP hop, not the tool API's independent ToolDeadlinePolicy deadline.
+    // This bounds the HTTP hop, not the VM command's own execution deadline.
     return Math.max(
       WorkflowVmExecTransport.DEFAULT_TIMEOUT_MS,
       execTimeoutMs + WorkflowVmExecTransport.GATEWAY_HEADROOM_MS,

@@ -31,7 +31,7 @@ export class WorkflowToolGateway {
         'X-Sulla-Workflow-Execution': runner.executionId,
         ...(requestPolicy.isVmExec ? { 'X-Sulla-Workflow-Runner-Credential': runnerCredential } : {}),
       },
-      body:     JSON.stringify(input ?? {}),
+      body:     JSON.stringify(requestPolicy.forwardedInput ?? {}),
       redirect: 'error',
       signal:   fetchOptions?.signal ?? AbortSignal.timeout(WorkflowVmExecTransport.DEFAULT_TIMEOUT_MS),
       ...(fetchOptions ?? {}),
