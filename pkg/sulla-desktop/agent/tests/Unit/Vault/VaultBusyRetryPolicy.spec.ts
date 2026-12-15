@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { describe, expect, it, vi } from 'vitest';
-import { VaultBrokerError } from '../../../../../vault-broker/VaultBrokerError';
-import { VaultBusyRetryPolicy } from '../../../../../vault-broker/VaultBusyRetryPolicy';
+import { VaultBrokerError } from '../../../../vault-broker/VaultBrokerError';
+import { VaultBusyRetryPolicy } from '../../../../vault-broker/VaultBusyRetryPolicy';
 
 describe('VaultBusyRetryPolicy', () => {
   // Story: Vault callers retry only the Vault's explicit typed pre-dispatch busy refusal

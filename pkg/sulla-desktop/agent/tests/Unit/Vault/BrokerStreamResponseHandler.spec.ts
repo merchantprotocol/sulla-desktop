@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { describe, expect, it, vi } from 'vitest';
-import { BrokerStreamResponseHandler } from '../../../../../vault-broker/BrokerStreamResponseHandler';
+import { BrokerStreamResponseHandler } from '../../../../vault-broker/BrokerStreamResponseHandler';
 
 describe('BrokerStreamResponseHandler', () => {
   // Story: An upstream provider cannot impersonate a trusted Vault admission refusal
