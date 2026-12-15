@@ -321,11 +321,11 @@ describe('InternalTabViewManager', () => {
     const instance = manager() as any;
     instance.activate(owner, 'one', 'main', { x: 0, y: 0, width: 20, height: 20 });
     expect(owner.contentView.addChildView).not.toHaveBeenCalled();
-    vi.advanceTimersByTime(5 * 60_000 - 1);
+    vi.advanceTimersByTime(3_000 - 1);
     expect(owner.contentView.addChildView).not.toHaveBeenCalled();
     vi.advanceTimersByTime(1);
     expect(owner.contentView.addChildView).toHaveBeenCalledOnce();
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('startup readiness timed out after 5 minutes'));
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('shell paint signal timed out after 3000 ms'));
     warn.mockRestore();
     vi.useRealTimers();
   });
