@@ -127,10 +127,11 @@ async function createReceiptSweep(root: string, nowMs: number) {
     logger,
     now: () => nowMs,
   });
+  const [listing] = await directories.list();
   const pass = sweeper.beginPass({ dryRun: false, path: 'timer' });
   await pass.sweepOrphans();
 
-  return { receipt: pass.receipt(), logger, directories };
+  return { receipt: pass.receipt(), logger, listing, directories };
 }
 
 afterEach(async() => {
@@ -258,8 +259,7 @@ describe('GuestConversationWorkspaceRemover safety fixture', () => {
   it('keeps a workspace with a deep edit after checkedAt and logs the final recently-modified check', async() => {
     const root = await fixture();
     const { hash, nowMs, workspace, checkedAt } = await createTimedWorkspace(root, true);
-    const { receipt, logger, directories } = await createReceiptSweep(root, nowMs);
-    const [listing] = await directories.list();
+    const { receipt, logger, listing } = await createReceiptSweep(root, nowMs);
 
     expect(listing.newestShallowMtimeMs).toBeGreaterThan(checkedAt);
     expect(listing.newestShallowMtimeMs).toBeLessThan(nowMs - 10 * MINUTE);
@@ -273,8 +273,7 @@ describe('GuestConversationWorkspaceRemover safety fixture', () => {
   it('removes a clean-receipt workspace when only the receipt file and root mtime are newer than checkedAt', async() => {
     const root = await fixture();
     const { hash, nowMs, workspace, checkedAt } = await createTimedWorkspace(root, false);
-    const { receipt, directories } = await createReceiptSweep(root, nowMs);
-    const [listing] = await directories.list();
+    const { receipt, listing } = await createReceiptSweep(root, nowMs);
 
     expect(listing.newestShallowMtimeMs).toBeGreaterThan(checkedAt);
     expect(listing.newestShallowMtimeMs).toBeLessThan(nowMs - 10 * MINUTE);
