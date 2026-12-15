@@ -464,6 +464,7 @@ describe('MUST-FIX 3: repos anywhere in the layer; data without a repo keeps the
 
   // risk: data loss — out is a possible work directory, not a disposable cache outside a discovered repo.
   it('keeps a repo when WorkingDir also contains a loose report under out', async() => {
+    mkdirSync(path.join(fixture.upper, 'workspace', 'out'), { recursive: true });
     writeFileSync(path.join(fixture.upper, 'workspace', 'out', 'report.md'), 'notes outside the repository\n');
 
     const outcome = await fixture.saver().save(target, { failOnExcludedFiles: true });
@@ -596,8 +597,8 @@ describe('SHOULD-FIX: WIP never touches the agent branch, HEAD or index', () => 
     expect(outcome.repos[0].additionalBranches).toContain(branch);
   });
 
-  // risk: data loss — an existing remote ref must not replace the required per-run WIP ref in the save record.
-  it('pushes an unpushed branch to its requested WIP ref even if the same commit exists remotely elsewhere', async() => {
+  // risk: data loss — a local branch tip is accepted only when live GitHub ls-remote verifies that exact commit.
+  it('records an unpushed branch already present at an exact GitHub ref without a redundant WIP push', async() => {
     fixture.git(fixture.checkout, 'switch', '-q', '-c', 'agent/side', 'main');
     writeFileSync(path.join(fixture.checkout, 'side.txt'), 'side branch work\n');
     fixture.git(fixture.checkout, 'add', '.');
@@ -612,8 +613,9 @@ describe('SHOULD-FIX: WIP never touches the agent branch, HEAD or index', () => 
     expect(outcome.ok).toBe(true);
     if (!outcome.ok) return;
     const branch = `${ WIP_BASE }/agent/side`;
-    expect(fixture.remoteHead(branch)).toBe(sideHead);
-    expect(outcome.repos[0].additionalBranches).toContain(branch);
+    expect(fixture.remoteHead('legacy/side')).toBe(sideHead);
+    expect(fixture.remoteHead(branch)).toBe('');
+    expect(outcome.repos[0].additionalBranches).toContain('legacy/side');
   });
 
   // risk: data loss — a side-branch push failure keeps the container instead of reporting a partial save.
@@ -807,7 +809,10 @@ describe('SHOULD-FIX: secret-like and oversized untracked files are never pushed
 
   // risk: secret leak — NUL-delimited path lists must be rejected before converting to the line protocol.
   it('fails closed when an untracked path contains a newline', async() => {
-    writeFileSync(path.join(fixture.checkout, 'bad\nname.md'), 'work whose path cannot be represented safely\n');
+    rmSync(fixture.checkout, { recursive: true, force: true });
+    const externalRepo = path.join(fixture.upper, 'tmp', 'worktrees', 'newline-repo');
+    fixture.cloneTo(externalRepo);
+    writeFileSync(path.join(externalRepo, 'bad\nname.md'), 'work whose path cannot be represented safely\n');
 
     const outcome = await fixture.saver().save(target);
 
@@ -1008,7 +1013,7 @@ describe('Push impossible for stopped/failed work: a verified bundle, staged per
     if (!outcome.ok) return;
     expect(outcome.repos).toEqual([]);
     const [bundle] = outcome.bundles ?? [];
-    expect(bundle).toMatchObject({ relativePath: 'app', branch: WIP_BRANCH, originalBranch: 'agent/stuck', remoteUrl: 'https://github.com/acme/gone.git' });
+    expect(bundle).toMatchObject({ relativePath: 'app', branch: WIP_BRANCH, originalBranch: 'agent/stuck', remoteUrl: 'https://github.com/acme/app.git' });
     expect(bundle.pushFailure).toMatch(/^push failed/);
     expect(bundle.wipCommit).toBe(bundle.head);
     expect(fixture.archivedBundles()).toEqual([bundle.path]);
