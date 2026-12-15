@@ -2135,11 +2135,31 @@ export class BackendGraphWebSocketService {
     this.emitMessage(target.channel, 'assistant_message', { content: message, role: 'assistant', thread_id: target.conversationId, kind: 'notice' });
   }
 
+  /**
+   * Boot-time quota recovery runs only after automatic agent execution is
+   * released and only when there is quota work to recover (a live wait or a
+   * queued chat input). Ordinary boots and heartbeat restarts therefore keep
+   * their original wake timing, and parked tasks still have their own wake
+   * timer as a fallback.
+   */
+  private async reconcileQuotaWaitsAtBoot(): Promise<void> {
+    try {
+      await waitForAutomaticAgentExecution(this.recoveryAbort.signal);
+      const gate = ProviderQuotaGateHolder.shared();
+      await gate.init();
+      const chats = this.quotaWaitChatQueue ??= new QuotaWaitChatQueue(SullaSettingsModel);
+      const hasQuotaWork = gate.activeEntries().length > 0 || (await chats.pending()).length > 0;
+      if (!hasQuotaWork) return;
+      await this.startQuotaWaitHandling();
+      await this.quotaWaitResume?.reconcilePendingWaits();
+    } catch {
+      // Recovery is best effort; the gate still refuses blocked runs at the chokepoint.
+    }
+  }
+
   private initialize(recover = true): void {
     this.parentLifecycleNotices.start();
-    void this.startQuotaWaitHandling()
-      .then(() => this.quotaWaitResume?.reconcilePendingWaits())
-      .catch(() => undefined);
+    void this.reconcileQuotaWaitsAtBoot();
     const subscriptionGeneration = this.decisionAnswerGeneration;
     import('./DecisionService').then(({ decisionService }) => {
       if (subscriptionGeneration !== this.decisionAnswerGeneration) return;
