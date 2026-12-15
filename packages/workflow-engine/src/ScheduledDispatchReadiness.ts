@@ -47,20 +47,29 @@ export class ScheduledDispatchReadiness {
   async waitUntilReady(): Promise<void> {
     if (this.pending) return this.pending;
 
-    const pending = this.pollUntilReady();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let expired = false;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        expired = true;
+        reject(new ScheduledDispatchReadinessError(this.maxWaitMs));
+      }, this.maxWaitMs);
+    });
+    const pending = Promise.race([this.pollUntilReady(() => expired), timeout]);
     this.pending = pending;
     try {
       await pending;
     } finally {
+      if (timer !== undefined) clearTimeout(timer);
       if (this.pending === pending) this.pending = undefined;
     }
   }
 
-  private async pollUntilReady(): Promise<void> {
+  private async pollUntilReady(expired: () => boolean): Promise<void> {
     const deadline = this.now() + this.maxWaitMs;
     let firstProbe = true;
 
-    while (firstProbe || this.now() < deadline) {
+    while (!expired() && (firstProbe || this.now() < deadline)) {
       firstProbe = false;
       let ready = false;
       try {
@@ -69,6 +78,7 @@ export class ScheduledDispatchReadiness {
         // A transient probe failure is still a readiness miss; keep retrying
         // until the same bounded deadline as an explicit not-ready result.
       }
+      if (expired()) break;
       if (ready) return;
 
       const remainingMs = deadline - this.now();
