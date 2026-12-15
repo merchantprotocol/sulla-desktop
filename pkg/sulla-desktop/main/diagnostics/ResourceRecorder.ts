@@ -131,7 +131,7 @@ export class ResourceRecorder {
   private previousFsCounters: { fsRead: number; fsWrite: number } | null = null;
   private wakeProbeAbortController: AbortController | null = null;
   private readonly pendingWakeTriggers = new Set<WakeTrigger>();
-  private getGuestMemoryReader: () => GuestMemoryReader | null = () => null;
+  private guestMemoryReaderGetter: () => GuestMemoryReader | null = () => null;
 
   constructor(
     private readonly app: AppMetricsPort,
@@ -152,7 +152,16 @@ export class ResourceRecorder {
 
   /** Bind the backend service late; the wake recorder is constructed before the backend. */
   setGuestMemoryReaderGetter(getter: () => GuestMemoryReader | null): void {
-    this.getGuestMemoryReader = getter;
+    this.guestMemoryReaderGetter = getter;
+  }
+
+  /** Expose the composed reader to admission callers without exposing background.ts. */
+  getGuestMemoryReader(): GuestMemoryReader | null {
+    try {
+      return this.guestMemoryReaderGetter();
+    } catch {
+      return null;
+    }
   }
 
   adoptEarlyWriteMonitor(monitor: FileWriteMonitor | null, initialUsage: ProcessUsageSnapshot | null): void {
@@ -219,6 +228,7 @@ export class ResourceRecorder {
     this.wakeProbeUntil = 0;
     this.pendingWakeTriggers.clear();
     this.abortWakeProbe();
+    this.invalidateGuestMemory();
     this.clearSampleTimer();
     this.powerMonitor.removeListener('suspend', this.onSuspend);
     this.powerMonitor.removeListener('resume', this.onResume);
@@ -239,6 +249,7 @@ export class ResourceRecorder {
     this.wakeProbeUntil = 0;
     this.pendingWakeTriggers.clear();
     this.abortWakeProbe();
+    this.invalidateGuestMemory();
     this.clearSampleTimer();
   };
 
@@ -246,6 +257,7 @@ export class ResourceRecorder {
     if (!this.started || !this.log) return;
     const now = this.now();
     this.log.write({ event: 'power_event', powerEvent: 'resume' });
+    this.invalidateGuestMemory();
     this.beginBurstWindow(now);
     this.beginWakeProbeWindow(now);
     this.clearSampleTimer();
@@ -260,6 +272,7 @@ export class ResourceRecorder {
     if (!this.started || !this.log) return;
     const now = this.now();
     this.log.write({ event: 'power_event', powerEvent: 'unlock-screen' });
+    this.invalidateGuestMemory();
     this.beginWakeProbeWindow(now);
     this.clearSampleTimer();
     this.requestSample('unlock');
@@ -317,6 +330,10 @@ export class ResourceRecorder {
 
   private abortWakeProbe(): void {
     this.wakeProbeAbortController?.abort();
+  }
+
+  private invalidateGuestMemory(): void {
+    this.getGuestMemoryReader()?.invalidateGuestMemory();
   }
 
   private async captureWakeMemory(): Promise<WakeMemorySnapshot | null> {
