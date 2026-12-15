@@ -1045,8 +1045,10 @@ export class SpawnAgentWorker extends BaseTool {
             await agentWaitProvider.cancel(activityJobId, index);
             const stillBlocked = await quotaWaitPolicy.checkRecordedWait(subState);
             if (stillBlocked) {
-              // The next executeGraph admission check appends one concise note
-              // for this wake before immediately re-parking without a run.
+              // This wake may carry a message for the parked task. Persist the
+              // explanation now because the next loop iteration re-parks
+              // directly and never calls executeGraph.
+              await this.appendQuotaWaitNotice(subState, quotaWaitPolicy, stillBlocked, true);
               continue;
             }
             await containerLifecycle?.resume();
