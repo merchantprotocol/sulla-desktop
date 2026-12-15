@@ -77,8 +77,9 @@ describe('sendJobMessage', () => {
     expect(runtime.wakeParkedAgent).toHaveBeenCalledWith('sulla-desktop', 'parent-thread', expect.any(String), 'manager', expect.objectContaining({ jobMessageId: 'queued-message', jobMessageKind: 'decision' }));
     expect(JSON.parse(response.responseString)).toMatchObject({
       targetedTasks: [0],
-      outcomes: [{ taskIndex: 0, queuedForNextBoundary: true }],
+      messageIdsByTask: [{ taskIndex: 0, id: 'queued-message', threadId: 'parent-thread' }],
     });
+    expect(JSON.parse(response.responseString)).not.toHaveProperty('outcomes');
   });
 
   it('labels an ordinary message as orchestrator even when its text starts with a decision marker', async() => {

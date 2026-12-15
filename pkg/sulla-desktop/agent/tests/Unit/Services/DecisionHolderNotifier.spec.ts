@@ -12,7 +12,7 @@ const record = { id: 'decision-1', conversationId: 'worker-thread', channel: 'su
 
 function delivery(overrides: Partial<DecisionHolderDelivery> = {}): DecisionHolderDelivery {
   return {
-    sendJob: vi.fn(async() => ({ successBoolean: true, responseString: '{"outcomes":[{"taskIndex":2,"disposition":"woken_now","queuedForNextBoundary":true}]}' })),
+    sendJob: vi.fn(async() => ({ successBoolean: true, responseString: '{"messageIdsByTask":[{"taskIndex":2,"id":"decision-message","threadId":"manager-thread"}]}' })),
     enqueueChat: vi.fn(() => true),
     ...overrides,
   };
@@ -37,10 +37,10 @@ describe('DecisionHolderNotifier', () => {
   // Story: A durably queued child decision counts as accepted even when its manager cannot be woken immediately
   // Asked: 2026-12-14 · Source: MESSAGE-WAKE-BRIEF.md W1-W2 decision notifier compatibility
   // Catches: decision routing advancing away from the correct manager because no immediate wake occurred or legacy counters disappeared
-  it('accepts a durably queued decision from the disposition receipt without legacy numeric counters', async() => {
+  it('accepts a durably queued decision from its message id without a wake outcome or legacy numeric counters', async() => {
     const transport = delivery({ sendJob: vi.fn(async() => ({
       successBoolean: true,
-      responseString: '{"outcomes":[{"taskIndex":2,"disposition":"could_not_wake","reason":"provider is rate limited","queuedForNextBoundary":true}]}',
+      responseString: '{"messageIdsByTask":[{"taskIndex":2,"id":"decision-message","threadId":"manager-thread"}]}',
     })) });
     const notifier = new DecisionHolderNotifier(transport);
 
@@ -48,13 +48,13 @@ describe('DecisionHolderNotifier', () => {
     expect(transport.sendJob).toHaveBeenCalledWith(expect.objectContaining({ waitForWake: false, messageKind: 'decision' }));
   });
 
-  // Story: A child decision is not reported accepted when it was neither woken nor durably queued
+  // Story: A child decision is not reported accepted when it was not durably queued
   // Asked: 2026-12-14 · Source: MESSAGE-WAKE-BRIEF.md W3 decision notifier compatibility
-  // Catches: a could-not-wake failure without a durable fallback being mistaken for successful decision delivery
-  it('rejects a decision receipt that could not wake or retain the message', async() => {
+  // Catches: a nominally successful nonblocking send with no durable message id being mistaken for accepted delivery
+  it('rejects a nonblocking decision receipt with no queued message id', async() => {
     const transport = delivery({ sendJob: vi.fn(async() => ({
       successBoolean: true,
-      responseString: '{"outcomes":[{"taskIndex":2,"disposition":"could_not_wake","reason":"job stopped","queuedForNextBoundary":false}]}',
+      responseString: '{"messageIdsByTask":[]}',
     })) });
 
     await expect(new DecisionHolderNotifier(transport).deliver(record as any, parent)).resolves.toBe(false);
