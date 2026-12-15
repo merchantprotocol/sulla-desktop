@@ -552,7 +552,7 @@ describe('SHOULD-FIX: WIP never touches the agent branch, HEAD or index', () => 
     if (!outcome.ok) return;
     const branch = `${ WIP_BASE }/agent/side`;
     expect(fixture.remoteHead(branch)).toBe(sideHead);
-    expect(outcome.repos[0].additionalBranches).toContainEqual({ branch, originalBranch: 'agent/side', head: sideHead, kind: 'branch' });
+    expect(outcome.repos[0].additionalBranches).toContain(branch);
   });
 
   // risk: data loss — an existing remote ref must not replace the required per-run WIP ref in the save record.
@@ -572,7 +572,7 @@ describe('SHOULD-FIX: WIP never touches the agent branch, HEAD or index', () => 
     if (!outcome.ok) return;
     const branch = `${ WIP_BASE }/agent/side`;
     expect(fixture.remoteHead(branch)).toBe(sideHead);
-    expect(outcome.repos[0].additionalBranches).toContainEqual({ branch, originalBranch: 'agent/side', head: sideHead, kind: 'branch' });
+    expect(outcome.repos[0].additionalBranches).toContain(branch);
   });
 
   // risk: data loss — a side-branch push failure keeps the container instead of reporting a partial save.
@@ -608,7 +608,7 @@ describe('SHOULD-FIX: WIP never touches the agent branch, HEAD or index', () => 
     if (!outcome.ok) return;
     const branch = `${ WIP_BASE }/stash`;
     expect(fixture.remoteHead(branch)).toBe(stashHead);
-    expect(outcome.repos[0].additionalBranches).toContainEqual({ branch, originalBranch: 'stash', head: stashHead, kind: 'stash' });
+    expect(outcome.repos[0].additionalBranches).toContain(branch);
   });
 
   // risk: GitHub clutter — a clean HEAD that already is a remote branch tip is recorded as that branch, no new push.

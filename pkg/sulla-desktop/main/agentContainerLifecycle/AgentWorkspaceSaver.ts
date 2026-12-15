@@ -338,7 +338,7 @@ class AgentWorkspaceSaveAttempt {
     } else {
       const pushed = await this.push(repo, { wipRef, sha: committed.wip, url, branch: wipBranch, originalBranch: committed.branch, clean: committed.wip === committed.head });
       if ('branch' in pushed) {
-        const pushedBranches: Array<{ branch: string; originalBranch: string; head: string; kind: 'branch' | 'stash' }> = [];
+        const pushedBranches: string[] = [];
         for (const extra of additionalBranches) {
           const target = extra.kind === 'stash' ? `${ remoteWipBase }/stash` : `${ remoteWipBase }/${ extra.originalBranch }`;
           const branchPush = await this.push(repo, {
@@ -354,7 +354,7 @@ class AgentWorkspaceSaveAttempt {
           if (!('branch' in branchPush)) {
             return { kind: 'failed', reason: `local ${ extra.kind } ${ extra.originalBranch } could not be saved: ${ branchPush.reason }` };
           }
-          pushedBranches.push({ branch: branchPush.branch, originalBranch: extra.originalBranch, head: extra.head, kind: extra.kind });
+          pushedBranches.push(branchPush.branch);
         }
 
         return {

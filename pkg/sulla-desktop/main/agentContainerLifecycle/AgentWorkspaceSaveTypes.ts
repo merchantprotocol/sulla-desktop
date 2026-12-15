@@ -11,20 +11,10 @@ import type {
 /** Why a workspace was saved before Sulla removed its container and checkout (Story C's union). */
 export type SavedWorkspaceReason = RestoreSavedWorkspaceRecord['reason'];
 
-/** One repo pushed and verified on its remote, plus any other saved local refs. */
-export interface SavedWorkspacePushedBranch {
-  /** Ref actually pushed and verified on the remote. */
-  branch: string;
-  /** Local branch name; `stash` identifies a saved refs/stash commit. */
-  originalBranch: string;
-  /** Commit id verified at `branch`. */
-  head: string;
-  kind: 'branch' | 'stash';
-}
-
+/** One repo pushed and verified on its remote, plus the names of additional pushed refs. */
 export interface SavedWorkspaceRepo extends RestoreSavedWorkspaceRepo {
-  /** Other local branch and stash refs pushed in addition to the workspace HEAD. */
-  additionalBranches?: SavedWorkspacePushedBranch[];
+  /** Other branch names pushed for this repository while the workspace was saved. */
+  additionalBranches?: string[];
 }
 
 /** Hard cap for one repo's git bundle; a bigger one keeps the container instead. */
