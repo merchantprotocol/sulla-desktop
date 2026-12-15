@@ -79,6 +79,7 @@ export class CallTimeline {
   private sentStatus: number | null = null;
   private credentialCacheHit = 0;
   private credentialCacheMiss = 0;
+  private decryptAttemptCount = 0;
   private endReason: CallEndReason | null = null;
   private finished = false;
 
@@ -134,6 +135,11 @@ export class CallTimeline {
     if (this.finished) return;
     if (hit) this.credentialCacheHit++;
     else this.credentialCacheMiss++;
+  }
+
+  /** Count actual decrypt invocations only; cache hits never call this method. */
+  recordDecryptAttempt(): void {
+    if (!this.finished) this.decryptAttemptCount++;
   }
 
   setRequestBytes(bytes: number): void {
@@ -203,6 +209,7 @@ export class CallTimeline {
       ...this.stages,
       credentialCacheHit: this.credentialCacheHit,
       credentialCacheMiss: this.credentialCacheMiss,
+      decryptAttemptCount: this.decryptAttemptCount,
       totalMs,
       upstreamSocketAssignmentOutcomes: this.upstreamSocketAssignmentOutcomes,
       preDispatchQueueMs: null,
