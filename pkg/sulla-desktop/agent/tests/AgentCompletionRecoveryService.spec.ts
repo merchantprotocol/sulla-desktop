@@ -120,6 +120,66 @@ describe('AgentCompletionRecoveryService', () => {
     expect(inbox.take('parent', 'thread').map(entry => entry.results[0])).toEqual([accepted]);
   });
 
+  // Story: A parked manager's child result stays durable when dispatch fails so that a later recovery can wake the manager again
+  // Asked: 2026-12-14 · Source: MESSAGE-WAKE-BRIEF.md W4 and W7
+  // Catches: a failed parent dispatch acknowledging or losing the child result before any manager turn consumes it
+  it('leaves a failed dispatch unacknowledged and replays it through a fresh recovery instance', async() => {
+    const completion = result('retry after failed dispatch');
+    const job: any = {
+      jobId: 'job-failed-dispatch', status: 'completed', createdAt: 1, finishedAt: 10, taskCount: 1,
+      tasks: [{ completion, returnedAt: 10 }], results: [completion],
+      parentChannel: 'parent', parentThreadId: 'thread',
+    };
+    const source = { getPendingCompletions: vi.fn().mockResolvedValue([job]) };
+    const firstInbox = new AgentCompletionInboxService(new CompletionIdleDispatcher(), new CompletionFormatter(8_000));
+    await new AgentCompletionRecoveryService(source, firstInbox).recover();
+    const acknowledge = vi.fn(async() => undefined);
+    const failedHandoff = new DelegatedCompletionHandoff(
+      firstInbox,
+      { hasLiveWaiter: () => true, wake: () => true },
+      { firstDelivered: vi.fn(async() => undefined), acknowledge },
+      () => { throw new Error('parent dispatch unavailable'); },
+      () => 'completion-input',
+    );
+
+    await expect(failedHandoff.deliver('parent', 'thread', { messages: [] })).rejects.toThrow('parent dispatch unavailable');
+    expect(acknowledge).not.toHaveBeenCalled();
+    expect(job.tasks[0].completionDeliveredAt).toBeUndefined();
+
+    const restartedInbox = new AgentCompletionInboxService(new CompletionIdleDispatcher(), new CompletionFormatter(8_000));
+    await new AgentCompletionRecoveryService(source, restartedInbox).recover();
+    expect(restartedInbox.take('parent', 'thread')).toEqual([
+      expect.objectContaining({ jobId: job.jobId, taskIndex: 0, results: [completion] }),
+    ]);
+  });
+
+  // Story: Startup recovery retries a transient pending-result read so that a parked manager is not stranded after restart
+  // Asked: 2026-12-14 · Source: MESSAGE-WAKE-BRIEF.md W7
+  // Catches: a startup database read failure being swallowed or permanently wedging the recovery pass
+  it('surfaces a transient startup pending-read failure and succeeds on the next recovery pass', async() => {
+    const completion = result('startup retry');
+    const job: any = {
+      jobId: 'job-startup-read-retry', status: 'completed', createdAt: 1, finishedAt: 10, taskCount: 1,
+      tasks: [{ completion, returnedAt: 10 }], results: [completion],
+      parentChannel: 'parent', parentThreadId: 'thread',
+    };
+    const source = { getPendingCompletions: vi.fn()
+      .mockRejectedValueOnce(new Error('database warming up'))
+      .mockResolvedValueOnce([job]) };
+    const inbox = new AgentCompletionInboxService(new CompletionIdleDispatcher(), new CompletionFormatter(8_000));
+    const recovery = new AgentCompletionRecoveryService(source, inbox);
+
+    await expect(recovery.recover()).rejects.toThrow('database warming up');
+    expect(recovery.inFlightCount()).toBe(0);
+    expect(inbox.pendingCount()).toBe(0);
+
+    await expect(recovery.recover()).resolves.toBeUndefined();
+    expect(source.getPendingCompletions).toHaveBeenCalledTimes(2);
+    expect(inbox.take('parent', 'thread')).toEqual([
+      expect.objectContaining({ jobId: job.jobId, taskIndex: 0, results: [completion] }),
+    ]);
+  });
+
   it('recovers an accepted contract even if its runner stopped before the parent acknowledged it', async() => {
     // risk: runner cleanup/stop after acceptance must not erase the durable winner from recovery.
     const inbox = new AgentCompletionInboxService(new CompletionIdleDispatcher(), new CompletionFormatter(8_000));
