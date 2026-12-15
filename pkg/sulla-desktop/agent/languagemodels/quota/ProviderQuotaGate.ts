@@ -13,7 +13,8 @@ import { QuotaReasonFormatter } from './QuotaReasonFormatter';
 import type { Clock, QuotaGateTimer, QuotaGateTimerHandle } from './QuotaGateClock';
 import type { QuotaGateStore } from './QuotaGateStore';
 import type {
-  QuotaFailureClass, QuotaGateClearCause, QuotaGateDecision, QuotaGateEntry, QuotaGateEvent, QuotaGateListener,
+  QuotaFailureClass, QuotaGateAdmission, QuotaGateClearCause, QuotaGateDecision, QuotaGateEntry, QuotaGateEvent,
+  QuotaGateListener, QuotaGateProbeLease,
 } from './QuotaGateTypes';
 
 export interface QuotaGateLogger {
@@ -49,6 +50,8 @@ export interface ProviderQuotaGateDeps {
 export class ProviderQuotaGate {
   /** Longest single timer; expiry is re-derived from the wall clock on every tick. */
   static readonly RECHECK_MS = 60_000;
+  /** A crashed or stalled half-open run releases its probe slot after this lease. */
+  static readonly PROBE_TIMEOUT_MS = 3 * 60_000;
   /** Backoff memory after a wait ends; a failure after this long starts again at the first step. */
   static readonly ATTEMPT_MEMORY_MS = 60 * 60_000;
 
@@ -62,8 +65,8 @@ export class ProviderQuotaGate {
   private readonly logger: QuotaGateLogger;
 
   private readonly entries = new Map<string, QuotaGateEntry>();
-  /** Raw account keys seen in this process (never persisted), for event payloads. */
-  private readonly accountKeys = new Map<string, string>();
+  /** Half-open leases are process-local and deliberately never persisted. */
+  private readonly probeLeases = new Map<string, QuotaGateProbeLease>();
   /** Keys whose current wait has been announced with 'blocked' and not yet 'cleared'. */
   private readonly announced = new Set<string>();
   /** Compact refusal diagnostics are coalesced across every caller using this process-wide gate. */
@@ -91,7 +94,7 @@ export class ProviderQuotaGate {
    * restart. Safe to call more than once.
    */
   init(): Promise<void> {
-    this.initializing ??= this.restore();
+    this.initializing ??= this.restoreSafely();
     return this.initializing;
   }
 
@@ -103,30 +106,65 @@ export class ProviderQuotaGate {
    */
   adoptStore(store: QuotaGateStore): Promise<void> {
     this.store = store;
-    this.initializing = this.restore();
+    this.initializing = this.restoreSafely();
     return this.initializing;
   }
 
-  check(providerId: string, accountKey?: string): QuotaGateDecision {
+  check(providerId: string, accountKey?: string, probeLease?: QuotaGateProbeLease): QuotaGateDecision {
     this.sweep();
-    const now = this.clock.now();
     const provider = this.keys.normalizeProvider(providerId);
     const accountRef = this.keys.accountRef(accountKey);
-    const candidates = accountRef
-      ? [this.entries.get(this.keys.key(provider, accountRef)), this.entries.get(this.keys.key(provider))]
-      : [...this.entries.values()].filter(entry => this.keys.normalizeProvider(entry.providerId) === provider);
-    const active = candidates
+    const now = this.clock.now();
+    const active = this.matchingEntries(provider, accountRef)
       .filter((entry): entry is QuotaGateEntry => !!entry && entry.untilMs > now)
       .sort((left, right) => right.untilMs - left.untilMs)[0];
-    if (!active) return { blocked: false };
-    return {
-      blocked:    true,
-      kind:       active.kind,
-      untilMs:    active.untilMs,
-      reason:     this.formatter.reason(active),
-      providerId: active.providerId,
-      ...(accountKey?.trim() ? { accountKey } : {}),
+    if (active) return this.waitDecision(active, accountRef);
+    const probingLeases = this.matchingProbeLeases(provider, accountRef);
+    if (probeLease && probingLeases.some(lease => lease.token === probeLease.token && lease.untilMs > now)) {
+      return { blocked: false };
+    }
+    const probing = probingLeases
+      .sort((left, right) => right.untilMs - left.untilMs)[0];
+    return probing ? this.probingDecision(probing, accountRef) : { blocked: false };
+  }
+
+  /** True for active waits, half-open backoff memory, or a current probe lease. */
+  hasProviderState(providerId: string): boolean {
+    this.sweep();
+    const provider = this.keys.normalizeProvider(providerId);
+    return [...this.entries.values()].some(entry => this.keys.normalizeProvider(entry.providerId) === provider) ||
+      [...this.probeLeases.values()].some(lease => lease.providerId === provider);
+  }
+
+  /** Admit a normal run or atomically grant the sole half-open probe lease. */
+  acquireProbe(providerId: string, accountKey?: string): QuotaGateAdmission {
+    const decision = this.check(providerId, accountKey);
+    if (decision.blocked) return { decision };
+
+    const provider = this.keys.normalizeProvider(providerId);
+    const accountRef = this.keys.accountRef(accountKey);
+    const now = this.clock.now();
+    const halfOpen = this.matchingEntries(provider, accountRef)
+      .filter(entry => entry.untilMs <= now && now - entry.untilMs <= ProviderQuotaGate.ATTEMPT_MEMORY_MS)
+      .sort((left, right) => right.untilMs - left.untilMs)[0];
+    if (!halfOpen) return { decision: { blocked: false } };
+
+    const key = this.keys.key(provider, halfOpen.accountRef);
+    const probeLease: QuotaGateProbeLease = {
+      token: Symbol('provider-quota-probe'),
+      providerId: provider,
+      ...(halfOpen.accountRef ? { accountRef: halfOpen.accountRef } : {}),
+      kind: halfOpen.kind,
+      untilMs: now + ProviderQuotaGate.PROBE_TIMEOUT_MS,
     };
+    this.probeLeases.set(key, probeLease);
+    return { decision: { blocked: false }, probeLease };
+  }
+
+  /** Release only the lease created by this run; an expired/replaced lease is untouched. */
+  releaseProbe(probeLease: QuotaGateProbeLease): void {
+    const key = this.keys.key(probeLease.providerId, probeLease.accountRef);
+    if (this.probeLeases.get(key)?.token === probeLease.token) this.probeLeases.delete(key);
   }
 
   /** Allow at most one blocked-run diagnostic per provider per minute. */
@@ -153,7 +191,6 @@ export class ProviderQuotaGate {
     this.sweep();
     const accountRef = this.keys.accountRef(accountKey);
     const key = this.keys.key(providerId, accountRef);
-    this.rememberAccount(key, accountKey);
     const existing = this.entries.get(key);
     if (existing && existing.untilMs > now) {
       this.extend(key, existing, failure, now);
@@ -164,11 +201,18 @@ export class ProviderQuotaGate {
   }
 
   /** A run on this provider/account succeeded: end any wait and forget its backoff. */
-  recordSuccess(providerId: string, accountKey?: string): void {
-    const key = this.keys.key(providerId, this.keys.accountRef(accountKey));
-    if (!this.entries.has(key)) return;
-    this.remove(key, 'success');
-    this.afterChange();
+  recordSuccess(providerId: string, accountKey?: string, probeAccountRef?: string): void {
+    const accountRef = this.keys.accountRef(accountKey) ?? probeAccountRef;
+    const targets = accountRef
+      ? [this.keys.key(providerId, accountRef), this.keys.key(providerId)]
+      : [this.keys.key(providerId)];
+    let changed = false;
+    for (const key of targets) {
+      if (!this.entries.has(key)) continue;
+      this.remove(key, 'success');
+      changed = true;
+    }
+    if (changed) this.afterChange();
   }
 
   /**
@@ -218,14 +262,16 @@ export class ProviderQuotaGate {
       if (entry.untilMs > now) continue;
       if (this.announced.has(key)) {
         this.announced.delete(key);
-        this.emit({ type: 'cleared', ...this.identity(key, entry), cause: 'expired' });
+        this.emit({ type: 'cleared', ...this.identity(entry), cause: 'expired' });
         changed = true;
       }
       if (now - entry.untilMs > ProviderQuotaGate.ATTEMPT_MEMORY_MS) {
         this.entries.delete(key);
-        this.accountKeys.delete(key);
         changed = true;
       }
+    }
+    for (const [key, lease] of this.probeLeases) {
+      if (lease.untilMs <= now) this.probeLeases.delete(key);
     }
     if (changed) this.persist();
     if (changed || this.timerHandle === undefined) this.schedule();
@@ -266,7 +312,7 @@ export class ProviderQuotaGate {
       this.entries.set(key, entry);
       if (!this.announced.has(key)) {
         this.announced.add(key);
-        this.emit({ type: 'blocked', ...this.identity(key, entry), kind: entry.kind, untilMs: entry.untilMs, reason: this.formatter.reason(entry) });
+        this.emit({ type: 'blocked', ...this.identity(entry), kind: entry.kind, untilMs: entry.untilMs, reason: this.formatter.reason(entry) });
       }
     }
     this.afterChange();
@@ -286,7 +332,7 @@ export class ProviderQuotaGate {
     const entry = this.entryFor(providerId, accountRef, failure, attempts, now, now);
     this.entries.set(key, entry);
     this.announced.add(key);
-    this.emit({ type: 'blocked', ...this.identity(key, entry), kind: entry.kind, untilMs: entry.untilMs, reason: this.formatter.reason(entry) });
+    this.emit({ type: 'blocked', ...this.identity(entry), kind: entry.kind, untilMs: entry.untilMs, reason: this.formatter.reason(entry) });
     this.afterChange();
   }
 
@@ -305,7 +351,7 @@ export class ProviderQuotaGate {
     const entry: QuotaGateEntry = upgrade ? { ...candidate, untilMs: Math.max(candidate.untilMs, existing.untilMs) } : candidate;
     this.entries.set(key, entry);
     this.announced.add(key);
-    this.emit({ type: 'updated', ...this.identity(key, entry), kind: entry.kind, untilMs: entry.untilMs, reason: this.formatter.reason(entry) });
+    this.emit({ type: 'updated', ...this.identity(entry), kind: entry.kind, untilMs: entry.untilMs, reason: this.formatter.reason(entry) });
     this.afterChange();
   }
 
@@ -338,22 +384,55 @@ export class ProviderQuotaGate {
     if (!entry) return;
     this.entries.delete(key);
     const wasAnnounced = this.announced.delete(key);
-    if (wasAnnounced) this.emit({ type: 'cleared', ...this.identity(key, entry), cause });
-    this.accountKeys.delete(key);
+    if (wasAnnounced) this.emit({ type: 'cleared', ...this.identity(entry), cause });
   }
 
-  private rememberAccount(key: string, accountKey: string | undefined): void {
-    const account = accountKey?.trim();
-    if (account) this.accountKeys.set(key, account);
+  private matchingEntries(providerId: string, accountRef?: string): QuotaGateEntry[] {
+    const provider = this.keys.normalizeProvider(providerId);
+    return accountRef
+      ? [this.entries.get(this.keys.key(provider, accountRef)), this.entries.get(this.keys.key(provider))]
+        .filter((entry): entry is QuotaGateEntry => !!entry)
+      : [...this.entries.values()].filter(entry => this.keys.normalizeProvider(entry.providerId) === provider);
   }
 
-  private identity(key: string, entry: QuotaGateEntry): { providerId: string; accountKey?: string; accountRef?: string } {
-    const accountKey = this.accountKeys.get(key);
+  private matchingProbeLeases(providerId: string, accountRef?: string): QuotaGateProbeLease[] {
+    const provider = this.keys.normalizeProvider(providerId);
+    return [...this.probeLeases.values()].filter(lease =>
+      lease.providerId === provider && (!accountRef || !lease.accountRef || lease.accountRef === accountRef),
+    );
+  }
+
+  private waitDecision(entry: QuotaGateEntry, accountRef?: string): Extract<QuotaGateDecision, { blocked: true }> {
     return {
+      blocked: true,
+      kind: entry.kind,
+      untilMs: entry.untilMs,
+      reason: this.formatter.reason(entry),
       providerId: entry.providerId,
-      ...(accountKey ? { accountKey } : {}),
-      ...(entry.accountRef ? { accountRef: entry.accountRef } : {}),
+      ...(accountRef ?? entry.accountRef ? { accountRef: accountRef ?? entry.accountRef } : {}),
     };
+  }
+
+  private probingDecision(probeLease: QuotaGateProbeLease, accountRef?: string): Extract<QuotaGateDecision, { blocked: true }> {
+    return {
+      blocked: true,
+      kind: probeLease.kind,
+      untilMs: probeLease.untilMs,
+      reason: `A ${ probeLease.kind === 'quota' ? 'provider quota' : 'provider rate-limit' } probe is in progress; retry shortly.`,
+      providerId: probeLease.providerId,
+      ...(accountRef ?? probeLease.accountRef ? { accountRef: accountRef ?? probeLease.accountRef } : {}),
+      probeInProgress: true,
+    };
+  }
+
+  private async restoreSafely(): Promise<void> {
+    try {
+      await this.restore();
+    } catch (error) {
+      this.logger.warn('[ProviderQuotaGate] initialization failed; continuing with in-memory state', {
+        error: error instanceof Error ? error.name : 'unknown',
+      });
+    }
   }
 
   private afterChange(): void {
