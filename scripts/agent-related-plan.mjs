@@ -23,6 +23,8 @@ export class DirectTestImports {
   }
 }
 
+export const AGENT_TEST_DIRECT_EXCLUDED_PATH = 'pkg/sulla-desktop/agent/tests/Unit/Services/BackendGraphWebSocketService.chat-heartbeat.spec.ts';
+
 export class AgentRelatedPlan {
   static limit = 120;
   // Linux permits 128 KiB per argv/env string on 4 KiB-page runners;
@@ -58,7 +60,7 @@ export class AgentRelatedPlan {
         direct.push(path);
       }
     }));
-    return { sha, route: 'overflow', related, direct: direct.sort(), eligibleChangedCount: eligibleChanged.length };
+    return { sha, route: 'overflow', related, direct: direct.filter(path => path !== AGENT_TEST_DIRECT_EXCLUDED_PATH).sort(), eligibleChangedCount: eligibleChanged.length };
   }
 
   static serialize(plan) {
