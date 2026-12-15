@@ -15,7 +15,7 @@ import type { PoolClient, QueryResult } from 'pg';
 
 import type { VaultConfig } from '../../src/config.js';
 import type { Database } from '../../src/db.js';
-import { migrate } from '../../src/db.js';
+import { connectDatabase, migrate } from '../../src/db.js';
 import { LocalVaultAuthority } from '../../src/localAuthority.js';
 import type { LocalAuthorityHost } from '../../src/localAuthority/LocalAuthorityHost.js';
 import { VaultApplication } from '../../src/app.js';
@@ -59,14 +59,17 @@ class TestVaultProcess {
   async run(): Promise<void> {
     const eventLoopDelay = monitorEventLoopDelay({ resolution: 10 });
     eventLoopDelay.enable();
-    const dbPath = this.required('SULLA_LOAD_DB_DIR');
+    const externalDatabaseUrl = this.environment.SULLA_LOAD_DATABASE_URL?.trim();
+    const dbPath = externalDatabaseUrl ? null : this.required('SULLA_LOAD_DB_DIR');
     const vaultCertificatePath = this.required('SULLA_LOAD_VAULT_CERT');
     const vaultPrivateKeyPath = this.required('SULLA_LOAD_VAULT_KEY');
     const upstreamCaPath = this.required('SULLA_LOAD_UPSTREAM_CA');
     const upstreamOrigin = this.required('SULLA_LOAD_UPSTREAM_ORIGIN');
-    const database = new PglitePool(new PGlite(dbPath, { extensions: { pgcrypto } }));
     const requestTimings = new RequestTimingRegistry();
     const config = this.testConfig(vaultCertificatePath, vaultPrivateKeyPath);
+    const database = externalDatabaseUrl
+      ? await connectDatabase(config)
+      : new PglitePool(new PGlite(dbPath!, { extensions: { pgcrypto } }));
     await migrate(database as unknown as Database);
 
     const repositories = new VaultRepositories(new VaultProfileSessionFactory(database as unknown as Database, false).legacy());
@@ -172,7 +175,7 @@ class TestVaultProcess {
     return {
       mode: 'desktop',
       port: TEST_VAULT_PORT,
-      databaseUrl: 'postgres://synthetic-only@127.0.0.1/test-vault',
+      databaseUrl: this.environment.SULLA_LOAD_DATABASE_URL?.trim() || 'postgres://synthetic-only@127.0.0.1/test-vault',
       extensionOrigins: [],
       brokerServiceId: 'sulla-tools',
       brokerServiceToken: brokerToken,

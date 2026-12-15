@@ -15,6 +15,18 @@ jobs:
   synthetic-evidence:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: synthetic-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -24,8 +36,11 @@ jobs:
       - name: Install checked-in dependencies
         run: yarn install --frozen-lockfile --ignore-scripts
       - name: Unprofiled 30 x 2 MiB warm baseline
+        env:
+          SULLA_LOAD_DATABASE_URL: postgres://postgres:synthetic-only@127.0.0.1:5432/vault_unprofiled
         run: |
           mkdir -p artifacts
+          PGPASSWORD=synthetic-only createdb -h 127.0.0.1 -U postgres vault_unprofiled
           node_modules/.bin/tsx --tsconfig services/sulla-vault/scripts/load/tsconfig.load.json \
             services/sulla-vault/scripts/load/test-load.ts \
             --scenario load --concurrency 30 --body-bytes 2097152 --hold-seconds 1 --cancel 0 \
@@ -34,21 +49,29 @@ jobs:
         env:
           SULLA_LOAD_SYNTHETIC_MEMORY_BUDGET_BYTES: '67108864'
           SULLA_LOAD_ALLOW_BASELINE_REFUSAL: 'true'
+          SULLA_LOAD_DATABASE_URL: postgres://postgres:synthetic-only@127.0.0.1:5432/vault_low_budget
         run: |
+          PGPASSWORD=synthetic-only createdb -h 127.0.0.1 -U postgres vault_low_budget
           node_modules/.bin/tsx --tsconfig services/sulla-vault/scripts/load/tsconfig.load.json \
             services/sulla-vault/scripts/load/test-load.ts \
             --scenario load --concurrency 1 --body-bytes 1024 --hold-seconds 1 --cancel 0 \
             > artifacts/low-budget-memory-refusal.json
       - name: CPU-profiled 30 x 2 MiB pass without deliberate stall
+        env:
+          SULLA_LOAD_DATABASE_URL: postgres://postgres:synthetic-only@127.0.0.1:5432/vault_profiled
         run: |
           mkdir -p artifacts/cpu-profile
+          PGPASSWORD=synthetic-only createdb -h 127.0.0.1 -U postgres vault_profiled
           node_modules/.bin/tsx --tsconfig services/sulla-vault/scripts/load/tsconfig.load.json \
             services/sulla-vault/scripts/load/test-load.ts \
             --scenario load --concurrency 30 --body-bytes 2097152 --hold-seconds 1 --cancel 0 \
             --cpu-profile-directory artifacts/cpu-profile \
             > artifacts/profiled-30x2mib.json
       - name: Separate physical 3-second stall check (25 during + 25 after)
+        env:
+          SULLA_LOAD_DATABASE_URL: postgres://postgres:synthetic-only@127.0.0.1:5432/vault_stall
         run: |
+          PGPASSWORD=synthetic-only createdb -h 127.0.0.1 -U postgres vault_stall
           node_modules/.bin/tsx --tsconfig services/sulla-vault/scripts/load/tsconfig.load.json \
             services/sulla-vault/scripts/load/test-load.ts \
             --scenario stall --concurrency 1 --body-bytes 1024 --hold-seconds 1 --cancel 0 \

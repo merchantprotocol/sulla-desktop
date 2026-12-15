@@ -180,7 +180,9 @@ export class VaultLoadRunner {
           vaultNodeOptions: `--max-old-space-size=${ EXPECTED_VAULT_OLD_SPACE_MIB } --max-semi-space-size=${ VAULT_SEMI_SPACE_MIB }`,
           containerConfigNote: 'Desktop-generated Compose sets mem_limit=768m and NODE_OPTIONS=--max-old-space-size=256 --max-semi-space-size=2; the packaged Dockerfile uses Node 24 and UV_THREADPOOL_SIZE=16. This test child mirrors those flags under the available host Node runtime; 768 MiB is observed, not enforced as a test cgroup limit.',
           upstream: 'synthetic HTTPS only, bound to 127.0.0.1, exact api.openai.com test origin, generated self-signed CA',
-          database: 'fresh PGlite data directory for this run; no Postgres/container or live vault used',
+          database: process.env.SULLA_LOAD_DATABASE_URL
+            ? 'fresh empty synthetic PostgreSQL database supplied by CI; real Vault database connector; no live vault used'
+            : 'fresh PGlite data directory for this run; no Postgres/container or live vault used',
           upstreamConnectTiming: 'vault request middleware receive to synthetic HTTPS secureConnection; includes request parsing, PGlite credential lookup, localhost-only DNS/libuv resolver and outbound TLS connect',
           vaultPort: DEFAULT_VAULT_PORT,
           syntheticVaultMemoryBudgetBytes: requestedSyntheticBudget,
