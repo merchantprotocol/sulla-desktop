@@ -56,6 +56,16 @@ jobs:
           run_wave codex measured-1
           run_wave padded measured-2
           run_wave codex measured-2
+      - name: Compare real Desktop provider bridge with direct Vault stream transport
+        env:
+          SULLA_LOAD_SYNTHETIC_MEMORY_BUDGET_BYTES: '671088640'
+          SULLA_LOAD_DATABASE_URL: postgres://postgres:synthetic-only@127.0.0.1:5432/postgres
+        run: |
+          mkdir -p artifacts/bridge-profile
+          node --cpu-prof --cpu-prof-dir=artifacts/bridge-profile \
+            node_modules/tsx/dist/cli.mjs scripts/vault-provider-bridge-comparison.ts \
+            > artifacts/provider-bridge-comparison.json
+
       - name: Independent low-budget memory-refusal control
         env:
           SULLA_LOAD_SYNTHETIC_MEMORY_BUDGET_BYTES: '67108864'
