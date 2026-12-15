@@ -186,4 +186,71 @@ describe('quota wait parking, notice, and resume business rules', () => {
     expect(state.metadata.agent).not.toHaveProperty('blocker_reason');
   });
 
+
+  // Story: Jonathon's parked work recognizes a quota refusal by durable fields, even after bundling renames the error class
+  // Asked: 2026-12-14 · Source: quota-wait epic brief break-it acceptance
+  // Catches: minified or wrapped quota errors bypassing parking and starting another refused model run
+  it('parks a wrapped refusal without depending on error.name or the error class', async () => {
+    const clock = new FakeTime(6_000_000);
+    const gate = gateAt(clock);
+    const policy = new QuotaWaitParkingPolicy(gate, () => clock.time);
+    gate.recordFailure('codex', 'connected-account', quota429(300));
+    const decision = gate.check('codex', 'connected-account');
+    expect(decision).toMatchObject({ blocked: true });
+    if (!decision.blocked) throw new Error('expected active quota wait');
+
+    const renamedAndWrapped = {
+      name: 'a',
+      cause: {
+        name: undefined,
+        providerQuotaWaitActive: true,
+        waitKind: decision.kind,
+        providerId: decision.providerId,
+        untilMs: decision.untilMs,
+        reason: decision.reason,
+        accountRef: decision.accountRef,
+      },
+    };
+    const state = { metadata: { modelOverride: {
+      provider: 'codex', model: 'gpt-6', connections: { codex: 'connected-account' },
+    } } };
+
+    expect(await policy.recordRefusal(state, renamedAndWrapped)).toMatchObject({
+      providerId: 'codex', decision: { blocked: true },
+    });
+  });
+
+  // Story: Jonathon sees one notice throughout a no-reset quota episode even when it re-blocks, and none for rate limits
+  // Asked: 2026-12-14 · Source: quota-wait epic brief Q6 and break-it acceptance
+  // Catches: every no-reset backoff step opening another Decide card or routine rate limits interrupting Jonathon
+  it('keeps re-blocked no-reset waits in one notice episode and suppresses rate-limit notices', async () => {
+    const clock = new FakeTime(Date.now());
+    const gate = gateAt(clock);
+    const notices: unknown[] = [];
+    const notifier = new QuotaWaitNotifier(
+      gate,
+      { async requestQuestion(input) { notices.push(input) } },
+      async () => ({ conversationId: 'main-thread', channel: 'sulla-desktop' }),
+      async () => 15,
+    );
+    await notifier.start();
+
+    for (let block = 0; block < 3; block += 1) {
+      const decision = gate.recordFailure('codex', 'shared-account', {
+        cli: 'codex', phase: 'provider', outcome: 'failed', reason: 'quota_usage', status: 429,
+        code: 'usage_limit_reached',
+      });
+      await settle();
+      expect(decision).toMatchObject({ blocked: true, kind: 'quota' });
+      if (!decision.blocked) throw new Error('expected quota wait');
+      clock.advance(decision.untilMs - clock.time);
+      gate.sweep();
+    }
+
+    gate.recordFailure('claude-code', 'other-account', rate429(30));
+    await settle();
+    expect(notices).toHaveLength(1);
+    notifier.dispose();
+  });
+
 });

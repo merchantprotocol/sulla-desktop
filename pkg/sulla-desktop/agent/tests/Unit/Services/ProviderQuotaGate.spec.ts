@@ -180,4 +180,25 @@ describe('provider quota wait business rules', () => {
     ]);
     expect(gate.check('codex', 'shared-account')).toEqual({ blocked: false });
   });
+
+  // Story: Only Electron's main process persists provider quota state so renderer instances cannot race or corrupt the shared gate
+  // Asked: 2026-12-14 · Source: quota-wait epic brief Q6 and break-it acceptance
+  // Catches: a renderer writing the shared quota-state file and becoming a second persistence authority
+  it('refuses to persist gate state from a renderer process', async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'sulla-quota-renderer-'));
+    tempDirectories.push(directory);
+    const descriptor = Object.getOwnPropertyDescriptor(process, 'type');
+    Object.defineProperty(process, 'type', { value: 'renderer', configurable: true });
+    try {
+      const store = new FileQuotaGateStore(directory);
+      await expect(store.save([{
+        providerId: 'codex', kind: 'quota', untilMs: 2_000, attempts: 1, sinceMs: 1_000, providerReset: false,
+      }])).rejects.toThrow('only be persisted from the Electron main process');
+      await expect(fs.stat(path.join(directory, FileQuotaGateStore.FILE_NAME))).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      if (descriptor) Object.defineProperty(process, 'type', descriptor);
+      else delete (process as NodeJS.Process & { type?: string }).type;
+    }
+  });
+
 });

@@ -12,8 +12,9 @@ import {
 import type { Clock, QuotaGateTimer } from '../../../languagemodels/quota';
 
 class FixedTime implements Clock, QuotaGateTimer {
-  constructor(readonly time: number) {}
+  constructor(public time: number) {}
   now(): number { return this.time; }
+  advance(ms: number): void { this.time += ms; }
   set(callback: () => void, delayMs: number): object { return { callback, delayMs }; }
   clear(): void {}
 }
@@ -117,4 +118,48 @@ describe('model CLI quota chokepoint', () => {
     })).rejects.toBeInstanceOf(ProviderQuotaWaitActive);
     expect(operationStarts).toBe(0);
   });
+
+  // Story: Jonathon's no-reset quota episodes admit only one half-open probe while fifteen parked agents wait
+  // Asked: 2026-12-14 · Source: quota-wait epic brief Q3 and break-it acceptance
+  // Catches: a no-reset backoff expiry releasing every parked agent into another model-process burst
+  it('keeps fifteen no-reset callers to single-digit starts over five simulated minutes and grants one half-open probe', async() => {
+    const clock = new FixedTime(1_765_754_260_000);
+    const gate = ProviderQuotaGateHolder.configure({
+      clock,
+      timer: clock,
+      store: new InMemoryQuotaGateStore(),
+      logger: { warn() {} },
+    });
+    const recorder = diagnostics();
+    const noResetQuota = { ...observedCodexQuotaFailure, resetAfterSeconds: undefined };
+    let operationStarts = 0;
+
+    await expect(recorder.start('codex').execute(async() => {
+      operationStarts += 1;
+      throw noResetQuota;
+    })).rejects.toBe(noResetQuota);
+
+    for (let minute = 1; minute <= 5; minute += 1) {
+      clock.advance(60_000);
+      gate.sweep();
+      const firstAdmission = gate.acquireProbe('codex');
+      if (firstAdmission.probeLease) {
+        operationStarts += 1;
+        for (let agent = 1; agent < 15; agent += 1) {
+          const refusal = gate.acquireProbe('codex').decision;
+          expect(refusal).toMatchObject({ blocked: true, probeInProgress: true });
+        }
+        gate.recordFailure('codex', undefined, noResetQuota);
+        gate.releaseProbe(firstAdmission.probeLease);
+      } else {
+        for (let agent = 0; agent < 15; agent += 1) {
+          expect(gate.acquireProbe('codex').decision).toMatchObject({ blocked: true });
+        }
+      }
+    }
+
+    expect(operationStarts).toBeLessThan(10);
+    expect(operationStarts).toBe(3);
+  });
+
 });
