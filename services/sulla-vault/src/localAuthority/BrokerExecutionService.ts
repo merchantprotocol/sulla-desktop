@@ -48,6 +48,7 @@ export class BrokerExecutionService {
     if (timeline) timeline.measureSync('callerIdentityMs', () => this.host.parts.brokerRequests.validateBrokerRequestIdentity(input, serviceId, token));
     else this.host.parts.brokerRequests.validateBrokerRequestIdentity(input, serviceId, token);
     if (input.operation !== 'clerk.backend') input = this.withUnlockedPrincipal(input, serviceId);
+    let upstreamCompleted = false;
     try {
       if (input.operation === 'clerk.backend') return await new ClerkAuthority(this.host).execute(input, signal);
       if (input.responseType === 'stream' || input.responseType === 'binary-stream') {
@@ -65,15 +66,18 @@ export class BrokerExecutionService {
         input.responseType ?? 'json', prepared.generation, prepared.maxRequestBytes, timeline, signal, true,
         () => this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared),
       );
-      this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared);
+      upstreamCompleted = true;
+      this.host.parts.brokerRequests.assertPreparedCredentialAuthorityAndProfileCurrent(prepared);
       signal?.throwIfAborted();
       if (prepared.item) await this.host.parts.brokerAudit.audit(input, prepared.item, false, null);
-      this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared);
+      this.host.parts.brokerRequests.assertPreparedCredentialAuthorityAndProfileCurrent(prepared);
       signal?.throwIfAborted();
       return result;
     } catch (error) {
       timeline?.fail(error);
-      if (error instanceof LocalVaultError && error !== signal?.reason) await this.host.parts.brokerAudit.auditBrokerDenial(input, error.code);
+      if (!upstreamCompleted && error instanceof LocalVaultError && error !== signal?.reason) {
+        await this.host.parts.brokerAudit.auditBrokerDenial(input, error.code);
+      }
       throw error;
     }
   }
@@ -129,6 +133,7 @@ export class BrokerExecutionService {
       ...input,
       responseType: input.responseType === 'binary-stream' ? 'binary-stream' as const : 'stream' as const,
     };
+    let streamCompleted = false;
     try {
       if (requestBody && input.injections.some(injection => injection.target === 'json' || injection.target === 'form')) {
         throw new LocalVaultError('invalid_operation', 400, 'A streamed request body cannot use JSON or form credential injection');
@@ -141,12 +146,13 @@ export class BrokerExecutionService {
         throw new LocalVaultError('invalid_operation', 400, 'A streamed request body cannot be rewritten by this operation');
       }
       await this.host.parts.streams.sendStream(prepared, streamInput, sink, timeline, requestBody, signal);
-      this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared);
+      streamCompleted = true;
+      this.host.parts.brokerRequests.assertPreparedCredentialAuthorityAndProfileCurrent(prepared);
       if (prepared.item) await this.host.parts.brokerAudit.audit(streamInput, prepared.item, false, null);
-      this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared);
+      this.host.parts.brokerRequests.assertPreparedCredentialAuthorityAndProfileCurrent(prepared);
     } catch (error) {
       timeline?.fail(error);
-      if (error instanceof LocalVaultError) {
+      if (!streamCompleted && error instanceof LocalVaultError) {
         await this.host.parts.brokerAudit.auditBrokerDenial(streamInput, error.code);
       }
       throw error;
@@ -164,7 +170,7 @@ export class BrokerExecutionService {
         input.responseType === 'text' ? 'text' : 'json', prepared.generation, prepared.maxRequestBytes, timeline,
         undefined, true, () => this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared),
       );
-      this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared);
+      this.host.parts.brokerRequests.assertPreparedCredentialAuthorityAndProfileCurrent(prepared);
       if (result.status < 200 || result.status >= 300) {
         // Status and the standard OAuth error code (e.g. invalid_grant) only, so the audit says why without copying response text.
         const oauthError = (result.body as { error?: unknown } | null)?.error;

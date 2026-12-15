@@ -272,20 +272,29 @@ export class BrokerRequestPreparer {
     return prepared;
   }
 
-  /** Revalidate the exact profile, authority, and managed-cache generations at the broker's dispatch boundaries. */
+  /** Revalidate managed-cache, authority, and profile generations before any upstream attempt. */
   assertPreparedCredentialContextCurrent(prepared: PreparedBrokerRequest): void {
     const context = this.preparedModelCredentialCacheContexts.get(prepared);
     if (!context) return;
     try {
-      this.host.requireGeneration(context.authorityGeneration);
-      this.host.assertProfileCurrent(context.profileId, context.profileGeneration);
+      this.assertPreparedCredentialAuthorityAndProfile(context);
       if (!context.cache.isGenerationCurrent(context.cacheGeneration)) {
         throw new LocalVaultError('stale_credential_cache', 409, 'Credential state changed before broker dispatch; retry the request');
       }
     } catch (error) {
-      for (const name of Object.keys(prepared.headers)) delete prepared.headers[name];
-      prepared.target.search = '';
-      prepared.body = undefined;
+      this.clearPreparedCredentialProjection(prepared);
+      throw error;
+    }
+  }
+
+  /** Revalidate only vault/profile custody after an upstream request has already been dispatched. */
+  assertPreparedCredentialAuthorityAndProfileCurrent(prepared: PreparedBrokerRequest): void {
+    const context = this.preparedModelCredentialCacheContexts.get(prepared);
+    if (!context) return;
+    try {
+      this.assertPreparedCredentialAuthorityAndProfile(context);
+    } catch (error) {
+      this.clearPreparedCredentialProjection(prepared);
       throw error;
     }
   }
@@ -335,7 +344,6 @@ export class BrokerRequestPreparer {
     });
     const load = async(): Promise<ManagedModelCredentialCacheValue> => {
       this.assertModelCredentialContextCurrent(profile, authorityGeneration);
-      signal?.throwIfAborted();
       const values = [userId, ref.itemId ?? null, integrationRef];
       const result = this.host.db.withPoolQuery
         ? await this.host.db.withPoolQuery(client => this.host.itemRepository.findBrokerCredential<ItemRow>(values, client), {
@@ -344,7 +352,6 @@ export class BrokerRequestPreparer {
         })
         : await this.host.itemRepository.findBrokerCredential<ItemRow>(values);
       this.assertModelCredentialContextCurrent(profile, authorityGeneration);
-      signal?.throwIfAborted();
       const item = result.rows[0];
       const validateItem = () => this.validateBrokerItemRow(item, input, target.hostname, userId, false);
       const validatedItem = timeline ? timeline.measureSync('policyMs', validateItem) : validateItem();
@@ -356,7 +363,6 @@ export class BrokerRequestPreparer {
         ))
         : await this.host.openItemText(encryptedItem, keys.userKey, { itemId: validatedItem.id, ownerId: validatedItem.collection_id ?? validatedItem.owner_user_id ?? userId });
       this.assertModelCredentialContextCurrent(profile, authorityGeneration);
-      signal?.throwIfAborted();
       const plaintext = JSON.parse(plaintextText) as VaultItemPlaintext;
       const projection = this.projectModelCredentials(input, plaintext);
       const payload = Buffer.from(JSON.stringify(projection), 'utf8');
@@ -374,14 +380,17 @@ export class BrokerRequestPreparer {
       };
       return { item: itemProjection, material };
     };
+    signal?.throwIfAborted();
     const read = () => cache.getOrLoadManaged!(cacheKey, load, this.modelCredentialCacheOwner);
     const result = timeline ? await timeline.measureAsync('credentialLookupMs', read) : await read();
     if (result.status === 'stale') {
+      signal?.throwIfAborted();
       throw new LocalVaultError('stale_credential_cache', 409, 'Credential state changed while preparing the request; retry it');
     }
     timeline?.recordCredentialCacheOutcome(result.cacheHit);
     const callerCopy = result.value;
     try {
+      signal?.throwIfAborted();
       this.assertModelCredentialContextCurrent(profile, authorityGeneration);
       if (!cache.isGenerationCurrent!(result.generation)) {
         throw new LocalVaultError('stale_credential_cache', 409, 'Credential state changed while preparing the request; retry it');
@@ -460,6 +469,17 @@ export class BrokerRequestPreparer {
   ): void {
     this.host.requireGeneration(authorityGeneration);
     this.host.assertProfileCurrent(profile.profileId, profile.generation);
+  }
+
+  private assertPreparedCredentialAuthorityAndProfile(context: PreparedModelCredentialCacheContext): void {
+    this.host.requireGeneration(context.authorityGeneration);
+    this.host.assertProfileCurrent(context.profileId, context.profileGeneration);
+  }
+
+  private clearPreparedCredentialProjection(prepared: PreparedBrokerRequest): void {
+    for (const name of Object.keys(prepared.headers)) delete prepared.headers[name];
+    prepared.target.search = '';
+    prepared.body = undefined;
   }
 
   private rememberManagedProjection(
