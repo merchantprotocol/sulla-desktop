@@ -137,7 +137,6 @@ class RecordingDelivery implements DecisionHolderDelivery {
   readonly jobMessages: Array<Parameters<DecisionHolderDelivery['sendJob']>[0]> = [];
   unavailableTools = new Set<string>();
   activeChats = new Set<string>();
-  queuedForNextBoundary = false;
   throwsOnDelivery = false;
   beforeDeliver?: () => void;
   deliveryGate?: Promise<void>;
@@ -148,7 +147,14 @@ class RecordingDelivery implements DecisionHolderDelivery {
     this.jobMessages.push(input);
     this.delivered.push({ holder: `${ input.jobId }:${ input.taskIndex }`, message: input.message });
     await this.deliveryGate;
-    return { successBoolean: true, responseString: JSON.stringify(this.queuedForNextBoundary ? { deliveredLive: 0, queuedForNextBoundary: 1 } : { deliveredLive: 1 }) };
+    return {
+      successBoolean: true,
+      responseString: 'Message queued for delivery.',
+      result: {
+        targetedTasks: [input.taskIndex],
+        messageIdsByTask: [{ taskIndex: input.taskIndex, id: `decision-message-${ input.taskIndex }`, threadId: `decision-thread-${ input.taskIndex }` }],
+      },
+    };
   }
   enqueueChat(_channel: string, threadId: string, entry: { notice: string }): boolean {
     if (this.throwsOnDelivery) throw new Error('delivery unavailable');
