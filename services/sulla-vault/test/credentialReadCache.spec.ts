@@ -11,6 +11,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { CredentialReadCache } from '../src/localAuthority/CredentialReadCache.js';
 import { LocalVaultAuthority } from '../src/localAuthority.js';
 import { LocalVaultError } from '../src/localAuthority/LocalVaultError.js';
+import { CHATGPT_AUTH_CLAIM } from '../src/localAuthority/LocalAuthorityLimits.js';
 import type { BrokerExecuteRequest } from '../src/contracts.js';
 import type { Database } from '../src/db.js';
 import type { BrokerStreamSink, ItemRow, UnlockedKeys } from '../src/localAuthority/LocalAuthorityTypes.js';
@@ -127,22 +128,24 @@ class SyntheticItemDatabase extends EventEmitter {
   }
 }
 
+interface SyntheticModelProvider {
+  integrationId: string;
+  url: string;
+  injections: BrokerExecuteRequest['injections'];
+  properties: Record<string, string>;
+}
+
+const SYNTHETIC_ANTHROPIC: SyntheticModelProvider = {
+  integrationId: 'anthropic',
+  url: 'https://api.anthropic.com/v1/messages',
+  injections: [{ target: 'header', name: 'x-api-key', field: 'api_key', scheme: 'raw' }],
+  properties: { api_key: 'synthetic-model-secret' },
+};
+
 class BrokerCredentialHarness {
   readonly database = new SyntheticItemDatabase();
   readonly authority: LocalVaultAuthority;
-  readonly input: BrokerExecuteRequest = {
-    operation: 'provider.cli',
-    method: 'POST',
-    claims: {
-      sub: USER_ID,
-      agent_id: 'synthetic-agent',
-      pod_id: 'synthetic-pod',
-      credential_scope: { integration_id: 'anthropic', account_id: 'synthetic-account' },
-    },
-    ref: { integrationId: 'anthropic', accountId: 'synthetic-account' },
-    injections: [{ target: 'header', name: 'x-api-key', field: 'api_key', scheme: 'raw' }],
-    url: 'https://api.anthropic.com/v1/messages',
-  };
+  readonly input: BrokerExecuteRequest;
   decryptions = 0;
   upstreamAttempts = 0;
   /** Runs before each upstream attempt's guard, so a test can change Vault state at that boundary. */
@@ -151,7 +154,25 @@ class BrokerCredentialHarness {
   readonly upstreamRequests: Array<{ url: string; method: string; headers: Record<string, string> }> = [];
   private nextUpstreamGate?: { started(): void; wait: Promise<void> };
 
-  constructor(cacheEnabled = true) {
+  constructor(cacheEnabled = true, private readonly provider: SyntheticModelProvider = SYNTHETIC_ANTHROPIC) {
+    this.input = {
+      operation: 'provider.cli',
+      method: 'POST',
+      claims: {
+        sub: USER_ID,
+        agent_id: 'synthetic-agent',
+        pod_id: 'synthetic-pod',
+        credential_scope: { integration_id: provider.integrationId, account_id: 'synthetic-account' },
+      },
+      ref: { integrationId: provider.integrationId, accountId: 'synthetic-account' },
+      injections: provider.injections,
+      url: provider.url,
+    };
+    this.database.row = {
+      ...this.database.row,
+      integration_ref: `${ provider.integrationId }/synthetic-account`,
+      agent_policy: { ...this.database.row.agent_policy!, sites: [new URL(provider.url).hostname] },
+    };
     const session = new VaultProfileSession({ profileId: 'synthetic-profile', generation: new ProfileGeneration(1) }, this.database as unknown as Database);
     const repositories = new VaultRepositories(session);
     this.authority = new LocalVaultAuthority(this.database as unknown as Database, {
@@ -221,7 +242,7 @@ class BrokerCredentialHarness {
       this.decryptions++;
       return JSON.stringify({
         type: 'login', name: 'Synthetic model credential',
-        integration: { integrationId: 'anthropic', properties: { api_key: 'synthetic-model-secret' } },
+        integration: { integrationId: this.provider.integrationId, properties: { ...this.provider.properties } },
         agentPolicy: this.database.row.agent_policy,
       });
     };
@@ -1008,5 +1029,145 @@ describe('broker pre-dispatch stale credential recovery', () => {
     await expect(harness.executeStream(syntheticRequestBody('{"synthetic":"prompt"}'))).resolves.toBe('data: synthetic-ok\n\n');
     expect(prepares).toHaveBeenCalledTimes(2);
     expect(harness.forwardedBodies).toEqual(['{"synthetic":"prompt"}']);
+  });
+});
+
+const bearer = (field: string): BrokerExecuteRequest['injections'] => [{ target: 'header', name: 'authorization', field, scheme: 'Bearer' }];
+const CHATGPT_ACCOUNT_HEADER = { target: 'header', name: 'chatgpt-account-id', field: 'chatgpt_account_id', scheme: 'raw' } as const;
+const base64Json = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
+// Synthetic ChatGPT token: carries the account claim, and no account id is stored beside it.
+const SYNTHETIC_CODEX_TOKEN = `${ base64Json({ alg: 'none' }) }.${ base64Json({ [CHATGPT_AUTH_CLAIM]: { chatgpt_account_id: 'synthetic-chatgpt-account' } }) }.synthetic-signature`;
+
+const provider = (
+  integrationId: string, url: string, injections: BrokerExecuteRequest['injections'], properties: Record<string, string>,
+): SyntheticModelProvider => ({ integrationId, url, injections, properties });
+
+const AZURE_KEY: BrokerExecuteRequest['injections'] = [{ target: 'header', name: 'api-key', field: 'api_key', scheme: 'raw' }];
+const AZURE_URL = 'https://synthetic.openai.azure.com/openai/deployments/synthetic/chat/completions?api-version=2024-10-21';
+
+const timingLine = (line: string) => JSON.parse(line.replace('[VaultCallTiming] ', '')) as Record<string, number | null>;
+
+async function launchTen(harness: BrokerCredentialHarness): Promise<Array<Record<string, number | null>>> {
+  const lines: string[] = [];
+  for (let launch = 0; launch < 10; launch++) {
+    const timeline = new CallTimeline(`00000000-0000-4000-8000-${ String(launch).padStart(12, '0') }`, false, undefined, new VaultCallMetrics(), line => lines.push(line));
+    await harness.authority.execute(harness.input, 'synthetic-broker', 'synthetic-broker-token-0000000000000000', timeline);
+    timeline.finish(200);
+  }
+  return lines.map(timingLine);
+}
+
+const cacheCounters = (lines: Array<Record<string, number | null>>) => ({
+  lookups: lines.filter(line => line.credentialLookupQueryMs !== null).length,
+  hits: lines.reduce((sum, line) => sum + (line.credentialCacheHit ?? 0), 0),
+  misses: lines.reduce((sum, line) => sum + (line.credentialCacheMiss ?? 0), 0),
+});
+
+describe('managed model credential cache for every model provider', () => {
+  // Story: Every model provider an agent launches (Claude Code, Codex, Grok, OpenAI and API-key providers) reads
+  // its session secret from the Vault database once per cache lifetime, not on every launch.
+  // Asked: 2026-12-14 · Source: VAULT-CACHE-BRIEF.md, acceptance C1 ("Claude, Codex or another provider")
+  // Catches: a provider silently left on the per-call read/decrypt path, or the cache injecting wrong headers
+  it.each([
+    ['claude-code OAuth', provider('claude-code', 'https://api.anthropic.com/v1/messages?beta=true', bearer('oauth_token'), { oauth_token: 'synthetic-claude-oauth' }),
+      { authorization: 'Bearer synthetic-claude-oauth' }],
+    ['codex ChatGPT', provider('codex', 'https://chatgpt.com/backend-api/codex/responses', [...bearer('access_token'), CHATGPT_ACCOUNT_HEADER], { access_token: SYNTHETIC_CODEX_TOKEN }),
+      { authorization: `Bearer ${ SYNTHETIC_CODEX_TOKEN }`, 'chatgpt-account-id': 'synthetic-chatgpt-account' }],
+    ['grok API key', provider('grok', 'https://api.x.ai/v1/chat/completions', bearer('api_key'), { api_key: 'synthetic-grok-key' }),
+      { authorization: 'Bearer synthetic-grok-key' }],
+    ['grok OAuth', provider('grok', 'https://cli-chat-proxy.grok.com/v1/responses', bearer('access_token'), { access_token: 'synthetic-grok-oauth' }),
+      { authorization: 'Bearer synthetic-grok-oauth' }],
+    ['openai API key', provider('openai', 'https://api.openai.com/v1/responses', bearer('api_key'), { api_key: 'synthetic-openai-key' }),
+      { authorization: 'Bearer synthetic-openai-key' }],
+    ['deepseek API key (OpenAI-compatible)', provider('deepseek', 'https://api.deepseek.com/chat/completions', bearer('api_key'), { api_key: 'synthetic-deepseek-key' }),
+      { authorization: 'Bearer synthetic-deepseek-key' }],
+    ['azure-openai bound to its stored resource_url', provider('azure-openai', AZURE_URL, AZURE_KEY, { api_key: 'synthetic-azure-key', resource_url: 'https://synthetic.openai.azure.com' }),
+      { 'api-key': 'synthetic-azure-key' }],
+  ])('%s: ten launches read and decrypt once and inject the right headers', async(_label, model, headers) => {
+    const harness = new BrokerCredentialHarness(true, model);
+    const counters = cacheCounters(await launchTen(harness));
+
+    expect(counters).toEqual({ lookups: 1, hits: 9, misses: 1 });
+    expect(harness.decryptions).toBe(1);
+    expect(harness.upstreamRequests).toHaveLength(10);
+    for (const request of harness.upstreamRequests) expect(request.headers).toMatchObject(headers);
+  });
+
+  // Story: A refreshed OAuth session is used on the very next launch after the refresh is saved.
+  // Asked: 2026-12-14 · Source: VAULT-CACHE-BRIEF.md, acceptance C3
+  // Catches: launches after a token refresh still sending the pre-refresh token from memory
+  it('re-reads exactly once after an OAuth refresh is saved and sends the refreshed token', async() => {
+    const model = provider('claude-code', 'https://api.anthropic.com/v1/messages?beta=true', bearer('oauth_token'), { oauth_token: 'synthetic-claude-oauth' });
+    const harness = new BrokerCredentialHarness(true, model);
+    for (let launch = 0; launch < 5; launch++) await harness.execute();
+    await harness.authority.runTransaction(async client => {
+      model.properties.oauth_token = 'synthetic-claude-oauth-refreshed';
+      await client.query('UPDATE items SET ciphertext=$1 WHERE id=$2', [{ marker: 'synthetic-refreshed' }, ITEM_ID]);
+    });
+    const acquisitionsAfterRefresh = harness.database.acquisitions; // the refresh transaction holds its own client
+    for (let launch = 0; launch < 5; launch++) await harness.execute();
+
+    expect(harness.decryptions).toBe(2);
+    expect(harness.database.acquisitions).toBe(acquisitionsAfterRefresh + 1);
+    expect(harness.upstreamRequests.map(request => request.headers.authorization)).toEqual([
+      ...Array(5).fill('Bearer synthetic-claude-oauth'),
+      ...Array(5).fill('Bearer synthetic-claude-oauth-refreshed'),
+    ]);
+  });
+
+  // Story: The cache only ever serves a credential to the exact provider destination and auth shape it was
+  // stored for; anything else keeps today's uncached behaviour.
+  // Asked: 2026-12-14 · Source: VAULT-CACHE-BRIEF.md safety rules; acceptance C8 (cache-off parity)
+  // Catches: a cached credential reused for a different host, port, account, auth shape or header layout
+  it.each([
+    ['openai key sent to the Anthropic host', () => new BrokerCredentialHarness(true,
+      provider('openai', 'https://api.anthropic.com/v1/messages', bearer('api_key'), { api_key: 'synthetic-openai-key' }))],
+    ['grok API-key profile sent to the grok OAuth host', () => new BrokerCredentialHarness(true,
+      provider('grok', 'https://cli-chat-proxy.grok.com/v1/responses', bearer('api_key'), { api_key: 'synthetic-grok-key' }))],
+    ['credential scope and ref naming different accounts', () => {
+      const harness = new BrokerCredentialHarness(true, provider('openai', 'https://api.openai.com/v1/responses', bearer('api_key'), { api_key: 'synthetic-openai-key' }));
+      harness.input.ref.accountId = 'synthetic-other-account';
+      return harness;
+    }],
+    ['ref carrying an extra key', () => {
+      const harness = new BrokerCredentialHarness(true, provider('openai', 'https://api.openai.com/v1/responses', bearer('api_key'), { api_key: 'synthetic-openai-key' }));
+      Object.assign(harness.input.ref, { itemId: ITEM_ID });
+      return harness;
+    }],
+    ['an extra injection', () => new BrokerCredentialHarness(true, provider('openai', 'https://api.openai.com/v1/responses',
+      [...bearer('api_key'), { target: 'header', name: 'x-synthetic-extra', field: 'api_key', scheme: 'raw' }], { api_key: 'synthetic-openai-key' }))],
+    ['codex injections in reversed order', () => new BrokerCredentialHarness(true, provider('codex', 'https://chatgpt.com/backend-api/codex/responses',
+      [CHATGPT_ACCOUNT_HEADER, ...bearer('access_token')], { access_token: SYNTHETIC_CODEX_TOKEN }))],
+    ['a non-default port', () => new BrokerCredentialHarness(true,
+      provider('openai', 'https://api.openai.com:8443/v1/responses', bearer('api_key'), { api_key: 'synthetic-openai-key' }))],
+  ])('stays on the uncached path for %s', async(_label, build) => {
+    const harness = build();
+    const managedReads = vi.spyOn(harness.authority.credentialReadCache, 'getOrLoadManaged');
+    await Promise.allSettled([harness.execute(), harness.execute()]);
+    expect(managedReads).not.toHaveBeenCalled();
+  });
+
+  // Story: An Azure OpenAI key is only ever cached for the resource it is configured for.
+  // Asked: 2026-12-14 · Source: VAULT-CACHE-BRIEF.md safety rules; acceptance C1, C8
+  // Catches: an Azure key cached and reused for a resource URL other than the account's stored one
+  it('keeps azure-openai uncached when the request origin is not the stored resource_url', async() => {
+    const mismatched = provider('azure-openai', AZURE_URL, AZURE_KEY,
+      { api_key: 'synthetic-azure-key', resource_url: 'https://other-synthetic.openai.azure.com' });
+    const launchThree = async(harness: BrokerCredentialHarness) => {
+      const decryptsPerLaunch: number[] = [];
+      const outcomes: string[] = [];
+      for (let launch = 0; launch < 3; launch++) {
+        const before = harness.decryptions;
+        outcomes.push(await harness.execute().then(() => 'sent', error => String((error as LocalVaultError).code)));
+        decryptsPerLaunch.push(harness.decryptions - before);
+      }
+      return { outcomes, decryptsPerLaunch };
+    };
+
+    const cached = await launchThree(new BrokerCredentialHarness(true, mismatched));
+    const cacheOff = await launchThree(new BrokerCredentialHarness(false, mismatched));
+    // Every launch decrypts again (nothing served from memory) and the result matches the cache-off path.
+    expect(cached.decryptsPerLaunch.every(count => count >= 1)).toBe(true);
+    expect(cached.outcomes).toEqual(cacheOff.outcomes);
   });
 });
