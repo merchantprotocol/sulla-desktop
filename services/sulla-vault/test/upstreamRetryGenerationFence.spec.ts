@@ -138,7 +138,7 @@ describe('Vault outbound retry generation fence', () => {
     await harness.client.freshResolutionStarted;
     expect(harness.factory.requests).toHaveLength(1);
     harness.cacheGeneration++;
-    await vi.advanceTimersByTimeAsync(250);
+    await vi.runAllTimersAsync();
 
     await expect(failed).resolves.toMatchObject({
       code: 'stale_credential_cache',
@@ -158,7 +158,7 @@ describe('Vault outbound retry generation fence', () => {
     void harness.open(true);
 
     await harness.client.freshResolutionStarted;
-    await vi.advanceTimersByTimeAsync(250);
+    await vi.runAllTimersAsync();
 
     expect(harness.factory.requests).toHaveLength(2);
   });
@@ -173,7 +173,7 @@ describe('Vault outbound retry generation fence', () => {
 
     await harness.client.freshResolutionStarted;
     harness.cacheGeneration++;
-    await vi.advanceTimersByTimeAsync(250);
+    await vi.runAllTimersAsync();
 
     expect(harness.factory.requests).toHaveLength(2);
   });
