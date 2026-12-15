@@ -174,7 +174,10 @@ describe('C3 wake after removal: re-clone the saved branch before the next turn'
 
   it('re-clones the pushed WIP branch blobless and lands exactly on the WIP commit, kept as a commit', async() => {
     // risk: data accuracy — the agent must continue exactly where it parked, including uncommitted work.
-    const { restorer, target, lookup } = setup(fixture, { records: [record(fixture)] });
+    const saved = record(fixture);
+    saved.repos[0].additionalBranches = ['agent/extra'];
+    Object.assign(saved, { pushedBranches: [{ branch: 'agent/extra', head: 'abcdef0123456789abcdef0123456789abcdef01' }] });
+    const { restorer, target, lookup } = setup(fixture, { records: [saved] });
 
     const outcome = await restorer.restore(target);
 
@@ -189,6 +192,9 @@ describe('C3 wake after removal: re-clone the saved branch before the next turn'
     expect(lookup.restored).toEqual([HASH]);
     const notice = restorer.noticeFor(outcome)!;
     expect(notice).toContain('sulla/wip/feature');
+    expect(notice).toContain(`repo -> sulla/wip/feature @ ${ fixture.wipCommit.slice(0, 12) }`);
+    expect(notice).toContain('repo: agent/extra');
+    expect(notice).toContain('agent/extra @ abcdef012345');
     expect(notice).toContain('from agent/feature');
     expect(notice).not.toContain('Automatic workspace restore failed');
   });
@@ -233,17 +239,44 @@ describe('C3 wake after removal: re-clone the saved branch before the next turn'
     expect(lookup.restored).toEqual([]);
     const notice = restorer.noticeFor(outcome)!;
     expect(notice).toMatch(/^Automatic workspace restore failed: .*saved commit is not on the remote/);
+    expect(notice).toContain(`repo -> agent/feature @ ${ fixture.unpushedCommit.slice(0, 12) }`);
     expect(notice).toContain(AgentWorkspaceRestorer.UNAVAILABLE_NOTICE);
   });
 
-  it('fails clearly when the saved branch is gone from the remote', async() => {
+  it('recovers a deleted branch by fetching the saved SHA and recreating its local branch', async() => {
+    fixture.git(fixture.author, 'push', '--quiet', 'origin', 'agent/feature:refs/heads/deleted/branch');
+    fixture.git(fixture.author, 'push', '--quiet', 'origin', '--delete', 'deleted/branch');
     const saved = record(fixture, { repos: [{ relativePath: 'repo', remoteUrl: fixture.remoteUrl, branch: 'deleted/branch', head: fixture.agentHead }] });
     const { restorer, target } = setup(fixture, { records: [saved] });
 
     const outcome = await restorer.restore(target);
 
-    expect(outcome.status).toBe('failed');
-    expect(restorer.noticeFor(outcome)).toContain('deleted/branch');
+    expect(outcome).toMatchObject({ status: 'restored', repos: [{ relativePath: 'repo', branch: 'deleted/branch', head: fixture.agentHead }] });
+    expect(fixture.inWorkspace('repo', 'rev-parse', 'HEAD')).toBe(fixture.agentHead);
+    expect(fixture.inWorkspace('repo', 'symbolic-ref', '--short', 'HEAD')).toBe('deleted/branch');
+    expect(restorer.noticeFor(outcome)).toContain(`repo -> deleted/branch @ ${ fixture.agentHead.slice(0, 12) }`);
+  });
+
+  it('restores good repos and records a later repo failure without aborting the workspace restore', async() => {
+    const saved = record(fixture, { repos: [
+      { relativePath: 'a', remoteUrl: fixture.remoteUrl, branch: 'sulla/wip/feature', head: fixture.agentHead, wipCommit: fixture.wipCommit },
+      { relativePath: 'b', remoteUrl: fixture.remoteUrl, branch: 'deleted/branch', head: fixture.unpushedCommit },
+    ] });
+    const { restorer, target, lookup } = setup(fixture, { records: [saved] });
+
+    const outcome = await restorer.restore(target);
+
+    expect(outcome).toMatchObject({
+      status: 'restored',
+      repos: [{ relativePath: 'a', head: fixture.wipCommit }],
+      repoResults: [
+        { relativePath: 'a', status: 'restored', sha: fixture.wipCommit },
+        { relativePath: 'b', status: 'failed', sha: fixture.unpushedCommit },
+      ],
+    });
+    expect(fixture.inWorkspace('a', 'rev-parse', 'HEAD')).toBe(fixture.wipCommit);
+    expect(lookup.restored).toEqual([]);
+    expect(restorer.noticeFor(outcome)).toContain(`b -> deleted/branch @ ${ fixture.unpushedCommit.slice(0, 12) }`);
   });
 
   it('refuses a saved path that escapes the workspace', async() => {
@@ -252,10 +285,23 @@ describe('C3 wake after removal: re-clone the saved branch before the next turn'
     const { restorer, target, commands } = setup(fixture, { records: [saved] });
 
     const outcome = await restorer.restore(target);
-
-    expect(outcome).toMatchObject({ status: 'failed' });
+    expect(outcome).toMatchObject({
+      status: 'failed',
+      repoResults: [{ relativePath: '../../etc', branch: 'agent/feature', sha: fixture.agentHead, status: 'failed' }],
+    });
     expect(outcome.status === 'failed' && outcome.reason).toContain('escapes the workspace');
     expect(commands.commands).toEqual([]);
+  });
+
+  it('uses a recorded original path outside WorkingDir only when it is under /tmp', async() => {
+    const saved = record(fixture, { repos: [{ relativePath: '../../outside', remoteUrl: fixture.remoteUrl, branch: 'agent/feature', head: fixture.agentHead }] });
+    Object.assign(saved.repos[0], { absolutePath: path.join(fixture.root, 'outside-repo') });
+    const { restorer, target } = setup(fixture, { records: [saved] });
+
+    const outcome = await restorer.restore(target);
+
+    expect(outcome).toMatchObject({ status: 'restored', repos: [{ relativePath: '../../outside', head: fixture.agentHead }] });
+    expect(fixture.git(path.join(fixture.root, 'outside-repo'), 'rev-parse', 'HEAD')).toBe(fixture.agentHead);
   });
 
   it('stops at the time budget instead of running past the 3 minute target', async() => {
@@ -268,8 +314,10 @@ describe('C3 wake after removal: re-clone the saved branch before the next turn'
 
     const outcome = await restorer.restore(target);
 
-    expect(outcome.status).toBe('failed');
-    expect(outcome.status === 'failed' && outcome.reason).toContain('budget');
+    expect(outcome).toMatchObject({ status: 'restored', repoResults: [
+      { relativePath: 'a', status: 'restored' },
+      { relativePath: 'b', status: 'failed', reason: expect.stringContaining('budget') },
+    ] });
   });
 
   it('keeps today\'s fallback notice when nothing was recorded', async() => {
@@ -422,7 +470,7 @@ describe('C3 stopped/failed work kept as a bundle comes back on wake', () => {
     expect(fixture.inWorkspace('repo', 'rev-parse', 'HEAD')).toBe(fixture.wipCommit);
     expect(streams.containers).toEqual([target.containerName]);
     expect(lookup.restored).toEqual([HASH]);
-    expect(restorer.noticeFor(outcome)).toContain('local on agent/unpushed');
+    expect(restorer.noticeFor(outcome)).toContain(`local -> agent/unpushed @ ${ fixture.unpushedCommit.slice(0, 12) }`);
     expect(restorer.noticeFor(outcome)).toContain('never pushed, so push it when you can');
   });
 

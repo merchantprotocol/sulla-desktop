@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { AgentWorkspaceSaveGitScript } from './AgentWorkspaceSaveGitScript';
+import { CONTAINER_GIT_CACHE_ROOT, VM_GIT_CACHE_ROOT } from '../../agent/services/gitCache/GitCachePaths';
 
 /** Runs a VM program (argv) with stdin and a deadline; resolves stdout, rejects on a non-zero exit. */
 export interface AgentWorkspaceSaveShellPort {
@@ -46,7 +47,8 @@ export interface AgentWorkspaceSandboxRepo {
  * Throwaway `docker run --rm` containers that run git against an agent's
  * checkout without the VM ever running git on it as root (review MUST-FIX 1).
  * Every sandbox: cap-drop ALL, no-new-privileges, the .git owner's uid, the
- * agent's own image, only the UpperDir mounted, no token unless it is the push.
+ * agent's own image, only the UpperDir and read-only git mirror cache mounted,
+ * no token unless it is the push.
  */
 export class AgentWorkspaceSaveSandbox {
   static readonly UPPER_MOUNT = '/upper';
@@ -87,6 +89,7 @@ export class AgentWorkspaceSaveSandbox {
     script: string,
     args: string[],
     name: string,
+    gitCacheAvailable = true,
   ): string[] {
     if (!AgentWorkspaceSaveSandbox.OWNER.test(repo.owner)) throw new Error(`refusing sandbox owner ${ repo.owner }`);
     if (!AgentWorkspaceSaveSandbox.IMAGE.test(repo.image)) throw new Error('the container has no usable image');
@@ -102,6 +105,7 @@ export class AgentWorkspaceSaveSandbox {
       '--log-driver', 'none',
       '--entrypoint', 'sh',
       '--mount', `type=bind,src=${ repo.upperDir },dst=${ AgentWorkspaceSaveSandbox.UPPER_MOUNT }${ options.upperReadOnly ? ',readonly' : '' }`,
+      ...(gitCacheAvailable ? ['--mount', `type=bind,src=${ VM_GIT_CACHE_ROOT },dst=${ CONTAINER_GIT_CACHE_ROOT },readonly`] : []),
       ...(options.stage ? ['--mount', `type=bind,src=${ options.stage },dst=${ AgentWorkspaceSaveSandbox.STAGE_MOUNT }`] : []),
       repo.image,
       '-c', script, `sulla-workspace-${ step }`,
@@ -119,13 +123,23 @@ export class AgentWorkspaceSaveSandbox {
     stdin: string,
   ): Promise<string> {
     const name = `${ this.namePrefix }-${ step }-${ ++this.sequence }`;
-    const argv = this.argv(step, repo, options, script, args, name);
+    const argv = this.argv(step, repo, options, script, args, name, await this.gitCacheAvailable());
     try {
       return await this.shell.run(argv, stdin, this.timeoutMs);
     } catch (error) {
       // A timed-out CLI does not stop the container; make sure nothing keeps running.
       await this.shell.run(['docker', 'rm', '-f', name], '', 30_000).catch(() => undefined);
       throw error;
+    }
+  }
+
+  /** Docker rejects a bind mount whose VM-side source is absent; omit it for old runtimes without the cache. */
+  private async gitCacheAvailable(): Promise<boolean> {
+    try {
+      await this.shell.run(['sh', '-c', 'test -d "$1"', 'sulla-save-git-cache-check', VM_GIT_CACHE_ROOT], '', Math.min(this.timeoutMs, 5_000));
+      return true;
+    } catch {
+      return false;
     }
   }
 }

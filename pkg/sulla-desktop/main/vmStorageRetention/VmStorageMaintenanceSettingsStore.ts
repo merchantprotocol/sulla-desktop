@@ -39,7 +39,8 @@ export class VmStorageMaintenanceSettingsStore {
   /** Validates the whole patch before writing any key, then notifies listeners. Serialized. */
   update(input: unknown): Promise<VmStorageMaintenanceSettings> {
     const operation = this.updateSerial.then(async() => {
-      const patch = VmStorageMaintenanceSettings.validatePatch(input);
+      const current = await this.read();
+      const patch = VmStorageMaintenanceSettings.validatePatch(input, current.values);
       for (const [field, value] of Object.entries(patch) as [VmStorageMaintenanceSettingField, boolean | number][]) {
         await this.backend.set(VM_STORAGE_MAINTENANCE_SETTING_KEYS[field], value, typeof value === 'boolean' ? 'boolean' : 'number');
       }

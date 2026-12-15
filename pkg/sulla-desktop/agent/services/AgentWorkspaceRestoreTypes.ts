@@ -17,6 +17,8 @@ export interface SavedWorkspaceRepo {
   wipCommit?:      string;
   /** The branch the agent was on when it differs from the pushed ref. */
   originalBranch?: string;
+  /** Other branch names pushed for this repository while the workspace was saved. */
+  additionalBranches?: string[];
 }
 
 /**
@@ -135,6 +137,19 @@ export interface RestoredRepo {
   source?:        'remote' | 'bundle';
 }
 
+/** One record repository's independent restore result, including failures. */
+export interface WorkspaceRepoRestoreResult {
+  relativePath: string;
+  branch:       string;
+  /** Saved SHA (WIP commit when present), not necessarily the checked-out remote tip. */
+  sha:           string;
+  status:        'restored' | 'failed';
+  restoredHead?: string;
+  remoteRelation?: RestoredRepo['remoteRelation'];
+  source?:       RestoredRepo['source'];
+  reason?:       string;
+}
+
 /** Work the receipt fallback could not bring back (it was never pushed). */
 export interface LostWorkSummary {
   dirtyFiles:      number;
@@ -144,9 +159,9 @@ export interface LostWorkSummary {
 }
 
 export type AgentWorkspaceRestoreOutcome =
-  | { status: 'restored'; source: 'record' | 'receipt'; repos: RestoredRepo[]; durationMs: number; lostWork?: LostWorkSummary; originalBranches?: Record<string, string> }
+  | { status: 'restored'; source: 'record' | 'receipt'; repos: RestoredRepo[]; repoResults: WorkspaceRepoRestoreResult[]; durationMs: number; lostWork?: LostWorkSummary; originalBranches?: Record<string, string>; extraPushedBranches?: string[] }
   | { status: 'no-record'; durationMs: number }
-  | { status: 'failed'; reason: string; durationMs: number };
+  | { status: 'failed'; reason: string; durationMs: number; repoResults?: WorkspaceRepoRestoreResult[]; extraPushedBranches?: string[] };
 
 export interface AgentWorkspaceRestoreLogger {
   info(message: string): void;

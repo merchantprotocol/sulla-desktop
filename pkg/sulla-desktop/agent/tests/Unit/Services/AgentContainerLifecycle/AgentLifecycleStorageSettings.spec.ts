@@ -10,6 +10,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { AgentContainerPruneSettingsReader } from '@pkg/main/vmStorageRetention/AgentContainerPruneSettingsReader';
+import { VmStorageMaintenanceSettingsStore } from '@pkg/main/vmStorageRetention/VmStorageMaintenanceSettingsStore';
 import {
   VM_STORAGE_MAINTENANCE_DEFAULTS,
   VM_STORAGE_MAINTENANCE_SETTING_KEYS,
@@ -102,6 +103,25 @@ describe('C7 agent lifecycle storage settings', () => {
   it('rejects an invalid lifecycle patch and accepts a valid one by dotted key', () => {
     expect(() => VmStorageMaintenanceSettings.validatePatch({ 'storage.agentLifecycle.depsIdleMinutes': 0 })).toThrow(/depsIdleMinutes/);
     expect(VmStorageMaintenanceSettings.validatePatch({ 'storage.lowDisk.targetFreeGb': 40 })).toEqual({ lowDiskTargetFreeGb: 40 });
+  });
+
+  // risk: data loss — a reclaim target at or below its trigger can end pruning before space is recovered.
+  it('rejects target-at-or-below-trigger writes before persisting any setting', async() => {
+    expect(() => VmStorageMaintenanceSettings.validatePatch({ lowDiskTriggerFreeGb: 20, lowDiskTargetFreeGb: 20 })).toThrow(/targetFreeGb.*greater than.*triggerFreeGb/);
+    expect(() => VmStorageMaintenanceSettings.validatePatch({ lowDiskTriggerFreeGb: 20, lowDiskTargetFreeGb: 19 })).toThrow(/targetFreeGb.*greater than.*triggerFreeGb/);
+
+    const values = new Map<string, unknown>([
+      [VM_STORAGE_MAINTENANCE_SETTING_KEYS.lowDiskTriggerFreeGb, 20],
+      [VM_STORAGE_MAINTENANCE_SETTING_KEYS.lowDiskTargetFreeGb, 25],
+    ]);
+    const writes: string[] = [];
+    const store = new VmStorageMaintenanceSettingsStore({
+      get: async(property, defaultValue) => values.get(property) ?? defaultValue,
+      set: async(property, value) => { writes.push(`${ property }=${ value }`); values.set(property, value); },
+    });
+
+    await expect(store.update({ lowDiskTargetFreeGb: 20 })).rejects.toThrow(/targetFreeGb.*greater than.*triggerFreeGb/);
+    expect(writes).toEqual([]);
   });
 
   // risk: business rule — a target below the trigger would stop low-disk reclaim before it starts.
