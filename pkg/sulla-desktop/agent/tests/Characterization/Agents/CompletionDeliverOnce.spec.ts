@@ -228,7 +228,7 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
     const failed = (await finishedChild(threadId, 'retry me')).entry;
     const { agentCompletionProvider } = await import('../../../app/Providers/AgentCompletionServiceProvider');
     const retry = vi.spyOn(agentCompletionProvider.inbox, 'requeueAfterFailure');
-    vi.mocked(GraphRegistry.get).mockReturnValue(undefined);
+    vi.mocked(GraphRegistry.get).mockReturnValue(null);
     Object.assign(service, {
       completionWakeFlights: new Map(), completionWakeSettlements: new Set(), recoveryAbort: new AbortController(),
     });
@@ -265,7 +265,7 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
     vi.spyOn(GraphRegistry, 'get').mockReturnValue({ graph, state } as any);
     const { parkedAgentRehydrator } = await import('../../../services/ParkedAgentRehydrator');
     vi.spyOn(parkedAgentRehydrator, 'isTerminalDelegatedThread').mockResolvedValue(false);
-    vi.spyOn(parkedAgentRehydrator, 'resolve').mockResolvedValue(undefined);
+    vi.spyOn(parkedAgentRehydrator, 'resolve').mockResolvedValue(null);
 
     const service = bareInstance() as any;
     Object.assign(service, {
