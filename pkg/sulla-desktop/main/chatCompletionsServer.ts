@@ -2115,7 +2115,9 @@ export class ChatCompletionsServer {
         }
       }
 
-      if (usesContainerVaultAuthority()) {
+      // The new container dispatcher must not reach the legacy path, which injects
+      // outside Vault and cannot scrub Vault-injected values from the response.
+      if (dispatch || usesContainerVaultAuthority()) {
         return res.status(503).json({ success: false, status: 503, error: 'Vault broker service identity is not configured' });
       }
 
