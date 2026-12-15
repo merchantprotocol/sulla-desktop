@@ -107,6 +107,7 @@ export class BrokerStreamSender {
         failureMessage: 'Broker upstream stream failed',
         timeline,
         signal: abortController.signal,
+        beforeAttempt: () => this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared),
       }, {
         canRetry: () => !aborted && !started && !requestBody,
         onRequest: request => {
@@ -135,7 +136,12 @@ export class BrokerStreamSender {
             status: response.statusCode ?? 502,
             headers: outputHeaders,
             signal: abortController.signal,
-            beforeFinish: () => this.host.requireGeneration(prepared.generation),
+            beforeStart: () => this.host.parts.brokerRequests.assertPreparedCredentialAuthorityAndProfileCurrent(prepared),
+            beforeChunk: () => this.host.parts.brokerRequests.assertPreparedCredentialAuthorityAndProfileCurrent(prepared),
+            beforeFinish: () => {
+              this.host.requireGeneration(prepared.generation);
+              this.host.parts.brokerRequests.assertPreparedCredentialAuthorityAndProfileCurrent(prepared);
+            },
             onStarted: () => { outputStarted = true; },
           }).then(() => {
             this.host.inFlight.delete(request);
