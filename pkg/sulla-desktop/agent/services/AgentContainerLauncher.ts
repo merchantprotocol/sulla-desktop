@@ -540,11 +540,10 @@ export async function stopAgentContainer(
       if (!runtime.stop) throw new Error('Container runtime does not support stopping retained worker containers');
       await runtime.stop(id, 5);
     } else if (state.Status === 'created') {
-      // A create-success/start-failure still needs FinishedAt for retention;
-      // starting it without attaching sends no prompt, then stop it at once.
-      if (!runtime.stop) throw new Error('Container runtime does not support stopping retained worker containers');
-      await runtime.start(id);
-      await runtime.stop(id, 5);
+      // Mount verification can refuse this container before its first start.
+      // Never start an unverified container as a cleanup side effect; leave it
+      // Created and quarantined (retained-workspace recovery only accepts exited).
+      log.warn(`[AgentContainer] Leaving never-started container ${ safeName(name) } Created during cleanup`);
     }
   } finally {
     liveAgentContainerNames.delete(name);
@@ -1104,19 +1103,19 @@ async function cleanupContainerResources(
     retainedGuestPaths:      [],
     workspaceDecisionReason: 'worker workspace is held in the retained container writable layer',
   };
-  let containerStopped = !containerId;
+  let containerInactive = !containerId;
   if (containerId) {
     await cleanupOwner.run(`container:${ containerId }`, () => stopAgentContainer(runtime, containerId, removal.name, removal.reason, removal.caller))
       .then(async() => {
-        containerStopped = true;
+        containerInactive = true;
         await unregisterSullaFilesActor(containerId);
       })
       .catch(error => failures.push(error));
   }
-  if (containerStopped && providerFiles) {
+  if (containerInactive && providerFiles) {
     try { await providerFiles.dispose() } catch (error) { failures.push(error) }
   }
-  if (containerStopped && secretDir) {
+  if (containerInactive && secretDir) {
     await cleanupOwner.run(`secrets:${ secretDir }`, () => removeContainerSecrets(secretDir)).catch(error => failures.push(error));
   }
   if (failures.length) throw new AggregateError(failures, 'Agent container cleanup remains pending');
