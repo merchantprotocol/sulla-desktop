@@ -59,6 +59,7 @@ export class BrokerExecutionService {
       if (AgentMailboxCloudLane.handles(input.operation)) return await this.host.parts.sullaCloud.agentMailboxes().execute(input);
       const prepared = await this.host.parts.brokerRequests.prepareBrokerRequest(input, serviceId, token, timeline, signal);
       signal?.throwIfAborted();
+      this.host.requireGeneration(prepared.generation);
       const result = await this.host.parts.upstream.send(
         prepared.target, input.method, prepared.headers, prepared.body,
         input.responseType ?? 'json', prepared.generation, prepared.maxRequestBytes, timeline, signal,
@@ -131,6 +132,7 @@ export class BrokerExecutionService {
       }
       const prepared = await this.host.parts.brokerRequests.prepareBrokerRequest(streamInput, serviceId, token, timeline);
       if (signal?.aborted) return;
+      this.host.requireGeneration(prepared.generation);
       if (requestBody && prepared.body !== undefined) {
         throw new LocalVaultError('invalid_operation', 400, 'A streamed request body cannot be rewritten by this operation');
       }
