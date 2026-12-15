@@ -461,6 +461,14 @@
           </button>
         </div>
 
+        <p
+          v-if="saveFeedback"
+          :class="saveFeedback.error ? 'editor-error-text' : 'editor-success-text'"
+          :role="saveFeedback.error ? 'alert' : 'status'"
+        >
+          {{ saveFeedback.message }}
+        </p>
+
         <!-- Actions card -->
         <div class="editor-actions">
           <button
@@ -616,7 +624,9 @@ const isEditing = computed(() => !!props.accountId);
 // Form state
 const accountLabel = ref('');
 const formData = ref<Record<string, string>>({});
+const originalFormData = ref<Record<string, string>>({});
 const errors = ref<Record<string, string>>({});
+const saveFeedback = ref<{ message: string; error: boolean } | null>(null);
 const passwordVisible = ref<Record<string, boolean>>({});
 const oauthError = ref('');
 
@@ -700,6 +710,7 @@ async function loadIntegration() {
       }
 
       formData.value = data;
+      originalFormData.value = { ...data };
       extraUrls.value = loadedExtraUrls;
       customProperties.value = loadedCustomProps;
       const label = await integrationService.getAccountLabel(props.integrationId, props.accountId);
@@ -785,6 +796,7 @@ function validateForm(): boolean {
 }
 
 async function handleSave() {
+  saveFeedback.value = null;
   if (!integration.value || !validateForm()) return;
   saving.value = true;
   try {
@@ -816,8 +828,16 @@ async function handleSave() {
         value:          u,
       }));
 
+    // Keep credentials that no longer appear in the current integration
+    // schema. The form cannot display or edit those stored properties.
+    const visiblePropertyKeys = new Set(visibleProperties.value.map(property => property.key));
+    const valuesToSave = { ...formData.value };
+    for (const [key, value] of Object.entries(originalFormData.value)) {
+      if (!visiblePropertyKeys.has(key)) valuesToSave[key] = value;
+    }
+
     const inputs = [
-      ...Object.entries(formData.value).map(([key, value]) => ({
+      ...Object.entries(valuesToSave).map(([key, value]) => ({
         integration_id: props.integrationId,
         account_id:     targetAccountId,
         property:       key,
@@ -834,9 +854,14 @@ async function handleSave() {
         await integrationService.setActiveAccount(props.integrationId, targetAccountId);
       }
     }
+    saveFeedback.value = { message: 'Saved.', error: false };
     emit('saved', targetAccountId);
   } catch (err) {
-    console.error('[AccountEditor] Save failed:', err);
+    console.error('[AccountEditor] Save failed.');
+    saveFeedback.value = {
+      message: err instanceof Error ? err.message : 'Could not save account. Please try again.',
+      error:   true,
+    };
   } finally {
     saving.value = false;
   }
@@ -942,7 +967,9 @@ watch(() => props.prefillPassword, (pw) => {
 
 watch(() => [props.integrationId, props.accountId], () => {
   formData.value = {};
+  originalFormData.value = {};
   errors.value = {};
+  saveFeedback.value = null;
   accountLabel.value = '';
   loadIntegration();
 });
@@ -1188,6 +1215,12 @@ watch(() => [props.integrationId, props.accountId], () => {
 .editor-error-text {
   font-size: 12px;
   color: var(--status-error);
+  margin-top: 4px;
+}
+
+.editor-success-text {
+  font-size: 12px;
+  color: var(--status-success);
   margin-top: 4px;
 }
 
