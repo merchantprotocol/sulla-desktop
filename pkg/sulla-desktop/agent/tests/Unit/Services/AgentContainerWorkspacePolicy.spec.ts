@@ -4,7 +4,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
-import { AgentContainerWorkspacePolicy } from '../../../services/AgentContainerWorkspacePolicy';
+import { AgentContainerMountCompatibilityError, AgentContainerWorkspacePolicy } from '../../../services/AgentContainerWorkspacePolicy';
 import { AgentContainerNameGenerator, AgentContainerWorkspaceRecovery } from '../../../services/AgentContainerWorkspaceRecovery';
 
 describe('agent container workspace policy', () => {
@@ -26,31 +26,55 @@ describe('agent container workspace policy', () => {
     expect(events).toEqual(['ensure:/mnt/data/sulla/runtime/git-cache', 'docker-create']);
   });
 
-  it.each(['chat-lifecycle', 'delegated-job-runner'] as const)('isolates %s specs in the container layer', kind => {
-    // risk: a worker checkout or scratch write still consumes shared VM workspace storage
+  // Story: Jonathon can launch either worker path with Files as the only app-provided writable host bind so agent work cannot spill into VM storage
+  // Asked: 2026-12-14 · Source: hourly storage sweep brief / PR #3912
+  // Catches: a launcher accepting a writable workspace, provider-home, secret, seed, CLI, CA, or Git-cache host bind
+  it.each(['chat-lifecycle', 'delegated-job-runner'] as const)('permits only the Files propagation anchor as a writable host bind for %s', kind => {
     const policy = new AgentContainerWorkspacePolicy();
-    const base = kind === 'chat-lifecycle'
-      ? {
-        name: 'sulla-agent-chat-1-a1b2c3d4', image: 'agent-image', workingDir: '/workspace/sulla-agents/abc',
-        binds: ['/run/secrets/sulla-agent:/run/secrets/sulla-agent:ro',
-          '/mnt/worktrees:/mnt/worktrees:rw',
-          '/mnt/data/sulla/runtime/conversations/thread/workspace:/workspace/sulla-agents/abc:rw',
-          '/mnt/data/sulla/runtime/conversations/thread/home/claude:/home/sulla/.claude:rw'],
-      }
-      : {
-        name: 'sulla-agent-job-1-a1b2c3d4', image: 'agent-image', workingDir: '/workspace',
-        binds: ['/run/secrets/sulla-agent:/run/secrets/sulla-agent:rw',
-          '/mnt/data/sulla/runtime/agents/job-1:/workspace:rw',
-          '/mnt/data/sulla/runtime/memory-seed:/opt/sulla-memory-seed:ro'],
-      };
+    const tmpfs = {
+      '/tmp': 'rw,nosuid,nodev,noexec,mode=1777',
+      '/dev/shm': 'rw,nosuid,nodev,noexec,mode=1777',
+      '/home/sulla/.claude': 'rw,nosuid,nodev,noexec,mode=0700',
+      '/home/sulla/.codex': 'rw,nosuid,nodev,noexec,mode=0700',
+      '/home/sulla/.gemini': 'rw,nosuid,nodev,noexec,mode=0700',
+    };
+    const spec = policy.apply({
+      name: 'synthetic-' + kind,
+      image: 'synthetic-agent-image',
+      binds: ['/mnt/sulla:/mnt/sulla:rslave'],
+      tmpfs,
+    } as any);
 
-    const spec = policy.apply(base as any);
+    const mounts = policy.describeEffectiveBinds(spec.binds ?? []);
+    expect(mounts.filter(mount => mount.access === 'read-write')).toEqual([
+      expect.objectContaining({ sourceClass: 'files-anchor', target: '/mnt/sulla', mode: 'rslave' }),
+    ]);
+    expect(mounts).toContainEqual(expect.objectContaining({ sourceClass: 'git-cache', access: 'read-only' }));
     expect(spec.autoRemove).toBe(false);
-    expect(spec.binds).not.toContain('/mnt/worktrees:/mnt/worktrees:rw');
-    expect(spec.binds?.some(bind => /:(?:\/workspace(?:\/|:)|\/mnt\/data\/sulla\/runtime\/conversations\/[^:]+\/workspace(?:\/|:)|\/mnt\/data\/sulla\/runtime\/agents\/[^:]+:)/.test(bind))).toBe(false);
-    expect(spec.binds).toContain('/mnt/data/sulla/runtime/git-cache:/opt/sulla/git-cache:ro');
-    // Persistent provider homes remain bind-mounted, but caches never go there.
-    if (kind === 'chat-lifecycle') expect(spec.binds).toContain('/mnt/data/sulla/runtime/conversations/thread/home/claude:/home/sulla/.claude:rw');
+  });
+
+  // Story: Jonathon's workers fail closed before creation or resume when a requested or retained mount is outside the supported storage boundary
+  // Asked: 2026-12-14 · Source: hourly storage sweep brief / PR #3912
+  // Catches: a legacy VM workspace or other writable host path reaching a worker container
+  it.each([
+    '/mnt/worktrees:/mnt/worktrees:rw',
+    '/mnt/data/sulla/runtime/agents/job-1:/workspace:rw',
+    '/mnt/data/sulla/runtime/conversations/thread/home/claude:/home/sulla/.claude:rw',
+    '/synthetic/unknown:/synthetic/unknown:ro',
+  ])('refuses unsupported explicit mount %s', bind => {
+    const policy = new AgentContainerWorkspacePolicy();
+    expect(() => policy.describeEffectiveBinds([bind])).toThrow(AgentContainerMountCompatibilityError);
+  });
+
+  // Story: Jonathon's workers do not start a retained container whose effective mounts cannot be proved safe
+  // Asked: 2026-12-14 · Source: hourly storage sweep brief / PR #3912
+  // Catches: missing inspection data or a retained legacy workspace being treated as compatible
+  it.each([
+    {},
+    { HostConfig: { Binds: ['/mnt/worktrees:/mnt/worktrees:rw'], Tmpfs: {} }, Mounts: [] },
+  ])('rejects an unavailable or unsupported retained mount inventory before start', inventory => {
+    const policy = new AgentContainerWorkspacePolicy();
+    expect(() => policy.assertContainerMounts(inventory)).toThrow(AgentContainerMountCompatibilityError);
   });
 
   it('keeps provider session homes while routing temp and package caches into the writable layer', () => {
@@ -122,3 +146,4 @@ describe('agent container generation and recovery', () => {
     expect(messages[0].content).toContain(notice);
   });
 });
+
