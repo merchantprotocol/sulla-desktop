@@ -310,7 +310,7 @@ class RetrievalBenchmark {
         const items = await arm.retrieve(fixture.query, false);
         warmLatencies.push(performance.now() - warmStart);
         const rendered = this.renderer.render(items.map(({ domain: _domain, ...item }) => item), { scope: SCOPE });
-        const kept = new Set(rendered.items.map((item: EvidenceItem) => `${ item.evidenceId }@${ item.revisionId }`));
+        const kept = new Set(rendered.items.map(item => `${ item.evidenceId }@${ item.revisionId }`));
         const keptItems = items.filter(item => kept.has(`${ item.evidenceId }@${ item.revisionId }`));
         const metrics = this.scorer.score({
           fixture: { ...fixture, scope: SCOPE, cutoff: CUTOFF, expectedEvidence: fixture.expected, permittedEvidence: permitted },
@@ -329,7 +329,8 @@ class RetrievalBenchmark {
   }
 
   private summarize(rows: Record<string, any>[], prepareMs: number, warm: number[], cold: number[]): Record<string, unknown> {
-    const mean = (values: number[]) => values.length ? Number(PercentileCalculator.mean(values).toFixed(3)) : null;
+    const rounded = (value: number | null, digits: number) => value === null ? null : Number(value.toFixed(digits));
+    const mean = (values: number[]) => rounded(PercentileCalculator.mean(values), 3);
     const answerable = rows.filter(row => row.expectedCount > 0);
     const families: Record<string, unknown> = {};
     for (const family of [...new Set(rows.map(row => row.family as string))]) {
@@ -356,8 +357,8 @@ class RetrievalBenchmark {
       meanItemsKept: mean(rows.map(row => row.keptItems)),
       meanDomainsInContext: mean(rows.map(row => row.domainsInContext)),
       prepareMs: Number(prepareMs.toFixed(1)),
-      warmRetrievalMs: { p50: Number(PercentileCalculator.nearestRank(warm, 0.5).toFixed(2)), p95: Number(PercentileCalculator.nearestRank(warm, 0.95).toFixed(2)) },
-      coldRetrievalMs: { p50: Number(PercentileCalculator.nearestRank(cold, 0.5).toFixed(2)), p95: Number(PercentileCalculator.nearestRank(cold, 0.95).toFixed(2)) },
+      warmRetrievalMs: { p50: rounded(PercentileCalculator.nearestRank(warm, 0.5), 2), p95: rounded(PercentileCalculator.nearestRank(warm, 0.95), 2) },
+      coldRetrievalMs: { p50: rounded(PercentileCalculator.nearestRank(cold, 0.5), 2), p95: rounded(PercentileCalculator.nearestRank(cold, 0.95), 2) },
       families,
       perCase: rows.map(row => ({ caseId: row.caseId, recall: row.recall, precision: Number(row.precision.toFixed(3)), kept: row.keptItems })),
     };
