@@ -123,7 +123,7 @@ export class ResourceRecorder {
   private started = false;
   private sampleInProgress = false;
   private fastSamplingUntil = 0;
-  private wakeProbeUntil = 0;
+  private readonly wakeProbeUntil: Record<WakeTrigger, number> = { resume: 0, unlock: 0 };
   private writeSummaryUntil = 0;
   private nextWriteSummaryAt = 0;
   private writeSummaryWindowStart = 0;
@@ -225,7 +225,7 @@ export class ResourceRecorder {
       return;
     }
     this.started = false;
-    this.wakeProbeUntil = 0;
+    this.clearWakeProbeWindows();
     this.pendingWakeTriggers.clear();
     this.abortWakeProbe();
     this.invalidateGuestMemory();
@@ -246,7 +246,7 @@ export class ResourceRecorder {
     if (!this.started || !this.log) return;
     this.log.write({ event: 'power_event', powerEvent: 'suspend' });
     this.log.flush();
-    this.wakeProbeUntil = 0;
+    this.clearWakeProbeWindows();
     this.pendingWakeTriggers.clear();
     this.abortWakeProbe();
     this.invalidateGuestMemory();
@@ -259,7 +259,7 @@ export class ResourceRecorder {
     this.log.write({ event: 'power_event', powerEvent: 'resume' });
     this.invalidateGuestMemory();
     this.beginBurstWindow(now);
-    this.beginWakeProbeWindow(now);
+    this.beginWakeProbeWindow('resume', now);
     this.clearSampleTimer();
     this.requestSample('resume');
   };
@@ -273,7 +273,7 @@ export class ResourceRecorder {
     const now = this.now();
     this.log.write({ event: 'power_event', powerEvent: 'unlock-screen' });
     this.invalidateGuestMemory();
-    this.beginWakeProbeWindow(now);
+    this.beginWakeProbeWindow('unlock', now);
     this.clearSampleTimer();
     this.requestSample('unlock');
   };
@@ -286,8 +286,17 @@ export class ResourceRecorder {
     this.writeMonitor?.resetMinuteTotals();
   }
 
-  private beginWakeProbeWindow(now: number): void {
-    this.wakeProbeUntil = Math.max(this.wakeProbeUntil, now + this.wakeProbeDurationMs);
+  private beginWakeProbeWindow(trigger: WakeTrigger, now: number): void {
+    this.wakeProbeUntil[trigger] = now + this.wakeProbeDurationMs;
+  }
+
+  private clearWakeProbeWindows(): void {
+    this.wakeProbeUntil.resume = 0;
+    this.wakeProbeUntil.unlock = 0;
+  }
+
+  private hasActiveWakeProbe(now: number): boolean {
+    return now < this.wakeProbeUntil.resume || now < this.wakeProbeUntil.unlock;
   }
 
   private disabledByEnvironment(): boolean {
@@ -320,7 +329,7 @@ export class ResourceRecorder {
   }
 
   private samplingIntervalMs(now: number): number {
-    return now < this.fastSamplingUntil || now < this.wakeProbeUntil ? this.fastSamplingMs : this.normalSamplingMs;
+    return now < this.fastSamplingUntil || this.hasActiveWakeProbe(now) ? this.fastSamplingMs : this.normalSamplingMs;
   }
 
   private clearSampleTimer(): void {
@@ -337,7 +346,7 @@ export class ResourceRecorder {
   }
 
   private async captureWakeMemory(): Promise<WakeMemorySnapshot | null> {
-    if (!this.started || this.now() >= this.wakeProbeUntil || this.wakeProbeAbortController) return null;
+    if (!this.started || !this.hasActiveWakeProbe(this.now()) || this.wakeProbeAbortController) return null;
     const controller = new AbortController();
     this.wakeProbeAbortController = controller;
     try {
