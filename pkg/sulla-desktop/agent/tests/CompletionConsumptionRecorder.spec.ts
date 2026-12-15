@@ -27,11 +27,12 @@ describe('CompletionConsumptionRecorder', () => {
     const answered = { jobId: 'child-a', taskIndex: 0, results: [] };
     const unseen = { jobId: 'child-b', taskIndex: 0, results: [] };
     recorder.recordInjected([answered, unseen]);
-    recorder.confirmAnswered([
+    const answeredCompletions = recorder.confirmAnswered([
       { role: 'user', content: 'result A', metadata: { source: 'sub_agent_completion', completionEntries: [answered] } },
       { role: 'assistant', content: 'read A, working' },
       { role: 'user', content: 'result B', metadata: { source: 'sub_agent_completion', completionEntries: [unseen] } },
     ]);
+    expect(answeredCompletions).toEqual([answered]);
     const release = vi.fn();
     await recorder.releaseOnAbort(release);
     expect(release).toHaveBeenCalledTimes(1);

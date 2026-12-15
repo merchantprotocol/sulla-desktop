@@ -666,10 +666,7 @@ export class BackendGraphWebSocketService {
       const completionIds = new Set(records.filter(wait => wait.kind === 'completion').map(wait => wait.inputId));
       const completions = (Array.isArray(metadata.completionEntries) ? metadata.completionEntries as PendingCompletion[] : [])
         .filter(entry => completionIds.has(CompletionKey.of(entry)));
-      for (const entry of completions) {
-        if (CompletionKey.isTaskCompletion(entry)) await agentJobProvider.service.markTaskCompletionFirstDelivered(entry.jobId, entry.taskIndex, Date.now());
-        await agentJobProvider.completionAcknowledgements.acknowledge(entry);
-      }
+      for (const entry of completions) await this.acknowledgeCompletionDelivery(entry);
       (completionConsumption ?? this.activeCompletionConsumptions.get(this.abortKey(channelId, threadId)))?.confirmConsumed(completions);
 
       const jobMessageIds = records.filter(wait => wait.kind === 'orchestrator').map(wait => wait.inputId);
@@ -678,6 +675,13 @@ export class BackendGraphWebSocketService {
       const inboxMessageIds = records.filter(wait => wait.kind === 'agent_inbox').map(wait => wait.inputId);
       if (inboxMessageIds.length) await this.agentInbox.acknowledgeEntries({ channel: channelId, threadId }, inboxMessageIds);
     };
+  }
+
+  private async acknowledgeCompletionDelivery(entry: PendingCompletion): Promise<void> {
+    if (CompletionKey.isTaskCompletion(entry)) {
+      await agentJobProvider.service.markTaskCompletionFirstDelivered(entry.jobId, entry.taskIndex, Date.now());
+    }
+    await agentJobProvider.completionAcknowledgements.acknowledge(entry);
   }
 
   private getConsumedInputRegistry(): ConsumedInputRegistry {
@@ -3421,8 +3425,7 @@ export class BackendGraphWebSocketService {
       for (const entry of decisionTurn ? [] : this.claimedCompletionEntries(state, metadata)) {
         if (!completionConsumption.hasPending(entry)) continue;
         if (pendingCompletionIds.has(CompletionKey.of(entry))) continue;
-        if (CompletionKey.isTaskCompletion(entry)) await agentJobProvider.service.markTaskCompletionFirstDelivered(entry.jobId, entry.taskIndex, Date.now());
-        await agentJobProvider.completionAcknowledgements.acknowledge(entry);
+        await this.acknowledgeCompletionDelivery(entry);
         completionConsumption.confirmConsumed([entry]);
       }
       for (const message of state.messages as any[]) {
@@ -3488,7 +3491,11 @@ export class BackendGraphWebSocketService {
             if (state && !loopGuardRejected) await awaitSteerAcknowledgements(state as any);
             if (state && runAbort?.signal.aborted) this.releaseUnconsumedParentInputSteers(state);
             if (!turnConsumedInput) {
-              completionConsumption.confirmAnswered(state?.messages ?? []);
+              // Persist replies already seen by the model before dropping the
+              // local claims; otherwise an error later in the turn can leave a
+              // completion unacknowledged but no longer eligible for release.
+              const answeredCompletions = completionConsumption.confirmAnswered(state?.messages ?? []);
+              for (const entry of answeredCompletions) await this.acknowledgeCompletionDelivery(entry);
               if (!runAbort?.signal.aborted) {
                 const handedCompletions = (state?.messages ?? []).flatMap((message: any) =>
                   message?.metadata?.steerPending === true

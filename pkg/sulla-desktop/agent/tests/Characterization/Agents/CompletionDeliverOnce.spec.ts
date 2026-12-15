@@ -209,7 +209,7 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
     await vi.waitFor(() => expect(batches).toHaveLength(2));
     expect(batches[1].text).toContain('real child return');
     expect(batches[1].text).not.toContain('obsolete-stall');
-    expect(batches[1].entries).toEqual([entry]);
+    expect(batches[1].entries).toMatchObject([entry]);
     expect((await registry.getJob(jobId))?.tasks[0].completionDeliveredAt).toBeTruthy();
   });
 

@@ -80,7 +80,11 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
   });
   // Keep the scripted graphs independent of persisted user model settings.
   beforeEach(() => { vi.spyOn(modelRouter, 'getEditableState').mockResolvedValue(recommendedState()) });
-  afterEach(() => { inbox.clearCompletionInboxes(); vi.restoreAllMocks() });
+  afterEach(() => {
+    inbox.clearCompletionInboxes();
+    inbox.registerCompletionIdleDispatcher(() => undefined);
+    vi.restoreAllMocks();
+  });
 
   class SpawnHarness extends SpawnAgentWorker {
     runHarness(threadId: string, wsChannel: string, input: unknown) {
