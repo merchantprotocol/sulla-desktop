@@ -170,6 +170,10 @@ export class VaultLoadRunner {
           bodyKb: this.options.bodyKb,
           bodyBytes: this.options.bodyBytes,
           actualSerializedBodyBytes: Buffer.byteLength(JSON.stringify(body)),
+          bodyShape: this.options.bodyShape,
+          codexBridgeFidelity: this.options.bodyShape === 'codex'
+            ? 'Structured Responses API body (instructions, input message arrays, tools and synthetic prior output); Electron-local IPC/session hop intentionally omitted because the measured CPU is the isolated Vault child only'
+            : 'Legacy padded input string control',
           scenario: this.options.scenario,
           cpuProfileEnabled: this.options.cpuProfileDirectory !== null,
           cancelCount: this.options.cancelCount,
@@ -443,11 +447,48 @@ export class VaultLoadRunner {
     return Array.from({ length: count }, () => client.open({ holdSeconds, body }));
   }
 
+  // Story: Jonathon can compare the Vault's padded-body baseline with a faithful structured Codex Responses request.
+  // Asked: 2026-12-15 · Source: B2 diagnostic directive for draft PR #3928
+  // Catches: a synthetic profile that attributes padded-string behavior to the structured Codex bridge payload.
   private syntheticProviderBody(targetBytes: number): Record<string, unknown> {
-    const empty = JSON.stringify({ model: 'gpt-4.1', input: '', stream: true });
-    const inputBytes = targetBytes - Buffer.byteLength(empty);
-    if (inputBytes < 1) throw new Error('Synthetic provider JSON size is too small');
-    return { model: 'gpt-4.1', input: 'x'.repeat(inputBytes), stream: true };
+    if (this.options.bodyShape === 'padded') {
+      return this.padJsonBody({ model: 'gpt-4.1', input: '', stream: true }, targetBytes, body => {
+        body.input = '';
+        return body;
+      }, 'input');
+    }
+    const body: Record<string, unknown> = {
+      model: 'gpt-5-codex',
+      instructions: 'You are a synthetic coding agent. Use only invented fixture data and the supplied tools.',
+      input: [
+        { role: 'user', content: [{ type: 'input_text', text: 'Inspect the synthetic workspace and return a concise result.' }] },
+        { type: 'function_call_output', call_id: 'call_synthetic_001', output: '{"files":["fixture.ts"],"status":"synthetic"}' },
+        { role: 'user', content: [{ type: 'input_text', text: '' }] },
+      ],
+      tools: [
+        { type: 'function', name: 'read_fixture', description: 'Read invented fixture content.', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false }, strict: true },
+        { type: 'function', name: 'write_fixture', description: 'Return an invented write result without external effects.', parameters: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path', 'content'], additionalProperties: false }, strict: true },
+      ],
+      parallel_tool_calls: true,
+      store: false,
+      stream: true,
+    };
+    return this.padJsonBody(body, targetBytes, value => value, 'input.2.content.0.text');
+  }
+
+  private padJsonBody(body: Record<string, unknown>, targetBytes: number, normalize: (body: Record<string, unknown>) => Record<string, unknown>, field: string): Record<string, unknown> {
+    const assignPadding = (value: string) => {
+      if (field === 'input') body.input = value;
+      else ((body.input as Array<{ content?: Array<{ text: string }> }>)[2].content as Array<{ text: string }>)[0].text = value;
+    };
+    assignPadding('');
+    normalize(body);
+    const paddingBytes = targetBytes - Buffer.byteLength(JSON.stringify(body));
+    if (paddingBytes < 1) throw new Error(`Synthetic ${ this.options.bodyShape } provider JSON size is too small`);
+    assignPadding('x'.repeat(paddingBytes));
+    const actualBytes = Buffer.byteLength(JSON.stringify(body));
+    if (actualBytes !== targetBytes) throw new Error(`Synthetic provider JSON size mismatch: expected ${ targetBytes }, got ${ actualBytes }`);
+    return body;
   }
 
   // Story: Jonathon's Vault calls wait through an event-loop hiccup instead of failing as VAULT_BUSY.

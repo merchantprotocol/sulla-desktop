@@ -35,16 +35,27 @@ jobs:
           cache: yarn
       - name: Install checked-in dependencies
         run: yarn install --frozen-lockfile --ignore-scripts
-      - name: Unprofiled 30 x 2 MiB warm baseline
+      - name: Compare padded and structured Codex bodies (excluded warmup + two measured waves)
         env:
-          SULLA_LOAD_DATABASE_URL: postgres://postgres:synthetic-only@127.0.0.1:5432/vault_unprofiled
+          SULLA_LOAD_DATABASE_URL: postgres://postgres:synthetic-only@127.0.0.1:5432/postgres
         run: |
           mkdir -p artifacts
-          PGPASSWORD=synthetic-only createdb -h 127.0.0.1 -U postgres vault_unprofiled
-          node_modules/.bin/tsx --tsconfig services/sulla-vault/scripts/load/tsconfig.load.json \
-            services/sulla-vault/scripts/load/test-load.ts \
-            --scenario load --concurrency 30 --body-bytes 2097152 --hold-seconds 1 --cancel 0 \
-            > artifacts/unprofiled-30x2mib.json
+          run_wave() {
+            shape="$1"; wave="$2"; db="vault_${shape}_${wave}"
+            PGPASSWORD=synthetic-only createdb -h 127.0.0.1 -U postgres "$db"
+            SULLA_LOAD_DATABASE_URL="postgres://postgres:synthetic-only@127.0.0.1:5432/$db" \
+              node_modules/.bin/tsx --tsconfig services/sulla-vault/scripts/load/tsconfig.load.json \
+              services/sulla-vault/scripts/load/test-load.ts \
+              --scenario load --body-shape "$shape" --concurrency 30 --body-bytes 2097152 --hold-seconds 1 --cancel 0 \
+              > "artifacts/${shape}-${wave}.json"
+          }
+          run_wave padded warmup
+          run_wave codex warmup
+          rm artifacts/padded-warmup.json artifacts/codex-warmup.json
+          run_wave padded measured-1
+          run_wave codex measured-1
+          run_wave padded measured-2
+          run_wave codex measured-2
       - name: Independent low-budget memory-refusal control
         env:
           SULLA_LOAD_SYNTHETIC_MEMORY_BUDGET_BYTES: '67108864'
@@ -54,19 +65,19 @@ jobs:
           PGPASSWORD=synthetic-only createdb -h 127.0.0.1 -U postgres vault_low_budget
           node_modules/.bin/tsx --tsconfig services/sulla-vault/scripts/load/tsconfig.load.json \
             services/sulla-vault/scripts/load/test-load.ts \
-            --scenario load --concurrency 1 --body-bytes 1024 --hold-seconds 1 --cancel 0 \
+            --scenario load --body-shape codex --concurrency 1 --body-bytes 1024 --hold-seconds 1 --cancel 0 \
             > artifacts/low-budget-memory-refusal.json
-      - name: CPU-profiled 30 x 2 MiB pass without deliberate stall
+      - name: Candidate-only CPU profile without deliberate stall
         env:
-          SULLA_LOAD_DATABASE_URL: postgres://postgres:synthetic-only@127.0.0.1:5432/vault_profiled
+          SULLA_LOAD_DATABASE_URL: postgres://postgres:synthetic-only@127.0.0.1:5432/vault_codex_profiled
         run: |
           mkdir -p artifacts/cpu-profile
-          PGPASSWORD=synthetic-only createdb -h 127.0.0.1 -U postgres vault_profiled
+          PGPASSWORD=synthetic-only createdb -h 127.0.0.1 -U postgres vault_codex_profiled
           node_modules/.bin/tsx --tsconfig services/sulla-vault/scripts/load/tsconfig.load.json \
             services/sulla-vault/scripts/load/test-load.ts \
-            --scenario load --concurrency 30 --body-bytes 2097152 --hold-seconds 1 --cancel 0 \
+            --scenario load --body-shape codex --concurrency 30 --body-bytes 2097152 --hold-seconds 1 --cancel 0 \
             --cpu-profile-directory artifacts/cpu-profile \
-            > artifacts/profiled-30x2mib.json
+            > artifacts/codex-profiled.json
       - name: Separate physical 3-second stall check (25 during + 25 after)
         env:
           SULLA_LOAD_DATABASE_URL: postgres://postgres:synthetic-only@127.0.0.1:5432/vault_stall
@@ -74,13 +85,41 @@ jobs:
           PGPASSWORD=synthetic-only createdb -h 127.0.0.1 -U postgres vault_stall
           node_modules/.bin/tsx --tsconfig services/sulla-vault/scripts/load/tsconfig.load.json \
             services/sulla-vault/scripts/load/test-load.ts \
-            --scenario stall --concurrency 1 --body-bytes 1024 --hold-seconds 1 --cancel 0 \
+            --scenario stall --body-shape codex --concurrency 1 --body-bytes 1024 --hold-seconds 1 --cancel 0 \
             > artifacts/physical-stall-50.json
-      - name: Summarize synthetic timing and source-attributed CPU evidence
+      - name: Report measured fidelity, success, upstream, RSS and child event-loop p99
         run: |
-          node services/sulla-vault/scripts/load/summarize-profile.mjs \
-            artifacts/cpu-profile artifacts/cpu-summary.json
-          node -e "for (const file of ['unprofiled-30x2mib.json','profiled-30x2mib.json','physical-stall-50.json']) { const r=require('./artifacts/'+file); console.log(JSON.stringify({file,configuration:r.configuration,baseline:r.baseline,saturation:r.saturation && {requested:r.saturation.requested,headersReceived:r.saturation.headersReceived,failures:r.saturation.failures,statusCodes:r.saturation.statusCodes,maxConcurrentStreams:r.saturation.maxConcurrentStreams,requestBodyBytes:r.saturation.requestBodyBytes,maxRequestBodyBytes:r.saturation.maxRequestBodyBytes,timeToHeaders:r.saturation.timeToHeaders},physicalStall:r.physicalStall,eventLoopLagP99Ms:r.acceptance.eventLoopLagP99Ms})) }"
+          node <<'NODE'
+          const fs = require('node:fs');
+          const names = ['padded-measured-1','padded-measured-2','codex-measured-1','codex-measured-2'];
+          const waves = names.map(name => ({ name, ...require(`./artifacts/${name}.json`) }));
+          const compact = waves.map(({ name, configuration, saturation, acceptance }) => ({
+            name,
+            bodyShape: configuration.bodyShape,
+            requestedBytes: configuration.bodyBytes,
+            actualSerializedBytes: configuration.actualSerializedBodyBytes,
+            fidelity: configuration.codexBridgeFidelity,
+            requested: saturation.requested,
+            successes: saturation.headersReceived - saturation.failures,
+            failures: saturation.failures,
+            statusCodes: saturation.statusCodes,
+            upstreamRequests: saturation.upstreamRequests,
+            vaultRssPeakMiB: saturation.resources.vaultRssPeakMiB,
+            eventLoopLagP99Ms: acceptance.eventLoopLagP99Ms,
+          }));
+          if (compact.some(wave => wave.actualSerializedBytes !== 2097152 || wave.requested !== 30)) throw new Error('Measured wave lost exact size or concurrency');
+          fs.writeFileSync('artifacts/mode-comparison.json', JSON.stringify({
+            format: 'sulla-vault-codex-body-comparison/v1',
+            warmupExcluded: true,
+            measuredWavesPerMode: 2,
+            electronLocalHop: 'intentionally omitted from isolated Vault child CPU measure',
+            waves: compact,
+          }, null, 2) + '\n');
+          console.log(JSON.stringify(compact));
+          NODE
+          node -e "const r=require('./artifacts/codex-profiled.json'); if (r.acceptance.eventLoopLagP99Ms >= 200 || r.saturation.failures > 0) process.exit(42)" \
+            && printf '%s\n' '{"sourceFrameAttribution":"omitted: structured Codex candidate did not reproduce >=200 ms child event-loop p99 or request failure"}' > artifacts/cpu-summary.json \
+            || { code=$?; if [ "$code" -eq 42 ]; then node services/sulla-vault/scripts/load/summarize-profile.mjs artifacts/cpu-profile artifacts/cpu-summary.json; else exit "$code"; fi; }
       - name: Upload synthetic metrics and CPU profile
         uses: actions/upload-artifact@v4
         with:

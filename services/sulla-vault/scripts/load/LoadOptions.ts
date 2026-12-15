@@ -13,6 +13,7 @@ export interface LoadOptions {
   durationSeconds: number;
   scenario: 'load' | 'stall';
   cpuProfileDirectory: string | null;
+  bodyShape: 'padded' | 'codex';
 }
 
 type NumericLoadOption = 'concurrency' | 'holdSeconds' | 'bodyKb' | 'cancelCount' | 'durationSeconds';
@@ -28,6 +29,7 @@ export class LoadOptionsParser {
     durationSeconds: 0,
     scenario: 'load',
     cpuProfileDirectory: null,
+    bodyShape: 'padded',
   };
 
   parse(argv: string[]): LoadOptions {
@@ -47,6 +49,12 @@ export class LoadOptionsParser {
         options.scenario = value;
         continue;
       }
+      if (flag === '--body-shape') {
+        const value = inlineValue ?? argv[++index];
+        if (value !== 'padded' && value !== 'codex') throw new Error('--body-shape must be padded or codex');
+        options.bodyShape = value;
+        continue;
+      }
       if (flag === '--cpu-profile-directory') {
         const value = inlineValue ?? argv[++index];
         if (!value || value.startsWith('--')) throw new Error('Missing value for --cpu-profile-directory');
@@ -61,7 +69,7 @@ export class LoadOptionsParser {
         continue;
       }
       if (flag === '--help' || flag === '-h') {
-        throw new Error('Usage: tsx test-load.ts [--concurrency 300] [--hold-seconds 30] [--body-kb 350] [--duration 0|300] [--cancel 100]');
+        throw new Error('Usage: tsx test-load.ts [--concurrency 300] [--hold-seconds 30] [--body-kb 350] [--duration 0|300] [--cancel 100] [--body-shape padded|codex]');
       }
       const key = values[flag];
       if (!key) throw new Error(`Unknown flag: ${ flag }`);
