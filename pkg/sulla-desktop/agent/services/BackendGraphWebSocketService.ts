@@ -452,7 +452,7 @@ export class BackendGraphWebSocketService {
       // Only a thread already parked by a real quota refusal pays for this
       // check; every other heartbeat keeps its original ownership timing.
       const heartbeatState = GraphRegistry.get(threadId)?.state;
-      if (heartbeatState?.metadata?.quotaWait && await this.recordedQuotaWait(heartbeatState)) return false;
+      if ((heartbeatState?.metadata as any)?.quotaWait && await this.recordedQuotaWait(heartbeatState)) return false;
     }
     // The authority's busy bit is a routing hint, not a dispatch veto. Try the
     // existing owner first; a stale hint falls through to normal wake routing.
