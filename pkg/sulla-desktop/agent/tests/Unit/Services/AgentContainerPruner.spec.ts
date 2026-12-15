@@ -393,7 +393,7 @@ describe('AgentContainerDiskUsageProbe and AgentContainerPruner', () => {
     ['failed probe', unavailableSnapshot()],
     ['nonsense probe', nonsenseSnapshot()],
   ])('fails closed on a %s and runs only the timer path', async(_label, initial) => {
-    const young = container({ finishedAtMs: NOW - 60 * 60 * 1_000 });
+    const young = container({ finishedAtMs: NOW - RETENTION + 1 });
     const { pruner, inventory } = makePruner({ containers: [young], readings: [initial, initial] });
 
     const result = await pruner.runScheduledPass();
