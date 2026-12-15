@@ -240,7 +240,7 @@ describe('AgentWorkspaceSweeper', () => {
       startedAt: null,
       sizeRwBytes: 10,
       persistenceHash: HASH,
-    }, { status: 'removed', saved: 'pushed', sizeRwBytes: 10 });
+    }, { status: 'removed', saved: 'pushed', sizeRwBytes: 10, savedAtMs: NOW - HOUR });
     await pass.sweepOrphans();
 
     expect(events).toEqual(['warn', 'remove']);

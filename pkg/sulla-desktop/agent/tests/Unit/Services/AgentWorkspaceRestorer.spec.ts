@@ -175,8 +175,13 @@ describe('C3 wake after removal: re-clone the saved branch before the next turn'
   it('re-clones the pushed WIP branch blobless and lands exactly on the WIP commit, kept as a commit', async() => {
     // risk: data accuracy — the agent must continue exactly where it parked, including uncommitted work.
     const saved = record(fixture);
-    saved.repos[0].additionalBranches = ['agent/extra'];
-    Object.assign(saved, { pushedBranches: [{ branch: 'agent/extra', head: 'abcdef0123456789abcdef0123456789abcdef01' }] });
+    saved.repos[0].additionalBranches = ['agent/extra', 'agent/stash'];
+    Object.assign(saved, { pushedBranches: [
+      { branch: 'agent/extra', head: 'abcdef0123456789abcdef0123456789abcdef01' },
+      { branch: 'agent/stash', head: 'abcdef0123456789abcdef0123456789abcdef02' },
+      { branch: 'agent/stash/0', head: 'abcdef0123456789abcdef0123456789abcdef03' },
+      { branch: 'agent/stash/17', head: 'abcdef0123456789abcdef0123456789abcdef04' },
+    ] });
     const { restorer, target, lookup } = setup(fixture, { records: [saved] });
 
     const outcome = await restorer.restore(target);
@@ -195,6 +200,8 @@ describe('C3 wake after removal: re-clone the saved branch before the next turn'
     expect(notice).toContain(`repo -> sulla/wip/feature @ ${ fixture.wipCommit.slice(0, 12) }`);
     expect(notice).toContain('repo: agent/extra');
     expect(notice).toContain('agent/extra @ abcdef012345');
+    expect(notice).toContain('Saved stash entries: agent/stash (apply with: git fetch origin agent/stash && git stash apply FETCH_HEAD); agent/stash/0 (apply with: git fetch origin agent/stash/0 && git stash apply FETCH_HEAD); agent/stash/17 (apply with: git fetch origin agent/stash/17 && git stash apply FETCH_HEAD).');
+    expect(notice).not.toMatch(/Extra pushed branches:[^.]*agent\/stash/);
     expect(notice).toContain('from agent/feature');
     expect(notice).not.toContain('Automatic workspace restore failed');
   });

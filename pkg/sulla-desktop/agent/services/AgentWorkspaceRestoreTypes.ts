@@ -159,9 +159,9 @@ export interface LostWorkSummary {
 }
 
 export type AgentWorkspaceRestoreOutcome =
-  | { status: 'restored'; source: 'record' | 'receipt'; repos: RestoredRepo[]; repoResults: WorkspaceRepoRestoreResult[]; durationMs: number; lostWork?: LostWorkSummary; originalBranches?: Record<string, string>; extraPushedBranches?: string[] }
+  | { status: 'restored'; source: 'record' | 'receipt'; repos: RestoredRepo[]; repoResults: WorkspaceRepoRestoreResult[]; durationMs: number; lostWork?: LostWorkSummary; originalBranches?: Record<string, string>; extraPushedBranches?: string[]; savedStashEntries?: string[] }
   | { status: 'no-record'; durationMs: number }
-  | { status: 'failed'; reason: string; durationMs: number; repoResults?: WorkspaceRepoRestoreResult[]; extraPushedBranches?: string[] };
+  | { status: 'failed'; reason: string; durationMs: number; repoResults?: WorkspaceRepoRestoreResult[]; extraPushedBranches?: string[]; savedStashEntries?: string[] };
 
 export interface AgentWorkspaceRestoreLogger {
   info(message: string): void;

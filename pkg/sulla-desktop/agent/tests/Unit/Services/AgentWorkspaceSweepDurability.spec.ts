@@ -27,6 +27,7 @@ import type { AgentContainerLifecycleSettings } from '@pkg/main/agentContainerPr
 
 const NOW = Date.parse('2026-12-10T18:00:00.000Z');
 const HOUR = 60 * 60 * 1_000;
+const SAME_PASS_SAVED_AT = NOW - HOUR;
 const HASH = 'b'.repeat(32);
 const CONTAINER_ID = '0123456789abcdef';
 const JOB_STATE: AgentContainerJobState = { status: 'found', jobStatus: 'failed', taskStatus: 'error' };
@@ -151,7 +152,7 @@ function createHarness(lifecycleEnabled: boolean | undefined, findSavedRecord: S
     records: { write: writeRecord },
     gate: new AgentWorkspaceRemovalGate(),
     logger,
-    now: () => NOW,
+    now: () => SAME_PASS_SAVED_AT,
   });
   const results = {
     read: vi.fn(async() => undefined),
@@ -209,6 +210,7 @@ describe('AgentWorkspaceSweepPass save-proof guard', () => {
     expect(harness.savedWorkspaceRecords.find).not.toHaveBeenCalled();
     expect(harness.inventory.removeStopped).toHaveBeenCalledWith(CONTAINER_ID);
     expect(harness.directories.remove).toHaveBeenCalledTimes(1);
+    expect(harness.directories.remove).toHaveBeenCalledWith([{ hash: HASH, notModifiedAfterMs: SAME_PASS_SAVED_AT }], expect.any(Number));
     expect(result.workspaces).toMatchObject({
       removed: [{ hash: HASH, gitState: 'unpushed' }],
       skippedCounts: {},
@@ -224,6 +226,7 @@ describe('AgentWorkspaceSweepPass save-proof guard', () => {
 
     expect(findSavedRecord).toHaveBeenCalledWith(HASH);
     expect(harness.directories.remove).toHaveBeenCalledTimes(1);
+    expect(harness.directories.remove).toHaveBeenCalledWith([{ hash: HASH, notModifiedAfterMs: NOW - HOUR }], expect.any(Number));
     expect(result.workspaces).toMatchObject({
       removed: [{ hash: HASH, gitState: 'unpushed' }],
       skippedCounts: {},

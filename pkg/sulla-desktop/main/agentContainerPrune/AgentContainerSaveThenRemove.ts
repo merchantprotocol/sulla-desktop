@@ -143,7 +143,12 @@ export class AgentContainerSaveThenRemove {
     const bundleNote = bundles.map(bundle => `; bundled ${ bundle.relativePath }@${ bundle.branch }:${ bundle.head.slice(0, 12) } (${ bundle.bytes } bytes) at ${ bundle.path }`).join('');
     this.dependencies.logger.info(`Removed agent container ${ name } (${ request.reason }) after ${ pushedNote }${ bundleNote }; SizeRw=${ String(beforeRemove.sizeRwBytes ?? current.sizeRwBytes) }`);
 
-    return { status: 'removed', saved: bundles.length ? 'bundled' : 'pushed', sizeRwBytes: beforeRemove.sizeRwBytes ?? current.sizeRwBytes };
+    return {
+      status: 'removed',
+      saved: bundles.length ? 'bundled' : 'pushed',
+      sizeRwBytes: beforeRemove.sizeRwBytes ?? current.sizeRwBytes,
+      savedAtMs: Date.parse(record.savedAt),
+    };
   }
 
   /**
