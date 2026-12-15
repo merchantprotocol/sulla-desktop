@@ -120,9 +120,9 @@ class SyntheticClerkVaultHost {
         accountId: 'default',
         properties: {
           connection_status: 'connected',
-          staging_instance_id: 'insSyntheticStaging',
+          staging_instance_id: 'ins_SYNTHETICSTAGING',
           staging_secret_key: SYNTHETIC_TEST_KEY,
-          production_instance_id: 'insSyntheticProduction',
+          production_instance_id: 'ins_SYNTHETICPRODUCTION',
           production_secret_key: SYNTHETIC_LIVE_KEY,
         },
       },
