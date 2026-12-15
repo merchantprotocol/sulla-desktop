@@ -117,6 +117,7 @@ import { THREAD_AGENT_ACTIVITY_KEY } from '@pkg/pages/chat/composables/useThread
 import type { Message } from '@pkg/pages/chat/models/Message';
 import type { StatusRollupItem } from '@pkg/pages/chat/components/composer/StatusRollupQueue';
 import Composer from '@pkg/pages/chat/components/composer/Composer.vue';
+import { CHAT_BACKEND_READINESS_KEY, ChatBackendReadiness } from '@pkg/pages/chat/services/ChatBackendReadiness';
 
 describe('Capsule chat composer', () => {
   let controller: ChatController;
@@ -477,5 +478,100 @@ describe('Capsule chat composer', () => {
     await capsule().get('.composer-send').trigger('click');
     await flushPromises();
     expect(controller.isRunning.value).toBe(true);
+  });
+});
+
+// Story: Jonathon sees the chat he had open as soon as Sulla starts (2026-12-15); while the backend
+//        boots the composer says "Sulla is starting…", keeps the draft editable and holds Send.
+describe('Capsule chat composer · backend starting', () => {
+  /** Main-process double for the readiness probes; flip up() to simulate the backend coming ready. */
+  class StartingBackendIpc {
+    private isUp = false;
+    private readonly listeners = new Map<string, (...args: any[]) => void>();
+    sendSync(channel: string): unknown {
+      if (channel === 'k8s-state') return this.isUp ? 'STARTED' : 'STARTING';
+      return { ready: this.isUp };
+    }
+
+    invoke = vi.fn(async() => ({ services: [] }));
+    on(channel: string, listener: (...args: any[]) => void): void { this.listeners.set(channel, listener); }
+    removeListener(channel: string): void { this.listeners.delete(channel); }
+    up(): void {
+      this.isUp = true;
+      this.listeners.get('k8s-check-state')?.({}, 'STARTED');
+    }
+  }
+
+  let controller: ChatController;
+  let wrapper: VueWrapper;
+  let backend: StartingBackendIpc;
+  let readiness: ChatBackendReadiness;
+  let focus: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    controller = new ChatController();
+    backend = new StartingBackendIpc();
+    readiness = new ChatBackendReadiness(backend, { setInterval: () => 1, clearInterval: () => undefined });
+    wrapper = mount(Composer, {
+      props: { reportingLevel: 'debug' },
+      global: {
+        provide: {
+          [ChatControllerKey as symbol]: controller,
+          [AGENT_STATE_CLIENT_KEY as symbol]: { snapshot: ref({ rows: [] }) },
+          [THREAD_AGENT_ACTIVITY_KEY as symbol]: {
+            checkIns: ref([]), projection: ref({ agents: [] }),
+            attachConsumer: vi.fn(), detachConsumer: vi.fn(), consumeCheckIns: vi.fn(),
+            statusItemShown: vi.fn(), runEpoch: ref(0), setRunActive: vi.fn(),
+          },
+          [CHAT_BACKEND_READINESS_KEY as symbol]: readiness,
+          'chat:activity-context': { backendThreadId: ref(undefined) },
+          'chat:is-active': ref(true),
+        },
+        stubs: {
+          CommandPopover: { template: '<div class="command-popover-stub" />' },
+          ShelfPanel: true,
+          ThreadStatusLine: { template: '<div class="thread-status-stub"><slot name="end" /></div>' },
+          ComposerVoicePanel: true,
+        },
+      },
+    });
+  });
+
+  afterEach(() => {
+    wrapper.unmount();
+    readiness.dispose();
+    controller.dispose();
+    focus.mockRestore();
+  });
+
+  it('shows the starting strip, keeps the draft editable and holds Send (button and Enter) until ready', async() => {
+    // risk: a message sent during boot is lost or errors; the user sees no reason Send is dead
+    const strip = wrapper.get('[data-testid="chat-starting-strip"]');
+    expect(strip.text()).toBe(ChatBackendReadiness.messageFor('starting'));
+
+    const field = wrapper.get('textarea.input');
+    await field.setValue('hello while booting');
+    expect((field.element as HTMLTextAreaElement).value).toBe('hello while booting');
+    const send = wrapper.get('.composer-send');
+    expect(send.attributes('disabled')).toBeDefined();
+    expect(send.attributes('title')).toBe(ChatBackendReadiness.messageFor('starting'));
+
+    await send.trigger('click');
+    const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    field.element.dispatchEvent(enter);
+    await flushPromises();
+    expect(controller.messages.value).toHaveLength(0);
+    expect((field.element as HTMLTextAreaElement).value).toBe('hello while booting');
+
+    backend.up();
+    await flushPromises();
+    expect(wrapper.find('[data-testid="chat-starting-strip"]').exists()).toBe(false);
+    expect(wrapper.get('.composer-send').attributes('disabled')).toBeUndefined();
+    expect(wrapper.get('.composer-send').attributes('title')).toBe('Send · Enter');
+
+    await wrapper.get('.composer-send').trigger('click');
+    await flushPromises();
+    expect(controller.messages.value.map(message => message.kind === 'user' ? message.text : '')).toEqual(['hello while booting']);
   });
 });
