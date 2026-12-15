@@ -60,8 +60,9 @@ export class ShellTabRevealGate {
       if (!state.painted || state.shuttingDown) return;
       this.revealed = true;
       this.overlay = overlay;
-      // Raise the overlay first so main never attaches a tab view over the unlock screen.
-      if (overlay) this.send('internal-tab-view:shell-overlay', true);
+      // Always send the current overlay state first, false included: main can still hold a
+      // raised overlay from before this shell reloaded, and it never attaches over the unlock screen.
+      this.send('internal-tab-view:shell-overlay', overlay);
       this.send('internal-tab-view:chrome-ready');
       return;
     }

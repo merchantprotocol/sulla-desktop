@@ -30,6 +30,8 @@ interface InternalTabView {
   attached: boolean;
   loadFinished: boolean;
   repaintedForAttachment: boolean;
+  /** The next attach must force a real resize: first attach after load, or after a shell overlay. */
+  nudgeOnAttach: boolean;
   crashed: boolean;
   transferring: boolean;
   releasing: boolean;
@@ -116,6 +118,7 @@ export class InternalTabViewManager {
     tab.attached = false;
     tab.loadFinished = false;
     tab.repaintedForAttachment = false;
+    tab.nudgeOnAttach = false;
     tab.crashed = false;
     tab.releasing = false;
     tab.activityForwarded = false;
@@ -136,6 +139,7 @@ export class InternalTabViewManager {
       this.tabOpenTelemetry.mark(tabId, 'didFinishLoad');
       tab.loadFinished = true;
       tab.repaintedForAttachment = false;
+      tab.nudgeOnAttach = true;
       if (this.isReleasableChatTab(tab)) {
         if (!tab.visible) view.webContents.send('internal-tab-view:visibility', false);
         this.repaintChatViewWhenReady(tab);
@@ -184,6 +188,7 @@ export class InternalTabViewManager {
         attached:          false,
         loadFinished:      false,
         repaintedForAttachment: false,
+        nudgeOnAttach:     false,
         crashed:           false,
         transferring:      false,
         releasing:         false,
@@ -265,10 +270,18 @@ export class InternalTabViewManager {
       for (const tab of this.tabs.values()) {
         if (tab.owner !== owner) continue;
         if (tab.view) {
+          // The chat renderer is behind the overlay now; attach() tells it it is visible again.
+          if (tab.attached && this.isReleasableChatTab(tab) && !tab.view.webContents.isDestroyed()) {
+            tab.view.webContents.send('internal-tab-view:visibility', false);
+            tab.view.setVisible(false);
+            tab.view.webContents.setBackgroundThrottling(true);
+          }
           try { owner.contentView.removeChildView(tab.view); } catch { /* already detached */ }
         }
         tab.attached = false;
         tab.repaintedForAttachment = false;
+        // Reattaching after the overlay may reuse unchanged bounds, so it needs a real resize.
+        if (tab.loadFinished) tab.nudgeOnAttach = true;
         this.notifyHostLayout(tab);
       }
       return;
@@ -316,15 +329,20 @@ export class InternalTabViewManager {
     if (chatView) view.webContents.setBackgroundThrottling(false);
     else view.setVisible(true);
     // Every attach tells the renderer it is visible; a loaded chat view also gets one
-    // next-tick repaint below.
+    // repaint below.
     view.webContents.send('internal-tab-view:visibility', true);
     tab.owner.contentView.addChildView(view);
     tab.attached = true;
     if (chatView) view.setVisible(true);
-    const lateChatAttach = chatView && this.needsChatRepaint(tab);
-    // A late attach gets nudged bounds here; the repainter restores the true bounds next tick.
-    if (lateChatAttach) this.repaintLateAttachedChatView(tab, view);
-    else view.setBounds(tab.bounds);
+    const repaint = chatView && this.needsChatRepaint(tab);
+    // Only the first attach after load, or the reattach after a shell overlay, gets nudged
+    // bounds (restored next tick). An ordinary re-show repaints in the same task.
+    if (repaint && tab.nudgeOnAttach) {
+      this.repaintLateAttachedChatView(tab, view);
+    } else {
+      view.setBounds(tab.bounds);
+      if (repaint) this.repaintChatViewWhenReady(tab);
+    }
     this.tabOpenTelemetry.mark(tab.id, 'attached');
     this.notifyHostLayout(tab, true);
   }
@@ -332,6 +350,7 @@ export class InternalTabViewManager {
   /** The view loaded while detached: unchanged bounds and a same-task invalidate may paint nothing. */
   private repaintLateAttachedChatView(tab: InternalTabView, view: WebContentsView): void {
     tab.repaintedForAttachment = true;
+    tab.nudgeOnAttach = false;
     this.chatViewRepainter.attachedAfterLoad({
       view,
       bounds:  () => tab.bounds,
@@ -350,6 +369,7 @@ export class InternalTabViewManager {
     if (!this.needsChatRepaint(tab) || !tab.view) return;
     this.chatViewRepainter.loadedWhileAttached(tab.view);
     tab.repaintedForAttachment = true;
+    tab.nudgeOnAttach = false;
   }
 
   setBounds(owner: Electron.BrowserWindow, tabId: string, bounds: Electron.Rectangle): void {
@@ -598,6 +618,8 @@ export class InternalTabViewManager {
    * tab if one has focus, otherwise the first visible one. Null when none is shown.
    */
   visibleTabFor(owner: Electron.BrowserWindow): string | null {
+    // Under a shell overlay (vault unlock) the shell is what the user sees, so Cmd+R reloads it.
+    if (this.shellOverlayOwners.has(owner.id)) return null;
     let firstVisible: string | null = null;
     for (const [tabId, tab] of this.tabs) {
       if (tab.owner !== owner || !tab.visible || tab.crashed || tab.transferring || !tab.view || tab.view.webContents.isDestroyed()) continue;
@@ -803,6 +825,12 @@ export class InternalTabViewManager {
   private trackOwner(owner: Electron.BrowserWindow): void {
     if (this.owners.has(owner.id)) return;
     this.owners.add(owner.id);
+    // A shell overlay belongs to the shell document that raised it. When the shell reloads or
+    // crashes, drop it; the new shell re-sends the current overlay state before chrome-ready.
+    owner.webContents.on('did-start-navigation', (_event: unknown, _url: string, isInPlace: boolean, isMainFrame: boolean) => {
+      if (isMainFrame && !isInPlace) this.shellOverlayOwners.delete(owner.id);
+    });
+    owner.webContents.on('render-process-gone', () => this.shellOverlayOwners.delete(owner.id));
     owner.once('closed', () => {
       this.owners.delete(owner.id);
       this.chromeReadyOwners.delete(owner.id);
