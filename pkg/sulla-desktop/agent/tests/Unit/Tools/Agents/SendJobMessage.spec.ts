@@ -112,7 +112,7 @@ describe('sendJobMessage', () => {
     expect(injectSteer).not.toHaveBeenCalled();
     expect(runtime.markMessagesDelivered).not.toHaveBeenCalled();
     expect(JSON.parse(response.responseString)).toMatchObject({
-      outcomes: [{ taskIndex: 0, disposition: 'running_next_step', queuedForNextBoundary: true }],
+      outcomes: [{ taskIndex: 0, disposition: 'running_next_step', queued: true }],
     });
   });
 
@@ -129,7 +129,7 @@ describe('sendJobMessage', () => {
 
     expect(runtime.messagesForTask).toHaveBeenCalledWith('parent-job', 0);
     expect(JSON.parse(response.responseString)).toMatchObject({
-      outcomes: [{ taskIndex: 0, disposition: 'running_next_step', queuedForNextBoundary: false }],
+      outcomes: [{ taskIndex: 0, disposition: 'running_next_step', queued: false }],
     });
   });
 
@@ -141,7 +141,7 @@ describe('sendJobMessage', () => {
 
     expect(runtime.wakeParkedAgent).toHaveBeenCalledOnce();
     expect(JSON.parse(response.responseString)).toMatchObject({
-      outcomes: [{ taskIndex: 0, disposition: 'woken_now', queuedForNextBoundary: true }],
+      outcomes: [{ taskIndex: 0, disposition: 'woken_now', queued: true }],
     });
   });
 
