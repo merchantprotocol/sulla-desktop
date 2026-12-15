@@ -7,7 +7,7 @@ import type {
   ProviderCliCacheJobInventory,
   ProviderCliCacheOwnerSource,
 } from '@pkg/backend/ProviderCliCacheOwnership';
-import type { ProviderCliCacheDurableJobInventoryRepository } from './ProviderCliCacheDurableJobInventoryRepository';
+import type { ProviderCliCacheDurableJobInventoryRepository } from './repositories/ProviderCliCacheDurableJobInventoryRepository';
 
 /**
  * Bridges durable job storage into the cache-owner contract. Resume and
