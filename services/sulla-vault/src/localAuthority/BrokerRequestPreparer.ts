@@ -115,6 +115,7 @@ export class BrokerRequestPreparer {
       } as VaultItemPlaintext;
     } else {
       const encryptedItem = { version: 1 as const, ciphertext: item.ciphertext, encryptedItemKey: item.encrypted_item_key };
+      timeline?.recordDecryptAttempt();
       const plaintextText = timeline
         ? await timeline.measureAsync('decryptMs', () => this.host.openItemText(
           encryptedItem, keys.userKey, { itemId: item.id, ownerId: item.collection_id ?? item.owner_user_id ?? keys.userId },
@@ -290,6 +291,10 @@ export class BrokerRequestPreparer {
   }
 
   private shouldUseModelCredentialCache(input: BrokerExecuteRequest, target: URL): boolean {
+    const cache = this.host.credentialReadCache;
+    if (cache.isEnabled?.() !== true || typeof cache.getOrLoadManaged !== 'function' || typeof cache.isGenerationCurrent !== 'function') {
+      return false;
+    }
     if (input.operation === 'item.http' || input.operation.startsWith('oauth.')) return false;
     const routeIdentity = `${input.operation} ${input.ref?.integrationId ?? ''} ${target.hostname}`;
     // ChatGPT account routing reads additional plaintext fields; keep it on the legacy path.
@@ -341,13 +346,15 @@ export class BrokerRequestPreparer {
       this.assertModelCredentialContextCurrent(profile, authorityGeneration);
       signal?.throwIfAborted();
       const item = result.rows[0];
-      this.assertPersonalModelCredentialItem(item, userId);
-      const encryptedItem = { version: 1 as const, ciphertext: item.ciphertext, encryptedItemKey: item.encrypted_item_key };
+      const validateItem = () => this.validateBrokerItemRow(item, input, target.hostname, userId, false);
+      const validatedItem = timeline ? timeline.measureSync('policyMs', validateItem) : validateItem();
+      const encryptedItem = { version: 1 as const, ciphertext: validatedItem.ciphertext, encryptedItemKey: validatedItem.encrypted_item_key };
+      timeline?.recordDecryptAttempt();
       const plaintextText = timeline
         ? await timeline.measureAsync('decryptMs', () => this.host.openItemText(
-          encryptedItem, keys.userKey, { itemId: item.id, ownerId: item.collection_id ?? item.owner_user_id ?? userId },
+          encryptedItem, keys.userKey, { itemId: validatedItem.id, ownerId: validatedItem.collection_id ?? validatedItem.owner_user_id ?? userId },
         ))
-        : await this.host.openItemText(encryptedItem, keys.userKey, { itemId: item.id, ownerId: item.collection_id ?? item.owner_user_id ?? userId });
+        : await this.host.openItemText(encryptedItem, keys.userKey, { itemId: validatedItem.id, ownerId: validatedItem.collection_id ?? validatedItem.owner_user_id ?? userId });
       this.assertModelCredentialContextCurrent(profile, authorityGeneration);
       signal?.throwIfAborted();
       const plaintext = JSON.parse(plaintextText) as VaultItemPlaintext;
@@ -360,10 +367,10 @@ export class BrokerRequestPreparer {
         payload.fill(0);
       }
       const itemProjection: ModelCredentialCacheItem = {
-        id: item.id,
-        owner_user_id: item.owner_user_id,
-        collection_id: item.collection_id,
-        agent_policy: item.agent_policy,
+        id: validatedItem.id,
+        owner_user_id: validatedItem.owner_user_id,
+        collection_id: validatedItem.collection_id,
+        agent_policy: validatedItem.agent_policy,
       };
       return { item: itemProjection, material };
     };
@@ -381,7 +388,9 @@ export class BrokerRequestPreparer {
       }
       signal?.throwIfAborted();
       const item = callerCopy.item as ItemRow;
-      this.validateManagedModelCredentialItem(input, target, item, userId, timeline);
+      const validateItem = () => this.validateBrokerItemRow(item, input, target.hostname, userId, false);
+      if (timeline) timeline.measureSync('policyMs', validateItem);
+      else validateItem();
       const projection = JSON.parse(callerCopy.payload.toString('utf8')) as ModelCredentialCacheProjection;
       this.assertModelCredentialContextCurrent(profile, authorityGeneration);
       if (!cache.isGenerationCurrent!(result.generation)) {
@@ -420,34 +429,29 @@ export class BrokerRequestPreparer {
     };
   }
 
-  private assertPersonalModelCredentialItem(item: ItemRow | undefined, userId: string): asserts item is ItemRow {
+  private validateBrokerItemRow(
+    item: ItemRow | undefined,
+    input: BrokerExecuteRequest,
+    host: string | null,
+    userId: string,
+    bypassAgentPolicy: boolean,
+  ): ItemRow {
     const personal = item?.owner_user_id === userId;
+    // Local authority has only the personal user key in memory. It must never
+    // attempt to decrypt a collection item with that key; collection-key
+    // custody remains a separate server-mode path until explicitly supported.
     if (!item || !personal || item.collection_id) {
       throw new LocalVaultError('policy_denied', 403, 'Credential is unavailable to this caller');
     }
-  }
-
-  private validateManagedModelCredentialItem(
-    input: BrokerExecuteRequest,
-    target: URL,
-    item: ItemRow,
-    userId: string,
-    timeline?: CallTimeline,
-  ): void {
-    this.assertPersonalModelCredentialItem(item, userId);
-    const host = target.hostname;
     const agentId = input.claims?.agent_id || 'sulla-internal';
-    const trustedFirstParty = isTrustedFilesCloudCall(input);
-    const validatePolicy = () => {
-      if (host && input.operation !== 'item.http' && !trustedFirstParty) {
-        const siteDecision = AgentPolicyGate.shared().allows(item.agent_policy, { agentId, level: 'autofill', host, onServer: false });
-        if (!siteDecision.allowed) {
-          throw new LocalVaultError('policy_denied', 403, siteDecision.reason ?? 'Credential policy denied the destination');
-        }
+    const trustedFirstParty = bypassAgentPolicy || isTrustedFilesCloudCall(input);
+    if (host && input.operation !== 'item.http' && !trustedFirstParty) {
+      const siteDecision = AgentPolicyGate.shared().allows(item.agent_policy, { agentId, level: 'autofill', host, onServer: false });
+      if (!siteDecision.allowed) {
+        throw new LocalVaultError('policy_denied', 403, siteDecision.reason ?? 'Credential policy denied the destination');
       }
-    };
-    if (timeline) timeline.measureSync('policyMs', validatePolicy);
-    else validatePolicy();
+    }
+    return item;
   }
 
   private assertModelCredentialContextCurrent(
@@ -508,23 +512,7 @@ export class BrokerRequestPreparer {
     timeline?.recordCredentialCacheOutcome(cached.cacheHit);
     this.host.requireGeneration(vaultGeneration);
     const item = cached.value;
-    const validateItem = () => {
-      const personal = item?.owner_user_id === userId;
-      // Local authority has only the personal user key in memory. It must never
-      // attempt to decrypt a collection item with that key; collection-key
-      // custody remains a separate server-mode path until explicitly supported.
-      if (!item || !personal || item.collection_id) {
-        throw new LocalVaultError('policy_denied', 403, 'Credential is unavailable to this caller');
-      }
-      const trustedFirstParty = bypassAgentPolicy || isTrustedFilesCloudCall(input);
-      if (host && input.operation !== 'item.http' && !trustedFirstParty) {
-        const siteDecision = AgentPolicyGate.shared().allows(item.agent_policy, { agentId, level: 'autofill', host, onServer: false });
-        if (!siteDecision.allowed) {
-          throw new LocalVaultError('policy_denied', 403, siteDecision.reason ?? 'Credential policy denied the destination');
-        }
-      }
-      return item;
-    };
+    const validateItem = () => this.validateBrokerItemRow(item, input, host, userId, bypassAgentPolicy);
     return timeline ? timeline.measureSync('policyMs', validateItem) : validateItem();
   }
 
