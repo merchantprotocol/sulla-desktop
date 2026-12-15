@@ -8,6 +8,8 @@ import parser from 'cron-parser';
 import { BaseTool, ToolResponse } from '../base';
 import { SCHEDULE_TRIGGER } from '@pkg/pages/editor/workflow/types';
 import type { UnarmedSchedule } from '../../../../../packages/workflow-engine/src/WorkflowScheduleCronBuilder.js';
+import { ScheduledDispatchReadiness } from '../../../../../packages/workflow-engine/src/ScheduledDispatchReadiness.js';
+import { DesktopFilesMountReadinessProbe } from '../../services/DesktopFilesMountReadinessProbe';
 
 /**
  * catch_up_schedules — detect and recover missed scheduled fires.
@@ -42,6 +44,7 @@ export interface CatchUpScanResult {
  */
 export async function runCatchUpScan(
   input: { dryRun?: boolean; lookbackDays?: number } = {},
+  scheduledDispatchReadiness = new ScheduledDispatchReadiness(new DesktopFilesMountReadinessProbe()),
 ): Promise<CatchUpScanResult> {
   const dryRun = input.dryRun === true;
   const lookbackDays = Math.min(Math.max(Number(input.lookbackDays ?? 7), 1), 31);
@@ -67,6 +70,7 @@ export async function runCatchUpScan(
   const unarmed: UnarmedSchedule[] = [];
   let missedCount = 0;
   let dispatchedCount = 0;
+  let filesReadinessFailure: string | undefined;
 
   for (const row of rows) {
     if (row.attributes.enabled === false) continue;
@@ -124,6 +128,18 @@ export async function runCatchUpScan(
         continue;
       }
 
+      if (!filesReadinessFailure) {
+        try {
+          await scheduledDispatchReadiness.waitUntilReady();
+        } catch (error) {
+          filesReadinessFailure = error instanceof Error ? error.message : String(error);
+        }
+      }
+      if (filesReadinessFailure) {
+        lines.push(`  • ${ name } — MISSED ${ prevFire.toISOString() } but dispatch deferred: ${ filesReadinessFailure }`);
+        continue;
+      }
+
       try {
         // Same admission path as cron/manual. It returns once the graph is
         // launched, or immediately after a deterministic no-work decision.
@@ -167,10 +183,12 @@ export class CatchUpSchedulesWorker extends BaseTool {
 
   protected async _validatedCall(input: { dryRun?: boolean; lookbackDays?: number }): Promise<ToolResponse> {
     try {
-      const { getWorkflowManagerClient } = await import('../../services/WorkflowManagerClient');
+      const { getWorkflowManagerClient, WorkflowManagerClient } = await import('../../services/WorkflowManagerClient');
       const manager = getWorkflowManagerClient();
       if (await manager.isHealthy(true)) {
-        const result = await manager.request<{ results: any[] }>('POST', '/v1/schedules/catch-up', input);
+        const result = await manager.request<{ results: any[] }>(
+          'POST', '/v1/schedules/catch-up', input, WorkflowManagerClient.SCHEDULE_CATCH_UP_TIMEOUT_MS,
+        );
         const missed = result.results.filter(item => item.status === 'missed' || item.status === 'dispatched');
         const dispatched = result.results.filter(item => item.status === 'dispatched');
         const lines = result.results.map(item => {
