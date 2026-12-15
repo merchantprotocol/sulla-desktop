@@ -4,7 +4,10 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { appendFileSync } from 'node:fs';
-import { appendFile } from 'node:fs/promises';
+import path from 'node:path';
+import { DiagnosticLogFileWriter, CONVERSATION_DIAGNOSTIC_LOG_NAMES } from '@pkg/utils/DiagnosticLogFileWriter';
+import { resolveSullaLogsDir } from '../utils/sullaPaths';
+import { ConversationDiagnosticLogPath } from './ConversationDiagnosticLogPath';
 
 export interface ConversationEventAppender {
   append(filePath: string, contents: string): void;
@@ -13,9 +16,39 @@ export interface ConversationEventAppender {
 }
 
 export class FileConversationEventAppender implements ConversationEventAppender {
-  append(filePath: string, contents: string): void { appendFileSync(filePath, contents, 'utf-8') }
+  private readonly diagnosticWriters = new Map<string, DiagnosticLogFileWriter>();
+
+  constructor(
+    private readonly logsDir: string = resolveSullaLogsDir(),
+    private readonly writerFactory: (filePath: string) => DiagnosticLogFileWriter = filePath => new DiagnosticLogFileWriter(filePath),
+  ) {}
+
+  append(filePath: string, contents: string): void {
+    const resolved = path.resolve(filePath);
+    if (this.isConversationDiagnosticPath(resolved)) {
+      let writer = this.diagnosticWriters.get(resolved);
+      if (!writer) {
+        writer = this.writerFactory(resolved);
+        this.diagnosticWriters.set(resolved, writer);
+      }
+      writer.append(contents);
+      return;
+    }
+    // JSONL transcript/replay and index files retain their append-only path.
+    appendFileSync(filePath, contents, 'utf-8');
+  }
+
+  /** Diagnostic-only appends stay asynchronous to their caller, as before. */
   async appendDiagnostic(filePath: string, contents: string): Promise<void> {
-    await appendFile(filePath, contents, 'utf-8');
+    await new Promise<void>(resolve => setImmediate(resolve));
+    this.append(filePath, contents);
+  }
+
+  private isConversationDiagnosticPath(filePath: string): boolean {
+    if (path.dirname(filePath) !== path.resolve(this.logsDir)) return false;
+    const basename = path.basename(filePath);
+    return CONVERSATION_DIAGNOSTIC_LOG_NAMES.includes(basename as (typeof CONVERSATION_DIAGNOSTIC_LOG_NAMES)[number])
+      || ConversationDiagnosticLogPath.isDiagnosticFilename(basename);
   }
 }
 
