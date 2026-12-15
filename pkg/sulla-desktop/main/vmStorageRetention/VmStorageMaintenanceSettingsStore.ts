@@ -17,6 +17,14 @@ export interface VmStorageSettingsBackend {
 
 export type VmStorageSettingsChangeListener = (settings: VmStorageMaintenanceSettings) => void;
 
+export class VmStorageMaintenanceMasterReadError extends Error {
+  constructor() {
+    super('Unable to read the storage maintenance master setting.');
+    this.name = 'VmStorageMaintenanceMasterReadError';
+  }
+}
+
+
 /** Reads, validates, writes and announces storage maintenance settings. */
 export class VmStorageMaintenanceSettingsStore {
   private readonly listeners = new Set<VmStorageSettingsChangeListener>();
@@ -30,7 +38,8 @@ export class VmStorageMaintenanceSettingsStore {
       try {
         stored[field] = await this.backend.get(VM_STORAGE_MAINTENANCE_SETTING_KEYS[field], VM_STORAGE_MAINTENANCE_DEFAULTS[field]);
       } catch {
-        stored[field] = undefined; // An unreadable value uses its default.
+        if (field === 'maintenanceEnabled') throw new VmStorageMaintenanceMasterReadError();
+        stored[field] = undefined; // Unreadable non-master values use defaults; an unreadable master never authorizes work.
       }
     }
     return VmStorageMaintenanceSettings.fromStored(stored);
@@ -39,7 +48,8 @@ export class VmStorageMaintenanceSettingsStore {
   /** Validates the whole patch before writing any key, then notifies listeners. Serialized. */
   update(input: unknown): Promise<VmStorageMaintenanceSettings> {
     const operation = this.updateSerial.then(async() => {
-      const patch = VmStorageMaintenanceSettings.validatePatch(input);
+      const current = await this.read();
+      const patch = VmStorageMaintenanceSettings.validatePatch(input, current);
       for (const [field, value] of Object.entries(patch) as [VmStorageMaintenanceSettingField, boolean | number][]) {
         await this.backend.set(VM_STORAGE_MAINTENANCE_SETTING_KEYS[field], value, typeof value === 'boolean' ? 'boolean' : 'number');
       }
