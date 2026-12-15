@@ -55,6 +55,7 @@ export interface CredentialReadCacheManagedValueOwner<TManaged extends object, T
 
 /** Optional opt-in for callers that own disposable encrypted-row material. */
 export interface CredentialReadCacheManagedHotPathPort extends CredentialReadCacheHotPathPort {
+  isEnabled(): boolean;
   getOrLoadManaged<TManaged extends object, TCaller>(
     key: string,
     loader: () => Promise<TManaged>,
@@ -164,6 +165,10 @@ export class CredentialReadCache implements CredentialReadCacheManagedHotPathPor
   get size(): number {
     this.removeExpired();
     return this.entries.size;
+  }
+
+  isEnabled(): boolean {
+    return this.enabled;
   }
 
   getOrLoad<T>(key: string, loader: () => Promise<T>): Promise<CredentialCacheRead<T>> {
