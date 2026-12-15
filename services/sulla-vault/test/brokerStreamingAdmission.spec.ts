@@ -600,42 +600,32 @@ describe('broker streaming and memory admission', () => {
     expect(admission.snapshot()).toMatchObject({ inFlightCount: 0, reservedBytes: 0 });
   });
 
-  it('sheds only new calls while event-loop p99 lag exceeds its threshold, then resumes after lag recovers', async() => {
-    // risk: availability under CPU starvation — active work must finish while new broker work is shed.
-    let eventLoopLagP99Ms = 0;
+  // Story: AI and tool callers keep their turns during a Vault event-loop hiccup instead of receiving VAULT_BUSY
+  // Asked: 2026-12-14 · Source: VAULT-BUSY-BRIEF.md B1
+  // Catches: event-loop lag being used as an admission refusal signal for otherwise safe broker calls
+  it('admits broker calls during and after a synthetic three-second event-loop lag sample', async() => {
+    let eventLoopLagP99Ms = 3_000;
     const admission = new AdmissionController({
-      budgetBytes: 10_000,
+      budgetBytes: 64 * 1024 * 1024,
       responseWindowBytes: 1_000,
       rssBytes: () => 0,
       eventLoopLagP99Ms: () => eventLoopLagP99Ms,
       eventLoopLagThresholdMs: 1_000,
     });
     const { app } = vaultApp({ admission });
-    let release!: () => void;
-    let reached!: () => void;
-    const held = new Promise<void>(resolve => { release = resolve; });
-    const started = new Promise<void>(resolve => { reached = resolve; });
-    app.post('/v1/broker/execute', async(request: import('express').Request, response: ServerResponse) => {
-      if (request.header('x-hold')) { reached(); await held; }
-      response.end('{"ok":true}');
-    });
+    app.post('/v1/broker/execute', (_request, response) => response.end('{"ok":true}'));
     new VaultErrorHandler().register(app);
     const server = await start(app);
     servers.push(server);
 
-    const first = post(server.origin, '/v1/broker/execute', { ...brokerHeaders, 'content-length': '0', 'x-hold': '1' });
-    await started;
-    eventLoopLagP99Ms = 1_250;
-    const refused = await post(server.origin, '/v1/broker/execute', { ...brokerHeaders, 'content-length': '0' });
-    expect(refused.status).toBe(503);
-    expect(refused.headers['retry-after']).toBe('1');
-    expect(refused.body.toString()).toContain('VAULT_BUSY');
-    release();
-    expect((await first).status).toBe(200);
-
+    const duringLag = await Promise.all(Array.from({ length: 25 }, () =>
+      post(server.origin, '/v1/broker/execute', { ...brokerHeaders, 'content-length': '0' })));
     eventLoopLagP99Ms = 0;
-    expect((await post(server.origin, '/v1/broker/execute', { ...brokerHeaders, 'content-length': '0' })).status).toBe(200);
-    expect(admission.snapshot()).toMatchObject({ inFlightCount: 0, rejectedCount: 1, reservedBytes: 0 });
+    const afterLag = await Promise.all(Array.from({ length: 25 }, () =>
+      post(server.origin, '/v1/broker/execute', { ...brokerHeaders, 'content-length': '0' })));
+
+    expect([...duringLag, ...afterLag].map(response => response.status)).toEqual(Array(50).fill(200));
+    expect(admission.snapshot()).toMatchObject({ inFlightCount: 0, rejectedCount: 0, reservedBytes: 0 });
   });
 
   it('releases a request reservation when the client aborts its response', async() => {
