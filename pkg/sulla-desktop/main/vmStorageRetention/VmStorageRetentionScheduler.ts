@@ -24,6 +24,8 @@ export const VM_STORAGE_RETENTION_TICK_MS = 60 * 60 * 1_000;
 export const VM_STORAGE_RETENTION_HEAVY_TASK_GRACE_MS = 30 * 60 * 1_000;
 /** stop() waits at most this long for an in-flight pass, so it can never hold up app shutdown. */
 export const VM_STORAGE_RETENTION_STOP_WAIT_MS = 5_000;
+export const VM_STORAGE_RETENTION_RETRY_BASE_MS = 5_000;
+export const VM_STORAGE_RETENTION_RETRY_MAX_MS = 5 * 60 * 1_000;
 
 export interface VmStorageRetentionPassRunner {
   runPass(settings: VmStorageMaintenanceSettings, request: VmStorageRetentionPassRequest): Promise<VmStorageRetentionPassResult>;
@@ -42,6 +44,12 @@ export interface VmStorageRetentionTimers {
   clearInterval(timer: ReturnType<typeof setInterval>): void;
 }
 
+interface VmStorageRetentionPassLease {
+  generation: number;
+  controller: AbortController;
+  signal: AbortSignal;
+}
+
 /**
  * Owns a single queued timer. It samples optional pressure on its configured
  * cadence, runs normal work hourly and shortens the same timer's deadline for
@@ -50,14 +58,21 @@ export interface VmStorageRetentionTimers {
  */
 export class VmStorageRetentionScheduler {
   private timer?: ReturnType<typeof setTimeout>;
+  private timerToken = 0;
   private inFlight?: Promise<VmStorageRetentionPassResult | undefined>;
   private unsubscribe?: () => void;
+  private subscriptionId = 0;
   private started = false;
+  private generation = 0;
   private startedAtMs = 0;
   private initialPassAtMs = 0;
   private initialPassPending = false;
   private lastPassAtMs?: number;
   private latestSettings?: VmStorageMaintenanceSettings;
+  private settingsRetryCount = 0;
+  private settingsRetryNotBeforeMs?: number;
+  private passRetryCount = 0;
+  private passRetryNotBeforeMs?: number;
   private cancellation = new AbortController();
 
   constructor(
@@ -82,68 +97,134 @@ export class VmStorageRetentionScheduler {
   async start(): Promise<void> {
     if (this.started) return;
     this.started = true;
+    this.generation += 1;
+    this.cancellation = new AbortController();
     this.startedAtMs = this.now();
     this.initialPassAtMs = this.startedAtMs + this.startupDelayMs;
     this.initialPassPending = true;
     this.lastPassAtMs = undefined;
     this.latestSettings = undefined;
+    this.clearSettingsRetry();
+    this.clearPassRetry();
     this.pressurePolicy.reset();
-    if (this.cancellation.signal.aborted) this.cancellation = new AbortController();
-    this.unsubscribe = this.settings.onChange(settings => this.reschedule(settings));
-    this.reschedule(await this.settings.read());
+
+    const subscriptionId = ++this.subscriptionId;
+    this.unsubscribe = this.settings.onChange(settings => {
+      if (this.started && this.subscriptionId === subscriptionId) this.reschedule(settings);
+    });
+    const lease = this.captureLease();
+    try {
+      const settings = await this.settings.read();
+      if (!this.isCurrent(lease) || !this.started) return;
+      const acceptedLease = this.acceptReadSettings(settings, lease);
+      if (acceptedLease) this.rearmTimer();
+    } catch (error) {
+      if (!this.isCurrent(lease) || !this.started) return;
+      this.recordSettingsFailure();
+      this.logFailure('settings read', error);
+      this.rearmTimer();
+    }
   }
 
   async stop(): Promise<void> {
     this.started = false;
+    this.subscriptionId += 1;
+    this.generation += 1;
     this.unsubscribe?.();
     this.unsubscribe = undefined;
     this.clearTimer();
     this.cancellation.abort();
-    await this.settleWithin(this.inFlight, this.stopWaitMs);
-    this.pressurePolicy.reset();
+    this.initialPassPending = false;
+    this.lastPassAtMs = undefined;
     this.latestSettings = undefined;
+    this.clearSettingsRetry();
+    this.clearPassRetry();
+    this.pressurePolicy.reset();
+    await this.settleWithin(this.inFlight, this.stopWaitMs);
   }
 
   /** Arms, re-arms, or disarms the single queue timer for the latest settings. */
   reschedule(settings: VmStorageMaintenanceSettings): void {
     const previousSettings = this.latestSettings;
+    const changed = !this.sameSettings(previousSettings, settings);
+
+    if (this.started && changed) {
+      this.advanceGeneration(settings.enabled);
+      this.clearTimer();
+    }
     this.latestSettings = settings;
+    this.clearSettingsRetry();
+
     if (!this.started) return;
 
     if (!settings.enabled) {
-      if (this.timer !== undefined || this.inFlight) this.logger.info('[vm-storage-retention] Scheduled maintenance disabled in settings.');
+      if (changed && (this.timer !== undefined || this.inFlight)) {
+        this.logger.info('[vm-storage-retention] Scheduled maintenance disabled in settings.');
+      }
       this.clearTimer();
       this.cancellation.abort();
       this.pressurePolicy.reset();
       this.initialPassPending = true;
       this.lastPassAtMs = undefined;
+      this.clearPassRetry();
       return;
     }
 
-    if (this.cancellation.signal.aborted) this.cancellation = new AbortController();
     if (previousSettings && !previousSettings.enabled) {
       this.initialPassPending = true;
       this.initialPassAtMs = this.now() + this.startupDelayMs;
       this.lastPassAtMs = undefined;
       this.pressurePolicy.reset();
+      this.clearPassRetry();
+    } else if (!previousSettings || !this.samePressureSettings(previousSettings, settings)) {
+      this.pressurePolicy.reset();
     }
 
-    const changed = previousSettings !== undefined
-      && JSON.stringify(previousSettings.values) !== JSON.stringify(settings.values);
-    if (this.timer !== undefined && !changed) return;
-    this.clearTimer();
+    if (changed) this.clearTimer();
     if (this.timer === undefined) this.armNextTimer(settings);
   }
 
   async runScheduled(): Promise<VmStorageRetentionPassResult | undefined> {
-    const operation = this.inFlight ?? this.track(async() => {
-      let settings = await this.settings.read();
-      this.latestSettings = settings;
+    const requestedLease = this.captureLease();
+    const existing = this.inFlight;
+    if (existing) {
+      try {
+        return await existing;
+      } catch {
+        return undefined;
+      } finally {
+        if (this.isCurrent(requestedLease)) this.rearmTimer();
+      }
+    }
+    if (this.settingsRetryNotBeforeMs !== undefined && this.now() < this.settingsRetryNotBeforeMs) {
+      this.rearmTimer();
+      return undefined;
+    }
+
+    let lease = requestedLease;
+    const operation = this.track(async() => {
+      let settings: VmStorageMaintenanceSettings;
+      try {
+        settings = await this.settings.read();
+      } catch (error) {
+        if (this.isCurrent(lease)) {
+          this.recordSettingsFailure();
+          this.logFailure('settings read', error);
+        }
+        return undefined;
+      }
+      if (!this.isCurrent(lease)) return undefined;
+      this.clearSettingsRetry();
+      const firstAcceptedLease = this.acceptReadSettings(settings, lease);
+      if (!firstAcceptedLease) return undefined;
+      lease = firstAcceptedLease;
+      settings = this.latestSettings ?? settings;
+
       if (!settings.enabled) {
         this.reschedule(settings);
         return undefined;
       }
-      if (this.cancellation.signal.aborted) this.cancellation = new AbortController();
+      if (lease.signal.aborted) return undefined;
 
       if (this.pressureSource && this.pressurePolicy.isSampleDue(settings, this.now())) {
         const sampledAtMs = this.now();
@@ -153,80 +234,153 @@ export class VmStorageRetentionScheduler {
         } catch {
           reading = { status: 'unknown', totalBytes: null, freeBytes: null, observedAtMs: sampledAtMs };
         }
+        if (!this.isCurrent(lease) || lease.signal.aborted) return undefined;
         this.pressurePolicy.observe(reading, settings, this.now());
       }
 
-      settings = await this.settings.read();
-      this.latestSettings = settings;
+      try {
+        settings = await this.settings.read();
+      } catch (error) {
+        if (this.isCurrent(lease)) {
+          this.recordSettingsFailure();
+          this.logFailure('settings read', error);
+        }
+        return undefined;
+      }
+      if (!this.isCurrent(lease)) return undefined;
+      this.clearSettingsRetry();
+      const latestLease = this.acceptReadSettings(settings, lease);
+      if (!latestLease) return undefined;
+      lease = latestLease;
+      settings = this.latestSettings ?? settings;
+
       if (!settings.enabled) {
         this.reschedule(settings);
         return undefined;
       }
-      if (this.cancellation.signal.aborted) return undefined;
+      if (lease.signal.aborted) return undefined;
 
       const nowMs = this.now();
       const pressure = this.pressurePolicy.snapshot();
-      const intervalMs = this.runIntervalMs(settings, pressure.tier);
-      const due = this.initialPassPending
-        ? nowMs >= this.initialPassAtMs
-        : this.lastPassAtMs === undefined || nowMs >= this.lastPassAtMs + intervalMs;
-      if (!due) return undefined;
+      if (nowMs < this.nextPassDeadline(settings, nowMs)) return undefined;
 
       const lightOnly = nowMs - this.startedAtMs < this.heavyTaskGraceMs;
-      const mutationGuard = this.createMutationGuard(false);
-      const result = await this.runner.runPass(settings, {
-        trigger: 'scheduled',
-        dryRun: false,
-        lightOnly,
-        signal: this.cancellation.signal,
-        mutationGuard,
-        pressure,
-      });
-      this.lastPassAtMs = this.now();
-      this.initialPassPending = false;
-      return result;
+      try {
+        const result = await this.runner.runPass(settings, {
+          trigger: 'scheduled',
+          dryRun: false,
+          lightOnly,
+          signal: lease.signal,
+          mutationGuard: this.createMutationGuard(false, lease),
+          pressure,
+          isCurrent: () => this.isCurrent(lease),
+        });
+        if (!this.isCurrent(lease) || lease.signal.aborted) return undefined;
+        this.lastPassAtMs = this.now();
+        this.initialPassPending = false;
+        this.clearPassRetry();
+        return result;
+      } catch (error) {
+        if (this.isCurrent(lease) && !lease.signal.aborted) this.recordPassFailure();
+        this.logFailure('scheduled pass', error);
+        return undefined;
+      }
     });
 
     try {
       return await operation;
+    } catch (error) {
+      if (this.isCurrent(lease) && !lease.signal.aborted) this.recordPassFailure();
+      this.logFailure('scheduled pass', error);
+      return undefined;
     } finally {
-      if (this.started && this.latestSettings?.enabled) this.armNextTimer(this.latestSettings);
+      if (this.isCurrent(lease)) this.rearmTimer();
     }
   }
 
-  /** User-initiated pass: runs enabled tasks now, or safely reports a dry run. */
+  /**
+   * Runs enabled tasks now, or accepts an off-state dry run for read-only reporting.
+   * With maintenance off, task schedules still see the disabled settings and may
+   * skip work; dry runs never persist runner state or advance scheduler deadlines.
+   */
   async runNow(options: { dryRun: boolean }): Promise<VmStorageRetentionPassResult> {
-    let settings = await this.settings.read();
-    if (!settings.enabled && !options.dryRun) throw new VmStorageMaintenanceDisabledError();
-    while (this.inFlight) await this.inFlight;
-
-    settings = await this.settings.read();
-    if (!settings.enabled && !options.dryRun) throw new VmStorageMaintenanceDisabledError();
-    if (settings.enabled && this.cancellation.signal.aborted) this.cancellation = new AbortController();
-
-    const signal = settings.enabled ? this.cancellation.signal : undefined;
-    const mutationGuard = this.createMutationGuard(options.dryRun);
-    const result = await this.track(async() => this.runner.runPass(settings, {
-      trigger: 'manual',
-      dryRun: options.dryRun,
-      signal,
-      mutationGuard,
-      pressure: this.pressurePolicy.snapshot(),
-    }));
-    if (!result) throw new Error('VM storage maintenance pass did not complete.');
-    if (!options.dryRun) {
-      this.lastPassAtMs = this.now();
-      this.initialPassPending = false;
-      this.rearmTimer();
+    while (this.inFlight) {
+      try {
+        await this.inFlight;
+      } catch {
+        // A failed pass releases admission; a manual request may then claim it.
+      }
     }
-    return result;
+
+    let lease = this.captureLease();
+    const operation = this.track(async() => {
+      let settings: VmStorageMaintenanceSettings;
+      try {
+        settings = await this.settings.read();
+      } catch (error) {
+        if (this.isCurrent(lease)) {
+          this.recordSettingsFailure();
+          this.logFailure('settings read', error);
+        }
+        throw error;
+      }
+      if (!this.isCurrent(lease)) return undefined;
+      this.clearSettingsRetry();
+      const acceptedLease = this.acceptReadSettings(settings, lease);
+      if (!acceptedLease) return undefined;
+      lease = acceptedLease;
+      settings = this.latestSettings ?? settings;
+
+      if (!settings.enabled && !options.dryRun) throw new VmStorageMaintenanceDisabledError();
+      if (settings.enabled && lease.signal.aborted) {
+        if (!this.isCurrent(lease)) return undefined;
+        this.advanceGeneration(true);
+        lease = this.captureLease();
+      }
+      const signal = settings.enabled ? lease.signal : undefined;
+      if (signal?.aborted) return undefined;
+
+      try {
+        const result = await this.runner.runPass(settings, {
+          trigger: 'manual',
+          dryRun: options.dryRun,
+          signal,
+          mutationGuard: this.createMutationGuard(options.dryRun, lease),
+          pressure: this.pressurePolicy.snapshot(),
+          isCurrent: () => this.isCurrent(lease),
+        });
+        if (!options.dryRun && settings.enabled && this.isCurrent(lease) && !lease.signal.aborted) {
+          this.lastPassAtMs = this.now();
+          this.initialPassPending = false;
+          this.clearPassRetry();
+        }
+        return result;
+      } catch (error) {
+        if (settings.enabled && this.isCurrent(lease) && !lease.signal.aborted) this.recordPassFailure();
+        this.logFailure('manual pass', error);
+        throw error;
+      }
+    });
+
+    try {
+      const result = await operation;
+      if (!result) throw new Error('VM storage maintenance pass did not complete.');
+      return result;
+    } finally {
+      if (this.isCurrent(lease)) this.rearmTimer();
+    }
   }
 
-  private createMutationGuard(allowDisabled: boolean): VmStorageMutationGuard {
+  private createMutationGuard(allowDisabled: boolean, lease: VmStorageRetentionPassLease): VmStorageMutationGuard {
     return {
       assertAllowed: async() => {
         const latest = await this.settings.read();
-        if (!latest.enabled && !allowDisabled) throw new VmStorageMaintenanceDisabledError();
+        if (allowDisabled) return;
+        if (!this.isCurrent(lease) || lease.signal.aborted) throw new VmStorageMaintenanceDisabledError();
+        const latestLease = this.acceptReadSettings(latest, lease);
+        if (!latestLease || latestLease.generation !== lease.generation || !latest.enabled) {
+          throw new VmStorageMaintenanceDisabledError();
+        }
       },
     };
   }
@@ -237,37 +391,145 @@ export class VmStorageRetentionScheduler {
     return Math.max(settings.pressureCooldownMs, tierIntervalMs);
   }
 
-  private armNextTimer(settings: VmStorageMaintenanceSettings): void {
-    if (!this.started || !settings.enabled || this.timer !== undefined) return;
-    const nowMs = this.now();
-    let deadline = this.initialPassPending
+  private nextPassDeadline(settings: VmStorageMaintenanceSettings, nowMs: number): number {
+    const deadline = this.initialPassPending
       ? this.initialPassAtMs
       : this.lastPassAtMs === undefined
         ? nowMs + this.tickMs
         : this.lastPassAtMs + this.runIntervalMs(settings, this.pressurePolicy.snapshot().tier);
-    if (this.pressureSource) deadline = Math.min(deadline, this.pressurePolicy.nextSampleAtMs(settings, nowMs));
+    return this.passRetryNotBeforeMs === undefined ? deadline : Math.max(deadline, this.passRetryNotBeforeMs);
+  }
+
+  private armNextTimer(settings = this.latestSettings): void {
+    if (!this.started || this.timer !== undefined) return;
+    const nowMs = this.now();
+    let deadline: number;
+
+    if (this.settingsRetryNotBeforeMs !== undefined) {
+      // A failed settings read cannot safely authorize a pressure sample or a pass.
+      deadline = this.settingsRetryNotBeforeMs;
+    } else if (!settings) {
+      return;
+    } else if (!settings.enabled) {
+      return;
+    } else {
+      deadline = this.nextPassDeadline(settings, nowMs);
+      if (this.pressureSource) {
+        deadline = Math.min(deadline, this.pressurePolicy.nextSampleAtMs(settings, nowMs));
+      }
+    }
+
+    const token = ++this.timerToken;
     this.timer = this.timers.setTimeout(() => {
+      if (this.timerToken !== token) return;
       this.timer = undefined;
+      this.timerToken += 1;
       void this.runScheduled();
     }, Math.max(0, deadline - nowMs));
   }
 
   private rearmTimer(): void {
-    if (!this.started || !this.latestSettings?.enabled) return;
+    if (!this.started) return;
     this.clearTimer();
     this.armNextTimer(this.latestSettings);
   }
 
+  /** Claims the shared pass slot before the first awaited operation begins. */
   private track(operation: () => Promise<VmStorageRetentionPassResult | undefined>): Promise<VmStorageRetentionPassResult | undefined> {
-    const current = Promise.resolve().then(operation).catch(error => {
-      this.logger.error(`[vm-storage-retention] Pass failed: ${ error instanceof Error ? error.message : String(error) }`);
-      return undefined;
-    });
+    const current = Promise.resolve().then(operation);
     this.inFlight = current;
-    void current.finally(() => {
-      if (this.inFlight === current) this.inFlight = undefined;
-    });
+    void current.then(
+      () => { if (this.inFlight === current) this.inFlight = undefined; },
+      () => { if (this.inFlight === current) this.inFlight = undefined; },
+    );
     return current;
+  }
+
+  private captureLease(): VmStorageRetentionPassLease {
+    return { generation: this.generation, controller: this.cancellation, signal: this.cancellation.signal };
+  }
+
+  private isCurrent(lease: VmStorageRetentionPassLease): boolean {
+    return lease.generation === this.generation && lease.controller === this.cancellation;
+  }
+
+  private advanceGeneration(enabled: boolean): void {
+    this.generation += 1;
+    this.cancellation.abort();
+    if (enabled) this.cancellation = new AbortController();
+  }
+
+  private acceptReadSettings(
+    settings: VmStorageMaintenanceSettings,
+    lease: VmStorageRetentionPassLease,
+  ): VmStorageRetentionPassLease | undefined {
+    if (!this.isCurrent(lease)) return undefined;
+    this.clearSettingsRetry();
+    if (!this.sameSettings(this.latestSettings, settings)) {
+      this.reschedule(settings);
+      return this.captureLease();
+    }
+    this.latestSettings = settings;
+    return lease;
+  }
+
+  private sameSettings(
+    left: VmStorageMaintenanceSettings | undefined,
+    right: VmStorageMaintenanceSettings,
+  ): boolean {
+    return left !== undefined && JSON.stringify(left.values) === JSON.stringify(right.values);
+  }
+
+  private samePressureSettings(
+    left: VmStorageMaintenanceSettings,
+    right: VmStorageMaintenanceSettings,
+  ): boolean {
+    const fields = [
+      'pressureSampleIntervalSeconds',
+      'pressureCooldownMinutes',
+      'pressureHysteresisGb',
+      'pressureRecoverySamples',
+      'pressureTier80UsedPercent',
+      'pressureTier90UsedPercent',
+      'pressureTier95UsedPercent',
+      'pressureTier80FreeGb',
+      'pressureTier90FreeGb',
+      'pressureTier95FreeGb',
+      'pressureTier80RunIntervalMinutes',
+      'pressureTier90RunIntervalMinutes',
+      'pressureTier95RunIntervalMinutes',
+    ] as const;
+    return fields.every(field => left.values[field] === right.values[field]);
+  }
+
+  private recordSettingsFailure(): void {
+    this.settingsRetryCount += 1;
+    this.settingsRetryNotBeforeMs = this.now() + this.retryDelay(this.settingsRetryCount);
+  }
+
+  private clearSettingsRetry(): void {
+    this.settingsRetryCount = 0;
+    this.settingsRetryNotBeforeMs = undefined;
+  }
+
+  private recordPassFailure(): void {
+    this.passRetryCount += 1;
+    this.passRetryNotBeforeMs = this.now() + this.retryDelay(this.passRetryCount);
+  }
+
+  private clearPassRetry(): void {
+    this.passRetryCount = 0;
+    this.passRetryNotBeforeMs = undefined;
+  }
+
+  private retryDelay(failureCount: number): number {
+    const exponent = Math.min(Math.max(0, failureCount - 1), 10);
+    return Math.min(VM_STORAGE_RETENTION_RETRY_MAX_MS, VM_STORAGE_RETENTION_RETRY_BASE_MS * 2 ** exponent);
+  }
+
+  private logFailure(kind: string, error: unknown): void {
+    const detail = error instanceof Error ? error.message : String(error);
+    this.logger.error(`[vm-storage-retention] ${kind} failed: ${detail}`);
   }
 
   /** Resolves when `pending` settles or after `limitMs`, whichever comes first. */
@@ -283,6 +545,7 @@ export class VmStorageRetentionScheduler {
   }
 
   private clearTimer(): void {
+    this.timerToken += 1;
     if (this.timer !== undefined) this.timers.clearTimeout(this.timer);
     this.timer = undefined;
   }
