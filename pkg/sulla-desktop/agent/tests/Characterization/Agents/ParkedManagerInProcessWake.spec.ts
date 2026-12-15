@@ -109,6 +109,8 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
     (instance as any).readinessWaits = new Map();
     (instance as any).dispatchedRuns = new Set();
     (instance as any).activeCompletionConsumptions = new Map();
+    // handleCompletionWake awaits automatic-execution readiness on this signal.
+    (instance as any).recoveryAbort = new AbortController();
     (instance as any).runLocationResolver = { resolve: () => 'vm' };
     (instance as any).wsService = { send: vi.fn() };
     (instance as any).chatRunLoopGuard = new ChatRunLoopGuard();
@@ -609,6 +611,9 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
       notices.stop();
       await agentWaitProvider.cancel(parent.jobId, 0);
       await database.query('DELETE FROM human_decisions WHERE id=$1', [decisionId]);
+      // This test intentionally leaves the notice unread; remove it so later replay tests start clean.
+      await database.query(
+        `DELETE FROM agent_inbox_messages WHERE ids->>'parentLifecycleNotice'='true' AND ids->>'jobId'=$1`, [child.jobId]);
     }
   });
 
@@ -626,6 +631,8 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
       import('../../../services/ReceiverRunGuard'),
       import('../../../database/PostgresClient'),
     ]);
+    // Isolation: replay covers every pending lifecycle target, so drop unread rows earlier tests left behind.
+    await database.query(`DELETE FROM agent_inbox_messages WHERE ids->>'parentLifecycleNotice'='true' AND delivered_at IS NULL`);
     const wakes: Array<AgentInboxEntry[]> = [];
     const repository = new PostgresAgentInboxRepository(new DesktopPostgresConnection(postgresClient));
     const inbox = new AgentInbox(repository, {
