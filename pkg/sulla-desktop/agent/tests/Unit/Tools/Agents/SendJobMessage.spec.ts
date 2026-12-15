@@ -75,7 +75,10 @@ describe('sendJobMessage', () => {
     expect(runtime.queueMessage).toHaveBeenCalledOnce();
     expect(runtime.queueMessage).toHaveBeenCalledWith(expect.anything(), '[Decision from child] Choose?', 'decision');
     expect(runtime.wakeParkedAgent).toHaveBeenCalledWith('sulla-desktop', 'parent-thread', expect.any(String), 'manager', expect.objectContaining({ jobMessageId: 'queued-message', jobMessageKind: 'decision' }));
-    expect(JSON.parse(response.responseString)).toMatchObject({ targetedTasks: [0], queuedForNextBoundary: 1 });
+    expect(JSON.parse(response.responseString)).toMatchObject({
+      targetedTasks: [0],
+      outcomes: [{ taskIndex: 0, queuedForNextBoundary: true }],
+    });
   });
 
   it('labels an ordinary message as orchestrator even when its text starts with a decision marker', async() => {
@@ -92,7 +95,10 @@ describe('sendJobMessage', () => {
     }));
   });
 
-  it('routes a busy parent through provider-boundary acknowledgement instead of marking the queued row delivered', async() => {
+  // Story: An orchestrator messaging a running agent is told it is working and will read the message at its next step
+  // Asked: 2026-12-14 · Source: MESSAGE-WAKE-BRIEF.md W2
+  // Catches: an active agent falsely reported as woken now, or its queued message falsely reported as already consumed
+  it('reports a busy parent as running until its provider boundary consumes the durable message', async() => {
     // risk: message loss or duplicate replay if an active turn ends before its provider consumes a steer.
     runtime.targetsForJob.mockResolvedValue([{ jobId: 'parent-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'running', threadId: 'parent-thread' }]);
     runtime.steerBusyMessage.mockReturnValue(true);
@@ -104,9 +110,14 @@ describe('sendJobMessage', () => {
     }));
     expect(injectSteer).not.toHaveBeenCalled();
     expect(runtime.markMessagesDelivered).not.toHaveBeenCalled();
-    expect(JSON.parse(response.responseString)).toMatchObject({ deliveredLive: 0, queuedForNextBoundary: 1 });
+    expect(JSON.parse(response.responseString)).toMatchObject({
+      outcomes: [{ taskIndex: 0, disposition: 'running_next_step', queuedForNextBoundary: true }],
+    });
   });
 
+  // Story: A running agent's durable consumption receipt remains separate from the truthful message-routing outcome
+  // Asked: 2026-12-14 · Source: MESSAGE-WAKE-BRIEF.md W2
+  // Catches: provider-boundary acknowledgement changing the routing outcome or replaying an already consumed message
   it('reports delivered only after the durable receipt records model-call consumption', async() => {
     // risk: parent sees a false delivery claim while the worker's next model call has not consumed the row.
     runtime.targetsForJob.mockResolvedValue([{ jobId: 'parent-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'running', threadId: 'parent-thread' }]);
@@ -116,7 +127,21 @@ describe('sendJobMessage', () => {
     const response = await sendJobMessage({ jobId: 'parent-job', taskIndex: 0, message: 'manager update' });
 
     expect(runtime.messagesForTask).toHaveBeenCalledWith('parent-job', 0);
-    expect(JSON.parse(response.responseString)).toMatchObject({ deliveredLive: 1, queuedForNextBoundary: 0 });
+    expect(JSON.parse(response.responseString)).toMatchObject({
+      outcomes: [{ taskIndex: 0, disposition: 'running_next_step', queuedForNextBoundary: false }],
+    });
+  });
+
+  // Story: An orchestrator messaging a parked agent is told plainly that the agent was woken now
+  // Asked: 2026-12-14 · Source: MESSAGE-WAKE-BRIEF.md W1
+  // Catches: a successful parked wake being reported as merely queued or as a delivery failure
+  it('reports that a parked agent was woken now', async() => {
+    const response = await sendJobMessage({ jobId: 'parent-job', taskIndex: 0, message: 'continue' });
+
+    expect(runtime.wakeParkedAgent).toHaveBeenCalledOnce();
+    expect(JSON.parse(response.responseString)).toMatchObject({
+      outcomes: [{ taskIndex: 0, disposition: 'woken_now', queuedForNextBoundary: true }],
+    });
   });
 
   // Story: An orchestrator gets an honest failure when it messages a nonexistent job so that it never mistakes a dropped message for delivery

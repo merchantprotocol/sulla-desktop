@@ -12,13 +12,16 @@ const record = { id: 'decision-1', conversationId: 'worker-thread', channel: 'su
 
 function delivery(overrides: Partial<DecisionHolderDelivery> = {}): DecisionHolderDelivery {
   return {
-    sendJob: vi.fn(async() => ({ successBoolean: true, responseString: '{"queuedForNextBoundary":1}' })),
+    sendJob: vi.fn(async() => ({ successBoolean: true, responseString: '{"outcomes":[{"taskIndex":2,"disposition":"woken_now","queuedForNextBoundary":true}]}' })),
     enqueueChat: vi.fn(() => true),
     ...overrides,
   };
 }
 
 describe('DecisionHolderNotifier', () => {
+  // Story: A child decision reaches its exact manager without blocking on that manager's woken turn
+  // Asked: 2026-12-14 · Source: MESSAGE-WAKE-BRIEF.md W1-W2 decision notifier compatibility
+  // Catches: decision delivery waiting for the parent turn or depending on removed legacy receipt counters
   it('delivers to the exact parent job without a liveness, awareness, or capability preflight', async() => {
     // risk: delivery — a hidden parent must receive the worker question even when no graph or capability snapshot is available.
     const transport = delivery();
@@ -29,6 +32,32 @@ describe('DecisionHolderNotifier', () => {
       jobId: 'manager-job', taskIndex: 2, waitForWake: false, messageKind: 'decision',
     }));
     expect((transport.sendJob as ReturnType<typeof vi.fn>).mock.calls[0][0].message).toContain('Any ancestor in the asker’s parent chain may answer');
+  });
+
+  // Story: A durably queued child decision counts as accepted even when its manager cannot be woken immediately
+  // Asked: 2026-12-14 · Source: MESSAGE-WAKE-BRIEF.md W1-W2 decision notifier compatibility
+  // Catches: decision routing advancing away from the correct manager because no immediate wake occurred or legacy counters disappeared
+  it('accepts a durably queued decision from the disposition receipt without legacy numeric counters', async() => {
+    const transport = delivery({ sendJob: vi.fn(async() => ({
+      successBoolean: true,
+      responseString: '{"outcomes":[{"taskIndex":2,"disposition":"could_not_wake","reason":"provider is rate limited","queuedForNextBoundary":true}]}',
+    })) });
+    const notifier = new DecisionHolderNotifier(transport);
+
+    await expect(notifier.deliver(record as any, parent)).resolves.toBe(true);
+    expect(transport.sendJob).toHaveBeenCalledWith(expect.objectContaining({ waitForWake: false, messageKind: 'decision' }));
+  });
+
+  // Story: A child decision is not reported accepted when it was neither woken nor durably queued
+  // Asked: 2026-12-14 · Source: MESSAGE-WAKE-BRIEF.md W3 decision notifier compatibility
+  // Catches: a could-not-wake failure without a durable fallback being mistaken for successful decision delivery
+  it('rejects a decision receipt that could not wake or retain the message', async() => {
+    const transport = delivery({ sendJob: vi.fn(async() => ({
+      successBoolean: true,
+      responseString: '{"outcomes":[{"taskIndex":2,"disposition":"could_not_wake","reason":"job stopped","queuedForNextBoundary":false}]}',
+    })) });
+
+    await expect(new DecisionHolderNotifier(transport).deliver(record as any, parent)).resolves.toBe(false);
   });
 
   it('puts a direct root-chat parent notice in that exact chat', async() => {
