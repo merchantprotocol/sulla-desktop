@@ -2,7 +2,12 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { providerCliContainerSettings, type ProviderCliSnapshot } from '@pkg/shared/providerCliSelection';
+import {
+  VERSIONED_PROVIDER_CLI_IDS,
+  providerCliContainerSettings,
+  type ProviderCliSnapshot,
+  type VersionedProviderCliId,
+} from '@pkg/shared/providerCliSelection';
 
 export interface ProviderCliCacheJobTask { providerCliSnapshot?: unknown }
 export interface ProviderCliCacheJob { taskCount: number; tasks: readonly ProviderCliCacheJobTask[] }
@@ -34,8 +39,10 @@ export type ProviderCliCacheBlockReason =
   | 'provider-cli-selection-invalid'
   | 'provider-cli-pins-unavailable';
 
+export interface ProviderCliCachePinnedVersion { provider: VersionedProviderCliId; version: string }
+
 export type ProviderCliCacheOwnerSnapshot =
-  | { ready: true; pinnedPrefixes: readonly string[] }
+  | { ready: true; pinnedVersions: readonly ProviderCliCachePinnedVersion[] }
   | { ready: false; reason: ProviderCliCacheBlockReason };
 
 /**
@@ -50,12 +57,15 @@ export interface ProviderCliCacheLeaseHandle {
 /**
  * The repository is the cross-process fence around every provider-CLI cache
  * reader/writer. `acquireShared` must persist before the caller resolves a CLI
- * path; `acquireExclusive` must wait for every shared holder and fence new ones.
+ * path. `tryAcquireExclusive({ timeoutMs: 0 })` is a single nonblocking attempt: it
+ * returns undefined when any shared holder or other exclusive prevents cleanup,
+ * and a failed attempt must not leave a writer-preferring fence that blocks new
+ * shared callers. This keeps a stale lease from stalling launches or hourly work.
  */
 export interface ProviderCliCacheLeaseRepository {
   readonly guarantees: { crossProcess: true; crashVisible: true };
   acquireShared(): Promise<ProviderCliCacheLeaseHandle>;
-  acquireExclusive(): Promise<ProviderCliCacheLeaseHandle>;
+  tryAcquireExclusive(options: { timeoutMs: number }): Promise<ProviderCliCacheLeaseHandle | undefined>;
 }
 
 /**
@@ -68,7 +78,9 @@ export interface ProviderCliCacheLeaseRepository {
  * records remain until recovery proves whether a mount/pin survived.
  */
 export class ProviderCliCacheUseLease {
-  private released = false;
+  private state: 'active' | 'in-progress' | 'released' = 'active';
+  private operationCompletion?: Promise<void>;
+  private releaseCompletion?: Promise<void>;
 
   constructor(private readonly handle: ProviderCliCacheLeaseHandle) {}
 
@@ -85,17 +97,32 @@ export class ProviderCliCacheUseLease {
   }
 
   async cancel(): Promise<void> {
+    if (this.state === 'in-progress') {
+      await this.operationCompletion;
+      return;
+    }
     await this.release();
   }
 
-  private async finishAfter<T>(operation: () => Promise<T>): Promise<T> {
-    try { return await operation() } finally { await this.release() }
+  private finishAfter<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.state !== 'active') {
+      throw new Error('Provider CLI cache use lease is already finishing or released.');
+    }
+    this.state = 'in-progress';
+    // Defer invocation until after operationCompletion is set so a concurrent
+    // cancel waits for the active operation instead of releasing underneath it.
+    const operationResult = Promise.resolve().then(operation);
+    const completion = operationResult.finally(() => this.release());
+    this.operationCompletion = completion.then(() => undefined, () => undefined);
+    return completion;
   }
 
-  private async release(): Promise<void> {
-    if (this.released) return;
-    this.released = true;
-    await this.handle.release();
+  private release(): Promise<void> {
+    if (!this.releaseCompletion) {
+      this.state = 'released';
+      this.releaseCompletion = Promise.resolve().then(() => this.handle.release());
+    }
+    return this.releaseCompletion;
   }
 }
 
@@ -111,18 +138,18 @@ export class ProviderCliCacheOwnerResolver {
       return { ready: false, reason: 'jobs-unavailable' };
     }
 
-    const pinned = new Set<string>();
+    const pinned = new Map<VersionedProviderCliId, Set<string>>();
     for (const job of inventory.jobs) {
       if (!job || !Number.isSafeInteger(job.taskCount) || job.taskCount < 0 || !Array.isArray(job.tasks) || job.tasks.length !== job.taskCount) {
         return { ready: false, reason: 'incomplete-job-record' };
       }
       for (const task of job.tasks) {
-        if (!task || task.providerCliSnapshot === undefined || task.providerCliSnapshot === null) {
+        if (!task || task.providerCliSnapshot === undefined) {
           return { ready: false, reason: 'missing-task-snapshot' };
         }
-        const prefixes = this.prefixesFrom(task.providerCliSnapshot);
-        if (!prefixes) return { ready: false, reason: 'invalid-task-snapshot' };
-        prefixes.forEach(prefix => pinned.add(prefix));
+        const versions = this.pinnedVersionsFrom(task.providerCliSnapshot);
+        if (!versions) return { ready: false, reason: 'invalid-task-snapshot' };
+        this.addPinnedVersions(pinned, versions);
       }
     }
 
@@ -133,9 +160,9 @@ export class ProviderCliCacheOwnerResolver {
       return { ready: false, reason: 'non-delegated-resume-owners-unavailable' };
     }
     for (const snapshot of resumes.snapshots) {
-      const prefixes = this.prefixesFrom(snapshot);
-      if (!prefixes) return { ready: false, reason: 'invalid-task-snapshot' };
-      prefixes.forEach(prefix => pinned.add(prefix));
+      const versions = this.pinnedVersionsFrom(snapshot);
+      if (!versions) return { ready: false, reason: 'invalid-task-snapshot' };
+      this.addPinnedVersions(pinned, versions);
     }
 
     let crashRecoverableRoots: ProviderCliCacheConsumerInventory;
@@ -145,21 +172,46 @@ export class ProviderCliCacheOwnerResolver {
       return { ready: false, reason: 'crash-recoverable-root-containers-unavailable' };
     }
     for (const snapshot of crashRecoverableRoots.snapshots) {
-      const prefixes = this.prefixesFrom(snapshot);
-      if (!prefixes) return { ready: false, reason: 'invalid-task-snapshot' };
-      prefixes.forEach(prefix => pinned.add(prefix));
+      const versions = this.pinnedVersionsFrom(snapshot);
+      if (!versions) return { ready: false, reason: 'invalid-task-snapshot' };
+      this.addPinnedVersions(pinned, versions);
     }
 
-    return { ready: true, pinnedPrefixes: [...pinned].sort() };
+    const pinnedVersions = VERSIONED_PROVIDER_CLI_IDS.flatMap(provider =>
+      [...(pinned.get(provider) ?? [])].sort().map(version => ({ provider, version })),
+    );
+    return { ready: true, pinnedVersions };
   }
 
-  private prefixesFrom(value: unknown): string[] | undefined {
+  private addPinnedVersions(
+    destination: Map<VersionedProviderCliId, Set<string>>,
+    versions: readonly ProviderCliCachePinnedVersion[],
+  ): void {
+    for (const { provider, version } of versions) {
+      let pinned = destination.get(provider);
+      if (!pinned) {
+        pinned = new Set<string>();
+        destination.set(provider, pinned);
+      }
+      pinned.add(version);
+    }
+  }
+
+  private pinnedVersionsFrom(value: unknown): ProviderCliCachePinnedVersion[] | undefined {
     let snapshot: unknown = value;
     if (typeof snapshot === 'string') {
       try { snapshot = JSON.parse(snapshot) } catch { return undefined }
     }
-    try { return providerCliContainerSettings(snapshot as ProviderCliSnapshot).pinned.map(row => row.prefix) }
-    catch { return undefined }
+    // Empty objects are the explicit image-default snapshot. Missing, null,
+    // falsy primitives, arrays, and JSON strings resolving to those values are
+    // not evidence that a durable owner uses no versioned CLI.
+    if (snapshot === null || typeof snapshot !== 'object' || Array.isArray(snapshot)) return undefined;
+    try {
+      return providerCliContainerSettings(snapshot as ProviderCliSnapshot).pinned.map(({ provider, version }) => ({
+        provider,
+        version,
+      }));
+    } catch { return undefined }
   }
 }
 
@@ -181,7 +233,10 @@ export class ProviderCliCacheOwnership {
 
   async withCleanupLease<T>(operation: (owners: Extract<ProviderCliCacheOwnerSnapshot, { ready: true }>) => Promise<T>): Promise<T> {
     this.assertCrossProcessLease();
-    const lease = await this.leases.acquireExclusive();
+    let lease: ProviderCliCacheLeaseHandle | undefined;
+    try { lease = await this.leases.tryAcquireExclusive({ timeoutMs: 0 }) }
+    catch { throw new ProviderCliCacheOwnershipUnavailableError('cross-process-lease-unavailable') }
+    if (!lease) throw new ProviderCliCacheOwnershipUnavailableError('cross-process-lease-unavailable');
     try {
       const owners = await this.owners.resolve();
       if (!owners.ready) throw new ProviderCliCacheOwnershipUnavailableError(owners.reason);
