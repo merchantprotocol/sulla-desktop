@@ -44,6 +44,11 @@ jobs:
             services/sulla-vault/scripts/load/test-load.ts \
             --scenario stall --concurrency 1 --body-bytes 1024 --hold-seconds 1 --cancel 0 \
             > artifacts/physical-stall-50.json
+      - name: Summarize synthetic timing and source-attributed CPU evidence
+        run: |
+          node services/sulla-vault/scripts/load/summarize-profile.mjs \
+            artifacts/cpu-profile artifacts/cpu-summary.json
+          node -e "for (const file of ['unprofiled-30x2mib.json','profiled-30x2mib.json','physical-stall-50.json']) { const r=require('./artifacts/'+file); console.log(JSON.stringify({file,configuration:r.configuration,baseline:r.baseline,saturation:r.saturation && {requested:r.saturation.requested,headersReceived:r.saturation.headersReceived,failures:r.saturation.failures,statusCodes:r.saturation.statusCodes,maxConcurrentStreams:r.saturation.maxConcurrentStreams,requestBodyBytes:r.saturation.requestBodyBytes,maxRequestBodyBytes:r.saturation.maxRequestBodyBytes,timeToHeaders:r.saturation.timeToHeaders},physicalStall:r.physicalStall,eventLoopLagP99Ms:r.acceptance.eventLoopLagP99Ms})) }"
       - name: Upload synthetic metrics and CPU profile
         uses: actions/upload-artifact@v4
         with:
