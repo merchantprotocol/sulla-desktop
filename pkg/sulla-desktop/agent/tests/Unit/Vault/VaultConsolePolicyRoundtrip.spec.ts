@@ -7,7 +7,7 @@ import { ItemEditorView } from '../../../../../../services/sulla-vault/console/l
 // @ts-ignore The Vault console fixture is JavaScript with no declaration file; ts-ignore keeps this valid in every typecheck graph.
 import { ItemDetailView } from '../../../../../../services/sulla-vault/console/local/app/ItemDetailView.js';
 
-const editorFields = (overrides: Record<string, any> = {}) => ({
+const editorFields = (overrides: Record<string, any> = {}): Record<string, any> => ({
   'item-type': { value: 'integration' },
   website: { value: '' },
   'policy-expiry': { value: '' },
@@ -142,7 +142,7 @@ describe('Vault console policy edit round-trip', () => {
   // Catches: an unresolved activity request keeping Edit disabled after the account itself loaded
   it('enables editing as soon as the account reveal completes', async() => {
     const never = new Promise(() => {});
-    const fields = {
+    const fields: Record<string, any> = {
       'detail-empty': { hidden: false },
       'detail-content': { hidden: true },
       'edit-item': { onclick: null as null | (() => void), disabled: true },
