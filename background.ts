@@ -58,6 +58,7 @@ import { BROWSER_SESSION_PARTITION } from '@pkg/main/browserTabs/browserSession'
 import { AppStartupTelemetry } from '@pkg/main/startup/AppStartupTelemetry';
 import { DesktopBuildIdentityStartupLogger } from '@pkg/main/startup/DesktopBuildIdentityStartupLogger';
 import { ResourceRecorder } from '@pkg/main/diagnostics/ResourceRecorder';
+import { getWakeAdmission } from '@pkg/main/power/WakeAdmissionRuntime';
 import { GuestMemoryReader } from '@pkg/backend/sullaRuntime/GuestMemoryReader';
 import { sullaRuntimeDirectory } from '@pkg/backend/sullaRuntime/artifacts';
 
@@ -575,6 +576,9 @@ function writeSullaWebRequestEvent(event: SullaWebRequestLogEvent): void {
 }
 
 Electron.app.whenReady().then(() => {
+  // Install the shared launch gate's power hooks independently of recorder
+  // sampling so guest cache invalidation still runs when recording is disabled.
+  getWakeAdmission();
   resourceRecorder.start();
   startRemoteSupport();
   if (isFirstRunTestInstance()) Electron.app.dock?.setBadge('TEST');
