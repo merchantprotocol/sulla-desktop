@@ -250,9 +250,17 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
     started.promise = new Promise<void>(resolve => { started.resolve = resolve });
     const finish = { resolve: undefined as undefined | (() => void), promise: undefined as any };
     finish.promise = new Promise<void>(resolve => { finish.resolve = resolve });
+    const startupEntered = { resolve: undefined as undefined | (() => void), promise: undefined as any };
+    startupEntered.promise = new Promise<void>(resolve => { startupEntered.resolve = resolve });
+    const releaseStartup = { resolve: undefined as undefined | (() => void), promise: undefined as any };
+    releaseStartup.promise = new Promise<void>(resolve => { releaseStartup.resolve = resolve });
     const state: any = { metadata: { threadId, wsChannel: channelId, options: {}, agent: {} }, messages: [] };
     const graph = { execute: vi.fn(async() => { started.resolve?.(); await finish.promise }) };
-    vi.spyOn(agentDefinitionService, 'findBySlug').mockResolvedValue({ slug: 'coding-manager', enabled: true, status: 'production', run_location: 'vm' } as any);
+    vi.spyOn(agentDefinitionService, 'findBySlug').mockImplementation(async() => {
+      startupEntered.resolve?.();
+      await releaseStartup.promise;
+      return { slug: 'coding-manager', enabled: true, status: 'production', run_location: 'vm' } as any;
+    });
     vi.spyOn(GraphRegistry, 'getOrCreateAgentGraph').mockResolvedValue({ graph, state } as any);
     vi.spyOn(GraphRegistry, 'get').mockReturnValue({ graph, state } as any);
     const { parkedAgentRehydrator } = await import('../../../services/ParkedAgentRehydrator');
@@ -265,20 +273,30 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
       recoveryAbort: new AbortController(), runLocationResolver: { resolve: () => 'vm' },
     });
     inbox.enqueueAgentCompletion(channelId, threadId, first);
+    let originalSettled = false;
     const originalWake = service.handleCompletionWake(channelId, threadId);
+    void originalWake.then(() => { originalSettled = true }, () => { originalSettled = true });
+    await startupEntered.promise;
     inbox.enqueueAgentCompletion(channelId, threadId, second);
+    let coalescedSettled = false;
     const coalescedWake = service.handleCompletionWake(channelId, threadId);
+    void coalescedWake.then(() => { coalescedSettled = true }, () => { coalescedSettled = true });
+    releaseStartup.resolve?.();
 
-    await started.promise;
-    await vi.waitFor(() => expect(state.messages.some((message: any) =>
-      message.metadata?.completionEntries?.some((entry: any) => entry.jobId === second.jobId))).toBe(true));
-    const secondSteer = state.messages.find((message: any) =>
-      message.metadata?.completionEntries?.some((entry: any) => entry.jobId === second.jobId));
-    const { markSteerDelivered } = await import('../../../utils/steerChannel');
-    markSteerDelivered(secondSteer, 'api_prompt');
-    expect(graph.execute).toHaveBeenCalledTimes(1);
-    expect(await Promise.race([coalescedWake.then(() => 'settled'), Promise.resolve('still-running')])).toBe('still-running');
-    finish.resolve?.();
+    try {
+      await started.promise;
+      await vi.waitFor(() => expect(state.messages.some((message: any) =>
+        message.metadata?.completionEntries?.some((entry: any) => entry.jobId === second.jobId))).toBe(true));
+      expect(originalSettled).toBe(false);
+      expect(coalescedSettled).toBe(false);
+      const secondSteer = state.messages.find((message: any) =>
+        message.metadata?.completionEntries?.some((entry: any) => entry.jobId === second.jobId));
+      const { markSteerDelivered } = await import('../../../utils/steerChannel');
+      markSteerDelivered(secondSteer, 'api_prompt');
+      expect(graph.execute).toHaveBeenCalledTimes(1);
+    } finally {
+      finish.resolve?.();
+    }
     await expect(originalWake).resolves.toBeUndefined();
     await expect(coalescedWake).resolves.toBeUndefined();
     expect(inbox.takeAgentCompletions(channelId, threadId)).toEqual([]);
