@@ -41,10 +41,17 @@ class SyntheticRetryRequest extends EventEmitter {
 
 class SyntheticRetryFactory implements UpstreamHttpRequestFactory {
   readonly requests: SyntheticRetryRequest[] = [];
+  readonly secondRequestStarted: Promise<void>;
+  private markSecondRequestStarted: (() => void) | undefined;
+
+  constructor() {
+    this.secondRequestStarted = new Promise(resolve => { this.markSecondRequestStarted = resolve; });
+  }
 
   request(_options: RequestOptions, _callback: (response: IncomingMessage) => void): ClientRequest {
     const request = new SyntheticRetryRequest(this.requests.length === 0);
     this.requests.push(request);
+    if (this.requests.length === 2) this.markSecondRequestStarted?.();
     return request as unknown as ClientRequest;
   }
 }
@@ -66,7 +73,8 @@ class SyntheticRetryClient extends UpstreamHttpClient {
   }
 }
 
-type AttemptHooks = Parameters<UpstreamHttpClient['openUpstream']>[2] & { beforeAttempt?(): void };
+type AttemptOptions = Parameters<UpstreamHttpClient['openUpstream']>[1];
+type AttemptHooks = Parameters<UpstreamHttpClient['openUpstream']>[2];
 
 class RetryFenceHarness {
   readonly factory = new SyntheticRetryFactory();
@@ -87,43 +95,43 @@ class RetryFenceHarness {
       pinnedFamily: 4 as const,
       pinnedAddresses: [{ address: '192.0.2.40', family: 4 as const }],
     });
+    // Production callers pass the generation fence in the request options, so the fixture does too.
+    const options: AttemptOptions = {
+      operation: 'broker.request',
+      method: 'POST',
+      headers: { authorization: 'Bearer synthetic-material-never-log' },
+      payload: Buffer.from('{"synthetic":true}'),
+      generation: 7,
+      failureMessage: 'Broker upstream request failed',
+      ...(withFence ? {
+        beforeAttempt: () => {
+          if (capturedGeneration !== this.cacheGeneration) {
+            throw new LocalVaultError(
+              'stale_credential_cache', 409,
+              'Credential state changed before broker dispatch; retry the request',
+            );
+          }
+        },
+      } : {}),
+    };
     return new Promise(resolve => {
       const hooks: AttemptHooks = {
         onRequest: () => undefined,
         onResponse: () => undefined,
         onError: (_request, error) => resolve(error),
         canRetry: () => true,
-        ...(withFence ? {
-          beforeAttempt: () => {
-            if (capturedGeneration !== this.cacheGeneration) {
-              throw new LocalVaultError(
-                'stale_credential_cache', 409,
-                'Credential state changed before broker dispatch; retry the request',
-              );
-            }
-          },
-        } : {}),
       };
-      this.client.openUpstream(target, {
-        operation: 'broker.request',
-        method: 'POST',
-        headers: { authorization: 'Bearer synthetic-material-never-log' },
-        payload: Buffer.from('{"synthetic":true}'),
-        generation: 7,
-        failureMessage: 'Broker upstream request failed',
-      }, hooks);
+      this.client.openUpstream(target, options, hooks);
     });
   }
 }
 
 describe('Vault outbound retry generation fence', () => {
   beforeEach(() => {
-    vi.useFakeTimers();
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
   });
 
   afterEach(() => {
-    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -137,10 +145,14 @@ describe('Vault outbound retry generation fence', () => {
 
     await harness.client.freshResolutionStarted;
     expect(harness.factory.requests).toHaveLength(1);
+    // The fresh DNS lookup runs before the retry backoff, so this invalidation lands mid-retry.
     harness.cacheGeneration++;
-    await vi.advanceTimersByTimeAsync(250);
-
-    await expect(failed).resolves.toMatchObject({
+    // If the fence is bypassed the stale retry is sent; fail on that instead of waiting forever.
+    const outcome = await Promise.race([
+      failed,
+      harness.factory.secondRequestStarted.then(() => 'stale retry was sent'),
+    ]);
+    expect(outcome).toMatchObject({
       code: 'stale_credential_cache',
       status: 409,
       message: 'Credential state changed before broker dispatch; retry the request',
@@ -158,7 +170,7 @@ describe('Vault outbound retry generation fence', () => {
     void harness.open(true);
 
     await harness.client.freshResolutionStarted;
-    await vi.advanceTimersByTimeAsync(250);
+    await harness.factory.secondRequestStarted;
 
     expect(harness.factory.requests).toHaveLength(2);
   });
@@ -173,7 +185,7 @@ describe('Vault outbound retry generation fence', () => {
 
     await harness.client.freshResolutionStarted;
     harness.cacheGeneration++;
-    await vi.advanceTimersByTimeAsync(250);
+    await harness.factory.secondRequestStarted;
 
     expect(harness.factory.requests).toHaveLength(2);
   });
