@@ -2086,6 +2086,13 @@ export class ChatCompletionsServer {
             signal,
           });
           if (!injections.length) {
+            if (dispatch) {
+              return res.status(403).json({
+                success: false,
+                status: 403,
+                error: 'Vault credential injection is not configured for this integration account',
+              });
+            }
             const direct = await fetch(url, {
               method: method.toUpperCase(), headers, redirect: 'manual',
               body: body && ['POST', 'PUT', 'PATCH'].includes(method.toUpperCase()) ? JSON.stringify(body) : undefined,
