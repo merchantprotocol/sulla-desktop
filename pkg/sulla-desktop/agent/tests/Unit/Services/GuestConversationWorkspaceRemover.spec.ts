@@ -222,6 +222,49 @@ describe('GuestConversationWorkspaceRemover safety fixture', () => {
     await expect(fs.readFile(path.join(workspace, 'work.txt'), 'utf8')).resolves.toBe('unfinished');
   });
 
+  // risk: data loss — a container can start referencing the bind directory after validation but before the atomic rename.
+  it('keeps the workspace when a Docker reference appears between validation and rename', async() => {
+    const root = await fixture();
+    const hash = '5'.repeat(32);
+    const workspace = path.join(root, hash);
+    const content = path.join(workspace, 'work.txt');
+    const state = path.join(root, 'docker-ps-state');
+    const calls = path.join(root, 'docker-calls');
+    const bin = path.join(root, 'bin');
+    const docker = path.join(bin, 'docker');
+    await fs.mkdir(workspace);
+    await fs.mkdir(bin);
+    await fs.writeFile(content, 'keep while a container is starting');
+    const old = new Date(Date.now() - 60_000);
+    await fs.utimes(content, old, old);
+    await fs.utimes(workspace, old, old);
+    await fs.writeFile(docker, `#!/usr/bin/python3
+import json, os, sys
+state = ${ JSON.stringify(state) }
+calls = ${ JSON.stringify(calls) }
+hash_value = ${ JSON.stringify(hash) }
+with open(calls, "a", encoding="utf-8") as log:
+    log.write(sys.argv[1] + "\\n")
+if sys.argv[1] == "ps":
+    if os.path.exists(state):
+        print("0123456789abcdef")
+    else:
+        open(state, "w", encoding="utf-8").close()
+elif sys.argv[1] == "inspect":
+    print(json.dumps({"com.sulla.persistence-hash": hash_value}))
+else:
+    raise SystemExit(1)
+`);
+    await fs.chmod(docker, 0o755);
+    const remover = new GuestConversationWorkspaceRemover(pythonRunner(bin), root);
+
+    const [result] = await remover.remove([{ hash, notModifiedAfterMs: Date.now() }], 5_000);
+
+    expect(result).toMatchObject({ hash, removed: false, skippedReason: 'container-references-workspace' });
+    expect(await fs.readFile(calls, 'utf8')).toBe('ps\nps\ninspect\n');
+    await expect(fs.readFile(content, 'utf8')).resolves.toBe('keep while a container is starting');
+  });
+
   // Story: Receipt metadata is ignored by content mtimes only when it is a valid recorder output
   // Catches: a similarly named user file being hidden from the deep cutoff
   // risk: disk leak (proof never passes) and data loss (a real content edit hidden from the proof)

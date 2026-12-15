@@ -413,7 +413,7 @@ def validate_one(root, root_fd, root_info, item, docker, mounts):
     finally:
         os.close(fd)
 
-def rename_one(root, root_fd, root_info, item, mounts):
+def rename_one(root, root_fd, root_info, item, docker, mounts):
     hash_value = item.get("hash")
     result = {"hash": str(hash_value), "removed": False, "skippedReason": None, "bytes": 0, "gitState": None, "gitStateError": None}
     def skip(reason):
@@ -448,6 +448,11 @@ def rename_one(root, root_fd, root_info, item, mounts):
         receipt, error = read_receipt(fd)
         result["gitState"] = receipt
         result["gitStateError"] = error
+        references = docker_references(docker, root, hash_value)
+        if references is None:
+            return skip("docker-unavailable")
+        if references:
+            return skip("container-references-workspace")
         trash = ".sulla-removing-%s-%d" % (hash_value, os.getpid())
         os.rename(hash_value, trash, src_dir_fd=root_fd, dst_dir_fd=root_fd)
         moved = lstat_at(root_fd, trash)
@@ -494,11 +499,12 @@ def validate_mode(request):
 
 def rename_mode(request):
     root_fd, root_info = open_root(request["root"])
+    docker = shutil.which("docker")
     results = []
     try:
         for item in request.get("items", [])[:50]:
             try:
-                results.append(rename_one(request["root"], root_fd, root_info, item, mount_points()))
+                results.append(rename_one(request["root"], root_fd, root_info, item, docker, mount_points()))
             except Exception as exc:
                 results.append({"hash": str(item.get("hash")), "removed": False, "skippedReason": "remove-failed: " + str(exc)[:200], "bytes": 0, "gitState": None, "gitStateError": None})
     finally:
