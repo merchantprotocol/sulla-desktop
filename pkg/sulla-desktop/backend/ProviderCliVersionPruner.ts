@@ -29,6 +29,11 @@ export interface ProviderCliVersionDirectory {
   delete(root: string, names: readonly string[], dryRun: boolean): Promise<GuestDeletionOutcome[]>;
 }
 
+/** Rechecked for each single delete batch while the exclusive ownership lease is held. */
+export interface ProviderCliPruneMutationGuard {
+  assertMutationAllowed(context: { provider: VersionedProviderCliId; root: string; versions: readonly string[] }): Promise<void>;
+}
+
 /** Orders release strings; true when `candidate` is newer than `current`. */
 export type ProviderCliReleaseComparator = (current: string | undefined, candidate: string) => boolean;
 
@@ -45,11 +50,14 @@ export interface ProviderCliPruneProviderResult {
  * the selection (an install may be between activation and its settings save).
  * Durable task pins and complete owner inventories are also retained. Pruning
  * is disabled unless a crash-visible cross-process lease can fence every
- * resolver/installer/launcher through this entire operation; the mounted-path
- * delete guard still re-reads all container mounts immediately before removal.
+ * resolver/installer/launcher through this entire operation; the mutation guard
+ * is checked before every 100-version delete batch and GuestDirectoryJanitor
+ * still re-reads every container mount immediately before its guarded removal.
  * Staging dirs (.install-*) are never touched.
  */
 export class ProviderCliVersionPruner {
+  private static readonly DELETE_BATCH_SIZE = 100;
+
   constructor(
     private readonly selections: ProviderCliSelectionSource,
     private readonly directory: ProviderCliVersionDirectory,
@@ -57,19 +65,26 @@ export class ProviderCliVersionPruner {
     private readonly pins: ProviderCliPinnedVersionSource,
     private readonly root = PROVIDER_CLI_ROOT,
     private readonly ownership?: ProviderCliCacheOwnership,
+    private readonly mutationGuard?: ProviderCliPruneMutationGuard,
   ) {}
 
   async prune(options: { dryRun?: boolean } = {}): Promise<ProviderCliPruneProviderResult[]> {
     if (!this.ownership) return await this.retainAll('cross-process-lease-unavailable');
+    const mutationGuard = this.mutationGuard;
+    if (!mutationGuard) return await this.retainAll('mutation-guard-unavailable');
     try {
-      return await this.ownership.withCleanupLease(async owners => await this.pruneWithOwners(owners, options.dryRun === true));
+      return await this.ownership.withCleanupLease(async owners => await this.pruneWithOwners(owners, options.dryRun === true, mutationGuard));
     } catch (error) {
       if (!(error instanceof ProviderCliCacheOwnershipUnavailableError)) throw error;
       return await this.retainAll(error.reason);
     }
   }
 
-  private async pruneWithOwners(owners: Extract<ProviderCliCacheOwnerSnapshot, { ready: true }>, dryRun: boolean): Promise<ProviderCliPruneProviderResult[]> {
+  private async pruneWithOwners(
+    owners: Extract<ProviderCliCacheOwnerSnapshot, { ready: true }>,
+    dryRun: boolean,
+    mutationGuard: ProviderCliPruneMutationGuard,
+  ): Promise<ProviderCliPruneProviderResult[]> {
     let selected: Record<string, unknown>;
     try { selected = await this.selections.read() }
     catch { throw new ProviderCliCacheOwnershipUnavailableError('provider-cli-selection-unavailable') }
@@ -114,7 +129,12 @@ export class ProviderCliVersionPruner {
       }
       const pinnedHere = [...(pinned.get(provider) ?? [])].filter(version => versions.includes(version));
       const candidates = newestFirst.filter(version => !keep.has(version));
-      const outcomes = candidates.length ? await this.directory.delete(providerRoot, candidates, dryRun) : [];
+      const outcomes: GuestDeletionOutcome[] = [];
+      for (let index = 0; index < candidates.length; index += ProviderCliVersionPruner.DELETE_BATCH_SIZE) {
+        const batch = candidates.slice(index, index + ProviderCliVersionPruner.DELETE_BATCH_SIZE);
+        if (!dryRun) await mutationGuard.assertMutationAllowed({ provider, root: providerRoot, versions: batch });
+        outcomes.push(...await this.directory.delete(providerRoot, batch, dryRun));
+      }
       const notes = [
         ...(selection ? [] : ['no-selection-kept-newest']),
         ...(pinnedHere.length ? [`task-pinned:${ pinnedHere.length }`] : []),
