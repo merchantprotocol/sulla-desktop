@@ -54,7 +54,11 @@ export class ModelCredentialCacheEligibility {
     const integrationId = this.matchingIntegrationScope(input);
     if (!integrationId || !Array.isArray(input.injections)) return null;
     const route = this.catalog.routeFor(integrationId, input.injections, target.hostname);
-    return route ? { ...route, origin: target.origin } : null;
+    if (!route) return null;
+    // Fixed-host providers stay port-less; account-bound endpoints may use a
+    // non-default port because the stored origin (with its port) must match exactly.
+    if (target.port !== '' && route.binding !== 'account') return null;
+    return { ...route, origin: target.origin };
   }
 
   /** Inside the fenced load: does the decrypted account bind this route to the target origin? */
@@ -76,7 +80,6 @@ export class ModelCredentialCacheEligibility {
     return (
       target.protocol === 'https:' &&
       target.hostname !== '' &&
-      target.port === '' &&
       target.username === '' &&
       target.password === '' &&
       target.hash === ''
