@@ -118,14 +118,21 @@ export class AgentContainerWorkspacePolicy {
 
   /** Validate effective mounts before starting either a fresh or retained worker. */
   assertContainerMounts(details: unknown): void {
-    const inventory = details as { HostConfig?: { Binds?: unknown; Tmpfs?: unknown }; Mounts?: unknown } | null;
+    const inventory = details as {
+      Id?: unknown;
+      HostsPath?: unknown;
+      HostnamePath?: unknown;
+      ResolvConfPath?: unknown;
+      HostConfig?: { Binds?: unknown; Tmpfs?: unknown };
+      Mounts?: unknown;
+    } | null;
     if (!Array.isArray(inventory?.HostConfig?.Binds) || !inventory.HostConfig.Tmpfs ||
       typeof inventory.HostConfig.Tmpfs !== 'object' || Array.isArray(inventory.HostConfig.Tmpfs) || !Array.isArray(inventory.Mounts)) {
       throw new AgentContainerMountCompatibilityError('', 'effective mount inventory is unavailable');
     }
 
     const configuredBinds = inventory.HostConfig.Binds as string[];
-    const containerId = (details as { Id?: string } | null)?.Id;
+    const containerId = inventory.Id;
     const configured = this.describeEffectiveBinds(configuredBinds).map((descriptor, index) => ({
       ...descriptor,
       source: this.parseBind(configuredBinds[index]).source,
@@ -168,9 +175,11 @@ export class AgentContainerWorkspacePolicy {
       if (mount?.Type !== 'bind' || !mount.Source || !target) {
         throw new AgentContainerMountCompatibilityError(target, 'unsupported effective mount type');
       }
-      if (this.isDockerRuntimeMetadataMount(mount, containerId)) {
-        effective.push({ source: mount.Source, target, descriptor: {
-          sourceClass: 'docker-runtime-metadata', target, mode: mount.Mode || (mount.RW ? 'rw' : 'ro'),
+      if (this.isDockerRuntimeMetadataTarget(target)) {
+        const source = this.dockerRuntimeMetadataSource(inventory, target, containerId);
+        const mode = this.dockerRuntimeMetadataMode(mount, target, source);
+        effective.push({ source, target, descriptor: {
+          sourceClass: 'docker-runtime-metadata', target, mode,
           access: mount.RW === true ? 'read-write' : 'read-only', lifecycle: 'Docker-generated per-container metadata',
         } });
         continue;
@@ -297,9 +306,36 @@ export class AgentContainerWorkspacePolicy {
     }
   }
 
-  private isDockerRuntimeMetadataMount(mount: InspectedMount, containerId?: string): boolean {
-    if (mount.Type !== 'bind' || !mount.Source || mount.RW === undefined || !containerId || !/^[a-f0-9]{64}$/i.test(containerId)) return false;
-    const targetLeaf = ({ '/etc/hosts': 'hosts', '/etc/hostname': 'hostname', '/etc/resolv.conf': 'resolv.conf' } as Record<string, string>)[mount.Destination ?? ''];
-    return Boolean(targetLeaf && mount.Source.endsWith(`/containers/${ containerId }/${ targetLeaf }`));
+  private isDockerRuntimeMetadataTarget(target: string): boolean {
+    return target === '/etc/hosts' || target === '/etc/hostname' || target === '/etc/resolv.conf';
+  }
+
+  /** The path fields and effective mounts must come from the same Docker inspect object. */
+  private dockerRuntimeMetadataSource(
+    inventory: { Id?: unknown; HostsPath?: unknown; HostnamePath?: unknown; ResolvConfPath?: unknown },
+    target: string,
+    containerId: unknown,
+  ): string {
+    const field = target === '/etc/hosts' ? 'HostsPath' : target === '/etc/hostname' ? 'HostnamePath' : 'ResolvConfPath';
+    const source = inventory[field];
+    if (typeof containerId !== 'string' || !/^[a-f0-9]{64}$/i.test(containerId) ||
+      typeof source !== 'string' || !path.posix.isAbsolute(source) || source.includes('\0')) {
+      throw new AgentContainerMountCompatibilityError(target, 'Docker inspect did not provide a trusted per-container metadata source');
+    }
+    return source;
+  }
+
+  /** Docker may expose these generated binds as rw; trust RW only when Mode agrees. */
+  private dockerRuntimeMetadataMode(mount: InspectedMount, target: string, expectedSource: string): string {
+    if (mount.Type !== 'bind' || mount.Destination !== target || mount.Source !== expectedSource || typeof mount.RW !== 'boolean' ||
+      (mount.Mode !== undefined && typeof mount.Mode !== 'string')) {
+      throw new AgentContainerMountCompatibilityError(target, 'Docker metadata mount does not match inspect source, target, or access evidence');
+    }
+    const mode = mount.Mode ?? '';
+    const accessMode = mount.RW ? 'rw' : 'ro';
+    if (mode !== '' && mode !== accessMode) {
+      throw new AgentContainerMountCompatibilityError(target, 'Docker metadata mount mode disagrees with inspect access evidence');
+    }
+    return mode || accessMode;
   }
 }
