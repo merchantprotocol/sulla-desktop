@@ -10,6 +10,11 @@ export interface ScheduledAgentContainerPruner {
   runScheduledPass(): Promise<AgentContainerPruneLastResult>;
 }
 
+export interface PruneMaintenanceDeferral {
+  defer: boolean;
+  reasons: readonly string[];
+}
+
 export interface PruneSchedulerTimers {
   setTimeout(callback: () => void, milliseconds: number): ReturnType<typeof setTimeout>;
   clearTimeout(timer: ReturnType<typeof setTimeout>): void;
@@ -17,7 +22,7 @@ export interface PruneSchedulerTimers {
   clearInterval(timer: ReturnType<typeof setInterval>): void;
 }
 
-/** Starts a delayed boot pass and a five-minute cadence with a single-flight guard. */
+/** Delayed boot and five-minute passes are single-flight; manual/on-demand passes bypass this scheduler. */
 export class AgentContainerPruneScheduler {
   private startupTimer?: ReturnType<typeof setTimeout>;
   private intervalTimer?: ReturnType<typeof setInterval>;
@@ -34,6 +39,7 @@ export class AgentContainerPruneScheduler {
       setInterval: (callback, milliseconds) => setInterval(callback, milliseconds),
       clearInterval: timer => clearInterval(timer),
     },
+    private readonly maintenanceDeferral: () => PruneMaintenanceDeferral = () => ({ defer: false, reasons: [] }),
   ) {}
 
   start(): void {
@@ -61,7 +67,10 @@ export class AgentContainerPruneScheduler {
       return;
     }
 
-    const current = Promise.resolve().then(() => this.pruner.runScheduledPass()).then(() => undefined).catch(error => {
+    const current = Promise.resolve().then(() => {
+      if (this.deferForMaintenanceIfNeeded()) return undefined;
+      return this.pruner.runScheduledPass();
+    }).then(() => undefined).catch(error => {
       this.logger.error(`Agent-container prune scheduler pass failed: ${ String(error) }`);
     });
     this.inFlight = current;
@@ -70,5 +79,20 @@ export class AgentContainerPruneScheduler {
     } finally {
       if (this.inFlight === current) this.inFlight = undefined;
     }
+  }
+
+  private deferForMaintenanceIfNeeded(): boolean {
+    let maintenance: PruneMaintenanceDeferral;
+    try {
+      maintenance = this.maintenanceDeferral();
+    } catch (error) {
+      this.logger.warn(`Agent-container prune deferred because wake-admission maintenance status could not be read: ${ String(error) }; retrying on the next existing scheduled tick.`);
+      return true;
+    }
+    if (!maintenance.defer) return false;
+
+    const reasons = maintenance.reasons.length > 0 ? ` (${ maintenance.reasons.join(', ') })` : '';
+    this.logger.info(`Agent-container prune deferred by wake admission${ reasons }; retrying on the next existing scheduled tick.`);
+    return true;
   }
 }
