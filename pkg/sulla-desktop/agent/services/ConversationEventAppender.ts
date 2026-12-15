@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { appendFileSync } from 'node:fs';
+import fs, { appendFileSync } from 'node:fs';
 import path from 'node:path';
 import { DiagnosticLogFileWriter, CONVERSATION_DIAGNOSTIC_LOG_NAMES } from '@pkg/utils/DiagnosticLogFileWriter';
 import { resolveSullaLogsDir } from '../utils/sullaPaths';
@@ -12,7 +12,7 @@ import { ConversationDiagnosticLogPath } from './ConversationDiagnosticLogPath';
 export interface ConversationEventAppender {
   append(filePath: string, contents: string): void;
   /** Release the per-conversation writer after its terminal diagnostic event. */
-  closeDiagnostic?(filePath: string): void;
+  closeDiagnostic?(filePath: string): void | Promise<void>;
   /** Diagnostic-only path; unlike normal conversation logging, this never blocks its caller. */
   appendDiagnostic?(filePath: string, contents: string): Promise<void>;
 }
@@ -40,18 +40,27 @@ export class FileConversationEventAppender implements ConversationEventAppender 
     appendFileSync(filePath, contents, 'utf-8');
   }
 
-  closeDiagnostic(filePath: string): void {
+  closeDiagnostic(filePath: string): Promise<void> {
     const resolved = path.resolve(filePath);
     const writer = this.diagnosticWriters.get(resolved);
-    if (!writer) return;
+    if (!writer) return Promise.resolve();
     this.diagnosticWriters.delete(resolved);
-    writer.closeSegment();
+    return writer.closeSegmentAsync();
   }
 
-  /** Diagnostic-only appends stay asynchronous to their caller, as before. */
+  /** Diagnostic-only appends use promise-based filesystem operations end-to-end. */
   async appendDiagnostic(filePath: string, contents: string): Promise<void> {
-    await new Promise<void>(resolve => setImmediate(resolve));
-    this.append(filePath, contents);
+    const resolved = path.resolve(filePath);
+    if (this.isConversationDiagnosticPath(resolved)) {
+      let writer = this.diagnosticWriters.get(resolved);
+      if (!writer) {
+        writer = this.writerFactory(resolved);
+        this.diagnosticWriters.set(resolved, writer);
+      }
+      await writer.appendAsync(contents);
+      return;
+    }
+    await fs.promises.appendFile(resolved, contents, 'utf-8');
   }
 
   private isConversationDiagnosticPath(filePath: string): boolean {
