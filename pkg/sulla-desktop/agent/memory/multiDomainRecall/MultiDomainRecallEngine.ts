@@ -40,7 +40,7 @@ export class MultiDomainRecallEngine {
     this.packer = new RecallResultPacker(options);
   }
 
-  async retrieve(queryInput: unknown, signal?: AbortSignal): Promise<MultiDomainRecallResult> {
+  async retrieve(queryInput: unknown, signal?: AbortSignal, renderedBudget?: number): Promise<MultiDomainRecallResult> {
     const text = RecallText.sanitize(queryInput, MAX_QUERY_CHARACTERS);
     const terms = RecallText.tokens(text, MAX_QUERY_TERMS);
     if (!text || terms.length === 0) return this.emptyResult('empty-query');
@@ -67,7 +67,7 @@ export class MultiDomainRecallEngine {
     const query: PreparedRecallQuery = { text, terms, vector, modelVersion };
     const conversations = await this.readConversations(query, signal);
     const ranked = this.ranker.rank(view, query);
-    const packed = this.packer.pack(ranked, conversations, view.epoch, view.watermark);
+    const packed = this.packer.pack(ranked, conversations, view.epoch, view.watermark, renderedBudget);
 
     if (!await this.revalidateMemory(view, packed, signal)) {
       this.index.clear();

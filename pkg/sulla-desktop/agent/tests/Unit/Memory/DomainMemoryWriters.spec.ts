@@ -33,16 +33,18 @@ class InMemoryInboxRepository {
     claimedGeneration: number | null; batchId: string | null; firstNotifiedAt: Date; lastNotifiedAt: Date; deferred: boolean;
   }>();
 
+  constructor(private readonly now: () => number = Date.now) {}
+
   async notify(threadId: string, domains: readonly MemoryDomain[]): Promise<void> {
     for (const domain of domains) {
       const key = `${ domain }|${ threadId }`;
       const row = this.rows.get(key);
       if (row) {
-        row.notifyCount++; row.generation++; row.lastNotifiedAt = new Date(); row.deferred = false;
+        row.notifyCount++; row.generation++; row.lastNotifiedAt = new Date(this.now()); row.deferred = false;
       } else {
         this.rows.set(key, {
           domain, threadId, notifyCount: 1, attempts: 0, generation: 1, claimedGeneration: null, batchId: null,
-          firstNotifiedAt: new Date(), lastNotifiedAt: new Date(), deferred: false,
+          firstNotifiedAt: new Date(this.now()), lastNotifiedAt: new Date(this.now()), deferred: false,
         });
       }
     }
@@ -149,20 +151,33 @@ class InMemoryBookmarks implements WriterBookmarkStore {
 class RecordingGraph implements DomainWriterGraphRunner {
   readonly requests: DomainWriterRunRequest[] = [];
   readonly memory = new Map<string, number>();
+  readonly measurements: { uncachedInputTokenEstimate: number; elapsedMs: number; cachedPrefix: boolean }[] = [];
+  private readonly cachedThreads = new Set<string>();
   crashAfterWrite = 0;
   compactNext = false;
 
+  constructor(private readonly syntheticLatencyMs = 0) {}
+
   async run(request: DomainWriterRunRequest): Promise<DomainWriterRunResult> {
+    const startedAt = performance.now();
     this.requests.push(request);
+    const cachedPrefix = this.cachedThreads.has(request.threadId);
+    const uncachedInputTokenEstimate = Math.ceil(request.userMessage.length / 4) +
+      (cachedPrefix ? 0 : Math.ceil(request.systemPrompt.length / 4));
+    this.cachedThreads.add(request.threadId);
     const provenance = /source_conversation_id: (\S+)\n- source_agent_id: \S+\n- from_seq: (\d+)\n- to_seq: (\d+)/.exec(request.userMessage);
     const key = `${ request.domain }|${ provenance?.slice(1).join('|') }|synthetic sentence`;
     this.memory.set(key, (this.memory.get(key) ?? 0) + 1);
+    let failure: Error | null = null;
     if (this.crashAfterWrite > 0) {
       this.crashAfterWrite--;
-      throw new Error('synthetic provider crash after commit');
+      failure = new Error('synthetic provider crash after commit');
     }
     const providerCompacted = this.compactNext;
     this.compactNext = false;
+    if (this.syntheticLatencyMs > 0) await new Promise(resolve => setTimeout(resolve, this.syntheticLatencyMs));
+    this.measurements.push({ uncachedInputTokenEstimate, elapsedMs: performance.now() - startedAt, cachedPrefix });
+    if (failure) throw failure;
     return { completed: true, providerCompacted };
   }
 
@@ -180,16 +195,17 @@ class RecordingDropper implements WriterProviderSessionDropper {
   async drop(threadId: string) { this.dropped.push(threadId) }
 }
 
-function harness(options: { domains?: readonly MemoryDomain[] } = {}) {
-  const repository = new InMemoryInboxRepository();
+function harness(options: { domains?: readonly MemoryDomain[]; graphLatencyMs?: number } = {}) {
+  let queueTime = 1_000;
+  const repository = new InMemoryInboxRepository(() => queueTime);
   const wakeTimers = new ManualTimers();
-  const wakeHub = new MemoryWriterInboxWakeHub(wakeTimers, () => 0, silent);
+  const wakeHub = new MemoryWriterInboxWakeHub(wakeTimers, () => queueTime, silent);
   let batchCounter = 0;
   const inbox = new MemoryWriterInboxService(repository as any, wakeHub, { settleMs: 0, maxAttempts: 2 }, silent,
-    { every: () => null, cancel: () => undefined }, 'owner-test', () => `batch-${ ++batchCounter }`, () => 0);
+    { every: () => null, cancel: () => undefined }, 'owner-test', () => `batch-${ ++batchCounter }`, () => queueTime);
   const material = new InMemoryMaterial();
   const bookmarks = new InMemoryBookmarks();
-  const graph = new RecordingGraph();
+  const graph = new RecordingGraph(options.graphLatencyMs);
   const usage = new FixedUsage();
   const dropper = new RecordingDropper();
   const retryTimers = new ManualTimers();
@@ -206,10 +222,15 @@ function harness(options: { domains?: readonly MemoryDomain[] } = {}) {
       new DomainWriterMaterialFormatter(), retryTimers, { maxMessagesPerRange: 50, backoffMs: 10, maxBackoffMs: 10 }, silent, () => writerTime);
   }, silent, () => 1_000);
   const claims: { domain: MemoryDomain; size: number }[] = [];
+  const claimBatches: { domain: MemoryDomain; threadIds: string[]; oldestLagMs: number }[] = [];
   const realClaim = inbox.claimBatch.bind(inbox);
   inbox.claimBatch = async(domain: MemoryDomain) => {
     const batch = await realClaim(domain);
-    if (batch) claims.push({ domain, size: batch.threadIds.length });
+    if (batch) {
+      claims.push({ domain, size: batch.threadIds.length });
+      const oldest = batch.threads.reduce((min, thread) => Math.min(min, thread.firstNotifiedAt.getTime()), Number.POSITIVE_INFINITY);
+      claimBatches.push({ domain, threadIds: [...batch.threadIds], oldestLagMs: Number.isFinite(oldest) ? Math.max(0, batch.claimedAt - oldest) : 0 });
+    }
     return batch;
   };
   const settle = async() => {
@@ -221,7 +242,8 @@ function harness(options: { domains?: readonly MemoryDomain[] } = {}) {
   return {
     /** Move the writers' clock past their retry backoff. */
     advance: (ms: number) => { writerTime += ms },
-    repository, wakeTimers, inbox, material, bookmarks, graph, usage, dropper, retryTimers, runner, sessions, claims, prompts, settle,
+    advanceQueueTime: (ms: number) => { queueTime += ms },
+    repository, wakeTimers, inbox, material, bookmarks, graph, usage, dropper, retryTimers, runner, sessions, claims, claimBatches, prompts, settle,
     get created() { return created },
     domains: options.domains ?? MemoryDomainCatalog.ALL,
   };
@@ -245,28 +267,100 @@ describe('MemoryWriterRunner', () => {
     expect(MemoryDomainCatalog.ALL.map(domain => h.runner.writer(domain)?.threadId)).toEqual(
       MemoryDomainCatalog.ALL.map(domain => `memory-writer:${ domain }:1000`));
   });
+
+  it('measures cache-aware input tokens and elapsed time across 20 synthetic notifications', async() => {
+    // risk: cached-prefix savings and per-review cost are assumed rather than measured
+    const h = harness({ graphLatencyMs: 1 });
+    await h.runner.start();
+    for (let i = 0; i < 20; i++) {
+      h.material.addTurn(`thread-${ i }`, [`synthetic question ${ i }`, `synthetic answer ${ i }`]);
+      await h.inbox.notify(`thread-${ i }`);
+    }
+
+    const startedAt = performance.now();
+    h.wakeTimers.flush();
+    await h.settle();
+    const drainMs = performance.now() - startedAt;
+    const reviews = h.graph.measurements;
+    const tokenTotal = reviews.reduce((sum, item) => sum + item.uncachedInputTokenEstimate, 0);
+    const times = reviews.map(item => item.elapsedMs).sort((left, right) => left - right);
+    const tokenMean = tokenTotal / reviews.length;
+    const timeMeanMs = times.reduce((sum, value) => sum + value, 0) / times.length;
+    const p50Ms = times[Math.floor((times.length - 1) * 0.50)];
+    const p95Ms = times[Math.floor((times.length - 1) * 0.95)];
+
+    expect(h.graph.requests).toHaveLength(160);
+    expect(reviews.filter(item => !item.cachedPrefix)).toHaveLength(8);
+    expect(reviews.filter(item => item.cachedPrefix)).toHaveLength(152);
+    expect(h.bookmarks.advances).toBe(160);
+    expect(tokenMean).toBeGreaterThan(0);
+    expect(timeMeanMs).toBeGreaterThan(0);
+    console.info(`[MultiDomainMemorySyntheticMeasurement] ${ JSON.stringify({
+      notifications: 20,
+      reviews: reviews.length,
+      estimatedUncachedInputTokens: { total: tokenTotal, meanPerReview: Number(tokenMean.toFixed(2)) },
+      reviewTimeMs: { mean: Number(timeMeanMs.toFixed(3)), p50: Number(p50Ms.toFixed(3)), p95: Number(p95Ms.toFixed(3)) },
+      queueDrainMs: Number(drainMs.toFixed(3)),
+      method: 'synthetic fixtures; ceil(userMessage characters / 4) plus one system-prompt estimate per writer session; fixed 1ms fake model delay; no provider or private records',
+    }) }`);
+  });
 });
 
 describe('DomainMemoryWriter batching', () => {
-  it('turns a 100-thread burst into one batch per domain listing all 100 thread ids', async() => {
-    // risk: one wake-up and model session per finished turn instead of one batch
+  it('drains a 100-agent burst in batches with visible lag, no skipped threads and idempotent retry', async() => {
+    // risk: missed domains, one wake-up per thread, or duplicate memory on retry
     const h = harness();
     await h.runner.start();
     for (let i = 0; i < 100; i++) {
       h.material.addTurn(`thread-${ i }`, [`synthetic question ${ i }`, `synthetic answer ${ i }`]);
       await h.inbox.notify(`thread-${ i }`);
+      if (i % 25 === 0) await h.inbox.notify(`thread-${ i }`);
     }
     // A burst arms at most one wake timer per domain.
     expect(h.wakeTimers.pending.size).toBe(8);
+    h.advanceQueueTime(250);
+    h.graph.crashAfterWrite = 1;
+    const startedAt = performance.now();
     h.wakeTimers.flush();
     await h.settle();
 
+    // One writer batch was returned after a synthetic post-write crash; its retry must drain it.
+    h.advance(10);
+    h.retryTimers.flush();
+    h.wakeTimers.flush();
+    await h.settle();
+    const drainMs = performance.now() - startedAt;
+
     for (const domain of MemoryDomainCatalog.ALL) {
-      expect(h.claims.filter(claim => claim.domain === domain)).toEqual([{ domain, size: 100 }]);
+      expect(h.claims.filter(claim => claim.domain === domain).every(claim => claim.size === 100)).toBe(true);
+      expect(h.claimBatches.filter(batch => batch.domain === domain).every(batch => batch.threadIds.length === 100)).toBe(true);
+      expect(h.claimBatches.filter(batch => batch.domain === domain).every(batch => new Set(batch.threadIds).size === 100)).toBe(true);
+      expect(h.claimBatches.filter(batch => batch.domain === domain).every(batch => batch.oldestLagMs === 250)).toBe(true);
     }
     expect(h.repository.rows.size).toBe(0);
-    expect(h.graph.requests).toHaveLength(800);
+    expect(h.graph.requests).toHaveLength(801);
     expect(h.bookmarks.advances).toBe(800);
+    expect(h.bookmarks.values.size).toBe(800);
+    expect(MemoryDomainCatalog.ALL.every(domain =>
+      Array.from({ length: 100 }, (_, index) => index).every(index =>
+        h.bookmarks.values.get(`${ domain }|conv-thread-${ index }`) === String((index + 1) * 2)))).toBe(true);
+    expect(h.graph.distinctRows).toBe(800);
+    expect([...h.graph.memory.values()].filter(attempts => attempts === 2)).toHaveLength(1);
+    expect([...h.graph.memory.values()].every(attempts => attempts === 1 || attempts === 2)).toBe(true);
+    expect(h.runner.writerCount).toBe(8);
+    console.info(`[MultiDomainMemorySyntheticBurst] ${ JSON.stringify({
+      agents: 100,
+      writerCount: h.runner.writerCount,
+      domainBatches: h.claimBatches.length,
+      largestBatch: Math.max(...h.claimBatches.map(batch => batch.threadIds.length)),
+      oldestQueueLagMsAtClaim: Math.max(...h.claimBatches.map(batch => batch.oldestLagMs)),
+      modelReviewsIncludingRetry: h.graph.requests.length,
+      distinctStoredMemoryRows: h.graph.distinctRows,
+      bookmarkAdvances: h.bookmarks.advances,
+      pendingNotificationsAfterDrain: h.repository.rows.size,
+      drainMs: Number(drainMs.toFixed(3)),
+      method: 'synthetic fixtures; 100 agent threads, one repeated notification every 25 threads, 250ms logical queue age, one injected post-write crash and retry; no provider or private records',
+    }) }`);
   });
 
   it('defers a thread with nothing past the bookmark once, then acks it', async() => {

@@ -44,15 +44,17 @@ export class RecallResultPacker {
     conversationRecords: readonly AuthorizedConversationRecord[],
     epoch: string,
     watermark: string,
+    renderedBudget?: number,
   ): RecallPackResult {
+    const budget = RecallResultPacker.boundedInteger(renderedBudget, this.budget, 512, 100_000);
     const memory: MemoryEvidence[] = [];
     const conversations: ConversationEvidence[] = [];
     const floorKeys = new Set<string>();
     const selectedMemoryKeys = new Set<string>();
     const selectedConversationKeys = new Set<string>();
     const boundedConversations = conversationRecords.slice(0, this.conversationLimit);
-    const conversationCap = boundedConversations.length ? Math.floor(this.budget * this.conversationShare) : 0;
-    const floorBudget = Math.max(0, this.budget - conversationCap);
+    const conversationCap = boundedConversations.length ? Math.floor(budget * this.conversationShare) : 0;
+    const floorBudget = Math.max(0, budget - conversationCap);
 
     // Reserve a compact entry for each feasible quiet domain before spending
     // any of the shared floor budget on longer excerpts.
@@ -91,7 +93,7 @@ export class RecallResultPacker {
       const proposed = [...conversations, evidence];
       const nextLength = this.render(memory, proposed, epoch, watermark).length;
       const addedCharacters = nextLength - previousLength;
-      if (addedCharacters <= 0 || conversationCharacters + addedCharacters > conversationCap || nextLength > this.budget) continue;
+      if (addedCharacters <= 0 || conversationCharacters + addedCharacters > conversationCap || nextLength > budget) continue;
       conversations.push(evidence);
       selectedConversationKeys.add(key);
       conversationCharacters += addedCharacters;
@@ -105,7 +107,7 @@ export class RecallResultPacker {
         (left.candidate.entry.record.id < right.candidate.entry.record.id ? -1 :
           left.candidate.entry.record.id > right.candidate.entry.record.id ? 1 : 0));
     let priorityCharacters = 0;
-    const priorityCap = Math.floor(this.budget * this.priorityShare);
+    const priorityCap = Math.floor(budget * this.priorityShare);
     for (const { candidate } of priorityCandidates) {
       const key = this.memoryKey(candidate);
       if (selectedMemoryKeys.has(key) || floorKeys.has(key)) continue;
@@ -114,7 +116,7 @@ export class RecallResultPacker {
       const proposed = [...memory, evidence];
       const nextLength = this.render(proposed, conversations, epoch, watermark).length;
       const addedCharacters = nextLength - previousLength;
-      if (addedCharacters <= 0 || priorityCharacters + addedCharacters > priorityCap || nextLength > this.budget) continue;
+      if (addedCharacters <= 0 || priorityCharacters + addedCharacters > priorityCap || nextLength > budget) continue;
       memory.push(evidence);
       selectedMemoryKeys.add(key);
       priorityCharacters += addedCharacters;
@@ -133,7 +135,7 @@ export class RecallResultPacker {
           if (candidate.priority || selectedMemoryKeys.has(key)) continue;
           const evidence = this.memoryEvidence(candidate, EXTRA_MEMORY_TEXT_CHARACTERS);
           const proposed = [...memory, evidence];
-          if (this.render(proposed, conversations, epoch, watermark).length <= this.budget) {
+          if (this.render(proposed, conversations, epoch, watermark).length <= budget) {
             memory.push(evidence);
             selectedMemoryKeys.add(key);
             madeProgress = true;
@@ -150,7 +152,7 @@ export class RecallResultPacker {
       conversationEvidence: conversations,
       rendered,
       renderedCharacters: rendered.length,
-      renderedBudget: this.budget,
+      renderedBudget: budget,
     };
   }
 

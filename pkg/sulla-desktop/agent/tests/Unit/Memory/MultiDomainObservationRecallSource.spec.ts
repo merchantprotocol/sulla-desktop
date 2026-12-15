@@ -12,10 +12,13 @@ import type {
 } from '../../../memory/MultiDomainObservationContracts';
 import { MultiDomainRecallEngine } from '../../../memory/multiDomainRecall/MultiDomainRecallEngine';
 import { MultiDomainObservationRecall } from '../../../memory/multiDomainRecall/MultiDomainObservationRecall';
+import { MultiDomainObservationRecallFactory } from '../../../memory/multiDomainRecall/MultiDomainObservationRecallFactory';
 import {
   MultiDomainObservationRecallSource,
   type MultiDomainRecallPriorityPolicy,
 } from '../../../memory/multiDomainRecall/MultiDomainObservationRecallSource';
+import { MultiDomainObservationRecallProvider } from '../../../app/Providers/MultiDomainObservationRecallProvider';
+import { MemoryDomainCatalog } from '../../../memory/writerInbox/MemoryDomainCatalog';
 import type { RecallEmbedder } from '../../../memory/multiDomainRecall/RecallTypes';
 
 const SCOPE = { subjectId: 'synthetic-subject', agentId: 'synthetic-agent', authEpoch: 'synthetic-epoch-1' };
@@ -398,5 +401,36 @@ describe('MultiDomainObservationRecallSource', () => {
 
     await expect(new MultiDomainObservationRecallSource(new RecordingReader(new SyntheticRows())).snapshot(SCOPE, controller.signal))
       .rejects.toThrow('cancelled');
+  });
+});
+
+describe('MultiDomainObservationRecallProvider', () => {
+  // risk: data accuracy — the production provider must wire all eight partitions and honor the caller's shared prompt budget.
+  it('recalls synthetic evidence from all eight domains within the remaining brain budget', async () => {
+    const store = new SyntheticRows();
+    for (const domain of MemoryDomainCatalog.ALL) store.add(domain, `A synthetic durable fact applies to the shared project ${ domain }.`);
+    const provider = new MultiDomainObservationRecallProvider(new MultiDomainObservationRecallFactory(new RecordingReader(store)));
+
+    const result = await provider.retrieve('synthetic durable fact shared project', 4_000);
+
+    expect(result.status).toBe('ready');
+    expect(result.renderedBudget).toBe(4_000);
+    expect(result.renderedCharacters).toBeLessThanOrEqual(4_000);
+    expect(new Set(result.memoryEvidence.map(item => item.domain))).toEqual(new Set(MemoryDomainCatalog.ALL));
+  });
+
+  // risk: prompt budget — dynamic packing must not exceed the space left after v7 context is reserved.
+  it('applies a per-request rendering budget without rebuilding the provider', async () => {
+    const store = new SyntheticRows();
+    store.add('projects', 'Synthetic project Alder has a durable release checklist.');
+    const provider = new MultiDomainObservationRecallProvider(new MultiDomainObservationRecallFactory(new RecordingReader(store)));
+
+    const first = await provider.retrieve('synthetic durable release checklist', 1_000);
+    const second = await provider.retrieve('synthetic durable release checklist', 700);
+
+    expect(first.renderedBudget).toBe(1_000);
+    expect(second.renderedBudget).toBe(700);
+    expect(second.renderedCharacters).toBeLessThanOrEqual(700);
+    expect(second.memoryEvidence.map(item => item.domain)).toEqual(['projects']);
   });
 });
