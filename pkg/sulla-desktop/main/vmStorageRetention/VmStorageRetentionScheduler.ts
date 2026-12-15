@@ -4,7 +4,19 @@
 
 import type { VmStorageMaintenanceSettings } from './VmStorageMaintenanceSettings';
 import type { VmStorageRetentionPassRequest } from './VmStorageRetentionRunner';
-import type { VmStorageRetentionLogger, VmStorageRetentionPassResult } from './VmStorageRetentionTypes';
+import {
+  VmStorageMaintenanceDisabledError,
+  type VmStorageMutationGuard,
+  type VmStorageRetentionLogger,
+  type VmStorageRetentionPassResult,
+} from './VmStorageRetentionTypes';
+import {
+  VmStoragePressurePolicy,
+  type VmStoragePressureAssessment,
+  type VmStoragePressureDiskReading,
+  type VmStoragePressureSource,
+  type VmStoragePressureTier,
+} from './VmStoragePressurePolicy';
 
 export const VM_STORAGE_RETENTION_STARTUP_DELAY_MS = 2 * 60 * 1_000;
 export const VM_STORAGE_RETENTION_TICK_MS = 60 * 60 * 1_000;
@@ -25,26 +37,27 @@ export interface VmStorageSettingsSource {
 export interface VmStorageRetentionTimers {
   setTimeout(callback: () => void, milliseconds: number): ReturnType<typeof setTimeout>;
   clearTimeout(timer: ReturnType<typeof setTimeout>): void;
+  /** Retained for callers injecting the older timer interface; the scheduler uses one timeout only. */
   setInterval(callback: () => void, milliseconds: number): ReturnType<typeof setInterval>;
   clearInterval(timer: ReturnType<typeof setInterval>): void;
 }
 
 /**
- * First pass about two minutes after start, then an hourly tick; each task
- * decides whether it is due from its own interval setting. Scheduled passes
- * inside the heavy-task grace after start run only light tasks, so the I/O
- * heavy work never competes with app startup. Single-flight: overlapping
- * ticks join the running pass, a manual run waits for it and then runs.
- * Settings changes take effect without a restart. stop() cancels the running
- * pass between tasks and waits for it only briefly.
+ * Owns a single queued timer. It samples optional pressure on its configured
+ * cadence, runs normal work hourly and shortens the same timer's deadline for
+ * sustained pressure tiers. Disabling maintenance clears that timer and aborts
+ * the active pass; the runner's guard re-reads the master switch before every task.
  */
 export class VmStorageRetentionScheduler {
-  private startupTimer?: ReturnType<typeof setTimeout>;
-  private intervalTimer?: ReturnType<typeof setInterval>;
+  private timer?: ReturnType<typeof setTimeout>;
   private inFlight?: Promise<VmStorageRetentionPassResult | undefined>;
   private unsubscribe?: () => void;
   private started = false;
   private startedAtMs = 0;
+  private initialPassAtMs = 0;
+  private initialPassPending = false;
+  private lastPassAtMs?: number;
+  private latestSettings?: VmStorageMaintenanceSettings;
   private cancellation = new AbortController();
 
   constructor(
@@ -62,12 +75,19 @@ export class VmStorageRetentionScheduler {
     private readonly heavyTaskGraceMs = VM_STORAGE_RETENTION_HEAVY_TASK_GRACE_MS,
     private readonly stopWaitMs = VM_STORAGE_RETENTION_STOP_WAIT_MS,
     private readonly now: () => number = Date.now,
+    private readonly pressureSource?: VmStoragePressureSource,
+    private readonly pressurePolicy = new VmStoragePressurePolicy(),
   ) {}
 
   async start(): Promise<void> {
     if (this.started) return;
     this.started = true;
     this.startedAtMs = this.now();
+    this.initialPassAtMs = this.startedAtMs + this.startupDelayMs;
+    this.initialPassPending = true;
+    this.lastPassAtMs = undefined;
+    this.latestSettings = undefined;
+    this.pressurePolicy.reset();
     if (this.cancellation.signal.aborted) this.cancellation = new AbortController();
     this.unsubscribe = this.settings.onChange(settings => this.reschedule(settings));
     this.reschedule(await this.settings.read());
@@ -77,57 +97,177 @@ export class VmStorageRetentionScheduler {
     this.started = false;
     this.unsubscribe?.();
     this.unsubscribe = undefined;
-    this.clearTimers();
+    this.clearTimer();
     this.cancellation.abort();
     await this.settleWithin(this.inFlight, this.stopWaitMs);
+    this.pressurePolicy.reset();
+    this.latestSettings = undefined;
   }
 
-  /** Arms or disarms the timers for the given settings. */
+  /** Arms, re-arms, or disarms the single queue timer for the latest settings. */
   reschedule(settings: VmStorageMaintenanceSettings): void {
+    const previousSettings = this.latestSettings;
+    this.latestSettings = settings;
     if (!this.started) return;
+
     if (!settings.enabled) {
-      if (this.startupTimer || this.intervalTimer) this.logger.info('[vm-storage-retention] Scheduled maintenance disabled in settings.');
-      this.clearTimers();
+      if (this.timer !== undefined || this.inFlight) this.logger.info('[vm-storage-retention] Scheduled maintenance disabled in settings.');
+      this.clearTimer();
+      this.cancellation.abort();
+      this.pressurePolicy.reset();
+      this.initialPassPending = true;
+      this.lastPassAtMs = undefined;
       return;
     }
-    if (this.startupTimer || this.intervalTimer) return; // Intervals are read per pass; nothing to re-arm.
-    this.logger.info(`[vm-storage-retention] Scheduled: first pass in ${ this.startupDelayMs }ms, then every ${ this.tickMs }ms.`);
-    this.startupTimer = this.timers.setTimeout(() => {
-      this.startupTimer = undefined;
-      void this.runScheduled();
-    }, this.startupDelayMs);
-    this.intervalTimer = this.timers.setInterval(() => { void this.runScheduled() }, this.tickMs);
+
+    if (this.cancellation.signal.aborted) this.cancellation = new AbortController();
+    if (previousSettings && !previousSettings.enabled) {
+      this.initialPassPending = true;
+      this.initialPassAtMs = this.now() + this.startupDelayMs;
+      this.lastPassAtMs = undefined;
+      this.pressurePolicy.reset();
+    }
+
+    const changed = previousSettings !== undefined
+      && JSON.stringify(previousSettings.values) !== JSON.stringify(settings.values);
+    if (this.timer !== undefined && !changed) return;
+    this.clearTimer();
+    if (this.timer === undefined) this.armNextTimer(settings);
   }
 
   async runScheduled(): Promise<VmStorageRetentionPassResult | undefined> {
-    if (this.inFlight) return this.inFlight;
-    return this.track(async() => {
-      const settings = await this.settings.read();
-      if (!settings.enabled) return undefined;
-      const lightOnly = this.now() - this.startedAtMs < this.heavyTaskGraceMs;
-      return this.runner.runPass(settings, { trigger: 'scheduled', dryRun: false, lightOnly, signal: this.cancellation.signal });
+    const operation = this.inFlight ?? this.track(async() => {
+      let settings = await this.settings.read();
+      this.latestSettings = settings;
+      if (!settings.enabled) {
+        this.reschedule(settings);
+        return undefined;
+      }
+      if (this.cancellation.signal.aborted) this.cancellation = new AbortController();
+
+      if (this.pressureSource && this.pressurePolicy.isSampleDue(settings, this.now())) {
+        const sampledAtMs = this.now();
+        let reading: VmStoragePressureDiskReading;
+        try {
+          reading = await this.pressureSource.read();
+        } catch {
+          reading = { status: 'unknown', totalBytes: null, freeBytes: null, observedAtMs: sampledAtMs };
+        }
+        this.pressurePolicy.observe(reading, settings, this.now());
+      }
+
+      settings = await this.settings.read();
+      this.latestSettings = settings;
+      if (!settings.enabled) {
+        this.reschedule(settings);
+        return undefined;
+      }
+      if (this.cancellation.signal.aborted) return undefined;
+
+      const nowMs = this.now();
+      const pressure = this.pressurePolicy.snapshot();
+      const intervalMs = this.runIntervalMs(settings, pressure.tier);
+      const due = this.initialPassPending
+        ? nowMs >= this.initialPassAtMs
+        : this.lastPassAtMs === undefined || nowMs >= this.lastPassAtMs + intervalMs;
+      if (!due) return undefined;
+
+      const lightOnly = nowMs - this.startedAtMs < this.heavyTaskGraceMs;
+      const mutationGuard = this.createMutationGuard(false);
+      const result = await this.runner.runPass(settings, {
+        trigger: 'scheduled',
+        dryRun: false,
+        lightOnly,
+        signal: this.cancellation.signal,
+        mutationGuard,
+        pressure,
+      });
+      this.lastPassAtMs = this.now();
+      this.initialPassPending = false;
+      return result;
     });
+
+    try {
+      return await operation;
+    } finally {
+      if (this.started && this.latestSettings?.enabled) this.armNextTimer(this.latestSettings);
+    }
   }
 
-  /** User-initiated pass: runs every enabled task now, or reports what it would do. */
+  /** User-initiated pass: runs enabled tasks now, or safely reports a dry run. */
   async runNow(options: { dryRun: boolean }): Promise<VmStorageRetentionPassResult> {
+    let settings = await this.settings.read();
+    if (!settings.enabled && !options.dryRun) throw new VmStorageMaintenanceDisabledError();
     while (this.inFlight) await this.inFlight;
-    const result = await this.track(async() => this.runner.runPass(await this.settings.read(), { trigger: 'manual', dryRun: options.dryRun, signal: this.cancellation.signal }));
+
+    settings = await this.settings.read();
+    if (!settings.enabled && !options.dryRun) throw new VmStorageMaintenanceDisabledError();
+    if (settings.enabled && this.cancellation.signal.aborted) this.cancellation = new AbortController();
+
+    const signal = settings.enabled ? this.cancellation.signal : undefined;
+    const mutationGuard = this.createMutationGuard(options.dryRun);
+    const result = await this.track(async() => this.runner.runPass(settings, {
+      trigger: 'manual',
+      dryRun: options.dryRun,
+      signal,
+      mutationGuard,
+      pressure: this.pressurePolicy.snapshot(),
+    }));
     if (!result) throw new Error('VM storage maintenance pass did not complete.');
+    if (!options.dryRun) {
+      this.lastPassAtMs = this.now();
+      this.initialPassPending = false;
+      this.rearmTimer();
+    }
     return result;
   }
 
-  private async track(operation: () => Promise<VmStorageRetentionPassResult | undefined>): Promise<VmStorageRetentionPassResult | undefined> {
+  private createMutationGuard(allowDisabled: boolean): VmStorageMutationGuard {
+    return {
+      assertAllowed: async() => {
+        const latest = await this.settings.read();
+        if (!latest.enabled && !allowDisabled) throw new VmStorageMaintenanceDisabledError();
+      },
+    };
+  }
+
+  private runIntervalMs(settings: VmStorageMaintenanceSettings, tier: VmStoragePressureTier): number {
+    if (tier === 'normal') return this.tickMs;
+    const tierIntervalMs = settings.pressureThreshold(tier).runIntervalMs;
+    return Math.max(settings.pressureCooldownMs, tierIntervalMs);
+  }
+
+  private armNextTimer(settings: VmStorageMaintenanceSettings): void {
+    if (!this.started || !settings.enabled || this.timer !== undefined) return;
+    const nowMs = this.now();
+    let deadline = this.initialPassPending
+      ? this.initialPassAtMs
+      : this.lastPassAtMs === undefined
+        ? nowMs + this.tickMs
+        : this.lastPassAtMs + this.runIntervalMs(settings, this.pressurePolicy.snapshot().tier);
+    if (this.pressureSource) deadline = Math.min(deadline, this.pressurePolicy.nextSampleAtMs(settings, nowMs));
+    this.timer = this.timers.setTimeout(() => {
+      this.timer = undefined;
+      void this.runScheduled();
+    }, Math.max(0, deadline - nowMs));
+  }
+
+  private rearmTimer(): void {
+    if (!this.started || !this.latestSettings?.enabled) return;
+    this.clearTimer();
+    this.armNextTimer(this.latestSettings);
+  }
+
+  private track(operation: () => Promise<VmStorageRetentionPassResult | undefined>): Promise<VmStorageRetentionPassResult | undefined> {
     const current = Promise.resolve().then(operation).catch(error => {
       this.logger.error(`[vm-storage-retention] Pass failed: ${ error instanceof Error ? error.message : String(error) }`);
       return undefined;
     });
     this.inFlight = current;
-    try {
-      return await current;
-    } finally {
+    void current.finally(() => {
       if (this.inFlight === current) this.inFlight = undefined;
-    }
+    });
+    return current;
   }
 
   /** Resolves when `pending` settles or after `limitMs`, whichever comes first. */
@@ -138,14 +278,12 @@ export class VmStorageRetentionScheduler {
     try {
       await Promise.race([pending.then(() => undefined, () => undefined), limit]);
     } finally {
-      if (timer) this.timers.clearTimeout(timer);
+      if (timer !== undefined) this.timers.clearTimeout(timer);
     }
   }
 
-  private clearTimers(): void {
-    if (this.startupTimer) this.timers.clearTimeout(this.startupTimer);
-    if (this.intervalTimer) this.timers.clearInterval(this.intervalTimer);
-    this.startupTimer = undefined;
-    this.intervalTimer = undefined;
+  private clearTimer(): void {
+    if (this.timer !== undefined) this.timers.clearTimeout(this.timer);
+    this.timer = undefined;
   }
 }
