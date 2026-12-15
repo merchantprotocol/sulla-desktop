@@ -391,7 +391,7 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
     expect(await agentJobLifecycle.openChildren(managerThreadId)).toBe(1);
     await vi.waitFor(async() => {
       const job = await registry.getJob(managerJobId);
-      expect(job?.tasks[0]?.status, JSON.stringify({ jobStatus: job?.status, error: job?.error, taskError: job?.tasks[0]?.error })).toBe('parked');
+      expect(job?.tasks[0]?.status, JSON.stringify({ jobStatus: job?.status, error: job?.error, taskStatus: job?.tasks[0]?.status })).toBe('parked');
       expect(agentJobLifecycle.hasLiveWaiter(managerThreadId)).toBe(true);
     }, { timeout: 2_000, interval: 10 });
     expect((await registry.getJob(managerJobId))?.status).toBe('parked');
