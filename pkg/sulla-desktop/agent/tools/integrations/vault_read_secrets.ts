@@ -28,7 +28,15 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
   }
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
-    const { account_type } = input;
+    const { account_type, account_id } = input;
+    const hasExactAccount = account_id !== undefined;
+
+    if (hasExactAccount && (typeof account_id !== 'string' || account_id.length === 0)) {
+      return {
+        successBoolean: false,
+        responseString: 'Invalid account_id. Provide one exact account identifier.',
+      };
+    }
 
     try {
       const service = getIntegrationService();
@@ -53,13 +61,27 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
 
       await service.initialize();
 
-      // List all accounts for this integration this agent may know about
       const agentId = this.credentialAccess.agentIdFrom(this.state?.metadata, this.executionContext);
       const metadataOptions = { strict: account_type === 'website', agentContext: this.executionContext };
+      const candidateAccounts = await service.getAccounts(account_type, { ...metadataOptions, audience: 'agent' });
+      const selectedAccounts = hasExactAccount
+        ? candidateAccounts.filter(acct => acct.account_id === account_id)
+        : candidateAccounts;
       const accounts = await this.websiteAccounts.visibleAccounts(service, account_type,
-        await service.getAccounts(account_type, { ...metadataOptions, audience: 'agent' }), agentId, this.executionContext);
+        selectedAccounts, agentId, this.executionContext);
+      // Resolve the caller's existing account visibility policy before the exact-account metadata read.
+      // A scoped read is not an authorization check, and an explicit selection must not return other accounts.
+      if (hasExactAccount && accounts.length === 0) {
+        return {
+          successBoolean: false,
+          responseString: `Account is not available for integration "${ account_type }".`,
+        };
+      }
+
       const catalogProperties = catalogEntry.properties ?? [];
-      const secretKeys = new Set(catalogProperties.filter(p => p.type === 'password').map(p => p.key));
+      const catalogPropertyKeys = new Set(catalogProperties.map(prop => prop.key));
+      const secretKeys = new Set(catalogProperties.filter(prop => prop.type === 'password').map(prop => prop.key));
+      const systemMetadataKeys = new Set(['connection_status', 'connected_at', 'last_sync_at', 'account_label', 'llm_access']);
 
       let responseString = `Integration: ${ account_type } (${ catalogEntry.name })\n`;
 
@@ -78,24 +100,42 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
       responseString += `Accounts: ${ accounts.length }\n\n`;
 
       for (const acct of accounts) {
-        const status = await service.getConnectionStatus(account_type, acct.account_id, metadataOptions);
-        const formValues = await service.getFormValues(account_type, acct.account_id, metadataOptions);
+        // Preserve the established agent-facing access path. A settings/metadata
+        // read alone does not prove that this account is authorized for the caller.
+        const accessFormValues = await service.getFormValues(account_type, acct.account_id, metadataOptions);
+        const llmAccess = this.credentialAccess.levelFor({
+          storedLevel: accessFormValues.find(value => value.property === 'llm_access')?.value,
+          agentId,
+        });
 
-        // Build a map of property key -> stored value
-        const storedValues: Record<string, string> = {};
-        for (const fv of formValues) {
-          storedValues[fv.property] = fv.value;
-        }
-
-        // Check LLM access level for this account
-        const llmAccess = this.credentialAccess.levelFor({ storedLevel: storedValues['llm_access'], agentId });
-
-        // If access is 'none', skip this account entirely
+        // None accounts expose no account metadata or credential fields.
         if (llmAccess === 'none') {
           const defaultMarker = acct.active ? ' ★ DEFAULT' : '';
           responseString += `--- Account: ${ acct.label } (${ acct.account_id })${ defaultMarker } ---\n`;
           responseString += `[VAULT PROTECTED] — AI access is set to "none" for this account.\n\n`;
           continue;
+        }
+
+        // This read is scoped to the already-authorized account. It supplies access metadata and
+        // field-presence metadata only; values are never emitted for dynamic fields.
+        const metadataValues = await service.getMetadataValues(account_type, acct.account_id, metadataOptions);
+        const metadataStoredValues = new Map<string, string>();
+        for (const value of metadataValues) {
+          metadataStoredValues.set(value.property, value.value);
+        }
+
+        const status = await service.getConnectionStatus(account_type, acct.account_id, metadataOptions);
+        const canReadDeclaredValues = (llmAccess === 'full' || llmAccess === 'autofill') && catalogProperties.length > 0;
+        const formValues = canReadDeclaredValues
+          ? accessFormValues
+          : [];
+
+        // Keep Full/Autofill egress scoped to catalog-declared fields, never dynamic fields.
+        const storedValues = new Map<string, string>();
+        for (const fv of formValues) {
+          if (catalogPropertyKeys.has(fv.property)) {
+            storedValues.set(fv.property, fv.value);
+          }
         }
 
         const defaultMarker = acct.active ? ' ★ DEFAULT' : '';
@@ -110,33 +150,41 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
           // Skip llm_access from display — it's shown in the header above
           if (prop.key === 'llm_access') return;
 
-          const hasValue = prop.key in storedValues;
+          const storedValue = llmAccess === 'metadata'
+            ? metadataStoredValues.get(prop.key)
+            : storedValues.get(prop.key);
+          const hasValue = storedValue !== undefined;
           let displayValue = '[NOT SET]';
           if (hasValue || (secretKeys.has(prop.key) && llmAccess !== 'full' && status.connected)) {
-            const raw = String(storedValues[prop.key]);
+            const raw = String(storedValue);
 
-            // Apply LLM access restrictions
+            // Apply LLM access restrictions without reading form values for Metadata callers.
             if (llmAccess === 'metadata') {
-              // Metadata-only: show non-secret fields, mask secrets
-              if (secretKeys.has(prop.key)) {
-                displayValue = '[VAULT PROTECTED]';
-              } else {
-                displayValue = raw;
-              }
+              displayValue = secretKeys.has(prop.key) ? '[VAULT PROTECTED]' : raw;
             } else if (llmAccess === 'autofill') {
-              // Autofill: same as metadata — agent can trigger autofill but not see passwords
-              if (secretKeys.has(prop.key)) {
-                displayValue = '[VAULT PROTECTED — use vault/autofill tool to fill this]';
-              } else {
-                displayValue = raw;
-              }
+              displayValue = secretKeys.has(prop.key)
+                ? '[VAULT PROTECTED — use vault/autofill tool to fill this]'
+                : raw;
             } else {
-              // Full access returns the Vault value without a second masking layer.
+              // Full access returns the Vault value for catalog-declared fields only.
               displayValue = raw;
             }
           }
           responseString += `- ${ prop.title } (${ prop.key }): ${ displayValue } (${ prop.required ? 'Required' : 'Optional' })\n`;
         });
+
+        if (llmAccess === 'metadata' || llmAccess === 'full') {
+          const dynamicFields = metadataValues.filter(value =>
+            !catalogPropertyKeys.has(value.property) && !systemMetadataKeys.has(value.property));
+          if (dynamicFields.length > 0) {
+            responseString += `Dynamic fields:\n`;
+            for (const value of dynamicFields) {
+              const fieldName = value.property.replace(/[\u0000-\u001f\u007f]/g, ' ');
+              const hasStoredValue = typeof value.value === 'string' && value.value.length > 0;
+              responseString += `- ${ fieldName }: ${ hasStoredValue ? '[SET]' : '[NOT SET]' }\n`;
+            }
+          }
+        }
 
         responseString += `\n`;
       }
