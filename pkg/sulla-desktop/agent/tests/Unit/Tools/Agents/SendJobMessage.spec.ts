@@ -10,8 +10,8 @@ const runtime = vi.hoisted(() => ({
   queueMessage: vi.fn(async(_target: any, _message: string, messageKind = 'orchestrator') => ({ id: 'queued-message', messageKind })),
   messagesForTask: vi.fn(async() => []),
   markMessagesDelivered: vi.fn(async() => undefined),
-  wakeParkedAgent: vi.fn(async() => true),
-  steerBusyMessage: vi.fn(() => false),
+  wakeParkedAgentForMessage: vi.fn<(...args: any[]) => Promise<{ disposition: 'woken_now' | 'running_next_step' | 'could_not_wake'; reason?: string }>>(async() => ({ disposition: 'woken_now' })),
+  steerOrchestratorMessageForMessageIfBusy: vi.fn(() => undefined as { disposition: 'woken_now' | 'running_next_step'; reason?: string } | undefined),
   cancel: vi.fn(async() => undefined),
   graph: { state: { messages: [], metadata: {} } },
   job: { visibility: 'hidden', parentChannel: 'sulla-desktop', tasks: [{ agentId: 'manager' }] },
@@ -28,8 +28,8 @@ vi.mock('../../../../tools/agents/jobRegistry', () => ({ getJob: vi.fn(async() =
 vi.mock('../../../../services/GraphRegistry', () => ({ GraphRegistry: { get: vi.fn(() => runtime.graph) } }));
 vi.mock('../../../../services/AgentWaitServices', () => ({ agentWaitProvider: { cancel: runtime.cancel } }));
 vi.mock('../../../../services/BackendGraphWebSocketService', () => ({ getBackendGraphWebSocketService: () => ({
-  wakeParkedAgent: runtime.wakeParkedAgent,
-  steerOrchestratorMessageIfBusy: runtime.steerBusyMessage,
+  wakeParkedAgentForMessage: runtime.wakeParkedAgentForMessage,
+  steerOrchestratorMessageForMessageIfBusy: runtime.steerOrchestratorMessageForMessageIfBusy,
 }) }));
 vi.mock('../../../../utils/steerChannel', () => ({ injectSteer: vi.fn() }));
 vi.mock('../../../../tools/base', () => ({ BaseTool: class {} }));
@@ -46,8 +46,8 @@ describe('sendJobMessage', () => {
     runtime.queueMessage.mockClear();
     runtime.messagesForTask.mockReset().mockResolvedValue([]);
     runtime.markMessagesDelivered.mockClear();
-    runtime.wakeParkedAgent.mockReset().mockResolvedValue(true);
-    runtime.steerBusyMessage.mockReset().mockReturnValue(false);
+    runtime.wakeParkedAgentForMessage.mockReset().mockResolvedValue({ disposition: 'woken_now' });
+    runtime.steerOrchestratorMessageForMessageIfBusy.mockReset().mockReturnValue(undefined);
     runtime.cancel.mockClear();
     runtime.graph = { state: { messages: [], metadata: {} } };
     runtime.job = { visibility: 'hidden', parentChannel: 'sulla-desktop', tasks: [{ agentId: 'manager' }] };
@@ -56,25 +56,25 @@ describe('sendJobMessage', () => {
 
   it('returns after durable queueing without awaiting the parked parent turn', async() => {
     // risk: liveness — a question delivery must not wait for the parent graph turn it just woke.
-    let finishTurn!: (value: boolean) => void;
-    const parentTurn = new Promise<boolean>(resolve => { finishTurn = resolve });
-    runtime.wakeParkedAgent.mockReturnValue(parentTurn);
+    let finishTurn!: (value: { disposition: 'woken_now' }) => void;
+    const parentTurn = new Promise<{ disposition: 'woken_now' }>(resolve => { finishTurn = resolve });
+    runtime.wakeParkedAgentForMessage.mockReturnValue(parentTurn);
 
     const sending = sendJobMessage({ jobId: 'parent-job', taskIndex: 0, message: '[Decision from child] Choose?', waitForWake: false, messageKind: 'decision' });
-    await vi.waitFor(() => expect(runtime.wakeParkedAgent).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(runtime.wakeParkedAgentForMessage).toHaveBeenCalledOnce());
     let timer: ReturnType<typeof setTimeout> | undefined;
     const returnedBeforeTurnFinished = await Promise.race([
       sending.then(() => true),
       new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), 250) }),
     ]);
     if (timer) clearTimeout(timer);
-    finishTurn(true);
+    finishTurn({ disposition: 'woken_now' });
     const response = await sending;
 
     expect(returnedBeforeTurnFinished).toBe(true);
     expect(runtime.queueMessage).toHaveBeenCalledOnce();
     expect(runtime.queueMessage).toHaveBeenCalledWith(expect.anything(), '[Decision from child] Choose?', 'decision');
-    expect(runtime.wakeParkedAgent).toHaveBeenCalledWith('sulla-desktop', 'parent-thread', expect.any(String), 'manager', expect.objectContaining({ jobMessageId: 'queued-message', jobMessageKind: 'decision' }));
+    expect(runtime.wakeParkedAgentForMessage).toHaveBeenCalledWith('sulla-desktop', 'parent-thread', expect.any(String), 'manager', expect.objectContaining({ jobMessageId: 'queued-message', jobMessageKind: 'decision' }));
     expect(response.result).toMatchObject({
       targetedTasks: [0],
       messageIdsByTask: [{ taskIndex: 0, id: 'queued-message', threadId: 'parent-thread' }],
@@ -102,11 +102,11 @@ describe('sendJobMessage', () => {
   it('reports a busy parent as running until its provider boundary consumes the durable message', async() => {
     // risk: message loss or duplicate replay if an active turn ends before its provider consumes a steer.
     runtime.targetsForJob.mockResolvedValue([{ jobId: 'parent-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'running', threadId: 'parent-thread' }]);
-    runtime.steerBusyMessage.mockReturnValue(true);
+    runtime.steerOrchestratorMessageForMessageIfBusy.mockReturnValue({ disposition: 'running_next_step' });
 
     const response = await sendJobMessage({ jobId: 'parent-job', taskIndex: 0, message: 'manager update' });
 
-    expect(runtime.steerBusyMessage).toHaveBeenCalledWith('sulla-desktop', 'parent-thread', 'manager update', expect.objectContaining({
+    expect(runtime.steerOrchestratorMessageForMessageIfBusy).toHaveBeenCalledWith('sulla-desktop', 'parent-thread', 'manager update', expect.objectContaining({
       jobMessageId: 'queued-message', jobMessageThreadId: 'parent-thread', jobMessageKind: 'orchestrator',
     }));
     expect(injectSteer).not.toHaveBeenCalled();
@@ -123,7 +123,7 @@ describe('sendJobMessage', () => {
   it('reports delivered only after the durable receipt records model-call consumption', async() => {
     // risk: parent sees a false delivery claim while the worker's next model call has not consumed the row.
     runtime.targetsForJob.mockResolvedValue([{ jobId: 'parent-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'running', threadId: 'parent-thread' }]);
-    runtime.steerBusyMessage.mockReturnValue(true);
+    runtime.steerOrchestratorMessageForMessageIfBusy.mockReturnValue({ disposition: 'running_next_step' });
     runtime.messagesForTask.mockResolvedValue([{ id: 'queued-message', deliveredAt: 123 }] as never);
 
     const response = await sendJobMessage({ jobId: 'parent-job', taskIndex: 0, message: 'manager update' });
@@ -140,7 +140,7 @@ describe('sendJobMessage', () => {
   it('reports that a parked agent was woken now', async() => {
     const response = await sendJobMessage({ jobId: 'parent-job', taskIndex: 0, message: 'continue' });
 
-    expect(runtime.wakeParkedAgent).toHaveBeenCalledOnce();
+    expect(runtime.wakeParkedAgentForMessage).toHaveBeenCalledOnce();
     expect(response.responseString).toMatch(/woken now/i);
     expect(response.result).toMatchObject({
       outcomes: [{ taskIndex: 0, disposition: 'woken_now', queued: true }],
@@ -199,7 +199,7 @@ describe('sendJobMessage', () => {
     const response = await sendJobMessage({ jobId: 'parent-job', taskIndex, message: 'continue' });
 
     expect(response.successBoolean).toBe(false);
-    expect(response.responseString).toContain('taskIndex must be a non-negative integer');
+    expect(response.responseString).toMatch(/taskIndex must be a finite non-negative integer/i);
     expect(runtime.targetsForJob).not.toHaveBeenCalled();
     expect(runtime.queueMessage).not.toHaveBeenCalled();
   });
