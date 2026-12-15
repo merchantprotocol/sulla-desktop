@@ -20,9 +20,17 @@ export interface MemoryAgentDefinitionLookup {
  * Turn-finished hook for the memory writer inbox. Fire-and-forget: it never
  * throws, never awaits on the chat path, and logs its own failures. Applies
  * the same skips as v7 memory: workflow runs and agents whose definition sets
- * config.injectObservations === false.
+ * config.injectObservations === false. Never queues a memory writer's own
+ * thread (memory-writer:*), so a writer can never wake itself.
  */
 export class TurnFinishedMemoryNotifier {
+  /** Thread ids of the eight singleton writers. Their own turns are never fed back to the inbox. */
+  static readonly MEMORY_WRITER_THREAD_PREFIX = 'memory-writer:';
+
+  static isMemoryWriterThread(threadId: string): boolean {
+    return String(threadId || '').trim().startsWith(TurnFinishedMemoryNotifier.MEMORY_WRITER_THREAD_PREFIX);
+  }
+
   constructor(
     private readonly inbox: () => MemoryWriterInboxService,
     private readonly definitions: MemoryAgentDefinitionLookup,
@@ -45,6 +53,10 @@ export class TurnFinishedMemoryNotifier {
 
   /** The awaited body, exposed so callers that own a promise (tests, writers) can observe completion. */
   async deliver(threadId: string, agentId: string): Promise<boolean> {
+    if (TurnFinishedMemoryNotifier.isMemoryWriterThread(threadId)) {
+      this.logger.info(`[MemoryWriterInbox] ${ JSON.stringify({ event: 'notify_skipped', threadId, agentId, reason: 'memory_writer_thread' }) }`);
+      return false;
+    }
     if (agentId && !(await this.definitions.injectsObservations(agentId))) {
       this.logger.info(`[MemoryWriterInbox] ${ JSON.stringify({ event: 'notify_skipped', threadId, agentId, reason: 'injectObservations_false' }) }`);
       return false;
