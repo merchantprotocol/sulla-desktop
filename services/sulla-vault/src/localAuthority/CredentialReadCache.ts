@@ -188,7 +188,7 @@ export class CredentialReadCache implements CredentialReadCacheManagedHotPathPor
   ): Promise<CredentialCacheHotRead<Readonly<TCaller>>> {
     const scopedKey = this.scopedKey(key, 'managed');
     return this.enabled
-      ? this.loadManagedForCaller(scopedKey, loader, owner, 0)
+      ? this.loadManagedForCaller(scopedKey, loader, owner)
       : this.loadManagedUncached(loader, owner);
   }
 
@@ -260,18 +260,14 @@ export class CredentialReadCache implements CredentialReadCacheManagedHotPathPor
     key: string,
     loader: () => Promise<TManaged>,
     owner: CredentialReadCacheManagedValueOwner<TManaged, TCaller>,
-    retries: number,
   ): Promise<CredentialCacheHotRead<Readonly<TCaller>>> {
-    const result = await this.loadManaged(key, loader, owner, retries);
+    const result = await this.loadManaged(key, loader, owner);
     if (result.status === 'stale' || !this.isGenerationCurrent(result.generation)) {
       return this.stale(result.generation);
     }
 
     const managed = result.value;
-    if (!managed.acquire()) {
-      if (retries >= CredentialReadCache.MAX_GENERATION_RETRIES) return this.stale(result.generation);
-      return this.loadManagedForCaller(key, loader, owner, retries + 1);
-    }
+    if (!managed.acquire()) return this.stale(result.generation);
 
     try {
       if (!this.isGenerationCurrent(result.generation)) return this.stale(result.generation);
@@ -290,7 +286,6 @@ export class CredentialReadCache implements CredentialReadCacheManagedHotPathPor
     key: string,
     loader: () => Promise<TManaged>,
     owner: CredentialReadCacheManagedValueOwner<TManaged, TCaller>,
-    retries: number,
   ): Promise<CredentialCacheHotRead<CredentialCacheManagedValue<TManaged, TCaller>>> {
     const generation = this.generation;
     const cached = this.find(key);
@@ -309,16 +304,14 @@ export class CredentialReadCache implements CredentialReadCacheManagedHotPathPor
         const managed = new CredentialCacheManagedValue(value, owner);
         if (!this.isGenerationCurrent(generation)) {
           managed.dispose();
-          if (retries >= CredentialReadCache.MAX_GENERATION_RETRIES) return this.stale(generation);
-          return this.loadManaged(key, loader, owner, retries + 1);
+          return this.stale(generation);
         }
 
         this.rememberManaged(key, managed);
         if (!this.isGenerationCurrent(generation)) {
           this.deleteManagedEntry(key, managed);
           managed.dispose();
-          if (retries >= CredentialReadCache.MAX_GENERATION_RETRIES) return this.stale(generation);
-          return this.loadManaged(key, loader, owner, retries + 1);
+          return this.stale(generation);
         }
         return this.loaded(managed, false, generation);
       }),
