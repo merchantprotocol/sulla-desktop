@@ -104,6 +104,36 @@ class CountingEmbedder implements RecallEmbedder {
   }
 }
 
+class PausingQueryEmbedder implements RecallEmbedder {
+  readonly modelVersion = 'synthetic-pausing';
+  private readonly vectors = new CountingEmbedder();
+  private signalQueryStarted!: () => void;
+  private releaseQuery!: () => void;
+  private readonly queryStarted: Promise<void>;
+  private readonly queryGate: Promise<void>;
+
+  constructor(private readonly pausedQuery: string) {
+    this.queryStarted = new Promise<void>(resolve => { this.signalQueryStarted = resolve; });
+    this.queryGate = new Promise<void>(resolve => { this.releaseQuery = resolve; });
+  }
+
+  async embed(text: string): Promise<ArrayLike<number>> {
+    if (text === this.pausedQuery) {
+      this.signalQueryStarted();
+      await this.queryGate;
+    }
+    return this.vectors.embed(text);
+  }
+
+  waitUntilQueryStarts(): Promise<void> {
+    return this.queryStarted;
+  }
+
+  resumeQuery(): void {
+    this.releaseQuery();
+  }
+}
+
 function recallFor(store: SyntheticRows, embedder: RecallEmbedder = new LexicalOnlyEmbedder()) {
   const reader = new RecordingReader(store);
   const source = new MultiDomainObservationRecallSource(reader);
@@ -162,6 +192,28 @@ describe('MultiDomainObservationRecallSource', () => {
     expect(after.status).toBe('ready');
     expect(after.memoryEvidence.map(item => item.revision)).toEqual([corrected.revisionId]);
     expect(after.rendered).not.toContain('at nine');
+  });
+
+  // risk: stale memory — a revision superseded during retrieval must fail final revalidation.
+  it('rejects a revision superseded while query embedding is paused', async () => {
+    const store = new SyntheticRows();
+    const original = store.add('human', 'The synthetic standup is at nine.');
+    const source = new MultiDomainObservationRecallSource(new RecordingReader(store));
+    const embedder = new PausingQueryEmbedder('synthetic standup');
+    const engine = new MultiDomainRecallEngine(source, SCOPE, embedder, null, { renderedBudget: 8_000 });
+    const recall = new MultiDomainObservationRecall(engine, source);
+    expect(await recall.prewarmDense(16)).toBe(1);
+
+    const retrieval = recall.retrieve('synthetic standup');
+    await embedder.waitUntilQueryStarts();
+    store.supersede(original, 'The synthetic standup moved to ten thirty.');
+    embedder.resumeQuery();
+
+    const result = await retrieval;
+
+    expect(result.status).toBe('unavailable');
+    expect(result.memoryEvidence).toEqual([]);
+    expect(result.rendered).not.toContain('at nine');
   });
 
   // risk: stale memory — revalidation must deny a revision that is no longer current.
@@ -323,8 +375,8 @@ describe('MultiDomainObservationRecallSource', () => {
     expect(embedder.calls - callsAfterRetrieve).toBe(1);
   });
 
-  // risk: availability — one recall request reads storage once (8 domain queries), not once per call.
-  it('shares one partition read across sync and revalidation in a request', async () => {
+  // risk: stale memory — sync shares one read, but final revalidation always observes fresh storage.
+  it('shares sync reads and freshly revalidates only candidate domains', async () => {
     const store = new SyntheticRows();
     store.add('human', 'The synthetic standup is at nine.');
     const { reader, recall } = recallFor(store);
@@ -334,8 +386,8 @@ describe('MultiDomainObservationRecallSource', () => {
     store.add('human', 'The synthetic standup notes go to the wiki.');
     const second = await recall.retrieve('synthetic standup');
 
-    expect(firstRequest).toBe(8);
-    expect(reader.calls.length).toBe(16);
+    expect(firstRequest).toBe(9);
+    expect(reader.calls.length).toBe(18);
     expect(second.memoryEvidence).toHaveLength(2);
   });
 

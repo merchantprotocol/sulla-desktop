@@ -91,7 +91,8 @@ interface ServedSnapshot {
  * - The watermark is per domain. `changes` sends an incremental page that touches only the
  *   domains whose rows changed (see MultiDomainRecallDomainChange); a full rebuild happens only
  *   for an unknown cursor, a new epoch, or a delta larger than the index accepts.
- * - Inside `withRequestSnapshot`, every call shares one partition read (8 queries per request).
+ * - Snapshot sync and incremental changes share one request-scoped partition read. Final
+ *   revalidation always reads storage again so writes during retrieval cannot pass as current.
  */
 export class MultiDomainObservationRecallSource implements AuthorizedMemorySource {
   private lastWindowedDomains: readonly MemoryDomain[] = [];
@@ -115,7 +116,7 @@ export class MultiDomainObservationRecallSource implements AuthorizedMemorySourc
     return this.lastDomainChanges;
   }
 
-  /** Runs one recall request with a single shared partition read. */
+  /** Shares the sync/change read for a request; final revision revalidation remains fresh. */
   async withRequestSnapshot<T>(work: () => Promise<T>): Promise<T> {
     this.requestDepth++;
     try {
@@ -183,7 +184,13 @@ export class MultiDomainObservationRecallSource implements AuthorizedMemorySourc
   ): Promise<AuthorizedCurrentRevisions> {
     const epoch = this.epochFor(scope);
     if (request.epoch !== epoch) return { epoch, revisions: [] };
-    const visible = new Set((await this.partitionsForCall(signal))
+    // The shared request read can predate a write that lands during ranking or embedding.
+    // Revalidation is the final stale-memory boundary, so it must bypass that request cache.
+    const domains = this.domainsForRevisions(request.revisions);
+    const partitions = domains === null
+      ? await this.readPartitions(signal)
+      : await this.readPartitionsForDomains(domains, signal);
+    const visible = new Set(partitions
       .flatMap(partition => partition.rows).map(row => this.revisionKey(row.id, row.revision)));
     return {
       epoch,
@@ -195,8 +202,17 @@ export class MultiDomainObservationRecallSource implements AuthorizedMemorySourc
 
   /** Reads every domain as its own partition (always a fresh read). */
   async readPartitions(signal?: AbortSignal): Promise<MultiDomainRecallPartition[]> {
+    const partitions = await this.readPartitionsForDomains(MEMORY_DOMAINS, signal);
+    this.lastWindowedDomains = partitions.filter(partition => partition.windowed).map(partition => partition.domain);
+    return partitions;
+  }
+
+  private async readPartitionsForDomains(
+    domains: readonly MemoryDomain[],
+    signal?: AbortSignal,
+  ): Promise<MultiDomainRecallPartition[]> {
     const partitions: MultiDomainRecallPartition[] = [];
-    for (const domain of MEMORY_DOMAINS) {
+    for (const domain of domains) {
       this.throwIfAborted(signal);
       // One extra row tells a full window apart from a domain with exactly 256 observations.
       const stored = await this.reader.list({
@@ -223,8 +239,36 @@ export class MultiDomainObservationRecallSource implements AuthorizedMemorySourc
       });
     }
     this.throwIfAborted(signal);
-    this.lastWindowedDomains = partitions.filter(partition => partition.windowed).map(partition => partition.domain);
     return partitions;
+  }
+
+  /** Resolve candidate partitions from served snapshots; unknown references fail closed via a full read. */
+  private domainsForRevisions(revisions: readonly MemoryRevisionReference[]): readonly MemoryDomain[] | null {
+    if (revisions.length === 0) return [];
+    const requested = new Set(revisions.map(reference => this.revisionKey(reference.id, reference.revision)));
+    const domainsByRevision = new Map<string, Set<MemoryDomain>>();
+    for (const snapshot of this.served.values()) {
+      for (const partition of snapshot.partitions.values()) {
+        for (const row of partition.rows) {
+          const key = this.revisionKey(row.id, row.revision);
+          if (!requested.has(key)) continue;
+          let domains = domainsByRevision.get(key);
+          if (!domains) {
+            domains = new Set<MemoryDomain>();
+            domainsByRevision.set(key, domains);
+          }
+          domains.add(partition.domain);
+        }
+      }
+    }
+
+    const affected = new Set<MemoryDomain>();
+    for (const reference of revisions) {
+      const domains = domainsByRevision.get(this.revisionKey(reference.id, reference.revision));
+      if (!domains?.size) return null;
+      for (const domain of domains) affected.add(domain);
+    }
+    return MEMORY_DOMAINS.filter(domain => affected.has(domain));
   }
 
   private async partitionsForCall(signal?: AbortSignal): Promise<MultiDomainRecallPartition[]> {

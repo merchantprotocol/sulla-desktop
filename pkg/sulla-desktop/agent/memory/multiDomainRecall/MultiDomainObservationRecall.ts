@@ -12,7 +12,7 @@ export interface MultiDomainObservationRecallResult extends MultiDomainRecallRes
   readonly windowedDomains: readonly MemoryDomain[];
 }
 
-/** One recall request = one partition read shared by sync, rebuild and revalidation. */
+/** One recall request shares its sync read; final current-revision revalidation reads storage again. */
 export class MultiDomainObservationRecall {
   constructor(
     private readonly engine: MultiDomainRecallEngine,
