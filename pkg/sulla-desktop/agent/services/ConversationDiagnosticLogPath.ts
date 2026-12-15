@@ -13,8 +13,9 @@ export class ConversationDiagnosticLogPath {
   }
 
   static basename(id: string, channel?: string | null): string {
-    const safeId = id.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 200);
-    const safeChannel = channel ? channel.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 100) : undefined;
+    const safeId = id.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 200) || 'unknown';
+    const rawChannel = channel ? channel.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 100) : undefined;
+    const safeChannel = rawChannel?.replace(/^[^A-Za-z0-9]+/, '') || (rawChannel ? 'channel' : undefined);
     const raw = safeChannel ? `${ safeChannel }_${ safeId }` : `conv_${ safeId }`;
     if (raw.length + 4 <= 120) return `${ raw }.log`;
 
