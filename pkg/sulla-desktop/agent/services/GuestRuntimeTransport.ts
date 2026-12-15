@@ -342,11 +342,15 @@ export interface ContainerWorkspaceSeedCaller {
 interface WorkspaceSeedMetadata {
   branch: string;
   head: string;
+  gitCommonDir: string;
   remoteUrl: string;
+  remoteRef: string;
   remoteHead: string;
 }
 
 interface StagedWorkspaceSeed extends WorkspaceSeedMetadata {
+  /** Exact temporary ref advertised by the bundle and explicitly fetched into staging. */
+  seedRef: string;
   /** Worker-local staging path; copied only after the worker's mounts are verified. */
   bundlePath: string;
   /** Guest-side bundle remains outside the worker until its post-start mount check passes. */
@@ -354,6 +358,13 @@ interface StagedWorkspaceSeed extends WorkspaceSeedMetadata {
   tempDirectory: string;
   jobId: string;
   bundleCopyAttempted: boolean;
+}
+
+interface CallerEffectiveMount {
+  type: string;
+  source: string;
+  target: string;
+  readWrite: boolean;
 }
 
 /** Seeds clean Git checkouts into a worker's writable layer. */
@@ -483,35 +494,47 @@ export class ContainerWorkspaceSeeder {
       throw new Error('Container workspacePath must resolve inside the caller working directory or /tmp');
     }
 
-    const metadata = await this.inspectRepository(resolved, identity, caller.podId);
+    const metadata = await this.inspectRepository(resolved, identity, caller.podId, workspaceRoot);
     const bundleName = 'sulla-agent-workspace-' + crypto.randomUUID() + '.bundle';
     const bundlePath = '/tmp/' + bundleName;
     const tempDirectory = await this.createJobTempDirectory('seed', jobId);
     const guestBundlePath = tempDirectory + '/' + bundleName;
     const seedRef = 'refs/sulla-agent-seeds/' + crypto.randomUUID();
     const branchRef = metadata.branch ? 'refs/heads/' + metadata.branch : '';
-    const remoteRef = metadata.branch && metadata.remoteHead ? 'refs/remotes/origin/' + metadata.branch : '';
     let operationError: unknown;
     try {
+      // Recheck the effective mount inventory immediately before creating the bundle.
+      await this.assertCallerWorkspaceMountBacking(caller.podId, workspaceRoot, resolved, metadata.gitCommonDir);
       await this.runGuestCommand([
         'sh', '-c', [
-          'set -eu',
-          'source_container="$2"; source_path="$3"; seed_ref="$4"; head="$5"; branch_ref="$6"; remote_ref="$7"; remote_head="$8"; bundle="$9"; uid="${10}"; gid="${11}"',
+          'set -euC',
+          'source_container="$2"; source_path="$3"; seed_ref="$4"; no_ref_oid="$5"; head="$6"; branch_ref="$7"; remote_ref="$8"; remote_head="$9"; bundle="${10}"; uid="${11}"; gid="${12}"; remote_url="${13}"; git_common_dir="${14}"',
+          '[ "$(docker exec --user "$uid:$gid" "$source_container" git -C "$source_path" rev-parse --show-toplevel)" = "$source_path" ]',
+          '[ "$(docker exec --user "$uid:$gid" "$source_container" git -C "$source_path" rev-parse --path-format=absolute --git-common-dir)" = "$git_common_dir" ]',
+          '[ -z "$(docker exec --user "$uid:$gid" "$source_container" git -C "$source_path" status --porcelain=v1 --untracked-files=normal)" ]',
           '[ "$(docker exec --user "$uid:$gid" "$source_container" git -C "$source_path" rev-parse HEAD)" = "$head" ]',
           '[ -z "$branch_ref" ] || [ "$(docker exec --user "$uid:$gid" "$source_container" git -C "$source_path" rev-parse "$branch_ref")" = "$head" ]',
-          '[ -z "$remote_ref" ] || [ "$(docker exec --user "$uid:$gid" "$source_container" git -C "$source_path" rev-parse "$remote_ref")" = "$remote_head" ]',
-          'if docker exec --user "$uid:$gid" "$source_container" git -C "$source_path" show-ref --verify --quiet "$seed_ref"; then exit 73; fi',
-          'docker exec --user "$uid:$gid" "$source_container" git -C "$source_path" update-ref "$seed_ref" "$head"',
-          'trap \'docker exec --user "$uid:$gid" "$source_container" git -C "$source_path" update-ref -d "$seed_ref" "$head" >/dev/null 2>&1 || true\' EXIT',
+          '[ "$(docker exec --user "$uid:$gid" "$source_container" git -C "$source_path" remote get-url origin 2>/dev/null || true)" = "$remote_url" ]',
+          '[ -z "$remote_ref" ] || { [ -n "$remote_url" ] && [ -n "$remote_head" ] && [ "$(docker exec --user "$uid:$gid" "$source_container" git -C "$source_path" rev-parse "$remote_ref")" = "$remote_head" ]; }',
+          'docker exec --user "$uid:$gid" "$source_container" git -C "$source_path" update-ref "$seed_ref" "$head" "$no_ref_oid"',
+          'trap \'docker exec --user "$uid:$gid" "$source_container" git -C "$source_path" update-ref -d "$seed_ref" "$head" >/dev/null\' EXIT',
           '[ "$(docker exec --user "$uid:$gid" "$source_container" git -C "$source_path" rev-parse "$seed_ref")" = "$head" ]',
+          // Revalidate again after creating the ref and immediately before bundling.
+          '[ "$(docker exec --user "$uid:$gid" "$source_container" git -C "$source_path" rev-parse --show-toplevel)" = "$source_path" ]',
+          '[ "$(docker exec --user "$uid:$gid" "$source_container" git -C "$source_path" rev-parse --path-format=absolute --git-common-dir)" = "$git_common_dir" ]',
+          '[ "$(docker exec --user "$uid:$gid" "$source_container" git -C "$source_path" rev-parse HEAD)" = "$head" ]',
+          '[ -z "$branch_ref" ] || [ "$(docker exec --user "$uid:$gid" "$source_container" git -C "$source_path" rev-parse "$branch_ref")" = "$head" ]',
+          '[ "$(docker exec --user "$uid:$gid" "$source_container" git -C "$source_path" remote get-url origin 2>/dev/null || true)" = "$remote_url" ]',
+          '[ -z "$remote_ref" ] || [ "$(docker exec --user "$uid:$gid" "$source_container" git -C "$source_path" rev-parse "$remote_ref")" = "$remote_head" ]',
+          '[ -z "$(docker exec --user "$uid:$gid" "$source_container" git -C "$source_path" status --porcelain=v1 --untracked-files=normal)" ]',
           'if [ -n "$remote_ref" ]; then docker exec --user "$uid:$gid" "$source_container" git -C "$source_path" bundle create - "$seed_ref" "$remote_ref" > "$bundle"; else docker exec --user "$uid:$gid" "$source_container" git -C "$source_path" bundle create - "$seed_ref" > "$bundle"; fi',
           '[ -s "$bundle" ]',
           'docker exec --user "$uid:$gid" "$source_container" git -C "$source_path" update-ref -d "$seed_ref" "$head"',
           'trap - EXIT',
         ].join('; '),
         'sulla-workspace-stage', tempDirectory, caller.podId, resolved, seedRef,
-        metadata.head, branchRef, remoteRef, metadata.remoteHead, guestBundlePath,
-        String(identity.uid), String(identity.gid),
+        metadata.head.replace(/[a-f0-9]/gi, '0'), metadata.head, branchRef, metadata.remoteRef, metadata.remoteHead,
+        guestBundlePath, String(identity.uid), String(identity.gid), metadata.remoteUrl, metadata.gitCommonDir,
       ]);
     } catch (error) {
       operationError = error;
@@ -522,7 +545,7 @@ export class ContainerWorkspaceSeeder {
       }
       throw operationError;
     }
-    return { ...metadata, bundlePath, guestBundlePath, tempDirectory, jobId, bundleCopyAttempted: false };
+    return { ...metadata, seedRef, bundlePath, guestBundlePath, tempDirectory, jobId, bundleCopyAttempted: false };
   }
 
   private async installStagedSeed(
@@ -541,7 +564,7 @@ export class ContainerWorkspaceSeeder {
     const result = await this.runGuestCommand([
       'docker', 'exec', '--user', '0:0', containerId, 'sh', '-c', this.installScript(false),
       'sulla-workspace-seed', target, staged.branch, staged.head, staged.remoteUrl, staged.remoteHead,
-      String(identity.uid), String(identity.gid), staged.bundlePath,
+      String(identity.uid), String(identity.gid), staged.bundlePath, staged.seedRef, staged.remoteRef,
     ]);
     // The install script's EXIT trap has removed the copied bundle on any exit.
     staged.bundleCopyAttempted = false;
@@ -589,21 +612,31 @@ export class ContainerWorkspaceSeeder {
   private installScript(bundleOnStdin: boolean): string {
     return [
       'set -eu',
-      'target="$1"; branch="$2"; head="$3"; remote="$4"; remote_head="$5"; uid="$6"; gid="$7"; bundle="$8"',
+      'target="$1"; branch="$2"; head="$3"; remote="$4"; remote_head="$5"; uid="$6"; gid="$7"; bundle="$8"; seed_ref="$9"; remote_ref="${10}"',
       'umask 077',
       'parent=$(dirname -- "$target")',
       'mkdir -p -- "$parent"',
       'staging=$(mktemp -d -- "$target.sulla-seed.XXXXXXXX")',
       'trap \'if [ -n "$staging" ]; then rm -rf -- "$staging"; fi; rm -f -- "$bundle"\' EXIT',
       ...(bundleOnStdin ? ['cat > "$bundle"'] : []),
-      'git clone --no-local --no-checkout "$bundle" "$staging" >/dev/null 2>&1',
+      '[ -z "$remote_ref" ] || { [ -n "$remote" ] && [ -n "$remote_head" ]; }',
+      'advertisements=$(git bundle list-heads "$bundle")',
+      'expected=$(printf "%s %s" "$head" "$seed_ref")',
+      'if [ -n "$remote_ref" ]; then expected=$(printf "%s %s\\n%s %s" "$head" "$seed_ref" "$remote_head" "$remote_ref"); fi',
+      '[ "$(printf "%s\\n" "$advertisements" | LC_ALL=C sort)" = "$(printf "%s\\n" "$expected" | LC_ALL=C sort)" ]',
+      'git init --quiet "$staging"',
       '[ "$(git -C "$staging" rev-parse --path-format=absolute --git-common-dir)" = "$staging/.git" ]',
+      'git -C "$staging" fetch --quiet --no-tags "$bundle" "$seed_ref:$seed_ref"',
+      '[ "$(git -C "$staging" rev-parse "$seed_ref")" = "$head" ]',
+      'if [ -n "$remote_ref" ]; then git -C "$staging" fetch --quiet --no-tags "$bundle" "$remote_ref:$remote_ref"; [ "$(git -C "$staging" rev-parse "$remote_ref")" = "$remote_head" ]; fi',
       'git -C "$staging" checkout --detach "$head" >/dev/null 2>&1',
       '[ "$(git -C "$staging" rev-parse HEAD)" = "$head" ]',
-      'if [ -n "$branch" ]; then git -C "$staging" checkout -B "$branch" "$head" >/dev/null 2>&1; fi',
-      'if [ -n "$branch" ]; then [ "$(git -C "$staging" rev-parse "refs/heads/$branch")" = "$head" ]; fi',
-      'if [ -n "$remote" ]; then git -C "$staging" remote set-url origin "$remote"; else git -C "$staging" remote remove origin; fi',
-      'if [ -n "$branch" ]; then if [ -n "$remote_head" ]; then git -C "$staging" update-ref "refs/remotes/origin/$branch" "$remote_head"; else git -C "$staging" update-ref -d "refs/remotes/origin/$branch"; fi; fi',
+      'if [ -n "$branch" ]; then git -C "$staging" checkout -B "$branch" "$head" >/dev/null 2>&1; [ "$(git -C "$staging" rev-parse "refs/heads/$branch")" = "$head" ]; [ "$(git -C "$staging" symbolic-ref --quiet --short HEAD)" = "$branch" ]; else [ -z "$(git -C "$staging" symbolic-ref --quiet --short HEAD || true)" ]; fi',
+      'if [ -n "$remote" ]; then git -C "$staging" remote add origin "$remote"; [ "$(git -C "$staging" remote get-url origin)" = "$remote" ]; else [ -z "$(git -C "$staging" remote)" ]; fi',
+      'if [ -n "$remote_ref" ]; then [ -n "$remote" ] && [ "$(git -C "$staging" rev-parse "$remote_ref")" = "$remote_head" ]; git -C "$staging" branch --set-upstream-to="origin/$branch" "$branch" >/dev/null; [ "$(git -C "$staging" rev-parse --abbrev-ref --symbolic-full-name "@{upstream}")" = "origin/$branch" ]; else [ -z "$(git -C "$staging" for-each-ref refs/remotes/origin)" ]; fi',
+      'git -C "$staging" update-ref -d "$seed_ref" "$head"',
+      'if git -C "$staging" show-ref --verify --quiet "$seed_ref"; then exit 73; fi',
+      '[ -z "$(git -C "$staging" for-each-ref refs/tags)" ]',
       '[ -z "$(git -C "$staging" status --porcelain=v1 --untracked-files=all)" ]',
       'if [ -e "$target" ] || [ -L "$target" ]; then [ -d "$target" ] && [ ! -L "$target" ] && [ -z "$(find "$target" -mindepth 1 -maxdepth 1 -print -quit)" ] || exit 74; rmdir -- "$target"; fi',
       'mv -T -- "$staging" "$target"',
@@ -613,12 +646,16 @@ export class ContainerWorkspaceSeeder {
     ].join('; ');
   }
 
-  private async inspectRepository(sourcePath: string, identity: GuestRuntimeIdentity, sourceContainerId?: string): Promise<WorkspaceSeedMetadata> {
-    if (!sourceContainerId) throw new Error('Git workspace inspection requires a verified caller container');
+  private async inspectRepository(
+    sourcePath: string,
+    identity: GuestRuntimeIdentity,
+    sourceContainerId: string,
+    workspaceRoot: string,
+  ): Promise<WorkspaceSeedMetadata> {
     const git = (...args: string[]) => this.runGuestCommand([
       'docker', 'exec', '--user', String(identity.uid) + ':' + String(identity.gid), sourceContainerId, 'git', '-C', sourcePath, ...args,
     ]);
-    const [top, head, branch, remoteUrl, dirty, commonGitDir] = await Promise.all([
+    const [top, head, branch, remoteUrl, dirty, gitCommonDir] = await Promise.all([
       git('rev-parse', '--show-toplevel'),
       git('rev-parse', 'HEAD'),
       git('symbolic-ref', '--quiet', '--short', 'HEAD').catch(() => ''),
@@ -629,18 +666,133 @@ export class ContainerWorkspaceSeeder {
     const resolvedTop = path.posix.resolve(top);
     if (dirty) throw new Error('Container workspacePath must be clean before it can seed a worker checkout');
     if (resolvedTop !== sourcePath) throw new Error('container workspacePath must be a Git worktree root');
-    if (path.posix.resolve(commonGitDir) !== path.posix.join(sourcePath, '.git')) {
+    if (path.posix.resolve(gitCommonDir) !== path.posix.join(sourcePath, '.git')) {
       throw new Error('Container workspacePath must use a standalone Git checkout with a normal .git directory');
     }
+    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(head)) throw new Error('Container workspacePath has an invalid Git head');
     if (/[^\x20-\x7e]/.test(branch) || /[\0\r\n]/.test(remoteUrl)) throw new Error('Container workspacePath has invalid Git metadata');
-    let parsed: URL | undefined;
-    try { parsed = new URL(remoteUrl) } catch { /* scp-style SSH remote or absent */ }
-    if (parsed?.username || parsed?.password) throw new Error('Refusing to transport a Git remote containing credentials');
-    if (branch && await git('rev-parse', 'refs/heads/' + branch) !== head) {
-      throw new Error('Container workspacePath branch moved while preparing workspace seed');
+    if (branch) {
+      try { await git('check-ref-format', 'refs/heads/' + branch) } catch {
+        throw new Error('Container workspacePath has an invalid current branch');
+      }
+      if (await git('rev-parse', 'refs/heads/' + branch) !== head) {
+        throw new Error('Container workspacePath branch moved while preparing workspace seed');
+      }
     }
-    const remoteHead = branch ? await git('rev-parse', 'refs/remotes/origin/' + branch).catch(() => '') : '';
-    return { branch, head, remoteUrl, remoteHead };
+    let parsed: URL | undefined;
+    try { parsed = remoteUrl ? new URL(remoteUrl) : undefined } catch { /* scp-style SSH remote */ }
+    if (parsed?.username || parsed?.password) throw new Error('Refusing to transport a Git remote containing credentials');
+    await this.assertCallerWorkspaceMountBacking(sourceContainerId, workspaceRoot, sourcePath, gitCommonDir);
+
+    let remoteRef = '';
+    let remoteHead = '';
+    // Tracking refs are optional and are not exported at all unless origin has an actual URL.
+    if (remoteUrl && branch) {
+      const candidateRef = 'refs/remotes/origin/' + branch;
+      const trackingResult = await this.runGuestCommand([
+        'docker', 'exec', '--user', String(identity.uid) + ':' + String(identity.gid), sourceContainerId,
+        'sh', '-c', [
+          'set +e',
+          'git -C "$1" show-ref --verify --hash "$2" 2>/dev/null',
+          'status=$?',
+          'if [ "$status" -eq 0 ]; then exit 0; fi',
+          'if [ "$status" -eq 1 ]; then printf missing; exit 0; fi',
+          'exit "$status"',
+        ].join('; '),
+        'sulla-origin-tracking-ref', sourcePath, candidateRef,
+      ]);
+      if (trackingResult !== 'missing') {
+        if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(trackingResult)) {
+          throw new Error('Container workspacePath has an invalid origin tracking ref');
+        }
+        remoteRef = candidateRef;
+        remoteHead = trackingResult;
+      }
+    }
+    return { branch, head, gitCommonDir, remoteUrl, remoteRef, remoteHead };
+  }
+
+  /**
+   * Prove that the checkout tree and its physical Git store share one expected
+   * effective caller mount. Missing inventory and any unknown, foreign, or
+   * nested mount that overlaps the checkout fail closed.
+   */
+  private async assertCallerWorkspaceMountBacking(
+    containerId: string,
+    workspaceRoot: string,
+    sourcePath: string,
+    gitCommonDir: string,
+  ): Promise<void> {
+    let output: string;
+    try {
+      output = await this.runGuestCommand([
+        'docker', 'inspect', '--type', 'container', '--format', '{{json .Mounts}}', containerId,
+      ]);
+    } catch {
+      throw new Error('Caller container effective mount inventory is unavailable; refusing Git workspace seed');
+    }
+    let inventory: unknown;
+    try { inventory = JSON.parse(output) } catch {
+      throw new Error('Caller container effective mount inventory is malformed; refusing Git workspace seed');
+    }
+    if (!Array.isArray(inventory)) {
+      throw new Error('Caller container effective mount inventory is unavailable; refusing Git workspace seed');
+    }
+    const mounts: CallerEffectiveMount[] = inventory.map(candidate => {
+      if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
+        throw new Error('Caller container effective mount inventory is malformed; refusing Git workspace seed');
+      }
+      const item = candidate as Record<string, unknown>;
+      const type = item.Type;
+      const target = item.Destination;
+      const source = typeof item.Source === 'string' ? item.Source : '';
+      const readWrite = item.RW;
+      if (typeof type !== 'string' || !type || typeof target !== 'string' ||
+        !path.posix.isAbsolute(target) || path.posix.normalize(target) !== target || /[\0\r\n]/.test(target) ||
+        typeof readWrite !== 'boolean') {
+        throw new Error('Caller container effective mount inventory is malformed; refusing Git workspace seed');
+      }
+      if (type === 'bind' && (!source || !path.posix.isAbsolute(source) || path.posix.normalize(source) !== source || /[\0\r\n]/.test(source))) {
+        throw new Error('Caller container effective bind source is invalid; refusing Git workspace seed');
+      }
+      return { type, source, target, readWrite };
+    });
+    const seenTargets = new Set<string>();
+    for (const mount of mounts) {
+      if (seenTargets.has(mount.target)) throw new Error('Caller container has duplicate effective mounts; refusing Git workspace seed');
+      seenTargets.add(mount.target);
+    }
+
+    const backingMountFor = (candidate: string): CallerEffectiveMount => {
+      const covering = mounts.filter(mount => this.isInside(mount.target, candidate));
+      covering.sort((left, right) => right.target.length - left.target.length);
+      const backing = covering[0];
+      if (!backing) throw new Error('Caller workspace or Git store has no verified effective mount; refusing seed');
+      return backing;
+    };
+    const workspaceMount = backingMountFor(workspaceRoot);
+    const treeMount = backingMountFor(sourcePath);
+    const gitMount = backingMountFor(gitCommonDir);
+    if (workspaceMount !== treeMount || treeMount !== gitMount) {
+      throw new Error('Caller workspace tree and physical Git store use different mounts; refusing seed');
+    }
+
+    const workspaceRootBacked = this.isInside('/workspace', workspaceRoot) &&
+      (workspaceMount.target === '/workspace' || workspaceMount.target === workspaceRoot) &&
+      workspaceMount.type === 'bind' && workspaceMount.readWrite;
+    const temporaryRootBacked = this.isInside('/tmp', workspaceRoot) &&
+      (workspaceMount.target === '/tmp' || workspaceMount.target === workspaceRoot) &&
+      workspaceMount.type === 'tmpfs' && workspaceMount.readWrite;
+    if (!workspaceRootBacked && !temporaryRootBacked) {
+      throw new Error('Caller workspace backing is unknown or foreign; refusing Git workspace seed');
+    }
+
+    const relatedMounts = mounts.filter(mount =>
+      this.pathsOverlap(mount.target, workspaceRoot) || this.pathsOverlap(mount.target, sourcePath) ||
+      this.pathsOverlap(mount.target, gitCommonDir));
+    if (relatedMounts.some(mount => mount !== workspaceMount)) {
+      throw new Error('Caller workspace contains a nested or foreign bind/volume; refusing Git workspace seed');
+    }
   }
 
   private async prepareDirectoryBeforeStart(containerId: string, target: string, jobId: string): Promise<void> {
@@ -693,6 +845,10 @@ export class ContainerWorkspaceSeeder {
   private isInside(root: string, candidate: string): boolean {
     const relative = path.posix.relative(root, candidate);
     return relative === '' || (relative !== '..' && !relative.startsWith('../') && !path.posix.isAbsolute(relative));
+  }
+
+  private pathsOverlap(left: string, right: string): boolean {
+    return this.isInside(left, right) || this.isInside(right, left);
   }
 
   private assertContainerIdentity(identity: string, label: string): void {
