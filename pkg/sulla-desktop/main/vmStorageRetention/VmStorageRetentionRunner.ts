@@ -125,7 +125,7 @@ export class VmStorageRetentionRunner {
     // Dry-runs and superseded generations never commit runner state.
     if (!request.dryRun && !request.signal?.aborted && request.isCurrent?.() !== false) {
       state.lastRun = result;
-      try { await this.state.write(state) } catch (error) { this.logger.warn(`VM storage retention state write failed: ${ this.reason(error) }`) }
+      try { await this.state.write(state, () => !request.signal?.aborted && request.isCurrent?.() !== false) } catch (error) { this.logger.warn(`VM storage retention state write failed: ${ this.reason(error) }`) }
     }
     this.logger.info(this.summaryLine(result));
     return result;
