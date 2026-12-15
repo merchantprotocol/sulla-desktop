@@ -11,6 +11,8 @@ import { ConversationDiagnosticLogPath } from './ConversationDiagnosticLogPath';
 
 export interface ConversationEventAppender {
   append(filePath: string, contents: string): void;
+  /** Release the per-conversation writer after its terminal diagnostic event. */
+  closeDiagnostic?(filePath: string): void;
   /** Diagnostic-only path; unlike normal conversation logging, this never blocks its caller. */
   appendDiagnostic?(filePath: string, contents: string): Promise<void>;
 }
@@ -38,6 +40,14 @@ export class FileConversationEventAppender implements ConversationEventAppender 
     appendFileSync(filePath, contents, 'utf-8');
   }
 
+  closeDiagnostic(filePath: string): void {
+    const resolved = path.resolve(filePath);
+    const writer = this.diagnosticWriters.get(resolved);
+    if (!writer) return;
+    this.diagnosticWriters.delete(resolved);
+    writer.closeSegment();
+  }
+
   /** Diagnostic-only appends stay asynchronous to their caller, as before. */
   async appendDiagnostic(filePath: string, contents: string): Promise<void> {
     await new Promise<void>(resolve => setImmediate(resolve));
@@ -55,6 +65,8 @@ export class FileConversationEventAppender implements ConversationEventAppender 
 export interface DiagnosticAppend {
   filePath: string;
   contents: string;
+  /** Invoked once this specific record is durable, even if a later diagnostic write fails. */
+  afterPersist?: () => void;
 }
 
 /** Bounded, FIFO persistence for payload-free diagnostic rows. */
@@ -106,12 +118,17 @@ export class OrderedDiagnosticAppendQueue {
           continue;
         }
         for (const write of batch.writes) {
+          let writePersisted = false;
           try {
             if (this.appender.appendDiagnostic) await this.appender.appendDiagnostic(write.filePath, write.contents);
             else this.appender.append(write.filePath, write.contents);
+            writePersisted = true;
           } catch (error) {
             persisted = false;
             this.reportError(error);
+          }
+          if (writePersisted && write.afterPersist) {
+            try { write.afterPersist() } catch { /* one record's callback must not affect later writes */ }
           }
         }
         if (persisted && batch.afterPersist) {
@@ -129,3 +146,4 @@ export class OrderedDiagnosticAppendQueue {
     try { this.onError(error) } catch { /* diagnostics must not surface writer failures */ }
   }
 }
+
