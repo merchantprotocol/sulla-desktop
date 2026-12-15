@@ -95,6 +95,43 @@ describe('WakeAdmission requested wake safety', () => {
     expect(peak).toBe(3);
   });
 
+  // Story: Jonathon's wake backlog stays burst-safe without slowing fresh ordinary work after wake protection ends
+  // Asked: 2026-12-14 · Source: draft epic #3854 W1/W5 regression follow-up
+  // Catches: dropping the rolling limit for the protected backlog or globally rate-capping fresh post-window starts after that backlog drains
+  it('keeps the protected backlog at 2 per 10 seconds, then admits three fresh starts together after it drains', async() => {
+    const { admission, time } = harness();
+    admission.onResume();
+    const protectedStarts:number[] = [];
+    const protectedBacklog = Array.from({ length: 14 }, () => admission.admitStart({ kind: 'container' }, async() => {
+      protectedStarts.push(time.now);
+    }));
+    await settle();
+
+    await time.advance(59_999);
+    expect(protectedStarts).toHaveLength(12);
+    await time.advance(1);
+    expect(protectedStarts).toHaveLength(14);
+    await Promise.all(protectedBacklog);
+    for (const startedAt of protectedStarts) {
+      expect(protectedStarts.filter(value => value >= startedAt && value < startedAt + 10_000)).toHaveLength(2);
+    }
+
+    let active = 0;
+    let peak = 0;
+    const releases:Array<() => void> = [];
+    const freshStarts = Array.from({ length: 3 }, () => admission.admitStart({ kind: 'container' }, () => new Promise<void>(resolve => {
+      active++;
+      peak = Math.max(peak, active);
+      releases.push(() => { active--; resolve() });
+    })));
+    await settle();
+    expect(peak).toBe(3);
+    expect(admission.status()).toMatchObject({ activeLaunches: 3, queuedLaunches: 0 });
+
+    for (const release of releases) release();
+    await Promise.all(freshStarts);
+  });
+
   // Story: Jonathon's waiting agents do not start containers or model CLIs below either safe memory floor and resume fairly when memory recovers
   // Asked: 2026-12-14 · Source: ACCEPTANCE-wake-container-burst.md W2
   // Catches: a launch below the host or guest floor, an absent waiting reason, or reordering peers in the same priority
