@@ -71,6 +71,7 @@ export class QuotaWaitNotifier {
   }
 
   private async notify(event: Extract<QuotaGateEvent, { type: 'blocked' }>): Promise<void> {
+    if (event.kind !== 'quota') return;
     const episode = `${event.providerId.toLowerCase()}:${event.accountRef ?? 'provider'}:${event.untilMs}`;
     if (this.announced.has(episode) || this.inFlight.has(episode)) return;
     this.inFlight.add(episode);
