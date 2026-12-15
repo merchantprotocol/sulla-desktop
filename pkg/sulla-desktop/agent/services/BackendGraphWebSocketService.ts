@@ -228,6 +228,11 @@ export class BackendGraphWebSocketService {
   // run in parallel. Previously this was keyed by channelId alone, which
   // made every new tab message abort the prior tab's still-running graph.
   private activeAborts = new Map<string, AbortService>();
+  /** Prevents two concurrent durable messages from starting duplicate parked-thread turns. */
+  private readonly messageWakeAttempts = new Map<string, Promise<{
+    disposition: 'woken_now' | 'running_next_step' | 'could_not_wake';
+    reason?: string;
+  }>>();
   /** Bounded, per-service idempotency ledger for renderer human sends. */
   private readonly humanSendReceipts = new Map<string, { threadId: string; route: HumanSendRoute; path?: HumanSendPath }>();
   private readonly cancelledHumanSends = new Set<string>();
@@ -510,6 +515,226 @@ export class BackendGraphWebSocketService {
         source: 'orchestrator_job_message', ...messageMeta,
       }, undefined, undefined, heartbeat);
     return heartbeat ? receipt === 'accepted' : receipt !== 'deferred';
+  }
+
+  /** Distinguishes a live-run steer from a release of a delegated in-process wait. */
+  steerOrchestratorMessageForMessageIfBusy(channelId: string, threadId: string, message: string,
+    messageMeta: Record<string, unknown> = {}): {
+      disposition: 'woken_now' | 'running_next_step';
+      reason?: string;
+    } | undefined {
+    const graph = GraphRegistry.get(threadId);
+    if (!this.hasParentInputRun(channelId, threadId, graph?.state)) return;
+    const releasesWait = agentJobLifecycle.hasLiveWaiter(threadId)
+      || Boolean((graph?.state.metadata as any)?.delegatedRunActive);
+    const injected = this.steerOrchestratorMessageIfBusy(channelId, threadId, message, messageMeta);
+    if (releasesWait) {
+      return {
+        disposition: 'woken_now',
+        reason: 'The in-process wait was released; the message remains queued for the next model step.',
+      };
+    }
+    return injected ? { disposition: 'running_next_step' } : undefined;
+  }
+
+  /** Routes one already-queued job message and reports what the wake actually did. */
+  async wakeParkedAgentForMessage(channelId: string, threadId: string, message: string, agentId: string | undefined,
+    messageMeta: Record<string, unknown> = {}): Promise<{
+      disposition: 'woken_now' | 'running_next_step' | 'could_not_wake';
+      reason?: string;
+    }> {
+    const jobId = String(messageMeta.jobId ?? '');
+    const taskIndex = typeof messageMeta.taskIndex === 'number' ? messageMeta.taskIndex : -1;
+    const messageId = String(messageMeta.jobMessageId ?? '');
+    const inFlight = this.messageWakeAttempts.get(threadId);
+    if (inFlight) {
+      const prior = await inFlight;
+      let current: Awaited<ReturnType<typeof AgentJobMessagingModel.taskForThread>>;
+      try { current = await AgentJobMessagingModel.taskForThread(threadId) }
+      catch { return { disposition: 'could_not_wake', reason: 'The current task state could not be verified; the message remains queued.' } }
+      if (!current || current.jobId !== jobId || current.taskIndex !== taskIndex) {
+        return { disposition: 'could_not_wake', reason: 'The task no longer owns this thread; the message remains queued.' };
+      }
+      if (current.jobStatus === 'stopped' || current.taskStatus === 'stopped') {
+        return { disposition: 'could_not_wake', reason: 'The job or task was stopped while another wake was in progress; the message remains queued.' };
+      }
+      if (!['running', 'parked'].includes(current.jobStatus)) {
+        return { disposition: 'could_not_wake', reason: `The job is ${ current.jobStatus } now and cannot be woken; the message remains queued.` };
+      }
+      if (!['queued', 'running', 'parked'].includes(current.taskStatus)) {
+        const state = current.taskStatus === 'completed' || current.taskStatus === 'done' || current.taskStatus === 'failed' ? 'finished' : current.taskStatus;
+        return { disposition: 'could_not_wake', reason: `The task is ${ state } now and cannot be woken; the message remains queued.` };
+      }
+      const steered = this.steerOrchestratorMessageForMessageIfBusy(channelId, threadId, message, messageMeta);
+      if (steered) return steered;
+      if (current.taskStatus === 'running') return { disposition: 'running_next_step' };
+      if (current.taskStatus === 'queued') {
+        return { disposition: 'could_not_wake', reason: 'The task has not started; the message remains queued for its first model step.' };
+      }
+      const rows = await AgentJobMessagingModel.messagesForTask(jobId, taskIndex).catch(() => []);
+      if (rows.some(row => row.id === messageId && row.deliveredAt !== undefined)) {
+        return { disposition: 'running_next_step', reason: 'The message was consumed at a provider boundary during the concurrent wake.' };
+      }
+      if (prior.disposition === 'could_not_wake') {
+        return this.startMessageWakeAttempt(channelId, threadId, message, agentId, messageMeta);
+      }
+      return { disposition: 'running_next_step', reason: 'A wake for this thread already started; this message is queued for its next model step.' };
+    }
+    return this.startMessageWakeAttempt(channelId, threadId, message, agentId, messageMeta);
+  }
+
+  private startMessageWakeAttempt(channelId: string, threadId: string, message: string, agentId: string | undefined,
+    messageMeta: Record<string, unknown>): Promise<{
+      disposition: 'woken_now' | 'running_next_step' | 'could_not_wake';
+      reason?: string;
+    }> {
+    const inFlight = this.messageWakeAttempts.get(threadId);
+    if (inFlight) return inFlight;
+    const attempt = this.routeParkedAgentMessage(channelId, threadId, message, agentId, messageMeta);
+    const tracked = attempt.finally(() => {
+      if (this.messageWakeAttempts.get(threadId) === tracked) this.messageWakeAttempts.delete(threadId);
+    });
+    this.messageWakeAttempts.set(threadId, tracked);
+    return tracked;
+  }
+
+  private async routeParkedAgentMessage(channelId: string, threadId: string, message: string, agentId: string | undefined,
+    messageMeta: Record<string, unknown>): Promise<{
+      disposition: 'woken_now' | 'running_next_step' | 'could_not_wake';
+      reason?: string;
+    }> {
+    const jobId = String(messageMeta.jobId ?? '');
+    const taskIndex = typeof messageMeta.taskIndex === 'number' ? messageMeta.taskIndex : -1;
+    const failed = (reason: string) => ({ disposition: 'could_not_wake' as const, reason });
+    try {
+      const currentRoute = this.steerOrchestratorMessageForMessageIfBusy(channelId, threadId, message, messageMeta);
+      if (currentRoute) return currentRoute;
+
+      await waitForAutomaticAgentExecution(this.recoveryAbort.signal);
+      const racedRoute = this.steerOrchestratorMessageForMessageIfBusy(channelId, threadId, message, messageMeta);
+      if (racedRoute) return racedRoute;
+
+      const parked = await parkedAgentRehydrator.resolve(threadId);
+      if (!parked) {
+        const racedRoute = this.steerOrchestratorMessageForMessageIfBusy(channelId, threadId, message, messageMeta);
+        if (racedRoute) return racedRoute;
+        const latest = await AgentJobMessagingModel.taskForThread(threadId);
+        if (!latest || latest.jobId !== jobId || latest.taskIndex !== taskIndex) {
+          return failed('The task no longer owns this thread; the message remains queued.');
+        }
+        if (latest.jobStatus === 'stopped' || latest.taskStatus === 'stopped') {
+          return failed('The job or task was stopped before a turn could be dispatched.');
+        }
+        if (!['running', 'parked'].includes(latest.jobStatus)) {
+          const status = latest.jobStatus === 'completed' || latest.jobStatus === 'done' ? 'finished' : latest.jobStatus;
+          return failed(`The job is ${ status } now and cannot be woken; the message remains queued.`);
+        }
+        if (latest.taskStatus === 'running') return { disposition: 'running_next_step' };
+        if (latest.taskStatus === 'queued') {
+          return failed('The task has not started; the message remains queued for its first model step.');
+        }
+        if (latest.taskStatus !== 'parked') {
+          const status = ['completed', 'done', 'failed'].includes(latest.taskStatus) ? 'finished' : latest.taskStatus;
+          return failed(`The task is ${ status } now and cannot be woken; the message remains queued.`);
+        }
+        return failed('The task is parked, but its thread could not be recovered; the message remains queued.');
+      }
+      if (parked.job.jobId !== jobId || parked.taskIndex !== taskIndex) {
+        return failed('The parked thread now belongs to a different task.');
+      }
+
+      const delegated = GraphRegistry.get(threadId);
+      if (agentJobLifecycle.hasLiveWaiter(threadId)) {
+        if (!delegated) {
+          console.warn(`[BackendGraphWS] Live waiter for thread ${ threadId } has no GraphRegistry state; releasing it to read the queued message at its next step.`);
+          agentJobLifecycle.wake(threadId);
+          return { disposition: 'woken_now', reason: 'The in-process wait was released; the message remains queued for the next model step.' };
+        }
+        await this.injectActiveParentInput(channelId, threadId, 'orchestrator',
+          this.orchestratorMessageFormatter.format(message, String(messageMeta.jobMessageKind ?? '')),
+          { source: 'orchestrator_job_message', inputSource: 'system', ...messageMeta },
+          [String(messageMeta.jobMessageId ?? ''), ...(Array.isArray(messageMeta.jobMessageIds) ? messageMeta.jobMessageIds.map(String) : [])]);
+        agentJobLifecycle.wake(threadId);
+        return { disposition: 'woken_now', reason: 'The in-process wait was released; the message remains queued for the next model step.' };
+      }
+      if (delegated && (delegated.state.metadata as any)?.delegatedRunActive) {
+        await this.injectActiveParentInput(channelId, threadId, 'orchestrator',
+          this.orchestratorMessageFormatter.format(message, String(messageMeta.jobMessageKind ?? '')),
+          { source: 'orchestrator_job_message', inputSource: 'system', ...messageMeta },
+          [String(messageMeta.jobMessageId ?? ''), ...(Array.isArray(messageMeta.jobMessageIds) ? messageMeta.jobMessageIds.map(String) : [])]);
+        agentJobLifecycle.wake(threadId);
+        return { disposition: 'woken_now', reason: 'The in-process wait was released; the message remains queued for the next model step.' };
+      }
+      if (this.hasActiveRun(channelId, threadId)) {
+        return await this.injectActiveParentInput(channelId, threadId, 'orchestrator',
+          this.orchestratorMessageFormatter.format(message, String(messageMeta.jobMessageKind ?? '')),
+          { source: 'orchestrator_job_message', inputSource: 'system', ...messageMeta },
+          [String(messageMeta.jobMessageId ?? ''), ...(Array.isArray(messageMeta.jobMessageIds) ? messageMeta.jobMessageIds.map(String) : [])])
+          ? { disposition: 'running_next_step' }
+          : failed('A live turn owns this thread but did not accept the queued message.');
+      }
+
+      const latestTarget = await AgentJobMessagingModel.taskForThread(threadId);
+      if (!latestTarget || latestTarget.jobId !== parked.job.jobId || latestTarget.taskIndex !== parked.taskIndex) {
+        return failed('The task no longer owns this thread; the message remains queued.');
+      }
+      if (latestTarget.jobStatus === 'stopped' || latestTarget.taskStatus === 'stopped') {
+        return failed('The job or task was stopped before a turn could be dispatched.');
+      }
+      if (!['running', 'parked'].includes(latestTarget.jobStatus)) {
+        return failed(`The job became ${ latestTarget.jobStatus } before a turn could be dispatched.`);
+      }
+      if (latestTarget.taskStatus === 'running') {
+        return this.steerOrchestratorMessageForMessageIfBusy(channelId, threadId, message, messageMeta)
+          ?? { disposition: 'running_next_step' };
+      }
+      if (latestTarget.taskStatus !== 'parked') {
+        const status = ['completed', 'done', 'failed'].includes(latestTarget.taskStatus) ? 'finished' : latestTarget.taskStatus;
+        return failed(`The task is ${ status } and is not parked.`);
+      }
+      const lastRoute = this.steerOrchestratorMessageForMessageIfBusy(channelId, threadId, message, messageMeta);
+      if (lastRoute) return lastRoute;
+
+      const receipt = await this.dispatchToAgent(channelId, channelId === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop',
+        this.orchestratorMessageFormatter.format(message, String(messageMeta.jobMessageKind ?? '')), threadId, undefined,
+        agentId || parked.agentId, 'system', { source: 'orchestrator_job_message', ...messageMeta });
+      if (receipt === 'accepted') return { disposition: 'woken_now' };
+      const deferredRoute = receipt === 'deferred'
+        ? this.steerOrchestratorMessageForMessageIfBusy(channelId, threadId, message, messageMeta)
+        : undefined;
+      if (deferredRoute) return deferredRoute;
+      if (receipt === 'deferred') return failed('The wake was deferred before a turn could be dispatched.');
+      return failed('The wake dispatch did not start a turn.');
+    } catch (error) {
+      console.warn(`[BackendGraphWS] Parked message wake failed for ${ threadId }:`, (error as Error)?.message ?? String(error));
+      const messageText = (error as Error)?.message ?? '';
+      let reason: string;
+      if (/not a parked agent job/i.test(messageText)) {
+        let latest: Awaited<ReturnType<typeof AgentJobMessagingModel.taskForThread>>;
+        try { latest = await AgentJobMessagingModel.taskForThread(threadId) }
+        catch { return failed('The current task state could not be verified after the wake failed; the message remains queued.'); }
+        if (!latest || latest.jobId !== jobId || latest.taskIndex !== taskIndex) {
+          reason = 'The task no longer owns this thread; the message remains queued.';
+        } else if (latest.jobStatus === 'stopped' || latest.taskStatus === 'stopped') {
+          reason = 'The job or task was stopped before a turn could be dispatched.';
+        } else if (!['running', 'parked'].includes(latest.jobStatus)) {
+          const status = latest.jobStatus === 'completed' || latest.jobStatus === 'done' ? 'finished' : latest.jobStatus;
+          reason = `The job is ${ status } now and cannot be woken; the message remains queued.`;
+        } else if (latest.taskStatus === 'running') {
+          return { disposition: 'running_next_step' };
+        } else if (latest.taskStatus === 'queued') {
+          reason = 'The task has not started; the message remains queued for its first model step.';
+        } else {
+          const status = ['completed', 'done', 'failed'].includes(latest.taskStatus) ? 'finished' : latest.taskStatus;
+          reason = `The task is ${ status } now and cannot be woken; the message remains queued.`;
+        }
+      } else if ((error as Error)?.name === 'AbortError') {
+        reason = 'Agent execution became unavailable while the wake was preparing.';
+      } else {
+        reason = 'The wake failed before a turn was dispatched.';
+      }
+      return failed(reason);
+    }
   }
 
   /** Every completion claim owned by this turn, including steers injected into a live delegated run. */

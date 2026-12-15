@@ -19,10 +19,9 @@ export class DecisionHolderNotifier {
     const message = this.message(record);
     if (holder.jobId && holder.taskIndex !== undefined) {
       const result = await this.delivery.sendJob({ jobId: holder.jobId, taskIndex: holder.taskIndex, message, waitForWake: false, messageKind: 'decision' });
-      try {
-        const receipt = JSON.parse(result.responseString) as { deliveredLive?: number; queuedForNextBoundary?: number };
-        return result.successBoolean && Number(receipt.deliveredLive ?? 0) + Number(receipt.queuedForNextBoundary ?? 0) > 0;
-      } catch { return false }
+      // Decision routing succeeds when its durable message is enqueued. Its
+      // wake is intentionally nonblocking and cannot be inferred from a reply.
+      return result.successBoolean;
     }
     return this.delivery.enqueueChat(holder.channel, holder.threadId, {
       jobId: record.id,
