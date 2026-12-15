@@ -142,6 +142,8 @@ app.post('/v1/proxy/:accountId/:slug', async(request, response) => {
         credential_scope: { integration_id: slug, account_id: accountId },
         request_id: requestId,
       };
+      // A signed lease is still bound to the container that received it; reject replay from another pod.
+      await assertAgentContainerCaller(request, ctx);
     } catch (error) {
       const auth = error instanceof CapabilityTokenError ? error : new CapabilityTokenError('invalid', 'Capability verification failed');
       return response.status(auth.code === 'scope' ? 403 : 401).json({ success: false, error: { code: auth.code, message: auth.message }, request_id: requestId });

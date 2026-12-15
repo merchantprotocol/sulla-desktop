@@ -1423,10 +1423,11 @@ export class ChatCompletionsServer {
       throw new Error('Generic integration proxy requires a live authenticated tool session');
     }
 
+    if (!scopeAllows(sessionContext.scopes, 'integration_proxy', 'request')) {
+      throw new Error('This tool session is not authorized for generic integration proxy calls');
+    }
+
     if (bearer === this.apiToken) {
-      if (!scopeAllows(sessionContext.scopes, 'integration_proxy', 'request')) {
-        throw new Error('This tool session is not authorized for generic integration proxy calls');
-      }
       return { ...sessionContext, request_id: requestId };
     }
     if (!bearer || !this.apiToken) throw new Error('Generic integration proxy requires an authenticated caller capability');
@@ -1903,6 +1904,45 @@ export class ChatCompletionsServer {
   // ── Proxy pass-through handler ─────────────────────────────────
 
   /**
+   * Parse the configured account destination and accept only an origin-relative
+   * path. The configured base path is preserved for existing account URLs, but
+   * caller input can never select another origin before credentials are used.
+   */
+  private parseIntegrationProxyDestination(
+    configuredBaseUrl: string,
+    requestPath: string,
+    query?: Record<string, unknown>,
+  ): URL {
+    if (configuredBaseUrl.trim() !== configuredBaseUrl) throw new Error('Invalid configured integration destination');
+
+    const configured = new URL(configuredBaseUrl);
+    if (!['http:', 'https:'].includes(configured.protocol) || !configured.hostname || configured.username || configured.password || configured.search || configured.hash) {
+      throw new Error('Invalid configured integration destination');
+    }
+
+    if (!requestPath.startsWith('/') || requestPath.startsWith('//') || requestPath.includes('\\') ||
+        /[\u0000-\u0020\u007f]/.test(requestPath) || requestPath.includes('#')) {
+      throw new Error('Proxy path must be relative to the configured integration origin');
+    }
+
+    const configuredOrigin = configured.origin;
+    const relativeDestination = new URL(requestPath, configuredOrigin);
+    if (relativeDestination.origin !== configuredOrigin) throw new Error('Proxy path escaped the configured integration origin');
+
+    const baseUrl = configured.href.replace(/\/+$/, '');
+    const destination = new URL(`${ baseUrl }${ requestPath }`);
+    if (query) {
+      for (const [key, value] of Object.entries(query)) {
+        if (value != null) destination.searchParams.set(key, String(value));
+      }
+    }
+    if (destination.origin !== configuredOrigin || destination.username || destination.password || destination.hash) {
+      throw new Error('Proxy destination does not match the configured integration origin');
+    }
+    return destination;
+  }
+
+  /**
    * Transparent proxy: resolves credentials from the vault for the given
    * accountId + integration slug, injects auth headers, forwards the request
    * to the upstream API, and returns the raw response.
@@ -1978,14 +2018,12 @@ export class ChatCompletionsServer {
           error:   `No base_url configured for integration "${ slug }" account "${ accountId }". Set it via Settings → Integrations.`,
         });
       }
-      const baseUrl = resolvedBaseUrl.replace(/\/+$/, '');
-
-      // Build the target URL
-      const url = new URL(baseUrl + reqPath);
-      if (query && typeof query === 'object') {
-        for (const [k, v] of Object.entries(query)) {
-          if (v != null) url.searchParams.set(k, String(v));
-        }
+      // Parse and pin the configured origin before any direct fetch or broker dispatch.
+      let url: URL;
+      try {
+        url = this.parseIntegrationProxyDestination(resolvedBaseUrl, reqPath, query);
+      } catch {
+        return res.status(400).json({ success: false, status: 400, error: 'Proxy destination or path is invalid' });
       }
 
       // Build headers — inject auth credentials without exposing them
@@ -2036,7 +2074,7 @@ export class ChatCompletionsServer {
           });
           if (!injections.length) {
             const direct = await fetch(url, {
-              method: method.toUpperCase(), headers,
+              method: method.toUpperCase(), headers, redirect: 'manual',
               body: body && ['POST', 'PUT', 'PATCH'].includes(method.toUpperCase()) ? JSON.stringify(body) : undefined,
               signal,
             });
@@ -2114,6 +2152,7 @@ export class ChatCompletionsServer {
       const fetchInit: RequestInit = {
         method: method.toUpperCase(),
         headers,
+        redirect: 'manual',
       };
 
       if (body && ['POST', 'PUT', 'PATCH'].includes(method.toUpperCase())) {
