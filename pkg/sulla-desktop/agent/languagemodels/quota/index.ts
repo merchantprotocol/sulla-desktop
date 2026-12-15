@@ -19,7 +19,8 @@ export { QuotaGateKey } from './QuotaGateKey';
 export { InMemoryQuotaGateStore } from './QuotaGateStore';
 export type { QuotaGateStore } from './QuotaGateStore';
 export type {
-  QuotaFailureClass, QuotaGateBlockKind, QuotaGateClearCause, QuotaGateDecision, QuotaGateEntry, QuotaGateEvent, QuotaGateListener,
+  QuotaFailureClass, QuotaGateAdmission, QuotaGateBlockKind, QuotaGateClearCause, QuotaGateDecision, QuotaGateEntry,
+  QuotaGateEvent, QuotaGateListener, QuotaGateProbeLease,
 } from './QuotaGateTypes';
 export { QuotaReasonFormatter } from './QuotaReasonFormatter';
 export type { QuotaReasonFormatterOptions } from './QuotaReasonFormatter';

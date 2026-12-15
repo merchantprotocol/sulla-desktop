@@ -38,7 +38,10 @@ export type QuotaGateDecision =
     /** Plain text, e.g. "waiting for Codex quota reset at Thu Dec 18, 9:12 AM". */
     reason:      string;
     providerId:  string;
-    accountKey?: string;
+    /** Opaque hashed provider/account identity; never a credential or account name. */
+    accountRef?: string;
+    /** This block is a transient half-open probe lease, not a new quota episode. */
+    probeInProgress?: true;
   };
 
 export type QuotaGateClearCause = 'expired' | 'success' | 'human';
@@ -47,8 +50,6 @@ export type QuotaGateEvent =
   | {
     type:        'blocked' | 'updated';
     providerId:  string;
-    /** The caller's account key when known in this process. */
-    accountKey?: string;
     accountRef?: string;
     kind:        QuotaGateBlockKind;
     untilMs:     number;
@@ -57,12 +58,25 @@ export type QuotaGateEvent =
   | {
     type:        'cleared';
     providerId:  string;
-    accountKey?: string;
     accountRef?: string;
     cause:       QuotaGateClearCause;
   };
 
 export type QuotaGateListener = (event: QuotaGateEvent) => void;
+
+/** A short-lived in-memory lease permitting one half-open provider/account probe. */
+export interface QuotaGateProbeLease {
+  token:       symbol;
+  providerId:  string;
+  accountRef?: string;
+  kind:        QuotaGateBlockKind;
+  untilMs:     number;
+}
+
+export interface QuotaGateAdmission {
+  decision:   QuotaGateDecision;
+  probeLease?: QuotaGateProbeLease;
+}
 
 /** What a provider failure means for the gate. */
 export interface QuotaFailureClass {

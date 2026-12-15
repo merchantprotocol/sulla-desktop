@@ -6,7 +6,7 @@ import { InfrastructureFailure } from './providerRecovery';
 import { ProviderBridgeRunCorrelation } from './ProviderBridgeRunCorrelation';
 import { ModelCliQuotaGateService } from './quota/ModelCliQuotaGateService';
 
-import type { QuotaGateDecision } from './quota/QuotaGateTypes';
+import type { QuotaGateDecision, QuotaGateProbeLease } from './quota/QuotaGateTypes';
 import type {
   ModelCliDiagnosticRecord,
   ModelCliFailureOutcome,
@@ -61,19 +61,23 @@ export class ModelCliDiagnosticRun {
   ) {}
 
   async execute<T>(operation: (run: ModelCliDiagnosticRun) => Promise<T>): Promise<T> {
+    let probeLease: QuotaGateProbeLease | undefined;
     try {
-      this.accountKey = this.accountKeyPromise
-        ? await this.accountKeyPromise
-        : await this.quotaGate.resolveAccountKey(this.cli, this.state);
-      const decision = await this.quotaGate.checkAccount(this.cli, this.accountKey);
-      if (decision.blocked) throw this.quotaGate.refusal(decision, this.safeTimestamp(this.now()));
+      const admission = await this.quotaGate.acquireRun(this.cli, this.state, this.accountKeyPromise);
+      this.accountKey = admission.accountKey;
+      probeLease = admission.probeLease;
+      if (admission.decision.blocked) {
+        throw this.quotaGate.refusal(admission.decision, this.safeTimestamp(this.now()), this.accountKey);
+      }
       const result = await operation(this);
-      this.quotaGate.recordSuccess(this.cli, this.accountKey);
+      this.quotaGate.recordSuccess(this.cli, this.accountKey, probeLease);
       this.recovered();
       return result;
     } catch (error) {
       this.failed(error);
       throw error;
+    } finally {
+      if (probeLease) this.quotaGate.releaseProbe(probeLease);
     }
   }
 
@@ -357,7 +361,8 @@ export class ModelCliDiagnosticRun {
       waitKind?: unknown;
       untilMs?: unknown;
       reason?: unknown;
-      accountKey?: unknown;
+      accountRef?: unknown;
+      probeInProgress?: unknown;
     };
     if (refusal.providerQuotaWaitActive !== true || typeof refusal.providerId !== 'string' ||
       (refusal.waitKind !== 'quota' && refusal.waitKind !== 'rate_limit') ||
@@ -368,7 +373,8 @@ export class ModelCliDiagnosticRun {
       kind: refusal.waitKind,
       untilMs: refusal.untilMs,
       reason: refusal.reason,
-      ...(typeof refusal.accountKey === 'string' ? { accountKey: refusal.accountKey } : {}),
+      ...(typeof refusal.accountRef === 'string' ? { accountRef: refusal.accountRef } : {}),
+      ...(refusal.probeInProgress === true ? { probeInProgress: true as const } : {}),
     };
   }
 
