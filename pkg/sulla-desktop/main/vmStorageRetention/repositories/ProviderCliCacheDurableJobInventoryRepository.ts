@@ -40,6 +40,12 @@ interface DurableJobBucket {
  * timeout, or malformed row makes the whole source unavailable; it never
  * turns a partial page into an authoritative empty/smaller owner set. Call it
  * only from the ownership resolver while the exclusive cleanup lease is held.
+ *
+ * The repeatable-read snapshot is internally consistent but does not fence
+ * external owner writers. Before cleanup is activated, every create, reopen,
+ * or start path that can add an owner or change its CLI snapshot must join the
+ * same shared admission fence (or an equivalent durable writer fence). Until
+ * then, this read is not sufficient to authorize destructive cleanup.
  */
 export class ProviderCliCacheDurableJobInventoryRepository {
   private static readonly MAX_JOBS = 5_000;
@@ -51,6 +57,9 @@ export class ProviderCliCacheDurableJobInventoryRepository {
   async read(): Promise<ProviderCliCacheJobInventory> {
     try {
       return await this.database.transaction(async(client) => {
+        // Keep every completeness and owner query on the same read-only snapshot.
+        // PostgresClient's BEGIN/timeout setup has issued no data statement yet.
+        await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
         await client.query("SELECT set_config('statement_timeout', $1, true)", [`${ ProviderCliCacheDurableJobInventoryRepository.QUERY_TIMEOUT_MS }ms`]);
 
         const indexResult = await client.query(`SELECT j.job_id AS "jobId",
