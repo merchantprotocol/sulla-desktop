@@ -8,20 +8,31 @@ import { createHash } from 'node:crypto';
 /** One canonical basename rule shared by the conversation writer and its retention owner. */
 export class ConversationDiagnosticLogPath {
   static isDiagnosticFilename(filename: string): boolean {
-    return /^conv_[A-Za-z0-9._-]{1,200}\.log$/.test(filename)
-      || /^[A-Za-z0-9._-]{1,100}_[A-Za-z0-9._-]{1,200}(?:-[a-f0-9]{16})?\.log$/.test(filename);
+    // Conversation-owned files use a reserved prefix; an arbitrary `a_b.log`
+    // in the shared logs directory is never sufficient evidence of ownership.
+    return /^conv_[A-Za-z0-9._-]{1,200}\.log$/.test(filename);
   }
 
   static basename(id: string, channel?: string | null): string {
     const safeId = id.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 200) || 'unknown';
     const rawChannel = channel ? channel.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 100) : undefined;
     const safeChannel = rawChannel?.replace(/^[^A-Za-z0-9]+/, '') || (rawChannel ? 'channel' : undefined);
-    const raw = safeChannel ? `${ safeChannel }_${ safeId }` : `conv_${ safeId }`;
-    if (raw.length + 4 <= 120) return `${ raw }.log`;
+    const prefix = `conv_${ safeChannel ? `${ safeChannel }_` : '' }`;
+    const raw = `${ prefix }${ safeId }`;
+    if (raw.length + 4 <= 120 && safeId === id && (!channel || safeChannel === channel)) return `${ raw }.log`;
 
-    const prefix = safeChannel ? `${ safeChannel.slice(0, 40) }_` : 'conv_';
-    const digest = createHash('sha256').update(`${ channel ?? ''}\0${ id }`).digest('hex').slice(0, 16);
-    const available = Math.max(1, 120 - prefix.length - digest.length - 5);
-    return `${ prefix }${ safeId.slice(0, available) }-${ digest }.log`;
+    const boundedPrefix = `conv_${ safeChannel ? `${ safeChannel.slice(0, 24) }_` : '' }`;
+    const idDigest = createHash('sha256').update(id).digest('hex').slice(0, 32);
+    const channelDigest = createHash('sha256').update(channel ?? '').digest('hex').slice(0, 16);
+    const available = Math.max(1, 120 - boundedPrefix.length - 54);
+    return `${ boundedPrefix }${ safeId.slice(0, available) }-${ idDigest }-${ channelDigest }.log`;
+  }
+
+  static matchesConversationId(filename: string, id: string): boolean {
+    if (!this.isDiagnosticFilename(filename)) return false;
+    const safeId = id.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 200) || 'unknown';
+    if (safeId === id && (filename === `conv_${ safeId }.log` || filename.endsWith(`_${ safeId }.log`))) return true;
+    const idDigest = createHash('sha256').update(id).digest('hex').slice(0, 32);
+    return filename.includes(`-${ idDigest }-`) && new RegExp(`-${ idDigest }-[a-f0-9]{16}\\.log$`).test(filename);
   }
 }
