@@ -9,9 +9,22 @@ import { ProviderCliCacheOwnershipUnavailableError } from '@pkg/backend/Provider
 import type { PostgresClient } from '@pkg/agent/database/PostgresClient';
 
 /**
- * Postgres-backed process-shared lease registry. Rows intentionally have no
- * expiry: a crash leaves a visible hold and only an explicit, authority-based
- * recovery may remove it. The storage-maintenance caller is not wired here.
+ * Postgres-backed process-shared lease registry.
+ *
+ * Admission is serialized at READ COMMITTED with the same transaction advisory
+ * lock. Shared admission waits, then reads exclusives from a fresh statement
+ * snapshot. Exclusive admission accepts only timeoutMs: 0 and uses
+ * pg_try_advisory_xact_lock; lock contention returns no handle and writes no
+ * row. A later independent admission may succeed, but this failed call cannot
+ * commit an exclusive after returning undefined.
+ *
+ * Rows intentionally have no expiry and contain only lease_id and lease_mode,
+ * not process/owner/operation identity or a heartbeat. A crash record is
+ * therefore visible but not self-attributing. Recovery must independently
+ * prove the owning process is stopped and its protected work complete, then
+ * remove only the exact lease_id; if that correlation/proof is unavailable,
+ * leave the row in place and keep cleanup unavailable. Automatic expiry or
+ * pruning is unsafe.
  */
 export class PostgresProviderCliCacheLeaseRepository implements ProviderCliCacheLeaseRepository {
   readonly guarantees: { crossProcess: true; crashVisible: true } = { crossProcess: true, crashVisible: true };
@@ -25,10 +38,13 @@ export class PostgresProviderCliCacheLeaseRepository implements ProviderCliCache
     const leaseId = randomUUID();
 
     await this.database.transaction(async(client) => {
+      await client.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
       await client.query('SELECT pg_advisory_xact_lock($1::integer, $2::integer)', [
         PostgresProviderCliCacheLeaseRepository.ADVISORY_LOCK_CLASS,
         PostgresProviderCliCacheLeaseRepository.ADVISORY_LOCK_OBJECT,
       ]);
+      // This next statement gets a fresh READ COMMITTED snapshot after any
+      // lock wait, so a committed exclusive admission cannot be missed.
       const exclusive = await client.query('SELECT EXISTS (SELECT 1 FROM provider_cli_cache_leases WHERE lease_mode = $1) AS active', ['exclusive']);
       if (exclusive.rows[0]?.active !== false) {
         throw new ProviderCliCacheOwnershipUnavailableError('cross-process-lease-unavailable');
@@ -51,6 +67,9 @@ export class PostgresProviderCliCacheLeaseRepository implements ProviderCliCache
 
     const leaseId = randomUUID();
     const acquired = await this.database.transaction(async(client) => {
+      await client.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+      // Lock admission is strictly no-wait. Client checkout/connect remains
+      // governed by PostgresClient's bounded connection-acquisition policy.
       const lock = await client.query('SELECT pg_try_advisory_xact_lock($1::integer, $2::integer) AS acquired', [
         PostgresProviderCliCacheLeaseRepository.ADVISORY_LOCK_CLASS,
         PostgresProviderCliCacheLeaseRepository.ADVISORY_LOCK_OBJECT,
@@ -98,6 +117,7 @@ class PostgresProviderCliCacheLeaseHandle implements ProviderCliCacheLeaseHandle
 
   private async deleteExactLease(): Promise<void> {
     await this.database.transaction(async(client) => {
+      await client.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
       await client.query('SELECT pg_advisory_xact_lock($1::integer, $2::integer)', [
         this.advisoryLockClass,
         this.advisoryLockObject,
