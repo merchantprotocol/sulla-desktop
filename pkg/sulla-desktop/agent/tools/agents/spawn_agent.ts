@@ -80,6 +80,7 @@ import type { ResultReference } from '../../../shared/agentResults/AgentResultCa
 import type { WorkerModelRoute } from '../../languagemodels/workerModelBindings';
 import type { ModelDecision } from '../../languagemodels/modelPrecedence';
 import type { RoutableAgent } from '../../services/ChatAgentRouting';
+import { ModelOverrideRefusal } from '../../languagemodels/ModelOverrideRefusal';
 
 export function childAbortForJob(asyncJob: boolean, parentAbort: any, taskAbortSignal?: AbortSignal) {
   return asyncJob ? combineAborts(undefined, taskAbortSignal) : combineAborts(parentAbort, taskAbortSignal);
@@ -432,8 +433,8 @@ export class SpawnAgentWorker extends BaseTool {
         if (precedence.step === 'override') {
           const { modelRouter } = await import('../../languagemodels/modelRouter');
           const requested = precedence.requested!;
-          try { await modelRouter.resolve('agents', precedence.choice); } catch {
-            throw new Error(`Requested model ${ requested.provider }/${ requested.model } is not available (not connected or unknown); refusing to run a different model.`);
+          try { await modelRouter.resolve('agents', precedence.choice); } catch (error) {
+            throw new ModelOverrideRefusal(requested, error);
           }
           tasks[i].provider = requested.provider;
           tasks[i].model = requested.model;
@@ -836,8 +837,8 @@ export class SpawnAgentWorker extends BaseTool {
           const { modelRouter } = await import('../../languagemodels/modelRouter');
           const precedence = resolveLaunchModelPrecedence({ override: { provider: task.provider, model: task.model, effort: task.effort } });
           const requested = precedence.requested!;
-          await modelRouter.resolve('agents', precedence.choice).catch(() => {
-            throw new Error(`Requested model ${ requested.provider }/${ requested.model } is not available (not connected or unknown); refusing to run a different model.`);
+          await modelRouter.resolve('agents', precedence.choice).catch(error => {
+            throw new ModelOverrideRefusal(requested, error);
           });
         }
 
