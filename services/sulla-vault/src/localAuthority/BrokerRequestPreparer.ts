@@ -387,7 +387,7 @@ export class BrokerRequestPreparer {
       signal?.throwIfAborted();
       throw new LocalVaultError('stale_credential_cache', 409, 'Credential state changed while preparing the request; retry it');
     }
-    timeline?.recordCredentialCacheOutcome(result.cacheHit);
+    timeline?.recordCredentialCacheOutcome(result.joinedFill ? 'joined' : result.cacheHit ? 'hit' : 'miss');
     const callerCopy = result.value;
     try {
       signal?.throwIfAborted();

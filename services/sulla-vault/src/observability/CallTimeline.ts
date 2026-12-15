@@ -79,6 +79,7 @@ export class CallTimeline {
   private sentStatus: number | null = null;
   private credentialCacheHit = 0;
   private credentialCacheMiss = 0;
+  private credentialCacheJoined = 0;
   private decryptAttemptCount = 0;
   private endReason: CallEndReason | null = null;
   private finished = false;
@@ -131,9 +132,15 @@ export class CallTimeline {
     this.stages[stage] = this.round(previous + Math.max(0, elapsedMs));
   }
 
-  recordCredentialCacheOutcome(hit: boolean): void {
+  /**
+   * Count one credential lookup outcome. `true`/`false` remain accepted as hit/miss.
+   * 'joined' is a waiter that shared another caller's in-flight cold fill: it
+   * paid the cold-fill latency, so it is reported apart from warm hits.
+   */
+  recordCredentialCacheOutcome(outcome: boolean | 'hit' | 'miss' | 'joined'): void {
     if (this.finished) return;
-    if (hit) this.credentialCacheHit++;
+    if (outcome === 'joined') this.credentialCacheJoined++;
+    else if (outcome === true || outcome === 'hit') this.credentialCacheHit++;
     else this.credentialCacheMiss++;
   }
 
@@ -209,6 +216,7 @@ export class CallTimeline {
       ...this.stages,
       credentialCacheHit: this.credentialCacheHit,
       credentialCacheMiss: this.credentialCacheMiss,
+      credentialCacheJoined: this.credentialCacheJoined,
       decryptAttemptCount: this.decryptAttemptCount,
       totalMs,
       upstreamSocketAssignmentOutcomes: this.upstreamSocketAssignmentOutcomes,

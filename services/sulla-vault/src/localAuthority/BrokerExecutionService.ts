@@ -13,6 +13,7 @@ import { ClerkAuthority } from './ClerkAuthority.js';
 import { LocalAuthorityCrypto } from './LocalAuthorityCrypto.js';
 import { APPROVAL_TTL_MS, BROKER_IDENTIFIER_PATTERN, UUID_PATTERN } from './LocalAuthorityLimits.js';
 import { LocalVaultError } from './LocalVaultError.js';
+import { BrokerPreDispatchStaleRecovery } from './BrokerPreDispatchStaleRecovery.js';
 import { AgentMailboxCloudLane } from '../sullaCloudSession/AgentMailboxCloudLane.js';
 import type { CallTimeline } from '../observability/CallTimeline.js';
 
@@ -58,17 +59,24 @@ export class BrokerExecutionService {
         return await this.executeOAuthMutation(input, serviceId, token, timeline);
       }
       if (AgentMailboxCloudLane.handles(input.operation)) return await this.host.parts.sullaCloud.agentMailboxes().execute(input);
-      const prepared = await this.host.parts.brokerRequests.prepareBrokerRequest(input, serviceId, token, timeline, signal);
-      this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared);
-      signal?.throwIfAborted();
-      const result = await this.host.parts.upstream.send(
-        prepared.target, input.method, prepared.headers, prepared.body,
-        input.responseType ?? 'json', prepared.generation, prepared.maxRequestBytes, timeline, signal, true,
-        () => this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared),
-      );
+      const brokerInput = input;
+      // An unrelated Vault transaction can make the prepared credential
+      // generation-stale before dispatch; re-prepare once, never after dispatch.
+      const { prepared, result } = await new BrokerPreDispatchStaleRecovery(this.host).run(async attempt => {
+        const prepared = await this.host.parts.brokerRequests.prepareBrokerRequest(brokerInput, serviceId, token, timeline, signal);
+        this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared);
+        signal?.throwIfAborted();
+        attempt.markSending();
+        const result = await this.host.parts.upstream.send(
+          prepared.target, brokerInput.method, prepared.headers, prepared.body,
+          brokerInput.responseType ?? 'json', prepared.generation, prepared.maxRequestBytes, timeline, signal, true,
+          attempt.guardBeforeAttempt(() => this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared)),
+        );
+        return { prepared, result };
+      }, signal);
       upstreamCompleted = true;
-      this.host.parts.brokerRequests.assertPreparedCredentialAuthorityAndProfileCurrent(prepared);
-      signal?.throwIfAborted();
+      // The credential has been used upstream: record that use before any
+      // post-dispatch custody check can throw, so every sent credential is audited.
       if (prepared.item) await this.host.parts.brokerAudit.audit(input, prepared.item, false, null);
       this.host.parts.brokerRequests.assertPreparedCredentialAuthorityAndProfileCurrent(prepared);
       signal?.throwIfAborted();
@@ -138,16 +146,24 @@ export class BrokerExecutionService {
       if (requestBody && input.injections.some(injection => injection.target === 'json' || injection.target === 'form')) {
         throw new LocalVaultError('invalid_operation', 400, 'A streamed request body cannot use JSON or form credential injection');
       }
-      const prepared = await this.host.parts.brokerRequests.prepareBrokerRequest(streamInput, serviceId, token, timeline, signal);
-      this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared);
-      if (signal?.aborted) return;
-      this.host.requireGeneration(prepared.generation);
-      if (requestBody && prepared.body !== undefined) {
-        throw new LocalVaultError('invalid_operation', 400, 'A streamed request body cannot be rewritten by this operation');
-      }
-      await this.host.parts.streams.sendStream(prepared, streamInput, sink, timeline, requestBody, signal);
+      // Same bounded pre-dispatch re-prepare as execute(). A streamed request
+      // body is only consumed once the first upstream request exists, and the
+      // upstream client never retries an attempt that has a request body.
+      const prepared = await new BrokerPreDispatchStaleRecovery(this.host).run(async attempt => {
+        const prepared = await this.host.parts.brokerRequests.prepareBrokerRequest(streamInput, serviceId, token, timeline, signal);
+        this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared);
+        if (signal?.aborted) return undefined;
+        this.host.requireGeneration(prepared.generation);
+        if (requestBody && prepared.body !== undefined) {
+          throw new LocalVaultError('invalid_operation', 400, 'A streamed request body cannot be rewritten by this operation');
+        }
+        attempt.markSending();
+        await this.host.parts.streams.sendStream(prepared, streamInput, sink, timeline, requestBody, signal, attempt);
+        return prepared;
+      }, signal);
+      if (!prepared) return;
       streamCompleted = true;
-      this.host.parts.brokerRequests.assertPreparedCredentialAuthorityAndProfileCurrent(prepared);
+      // Audit the upstream use before the post-dispatch custody check can throw.
       if (prepared.item) await this.host.parts.brokerAudit.audit(streamInput, prepared.item, false, null);
       this.host.parts.brokerRequests.assertPreparedCredentialAuthorityAndProfileCurrent(prepared);
     } catch (error) {
