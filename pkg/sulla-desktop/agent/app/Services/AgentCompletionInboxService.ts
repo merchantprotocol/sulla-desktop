@@ -40,6 +40,8 @@ interface CompletionInbox {
 }
 
 interface CompletionClaim {
+  channel: string;
+  threadId: string;
   claimedAtMs: number;
   generation: number;
   owner: PendingCompletion;
@@ -120,13 +122,19 @@ export class AgentCompletionInboxService extends Service {
   ): boolean {
     const key = this.entryKey(completion);
     const claim = this.claimedKeys.get(key);
-    if (!claim || this.clock() - claim.claimedAtMs < minimumAgeMs || this.claimRecoveryInProgress.has(key)) return false;
+    if (
+      !claim ||
+      claim.channel !== channel ||
+      claim.threadId !== threadId ||
+      this.clock() - claim.claimedAtMs < minimumAgeMs ||
+      this.claimRecoveryInProgress.has(key)
+    ) return false;
 
     this.claimRecoveryInProgress.add(key);
     try {
       let owned: boolean;
       try {
-        owned = isThreadExecutionOwned(channel, threadId);
+        owned = isThreadExecutionOwned(claim.channel, claim.threadId);
       } catch {
         return false;
       }
@@ -183,10 +191,18 @@ export class AgentCompletionInboxService extends Service {
     const key = this.keyFor(channel, threadId);
     const inbox = this.inboxes.get(key);
     if (!inbox?.entries.length) return [];
-    const entries = inbox.entries.splice(0);
+    // Every delivery gets its own identity. Quiet requeue can retain its object,
+    // but a later take must not let an old handler resolve the new claim token.
+    const entries = inbox.entries.splice(0).map(entry => ({ ...entry }));
     for (const entry of entries) {
       const generation = ++this.claimGeneration;
-      this.claimedKeys.set(this.entryKey(entry), { claimedAtMs: this.clock(), generation, owner: entry });
+      this.claimedKeys.set(this.entryKey(entry), {
+        channel,
+        threadId,
+        claimedAtMs: this.clock(),
+        generation,
+        owner: entry,
+      });
       this.claimTokens.set(entry, generation);
     }
     inbox.stopped = false;
@@ -208,7 +224,7 @@ export class AgentCompletionInboxService extends Service {
 
   requeue(channel: string, threadId: string, entry: PendingCompletion): boolean {
     const key = this.entryKey(entry);
-    if (!this.releaseOwnedClaim(entry, key)) return false;
+    if (!this.releaseOwnedClaim(entry, key, { channel, threadId })) return false;
     this.acknowledgedKeys.delete(key);
     return this.enqueue(channel, threadId, entry);
   }
@@ -222,7 +238,7 @@ export class AgentCompletionInboxService extends Service {
    */
   requeueAfterFailure(channel: string, threadId: string, entry: PendingCompletion): number {
     const key = this.entryKey(entry);
-    if (!this.releaseOwnedClaim(entry, key)) return -1;
+    if (!this.releaseOwnedClaim(entry, key, { channel, threadId })) return -1;
     this.acknowledgedKeys.delete(key);
     return this.backoff.schedule(key, () => this.enqueue(channel, threadId, entry));
   }
@@ -233,7 +249,7 @@ export class AgentCompletionInboxService extends Service {
    */
   requeueQuietly(channel: string, threadId: string, entry: PendingCompletion): void {
     const key = this.entryKey(entry);
-    if (!this.releaseOwnedClaim(entry, key)) return;
+    if (!this.releaseOwnedClaim(entry, key, { channel, threadId })) return;
     this.acknowledgedKeys.delete(key);
     if (this.backoff.isWaiting(key)) return;
     const inboxKey = this.keyFor(channel, threadId);
@@ -285,10 +301,20 @@ export class AgentCompletionInboxService extends Service {
     return CompletionKey.of(entry);
   }
 
-  private releaseOwnedClaim(entry: PendingCompletion, key: string): boolean {
+  private releaseOwnedClaim(
+    entry: PendingCompletion,
+    key: string,
+    route?: Pick<CompletionClaim, 'channel' | 'threadId'>,
+  ): boolean {
     const generation = this.claimTokens.get(entry);
     const claim = this.claimedKeys.get(key);
-    if (generation === undefined || !claim || claim.generation !== generation || claim.owner !== entry) return false;
+    if (
+      generation === undefined ||
+      !claim ||
+      claim.generation !== generation ||
+      claim.owner !== entry ||
+      (route && (claim.channel !== route.channel || claim.threadId !== route.threadId))
+    ) return false;
     this.claimedKeys.delete(key);
     this.claimTokens.delete(entry);
     return true;
