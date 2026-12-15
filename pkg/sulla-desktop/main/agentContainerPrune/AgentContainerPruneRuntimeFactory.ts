@@ -177,6 +177,7 @@ export class AgentContainerPruneRuntimeFactory {
       reporter:    new AgentWorkspaceGitStateReporter(this.logger),
       savedWorkspaceRecords,
       gitStateProof: new AgentWorkspaceGitStateSaveProof(this.conversationsRoot),
+      removalGate: AgentWorkspaceRemovalGateRegistry.shared(),
       logger:      this.logger,
     });
   }
