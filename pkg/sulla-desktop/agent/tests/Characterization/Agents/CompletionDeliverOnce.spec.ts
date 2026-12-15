@@ -110,9 +110,9 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
     });
   }
 
-  it('a) a result the parent model already answered is not re-delivered when the turn later fails', async() => {
-    // risk: duplicate delivery — the turn read the child result, then a later model/tool step threw; the
-    // result was released, requeued and re-dispatched to the parent as if it were new.
+  it('a) a result answered before the turn fails is not immediately re-delivered and remains recoverable', async() => {
+    // risk: data loss — a model reply is not a durable acknowledgement; a crash before the parent
+    // checkpoint must leave this completion eligible for AgentCompletionRecoveryService.
     const threadId = 'deliver-once-answered-then-failed';
     const { jobId, entry } = await finishedChild(threadId, 'PR #1 merged');
     fakeGraph(threadId, async(state) => {
@@ -126,9 +126,19 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
       source: 'sub_agent_completion', completionEntries: [entry],
     });
 
-    expect(dispatchSpy).toHaveBeenCalledTimes(1); // no follow-up turn re-handing the same result
-    expect((await registry.getJob(jobId))?.tasks[0].completionDeliveredAt).toBeTruthy(); // durable ack kept
+    expect(dispatchSpy).toHaveBeenCalledTimes(1); // no immediate follow-up turn re-handing the same result
     expect(inbox.takeAgentCompletions(channelId, threadId)).toEqual([]);
+    const afterFailedTurn = await registry.getJob(jobId);
+    expect(afterFailedTurn?.tasks[0].completionDeliveredAt).toBeUndefined();
+    expect(afterFailedTurn?.completionDeliveredAt).toBeUndefined();
+
+    // Simulate startup/restart recovery before the durable parent checkpoint exists.
+    inbox.registerCompletionIdleDispatcher(() => undefined);
+    const { recoverPendingAgentCompletions } = await import('../../../services/AgentCompletionRecoveryService');
+    await recoverPendingAgentCompletions();
+    expect(inbox.takeAgentCompletions(channelId, threadId)).toMatchObject([
+      expect.objectContaining({ jobId, taskIndex: 0 }),
+    ]);
   });
 
   it('b) a result the turn failed before any model reply is handed back for another turn after a backoff', async() => {

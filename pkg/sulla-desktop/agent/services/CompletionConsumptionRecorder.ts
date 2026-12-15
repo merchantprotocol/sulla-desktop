@@ -40,9 +40,8 @@ export class CompletionConsumptionRecorder {
    * messages the harness injects (subconscious context, summaries, error
    * notices) are not replies: counting them kept unseen results acknowledged.
    */
-  confirmAnswered(messages: readonly any[]): PendingCompletion[] {
+  confirmAnswered(messages: readonly any[]): void {
     let answered = false;
-    const consumed = new Map<string, PendingCompletion>();
     for (let index = messages.length - 1; index >= 0; index--) {
       const message = messages[index];
       if (this.isModelReply(message)) {
@@ -53,16 +52,9 @@ export class CompletionConsumptionRecorder {
       // A pending steer is explicitly known not to have reached a provider
       // boundary. A later reply to some other prompt must not consume it.
       if (answered && message?.metadata?.steerPending !== true && Array.isArray(carried)) {
-        for (const entry of carried) {
-          const key = this.keyOf(entry);
-          const claimed = this.entries.get(key);
-          if (!claimed) continue;
-          consumed.set(key, claimed);
-          this.entries.delete(key);
-        }
+        for (const entry of carried) this.entries.delete(this.keyOf(entry));
       }
     }
-    return [...consumed.values()];
   }
 
   async releaseOnAbort(release: (entry: PendingCompletion) => Promise<void> | void): Promise<void> {
