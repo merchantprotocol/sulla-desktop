@@ -1960,7 +1960,7 @@ export class BackendGraphWebSocketService {
             target.channel === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop',
             '[Provider quota cleared] Resume the queued conversation input.', target.threadId,
             undefined, target.agentId, 'system', { source: 'provider_quota_resume' });
-          return receipt === 'accepted' || receipt === 'queued';
+          return receipt === 'accepted';
         },
         ready: () => waitForAutomaticAgentExecution(this.recoveryAbort.signal),
         pause: ms => new Promise(resolve => setTimeout(resolve, ms)),

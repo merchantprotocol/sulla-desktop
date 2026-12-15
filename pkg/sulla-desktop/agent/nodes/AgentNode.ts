@@ -468,7 +468,7 @@ export class AgentNode extends BaseNode {
         const resetTime = statusText.slice(statusText.lastIndexOf(' at ') + 4);
         const unblockText = `Sulla will resume this agent automatically after the provider wait clears. Next eligible time: ${ resetTime }.`;
         const modelOverride = (state.metadata as any).modelOverride;
-        const agentModel = state.metadata.agent;
+        const agentModel = (state.metadata as any).agent;
         (state.metadata as any).quotaWait = {
           providerId: quotaWait.providerId,
           ...(quotaWait.accountRef ? { accountRef: quotaWait.accountRef } : {}),
