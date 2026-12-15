@@ -62,7 +62,8 @@ export class BrokerExecutionService {
       signal?.throwIfAborted();
       const result = await this.host.parts.upstream.send(
         prepared.target, input.method, prepared.headers, prepared.body,
-        input.responseType ?? 'json', prepared.generation, prepared.maxRequestBytes, timeline, signal,
+        input.responseType ?? 'json', prepared.generation, prepared.maxRequestBytes, timeline, signal, true,
+        () => this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared),
       );
       this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared);
       signal?.throwIfAborted();
@@ -161,6 +162,7 @@ export class BrokerExecutionService {
       const result = await this.host.parts.upstream.send(
         prepared.target, input.method, prepared.headers, prepared.body,
         input.responseType === 'text' ? 'text' : 'json', prepared.generation, prepared.maxRequestBytes, timeline,
+        undefined, true, () => this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared),
       );
       this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared);
       if (result.status < 200 || result.status >= 300) {

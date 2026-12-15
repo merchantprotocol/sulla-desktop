@@ -102,6 +102,7 @@ export class BrokerStreamSender {
         failureMessage: 'Broker upstream stream failed',
         timeline,
         signal: abortController.signal,
+        beforeAttempt: () => this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared),
       }, {
         canRetry: () => !aborted && !started && !requestBody,
         onRequest: request => {
