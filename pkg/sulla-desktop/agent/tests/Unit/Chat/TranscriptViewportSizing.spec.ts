@@ -50,8 +50,7 @@ describe('Transcript viewport sizing', () => {
   // Story: Jonathon sees a new chat's transcript immediately when its tab becomes visible
   // Asked: 2026-12-14 · Source: owner report in epic/new-chat-tab-opens-fast brief
   // Catches: a transcript first measured at zero height stays windowed to one row after its WebContentsView receives its real size
-  // Parked: long-chat newest-rows fix continues in follow-up PR (fix/new-chat-tab-transcript-follow); un-skip there.
-  it.skip('expands the window when a zero-height scroller is later sized without a scroll event', () => {
+  it('expands the window when a zero-height scroller is later sized without a scroll event', () => {
     let resizeObserver!: CapturingResizeObserver;
     const controller = new TranscriptWindowingController<number>({
       idOf: item => String(item),
@@ -84,8 +83,7 @@ describe('Transcript viewport sizing', () => {
   // Story: Jonathon sees a new chat's transcript immediately when its tab becomes visible
   // Asked: 2026-12-14 · Source: owner report in epic/new-chat-tab-opens-fast brief
   // Catches: the mounted transcript remains nearly blank until a scroll/reload because sizing and bottom-follow wait on a paint callback
-  // Parked: long-chat newest-rows fix continues in follow-up PR (fix/new-chat-tab-transcript-follow); un-skip there.
-  it.skip('fills and bottom-follows after its mounted scroller is sized even when animation frames never fire', async() => {
+  it('fills and bottom-follows after its mounted scroller is sized even when animation frames never fire', async() => {
     vi.stubGlobal('ResizeObserver', CapturingResizeObserver);
     vi.stubGlobal('requestAnimationFrame', vi.fn(() => 1));
     const chat = new ChatController();
@@ -122,6 +120,8 @@ describe('Transcript viewport sizing', () => {
 
     clientHeight = 800;
     for (const observer of CapturingResizeObserver.instances) observer.trigger(scroller);
+    await wrapper.vm.$nextTick();
+    // The ready callback follows bottom after Vue has rendered the resized range.
     await wrapper.vm.$nextTick();
 
     expect(wrapper.findAll('.report-entry').length).toBeGreaterThan(collapsedCount);

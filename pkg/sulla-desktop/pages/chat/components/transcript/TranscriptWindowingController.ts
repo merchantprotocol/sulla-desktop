@@ -222,6 +222,7 @@ export class TranscriptWindowingController<T> {
   private measure(entries: ResizeObserverEntry[]): void {
     let changed = false;
     let scrollerChanged = false;
+    let readyScroller: HTMLElement | null = null;
     for (const entry of entries) {
       if (entry.target === this.observedScroller) {
         const scroller = this.observedScroller;
@@ -232,7 +233,7 @@ export class TranscriptWindowingController<T> {
           this.updateViewport(scroller, this.scrollerListStart?.() ?? 0);
           scrollerChanged ||= previousHeight !== this.viewportHeight ||
             previousStart !== this.visibleStart || previousEnd !== this.visibleEnd;
-          this.notifyScrollerReady(scroller);
+          readyScroller = scroller;
         }
         continue;
       }
@@ -250,6 +251,10 @@ export class TranscriptWindowingController<T> {
       this.updateRange();
     }
     if (changed || scrollerChanged) this.options.onChange();
+    // Publish the resized window before letting the transcript follow the
+    // bottom. Its ready callback waits for Vue's next tick before measuring
+    // again, so it cannot re-window against stale mounted rows.
+    if (readyScroller) this.notifyScrollerReady(readyScroller);
   }
 
   private refreshAttachedScroller(): void {

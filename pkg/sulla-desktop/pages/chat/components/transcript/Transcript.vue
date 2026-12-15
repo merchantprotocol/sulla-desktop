@@ -521,12 +521,19 @@ function onScrollerReady(el: HTMLElement): void {
   if (height <= 0 || height === lastReadyScrollerHeight) return;
   lastReadyScrollerHeight = height;
   const threadId = controller.thread.value.id;
-  if (pendingRestoreThreadId === threadId || scrollMemory.get(threadId)) {
-    pendingRestoreThreadId = threadId;
-    void restoreSavedScrollPosition(threadId);
-  } else if (isFollowingBottom()) {
-    scrollToBottom();
-  }
+  const restoreEpoch = restoreGeneration;
+  // The scroller's ResizeObserver runs before Vue paints the newly-sized
+  // window. Wait for that render before the bottom follow remeasures it.
+  void nextTick().then(() => {
+    if (scroller.value !== el || el.clientHeight <= 0 || height !== lastReadyScrollerHeight ||
+      threadId !== controller.thread.value.id || restoreEpoch !== restoreGeneration) return;
+    if (pendingRestoreThreadId === threadId || scrollMemory.get(threadId)) {
+      pendingRestoreThreadId = threadId;
+      void restoreSavedScrollPosition(threadId);
+    } else if (isFollowingBottom()) {
+      scrollToBottom();
+    }
+  });
 }
 
 function onDocumentVisibilityChange(): void {
