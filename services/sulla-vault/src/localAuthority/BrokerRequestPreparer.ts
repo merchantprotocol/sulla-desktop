@@ -16,7 +16,8 @@ import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { BrokerHttpBody } from './BrokerHttpBody.js';
 import { LocalAuthorityCrypto } from './LocalAuthorityCrypto.js';
 import { AgentPolicyGate } from './AgentPolicyGate.js';
-import { ModelCredentialCacheEligibility } from './ModelCredentialCacheEligibility.js';
+import { ModelCredentialCacheEligibility, type ModelCredentialCacheRoute } from './ModelCredentialCacheEligibility.js';
+import { ModelCredentialNotCacheable } from './ModelCredentialNotCacheable.js';
 import { ModelCredentialCacheMaterial } from './ModelCredentialCacheMaterial.js';
 import type {
   CredentialReadCacheManagedHotPathPort,
@@ -34,7 +35,9 @@ interface ModelCredentialCacheItem {
 interface ModelCredentialCacheProjection {
   readonly agentPolicy: VaultItemPlaintext['agentPolicy'];
   readonly integrationId: string | null;
-  readonly credentialValues: Record<string, string | null>;
+  readonly credentialValues: Record<string, string>;
+  /** The origin this projection was bound to when it was loaded. */
+  readonly boundOrigin: string;
 }
 
 interface ManagedModelCredentialCacheValue {
@@ -66,7 +69,6 @@ interface LoadedModelCredentialProjection extends PreparedModelCredentialCacheCo
  * Moved verbatim from LocalVaultAuthority (E9); vault state lives on the host.
  */
 export class BrokerRequestPreparer {
-  private readonly modelCredentialCacheEligibility = new ModelCredentialCacheEligibility();
   private readonly preparedModelCredentialCacheContexts = new WeakMap<PreparedBrokerRequest, PreparedModelCredentialCacheContext>();
   private readonly modelCredentialCacheOwner: CredentialReadCacheManagedValueOwner<ManagedModelCredentialCacheValue, ModelCredentialCacheCallerCopy> = {
     copyForCaller: value => ({ item: structuredClone(value.item), payload: value.material.copyUtf8Payload() }),
@@ -74,7 +76,10 @@ export class BrokerRequestPreparer {
     disposeCallerCopy: value => value.payload.fill(0),
   };
 
-  constructor(private readonly host: LocalAuthorityHost) {}
+  constructor(
+    private readonly host: LocalAuthorityHost,
+    private readonly modelCredentialCacheEligibility: ModelCredentialCacheEligibility = new ModelCredentialCacheEligibility(),
+  ) {}
 
   validateBrokerRequestIdentity(input: BrokerExecuteRequest, callerId: string, token: string | undefined): void {
     this.host.requireBrokerIdentity(callerId, token);
@@ -98,13 +103,14 @@ export class BrokerRequestPreparer {
     signal?.throwIfAborted();
     const target = await this.host.parts.upstream.validateTarget(input.url, timeline, signal);
     signal?.throwIfAborted();
-    const managedProjection = this.shouldUseModelCredentialCache(input, target)
-      ? await this.loadManagedModelCredentialProjection(input, target, profile, generation, timeline, signal)
+    const modelCredentialRoute = this.modelCredentialCacheRoute(input, target);
+    const managedProjection = modelCredentialRoute
+      ? await this.loadManagedModelCredentialProjectionOrLegacy(input, target, modelCredentialRoute, profile, generation, timeline, signal)
       : undefined;
     const item = managedProjection?.item ?? await this.loadBrokerItem(input, input.operation.startsWith('oauth.') ? null : target.hostname, false, timeline);
     signal?.throwIfAborted();
     let plaintext: VaultItemPlaintext;
-    let cachedCredentialValues: Record<string, string | null> | undefined;
+    let cachedCredentialValues: Record<string, string> | undefined;
     if (managedProjection) {
       cachedCredentialValues = managedProjection.projection.credentialValues;
       plaintext = {
@@ -299,21 +305,41 @@ export class BrokerRequestPreparer {
     }
   }
 
-  private shouldUseModelCredentialCache(input: BrokerExecuteRequest, target: URL): boolean {
+  private modelCredentialCacheRoute(input: BrokerExecuteRequest, target: URL): ModelCredentialCacheRoute | null {
     const cache = this.host.credentialReadCache;
     if (cache.isEnabled?.() !== true || typeof cache.getOrLoadManaged !== 'function' || typeof cache.isGenerationCurrent !== 'function') {
-      return false;
+      return null;
     }
-    if (input.operation === 'item.http' || input.operation.startsWith('oauth.')) return false;
-    const routeIdentity = `${input.operation} ${input.ref?.integrationId ?? ''} ${target.hostname}`;
-    // ChatGPT account routing reads additional plaintext fields; keep it on the legacy path.
-    if (/chatgpt|openai/i.test(routeIdentity)) return false;
-    return this.modelCredentialCacheEligibility.isEligible(input, target);
+    if (input.operation === 'item.http' || input.operation.startsWith('oauth.')) return null;
+    return this.modelCredentialCacheEligibility.routeFor(input, target);
+  }
+
+  /**
+   * Serve an eligible model call from the managed cache. A decrypted account
+   * that cannot be cached (unbound endpoint, missing field) is never stored;
+   * the request falls back to the legacy read so its result is unchanged.
+   */
+  private async loadManagedModelCredentialProjectionOrLegacy(
+    input: BrokerExecuteRequest,
+    target: URL,
+    route: ModelCredentialCacheRoute,
+    profile: LocalAuthorityHost['profileContext'],
+    authorityGeneration: number,
+    timeline?: CallTimeline,
+    signal?: AbortSignal,
+  ): Promise<LoadedModelCredentialProjection | undefined> {
+    try {
+      return await this.loadManagedModelCredentialProjection(input, target, route, profile, authorityGeneration, timeline, signal);
+    } catch (error) {
+      if (error instanceof ModelCredentialNotCacheable) return undefined;
+      throw error;
+    }
   }
 
   private async loadManagedModelCredentialProjection(
     input: BrokerExecuteRequest,
     target: URL,
+    route: ModelCredentialCacheRoute,
     profile: LocalAuthorityHost['profileContext'],
     authorityGeneration: number,
     timeline?: CallTimeline,
@@ -326,10 +352,10 @@ export class BrokerRequestPreparer {
     const agentId = input.claims?.agent_id || 'sulla-internal';
     const ref = input.ref ?? {};
     const integrationRef = ref.integrationId ? `${ref.integrationId}/${ref.accountId ?? 'default'}` : null;
-    const injections = input.injections.map(({ field, scheme }) => ({ field, scheme: scheme ?? null }))
-      .sort((left, right) => `${left.field}/${left.scheme ?? ''}`.localeCompare(`${right.field}/${right.scheme ?? ''}`));
+    // Ordered, complete injection tuples: two auth shapes never share an entry.
+    const injections = route.injections.map(({ field, target: injectionTarget, name, scheme }) => [field, injectionTarget, name, scheme]);
     const cacheKey = JSON.stringify({
-      kind: 'model-credential-projection-v1',
+      kind: 'model-credential-projection-v2',
       profileId: profile.profileId,
       profileGeneration: profile.generation.value,
       principalId: userId,
@@ -337,8 +363,10 @@ export class BrokerRequestPreparer {
       operation: input.operation,
       itemId: ref.itemId ?? null,
       integrationRef,
-      host: target.hostname.toLowerCase(),
-      repository: null,
+      integrationId: route.integrationId,
+      authMode: route.authMode,
+      binding: route.binding,
+      origin: route.origin,
       policyBypass: isTrustedFilesCloudCall(input),
       injections,
     });
@@ -364,7 +392,7 @@ export class BrokerRequestPreparer {
         : await this.host.openItemText(encryptedItem, keys.userKey, { itemId: validatedItem.id, ownerId: validatedItem.collection_id ?? validatedItem.owner_user_id ?? userId });
       this.assertModelCredentialContextCurrent(profile, authorityGeneration);
       const plaintext = JSON.parse(plaintextText) as VaultItemPlaintext;
-      const projection = this.projectModelCredentials(input, plaintext);
+      const projection = this.projectModelCredentials(input, route, plaintext);
       const payload = Buffer.from(JSON.stringify(projection), 'utf8');
       let material: ModelCredentialCacheMaterial;
       try {
@@ -401,6 +429,9 @@ export class BrokerRequestPreparer {
       if (timeline) timeline.measureSync('policyMs', validateItem);
       else validateItem();
       const projection = JSON.parse(callerCopy.payload.toString('utf8')) as ModelCredentialCacheProjection;
+      if (projection.boundOrigin !== route.origin) {
+        throw new LocalVaultError('stale_credential_cache', 409, 'Credential state changed while preparing the request; retry it');
+      }
       this.assertModelCredentialContextCurrent(profile, authorityGeneration);
       if (!cache.isGenerationCurrent!(result.generation)) {
         throw new LocalVaultError('stale_credential_cache', 409, 'Credential state changed while preparing the request; retry it');
@@ -419,22 +450,41 @@ export class BrokerRequestPreparer {
     }
   }
 
-  private projectModelCredentials(input: BrokerExecuteRequest, plaintext: VaultItemPlaintext): ModelCredentialCacheProjection {
-    const required = new Set(input.injections.map(injection => injection.field));
-    if (input.operation.startsWith('sulla-cloud.') && required.has('api_token')) required.add('access_token');
-    if (input.injections.some(injection => injection.scheme === 'BasicClient')) required.add('client_id');
-    const credentialValues: Record<string, string | null> = Object.create(null) as Record<string, string | null>;
-    for (const field of required) {
-      const primary = BrokerCredentialFields.credentialField(plaintext, field);
-      const value = primary ?? (input.operation.startsWith('sulla-cloud.') && field === 'api_token'
-        ? BrokerCredentialFields.credentialField(plaintext, 'access_token')
-        : undefined);
-      credentialValues[field] = typeof value === 'string' ? value : null;
+  /**
+   * Project only the injected fields from one decrypt. Runs inside the fenced
+   * managed load, so everything here shares that load's generation. Any reason
+   * the account cannot back this route throws ModelCredentialNotCacheable,
+   * which rejects the fill (nothing is cached) and sends the call to legacy.
+   */
+  private projectModelCredentials(
+    input: BrokerExecuteRequest,
+    route: ModelCredentialCacheRoute,
+    plaintext: VaultItemPlaintext,
+  ): ModelCredentialCacheProjection {
+    const storedIntegrationId = plaintext.integration?.integrationId;
+    if (storedIntegrationId !== undefined && storedIntegrationId !== route.integrationId) {
+      throw new ModelCredentialNotCacheable('integration_mismatch');
+    }
+    if (route.binding === 'account' && (
+      storedIntegrationId !== route.integrationId ||
+      !this.modelCredentialCacheEligibility.accountOriginMatches(route, plaintext.integration?.properties)
+    )) {
+      throw new ModelCredentialNotCacheable('endpoint_unbound');
+    }
+    // Codex: derive chatgpt_account_id from the same decrypted token so both
+    // injected values live in the one zeroized projection.
+    BrokerCredentialFields.deriveChatgptAccountRoutingForRequest(input, plaintext);
+    const credentialValues: Record<string, string> = Object.create(null) as Record<string, string>;
+    for (const { field } of route.injections) {
+      const value = BrokerCredentialFields.credentialField(plaintext, field);
+      if (typeof value !== 'string') throw new ModelCredentialNotCacheable('field_missing');
+      credentialValues[field] = value;
     }
     return {
       agentPolicy: plaintext.agentPolicy,
-      integrationId: typeof plaintext.integration?.integrationId === 'string' ? plaintext.integration.integrationId : null,
+      integrationId: typeof storedIntegrationId === 'string' ? storedIntegrationId : null,
       credentialValues,
+      boundOrigin: route.origin,
     };
   }
 
