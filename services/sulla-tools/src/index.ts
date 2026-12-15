@@ -112,7 +112,64 @@ app.post('/v1/proxy/:accountId/:slug', async(request, response) => {
   const callerGone = new AbortController();
   response.on('close', () => { if (!response.writableEnded) callerGone.abort() });
   if (request.params.slug !== 'clerk') {
-    return response.status(501).json({ success: false, error: { code: 'proxy_unavailable', message: 'Generic integration proxy is unavailable from this tool endpoint; use sulla slack/* for Slack Web API calls.' }, request_id: requestId });
+    const accountId = String(request.params.accountId);
+    const slug = String(request.params.slug);
+    if (!/^[A-Za-z0-9._-]{1,128}$/.test(accountId) || !/^[A-Za-z0-9._-]{1,128}$/.test(slug)) {
+      return response.status(400).json({ success: false, error: { code: 'invalid_proxy_target', message: 'Proxy account and integration identifiers are invalid' }, request_id: requestId });
+    }
+    if (!request.body || typeof request.body !== 'object' || Array.isArray(request.body)) {
+      return response.status(400).json({ success: false, error: { code: 'invalid_proxy_request', message: 'Proxy request must be a JSON object' }, request_id: requestId });
+    }
+    const bearer = request.headers.authorization?.replace(/^Bearer\s+/i, '').trim();
+    let ctx: ToolExecutionContext;
+    try {
+      const claims = await capabilityTokenRecovery.verify(bearer, config.signingKey, {
+        category: 'integration_proxy', tool: 'request', revocations,
+      });
+      if (claims.iss !== 'sulla-desktop' || !claims.agent_id || !claims.pod_id) {
+        throw new CapabilityTokenError('invalid', 'Proxy capability is missing its authenticated caller identity');
+      }
+      const scope = claims.credential_scope;
+      if (scope && (
+        (scope.integration_id !== undefined && scope.integration_id !== slug) ||
+        (scope.account_id !== undefined && scope.account_id !== accountId) ||
+        scope.item_id !== undefined || scope.repository !== undefined
+      )) {
+        return response.status(403).json({ success: false, error: { code: 'credential_scope', message: 'Proxy target is outside the caller credential scope' }, request_id: requestId });
+      }
+      ctx = {
+        ...claims,
+        credential_scope: { integration_id: slug, account_id: accountId },
+        request_id: requestId,
+      };
+      // A signed lease is still bound to the container that received it; reject replay from another pod.
+      await assertAgentContainerCaller(request, ctx);
+    } catch (error) {
+      const auth = error instanceof CapabilityTokenError ? error : new CapabilityTokenError('invalid', 'Capability verification failed');
+      return response.status(auth.code === 'scope' ? 403 : 401).json({ success: false, error: { code: auth.code, message: auth.message }, request_id: requestId });
+    }
+
+    if (callerGone.signal.aborted || response.destroyed) return;
+    try {
+      const result = await desktop.execute(ctx, 'integration_proxy', 'request', {
+        accountId,
+        slug,
+        request: request.body,
+      }, { deadlineMs: config.requestTimeoutMs, signal: callerGone.signal });
+      if (!result.success) {
+        const details = result.error?.details && typeof result.error.details === 'object' ? result.error.details as Record<string, unknown> : {};
+        const resultStatus = (result as typeof result & { status?: unknown }).status;
+        const status = typeof details.httpStatus === 'number' && Number.isInteger(details.httpStatus) && details.httpStatus >= 400 && details.httpStatus <= 599
+          ? details.httpStatus
+          : typeof resultStatus === 'number' && Number.isInteger(resultStatus) && resultStatus >= 400 && resultStatus <= 599
+            ? resultStatus
+            : toolRequestRejectionStatus(result.error?.code) ?? (result.error?.code === 'deadline_exceeded' ? 504 : 503);
+        return response.status(status).json({ ...result, request_id: requestId });
+      }
+      return response.json({ ...result, request_id: requestId });
+    } catch {
+      return response.status(503).json({ success: false, error: { code: 'desktop_unavailable', message: 'Desktop proxy dispatch is unavailable' }, request_id: requestId });
+    }
   }
   const tool = resolveTool('clerk', 'raw_request');
   if (!tool) return response.status(503).json({ success: false, error: { code: 'clerk_unavailable', message: 'Clerk is not available in this tool catalog.' }, request_id: requestId });

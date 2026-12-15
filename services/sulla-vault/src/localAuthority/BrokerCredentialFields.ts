@@ -175,6 +175,27 @@ export class BrokerCredentialFields {
     return BrokerCredentialFields.redactWithVariants(value, BrokerCredentialFields.credentialVariants(secrets));
   }
 
+  static redactStructuredJson(value: unknown, secrets: readonly string[]): unknown {
+    const variants = BrokerCredentialFields.credentialVariants(secrets);
+    return BrokerCredentialFields.redactStructuredValue(value, variants);
+  }
+
+  private static redactStructuredValue(value: unknown, variants: readonly string[]): unknown {
+    if (typeof value === 'string') return BrokerCredentialFields.redactWithVariants(value, variants);
+    if (Array.isArray(value)) return value.map(entry => BrokerCredentialFields.redactStructuredValue(entry, variants));
+    if (value === null || typeof value !== 'object') return value;
+
+    const entries = new Map<string, unknown>();
+    for (const [key, entry] of Object.entries(value)) {
+      const redactedKey = BrokerCredentialFields.redactWithVariants(key, variants);
+      const redactedValue = BrokerCredentialFields.redactStructuredValue(entry, variants);
+      // Preserve values when redacted keys collide without appending text that could recreate a secret.
+      if (entries.has(redactedKey)) entries.set(redactedKey, [entries.get(redactedKey), redactedValue]);
+      else entries.set(redactedKey, redactedValue);
+    }
+    return Object.fromEntries(entries);
+  }
+
   private static redactWithVariants(value: string, variants: readonly string[]): string {
     let next = value;
     for (const secret of variants) {
