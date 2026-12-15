@@ -58,14 +58,16 @@ export class BrokerExecutionService {
       }
       if (AgentMailboxCloudLane.handles(input.operation)) return await this.host.parts.sullaCloud.agentMailboxes().execute(input);
       const prepared = await this.host.parts.brokerRequests.prepareBrokerRequest(input, serviceId, token, timeline, signal);
+      this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared);
       signal?.throwIfAborted();
-      this.host.requireGeneration(prepared.generation);
       const result = await this.host.parts.upstream.send(
         prepared.target, input.method, prepared.headers, prepared.body,
         input.responseType ?? 'json', prepared.generation, prepared.maxRequestBytes, timeline, signal,
       );
+      this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared);
       signal?.throwIfAborted();
       if (prepared.item) await this.host.parts.brokerAudit.audit(input, prepared.item, false, null);
+      this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared);
       signal?.throwIfAborted();
       return result;
     } catch (error) {
@@ -130,14 +132,17 @@ export class BrokerExecutionService {
       if (requestBody && input.injections.some(injection => injection.target === 'json' || injection.target === 'form')) {
         throw new LocalVaultError('invalid_operation', 400, 'A streamed request body cannot use JSON or form credential injection');
       }
-      const prepared = await this.host.parts.brokerRequests.prepareBrokerRequest(streamInput, serviceId, token, timeline);
+      const prepared = await this.host.parts.brokerRequests.prepareBrokerRequest(streamInput, serviceId, token, timeline, signal);
+      this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared);
       if (signal?.aborted) return;
       this.host.requireGeneration(prepared.generation);
       if (requestBody && prepared.body !== undefined) {
         throw new LocalVaultError('invalid_operation', 400, 'A streamed request body cannot be rewritten by this operation');
       }
       await this.host.parts.streams.sendStream(prepared, streamInput, sink, timeline, requestBody, signal);
+      this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared);
       if (prepared.item) await this.host.parts.brokerAudit.audit(streamInput, prepared.item, false, null);
+      this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared);
     } catch (error) {
       timeline?.fail(error);
       if (error instanceof LocalVaultError) {
@@ -152,10 +157,12 @@ export class BrokerExecutionService {
   ): Promise<BrokerExecuteResponse> {
     return this.withCredentialQueue(input.ref, async() => {
       const prepared = await this.host.parts.brokerRequests.prepareBrokerRequest(input, serviceId, token, timeline);
+      this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared);
       const result = await this.host.parts.upstream.send(
         prepared.target, input.method, prepared.headers, prepared.body,
         input.responseType === 'text' ? 'text' : 'json', prepared.generation, prepared.maxRequestBytes, timeline,
       );
+      this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared);
       if (result.status < 200 || result.status >= 300) {
         // Status and the standard OAuth error code (e.g. invalid_grant) only, so the audit says why without copying response text.
         const oauthError = (result.body as { error?: unknown } | null)?.error;
