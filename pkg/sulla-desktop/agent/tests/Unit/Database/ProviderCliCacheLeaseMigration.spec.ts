@@ -38,9 +38,9 @@ describe('provider CLI cache lease migration', () => {
     await database.exec(dropProviderCliCacheLeases);
     await database.exec(dropProviderCliCacheLeases);
     const table = await database.query<{ exists: boolean }>(
-      `SELECT to_regclass('provider_cli_cache_leases') IS NOT NULL AS exists`,
+      `SELECT to_regclass('provider_cli_cache_leases') IS NOT NULL AS table_exists`,
     );
-    expect(table.rows[0]?.exists).toBe(false);
+    expect(table.rows[0]?.table_exists).toBe(false);
   });
 
   // risk: data integrity — unsupported lease states and duplicate lease identities must be rejected.
