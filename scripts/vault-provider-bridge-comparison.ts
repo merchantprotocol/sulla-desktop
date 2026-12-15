@@ -11,7 +11,6 @@
  * bridge with the identical Desktop Vault stream transport. No live identity,
  * credential, route, provider, or Vault endpoint is reachable from this file.
  */
-import { randomUUID } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import { Readable } from 'node:stream';
@@ -21,7 +20,8 @@ import { ProviderCliBridgeService } from '../pkg/sulla-desktop/vault-broker/prov
 
 const REQUESTS = 30;
 const BODY_BYTES = 2_097_152;
-const VAULT_ENDPOINT = 'https://synthetic-vault.invalid';
+// Validator-approved loopback origin. The injected transport below is the only adapter and never opens a socket.
+const VAULT_ENDPOINT = 'https://127.0.0.1:30135';
 const VAULT_ROUTE = '/v1/broker/execute-stream';
 const PROVIDER_URL = 'https://chatgpt.com/backend-api/codex/responses';
 const SERVICE_ID = 'synthetic-bridge-comparison';
@@ -54,7 +54,7 @@ type Mode = 'bridge' | 'direct';
 type Observation = { mode: Mode; route: string; providerUrl: string; requestBytes: number; responseBytes: number; transportMs: number };
 const observations: Observation[] = [];
 
-const syntheticTransport = async(input: string, init?: RequestInit): Promise<Response> => {
+const pinnedSyntheticTransport = async(input: string, init?: RequestInit): Promise<Response> => {
   const started = performance.now();
   const url = new URL(input);
   if (url.origin !== VAULT_ENDPOINT || url.pathname !== VAULT_ROUTE) throw new Error(`NON_SYNTHETIC_ROUTE:${url.origin}${url.pathname}`);
@@ -72,7 +72,31 @@ const syntheticTransport = async(input: string, init?: RequestInit): Promise<Res
   return new Response(responseBody, { status: 200, headers: { 'content-type': 'text/event-stream' } });
 };
 
-const broker = new LocalVaultBrokerClient(VAULT_ENDPOINT, { serviceId: SERVICE_ID, serviceToken: SERVICE_TOKEN }, syntheticTransport, syntheticTransport);
+const broker = new LocalVaultBrokerClient(
+  VAULT_ENDPOINT,
+  { serviceId: SERVICE_ID, serviceToken: SERVICE_TOKEN },
+  pinnedSyntheticTransport,
+  pinnedSyntheticTransport,
+);
+
+// Preflight the production constructor plus its real streaming request path before
+// starting the comparison. The pinned adapter rejects every origin/path/identity
+// except this synthetic fixture and returns without ever delegating to network I/O.
+const preflightRequest = broker.requestFor(context, {
+  operation: 'provider.cli', ref: { integrationId: 'codex', accountId: ACCOUNT_ID },
+  url: PROVIDER_URL, method: 'POST', headers: { 'content-type': 'application/json', originator: 'codex_cli_rs' },
+  body, injections: [], responseType: 'stream',
+});
+const preflightResponse = await broker.executeStream(preflightRequest);
+const preflightBody = await preflightResponse.text();
+if (preflightResponse.status !== 200 || !preflightBody.includes('response.completed') ||
+    observations.length !== 1 || observations[0].mode !== 'direct' ||
+    observations[0].route !== VAULT_ROUTE || observations[0].providerUrl !== PROVIDER_URL ||
+    observations[0].requestBytes !== BODY_BYTES) {
+  throw new Error(`SYNTHETIC_STREAM_PREFLIGHT_FAILED:${JSON.stringify({ status: preflightResponse.status, observations })}`);
+}
+observations.length = 0;
+
 const timings: string[] = [];
 const lease = await new ProviderCliBridgeService(() => { throw new Error('synthetic broker must be injected') }).create({
   context, provider: 'codex', accountId: ACCOUNT_ID, broker, logTiming: line => timings.push(line),
@@ -99,7 +123,7 @@ async function bridgeRequest(): Promise<number> {
 async function directRequest(): Promise<number> {
   const started = performance.now();
   const request = broker.requestFor(context, { operation: 'provider.cli', ref: { integrationId: 'codex', accountId: ACCOUNT_ID }, url: PROVIDER_URL, method: 'POST', headers: { 'content-type': 'application/json', originator: 'codex_cli_rs' }, body, injections: [], responseType: 'stream' });
-  const response = await broker.executeProviderStream(request, undefined, randomUUID());
+  const response = await broker.executeStream(request);
   if (response.status !== 200) throw new Error(`direct status ${response.status}`);
   await response.arrayBuffer();
   return performance.now() - started;
