@@ -14,6 +14,7 @@ export interface QuotaWaitContext {
   providerId: string;
   accountKey?: string;
   accountRef?: string;
+  sinceMs?: number;
   /** A gate lease refusal should be parked without repeating the quota notice. */
   quiet?: boolean;
   decision: Extract<QuotaGateDecision, { blocked: true }>;
@@ -52,6 +53,8 @@ export class QuotaWaitParkingPolicy {
   static readonly MIN_WAIT_SECONDS = 60;
   static readonly MIN_RATE_LIMIT_WAIT_SECONDS = 20;
   static readonly QUOTA_RESUME_BUFFER_MS = 10 * 60_000;
+  /** The current gate lease expires at 3 minutes; retry a quiet lease refusal after that. */
+  static readonly PROBE_RETRY_WAIT_SECONDS = 4 * 60;
   static readonly MAX_WAIT_SECONDS = 7 * 24 * 60 * 60;
   private readonly keys = new QuotaGateKey();
   private readonly formatter = new QuotaReasonFormatter();
@@ -82,10 +85,10 @@ export class QuotaWaitParkingPolicy {
     const refusal = this.activeWaitRefusal(error);
     if (!refusal) return undefined;
     const providerId = refusal.providerId;
-    const accountKey = refusal.accountKey
-      ?? this.accountKeyFor(meta, providerId) ?? await this.resolveActiveAccount(providerId);
+    const accountKey = refusal.accountKey ?? this.accountKeyFor(meta, providerId)
+      ?? (refusal.accountRef ? undefined : await this.resolveActiveAccount(providerId));
     const accountRef = refusal.accountRef ?? this.keys.accountRef(accountKey);
-    const decision = this.activeRefusalDecision(providerId, accountRef, accountKey);
+    const decision = this.activeRefusalDecision(providerId, accountRef, accountKey, refusal);
     const context = this.contextFor(providerId, accountKey, decision ?? { blocked: false }, accountRef);
     if (context) context.quiet = refusal.quiet;
     if (!context) this.clearState(state);
@@ -151,6 +154,7 @@ export class QuotaWaitParkingPolicy {
     const meta = (state.metadata ?? {}) as AgentModelMetadata;
     if (!meta.quotaWait) return;
     delete meta.quotaWait;
+    delete (meta as AgentModelMetadata & { quotaWaitNotice?: unknown }).quotaWaitNotice;
     if (meta.agent?.status === 'blocked') {
       meta.agent.status = 'in_progress';
       delete meta.agent.blocker_reason;
@@ -173,8 +177,21 @@ export class QuotaWaitParkingPolicy {
     return `${context.statusText} [quota-wait provider=${context.providerId.toLowerCase()} account=${account}]`;
   }
 
+  noticeEpisode(context: QuotaWaitContext, previousEpisode?: string): string {
+    const identity = `${context.providerId.toLowerCase()}:${context.accountRef ?? 'provider'}`;
+    const prefix = `${identity}:`;
+    if (previousEpisode?.startsWith(prefix)) {
+      const previousStart = Number(previousEpisode.slice(prefix.length));
+      if (Number.isFinite(previousStart)) return previousEpisode;
+    }
+    return `${identity}:${context.sinceMs ?? context.decision.untilMs}`;
+  }
+
   waitRequest(context: QuotaWaitContext): AgentWaitRequest {
     const now = this.now();
+    if (context.quiet) {
+      return AgentWaitRequest.create(QuotaWaitParkingPolicy.PROBE_RETRY_WAIT_SECONDS, this.waitReason(context), new Date(now));
+    }
     const deadline = context.decision.kind === 'rate_limit'
       ? context.decision.untilMs
       : Math.min(context.decision.untilMs + QuotaWaitParkingPolicy.QUOTA_RESUME_BUFFER_MS,
@@ -206,10 +223,20 @@ export class QuotaWaitParkingPolicy {
     const accountRef = knownAccountRef ?? this.keys.accountRef(accountKey);
     const provider = this.formatter.providerLabel(normalizedProvider);
     const reset = this.formatter.localTime(decision.untilMs);
+    const sinceMs = this.episodeStart(normalizedProvider, accountRef, decision.untilMs);
     const statusText = decision.kind === 'rate_limit'
       ? `Waiting for ${provider} rate limit to clear at ${reset}`
       : `Waiting for ${provider} quota reset at ${reset}`;
-    return { providerId: normalizedProvider, ...(accountKey ? { accountKey } : {}), ...(accountRef ? { accountRef } : {}), decision, statusText };
+    return { providerId: normalizedProvider, ...(accountKey ? { accountKey } : {}), ...(accountRef ? { accountRef } : {}), sinceMs, decision, statusText };
+  }
+
+  private episodeStart(providerId: string, accountRef: string | undefined, fallback: number): number {
+    const entry = this.gate.activeEntries()
+      .filter(value => value.providerId.toLowerCase() === providerId.toLowerCase()
+        && (!accountRef || !value.accountRef || value.accountRef === accountRef))
+      .sort((left, right) => Number(Boolean(right.accountRef)) - Number(Boolean(left.accountRef))
+        || right.untilMs - left.untilMs)[0];
+    return entry?.sinceMs ?? fallback;
   }
 
   private activeWaitRefusal(error: unknown): ActiveQuotaWaitRefusal | undefined {
@@ -226,9 +253,12 @@ export class QuotaWaitParkingPolicy {
         reason?: unknown;
         accountKey?: unknown;
         accountRef?: unknown;
+        probe?: unknown;
         probing?: unknown;
         probeInProgress?: unknown;
         probeActive?: unknown;
+        probeLeaseActive?: unknown;
+        probeWait?: unknown;
       };
       if (refusal.providerQuotaWaitActive === true && typeof refusal.providerId === 'string'
           && (refusal.waitKind === 'quota' || refusal.waitKind === 'rate_limit')
@@ -242,8 +272,9 @@ export class QuotaWaitParkingPolicy {
           reason: refusal.reason,
           ...(typeof refusal.accountKey === 'string' ? { accountKey: refusal.accountKey } : {}),
           ...(typeof refusal.accountRef === 'string' ? { accountRef: refusal.accountRef } : {}),
-          quiet: refusal.probing === true || refusal.probeInProgress === true || refusal.probeActive === true
-            || /probe.{0,24}(in progress|already active|leased)/.test(reason),
+          quiet: refusal.probe === true || refusal.probing === true || refusal.probeInProgress === true
+            || refusal.probeActive === true || refusal.probeLeaseActive === true || refusal.probeWait === true
+            || /probe/.test(reason),
         };
       }
       current = (current as { cause?: unknown }).cause;
@@ -255,15 +286,32 @@ export class QuotaWaitParkingPolicy {
     providerId: string,
     accountRef: string | undefined,
     accountKey: string | undefined,
+    refusal: ActiveQuotaWaitRefusal,
   ): Extract<QuotaGateDecision, { blocked: true }> | undefined {
     const provider = providerId.toLowerCase();
+    if (accountKey && (!accountRef || this.keys.accountRef(accountKey) === accountRef)) {
+      const decision = this.gate.check(providerId, accountKey);
+      if (decision.blocked) return decision;
+    }
     const matching = this.gate.activeEntries()
       .filter(entry => entry.providerId.toLowerCase() === provider
         && (!accountRef || !entry.accountRef || entry.accountRef === accountRef))
       .sort((left, right) => Number(Boolean(right.accountRef)) - Number(Boolean(left.accountRef))
         || right.untilMs - left.untilMs);
     const entry = matching[0];
-    if (!entry) return undefined;
+    if (!entry) {
+      // Probe refusals can outlive the expired quota entry in activeEntries;
+      // their branded deadline is the in-memory lease's bounded retry time.
+      if (!refusal.quiet) return undefined;
+      return {
+        blocked: true,
+        providerId,
+        kind: refusal.kind,
+        untilMs: refusal.untilMs,
+        reason: refusal.reason,
+        ...(accountKey ? { accountKey } : {}),
+      };
+    }
     return {
       blocked: true,
       providerId: entry.providerId,

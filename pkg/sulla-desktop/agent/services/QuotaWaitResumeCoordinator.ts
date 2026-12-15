@@ -114,7 +114,8 @@ export class QuotaWaitResumeCoordinator {
     await this.ports.ready();
     const jobs = await this.ports.liveJobs();
     const pendingChats = await this.chats.pending();
-    const work: Array<{ run(): Promise<boolean> }> = [];
+    const taskWork: Array<{ jobId: string; taskIndex: number; run(): Promise<boolean> }> = [];
+    const chatWork: Array<{ run(): Promise<boolean> }> = [];
     for (const job of jobs) for (let taskIndex = 0; taskIndex < job.tasks.length; taskIndex++) {
         const task = job.tasks[taskIndex];
         const identity = QuotaWaitParkingPolicy.waitIdentity(task.waitReason);
@@ -124,7 +125,7 @@ export class QuotaWaitResumeCoordinator {
         if (!force && this.gateStillBlocks(identity.providerId, identity.accountRef)) continue;
         const threadId = task.threadId;
         if (!threadId) continue;
-        work.push({ run: async() => {
+        taskWork.push({ jobId: job.jobId, taskIndex, run: async() => {
           if (this.isCoolingDown(targetKey)) return false;
           this.cooldown(targetKey);
           let accepted = false;
@@ -134,7 +135,6 @@ export class QuotaWaitResumeCoordinator {
             providerId: identity.providerId, accountRef: identity.accountRef, waitReason: task.waitReason,
           };
           try {
-            await this.ports.cancelWait(job.jobId, taskIndex);
             accepted = await this.ports.wakeTask(target);
             if (!accepted) await this.ports.retryTask?.(target);
             return accepted;
@@ -146,7 +146,7 @@ export class QuotaWaitResumeCoordinator {
     for (const chat of pendingChats) {
         const targetKey = this.chatTargetKey(chat);
         if (!this.matches(event, chat) || this.isCoolingDown(targetKey) || (!force && this.gateStillBlocks(chat.providerId, chat.accountRef))) continue;
-        work.push({ run: async() => {
+        chatWork.push({ run: async() => {
           if (this.isCoolingDown(targetKey)) return false;
           this.cooldown(targetKey);
           let accepted = false;
@@ -159,6 +159,21 @@ export class QuotaWaitResumeCoordinator {
           }
         } });
     }
+    // Remove every matching scheduler timer before the first staggered wake.
+    // Otherwise a timer at the original deadline can bypass this coordinator.
+    const cancelled = await Promise.all(taskWork.map(async target => {
+      try {
+        await this.ports.cancelWait(target.jobId, target.taskIndex);
+        return true;
+      } catch (error) {
+        console.warn('[QuotaWaitResume] Could not cancel a parked task timer before resume.', error);
+        return false;
+      }
+    }));
+    const work: Array<{ run(): Promise<boolean> }> = [
+      ...taskWork.flatMap((target, index) => cancelled[index] ? [{ run: target.run }] : []),
+      ...chatWork,
+    ];
     for (let index = 0; index < work.length; index++) {
       if (index > 0) await (this.ports.pause?.(QuotaWaitResumeCoordinator.STAGGER_MS) ?? this.delay(QuotaWaitResumeCoordinator.STAGGER_MS));
       await work[index].run().catch(error => console.warn('[QuotaWaitResume] One parked agent could not be woken.', error));
