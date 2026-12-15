@@ -4,6 +4,32 @@ import { VaultBrokerServiceProvider } from './VaultBrokerServiceProvider';
 import { LocalVaultBrokerClient } from './index';
 
 describe('LocalVaultBrokerClient stream routing', () => {
+  // Story: AI and tool streams stop at the local Vault trust boundary instead of following a forged provider redirect
+  // Asked: 2026-12-15 · Source: epic #3921 test brief
+  // Catches: the shared broker client allowing its transport to follow a cross-origin provider redirect automatically
+  it('uses manual redirect handling for an ordinary provider stream', async() => {
+    const stream = vi.fn(async() => new Response('provider response'));
+    const client = new LocalVaultBrokerClient(
+      'https://127.0.0.1:30135',
+      { serviceId: 'sulla-tools', serviceToken: 'fixture' },
+      vi.fn(async() => new Response('{}')),
+      stream,
+    );
+
+    await client.executeStream({
+      claims: { sub: 'synthetic-user', agent_id: 'synthetic-agent', pod_id: 'synthetic-pod' },
+      operation: 'provider.api',
+      ref: { integrationId: 'openai', accountId: 'synthetic-account' },
+      url: 'https://api.openai.com/v1/responses',
+      method: 'POST',
+      injections: [],
+      responseType: 'stream',
+    });
+
+    expect(stream).toHaveBeenCalledOnce();
+    expect(stream.mock.calls[0]?.[1]).toMatchObject({ redirect: 'manual' });
+  });
+
   it('sends relay event responses through the stream transport', async() => {
     // risk: availability — lifetime relay sockets must not exhaust the control pool.
     const control = vi.fn(async() => new Response('{}'));
