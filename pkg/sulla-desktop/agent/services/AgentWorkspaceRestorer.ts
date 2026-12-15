@@ -259,7 +259,7 @@ export class AgentWorkspaceRestorer {
   private extraPushedBranches(value: unknown): string[] {
     if (!value || typeof value !== 'object') return [];
     const record = value as Record<string, unknown>;
-    const raw = record.extraBranches ?? record.pushedBranches;
+    const raw = record.extraBranches ?? record.pushedBranches ?? record.additionalBranches;
     const formatted: string[] = [];
     const append = (item: unknown, key?: string): void => {
       if (typeof item === 'string') {
@@ -282,6 +282,19 @@ export class AgentWorkspaceRestorer {
       const details = raw as Record<string, unknown>;
       if ([details.branch, details.name, details.ref].some(candidate => typeof candidate === 'string')) append(raw);
       else Object.entries(details).forEach(([branch, item]) => append(item, branch));
+    }
+    const repositories = [
+      ...(Array.isArray(record.repos) ? record.repos : []),
+      ...(Array.isArray(record.bundles) ? record.bundles : []),
+    ];
+    for (const repository of repositories) {
+      if (!repository || typeof repository !== 'object' || Array.isArray(repository)) continue;
+      const repo = repository as Record<string, unknown>;
+      if (!Array.isArray(repo.additionalBranches)) continue;
+      const repoPath = typeof repo.relativePath === 'string' && repo.relativePath.trim() ? `${ repo.relativePath.trim() }: ` : '';
+      for (const branch of repo.additionalBranches) {
+        if (typeof branch === 'string' && branch.trim()) formatted.push(`${ repoPath }${ branch.trim() }`);
+      }
     }
     return [...new Set(formatted)];
   }

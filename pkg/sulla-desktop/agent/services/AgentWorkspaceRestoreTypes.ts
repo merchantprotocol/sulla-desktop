@@ -17,6 +17,8 @@ export interface SavedWorkspaceRepo {
   wipCommit?:      string;
   /** The branch the agent was on when it differs from the pushed ref. */
   originalBranch?: string;
+  /** Other branch names pushed for this repository while the workspace was saved. */
+  additionalBranches?: string[];
 }
 
 /**

@@ -175,6 +175,7 @@ describe('C3 wake after removal: re-clone the saved branch before the next turn'
   it('re-clones the pushed WIP branch blobless and lands exactly on the WIP commit, kept as a commit', async() => {
     // risk: data accuracy — the agent must continue exactly where it parked, including uncommitted work.
     const saved = record(fixture);
+    saved.repos[0].additionalBranches = ['agent/extra'];
     Object.assign(saved, { pushedBranches: [{ branch: 'agent/extra', head: 'abcdef0123456789abcdef0123456789abcdef01' }] });
     const { restorer, target, lookup } = setup(fixture, { records: [saved] });
 
@@ -192,6 +193,7 @@ describe('C3 wake after removal: re-clone the saved branch before the next turn'
     const notice = restorer.noticeFor(outcome)!;
     expect(notice).toContain('sulla/wip/feature');
     expect(notice).toContain(`repo -> sulla/wip/feature @ ${ fixture.wipCommit.slice(0, 12) }`);
+    expect(notice).toContain('repo: agent/extra');
     expect(notice).toContain('agent/extra @ abcdef012345');
     expect(notice).toContain('from agent/feature');
     expect(notice).not.toContain('Automatic workspace restore failed');
