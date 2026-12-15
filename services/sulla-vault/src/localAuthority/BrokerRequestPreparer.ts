@@ -129,7 +129,6 @@ export class BrokerRequestPreparer {
     let body: unknown = input.bodyEncoding === 'base64' && typeof input.body === 'string'
       ? Buffer.from(input.body, 'base64')
       : input.body;
-    const injectedCredentialValues: string[] | undefined = input.authenticatedRoute === 'generic-integration-proxy' ? [] : undefined;
     for (const injection of input.injections) {
       const value = BrokerCredentialFields.credentialField(plaintext, injection.field) ??
         (input.operation.startsWith('sulla-cloud.') && injection.field === 'api_token'
@@ -145,12 +144,6 @@ export class BrokerRequestPreparer {
         : injection.scheme === 'BasicClient'
           ? `Basic ${ Buffer.from(`${ basicClientId }:${ value }`).toString('base64') }`
         : injection.scheme && injection.scheme !== 'raw' ? `${ injection.scheme } ${ value }` : value;
-      if (injectedCredentialValues) {
-        injectedCredentialValues.push(value);
-        if (typeof basicClientId === 'string') injectedCredentialValues.push(basicClientId);
-        injectedCredentialValues.push(injected);
-        if (injected.startsWith('Basic ')) injectedCredentialValues.push(injected.slice('Basic '.length));
-      }
       if (injection.target === 'header') {
         if (!/^[A-Za-z0-9-]+$/.test(injection.name)) throw new LocalVaultError('invalid_injection', 400, 'Invalid header injection name');
         for (const name of Object.keys(headers)) if (name.toLowerCase() === injection.name.toLowerCase()) delete headers[name];
@@ -196,7 +189,6 @@ export class BrokerRequestPreparer {
       maxRequestBytes: Number.MAX_SAFE_INTEGER,
       item,
       plaintext,
-      ...(injectedCredentialValues ? { injectedCredentialValues } : {}),
     };
   }
 

@@ -63,8 +63,6 @@ export interface BrokerInjection {
 export interface BrokerExecuteRequest {
   claims:        BrokerClaims;
   operation:     string;
-  /** Set only by the authenticated Desktop generic integration-proxy route; never copied from caller input. */
-  authenticatedRoute?: 'generic-integration-proxy';
   ref:           BrokerCredentialRef;
   url:           string;
   method:        string;

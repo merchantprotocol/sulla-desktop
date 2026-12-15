@@ -33,7 +33,7 @@ import { githubRepositoryFromArgs, scopeToolExecutionContext, scopeToolExecution
 import { AgentMailLaneSelector } from '@pkg/agent/tools/mail/AgentMailLaneSelector';
 import { getWebSocketClientService, type WebSocketMessage } from '@pkg/agent/services/WebSocketClientService';
 import type { ToolResult as AgentToolResult } from '@pkg/agent/types';
-import { deriveCapabilitySigningKey, issueCapabilityToken, scopeAllows, verifyCapabilityToken } from '@pkg/runtime/capabilityToken';
+import { deriveCapabilitySigningKey, issueCapabilityToken, verifyCapabilityToken } from '@pkg/runtime/capabilityToken';
 import { toolRequestRejectionStatus } from '@pkg/runtime/desktopExecutor';
 import paths from '@pkg/utils/paths';
 
@@ -430,14 +430,6 @@ export class ChatCompletionsServer {
           } else if (req.path === '/v1/tools/help' || req.path.startsWith('/v1/tools/help/')) {
             await verifyCapabilityToken(token, deriveCapabilitySigningKey(this.apiToken));
             valid = true;
-          } else {
-            const proxy = /^\/v1\/proxy\/[^/]+\/([^/]+)$/.exec(req.path);
-            if (proxy && decodeURIComponent(proxy[1]) !== 'clerk') {
-              await verifyCapabilityToken(token, deriveCapabilitySigningKey(this.apiToken), {
-                category: 'integration_proxy', tool: 'request',
-              });
-              valid = true;
-            }
           }
         } catch { /* invalid capability */ }
       }
@@ -538,24 +530,6 @@ export class ChatCompletionsServer {
       // the budget actually handed to the worker, not merely the request hint.
       let deadlineMs = requestedDeadlineMs;
       try {
-        if (category === 'integration_proxy' && requested === 'request') {
-          const proxy = args && typeof args === 'object' && !Array.isArray(args) ? args as Record<string, unknown> : {};
-          const accountId = typeof proxy.accountId === 'string' ? proxy.accountId : '';
-          const slug = typeof proxy.slug === 'string' ? proxy.slug : '';
-          const proxyRequest = proxy.request;
-          if (!/^[A-Za-z0-9._-]{1,128}$/.test(accountId) || !/^[A-Za-z0-9._-]{1,128}$/.test(slug) || slug === 'clerk' ||
-              !proxyRequest || typeof proxyRequest !== 'object' || Array.isArray(proxyRequest)) {
-            return reply.send(400, { success: false, status: 400, error: { code: 'invalid_proxy_request', message: 'Proxy target or request is invalid' } });
-          }
-          const callerContext = ctx as ToolExecutionContext | undefined;
-          if (!callerContext?.agent_id || !callerContext.pod_id ||
-              callerContext.credential_scope?.integration_id !== slug || callerContext.credential_scope?.account_id !== accountId ||
-              !scopeAllows(callerContext.scopes, 'integration_proxy', 'request')) {
-            return reply.send(403, { success: false, status: 403, error: { code: 'credential_scope', message: 'Proxy dispatch requires a verified caller scoped to this integration account' } });
-          }
-          const signal = AbortSignal.any([call.callerSignal, AbortSignal.timeout(deadlineMs)]);
-          return await this.handleProxyCall(req, res, callerContext, { accountId, slug, body: proxyRequest, signal });
-        }
         const { toolRegistry } = await import('@pkg/agent/tools/registry');
         // The registry returns `any`; typing the BaseTool it builds lets run() infer ToolResult.
         const worker: BaseTool = await toolRegistry.createToolForCategory(category, requested);
@@ -1415,35 +1389,6 @@ export class ChatCompletionsServer {
     return new ClerkApiRoute(createDesktopClerkClient, (request, name, signal) => callerResolver.resolve(request, name, signal));
   }
 
-  private async resolveIntegrationProxyCaller(req: Request, requestId: string): Promise<ToolExecutionContext> {
-    const { sessionToken, bearer } = new ChatToolRequestSecurity(req);
-    const session = sessionToken ? getMCPServerHost().getToolSession(sessionToken) : null;
-    const sessionContext = session?.executionContext;
-    if (!session || !sessionContext || session.expiresAt <= Date.now() || sessionContext.exp * 1_000 <= Date.now()) {
-      throw new Error('Generic integration proxy requires a live authenticated tool session');
-    }
-
-    if (!scopeAllows(sessionContext.scopes, 'integration_proxy', 'request')) {
-      throw new Error('This tool session is not authorized for generic integration proxy calls');
-    }
-
-    if (bearer === this.apiToken) {
-      return { ...sessionContext, request_id: requestId };
-    }
-    if (!bearer || !this.apiToken) throw new Error('Generic integration proxy requires an authenticated caller capability');
-
-    const claims = await verifyCapabilityToken(bearer, deriveCapabilitySigningKey(this.apiToken), {
-      category: 'integration_proxy', tool: 'request',
-    });
-    if (claims.iss !== 'sulla-desktop' || (claims.tool_session_generation !== undefined &&
-        claims.tool_session_generation !== sessionContext.jti)) {
-      throw new Error('Proxy capability is not bound to this live tool session');
-    }
-    const caller = { ...claims, request_id: requestId };
-    assertSameExecutionIdentity(sessionContext, caller);
-    return caller;
-  }
-
   private async handleIntegrationCall(req: Request, res: Response) {
     const accountId = String(req.params.accountId);
     const slug = String(req.params.slug);
@@ -1904,52 +1849,6 @@ export class ChatCompletionsServer {
   // ── Proxy pass-through handler ─────────────────────────────────
 
   /**
-   * Parse the configured account destination and accept only an origin-relative
-   * path. The configured base path is preserved for existing account URLs, but
-   * caller input can never select another origin before credentials are used.
-   */
-  private parseIntegrationProxyDestination(
-    configuredBaseUrl: string,
-    requestPath: string,
-    query?: Record<string, unknown>,
-  ): URL {
-    if (configuredBaseUrl.trim() !== configuredBaseUrl) throw new Error('Invalid configured integration destination');
-
-    const configured = new URL(configuredBaseUrl);
-    if (!['http:', 'https:'].includes(configured.protocol) || !configured.hostname || configured.username || configured.password || configured.search || configured.hash) {
-      throw new Error('Invalid configured integration destination');
-    }
-
-    if (!requestPath.startsWith('/') || requestPath.startsWith('//') || requestPath.includes('\\') ||
-        /[\u0000-\u0020\u007f]/.test(requestPath) || requestPath.includes('#')) {
-      throw new Error('Proxy path must be relative to the configured integration origin');
-    }
-
-    const configuredOrigin = configured.origin;
-    const relativeDestination = new URL(requestPath, configuredOrigin);
-    if (relativeDestination.origin !== configuredOrigin || relativeDestination.username || relativeDestination.password || relativeDestination.hash) {
-      throw new Error('Proxy path escaped the configured integration origin');
-    }
-
-    // Treat the caller value strictly as a slash-form path, never as a URL to
-    // concatenate with the configured base. Keep the configured path prefix
-    // while taking query syntax only from the parsed relative URL.
-    const destination = new URL(configured.href);
-    const configuredPath = configured.pathname.replace(/\/+$/, '');
-    destination.pathname = `${ configuredPath }${ relativeDestination.pathname }`;
-    destination.search = relativeDestination.search;
-    if (query) {
-      for (const [key, value] of Object.entries(query)) {
-        if (value != null) destination.searchParams.set(key, String(value));
-      }
-    }
-    if (destination.origin !== configuredOrigin || destination.username || destination.password || destination.hash) {
-      throw new Error('Proxy destination does not match the configured integration origin');
-    }
-    return destination;
-  }
-
-  /**
    * Transparent proxy: resolves credentials from the vault for the given
    * accountId + integration slug, injects auth headers, forwards the request
    * to the upstream API, and returns the raw response.
@@ -1958,54 +1857,21 @@ export class ChatCompletionsServer {
    *
    * The model never sees credentials — they are injected at this layer.
    */
-  private async handleProxyCall(
-    req: Request,
-    res: Response,
-    forwardedContext?: ToolExecutionContext,
-    dispatch?: { accountId: string; slug: string; body: unknown; signal?: AbortSignal },
-  ) {
-    const accountId = dispatch?.accountId ?? String(req.params.accountId);
-    const slug = dispatch?.slug ?? String(req.params.slug);
+  private async handleProxyCall(req: Request, res: Response) {
+    const accountId = String(req.params.accountId);
+    const slug = String(req.params.slug);
     if (slug === 'clerk') return this.clerkRoute().handle(req, res);
 
-    if (!/^[A-Za-z0-9._-]{1,128}$/.test(accountId) || !/^[A-Za-z0-9._-]{1,128}$/.test(slug)) {
-      return res.status(400).json({ success: false, status: 400, error: 'Proxy account and integration identifiers are invalid' });
-    }
-    const requestBody = dispatch?.body ?? req.body;
-    if (!requestBody || typeof requestBody !== 'object' || Array.isArray(requestBody)) {
-      return res.status(400).json({ success: false, status: 400, error: 'Proxy request must be a JSON object' });
-    }
-    const requestId = req.header('X-Request-Id') ?? req.header('X-Sulla-Request-Id') ?? forwardedContext?.request_id ?? crypto.randomUUID();
-    let executionContext: ToolExecutionContext;
-    try {
-      executionContext = forwardedContext ?? await this.resolveIntegrationProxyCaller(req, requestId);
-      const currentScope = executionContext.credential_scope;
-      if (!executionContext.agent_id?.trim() || !executionContext.pod_id?.trim() ||
-          (currentScope && (
-            (currentScope.integration_id !== undefined && currentScope.integration_id !== slug) ||
-            (currentScope.account_id !== undefined && currentScope.account_id !== accountId) ||
-            currentScope.item_id !== undefined || currentScope.repository !== undefined
-          )) || !scopeAllows(executionContext.scopes, 'integration_proxy', 'request')) {
-        throw new Error('Proxy target is outside the authenticated caller credential scope');
-      }
-      executionContext = await scopeToolExecutionContextToAccount(executionContext, slug, accountId);
-    } catch (error) {
-      return res.status(403).json({ success: false, status: 403, error: error instanceof Error ? error.message : 'Generic integration proxy caller is not authorized' });
-    }
-
-    const proxyRequest = requestBody as Record<string, unknown>;
-    const method = typeof proxyRequest.method === 'string' ? proxyRequest.method : 'GET';
-    const reqPath = typeof proxyRequest.path === 'string' ? proxyRequest.path : undefined;
-    const body = proxyRequest.body;
-    const query = proxyRequest.query && typeof proxyRequest.query === 'object' && !Array.isArray(proxyRequest.query)
-      ? proxyRequest.query as Record<string, unknown>
-      : undefined;
-    const extraHeaders = proxyRequest.headers && typeof proxyRequest.headers === 'object' && !Array.isArray(proxyRequest.headers)
-      ? proxyRequest.headers as Record<string, string>
-      : undefined;
+    const {
+      method = 'GET',
+      path: reqPath,
+      body,
+      query,
+      headers: extraHeaders,
+    } = req.body || {};
 
     if (!reqPath) {
-      return res.status(400).json({ success: false, status: 400, error: 'Missing required field "path" (e.g. "/rest/companies", "/graphql")' });
+      return res.status(400).json({ success: false, error: 'Missing required field "path" (e.g. "/rest/companies", "/graphql")' });
     }
 
     try {
@@ -2021,29 +1887,24 @@ export class ChatCompletionsServer {
       if (!resolvedBaseUrl) {
         return res.status(400).json({
           success: false,
-          status: 400,
           error:   `No base_url configured for integration "${ slug }" account "${ accountId }". Set it via Settings → Integrations.`,
         });
       }
-      // Parse and pin the configured origin before any direct fetch or broker dispatch.
-      let url: URL;
-      try {
-        url = this.parseIntegrationProxyDestination(resolvedBaseUrl, reqPath, query);
-      } catch {
-        return res.status(400).json({ success: false, status: 400, error: 'Proxy destination or path is invalid' });
-      }
+      const baseUrl = resolvedBaseUrl.replace(/\/+$/, '');
 
-      // Caller-selected authority headers must not override the configured destination.
-      const callerHeaders = Object.fromEntries(Object.entries(extraHeaders ?? {}).filter(([name]) => {
-        const normalized = name.toLowerCase();
-        return normalized !== 'host' && normalized !== ':authority';
-      }));
+      // Build the target URL
+      const url = new URL(baseUrl + reqPath);
+      if (query && typeof query === 'object') {
+        for (const [k, v] of Object.entries(query)) {
+          if (v != null) url.searchParams.set(k, String(v));
+        }
+      }
 
       // Build headers — inject auth credentials without exposing them
       const headers: Record<string, string> = {
         'Content-Type':  'application/json',
         Accept:          'application/json',
-        ...callerHeaders,
+        ...extraHeaders,
       };
 
       // Grok's subscription proxy 426s any request that lacks the grok-cli
@@ -2074,30 +1935,21 @@ export class ChatCompletionsServer {
           } else if (auth?.api_key_fallback?.enabled) {
             injections.push({ field: 'api_key', target: 'query', name: auth.api_key_fallback.param_name, scheme: 'raw' });
           }
-          const signal = dispatch?.signal ?? AbortSignal.timeout(60_000);
           const ctx = await configuredVaultBrokerProvider.issueLocalBrokerContext({
-            agentId: executionContext.agent_id, podId: executionContext.pod_id,
-            credentialScope: executionContext.credential_scope!,
-            requestId,
-            threadId: executionContext.thread_id,
-            jobId: executionContext.job_id,
-            workflowExecutionId: executionContext.workflow_execution_id,
-            orgId: executionContext.org_id,
-            signal,
+            agentId: 'desktop-proxy-api', podId: 'desktop-main',
+            credentialScope: { integration_id: slug, account_id: accountId },
+            requestId: req.header('X-Request-Id') ?? crypto.randomUUID(),
+            signal: AbortSignal.timeout(60_000),
           });
           if (!injections.length) {
             const direct = await fetch(url, {
-              method: method.toUpperCase(), headers, redirect: 'manual',
+              method: method.toUpperCase(), headers,
               body: body && ['POST', 'PUT', 'PATCH'].includes(method.toUpperCase()) ? JSON.stringify(body) : undefined,
-              signal,
             });
             const result = await direct.json().catch(() => null);
             return res.status(direct.status).json({ success: direct.ok, status: direct.status, result });
           }
           const forwarded = await broker.execute(broker.requestFor(ctx, {
-            // This marker is set only after resolveIntegrationProxyCaller and the exact account-scope checks above.
-            // Never copy a route marker from the caller's proxyRequest body.
-            authenticatedRoute: 'generic-integration-proxy',
             operation: slug === 'slack' ? 'slack.web-api' : 'catalog.http',
             ref:       { integrationId: slug, accountId },
             url:       url.toString(),
@@ -2106,19 +1958,16 @@ export class ChatCompletionsServer {
             body,
             injections,
             responseType: 'json',
-          }), signal);
-          // Upstream response headers are intentionally not relayed to the agent.
+          }));
           return res.status(forwarded.status).json({ success: forwarded.status < 400, status: forwarded.status, result: forwarded.body });
         } catch (error) {
           const message = error instanceof Error ? error.message : 'Credential broker failed';
-          return res.status(403).json({ success: false, status: 403, error: message });
+          return res.status(403).json({ success: false, error: message });
         }
       }
 
-      // The new container dispatcher must not reach the legacy path, which injects
-      // outside Vault and cannot scrub Vault-injected values from the response.
-      if (dispatch || usesContainerVaultAuthority()) {
-        return res.status(503).json({ success: false, status: 503, error: 'Vault broker service identity is not configured' });
+      if (usesContainerVaultAuthority()) {
+        return res.status(503).json({ success: false, error: 'Vault broker service identity is not configured' });
       }
 
       // Resolve auth — skip if caller already provided an Authorization header
@@ -2171,7 +2020,6 @@ export class ChatCompletionsServer {
       const fetchInit: RequestInit = {
         method: method.toUpperCase(),
         headers,
-        redirect: 'manual',
       };
 
       if (body && ['POST', 'PUT', 'PATCH'].includes(method.toUpperCase())) {
@@ -2197,7 +2045,7 @@ export class ChatCompletionsServer {
       });
     } catch (error: any) {
       console.error(`[Proxy] ${ slug } failed:`, error);
-      res.status(500).json({ success: false, status: 500, error: error.message || 'Proxy call failed' });
+      res.status(500).json({ success: false, error: error.message || 'Proxy call failed' });
     }
   }
 

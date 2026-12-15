@@ -9,7 +9,6 @@ import type { IncomingMessage } from 'node:http';
 import { validateVaultItemProxy, type VaultItemPlaintext } from '@sulla/vault-crypto';
 
 import { AgentPolicyGate } from './AgentPolicyGate.js';
-import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { ClerkAuthority } from './ClerkAuthority.js';
 import { LocalAuthorityCrypto } from './LocalAuthorityCrypto.js';
 import { APPROVAL_TTL_MS, BROKER_IDENTIFIER_PATTERN, UUID_PATTERN } from './LocalAuthorityLimits.js';
@@ -19,7 +18,7 @@ import type { CallTimeline } from '../observability/CallTimeline.js';
 
 import type { BrokerCredentialRef, BrokerExecuteRequest, BrokerExecuteResponse, BrokerItemListResponse } from '../contracts.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
-import type { BrokerStreamSink, ItemRow, PreparedBrokerRequest } from './LocalAuthorityTypes.js';
+import type { BrokerStreamSink, ItemRow } from './LocalAuthorityTypes.js';
 
 /**
  * The broker's HTTP entry points: one-shot and streamed execution, OAuth token mutations
@@ -65,10 +64,9 @@ export class BrokerExecutionService {
         input.responseType ?? 'json', prepared.generation, prepared.maxRequestBytes, timeline, signal,
       );
       signal?.throwIfAborted();
-      const safeResult = this.redactInjectedCredentialEcho(input, prepared, result);
       if (prepared.item) await this.host.parts.brokerAudit.audit(input, prepared.item, false, null);
       signal?.throwIfAborted();
-      return safeResult;
+      return result;
     } catch (error) {
       timeline?.fail(error);
       if (error instanceof LocalVaultError && error !== signal?.reason) await this.host.parts.brokerAudit.auditBrokerDenial(input, error.code);
@@ -195,46 +193,6 @@ export class BrokerExecutionService {
         pod_id: input.claims?.pod_id || serviceId || 'desktop-main',
       },
     };
-  }
-
-  /**
-   * Scrub only buffered responses explicitly marked by the authenticated generic integration-proxy
-   * route. Other credential-backed operations keep their established response and body behavior.
-   */
-  private redactInjectedCredentialEcho(
-    input: BrokerExecuteRequest,
-    prepared: Pick<PreparedBrokerRequest, 'injectedCredentialValues'>,
-    response: BrokerExecuteResponse,
-  ): BrokerExecuteResponse {
-    if (input.authenticatedRoute !== 'generic-integration-proxy' || input.injections.length === 0) return response;
-
-    try {
-      const secrets = prepared.injectedCredentialValues ?? [];
-      if (secrets.length === 0) throw new Error();
-      return { ...response, body: this.redactBufferedBody(response.body, input.responseType ?? 'json', [...secrets]) };
-    } catch {
-      // Never attach upstream or credential values to the error or logs.
-      throw new LocalVaultError('invalid_upstream_response', 502, 'Broker response could not be safely redacted');
-    }
-  }
-
-  private redactBufferedBody(
-    body: unknown,
-    responseType: NonNullable<BrokerExecuteRequest['responseType']>,
-    secrets: string[],
-  ): unknown {
-    if (responseType === 'base64') {
-      if (body === '') return body;
-      // Opaque bytes cannot be safely rewritten. Unmarked binary routes never enter this guard.
-      throw new Error();
-    }
-    if (responseType === 'text') {
-      if (typeof body !== 'string') throw new Error();
-      return BrokerCredentialFields.redactText(body, secrets);
-    }
-    if (responseType !== 'json') throw new Error();
-    if (typeof body === 'string') return BrokerCredentialFields.redactText(body, secrets);
-    return BrokerCredentialFields.redactStructuredJson(body, secrets);
   }
 
   /** Serialize token mutations per integration account (refresh tokens rotate). */
