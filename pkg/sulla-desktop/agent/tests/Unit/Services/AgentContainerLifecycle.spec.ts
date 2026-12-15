@@ -49,7 +49,7 @@ const RUNNING: AgentContainerJobState = { status: 'found', jobStatus: 'running',
 const SETTINGS: AgentContainerLifecycleSettings = {
   enabled: true,
   parkedSaveAfterMs: 60 * MIN,
-  finishedRetentionMs: 120 * MIN,
+  finishedRetentionMs: 60 * MIN,
   stoppedRemoveMs: 5 * MIN,
   lowDiskTriggerFreeBytes: 10 * GB,
   lowDiskTargetFreeBytes: 15 * GB,

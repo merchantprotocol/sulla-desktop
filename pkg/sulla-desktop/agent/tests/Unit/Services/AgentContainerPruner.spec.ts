@@ -5,6 +5,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { AgentContainerInventory, type AgentContainerInventoryPort } from '@pkg/main/agentContainerPrune/AgentContainerInventory';
+import { AgentContainerPruneConfig } from '@pkg/main/agentContainerPrune/AgentContainerPruneConfig';
 import { AgentContainerPruneEligibilityPolicy } from '@pkg/main/agentContainerPrune/AgentContainerPruneEligibilityPolicy';
 import { AgentContainerDiskUsageProbe } from '@pkg/main/agentContainerPrune/AgentContainerPruneDiskUsageProbe';
 import { DurableAgentContainerJobRegistry } from '@pkg/main/agentContainerPrune/AgentContainerPrunePersistence';
