@@ -315,7 +315,10 @@ export class ProviderQuotaGate {
         this.emit({ type: 'blocked', ...this.identity(entry), kind: entry.kind, untilMs: entry.untilMs, reason: this.formatter.reason(entry) });
       }
     }
-    this.afterChange();
+    // An empty first boot has nothing to persist. Still write when restoring
+    // or pruning entries, and when a pre-startup in-memory gate is adopted.
+    if (loaded.length || this.entries.size) this.afterChange();
+    else this.schedule();
   }
 
   private start(
