@@ -827,8 +827,11 @@ export class InternalTabViewManager {
     this.owners.add(owner.id);
     // A shell overlay belongs to the shell document that raised it. When the shell reloads or
     // crashes, drop it; the new shell re-sends the current overlay state before chrome-ready.
-    owner.webContents.on('did-start-navigation', (_event: unknown, _url: string, isInPlace: boolean, isMainFrame: boolean) => {
-      if (isMainFrame && !isInPlace) this.shellOverlayOwners.delete(owner.id);
+    // Electron 25+ puts the frame details on the event; the positional arguments are deprecated.
+    owner.webContents.on('did-start-navigation', (details: { isMainFrame?: boolean; isSameDocument?: boolean }, _url?: string, isInPlace?: boolean, isMainFrame?: boolean) => {
+      const mainFrame = details?.isMainFrame ?? isMainFrame;
+      const sameDocument = details?.isSameDocument ?? isInPlace;
+      if (mainFrame && !sameDocument) this.shellOverlayOwners.delete(owner.id);
     });
     owner.webContents.on('render-process-gone', () => this.shellOverlayOwners.delete(owner.id));
     owner.once('closed', () => {
