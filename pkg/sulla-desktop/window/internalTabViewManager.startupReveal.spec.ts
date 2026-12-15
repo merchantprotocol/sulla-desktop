@@ -36,6 +36,7 @@ vi.mock('electron', () => ({
   },
 }));
 
+import { ChatViewRepainter } from './ChatViewRepainter';
 import { InternalTabViewManager } from './internalTabViewManager';
 
 import Logging from '@pkg/utils/logging';
@@ -55,7 +56,29 @@ const ownerWindow = (id: number) => {
     close: () => closedListeners.forEach(listener => listener()),
   };
 };
-const manager = () => new (InternalTabViewManager as any)() as any;
+/** Holds ChatViewRepainter's next-tick callbacks until the test runs them. */
+class ManualTick {
+  private readonly queue: (() => void)[] = [];
+  readonly schedule = (callback: () => void): void => { this.queue.push(callback); };
+  get pending(): number { return this.queue.length; }
+  flush(): void { this.queue.splice(0).forEach(callback => callback()); }
+}
+let tick: ManualTick;
+const manager = () => new (InternalTabViewManager as any)({ chatViewRepainter: new ChatViewRepainter(tick.schedule) }) as any;
+/** The view's attach, bounds, repaint and visibility calls from its latest attach onward, in call order. */
+const paintTimeline = (owner: any, view: any): string[] => {
+  const attachedAt = owner.contentView.addChildView.mock.invocationCallOrder.at(-1) ?? 0;
+  const events: [number, string][] = [
+    [attachedAt, 'attach'],
+    ...view.setBounds.mock.calls.map((call: any[], index: number) => [view.setBounds.mock.invocationCallOrder[index], `bounds:${ call[0].width }`]),
+    ...view.webContents.invalidate.mock.invocationCallOrder.map((order: number) => [order, 'invalidate']),
+    ...view.webContents.send.mock.calls.flatMap((call: any[], index: number) => (call[0] === 'internal-tab-view:visibility'
+      ? [[view.webContents.send.mock.invocationCallOrder[index], `visible:${ call[1] }`]]
+      : [])),
+  ];
+
+  return events.filter(([order]) => order >= attachedAt).sort(([a], [b]) => a - b).map(([, label]) => label);
+};
 const visibilitySignals = (view: any, visible: boolean) => view.webContents.send.mock.calls
   .filter((call: any[]) => call[0] === 'internal-tab-view:visibility' && call[1] === visible).length;
 
@@ -66,6 +89,7 @@ describe('InternalTabViewManager · startup-restored tab reveal', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     vi.setSystemTime(LAUNCH);
+    tick = new ManualTick();
     info = vi.spyOn(Logging.sulla, 'info').mockImplementation(() => undefined as any);
     warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
   });
@@ -98,7 +122,9 @@ describe('InternalTabViewManager · startup-restored tab reveal', () => {
     vi.advanceTimersByTime(3_000 - 444);
     expect(instance.tabs.get(CHAT.id).attached).toBe(true);
     expect(owner.contentView.addChildView).toHaveBeenCalledWith(view);
-    expect(view.webContents.invalidate).toHaveBeenCalled();
+    // Loaded while detached: nudged bounds now, true bounds + repaint on the next tick.
+    tick.flush();
+    expect(paintTimeline(owner, view)).toEqual(['attach', 'bounds:799', 'bounds:800', 'invalidate', 'visible:true']);
 
     vi.advanceTimersByTime(15_000);
     const [line] = tabOpenLines().filter(entry => entry.tabId === CHAT.id);
@@ -120,7 +146,12 @@ describe('InternalTabViewManager · startup-restored tab reveal', () => {
 
     expect(instance.tabs.get(CHAT.id).attached).toBe(true);
     expect(owner.contentView.addChildView).toHaveBeenCalledOnce();
+    // The same-task invalidate can be a no-op before macOS embeds the surface; it waits a tick.
+    expect(view.webContents.invalidate).not.toHaveBeenCalled();
+    expect(tick.pending).toBe(1);
+    tick.flush();
     expect(view.webContents.invalidate).toHaveBeenCalledOnce();
+    expect(paintTimeline(owner, view)).toEqual(['attach', 'bounds:799', 'bounds:800', 'invalidate', 'visible:true']);
     expect(visibilitySignals(view, true)).toBeGreaterThanOrEqual(1);
     expect(instance.tabOpenTelemetry.opens.get(CHAT.id).marks.attached).toBe(LAUNCH + 70);
   });
@@ -204,7 +235,10 @@ describe('InternalTabViewManager · startup-restored tab reveal', () => {
       expect(chat.attached).toBe(true);
       expect(instance.tabs.get('hidden').attached).toBe(false);
       expect(instance.tabs.get('crashed').attached).toBe(false);
+      expect(chat.view.webContents.invalidate.mock.calls.length).toBe(invalidatesBefore);
+      tick.flush();
       expect(chat.view.webContents.invalidate.mock.calls.length).toBe(invalidatesBefore + 1);
+      expect(paintTimeline(owner, chat.view)).toEqual(['attach', 'bounds:799', 'bounds:800', 'invalidate', 'visible:true']);
       expect(visibilitySignals(chat.view, true)).toBeGreaterThanOrEqual(1);
     });
 
