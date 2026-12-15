@@ -542,11 +542,10 @@ export async function stopAgentContainer(
       if (!runtime.stop) throw new Error('Container runtime does not support stopping retained worker containers');
       await runtime.stop(id, 5);
     } else if (state.Status === 'created') {
-      // A create-success/start-failure still needs FinishedAt for retention;
-      // starting it without attaching sends no prompt, then stop it at once.
-      if (!runtime.stop) throw new Error('Container runtime does not support stopping retained worker containers');
-      await runtime.start(id);
-      await runtime.stop(id, 5);
+      // A created container has never run, and workspace recovery only selects
+      // exited containers. Remove it without booting it; the guest adapter's
+      // non-forced `docker rm` preserves bind workspaces and anonymous volumes.
+      await runtime.remove(id, false);
     }
   } finally {
     liveAgentContainerNames.delete(name);
@@ -1411,6 +1410,9 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
  * into this lifecycle; non-CLI providers retain their canonical transport.
  */
 export async function createAgentContainerLifecycle(run: AgentContainerLifecycleRun): Promise<AgentContainerLifecycle> {
+  const launchSignal = run.signal ?? run.state.metadata.options?.abort?.signal;
+  const startAdmission = new AgentContainerStartAdmission(getWakeAdmission());
+  await startAdmission.waitForMemoryReadiness(launchSignal);
   const cliSettings = providerCliContainerSettings(run.providerCliSnapshot);
   const { image, version } = await ensureAgentImage().catch((error) => {
     throw new AgentLaunchError('Sulla is still loading its assistant', true, (error as Error)?.message ?? String(error));
@@ -1420,7 +1422,6 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     throw new AgentLaunchError('Sulla is still starting its tools', true, (error as Error)?.message ?? String(error));
   });
   log.info('[AgentContainer] Host relay ready');
-  const launchSignal = run.signal ?? run.state.metadata.options?.abort?.signal;
   await waitForDiskFloor(launchSignal, message => log.warn(`[AgentContainer] ${ message }`), {
     execGuest: (args, signal) => guestExec(args, undefined, signal).then(result => result.stdout),
   });
@@ -1750,7 +1751,6 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       phase('filesActor', () => registerSullaFilesActor(containerId!, agentId, run.jobId)),
       phase('network', () => connectServiceNetwork(containerName)),
     ]);
-    const startAdmission = new AgentContainerStartAdmission(getWakeAdmission());
     const startWorker = () => phase('start', () => retryIdempotent(async() => {
       await startAdmission.admit(run.kind, run.state, launchSignal, () => retainedContainer
         ? workspaceRecovery.start(retainedContainer)
@@ -2044,9 +2044,11 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
 }
 
 export async function runAgentContainer(run: AgentContainerRun): Promise<AgentContainerResult> {
+  const launchSignal = run.signal ?? run.state.metadata.options?.abort?.signal;
+  const startAdmission = new AgentContainerStartAdmission(getWakeAdmission());
+  await startAdmission.waitForMemoryReadiness(launchSignal);
   const { image, version } = await ensureAgentImage();
   await ensureHostRelay(image);
-  const launchSignal = run.signal ?? run.state.metadata.options?.abort?.signal;
   const runtime = new GuestDockerRuntimeDriver();
   const workspacePolicy = new AgentContainerWorkspacePolicy();
   const workspaceRecovery = new AgentContainerWorkspaceRecovery(runtime);
@@ -2172,7 +2174,6 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
     const binding = { ...toolBinding, workspacePath };
     unregisterRuntime = registerAgentContainerRuntime(binding, version === '2' ? issuer : undefined);
     const workspaceSeedSource = !retainedContainer && !run.recoverExistingWorkspace ? run.workspacePath : undefined;
-    const startAdmission = new AgentContainerStartAdmission(getWakeAdmission());
     await workspaceSeeder.startWithSeed(
       startedContainerId, workspacePath, identity,
       async() => {
