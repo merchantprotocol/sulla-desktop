@@ -65,7 +65,7 @@ jobs:
           PGPASSWORD=synthetic-only createdb -h 127.0.0.1 -U postgres vault_low_budget
           node_modules/.bin/tsx --tsconfig services/sulla-vault/scripts/load/tsconfig.load.json \
             services/sulla-vault/scripts/load/test-load.ts \
-            --scenario load --body-shape codex --concurrency 1 --body-bytes 1024 --hold-seconds 1 --cancel 0 \
+            --scenario load --body-shape padded --concurrency 1 --body-bytes 1024 --hold-seconds 1 --cancel 0 \
             > artifacts/low-budget-memory-refusal.json
       - name: Candidate-only CPU profile without deliberate stall
         env:
