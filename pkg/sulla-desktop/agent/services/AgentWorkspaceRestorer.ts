@@ -15,6 +15,7 @@ import type {
   RestoredRepo,
   SavedWorkspaceBundleRef,
   SavedWorkspaceLookup,
+  WorkspaceRepoRestoreResult,
   WorkspaceBundleRestorer,
   WorkspaceGitStateReceiptReader,
   WorkspaceRepoCloner,
@@ -33,14 +34,15 @@ export interface AgentWorkspaceRestorerDependencies {
 }
 
 type RestoreStep =
-  | { kind: 'remote'; relativePath: string; request: RestoreRepoRequest }
-  | { kind: 'bundle'; relativePath: string; bundle: SavedWorkspaceBundleRef };
+  | { kind: 'remote'; relativePath: string; originalAbsolutePath?: string; savedSha: string; request: RestoreRepoRequest }
+  | { kind: 'bundle'; relativePath: string; originalAbsolutePath?: string; savedSha: string; bundle: SavedWorkspaceBundleRef };
 
 interface RestorePlan {
   source:            'record' | 'receipt';
   steps:             RestoreStep[];
   lostWork?:         LostWorkSummary;
   originalBranches?: Record<string, string>;
+  extraPushedBranches?: string[];
 }
 
 /**
@@ -78,29 +80,53 @@ export class AgentWorkspaceRestorer {
         throw new Error(`nothing restorable in the ${ plan.source }${ plan.lostWork?.skipped.length ? `: ${ plan.lostWork.skipped.join('; ') }` : '' }`);
       }
       const restored: RestoredRepo[] = [];
+      const repoResults: WorkspaceRepoRestoreResult[] = [];
       for (const step of plan.steps) {
         const remaining = this.restoreBudgetMs - elapsed();
-        if (remaining <= 0) throw new Error(`restore exceeded its ${ this.restoreBudgetMs }ms budget before ${ step.relativePath }`);
-        const absolutePath = this.resolve(target.workspaceRoot, step.relativePath);
         const repoStartedAt = this.now();
         try {
+          if (remaining <= 0) throw new Error(`restore exceeded its ${ this.restoreBudgetMs }ms budget before ${ step.relativePath }`);
+          const absolutePath = this.resolve(target.workspaceRoot, step);
           const repo = await this.runStep(target, step, absolutePath, remaining);
           restored.push(repo);
+          repoResults.push({
+            relativePath: step.relativePath,
+            branch:       this.branchFor(step),
+            sha:          step.savedSha,
+            status:       'restored',
+            restoredHead: repo.head,
+            remoteRelation: repo.remoteRelation,
+            source:       repo.source,
+          });
           this.dependencies.logger.info(`[WorkspaceRestore] ${ label } repo=${ repo.relativePath } branch=${ repo.branch } head=${ repo.head.slice(0, 12) } relation=${ repo.remoteRelation } source=${ repo.source ?? 'remote' } durationMs=${ this.now() - repoStartedAt }`);
         } catch (error) {
-          throw new Error(`${ step.relativePath } (${ this.describe(step) }): ${ this.message(error) }`);
+          const reason = this.message(error);
+          repoResults.push({ relativePath: step.relativePath, branch: this.branchFor(step), sha: step.savedSha, status: 'failed', reason });
+          this.dependencies.logger.warn(`[WorkspaceRestore] ${ label } repo=${ step.relativePath } (${ this.describe(step) }) failed: ${ reason }`);
         }
       }
-      if (plan.source === 'record') {
+      const failures = repoResults.filter(repo => repo.status === 'failed');
+      if (!restored.length) {
+        const reason = failures.length
+          ? failures.map(repo => `${ repo.relativePath } (${ repo.branch } @ ${ repo.sha.slice(0, 12) }): ${ repo.reason }`).join('; ')
+          : `nothing restorable in the ${ plan.source }`;
+        this.dependencies.logger.warn(`[WorkspaceRestore] ${ label } restore failed durationMs=${ elapsed() }: ${ reason }`);
+        return {
+          status: 'failed', reason, durationMs: elapsed(), repoResults,
+          ...(plan.extraPushedBranches?.length ? { extraPushedBranches: plan.extraPushedBranches } : {}),
+        };
+      }
+      if (plan.source === 'record' && !failures.length) {
         await this.dependencies.lookup.markRestored(target.persistenceHash).catch(error => {
           this.dependencies.logger.warn(`[WorkspaceRestore] ${ label } restored but could not mark the record restored: ${ this.message(error) }`);
         });
       }
-      this.dependencies.logger.info(`[WorkspaceRestore] ${ label } restored source=${ plan.source } repos=${ restored.length } durationMs=${ elapsed() } dependencyInstall=none`);
+      this.dependencies.logger.info(`[WorkspaceRestore] ${ label } restored source=${ plan.source } repos=${ restored.length } failedRepos=${ failures.length } durationMs=${ elapsed() } dependencyInstall=none`);
       return {
-        status: 'restored', source: plan.source, repos: restored, durationMs: elapsed(),
+        status: 'restored', source: plan.source, repos: restored, repoResults, durationMs: elapsed(),
         ...(plan.lostWork ? { lostWork: plan.lostWork } : {}),
         ...(plan.originalBranches ? { originalBranches: plan.originalBranches } : {}),
+        ...(plan.extraPushedBranches?.length ? { extraPushedBranches: plan.extraPushedBranches } : {}),
       };
     } catch (error) {
       const reason = this.message(error);
@@ -128,14 +154,7 @@ export class AgentWorkspaceRestorer {
   noticeFor(outcome: AgentWorkspaceRestoreOutcome): string | undefined {
     switch (outcome.status) {
     case 'restored': {
-      const repos = outcome.repos.map(repo => {
-        const original = outcome.originalBranches?.[repo.relativePath];
-        return `${ repo.relativePath } on ${ repo.branch } at ${ repo.head.slice(0, 12) }${
-          original ? ` (your work was saved here from ${ original })` : '' }${
-          repo.source === 'bundle' ? ' (from a local bundle: this work was never pushed, so push it when you can)' : '' }${
-          repo.remoteRelation === 'advanced' ? ' (the remote branch had newer commits; checked out its tip)'
-            : repo.remoteRelation === 'diverged' ? ' (the remote branch was rewritten; your saved commit is checked out and differs from origin)' : '' }`;
-      }).join('; ');
+      const repos = outcome.repoResults.map(repo => this.repoNotice(repo, outcome.originalBranches)).join('; ');
       const lost = outcome.lostWork;
       const lostText = lost && (lost.dirtyFiles > 0 || lost.unpushedCommits > 0 || lost.skipped.length)
         ? ` Work that was never pushed is lost: ${ lost.unpushedCommits } unpushed commit(s) and ${ lost.dirtyFiles } uncommitted file(s)${
@@ -143,12 +162,12 @@ export class AgentWorkspaceRestorer {
         : '';
       return `Your container was removed while you waited, and your workspace was re-cloned automatically from GitHub: ${ repos }. ` +
         `${ outcome.source === 'record' ? 'Any WIP commit is kept as a normal commit. ' : '' }` +
-        `Installed dependencies and build output were not restored; reinstall them if you need them.${ lostText }`;
+        `Installed dependencies and build output were not restored; reinstall them if you need them.${ lostText }${ this.extraBranchesNotice(outcome.extraPushedBranches) }`;
     }
     case 'no-record':
       return AgentWorkspaceRestorer.UNAVAILABLE_NOTICE;
     case 'failed':
-      return `Automatic workspace restore failed: ${ outcome.reason }. ${ AgentWorkspaceRestorer.UNAVAILABLE_NOTICE }`;
+      return `Automatic workspace restore failed: ${ outcome.reason }${ outcome.repoResults?.length ? `. Repositories: ${ outcome.repoResults.map(repo => this.repoNotice(repo)).join('; ') }` : '' }.${ this.extraBranchesNotice(outcome.extraPushedBranches) } ${ AgentWorkspaceRestorer.UNAVAILABLE_NOTICE }`;
     }
   }
 
@@ -162,16 +181,22 @@ export class AgentWorkspaceRestorer {
       const originalBranches = Object.fromEntries([...record.repos, ...bundles]
         .filter(repo => repo.originalBranch && repo.originalBranch !== repo.branch)
         .map(repo => [repo.relativePath, repo.originalBranch!]));
+      const extraPushedBranches = this.extraPushedBranches(record);
       return {
         source: 'record',
         steps:  [
           ...record.repos.map((repo): RestoreStep => ({
-            kind: 'remote', relativePath: repo.relativePath,
+            kind: 'remote', relativePath: repo.relativePath, originalAbsolutePath: this.originalAbsolutePath(repo),
+            savedSha: (repo.wipCommit ?? repo.head).trim(),
             request: { relativePath: repo.relativePath, remoteUrl: repo.remoteUrl, branch: repo.branch, commit: (repo.wipCommit ?? repo.head).trim() },
           })),
-          ...bundles.map((bundle): RestoreStep => ({ kind: 'bundle', relativePath: bundle.relativePath, bundle })),
+          ...bundles.map((bundle): RestoreStep => ({
+            kind: 'bundle', relativePath: bundle.relativePath, originalAbsolutePath: this.originalAbsolutePath(bundle),
+            savedSha: (bundle.wipCommit ?? bundle.head).trim(), bundle,
+          })),
         ],
         ...(Object.keys(originalBranches).length ? { originalBranches } : {}),
+        ...(extraPushedBranches.length ? { extraPushedBranches } : {}),
       };
     }
     const receipt = await this.dependencies.receipts.read(target.persistenceHash);
@@ -196,18 +221,84 @@ export class AgentWorkspaceRestorer {
         continue;
       }
       const relativePath = relative || '.';
-      steps.push({ kind: 'remote', relativePath, request: { relativePath, remoteUrl: repo.remoteUrl, branch: upstreamBranch } });
+      steps.push({ kind: 'remote', relativePath, savedSha: repo.head ?? '', request: { relativePath, remoteUrl: repo.remoteUrl, branch: upstreamBranch } });
     }
     return { source: 'receipt', steps, lostWork };
   }
 
-  private resolve(workspaceRoot: string, relativePath: string): string {
-    const relative = relativePath.trim();
+  private resolve(workspaceRoot: string, step: RestoreStep): string {
+    const relative = step.relativePath.trim();
     const normalized = path.posix.normalize(relative === '' ? '.' : relative);
     if (path.posix.isAbsolute(normalized) || normalized === '..' || normalized.startsWith('../')) {
-      throw new Error(`saved repository path ${ JSON.stringify(relativePath) } escapes the workspace`);
+      const original = step.originalAbsolutePath?.trim();
+      if (!original || !path.posix.isAbsolute(original)) {
+        throw new Error(`saved repository path ${ JSON.stringify(step.relativePath) } escapes the workspace and has no safe absolute path`);
+      }
+      const absolute = path.posix.resolve(original);
+      if (!['/home/sulla', '/tmp'].some(root => absolute.startsWith(`${ root }/`))) {
+        throw new Error(`saved repository path ${ JSON.stringify(step.relativePath) } escapes the workspace; original path is outside /home/sulla and /tmp`);
+      }
+      return absolute;
     }
     return normalized === '.' ? workspaceRoot : path.posix.join(workspaceRoot, normalized);
+  }
+
+  private branchFor(step: RestoreStep): string {
+    return step.kind === 'remote' ? step.request.branch : step.bundle.branch;
+  }
+
+  /** Read the optional save-record field defensively while the writer schema is evolving. */
+  private originalAbsolutePath(value: unknown): string | undefined {
+    if (!value || typeof value !== 'object') return undefined;
+    const record = value as Record<string, unknown>;
+    const candidate = record.absolutePath ?? record.originalPath;
+    return typeof candidate === 'string' ? candidate : undefined;
+  }
+
+  /** Read future pushed-branch metadata without assuming a particular writer representation. */
+  private extraPushedBranches(value: unknown): string[] {
+    if (!value || typeof value !== 'object') return [];
+    const record = value as Record<string, unknown>;
+    const raw = record.extraBranches ?? record.pushedBranches;
+    const formatted: string[] = [];
+    const append = (item: unknown, key?: string): void => {
+      if (typeof item === 'string') {
+        const branch = item.trim();
+        if (branch) formatted.push(key ? `${ key } @ ${ branch.slice(0, 12) }` : branch);
+        return;
+      }
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return;
+      const details = item as Record<string, unknown>;
+      const branchValue = [details.branch, details.name, details.ref].find(candidate => typeof candidate === 'string');
+      const branch = typeof branchValue === 'string' ? branchValue : key;
+      if (!branch?.trim()) return;
+      const shaValue = [details.sha, details.head, details.commit].find(candidate => typeof candidate === 'string');
+      const sha = typeof shaValue === 'string' ? shaValue.trim() : '';
+      formatted.push(`${ branch.trim() }${ sha ? ` @ ${ sha.slice(0, 12) }` : '' }`);
+    };
+    if (typeof raw === 'string') append(raw);
+    else if (Array.isArray(raw)) raw.forEach(item => append(item));
+    else if (raw && typeof raw === 'object') {
+      const details = raw as Record<string, unknown>;
+      if ([details.branch, details.name, details.ref].some(candidate => typeof candidate === 'string')) append(raw);
+      else Object.entries(details).forEach(([branch, item]) => append(item, branch));
+    }
+    return [...new Set(formatted)];
+  }
+
+  private repoNotice(repo: WorkspaceRepoRestoreResult, originalBranches?: Record<string, string>): string {
+    const base = `${ repo.relativePath } -> ${ repo.branch }${ repo.sha ? ` @ ${ repo.sha.slice(0, 12) }` : '' }`;
+    if (repo.status === 'failed') return `${ base } (restore failed: ${ repo.reason ?? 'unknown error' })`;
+    const original = originalBranches?.[repo.relativePath];
+    const relation = repo.remoteRelation === 'advanced' ? ' (the remote branch had newer commits; checked out its tip)'
+      : repo.remoteRelation === 'diverged' ? ' (the remote branch was rewritten or deleted; the saved commit is checked out)' : '';
+    const source = repo.source === 'bundle' ? ' (from a local bundle: this work was never pushed, so push it when you can)' : '';
+    const checkedOut = repo.restoredHead && repo.restoredHead !== repo.sha ? `; checked out ${ repo.restoredHead.slice(0, 12) }` : '';
+    return `${ base } (restored${ checkedOut })${ original ? ` (your work was saved here from ${ original })` : '' }${ source }${ relation }`;
+  }
+
+  private extraBranchesNotice(branches?: string[]): string {
+    return branches?.length ? ` Extra pushed branches: ${ branches.join(', ')}.` : '';
   }
 
   private message(error: unknown): string {

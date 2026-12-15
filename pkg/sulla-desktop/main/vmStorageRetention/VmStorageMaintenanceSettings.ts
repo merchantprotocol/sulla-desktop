@@ -116,7 +116,10 @@ export class VmStorageMaintenanceSettings {
   }
 
   /** Strict patch validation for writes. Throws on unknown keys or invalid values. */
-  static validatePatch(input: unknown): Partial<VmStorageMaintenanceSettingValues> {
+  static validatePatch(
+    input: unknown,
+    current: Partial<VmStorageMaintenanceSettingValues> = VM_STORAGE_MAINTENANCE_DEFAULTS,
+  ): Partial<VmStorageMaintenanceSettingValues> {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Storage maintenance settings must be an object.');
     const patch: Partial<VmStorageMaintenanceSettingValues> = {};
     const entries = Object.entries(input as Record<string, unknown>);
@@ -127,6 +130,13 @@ export class VmStorageMaintenanceSettings {
       const parsed = VmStorageMaintenanceSettings.parseField(field, raw);
       if (parsed === undefined) throw new Error(`Invalid value for ${ VM_STORAGE_MAINTENANCE_SETTING_KEYS[field] }`);
       (patch as Record<string, unknown>)[field] = parsed;
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'lowDiskTriggerFreeGb') || Object.prototype.hasOwnProperty.call(patch, 'lowDiskTargetFreeGb')) {
+      const trigger = patch.lowDiskTriggerFreeGb ?? current.lowDiskTriggerFreeGb ?? VM_STORAGE_MAINTENANCE_DEFAULTS.lowDiskTriggerFreeGb;
+      const target = patch.lowDiskTargetFreeGb ?? current.lowDiskTargetFreeGb ?? VM_STORAGE_MAINTENANCE_DEFAULTS.lowDiskTargetFreeGb;
+      if (target <= trigger) {
+        throw new Error('Invalid value for storage.lowDisk.targetFreeGb: must be greater than storage.lowDisk.triggerFreeGb.');
+      }
     }
     return patch;
   }

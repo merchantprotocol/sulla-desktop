@@ -14,6 +14,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { AgentWorkspaceBundleArchive, type AgentWorkspaceBundleTransferPort } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceBundleArchive';
 import { GitHubRemoteUrl } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceSaveSandbox';
+import { CONTAINER_GIT_CACHE_ROOT, VM_GIT_CACHE_ROOT } from '@pkg/agent/services/gitCache/GitCachePaths';
 import {
   AGENT_WORKSPACE_WIP_COMMIT_MESSAGE,
   AgentWorkspaceSaver,
@@ -285,7 +286,10 @@ describe('MUST-FIX 1: git never runs as VM root on the agent repo', () => {
     expect(flagValue(args, '--cap-drop')).toEqual(['ALL']);
     expect(flagValue(args, '--security-opt')).toEqual(['no-new-privileges']);
     expect(flagValue(args, '--user')).toEqual([OWNER]);
-    expect(flagValue(args, '--mount')).toEqual([`type=bind,src=${ fixture.upper },dst=/upper`]);
+    expect(flagValue(args, '--mount')).toEqual([
+      `type=bind,src=${ fixture.upper },dst=/upper`,
+      ...(existsSync(VM_GIT_CACHE_ROOT) ? [`type=bind,src=${ VM_GIT_CACHE_ROOT },dst=${ CONTAINER_GIT_CACHE_ROOT },readonly`] : []),
+    ]);
     expect(flagValue(args, '-e')).toEqual([]);
     expect(args).toContain(IMAGE);
     expect(args).not.toContain('-i');
@@ -298,7 +302,10 @@ describe('MUST-FIX 1: git never runs as VM root on the agent repo', () => {
     const push = fixture.vm.dockerRuns().find(call => call.args.includes('sulla-workspace-push'))!;
     expect(push.stdin).toBe(`${ TOKEN }\n`);
     expect(flagValue(push.args, '--cap-drop')).toEqual(['ALL']);
-    expect(flagValue(push.args, '--mount')).toEqual([`type=bind,src=${ fixture.upper },dst=/upper,readonly`]);
+    expect(flagValue(push.args, '--mount')).toEqual([
+      `type=bind,src=${ fixture.upper },dst=/upper,readonly`,
+      ...(existsSync(VM_GIT_CACHE_ROOT) ? [`type=bind,src=${ VM_GIT_CACHE_ROOT },dst=${ CONTAINER_GIT_CACHE_ROOT },readonly`] : []),
+    ]);
   });
 
   // risk: data loss — when the sandbox cannot run, the save fails (nothing is removed) and no container is left running.
