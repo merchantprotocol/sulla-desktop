@@ -27,7 +27,7 @@ describe('LocalVaultBrokerClient stream routing', () => {
     });
 
     expect(stream).toHaveBeenCalledOnce();
-    expect(stream.mock.calls[0]?.[1]).toMatchObject({ redirect: 'manual' });
+    expect(stream).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ redirect: 'manual' }));
   });
 
   it('sends relay event responses through the stream transport', async() => {
