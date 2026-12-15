@@ -37,6 +37,13 @@ export const VM_STORAGE_MAINTENANCE_SETTING_KEYS = {
 
 export type VmStorageMaintenanceSettingField = keyof typeof VM_STORAGE_MAINTENANCE_SETTING_KEYS;
 
+const PRESSURE_CONFIGURATION_FIELDS: readonly VmStorageMaintenanceSettingField[] = [
+  'pressureSampleIntervalSeconds', 'pressureCooldownMinutes', 'pressureHysteresisGb', 'pressureRecoverySamples',
+  'pressureTier80UsedPercent', 'pressureTier90UsedPercent', 'pressureTier95UsedPercent',
+  'pressureTier80FreeGb', 'pressureTier90FreeGb', 'pressureTier95FreeGb',
+  'pressureTier80RunIntervalMinutes', 'pressureTier90RunIntervalMinutes', 'pressureTier95RunIntervalMinutes',
+];
+
 export interface VmStorageMaintenanceSettingValues {
   maintenanceEnabled: boolean;
   dockerPruneEnabled: boolean;
@@ -73,8 +80,8 @@ const NUMBER_RULES: Partial<Record<VmStorageMaintenanceSettingField, NumberRule>
   buildCacheKeepGb:             { min: 0, max: 1024, integer: false },
   vmTrimIntervalHours:          { min: 1, max: 24 * 30, integer: false },
   logsMaxMb:                    { min: 10, max: 10 * 1024, integer: true },
-  pressureSampleIntervalSeconds: { min: 1, max: 60 * 60, integer: true },
-  pressureCooldownMinutes:      { min: 1, max: 24 * 60, integer: true },
+  pressureSampleIntervalSeconds: { min: 1, max: 60 * 60 - 1, integer: true },
+  pressureCooldownMinutes:      { min: 1, max: 60 - 1, integer: true },
   pressureHysteresisGb:         { min: 0, max: 1024, integer: false },
   pressureRecoverySamples:      { min: 1, max: 24, integer: true },
   pressureTier80UsedPercent:    { min: 1, max: 99, integer: true },
@@ -83,9 +90,9 @@ const NUMBER_RULES: Partial<Record<VmStorageMaintenanceSettingField, NumberRule>
   pressureTier80FreeGb:         { min: 0, max: 1024, integer: false },
   pressureTier90FreeGb:         { min: 0, max: 1024, integer: false },
   pressureTier95FreeGb:         { min: 0, max: 1024, integer: false },
-  pressureTier80RunIntervalMinutes: { min: 1, max: 24 * 60 * 7, integer: true },
-  pressureTier90RunIntervalMinutes: { min: 1, max: 24 * 60 * 7, integer: true },
-  pressureTier95RunIntervalMinutes: { min: 1, max: 24 * 60 * 7, integer: true },
+  pressureTier80RunIntervalMinutes: { min: 1, max: 60, integer: true },
+  pressureTier90RunIntervalMinutes: { min: 1, max: 60, integer: true },
+  pressureTier95RunIntervalMinutes: { min: 1, max: 60, integer: true },
 };
 
 export const VM_STORAGE_MAINTENANCE_DEFAULTS: Readonly<VmStorageMaintenanceSettingValues> = Object.freeze({
@@ -135,11 +142,20 @@ export class VmStorageMaintenanceSettings {
       const parsed = VmStorageMaintenanceSettings.parseField(field, stored[field]);
       if (parsed !== undefined) (values as unknown as Record<string, unknown>)[field] = parsed;
     }
+    if (!VmStorageMaintenanceSettings.hasValidPressureConfiguration(values)) {
+      VmStorageMaintenanceSettings.resetPressureConfiguration(values);
+    }
     return new VmStorageMaintenanceSettings(values);
   }
 
-  /** Strict patch validation for writes. Throws on unknown keys or invalid values. */
-  static validatePatch(input: unknown): Partial<VmStorageMaintenanceSettingValues> {
+  /**
+   * Strict patch validation for writes. Pass the current effective settings for
+   * partial patches so tier relationships are checked after the merge.
+   */
+  static validatePatch(
+    input: unknown,
+    effectiveBase?: VmStorageMaintenanceSettings | Partial<VmStorageMaintenanceSettingValues>,
+  ): Partial<VmStorageMaintenanceSettingValues> {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Storage maintenance settings must be an object.');
     const patch: Partial<VmStorageMaintenanceSettingValues> = {};
     const entries = Object.entries(input as Record<string, unknown>);
@@ -150,6 +166,15 @@ export class VmStorageMaintenanceSettings {
       const parsed = VmStorageMaintenanceSettings.parseField(field, raw);
       if (parsed === undefined) throw new Error(`Invalid value for ${ VM_STORAGE_MAINTENANCE_SETTING_KEYS[field] }`);
       (patch as Record<string, unknown>)[field] = parsed;
+    }
+    const base = effectiveBase instanceof VmStorageMaintenanceSettings
+      ? effectiveBase.values
+      : effectiveBase
+        ? VmStorageMaintenanceSettings.fromStored(effectiveBase).values
+        : VM_STORAGE_MAINTENANCE_DEFAULTS;
+    const effectiveValues = { ...base, ...patch } as VmStorageMaintenanceSettingValues;
+    if (!VmStorageMaintenanceSettings.hasValidPressureConfiguration(effectiveValues)) {
+      throw new Error('Storage pressure tiers must be ordered, sampled faster than hourly, and run no slower than hourly.');
     }
     return patch;
   }
@@ -162,6 +187,23 @@ export class VmStorageMaintenanceSettings {
   static fieldFor(key: string): VmStorageMaintenanceSettingField | undefined {
     if (Object.prototype.hasOwnProperty.call(VM_STORAGE_MAINTENANCE_SETTING_KEYS, key)) return key as VmStorageMaintenanceSettingField;
     return VmStorageMaintenanceSettings.fields().find(field => VM_STORAGE_MAINTENANCE_SETTING_KEYS[field] === key);
+  }
+
+  private static hasValidPressureConfiguration(values: Readonly<VmStorageMaintenanceSettingValues>): boolean {
+    return values.pressureSampleIntervalSeconds < 60 * 60
+      && values.pressureCooldownMinutes < 60
+      && values.pressureTier80UsedPercent < values.pressureTier90UsedPercent
+      && values.pressureTier90UsedPercent < values.pressureTier95UsedPercent
+      && values.pressureTier80FreeGb > values.pressureTier90FreeGb
+      && values.pressureTier90FreeGb > values.pressureTier95FreeGb
+      && values.pressureTier80RunIntervalMinutes > values.pressureTier90RunIntervalMinutes
+      && values.pressureTier90RunIntervalMinutes > values.pressureTier95RunIntervalMinutes;
+  }
+
+  private static resetPressureConfiguration(values: VmStorageMaintenanceSettingValues): void {
+    for (const field of PRESSURE_CONFIGURATION_FIELDS) {
+      (values as unknown as Record<string, unknown>)[field] = VM_STORAGE_MAINTENANCE_DEFAULTS[field];
+    }
   }
 
   private static parseField(field: VmStorageMaintenanceSettingField, raw: unknown): boolean | number | undefined {
