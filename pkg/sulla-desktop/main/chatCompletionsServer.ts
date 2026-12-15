@@ -2095,6 +2095,9 @@ export class ChatCompletionsServer {
             return res.status(direct.status).json({ success: direct.ok, status: direct.status, result });
           }
           const forwarded = await broker.execute(broker.requestFor(ctx, {
+            // This marker is set only after resolveIntegrationProxyCaller and the exact account-scope checks above.
+            // Never copy a route marker from the caller's proxyRequest body.
+            authenticatedRoute: 'generic-integration-proxy',
             operation: slug === 'slack' ? 'slack.web-api' : 'catalog.http',
             ref:       { integrationId: slug, accountId },
             url:       url.toString(),
@@ -2104,6 +2107,7 @@ export class ChatCompletionsServer {
             injections,
             responseType: 'json',
           }), signal);
+          // Upstream response headers are intentionally not relayed to the agent.
           return res.status(forwarded.status).json({ success: forwarded.status < 400, status: forwarded.status, result: forwarded.body });
         } catch (error) {
           const message = error instanceof Error ? error.message : 'Credential broker failed';

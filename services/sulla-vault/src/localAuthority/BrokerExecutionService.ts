@@ -19,7 +19,7 @@ import type { CallTimeline } from '../observability/CallTimeline.js';
 
 import type { BrokerCredentialRef, BrokerExecuteRequest, BrokerExecuteResponse, BrokerItemListResponse } from '../contracts.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
-import type { BrokerStreamSink, ItemRow } from './LocalAuthorityTypes.js';
+import type { BrokerStreamSink, ItemRow, PreparedBrokerRequest } from './LocalAuthorityTypes.js';
 
 /**
  * The broker's HTTP entry points: one-shot and streamed execution, OAuth token mutations
@@ -198,66 +198,19 @@ export class BrokerExecutionService {
   }
 
   /**
-   * Scrub only buffered generic responses that used Vault credentials. Clerk, OAuth mutations,
-   * cloud lanes, and streaming calls return through separate paths and are intentionally untouched.
+   * Scrub only buffered responses explicitly marked by the authenticated generic integration-proxy
+   * route. Other credential-backed operations keep their established response and body behavior.
    */
   private redactInjectedCredentialEcho(
     input: BrokerExecuteRequest,
-    prepared: { plaintext?: VaultItemPlaintext },
+    prepared: Pick<PreparedBrokerRequest, 'injectedCredentialValues'>,
     response: BrokerExecuteResponse,
   ): BrokerExecuteResponse {
-    if (input.operation !== 'item.http' && input.injections.length === 0) return response;
+    if (input.authenticatedRoute !== 'generic-integration-proxy' || input.injections.length === 0) return response;
 
     try {
-      const plaintext = prepared.plaintext;
-      if (!plaintext) throw new Error();
-      const secrets = new Set<string>();
-      const remember = (value: unknown) => { if (typeof value === 'string' && value) secrets.add(value); };
-
-      if (input.operation === 'item.http') {
-        const checked = validateVaultItemProxy(plaintext);
-        if (!checked.ok) throw new Error();
-        for (const rule of checked.proxy.rules) {
-          if (rule.scheme === 'Basic') {
-            if (typeof plaintext.username !== 'string' || typeof plaintext.password !== 'string') throw new Error();
-            const encoded = Buffer.from(`${ plaintext.username }:${ plaintext.password }`).toString('base64');
-            remember(plaintext.username);
-            remember(plaintext.password);
-            remember(encoded);
-            remember(`Basic ${ encoded }`);
-            continue;
-          }
-          const source = BrokerCredentialFields.proxySource(plaintext, rule.source);
-          if (typeof source !== 'string') throw new Error();
-          remember(source);
-          remember(rule.scheme === 'raw' ? source : `${ rule.scheme } ${ source }`);
-        }
-      }
-
-      for (const injection of input.injections) {
-        const value = BrokerCredentialFields.credentialField(plaintext, injection.field) ??
-          (input.operation.startsWith('sulla-cloud.') && injection.field === 'api_token'
-            ? BrokerCredentialFields.credentialField(plaintext, 'access_token')
-            : undefined);
-        if (typeof value !== 'string') throw new Error();
-        remember(value);
-        const basicClientId = injection.scheme === 'BasicClient'
-          ? BrokerCredentialFields.credentialField(plaintext, 'client_id')
-          : undefined;
-        if (injection.scheme === 'BasicClient' && typeof basicClientId !== 'string') throw new Error();
-        remember(basicClientId);
-        const injected = injection.scheme === 'GitHubBasic'
-          ? `Basic ${ Buffer.from(`x-access-token:${ value }`).toString('base64') }`
-          : injection.scheme === 'BasicClient'
-            ? `Basic ${ Buffer.from(`${ basicClientId }:${ value }`).toString('base64') }`
-            : injection.scheme && injection.scheme !== 'raw' ? `${ injection.scheme } ${ value }` : value;
-        remember(injected);
-        if (injection.scheme === 'GitHubBasic' || injection.scheme === 'BasicClient') {
-          remember(injected.slice('Basic '.length));
-        }
-      }
-
-      if (secrets.size === 0) return response;
+      const secrets = prepared.injectedCredentialValues ?? [];
+      if (secrets.length === 0) throw new Error();
       return { ...response, body: this.redactBufferedBody(response.body, input.responseType ?? 'json', [...secrets]) };
     } catch {
       // Never attach upstream or credential values to the error or logs.
@@ -272,7 +225,7 @@ export class BrokerExecutionService {
   ): unknown {
     if (responseType === 'base64') {
       if (body === '') return body;
-      // Opaque bytes cannot be safely rewritten without changing their meaning.
+      // Opaque bytes cannot be safely rewritten. Unmarked binary routes never enter this guard.
       throw new Error();
     }
     if (responseType === 'text') {
@@ -281,10 +234,7 @@ export class BrokerExecutionService {
     }
     if (responseType !== 'json') throw new Error();
     if (typeof body === 'string') return BrokerCredentialFields.redactText(body, secrets);
-
-    const serialized = JSON.stringify(body);
-    if (typeof serialized !== 'string') throw new Error();
-    return JSON.parse(BrokerCredentialFields.redactText(serialized, secrets)) as unknown;
+    return BrokerCredentialFields.redactStructuredJson(body, secrets);
   }
 
   /** Serialize token mutations per integration account (refresh tokens rotate). */
