@@ -61,6 +61,9 @@ export class SullaSettingsQuotaGateStore implements QuotaGateStore {
   }
 
   async save(entries: QuotaGateEntry[]): Promise<void> {
+    if (this.isRendererProcess()) {
+      throw new Error('Provider quota waits can only be persisted from the Electron main process.');
+    }
     const safeEntries = this.sanitizeEntries(entries);
     const fileStore = this.fileStoreOrUndefined();
     const savedAtMs = Date.now();
@@ -81,6 +84,14 @@ export class SullaSettingsQuotaGateStore implements QuotaGateStore {
       return this.fileStore;
     } catch {
       return undefined;
+    }
+  }
+
+  private isRendererProcess(): boolean {
+    try {
+      return typeof process !== 'undefined' && process.type === 'renderer';
+    } catch {
+      return false;
     }
   }
 

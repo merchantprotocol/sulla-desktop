@@ -76,6 +76,9 @@ export class FileQuotaGateStore implements QuotaGateStore {
   }
 
   async saveSnapshot(entries: QuotaGateEntry[], savedAtMs: number): Promise<void> {
+    if (this.isRendererProcess()) {
+      throw new Error('Provider quota waits can only be persisted from the Electron main process.');
+    }
     const body: QuotaGateFile = {
       version: FileQuotaGateStore.VERSION,
       ...(Number.isFinite(savedAtMs) && savedAtMs >= 0 ? { savedAtMs } : {}),
@@ -121,5 +124,13 @@ export class FileQuotaGateStore implements QuotaGateStore {
       providerReset: entry.providerReset === true,
       ...(entry.notIncluded === true ? { notIncluded: true } : {}),
     };
+  }
+
+  private isRendererProcess(): boolean {
+    try {
+      return typeof process !== 'undefined' && process.type === 'renderer';
+    } catch {
+      return false;
+    }
   }
 }

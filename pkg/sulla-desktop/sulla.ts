@@ -61,7 +61,6 @@ export function markSullaDockerServicesStarted(): void {
 
 export async function initiateWindowContext(): Promise<void> {
   await sullaStartup.windowContext.initialize();
-  await providerQuotaGateStartup.initialize();
 }
 
 /** Hydrate renderer-only state in the background so the agent shell can paint. */
