@@ -27,7 +27,8 @@ import {
 const HASH = 'abcdef0123456789abcdef0123456789';
 const NOW = Date.parse('2026-12-11T10:20:30.000Z');
 const WIP_TS = '20261211-102030Z';
-const WIP_BRANCH = `sulla/wip/abcdef01-${ WIP_TS }`;
+const WIP_BASE = `sulla/wip/abcdef01-${ WIP_TS }`;
+const WIP_BRANCH = `${ WIP_BASE }-head`;
 const IMAGE = `sha256:${ 'c'.repeat(64) }`;
 const TOKEN = 'tok_secret123';
 const REAL_GIT = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
@@ -420,6 +421,31 @@ describe('MUST-FIX 3: repos anywhere in the layer; data without a repo keeps the
     expect(fixture.git(fixture.root, '--git-dir', fixture.remote, 'show', `${ saved!.head }:deep.txt`)).toBe('deep work');
   });
 
+  // risk: data loss — a repo does not make sibling files under WorkingDir safe to discard.
+  it('keeps a repo when WorkingDir also contains a loose report', async() => {
+    writeFileSync(path.join(fixture.upper, 'workspace', 'report.md'), 'notes outside the repository\n');
+
+    const outcome = await fixture.saver().save(target, { failOnExcludedFiles: true });
+
+    expect(outcome).toMatchObject({ ok: false });
+    if (outcome.ok) return;
+    expect(outcome.reason).toMatch(/loose-files: report\.md/);
+    expect(fixture.remoteHead(WIP_BRANCH)).toBe('');
+  });
+
+  // risk: data loss — even tiny no-repo WorkingDir data is not covered by the old 50 MB allowance.
+  it('keeps a no-repo WorkingDir with a 1 KB file', async() => {
+    rmSync(path.join(fixture.upper, 'workspace'), { recursive: true, force: true });
+    mkdirSync(path.join(fixture.upper, 'workspace'), { recursive: true });
+    writeFileSync(path.join(fixture.upper, 'workspace', 'report.md'), Buffer.alloc(1024));
+
+    const outcome = await fixture.saver().save(target);
+
+    expect(outcome).toMatchObject({ ok: false });
+    if (outcome.ok) return;
+    expect(outcome.reason).toMatch(/loose-files: report\.md/);
+  });
+
   // risk: data loss — zero repos but real data in the layer: kept, never removed as "nothing to save".
   it('no repo but the layer holds data: the save fails', async() => {
     rmSync(path.join(fixture.upper, 'workspace'), { recursive: true, force: true });
@@ -442,6 +468,17 @@ describe('MUST-FIX 3: repos anywhere in the layer; data without a repo keeps the
     writeFileSync(path.join(fixture.upper, 'srv', 'node_modules', 'big.bin'), Buffer.alloc(4096));
 
     const outcome = await fixture.saver({ limits: { noRepoDataBytes: 1024 } }).save(target);
+
+    expect(outcome).toMatchObject({ ok: true, repos: [] });
+  });
+
+  // risk: disk never reclaimed — a known dependency directory alone is not user work.
+  it('WorkingDir with only node_modules does not block the save', async() => {
+    rmSync(path.join(fixture.upper, 'workspace'), { recursive: true, force: true });
+    mkdirSync(path.join(fixture.upper, 'workspace', 'node_modules', 'pkg'), { recursive: true });
+    writeFileSync(path.join(fixture.upper, 'workspace', 'node_modules', 'pkg', 'index.js'), 'dependency\n');
+
+    const outcome = await fixture.saver().save(target);
 
     expect(outcome).toMatchObject({ ok: true, repos: [] });
   });
@@ -499,6 +536,81 @@ describe('SHOULD-FIX: WIP never touches the agent branch, HEAD or index', () => 
     expect(fixture.remoteHead(WIP_BRANCH)).toBe(fixture.git(fixture.checkout, 'rev-parse', 'HEAD'));
   });
 
+  // risk: data loss — committed work on a non-HEAD local branch must have its own verified remote ref and record entry.
+  it('pushes and records an unpushed non-HEAD branch', async() => {
+    fixture.git(fixture.checkout, 'switch', '-q', '-c', 'agent/side', 'main');
+    writeFileSync(path.join(fixture.checkout, 'side.txt'), 'side branch work\n');
+    fixture.git(fixture.checkout, 'add', '.');
+    fixture.commit(fixture.checkout, 'side work');
+    const sideHead = fixture.git(fixture.checkout, 'rev-parse', 'HEAD');
+    fixture.git(fixture.checkout, 'switch', '-q', 'main');
+    writeFileSync(path.join(fixture.checkout, 'head.txt'), 'head work\n');
+
+    const outcome = await fixture.saver().save(target);
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    const branch = `${ WIP_BASE }/agent/side`;
+    expect(fixture.remoteHead(branch)).toBe(sideHead);
+    expect(outcome.repos[0].additionalBranches).toContainEqual({ branch, originalBranch: 'agent/side', head: sideHead, kind: 'branch' });
+  });
+
+  // risk: data loss — an existing remote ref must not replace the required per-run WIP ref in the save record.
+  it('pushes an unpushed branch to its requested WIP ref even if the same commit exists remotely elsewhere', async() => {
+    fixture.git(fixture.checkout, 'switch', '-q', '-c', 'agent/side', 'main');
+    writeFileSync(path.join(fixture.checkout, 'side.txt'), 'side branch work\n');
+    fixture.git(fixture.checkout, 'add', '.');
+    fixture.commit(fixture.checkout, 'side work');
+    const sideHead = fixture.git(fixture.checkout, 'rev-parse', 'HEAD');
+    fixture.git(fixture.root, '--git-dir', fixture.remote, 'update-ref', 'refs/heads/legacy/side', sideHead);
+    fixture.git(fixture.checkout, 'switch', '-q', 'main');
+    writeFileSync(path.join(fixture.checkout, 'head.txt'), 'head work\n');
+
+    const outcome = await fixture.saver().save(target);
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    const branch = `${ WIP_BASE }/agent/side`;
+    expect(fixture.remoteHead(branch)).toBe(sideHead);
+    expect(outcome.repos[0].additionalBranches).toContainEqual({ branch, originalBranch: 'agent/side', head: sideHead, kind: 'branch' });
+  });
+
+  // risk: data loss — a side-branch push failure keeps the container instead of reporting a partial save.
+  it('fails the save and keeps work when an unpushed non-HEAD branch cannot be pushed', async() => {
+    fixture.git(fixture.checkout, 'switch', '-q', '-c', 'agent/side', 'main');
+    writeFileSync(path.join(fixture.checkout, 'side.txt'), 'side branch work\n');
+    fixture.git(fixture.checkout, 'add', '.');
+    fixture.commit(fixture.checkout, 'side work');
+    fixture.git(fixture.checkout, 'switch', '-q', 'main');
+    writeFileSync(path.join(fixture.checkout, 'head.txt'), 'head work\n');
+    const rejectSideBranch = path.join(fixture.remote, 'hooks', 'pre-receive');
+    writeFileSync(rejectSideBranch, '#!/bin/sh\nwhile read old new ref; do case "$ref" in */agent/side) exit 1 ;; esac; done\nexit 0\n');
+    chmodSync(rejectSideBranch, 0o755);
+
+    const outcome = await fixture.saver().save(target);
+
+    expect(outcome).toMatchObject({ ok: false });
+    if (outcome.ok) return;
+    expect(outcome.reason).toMatch(/local branch agent\/side could not be saved: push failed/);
+    expect(fixture.remoteHead(`${ WIP_BASE }/agent/side`)).toBe('');
+    expect(fixture.archivedBundles()).toEqual([]);
+  });
+
+  // risk: data loss — refs/stash must be reachable from a verified remote ref and named in the save receipt.
+  it('pushes and records a non-empty stash', async() => {
+    writeFileSync(path.join(fixture.checkout, 'README.md'), 'stashed work\n');
+    fixture.git(fixture.checkout, '-c', 'user.name=Test', '-c', 'user.email=t@example.com', 'stash', 'push', '-m', 'saved work');
+    const stashHead = fixture.git(fixture.checkout, 'rev-parse', 'refs/stash');
+
+    const outcome = await fixture.saver().save(target);
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    const branch = `${ WIP_BASE }/stash`;
+    expect(fixture.remoteHead(branch)).toBe(stashHead);
+    expect(outcome.repos[0].additionalBranches).toContainEqual({ branch, originalBranch: 'stash', head: stashHead, kind: 'stash' });
+  });
+
   // risk: GitHub clutter — a clean HEAD that already is a remote branch tip is recorded as that branch, no new push.
   it('clean HEAD already on the remote: records that branch and pushes nothing', async() => {
     fixture.git(fixture.checkout, 'switch', '-q', '-c', 'agent/pushed');
@@ -549,21 +661,17 @@ describe('SHOULD-FIX: secret-like and oversized untracked files are never pushed
     writeFileSync(path.join(fixture.checkout, 'dump.bin'), Buffer.alloc(4096));
   }
 
-  // risk: secret leak — untracked secrets and big files stay out of the WIP commit and are reported.
-  it('excludes them from the WIP commit and lists them', async() => {
+  // risk: secret leak — secret-like paths never reach GitHub, even when the caller did not request strict exclusions.
+  it('fails on secret-like paths before pushing anything', async() => {
     plantSecrets();
 
     const outcome = await fixture.saver({ limits: { untrackedFileBytes: 1024 } }).save(target);
 
-    expect(outcome.ok).toBe(true);
-    if (!outcome.ok) return;
-    const tree = fixture.git(fixture.root, '--git-dir', fixture.remote, 'ls-tree', '-r', '--name-only', WIP_BRANCH).split('\n');
-    expect(tree).toContain('work.txt');
-    expect(tree).not.toEqual(expect.arrayContaining(['.env']));
-    for (const leaked of ['.env', 'keys/id_ed25519', 'gcp-credentials.json', 'dump.bin']) expect(tree).not.toContain(leaked);
-    expect(outcome.excluded?.map(file => `${ file.file }:${ file.reason }`).sort()).toEqual([
-      '.env:secret-like', 'dump.bin:larger than 1024 bytes', 'gcp-credentials.json:secret-like', 'keys/id_ed25519:secret-like',
-    ]);
+    expect(outcome).toMatchObject({ ok: false });
+    if (outcome.ok) return;
+    expect(outcome.reason).toMatch(/secret-like/);
+    expect(outcome.reason).toContain('.env');
+    expect(fixture.remoteHead(WIP_BRANCH)).toBe('');
   });
 
   // risk: secret leak and data loss — strict removal saves fail before push if any untracked file is excluded.
@@ -574,7 +682,71 @@ describe('SHOULD-FIX: secret-like and oversized untracked files are never pushed
 
     expect(outcome).toMatchObject({ ok: false });
     if (outcome.ok) return;
-    expect(outcome.reason).toMatch(/^app: untracked files would not be saved: .*\.env \(secret-like\)/);
+    expect(outcome.reason).toMatch(/^app: secret-like: .*\.env/);
+    expect(fixture.remoteHead(WIP_BRANCH)).toBe('');
+  });
+
+  // risk: secret leak — an ignored non-dependency file is reported so strict removal keeps the container.
+  it('keeps a workspace with an ignored .env file', async() => {
+    writeFileSync(path.join(fixture.checkout, '.git', 'info', 'exclude'), '.env\n');
+    writeFileSync(path.join(fixture.checkout, '.env'), 'FEATURE_FLAG=1\n');
+
+    const outcome = await fixture.saver().save(target, { failOnExcludedFiles: true });
+
+    expect(outcome).toMatchObject({ ok: false });
+    if (outcome.ok) return;
+    expect(outcome.reason).toMatch(/\.env \(ignored\)/);
+    expect(fixture.remoteHead(WIP_BRANCH)).toBe('');
+  });
+
+  // risk: secret leak — credential filenames are rejected and never enter a WIP commit.
+  it('keeps an untracked .npmrc instead of pushing it', async() => {
+    writeFileSync(path.join(fixture.checkout, '.npmrc'), '//registry.example/:_authToken=private\n');
+
+    const outcome = await fixture.saver().save(target);
+
+    expect(outcome).toMatchObject({ ok: false });
+    if (outcome.ok) return;
+    expect(outcome.reason).toMatch(/secret-like.*\.npmrc/);
+    expect(fixture.remoteHead(WIP_BRANCH)).toBe('');
+  });
+
+  // risk: secret leak — an AWS access key in an untracked file fails the save without printing file contents.
+  it('keeps untracked content containing AKIA credentials', async() => {
+    writeFileSync(path.join(fixture.checkout, 'notes.md'), 'example credential: AKIAABCDEFGHIJKLMNOP\n');
+
+    const outcome = await fixture.saver().save(target);
+
+    expect(outcome).toMatchObject({ ok: false });
+    if (outcome.ok) return;
+    expect(outcome.reason).toMatch(/secret-like/);
+    expect(outcome.reason).not.toContain('AKIA');
+    expect(fixture.remoteHead(WIP_BRANCH)).toBe('');
+  });
+
+  // risk: secret leak — secret content is scanned before the untracked-size exclusion, up to the 1 MB scan limit.
+  it('keeps a small secret-containing untracked file even when it exceeds the staging size cap', async() => {
+    writeFileSync(path.join(fixture.checkout, 'notes.md'), `AKIAABCDEFGHIJKLMNOP\n${ 'x'.repeat(4_000) }`);
+
+    const outcome = await fixture.saver({ limits: { untrackedFileBytes: 1024 } }).save(target);
+
+    expect(outcome).toMatchObject({ ok: false });
+    if (outcome.ok) return;
+    expect(outcome.reason).toMatch(/secret-like/);
+    expect(outcome.reason).not.toContain('AKIA');
+    expect(fixture.remoteHead(WIP_BRANCH)).toBe('');
+  });
+
+  // risk: secret leak — tracked modifications are scanned too, not just new files.
+  it('keeps a modified file containing a secret-like token', async() => {
+    writeFileSync(path.join(fixture.checkout, 'README.md'), 'example credential: AKIAABCDEFGHIJKLMNOP\n');
+
+    const outcome = await fixture.saver().save(target);
+
+    expect(outcome).toMatchObject({ ok: false });
+    if (outcome.ok) return;
+    expect(outcome.reason).toMatch(/secret-like/);
+    expect(outcome.reason).not.toContain('AKIA');
     expect(fixture.remoteHead(WIP_BRANCH)).toBe('');
   });
 });
@@ -609,12 +781,15 @@ describe('Push impossible for stopped/failed work: a verified bundle, staged per
     writeFileSync(path.join(fixture.checkout, 'dirty.txt'), 'uncommitted work\n');
   }
 
-  // risk: data loss — ABSOLUTE RULE: unpushable work is a bundle with every branch and the WIP commit, staged in a unique dir that is cleaned up.
+  // risk: data loss — ABSOLUTE RULE: unpushable work is a bundle with every branch, stash and WIP commit, staged in a unique dir that is cleaned up.
   it('writes, verifies and archives a bundle; the bundle restores the work; staging is per run and removed', async() => {
     fixture.git(fixture.checkout, 'switch', '-q', '-c', 'agent/side');
     writeFileSync(path.join(fixture.checkout, 'side.txt'), 'side branch work\n');
     fixture.git(fixture.checkout, 'add', '.');
     fixture.commit(fixture.checkout, 'side work');
+    writeFileSync(path.join(fixture.checkout, 'README.md'), 'stash work\n');
+    fixture.git(fixture.checkout, '-c', 'user.name=Test', '-c', 'user.email=t@example.com', 'stash', 'push', '-m', 'saved bundle stash');
+    const stashHead = fixture.git(fixture.checkout, 'rev-parse', 'refs/stash');
     breakRemote();
 
     const outcome = await fixture.saver({ bundling: fixture.bundling() }).save(target, { bundleOnPushFailure: true });
@@ -628,6 +803,7 @@ describe('Push impossible for stopped/failed work: a verified bundle, staged per
     expect(bundle.wipCommit).toBe(bundle.head);
     expect(fixture.archivedBundles()).toEqual([bundle.path]);
     expect(statSync(bundle.path).size).toBe(bundle.bytes);
+    expect(fixture.git(fixture.root, 'bundle', 'list-heads', bundle.path).split('\n')).toContain(`${ stashHead }\trefs/heads/sulla-saved-stash`);
     const restored = path.join(fixture.root, 'restored');
     fixture.git(fixture.root, 'clone', '-q', '-b', WIP_BRANCH, bundle.path, restored);
     expect(readFileSync(path.join(restored, 'dirty.txt'), 'utf8')).toBe('uncommitted work\n');

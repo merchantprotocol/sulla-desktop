@@ -11,8 +11,21 @@ import type {
 /** Why a workspace was saved before Sulla removed its container and checkout (Story C's union). */
 export type SavedWorkspaceReason = RestoreSavedWorkspaceRecord['reason'];
 
-/** One repo pushed and verified on its remote: exactly Story C's shape. */
-export type SavedWorkspaceRepo = RestoreSavedWorkspaceRepo;
+/** One repo pushed and verified on its remote, plus any other saved local refs. */
+export interface SavedWorkspacePushedBranch {
+  /** Ref actually pushed and verified on the remote. */
+  branch: string;
+  /** Local branch name; `stash` identifies a saved refs/stash commit. */
+  originalBranch: string;
+  /** Commit id verified at `branch`. */
+  head: string;
+  kind: 'branch' | 'stash';
+}
+
+export interface SavedWorkspaceRepo extends RestoreSavedWorkspaceRepo {
+  /** Other local branch and stash refs pushed in addition to the workspace HEAD. */
+  additionalBranches?: SavedWorkspacePushedBranch[];
+}
 
 /** Hard cap for one repo's git bundle; a bigger one keeps the container instead. */
 export const AGENT_WORKSPACE_BUNDLE_MAX_BYTES = 500 * 1024 * 1024;
@@ -26,7 +39,7 @@ export interface SavedWorkspaceBundle {
   relativePath: string;
   /** Credential-free origin URL; absent when the repo had no origin. */
   remoteUrl?: string;
-  /** Branch the WIP commit has inside the bundle (always `sulla/wip/<tag>-<ts>`). */
+  /** Branch the WIP commit has inside the bundle (`sulla/wip/<tag>-<ts>-head`). */
   branch: string;
   /** HEAD at bundle time (the WIP commit when one was made). */
   head: string;
@@ -45,6 +58,7 @@ export interface SavedWorkspaceBundle {
  * optional `bundles`, so it stays assignable to C's SavedWorkspaceRecord.
  */
 export interface SavedWorkspaceRecord extends RestoreSavedWorkspaceRecord {
+  repos: SavedWorkspaceRepo[];
   bundles?: SavedWorkspaceBundle[];
 }
 
@@ -72,7 +86,7 @@ export interface AgentWorkspaceSaveRepoState {
   unpushedCommits: number;
 }
 
-/** An untracked file deliberately left out of the WIP commit (secret-like or oversized). */
+/** A file deliberately left out of the WIP commit (secret-like, ignored or oversized). */
 export interface AgentWorkspaceExcludedFile {
   /** Repo path relative to the workspace root. */
   relativePath: string;
@@ -87,7 +101,7 @@ export type AgentWorkspaceSaveOutcome =
     repos: SavedWorkspaceRepo[];
     states: AgentWorkspaceSaveRepoState[];
     bundles?: SavedWorkspaceBundle[];
-    /** Untracked files that were NOT saved; a removal caller must fail closed when any are present. */
+    /** Files not saved; a removal caller must fail closed when any are present. */
     excluded?: AgentWorkspaceExcludedFile[];
   }
   | { ok: false; reason: string; states: AgentWorkspaceSaveRepoState[] };
@@ -101,7 +115,7 @@ export interface AgentWorkspaceSaveOptions {
    */
   bundleOnPushFailure?: boolean;
   /**
-   * An untracked secret-like or oversized file that the WIP commit leaves out
+   * A secret-like, ignored or oversized path that the WIP commit leaves out
    * counts as unsaved work, so the save fails before pushing and the container
    * is kept.
    */

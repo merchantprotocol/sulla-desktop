@@ -33,6 +33,8 @@ export interface AgentContainerInventoryItem {
   finishedAtMs: number | null;
   createdAtMs: number | null;
   startedAt: string | null;
+  /** Exact State.FinishedAt string so save/remove races compare the inspected run, not rounded milliseconds. */
+  finishedAt?: string | null;
   sizeRwBytes: number | null;
   /** Absolute bind-mount sources; optional so legacy fixtures stay valid. */
   mountSources?: string[];
