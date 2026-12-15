@@ -14,6 +14,7 @@ import { TestDatabase } from '../../Support/TestDatabase';
 import { SullaSettingsModel } from '../../../database/models/SullaSettingsModel';
 import { modelRouter, recommendedState } from '../../../languagemodels/modelRouter';
 import { ChatRunLoopGuard } from '../../../services/ChatRunLoopGuard';
+import { TurnOutputCounter } from '../../../services/TurnOutputCounter';
 import { ReturnResultWorker } from '../../../tools/agents/return_result';
 import { SpawnAgentWorker } from '../../../tools/agents/spawn_agent';
 import type { AgentInboxEntry } from '../../../services/AgentInbox';
@@ -340,6 +341,7 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
         fakeState.metadata.cycleComplete = true;
         if (executeCalls.length === 2) {
           fakeState.messages.push({ role: 'assistant', content: 'worker 0 acknowledged; waiting for worker 1' });
+          new TurnOutputCounter(fakeState.metadata).record();
           return fakeState;
         }
         const rr = new ReturnResultHarness();
