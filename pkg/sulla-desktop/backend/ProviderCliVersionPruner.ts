@@ -31,8 +31,8 @@ export interface ProviderCliVersionDirectory {
 
 /** Rechecked asynchronously immediately before every single-version delete. */
 export interface ProviderCliPruneMutationGuard {
-  /** Return false or throw to retain the candidate; void/true permits the delete. */
-  assertMutationAllowed(context: { provider: VersionedProviderCliId; root: string; versions: readonly string[] }): Promise<void | boolean>;
+  /** Only an explicit true permits a delete; false, missing values, or throws retain it. */
+  assertMutationAllowed(context: { provider: VersionedProviderCliId; root: string; versions: readonly string[] }): Promise<boolean>;
 }
 
 /** Dependencies accepted by the options-object constructor. */
@@ -151,6 +151,14 @@ export class ProviderCliVersionPruner {
       }
     }
 
+    // Validate the complete settings snapshot before any provider can be mutated.
+    for (const provider of VERSIONED_PROVIDER_CLI_IDS) {
+      const choice = selected[provider];
+      if (choice !== undefined && choice !== null && (typeof choice !== 'string' || !VERSION.test(choice))) {
+        throw new ProviderCliCacheOwnershipUnavailableError('provider-cli-selection-invalid');
+      }
+    }
+
     const results: ProviderCliPruneProviderResult[] = [];
     for (const provider of VERSIONED_PROVIDER_CLI_IDS) {
       const providerRoot = `${ this.root }/${ provider }`;
@@ -159,9 +167,6 @@ export class ProviderCliVersionPruner {
       const versions = entries.filter(entry => entry.type === 'd' && VERSION.test(entry.name)).map(entry => entry.name);
       const newestFirst = [...versions].sort((a, b) => this.isNewer(a, b) ? 1 : this.isNewer(b, a) ? -1 : 0);
       const choice = selected[provider];
-      if (choice !== undefined && choice !== null && (typeof choice !== 'string' || !VERSION.test(choice))) {
-        throw new ProviderCliCacheOwnershipUnavailableError('provider-cli-selection-invalid');
-      }
       const selection = typeof choice === 'string' && VERSION.test(choice) ? choice : undefined;
       const keep = new Set<string>(pinned.get(provider) ?? []);
       const ownerPinnedHere = owners.pinnedVersions
@@ -185,7 +190,7 @@ export class ProviderCliVersionPruner {
         if (!dryRun) {
           try {
             const allowed = await mutationGuard.assertMutationAllowed({ provider, root: providerRoot, versions: [version] });
-            if (allowed === false) {
+            if (allowed !== true) {
               keep.add(version);
               mutationGuardBlocked += 1;
               continue;
