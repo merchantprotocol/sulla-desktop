@@ -10,11 +10,13 @@ import {
   APPLICATION_DIAGNOSTIC_LOG_NAMES,
   CONVERSATION_DIAGNOSTIC_LOG_NAMES,
   DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY,
+  DiagnosticLogPathLock,
 } from './DiagnosticLogFileWriter';
 import { ProcessDiagnosticLogPathSafety, type DiagnosticLogPathSafety } from './DiagnosticLogPathSafety';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MIB = 1024 * 1024;
+const LIVENESS_BATCH_SIZE = 32;
 
 export type DiagnosticLogExpiryCategory = 'conversation' | 'application';
 
@@ -79,6 +81,7 @@ interface DiagnosticLogFileIdentity {
   /** Unknown liveness is protected too, but is reported separately from known open writers. */
   readonly liveness: boolean | undefined;
   readonly segmentDirectory?: string;
+  readonly topicDirectory?: string;
 }
 
 interface DiagnosticLogInventory {
@@ -138,7 +141,8 @@ export class DiagnosticLogExpiryTask {
         blocked = true;
         continue;
       }
-      const result = await this.expireCategory(category, inventory.files, policy[category], startedAt, request);
+      const files = this.snapshotLiveness(inventory.files);
+      const result = await this.expireCategory(category, files, policy[category], startedAt, request);
       bytesFreed += result.bytesFreed;
       notes.push(...result.notes);
       if (!Number.isSafeInteger(bytesFreed)) return this.receipt('blocked', 0, [...notes, 'size-overflow']);
@@ -195,62 +199,114 @@ export class DiagnosticLogExpiryTask {
       if (usedBytes - plannedBytes > policy.maxBytes) {
         notes.push(`${ category }:hard-cap-unavailable:live-open=${ knownOpenCount }:unknown-liveness=${ initialUnknownLivenessCount }`);
       }
-      return { bytesFreed: plannedBytes, notes, blocked: usedBytes - plannedBytes > policy.maxBytes };
+      return {
+        bytesFreed: plannedBytes,
+        notes,
+        blocked: usedBytes - plannedBytes > policy.maxBytes || initialUnknownLivenessCount > 0,
+      };
     }
 
     let bytesFreed = 0;
     let skippedChanged = 0;
+    let lockUnavailable = 0;
     let liveWriters = knownOpenCount;
     let unknownLivenessCount = initialUnknownLivenessCount;
-    for (const candidate of candidates) {
-      const current = this.revalidate(candidate);
-      if (current === 'open') {
-        liveWriters += 1;
-        skippedChanged += 1;
-        continue;
-      }
-      if (current === 'unknown') {
-        unknownLivenessCount += 1;
-        skippedChanged += 1;
-        continue;
-      }
-      if (current !== 'safe') {
-        skippedChanged += 1;
-        continue;
-      }
-      // No await or additional inspection may occur between this guard and unlink.
+    const directoryCleanup = new Map<string, { root: string; path: string; preserveActivePath?: string }>();
+    for (let start = 0; start < candidates.length; start += LIVENESS_BATCH_SIZE) {
+      const batch = candidates.slice(start, start + LIVENESS_BATCH_SIZE);
+      // One fresh process/lsof snapshot per bounded batch, after the async gate
+      // and before any identity/liveness checks or unlink in that batch.
       if (!await this.isEnabled(request)) return { bytesFreed, notes: [...notes, 'disabled-or-cancelled'], blocked: true };
-      try {
-        this.fileSystem.unlinkSync(candidate.absolutePath);
-      } catch {
-        skippedChanged += 1;
+      if (!this.refreshLivenessSnapshots(batch)) {
+        unknownLivenessCount += batch.length;
+        skippedChanged += batch.length;
         continue;
       }
-      bytesFreed += candidate.sizeBytes;
-      if (!Number.isSafeInteger(bytesFreed)) return { bytesFreed: 0, notes: [...notes, 'size-overflow'], blocked: true };
-      this.auditExpiry(candidate);
-      if (candidate.segmentDirectory) {
-        const segmentDirectoryResult = await this.removeEmptyDirectory(candidate.rootDirectory, candidate.segmentDirectory, request);
-        if (segmentDirectoryResult === 'disabled') {
-          return { bytesFreed, notes: [...notes, 'disabled-or-cancelled'], blocked: true };
+      for (const candidate of batch) {
+        const lock = new DiagnosticLogPathLock(candidate.absolutePath, this.fileSystem);
+        let acquired: boolean;
+        try { acquired = lock.acquire() } catch { acquired = false }
+        if (!acquired) {
+          lockUnavailable += 1;
+          skippedChanged += 1;
+          continue;
         }
-        const topicDirectory = path.dirname(candidate.segmentDirectory);
-        const topicDirectoryResult = await this.removeEmptyDirectory(candidate.rootDirectory, topicDirectory, request);
-        if (topicDirectoryResult === 'disabled') {
-          return { bytesFreed, notes: [...notes, 'disabled-or-cancelled'], blocked: true };
+        let deleted = false;
+        try {
+          // Enabled was awaited before the batch; no await occurs between this
+          // final synchronous path/inode/liveness validation and unlink.
+          const current = this.revalidate(candidate);
+          if (current === 'open') {
+            liveWriters += 1;
+            skippedChanged += 1;
+            continue;
+          }
+          if (current === 'unknown') {
+            unknownLivenessCount += 1;
+            skippedChanged += 1;
+            continue;
+          }
+          if (current !== 'safe') {
+            skippedChanged += 1;
+            continue;
+          }
+          try { this.fileSystem.unlinkSync(candidate.absolutePath); deleted = true } catch {
+            skippedChanged += 1;
+          }
+        } finally { lock.release() }
+        if (!deleted) continue;
+        bytesFreed += candidate.sizeBytes;
+        if (!Number.isSafeInteger(bytesFreed)) return { bytesFreed: 0, notes: [...notes, 'size-overflow'], blocked: true };
+        this.auditExpiry(candidate);
+        if (candidate.segmentDirectory) {
+          directoryCleanup.set(candidate.segmentDirectory, {
+            root: candidate.rootDirectory,
+            path: candidate.segmentDirectory,
+          });
+        }
+        if (candidate.topicDirectory) {
+          directoryCleanup.set(candidate.topicDirectory, {
+            root: candidate.rootDirectory,
+            path: candidate.topicDirectory,
+            preserveActivePath: path.join(candidate.rootDirectory, `${ path.basename(candidate.topicDirectory) }.log`),
+          });
         }
       }
+      // Directory cleanup has its own enabled-before-sync-check-and-rmdir guard.
+      for (const cleanup of directoryCleanup.values()) {
+        const result = await this.removeEmptyDirectory(cleanup.root, cleanup.path, request, cleanup.preserveActivePath);
+        if (result === 'disabled') return { bytesFreed, notes: [...notes, 'disabled-or-cancelled'], blocked: true };
+      }
+      directoryCleanup.clear();
     }
 
     const remainingBytes = usedBytes - bytesFreed;
     if (skippedChanged > 0) notes.push(`${ category }:changed-or-open=${ skippedChanged }`);
+    if (lockUnavailable > 0) notes.push(`${ category }:writer-lock-unavailable=${ lockUnavailable }`);
     if (bytesFreed > 0) notes.push(`${ category }:expired=${ candidates.length - skippedChanged }`);
     const overBudget = remainingBytes > policy.maxBytes;
     if (overBudget) {
       notes.push(`${ category }:hard-cap-unavailable:live-open=${ liveWriters }:unknown-liveness=${ unknownLivenessCount }:changed=${ skippedChanged }`);
       return { bytesFreed, notes, blocked: true };
     }
-    return { bytesFreed, notes, blocked: skippedChanged > 0 && liveWriters > 0 };
+    return { bytesFreed, notes, blocked: lockUnavailable > 0 || skippedChanged > 0 || unknownLivenessCount > 0 };
+  }
+
+  /** Collect one bounded process/lsof snapshot per path batch, not per file. */
+  private snapshotLiveness(files: readonly DiagnosticLogFileIdentity[]): DiagnosticLogFileIdentity[] {
+    const result: DiagnosticLogFileIdentity[] = [];
+    for (let start = 0; start < files.length; start += LIVENESS_BATCH_SIZE) {
+      const batch = files.slice(start, start + LIVENESS_BATCH_SIZE);
+      const complete = this.refreshLivenessSnapshots(batch);
+      for (const file of batch) {
+        let liveness: boolean | undefined;
+        if (complete) {
+          try { liveness = this.pathSafety.hasOpenDescriptor(file.absolutePath) } catch { liveness = undefined }
+        }
+        result.push({ ...file, liveness });
+      }
+    }
+    return result;
   }
 
   private inspectCategory(category: DiagnosticLogExpiryCategory, rootDirectory: string): DiagnosticLogInventory {
@@ -290,7 +346,8 @@ export class DiagnosticLogExpiryTask {
       if (result.note) notes.push(`${ category }:${ result.note }`);
       if (!result.complete) complete = false;
     }
-    return { files, complete, notes };
+    const uniqueFiles = new Map(files.map(file => [file.absolutePath, file]));
+    return { files: [...uniqueFiles.values()], complete, notes };
   }
 
   private inspectSegments(category: DiagnosticLogExpiryCategory, rootDirectory: string, segmentsRoot: string): DiagnosticLogInventory {
@@ -313,13 +370,27 @@ export class DiagnosticLogExpiryTask {
       return { files, complete: false, notes: [`${ category }:segment-root-unavailable`] };
     }
     for (const topicName of topicNames) {
-      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/.test(topicName)
-        || !this.isDiagnosticFilename(`${ topicName }.log`, category)) continue;
-      const topicDirectory = path.join(segmentsRoot, topicName);
-      if (!this.directoryStat(rootDirectory, topicDirectory)) {
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$/.test(topicName)) {
+        complete = false;
         notes.push(`${ category }:unowned-topic-directory`);
         continue;
       }
+      const topicDirectory = path.join(segmentsRoot, topicName);
+      if (!this.directoryStat(rootDirectory, topicDirectory)) {
+        complete = false;
+        notes.push(`${ category }:unowned-topic-directory`);
+        continue;
+      }
+
+      // A writer-created topic directory is the ownership marker for both its
+      // active file and every segment, including topics outside legacy lists.
+      const activeResult = this.inspectFile(
+        category, rootDirectory, path.join(rootDirectory, `${ topicName }.log`), undefined, topicDirectory,
+      );
+      if (activeResult.file) files.push(activeResult.file);
+      if (activeResult.note) notes.push(`${ category }:${ activeResult.note }`);
+      if (!activeResult.complete) complete = false;
+
       let segmentNames: string[];
       try { segmentNames = this.fileSystem.readdirSync(topicDirectory).sort() } catch {
         complete = false;
@@ -327,9 +398,14 @@ export class DiagnosticLogExpiryTask {
         continue;
       }
       for (const segmentName of segmentNames) {
-        if (!/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-[A-Za-z0-9-]{8,80}$/.test(segmentName)) continue;
+        if (!/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-[A-Za-z0-9-]{8,80}$/.test(segmentName)) {
+          complete = false;
+          notes.push(`${ category }:unowned-segment-directory`);
+          continue;
+        }
         const segmentDirectory = path.join(topicDirectory, segmentName);
         if (!this.directoryStat(rootDirectory, segmentDirectory)) {
+          complete = false;
           notes.push(`${ category }:unowned-segment-directory`);
           continue;
         }
@@ -339,14 +415,14 @@ export class DiagnosticLogExpiryTask {
           notes.push(`${ category }:segment-unavailable`);
           continue;
         }
-        if (entries.length !== 1) {
-          if (entries.length > 0) notes.push(`${ category }:unowned-segment-contents`);
+        if (entries.length !== 1 || entries[0] !== `${ topicName }.log`) {
+          complete = false;
+          notes.push(`${ category }:unowned-segment-contents`);
           continue;
         }
-        const filename = entries[0];
-        if (path.basename(filename) !== filename || !this.isDiagnosticFilename(filename, category)
-          || path.basename(filename, '.log') !== topicName) continue;
-        const result = this.inspectFile(category, rootDirectory, path.join(segmentDirectory, filename), segmentDirectory);
+        const result = this.inspectFile(
+          category, rootDirectory, path.join(segmentDirectory, entries[0]), segmentDirectory, topicDirectory,
+        );
         if (result.file) files.push(result.file);
         if (result.note) notes.push(`${ category }:${ result.note }`);
         if (!result.complete) complete = false;
@@ -360,23 +436,22 @@ export class DiagnosticLogExpiryTask {
     rootDirectory: string,
     absolutePath: string,
     segmentDirectory?: string,
+    topicDirectory?: string,
   ): { file?: DiagnosticLogFileIdentity; complete: boolean; note?: string } {
     const resolved = path.resolve(absolutePath);
     const relativePath = path.relative(rootDirectory, resolved);
     if (relativePath === '..' || relativePath.startsWith(`..${ path.sep }`) || path.isAbsolute(relativePath)) {
       return { complete: false, note: 'unsafe-path' };
     }
-    if (!this.isSafePath(rootDirectory, resolved)) return { complete: false, note: 'mounted-or-unknown-path' };
     let stat: fs.Stats;
     try { stat = this.fileSystem.lstatSync(resolved) } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       return code === 'ENOENT' ? { complete: true } : { complete: false, note: 'file-unavailable' };
     }
+    if (!this.isSafePath(rootDirectory, resolved)) return { complete: false, note: 'mounted-or-unknown-path' };
     if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || !Number.isSafeInteger(stat.size) || stat.size < 0) {
       return { complete: false, note: 'unsafe-file' };
     }
-    let liveness: boolean | undefined;
-    try { liveness = this.pathSafety.hasOpenDescriptor(resolved) } catch { liveness = undefined }
     const file: DiagnosticLogFileIdentity = {
       category,
       rootDirectory,
@@ -386,16 +461,44 @@ export class DiagnosticLogExpiryTask {
       modifiedAtMs: stat.mtimeMs,
       device: stat.dev,
       inode: stat.ino,
-      liveness,
+      // Filled by one bounded snapshot per batch after inventory is complete.
+      liveness: undefined,
       ...(segmentDirectory ? { segmentDirectory } : {}),
+      ...(topicDirectory ? { topicDirectory } : {}),
     };
     return { file, complete: true };
+  }
+
+  private refreshLivenessSnapshots(files: readonly DiagnosticLogFileIdentity[]): boolean {
+    const paths = files.map(file => file.absolutePath);
+    const refresh = this.pathSafety.refreshOpenDescriptorSnapshots;
+    if (refresh) {
+      try { return refresh.call(this.pathSafety, paths) === true } catch { return false }
+    }
+    // Compatibility for injected safety ports without batch support: refresh
+    // one representative per writer-owned scope, then read every candidate
+    // from that snapshot. Never trigger a full scan once per candidate.
+    const pathsByScope = new Map<string, string>();
+    for (const filePath of paths) {
+      const marker = `${ path.sep }${ DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY }${ path.sep }`;
+      const markerIndex = filePath.lastIndexOf(marker);
+      const scopeRoot = markerIndex >= 0
+        ? path.join(filePath.slice(0, markerIndex), DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY)
+        : path.dirname(filePath);
+      if (!pathsByScope.has(scopeRoot)) pathsByScope.set(scopeRoot, filePath);
+    }
+    for (const filePath of pathsByScope.values()) {
+      let liveness: boolean | undefined;
+      try { liveness = this.pathSafety.hasOpenDescriptor(filePath, true) } catch { liveness = undefined }
+      if (liveness === undefined) return false;
+    }
+    return true;
   }
 
   private revalidate(candidate: DiagnosticLogFileIdentity): 'safe' | 'open' | 'unknown' | 'changed' {
     if (!this.isSafePath(candidate.rootDirectory, candidate.absolutePath)) return 'changed';
     let liveness: boolean | undefined;
-    try { liveness = this.pathSafety.hasOpenDescriptor(candidate.absolutePath, true) } catch { liveness = undefined }
+    try { liveness = this.pathSafety.hasOpenDescriptor(candidate.absolutePath) } catch { liveness = undefined }
     if (liveness === true) return 'open';
     if (liveness === undefined) return 'unknown';
     try {
@@ -412,15 +515,24 @@ export class DiagnosticLogExpiryTask {
     rootDirectory: string,
     directory: string,
     request: DiagnosticLogExpiryRequest,
+    preserveActivePath?: string,
   ): Promise<'removed' | 'unchanged' | 'disabled'> {
+    if (!await this.isEnabled(request)) return 'disabled';
+    const resolvedRoot = path.resolve(rootDirectory);
     const resolved = path.resolve(directory);
-    if (!resolved.startsWith(`${ rootDirectory }${ path.sep }`) || !this.directoryStat(rootDirectory, resolved)) return 'unchanged';
+    if (!resolved.startsWith(`${ resolvedRoot }${ path.sep }`) || !this.directoryStat(resolvedRoot, resolved)) return 'unchanged';
+    if (preserveActivePath) {
+      try { this.fileSystem.lstatSync(preserveActivePath); return 'unchanged' } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return 'unchanged';
+      }
+    }
     let entries: string[];
     try { entries = this.fileSystem.readdirSync(resolved) } catch { return 'unchanged' }
-    if (entries.length !== 0 || !this.isSafePath(rootDirectory, resolved)) return 'unchanged';
-    if (!await this.isEnabled(request)) return 'disabled';
+    if (entries.length !== 0 || !this.isSafePath(resolvedRoot, resolved)) return 'unchanged';
+    // The async setting check happened before all final synchronous checks.
     try { this.fileSystem.rmdirSync(resolved); return 'removed' } catch { return 'unchanged' }
   }
+
 
   private directoryStat(rootDirectory: string, directory: string): fs.Stats | undefined {
     const resolved = path.resolve(directory);
@@ -477,3 +589,4 @@ export class DiagnosticLogExpiryTask {
     return { status, bytesFreed: Math.max(0, Math.trunc(bytesFreed) || 0), notes: notes.slice(0, 40) };
   }
 }
+
