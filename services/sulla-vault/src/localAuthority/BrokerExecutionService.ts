@@ -9,6 +9,7 @@ import type { IncomingMessage } from 'node:http';
 import { validateVaultItemProxy, type VaultItemPlaintext } from '@sulla/vault-crypto';
 
 import { AgentPolicyGate } from './AgentPolicyGate.js';
+import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { ClerkAuthority } from './ClerkAuthority.js';
 import { LocalAuthorityCrypto } from './LocalAuthorityCrypto.js';
 import { APPROVAL_TTL_MS, BROKER_IDENTIFIER_PATTERN, UUID_PATTERN } from './LocalAuthorityLimits.js';
@@ -64,9 +65,10 @@ export class BrokerExecutionService {
         input.responseType ?? 'json', prepared.generation, prepared.maxRequestBytes, timeline, signal,
       );
       signal?.throwIfAborted();
+      const safeResult = this.redactInjectedCredentialEcho(input, prepared, result);
       if (prepared.item) await this.host.parts.brokerAudit.audit(input, prepared.item, false, null);
       signal?.throwIfAborted();
-      return result;
+      return safeResult;
     } catch (error) {
       timeline?.fail(error);
       if (error instanceof LocalVaultError && error !== signal?.reason) await this.host.parts.brokerAudit.auditBrokerDenial(input, error.code);
@@ -193,6 +195,96 @@ export class BrokerExecutionService {
         pod_id: input.claims?.pod_id || serviceId || 'desktop-main',
       },
     };
+  }
+
+  /**
+   * Scrub only buffered generic responses that used Vault credentials. Clerk, OAuth mutations,
+   * cloud lanes, and streaming calls return through separate paths and are intentionally untouched.
+   */
+  private redactInjectedCredentialEcho(
+    input: BrokerExecuteRequest,
+    prepared: { plaintext?: VaultItemPlaintext },
+    response: BrokerExecuteResponse,
+  ): BrokerExecuteResponse {
+    if (input.operation !== 'item.http' && input.injections.length === 0) return response;
+
+    try {
+      const plaintext = prepared.plaintext;
+      if (!plaintext) throw new Error();
+      const secrets = new Set<string>();
+      const remember = (value: unknown) => { if (typeof value === 'string' && value) secrets.add(value); };
+
+      if (input.operation === 'item.http') {
+        const checked = validateVaultItemProxy(plaintext);
+        if (!checked.ok) throw new Error();
+        for (const rule of checked.proxy.rules) {
+          if (rule.scheme === 'Basic') {
+            if (typeof plaintext.username !== 'string' || typeof plaintext.password !== 'string') throw new Error();
+            const encoded = Buffer.from(`${ plaintext.username }:${ plaintext.password }`).toString('base64');
+            remember(plaintext.username);
+            remember(plaintext.password);
+            remember(encoded);
+            remember(`Basic ${ encoded }`);
+            continue;
+          }
+          const source = BrokerCredentialFields.proxySource(plaintext, rule.source);
+          if (typeof source !== 'string') throw new Error();
+          remember(source);
+          remember(rule.scheme === 'raw' ? source : `${ rule.scheme } ${ source }`);
+        }
+      }
+
+      for (const injection of input.injections) {
+        const value = BrokerCredentialFields.credentialField(plaintext, injection.field) ??
+          (input.operation.startsWith('sulla-cloud.') && injection.field === 'api_token'
+            ? BrokerCredentialFields.credentialField(plaintext, 'access_token')
+            : undefined);
+        if (typeof value !== 'string') throw new Error();
+        remember(value);
+        const basicClientId = injection.scheme === 'BasicClient'
+          ? BrokerCredentialFields.credentialField(plaintext, 'client_id')
+          : undefined;
+        if (injection.scheme === 'BasicClient' && typeof basicClientId !== 'string') throw new Error();
+        remember(basicClientId);
+        const injected = injection.scheme === 'GitHubBasic'
+          ? `Basic ${ Buffer.from(`x-access-token:${ value }`).toString('base64') }`
+          : injection.scheme === 'BasicClient'
+            ? `Basic ${ Buffer.from(`${ basicClientId }:${ value }`).toString('base64') }`
+            : injection.scheme && injection.scheme !== 'raw' ? `${ injection.scheme } ${ value }` : value;
+        remember(injected);
+        if (injection.scheme === 'GitHubBasic' || injection.scheme === 'BasicClient') {
+          remember(injected.slice('Basic '.length));
+        }
+      }
+
+      if (secrets.size === 0) return response;
+      return { ...response, body: this.redactBufferedBody(response.body, input.responseType ?? 'json', [...secrets]) };
+    } catch {
+      // Never attach upstream or credential values to the error or logs.
+      throw new LocalVaultError('invalid_upstream_response', 502, 'Broker response could not be safely redacted');
+    }
+  }
+
+  private redactBufferedBody(
+    body: unknown,
+    responseType: NonNullable<BrokerExecuteRequest['responseType']>,
+    secrets: string[],
+  ): unknown {
+    if (responseType === 'base64') {
+      if (body === '') return body;
+      // Opaque bytes cannot be safely rewritten without changing their meaning.
+      throw new Error();
+    }
+    if (responseType === 'text') {
+      if (typeof body !== 'string') throw new Error();
+      return BrokerCredentialFields.redactText(body, secrets);
+    }
+    if (responseType !== 'json') throw new Error();
+    if (typeof body === 'string') return BrokerCredentialFields.redactText(body, secrets);
+
+    const serialized = JSON.stringify(body);
+    if (typeof serialized !== 'string') throw new Error();
+    return JSON.parse(BrokerCredentialFields.redactText(serialized, secrets)) as unknown;
   }
 
   /** Serialize token mutations per integration account (refresh tokens rotate). */
