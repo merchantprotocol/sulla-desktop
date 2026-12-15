@@ -20,7 +20,7 @@ vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: {
     if (sql.includes('use_case_files_export_ledger')) return null;
     return (await db.query(sql, params)).rows[0];
   }),
-  query: vi.fn(async() => []),
+  query: vi.fn(async(sql: string, params: any[] = []) => sql.includes('INSERT INTO use_case_files_export_ledger') ? (await db.query(sql, params)).rows : []),
   getClient: vi.fn(async() => ({
     query: async(sql: string) => {
       if (sql.includes('pg_try_advisory_lock')) return { rows: [{ locked: true }] };
@@ -88,8 +88,28 @@ const versionKey = (fileId: string, versionId: string) => `${ fileId }\0${ versi
 
 function response(value: unknown): Response { return new Response(JSON.stringify(value), { status: 200 }); }
 
-function request(endpoint: string): Promise<Response> {
+const ingested: { path: string; body: string }[] = [];
+
+/** Files ingest: the bytes become the path's new current (draft) version; the published version is unchanged. */
+function ingest(endpoint: string, init: RequestInit): Response {
+  const path = new URL(endpoint, 'http://files.local').searchParams.get('path') ?? '';
+  const body = Buffer.from(init.body as ArrayBuffer).toString('utf8');
+  ingested.push({ path, body });
+  let row = packageRows.find(candidate => candidate.path === path);
+  if (!row) {
+    row = { id: `new-${ packageRows.length }`, path, published_version_id: null };
+    packageRows.push(row);
+  }
+  const versionId = `${ row.id }-draft-${ ingested.length }`;
+  row.current_version_id = versionId;
+  row.draft_version_id = versionId;
+  versionContents.set(versionKey(row.id, versionId), body);
+  return response({ id: row.id, current_version_id: versionId });
+}
+
+function request(endpoint: string, init: RequestInit = {}): Promise<Response> {
   if (endpoint === '/v1/local/system-areas') return Promise.resolve(response([{ id: 'home', systemArea: 'sulla' }]));
+  if (endpoint.startsWith('/v1/local/system-areas/ingest?') && init.method === 'PUT') return Promise.resolve(ingest(endpoint, init));
   if (endpoint.startsWith('/v1/files?')) return Promise.resolve(response(packageRows));
   const preview = endpoint.match(/^\/v1\/files\/([^/]+)\/preview\?versionId=(.+)$/);
   if (preview) {
@@ -134,6 +154,8 @@ describe('published legacy agent registration retry', () => {
     currentPackageText = packageText;
     versions.clear();
     versionContents.clear();
+    ingested.splice(0, ingested.length);
+    await db.exec('TRUNCATE use_case_files_export_ledger');
     packageRows.splice(0, packageRows.length, { ...defaultPackageRow });
     f.initializedRoutes = [];
     f.routeCreated = false;
@@ -350,5 +372,116 @@ describe('published legacy agent registration retry', () => {
 
     expect((await db.query('SELECT name,system_prompt,use_case_file_id FROM agent_definitions WHERE slug=$1', [slug])).rows)
       .toEqual([{ name: 'Agent YAML Winner', system_prompt: 'Keep the existing manifest precedence.', use_case_file_id: 'legacy-agent-yaml' }]);
+  });
+  /** Publish every file at the given ids' current versions as a set of package rows. */
+  function seedPackage(slug: string, files: [id: string, name: string, content: string, versionId: string][]): void {
+    packageRows.splice(0, packageRows.length);
+    for (const [id, name, content, versionId] of files) {
+      packageRows.push({ id, path: `Use Cases/agents/${ slug }/${ name }`, published_version_id: versionId, current_version_id: versionId });
+      versionContents.set(versionKey(id, versionId), content);
+    }
+  }
+
+  const runtimeColumns = `name,description,system_prompt,prompt_content,soul_content,goals_content,allowed_tools,skill_refs,
+    routine_refs,config->>'type' AS type,when_to_call,when_not_to_call,send,returns,cost_tier,can_call,run_location,agent_awareness,enabled`;
+
+  // Story: Jonathon's core workers carry newer prompts and delegation cards in the database than their
+  // stale config.yaml packages in Files; the scan must keep them running and hand him a reviewable draft,
+  // then adopt Files as the source of truth once he publishes that draft.
+  it('keeps a newer owner-edited runtime row over a stale config.yaml, exports it as a draft, and adopts it once published', async() => {
+    // risk: data loss - the first scan after rebuild silently reverting worker prompts and erasing directory cards.
+    const slug = 'runtime-newer-test';
+    const configId = '00000000-0000-4000-8000-000000000001';
+    const staleVersion = '00000000-0000-4000-8000-0000000000a1';
+    f.failRegistrations = 0;
+    const { modelRouter } = await import('@pkg/agent/languagemodels/modelRouter');
+    vi.spyOn(modelRouter, 'getEditableState').mockResolvedValue({ workerBindings: {} } as any);
+    await db.query(`INSERT INTO agent_definitions (id,slug,name,description,system_prompt,prompt_content,soul_content,goals_content,
+      allowed_tools,skill_refs,routine_refs,status,enabled,config,prompt_files,source_kind,when_to_call,when_not_to_call,send,returns,
+      cost_tier,can_call,agent_awareness,run_location,user_edited,use_case_file_id,use_case_version_id)
+      VALUES ('runtime-id',$1,'Runtime Worker','Writes code.','Newer runtime prompt.','Newer runtime prompt.','','',
+      ARRAY['exec'],'{}','{}','production',TRUE,'{"type":"worker"}','{}','local','Use for coding.','Not for design.',
+      'A full brief.','A PR link.','medium','{}',TRUE,'vm',TRUE,NULL,NULL)`, [slug]);
+    const before = (await db.query(`SELECT ${ runtimeColumns } FROM agent_definitions WHERE slug=$1`, [slug])).rows[0];
+    seedPackage(slug, [
+      [configId, 'config.yaml', 'name: Runtime Worker\ndescription: Writes code.\ntype: worker\ntools:\n  - exec\n', staleVersion],
+      ['stale-prompt', 'prompt.md', 'Old Files prompt.', 'stale-prompt-v1'],
+      ['stale-soul', 'soul.md', 'Old Files soul.', 'stale-soul-v1'],
+    ]);
+
+    await new SullaUseCaseFiles(request).scan();
+
+    // The runtime row keeps running unchanged and stays unlinked.
+    expect((await db.query(`SELECT ${ runtimeColumns } FROM agent_definitions WHERE slug=$1`, [slug])).rows[0]).toEqual(before);
+    expect((await db.query('SELECT use_case_file_id,user_edited FROM agent_definitions WHERE slug=$1', [slug])).rows)
+      .toEqual([{ use_case_file_id: null, user_edited: true }]);
+    // One draft version per changed file, config.yaml last; published versions are untouched.
+    expect(ingested.map(item => item.path)).toEqual([
+      `Use Cases/agents/${ slug }/prompt.md`, `Use Cases/agents/${ slug }/soul.md`, `Use Cases/agents/${ slug }/config.yaml`,
+    ]);
+    expect(ingested[0].body).toBe('Newer runtime prompt.');
+    expect(ingested[1].body).toBe('');
+    expect(ingested[2].body).toContain('whenToCall: Use for coding.');
+    expect(ingested[2].body).toContain('runLocation: vm');
+    expect(packageRows.map(row => row.published_version_id)).toEqual([staleVersion, 'stale-prompt-v1', 'stale-soul-v1']);
+    expect((await db.query('SELECT package_key,anchor_file_id,anchor_version_id,completed_at IS NOT NULL AS completed FROM use_case_files_export_ledger')).rows)
+      .toEqual([{ package_key: `agents/${ slug }`, anchor_file_id: configId, anchor_version_id: staleVersion, completed: true }]);
+
+    // A restart before the owner publishes re-exports nothing.
+    await new SullaUseCaseFiles(request).scan();
+    expect(ingested).toHaveLength(3);
+
+    // The owner publishes the exported drafts; the next scan adopts the package without changing the row.
+    for (const row of packageRows) row.published_version_id = row.current_version_id;
+    await new SullaUseCaseFiles(request).scan();
+
+    expect(ingested).toHaveLength(3);
+    expect((await db.query(`SELECT ${ runtimeColumns } FROM agent_definitions WHERE slug=$1`, [slug])).rows[0]).toEqual(before);
+    expect((await db.query('SELECT use_case_file_id,use_case_version_id,user_edited FROM agent_definitions WHERE slug=$1', [slug])).rows)
+      .toEqual([{ use_case_file_id: configId, use_case_version_id: packageRows[0].current_version_id, user_edited: false }]);
+  });
+
+  it('keeps a directory card when a newly published config.yaml omits it', async() => {
+    // risk: data loss - delegation directory cards blanked by manifests that never carried them.
+    const slug = 'directory-keep-test';
+    f.failRegistrations = 0;
+    await db.query(`INSERT INTO agent_definitions (id,slug,name,description,system_prompt,prompt_content,status,enabled,config,source_kind,
+      when_to_call,when_not_to_call,send,returns,cost_tier,can_call,user_edited,use_case_file_id,use_case_version_id)
+      VALUES ('directory-id',$1,'Directory Agent','','Old prompt.','Old prompt.','production',TRUE,'{}','local',
+      'Call for audits.','Not for code.','The scope.','Findings.','low','{reviewer}',FALSE,'directory-config','directory-config-v1')`, [slug]);
+    seedPackage(slug, [
+      ['directory-config', 'config.yaml', 'name: Directory Agent\nwhenNotToCall: ""\n', 'directory-config-v2'],
+      ['directory-prompt', 'prompt.md', 'New published prompt.', 'directory-prompt-v2'],
+    ]);
+
+    await new SullaUseCaseFiles(request).scan();
+
+    expect((await db.query(`SELECT system_prompt,when_to_call,when_not_to_call,send,returns,cost_tier,can_call,use_case_version_id
+      FROM agent_definitions WHERE slug=$1`, [slug])).rows).toEqual([{
+      system_prompt: 'New published prompt.', when_to_call: 'Call for audits.', when_not_to_call: '', send: 'The scope.',
+      returns: 'Findings.', cost_tier: 'low', can_call: ['reviewer'], use_case_version_id: 'directory-config-v2',
+    }]);
+    expect(ingested).toEqual([]);
+  });
+
+  it('projects and links an unlinked runtime row whose content already matches the published config.yaml', async() => {
+    // risk: the migration never completing because identical legacy rows are treated as conflicts.
+    const slug = 'identical-content-test';
+    f.failRegistrations = 0;
+    await db.query(`INSERT INTO agent_definitions (id,slug,name,description,system_prompt,prompt_content,soul_content,goals_content,
+      allowed_tools,skill_refs,routine_refs,status,enabled,config,prompt_files,source_kind,when_to_call,when_not_to_call,send,returns,
+      cost_tier,can_call,agent_awareness,user_edited,use_case_file_id)
+      VALUES ('identical-id',$1,'Same Agent','Same.','Same prompt.','Same prompt.','','',ARRAY['exec'],'{}','{}','production',TRUE,
+      '{"type":"helper"}','{}','filesystem-import','','','','',NULL,'{}',TRUE,FALSE,NULL)`, [slug]);
+    seedPackage(slug, [
+      ['identical-config', 'config.yaml', 'name: Same Agent\ndescription: Same.\ntype: helper\ntools:\n  - exec\nwhenToCall: ""\n', 'identical-config-v1'],
+      ['identical-prompt', 'prompt.md', 'Same prompt.', 'identical-prompt-v1'],
+    ]);
+
+    await new SullaUseCaseFiles(request).scan();
+
+    expect(ingested).toEqual([]);
+    expect((await db.query(`SELECT system_prompt,config,use_case_file_id,use_case_version_id FROM agent_definitions WHERE slug=$1`, [slug])).rows)
+      .toEqual([{ system_prompt: 'Same prompt.', config: { type: 'helper' }, use_case_file_id: 'identical-config', use_case_version_id: 'identical-config-v1' }]);
   });
 });

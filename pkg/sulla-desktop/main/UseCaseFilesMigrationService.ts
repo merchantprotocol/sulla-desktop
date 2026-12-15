@@ -131,6 +131,13 @@ export class UseCaseFilesMigrationService {
   }): Promise<void> {
     const artifact = await this.artifacts.read({ kind: 'agent', slug: input.slug, updated_at: '', use_case_file_id: null });
     const files = configYamlAgentPackage(artifact.manifest as Record<string, any>, input.runtime);
+    // A package-root prompt file the row no longer has would be read back as a prompt; blank it so the
+    // published draft projects exactly the row's prompts.
+    const folder = `${ ROOT }/agents/${ input.slug }/`;
+    for (const row of input.packageRows) {
+      const name = row.path.startsWith(folder) ? row.path.slice(folder.length) : '';
+      if (!row.deleted_at && name.endsWith('.md') && !name.includes('/') && name !== 'environment.md' && files[name] === undefined) files[name] = '';
+    }
     const entries = Object.entries(files).sort(([left], [right]) => left === 'config.yaml' ? 1 : right === 'config.yaml' ? -1 : left.localeCompare(right));
     for (const [name, content] of entries) {
       const path = `${ ROOT }/agents/${ input.slug }/${ name }`;

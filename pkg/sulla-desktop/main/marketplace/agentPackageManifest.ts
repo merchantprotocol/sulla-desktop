@@ -66,6 +66,22 @@ export function readAgentPackage(files: Record<string, string>, slug: string): {
 export interface ConfigYamlRuntimeFields {
   runLocation?: 'vm' | 'container';
   modelSlot?: string | null;
+  /** The row's live prompt; overrides spec.prompt when prompt_content is empty but system_prompt is not. */
+  prompt?: string;
+}
+
+/**
+ * Package-root Markdown that a config.yaml package carries for these prompt columns: the prompt
+ * files themselves, then prompt.md/soul.md/goals.md from the columns when no file supplies them.
+ */
+export function configYamlMarkdownFiles(promptFiles: unknown, columns: { prompt?: unknown; soul?: unknown; goals?: unknown }): Record<string, string> {
+  const source = promptFiles && typeof promptFiles === 'object' && !Array.isArray(promptFiles) ? promptFiles as Record<string, unknown> : {};
+  const files = Object.fromEntries(Object.entries(source)
+    .filter(([name, value]) => !name.includes('/') && name.endsWith('.md') && name !== 'environment.md' && typeof value === 'string')) as Record<string, string>;
+  if (files['prompt.md'] === undefined && typeof columns.prompt === 'string') files['prompt.md'] = columns.prompt;
+  if (files['soul.md'] === undefined && typeof columns.soul === 'string' && columns.soul) files['soul.md'] = columns.soul;
+  if (files['goals.md'] === undefined && typeof columns.goals === 'string' && columns.goals) files['goals.md'] = columns.goals;
+  return files;
 }
 
 /**
@@ -104,12 +120,7 @@ export function configYamlAgentPackage(manifest: Record<string, any>, runtime: C
       frontDoor:     directory.frontDoor,
     }),
   };
-  const promptFiles = Object.fromEntries(Object.entries(spec.promptFiles ?? {})
-    .filter(([name, value]) => !name.includes('/') && name.endsWith('.md') && name !== 'environment.md' && typeof value === 'string')) as Record<string, string>;
-  const files: Record<string, string> = { ...promptFiles };
-  if (files['prompt.md'] === undefined && typeof spec.prompt === 'string') files['prompt.md'] = spec.prompt;
-  if (files['soul.md'] === undefined && typeof spec.soul === 'string' && spec.soul) files['soul.md'] = spec.soul;
-  if (files['goals.md'] === undefined && typeof spec.goals === 'string' && spec.goals) files['goals.md'] = spec.goals;
+  const files = configYamlMarkdownFiles(spec.promptFiles, { prompt: runtime.prompt ?? spec.prompt, soul: spec.soul, goals: spec.goals });
   files['config.yaml'] = yaml.stringify(config);
   return files;
 }

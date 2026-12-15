@@ -227,7 +227,7 @@ export class SullaUseCaseFiles {
     const runLocation = runtime.run_location === 'vm' || runtime.run_location === 'container' ? runtime.run_location : undefined;
     await this.migration.exportRuntimeDraft(area.id, {
       slug, packageRows, publishedAnchor:{ id:anchor.id, versionId },
-      runtime:{ runLocation, modelSlot:runtime.model_slot },
+      runtime:{ runLocation, modelSlot:runtime.model_slot, prompt:this.runtimeComparison.rowPrompt(runtime) },
     });
   }
 
@@ -365,7 +365,8 @@ export class SullaUseCaseFiles {
         name:rename && metadata.title === rename[2] ? rename[3] : metadata.title, description:metadata.description ?? '',
         prompt:spec.prompt, soul:spec.soul ?? '', goals:spec.goals ?? '',
         tools:strings(spec.tools), skills:strings(spec.skills), routines:strings(spec.routines),
-        config:spec.config ?? {}, promptFiles:spec.promptFiles ?? {},
+        // A config.yaml manifest folds first-class columns into its top level; only its free-form keys are config.
+        config:anchorName === 'config.yaml' ? this.runtimeComparison.storedConfig(spec.config) : spec.config ?? {}, promptFiles:spec.promptFiles ?? {},
         whenToCall:directory.whenToCall ?? null, whenNotToCall:directory.whenNotToCall ?? null,
         send:directory.send ?? null, returns:directory.returns ?? null, costTier:directory.costTier ?? null,
         canCall:directory.canCall === undefined || directory.canCall === null ? null : strings(directory.canCall),
@@ -392,11 +393,12 @@ export class SullaUseCaseFiles {
         const content = agentContent;
         const profileChoice = spec.modelChoice?.mode === 'class' ? spec.modelChoice : spec.config?.modelChoice;
         const category = profileChoice?.mode === 'class' ? new AgentModelCategoryPolicy().resolve({ choice: profileChoice, slug }) : null;
-        // A missing value preserves the row at conflict time, not the pre-transaction snapshot.
+        // A missing value preserves the row at conflict time, not the pre-transaction snapshot. A projected row now
+        // matches its published Files version, so user_edited clears and later publications project normally.
         const runLocation = content.runLocation ?? null;
         const registered = await client.query(`INSERT INTO agent_definitions(id,slug,name,description,system_prompt,soul_content,allowed_tools,skill_refs,routine_refs,model_priority,version,status,enabled,config,prompt_content,goals_content,prompt_files,provider,model,model_slot,source_kind,when_to_call,when_not_to_call,send,returns,cost_tier,can_call,front_door,use_case_file_id,use_case_version_id,agent_awareness,model_choice)
           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'[]','1.0.0','production',COALESCE($26,TRUE),$10,$5,$11,$12,$13,NULL,$14,'local',COALESCE($15,''),COALESCE($16,''),COALESCE($17,''),COALESCE($18,''),$19,COALESCE($20::text[],'{}'::text[]),$21,$22,$23,COALESCE($24,TRUE),$25)
-          ${ !observedAgent ? 'ON CONFLICT DO NOTHING' : `ON CONFLICT(slug) DO UPDATE SET name=EXCLUDED.name,description=EXCLUDED.description,system_prompt=EXCLUDED.system_prompt,soul_content=EXCLUDED.soul_content,allowed_tools=EXCLUDED.allowed_tools,skill_refs=EXCLUDED.skill_refs,routine_refs=EXCLUDED.routine_refs,status='production',enabled=CASE WHEN agent_definitions.use_case_file_id IS NULL THEN COALESCE($26,TRUE) ELSE COALESCE($26,agent_definitions.enabled) END,config=EXCLUDED.config,prompt_content=EXCLUDED.prompt_content,goals_content=EXCLUDED.goals_content,prompt_files=EXCLUDED.prompt_files,provider=EXCLUDED.provider,model=NULL,model_slot=EXCLUDED.model_slot,source_kind=CASE WHEN agent_definitions.source_kind='marketplace' THEN EXCLUDED.source_kind ELSE agent_definitions.source_kind END,when_to_call=COALESCE($15,agent_definitions.when_to_call),when_not_to_call=COALESCE($16,agent_definitions.when_not_to_call),send=COALESCE($17,agent_definitions.send),returns=COALESCE($18,agent_definitions.returns),cost_tier=COALESCE($19,agent_definitions.cost_tier),can_call=COALESCE($20::text[],agent_definitions.can_call),front_door=COALESCE(agent_definitions.front_door,EXCLUDED.front_door),use_case_file_id=EXCLUDED.use_case_file_id,use_case_version_id=EXCLUDED.use_case_version_id,agent_awareness=COALESCE($24,agent_definitions.agent_awareness),updated_at=NOW()` }
+          ${ !observedAgent ? 'ON CONFLICT DO NOTHING' : `ON CONFLICT(slug) DO UPDATE SET name=EXCLUDED.name,description=EXCLUDED.description,system_prompt=EXCLUDED.system_prompt,soul_content=EXCLUDED.soul_content,allowed_tools=EXCLUDED.allowed_tools,skill_refs=EXCLUDED.skill_refs,routine_refs=EXCLUDED.routine_refs,status='production',enabled=CASE WHEN agent_definitions.use_case_file_id IS NULL THEN COALESCE($26,TRUE) ELSE COALESCE($26,agent_definitions.enabled) END,config=EXCLUDED.config,prompt_content=EXCLUDED.prompt_content,goals_content=EXCLUDED.goals_content,prompt_files=EXCLUDED.prompt_files,provider=EXCLUDED.provider,model=NULL,model_slot=EXCLUDED.model_slot,source_kind=CASE WHEN agent_definitions.source_kind='marketplace' THEN EXCLUDED.source_kind ELSE agent_definitions.source_kind END,when_to_call=COALESCE($15,agent_definitions.when_to_call),when_not_to_call=COALESCE($16,agent_definitions.when_not_to_call),send=COALESCE($17,agent_definitions.send),returns=COALESCE($18,agent_definitions.returns),cost_tier=COALESCE($19,agent_definitions.cost_tier),can_call=COALESCE($20::text[],agent_definitions.can_call),front_door=COALESCE(agent_definitions.front_door,EXCLUDED.front_door),use_case_file_id=EXCLUDED.use_case_file_id,use_case_version_id=EXCLUDED.use_case_version_id,agent_awareness=COALESCE($24,agent_definitions.agent_awareness),user_edited=FALSE,updated_at=NOW()` }
           ${ !observedAgent ? '' : `WHERE agent_definitions.id=EXCLUDED.id
             AND agent_definitions.source_kind=$27
             AND agent_definitions.use_case_file_id IS NOT DISTINCT FROM $28
