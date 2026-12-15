@@ -85,7 +85,14 @@ class RetryFenceHarness {
     },
   } as unknown as LocalAuthorityHost;
   readonly client = new SyntheticRetryClient(this.host, this.factory);
+  readonly retryBackoffStarted: Promise<void>;
+  private markRetryBackoffStarted: (() => void) | undefined;
+  private retryChecks = 0;
   cacheGeneration = 11;
+
+  constructor() {
+    this.retryBackoffStarted = new Promise(resolve => { this.markRetryBackoffStarted = resolve; });
+  }
 
   open(withFence: boolean): Promise<LocalVaultError> {
     const capturedGeneration = this.cacheGeneration;
@@ -99,7 +106,11 @@ class RetryFenceHarness {
         onRequest: () => undefined,
         onResponse: () => undefined,
         onError: (_request, error) => resolve(error),
-        canRetry: () => true,
+        canRetry: () => {
+          this.retryChecks++;
+          if (this.retryChecks === 2) this.markRetryBackoffStarted?.();
+          return true;
+        },
         ...(withFence ? {
           beforeAttempt: () => {
             if (capturedGeneration !== this.cacheGeneration) {
@@ -142,6 +153,7 @@ describe('Vault outbound retry generation fence', () => {
 
     await harness.client.freshResolutionStarted;
     expect(harness.factory.requests).toHaveLength(1);
+    await harness.retryBackoffStarted;
     harness.cacheGeneration++;
     await expect(failed).resolves.toMatchObject({
       code: 'stale_credential_cache',
