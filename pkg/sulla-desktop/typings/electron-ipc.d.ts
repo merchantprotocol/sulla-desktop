@@ -586,6 +586,15 @@ export interface IpcMainInvokeEvents {
   'sulla-settings:wait-for-backends': (payload: { startupId: string; windowKey: string }) => void;
   'vault:view-owned': (ownerId: string) => boolean;
   'vault:view-open': (bounds: Electron.Rectangle, hint?: Record<string, unknown>) => { state: 'opened'; expiresAt: number } | { state: 'cancelled' };
+  'vault:integration-account-revision': (input: { integrationId: string; accountId: string }) => { revision: number };
+  'vault:save-integration-account': (input: {
+    integrationId: string;
+    accountId: string;
+    expectedRevision: number;
+    values: Record<string, string>;
+    deletedProperties: string[];
+    accountLabel?: string;
+  }) => { revision: number };
   'vault:view-theme': (ownerId: string, theme: import('@pkg/shared/vaultTheme').VaultTheme) => void;
   'vault:view-bounds': (ownerId: string, bounds: Electron.Rectangle) => void;
   'vault:view-hide': (ownerId: string) => void;

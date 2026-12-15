@@ -513,7 +513,7 @@
                 d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"
               />
             </svg>
-            {{ saveFeedback && !saveFeedback.error ? 'Saved' : (saving ? 'Saving...' : (isEditing ? 'Save Changes' : 'Connect Account')) }}
+            {{ saveFeedback && !saveFeedback.error && saveFeedback.message === 'Saved.' ? 'Saved' : (saving ? 'Saving...' : (isEditing ? 'Save Changes' : 'Connect Account')) }}
           </button>
           <button
             type="button"
@@ -602,7 +602,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onBeforeUnmount, onMounted, watch } from 'vue';
+import { ref, computed, nextTick, onBeforeUnmount, onMounted, watch } from 'vue';
 
 import { integrations as baseCatalog } from '@pkg/agent/integrations/catalog';
 import type { Integration } from '@pkg/agent/integrations/types';
@@ -646,6 +646,10 @@ const originalFormData = ref<Record<string, string>>({});
 const touchedProperties = ref(new Set<string>());
 const errors = ref<Record<string, string>>({});
 const saveFeedback = ref<{ message: string; error: boolean; openVault?: boolean } | null>(null);
+const accountRevision = ref<number | null>(null);
+const accountRevisionError = ref('');
+let accountLoadGeneration = 0;
+let accountRevisionPromise: Promise<number | null> | null = null;
 const passwordVisible = ref<Record<string, boolean>>({});
 const oauthError = ref('');
 
@@ -676,11 +680,16 @@ const integrationIcon = computed(() => {
 });
 
 async function loadIntegration() {
+  const generation = ++accountLoadGeneration;
+  accountRevision.value = null;
+  accountRevisionError.value = '';
+  accountRevisionPromise = null;
   loading.value = true;
   try {
     await integrationService.initialize();
     const extensionService = getExtensionService();
     await extensionService.initialize();
+    if (generation !== accountLoadGeneration) return;
     const catalog: Record<string, Integration> = { ...baseCatalog };
     for (const ext of extensionService.getExtensionIntegrations()) {
       catalog[ext.id] = ext;
@@ -710,7 +719,31 @@ async function loadIntegration() {
     }
 
     if (props.accountId && integration.value) {
+      if (usesContainerVaultAuthority()) {
+        accountRevisionPromise = ipcRenderer.invoke('vault:integration-account-revision', {
+          integrationId: props.integrationId,
+          accountId:     props.accountId,
+        }).then(result => {
+          if (!Number.isSafeInteger(result?.revision) || result.revision < 1) {
+            throw new Error('The Vault could not confirm this account revision.');
+          }
+          if (generation === accountLoadGeneration) accountRevision.value = result.revision;
+          return result.revision;
+        }).catch(error => {
+          if (generation === accountLoadGeneration) {
+            accountRevisionError.value = error instanceof Error
+              ? error.message
+              : 'Could not verify this account before saving.';
+          }
+          return null;
+        });
+        // Capture the revision before form values are loaded. A later write conflicts
+        // rather than replaying a stale field over a newer owner edit.
+        await accountRevisionPromise;
+      }
+      if (generation !== accountLoadGeneration) return;
       const formValues = await integrationService.getFormValues(props.integrationId, props.accountId);
+      if (generation !== accountLoadGeneration) return;
       const data: Record<string, string> = {};
       const loadedExtraUrls: { property: string; value: string }[] = [];
       const loadedCustomProps: { property: string; originalKey: string; key: string; value: string }[] = [];
@@ -741,15 +774,16 @@ async function loadIntegration() {
       customProperties.value = loadedCustomProps;
       originalCustomProperties.value = Object.fromEntries(loadedCustomProps.map(({ property, value }) => [property, value]));
       const label = await integrationService.getAccountLabel(props.integrationId, props.accountId);
+      if (generation !== accountLoadGeneration) return;
       accountLabel.value = label;
       originalAccountLabel.value = label;
     }
 
     fetchAllSelectOptions();
   } catch (err) {
-    console.error('[AccountEditor] Failed to load:', err);
+    if (generation === accountLoadGeneration) console.error('[AccountEditor] Failed to load:', err);
   } finally {
-    loading.value = false;
+    if (generation === accountLoadGeneration) loading.value = false;
   }
 }
 
@@ -830,13 +864,10 @@ function validateForm(): boolean {
 async function handleSave() {
   saveFeedback.value = null;
   if (!integration.value) return;
-  if (usesContainerVaultAuthority()) {
+  if (usesContainerVaultAuthority() && !isEditing.value) {
     saveFeedback.value = {
-      message: isEditing.value
-        ? 'This form cannot write credentials while the isolated Vault owns them. Open the owner-safe Password Vault editor to change this account.'
-        : 'This form cannot create credentials while the isolated Vault owns them. Use the guided Integrations connect flow instead.',
-      error:     true,
-      openVault: isEditing.value,
+      message: 'This form cannot create credentials while the isolated Vault owns them. Use the guided Integrations connect flow instead.',
+      error:   true,
     };
     return;
   }
@@ -949,19 +980,45 @@ async function handleSave() {
       }
     }
 
-    // setFormValues is an upsert, not a snapshot replacement: omitting an
-    // unchanged field preserves its stored value; intentional row removals use
-    // the explicit delete path instead of replaying stale form snapshots.
-    if (inputs.length > 0) await integrationService.setFormValues(inputs);
-    for (const property of propertiesToDelete) {
-      await integrationService.deleteIntegrationValue(props.integrationId, property, targetAccountId);
-    }
     const label = accountLabel.value.trim();
-    if (label && (!isEditing.value || label !== originalAccountLabel.value)) {
-      await integrationService.setAccountLabel(props.integrationId, targetAccountId, label);
-    }
+    const labelChanged = !!label && (!isEditing.value || label !== originalAccountLabel.value);
 
-    if (!isEditing.value) {
+    if (isEditing.value) {
+      const hasChanges = inputs.length > 0 || propertiesToDelete.size > 0 || labelChanged;
+      if (!hasChanges) {
+        saveFeedback.value = { message: 'No changes to save.', error: false };
+        return;
+      }
+      if (usesContainerVaultAuthority()) {
+        const expectedRevision = accountRevision.value;
+        if (typeof expectedRevision !== 'number' || !Number.isSafeInteger(expectedRevision) || expectedRevision < 1) {
+          throw new Error(accountRevisionError.value || 'Could not verify this account before saving. Reopen the account and try again.');
+        }
+        const saved = await ipcRenderer.invoke('vault:save-integration-account', {
+          integrationId:     props.integrationId,
+          accountId:         targetAccountId,
+          expectedRevision,
+          values:            Object.fromEntries(inputs.map(input => [input.property, input.value])),
+          deletedProperties: [...propertiesToDelete],
+          ...(labelChanged ? { accountLabel: label } : {}),
+        });
+        if (!Number.isSafeInteger(saved?.revision) || saved.revision <= expectedRevision) {
+          throw new Error('The Vault did not confirm the account save.');
+        }
+        accountRevision.value = saved.revision;
+      } else {
+        if (inputs.length > 0) await integrationService.setFormValues(inputs);
+        for (const property of propertiesToDelete) {
+          await integrationService.deleteIntegrationValue(props.integrationId, property, targetAccountId);
+        }
+        if (labelChanged) await integrationService.setAccountLabel(props.integrationId, targetAccountId, label);
+      }
+    } else {
+      if (inputs.length > 0) await integrationService.setFormValues(inputs);
+      for (const property of propertiesToDelete) {
+        await integrationService.deleteIntegrationValue(props.integrationId, property, targetAccountId);
+      }
+      if (labelChanged) await integrationService.setAccountLabel(props.integrationId, targetAccountId, label);
       await integrationService.setConnectionStatus(props.integrationId, true, targetAccountId);
       const accounts = await integrationService.getAccounts(props.integrationId);
       if (accounts.length <= 1) {
@@ -985,6 +1042,7 @@ async function handleSave() {
     saveFeedback.value = {
       message: err instanceof Error ? err.message : 'Could not save account. Please try again.',
       error:   true,
+      openVault: usesContainerVaultAuthority() && isEditing.value,
     };
   } finally {
     saving.value = false;
@@ -1105,6 +1163,9 @@ watch(() => [props.integrationId, props.accountId], () => {
   saveFeedback.value = null;
   accountLabel.value = '';
   originalAccountLabel.value = '';
+  accountRevision.value = null;
+  accountRevisionError.value = '';
+  accountRevisionPromise = null;
   extraUrls.value = [];
   originalExtraUrls.value = {};
   customProperties.value = [];
