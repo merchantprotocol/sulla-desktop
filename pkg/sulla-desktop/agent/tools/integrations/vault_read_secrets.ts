@@ -153,7 +153,7 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
           responseString += `- ${ prop.title } (${ prop.key }): ${ displayValue } (${ prop.required ? 'Required' : 'Optional' })\n`;
         });
 
-        if (verifiedCaller) {
+        if (verifiedCaller && account_id !== undefined) {
           try {
             const presence = await configuredVaultBrokerProvider.requireConfiguredCredentialBroker()
               .integrationPresenceForAgent(
@@ -164,7 +164,7 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
               );
             const accountPresence = presence.accounts.find(account => account.accountId === acct.account_id);
             const additionalProperties = Object.entries(accountPresence?.properties ?? {})
-              .filter(([name]) => !catalogPropertyNames.has(name));
+              .filter(([name, present]) => typeof present === 'boolean' && !catalogPropertyNames.has(name));
             if (additionalProperties.length > 0) {
               responseString += 'Additional credential presence:\n';
               for (const [name, present] of additionalProperties) {
