@@ -75,6 +75,7 @@ describe('GitHub broker HTTP transport', () => {
   // Asked: 2026-12-15 · Source: issue #3921 follow-up review
   // Catches: retrying a mutating receive-pack after an explicit typed VAULT_BUSY refusal
   it('does not replay receive-pack after a typed Vault busy refusal', async() => {
+    executeStream.mockClear();
     executeStream.mockRejectedValue(new VaultBrokerError('VAULT_BUSY', 'Vault is busy', 503));
 
     const received = await withGitHubBrokerRemote({} as any, 'https://github.com/acme/repo.git', async proxyUrl => {
