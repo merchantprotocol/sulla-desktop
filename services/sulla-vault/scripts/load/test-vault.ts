@@ -6,6 +6,7 @@
 import { PGlite } from '@electric-sql/pglite';
 import { pgcrypto } from '@electric-sql/pglite/contrib/pgcrypto';
 import express from 'express';
+import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import https from 'node:https';
 import v8 from 'node:v8';
@@ -24,6 +25,7 @@ import { VaultRepositories } from '../../src/repositories/VaultRepositories.js';
 import { VaultProfileSessionFactory } from '../../src/profiles/VaultProfileSessionFactory.js';
 import { TestOnlyUpstreamHttpClient } from './TestOnlyUpstreamHttpClient.js';
 import { RequestTimingRegistry } from './RequestTimingRegistry.js';
+import { AdmissionController } from '../../src/http/AdmissionController.js';
 
 const TEST_VAULT_HOST = '127.0.0.1';
 const TEST_VAULT_PORT = 40_135;
@@ -80,9 +82,15 @@ class TestVaultProcess {
       host => new TestOnlyUpstreamHttpClient(host as LocalAuthorityHost, upstreamOrigin, upstreamCa),
     );
     const callInstrumentation = new VaultCallInstrumentation();
+    const configuredBudgetBytes = Number(this.required('SULLA_VAULT_MEMORY_BUDGET_BYTES'));
+    if (!Number.isSafeInteger(configuredBudgetBytes) || configuredBudgetBytes <= 0) {
+      throw new Error('SULLA_VAULT_MEMORY_BUDGET_BYTES must be a positive integer for the synthetic child');
+    }
+    const admissionController = new AdmissionController({ budgetBytes: configuredBudgetBytes });
     const routes = new VaultApplication(database as unknown as Database, config, {
       localAuthority: authority,
       callInstrumentation,
+      admissionController,
     }).build();
     const app = express();
     let serverMaxConnections: number | 'unlimited' = 'unlimited';
@@ -91,7 +99,9 @@ class TestVaultProcess {
       if (requestId) requestTimings.recordRequestReceived(requestId);
       next();
     });
-    app.get('/_load/metrics', (_request, response) => response.json({
+    app.get('/_load/metrics', (_request, response) => {
+      const admission = admissionController.snapshot();
+      response.json({
       memory: process.memoryUsage(),
       nodeVersion: process.version,
       heapSizeLimitBytes: v8.getHeapStatistics().heap_size_limit,
@@ -101,7 +111,16 @@ class TestVaultProcess {
       uvThreadpoolSize: Number(process.env.UV_THREADPOOL_SIZE ?? 4),
       httpsServerMaxConnections: serverMaxConnections,
       eventLoopLagP99Ms: Number(eventLoopDelay.percentile(99)) / 1_000_000,
-    }));
+      admission: {
+        ...admission,
+        configuredBudgetBytes,
+        availableHeadroomBytes: admission.memoryBudgetBytes - admission.rssBytes - admission.reservedBytes,
+        cgroupMemoryLimitBytes: this.cgroupMemoryLimitBytes(),
+        requestReservationRule: 'content-length + 131072 response bytes',
+        rejectionSource: 'services/sulla-vault/src/http/AdmissionController.ts:151-156',
+      },
+      });
+    });
     app.get('/_load/timings', (_request, response) => response.json({ receivedAtNs: requestTimings.snapshot() }));
     app.use(routes);
     const server = https.createServer({
@@ -177,6 +196,18 @@ class TestVaultProcess {
     const value = this.environment[name]?.trim();
     if (!value) throw new Error(`Missing synthetic harness setting: ${ name }`);
     return value;
+  }
+
+  private cgroupMemoryLimitBytes(): number | null {
+    for (const path of ['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes']) {
+      try {
+        const raw = readFileSync(path, 'utf8').trim();
+        if (raw === 'max') continue;
+        const value = Number(raw);
+        if (Number.isSafeInteger(value) && value > 0 && value < Number.MAX_SAFE_INTEGER / 2) return value;
+      } catch { /* try the other cgroup layout */ }
+    }
+    return null;
   }
 }
 

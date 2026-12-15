@@ -22,6 +22,7 @@ const SOFT_VAULT_LIMIT_MIB = 768;
 const EXPECTED_VAULT_OLD_SPACE_MIB = 256;
 const VAULT_SEMI_SPACE_MIB = 2;
 const DEFAULT_VAULT_PORT = 40_135;
+const SYNTHETIC_VAULT_MEMORY_BUDGET_BYTES = 640 * 1024 * 1024;
 
 interface PhaseSummary {
   requested: number;
@@ -86,6 +87,10 @@ export class VaultLoadRunner {
     try {
       const upstreamAddress = await upstream.start();
       upstreamStarted = true;
+      const requestedSyntheticBudget = Number(process.env.SULLA_LOAD_SYNTHETIC_MEMORY_BUDGET_BYTES ?? SYNTHETIC_VAULT_MEMORY_BUDGET_BYTES);
+      if (!Number.isSafeInteger(requestedSyntheticBudget) || requestedSyntheticBudget <= 0 || requestedSyntheticBudget > 768 * 1024 * 1024) {
+        throw new Error('Synthetic Vault memory budget must be a positive integer no larger than 768 MiB');
+      }
       vault = new TestVaultInstance({
         tempDir: this.tempDirectory,
         vaultCertificatePath: certificates.vaultCertificatePath,
@@ -95,6 +100,7 @@ export class VaultLoadRunner {
         upstreamOrigin: upstreamAddress.origin,
         identities,
         cpuProfileDirectory: this.options.cpuProfileDirectory,
+        memoryBudgetBytes: requestedSyntheticBudget,
       });
       await vault.start();
       const { principalId } = await vault.provisionSyntheticCredential();
@@ -108,6 +114,11 @@ export class VaultLoadRunner {
         : null;
       const body = this.syntheticProviderBody(this.options.bodyBytes);
       const baseline = await this.singleCallBaseline(streamClient, vault, upstream, body);
+      const baselineIsKnownGood = baseline.status === 200 && baseline.failed === false && baseline.upstreamRequests === 1;
+      if (!baselineIsKnownGood && process.env.SULLA_LOAD_ALLOW_BASELINE_REFUSAL !== 'true') {
+        const admission = (await vault.readMetrics()).admission;
+        throw new Error(`Known-good no-stall upstream check failed before measurement: ${ JSON.stringify({ baseline, admission }) }`);
+      }
       const mainHoldSeconds = this.options.durationSeconds || this.options.holdSeconds;
       const main = await this.saturationRun(streamClient, vault, upstream, probes, body, baseline, mainHoldSeconds);
       const cancellation = await this.cancelAndRecover(streamClient, vault, upstream, body, this.options.cancelCount);
@@ -172,6 +183,8 @@ export class VaultLoadRunner {
           database: 'fresh PGlite data directory for this run; no Postgres/container or live vault used',
           upstreamConnectTiming: 'vault request middleware receive to synthetic HTTPS secureConnection; includes request parsing, PGlite credential lookup, localhost-only DNS/libuv resolver and outbound TLS connect',
           vaultPort: DEFAULT_VAULT_PORT,
+          syntheticVaultMemoryBudgetBytes: requestedSyntheticBudget,
+          knownGoodNoStallUpstreamBeforeMeasurement: baselineIsKnownGood,
           realVaultPortTouched: false,
         },
         transport: {
@@ -189,6 +202,7 @@ export class VaultLoadRunner {
             nodeOptions: vaultRuntimeMetrics.nodeOptions ?? '--max-old-space-size=256 --max-semi-space-size=2',
             heapSizeLimitMiB: LoadReport.mib(Number(vaultRuntimeMetrics.heapSizeLimitBytes)),
             outboundAgentKeepAlive: vaultRuntimeMetrics.outboundAgentKeepAlive ?? null,
+            admission: vaultRuntimeMetrics.admission ?? null,
           },
         },
         baseline,

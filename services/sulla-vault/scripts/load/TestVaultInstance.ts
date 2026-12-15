@@ -29,6 +29,7 @@ export interface TestVaultOptions {
   upstreamOrigin: string;
   identities: SyntheticServiceIdentities;
   cpuProfileDirectory?: string | null;
+  memoryBudgetBytes?: number;
 }
 
 export interface TestVaultProcessStatus {
@@ -83,6 +84,8 @@ export class TestVaultInstance {
       SULLA_LOAD_APPROVAL_TOKEN: this.identities.approval,
       SULLA_LOAD_FILES_TOKEN: this.identities.files,
       SULLA_LOAD_BOOTSTRAP_TOKEN: this.identities.bootstrap,
+      // Synthetic child only: do not inherit or alter the production Vault budget.
+      SULLA_VAULT_MEMORY_BUDGET_BYTES: String(this.options.memoryBudgetBytes ?? 640 * 1024 * 1024),
     };
     const scriptArgs = ['--tsconfig', resolve(this.scriptDir, 'tsconfig.load.json'), resolve(this.scriptDir, 'test-vault.ts')];
     const profileDirectory = this.options.cpuProfileDirectory;

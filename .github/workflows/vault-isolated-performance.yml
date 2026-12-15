@@ -30,6 +30,15 @@ jobs:
             services/sulla-vault/scripts/load/test-load.ts \
             --scenario load --concurrency 30 --body-bytes 2097152 --hold-seconds 1 --cancel 0 \
             > artifacts/unprofiled-30x2mib.json
+      - name: Independent low-budget memory-refusal control
+        env:
+          SULLA_LOAD_SYNTHETIC_MEMORY_BUDGET_BYTES: '67108864'
+          SULLA_LOAD_ALLOW_BASELINE_REFUSAL: 'true'
+        run: |
+          node_modules/.bin/tsx --tsconfig services/sulla-vault/scripts/load/tsconfig.load.json \
+            services/sulla-vault/scripts/load/test-load.ts \
+            --scenario load --concurrency 1 --body-bytes 1024 --hold-seconds 1 --cancel 0 \
+            > artifacts/low-budget-memory-refusal.json
       - name: CPU-profiled 30 x 2 MiB pass without deliberate stall
         run: |
           mkdir -p artifacts/cpu-profile
