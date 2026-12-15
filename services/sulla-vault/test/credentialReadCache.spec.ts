@@ -137,9 +137,11 @@ class BrokerCredentialHarness {
       credential_scope: { integration_id: 'synthetic-integration', account_id: 'synthetic-account' },
     },
     ref: { integrationId: 'synthetic-integration', accountId: 'synthetic-account' },
-    injections: [],
+    injections: [{ target: 'header', name: 'authorization', field: 'api_key', scheme: 'Bearer' }],
     url: 'https://synthetic.example/execute',
   };
+  decryptions = 0;
+  readonly upstreamHeaders: Record<string, string>[] = [];
 
   constructor(cacheEnabled = true) {
     const session = new VaultProfileSession({ profileId: 'synthetic-profile', generation: new ProfileGeneration(1) }, this.database as unknown as Database);
@@ -154,9 +156,25 @@ class BrokerCredentialHarness {
       approvalServiceToken: 'synthetic-approval-token-00000000000000',
       brokerServiceToken: 'synthetic-broker-token-0000000000000000',
       filesServiceToken: 'synthetic-files-token-00000000000000000',
+      brokerServiceId: 'synthetic-broker',
       credentialReadCacheEnabled: cacheEnabled,
-    }, undefined, repositories);
+    }, undefined, repositories, undefined, undefined, undefined, host => ({
+      validateTarget: async(raw: string) => Object.assign(new URL(raw), {
+        pinnedAddress: '192.0.2.1', pinnedFamily: 4 as const, pinnedAddresses: [{ address: '192.0.2.1', family: 4 as const }],
+      }),
+      send: async(_target: URL, _method: string, headers: Record<string, string>) => {
+        this.upstreamHeaders.push({ ...headers });
+        return { status: 200, headers: {}, body: { ok: true } };
+      },
+    } as never));
     this.installUnlockedKeys();
+    this.authority.openItemText = async() => {
+      this.decryptions++;
+      return JSON.stringify({
+        type: 'login', name: 'Synthetic model credential', password: 'synthetic-model-secret',
+        agentPolicy: this.database.row.agent_policy,
+      });
+    };
   }
 
   async read(host: string | null = null, timeline?: CallTimeline): Promise<ItemRow> {
@@ -172,9 +190,58 @@ class BrokerCredentialHarness {
     };
     (this.authority as unknown as { keys: UnlockedKeys }).keys = keys;
   }
+
+  async execute(): Promise<void> {
+    await this.authority.execute(this.input, 'synthetic-broker', 'synthetic-broker-token-0000000000000000');
+  }
 }
 
 describe('broker credential read cache', () => {
+  // Story: Agents can launch ten model sessions while the unlocked Vault serves the common
+  // model credential from memory after the first database read and decrypt.
+  // Asked: 2026-12-14 · Source: VAULT-CACHE-BRIEF.md and acceptance C1
+  // Catches: the real broker request path consulting Postgres or decrypting again on warm launches
+  it('serves ten sequential broker requests with one read and decrypt per cache lifetime', async() => {
+    const harness = new BrokerCredentialHarness();
+    const elapsedMs: number[] = [];
+
+    for (let launch = 0; launch < 10; launch++) {
+      const startedAt = performance.now();
+      await harness.execute();
+      elapsedMs.push(performance.now() - startedAt);
+    }
+
+    expect(harness.database.acquisitions).toBe(1);
+    expect(harness.decryptions).toBe(1);
+    expect(harness.upstreamHeaders).toHaveLength(10);
+    expect(harness.upstreamHeaders.every(headers => headers.authorization === 'Bearer synthetic-model-secret')).toBe(true);
+    expect(elapsedMs).toHaveLength(10);
+    expect(elapsedMs.every(Number.isFinite)).toBe(true);
+  });
+
+  // Story: Fifty parallel model launches share one cold Vault read/decrypt without exposing the
+  // credential, while the cache-off rollback keeps the broker's permission outcome unchanged.
+  // Asked: 2026-12-14 · Source: VAULT-CACHE-BRIEF.md break-it charter and acceptance C6-C8
+  // Catches: a cold broker burst multiplying SQL/decrypt work or cache mode bypassing an access downgrade
+  it('coalesces fifty cold broker requests and preserves disabled-cache permission parity', async() => {
+    const burst = new BrokerCredentialHarness();
+    await Promise.all(Array.from({ length: 50 }, () => burst.execute()));
+
+    expect(burst.database.acquisitions).toBe(1);
+    expect(burst.decryptions).toBe(1);
+    expect(burst.upstreamHeaders).toHaveLength(50);
+
+    for (const enabled of [true, false]) {
+      const harness = new BrokerCredentialHarness(enabled);
+      harness.database.row.agent_policy = {
+        ...harness.database.row.agent_policy,
+        mode: 'only_me', level: 'metadata', agents: [],
+      };
+      await expect(harness.execute()).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+      expect(harness.upstreamHeaders).toHaveLength(0);
+    }
+  });
+
   it('coalesces concurrent real repository reads and observes transactionally rotated credentials next call', async() => {
     // risk: credential integrity and availability — a burst must share one pool acquisition, and a rotation must not return a cached prior row.
     const harness = new BrokerCredentialHarness();
