@@ -12,7 +12,7 @@ import {
   FileQuotaGateStore, InMemoryQuotaGateStore, ProviderQuotaGate, QuotaBackoffPolicy,
 } from '../../../languagemodels/quota';
 
-import type { Clock, QuotaGateTimer } from '../../../languagemodels/quota';
+import type { Clock, QuotaGateStore, QuotaGateTimer } from '../../../languagemodels/quota';
 import type { QuotaGateEvent } from '../../../languagemodels/quota';
 
 class FakeTime implements Clock, QuotaGateTimer {
@@ -37,7 +37,7 @@ const rate429 = (retryAfterSeconds?: number) => ({
   ...(retryAfterSeconds === undefined ? {} : { retryAfterSeconds }),
 });
 
-function gateAt(clock: FakeTime, store = new InMemoryQuotaGateStore()): ProviderQuotaGate {
+function gateAt(clock: FakeTime, store: QuotaGateStore = new InMemoryQuotaGateStore()): ProviderQuotaGate {
   return new ProviderQuotaGate({ clock, timer: clock, store, logger: { warn() {} } });
 }
 
@@ -197,7 +197,7 @@ describe('provider quota wait business rules', () => {
       await expect(fs.stat(path.join(directory, FileQuotaGateStore.FILE_NAME))).rejects.toMatchObject({ code: 'ENOENT' });
     } finally {
       if (descriptor) Object.defineProperty(process, 'type', descriptor);
-      else delete (process as NodeJS.Process & { type?: string }).type;
+      else Reflect.deleteProperty(process, 'type');
     }
   });
 
