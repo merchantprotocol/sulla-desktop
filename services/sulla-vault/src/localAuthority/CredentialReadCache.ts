@@ -96,7 +96,9 @@ class CredentialCacheManagedValue<TManaged extends object, TCaller> {
   ) {}
 
   acquire(): boolean {
-    if (this.disposed) return false;
+    // Once eviction/invalidation requests disposal, only leases acquired before
+    // that point may finish using the material. Pending readers must retry.
+    if (this.disposalRequested || this.disposed) return false;
     this.activeUses++;
     return true;
   }
