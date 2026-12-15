@@ -20,6 +20,7 @@ import {
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
 const GIB = 1024 ** 3;
+const RETENTION_MIGRATION_MARKER_KEY = 'storage.dockerPrune.agentContainerRetentionMigratedTo1h';
 
 describe('C7 agent lifecycle storage settings', () => {
   // risk: data accuracy — every new key is stored under the documented dotted name.
@@ -35,13 +36,13 @@ describe('C7 agent lifecycle storage settings', () => {
     });
   });
 
-  // risk: business rule — approved defaults (15 min, 60 min, 2 h, 5 min, 10 GB, 15 GB).
-  it('defaults to deps 15 min, parked 60 min, finished 2 h, stopped 5 min, low disk 10 GB -> 15 GB', () => {
+  // risk: business rule — approved defaults (15 min, parked 60 min, finished 1 h, stopped 5 min, 10 GB, 15 GB).
+  it('defaults to deps 15 min, parked 60 min, finished 1 h, stopped 5 min, low disk 10 GB -> 15 GB', () => {
     expect(VM_STORAGE_MAINTENANCE_DEFAULTS).toMatchObject({
       agentLifecycleEnabled:        true,
       depsIdleMinutes:              15,
       parkedSaveAfterMinutes:       60,
-      agentContainerRetentionHours: 2,
+      agentContainerRetentionHours: 1,
       stoppedRemoveMinutes:         5,
       lowDiskTriggerFreeGb:         10,
       lowDiskTargetFreeGb:          15,
@@ -55,10 +56,54 @@ describe('C7 agent lifecycle storage settings', () => {
     expect(settings.agentLifecycleEnabled).toBe(true);
     expect(settings.depsIdleMs).toBe(15 * MINUTE_MS);
     expect(settings.parkedSaveAfterMs).toBe(60 * MINUTE_MS);
-    expect(settings.agentContainerRetentionMs).toBe(2 * HOUR_MS);
+    expect(settings.agentContainerRetentionMs).toBe(HOUR_MS);
     expect(settings.stoppedRemoveMs).toBe(5 * MINUTE_MS);
     expect(settings.lowDiskTriggerFreeBytes).toBe(10 * GIB);
     expect(settings.lowDiskTargetFreeBytes).toBe(15 * GIB);
+  });
+
+  // risk: data accuracy — 1 hour remains a valid user-selected retention after changing the default.
+  it('accepts 1 hour as a valid finished-container retention', () => {
+    expect(VmStorageMaintenanceSettings.validatePatch({ agentContainerRetentionHours: 1 }))
+      .toEqual({ agentContainerRetentionHours: 1 });
+  });
+
+  // risk: data loss — old defaults migrate, but the marker prevents repeat writes on subsequent reads.
+  it.each([2, 24])('migrates a stored %s-hour legacy default to 1 hour exactly once', async(legacyHours) => {
+    const retentionKey = VM_STORAGE_MAINTENANCE_SETTING_KEYS.agentContainerRetentionHours;
+    const values = new Map<string, unknown>([[retentionKey, legacyHours]]);
+    const writes: Array<{ property: string; value: unknown; cast: 'boolean' | 'number' }> = [];
+    const store = new VmStorageMaintenanceSettingsStore({
+      get: async(property, defaultValue) => values.has(property) ? values.get(property) : defaultValue,
+      set: async(property, value, cast) => { writes.push({ property, value, cast }); values.set(property, value); },
+    });
+
+    expect((await store.read()).agentContainerRetentionMs).toBe(HOUR_MS);
+    expect(values.get(retentionKey)).toBe(1);
+    expect(values.get(RETENTION_MIGRATION_MARKER_KEY)).toBe(true);
+    expect(writes).toEqual([
+      { property: retentionKey, value: 1, cast: 'number' },
+      { property: RETENTION_MIGRATION_MARKER_KEY, value: true, cast: 'boolean' },
+    ]);
+
+    expect((await store.read()).agentContainerRetentionMs).toBe(HOUR_MS);
+    expect(writes).toHaveLength(2);
+  });
+
+  // risk: user intent — a non-default stored retention is deliberate and must not be rewritten.
+  it('leaves a stored 6-hour retention unchanged while recording migration completion', async() => {
+    const retentionKey = VM_STORAGE_MAINTENANCE_SETTING_KEYS.agentContainerRetentionHours;
+    const values = new Map<string, unknown>([[retentionKey, 6]]);
+    const writes: Array<{ property: string; value: unknown; cast: 'boolean' | 'number' }> = [];
+    const store = new VmStorageMaintenanceSettingsStore({
+      get: async(property, defaultValue) => values.has(property) ? values.get(property) : defaultValue,
+      set: async(property, value, cast) => { writes.push({ property, value, cast }); values.set(property, value); },
+    });
+
+    expect((await store.read()).agentContainerRetentionMs).toBe(6 * HOUR_MS);
+    expect(values.get(retentionKey)).toBe(6);
+    expect(values.get(RETENTION_MIGRATION_MARKER_KEY)).toBe(true);
+    expect(writes).toEqual([{ property: RETENTION_MIGRATION_MARKER_KEY, value: true, cast: 'boolean' }]);
   });
 
   // risk: data accuracy — stored dotted values (strings from the settings table) are honoured and converted.

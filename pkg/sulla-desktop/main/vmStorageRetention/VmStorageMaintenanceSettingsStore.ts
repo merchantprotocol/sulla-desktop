@@ -19,12 +19,47 @@ export type VmStorageSettingsChangeListener = (settings: VmStorageMaintenanceSet
 
 /** Reads, validates, writes and announces storage maintenance settings. */
 export class VmStorageMaintenanceSettingsStore {
+  private static readonly AGENT_CONTAINER_RETENTION_MIGRATION_MARKER = 'storage.dockerPrune.agentContainerRetentionMigratedTo1h';
+
   private readonly listeners = new Set<VmStorageSettingsChangeListener>();
   private updateSerial: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly backend: VmStorageSettingsBackend) {}
 
-  async read(): Promise<VmStorageMaintenanceSettings> {
+  read(): Promise<VmStorageMaintenanceSettings> {
+    return this.serialize(async() => {
+      await this.migrateAgentContainerRetentionDefault();
+      return this.readSettings();
+    });
+  }
+
+  /** Validates the whole patch before writing any key, then notifies listeners. Serialized. */
+  update(input: unknown): Promise<VmStorageMaintenanceSettings> {
+    return this.serialize(async() => {
+      const current = await this.readSettings();
+      const patch = VmStorageMaintenanceSettings.validatePatch(input, current.values);
+      await this.migrateAgentContainerRetentionDefault();
+      for (const [field, value] of Object.entries(patch) as [VmStorageMaintenanceSettingField, boolean | number][]) {
+        await this.backend.set(VM_STORAGE_MAINTENANCE_SETTING_KEYS[field], value, typeof value === 'boolean' ? 'boolean' : 'number');
+      }
+      const settings = await this.readSettings();
+      this.notify(settings);
+      return settings;
+    });
+  }
+
+  onChange(listener: VmStorageSettingsChangeListener): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener) };
+  }
+
+  private serialize<T>(operation: () => Promise<T>): Promise<T> {
+    const queuedOperation = this.updateSerial.then(operation);
+    this.updateSerial = queuedOperation.catch(() => undefined);
+    return queuedOperation;
+  }
+
+  private async readSettings(): Promise<VmStorageMaintenanceSettings> {
     const stored: Partial<Record<VmStorageMaintenanceSettingField, unknown>> = {};
     for (const field of VmStorageMaintenanceSettings.fields()) {
       try {
@@ -36,25 +71,20 @@ export class VmStorageMaintenanceSettingsStore {
     return VmStorageMaintenanceSettings.fromStored(stored);
   }
 
-  /** Validates the whole patch before writing any key, then notifies listeners. Serialized. */
-  update(input: unknown): Promise<VmStorageMaintenanceSettings> {
-    const operation = this.updateSerial.then(async() => {
-      const current = await this.read();
-      const patch = VmStorageMaintenanceSettings.validatePatch(input, current.values);
-      for (const [field, value] of Object.entries(patch) as [VmStorageMaintenanceSettingField, boolean | number][]) {
-        await this.backend.set(VM_STORAGE_MAINTENANCE_SETTING_KEYS[field], value, typeof value === 'boolean' ? 'boolean' : 'number');
-      }
-      const settings = await this.read();
-      this.notify(settings);
-      return settings;
-    });
-    this.updateSerial = operation.catch(() => undefined);
-    return operation;
-  }
+  private async migrateAgentContainerRetentionDefault(): Promise<void> {
+    try {
+      const marker = await this.backend.get(VmStorageMaintenanceSettingsStore.AGENT_CONTAINER_RETENTION_MIGRATION_MARKER, false);
+      if (marker === true || marker === 'true' || marker === 1 || marker === '1') return;
 
-  onChange(listener: VmStorageSettingsChangeListener): () => void {
-    this.listeners.add(listener);
-    return () => { this.listeners.delete(listener) };
+      const retentionKey = VM_STORAGE_MAINTENANCE_SETTING_KEYS.agentContainerRetentionHours;
+      const stored = await this.backend.get(retentionKey, VM_STORAGE_MAINTENANCE_DEFAULTS.agentContainerRetentionHours);
+      const hours = typeof stored === 'number' ? stored : typeof stored === 'string' && stored.trim() !== '' ? Number(stored) : Number.NaN;
+      if (hours === 24 || hours === 2) await this.backend.set(retentionKey, 1, 'number');
+
+      await this.backend.set(VmStorageMaintenanceSettingsStore.AGENT_CONTAINER_RETENTION_MIGRATION_MARKER, true, 'boolean');
+    } catch {
+      // Leave the marker unset after any storage failure so the next read can retry.
+    }
   }
 
   private notify(settings: VmStorageMaintenanceSettings): void {

@@ -20,7 +20,8 @@ import type {
 } from '@pkg/main/agentContainerPrune/AgentContainerPruneTypes';
 
 const NOW = Date.parse('2026-12-10T00:00:00.000Z');
-const RETENTION = 24 * 60 * 60 * 1_000;
+const HOUR = 60 * 60 * 1_000;
+const RETENTION = HOUR;
 const TERMINAL: AgentContainerJobState = { status: 'found', jobStatus: 'completed', taskStatus: 'completed' };
 const ACTIVE: AgentContainerJobState = { status: 'found', jobStatus: 'running', taskStatus: 'running' };
 const UNKNOWN_JOB: AgentContainerJobState = { status: 'unknown' };
@@ -151,7 +152,7 @@ function makePruner(input: {
 }
 
 describe('AgentContainerPruneEligibilityPolicy', () => {
-  const policy = new AgentContainerPruneEligibilityPolicy(RETENTION);
+  const policy = new AgentContainerPruneEligibilityPolicy();
 
   // risk: data loss — a live worker may be pushing or committing even when disk pressure is high.
   it('never prunes a running container', () => {
@@ -199,8 +200,8 @@ describe('AgentContainerPruneEligibilityPolicy', () => {
     expect(decision).toMatchObject({ eligible: false, reason: 'protected-container' });
   });
 
-  // risk: data loss — the 24-hour timer must include the exact boundary and must not prune one millisecond early.
-  it('uses an inclusive 24-hour timer boundary', () => {
+  // risk: data loss — the one-hour timer must include the exact boundary and must not prune one millisecond early.
+  it('uses an inclusive one-hour timer boundary', () => {
     expect(policy.assess(container({ finishedAtMs: NOW - RETENTION }), TERMINAL, NOW, 'timer').eligible).toBe(true);
     expect(policy.assess(container({ finishedAtMs: NOW - RETENTION + 1 }), TERMINAL, NOW, 'timer'))
       .toMatchObject({ eligible: false, reason: 'retention-not-met' });
@@ -392,7 +393,7 @@ describe('AgentContainerDiskUsageProbe and AgentContainerPruner', () => {
     ['failed probe', unavailableSnapshot()],
     ['nonsense probe', nonsenseSnapshot()],
   ])('fails closed on a %s and runs only the timer path', async(_label, initial) => {
-    const young = container({ finishedAtMs: NOW - 60 * 60 * 1_000 });
+    const young = container({ finishedAtMs: NOW - RETENTION + 1 });
     const { pruner, inventory } = makePruner({ containers: [young], readings: [initial, initial] });
 
     const result = await pruner.runScheduledPass();
