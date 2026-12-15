@@ -189,6 +189,7 @@ interface QueuedChatHeartbeat {
 interface CompletionWakeFlight {
   pending: boolean;
   acknowledgedKeys: Set<string>;
+  handedOffKeys: Set<string>;
   promise: Promise<void>;
 }
 
@@ -290,8 +291,10 @@ export class BackendGraphWebSocketService {
   private readonly parentLifecycleWakePolicy: AgentParentLifecycleWakePolicy;
   private readonly decisionAnswerTaskPolicy = new AgentJobTaskStatusPolicy();
   private readonly activeCompletionConsumptions = new Map<string, CompletionConsumptionRecorder>();
-  /** Coalesces concurrent completion wake hints while one batch owns the thread. */
+  /** Coalesces completion hints only until the dispatched graph starts. */
   private readonly completionWakeFlights = new Map<string, CompletionWakeFlight>();
+  /** Keeps post-start receipt settlement visible to drain after coalescing is released. */
+  private readonly completionWakeSettlements = new Set<Promise<void>>();
   private decisionAnswerRetry?:           ReturnType<typeof setTimeout>;
   private decisionAnswerRetrying = false;
   private decisionAnswerGeneration = 0;
@@ -1784,7 +1787,9 @@ export class BackendGraphWebSocketService {
       return existing.promise;
     }
 
-    const flight: CompletionWakeFlight = { pending: false, acknowledgedKeys: new Set(), promise: Promise.resolve() };
+    const flight: CompletionWakeFlight = {
+      pending: false, acknowledgedKeys: new Set(), handedOffKeys: new Set(), promise: Promise.resolve(),
+    };
     this.completionWakeFlights.set(wakeKey, flight);
     flight.promise = (async() => {
       try {
@@ -1797,12 +1802,18 @@ export class BackendGraphWebSocketService {
             if (this.recoveryAbort.signal.aborted) break;
           }
         } while (flight.pending);
+      } catch (error) {
+        // A broken retry path must not become an unhandled rejection from the
+        // idle dispatcher; the inbox remains the recovery source of truth.
+        console.error('[BackendGraphWS] Failed to settle completion wake:', error);
       } finally {
         // Retire the flight in this continuation so a new hint cannot attach
         // after the final pending check but before a chained finally runs.
         if (this.completionWakeFlights.get(wakeKey) === flight) this.completionWakeFlights.delete(wakeKey);
+        this.completionWakeSettlements.delete(flight.promise);
       }
     })();
+    this.completionWakeSettlements.add(flight.promise);
     return flight.promise;
   }
 
@@ -1885,14 +1896,40 @@ export class BackendGraphWebSocketService {
       // sulla-desktop agent, so a voice thread's worker results came back from
       // the heavy agent instead of as a short spoken reply.
       const threadAgentId = String((delegated?.state.metadata as any)?.agentId || parked?.agentId || '').trim() || undefined;
+      const batchKeys = new Set(entries.map(CompletionKey.of));
       const receipt = await this.dispatchToAgent(channelId, triggerType, '', threadId, undefined, threadAgentId, 'system', {
         source: 'sub_agent_completion', completionEntries: entries, renderCompletionEntries: true,
-      });
+      }, undefined, undefined, undefined,
+      () => this.releaseCompletionWakeFlightAtGraphStart(channelId, threadId, flight),
+      handedOff => handedOff.forEach(entry => {
+        const key = CompletionKey.of(entry);
+        if (batchKeys.has(key)) flight.handedOffKeys.add(key);
+      }),
+      acknowledged => acknowledged.forEach(entry => {
+        const key = CompletionKey.of(entry);
+        if (batchKeys.has(key)) flight.acknowledgedKeys.add(key);
+      }));
       if (receipt !== 'accepted') await this.requeueUnacknowledgedCompletionWakeEntries(channelId, threadId, entries, flight);
     } catch (error) {
       await this.requeueUnacknowledgedCompletionWakeEntries(channelId, threadId, entries, flight);
       console.error('[BackendGraphWS] Failed to dispatch completion batch:', error);
     }
+  }
+
+  /** Release batch coalescing at graph start so later completions can steer the live owner. */
+  private releaseCompletionWakeFlightAtGraphStart(channelId: string, threadId: string, flight: CompletionWakeFlight): void {
+    const wakeKey = this.abortKey(channelId, threadId);
+    if (this.completionWakeFlights.get(wakeKey) !== flight) return;
+    const pending = flight.pending;
+    flight.pending = false;
+    this.completionWakeFlights.delete(wakeKey);
+    if (!pending || this.recoveryAbort.signal.aborted) return;
+    // Arrivals coalesced during route/admission setup need an immediate active
+    // drain now that the graph owns the thread. Never await it from this start
+    // callback: it may itself steer into the graph we're starting.
+    void this.handleCompletionWake(channelId, threadId).catch(error => {
+      console.error('[BackendGraphWS] Failed to drain startup completion arrivals:', error);
+    });
   }
 
   /** Stable identity/order when arrivals race the async routing check. */
@@ -1913,7 +1950,10 @@ export class BackendGraphWebSocketService {
     flight: CompletionWakeFlight,
   ): Promise<void> {
     const unacknowledged = new Set(entries
-      .filter(entry => !flight.acknowledgedKeys.has(CompletionKey.of(entry)))
+      .filter(entry => {
+        const key = CompletionKey.of(entry);
+        return !flight.acknowledgedKeys.has(key) && !flight.handedOffKeys.has(key);
+      })
       .map(CompletionKey.of));
     const taskCompletions = entries.filter(entry => unacknowledged.has(CompletionKey.of(entry)) && CompletionKey.isTaskCompletion(entry));
     const byJob = new Map<string, PendingCompletion[]>();
@@ -1953,8 +1993,16 @@ export class BackendGraphWebSocketService {
     for (const abort of this.activeAborts.values()) abort.abort();
     GraphRegistry.abortRuntimeRuns();
     await Promise.all([
-      Promise.allSettled([...this.dispatchedRuns]),
-      Promise.allSettled([...this.completionWakeFlights.values()].map(flight => flight.promise)),
+      (async() => {
+        while (this.dispatchedRuns.size || this.completionWakeSettlements.size) {
+          const pending = new Set<Promise<unknown>>([
+            ...this.dispatchedRuns,
+            ...this.completionWakeSettlements,
+          ]);
+          if (!pending.size) break;
+          await Promise.allSettled([...pending]);
+        }
+      })(),
       settleHiddenAgentRuns(),
     ]);
     this.dispose();
@@ -3211,7 +3259,7 @@ export class BackendGraphWebSocketService {
     }
   }
 
-  private dispatchToAgent(channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>, decisionInputs?: DecisionAnswerDeliveryInput[], relayController?: AbortController, heartbeat?: ChatHeartbeatDeliveryOptions, onGraphStart?: () => void): Promise<AgentInboxDeliveryReceipt> {
+  private dispatchToAgent(channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>, decisionInputs?: DecisionAnswerDeliveryInput[], relayController?: AbortController, heartbeat?: ChatHeartbeatDeliveryOptions, onGraphStart?: () => void, onCompletionWakeHandedOff?: (entries: PendingCompletion[]) => void, onCompletionWakeAcknowledged?: (entries: PendingCompletion[]) => void): Promise<AgentInboxDeliveryReceipt> {
     const threadId = threadIdFromMsg || nextThreadId();
     const key = this.abortKey(channelId, threadId);
     const controller = relayController ?? new AbortController();
@@ -3278,7 +3326,7 @@ export class BackendGraphWebSocketService {
           ...heartbeat,
           canDispatch: () => !controller.signal.aborted && !agentExecutionReadiness.draining && heartbeat.canDispatch?.() === true,
         };
-        return await this.executeReadyTurn(channelId, triggerType, message, threadIdFromMsg ?? threadId, scopedWorkflowId, overrideAgentId, inputSource, metadata, decisionInputs, relayController?.signal, guardedHeartbeat, currentGate, onGraphStart);
+        return await this.executeReadyTurn(channelId, triggerType, message, threadIdFromMsg ?? threadId, scopedWorkflowId, overrideAgentId, inputSource, metadata, decisionInputs, relayController?.signal, guardedHeartbeat, currentGate, onGraphStart, onCompletionWakeHandedOff, onCompletionWakeAcknowledged);
       } catch (error: any) {
         if (error?.name === 'AbortError') return 'deferred';
         throw error;
@@ -3307,7 +3355,7 @@ export class BackendGraphWebSocketService {
     return run;
   }
 
-  private async executeReadyTurn(channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>, decisionInputs?: DecisionAnswerDeliveryInput[], relaySignal?: AbortSignal, heartbeat?: ChatHeartbeatDeliveryOptions, heartbeatGate?: ChatHeartbeatTurnGate, onGraphStart?: () => void): Promise<AgentInboxDeliveryReceipt> {
+  private async executeReadyTurn(channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>, decisionInputs?: DecisionAnswerDeliveryInput[], relaySignal?: AbortSignal, heartbeat?: ChatHeartbeatDeliveryOptions, heartbeatGate?: ChatHeartbeatTurnGate, onGraphStart?: () => void, onCompletionWakeHandedOff?: (entries: PendingCompletion[]) => void, onCompletionWakeAcknowledged?: (entries: PendingCompletion[]) => void): Promise<AgentInboxDeliveryReceipt> {
     const answerInputs = decisionInputs ?? [];
     const decisionTurn = answerInputs.length > 0;
     const restartTurn = inputSource === 'system' && metadata?.source === 'runtime_restart_recovery';
@@ -3494,12 +3542,17 @@ export class BackendGraphWebSocketService {
 
       let deferredStalls: PendingCompletion[] = [];
       let regularCompletions: PendingCompletion[] | undefined;
+      let activeHandoffCompletionEntries: PendingCompletion[] = [];
+      let renderCompletionEntries = false;
+      let completionMessageIncludesRegularEntries = false;
       let separateCompletionInputs = false;
       if (!decisionTurn && Array.isArray(metadata?.completionEntries)) {
         const claimed: PendingCompletion[] = metadata.completionEntries;
         const entries = claimed.some(entry => entry.noticeKind === 'stall')
           ? await completionInboxStore.currentEntries(channelId, threadId, claimed) : claimed;
         metadata = { ...metadata, completionEntries: entries };
+        activeHandoffCompletionEntries = entries;
+        renderCompletionEntries = Boolean(metadata.renderCompletionEntries);
         if (!entries.length && metadata.source === 'sub_agent_completion' && !message && !metadata.attachments?.length && !metadata.fileReferences?.length) return 'accepted';
         deferredStalls = entries.filter(entry => CompletionKey.isStall(entry));
         regularCompletions = entries.filter(entry => !CompletionKey.isStall(entry));
@@ -3507,6 +3560,7 @@ export class BackendGraphWebSocketService {
           (metadata.source !== 'sub_agent_completion' || regularCompletions.length > 1 || Boolean(message));
         if (metadata.renderCompletionEntries && !separateCompletionInputs) {
           message = [message, formatCompletionBatch(regularCompletions)].filter(Boolean).join('\n\n');
+          completionMessageIncludesRegularEntries = true;
           if (!metadata.inputProducerId && regularCompletions.length === 1) {
             metadata.inputProducerId = CompletionKey.inputProducerId(regularCompletions[0]);
           }
@@ -3533,13 +3587,28 @@ export class BackendGraphWebSocketService {
       if ((metadata?.source === 'sub_agent_completion' || metadata?.source === 'orchestrator_job_message' || metadata?.source === 'agent_inbox') && this.activeAborts.has(abortKey) && (!decisionTurn || !isCurrentRun())) {
         const kind: ParentInputWaitKind = metadata.source === 'sub_agent_completion' ? 'completion'
           : metadata.source === 'orchestrator_job_message' ? 'orchestrator' : 'agent_inbox';
-        const completionEntries = kind === 'completion' ? metadata.completionEntries ?? [] : [];
+        const completionEntries = kind === 'completion'
+          ? activeHandoffCompletionEntries.length ? activeHandoffCompletionEntries : metadata.completionEntries ?? []
+          : [];
         const ids = kind === 'completion' ? completionEntries.map((entry: PendingCompletion) => CompletionKey.of(entry))
           : kind === 'orchestrator' ? [metadata.jobMessageId, ...(Array.isArray(metadata.jobMessageIds) ? metadata.jobMessageIds : [])].filter((id: unknown): id is string => typeof id === 'string')
             : (Array.isArray(metadata.inboxMessageIds) ? metadata.inboxMessageIds : []).filter((id: unknown): id is string => typeof id === 'string');
-        const injected = await this.injectActiveParentInput(channelId, threadId, kind, String(message ?? ''), metadata, ids, completionEntries);
-        if (!injected && kind === 'completion') {
-          // Claimed by the caller's take: requeue clears that claim (enqueue would drop them).
+        const entriesToRender = completionMessageIncludesRegularEntries
+          ? completionEntries.filter(entry => CompletionKey.isStall(entry))
+          : completionEntries;
+        const activeHandoffMessage = kind === 'completion' && renderCompletionEntries
+          ? [String(message ?? ''), formatCompletionBatch(entriesToRender)].filter(Boolean).join('\n\n')
+          : String(message ?? '');
+        // A metadata-only empty completion steer is not a handoff. Leave its
+        // claim for the normal capped retry path rather than waking the model
+        // with an empty user message.
+        const injected = kind === 'completion' && !activeHandoffMessage.trim()
+          ? false
+          : await this.injectActiveParentInput(channelId, threadId, kind, activeHandoffMessage, metadata, ids, completionEntries);
+        if (injected && kind === 'completion') onCompletionWakeHandedOff?.(completionEntries);
+        if (!injected && kind === 'completion' && !onCompletionWakeHandedOff) {
+          // Other callers keep their existing quiet requeue semantics. The
+          // completion-wake flight applies capped retry after its receipt settles.
           for (const entry of completionEntries) requeueAgentCompletionQuietly(channelId, threadId, entry);
         }
         return 'deferred';
@@ -3871,6 +3940,7 @@ export class BackendGraphWebSocketService {
         if (CompletionKey.isTaskCompletion(entry)) await agentJobProvider.service.markTaskCompletionFirstDelivered(entry.jobId, entry.taskIndex, Date.now());
         await agentJobProvider.completionAcknowledgements.acknowledge(entry);
         completionConsumption.confirmConsumed([entry]);
+        onCompletionWakeAcknowledged?.([entry]);
       }
       for (const message of state.messages as any[]) {
         if (!decisionTurn && message?.metadata?.source === 'sub_agent_completion' && !message.metadata.steerPending) delete message.metadata.completionEntries;
