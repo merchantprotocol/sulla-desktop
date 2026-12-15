@@ -68,10 +68,10 @@ describe('WakeAdmission requested wake safety', () => {
     const starts:number[] = [];
     const requests = Array.from({ length: 20 }, () => rate.admission.admitStart({ kind: 'container' }, async() => { starts.push(rate.time.now) }));
     await settle();
-    while (starts.length < 20) await rate.time.advance(10_000);
+    for (let window = 0; window < 10 && starts.length < 20; window++) await rate.time.advance(10_000);
+    expect(starts).toHaveLength(20);
     await Promise.all(requests);
 
-    expect(starts).toHaveLength(20);
     for (let index = 0; index < starts.length; index++) {
       expect(starts.filter(value => value >= starts[index]! && value < starts[index]! + 10_000).length).toBeLessThanOrEqual(2);
     }
@@ -126,13 +126,14 @@ describe('WakeAdmission requested wake safety', () => {
   // Asked: 2026-12-14 · Source: ACCEPTANCE-wake-container-burst.md break-it charter
   // Catches: treating direct human demand as another automatic wake start or leaving it behind the rate-limited backlog
   it('admits fresh human demand ahead of a post-wake automatic backlog without charging the automatic window', async() => {
-    const { admission } = harness();
+    const { admission, time } = harness();
     admission.onResume();
     const order:string[] = [];
+    let thirdStartedAt:number | undefined;
     const automatic = [
       admission.admitStart({ kind: 'container' }, async() => { order.push('automatic-1') }),
       admission.admitStart({ kind: 'container' }, async() => { order.push('automatic-2') }),
-      admission.admitStart({ kind: 'container' }, async() => { order.push('automatic-3') }),
+      admission.admitStart({ kind: 'container' }, async() => { thirdStartedAt = time.now; order.push('automatic-3') }),
     ];
     await settle();
     expect(order).toEqual(['automatic-1', 'automatic-2']);
@@ -141,27 +142,41 @@ describe('WakeAdmission requested wake safety', () => {
     await admission.admitStart({ kind: 'container', priority: 'human' }, async() => { order.push('human') });
     expect(order).toEqual(['automatic-1', 'automatic-2', 'human']);
     expect(admission.status().automaticStartsInWindow).toBe(2);
+    expect(thirdStartedAt).toBeUndefined();
 
-    expect(automatic).toHaveLength(3);
+    await time.advance(10_000);
+    expect(order).toEqual(['automatic-1', 'automatic-2', 'human', 'automatic-3']);
+    expect(thirdStartedAt).toBe(10_000);
+    await Promise.all(automatic);
   });
 
   // Story: Jonathon can replay the observed 17-start wake trace and see the fixed scheduler spread it instead of reproducing seven-second overload
   // Asked: 2026-12-14 · Source: ACCEPTANCE-wake-container-burst.md W5
   // Catches: the old 17-start-in-7-seconds trace being admitted unchanged after resume
-  it('spreads the old 17-start wake trace across at least eighty seconds', async() => {
+  it('spreads a synthetic replay of the old 17-arrivals-in-7-seconds trace across at least eighty seconds', async() => {
+    // Sanitized offsets preserve the observed count and seven-second span without copying machine logs.
+    const syntheticArrivalOffsetsMs = [0, 180, 420, 760, 1_050, 1_430, 1_790, 2_160, 2_540, 2_930, 3_350, 3_810, 4_260, 4_780, 5_330, 6_040, 6_900];
+    const unrestrictedBaselineStarts = syntheticArrivalOffsetsMs.filter(offset => offset < 7_000);
+    expect(unrestrictedBaselineStarts).toHaveLength(17);
+
     const { admission, time } = harness();
     admission.onSuspend();
     admission.onDarkWake();
     admission.onResume();
     admission.onUnlock();
-    const starts:number[] = [];
-    const replay = Array.from({ length: 17 }, () => admission.admitStart({ kind: 'container' }, async() => { starts.push(time.now) }));
-    await settle();
-    while (starts.length < 17) await time.advance(10_000);
+    const gatedStarts:number[] = [];
+    const replay:Array<Promise<void>> = [];
+    for (const offset of syntheticArrivalOffsetsMs) {
+      await time.advance(offset - time.now);
+      replay.push(admission.admitStart({ kind: 'container' }, async() => { gatedStarts.push(time.now) }));
+      await settle();
+    }
+    for (let window = 0; window < 9 && gatedStarts.length < 17; window++) await time.advance(10_000);
+    expect(gatedStarts).toHaveLength(17);
     await Promise.all(replay);
 
-    expect(starts[16]! - starts[0]!).toBeGreaterThanOrEqual(80_000);
-    expect(starts.filter(value => value < starts[0]! + 7_000)).toHaveLength(2);
+    expect(gatedStarts[16]! - gatedStarts[0]!).toBeGreaterThanOrEqual(80_000);
+    expect(gatedStarts.filter(value => value < gatedStarts[0]! + 7_000)).toHaveLength(2);
   });
 
   // Story: Jonathon's wake gate rechecks current memory across DarkWake, resume, and unlock instead of launching from a stale generation
