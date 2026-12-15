@@ -34,7 +34,7 @@ import {
 import { AgentContainerPruner } from './AgentContainerPruner';
 import { AgentContainerPruneScheduler } from './AgentContainerPruneScheduler';
 import type { AgentContainerPruneLogger } from './AgentContainerPruner';
-import { AgentWorkspaceGitStateReporter } from './AgentWorkspaceGitStateReporter';
+import { AgentWorkspaceGitStateReporter, AgentWorkspaceGitStateSaveProof } from './AgentWorkspaceGitStateReporter';
 import { AgentWorkspaceOwnershipResolver } from './AgentWorkspaceOwnershipResolver';
 import { PersistenceKeyHasher } from './AgentWorkspacePersistenceKeyHasher';
 import { AgentWorkspaceRetentionPolicy } from './AgentWorkspaceRetentionPolicy';
@@ -176,6 +176,7 @@ export class AgentContainerPruneRuntimeFactory {
       policy:      new AgentWorkspaceRetentionPolicy(config.retentionMs),
       reporter:    new AgentWorkspaceGitStateReporter(this.logger),
       savedWorkspaceRecords,
+      gitStateProof: new AgentWorkspaceGitStateSaveProof(this.conversationsRoot),
       logger:      this.logger,
     });
   }
