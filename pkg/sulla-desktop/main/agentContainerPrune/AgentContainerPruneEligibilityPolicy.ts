@@ -48,16 +48,8 @@ export class AgentContainerPruneEligibilityPolicy {
     }
 
     const jobId = container.labels['com.sulla.job-id'];
-    if (jobId?.startsWith('chat-')) {
-      if (!container.id || jobId.length <= 'chat-'.length) return this.skip('chat-identity-missing', jobId);
-      if (container.status !== 'exited' && container.status !== 'dead') return this.skip('chat-container-state-not-terminal', jobId);
-      if (evidence?.status !== 'chat-lifecycle') return this.skip('chat-lifecycle-evidence-missing', jobId);
-
-      const ageMs = now - container.finishedAtMs;
-      if (path === 'timer' && ageMs < this.retentionMs) return this.skip('retention-not-met', jobId);
-
-      return { eligible: true, reason: 'eligible', finishedAtMs: container.finishedAtMs, jobId };
-    }
+    // C8: top-level chat containers are never removed, on any path; only their deps are reclaimed.
+    if (jobId?.startsWith('chat-')) return this.skip('chat-never-removed', jobId);
 
     if (!['exited', 'dead', 'created'].includes(container.status)) return this.skip('container-state-not-prunable');
     const taskText = container.labels['com.sulla.task-index'];

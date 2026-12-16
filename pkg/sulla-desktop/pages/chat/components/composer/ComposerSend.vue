@@ -19,7 +19,7 @@
     type="button"
     :disabled="!running && !showContinue && !canSend"
     :aria-label="running ? 'Stop' : showContinue ? 'Continue' : 'Send message'"
-    :title="running ? 'Stop · ESC' : showContinue ? 'Continue the paused run' : blockedTitle || 'Send · Enter'"
+    :title="running ? 'Stop · ESC' : showContinue ? 'Continue the paused run' : 'Send · Enter'"
     @click="activate"
   >
     <span
@@ -55,8 +55,6 @@ const props = defineProps<{
   canSend: boolean;
   /** The run is paused at its step limit and the draft is empty: the button resumes it. */
   continuable?: boolean;
-  /** Why Send is held (e.g. the backend is still starting); shown as its tooltip. */
-  blockedTitle?: string;
 }>();
 const emit = defineEmits<(e: 'send') => void>();
 

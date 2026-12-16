@@ -915,12 +915,6 @@
       },
       "reason": "pre-existing raw SQL outside a repository; move into app/Repositories; pre-existing procedural module; convert to a Service/Repository class"
     },
-    "pkg/sulla-desktop/agent/tools/meta/search_conversation_logs.ts": {
-      "rules": {
-        "mutable-state": 1
-      },
-      "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
-    },
     "pkg/sulla-desktop/agent/tools/mobile/MobileApiClient.ts": {
       "rules": {
         "mutable-state": 1
@@ -1260,7 +1254,6 @@
     },
     "pkg/sulla-desktop/main/agentsIpc.ts": {
       "rules": {
-        "mutable-state": 1,
         "raw-sql": 1,
         "procedural-module": 2
       },

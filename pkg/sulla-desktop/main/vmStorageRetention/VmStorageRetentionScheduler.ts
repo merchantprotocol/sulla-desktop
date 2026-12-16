@@ -96,6 +96,15 @@ export class VmStorageRetentionScheduler {
     private readonly pressurePolicy = new VmStoragePressurePolicy(),
   ) {}
 
+  /**
+   * Latest pressure assessment from this scheduler's own sampling. Read-only:
+   * the agent-container pruner uses it to enter #3775's low-disk mode (S7),
+   * so pressure has one sampler and one timer.
+   */
+  pressureSnapshot(): VmStoragePressureAssessment {
+    return this.pressurePolicy.snapshot();
+  }
+
   async start(): Promise<void> {
     if (this.started) return;
     this.started = true;
