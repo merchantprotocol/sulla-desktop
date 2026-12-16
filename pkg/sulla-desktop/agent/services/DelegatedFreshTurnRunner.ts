@@ -31,7 +31,13 @@ export interface DelegatedFreshTurnPorts {
   /** Open tasks anywhere below this thread (children, grandchildren ...); a parked child can return while its own workers run. */
   openDescendants?(threadId: string): Promise<number>;
   /** Re-parks with a timer so an empty turn is retried even if no other wake arrives. */
-  scheduleRetryWake?(jobId: string, taskIndex: number, seconds: number, reason: string): Promise<unknown>;
+  scheduleRetryWake?(jobId: string, taskIndex: number, seconds: number, reason: string): Promise<{ waitId?: string } | undefined>;
+  /** Cancels only that retry wait once another wake ran the task first, so it never fires a stale wake later. */
+  cancelRetryWake?(jobId: string, taskIndex: number, waitId: string): Promise<unknown>;
+  /** Raises a blocker to the parent (progress/parent-notice path) when empty wakes hit their ceiling. */
+  raiseBlocker?(threadId: string, summary: string, blocker: string): Promise<unknown>;
+  /** The runtime's background log (Logging), for the one line a stalled manager writes. */
+  warn?(message: string): void;
   /** Puts unconsumed completions back on the manager's own inbox while it is parked. */
   returnCompletions?(entries: PendingCompletion[]): void;
   /** After the wake: takes back the returned completions still queued (they are already in the transcript). */
@@ -122,13 +128,20 @@ export class DelegatedFreshTurnRunner {
     const emptyWakeCount = (job?.tasks[taskIndex]?.emptyWakeCount ?? 0) + 1;
     const quotaWait = Boolean(currentState?.metadata?.quotaWait);
     const action = this.policy.emptyTurnAction({ liveChildren, descendantsRunning, pendingWait, consecutiveEmptyWakes: emptyWakeCount, pendingCompletions: completionEntries.length, quotaWait });
-    if (action === 'park') {
+    if (action === 'park' || action === 'block') {
       const liveWork = Math.max(liveChildren, descendantsRunning);
       await ports.updateJobTask(jobId, taskIndex, { emptyWakeCount, waitReason: this.policy.reason(liveWork) });
+      if (action === 'block') {
+        const blocker = `Woke ${ emptyWakeCount } times in a row without producing anything while ${ liveWork } task(s) below are still open; no longer retrying on a timer (job ${ jobId } task ${ taskIndex }).`;
+        ports.warn?.(`[DelegatedFreshTurnRunner] ${ blocker }`);
+        await ports.raiseBlocker?.(threadId, 'Manager stalled on empty wakes', blocker).catch(() => undefined);
+      }
       // A backoff timer guarantees the retry even when no child or message will
-      // wake the task; an existing scheduled/quota wait already does.
-      if (!pendingWait && !quotaWait && ports.scheduleRetryWake) {
-        await ports.scheduleRetryWake(jobId, taskIndex, this.policy.retryWaitSeconds(emptyWakeCount), this.policy.reason(liveWork));
+      // wake the task; an existing scheduled/quota wait already does. Past the
+      // ceiling (block) only a real wake runs the task again.
+      let retryWait: { waitId?: string } | undefined;
+      if (action === 'park' && !pendingWait && !quotaWait && ports.scheduleRetryWake) {
+        retryWait = await ports.scheduleRetryWake(jobId, taskIndex, this.policy.retryWaitSeconds(emptyWakeCount), this.policy.reason(liveWork));
       } else {
         await ports.endWakeTurn(jobId, taskIndex);
       }
@@ -139,6 +152,8 @@ export class DelegatedFreshTurnRunner {
       await ports.waitForWake(threadId, ports.signal);
       if (ports.signal?.aborted) return { finalState: currentState, returned: undefined };
       await ports.resume(jobId, taskIndex);
+      // Another wake may have arrived before the retry timer: retire that timer.
+      if (retryWait?.waitId) await ports.cancelRetryWake?.(jobId, taskIndex, retryWait.waitId).catch(() => undefined);
       const carried = returned.length ? ports.reclaimCompletions!(returned) : completionEntries;
       // Unsettled terminal entries remain owned across another park, even if
       // the next handoff is advisory-only or the graph trimmed the old prompt.

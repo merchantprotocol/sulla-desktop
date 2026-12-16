@@ -13,6 +13,12 @@ export class DelegatedWakeSettlementPolicy {
   /** Longest backoff a re-parked empty wake waits before trying again. */
   static readonly MAX_RETRY_WAIT_SECONDS = 15 * 60;
   static readonly BASE_RETRY_WAIT_SECONDS = 60;
+  /**
+   * Hard ceiling on consecutive empty wakes parked for live work below. Past
+   * it the task raises a blocker and stops scheduling its own retry timers;
+   * only a real wake (a child completion or a message) runs it again.
+   */
+  static readonly MAX_PARKED_EMPTY_WAKES = 12;
 
   /**
    * What to do after a turn and its retry both produced nothing.
@@ -22,15 +28,20 @@ export class DelegatedWakeSettlementPolicy {
    *   unconsumed completions to the manager's own inbox and schedules a
    *   backoff timer (retryWaitSeconds) so the retry happens even if no
    *   other wake arrives.
+   * - block: as park, but MAX_PARKED_EMPTY_WAKES is reached. The caller
+   *   raises a blocker to the parent and parks without a retry timer, so the
+   *   task never loops silently on its own.
    * - settle: nothing was waiting to be consumed, so hand the turn back to the
    *   ordinary settlement loop (contract reminder, then bounded auto-park).
    *   An empty reminder/ordinary turn must never kill the job outright.
    * - fail: nothing runs below the task and it has produced nothing
    *   MAX_EMPTY_WAKES times in a row.
    */
-  emptyTurnAction(input: { liveChildren: number; descendantsRunning?: number; pendingWait: boolean; consecutiveEmptyWakes: number; pendingCompletions: number; quotaWait?: boolean }): 'park' | 'settle' | 'fail' {
+  emptyTurnAction(input: { liveChildren: number; descendantsRunning?: number; pendingWait: boolean; consecutiveEmptyWakes: number; pendingCompletions: number; quotaWait?: boolean }): 'park' | 'block' | 'settle' | 'fail' {
     if (input.quotaWait) return 'park';
-    if (input.liveChildren > 0 || (input.descendantsRunning ?? 0) > 0) return 'park';
+    if (input.liveChildren > 0 || (input.descendantsRunning ?? 0) > 0) {
+      return input.consecutiveEmptyWakes >= DelegatedWakeSettlementPolicy.MAX_PARKED_EMPTY_WAKES ? 'block' : 'park';
+    }
     if (input.consecutiveEmptyWakes >= DelegatedWakeSettlementPolicy.MAX_EMPTY_WAKES) return 'fail';
     if (input.pendingWait || input.pendingCompletions > 0) return 'park';
     return 'settle';

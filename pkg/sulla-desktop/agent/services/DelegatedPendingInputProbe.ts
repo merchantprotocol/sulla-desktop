@@ -13,11 +13,25 @@ import { pendingSteers } from '../utils/steerChannel';
  * turn read it, the latch is stale and must not start an empty wake turn
  * (which would count toward the empty-wake bound).
  */
+/** Port: whether child completions for a thread still sit in its completion inbox. */
+export interface PendingCompletionInbox {
+  hasQueued(channel: string, threadId: string): boolean;
+}
+
 export class DelegatedPendingInputProbe {
-  constructor(private readonly state: { messages: any[] }) {}
+  /**
+   * With an inbox, a wake latched for completions that are still queued (the
+   * handoff released the waiter before injecting them, e.g. no live state) is
+   * honoured too: the next turn takes them.
+   */
+  constructor(
+    private readonly state: { messages: any[] },
+    private readonly inbox?: { port: PendingCompletionInbox; channel: string; threadId: string },
+  ) {}
 
   hasUnreadInput(): boolean {
     return pendingSteers(this.state).length > 0
-      || DeferredStallInput.actionableMessages(this.state).length > 0;
+      || DeferredStallInput.actionableMessages(this.state).length > 0
+      || this.inbox?.port.hasQueued(this.inbox.channel, this.inbox.threadId) === true;
   }
 }
