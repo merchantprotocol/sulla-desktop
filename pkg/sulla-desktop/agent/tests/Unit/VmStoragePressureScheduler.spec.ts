@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { GuestDataDiskPressureSource } from '../../../main/vmStorageRetention/GuestDataDiskPressureSource';
 import { VmStorageMaintenanceSettings } from '../../../main/vmStorageRetention/VmStorageMaintenanceSettings';
+import { VmStorageMaintenanceSettingReadError, VmStorageMaintenanceSettingsStore } from '../../../main/vmStorageRetention/VmStorageMaintenanceSettingsStore';
 import { VmStoragePressurePolicy, type VmStoragePressureDiskReading } from '../../../main/vmStorageRetention/VmStoragePressurePolicy';
 import type { VmStorageRetentionPassRequest } from '../../../main/vmStorageRetention/VmStorageRetentionRunner';
 import { VmStorageRetentionScheduler, type VmStorageRetentionTimers } from '../../../main/vmStorageRetention/VmStorageRetentionScheduler';
@@ -261,4 +262,32 @@ describe('measured VM data-disk pressure drives the single maintenance timer', (
     expect(live).toHaveLength(1);
     expect(live[0].milliseconds).toBeGreaterThanOrEqual(59 * 60_000);
   });
+});
+
+// Story: Jonathon turned a cleanup task off; a flaky settings read must never quietly turn it back on with defaults
+// Asked: 2026-12-15 · Source: hourly storage sweep S7 review item (b) / epic #3893
+// Catches: an unreadable non-master setting falling back to its default (enabled) and letting a real pass delete
+it('fails closed when any storage setting cannot be read, so no real pass runs on guessed values', async() => {
+  // risk: irreversible deletion
+  const stored = new Map<string, unknown>([['storage.maintenance.enabled', true], ['storage.dockerPrune.enabled', false]]);
+  let failing: string | undefined = 'storage.dockerPrune.enabled';
+  const store = new VmStorageMaintenanceSettingsStore({
+    get: async(property, fallback) => {
+      if (property === failing) throw new Error('synthetic settings outage');
+      return stored.has(property) ? stored.get(property) : fallback;
+    },
+    set: async() => undefined,
+  });
+  await expect(store.read()).rejects.toBeInstanceOf(VmStorageMaintenanceSettingReadError);
+
+  const runner = { runPass: vi.fn(async() => result) };
+  const scheduler = new VmStorageRetentionScheduler(runner, store, logger, 0, 60_000, new FakeTimers(), 0, 1, () => 1_000);
+  await scheduler.start();
+  await expect(scheduler.runNow({ dryRun: false })).rejects.toBeInstanceOf(VmStorageMaintenanceSettingReadError);
+  await scheduler.runScheduled();
+  expect(runner.runPass).not.toHaveBeenCalled();
+
+  failing = undefined;
+  expect((await store.read()).values.dockerPruneEnabled).toBe(false);
+  await scheduler.stop();
 });
