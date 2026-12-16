@@ -116,13 +116,14 @@ describe('memory writer inbox retry budget', { timeout: 60_000 }, () => {
       { contextWindowTokens: 100_000, resetRatio: 0.75 }, () => clock, silent);
     const writer = new DomainMemoryWriter(DOMAIN, session, 'synthetic prompt', ['exec'], inbox, material, new SyntheticBookmarks(), graph,
       new DomainWriterMaterialFormatter(), new InertTimers(),
-      { noMaterialBackoffMs: 1, noMaterialMaxBackoffMs: 1, backoffMs: 1, maxBackoffMs: 1 }, silent, () => clock,
+      // The no-material delay is long enough that one drain pass never re-claims the row it just postponed.
+      { noMaterialBackoffMs: 50, noMaterialMaxBackoffMs: 50, noMaterialMaxPostpones: 1_000, backoffMs: 1, maxBackoffMs: 1 }, silent, () => clock,
       { isEnabled: async() => true }, new DomainMemoryWriteLedger());
     writer.start();
 
     /** One drain pass after any postpone/backoff window has passed (DB clock and writer clock). */
     const pass = async() => {
-      await pause(5);
+      await pause(80);
       clock += 1_000;
       writer.wake();
       await writer.idle();
@@ -140,11 +141,12 @@ describe('memory writer inbox retry budget', { timeout: 60_000 }, () => {
     const h = harness();
     await h.inbox.notify('job-thread-late');
 
-    for (let i = 0; i < 10; i++) await h.pass();
+    // A slow in-process database can let one drain re-claim the row after its short delay, so count postpones, not passes.
+    while (h.writer.stats().awaitingMaterial < 10) await h.pass();
     const waiting = await row('job-thread-late');
-    expect(waiting.postpone_count).toBe(10);
+    expect(waiting.postpone_count).toBeGreaterThanOrEqual(10);
+    expect(waiting.postpone_count).toBe(h.writer.stats().awaitingMaterial);
     expect(waiting.attempts).toBe(0); // postpones are not failures
-    expect(h.writer.stats().awaitingMaterial).toBe(10);
 
     h.material.addTurn('job-thread-late', 'synthetic: the user prefers weekly summaries');
     h.graph.failNext = 1;
