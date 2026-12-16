@@ -13,7 +13,7 @@ import { isChatTabActivitySnapshot, type ChatTabActivitySnapshot } from '../shar
 import type { DecisionRecord } from '../shared/decisions';
 import { DURABLE_FILE_ID_PATTERN } from '../shared/filesReferences';
 
-import { STARTUP_BACKGROUND } from '@pkg/config/theme';
+import { CHAT_VIEW_NATIVE_BACKGROUND, STARTUP_BACKGROUND } from '@pkg/config/theme';
 import { AppStartupTelemetry } from '@pkg/main/startup/AppStartupTelemetry';
 import { TabOpenTelemetry, type TabRevealReason } from '@pkg/main/TabOpenTelemetry';
 import type { WorkspaceTabRequest } from '@pkg/shared/workspaceTabRequest';
@@ -116,7 +116,7 @@ export class InternalTabViewManager {
       backgroundThrottling: !this.isReleasableChatTab(tab) && !(tab.descriptor && typeof tab.descriptor === 'object'
         && (tab.descriptor as { mode?: unknown }).mode === 'capture-studio'),
     } });
-    view.setBackgroundColor(STARTUP_BACKGROUND);
+    view.setBackgroundColor(this.isReleasableChatTab(tab) ? CHAT_VIEW_NATIVE_BACKGROUND : STARTUP_BACKGROUND);
     tab.view = view;
     tab.attached = false;
     tab.loadFinished = false;
@@ -236,6 +236,11 @@ export class InternalTabViewManager {
     if (!tab || tab.view?.webContents !== sender || !this.isChatTabOpenTimingDescriptor(tab.descriptor)) return;
     if (!TAB_OPEN_RENDERER_MARKS.includes(mark as TabOpenRendererMark)) return;
     this.tabOpenTelemetry.mark(tabId, mark as TabOpenRendererMark, timestamp);
+    // Second surface nudge once the chat has really painted: did-finish-load comes before the
+    // Vue app's first chat frame, so a stale surface after that would otherwise go unhealed.
+    if (mark === 'firstChatPaint' && tab.view && this.isReleasableChatTab(tab) && this.isPresentedChatView(tab, tab.view)) {
+      this.refreshChatSurface(tab, tab.view);
+    }
   }
 
   /** Called after the shell chrome has mounted and its first frame has painted. */
@@ -366,7 +371,8 @@ export class InternalTabViewManager {
     if (tab && tab.view?.webContents === sender && !tab.owner.isDestroyed()) {
       const wasReleasableChat = this.isReleasableChatTab(tab);
       tab.descriptor = descriptor;
-      if (wasReleasableChat && !this.isReleasableChatTab(tab) && tab.view) {
+      // Never toggle throttling on a hidden or detached view (electron#52844).
+      if (wasReleasableChat && !this.isReleasableChatTab(tab) && tab.view && tab.visible && tab.attached) {
         tab.view.webContents.setBackgroundThrottling(true);
       }
       if (!this.isReleasableChatTab(tab)) this.hiddenTabReleaser.forget(tabId);
@@ -557,7 +563,11 @@ export class InternalTabViewManager {
     if (visible) {
       this.selectedTabIds.set(owner.id, tabId);
       this.hiddenTabReleaser.show(tabId);
-      if (tab.releasing) return;
+      if (tab.releasing) {
+        // Woken while its release finishes: finish() recreates and attaches it; time that open.
+        if (revealed && this.isChatTabOpenTimingDescriptor(tab.descriptor)) this.tabOpenTelemetry.start(tabId, Date.now(), 'recreate');
+        return;
+      }
       if (revealed && !tab.crashed) this.startRevealTelemetry(tab, Date.now(), !tab.view || tab.view.webContents.isDestroyed() ? 'recreate' : 'reshow'); // on-screen telemetry
       if ((!tab.view || tab.view.webContents.isDestroyed()) && !tab.crashed) this.createView(tabId, tab);
       if (this.chromeReadyOwners.has(owner.id)) this.attach(tab);
