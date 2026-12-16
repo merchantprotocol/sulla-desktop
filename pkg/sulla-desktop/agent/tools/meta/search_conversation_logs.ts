@@ -49,6 +49,7 @@ const DEFAULT_DEPENDENCIES: SearchConversationLogsDependencies = {
 function isThreadScopedLogFile(name: string): boolean {
   if (GLOBAL_LOG_FILES.has(name)) return false;
   return ConversationDiagnosticLogPath.isDiagnosticFilename(name)
+    || ConversationDiagnosticLogPath.isLegacyDiagnosticFilename(name)
     || /^conv_[A-Za-z0-9._-]{1,200}\.jsonl$/.test(name);
 }
 
@@ -176,7 +177,8 @@ export class SearchConversationLogsWorker extends BaseTool {
       const jsonlName = `conv_${ safeId }.jsonl`;
       const allFiles = fs.readdirSync(dir);
       candidates = allFiles.filter(f => f === jsonlName
-        || ConversationDiagnosticLogPath.matchesConversationId(f, threadId))
+        || ConversationDiagnosticLogPath.matchesConversationId(f, threadId)
+        || ConversationDiagnosticLogPath.matchesLegacyConversationId(f, threadId))
         .filter(f => this.isSafeFileUnderRoot(dir, f));
       candidates.push(...this.findSegmentFiles(dir, threadId));
 
@@ -184,7 +186,9 @@ export class SearchConversationLogsWorker extends BaseTool {
         const assoc = await this.dependencies.getFileAssociations(threadId);
         if (assoc.log_file) {
           const base = path.basename(assoc.log_file);
-          const owned = base === jsonlName || ConversationDiagnosticLogPath.matchesConversationId(base, threadId);
+          const owned = base === jsonlName
+            || ConversationDiagnosticLogPath.matchesConversationId(base, threadId)
+            || ConversationDiagnosticLogPath.matchesLegacyConversationId(base, threadId);
           if (owned && !candidates.includes(base) && this.isSafeFileUnderRoot(dir, base)) {
             candidates.push(base);
           }

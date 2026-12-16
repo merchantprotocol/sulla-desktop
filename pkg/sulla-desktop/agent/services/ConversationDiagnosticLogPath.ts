@@ -14,6 +14,21 @@ export class ConversationDiagnosticLogPath {
     return /^conv_[A-Za-z0-9._-]{1,111}\.log$/.test(filename);
   }
 
+  /**
+   * Pre-S5 SullaLogger named per-conversation logs `<channel>_<id>.log`. They
+   * are still conversation diagnostics: search must find them and retention
+   * must age them. `.log` only, so `conv_*.jsonl` transcripts never match.
+   */
+  static isLegacyDiagnosticFilename(filename: string): boolean {
+    return /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}_[A-Za-z0-9._-]{1,200}\.log$/.test(filename);
+  }
+
+  static matchesLegacyConversationId(filename: string, id: string): boolean {
+    if (!this.isLegacyDiagnosticFilename(filename)) return false;
+    const safeId = id.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 200) || 'unknown';
+    return filename.endsWith(`_${ safeId }.log`);
+  }
+
   static basename(id: string, channel?: string | null): string {
     const safeId = id.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 200) || 'unknown';
     const rawChannel = channel ? channel.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 100) : undefined;

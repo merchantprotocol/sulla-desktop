@@ -587,7 +587,8 @@ export class DiagnosticLogExpiryTask {
       return APPLICATION_DIAGNOSTIC_LOG_NAMES.includes(canonicalName as (typeof APPLICATION_DIAGNOSTIC_LOG_NAMES)[number]);
     }
     return CONVERSATION_DIAGNOSTIC_LOG_NAMES.includes(canonicalName as (typeof CONVERSATION_DIAGNOSTIC_LOG_NAMES)[number])
-      || ConversationDiagnosticLogPath.isDiagnosticFilename(canonicalName);
+      || ConversationDiagnosticLogPath.isDiagnosticFilename(canonicalName)
+      || ConversationDiagnosticLogPath.isLegacyDiagnosticFilename(canonicalName);
   }
 
   private isSafePath(rootDirectory: string, candidatePath: string): boolean {
