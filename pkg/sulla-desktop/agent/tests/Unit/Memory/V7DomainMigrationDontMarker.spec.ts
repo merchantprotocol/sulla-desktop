@@ -73,12 +73,14 @@ describe('V7DomainMigration @3 DON\'T marker', { timeout: 60_000 }, () => {
   const legacyPlan = (identity: V7DomainMigrationIdentity, subjects: V7SubjectDomainMap, routing: V7DomainRoutingSql) =>
     new V7DomainMigrationSql(identity, subjects, V7ItemLabelMap.legacy(), routing);
 
-  /** Current content of the head revision a v7 item's observation has, whichever migration wrote it. */
+  /** Content of the live head for a v7 item, found through the ledger so a writer's own revision is seen too. */
   async function contentOf(itemId: string): Promise<string> {
     const [row] = await rows<{ content: string }>(db, `
-      SELECT r.content FROM multi_domain_observation_revisions r
-        JOIN multi_domain_observations o ON o.current_revision_id = r.revision_id
-       WHERE o.status = 'active' AND r.source_thread_id = 'v7:${ itemId }'`);
+      SELECT r.content FROM memory_v7_domain_migration_ledger l
+        JOIN multi_domain_observations o ON o.observation_id = l.observation_id
+        JOIN multi_domain_observation_revisions r ON r.revision_id = o.current_revision_id
+       WHERE l.v7_item_id = '${ itemId }' AND o.status = 'active'
+       ORDER BY l.migration_version DESC LIMIT 1`);
     return row?.content;
   }
 
