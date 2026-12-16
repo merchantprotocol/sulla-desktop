@@ -44,7 +44,7 @@ import type {
   CitationMessage, MemoryMessage, ProactiveMessage, ErrorMessage,
   ModalState, ModelDescriptor, SidebarState, ConnectionState,
   PopoverState, SlashCommand, MentionTarget,
-  QueuedMessage,
+  QueuedMessage, QueuedDelivery,
   RunState,
   Thread, ThreadState, TokenUsage,
   VoiceState,
@@ -103,6 +103,8 @@ export interface SendOptions {
   path?: HumanSendPath;
   enqueuedAtMs?: number;
   queueId?: string;
+  /** True when the human explicitly clicked Send now (▶) on a queued row. */
+  explicitSendNow?: boolean;
 }
 
 export type SendHandler = (
@@ -269,7 +271,7 @@ export class ChatController {
   private stopHandler?:        (sendIds: string[]) => void;
   private cancelSendHandler?:  (sendIds: string[]) => void;
   private continueHandler?:    () => void;
-  private queuedSendDispatch: Promise<void> = Promise.resolve();
+  private queuedSendDispatch: Promise<void> | null = null;
   private readonly dispatchingQueuedIds = new Set<string>();
 
   // Internal timers (voice interim, thinking tick, etc.) — kept as refs
@@ -315,7 +317,10 @@ export class ChatController {
     this.messages = computed(() => this.thread.value.messages.filter(message => message.superseded !== true));
     this.isRunning = computed(() => isRunning(this.runState.value));
     this.hasQueue = computed(() => this.queue.value.length > 0);
-    this.visibleQueue = computed(() => this.queue.value.filter(message => message.deliveryStatus === 'pending'));
+    // Idle sends are already shown as the optimistic bubble; only Send now rows stay visible while in flight.
+    this.visibleQueue = computed(() => this.queue.value.filter(message => message.deliveryStatus === 'pending'
+      || (message.deliveryStatus === 'delivering' && message.route === 'steer')
+      || (message.deliveryStatus === 'delivered' && isRunning(this.runState.value))));
     this.activeArtifact = computed(() => {
       const id = this.artifacts.value.activeId;
       return id ? (this.artifacts.value.list.find(a => a.id === id) ?? null) : null;
@@ -454,10 +459,32 @@ export class ChatController {
 
   canInjectQueuedMessage(id: QueuedId): boolean {
     const queued = this.queue.value.find(message => message.id === id);
-    if (!queued || queued.deliveryStatus === 'delivering') return false;
-    return !isRunning(this.runState.value) || !(
-      queued.attachments.length > 0 || queued.agentId || queued.useCaseIntent || queued.inputSource === 'voice'
-    );
+    if (!queued || queued.deliveryStatus !== 'pending') return false;
+    return this.injectBlockedReason(id) === null;
+  }
+
+  /** Why "Send now" can't run for this row right now, in words for the button tooltip; null when it can. */
+  injectBlockedReason(id: QueuedId): string | null {
+    const queued = this.queue.value.find(message => message.id === id);
+    if (!queued) return 'This message is no longer queued';
+    if (queued.deliveryStatus === 'delivering') return 'Already sending';
+    if (queued.deliveryStatus === 'delivered') return 'Already delivered';
+    if (!isRunning(this.runState.value)) return null;
+    if (queued.attachments.length > 0) return 'Messages with attachments can\'t be sent mid-run; it sends when the current run ends';
+    if (queued.agentId || queued.useCaseIntent) return 'Messages for another agent can\'t be sent mid-run; it sends when the current run ends';
+    if (queued.inputSource === 'voice') return 'Voice messages can\'t be sent mid-run; it sends when the current run ends';
+    return null;
+  }
+
+  /** What the queue row shows: waiting, sending, delivered to a running agent, or why it couldn't send. */
+  queuedDelivery(id: QueuedId): QueuedDelivery {
+    const queued = this.queue.value.find(message => message.id === id);
+    if (!queued) return { kind: 'waiting', label: 'Waiting' };
+    if (queued.deliveryStatus === 'delivering') return { kind: 'sending', label: 'Sending…' };
+    if (queued.deliveryStatus === 'delivered') return { kind: 'delivered', label: 'Delivered — the agent reads it at its next step' };
+    if (queued.deliveryError) return { kind: 'failed', label: `Couldn't send: ${ queued.deliveryError }` };
+    if (queued.cancelledByStop) return { kind: 'paused', label: 'Paused' };
+    return { kind: 'waiting', label: 'Waiting' };
   }
 
   queueMessage(text: string, attachments: Attachment[] = [], opts: SendOptions = {}): QueuedMessage | undefined {
@@ -490,12 +517,17 @@ export class ChatController {
   injectQueuedMessage(id: QueuedId): void {
     const q = this.queue.value.find(m => m.id === id);
     if (!q || !this.canInjectQueuedMessage(id)) return;
+    if (this.dispatchingQueuedIds.has(String(id))) return;
     if (q.cancelledByStop) {
+      // A retry after stop or rejection needs a new sendId: the backend already holds the old id as cancelled or rejected.
       this.updateQueuedMessage(id, {
         sendId: newHumanSendId(),
         ...(q.coalescedSendIds?.length ? { coalescedSendIds: q.coalescedSendIds.map(() => newHumanSendId()) } : {}),
-        enqueuedAtMs: Date.now(), queuedAt: Date.now(), cancelledByStop: false,
+        enqueuedAtMs: Date.now(), queuedAt: Date.now(), cancelledByStop: false, deliveryError: undefined,
       });
+    } else if (q.deliveryError) {
+      // A thrown send failure never got a rejection receipt; reuse sendId so the optimistic bubble and backend dedupe stay aligned.
+      this.updateQueuedMessage(id, { deliveryError: undefined });
     }
 
     // If the graph is running AND an adapter has registered an inject
@@ -503,20 +535,23 @@ export class ChatController {
     // state.messages mid-run and picked up on the next iteration without
     // interrupting the current turn. Otherwise fall back to a normal
     // send (which starts a fresh run if the graph is idle, or — if
-    // something raced into running between the click and here — the
-    // send path will just re-queue it cleanly).
-    if (!this.remoteDraftSelected && !this.thread.value.remote && this.injectHandler && isRunning(this.runState.value)) {
+    // something raced into running between the click and here — steers live
+    // or re-queues cleanly). Both paths serialize through enqueueQueuedDispatch.
+    const running = isRunning(this.runState.value);
+    if (!this.remoteDraftSelected && !this.thread.value.remote && this.injectHandler && running) {
       this.autoTitleFromFirstUserMessage(q.text);
       this.updateQueuedMessage(id, { deliveryStatus: 'delivering', route: 'steer' });
-      this.enqueueQueuedDispatch(id);
+      this.enqueueQueuedDispatch(id, true);
       return;
     }
-    this.dispatchQueuedMessage(id);
+    this.updateQueuedMessage(id, { deliveryStatus: 'delivering', route: running ? 'steer' : 'idle' });
+    this.enqueueQueuedDispatch(id, true);
   }
 
   removeQueuedMessage(id: QueuedId): void {
     const removed = this.queue.value.find(message => message.id === id);
-    if (removed?.deliveryStatus === 'delivering') this.cancelSendHandler?.([removed.sendId, ...(removed.coalescedSendIds ?? [])]);
+    if (!removed || removed.deliveryStatus === 'delivered') return;
+    if (removed.deliveryStatus === 'delivering') this.cancelSendHandler?.([removed.sendId, ...(removed.coalescedSendIds ?? [])]);
     this.writeQueue(this.queue.value.filter(m => m.id !== id));
     this.persist();
   }
@@ -524,9 +559,9 @@ export class ChatController {
   moveQueuedMessage(id: QueuedId, direction: 'up' | 'down'): void {
     const arr = [...this.queue.value];
     const i = arr.findIndex(m => m.id === id);
-    if (i < 0) return;
+    if (i < 0 || arr[i].deliveryStatus === 'delivered') return;
     const j = direction === 'up' ? i - 1 : i + 1;
-    if (j < 0 || j >= arr.length) return;
+    if (j < 0 || j >= arr.length || arr[j].deliveryStatus === 'delivered') return;
     [arr[i], arr[j]] = [arr[j], arr[i]];
     this.writeQueue(arr);
     this.persist();
@@ -536,7 +571,7 @@ export class ChatController {
     const inFlight = this.queue.value.filter(message => message.deliveryStatus === 'delivering')
       .flatMap(message => [message.sendId, ...(message.coalescedSendIds ?? [])]);
     if (inFlight.length) this.cancelSendHandler?.(inFlight);
-    this.writeQueue([]);
+    this.writeQueue(this.queue.value.filter(message => message.deliveryStatus === 'delivered'));
     this.persist();
   }
 
@@ -555,7 +590,7 @@ export class ChatController {
       return false;
     });
     if (hasPendingGate) return;
-    const firstIndex = this.queue.value.findIndex(message => message.deliveryStatus === 'pending' && !message.cancelledByStop);
+    const firstIndex = this.queue.value.findIndex(message => message.deliveryStatus === 'pending' && !message.cancelledByStop && !message.deliveryError);
     const first = firstIndex >= 0 ? this.queue.value[firstIndex] : undefined;
     if (!first) return;
     if (first.inputSource === 'voice' && first.attachments.length === 0) {
@@ -565,7 +600,7 @@ export class ChatController {
       let index = firstIndex + 1;
       while (index < queue.length) {
         const next = queue[index];
-        if (next.deliveryStatus !== 'pending' || next.cancelledByStop || next.inputSource !== 'voice' || next.attachments.length > 0) break;
+        if (next.deliveryStatus !== 'pending' || next.cancelledByStop || next.deliveryError || next.inputSource !== 'voice' || next.attachments.length > 0) break;
         combined.push(next.text);
         coalescedSendIds.push(next.sendId, ...(next.coalescedSendIds ?? []));
         queue.splice(index, 1);
@@ -619,10 +654,15 @@ export class ChatController {
   acknowledgeHumanSend(receipt: HumanSendReceipt): void {
     const queued = this.queue.value.find(message => message.sendId === receipt.sendId);
     if (!queued) return;
-    if (receipt.status === 'accepted') {
+    if (receipt.status === 'accepted' && receipt.route === 'steer' && receipt.deliveredLive === false && isRunning(this.runState.value)) {
+      // The run holds it but the agent hasn't read it yet; keep the row so the human sees it landed.
+      this.updateQueuedMessage(queued.id, { deliveryStatus: 'delivered', deliveryError: undefined });
+    } else if (receipt.status === 'accepted') {
       this.writeQueue(this.queue.value.filter(message => message.sendId !== receipt.sendId));
     } else if (receipt.status === 'rejected' && receipt.route === 'new_turn') {
       this.updateQueuedMessage(queued.id, { deliveryStatus: 'pending', route: 'new_turn', cancelledByStop: false });
+    } else if (receipt.status === 'rejected') {
+      this.updateQueuedMessage(queued.id, { deliveryStatus: 'pending', cancelledByStop: true, deliveryError: 'the agent didn\'t accept it' });
     } else {
       this.updateQueuedMessage(queued.id, { deliveryStatus: 'pending', cancelledByStop: true });
     }
@@ -641,18 +681,24 @@ export class ChatController {
     this.persist();
   }
 
-  private enqueueQueuedDispatch(id: QueuedId): void {
+  private enqueueQueuedDispatch(id: QueuedId, explicitSendNow = false): void {
     const key = String(id);
     if (this.dispatchingQueuedIds.has(key)) return;
     this.dispatchingQueuedIds.add(key);
-    this.queuedSendDispatch = this.queuedSendDispatch.catch(() => undefined).then(() => this.dispatchQueuedMessage(id));
-    void this.queuedSendDispatch.then(
-      () => this.dispatchingQueuedIds.delete(key),
-      () => this.dispatchingQueuedIds.delete(key),
-    );
+    const run = (): Promise<void> => this.dispatchQueuedMessage(id, explicitSendNow).finally(() => {
+      this.dispatchingQueuedIds.delete(key);
+    });
+    const next = this.queuedSendDispatch
+      ? this.queuedSendDispatch.catch(() => undefined).then(run)
+      : run();
+    this.queuedSendDispatch = next;
+    const clear = () => {
+      if (this.queuedSendDispatch === next) this.queuedSendDispatch = null;
+    };
+    void next.then(clear, clear);
   }
 
-  private async dispatchQueuedMessage(id: QueuedId): Promise<void> {
+  private async dispatchQueuedMessage(id: QueuedId, explicitSendNow = false): Promise<void> {
     const queued = this.queue.value.find(message => message.id === id);
     if (!queued || queued.cancelledByStop) return;
     const running = isRunning(this.runState.value);
@@ -664,14 +710,18 @@ export class ChatController {
       path: route === 'steer' ? 'injected' : 'sent_fresh',
       enqueuedAtMs: queued.enqueuedAtMs,
       queueId: String(queued.id),
+      ...(explicitSendNow ? { explicitSendNow: true } : {}),
       ...(queued.inputSource ? { inputSource: queued.inputSource } : {}),
       ...(queued.voiceTurnId ? { voiceTurnId: queued.voiceTurnId } : {}),
       ...(queued.voiceIdentity ? { voiceIdentity: queued.voiceIdentity } : {}),
       ...(queued.useCaseIntent ? { useCaseIntent: queued.useCaseIntent } : {}),
       ...(queued.agentId ? { agentId: queued.agentId } : {}),
     };
-    if (running && (queued.attachments.length || queued.useCaseIntent || queued.agentId || queued.inputSource === 'voice')) return;
-    this.updateQueuedMessage(id, { deliveryStatus: 'delivering', route });
+    if (running && (queued.attachments.length || queued.useCaseIntent || queued.agentId || queued.inputSource === 'voice')) {
+      if (queued.deliveryStatus === 'delivering') this.updateQueuedMessage(id, { deliveryStatus: 'pending' });
+      return;
+    }
+    this.updateQueuedMessage(id, { deliveryStatus: 'delivering', route, deliveryError: undefined });
     try {
       if (running && this.injectHandler && !queued.useCaseIntent && !queued.agentId) {
         this.autoTitleFromFirstUserMessage(queued.text);
@@ -682,10 +732,19 @@ export class ChatController {
       } else {
         this.updateQueuedMessage(id, { deliveryStatus: 'pending' });
       }
-    } catch {
+    } catch (error) {
+      // Never swallow a failed send: the row says why and offers Retry.
       const latest = this.queue.value.find(message => message.id === id);
-      if (latest && !latest.cancelledByStop) this.updateQueuedMessage(id, { deliveryStatus: 'pending' });
+      if (latest && !latest.cancelledByStop) this.updateQueuedMessage(id, { deliveryStatus: 'pending', deliveryError: this.shortSendError(error) });
     }
+  }
+
+  /** One short line for the queue row; full details stay in the console. */
+  private shortSendError(error: unknown): string {
+    console.warn('[ChatController] queued send failed:', error);
+    const text = (error instanceof Error ? error.message : typeof error === 'string' ? error : '').replace(/\s+/g, ' ').trim();
+    if (!text) return 'the agent didn\'t accept it';
+    return text.length > 80 ? `${ text.slice(0, 79) }…` : text;
   }
 
   // ─── Message CRUD ───────────────────────────────────────────────
@@ -1383,6 +1442,28 @@ export class ChatController {
     if (to === from) return;
     this.runState.value = to;
     this.bus.emit({ kind: 'runStateChanged', threadId: this.thread.value.id, from, to });
+    if (!isRunning(to)) {
+      const hasDelivered = this.queue.value.some(message => message.deliveryStatus === 'delivered');
+      const hasStuckDeliveringSteer = this.queue.value.some(
+        message => message.deliveryStatus === 'delivering'
+          && message.route === 'steer'
+          && !this.dispatchingQueuedIds.has(String(message.id)),
+      );
+      if (hasDelivered || hasStuckDeliveringSteer) {
+        // The run that held delivered steers is over; any non-active delivering steer
+        // whose receipt never arrived resets to pending (keeping sendId for backend dedupe).
+        this.writeQueue(this.queue.value
+          .filter(message => message.deliveryStatus !== 'delivered')
+          .map(message => (
+            message.deliveryStatus === 'delivering'
+            && message.route === 'steer'
+            && !this.dispatchingQueuedIds.has(String(message.id))
+              ? { ...message, deliveryStatus: 'pending' as const, deliveryError: 'delivery unconfirmed' }
+              : message
+          )));
+        this.persist();
+      }
+    }
     if (!isRunning(to) && this.queue.value.length > 0 && to.phase === 'idle') {
       // Drain the queue when idle.
       queueMicrotask(() => this.drainQueueIfIdle());
@@ -1753,7 +1834,8 @@ export class ChatController {
   }
 
   private restoreQueuedMessages(queue: QueuedMessage[]): QueuedMessage[] {
-    return queue.map(message => ({
+    // A delivered steer is already in the backend run; restoring it as pending would send it twice.
+    return queue.filter(message => message.deliveryStatus !== 'delivered').map(message => ({
       ...message,
       sendId: message.sendId ?? newHumanSendId(),
       route: message.route ?? (message.useCaseIntent || message.agentId || message.inputSource === 'voice' ? 'new_turn' : 'steer'),

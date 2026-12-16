@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { MemoryWriterInboxService } from './MemoryWriterInboxService';
+import { AmbientAgentScope } from '../../services/AmbientAgentScope';
 
 export interface TurnFinishedMetadata {
   threadId?: unknown;
@@ -45,6 +46,11 @@ export class TurnFinishedMemoryNotifier {
     private readonly logger: { warn: (...args: unknown[]) => void; info: (...args: unknown[]) => void } = console,
     /** The memoryEngine switch: when the multi-domain engine is off, nothing is queued. */
     private readonly engineActive: () => Promise<boolean> = async() => true,
+    /**
+     * The writers are global, not owned by the finishing chat. The hand-off (and every inbox
+     * wake timer it arms) leaves the turn's container runtime and provider transport scope.
+     */
+    private readonly handOff: <T>(action: () => T) => T = action => AmbientAgentScope.exit(action),
   ) {}
 
   /** Schedule the notification and return immediately. */
@@ -55,7 +61,7 @@ export class TurnFinishedMemoryNotifier {
       if (metadata.workflowNodeId || metadata.activeWorkflow || metadata.scopedWorkflowId) return;
       if (TurnFinishedMemoryNotifier.isSubconsciousThread(threadId, metadata)) return;
       const agentId = this.resolveAgentId(metadata);
-      void this.deliver(threadId, agentId).catch(error => this.warn(threadId, error));
+      void this.handOff(() => this.deliver(threadId, agentId)).catch(error => this.warn(threadId, error));
     } catch (error) {
       this.warn(typeof metadata?.threadId === 'string' ? metadata.threadId : null, error);
     }

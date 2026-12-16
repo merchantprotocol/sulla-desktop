@@ -20,6 +20,11 @@ export interface HumanSendDispatch {
 export interface HumanSendReceipt extends HumanSendDispatch {
   threadId: string;
   status: 'accepted' | 'cancelled' | 'rejected';
+  /**
+   * Accepted steers only: true when the live provider turn took it at once,
+   * false when it waits for the agent's next step (e.g. a CLI without live input).
+   */
+  deliveredLive?: boolean;
 }
 
 export function newHumanSendId(): string {

@@ -29,7 +29,14 @@ export class GraphRegistryDomainWriterRunner implements DomainWriterGraphRunner 
     private readonly timers: WriterTimerPort = new NodeWriterTimers(),
   ) {}
 
+  /** Writers are global: a run never inherits a chat's container runtime or provider transport. */
   async run(request: DomainWriterRunRequest): Promise<DomainWriterRunResult> {
+    const { AmbientAgentScope } = await import('../../services/AmbientAgentScope');
+
+    return AmbientAgentScope.exit(() => this.runOutsideAnyTurn(request));
+  }
+
+  private async runOutsideAnyTurn(request: DomainWriterRunRequest): Promise<DomainWriterRunResult> {
     if (request.signal?.aborted) throw new Error(`memory writer run for ${ request.domain } was stopped`);
     const abort = new AbortController();
     let reason = `memory writer run for ${ request.domain } was stopped`;

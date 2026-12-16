@@ -84,6 +84,7 @@ import type { WorkerModelRoute } from '../../languagemodels/workerModelBindings'
 import type { ModelDecision } from '../../languagemodels/modelPrecedence';
 import type { RoutableAgent } from '../../services/ChatAgentRouting';
 import { ModelOverrideRefusal } from '../../languagemodels/ModelOverrideRefusal';
+import { DelegatedTurnScope } from '../../services/AmbientAgentScope';
 
 export function childAbortForJob(asyncJob: boolean, parentAbort: any, taskAbortSignal?: AbortSignal) {
   return asyncJob ? combineAborts(undefined, taskAbortSignal) : combineAborts(parentAbort, taskAbortSignal);
@@ -1020,7 +1021,8 @@ export class SpawnAgentWorker extends BaseTool {
             await this.appendQuotaWaitNotice(subState, quotaWaitPolicy, quotaWait, Boolean((subState.metadata as any).quotaWaitNotice));
             return subState;
           }
-          const result = containerLifecycle ? await containerLifecycle.execute(() => graph.execute(subState)) : await graph.execute(subState);
+          // VM jobs must not inherit the spawner's container scope; container jobs enter their own.
+          const result = await new DelegatedTurnScope(containerLifecycle).run(() => graph.execute(subState));
           if (activityJobId) await updateJobTask(activityJobId, index, await this.operationalSnapshot(task.workspacePath, result, runLocation === 'container'));
           if ((agentExecutionReadiness.draining || subState.metadata.runtimeInterrupted) && !await returnedTask()) throw Object.assign(executionAbort(), { runtimeInterrupted: true });
           return result;

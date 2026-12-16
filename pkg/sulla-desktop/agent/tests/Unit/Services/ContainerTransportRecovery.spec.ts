@@ -32,7 +32,6 @@ import type { BaseThreadState } from '../../../nodes/Graph';
 
 const edges = vi.hoisted(() => ({
   spawn: vi.fn(),
-  waitForDiskFloor: vi.fn(),
   getApiToken: vi.fn(() => 'fixture-desktop'),
   getGuestRuntimeIdentity: vi.fn(async() => ({ uid: 1000, gid: 1000 })),
   createGuestRuntimeDirectory: vi.fn(async() => '/fixture/work'),
@@ -42,13 +41,19 @@ const edges = vi.hoisted(() => ({
   createProviderFiles: vi.fn(async() => ({ bindMount: 'fixture', dispose: async() => {} })),
 }));
 beforeEach(() => {
-  edges.waitForDiskFloor.mockReset();
   edges.createGuestRuntimeDirectory.mockImplementation(async() => fixtureWorkspace());
 });
 vi.mock('node:child_process', async original => ({ ...await original<typeof import('node:child_process')>(), spawn: edges.spawn }));
 vi.mock('electron', () => ({ default: { app: { getVersion: () => 'test', getPath: () => '/tmp' } } }));
 vi.mock('@pkg/main/chatCompletionsServer', () => ({ getChatCompletionsServer: () => ({ getApiToken: edges.getApiToken }) }));
-vi.mock('../../../services/AgentLaunchDiskFloor', () => ({ waitForDiskFloor: edges.waitForDiskFloor }));
+// Admission itself is covered by WakeAdmission specs; these launches run on an awake host.
+vi.mock('@pkg/main/power/WakeAdmissionRuntime', () => ({ getWakeAdmission: () => ({
+  readiness: () => ({ ready: true }),
+  onHumanWakeEvidence: () => undefined,
+  admitStart: async(_request: unknown, start: (signal: AbortSignal) => unknown) => start(new AbortController().signal),
+}) }));
+vi.mock('../../../services/WebSocketClientService', () => ({ getWebSocketClientService: () => ({ send: async() => true }) }));
+vi.mock('../../../services/AgentLaunchDiskPressureNotice', () => ({ AgentLaunchDiskPressureNotice: class { notice(): void {} } }));
 vi.mock('@pkg/backend/sullaServiceImages', () => ({ resolveSullaServiceImage: () => ({ image: 'fixture:v1' }), shouldRefreshSullaServiceImage: () => false }));
 vi.mock('@pkg/main/sullaFilesMountManager', () => ({ getSullaFilesMountManager: () => ({ guestMountAvailable: () => false }) }));
 vi.mock('@pkg/main/threat-proxy', () => ({ egressEnforced: async() => false, applyCurrentEgressPolicy: async() => {} }));
@@ -173,6 +178,7 @@ describe('session registration authority', () => {
 
   it('does not project graph-only restrictions onto an unrestricted container session', async() => {
     // risk: permissions — a graph-authored tool subset must not become the container's CLI capability limit.
+    const port = host['port']; host['port'] = 1;
     const registered = host.registerSession(state, 60_000, binding);
     const session = host.peekToolSession(registered.id)!;
     const server = host['buildMcpServer'](session);
@@ -184,7 +190,7 @@ describe('session registration authority', () => {
       const result = await client.listTools();
       expect(session.executionContext?.scopes).toEqual(['*']);
       expect(result.tools.map(tool => tool.name)).not.toContain('sulla_tool');
-    } finally { registered.revoke(); await client.close(); await server.close() }
+    } finally { registered.revoke(); await client.close(); await server.close(); host['port'] = port }
   });
 
   it('projects only an explicit custom-definition tool limit for a container', async() => {
@@ -193,6 +199,7 @@ describe('session registration authority', () => {
       ...state,
       metadata: { ...state.metadata, agent: { tools: ['files/search'] } },
     } as ContainerTransportThreadState;
+    const port = host['port']; host['port'] = 1;
     const registered = host.registerSession(definitionState, 60_000, binding);
     const session = host.peekToolSession(registered.id)!;
     const server = host['buildMcpServer'](session);
@@ -209,7 +216,7 @@ describe('session registration authority', () => {
         type: 'text', text: 'sulla_tool: "meta/ping" is not in this agent\'s configured tool surface. Allowed: files/search',
       }]);
       expect(createWorker).not.toHaveBeenCalled();
-    } finally { createWorker.mockRestore(); registered.revoke(); await client.close(); await server.close() }
+    } finally { createWorker.mockRestore(); registered.revoke(); await client.close(); await server.close(); host['port'] = port }
   });
 
   it('allows a host-local root and a live registered container rebind', async() => {
@@ -353,49 +360,6 @@ describe('launcher compatibility', () => {
       try { await lifecycle?.close() } finally {
         host['port'] = port; vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution();
       }
-    }
-  });
-});
-
-describe('launcher disk-floor ordering', () => {
-  it('does not acquire credentials, leases, workspaces, or an agent container while waiting, and aborts before provisioning', async() => {
-    const guest = guestLauncher('2');
-    const controller = new AbortController();
-    let release!: () => void;
-    const waiting = new Promise<void>(resolve => { release = resolve });
-    edges.waitForDiskFloor.mockClear();
-    edges.waitForDiskFloor.mockImplementationOnce(() => waiting);
-    edges.getApiToken.mockClear();
-    edges.getGuestRuntimeIdentity.mockClear();
-    edges.createGuestRuntimeDirectory.mockClear();
-    edges.seedContentAddressedDirectoryIntoGuest.mockClear();
-    edges.createProviderFiles.mockClear();
-    edges.spawn.mockClear();
-    const registerSession = vi.spyOn(host, 'registerSession');
-    const launching = createAgentContainerLifecycle({
-      kind: 'chat', jobId: 'disk-floor-wait', taskIndex: 0, state, provider: 'codex', signal: controller.signal,
-    } as never);
-    try {
-      await vi.waitFor(() => expect(edges.waitForDiskFloor).toHaveBeenCalledTimes(1));
-      expect(edges.waitForDiskFloor).toHaveBeenCalledWith(controller.signal, expect.any(Function), expect.objectContaining({ execGuest: expect.any(Function) }));
-      expect(edges.getApiToken).not.toHaveBeenCalled();
-      expect(edges.getGuestRuntimeIdentity).not.toHaveBeenCalled();
-      expect(edges.createGuestRuntimeDirectory).not.toHaveBeenCalled();
-      expect(edges.seedContentAddressedDirectoryIntoGuest).not.toHaveBeenCalled();
-      expect(edges.createProviderFiles).not.toHaveBeenCalled();
-      expect(registerSession).not.toHaveBeenCalled();
-      expect(guest.created()).toBe(false);
-
-      const preflightCommands = edges.spawn.mock.calls.length;
-      controller.abort();
-      release();
-      await expect(launching).rejects.toMatchObject({ name: 'AbortError' });
-      expect(edges.spawn).toHaveBeenCalledTimes(preflightCommands);
-      expect(guest.created()).toBe(false);
-    } finally {
-      release();
-      registerSession.mockRestore();
-      vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution();
     }
   });
 });

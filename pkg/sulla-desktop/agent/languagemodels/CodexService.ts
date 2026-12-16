@@ -7,7 +7,7 @@ import * as childProcess from 'child_process';
 import * as crypto from 'crypto';
 
 import { BaseLanguageModel, type ChatMessage, type NormalizedResponse, type StreamCallbacks, FinishReason, usageTokenTotal } from './BaseLanguageModel';
-import { ModelCliMemoryWaitActivity, ModelCliStartAdmission } from './ModelCliStartAdmission';
+import { ModelCliStartAdmission } from './ModelCliStartAdmission';
 import { VM_EXEC_ROUTE } from '../prompts/vmExecutionRoute';
 import {
   getProviderExecutionTransport,
@@ -26,6 +26,7 @@ import { stageImagePaths, type ImageStager } from './providerImageStaging';
 import { providerSessionStore } from './providerSessionStore';
 import { bindCodexMcpSession, buildCodexMcpOverrides, CODEX_MCP_TOKEN_ENV } from './codexMcpConfig';
 import { currentAgentContainerRuntime } from '../services/AgentContainerRuntimeRegistry';
+import { agentContainerOwnershipGuard } from '../services/AgentContainerOwnership';
 import { providerBridgeActivity } from '../../vault-broker/ProviderBridgeActivity';
 import { LONG_TOOL_CEILING_MS, RunLivenessClock, type RunToolInFlight } from '../services/RunLivenessClock';
 import { CliStallEvidenceRecorder, durableCliStallEvidenceWriter, type CliStallEvidenceWriter } from '../services/CliStallEvidenceRecorder';
@@ -776,6 +777,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         agentId: resolveAgentIdentity(options.state?.metadata ?? {} as any),
       });
     mark('session');
+    // Refuse a foreign turn before transport.context() touches the other pod's bridge/Codex home.
+    agentContainerOwnershipGuard.assertOwns(options.state, currentAgentContainerRuntime());
     const transport = getProviderExecutionTransport();
     const initialTransportContext = await transport.context({
       provider:          'codex',
@@ -862,7 +865,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     if (options.state) {
       try {
         const host = getMCPServerHost();
-        mcpSession = bindCodexMcpSession(host, options.state, null, currentAgentContainerRuntime());
+        // No explicit binding: the session factory reads the ambient runtime itself and guards its ownership.
+        mcpSession = bindCodexMcpSession(host, options.state, null, undefined);
         if (mcpSession) log.log(`[CodexService] MCP session minted — url=${ mcpSession.url }`);
       } catch (err) {
         log.log(`[CodexService] MCP session setup failed, continuing without sulla-native tools: ${ (err as Error)?.message ?? err }`);
@@ -952,7 +956,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       }), (_process, startedAtMs) => {
         spawnedAt = startedAtMs;
         options.diagnosticRun?.processStarted();
-      }, new ModelCliMemoryWaitActivity(callbacks.onActivity).onMemoryWaitChange);
+      });
     } catch (error) {
       cleanupMcp();
       instructionsFile.dispose();

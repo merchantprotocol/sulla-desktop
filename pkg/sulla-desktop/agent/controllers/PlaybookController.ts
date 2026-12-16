@@ -6,6 +6,7 @@
 import { workflowTerminalResult } from '../services/WorkflowTerminalResult';
 import { AgentJobLivenessPolicy } from '../services/AgentJobLivenessPolicy';
 import { SubAgentToolHold } from '../services/SubAgentToolHold';
+import { agentContainerOwnerStamp } from '../services/AgentContainerOwnership';
 /**
  * PlaybookController — workflow/playbook orchestration extracted from Graph.ts.
  *
@@ -2050,6 +2051,8 @@ export class PlaybookController<TState = any> {
               const subPlaybook = admittedChild;
               subState.metadata.activeWorkflow = subPlaybook;
               subState.metadata.isSubAgent = true;
+              // Runs in-process inside the parent's container on purpose; let the ownership guard accept it.
+              agentContainerOwnerStamp.stamp(subState.metadata, (state as any).metadata);
               // Workflow-node agents do real work — primary model chain, not
               // the subconscious observer slot.
               subState.metadata.modelSlot = 'primary';
@@ -2813,6 +2816,8 @@ export class PlaybookController<TState = any> {
     subState.messages.push({ role: 'user', content: prompt });
 
     subState.metadata.isSubAgent = true;
+    // Runs in-process inside the parent's container on purpose; let the ownership guard accept it.
+    agentContainerOwnerStamp.stamp(subState.metadata, parentMeta);
     // Workflow-node agents do real work — primary model chain, not the
     // subconscious observer slot.
     subState.metadata.modelSlot = 'primary';

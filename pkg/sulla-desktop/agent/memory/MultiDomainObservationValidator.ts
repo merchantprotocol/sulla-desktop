@@ -77,6 +77,11 @@ export class MultiDomainObservationValidator {
     };
   }
 
+  /** An exact observation id; throws id_invalid otherwise. */
+  validateObservationId(value: unknown): string {
+    return this.uuid(value, 'observation_id');
+  }
+
   validateArchive(raw: MultiDomainObservationRawInput, writtenBy: string): MultiDomainObservationArchiveInput {
     return {
       observationId: this.uuid(raw.observation_id, 'observation_id'),

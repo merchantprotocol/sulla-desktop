@@ -624,6 +624,95 @@ it('refuses hidden-tab release for a draft or IPC activity but allows a truly id
   expect(instance.canReleaseHiddenTab('draft-chat')).toBe(true);
 });
 
+it('forwards owner-initiated tab renames to live hosted views, updates released descriptors, and enforces owner trust + grapheme clamping', () => {
+  const owner = ownerWindow(901);
+  const intruder = ownerWindow(902);
+  const instance = manager() as any;
+
+  instance.activate(owner, 'chat-rename-1', 'main', { x: 0, y: 0, width: 400, height: 300 }, { id: 'chat-rename-1', mode: 'chat', title: 'Old' });
+  const tab = instance.tabs.get('chat-rename-1');
+
+  // Another window cannot rename this owner's hosted tab.
+  expect(instance.renameTab(intruder, 'chat-rename-1', 'Hijacked')).toBeNull();
+  expect(tab.view.webContents.send).not.toHaveBeenCalledWith('internal-tab-view:rename', expect.anything(), expect.anything());
+
+  // Empty/whitespace title is rejected cleanly.
+  expect(instance.renameTab(owner, 'chat-rename-1', '   \t\n ')).toBeNull();
+
+  // Valid rename with >200 ZWJ emoji clamps by grapheme cluster, forwards IPC to host view, and updates cached descriptor.
+  const flag = '🇺🇸';
+  const result = instance.renameTab(owner, 'chat-rename-1', flag.repeat(205));
+
+  expect(result).toEqual({ delivered: true, sanitized: flag.repeat(200), isChat: true });
+  expect(tab.view.webContents.send).toHaveBeenCalledWith('internal-tab-view:rename', 'chat-rename-1', flag.repeat(200));
+  expect(tab.descriptor).toMatchObject({ id: 'chat-rename-1', mode: 'chat', customTitle: flag.repeat(200) });
+
+  // Released / unmounted hidden tab without a known thread/conversation ID updates its descriptor
+  // and returns historyIds containing tabId so tab-keyed ConversationHistoryModel rows stay in sync.
+  tab.view = undefined;
+  const releasedWithoutId = instance.renameTab(owner, 'chat-rename-1', 'Renamed While Released');
+
+  expect(releasedWithoutId).toEqual({
+    delivered:  false,
+    sanitized:  'Renamed While Released',
+    isChat:     true,
+    historyIds: ['chat-rename-1'],
+  });
+  expect(tab.descriptor).toMatchObject({ customTitle: 'Renamed While Released' });
+
+  // Passing an explicit valid conversationId persists against both tabId and that real thread ID.
+  const releasedWithExplicitId = instance.renameTab(owner, 'chat-rename-1', 'With Explicit Thread', 'thread-real-123');
+
+  expect(releasedWithExplicitId).toEqual({
+    delivered:      false,
+    sanitized:      'With Explicit Thread',
+    isChat:         true,
+    conversationId: 'thread-real-123',
+    historyIds:     ['chat-rename-1', 'thread-real-123'],
+  });
+
+  // Invalid explicit conversationId values (empty, >128 chars, non-string) are ignored and fall back to descriptor threadId/conversationId.
+  tab.descriptor = { id: 'chat-rename-1', mode: 'chat', agentChat: { threadId: 'thread-from-descriptor' } };
+  expect(instance.renameTab(owner, 'chat-rename-1', 'With Fallback', '   ')).toEqual({
+    delivered:      false,
+    sanitized:      'With Fallback',
+    isChat:         true,
+    conversationId: 'thread-from-descriptor',
+    historyIds:     ['chat-rename-1', 'thread-from-descriptor'],
+  });
+  expect(instance.renameTab(owner, 'chat-rename-1', 'Oversized Id', 'x'.repeat(129))).toEqual({
+    delivered:      false,
+    sanitized:      'Oversized Id',
+    isChat:         true,
+    conversationId: 'thread-from-descriptor',
+    historyIds:     ['chat-rename-1', 'thread-from-descriptor'],
+  });
+
+  // Distinct conversationId equal to tabId is deduplicated in historyIds.
+  expect(instance.renameTab(owner, 'chat-rename-1', 'Same Id', 'chat-rename-1')).toEqual({
+    delivered:      false,
+    sanitized:      'Same Id',
+    isChat:         true,
+    conversationId: 'chat-rename-1',
+    historyIds:     ['chat-rename-1'],
+  });
+
+  // Unopened tab (not in tabs map): always includes tabId in historyIds, plus explicit valid conversationId when distinct.
+  expect(instance.renameTab(owner, 'unopened-tab-1', 'Unopened No Id')).toEqual({
+    delivered:  false,
+    sanitized:  'Unopened No Id',
+    isChat:     true,
+    historyIds: ['unopened-tab-1'],
+  });
+  expect(instance.renameTab(owner, 'unopened-tab-1', 'Unopened With Id', 'thread-unopened-99')).toEqual({
+    delivered:      false,
+    sanitized:      'Unopened With Id',
+    isChat:         true,
+    conversationId: 'thread-unopened-99',
+    historyIds:     ['unopened-tab-1', 'thread-unopened-99'],
+  });
+});
+
 // ── Chat tabs never go black (epic #3974) ─────────────────────────────────────────────
 // Electron 40 lacks electron#52844: setBackgroundThrottling() on a hidden/detached view, or a
 // view entering the window at 0x0, leaves macOS showing only the view's background colour.

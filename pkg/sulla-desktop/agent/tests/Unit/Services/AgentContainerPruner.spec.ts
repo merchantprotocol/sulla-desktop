@@ -145,6 +145,8 @@ function makePruner(input: {
     lock,
     logger,
     config: new AgentContainerPruneConfig(RETENTION, 90),
+    // These specs cover prune order and eligibility, not git; every container is clean.
+    gitSafety: { check: async() => ({ safe: true as const }) },
     now: () => NOW,
   });
 

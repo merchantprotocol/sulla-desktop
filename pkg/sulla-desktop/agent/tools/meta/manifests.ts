@@ -91,12 +91,13 @@ export const metaToolManifests: ToolManifest[] = [
   },
   {
     name:        'ask_user_question',
-    description: 'Save persistent question cards in the asker’s thread or, for a delegated agent, its direct parent’s thread, and in Decide. Any ancestor in the delegation chain or the human may answer any question. Replies identify who answered. Returns a receipt immediately without parking the asker; continue independent work or end naturally, and do decision-dependent work only after the answer arrives as ordinary later input.',
+    description: 'Save persistent question cards in the asker’s thread or, for a delegated agent, its direct parent’s thread, and in Decide. Any ancestor in the delegation chain or the human may answer any question. Replies identify who answered. Returns a receipt immediately without parking the asker; continue independent work or end naturally, and do decision-dependent work only after the answer arrives as ordinary later input. When the human answers an open plain question in chat instead of clicking the card, pass resolveAnsweredInChat ({ decisionId, answerSummary }) to keep the inline card and Decide in sync (never for approvals or task: true cards).',
     category:    'meta',
     schemaDef:   {
       questions: {
         type:        'array',
-        description: '1–4 questions to ask. Each renders as its own card with selectable options.',
+        optional:    true,
+        description: '1–4 questions to ask. Each renders as its own card with selectable options. Mutually exclusive with resolveAnsweredInChat.',
         items:       {
           type:       'object',
           properties: {
@@ -115,6 +116,27 @@ export const metaToolManifests: ToolManifest[] = [
                   label:       { type: 'string', description: 'The option text the user selects.' },
                   description: { type: 'string', description: 'Optional one-line explanation of what this option means or implies.' },
                 },
+              },
+            },
+          },
+        },
+      },
+      resolveAnsweredInChat: {
+        type:        'object',
+        optional:    true,
+        description: 'Mark an open plain question card in this conversation as answered in chat after the human replied directly in chat instead of clicking the card. Mutually exclusive with questions. Never applies to approvals, publish requests, or task: true cards.',
+        properties:  {
+          decisionId:    { type: 'string', description: 'The decision id of the open plain question card that the human already answered in chat.' },
+          answerSummary: { type: 'string', optional: true, description: 'Short plain-text summary of what the human answered in chat (capped at 1000 characters).' },
+          answers:       {
+            type:        'array',
+            optional:    true,
+            description: 'Structured per-question answers for multi-question cards.',
+            items:       {
+              type:       'object',
+              properties: {
+                question: { type: 'string' },
+                selected: { type: 'array', items: { type: 'string' } },
               },
             },
           },
@@ -201,13 +223,21 @@ export const metaToolManifests: ToolManifest[] = [
   },
   {
     name:        'recall_conversations',
-    description: 'List, search and read past conversations from the database (the Postgres agent transcript plus chat messages). Unlike search_conversations (which matches DB titles/summaries), this searches the actual message CONTENT and returns transcripts. action:"list" shows the most recent conversations; action:"search" finds past conversations by keyword and returns each hit\'s id, date, title, and a matching snippet; action:"read" renders one conversation\'s transcript by id. Use this to recall what was actually said/decided in earlier conversations.',
+    description: 'List, search and read past conversations from the database (the Postgres agent transcript plus chat messages). action:"search" covers message text AND tool calls made by every agent, including sub-agent and worker jobs: each tool-call hit shows the tool name, its arguments as plain text, the result (trimmed, "[truncated]" when long), worked/FAILED/"no result recorded", the time, and the conversation or worker job (agent, job label, job id) it came from; matching conversations follow with title, message count and a snippet. Filters (combine with each other and the query; the query may be empty when a filter is set): tool, failedOnly, since, before, agent, jobId, conversationId, excludeConversationIds. action:"list" shows the most recent conversations; action:"read" renders one conversation\'s transcript by id.',
     category:    'memory',
     schemaDef:   {
-      action: { type: 'enum', enum: ['list', 'search', 'read'], description: 'list: most recent conversations. search: keyword content-search across past conversations. read: render one conversation transcript by id.' },
-      query:  { type: 'string', optional: true, description: 'Keywords to match against message content. Required for search.' },
-      id:     { type: 'string', optional: true, description: 'Conversation id (from a search result). Required for read.' },
-      limit:  { type: 'number', optional: true, description: 'Max results to return (search: default 8, max 20; list: default 20, max 50).' },
+      action:                 { type: 'enum', enum: ['list', 'search', 'read'], description: 'list: most recent conversations. search: find tool calls and message text across every agent\'s history (with filters). read: render one conversation transcript by id.' },
+      query:                  { type: 'string', optional: true, description: 'search: text every hit must contain (each word, case-insensitive), matched against message text and tool names, arguments and results. Max 500 characters. May be empty when a filter is set.' },
+      id:                     { type: 'string', optional: true, description: 'Conversation id (from a search result). Required for read.' },
+      limit:                  { type: 'number', optional: true, description: 'Max results to show (search: default 10, max 50 tool calls and 50 conversations; list: default 20, max 50).' },
+      tool:                   { type: 'string', optional: true, description: 'search: only calls of this tool, matched against the logged tool name: exact ("git_push"), namespaced ("github/git_push" also matches "sulla-native/github/git_push"), a prefix ending in "/" ("github/"), or a shell call running "sulla <tool>".' },
+      failedOnly:             { type: 'boolean', optional: true, description: 'search: only tool calls that failed.' },
+      since:                  { type: 'string', optional: true, description: 'search: only calls/messages at or after this time. ISO date/time or relative ("7d", "24h", "30m", "2w").' },
+      before:                 { type: 'string', optional: true, description: 'search: only calls/messages before this time. ISO date/time or relative ("1d").' },
+      agent:                  { type: 'string', optional: true, description: 'search: only this agent (agent slug, e.g. "sonnet-worker").' },
+      jobId:                  { type: 'string', optional: true, description: 'search: only this agent job (e.g. "agent-job-123"), all its tasks.' },
+      conversationId:         { type: 'string', optional: true, description: 'search: only this one conversation or thread id (related ids included).' },
+      excludeConversationIds: { type: 'array', optional: true, items: { type: 'string' }, description: 'search: drop these conversations AND every sub-agent/worker job they launched (pass your own conversation id so you never find your own searching).' },
     },
     operationTypes: ['read'],
     loader:         () => import('./recall_conversations'),

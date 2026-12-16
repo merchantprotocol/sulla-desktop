@@ -120,7 +120,7 @@ function createHarness(lifecycleEnabled: boolean | undefined, gate = new AgentWo
       referencedByContainer: false,
     }]))),
   };
-  const remover = new AgentContainerRemover({ inventory, gate, logger });
+  const remover = new AgentContainerRemover({ inventory, gate, logger , gitSafety: { check: async() => ({ safe: true as const }) } });
   const workspaces = new AgentWorkspaceSweeper({
     directories,
     references: { listWorkspaceReferences: vi.fn(async() => []) },

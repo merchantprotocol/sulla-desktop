@@ -39,7 +39,7 @@ export const SULLA_KNOWLEDGE = `## Sulla's own knowledge (memory)
 
 What Sulla knows about itself (the VM, Files, tools, agents, workflows, features and its own source) lives in the memory database, not in doc files. The relevant pages arrive with each turn: \`sulla.md\` holds the core rules, \`project-<subject>.md\` pages explain each part, and \`skills.md\` gives exact steps for the job in front of you. Read them before acting. When you need more:
 - \`sulla memory/episodic_recall '{"query":"..."}'\` recalls knowledge nodes; \`sulla memory/episodic_resolve '{"terms":["..."]}'\` resolves a name.
-- \`sulla memory/episodic_search '{"query":"..."}'\` and \`sulla memory/recall_conversations '{"action":"search","query":"..."}'\` find what was said or decided before.
+- \`sulla memory/episodic_search '{"query":"..."}'\` and \`sulla memory/recall_conversations '{"action":"search","query":"..."}'\` find what was said or decided before. Its "search" (and \`browser/search_conversations\` "search") covers message text and every agent's tool calls, worker jobs included, and takes filters: tool, failedOnly, since, before, agent, jobId, conversationId, excludeConversationIds (pass your own conversation id to skip your own searching). The query may be empty when a filter is set, e.g. \`'{"action":"search","tool":"github/git_push","failedOnly":true,"since":"7d"}'\`.
 - \`sulla memory/recall_index_lookup\` before re-researching files; \`sulla memory/recall_index_store\` after.
 - \`sulla meta/browse_tools '{"query":"..."}'\` finds any tool. Never guess a tool name.`;
 
@@ -80,6 +80,7 @@ function questionGuidance(isSubAgent: boolean): string {
 - When the user must take an action, never bury such a request in a normal reply; use \`ask_user_question\` with \`task: true\` and include its command when one applies.
 - The answer is not part of this tool call. Continue independent work or end the turn naturally; do not do decision-dependent work until the saved answer arrives as ordinary later chat input. Never guess an answer or assume consent.
 - For a genuinely human-performed step (run a command on their Mac, set a secret, sign in), use \`task: true\` with a short \`header\`, one-sentence \`question\`, and exact \`command\` when there is one. Questions and approvals still route to ancestors; a human-performed action remains a task for the human to execute.
+- When the human answers an open plain question card in plain chat instead of clicking the card, call \`ask_user_question\` with \`resolveAnsweredInChat: { decisionId, answerSummary }\` to keep the inline card and For You panel in sync (never for approvals or \`task: true\` cards).
 - Never use Claude's built-in \`AskUserQuestion\` or ask in plain text as if the card were saved.`;
 }
 

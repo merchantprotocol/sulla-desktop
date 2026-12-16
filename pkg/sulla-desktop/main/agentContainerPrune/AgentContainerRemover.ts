@@ -4,6 +4,7 @@
 
 import type { AgentWorkspaceRemovalGate } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
 
+import type { AgentContainerGitSafetyPort, AgentContainerGitSafetyVerdict } from './AgentContainerGitSafetyGate';
 import type { AgentContainerInventoryPort } from './AgentContainerInventory';
 import type { AgentContainerRemovalOutcome } from './AgentContainerLifecycleTypes';
 import type { AgentContainerPruneLogger } from './AgentContainerPruner';
@@ -25,6 +26,11 @@ export interface AgentContainerRemoverDependencies {
   logger: AgentContainerPruneLogger;
   /** Needed for container removal; the workspace sweep only uses the gate. */
   inventory?: Pick<AgentContainerInventoryPort, 'inspect' | 'removeStopped'>;
+  /**
+   * Proves the container's git work is pushed before `docker rm -v` destroys
+   * its writable layer. Absent = git state unknown = every container is kept.
+   */
+  gitSafety?: AgentContainerGitSafetyPort;
 }
 
 /**
@@ -34,7 +40,9 @@ export interface AgentContainerRemoverDependencies {
  * a hash already held (a launch in progress) is skipped until the next pass.
  * Inside the gate, right before the destructive step, it re-checks that no
  * launch is waiting on the hash and that the container is still stopped and
- * still removable. There is no save step: a parked agent whose container was
+ * still removable, and that its git-state receipt proves every repo clean
+ * (the checkout lives in the writable layer, so unpushed or unknown work keeps
+ * the container). There is no save step: a parked agent whose container was
  * removed simply gets a fresh container on wake.
  */
 export class AgentContainerRemover {
@@ -97,6 +105,11 @@ export class AgentContainerRemover {
       this.dependencies.logger.info(`Kept ${ name }: it was woken or changed before removal.`);
       return { status: 'skipped', reason: 'recheck-not-removable' };
     }
+    const gitSafety = await this.checkGitSafety(current);
+    if (!gitSafety.safe) {
+      this.dependencies.logger.warn(`Kept ${ name } (${ gitSafety.reason }): ${ gitSafety.message }`);
+      return { status: 'skipped', reason: gitSafety.reason };
+    }
     if (this.dependencies.gate.hasWaiter(key)) {
       this.dependencies.logger.info(`Kept ${ name }: a launch queued on its workspace during the re-check; abandoning this removal.`);
       return { status: 'skipped', reason: 'launch-waiting' };
@@ -111,6 +124,17 @@ export class AgentContainerRemover {
     this.dependencies.logger.info(`Removed agent container ${ name } (${ request.reason }); no save step; SizeRw=${ String(sizeRwBytes) }`);
 
     return { status: 'removed', sizeRwBytes };
+  }
+
+  /** Any failure or a missing gate counts as unknown git state, which keeps the container. */
+  private async checkGitSafety(container: AgentContainerInventoryItem): Promise<AgentContainerGitSafetyVerdict> {
+    const gitSafety = this.dependencies.gitSafety;
+    if (!gitSafety) return { safe: false, reason: 'git-state-unknown', message: 'no git-safety check is wired; keeping every container' };
+    try {
+      return await gitSafety.check(container);
+    } catch (error) {
+      return { safe: false, reason: 'git-state-unknown', message: `git-safety check failed: ${ String(error) }` };
+    }
   }
 
   private async reinspect(container: AgentContainerInventoryItem): Promise<AgentContainerInventoryItem | undefined> {

@@ -27,6 +27,14 @@ const providerCanPin = (id: string) => {
 };
 const availableProviders = computed(() => providers.value.filter(provider => providerCanPin(provider.id)));
 const subscriptionPin = computed(() => !!pin.value && providerCanPin(pin.value.provider));
+const hasFallbackIssue = computed(() => props.fallbacks.some((row) => {
+  if (!row.provider || !row.model) return true;
+  if (!providerCanPin(row.provider)) return true;
+  const model = props.state?.providers.find(item => item.id === row.provider)?.models.find(item => item.id === row.model);
+  if (!model || model.unverified) return true;
+  if (row.effort && !model.efforts?.some(level => level.id === row.effort)) return true;
+  return false;
+}));
 
 function providerOptionLabel(id: string): string {
   const name = providerName(props.state, id);
@@ -180,14 +188,15 @@ function move(index: number, delta: number) { const rows = [...props.fallbacks];
       <details
         v-if="subscriptionPin || fallbacks.length"
         class="mc-fallbacks"
+        :open="hasFallbackIssue || undefined"
       >
-        <summary>Fallback models · {{ fallbacks.length }}</summary>
+        <summary>Fallback models · {{ fallbacks.length }}<span v-if="hasFallbackIssue" class="mc-fb-warn"> · needs update</span></summary>
         <p>Try these in order if the first choice is unavailable or out of subscription usage.</p>
         <p
           v-if="!subscriptionPin"
           role="alert"
         >
-          Choose Claude Code, OpenAI Codex, or the Grok OAuth subscription before saving fallback models.
+          Choose a connected Claude Code, Codex, Grok OAuth, or Google Antigravity subscription before saving fallback models.
         </p>
         <div
           v-for="(row, index) in fallbacks"
@@ -293,5 +302,5 @@ function move(index: number, delta: number) { const rows = [...props.fallbacks];
   </div>
 </template>
 <style scoped>
-.mc{overflow:hidden;border:1px solid var(--uc-line);border-radius:10px;background:var(--uc-card)}.mc-set{display:flex;align-items:center;gap:24px;padding:13px 16px;border-top:1px solid var(--uc-line)}.mc-set:first-child{border-top:0}.mc-l{flex:1;min-width:0}.mc-l b{display:block;color:var(--uc-text);font-weight:600}.mc-l small,.mc-l p,.mc-muted{display:block;margin-top:2px;color:var(--uc-dim);font-size:12px}.mc-c{display:flex;flex:none;flex-wrap:wrap;justify-content:flex-end;gap:8px}.mc select{width:auto;max-width:100%;min-width:150px;padding:6px 10px;color:var(--uc-text);background:var(--uc-paper);border:1px solid var(--uc-line-strong);border-radius:7px;font:inherit}.mc select:disabled{opacity:.5}.mc-tog{position:relative;flex:none;width:34px;height:20px;padding:0;border:0;border-radius:999px;background:var(--uc-line-strong);cursor:pointer}.mc-tog::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--bg-surface);box-shadow:0 1px 2px rgb(0 0 0 / 25%)}.mc-tog.on{background:var(--uc-accent)}.mc-tog.on::after{transform:translateX(14px)}.mc :is(button,select,summary):focus-visible{outline:2px solid var(--uc-accent);outline-offset:2px}.mc-note,.mc-fallbacks{padding:12px 16px;border-top:1px solid var(--uc-line);color:var(--uc-muted);font-size:12px}.mc-fallbacks summary{cursor:pointer}.mc-fallback{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:12px 0}.mc-fallback select{min-width:120px}.mc-fallback button{font:inherit;padding:6px;background:transparent;color:inherit;border:1px solid var(--uc-line-strong);border-radius:6px}@media(max-width:720px){.mc-set{flex-direction:column;align-items:stretch;gap:10px}.mc-c{justify-content:flex-start}}
+.mc{overflow:hidden;border:1px solid var(--uc-line);border-radius:10px;background:var(--uc-card)}.mc-set{display:flex;align-items:center;flex-wrap:wrap;gap:12px 24px;padding:13px 16px;border-top:1px solid var(--uc-line)}.mc-set:first-child{border-top:0}.mc-l{flex:1 1 180px;min-width:0}.mc-l b{display:block;color:var(--uc-text);font-weight:600}.mc-l small,.mc-l p,.mc-muted{display:block;margin-top:2px;color:var(--uc-dim);font-size:12px}.mc-c{display:flex;flex:1 1 368px;flex-wrap:wrap;justify-content:flex-end;gap:8px;min-width:0;max-width:100%}.mc select{box-sizing:border-box;flex:0 1 220px;width:auto;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;padding:6px 10px;color:var(--uc-text);background:var(--uc-paper);border:1px solid var(--uc-line-strong);border-radius:7px;font:inherit}.mc-set>select{flex:0 1 240px;width:auto;max-width:100%}.mc-c select{flex:1 1 180px;width:auto;min-width:0;max-width:100%}.mc select:disabled{opacity:.5}.mc-tog{position:relative;flex:none;width:34px;height:20px;padding:0;border:0;border-radius:999px;background:var(--uc-line-strong);cursor:pointer}.mc-tog::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--bg-surface);box-shadow:0 1px 2px rgb(0 0 0 / 25%)}.mc-tog.on{background:var(--uc-accent)}.mc-tog.on::after{transform:translateX(14px)}.mc :is(button,select,summary):focus-visible{outline:2px solid var(--uc-accent);outline-offset:2px}.mc-note,.mc-fallbacks{padding:12px 16px;border-top:1px solid var(--uc-line);color:var(--uc-muted);font-size:12px}.mc-fallbacks summary{cursor:pointer}.mc-fb-warn{color:var(--status-warning,#f59e0b);font-weight:600}.mc-fallback{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:12px 0}.mc-fallback select{flex:1 1 160px;min-width:0}.mc-fallback button{font:inherit;padding:6px;background:transparent;color:inherit;border:1px solid var(--uc-line-strong);border-radius:6px}@media(max-width:720px){.mc-set{flex-direction:column;align-items:stretch;gap:10px}.mc-l,.mc-c{flex:0 1 auto;width:100%;max-width:100%}.mc-c{justify-content:flex-start}.mc-set>select{width:100%;flex:initial}}
 </style>
