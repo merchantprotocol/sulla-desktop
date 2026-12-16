@@ -331,7 +331,7 @@ describe('publication ownership after the identity migration', () => {
     expect(f.routes).toEqual([]);
     expect(audits).toEqual([expect.objectContaining({
       action: 'use-case-index-error', fileId: FILE, versionId: V1,
-      details: { message: expect.stringContaining('no published agent.json, agent.yaml, or agent.yml root manifest') },
+      details: { message: expect.stringContaining('no published agent.json, agent.yaml, agent.yml, or config.yaml root manifest') },
     })]);
   });
 

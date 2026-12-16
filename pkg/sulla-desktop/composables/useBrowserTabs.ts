@@ -66,6 +66,8 @@ export interface BrowserTab {
   section?: string;
   /** Name the user gave the tab; shown instead of the page title, which keeps changing. */
   customTitle?: string;
+  /** Transient renderer timestamp for the first hosted-view activation; never persisted. */
+  openStartedAt?: number;
   /**
    * Last time something touched this tab (create, updateTab, URL/title/content
    * change from backend). Used for idle-close of agent tabs. Only populated
@@ -101,7 +103,12 @@ export interface ClosedTab {
   closedAt: number;
 }
 
+const isTabHost = new URLSearchParams(window.location.search).get('tabHost') === '1';
 const windowKey = new URLSearchParams(window.location.search).get('windowKey') || 'main';
+class EmptyTabHostStorage {
+  getItem(_key: string): string | null { return null; }
+  setItem(_key: string, _value: string): void {}
+}
 let adoptPending = new URLSearchParams(window.location.search).get('adoptPending') === '1';
 let adoptFallback: ReturnType<typeof setTimeout> | null = null;
 let closingAfterTransfer = false;
@@ -211,7 +218,7 @@ function persistTabs(tabList: BrowserTab[]): void {
     // Never persist the content field — it holds raw HTML from document-mode
     // tabs. Persisting it is a persistent-XSS vector (HtmlMessageRenderer
     // executes script tags via shadow.innerHTML on restore).
-    const toStore = capped.map(({ assetId: _a, content: _c, transferState: _state, ...rest }) => rest);
+    const toStore = capped.map(({ assetId: _a, content: _c, transferState: _state, openStartedAt: _openStartedAt, ...rest }) => rest);
     const serialized = JSON.stringify(toStore);
     try {
       localStorage.setItem(STORAGE_KEY, serialized);
@@ -238,7 +245,7 @@ const MAX_AGENT_TABS = 10;
 const AGENT_TAB_IDLE_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
 const AGENT_TAB_CHECK_INTERVAL_MS = 60 * 1000;    // 1 minute
 
-const persistedTabs = shouldStartFresh(window.location.search, sessionStorage) ? [] : loadPersistedTabs();
+const persistedTabs = isTabHost || shouldStartFresh(window.location.search, sessionStorage) ? [] : loadPersistedTabs();
 // A tab host takes its own tab from the owner window (see withHostedTab).
 function hostedTabDescriptor(): { id: string | null; descriptor: unknown } {
   const query = new URLSearchParams(window.location.search);
@@ -405,7 +412,7 @@ function persistClosedTabs(list: ClosedTab[]): void {
   } catch { /* best-effort */ }
 }
 
-const closedTabs = reactive<ClosedTab[]>(loadClosedTabs());
+const closedTabs = reactive<ClosedTab[]>(isTabHost ? [] : loadClosedTabs());
 
 watch(closedTabs, (current) => {
   persistClosedTabs([...current]);
@@ -431,7 +438,7 @@ function persistTabOrder(order: string[]): void {
   } catch { /* best-effort */ }
 }
 
-const tabOrder = ref<string[]>(loadTabOrder());
+const tabOrder = ref<string[]>(isTabHost ? [] : loadTabOrder());
 
 watch(tabOrder, (current) => {
   persistTabOrder([...current]);
@@ -467,7 +474,7 @@ export function orderPinnedFirst(ids: string[], pinnedIds: readonly string[]): s
   ];
 }
 
-const pinnedTabIds = ref<string[]>(loadPinnedTabs());
+const pinnedTabIds = ref<string[]>(isTabHost ? [] : loadPinnedTabs());
 
 watch(pinnedTabIds, (current) => {
   persistPinnedTabs([...current]);
@@ -547,7 +554,7 @@ function closeTabInHistory(tabId: string): void {
 
 export function useBrowserTabs() {
   const tabStripLayoutStorageKey = storageKey('tab-strip-layout');
-  const tabStripLayoutRepository = new TabStripLayoutRepository(localStorage, tabStripLayoutStorageKey);
+  const tabStripLayoutRepository = new TabStripLayoutRepository(isTabHost ? new EmptyTabHostStorage() : localStorage, tabStripLayoutStorageKey);
   const tabGroupModel = new TabGroupModel(tabStripLayoutRepository);
   const orderTabIds = (ids: readonly string[], pins: readonly string[] = pinnedTabIds.value) =>
     tabGroupModel.orderTabIds(ids, pins);
@@ -588,6 +595,7 @@ export function useBrowserTabs() {
       loading:        false,
       mode,
       lastAccessedAt: Date.now(),
+      ...(mode === 'chat' ? { openStartedAt: Date.now() } : {}),
       ...(opts?.initialAgentId ? { initialAgentId: opts.initialAgentId } : {}),
       ...(opts?.agentChat ? { agentChat: opts.agentChat } : {}),
       ...(opts?.filesNavigation ? { filesNavigation: opts.filesNavigation } : {}),

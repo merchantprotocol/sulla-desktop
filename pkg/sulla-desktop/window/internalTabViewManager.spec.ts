@@ -12,9 +12,12 @@ vi.mock('electron', () => ({
     webContents = {
       loadURL: vi.fn().mockResolvedValue(undefined),
       send: vi.fn(),
+      invalidate: vi.fn(),
       setBackgroundThrottling: vi.fn(),
       on: vi.fn((event: string, listener: (...args: any[]) => void) => { (this as any).webContents.listeners[event] = listener; }),
       listeners: {} as Record<string, (...args: any[]) => void>,
+      once: vi.fn((event: string, listener: (...args: any[]) => void) => { (this as any).webContents.listeners[event] = listener; }),
+      removeListener: vi.fn(),
       isDestroyed: () => false,
       focus:       vi.fn(),
       close: vi.fn(),
@@ -196,6 +199,90 @@ describe('InternalTabViewManager', () => {
     instance.setVisible(owner, 'one', true);
     expect(tab.view.setBounds).toHaveBeenLastCalledWith({ ...bounds, width: 700 });
     expect(tab.view.webContents.focus).not.toHaveBeenCalled();
+  });
+
+  // Story: Jonathon sees a newly opened chat immediately when its detached renderer is attached so that he does not have to reload the tab
+  // Asked: 2026-12-14 · Source: chat-tab opening regression brief
+  // Catches: a chat renderer that finishes loading while detached is attached without a post-bounds repaint and visibility signal
+  it('a chat view that finished loading while detached is repainted and told it is visible once attached', () => {
+    const owner = ownerWindow(109);
+    const instance = manager() as any;
+    const bounds = { x: 8, y: 12, width: 640, height: 480 };
+    instance.activate(owner, 'detached-chat', 'main', bounds, { mode: 'chat' });
+    const view = instance.tabs.get('detached-chat').view;
+
+    view.webContents.listeners['did-finish-load']();
+    instance.markChromeReady(owner);
+
+    expect(owner.contentView.addChildView).toHaveBeenCalledWith(view);
+    expect(view.setBounds).toHaveBeenCalledWith(bounds);
+    expect(view.webContents.invalidate).toHaveBeenCalledOnce();
+    const attachedAt = owner.contentView.addChildView.mock.invocationCallOrder[0];
+    const boundedAt = view.setBounds.mock.invocationCallOrder[0];
+    const paintedAt = view.webContents.invalidate.mock.invocationCallOrder[0];
+    const visibleAfterPaint = view.webContents.send.mock.calls
+      .map((call: any[], index: number) => ({ call, order: view.webContents.send.mock.invocationCallOrder[index] }))
+      .filter(({ call, order }: any) => call[0] === 'internal-tab-view:visibility' && call[1] === true && order > paintedAt);
+    // Electron 40 (electron#52844): a chat view gets real bounds before it enters the window.
+    expect(boundedAt).toBeLessThan(attachedAt);
+    expect(attachedAt).toBeLessThan(paintedAt);
+    expect(visibleAfterPaint).toHaveLength(1);
+  });
+
+  // Story: Jonathon sees a newly opened chat immediately when its renderer finishes after attachment so that he does not have to reload the tab
+  // Asked: 2026-12-14 · Source: chat-tab opening regression brief
+  // Catches: an attached chat renderer finishing its load without a fresh repaint and visibility signal
+  it('a chat view attached before it finished loading is repainted when the load completes', () => {
+    const owner = ownerWindow(110);
+    const instance = manager() as any;
+    const bounds = { x: 4, y: 6, width: 720, height: 520 };
+    instance.markChromeReady(owner);
+    instance.activate(owner, 'attached-chat', 'main', bounds, { mode: 'chat' });
+    const view = instance.tabs.get('attached-chat').view;
+    const attachedAt = owner.contentView.addChildView.mock.invocationCallOrder[0];
+    const boundedAt = view.setBounds.mock.invocationCallOrder[0];
+
+    view.webContents.listeners['did-finish-load']();
+
+    const postLoadVisibleCalls = view.webContents.send.mock.calls
+      .map((call: any[], index: number) => ({ call, order: view.webContents.send.mock.invocationCallOrder[index] }))
+      .filter(({ call, order }: any) => call[0] === 'internal-tab-view:visibility' && call[1] === true && order > attachedAt);
+    // Electron 40 (electron#52844): a chat view gets real bounds before it enters the window.
+    expect(boundedAt).toBeLessThan(attachedAt);
+    expect(postLoadVisibleCalls).toHaveLength(1);
+    expect(view.webContents.invalidate).toHaveBeenCalledOnce();
+    expect(view.webContents.invalidate.mock.invocationCallOrder[0]).toBeGreaterThan(attachedAt);
+  });
+
+  // Story: Jonathon can return to a loaded chat after it renders an HTML message or artifact so that the tab paints without a reload
+  // Asked: 2026-12-14 · Source: PR #3825 regression brief
+  // Catches: an iframe navigation incorrectly clearing the loaded state, preventing the reattached chat from being repainted and told it is visible
+  it('a loaded chat view is told it is visible again after an iframe navigation, hide and re-show', () => {
+    const owner = ownerWindow(111);
+    const instance = manager() as any;
+    const bounds = { x: 6, y: 10, width: 680, height: 500 };
+    instance.markChromeReady(owner);
+    instance.activate(owner, 'iframe-chat', 'main', bounds, { mode: 'chat' });
+    const view = instance.tabs.get('iframe-chat').view;
+
+    view.webContents.listeners['did-finish-load']();
+    view.webContents.listeners['did-start-navigation']({}, 'app://./artifact.html', false, false);
+    instance.setVisible(owner, 'iframe-chat', false);
+    view.webContents.send.mockClear();
+    instance.setVisible(owner, 'iframe-chat', true);
+
+    expect(view.webContents.send).toHaveBeenCalledWith('internal-tab-view:visibility', true);
+    expect(view.webContents.invalidate).toHaveBeenCalledTimes(2);
+    const reattachedBoundsAt = view.setBounds.mock.invocationCallOrder.at(-1)!;
+    expect(view.webContents.invalidate.mock.invocationCallOrder.at(-1)).toBeGreaterThan(reattachedBoundsAt);
+
+    view.webContents.listeners['did-start-navigation']({}, 'app://./next-chat.html', false, true);
+    instance.setVisible(owner, 'iframe-chat', false);
+    instance.setVisible(owner, 'iframe-chat', true);
+    expect(view.webContents.invalidate).toHaveBeenCalledTimes(2);
+
+    view.webContents.listeners['did-finish-load']();
+    expect(view.webContents.invalidate).toHaveBeenCalledTimes(3);
   });
 
   it('keeps activated views detached until chrome readiness and attaches them together on signal', () => {
@@ -535,4 +622,413 @@ it('refuses hidden-tab release for a draft or IPC activity but allows a truly id
   expect(instance.canReleaseHiddenTab('draft-chat')).toBe(false);
   tab.activity = { state: 'idle', detail: 'nothing running or scheduled' };
   expect(instance.canReleaseHiddenTab('draft-chat')).toBe(true);
+});
+
+// ── Chat tabs never go black (epic #3974) ─────────────────────────────────────────────
+// Electron 40 lacks electron#52844: setBackgroundThrottling() on a hidden/detached view, or a
+// view entering the window at 0x0, leaves macOS showing only the view's background colour.
+
+/** A window whose contentView keeps a real child stack, recording each view's state as it is added. */
+const stackingOwner = (id: number) => {
+  const children: any[] = [];
+  const additions: { view: any; bounds: any; visible: unknown }[] = [];
+  const owner = {
+    id,
+    isDestroyed: () => false,
+    once: vi.fn(),
+    webContents: { send: vi.fn() },
+    contentView: {
+      children,
+      addChildView: vi.fn((view: any) => {
+        additions.push({ view, bounds: view.setBounds.mock.calls.at(-1)?.[0], visible: view.setVisible.mock.calls.at(-1)?.[0] });
+        const index = children.indexOf(view);
+        if (index >= 0) children.splice(index, 1);
+        children.push(view);
+      }),
+      removeChildView: vi.fn((view: any) => {
+        const index = children.indexOf(view);
+        if (index >= 0) children.splice(index, 1);
+      }),
+    },
+  };
+  return { owner, children, additions };
+};
+const CHAT = { mode: 'chat' };
+const throttleCalls = (views: any[]) => views.flatMap(view => view.webContents.setBackgroundThrottling.mock.calls);
+const nudgeHeights = (view: any) => view.setBounds.mock.calls.map(([bounds]: any[]) => bounds.height);
+/** Drive a hidden chat tab through process release up to its webContents being destroyed. */
+const releaseHidden = (instance: any, tabId: string) => {
+  const view = instance.tabs.get(tabId).view;
+  view.webContents.isLoading = () => false;
+  instance.selectedTabIds.delete(instance.tabs.get(tabId).owner.id);
+  instance.releaseHiddenTab(tabId);
+  return {
+    view,
+    destroy: () => {
+      view.webContents.isDestroyed = () => true;
+      view.webContents.listeners.destroyed();
+    },
+  };
+};
+
+describe('InternalTabViewManager · chat tabs never go black', () => {
+  // Story S1: Jonathon opens a brand-new chat in a booted app and sees the chat, never black
+  // Asked: 2026-12-15 4:11 PM PT · Source: chat (ACCEPTANCE-chat-tabs-never-black.md)
+  // Catches: a chat view added to the window at 0x0 or hidden, or without a post-load surface nudge
+  it('S1: a new chat tab in a booted window is sized and visible before it is added, then nudged after load', () => {
+    // risk: business logic — the macOS compositor keeps a stale black surface
+    vi.useFakeTimers();
+    try {
+      const { owner, children, additions } = stackingOwner(301);
+      const instance = manager() as any;
+      const bounds = { x: 72, y: 40, width: 900, height: 640 };
+      instance.markChromeReady(owner);
+      instance.activate(owner, 'new-chat', 'main', bounds, CHAT);
+      const view = instance.tabs.get('new-chat').view;
+
+      expect(additions).toEqual([{ view, bounds, visible: true }]);
+      expect(view.setBounds.mock.invocationCallOrder[0]).toBeLessThan(owner.contentView.addChildView.mock.invocationCallOrder[0]);
+      expect(children.at(-1)).toBe(view);
+      expect(view.setBackgroundColor).toHaveBeenCalledWith('#0a0e14');
+
+      view.webContents.listeners['did-finish-load']();
+      view.setBounds.mockClear();
+      vi.advanceTimersByTime(16);
+      expect(view.setBounds).toHaveBeenLastCalledWith({ ...bounds, height: 639 });
+      vi.advanceTimersByTime(16);
+      expect(view.setBounds).toHaveBeenLastCalledWith(bounds);
+      expect(view.setBounds).toHaveBeenCalledTimes(2);
+      expect(throttleCalls([view])).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Story S1: the renderer's first real chat frame gets a second surface nudge
+  // Asked: 2026-12-15 4:11 PM PT · Source: chat + review fixes (#3980)
+  // Catches: a stale surface after the Vue app paints (did-finish-load precedes it) staying black
+  it('S1: firstChatPaint nudges a presented chat view again but never a hidden one', () => {
+    // risk: business logic — stale surface after first chat paint
+    vi.useFakeTimers();
+    try {
+      const { owner } = stackingOwner(302);
+      const instance = manager() as any;
+      const bounds = { x: 0, y: 40, width: 800, height: 600 };
+      instance.markChromeReady(owner);
+      instance.activate(owner, 'paint-chat', 'main', bounds, CHAT);
+      const view = instance.tabs.get('paint-chat').view;
+      view.webContents.listeners['did-finish-load']();
+      vi.advanceTimersByTime(100);
+      view.setBounds.mockClear();
+
+      instance.recordOpenTiming(view.webContents, 'paint-chat', 'firstChatPaint', Date.now());
+      vi.advanceTimersByTime(32);
+      expect(nudgeHeights(view)).toEqual([599, 600]);
+
+      instance.setVisible(owner, 'paint-chat', false);
+      view.setBounds.mockClear();
+      instance.recordOpenTiming(view.webContents, 'paint-chat', 'firstChatPaint', Date.now());
+      vi.advanceTimersByTime(100);
+      expect(view.setBounds).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Story S1/S3: a nudge in flight is abandoned when the tab stops being the presented view
+  // Catches: a hidden or released view being resized (and re-shown) by a stale nudge
+  it('S1: a surface nudge is abandoned when the tab is hidden or released mid-nudge', () => {
+    // risk: business logic — stale nudge touching a hidden/released view
+    vi.useFakeTimers();
+    try {
+      const { owner } = stackingOwner(303);
+      const instance = manager() as any;
+      const bounds = { x: 0, y: 40, width: 700, height: 500 };
+      instance.markChromeReady(owner);
+      instance.activate(owner, 'mid', 'main', bounds, CHAT);
+      const view = instance.tabs.get('mid').view;
+
+      // Hidden before the shrink step.
+      view.webContents.listeners['did-finish-load']();
+      instance.setVisible(owner, 'mid', false);
+      view.setBounds.mockClear();
+      vi.advanceTimersByTime(100);
+      expect(view.setBounds).not.toHaveBeenCalled();
+
+      // Hidden between the shrink and the restore.
+      view.setBounds.mockClear();
+      instance.setVisible(owner, 'mid', true);
+      vi.advanceTimersByTime(16);
+      expect(nudgeHeights(view)).toEqual([500, 499]); // attach, then the shrink step
+      instance.setVisible(owner, 'mid', false);
+      vi.advanceTimersByTime(100);
+      expect(nudgeHeights(view)).toEqual([500, 499]); // restore abandoned
+
+      // Released (process-per-tab sleep) with a nudge pending.
+      instance.setVisible(owner, 'mid', true);
+      instance.setVisible(owner, 'mid', false);
+      view.setBounds.mockClear();
+      releaseHidden(instance, 'mid');
+      vi.advanceTimersByTime(100);
+      expect(view.setBounds).not.toHaveBeenCalled();
+      expect(throttleCalls([view])).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Story S5: the on-screen probe's black verdict can self-heal a presented chat view
+  // Catches: recoverPresentation nudging a view that is not the loaded, visible, attached chat
+  it('S1/S5: recoverPresentation nudges only a loaded, visible, attached chat view', () => {
+    // risk: business logic — recovery must never resize hidden, loading or non-chat views
+    vi.useFakeTimers();
+    try {
+      const { owner } = stackingOwner(304);
+      const instance = manager() as any;
+      const bounds = { x: 0, y: 40, width: 640, height: 480 };
+      instance.markChromeReady(owner);
+      instance.activate(owner, 'heal', 'main', bounds, CHAT);
+      instance.activate(owner, 'files', 'main', bounds, { mode: 'files' });
+      const view = instance.tabs.get('heal').view;
+
+      expect(instance.recoverPresentation('heal')).toBe(false); // not loaded yet
+      view.webContents.listeners['did-finish-load']();
+      vi.advanceTimersByTime(100);
+      view.setBounds.mockClear();
+      view.webContents.invalidate.mockClear();
+
+      expect(instance.recoverPresentation('heal')).toBe(true);
+      expect(view.webContents.invalidate).toHaveBeenCalledOnce();
+      vi.advanceTimersByTime(32);
+      expect(nudgeHeights(view)).toEqual([479, 480]);
+
+      expect(instance.recoverPresentation('files')).toBe(false);
+      expect(instance.recoverPresentation('missing')).toBe(false);
+      instance.setVisible(owner, 'heal', false);
+      expect(instance.recoverPresentation('heal')).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Story S2: Jonathon clicks a chat that fell asleep and sees its transcript, never black
+  // Asked: 2026-12-15 4:11 PM PT · Source: chat (ACCEPTANCE-chat-tabs-never-black.md)
+  // Catches: a recreated chat view attached at 0x0/hidden, without a nudge, or throttled while hidden
+  it('S2: a slept chat tab is recreated with bounds and visibility before addChildView and nudged after load', () => {
+    // risk: business logic — woken tab shows black
+    vi.useFakeTimers();
+    try {
+      const { owner, children, additions } = stackingOwner(305);
+      const instance = manager() as any;
+      const bounds = { x: 72, y: 40, width: 1000, height: 700 };
+      instance.markChromeReady(owner);
+      instance.activate(owner, 'sleepy', 'main', bounds, CHAT);
+      const original = instance.tabs.get('sleepy').view;
+      original.webContents.listeners['did-finish-load']();
+      instance.setVisible(owner, 'sleepy', false);
+
+      const release = releaseHidden(instance, 'sleepy');
+      expect(original.setVisible).toHaveBeenLastCalledWith(false);
+      expect(children).not.toContain(original);
+      release.destroy();
+      expect(instance.tabs.get('sleepy').view).toBeUndefined();
+
+      additions.length = 0;
+      instance.setVisible(owner, 'sleepy', true);
+      const recreated = instance.tabs.get('sleepy').view;
+      expect(recreated).not.toBe(original);
+      expect(additions).toEqual([{ view: recreated, bounds, visible: true }]);
+      expect(children.at(-1)).toBe(recreated);
+      expect(instance.tabOpenTelemetry.opens.get('sleepy')?.reason).toBe('recreate');
+
+      recreated.webContents.listeners['did-finish-load']();
+      recreated.setBounds.mockClear();
+      vi.advanceTimersByTime(32);
+      expect(nudgeHeights(recreated)).toEqual([699, 700]);
+      expect(throttleCalls([original, recreated])).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Story S2: a tab clicked while its release is still finishing is recreated and timed
+  // Catches: the woken tab staying detached, or its open never being recorded (#3980)
+  it('S2: a chat tab woken while its release finishes gets a recreate record and attaches when the old renderer is gone', () => {
+    // risk: business logic — woken tab never attached / never verified
+    vi.useFakeTimers();
+    try {
+      const { owner, children, additions } = stackingOwner(306);
+      const instance = manager() as any;
+      const bounds = { x: 0, y: 40, width: 820, height: 610 };
+      instance.markChromeReady(owner);
+      instance.activate(owner, 'racing', 'main', bounds, CHAT);
+      instance.tabs.get('racing').view.webContents.listeners['did-finish-load']();
+      instance.setVisible(owner, 'racing', false);
+      const release = releaseHidden(instance, 'racing');
+
+      additions.length = 0;
+      instance.setVisible(owner, 'racing', true);
+      expect(instance.tabOpenTelemetry.opens.get('racing')?.reason).toBe('recreate');
+      expect(additions).toEqual([]);
+
+      release.destroy();
+      const recreated = instance.tabs.get('racing').view;
+      expect(recreated).not.toBe(release.view);
+      expect(additions).toEqual([{ view: recreated, bounds, visible: true }]);
+      expect(children).toEqual([recreated]);
+      expect(throttleCalls([release.view, recreated])).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Story S2: re-showing an awake (not released) chat keeps its renderer and transcript
+  // Catches: an awake tab being reloaded or recreated on re-show
+  it('S2: an awake hidden chat tab is re-shown with the same view, no reload, and a fresh nudge', () => {
+    // risk: data accuracy — transcript/draft lost by an unnecessary reload
+    vi.useFakeTimers();
+    try {
+      const { owner, children, additions } = stackingOwner(307);
+      const instance = manager() as any;
+      const bounds = { x: 0, y: 40, width: 760, height: 520 };
+      instance.markChromeReady(owner);
+      instance.activate(owner, 'awake', 'main', bounds, CHAT);
+      const view = instance.tabs.get('awake').view;
+      view.webContents.listeners['did-finish-load']();
+      vi.advanceTimersByTime(16_000); // the first open's record closes (timeout) before the reshow
+      instance.setVisible(owner, 'awake', false);
+      additions.length = 0;
+
+      instance.setVisible(owner, 'awake', true);
+      expect(instance.tabs.get('awake').view).toBe(view);
+      expect(view.webContents.loadURL).toHaveBeenCalledOnce();
+      expect(view.webContents.reload).not.toHaveBeenCalled();
+      expect(view.webContents.reloadIgnoringCache).not.toHaveBeenCalled();
+      expect(additions).toEqual([{ view, bounds, visible: true }]);
+      expect(children.at(-1)).toBe(view);
+      view.setBounds.mockClear();
+      vi.advanceTimersByTime(32);
+      expect(nudgeHeights(view)).toEqual([519, 520]);
+      expect(instance.tabOpenTelemetry.opens.get('awake')?.reason).toBe('reshow');
+      expect(throttleCalls([view])).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Story S3: 5 tabs opened quickly and rapid switching between slept and awake tabs, none black
+  // Asked: 2026-12-15 4:11 PM PT · Source: chat (ACCEPTANCE-chat-tabs-never-black.md)
+  // Catches: any chat view added at 0x0/hidden, the shown tab not on top, or throttling toggled on a hidden view
+  it('S3: five quick chat tabs plus rapid slept/awake switching end with the shown tab attached, on top and sized', () => {
+    // risk: business logic — black tab under rapid switching
+    vi.useFakeTimers();
+    try {
+      const { owner, children, additions } = stackingOwner(308);
+      const instance = manager() as any;
+      const bounds = { x: 72, y: 40, width: 1100, height: 720 };
+      const ids = ['t1', 't2', 't3', 't4', 't5'];
+      const seen = new Set<any>();
+      const track = () => { for (const id of ids) { const view = instance.tabs.get(id)?.view; if (view) seen.add(view); } };
+      let shown: string | null = null;
+      const show = (id: string) => {
+        if (shown && shown !== id) instance.setVisible(owner, shown, false);
+        if (instance.tabs.has(id)) instance.setVisible(owner, id, true);
+        else instance.activate(owner, id, 'main', bounds, CHAT);
+        shown = id;
+        track();
+      };
+      instance.markChromeReady(owner);
+
+      for (const id of ids) show(id);
+      for (const id of ids) instance.tabs.get(id).view.webContents.listeners['did-finish-load']();
+
+      // t1 and t2 fall asleep; t1's release finishes, t2's is still closing.
+      show('t5');
+      instance.setVisible(owner, 't5', true);
+      const slept1 = releaseHidden(instance, 't1');
+      slept1.destroy();
+      const slept2 = releaseHidden(instance, 't2');
+
+      for (const id of ['t1', 't3', 't2', 't4', 't1', 't5', 't2']) {
+        show(id);
+        vi.advanceTimersByTime(5);
+      }
+      slept2.destroy();
+      track();
+      for (const id of ids) instance.tabs.get(id).view?.webContents.listeners['did-finish-load']?.();
+      vi.advanceTimersByTime(2_000);
+
+      const shownView = instance.tabs.get('t2').view;
+      expect(children.at(-1)).toBe(shownView);
+      expect(children.filter((view: any) => ids.some(id => instance.tabs.get(id).view === view))).toEqual([shownView]);
+      expect(shownView.setBounds).toHaveBeenLastCalledWith(bounds);
+      expect(shownView.setVisible).toHaveBeenLastCalledWith(true);
+      for (const addition of additions) {
+        expect(addition.visible).toBe(true);
+        expect(addition.bounds.width).toBeGreaterThan(0);
+        expect(addition.bounds.height).toBeGreaterThan(0);
+      }
+      expect(seen.size).toBeGreaterThan(ids.length);
+      expect(throttleCalls([...seen])).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Story S3: a chat tab that becomes another tab type only throttles while it is on screen (#3980)
+  // Catches: setBackgroundThrottling running on a hidden/detached view (electron#52844)
+  it('S3: notifyTabUpdate toggles throttling only for a visible, attached view', () => {
+    // risk: business logic — throttling a hidden view breaks its surface on re-show
+    const { owner } = stackingOwner(309);
+    const instance = manager() as any;
+    const bounds = { x: 0, y: 40, width: 600, height: 400 };
+    instance.markChromeReady(owner);
+    instance.activate(owner, 'hidden-switch', 'main', bounds, CHAT);
+    instance.activate(owner, 'shown-switch', 'main', bounds, CHAT);
+    const hidden = instance.tabs.get('hidden-switch').view;
+    const shown = instance.tabs.get('shown-switch').view;
+    instance.setVisible(owner, 'hidden-switch', false);
+
+    instance.notifyTabUpdate(hidden.webContents, 'hidden-switch', { mode: 'files' });
+    expect(hidden.webContents.setBackgroundThrottling).not.toHaveBeenCalled();
+
+    instance.notifyTabUpdate(shown.webContents, 'shown-switch', { mode: 'files' });
+    expect(shown.webContents.setBackgroundThrottling).toHaveBeenCalledExactlyOnceWith(true);
+  });
+
+  // Story S4: while the app boots, chats are not shown before the shell is ready (original behavior)
+  // Asked: 2026-12-15 4:11 PM PT · Source: chat (ACCEPTANCE-chat-tabs-never-black.md)
+  // Catches: the new attach order, nudges, recovery or recreate path bypassing the chromeReadyOwners gate
+  it('S4: before chrome readiness no chat view is added, shown by a nudge, or recovered; readiness attaches it sized', () => {
+    // risk: business logic — startup cover must hide chats until the shell paints
+    vi.useFakeTimers();
+    try {
+      const { owner, children, additions } = stackingOwner(310);
+      const instance = manager() as any;
+      const bounds = { x: 72, y: 40, width: 960, height: 600 };
+      instance.activate(owner, 'boot-a', 'main', bounds, CHAT);
+      instance.activate(owner, 'boot-b', 'main', bounds, CHAT);
+      const a = instance.tabs.get('boot-a').view;
+      const b = instance.tabs.get('boot-b').view;
+      a.webContents.listeners['did-finish-load']();
+      b.webContents.listeners['did-finish-load']();
+      instance.recordOpenTiming(b.webContents, 'boot-b', 'firstChatPaint', Date.now());
+      expect(instance.recoverPresentation('boot-b')).toBe(false);
+      instance.setVisible(owner, 'boot-a', false);
+      instance.setVisible(owner, 'boot-a', true);
+      instance.setBounds(owner, 'boot-b', bounds);
+      vi.advanceTimersByTime(60_000);
+
+      expect(owner.contentView.addChildView).not.toHaveBeenCalled();
+      expect(children).toEqual([]);
+      expect(nudgeHeights(a).every((height: number) => height === 600)).toBe(true);
+      expect(nudgeHeights(b).every((height: number) => height === 600)).toBe(true);
+
+      instance.markChromeReady(owner);
+      expect(additions).toEqual([{ view: a, bounds, visible: true }, { view: b, bounds, visible: true }]);
+      expect(throttleCalls([a, b])).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
