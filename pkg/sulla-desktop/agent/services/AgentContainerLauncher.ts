@@ -172,6 +172,52 @@ export class AgentLaunchError extends Error {
   }
 }
 
+type AgentContainerMemoryWaitMessage = {
+  type: 'assistant_message';
+  data: {
+    content: string;
+    role: 'assistant';
+    kind: 'thinking' | 'thinking_complete';
+    thread_id: string;
+    timestamp: number;
+    reportingActivity?: 'status';
+  };
+};
+
+interface AgentContainerMemoryWaitBus {
+  send(channel: string, message: unknown): Promise<unknown>;
+}
+
+/** Reuses the launcher's existing typed thinking event for memory-only wait status. */
+class AgentContainerMemoryWaitNotice {
+  private isWaiting = false;
+
+  constructor(private readonly state: BaseThreadState, private readonly bus: AgentContainerMemoryWaitBus) {}
+
+  setWaiting(waiting: boolean): void {
+    if (this.isWaiting === waiting) return;
+    this.isWaiting = waiting;
+
+    const metadata = this.state.metadata as Record<string, unknown>;
+    const channel = (typeof metadata.parentWsChannel === 'string' && metadata.parentWsChannel) || metadata.wsChannel;
+    const threadId = (typeof metadata.parentConversationId === 'string' && metadata.parentConversationId) || metadata.threadId;
+    if (typeof channel !== 'string' || !channel || typeof threadId !== 'string' || !threadId) return;
+
+    const message: AgentContainerMemoryWaitMessage = {
+      type: 'assistant_message',
+      data: {
+        content: waiting ? 'Waiting for memory' : '',
+        role: 'assistant',
+        kind: waiting ? 'thinking' : 'thinking_complete',
+        thread_id: threadId,
+        timestamp: Date.now(),
+        ...(waiting ? { reportingActivity: 'status' } : {}),
+      },
+    };
+    void this.bus.send(channel, message).catch(() => {});
+  }
+}
+
 export async function toolsServiceHealthy(): Promise<boolean> {
   return await fetch(`${ loopbackOrigin('http', 30123) }/healthz`, { signal: AbortSignal.timeout(1_000) })
     .then(response => response.ok).catch(() => false);
@@ -1412,7 +1458,8 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
 export async function createAgentContainerLifecycle(run: AgentContainerLifecycleRun): Promise<AgentContainerLifecycle> {
   const launchSignal = run.signal ?? run.state.metadata.options?.abort?.signal;
   const startAdmission = new AgentContainerStartAdmission(getWakeAdmission());
-  await startAdmission.waitForMemoryReadiness(launchSignal);
+  const memoryWaitNotice = new AgentContainerMemoryWaitNotice(run.state, getWebSocketClientService());
+  await startAdmission.waitForMemoryReadiness(launchSignal, waiting => memoryWaitNotice.setWaiting(waiting));
   const cliSettings = providerCliContainerSettings(run.providerCliSnapshot);
   const { image, version } = await ensureAgentImage().catch((error) => {
     throw new AgentLaunchError('Sulla is still loading its assistant', true, (error as Error)?.message ?? String(error));
@@ -2046,7 +2093,8 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
 export async function runAgentContainer(run: AgentContainerRun): Promise<AgentContainerResult> {
   const launchSignal = run.signal ?? run.state.metadata.options?.abort?.signal;
   const startAdmission = new AgentContainerStartAdmission(getWakeAdmission());
-  await startAdmission.waitForMemoryReadiness(launchSignal);
+  const memoryWaitNotice = new AgentContainerMemoryWaitNotice(run.state, getWebSocketClientService());
+  await startAdmission.waitForMemoryReadiness(launchSignal, waiting => memoryWaitNotice.setWaiting(waiting));
   const { image, version } = await ensureAgentImage();
   await ensureHostRelay(image);
   const runtime = new GuestDockerRuntimeDriver();

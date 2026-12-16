@@ -12,13 +12,27 @@ export class AgentContainerStartAdmission {
   constructor(private readonly admission: ReturnType<typeof getWakeAdmission>) {}
 
   /** Wait for a fresh memory-ready observation without reserving a launch slot. */
-  async waitForMemoryReadiness(signal?: AbortSignal): Promise<void> {
-    for (;;) {
-      if (signal?.aborted) throw this.abortError();
-      const readiness = await this.readiness(signal);
-      if (signal?.aborted) throw this.abortError();
-      if (readiness.ready) return;
-      await this.waitBeforeReadinessCheck(signal);
+  async waitForMemoryReadiness(signal?: AbortSignal, onMemoryWaitChange?: (waiting: boolean) => void): Promise<void> {
+    let waitingForMemory = false;
+    const setWaitingForMemory = (waiting: boolean) => {
+      if (waitingForMemory === waiting) return;
+      waitingForMemory = waiting;
+      try { onMemoryWaitChange?.(waiting) } catch { /* Progress reporting must not affect launch admission. */ }
+    };
+
+    try {
+      for (;;) {
+        if (signal?.aborted) throw this.abortError();
+        const readiness = await this.readiness(signal);
+        if (signal?.aborted) throw this.abortError();
+        // Readiness also reports power states. Only label the memory-specific
+        // wait; suspended/dark-wake and admission-rate waits have other causes.
+        setWaitingForMemory(!readiness.ready && readiness.waitingFor === 'memory');
+        if (readiness.ready) return;
+        await this.waitBeforeReadinessCheck(signal);
+      }
+    } finally {
+      setWaitingForMemory(false);
     }
   }
 
