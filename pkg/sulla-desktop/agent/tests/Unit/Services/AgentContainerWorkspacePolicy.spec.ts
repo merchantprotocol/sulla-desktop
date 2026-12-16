@@ -158,13 +158,13 @@ describe('agent container generation and recovery', () => {
     expect(runtime.start).toHaveBeenCalledExactlyOnceWith(id);
   });
 
-  it('refuses to resume a retained container that still binds a VM workspace and leaves it untouched', async() => {
+  it('refuses to resume a retained container that still binds shared VM storage and leaves it untouched', async() => {
     // risk: resuming an older-layout container keeps writing a checkout onto shared VM storage
     const id = 'd'.repeat(64);
     const name = 'sulla-agent-job-0-legacy';
     const runtime = {
       list: async() => [{ ID: id }],
-      inspect: async() => inspected(id, name, [...currentBinds(name), '/mnt/data/sulla/runtime/agents/job:/workspace:rw']),
+      inspect: async() => inspected(id, name, [...currentBinds(name), '/mnt/worktrees:/mnt/worktrees:rw']),
       start: vi.fn(async() => {}),
       remove: vi.fn(async() => {}),
     } as any;
