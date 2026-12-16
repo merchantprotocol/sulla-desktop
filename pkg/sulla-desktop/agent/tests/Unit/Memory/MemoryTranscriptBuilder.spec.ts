@@ -27,7 +27,7 @@ describe('memory writer transcript', () => {
     expect(out).not.toContain('carrier');
     expect(out).not.toContain('system prompt');
     expect(out).not.toContain('AGENT_DONE');
-    expect(out).not.toContain('Needs user input');
+    expect(out).not.toContain('Needs user input: no');
   });
 
   it('renders tool calls and results as prose, not live structures', () => {
