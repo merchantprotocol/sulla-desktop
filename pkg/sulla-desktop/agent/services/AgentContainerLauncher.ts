@@ -475,7 +475,7 @@ class GuestDockerRuntimeDriver implements ContainerRuntimeDriver {
     return (await guestExec(args)).stdout.trim();
   }
 
-  async start(id: string): Promise<void> { await guestExec(['docker', 'start', id]) }
+  async start(id: string, signal?: AbortSignal): Promise<void> { await guestExec(['docker', 'start', id], undefined, signal) }
   async stop(id: string, timeoutSeconds = 5): Promise<void> {
     await guestExec(['docker', 'stop', '--time', String(Math.max(0, Math.floor(timeoutSeconds))), id]).catch(error => {
       if (!/no such (container|object)|not running/i.test(String(error))) throw error;
@@ -1459,7 +1459,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
   const launchSignal = run.signal ?? run.state.metadata.options?.abort?.signal;
   const startAdmission = new AgentContainerStartAdmission(getWakeAdmission());
   const memoryWaitNotice = new AgentContainerMemoryWaitNotice(run.state, getWebSocketClientService());
-  await startAdmission.waitForMemoryReadiness(launchSignal, waiting => memoryWaitNotice.setWaiting(waiting));
+  await startAdmission.waitForMemoryReadiness(launchSignal, waiting => memoryWaitNotice.setWaiting(waiting), { kind: run.kind, state: run.state });
   const cliSettings = providerCliContainerSettings(run.providerCliSnapshot);
   const { image, version } = await ensureAgentImage().catch((error) => {
     throw new AgentLaunchError('Sulla is still loading its assistant', true, (error as Error)?.message ?? String(error));
@@ -1799,9 +1799,9 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       phase('network', () => connectServiceNetwork(containerName)),
     ]);
     const startWorker = () => phase('start', () => retryIdempotent(async() => {
-      await startAdmission.admit(run.kind, run.state, launchSignal, () => retainedContainer
-        ? workspaceRecovery.start(retainedContainer)
-        : runtime.start(containerId!));
+      await startAdmission.admit(run.kind, run.state, launchSignal, startSignal => runtime.start(
+        retainedContainer ? retainedContainer.id : containerId!, startSignal,
+      ));
       liveAgentContainerNames.add(containerName);
       if (dirs.persistentRoot) {
         gitStateTarget = {
@@ -2225,9 +2225,9 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
     await workspaceSeeder.startWithSeed(
       startedContainerId, workspacePath, identity,
       async() => {
-        await startAdmission.admit('standalone', run.state, launchSignal, () => retainedContainer
-          ? workspaceRecovery.start(retainedContainer)
-          : runtime.start(startedContainerId));
+        await startAdmission.admit('standalone', run.state, launchSignal, startSignal => runtime.start(
+          retainedContainer ? retainedContainer.id : startedContainerId, startSignal,
+        ));
         liveAgentContainerNames.add(containerName);
       },
       workspaceSeedSource,

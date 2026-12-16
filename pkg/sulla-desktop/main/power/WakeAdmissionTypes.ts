@@ -30,6 +30,14 @@ export interface WakeAdmissionConfiguration {
   wakeProtectionMs?: number;
   memoryProbeIntervalMs?: number;
   memorySampleMaxAgeMs?: number;
+  /** Longest a launch callback may hold a physical slot before the slot is reclaimed. */
+  maxLaunchHoldMs?: number;
+  /** A memory probe that has not settled by then counts as an unknown (fail-closed) reading. */
+  probeTimeoutMs?: number;
+}
+
+export interface WakeAdmissionLogger {
+  warn(message: string, details?: Record<string, unknown>): void;
 }
 
 export type WakeAdmissionLaunchKind = 'container' | 'model-cli';
@@ -92,6 +100,7 @@ export interface WakeAdmissionQueuedLaunch {
   reject(error: unknown): void;
   state: 'queued' | 'starting' | 'complete' | 'cancelled';
   slotHeld: boolean;
+  holdTimer?: ReturnType<typeof setTimeout>;
 }
 
 /** @internal */
@@ -109,4 +118,6 @@ export const WAKE_ADMISSION_DEFAULTS = Object.freeze({
   wakeProtectionMs: 60_000,
   memoryProbeIntervalMs: 1_000,
   memorySampleMaxAgeMs: 1_000,
+  maxLaunchHoldMs: 90_000,
+  probeTimeoutMs: 3_000,
 });
