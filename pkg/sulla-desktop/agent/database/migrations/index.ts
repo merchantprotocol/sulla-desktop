@@ -180,6 +180,7 @@ import { up as up_0187, down as down_0187 } from './0187_bound_agent_transcript_
 import { ConversationBackendThreadIndex } from './0188_conversation_backend_thread_index';
 import { up as up_0189, down as down_0189 } from './0189_consume_agent_task_waits';
 import { AgentTranscriptEventRetentionIndex } from './0191_agent_transcript_event_retention_index';
+import { ConversationHistoryReaderIndexes } from './0192_conversation_history_reader_indexes';
 
 export const migrationsRegistry = [
   { name: '0001_create_migrations_and_seeders_table', up: up_0001, down: down_0001 },
@@ -355,4 +356,5 @@ export const migrationsRegistry = [
   { name: '0189_consume_agent_task_waits', up: up_0189, down: down_0189 },
   { name: '0190_create_consumed_input_registry', up: up_0190, down: down_0190 },
   { name: '0191_agent_transcript_event_retention_index', up: AgentTranscriptEventRetentionIndex.up, down: AgentTranscriptEventRetentionIndex.down, transactional: false },
+  { name: '0192_conversation_history_reader_indexes', up: ConversationHistoryReaderIndexes.up, down: ConversationHistoryReaderIndexes.down, transactional: false },
 ] as const;
