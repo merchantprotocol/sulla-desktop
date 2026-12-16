@@ -40,6 +40,7 @@ import { HomeLeftoverJobLivenessRepository } from './repositories/HomeLeftoverJo
 import { ProviderCliPinnedVersionRepository } from './repositories/ProviderCliPinnedVersionRepository';
 import type { RuntimeBackendPinSource } from './RuntimeBackendPinSource';
 import { ReadySullaSettingsBackend } from './ReadySullaSettingsBackend';
+import { VmLeftoverFolderSweepTask } from './VmLeftoverFolderSweepTask';
 import { VmStorageMaintenanceSettingsStore } from './VmStorageMaintenanceSettingsStore';
 import { VmStorageRetentionRunner } from './VmStorageRetentionRunner';
 import { VmStorageRetentionScheduler } from './VmStorageRetentionScheduler';
@@ -119,6 +120,7 @@ export class VmStorageRetentionRuntimeFactory {
       }),
       new LegacyRuntimeDocsRetireTask(janitor),
       new MemorySeedDigestSweepTask(janitor, new MemorySeedDirectoryDigest(() => resolveMemorySeedDir())),
+      VmLeftoverFolderSweepTask.create(scripts, janitor, this.logger),
       new GuestNpmCacheTask(scripts),
       new ProviderCliVersionPruneTask(pruner),
       new GitMirrorCacheMaintenanceTask(new GitMirrorCache()),

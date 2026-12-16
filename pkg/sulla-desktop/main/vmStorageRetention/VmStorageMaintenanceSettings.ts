@@ -26,6 +26,8 @@ export const VM_STORAGE_MAINTENANCE_SETTING_KEYS = {
   diagnosticLogsIntervalHours:     'storage.diagnosticLogs.intervalHours',
   applicationLogsMaxAgeDays:       'storage.diagnosticLogs.applicationMaxAgeDays',
   applicationLogsMaxMb:            'storage.diagnosticLogs.applicationMaxMb',
+  vmLeftoversEnabled:              'storage.vmLeftovers.enabled',
+  vmLeftoversMinIdleMinutes:       'storage.vmLeftovers.minIdleMinutes',
   homeLeftoversEnabled:            'storage.homeLeftovers.enabled',
   homeLeftoversMinIdleMinutes:     'storage.homeLeftovers.minIdleMinutes',
   pressureSampleIntervalSeconds:   'storage.pressure.sampleIntervalSeconds',
@@ -79,6 +81,10 @@ export interface VmStorageMaintenanceSettingValues {
   diagnosticLogsIntervalHours: number;
   applicationLogsMaxAgeDays: number;
   applicationLogsMaxMb: number;
+  /** Hourly sweep of idle VM worktrees, clones and scratch folders. */
+  vmLeftoversEnabled: boolean;
+  /** A leftover folder is idle only when nothing inside changed for this long. */
+  vmLeftoversMinIdleMinutes: number;
   /** Sulla-owned leftovers in the Mac home directory (~/Sites/sulla/.mdm-preview.*, ~/agent-job-*-download). */
   homeLeftoversEnabled: boolean;
   homeLeftoversMinIdleMinutes: number;
@@ -120,6 +126,7 @@ const NUMBER_RULES: Partial<Record<VmStorageMaintenanceSettingField, NumberRule>
   diagnosticLogsIntervalHours:  { min: 1, max: 24 * 7, integer: false },
   applicationLogsMaxAgeDays:    { min: 1, max: 365, integer: false },
   applicationLogsMaxMb:         { min: 16, max: 100 * 1024, integer: true },
+  vmLeftoversMinIdleMinutes:    { min: 10, max: 30 * 24 * 60, integer: true },
   homeLeftoversMinIdleMinutes:  { min: 5, max: 30 * 24 * 60, integer: true },
   pressureSampleIntervalSeconds: { min: 1, max: 60 * 60 - 1, integer: true },
   pressureCooldownMinutes:      { min: 1, max: 60 - 1, integer: true },
@@ -159,6 +166,8 @@ export const VM_STORAGE_MAINTENANCE_DEFAULTS: Readonly<VmStorageMaintenanceSetti
   diagnosticLogsIntervalHours:  1,
   applicationLogsMaxAgeDays:    14,
   applicationLogsMaxMb:         512,
+  vmLeftoversEnabled:           true,
+  vmLeftoversMinIdleMinutes:    60,
   homeLeftoversEnabled:         true,
   homeLeftoversMinIdleMinutes:  60,
   pressureSampleIntervalSeconds: 300,
@@ -322,6 +331,9 @@ export class VmStorageMaintenanceSettings {
   get homeLeftoversEnabled(): boolean { return this.values.maintenanceEnabled && this.values.homeLeftoversEnabled }
   get homeLeftoversMinIdleMs(): number { return this.values.homeLeftoversMinIdleMinutes * MINUTE_MS }
   get diagnosticLogsIntervalMs(): number { return Math.round(this.values.diagnosticLogsIntervalHours * HOUR_MS) }
+  /** The VM leftover sweep runs only while the master maintenance switch is on too. */
+  get vmLeftoversEnabled(): boolean { return this.values.maintenanceEnabled && this.values.vmLeftoversEnabled }
+  get vmLeftoversMinIdleMs(): number { return this.values.vmLeftoversMinIdleMinutes * MINUTE_MS }
 
   diagnosticLogBudgets(): VmDiagnosticLogBudgets {
     return {
