@@ -105,6 +105,7 @@ export default class SettingsValidator {
         startInBackground:      this.checkBoolean,
         hideNotificationIcon:   this.checkBoolean,
         window:                 { quitOnClose: this.checkBoolean },
+        trainingLogs:           { enabled: this.checkBoolean, directory: this.checkString },
       },
       containerEngine: {
         allowedImages: {
