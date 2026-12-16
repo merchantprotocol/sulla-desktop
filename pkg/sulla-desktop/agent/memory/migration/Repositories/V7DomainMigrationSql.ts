@@ -320,6 +320,24 @@ CREATE UNIQUE INDEX ON v7mig_plan (id);
 `;
   }
 
+  /**
+   * @1 rollback refuses while the @2 re-home still has ledger rows: @2 observations point at @1 rows (evidence,
+   * archived history), so rolling @1 back first would orphan them. Roll @2 back first. Other versions: no guard.
+   */
+  private dependentVersionGuard(): string {
+    if (this.identity.version !== V7DomainMigrationIdentity.CURRENT.version) return '';
+    const L = this.identity.ledgerTable;
+    const dependent = this.literal(V7DomainMigrationIdentity.REHOME.version);
+    return String.raw`
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM ${ L } WHERE migration_version = ${ dependent }) THEN
+    RAISE EXCEPTION 'Refusing to roll back % while % ledger rows exist; roll % back first.', ${ this.literal(this.identity.version) }, ${ dependent }, ${ dependent };
+  END IF;
+END $$;
+`;
+  }
+
   rollbackBody(): string {
     const L = this.identity.ledgerTable;
     const ver = this.literal(this.identity.version);
@@ -328,7 +346,7 @@ CREATE UNIQUE INDEX ON v7mig_plan (id);
 SET LOCAL statement_timeout = '10min';
 SELECT pg_advisory_xact_lock(${ this.identity.advisoryLockKeys[0] }, ${ this.identity.advisoryLockKeys[1] });
 ${ ledgerDdl.trim() }
-
+${ this.dependentVersionGuard() }
 CREATE TEMP TABLE v7rb_counts (ord INT, metric TEXT, value BIGINT) ON COMMIT DROP;
 
 -- Rows this rollback may delete: listed in the ledger for this version AND written by the migration marker.
