@@ -28,6 +28,8 @@ export class AgentJobLifecycleService {
   private readonly waiters = new Map<string, ParkedWaiter>();
   private readonly pendingWakes = new Map<string, number>();
   private readonly dormantWakeTurns = new Set<string>();
+  /** Threads whose turns are owned by a live in-process spawn_agent runner, with a claim count. */
+  private readonly runnerClaims = new Map<string, number>();
   private static readonly PENDING_WAKE_TTL_MS = 5 * 60_000;
   private static readonly MAX_PENDING_WAKES = 1_000;
   /** Settle attempts at the end of a dormant wake turn before the return is left to the startup sweep. */
@@ -67,6 +69,34 @@ export class AgentJobLifecycleService {
     return this.waiters.has(threadId);
   }
 
+  /**
+   * The spawn_agent runner claims its thread before the first turn and keeps
+   * the claim for the whole settle loop, including every park and the
+   * container stop/start around it. While claimed the runner is the ONLY turn
+   * owner: wake producers must inject into its live state and call wake()
+   * (which latches when the waiter is not registered yet), never dispatch a
+   * dormant wake turn that would launch a second copy of the agent.
+   *
+   * Claims are counted so a stale runner that is still unwinding can never
+   * drop the claim of a newer runner on the same thread.
+   */
+  claimRunner(threadId: string): void {
+    if (!threadId) return;
+    this.runnerClaims.set(threadId, (this.runnerClaims.get(threadId) ?? 0) + 1);
+  }
+
+  /** Called from the runner's finally once its loop ends (returned, stopped or failed). */
+  releaseRunner(threadId: string): void {
+    const count = this.runnerClaims.get(threadId) ?? 0;
+    if (count <= 1) this.runnerClaims.delete(threadId);
+    else this.runnerClaims.set(threadId, count - 1);
+  }
+
+  /** True while a live in-process runner owns this thread's turns (running, parking, parked or resuming). */
+  isRunnerOwned(threadId: string): boolean {
+    return (this.runnerClaims.get(threadId) ?? 0) > 0;
+  }
+
   isDormantWakeTurn(jobId: string, taskIndex: number): boolean {
     return this.dormantWakeTurns.has(`${ jobId }#${ taskIndex }`);
   }
@@ -85,6 +115,25 @@ export class AgentJobLifecycleService {
       this.waiters.set(threadId, { resolve: finish });
       signal?.addEventListener('abort', finish, { once: true });
     });
+  }
+
+  /**
+   * Registers the waiter BEFORE running park (the container stop, which takes
+   * seconds), then waits. A wake that arrives while the container is still
+   * stopping therefore finds a live waiter and is never mistaken for a dormant
+   * task. park always finishes before this returns, so a resume never races
+   * the stop. If park fails the waiter is released so it cannot leak.
+   */
+  async parkAndWaitForWake(threadId: string, park: () => Promise<void>, signal?: AbortSignal): Promise<void> {
+    const woken = this.waitForWake(threadId, signal);
+    try {
+      await park();
+    } catch (error) {
+      this.waiters.get(threadId)?.resolve();
+      await woken;
+      throw error;
+    }
+    await woken;
   }
 
   /** Returns true when a live parked runner accepted the wake. */
@@ -169,7 +218,7 @@ export const returnedTaskSettlement: ReturnedTaskSettlement = new ReturnedTaskSe
   recordTaskCompletionOnce,
   deliver:              deliverJobCompletion,
   completeJob,
-  hasLiveRunner:        (threadId: string): boolean => agentJobLifecycle.hasLiveWaiter(threadId),
+  hasLiveRunner:        (threadId: string): boolean => agentJobLifecycle.hasLiveWaiter(threadId) || agentJobLifecycle.isRunnerOwned(threadId),
 });
 
 export const agentJobLifecycle: AgentJobLifecycleService = new AgentJobLifecycleService(

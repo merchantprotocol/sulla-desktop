@@ -355,6 +355,13 @@ export type AgentContainerLifecycleRun = Omit<AgentContainerRun, 'prompt' | 'ins
   /** Old container identity used for delegated conversations before job-scoped WebSocket launches. */
   legacyConversationJobId?: string;
   recoverExistingWorkspace?: boolean;
+  /**
+   * Set only by the task's live owner (the spawn_agent runner) when it resumes
+   * after a park. A matching container found still running is then a stray
+   * duplicate copy: it is removed and the resume continues, instead of
+   * failing the task with "cannot be resumed twice".
+   */
+  evictDuplicateOnResume?: boolean;
 };
 
 /**
@@ -1603,11 +1610,22 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     launchGate = await wakeFlow.holdRemovalGate(launchPersistence?.hash);
     if (shouldRecoverExistingWorkspace) {
       try {
-        retainedContainer = await wakeFlow.findRetained(() => workspaceRecovery.findForResume(
+        const findForResume = () => wakeFlow.findRetained(() => workspaceRecovery.findForResume(
           { ...restartIdentity, launchKind: run.kind },
           run.state.messages as Array<{ role?: string; content?: unknown }>,
           WORKSPACE_RECOVERY_NOTICE,
         ), Boolean(launchGate?.contended));
+        try {
+          retainedContainer = await findForResume();
+        } catch (error) {
+          if (!(error instanceof AgentContainerAlreadyRunningError) || !run.evictDuplicateOnResume) throw error;
+          // The owner is resuming, so a running match is a stray duplicate
+          // copy. Exactly one copy may survive: the owner's. Remove the stray
+          // (logged loudly with job/task/container) and resume once more.
+          log.error(`[AgentContainer] Resume of job ${ run.jobId } task ${ run.taskIndex } found a running duplicate (${ error.message }); evicting it instead of failing the task`);
+          await workspaceRecovery.evictRunningDuplicates({ ...restartIdentity, launchKind: run.kind });
+          retainedContainer = await findForResume();
+        }
       } catch (error) {
         const detail = error instanceof Error ? `${ error.name }: ${ error.message }` : String(error);
         if (error instanceof AgentContainerAlreadyRunningError) {
