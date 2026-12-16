@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({
   default: { app: { isPackaged: false } },
@@ -29,18 +29,50 @@ vi.mock('electron', () => ({
   },
 }));
 
+import { ChatViewRepainter } from './ChatViewRepainter';
 import { InternalTabViewManager } from './internalTabViewManager';
 
-const ownerWindow = (id: number) => ({
-  id,
-  isDestroyed: () => false,
-  once: vi.fn(),
-  webContents: { send: vi.fn() },
-  contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
-});
-const manager = () => new (InternalTabViewManager as any)() as InternalTabViewManager;
+const ownerWindow = (id: number) => {
+  const listeners: Record<string, (...args: any[]) => void> = {};
+  return {
+    id,
+    isDestroyed: () => false,
+    once: vi.fn(),
+    webContents: {
+      send: vi.fn(),
+      on: vi.fn((event: string, listener: (...args: any[]) => void) => { listeners[event] = listener; }),
+      listeners,
+    },
+    contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+  };
+};
+/** Holds ChatViewRepainter's next-tick callbacks until the test runs them. */
+class ManualTick {
+  private readonly queue: (() => void)[] = [];
+  readonly schedule = (callback: () => void): void => { this.queue.push(callback); };
+  get pending(): number { return this.queue.length; }
+  flush(): void { this.queue.splice(0).forEach(callback => callback()); }
+}
+let tick = new ManualTick();
+const manager = () => new (InternalTabViewManager as any)({ chatViewRepainter: new ChatViewRepainter(tick.schedule) }) as InternalTabViewManager;
+/** The view's attach, bounds, repaint and visibility calls from its latest attach onward, in call order. */
+const paintTimeline = (owner: any, view: any): string[] => {
+  const attachedAt = owner.contentView.addChildView.mock.invocationCallOrder.at(-1) ?? 0;
+  const events: [number, string][] = [
+    [attachedAt, 'attach'],
+    ...view.setBounds.mock.calls.map((call: any[], index: number) => [view.setBounds.mock.invocationCallOrder[index], `bounds:${ call[0].width }`]),
+    ...view.webContents.invalidate.mock.invocationCallOrder.map((order: number) => [order, 'invalidate']),
+    ...view.webContents.send.mock.calls.flatMap((call: any[], index: number) => (call[0] === 'internal-tab-view:visibility'
+      ? [[view.webContents.send.mock.invocationCallOrder[index], `visible:${ call[1] }`]]
+      : [])),
+  ];
+
+  return events.filter(([order]) => order >= attachedAt).sort(([a], [b]) => a - b).map(([, label]) => label);
+};
 
 describe('InternalTabViewManager', () => {
+  beforeEach(() => { tick = new ManualTick(); });
+
   it('forwards initial chat activity through owner readiness, transfer, and teardown', () => {
     // risk: isolated chats lose Needs-you state while the shell is starting or after tear-off
     const source = ownerWindow(205);
@@ -213,17 +245,13 @@ describe('InternalTabViewManager', () => {
     instance.markChromeReady(owner);
 
     expect(owner.contentView.addChildView).toHaveBeenCalledWith(view);
-    expect(view.setBounds).toHaveBeenCalledWith(bounds);
+    // Same task as addChildView: only the nudged bounds; the repaint waits for the next tick.
+    expect(view.webContents.invalidate).not.toHaveBeenCalled();
+    expect(paintTimeline(owner, view)).toEqual(['attach', 'bounds:639']);
+    tick.flush();
+    expect(view.setBounds).toHaveBeenLastCalledWith(bounds);
     expect(view.webContents.invalidate).toHaveBeenCalledOnce();
-    const attachedAt = owner.contentView.addChildView.mock.invocationCallOrder[0];
-    const boundedAt = view.setBounds.mock.invocationCallOrder[0];
-    const paintedAt = view.webContents.invalidate.mock.invocationCallOrder[0];
-    const visibleAfterBounds = view.webContents.send.mock.calls
-      .map((call: any[], index: number) => ({ call, order: view.webContents.send.mock.invocationCallOrder[index] }))
-      .filter(({ call, order }: any) => call[0] === 'internal-tab-view:visibility' && call[1] === true && order > boundedAt);
-    expect(attachedAt).toBeLessThan(boundedAt);
-    expect(boundedAt).toBeLessThan(paintedAt);
-    expect(visibleAfterBounds).toHaveLength(1);
+    expect(paintTimeline(owner, view)).toEqual(['attach', 'bounds:639', 'bounds:640', 'invalidate', 'visible:true']);
   });
 
   // Story: Jonathon sees a newly opened chat immediately when its renderer finishes after attachment so that he does not have to reload the tab
@@ -268,13 +296,16 @@ describe('InternalTabViewManager', () => {
     instance.setVisible(owner, 'iframe-chat', true);
 
     expect(view.webContents.send).toHaveBeenCalledWith('internal-tab-view:visibility', true);
+    // S1 (review #3965): an ordinary re-show of a loaded, already-painted chat repaints in the
+    // same task with its true bounds; only the first attach after load or after an overlay nudges.
     expect(view.webContents.invalidate).toHaveBeenCalledTimes(2);
-    const reattachedBoundsAt = view.setBounds.mock.invocationCallOrder.at(-1)!;
-    expect(view.webContents.invalidate.mock.invocationCallOrder.at(-1)).toBeGreaterThan(reattachedBoundsAt);
+    expect(tick.pending).toBe(0);
+    expect(paintTimeline(owner, view)).toEqual(['attach', 'bounds:680', 'invalidate', 'visible:true']);
 
     view.webContents.listeners['did-start-navigation']({}, 'app://./next-chat.html', false, true);
     instance.setVisible(owner, 'iframe-chat', false);
     instance.setVisible(owner, 'iframe-chat', true);
+    tick.flush();
     expect(view.webContents.invalidate).toHaveBeenCalledTimes(2);
 
     view.webContents.listeners['did-finish-load']();
@@ -321,11 +352,11 @@ describe('InternalTabViewManager', () => {
     const instance = manager() as any;
     instance.activate(owner, 'one', 'main', { x: 0, y: 0, width: 20, height: 20 });
     expect(owner.contentView.addChildView).not.toHaveBeenCalled();
-    vi.advanceTimersByTime(5 * 60_000 - 1);
+    vi.advanceTimersByTime(3_000 - 1);
     expect(owner.contentView.addChildView).not.toHaveBeenCalled();
     vi.advanceTimersByTime(1);
     expect(owner.contentView.addChildView).toHaveBeenCalledOnce();
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('startup readiness timed out after 5 minutes'));
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('shell paint signal timed out after 3000 ms'));
     warn.mockRestore();
     vi.useRealTimers();
   });

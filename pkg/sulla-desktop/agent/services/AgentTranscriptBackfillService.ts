@@ -16,7 +16,6 @@ export interface AgentTranscriptBackfillCounts {
   malformed: number;
   errors: number;
   pausedForDisk?: boolean;
-  pausedForCapacity?: boolean;
 }
 
 export class AgentTranscriptBackfillService {
@@ -97,23 +96,22 @@ export class AgentTranscriptBackfillService {
 
         counts.files += 1;
         let hasMore: boolean;
-        let pausedForStorage = false;
+        let pausedForDisk = false;
         do {
           const drained = await this.ingestor.drainThread(threadId, item.file);
           counts.lines += drained.lines;
           counts.inserted += drained.inserted;
           counts.skipped += drained.skipped;
           counts.malformed += drained.malformed;
-          if (drained.pausedForDisk || drained.pausedForCapacity) {
+          if (drained.pausedForDisk) {
             counts.pausedForDisk ||= drained.pausedForDisk;
-            counts.pausedForCapacity ||= drained.pausedForCapacity;
-            pausedForStorage = true;
+            pausedForDisk = true;
             break;
           }
           hasMore = drained.hasMore;
         } while (hasMore);
 
-        if (pausedForStorage) break;
+        if (pausedForDisk) break;
 
         if (item.pending) {
           const updatedCursor = await this.repository.getCursor(threadId);
