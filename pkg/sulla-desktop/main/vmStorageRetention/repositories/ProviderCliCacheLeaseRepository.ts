@@ -4,6 +4,8 @@
 
 import { randomUUID } from 'node:crypto';
 
+import type { PoolClient } from 'pg';
+
 import type { ProviderCliCacheLeaseHandle, ProviderCliCacheLeaseRepository } from '@pkg/backend/ProviderCliCacheOwnership';
 import { ProviderCliCacheOwnershipUnavailableError } from '@pkg/backend/ProviderCliCacheOwnership';
 import type { PostgresClient, PostgresTransactionOptions } from '@pkg/agent/database/PostgresClient';
@@ -95,11 +97,11 @@ export class PostgresProviderCliCacheLeaseRepository implements ProviderCliCache
     return acquired ? new PostgresProviderCliCacheLeaseHandle(this.database, leaseId, this.lockKey()) : undefined;
   }
 
-  private async removeForeignSessions(client: { query: LeaseQuery }): Promise<void> {
+  private async removeForeignSessions(client: Pick<PoolClient, 'query'>): Promise<void> {
     await client.query('DELETE FROM provider_cli_cache_leases WHERE owner_session_id IS DISTINCT FROM $1', [this.owner.sessionId]);
   }
 
-  private async insert(client: { query: LeaseQuery }, leaseId: string, mode: 'shared' | 'exclusive'): Promise<void> {
+  private async insert(client: Pick<PoolClient, 'query'>, leaseId: string, mode: 'shared' | 'exclusive'): Promise<void> {
     await client.query(
       'INSERT INTO provider_cli_cache_leases (lease_id, lease_mode, owner_session_id, owner_pid) VALUES ($1, $2, $3, $4)',
       [leaseId, mode, this.owner.sessionId, this.owner.pid],
@@ -110,8 +112,6 @@ export class PostgresProviderCliCacheLeaseRepository implements ProviderCliCache
     return [PostgresProviderCliCacheLeaseRepository.ADVISORY_LOCK_CLASS, PostgresProviderCliCacheLeaseRepository.ADVISORY_LOCK_OBJECT];
   }
 }
-
-type LeaseQuery = (text: string, params?: unknown[]) => Promise<{ rows: Array<Record<string, unknown>>; rowCount?: number | null }>;
 
 /** Deletes only the exact lease identity; repeated release calls are safe. */
 class PostgresProviderCliCacheLeaseHandle implements ProviderCliCacheLeaseHandle {
