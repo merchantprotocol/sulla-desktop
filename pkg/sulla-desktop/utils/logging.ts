@@ -49,13 +49,23 @@ export function setLogLevel(level: logLevel): void {
 }
 
 export class Log {
+  private static readonly TOPIC_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/;
+
+  /** The file topic this process writes for a requested topic name. */
+  static effectiveTopic(topic: string): string {
+    return process.type === 'renderer' ? `${ topic }-renderer` : topic;
+  }
+
+  /** True when `new Log(topic)` would accept the topic name. */
+  static isValidTopic(topic: unknown): topic is string {
+    return typeof topic === 'string' && Log.TOPIC_PATTERN.test(Log.effectiveTopic(topic));
+  }
+
   constructor(topic: string, directory = paths.logs) {
-    if (process.type === 'renderer') {
-      topic = `${ topic }-renderer`;
-    }
-    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/.test(topic)) {
+    if (!Log.isValidTopic(topic)) {
       throw new Error('Invalid diagnostic log topic');
     }
+    topic = Log.effectiveTopic(topic);
     this.path = path.join(directory, `${ topic }.log`);
     this.reopen();
   }
@@ -165,7 +175,10 @@ const logs = new Map<string, Log>();
 // Ruby's method_missing.
 export default new Proxy<Module>({}, {
   get: (target, prop, receiver) => {
-    if (typeof prop !== 'string') {
+    // Symbols and names that are not valid topics ('__esModule', '$$typeof',
+    // '__v_skip', ...) are probes from module interop and frameworks, not log
+    // requests: answer them like a plain object instead of creating a Log.
+    if (!Log.isValidTopic(prop)) {
       return Reflect.get(target, prop, receiver);
     }
 

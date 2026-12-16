@@ -432,6 +432,94 @@ describe('S5 expiry with real writers in the same log root (M1)', () => {
   });
 });
 
+describe('S5 empty leftover segment directories (N1)', () => {
+  const topic = APP_LOG.slice(0, -'.log'.length);
+
+  function topicRoot(logs: DiagnosticLogFixture): string {
+    return path.join(logs.applicationRoot, DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY, topic);
+  }
+
+  function segmentDirectory(logs: DiagnosticLogFixture, stamp: string): string {
+    return path.join(topicRoot(logs), `${ stamp }-aaaaaaaa`);
+  }
+
+  function ageDirectory(directory: string, ageMs: number): void {
+    const mtime = new Date(NOW - ageMs);
+    fs.utimesSync(directory, mtime, mtime);
+  }
+
+  function writeSegment(logs: DiagnosticLogFixture, stamp: string, ageDays: number): string {
+    const directory = segmentDirectory(logs, stamp);
+    fs.mkdirSync(directory, { recursive: true });
+    const file = logs.write(directory, APP_LOG, ageDays);
+    ageDirectory(directory, ageDays * DAY_MS);
+    return file;
+  }
+
+  it('removes an old empty segment directory and still expires old segments', async() => {
+    // risk: storage — an empty leftover segment dir must not block expiry forever.
+    const logs = fixture();
+    const oldSegment = writeSegment(logs, '2026-11-20T00-00-00-000Z', 25);
+    const leftover = segmentDirectory(logs, '2026-11-21T00-00-00-000Z');
+    fs.mkdirSync(leftover);
+    ageDirectory(leftover, 2 * 60 * 1000);
+    // A reservation made seconds ago may be a rotation in progress.
+    const fresh = segmentDirectory(logs, '2026-12-15T11-59-50-000Z');
+    fs.mkdirSync(fresh);
+    ageDirectory(fresh, 10 * 1000);
+
+    const receipt = await logs.expiry().expire({ dryRun: false, enabled: () => true });
+
+    expect(receipt.status).toBe('completed');
+    expect(receipt.bytesFreed).toBe(64);
+    expect(fs.existsSync(oldSegment)).toBe(false);
+    expect(fs.existsSync(leftover)).toBe(false);
+    expect(fs.existsSync(fresh)).toBe(true);
+  });
+
+  it('keeps an old empty segment directory in a dry run without blocking', async() => {
+    // risk: consent — a dry run must not rmdir anything.
+    const logs = fixture();
+    const leftover = segmentDirectory(logs, '2026-11-21T00-00-00-000Z');
+    fs.mkdirSync(leftover, { recursive: true });
+    ageDirectory(leftover, DAY_MS);
+
+    const receipt = await logs.expiry().expire({ dryRun: true, enabled: () => true });
+
+    expect(receipt.status).toBe('dry-run');
+    expect(fs.existsSync(leftover)).toBe(true);
+  });
+
+  it('expires a new old segment on the next pass after a cancel during directory cleanup', async() => {
+    // risk: storage — a pass cancelled between unlink and rmdir leaves empty dirs that used to block expiry forever.
+    const logs = fixture();
+    const first = writeSegment(logs, '2026-11-20T00-00-00-000Z', 20);
+    const second = writeSegment(logs, '2026-11-21T00-00-00-000Z', 20);
+    // Enabled until both files are unlinked, then the app quits before the batch's rmdir.
+    const cancelled = await logs.expiry().expire({
+      dryRun:  false,
+      enabled: () => fs.existsSync(first) || fs.existsSync(second),
+    });
+
+    expect(cancelled.status).toBe('blocked');
+    expect(fs.existsSync(first) || fs.existsSync(second)).toBe(false);
+    expect(fs.readdirSync(path.dirname(first))).toEqual([]);
+    expect(fs.readdirSync(path.dirname(second))).toEqual([]);
+    // The next scheduled pass runs an hour later.
+    ageDirectory(path.dirname(first), 60 * 60 * 1000);
+    ageDirectory(path.dirname(second), 60 * 60 * 1000);
+    const next = writeSegment(logs, '2026-11-22T00-00-00-000Z', 20);
+
+    const receipt = await logs.expiry().expire({ dryRun: false, enabled: () => true });
+
+    expect(receipt.status).toBe('completed');
+    expect(receipt.bytesFreed).toBe(64);
+    expect(fs.existsSync(next)).toBe(false);
+    expect(fs.existsSync(path.dirname(first))).toBe(false);
+    expect(fs.existsSync(path.dirname(second))).toBe(false);
+  });
+});
+
 describe('diagnostic log writer never deletes (M2)', () => {
   it('keeps every rotated segment and every byte across size rotations and restarts', () => {
     // risk: data loss — only the gated, audited expiry task may delete app logs.

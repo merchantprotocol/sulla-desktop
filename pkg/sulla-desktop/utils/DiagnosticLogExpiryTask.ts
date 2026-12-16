@@ -15,6 +15,12 @@ import { ProcessDiagnosticLogPathSafety, type DiagnosticLogPathSafety } from './
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MIB = 1024 * 1024;
 const LIVENESS_BATCH_SIZE = 32;
+/**
+ * A timestamped segment directory that stays empty longer than this is a
+ * leftover (a cancelled cleanup or a crashed rotation reservation), not a
+ * rotation in progress.
+ */
+const EMPTY_SEGMENT_GRACE_MS = 60 * 1000;
 
 /**
  * Only application logs have a retention budget. Conversation transcripts and
@@ -84,10 +90,18 @@ interface DiagnosticLogFileIdentity {
   readonly topicDirectory?: string;
 }
 
+interface DiagnosticLogDirectoryRemoval {
+  readonly root: string;
+  readonly path: string;
+  readonly preserveActivePath?: string;
+}
+
 interface DiagnosticLogInventory {
   readonly files: DiagnosticLogFileIdentity[];
   readonly complete: boolean;
   readonly notes: string[];
+  /** Empty, owned segment directories older than the grace period. */
+  readonly leftoverDirectories: DiagnosticLogDirectoryRemoval[];
 }
 
 /**
@@ -136,12 +150,15 @@ export class DiagnosticLogExpiryTask {
         notes.push(`${ category }:log-root-unavailable`);
         continue;
       }
-      try { inventory = this.inspectCategory(category, rootDirectory) } catch {
+      try { inventory = this.inspectCategory(category, rootDirectory, startedAt) } catch {
         blocked = true;
         notes.push(`${ category }:inventory-failed`);
         continue;
       }
       notes.push(...inventory.notes);
+      const leftovers = await this.removeLeftoverDirectories(category, inventory.leftoverDirectories, request);
+      notes.push(...leftovers.notes);
+      if (leftovers.disabled) return this.receipt('blocked', bytesFreed, [...notes, 'disabled-or-cancelled']);
       if (!inventory.complete) {
         blocked = true;
         continue;
@@ -234,7 +251,7 @@ export class DiagnosticLogExpiryTask {
     let lockUnavailable = 0;
     let liveWriters = knownOpenCount;
     let unknownLivenessCount = initialUnknownLivenessCount;
-    const directoryCleanup = new Map<string, { root: string; path: string; preserveActivePath?: string }>();
+    const directoryCleanup = new Map<string, DiagnosticLogDirectoryRemoval>();
     for (let start = 0; start < candidates.length; start += LIVENESS_BATCH_SIZE) {
       const batch = candidates.slice(start, start + LIVENESS_BATCH_SIZE);
       // One fresh process/lsof snapshot per bounded batch, then the async
@@ -340,17 +357,18 @@ export class DiagnosticLogExpiryTask {
     }
   }
 
-  private inspectCategory(category: DiagnosticLogExpiryCategory, rootDirectory: string): DiagnosticLogInventory {
+  private inspectCategory(category: DiagnosticLogExpiryCategory, rootDirectory: string, now: number): DiagnosticLogInventory {
     const files: DiagnosticLogFileIdentity[] = [];
     const notes: string[] = [];
+    const leftoverDirectories: DiagnosticLogDirectoryRemoval[] = [];
     const rootStat = this.directoryStat(rootDirectory, rootDirectory);
     if (!rootStat) {
       try {
         this.fileSystem.lstatSync(rootDirectory);
-        return { files, complete: false, notes: [`${ category }:unsafe-log-root`] };
+        return { files, leftoverDirectories, complete: false, notes: [`${ category }:unsafe-log-root`] };
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { files, complete: true, notes };
-        return { files, complete: false, notes: [`${ category }:log-root-unavailable`] };
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { files, leftoverDirectories, complete: true, notes };
+        return { files, leftoverDirectories, complete: false, notes: [`${ category }:log-root-unavailable`] };
       }
     }
 
@@ -359,15 +377,16 @@ export class DiagnosticLogExpiryTask {
     try {
       names = this.fileSystem.readdirSync(rootDirectory).sort();
     } catch {
-      return { files, complete: false, notes: [`${ category }:log-root-unavailable`] };
+      return { files, leftoverDirectories, complete: false, notes: [`${ category }:log-root-unavailable`] };
     }
 
     for (const name of names) {
       const absolutePath = path.join(rootDirectory, name);
       if (name === DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY) {
-        const segmentResult = this.inspectSegments(category, rootDirectory, absolutePath);
+        const segmentResult = this.inspectSegments(category, rootDirectory, absolutePath, now);
         files.push(...segmentResult.files);
         notes.push(...segmentResult.notes);
+        leftoverDirectories.push(...segmentResult.leftoverDirectories);
         complete = complete && segmentResult.complete;
         continue;
       }
@@ -378,29 +397,36 @@ export class DiagnosticLogExpiryTask {
       if (!result.complete) complete = false;
     }
     const uniqueFiles = new Map(files.map(file => [file.absolutePath, file]));
-    return { files: [...uniqueFiles.values()], complete, notes };
+    return { files: [...uniqueFiles.values()], leftoverDirectories, complete, notes };
   }
 
-  private inspectSegments(category: DiagnosticLogExpiryCategory, rootDirectory: string, segmentsRoot: string): DiagnosticLogInventory {
+  private inspectSegments(
+    category: DiagnosticLogExpiryCategory,
+    rootDirectory: string,
+    segmentsRoot: string,
+    now: number,
+  ): DiagnosticLogInventory {
     const files: DiagnosticLogFileIdentity[] = [];
     const notes: string[] = [];
+    const leftoverDirectories: DiagnosticLogDirectoryRemoval[] = [];
     const rootStat = this.directoryStat(rootDirectory, segmentsRoot);
     if (!rootStat) {
       try {
         this.fileSystem.lstatSync(segmentsRoot);
-        return { files, complete: false, notes: [`${ category }:unsafe-segment-root`] };
+        return { files, leftoverDirectories, complete: false, notes: [`${ category }:unsafe-segment-root`] };
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { files, complete: true, notes };
-        return { files, complete: false, notes: [`${ category }:segment-root-unavailable`] };
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { files, leftoverDirectories, complete: true, notes };
+        return { files, leftoverDirectories, complete: false, notes: [`${ category }:segment-root-unavailable`] };
       }
     }
 
     let complete = true;
     let topicNames: string[];
     try { topicNames = this.fileSystem.readdirSync(segmentsRoot).sort() } catch {
-      return { files, complete: false, notes: [`${ category }:segment-root-unavailable`] };
+      return { files, leftoverDirectories, complete: false, notes: [`${ category }:segment-root-unavailable`] };
     }
     let skippedTopics = 0;
+    let freshEmptySegments = 0;
     for (const topicName of topicNames) {
       // Only allowlisted topics are owned here. Any other directory (another
       // writer's topic, a foreign file) is left alone and does not block the
@@ -438,7 +464,8 @@ export class DiagnosticLogExpiryTask {
           continue;
         }
         const segmentDirectory = path.join(topicDirectory, segmentName);
-        if (!this.directoryStat(rootDirectory, segmentDirectory)) {
+        const segmentStat = this.directoryStat(rootDirectory, segmentDirectory);
+        if (!segmentStat) {
           complete = false;
           notes.push(`${ category }:unowned-segment-directory`);
           continue;
@@ -447,6 +474,18 @@ export class DiagnosticLogExpiryTask {
         try { entries = this.fileSystem.readdirSync(segmentDirectory).sort() } catch {
           complete = false;
           notes.push(`${ category }:segment-unavailable`);
+          continue;
+        }
+        if (entries.length === 0) {
+          // An empty stamped segment directory is ours: either a cleanup that
+          // was cancelled between unlink and rmdir, or a rotator reservation
+          // whose rename never happened. A fresh one may be a rotation in
+          // progress and is left alone; neither blocks the budget.
+          if (now - segmentStat.mtimeMs >= EMPTY_SEGMENT_GRACE_MS) {
+            leftoverDirectories.push({ root: rootDirectory, path: segmentDirectory });
+          } else {
+            freshEmptySegments += 1;
+          }
           continue;
         }
         if (entries.length !== 1 || entries[0] !== `${ topicName }.log`) {
@@ -463,7 +502,8 @@ export class DiagnosticLogExpiryTask {
       }
     }
     if (skippedTopics > 0) notes.push(`${ category }:skipped-unowned-topics=${ skippedTopics }`);
-    return { files, complete, notes };
+    if (freshEmptySegments > 0) notes.push(`${ category }:fresh-empty-segments=${ freshEmptySegments }`);
+    return { files, leftoverDirectories, complete, notes };
   }
 
   private inspectFile(
@@ -524,6 +564,30 @@ export class DiagnosticLogExpiryTask {
     } catch {
       return 'changed';
     }
+  }
+
+  /**
+   * Remove empty leftover segment directories found by the inventory. Each
+   * rmdir goes through removeEmptyDirectory, which re-checks `enabled` and
+   * emptiness right before it, so a rotation that fills the directory or a
+   * disable/cancel stops it. Dry runs only report them.
+   */
+  private async removeLeftoverDirectories(
+    category: DiagnosticLogExpiryCategory,
+    leftovers: readonly DiagnosticLogDirectoryRemoval[],
+    request: DiagnosticLogExpiryRequest,
+  ): Promise<{ notes: string[]; disabled: boolean }> {
+    if (leftovers.length === 0) return { notes: [], disabled: false };
+    if (request.dryRun) return { notes: [`${ category }:empty-segments=${ leftovers.length }`], disabled: false };
+    let removed = 0;
+    for (const leftover of leftovers) {
+      const result = await this.removeEmptyDirectory(leftover.root, leftover.path, request, leftover.preserveActivePath);
+      if (result === 'disabled') {
+        return { notes: removed > 0 ? [`${ category }:removed-empty-segments=${ removed }`] : [], disabled: true };
+      }
+      if (result === 'removed') removed += 1;
+    }
+    return { notes: removed > 0 ? [`${ category }:removed-empty-segments=${ removed }`] : [], disabled: false };
   }
 
   private async removeEmptyDirectory(
