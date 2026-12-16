@@ -51,15 +51,25 @@ export class ProviderCliCacheDurableJobInventoryRepository {
   private static readonly MAX_JOBS = 5_000;
   private static readonly MAX_TASKS = 5_000;
   private static readonly QUERY_TIMEOUT_MS = 2_000;
+  /**
+   * A task (alias t, its job alias j) that can still start a container:
+   * running/queued/parked, or completed/blocked with reopens left. $2 is
+   * AgentTaskReopenPolicy.MAX_REOPENS. Completeness and orphan checks cover
+   * only jobs with such a task, so terminal history cannot make the inventory
+   * permanently non-authoritative.
+   */
+  private static readonly ELIGIBLE_TASK = `(t.task_status NOT IN ('error', 'stopped')
+            AND (t.task_status NOT IN ('completed', 'blocked')
+              OR COALESCE(CASE WHEN (j.tasks -> t.task_index ->> 'reopenCount') ~ '^[0-9]{1,9}$'
+                THEN (j.tasks -> t.task_index ->> 'reopenCount')::integer END, 0) < $2))`;
 
   constructor(private readonly database: Pick<PostgresClient, 'transaction'>) {}
 
   async read(): Promise<ProviderCliCacheJobInventory> {
     try {
       return await this.database.transaction(async(client) => {
-        // Keep every completeness and owner query on the same read-only snapshot.
-        // PostgresClient's BEGIN/timeout setup has issued no data statement yet.
-        await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+        // Every completeness and owner query shares one read-only snapshot; the
+        // mode is set on BEGIN because SET TRANSACTION fails after any query.
         await client.query("SELECT set_config('statement_timeout', $1, true)", [`${ ProviderCliCacheDurableJobInventoryRepository.QUERY_TIMEOUT_MS }ms`]);
 
         const indexResult = await client.query(`SELECT j.job_id AS "jobId",
@@ -71,9 +81,11 @@ export class ProviderCliCacheDurableJobInventoryRepository {
             MAX(t.task_index)::integer AS "lastTaskIndex"
           FROM agent_jobs j
           LEFT JOIN agent_job_tasks t ON t.job_id = j.job_id
+          WHERE EXISTS (SELECT 1 FROM agent_job_tasks t
+            WHERE t.job_id = j.job_id AND (t.task_status IS NULL OR ${ ProviderCliCacheDurableJobInventoryRepository.ELIGIBLE_TASK }))
           GROUP BY j.job_id, j.tasks
           ORDER BY j.job_id
-          LIMIT $1`, [ProviderCliCacheDurableJobInventoryRepository.MAX_JOBS + 1]);
+          LIMIT $1`, [ProviderCliCacheDurableJobInventoryRepository.MAX_JOBS + 1, AgentTaskReopenPolicy.MAX_REOPENS]);
         const indexRows = indexResult.rows as JobIndexCompletenessRow[];
         if (indexRows.length > ProviderCliCacheDurableJobInventoryRepository.MAX_JOBS) return { authoritative: false };
 
@@ -96,6 +108,7 @@ export class ProviderCliCacheDurableJobInventoryRepository {
           FROM agent_job_tasks t
           LEFT JOIN agent_jobs j ON j.job_id = t.job_id
           WHERE j.job_id IS NULL
+            AND (t.task_status IS NULL OR t.task_status NOT IN ('error', 'stopped', 'completed', 'blocked'))
           LIMIT 1`);
         if (orphanResult.rows.length > 0) return { authoritative: false };
 
@@ -105,19 +118,16 @@ export class ProviderCliCacheDurableJobInventoryRepository {
             j.tasks -> t.task_index -> 'providerCliSnapshot' AS snapshot
           FROM agent_job_tasks t
           JOIN agent_jobs j ON j.job_id = t.job_id
-          WHERE t.task_status NOT IN ('error', 'stopped')
-            AND (t.task_status NOT IN ('completed', 'blocked')
-              OR COALESCE(CASE WHEN (j.tasks -> t.task_index ->> 'reopenCount') ~ '^[0-9]{1,9}$'
-                THEN (j.tasks -> t.task_index ->> 'reopenCount')::integer END, 0) < $1)
+          WHERE ${ ProviderCliCacheDurableJobInventoryRepository.ELIGIBLE_TASK }
           ORDER BY t.job_id, t.task_index
-          LIMIT $2`, [AgentTaskReopenPolicy.MAX_REOPENS, ProviderCliCacheDurableJobInventoryRepository.MAX_TASKS + 1]);
+          LIMIT $1`, [ProviderCliCacheDurableJobInventoryRepository.MAX_TASKS + 1, AgentTaskReopenPolicy.MAX_REOPENS]);
         const taskRows = taskResult.rows as DurableTaskSnapshotRow[];
         if (taskRows.length > ProviderCliCacheDurableJobInventoryRepository.MAX_TASKS) return { authoritative: false };
 
         const jobs = this.groupCompleteTaskRows(taskRows, payloadCounts);
         if (!jobs) return { authoritative: false };
         return { authoritative: true, jobs };
-      });
+      }, { isolation: 'REPEATABLE READ', readOnly: true });
     } catch {
       return { authoritative: false };
     }

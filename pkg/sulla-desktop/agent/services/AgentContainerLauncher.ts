@@ -1459,6 +1459,11 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
   const withGitState = (receipt: AgentContainerCleanupReceipt, gitState: AgentWorkspaceGitStateSummary | undefined): AgentContainerCleanupReceipt =>
     gitState ? { ...receipt, workspaceGitState: gitState } : receipt;
 
+  // Keep this launch's pinned CLI versions in the live owner inventory until
+  // the lifecycle closes, so a prune never removes a version it is about to use.
+  const cliCache = cliSettings.pinned.length ? (await import('@pkg/main/vmStorageRetention/ProviderCliCacheRuntime')).providerCliCacheRuntime : undefined;
+  const cliSnapshotHold = cliCache?.liveSnapshots.hold(run.providerCliSnapshot);
+  let cliAdmission: import('@pkg/backend/ProviderCliCacheLiveOwners').ProviderCliLaunchAdmission | undefined;
   try {
     const launchStartedAt = Date.now();
     const phaseMs: Record<string, number> = {};
@@ -1657,6 +1662,9 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       : dirs.workspace;
     workspacePath = providerWorkspace;
     const binding = { ...toolBinding, workspacePath };
+    // Hold the shared CLI cache lease from the version check until the
+    // container exists; its mounts then protect the versions it uses.
+    cliAdmission = cliCache ? await cliCache.fence.admit(cliSettings.pinned.length, launchSignal) : undefined;
     for (const pin of cliSettings.pinned) {
       const executable = pin.provider === 'claude-code' ? 'claude' : 'codex';
       await guestExec(['sh', '-c', [
@@ -1723,6 +1731,8 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
         oomScoreAdj: AGENT_OOM_SCORE_ADJ,
       }))));
     }
+    // Released in the background; a slow database never delays the launch.
+    cliAdmission?.release();
     if (!retainedContainer) workspacePolicy.assertContainerMounts(await runtime.inspect(containerId!));
     await Promise.all([
       phase('filesActor', () => registerSullaFilesActor(containerId!, agentId, run.jobId)),
@@ -1976,7 +1986,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
         return withGitState(await cleanupContainerResources(runtime, containerId, secretDir, providerFiles, {
           name: containerName, reason: closeRemoval.reason, caller: closeRemoval.caller,
         }), gitState);
-      });
+      }).finally(() => cliSnapshotHold?.release());
       return closePromise;
     };
 
@@ -1998,6 +2008,9 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       get closed() { return closePromise !== undefined || lifecycleAbort.signal.aborted; },
     };
   } catch (error) {
+    cliAdmission?.release();
+    // The container (if any) is removed below; while it exists its mounts protect the versions.
+    cliSnapshotHold?.release();
     lifecycleAbort.abort();
     if (renewTimer) clearInterval(renewTimer);
     if (livenessTimer) clearInterval(livenessTimer);

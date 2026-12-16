@@ -8,6 +8,7 @@ import {
   VmStorageMaintenanceDisabledError,
   type VmRetentionTask,
   type VmRetentionTaskResult,
+  type VmRetentionTaskSchedule,
   type VmStorageRetentionLogger,
   type VmStorageRetentionPassResult,
   type VmStorageMutationGuard,
@@ -32,7 +33,8 @@ export interface VmStorageRetentionPassRequest {
 /**
  * Runs one pass over the tasks in order. A task runs when it is enabled and
  * due (its interval since its last real run elapsed, a manual run, or the
- * pass already freed its `runWhenPassFreedBytes`). One failing task never
+ * pass already freed its `runWhenPassFreedBytes`). At a pressure tier the
+ * interval shrinks to the tier's run interval (or `pressureIntervalMs`). One failing task never
  * stops the others. A pass can be cancelled between tasks (app shutdown) and
  * can be limited to light tasks (startup grace). Logs exactly one summary
  * line per pass.
@@ -74,7 +76,9 @@ export class VmStorageRetentionRunner {
         continue;
       }
       const last = state.taskLastRunAt[task.name] ?? 0;
-      const intervalDue = started - last >= schedule.intervalMs;
+      // Under a measured pressure tier a task is due at the sooner of its own
+      // interval and the tier's run interval, so an early wake-up frees space.
+      const intervalDue = started - last >= this.effectiveIntervalMs(settings, schedule, request.pressure);
       const freedDue = schedule.runWhenPassFreedBytes !== undefined && freed >= schedule.runWhenPassFreedBytes;
       if (request.trigger !== 'manual' && !intervalDue && !freedDue) {
         results.push({ name: task.name, status: 'skipped', bytesFreed: 0, notes: ['not-due'], durationMs: 0 });
@@ -129,6 +133,19 @@ export class VmStorageRetentionRunner {
     }
     this.logger.info(this.summaryLine(result));
     return result;
+  }
+
+  private effectiveIntervalMs(
+    settings: VmStorageMaintenanceSettings,
+    schedule: VmRetentionTaskSchedule,
+    pressure: VmStoragePressureAssessment | undefined,
+  ): number {
+    const tier = pressure?.tier ?? 'normal';
+    const pressureIntervalMs = schedule.pressureIntervalMs;
+    if (tier !== 'normal' && pressureIntervalMs !== undefined && Number.isFinite(pressureIntervalMs) && pressureIntervalMs >= 0) {
+      return Math.min(schedule.intervalMs, pressureIntervalMs, settings.pressureAdjustedIntervalMs(schedule.intervalMs, tier));
+    }
+    return settings.pressureAdjustedIntervalMs(schedule.intervalMs, tier);
   }
 
   summaryLine(result: VmStorageRetentionPassResult): string {

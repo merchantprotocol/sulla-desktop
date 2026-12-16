@@ -47,6 +47,8 @@ export interface VmRetentionTaskContext {
 export interface VmRetentionTaskSchedule {
   enabled: boolean;
   intervalMs: number;
+  /** Optional cadence at any 80/90/95% tier; the tier's run interval applies when this is absent. */
+  pressureIntervalMs?: number;
   /** Run regardless of the interval once the pass has freed at least this many bytes. */
   runWhenPassFreedBytes?: number;
 }

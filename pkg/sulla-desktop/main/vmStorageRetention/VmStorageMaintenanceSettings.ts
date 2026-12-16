@@ -9,6 +9,8 @@
  */
 export const VM_STORAGE_MAINTENANCE_SETTING_KEYS = {
   maintenanceEnabled:              'storage.maintenance.enabled',
+  maintenanceIntervalMinutes:      'storage.maintenance.intervalMinutes',
+  heavyTaskGraceMinutes:           'storage.maintenance.heavyTaskGraceMinutes',
   dockerPruneEnabled:              'storage.dockerPrune.enabled',
   dockerPruneIntervalHours:        'storage.dockerPrune.intervalHours',
   finishedAgentContainers:         'storage.dockerPrune.finishedAgentContainers',
@@ -33,6 +35,7 @@ export const VM_STORAGE_MAINTENANCE_SETTING_KEYS = {
   pressureTier80RunIntervalMinutes: 'storage.pressure.tier80RunIntervalMinutes',
   pressureTier90RunIntervalMinutes: 'storage.pressure.tier90RunIntervalMinutes',
   pressureTier95RunIntervalMinutes: 'storage.pressure.tier95RunIntervalMinutes',
+  pressureBuildCacheKeepGb:        'storage.pressure.buildCacheKeepGb',
 } as const;
 
 export type VmStorageMaintenanceSettingField = keyof typeof VM_STORAGE_MAINTENANCE_SETTING_KEYS;
@@ -42,10 +45,15 @@ const PRESSURE_CONFIGURATION_FIELDS: readonly VmStorageMaintenanceSettingField[]
   'pressureTier80UsedPercent', 'pressureTier90UsedPercent', 'pressureTier95UsedPercent',
   'pressureTier80FreeGb', 'pressureTier90FreeGb', 'pressureTier95FreeGb',
   'pressureTier80RunIntervalMinutes', 'pressureTier90RunIntervalMinutes', 'pressureTier95RunIntervalMinutes',
+  'pressureBuildCacheKeepGb',
 ];
 
 export interface VmStorageMaintenanceSettingValues {
   maintenanceEnabled: boolean;
+  /** Normal (no-pressure) scheduler cadence. */
+  maintenanceIntervalMinutes: number;
+  /** Heavy tasks wait this long after the scheduler starts. */
+  heavyTaskGraceMinutes: number;
   dockerPruneEnabled: boolean;
   dockerPruneIntervalHours: number;
   finishedAgentContainers: boolean;
@@ -70,11 +78,15 @@ export interface VmStorageMaintenanceSettingValues {
   pressureTier80RunIntervalMinutes: number;
   pressureTier90RunIntervalMinutes: number;
   pressureTier95RunIntervalMinutes: number;
+  /** Build-cache bytes kept at the 90% and 95% tiers (never more than buildCacheKeepGb). */
+  pressureBuildCacheKeepGb: number;
 }
 
 interface NumberRule { min: number; max: number; integer: boolean }
 
 const NUMBER_RULES: Partial<Record<VmStorageMaintenanceSettingField, NumberRule>> = {
+  maintenanceIntervalMinutes:   { min: 5, max: 24 * 60, integer: true },
+  heavyTaskGraceMinutes:        { min: 0, max: 24 * 60, integer: true },
   dockerPruneIntervalHours:     { min: 1, max: 24 * 30, integer: false },
   agentContainerRetentionHours: { min: 1, max: 24 * 90, integer: false },
   buildCacheKeepGb:             { min: 0, max: 1024, integer: false },
@@ -93,10 +105,13 @@ const NUMBER_RULES: Partial<Record<VmStorageMaintenanceSettingField, NumberRule>
   pressureTier80RunIntervalMinutes: { min: 1, max: 60, integer: true },
   pressureTier90RunIntervalMinutes: { min: 1, max: 60, integer: true },
   pressureTier95RunIntervalMinutes: { min: 1, max: 60, integer: true },
+  pressureBuildCacheKeepGb:     { min: 0, max: 1024, integer: false },
 };
 
 export const VM_STORAGE_MAINTENANCE_DEFAULTS: Readonly<VmStorageMaintenanceSettingValues> = Object.freeze({
   maintenanceEnabled:           true,
+  maintenanceIntervalMinutes:   60,
+  heavyTaskGraceMinutes:        30,
   dockerPruneEnabled:           true,
   dockerPruneIntervalHours:     24,
   finishedAgentContainers:      true,
@@ -118,9 +133,11 @@ export const VM_STORAGE_MAINTENANCE_DEFAULTS: Readonly<VmStorageMaintenanceSetti
   pressureTier80FreeGb:         10,
   pressureTier90FreeGb:         5,
   pressureTier95FreeGb:         3,
-  pressureTier80RunIntervalMinutes: 60,
+  // Below the hourly normal cadence so the first tier actually runs sooner.
+  pressureTier80RunIntervalMinutes: 45,
   pressureTier90RunIntervalMinutes: 30,
   pressureTier95RunIntervalMinutes: 15,
+  pressureBuildCacheKeepGb:     0,
 });
 
 const HOUR_MS = 60 * 60 * 1_000;
@@ -226,6 +243,8 @@ export class VmStorageMaintenanceSettings {
   }
 
   get enabled(): boolean { return this.values.maintenanceEnabled }
+  get maintenanceIntervalMs(): number { return this.values.maintenanceIntervalMinutes * MINUTE_MS }
+  get heavyTaskGraceMs(): number { return this.values.heavyTaskGraceMinutes * MINUTE_MS }
   get dockerPruneIntervalMs(): number { return this.values.dockerPruneIntervalHours * HOUR_MS }
   get vmTrimIntervalMs(): number { return this.values.vmTrimIntervalHours * HOUR_MS }
   get logsMaxBytes(): number { return this.values.logsMaxMb * 1024 * 1024 }
@@ -256,6 +275,21 @@ export class VmStorageMaintenanceSettings {
           runIntervalMs: this.values.pressureTier95RunIntervalMinutes * MINUTE_MS,
         };
     }
+  }
+
+  /**
+   * How often a task may run under the given tier: its own interval, or the
+   * tier's run interval when that is sooner. Normal pressure never shortens it.
+   */
+  pressureAdjustedIntervalMs(intervalMs: number, tier: 'normal' | 'tier80' | 'tier90' | 'tier95' | undefined): number {
+    if (!tier || tier === 'normal') return intervalMs;
+    return Math.min(intervalMs, this.pressureThreshold(tier).runIntervalMs);
+  }
+
+  /** Build-cache bytes to keep: the pressure floor applies at the 90% and 95% tiers. */
+  buildCacheKeepBytesFor(tier: 'normal' | 'tier80' | 'tier90' | 'tier95' | undefined): number {
+    if (tier !== 'tier90' && tier !== 'tier95') return this.buildCacheKeepBytes;
+    return Math.min(this.buildCacheKeepBytes, Math.round(this.values.pressureBuildCacheKeepGb * GIB_BYTES));
   }
 
   dockerTaskEnabled(toggle: 'unusedImages' | 'buildCache' | 'danglingVolumes'): boolean {
