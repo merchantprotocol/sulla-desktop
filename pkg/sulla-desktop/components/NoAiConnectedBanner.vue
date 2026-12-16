@@ -26,7 +26,9 @@ const visible = ref(false);
 // A locked vault hides every model account, so it must win over "connect a model".
 const vaultLocked = ref(false);
 const requestedIntegration = ref<string | null>(null);
-watch([visible, vaultLocked], ([isVisible, isLocked]) => window.dispatchEvent(new CustomEvent('sulla:no-ai-banner', { detail: isVisible || isLocked })), { immediate: true });
+// Only "connect a model" moves the chat out of the way. ShellTabRevealGate owns the vault
+// overlay (with its launch-blip debounce), so the vault-locked banner must not hide the tab.
+watch(visible, isVisible => window.dispatchEvent(new CustomEvent('sulla:no-ai-banner', { detail: isVisible })), { immediate: true });
 let openedGuidedConnect = false;
 let refreshTimer: ReturnType<typeof setTimeout> | undefined;
 

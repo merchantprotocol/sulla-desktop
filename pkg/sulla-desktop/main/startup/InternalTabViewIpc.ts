@@ -25,6 +25,10 @@ export class InternalTabViewIpc implements MainProcessIpcStep {
     };
     ipc.handle('internal-tab-view:activate', (event: Electron.IpcMainInvokeEvent, tabId: string, windowKey: string, bounds: Electron.Rectangle, descriptor?: unknown, shellStart?: number) => manager.activate(owner(event), tabId, windowKey, bounds, descriptor, shellStart));
     ipc.handle('internal-tab-view:chrome-ready', (event: Electron.IpcMainInvokeEvent) => manager.markChromeReady(owner(event)));
+    ipc.handle('internal-tab-view:shell-overlay', (event: Electron.IpcMainInvokeEvent, visible: unknown) => {
+      if (typeof visible !== 'boolean') throw new Error('internal-tab-view:shell-overlay expects a boolean');
+      manager.setShellOverlay(owner(event), visible);
+    });
     ipc.handle('internal-tab-view:bounds', (event: Electron.IpcMainInvokeEvent, tabId: string, bounds: Electron.Rectangle) => manager.setBounds(owner(event), tabId, bounds));
     ipc.handle('internal-tab-view:visible', (event: Electron.IpcMainInvokeEvent, tabId: string, visible: boolean) => manager.setVisible(owner(event), tabId, visible));
     ipc.handle('internal-tab-view:close', (event: Electron.IpcMainInvokeEvent, tabId: string) => manager.destroy(owner(event), tabId));

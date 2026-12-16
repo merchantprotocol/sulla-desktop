@@ -1420,6 +1420,7 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
           // 256 MB at moderate cost) lives outside the heap, so the limit stays.
           NODE_OPTIONS: serviceNodeOptions(256),
           SULLA_VAULT_MODE: 'desktop',
+          SULLA_VAULT_CREDENTIAL_CACHE_ENABLED: process.env.SULLA_VAULT_CREDENTIAL_CACHE_ENABLED ?? 'true',
           // SULLA_VAULT_*DATABASE_URL: set by serviceSecret.applyTo(compose) below.
           SULLA_VAULT_BOOTSTRAP_TOKEN: vaultIdentities.bootstrapToken,
           SULLA_VAULT_DESKTOP_CONTROL_TOKEN: vaultIdentities.controlToken,
