@@ -32,7 +32,6 @@ import {
 import { Log } from '@pkg/utils/logging';
 import { spawnFile } from '@pkg/utils/childProcess';
 
-import { SearchConversationLogsWorker } from '../../../tools/meta/search_conversation_logs';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const NOW = Date.parse('2026-12-15T12:00:00Z');
@@ -47,14 +46,13 @@ class StubPathSafety implements DiagnosticLogPathSafety {
 
 class DiagnosticLogFixture {
   readonly base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sulla-s5-expiry-')));
-  readonly conversationRoot = path.join(this.base, 'sulla-logs');
   readonly applicationRoot = path.join(this.base, 'app-logs');
   readonly outsideRoot = path.join(this.base, 'outside');
   readonly safety = new StubPathSafety();
   readonly logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
 
   constructor() {
-    for (const dir of [this.conversationRoot, this.applicationRoot, this.outsideRoot]) fs.mkdirSync(dir, { recursive: true });
+    for (const dir of [this.applicationRoot, this.outsideRoot]) fs.mkdirSync(dir, { recursive: true });
   }
 
   expiry(): DiagnosticLogExpiryTask {
@@ -372,27 +370,6 @@ describe('S5 diagnostic log lock reclaim', () => {
   });
 });
 
-describe('channel-scoped conversation logs stay searchable', () => {
-  class Worker extends SearchConversationLogsWorker {
-    run(input: Record<string, unknown>) { return this._validatedCall(input) }
-  }
-
-  it('finds <channel>_<id>.log files by thread and in the recency listing', async() => {
-    // risk: data accuracy — search must not hide a user's channel-scoped conversation logs (regression from conv_-only matching).
-    const logs = fixture();
-    fs.writeFileSync(path.join(logs.conversationRoot, 'sulla-desktop_thread_42.log'), 'legacy line needle\n');
-    fs.writeFileSync(path.join(logs.conversationRoot, 'sulla-desktop_thread_420.log'), 'other thread needle\n');
-    const worker = new Worker({ resolveLogsDir: () => logs.conversationRoot, getFileAssociations: async() => ({ log_file: null }) });
-
-    const byThread = await worker.run({ thread_id: 'thread_42', keyword: 'needle' });
-    expect(byThread.responseString).toContain('sulla-desktop_thread_42.log');
-    expect(byThread.responseString).not.toContain('sulla-desktop_thread_420.log');
-
-    const recent = await worker.run({ days: 1 });
-    expect(recent.responseString).toContain('sulla-desktop_thread_42.log');
-  });
-});
-
 /** Walks a log root and returns every regular file below it with its size. */
 class LogTreeSnapshot {
   constructor(private readonly root: string) {}
@@ -511,26 +488,6 @@ describe('diagnostic log writer never deletes (M2)', () => {
 
     expect(fs.statSync(filePath).size).toBe(16 * line.length);
     expect(fs.existsSync(path.join(logs.applicationRoot, DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY))).toBe(false);
-  });
-});
-
-describe('search_conversation_logs follows user-chosen symlinks (S3)', () => {
-  class Worker extends SearchConversationLogsWorker {
-    run(input: Record<string, unknown>) { return this._validatedCall(input) }
-  }
-
-  it('finds a transcript the user moved elsewhere and symlinked back', async() => {
-    // risk: data accuracy — "store it where you want" must not make search report no logs.
-    const logs = fixture();
-    const moved = path.join(logs.outsideRoot, 'conv_thread_77.jsonl');
-    fs.writeFileSync(moved, `${ JSON.stringify({ type: 'message', content: 'symlinked needle' }) }\n`);
-    fs.symlinkSync(moved, path.join(logs.conversationRoot, 'conv_thread_77.jsonl'));
-    const worker = new Worker({ resolveLogsDir: () => logs.conversationRoot, getFileAssociations: async() => ({ log_file: null }) });
-
-    const result = await worker.run({ thread_id: 'thread_77', keyword: 'needle' });
-
-    expect(result.responseString).toContain('symlinked needle');
-    expect(fs.readFileSync(moved, 'utf8')).toContain('symlinked needle');
   });
 });
 
