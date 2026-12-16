@@ -58,7 +58,7 @@ import { ANTIGRAVITY_CONTAINER_BIN_DIR, ANTIGRAVITY_CONTAINER_GEMINI_DIR } from 
 import { ContainerLifecycleLostError, isContainerLifecycleLost } from '../languagemodels/cliFaultRecovery';
 import { providerSessionStore } from '../languagemodels/providerSessionStore';
 import { ProviderBridgeLeasePool } from './ProviderBridgeLeasePool';
-import { waitForDiskFloor } from './AgentLaunchDiskFloor';
+import { AgentLaunchDiskPressureNotice } from './AgentLaunchDiskPressureNotice';
 import { claudeCredentialResolver } from '../languagemodels/credentials/ClaudeCredentialResolver';
 import { vaultBrokerFailure } from '../languagemodels/failures';
 import { assertWorkerSubscription } from '../languagemodels/workerSubscriptionGuard';
@@ -264,6 +264,15 @@ const HOST_RELAY_VERSION_LABEL = 'com.sulla.host-relay.version';
 // The Mac's loopback as seen from containers on the Sulla runtime.
 const SULLA_RUNTIME_HOST_GATEWAY = '192.168.5.2';
 const cleanupOwner = new AgentContainerCleanupOwner(message => log.error(`[AgentContainer] ${ message }`));
+// Low disk never holds a launch: warn once per launch and nudge the existing retention pass.
+const launchDiskPressureNotice = new AgentLaunchDiskPressureNotice({
+  execGuest:   (args, signal) => guestExec(args, undefined, signal).then(result => result.stdout),
+  warn:        message => log.warn(`[AgentContainer] ${ message }`),
+  kickCleanup: async() => {
+    const { vmStorageRetentionService } = await import('@pkg/main/vmStorageRetention/VmStorageRetentionService');
+    return vmStorageRetentionService.runNow({ dryRun: false });
+  },
+});
 
 export interface AgentContainerRun {
   jobId:          string;
@@ -1419,9 +1428,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     throw new AgentLaunchError('Sulla is still starting its tools', true, (error as Error)?.message ?? String(error));
   });
   log.info('[AgentContainer] Host relay ready');
-  await waitForDiskFloor(launchSignal, message => log.warn(`[AgentContainer] ${ message }`), {
-    execGuest: (args, signal) => guestExec(args, undefined, signal).then(result => result.stdout),
-  });
+  launchDiskPressureNotice.notice();
   if (launchSignal?.aborted) {
     const error = new Error('Agent container lifecycle was aborted before provisioning');
     error.name = 'AbortError';
