@@ -210,7 +210,7 @@ describe.skipIf(!HAS_REAL_POSTGRES)('Pack 5: Read-Only Real-Postgres Shadow Repl
   });
 
   it('renders top real Postgres threads on 390px and 320px viewports with zero errors, zero raw protocol/file URIs, and zero false needs_you flashes', async() => {
-    const threadRows = runReadOnlySqlJson<SnapshotThreadRow>(`
+    const threadRows = runReadOnlySqlJson<SnapshotThreadRow[]>(`
       SELECT id, thread_id, tab_id, thread_state->'thread'->>'backendThreadId' AS backend_tid,
              title, last_active_at::text AS last_active_at
       FROM conversation_history
@@ -229,7 +229,7 @@ describe.skipIf(!HAS_REAL_POSTGRES)('Pack 5: Read-Only Real-Postgres Shadow Repl
     for (let i = 0; i < threadRows.length; i++) {
       const t = threadRows[i];
       const safeId = t.id.replace(/'/g, "''");
-      const rawMsgs = runReadOnlySqlJson<SnapshotMessageRow>(`
+      const rawMsgs = runReadOnlySqlJson<SnapshotMessageRow[]>(`
         SELECT id, role, kind, content,
                COALESCE(FLOOR(EXTRACT(EPOCH FROM created_at) * 1000)::bigint, 0) AS created_at_ms,
                payload
@@ -260,7 +260,7 @@ describe.skipIf(!HAS_REAL_POSTGRES)('Pack 5: Read-Only Real-Postgres Shadow Repl
       });
     }
 
-    const pendingRows = runReadOnlySqlJson<SnapshotDecisionRow>(`
+    const pendingRows = runReadOnlySqlJson<SnapshotDecisionRow[]>(`
       SELECT id, status, record
       FROM human_decisions
       WHERE status = 'pending'

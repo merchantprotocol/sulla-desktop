@@ -205,7 +205,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Stream Race Fuzzer & Monotonic Visibili
       await installMonotonicTranscriptGuard(page);
 
       // Capture the stale pre-seg-12 HTTP response right when poll #1 fires (1..6 only), then hold delivery past completion!
-      let releaseStalePoll: (() => void) | null = null;
+      let releaseStalePoll = null as (() => void) | null;
       let pollCount = 0;
       await page.route('**/api/remote/v1/threads/thread_fuzz/messages*', async(route) => {
         pollCount++;
