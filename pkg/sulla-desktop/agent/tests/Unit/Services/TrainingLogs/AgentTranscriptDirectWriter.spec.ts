@@ -23,7 +23,11 @@ import { AgentTranscriptSpool } from '@pkg/agent/services/AgentTranscriptSpool';
 import { AgentTranscriptWalletSeal } from '@pkg/agent/services/AgentTranscriptWalletSeal';
 import { PromptSnapshotDeduplicator } from '@pkg/agent/services/PromptSnapshotDeduplicator';
 import { SullaLogger } from '@pkg/agent/services/SullaLogger';
+import { FileWalletCallIdStore } from '@pkg/agent/services/FileWalletCallIdStore';
+import { WalletCallIdRegistry } from '@pkg/agent/services/WalletCallIdRegistry';
 import { WalletProvenanceFilter } from '@pkg/agent/services/WalletProvenanceFilter';
+import type { TrainingLogsState } from '@pkg/agent/services/TrainingLogsPreference';
+import { TrainingLogExportWriter } from '@pkg/agent/services/trainingLogs/TrainingLogExportWriter';
 
 import { TranscriptPgliteDatabase } from '../../../Support/TranscriptPgliteDatabase';
 
@@ -48,26 +52,48 @@ class FakeAvailability implements TranscriptDatabaseAvailability {
   }
 }
 
+/** The real spool; freeze() makes later async appends never finish, like a process that is about to exit. */
+class FreezableSpool extends AgentTranscriptSpool {
+  private frozen = false;
+
+  freeze(): void {
+    this.frozen = true;
+  }
+
+  override append(threadId: string, text: string): Promise<void> {
+    return this.frozen ? new Promise<void>(() => undefined) : super.append(threadId, text);
+  }
+}
+
 const quiet = { warn: () => undefined, error: () => undefined, info: () => undefined };
 
 /** One app process: the logger, its one wallet seal and the direct writer, over a real spool folder and Postgres. */
 class TranscriptProcess implements AgentTranscriptRuntimePort {
-  readonly walletSeal = new AgentTranscriptWalletSeal(new WalletProvenanceFilter());
+  readonly walletSeal: AgentTranscriptWalletSeal;
   readonly writer: AgentTranscriptDirectWriter;
   readonly logger: SullaLogger;
+  readonly spool: FreezableSpool;
 
-  constructor(readonly logsDir: string, database: TranscriptPgliteDatabase, readonly availability: FakeAvailability) {
+  constructor(
+    readonly logsDir: string,
+    database: TranscriptPgliteDatabase,
+    readonly availability: FakeAvailability,
+    readonly walletCallIds: WalletCallIdRegistry = new WalletCallIdRegistry(),
+    trainingLogs: TrainingLogExportWriter | null = null,
+  ) {
+    this.walletSeal = new AgentTranscriptWalletSeal(new WalletProvenanceFilter(walletCallIds));
     const repository = database.repository();
+    this.spool = new FreezableSpool(logsDir);
     this.writer = new AgentTranscriptDirectWriter(
       new AgentTranscriptRecordEncoder(this.walletSeal, new PromptSnapshotDeduplicator()),
-      new AgentTranscriptSpool(logsDir),
+      this.spool,
       repository,
       { findByThreadId: async() => null },
       availability,
       { canIngest: async() => true },
       quiet,
     );
-    this.logger = new SullaLogger(this, null);
+    this.logger = new SullaLogger(this, trainingLogs);
   }
 
   start() {
@@ -108,8 +134,14 @@ async function setup(connected = true) {
   return { logsDir, database };
 }
 
-function launch(logsDir: string, database: TranscriptPgliteDatabase, availability: FakeAvailability): TranscriptProcess {
-  const app = new TranscriptProcess(logsDir, database, availability);
+function launch(
+  logsDir: string,
+  database: TranscriptPgliteDatabase,
+  availability: FakeAvailability,
+  walletCallIds?: WalletCallIdRegistry,
+  trainingLogs: TrainingLogExportWriter | null = null,
+): TranscriptProcess {
+  const app = new TranscriptProcess(logsDir, database, availability, walletCallIds, trainingLogs);
   processes.push(app);
   return app.start();
 }
@@ -223,8 +255,10 @@ describe('Agent transcript goes straight to Postgres', () => {
 
     for (const event of sent.slice(0, 20)) first.logger.log(thread, event);
     await waitFor(() => spoolFiles(logsDir).length === 1);
-    // These five are still in memory when the process exits.
+    // These five never reach the async append before the process exits.
+    first.spool.freeze();
     for (const event of sent.slice(20)) first.logger.log(thread, event);
+    await new Promise(resolve => setTimeout(resolve, 20));
     first.writer.flushSyncOnExit();
     first.writer.dispose();
 
@@ -300,5 +334,98 @@ describe('Agent transcript goes straight to Postgres', () => {
     expect(stored).not.toContain('4777');
     expect(stored).not.toContain('SYNTHETIC-WALLET-SECRET');
     expect(stored).toContain('ordinary reply');
+  });
+
+  // Human story: a wallet tool call made before a restart stays sealed after it: its result, logged in the next run (Postgres still down), never reaches the spool, Postgres or the training-log export.
+  // Requested: standing seal (crypto-wallet data is sealed); restart case is story A2
+  // Source: epic user story 11 · AGENT-TRANSCRIPTS-IN-PG-BRIEF.md · story A2 (PR #3993)
+  // Regression caught: wallet call ids kept only in memory (or only in Postgres), so after a restart the wallet result is stored or exported in full.
+  it('keeps a wallet result sealed across a restart from the locally saved call ids, in the spool, Postgres and the export', async() => {
+    const { logsDir, database } = await setup(false);
+    const idsFile = path.join(logsDir, AgentTranscriptSpool.folderName, 'wallet-call-ids.json');
+    const thread = 'thread-wallet-restart';
+    const walletArgs = { command: 'curl http://localhost:4777/api/synthetic' };
+
+    const firstIds = new WalletCallIdRegistry(new FileWalletCallIdStore(idsFile), quiet);
+    firstIds.load();
+    const first = launch(logsDir, database, new FakeAvailability(false), firstIds);
+    first.logger.log(thread, { ts: at(), type: 'tool_call', toolCallId: 'w-restart', toolName: 'exec', args: walletArgs });
+    firstIds.flushSyncOnExit();
+    first.writer.flushSyncOnExit();
+    first.writer.dispose();
+
+    const savedIds = fs.readFileSync(idsFile, 'utf-8');
+    expect(savedIds).toContain('w-restart');
+    expect(savedIds).not.toContain('4777');
+
+    const exportDir = path.join(logsDir, 'training-export');
+    fs.mkdirSync(exportDir);
+    const on: TrainingLogsState = { enabled: true, directory: exportDir };
+    const exportWriter = new TrainingLogExportWriter(
+      { snapshot: () => on, onChange: () => () => undefined, isDefaultDirectory: () => false },
+      undefined, undefined, undefined, undefined, { warn: () => undefined, info: () => undefined },
+    );
+    const secondIds = new WalletCallIdRegistry(new FileWalletCallIdStore(idsFile), quiet);
+    secondIds.load();
+    const availability = new FakeAvailability(false);
+    const second = launch(logsDir, database, availability, secondIds, exportWriter);
+
+    second.logger.log(thread, { ts: at(), type: 'tool_result', toolCallId: 'w-restart', result: 'SYNTHETIC-WALLET-SECRET-RESTART' });
+    second.logger.log(thread, {
+      ts: at(), type: 'llm_call', direction: 'request', model: 'synthetic', system: 'sys',
+      messages: [
+        { role: 'assistant', content: [{ type: 'tool_use', id: 'w-restart', name: 'exec', input: walletArgs }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'w-restart', content: 'SYNTHETIC-WALLET-SECRET-RESTART' }] },
+        { role: 'user', content: 'ordinary question' },
+      ],
+    });
+    await waitFor(() => spoolFiles(logsDir).length === 1 && fs.existsSync(path.join(exportDir, `conv_${ thread }.jsonl`)));
+    const spoolText = fs.readFileSync(path.join(logsDir, AgentTranscriptSpool.folderName, spoolFiles(logsDir)[0]), 'utf-8');
+
+    database.down = false;
+    availability.comeUp();
+    expect(await second.flushThread(thread, 10_000)).toBe(true);
+    await new Promise(resolve => setTimeout(resolve, 50));
+    const stored = JSON.stringify(await database.rawEvents(thread));
+    const exported = fs.readFileSync(path.join(exportDir, `conv_${ thread }.jsonl`), 'utf-8');
+    exportWriter.dispose();
+
+    for (const text of [spoolText, stored, exported]) {
+      expect(text).not.toContain('SYNTHETIC-WALLET-SECRET');
+      expect(text).not.toContain('4777');
+    }
+    expect(stored).toContain('ordinary question');
+    expect(exported).toContain('ordinary question');
+  });
+
+  // Human story: the saved wallet call-id file survives normal saves and a bad file never stops Sulla from sealing or saving new ids.
+  // Requested: standing seal (crypto-wallet data is sealed)
+  // Source: story A2 (PR #3993) · epic user story 11
+  // Regression caught: ids learned in a run not saved for the next run, or a corrupt ids file crashing startup / blocking later saves.
+  it('saves learned wallet call ids for the next run and recovers from a corrupt ids file', async() => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wallet-ids-'));
+    roots.push(root);
+    const idsFile = path.join(root, 'nested', 'wallet-call-ids.json');
+
+    const first = new WalletCallIdRegistry(new FileWalletCallIdStore(idsFile), quiet);
+    first.load();
+    first.remember('thread-a', 'call-1');
+    first.remember('thread-b', 'call-2');
+    await waitFor(() => fs.existsSync(idsFile) && fs.readFileSync(idsFile, 'utf-8').includes('call-2'));
+
+    const next = new WalletCallIdRegistry(new FileWalletCallIdStore(idsFile), quiet);
+    next.load();
+    expect(next.has('thread-a', 'call-1')).toBe(true);
+    expect(next.has('thread-b', 'call-2')).toBe(true);
+
+    fs.writeFileSync(idsFile, '{ torn');
+    const afterCorruption = new WalletCallIdRegistry(new FileWalletCallIdStore(idsFile), quiet);
+    expect(() => afterCorruption.load()).not.toThrow();
+    afterCorruption.remember('thread-c', 'call-3');
+    afterCorruption.flushSyncOnExit();
+
+    const recovered = new WalletCallIdRegistry(new FileWalletCallIdStore(idsFile), quiet);
+    recovered.load();
+    expect(recovered.has('thread-c', 'call-3')).toBe(true);
   });
 });
