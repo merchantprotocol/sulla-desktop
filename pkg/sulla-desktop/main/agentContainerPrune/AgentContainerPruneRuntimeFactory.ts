@@ -11,6 +11,7 @@ import { agentJobProvider } from '@pkg/agent/app/Providers/AgentJobServiceProvid
 import { postgresClient } from '@pkg/agent/database/PostgresClient';
 import { GUEST_CONVERSATIONS_ROOT, runGuest } from '@pkg/agent/services/GuestRuntimeTransport';
 import { DataDiskHealthService } from '@pkg/backend/sullaRuntime/DataDiskHealthService';
+import { getWakeAdmission } from '@pkg/main/power/WakeAdmissionRuntime';
 import Logging from '@pkg/utils/logging';
 
 import { AgentContainerInventory, type AgentContainerDockerCommandPort } from './AgentContainerInventory';
@@ -116,6 +117,13 @@ export class AgentContainerPruneRuntimeFactory {
       this.logger,
     );
 
-    return new AgentContainerPruneScheduler(settingsDriven, this.logger);
+    return new AgentContainerPruneScheduler(
+      settingsDriven,
+      this.logger,
+      undefined,
+      undefined,
+      undefined,
+      () => getWakeAdmission().maintenanceDeferral(),
+    );
   }
 }
