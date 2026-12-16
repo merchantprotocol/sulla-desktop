@@ -242,15 +242,19 @@ describe('V7DomainMigration', { timeout: 60_000 }, () => {
     expect(metric(await migration.run(), 'observations_inserted')).toBe(7);
   });
 
-  // KNOWN BUG (reported to the Coding Manager): after a rollback that keeps a writer revision, the next run
-  // inserts the migration evidence row but silently skips its revision (unique "one current revision per
-  // observation" conflict swallowed by ON CONFLICT DO NOTHING), so the whole run fails on the evidence FK.
-  // it.fails turns green when the product is fixed and this test must then become a plain it().
-  it.fails('can run again after a rollback that kept a writer revision', async() => {
+  // Story: Rolling back after a live writer revised a migrated memory, then running again, still works and never overwrites the writer
+  // Asked: 2026-12-15 · Source: Product Owner chat, ACCEPTANCE-multi-domain-memory.md (fixed in #4021)
+  // Catches: the rerun failing on the evidence FK, or re-inserting a chain the writer kept (6 observations, not 7)
+  it('can run again after a rollback that kept a writer revision', async() => {
     await migration.run();
     await writerActivityAfterSwitch();
     await migration.rollback();
-    expect(metric(await migration.run(), 'observations_inserted')).toBe(7);
+    const again = await migration.run();
+    expect(metric(again, 'observations_inserted')).toBe(6); // the writer-kept chain is left to the writer
+    expect(metric(again, 'chains_left_to_writers')).toBe(1);
+    const kept = await rows<{ content: string }>(db, `
+      SELECT r.content FROM multi_domain_observation_revisions r WHERE r.is_current AND r.content = 'Writer revision of the rule.'`);
+    expect(kept).toHaveLength(1);
   });
 });
 
