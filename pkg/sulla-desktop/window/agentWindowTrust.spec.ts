@@ -22,7 +22,7 @@ describe('agent window trust for hosted tabs', () => {
   it('resolves a registered tab-host sender to its owning agent window', () => {
     // risk: vault and other trusted agent IPC must work from a hosted renderer
     const manager = InternalTabViewManager.getInstance() as any;
-    const owner = { id: 71, isDestroyed: () => false, once: vi.fn(), webContents: { send: vi.fn(), on: vi.fn() }, contentView: { addChildView: vi.fn(), removeChildView: vi.fn() } };
+    const owner = { id: 71, isDestroyed: () => false, once: vi.fn(), webContents: { send: vi.fn() }, contentView: { addChildView: vi.fn(), removeChildView: vi.fn() } };
     manager.activate(owner, `trust-${Date.now()}`, 'main', { x: 0, y: 0, width: 20, height: 20 });
     const sender = manager.tabs.get([...manager.tabs.keys()].at(-1)).view.webContents;
     expect(isAgentWindowSender(sender)).toBe(true);
@@ -39,7 +39,7 @@ describe('agent window trust for hosted tabs', () => {
   it('accepts an owned app tab host with the matching startup tuple', () => {
     // risk: chat renderer readiness must be authorized only for this app boot and window
     const manager = InternalTabViewManager.getInstance() as any;
-    const owner = { id: 72, isDestroyed: () => false, once: vi.fn(), webContents: { send: vi.fn(), on: vi.fn() }, contentView: { addChildView: vi.fn(), removeChildView: vi.fn() } };
+    const owner = { id: 72, isDestroyed: () => false, once: vi.fn(), webContents: { send: vi.fn() }, contentView: { addChildView: vi.fn(), removeChildView: vi.fn() } };
     manager.activate(owner, `startup-${Date.now()}`, 'main', { x: 0, y: 0, width: 20, height: 20 });
     const sender = manager.tabs.get([...manager.tabs.keys()].at(-1)).view.webContents;
     sender.getURL = () => 'app://./agent.html?tabHost=1&windowKey=main&startupId=boot-1';
@@ -50,7 +50,7 @@ describe('agent window trust for hosted tabs', () => {
   it('rejects browser-session content and unknown senders even with an app-looking URL', () => {
     // risk: untrusted browser content cannot invoke startup readiness
     const manager = InternalTabViewManager.getInstance() as any;
-    const owner = { id: 73, isDestroyed: () => false, once: vi.fn(), webContents: { send: vi.fn(), on: vi.fn() }, contentView: { addChildView: vi.fn(), removeChildView: vi.fn() } };
+    const owner = { id: 73, isDestroyed: () => false, once: vi.fn(), webContents: { send: vi.fn() }, contentView: { addChildView: vi.fn(), removeChildView: vi.fn() } };
     manager.activate(owner, `browser-${Date.now()}`, 'main', { x: 0, y: 0, width: 20, height: 20 });
     const sender = manager.tabs.get([...manager.tabs.keys()].at(-1)).view.webContents;
     sender.getURL = () => 'app://./agent.html?tabHost=1&windowKey=main&startupId=boot-1';

@@ -168,7 +168,6 @@ import { CHAT_PANE_LOCAL_ARTIFACTS_KEY, ChatPaneLocalArtifactBridge } from './se
 import { createInlineBrowserSessionStore, INLINE_BROWSER_SESSION_STORE_KEY } from './services/browser/InlineBrowserSessionStore';
 import { CHAT_ACTION_TOAST_KEY, ChatActionToastController } from './services/browser/ChatActionToastController';
 import { INLINE_BROWSER_PANE_ACTION_KEY, InlineBrowserPaneAction } from './services/InlineBrowserPaneAction';
-import { CHAT_BACKEND_READINESS_KEY, ChatBackendReadiness, type ChatBackendReadinessIpc } from './services/ChatBackendReadiness';
 import ChatActionToast from './components/ChatActionToast.vue';
 
 import { AgentModelSelectorController } from '@pkg/pages/agent/AgentModelSelectorController';
@@ -402,11 +401,7 @@ if (props.handoffAgentId) {
 // changes across every open chat (old BrowserTabChat, SidePanelChat,
 // and this new ChatPage). Without this, the new chat page had its own hardcoded
 // model list and picking one never reached the backend.
-// The tab host never starts the shell's StartupProgressController, so the chat
-// owns its own readiness check. It decides synchronously here, so an already
-// running app paints the normal chat with no starting strip, not even for a frame.
-const backendReadiness = new ChatBackendReadiness(ipcRenderer as unknown as ChatBackendReadinessIpc);
-const _modelSysReady  = backendReadiness.ready;
+const _modelSysReady  = ref(true);
 const _modelLoading   = ref(false);
 const _modelIsRunning = ref(false);
 const _modelName      = ref<string>('');
@@ -473,8 +468,6 @@ provide(TRANSCRIPT_SCROLL_MEMORY_KEY, new TranscriptScrollMemory(window.localSto
 provide(PENDING_THREAD_RESTORE, restore);
 provide(ThreadRegistryKey, registry);
 provide(ModelSelectorKey,  modelSelector);
-// The composer shows the starting strip and holds Send until this reports ready.
-provide(CHAT_BACKEND_READINESS_KEY, backendReadiness);
 const traceDisclosure = new TraceDisclosureController();
 provide('chat:trace-disclosure', traceDisclosure);
 // Composer's voice reads this: only the tab on screen speaks.
@@ -553,7 +546,6 @@ onBeforeUnmount(() => {
   adapter.dispose();
   controller.dispose();
   modelSelector.dispose();
-  backendReadiness.dispose();
   drawerWidthObserver?.disconnect();
 });
 
