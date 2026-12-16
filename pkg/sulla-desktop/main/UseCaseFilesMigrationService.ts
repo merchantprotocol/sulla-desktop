@@ -11,6 +11,7 @@ import type { StoredFile } from '@pkg/agent/database/models/MarketplaceArtifactM
 import type { UseCaseFilesStateRepository } from '@pkg/agent/database/repositories/UseCaseFilesStateRepository';
 import { UseCaseFilesMigrationRepository, type UseCaseExportCandidate, type UseCaseExportKind, type UseCaseFilesExportRecord } from '@pkg/agent/database/repositories/UseCaseFilesMigrationRepository';
 import { readDatabaseArtifact } from '@pkg/main/marketplace/databaseArtifacts';
+import { configYamlAgentPackage, type ConfigYamlRuntimeFields } from '@pkg/main/marketplace/agentPackageManifest';
 import type { InstallableKind } from '@pkg/main/marketplace/databaseInstaller';
 
 const ROOT = 'Use Cases';
@@ -30,6 +31,8 @@ export interface UseCaseMigrationFileRow {
 export interface UseCaseMigrationFilesGateway {
   readVersion(row: UseCaseMigrationFileRow, versionId: string): Promise<Buffer>;
   ingestAndPublish(collectionId: string, path: string, body: Buffer): Promise<UseCaseMigrationFileRow>;
+  /** Write a new current (draft) version; the published version is left untouched. */
+  ingestDraft(collectionId: string, path: string, body: Buffer): Promise<void>;
   publishVersion(fileId: string, versionId: string): Promise<void>;
 }
 
@@ -114,6 +117,37 @@ export class UseCaseFilesMigrationService {
 
     if (failures.length) throw new Error(`Use Case initial export will retry for: ${ this.truncate(failures.join('; ')) }`);
     await this.state.recordInitialExportCompleted();
+  }
+
+  /**
+   * Export a newer runtime agent row over a stale published Files package as draft versions only.
+   * Unchanged drafts are not rewritten, so a restart before the ledger write is idempotent.
+   */
+  async exportRuntimeDraft(collectionId: string, input: {
+    slug: string;
+    packageRows: UseCaseMigrationFileRow[];
+    publishedAnchor: { id: string; versionId: string };
+    runtime: ConfigYamlRuntimeFields;
+  }): Promise<void> {
+    const artifact = await this.artifacts.read({ kind: 'agent', slug: input.slug, updated_at: '', use_case_file_id: null });
+    const files = configYamlAgentPackage(artifact.manifest as Record<string, any>, input.runtime);
+    // A package-root prompt file the row no longer has would be read back as a prompt; blank it so the
+    // published draft projects exactly the row's prompts.
+    const folder = `${ ROOT }/agents/${ input.slug }/`;
+    for (const row of input.packageRows) {
+      const name = row.path.startsWith(folder) ? row.path.slice(folder.length) : '';
+      if (!row.deleted_at && name.endsWith('.md') && !name.includes('/') && name !== 'environment.md' && files[name] === undefined) files[name] = '';
+    }
+    const entries = Object.entries(files).sort(([left], [right]) => left === 'config.yaml' ? 1 : right === 'config.yaml' ? -1 : left.localeCompare(right));
+    for (const [name, content] of entries) {
+      const path = `${ ROOT }/agents/${ input.slug }/${ name }`;
+      const desired = Buffer.from(content);
+      const existing = input.packageRows.find(row => row.path === path && !row.deleted_at);
+      if (existing?.current_version_id && (await this.files.readVersion(existing, existing.current_version_id)).equals(desired)) continue;
+      await this.files.ingestDraft(collectionId, path, desired);
+    }
+    await this.repository.recordRuntimeDraftExport(this.packageKey('agent', input.slug), this.hashArtifact(files),
+      input.publishedAnchor.id, input.publishedAnchor.versionId);
   }
 
   private async exportCandidate(collectionId: string, candidate: UseCaseExportCandidate,

@@ -82,6 +82,7 @@ const REGISTRY: RegisteredSite[] = [
   { file: 'agent/services/OrgContactRequestDecisionPrompter.ts', scope: 'DesktopContactDecisionStore.request', signal: 'create:request', why: 'Lazy DecisionService access for first contact.' },
   { file: 'agent/workflow/WorkflowHumanInputRequester.ts', scope: 'WorkflowHumanInputRequester.ask', signal: 'create:requestQuestion', why: 'Workflow user-input node, needs-user-input hand-back, blocked workflow sub-agent (open text).' },
   { file: 'agent/workflow/WorkflowHumanInputRequester.ts', scope: 'RuntimeWorkflowHumanInputDecisions.requestQuestion', signal: 'create:requestQuestion', why: 'Lazy DecisionService access for workflows.' },
+  { file: 'agent/services/QuotaWaitNotifier.ts', scope: 'QuotaWaitNotifier.notify', signal: 'create:requestQuestion', why: 'One Decide card per provider quota episode (wait/switch/try now).' },
   // Presentation/transport of an existing decision by id; never a creator.
   { file: 'agent/database/models/MessageDispatcher.ts', scope: 'handleChatMessage', signal: 'card:tool_question', why: 'Decodes a delivered card into the transcript (deduplicated by id).' },
   { file: 'agent/database/models/MessageDispatcher.ts', scope: 'handleChatMessage', signal: 'card:tool_approval', why: 'Decodes a delivered card into the transcript (deduplicated by id).' },
@@ -89,6 +90,8 @@ const REGISTRY: RegisteredSite[] = [
   { file: 'pages/chat/services/PersonaAdapter.ts', scope: 'PersonaAdapter.mapBackendMessage', signal: 'card:tool_approval', why: 'Renderer maps a delivered card.' },
   { file: 'pages/chat/services/ApprovalTranscriptProjector.ts', scope: 'ApprovalTranscriptProjector.project', signal: 'card:tool_question', why: 'Renderer projects an existing row it does not already show (same id).' },
   { file: 'pages/chat/services/ApprovalTranscriptProjector.ts', scope: 'ApprovalTranscriptProjector.project', signal: 'card:tool_approval', why: 'Renderer projects an existing row it does not already show (same id).' },
+  { file: 'shared/BackendMessageProjector.ts', scope: 'BackendMessageProjector.project', signal: 'card:tool_question', why: 'Shared projector transports an existing question card by id; never creates one.' },
+  { file: 'shared/BackendMessageProjector.ts', scope: 'BackendMessageProjector.project', signal: 'card:tool_approval', why: 'Shared projector transports an existing approval card by id; never creates one.' },
   { file: 'pages/chat/components/sidedock/ForYouPanel.vue', scope: 'questionMessage', signal: 'card:tool_question', why: 'For You renders an existing decision by its id; answers settle once through ChatDecisions -> DecisionService (duplicate refused).' },
   { file: 'main/cloud/relay/DesktopRelayAgentBridge.ts', scope: '<module>', signal: 'card:tool_question', why: 'Mobile/cloud relay transports the same card id; never creates one.' },
   { file: 'main/cloud/relay/DesktopRelayAgentBridge.ts', scope: '<module>', signal: 'card:tool_approval', why: 'Mobile/cloud relay transports the same card id; never creates one.' },

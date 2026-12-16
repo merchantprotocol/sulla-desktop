@@ -6,6 +6,7 @@
 import { Octokit } from '@octokit/rest';
 
 import { usesContainerVaultAuthority, configuredVaultBrokerProvider } from '../../../vault-broker';
+import { VaultBusyRetryPolicy } from '../../../vault-broker/VaultBusyRetryPolicy';
 import { getIntegrationService } from '../../services/IntegrationService';
 
 import { GitHubLogStreamFetcher } from './githubLogStreamFetcher';
@@ -28,6 +29,7 @@ export async function createGitHubOctokit(ctx: ToolExecutionContext | undefined)
   }
   if (!ctx) throw new Error('GitHub vault routing requires a verified tool execution context');
   const broker = configuredVaultBrokerProvider.requireConfiguredCredentialBroker();
+  const vaultBusyRetry = new VaultBusyRetryPolicy();
   const logStreams = new GitHubLogStreamFetcher();
   if (ctx.credential_scope?.integration_id !== 'github' || ctx.credential_scope.account_id !== accountId) {
     throw new Error('GitHub vault routing requires a signed credential scope for the active account');
@@ -58,7 +60,8 @@ export async function createGitHubOctokit(ctx: ToolExecutionContext | undefined)
         if (isActionsLogRequest) {
           return logStreams.fetchLogStream(broker, request, init?.signal ?? undefined);
         }
-        const result = await broker.execute(request, init?.signal ?? undefined);
+        const signal = init?.signal ?? undefined;
+        const result = await vaultBusyRetry.run(() => broker.execute(request, signal), signal);
         return new Response(result.body == null ? null : JSON.stringify(result.body), {
           status:  result.status,
           headers: result.headers,

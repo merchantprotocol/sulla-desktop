@@ -9,15 +9,48 @@ import type { WorkerModelBinding } from '@pkg/agent/languagemodels/workerModelBi
 /** Normalize already-published agent packages, without rewriting their Files versions. */
 export function readAgentPackage(files: Record<string, string>, slug: string): { anchor: string; manifest: Record<string, any> } {
   if (files['agent.json']) return parsedAgentPackage('agent.json', JSON.parse(files['agent.json']));
-  const anchor = files['agent.yaml'] ? 'agent.yaml' : files['agent.yml'] ? 'agent.yml' : '';
-  if (!anchor) throw new Error(`${ slug } is missing agent.json (or agent.yaml)`);
+  const anchor = files['agent.yaml'] ? 'agent.yaml' : files['agent.yml'] ? 'agent.yml' : files['config.yaml'] ? 'config.yaml' : '';
+  if (!anchor) throw new Error(`${ slug } is missing agent.json, agent.yaml, agent.yml, or config.yaml`);
   const value = yaml.parse(files[anchor]);
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`${ slug } has an invalid ${ anchor }`);
-  if (value.apiVersion) return parsedAgentPackage(anchor, value);
+  if (anchor !== 'config.yaml' && value.apiVersion) return parsedAgentPackage(anchor, value);
+  if (anchor === 'config.yaml') {
+    const promptFiles = Object.fromEntries(Object.entries(files).filter(([name]) =>
+      !name.includes('/') && name.endsWith('.md') && name !== 'environment.md'));
+    const exactModel = typeof value.provider === 'string' && !!value.provider.trim() &&
+      typeof value.model === 'string' && !!value.model.trim();
+    const directoryFields = legacyDirectoryFields(value);
+    const nestedDirectory = value.directory && typeof value.directory === 'object' && !Array.isArray(value.directory)
+      ? legacyDirectoryFields(value.directory)
+      : {};
+    const directory = { ...directoryFields, ...nestedDirectory };
+    return parsedAgentPackage(anchor, {
+      apiVersion: 'sulla/v3', kind: 'Agent', manifestVersion: 1,
+      metadata: { slug, title: String(value.name || slug), description: String(value.description || ''), version: String(value.version || '1.0.0') },
+      spec: {
+        prompt: promptFiles['prompt.md'] ?? '',
+        soul: promptFiles['soul.md'] ?? '',
+        goals: promptFiles['goals.md'] ?? '',
+        tools: value.tools ?? [],
+        skills: value.skills ?? [],
+        routines: value.routines ?? [],
+        ...(exactModel ? { provider: value.provider, model: value.model } : {}),
+        ...(value.modelSlot === undefined ? {} : { modelSlot: value.modelSlot }),
+        ...(value.modelChoice === undefined ? {} : { modelChoice: value.modelChoice }),
+        ...(value.models === undefined ? {} : { models: value.models }),
+        ...(typeof value.enabled === 'boolean' ? { enabled: value.enabled } : {}),
+        ...(typeof value.agentAwareness === 'boolean' ? { agentAwareness: value.agentAwareness } : {}),
+        ...(value.runLocation === undefined ? {} : { runLocation: value.runLocation }),
+        config: value,
+        promptFiles,
+        directory,
+      },
+    });
+  }
   if (value.slug !== slug || typeof value.name !== 'string' || !value.name.trim() || typeof value.systemPrompt !== 'string' || !value.systemPrompt.trim()) {
     throw new Error(`${ slug } requires a matching slug, name, and systemPrompt in ${ anchor }`);
   }
-  const directory = Object.fromEntries(['whenToCall', 'whenNotToCall', 'send', 'returns', 'costTier', 'canCall', 'frontDoor'].filter(key => value[key] !== undefined).map(key => [key, value[key]]));
+  const directory = legacyDirectoryFields(value);
   return parsedAgentPackage(anchor, {
     apiVersion: 'sulla/v3', kind: 'Agent', manifestVersion: 1,
     metadata: { slug, title: value.name, description: value.description ?? '', version: value.version ?? '1.0.0' },
@@ -27,6 +60,75 @@ export function readAgentPackage(files: Record<string, string>, slug: string): {
       ...(value.models !== undefined ? { models: value.models } : {}),
       config: value.config ?? {}, promptFiles: {}, directory },
   });
+}
+
+/** Runtime-only row values that the sulla/v3 export manifest does not carry. */
+export interface ConfigYamlRuntimeFields {
+  runLocation?: 'vm' | 'container';
+  modelSlot?: string | null;
+  /** The row's live prompt; overrides spec.prompt when prompt_content is empty but system_prompt is not. */
+  prompt?: string;
+}
+
+/**
+ * Package-root Markdown that a config.yaml package carries for these prompt columns: the prompt
+ * files themselves, then prompt.md/soul.md/goals.md from the columns when no file supplies them.
+ */
+export function configYamlMarkdownFiles(promptFiles: unknown, columns: { prompt?: unknown; soul?: unknown; goals?: unknown }): Record<string, string> {
+  const source = promptFiles && typeof promptFiles === 'object' && !Array.isArray(promptFiles) ? promptFiles as Record<string, unknown> : {};
+  const files = Object.fromEntries(Object.entries(source)
+    .filter(([name, value]) => !name.includes('/') && name.endsWith('.md') && name !== 'environment.md' && typeof value === 'string')) as Record<string, string>;
+  if (files['prompt.md'] === undefined && typeof columns.prompt === 'string') files['prompt.md'] = columns.prompt;
+  if (files['soul.md'] === undefined && typeof columns.soul === 'string' && columns.soul) files['soul.md'] = columns.soul;
+  if (files['goals.md'] === undefined && typeof columns.goals === 'string' && columns.goals) files['goals.md'] = columns.goals;
+  return files;
+}
+
+/**
+ * Serialize a sulla/v3 agent manifest into the canonical config.yaml package layout that
+ * readAgentPackage() reads back: config.yaml carries every field, Markdown siblings carry prompts.
+ */
+export function configYamlAgentPackage(manifest: Record<string, any>, runtime: ConfigYamlRuntimeFields = {}): Record<string, string> {
+  const metadata = manifest.metadata ?? {};
+  const spec = manifest.spec ?? {};
+  const directory = spec.directory ?? {};
+  const { removedFromEditor: _removed, ...baseConfig } = (spec.config && typeof spec.config === 'object' && !Array.isArray(spec.config)) ? spec.config : {} as Record<string, unknown>;
+  const defined = (entries: Record<string, unknown>) => Object.fromEntries(Object.entries(entries).filter(([, value]) => value !== undefined));
+  const config = {
+    ...baseConfig,
+    ...defined({
+      name:          metadata.title,
+      description:   metadata.description ?? '',
+      version:       metadata.version,
+      enabled:       spec.enabled,
+      agentAwareness: spec.agentAwareness,
+      provider:      spec.provider,
+      model:         spec.model,
+      modelSlot:     runtime.modelSlot ?? spec.modelSlot,
+      modelChoice:   spec.modelChoice,
+      models:        spec.models,
+      runLocation:   runtime.runLocation ?? spec.runLocation,
+      tools:         spec.tools ?? [],
+      skills:        spec.skills ?? [],
+      routines:      spec.routines ?? [],
+      whenToCall:    directory.whenToCall ?? '',
+      whenNotToCall: directory.whenNotToCall ?? '',
+      send:          directory.send ?? '',
+      returns:       directory.returns ?? '',
+      costTier:      directory.costTier ?? null,
+      canCall:       directory.canCall ?? [],
+      frontDoor:     directory.frontDoor,
+    }),
+  };
+  const files = configYamlMarkdownFiles(spec.promptFiles, { prompt: runtime.prompt ?? spec.prompt, soul: spec.soul, goals: spec.goals });
+  files['config.yaml'] = yaml.stringify(config);
+  return files;
+}
+
+function legacyDirectoryFields(value: Record<string, any>): Record<string, any> {
+  return Object.fromEntries(['whenToCall', 'whenNotToCall', 'send', 'returns', 'costTier', 'canCall', 'frontDoor']
+    .filter(key => value[key] !== undefined)
+    .map(key => [key, value[key]]));
 }
 
 function parsedAgentPackage(anchor: string, manifest: Record<string, any>) {

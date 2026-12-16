@@ -187,9 +187,10 @@ export function classifyLLMFailure(error: unknown): LLMFailureRecovery {
 
   if (typed instanceof RateLimited) {
     const wait = typed.retryAfterSeconds;
+    const gateWaitActive = (typed as RateLimited & { providerQuotaWaitActive?: boolean }).providerQuotaWaitActive === true;
     return {
       kind:            'rate_limit',
-      retryPrimary:    wait === undefined || wait <= RATE_LIMIT_IMMEDIATE_RETRY_MAX_SECONDS,
+      retryPrimary:    !gateWaitActive && (wait === undefined || wait <= RATE_LIMIT_IMMEDIATE_RETRY_MAX_SECONDS),
       fallbackAllowed: true,
       userMessage:     typed.userMessage,
       ...(wait !== undefined ? { retryAfterSeconds: wait } : {}),

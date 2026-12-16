@@ -69,6 +69,13 @@ describe('Codex always launches with an explicit --model', () => {
     expect(launchedModels(createCodexService('gpt-6.2-sol'))).toEqual({ vm: 'gpt-6.2-sol', container: 'gpt-6.2-sol' });
   });
 
+  // Story: Jonathon can launch GPT-6.3 Astra through both supported Codex transports
+  // Asked: 2026-12-14 · Source: Sulla chat and ACCEPTANCE A4/A7
+  // Catches: a CLI argument change dropping or rewriting the requested model on VM or container launches
+  it('passes GPT-6.3 Astra unchanged to VM and container Codex commands', () => {
+    expect(launchedModels(createCodexService('gpt-6.3-astra'))).toEqual({ vm: 'gpt-6.3-astra', container: 'gpt-6.3-astra' });
+  });
+
   it('logs the default once per service and never for an explicit model', () => {
     // risk: log spam on every turn, or a misleading default notice for a pinned run
     const lines: string[] = [];
