@@ -314,6 +314,17 @@ SELECT c.*,
   FROM composed c;
 CREATE UNIQUE INDEX ON v7mig_plan (id);
 
+-- 5b. A chain whose observation already exists with a live writer's revision but no ledger row for this version
+--     was kept for the writer by a rollback (the writer's revision is its current head): it belongs to the writer
+--     now, so leave it untouched instead of stacking migration revisions under the writer's.
+CREATE TEMP TABLE v7mig_writer_owned ON COMMIT DROP AS
+SELECT p.tail_id
+  FROM v7mig_plan p
+ WHERE p.is_tail
+   AND EXISTS (SELECT 1 FROM multi_domain_observation_revisions r WHERE r.observation_id = p.observation_id AND r.written_by <> 'migration:v7-subject-memory@1')
+   AND NOT EXISTS (SELECT 1 FROM memory_v7_domain_migration_ledger l WHERE l.migration_version = 'v7-subject-memory@1' AND l.observation_id = p.observation_id);
+DELETE FROM v7mig_plan p USING v7mig_writer_owned w WHERE p.tail_id = w.tail_id;
+
 -- 6. Refuse to mix versions of the source: an existing ledger for this version must match the plan exactly.
 DO $guard$
 BEGIN
@@ -366,6 +377,7 @@ WITH ins AS (
   SELECT p.evidence_id, p.observation_id, p.revision_id, p.level, p.basis, 'v7:' || p.id, 'v7:' || p.id,
          p.worker, NULL, 0, 0, p.evidence, 'migration:v7-subject-memory@1', to_timestamp(p.ts / 1000.0)
     FROM v7mig_plan p
+   WHERE EXISTS (SELECT 1 FROM multi_domain_observation_revisions r WHERE r.revision_id = p.revision_id AND r.written_by = 'migration:v7-subject-memory@1')
   ON CONFLICT DO NOTHING
   RETURNING 1
 ) INSERT INTO v7mig_counts SELECT 3, 'evidence_inserted', count(*) FROM ins;
@@ -377,10 +389,12 @@ WITH ins AS (
   SELECT 'v7-subject-memory@1', p.id, p.tail_id, p.v7_state, p.obs_domain, p.classification, p.ambiguity_reason,
          p.observation_id, p.revision_id, p.evidence_id
     FROM v7mig_plan p
+   WHERE EXISTS (SELECT 1 FROM multi_domain_observation_revisions r WHERE r.revision_id = p.revision_id AND r.written_by = 'migration:v7-subject-memory@1')
   ON CONFLICT DO NOTHING
   RETURNING 1
 ) INSERT INTO v7mig_counts SELECT 4, 'ledger_rows_inserted', count(*) FROM ins;
 
+INSERT INTO v7mig_counts SELECT 5, 'chains_left_to_writers', count(*) FROM v7mig_writer_owned;
 INSERT INTO v7mig_counts SELECT 10, 'v7_items_planned', count(*) FROM v7mig_plan;
 INSERT INTO v7mig_counts SELECT 11, 'observations_planned', count(*) FROM v7mig_plan WHERE is_tail;
 INSERT INTO v7mig_counts

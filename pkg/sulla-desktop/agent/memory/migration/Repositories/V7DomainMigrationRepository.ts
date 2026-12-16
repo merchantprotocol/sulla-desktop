@@ -5,7 +5,7 @@
 import type { PoolClient, QueryResult } from 'pg';
 
 import { postgresClient, type PostgresTransactionOptions } from '../../../database/PostgresClient';
-import { V7DomainMigrationSql } from './V7DomainMigrationSql';
+import { V7DomainMigrationSql, type V7DomainMigrationSqlRenderer } from './V7DomainMigrationSql';
 
 /** The transaction surface this repository needs from PostgresClient. */
 export interface V7DomainMigrationDatabase {
@@ -24,7 +24,7 @@ export interface V7DomainMigrationMetric {
 export class V7DomainMigrationRepository {
   constructor(
     private readonly database: V7DomainMigrationDatabase = postgresClient,
-    private readonly sql: V7DomainMigrationSql = new V7DomainMigrationSql(),
+    private readonly sql: V7DomainMigrationSqlRenderer = new V7DomainMigrationSql(),
   ) {}
 
   async run(): Promise<V7DomainMigrationMetric[]> {
