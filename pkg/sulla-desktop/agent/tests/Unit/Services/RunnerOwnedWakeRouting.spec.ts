@@ -93,6 +93,22 @@ describe('input for a manager whose runner owns the thread but has no waiter yet
     expect(instance.dispatchToAgent).not.toHaveBeenCalled();
   });
 
+  // Story: a restart-recovery turn must not be injected into a runner that is going down with the app
+  it('defers a runtime_restart_recovery turn while the runner claim is still held, injecting nothing', async() => {
+    // risk: the recovery prompt lands in the dying runner, is lost with it, and the restarted task never resumes
+    const state = ownThreadInGap();
+    state.metadata.runtimeInterrupted = true;
+    const { instance, injected } = service();
+    vi.spyOn(parkedAgentRehydrator, 'terminalDelegatedTask').mockRejectedValue(new Error('reached fresh-launch path'));
+
+    const receipt = await instance.executeReadyTurn(CHANNEL, 'sulla-desktop', 'resume after restart', THREAD, undefined, 'coding-manager', 'system',
+      { source: 'runtime_restart_recovery', delegatedJobId: 'job-1', delegatedTaskIndex: 0 }).then((r: string) => r, (e: Error) => e.message);
+
+    expect(receipt).toBe('deferred');
+    expect(injected, 'nothing may be injected into the dying runner').toHaveLength(0);
+    expect(instance.dispatchToAgent).not.toHaveBeenCalled();
+  });
+
   // Story 2: a heartbeat is deferred, not dropped and not allowed to wake or launch anything
   it('defers a heartbeat for a runner-owned thread instead of launching or waking', async() => {
     // risk: a heartbeat starts a second copy, or wakes the runner (wake bursts)
