@@ -25,7 +25,7 @@ import { AgentAwarenessPolicy } from '../services/AgentAwarenessPolicy';
 import { stageImagePaths, type ImageStager } from './providerImageStaging';
 import { providerSessionStore } from './providerSessionStore';
 import { bindCodexMcpSession, buildCodexMcpOverrides, CODEX_MCP_TOKEN_ENV } from './codexMcpConfig';
-import { currentAgentContainerRuntime } from '../services/AgentContainerRuntimeRegistry';
+import { agentContainerOwnershipGuard, currentAgentContainerRuntime } from '../services/AgentContainerRuntimeRegistry';
 import { providerBridgeActivity } from '../../vault-broker/ProviderBridgeActivity';
 import { LONG_TOOL_CEILING_MS, RunLivenessClock, type RunToolInFlight } from '../services/RunLivenessClock';
 import { CliStallEvidenceRecorder, durableCliStallEvidenceWriter, type CliStallEvidenceWriter } from '../services/CliStallEvidenceRecorder';
@@ -804,6 +804,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     } else {
       firstRunTrace('codex', 'credentials resolved', { source: 'vault-bridge', runtime: initialTransportContext.runtime });
     }
+    agentContainerOwnershipGuard.assertOwns(options.state, currentAgentContainerRuntime());
     const providerBridgePodId = currentAgentContainerRuntime()?.podId ?? executionAuth?.podId;
     options.onVaultPodId?.(providerBridgePodId);
     mark('executionAuth');

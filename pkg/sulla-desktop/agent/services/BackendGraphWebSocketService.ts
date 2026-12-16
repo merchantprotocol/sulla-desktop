@@ -15,6 +15,7 @@ import { CompletionKey } from '../app/Services/CompletionKey';
 import { InputProducerId } from '../types/InputProducerId';
 import { DelegatedCompletionHandoff } from '../app/Services/DelegatedCompletionHandoff';
 import { acquireWhenReady, executeWithContainerLifecycleRecovery } from './ContainerLifecycleRecovery';
+import { AmbientAgentScope } from './AmbientAgentScope';
 import { applyThreadAgentRoute, resolveDefaultRouteAgent, SULLA_DESKTOP_CHANNEL_ID, type RoutableAgent } from './ChatAgentRouting';
 import { LocalA2aAgentIdentity } from './LocalA2aAgentIdentity';
 import { A2aVisibleThreadRepository, DefaultSullaChatThreadRecorder, HumanTurnSequence, type ObservedChatTurn } from './A2aVisibleDmThread';
@@ -3544,6 +3545,10 @@ export class BackendGraphWebSocketService {
   }
 
   private dispatchToAgent(channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>, decisionInputs?: DecisionAnswerDeliveryInput[], relayController?: AbortController, heartbeat?: ChatHeartbeatDeliveryOptions, onGraphStart?: () => void, onCompletionWakeHandedOff?: (entries: PendingCompletion[]) => void, onCompletionWakeAcknowledged?: (entries: PendingCompletion[]) => void): Promise<AgentInboxDeliveryReceipt> {
+    // Never run another conversation's turn inside the caller's container/transport scope.
+    if (AmbientAgentScope.active()) {
+      return AmbientAgentScope.exit(() => (this.dispatchToAgent as (...a: unknown[]) => Promise<AgentInboxDeliveryReceipt>).apply(this, arguments as unknown as unknown[]));
+    }
     const threadId = threadIdFromMsg || nextThreadId();
     const key = this.abortKey(channelId, threadId);
     const controller = relayController ?? new AbortController();

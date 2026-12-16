@@ -16,10 +16,12 @@ export class ContainerExecutionContextFactory {
   constructor(
     private readonly runtime: () => AgentContainerRuntimeBinding | undefined = () => currentAgentContainerRuntime(),
     private readonly toolPolicy = new AgentDefinitionToolPolicy(),
+    private readonly ownership = agentContainerOwnershipGuard,
   ) {}
   create(state: BaseThreadState, ttlMs: number, binding?: AgentContainerRuntimeBinding): ToolExecutionContext | undefined {
     const runtime = binding ?? this.runtime();
     if (!runtime) return undefined;
+    this.ownership.assertOwns(state, runtime);
     const now = Math.floor(Date.now() / 1000);
     return {
       v: 1, iss: 'sulla-desktop', aud: 'sulla-tools', sub: runtime.subject,
@@ -30,6 +32,29 @@ export class ContainerExecutionContextFactory {
     };
   }
 }
+
+/** A provider turn for one graph state found another conversation's container runtime ambient. */
+export class AgentContainerOwnershipError extends Error {
+  constructor(readonly detail: { stateThreadId?: string; runtimeThreadId?: string; runtimeJobId?: string; podId?: string }) {
+    super(`Agent turn for thread ${ detail.stateThreadId } refused: ambient container runtime belongs to thread ${ detail.runtimeThreadId } (job ${ detail.runtimeJobId })`);
+    this.name = 'AgentContainerOwnershipError';
+  }
+}
+
+/** Fail-closed check that a container runtime belongs to the graph state that wants to use it. */
+export class AgentContainerOwnershipGuard {
+  constructor(private readonly onMismatch: (error: AgentContainerOwnershipError) => void = error => console.error(`[AgentContainerIsolation] ${ error.message }`)) {}
+  assertOwns(state: BaseThreadState | undefined, runtime: AgentContainerRuntimeBinding | undefined): void {
+    if (!state || !runtime) return;
+    const meta = (state.metadata ?? {}) as { threadId?: unknown };
+    const stateThreadId = typeof meta.threadId === 'string' && meta.threadId ? meta.threadId : undefined;
+    if (!stateThreadId || !runtime.threadId || stateThreadId === runtime.threadId) return;
+    const error = new AgentContainerOwnershipError({ stateThreadId, runtimeThreadId: runtime.threadId, runtimeJobId: runtime.jobId, podId: runtime.podId });
+    try { this.onMismatch(error) } catch { /* logging must never mask the refusal */ }
+    throw error;
+  }
+}
+export const agentContainerOwnershipGuard = new AgentContainerOwnershipGuard();
 
 export interface AgentContainerRuntimeBinding {
   podId: string;
