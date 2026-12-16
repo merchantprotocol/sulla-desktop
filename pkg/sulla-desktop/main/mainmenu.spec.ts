@@ -75,6 +75,7 @@ vi.mock('electron', () => {
       close: vi.fn(),
     };
     setBounds = vi.fn();
+    setVisible = vi.fn();
     setBackgroundColor = vi.fn();
   }
   const ipcMain = { on: vi.fn(), handle: vi.fn() };
@@ -276,7 +277,7 @@ describe('Cmd+R / Cmd+Shift+R target', () => {
       once: vi.fn(),
       contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
     });
-    Object.assign(win.webContents, { send: vi.fn() });
+    Object.assign(win.webContents, { send: vi.fn(), on: vi.fn() });
     instance.activate(win, 'crashed-chat', 'main', bounds, { id: 'crashed-chat', mode: 'chat' });
     const tab = instance.tabs.get('crashed-chat');
 

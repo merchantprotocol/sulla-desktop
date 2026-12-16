@@ -13,9 +13,15 @@ import type { BrokerStreamSink, PreparedBrokerRequest } from './LocalAuthorityTy
 import { LocalVaultError } from './LocalVaultError.js';
 import { BrokerHttpBody } from './BrokerHttpBody.js';
 import { BrokerResponseStreamRelay } from './BrokerResponseStreamRelay.js';
+import type { BrokerDispatchAttempt } from './BrokerPreDispatchStaleRecovery.js';
 
-/** Sends prepared requests and relays each upstream response without inspecting or rewriting it. */
+/** Sends prepared requests and relays upstream streams without trusting provider-supplied Vault control headers. */
 export class BrokerStreamSender {
+  private readonly reservedVaultErrorResponseHeaders: ReadonlySet<string> = new Set([
+    'x-sulla-vault-error',
+    'x-sulla-vault-error-reason',
+  ]);
+
   constructor(
     private readonly host: LocalAuthorityHost,
     private readonly responseRelay = new BrokerResponseStreamRelay(),
@@ -28,6 +34,7 @@ export class BrokerStreamSender {
     timeline?: CallTimeline,
     requestBody?: IncomingMessage,
     signal?: AbortSignal,
+    attempt?: BrokerDispatchAttempt,
   ): Promise<void> {
     const method = input.method.toUpperCase();
     const blockedRequestHeaders = new Set(['host', 'content-length', 'connection', 'transfer-encoding', 'cookie', 'x-sulla-git-request-id']);
@@ -71,7 +78,9 @@ export class BrokerStreamSender {
         if (settled) return;
         const failure = safeFailure(error);
         settle(failure);
-        timeline?.fail(failure);
+        // A pre-dispatch stale failure may be recovered by the caller's single
+        // re-prepare; the caller records it on the timeline if it is not.
+        if (!attempt?.failedBeforeDispatch(failure)) timeline?.fail(failure);
         abortController.abort();
         if (outputStarted && !aborted) sink.destroy(failure);
         if (response && !response.destroyed) response.destroy(failure);
@@ -102,6 +111,7 @@ export class BrokerStreamSender {
         failureMessage: 'Broker upstream stream failed',
         timeline,
         signal: abortController.signal,
+        beforeAttempt: this.guardBeforeAttempt(prepared, attempt),
       }, {
         canRetry: () => !aborted && !started && !requestBody,
         onRequest: request => {
@@ -117,6 +127,9 @@ export class BrokerStreamSender {
           }
           const outputHeaders: Record<string, string | string[]> = {};
           for (const [name, value] of Object.entries(response.headers)) {
+            // Vault's error markers carry trusted pre-dispatch admission results;
+            // an upstream provider cannot assert them for a dispatched request.
+            if (this.reservedVaultErrorResponseHeaders.has(name.toLowerCase())) continue;
             if (typeof value === 'string' || Array.isArray(value)) outputHeaders[name] = value;
           }
           timeline?.setStatus(response.statusCode ?? 502);
@@ -127,7 +140,12 @@ export class BrokerStreamSender {
             status: response.statusCode ?? 502,
             headers: outputHeaders,
             signal: abortController.signal,
-            beforeFinish: () => this.host.requireGeneration(prepared.generation),
+            beforeStart: () => this.host.parts.brokerRequests.assertPreparedCredentialAuthorityAndProfileCurrent(prepared),
+            beforeChunk: () => this.host.parts.brokerRequests.assertPreparedCredentialAuthorityAndProfileCurrent(prepared),
+            beforeFinish: () => {
+              this.host.requireGeneration(prepared.generation);
+              this.host.parts.brokerRequests.assertPreparedCredentialAuthorityAndProfileCurrent(prepared);
+            },
             onStarted: () => { outputStarted = true; },
           }).then(() => {
             this.host.inFlight.delete(request);
@@ -141,4 +159,8 @@ export class BrokerStreamSender {
     });
   }
 
+  private guardBeforeAttempt(prepared: PreparedBrokerRequest, attempt: BrokerDispatchAttempt | undefined): () => void {
+    const check = () => this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared);
+    return attempt ? attempt.guardBeforeAttempt(check) : check;
+  }
 }

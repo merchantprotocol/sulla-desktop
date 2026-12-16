@@ -32,6 +32,8 @@
         :request="shelfRequest"
         @close="shelfRequest = null"
       />
+      <!-- While the backend boots, say so above the message box; drafts stay editable. -->
+      <ChatStartingStrip :message="backendWaitMessage" :reason="backendWaitReason" :hint="backendWaitHint" />
       <!-- The status line above the message box: the agents' live actions. It also drives the tab dots. -->
       <div class="composer-up-row">
         <div class="dock-status">
@@ -215,7 +217,8 @@
             <ComposerSend
               :running="remoteChat.remote.value ? remoteChat.running.value : controller.isRunning.value"
               :can-send="canSendDraft"
-              :continuable="canContinueFromSend"
+              :continuable="backendReady && canContinueFromSend"
+              :blocked-title="backendWaitMessage"
               @send="onSend(draft)"
             />
           </div>
@@ -237,6 +240,7 @@ import ComposerAttach     from './ComposerAttach.vue';
 import ComposerInput      from './ComposerInput.vue';
 import ComposerMic        from './ComposerMic.vue';
 import ComposerSend       from './ComposerSend.vue';
+import ChatStartingStrip  from './ChatStartingStrip.vue';
 import ComposerVoicePanel from './ComposerVoicePanel.vue';
 import { ComposerGlow }    from './ComposerGlow';
 import EnvironmentPicker from './EnvironmentPicker.vue';
@@ -265,6 +269,7 @@ import { canContinue } from '../../models/RunState';
 import { AttachmentService } from '../../services/AttachmentService';
 import { VoiceSessionAdapter } from '../../services/VoiceSessionAdapter';
 import { ChatStallTraceClient } from '../../services/ChatStallTraceClient';
+import { CHAT_BACKEND_READINESS_KEY } from '../../services/ChatBackendReadiness';
 import { RemoteChatSession, type RemoteChatTransport, type RemoteDevice, type RemoteModel } from '../../services/RemoteChatSession';
 import { PENDING_THREAD_RESTORE } from '../../services/ThreadDbRestore';
 import { useBrowserTabs } from '@pkg/composables/useBrowserTabs';
@@ -293,6 +298,8 @@ const draft        = ref('');
 const { createTab } = useBrowserTabs();
 const activityContext = inject<{ tabId?: string; backendThreadId?: Ref<string | undefined> }>('chat:activity-context', {});
 const threadActivity = inject(THREAD_AGENT_ACTIVITY_KEY, null);
+// Absent outside ChatPage (no provider): treat the backend as ready, as before.
+const backendReadiness = inject(CHAT_BACKEND_READINESS_KEY, null);
 const statusThreadId = computed(() => activityContext.backendThreadId?.value);
 const statusCheckIns = computed(() => threadActivity?.checkIns.value ?? []);
 const remoteTransport: RemoteChatTransport = {
@@ -308,6 +315,12 @@ const remoteTransport: RemoteChatTransport = {
 const remoteChat = new RemoteChatSession(controller, remoteTransport, text => {
   if (draft.value.trim() === text) draft.value = '';
 }, () => tabActive?.value !== false, inject(PENDING_THREAD_RESTORE, null));
+// A remote-device chat runs on that device, so local boot never holds it.
+const backendGated = computed(() => !!backendReadiness && !remoteChat.remote.value);
+const backendReady = computed(() => !backendGated.value || (backendReadiness?.ready.value ?? true));
+const backendWaitReason = computed(() => backendGated.value ? (backendReadiness?.reason.value ?? null) : null);
+const backendWaitMessage = computed(() => backendGated.value ? (backendReadiness?.message.value ?? '') : '');
+const backendWaitHint = computed(() => backendGated.value ? (backendReadiness?.hint.value ?? '') : '');
 const statusRunActive = computed(() => remoteChat.remote.value ? remoteChat.running.value : controller.isRunning.value);
 // The status line, glow and typing bubble share one rule: this chat's own turn or any working sub-agent.
 const isRunActive = computed(() => ComposerGlow.isRunning(statusRunActive.value, threadActivity?.projection.value.agents ?? []));
@@ -489,7 +502,8 @@ const placeholder = computed(() => {
     : 'Ask Sulla anything…';
 });
 
-const canSendDraft = computed(() => !filesImporting.value && (remoteChat.remote.value
+// Drafts stay editable while the backend boots; only sending waits for it.
+const canSendDraft = computed(() => backendReady.value && !filesImporting.value && (remoteChat.remote.value
   ? !!draft.value.trim() && !controller.staged.value.length && !useCases.intent.value && !replyTo.value && remoteChat.canSend()
   : (draft.value.trim().length > 0 || controller.staged.value.length > 0 || !!useCases.intent.value)));
 // Unsent composer state lives only in this renderer. Hidden-tab release reads this
@@ -653,6 +667,8 @@ function onSend(text: string): void {
   // An import is not an attachment until Files returns a durable identity.
   // Holding send here prevents a draft from racing ahead without the file.
   if (filesImporting.value) return;
+  // Enter reaches here without the Send button: hold it too until the backend is ready.
+  if (!backendReady.value) return;
   const trimmed = text.trim();
   if (remoteChat.remote.value) {
     if (controller.staged.value.length || useCases.intent.value || replyTo.value) {

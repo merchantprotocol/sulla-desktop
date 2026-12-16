@@ -19,6 +19,7 @@ import { DockerBuildCachePruneTask } from './DockerBuildCachePruneTask';
 import { DockerImageRetentionTask } from './DockerImageRetentionTask';
 import { FsTrimTask } from './FsTrimTask';
 import { GitMirrorCacheMaintenanceTask } from './GitMirrorCacheMaintenanceTask';
+import { GuestDataDiskPressureSource } from './GuestDataDiskPressureSource';
 import { GuestLogRotationTask } from './GuestLogRotationTask';
 import { GuestNpmCacheTask } from './GuestNpmCacheTask';
 import { GuestDirectoryJanitor, GuestScriptRunner } from './GuestShellScripts';
@@ -57,7 +58,20 @@ export class VmStorageRetentionRuntimeFactory {
     });
     const state = VmStorageRetentionStateStore.inDirectory(this.userDataPath);
     const runner = new VmStorageRetentionRunner(this.createTasks(), state, this.logger);
-    return { settings, state, scheduler: new VmStorageRetentionScheduler(runner, settings, this.logger) };
+    // The pressure source lets the one existing maintenance timer run sooner at the 80/90/95% tiers.
+    const scheduler = new VmStorageRetentionScheduler(
+      runner,
+      settings,
+      this.logger,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      new GuestDataDiskPressureSource(this.guest),
+    );
+    return { settings, state, scheduler };
   }
 
   /**
