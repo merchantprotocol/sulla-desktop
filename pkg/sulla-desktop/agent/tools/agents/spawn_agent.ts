@@ -72,6 +72,8 @@ import { JobLineageRootChatThreadFinder, TabVisibilityResolver, type TabVisibili
 import { resolveAgentIdentity } from '../../utils/agentIdentity';
 import { AgentTaskLastStateSnapshot, AgentTaskWorkspaceInspector } from '../../app/Services/AgentTaskOperationalSnapshot';
 import { AgentJobTerminalErrorFormatter } from '../../app/Services/AgentJobTerminalErrorFormatter';
+import { ContainerWorkspaceSeedRequest } from '../../services/ContainerWorkspaceSeedRequest';
+import { currentAgentContainerRuntime } from '../../services/AgentContainerRuntimeRegistry';
 
 import { effectiveAgentRunLocation } from '@pkg/backend/sullaRuntime/state';
 import Logging from '@pkg/utils/logging';
@@ -235,6 +237,7 @@ export class SpawnAgentWorker extends BaseTool {
     workspaceInspector = new AgentTaskWorkspaceInspector(),
     lastStateSnapshot = new AgentTaskLastStateSnapshot(),
     terminalErrors = new AgentJobTerminalErrorFormatter(),
+    private readonly workspaceSeedRequest = new ContainerWorkspaceSeedRequest(currentAgentContainerRuntime),
   ) {
     super();
     this.workspaceInspector = workspaceInspector;
@@ -512,12 +515,23 @@ export class SpawnAgentWorker extends BaseTool {
       plans.push({ decision, routable });
 
       // A downgraded tab runs hidden, so it still needs a real agent selector.
-      if (decision.visibility === 'hidden' && selector && !await agentDefinitionService.findBySlug(selector)) {
+      const definition = decision.visibility === 'hidden' && selector ? await agentDefinitionService.findBySlug(selector) : undefined;
+      if (decision.visibility === 'hidden' && selector && !definition) {
         await this.rejectTasks([tasks[i]], `unknown agent "${ selector }"`);
         return {
           successBoolean: false,
           responseString: `Task at index ${ i } references agent "${ selector }" but no enabled agent definition exists. Use a valid agentId (or omit it to use the default agent).`,
         };
+      }
+
+      // Refuse an unusable container seed before any worker container is created.
+      if (tasks[i].workspacePath !== undefined &&
+        effectiveAgentRunLocation(String(tasks[i].runLocation ?? definition?.run_location ?? DEFAULT_AGENT_RUN_LOCATION)) === 'container') {
+        const seedProblem = this.workspaceSeedRequest.problem(tasks[i].workspacePath);
+        if (seedProblem) {
+          await this.rejectTasks([tasks[i]], seedProblem);
+          return { successBoolean: false, responseString: `Task at index ${ i }: ${ seedProblem }` };
+        }
       }
     }
 

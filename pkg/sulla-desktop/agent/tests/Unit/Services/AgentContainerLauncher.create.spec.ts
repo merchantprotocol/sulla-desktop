@@ -66,20 +66,30 @@ describe('retained worker cleanup', () => {
     expect(runtime.remove).not.toHaveBeenCalled();
   });
 
-  // This branch deliberately changed the contract: cleanup used to start then stop a Created container to give it a
-  // FinishedAt. A Created container may have been refused by mount verification, so it must never be started; the
-  // prune inventory ages a never-started container from its Created time instead (AgentContainerInventory).
-  it('never starts a created container during startup-failure cleanup and leaves it for created-time pruning', async() => {
-    // risk: cleanup starts a container whose mounts were refused, running it with unverified VM storage
+  // Contract change (PR #3912 review S3): cleanup used to leave a never-started Created container for created-time
+  // pruning. It never ran, so its writable layer is empty; startup-failure cleanup now removes it without starting it.
+  it('removes a never-started created container during startup-failure cleanup without ever starting it', async() => {
+    // risk: storage leak — a refused launch leaves a Created container for 24 h; and cleanup must never run unverified mounts
     const runtime = {
-      inspect: vi.fn().mockResolvedValue({ Id: oldId, State: { Running: false, Status: 'created' } }),
+      inspect: vi.fn().mockResolvedValue({ Id: oldId, State: { Running: false, Status: 'created', StartedAt: '0001-01-01T00:00:00Z' } }),
       start: vi.fn().mockResolvedValue(undefined),
       stop: vi.fn().mockResolvedValue(undefined),
-      remove: vi.fn(),
+      remove: vi.fn().mockResolvedValue(undefined),
     } as any;
     await removeAgentContainer(runtime, oldId, spec.name, 'startup-failed', 'unit-test');
     expect(runtime.start).not.toHaveBeenCalled();
     expect(runtime.stop).not.toHaveBeenCalled();
+    expect(runtime.remove).toHaveBeenCalledExactlyOnceWith(oldId, true);
+  });
+
+  it('keeps a created container that reports a real start time', async() => {
+    // risk: data loss — a container that did run holds a writable layer that must stay for resume or pruning
+    const runtime = {
+      inspect: vi.fn().mockResolvedValue({ Id: oldId, State: { Running: false, Status: 'created', StartedAt: '2026-12-10T00:00:00Z' } }),
+      start: vi.fn(), stop: vi.fn(), remove: vi.fn(),
+    } as any;
+    await stopAgentContainer(runtime, oldId, spec.name, 'startup-failed', 'unit-test');
+    expect(runtime.start).not.toHaveBeenCalled();
     expect(runtime.remove).not.toHaveBeenCalled();
   });
 

@@ -50,18 +50,29 @@ export class AgentContainerNameGenerator {
   }
 }
 
-/** Resolves only stopped, identity-matched containers that own a local workspace layer. */
+/** Receives the reason a retained container was passed over for a fresh launch. */
+export interface AgentContainerRecoveryLog {
+  warn(message: string): void;
+}
+
+/**
+ * Resolves only stopped, identity-matched containers that own a local workspace layer.
+ * A newest match with an older mount or workspace layout is never started: it is
+ * reported as "no retained workspace" so the caller launches a fresh verified
+ * container, and the old one is left untouched for the 24 h prune.
+ */
 export class AgentContainerWorkspaceRecovery {
   constructor(
     private readonly runtime: ContainerRuntimeDriver,
     private readonly workspaceResolver = new AgentProviderWorkspaceResolver(),
     private readonly workspacePolicy = new AgentContainerWorkspacePolicy(),
+    private readonly log: AgentContainerRecoveryLog = { warn: message => console.warn(message) },
   ) {}
 
   async find(identity: RetainedAgentContainerIdentity): Promise<RetainedAgentContainer | undefined> {
     const entries = await this.runtime.list('com.sulla.workload=agent');
     const candidates: RetainedAgentContainer[] = [];
-    const unsupported: Array<{ details: any }> = [];
+    const unsupported: Array<{ name: string; reason: string; details: any }> = [];
     for (const entry of entries) {
       const listedId = entry.ID ?? entry.Id;
       if (!listedId) continue;
@@ -81,7 +92,7 @@ export class AgentContainerWorkspaceRecovery {
         throw new AgentContainerAlreadyRunningError(name);
       }
       if (labels['com.sulla.workspace-mode'] !== 'container-local-v1') {
-        unsupported.push({ details });
+        unsupported.push({ name, reason: 'legacy workspace mode', details });
         continue;
       }
 
@@ -89,7 +100,7 @@ export class AgentContainerWorkspaceRecovery {
         this.workspacePolicy.assertContainerMounts(details);
       } catch (error) {
         if (!(error instanceof AgentContainerMountCompatibilityError)) throw error;
-        unsupported.push({ details });
+        unsupported.push({ name, reason: error.message, details });
         continue;
       }
 
@@ -97,7 +108,7 @@ export class AgentContainerWorkspaceRecovery {
       try {
         this.workspaceResolver.containerLocalPathFromInventory(workingDir);
       } catch {
-        unsupported.push({ details });
+        unsupported.push({ name, reason: 'working directory is not container-local', details });
         continue;
       }
       const mountedWorkspace = details?.Mounts?.some((mount: any) => {
@@ -105,7 +116,7 @@ export class AgentContainerWorkspaceRecovery {
         return destination === workingDir || workingDir.startsWith(`${ destination }/`) || destination.startsWith(`${ workingDir }/`);
       });
       if (mountedWorkspace) {
-        unsupported.push({ details });
+        unsupported.push({ name, reason: 'working directory is a mount', details });
         continue;
       }
 
@@ -119,7 +130,9 @@ export class AgentContainerWorkspaceRecovery {
       .sort((left, right) => String(right.details?.Created ?? '').localeCompare(String(left.details?.Created ?? '')))[0];
     const newestUnsupported = unsupported.sort((left, right) => String(right.details?.Created ?? '').localeCompare(String(left.details?.Created ?? '')))[0];
     if (newestUnsupported && (!retained || String(newestUnsupported.details?.Created ?? '') >= String(retained.details?.Created ?? ''))) {
-      throw new AgentContainerMountCompatibilityError('/workspace', 'the newest matching retained container uses an unsupported mount or workspace layout; it remains untouched');
+      this.log.warn(`[AgentContainer] Retained container ${ newestUnsupported.name } uses an unsupported layout (${ newestUnsupported.reason }); `
+        + 'leaving it untouched for pruning and starting a fresh container');
+      return undefined;
     }
     return retained;
   }
