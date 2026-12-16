@@ -217,7 +217,7 @@ function getStartupProgressHub() {
 const k8smanager = newK8sManager();
 guestMemoryReaderHolder.set(new GuestMemoryReader({
   runtimeBinary: paths.sullaRuntime,
-  backendStarted: () => k8smanager.state === State.STARTED,
+  backendState: () => k8smanager.state,
   runtimePid: getOwnedRuntimePid,
 }));
 configureRemoteSupportRuntime(k8smanager);
