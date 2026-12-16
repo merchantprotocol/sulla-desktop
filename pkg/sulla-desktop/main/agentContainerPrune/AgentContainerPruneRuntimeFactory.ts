@@ -25,8 +25,15 @@ import {
   type StatfsReader,
   type GuestRuntimeCommandPort,
 } from './AgentContainerPruneDiskUsageProbe';
-import { AgentContainerPruneConfig, AGENT_CONTAINER_PRUNE_LOCK_FILE, AGENT_CONTAINER_PRUNE_RESULT_FILE } from './AgentContainerPruneConfig';
+import {
+  AgentContainerPruneConfig,
+  AGENT_CONTAINER_PRUNE_LOCK_FILE,
+  AGENT_CONTAINER_PRUNE_RESULT_FILE,
+  DEFAULT_AGENT_CONTAINER_LOW_DISK_TARGET_FREE_BYTES,
+  DEFAULT_AGENT_CONTAINER_LOW_DISK_TRIGGER_FREE_BYTES,
+} from './AgentContainerPruneConfig';
 import { AgentContainerPruneEligibilityPolicy } from './AgentContainerPruneEligibilityPolicy';
+import { AgentContainerPruneLowDiskCheck } from './AgentContainerPruneLowDiskCheck';
 import {
   DurableAgentContainerJobRegistry,
   AgentContainerPruneLastResultStore,
@@ -114,7 +121,7 @@ export class AgentContainerPruneRuntimeFactory {
   ) {
     const settings: AgentContainerLifecycleSettings = lifecycle ?? {
       enabled: false, idleRetentionMs: config.retentionMs,
-      lowDiskTriggerFreeBytes: 10 * 1024 ** 3, lowDiskTargetFreeBytes: 15 * 1024 ** 3,
+      lowDiskTriggerFreeBytes: DEFAULT_AGENT_CONTAINER_LOW_DISK_TRIGGER_FREE_BYTES, lowDiskTargetFreeBytes: DEFAULT_AGENT_CONTAINER_LOW_DISK_TARGET_FREE_BYTES,
     };
 
     return {
@@ -160,6 +167,16 @@ export class AgentContainerPruneRuntimeFactory {
       undefined,
       undefined,
       () => getWakeAdmission().maintenanceDeferral(),
+      { check: this.createLowDiskCheck() },
     );
+  }
+
+  /** Same VM free-space source and storage.lowDisk.* thresholds the pruner uses for low-disk mode. */
+  private createLowDiskCheck(): AgentContainerPruneLowDiskCheck {
+    const guest: GuestRuntimeCommandPort = { run: args => this.guestCommand(args) };
+    const vmProbe = new VmAgentContainerDiskUsageProbe(guest, new DataDiskHealthService(new GuestVmExecutorAdapter(this.guestCommand)));
+    const macProbe = new MacDataVolumeDiskUsageProbe(() => this.userDataPath, this.readStatfs);
+
+    return new AgentContainerPruneLowDiskCheck(new AgentContainerDiskUsageProbe(vmProbe, macProbe), this.pruneSettings);
   }
 }
