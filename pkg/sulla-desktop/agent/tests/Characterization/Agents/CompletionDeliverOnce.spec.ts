@@ -83,6 +83,9 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
     (instance as any).dispatchedRuns = new Set();
     // Class-field initializers skipped by Object.create; the run path reads both.
     (instance as any).activeCompletionConsumptions = new Map();
+    (instance as any).completionWakeFlights = new Map();
+    (instance as any).completionWakeSettlements = new Set();
+    (instance as any).messageWakeAttempts = new Map();
     (instance as any).recoveryAbort = new AbortController();
     // Constructor-assigned collaborators the dispatch path reads (same seeds as ParkedManagerInProcessWake).
     (instance as any).chatRunLoopGuard = new ChatRunLoopGuard();
@@ -154,6 +157,11 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
 
     const instance = bareInstance();
     const dispatchSpy = vi.spyOn(instance as any, 'dispatchToAgent');
+    // Only the delivery that owns the inbox claim may hand a failed result back,
+    // so claim it exactly as handleCompletionWake does before dispatching.
+    inbox.enqueueAgentCompletion(channelId, threadId, entry);
+    const claimed = inbox.takeAgentCompletions(channelId, threadId);
+    expect(claimed).toHaveLength(1);
     // Stand-in for handleCompletionWake: the backed-off retry re-enters through the idle dispatcher.
     inbox.registerCompletionIdleDispatcher((channel, thread) => {
       const entries = inbox.takeAgentCompletions(channel, thread);
@@ -161,8 +169,8 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
         source: 'sub_agent_completion', completionEntries: entries,
       });
     });
-    await (instance as any).dispatchToAgent(channelId, 'sulla-desktop', inbox.formatCompletionBatch([entry]), threadId, undefined, 'coding-manager', 'system', {
-      source: 'sub_agent_completion', completionEntries: [entry],
+    await (instance as any).dispatchToAgent(channelId, 'sulla-desktop', inbox.formatCompletionBatch(claimed), threadId, undefined, 'coding-manager', 'system', {
+      source: 'sub_agent_completion', completionEntries: claimed,
     });
     expect(calls).toBe(1); // no immediate re-run of the failing turn
 
