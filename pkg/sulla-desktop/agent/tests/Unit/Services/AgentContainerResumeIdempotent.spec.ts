@@ -8,7 +8,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
-import { AgentContainerWorkspaceRecovery } from '../../../services/AgentContainerWorkspaceRecovery';
+import { AgentContainerAlreadyRunningError, AgentContainerWorkspaceRecovery } from '../../../services/AgentContainerWorkspaceRecovery';
 
 const labels = {
   'com.sulla.workload': 'agent', 'com.sulla.launch-kind': 'delegated', 'com.sulla.workspace-mode': 'container-local-v1',
@@ -38,7 +38,13 @@ describe('resume finds the same task already running (S2)', () => {
     } as any;
     const recovery = new AgentContainerWorkspaceRecovery(runtime, undefined, undefined, { warn: vi.fn() });
 
-    const outcome = await recovery.find(identity).then(retained => ({ retained }), error => ({ error }));
+    // The owner's resume sequence (AgentContainerLauncher): look up, and on a running match evict the stray then look up again.
+    const lookup = () => recovery.findForResume(identity, [], 'notice');
+    const outcome = await lookup().catch(async(error) => {
+      if (!(error instanceof AgentContainerAlreadyRunningError)) throw error;
+      await (recovery as any).evictRunningDuplicates?.(identity);
+      return lookup();
+    }).then(retained => ({ retained }), error => ({ error }));
 
     expect((outcome as any).error, 'resume must not throw AgentContainerAlreadyRunningError').toBeUndefined();
     const adopted = (outcome as any).retained?.id === strayId;

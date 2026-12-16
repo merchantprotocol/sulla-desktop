@@ -6,10 +6,12 @@
 // Asked: 2026-12-16 · Source: Coding Manager brief for epic/manager-double-resume (PR #4022), orchestrator message (suspected lost wake)
 // Catches: the stillActionable check dropping a wake latched for a completion that is in the transcript but not yet a steer.
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { AgentJobLifecycleService } from '../../../services/AgentJobLifecycleService';
 import { DelegatedPendingInputProbe } from '../../../services/DelegatedPendingInputProbe';
+
+vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
 
 const THREAD = 'thread-latch';
 const service = () => new AgentJobLifecycleService({ openChildrenForThread: async() => 1 }, () => {}, () => {});
