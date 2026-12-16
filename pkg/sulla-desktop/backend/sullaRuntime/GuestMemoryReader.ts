@@ -6,6 +6,8 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import path from 'node:path';
 
+import { State } from '@pkg/backend/backend';
+
 export interface GuestMemoryScalars {
   totalBytes: number;
   availableBytes: number;
@@ -34,7 +36,7 @@ export type HostProcessMemoryReadResult = { status: 'available'; processes: Host
 
 /**
  * One bounded wake-memory observation. `guestMemory` is an explicit unavailable
- * result unless the backend is STARTED and Desktop owns a live runtime PID;
+ * result unless the backend is running and Desktop owns a live runtime PID;
  * `hostTopProcesses` is independently available on Darwin.
  */
 export interface WakeMemorySnapshot {
@@ -45,8 +47,8 @@ export interface WakeMemorySnapshot {
 export interface GuestMemoryReaderOptions {
   /** Absolute path to the bundled `sulla-runtime` executable. */
   runtimeBinary: string;
-  /** Returns true only while the backend state is exactly State.STARTED. */
-  backendStarted: () => boolean;
+  /** Current backend state; see `RUNNING_STATES` for the ones that can be probed. */
+  backendState: () => State;
   /** Returns the PID of the foreground runtime process owned by Desktop. */
   runtimePid: () => number | null;
   platform?: NodeJS.Platform;
@@ -71,6 +73,13 @@ interface CachedGuestMemory {
  * and reaps the bounded subprocesses.
  */
 export class GuestMemoryReader {
+  /**
+   * The Sulla runtime reports a healthy, running VM as DISABLED (Kubernetes is
+   * off) and never as STARTED. Requiring STARTED alone makes every reading
+   * unavailable, which blocks all agent starts on "Waiting for memory".
+   */
+  private static readonly RUNNING_STATES: readonly State[] = [State.STARTED, State.DISABLED];
+
   private readonly cacheDurationMs = 2_000;
   private readonly guestTimeoutMs = 1_500;
   private readonly hostTimeoutMs = 2_000;
@@ -166,7 +175,7 @@ export class GuestMemoryReader {
 
     let backendStarted = false;
     try {
-      backendStarted = this.options.backendStarted();
+      backendStarted = this.backendRunning();
     } catch {
       return this.unavailableGuest('backend_state_unavailable');
     }
@@ -209,7 +218,7 @@ export class GuestMemoryReader {
     // while the bounded subprocess was running.
     try {
       if (generation !== this.guestMemoryGeneration) return this.unavailableGuest('stale_generation');
-      if (!this.options.backendStarted()) return this.unavailableGuest('backend_not_started');
+      if (!this.backendRunning()) return this.unavailableGuest('backend_not_started');
       if (this.options.runtimePid() !== runtimePid) return this.unavailableGuest('runtime_changed');
     } catch {
       return this.unavailableGuest('runtime_state_unavailable');
@@ -218,6 +227,10 @@ export class GuestMemoryReader {
     const sampledAt = this.now();
     this.successfulMemory = { runtimePid, sampledAt, memory };
     return { status: 'available', ...memory, ageMs: 0 };
+  }
+
+  private backendRunning(): boolean {
+    return GuestMemoryReader.RUNNING_STATES.includes(this.options.backendState());
   }
 
   private async readHostTopProcesses(signal?: AbortSignal): Promise<HostProcessMemoryReadResult> {
