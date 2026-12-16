@@ -23,7 +23,7 @@ export class AgentContainerStartAdmission {
     onMemoryWaitChange?: (waiting: boolean) => void,
     launch?: { kind: AgentContainerLaunchKind; state: BaseThreadState },
   ): Promise<void> {
-    if (launch && this.priority(launch.kind, launch.state) === 'human') this.admission.onHumanWakeEvidence();
+    const humanLaunch = launch !== undefined && this.priority(launch.kind, launch.state) === 'human';
     let waitingForMemory = false;
     const setWaitingForMemory = (waiting: boolean) => {
       if (waitingForMemory === waiting) return;
@@ -34,6 +34,8 @@ export class AgentContainerStartAdmission {
     try {
       for (;;) {
         if (signal?.aborted) throw this.abortError();
+        // Re-offered every check: the admission releases only a long-stuck dark-wake hold.
+        if (humanLaunch) this.admission.onHumanWakeEvidence();
         const readiness = await this.readiness(signal);
         if (signal?.aborted) throw this.abortError();
         // Readiness also reports power states. Only label the memory-specific

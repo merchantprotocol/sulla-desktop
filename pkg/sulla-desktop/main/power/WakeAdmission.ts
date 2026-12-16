@@ -33,7 +33,11 @@ export class WakeAdmission {
   private readonly memorySampleMaxAgeMs: number;
   private readonly maxLaunchHoldMs: number;
   private readonly probeTimeoutMs: number;
+  /** A dark-wake hold must be at least this old before human launch evidence can release it. */
+  static readonly HUMAN_WAKE_EVIDENCE_MIN_DARK_WAKE_MS = 60_000;
+
   private powerState: WakeAdmissionPowerState = 'awake';
+  private darkWakeSinceMs = Number.NEGATIVE_INFINITY;
   private protectionUntilMs: number;
   private generation = 0;
   private nextSequence = 0;
@@ -90,7 +94,6 @@ export class WakeAdmission {
 
     const priority = request.priority ?? 'automatic';
     if (priority !== 'automatic' && priority !== 'human') return Promise.reject(new TypeError('Unsupported launch priority.'));
-    if (priority === 'human') this.onHumanWakeEvidence();
 
     return new Promise<T>((resolve, reject) => {
       const now = this.readClock();
@@ -163,6 +166,7 @@ export class WakeAdmission {
   }
 
   onDarkWake(): void {
+    if (this.powerState !== 'dark-wake') this.darkWakeSinceMs = this.readClock();
     this.powerState = 'dark-wake';
     this.invalidateMemoryObservation();
     this.clearTimer('wake');
@@ -178,12 +182,16 @@ export class WakeAdmission {
   }
 
   /**
-   * A human-initiated start proves the interactive session is fully awake even when
-   * Electron never delivered resume after a DarkWake/missed resume. Release that
-   * power hold through the resume path; memory floors still apply.
+   * A verified human container launch proves the session is fully awake when Electron
+   * missed resume after a DarkWake. Real DarkWakes last seconds, so only a dark-wake
+   * hold older than humanWakeEvidenceMinDarkWakeMs is released (a retried pre-sleep
+   * launch inside a real DarkWake cannot release the backlog). Never releases a
+   * suspend. Memory floors still apply.
    */
   onHumanWakeEvidence(): void {
-    if (this.powerState !== 'awake') this.onResume();
+    if (this.powerState !== 'dark-wake') return;
+    if (this.readClock() - this.darkWakeSinceMs < WakeAdmission.HUMAN_WAKE_EVIDENCE_MIN_DARK_WAKE_MS) return;
+    this.onResume();
   }
 
   onUnlock(): void {
