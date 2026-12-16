@@ -487,8 +487,8 @@ export class BackendGraphWebSocketService {
     const liveState = GraphRegistry.get(threadId);
     const liveWaiter = agentJobLifecycle.hasLiveWaiter(threadId);
     if (this.hasParentInputRun(channelId, threadId, liveState?.state)) {
-      if (liveWaiter && !liveState) {
-        console.warn(`[BackendGraphWS] Live waiter for thread ${ threadId } has no GraphRegistry state; waking without delivering the message.`);
+      if ((liveWaiter || agentJobLifecycle.isRunnerOwned(threadId)) && !liveState) {
+        console.warn(`[BackendGraphWS] Runner-owned thread ${ threadId } has no GraphRegistry state; waking without delivering the message.`);
         agentJobLifecycle.wake(threadId);
         return false;
       }
@@ -531,9 +531,10 @@ export class BackendGraphWebSocketService {
       return true;
     }
     // The worker can persist its wait just before spawn_agent registers the
-    // in-process waiter. Keep this wake on the same graph: inject now and
-    // latch the wake for waitForWake() to consume once settlement begins.
-    if (delegated && (delegated.state.metadata as any)?.delegatedRunActive) {
+    // in-process waiter (or while it is still stopping its container). Keep
+    // this wake on the same graph: inject now and latch the wake for
+    // waitForWake() to consume once settlement begins.
+    if (delegated && BackendGraphWebSocketService.runnerOwnsThread(threadId, delegated.state)) {
       await this.injectActiveParentInput(channelId, threadId, 'orchestrator',
         this.orchestratorMessageFormatter.format(message, String(messageMeta.jobMessageKind ?? '')),
         { source: 'orchestrator_job_message', inputSource: 'system', ...messageMeta },
@@ -565,8 +566,7 @@ export class BackendGraphWebSocketService {
     } | undefined {
     const graph = GraphRegistry.get(threadId);
     if (!this.hasParentInputRun(channelId, threadId, graph?.state)) return;
-    const releasesWait = agentJobLifecycle.hasLiveWaiter(threadId)
-      || Boolean((graph?.state.metadata as any)?.delegatedRunActive);
+    const releasesWait = BackendGraphWebSocketService.runnerOwnsThread(threadId, graph?.state);
     const injected = this.steerOrchestratorMessageIfBusy(channelId, threadId, message, messageMeta);
     if (releasesWait) {
       return {
@@ -739,7 +739,12 @@ export class BackendGraphWebSocketService {
         agentJobLifecycle.wake(threadId);
         return { disposition: 'woken_now', reason: 'The in-process wait was released; the message remains queued for the next model step.' };
       }
-      if (delegated && (delegated.state.metadata as any)?.delegatedRunActive) {
+      if (!delegated && agentJobLifecycle.isRunnerOwned(threadId)) {
+        console.warn(`[BackendGraphWS] Runner-owned thread ${ threadId } has no GraphRegistry state; latching its wake to read the queued message at its next step.`);
+        agentJobLifecycle.wake(threadId);
+        return { disposition: 'woken_now', reason: 'The in-process wait was released; the message remains queued for the next model step.' };
+      }
+      if (delegated && BackendGraphWebSocketService.runnerOwnsThread(threadId, delegated.state)) {
         await this.injectActiveParentInput(channelId, threadId, 'orchestrator',
           this.orchestratorMessageFormatter.format(message, String(messageMeta.jobMessageKind ?? '')),
           { source: 'orchestrator_job_message', inputSource: 'system', ...messageMeta },
@@ -927,7 +932,27 @@ export class BackendGraphWebSocketService {
   private static hasRuntimeOwner(threadId: string, state = GraphRegistry.get(threadId)?.state): boolean {
     const metadata = state?.metadata as (AgentGraphState['metadata'] & { runtimeRunnerActive?: boolean; delegatedRunActive?: boolean }) | undefined;
     return Boolean(metadata?.runtimeRunnerActive || metadata?.delegatedRunActive)
-      || agentJobLifecycle.hasLiveWaiter(threadId);
+      || agentJobLifecycle.hasLiveWaiter(threadId)
+      || agentJobLifecycle.isRunnerOwned(threadId);
+  }
+
+  /**
+   * True when the in-process spawn_agent runner owns this thread: mid-turn
+   * (delegatedRunActive), parked in waitForWake, or anywhere in between (the
+   * claim covers the container stop/start around a park). Input for such a
+   * thread is injected into its live state and released with wake(); a new
+   * dispatchToAgent turn would launch a second copy of the agent.
+   */
+  private static runnerOwnsThread(threadId: string, state = GraphRegistry.get(threadId)?.state): boolean {
+    return Boolean((state?.metadata as any)?.delegatedRunActive)
+      || agentJobLifecycle.hasLiveWaiter(threadId)
+      || agentJobLifecycle.isRunnerOwned(threadId);
+  }
+
+  /** Owned but between turns (parking, parked or resuming): a wake must release or latch for the runner. */
+  private static runnerIdleOwner(threadId: string, state = GraphRegistry.get(threadId)?.state): boolean {
+    return agentJobLifecycle.hasLiveWaiter(threadId)
+      || (agentJobLifecycle.isRunnerOwned(threadId) && !(state?.metadata as any)?.delegatedRunActive);
   }
 
   private hasActiveRunForThread(threadId: string): boolean {
@@ -973,7 +998,7 @@ export class BackendGraphWebSocketService {
     const graph = GraphRegistry.get(threadId);
     if (!this.hasParentInputRun(channelId, threadId, graph?.state)) return false;
     const liveWaiter = agentJobLifecycle.hasLiveWaiter(threadId);
-    if (liveWaiter && !graph) {
+    if ((liveWaiter || agentJobLifecycle.isRunnerOwned(threadId)) && !graph) {
       agentJobLifecycle.wake(threadId);
       return false;
     }
@@ -981,7 +1006,7 @@ export class BackendGraphWebSocketService {
       this.orchestratorMessageFormatter.format(message, String(messageMeta.jobMessageKind ?? '')),
       { source: 'orchestrator_job_message', inputSource: 'system', ...messageMeta },
       [String(messageMeta.jobMessageId ?? ''), ...(Array.isArray(messageMeta.jobMessageIds) ? messageMeta.jobMessageIds.map(String) : [])]);
-    if (liveWaiter || Boolean((graph?.state.metadata as any)?.delegatedRunActive)) agentJobLifecycle.wake(threadId);
+    if (BackendGraphWebSocketService.runnerOwnsThread(threadId, graph?.state)) agentJobLifecycle.wake(threadId);
     return injected;
   }
 
@@ -1552,7 +1577,8 @@ export class BackendGraphWebSocketService {
 
   private decisionThreadOwned(channel: string, threadId: string): boolean {
     const metadata = GraphRegistry.get(threadId)?.state.metadata as any;
-    return this.hasActiveRun(channel, threadId) || !!metadata?.runtimeRunnerActive || !!metadata?.delegatedRunActive || agentJobLifecycle.hasLiveWaiter(threadId);
+    return this.hasActiveRun(channel, threadId) || !!metadata?.runtimeRunnerActive || !!metadata?.delegatedRunActive || agentJobLifecycle.hasLiveWaiter(threadId)
+      || agentJobLifecycle.isRunnerOwned(threadId);
   }
 
   private async retryDecisionAnswers(): Promise<void> {
@@ -1613,8 +1639,7 @@ export class BackendGraphWebSocketService {
     const threadId = target.threadId || this.inboxThread(target);
     const targetState = threadId ? GraphRegistry.get(threadId)?.state : undefined;
     const activeThreadRun = !!threadId && (this.hasActiveRun(target.channel, threadId)
-      || Boolean((targetState?.metadata as any)?.delegatedRunActive)
-      || agentJobLifecycle.hasLiveWaiter(threadId));
+      || BackendGraphWebSocketService.runnerOwnsThread(threadId, targetState));
     const inboxMessageId = entry.envelope.ids.messageId;
     const metadata = {
       source: 'agent_inbox',
@@ -1681,8 +1706,7 @@ export class BackendGraphWebSocketService {
     const threadId = target.threadId || this.inboxThread(target);
     const targetState = target.threadId ? GraphRegistry.get(target.threadId)?.state : undefined;
     const activeThreadRun = !!target.threadId && (this.hasActiveRun(target.channel, target.threadId)
-      || Boolean((targetState?.metadata as any)?.delegatedRunActive)
-      || agentJobLifecycle.hasLiveWaiter(target.threadId));
+      || BackendGraphWebSocketService.runnerOwnsThread(target.threadId, targetState));
     const steerEntries = entries.filter(entry => entry.envelope.kind !== 'human' && entry.envelope.kind !== 'decision');
     const lifecycleNotice = steerEntries.some(entry => entry.envelope.ids.parentLifecycleNotice === true);
     if (activeThreadRun && steerEntries.length) {
@@ -1700,7 +1724,7 @@ export class BackendGraphWebSocketService {
       }, inboxMessageIds, [], queuedAtById);
       const hasLiveWaiter = target.threadId ? agentJobLifecycle.hasLiveWaiter(target.threadId) : false;
       if (lifecycleNotice && target.threadId && (hasLiveWaiter
-        || (injected && Boolean((targetState?.metadata as any)?.delegatedRunActive)))) {
+        || (injected && BackendGraphWebSocketService.runnerOwnsThread(target.threadId, targetState)))) {
         // A nested manager can be parked inside spawn_agent while its outer
         // dispatch remains active. The injected system steer must release that
         // runner's waiter; starting a second graph would orphan its own loop.
@@ -3440,8 +3464,8 @@ export class BackendGraphWebSocketService {
     // A sub-agent parked mid in-process wait for its own children owns that
     // turn's lifecycle the same way: inject and release its waiter instead of
     // falling through to a disconnected new dispatchToAgent turn below.
-    const parkedWaiter = typeof data?.threadId === 'string' && agentJobLifecycle.hasLiveWaiter(data.threadId);
-    if ((content || hasAttachments) && delegated && (parkedWaiter || (delegated.state.metadata as any)?.delegatedRunActive)) {
+    const parkedWaiter = typeof data?.threadId === 'string' && BackendGraphWebSocketService.runnerIdleOwner(data.threadId, delegated?.state);
+    if ((content || hasAttachments) && delegated && (parkedWaiter || BackendGraphWebSocketService.runnerOwnsThread(data.threadId as string, delegated.state))) {
       const delegatedState = delegated.state;
       const hasLiveWaiter = parkedWaiter;
       if (delegatedState.metadata.supportSessionId !== data?.metadata?.supportSessionId && data?.metadata?.supportSessionId) {
@@ -3449,7 +3473,7 @@ export class BackendGraphWebSocketService {
       }
       if (send && humanThreadId && this.cancelledHumanSend(channelId, humanThreadId, send)) return;
       const stillDelegated = GraphRegistry.get(data.threadId as string)?.state === delegatedState
-        && (hasLiveWaiter || (delegatedState.metadata as any)?.delegatedRunActive);
+        && (hasLiveWaiter || BackendGraphWebSocketService.runnerOwnsThread(data.threadId as string, delegatedState));
       if (stillDelegated) {
         injectSteer(delegatedState, {
           id:        send ? `user_${ send.sendId }` : nextMessageId(),
@@ -3646,6 +3670,33 @@ export class BackendGraphWebSocketService {
     return run;
   }
 
+  /**
+   * Delivers input that reached dispatch for a runner-owned thread to that
+   * runner instead: inject into its live state and wake() it (latched when its
+   * waiter is not registered yet). Heartbeats never wake a runner (wake never
+   * bursts); they are deferred like any heartbeat that finds a live owner.
+   */
+  private async routeIntoOwningRunner(channelId: string, threadId: string, message: string,
+    metadata: Record<string, any> | undefined, heartbeat: boolean): Promise<AgentInboxDeliveryReceipt> {
+    console.warn(`[BackendGraphWS] Refused a second turn for runner-owned thread ${ threadId } (source=${ String(metadata?.source ?? 'unknown') }); routing the input to its live runner.`);
+    if (heartbeat) return 'deferred';
+    const state = GraphRegistry.get(threadId)?.state;
+    if (metadata?.source === 'sub_agent_completion' && Array.isArray(metadata.completionEntries)) {
+      for (const entry of metadata.completionEntries as PendingCompletion[]) requeueAgentCompletionQuietly(channelId, threadId, entry);
+      return await this.delegatedCompletionHandoff.deliver(channelId, threadId, state as any) ? 'accepted' : 'deferred';
+    }
+    const inboxIds = Array.isArray(metadata?.inboxMessageIds) ? metadata.inboxMessageIds.map(String) : [];
+    const jobMessageIds = [metadata?.jobMessageId, ...(Array.isArray(metadata?.jobMessageIds) ? metadata.jobMessageIds : [])]
+      .filter((id: unknown): id is string => typeof id === 'string' && id.length > 0);
+    const kind: ParentInputWaitKind = inboxIds.length ? 'agent_inbox' : 'orchestrator';
+    const injected = state && message.trim()
+      ? this.injectActiveParentInput(channelId, threadId, kind, message,
+        { ...metadata, inputSource: metadata?.inputSource || 'system' }, inboxIds.length ? inboxIds : jobMessageIds)
+      : false;
+    agentJobLifecycle.wake(threadId);
+    return injected ? 'accepted' : 'deferred';
+  }
+
   private async executeReadyTurn(channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>, decisionInputs?: DecisionAnswerDeliveryInput[], relaySignal?: AbortSignal, heartbeat?: ChatHeartbeatDeliveryOptions, heartbeatGate?: ChatHeartbeatTurnGate, onGraphStart?: () => void, onCompletionWakeHandedOff?: (entries: PendingCompletion[]) => void, onCompletionWakeAcknowledged?: (entries: PendingCompletion[]) => void): Promise<AgentInboxDeliveryReceipt> {
     const answerInputs = decisionInputs ?? [];
     const decisionTurn = answerInputs.length > 0;
@@ -3657,6 +3708,11 @@ export class BackendGraphWebSocketService {
         : '';
     const humanInput = this.isHumanRunInput(metadata, decisionTurn);
     if (decisionTurn && threadIdFromMsg && this.decisionThreadOwned(channelId, threadIdFromMsg)) return 'deferred';
+    // Last-resort fence: a live spawn_agent runner owns this thread, so no
+    // producer may start a second turn (and container) for it.
+    if (threadIdFromMsg && agentJobLifecycle.isRunnerOwned(threadIdFromMsg)) {
+      return this.routeIntoOwningRunner(channelId, threadIdFromMsg, message, metadata, Boolean(heartbeat));
+    }
     const knownTerminalTask = threadIdFromMsg && !humanInput
       ? await parkedAgentRehydrator.terminalDelegatedTask(threadIdFromMsg)
       : undefined;
