@@ -20,6 +20,8 @@ export interface DomainWriterRunRequest {
   userMessage: string;
   /** The normal tool allowance, passed through allowedToolNames unchanged. */
   tools: readonly string[];
+  /** Aborted when the writer stops; the runner stops the model call and rejects. */
+  signal?: AbortSignal;
 }
 
 export interface DomainWriterRunResult {
@@ -62,4 +64,9 @@ export interface WriterLogger {
 export interface WriterTimerPort {
   set(callback: () => void, delayMs: number): unknown;
   clear(handle: unknown): void;
+}
+
+/** Whether the writers may drain right now (memoryEngine is 'multi-domain'). Checked before every claim. */
+export interface WriterEnabledGate {
+  isEnabled(): Promise<boolean>;
 }

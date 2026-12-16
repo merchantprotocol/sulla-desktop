@@ -10,6 +10,19 @@ import { completeJob, getJob, parkJobTask, recordTaskCompletionOnce, resumeParke
 interface ParkedWaiter { resolve: () => void; }
 export interface ChildDependencyCounter { openChildrenForThread(threadId: string): Promise<number>; }
 
+/** Waits between settle retries; injected so tests can run without real timers. */
+export interface SettleRetryDelay { wait(ms: number): Promise<void>; }
+
+/** setTimeout, unref'd so a pending retry never keeps the process alive. */
+export class TimerSettleRetryDelay implements SettleRetryDelay {
+  wait(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const handle = setTimeout(resolve, ms);
+      (handle as { unref?: () => void }).unref?.();
+    });
+  }
+}
+
 /** Owns the running -> parked -> running lifecycle for hidden delegated managers. */
 export class AgentJobLifecycleService {
   private readonly waiters = new Map<string, ParkedWaiter>();
@@ -17,12 +30,17 @@ export class AgentJobLifecycleService {
   private readonly dormantWakeTurns = new Set<string>();
   private static readonly PENDING_WAKE_TTL_MS = 5 * 60_000;
   private static readonly MAX_PENDING_WAKES = 1_000;
+  /** Settle attempts at the end of a dormant wake turn before the return is left to the startup sweep. */
+  static readonly SETTLE_ATTEMPTS = 3;
+  /** First retry delay; doubles per attempt. */
+  static readonly SETTLE_BACKOFF_MS = 500;
 
   constructor(
     private readonly children: ChildDependencyCounter,
     private readonly parkTask: (jobId: string, taskIndex: number, waitingOnChildren: number) => Promise<unknown>,
     private readonly resumeTask: (jobId: string, taskIndex: number) => Promise<unknown>,
     private readonly settleReturn: (jobId: string, taskIndex: number) => Promise<boolean> = () => Promise.resolve(false),
+    private readonly settleDelay: SettleRetryDelay = new TimerSettleRetryDelay(),
   ) {}
 
   openChildren(threadId: string): Promise<number> {
@@ -111,16 +129,34 @@ export class AgentJobLifecycleService {
    */
   async endDormantWakeTurn(jobId: string, taskIndex: number): Promise<void> {
     try {
-      try {
-        if (await this.settleReturn(jobId, taskIndex)) return;
-      } catch (error) {
-        // Parked with its return still recorded; the startup sweep settles it.
-        console.warn(`[AgentJobLifecycle] Failed to settle returned task ${ jobId }#${ taskIndex } after its wake turn:`, error);
-      }
+      if (await this.settleWithRetry(jobId, taskIndex)) return;
       await this.parkTask(jobId, taskIndex, 0);
     } finally {
       this.dormantWakeTurns.delete(`${ jobId }#${ taskIndex }`);
     }
+  }
+
+  /**
+   * settleReturn with a small bounded retry for transient failures. Safe to
+   * repeat: settlement records the completion with a compare-and-set
+   * (recordTaskCompletionOnce), so a retry after a partial attempt never
+   * delivers twice. A false result (nothing returned) is final, not retried.
+   */
+  private async settleWithRetry(jobId: string, taskIndex: number): Promise<boolean> {
+    for (let attempt = 1; attempt <= AgentJobLifecycleService.SETTLE_ATTEMPTS; attempt++) {
+      try {
+        return await this.settleReturn(jobId, taskIndex);
+      } catch (error) {
+        if (attempt === AgentJobLifecycleService.SETTLE_ATTEMPTS) {
+          // Parked with its return still recorded; the startup sweep settles it.
+          console.warn(`[AgentJobLifecycle] Failed to settle returned task ${ jobId }#${ taskIndex } after its wake turn (${ attempt } attempts):`, error);
+          return false;
+        }
+        await this.settleDelay.wait(AgentJobLifecycleService.SETTLE_BACKOFF_MS * 2 ** (attempt - 1));
+      }
+    }
+
+    return false;
   }
 }
 
