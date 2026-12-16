@@ -1,4 +1,4 @@
-# v7 subject memory → domain memory migration (`v7-subject-memory@1`, re-home `@2`, DON'T marker `@3`)
+# v7 subject memory → domain memory migration (`v7-subject-memory@1`, re-home `@2`, DON'T marker `@3`, learned skills `@4`)
 
 Copies every v7 subject memory item (`subject_memory.items`) into the eight-domain store
 (`multi_domain_observations` / `_revisions` / `_evidence`, migration 0193). It is versioned, idempotent and
@@ -9,14 +9,16 @@ reversible, and it only **reads** `subject_memory.*`.
 | `sql/run.sql`, `sql/rollback.sql`, `sql/reconcile.sql` | @1 psql scripts, one transaction each, safe with `psql -v ON_ERROR_STOP=1 -f`. **Generated**: do not edit by hand. |
 | `sql/v2/run.sql`, `sql/v2/rollback.sql`, `sql/v2/reconcile.sql` | @2 re-home psql scripts (see *Re-home (@2)*). **Generated**. |
 | `sql/v3/run.sql`, `sql/v3/rollback.sql`, `sql/v3/reconcile.sql` | @3 DON'T-marker correction psql scripts (see *DON'T marker (@3)*). **Generated**. |
+| `sql/v4/run.sql`, `sql/v4/rollback.sql`, `sql/v4/reconcile.sql` | @4 learned skills → skills domain psql scripts (see *Learned skills (@4)*). **Generated**. |
 | `Repositories/V7DomainMigrationSql.ts` | renders the three @1 SQL bodies and the shared plan (`planBody()`) from the maps below (single source of truth) |
 | `Repositories/V7DomainRoutingSql.ts` | the version-specific routing fragments of the plan (`V1` exactly as applied, `V2`) |
 | `Repositories/V7DomainRehomeSql.ts` | renders the @2 run / rollback / reconcile |
 | `Repositories/V7DomainDontMarkerSql.ts` | renders the @3 run / rollback / reconcile |
+| `Repositories/V7DomainLearnedSkillsSql.ts` | renders the @4 run / rollback / reconcile |
 | `Repositories/V7ContentMarkerSql.ts` | the "DON'T: " text marker SQL shared by @1/@2 (fresh rendering) and @3 (correction) |
 | `Repositories/V7DependentVersionGuardSql.ts` | rollback guard: a version refuses to roll back while a later version has ledger rows |
 | `Repositories/V7DomainMigrationRepository.ts` | runs a body through `PostgresClient.transaction` |
-| `V7DomainMigration.ts` | `run()` / `rollback()` / `reconcile()` for a later tool; `V7DomainMigration.rehome()` is @2, `V7DomainMigration.dontMarker()` is @3 |
+| `V7DomainMigration.ts` | `run()` / `rollback()` / `reconcile()` for a later tool; `V7DomainMigration.rehome()` is @2, `V7DomainMigration.dontMarker()` is @3, `V7DomainMigration.learnedSkills()` is @4 |
 | `V7SubjectDomainMap.ts` | subject slug → domain table (data): `RULES` (@1, as applied) and `RULES_V2` (@2, with specificity) |
 | `V7ItemLabelMap.ts` | kind/ptype → label, label → noun, content markers, origin → level (data) |
 | `V7DomainMigrationIdentity.ts` | version, `written_by` marker, ledger table, advisory lock |
@@ -26,7 +28,7 @@ reversible, and it only **reads** `subject_memory.*`.
 Regenerate the SQL after changing a map (any TS runner works), e.g.:
 
 ```sh
-npx tsx -e "import fs from 'node:fs'; import { V7DomainMigrationSqlFiles as F } from './pkg/sulla-desktop/agent/memory/migration/V7DomainMigrationSqlFiles'; const w = { writeFile: (p, t) => fs.writeFileSync(p, t) }; new F(w).writeTo('pkg/sulla-desktop/agent/memory/migration/sql'); F.forRehome(w).writeTo('pkg/sulla-desktop/agent/memory/migration/sql/v2'); F.forDontMarker(w).writeTo('pkg/sulla-desktop/agent/memory/migration/sql/v3')"
+npx tsx -e "import fs from 'node:fs'; import { V7DomainMigrationSqlFiles as F } from './pkg/sulla-desktop/agent/memory/migration/V7DomainMigrationSqlFiles'; const w = { writeFile: (p, t) => fs.writeFileSync(p, t) }; new F(w).writeTo('pkg/sulla-desktop/agent/memory/migration/sql'); F.forRehome(w).writeTo('pkg/sulla-desktop/agent/memory/migration/sql/v2'); F.forDontMarker(w).writeTo('pkg/sulla-desktop/agent/memory/migration/sql/v3'); F.forLearnedSkills(w).writeTo('pkg/sulla-desktop/agent/memory/migration/sql/v4')"
 ```
 
 A map change on data that was already migrated needs a new version (`@2`) after rolling `@1` back; run.sql refuses
@@ -251,6 +253,68 @@ writer rows, so @2 still re-homes a chain @3 corrected (and writes the marker it
 already-marked / chain history untouched, run 2 = 0, reconcile checks 0, rollback fingerprint-identical; shipped @1
 + @2 → @3 corrects the active @2 home; @1 → @3 → @2 re-homes the corrected chain; fresh @1 renders the marker and
 @3 writes 0.
+
+## Learned skills (@4, `v7-subject-memory@4`)
+
+Jonathon, 2026-12-16: the skills domain is where v7 **learned** skills go, so recall keeps delivering them after the
+v7 runtime (and its reader `V7SubjectMemory`, which sent the top 4 skills with their full body) is gone. This
+supersedes the @2 note for learned skills only: seeded skills (`worker = 'memory-seed'`) and memory-pack skills
+(`worker LIKE 'memory-pack:%'`) stay authored artifacts (Use Cases/skills) and are not copied. @4 reads
+`subject_memory.skills` with its own SQL and needs no v7 runtime code; v7 tables are only read.
+
+**What @4 writes** (`written_by = 'migration:v7-subject-memory@4'`):
+
+* one **observation per learned slug** in `skills` (`md5('v7-subject-memory@4:observation:skill:<slug>')`), active,
+  or archived (`archive_reason = 'v7-retired skill: …'`) when the newest v7 version is `retired`;
+  `created_at` = first version, `updated_at` = newest version;
+* one **revision + one evidence row per v7 version** (`md5('v7-subject-memory@4:<revision|evidence>:skill:<slug>@<version_ts>')`),
+  revision numbers in `version_ts` order with supersede pointers (`supersede_reason = 'v7 skill revision[: <change_reason>]'`);
+  the **newest version is the current head**, every earlier version is a non-current revision (revisions are
+  append-only rows in the existing table, so history costs nothing extra). `source_thread_id = 'v7-skill:<slug>'`,
+  `source_conversation_id = 'v7-skill:<slug>@<version_ts>'`, `from_seq = to_seq = 0`, `source_agent_id` = the v7
+  worker, `created_at` = the v7 `version_ts`, `level = 'inference'` (the dreamer learned it);
+* **content** = `Skill <slug>: <label>`, `When: <trigger_when>`, `Trigger phrases: …`, `Trigger actions: …`, `Scope: …`
+  (only when not global), a blank line, then the **full body** (never truncated; live max 3,429 characters over all
+  versions, 2,921 for a head). The header carries the trigger words lexical recall matches on;
+* **evidence** = v7 slug, version, version i of n, original date (UTC), v7 status, strength, scope, worker, v7
+  change reason, body length;
+* one **ledger row per version** (`v7_item_id = 'skill:<slug>@<version_ts>'`, `v7_tail_item_id` = the newest
+  version, `v7_state` live/retired/superseded, `classification` current/history, `target_domain = 'skills'`).
+
+**Guard and rerun.** A slug already in the @4 ledger is skipped and must still match the plan version for version
+(new or vanished v7 versions raise: roll @4 back, then rerun or bump the version); an unledgered slug whose
+observation id already exists raises. Every insert is `ON CONFLICT DO NOTHING`, so a second run writes 0.
+
+**Rollback.** Deletes only @4-ledgered evidence and revisions written by the @4 marker, then the @4 observations
+left empty, then the @4 ledger rows. An observation a live writer touched since (a non-@4 revision or evidence row,
+or archived by someone else) is **retained whole** with its ledger rows (`observations_retained_for_writer_rows`).
+@4 is independent of @1–@3 (it never touches their rows), so it rolls back in any order.
+
+**Reconcile** (read only): v7 source vs written (slugs → observations, versions → revisions/ledger rows, heads
+active/retired, longest body/content, seeded versions not migrated, writer-touched) and checks that must be 0
+(learned versions without a ledger row after a run, ledger rows whose v7 version is gone, ledger rows missing
+their rows, @4 rows outside the ledger, observations without exactly one current revision, status vs v7 head,
+content vs the v7 version).
+
+**Recall.** `RecallResultPacker` gives the skills domain a full-text lane (`RecallFullTextLane.SKILLS`): the top 4
+ranked skills come back whole (up to 3,500 characters each) instead of the 160/320-character excerpts other
+domains get, upgrading a floor excerpt in place, within the overall rendered budget.
+
+**Live read-only check (2026-12-16).** `subject_memory.skills` has 1,176 versions / 194 slugs; learned = 246
+versions / 101 slugs (all heads active), seeded = 930 versions. `sql/v4/reconcile.sql` runs on live (101 / 246
+source, 0 written before the run); every run/rollback statement passes `EXPLAIN`; the plan is 101 current + 145
+history revisions with 246 distinct content hashes.
+
+```sh
+docker exec sulla_postgres sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc --data-only \
+  -t public.multi_domain_observations -t public.multi_domain_observation_revisions \
+  -t public.multi_domain_observation_evidence -t public.multi_domain_observation_bookmarks \
+  -t public.memory_writer_inbox -t public.memory_v7_domain_migration_ledger \
+  -f /tmp/v7mig4-restore-point.dump' && docker exec sulla_postgres ls -l /tmp/v7mig4-restore-point.dump
+docker exec -i sulla_postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -f -' < pkg/sulla-desktop/agent/memory/migration/sql/v4/run.sql
+docker exec -i sulla_postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -f -' < pkg/sulla-desktop/agent/memory/migration/sql/v4/reconcile.sql
+docker exec -i sulla_postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -f -' < pkg/sulla-desktop/agent/memory/migration/sql/v4/rollback.sql
+```
 
 ## Live commands (manager)
 
