@@ -37,15 +37,19 @@ export class AgentTranscriptLane {
   /** The last append failed; appends retry on a timer and rows may go straight to Postgres. */
   appendBlocked = false;
   appending = false;
+  /** Pending rows are being saved straight to Postgres (spool refused appends); appends wait. */
+  directInsertInFlight = false;
   inserting = false;
   insertRequested = false;
   /** Postgres writes for this thread are failing; logged once per episode. */
   insertFailing = false;
-  walletRestored = false;
-  jobTaskLinked = false;
   skippedWallet = 0;
   retryAttempts = 0;
+  /** Next Postgres insert attempt after a failure or the disk-critical pause. */
   retryTimer: ReturnType<typeof setTimeout> | null = null;
+  appendRetryAttempts = 0;
+  /** Next spool append attempt after the disk refused one. */
+  appendRetryTimer: ReturnType<typeof setTimeout> | null = null;
   opened: Promise<void> | null = null;
 
   private fileQueue: Promise<void> = Promise.resolve();
@@ -67,7 +71,7 @@ export class AgentTranscriptLane {
 
   /** True when the lane holds nothing at all and can be dropped. */
   isIdle(): boolean {
-    return this.isFlushed() && !this.inserting && this.retryTimer === null;
+    return this.isFlushed() && !this.inserting && this.retryTimer === null && this.appendRetryTimer === null;
   }
 
   /** True when something durable or blocked is waiting for Postgres. */

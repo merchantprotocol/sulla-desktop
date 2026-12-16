@@ -33,6 +33,26 @@ export interface TranscriptWriterTimers {
   clearTimeout(timer: ReturnType<typeof setTimeout>): void;
 }
 
+/** Remembers up to `capacity` thread ids, forgetting the least recently added. */
+class RecentThreadSet {
+  private readonly ids = new Set<string>();
+
+  constructor(private readonly capacity: number) {}
+
+  has(threadId: string): boolean {
+    return this.ids.has(threadId);
+  }
+
+  add(threadId: string): void {
+    this.ids.delete(threadId);
+    if (this.ids.size >= this.capacity) {
+      const oldest = this.ids.values().next().value;
+      if (oldest !== undefined) this.ids.delete(oldest);
+    }
+    this.ids.add(threadId);
+  }
+}
+
 /**
  * Writes every agent transcript event straight to Postgres, with no loss.
  *
@@ -66,6 +86,10 @@ export class AgentTranscriptDirectWriter {
   private static readonly maxRetryDelayMs = 30_000;
 
   private readonly lanes = new Map<string, AgentTranscriptLane>();
+  /** Threads whose persisted wallet call ids were merged in this run. */
+  private readonly walletRestored = new RecentThreadSet(5000);
+  /** Threads whose earlier rows were already linked to their agent_job_tasks row in this run. */
+  private readonly jobTaskLinked = new RecentThreadSet(5000);
   private readonly insertPermitWaiters: Array<() => void> = [];
   private activeInserts = 0;
   private pendingBytes = 0;
@@ -125,7 +149,10 @@ export class AgentTranscriptDirectWriter {
       lane.pending.push(...encoded.lines);
       lane.pendingBytes += bytes;
       this.pendingBytes += bytes;
-      this.scheduleAppend(lane);
+      // While the spool refuses appends, rows go straight to Postgres and the
+      // append is retried on its own timer.
+      if (lane.appendBlocked) this.requestInsert(lane);
+      else this.scheduleAppend(lane);
       return true;
     } catch (error) {
       this.encoder.forget(threadId);
@@ -163,7 +190,9 @@ export class AgentTranscriptDirectWriter {
     this.removeAvailabilityListener = null;
     for (const lane of this.lanes.values()) {
       if (lane.retryTimer) this.timers.clearTimeout(lane.retryTimer);
+      if (lane.appendRetryTimer) this.timers.clearTimeout(lane.appendRetryTimer);
       lane.retryTimer = null;
+      lane.appendRetryTimer = null;
     }
   }
 
@@ -197,8 +226,13 @@ export class AgentTranscriptDirectWriter {
     for (const threadId of threadIds) this.requestInsert(this.lane(threadId));
   }
 
+  /** Postgres is (back) up: every waiting thread retries now instead of after its backoff. */
   private resumeAll(): void {
     for (const lane of this.lanes.values()) {
+      if (lane.retryTimer) {
+        this.timers.clearTimeout(lane.retryTimer);
+        lane.retryTimer = null;
+      }
       if (lane.appendBlocked) this.scheduleAppend(lane);
       this.requestInsert(lane);
     }
@@ -232,7 +266,7 @@ export class AgentTranscriptDirectWriter {
   }
 
   private scheduleAppend(lane: AgentTranscriptLane): void {
-    if (lane.appending || lane.pending.length === 0) return;
+    if (lane.appending || lane.pending.length === 0 || lane.directInsertInFlight) return;
     lane.appending = true;
     queueMicrotask(() => { void this.appendPending(lane) });
   }
@@ -279,6 +313,7 @@ export class AgentTranscriptDirectWriter {
       }
       if (lane.appendBlocked) {
         lane.appendBlocked = false;
+        lane.appendRetryAttempts = 0;
         this.logger.warn(`[AgentTranscriptWriter] Transcript spool writable again (${ lane.threadId })`);
       }
       return true;
@@ -294,7 +329,7 @@ export class AgentTranscriptDirectWriter {
       // A failed append may have written part of the batch; resynchronize
       // with what is really on disk and read the tail back from the file.
       await this.resyncAfterFailedAppend(lane);
-      this.scheduleRetry(lane);
+      this.scheduleAppendRetry(lane);
       this.requestInsert(lane);
       return false;
     }
@@ -352,9 +387,9 @@ export class AgentTranscriptDirectWriter {
     await this.acquireInsertPermit();
     try {
       await this.open(lane);
-      if (!lane.walletRestored) {
+      if (!this.walletRestored.has(lane.threadId)) {
         this.encoder.restoreWalletCallIds(lane.threadId, await this.store.getWalletCallIds(lane.threadId));
-        lane.walletRestored = true;
+        this.walletRestored.add(lane.threadId);
       }
       for (;;) {
         const batch = await this.nextInsertBatch(lane);
@@ -382,6 +417,7 @@ export class AgentTranscriptDirectWriter {
       }
       this.scheduleRetry(lane);
     } finally {
+      lane.directInsertInFlight = false;
       this.releaseInsertPermit();
       lane.inserting = false;
       if (lane.insertRequested && !lane.retryTimer) {
@@ -434,9 +470,11 @@ export class AgentTranscriptDirectWriter {
     // nothing durable is ahead of them, so order holds.
     if (lane.appendBlocked && lane.pending.length > 0 && lane.confirmedBytes >= lane.fileBytes && lane.inFlight.length === 0) {
       const taken = this.takeBatch(lane.pending);
+      lane.directInsertInFlight = true;
       return {
         rows: taken.lines.map(line => this.decodeLive(line)),
         commit: () => {
+          lane.directInsertInFlight = false;
           const removed = lane.pending.splice(0, taken.lines.length);
           const bytes = removed.reduce((sum, line) => sum + line.bytes, 0);
           lane.pendingBytes -= bytes;
@@ -479,12 +517,12 @@ export class AgentTranscriptDirectWriter {
     await this.store.insertDirectBatch({
       threadId:      lane.threadId,
       messages:      rows,
-      linkJobTask:   jobTask && !lane.jobTaskLinked ? jobTask : null,
+      linkJobTask:   jobTask && !this.jobTaskLinked.has(lane.threadId) ? jobTask : null,
       walletCallIds: this.encoder.walletCallIds(lane.threadId),
       skippedWallet,
     });
     lane.skippedWallet -= skippedWallet;
-    if (jobTask) lane.jobTaskLinked = true;
+    if (jobTask) this.jobTaskLinked.add(lane.threadId);
   }
 
   /** Deletes the thread's spool once every row in it is saved. */
@@ -507,11 +545,27 @@ export class AgentTranscriptDirectWriter {
     const delayMs = Math.min(AgentTranscriptDirectWriter.maxRetryDelayMs, 500 * (2 ** Math.min(lane.retryAttempts, 6)));
     lane.retryTimer = this.timers.setTimeout(() => {
       lane.retryTimer = null;
-      if (lane.appendBlocked) this.scheduleAppend(lane);
       this.requestInsert(lane);
       this.settle(lane);
     }, delayMs);
     (lane.retryTimer as { unref?: () => void }).unref?.();
+  }
+
+  private scheduleAppendRetry(lane: AgentTranscriptLane): void {
+    if (lane.appendRetryTimer) return;
+    lane.appendRetryAttempts += 1;
+    const delayMs = Math.min(AgentTranscriptDirectWriter.maxRetryDelayMs, 500 * (2 ** Math.min(lane.appendRetryAttempts, 6)));
+    lane.appendRetryTimer = this.timers.setTimeout(() => {
+      lane.appendRetryTimer = null;
+      if (lane.directInsertInFlight) {
+        lane.appendRetryAttempts -= 1;
+        this.scheduleAppendRetry(lane);
+        return;
+      }
+      this.scheduleAppend(lane);
+      this.settle(lane);
+    }, delayMs);
+    (lane.appendRetryTimer as { unref?: () => void }).unref?.();
   }
 
   private settle(lane: AgentTranscriptLane): void {
