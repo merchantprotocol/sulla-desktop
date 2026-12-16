@@ -16,10 +16,12 @@ const PROTECTED_CONTAINER_NAMES = [
 ] as const;
 
 /**
- * Pure C2/C4/C5/C6/C8 timing policy. It only decides WHEN a stopped delegated
- * container may be saved and removed; the remover still refuses unless the
- * save is verified on GitHub (or, for stopped/failed work, recorded).
- * Running containers, top-level chats and unknown state are always kept.
+ * Pure C2'/C4'/C8 timing policy. It only decides WHEN a stopped delegated
+ * container may be removed: any non-running agent container (parked,
+ * finished, stopped or failed) idle for the one idle retention (24 h by
+ * default), or any of them at once under low disk. There is no save step.
+ * Running containers, top-level chats and unknown state are always kept; the
+ * remover re-checks all of this under the per-hash gate.
  */
 export class AgentContainerLifecyclePolicy {
   private readonly protectedNames = new Set<string>(PROTECTED_CONTAINER_NAMES);
@@ -46,17 +48,14 @@ export class AgentContainerLifecyclePolicy {
     if (!container.id || !jobId || !Number.isSafeInteger(taskIndex)) return this.keep('job-identity-missing');
 
     const ageMs = now - idleSinceMs;
-    if (container.status === 'created' && ageMs < this.settings.finishedRetentionMs) return this.keep('created-container-too-young', jobId, taskIndex);
+    if (container.status === 'created' && ageMs < this.settings.idleRetentionMs) return this.keep('created-container-too-young', jobId, taskIndex);
     const state = this.stateOf(evidence, ageMs);
     if (typeof state === 'object') return this.keep(state.keep, jobId, taskIndex);
 
-    const waitMs = state === 'parked' ? this.settings.parkedSaveAfterMs
-      : state === 'finished' ? this.settings.finishedRetentionMs
-        : this.settings.stoppedRemoveMs;
-    if (mode === 'timer' && ageMs < waitMs) return this.keep(`${ state }-timer-not-met`, jobId, taskIndex);
+    if (mode === 'timer' && ageMs < this.settings.idleRetentionMs) return this.keep(`${ state }-timer-not-met`, jobId, taskIndex);
 
     return {
-      action: 'save-and-remove',
+      action: 'remove',
       state,
       reason: mode === 'low-disk' ? 'low-disk' : state,
       idleSinceMs,
@@ -65,7 +64,7 @@ export class AgentContainerLifecyclePolicy {
     };
   }
 
-  /** The save reason for a container another policy already found removable (legacy timer/pressure path). */
+  /** The idle state of a container another policy already found removable (legacy timer/pressure path). */
   stateFor(evidence: AgentContainerPruneEvidence | undefined): AgentContainerLifecycleState {
     const state = this.stateOf(evidence, Number.POSITIVE_INFINITY);
     return typeof state === 'object' ? 'finished' : state;
@@ -73,9 +72,9 @@ export class AgentContainerLifecyclePolicy {
 
   private stateOf(evidence: AgentContainerPruneEvidence | undefined, ageMs: number): AgentContainerLifecycleState | { keep: string } {
     if (!evidence || evidence.status === 'unknown' || evidence.status === 'chat-lifecycle') return { keep: 'job-state-unknown' };
-    // A missing durable row is only trusted after the finished retention, as before.
+    // A missing durable row is only trusted after the idle retention, as before.
     if (evidence.status === 'missing-job') {
-      return ageMs > this.settings.finishedRetentionMs ? 'finished' : { keep: 'job-record-missing-too-young' };
+      return ageMs > this.settings.idleRetentionMs ? 'finished' : { keep: 'job-record-missing-too-young' };
     }
     const { jobStatus, taskStatus } = evidence;
     if (taskStatus === 'parked' && (jobStatus === 'running' || jobStatus === 'parked')) return 'parked';

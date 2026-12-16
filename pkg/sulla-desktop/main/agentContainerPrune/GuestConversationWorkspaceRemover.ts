@@ -8,7 +8,6 @@ import type {
   AgentWorkspaceGitStateReading,
   AgentWorkspaceRemovalRequest,
   AgentWorkspaceRemovalResult,
-  AgentWorkspaceShallowEntry,
 } from './AgentContainerPruneTypes';
 
 /** runGuest(args, stdin, timeoutMs) seam; the request JSON goes on stdin so argv never overflows. */
@@ -40,12 +39,11 @@ export class GuestConversationWorkspaceRemover implements AgentWorkspaceDirector
   private static readonly REMOVE_OVERHEAD_MS = 30_000;
 
   private static readonly SCRIPT = String.raw`
-import hashlib, json, math, os, re, shutil, stat, subprocess, sys, time
+import hashlib, json, os, re, shutil, stat, subprocess, sys, time
 
 HASH = re.compile(r"[0-9a-f]{32}")
 TRASH = re.compile(r"\.sulla-removing-[0-9a-f]{32}-[0-9]+")
 RECEIPT = ".workspace-git-state.json"
-RECEIPT_TEMP = re.compile(r"\.\.workspace-git-state\.json\.[0-9]+\.tmp")
 RECEIPT_MAX = 262144
 TRASH_AGE_S = 600
 
@@ -77,9 +75,9 @@ def open_dir(parent_fd, name, expected):
         raise Unsafe("entry was replaced while it was opened")
     return fd
 
-def read_receipt_file(dir_fd, name):
+def read_receipt(dir_fd):
     try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        fd = os.open(RECEIPT, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     except FileNotFoundError:
         return None, None
     except OSError as exc:
@@ -104,40 +102,6 @@ def read_receipt_file(dir_fd, name):
         return json.loads(b"".join(chunks).decode("utf-8")), None
     except Exception:
         return None, "receipt is not valid JSON"
-
-def valid_receipt(value):
-    if not isinstance(value, dict) or type(value.get("version")) is not int or value.get("version") != 1 or not isinstance(value.get("repos"), list):
-        return False
-    checked_at = value.get("checkedAt")
-    if not isinstance(checked_at, (int, float)) or isinstance(checked_at, bool) or not math.isfinite(checked_at) or checked_at <= 0:
-        return False
-    if not isinstance(value.get("containerName"), str) or value.get("jobId") is not None and not isinstance(value.get("jobId"), str):
-        return False
-    task_index = value.get("taskIndex")
-    if task_index is not None and (type(task_index) is not int or task_index < 0):
-        return False
-    if value.get("persistenceKind") not in (None, "delegated", "conversation") or value.get("error") is not None and not isinstance(value.get("error"), str):
-        return False
-    for repo in value["repos"]:
-        if not isinstance(repo, dict) or not isinstance(repo.get("path"), str):
-            return False
-        if any(repo.get(field) is not None and not isinstance(repo.get(field), str) for field in ("branch", "head", "upstream", "remoteUrl")):
-            return False
-        if any(type(repo.get(field)) is not int for field in ("dirtyFiles", "unpushedCommits")):
-            return False
-    return True
-
-def read_receipt(dir_fd):
-    return read_receipt_file(dir_fd, RECEIPT)
-
-def valid_receipt_metadata(dir_fd, name, root=False):
-    if not root or (name != RECEIPT and not RECEIPT_TEMP.fullmatch(name)):
-        return False
-    info = lstat_at(dir_fd, name)
-    if info is None or not stat.S_ISREG(info.st_mode):
-        return False
-    receipt, error = read_receipt_file(dir_fd, name)
-    return error is None and valid_receipt(receipt)
 
 def legacy_repo(dir_fd):
     workspace = lstat_at(dir_fd, "workspace")
@@ -172,51 +136,7 @@ def shallow(dir_fd, info):
             newest = max(newest, child.st_mtime_ns)
     return newest
 
-def shallow_content(dir_fd):
-    # Newest direct-child mtime, excluding only valid root receipt metadata and the directory's own
-    # mtime: writing a valid receipt bumps both after checkedAt. None when no content exists.
-    newest = None
-    for name in os.listdir(dir_fd):
-        if valid_receipt_metadata(dir_fd, name, root=True):
-            continue
-        child = lstat_at(dir_fd, name)
-        if child is not None:
-            newest = child.st_mtime_ns if newest is None else max(newest, child.st_mtime_ns)
-    return None if newest is None else newest // 1000000
-
-ENTRY_LIMIT = 512
-SECOND_LEVEL = ("home", "workspace")
-
-def shallow_entries(dir_fd):
-    # Direct children (minus valid receipt metadata and removal trash) plus the children of
-    # home/ and workspace/, so receipt diagnostics can check entry coverage. None when the listing
-    # fails or is too large: the diagnostic then fails closed.
-    try:
-        entries = []
-        for name in sorted(os.listdir(dir_fd)):
-            if valid_receipt_metadata(dir_fd, name, root=True) or TRASH.fullmatch(name):
-                continue
-            info = lstat_at(dir_fd, name)
-            if info is None:
-                continue
-            directory = stat.S_ISDIR(info.st_mode)
-            entries.append({"path": name, "directory": directory})
-            if directory and name in SECOND_LEVEL:
-                child = open_dir(dir_fd, name, info)
-                try:
-                    for sub in sorted(os.listdir(child)):
-                        sub_info = lstat_at(child, sub)
-                        if sub_info is not None:
-                            entries.append({"path": name + "/" + sub, "directory": stat.S_ISDIR(sub_info.st_mode)})
-                finally:
-                    os.close(child)
-            if len(entries) > ENTRY_LIMIT:
-                return None
-        return entries
-    except Exception:
-        return None
-
-def measure(dir_fd, dev, totals, root=False):
+def measure(dir_fd, dev, totals):
     for name in os.listdir(dir_fd):
         info = lstat_at(dir_fd, name)
         if info is None:
@@ -224,9 +144,7 @@ def measure(dir_fd, dev, totals, root=False):
         if info.st_dev != dev:
             raise CrossDevice()
         totals["bytes"] += getattr(info, "st_blocks", 0) * 512
-        receipt_metadata = valid_receipt_metadata(dir_fd, name, root=root)
-        if not receipt_metadata:
-            totals["newest"] = max(totals["newest"], info.st_mtime_ns)
+        totals["newest"] = max(totals["newest"], info.st_mtime_ns)
         if stat.S_ISDIR(info.st_mode):
             child = open_dir(dir_fd, name, info)
             try:
@@ -305,20 +223,18 @@ def list_mode(request):
                 if info is None:
                     continue
                 if not stat.S_ISDIR(info.st_mode) or info.st_dev != root_info.st_dev:
-                    entries.append({"hash": name, "unsafe": True, "legacyRepoPresent": False, "newestShallowMtimeMs": None, "newestShallowContentMtimeMs": None, "shallowEntries": None, "gitState": None, "gitStateError": None})
+                    entries.append({"hash": name, "unsafe": True, "legacyRepoPresent": False, "newestShallowMtimeMs": None, "gitState": None, "gitStateError": None})
                     continue
                 fd = open_dir(root_fd, name, info)
                 try:
                     receipt, error = read_receipt(fd)
                     entries.append({"hash": name, "unsafe": False, "legacyRepoPresent": legacy_repo(fd),
-                        "newestShallowMtimeMs": shallow(fd, info) // 1000000,
-                        "newestShallowContentMtimeMs": shallow_content(fd), "shallowEntries": shallow_entries(fd),
-                        "gitState": receipt, "gitStateError": error})
+                        "newestShallowMtimeMs": shallow(fd, info) // 1000000, "gitState": receipt, "gitStateError": error})
                 finally:
                     os.close(fd)
             except Exception as exc:
                 errors.append(name + ": " + str(exc))
-                entries.append({"hash": name, "unsafe": True, "legacyRepoPresent": False, "newestShallowMtimeMs": None, "newestShallowContentMtimeMs": None, "shallowEntries": None, "gitState": None, "gitStateError": None})
+                entries.append({"hash": name, "unsafe": True, "legacyRepoPresent": False, "newestShallowMtimeMs": None, "gitState": None, "gitStateError": None})
     finally:
         os.close(root_fd)
     return {"entries": entries, "errors": errors}
@@ -391,10 +307,9 @@ def validate_one(root, root_fd, root_info, item, docker, mounts):
             return skip("path-moved")
         if legacy_repo(fd):
             return skip("legacy-repo-present")
-        # The root directory mtime and valid root receipt writes are save-proof side effects, not content.
-        totals = {"bytes": getattr(info, "st_blocks", 0) * 512, "newest": 0}
+        totals = {"bytes": getattr(info, "st_blocks", 0) * 512, "newest": info.st_mtime_ns}
         try:
-            measure(fd, info.st_dev, totals, root=True)
+            measure(fd, info.st_dev, totals)
         except CrossDevice:
             return skip("mount-point")
         if totals["newest"] > cutoff * 1000000:
@@ -534,12 +449,10 @@ main()
     return entries.flatMap((raw: Record<string, unknown>) => {
       if (typeof raw?.hash !== 'string') return [];
       return [{
-        hash:                        raw.hash,
-        newestShallowMtimeMs:        this.positiveMtime(raw.newestShallowMtimeMs),
-        newestShallowContentMtimeMs: this.positiveMtime(raw.newestShallowContentMtimeMs),
-        shallowEntries:              this.shallowEntries(raw.shallowEntries),
-        legacyRepoPresent:           raw.legacyRepoPresent !== false,
-        unsafe:                      raw.unsafe !== false,
+        hash:                 raw.hash,
+        newestShallowMtimeMs: this.positiveMtime(raw.newestShallowMtimeMs),
+        legacyRepoPresent:    raw.legacyRepoPresent !== false,
+        unsafe:               raw.unsafe !== false,
         ...this.gitStateReading(raw.gitState, raw.gitStateError),
       }];
     });
@@ -626,20 +539,6 @@ main()
     if (!decoded || typeof decoded !== 'object') throw new Error(`Conversation workspace ${ mode } returned no result`);
 
     return decoded as Record<string, any>;
-  }
-
-  /** Any malformed entry makes the whole list unknown (null), so receipt diagnostics fail closed. */
-  private shallowEntries(raw: unknown): AgentWorkspaceShallowEntry[] | null {
-    if (!Array.isArray(raw)) return null;
-    const entries: AgentWorkspaceShallowEntry[] = [];
-    for (const item of raw) {
-      if (!item || typeof item !== 'object') return null;
-      const { path: entryPath, directory } = item as Record<string, unknown>;
-      if (typeof entryPath !== 'string' || !entryPath || typeof directory !== 'boolean') return null;
-      entries.push({ path: entryPath, directory });
-    }
-
-    return entries;
   }
 
   /** A finite, positive millisecond mtime; anything else (missing, null, NaN, zero) is unknown. */

@@ -22,8 +22,6 @@ export const VM_STORAGE_MAINTENANCE_SETTING_KEYS = {
   logsMaxMb:                       'storage.logs.maxMb',
   agentLifecycleEnabled:           'storage.agentLifecycle.enabled',
   depsIdleMinutes:                 'storage.agentLifecycle.depsIdleMinutes',
-  parkedSaveAfterMinutes:          'storage.agentLifecycle.parkedSaveAfterMinutes',
-  stoppedRemoveMinutes:            'storage.agentLifecycle.stoppedRemoveMinutes',
   lowDiskTriggerFreeGb:            'storage.lowDisk.triggerFreeGb',
   lowDiskTargetFreeGb:             'storage.lowDisk.targetFreeGb',
 } as const;
@@ -47,10 +45,6 @@ export interface VmStorageMaintenanceSettingValues {
   agentLifecycleEnabled: boolean;
   /** C1: delete deps/build output this long after the last test/install/build. */
   depsIdleMinutes: number;
-  /** C2: save (push WIP) and remove a parked agent's container after this long parked. */
-  parkedSaveAfterMinutes: number;
-  /** C5: remove a stopped/failed task's container within this long. */
-  stoppedRemoveMinutes: number;
   /** C6: under this much VM free space, timers are overridden. */
   lowDiskTriggerFreeGb: number;
   /** C6: low-disk reclaim stops once free space is back over this. */
@@ -66,8 +60,6 @@ const NUMBER_RULES: Partial<Record<VmStorageMaintenanceSettingField, NumberRule>
   vmTrimIntervalHours:          { min: 1, max: 24 * 30, integer: false },
   logsMaxMb:                    { min: 10, max: 10 * 1024, integer: true },
   depsIdleMinutes:              { min: 1, max: 24 * 60, integer: false },
-  parkedSaveAfterMinutes:       { min: 5, max: 24 * 60 * 7, integer: false },
-  stoppedRemoveMinutes:         { min: 0, max: 24 * 60, integer: false },
   lowDiskTriggerFreeGb:         { min: 1, max: 1024, integer: false },
   lowDiskTargetFreeGb:          { min: 1, max: 1024, integer: false },
 };
@@ -77,7 +69,7 @@ export const VM_STORAGE_MAINTENANCE_DEFAULTS: Readonly<VmStorageMaintenanceSetti
   dockerPruneEnabled:           true,
   dockerPruneIntervalHours:     24,
   finishedAgentContainers:      true,
-  agentContainerRetentionHours: 1,
+  agentContainerRetentionHours: 24,
   unusedImages:                 true,
   buildCache:                   true,
   buildCacheKeepGb:             2,
@@ -87,8 +79,6 @@ export const VM_STORAGE_MAINTENANCE_DEFAULTS: Readonly<VmStorageMaintenanceSetti
   logsMaxMb:                    100,
   agentLifecycleEnabled:        true,
   depsIdleMinutes:              15,
-  parkedSaveAfterMinutes:       60,
-  stoppedRemoveMinutes:         5,
   lowDiskTriggerFreeGb:         10,
   lowDiskTargetFreeGb:          15,
 });
@@ -178,8 +168,6 @@ export class VmStorageMaintenanceSettings {
   get agentContainerRetentionMs(): number { return this.values.agentContainerRetentionHours * HOUR_MS }
   get agentLifecycleEnabled(): boolean { return this.values.maintenanceEnabled && this.values.agentLifecycleEnabled }
   get depsIdleMs(): number { return this.values.depsIdleMinutes * MINUTE_MS }
-  get parkedSaveAfterMs(): number { return this.values.parkedSaveAfterMinutes * MINUTE_MS }
-  get stoppedRemoveMs(): number { return this.values.stoppedRemoveMinutes * MINUTE_MS }
   get lowDiskTriggerFreeBytes(): number { return Math.round(this.values.lowDiskTriggerFreeGb * GB) }
   /** Never below the trigger, so a bad pair of values cannot make reclaim stop before it starts. */
   get lowDiskTargetFreeBytes(): number { return Math.round(Math.max(this.values.lowDiskTargetFreeGb, this.values.lowDiskTriggerFreeGb) * GB) }

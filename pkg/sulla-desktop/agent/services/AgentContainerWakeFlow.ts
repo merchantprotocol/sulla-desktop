@@ -3,10 +3,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { WorkspaceRemovalGateHold } from './AgentContainerWakeBindings';
 import { AgentContainerAlreadyRunningError } from './AgentContainerWorkspaceRecovery';
-import { WorkspaceRemovalGateHold } from './AgentWorkspaceRestorePorts';
 
-import type { AgentWorkspaceRemovalGatePort, ContainerBeforeStopHook, ContainerStopReason } from './AgentWorkspaceRestoreTypes';
+import type { AgentWorkspaceRemovalGatePort, ContainerBeforeStopHook, ContainerStopReason } from './AgentContainerWakeTypes';
 
 /**
  * Every kind of container close. The hook-facing ContainerStopReason is the subset the
@@ -46,12 +46,14 @@ export class ContainerStopReasonPolicy {
 }
 
 /**
- * The launcher-side steps of a wake that may meet a removal: hold the shared
- * removal gate, inventory the retained container (retrying while a removal
- * that held the gate is still letting go of it), and run the optional
- * before-stop hook without ever failing close.
+ * The launcher-side steps that may meet a removal: hold the shared removal
+ * gate from inventory through container start (so a removal and a launch of
+ * the same persistence hash never overlap), inventory the retained container
+ * (retrying while a removal that held the gate is still letting go of it), and
+ * run the optional before-stop hook without ever failing close. A container
+ * that was removed is never restored: the launch simply starts a fresh one.
  */
-export class AgentWorkspaceRestoreWakeFlow {
+export class AgentContainerWakeFlow {
   static readonly ALREADY_RUNNING_RETRIES = 3;
 
   constructor(
@@ -62,8 +64,9 @@ export class AgentWorkspaceRestoreWakeFlow {
     private readonly stopReasons = new ContainerStopReasonPolicy(),
   ) {}
 
-  holdRemovalGate(persistenceHash: string): Promise<WorkspaceRemovalGateHold> {
-    return WorkspaceRemovalGateHold.acquire(this.gate, persistenceHash);
+  /** Holds the gate for this hash until `release()`; no hash means nothing to serialise against. */
+  async holdRemovalGate(persistenceHash: string | undefined): Promise<WorkspaceRemovalGateHold | undefined> {
+    return persistenceHash ? WorkspaceRemovalGateHold.acquire(this.gate, persistenceHash) : undefined;
   }
 
   /**
@@ -76,8 +79,8 @@ export class AgentWorkspaceRestoreWakeFlow {
       try {
         return await find();
       } catch (error) {
-        if (!(error instanceof AgentContainerAlreadyRunningError) || !removalWasInFlight || attempt >= AgentWorkspaceRestoreWakeFlow.ALREADY_RUNNING_RETRIES) throw error;
-        this.logger.warn(`[WorkspaceRestore] container still running right after a removal held its gate; retrying inventory (${ attempt + 1 }/${ AgentWorkspaceRestoreWakeFlow.ALREADY_RUNNING_RETRIES })`);
+        if (!(error instanceof AgentContainerAlreadyRunningError) || !removalWasInFlight || attempt >= AgentContainerWakeFlow.ALREADY_RUNNING_RETRIES) throw error;
+        this.logger.warn(`[AgentContainer] container still running right after a removal held its gate; retrying inventory (${ attempt + 1 }/${ AgentContainerWakeFlow.ALREADY_RUNNING_RETRIES })`);
         await this.sleep(this.retryDelayMs);
       }
     }
