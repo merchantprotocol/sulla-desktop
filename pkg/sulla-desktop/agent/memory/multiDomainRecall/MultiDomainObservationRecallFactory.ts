@@ -24,7 +24,8 @@ export interface MultiDomainObservationRecallSettings {
 
 /**
  * Builds a read-only recall over the multi-domain observation tables.
- * Nothing in the runtime calls this yet; recall is not wired into the prompt path.
+ * MultiDomainObservationRecallProvider retains one instance for the process and
+ * the subconscious middleware invokes it additively alongside legacy v7 recall.
  */
 export class MultiDomainObservationRecallFactory {
   constructor(private readonly reader: MultiDomainObservationRecordReader = new MultiDomainObservationReadRepository()) {}

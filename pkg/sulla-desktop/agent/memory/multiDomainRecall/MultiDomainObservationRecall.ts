@@ -19,9 +19,9 @@ export class MultiDomainObservationRecall {
     private readonly source: MultiDomainObservationRecallSource,
   ) {}
 
-  async retrieve(query: unknown, signal?: AbortSignal): Promise<MultiDomainObservationRecallResult> {
+  async retrieve(query: unknown, signal?: AbortSignal, renderedBudget?: number): Promise<MultiDomainObservationRecallResult> {
     return this.source.withRequestSnapshot(async () => {
-      const result = await this.engine.retrieve(query, signal);
+      const result = await this.engine.retrieve(query, signal, renderedBudget);
       return { ...result, windowedDomains: this.source.windowedDomains };
     });
   }
