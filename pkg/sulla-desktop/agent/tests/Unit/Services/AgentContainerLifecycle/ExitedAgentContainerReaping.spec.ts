@@ -524,6 +524,23 @@ describe('S5 · dead containers of finished jobs are removed; parked, chat and u
     expect(result.skippedCounts['unpushed-work']).toBe(1);
   });
 
+  // Story: Cleanup never deletes a stopped agent container with unpushed git work (F2/M2)
+  // Asked: 2026-12-16 · Source: epic review message from orchestrator (#4047 F2)
+  // Catches: a clean receipt for one repo hiding a second repo (deeper than the scan depth or under /var/tmp) that docker diff shows
+  it('keeps a container whose v2 receipt lists one clean repo when the offline cross-check finds another repo with unpushed commits', async() => {
+    const container = generation('m2', 'agent-job-m2', 2 * HOUR);
+    docker.add(container, COMPLETED).receipt(container, {
+      repos: [{ path: '/workspace/repo', branch: 'main', head: 'a', dirtyFiles: 0, unpushedCommits: 0, upstream: 'origin/main' }],
+    });
+    const probe = vi.fn(async() => ({ state: 'unpushed-work' as const, detail: '/var/tmp/deep/a/b/c/d/repo branch wip 2 unpushed commits/stashes, 0 dirty files' }));
+
+    const result = await pruner(docker, SETTINGS, undefined, { probe }).runScheduledPass();
+
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(docker.removed).toEqual([]);
+    expect(result.skippedCounts['unpushed-work']).toBe(1);
+  });
+
   // Story: Cleanup never deletes a stopped agent container that was started again while its git state was being checked (F1)
   // Asked: 2026-12-16 · Source: epic review message from orchestrator (#4047 F1)
   // Catches: docker rm -v on a container that woke up during the minutes-long offline probe

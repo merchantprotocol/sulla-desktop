@@ -240,4 +240,56 @@ describe('Git-state receipt scans every requested root', () => {
     expect(args.slice(0, 2)).toEqual(['sh', '-c']);
     expect(args.slice(-2)).toEqual(['/workspace/sulla-agents/h', '/workspace']);
   });
+
+  // Story: Cleanup never deletes a stopped agent container with unpushed git work (F2/M3)
+  // Asked: 2026-12-16 · Source: epic review message from orchestrator (#4047 F2)
+  // Catches: a commit on a local branch that was never pushed being invisible once HEAD is back on a branch equal to its upstream
+  it('counts an unpushed commit on another local branch after checking out the pushed branch (real git)', async() => {
+    const { spawnSync } = await import('node:child_process');
+    const { mkdtempSync, mkdirSync, rmSync } = await import('node:fs');
+    const os = await import('node:os');
+    const nodePath = await import('node:path');
+    const root = mkdtempSync(nodePath.join(os.tmpdir(), 'sulla-git-branches-'));
+    const env = {
+      ...process.env, HOME: root, GIT_CONFIG_NOSYSTEM: '1',
+      GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid',
+    };
+    const git = (cwd: string, ...args: string[]) => {
+      const result = spawnSync('git', args, { cwd, env, encoding: 'utf8' });
+      if (result.status !== 0) throw new Error(result.stderr);
+    };
+    try {
+      const remote = nodePath.join(root, 'remote.git');
+      const workspace = nodePath.join(root, 'workspace');
+      const repo = nodePath.join(workspace, 'repo');
+      mkdirSync(workspace);
+      git(root, 'init', '--quiet', '--bare', '--initial-branch=main', remote);
+      git(root, 'clone', '--quiet', remote, repo);
+      git(repo, 'checkout', '--quiet', '-B', 'main');
+      git(repo, 'commit', '--quiet', '--allow-empty', '-m', 'base');
+      git(repo, 'push', '--quiet', '-u', 'origin', 'main');
+      git(repo, 'checkout', '--quiet', '-b', 'feature');
+      git(repo, 'commit', '--quiet', '--allow-empty', '-m', 'never pushed');
+      git(repo, 'checkout', '--quiet', 'main');
+
+      const writes: string[] = [];
+      const recorder = new AgentWorkspaceGitStateRecorder(
+        { exec: async(_name, args) => spawnSync(args[0], args.slice(1), { env, encoding: 'utf8' }).stdout },
+        { replace: async(_path, content) => { writes.push(content) } },
+        { now: () => CHECKED_AT },
+        logger(),
+        undefined,
+        20_000,
+      );
+
+      await recorder.record({ ...TARGET, workspaceRoots: [workspace] });
+
+      const receipt = JSON.parse(writes[0]) as AgentWorkspaceGitStateReceipt;
+      const entry = receipt.repos.find(candidate => candidate.path === repo);
+      expect(entry?.branch).toBe('main');
+      expect(entry?.unpushedCommits).toBeGreaterThan(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
