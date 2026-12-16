@@ -36,7 +36,7 @@ export interface AgentContainerLifecycleDependencies {
   policy: AgentContainerLifecyclePolicy;
   /** The single gated remover; the pruner's legacy path uses the same one. */
   remover: AgentContainerRemover;
-  /** Story A's dependency reclaimer; absent = the low-disk pass skips the deps step. */
+  /** The dependency reclaimer; absent = the low-disk pass skips the deps step. */
   reclaimer?: AgentContainerDependencyReclaimerPort;
   /** Timer-path removals in flight at once (low-disk removals run one at a time to re-measure). */
   concurrency?: number;

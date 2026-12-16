@@ -20,7 +20,8 @@ const PROTECTED_CONTAINER_NAMES = [
  * container may be removed: any non-running agent container (parked,
  * finished, stopped or failed) idle for the one idle retention (24 h by
  * default), or any of them at once under low disk. There is no save step.
- * Running containers, top-level chats and unknown state are always kept; the
+ * Running containers, top-level chats, unknown state and containers with no
+ * persistence hash (not wake-serialisable) are always kept; the
  * remover re-checks all of this under the per-hash gate.
  */
 export class AgentContainerLifecyclePolicy {
@@ -46,6 +47,9 @@ export class AgentContainerLifecyclePolicy {
     const taskText = container.labels['com.sulla.task-index'];
     const taskIndex = taskText !== undefined && /^\d+$/.test(taskText) ? Number(taskText) : Number.NaN;
     if (!container.id || !jobId || !Number.isSafeInteger(taskIndex)) return this.keep('job-identity-missing');
+    // Without a persistence hash the remover cannot share the per-hash gate with a wake, so a
+    // removal could race a relaunch. Kept in every mode; the low-disk deps step still reclaims it.
+    if (!container.persistenceHash) return this.keep('persistence-hash-missing', jobId, taskIndex);
 
     const ageMs = now - idleSinceMs;
     if (container.status === 'created' && ageMs < this.settings.idleRetentionMs) return this.keep('created-container-too-young', jobId, taskIndex);

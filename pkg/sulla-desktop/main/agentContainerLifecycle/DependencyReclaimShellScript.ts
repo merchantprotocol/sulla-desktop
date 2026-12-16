@@ -21,8 +21,10 @@ export interface DependencyReclaimScriptReport {
  * POSIX sh (dash/busybox/bash) script that finds and deletes git-ignored dependency and build
  * output directories under one workspace root. Safety rules, in order:
  *  1. Busy guard (`$3 = 1`, container mode; `$4` is the proc root, `/proc` in production). Any
- *     process in the container counts as busy, and the whole run aborts before anything is
- *     looked at, when it shows EVIDENCE of using the workspace:
+ *     process in the container counts as busy when it shows EVIDENCE of using the workspace. The
+ *     scan (`busyscan`) runs before anything is looked at AND again immediately before every
+ *     rename in step 7; a busy result prints the B lines and ends the run, so dirs already deleted
+ *     stay deleted and nothing further is renamed. Evidence is:
  *       - its cwd (/proc/<pid>/cwd) is the workspace root or below it (PID 1, the container's
  *         own entry command started in the workdir, is exempt from this one signal), or
  *       - it holds an open fd (ls -l /proc/<pid>/fd) on a path inside a heavy dir of the root, or
@@ -50,13 +52,16 @@ export interface DependencyReclaimScriptReport {
  *     (dir + first two levels, .vite/.vitest/.cache markers, sibling lockfiles) must be at or
  *     before it, or nothing is deleted. Package files keep their tarball mtimes, so only
  *     directory/marker/lockfile times are trusted as activity.
- *  7. Each dir is first renamed to `<parent>/.sulla-reclaim-<rand>` (atomic, the commit point),
+ *  7. Right before each rename the busy scan (container mode) and that dir's own idle cutoff are
+ *     re-checked; a dir written after the cutoff since the scan is kept as `became-active`.
+ *     Each dir is then renamed to `<parent>/.sulla-reclaim-<rand>` (atomic, the commit point),
  *     then the renamed dir is deleted. A run killed by its time budget therefore leaves either the
  *     whole dir (with its package-manager marker such as node_modules/.package-lock.json or
  *     .modules.yaml) or nothing at the original path, never a half-emptied dir that a later
  *     `npm install` would trust. A dir that cannot be renamed is kept, never emptied in place.
  * Output lines (tab separated): B pid why | U | E msg | S path reason | R newest | N newest |
  * D path kb | P path kb (renamed, partially deleted) | L leftover kb.
+ * B lines can follow D/P/L lines when an install starts mid-run; the bytes already freed count.
  */
 export class DependencyReclaimShellScript {
   static readonly PROCESS_NAME = 'sulla-deps-reclaim';
@@ -125,7 +130,8 @@ export class DependencyReclaimShellScript {
       `heavypath() { case "/$1/" in ${ heavyPaths }) return 0;; esac; return 1; }`,
       String.raw`ismount() { [ -r "$procroot/self/mountinfo" ] || return 1; SULLA_D=$1 awk 'function un(s) { gsub(/\\040/, " ", s); gsub(/\\011/, "\t", s); gsub(/\\012/, "\n", s); gsub(/\\134/, "\\\\", s); return s } BEGIN { d = ENVIRON["SULLA_D"]; f = 1 } { m = un($5); if (m == d || index(m, d "/") == 1) f = 0 } END { exit f }' "$procroot/self/mountinfo"; }`,
       'case "$root" in /?*) ;; *) printf "E\\troot must be an absolute path below /\\n"; exit 0;; esac',
-      'if [ "$busycheck" = 1 ]; then',
+      // Busy scan as a function: run once up front and again right before every rename.
+      'busyscan() {',
       '  busy=0',
       '  for p in "$procroot"/[0-9]*; do',
       '    pid=${p##*/}',
@@ -168,8 +174,9 @@ export class DependencyReclaimShellScript {
       '    [ -n "$why" ] || continue',
       '    busy=1; printf "B\\t%s\\t%.200s: %.160s %.160s\\n" "$pid" "$why" "$a0" "$s"',
       '  done',
-      '  [ "$busy" = 0 ] || exit 0',
-      'fi',
+      '  [ "$busy" = 0 ]',
+      '}',
+      'if [ "$busycheck" = 1 ]; then busyscan || exit 0; fi',
       '[ -d "$root" ] && [ ! -L "$root" ] || { printf "U\\n"; exit 0; }',
       // Dirs a cut-off run already renamed away: deleting them is always safe.
       `left=$(find "$root" -xdev -name .git -prune -o -type d -name '${ prefix }*' -print -prune 2>/dev/null)`,
@@ -218,6 +225,10 @@ export class DependencyReclaimShellScript {
       '  kb=$(du -sk "$d" 2>/dev/null | cut -f1); kb=${kb:-0}',
       '  rnd=$(od -An -N6 -tx1 /dev/urandom 2>/dev/null | tr -d " \\n")',
       `  tmp="$(dirname "$d")/${ prefix }$$-$i\${rnd:+-$rnd}"`,
+      // Re-checked right before each rename: an install may have started while earlier dirs were
+      // scanned or deleted. Dirs already deleted stay deleted; nothing further is renamed.
+      '  if [ "$cutoff" != 0 ]; then m=$(newestof "$d" "$(dirname "$d")"); if [ -n "$m" ] && [ "$m" -gt "$cutoff" ]; then printf "S\\t%s\\tbecame-active\\n" "$d"; continue; fi; fi',
+      '  if [ "$busycheck" = 1 ]; then busyscan || exit 0; fi',
       // The rename is the commit point; a dir that will not rename is kept whole.
       '  if [ -e "$tmp" ] || [ -L "$tmp" ] || ! mv -- "$d" "$tmp" 2>/dev/null; then printf "S\\t%s\\trename-failed\\n" "$d"; continue; fi',
       '  rm -rf -- "$tmp" 2>/dev/null',

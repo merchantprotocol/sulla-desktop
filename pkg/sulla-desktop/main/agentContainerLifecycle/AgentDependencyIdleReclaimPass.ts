@@ -31,13 +31,6 @@ export interface DependencyReclaimWorkspaceGate {
   tryRunExclusive<T>(persistenceHash: string, work: () => Promise<T>, holder?: 'removal'): Promise<DependencyReclaimGateAttempt<T>>;
 }
 
-/** Used until the shared removal gate is wired in: no other holder exists, so it always runs. */
-export class UncontendedDependencyReclaimGate implements DependencyReclaimWorkspaceGate {
-  async tryRunExclusive<T>(_persistenceHash: string, work: () => Promise<T>): Promise<DependencyReclaimGateAttempt<T>> {
-    return { ran: true, value: await work() };
-  }
-}
-
 export interface AgentDependencyIdleReclaimSummary {
   status:     'completed' | 'disabled' | 'failed';
   checked:    number;
@@ -59,8 +52,9 @@ export class AgentDependencyIdleReclaimPass {
     private readonly reclaimer: DependencyReclaimer,
     private readonly settings: DependencyReclaimSettingsPort,
     private readonly logger: DependencyReclaimLogger,
-    private readonly clock: DependencyReclaimClock = { now: () => Date.now() },
-    private readonly gate: DependencyReclaimWorkspaceGate = new UncontendedDependencyReclaimGate(),
+    private readonly clock: DependencyReclaimClock,
+    /** Required: the shared AgentWorkspaceRemovalGate, so a stopped layer is never touched mid-wake. */
+    private readonly gate: DependencyReclaimWorkspaceGate,
     private readonly tracker = new DependencyIdleTracker(),
   ) {}
 
@@ -84,9 +78,10 @@ export class AgentDependencyIdleReclaimPass {
         this.logger.warn(`[AgentDependencyReclaim] ${ container.name } idle reclaim failed: ${ (error as Error)?.message ?? String(error) }`);
         return 'error';
       });
-      if (typeof outcome === 'string') {
-        summary.skipped[outcome] = (summary.skipped[outcome] ?? 0) + 1;
-      } else {
+      const reason = typeof outcome === 'string' ? outcome : outcome.skippedReason;
+      if (reason) summary.skipped[reason] = (summary.skipped[reason] ?? 0) + 1;
+      // A run stopped mid-way by a busy install still freed what it deleted before stopping.
+      if (typeof outcome !== 'string') {
         summary.reclaimed += outcome.removedPaths.length ? 1 : 0;
         summary.bytesFreed += outcome.bytesFreed;
       }
@@ -116,6 +111,6 @@ export class AgentDependencyIdleReclaimPass {
   private record(container: AgentContainerWorkspaceInfo, result: DependencyReclaimResult | string, now: number): DependencyReclaimResult | string {
     if (typeof result === 'string') return result;
     if (result.skippedReason === 'busy') this.tracker.markBusy(container.id, now);
-    return result.skippedReason ?? result;
+    return result;
   }
 }

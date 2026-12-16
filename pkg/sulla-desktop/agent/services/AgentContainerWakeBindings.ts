@@ -3,36 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { AgentWorkspaceRemovalGateRegistry } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
+
 import type { AgentWorkspaceRemovalGatePort, ContainerBeforeStopHook } from './AgentContainerWakeTypes';
-
-/** In-process per-hash gate used until the shared AgentWorkspaceRemovalGate is bound. Same semantics. */
-export class InProcessWorkspaceRemovalGate implements AgentWorkspaceRemovalGatePort {
-  private readonly tails = new Map<string, Promise<void>>();
-  private readonly holders = new Map<string, number>();
-
-  async runExclusive<T>(persistenceHash: string, fn: () => Promise<T>): Promise<T> {
-    const previous = this.tails.get(persistenceHash) ?? Promise.resolve();
-    let release!: () => void;
-    const current = new Promise<void>(resolve => { release = resolve; });
-    const tail = previous.then(() => current);
-    this.tails.set(persistenceHash, tail);
-    this.holders.set(persistenceHash, (this.holders.get(persistenceHash) ?? 0) + 1);
-    try {
-      await previous;
-      return await fn();
-    } finally {
-      release();
-      const remaining = (this.holders.get(persistenceHash) ?? 1) - 1;
-      if (remaining > 0) this.holders.set(persistenceHash, remaining);
-      else this.holders.delete(persistenceHash);
-      if (this.tails.get(persistenceHash) === tail) this.tails.delete(persistenceHash);
-    }
-  }
-
-  isHeld(persistenceHash: string): boolean {
-    return (this.holders.get(persistenceHash) ?? 0) > 0;
-  }
-}
 
 /**
  * A launch's hold on the removal gate. `runExclusive` takes a callback; a
@@ -62,12 +35,13 @@ export class WorkspaceRemovalGateHold {
 }
 
 /**
- * Wiring the launcher reads on every launch and close. The service
- * registrations bind the shared removal gate and the before-stop hook once at
- * startup; state lives on this instance, not in module scope.
+ * Wiring the launcher reads on every launch and close. The gate defaults to
+ * the shared main-process AgentWorkspaceRemovalGate, so a launch that runs
+ * before the startup binding still serialises with the remover; tests swap it
+ * with useRemovalGate. State lives on this instance, not in module scope.
  */
 export class AgentContainerWakeBindings {
-  private boundGate: AgentWorkspaceRemovalGatePort = new InProcessWorkspaceRemovalGate();
+  private boundGate: AgentWorkspaceRemovalGatePort = AgentWorkspaceRemovalGateRegistry.shared();
   private boundBeforeStop?: ContainerBeforeStopHook;
 
   useRemovalGate(gate: AgentWorkspaceRemovalGatePort): void { this.boundGate = gate }
