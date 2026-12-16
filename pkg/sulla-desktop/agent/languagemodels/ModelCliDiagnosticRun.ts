@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { CliExitEvidence } from './CliExitEvidence';
 import { CliFaultError, CliHandoffFailure, CliRecoveryExhaustedError, ContainerLifecycleLostError } from './cliFaultRecovery';
 import { QuotaExceeded, RateLimited } from './failures';
 import { InfrastructureFailure } from './providerRecovery';
@@ -43,6 +44,8 @@ export class ModelCliDiagnosticRun {
   private runtimeExecStartedForAttempt = false;
   private timeoutRecordedForAttempt = false;
   private lastActivityTraceAt: number | undefined;
+  /** Exit evidence of this attempt's failed process; consumed by the next failure line. */
+  private lastExit: CliExitEvidence | undefined;
 
   constructor(
     private readonly cli: ModelCliId,
@@ -115,7 +118,8 @@ export class ModelCliDiagnosticRun {
     this.emitLifecycleTrace('model_activity', { at, source: 'cli_output' });
   }
 
-  processExited(outcome: 'completed' | 'failed' | 'cancelled' | 'timeout' | 'unknown'): void {
+  processExited(outcome: 'completed' | 'failed' | 'cancelled' | 'timeout' | 'unknown', exit?: CliExitEvidence): void {
+    this.lastExit = outcome === 'failed' || outcome === 'unknown' ? exit : undefined;
     if (!this.processStartedForAttempt) return;
     const status = outcome === 'cancelled' ? 'stopped' : outcome;
     const success = outcome === 'completed' ? true
@@ -233,8 +237,17 @@ export class ModelCliDiagnosticRun {
         ? { resetAfterSeconds: this.safeSeconds(fields.resetAfterSeconds, 30 * 24 * 60 * 60) }
         : {}),
       ...(this.source ? { source: this.source } : {}),
+      ...(fields.outcome === 'retrying' || fields.outcome === 'failed' ? this.takeExitFields() : {}),
     };
     try { this.write(`[ModelCliError] ${ JSON.stringify(record) }`) } catch { /* diagnostics must never affect a CLI run */ }
+  }
+
+  /** The failed process's exit code and stderr tail, reported once on the failure line that follows it. */
+  private takeExitFields(): ReturnType<CliExitEvidence['fields']> {
+    const exit = this.lastExit;
+    this.lastExit = undefined;
+
+    return exit?.fields() ?? {};
   }
 
   private emitLifecycleTrace(

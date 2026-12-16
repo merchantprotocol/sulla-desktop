@@ -243,9 +243,19 @@ export class DomainMemoryWriter {
       let abandoned = 0;
       let parked = 0;
       let firstError: unknown = null;
+      // Already failing before this batch: a new failure is the writer's (an
+      // outage), not the thread's, so it must not use up the thread's attempts.
+      const inOutage = this.consecutiveFailures > 0;
+      const returnUncounted: string[] = [];
       for (const thread of batch.threads) {
         if (this.stopped) {
           handBack.push(thread.threadId);
+          continue;
+        }
+        if (firstError !== null) {
+          // One failed model run stops the batch: the rest wait for the backoff
+          // instead of each launching another doomed run right away.
+          returnUncounted.push(thread.threadId);
           continue;
         }
         try {
@@ -289,7 +299,12 @@ export class DomainMemoryWriter {
             continue;
           }
           firstError ??= error;
-          if (this.inbox.canRetryFailure(thread)) {
+          if (inOutage) {
+            returnUncounted.push(thread.threadId);
+            this.logger.warn('[MemoryWriter] thread review failed while the writer keeps failing; returning it without using an attempt', {
+              domain: this.domain, batchId: batch.batchId, threadId: thread.threadId, attempts: thread.attempts, error: this.errorName(error),
+            });
+          } else if (this.inbox.canRetryFailure(thread)) {
             handBack.push(thread.threadId);
             this.logger.warn('[MemoryWriter] thread review failed; handing it back', {
               domain: this.domain, batchId: batch.batchId, threadId: thread.threadId, attempts: thread.attempts, error: this.errorName(error),
@@ -304,12 +319,13 @@ export class DomainMemoryWriter {
         }
       }
       if (handBack.length) await this.inbox.releaseThreads(batch.batchId, handBack);
+      if (returnUncounted.length) await this.inbox.returnUncounted(batch.batchId, returnUncounted, this.nextBackoffMs());
       if (idle.length) await this.inbox.defer(batch.batchId, idle);
       for (const [delayMs, threadIds] of postponed) await this.inbox.postpone(batch.batchId, threadIds, delayMs);
       const acked = await this.inbox.ack(batch.batchId);
       this.logger.info(this.event('batch_done', {
         batchId: batch.batchId, threads: batch.threads.length, reviewed: reviewedThreads, deferred: idle.length,
-        caughtUp, awaitingMaterial: awaiting, abandonedNoMaterial: abandoned, parked, handedBack: handBack.length, completed: acked.completed, requeued: acked.requeued,
+        caughtUp, awaitingMaterial: awaiting, abandonedNoMaterial: abandoned, parked, handedBack: handBack.length, returnedUncounted: returnUncounted.length, completed: acked.completed, requeued: acked.requeued,
       }));
       if (firstError !== null) {
         this.fail(batch.batchId, firstError);
@@ -474,10 +490,15 @@ export class DomainMemoryWriter {
     }
   }
 
+  /** The backoff the next fail() will set: doubles per consecutive failed batch, capped. */
+  private nextBackoffMs(): number {
+    return Math.min(this.options.maxBackoffMs, this.options.backoffMs * 2 ** Math.min(30, this.consecutiveFailures));
+  }
+
   private fail(batchId: string | null, error: unknown): void {
+    const delay = this.nextBackoffMs();
     this.counters.failures++;
     this.consecutiveFailures++;
-    const delay = Math.min(this.options.maxBackoffMs, this.options.backoffMs * 2 ** (this.consecutiveFailures - 1));
     this.retryAt = this.now() + delay;
     this.logger.warn('[MemoryWriter] batch failed; retrying later', {
       domain: this.domain, batchId, retryInMs: delay, error: this.errorName(error),
