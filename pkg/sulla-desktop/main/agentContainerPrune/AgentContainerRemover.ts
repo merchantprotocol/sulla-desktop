@@ -40,9 +40,12 @@ export interface AgentContainerRemoverDependencies {
  * a hash already held (a launch in progress) is skipped until the next pass.
  * Inside the gate, right before the destructive step, it re-checks that no
  * launch is waiting on the hash and that the container is still stopped and
- * still removable, and that its git-state receipt proves every repo clean
- * (the checkout lives in the writable layer, so unpushed or unknown work keeps
- * the container). There is no save step: a parked agent whose container was
+ * still removable, and that its git state is proven clean (the checkout lives
+ * in the writable layer, so unpushed or unknown work keeps the container).
+ * The slow part of the git check (the offline probe, up to minutes) runs BEFORE
+ * the gate is taken, so a wake of the same agent never waits behind it; inside
+ * the gate the check is asked again for the same stopped run, which re-reads
+ * the receipt and the probe's per-run cached answer. There is no save step: a parked agent whose container was
  * removed simply gets a fresh container on wake.
  */
 export class AgentContainerRemover {
@@ -59,6 +62,12 @@ export class AgentContainerRemover {
     if (this.dependencies.gate.hasWaiter(key)) {
       this.dependencies.logger.info(`Kept ${ name }: a launch is waiting on its workspace; retrying next pass.`);
       return { status: 'skipped', reason: 'launch-waiting' };
+    }
+    // Slow proof outside the gate; the offline probe caches its answer for this exact stopped run.
+    const early = await this.checkGitSafety(request.container);
+    if (!early.safe) {
+      this.dependencies.logger.warn(`Kept ${ name } (${ early.reason }): ${ early.message }`);
+      return { status: 'skipped', reason: early.reason };
     }
     const attempt = await this.dependencies.gate.tryRunExclusive(key, () => this.removeHeld(request, key), 'removal');
     if (!attempt.ran) {
@@ -105,13 +114,15 @@ export class AgentContainerRemover {
       this.dependencies.logger.info(`Kept ${ name }: it was woken or changed before removal.`);
       return { status: 'skipped', reason: 'recheck-not-removable' };
     }
+    // Same stopped run as the check before the gate (proven above), so this re-reads the receipt and
+    // the probe's cached per-run answer instead of probing again while the gate is held.
     const gitSafety = await this.checkGitSafety(current);
     if (!gitSafety.safe) {
       this.dependencies.logger.warn(`Kept ${ name } (${ gitSafety.reason }): ${ gitSafety.message }`);
       return { status: 'skipped', reason: gitSafety.reason };
     }
-    // The git check can take minutes (offline probe). Its proof only covers the run it inspected,
-    // so the container must still be that same stopped run right before docker rm -v.
+    // The git proof only covers the run it inspected, so the container must still be that same
+    // stopped run right before docker rm -v.
     const confirmed = await this.reinspect(current);
     if (!confirmed) {
       this.dependencies.logger.info(`Skipped ${ name }: the container disappeared during the git check; nothing to remove.`);

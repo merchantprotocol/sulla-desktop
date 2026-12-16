@@ -8,6 +8,8 @@ import {
   AgentWorkspaceGitStateParser,
 } from '@pkg/agent/services/AgentWorkspaceGitStateRecorder';
 
+import { StoppedAgentContainerRunAnswerCache } from './StoppedAgentContainerRunAnswerCache';
+
 import type { AgentContainerInventoryItem } from './AgentContainerPruneTypes';
 import type { GuestScriptRunnerPort } from './GuestConversationWorkspaceRemover';
 
@@ -17,9 +19,20 @@ export type StoppedAgentContainerGitState =
   | { state: 'unpushed-work'; detail: string }
   | { state: 'unknown'; detail: string };
 
-/** Asked by AgentContainerGitSafetyGate when a stopped container has no usable git-state receipt. */
+/**
+ * Every git repository root `docker rm -v` would destroy (writable layer + anonymous volumes),
+ * as absolute paths inside the container, or `unknown` when that cannot be listed.
+ */
+export type StoppedAgentContainerGitRoots =
+  | { state: 'listed'; roots: string[] }
+  | { state: 'unknown'; detail: string };
+
+/** Asked by AgentContainerGitSafetyGate about a STOPPED container before `docker rm -v`. */
 export interface StoppedAgentContainerGitStatePort {
+  /** Full offline proof: every repository's dirty files, unpushed commits and stashes. */
   probe(container: AgentContainerInventoryItem): Promise<StoppedAgentContainerGitState>;
+  /** Cheap step only (docker diff + anonymous-volume scan): which repositories would be destroyed. */
+  listGitRoots(container: AgentContainerInventoryItem): Promise<StoppedAgentContainerGitRoots>;
 }
 
 export interface StoppedAgentContainerGitStateProbeOptions {
@@ -78,8 +91,10 @@ const DEFAULT_OPTIONS: StoppedAgentContainerGitStateProbeOptions = {
  * are not inspected.
  * 1. `docker diff` (works on stopped containers): no added/changed path under a
  *    `.git` directory means the agent created or touched no repository in the
- *    writable layer. Git clones inside package-manager caches (node_modules,
- *    .cache, .npm, .yarn, .pnpm-store) are dependencies, not agent work.
+ *    writable layer. Git clones under a node_modules directory, or under one of
+ *    the container's absolute package-manager cache directories (`cacheDirectories`),
+ *    are dependencies, not agent work. A repository merely NAMED like a cache
+ *    (.cache, .gradle, ...) anywhere else is counted.
  * 2. Anonymous volumes (64-hex names) are searched read-only for `.git`.
  * 3. Each repository found is mounted read-only into a throwaway sandbox of the
  *    container's own image (no network, read-only root, no capabilities) and the
@@ -97,6 +112,10 @@ const DEFAULT_OPTIONS: StoppedAgentContainerGitStateProbeOptions = {
  * label naming the probed container, and leftovers from an earlier, killed probe
  * of that container (sandboxes and scratch copies) are removed when the next
  * probe of it starts.
+ * `listGitRoots` runs only step 1 and 2 and returns the repository roots, so the
+ * safety gate can check that a clean receipt really covered every one of them.
+ * Each probe first deletes scratch entries older than `timeoutMs` that any
+ * earlier, killed probe left behind.
  * Answers are cached per container run (id + StartedAt + FinishedAt) for the
  * life of this instance, which the runtime factory keeps across prune passes:
  * a stopped run's writable layer does not change until it is started again,
@@ -109,9 +128,10 @@ export class StoppedAgentContainerGitStateProbe implements StoppedAgentContainer
 import json, os, re, shutil, signal, stat, subprocess, sys, tarfile, tempfile, time
 
 HEX64 = re.compile(r"[0-9a-f]{64}")
-# Package-manager caches clone git dependencies (e.g. /tmp/.cache/yarn/v6/.tmp/<hash>/.git); they are not agent work.
-CACHE_PARTS = {"node_modules", ".cache", ".npm", ".yarn", ".pnpm-store", ".cargo", ".gradle", ".gem", ".bundle"}
-# Absolute cache directories from the agent container's runtime environment (CARGO_HOME, GEM_HOME, ...).
+# Only node_modules is skipped by NAME (as the receipt scan does). Any other cache is skipped only by its
+# absolute path below: a real repository under e.g. /workspace/x/.cache/repo or <ws>/proj/.gradle is agent work.
+CACHE_NAMES = {"node_modules"}
+# Absolute cache directories from the agent container's runtime environment (CARGO_HOME, YARN_CACHE_FOLDER, ...).
 CACHE_DIRS = []
 SANDBOX_LABEL = "com.sulla.git-probe-for"
 # [monotonic deadline]; set once in entry().
@@ -127,7 +147,7 @@ def remaining():
     return DEADLINE[0] - time.monotonic()
 
 def is_cache(path):
-    if any(part in CACHE_PARTS for part in path.split("/")):
+    if any(part in CACHE_NAMES for part in path.split("/")):
         return True
     return any(path == base or path.startswith(base + "/") for base in CACHE_DIRS)
 
@@ -175,7 +195,7 @@ def git_roots_in_volume(source, budget):
             found.append(current)
         keep = []
         for name in dirs:
-            if name == ".git" or name in CACHE_PARTS:
+            if name == ".git" or name in CACHE_NAMES:
                 continue
             full = os.path.join(current, name)
             info = os.lstat(full)
@@ -237,6 +257,35 @@ def remove_stale_scratch(job_dir, cid):
         if name.startswith(cid[:12] + "-"):
             shutil.rmtree(os.path.join(job_dir, name), ignore_errors=True)
 
+def sweep_stale_scratch(request):
+    # Scratch copies older than the caller's whole timeout belong to a probe that is certainly dead
+    # (killed mid-copy, or its cleanup was interrupted); remove them whatever container they came from.
+    root, volume = str(request.get("scratchRoot") or ""), str(request.get("scratchVolume") or "")
+    max_age = int(request.get("staleScratchSeconds") or 0)
+    if max_age <= 0 or not root.startswith(volume.rstrip("/") + "/") or not os.path.isdir(root):
+        return
+    cutoff = time.time() - max_age
+    try:
+        job_dirs = os.listdir(root)
+    except OSError:
+        return
+    for job in job_dirs:
+        job_dir = os.path.join(root, job)
+        try:
+            job_info = os.lstat(job_dir)
+            if not stat.S_ISDIR(job_info.st_mode):
+                continue
+            for name in os.listdir(job_dir):
+                entry = os.path.join(job_dir, name)
+                info = os.lstat(entry)
+                if stat.S_ISDIR(info.st_mode) and info.st_mtime < cutoff:
+                    shutil.rmtree(entry, ignore_errors=True)
+            # Only a job directory nobody has written to within the timeout; a live probe's is newer.
+            if job_info.st_mtime < cutoff:
+                os.rmdir(job_dir)
+        except OSError:
+            pass
+
 def sandbox(docker, cid, image, user, host_path, request):
     if any(ch in host_path for ch in ",\n\r\t"):
         return {"source": host_path, "error": "path cannot be bind-mounted safely"}
@@ -261,6 +310,7 @@ def sandbox(docker, cid, image, user, host_path, request):
 
 def main(request, docker, cid):
     remove_sandboxes(docker, cid)
+    sweep_stale_scratch(request)
     inspected = run([docker, "inspect", "--type", "container", cid], 15)
     if inspected.returncode != 0:
         unknown("docker inspect failed")
@@ -272,7 +322,7 @@ def main(request, docker, cid):
     if diff.returncode != 0:
         unknown("docker diff failed")
     roots, added = git_roots_from_diff(diff.stdout.decode("utf-8", "replace"))
-    volume_repos = []
+    volume_repos, volume_roots = [], []
     budget = [200000]
     for mount in info.get("Mounts") or []:
         # Only anonymous volumes die with docker rm -v; binds and named volumes survive it.
@@ -281,10 +331,21 @@ def main(request, docker, cid):
         source = str(mount.get("Source") or "")
         if not source or not os.path.isdir(source):
             unknown("anonymous volume " + str(mount.get("Name"))[:12] + " is not readable")
+        destination = str(mount.get("Destination") or "").rstrip("/")
+        if not destination.startswith("/"):
+            unknown("anonymous volume " + str(mount.get("Name"))[:12] + " has no mount destination")
         try:
-            volume_repos += git_roots_in_volume(source, budget)
+            found = git_roots_in_volume(source, budget)
         except Exception as error:
             unknown("anonymous volume scan failed: " + str(error)[:200])
+        volume_repos += found
+        # The same repositories as the container saw them, to compare with the receipt's paths.
+        volume_roots += [destination + path[len(source.rstrip("/")):] for path in found]
+    if request.get("mode") == "roots":
+        # Cheap listing only: every repository root rm -v would destroy, as paths inside the container.
+        if "/" in roots:
+            unknown("a repository sits at the container root")
+        answer({"state": "roots", "roots": sorted(roots | set(volume_roots))})
     if not roots and not volume_repos:
         answer({"state": "clean", "detail": "no git repository in the writable layer or anonymous volumes"})
     if "/" in roots:
@@ -328,6 +389,9 @@ def main(request, docker, cid):
             result["source"] = root
             runs.append(result)
     finally:
+        # Stop the overall deadline first, so SIGALRM cannot cut the cleanup short and leave a partial
+        # copy behind; the steps after this point are bounded by their own subprocess timeouts.
+        signal.alarm(0)
         if scratch is not None:
             shutil.rmtree(scratch, ignore_errors=True)
             try:
@@ -366,8 +430,10 @@ entry()
 `;
 
   private readonly options: StoppedAgentContainerGitStateProbeOptions;
-  /** Answers per container run; insertion order doubles as age for eviction. */
-  private readonly results = new Map<string, { answer: Promise<StoppedAgentContainerGitState>; settledAt: number | null }>();
+  /** Full-probe answers per container run. */
+  private readonly results: StoppedAgentContainerRunAnswerCache<StoppedAgentContainerGitState>;
+  /** Repository-root listings per container run. */
+  private readonly rootListings: StoppedAgentContainerRunAnswerCache<StoppedAgentContainerGitRoots>;
 
   constructor(
     private readonly guest: GuestScriptRunnerPort,
@@ -376,56 +442,43 @@ entry()
     private readonly clock: StoppedAgentContainerGitStateClock = { now: () => Date.now() },
   ) {
     this.options = { ...DEFAULT_OPTIONS, ...options };
+    // StartedAt/FinishedAt change on every restart, so a cached answer only ever covers one stopped run.
+    // Only `unknown` answers expire; clean, unpushed-work and listed roots stay for the run.
+    this.results = new StoppedAgentContainerRunAnswerCache(this.options.unknownRetryMs, this.options.maxCachedResults, result => result.state === 'unknown', this.clock);
+    this.rootListings = new StoppedAgentContainerRunAnswerCache(this.options.unknownRetryMs, this.options.maxCachedResults, result => result.state === 'unknown', this.clock);
   }
 
   probe(container: AgentContainerInventoryItem): Promise<StoppedAgentContainerGitState> {
     if (container.running) return Promise.resolve({ state: 'unknown', detail: 'container is running' });
-    // StartedAt/FinishedAt change on every restart, so a cached answer only ever covers one stopped run.
-    const key = `${ container.id }|${ container.startedAt ?? '' }|${ container.finishedAt ?? container.finishedAtMs ?? '' }`;
-    const cached = this.results.get(key);
-    if (cached && !this.expired(cached.settledAt)) return cached.answer;
-    this.results.delete(key);
-    const entry: { answer: Promise<StoppedAgentContainerGitState>; settledAt: number | null } = { answer: this.inspect(container), settledAt: null };
-    // Only `unknown` answers get a settle time and so expire; clean and unpushed-work stay for the run.
-    void entry.answer.then(result => {
-      if (result.state === 'unknown') entry.settledAt = this.clock.now();
-    });
-    this.results.set(key, entry);
-    this.evictOldest();
 
-    return entry.answer;
+    return this.results.answer(container, () => this.inspect(container));
   }
 
-  private expired(settledAt: number | null): boolean {
-    return settledAt !== null && this.clock.now() - settledAt >= this.options.unknownRetryMs;
+  listGitRoots(container: AgentContainerInventoryItem): Promise<StoppedAgentContainerGitRoots> {
+    if (container.running) return Promise.resolve({ state: 'unknown', detail: 'container is running' });
+
+    return this.rootListings.answer(container, () => this.listRoots(container));
   }
 
-  private evictOldest(): void {
-    while (this.results.size > Math.max(1, this.options.maxCachedResults)) {
-      const oldest = this.results.keys().next().value;
-      if (oldest === undefined) return;
-      this.results.delete(oldest);
+  private async listRoots(container: AgentContainerInventoryItem): Promise<StoppedAgentContainerGitRoots> {
+    let decoded: Record<string, any>;
+    try {
+      const output = await this.guest.run(['python3', '-I', '-c', StoppedAgentContainerGitStateProbe.SCRIPT], JSON.stringify(this.request(container, 'roots')), this.options.timeoutMs);
+      decoded = JSON.parse(output);
+    } catch (error) {
+      return { state: 'unknown', detail: `git repository listing failed: ${ String(error).slice(0, 300) }` };
     }
+    if (decoded?.state !== 'roots' || !Array.isArray(decoded.roots) || decoded.roots.some((root: unknown) => typeof root !== 'string' || !root.startsWith('/'))) {
+      return { state: 'unknown', detail: String(decoded?.detail ?? 'git repository listing returned no result') };
+    }
+
+    return { state: 'listed', roots: decoded.roots as string[] };
   }
 
   private async inspect(container: AgentContainerInventoryItem): Promise<StoppedAgentContainerGitState> {
-    const request = {
-      id:                    container.id,
-      jobId:                 container.labels['com.sulla.job-id'] ?? null,
-      scratchVolume:         this.options.scratchVolume,
-      scratchRoot:           this.options.scratchRoot,
-      maxRepos:              this.options.maxRepos,
-      maxCopyBytes:          this.options.maxCopyBytes,
-      minFreeBytesAfterCopy: this.options.minFreeBytesAfterCopy,
-      gitSeconds:            this.options.gitSeconds,
-      deadlineSeconds:       this.guestDeadlineSeconds(),
-      cacheDirectories:      this.options.cacheDirectories,
-      script:                AGENT_WORKSPACE_GIT_STATE_SCRIPT,
-      wrapper:               AGENT_WORKSPACE_GIT_STATE_WRAPPER,
-    };
     let decoded: Record<string, any>;
     try {
-      const output = await this.guest.run(['python3', '-I', '-c', StoppedAgentContainerGitStateProbe.SCRIPT], JSON.stringify(request), this.options.timeoutMs);
+      const output = await this.guest.run(['python3', '-I', '-c', StoppedAgentContainerGitStateProbe.SCRIPT], JSON.stringify(this.request(container, 'probe')), this.options.timeoutMs);
       decoded = JSON.parse(output);
     } catch (error) {
       return { state: 'unknown', detail: `offline git probe failed: ${ String(error).slice(0, 300) }` };
@@ -436,6 +489,25 @@ entry()
     }
 
     return this.judge(decoded.runs);
+  }
+
+  private request(container: AgentContainerInventoryItem, mode: 'probe' | 'roots'): Record<string, unknown> {
+    return {
+      mode,
+      id:                    container.id,
+      jobId:                 container.labels['com.sulla.job-id'] ?? null,
+      scratchVolume:         this.options.scratchVolume,
+      scratchRoot:           this.options.scratchRoot,
+      maxRepos:              this.options.maxRepos,
+      maxCopyBytes:          this.options.maxCopyBytes,
+      minFreeBytesAfterCopy: this.options.minFreeBytesAfterCopy,
+      gitSeconds:            this.options.gitSeconds,
+      deadlineSeconds:       this.guestDeadlineSeconds(),
+      cacheDirectories:      this.options.cacheDirectories,
+      staleScratchSeconds:   Math.ceil(this.options.timeoutMs / 1000),
+      script:                AGENT_WORKSPACE_GIT_STATE_SCRIPT,
+      wrapper:               AGENT_WORKSPACE_GIT_STATE_WRAPPER,
+    };
   }
 
   /** The guest's own deadline: below the caller's timeout by the reserve, never under 10 s. */

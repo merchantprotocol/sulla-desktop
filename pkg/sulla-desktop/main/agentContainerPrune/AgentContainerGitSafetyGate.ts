@@ -6,7 +6,7 @@ import { WORKSPACE_GIT_STATE_RECEIPT_VERSION } from '@pkg/agent/services/AgentWo
 
 import type { AgentContainerInventoryItem, AgentWorkspaceGitStateReading } from './AgentContainerPruneTypes';
 import type { AgentWorkspaceDirectoryPort } from './GuestConversationWorkspaceRemover';
-import type { StoppedAgentContainerGitState, StoppedAgentContainerGitStatePort } from './StoppedAgentContainerGitStateProbe';
+import type { StoppedAgentContainerGitRoots, StoppedAgentContainerGitState, StoppedAgentContainerGitStatePort } from './StoppedAgentContainerGitStateProbe';
 
 /** Why a container must be kept: proven unpushed/dirty work, or git state that cannot be proven clean. */
 export type AgentContainerGitSafetyKeepReason = 'unpushed-work' | 'git-state-unknown';
@@ -16,6 +16,9 @@ export type AgentContainerGitSafetyVerdict =
   | { safe: true; proof?: string }
   | { safe: false; reason: AgentContainerGitSafetyKeepReason; message: string };
 
+/** A receipt that lists only clean repositories: removal still needs the offline listing to agree. */
+type CleanReceiptCandidate = { safe: 'candidate'; proof: string; repoPaths: string[] };
+
 /** What AgentContainerRemover asks right before `docker rm -v`. */
 export interface AgentContainerGitSafetyPort {
   check(container: AgentContainerInventoryItem): Promise<AgentContainerGitSafetyVerdict>;
@@ -24,9 +27,10 @@ export interface AgentContainerGitSafetyPort {
 export interface AgentContainerGitSafetyGateDependencies {
   directories: Pick<AgentWorkspaceDirectoryPort, 'readGitStates'>;
   /**
-   * Offline proof for a STOPPED container whose receipt cannot prove it clean
-   * (missing, errored, stale, or written for another generation). Absent =
-   * such containers stay unknown and are kept.
+   * Offline look at a STOPPED container: its repository listing cross-checks a
+   * clean receipt, and its full probe decides when the receipt is missing,
+   * errored, stale, foreign, or did not cover every repository. Absent = no
+   * container can be proven clean, so every one is kept.
    */
   stoppedProbe?: StoppedAgentContainerGitStatePort;
 }
@@ -42,9 +46,13 @@ export interface AgentContainerGitSafetyGateDependencies {
  * during this container's current run (checkedAt >= StartedAt). Then:
  * - any repo with dirty files or unpushed commits/stashes keeps the container
  *   as `unpushed-work`, whatever else the receipt says; nothing overrides that;
- * - the receipt alone proves the container clean only when it has no error,
- *   carries the current schema version, and lists at least one repository,
- *   every one clean.
+ * - a receipt with no error, the current schema version and at least one
+ *   repository, every one clean, is only a CANDIDATE proof: its scan is partial
+ *   (fixed roots, depth 4). The container may only be removed on it when the
+ *   offline listing (docker diff + anonymous volumes) of every repository
+ *   `docker rm -v` would destroy is complete and each listed root appears in
+ *   the receipt's repos. Any repository the receipt did not cover, or a listing
+ *   that fails, sends the container to the full offline probe.
  * A receipt that lists ZERO repositories is never proof on its own: an older
  * recorder scanned a VM path that does not exist inside container-local
  * agents and reported "0 repositories" while the agent's real checkout sat in
@@ -61,10 +69,19 @@ export class AgentContainerGitSafetyGate implements AgentContainerGitSafetyPort 
   ) {}
 
   async check(container: AgentContainerInventoryItem): Promise<AgentContainerGitSafetyVerdict> {
-    const verdict = await this.checkReceipt(container);
-    if (verdict.safe || verdict.reason !== 'git-state-unknown') return verdict;
+    const receipt = await this.checkReceipt(container);
+    // A receipt only ever KEEPS on its own (proven unpushed or dirty work); it never removes on its own.
+    if (receipt.safe === false && receipt.reason !== 'git-state-unknown') return receipt;
     const probe = this.dependencies.stoppedProbe;
-    if (!probe || container.running) return verdict;
+    let verdict: AgentContainerGitSafetyVerdict;
+    if (receipt.safe === 'candidate') {
+      if (!probe || container.running) return this.unknown(container, `${ receipt.proof }, but no offline listing can confirm it covered every repository`);
+      verdict = await this.crossCheck(container, receipt, probe);
+    } else {
+      if (!probe || container.running) return receipt;
+      verdict = receipt;
+    }
+    if (verdict.safe) return verdict;
     let offline: StoppedAgentContainerGitState;
     try {
       offline = await probe.probe(container);
@@ -79,8 +96,34 @@ export class AgentContainerGitSafetyGate implements AgentContainerGitSafetyPort 
     return { ...verdict, message: `${ verdict.message }; offline probe: ${ offline.detail }` };
   }
 
+  /**
+   * A clean receipt only proves the repositories it scanned. Removal is allowed on it only when every
+   * repository root the offline listing finds is one of the receipt's repos; otherwise `unknown`.
+   */
+  private async crossCheck(container: AgentContainerInventoryItem, candidate: CleanReceiptCandidate, probe: StoppedAgentContainerGitStatePort): Promise<AgentContainerGitSafetyVerdict> {
+    const proof = candidate.proof;
+    const covered = new Set(candidate.repoPaths.map(repoPath => this.normalize(repoPath)));
+    let listing: StoppedAgentContainerGitRoots;
+    try {
+      listing = await probe.listGitRoots(container);
+    } catch (error) {
+      return this.unknown(container, `${ proof }, but the repository listing failed: ${ String(error) }`);
+    }
+    if (listing.state !== 'listed') return this.unknown(container, `${ proof }, but the repository listing is unknown: ${ listing.detail }`);
+    const uncovered = listing.roots.filter(root => !covered.has(this.normalize(root)));
+    if (uncovered.length) {
+      return this.unknown(container, `${ proof }, but it did not cover ${ uncovered.length } repositories: ${ uncovered.slice(0, 5).join(', ') }`);
+    }
+
+    return { safe: true, proof: `${ proof }; covers all ${ listing.roots.length } repositories in the writable layer and anonymous volumes` };
+  }
+
+  private normalize(repoPath: string): string {
+    return repoPath.length > 1 ? repoPath.replace(/\/+$/, '') : repoPath;
+  }
+
   /** The receipt written at task close by AgentWorkspaceGitStateRecorder; see the class comment. */
-  private async checkReceipt(container: AgentContainerInventoryItem): Promise<AgentContainerGitSafetyVerdict> {
+  private async checkReceipt(container: AgentContainerInventoryItem): Promise<AgentContainerGitSafetyVerdict | CleanReceiptCandidate> {
     const hash = container.persistenceHash;
     const jobId = container.labels['com.sulla.job-id'];
     if (!hash) return this.unknown(container, 'container has no conversation workspace hash');
@@ -118,7 +161,7 @@ export class AgentContainerGitSafetyGate implements AgentContainerGitSafetyPort 
       return this.unknown(container, 'receipt has repositories whose git counts are unreadable');
     }
 
-    return { safe: true, proof: `receipt v${ gitState.version }: ${ gitState.repos.length } repositories clean` };
+    return { safe: 'candidate', proof: `receipt v${ gitState.version }: ${ gitState.repos.length } repositories clean`, repoPaths: gitState.repos.map(repo => repo.path) };
   }
 
   private unknown(container: AgentContainerInventoryItem, reason: string): AgentContainerGitSafetyVerdict {

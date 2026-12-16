@@ -114,6 +114,9 @@ export interface AgentWorkspaceGitStateTarget {
  * container user's $HOME (depth <= 4, same filesystem only, skipping node_modules), de-duplicated,
  * and prints one tab-separated `R` line per repo. GIT_OPTIONAL_LOCKS=0 keeps `git status` from
  * rewriting the index, so the probe changes nothing it inspects. A count that fails prints -1.
+ * The unpushed count is every commit reachable from HEAD or ANY local branch that no remote-tracking
+ * ref contains (`rev-list HEAD --branches --not --remotes`), so work on a branch that is not checked
+ * out, or on a branch whose upstream is another local branch, is never read as 0.
  * Stash entries are added to the unpushed count, since a stash never leaves the machine.
  * A requested root that is missing or not a directory prints an `E` line (the work may live there,
  * so its absence is never "no repositories"); /tmp and $HOME are optional extras.
@@ -145,9 +148,10 @@ export const AGENT_WORKSPACE_GIT_STATE_SCRIPT = [
   '  head=$(g rev-parse --verify --quiet HEAD 2>/dev/null || true)',
   '  upstream=$(g rev-parse --abbrev-ref --symbolic-full-name "@{u}" 2>/dev/null || true)',
   '  if out=$(g status --porcelain 2>/dev/null); then dirty=$(printf "%s" "$out" | grep -c . || true); else dirty=-1; fi',
-  '  if [ -z "$head" ]; then unpushed=0',
-  '  elif [ -n "$upstream" ]; then unpushed=$(g rev-list --count "@{u}..HEAD" 2>/dev/null) || unpushed=-1',
-  '  else unpushed=$(g rev-list --count HEAD --not --remotes 2>/dev/null) || unpushed=-1; fi',
+  // Every local commit not on any remote-tracking ref counts: HEAD (also detached) plus EVERY local
+  // branch, checked out or not. @{u} is display-only: an upstream can be another LOCAL branch.
+  '  if [ -z "$head" ]; then unpushed=$(g rev-list --count --branches --not --remotes 2>/dev/null) || unpushed=-1',
+  '  else unpushed=$(g rev-list --count HEAD --branches --not --remotes 2>/dev/null) || unpushed=-1; fi',
   // A stash is local-only work too: each stash entry counts as one unpushed commit.
   '  stashes=0',
   '  if g rev-parse --verify --quiet refs/stash >/dev/null 2>&1; then stashes=$(g rev-list --walk-reflogs --count refs/stash 2>/dev/null) || stashes=-1; fi',
