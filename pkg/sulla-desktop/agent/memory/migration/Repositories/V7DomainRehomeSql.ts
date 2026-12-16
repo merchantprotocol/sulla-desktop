@@ -7,6 +7,7 @@ import { V7DomainMigrationIdentity } from '../V7DomainMigrationIdentity';
 import { V7ItemLabelMap } from '../V7ItemLabelMap';
 import { V7SubjectDomainMap } from '../V7SubjectDomainMap';
 import { V7DomainMigrationSql, type V7DomainMigrationSqlRenderer } from './V7DomainMigrationSql';
+import { V7DependentVersionGuardSql } from './V7DependentVersionGuardSql';
 import { V7DomainRoutingSql } from './V7DomainRoutingSql';
 
 /**
@@ -27,6 +28,8 @@ export class V7DomainRehomeSql implements V7DomainMigrationSqlRenderer {
     private readonly identity: V7DomainMigrationIdentity = V7DomainMigrationIdentity.REHOME,
     private readonly previous: V7DomainMigrationIdentity = V7DomainMigrationIdentity.CURRENT,
     private readonly plan: V7DomainMigrationSql = new V7DomainMigrationSql(identity, V7SubjectDomainMap.v2(), new V7ItemLabelMap(), V7DomainRoutingSql.V2),
+    /** @3 revisions (the DON'T marker restored) are migration rows, not live-writer rows, and roll back before @2. */
+    private readonly correction: V7DomainMigrationIdentity = V7DomainMigrationIdentity.DONT_MARKER,
   ) {}
 
   file(kind: 'run' | 'rollback' | 'reconcile'): string {
@@ -50,6 +53,7 @@ export class V7DomainRehomeSql implements V7DomainMigrationSqlRenderer {
     const m1 = this.literal(this.previous.writtenBy);
     const v2 = this.literal(this.identity.version);
     const m2 = this.literal(this.identity.writtenBy);
+    const m3 = this.literal(this.correction.writtenBy);
     return String.raw`
 SET LOCAL statement_timeout = '10min';
 SELECT pg_advisory_xact_lock(${ this.identity.advisoryLockKeys[0] }, ${ this.identity.advisoryLockKeys[1] });
@@ -76,8 +80,8 @@ WITH member AS (
 SELECT m.*, t.observation_id AS v2_observation_id, t.obs_domain AS v2_domain, t.tail_ambiguity AS v2_ambiguity,
        o.domain AS v1_domain, o.status AS v1_status, o.archived_by AS v1_archived_by, o.archive_reason AS v1_archive_reason,
        EXISTS (SELECT 1 FROM ${ L } l2 WHERE l2.migration_version = ${ v2 } AND l2.v7_tail_item_id = m.tail_id) AS applied,
-       (EXISTS (SELECT 1 FROM multi_domain_observation_revisions r WHERE r.observation_id = o.observation_id AND r.written_by <> ${ m1 })
-        OR EXISTS (SELECT 1 FROM multi_domain_observation_evidence e WHERE e.observation_id = o.observation_id AND e.written_by <> ${ m1 })) AS writer_touched,
+       (EXISTS (SELECT 1 FROM multi_domain_observation_revisions r WHERE r.observation_id = o.observation_id AND r.written_by NOT IN (${ m1 }, ${ m3 }))
+        OR EXISTS (SELECT 1 FROM multi_domain_observation_evidence e WHERE e.observation_id = o.observation_id AND e.written_by NOT IN (${ m1 }, ${ m3 }))) AS writer_touched,
        NULL::text AS action
   FROM member m
   JOIN v7mig_plan t ON t.id = m.tail_id
@@ -214,7 +218,7 @@ SELECT metric, value FROM v7m2_counts ORDER BY ord, metric;
 SET LOCAL statement_timeout = '10min';
 SELECT pg_advisory_xact_lock(${ this.identity.advisoryLockKeys[0] }, ${ this.identity.advisoryLockKeys[1] });
 ${ ledgerDdl.trim() }
-
+${ new V7DependentVersionGuardSql(this.identity, [this.correction]).sql() }
 CREATE TEMP TABLE v7rb2_counts (ord INT, metric TEXT, value BIGINT) ON COMMIT DROP;
 
 -- @2 rows: listed in the @2 ledger AND written by the @2 marker.
@@ -294,6 +298,7 @@ SELECT metric, value FROM v7rb2_counts ORDER BY ord, metric;
     const m1 = this.literal(this.previous.writtenBy);
     const v2 = this.literal(this.identity.version);
     const m2 = this.literal(this.identity.writtenBy);
+    const m3 = this.literal(this.correction.writtenBy);
     const domains = ['agent', 'business', 'environment', 'human', 'observation', 'projects', 'skills', 'world'];
     const domainCounts = domains.map(domain => `count(*) FILTER (WHERE home_domain = ${ this.literal(domain) }) AS "${ domain }"`).join(', ');
     const domainFormat = domains.map(() => '%s').join(' | ');
@@ -354,8 +359,8 @@ WITH l1 AS (
   UNION ALL SELECT 135, 0, '', format('| %s ambiguous items (any chain position) | %s |', ${ v1 }, (SELECT count(*) FROM l1 WHERE classification = 'ambiguous'))
   UNION ALL SELECT 136, 0, '', format('| migrated observations a live writer has revised or added evidence to (left in place) | %s |', (SELECT count(*) FROM (
       SELECT observation_id FROM l1 UNION SELECT observation_id FROM l2) m
-     WHERE EXISTS (SELECT 1 FROM multi_domain_observation_revisions r WHERE r.observation_id = m.observation_id AND r.written_by NOT IN (${ m1 }, ${ m2 }))
-        OR EXISTS (SELECT 1 FROM multi_domain_observation_evidence e WHERE e.observation_id = m.observation_id AND e.written_by NOT IN (${ m1 }, ${ m2 }))))
+     WHERE EXISTS (SELECT 1 FROM multi_domain_observation_revisions r WHERE r.observation_id = m.observation_id AND r.written_by NOT IN (${ m1 }, ${ m2 }, ${ m3 }))
+        OR EXISTS (SELECT 1 FROM multi_domain_observation_evidence e WHERE e.observation_id = m.observation_id AND e.written_by NOT IN (${ m1 }, ${ m2 }, ${ m3 }))))
   UNION ALL SELECT 300, 0, '', ''
   UNION ALL SELECT 301, 0, '', '## Checks (expected value in brackets)'
   UNION ALL SELECT 302, 0, '', '| check | value |'

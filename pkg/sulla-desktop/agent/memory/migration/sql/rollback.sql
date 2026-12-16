@@ -31,6 +31,13 @@ BEGIN
   END IF;
 END $$;
 
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM memory_v7_domain_migration_ledger WHERE migration_version = 'v7-subject-memory@3') THEN
+    RAISE EXCEPTION 'Refusing to roll back % while % ledger rows exist; roll % back first.', 'v7-subject-memory@1', 'v7-subject-memory@3', 'v7-subject-memory@3';
+  END IF;
+END $$;
+
 CREATE TEMP TABLE v7rb_counts (ord INT, metric TEXT, value BIGINT) ON COMMIT DROP;
 
 -- Rows this rollback may delete: listed in the ledger for this version AND written by the migration marker.
