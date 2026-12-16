@@ -29,6 +29,7 @@ import type {
   DiskUsageSnapshot,
 } from '@pkg/main/agentContainerPrune/AgentContainerPruneTypes';
 import { AgentContainerRemover } from '@pkg/main/agentContainerPrune/AgentContainerRemover';
+import type { StoppedAgentContainerGitStatePort } from '@pkg/main/agentContainerPrune/StoppedAgentContainerGitStateProbe';
 
 const NOW = Date.parse('2026-12-16T12:00:00.000Z');
 const MIN = 60_000;
@@ -90,6 +91,7 @@ function live(id: string, jobId: string, createdAgoMs: number): AgentContainerIn
 class FakeDocker implements AgentContainerInventoryPort {
   readonly containers = new Map<string, AgentContainerInventoryItem>();
   readonly jobs = new Map<string, AgentContainerJobState>();
+  readonly threads = new Map<string, AgentContainerJobState>();
   readonly receipts = new Map<string, AgentWorkspaceGitStateReading>();
   readonly removed: string[] = [];
   readonly reclaimed: string[] = [];
@@ -173,13 +175,17 @@ function pruner(
   docker: FakeDocker,
   settings: AgentContainerLifecycleSettings = SETTINGS,
   reclaim?: AgentContainerDependencyReclaimerPort,
+  stoppedProbe?: StoppedAgentContainerGitStatePort,
 ): AgentContainerPruner {
-  const gitSafety = new AgentContainerGitSafetyGate({ directories: docker });
+  const gitSafety = new AgentContainerGitSafetyGate({ directories: docker, stoppedProbe });
   const remover = new AgentContainerRemover({ inventory: docker, gate: new AgentWorkspaceRemovalGate(), logger: silent, gitSafety });
   let held = false;
   return new AgentContainerPruner({
     inventory: docker,
-    jobs:      { getTaskState: async jobId => docker.jobs.get(jobId) ?? { status: 'unknown' } },
+    jobs:      {
+      getTaskState:         async jobId => docker.jobs.get(jobId) ?? { status: 'unknown' },
+      getTaskStateByThread: async threadId => docker.threads.get(threadId) ?? { status: 'unknown' },
+    },
     policy:    new AgentContainerPruneEligibilityPolicy(settings.idleRetentionMs),
     usage:     { read: async() => docker.snapshot() },
     results:   { read: async() => undefined, save: async() => {} },
@@ -253,7 +259,7 @@ describe('superseded generations are removed only with their own clean receipt',
     const result = await pruner(docker).runScheduledPass();
 
     expect(docker.removed).toEqual([]);
-    expect(result.skippedCounts['parked-timer-not-met']).toBe(1);
+    expect(result.skippedCounts['job-parked']).toBe(1);
   });
 
   // risk: data loss — the index is built at pass start; if the replacement is gone by removal time, the older one is no longer superseded.
@@ -291,15 +297,20 @@ describe('terminal jobs wait their grace, then need a clean receipt', () => {
       expect(docker.containers.has('young')).toBe(true);
     });
 
-  // risk: data loss — a parked task can still wake into its retained workspace, so it keeps the full idle retention on the timer.
-  it('keeps a parked container idle 2 h when the disk is fine', async() => {
-    docker.addClean(generation('pk', 'agent-job-pk', 2 * HOUR), PARKED);
+  // Story: A parked job's container is never removed, however long it idles, because the job can wake into it (Product Owner rule, B2)
+  // Asked: 2026-12-16 · Source: VM disk cleanup epic brief (#4047), S5
+  // Catches: a parked or waiting job's workspace being deleted after 24 h or under low disk
+  it.each([['parked task', PARKED], ['waiting task', { status: 'found', jobStatus: 'running', taskStatus: 'waiting' }], ['parked job', { status: 'found', jobStatus: 'parked', taskStatus: 'completed' }]] as const)(
+    'keeps a %s container idle 30 h, even on a full disk', async(_label, state) => {
+      docker.freeBytes = 3 * GB;
+      docker.addClean(generation('pk', 'agent-job-pk', 30 * HOUR), state);
 
-    const result = await pruner(docker).runScheduledPass();
+      const result = await pruner(docker).runScheduledPass();
 
-    expect(docker.removed).toEqual([]);
-    expect(result.skippedCounts['parked-timer-not-met']).toBe(1);
-  });
+      expect(docker.removed).toEqual([]);
+      expect(docker.containers.has('pk')).toBe(true);
+      expect(result.skippedCounts['job-parked']).toBe(1);
+    });
 });
 
 describe('git safety gate keeps any container whose work is not proven pushed', () => {
@@ -393,15 +404,15 @@ describe('never removed', () => {
   });
 });
 
-describe('disk pressure removes the oldest clean parked containers first', () => {
-  // risk: disk full — at 88% used (still 12 GB free, above the 10 GB trigger) clean parked containers go oldest first until under 85%.
+describe('disk pressure removes the oldest clean idle containers first', () => {
+  // risk: disk full — at 88% used (still 12 GB free, above the 10 GB trigger) clean idle containers go oldest first until under 85%.
   it('enters low-disk mode at 85% used and stops once usage is back under it', async() => {
     docker.freeBytes = 12 * GB;
     docker
-      .addClean(generation('pa', 'agent-job-pa', 1 * HOUR, { sizeRwBytes: 2 * GB }), PARKED)
-      .addClean(generation('pb', 'agent-job-pb', 3 * HOUR, { sizeRwBytes: 2 * GB }), PARKED)
-      .addClean(generation('pc', 'agent-job-pc', 2 * HOUR, { sizeRwBytes: 2 * GB }), PARKED);
-    docker.jobs.set('agent-job-pa', PARKED).set('agent-job-pb', PARKED).set('agent-job-pc', PARKED);
+      .addClean(generation('pa', 'agent-job-pa', 1 * HOUR, { sizeRwBytes: 2 * GB }), FAILED)
+      .addClean(generation('pb', 'agent-job-pb', 3 * HOUR, { sizeRwBytes: 2 * GB }), FAILED)
+      .addClean(generation('pc', 'agent-job-pc', 2 * HOUR, { sizeRwBytes: 2 * GB }), FAILED);
+    docker.jobs.set('agent-job-pa', FAILED).set('agent-job-pb', FAILED).set('agent-job-pc', FAILED);
 
     const result = await pruner(docker).runScheduledPass();
 
@@ -411,24 +422,24 @@ describe('disk pressure removes the oldest clean parked containers first', () =>
     expect(result.removed.map(item => item.reason)).toEqual(['low-disk', 'low-disk']);
   });
 
-  // risk: disk full — without a used-percent trigger the same 88% disk removes nothing parked (the old gap).
-  it('leaves parked containers alone at 88% used when no percent trigger is configured', async() => {
+  // risk: disk full — without a used-percent trigger the same 88% disk removes nothing idle (the old gap).
+  it('leaves idle containers alone at 88% used when no percent trigger is configured', async() => {
     docker.freeBytes = 12 * GB;
-    docker.add(generation('pa', 'agent-job-pa', 3 * HOUR), PARKED);
+    docker.add(generation('pa', 'agent-job-pa', 3 * HOUR), FAILED);
 
     await pruner(docker, { ...SETTINGS, lowDiskTriggerUsedPercent: undefined }).runScheduledPass();
 
     expect(docker.removed).toEqual([]);
   });
 
-  // risk: data loss — under pressure a parked container without clean proof is never removed; only its rebuildable caches are reclaimed,
+  // risk: data loss — under pressure an idle container without clean proof is never removed; only its rebuildable caches are reclaimed,
   // and the pass still finishes when the space is held by non-agent data.
-  it('never removes unproven parked containers at 97% used, reclaims their caches and finishes', async() => {
+  it('never removes unproven idle containers at 97% used, reclaims their caches and finishes', async() => {
     docker.freeBytes = 3 * GB;
     const unpushed = generation('pu', 'agent-job-pu', 30 * HOUR);
     docker
-      .add(unpushed, PARKED).receipt(unpushed, { repos: [{ path: '/workspace/repo', branch: 'wip', head: 'c', dirtyFiles: 0, unpushedCommits: 4, upstream: null }] })
-      .add(generation('pn', 'agent-job-pn', 40 * HOUR), PARKED);
+      .add(unpushed, FAILED).receipt(unpushed, { repos: [{ path: '/workspace/repo', branch: 'wip', head: 'c', dirtyFiles: 0, unpushedCommits: 4, upstream: null }] })
+      .add(generation('pn', 'agent-job-pn', 40 * HOUR), FAILED);
 
     const result = await pruner(docker, SETTINGS, reclaimer(docker, 0)).runScheduledPass();
 
@@ -437,5 +448,95 @@ describe('disk pressure removes the oldest clean parked containers first', () =>
     expect(result.status).toBe('completed');
     expect(result.skippedCounts['unpushed-work']).toBe(1);
     expect(result.skippedCounts['git-state-unknown']).toBe(1);
+  });
+});
+
+describe('S5 · dead containers of finished jobs are removed; parked, chat and unproven ones never are', () => {
+  const spawnedJob = 'chat-spawn-agent-abc-0-1';
+  const SPAWN_THREAD = 'spawn-agent-abc-0-1';
+
+  // Story: A finished job's dead container is removed after its grace, and a container that never cloned a repo (zero-repo clean receipt) counts as clean
+  // Asked: 2026-12-16 · Source: VM disk cleanup epic brief (#4047), S5
+  // Catches: dead containers piling up because "no repositories" was treated as unknown state
+  it('removes a finished job container whose clean receipt lists zero repositories', async() => {
+    const container = generation('zr', 'agent-job-zr', 16 * MIN);
+    docker.add(container, COMPLETED).receipt(container, { repos: [] });
+
+    const result = await pruner(docker).runScheduledPass();
+
+    expect(docker.removed).toEqual(['zr']);
+    expect(result.removed.map(item => item.reason)).toEqual(['finished']);
+  });
+
+  // Story: A dead container with no usable receipt is removed only when the offline probe proves it clean
+  // Asked: 2026-12-16 · Source: VM disk cleanup epic brief (#4047), S5
+  // Catches: unpushed work lost (probe says unpushed/unknown/fails but the container is removed), or dead containers never reclaimed (clean probe ignored)
+  it.each([
+    ['clean', async() => ({ state: 'clean', detail: 'no repositories' }), ['pr'], undefined],
+    ['unpushed work', async() => ({ state: 'unpushed-work', detail: '/workspace/repo 2 unpushed' }), [], 'unpushed-work'],
+    ['unknown', async() => ({ state: 'unknown', detail: 'diff unavailable' }), [], 'git-state-unknown'],
+    ['a failure', async() => { throw new Error('guest unreachable') }, [], 'git-state-unknown'],
+  ] as const)('with no receipt, an offline probe saying %s', async(_label, probe, removed, skipReason) => {
+    docker.add(generation('pr', 'agent-job-pr', 2 * HOUR), COMPLETED);
+
+    const result = await pruner(docker, SETTINGS, undefined, { probe: probe as never }).runScheduledPass();
+
+    expect(docker.removed).toEqual(removed);
+    if (skipReason) expect(result.skippedCounts[skipReason]).toBe(1);
+  });
+
+  // Story: Unpushed work recorded in a receipt keeps the container even if the offline probe would call it clean
+  // Asked: 2026-12-16 · Source: VM disk cleanup epic brief (#4047), S5
+  // Catches: the probe overriding a receipt that proves unpushed work
+  it('never asks the offline probe to overrule a receipt that proves unpushed work', async() => {
+    const container = generation('up', 'agent-job-up', 2 * HOUR);
+    docker.add(container, COMPLETED).receipt(container, { repos: [{ path: '/workspace/repo', branch: 'wip', head: 'a', dirtyFiles: 0, unpushedCommits: 2, upstream: null }] });
+    const probe = { probe: async() => ({ state: 'clean' as const, detail: 'clean' }) };
+
+    const result = await pruner(docker, SETTINGS, undefined, probe).runScheduledPass();
+
+    expect(docker.removed).toEqual([]);
+    expect(result.skippedCounts['unpushed-work']).toBe(1);
+  });
+
+  // Story: A spawned tab lead (chat-spawn-*) container follows its delegated job: finished is removed, parked is kept, unknown is kept
+  // Asked: 2026-12-16 · Source: VM disk cleanup epic brief (#4047), S5
+  // Catches: spawned leads treated as plain chats (never removed), or removed while their job is parked or unreadable
+  it('removes the container of a finished spawned lead, keeps parked and unreadable ones', async() => {
+    const done = generation('sd', `${ spawnedJob }-done`, 16 * MIN);
+    const parked = generation('sp', `${ spawnedJob }-parked`, 30 * HOUR);
+    const unknown = generation('su', `${ spawnedJob }-unknown`, 30 * HOUR);
+    docker.addClean(done).addClean(parked).addClean(unknown);
+    docker.threads.set(`${ SPAWN_THREAD }-done`, COMPLETED).set(`${ SPAWN_THREAD }-parked`, PARKED);
+
+    const result = await pruner(docker).runScheduledPass();
+
+    expect(docker.removed).toEqual(['sd']);
+    expect(result.skippedCounts['job-parked']).toBe(1);
+  });
+
+  // Story: Plain chat containers are never removed, even long idle on a full disk
+  // Asked: 2026-12-15 · Source: wake-never-bursts C8 agent-container rule, restated in epic brief (#4047) S5
+  // Catches: a chat's container being deleted by the idle or low-disk path
+  it('keeps a plain chat container idle 30 h at 97% used', async() => {
+    docker.freeBytes = 3 * GB;
+    docker.addClean(generation('ch', 'chat-thread_9', 30 * HOUR));
+
+    const result = await pruner(docker).runScheduledPass();
+
+    expect(docker.removed).toEqual([]);
+    expect(result.skippedCounts['chat-never-removed']).toBe(1);
+  });
+
+  // Story: Running containers are never removed
+  // Asked: 2026-12-15 · Source: wake-never-bursts C2'/C4' agent-container rules, restated in epic brief (#4047) S5
+  // Catches: a running container removed because its job record looks finished
+  it('keeps a running container of a finished job', async() => {
+    docker.freeBytes = 3 * GB;
+    docker.addClean(live('rn', 'agent-job-rn', HOUR), COMPLETED);
+
+    await pruner(docker).runScheduledPass();
+
+    expect(docker.removed).toEqual([]);
   });
 });

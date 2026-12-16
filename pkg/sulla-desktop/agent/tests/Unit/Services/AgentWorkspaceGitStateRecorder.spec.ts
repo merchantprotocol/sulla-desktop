@@ -41,6 +41,7 @@ describe('AgentWorkspaceGitStateRecorder', () => {
       { exec: vi.fn(async() => [
         'R\t/workspace/repo\tfeature/work\tabc123\torigin/feature/work\t2\t3',
         'R\t/workspace/clean\tmain\tdef456\torigin/main\t0\t0',
+        'D',
       ].join('\n')) },
       { replace: vi.fn(async(path, content) => { writes.push({ path, content }); }) },
       { now: () => CHECKED_AT },
@@ -90,6 +91,28 @@ describe('AgentWorkspaceGitStateRecorder', () => {
     await expect(recorder.record(TARGET)).resolves.toMatchObject({ written: true, repos: 0, error: 'container disappeared during restart' });
     expect(receipt).toMatchObject({ repos: [], error: 'container disappeared during restart' });
     expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('git state unknown: container disappeared during restart'));
+  });
+
+  // Story: A finished agent container that never cloned a repository is proven clean, so its dead container can be removed (B2)
+  // Asked: 2026-12-16 · Source: VM disk cleanup epic brief (#4047), S5
+  // Catches: "no repositories found" being recorded as an unknown state, which keeps every repo-less dead container forever
+  it.each([
+    { name: 'a complete scan with no repositories is clean', stdout: 'D\n', error: null },
+    { name: 'a scan that was cut off (no final D line) stays unknown', stdout: '', error: 'git repository scan did not finish' },
+    { name: 'a root whose scan failed stays unknown even with D', stdout: 'E\t/home/agent\nD\n', error: 'git repository scan failed under: /home/agent' },
+    { name: 'a repo whose counts failed stays unknown', stdout: 'R\t/workspace/repo\tmain\tabc\t\t-1\t0\nD\n', error: 'git counts unavailable for: /workspace/repo' },
+  ])('$name', async({ stdout, error }) => {
+    let receipt: AgentWorkspaceGitStateReceipt | undefined;
+    const recorder = new AgentWorkspaceGitStateRecorder(
+      { exec: vi.fn(async() => stdout) },
+      { replace: vi.fn(async(_path, content) => { receipt = JSON.parse(content) as AgentWorkspaceGitStateReceipt; }) },
+      { now: () => CHECKED_AT },
+      logger(),
+    );
+
+    await recorder.record(TARGET);
+
+    expect(receipt?.error ?? null).toBe(error);
   });
 });
 

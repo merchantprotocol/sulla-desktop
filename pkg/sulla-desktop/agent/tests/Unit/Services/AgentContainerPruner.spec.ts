@@ -164,10 +164,24 @@ describe('AgentContainerPruneEligibilityPolicy', () => {
   });
 
   // risk: restart recovery — queued, running, parked, or resuming durable work must retain its workspace.
-  it.each(['queued', 'running', 'parked', 'resuming', 'blocked', 'lost'])('keeps a container whose job is %s', jobStatus => {
+  it.each(['queued', 'running', 'resuming', 'blocked', 'lost'])('keeps a container whose job is %s', jobStatus => {
     const decision = policy.assess(container(), { status: 'found', jobStatus, taskStatus: 'completed' }, NOW, 'pressure');
 
     expect(decision).toMatchObject({ eligible: false, reason: 'job-not-terminal' });
+  });
+
+  // Story: A parked or waiting job's container is never eligible, on the timer or under pressure
+  // Asked: 2026-12-16 · Source: VM disk cleanup epic brief (#4047), S5
+  // Catches: the parked/waiting exemption disappearing so a job that will wake loses its workspace
+  it.each([
+    ['parked job', { jobStatus: 'parked', taskStatus: 'completed' }],
+    ['waiting job', { jobStatus: 'waiting', taskStatus: 'completed' }],
+    ['parked task of a completed job', { jobStatus: 'completed', taskStatus: 'parked' }],
+    ['waiting task of a completed job', { jobStatus: 'completed', taskStatus: 'waiting' }],
+  ])('keeps the container of a %s', (_label, state) => {
+    for (const path of ['timer', 'pressure'] as const) {
+      expect(policy.assess(container(), { status: 'found', ...state }, NOW, path)).toMatchObject({ eligible: false, reason: 'job-parked' });
+    }
   });
 
   // risk: data loss — only the three terminal job rollups may authorize delegated-container cleanup.

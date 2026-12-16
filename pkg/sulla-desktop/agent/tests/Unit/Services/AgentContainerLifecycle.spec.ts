@@ -33,7 +33,6 @@ const NOW = Date.parse('2026-12-11T12:00:00.000Z');
 const MIN = 60_000;
 const GB = 1024 ** 3;
 const TOTAL = 63 * GB;
-const PARKED: AgentContainerJobState = { status: 'found', jobStatus: 'running', taskStatus: 'parked' };
 const FINISHED: AgentContainerJobState = { status: 'found', jobStatus: 'completed', taskStatus: 'completed' };
 const STOPPED: AgentContainerJobState = { status: 'found', jobStatus: 'stopped', taskStatus: 'stopped' };
 const FAILED: AgentContainerJobState = { status: 'found', jobStatus: 'failed', taskStatus: 'error' };
@@ -200,7 +199,6 @@ beforeEach(() => { rig = new Rig() });
 describe("C2' idle removal after 24 h, no save step", () => {
   // risk: premature removal / disk bloat — the single 24 h retention applies to every non-running state.
   it.each([
-    ['parked', PARKED],
     ['finished', FINISHED],
     ['stopped', STOPPED],
     ['failed', FAILED],
@@ -267,8 +265,8 @@ describe("C4' low disk removes oldest idle first", () => {
     rig.world.freeBytes = 8 * GB;
     rig.reclaimBytes = GB / 2;
     rig.world
-      .add(agent('pa', 10 * MIN, { sizeRwBytes: 2 * GB }), PARKED)
-      .add(agent('pb', 30 * MIN, { sizeRwBytes: 2 * GB }), PARKED)
+      .add(agent('pa', 10 * MIN, { sizeRwBytes: 2 * GB }), FAILED)
+      .add(agent('pb', 30 * MIN, { sizeRwBytes: 2 * GB }), FAILED)
       .add(agent('fc', 5 * MIN, { sizeRwBytes: 3 * GB }), FINISHED)
       .add(agent('ff', 60 * MIN, { sizeRwBytes: 3 * GB }), FINISHED)
       .add(agent('rd', 0, { running: true, status: 'running', finishedAtMs: null }), RUNNING)
@@ -296,7 +294,7 @@ describe("C4' low disk removes oldest idle first", () => {
   it('stops after the deps step when that alone frees enough', async() => {
     rig.world.freeBytes = 9 * GB;
     rig.reclaimBytes = 4 * GB;
-    rig.world.add(agent('pa', 10 * MIN), PARKED).add(agent('pb', 20 * MIN), PARKED);
+    rig.world.add(agent('pa', 10 * MIN), FAILED).add(agent('pb', 20 * MIN), FAILED);
 
     await rig.pruner().runScheduledPass();
 
@@ -320,7 +318,7 @@ describe("C4' low disk removes oldest idle first", () => {
 
   // risk: VM overload — 20 idle agents on low disk: one removal at a time, one pass at a time, oldest first.
   it('20 idle at once with low disk: serial removals and a single-flight pass', async() => {
-    for (let index = 0; index < 20; index++) rig.world.add(agent(`x${ String(index).padStart(2, '0') }`, (90 + index) * MIN, { sizeRwBytes: GB / 4 }), PARKED);
+    for (let index = 0; index < 20; index++) rig.world.add(agent(`x${ String(index).padStart(2, '0') }`, (90 + index) * MIN, { sizeRwBytes: GB / 4 }), FAILED);
     rig.world.freeBytes = 5 * GB;
     rig.world.beforeRemove = () => new Promise(resolve => setTimeout(resolve, 1));
     const pruner = rig.pruner();
@@ -403,7 +401,7 @@ describe('Legacy timer/pressure path uses the same gated remover', () => {
 describe('Removal re-checks: waiting launch, held gate, restart, manual docker rm', () => {
   // risk: double ownership — a launch holding the gate makes the removal skip that container this pass.
   it('skips a container whose workspace gate is held by a launch', async() => {
-    rig.world.add(agent('g1', 30 * HOUR), PARKED);
+    rig.world.add(agent('g1', 30 * HOUR), FAILED);
     let releaseLaunch!: () => void;
     const launch = rig.gate.runExclusive(hashOf('g1'), () => new Promise<void>(resolve => { releaseLaunch = resolve }), 'launch');
 
@@ -419,7 +417,7 @@ describe('Removal re-checks: waiting launch, held gate, restart, manual docker r
 
   // risk: wake races removal — a launch that queues on the hash during the re-check wins; docker rm never runs.
   it('abandons the removal when a launch queues on the hash during the re-check', async() => {
-    rig.world.add(agent('w1', 30 * HOUR), PARKED);
+    rig.world.add(agent('w1', 30 * HOUR), FAILED);
     const realInspect = rig.world.inspect.bind(rig.world);
     let wake: Promise<boolean> | undefined;
     rig.world.inspect = async id => {
@@ -440,14 +438,14 @@ describe('Removal re-checks: waiting launch, held gate, restart, manual docker r
   // risk: wake races removal — a launch already waiting on the hash keeps the container without entering the gate.
   it('skips without entering the gate when a launch is already waiting on the hash', async() => {
     const target = agent('w2', 30 * HOUR);
-    rig.world.add(target, PARKED);
+    rig.world.add(target, FAILED);
     let releaseFirst!: () => void;
     const first = rig.gate.runExclusive(hashOf('w2'), () => new Promise<void>(resolve => { releaseFirst = resolve }), 'launch');
     const second = rig.gate.runExclusive(hashOf('w2'), async() => undefined, 'launch');
     expect(rig.gate.hasWaiter(hashOf('w2'))).toBe(true);
     const stillRemovable = vi.fn(async() => true);
 
-    const outcome = await rig.remover().remove({ container: target, reason: 'parked', stillRemovable });
+    const outcome = await rig.remover().remove({ container: target, reason: 'failed', stillRemovable });
     releaseFirst();
     await Promise.all([first, second]);
 
@@ -462,7 +460,7 @@ describe('Removal re-checks: waiting launch, held gate, restart, manual docker r
     ['FinishedAt', { finishedAt: '2026-12-11T11:59:59.123456789Z' }],
     ['running', { running: true, status: 'running' }],
   ] as const)('keeps a container whose %s changed between assess and re-inspect', async(_field, change) => {
-    rig.world.add(agent('state-race', 30 * HOUR), PARKED);
+    rig.world.add(agent('state-race', 30 * HOUR), FAILED);
     const inspect = rig.world.inspect.bind(rig.world);
     rig.world.inspect = vi.fn(async(id: string) => ({ ...await inspect(id), ...change }));
 
@@ -476,7 +474,7 @@ describe('Removal re-checks: waiting launch, held gate, restart, manual docker r
 
   // risk: data loss — a task woken (job state back to running) since the assessment is kept.
   it('keeps a container whose job was woken between assess and re-check', async() => {
-    rig.world.add(agent('woken', 30 * HOUR), PARKED);
+    rig.world.add(agent('woken', 30 * HOUR), FAILED);
     const inspect = rig.world.inspect.bind(rig.world);
     rig.world.inspect = async id => {
       rig.world.jobs.set('woken', RUNNING);
@@ -491,7 +489,7 @@ describe('Removal re-checks: waiting launch, held gate, restart, manual docker r
 
   // risk: crash on external change — a container removed by hand (docker rm) mid-pass is skipped, not a crash.
   it('survives a manual docker rm between listing and removal', async() => {
-    rig.world.add(agent('m1', 30 * HOUR), PARKED).add(agent('m2', 30 * HOUR), PARKED);
+    rig.world.add(agent('m1', 30 * HOUR), FAILED).add(agent('m2', 30 * HOUR), FAILED);
     const realInspect = rig.world.inspect.bind(rig.world);
     rig.world.inspect = async id => {
       if (id === 'm1') rig.world.containers.delete('m1');
@@ -507,7 +505,7 @@ describe('Removal re-checks: waiting launch, held gate, restart, manual docker r
 
   // risk: inconsistent state — a failed docker rm keeps the container and the next pass finishes the job.
   it('is idempotent across a failed docker rm', async() => {
-    rig.world.add(agent('r1', 30 * HOUR), PARKED);
+    rig.world.add(agent('r1', 30 * HOUR), FAILED);
     rig.world.failRemoveOnce.add('r1');
 
     const first = await rig.pruner().runScheduledPass();
