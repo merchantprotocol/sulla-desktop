@@ -74,7 +74,8 @@ export class ToolCallSearchFormatter {
   }
 
   private conversation(hit: MessageConversationHit): string {
-    return `- ${ this.where(hit.thread) } — ${ this.when(hit.latestAt) } (${ hit.matches } matching message${ hit.matches === 1 ? '' : 's' })\n    …${ hit.snippet }…`;
+    const words = hit.totalTerms > 1 ? `, ${ hit.matchedTerms }/${ hit.totalTerms } words` : '';
+    return `- ${ this.where(hit.thread) } — ${ this.when(hit.latestAt) } (${ hit.matches } matching message${ hit.matches === 1 ? '' : 's' }${ words })\n    …${ hit.snippet }…`;
   }
 
   private where(thread: ToolCallThreadInfo): string {

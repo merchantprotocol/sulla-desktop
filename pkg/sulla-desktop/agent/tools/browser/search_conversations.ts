@@ -92,21 +92,25 @@ export class SearchConversationsWorker extends BaseTool {
     ]);
     if (!deep.ok && titleResults.length === 0) return { successBoolean: false, responseString: deep.message };
 
+    // Excluded conversations stay out of title hits too (their workers are excluded from the deep search).
+    const excluded = new Set(deep.ok ? deep.result.request.excludeConversationIds : []);
+    const titleHits = titleResults.filter((r: any) => !excluded.has(r.id) && !(r.thread_id && excluded.has(r.thread_id)));
     const sections: string[] = [];
-    if (titleResults.length > 0) {
-      const lines = titleResults.map((r: any) => {
+    if (titleHits.length > 0) {
+      const lines = titleHits.map((r: any) => {
         const date = new Date(r.last_active_at || r.created_at).toLocaleString();
         const status = r.status === 'active' ? '' : ` [${ r.status }]`;
         const ref = `id=${ r.id }${ r.thread_id ? ` thread=${ r.thread_id }` : '' }`;
 
         return `  [${ r.type }] ${ r.title || 'Untitled' } — ${ date }${ status }${ r.url ? ` (${ r.url })` : '' }\n      ${ ref }${ r.summary ? `\n      summary: ${ r.summary }` : '' }`;
       });
-      sections.push(`Found ${ titleResults.length } conversation(s). Use action:"messages" with a threadId/id to read a transcript:\n${ lines.join('\n') }`);
+      sections.push(`Found ${ titleHits.length } conversation(s). Use action:"messages" with a threadId/id to read a transcript:\n${ lines.join('\n') }`);
     }
     if (deep.ok && !this.searchFormatter.isEmpty(deep.result)) sections.push(this.searchFormatter.format(deep.result));
     else if (deep.ok && deep.result.notes.length) sections.push(`Notes:\n${ deep.result.notes.map(note => `- ${ note }`).join('\n') }`);
+    else if (!deep.ok) sections.push(`Message and tool-call search: ${ deep.message }`);
 
-    if (sections.length === 0 || (titleResults.length === 0 && deep.ok && this.searchFormatter.isEmpty(deep.result))) {
+    if (sections.length === 0 || (titleHits.length === 0 && deep.ok && this.searchFormatter.isEmpty(deep.result))) {
       const described = deep.ok ? this.searchFormatter.describe(deep.result) : `"${ query }"`;
       return { successBoolean: true, responseString: `No conversations, messages or tool calls found matching ${ described }.${ sections.length ? `\n\n${ sections.join('\n\n') }` : '' }` };
     }

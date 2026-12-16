@@ -31,7 +31,7 @@ export class ToolCallTextRenderer {
   args(text: string | null, fullLength: number): string {
     if (text === null || text === '' || text === 'null') return '(none)';
     const complete = fullLength <= text.length;
-    const parsed = complete ? this.parse(text) : undefined;
+    const parsed = complete ? this.parseNested(text) : undefined;
     const rendered = parsed !== undefined ? this.value(parsed) : this.unescape(text);
     return this.cut(this.summariseBinary(rendered), this.limits.argsChars, Math.max(fullLength, text.length), !complete);
   }
@@ -91,6 +91,16 @@ export class ToolCallTextRenderer {
     return this.cut(text, this.limits.valueChars, text.length, false);
   }
 
+  /** JSON whose value is itself a JSON string (OpenAI-style `arguments`) is parsed twice. */
+  private parseNested(text: string): unknown {
+    const parsed = this.parse(text);
+    if (typeof parsed === 'string') {
+      const inner = this.parse(parsed);
+      if (inner && typeof inner === 'object') return inner;
+    }
+    return parsed;
+  }
+
   private parse(text: string): unknown {
     const trimmed = text.trim();
     if (!/^[[{"]/.test(trimmed)) return undefined;
@@ -99,11 +109,8 @@ export class ToolCallTextRenderer {
 
   /** Best-effort unescape of JSON text that could not be parsed (it was cut in SQL). */
   private unescape(text: string): string {
-    return text
-      .replace(/\\n/g, '\n')
-      .replace(/\\t/g, '\t')
-      .replace(/\\"/g, '"')
-      .replace(/\\\\/g, '\\');
+    const escapes: Record<string, string> = { n: '\n', t: '\t', r: '\r', '"': '"', '\\': '\\', '/': '/' };
+    return text.replace(/\\([ntr"\\/])/g, (_match, character: string) => escapes[character] ?? character);
   }
 
   private summariseBinary(text: string): string {
