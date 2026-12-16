@@ -7,23 +7,16 @@
  * SubconsciousMiddleware — the work around the main agent's LLM call.
  *
  * PRE-TURN (awaited, no memory LLM calls):
- *   - v7 subject-memory and additive multi-domain recall -> brainMemoryContext
+ *   - multi-domain memory recall -> brainMemoryContext
  *   - team, installed-skill and subagent-directory hints (table reads)
  *   - background Conversational Summarizer / Tool-Result Digester, applied
  *     at the next turn boundary
  *
- * POST-TURN (fire-and-forget, through the process-wide writer gate):
- *   - v7 memory: elephant draft -> goldfish review (once) -> elephant final.
- *     Two agents, at most three model calls per turn, single-flight per
- *     conversation. See memory/V7MemoryTurnPipeline.ts.
- *
- * V7 subject memory remains on its independent recall and post-turn writer path.
+ * POST-TURN memory writing is not here: Graph.notifyTurnFinished queues the
+ * finished turn for the eight domain writers (memory/writerInbox).
  */
 
 import { isCliManagedLoop } from '../languagemodels/BaseLanguageModel';
-import { v7MemoryScheduler } from '../memory/V7MemoryAgents';
-import { recallV7SubjectMemory } from '../memory/V7SubjectMemory';
-import { memoryEngineSetting } from '../memory/MemoryEngineSetting';
 import { MEMORY_CHAR_BUDGET, measureInjectedMemoryBlocks } from '../memory/MemoryBudget';
 import type { MultiDomainObservationRecallResult } from '../memory/multiDomainRecall/MultiDomainObservationRecall';
 import { GraphRegistry, type DigestibleToolResult } from '../services/GraphRegistry';
@@ -143,7 +136,6 @@ function applyPendingBackground(state: BaseThreadState, background: BackgroundTh
   if (prefixUnchanged && pending.messages) {
     const liveTail = stableLive.slice(pending.snapshotLen);
     state.messages.splice(0, state.messages.length, ...pending.messages, ...liveTail);
-    if (pending.kind === 'summarizer') (state.metadata as any).v7LedgerSummarizedAt = Date.now();
     console.log(`[SubconsciousMiddleware:${ pending.kind }] Applied pending result at turn boundary | snapshot: ${ pending.snapshotLen }, live tail: ${ liveTail.length }, messages: ${ state.messages.length }`);
   } else if (!prefixUnchanged) {
     console.log(`[SubconsciousMiddleware:${ pending.kind }] Discarded pending result — snapshotted prefix changed`);
@@ -162,7 +154,7 @@ const estimateTokensFromChars = (chars: number) => Math.ceil(Math.max(0, chars) 
 // ============================================================================
 
 export interface SubconsciousMiddlewareOptions {
-  /** Whether memory/skill recall and the legacy v7 writer run (false for planning agents). */
+  /** Whether memory and skill recall run (false for planning agents). */
   includeObservations: boolean;
   /** Optional caller-owned recall adapter; production lazily resolves the process provider. */
   multiDomainMemoryRecall?: MultiDomainMemoryRecallPort;
@@ -264,7 +256,7 @@ export async function runSubconsciousMiddleware(
   const canSeeOtherAgents = await new AgentAwarenessPolicy({ findBySlug: async slug => (await import('../services/AgentDefinitionService')).agentDefinitionService.findBySlug(slug) }).refreshAgentAwareness(meta, resolveAgentIdentity(state.metadata));
   const conversationalistVoice = String(meta.agentId || meta.wsChannel || '') === 'conversationalist'
     && (inputSource === 'microphone' || inputSource === 'voice');
-  // Conversationalist voice keeps v7 memory recall. It skips only
+  // Conversationalist voice keeps memory recall. It skips only
   // team, skill-catalog and subagent-roster hints; this is an explicit,
   // reversible latency trade-off for Jonathon to veto.
   const startTime = Date.now();
@@ -361,95 +353,61 @@ export async function runSubconsciousMiddleware(
   // needs, because starting a turn without the right context is worse than
   // starting it late (Jonathon, 2026-07-06).
   //
-  // PRE-TURN = RECALLS ONLY. The v7 writer runs POST-TURN, after the loop
-  // ends, so it observes the COMPLETED exchange and never competes with the
-  // reply for the model.
+  // PRE-TURN = RECALLS ONLY. The domain writers run POST-TURN (queued by
+  // Graph.notifyTurnFinished), so they observe the COMPLETED exchange and
+  // never compete with the reply for the model.
 
-  // Recall follows the memoryEngine setting (MemoryEngineSetting): multi-domain
-  // recall when it is 'multi-domain' (default), v7 when it is 'v7'. v7 data is
-  // read only, never migrated or altered.
+  // Multi-domain recall is the only memory reader. Its task starts directly
+  // and runs in parallel with the other recalls.
   if (options.includeObservations && analyzable) {
-    // The memoryEngine setting is the one switch between multi-domain memory and v7.
-    const memoryEngine = await memoryEngineSetting.resolve();
     const threadId = String(meta.threadId || meta.conversationId || 'unknown');
-    // A provider compaction or Sulla summary means the model no longer holds
-    // the earlier injection, so clear this conversation's sent ledger.
-    const reset = Boolean(meta.cliCompactedAt && meta.v7LedgerCompactedAt !== meta.cliCompactedAt) || Boolean(meta.v7LedgerSummarizedAt && meta.v7LedgerSummarizedAt !== meta.lastV7LedgerSummaryReset);
-    const brainBudget = MEMORY_CHAR_BUDGET - 500;
-    const measureBrain = (brain: string) => measureInjectedMemoryBlocks(brain);
-    let v7RecallTask: Promise<void> = Promise.resolve();
-    if (memoryEngine.v7ReaderActive) {
-      launched.push('v7-subject-memory');
-      v7RecallTask = timed('v7-subject-memory', 'Recalling subject memory', recallV7SubjectMemory(
-        recentUserTexts(recallState, 3), threadId, reset, { budget: brainBudget, measureBrain }
-      ).then(result => {
-        recallMeta.brainMemoryContext = result?.text || '';
-        recallMeta.brainMemoryStats = result?.stats;
-        if (reset) { recallMeta.v7LedgerCompactedAt = recallMeta.cliCompactedAt; recallMeta.lastV7LedgerSummaryReset = recallMeta.v7LedgerSummarizedAt }
-      }).catch((error) => {
-        // Never fall back silently to the previous turn's brain-memory block.
-        console.warn('[SubconsciousMiddleware] v7 subject-memory recall failed:', error instanceof Error ? error.message : error);
-        recallMeta.brainMemoryContext = '';
-        recallMeta.brainMemoryStats = undefined;
-      }));
-      awaitedTasks.push(v7RecallTask);
-    }
+    launched.push('multi-domain-memory');
+    const multiDomainTask: Promise<void> = (async(): Promise<void> => {
+      const wrapperPrefix = '<multi_domain_memory>\n';
+      const wrapperSuffix = '\n</multi_domain_memory>';
+      const wrapperCharacters = wrapperPrefix.length + wrapperSuffix.length;
+      const brainWrapperCharacters = measureInjectedMemoryBlocks('x') - 1;
+      const renderedBudget = MEMORY_CHAR_BUDGET - brainWrapperCharacters - wrapperCharacters;
+      if (renderedBudget < 512) {
+        recallMeta.multiDomainMemoryStats = { status: 'budget-exhausted', renderedBudget: 0, windowedDomains: [] };
+        perf.log(`[MultiDomainMemoryRecall] threadId=${ threadId } status=budget-exhausted`);
+        return;
+      }
 
-    // The eight-domain reader runs when memoryEngine is 'multi-domain'. v7 data is
-    // never migrated, altered or deleted here; the v7 reader only reads it.
-    if (memoryEngine.multiDomainActive) {
-      launched.push('multi-domain-memory');
-      const multiDomainTask = v7RecallTask.then(async() => {
-        const existing = String(recallMeta.brainMemoryContext || '').trim();
-        const wrapperPrefix = '<multi_domain_memory>\n';
-        const wrapperSuffix = '\n</multi_domain_memory>';
-        const wrapperCharacters = wrapperPrefix.length + wrapperSuffix.length;
-        const brainWrapperCharacters = measureInjectedMemoryBlocks('x') - 1;
-        const existingBlockCharacters = existing ? measureInjectedMemoryBlocks(existing) : brainWrapperCharacters;
-        const separatorCharacters = existing ? 2 : 0;
-        const renderedBudget = MEMORY_CHAR_BUDGET - existingBlockCharacters - separatorCharacters - wrapperCharacters;
-        if (renderedBudget < 512) {
-          recallMeta.multiDomainMemoryStats = { status: 'budget-exhausted', renderedBudget: 0, windowedDomains: [] };
-          perf.log(`[MultiDomainMemoryRecall] threadId=${ threadId } status=budget-exhausted`);
+      try {
+        const recall = options.multiDomainMemoryRecall ??
+          (await import('../app/Providers/MultiDomainObservationRecallProvider')).multiDomainObservationRecallProvider;
+        const abort = (meta.options as any)?.abort;
+        const signal: AbortSignal | undefined = abort?.signal ?? (typeof abort?.aborted === 'boolean' ? abort : undefined);
+        const query = recentUserTexts(recallState, 3).reverse().join('\n');
+        const result = await recall.retrieve(query, renderedBudget, signal);
+        recallMeta.multiDomainMemoryStats = {
+          status: result.status,
+          evidenceCount: result.memoryEvidence.length,
+          renderedCharacters: result.renderedCharacters,
+          renderedBudget: result.renderedBudget,
+          windowedDomains: result.windowedDomains,
+        };
+        if (result.status !== 'ready' || !result.rendered.trim()) return;
+
+        const combined = `${ wrapperPrefix }${ result.rendered }${ wrapperSuffix }`;
+        if (measureInjectedMemoryBlocks(combined) > MEMORY_CHAR_BUDGET) {
+          console.warn(`[SubconsciousMiddleware] multi-domain recall exceeded the remaining brain budget for thread ${ threadId }`);
           return;
         }
-
-        try {
-          const recall = options.multiDomainMemoryRecall ??
-            (await import('../app/Providers/MultiDomainObservationRecallProvider')).multiDomainObservationRecallProvider;
-          const abort = (meta.options as any)?.abort;
-          const signal: AbortSignal | undefined = abort?.signal ?? (typeof abort?.aborted === 'boolean' ? abort : undefined);
-          const query = recentUserTexts(recallState, 3).reverse().join('\n');
-          const result = await recall.retrieve(query, renderedBudget, signal);
-          recallMeta.multiDomainMemoryStats = {
-            status: result.status,
-            evidenceCount: result.memoryEvidence.length,
-            renderedCharacters: result.renderedCharacters,
-            renderedBudget: result.renderedBudget,
-            windowedDomains: result.windowedDomains,
-          };
-          if (result.status !== 'ready' || !result.rendered.trim()) return;
-
-          const domainBlock = `${ wrapperPrefix }${ result.rendered }${ wrapperSuffix }`;
-          const combined = existing ? `${ existing }\n\n${ domainBlock }` : domainBlock;
-          if (measureInjectedMemoryBlocks(combined) > MEMORY_CHAR_BUDGET) {
-            console.warn(`[SubconsciousMiddleware] multi-domain recall exceeded the remaining brain budget for thread ${ threadId }`);
-            return;
-          }
-          recallMeta.brainMemoryContext = combined;
-          recallMeta.brainMemoryStats = {
-            ...(recallMeta.brainMemoryStats || {}),
-            multiDomainCharacters: result.rendered.length,
-            combinedBrainCharacters: combined.length,
-          };
-          perf.log(`[MultiDomainMemoryRecall] threadId=${ threadId } status=ready evidence=${ result.memoryEvidence.length } renderedChars=${ result.renderedCharacters } budget=${ result.renderedBudget } windowedDomains=${ result.windowedDomains.join(',') || 'none' }`);
-        } catch (error) {
-          recallMeta.multiDomainMemoryStats = { status: 'unavailable', renderedBudget, windowedDomains: [] };
-          console.warn('[SubconsciousMiddleware] multi-domain memory recall failed:', error instanceof Error ? error.message : String(error));
-        }
-      });
-      awaitedTasks.push(timed('multi-domain-memory', 'Recalling multi-domain memory', multiDomainTask));
-    }
+        recallMeta.brainMemoryContext = combined;
+        recallMeta.brainMemoryStats = {
+          ...(recallMeta.brainMemoryStats || {}),
+          multiDomainCharacters: result.rendered.length,
+          combinedBrainCharacters: combined.length,
+        };
+        perf.log(`[MultiDomainMemoryRecall] threadId=${ threadId } status=ready evidence=${ result.memoryEvidence.length } renderedChars=${ result.renderedCharacters } budget=${ result.renderedBudget } windowedDomains=${ result.windowedDomains.join(',') || 'none' }`);
+      } catch (error) {
+        recallMeta.multiDomainMemoryStats = { status: 'unavailable', renderedBudget, windowedDomains: [] };
+        console.warn('[SubconsciousMiddleware] multi-domain memory recall failed:', error instanceof Error ? error.message : String(error));
+      }
+    })();
+    awaitedTasks.push(timed('multi-domain-memory', 'Recalling multi-domain memory', multiDomainTask));
   }
   // R10. Team recall — lead agents (non-empty can_call) get a Team directory
   // ranked by the current situation (plus the shared "Calling your team"
@@ -487,7 +445,7 @@ export async function runSubconsciousMiddleware(
   // Recall is intentionally unbounded per Jonathon's standing rule. Wait for
   // every requested recall to finish; independent tasks still run in parallel.
   const settledResults = await Promise.allSettled(awaitedTasks);
-  const contextKeys = ['brainMemoryContext', 'brainMemoryStats', 'multiDomainMemoryStats', 'teamDirectoryContext', 'skillRecallContext', 'subagentDirectoryContext', 'v7LedgerCompactedAt', 'lastV7LedgerSummaryReset'];
+  const contextKeys = ['brainMemoryContext', 'brainMemoryStats', 'multiDomainMemoryStats', 'teamDirectoryContext', 'skillRecallContext', 'subagentDirectoryContext'];
   for (const key of contextKeys) meta[key] = recallMeta[key];
   const failures = settledResults.filter((result): result is PromiseRejectedResult => result.status === 'rejected');
   const elapsed = Date.now() - startTime;
@@ -505,41 +463,6 @@ export async function runSubconsciousMiddleware(
   const breakdown = Object.entries(timings).map(([n, ms]) => `${ n }=${ ms }ms`).join(', ');
   perf.log(`[SubconsciousTiming] threadId=${ (state.metadata as any).threadId } totalMs=${ elapsed } launched=[${ launched.join(', ') }] skipped=[${ skipped.join(', ') }] timings=[${ breakdown }] brainChars=${ brainRecallLen }`);
 }
-
-/**
- * POST-TURN memory. AgentNode / HeartbeatNode invoke this AFTER the loop ends,
- * so the writers observe the COMPLETED exchange. Fire-and-forget: the reply is
- * already out, so this adds zero turn latency and never touches state.messages.
- *
- * Per turn this launches at most:
- *   - the v7 memory sequence (elephant draft -> goldfish -> elephant final),
- *     single-flight per conversation and bounded by the writer gate.
- *
- * Skipped inside workflows (same gate as the pre-turn pass) and when the turn
- * carried no analyzable user message.
- */
-export function runV7MemoryWriter(
-  state: BaseThreadState,
-  options: { includeObservations: boolean },
-): void {
-  const meta = state.metadata as any;
-  if (meta.quotaWait || new QuotaWaitParkingPolicy().checkKnownRoute(state)) return;
-  if (meta.workflowNodeId || meta.activeWorkflow || meta.scopedWorkflowId) {
-    return; // inside a workflow — the writer stays off, same as the recall pass
-  }
-  if (!hasAnalyzableUserMessage(state)) return;
-
-  if (!options.includeObservations) return;
-
-  const threadId = String(meta.threadId || meta.conversationId || '');
-  if (!threadId) return;
-  const turnId = String(meta.turnId || `m${ state.messages.length }`);
-  // The v7 writer runs only when the memoryEngine setting is 'v7'.
-  void memoryEngineSetting.resolve().then((engine) => {
-    if (engine.v7WriterActive) v7MemoryScheduler.submit(threadId, state, turnId);
-  }).catch(error => console.warn('[SubconsciousMiddleware] v7 writer gate failed:', error instanceof Error ? error.message : String(error)));
-}
-
 
 // ============================================================================
 // SUMMARIZER

@@ -9,7 +9,7 @@
 // and shows desktop notifications instead of WebSocket chat messages.
 
 import { BaseNode } from './BaseNode';
-import { runSubconsciousMiddleware, runV7MemoryWriter } from '../middleware/SubconsciousMiddleware';
+import { runSubconsciousMiddleware } from '../middleware/SubconsciousMiddleware';
 import { throwIfAborted } from '../services/AbortService';
 import { buildRoutinesDigest } from '../tools/workflow/routines_digest';
 import { stripProtocolTags } from '../utils/stripProtocolTags';
@@ -173,18 +173,6 @@ export class HeartbeatNode extends BaseNode {
         showHeartbeatNotification(notifTitle, notifMessage);
       } catch (err) {
         console.warn('[HeartbeatNode] Failed to show desktop notification:', err);
-      }
-    }
-
-    // Heartbeat uses the recall half of the subconscious pipeline and should
-    // also run the v7 post-turn writer after its final response.
-    if (outcome.status === 'done' || outcome.status === 'blocked' ||
-        (outcome.status === 'in_progress' && !state.metadata.hadToolCalls)) {
-      try {
-        const includeObservations = await this.shouldInjectObservationsForAgent(state);
-        runV7MemoryWriter(state, { includeObservations });
-      } catch (err) {
-        console.warn('[HeartbeatNode] post-turn v7 memory writer failed to launch:', err);
       }
     }
 
