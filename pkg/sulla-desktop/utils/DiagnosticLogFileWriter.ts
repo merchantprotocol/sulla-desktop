@@ -33,6 +33,12 @@ const SAFE_LOG_BASENAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.log$/;
 const RESERVATION_ATTEMPTS = 4;
 const TRUNCATION_SUFFIX = Buffer.from('\n...[diagnostic log entry truncated]\n', 'utf8');
 const STALE_LOCK_AGE_MS = 30_000;
+/**
+ * Locks are only held across one synchronous write, rotate or unlink. A lock
+ * older than this is abandoned even if its recorded PID is alive, because the
+ * OS may have reused that PID for an unrelated process.
+ */
+const ABANDONED_LOCK_AGE_MS = 10 * 60_000;
 
 interface DiagnosticLogLockOwner {
   readonly pid: number;
@@ -60,7 +66,11 @@ export class DiagnosticLogPathLock {
   private acquired = false;
   private ownerToken: string | undefined;
 
-  constructor(filePath: string, private readonly fileSystem: typeof fs = fs) {
+  constructor(
+    filePath: string,
+    private readonly fileSystem: typeof fs = fs,
+    private readonly now: () => number = Date.now,
+  ) {
     this.filePath = path.resolve(filePath);
     const marker = `${ path.sep }${ DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY }${ path.sep }`;
     const markerIndex = this.filePath.lastIndexOf(marker);
@@ -108,7 +118,7 @@ export class DiagnosticLogPathLock {
 
     const owner: DiagnosticLogLockOwner = {
       pid: process.pid,
-      acquiredAt: Date.now(),
+      acquiredAt: this.now(),
       token: randomUUID(),
     };
     try {
@@ -131,19 +141,19 @@ export class DiagnosticLogPathLock {
   }
 
   private reclaimStaleLock(): boolean {
-    // One synchronous reclaimer per path. If the guard is left behind by a
-    // crashed reclaimer, treat it as unknown and fail closed.
-    try { this.fileSystem.mkdirSync(this.reclaimDirectory, { mode: 0o700 }) } catch { return false }
+    // One synchronous reclaimer per path. A guard left by a crashed reclaimer
+    // is itself reclaimed once it is empty and old enough.
+    if (!this.enterReclaimGuard()) return false;
     try {
       const initial = this.readLockOwner();
-      if (!initial || Date.now() - initial.owner.acquiredAt < STALE_LOCK_AGE_MS
-        || this.isProcessAlive(initial.owner.pid) !== false) return false;
+      if (!initial) return this.reclaimOwnerlessLock();
+      if (!this.isReclaimableOwner(initial.owner)) return false;
 
       const current = this.readLockOwner();
       if (!current || current.raw !== initial.raw
         || current.directory.dev !== initial.directory.dev || current.directory.ino !== initial.directory.ino
         || current.ownerFile.dev !== initial.ownerFile.dev || current.ownerFile.ino !== initial.ownerFile.ino
-        || this.isProcessAlive(current.owner.pid) !== false) return false;
+        || !this.isReclaimableOwner(current.owner)) return false;
 
       // The path remains present until both operations finish, so no new writer
       // can acquire it between deleting its confirmed-dead owner and rmdir.
@@ -155,6 +165,60 @@ export class DiagnosticLogPathLock {
     } finally {
       try { this.fileSystem.rmdirSync(this.reclaimDirectory) } catch { /* unknown guard is never removed */ }
     }
+  }
+
+  private enterReclaimGuard(): boolean {
+    try {
+      this.fileSystem.mkdirSync(this.reclaimDirectory, { mode: 0o700 });
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') return false;
+    }
+    if (!this.isStaleEmptyDirectory(this.reclaimDirectory)) return false;
+    try { this.fileSystem.rmdirSync(this.reclaimDirectory) } catch { return false }
+    try {
+      this.fileSystem.mkdirSync(this.reclaimDirectory, { mode: 0o700 });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** A crash between mkdir and the owner write leaves an empty lock directory. */
+  private reclaimOwnerlessLock(): boolean {
+    if (!this.isStaleEmptyDirectory(this.lockDirectory)) return false;
+    try {
+      this.fileSystem.rmdirSync(this.lockDirectory);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private isReclaimableOwner(owner: DiagnosticLogLockOwner): boolean {
+    const age = this.ageOf(owner.acquiredAt);
+    if (age === undefined || age < STALE_LOCK_AGE_MS) return false;
+    if (age >= ABANDONED_LOCK_AGE_MS) return true;
+    return this.isProcessAlive(owner.pid) === false;
+  }
+
+  private isStaleEmptyDirectory(directory: string): boolean {
+    try {
+      const stat = this.fileSystem.lstatSync(directory);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
+      if (this.fileSystem.readdirSync(directory).length !== 0) return false;
+      const age = this.ageOf(stat.mtimeMs);
+      return age !== undefined && age >= STALE_LOCK_AGE_MS;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Absolute distance, so a clock stepped backwards still ages a lock out. */
+  private ageOf(timestampMs: number): number | undefined {
+    const now = this.now();
+    if (!Number.isFinite(now) || !Number.isFinite(timestampMs)) return undefined;
+    return Math.abs(now - timestampMs);
   }
 
   private readLockOwner(): {
