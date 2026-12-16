@@ -54,12 +54,15 @@ test('runner keeps selection, one deadline and exit 124 when an instrumented Vit
   });
   try {
     await runner.run();
+    // The deadline follows the runner's own budget, so raising the budget (#3947) cannot desync this spec.
+    const budget = PerPrTestRunner.budgetMs;
+    const deadline = 100 + budget;
     assert.deepEqual(calls, [
-      { command: 'node', args: ['scripts/architecture-guard/guard.mjs'], deadline: 60100 },
-      { command: 'yarn', args: ['vitest', 'related', ...paths, '--run', '--config', 'vitest.agent.config.mts', '--shard=2/4', reporter], deadline: 60100 },
+      { command: 'node', args: ['scripts/architecture-guard/guard.mjs'], deadline },
+      { command: 'yarn', args: ['vitest', 'related', ...paths, '--run', '--config', 'vitest.agent.config.mts', '--shard=2/4', reporter], deadline },
     ]);
     assert.equal(process.exitCode, 124);
-    assert.match(errors[0], /timeout phase=vitest elapsedMs=60000 remainingMs=0 budgetMs=60000/);
+    assert.match(errors[0], new RegExp(`timeout phase=vitest elapsedMs=${budget} remainingMs=0 budgetMs=${budget}`));
   } finally {
     process.exitCode = priorExitCode;
   }

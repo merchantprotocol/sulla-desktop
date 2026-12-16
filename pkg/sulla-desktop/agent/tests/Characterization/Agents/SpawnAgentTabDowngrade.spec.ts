@@ -56,9 +56,10 @@ dbDescribe('spawn_agent records a tab downgrade instead of hiding it (real tool 
     await database.applyMigrations();
     registry = await import('../../../tools/agents/jobRegistry');
     const { agentDefinitionService } = await import('../../../services/AgentDefinitionService');
-    vi.spyOn(agentDefinitionService, 'findBySlug').mockResolvedValue({
-      id: 'worker-definition', slug: 'codex-sol-worker', name: 'Codex SOL Worker', enabled: true, status: 'active', run_location: 'vm',
-    } as any);
+    // Echo the requested slug so a slug-keyed worker mapping (coding-manager below) resolves to this definition.
+    vi.spyOn(agentDefinitionService, 'findBySlug').mockImplementation(async(slug: string) => ({
+      id: 'worker-definition', slug, name: `Fixture ${ slug }`, enabled: true, status: 'active', run_location: 'vm',
+    } as any));
   }, 60_000);
 
   afterAll(async() => {

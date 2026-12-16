@@ -95,11 +95,17 @@ dbDescribe('delegated worker durable wait lifecycle (real Postgres)', () => {
   // Story: A delegated worker can complete two long park/wake cycles on one thread without a false missing-contract reminder
   // Asked: 2026-12-14 · Source: multi-domain memory epic lifecycle fix brief
   // Catches: a healthy worker being killed or disconnected after its second long wait
+  // Story: A delegated worker can park and wake repeatedly without losing its wait record or turn
+  // Asked: 2026-12-10 · Source: ACCEPTANCE-container-lifecycle.md C2-C3 and approved design
+  // Catches: a second park being killed as an unreturned task or its durable wait becoming unclaimable
   it('parks and wakes twice on one thread, then completes without a reminder', async() => {
     // risk: a second long wait is mistaken for a missing contract and kills a healthy worker
     const run = await launch(async(state, threadId, call) => {
       if (call <= 2) {
-        await waits.parking.park(state.metadata.delegatedJobId, 0, AgentWaitRequest.create(14_400, `park-${ call }`));
+        // This scenario drives the timer wake synchronously. Give the durable
+        // wait an already-due clock so repository.claim() exercises the real
+        // timer lease instead of depending on host/DB clock drift.
+        await waits.parking.park(state.metadata.delegatedJobId, 0, AgentWaitRequest.create(1, `park-${ call }`, new Date(Date.now() - 2_000)));
         state.messages.push({ role: 'assistant', content: `scheduled park ${ call }`, tool_calls: [{ name: 'agents/wait' }] });
         return;
       }
