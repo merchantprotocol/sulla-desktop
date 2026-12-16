@@ -496,7 +496,6 @@ export interface IpcMainInvokeEvents {
   'internal-tab-view:open-owner-chat': (request: import('@pkg/shared/ownerChatNavigation').OwnerChatNavigationInput) => import('@pkg/shared/ownerChatNavigation').OwnerChatNavigationResult;
   'internal-tab-view:activate': (tabId: string, windowKey: string, bounds: Electron.Rectangle, descriptor?: unknown, shellStart?: number) => void;
   'internal-tab-view:chrome-ready': () => void;
-  'internal-tab-view:shell-overlay': (visible: boolean) => void;
   'internal-tab-view:bounds': (tabId: string, bounds: Electron.Rectangle) => void;
   'internal-tab-view:visible': (tabId: string, visible: boolean) => void;
   'internal-tab-view:close': (tabId: string) => void;
@@ -759,6 +758,8 @@ export interface IpcMainInvokeEvents {
   'files-storage-cleanup:plan': (input:{ targetIds:string[] }) => import('@pkg/main/storageCleanup/StorageCleanupService').StorageCleanupPlan;
   'files-storage-cleanup:confirm': (input:{ planId:string }) => import('@pkg/main/storageCleanup/StorageCleanupService').StorageCleanupReceipt;
   'agent-container-prune:status': () => import('@pkg/main/agentContainerPrune/AgentContainerPruneTypes').AgentContainerPruneStatus;
+  'training-logs:choose-folder': () => string | undefined;
+  'training-logs:folder-status': (directory?: string) => import('@pkg/agent/services/TrainingLogsFolderStatus').TrainingLogsFolderReport;
   'storage-retention:maintenance-status': () => import('@pkg/main/vmStorageRetention/VmStorageRetentionService').VmStorageMaintenanceStatus;
   'storage-retention:maintenance-update': (patch: Record<string, boolean | number>) => import('@pkg/main/vmStorageRetention/VmStorageRetentionService').VmStorageMaintenanceUpdateResult;
   'storage-retention:maintenance-run': (options?: { dryRun?: boolean }) => import('@pkg/main/vmStorageRetention/VmStorageRetentionTypes').VmStorageRetentionPassResult;

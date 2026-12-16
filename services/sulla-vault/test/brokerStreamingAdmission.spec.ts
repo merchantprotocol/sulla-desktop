@@ -225,7 +225,7 @@ describe('broker streaming and memory admission', () => {
     const sender = new BrokerStreamSender({
       ...host,
       parts: { upstream, brokerRequests: CURRENT_CREDENTIAL_CONTEXT },
-    } as LocalAuthorityHost);
+    } as unknown as LocalAuthorityHost);
     const authority = {
       requireBrokerIdentity: () => undefined,
       executeStream: async(
@@ -297,7 +297,7 @@ describe('broker streaming and memory admission', () => {
       generation: 4,
       maxRequestBytes: 1024 * 1024,
     } as PreparedBrokerRequest;
-    const sender = new BrokerStreamSender({ ...host, parts: { upstream, brokerRequests: CURRENT_CREDENTIAL_CONTEXT } } as LocalAuthorityHost);
+    const sender = new BrokerStreamSender({ ...host, parts: { upstream, brokerRequests: CURRENT_CREDENTIAL_CONTEXT } } as unknown as LocalAuthorityHost);
     const authority = {
       requireBrokerIdentity: () => undefined,
       executeStream: async(
@@ -374,7 +374,7 @@ describe('broker streaming and memory admission', () => {
     const prepared = {
       target, headers: { accept: 'application/json' }, body: undefined, generation: 4, maxRequestBytes: 1024 * 1024,
     } as PreparedBrokerRequest;
-    const sender = new BrokerStreamSender({ ...host, parts: { upstream, brokerRequests: CURRENT_CREDENTIAL_CONTEXT } } as LocalAuthorityHost);
+    const sender = new BrokerStreamSender({ ...host, parts: { upstream, brokerRequests: CURRENT_CREDENTIAL_CONTEXT } } as unknown as LocalAuthorityHost);
     const authority = {
       requireBrokerIdentity: () => undefined,
       executeStream: async(
@@ -425,7 +425,7 @@ describe('broker streaming and memory admission', () => {
     const prepared = {
       target, headers: { accept: 'text/event-stream' }, body: undefined, generation: 4, maxRequestBytes: 1024 * 1024,
     } as PreparedBrokerRequest;
-    const sender = new BrokerStreamSender({ ...host, parts: { upstream, brokerRequests: CURRENT_CREDENTIAL_CONTEXT } } as LocalAuthorityHost);
+    const sender = new BrokerStreamSender({ ...host, parts: { upstream, brokerRequests: CURRENT_CREDENTIAL_CONTEXT } } as unknown as LocalAuthorityHost);
     let firstChunkArrived!: () => void;
     const firstChunk = new Promise<void>(resolve => { firstChunkArrived = resolve });
     const sink: BrokerStreamSink = {
@@ -471,7 +471,7 @@ describe('broker streaming and memory admission', () => {
       generation: 4,
       maxRequestBytes: 1024 * 1024,
     } as PreparedBrokerRequest;
-    const sender = new BrokerStreamSender({ ...host, parts: { upstream, brokerRequests: CURRENT_CREDENTIAL_CONTEXT } } as LocalAuthorityHost);
+    const sender = new BrokerStreamSender({ ...host, parts: { upstream, brokerRequests: CURRENT_CREDENTIAL_CONTEXT } } as unknown as LocalAuthorityHost);
     const received: Buffer[] = [];
     let status = 0;
     let responseHeaders: Record<string, string | string[]> = {};
@@ -522,7 +522,7 @@ describe('broker streaming and memory admission', () => {
       generation: 4,
       maxRequestBytes: 1024 * 1024,
     } as PreparedBrokerRequest;
-    const sender = new BrokerStreamSender({ ...host, parts: { upstream, brokerRequests: CURRENT_CREDENTIAL_CONTEXT } } as LocalAuthorityHost);
+    const sender = new BrokerStreamSender({ ...host, parts: { upstream, brokerRequests: CURRENT_CREDENTIAL_CONTEXT } } as unknown as LocalAuthorityHost);
     let brokerCall: Promise<void> | undefined;
     const authority = {
       requireBrokerIdentity: () => undefined,
@@ -635,7 +635,7 @@ describe('broker streaming and memory admission', () => {
       generation: 4,
       maxRequestBytes: 1024 * 1024,
     } as PreparedBrokerRequest;
-    const sender = new BrokerStreamSender({ ...host, parts: { upstream, brokerRequests: CURRENT_CREDENTIAL_CONTEXT } } as LocalAuthorityHost);
+    const sender = new BrokerStreamSender({ ...host, parts: { upstream, brokerRequests: CURRENT_CREDENTIAL_CONTEXT } } as unknown as LocalAuthorityHost);
     const authority = {
       requireBrokerIdentity: () => undefined,
       executeStream: async(

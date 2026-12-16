@@ -107,15 +107,10 @@ if (agentTestConfig.test) {
   agentTestConfig.test.include = [
     ...(agentTestConfig.test.include ?? []),
     'pkg/sulla-desktop/components/studio/teams/TeamsListEditor.spec.ts',
-    // Chat tab shows at launch (startup-restored tab reveal)
-    'pkg/sulla-desktop/window/internalTabViewManager.startupReveal.spec.ts',
-    'pkg/sulla-desktop/window/internalTabViewManager.shellOverlay.spec.ts',
-    'pkg/sulla-desktop/components/NoAiConnectedBanner.spec.ts',
-    'pkg/sulla-desktop/window/ChatViewRepainter.spec.ts',
+    // Chat tabs never go black (epic #3974)
+    'pkg/sulla-desktop/window/ChatViewOnScreenProbe.spec.ts',
+    'pkg/sulla-desktop/window/ChatViewSurfaceRefresher.spec.ts',
     'pkg/sulla-desktop/main/TabOpenTelemetry.spec.ts',
-    'pkg/sulla-desktop/pages/chat/services/ChatBackendReadiness.spec.ts',
-    'pkg/sulla-desktop/pages/agent/ShellTabRevealGate.spec.ts',
-    'pkg/sulla-desktop/pages/AgentRouter.tabReveal.spec.ts',
     'pkg/sulla-desktop/pages/capture-studio/services/CapturePipAssignmentPolicy.spec.ts',
     'pkg/sulla-desktop/pages/capture-studio/services/CapturePipSlotPicker.spec.ts',
     'pkg/sulla-desktop/main/startup/OwnerChatNavigationService.spec.ts',

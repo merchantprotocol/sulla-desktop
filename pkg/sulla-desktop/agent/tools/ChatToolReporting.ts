@@ -14,7 +14,9 @@ export class ChatToolReporting {
     'recall_conversations', 'recall_index_lookup', 'recall_index_store',
     'upsert_conversation_keywords', 'search_conversation_keywords', 'search_conversation_logs',
     'pack_list', 'pack_install', 'pack_sync', 'pack_uninstall', 'pack_validate',
-    'search_items', 'retire_item', 'edit_item',
+    'search_items', 'retire_item', 'edit_item', 'writer_inbox_status',
+    'search_domain_memory', 'list_domain_memory', 'add_domain_memory', 'merge_domain_memory_evidence',
+    'supersede_domain_memory', 'archive_domain_memory',
   ]);
 
   static hiddenOperation(value: unknown): HiddenBrowserOperation | undefined {

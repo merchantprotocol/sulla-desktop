@@ -21,24 +21,20 @@ import Logging from '@pkg/utils/logging';
 const console = Logging.background;
 
 /**
- * Delete associated files for a set of history records.
- * Best-effort — files may already be gone.
+ * Before history rows go away, save every transcript row still waiting for
+ * their threads (each thread's spool is deleted once saved) and drop their
+ * prompt state. Best-effort and bounded per record.
  *
- * Deletes each record's log_file (~/sulla/logs/).
+ * Never deletes any file: the transcript lives in Postgres, and a
+ * conv_<id>.jsonl training-log export belongs to the user (no retention).
  */
-async function cleanupFiles(records: ConversationHistoryRecord[]): Promise<void> {
+async function flushTranscripts(records: ConversationHistoryRecord[]): Promise<void> {
+  const logger = getSullaLogger();
   for (const record of records) {
-    if (record.log_file) {
-      try {
-        const logger = getSullaLogger();
-        // The live writer and transcript cursor are keyed by the conversation
-        // id. Each record gets its own budget; the runtime either deletes the
-        // file after confirming EOF or moves its un-ingested tail to recovery.
-        logger.forgetTranscriptAssociation(record.id);
-        await logger.drainTranscriptBeforeDelete(record.id, record.log_file, 2000);
-      } catch {
-        // Keep the source file on any unexpected cleanup failure.
-      }
+    try {
+      await logger.flushTranscript(record.id, 2000);
+    } catch {
+      // Unsaved rows stay in the spool and are replayed later.
     }
   }
 }
@@ -81,7 +77,7 @@ export function initConversationHistoryIpc(): void {
       const cutoff = olderThan ? new Date(olderThan) : undefined;
       const deleted = await ConversationHistoryModel.clearHistory(cutoff);
 
-      await cleanupFiles(deleted);
+      await flushTranscripts(deleted);
 
       // Notify renderer that history was cleared
       mainEvents.emit('conversation-history:cleared' as any, olderThan);
@@ -100,7 +96,7 @@ export function initConversationHistoryIpc(): void {
   ipcMain.handle('conversation-history:clear-confirmed', async(_event, olderThan?: string) => {
     const cutoff = olderThan ? new Date(olderThan) : undefined;
     const deleted = await ConversationHistoryModel.clearHistory(cutoff);
-    await cleanupFiles(deleted);
+    await flushTranscripts(deleted);
     mainEvents.emit('conversation-history:cleared' as any, olderThan);
     mainEvents.emit('conversation-history:changed' as any);
 
@@ -162,7 +158,7 @@ export function initConversationHistoryIpc(): void {
 
   ipcMain.handle('conversation-history:delete', async(_event, id: string) => {
     try {
-      // Recoverable soft delete: preserve transcript, thread state, and log file.
+      // Recoverable soft delete: preserve transcript and thread state.
       await ConversationHistoryModel.deleteConversation(id);
 
       // Trigger menu rebuild
@@ -181,7 +177,7 @@ export function initConversationHistoryIpc(): void {
       const cutoff = olderThan ? new Date(olderThan) : undefined;
       const deleted = await ConversationHistoryModel.clearHistory(cutoff);
 
-      await cleanupFiles(deleted);
+      await flushTranscripts(deleted);
 
       // Notify all renderer windows
       const { BrowserWindow } = await import('electron');

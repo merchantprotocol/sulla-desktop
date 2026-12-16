@@ -67,7 +67,7 @@
             >
               <div
                 v-for="entry in detail.entries"
-                :key="entry.offset ?? entry.feedSequence"
+                :key="entry.key ?? entry.feedSequence"
                 class="ev"
                 :class="{ tool: entry.kind === 'tool', you: entry.kind === 'user' }"
               >

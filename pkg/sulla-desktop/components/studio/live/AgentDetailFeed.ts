@@ -119,28 +119,13 @@ export class AgentDetailFeed {
 
   private mergeDetail(incoming: AgentConversationDetail): FeedDetail {
     if (!this.detail || this.detail.id !== incoming.id) return { ...incoming, entries: this.append(incoming.entries) };
-    const previousIdentity = this.detail.logIdentity;
-    const incomingIdentity = incoming.logIdentity;
-    const logWasReplaced = previousIdentity !== undefined && incomingIdentity !== undefined && (
-      this.availableIdentityFieldChanged(previousIdentity.ino, incomingIdentity.ino, true) ||
-      this.availableIdentityFieldChanged(previousIdentity.birthtimeMs, incomingIdentity.birthtimeMs) ||
-      incomingIdentity.size < previousIdentity.size
-    );
-
-    if (logWasReplaced) return { ...incoming, entries: this.append(incoming.entries) };
+    // Entries carry the stored event's identity; keep what is already shown and
+    // append only events this feed has not seen (a late-saved event included).
     const existing = this.detail.entries;
-    const knownOffsets = existing.flatMap(entry => entry.offset === undefined ? [] : [entry.offset]);
-    const lastKnownOffset = knownOffsets.length === 0 ? -1 : Math.max(...knownOffsets);
-    const additions = incoming.entries.filter(entry => entry.offset === undefined || entry.offset > lastKnownOffset);
+    const knownKeys = new Set(existing.flatMap(entry => entry.key === undefined ? [] : [entry.key]));
+    const additions = incoming.entries.filter(entry => entry.key === undefined || !knownKeys.has(entry.key));
 
-    return { ...incoming, logIdentity: incomingIdentity ?? previousIdentity, entries: [...existing, ...this.append(additions)] };
-  }
-
-  private availableIdentityFieldChanged(previous: number, incoming: number, zeroIsUnavailable = false): boolean {
-    const previousAvailable = Number.isFinite(previous) && (!zeroIsUnavailable || previous !== 0);
-    const incomingAvailable = Number.isFinite(incoming) && (!zeroIsUnavailable || incoming !== 0);
-
-    return previousAvailable && incomingAvailable && previous !== incoming;
+    return { ...incoming, entries: [...existing, ...this.append(additions)] };
   }
 
   private append(entries: ConversationEntry[]): FeedEntry[] {
