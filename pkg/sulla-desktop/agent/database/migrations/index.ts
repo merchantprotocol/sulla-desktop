@@ -42,6 +42,8 @@ import { up as up_0178, down as down_0178 } from './0178_retire_thread_prefix_du
 import { up as up_0179, down as down_0179 } from './0179_agent_job_live_parent_read_indexes';
 import { up as up_0185, down as down_0185 } from './0185_agent_task_wait_claim_leases';
 import { up as up_0190, down as down_0190 } from './0190_create_consumed_input_registry';
+import { up as up_0193, down as down_0193 } from './0193_create_multi_domain_observation_storage';
+import { up as up_0194, down as down_0194 } from './0194_create_memory_writer_inbox';
 import { up as up_0166, down as down_0166 } from './0166_agent_job_custody';
 import { up as up_0106, down as down_0106 } from './0106_create_chat_artifacts';
 import { up as up_0107, down as down_0107 } from './0107_create_work_file_claims';
@@ -180,6 +182,7 @@ import { up as up_0187, down as down_0187 } from './0187_bound_agent_transcript_
 import { ConversationBackendThreadIndex } from './0188_conversation_backend_thread_index';
 import { up as up_0189, down as down_0189 } from './0189_consume_agent_task_waits';
 import { AgentTranscriptEventRetentionIndex } from './0191_agent_transcript_event_retention_index';
+import { ConversationHistoryReaderIndexes } from './0192_conversation_history_reader_indexes';
 
 export const migrationsRegistry = [
   { name: '0001_create_migrations_and_seeders_table', up: up_0001, down: down_0001 },
@@ -355,4 +358,7 @@ export const migrationsRegistry = [
   { name: '0189_consume_agent_task_waits', up: up_0189, down: down_0189 },
   { name: '0190_create_consumed_input_registry', up: up_0190, down: down_0190 },
   { name: '0191_agent_transcript_event_retention_index', up: AgentTranscriptEventRetentionIndex.up, down: AgentTranscriptEventRetentionIndex.down, transactional: false },
+  { name: '0192_conversation_history_reader_indexes', up: ConversationHistoryReaderIndexes.up, down: ConversationHistoryReaderIndexes.down, transactional: false },
+  { name: '0193_create_multi_domain_observation_storage', up: up_0193, down: down_0193 },
+  { name: '0194_create_memory_writer_inbox', up: up_0194, down: down_0194 },
 ] as const;

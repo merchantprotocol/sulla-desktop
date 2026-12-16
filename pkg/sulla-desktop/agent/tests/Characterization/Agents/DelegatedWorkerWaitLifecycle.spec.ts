@@ -92,6 +92,9 @@ dbDescribe('delegated worker durable wait lifecycle (real Postgres)', () => {
     return { jobId: response.jobId as string, graph, state, threadId: () => threadId };
   };
 
+  // Story: A delegated worker can complete two long park/wake cycles on one thread without a false missing-contract reminder
+  // Asked: 2026-12-14 · Source: multi-domain memory epic lifecycle fix brief
+  // Catches: a healthy worker being killed or disconnected after its second long wait
   it('parks and wakes twice on one thread, then completes without a reminder', async() => {
     // risk: a second long wait is mistaken for a missing contract and kills a healthy worker
     const run = await launch(async(state, threadId, call) => {
@@ -107,7 +110,10 @@ dbDescribe('delegated worker durable wait lifecycle (real Postgres)', () => {
 
     for (let park = 1; park <= 2; park++) {
       await vi.waitFor(async() => expect((await waits.repository.pending(run.jobId, 0))?.reason).toBe(`park-${ park }`), { timeout: 2_000, interval: 10 });
-      expect(await waits.repository.claim(run.jobId, 0)).not.toBeNull();
+      const pending = await waits.repository.pending(run.jobId, 0);
+      expect(pending).not.toBeNull();
+      await waits.repository.schedule({ ...pending!, wakeAt: new Date(0) });
+      expect(await waits.repository.claim(run.jobId, 0, pending!.waitId)).not.toBeNull();
       lifecycle.wake(run.threadId());
     }
     await vi.waitFor(async() => expect((await registry.getJob(run.jobId))?.status).toBe('completed'), { timeout: 2_000, interval: 10 });
