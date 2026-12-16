@@ -44,6 +44,8 @@ export class TurnFinishedMemoryNotifier {
     private readonly definitions: MemoryAgentDefinitionLookup,
     private readonly resolveAgentId: (metadata: TurnFinishedMetadata) => string,
     private readonly logger: { warn: (...args: unknown[]) => void; info: (...args: unknown[]) => void } = console,
+    /** Whether the domain writers accept work; production always does, tests may inject false. */
+    private readonly engineActive: () => Promise<boolean> = async() => true,
     /**
      * The writers are global, not owned by the finishing chat. The hand-off (and every inbox
      * wake timer it arms) leaves the turn's container runtime and provider transport scope.
@@ -67,6 +69,7 @@ export class TurnFinishedMemoryNotifier {
 
   /** The awaited body, exposed so callers that own a promise (tests, writers) can observe completion. */
   async deliver(threadId: string, agentId: string): Promise<boolean> {
+    if (!(await this.engineActive())) return false;
     if (TurnFinishedMemoryNotifier.isMemoryWriterThread(threadId)) {
       this.logger.info(`[MemoryWriterInbox] ${ JSON.stringify({ event: 'notify_skipped', threadId, agentId, reason: 'memory_writer_thread' }) }`);
       return false;
