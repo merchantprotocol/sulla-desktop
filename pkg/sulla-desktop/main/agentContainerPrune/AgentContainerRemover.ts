@@ -110,12 +110,23 @@ export class AgentContainerRemover {
       this.dependencies.logger.warn(`Kept ${ name } (${ gitSafety.reason }): ${ gitSafety.message }`);
       return { status: 'skipped', reason: gitSafety.reason };
     }
+    // The git check can take minutes (offline probe). Its proof only covers the run it inspected,
+    // so the container must still be that same stopped run right before docker rm -v.
+    const confirmed = await this.reinspect(current);
+    if (!confirmed) {
+      this.dependencies.logger.info(`Skipped ${ name }: the container disappeared during the git check; nothing to remove.`);
+      return { status: 'skipped', reason: 'container-disappeared' };
+    }
+    if (confirmed.running || !this.sameInspectedRun(current, confirmed)) {
+      this.dependencies.logger.info(`Kept ${ name }: it was started again during the git check; its git proof no longer applies.`);
+      return { status: 'skipped', reason: 'recheck-not-removable' };
+    }
     if (this.dependencies.gate.hasWaiter(key)) {
       this.dependencies.logger.info(`Kept ${ name }: a launch queued on its workspace during the re-check; abandoning this removal.`);
       return { status: 'skipped', reason: 'launch-waiting' };
     }
     try {
-      await inventory.removeStopped(current.id);
+      await inventory.removeStopped(confirmed.id);
     } catch (error) {
       this.dependencies.logger.warn(`Kept ${ name }: docker rm -v failed: ${ String(error) }`);
       return { status: 'skipped', reason: 'remove-failed' };

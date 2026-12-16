@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { AgentContainerJobIdentity } from './AgentContainerJobIdentity';
+import { AgentContainerParkedJobRule } from './AgentContainerParkedJobRule';
 import { DEFAULT_AGENT_CONTAINER_SUPERSEDED_GRACE_MS } from './AgentContainerPruneConfig';
 
 import type {
@@ -35,7 +36,10 @@ const PROTECTED_CONTAINER_NAMES = [
 export class AgentContainerLifecyclePolicy {
   private readonly protectedNames = new Set<string>(PROTECTED_CONTAINER_NAMES);
 
-  constructor(private readonly settings: AgentContainerLifecycleSettings) {}
+  constructor(
+    private readonly settings: AgentContainerLifecycleSettings,
+    private readonly parkedRule = new AgentContainerParkedJobRule(),
+  ) {}
 
   assess(
     container: AgentContainerInventoryItem,
@@ -65,7 +69,7 @@ export class AgentContainerLifecyclePolicy {
     const ageMs = now - idleSinceMs;
     // A parked or waiting job will wake again: its containers are never removed, in any mode
     // and whatever generation they are (the Product Owner's rule).
-    if (this.isParked(evidence)) return this.keep('job-parked', jobId, taskIndex);
+    if (this.parkedRule.isParked(evidence)) return this.keep('job-parked', jobId, taskIndex);
     // A replaced generation is never resumed (recovery takes the newest), whatever its job's state.
     if (context.supersededBy) {
       const graceMs = this.settings.supersededGraceMs ?? DEFAULT_AGENT_CONTAINER_SUPERSEDED_GRACE_MS;
@@ -114,7 +118,7 @@ export class AgentContainerLifecyclePolicy {
     if (evidence.status === 'missing-job') {
       return ageMs > this.settings.idleRetentionMs ? 'finished' : { keep: 'job-record-missing-too-young' };
     }
-    if (this.isParked(evidence)) return { keep: 'job-parked' };
+    if (this.parkedRule.isParked(evidence)) return { keep: 'job-parked' };
     const { jobStatus, taskStatus } = evidence;
     if (taskStatus === 'queued' || taskStatus === 'running') return { keep: 'task-not-terminal' };
     if (taskStatus === 'error') return 'failed';
@@ -126,14 +130,6 @@ export class AgentContainerLifecyclePolicy {
     }
 
     return { keep: 'task-not-terminal' };
-  }
-
-  /** The task or its job is parked/waiting to wake: such containers are always kept. */
-  private isParked(evidence: AgentContainerPruneEvidence | undefined): boolean {
-    if (evidence?.status !== 'found') return false;
-
-    return evidence.taskStatus === 'parked' || evidence.taskStatus === 'waiting' ||
-      evidence.jobStatus === 'parked' || evidence.jobStatus === 'waiting';
   }
 
   private keep(reason: string, jobId?: string, taskIndex?: number): AgentContainerLifecycleDecision {

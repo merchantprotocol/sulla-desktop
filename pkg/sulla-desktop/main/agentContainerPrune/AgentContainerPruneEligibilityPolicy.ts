@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { AgentContainerJobIdentity } from './AgentContainerJobIdentity';
+import { AgentContainerParkedJobRule } from './AgentContainerParkedJobRule';
 import { DEFAULT_AGENT_CONTAINER_RETENTION_MS } from './AgentContainerPruneConfig';
 
 import type {
@@ -30,7 +31,10 @@ const PROTECTED_CONTAINER_NAMES = [
 export class AgentContainerPruneEligibilityPolicy {
   private readonly protectedNames = new Set<string>(PROTECTED_CONTAINER_NAMES);
 
-  constructor(private readonly retentionMs = DEFAULT_AGENT_CONTAINER_RETENTION_MS) {}
+  constructor(
+    private readonly retentionMs = DEFAULT_AGENT_CONTAINER_RETENTION_MS,
+    private readonly parkedRule = new AgentContainerParkedJobRule(),
+  ) {}
 
   assess(
     container: AgentContainerInventoryItem,
@@ -65,7 +69,7 @@ export class AgentContainerPruneEligibilityPolicy {
     if (evidence.status === 'missing-job' && ageMs <= this.retentionMs) {
       return this.skip('job-record-missing-too-young', jobId, taskIndex);
     }
-    if (evidence.status === 'found' && (['parked', 'waiting'].includes(evidence.taskStatus) || ['parked', 'waiting'].includes(evidence.jobStatus))) {
+    if (this.parkedRule.isParked(evidence)) {
       return this.skip('job-parked', jobId, taskIndex);
     }
     if (evidence.status === 'found' && !['completed', 'failed', 'stopped'].includes(evidence.jobStatus)) {

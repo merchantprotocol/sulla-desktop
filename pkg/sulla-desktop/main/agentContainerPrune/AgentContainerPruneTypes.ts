@@ -117,7 +117,11 @@ export interface AgentWorkspaceGitStateRepo {
 }
 
 export interface AgentWorkspaceGitState {
-  version: 1;
+  /**
+   * Receipt schema version. Only WORKSPACE_GIT_STATE_RECEIPT_VERSION receipts are trusted as clean
+   * proof; older ones are read (so proven unpushed work still keeps a container) but never trusted.
+   */
+  version: number;
   checkedAt: number;
   containerName: string;
   jobId: string | null;

@@ -8,6 +8,13 @@ import * as path from 'node:path';
 /** File name of the git-state receipt inside `<GUEST_CONVERSATIONS_ROOT>/<hash>/` (shared contract with the pruner). */
 export const WORKSPACE_GIT_STATE_FILE = '.workspace-git-state.json';
 
+/**
+ * Schema version of `.workspace-git-state.json`. Version 2 receipts scan the container's real
+ * working roots and report a missing root as an error. Version 1 receipts scanned a VM path that
+ * does not exist inside container-local agents, so the pruner never trusts them as clean proof.
+ */
+export const WORKSPACE_GIT_STATE_RECEIPT_VERSION = 2;
+
 /** Docker label carrying the 32-hex persistence hash of an agent container (shared contract with the pruner). */
 export const PERSISTENCE_HASH_LABEL = 'com.sulla.persistence-hash';
 /** Docker label carrying `delegated` or `conversation` (shared contract with the pruner). */
@@ -49,7 +56,7 @@ export interface AgentWorkspaceGitRepoState {
 
 /** Exact on-disk shape of `.workspace-git-state.json`. A missing file means the state is unknown. */
 export interface AgentWorkspaceGitStateReceipt {
-  version:       1;
+  version:       typeof WORKSPACE_GIT_STATE_RECEIPT_VERSION;
   checkedAt:     number;
   containerName: string;
   jobId:         string | null;
@@ -92,18 +99,24 @@ export interface AgentWorkspaceGitStateLogger {
 export interface AgentWorkspaceGitStateTarget {
   containerName:  string;
   persistenceDir: string;
-  workspaceRoot:  string;
+  /**
+   * Paths INSIDE the container that must be scanned: its provider workspace (the WorkingDir in
+   * the writable layer) and /workspace. Each must exist; a missing one makes the receipt an error.
+   */
+  workspaceRoots: readonly string[];
   jobId:          string | null;
   taskIndex:      number | null;
   persistenceKind: AgentPersistenceKind | null;
 }
 
 /**
- * Shell run inside the container. It lists git repos under the workspace (`$1`), /tmp and the
+ * Shell run inside the container. It lists git repos under every requested root (`$@`), /tmp and the
  * container user's $HOME (depth <= 4, same filesystem only, skipping node_modules), de-duplicated,
  * and prints one tab-separated `R` line per repo. GIT_OPTIONAL_LOCKS=0 keeps `git status` from
  * rewriting the index, so the probe changes nothing it inspects. A count that fails prints -1.
  * Stash entries are added to the unpushed count, since a stash never leaves the machine.
+ * A requested root that is missing or not a directory prints an `E` line (the work may live there,
+ * so its absence is never "no repositories"); /tmp and $HOME are optional extras.
  * A root whose `find` fails prints an `E` line, and the script prints a final `D` line only when
  * the whole scan ran to the end, so "no repositories" is only trusted from a complete, error-free scan.
  * Shared with StoppedAgentContainerGitStateProbe, which runs it read-only against a stopped container.
@@ -111,11 +124,21 @@ export interface AgentWorkspaceGitStateTarget {
 export const AGENT_WORKSPACE_GIT_STATE_SCRIPT = [
   'export GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0',
   'g() { git -c safe.directory="*" -c core.fsmonitor=false "$@"; }',
-  'for root in "$1" /tmp "${HOME:-}"; do',
-  '  [ -n "$root" ] && [ -d "$root" ] || continue',
-  '  find "$root" -xdev -maxdepth 4 -name node_modules -prune -o -name .git -print -prune 2>/dev/null || printf "%s\\n" "!scan-error:$root"',
-  'done | sort -u | while IFS= read -r marker; do',
-  '  case "$marker" in "!scan-error:"*) printf "E\\t%s\\n" "${marker#!scan-error:}"; continue ;; esac',
+  'scan() { find "$1" -xdev -maxdepth 4 -name node_modules -prune -o -name .git -print -prune 2>/dev/null || printf "%s\\n" "!scan-error:$1"; }',
+  '{',
+  '  [ "$#" -gt 0 ] || printf "%s\\n" "!missing-root:(no root requested)"',
+  '  for root in "$@"; do',
+  '    if [ -n "$root" ] && [ -d "$root" ]; then scan "$root"; else printf "%s\\n" "!missing-root:$root"; fi',
+  '  done',
+  '  for root in /tmp "${HOME:-}"; do',
+  '    [ -n "$root" ] && [ -d "$root" ] || continue',
+  '    scan "$root"',
+  '  done',
+  '} | sort -u | while IFS= read -r marker; do',
+  '  case "$marker" in',
+  '    "!scan-error:"*) printf "E\\t%s\\n" "${marker#!scan-error:}"; continue ;;',
+  '    "!missing-root:"*) printf "E\\t%s (missing root)\\n" "${marker#!missing-root:}"; continue ;;',
+  '  esac',
   '  d=$(dirname "$marker")',
   '  cd "$d" 2>/dev/null || continue',
   '  branch=$(g symbolic-ref --quiet --short HEAD 2>/dev/null || true)',
@@ -134,8 +157,11 @@ export const AGENT_WORKSPACE_GIT_STATE_SCRIPT = [
   'printf "D\\n"',
 ].join('\n');
 
-/** Runs the script under `timeout` when the image has it; the caller's deadline bounds it either way. */
-export const AGENT_WORKSPACE_GIT_STATE_WRAPPER = 'if command -v timeout >/dev/null 2>&1; then exec timeout "$1" sh -c "$2" sulla-git-state "$3"; else exec sh -c "$2" sulla-git-state "$3"; fi';
+/**
+ * Runs the script under `timeout` when the image has it; the caller's deadline bounds it either way.
+ * Arguments: seconds, script, then every root to scan.
+ */
+export const AGENT_WORKSPACE_GIT_STATE_WRAPPER = 's=$1; c=$2; shift 2; if command -v timeout >/dev/null 2>&1; then exec timeout "$s" sh -c "$c" sulla-git-state "$@"; else exec sh -c "$c" sulla-git-state "$@"; fi';
 
 /** One parsed probe run: repos, repos whose counts failed, roots whose scan failed, and whether the scan finished. */
 export interface AgentWorkspaceGitStateScan {
@@ -233,7 +259,7 @@ export class AgentWorkspaceGitStateRecorder {
 
   private async probe(target: AgentWorkspaceGitStateTarget, deadlineAt: number): Promise<AgentWorkspaceGitStateReceipt> {
     const base = {
-      version:         1 as const,
+      version:         WORKSPACE_GIT_STATE_RECEIPT_VERSION,
       containerName:   target.containerName,
       jobId:           target.jobId,
       taskIndex:       target.taskIndex,
@@ -245,7 +271,7 @@ export class AgentWorkspaceGitStateRecorder {
       const innerSeconds = String(Math.max(1, Math.floor(probeMs / 1000) - 1));
       const stdout = await this.withDeadline(this.containerExec.exec(
         target.containerName,
-        ['sh', '-c', AGENT_WORKSPACE_GIT_STATE_WRAPPER, 'sulla-git-state-wrapper', innerSeconds, AGENT_WORKSPACE_GIT_STATE_SCRIPT, target.workspaceRoot],
+        ['sh', '-c', AGENT_WORKSPACE_GIT_STATE_WRAPPER, 'sulla-git-state-wrapper', innerSeconds, AGENT_WORKSPACE_GIT_STATE_SCRIPT, ...target.workspaceRoots],
         probeMs,
       ), 'git state probe', probeMs);
       const scan = this.parser.parse(stdout);
@@ -258,9 +284,9 @@ export class AgentWorkspaceGitStateRecorder {
   }
 
   /**
-   * Null when the scan proves the state. A complete scan with no scan errors that found no
-   * repositories is clean: the agent cloned nothing there, so there is nothing to lose. A scan
-   * that was cut off, hit an unreadable root, or could not count a repo stays unknown.
+   * Null when the scan proves the state. A scan that was cut off, hit an unreadable or missing
+   * root, or could not count a repo stays unknown. A complete zero-repository receipt is recorded
+   * without error, but the pruner still never treats it alone as proof that removal is safe.
    */
   private scanError(scan: AgentWorkspaceGitStateScan): string | null {
     if (scan.unknownCounts.length) return `git counts unavailable for: ${ scan.unknownCounts.join(', ') }`;

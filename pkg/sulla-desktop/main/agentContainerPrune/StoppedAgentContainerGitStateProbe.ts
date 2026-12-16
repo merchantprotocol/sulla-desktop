@@ -37,6 +37,24 @@ export interface StoppedAgentContainerGitStateProbeOptions {
   minFreeBytesAfterCopy: number;
   /** Seconds the git-state script may run per repository inside the sandbox. */
   gitSeconds:         number;
+  /**
+   * The guest Python stops itself this long before `timeoutMs`, so it can still answer `unknown`,
+   * delete its scratch copies and remove its sandboxes before the caller gives up on it.
+   */
+  guestReserveMs:     number;
+  /**
+   * Absolute in-container package-manager cache directories (CARGO_HOME, GRADLE_USER_HOME, ...).
+   * Git clones under them are dependencies, not agent work, and are not counted.
+   */
+  cacheDirectories:   readonly string[];
+  /** How long an `unknown` answer is reused before the same stopped run is probed again. */
+  unknownRetryMs:     number;
+  /** Most container runs whose answers are remembered; the oldest is forgotten first. */
+  maxCachedResults:   number;
+}
+
+export interface StoppedAgentContainerGitStateClock {
+  now(): number;
 }
 
 const DEFAULT_OPTIONS: StoppedAgentContainerGitStateProbeOptions = {
@@ -47,6 +65,10 @@ const DEFAULT_OPTIONS: StoppedAgentContainerGitStateProbeOptions = {
   maxCopyBytes:          1024 ** 3,
   minFreeBytesAfterCopy: 5 * 1024 ** 3,
   gitSeconds:            20,
+  guestReserveMs:        30_000,
+  cacheDirectories:      [],
+  unknownRetryMs:        60 * 60_000,
+  maxCachedResults:      512,
 };
 
 /**
@@ -68,18 +90,46 @@ const DEFAULT_OPTIONS: StoppedAgentContainerGitStateProbeOptions = {
  *    scratch directory that is deleted afterwards. Running git in the sandbox
  *    means a repository's own config (filters, hooks) never runs as VM root.
  * Anything that cannot be proven is `unknown`, which keeps the container.
- * Results are cached per container run for the life of this instance (one pass).
+ * Assumption (not re-verified here): `docker diff` lists every path the run added
+ * or changed in the writable layer, and nothing writes into a stopped
+ * container's layer (no `docker cp` into it) until it is started again.
+ * The guest run has its own deadline below `timeoutMs`; every sandbox carries a
+ * label naming the probed container, and leftovers from an earlier, killed probe
+ * of that container (sandboxes and scratch copies) are removed when the next
+ * probe of it starts.
+ * Answers are cached per container run (id + StartedAt + FinishedAt) for the
+ * life of this instance, which the runtime factory keeps across prune passes:
+ * a stopped run's writable layer does not change until it is started again,
+ * and a restart changes StartedAt. `unknown` answers expire after
+ * `unknownRetryMs`, so transient failures are retried, but an unprovable
+ * container is not re-probed every pass.
  */
 export class StoppedAgentContainerGitStateProbe implements StoppedAgentContainerGitStatePort {
   private static readonly SCRIPT = String.raw`
-import json, os, re, shutil, stat, subprocess, sys, tarfile, tempfile
+import json, os, re, shutil, signal, stat, subprocess, sys, tarfile, tempfile, time
 
 HEX64 = re.compile(r"[0-9a-f]{64}")
 # Package-manager caches clone git dependencies (e.g. /tmp/.cache/yarn/v6/.tmp/<hash>/.git); they are not agent work.
-CACHE_PARTS = {"node_modules", ".cache", ".npm", ".yarn", ".pnpm-store"}
+CACHE_PARTS = {"node_modules", ".cache", ".npm", ".yarn", ".pnpm-store", ".cargo", ".gradle", ".gem", ".bundle"}
+# Absolute cache directories from the agent container's runtime environment (CARGO_HOME, GEM_HOME, ...).
+CACHE_DIRS = []
+SANDBOX_LABEL = "com.sulla.git-probe-for"
+# [monotonic deadline]; set once in entry().
+DEADLINE = [0.0]
+
+class Deadline(BaseException):
+    pass
+
+def on_alarm(signum, frame):
+    raise Deadline()
+
+def remaining():
+    return DEADLINE[0] - time.monotonic()
 
 def is_cache(path):
-    return any(part in CACHE_PARTS for part in path.split("/"))
+    if any(part in CACHE_PARTS for part in path.split("/")):
+        return True
+    return any(path == base or path.startswith(base + "/") for base in CACHE_DIRS)
 
 def answer(value):
     sys.stdout.write(json.dumps(value))
@@ -167,10 +217,34 @@ def copy_out(docker, cid, root, dest, cap):
     os.lchown(copied, 0, 0)
     return copied
 
-def sandbox(docker, image, user, host_path, request):
+def remove_sandboxes(docker, cid):
+    # Sandboxes are labelled with the container they probe; remove any a killed earlier probe left behind.
+    try:
+        listed = run([docker, "ps", "-aq", "--filter", "label=" + SANDBOX_LABEL + "=" + cid], 15)
+        ids = [line.strip() for line in listed.stdout.decode("utf-8", "replace").splitlines() if line.strip()]
+        if ids:
+            run([docker, "rm", "-f"] + ids, 30)
+    except Exception:
+        pass
+
+def remove_stale_scratch(job_dir, cid):
+    # Scratch copies of this container left by a killed earlier probe.
+    try:
+        names = os.listdir(job_dir)
+    except OSError:
+        return
+    for name in names:
+        if name.startswith(cid[:12] + "-"):
+            shutil.rmtree(os.path.join(job_dir, name), ignore_errors=True)
+
+def sandbox(docker, cid, image, user, host_path, request):
     if any(ch in host_path for ch in ",\n\r\t"):
         return {"source": host_path, "error": "path cannot be bind-mounted safely"}
-    args = [docker, "run", "--rm", "--pull", "never", "--network", "none", "--read-only", "--tmpfs", "/tmp",
+    budget = min(request["gitSeconds"] + 30, remaining())
+    if budget < request["gitSeconds"] + 5:
+        return {"source": host_path, "error": "offline git probe deadline reached before this repository was checked"}
+    args = [docker, "run", "--rm", "--pull", "never", "--label", SANDBOX_LABEL + "=" + cid,
+        "--network", "none", "--read-only", "--tmpfs", "/tmp",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "256",
         "--env", "HOME=", "--mount", "type=bind,source=" + host_path + ",target=/probe/repo,readonly",
         "--entrypoint", "sh"]
@@ -178,21 +252,15 @@ def sandbox(docker, image, user, host_path, request):
         args += ["--user", user]
     args += [image, "-c", request["wrapper"], "sulla-git-state-wrapper", str(request["gitSeconds"]), request["script"], "/probe/repo"]
     try:
-        result = run(args, request["gitSeconds"] + 30)
+        result = run(args, budget)
     except subprocess.TimeoutExpired:
         return {"source": host_path, "error": "sandboxed git-state run timed out"}
     if result.returncode != 0:
         return {"source": host_path, "error": "sandboxed git-state run exited " + str(result.returncode)}
     return {"source": host_path, "stdout": result.stdout.decode("utf-8", "replace")}
 
-def main():
-    request = json.loads(sys.stdin.read() or "{}")
-    cid = str(request.get("id") or "")
-    if not re.fullmatch(r"[0-9a-f]{12,64}", cid):
-        unknown("container id is not a docker id")
-    docker = shutil.which("docker")
-    if not docker:
-        unknown("docker is unavailable in the VM")
+def main(request, docker, cid):
+    remove_sandboxes(docker, cid)
     inspected = run([docker, "inspect", "--type", "container", cid], 15)
     if inspected.returncode != 0:
         unknown("docker inspect failed")
@@ -230,13 +298,13 @@ def main():
         unknown("container image is unknown")
     driver = info.get("GraphDriver") or {}
     upper = (driver.get("Data") or {}).get("UpperDir") if driver.get("Name") in ("overlay2", "overlay") else None
-    runs = [sandbox(docker, image, user, path, request) for path in volume_repos]
+    runs = [sandbox(docker, cid, image, user, path, request) for path in volume_repos]
     scratch = None
     try:
         for root in sorted(roots):
             direct = upper + root if upper and root in added else None
             if direct and os.path.isdir(direct):
-                runs.append(sandbox(docker, image, user, direct, request))
+                runs.append(sandbox(docker, cid, image, user, direct, request))
                 continue
             if scratch is None:
                 # Copies only ever land on the VM data disk, never the RAM-backed root or /tmp.
@@ -247,13 +315,16 @@ def main():
                     unknown("not enough free VM disk to copy " + root + " out for a git check")
                 job_dir = os.path.join(request["scratchRoot"], re.sub(r"[^A-Za-z0-9._-]", "_", str(request.get("jobId") or "unknown-job"))[:100])
                 os.makedirs(job_dir, mode=0o700, exist_ok=True)
+                remove_stale_scratch(job_dir, cid)
                 scratch = tempfile.mkdtemp(prefix=cid[:12] + "-", dir=job_dir)
+            if remaining() < request["gitSeconds"] + 35:
+                unknown("offline git probe deadline reached before " + root + " could be copied out")
             dest = tempfile.mkdtemp(dir=scratch)
             try:
                 copied = copy_out(docker, cid, root, dest, int(request["maxCopyBytes"]))
             except Exception as error:
                 unknown("could not copy " + root + " out of the container: " + str(error)[:200])
-            result = sandbox(docker, image, "0:0", copied, request)
+            result = sandbox(docker, cid, image, "0:0", copied, request)
             result["source"] = root
             runs.append(result)
     finally:
@@ -265,30 +336,76 @@ def main():
                 pass
     answer({"state": "probed", "runs": runs})
 
-main()
+def entry():
+    request = json.loads(sys.stdin.read() or "{}")
+    cid = str(request.get("id") or "")
+    if not re.fullmatch(r"[0-9a-f]{12,64}", cid):
+        unknown("container id is not a docker id")
+    docker = shutil.which("docker")
+    if not docker:
+        unknown("docker is unavailable in the VM")
+    budget = int(request.get("deadlineSeconds") or 0)
+    if budget <= 0:
+        unknown("offline git probe has no deadline")
+    CACHE_DIRS[:] = [str(path).rstrip("/") for path in (request.get("cacheDirectories") or []) if str(path).startswith("/") and str(path).rstrip("/")]
+    DEADLINE[0] = time.monotonic() + budget
+    # One overall deadline: SIGALRM interrupts whatever step is running (docker cp, a sandbox, a scan);
+    # the finally blocks below and in main() still delete scratch copies and sandboxes.
+    signal.signal(signal.SIGALRM, on_alarm)
+    signal.alarm(budget)
+    try:
+        main(request, docker, cid)
+    except Deadline:
+        signal.alarm(0)
+        unknown("offline git probe passed its " + str(budget) + "s deadline")
+    finally:
+        signal.alarm(0)
+        remove_sandboxes(docker, cid)
+
+entry()
 `;
 
   private readonly options: StoppedAgentContainerGitStateProbeOptions;
-  private readonly results = new Map<string, Promise<StoppedAgentContainerGitState>>();
+  /** Answers per container run; insertion order doubles as age for eviction. */
+  private readonly results = new Map<string, { answer: Promise<StoppedAgentContainerGitState>; settledAt: number | null }>();
 
   constructor(
     private readonly guest: GuestScriptRunnerPort,
     options: Partial<StoppedAgentContainerGitStateProbeOptions> = {},
     private readonly parser = new AgentWorkspaceGitStateParser(),
+    private readonly clock: StoppedAgentContainerGitStateClock = { now: () => Date.now() },
   ) {
     this.options = { ...DEFAULT_OPTIONS, ...options };
   }
 
   probe(container: AgentContainerInventoryItem): Promise<StoppedAgentContainerGitState> {
     if (container.running) return Promise.resolve({ state: 'unknown', detail: 'container is running' });
+    // StartedAt/FinishedAt change on every restart, so a cached answer only ever covers one stopped run.
     const key = `${ container.id }|${ container.startedAt ?? '' }|${ container.finishedAt ?? container.finishedAtMs ?? '' }`;
-    let result = this.results.get(key);
-    if (!result) {
-      result = this.inspect(container);
-      this.results.set(key, result);
-    }
+    const cached = this.results.get(key);
+    if (cached && !this.expired(cached.settledAt)) return cached.answer;
+    this.results.delete(key);
+    const entry: { answer: Promise<StoppedAgentContainerGitState>; settledAt: number | null } = { answer: this.inspect(container), settledAt: null };
+    // Only `unknown` answers get a settle time and so expire; clean and unpushed-work stay for the run.
+    void entry.answer.then(result => {
+      if (result.state === 'unknown') entry.settledAt = this.clock.now();
+    });
+    this.results.set(key, entry);
+    this.evictOldest();
 
-    return result;
+    return entry.answer;
+  }
+
+  private expired(settledAt: number | null): boolean {
+    return settledAt !== null && this.clock.now() - settledAt >= this.options.unknownRetryMs;
+  }
+
+  private evictOldest(): void {
+    while (this.results.size > Math.max(1, this.options.maxCachedResults)) {
+      const oldest = this.results.keys().next().value;
+      if (oldest === undefined) return;
+      this.results.delete(oldest);
+    }
   }
 
   private async inspect(container: AgentContainerInventoryItem): Promise<StoppedAgentContainerGitState> {
@@ -301,6 +418,8 @@ main()
       maxCopyBytes:          this.options.maxCopyBytes,
       minFreeBytesAfterCopy: this.options.minFreeBytesAfterCopy,
       gitSeconds:            this.options.gitSeconds,
+      deadlineSeconds:       this.guestDeadlineSeconds(),
+      cacheDirectories:      this.options.cacheDirectories,
       script:                AGENT_WORKSPACE_GIT_STATE_SCRIPT,
       wrapper:               AGENT_WORKSPACE_GIT_STATE_WRAPPER,
     };
@@ -317,6 +436,11 @@ main()
     }
 
     return this.judge(decoded.runs);
+  }
+
+  /** The guest's own deadline: below the caller's timeout by the reserve, never under 10 s. */
+  private guestDeadlineSeconds(): number {
+    return Math.max(10, Math.floor((this.options.timeoutMs - this.options.guestReserveMs) / 1000));
   }
 
   /** Every repository must be counted clean; any proven work wins over unknowns so it is reported as such. */
