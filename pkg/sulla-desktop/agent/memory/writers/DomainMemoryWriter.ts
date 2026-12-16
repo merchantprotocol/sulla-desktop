@@ -243,9 +243,9 @@ export class DomainMemoryWriter {
       let abandoned = 0;
       let parked = 0;
       let firstError: unknown = null;
-      // Already failing before this batch: a new failure is the writer's (an
-      // outage), not the thread's, so it must not use up the thread's attempts.
-      const inOutage = this.consecutiveFailures > 0;
+      // Threads left unreviewed after a failed run go back without using an
+      // attempt. The thread whose run failed always uses one, so a thread that
+      // fails on its own content is still parked after its attempts.
       const returnUncounted: string[] = [];
       for (const thread of batch.threads) {
         if (this.stopped) {
@@ -299,12 +299,7 @@ export class DomainMemoryWriter {
             continue;
           }
           firstError ??= error;
-          if (inOutage) {
-            returnUncounted.push(thread.threadId);
-            this.logger.warn('[MemoryWriter] thread review failed while the writer keeps failing; returning it without using an attempt', {
-              domain: this.domain, batchId: batch.batchId, threadId: thread.threadId, attempts: thread.attempts, error: this.errorName(error),
-            });
-          } else if (this.inbox.canRetryFailure(thread)) {
+          if (this.inbox.canRetryFailure(thread)) {
             handBack.push(thread.threadId);
             this.logger.warn('[MemoryWriter] thread review failed; handing it back', {
               domain: this.domain, batchId: batch.batchId, threadId: thread.threadId, attempts: thread.attempts, error: this.errorName(error),
