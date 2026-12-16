@@ -8,7 +8,7 @@ import path from 'node:path';
 import type { AgentTranscriptRepositoryPort } from '../database/models/AgentTranscriptRepository';
 import type { AgentTranscriptIngestor, TranscriptLogger } from './AgentTranscriptIngestor';
 
-export interface AgentTranscriptBackfillCounts {
+export interface LegacyTranscriptImportCounts {
   files: number;
   lines: number;
   inserted: number;
@@ -18,28 +18,108 @@ export interface AgentTranscriptBackfillCounts {
   pausedForDisk?: boolean;
 }
 
-export class AgentTranscriptBackfillService {
+/** Remembers when this install switched to direct writes, and whether the automatic import finished. */
+export interface LegacyTranscriptImportMarker {
+  /** Files last modified before this moment were written by the old file-ingest logger. */
+  cutoverMs: number;
+  completed: boolean;
+}
+
+export interface LegacyTranscriptImportMarkerStore {
+  read(): Promise<LegacyTranscriptImportMarker | null>;
+  write(marker: LegacyTranscriptImportMarker): Promise<void>;
+}
+
+/** Keeps the marker as a small JSON file in the transcript spool folder. */
+export class FileLegacyTranscriptImportMarkerStore implements LegacyTranscriptImportMarkerStore {
+  constructor(private readonly filePath: string) {}
+
+  async read(): Promise<LegacyTranscriptImportMarker | null> {
+    try {
+      const parsed = JSON.parse(await fs.readFile(this.filePath, 'utf8')) as Partial<LegacyTranscriptImportMarker>;
+      return typeof parsed.cutoverMs === 'number' && Number.isFinite(parsed.cutoverMs)
+        ? { cutoverMs: parsed.cutoverMs, completed: parsed.completed === true }
+        : null;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT' || error instanceof SyntaxError) return null;
+      throw error;
+    }
+  }
+
+  async write(marker: LegacyTranscriptImportMarker): Promise<void> {
+    await fs.mkdir(path.dirname(this.filePath), { recursive: true });
+    await fs.writeFile(this.filePath, JSON.stringify(marker), 'utf8');
+  }
+}
+
+/**
+ * One-time importer for transcripts written by older installs, which logged
+ * every agent conversation to <logs>/conv_<id>.jsonl and fed Postgres from
+ * those files (with a transcript-pending/ recovery folder).
+ *
+ * It only writes into Postgres; it is never a history reader. It imports
+ * only files last modified before this install's cutover to direct writes,
+ * so the training-log export (also conv_*.jsonl) is never imported. Root
+ * conv_*.jsonl files are never deleted or changed; a transcript-pending file
+ * is removed only after every line of it is saved.
+ *
+ * Runs automatically once (`importOnce`, on the first Postgres availability,
+ * until it completes) and on request through meta/backfill_agent_transcripts.
+ */
+export class LegacyTranscriptImporter {
+  private running: Promise<LegacyTranscriptImportCounts> | null = null;
+
   constructor(
     private readonly logsDir: string,
     private readonly ingestor: AgentTranscriptIngestor,
     private readonly repository: Pick<AgentTranscriptRepositoryPort, 'getCursor' | 'listCursors' | 'listConversationLogFiles' | 'deleteCursor'>,
+    private readonly markerStore: LegacyTranscriptImportMarkerStore,
     private readonly logger: TranscriptLogger,
     private readonly clock: { now(): Date },
   ) {}
 
-  async backfill(days = 30): Promise<AgentTranscriptBackfillCounts> {
+  /** Records the cutover on the first run of the direct writer; later runs keep the first value. */
+  async cutover(): Promise<LegacyTranscriptImportMarker> {
+    const existing = await this.markerStore.read();
+    if (existing) return existing;
+    const marker = { cutoverMs: this.clock.now().getTime(), completed: false };
+    await this.markerStore.write(marker);
+    return marker;
+  }
+
+  /** The automatic import: leftovers from older installs, once, until it completes. */
+  async importOnce(): Promise<LegacyTranscriptImportCounts | null> {
+    const marker = await this.cutover();
+    if (marker.completed) return null;
+    const counts = await this.serialize(() => this.scan(Number.NEGATIVE_INFINITY, marker.cutoverMs));
+    if (counts.errors === 0 && !counts.pausedForDisk) {
+      await this.markerStore.write({ ...marker, completed: true });
+      if (counts.files > 0) this.logger.warn(`[LegacyTranscriptImporter] Imported ${ counts.inserted } rows from ${ counts.files } older transcript file(s)`);
+    }
+    return counts;
+  }
+
+  /** On request: older-install files modified in the last `days` days. */
+  async backfill(days = 30): Promise<LegacyTranscriptImportCounts> {
     const windowDays = Number.isFinite(days) && days > 0 ? Math.floor(days) : 30;
     const cutoffMs = this.clock.now().getTime() - windowDays * 24 * 60 * 60 * 1000;
-    return this.scan(cutoffMs);
+    const marker = await this.cutover();
+    return this.serialize(() => this.scan(cutoffMs, marker.cutoverMs));
   }
 
-  async scanRecovery(): Promise<AgentTranscriptBackfillCounts> {
-    const cutoffMs = this.clock.now().getTime() - 30 * 24 * 60 * 60 * 1000;
-    return this.scan(cutoffMs);
+  private async serialize(run: () => Promise<LegacyTranscriptImportCounts>): Promise<LegacyTranscriptImportCounts> {
+    while (this.running) await this.running.catch(() => undefined);
+    const current = run();
+    this.running = current;
+    try {
+      return await current;
+    } finally {
+      if (this.running === current) this.running = null;
+    }
   }
 
-  private async scan(cutoffMs: number): Promise<AgentTranscriptBackfillCounts> {
-    const counts: AgentTranscriptBackfillCounts = {
+  private async scan(cutoffMs: number, cutoverMs: number): Promise<LegacyTranscriptImportCounts> {
+    const counts: LegacyTranscriptImportCounts = {
       files: 0, lines: 0, inserted: 0, skipped: 0, malformed: 0, errors: 0,
     };
     if (!await this.ingestor.canIngest()) {
@@ -77,7 +157,8 @@ export class AgentTranscriptBackfillService {
     for (const item of transcriptFiles) {
       try {
         const stat = await fs.stat(item.file);
-        if (!item.pending && stat.mtimeMs < cutoffMs) continue;
+        // Root files changed after the cutover are training-log exports, not legacy transcripts.
+        if (!item.pending && (stat.mtimeMs < cutoffMs || stat.mtimeMs >= cutoverMs)) continue;
         const fileIdentity = `${ stat.dev }:${ stat.ino }:${ stat.birthtimeMs }`;
         const cursor = cursorsByPath.get(path.resolve(item.file))
           ?? this.cursorForPendingFile(item.file, cursorsByThread);
@@ -121,13 +202,13 @@ export class AgentTranscriptBackfillService {
             await this.cleanupPendingFile(threadId, finalIdentity, item.file, updatedCursor);
           } else {
             counts.errors += 1;
-            this.logger.warn(`[AgentTranscriptBackfill] Pending transcript remains incomplete (${ threadId })`);
+            this.logger.warn(`[LegacyTranscriptImporter] Pending transcript remains incomplete (${ threadId })`);
           }
         }
       } catch (error) {
         counts.errors += 1;
         const errorName = error instanceof Error ? error.name : 'UnknownError';
-        this.logger.error(`[AgentTranscriptBackfill] Failed to drain transcript file (${ errorName })`);
+        this.logger.error(`[LegacyTranscriptImporter] Failed to drain transcript file (${ errorName })`);
       }
     }
     return counts;

@@ -32,6 +32,11 @@ export interface TranscriptDrainSummary {
   pausedForDisk?: boolean;
 }
 
+/**
+ * Reads an older install's conv_*.jsonl transcript files into Postgres from a
+ * byte cursor. Used only by LegacyTranscriptImporter; live transcripts are
+ * written directly by AgentTranscriptDirectWriter.
+ */
 export class AgentTranscriptIngestor {
   private readonly activeDrains = new Map<string, Promise<TranscriptDrainSummary>>();
   private readonly batchLines = 100;
@@ -165,34 +170,6 @@ export class AgentTranscriptIngestor {
 
   canIngest(): Promise<boolean> {
     return this.diskSpaceGuard.canIngest();
-  }
-
-  async drainThreadUntil(threadId: string, logFile: string, deadlineMs: number): Promise<TranscriptDrainSummary> {
-    return this.withThreadDrain(threadId, async() => {
-      const total: TranscriptDrainSummary = {
-        lines: 0, inserted: 0, skipped: 0, malformed: 0, skippedWallet: 0, hasMore: false,
-      };
-      let batchIndex = 0;
-      while (this.clock.now().getTime() < deadlineMs && batchIndex < this.maxBatchesPerDrain) {
-        const result = await this.ingestNextBatch(threadId, logFile);
-        total.lines += result.lines;
-        total.inserted += result.inserted;
-        total.skipped += result.skipped;
-        total.malformed += result.malformed;
-        total.skippedWallet += result.skippedWallet;
-        total.hasMore = result.hasMore;
-        batchIndex += 1;
-        if (result.pausedForDisk) {
-          total.pausedForDisk = result.pausedForDisk;
-          total.hasMore = true;
-          return total;
-        }
-        if (!result.hasMore) return total;
-      }
-      total.hasMore = true;
-      this.logger.warn(`[AgentTranscriptIngestor] Deletion drain yielded to pending recovery (${ threadId }, ${ this.clock.now().toISOString() })`);
-      return total;
-    });
   }
 
   private async withThreadDrain(
