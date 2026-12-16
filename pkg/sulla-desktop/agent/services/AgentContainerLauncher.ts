@@ -799,7 +799,11 @@ exit 1`;
   ];
   // Same versioning as the VM relay: a container left by an older build keeps
   // running its old script, so replace it when the script or its healthcheck changes.
-  const bridgeVersion = crypto.createHash('sha256').update(bridge).update(healthProbe).update('compose-project:sulla;compose-service:host-relay').digest('hex').slice(0, 12);
+  // The socket bind (and its read-only mode) is part of the version, so a relay
+  // created by an older build with a writable bind is replaced, not reused.
+  const relayVolume = nativeRuntime ? [] : ['--volume', '/run/sulla-host-relay:/run/sulla-host-relay:ro'];
+  const bridgeVersion = crypto.createHash('sha256').update(bridge).update(healthProbe).update('compose-project:sulla;compose-service:host-relay')
+    .update(`volumes:${ relayVolume.join(' ') }`).digest('hex').slice(0, 12);
   const inspectRelay = () => guestExec(['docker', 'inspect', '--format',
     `{{index .Config.Labels "${ HOST_RELAY_VERSION_LABEL }"}} {{.State.Running}}`, HOST_RELAY_NAME])
     .then(({ stdout }) => {
@@ -823,7 +827,7 @@ exit 1`;
       '--label', `${ HOST_RELAY_VERSION_LABEL }=${ bridgeVersion }`,
       '--label', 'com.docker.compose.project=sulla',
       '--label', 'com.docker.compose.service=host-relay', ...healthArgs,
-      '--network', AGENT_NETWORK, ...(nativeRuntime ? [] : ['--volume', '/run/sulla-host-relay:/run/sulla-host-relay:ro']),
+      '--network', AGENT_NETWORK, ...relayVolume,
       '--entrypoint', 'node', image, '-e', bridge]);
   } catch (error) {
     // Another Desktop process (or a stale one) may have created the relay

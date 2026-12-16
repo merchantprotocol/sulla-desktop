@@ -494,7 +494,9 @@ export class ContainerWorkspaceSeeder {
       throw new Error('Container workspacePath must resolve inside the caller working directory or /tmp');
     }
 
-    const metadata = await this.inspectRepository(resolved, identity, caller.podId, workspaceRoot);
+    // Provenance is proven against the root that actually contains the checkout.
+    const seedRoot = this.isInside(workspaceRoot, resolved) ? workspaceRoot : temporaryRoot;
+    const metadata = await this.inspectRepository(resolved, identity, caller.podId, seedRoot);
     const bundleName = 'sulla-agent-workspace-' + crypto.randomUUID() + '.bundle';
     const bundlePath = '/tmp/' + bundleName;
     const tempDirectory = await this.createJobTempDirectory('seed', jobId);
@@ -504,7 +506,7 @@ export class ContainerWorkspaceSeeder {
     let operationError: unknown;
     try {
       // Recheck the effective mount inventory immediately before creating the bundle.
-      await this.assertCallerWorkspaceMountBacking(caller.podId, workspaceRoot, resolved, metadata.gitCommonDir);
+      await this.assertCallerWorkspaceMountBacking(caller.podId, seedRoot, resolved, metadata.gitCommonDir);
       await this.runGuestCommand([
         'sh', '-c', [
           'set -euC',
@@ -713,8 +715,8 @@ export class ContainerWorkspaceSeeder {
   }
 
   /**
-   * Prove that the checkout tree and its physical Git store share one expected
-   * effective caller mount. Missing inventory and any unknown, foreign, or
+   * Prove that the checkout tree, its physical Git store and its root are
+   * container-local in the caller. Missing inventory and any bind, volume or
    * nested mount that overlaps the checkout fail closed.
    */
   private async assertCallerWorkspaceMountBacking(
@@ -763,35 +765,21 @@ export class ContainerWorkspaceSeeder {
       seenTargets.add(mount.target);
     }
 
-    const backingMountFor = (candidate: string): CallerEffectiveMount => {
-      const covering = mounts.filter(mount => this.isInside(mount.target, candidate));
-      covering.sort((left, right) => right.target.length - left.target.length);
-      const backing = covering[0];
-      if (!backing) throw new Error('Caller workspace or Git store has no verified effective mount; refusing seed');
-      return backing;
-    };
-    const workspaceMount = backingMountFor(workspaceRoot);
-    const treeMount = backingMountFor(sourcePath);
-    const gitMount = backingMountFor(gitCommonDir);
-    if (workspaceMount !== treeMount || treeMount !== gitMount) {
-      throw new Error('Caller workspace tree and physical Git store use different mounts; refusing seed');
-    }
-
-    const workspaceRootBacked = this.isInside('/workspace', workspaceRoot) &&
-      (workspaceMount.target === '/workspace' || workspaceMount.target === workspaceRoot) &&
-      workspaceMount.type === 'bind' && workspaceMount.readWrite;
-    const temporaryRootBacked = this.isInside('/tmp', workspaceRoot) &&
-      (workspaceMount.target === '/tmp' || workspaceMount.target === workspaceRoot) &&
-      workspaceMount.type === 'tmpfs' && workspaceMount.readWrite;
-    if (!workspaceRootBacked && !temporaryRootBacked) {
-      throw new Error('Caller workspace backing is unknown or foreign; refusing Git workspace seed');
-    }
-
     const relatedMounts = mounts.filter(mount =>
       this.pathsOverlap(mount.target, workspaceRoot) || this.pathsOverlap(mount.target, sourcePath) ||
       this.pathsOverlap(mount.target, gitCommonDir));
-    if (relatedMounts.some(mount => mount !== workspaceMount)) {
-      throw new Error('Caller workspace contains a nested or foreign bind/volume; refusing Git workspace seed');
+    // S1: agent workspaces live in the caller container itself. The only
+    // accepted provenance is the container's own writable layer (no effective
+    // mount anywhere on the checkout, its Git store or its root) or the
+    // container-private /tmp tmpfs. Any bind or volume on that path would be
+    // host/VM-backed or foreign storage, so the seed is refused.
+    // workspaceRoot is already constrained to the caller's live binding
+    // workspace or its /tmp, so "no overlapping mount" means its writable layer.
+    const writableLayer = relatedMounts.length === 0;
+    const temporaryTmpfs = this.isInside('/tmp', workspaceRoot) && relatedMounts.length === 1 &&
+      relatedMounts[0].type === 'tmpfs' && relatedMounts[0].target === '/tmp' && relatedMounts[0].readWrite;
+    if (!writableLayer && !temporaryTmpfs) {
+      throw new Error('Caller workspace is not container-local (host-backed, foreign or nested mount); refusing Git workspace seed');
     }
   }
 

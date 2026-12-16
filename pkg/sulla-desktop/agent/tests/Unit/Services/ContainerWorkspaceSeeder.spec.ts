@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ContainerWorkspaceSeeder } from '../../../services/GuestRuntimeTransport';
 
 const identity = { uid: 1000, gid: 1000 };
+const head = 'a'.repeat(40);
 const caller = { podId: 'calling-agent-container', workspacePath: '/workspace/parent', origin: 'desktop' as const };
 
 class WorkspaceSeedRuntimeFixture {
@@ -48,6 +49,15 @@ class WorkspaceSeedRuntimeFixture {
       this.events.push('workspace-inspect');
       return 'empty';
     }
+    if (args.includes('sulla-origin-tracking-ref')) return head;
+    if (args[0] === 'docker' && args[1] === 'inspect' && args.includes('{{json .Mounts}}')) {
+      if (this.mountInventoryUnavailable) throw new Error('no such container');
+      return JSON.stringify(this.callerMounts);
+    }
+    if (args[0] === 'docker' && args[1] === 'cp') {
+      this.events.push('bundle-copy');
+      return '';
+    }
     if (args.includes('sulla-workspace-seed')) {
       this.events.push('seed-install');
       return 'seeded';
@@ -56,8 +66,9 @@ class WorkspaceSeedRuntimeFixture {
       const gitIndex = args.indexOf('git');
       const operation = args.slice(args.indexOf('-C', gitIndex) + 2).join(' ');
       if (operation === 'rev-parse --show-toplevel') return this.resolution[0];
-      if (operation === 'rev-parse HEAD' || operation === 'rev-parse refs/heads/worker-branch' ||
-        operation === 'rev-parse refs/remotes/origin/worker-branch') return 'abc123';
+      if (operation === 'rev-parse --path-format=absolute --git-common-dir') return this.resolution[0] + '/.git';
+      if (operation === 'check-ref-format refs/heads/worker-branch') return '';
+      if (operation === 'rev-parse HEAD' || operation === 'rev-parse refs/heads/worker-branch') return head;
       if (operation === 'symbolic-ref --quiet --short HEAD') return 'worker-branch';
       if (operation === 'remote get-url origin') return 'https://github.example.test/team/repo.git';
       if (operation === 'status --porcelain=v1 --untracked-files=normal') return this.dirty ? ' M marker' : '';
@@ -67,6 +78,11 @@ class WorkspaceSeedRuntimeFixture {
 
   resolution: [string, string, string] = ['/workspace/parent/repo', '/workspace/parent', '/tmp'];
   failAt?: 'sulla-workspace-stage' | 'sulla-workspace-directory-stage';
+  /** Effective caller mounts; empty means the checkout lives in the caller's own writable layer. */
+  callerMounts: Array<{ Type: string; Source?: string; Destination: string; RW: boolean }> = [
+    { Type: 'bind', Source: '/mnt/sulla', Destination: '/mnt/sulla', RW: true },
+  ];
+  mountInventoryUnavailable = false;
   dirty = false;
 }
 
@@ -82,10 +98,18 @@ describe('ContainerWorkspaceSeeder', () => {
 
     const bundleStage = fixture.guest.mock.calls.find(([args]) => args.includes('sulla-workspace-stage'))?.[0];
     expect(bundleStage).toBeDefined();
-    expect(bundleStage?.join(' ')).toContain('docker cp');
     expect(bundleStage).toContain('calling-agent-container');
-    expect(bundleStage?.join(' ')).toContain('worker-container:/tmp/sulla-agent-workspace-');
+    // The bundle is an explicit import of one temporary seed ref, never a clone of a host path.
+    expect(bundleStage?.join(' ')).toContain('bundle create - "$seed_ref"');
+    expect(bundleStage?.join(' ')).not.toContain('git clone');
+    const bundleCopy = fixture.guest.mock.calls.find(([args]) => args[0] === 'docker' && args[1] === 'cp')?.[0];
+    expect(bundleCopy?.[3]).toMatch(/^worker-container:\/tmp\/sulla-agent-workspace-/);
     expect(fixture.events.indexOf('bundle-stage')).toBeLessThan(fixture.events.indexOf('start'));
+    // The worker only receives the bundle after its post-start mount verification.
+    expect(fixture.events.indexOf('bundle-copy')).toBeGreaterThan(fixture.events.indexOf('start'));
+    const install = fixture.guest.mock.calls.find(([args]) => args.includes('sulla-workspace-seed'))?.[0];
+    expect(install?.join(' ')).toContain('fetch --quiet --no-tags "$bundle" "$seed_ref:$seed_ref"');
+    expect(install?.join(' ')).not.toContain('git clone');
     expect(fixture.events.indexOf('directory-stage')).toBeLessThan(fixture.events.indexOf('start'));
     expect(fixture.events.indexOf('seed-install')).toBeGreaterThan(fixture.events.indexOf('start'));
     expect(fixture.removedTemporaryDirectories).toEqual(fixture.createdTemporaryDirectories);
@@ -199,5 +223,59 @@ describe('ContainerWorkspaceSeeder', () => {
     expect(fixture.removedTemporaryDirectories).toEqual([]);
     expect(fixture.events).not.toContain('bundle-stage');
     expect(fixture.events).not.toContain('directory-stage');
+  });
+  it('refuses a caller checkout backed by a host or VM bind instead of the caller container', async() => {
+    // risk: data isolation — a VM-backed /workspace bind in the caller would smuggle host storage into the child
+    const fixture = new WorkspaceSeedRuntimeFixture();
+    fixture.callerMounts.push({ Type: 'bind', Source: '/mnt/worktrees/repo', Destination: '/workspace/parent', RW: true });
+    const start = vi.fn(async() => {});
+    const seeder = new ContainerWorkspaceSeeder(fixture.guest as any, vi.fn() as any, vi.fn() as any);
+
+    await expect(seeder.startWithSeed('worker-container', '/workspace/job-0', identity, start,
+      '/workspace/parent/repo', caller, 'job/one')).rejects.toThrow('not container-local');
+
+    expect(start).not.toHaveBeenCalled();
+    expect(fixture.events).not.toContain('bundle-stage');
+    expect(fixture.createdTemporaryDirectories).toEqual([]);
+  });
+
+  it('refuses a caller checkout whose Git store sits on a nested volume', async() => {
+    // risk: data isolation — a nested mount under the checkout means the Git objects are foreign storage
+    const fixture = new WorkspaceSeedRuntimeFixture();
+    fixture.callerMounts.push({ Type: 'volume', Source: '/var/lib/docker/volumes/x/_data', Destination: '/workspace/parent/repo/.git', RW: true });
+    const start = vi.fn(async() => {});
+    const seeder = new ContainerWorkspaceSeeder(fixture.guest as any, vi.fn() as any, vi.fn() as any);
+
+    await expect(seeder.startWithSeed('worker-container', '/workspace/job-0', identity, start,
+      '/workspace/parent/repo', caller, 'job/one')).rejects.toThrow('not container-local');
+    expect(start).not.toHaveBeenCalled();
+    expect(fixture.events).not.toContain('bundle-stage');
+  });
+
+  it('fails closed when the caller mount inventory is unavailable', async() => {
+    // risk: data isolation — unknown provenance must never be treated as container-local
+    const fixture = new WorkspaceSeedRuntimeFixture();
+    fixture.mountInventoryUnavailable = true;
+    const start = vi.fn(async() => {});
+    const seeder = new ContainerWorkspaceSeeder(fixture.guest as any, vi.fn() as any, vi.fn() as any);
+
+    await expect(seeder.startWithSeed('worker-container', '/workspace/job-0', identity, start,
+      '/workspace/parent/repo', caller, 'job/one')).rejects.toThrow('mount inventory is unavailable');
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it('seeds from a checkout in the caller /tmp tmpfs, proving provenance against /tmp', async() => {
+    // risk: a clean scratch checkout in the caller's private /tmp is wrongly refused (or checked against the wrong root)
+    const fixture = new WorkspaceSeedRuntimeFixture();
+    fixture.resolution = ['/tmp/scratch/repo', '/workspace/parent', '/tmp'];
+    fixture.callerMounts.push({ Type: 'tmpfs', Destination: '/tmp', RW: true });
+    const start = vi.fn(async() => { fixture.events.push('start'); });
+    const seeder = new ContainerWorkspaceSeeder(fixture.guest as any, vi.fn() as any, vi.fn() as any);
+
+    await seeder.startWithSeed('worker-container', '/workspace/job-0', identity, start,
+      '/tmp/scratch/repo', caller, 'job/one');
+
+    expect(fixture.events).toContain('seed-install');
+    expect(start).toHaveBeenCalledOnce();
   });
 });
