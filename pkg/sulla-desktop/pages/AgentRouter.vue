@@ -326,7 +326,18 @@ const internalTabRoute = (id: string) => route.path === `/Browser/${ id }` && br
 // Sent with activation so a new tab's renderer knows its tab before the tab list is saved.
 function internalTabDescriptor(id: string): unknown {
   const tab = browserTabs.find(candidate => candidate.id === id);
-  try { return tab ? JSON.parse(JSON.stringify(tab)) : null } catch { return null }
+  try {
+    if (!tab) return null;
+    const { openStartedAt: _openStartedAt, ...descriptor } = tab;
+    return JSON.parse(JSON.stringify(descriptor));
+  } catch { return null }
+}
+function internalTabActivationStartedAt(id: string): number | undefined {
+  const tab = browserTabs.find(candidate => candidate.id === id);
+  if (!tab || tab.mode !== 'chat') return undefined;
+  const startedAt = tab?.openStartedAt ?? Date.now();
+  if (tab?.openStartedAt !== undefined) delete tab.openStartedAt;
+  return startedAt;
 }
 function internalTabBounds(element: HTMLElement) {
   const rect = element.getBoundingClientRect();
@@ -356,7 +367,7 @@ watch(() => route.path, async(path, previous) => {
   openedTabIds.add(id);
   await nextTick();
   const element = internalTabElements.get(id);
-  if (element) void ipcRenderer.invoke('internal-tab-view:activate' as any, id, new URLSearchParams(window.location.search).get('windowKey') || 'main', internalTabBounds(element), internalTabDescriptor(id)).catch(() => undefined);
+  if (element) void ipcRenderer.invoke('internal-tab-view:activate' as any, id, new URLSearchParams(window.location.search).get('windowKey') || 'main', internalTabBounds(element), internalTabDescriptor(id), internalTabActivationStartedAt(id)).catch(() => undefined);
 }, { immediate: true });
 watch(() => browserTabs.map(tab => tab.id).join(','), (joined, old) => {
   if (!processPerTab) return;

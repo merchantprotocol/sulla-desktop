@@ -156,6 +156,7 @@ import EmptyState        from './components/empty/EmptyState.vue';
 import SubAgentDrawer    from './components/subagent/SubAgentDrawer.vue';
 import SideDock          from './components/sidedock/SideDock.vue';
 import QuickSwitcher     from './components/sidedock/QuickSwitcher.vue';
+import { TAB_OPEN_TELEMETRY_KEY } from '@pkg/entry/TabOpenTelemetryClient';
 import { ChatDecisions } from './composables/useChatDecisions';
 import { ChatDecisionScope } from './decisions/ChatDecisionScope';
 import { THREAD_AGENT_ACTIVITY_KEY, useThreadAgentActivity } from './composables/useThreadAgentActivity';
@@ -581,6 +582,12 @@ const hasTranscript = computed(() => adapter.hasSentMessage.value || controller.
   chatDecisionStore.decisions.value.some(record => record.kind === 'approval' && record.payload?.filesPublishRequestId &&
     ['pending', 'deferred'].includes(record.status) &&
     (record.conversationId === subAgentParentThreadId.value || record.relatedConversationIds?.includes(subAgentParentThreadId.value ?? '') === true)));
+const tabOpenTelemetry = inject(TAB_OPEN_TELEMETRY_KEY, null);
+onMounted(() => {
+  if (tabOpenTelemetry && typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => requestAnimationFrame(() => tabOpenTelemetry.mark('firstChatPaint')));
+  }
+});
 const historyOpen    = computed(() => controller.sidebar.value.historyOpen);
 const activeThreadId = computed(() => controller.thread.value.id);
 function availableDrawerWidth(): number {

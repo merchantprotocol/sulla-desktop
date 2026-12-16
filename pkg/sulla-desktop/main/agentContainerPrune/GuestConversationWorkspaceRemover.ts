@@ -18,19 +18,21 @@ export interface GuestScriptRunnerPort {
 export interface AgentWorkspaceDirectoryPort {
   list(): Promise<AgentWorkspaceDirectoryListing[]>;
   readGitStates(hashes: string[]): Promise<Map<string, AgentWorkspaceGitStateReading>>;
-  remove(requests: AgentWorkspaceRemovalRequest[], budgetMs: number): Promise<AgentWorkspaceRemovalResult[]>;
+  remove(
+    requests: AgentWorkspaceRemovalRequest[],
+    budgetMs: number,
+    authorizeRename?: (hash: string) => boolean | Promise<boolean>,
+  ): Promise<AgentWorkspaceRemovalResult[]>;
 }
 
 export const AGENT_WORKSPACE_REMOVE_BATCH_LIMIT = 50;
 
 /**
- * Lists and deletes conversation-workspace directories (<root>/<32-hex hash>) in the guest with one
- * bounded python3 run per batch. The guest script re-validates everything itself: hash shape, a
- * direct child of the root, not a symlink, unchanged realpath, no mount point beneath, nothing in
- * the tree modified after the policy cutoff, no legacy repo, and, immediately before the unlink,
- * that no container (any state) mounts or labels the hash. Docker being unavailable fails closed.
- * The git-state receipt is read before anything is deleted. Deletion renames the directory aside
- * and removes it through pinned, no-follow directory descriptors.
+ * Lists and deletes conversation-workspace directories (<root>/<32-hex hash>) in the guest with
+ * bounded python3 runs. Removal first validates the entire tree and container references; the
+ * main-process removal gate then checks for a queued wake before a second guest run pins and renames
+ * the same directory inode. Docker being unavailable fails closed. Deletion removes the renamed
+ * directory through pinned, no-follow directory descriptors.
  */
 export class GuestConversationWorkspaceRemover implements AgentWorkspaceDirectoryPort {
   private static readonly LIST_TIMEOUT_MS = 30_000;
@@ -278,7 +280,7 @@ def purge_trash(root_fd, root_info, now):
         except Exception:
             pass
 
-def remove_one(root, root_fd, root_info, item, docker, mounts):
+def validate_one(root, root_fd, root_info, item, docker, mounts):
     hash_value = item.get("hash")
     result = {"hash": str(hash_value), "removed": False, "skippedReason": None, "bytes": 0, "gitState": None, "gitStateError": None}
     def skip(reason):
@@ -321,6 +323,51 @@ def remove_one(root, root_fd, root_info, item, docker, mounts):
             return skip("docker-unavailable")
         if references:
             return skip("container-references-workspace")
+        result["validation"] = {"device": info.st_dev, "inode": info.st_ino}
+        return result
+    finally:
+        os.close(fd)
+
+def rename_one(root, root_fd, root_info, item, docker, mounts):
+    hash_value = item.get("hash")
+    result = {"hash": str(hash_value), "removed": False, "skippedReason": None, "bytes": 0, "gitState": None, "gitStateError": None}
+    def skip(reason):
+        result["skippedReason"] = reason
+        return result
+    if not isinstance(hash_value, str) or not HASH.fullmatch(hash_value):
+        return skip("invalid-hash")
+    validation = item.get("validation")
+    if not isinstance(validation, dict):
+        return skip("validation-missing")
+    expected_device = validation.get("device")
+    expected_inode = validation.get("inode")
+    if not isinstance(expected_device, int) or not isinstance(expected_inode, int):
+        return skip("validation-invalid")
+    path = os.path.join(root, hash_value)
+    info = lstat_at(root_fd, hash_value)
+    if info is None:
+        return skip("missing")
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return skip("unsafe-entry")
+    if (info.st_dev, info.st_ino) != (expected_device, expected_inode):
+        return skip("path-replaced")
+    if info.st_dev != root_info.st_dev or mounts is None or has_mount_beneath(mounts, path):
+        return skip("mount-point")
+    fd = open_dir(root_fd, hash_value, info)
+    try:
+        if os.path.realpath(path) != path:
+            return skip("path-moved")
+        if legacy_repo(fd):
+            return skip("legacy-repo-present")
+        result["bytes"] = item.get("bytes", 0) if isinstance(item.get("bytes"), int) else 0
+        receipt, error = read_receipt(fd)
+        result["gitState"] = receipt
+        result["gitStateError"] = error
+        references = docker_references(docker, root, hash_value)
+        if references is None:
+            return skip("docker-unavailable")
+        if references:
+            return skip("container-references-workspace")
         trash = ".sulla-removing-%s-%d" % (hash_value, os.getpid())
         os.rename(hash_value, trash, src_dir_fd=root_fd, dst_dir_fd=root_fd)
         moved = lstat_at(root_fd, trash)
@@ -338,7 +385,7 @@ def remove_one(root, root_fd, root_info, item, docker, mounts):
     finally:
         os.close(fd)
 
-def remove_mode(request):
+def validate_mode(request):
     root = request["root"]
     deadline = time.monotonic() + max(1, min(int(request.get("budgetMs", 60000)), 120000)) / 1000.0
     root_fd, root_info = open_root(root)
@@ -355,9 +402,9 @@ def remove_mode(request):
                 results.append({"hash": str(item.get("hash")), "removed": False, "skippedReason": "time-budget-exhausted", "bytes": 0, "gitState": None, "gitStateError": None})
                 continue
             try:
-                outcome = remove_one(root, root_fd, root_info, item, docker, mount_points())
+                outcome = validate_one(root, root_fd, root_info, item, docker, mount_points())
             except Exception as exc:
-                outcome = {"hash": str(item.get("hash")), "removed": False, "skippedReason": "remove-failed: " + str(exc)[:200], "bytes": 0, "gitState": None, "gitStateError": None}
+                outcome = {"hash": str(item.get("hash")), "removed": False, "skippedReason": "validate-failed: " + str(exc)[:200], "bytes": 0, "gitState": None, "gitStateError": None}
             if outcome["skippedReason"] == "docker-unavailable":
                 docker_down = True
             results.append(outcome)
@@ -365,10 +412,24 @@ def remove_mode(request):
         os.close(root_fd)
     return {"results": results}
 
+def rename_mode(request):
+    root_fd, root_info = open_root(request["root"])
+    docker = shutil.which("docker")
+    results = []
+    try:
+        for item in request.get("items", [])[:50]:
+            try:
+                results.append(rename_one(request["root"], root_fd, root_info, item, docker, mount_points()))
+            except Exception as exc:
+                results.append({"hash": str(item.get("hash")), "removed": False, "skippedReason": "remove-failed: " + str(exc)[:200], "bytes": 0, "gitState": None, "gitStateError": None})
+    finally:
+        os.close(root_fd)
+    return {"results": results}
+
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
     request = json.loads(sys.stdin.read() or "{}")
-    handlers = {"list": list_mode, "receipts": receipts_mode, "remove": remove_mode}
+    handlers = {"list": list_mode, "receipts": receipts_mode, "validate": validate_mode, "rename": rename_mode}
     if mode not in handlers:
         raise SystemExit(64)
     sys.stdout.write(json.dumps(handlers[mode](request)))
@@ -387,11 +448,9 @@ main()
 
     return entries.flatMap((raw: Record<string, unknown>) => {
       if (typeof raw?.hash !== 'string') return [];
-      const mtime = Number(raw.newestShallowMtimeMs);
-
       return [{
         hash:                 raw.hash,
-        newestShallowMtimeMs: raw.newestShallowMtimeMs !== null && Number.isFinite(mtime) && mtime > 0 ? mtime : null,
+        newestShallowMtimeMs: this.positiveMtime(raw.newestShallowMtimeMs),
         legacyRepoPresent:    raw.legacyRepoPresent !== false,
         unsafe:               raw.unsafe !== false,
         ...this.gitStateReading(raw.gitState, raw.gitStateError),
@@ -410,29 +469,66 @@ main()
     return readings;
   }
 
-  async remove(requests: AgentWorkspaceRemovalRequest[], budgetMs: number): Promise<AgentWorkspaceRemovalResult[]> {
+  async remove(
+    requests: AgentWorkspaceRemovalRequest[],
+    budgetMs: number,
+    authorizeRename: (hash: string) => boolean | Promise<boolean> = () => true,
+  ): Promise<AgentWorkspaceRemovalResult[]> {
     const items = requests.slice(0, AGENT_WORKSPACE_REMOVE_BATCH_LIMIT)
       .map(request => ({ hash: request.hash, notModifiedAfterMs: Math.floor(request.notModifiedAfterMs) }));
     if (!items.length) return [];
     const boundedBudgetMs = Math.max(1_000, Math.min(budgetMs, 120_000));
-    const decoded = await this.invoke('remove', { root: this.root, items, budgetMs: boundedBudgetMs },
+    const deadline = Date.now() + boundedBudgetMs;
+    const decoded = await this.invoke('validate', { root: this.root, items, budgetMs: boundedBudgetMs },
       boundedBudgetMs + GuestConversationWorkspaceRemover.REMOVE_OVERHEAD_MS);
+    const results: AgentWorkspaceRemovalResult[] = [];
+    for (const raw of Array.isArray(decoded.results) ? decoded.results : []) {
+      if (typeof raw?.hash !== 'string') continue;
+      if (typeof raw.skippedReason === 'string' && raw.skippedReason) {
+        results.push(this.removalResult(raw));
+        continue;
+      }
+      if (!raw.validation || typeof raw.validation !== 'object') {
+        results.push(this.removalResult({ ...raw, skippedReason: 'validation-missing' }));
+        continue;
+      }
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        results.push(this.removalResult({ ...raw, skippedReason: 'time-budget-exhausted' }));
+        continue;
+      }
+      if (!(await authorizeRename(raw.hash))) {
+        results.push(this.removalResult({ ...raw, skippedReason: 'workspace-removal-waiter-pending' }));
+        continue;
+      }
 
-    return (Array.isArray(decoded.results) ? decoded.results : []).flatMap((raw: Record<string, unknown>) => {
-      if (typeof raw?.hash !== 'string') return [];
-      const bytes = Number(raw.bytes);
+      // The callback runs after the deep mtime scan and the waiter check sits immediately before
+      // this guest rename phase. The guest phase pins and revalidates the exact directory inode.
+      const finalized = await this.invoke('rename', {
+        root: this.root,
+        items: [{ hash: raw.hash, validation: raw.validation, bytes: raw.bytes }],
+      }, remainingMs + GuestConversationWorkspaceRemover.REMOVE_OVERHEAD_MS);
+      const [renamed] = Array.isArray(finalized.results) ? finalized.results : [];
+      if (renamed && typeof renamed.hash === 'string') results.push(this.removalResult(renamed));
+      else results.push(this.removalResult({ ...raw, skippedReason: 'not-returned' }));
+    }
 
-      return [{
-        hash:          raw.hash,
-        removed:       raw.removed === true,
-        skippedReason: raw.removed === true ? null : (typeof raw.skippedReason === 'string' ? raw.skippedReason : 'unknown'),
-        bytes:         Number.isSafeInteger(bytes) && bytes > 0 ? bytes : 0,
-        ...this.gitStateReading(raw.gitState, raw.gitStateError),
-      }];
-    });
+    return results;
   }
 
-  private async invoke(mode: 'list' | 'receipts' | 'remove', request: Record<string, unknown>, timeoutMs: number): Promise<Record<string, any>> {
+  private removalResult(raw: Record<string, unknown>): AgentWorkspaceRemovalResult {
+    const bytes = Number(raw.bytes);
+
+    return {
+      hash:          String(raw.hash),
+      removed:       raw.removed === true,
+      skippedReason: raw.removed === true ? null : (typeof raw.skippedReason === 'string' ? raw.skippedReason : 'unknown'),
+      bytes:         Number.isSafeInteger(bytes) && bytes > 0 ? bytes : 0,
+      ...this.gitStateReading(raw.gitState, raw.gitStateError),
+    };
+  }
+
+  private async invoke(mode: 'list' | 'receipts' | 'validate' | 'rename', request: Record<string, unknown>, timeoutMs: number): Promise<Record<string, any>> {
     const output = await this.guest.run(['python3', '-I', '-c', GuestConversationWorkspaceRemover.SCRIPT, mode], JSON.stringify(request), timeoutMs);
     let decoded: unknown;
     try {
@@ -443,6 +539,14 @@ main()
     if (!decoded || typeof decoded !== 'object') throw new Error(`Conversation workspace ${ mode } returned no result`);
 
     return decoded as Record<string, any>;
+  }
+
+  /** A finite, positive millisecond mtime; anything else (missing, null, NaN, zero) is unknown. */
+  private positiveMtime(raw: unknown): number | null {
+    if (raw === null || raw === undefined) return null;
+    const mtime = Number(raw);
+
+    return Number.isFinite(mtime) && mtime > 0 ? mtime : null;
   }
 
   private gitStateReading(raw: unknown, error: unknown): AgentWorkspaceGitStateReading {

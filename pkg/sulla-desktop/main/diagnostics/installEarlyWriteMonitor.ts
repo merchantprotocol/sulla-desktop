@@ -48,6 +48,11 @@ export class ResourceRecorderHolder {
     this.droppedEventCount = 0;
   }
 
+  /** Return the existing composed guest reader for wake admission callers. */
+  getGuestMemoryReader(): ReturnType<ResourceRecorder['getGuestMemoryReader']> {
+    return this.recorder?.getGuestMemoryReader() ?? null;
+  }
+
   /** Append a small event record, buffering it until the persistent log opens. */
   recordEvent(name: string, fields: Record<string, unknown> = {}): void {
     if (this.disabledByEnvironment()) return;
