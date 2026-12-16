@@ -89,6 +89,8 @@ export interface RemoteChatTabSummary {
   running:         boolean;
   activityState?:  RemoteThreadActivityState;
   activityLabel?:  string;
+  statusDetail?:   string;
+  pendingDecisionCount?: number;
   lastAccessedAt:  number;
 }
 
@@ -135,6 +137,7 @@ export interface RemotePendingDecision {
   description?:   string;
   questions?:     Array<{ question: string; options: string[]; multiSelect?: boolean }>;
   createdAt?:     string;
+  createdAtMs?:   number;
 }
 
 export interface RemoteHeartbeatStatus {

@@ -24,17 +24,29 @@ export class RemoteApiClient {
     return () => this.stateListeners.delete(listener);
   }
 
-  async request(method, path, body) {
+  async request(method, path, body, timeoutMs) {
     const url = method === 'GET'
       ? `${ path }${ path.includes('?') ? '&' : '?' }_t=${ Date.now() }`
       : path;
-    const res = await fetch(url, {
-      method,
-      credentials: 'same-origin',
-      cache:       'no-store',
-      headers:     body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
-      body:        body !== undefined ? JSON.stringify(body) : undefined,
-    });
+    const ms = Number(timeoutMs ?? (typeof window !== 'undefined' ? window.__SULLA_FETCH_TIMEOUT_MS : 0)) || 12000;
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), ms) : null;
+    let res;
+    try {
+      res = await fetch(url, {
+        method,
+        credentials: 'same-origin',
+        cache:       'no-store',
+        headers:     body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+        body:        body !== undefined ? JSON.stringify(body) : undefined,
+        ...(ctrl ? { signal: ctrl.signal } : {}),
+      });
+    } catch (error) {
+      if (error?.name === 'AbortError') throw new Error('Request timed out');
+      throw error;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
     const text = await res.text();
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch { data = { error: text }; }

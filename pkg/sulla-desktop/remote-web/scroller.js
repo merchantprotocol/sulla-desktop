@@ -18,6 +18,7 @@ export class TranscriptScroller {
     this.viewportBound = false;
     this.lastVvh = 0;
     this.lastVvt = -1;
+    this.jumpingUntil = 0;
   }
 
   bindVisualViewport() {
@@ -61,6 +62,10 @@ export class TranscriptScroller {
   pinToBottom() {
     this.stickToBottom = true;
     this.showJumpBottom = false;
+  }
+
+  clearJumpLock() {
+    this.jumpingUntil = 0;
   }
 
   captureBeforeRender() {
@@ -110,10 +115,14 @@ export class TranscriptScroller {
 
   scrollToBottom(smooth = false) {
     this.pinToBottom();
+    const elNow = document.getElementById('transcript');
+    const dist = elNow ? (elNow.scrollHeight - elNow.scrollTop - elNow.clientHeight) : 0;
+    const useSmooth = Boolean(smooth && elNow && dist <= elNow.clientHeight * 2.5 && typeof elNow.scrollTo === 'function');
+    this.jumpingUntil = useSmooth ? Date.now() + 900 : 0;
     const snap = () => {
       const el = document.getElementById('transcript');
       if (!el) return;
-      if (smooth && typeof el.scrollTo === 'function') {
+      if (useSmooth) {
         el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
       } else {
         el.scrollTop = el.scrollHeight;
@@ -133,7 +142,14 @@ export class TranscriptScroller {
     }
     const actEl = document.getElementById('activity-bar');
     if (actEl) {
-      actEl.textContent = activityText || '';
+      if (activityText) {
+        let mainEl = document.getElementById('activity-bar-main');
+        if (!mainEl) {
+          actEl.innerHTML = '<div class="activity-row"><span class="activity-left"><span class="state-icon working" aria-label="Working"><svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 1-9 9" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></span><span id="activity-bar-main" class="activity-main"></span></span></div>';
+          mainEl = document.getElementById('activity-bar-main');
+        }
+        if (mainEl) mainEl.textContent = activityText;
+      }
       actEl.style.display = activityText ? '' : 'none';
     }
     if (this.stickToBottom) this.scrollToBottom(false);
@@ -145,6 +161,13 @@ export class TranscriptScroller {
     const btn = document.getElementById('jump-bottom-btn');
     if (!el || !btn) return;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (Date.now() < this.jumpingUntil && distance > 80) {
+      this.stickToBottom = true;
+      this.showJumpBottom = false;
+      btn.classList.add('hidden');
+      return;
+    }
+    if (distance <= 80) this.clearJumpLock();
     const away = distance > 80;
     this.stickToBottom = !away;
     this.showJumpBottom = away;

@@ -8,12 +8,37 @@ export class ThreadStateIcons {
     return String(value ?? '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
   }
 
+  tabIds(tab) {
+    return [...new Set([tab?.backendThreadId, tab?.chatThreadId, tab?.tabId].filter(Boolean))];
+  }
+
+  hasVisibleDecision(tab, state) {
+    const ids = this.tabIds(tab);
+    if (!ids.length) return false;
+    const dismissed = state.dismissedDecisionIds;
+    return (state.decisions || []).some((d) => {
+      if (dismissed && dismissed.has(d.id)) return false;
+      return ids.includes(d.conversationId) || (d.displayConversationId && ids.includes(d.displayConversationId));
+    });
+  }
+
   resolveState(tab, state) {
-    const tid = tab.backendThreadId || tab.chatThreadId || tab.tabId;
-    if ((state.decisions || []).some(d => d.conversationId === tid || d.displayConversationId === tid)) return 'needs_you';
-    if (tab.activityState && tab.activityState !== 'idle') return tab.activityState;
-    if (tab.running || state.runningThreads.has(tid)) return 'working';
-    return tab.activityState || 'idle';
+    const ids = this.tabIds(tab);
+    if (this.hasVisibleDecision(tab, state)) return 'needs_you';
+    if (tab.running || ids.some(id => state.runningThreads?.has(id))) return 'working';
+    if (tab.activityState && tab.activityState !== 'idle' && tab.activityState !== 'needs_you') {
+      return tab.activityState;
+    }
+    return 'idle';
+  }
+
+  resolveLabel(tab, state, resolvedState) {
+    const st = resolvedState || this.resolveState(tab, state);
+    if (st === 'needs_you') {
+      return (tab?.activityState === 'needs_you' && tab?.activityLabel) ? tab.activityLabel : this.defaultLabel('needs_you');
+    }
+    if (tab?.activityState === st && tab?.activityLabel) return tab.activityLabel;
+    return this.defaultLabel(st);
   }
 
   optionPrefix(st) {

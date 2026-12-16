@@ -39,6 +39,7 @@ export interface RemoteHistoryStore {
     pinned:        boolean;
   }>>;
   loadThreadMessages(ids: string[], limit: number): Promise<RemoteChatMessage[]>;
+  getLatestUserMessageTimestamp?(ids: string[]): Promise<number>;
   appendUserMessage?(ids: string[], msg: RemoteChatMessage): Promise<void>;
   updateTitle(id: string, title: string): Promise<void>;
   isReady(): boolean;
@@ -70,10 +71,11 @@ export type RemoteChatEvent =
   | { type: 'chat.tool'; threadId: string; toolName: string; status: 'running' | 'success' | 'failed'; error?: string }
   | { type: 'chat.done'; threadId: string; content: string }
   | { type: 'chat.stopped'; threadId: string }
+  | { type: 'chat.status'; threadId: string; statusReport: string }
   | { type: 'decision.pending'; decision: RemotePendingDecision }
   | { type: 'decision.resolved'; id: string; conversationId: string };
 
-const MAX_LIVE_MESSAGES_PER_THREAD = 60;
+const MAX_LIVE_MESSAGES_PER_THREAD = 120;
 
 /**
  * Bridges remote PWA clients to Sulla's local `sulla-desktop` agent channel,
@@ -85,6 +87,7 @@ export class RemoteChatBridge {
   private readonly runningThreads = new Set<string>();
   private readonly streamByThread = new Map<string, string>();
   private readonly lastFinalByThread = new Map<string, string>();
+  private readonly statusReportByThread = new Map<string, string>();
   private readonly liveBufferByThread = new Map<string, RemoteChatMessage[]>();
   private readonly enricher: RemoteThreadStateEnricher;
 
@@ -98,7 +101,7 @@ export class RemoteChatBridge {
     activity?: RemoteThreadActivityProvider,
   ) {
     this.enricher = new RemoteThreadStateEnricher(
-      () => this.decisions.listPending(),
+      () => this.listPendingDecisions(),
       () => this.runningThreads,
       activity,
     );
@@ -147,10 +150,11 @@ export class RemoteChatBridge {
   }
 
   async getThreadMessages(threadId: string, limit = 400): Promise<{
-    threadId:  string;
-    running:   boolean;
-    streaming: string;
-    messages:  RemoteChatMessage[];
+    threadId:     string;
+    running:      boolean;
+    streaming:    string;
+    statusReport: string;
+    messages:     RemoteChatMessage[];
   }> {
     const tab = this.tabs.findByThreadId(threadId) ?? this.tabs.findByTabId(threadId);
     const candidateIds = [...new Set([
@@ -166,10 +170,11 @@ export class RemoteChatBridge {
 
     const merged = this.mergeMessages(persisted, live);
     return {
-      threadId:  canonicalBackend,
-      running:   this.runningThreads.has(canonicalBackend),
-      streaming: this.streamByThread.get(canonicalBackend) ?? '',
-      messages:  merged,
+      threadId:     canonicalBackend,
+      running:      this.runningThreads.has(canonicalBackend),
+      streaming:    this.streamByThread.get(canonicalBackend) ?? '',
+      statusReport: this.statusReportByThread.get(canonicalBackend) ?? '',
+      messages:     merged,
     };
   }
 
@@ -187,7 +192,7 @@ export class RemoteChatBridge {
     if (!threadId) throw new Error('Thread ID is required');
 
     const messageId = `rmsg_${ Date.now() }_${ crypto.randomBytes(4).toString('hex') }`;
-    const isInject = Boolean(input.inject && this.runningThreads.has(threadId));
+    const isInject = Boolean(input.inject && (this.runningThreads.has(threadId) || tab?.running));
     const userMessage: RemoteChatMessage = {
       id:        messageId,
       role:      'user',
@@ -235,7 +240,56 @@ export class RemoteChatBridge {
   }
 
   async listPendingDecisions(): Promise<RemotePendingDecision[]> {
-    return this.decisions.listPending();
+    const pending = await this.decisions.listPending();
+    const persistedTsCache = new Map<string, number>();
+    const kept: RemotePendingDecision[] = [];
+
+    for (const decision of pending) {
+      if (decision.kind !== 'question' || !decision.createdAtMs) {
+        kept.push(decision);
+        continue;
+      }
+
+      const tab = this.tabs.findByThreadId(decision.conversationId)
+        ?? (decision.displayConversationId ? this.tabs.findByThreadId(decision.displayConversationId) : undefined)
+        ?? this.tabs.findByTabId(decision.conversationId)
+        ?? (decision.displayConversationId ? this.tabs.findByTabId(decision.displayConversationId) : undefined);
+
+      const ids = [...new Set([
+        decision.conversationId,
+        decision.displayConversationId,
+        tab?.backendThreadId,
+        tab?.chatThreadId,
+        tab?.tabId,
+      ].filter((v): v is string => typeof v === 'string' && v.length > 0))];
+
+      const liveUserMs = ids.reduce((best, id) => {
+        const list = this.liveBufferByThread.get(id) ?? [];
+        for (let i = list.length - 1; i >= 0; i--) {
+          if (list[i].role === 'user') return Math.max(best, Number(list[i].createdAt || 0));
+        }
+        return best;
+      }, 0);
+
+      let persistedUserMs = 0;
+      if (typeof this.history.getLatestUserMessageTimestamp === 'function' && ids.length > 0) {
+        const cacheKey = [...ids].sort().join('|');
+        const cached = persistedTsCache.get(cacheKey);
+        if (cached !== undefined) {
+          persistedUserMs = cached;
+        } else {
+          persistedUserMs = await this.history.getLatestUserMessageTimestamp(ids).catch(() => 0);
+          persistedTsCache.set(cacheKey, persistedUserMs);
+        }
+      }
+
+      const latestUserMs = Math.max(liveUserMs, persistedUserMs);
+      if (!(latestUserMs > 0 && decision.createdAtMs < latestUserMs)) {
+        kept.push(decision);
+      }
+    }
+
+    return kept;
   }
 
   async resolveDecision(input: {
@@ -292,6 +346,16 @@ export class RemoteChatBridge {
 
     if (msg.type !== 'assistant_message') return;
     const kind = typeof data.kind === 'string' ? data.kind : '';
+    const actKind = typeof data.activity?.kind === 'string' ? data.activity.kind : '';
+
+    if (kind === 'status_report' || actKind === 'status_report') {
+      const clear = data.clearStatusReport === true;
+      const report = clear ? '' : stripProtocolTags(typeof data.content === 'string' ? data.content : '');
+      if (report) this.statusReportByThread.set(threadId, report);
+      else this.statusReportByThread.delete(threadId);
+      this.emit({ type: 'chat.status', threadId, statusReport: report });
+      return;
+    }
 
     if (kind === 'tool_approval' || kind === 'tool_question') {
       const decision = this.extractDecision(threadId, kind, data);
@@ -301,7 +365,11 @@ export class RemoteChatBridge {
 
     if (kind === 'streaming_complete') {
       const seg = this.streamByThread.get(threadId);
-      if (seg && seg.trim()) this.commitAssistantMessage(threadId, seg);
+      if (seg && seg.trim()) {
+        const agentReporting = data.agentReporting === 'brief' || data.agentReporting === 'standard' ? data.agentReporting : undefined;
+        const replyDisposition = data.replyDisposition === 'interim' || data.replyDisposition === 'final' ? data.replyDisposition : undefined;
+        this.commitAssistantMessage(threadId, seg, { agentReporting, replyDisposition });
+      }
       return;
     }
 
@@ -323,16 +391,22 @@ export class RemoteChatBridge {
       return;
     }
 
-    if (kind === 'progress' || kind === '') {
+    if (kind === 'progress' || kind === 'text' || kind === 'sulla' || kind === '') {
       if (cleaned.trim() === this.lastFinalByThread.get(threadId)?.trim()) {
         this.streamByThread.delete(threadId);
         return;
       }
-      this.commitAssistantMessage(threadId, cleaned);
+      const agentReporting = data.agentReporting === 'brief' || data.agentReporting === 'standard' ? data.agentReporting : undefined;
+      const replyDisposition = data.replyDisposition === 'interim' || data.replyDisposition === 'final' ? data.replyDisposition : undefined;
+      this.commitAssistantMessage(threadId, cleaned, { agentReporting, replyDisposition });
     }
   }
 
-  private commitAssistantMessage(threadId: string, text: string): void {
+  private commitAssistantMessage(
+    threadId: string,
+    text: string,
+    meta?: { agentReporting?: 'brief' | 'standard'; replyDisposition?: 'interim' | 'final' },
+  ): void {
     this.streamByThread.delete(threadId);
     this.lastFinalByThread.set(threadId, text);
     const message: RemoteChatMessage = {
@@ -341,6 +415,8 @@ export class RemoteChatBridge {
       kind:      'sulla',
       content:   text,
       createdAt: Date.now(),
+      ...(meta?.agentReporting ? { agentReporting: meta.agentReporting } : {}),
+      ...(meta?.replyDisposition ? { replyDisposition: meta.replyDisposition } : {}),
     };
     this.pushLiveMessage(threadId, message);
     this.emit({ type: 'chat.message', threadId, message });
@@ -363,11 +439,28 @@ export class RemoteChatBridge {
   private mergeMessages(persisted: RemoteChatMessage[], live: RemoteChatMessage[]): RemoteChatMessage[] {
     if (!live.length) return persisted;
     const merged = [...persisted];
-    const recentFingerprints = new Set(persisted.slice(-15).map(m => `${ m.role }|${ m.content.trim() }`));
+    const seenIds = new Set<string>();
+    const seenByFp = new Map<string, number[]>();
+    const record = (m: RemoteChatMessage): void => {
+      if (m.id) seenIds.add(m.id);
+      const text = m.content.trim();
+      if (!text) return;
+      const fp = `${ m.role }|${ text }`;
+      const list = seenByFp.get(fp) ?? [];
+      list.push(Number(m.createdAt || 0));
+      seenByFp.set(fp, list);
+    };
+    for (const m of persisted) record(m);
     for (const item of live) {
-      const fp = `${ item.role }|${ item.content.trim() }`;
-      if (recentFingerprints.has(fp)) continue;
-      recentFingerprints.add(fp);
+      if (item.id && seenIds.has(item.id)) continue;
+      const text = item.content.trim();
+      if (!text) continue;
+      const fp = `${ item.role }|${ text }`;
+      const prevTimes = seenByFp.get(fp);
+      const ts = Number(item.createdAt || 0);
+      const windowMs = item.role === 'user' ? 10_000 : 15 * 60_000;
+      if (prevTimes?.some(t => !ts || !t || Math.abs(ts - t) < windowMs)) continue;
+      record(item);
       merged.push(item);
     }
     return merged;

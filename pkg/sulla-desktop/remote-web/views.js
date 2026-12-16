@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { ThreadStateIcons } from './stateIcons.js?v=26';
-import { TranscriptFormatter } from './transcript.js?v=26';
+import { ThreadStateIcons } from './stateIcons.js?v=34';
+import { TranscriptFormatter } from './transcript.js?v=34';
 
 export class RemoteViewsRenderer {
   constructor(transcript = new TranscriptFormatter(), heartbeat = null) {
@@ -112,7 +112,7 @@ export class RemoteViewsRenderer {
           <button class="btn primary" data-action="run-diagnostics" ${ state.busy ? 'disabled' : '' }>
             ${ state.busy ? 'Checking…' : 'Confirm Tailscale & Sulla' }
           </button>
-          <button class="btn" data-action="refresh-pwa">↻ Refresh App (v26)</button>
+          <button class="btn" data-action="refresh-pwa">↻ Refresh App (v34)</button>
         </div>
 
         ${ state.error ? `<div class="error-banner">${ this.escapeHtml(state.error) }</div>` : '' }
@@ -195,14 +195,19 @@ export class RemoteViewsRenderer {
     const streaming = state.streamingByThread.get(threadId) || '';
     const activity = state.activityByThread.get(threadId) || '';
     const running = Boolean(activeTab?.running || state.runningThreads.has(threadId));
-    const decisions = threadId
-      ? (state.decisions || []).filter(d => d.conversationId === threadId || d.displayConversationId === threadId)
+    const dismissed = state.dismissedDecisionIds;
+    const activeIds = new Set([...(activeTab ? this.icons.tabIds(activeTab) : []), ...(threadId ? [threadId] : [])]);
+    const decisions = activeIds.size
+      ? (state.decisions || []).filter(d =>
+        (!dismissed || !dismissed.has(d.id)) &&
+        (activeIds.has(d.conversationId) || (d.displayConversationId && activeIds.has(d.displayConversationId))),
+      )
       : [];
 
     const tabItemsHtml = tabs.length
       ? tabs.map((t) => {
         const st = this.icons.resolveState(t, state);
-        const label = t.activityLabel || this.icons.defaultLabel(st);
+        const label = this.icons.resolveLabel(t, state, st);
         const isActive = t.tabId === state.selectedTabId;
         return `
           <button type="button" class="tab-dropdown-item ${ isActive ? 'active' : '' }" data-action="select-tab" data-tab-id="${ this.escapeHtml(t.tabId) }">
@@ -220,17 +225,31 @@ export class RemoteViewsRenderer {
     const visibleMessages = this.transcript.filterMessages(messages, detailLevel);
     const showStream = detailLevel !== 'brief' && Boolean(streaming);
     const activeState = activeTab ? this.icons.resolveState(activeTab, state) : 'idle';
-    const activeStateLabel = activeTab ? (activeTab.activityLabel || this.icons.defaultLabel(activeState)) : '';
-    const activityBarText = this.transcript.resolveActivityBarText(detailLevel, activity, activeState, activeStateLabel, running);
+    const activeStateLabel = activeTab ? this.icons.resolveLabel(activeTab, state, activeState) : '';
+    const statusReport = state.statusReportByThread?.get(threadId) || '';
+    const strip = this.transcript.resolveStatusStrip({
+      detailLevel,
+      rawActivity:  activity,
+      activeState,
+      activeStateLabel,
+      statusDetail: activeTab?.statusDetail || '',
+      statusReport,
+      running,
+      msgCount:     visibleMessages.length,
+    });
+    const activityBarHtml = strip.visible
+      ? `<div class="activity-row"><span class="activity-left">${ this.icons.renderIcon(strip.tone, strip.label) }<span id="activity-bar-main" class="activity-main">${ this.escapeHtml(strip.label) }</span>${ strip.detail ? `<span class="activity-detail">· ${ this.escapeHtml(strip.detail) }</span>` : '' }</span><span class="activity-meta">${ this.escapeHtml(strip.meta) }</span></div>`
+      : '';
 
+    const expandedId = state.expandedMessageId || null;
     const transcriptHtml = visibleMessages.length || showStream
       ? [
-        ...visibleMessages.map(m => this.transcript.renderMessage(m, detailLevel)),
+        ...visibleMessages.map(m => this.transcript.renderMessage(m, detailLevel, expandedId)),
         `<div id="transcript-streaming" class="msg assistant md streaming" ${ showStream ? '' : 'style="display:none;"' }>${ showStream ? this.transcript.renderMarkdown(streaming) : '' }</div>`,
       ].join('')
       : `<div class="empty-state">${ threadId ? 'Send a message to start or continue this chat thread. Everything stays synced with Sulla Desktop.' : 'Select an open chat tab above or tap + New.' }</div><div id="transcript-streaming" class="msg assistant md streaming" style="display:none;"></div>`;
 
-    const decisionsHtml = decisions.map(d => this.renderDecisionCard(d, state)).join('');
+    const decisionsDockHtml = this.renderDecisionsDock(decisions, state);
     const headerHtml = `
       ${ this.renderTopBar(state) }
       <div class="tab-picker-bar">
@@ -268,13 +287,16 @@ export class RemoteViewsRenderer {
       ${ state.error ? `<div class="error-banner" style="margin:8px 12px 0;">${ this.escapeHtml(state.error) }</div>` : '' }
     `;
     const bodyHtml = `
-      <section id="transcript" class="transcript">${ transcriptHtml }${ decisionsHtml }<div id="transcript-end" class="transcript-end"></div></section>
+      <section id="transcript" class="transcript">${ transcriptHtml }<div id="transcript-end" class="transcript-end"></div></section>
       <button id="jump-bottom-btn" type="button" class="jump-bottom-btn ${ state.showJumpBottom ? '' : 'hidden' }" data-action="scroll-bottom" aria-label="Jump to latest message">↓ Latest</button>
     `;
     const hbBtnHtml = this.heartbeat ? this.heartbeat.renderComposerButton(state) : '';
+    const replyChipHtml = state.replyToExcerpt
+      ? `<div class="reply-chip" role="status" aria-label="Replying to message"><span class="reply-chip-text"><strong>Replying to</strong> ${ this.escapeHtml(String(state.replyToExcerpt).replace(/\s+/g, ' ').trim()) }</span><button type="button" class="reply-chip-clear" data-action="clear-reply" aria-label="Cancel reply">✕</button></div>`
+      : '';
     const composerActionsHtml = `${ running ? '<button class="btn danger" type="button" data-action="stop-run">Stop</button>' : '' }<button class="btn primary" type="submit">${ running ? 'Inject' : 'Send' }</button>`;
     const sheetHtml = this.heartbeat ? this.heartbeat.renderSheet(state) : '';
-    return { headerHtml, bodyHtml, activityBarText, hbBtnHtml, composerActionsHtml, sheetHtml, running };
+    return { headerHtml, bodyHtml, decisionsDockHtml, activityBarHtml, hbBtnHtml, replyChipHtml, composerActionsHtml, sheetHtml, running };
   }
 
   renderChatWorkspace(state) {
@@ -282,13 +304,44 @@ export class RemoteViewsRenderer {
     return `
       <div id="chat-header-slot">${ p.headerHtml }</div>
       <div id="chat-body-slot" class="transcript-wrap">${ p.bodyHtml }</div>
-      <div id="activity-bar" class="activity-bar" ${ p.activityBarText ? '' : 'style="display:none;"' }>${ this.escapeHtml(p.activityBarText) }</div>
+      <div id="decisions-slot">${ p.decisionsDockHtml }</div>
+      <div id="activity-bar" class="activity-bar" ${ p.activityBarHtml ? '' : 'style="display:none;"' }>${ p.activityBarHtml }</div>
+      <div id="reply-chip-slot">${ p.replyChipHtml }</div>
       <form class="composer" data-form="send">
         <span id="hb-slot">${ p.hbBtnHtml }</span>
-        <textarea id="composer-input" name="content" rows="1" placeholder="${ p.running ? 'Send follow-up to inject…' : 'Message Sulla…' }"></textarea>
+        <textarea id="composer-input" name="content" rows="1" placeholder="${ p.running ? 'Follow up…' : 'Message Sulla…' }"></textarea>
         <span id="composer-actions-slot" class="composer-actions">${ p.composerActionsHtml }</span>
       </form>
       <div id="hb-sheet-slot">${ p.sheetHtml }</div>
+    `;
+  }
+
+  renderDecisionsDock(decisions, state) {
+    if (!decisions.length) return '';
+    const expanded = Boolean(state.decisionsExpanded);
+    const newest = decisions[decisions.length - 1];
+    const countText = decisions.length === 1
+      ? (newest.kind === 'approval' ? 'Approval needed' : 'Question from Sulla')
+      : `${ decisions.length } pending questions`;
+    const preview = newest?.title ? String(newest.title).replace(/\s+/g, ' ').trim() : '';
+    const drawerHtml = expanded
+      ? `<div class="decisions-drawer">${ decisions.map(d => this.renderDecisionCard(d, state)).join('') }</div>`
+      : '';
+    return `
+      <div class="decisions-dock">
+        <div class="decisions-bar ${ expanded ? 'open' : '' }">
+          <button type="button" class="decisions-bar-toggle" data-action="toggle-decisions" aria-expanded="${ expanded ? 'true' : 'false' }">
+            <span class="decisions-pill">${ decisions.length }</span>
+            <span class="decisions-bar-text">
+              <span class="decisions-bar-title">${ this.escapeHtml(countText) }</span>
+              ${ preview ? `<span class="decisions-bar-sub">${ this.escapeHtml(preview) }</span>` : '' }
+            </span>
+            <span class="decisions-bar-cta">${ expanded ? 'Hide ▴' : 'Answer ▾' }</span>
+          </button>
+          ${ expanded && decisions.length > 1 ? '<button type="button" class="mini-btn" data-action="dismiss-all-decisions">Hide All</button>' : '' }
+        </div>
+        ${ drawerHtml }
+      </div>
     `;
   }
 

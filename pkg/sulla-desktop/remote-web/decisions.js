@@ -13,6 +13,7 @@ export class DecisionInteractionController {
     this.api = api;
     this.state = state;
     this.onChange = onChange;
+    this.inFlightIds = new Set();
   }
 
   updateCustomInput(id, questionIndex, value) {
@@ -33,6 +34,7 @@ export class DecisionInteractionController {
   }
 
   async submitQuestion(id, conversationId) {
+    if (this.inFlightIds.has(id)) return;
     const decision = this.state.decisions.find(d => d.id === id);
     if (!decision) return;
     const questions = Array.isArray(decision.questions) && decision.questions.length
@@ -50,38 +52,73 @@ export class DecisionInteractionController {
       this.onChange();
       return;
     }
+    this.inFlightIds.add(id);
     try {
       await this.api.resolveDecision(id, { conversationId, action: 'answered', answers });
       this.state.decisions = this.state.decisions.filter(d => d.id !== id);
       this.state.questionAnswers.delete(id);
+      if (!this.hasVisibleDecisions(conversationId)) this.state.decisionsExpanded = false;
     } catch (err) {
       const msg = err.message || 'Could not submit answer';
       this.state.error = msg;
       if (err.status === 409 && /already|no longer|expired|ended/i.test(msg)) {
         this.state.decisions = this.state.decisions.filter(d => d.id !== id);
         this.state.questionAnswers.delete(id);
+        if (!this.hasVisibleDecisions(conversationId)) this.state.decisionsExpanded = false;
       }
+    } finally {
+      this.inFlightIds.delete(id);
     }
     this.onChange();
   }
 
   async resolveApproval(id, conversationId, action) {
+    if (this.inFlightIds.has(id)) return;
+    this.inFlightIds.add(id);
     try {
       await this.api.resolveDecision(id, { conversationId, action });
       this.state.decisions = this.state.decisions.filter(d => d.id !== id);
+      if (!this.hasVisibleDecisions(conversationId)) this.state.decisionsExpanded = false;
     } catch (err) {
       const msg = err.message || 'Could not resolve approval';
       this.state.error = msg;
       if (err.status === 409 && /already|no longer|expired|ended/i.test(msg)) {
         this.state.decisions = this.state.decisions.filter(d => d.id !== id);
+        if (!this.hasVisibleDecisions(conversationId)) this.state.decisionsExpanded = false;
       }
+    } finally {
+      this.inFlightIds.delete(id);
     }
     this.onChange();
   }
 
   dismiss(id) {
+    this.state.dismissedDecisionIds?.add(id);
     this.state.decisions = this.state.decisions.filter(d => d.id !== id);
     this.state.questionAnswers.delete(id);
+    if (!this.hasVisibleDecisions(this.state.selectedThreadId)) this.state.decisionsExpanded = false;
     this.onChange();
+  }
+
+  dismissAllForThread(threadId) {
+    if (!threadId) return;
+    const remaining = [];
+    for (const d of this.state.decisions || []) {
+      const match = d.conversationId === threadId || d.displayConversationId === threadId;
+      if (match) {
+        this.state.dismissedDecisionIds?.add(d.id);
+        this.state.questionAnswers.delete(d.id);
+      } else {
+        remaining.push(d);
+      }
+    }
+    this.state.decisions = remaining;
+    this.state.decisionsExpanded = false;
+    this.onChange();
+  }
+
+  hasVisibleDecisions(threadId) {
+    if (!threadId) return false;
+    return (this.state.decisions || []).some(d => d.conversationId === threadId || d.displayConversationId === threadId);
   }
 }

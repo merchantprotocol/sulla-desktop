@@ -3,13 +3,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { RemoteApiClient } from './api.js?v=26';
-import { DecisionInteractionController } from './decisions.js?v=26';
-import { HeartbeatSheetController } from './heartbeat.js?v=26';
-import { TranscriptScroller } from './scroller.js?v=26';
-import { ThreadSyncController } from './sync.js?v=26';
-import { TranscriptFormatter } from './transcript.js?v=26';
-import { RemoteViewsRenderer } from './views.js?v=26';
+import { RemoteApiClient } from './api.js?v=34';
+import { DecisionInteractionController } from './decisions.js?v=34';
+import { HeartbeatSheetController } from './heartbeat.js?v=34';
+import { TranscriptScroller } from './scroller.js?v=34';
+import { ThreadSyncController } from './sync.js?v=34';
+import { TranscriptFormatter } from './transcript.js?v=34';
+import { RemoteViewsRenderer } from './views.js?v=34';
 
 export class SullaRemotePwaApp {
   constructor(root) {
@@ -37,6 +37,9 @@ export class SullaRemotePwaApp {
       heartbeatByThread:     new Map(),
       runningThreads:        new Set(),
       decisions:             [],
+      dismissedDecisionIds:  new Set(),
+      decisionsExpanded:     false,
+      statusReportByThread:  new Map(),
       questionAnswers:       new Map(),
       agents:                [],
       config:                null,
@@ -51,6 +54,9 @@ export class SullaRemotePwaApp {
       hbError:               null,
       detailLevel:           this.transcript.loadDetailLevel(),
       fontSize:              this.transcript.loadFontSize(),
+      expandedMessageId:     null,
+      replyToExcerpt:        '',
+      streamDomDirty:        false,
     };
     this.decisionCtrl = new DecisionInteractionController(this.api, this.state, () => this.render());
     this.heartbeatCtrl = new HeartbeatSheetController(this.api, this.state, () => this.render());
@@ -62,7 +68,11 @@ export class SullaRemotePwaApp {
     });
     this.lastHeaderHtml = '';
     this.lastBodyHtml = '';
+    this.lastDecisionsHtml = '';
+    this.lastActivityHtml = '';
+    this.lastReplyChipHtml = '';
     this.lastSheetHtml = '';
+    this.sendingMessage = false;
   }
 
   async start() {
@@ -127,6 +137,9 @@ export class SullaRemotePwaApp {
     this.state.selectedTabId = tab.tabId;
     this.state.selectedThreadId = tab.backendThreadId || tab.chatThreadId || tab.tabId;
     this.state.tabPickerOpen = false;
+    this.state.decisionsExpanded = false;
+    this.state.expandedMessageId = null;
+    this.state.replyToExcerpt = '';
     this.state.error = null;
     this.scroller.pinToBottom();
     this.render();
@@ -158,7 +171,23 @@ export class SullaRemotePwaApp {
   bindEvents() {
     this.root.addEventListener('click', (e) => {
       const target = e.target.closest('[data-action]');
-      if (target) void this.handleAction(target.dataset.action, target.dataset);
+      if (target) {
+        if (target.dataset.action === 'copy-code') {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+        void this.handleAction(target.dataset.action, target.dataset, target);
+        return;
+      }
+      const msgEl = e.target.closest('[data-msg-toggle]');
+      if (!msgEl) return;
+      if (e.target.closest('a, button, summary, details, input, textarea, select')) return;
+      const selected = typeof window.getSelection === 'function' ? window.getSelection()?.toString?.().trim() : '';
+      if (selected) return;
+      const id = msgEl.dataset.msgToggle || '';
+      if (!id) return;
+      this.state.expandedMessageId = this.state.expandedMessageId === id ? null : id;
+      this.render();
     });
     this.root.addEventListener('input', (e) => {
       const input = e.target.closest('input[data-question-custom]');
@@ -174,9 +203,26 @@ export class SullaRemotePwaApp {
     });
   }
 
-  async handleAction(action, data) {
+  async handleAction(action, data, el = null) {
     this.state.error = null;
     this.state.notice = null;
+    if (action === 'copy-code') {
+      await this.copyCodeBlock(el);
+      return;
+    }
+    if (action === 'copy-msg') {
+      await this.copyMessageText(data.msgId, el);
+      return;
+    }
+    if (action === 'reply-msg') {
+      this.startMessageReply(data.msgId, el);
+      return;
+    }
+    if (action === 'clear-reply') {
+      this.state.replyToExcerpt = '';
+      this.render();
+      return;
+    }
     if (action && action.startsWith('hb-')) return this.heartbeatCtrl.handleAction(action, data);
     if (action === 'recheck-auth') return this.refreshAuthAndBoot();
     if (action === 'toggle-settings') {
@@ -247,6 +293,8 @@ export class SullaRemotePwaApp {
     if (action === 'pick-question-option') return this.decisionCtrl.pickOption(data.id, Number(data.qi), data.option || '', data.multi === '1');
     if (action === 'submit-question') return this.decisionCtrl.submitQuestion(data.id, data.conv);
     if (action === 'dismiss-decision') return this.decisionCtrl.dismiss(data.id);
+    if (action === 'dismiss-all-decisions') return this.decisionCtrl.dismissAllForThread(this.state.selectedThreadId);
+    if (action === 'toggle-decisions') { this.state.decisionsExpanded = !this.state.decisionsExpanded; this.render(); return; }
     if (action === 'resolve-decision') return this.decisionCtrl.resolveApproval(data.id, data.conv, data.decision);
     if (action === 'logout') {
       await this.api.logout().catch(() => undefined);
@@ -255,6 +303,63 @@ export class SullaRemotePwaApp {
       this.state.view = 'chat';
       this.state.notice = 'Device unpaired.';
       this.render();
+    }
+  }
+
+  resolveMessageContent(msgId, btn) {
+    const msgs = this.state.messagesByThread.get(this.state.selectedThreadId) || [];
+    const found = msgId ? msgs.find(m => m && String(m.id || '') === String(msgId)) : null;
+    const msgEl = btn?.closest('.msg-meta-tray')?.previousElementSibling;
+    return found ? this.transcript.cleanContent(found.content) : (msgEl?.textContent?.trim() ?? '');
+  }
+
+  startMessageReply(msgId, btn) {
+    const raw = this.resolveMessageContent(msgId, btn);
+    if (!raw) return;
+    const parsed = this.transcript.parseReply(raw);
+    this.state.replyToExcerpt = this.transcript.replyExcerpt(parsed?.body || raw);
+    this.state.expandedMessageId = null;
+    this.render();
+    const input = document.getElementById('composer-input');
+    input?.focus({ preventScroll: true });
+  }
+
+  async copyMessageText(msgId, btn) {
+    await this.copyTextWithFeedback(this.resolveMessageContent(msgId, btn), btn);
+  }
+
+  async copyCodeBlock(btn) {
+    const codeEl = btn?.closest('.md-pre-wrap')?.querySelector('pre code');
+    await this.copyTextWithFeedback(codeEl?.textContent ?? '', btn);
+  }
+
+  async copyTextWithFeedback(text, btn) {
+    if (!text || !btn) return;
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch { /* fallback below */ }
+    if (!copied) {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.cssText = 'position:fixed;opacity:0;pointer-events:none;top:0;left:0;';
+      document.body.appendChild(ta);
+      ta.select();
+      try { copied = document.execCommand('copy'); } catch { copied = false; }
+      ta.remove();
+    }
+    if (copied) {
+      btn.textContent = 'Copied ✓';
+      btn.classList.add('copied');
+      setTimeout(() => {
+        if (!btn.isConnected) return;
+        btn.textContent = 'Copy';
+        btn.classList.remove('copied');
+      }, 1600);
     }
   }
 
@@ -299,25 +404,41 @@ export class SullaRemotePwaApp {
       return;
     }
     if (formName === 'send') {
+      if (this.sendingMessage) return;
       const content = String(formData.get('content') || '').trim();
       if (!content) return;
-      let threadId = this.state.selectedThreadId;
-      if (!threadId) {
-        const created = await this.api.createChatTab({ agentId: this.state.config?.defaultAgentId });
-        threadId = created.threadId;
-        this.state.selectedTabId = created.tabId || null;
-        this.state.selectedThreadId = threadId;
-      }
-      const inject = this.state.runningThreads.has(threadId);
-      this.scroller.pinToBottom();
-      this.scroller.clearDraft();
+      this.sendingMessage = true;
       const textarea = formEl.querySelector('textarea');
-      if (textarea) textarea.value = '';
+      const replyExcerpt = this.state.replyToExcerpt || '';
+      const outgoing = replyExcerpt ? this.transcript.composeReply(replyExcerpt, content) : content;
       try {
-        await this.api.sendMessage(threadId, content, this.state.config?.defaultAgentId, inject);
+        let threadId = this.state.selectedThreadId;
+        if (!threadId) {
+          const created = await this.api.createChatTab({ agentId: this.state.config?.defaultAgentId });
+          threadId = created.threadId;
+          this.state.selectedTabId = created.tabId || null;
+          this.state.selectedThreadId = threadId;
+        }
+        const activeTab = (this.state.tabs || []).find(t => t.tabId === this.state.selectedTabId || t.backendThreadId === threadId || t.chatThreadId === threadId);
+        const inject = Boolean(this.state.runningThreads.has(threadId) || activeTab?.running);
+        this.scroller.pinToBottom();
+        this.scroller.clearDraft();
+        if (textarea) textarea.value = '';
+        if (replyExcerpt) {
+          this.state.replyToExcerpt = '';
+          this.render();
+        }
+        await this.api.sendMessage(threadId, outgoing, this.state.config?.defaultAgentId, inject);
       } catch (error) {
+        if (replyExcerpt && !this.state.replyToExcerpt) this.state.replyToExcerpt = replyExcerpt;
+        if (textarea && !textarea.value) {
+          textarea.value = content;
+          textarea.focus({ preventScroll: true });
+        }
         this.state.error = error.message;
         this.render();
+      } finally {
+        this.sendingMessage = false;
       }
     }
   }
@@ -335,21 +456,39 @@ export class SullaRemotePwaApp {
         this.lastHeaderHtml = p.headerHtml;
       }
       const active = document.activeElement;
-      const bodyChanged = p.bodyHtml !== this.lastBodyHtml && (!active || !bodySlot.contains(active));
+      const isFormField = Boolean(active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.tagName === 'SELECT'));
+      const typingIn = slot => Boolean(isFormField && slot && slot.contains(active));
+      const bodyChanged = (p.bodyHtml !== this.lastBodyHtml || this.state.streamDomDirty) && !typingIn(bodySlot);
       if (bodyChanged) {
         bodySlot.innerHTML = p.bodyHtml;
         this.lastBodyHtml = p.bodyHtml;
+        this.state.streamDomDirty = false;
+      }
+      const decisionsSlot = document.getElementById('decisions-slot');
+      if (decisionsSlot && p.decisionsDockHtml !== this.lastDecisionsHtml && !typingIn(decisionsSlot)) {
+        decisionsSlot.innerHTML = p.decisionsDockHtml;
+        this.lastDecisionsHtml = p.decisionsDockHtml;
       }
       const actEl = document.getElementById('activity-bar');
-      if (actEl) { actEl.textContent = p.activityBarText || ''; actEl.style.display = p.activityBarText ? '' : 'none'; }
+      const actDirty = actEl && (p.activityBarHtml !== this.lastActivityHtml || (actEl.style.display !== 'none') !== Boolean(p.activityBarHtml));
+      if (actDirty) {
+        actEl.innerHTML = p.activityBarHtml || '';
+        actEl.style.display = p.activityBarHtml ? '' : 'none';
+        this.lastActivityHtml = p.activityBarHtml;
+      }
+      const replySlot = document.getElementById('reply-chip-slot');
+      if (replySlot && p.replyChipHtml !== this.lastReplyChipHtml) {
+        replySlot.innerHTML = p.replyChipHtml;
+        this.lastReplyChipHtml = p.replyChipHtml;
+      }
       const hbSlot = document.getElementById('hb-slot');
       if (hbSlot) hbSlot.innerHTML = p.hbBtnHtml;
       const actionsSlot = document.getElementById('composer-actions-slot');
       if (actionsSlot) actionsSlot.innerHTML = p.composerActionsHtml;
       const input = document.getElementById('composer-input');
-      if (input) input.placeholder = p.running ? 'Send follow-up to inject…' : 'Message Sulla…';
+      if (input) input.placeholder = p.running ? 'Follow up…' : 'Message Sulla…';
       const sheetSlot = document.getElementById('hb-sheet-slot');
-      if (sheetSlot && p.sheetHtml !== this.lastSheetHtml && (!active || !sheetSlot.contains(active))) {
+      if (sheetSlot && p.sheetHtml !== this.lastSheetHtml && !typingIn(sheetSlot)) {
         sheetSlot.innerHTML = p.sheetHtml;
         this.lastSheetHtml = p.sheetHtml;
       }
@@ -358,6 +497,9 @@ export class SullaRemotePwaApp {
     }
     this.lastHeaderHtml = '';
     this.lastBodyHtml = '';
+    this.lastDecisionsHtml = '';
+    this.lastActivityHtml = '';
+    this.lastReplyChipHtml = '';
     this.lastSheetHtml = '';
     this.root.innerHTML = !this.state.authenticated
       ? this.views.renderConnectView(this.state)

@@ -79,10 +79,22 @@ export class PostgresRemoteHistoryStore implements RemoteHistoryStore {
 
   async loadThreadMessages(ids: string[], limit: number): Promise<RemoteChatMessage[]> {
     const conversationKinds = new Set(['user', 'sulla', 'streaming', 'html', 'proactive', 'assistant', 'error', 'notice']);
+    const maxConv = Math.max(250, Math.min(limit, 400));
+    const maxTrace = 150;
+    const loadRecent = (ConversationThreadStore as unknown as {
+      loadRecentMessages?: (id: string, conv: number, trace: number) => Promise<any[] | null>;
+    }).loadRecentMessages;
+
     for (const id of ids) {
       try {
-        const state = await ConversationThreadStore.loadThreadState(id);
-        const rawMessages = state?.thread?.messages;
+        let rawMessages: any[] | null = null;
+        if (typeof loadRecent === 'function') {
+          rawMessages = await loadRecent(id, maxConv, maxTrace);
+        }
+        if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
+          const state = await ConversationThreadStore.loadThreadState(id);
+          rawMessages = state?.thread?.messages ?? null;
+        }
         if (!Array.isArray(rawMessages) || rawMessages.length === 0) continue;
         const active = rawMessages
           .filter((m: any) => m && !m.superseded)
@@ -90,8 +102,6 @@ export class PostgresRemoteHistoryStore implements RemoteHistoryStore {
           .filter(m => m.content.trim().length > 0);
         // Preserve full conversation history even on long tool-heavy threads:
         // keep up to 250 conversation turns plus up to 150 recent trace rows in order.
-        const maxConv = Math.max(250, Math.min(limit, 400));
-        const maxTrace = 150;
         let convSeen = 0;
         let traceSeen = 0;
         const kept: RemoteChatMessage[] = [];
@@ -111,6 +121,20 @@ export class PostgresRemoteHistoryStore implements RemoteHistoryStore {
       }
     }
     return [];
+  }
+
+  async getLatestUserMessageTimestamp(ids: string[]): Promise<number> {
+    let best = 0;
+    for (const id of ids) {
+      if (!id) continue;
+      try {
+        const ts = await ConversationThreadStore.getLatestUserMessageTimestamp(id);
+        if (ts > best) best = ts;
+      } catch {
+        continue;
+      }
+    }
+    return best;
   }
 
   async updateTitle(id: string, title: string): Promise<void> {
@@ -188,31 +212,67 @@ export class PostgresRemoteHistoryStore implements RemoteHistoryStore {
   }
 }
 
+const HOLD_OVER_QUESTION_MAX_AGE_MS = 6 * 60 * 60 * 1000;
+
 export class DesktopRemoteDecisionBroker implements RemoteDecisionBroker {
   async listPending(): Promise<RemotePendingDecision[]> {
     const list = await decisionService.list();
     const now = Date.now();
-    return list
-      .filter((item: any) => {
-        if (item.status !== 'pending') return false;
-        if (item.expiredReason || item.supersededBy) return false;
-        if (item.attention === 'dismissed' || item.attention === 'answered') return false;
-        if (item.payload?.answeredInChat || item.payload?.autoRetiredByQuestionId) return false;
-        if (item.kind === 'approval' && typeof item.expiresAt === 'number' && item.expiresAt > 0 && now >= item.expiresAt) return false;
-        return true;
-      })
-      .map((item: any) => ({
-        id:                    String(item.id),
-        kind:                  item.kind === 'question' ? 'question' : 'approval',
-        conversationId:        String(item.conversationId ?? ''),
-        displayConversationId: String(item.cardConversationId ?? item.conversationId ?? ''),
-        title:                 String(item.title ?? item.toolName ?? 'Pending decision'),
-        description:           typeof item.approvalPresentation?.reason === 'string'
-          ? [item.approvalPresentation.reason, item.approvalPresentation.command].filter(Boolean).join('\n')
-          : (typeof item.description === 'string' ? item.description : (typeof item.summary === 'string' ? item.summary : undefined)),
-        questions:             Array.isArray(item.questions) ? item.questions : undefined,
-        createdAt:             item.createdAt !== undefined ? String(item.createdAt) : undefined,
-      }));
+    const approvals: RemotePendingDecision[] = [];
+    const latestQuestionByConv = new Map<string, { item: any; createdAtMs: number; expiresAtMs: number }>();
+
+    for (const item of list as any[]) {
+      if (item.status !== 'pending') continue;
+      if (item.expiredReason || item.supersededBy) continue;
+      if (item.attention === 'dismissed' || item.attention === 'answered') continue;
+      if (item.payload?.answeredInChat || item.payload?.autoRetiredByQuestionId) continue;
+
+      const createdAtMs = typeof item.createdAt === 'number' && Number.isFinite(item.createdAt)
+        ? item.createdAt
+        : (Number(item.createdAt) || 0);
+      const expiresAtMs = typeof item.expiresAt === 'number' && Number.isFinite(item.expiresAt)
+        ? item.expiresAt
+        : (Number(item.expiresAt) || 0);
+
+      if (item.kind === 'question') {
+        const convKey = String(item.cardConversationId ?? item.conversationId ?? '');
+        const existing = latestQuestionByConv.get(convKey);
+        if (!existing || createdAtMs >= existing.createdAtMs) {
+          latestQuestionByConv.set(convKey, { item, createdAtMs, expiresAtMs });
+        }
+        continue;
+      }
+
+      if (expiresAtMs > 0 && now >= expiresAtMs) continue;
+      approvals.push(this.toRemoteDecision(item, createdAtMs));
+    }
+
+    const keptQuestions: RemotePendingDecision[] = [];
+    for (const { item, createdAtMs, expiresAtMs } of latestQuestionByConv.values()) {
+      // Prune stale multi-hour expired holdover questions so abandoned prompts do not shadow active chats.
+      if (expiresAtMs > 0 && now >= expiresAtMs && createdAtMs > 0 && (now - createdAtMs) > HOLD_OVER_QUESTION_MAX_AGE_MS) {
+        continue;
+      }
+      keptQuestions.push(this.toRemoteDecision(item, createdAtMs));
+    }
+
+    return [...approvals, ...keptQuestions].sort((a, b) => (a.createdAtMs ?? 0) - (b.createdAtMs ?? 0));
+  }
+
+  private toRemoteDecision(item: any, createdAtMs: number): RemotePendingDecision {
+    return {
+      id:                    String(item.id),
+      kind:                  item.kind === 'question' ? 'question' : 'approval',
+      conversationId:        String(item.conversationId ?? ''),
+      displayConversationId: String(item.cardConversationId ?? item.conversationId ?? ''),
+      title:                 String(item.title ?? item.toolName ?? 'Pending decision'),
+      description:           typeof item.approvalPresentation?.reason === 'string'
+        ? [item.approvalPresentation.reason, item.approvalPresentation.command].filter(Boolean).join('\n')
+        : (typeof item.description === 'string' ? item.description : (typeof item.summary === 'string' ? item.summary : undefined)),
+      questions:             Array.isArray(item.questions) ? item.questions : undefined,
+      createdAt:             item.createdAt !== undefined ? String(item.createdAt) : undefined,
+      createdAtMs,
+    };
   }
 
   async resolve(input: {
@@ -276,7 +336,7 @@ export class DesktopRemoteThreadActivityProvider implements RemoteThreadActivity
     tabId:           string;
     backendThreadId: string;
     chatThreadId:    string;
-  }): Promise<{ state: RemoteThreadActivityState; label: string }> {
+  }): Promise<{ state: RemoteThreadActivityState; label: string; detail?: string }> {
     const candidateSet = new Set([ids.backendThreadId, ids.chatThreadId, ids.tabId].filter(Boolean));
     try {
       const row = ids.tabId ? await ConversationHistoryModel.getById(ids.tabId) : null;
@@ -296,7 +356,7 @@ export class DesktopRemoteThreadActivityProvider implements RemoteThreadActivity
             (typeof bg?.hasActiveRunOnAnotherChannel === 'function' && bg.hasActiveRunOnAnotherChannel('sulla-desktop', id))
           );
         if (active) {
-          return { state: 'working', label: 'Working' };
+          return { state: 'working', label: 'Working', detail: 'Agent turn in progress' };
         }
       }
     } catch { /* backend ws service not ready */ }
@@ -309,14 +369,20 @@ export class DesktopRemoteThreadActivityProvider implements RemoteThreadActivity
         return Array.isArray(job.tasks) && job.tasks.some((t: any) => candidates.includes(String(t.threadId ?? '')));
       });
       if (liveJobs.length > 0) {
-        const activeTasks = liveJobs.reduce((acc: number, job: any) =>
-          acc + (Array.isArray(job.tasks)
-            ? job.tasks.filter((t: any) => t.status === 'running' || t.status === 'parked').length
-            : 0), 0);
+        const activeTaskList = liveJobs.flatMap((job: any) =>
+          Array.isArray(job.tasks)
+            ? job.tasks.filter((t: any) => t.status === 'running' || t.status === 'parked')
+            : []);
+        const activeTasks = activeTaskList.length;
         const label = activeTasks > 0
           ? `Waiting on ${ activeTasks } agent${ activeTasks === 1 ? '' : 's' }`
           : 'Waiting on background work';
-        return { state: 'waiting', label };
+        const firstTaskLabel = activeTaskList
+          .map((t: any) => String(t.role || t.agentId || t.title || '').trim())
+          .filter(Boolean)
+          .slice(0, 2)
+          .join(', ');
+        return { state: 'waiting', label, ...(firstTaskLabel ? { detail: firstTaskLabel } : {}) };
       }
     } catch { /* job states unavailable */ }
 
@@ -326,7 +392,8 @@ export class DesktopRemoteThreadActivityProvider implements RemoteThreadActivity
         const state = typeof hb?.read === 'function' ? await hb.read(id) : null;
         if (state?.enabled && !state?.paused) {
           const mins = state.intervalMinutes ? ` (${ state.intervalMinutes }m)` : '';
-          return { state: 'waiting', label: `Heartbeat armed${ mins }` };
+          const msg = typeof state.message === 'string' ? state.message.trim().slice(0, 80) : '';
+          return { state: 'waiting', label: `Heartbeat armed${ mins }`, ...(msg ? { detail: msg } : {}) };
         }
       }
     } catch { /* heartbeat unavailable */ }

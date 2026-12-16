@@ -97,6 +97,11 @@ export class RemoteAccessServiceProvider {
   }
 
   private resolvePwaStaticDir(): string {
+    if (process.env.SULLA_PROJECT_DIR) {
+      const devSourceDir = path.resolve(process.env.SULLA_PROJECT_DIR, 'pkg/sulla-desktop/remote-web');
+      if (fs.existsSync(path.join(devSourceDir, 'index.html'))) return devSourceDir;
+    }
+
     const roots: string[] = [];
     try {
       const appPath = app?.getAppPath?.();

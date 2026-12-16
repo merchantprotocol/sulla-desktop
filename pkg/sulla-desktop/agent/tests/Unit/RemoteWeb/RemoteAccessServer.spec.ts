@@ -20,7 +20,8 @@ import {
   type RemoteSleepHold,
 } from '@pkg/main/remoteWeb/RemoteChatBridge';
 import { RemoteTabRegistry } from '@pkg/main/remoteWeb/RemoteTabRegistry';
-import type { RemoteChatMessage, RemoteTabCommand, TailscaleStatusSnapshot } from '@pkg/shared/remoteAccess';
+import { RemoteThreadStateEnricher } from '@pkg/main/remoteWeb/RemoteThreadStateEnricher';
+import type { RemoteChatMessage, RemoteChatTabSummary, RemotePendingDecision, RemoteTabCommand, TailscaleStatusSnapshot } from '@pkg/shared/remoteAccess';
 
 class MemoryStorage implements RemoteAuthStorage {
   data: RemoteAuthState | null = null;
@@ -285,5 +286,184 @@ describe('RemoteAccessServer end-to-end loopback flow', () => {
     await auth.revokeSession(sessionId);
     activeServer.disconnectSession(sessionId);
     expect(await closedPromise).toBe(4001);
+  });
+
+  it('preserves live running/waiting activity and statusDetail while pending decisions exist', async() => {
+    const decisions: RemotePendingDecision[] = [
+      { id: 'q1', kind: 'question', conversationId: 't_live', title: 'Deploy v1.6?', createdAtMs: 1_000 },
+      { id: 'q2', kind: 'question', conversationId: 't_wait', title: 'Run migration?', createdAtMs: 2_000 },
+    ];
+    const enricher = new RemoteThreadStateEnricher(
+      async() => decisions,
+      () => new Set(['t_live']),
+      {
+        async inspectThread({ chatThreadId }) {
+          if (chatThreadId === 't_wait') return { state: 'waiting', label: 'Waiting on 2 agents', detail: 'Coding Manager, QA' };
+          if (chatThreadId === 't_live') return { state: 'working', label: 'Working', detail: 'Streaming response' };
+          return { state: 'idle', label: 'Inactive' };
+        },
+      },
+    );
+    const tabs: RemoteChatTabSummary[] = [
+      { tabId: 'tab_live', title: 'Live', backendThreadId: 't_live', chatThreadId: 't_live', active: true, pinned: false, agentId: 'sulla-desktop', running: false, lastAccessedAt: 10 },
+      { tabId: 'tab_wait', title: 'Waiting', backendThreadId: 't_wait', chatThreadId: 't_wait', active: false, pinned: false, agentId: 'sulla-desktop', running: false, lastAccessedAt: 10 },
+    ];
+
+    const enriched = await enricher.enrich(tabs);
+    expect(enriched[0].running).toBe(true);
+    expect(enriched[0].activityState).toBe('working');
+    expect(enriched[0].activityLabel).toContain('1 pending');
+    expect(enriched[0].pendingDecisionCount).toBe(1);
+    expect(enriched[0].statusDetail).toBe('Streaming response');
+
+    expect(enriched[1].running).toBe(false);
+    expect(enriched[1].activityState).toBe('needs_you');
+    expect(enriched[1].activityLabel).toBe('Waiting on 2 agents · 1 pending');
+    expect(enriched[1].pendingDecisionCount).toBe(1);
+    expect(enriched[1].statusDetail).toBe('Coding Manager, QA');
+  });
+
+  it('prunes pending questions older than the latest user message and tracks statusReport', async() => {
+    const channel = new FakeChannel();
+    const pending: RemotePendingDecision[] = [
+      { id: 'q-old', kind: 'question', conversationId: 't_1', title: 'Old holdover', createdAtMs: 1_000 },
+      { id: 'a-old', kind: 'approval', conversationId: 't_1', title: 'Real approval', createdAtMs: 1_000 },
+    ];
+    const bridge = new RemoteChatBridge(
+      () => channel,
+      { isReady: () => true, listRecentChats: async() => [], loadThreadMessages: async() => [], updateTitle: async() => undefined },
+      { listPending: async() => pending, resolve: async() => ({ accepted: true }) },
+      { listAgents: async() => [] },
+      new RemoteTabRegistry({ sendCommand: () => true }),
+      { acquire: () => undefined, release: () => undefined },
+    );
+    bridge.ensureStarted();
+
+    await bridge.sendMessage({ threadId: 't_1', content: 'Moved on to v1.6' });
+    channel.emitInbound('sulla-desktop', {
+      type: 'assistant_message',
+      data: { thread_id: 't_1', activity: { kind: 'status_report' }, content: 'Stage 21 running' },
+    });
+
+    const filtered = await bridge.listPendingDecisions();
+    expect(filtered.map(d => d.id)).toEqual(['a-old']);
+
+    const msgs = await bridge.getThreadMessages('t_1');
+    expect(msgs.statusReport).toBe('Stage 21 running');
+  });
+
+  it('excludes persisted-superseded questions from both listPendingDecisions and enrichTabs', async() => {
+    const channel = new FakeChannel();
+    const pending: RemotePendingDecision[] = [
+      { id: 'q-stale-db', kind: 'question', conversationId: 'chat_cs', displayConversationId: 'thread_cs', title: 'Run remote D1 migration?', createdAtMs: 1_000 },
+      { id: 'q-fresh-db', kind: 'question', conversationId: 'chat_other', displayConversationId: 'thread_other', title: 'Approve deploy?', createdAtMs: 3_000 },
+    ];
+    const tabs = new RemoteTabRegistry({ sendCommand: () => true });
+    tabs.updateSnapshot({
+      windowKey:   'main',
+      activeTabId: 'tab_cs',
+      updatedAt:   Date.now(),
+      tabs:        [
+        {
+          tabId:           'tab_cs',
+          title:           'CardSniper',
+          backendThreadId: 'thread_cs',
+          chatThreadId:    'chat_cs',
+          active:          true,
+          pinned:          false,
+          agentId:         'sulla-desktop',
+          running:         false,
+          lastAccessedAt:  100,
+        },
+        {
+          tabId:           'tab_other',
+          title:           'Release',
+          backendThreadId: 'thread_other',
+          chatThreadId:    'chat_other',
+          active:          false,
+          pinned:          false,
+          agentId:         'sulla-desktop',
+          running:         false,
+          lastAccessedAt:  90,
+        },
+      ],
+    });
+    const bridge = new RemoteChatBridge(
+      () => channel,
+      {
+        isReady:                       () => true,
+        listRecentChats:               async() => [],
+        loadThreadMessages:            async() => [],
+        getLatestUserMessageTimestamp: async(ids) => ids.includes('thread_cs') ? 2_000 : 1_500,
+        updateTitle:                   async() => undefined,
+      },
+      { listPending: async() => pending, resolve: async() => ({ accepted: true }) },
+      { listAgents: async() => [] },
+      tabs,
+      { acquire: () => undefined, release: () => undefined },
+    );
+
+    const filtered = await bridge.listPendingDecisions();
+    expect(filtered.map(d => d.id)).toEqual(['q-fresh-db']);
+
+    const enriched = await bridge.enrichTabs(tabs.listTabs(bridge.getRunningThreadIds()));
+    expect(enriched[0].activityState).toBe('idle');
+    expect(enriched[0].pendingDecisionCount).toBe(0);
+    expect(enriched[1].activityState).toBe('needs_you');
+    expect(enriched[1].pendingDecisionCount).toBe(1);
+  });
+
+  it('deduplicates liveBufferByThread against the full persisted tail even with >80 interleaved trace rows', async() => {
+    const channel = new FakeChannel();
+    const persisted: RemoteChatMessage[] = [];
+    const bridge = new RemoteChatBridge(
+      () => channel,
+      {
+        isReady:            () => true,
+        listRecentChats:    async() => [],
+        loadThreadMessages: async() => [...persisted],
+        updateTitle:        async() => undefined,
+      },
+      { listPending: async() => [], resolve: async() => ({ accepted: true }) },
+      { listAgents: async() => [] },
+      new RemoteTabRegistry({ sendCommand: () => true }),
+      { acquire: () => undefined, release: () => undefined },
+    );
+    bridge.ensureStarted();
+
+    const baseTs = Date.now() - 120_000;
+    await bridge.sendMessage({ threadId: 't_1', content: '50 total scans' });
+    channel.emitInbound('sulla-desktop', {
+      type: 'assistant_message',
+      data: { thread_id: 't_1', kind: 'streaming', content: 'First progress update' },
+    });
+    channel.emitInbound('sulla-desktop', {
+      type: 'assistant_message',
+      data: { thread_id: 't_1', kind: 'streaming_complete', replyDisposition: 'interim', content: '' },
+    });
+
+    // Simulate Postgres having persisted the user message, assistant message, AND >100 subsequent trace/conv rows
+    persisted.push(
+      { id: 'rmsg_persisted_50', role: 'user', kind: 'user', content: '50 total scans', createdAt: Date.now() },
+      { id: 'pg_first_update', role: 'assistant', kind: 'sulla', content: 'First progress update', createdAt: Date.now() },
+      { id: 'pg_done_old', role: 'user', kind: 'user', content: 'Done', createdAt: baseTs },
+    );
+    for (let i = 0; i < 105; i++) {
+      persisted.push({
+        id:        `pg_trace_${ i }`,
+        role:      'tool',
+        kind:      'tool',
+        content:   `Running command ${ i }`,
+        createdAt: baseTs + 10_000 + i * 100,
+      });
+    }
+    persisted.push({ id: 'pg_latest', role: 'assistant', kind: 'sulla', content: 'Latest update at tail', createdAt: Date.now() });
+
+    const thread = await bridge.getThreadMessages('t_1');
+    const scanMsgs = thread.messages.filter(m => m.content === '50 total scans');
+    const firstMsgs = thread.messages.filter(m => m.content === 'First progress update');
+    expect(scanMsgs).toHaveLength(1);
+    expect(firstMsgs).toHaveLength(1);
+    expect(thread.messages.at(-1)?.content).toBe('Latest update at tail');
   });
 });
