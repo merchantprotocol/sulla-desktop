@@ -47,11 +47,17 @@ const CHAT = { id: 'tab_mxpbmol6_fs2bxh', mode: 'chat' };
 
 const ownerWindow = (id: number) => {
   const closedListeners: (() => void)[] = [];
+  /** Shell webContents listeners (did-start-navigation, render-process-gone) the manager registers. */
+  const listeners: Record<string, (...args: any[]) => void> = {};
   return {
     id,
     isDestroyed: () => false,
     once: vi.fn((event: string, listener: () => void) => { if (event === 'closed') closedListeners.push(listener); }),
-    webContents: { send: vi.fn() },
+    webContents: {
+      send: vi.fn(),
+      on: vi.fn((event: string, listener: (...args: any[]) => void) => { listeners[event] = listener; }),
+      listeners,
+    },
     contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
     close: () => closedListeners.forEach(listener => listener()),
   };

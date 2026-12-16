@@ -500,6 +500,8 @@ describe('Capsule chat composer · backend starting', () => {
       this.isUp = true;
       this.listeners.get('k8s-check-state')?.({}, 'STARTED');
     }
+
+    emit(channel: string, ...args: unknown[]): void { this.listeners.get(channel)?.({}, ...args); }
   }
 
   let controller: ChatController;
@@ -549,6 +551,9 @@ describe('Capsule chat composer · backend starting', () => {
     // risk: a message sent during boot is lost or errors; the user sees no reason Send is dead
     const strip = wrapper.get('[data-testid="chat-starting-strip"]');
     expect(strip.text()).toBe(ChatBackendReadiness.messageFor('starting'));
+    expect(strip.attributes('role')).toBe('status');
+    expect(strip.classes()).not.toContain('is-failed');
+    expect(wrapper.find('[data-testid="chat-starting-hint"]').exists()).toBe(false);
 
     const field = wrapper.get('textarea.input');
     await field.setValue('hello while booting');
@@ -573,5 +578,50 @@ describe('Capsule chat composer · backend starting', () => {
     await wrapper.get('.composer-send').trigger('click');
     await flushPromises();
     expect(controller.messages.value.map(message => message.kind === 'user' ? message.text : '')).toEqual(['hello while booting']);
+  });
+
+  // M2 (review #3966): the restored chat covers the shell's startup panel, so a failed
+  // startup must be said in the chat, with what to do about it.
+  it('a failed startup shows the error as an alert with the restart hint, and Send stays held with the error as its tooltip', async() => {
+    // risk: startup failed but the chat shows "starting" forever and Jonathon waits on nothing
+    backend.emit('k8s-check-state', 'ERROR');
+    await flushPromises();
+
+    const strip = wrapper.get('[data-testid="chat-starting-strip"]');
+    expect(strip.classes()).toContain('is-failed');
+    expect(strip.attributes('role')).toBe('alert');
+    expect(strip.text()).toContain(ChatBackendReadiness.BACKEND_ERROR);
+    expect(wrapper.get('[data-testid="chat-starting-hint"]').text()).toBe('Restarting Sulla runs startup again. The logs have the details.');
+    expect(wrapper.get('.composer-send').attributes('disabled')).toBeDefined();
+    expect(wrapper.get('.composer-send').attributes('title')).toBe(ChatBackendReadiness.BACKEND_ERROR);
+
+    backend.up();
+    await flushPromises();
+    expect(wrapper.find('[data-testid="chat-starting-strip"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="chat-starting-hint"]').exists()).toBe(false);
+  });
+
+  // S4 (review #3966): a remote-device chat runs on that device, so local boot never holds it.
+  it('a remote chat shows no strip, Send is not held and Enter goes through remoteChat.sendDraft while local is still starting', async() => {
+    // risk: a working remote device is unusable because this Mac is still booting
+    const remote = fixture.remoteSessions.at(-1);
+    remote.remote.value = true;
+    await nextTick();
+    expect(readiness.ready.value).toBe(false);
+
+    expect(wrapper.find('[data-testid="chat-starting-strip"]').exists()).toBe(false);
+    const field = wrapper.get('textarea.input');
+    await field.setValue('hello remote');
+    expect(wrapper.get('.composer-send').attributes('disabled')).toBeUndefined();
+
+    field.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    await flushPromises();
+    expect(remote.sendDraft).toHaveBeenCalledWith('hello remote');
+    expect(controller.messages.value).toHaveLength(0);
+
+    // Back to a local chat: the gate applies again.
+    remote.remote.value = false;
+    await nextTick();
+    expect(wrapper.find('[data-testid="chat-starting-strip"]').exists()).toBe(true);
   });
 });

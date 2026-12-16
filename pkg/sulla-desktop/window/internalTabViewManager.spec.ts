@@ -32,13 +32,20 @@ vi.mock('electron', () => ({
 import { ChatViewRepainter } from './ChatViewRepainter';
 import { InternalTabViewManager } from './internalTabViewManager';
 
-const ownerWindow = (id: number) => ({
-  id,
-  isDestroyed: () => false,
-  once: vi.fn(),
-  webContents: { send: vi.fn() },
-  contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
-});
+const ownerWindow = (id: number) => {
+  const listeners: Record<string, (...args: any[]) => void> = {};
+  return {
+    id,
+    isDestroyed: () => false,
+    once: vi.fn(),
+    webContents: {
+      send: vi.fn(),
+      on: vi.fn((event: string, listener: (...args: any[]) => void) => { listeners[event] = listener; }),
+      listeners,
+    },
+    contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+  };
+};
 /** Holds ChatViewRepainter's next-tick callbacks until the test runs them. */
 class ManualTick {
   private readonly queue: (() => void)[] = [];
@@ -289,10 +296,11 @@ describe('InternalTabViewManager', () => {
     instance.setVisible(owner, 'iframe-chat', true);
 
     expect(view.webContents.send).toHaveBeenCalledWith('internal-tab-view:visibility', true);
-    expect(view.webContents.invalidate).toHaveBeenCalledTimes(1);
-    tick.flush();
+    // S1 (review #3965): an ordinary re-show of a loaded, already-painted chat repaints in the
+    // same task with its true bounds; only the first attach after load or after an overlay nudges.
     expect(view.webContents.invalidate).toHaveBeenCalledTimes(2);
-    expect(paintTimeline(owner, view)).toEqual(['attach', 'bounds:679', 'bounds:680', 'invalidate', 'visible:true']);
+    expect(tick.pending).toBe(0);
+    expect(paintTimeline(owner, view)).toEqual(['attach', 'bounds:680', 'invalidate', 'visible:true']);
 
     view.webContents.listeners['did-start-navigation']({}, 'app://./next-chat.html', false, true);
     instance.setVisible(owner, 'iframe-chat', false);

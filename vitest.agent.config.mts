@@ -109,6 +109,8 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/components/studio/teams/TeamsListEditor.spec.ts',
     // Chat tab shows at launch (startup-restored tab reveal)
     'pkg/sulla-desktop/window/internalTabViewManager.startupReveal.spec.ts',
+    'pkg/sulla-desktop/window/internalTabViewManager.shellOverlay.spec.ts',
+    'pkg/sulla-desktop/components/NoAiConnectedBanner.spec.ts',
     'pkg/sulla-desktop/window/ChatViewRepainter.spec.ts',
     'pkg/sulla-desktop/main/TabOpenTelemetry.spec.ts',
     'pkg/sulla-desktop/pages/chat/services/ChatBackendReadiness.spec.ts',
