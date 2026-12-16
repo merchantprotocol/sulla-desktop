@@ -4,7 +4,7 @@
 
 import type {
   DomainWriterGraphRunner, DomainWriterRunRequest, DomainWriterRunResult,
-  WriterContextUsageProbe, WriterEnabledGate, WriterLogger, WriterProviderSessionDropper, WriterTimerPort,
+  WriterContextUsageProbe, WriterEnabledGate, WriterProviderSessionDropper, WriterTimerPort,
 } from './DomainWriterContracts';
 
 /*
@@ -139,22 +139,5 @@ export class NodeWriterTimers implements WriterTimerPort {
 
   clear(handle: unknown): void {
     clearTimeout(handle as ReturnType<typeof setTimeout>);
-  }
-}
-
-/** Sends every writer/inbox event to each target: the memoryWriter.log file topic and the console. */
-export class TeeWriterLogger implements WriterLogger {
-  private readonly targets: readonly WriterLogger[];
-
-  constructor(...targets: WriterLogger[]) {
-    this.targets = targets;
-  }
-
-  info(...args: unknown[]): void {
-    for (const target of this.targets) target.info(...args);
-  }
-
-  warn(...args: unknown[]): void {
-    for (const target of this.targets) target.warn(...args);
   }
 }
