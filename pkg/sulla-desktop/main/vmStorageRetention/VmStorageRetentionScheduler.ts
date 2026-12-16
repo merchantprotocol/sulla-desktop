@@ -80,14 +80,16 @@ export class VmStorageRetentionScheduler {
     private readonly settings: VmStorageSettingsSource,
     private readonly logger: VmStorageRetentionLogger,
     private readonly startupDelayMs = VM_STORAGE_RETENTION_STARTUP_DELAY_MS,
-    private readonly tickMs = VM_STORAGE_RETENTION_TICK_MS,
+    /** Explicit override (tests); when undefined `storage.maintenance.intervalMinutes` decides. */
+    private readonly tickMs: number | undefined = undefined,
     private readonly timers: VmStorageRetentionTimers = {
       setTimeout:    (callback, milliseconds) => setTimeout(callback, milliseconds),
       clearTimeout:  timer => clearTimeout(timer),
       setInterval:   (callback, milliseconds) => setInterval(callback, milliseconds),
       clearInterval: timer => clearInterval(timer),
     },
-    private readonly heavyTaskGraceMs = VM_STORAGE_RETENTION_HEAVY_TASK_GRACE_MS,
+    /** Explicit override (tests); when undefined `storage.maintenance.heavyTaskGraceMinutes` decides. */
+    private readonly heavyTaskGraceMs: number | undefined = undefined,
     private readonly stopWaitMs = VM_STORAGE_RETENTION_STOP_WAIT_MS,
     private readonly now: () => number = Date.now,
     private readonly pressureSource?: VmStoragePressureSource,
@@ -264,7 +266,7 @@ export class VmStorageRetentionScheduler {
       const pressure = this.pressurePolicy.snapshot();
       if (nowMs < this.nextPassDeadline(settings, nowMs)) return undefined;
 
-      const lightOnly = nowMs - this.startedAtMs < this.heavyTaskGraceMs;
+      const lightOnly = nowMs - this.startedAtMs < this.heavyGraceMs(settings);
       try {
         const result = await this.runner.runPass(settings, {
           trigger: 'scheduled',
@@ -389,17 +391,28 @@ export class VmStorageRetentionScheduler {
     };
   }
 
+  /** Normal cadence: the constructor override, else `storage.maintenance.intervalMinutes`. */
+  private normalIntervalMs(settings: VmStorageMaintenanceSettings): number {
+    return this.tickMs ?? settings.maintenanceIntervalMs;
+  }
+
+  private heavyGraceMs(settings: VmStorageMaintenanceSettings): number {
+    return this.heavyTaskGraceMs ?? settings.heavyTaskGraceMs;
+  }
+
   private runIntervalMs(settings: VmStorageMaintenanceSettings, tier: VmStoragePressureTier): number {
-    if (tier === 'normal') return this.tickMs;
+    const normalMs = this.normalIntervalMs(settings);
+    if (tier === 'normal') return normalMs;
     const tierIntervalMs = settings.pressureThreshold(tier).runIntervalMs;
-    return Math.max(settings.pressureCooldownMs, tierIntervalMs);
+    // Pressure only ever brings the pass forward; it never waits longer than normal.
+    return Math.min(normalMs, Math.max(settings.pressureCooldownMs, tierIntervalMs));
   }
 
   private nextPassDeadline(settings: VmStorageMaintenanceSettings, nowMs: number): number {
     const deadline = this.initialPassPending
       ? this.initialPassAtMs
       : this.lastPassAtMs === undefined
-        ? nowMs + this.tickMs
+        ? nowMs + this.normalIntervalMs(settings)
         : this.lastPassAtMs + this.runIntervalMs(settings, this.pressurePolicy.snapshot().tier);
     return this.passRetryNotBeforeMs === undefined ? deadline : Math.max(deadline, this.passRetryNotBeforeMs);
   }

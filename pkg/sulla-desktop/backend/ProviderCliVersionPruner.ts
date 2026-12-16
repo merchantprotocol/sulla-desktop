@@ -3,11 +3,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { VERSIONED_PROVIDER_CLI_IDS, type VersionedProviderCliId } from '@pkg/shared/providerCliSelection';
-import type { GuestDeletionOutcome, GuestDirectoryEntry } from '@pkg/main/vmStorageRetention/GuestShellScripts';
+import type { GuestDeletionOutcome, GuestDirectoryEntry, GuestSetAsideOutcome } from '@pkg/main/vmStorageRetention/GuestShellScripts';
 import { ProviderCliCacheOwnershipUnavailableError, type ProviderCliCacheOwnerSnapshot, type ProviderCliCacheOwnership } from './ProviderCliCacheOwnership';
 
 export const PROVIDER_CLI_ROOT = '/mnt/data/sulla/provider-clis';
 const VERSION = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/;
+/** A version directory renamed aside by GuestDirectoryJanitor (setAside or an interrupted delete). */
+const SET_ASIDE = /^\.sulla-removing-[A-Za-z0-9.-]+-\d+$/;
 
 /** Saved per-provider selections (approvedProviderCliVersions). */
 export interface ProviderCliSelectionSource {
@@ -27,6 +29,26 @@ export interface ProviderCliPinnedVersionSource {
 export interface ProviderCliVersionDirectory {
   list(root: string): Promise<GuestDirectoryEntry[] | undefined>;
   delete(root: string, names: readonly string[], dryRun: boolean): Promise<GuestDeletionOutcome[]>;
+  /**
+   * Renames children aside inside `root` (mount-checked) without removing
+   * them. When present, the exclusive lease is held only for this rename and
+   * the slow removal runs after the lease is released.
+   */
+  setAside?(root: string, names: readonly string[]): Promise<GuestSetAsideOutcome[]>;
+}
+
+/** A directory renamed aside under the lease, removed after the lease is released. */
+interface ProviderCliSetAsideRemoval {
+  provider: VersionedProviderCliId;
+  providerRoot: string;
+  asideName: string;
+  /** The version path it replaced, or the aside path itself for a leftover. */
+  path: string;
+}
+
+interface ProviderCliPrunePlan {
+  results: ProviderCliPruneProviderResult[];
+  removals: ProviderCliSetAsideRemoval[];
 }
 
 /** Rechecked asynchronously immediately before every single-version delete. */
@@ -65,7 +87,9 @@ export interface ProviderCliPruneProviderResult {
  * resolver/installer/launcher through this entire operation; the async mutation
  * guard is checked immediately before each single-version delete and
  * GuestDirectoryJanitor still re-reads every container mount immediately before
- * its guarded removal.
+ * its guarded removal. With a janitor that can set directories aside, the
+ * exclusive lease is held only to decide and rename candidates aside inside
+ * the provider root; their removal runs after the lease is released.
  * Staging dirs (.install-*) are never touched.
  */
 export class ProviderCliVersionPruner {
@@ -117,15 +141,55 @@ export class ProviderCliVersionPruner {
     this.mutationGuard = mutationGuard;
   }
 
-  async prune(options: { dryRun?: boolean } = {}): Promise<ProviderCliPruneProviderResult[]> {
+  /**
+   * `mutationGuard` (optional) is checked together with the constructor's
+   * guard before every delete, e.g. the scheduled pass's own guard.
+   */
+  async prune(options: { dryRun?: boolean; mutationGuard?: ProviderCliPruneMutationGuard } = {}): Promise<ProviderCliPruneProviderResult[]> {
     if (!this.ownership) return await this.retainAll('cross-process-lease-unavailable');
-    const mutationGuard = this.mutationGuard;
-    if (!mutationGuard) return await this.retainAll('mutation-guard-unavailable');
+    const baseGuard = this.mutationGuard;
+    if (!baseGuard) return await this.retainAll('mutation-guard-unavailable');
+    const runGuard = options.mutationGuard;
+    const mutationGuard: ProviderCliPruneMutationGuard = runGuard
+      ? { assertMutationAllowed: async context => await baseGuard.assertMutationAllowed(context) === true && await runGuard.assertMutationAllowed(context) === true }
+      : baseGuard;
+    let plan: ProviderCliPrunePlan;
     try {
-      return await this.ownership.withCleanupLease(async owners => await this.pruneWithOwners(owners, options.dryRun === true, mutationGuard));
+      plan = await this.ownership.withCleanupLease(async owners => await this.pruneWithOwners(owners, options.dryRun === true, mutationGuard));
     } catch (error) {
       if (!(error instanceof ProviderCliCacheOwnershipUnavailableError)) throw error;
       return await this.retainAll(error.reason);
+    }
+    // The lease is released: launches proceed while renamed-aside versions are removed.
+    await this.removeSetAside(plan, mutationGuard);
+    return plan.results;
+  }
+
+  /**
+   * Removes directories renamed aside under the lease (and leftovers of an
+   * earlier pass) through the guarded janitor. A refused or failed removal
+   * stays inside the provider root and is retried by the next pass.
+   */
+  private async removeSetAside(plan: ProviderCliPrunePlan, mutationGuard: ProviderCliPruneMutationGuard): Promise<void> {
+    for (const removal of plan.removals) {
+      const result = plan.results.find(entry => entry.provider === removal.provider);
+      let allowed = false;
+      try {
+        allowed = await mutationGuard.assertMutationAllowed({ provider: removal.provider, root: removal.providerRoot, versions: [removal.asideName] }) === true;
+      } catch { allowed = false }
+      if (!allowed) {
+        result?.outcomes.push({ path: removal.path, deleted: false, bytes: 0, skipReason: 'set-aside-retained' });
+        continue;
+      }
+      let outcomes: GuestDeletionOutcome[];
+      try {
+        outcomes = await this.directory.delete(removal.providerRoot, [removal.asideName], false);
+      } catch {
+        outcomes = [{ path: removal.path, deleted: false, bytes: 0, skipReason: 'set-aside-remove-failed' }];
+      }
+      for (const outcome of outcomes) {
+        result?.outcomes.push({ ...outcome, path: removal.path });
+      }
     }
   }
 
@@ -133,7 +197,7 @@ export class ProviderCliVersionPruner {
     owners: Extract<ProviderCliCacheOwnerSnapshot, { ready: true }>,
     dryRun: boolean,
     mutationGuard: ProviderCliPruneMutationGuard,
-  ): Promise<ProviderCliPruneProviderResult[]> {
+  ): Promise<ProviderCliPrunePlan> {
     let selected: Record<string, unknown>;
     try { selected = await this.selections.read() }
     catch { throw new ProviderCliCacheOwnershipUnavailableError('provider-cli-selection-unavailable') }
@@ -160,10 +224,19 @@ export class ProviderCliVersionPruner {
     }
 
     const results: ProviderCliPruneProviderResult[] = [];
+    const removals: ProviderCliSetAsideRemoval[] = [];
+    const setAside = !dryRun && typeof this.directory.setAside === 'function';
     for (const provider of VERSIONED_PROVIDER_CLI_IDS) {
       const providerRoot = `${ this.root }/${ provider }`;
       const entries = await this.directory.list(providerRoot);
       if (!entries) { results.push({ provider, kept: [], outcomes: [], note: 'absent' }); continue }
+      if (setAside) {
+        for (const entry of entries) {
+          if (entry.type === 'd' && SET_ASIDE.test(entry.name)) {
+            removals.push({ provider, providerRoot, asideName: entry.name, path: `${ providerRoot }/${ entry.name }` });
+          }
+        }
+      }
       const versions = entries.filter(entry => entry.type === 'd' && VERSION.test(entry.name)).map(entry => entry.name);
       const newestFirst = [...versions].sort((a, b) => this.isNewer(a, b) ? 1 : this.isNewer(b, a) ? -1 : 0);
       const choice = selected[provider];
@@ -202,6 +275,16 @@ export class ProviderCliVersionPruner {
             continue;
           }
         }
+        if (setAside) {
+          for (const outcome of await this.directory.setAside!(providerRoot, [version])) {
+            if (outcome.asideName && SET_ASIDE.test(outcome.asideName)) {
+              removals.push({ provider, providerRoot, asideName: outcome.asideName, path: outcome.path });
+            } else {
+              outcomes.push({ path: outcome.path, deleted: false, bytes: 0, skipReason: outcome.skipReason ?? 'set-aside-failed' });
+            }
+          }
+          continue;
+        }
         outcomes.push(...await this.directory.delete(providerRoot, [version], dryRun));
       }
       const notes = [
@@ -212,7 +295,7 @@ export class ProviderCliVersionPruner {
       ];
       results.push({ provider, kept: newestFirst.filter(version => keep.has(version)), outcomes, ...(notes.length ? { note: notes.join(':') } : {}) });
     }
-    return results;
+    return { results, removals };
   }
 
   /** No authoritative owner fence means a read-only inventory and no deletion. */

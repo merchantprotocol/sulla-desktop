@@ -11,6 +11,7 @@ import {
   down as dropProviderCliCacheLeases,
   up as createProviderCliCacheLeases,
 } from '../../../database/migrations/0192_create_provider_cli_cache_leases';
+import { up as addProviderCliCacheLeaseOwners } from '../../../database/migrations/0193_provider_cli_cache_lease_owners';
 
 /**
  * Runs a function-form migration the way DatabaseManager does: inside one
@@ -116,5 +117,21 @@ describe('provider CLI cache lease migration', () => {
       'SELECT count(*)::int AS count FROM provider_cli_cache_leases',
     );
     expect(count.rows[0]?.count).toBe(1);
+  });
+
+  // risk: availability — owner columns must apply after 0192, survive a re-run, and keep existing rows as previous-session rows.
+  it('adds lease owner identity idempotently and keeps pre-owner rows recoverable', async() => {
+    const { database, runner } = openDatabase();
+    await runner.up(createProviderCliCacheLeases);
+    await database.query("INSERT INTO provider_cli_cache_leases (lease_id, lease_mode) VALUES ('00000000-0000-4000-8000-000000000001', 'exclusive')");
+
+    await runner.up(addProviderCliCacheLeaseOwners);
+    await runner.up(addProviderCliCacheLeaseOwners);
+
+    const rows = await database.query<{ owner_session_id: string | null; has_created_at: boolean }>(
+      'SELECT owner_session_id, created_at IS NOT NULL AS has_created_at FROM provider_cli_cache_leases');
+    expect(rows.rows).toEqual([{ owner_session_id: null, has_created_at: true }]);
+    expect(migrationsRegistry.findIndex(entry => entry.name === '0193_provider_cli_cache_lease_owners'))
+      .toBeGreaterThan(migrationsRegistry.findIndex(entry => entry.name === '0192_create_provider_cli_cache_leases'));
   });
 });

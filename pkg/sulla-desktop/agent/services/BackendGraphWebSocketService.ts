@@ -1890,14 +1890,22 @@ export class BackendGraphWebSocketService {
     const key = threadId;
     const current = this.conversationContainers.get(key);
     const recoveryCliSnapshot = current?.lifecycle === lost ? current.providerCliSnapshot : undefined;
-    if (current?.lifecycle === lost) {
-      clearTimeout(current.idleTimer);
-      this.conversationContainers.delete(key);
+    // The vanished root's CLI snapshot stays a live cache owner until its
+    // replacement container exists, so a prune cannot remove it in between.
+    const { providerCliCacheRuntime } = await import('@pkg/main/vmStorageRetention/ProviderCliCacheRuntime');
+    const recoveryHold = providerCliCacheRuntime.liveSnapshots.hold(recoveryCliSnapshot);
+    try {
+      if (current?.lifecycle === lost) {
+        clearTimeout(current.idleTimer);
+        this.conversationContainers.delete(key);
+      }
+      await lost.close('container-disappeared', 'BackendGraphWebSocketService.recoverConversationContainer')
+        .catch(error => console.warn('[BackendGraphWS] Failed to close vanished conversation container:', error));
+      console.warn(`[BackendGraphWS] Rebuilding vanished conversation container for ${ key }; retrying the same provider`);
+      return await this.conversationContainer(channelId, threadId, provider, state, recoveryCliSnapshot);
+    } finally {
+      recoveryHold.release();
     }
-    await lost.close('container-disappeared', 'BackendGraphWebSocketService.recoverConversationContainer')
-      .catch(error => console.warn('[BackendGraphWS] Failed to close vanished conversation container:', error));
-    console.warn(`[BackendGraphWS] Rebuilding vanished conversation container for ${ key }; retrying the same provider`);
-    return await this.conversationContainer(channelId, threadId, provider, state, recoveryCliSnapshot);
   }
 
   /**

@@ -16,9 +16,10 @@ const PROVIDER_CLI_CACHE_MIGRATION_LOCK_OBJECT = 4_409_930;
  * post-commit record safe when both starters entered from a stale read.
  */
 export const up = async(client: PoolClient): Promise<void> => {
-  // Set the isolation explicitly so each command after waiting on the fence
-  // sees the preceding starter's committed DDL.
-  await client.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+  // The runner's transaction is READ COMMITTED (Postgres default), so each
+  // command after waiting on the fence sees the preceding starter's committed
+  // DDL. SET TRANSACTION is not allowed here: the runner may already have run
+  // a statement-timeout query in this transaction.
   await client.query('SELECT pg_advisory_xact_lock($1::integer, $2::integer)', [
     PROVIDER_CLI_CACHE_MIGRATION_LOCK_CLASS,
     PROVIDER_CLI_CACHE_MIGRATION_LOCK_OBJECT,

@@ -11,7 +11,7 @@ import {
 } from '@pkg/shared/providerCliSelection';
 import { assertConfirmedCliUpdate } from '@pkg/shared/providerCliUpdateAuthority';
 
-import { ProviderCliPostInstallPrune, ProviderCliVersionPruner } from './ProviderCliVersionPruner';
+import { ProviderCliPostInstallPrune } from './ProviderCliVersionPruner';
 import { WorkerImageCliVersionProbe, type WorkerImageCommandResult } from './WorkerImageCliVersionProbe';
 
 const PACKAGES: Record<(typeof VERSIONED_PROVIDER_CLI_IDS)[number], string> = {
@@ -334,7 +334,11 @@ export async function installConfirmedProviderCli(provider: string, version: str
   const packageName = supportedPackage(provider);
   if (!packageName || !VERSION.test(version) || !CLI_PROVIDERS[provider]) throw new Error('Unsupported provider CLI update.');
   assertConfirmedCliUpdate();
-  await providerCliUpdateGate.runExclusive(() => installCheckedProviderCli(provider as keyof typeof PACKAGES, version));
+  // The shared CLI cache lease fences the install and its selection publish
+  // from a concurrent prune; it is released before the post-install prune.
+  const { providerCliCacheRuntime } = await import('@pkg/main/vmStorageRetention/ProviderCliCacheRuntime');
+  await providerCliUpdateGate.runExclusive(() => providerCliCacheRuntime.fence.run(() => installCheckedProviderCli(provider as keyof typeof PACKAGES, version)));
+  await providerCliPostInstallPrune.run();
 }
 
 async function installCheckedProviderCli(typedProvider: keyof typeof PACKAGES, version: string): Promise<void> {
@@ -368,38 +372,45 @@ async function installCheckedProviderCli(typedProvider: keyof typeof PACKAGES, v
   } catch {
     throw new ProviderCliUpdateError('activation', typedProvider);
   }
-  await providerCliPostInstallPrune.run();
 }
 
 /**
- * Wires the post-install prune: keep the new selection, one previous version and
- * every task-pinned version; nothing else that no container mounts survives.
- * Skipped while VM storage maintenance is off. Best-effort.
+ * Wires the post-install prune: keep the new selection, one previous version,
+ * every task-pinned version and every version a lease, job or live container
+ * owns. Skipped while VM storage maintenance is off. Best-effort.
  */
 const providerCliPostInstallPrune = new ProviderCliPostInstallPrune(
   {
     enabled: async() => {
-      const { VmStorageMaintenanceSettingsStore } = await import('@pkg/main/vmStorageRetention/VmStorageMaintenanceSettingsStore');
-      return (await new VmStorageMaintenanceSettingsStore({
-        get: (property, defaultValue) => SullaSettingsModel.get(property, defaultValue),
-        set: (property, value, cast) => SullaSettingsModel.set(property, value, cast),
-      }).read()).enabled;
+      const [{ VmStorageMaintenanceSettingsStore }, { ReadySullaSettingsBackend }] = await Promise.all([
+        import('@pkg/main/vmStorageRetention/VmStorageMaintenanceSettingsStore'),
+        import('@pkg/main/vmStorageRetention/ReadySullaSettingsBackend'),
+      ]);
+      return (await new VmStorageMaintenanceSettingsStore(new ReadySullaSettingsBackend()).read()).enabled;
     },
   },
   async() => {
-    const [{ GuestDirectoryJanitor, GuestScriptRunner }, { runGuest }, { ProviderCliPinnedVersionRepository }, { DesktopPostgresConnection }, { postgresClient }] = await Promise.all([
+    const [
+      { GuestDirectoryJanitor, GuestScriptRunner }, { runGuest }, { ProviderCliPinnedVersionRepository }, { DesktopPostgresConnection }, { postgresClient },
+      { providerCliCacheRuntime }, { ProviderCliMaintenanceMutationGuard }, { VmStorageMaintenanceSettingsStore }, { ReadySullaSettingsBackend },
+    ] = await Promise.all([
       import('@pkg/main/vmStorageRetention/GuestShellScripts'),
       import('@pkg/agent/services/GuestRuntimeTransport'),
       import('@pkg/main/vmStorageRetention/repositories/ProviderCliPinnedVersionRepository'),
       import('@pkg/agent/app/Database/DesktopPostgresConnection'),
       import('@pkg/agent/database/PostgresClient'),
+      import('@pkg/main/vmStorageRetention/ProviderCliCacheRuntime'),
+      import('@pkg/main/vmStorageRetention/ProviderCliMaintenanceMutationGuard'),
+      import('@pkg/main/vmStorageRetention/VmStorageMaintenanceSettingsStore'),
+      import('@pkg/main/vmStorageRetention/ReadySullaSettingsBackend'),
     ]);
-    return new ProviderCliVersionPruner(
-      { read: async() => await SullaSettingsModel.get(SETTING, {}) as Record<string, unknown> },
-      new GuestDirectoryJanitor(new GuestScriptRunner({ run: (args, options) => runGuest(args, options?.input, options?.timeoutMs) })),
-      newerCliRelease,
-      new ProviderCliPinnedVersionRepository(new DesktopPostgresConnection(postgresClient)),
-    );
+    return await providerCliCacheRuntime.createPruner({
+      selections:    { read: async() => await SullaSettingsModel.get(SETTING, {}) as Record<string, unknown> },
+      directory:     new GuestDirectoryJanitor(new GuestScriptRunner({ run: (args, options) => runGuest(args, options?.input, options?.timeoutMs) })),
+      isNewer:       newerCliRelease,
+      pins:          new ProviderCliPinnedVersionRepository(new DesktopPostgresConnection(postgresClient)),
+      mutationGuard: new ProviderCliMaintenanceMutationGuard(new VmStorageMaintenanceSettingsStore(new ReadySullaSettingsBackend())),
+    });
   },
   console,
 );
