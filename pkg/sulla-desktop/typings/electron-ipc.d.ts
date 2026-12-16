@@ -758,6 +758,8 @@ export interface IpcMainInvokeEvents {
   'files-storage-cleanup:plan': (input:{ targetIds:string[] }) => import('@pkg/main/storageCleanup/StorageCleanupService').StorageCleanupPlan;
   'files-storage-cleanup:confirm': (input:{ planId:string }) => import('@pkg/main/storageCleanup/StorageCleanupService').StorageCleanupReceipt;
   'agent-container-prune:status': () => import('@pkg/main/agentContainerPrune/AgentContainerPruneTypes').AgentContainerPruneStatus;
+  'training-logs:choose-folder': () => string | undefined;
+  'training-logs:folder-status': (directory?: string) => import('@pkg/agent/services/TrainingLogsFolderStatus').TrainingLogsFolderReport;
   'storage-retention:maintenance-status': () => import('@pkg/main/vmStorageRetention/VmStorageRetentionService').VmStorageMaintenanceStatus;
   'storage-retention:maintenance-update': (patch: Record<string, boolean | number>) => import('@pkg/main/vmStorageRetention/VmStorageRetentionService').VmStorageMaintenanceUpdateResult;
   'storage-retention:maintenance-run': (options?: { dryRun?: boolean }) => import('@pkg/main/vmStorageRetention/VmStorageRetentionTypes').VmStorageRetentionPassResult;
