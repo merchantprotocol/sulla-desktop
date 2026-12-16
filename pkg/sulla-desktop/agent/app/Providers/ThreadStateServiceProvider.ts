@@ -7,17 +7,18 @@ import path from 'node:path';
 
 import { redisClient } from '../../database/RedisClient';
 import { ConversationHistoryModel } from '../../database/models/ConversationHistoryModel';
+import { ConversationHistoryReader } from '../../services/ConversationHistoryReader';
 import { resolveSullaHomeDir } from '../../utils/sullaPaths';
 import {
-  FallbackThreadStateRepository, FileThreadCheckpointRepository, LogRecoveryThreadStateRepository,
-  MemoryThreadStateRepository, RedisThreadStateRepository, THREAD_STATE_TTL_SECONDS,
+  FallbackThreadStateRepository, FileThreadCheckpointRepository, MemoryThreadStateRepository,
+  RedisThreadStateRepository, THREAD_STATE_TTL_SECONDS, TranscriptRecoveryThreadStateRepository,
 } from '../Repositories/ThreadStateRepository';
 
 export class ThreadStateServiceProvider {
   readonly memory = new MemoryThreadStateRepository();
   private readonly files = new FileThreadCheckpointRepository(() => path.join(resolveSullaHomeDir(), 'thread-checkpoints'));
   readonly redis = new RedisThreadStateRepository(redisClient, THREAD_STATE_TTL_SECONDS, this.files);
-  readonly recovery = new LogRecoveryThreadStateRepository(ConversationHistoryModel);
+  readonly recovery = new TranscriptRecoveryThreadStateRepository(ConversationHistoryModel, new ConversationHistoryReader());
   readonly repository = new FallbackThreadStateRepository(
     this.redis, this.memory, this.recovery, console,
   );

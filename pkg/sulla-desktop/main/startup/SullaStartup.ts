@@ -26,6 +26,7 @@ import { InlineBrowserViewIpc } from './InlineBrowserViewIpc';
 import { WindowContextInitializer } from './WindowContextInitializer';
 import { AgentContainerPruneIpc } from '@pkg/main/agentContainerPrune/AgentContainerPruneIpc';
 import { VmStorageRetentionIpc } from '@pkg/main/vmStorageRetention/VmStorageRetentionIpc';
+import { TrainingLogsIpc } from '@pkg/main/trainingLogs/TrainingLogsIpc';
 
 /**
  * Composition root for Sulla's startup and shutdown. Constructing it does no
@@ -61,5 +62,6 @@ export class SullaStartup {
     new InlineBrowserViewIpc(),
     new AgentContainerPruneIpc(),
     new VmStorageRetentionIpc(),
+    new TrainingLogsIpc(),
   ]);
 }

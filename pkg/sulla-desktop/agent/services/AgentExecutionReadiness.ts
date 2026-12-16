@@ -70,6 +70,12 @@ class VaultReadinessDiagnostics {
 
 /** No provider inference: verify only the dependencies needed to admit a model turn. */
 export const agentExecutionReadiness = new AgentExecutionReadiness(async() => {
+  try {
+    const { ProviderQuotaGateHolder } = await import('../languagemodels/quota/ProviderQuotaGateHolder');
+    await ProviderQuotaGateHolder.shared().init();
+  } catch {
+    // Quota-wait restoration has its own settings/file fallback and must never crash boot.
+  }
   const { getServiceLifecycleManager } = await import('./ServiceLifecycleManager');
   const lifecycle = getServiceLifecycleManager();
   if (lifecycle.isShuttingDown()) throw executionAbort();

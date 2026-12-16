@@ -11,6 +11,7 @@ import { agentJobProvider } from '@pkg/agent/app/Providers/AgentJobServiceProvid
 import { postgresClient } from '@pkg/agent/database/PostgresClient';
 import { GUEST_CONVERSATIONS_ROOT, runGuest } from '@pkg/agent/services/GuestRuntimeTransport';
 import { DataDiskHealthService } from '@pkg/backend/sullaRuntime/DataDiskHealthService';
+import { getWakeAdmission } from '@pkg/main/power/WakeAdmissionRuntime';
 import Logging from '@pkg/utils/logging';
 
 import { AgentContainerInventory, type AgentContainerDockerCommandPort } from './AgentContainerInventory';
@@ -41,6 +42,11 @@ import { AgentWorkspaceSweeper } from './AgentWorkspaceSweeper';
 import { AgentWorkspaceTaskThreadRepository, type AgentWorkspaceTaskThreadPort } from './repositories/AgentWorkspaceTaskThreadRepository';
 import { GuestConversationWorkspaceRemover, type GuestScriptRunnerPort } from './GuestConversationWorkspaceRemover';
 import { SettingsDrivenAgentContainerPruner, type AgentContainerPruneSettingsPort } from './SettingsDrivenAgentContainerPruner';
+import { AgentDependencyReclaimRuntimeFactory } from '@pkg/main/agentContainerLifecycle/AgentDependencyReclaimRuntimeFactory';
+import { AgentWorkspaceRemovalGateRegistry } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
+import { AgentContainerLifecyclePolicy } from './AgentContainerLifecyclePolicy';
+import type { AgentContainerDependencyReclaimerPort, AgentContainerLifecycleSettings } from './AgentContainerLifecycleTypes';
+import { AgentContainerRemover } from './AgentContainerRemover';
 
 /** Main-process composition root. Behavior remains injectable in the component classes. */
 export class AgentContainerPruneRuntimeFactory {
@@ -59,9 +65,12 @@ export class AgentContainerPruneRuntimeFactory {
 
       return vmStorageRetentionService.agentContainerPruneSettings();
     },
+    /** The AgentDependencyReclaimer for the C6 deps step, under the shared removal gate. */
+    private readonly dependencyReclaimer: () => AgentContainerDependencyReclaimerPort | undefined =
+      () => new AgentDependencyReclaimRuntimeFactory().createPruneReclaimer(AgentWorkspaceRemovalGateRegistry.shared()),
   ) {}
 
-  createPruner(retentionMs?: number): AgentContainerPruner {
+  createPruner(retentionMs?: number, lifecycle?: AgentContainerLifecycleSettings): AgentContainerPruner {
     const environmentConfig = AgentContainerPruneConfig.fromEnvironment(this.environment);
     const config = retentionMs === undefined
       ? environmentConfig
@@ -77,6 +86,8 @@ export class AgentContainerPruneRuntimeFactory {
     const jobs = new DurableAgentContainerJobRegistry(this.jobsRepository);
     const results = new AgentContainerPruneLastResultStore(path.join(this.userDataPath, AGENT_CONTAINER_PRUNE_RESULT_FILE));
     const lock = new FileAgentContainerPruneExecutionLock(path.join(this.userDataPath, AGENT_CONTAINER_PRUNE_LOCK_FILE));
+    // The one remover for containers and workspace directories, on the gate the launcher shares.
+    const remover = new AgentContainerRemover({ inventory, gate: AgentWorkspaceRemovalGateRegistry.shared(), logger: this.logger });
 
     return new AgentContainerPruner({
       inventory,
@@ -87,14 +98,36 @@ export class AgentContainerPruneRuntimeFactory {
       lock,
       logger: this.logger,
       config,
-      workspaces: this.createWorkspaceSweeper(config, inventory, hasher),
+      workspaces: this.createWorkspaceSweeper(config, inventory, hasher, remover),
+      lifecycle: this.createLifecycle(config, remover, lifecycle),
     });
+  }
+
+  /** Always present, so every removal path uses the one remover; `enabled` only switches the C2'/C4' timers on. */
+  private createLifecycle(
+    config: AgentContainerPruneConfig,
+    remover: AgentContainerRemover,
+    lifecycle: AgentContainerLifecycleSettings | undefined,
+  ) {
+    const settings: AgentContainerLifecycleSettings = lifecycle ?? {
+      enabled: false, idleRetentionMs: config.retentionMs,
+      lowDiskTriggerFreeBytes: 10 * 1024 ** 3, lowDiskTargetFreeBytes: 15 * 1024 ** 3,
+    };
+
+    return {
+      settings,
+      policy: new AgentContainerLifecyclePolicy(settings),
+      remover,
+      reclaimer: this.dependencyReclaimer(),
+      concurrency: 2,
+    };
   }
 
   private createWorkspaceSweeper(
     config: AgentContainerPruneConfig,
     inventory: AgentContainerInventory,
     hasher: PersistenceKeyHasher,
+    remover: AgentContainerRemover,
   ): AgentWorkspaceSweeper {
     return new AgentWorkspaceSweeper({
       directories: new GuestConversationWorkspaceRemover(this.guestScript, this.conversationsRoot),
@@ -102,6 +135,7 @@ export class AgentContainerPruneRuntimeFactory {
       owners:      new AgentWorkspaceOwnershipResolver(this.taskThreads(), hasher),
       policy:      new AgentWorkspaceRetentionPolicy(config.retentionMs),
       reporter:    new AgentWorkspaceGitStateReporter(this.logger),
+      remover,
       logger:      this.logger,
     });
   }
@@ -110,12 +144,19 @@ export class AgentContainerPruneRuntimeFactory {
   createScheduler(): AgentContainerPruneScheduler {
     const settingsDriven = new SettingsDrivenAgentContainerPruner(
       this.pruneSettings,
-      retentionMs => this.createPruner(retentionMs),
+      (retentionMs, lifecycle) => this.createPruner(retentionMs, lifecycle),
       AgentContainerPruneConfig.fromEnvironment(this.environment).retentionMs,
       (this.environment.SULLA_AGENT_PRUNE_RETENTION_MS ?? '').trim() !== '',
       this.logger,
     );
 
-    return new AgentContainerPruneScheduler(settingsDriven, this.logger);
+    return new AgentContainerPruneScheduler(
+      settingsDriven,
+      this.logger,
+      undefined,
+      undefined,
+      undefined,
+      () => getWakeAdmission().maintenanceDeferral(),
+    );
   }
 }

@@ -1508,7 +1508,8 @@ export class ChatController {
       : current;
     const preferredLive = liveRows.map(message => {
       const durable = canonicalById.get(message.id) ?? canonicalByProducer.get(this.producerKey(message) ?? '');
-      return durable && this.preferDurableTerminalMessage(message, durable) ? durable : message;
+      if (!durable) return message;
+      return this.preferDurableTerminalMessage(message, durable) ? durable : this.keepDurableCreatedAt(message, durable);
     });
     // A cache tail can contain a just-appended message whose DB write was
     // interrupted. Recover only rows newer than the database's newest row;
@@ -1555,6 +1556,17 @@ export class ChatController {
       this.thread.value = { ...this.thread.value, messages: merged };
     }
     if (recoveredLocalTail) this.persist();
+  }
+
+  /**
+   * A row re-projected after a remount carries the reopen time (backend human
+   * messages have no time of their own). The stored row knows when it happened.
+   */
+  private keepDurableCreatedAt(live: Message, durable: Message): Message {
+    const durableAt = durable.createdAt;
+    if (typeof durableAt !== 'number' || !Number.isFinite(durableAt)) return live;
+    if (Number.isFinite(live.createdAt) && live.createdAt <= durableAt) return live;
+    return { ...live, createdAt: durableAt } as Message;
   }
 
   private preferDurableTerminalMessage(live: Message, durable: Message): boolean {
