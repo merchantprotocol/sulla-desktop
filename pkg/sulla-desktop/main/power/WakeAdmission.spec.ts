@@ -41,8 +41,9 @@ class ManualTime {
 const MiB = 1024 * 1024;
 const ready:WakeAdmissionMemoryReading = { hostAvailableBytes: 1_000 * MiB, guestAvailableBytes: 1_000 * MiB };
 
+// #3998 takes a fresh memory probe before every launch, so admitting a batch needs more microtask turns.
 async function settle():Promise<void> {
-  for (let index = 0; index < 12; index++) await Promise.resolve();
+  for (let index = 0; index < 60; index++) await Promise.resolve();
 }
 
 /** The pre-epic launcher called runtime.start directly: every arrival started at once. */

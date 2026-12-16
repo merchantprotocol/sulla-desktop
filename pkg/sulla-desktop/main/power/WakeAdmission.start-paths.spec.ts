@@ -141,13 +141,11 @@ const MODEL_CLI_GATE = /\bspawnAdmission\.start\(/;
 const LAUNCHER = 'agent/services/AgentContainerLauncher.ts';
 
 const KNOWN_SITES:KnownSite[] = [
-  // Gated agent-container starts.
-  { kind: 'container-start', file: LAUNCHER, match: /:\s*runtime\.start\(containerId!\)/, boundary: 'AgentContainerStartAdmission.admit (createAgentContainerLifecycle)', gate: CONTAINER_GATE },
-  { kind: 'container-start', file: LAUNCHER, match: /\?\s*workspaceRecovery\.start\(retainedContainer\)/, boundary: 'AgentContainerStartAdmission.admit (retained-workspace restart)', gate: CONTAINER_GATE },
-  { kind: 'container-start', file: LAUNCHER, match: /:\s*runtime\.start\(startedContainerId\)/, boundary: 'AgentContainerStartAdmission.admit (runAgentContainer)', gate: CONTAINER_GATE },
+  // Gated agent-container starts (createAgentContainerLifecycle and runAgentContainer; retained workspaces restart by id here too).
+  { kind: 'container-start', file: LAUNCHER, match: /startSignal => runtime\.start\(/, boundary: 'AgentContainerStartAdmission.admit', gate: CONTAINER_GATE, gateWindow: 0 },
   // Implementations reached only through the gated calls above.
-  { kind: 'container-start', file: LAUNCHER, match: /async start\(id: string\).*\['docker', 'start', id\]/, boundary: 'implementation of runtime.start', reason: 'Guest container runtime driver; callers are the gated runtime.start sites.' },
-  { kind: 'container-start', file: 'agent/services/AgentContainerWorkspaceRecovery.ts', match: /this\.runtime\.start\(container\.id\)/, boundary: 'implementation of workspaceRecovery.start', reason: 'Recovery restart; callers are the gated workspaceRecovery.start sites.' },
+  { kind: 'container-start', file: LAUNCHER, match: /async start\(id: string[^)]*\).*\['docker', 'start', id\]/, boundary: 'implementation of runtime.start', reason: 'Guest container runtime driver; callers are the gated runtime.start sites.' },
+  { kind: 'container-start', file: 'agent/services/AgentContainerWorkspaceRecovery.ts', match: /this\.runtime\.start\(container\.id\)/, boundary: 'implementation of workspaceRecovery.start', reason: 'Recovery restart helper; the launcher now restarts retained containers through the gated runtime.start site.' },
   // Reviewed non-agent or human-initiated starts.
   { kind: 'container-start', file: LAUNCHER, match: /'docker', '(?:start|run)'.*HOST_RELAY_NAME|'docker', 'run', '--detach'.*HOST_RELAY_NAME/, boundary: 'allowlisted', reason: 'One shared host-relay infrastructure container per VM, not an agent container.' },
   { kind: 'container-start', file: 'agent/app/Services/AgentJobService.ts', match: /this\.runtime\.start\(\)/, boundary: 'allowlisted', reason: 'Job-registry runtime start; starts no container or process.' },
@@ -349,7 +347,7 @@ describe('W3 wake-admission start-path tripwire', () => {
     expect(result.stale, 'reviewed entries no longer match source: update the start-path table').toEqual([]);
 
     const gatedSites = [...result.matched.entries()].filter(([entry]) => entry.gate).flatMap(([, matched]) => matched);
-    expect(gatedSites.filter(site => site.kind === 'container-start').length).toBeGreaterThanOrEqual(4);
+    expect(gatedSites.filter(site => site.kind === 'container-start')).toHaveLength(2);
     expect(gatedSites.filter(site => site.kind === 'model-cli-spawn').length).toBeGreaterThanOrEqual(4);
     expect(gatedSites.filter(site => site.kind === 'container-prune')).toHaveLength(2);
   });
