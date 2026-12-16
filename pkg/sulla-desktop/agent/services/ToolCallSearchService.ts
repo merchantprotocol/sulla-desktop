@@ -89,8 +89,6 @@ export interface ToolCallSearchServiceOptions {
   maxChunkConversations:   number;
   /** Most matched rows kept in memory per scan for de-duplication and display. */
   keepRows:            number;
-  /** A chat row within this many ms of a same-tool transcript tool_call row in its thread is the same call. */
-  chatTwinWindowMs:    number;
 }
 
 export const DEFAULT_TOOL_CALL_SEARCH_SERVICE_OPTIONS: ToolCallSearchServiceOptions = Object.freeze({
@@ -103,7 +101,6 @@ export const DEFAULT_TOOL_CALL_SEARCH_SERVICE_OPTIONS: ToolCallSearchServiceOpti
   firstChunkConversations: 50,
   maxChunkConversations:   400,
   keepRows:                240,
-  chatTwinWindowMs:        120_000,
 });
 
 /** Tracks one search's overall time budget. */
@@ -156,7 +153,7 @@ type PageFetcher = (cursor: ToolCallScanCursor, size: number, timeoutMs: number)
  * Calls come from tool_call rows (the canonical record), from cli_event and
  * llm_call rows (only calls that never got a tool_call row: still running or
  * the worker died) and from chat-store tool rows (only when the transcript
- * holds no twin). Scans page newest-first under one deadline; each statement
+ * holds no twin); those exclusions run inside the search statements. Scans page newest-first under one deadline; each statement
  * gets at most the remaining budget. The wallet seal runs inside the search
  * statements (saved wallet call ids, wallet-origin chat rows) and again here
  * on every value shown, including titles.
@@ -225,7 +222,7 @@ export class ToolCallSearchService {
     const fetchedCount = calls.length;
     let companions: ToolCallCompanionRow[] = [];
     let companionsSkipped = false;
-    const needsCompanions = calls.some(row => row.shape !== 'tool_call');
+    const needsCompanions = calls.some(row => row.shape === 'claude_cli');
     if (needsCompanions && deadline.remaining() > 500) {
       companions = await this.companionsFor(calls, deadline).catch((error) => {
         notes.push(this.failureMessage('Pairing calls with their results', error));
@@ -234,9 +231,9 @@ export class ToolCallSearchService {
       });
     } else if (needsCompanions) {
       companionsSkipped = true;
-      notes.push('Ran out of time before pairing calls with their results; some calls may show twice or without a result.');
+      notes.push('Ran out of time before pairing Claude calls with their results; some may show "no result recorded".');
     }
-    calls = this.sealed(this.deduplicated(calls, companions), companions);
+    calls = this.sealed(this.deduplicated(calls), companions);
     if (request.failedOnly) calls = calls.filter(row => this.outcomeOf(row, companions) === 'failed');
 
     const messageGroups = this.groupMessages(messagePage?.rows ?? []);
@@ -244,8 +241,8 @@ export class ToolCallSearchService {
     const shownGroups = messageGroups.slice(0, request.limit);
     const keys = [...new Set([...shownCalls.map(row => row.threadId), ...shownGroups.map(group => group.threadId)])];
     let threads = new Map<string, ThreadDescriptionRow>();
-    if (keys.length > 0 && deadline.remaining() > 300) {
-      threads = await this.repository.describeThreads(keys, Math.max(500, deadline.remaining())).catch((error) => {
+    if (keys.length > 0 && deadline.remaining() >= 500) {
+      threads = await this.repository.describeThreads(keys, deadline.remaining()).catch((error) => {
         notes.push(this.failureMessage('Loading conversation titles', error));
         return new Map<string, ThreadDescriptionRow>();
       });
@@ -256,15 +253,18 @@ export class ToolCallSearchService {
       notes.push(`Searched the newest ${ transcript.scanned.toLocaleString('en-US') } stored tool-call records and ${ chat.scanned.toLocaleString('en-US') } chat conversations within the time limit; older ones were not reached. Narrow with since/before, tool, agent or jobId to reach them.`);
     }
     if (messagePage?.scanCapped) notes.push('Message text was searched in the most recent messages and conversations only.');
+    // When rows were dropped after the SQL count (duplicates, the wallet check, failed-only pairing), the SQL count
+    // over-states; then report what was actually kept, as a lower bound.
     const removed = fetchedCount - calls.length;
-    const callTotal = Math.max(calls.length, transcript.matchTotal + chat.matchTotal - removed);
+    const callTotal = removed > 0 ? calls.length : Math.max(calls.length, transcript.matchTotal + chat.matchTotal);
     return {
       ok:     true,
       result: {
         request,
         calls:              shownCalls.map(row => this.hit(row, companions, threads)),
         callTotal,
-        callTotalIsMinimum: transcript.fetchCapped || chat.fetchCapped || !complete || companionsSkipped || transcript.failed || chat.failed,
+        callTotalIsMinimum: transcript.fetchCapped || chat.fetchCapped || !complete || companionsSkipped || transcript.failed || chat.failed
+          || (removed > 0 && transcript.matchTotal + chat.matchTotal > calls.length),
         conversations:      shownGroups.map(group => this.conversationHit(group, threads, scope.messageTerms?.length ?? 0)),
         conversationTotal:  messageGroups.length,
         conversationTotalIsMinimum: Boolean(messagePage?.capped || messagePage?.scanCapped),
@@ -326,7 +326,7 @@ export class ToolCallSearchService {
   }
 
   private async scope(request: ToolCallSearchRequest, notes: string[], deadline: SearchDeadline): Promise<ToolCallSearchScope> {
-    const timeoutMs = Math.max(500, this.statementBudget(deadline));
+    const timeoutMs = Math.min(deadline.remaining(), Math.max(500, this.statementBudget(deadline)));
     const [threadIds, excluded] = await Promise.all([
       request.conversationId ? this.repository.resolveConversation(request.conversationId, timeoutMs) : Promise.resolve(undefined),
       request.excludeConversationIds.length ? this.repository.resolveDescendants(request.excludeConversationIds, timeoutMs) : Promise.resolve(undefined),
@@ -354,69 +354,35 @@ export class ToolCallSearchService {
     return request.query ? [request.query.toLowerCase()] : [];
   }
 
-  /**
-   * Canonical tool_call rows and Claude results for cli/llm fallback calls
-   * (bounded by their threads and earliest time), and transcript twins of
-   * chat rows (same threads, a window around their times).
-   */
+  /** The tool_result blocks of the Claude cli calls, each looked up around its own time. */
   private companionsFor(calls: ToolCallRow[], deadline: SearchDeadline): Promise<ToolCallCompanionRow[]> {
-    const fallback = calls.filter(row => (row.shape === 'claude_cli' || row.shape === 'codex_cli' || row.shape === 'llm_call') && row.callId);
-    const chat = calls.filter(row => row.shape === 'chat');
-    const times = (rows: ToolCallRow[]) => rows.map(row => (row.at ? Date.parse(row.at) : Number.NaN)).filter(Number.isFinite);
-    const fallbackTimes = times(fallback);
-    const chatTimes = times(chat);
-    const window = this.options.chatTwinWindowMs;
-    return this.repository.findCompanions(
-      {
-        threadIds:      fallback.map(row => row.threadId),
-        callIds:        fallback.map(row => row.callId as string),
-        scopedSuffixes: fallback.map(row => this.scopedSuffix(row.callId as string)),
-        since:          fallbackTimes.length ? new Date(Math.min(...fallbackTimes) - 60_000) : undefined,
-      },
-      {
-        threadIds: chat.map(row => row.threadId),
-        callIds:   chat.map(row => this.transcriptIdOfChat(row.callId)).filter((id): id is string => Boolean(id)),
-        from:      chatTimes.length ? new Date(Math.min(...chatTimes) - window) : undefined,
-        to:        chatTimes.length ? new Date(Math.max(...chatTimes) + window) : undefined,
-      },
-      Math.max(500, deadline.remaining() - 500),
-    );
+    const claude = calls
+      .filter(row => row.shape === 'claude_cli' && row.callId)
+      .map(row => ({ threadId: row.threadId, callId: row.callId as string, at: row.at }));
+    return this.repository.findClaudeResults(claude, Math.min(deadline.remaining(), 6_000));
   }
 
   /**
-   * Keeps one record per call. tool_call rows win; a cli/llm row is dropped
-   * when a tool_call row records the same call id (exact or scoped suffix); a
-   * Codex started item is dropped when its completed item is present; a chat
-   * row is dropped when its thread has a transcript tool_call of the same tool
-   * (same arguments when both are known) within the twin window.
+   * Keeps one record per call. The search statements already drop cli/llm
+   * rows that have a canonical tool_call row and chat rows the transcript
+   * records; here a Codex started item is dropped when its completed item is
+   * present, a fallback row whose id a shown tool_call row carries is dropped,
+   * and repeated rows of the same call collapse.
    */
-  private deduplicated(calls: ToolCallRow[], companions: ToolCallCompanionRow[]): ToolCallRow[] {
+  private deduplicated(calls: ToolCallRow[]): ToolCallRow[] {
     const recordedIds = new Map<string, string[]>();
-    const addId = (threadId: string, id: string) => recordedIds.set(threadId, [...(recordedIds.get(threadId) ?? []), id]);
-    for (const companion of companions.filter(row => row.kind === 'tool_call' && row.callId)) addId(companion.threadId, companion.callId);
-    for (const row of calls.filter(call => call.shape === 'tool_call' && call.callId)) addId(row.threadId, row.callId as string);
+    for (const row of calls.filter(call => call.shape === 'tool_call' && call.callId)) {
+      recordedIds.set(row.threadId, [...(recordedIds.get(row.threadId) ?? []), row.callId as string]);
+    }
     const hasToolCallRow = (row: ToolCallRow) => {
       if (!row.callId) return false;
       const suffix = `-${ this.scopedSuffix(row.callId) }`;
       return (recordedIds.get(row.threadId) ?? []).some(id => id === row.callId || id.endsWith(suffix));
     };
-    const twins = [
-      ...companions.filter(row => row.kind === 'chat_twin').map(row => ({ threadId: row.threadId, toolName: row.toolName, argsText: row.argsText, at: row.at })),
-      ...calls.filter(row => row.shape === 'tool_call').map(row => ({ threadId: row.threadId, toolName: row.toolName, argsText: row.argsText, at: row.at })),
-    ];
-    const transcriptIds = new Set([
-      ...companions.filter(row => row.kind === 'chat_twin' && row.callId).map(row => row.callId),
-      ...calls.filter(row => row.shape === 'tool_call' && row.callId).map(row => row.callId as string),
-    ]);
-    const hasTranscriptTwin = (row: ToolCallRow) => transcriptIds.has(this.transcriptIdOfChat(row.callId) ?? '\u0000') || twins.some(twin => twin.threadId === row.threadId
-      && (twin.toolName ?? '').toLowerCase() === (row.toolName ?? '').toLowerCase()
-      && Math.abs(Date.parse(twin.at ?? '') - Date.parse(row.at ?? '')) <= this.options.chatTwinWindowMs
-      && (!twin.argsText || !row.argsText || this.sameArgs(twin.argsText, row.argsText)));
     const completedCodex = new Set(calls.filter(row => row.shape === 'codex_cli' && row.hasResult).map(row => `${ row.threadId }\u0000${ row.callId }`));
     const seen = new Set<string>();
     return calls.filter((row) => {
       if ((row.shape === 'claude_cli' || row.shape === 'codex_cli' || row.shape === 'llm_call') && hasToolCallRow(row)) return false;
-      if (row.shape === 'chat' && hasTranscriptTwin(row)) return false;
       if (row.shape === 'codex_cli' && !row.hasResult && completedCodex.has(`${ row.threadId }\u0000${ row.callId }`)) return false;
       if (!row.callId) return true;
       const key = `${ row.shape }\u0000${ row.threadId }\u0000${ row.callId }`;
@@ -530,28 +496,8 @@ export class ToolCallSearchService {
     return [...rows].sort((a, b) => at(b) - at(a) || b.rowId.localeCompare(a.rowId));
   }
 
-  /** Same arguments when both parse to the same JSON, or their text matches. */
-  private sameArgs(a: string, b: string): boolean {
-    const normal = (text: string) => {
-      try { return JSON.stringify(this.sortedKeys(JSON.parse(text))) } catch { return text.trim() }
-    };
-    return normal(a) === normal(b);
-  }
 
-  private sortedKeys(value: unknown): unknown {
-    if (Array.isArray(value)) return value.map(item => this.sortedKeys(item));
-    if (value && typeof value === 'object') {
-      const record = value as Record<string, unknown>;
-      return Object.fromEntries(Object.keys(record).sort().map(key => [key, this.sortedKeys(record[key])]));
-    }
-    return value;
-  }
 
-  /** Chat tab tool rows store the transcript's call id with a `tool_` prefix. */
-  private transcriptIdOfChat(callId: string | null): string | null {
-    if (!callId) return null;
-    return callId.startsWith('tool_') ? callId.slice('tool_'.length) : callId;
-  }
 
   /** The id form ProviderToolTranscriptSink appends to scoped tool_call ids. */
   private scopedSuffix(callId: string): string {

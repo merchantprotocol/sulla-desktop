@@ -80,7 +80,7 @@ export class ToolCallSearchFormatter {
 
   private where(thread: ToolCallThreadInfo): string {
     const worker = thread.jobId || thread.jobLabel
-      ? ` · worker ${ thread.jobLabel ? `"${ thread.jobLabel }"` : '' }${ thread.agentId ? ` (agent ${ thread.agentId })` : '' }${ thread.jobId ? ` job ${ thread.jobId }` : '' }`
+      ? ` · worker${ thread.jobLabel ? ` "${ thread.jobLabel }"` : '' }${ thread.agentId ? ` (agent ${ thread.agentId })` : '' }${ thread.jobId ? ` job ${ thread.jobId }` : '' }`
       : thread.agentId ? ` · agent ${ thread.agentId }` : '';
     const conversation = thread.conversationId && thread.conversationId !== thread.threadId ? ` (conversation ${ thread.conversationId })` : '';
     const count = thread.messageCount > 0 ? ` · ${ thread.messageCount } msgs` : '';

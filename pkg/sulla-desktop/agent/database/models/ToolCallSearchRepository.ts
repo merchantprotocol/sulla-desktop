@@ -81,9 +81,9 @@ export interface ToolCallSearchPage {
   exhausted:   boolean;
 }
 
-/** A follow-up fact about candidate calls: a canonical tool_call row, a Claude result block, or a transcript twin of a chat row. */
+/** The tool_result block paired with a Claude cli call. */
 export interface ToolCallCompanionRow {
-  kind:         'tool_call' | 'claude_result' | 'chat_twin';
+  kind:         'claude_result';
   threadId:     string;
   callId:       string;
   toolName:     string | null;
@@ -244,6 +244,7 @@ export class ToolCallSearchRepository {
     const llmChunk = p.add(llmRows);
     const from = (key: ToolCallScanKey | null | undefined) => this.keyset(key, p, 'COALESCE(event_at, ingested_at)', 'id', 'bigint');
     const filters = (alias: string) => `${ this.callFilters(scope, p, alias) } AND ${ this.walletIdSeal(alias) }`;
+    const fallbackFilters = (alias: string) => `${ filters(alias) } AND ${ this.noToolCallRow(alias) }`;
 
     const rows = await this.read<RawCallRow>(`
       WITH tc_scan AS (
@@ -324,9 +325,9 @@ export class ToolCallSearchRepository {
       LEFT JOIN (
         (${ this.project('tc', argsCap, resultCap, fetch, filters) })
         UNION ALL
-        (${ this.project('cli', argsCap, resultCap, fetch, filters) })
+        (${ this.project('cli', argsCap, resultCap, fetch, fallbackFilters) })
         UNION ALL
-        (${ this.project('llm', argsCap, resultCap, fetch, filters) })
+        (${ this.project('llm', argsCap, resultCap, fetch, fallbackFilters) })
       ) u ON TRUE
     `, p.values, options.timeoutMs);
 
@@ -362,18 +363,19 @@ export class ToolCallSearchRepository {
     const from = this.keyset(options.cursor, p, 'ch.last_active_at', 'ch.id', 'text');
     const conversationCap = p.add(conversations);
     const perConversation = p.add(this.limits.chatRowsPerConversation);
-    const filters = (alias: string) => `${ this.callFilters(scope, p, alias) } AND ${ this.walletIdSeal(alias) }`;
+    const filters = (alias: string) => `${ this.callFilters(scope, p, alias) } AND ${ this.walletIdSeal(alias) } AND ${ this.noTranscriptTwin(alias) }`;
 
     const rows = await this.read<RawCallRow>(`
       WITH chat_scan AS (
-        SELECT ch.id, ch.thread_id, ch.agent_id, ch.last_active_at AS at
+        SELECT ch.id, ch.thread_id, ch.agent_id, ch.last_active_at AS at,
+               COALESCE(ch.thread_state->'thread'->>'backendThreadId', ch.thread_id, ch.id) AS transcript_thread
         FROM conversation_history ch
         WHERE ch.last_active_at IS NOT NULL AND ch.deleted_at IS NULL ${ conversationScope } ${ from }
         ORDER BY ch.last_active_at DESC, ch.id DESC
         LIMIT ${ conversationCap }::int
       ),
       chat_keys AS (
-        SELECT c.id AS conversation_id, COALESCE(c.thread_id, c.id) AS thread_id, c.agent_id, k.id AS message_id
+        SELECT c.id AS conversation_id, COALESCE(c.thread_id, c.id) AS thread_id, c.transcript_thread, c.agent_id, k.id AS message_id
         FROM chat_scan c
         CROSS JOIN LATERAL (
           SELECT m.id FROM conversation_messages m
@@ -383,7 +385,7 @@ export class ToolCallSearchRepository {
         ) k
       ),
       chat_rows AS (
-        SELECT k.conversation_id, k.thread_id, k.agent_id, m.id, m.created_at AS at, m.tool_name, m.tool_call_id, m.tool_result, m.content,
+        SELECT k.conversation_id, k.thread_id, k.transcript_thread, k.agent_id, m.id, m.created_at AS at, m.tool_name, m.tool_call_id, m.tool_result, m.content,
                call.value AS call_json
         FROM chat_keys k
         JOIN conversation_messages m ON m.id = k.message_id
@@ -402,7 +404,7 @@ export class ToolCallSearchRepository {
         ) call ON TRUE
       ),
       chat AS (
-        SELECT 'chat'::text AS shape, r.id::text AS row_id, r.thread_id, r.conversation_id, NULL::text AS job_id, r.agent_id,
+        SELECT 'chat'::text AS shape, r.id::text AS row_id, r.thread_id, r.transcript_thread, r.conversation_id, NULL::text AS job_id, r.agent_id,
                NULL::text AS provider, r.at, r.tool_name, r.tool_call_id AS call_id,
                COALESCE(r.call_json->'arguments', r.call_json->'function'->'arguments', r.call_json->'input', r.call_json->'args') AS args_json,
                CASE WHEN jsonb_typeof(r.tool_result) = 'object'
@@ -424,73 +426,44 @@ export class ToolCallSearchRepository {
   }
 
   /**
-   * Follow-up facts for candidate calls. For cli/llm fallback calls: the
-   * canonical tool_call rows that already record them (CLI providers log each
-   * finished call as a tool_call row with a scoped id ending in `-<raw id>`)
-   * and Claude tool_result blocks. For chat rows: transcript tool_call rows
-   * near the same time, in the same thread or carrying the chat row's call id
-   * (chat tab tool rows store `tool_<transcript call id>` under a different
-   * thread id; older rows are matched by tool name, arguments and time).
+   * The tool_result block for each Claude cli call (same thread, from the
+   * call to two hours after it), looked up per call on the (thread_id,
+   * event_type, time) index. Duplicates and wallet calls are already removed
+   * inside the search statements.
    */
-  async findCompanions(
-    fallback: { threadIds: readonly string[]; callIds: readonly string[]; scopedSuffixes: readonly string[]; since?: Date },
-    chat: { threadIds: readonly string[]; callIds?: readonly string[]; from?: Date; to?: Date },
+  async findClaudeResults(
+    calls: ReadonlyArray<{ threadId: string; callId: string; at: string | null }>,
     timeoutMs?: number,
   ): Promise<ToolCallCompanionRow[]> {
-    const fallbackThreads = this.idSet(fallback.threadIds);
-    const chatThreads = this.idSet(chat.threadIds);
-    if (fallbackThreads.length === 0 && chatThreads.length === 0 && !(chat.callIds?.length)) return [];
+    const wanted = calls.filter(row => row.at && row.callId).slice(0, this.limits.fetchRows);
+    if (wanted.length === 0) return [];
     const p = new SqlParameterList();
-    const threadParam = p.add(fallbackThreads);
-    const idParam = p.add(this.idSet(fallback.callIds, 1_000));
-    const suffixParam = p.add(fallback.scopedSuffixes.slice(0, 1_000).map(suffix => `%-${ this.escapeLike(suffix) }`));
-    const since = p.add((fallback.since ?? new Date(0)).toISOString());
-    const chatThreadParam = p.add(chatThreads);
-    const chatIdParam = p.add(this.idSet(chat.callIds ?? [], 1_000));
-    const chatFrom = p.add((chat.from ?? new Date(0)).toISOString());
-    const chatTo = p.add((chat.to ?? new Date()).toISOString());
+    const threads = p.add(wanted.map(row => row.threadId));
+    const ids = p.add(wanted.map(row => row.callId));
+    const times = p.add(wanted.map(row => row.at));
     const resultCap = p.add(this.limits.resultChars);
-    const argsCap = p.add(this.limits.argsChars);
-    const cap = p.add(this.limits.fetchRows * 20);
-    const rows = await this.read<{
-      kind: ToolCallCompanionRow['kind']; thread_id: string; call_id: string | null; tool_name: string | null; args_text: string | null;
-      at: Date | string | null; result_text: string | null; result_len: number | string | null; is_error: boolean | null;
-    }>(`
-      (SELECT 'tool_call'::text AS kind, thread_id, raw_event->>'toolCallId' AS call_id, NULL::text AS tool_name, NULL::text AS args_text,
-              COALESCE(event_at, ingested_at) AS at, NULL::text AS result_text, 0 AS result_len, NULL::boolean AS is_error
-       FROM agent_transcript_messages
-       WHERE thread_id = ANY(${ threadParam }::text[]) AND event_type = 'tool_call'
-         AND COALESCE(event_at, ingested_at) >= ${ since }::timestamptz
-         AND (raw_event->>'toolCallId' = ANY(${ idParam }::text[]) OR raw_event->>'toolCallId' LIKE ANY(${ suffixParam }::text[]))
-       LIMIT ${ cap }::int)
-      UNION ALL
-      (SELECT 'claude_result'::text, r.thread_id, block.value->>'tool_use_id', NULL::text, NULL::text, COALESCE(r.event_at, r.ingested_at),
-              left(${ this.textOf("block.value->'content'") }, ${ resultCap }::int), length(${ this.textOf("block.value->'content'") }),
-              (block.value->>'is_error') = 'true'
-       FROM agent_transcript_messages r
-       CROSS JOIN LATERAL jsonb_array_elements(
-         CASE WHEN jsonb_typeof(r.raw_event->'event'->'message'->'content') = 'array' THEN r.raw_event->'event'->'message'->'content' ELSE '[]'::jsonb END
-       ) AS block(value)
-       WHERE r.thread_id = ANY(${ threadParam }::text[]) AND r.event_type = 'cli_event'
-         AND COALESCE(r.event_at, r.ingested_at) >= ${ since }::timestamptz
-         AND r.raw_event->'event'->>'type' = 'user' AND block.value->>'type' = 'tool_result'
-         AND block.value->>'tool_use_id' = ANY(${ idParam }::text[])
-       LIMIT ${ cap }::int)
-      UNION ALL
-      (SELECT 'chat_twin'::text, thread_id, raw_event->>'toolCallId', raw_event->>'toolName', left((raw_event->'args')::text, ${ argsCap }::int),
-              COALESCE(event_at, ingested_at), NULL::text, 0, NULL::boolean
-       FROM agent_transcript_messages
-       WHERE event_type = 'tool_call'
-         AND COALESCE(event_at, ingested_at) BETWEEN ${ chatFrom }::timestamptz AND ${ chatTo }::timestamptz
-         AND (thread_id = ANY(${ chatThreadParam }::text[]) OR raw_event->>'toolCallId' = ANY(${ chatIdParam }::text[]))
-       LIMIT ${ cap }::int)
+    const rows = await this.read<{ thread_id: string; call_id: string; at: Date | string | null; result_text: string | null; result_len: number | string | null; is_error: boolean | null }>(`
+      SELECT c.thread_id, c.call_id, r.at, left(r.content, ${ resultCap }::int) AS result_text, length(r.content) AS result_len, r.is_error
+      FROM unnest(${ threads }::text[], ${ ids }::text[], ${ times }::timestamptz[]) AS c(thread_id, call_id, at)
+      CROSS JOIN LATERAL (
+        SELECT COALESCE(m.event_at, m.ingested_at) AS at, ${ this.textOf("block.value->'content'") } AS content, (block.value->>'is_error') = 'true' AS is_error
+        FROM agent_transcript_messages m
+        CROSS JOIN LATERAL jsonb_array_elements(
+          CASE WHEN jsonb_typeof(m.raw_event->'event'->'message'->'content') = 'array' THEN m.raw_event->'event'->'message'->'content' ELSE '[]'::jsonb END
+        ) AS block(value)
+        WHERE m.thread_id = c.thread_id AND m.event_type = 'cli_event'
+          AND COALESCE(m.event_at, m.ingested_at) BETWEEN c.at AND c.at + interval '2 hours'
+          AND m.raw_event->'event'->>'type' = 'user' AND block.value->>'type' = 'tool_result' AND block.value->>'tool_use_id' = c.call_id
+        ORDER BY COALESCE(m.event_at, m.ingested_at) ASC
+        LIMIT 1
+      ) r
     `, p.values, timeoutMs);
     return rows.map(row => ({
-      kind:         row.kind,
+      kind:         'claude_result' as const,
       threadId:     row.thread_id,
-      callId:       row.call_id ?? '',
-      toolName:     row.tool_name,
-      argsText:     row.args_text,
+      callId:       row.call_id,
+      toolName:     null,
+      argsText:     null,
       at:           this.iso(row.at),
       resultText:   row.result_text,
       resultLength: Number(row.result_len ?? 0),
@@ -795,9 +768,52 @@ export class ToolCallSearchRepository {
   }
 
   /**
+   * A cli/llm fallback call that already has its canonical tool_call row in
+   * the same thread (exact id, or the scoped `-<id>` form CLI providers log),
+   * looked up from shortly before the call to two hours after it.
+   */
+  private noToolCallRow(alias: string): string {
+    return `NOT EXISTS (
+      SELECT 1 FROM agent_transcript_messages tc
+      WHERE tc.thread_id = ${ alias }.thread_id AND tc.event_type = 'tool_call' AND ${ alias }.call_id IS NOT NULL
+        AND COALESCE(tc.event_at, tc.ingested_at) BETWEEN ${ alias }.at - interval '1 minute' AND ${ alias }.at + interval '2 hours'
+        AND (tc.raw_event->>'toolCallId' = ${ alias }.call_id
+             OR right(tc.raw_event->>'toolCallId', length(${ alias }.call_id) + 1) = '-' || regexp_replace(${ alias }.call_id, '[^A-Za-z0-9_.-]', '-', 'g')))`;
+  }
+
+  /**
+   * A chat-store tool row that the transcript already records: a tool_call row
+   * in the conversation's transcript thread (conversation_history
+   * backendThreadId, else its thread id) within two minutes, carrying the chat
+   * row's call id (chat tab rows store `tool_<transcript call id>`) or the
+   * same tool name.
+   */
+  private noTranscriptTwin(alias: string): string {
+    return `NOT EXISTS (
+      SELECT 1 FROM agent_transcript_messages tw
+      WHERE tw.thread_id IN (${ alias }.transcript_thread, ${ alias }.thread_id) AND tw.event_type = 'tool_call'
+        AND COALESCE(tw.event_at, tw.ingested_at) BETWEEN ${ alias }.at - interval '2 minutes' AND ${ alias }.at + interval '2 minutes'
+        AND (tw.raw_event->>'toolCallId' = regexp_replace(COALESCE(${ alias }.call_id, ''), '^tool_', '')
+             OR lower(tw.raw_event->>'toolName') = lower(${ alias }.tool_name)))`;
+  }
+
+  /** A Claude tool_use whose tool_result block (same thread, within two hours) has is_error = true. */
+  private claudeErrorResult(alias: string): string {
+    return `EXISTS (
+      SELECT 1 FROM agent_transcript_messages cr
+      CROSS JOIN LATERAL jsonb_array_elements(
+        CASE WHEN jsonb_typeof(cr.raw_event->'event'->'message'->'content') = 'array' THEN cr.raw_event->'event'->'message'->'content' ELSE '[]'::jsonb END
+      ) AS block(value)
+      WHERE cr.thread_id = ${ alias }.thread_id AND cr.event_type = 'cli_event'
+        AND COALESCE(cr.event_at, cr.ingested_at) BETWEEN ${ alias }.at AND ${ alias }.at + interval '2 hours'
+        AND cr.raw_event->'event'->>'type' = 'user' AND block.value->>'type' = 'tool_result'
+        AND block.value->>'tool_use_id' = ${ alias }.call_id AND (block.value->>'is_error') = 'true')`;
+  }
+
+  /**
    * Excludes a call whose id is one of its thread's saved wallet call ids,
    * exactly or as the `-<id>` suffix ProviderToolTranscriptSink gives scoped
-   * ids (characters outside [A-Za-z0-9_.-] become '-').
+   * ids (characters outside [A-Za-z0-9_.-] become '-'), in either direction.
    */
   private walletIdSeal(alias: string): string {
     return `NOT EXISTS (
@@ -805,7 +821,8 @@ export class ToolCallSearchRepository {
       CROSS JOIN LATERAL unnest(wc.wallet_call_ids) AS w(id)
       WHERE wc.thread_id = ${ alias }.thread_id AND ${ alias }.call_id IS NOT NULL
         AND (${ alias }.call_id = w.id
-             OR right(${ alias }.call_id, length(w.id) + 1) = '-' || regexp_replace(w.id, '[^A-Za-z0-9_.-]', '-', 'g')))`;
+             OR right(${ alias }.call_id, length(w.id) + 1) = '-' || regexp_replace(w.id, '[^A-Za-z0-9_.-]', '-', 'g')
+             OR right(w.id, length(${ alias }.call_id) + 1) = '-' || ${ alias }.call_id))`;
   }
 
   /** Chat conversations in scope, by conversation_history columns (indexed recency order). */
@@ -863,8 +880,8 @@ export class ToolCallSearchRepository {
       parts.push(scope.terms.map(term => this.termMatch(term, p, haystack)).join(' AND '));
     }
     if (scope.tool) parts.push(this.toolPredicate(scope.tool, p, alias));
-    // A Claude cli call's outcome is in a later tool_result block, paired in the service; it passes here and is filtered after pairing.
-    if (scope.failedOnly) parts.push(`(${ alias }.shape = 'claude_cli' OR ${ this.failedPredicate(`${ alias }.outcome`) })`);
+    // A Claude cli call's outcome is in a later tool_result block of the same thread.
+    if (scope.failedOnly) parts.push(`(${ this.failedPredicate(`${ alias }.outcome`) } OR (${ alias }.shape = 'claude_cli' AND ${ this.claudeErrorResult(alias) }))`);
     return parts.join(' AND ');
   }
 
