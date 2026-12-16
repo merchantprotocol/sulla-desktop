@@ -525,27 +525,6 @@
       },
       "reason": "pre-existing raw SQL outside a repository; move into app/Repositories; pre-existing procedural module; convert to a Service/Repository class"
     },
-    "pkg/sulla-desktop/agent/memory/V7SubjectMemory.ts": {
-      "rules": {
-        "mutable-state": 3,
-        "raw-sql": 7,
-        "procedural-module": 3
-      },
-      "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing raw SQL outside a repository; move into app/Repositories; pre-existing procedural module; convert to a Service/Repository class"
-    },
-    "pkg/sulla-desktop/agent/memory/V7SubjectMemoryTransfer.ts": {
-      "rules": {
-        "procedural-module": 2
-      },
-      "reason": "pre-existing procedural module; convert to a Service/Repository class"
-    },
-    "pkg/sulla-desktop/agent/memory/V7SubjectMemoryWriter.ts": {
-      "rules": {
-        "mutable-state": 4,
-        "raw-sql": 15
-      },
-      "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing raw SQL outside a repository; move into app/Repositories; pre-existing procedural module; convert to a Service/Repository class"
-    },
     "pkg/sulla-desktop/agent/memory/rankedRecall.ts": {
       "rules": {
         "mutable-state": 2
@@ -2516,19 +2495,6 @@
         "mutable-state": 2
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
-    },
-    "scripts/memory-seed-eval/pack-test.ts": {
-      "rules": {
-        "mutable-state": 1,
-        "raw-sql": 14
-      },
-      "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing raw SQL outside a repository; move into app/Repositories"
-    },
-    "scripts/memory-seed-eval/run.ts": {
-      "rules": {
-        "raw-sql": 3
-      },
-      "reason": "pre-existing raw SQL outside a repository; move into app/Repositories"
     },
     "scripts/release/lib.mjs": {
       "rules": {

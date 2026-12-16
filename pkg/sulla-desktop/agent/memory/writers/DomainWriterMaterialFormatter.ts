@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { buildV7MemoryTranscriptMessage } from '../../utils/v7MemoryTranscript';
+import { MemoryTranscriptBuilder } from '../../utils/MemoryTranscriptBuilder';
 import type { MemoryDomain } from '../writerInbox/MemoryDomainCatalog';
 import { TranscriptMaterialKey } from './TranscriptMaterialKey';
 import type { WriterMaterialMessage } from '../../app/Repositories/DomainWriterMaterialRepository';
@@ -20,12 +20,15 @@ export interface WriterRangeProvenance {
 
 /**
  * Turns persisted conversation_messages into the observer message a writer
- * reviews: a flattened plain-text transcript under the V7 observer framing
+ * reviews: a flattened plain-text transcript under the observer framing
  * ("here is a conversation to observe; record memory; take no action"),
  * followed by the exact provenance every write must carry.
  */
 export class DomainWriterMaterialFormatter {
-  constructor(private readonly maxCharsPerMessage = 4_000) {}
+  constructor(
+    private readonly maxCharsPerMessage = 4_000,
+    private readonly transcript = new MemoryTranscriptBuilder(),
+  ) {}
 
   /** True when the range holds no text worth a model call (only empty or tool-only rows). */
   isEmpty(messages: readonly WriterMaterialMessage[]): boolean {
@@ -37,7 +40,7 @@ export class DomainWriterMaterialFormatter {
       .map(message => ({ role: this.role(message), content: this.text(message), metadata: { source: message.source ?? undefined } }))
       .filter(message => message.content);
 
-    return buildV7MemoryTranscriptMessage(context, this.instruction(range));
+    return this.transcript.build(context, this.instruction(range));
   }
 
   private instruction(range: WriterRangeProvenance): string {
