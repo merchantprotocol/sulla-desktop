@@ -5,7 +5,14 @@ import type { QueryResult, QueryResultRow } from 'pg';
 import type { Database, Queryable } from '../db.js';
 
 export class PostgresVaultItemRepository {
+  private brokerCredentialSelectAttempts = 0;
+
   constructor(private readonly db: Database) {}
+
+  /** Returns the SELECT attempts issued by findBrokerCredential() on this instance. */
+  getBrokerCredentialSelectAttemptCount(): number {
+    return this.brokerCredentialSelectAttempts;
+  }
 
   findOwnedPersonalActive<T extends QueryResultRow = QueryResultRow>(values: unknown[], client: Queryable = this.db): Promise<QueryResult<T>> {
     return client.query<T>(`SELECT * FROM items WHERE id=$1 AND owner_user_id=$2 AND collection_id IS NULL AND deleted_at IS NULL`, values);
@@ -201,6 +208,7 @@ export class PostgresVaultItemRepository {
   }
 
   findBrokerCredential<T extends QueryResultRow = QueryResultRow>(values: unknown[], client: Queryable = this.db): Promise<QueryResult<T>> {
+    this.brokerCredentialSelectAttempts += 1;
     return client.query<T>(`SELECT i.id,i.owner_user_id,i.collection_id,i.ciphertext,i.encrypted_item_key,i.agent_policy,i.revision,
               c.org_id,om.role,cm.can_use_by_agents,
               EXISTS (SELECT 1 FROM group_members gm JOIN collection_group_members cgm ON cgm.group_id=gm.group_id
