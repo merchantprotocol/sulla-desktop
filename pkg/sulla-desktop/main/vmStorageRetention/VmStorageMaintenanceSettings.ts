@@ -26,6 +26,8 @@ export const VM_STORAGE_MAINTENANCE_SETTING_KEYS = {
   diagnosticLogsIntervalHours:     'storage.diagnosticLogs.intervalHours',
   applicationLogsMaxAgeDays:       'storage.diagnosticLogs.applicationMaxAgeDays',
   applicationLogsMaxMb:            'storage.diagnosticLogs.applicationMaxMb',
+  homeLeftoversEnabled:            'storage.homeLeftovers.enabled',
+  homeLeftoversMinIdleMinutes:     'storage.homeLeftovers.minIdleMinutes',
   pressureSampleIntervalSeconds:   'storage.pressure.sampleIntervalSeconds',
   pressureCooldownMinutes:         'storage.pressure.cooldownMinutes',
   pressureHysteresisGb:            'storage.pressure.hysteresisGb',
@@ -73,6 +75,9 @@ export interface VmStorageMaintenanceSettingValues {
   diagnosticLogsIntervalHours: number;
   applicationLogsMaxAgeDays: number;
   applicationLogsMaxMb: number;
+  /** Sulla-owned leftovers in the Mac home directory (~/Sites/sulla/.mdm-preview.*, ~/agent-job-*-download). */
+  homeLeftoversEnabled: boolean;
+  homeLeftoversMinIdleMinutes: number;
   pressureSampleIntervalSeconds: number;
   pressureCooldownMinutes: number;
   pressureHysteresisGb: number;
@@ -103,6 +108,7 @@ const NUMBER_RULES: Partial<Record<VmStorageMaintenanceSettingField, NumberRule>
   diagnosticLogsIntervalHours:  { min: 1, max: 24 * 7, integer: false },
   applicationLogsMaxAgeDays:    { min: 1, max: 365, integer: false },
   applicationLogsMaxMb:         { min: 16, max: 100 * 1024, integer: true },
+  homeLeftoversMinIdleMinutes:  { min: 5, max: 30 * 24 * 60, integer: true },
   pressureSampleIntervalSeconds: { min: 1, max: 60 * 60 - 1, integer: true },
   pressureCooldownMinutes:      { min: 1, max: 60 - 1, integer: true },
   pressureHysteresisGb:         { min: 0, max: 1024, integer: false },
@@ -138,6 +144,8 @@ export const VM_STORAGE_MAINTENANCE_DEFAULTS: Readonly<VmStorageMaintenanceSetti
   diagnosticLogsIntervalHours:  1,
   applicationLogsMaxAgeDays:    14,
   applicationLogsMaxMb:         512,
+  homeLeftoversEnabled:         true,
+  homeLeftoversMinIdleMinutes:  60,
   pressureSampleIntervalSeconds: 300,
   pressureCooldownMinutes:      15,
   pressureHysteresisGb:         2,
@@ -286,6 +294,9 @@ export class VmStorageMaintenanceSettings {
   get pressureHysteresisBytes(): number { return Math.round(this.values.pressureHysteresisGb * GIB_BYTES) }
   /** App-log expiry runs only while the master maintenance switch is on too. */
   get diagnosticLogsEnabled(): boolean { return this.values.maintenanceEnabled && this.values.diagnosticLogsEnabled }
+  /** Home-folder leftover cleanup runs only while the master maintenance switch is on too. */
+  get homeLeftoversEnabled(): boolean { return this.values.maintenanceEnabled && this.values.homeLeftoversEnabled }
+  get homeLeftoversMinIdleMs(): number { return this.values.homeLeftoversMinIdleMinutes * MINUTE_MS }
   get diagnosticLogsIntervalMs(): number { return Math.round(this.values.diagnosticLogsIntervalHours * HOUR_MS) }
 
   diagnosticLogBudgets(): VmDiagnosticLogBudgets {
