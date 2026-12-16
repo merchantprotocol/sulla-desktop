@@ -150,6 +150,7 @@ import { shouldShowVaultUnlockOverlay, useVaultUnlock } from '@pkg/composables/u
 import { restoreChatFromHistory } from '@pkg/pages/chat/services/historyRestore';
 import { OwnerChatNavigationHandler, type OwnerChatNavigationIpc } from '@pkg/pages/chat/decisions/OwnerChatNavigationHandler';
 import { ChatFilesRailBridge } from '@pkg/pages/chat/services/ChatFilesDrawerState';
+import { HostedTabRenameBridge } from '@pkg/pages/chat/services/HostedTabRenameBridge';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 const BrowserTab = lazyScreen(() => import('./BrowserTab.vue'), 'BrowserTab');
@@ -299,7 +300,8 @@ const internalTabObservers = new Map<string, ResizeObserver>();
 const crashedInternalTabIds = reactive(new Set<string>());
 function onInternalTabCrashed(_event: unknown, tabId: string) { crashedInternalTabIds.add(tabId); }
 function onInternalTabUpdated(_event: unknown, tabId: string, descriptor: BrowserTabDescriptor) {
-  if (descriptor?.id === tabId) updateTab(tabId, descriptor);
+  if (descriptor?.id !== tabId) return;
+  updateTab(tabId, HostedTabRenameBridge.ownerPatchForHostedUpdate(descriptor));
 }
 function onWorkspaceTabRequested(_event: unknown, request: WorkspaceTabRequest) {
   void openWorkspaceTab(request).catch(error => console.error('[AgentRouter] Could not open workspace tab', error));

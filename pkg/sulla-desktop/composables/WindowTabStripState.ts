@@ -6,16 +6,26 @@ import { reactive, type InjectionKey } from 'vue';
 
 import { isChatTabActivitySnapshot, type ChatTabActivitySnapshot } from '@pkg/shared/ChatTabActivity';
 import type { IpcRendererSubscriber } from '@pkg/utils/ipcRenderer';
+
 interface Request {
   id:       string;
   select:   (action: string) => void;
   onClosed: () => void;
 }
 
-/** Owns tab activity and menu reply routing for the life of one window shell. */
+type HoverRenameHandler = (tabId: string, title: string) => void;
+
+const MAX_HOVER_RENAME_ENTRIES = 8;
+
+type ReactiveActivityState = Omit<ChatTabActivitySnapshot, 'detail'>;
+
+/** Owns tab activity and menu/hover reply routing for the life of one window shell. */
 export class WindowTabStripState {
-  private readonly snapshots = reactive(new Map<string, ChatTabActivitySnapshot>());
+  private readonly snapshots = reactive(new Map<string, ReactiveActivityState>());
   private readonly running = reactive(new Set<string>());
+  /** Non-reactive store for volatile streaming statusLine detail so streaming ticks never re-layout tabs. */
+  private readonly details = new Map<string, string>();
+  private readonly hoverRenames = new Map<string, HoverRenameHandler>();
   private current?: Request;
   private connected = false;
 
@@ -31,6 +41,8 @@ export class WindowTabStripState {
     this.ipc.on('internal-tab-view:chat-running', this.onHostedActivity);
     this.ipc.on('tab-context-menu:selected', this.onSelected);
     this.ipc.on('tab-context-menu:closed', this.onClosed);
+    this.ipc.on('tab-hover:renamed', this.onHoverRenamed);
+    this.ipc.on('tab-hover:closed', this.onHoverClosed);
   }
 
   dispose(): void {
@@ -40,27 +52,56 @@ export class WindowTabStripState {
     this.ipc.removeListener('internal-tab-view:chat-running', this.onHostedActivity);
     this.ipc.removeListener('tab-context-menu:selected', this.onSelected);
     this.ipc.removeListener('tab-context-menu:closed', this.onClosed);
+    this.ipc.removeListener('tab-hover:renamed', this.onHoverRenamed);
+    this.ipc.removeListener('tab-hover:closed', this.onHoverClosed);
     if (this.current) this.close(this.current.id);
-    this.snapshots.clear();
-    this.running.clear();
+    this.clear();
   }
 
-  readActivity(tabId: string) {
-    const snapshot = this.snapshots.get(tabId);
+  clear(): void {
+    this.hoverRenames.clear();
+    this.snapshots.clear();
+    this.running.clear();
+    this.details.clear();
+  }
 
-    return { snapshot, working: this.running.has(tabId) || snapshot?.state === 'working', browserActivity: snapshot?.browserActivity };
+  readActivity(tabId: string): {
+    snapshot:        ChatTabActivitySnapshot | undefined;
+    working:         boolean;
+    browserActivity: ChatTabActivitySnapshot['browserActivity'];
+  } {
+    const base = this.snapshots.get(tabId);
+    // Reading the plain non-reactive `details` Map creates zero Vue reactive dependency, so
+    // streaming detail ticks never re-trigger tab layout while preserving ChatTabActivitySnapshot.
+    const detail = base ? this.details.get(tabId) : undefined;
+    const snapshot: ChatTabActivitySnapshot | undefined = base
+      ? (detail !== undefined ? { ...base, detail } : { ...base })
+      : undefined;
+
+    return { snapshot, working: this.running.has(tabId) || base?.state === 'working', browserActivity: base?.browserActivity };
+  }
+
+  /** Read volatile streaming status detail on demand without creating a Vue reactive dependency. */
+  readStatusDetail(tabId: string): string {
+    return this.details.get(tabId) ?? '';
   }
 
   setSnapshot(tabId: string, activity: ChatTabActivitySnapshot): void {
+    if (activity.detail) this.details.set(tabId, activity.detail);
+    else this.details.delete(tabId);
     const previous = this.snapshots.get(tabId);
 
-    if (previous?.state !== activity.state || previous?.detail !== activity.detail || previous?.browserActivity !== activity.browserActivity) {
-      this.snapshots.set(tabId, activity);
+    if (previous?.state !== activity.state || previous?.browserActivity !== activity.browserActivity) {
+      this.snapshots.set(tabId, {
+        state:           activity.state,
+        browserActivity: activity.browserActivity,
+      });
     }
   }
 
   clearSnapshot(tabId: string): void {
     this.snapshots.delete(tabId);
+    this.details.delete(tabId);
   }
 
   open(request: Request): void {
@@ -84,6 +125,35 @@ export class WindowTabStripState {
     this.take(id);
   }
 
+  registerHoverRename(id: string, rename: HoverRenameHandler): void {
+    if (!id) return;
+    this.hoverRenames.delete(id);
+    this.hoverRenames.set(id, rename);
+    while (this.hoverRenames.size > MAX_HOVER_RENAME_ENTRIES) {
+      const oldest = this.hoverRenames.keys().next().value;
+
+      if (oldest === undefined) break;
+      this.hoverRenames.delete(oldest);
+    }
+  }
+
+  unregisterHoverRename(id: string): void {
+    this.hoverRenames.delete(id);
+  }
+
+  clearHoverRename(id: string): void {
+    this.unregisterHoverRename(id);
+  }
+
+  consumeHoverRename(id: string, tabId: string, title: string): boolean {
+    const rename = this.hoverRenames.get(id);
+
+    if (!rename) return false;
+    this.hoverRenames.delete(id);
+    rename(tabId, title);
+    return true;
+  }
+
   private readonly onLocalRunning = (event: Event): void => {
     const { tabId, running, activity } = (event as CustomEvent<{ tabId?: string; running?: boolean; activity?: ChatTabActivitySnapshot }>).detail ?? {};
 
@@ -102,6 +172,17 @@ export class WindowTabStripState {
 
   private readonly onClosed = (_event: unknown, id: string): void => {
     this.close(id);
+  };
+
+  private readonly onHoverRenamed = (_event: unknown, id: string, tabId: string, title: string): void => {
+    if (typeof id !== 'string' || typeof tabId !== 'string' || typeof title !== 'string') return;
+    this.consumeHoverRename(id, tabId, title);
+  };
+
+  private readonly onHoverClosed = (_event: unknown, payload: { id?: string } | string): void => {
+    const id = typeof payload === 'string' ? payload : payload?.id;
+
+    if (typeof id === 'string' && id) this.unregisterHoverRename(id);
   };
 
   private take(id: string): Request | undefined {
