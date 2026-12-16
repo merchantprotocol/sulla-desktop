@@ -62,7 +62,7 @@ it('allows a connected Google Antigravity subscription model as a shared default
   await flushPromises();
 
   const choice = wrapper.get('[aria-label="New chats model"]');
-  expect(choice.find('option[value="pin"]').element.disabled).toBe(false);
+  expect(choice.find<HTMLOptionElement>('option[value="pin"]').element.disabled).toBe(false);
   await choice.setValue('pin'); await flushPromises();
 
   expect(f.invoke).toHaveBeenCalledWith(MODEL_DEFAULTS_IPC.set, {
@@ -78,8 +78,8 @@ it('disables Heartbeat pinning when Google Antigravity is the only connected pro
   const wrapper = mount(DefaultsCard, { props: { state: modelState, now: Date.now() } });
   await flushPromises();
 
-  expect(wrapper.get('[aria-label="New chats model"]').find('option[value="pin"]').element.disabled).toBe(false);
-  expect(wrapper.get('[aria-label="Heartbeat model"]').find('option[value="pin"]').element.disabled).toBe(true);
+  expect(wrapper.get('[aria-label="New chats model"]').find<HTMLOptionElement>('option[value="pin"]').element.disabled).toBe(false);
+  expect(wrapper.get('[aria-label="Heartbeat model"]').find<HTMLOptionElement>('option[value="pin"]').element.disabled).toBe(true);
   wrapper.unmount();
 });
 
