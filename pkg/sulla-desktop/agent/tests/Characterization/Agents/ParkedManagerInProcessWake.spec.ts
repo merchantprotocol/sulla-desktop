@@ -114,6 +114,9 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
     (instance as any).readinessWaits = new Map();
     (instance as any).dispatchedRuns = new Set();
     (instance as any).activeCompletionConsumptions = new Map();
+    (instance as any).completionWakeFlights = new Map();
+    (instance as any).completionWakeSettlements = new Set();
+    (instance as any).messageWakeAttempts = new Map();
     // handleCompletionWake awaits automatic-execution readiness on this signal.
     (instance as any).recoveryAbort = new AbortController();
     (instance as any).runLocationResolver = { resolve: () => 'vm' };
@@ -197,12 +200,17 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
     vi.spyOn(GraphRegistry, 'getOrCreateAgentGraph').mockResolvedValue({ graph, state } as any);
     vi.spyOn(GraphRegistry, 'get').mockReturnValue({ graph, state } as any);
     const service = bareInstance();
+    // Only the delivery that owns the inbox claim may hand a failed result back,
+    // so claim it exactly as handleCompletionWake does before dispatching.
+    inbox.enqueueAgentCompletion('coding-manager', parentThread, completion);
+    const claimed = inbox.takeAgentCompletions('coding-manager', parentThread);
+    expect(claimed).toHaveLength(1);
     routeCompletionRetries(service);
 
     await (service as any).dispatchToAgent(
       'coding-manager', 'sulla-desktop', 'child finished', parentThread,
       undefined, 'coding-manager', 'system',
-      { source: 'sub_agent_completion', completionEntries: [completion] },
+      { source: 'sub_agent_completion', completionEntries: claimed },
     );
 
     await vi.waitFor(() => expect(graph.execute).toHaveBeenCalledTimes(2), { timeout: 2_000, interval: 10 });
