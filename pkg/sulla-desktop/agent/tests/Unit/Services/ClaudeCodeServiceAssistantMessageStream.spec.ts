@@ -297,3 +297,21 @@ describe('Claude Code 2.1.347 launch contract', () => {
     ]);
   });
 });
+
+describe('Claude Code launch inside the Sulla VM', () => {
+  // Story: Claude Code launched in the Sulla VM (which runs as root) is marked as sandboxed, so it accepts
+  //        --dangerously-skip-permissions instead of exiting 1 — the memory writers' Claude calls depend on this
+  // Asked: 2026-12-16 · Source: Jonathon via coding-manager brief for PR #4043 ("memory writers must succeed")
+  // Catches: the guest launch command missing IS_SANDBOX=1, so every VM Claude run dies with "cannot be used with root/sudo"
+  it('sets IS_SANDBOX=1 in the guest launch command but not the container argv', () => {
+    const service = new ClaudeCodeService() as any;
+    const guest: string = service.buildSpawnArgs({
+      oauthToken: 'synthetic-token', apiKey: '', mcpConfigPath: null, disallowedTools: '', scopedSupport: false, pidFile: '/tmp/synthetic.pid',
+    }).join(' ');
+    expect(guest).toMatch(/(^|\s)IS_SANDBOX=1(\s|$)/);
+    expect(guest).toContain('--dangerously-skip-permissions');
+
+    const container = service.buildProviderCommand({ mcpConfigPath: null, disallowedTools: '', scopedSupport: false });
+    expect(JSON.stringify([container.args, container.env])).not.toContain('IS_SANDBOX');
+  });
+});

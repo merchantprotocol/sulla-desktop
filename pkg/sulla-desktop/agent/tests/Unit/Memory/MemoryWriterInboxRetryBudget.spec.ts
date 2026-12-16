@@ -67,9 +67,16 @@ class SyntheticBookmarks implements WriterBookmarkStore {
 class FlakyGraph implements DomainWriterGraphRunner {
   readonly requests: DomainWriterRunRequest[] = [];
   failNext = 0;
+  /** Fails every run whose message contains this text (a thread that can never be reviewed). */
+  failWhenMessageHas: string | null = null;
 
   async run(request: DomainWriterRunRequest): Promise<DomainWriterRunResult> {
     this.requests.push(request);
+    if (this.failWhenMessageHas && request.userMessage.includes(this.failWhenMessageHas)) {
+      const error = new Error('synthetic permanent provider error');
+      error.name = 'SyntheticProviderError';
+      throw error;
+    }
     if (this.failNext > 0) {
       this.failNext--;
       const error = new Error('synthetic transient provider error');
@@ -100,24 +107,26 @@ describe('memory writer inbox retry budget', { timeout: 60_000 }, () => {
   });
 
   async function row(threadId: string) {
-    const rows = (await db.query<any>(`SELECT attempts, postpone_count, claimed_batch_id, not_before, not_before > now() AS delayed
+    const rows = (await db.query<any>(`SELECT attempts, postpone_count, claimed_batch_id, not_before, not_before > now() AS delayed,
+        EXTRACT(EPOCH FROM (not_before - now())) AS delay_seconds
       FROM memory_writer_inbox WHERE domain = $1 AND thread_id = $2`, [DOMAIN, threadId])).rows;
     return rows[0] ?? null;
   }
 
-  function harness() {
+  function harness(backoff: { backoffMs: number; maxBackoffMs: number } = { backoffMs: 1, maxBackoffMs: 1 }) {
     let batch = 0;
     let clock = 1_000_000;
     const inbox = new MemoryWriterInboxService(repository, new MemoryWriterInboxWakeHub(new InertTimers(), Date.now, silent),
       { settleMs: 0, maxAttempts: 2, maxFailedAttempts: 5 }, silent, { every: () => null, cancel: () => undefined }, 'owner-spec', () => `batch-${ ++batch }`);
     const material = new SyntheticMaterial();
     const graph = new FlakyGraph();
+    const bookmarks = new SyntheticBookmarks();
     const session = new DomainWriterSession(DOMAIN, 1, { lastPromptTokens: async() => 1_000 }, { drop: async() => undefined },
       { contextWindowTokens: 100_000, resetRatio: 0.75 }, () => clock, silent);
-    const writer = new DomainMemoryWriter(DOMAIN, session, 'synthetic prompt', ['exec'], inbox, material, new SyntheticBookmarks(), graph,
+    const writer = new DomainMemoryWriter(DOMAIN, session, 'synthetic prompt', ['exec'], inbox, material, bookmarks, graph,
       new DomainWriterMaterialFormatter(), new InertTimers(),
       // The no-material delay is long enough that one drain pass never re-claims the row it just postponed.
-      { noMaterialBackoffMs: 50, noMaterialMaxBackoffMs: 50, noMaterialMaxPostpones: 1_000, backoffMs: 1, maxBackoffMs: 1 }, silent, () => clock,
+      { noMaterialBackoffMs: 50, noMaterialMaxBackoffMs: 50, noMaterialMaxPostpones: 1_000, ...backoff }, silent, () => clock,
       { isEnabled: async() => true }, new DomainMemoryWriteLedger());
     writer.start();
 
@@ -129,7 +138,7 @@ describe('memory writer inbox retry budget', { timeout: 60_000 }, () => {
       await writer.idle();
     };
 
-    return { inbox, material, graph, writer, pass };
+    return { inbox, material, graph, writer, pass, bookmarks };
   }
 
   // risk: data accuracy — a turn's memory silently deleted unreviewed
@@ -215,5 +224,124 @@ describe('memory writer inbox retry budget', { timeout: 60_000 }, () => {
 
     const next = await h.inbox.claimBatch(DOMAIN);
     expect(next?.threadIds).toEqual(['bumped-thread']); // eligible now; the quiet row is still postponed
+  });
+
+  // risk: availability / data accuracy — a dead model launching one CLI per queued thread, and threads marked done unreviewed
+  // Story: A writer whose first model run fails stops the batch: one run launched, the failed thread handed back,
+  //        every other thread returned unreviewed after the backoff, nothing acked or bookmarked
+  // Asked: 2026-12-16 · Source: Jonathon via coding-manager brief for PR #4043 ("must back off, not re-launch 8 CLIs, must not mark work done")
+  // Catches: the loop reviewing every thread after a failure (N doomed CLI launches), or acking the rest as reviewed
+  it('launches one model run when the first thread fails and returns the rest unreviewed with the backoff', async() => {
+    const h = harness({ backoffMs: 60_000, maxBackoffMs: 600_000 });
+    const ids = ['t-1', 't-2', 't-3', 't-4'];
+    for (const id of ids) {
+      h.material.addTurn(id, `synthetic: turn for ${ id }`);
+      await h.inbox.notify(id);
+    }
+    h.graph.failNext = 100;
+    await h.pass();
+
+    expect(h.graph.requests).toHaveLength(1);
+    const rows = await Promise.all(ids.map(row));
+    expect(rows.every(r => r !== null)).toBe(true); // none acked as reviewed
+    expect(rows.every(r => r.claimed_batch_id === null)).toBe(true);
+    const handedBack = rows.filter(r => r.attempts === 1);
+    const returned = rows.filter(r => r.attempts === 0);
+    expect(handedBack).toHaveLength(1); // the failed thread keeps its used attempt
+    expect(returned).toHaveLength(3);
+    for (const r of returned) {
+      expect(r.postpone_count).toBe(0);
+      expect(r.delayed).toBe(true);
+      expect(Number(r.delay_seconds)).toBeGreaterThan(50); // the 60s first backoff step
+    }
+    expect(h.bookmarks.values.size).toBe(0);
+  });
+
+  // risk: data accuracy — memory deleted unreviewed during an outage
+  // Story: While the writer keeps failing, a failing thread is returned without using up its attempts, so an outage never parks it
+  // Asked: 2026-12-16 · Source: Jonathon via coding-manager brief for PR #4043
+  // Catches: outage failures counting against a thread until ack() drops it unreviewed
+  it('does not use up a thread\'s attempts or park it while the writer was already failing', async() => {
+    const h = harness();
+    h.material.addTurn('victim-thread', 'synthetic: anything');
+    h.graph.failNext = 100;
+    await h.inbox.notify('victim-thread');
+
+    for (let i = 0; i < 8; i++) await h.pass();
+    const after = await row('victim-thread');
+    expect(after).not.toBeNull();
+    expect(after.attempts).toBeLessThanOrEqual(1); // only the first failure (writer healthy then) counts
+    expect(h.writer.stats().parked).toBe(0);
+    expect(h.graph.requests.length).toBeGreaterThanOrEqual(5);
+  });
+
+  // risk: availability — one poison thread stalling a domain forever
+  // Story: A thread that can never be reviewed does not starve the newer threads behind it, and is still parked once its budget is used
+  // Asked: 2026-12-16 · Source: Jonathon via coding-manager brief for PR #4043 (existing parking behavior must survive)
+  // Catches: the outage rule returning the oldest poison thread uncounted forever, so newer healthy threads never run
+  it('still reviews healthy threads and parks the poison thread when a poison thread is the oldest', async() => {
+    const h = harness();
+    h.material.addTurn('poison-first', 'synthetic: POISON-MARKER');
+    h.material.addTurn('healthy-second', 'synthetic: healthy turn');
+    h.graph.failWhenMessageHas = 'POISON-MARKER';
+    await h.inbox.notify('poison-first');
+    await pause(5);
+    await h.inbox.notify('healthy-second');
+
+    for (let i = 0; i < 8; i++) await h.pass();
+    expect(h.graph.requests.some(r => r.userMessage.includes('healthy turn'))).toBe(true);
+    expect(await row('healthy-second')).toBeNull(); // reviewed and completed
+    expect(await row('poison-first')).toBeNull(); // parked
+    expect(h.writer.stats().parked).toBe(1);
+  });
+
+  describe('returnUncounted', () => {
+    async function claim(threadId: string) {
+      await repository.notify(threadId, [DOMAIN]);
+      const claimed = await repository.claimBatch(DOMAIN, `b-${ threadId }`, 'owner-spec', 0);
+      expect(claimed.map(c => c.threadId)).toContain(threadId);
+
+      return `b-${ threadId }`;
+    }
+
+    // risk: data accuracy — outage failures eating a thread's retry budget
+    // Story: A thread returned during an outage gets its claim's attempt back, keeps its postpone count, and waits out the delay
+    // Asked: 2026-12-16 · Source: Jonathon via coding-manager brief for PR #4043
+    // Catches: attempts left incremented, postpone_count reset or bumped, or no delay applied
+    it('gives the attempt back, leaves postpone_count alone and delays the row', async() => {
+      await db.query(`INSERT INTO memory_writer_inbox (domain, thread_id, postpone_count) VALUES ($1, 'p-thread', 3)`, [DOMAIN]);
+      const claimed = await repository.claimBatch(DOMAIN, 'b-p', 'owner-spec', 0);
+      expect(claimed.map(c => c.threadId)).toEqual(['p-thread']);
+      expect((await row('p-thread')).attempts).toBe(1);
+
+      expect(await repository.returnUncounted('b-p', ['p-thread'], 60_000)).toBe(1);
+      const after = await row('p-thread');
+      expect(after.attempts).toBe(0);
+      expect(after.postpone_count).toBe(3);
+      expect(after.claimed_batch_id).toBeNull();
+      expect(after.delayed).toBe(true);
+    });
+
+    // Story: Returning a thread can never push its attempts below zero
+    // Asked: 2026-12-16 · Source: Jonathon via coding-manager brief for PR #4043
+    // Catches: a negative attempts value breaking the retry-budget math
+    it('never takes attempts below zero', async() => {
+      const batchId = await claim('floor-thread');
+      await db.query(`UPDATE memory_writer_inbox SET attempts = 0 WHERE thread_id = 'floor-thread'`);
+      await repository.returnUncounted(batchId, ['floor-thread'], 1_000);
+      expect((await row('floor-thread')).attempts).toBe(0);
+    });
+
+    // Story: A thread that got a new turn while claimed is not delayed or released, so the new turn is reviewed promptly
+    // Asked: 2026-12-16 · Source: Jonathon via coding-manager brief for PR #4043 (generation guard)
+    // Catches: returnUncounted delaying a re-notified row, or releasing it so ack() cannot requeue it
+    it('leaves a row re-notified mid-batch claimed and undelayed', async() => {
+      const batchId = await claim('bumped-return');
+      await repository.notify('bumped-return', [DOMAIN]);
+      expect(await repository.returnUncounted(batchId, ['bumped-return'], 60_000)).toBe(0);
+      const after = await row('bumped-return');
+      expect(after.claimed_batch_id).toBe(batchId);
+      expect(after.not_before).toBeNull();
+    });
   });
 });

@@ -13,6 +13,7 @@ import { CodexService } from '../../../languagemodels/CodexService';
 import { CursorAgentService } from '../../../languagemodels/CursorAgentService';
 import { OpenCodeService } from '../../../languagemodels/OpenCodeService';
 import type { ChatMessage, NormalizedResponse } from '../../../languagemodels/BaseLanguageModel';
+import { CliExitEvidence } from '../../../languagemodels/CliExitEvidence';
 import { CliFaultError, isPermanentCliFailure } from '../../../languagemodels/cliFaultRecovery';
 import {
   ConversationLoggerModelCliLifecycleTraceWriter,
@@ -707,5 +708,70 @@ describe('public model CLI lifecycle diagnostics', () => {
     expect(JSON.stringify(traces.records)).not.toContain('fixture-token');
     expect(JSON.stringify(traces.records)).not.toContain('private-prompt');
     expect(traces.records.some(record => String(record.phase) === 'cli_receipt' || String(record.phase) === 'provider_ack_unknown')).toBe(false);
+  });
+});
+
+describe('failed CLI process exit evidence', () => {
+  function failedExitLine(exit: CliExitEvidence | undefined) {
+    const h = harness();
+    const run = h.diagnostics.start('claude-code');
+    run.beginAttempt(1);
+    run.processStarted();
+    run.processExited('failed', exit);
+    run.failed(new Error('synthetic exit 1'));
+    return h.records();
+  }
+
+  // Story: When a model CLI process exits with an error, the existing [ModelCliError] line says the exit code and the last
+  //        stderr lines, so a failure like "cannot be used with root/sudo privileges" is diagnosable from the log
+  // Asked: 2026-12-16 · Source: Jonathon via coding-manager brief for PR #4043 ("record the CLI exit code and last stderr lines through the existing logging path")
+  // Catches: process_exit failures logging only reason=unknown with no exit code or stderr
+  it('puts the exit code and stderr tail on the failure line', () => {
+    const stderr = 'noise line\nmore noise\n--dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons\n';
+    const [record] = failedExitLine(CliExitEvidence.from(1, null, stderr));
+    expect(record.outcome).toBe('failed');
+    expect(record.exitCode).toBe(1);
+    expect(record.stderrTail).toContain('cannot be used with root/sudo privileges');
+  });
+
+  // Story: Secrets in a CLI's stderr never reach the log line
+  // Asked: 2026-12-16 · Source: Jonathon via coding-manager brief for PR #4043 (secrets masked)
+  // Catches: an OAuth token, bearer token or API key echoed in stderr being written to the thread log
+  it('masks tokens, bearer values and api keys in the stderr tail', () => {
+    const secrets = ['oat-synthetic-secret-1234567890', 'bearer-synthetic-value-9876', 'sk-synthetic0123456789'];
+    const stderr = [
+      `env CLAUDE_CODE_OAUTH_TOKEN=${ secrets[0] } failed`,
+      `Authorization: Bearer ${ secrets[1] }`,
+      `key ${ secrets[2] }`,
+    ].join('\n');
+    const line = JSON.stringify(failedExitLine(CliExitEvidence.from(1, null, stderr)));
+    for (const secret of secrets) expect(line).not.toContain(secret);
+    expect(line).toContain('CLAUDE_CODE_OAUTH_TOKEN');
+  });
+
+  // Story: The stderr tail is only the last three lines and stays short, so one noisy CLI cannot flood the log
+  // Asked: 2026-12-16 · Source: Jonathon via coding-manager brief for PR #4043 (last 3 stderr lines, ≤300 chars)
+  // Catches: the whole stderr stream (or a huge line) being written to the log
+  it('keeps only the last three lines within 300 characters', () => {
+    const stderr = ['first-line', 'second-line', 'third-line', 'fourth-line', `fifth-${ 'x'.repeat(500) }`].join('\n');
+    const [record] = failedExitLine(CliExitEvidence.from(1, null, stderr));
+    expect(record.stderrTail).not.toContain('first-line');
+    expect(record.stderrTail).not.toContain('second-line');
+    expect(record.stderrTail.length).toBeLessThanOrEqual(300);
+  });
+
+  // Story: Exit evidence is reported once, on the failure it belongs to
+  // Asked: 2026-12-16 · Source: Jonathon via coding-manager brief for PR #4043 ("once")
+  // Catches: a stale exit code from attempt 1 being repeated on the next line
+  it('reports the exit evidence on one line only', () => {
+    const h = harness();
+    const run = h.diagnostics.start('claude-code');
+    run.beginAttempt(1);
+    run.processStarted();
+    run.processExited('failed', CliExitEvidence.from(1, null, 'boom'));
+    run.retry(new Error('synthetic'), 2);
+    run.failed(new Error('synthetic again'));
+    const records = h.records();
+    expect(records.filter(r => r.exitCode === 1)).toHaveLength(1);
   });
 });
