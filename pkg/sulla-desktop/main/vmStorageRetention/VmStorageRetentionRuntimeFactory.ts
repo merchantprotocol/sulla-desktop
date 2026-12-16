@@ -7,13 +7,16 @@ import { postgresClient } from '@pkg/agent/database/PostgresClient';
 import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
 import { GitMirrorCache } from '@pkg/agent/services/gitCache/GitMirrorCache';
 import { runGuest } from '@pkg/agent/services/GuestRuntimeTransport';
-import { resolveMemorySeedDir } from '@pkg/agent/utils/sullaPaths';
+import { resolveMemorySeedDir, resolveSullaLogsDir } from '@pkg/agent/utils/sullaPaths';
 import { imageRepositoryKey } from '@pkg/backend/bundledImages';
 import { newerCliRelease } from '@pkg/backend/providerCliUpdates';
 import { ProviderCliVersionPruner } from '@pkg/backend/ProviderCliVersionPruner';
 import { GuestDockerImageRetentionOwner } from '@pkg/main/storageRetentionAdapters/GuestDockerImageRetentionOwner';
 import { StorageRetentionAdapterFactory } from '@pkg/main/storageRetentionAdapters/GuestStorageRetentionOwners';
+import { DiagnosticLogExpiryTask } from '@pkg/utils/DiagnosticLogExpiryTask';
+import paths from '@pkg/utils/paths';
 
+import { DiagnosticLogExpiryRetentionTask } from './DiagnosticLogExpiryRetentionTask';
 import { DockerAnonymousVolumePruneTask } from './DockerAnonymousVolumePruneTask';
 import { DockerBuildCachePruneTask } from './DockerBuildCachePruneTask';
 import { DockerImageRetentionTask } from './DockerImageRetentionTask';
@@ -98,6 +101,10 @@ export class VmStorageRetentionRuntimeFactory {
     );
     return [
       new GuestLogRotationTask(scripts),
+      new DiagnosticLogExpiryRetentionTask(new DiagnosticLogExpiryTask(
+        { application: paths.logs, conversation: resolveSullaLogsDir() },
+        { logger: this.logger },
+      )),
       new LegacyRuntimeDocsRetireTask(janitor),
       new MemorySeedDigestSweepTask(janitor, new MemorySeedDirectoryDigest(() => resolveMemorySeedDir())),
       new GuestNpmCacheTask(scripts),

@@ -20,6 +20,12 @@ export const VM_STORAGE_MAINTENANCE_SETTING_KEYS = {
   vmTrimEnabled:                   'storage.vmTrim.enabled',
   vmTrimIntervalHours:             'storage.vmTrim.intervalHours',
   logsMaxMb:                       'storage.logs.maxMb',
+  diagnosticLogsEnabled:           'storage.diagnosticLogs.enabled',
+  diagnosticLogsIntervalHours:     'storage.diagnosticLogs.intervalHours',
+  conversationLogsMaxAgeDays:      'storage.diagnosticLogs.conversationMaxAgeDays',
+  conversationLogsMaxMb:           'storage.diagnosticLogs.conversationMaxMb',
+  applicationLogsMaxAgeDays:       'storage.diagnosticLogs.applicationMaxAgeDays',
+  applicationLogsMaxMb:            'storage.diagnosticLogs.applicationMaxMb',
   pressureSampleIntervalSeconds:   'storage.pressure.sampleIntervalSeconds',
   pressureCooldownMinutes:         'storage.pressure.cooldownMinutes',
   pressureHysteresisGb:            'storage.pressure.hysteresisGb',
@@ -57,6 +63,12 @@ export interface VmStorageMaintenanceSettingValues {
   vmTrimEnabled: boolean;
   vmTrimIntervalHours: number;
   logsMaxMb: number;
+  diagnosticLogsEnabled: boolean;
+  diagnosticLogsIntervalHours: number;
+  conversationLogsMaxAgeDays: number;
+  conversationLogsMaxMb: number;
+  applicationLogsMaxAgeDays: number;
+  applicationLogsMaxMb: number;
   pressureSampleIntervalSeconds: number;
   pressureCooldownMinutes: number;
   pressureHysteresisGb: number;
@@ -80,6 +92,11 @@ const NUMBER_RULES: Partial<Record<VmStorageMaintenanceSettingField, NumberRule>
   buildCacheKeepGb:             { min: 0, max: 1024, integer: false },
   vmTrimIntervalHours:          { min: 1, max: 24 * 30, integer: false },
   logsMaxMb:                    { min: 10, max: 10 * 1024, integer: true },
+  diagnosticLogsIntervalHours:  { min: 1, max: 24 * 7, integer: false },
+  conversationLogsMaxAgeDays:   { min: 1, max: 365, integer: false },
+  conversationLogsMaxMb:        { min: 16, max: 100 * 1024, integer: true },
+  applicationLogsMaxAgeDays:    { min: 1, max: 365, integer: false },
+  applicationLogsMaxMb:         { min: 16, max: 100 * 1024, integer: true },
   pressureSampleIntervalSeconds: { min: 1, max: 60 * 60 - 1, integer: true },
   pressureCooldownMinutes:      { min: 1, max: 60 - 1, integer: true },
   pressureHysteresisGb:         { min: 0, max: 1024, integer: false },
@@ -108,6 +125,12 @@ export const VM_STORAGE_MAINTENANCE_DEFAULTS: Readonly<VmStorageMaintenanceSetti
   vmTrimEnabled:                true,
   vmTrimIntervalHours:          6,
   logsMaxMb:                    100,
+  diagnosticLogsEnabled:        true,
+  diagnosticLogsIntervalHours:  1,
+  conversationLogsMaxAgeDays:   7,
+  conversationLogsMaxMb:        256,
+  applicationLogsMaxAgeDays:    14,
+  applicationLogsMaxMb:         512,
   pressureSampleIntervalSeconds: 300,
   pressureCooldownMinutes:      15,
   pressureHysteresisGb:         2,
@@ -126,6 +149,19 @@ export const VM_STORAGE_MAINTENANCE_DEFAULTS: Readonly<VmStorageMaintenanceSetti
 const HOUR_MS = 60 * 60 * 1_000;
 const MINUTE_MS = 60 * 1_000;
 const GIB_BYTES = 1024 * 1024 * 1024;
+const DAY_MS = 24 * HOUR_MS;
+const MIB_BYTES = 1024 * 1024;
+
+/** Age and size budget for one diagnostic-log category (S5). */
+export interface VmDiagnosticLogCategoryBudget {
+  maxAgeMs: number;
+  maxBytes: number;
+}
+
+export interface VmDiagnosticLogBudgets {
+  conversation: VmDiagnosticLogCategoryBudget;
+  application: VmDiagnosticLogCategoryBudget;
+}
 
 /** Immutable, validated settings snapshot. Invalid stored values fall back to the default. */
 export class VmStorageMaintenanceSettings {
@@ -234,6 +270,22 @@ export class VmStorageMaintenanceSettings {
   get pressureSampleIntervalMs(): number { return this.values.pressureSampleIntervalSeconds * 1_000 }
   get pressureCooldownMs(): number { return this.values.pressureCooldownMinutes * MINUTE_MS }
   get pressureHysteresisBytes(): number { return Math.round(this.values.pressureHysteresisGb * GIB_BYTES) }
+  /** Diagnostic-log expiry runs only while the master maintenance switch is on too. */
+  get diagnosticLogsEnabled(): boolean { return this.values.maintenanceEnabled && this.values.diagnosticLogsEnabled }
+  get diagnosticLogsIntervalMs(): number { return Math.round(this.values.diagnosticLogsIntervalHours * HOUR_MS) }
+
+  diagnosticLogBudgets(): VmDiagnosticLogBudgets {
+    return {
+      conversation: {
+        maxAgeMs: Math.round(this.values.conversationLogsMaxAgeDays * DAY_MS),
+        maxBytes: this.values.conversationLogsMaxMb * MIB_BYTES,
+      },
+      application: {
+        maxAgeMs: Math.round(this.values.applicationLogsMaxAgeDays * DAY_MS),
+        maxBytes: this.values.applicationLogsMaxMb * MIB_BYTES,
+      },
+    };
+  }
 
   pressureThreshold(tier: 'tier80' | 'tier90' | 'tier95'): { usedPercent: number; freeBytes: number; runIntervalMs: number } {
     switch (tier) {
