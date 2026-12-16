@@ -38,9 +38,9 @@ import {
   type GuestRuntimeIdentity,
 } from './GuestRuntimeTransport';
 import { getIntegrationService } from './IntegrationService';
-import { getWebSocketClientService } from './WebSocketClientService';
 import { AgentPersistenceKey, AgentWorkspaceGitStateRecorder, type AgentWorkspaceGitStateSummary, type AgentWorkspaceGitStateTarget } from './AgentWorkspaceGitStateRecorder';
 import { GuestAtomicFileWriter, GuestDockerContainerExec, GuestWorkspaceLaunchLease } from './AgentWorkspaceGitStateGuestPorts';
+import { GuestCommandRunner } from './GuestCommandRunner';
 import { agentContainerWakeBindings, type WorkspaceRemovalGateHold } from './AgentContainerWakeBindings';
 import { AgentContainerWakeFlow, ContainerStopReasonPolicy } from './AgentContainerWakeFlow';
 import { getServiceLifecycleManager } from './ServiceLifecycleManager';
@@ -170,52 +170,6 @@ export class AgentLaunchError extends Error {
   }
 }
 
-type AgentContainerMemoryWaitMessage = {
-  type: 'assistant_message';
-  data: {
-    content: string;
-    role: 'assistant';
-    kind: 'thinking' | 'thinking_complete';
-    thread_id: string;
-    timestamp: number;
-    reportingActivity?: 'status';
-  };
-};
-
-interface AgentContainerMemoryWaitBus {
-  send(channel: string, message: unknown): Promise<unknown>;
-}
-
-/** Reuses the launcher's existing typed thinking event for memory-only wait status. */
-class AgentContainerMemoryWaitNotice {
-  private isWaiting = false;
-
-  constructor(private readonly state: BaseThreadState, private readonly bus: AgentContainerMemoryWaitBus) {}
-
-  setWaiting(waiting: boolean): void {
-    if (this.isWaiting === waiting) return;
-    this.isWaiting = waiting;
-
-    const metadata = this.state.metadata as Record<string, unknown>;
-    const channel = (typeof metadata.parentWsChannel === 'string' && metadata.parentWsChannel) || metadata.wsChannel;
-    const threadId = (typeof metadata.parentConversationId === 'string' && metadata.parentConversationId) || metadata.threadId;
-    if (typeof channel !== 'string' || !channel || typeof threadId !== 'string' || !threadId) return;
-
-    const message: AgentContainerMemoryWaitMessage = {
-      type: 'assistant_message',
-      data: {
-        content: waiting ? 'Waiting for memory' : '',
-        role: 'assistant',
-        kind: waiting ? 'thinking' : 'thinking_complete',
-        thread_id: threadId,
-        timestamp: Date.now(),
-        ...(waiting ? { reportingActivity: 'status' } : {}),
-      },
-    };
-    void this.bus.send(channel, message).catch(() => {});
-  }
-}
-
 export async function toolsServiceHealthy(): Promise<boolean> {
   return await fetch(`${ loopbackOrigin('http', 30123) }/healthz`, { signal: AbortSignal.timeout(1_000) })
     .then(response => response.ok).catch(() => false);
@@ -280,7 +234,7 @@ async function lockedVaultError(): Promise<AgentLaunchError> {
  * against the container's networks before it counts.
  */
 async function connectServiceNetwork(containerName: string): Promise<void> {
-  const connected = async() => (await guestExec([
+  const connected = async() => (await guestQuery([
     'docker', 'inspect', '--format', '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}', containerName,
   ])).stdout.split(/\s+/).includes('sulla_default');
 
@@ -404,12 +358,17 @@ export async function retryWhileGuestStarting<T>(
     try {
       return await step();
     } catch (error) {
-      const starting = (error as { exitCode?: unknown })?.exitCode === 255 && !(error as { stderr?: string }).stderr?.trim();
+      const starting = GuestCommandRunner.isTransportFailure((error ?? {}) as { exitCode?: unknown; stderr?: string });
       if (!starting || attempt >= attempts) throw error;
       console.warn(`[AgentContainer] Guest command channel not ready (attempt ${ attempt }/${ attempts }); retrying`);
       await sleep(delayMs);
     }
   }
+}
+
+/** Read-only guest commands are safe to repeat when the exec channel loses their exit status. */
+function guestQuery(args: string[]): Promise<{ stdout: string; stderr: string }> {
+  return retryWhileGuestStarting(() => guestExec(args), 4, 500);
 }
 
 function guestExec(args: string[], input?: string, signal?: AbortSignal): Promise<{ stdout: string; stderr: string }> {
@@ -471,7 +430,7 @@ class GuestDockerRuntimeDriver implements ContainerRuntimeDriver {
       if (!/no such (container|object)|not running/i.test(String(error))) throw error;
     });
   }
-  async inspect(id: string): Promise<any> { return JSON.parse((await guestExec(['docker', 'inspect', id])).stdout)[0] }
+  async inspect(id: string): Promise<any> { return JSON.parse((await guestQuery(['docker', 'inspect', id])).stdout)[0] }
   async remove(id: string, force = true): Promise<void> {
     await guestExec(['docker', 'rm', ...(force ? ['--force'] : []), id]).catch(error => {
       if (!String(error).includes('No such container')) throw error;
@@ -481,7 +440,7 @@ class GuestDockerRuntimeDriver implements ContainerRuntimeDriver {
   async list(label?: string): Promise<any[]> {
     const args = ['docker', 'ps', '--all', '--format', '{{json .}}'];
     if (label) args.push('--filter', `label=${ label }`);
-    const output = (await guestExec(args)).stdout.trim();
+    const output = (await guestQuery(args)).stdout.trim();
     return output ? output.split('\n').map(line => JSON.parse(line)) : [];
   }
 }
@@ -849,7 +808,7 @@ exit 1`;
   const relayVolume = nativeRuntime ? [] : ['--volume', '/run/sulla-host-relay:/run/sulla-host-relay:ro'];
   const bridgeVersion = crypto.createHash('sha256').update(bridge).update(healthProbe).update('compose-project:sulla;compose-service:host-relay')
     .update(`volumes:${ relayVolume.join(' ') }`).digest('hex').slice(0, 12);
-  const inspectRelay = () => guestExec(['docker', 'inspect', '--format',
+  const inspectRelay = () => guestQuery(['docker', 'inspect', '--format',
     `{{index .Config.Labels "${ HOST_RELAY_VERSION_LABEL }"}} {{.State.Running}}`, HOST_RELAY_NAME])
     .then(({ stdout }) => {
       const [version = '', running = ''] = stdout.trim().split(' ');
@@ -987,7 +946,7 @@ export function resetAgentContainerImageResolution(): void {
 }
 
 async function requireTransportImage(image: string): Promise<TransportImage> {
-  const inspection = JSON.parse((await guestExec(['docker', 'image', 'inspect', image])).stdout) as Array<{
+  const inspection = JSON.parse((await guestQuery(['docker', 'image', 'inspect', image])).stdout) as Array<{
     Id?: string; Config?: { Labels?: Record<string, string> };
   }>;
   const version = inspection[0]?.Config?.Labels?.[TRANSPORT_IMAGE_LABEL];
@@ -1450,8 +1409,7 @@ class LaunchWakeFlowFactory {
 export async function createAgentContainerLifecycle(run: AgentContainerLifecycleRun): Promise<AgentContainerLifecycle> {
   const launchSignal = run.signal ?? run.state.metadata.options?.abort?.signal;
   const startAdmission = new AgentContainerStartAdmission(getWakeAdmission());
-  const memoryWaitNotice = new AgentContainerMemoryWaitNotice(run.state, getWebSocketClientService());
-  await startAdmission.waitForMemoryReadiness(launchSignal, waiting => memoryWaitNotice.setWaiting(waiting), { kind: run.kind, state: run.state });
+  await startAdmission.waitUntilAwake(launchSignal, { kind: run.kind, state: run.state });
   const cliSettings = providerCliContainerSettings(run.providerCliSnapshot);
   const { image, version } = await ensureAgentImage().catch((error) => {
     throw new AgentLaunchError('Sulla is still loading its assistant', true, (error as Error)?.message ?? String(error));

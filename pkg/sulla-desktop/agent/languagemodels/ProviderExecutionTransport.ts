@@ -242,6 +242,16 @@ export function withProviderExecutionTransport<T>(transport: ProviderExecutionTr
   return transportScope.run(transport, action);
 }
 
+/** Run work outside any inherited transport scope (a foreign turn's transport must never leak in). */
+export function withoutProviderExecutionTransport<T>(action: () => T): T {
+  return transportScope.exit(action);
+}
+
+/** True when an ambient lifecycle-owned transport is bound to this async context. */
+export function hasProviderExecutionTransportScope(): boolean {
+  return transportScope.getStore() !== undefined;
+}
+
 /** VM behavior remains the default until the container lifecycle owner opts in. */
 export function getProviderExecutionTransport(): ProviderExecutionTransport {
   return transportScope.getStore() ?? guestTransport;

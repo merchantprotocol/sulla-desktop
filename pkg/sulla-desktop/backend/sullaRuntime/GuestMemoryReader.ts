@@ -76,7 +76,7 @@ export class GuestMemoryReader {
   /**
    * The Sulla runtime reports a healthy, running VM as DISABLED (Kubernetes is
    * off) and never as STARTED. Requiring STARTED alone makes every reading
-   * unavailable, which blocks all agent starts on "Waiting for memory".
+   * unavailable.
    */
   private static readonly RUNNING_STATES: readonly State[] = [State.STARTED, State.DISABLED];
 

@@ -2,15 +2,6 @@
 // Copyright (c) 2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-export interface WakeAdmissionMemoryReading {
-  hostAvailableBytes?: number | null;
-  guestAvailableBytes?: number | null;
-}
-
-export interface WakeAdmissionMemoryPolicy {
-  probe(): Promise<WakeAdmissionMemoryReading>;
-}
-
 export interface WakeAdmissionClock {
   now(): number;
 }
@@ -21,19 +12,13 @@ export interface WakeAdmissionTimers {
 }
 
 export interface WakeAdmissionConfiguration {
-  hostMemoryFloorBytes: number;
-  guestMemoryFloorBytes: number;
   maxPhysicalLaunches?: number;
   maxAutomaticContainerStartsPerWindow?: number;
   automaticContainerWindowMs?: number;
   startupProtectionMs?: number;
   wakeProtectionMs?: number;
-  memoryProbeIntervalMs?: number;
-  memorySampleMaxAgeMs?: number;
   /** Longest a launch callback may hold a physical slot before the slot is reclaimed. */
   maxLaunchHoldMs?: number;
-  /** A memory probe that has not settled by then counts as an unknown (fail-closed) reading. */
-  probeTimeoutMs?: number;
 }
 
 export interface WakeAdmissionLogger {
@@ -43,8 +28,7 @@ export interface WakeAdmissionLogger {
 export type WakeAdmissionLaunchKind = 'container' | 'model-cli';
 export type WakeAdmissionPriority = 'automatic' | 'human';
 export type WakeAdmissionPowerState = 'awake' | 'suspended' | 'dark-wake';
-export type WakeAdmissionMemoryState = 'unknown' | 'below-floor' | 'ready';
-export type WakeAdmissionWaitReason = Exclude<WakeAdmissionPowerState, 'awake'> | 'memory' | 'slot' | 'wake-rate';
+export type WakeAdmissionWaitReason = Exclude<WakeAdmissionPowerState, 'awake'> | 'slot' | 'wake-rate';
 
 export interface WakeAdmissionRequest {
   kind: WakeAdmissionLaunchKind;
@@ -60,12 +44,6 @@ export interface WakeAdmissionReadiness {
   powerState: WakeAdmissionPowerState;
   ready: boolean;
   waitingFor?: WakeAdmissionWaitReason;
-  memory: {
-    state: WakeAdmissionMemoryState;
-    hostAvailableBytes?: number;
-    guestAvailableBytes?: number;
-    sampledAtMs?: number;
-  };
 }
 
 export interface WakeAdmissionStatus extends WakeAdmissionReadiness {
@@ -78,14 +56,6 @@ export interface WakeAdmissionStatus extends WakeAdmissionReadiness {
     defer: boolean;
     reasons: Array<'power' | 'wake-protection' | 'backlog' | 'launch-active'>;
   };
-}
-
-/** @internal Single-flight observation used only inside the admission service. */
-export interface WakeAdmissionMemoryObservation {
-  hostAvailableBytes?: number;
-  guestAvailableBytes?: number;
-  sampledAtMs: number;
-  generation: number;
 }
 
 /** @internal Queued callback owns one slot from invocation through settlement. */
@@ -103,12 +73,6 @@ export interface WakeAdmissionQueuedLaunch {
   holdTimer?: ReturnType<typeof setTimeout>;
 }
 
-/** @internal */
-export interface WakeAdmissionSharedProbe {
-  generation: number;
-  promise: Promise<WakeAdmissionMemoryObservation>;
-}
-
 /** @internal Immutable defaults keep startup and wake throttling conservative. */
 export const WAKE_ADMISSION_DEFAULTS = Object.freeze({
   maxPhysicalLaunches: 3,
@@ -116,8 +80,5 @@ export const WAKE_ADMISSION_DEFAULTS = Object.freeze({
   automaticContainerWindowMs: 10_000,
   startupProtectionMs: 60_000,
   wakeProtectionMs: 60_000,
-  memoryProbeIntervalMs: 1_000,
-  memorySampleMaxAgeMs: 1_000,
   maxLaunchHoldMs: 90_000,
-  probeTimeoutMs: 3_000,
 });

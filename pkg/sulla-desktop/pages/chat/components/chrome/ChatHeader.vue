@@ -5,10 +5,10 @@
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
 <!--
-  Chat header: the left-aligned editable title, preceded by the agent-origin
-  chip when an agent launched this tab. Sub-agents, files and history live
-  in the side panel, the left rail, and the header ⋯ menu; Find chat is in the
-  menu bar (⌘P).
+  Chat header: agent-origin chip on the left (when an agent launched this tab),
+  click-through center spacer so scrolled messages stay unobstructed, and the
+  Reporting selector + drawer toggle on the right. Full title viewing and inline
+  renaming live in the tab hover card.
 -->
 <template>
   <header class="chat-header">
@@ -26,20 +26,7 @@
       </button>
     </div>
 
-    <div class="ch-center">
-      <span
-        ref="titleEl"
-        class="ch-title"
-        contenteditable="true"
-        spellcheck="false"
-        role="textbox"
-        aria-label="Chat title"
-        title="Rename chat"
-        @keydown.enter.prevent="commitTitle"
-        @keydown.esc.prevent="cancelTitle"
-        @blur="commitTitle"
-      >{{ controller.thread.value.title }}</span>
-    </div>
+    <div class="ch-center" />
 
     <div
       ref="reportingGroup"
@@ -81,14 +68,11 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, ref, type Ref } from 'vue';
 
-import { useChatController } from '../../controller/useChatController';
-
 import type { ReportingLevel } from '../../models/ReportingLevel';
 
 withDefaults(defineProps<{ drawerOpen?: boolean }>(), { drawerOpen: false });
 const emit = defineEmits<{ 'toggle-drawer': [] }>();
 const reportingLevel = defineModel<ReportingLevel>('reportingLevel', { default: 'info' });
-const controller = useChatController();
 const reportingModes: Array<{ value: ReportingLevel; label: string; shortLabel: string }> = [
   { value: 'fatal', label: 'Brief', shortLabel: 'B' },
   { value: 'info', label: 'Standard', shortLabel: 'S' },
@@ -100,7 +84,6 @@ const activeReportingLevel = computed(() =>
 const reportingGroup = ref<HTMLDivElement | null>(null);
 /** Set when this chat is an agent's own tab: who launched it, and a way back. */
 const origin = inject<Ref<{ name: string; back: () => void } | null>>('chat:agent-origin', ref(null));
-const titleEl = ref<HTMLElement | null>(null);
 
 async function onReportingKeydown(event: KeyboardEvent): Promise<void> {
   const currentIndex = reportingModes.findIndex(({ value }) => value === activeReportingLevel.value);
@@ -129,18 +112,6 @@ async function onReportingKeydown(event: KeyboardEvent): Promise<void> {
   await nextTick();
   reportingGroup.value?.querySelector<HTMLButtonElement>(`[data-reporting-level="${nextLevel}"]`)?.focus();
 }
-
-function commitTitle(): void {
-  const next = (titleEl.value?.textContent || '').trim() || 'New chat';
-  if (next !== controller.thread.value.title) controller.renameByHuman(next);
-  if (titleEl.value) titleEl.value.textContent = next;
-  titleEl.value?.blur();
-}
-
-function cancelTitle(): void {
-  if (titleEl.value) titleEl.value.textContent = controller.thread.value.title;
-  titleEl.value?.blur();
-}
 </script>
 
 <style scoped>
@@ -154,28 +125,12 @@ function cancelTitle(): void {
   padding-inline: clamp(6px, calc(10% - 15px), 16px);
   background: transparent;
   font-family: var(--font-body);
+  pointer-events: none;
 }
 .ch-left { display: flex; flex: 0 1 auto; min-width: 0; max-width: 32%; }
-/* Let the title fill the remainder, but make the chip give up space at this floor. */
 .ch-center { display: flex; flex: 1 1 0; min-width: 4rem; }
-.ch-title {
-  /* Fit the title and its padding, then shrink to the available space. */
-  box-sizing: border-box; flex: 0 1 auto; min-width: 0; height: auto; margin: 0; padding: 4px 10px; text-align: left;
-  --chat-title-chip-bg: var(--bg-surface-alt);
-  --chat-title-chip-text: var(--text-primary);
-  background: var(--chat-title-chip-bg);
-  overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
-  border: 4px solid var(--chat-title-pill-border); border-radius: 8px; outline: none; cursor: text;
-  color: var(--chat-title-chip-text);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-  font-size: 13px; font-weight: 400; line-height: 1.5; letter-spacing: -.005em;
-}
-.ch-title:focus {
-  text-overflow: clip;
-  background: var(--chat-title-chip-bg);
-  box-shadow: inset 0 0 0 1px var(--accent);
-}
 .ch-origin {
+  pointer-events: auto;
   display: inline-flex; align-items: center; gap: 7px; min-width: 0; height: 28px; padding: 0 10px;
   border: 1px solid var(--border-default); border-radius: 999px; background: var(--bg-surface);
   color: color-mix(in srgb, var(--text-primary) 72%, var(--bg-surface)); font: 11px var(--font-mono, ui-monospace, monospace); letter-spacing: .06em; cursor: pointer;
@@ -185,6 +140,7 @@ function cancelTitle(): void {
 .ch-origin > [aria-hidden] { flex: none; }
 .ch-origin-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ch-reporting {
+  pointer-events: auto;
   display: flex; align-items: center; gap: 2px; min-width: 0; padding: 2px;
   flex: none; margin-left: 8px;
   border: 1px solid var(--border-default); border-radius: 9px;
@@ -201,6 +157,7 @@ function cancelTitle(): void {
 }
 .ch-reporting-option:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .ch-drawer-toggle {
+  pointer-events: auto;
   display: grid; flex: none; place-items: center; width: 32px; height: 32px; margin-left: 6px;
   border: 1px solid var(--border-default); border-radius: 9px; background: var(--bg-surface); color: var(--text-secondary); cursor: pointer;
 }

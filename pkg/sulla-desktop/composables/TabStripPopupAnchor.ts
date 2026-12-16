@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { TabGroupColorToken } from '../shared/TabGroupColor';
-import type { TabGroupPopoverSwatch, TabStripPopupPalette } from '../shared/TabStripPopup';
+import { TAB_STRIP_POPUP_PALETTE_TOKENS, type TabGroupPopoverSwatch, type TabStripPopupPalette } from '../shared/TabStripPopup';
 
 export class TabStripPopupAnchor {
   constructor(private readonly viewport: Window) {}
@@ -20,11 +20,8 @@ export class TabStripPopupAnchor {
     if (x >= Math.min(bounds.right, viewport?.right ?? this.viewport.innerWidth, this.viewport.innerWidth) ||
         bounds.bottom <= 0 || bounds.top >= this.viewport.innerHeight) return undefined;
     const palette: TabStripPopupPalette = {};
-    const tokens: (keyof TabStripPopupPalette)[] = [
-      'bg-elevated', 'bg-surface-hover', 'border-default', 'elev-raised', 'text-primary', 'text-muted', 'status-warning', 'status-error',
-    ];
 
-    for (const token of tokens) {
+    for (const token of TAB_STRIP_POPUP_PALETTE_TOKENS) {
       const value = style.getPropertyValue(`--${ token }`).trim();
 
       if (value) palette[token] = value;

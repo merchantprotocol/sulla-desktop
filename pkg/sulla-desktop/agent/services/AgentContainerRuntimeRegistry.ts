@@ -10,16 +10,20 @@ import type { ToolExecutionContext } from '../tools/executionContext';
 import type { ToolExecutionTarget } from '../tools/executionTargets';
 import type { BaseThreadState } from '../nodes/Graph';
 import { AgentDefinitionToolPolicy } from './AgentDefinitionToolPolicy';
+import { agentContainerOwnershipGuard } from './AgentContainerOwnership';
 
 /** Builds a session's capability from its explicit container binding, falling back only to ALS. */
 export class ContainerExecutionContextFactory {
   constructor(
     private readonly runtime: () => AgentContainerRuntimeBinding | undefined = () => currentAgentContainerRuntime(),
     private readonly toolPolicy = new AgentDefinitionToolPolicy(),
+    private readonly ownership = agentContainerOwnershipGuard,
   ) {}
   create(state: BaseThreadState, ttlMs: number, binding?: AgentContainerRuntimeBinding): ToolExecutionContext | undefined {
     const runtime = binding ?? this.runtime();
     if (!runtime) return undefined;
+    // An explicit binding is the launcher's own authority; only the ambient (ALS) fallback can leak across conversations.
+    if (!binding) this.ownership.assertOwns(state, runtime);
     const now = Math.floor(Date.now() / 1000);
     return {
       v: 1, iss: 'sulla-desktop', aud: 'sulla-tools', sub: runtime.subject,

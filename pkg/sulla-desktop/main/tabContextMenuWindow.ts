@@ -12,7 +12,7 @@ import { TabGroupPopoverWindow } from './tabGroupPopoverWindow';
 
 import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
 import { DEFAULT_THEME_ID } from '@pkg/config/theme';
-import type { TabAttentionContextMenuRequest, TabContextMenuRequest } from '@pkg/shared/TabStripPopup';
+import { TAB_STRIP_POPUP_PALETTE_TOKENS, type TabAttentionContextMenuRequest, type TabContextMenuRequest } from '@pkg/shared/TabStripPopup';
 import { agentWindowFromSender } from '@pkg/window/agentWindowTrust';
 import { releaseWhenHidden } from '@pkg/window/releaseHiddenWindow';
 
@@ -207,7 +207,7 @@ class TabContextMenuWindow {
   }
 
   private validAttentionRequest(payload: TabAttentionContextMenuRequest): boolean {
-    const allowedPaletteTokens = ['bg-elevated', 'bg-surface-hover', 'border-default', 'elev-raised', 'text-primary', 'text-muted', 'status-warning', 'status-error'];
+    const allowedPaletteTokens: readonly string[] = TAB_STRIP_POPUP_PALETTE_TOKENS;
     const { anchor, palette, title } = payload.attention;
 
     if (payload.update !== false || !anchor || ![anchor.x, anchor.y].every(Number.isFinite) || !palette || typeof palette !== 'object' || Array.isArray(palette)) return false;
@@ -281,11 +281,15 @@ export function registerTabContextMenuIpc(): void {
 
     if (owner?.webContents === event.sender && payload) hover.show(owner, payload).catch(logPopupError);
   });
-  ipcMain.on('tab-hover:hide', (event, id: string) => {
+  ipcMain.on('tab-hover:hide', (event, id: string, force?: boolean) => {
     const owner = agentWindowFromSender(event.sender);
 
-    if (owner?.webContents === event.sender && typeof id === 'string') hover.hide(owner, id);
+    if (owner?.webContents === event.sender && typeof id === 'string') hover.hide(owner, id, force === true);
   });
+  ipcMain.on('tab-hover:editing', (event, id: string, editing: boolean) => hover.setEditing(event.sender, id, editing));
+  ipcMain.on('tab-hover:rename', (event, id: string, title: string) => hover.rename(event.sender, id, title));
+  ipcMain.on('tab-hover:resize', (event, id: string, height: number) => hover.resize(event.sender, id, height));
+  ipcMain.on('tab-hover:dismiss', (event, id: string) => hover.dismiss(event.sender, id));
   ipcMain.on('tab-group-popover:show', (event, payload) => {
     const opener = agentWindowFromSender(event.sender);
 

@@ -387,15 +387,24 @@ const glowSubscriptions = [
     glow.streamed();
   }),
   controller.on('messageUpdated', ({ messageId, patch }) => {
+    const hasTextPatch = 'text' in patch && typeof patch.text === 'string';
+    if (patch.kind !== 'streaming' && !hasTextPatch) return;
+    const messages = controller.messages.value;
+    let message: (typeof messages)[number] | undefined;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].id === messageId) {
+        message = messages[i];
+        break;
+      }
+    }
     const id = String(messageId);
-    const message = controller.messages.value.find(candidate => candidate.id === messageId);
     if (patch.kind === 'streaming') {
       const text = message && 'text' in message && typeof message.text === 'string' ? message.text : undefined;
       if (text !== undefined) streamedTextLengths.set(id, text.length);
       glow.streamed();
       return;
     }
-    if ((message?.kind !== 'streaming' && message?.kind !== 'sulla') || !('text' in patch) || typeof patch.text !== 'string') return;
+    if ((message?.kind !== 'streaming' && message?.kind !== 'sulla') || !hasTextPatch || typeof patch.text !== 'string') return;
     const previousLength = streamedTextLengths.get(id);
     if (previousLength !== undefined && patch.text.length > previousLength) glow.streamed();
     streamedTextLengths.set(id, patch.text.length);

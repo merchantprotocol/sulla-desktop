@@ -7,7 +7,7 @@ import path from 'path';
 import { app, BrowserWindow, ipcMain, screen } from 'electron';
 
 import { TAB_GROUP_COLOR_TOKENS } from '@pkg/shared/TabGroupColor';
-import type { TabGroupPopoverChange, TabGroupPopoverRequest } from '@pkg/shared/TabStripPopup';
+import { TAB_STRIP_POPUP_PALETTE_TOKENS, type TabGroupPopoverChange, type TabGroupPopoverRequest } from '@pkg/shared/TabStripPopup';
 
 interface PopoverRequest {
   opener:  BrowserWindow;
@@ -80,7 +80,7 @@ export class TabGroupPopoverWindow {
     if (typeof payload.name !== 'string' || Array.from(payload.name).length > 60 || !['name', 'color'].includes(payload.focus)) return false;
     if (!payload.anchor || ![payload.anchor.x, payload.anchor.y, payload.anchor.aboveY].every(Number.isFinite)) return false;
     if (!payload.palette || typeof payload.palette !== 'object' || Array.isArray(payload.palette)) return false;
-    const allowedPaletteTokens = ['bg-elevated', 'bg-surface-hover', 'border-default', 'elev-raised', 'text-primary', 'text-muted', 'status-warning', 'status-error'];
+    const allowedPaletteTokens: readonly string[] = TAB_STRIP_POPUP_PALETTE_TOKENS;
     if (Object.entries(payload.palette).some(([token, value]) => !allowedPaletteTokens.includes(token) || typeof value !== 'string' || value.length > 256 || /url\s*\(|[;{}]/i.test(value))) return false;
     if (!Array.isArray(payload.swatches) || payload.swatches.length !== 8) return false;
     const allowedTokens = new Set<string>(TAB_GROUP_COLOR_TOKENS);

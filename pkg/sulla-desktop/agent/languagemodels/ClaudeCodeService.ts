@@ -8,7 +8,7 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 
 import { BaseLanguageModel, type ChatMessage, type NormalizedResponse, type StreamCallbacks, FinishReason, usageTokenTotal } from './BaseLanguageModel';
-import { ModelCliMemoryWaitActivity, ModelCliStartAdmission } from './ModelCliStartAdmission';
+import { ModelCliStartAdmission } from './ModelCliStartAdmission';
 import { VM_EXEC_ROUTE } from '../prompts/vmExecutionRoute';
 import {
   getProviderExecutionTransport,
@@ -70,6 +70,7 @@ import { ConversationLoggerModelCliLifecycleTraceWriter, ModelCliErrorDiagnostic
 import { SuspendAwareClockFactory } from '../services/SuspendAwareClock';
 import { providerBridgeActivity } from '../../vault-broker/ProviderBridgeActivity';
 import { currentAgentContainerRuntime } from '../services/AgentContainerRuntimeRegistry';
+import { agentContainerOwnershipGuard } from '../services/AgentContainerOwnership';
 import paths from '@pkg/utils/paths';
 
 const log = Logging.background;
@@ -954,6 +955,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     const handoffFault = <E extends Error>(error: E): E => turn.handedOff && isCliFault(error) ? markSullaInternalFault(error) : error;
     const existingSession = retryWithoutSession ? undefined : await this.getSession(convId);
     markPhase('session');
+    agentContainerOwnershipGuard.assertOwns(options.state, currentAgentContainerRuntime());
     const transport = getProviderExecutionTransport();
     const initialTransportContext = await transport.context({
       provider:          'claude-code',
@@ -1153,7 +1155,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             guestCommand: { executable: runtimePath, args, env: { ...process.env, TERM: 'dumb' } },
           }
           : {}),
-      }), (_process, startedAtMs) => { processSpawnedAt = startedAtMs }, new ModelCliMemoryWaitActivity(callbacks.onActivity).onMemoryWaitChange);
+      }), (_process, startedAtMs) => { processSpawnedAt = startedAtMs });
     } catch (error) {
       cleanupMcp();
       releaseLease(authLease);
