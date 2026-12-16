@@ -41,6 +41,13 @@ vi.mock('../../../utils/steerChannel', () => ({
   markSteerPending: vi.fn(),
   onSteer: vi.fn((_state: unknown, listener: (message: any) => boolean) => { steerHarness.listeners.push(listener); return () => {} }),
 }));
+// CLI start admission (#3854) is covered by WakeAdmission specs; these turns run on an awake host.
+vi.mock('@pkg/main/power/WakeAdmissionRuntime', () => ({ getWakeAdmission: () => ({
+  status: () => ({ waitingFor: undefined, memory: { state: 'ready' } }),
+  readiness: async() => ({ ready: true }),
+  onHumanWakeEvidence: () => undefined,
+  admitStart: (_request: unknown, start: (signal: AbortSignal) => unknown) => start(new AbortController().signal),
+}) }));
 vi.mock('@pkg/main/MCPServerHost', () => ({ getMCPServerHost: vi.fn(() => ({})) }));
 vi.mock('@pkg/main/firstRun/firstRunTrace', () => ({ firstRunTrace: vi.fn() }));
 

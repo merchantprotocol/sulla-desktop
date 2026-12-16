@@ -64,7 +64,7 @@ function rig() {
   const gate = new AgentWorkspaceRemovalGate();
   const docker = new Docker();
   const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
-  const remover = new AgentContainerRemover({ gate, inventory: docker, logger });
+  const remover = new AgentContainerRemover({ gate, inventory: docker, logger , gitSafety: { check: async() => ({ safe: true as const }) } });
   const sleeps: number[] = [];
   const flow = new AgentContainerWakeFlow(gate, logger, async ms => { sleeps.push(ms) }, 5);
 

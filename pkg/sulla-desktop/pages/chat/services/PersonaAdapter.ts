@@ -228,9 +228,12 @@ export class PersonaAdapter {
     this.stopWatchers.push(
       watch(() => this.ci.graphRunning.value, (running, previous) => {
         this.syncRunState(running);
-        // Only transient streaming/thinking projections depend on run state.
+        // Only uncompleted streaming/thinking projections depend on run state.
         for (const message of this.ci.messages.value) {
-          if (message.kind === 'streaming' || message.kind === 'thinking') this.lastRawSignature.delete(message.id);
+          if ((message.kind === 'streaming' || message.kind === 'thinking')
+              && (message as { _completed?: boolean })._completed !== true) {
+            this.lastRawSignature.delete(message.id);
+          }
         }
         this.messageSyncScheduler.flush();
         // graphRunning starts false in each renderer, so its immediate value
@@ -266,13 +269,16 @@ export class PersonaAdapter {
 
     const applyDecision = (_event: unknown, record: import('@pkg/shared/decisions').DecisionRecord) => {
       this.decisionStatus.set(record.id, record.status);
+      this.decisionAttention.set(record.id, record.attention);
       this.decisionExpiry.set(record.id, record.expiresAt);
       for (const message of this.controller.thread.value.messages) {
         if (message.kind === 'tool_question' && message.questionId === record.id && message.expiresAt !== record.expiresAt) {
           this.controller.updateMessage<ToolQuestionMessage>(message.id, { expiresAt: record.expiresAt });
         }
       }
-      if (['pending', 'deferred'].includes(record.status)) return;
+      const dismissed = record.attention === 'dismissed';
+      const answered = record.status === 'answered' || record.attention === 'answered';
+      if (!dismissed && !answered && ['pending', 'deferred'].includes(record.status)) return;
       for (const message of this.controller.thread.value.messages) {
         if (message.kind === 'tool_approval' && message.approvalId === record.id) {
           this.controller.updateMessage<ToolApprovalMessage>(message.id, {
@@ -281,8 +287,8 @@ export class PersonaAdapter {
           });
         } else if (message.kind === 'tool_question' && message.questionId === record.id) {
           this.controller.updateMessage<ToolQuestionMessage>(message.id, {
-            status: record.status === 'answered' ? 'answered' : 'timed_out',
-            ...(record.answers?.length ? { answers: record.answers } : {}),
+            status: answered && !dismissed ? 'answered' : 'timed_out',
+            ...(answered && !dismissed && record.answers?.length ? { answers: record.answers } : {}),
             resolutionError: undefined,
           });
         }
@@ -496,10 +502,22 @@ export class PersonaAdapter {
       if (this.supportOptions.supportSendBlocked) throw new Error('Remote support readiness has expired.');
       const sendPath = await this.ci.send(selection, resolved.length ? resolved : undefined, humanSend);
       if (sendPath === 'queued') {
-        this.pendingSendHop = undefined;
-        this.removeOptimisticHumanMessage(humanSend.sendId);
-        if (sendOptions?.sendId) this.controller.markHumanSendQueued(sendOptions.sendId);
-        this.writeSendHop(this.controller.thread.value.id, hopMarks, 'queued');
+        const canSteerExplicitSendNow = Boolean(sendOptions?.explicitSendNow)
+          && !useCaseIntent
+          && !intentAgentId
+          && attachments.length === 0
+          && inputSource !== 'voice';
+        if (canSteerExplicitSendNow) {
+          // Stale idle controller raced a live backend run on explicit Send now: steer live instead of re-queuing.
+          const steerSend: HumanSendDispatch = { ...humanSend, route: 'steer', path: 'injected' };
+          const injectPath = await this.ci.injectMessage(text, undefined, selection, steerSend);
+          if (this.pendingSendHop) this.pendingSendHop.route = injectPath;
+        } else {
+          this.pendingSendHop = undefined;
+          this.removeOptimisticHumanMessage(humanSend.sendId);
+          if (sendOptions?.sendId) this.controller.markHumanSendQueued(sendOptions.sendId);
+          this.writeSendHop(this.controller.thread.value.id, hopMarks, 'queued');
+        }
       } else if (this.pendingSendHop) {
         this.pendingSendHop.route = sendPath ?? 'sent_fresh';
       }
@@ -509,7 +527,9 @@ export class PersonaAdapter {
       const queuedIds = this.optimisticUserMessages.get(optimisticText)?.filter(id => id !== optimisticRunMessageId) ?? [];
       if (queuedIds.length) this.optimisticUserMessages.set(optimisticText, queuedIds);
       else this.optimisticUserMessages.delete(optimisticText);
-      this.controller.transitionRun({ type: 'error', message: 'Message could not be delivered' });
+      if (!this.ci.graphRunning.value) {
+        this.controller.transitionRun({ type: 'error', message: 'Message could not be delivered' });
+      }
       this.writeSendHop(this.controller.thread.value.id, hopMarks, humanSend.path ?? 'sent_fresh');
       throw error;
     }
@@ -631,6 +651,9 @@ export class PersonaAdapter {
    * the user's click and this call).
    */
   async inject(text: string, attachments: Attachment[], sendOptions?: SendOptions): Promise<void> {
+    if (this.supportOptions.supportSendBlocked) {
+      throw new Error('Remote support readiness has expired.');
+    }
     const humanSend: HumanSendDispatch = {
       sendId: sendOptions?.sendId ?? newHumanSendId(),
       ...(sendOptions?.coalescedSendIds?.length ? { coalescedSendIds: [...sendOptions.coalescedSendIds] } : {}),
@@ -645,9 +668,14 @@ export class PersonaAdapter {
     const resolved = await Promise.all(mapped);
     if (this.isQueuedSendCancelled(sendOptions)) return;
     const metadata = {
+      ...(this.controller.thread.value.runLocation ? { runLocation: this.controller.thread.value.runLocation } : {}),
       ...(sendOptions?.inputSource ? { inputSource: sendOptions.inputSource } : {}),
       ...(sendOptions?.voiceTurnId ? { voiceTurnId: sendOptions.voiceTurnId } : {}),
       ...(sendOptions?.voiceIdentity ? { voiceIdentity: sendOptions.voiceIdentity } : {}),
+      modelSelection: this.controller.thread.value.providerId && this.controller.model.value.id ? 'explicit' : 'default',
+      ...(this.controller.thread.value.providerId ? { providerId: this.controller.thread.value.providerId } : {}),
+      ...(this.controller.thread.value.providerId && this.controller.model.value.id ? { modelId: this.controller.model.value.id } : {}),
+      ...(this.supportSessionMetadata()),
       ...(attachments.some(a => a.fileRef) ? { fileReferences: attachments.filter(a => a.fileRef).map(a => ({ ...a.fileRef, name: a.name, attachmentId: a.id })) } : {}),
     };
     const optimisticId = asMessageId(`user_${ humanSend.sendId }`);
@@ -670,7 +698,13 @@ export class PersonaAdapter {
     this.lastSendHopControllerAt = undefined;
     const marks = { adapterStart: Math.max(0, started - hopOrigin), userBubblePushed: Math.max(0, performance.now() - hopOrigin), ipcSendIssued: Math.max(0, performance.now() - hopOrigin) };
     this.pendingSendHop = { threadId: this.controller.thread.value.id, marks, origin: hopOrigin, messageCount: this.ci.messages.value.length, route: 'injected' };
-    await this.ci.injectMessage(text, resolved.length ? resolved : undefined, metadata, humanSend);
+    try {
+      await this.ci.injectMessage(text, resolved.length ? resolved : undefined, metadata, humanSend);
+    } catch (error) {
+      this.pendingSendHop = undefined;
+      this.removeOptimisticHumanMessage(humanSend.sendId);
+      throw error;
+    }
   }
 
   private isQueuedSendCancelled(options?: SendOptions): boolean {
@@ -743,7 +777,13 @@ export class PersonaAdapter {
   // short timer publishes the latest accumulated state at a bounded rate.
   /** Known outcome of each decision by id, so re-mapped cards keep their resolved state. */
   private readonly decisionStatus = new Map<string, import('@pkg/shared/decisions').DecisionRecord['status']>();
+  private decisionAttentionMap?: Map<string, import('@pkg/shared/decisions').DecisionRecord['attention']>;
   private readonly decisionExpiry = new Map<string, number>();
+
+  private get decisionAttention(): Map<string, import('@pkg/shared/decisions').DecisionRecord['attention']> {
+    this.decisionAttentionMap ??= new Map();
+    return this.decisionAttentionMap;
+  }
   private settleKnownDecisions(): void {
     this.controller.removeDuplicateMessages();
     for (const message of this.controller.thread.value.messages) {
@@ -778,6 +818,9 @@ export class PersonaAdapter {
   }
 
   private questionStatus(questionId: string | undefined): ToolQuestionMessage['status'] {
+    const attention = questionId ? this.decisionAttention.get(questionId) : undefined;
+    if (attention === 'dismissed') return 'timed_out';
+    if (attention === 'answered') return 'answered';
     const status = questionId ? this.decisionStatus.get(questionId) : undefined;
     if (!status || status === 'pending' || status === 'deferred') return 'pending';
 
@@ -785,6 +828,8 @@ export class PersonaAdapter {
   }
 
   private approvalDecision(approvalId: string | undefined): ToolApprovalMessage['decision'] {
+    const attention = approvalId ? this.decisionAttention.get(approvalId) : undefined;
+    if (attention === 'dismissed') return 'timed_out';
     const status = approvalId ? this.decisionStatus.get(approvalId) : undefined;
     if (!status || status === 'pending' || status === 'deferred') return 'pending';
 
@@ -872,10 +917,17 @@ export class PersonaAdapter {
         this.seen.add(b.id);
         const existingId = existing?.id ?? mapped.id;
         const update = this.keepResolution(existing, this.keepCreatedAt(b.id, existing, mapped));
+        if (existing) {
+          const nextMessage = { ...existing, ...update, id: existingId } as Message;
+          if (this.sameProjectedMessage(existing, nextMessage)) {
+            if (existingIndex !== undefined) indexById.set(mapped.id, existingIndex);
+            continue;
+          }
+        }
         this.controller.updateMessage(existingId, { ...update, id: existingId } as Partial<Message>, existingIndex);
         if (existingIndex !== undefined) {
           transcript = this.controller.thread.value.messages;
-          this.indexProducerRows(transcript, indexByProducer, indexByProducerAttempt);
+          this.updateProducerRowIndex(existing, transcript[existingIndex], existingIndex, indexByProducer, indexByProducerAttempt);
           indexById.set(mapped.id, existingIndex);
         }
       } else {
@@ -998,12 +1050,59 @@ export class PersonaAdapter {
     };
   }
 
+  private sameProjectedMessage(left: Message, right: Message): boolean {
+    return this.sameProjectedValue(left, right);
+  }
+
+  private sameProjectedValue(left: unknown, right: unknown): boolean {
+    if (Object.is(left, right)) return true;
+    if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') return false;
+    if (Array.isArray(left) || Array.isArray(right)) {
+      if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+      return left.every((value, index) => this.sameProjectedValue(value, right[index]));
+    }
+    const leftRecord = left as Record<string, unknown>;
+    const rightRecord = right as Record<string, unknown>;
+    for (const key of Object.keys(leftRecord)) {
+      const leftValue = leftRecord[key];
+      const rightValue = rightRecord[key];
+      if (leftValue === undefined && rightValue === undefined) continue;
+      if (!this.sameProjectedValue(leftValue, rightValue)) return false;
+    }
+    for (const key of Object.keys(rightRecord)) {
+      if (Object.hasOwn(leftRecord, key)) continue;
+      if (rightRecord[key] !== undefined) return false;
+    }
+    return true;
+  }
+
   private producerKey(producer: ProducerIdentity): string {
-    return JSON.stringify([producer.replyId, producer.segment]);
+    return `${ producer.replyId }\0${ producer.segment }`;
   }
 
   private producerAttemptKey(producer: ProducerIdentity): string {
-    return JSON.stringify([producer.producerKind, producer.runId, producer.replyId, producer.attempt, producer.streamId, producer.segment]);
+    return `${ producer.producerKind }\0${ producer.runId }\0${ producer.replyId }\0${ producer.attempt }\0${ producer.streamId }\0${ producer.segment }`;
+  }
+
+  private updateProducerRowIndex(
+    previous: Message | undefined,
+    updated: Message | undefined,
+    index: number,
+    indexByProducer: Map<string, number>,
+    indexByProducerAttempt: Map<string, number>,
+  ): void {
+    if (previous?.producer) {
+      const previousAttemptKey = this.producerAttemptKey(previous.producer);
+      if (indexByProducerAttempt.get(previousAttemptKey) === index) indexByProducerAttempt.delete(previousAttemptKey);
+      if (previous.superseded !== true) {
+        const previousKey = this.producerKey(previous.producer);
+        if (indexByProducer.get(previousKey) === index) indexByProducer.delete(previousKey);
+      }
+    }
+    if (updated?.producer) {
+      indexByProducerAttempt.set(this.producerAttemptKey(updated.producer), index);
+      if (updated.superseded !== true) indexByProducer.set(this.producerKey(updated.producer), index);
+    }
   }
 
   private indexProducerRows(

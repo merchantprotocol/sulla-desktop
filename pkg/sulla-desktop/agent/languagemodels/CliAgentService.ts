@@ -23,6 +23,7 @@ import { truncateToolPayload } from './cliTranscriptToolPayload';
 import { systemPromptFromMessages } from './cliSystemPromptFile';
 import { providerSessionStore } from './providerSessionStore';
 import { prepareWorkerTurnPrompt } from '../tools/agents/workerMessaging';
+import { isSystemSteer, onSteer, reofferPendingSteers, steerText } from '../utils/steerChannel';
 import * as providerUsage from '../usage/providerUsage';
 
 import type { BaseThreadState } from '@pkg/agent/nodes/Graph';
@@ -38,6 +39,10 @@ const STALL_TIMEOUT_MS = 15 * 60_000;
 export interface CliAgentEventResult {
   /** Provider-specific evidence that a model step received the submitted prompt. */
   modelRequestStarted?: boolean;
+  /** True when the provider begins a new response segment (for example after a live steer). */
+  messageBoundary?: boolean;
+  /** True when the protocol just entered a safe boundary to re-offer deferred steers. */
+  reofferSteers?: boolean;
   text?:      string;
   finalText?: string;
   terminal?:  boolean;
@@ -79,6 +84,10 @@ export interface CliTurnProtocol {
   start(): void;
   mayHaveExecutedWork?(): boolean;
   receive(message: unknown): CliAgentEventResult;
+  /** Deliver a mid-turn steer into the live session; returns true if accepted. */
+  steer?(message: ChatMessage, text: string): boolean;
+  /** Close steering on turn end/failure; when handBack is true, unconsumed steers return to pending. */
+  closeSteering?(handBack: boolean): void;
 }
 
 export interface CliAgentSpec {
@@ -275,7 +284,18 @@ export class CliAgentService extends BaseLanguageModel {
       },
     };
     let streamedText = '';
+    let pendingBoundaryBreak = false;
+    guardedCallbacks.onMessageBoundary = () => {
+      if (streamedText) pendingBoundaryBreak = true;
+      callbacks.onMessageBoundary?.();
+    };
     guardedCallbacks.onToken = (token: string) => {
+      if (token) {
+        if (pendingBoundaryBreak && streamedText && !streamedText.endsWith('\n\n')) {
+          streamedText += '\n\n';
+        }
+        pendingBoundaryBreak = false;
+      }
       streamedText += token;
       callbacks.onToken?.(token);
     };
@@ -481,6 +501,7 @@ export class CliAgentService extends BaseLanguageModel {
       let stdoutBuffer = '';
       let stderrBuffer = '';
       let text = '';
+      let pendingBoundaryBreak = false;
       let sessionId = existingSession;
       let usage: any = null;
       let errorMessage = '';
@@ -494,9 +515,11 @@ export class CliAgentService extends BaseLanguageModel {
       let unresolvedTool = false;
       let watchdog: ReturnType<typeof setInterval> | undefined;
       let terminationPromise: Promise<void> | undefined;
+      let stopSteerNotice: () => void = () => {};
+      let protocol: CliTurnProtocol | undefined;
       const safeToReplay = () => !protocol?.mayHaveExecutedWork?.() && liveness.toolsInFlight === 0 && !unresolvedTool && !(this.spec.avoidReplayAfterTools && (sawToolExecution || text));
 
-      const cleanup = () => {
+      const cleanup = (handBackSteers = true) => {
         try { mcpSession?.revoke() } catch { /* already revoked */ }
         if (mcpConfigPath) {
           try {
@@ -507,6 +530,8 @@ export class CliAgentService extends BaseLanguageModel {
         }
         options.signal?.removeEventListener('abort', abort);
         if (watchdog) clearInterval(watchdog);
+        stopSteerNotice();
+        protocol?.closeSteering?.(handBackSteers);
       };
       const remoteKill = async(signal: 'TERM' | 'KILL') => {
         if (useContainerTransport && transport && transportContext) {
@@ -522,6 +547,7 @@ export class CliAgentService extends BaseLanguageModel {
       const stop = () => {
         if (terminationPromise) return terminationPromise;
         stopped = true;
+        protocol?.closeSteering?.(true);
         try { mcpSession?.revoke() } catch { /* already revoked */ }
         terminationPromise = terminateCliChild(proc, remoteKill);
         return terminationPromise;
@@ -529,7 +555,7 @@ export class CliAgentService extends BaseLanguageModel {
       const rejectOnce = (error: Error) => {
         if (settled) return;
         settled = true;
-        cleanup();
+        cleanup(true);
         reject(error);
       };
       const abort = () => {
@@ -544,6 +570,38 @@ export class CliAgentService extends BaseLanguageModel {
       else options.signal?.addEventListener('abort', abort);
 
       if (stopped) return;
+
+      protocol = mcpSession ? this.spec.createToolProtocol?.(
+        context, prompt, message => proc.stdin.write(`${ JSON.stringify(message) }\n`), () => proc.stdin.end(),
+      ) : undefined;
+
+      // Steers already in this prompt are not late; only later ones are offered.
+      // Protocols with live steering (e.g. Antigravity ACP) accept steers at safe
+      // boundaries; one-shot stdin CLIs decline them and announce next-step delivery.
+      const promptMeta = new Set(messages.map(message => message.metadata).filter(Boolean));
+      stopSteerNotice = onSteer(options.state, (steer) => {
+        if (promptMeta.has(steer.metadata)) return false;
+        if (protocol?.steer) {
+          const steerBody = steerText(steer);
+          if (!steerBody.trim()) return false;
+          const taken = protocol.steer(steer, steerBody);
+          if (taken) {
+            try {
+              callbacks.onActivity?.(isSystemSteer(steer)
+                ? `Delivering update to ${ this.spec.name }…`
+                : `Steering ${ this.spec.name } with your message…`);
+            } catch { /* UI callback */ }
+            return true;
+          }
+          if (!isSystemSteer(steer)) {
+            try { callbacks.onActivity?.(`Your message will reach ${ this.spec.name } after its current step`) } catch { /* UI callback */ }
+          }
+          return false;
+        }
+        if (isSystemSteer(steer)) return false;
+        try { callbacks.onActivity?.(`Your message will reach ${ this.spec.name } after its current step`) } catch { /* UI callback */ }
+        return false;
+      });
 
       watchdog = setInterval(() => {
         const verdict = liveness.verdict();
@@ -572,9 +630,6 @@ export class CliAgentService extends BaseLanguageModel {
       }, 30_000);
       watchdog.unref?.();
 
-      const protocol = mcpSession && this.spec.createToolProtocol?.(
-        context, prompt, message => proc.stdin.write(`${ JSON.stringify(message) }\n`), () => proc.stdin.end(),
-      );
       const processLine = (line: string) => {
         const trimmed = line.trim();
         if (!trimmed) return;
@@ -585,6 +640,10 @@ export class CliAgentService extends BaseLanguageModel {
           callbacks.onModelRequestStart?.();
           void preparedWorkerPrompt.acknowledge().catch(error =>
             log.warn(`[${ this.spec.name }] queued worker-message acknowledgement failed: ${ (error as Error)?.message ?? error }`));
+        }
+        if (event.messageBoundary) {
+          if (text) pendingBoundaryBreak = true;
+          try { callbacks.onMessageBoundary?.() } catch { /* UI callback */ }
         }
         if (event.toolState?.toolUseId) {
           if (this.spec.avoidReplayAfterTools) sawToolExecution = true;
@@ -625,8 +684,18 @@ export class CliAgentService extends BaseLanguageModel {
         }
         const delta = event.text || (!text ? event.finalText : undefined);
         if (delta) {
+          if (pendingBoundaryBreak && text && !text.endsWith('\n\n')) {
+            text += '\n\n';
+          }
+          pendingBoundaryBreak = false;
           text += delta;
           try { callbacks.onToken?.(delta) } catch { /* UI callback */ }
+        }
+        if (protocol?.steer && !event.terminal && !event.error && (
+          (event.toolState?.status && event.toolState.status !== 'started' && liveness.toolsInFlight === 0)
+          || (event.reofferSteers && liveness.toolsInFlight === 0)
+        )) {
+          reofferPendingSteers(options.state);
         }
       };
 
@@ -670,6 +739,8 @@ export class CliAgentService extends BaseLanguageModel {
         if (terminationPromise && (options.signal?.aborted || errorMessage)) {
           options.signal?.removeEventListener('abort', abort);
           if (watchdog) clearInterval(watchdog);
+          stopSteerNotice();
+          protocol?.closeSteering?.(true);
           try { mcpSession?.revoke() } catch { /* already revoked */ }
           if (mcpConfigPath) {
             try {
@@ -688,7 +759,8 @@ export class CliAgentService extends BaseLanguageModel {
           return;
         }
         settled = true;
-        cleanup();
+        const cleanTerminal = !options.signal?.aborted && !errorMessage && code === 0 && sawTerminalResult && Boolean(text.trim());
+        cleanup(!cleanTerminal);
         if (options.signal?.aborted) {
           const error = new Error(`${ this.spec.name } run aborted`);
           error.name = 'AbortError';

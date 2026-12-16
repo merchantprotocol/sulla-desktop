@@ -31,12 +31,15 @@ export type SteerListener = (message: ChatMessage) => boolean;
 
 const listeners = new WeakMap<object, Set<SteerListener>>();
 const STEER_CONSUMED_CALLBACK = Symbol('steer-consumed-callback');
+const STEER_DELIVERED_CALLBACK = Symbol('steer-delivered-callback');
 const PARENT_INPUT_WAIT_RECORDER = Symbol('parent-input-wait-recorder');
 const STEER_CONSUMED_PROMISE = Symbol('steer-consumed-promise');
 
 export interface SteerInjectionOptions {
   /** Runtime-only callback; it is deliberately non-enumerable and never persisted with thread state. */
   onConsumed?: (message: ChatMessage, boundary: ParentInputWaitBoundary) => Promise<void> | void;
+  /** Runtime-only observer fired when steerPending flips true -> false. */
+  onDelivered?: (message: ChatMessage, boundary: ParentInputWaitBoundary) => void;
   /** Injected with the steer so the same recorder owns both defer and delivery events. */
   recorder?: ParentInputWaitRecorder;
 }
@@ -63,6 +66,10 @@ export function markSteerDelivered(message: ChatMessage, boundary: ParentInputWa
     meta.steerPending = false;
     meta.steerDeliveredAt = Date.now();
     const deliveredBoundary = meta.parentInputWaitBoundary === 'followup' ? 'followup' : boundary;
+    const onDelivered = (message as any)[STEER_DELIVERED_CALLBACK] as SteerInjectionOptions['onDelivered'] | undefined;
+    if (onDelivered) {
+      try { onDelivered(message, deliveredBoundary) } catch { /* observer cannot break delivery */ }
+    }
     const waits = Array.isArray(meta.parentInputWait) ? meta.parentInputWait as ParentInputWaitRecord[] : [];
     if (waits.length) {
       const recorder = ((message as any)[PARENT_INPUT_WAIT_RECORDER] as ParentInputWaitRecorder | undefined) ?? parentInputWaitRecorderProvider.get();
@@ -125,6 +132,7 @@ export function injectSteer(state: {
     state.metadata.reportingSteerRevision = (state.metadata.reportingSteerRevision ?? 0) + 1;
   }
   if (options.onConsumed) Object.defineProperty(message, STEER_CONSUMED_CALLBACK, { value: options.onConsumed, configurable: true });
+  if (options.onDelivered) Object.defineProperty(message, STEER_DELIVERED_CALLBACK, { value: options.onDelivered, configurable: true });
   if (options.recorder) Object.defineProperty(message, PARENT_INPUT_WAIT_RECORDER, { value: options.recorder, configurable: true });
   (message as any).metadata = { ...((message as any).metadata || {}), steerPending: true };
   DeferredStallInput.appendActionable(state, message);

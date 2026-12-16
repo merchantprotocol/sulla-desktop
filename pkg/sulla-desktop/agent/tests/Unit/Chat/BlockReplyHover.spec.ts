@@ -13,11 +13,12 @@ import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController'
 
 vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: vi.fn(), send: vi.fn(), on: vi.fn(), removeListener: vi.fn() } }));
 
-function mountTurn() {
+function mountTurn(slots?: Record<string, string>) {
   const controller = { thread: computed(() => ({ id: 't1' })), regenerate: vi.fn(), togglePin: vi.fn(), messages: ref([]) };
   return mount(TurnSulla, {
     attachTo: document.body,
     props:    { msg: { id: 'm1', kind: 'sulla', role: 'assistant', text: 'Draft Slack DM to MJ for your approval.', createdAt: Date.now() } as any },
+    slots,
     global:   { provide: { [ChatControllerKey as symbol]: controller } },
   });
 }
@@ -62,6 +63,28 @@ describe('replying to one block of a Sulla message', () => {
     vi.advanceTimersByTime(1000);
     await nextTick();
 
+    expect(turn.find('.block-reply').exists()).toBe(false);
+    turn.unmount();
+  });
+
+  // risk: supporting-report citation rows are <li> elements inside the turn;
+  // matching REPLY_BLOCKS across the whole turn painted .block-reply over Download
+  it('never shows the block Reply button over supporting-report citation rows', async() => {
+    const turn = mountTurn({
+      sources: '<ul class="supporting-reports"><li class="report-row"><span>Report</span><button type="button" class="download-btn">Download</button></li></ul>',
+    });
+
+    await turn.find('.supporting-reports .report-row').trigger('mousemove');
+    expect(turn.find('.block-reply').exists()).toBe(false);
+
+    await turn.find('.supporting-reports .download-btn').trigger('mousemove');
+    expect(turn.find('.block-reply').exists()).toBe(false);
+
+    // Moving from a body paragraph straight onto a citation action clears it immediately.
+    await turn.find('.chat-body p').trigger('mousemove');
+    expect(turn.find('.block-reply').exists()).toBe(true);
+
+    await turn.find('.supporting-reports .download-btn').trigger('mousemove');
     expect(turn.find('.block-reply').exists()).toBe(false);
     turn.unmount();
   });

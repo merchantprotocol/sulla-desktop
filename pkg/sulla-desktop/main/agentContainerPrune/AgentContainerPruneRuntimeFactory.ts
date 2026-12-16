@@ -14,6 +14,7 @@ import { DataDiskHealthService } from '@pkg/backend/sullaRuntime/DataDiskHealthS
 import { getWakeAdmission } from '@pkg/main/power/WakeAdmissionRuntime';
 import Logging from '@pkg/utils/logging';
 
+import { AgentContainerGitSafetyGate } from './AgentContainerGitSafetyGate';
 import { AgentContainerInventory, type AgentContainerDockerCommandPort } from './AgentContainerInventory';
 import {
   AgentContainerDiskUsageProbe,
@@ -87,7 +88,9 @@ export class AgentContainerPruneRuntimeFactory {
     const results = new AgentContainerPruneLastResultStore(path.join(this.userDataPath, AGENT_CONTAINER_PRUNE_RESULT_FILE));
     const lock = new FileAgentContainerPruneExecutionLock(path.join(this.userDataPath, AGENT_CONTAINER_PRUNE_LOCK_FILE));
     // The one remover for containers and workspace directories, on the gate the launcher shares.
-    const remover = new AgentContainerRemover({ inventory, gate: AgentWorkspaceRemovalGateRegistry.shared(), logger: this.logger });
+    // Every container removal must first prove the checkout in its writable layer is pushed.
+    const gitSafety = new AgentContainerGitSafetyGate({ directories: new GuestConversationWorkspaceRemover(this.guestScript, this.conversationsRoot) });
+    const remover = new AgentContainerRemover({ inventory, gate: AgentWorkspaceRemovalGateRegistry.shared(), logger: this.logger, gitSafety });
 
     return new AgentContainerPruner({
       inventory,

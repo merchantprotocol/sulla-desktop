@@ -6,6 +6,7 @@ import type { DecisionRecord } from '@pkg/shared/decisions';
 import { DecisionAnswerRepository, type DecisionQueryClient } from './DecisionAnswerRepository';
 import { DecisionExpiryRepository, type DecisionExpiryScope } from './DecisionExpiryRepository';
 import { DecisionRouteTransitionSqlBuilder, type DecisionRoutePatch, type DecisionSettlementStatus, type DecisionTransitionActor } from './DecisionRouteTransitionSqlBuilder';
+import { QuestionChatSyncRepository, type SettleQuestionInChatParams } from './QuestionChatSyncRepository';
 import type { AgentJobTaskTarget } from '../database/models/AgentJobMessagingModel';
 import type { DecisionCardHop } from '../services/DecisionCardTargetResolver';
 
@@ -15,6 +16,7 @@ export class PendingDecisionRepository {
     private readonly transitions = new DecisionRouteTransitionSqlBuilder(),
     private readonly expiry = new DecisionExpiryRepository(client),
     private readonly answerPersistence = new DecisionAnswerRepository(client),
+    private readonly chatSync = new QuestionChatSyncRepository(client),
   ) {}
 
   async claimHolder(id: string, expectedHolderIndex: number, actor: DecisionTransitionActor, routePatch: DecisionRoutePatch): Promise<boolean> {
@@ -308,6 +310,18 @@ export class PendingDecisionRepository {
 
   async markJobAnswerDelivered(id: string): Promise<boolean> {
     return this.answerPersistence.markJobAnswerDelivered(id);
+  }
+
+  async hasHumanReplyAfter(threadId: string, afterMs: number): Promise<boolean> {
+    return this.chatSync.hasHumanReplyAfter(threadId, afterMs);
+  }
+
+  async settleQuestionInChat(params: SettleQuestionInChatParams): Promise<DecisionRecord | undefined> {
+    return this.chatSync.settleQuestionInChat(params);
+  }
+
+  async findOpenPlainQuestionsBefore(conversationId: string, beforeCreatedAt: number, excludeId: string): Promise<DecisionRecord[]> {
+    return this.chatSync.findOpenPlainQuestionsBefore(conversationId, beforeCreatedAt, excludeId);
   }
 
   /** Files publish approvals outlive the app session that created them; every other approval is session-bound. */

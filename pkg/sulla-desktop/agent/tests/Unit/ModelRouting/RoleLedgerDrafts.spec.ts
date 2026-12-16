@@ -38,7 +38,7 @@ describe('unsaved model choices are visible and survive leaving the page', () =>
   it('adds the connected Antigravity CLI default to each cloud role', async() => {
     const s = state();
     s.providers.push({
-      id: 'antigravity', name: 'Google Antigravity', connected: true, local: false,
+      id: 'antigravity', name: 'Google Antigravity', connected: true, local: false, accessMethod: 'subscription-cli', accessLabel: 'Subscription · CLI',
       models: [{ id: 'antigravity', label: 'Auto (Antigravity default)' }],
     });
     const w = mountLedger(s);
@@ -49,7 +49,7 @@ describe('unsaved model choices are visible and survive leaving the page', () =>
       await add.trigger('click');
       expect(w.get(`[aria-label^="Google Antigravity model for ${ role }:"]`).text()).toBe('Auto (Antigravity default)');
     }
-    expect(w.findAll('.ld-line').filter(line => line.text().includes('CLI account · Desktop chat'))).toHaveLength(4);
+    expect(w.findAll('.ld-line').filter(line => line.text().includes('Subscription · CLI'))).toHaveLength(4);
     w.unmount();
   });
 

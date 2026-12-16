@@ -4,7 +4,9 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { resolveAntigravityModelAndEffort } from './AntigravityModelCatalog';
+import { isPendingSteer, markSteerDelivered, markSteerPending } from '../utils/steerChannel';
 
+import type { ChatMessage } from './BaseLanguageModel';
 import type { CliAgentEventResult, CliAgentRunContext, CliTurnProtocol } from './CliAgentService';
 
 const SERVER = 'sulla-native';
@@ -34,6 +36,21 @@ function normalizeUsage(usage: any): Record<string, number> | undefined {
   return Object.keys(result).length ? result : undefined;
 }
 
+function mergeUsage(
+  accumulated: Record<string, number> | undefined,
+  next: Record<string, number> | undefined,
+): Record<string, number> | undefined {
+  if (!next) return accumulated;
+  if (!accumulated) return { ...next };
+  const merged: Record<string, number> = { ...accumulated };
+  for (const [key, value] of Object.entries(next)) {
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      merged[key] = (merged[key] ?? 0) + value;
+    }
+  }
+  return merged;
+}
+
 /** One ACP process and one Sulla MCP lease per turn. Loading a session never sends a prompt. */
 export function antigravityToolProtocol(
   { existingSession, mcpSession, model, effort, containerRuntime }: CliAgentRunContext,
@@ -49,10 +66,27 @@ export function antigravityToolProtocol(
   let activeConfig: { id: number; configId: 'model' | 'thought_level'; value: string } | null = null;
   let sessionId: string | undefined;
   let prompting = false;
+  let activePromptId = 3;
+  let nextPromptId = 100;
   let cancelledSinceProgress = false;
+  let cancelSentForPrompt = false;
+  let steeringClosed = false;
+  let promptObservedProgress = false;
+  let initialModelRequestReported = false;
+  let pendingApprovedToolCount = 0;
+  let accumulatedUsage: Record<string, number> | undefined;
   const toolInputs = new Map<string, unknown>();
+  const inFlightToolIds = new Set<string>();
+  const queuedSteers: Array<{ message: ChatMessage; text: string }> = [];
+  let inFlightSteers: ChatMessage[] = [];
   const request = (id: number, method: string, params: object) => send({ jsonrpc: '2.0', id, method, params });
+  const handBackSteers = () => {
+    for (const item of queuedSteers.splice(0)) markSteerPending(item.message);
+    for (const steer of inFlightSteers.splice(0)) markSteerPending(steer);
+  };
   const fail = (error: string) => {
+    steeringClosed = true;
+    handBackSteers();
     queueMicrotask(end);
     return { error };
   };
@@ -65,13 +99,33 @@ export function antigravityToolProtocol(
     }
     activeConfig = null;
     prompting = true;
-    request(3, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: prompt }] });
+    promptObservedProgress = false;
+    activePromptId = 3;
+    request(activePromptId, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: prompt }] });
     return { sessionId, activity: 'Antigravity is working…' };
   };
 
   return {
     start: () => request(1, 'initialize', { protocolVersion: 1, clientCapabilities: {} }),
     mayHaveExecutedWork: () => prompting,
+    steer(message: ChatMessage, text: string): boolean {
+      // Safe boundary: only interrupt between tool calls once the active prompt has observed progress.
+      if (steeringClosed || !prompting || !promptObservedProgress || !sessionId || inFlightToolIds.size > 0 || pendingApprovedToolCount > 0) return false;
+      queuedSteers.push({ message, text });
+      if (!cancelSentForPrompt) {
+        cancelSentForPrompt = true;
+        send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } });
+      }
+      return true;
+    },
+    closeSteering(handBack: boolean): void {
+      steeringClosed = true;
+      if (handBack) handBackSteers();
+      else {
+        queuedSteers.length = 0;
+        inFlightSteers.length = 0;
+      }
+    },
     receive(raw): CliAgentEventResult {
       if (!raw || typeof raw !== 'object') return {};
       const message = raw as Record<string, any>;
@@ -85,11 +139,14 @@ export function antigravityToolProtocol(
           // In container mode the isolated agent container is the sandbox, so
           // shell/file/web tools and sulla-native MCP are approved while native
           // orchestration tools are denied per-call via reject_once. Outside a
-          // container, only sulla-native MCP calls are approved.
-          const allowed = prompting && message.params?.sessionId === sessionId && (isSullaMcp || isAllowedContainerTool);
+          // container, only sulla-native MCP calls are approved. Never approve
+          // new tools while a steer cancel is already in flight.
+          const allowed = !cancelSentForPrompt && prompting && message.params?.sessionId === sessionId && (isSullaMcp || isAllowedContainerTool);
           const allowOption = allowed ? options.find((option: any) => option?.kind === 'allow_once') : undefined;
           if (allowOption) {
             cancelledSinceProgress = false;
+            if (typeof call?.toolCallId === 'string' && call.toolCallId) inFlightToolIds.add(call.toolCallId);
+            else pendingApprovedToolCount++;
             send({ jsonrpc: '2.0', id: message.id, result: { outcome: { outcome: 'selected', optionId: allowOption.optionId } } });
           } else {
             // Prefer ACP reject_once so only this tool call is denied and the
@@ -98,7 +155,7 @@ export function antigravityToolProtocol(
             if (rejectOption) {
               send({ jsonrpc: '2.0', id: message.id, result: { outcome: { outcome: 'selected', optionId: rejectOption.optionId } } });
             } else {
-              cancelledSinceProgress = true;
+              if (!cancelSentForPrompt) cancelledSinceProgress = true;
               send({ jsonrpc: '2.0', id: message.id, result: { outcome: { outcome: 'cancelled' } } });
             }
           }
@@ -144,8 +201,28 @@ export function antigravityToolProtocol(
         }
         return dispatchNextConfigOrPrompt();
       }
-      if (message.id === 3) {
-        if (message.error || message.result?.stopReason !== 'end_turn') {
+      if (prompting && message.id === activePromptId) {
+        const stepUsage = normalizeUsage(message.result?.usage);
+        accumulatedUsage = mergeUsage(accumulatedUsage, stepUsage);
+        inFlightToolIds.clear();
+        pendingApprovedToolCount = 0;
+        const stopReason = message.result?.stopReason;
+        if (!message.error && queuedSteers.length > 0 && (stopReason === 'cancelled' || stopReason === 'end_turn')) {
+          const taken = queuedSteers.splice(0);
+          inFlightSteers = [...inFlightSteers, ...taken.map(item => item.message)];
+          activePromptId = nextPromptId++;
+          cancelSentForPrompt = false;
+          cancelledSinceProgress = false;
+          promptObservedProgress = false;
+          const steerPrompt = taken.map(item => `User:\n${ item.text }`).join('\n\n');
+          request(activePromptId, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: steerPrompt }] });
+          return {
+            activity: 'Google Antigravity picked up your message',
+            messageBoundary: true,
+            ...(accumulatedUsage ? { usage: accumulatedUsage } : {}),
+          };
+        }
+        if (message.error || stopReason !== 'end_turn') {
           const detail = typeof message.error?.message === 'string' && message.error.message.trim()
             ? message.error.message.trim()
             : 'Antigravity stopped before completing the turn.';
@@ -154,24 +231,58 @@ export function antigravityToolProtocol(
         if (cancelledSinceProgress) {
           return fail('Antigravity stopped after a tool permission request was cancelled.');
         }
+        for (const steer of inFlightSteers.splice(0)) {
+          if (isPendingSteer(steer)) markSteerDelivered(steer, 'steer_listener');
+        }
+        const reportInitialModelRequest = !initialModelRequestReported;
+        initialModelRequestReported = true;
+        steeringClosed = true;
         queueMicrotask(end);
-        return { terminal: true, usage: normalizeUsage(message.result?.usage) };
+        return {
+          terminal: true,
+          usage: accumulatedUsage,
+          ...(reportInitialModelRequest ? { modelRequestStarted: true } : {}),
+        };
       }
 
       // session/load can emit historical updates. Only the new turn can reach
       // the transcript, liveness callbacks and uncertain-outcome tracking.
       if (!prompting || message.method !== 'session/update' || message.params?.sessionId !== sessionId) return {};
       const update = message.params.update;
+      let firstProgressFields: Partial<CliAgentEventResult> = {};
+      if (!promptObservedProgress && update && typeof update.sessionUpdate === 'string') {
+        promptObservedProgress = true;
+        for (const steer of inFlightSteers.splice(0)) {
+          if (isPendingSteer(steer)) markSteerDelivered(steer, 'steer_listener');
+        }
+        firstProgressFields = {
+          ...(initialModelRequestReported ? {} : { modelRequestStarted: true }),
+          reofferSteers: true,
+        };
+        initialModelRequestReported = true;
+      }
       if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
         if (update.content.text) cancelledSinceProgress = false;
-        return { text: update.content.text };
+        return { ...firstProgressFields, text: update.content.text };
       }
-      if (update?.sessionUpdate !== 'tool_call' && update?.sessionUpdate !== 'tool_call_update') return {};
-      if (typeof update.toolCallId !== 'string') return {};
+      if (update?.sessionUpdate !== 'tool_call' && update?.sessionUpdate !== 'tool_call_update') return firstProgressFields;
+      if (typeof update.toolCallId !== 'string') return firstProgressFields;
       const toolUseId = update.toolCallId;
       const toolName = update.rawInput?.ToolName ?? update.name ?? update.title ?? 'tool';
       if (update.rawInput !== undefined) toolInputs.set(toolUseId, update.rawInput);
-      const status = update.status === 'completed' || update.status === 'failed' ? update.status : 'started';
+      const rawStatus = typeof update.status === 'string' ? update.status : '';
+      const status: 'started' | 'completed' | 'failed' | 'error' | 'cancelled' =
+        rawStatus === 'completed' || rawStatus === 'failed' || rawStatus === 'error' || rawStatus === 'cancelled'
+          ? rawStatus
+          : 'started';
+      if (status === 'started') {
+        if (!inFlightToolIds.has(toolUseId)) {
+          inFlightToolIds.add(toolUseId);
+          pendingApprovedToolCount = Math.max(0, pendingApprovedToolCount - 1);
+        }
+      } else {
+        inFlightToolIds.delete(toolUseId);
+      }
       if (status === 'completed') cancelledSinceProgress = false;
       const input = update.rawInput ?? toolInputs.get(toolUseId);
       const rawOutput = update.rawOutput;
@@ -180,13 +291,14 @@ export function antigravityToolProtocol(
         : rawOutput !== undefined && rawOutput !== null ? JSON.stringify(rawOutput).length : 0;
       if (status !== 'started') toolInputs.delete(toolUseId);
       return {
+        ...firstProgressFields,
         toolState: { toolUseId, toolName, status },
         toolEvent: status === 'started' ? undefined : {
           toolUseId,
           toolName,
           ...(input !== undefined ? { input } : {}),
           resultChars,
-          isError: status === 'failed',
+          isError: status === 'failed' || status === 'error' || status === 'cancelled',
         },
       };
     },

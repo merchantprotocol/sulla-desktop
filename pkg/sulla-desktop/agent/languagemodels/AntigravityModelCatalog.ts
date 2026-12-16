@@ -72,7 +72,7 @@ export class AntigravityModelCatalog {
 
   constructor(
     private readonly runner: AntigravityModelCommandRunner = {
-      run: command => runCommand(command, [], { runInGuest: true, timeoutMs: 12_000, maxOutputChars: 32_000 }),
+      run: command => runCommand(command, [], { runInGuest: true, target: 'vm', timeoutMs: 12_000, maxOutputChars: 32_000 }),
     },
   ) {}
 

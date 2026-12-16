@@ -61,6 +61,10 @@ export class DecisionAttention {
     return this.actionability(now).canDismiss(record, now);
   }
 
+  static isAnsweredInChat(record: Pick<DecisionRecord, 'answeredBy' | 'payload'> | null | undefined): boolean {
+    return (record?.answeredBy?.kind === 'human' && record.answeredBy.via === 'chat') || record?.payload?.answeredInChat === true;
+  }
+
   static label(record: DecisionRecord, now = Date.now()): string {
     const actionability = this.actionability(now);
     if (record.supersededBy) return 'Duplicate request';
@@ -70,6 +74,9 @@ export class DecisionAttention {
     if (record.attention === 'dismissed') return 'Dismissed';
     if (record.answerDelivery === 'processing') return 'Delivering answer';
     if (record.answerDelivery === 'queued') return 'Answer queued';
+    if ((record.answerDelivery === 'delivered' || record.attention === 'answered' || record.status === 'answered') && this.isAnsweredInChat(record)) {
+      return 'Answered in chat';
+    }
     if (record.answerDelivery === 'delivered') return 'Answered';
     if (record.attention === 'answered' || record.status === 'answered') return 'Answered';
     if (actionability.isLive(record, now)) return record.kind === 'approval' ? 'Approval needed' : 'Needs your answer';

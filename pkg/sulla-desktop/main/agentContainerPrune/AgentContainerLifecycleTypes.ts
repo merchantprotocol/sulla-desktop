@@ -21,12 +21,41 @@ export interface AgentContainerLifecycleSettings {
    * reclaim still stops once free space is over lowDiskTargetFreeBytes.
    */
   pressureLowDisk?: boolean;
+  /**
+   * How long a container of a cleanly completed job stays after it exits
+   * before the timer removes it. Absent = idleRetentionMs.
+   */
+  terminalGraceMs?: number;
+  /**
+   * How long a container of a blocked, failed, lost or stopped task stays
+   * (it is a recovery source a human may act on). Absent = idleRetentionMs.
+   */
+  recoveryGraceMs?: number;
+  /**
+   * How long an exited generation that a newer generation of the same
+   * job/thread has replaced stays before removal. Absent = 10 minutes.
+   */
+  supersededGraceMs?: number;
+  /**
+   * VM data-disk used percentage that also enters low-disk mode (and that the
+   * pass must get back under). Absent = only the free-bytes trigger applies.
+   */
+  lowDiskTriggerUsedPercent?: number;
 }
 
 export type AgentContainerLifecycleMode = 'timer' | 'low-disk';
 
-/** Why a container is idle; all states share the one idle retention. */
-export type AgentContainerLifecycleState = 'parked' | 'finished' | 'stopped' | 'failed';
+/**
+ * Why a container is idle. `superseded` means a newer generation of the same
+ * job/thread exists, so this one can never be resumed again.
+ */
+export type AgentContainerLifecycleState = 'parked' | 'finished' | 'stopped' | 'failed' | 'superseded';
+
+/** Pass-level facts about a container that need the whole inventory to decide. */
+export interface AgentContainerLifecycleContext {
+  /** Name of the newer running/exited generation that replaced this container, if any. */
+  supersededBy?: string;
+}
 
 /** Why a pass removes a container: its idle state on the timer path, or low disk (C4'). */
 export type AgentContainerRemovalReason = AgentContainerLifecycleState | 'low-disk';

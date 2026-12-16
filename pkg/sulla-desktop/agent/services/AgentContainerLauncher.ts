@@ -41,6 +41,7 @@ import { getIntegrationService } from './IntegrationService';
 import { getWebSocketClientService } from './WebSocketClientService';
 import { AgentPersistenceKey, AgentWorkspaceGitStateRecorder, type AgentWorkspaceGitStateSummary, type AgentWorkspaceGitStateTarget } from './AgentWorkspaceGitStateRecorder';
 import { GuestAtomicFileWriter, GuestDockerContainerExec, GuestWorkspaceLaunchLease } from './AgentWorkspaceGitStateGuestPorts';
+import { GuestCommandRunner } from './GuestCommandRunner';
 import { agentContainerWakeBindings, type WorkspaceRemovalGateHold } from './AgentContainerWakeBindings';
 import { AgentContainerWakeFlow, ContainerStopReasonPolicy } from './AgentContainerWakeFlow';
 import { getServiceLifecycleManager } from './ServiceLifecycleManager';
@@ -280,7 +281,7 @@ async function lockedVaultError(): Promise<AgentLaunchError> {
  * against the container's networks before it counts.
  */
 async function connectServiceNetwork(containerName: string): Promise<void> {
-  const connected = async() => (await guestExec([
+  const connected = async() => (await guestQuery([
     'docker', 'inspect', '--format', '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}', containerName,
   ])).stdout.split(/\s+/).includes('sulla_default');
 
@@ -404,12 +405,17 @@ export async function retryWhileGuestStarting<T>(
     try {
       return await step();
     } catch (error) {
-      const starting = (error as { exitCode?: unknown })?.exitCode === 255 && !(error as { stderr?: string }).stderr?.trim();
+      const starting = GuestCommandRunner.isTransportFailure((error ?? {}) as { exitCode?: unknown; stderr?: string });
       if (!starting || attempt >= attempts) throw error;
       console.warn(`[AgentContainer] Guest command channel not ready (attempt ${ attempt }/${ attempts }); retrying`);
       await sleep(delayMs);
     }
   }
+}
+
+/** Read-only guest commands are safe to repeat when the exec channel loses their exit status. */
+function guestQuery(args: string[]): Promise<{ stdout: string; stderr: string }> {
+  return retryWhileGuestStarting(() => guestExec(args), 4, 500);
 }
 
 function guestExec(args: string[], input?: string, signal?: AbortSignal): Promise<{ stdout: string; stderr: string }> {
@@ -471,7 +477,7 @@ class GuestDockerRuntimeDriver implements ContainerRuntimeDriver {
       if (!/no such (container|object)|not running/i.test(String(error))) throw error;
     });
   }
-  async inspect(id: string): Promise<any> { return JSON.parse((await guestExec(['docker', 'inspect', id])).stdout)[0] }
+  async inspect(id: string): Promise<any> { return JSON.parse((await guestQuery(['docker', 'inspect', id])).stdout)[0] }
   async remove(id: string, force = true): Promise<void> {
     await guestExec(['docker', 'rm', ...(force ? ['--force'] : []), id]).catch(error => {
       if (!String(error).includes('No such container')) throw error;
@@ -481,7 +487,7 @@ class GuestDockerRuntimeDriver implements ContainerRuntimeDriver {
   async list(label?: string): Promise<any[]> {
     const args = ['docker', 'ps', '--all', '--format', '{{json .}}'];
     if (label) args.push('--filter', `label=${ label }`);
-    const output = (await guestExec(args)).stdout.trim();
+    const output = (await guestQuery(args)).stdout.trim();
     return output ? output.split('\n').map(line => JSON.parse(line)) : [];
   }
 }
@@ -849,7 +855,7 @@ exit 1`;
   const relayVolume = nativeRuntime ? [] : ['--volume', '/run/sulla-host-relay:/run/sulla-host-relay:ro'];
   const bridgeVersion = crypto.createHash('sha256').update(bridge).update(healthProbe).update('compose-project:sulla;compose-service:host-relay')
     .update(`volumes:${ relayVolume.join(' ') }`).digest('hex').slice(0, 12);
-  const inspectRelay = () => guestExec(['docker', 'inspect', '--format',
+  const inspectRelay = () => guestQuery(['docker', 'inspect', '--format',
     `{{index .Config.Labels "${ HOST_RELAY_VERSION_LABEL }"}} {{.State.Running}}`, HOST_RELAY_NAME])
     .then(({ stdout }) => {
       const [version = '', running = ''] = stdout.trim().split(' ');
@@ -987,7 +993,7 @@ export function resetAgentContainerImageResolution(): void {
 }
 
 async function requireTransportImage(image: string): Promise<TransportImage> {
-  const inspection = JSON.parse((await guestExec(['docker', 'image', 'inspect', image])).stdout) as Array<{
+  const inspection = JSON.parse((await guestQuery(['docker', 'image', 'inspect', image])).stdout) as Array<{
     Id?: string; Config?: { Labels?: Record<string, string> };
   }>;
   const version = inspection[0]?.Config?.Labels?.[TRANSPORT_IMAGE_LABEL];
