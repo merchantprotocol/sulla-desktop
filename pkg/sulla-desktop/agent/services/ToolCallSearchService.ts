@@ -95,10 +95,10 @@ export const DEFAULT_TOOL_CALL_SEARCH_SERVICE_OPTIONS: ToolCallSearchServiceOpti
   budgetMs:                8_000,
   reserveMs:               2_000,
   countBudgetMs:           2_500,
-  firstChunkRows:          500,
+  firstChunkRows:          250,
   minChunkRows:            100,
   maxChunkRows:            8_000,
-  firstChunkConversations: 50,
+  firstChunkConversations: 25,
   maxChunkConversations:   400,
   keepRows:                240,
 });
@@ -278,7 +278,8 @@ export class ToolCallSearchService {
    * budget: a fast chunk doubles the next one, a slow one halves it. Stops
    * when the source is exhausted, the budget (less the reserve) is spent, or
    * enough matches were found and the extra counting time is used. A chunk
-   * that fails or times out ends the scan with a note.
+   * that fails or times out is retried once at a quarter of the size; a
+   * second failure ends the scan with a note.
    */
   private async scanPages(
     fetch: PageFetcher, sizes: { first: number; min: number; max: number }, limit: number,
@@ -288,6 +289,7 @@ export class ToolCallSearchService {
     let cursor: ToolCallScanCursor = {};
     let size = sizes.first;
     let enoughAt: number | null = null;
+    let retried = false;
     for (;;) {
       const timeoutMs = this.statementBudget(deadline);
       if (timeoutMs < 250) break;
@@ -297,6 +299,12 @@ export class ToolCallSearchService {
       try {
         page = await fetch(cursor, size, timeoutMs);
       } catch (error) {
+        // A chunk that timed out on a busy database is retried once, four times smaller, while time remains.
+        if (!retried && size > sizes.min && this.statementBudget(deadline) >= 1_000) {
+          retried = true;
+          size = Math.max(sizes.min, Math.floor(size / 4));
+          continue;
+        }
         notes.push(this.failureMessage(label, error));
         outcome.failed = true;
         break;
