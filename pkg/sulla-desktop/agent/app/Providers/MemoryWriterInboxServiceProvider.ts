@@ -2,8 +2,6 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import Logging from '@pkg/utils/logging';
-
 import { postgresClient } from '../../database/PostgresClient';
 import { MultiDomainObservationBookmarkRepository } from '../../database/repositories/MultiDomainObservationBookmarkRepository';
 import { memoryEngineSetting } from '../../memory/MemoryEngineSetting';
@@ -20,7 +18,7 @@ import { DomainWriterMaterialFormatter } from '../../memory/writers/DomainWriter
 import { DomainWriterSession } from '../../memory/writers/DomainWriterSession';
 import { DomainMemoryWriteLedger } from '../../memory/writers/DomainMemoryWriteLedger';
 import {
-  GraphRegistryDomainWriterRunner, MemoryEngineWriterGate, TeeWriterLogger, NodeWriterTimers, ProviderSessionStoreDropper, ThreadTokenUsageProbe,
+  GraphRegistryDomainWriterRunner, MemoryEngineWriterGate, NodeWriterTimers, ProviderSessionStoreDropper, ThreadTokenUsageProbe,
 } from '../../memory/writers/DomainWriterRuntimeAdapters';
 import type { WriterLogger } from '../../memory/writers/DomainWriterContracts';
 import { MemoryWriterRunner } from '../../memory/writers/MemoryWriterRunner';
@@ -48,18 +46,16 @@ export class MemoryWriterInboxServiceProvider {
   private inboxService: MemoryWriterInboxService | null = null;
   private turnNotifier: TurnFinishedMemoryNotifier | null = null;
   private writerRunner: MemoryWriterRunner | null = null;
-  private fileLogger: WriterLogger | null = null;
   private readonly ledger = new DomainMemoryWriteLedger();
 
   /**
-   * Writer, inbox and notifier events go to memoryWriter.log in the app log
-   * folder (and the console). Before, they went to the console only and never
-   * reached a log file, so failed or empty reviews left no trace.
+   * Writer, inbox and notifier events go only through the agent process's one
+   * logging path (its console), like the rest of the agent runtime. No log
+   * file of their own and no fallback sink: when that path is off, they log
+   * nothing.
    */
   logger(): WriterLogger {
-    this.fileLogger ??= new TeeWriterLogger(Logging.memoryWriter, console);
-
-    return this.fileLogger;
+    return console;
   }
 
   /** Domain-memory write attempts reported by the tools; each writer reads its own run's outcomes. */

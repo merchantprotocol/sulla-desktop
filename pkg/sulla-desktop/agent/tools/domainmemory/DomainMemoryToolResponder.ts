@@ -21,8 +21,8 @@ export type ObservationDomainLookup = (observationId: string) => Promise<string 
 
 /**
  * Reports write attempts to the app's shared write ledger (read back by the
- * domain writers) and logs refusals to memoryWriter.log with domain, thread
- * and code. Lazy import: the provider pulls in the writer runtime.
+ * domain writers) and logs refusals with domain, thread and code through the
+ * writers' logger (the agent's one logging path). Lazy import: the provider pulls in the writer runtime.
  */
 export class ProviderDomainMemoryWriteReporter implements DomainMemoryWriteReporter {
   async report(outcome: DomainMemoryWriteOutcomeInput, threadId: string | null): Promise<void> {
