@@ -16,8 +16,10 @@ import { AgentTranscriptRecordEncoder } from './AgentTranscriptRecordEncoder';
 import { AgentTranscriptSpool } from './AgentTranscriptSpool';
 import { AgentTranscriptStoragePolicy } from './AgentTranscriptStoragePolicy';
 import { AgentTranscriptWalletSeal } from './AgentTranscriptWalletSeal';
+import { FileWalletCallIdStore } from './FileWalletCallIdStore';
 import { FileLegacyTranscriptImportMarkerStore, LegacyTranscriptImporter, type LegacyTranscriptImportCounts } from './LegacyTranscriptImporter';
 import { PromptSnapshotDeduplicator } from './PromptSnapshotDeduplicator';
+import { WalletCallIdRegistry } from './WalletCallIdRegistry';
 import { WalletProvenanceFilter } from './WalletProvenanceFilter';
 
 /** What SullaLogger needs from the Postgres transcript. */
@@ -44,6 +46,15 @@ export interface AgentTranscriptRuntimePort {
  * storagePolicy.retentionIntervalMs, as before.
  */
 export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
+  /** File holding wallet tool-call ids (ids only) so the seal holds across restarts. */
+  static readonly walletCallIdFileName = 'wallet-call-ids.json';
+
+  /**
+   * Wallet tool-call ids shared by every wallet filter on the live path (this
+   * transcript and the training export). Loaded once, synchronously, in the
+   * constructor, before any event can be encoded.
+   */
+  readonly walletCallIds: WalletCallIdRegistry;
   private readonly writer: AgentTranscriptDirectWriter;
   private readonly importer: LegacyTranscriptImporter;
   private removeAvailabilityListener: (() => void) | null = null;
@@ -59,9 +70,14 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
     const storagePolicy = AgentTranscriptStoragePolicy.fromEnvironment();
     const diskSpaceGuard = new AgentTranscriptDiskSpaceGuard(new PostgresVolumeFreeSpaceProbe(), storagePolicy, logger, clock);
     const spool = new AgentTranscriptSpool(logsDir);
+    this.walletCallIds = new WalletCallIdRegistry(
+      new FileWalletCallIdStore(path.join(logsDir, AgentTranscriptSpool.folderName, AgentTranscriptRuntime.walletCallIdFileName)),
+      logger,
+    );
+    this.walletCallIds.load();
     this.writer = new AgentTranscriptDirectWriter(
       new AgentTranscriptRecordEncoder(
-        new AgentTranscriptWalletSeal(new WalletProvenanceFilter()),
+        new AgentTranscriptWalletSeal(new WalletProvenanceFilter(this.walletCallIds)),
         new PromptSnapshotDeduplicator(),
         new AgentTranscriptPayloadSanitizer(),
         clock,
@@ -77,6 +93,7 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
       repository,
       new AgentTranscriptFileReader(),
       new RepositoryTranscriptJobTaskLookup(repository),
+      // Its own registry: the importer resets a thread's ids per file from Postgres.
       new WalletProvenanceFilter(),
       logger,
       clock,
@@ -96,6 +113,7 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
 
   /** Starts spool recovery and the one-time legacy import. Call once per process. */
   start(): void {
+    process.once('exit', () => this.walletCallIds.flushSyncOnExit());
     this.writer.start();
     // Record the cutover before any training-log export can touch conv_*.jsonl.
     this.importer.cutover().catch(error => this.logger.warn(`[AgentTranscriptRuntime] Could not record the legacy import cutover (${ this.errorName(error) })`));

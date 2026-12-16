@@ -18,9 +18,12 @@ export interface SealedTranscriptEvent {
  * so neither the spool file nor Postgres ever holds wallet data.
  *
  * The filter remembers wallet tool-call ids per thread so a result logged
- * later is still recognized. Those ids are persisted per thread (in
- * agent_transcript_cursors.wallet_call_ids) by the writer, and merged back
- * here when a thread's lane opens after a restart.
+ * later is still recognized. In production its WalletCallIdRegistry is the
+ * shared, locally persisted one (loaded synchronously at startup), so ids
+ * learned in an earlier run apply from a thread's first event in this run,
+ * even with Postgres down. The writer also saves each thread's ids in
+ * agent_transcript_cursors.wallet_call_ids and merges them back in here as a
+ * second source.
  */
 export class AgentTranscriptWalletSeal {
   constructor(private readonly filter: WalletProvenanceFilter = new WalletProvenanceFilter()) {}
@@ -41,9 +44,6 @@ export class AgentTranscriptWalletSeal {
 
   /** Adds persisted ids from an earlier run without forgetting ids seen in this run. */
   merge(threadId: string, persistedIds: readonly string[]): void {
-    if (persistedIds.length === 0) return;
-    const current = this.filter.getThreadCallIds(threadId);
-    const merged = [...new Set([...persistedIds, ...current])];
-    this.filter.restoreThreadCallIds(threadId, merged);
+    this.filter.mergeThreadCallIds(threadId, persistedIds);
   }
 }

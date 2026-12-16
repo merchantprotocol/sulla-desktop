@@ -100,7 +100,7 @@ export class AgentTranscriptRecordEncoder {
     return this.seal.callIds(threadId);
   }
 
-  /** Merge wallet call ids persisted by an earlier run. */
+  /** Merge wallet call ids saved in Postgres (a second source behind the local registry). */
   restoreWalletCallIds(threadId: string, ids: readonly string[]): void {
     this.seal.merge(threadId, ids);
   }

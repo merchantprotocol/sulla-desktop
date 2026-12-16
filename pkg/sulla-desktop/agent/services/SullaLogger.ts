@@ -523,7 +523,7 @@ export function getSullaLogger(): SullaLogger {
   if (!instance) {
     const runtime = new AgentTranscriptRuntime(resolveSullaLogsDir());
     runtime.start();
-    instance = new SullaLogger(runtime, new TrainingLogExportWriterFactory().create());
+    instance = new SullaLogger(runtime, new TrainingLogExportWriterFactory(runtime.walletCallIds).create());
   }
   return instance;
 }

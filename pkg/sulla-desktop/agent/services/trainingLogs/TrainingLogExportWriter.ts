@@ -37,7 +37,9 @@ export interface TrainingLogWarningSink {
  * reads it for history; Postgres holds the transcript.
  *
  * - Off: writes nothing and opens nothing.
- * - On: every event passes through the WalletProvenanceFilter, then the
+ * - On: every event passes through the WalletProvenanceFilter (in
+ *   production backed by the transcript's shared, persisted wallet call id
+ *   registry, so ids from earlier runs apply from the first event), then the
  *   PromptSnapshotDeduplicator (full prompt once per change), and is appended
  *   to <folder>/conv_<safeId>.jsonl asynchronously, in order per
  *   conversation. write() never blocks, never throws and never waits on disk.
