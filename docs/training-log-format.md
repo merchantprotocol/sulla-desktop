@@ -13,7 +13,18 @@ truncates, rotates or caps a training-log file.
   characters.
 - **Lines:** one JSON object per line, in the order events happened. Every
   record has `ts` (ISO time) and `type`. Crypto-wallet tool calls and results are
-  removed before writing (`WalletProvenanceFilter`).
+  removed before writing: `SullaLogger` seals every event once
+  (`AgentTranscriptWalletSeal`, with the wallet call ids saved by earlier runs)
+  and hands the same sealed event to the Postgres transcript and to this export.
+  The seal sees every event whether the switch is on or off, so a wallet result
+  logged after the switch turns on, or after a restart, is still removed.
+- **Older installs:** older Sulla versions wrote their transcripts to
+  `conv_<id>.jsonl` in `~/sulla/logs` too. On the first start of this version
+  Sulla records each of those files with its size and file identity (in
+  `transcript-spool/legacy-import.json`) before the export can write, and the
+  one-time import into Postgres reads only those same files, each only up to
+  that size. Lines this export appends to such a file later, or a file it
+  creates under the same name after one was deleted, are never imported.
 
 Code: `pkg/sulla-desktop/agent/services/trainingLogs/` (writer, rebuilder) and
 `pkg/sulla-desktop/agent/services/PromptSnapshotDeduplicator.ts` (the
@@ -97,3 +108,41 @@ The third call's prompt is the system and user messages from `ps_4f1c…`, plus
 the two messages added by the second call, plus its own two: six messages,
 with the tools from `ps_4f1c…`. The fourth call changed the system prompt, so it
 starts a new snapshot.
+
+## Transcript durability (the Postgres audit transcript)
+
+This section is about the Postgres transcript, not this export. Every event is
+written to a per-thread spool file (`transcript-spool/`, deleted once Postgres
+saved every row in it) and saved to Postgres in order. What can still be lost:
+
+- **Normal quit:** nothing. At exit, rows not yet in the spool are appended
+  synchronously and fsynced.
+- **Force-quit or crash of Sulla (SIGKILL, kill -9, a native crash):**
+  - rows accepted but not yet handed to a spool append. An append starts in
+    the same event-loop turn the row is logged, unless an append for that
+    thread is already running; then the newer rows wait in memory until it
+    finishes (one disk write, normally milliseconds);
+  - rows in an append that had not reached the kernel yet;
+  - while a thread's spool refuses appends (disk full, permissions): rows not
+    yet committed in Postgres. They go straight to Postgres when it is up, so
+    the window is one insert. If Postgres is down too, every such row until one
+    of them recovers (at most 64 MiB in memory, then rows are refused and
+    logged);
+  - while a thread's spool cannot be inspected (it is retried on every new row
+    and on a backoff timer): that thread's new rows, which wait in memory so a
+    spool left by an earlier run is never deleted unsaved.
+- **OS crash or power loss:** the above, plus rows appended to a spool less
+  than about one second earlier (`AgentTranscriptDirectWriter.spoolSyncDelayMs`)
+  that Postgres had not saved yet. A spool holding unsaved rows is fsynced one
+  second after they land. On macOS fsync reaches the drive but not the drive's
+  own write cache (`F_FULLFSYNC` is not used).
+- Rows Postgres committed are as durable as Postgres.
+
+When Postgres restarts, waiting rows are saved within about five seconds of it
+coming back (`maxDatabaseProbeDelayMs`), even when nothing else in the app is
+using the database. Rows are never reordered, and every row in a spool is saved
+before the spool is deleted.
+
+This export (`conv_<id>.jsonl`) is best effort by design: text queued for it is
+dropped on any quit, when the switch turns off, or when the folder is
+unavailable. It is never a history source.

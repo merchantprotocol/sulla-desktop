@@ -300,8 +300,14 @@ export class AgentTranscriptDirectWriter {
       lane.inspected = true;
       if (lane.openFailing) {
         lane.openFailing = false;
-        lane.appendRetryAttempts = 0;
         this.logger.warn(`[AgentTranscriptWriter] Transcript spool readable again (${ lane.threadId })`);
+        if (!lane.appendBlocked) {
+          // The waiting rows go to the spool now, not after the append backoff.
+          lane.appendRetryAttempts = 0;
+          if (lane.appendRetryTimer) this.timers.clearTimeout(lane.appendRetryTimer);
+          lane.appendRetryTimer = null;
+          this.scheduleAppend(lane);
+        }
       }
     });
     try {

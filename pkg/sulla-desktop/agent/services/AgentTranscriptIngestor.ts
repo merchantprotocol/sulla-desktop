@@ -9,7 +9,7 @@ import type {
   AgentTranscriptMessageInput,
   AgentTranscriptRepositoryPort,
 } from '../database/models/AgentTranscriptRepository';
-import type { TranscriptReadBatch } from './AgentTranscriptFileReader';
+import type { TranscriptReadBatch, TranscriptReadLimits } from './AgentTranscriptFileReader';
 import type { AgentTranscriptDiskSpaceGuard } from './AgentTranscriptDiskSpaceGuard';
 import { AgentTranscriptPayloadSanitizer } from './AgentTranscriptPayloadSanitizer';
 import { AgentTranscriptStoragePolicy } from './AgentTranscriptStoragePolicy';
@@ -37,8 +37,8 @@ export interface TranscriptDrainSummary {
  * Reads an older install's conv_*.jsonl transcript files into Postgres from a
  * byte cursor. Content is stored in full, like the direct writer stores it:
  * only inline media (data: URIs, long raw base64) is replaced by a marker, and
- * a malformed line is kept whole. Used only by LegacyTranscriptImporter; live transcripts are
- * written directly by AgentTranscriptDirectWriter.
+ * a malformed line is kept whole. Used only by LegacyTranscriptImporter; live
+ * transcripts are written directly by AgentTranscriptDirectWriter.
  */
 export class AgentTranscriptIngestor {
   private readonly activeDrains = new Map<string, Promise<TranscriptDrainSummary>>();
@@ -288,5 +288,5 @@ export class AgentTranscriptIngestor {
 }
 
 export interface TranscriptReadBatchPort {
-  readBatch(filePath: string, byteOffset: number, limits: { maxLines: number; maxBytes: number }): Promise<TranscriptReadBatch>;
+  readBatch(filePath: string, byteOffset: number, limits: TranscriptReadLimits): Promise<TranscriptReadBatch>;
 }

@@ -18,20 +18,28 @@ export interface LegacyTranscriptImportCounts {
   pausedForDisk?: boolean;
 }
 
+/** One older-install transcript file as it was at cutover. */
+export interface LegacyTranscriptFileRecord {
+  /** Size in bytes at cutover; the import never reads past it. */
+  size: number;
+  /** `dev:ino:birthtimeMs` at cutover; a different file under the same name is not imported. */
+  identity: string;
+}
+
 /** Remembers when this install switched to direct writes, and whether the automatic import finished. */
 export interface LegacyTranscriptImportMarker {
   /** When this install switched to direct writes. */
   cutoverMs: number;
   completed: boolean;
   /**
-   * Every root conv_*.jsonl file that existed at cutover (file name → size in
-   * bytes then). Only these files are imported, each only up to its recorded
-   * size, whatever their mtime later: the training-log export may append to
-   * the same conv_<id>.jsonl, and that text is never imported. Absent in
-   * markers written before sizes were recorded; then a file's mtime before
-   * cutover decides, as before.
+   * Every root conv_*.jsonl file that existed at cutover, by file name. Only
+   * these files (the same file, by identity) are imported, each only up to its
+   * recorded size, whatever their mtime later: the training-log export may
+   * append to the same conv_<id>.jsonl, or recreate one the user deleted, and
+   * that text is never imported. Absent in markers written before sizes were
+   * recorded; then a file's mtime before cutover decides, as before.
    */
-  files?: Record<string, number>;
+  files?: Record<string, LegacyTranscriptFileRecord>;
 }
 
 export interface LegacyTranscriptImportMarkerStore {
@@ -65,11 +73,14 @@ export class FileLegacyTranscriptImportMarkerStore implements LegacyTranscriptIm
     await fs.rename(temporary, this.filePath);
   }
 
-  private parseFiles(value: unknown): Record<string, number> | null {
+  private parseFiles(value: unknown): Record<string, LegacyTranscriptFileRecord> | null {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-    const files: Record<string, number> = {};
-    for (const [name, size] of Object.entries(value as Record<string, unknown>)) {
-      if (typeof size === 'number' && Number.isFinite(size) && size >= 0) files[name] = size;
+    const files: Record<string, LegacyTranscriptFileRecord> = {};
+    for (const [name, entry] of Object.entries(value as Record<string, unknown>)) {
+      const record = entry && typeof entry === 'object' ? entry as Partial<LegacyTranscriptFileRecord> : null;
+      if (typeof record?.size === 'number' && Number.isFinite(record.size) && record.size >= 0 && typeof record.identity === 'string') {
+        files[name] = { size: record.size, identity: record.identity };
+      }
     }
     return files;
   }
@@ -106,7 +117,8 @@ export class LegacyTranscriptImporter {
 
   /**
    * Records the cutover on the first run of the direct writer, with every
-   * root conv_*.jsonl file and its size; later runs keep the first record.
+   * root conv_*.jsonl file, its size and identity; later runs keep the first
+   * record.
    * Must settle before the training-log export's first append (the runtime
    * gates the export on it).
    */
@@ -122,8 +134,8 @@ export class LegacyTranscriptImporter {
     return marker;
   }
 
-  private async legacyFileSizes(): Promise<Record<string, number>> {
-    const files: Record<string, number> = {};
+  private async legacyFileSizes(): Promise<Record<string, LegacyTranscriptFileRecord>> {
+    const files: Record<string, LegacyTranscriptFileRecord> = {};
     let entries: import('node:fs').Dirent[];
     try {
       entries = await fs.readdir(this.logsDir, { withFileTypes: true });
@@ -134,7 +146,8 @@ export class LegacyTranscriptImporter {
     for (const entry of entries) {
       if (!entry.isFile() || !/^conv_.+\.jsonl$/.test(entry.name)) continue;
       try {
-        files[entry.name] = (await fs.stat(path.join(this.logsDir, entry.name))).size;
+        const stat = await fs.stat(path.join(this.logsDir, entry.name));
+        files[entry.name] = { size: stat.size, identity: this.fileIdentity(stat) };
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }
@@ -215,13 +228,13 @@ export class LegacyTranscriptImporter {
         let endOffset: number | undefined;
         if (!item.pending) {
           if (stat.mtimeMs < cutoffMs) continue;
-          const legacySize = this.legacySize(marker, path.basename(item.file), stat);
+          const legacySize = this.legacySize(marker, path.basename(item.file), stat, this.fileIdentity(stat));
           // Not an older install's file: a training-log export created after cutover.
           if (legacySize === null) continue;
           endOffset = Math.min(legacySize, stat.size);
         }
         const importEnd = endOffset ?? stat.size;
-        const fileIdentity = `${ stat.dev }:${ stat.ino }:${ stat.birthtimeMs }`;
+        const fileIdentity = this.fileIdentity(stat);
         const cursor = cursorsByPath.get(path.resolve(item.file))
           ?? this.cursorForPendingFile(item.file, cursorsByThread);
         const threadId = cursor?.thread_id
@@ -259,7 +272,7 @@ export class LegacyTranscriptImporter {
         if (item.pending) {
           const updatedCursor = await this.repository.getCursor(threadId);
           const finalStat = await fs.stat(item.file);
-          const finalIdentity = `${ finalStat.dev }:${ finalStat.ino }:${ finalStat.birthtimeMs }`;
+          const finalIdentity = this.fileIdentity(finalStat);
           if (this.isFullyIngested(updatedCursor, finalIdentity, finalStat.size)) {
             await this.cleanupPendingFile(threadId, finalIdentity, item.file, updatedCursor);
           } else {
@@ -277,9 +290,17 @@ export class LegacyTranscriptImporter {
   }
 
   /** How much of a root file an older install wrote, or null when it is not one of theirs. */
-  private legacySize(marker: LegacyTranscriptImportMarker, name: string, stat: { size: number; mtimeMs: number }): number | null {
-    if (marker.files) return Object.prototype.hasOwnProperty.call(marker.files, name) ? marker.files[name] : null;
+  private legacySize(marker: LegacyTranscriptImportMarker, name: string, stat: { size: number; mtimeMs: number }, identity: string): number | null {
+    if (marker.files) {
+      const record = Object.prototype.hasOwnProperty.call(marker.files, name) ? marker.files[name] : null;
+      return record && record.identity === identity ? record.size : null;
+    }
     return stat.mtimeMs < marker.cutoverMs ? stat.size : null;
+  }
+
+  /** The same identity AgentTranscriptFileReader gives a file. */
+  private fileIdentity(stat: { dev: number; ino: number; birthtimeMs: number }): string {
+    return `${ stat.dev }:${ stat.ino }:${ stat.birthtimeMs }`;
   }
 
   private isFullyIngested(cursor: { file_identity: string; byte_offset: number } | null, fileIdentity: string, size: number): boolean {
