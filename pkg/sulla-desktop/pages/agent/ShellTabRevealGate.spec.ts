@@ -56,8 +56,8 @@ describe('ShellTabRevealGate', () => {
     vi.advanceTimersByTime(10_000);
     gate.update(state());
 
-    expect(ipc.calls(CHROME_READY)).toEqual([[]]);
-    expect(ipc.calls(SHELL_OVERLAY)).toEqual([]);
+    // The reveal always states the overlay first (false here), then chrome-ready: 2 invokes.
+    expect(ipc.channels()).toEqual([`${ SHELL_OVERLAY }:false`, CHROME_READY]);
   });
 
   it('never reveals while shutting down', () => {
@@ -91,7 +91,8 @@ describe('ShellTabRevealGate', () => {
     gate.update(state({ vaultUnlockVisible: false }));
     vi.advanceTimersByTime(10_000);
 
-    expect(ipc.calls(SHELL_OVERLAY)).toEqual([]);
+    // Only the reveal's own overlay=false; the blip never raises it.
+    expect(ipc.calls(SHELL_OVERLAY)).toEqual([[false]]);
   });
 
   it('raises the overlay once the vault prompt has stayed up for the raise delay, and lowers it at once when it closes', () => {
@@ -102,16 +103,35 @@ describe('ShellTabRevealGate', () => {
     gate.update(state({ vaultUnlockVisible: true }));
     vi.advanceTimersByTime(SHELL_OVERLAY_RAISE_DELAY_MS - 1);
     gate.update(state({ vaultUnlockVisible: true }));
-    expect(ipc.calls(SHELL_OVERLAY)).toEqual([]);
+    expect(ipc.calls(SHELL_OVERLAY)).toEqual([[false]]);
     vi.advanceTimersByTime(1);
-    expect(ipc.calls(SHELL_OVERLAY)).toEqual([[true]]);
+    expect(ipc.calls(SHELL_OVERLAY)).toEqual([[false], [true]]);
 
     gate.update(state({ vaultUnlockVisible: true }));
     gate.update(state({ vaultUnlockVisible: false }));
     gate.update(state({ vaultUnlockVisible: false }));
 
-    expect(ipc.calls(SHELL_OVERLAY)).toEqual([[true], [false]]);
+    expect(ipc.calls(SHELL_OVERLAY)).toEqual([[false], [true], [false]]);
     expect(ipc.calls(CHROME_READY)).toEqual([[]]);
+  });
+
+  // M1 (review #3965): main can still hold a raised overlay from the shell document that
+  // reloaded; the fresh shell must clear it before chrome-ready or the chat never reattaches.
+  it('a fresh gate after a shell reload sends shell-overlay(false) before chrome-ready', () => {
+    // risk: chat stays detached (blank) after Cmd+R or a crash with the vault overlay up
+    const beforeReload = new GateFixture();
+    beforeReload.gate.update(state());
+    beforeReload.gate.update(state({ vaultUnlockVisible: true }));
+    vi.advanceTimersByTime(SHELL_OVERLAY_RAISE_DELAY_MS);
+    expect(beforeReload.ipc.calls(SHELL_OVERLAY).at(-1)).toEqual([true]);
+
+    const { ipc, gate } = new GateFixture();
+    gate.update(state({ painted: false }));
+    expect(ipc.invoke).not.toHaveBeenCalled();
+    gate.update(state());
+
+    expect(ipc.channels()).toEqual([`${ SHELL_OVERLAY }:false`, CHROME_READY]);
+    expect(ipc.invoke.mock.invocationCallOrder[0]).toBeLessThan(ipc.invoke.mock.invocationCallOrder[1]);
   });
 
   it('uses the decided 400 ms raise delay', () => {
@@ -119,7 +139,7 @@ describe('ShellTabRevealGate', () => {
     expect(SHELL_OVERLAY_RAISE_DELAY_MS).toBe(400);
   });
 
-  it('does not send overlay changes before the reveal, then sends the current value only if raised', () => {
+  it('does not send overlay changes before the reveal, then sends only the current value at reveal', () => {
     // risk: pre-paint vault flicker sends stale overlay state to main
     const { ipc, gate } = new GateFixture();
 
@@ -129,7 +149,7 @@ describe('ShellTabRevealGate', () => {
     expect(ipc.invoke).not.toHaveBeenCalled();
 
     gate.update(state());
-    expect(ipc.calls(SHELL_OVERLAY)).toEqual([]);
+    expect(ipc.channels()).toEqual([`${ SHELL_OVERLAY }:false`, CHROME_READY]);
   });
 
   it('raises the overlay immediately when shutdown starts after reveal, even with a vault raise pending', () => {
@@ -139,10 +159,10 @@ describe('ShellTabRevealGate', () => {
     gate.update(state({ vaultUnlockVisible: true }));
 
     gate.update(state({ vaultUnlockVisible: true, shuttingDown: true }));
-    expect(ipc.calls(SHELL_OVERLAY)).toEqual([[true]]);
+    expect(ipc.calls(SHELL_OVERLAY)).toEqual([[false], [true]]);
 
     vi.advanceTimersByTime(10_000);
-    expect(ipc.calls(SHELL_OVERLAY)).toEqual([[true]]);
+    expect(ipc.calls(SHELL_OVERLAY)).toEqual([[false], [true]]);
   });
 
   it('dispose cancels a pending raise', () => {
@@ -154,7 +174,7 @@ describe('ShellTabRevealGate', () => {
     gate.dispose();
     vi.advanceTimersByTime(10_000);
 
-    expect(ipc.calls(SHELL_OVERLAY)).toEqual([]);
+    expect(ipc.calls(SHELL_OVERLAY)).toEqual([[false]]);
   });
 
   it('logs a rejected or throwing IPC call instead of leaking it', async() => {
