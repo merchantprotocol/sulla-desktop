@@ -24,6 +24,8 @@ describe.skipIf(!databaseUrl)('Files mount write routes (real app, real Postgres
   afterAll(() => fixture.stop());
   const sha256 = (value:string) => createHash('sha256').update(value).digest('hex');
   const current = async(id:string) => (await fixture.pool.query('SELECT path,current_version_id,deleted_at FROM files WHERE id=$1', [id])).rows[0];
+  const versionRow = async(versionId:string) => (await fixture.pool.query('SELECT parent_version_id FROM file_versions WHERE id=$1', [versionId])).rows[0];
+  const versionCount = async(id:string) => (await fixture.pool.query('SELECT count(*)::int AS n FROM file_versions WHERE file_id=$1', [id])).rows[0].n as number;
   const write = (id:string, version:string, base:string, next:string) => fixture.request(`/v1/fuse/files/${ id }/content`, 'PUT', {
     body: Buffer.from(next), headers: { 'content-type': 'text/plain', 'if-match': `"${ version }"`, 'x-sulla-source-hash': sha256(base) } });
 
@@ -46,7 +48,6 @@ describe.skipIf(!databaseUrl)('Files mount write routes (real app, real Postgres
   it('writes content against the current version, rejects a stale full rewrite and replays a committed retry', async() => {
     // risk: lost updates / duplicate versions — mount writes must be version-checked and idempotent on retry.
     const id = await fixture.createFile('mount/edit.txt'); const v1 = (await current(id)).current_version_id;
-    expect(await fixture.request(`/v1/fuse/files/${ id }/content`, 'PUT', { body: Buffer.from('x'), headers: { 'content-type': 'text/plain' } })).toMatchObject({ status: 428 });
     const saved = await write(id, v1, 'body of mount/edit.txt', 'line one\nbody of mount/edit.txt');
     expect(saved.status).toBe(200);
     expect(saved.headers.etag).toBe(`"${ saved.body.versionId }"`);
@@ -208,6 +209,11 @@ describe.skipIf(!databaseUrl)('Files mount write routes (real app, real Postgres
     expect(await put(update)).toMatchObject({ status: 200, body: { versionId: saved.body.versionId } });
     expect((await put({ ...update, idempotencyKey: 'different' })).status).toBe(409);
     expect((await current(first.body.fileId)).current_version_id).toBe(saved.body.versionId);
+    // Jonathon (2026-12-16): an agent write that names no base is saved as a new version on the head, not refused.
+    const blindAgain = await put({ content: 'blind again' });
+    expect(blindAgain.status).toBe(201);
+    expect((await current(first.body.fileId)).current_version_id).toBe(blindAgain.body.versionId);
+    expect((await versionRow(blindAgain.body.versionId)).parent_version_id).toBe(saved.body.versionId);
   });
 
   // risk: data loss — failure of the optional request-audit dual-write must not roll back a successful file version.
@@ -232,7 +238,6 @@ describe.skipIf(!databaseUrl)('Files mount write routes (real app, real Postgres
     // risk: data accuracy — a streamed write must commit exactly the declared bytes on the expected base.
     const id = await fixture.createFile('mount/stream.txt'); const v1 = (await current(id)).current_version_id;
     const stream = (headers:Record<string, string>, body = Buffer.from('streamed')) => fixture.request(`/v1/fuse/files/${ id }/content/stream`, 'PUT', { body, headers });
-    expect((await stream({})).status).toBe(428);
     const written = await stream({ 'if-match': `"${ v1 }"`, 'x-sulla-source-hash': sha256('body of mount/stream.txt') });
     expect(written).toMatchObject({ status: 200, body: { id, sourceHash: sha256('streamed') } });
     expect(Number(written.body.size)).toBe(8);
@@ -298,7 +303,6 @@ describe.skipIf(!databaseUrl)('Files mount write routes (real app, real Postgres
     const endpoint = `/v1/fuse/files/${ target }/replace`;
     const old = (await current(target)).current_version_id;
     const sourceVersionId = (await current(source)).current_version_id;
-    expect((await fixture.request(endpoint, 'POST', { body: { sourceFileId: source } })).status).toBe(428);
     const latest = await write(target, old, 'body of mount/target.bin', 'new target');
     expect(latest.status).toBe(200);
     const replace = (base:string) => fixture.request(endpoint, 'POST', { body: { sourceFileId: source, sourceVersionId }, headers: { 'if-match': `"${ base }"` } });
@@ -318,7 +322,6 @@ describe.skipIf(!databaseUrl)('Files mount write routes (real app, real Postgres
     const restore = (expectedVersionId?:string) => fixture.request(`/v1/files/${ id }/restore`, 'POST', {
       body: { versionId: initial, expectedVersionId },
     });
-    expect((await restore()).status).toBe(428);
     expect((await restore(initial)).status).toBe(409);
     expect((await fixture.request(`/v1/fuse/files/${ id }/content`)).body).toBe('later');
     const result = await restore(updated.body.versionId);
@@ -342,7 +345,6 @@ describe.skipIf(!databaseUrl)('Files mount write routes (real app, real Postgres
     // risk: permissions / data accuracy — agents may not set approval fields; stale revisions are refused.
     const targetId = await fixture.createFile('meta/doc.txt');
     const put = (body:Record<string, unknown>, token?:string) => fixture.request('/v1/fuse/metadata', 'PUT', { body: { collectionId: fixture.collectionId, path: 'meta/doc.txt', targetId, ...body }, ...(token ? { token } : {}) });
-    expect((await put({ set: { status: 'draft' } })).status).toBe(428);
     expect(await put({ set: { status: 'draft' }, baseRevision: 0 })).toMatchObject({ status: 200, body: { revision: 1, metadata: { status: 'draft' } } });
     expect(await put({ set: { status: 'final' }, baseRevision: 0 })).toMatchObject({ status: 409, body: { error: 'metadata revision changed' } });
     expect(await put({ set: { approvedBy: 'x' } }, fixture.token({ agent_id: 'agent-m', job_id: 'job-m' }))).toMatchObject({ status: 403 });
@@ -358,5 +360,111 @@ describe.skipIf(!databaseUrl)('Files mount write routes (real app, real Postgres
     expect(listed.body.files).toEqual({ 'doc.txt': { owner: 'me' } });
     expect(await fixture.request(`/v1/fuse/folder-metadata?collectionId=${ fixture.collectionId }&path=meta/doc.txt`)).toMatchObject({ status: 400, body: { error: 'path is not a folder' } });
     expect(await fixture.request(`/v1/fuse/metadata?collectionId=${ fixture.collectionId }&path=meta/missing.txt`)).toMatchObject({ status: 404, body: { error: 'Files path not found' } });
+  });
+
+  // Story: An agent's edit through the Files mount is saved even when the writer sent no base version, so changed agent files reach Files again.
+  // Asked: 2026-12-16 2:14 PM · Source: Sulla Desktop chat, "agent edits reaching Files is VITAL" (PR #4048)
+  // Catches: a buffered or streamed mount write with no If-Match answering 428 (or dropping the bytes) instead of saving a new version on the current head.
+  it('saves a buffered and a streamed mount write with no If-Match as a new version on the current head', async() => {
+    const id = await fixture.createFile('mount/nobase.txt'); const v1 = (await current(id)).current_version_id;
+    const buffered = await fixture.request(`/v1/fuse/files/${ id }/content`, 'PUT', { body: Buffer.from('buffered, no base'), headers: { 'content-type': 'text/plain' } });
+    expect(buffered.status).toBe(200);
+    const v2 = (await current(id)).current_version_id;
+    expect(v2).toBe(buffered.body.versionId);
+    expect(v2).not.toBe(v1);
+    expect((await versionRow(v2)).parent_version_id).toBe(v1);
+    expect((await fixture.request(`/v1/fuse/files/${ id }/content`)).body).toBe('buffered, no base');
+    const streamed = await fixture.request(`/v1/fuse/files/${ id }/content/stream`, 'PUT', { body: Buffer.from('streamed, no base'), headers: { 'content-type': 'text/plain' } });
+    expect(streamed.status).toBe(200);
+    const v3 = (await current(id)).current_version_id;
+    expect(v3).toBe(streamed.body.versionId);
+    expect((await versionRow(v3)).parent_version_id).toBe(v2);
+    expect((await fixture.request(`/v1/fuse/files/${ id }/content`)).body).toBe('streamed, no base');
+  });
+
+  // Story: A mount write that names a stale base still gets 409, identical content is a no-op, and a malformed base gets 400.
+  // Asked: 2026-12-16 2:14 PM · Source: Sulla Desktop chat (PR #4048)
+  // Catches: the opt-in conflict check disappearing, a rewrite of the same bytes piling up versions, or a garbage If-Match being accepted as "no base".
+  it('keeps the stale-base 409, treats identical content as a no-op and rejects a malformed base with 400', async() => {
+    const id = await fixture.createFile('mount/rules.txt'); const v1 = (await current(id)).current_version_id;
+    const put = (headers:Record<string, string>, text:string) => fixture.request(`/v1/fuse/files/${ id }/content`, 'PUT', { body: Buffer.from(text), headers: { 'content-type': 'text/plain', ...headers } });
+    const saved = await put({}, 'first');
+    expect(saved.status).toBe(200);
+    const head = (await current(id)).current_version_id;
+    const versions = await versionCount(id);
+    expect((await put({ 'if-match': `"${ v1 }"` }, 'other')).status).toBe(409);
+    expect((await put({ 'if-match': `"${ randomUUID() }"` }, 'other')).status).toBe(409);
+    expect((await put({ 'if-match': '"not-a-version"' }, 'other')).status).toBe(400);
+    expect((await put({ 'if-match': `"${ head }"`, 'x-sulla-source-hash': 'nothex' }, 'other')).status).toBe(400);
+    expect((await put({}, 'first')).status).toBe(200);
+    expect((await current(id)).current_version_id).toBe(head);
+    expect(await versionCount(id)).toBe(versions);
+    expect((await fixture.request(`/v1/fuse/files/${ id }/content`)).body).toBe('first');
+  });
+
+  // Story: An upload and an agent write with no base version are saved as a new version on the head, so nothing a user or agent saves is refused.
+  // Asked: 2026-12-16 2:14 PM · Source: Sulla Desktop chat (PR #4048)
+  // Catches: upload of an existing path answering 428 instead of saving on the head.
+  it('saves an upload over an existing path with no base as a new version', async() => {
+    const path = 'mount/upload-nobase.txt';
+    const id = await fixture.createFile(path); const v1 = (await current(id)).current_version_id;
+    const saved = await fixture.request(`/v1/files/upload?collectionId=${ fixture.collectionId }&path=${ encodeURIComponent(path) }`, 'PUT', { body: Buffer.from('uploaded, no base') });
+    expect(saved.status).toBe(201);
+    const head = (await current(id)).current_version_id;
+    expect(head).not.toBe(v1);
+    expect((await versionRow(head)).parent_version_id).toBe(v1);
+    expect((await fixture.request(`/v1/fuse/files/${ id }/content`)).body).toBe('uploaded, no base');
+  });
+
+  // Story: Saving over an existing document through the mount (editor temp file renamed over it) saves via replace, keeping the target's history.
+  // Asked: 2026-12-16 2:14 PM · Source: Sulla Desktop chat (PR #4048)
+  // Catches: replace answering 428 without a base, or losing the target's previous version.
+  it('replaces a file with no target or source base as a new version on the target head', async() => {
+    const target = await fixture.createFile('mount/rn-target.txt'); const source = await fixture.createFile('mount/rn-source.txt');
+    const old = (await current(target)).current_version_id;
+    const replaced = await fixture.request(`/v1/fuse/files/${ target }/replace`, 'POST', { body: { sourceFileId: source } });
+    expect(replaced).toMatchObject({ status: 200, body: { id: target, path: 'mount/rn-target.txt' } });
+    expect((await current(target)).current_version_id).toBe(replaced.body.versionId);
+    expect((await versionRow(replaced.body.versionId)).parent_version_id).toBe(old);
+    expect((await fixture.request(`/v1/fuse/files/${ target }/content`)).body).toBe('body of mount/rn-source.txt');
+    expect((await current(source)).deleted_at).not.toBeNull();
+    const other = await fixture.createFile('mount/rn-source2.txt');
+    expect((await fixture.request(`/v1/fuse/files/${ target }/replace`, 'POST', { body: { sourceFileId: other, sourceVersionId: 'bad' } })).status).toBe(400);
+    expect((await fixture.request(`/v1/fuse/files/${ target }/replace`, 'POST', { body: { sourceFileId: other }, headers: { 'if-match': `"${ old }"` } })).status).toBe(409);
+    expect((await current(other)).deleted_at).toBeNull();
+  });
+
+  // Story: Restoring an old version works without naming the displayed head, and a stale named head still gets 409.
+  // Asked: 2026-12-16 2:14 PM · Source: Sulla Desktop chat (PR #4048)
+  // Catches: restore answering 428 without expectedVersionId, or the restore overwriting history instead of adding a version.
+  it('restores a version with no expected head as a new version on the current head', async() => {
+    const id = await fixture.createFile('mount/restore-nobase.md');
+    const initial = (await current(id)).current_version_id;
+    const updated = await write(id, initial, 'body of mount/restore-nobase.md', 'later');
+    const restore = (body:object) => fixture.request(`/v1/files/${ id }/restore`, 'POST', { body: { versionId: initial, ...body } });
+    expect((await restore({ expectedVersionId: 'nope' })).status).toBe(400);
+    expect((await restore({ expectedVersionId: initial })).status).toBe(409);
+    const result = await restore({});
+    expect(result.status).toBe(200);
+    const head = (await current(id)).current_version_id;
+    expect(head).not.toBe(updated.body.versionId);
+    expect((await versionRow(head)).parent_version_id).toBe(updated.body.versionId);
+    expect((await fixture.request(`/v1/fuse/files/${ id }/content`)).body).toBe('body of mount/restore-nobase.md');
+  });
+
+  // Story: Metadata can be set through the mount with no target id or revision; a stale named revision or target still gets 409 and a malformed one 400.
+  // Asked: 2026-12-16 2:14 PM · Source: Sulla Desktop chat (PR #4048)
+  // Catches: metadata write answering 428 without baseRevision/targetId, or the opt-in check being dropped.
+  it('writes metadata with no base revision or target, keeping the stale-409 and malformed-400', async() => {
+    const targetId = await fixture.createFile('meta/nobase.txt');
+    const put = (body:Record<string, unknown>) => fixture.request('/v1/fuse/metadata', 'PUT', { body: { collectionId: fixture.collectionId, path: 'meta/nobase.txt', ...body } });
+    expect(await put({ set: { status: 'draft' } })).toMatchObject({ status: 200, body: { revision: 1, metadata: { status: 'draft' } } });
+    expect(await put({ unset: ['status'], set: { owner: 'me' } })).toMatchObject({ status: 200, body: { revision: 2, metadata: { owner: 'me' } } });
+    expect(await put({ set: { owner: 'stale' }, baseRevision: 0 })).toMatchObject({ status: 409, body: { error: 'metadata revision changed' } });
+    expect((await put({ set: { owner: 'stale' }, targetId: randomUUID() })).status).toBe(409);
+    expect((await put({ set: { owner: 'x' }, baseRevision: -1 })).status).toBe(400);
+    expect((await put({ set: { owner: 'x' }, baseRevision: 'one' })).status).toBe(400);
+    expect((await put({ set: { owner: 'x' }, targetId: 'not-an-id' })).status).toBe(400);
+    expect(await put({ set: { owner: 'named' }, targetId, baseRevision: 2 })).toMatchObject({ status: 200, body: { revision: 3, metadata: { owner: 'named' } } });
   });
 });

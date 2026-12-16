@@ -41,8 +41,11 @@ export class FolderGuidanceRoutes {
     app.patch('/v1/folders/:id/description', async(request:RequestWithIdentity,response,next)=>{ try {
       const current=await this.folders.liveFolder(request.params.id); if(!current) throw new HttpError(404,'folder not found');
       await requirePath(request,current.collection_id,current.path,'edit'); const description=folderGuidance(request.body.description,'description'); const namingHint=folderGuidance(request.body.namingHint,'namingHint');
-      const expectedRevision = request.body.expectedRevision;
-      if (typeof expectedRevision !== 'string' || !/^\d{1,19}$/.test(expectedRevision)) throw new HttpError(428,'Folder guidance requires the displayed revision');
+      // expectedRevision is optional: without it the guidance applies to the current folder under the path lock.
+      // A caller that names a stale revision still gets 409.
+      const suppliedRevision = request.body.expectedRevision;
+      if (suppliedRevision !== undefined && suppliedRevision !== null && (typeof suppliedRevision !== 'string' || !/^\d{1,19}$/.test(suppliedRevision))) throw new HttpError(400,'expectedRevision must be a folder revision');
+      const expectedRevision:string | null = typeof suppliedRevision === 'string' ? suppliedRevision : null;
       const updated = await this.transactions.run('folder-guidance', async client => {
         await lockStoredNamespace(client, current.collection_id, current.path);
         await requirePath(request,current.collection_id,current.path,'edit',client);

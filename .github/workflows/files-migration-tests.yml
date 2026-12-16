@@ -50,4 +50,4 @@ jobs:
       - name: Verify mount conflict, truncate and rename behavior
         if: always()
         working-directory: services/sulla-files-fuse
-        run: python3 -m unittest test_fuse_otrunc test_single_version_write test_errno_and_transient_retries test_soak_rename_efbig_create
+        run: python3 -m unittest test_fuse_otrunc test_single_version_write test_errno_and_transient_retries test_soak_rename_efbig_create test_write_rebase
