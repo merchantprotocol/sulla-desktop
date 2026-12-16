@@ -10,7 +10,7 @@ import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import type { IpcRendererEvent } from 'electron';
 
 /** Backend states that mean the system is already booted */
-export const READY_STATES: ReadonlySet<string> = new Set(['STARTED', 'DISABLED']);
+const READY_STATES = new Set(['STARTED', 'DISABLED']);
 
 interface LifecycleStatus {
   ready:        boolean;
