@@ -5,7 +5,9 @@
 import { describe, expect, it } from 'vitest';
 
 import { WakeAdmission } from './WakeAdmission';
-import type { WakeAdmissionMemoryReading, WakeAdmissionTimers } from './WakeAdmissionTypes';
+import type {
+  WakeAdmissionMemoryReading, WakeAdmissionRequest, WakeAdmissionStartCallback, WakeAdmissionTimers,
+} from './WakeAdmissionTypes';
 
 class ManualTime {
   now = 0;
@@ -43,6 +45,61 @@ async function settle():Promise<void> {
   for (let index = 0; index < 12; index++) await Promise.resolve();
 }
 
+/** The pre-epic launcher called runtime.start directly: every arrival started at once. */
+class UngatedStartGate {
+  admitStart<T>(_request:WakeAdmissionRequest, start:WakeAdmissionStartCallback<T>):Promise<T> {
+    return Promise.resolve().then(() => start(new AbortController().signal));
+  }
+}
+
+/**
+ * Replays the Dec 14 wake: 17 agent-container start requests between the
+ * recorder's first (01:59:46.000Z) and last (01:59:53.300Z) observed starts.
+ * Per-container times between the two endpoints are evenly interpolated.
+ * Each physical start holds its launch slot for 3 s, like a cold docker start.
+ */
+class WakeBurstReplay {
+  static readonly FIRST_START_AT = Date.parse('2026-12-14T01:59:46.000Z');
+  static readonly LAST_START_AT = Date.parse('2026-12-14T01:59:53.300Z');
+  static readonly ARRIVALS = 17;
+  static readonly LAUNCH_MS = 3_000;
+
+  readonly starts:number[] = [];
+  peakConcurrent = 0;
+  private active = 0;
+
+  constructor(private readonly gate:Pick<WakeAdmission, 'admitStart'>, private readonly time = new ManualTime()) {}
+
+  static arrivalOffsetsMs():number[] {
+    const span = WakeBurstReplay.LAST_START_AT - WakeBurstReplay.FIRST_START_AT;
+    return Array.from({ length: WakeBurstReplay.ARRIVALS }, (_, index) => Math.round(index * span / (WakeBurstReplay.ARRIVALS - 1)));
+  }
+
+  async run():Promise<void> {
+    const origin = this.time.now;
+    const launches:Array<Promise<void>> = [];
+    for (const offset of WakeBurstReplay.arrivalOffsetsMs()) {
+      await this.time.advance(origin + offset - this.time.now);
+      launches.push(this.gate.admitStart({ kind: 'container' }, () => this.launch()));
+      await settle();
+    }
+    for (let window = 0; window < 12 && this.starts.length < WakeBurstReplay.ARRIVALS; window++) await this.time.advance(10_000);
+    await this.time.advance(WakeBurstReplay.LAUNCH_MS);
+    await Promise.all(launches);
+  }
+
+  maxStartsInWindow(windowMs:number):number {
+    return Math.max(...this.starts.map(at => this.starts.filter(value => value >= at && value < at + windowMs).length));
+  }
+
+  private launch():Promise<void> {
+    this.starts.push(this.time.now);
+    this.active++;
+    this.peakConcurrent = Math.max(this.peakConcurrent, this.active);
+    return new Promise(resolve => this.time.timers.setTimeout(() => { this.active--; resolve() }, WakeBurstReplay.LAUNCH_MS));
+  }
+}
+
 function harness(probe:() => Promise<WakeAdmissionMemoryReading> = async() => ready) {
   const time = new ManualTime();
   const admission = new WakeAdmission({ probe }, {
@@ -77,6 +134,8 @@ describe('WakeAdmission requested wake safety', () => {
     }
 
     const concurrency = harness();
+    // Past startup protection, so the ceiling is measured without the automatic wake-rate budget (review fix 2 rate-limits model CLIs there).
+    await concurrency.time.advance(60_000);
     let active = 0;
     let peak = 0;
     const releases:Array<() => void> = [];
@@ -193,33 +252,29 @@ describe('WakeAdmission requested wake safety', () => {
     await Promise.all(automatic);
   });
 
-  // Story: Jonathon can replay the observed 17-start wake trace and see the fixed scheduler spread it instead of reproducing seven-second overload
+  // Story: Jonathon can replay the observed 17-start wake trace and see the old path burst while the fixed scheduler spreads it
   // Asked: 2026-12-14 · Source: ACCEPTANCE-wake-container-burst.md W5
-  // Catches: the old 17-start-in-7-seconds trace being admitted unchanged after resume
-  it('spreads a synthetic replay of the old 17-arrivals-in-7-seconds trace across at least eighty seconds', async() => {
-    // Sanitized offsets preserve the observed count and seven-second span without copying machine logs.
-    const syntheticArrivalOffsetsMs = [0, 180, 420, 760, 1_050, 1_430, 1_790, 2_160, 2_540, 2_930, 3_350, 3_810, 4_260, 4_780, 5_330, 6_040, 6_900];
-    const unrestrictedBaselineStarts = syntheticArrivalOffsetsMs.filter(offset => offset < 7_000);
-    expect(unrestrictedBaselineStarts).toHaveLength(17);
+  // Catches: the old ungated path no longer reproducing the 01:59:46-01:59:53 burst, or the fix admitting it unchanged after resume
+  it('replays the 01:59:46.0Z-01:59:53.3Z wake trace: the ungated path starts all 17 inside it, the admission spreads them', async() => {
+    const old = new WakeBurstReplay(new UngatedStartGate());
+    await old.run();
+    expect(old.starts).toHaveLength(17);
+    expect(old.starts[16]! - old.starts[0]!).toBeLessThanOrEqual(7_300);
+    expect(old.maxStartsInWindow(10_000)).toBe(17);
+    expect(old.peakConcurrent).toBeGreaterThan(3);
 
     const { admission, time } = harness();
+    const fixed = new WakeBurstReplay(admission, time);
     admission.onSuspend();
     admission.onDarkWake();
     admission.onResume();
     admission.onUnlock();
-    const gatedStarts:number[] = [];
-    const replay:Array<Promise<void>> = [];
-    for (const offset of syntheticArrivalOffsetsMs) {
-      await time.advance(offset - time.now);
-      replay.push(admission.admitStart({ kind: 'container' }, async() => { gatedStarts.push(time.now) }));
-      await settle();
-    }
-    for (let window = 0; window < 9 && gatedStarts.length < 17; window++) await time.advance(10_000);
-    expect(gatedStarts).toHaveLength(17);
-    await Promise.all(replay);
-
-    expect(gatedStarts[16]! - gatedStarts[0]!).toBeGreaterThanOrEqual(80_000);
-    expect(gatedStarts.filter(value => value < gatedStarts[0]! + 7_000)).toHaveLength(2);
+    await fixed.run();
+    expect(fixed.starts).toHaveLength(17);
+    expect(fixed.maxStartsInWindow(10_000)).toBeLessThanOrEqual(2);
+    expect(fixed.peakConcurrent).toBeLessThanOrEqual(3);
+    expect(fixed.starts.filter(value => value <= fixed.starts[0]! + 7_300)).toHaveLength(2);
+    expect(fixed.starts[16]! - fixed.starts[0]!).toBeGreaterThanOrEqual(80_000);
   });
 
   // Story: Jonathon's wake gate rechecks current memory across DarkWake, resume, and unlock instead of launching from a stale generation
