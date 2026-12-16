@@ -3527,7 +3527,7 @@ export class BackendGraphWebSocketService {
               this.activeAborts.delete(abortKey);
               chatHeartbeatProvider.scheduler().activity(threadId, false);
               agentJobProvider.workSleepPrevention.chatRunEnded(abortKey);
-              if (this.activeCompletionConsumptions.get(abortKey) === completionConsumption) this.activeCompletionConsumptions.delete(abortKey);
+              if (this.activeCompletionConsumptions?.get(abortKey) === completionConsumption) this.activeCompletionConsumptions?.delete(abortKey);
               // A suspend-time abort can unwind before handleResume reads its context.
               if (turnOutcome !== 'aborted' || runAbort?.explicitlyStopped || !this.suspendedRuns?.has(abortKey)) {
                 this.resumeContexts.delete(abortKey);
