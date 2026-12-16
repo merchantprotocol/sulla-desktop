@@ -3,13 +3,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-export type RuntimeDraftExportResult = 'exported' | 'unchanged' | 'conflicted' | 'failed';
+export type RuntimeDraftExportResult = 'exported' | 'unchanged' | 'failed';
 
 interface SummaryLogger {
   info(message: string): void;
 }
 
 const MAX_REASON_LENGTH = 120;
+const MAX_LISTED_FAILURES = 5;
 
 /**
  * Tallies runtime draft exports for one Use Cases scan and logs one summary line per scan, only when
@@ -29,14 +30,14 @@ export class RuntimeDraftExportSummary {
   endScan(): void {
     if (!this.current.size) return;
     const slugs = (result: RuntimeDraftExportResult) => [...this.current].filter(([, entry]) => entry.result === result).map(([slug]) => slug).sort();
-    const [exported, unchanged, conflicted, failed] = (['exported', 'unchanged', 'conflicted', 'failed'] as const).map(slugs);
-    const signature = JSON.stringify([exported, unchanged, conflicted, failed]);
-    const failures = failed.map(slug => `${ slug }: ${ this.shortReason(this.current.get(slug)?.reason) }`);
+    const [exported, unchanged, failed] = (['exported', 'unchanged', 'failed'] as const).map(slugs);
+    const signature = JSON.stringify([exported, unchanged, failed]);
+    const failures = failed.slice(0, MAX_LISTED_FAILURES).map(slug => `${ slug }: ${ this.shortReason(this.current.get(slug)?.reason) }`);
+    if (failed.length > MAX_LISTED_FAILURES) failures.push(`${ failed.length - MAX_LISTED_FAILURES } more`);
     this.current.clear();
     if (signature === this.lastLogged) return;
     this.lastLogged = signature;
     this.logger.info(`[UseCases] runtime draft export: exported ${ exported.length }, unchanged ${ unchanged.length }, `
-      + `conflicted ${ conflicted.length }${ conflicted.length ? ` (${ conflicted.join(', ') })` : '' }, `
       + `failed ${ failed.length }${ failed.length ? ` (${ failures.join('; ') })` : '' }`);
   }
 

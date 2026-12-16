@@ -31,19 +31,13 @@ export interface UseCaseMigrationFileRow {
 export interface UseCaseMigrationFilesGateway {
   readVersion(row: UseCaseMigrationFileRow, versionId: string): Promise<Buffer>;
   ingestAndPublish(collectionId: string, path: string, body: Buffer): Promise<UseCaseMigrationFileRow>;
-  /**
-   * Write a new current (draft) version; the published version is left untouched. A path that already
-   * holds a file needs its current version as `baseVersionId`; a moved version throws FilesVersionConflict.
-   */
-  ingestDraft(collectionId: string, path: string, body: Buffer, baseVersionId?: string): Promise<{ id: string; current_version_id: string }>;
+  /** Write a new current (draft) version; the published version is left untouched. */
+  ingestDraft(collectionId: string, path: string, body: Buffer): Promise<void>;
   publishVersion(fileId: string, versionId: string): Promise<void>;
 }
 
-/** Files refused a write because the path's current version is no longer the base it was given (HTTP 409). */
-export class FilesVersionConflict extends Error {}
-
 /** How one runtime draft package export ended; a thrown error means it failed and will retry. */
-export type RuntimeDraftExportOutcome = 'exported' | 'unchanged' | 'conflicted';
+export type RuntimeDraftExportOutcome = 'exported' | 'unchanged';
 
 interface DatabaseArtifact {
   kind: InstallableKind;
@@ -130,13 +124,7 @@ export class UseCaseFilesMigrationService {
 
   /**
    * Export a newer runtime agent row over a stale published Files package as draft versions only.
-   * Unchanged files are not rewritten, so a restart before the ledger write is idempotent. Nothing is
-   * published here: activation stays behind request_publish/Decide.
-   *
-   * Per file: equal content is a no-op; a new path is created; a file whose current version is its
-   * published one, or is this exporter's own earlier draft, gets a new draft on that exact base; a
-   * pending human draft or an archived path is a conflict and is never written. Any conflict keeps the
-   * config.yaml anchor unwritten, so a half-written draft package never looks complete.
+   * Unchanged drafts are not rewritten, so a restart before the ledger write is idempotent.
    */
   async exportRuntimeDraft(collectionId: string, input: {
     slug: string;
@@ -155,48 +143,17 @@ export class UseCaseFilesMigrationService {
     }
     const entries = Object.entries(files).sort(([left], [right]) => left === 'config.yaml' ? 1 : right === 'config.yaml' ? -1 : left.localeCompare(right));
     let wrote = false;
-    let conflicted = false;
     for (const [name, content] of entries) {
-      // The anchor goes last and only over a package whose siblings all landed.
-      if (name === 'config.yaml' && conflicted) break;
       const path = `${ ROOT }/agents/${ input.slug }/${ name }`;
-      const result = await this.exportRuntimeDraftFile(collectionId, path, Buffer.from(content), input.packageRows);
-      if (result === 'conflicted') conflicted = true;
-      if (result === 'exported') wrote = true;
+      const desired = Buffer.from(content);
+      const existing = input.packageRows.find(row => row.path === path && !row.deleted_at);
+      if (existing?.current_version_id && (await this.files.readVersion(existing, existing.current_version_id)).equals(desired)) continue;
+      await this.files.ingestDraft(collectionId, path, desired);
+      wrote = true;
     }
-    if (conflicted) return 'conflicted';
     await this.repository.recordRuntimeDraftExport(this.packageKey('agent', input.slug), this.hashArtifact(files),
       input.publishedAnchor.id, input.publishedAnchor.versionId);
     return wrote ? 'exported' : 'unchanged';
-  }
-
-  private async exportRuntimeDraftFile(collectionId: string, path: string, desired: Buffer,
-    packageRows: UseCaseMigrationFileRow[]): Promise<RuntimeDraftExportOutcome> {
-    const live = packageRows.find(row => row.path === path && !row.deleted_at);
-    // Files keeps an archived file at its path; writing there would resurrect what the author removed.
-    if (!live && packageRows.some(row => row.path === path)) return 'conflicted';
-    let baseVersionId: string | undefined;
-    if (live) {
-      const current = live.current_version_id;
-      if (!current) return 'conflicted';
-      if ((await this.files.readVersion(live, current)).equals(desired)) return 'unchanged';
-      const published = live.published_version_id ?? live.publishedVersionId ?? null;
-      const replaceable = current === published || await this.repository.isRuntimeDraftFileVersion(path, live.id, current);
-      // A pending draft this exporter did not write is a newer human edit: both copies stay.
-      if (!replaceable) return 'conflicted';
-      baseVersionId = current;
-    }
-    let written: { id: string; current_version_id: string };
-    try {
-      written = await this.files.ingestDraft(collectionId, path, desired, baseVersionId);
-    } catch (error) {
-      // The version moved between the listing and the write: leave Files as it is, no retry loop.
-      if (error instanceof FilesVersionConflict) return 'conflicted';
-      throw error;
-    }
-    await this.repository.recordRuntimeDraftFile(path, crypto.createHash('sha256').update(desired).digest('hex'),
-      written.id, written.current_version_id);
-    return 'exported';
   }
 
   private async exportCandidate(collectionId: string, candidate: UseCaseExportCandidate,

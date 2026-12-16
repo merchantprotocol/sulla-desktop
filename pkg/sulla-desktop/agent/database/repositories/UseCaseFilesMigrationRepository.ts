@@ -97,31 +97,6 @@ export class UseCaseFilesMigrationRepository {
         anchor_version_id=EXCLUDED.anchor_version_id,completed_at=NOW(),updated_at=NOW()`, [packageKey, artifactHash, fileId, publishedVersionId]);
   }
 
-  /**
-   * Remember the exact Files version a runtime draft export wrote at one path, so a later export can
-   * tell its own pending draft (safe to replace) from a human draft (kept). Stored as a completed
-   * per-file ledger row under the runtime-draft-file/ prefix, which never matches a package key, so
-   * package resume and the one-time migration ignore it.
-   */
-  async recordRuntimeDraftFile(path: string, contentHash: string, fileId: string, versionId: string): Promise<void> {
-    await this.db.query(`INSERT INTO use_case_files_export_ledger(package_key,artifact_hash,anchor_file_id,anchor_version_id,completed_at)
-      VALUES($1,$2,$3::uuid,$4::uuid,NOW())
-      ON CONFLICT(package_key) DO UPDATE SET artifact_hash=EXCLUDED.artifact_hash,anchor_file_id=EXCLUDED.anchor_file_id,
-        anchor_version_id=EXCLUDED.anchor_version_id,completed_at=NOW(),updated_at=NOW()`,
-    [this.runtimeDraftFileKey(path), contentHash, fileId, versionId]);
-  }
-
-  async isRuntimeDraftFileVersion(path: string, fileId: string, versionId: string): Promise<boolean> {
-    const row = await this.db.queryOne<{ present: boolean }>(`SELECT TRUE AS present FROM use_case_files_export_ledger
-      WHERE package_key=$1 AND completed_at IS NOT NULL AND anchor_file_id=$2::uuid AND anchor_version_id=$3::uuid`,
-    [this.runtimeDraftFileKey(path), fileId, versionId]);
-    return row?.present === true;
-  }
-
-  private runtimeDraftFileKey(path: string): string {
-    return `runtime-draft-file/${ path }`;
-  }
-
   async hasIncompleteExport(packageKey: string): Promise<boolean> {
     const row = await this.db.queryOne<{ present: boolean }>(`SELECT TRUE AS present FROM use_case_files_export_ledger
       WHERE package_key=$1 AND completed_at IS NULL`, [packageKey]);
