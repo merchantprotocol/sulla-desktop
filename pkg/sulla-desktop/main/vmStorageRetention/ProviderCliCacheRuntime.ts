@@ -15,6 +15,7 @@ import {
 } from '@pkg/backend/ProviderCliVersionPruner';
 
 import { ProviderCliCacheOwnerInventoryService } from './ProviderCliCacheOwnerInventoryService';
+import { ProviderCliLiveSnapshotMutationGuard } from './ProviderCliLiveSnapshotMutationGuard';
 import { ProviderCliCacheDurableJobInventoryRepository } from './repositories/ProviderCliCacheDurableJobInventoryRepository';
 import { PostgresProviderCliCacheLeaseRepository, ProviderCliCacheLeaseOwner } from './repositories/ProviderCliCacheLeaseRepository';
 
@@ -59,7 +60,7 @@ export class ProviderCliCacheRuntime {
     return this.ownershipPromise;
   }
 
-  /** A pruner wired with the shared ownership fence and a final per-delete guard. */
+  /** A pruner wired with the shared ownership fence and a final per-delete guard (live snapshots, then `parts.mutationGuard`). */
   async createPruner(parts: ProviderCliPrunerParts): Promise<ProviderCliVersionPruner> {
     let ownership: ProviderCliCacheOwnership | undefined;
     try {
@@ -68,7 +69,9 @@ export class ProviderCliCacheRuntime {
       // Without ownership the pruner retains everything and the task reports blocked.
       this.logger.warn(`[provider-cli] CLI cache ownership unavailable: ${ error instanceof Error ? error.message : String(error) }`);
     }
-    return new ProviderCliVersionPruner({ ...parts, ownership });
+    // A launch that registers after owners were resolved still blocks its versions' delete.
+    const mutationGuard = new ProviderCliLiveSnapshotMutationGuard(this.liveSnapshots, parts.mutationGuard);
+    return new ProviderCliVersionPruner({ ...parts, ownership, mutationGuard });
   }
 
   private async createOwnership(): Promise<ProviderCliCacheOwnership> {

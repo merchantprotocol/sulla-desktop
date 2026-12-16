@@ -129,7 +129,10 @@ export class ProviderCliCacheUseLease {
 
 /** Resolves every persisted owner class before exclusive pruning may proceed. */
 export class ProviderCliCacheOwnerResolver {
-  constructor(private readonly source: ProviderCliCacheOwnerSource) {}
+  constructor(
+    private readonly source: ProviderCliCacheOwnerSource,
+    private readonly snapshotPins: ProviderCliSnapshotPins = new ProviderCliSnapshotPins(),
+  ) {}
 
   async resolve(): Promise<ProviderCliCacheOwnerSnapshot> {
     let inventory: ProviderCliCacheJobInventory;
@@ -198,6 +201,13 @@ export class ProviderCliCacheOwnerResolver {
     }
   }
 
+  private pinnedVersionsFrom(value: unknown): ProviderCliCachePinnedVersion[] | undefined {
+    return this.snapshotPins.pinnedVersionsFrom(value);
+  }
+}
+
+/** Parses one providerCliSnapshot into the versioned CLI versions it pins. */
+export class ProviderCliSnapshotPins {
   private isCompleteSnapshot(snapshot: unknown): snapshot is ProviderCliSnapshot {
     if (snapshot === null || typeof snapshot !== 'object' || Array.isArray(snapshot)) return false;
     const snapshotFields = Object.keys(snapshot);
@@ -232,7 +242,8 @@ export class ProviderCliCacheOwnerResolver {
     return true;
   }
 
-  private pinnedVersionsFrom(value: unknown): ProviderCliCachePinnedVersion[] | undefined {
+  /** Versions a snapshot pins, or undefined when it is not a complete, valid snapshot. */
+  pinnedVersionsFrom(value: unknown): ProviderCliCachePinnedVersion[] | undefined {
     let snapshot: unknown = value;
     if (typeof snapshot === 'string') {
       try { snapshot = JSON.parse(snapshot) } catch { return undefined }
