@@ -149,6 +149,10 @@ class SyntheticStreamHarness {
       requireGeneration: () => undefined,
       brokerRedirectPolicy: { allowsGitHubLogRedirect: () => false },
       parts: {
+        brokerRequests: {
+          assertPreparedCredentialContextCurrent: () => undefined,
+          assertPreparedCredentialAuthorityAndProfileCurrent: () => undefined,
+        },
         upstream: {
           openUpstream: (_target: unknown, options: { headers: Record<string, string> }, hooks: {
             onRequest(request: ClientRequest): void;
@@ -396,6 +400,10 @@ describe('vault call observability', () => {
       requireGeneration: () => undefined,
       brokerRedirectPolicy: { allowsGitHubLogRedirect: () => false },
       parts: {
+        brokerRequests: {
+          assertPreparedCredentialContextCurrent: () => undefined,
+          assertPreparedCredentialAuthorityAndProfileCurrent: () => undefined,
+        },
         upstream: {
           openUpstream: (_target: unknown, options: { headers: Record<string, string> }, hooks: {
             onRequest(request: ClientRequest): void;

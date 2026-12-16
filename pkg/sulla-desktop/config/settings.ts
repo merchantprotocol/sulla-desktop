@@ -98,6 +98,13 @@ export const defaultSettings = {
     startInBackground:      false,
     hideNotificationIcon:   false,
     window:                 { quitOnClose: false },
+    /**
+     * Training logs: a write-only copy of every agent conversation
+     * (conv_<id>.jsonl). Off by default; installs with no saved choice
+     * inherit this default. An empty directory means the default
+     * ~/sulla/logs. Conversation history always lives in Postgres.
+     */
+    trainingLogs:           { enabled: false, directory: '' },
   },
   containerEngine: {
     allowedImages: {

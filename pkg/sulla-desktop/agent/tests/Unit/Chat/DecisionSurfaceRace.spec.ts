@@ -121,7 +121,7 @@ class DecisionDesk {
     pendingDecisions:  this.table as any,
     parentFyiNotifier: { notify: async() => undefined } as any,
     escalation:        { reconcile: async() => undefined } as any,
-  });
+  } as any);
 
   constructor() {
     this.service.subscribe(record => {

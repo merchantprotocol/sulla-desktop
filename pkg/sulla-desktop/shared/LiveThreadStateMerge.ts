@@ -5,6 +5,7 @@
 
 type Identified = {
   id: string;
+  createdAt?: unknown;
   kind?: unknown;
   role?: unknown;
   producer?: unknown;
@@ -95,7 +96,8 @@ export class LiveThreadStateMerge<S extends MergeableThreadState = MergeableThre
 
         const liveItem = liveByProducer.get(producer.key);
         if (liveItem) {
-          merged.push(this.preferredProducer(storedByProducer.get(producer.key)!, liveItem));
+          const storedItem = storedByProducer.get(producer.key)!;
+          merged.push(this.keepFirstCreatedAt(storedItem, this.preferredProducer(storedItem, liveItem)));
           storedIds.add(item.id);
           continue;
         }
@@ -105,7 +107,7 @@ export class LiveThreadStateMerge<S extends MergeableThreadState = MergeableThre
         // must never collapse merely because their UI ids happen to match.
         const liveLegacy = liveById.get(item.id);
         if (liveLegacy && !this.producerKey(liveLegacy)) {
-          merged.push(liveLegacy);
+          merged.push(this.keepFirstCreatedAt(item, liveLegacy));
           storedIds.add(item.id);
           continue;
         }
@@ -117,7 +119,7 @@ export class LiveThreadStateMerge<S extends MergeableThreadState = MergeableThre
 
       const liveItem = liveById.get(item.id);
       if (liveItem) {
-        merged.push(liveItem);
+        merged.push(this.keepFirstCreatedAt(item, liveItem));
         const liveProducer = this.producerKey(liveItem);
         if (liveProducer) handledProducers.add(liveProducer.key);
         storedIds.add(item.id);
@@ -138,6 +140,20 @@ export class LiveThreadStateMerge<S extends MergeableThreadState = MergeableThre
       }
     }
     return merged;
+  }
+
+  /**
+   * The live copy of a stored row wins, except for when it happened. A chat that
+   * remounts re-projects backend rows (the human's messages carry no backend
+   * time) before its stored page arrives, stamping them with the reopen time.
+   * The earliest finite createdAt is the moment the row first existed.
+   */
+  private keepFirstCreatedAt<T extends Identified>(stored: T, live: T): T {
+    const storedAt = stored.createdAt;
+    if (typeof storedAt !== 'number' || !Number.isFinite(storedAt)) return live;
+    const liveAt = live.createdAt;
+    if (typeof liveAt === 'number' && Number.isFinite(liveAt) && liveAt <= storedAt) return live;
+    return { ...live, createdAt: storedAt };
   }
 
   private latestByProducer<T extends Identified>(items: readonly T[]): Map<string, T> {

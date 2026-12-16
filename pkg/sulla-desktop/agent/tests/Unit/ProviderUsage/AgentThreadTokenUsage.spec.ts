@@ -17,6 +17,8 @@ import type { AgentTokenUsageSample } from '@pkg/shared/agentThreadTokenUsage';
 
 class MemoryUsageRepository implements AgentThreadTokenUsageRepository {
   readonly reads: string[] = [];
+  readonly writes: AgentThreadTokenUsageState[] = [];
+  failNextWrite = false;
   private readonly values = new Map<string, unknown>();
 
   async read(threadId: string): Promise<unknown> {
@@ -25,6 +27,11 @@ class MemoryUsageRepository implements AgentThreadTokenUsageRepository {
   }
 
   async write(threadId: string, state: AgentThreadTokenUsageState): Promise<void> {
+    this.writes.push({ ...state, providers: [...state.providers] });
+    if (this.failNextWrite) {
+      this.failNextWrite = false;
+      throw new Error('synthetic usage write failure');
+    }
     this.values.set(threadId, { ...state, providers: [...state.providers] });
   }
 
@@ -60,6 +67,75 @@ const createService = (repository: AgentThreadTokenUsageRepository, queue = new 
 };
 
 describe('AgentThreadTokenUsageService', () => {
+  // Story: Token usage stops hammering settings without changing totals (Jonathon, 2026-12-10, DB hot paths brief).
+  it('batches a window into one write and summary drains the exact totals', async() => {
+    const repository = new MemoryUsageRepository();
+    const { service } = createService(repository);
+    await Promise.all(Array.from({ length: 12 }, (_, index) => service.record(sample({
+      sessionMode: index === 0 ? 'new' : 'resume',
+      inputTokens: index + 1,
+      cachedInputTokens: 2,
+      cacheWriteInputTokens: 3,
+      outputTokens: 4,
+      reasoningTokens: 1,
+    }))));
+
+    expect(repository.writes).toHaveLength(0);
+    expect(await service.summary('worker-thread-a')).toMatchObject({
+      turns: 12,
+      freshInputTokens: 78,
+      cacheReadTokens: 24,
+      cacheWriteTokens: 36,
+      inputTokens: 138,
+      outputTokens: 48,
+      reasoningTokens: 12,
+      newSessions: 1,
+      resumedSessions: 11,
+    });
+    expect(repository.writes).toHaveLength(1);
+  });
+
+  // Story: Token usage stops hammering settings without losing samples after a failed write (Jonathon, 2026-12-10, DB hot paths brief).
+  it('retains a failed batch and writes every sample exactly once on the next drain', async() => {
+    const repository = new MemoryUsageRepository();
+    repository.failNextWrite = true;
+    const { service } = createService(repository);
+    await service.record(sample({ inputTokens: 7, cachedInputTokens: 11, cacheWriteInputTokens: 13, outputTokens: 17 }));
+    await service.record(sample({ sessionMode: 'resume', inputTokens: 19, cachedInputTokens: 23, cacheWriteInputTokens: 29, outputTokens: 31 }));
+
+    await expect(service.summary('worker-thread-a')).rejects.toThrow('synthetic usage write failure');
+    expect(await service.summary('worker-thread-a')).toMatchObject({
+      turns: 2,
+      freshInputTokens: 26,
+      cacheReadTokens: 34,
+      cacheWriteTokens: 42,
+      inputTokens: 102,
+      outputTokens: 48,
+      newSessions: 1,
+      resumedSessions: 1,
+    });
+    expect(repository.writes).toHaveLength(2);
+    expect(repository.writes[1]).toMatchObject({ turns: 2, freshInputTokens: 26, cacheReadTokens: 34, cacheWriteTokens: 42 });
+  });
+
+  // Story: Token usage shutdown drains buffered samples (Jonathon, 2026-12-10, DB hot paths brief).
+  it('stop drains buffered samples before the queue stops accepting writes', async() => {
+    const repository = new MemoryUsageRepository();
+    const { queue, service } = createService(repository);
+    await service.record(sample({ inputTokens: 5, cachedInputTokens: 7, cacheWriteInputTokens: 11, outputTokens: 13 }));
+
+    await queue.stop();
+
+    expect(repository.writes).toHaveLength(1);
+    expect(repository.writes[0]).toMatchObject({
+      turns: 1,
+      freshInputTokens: 5,
+      cacheReadTokens: 7,
+      cacheWriteTokens: 11,
+      outputTokens: 13,
+    });
+  });
+
   it('persists through one deterministic indexed settings key per thread', async() => {
     // risk: persistence and isolation — one thread's read must address one durable key, not scan an agent list.
     const settings = new MemorySettingsStore();

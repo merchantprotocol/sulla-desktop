@@ -44,6 +44,9 @@ dbDescribe('dormant parked worker that returns during a timer wake (real Postgre
   }, 60_000);
   afterAll(async() => database.dispose());
 
+  // Story: A parked delegated worker's returned result reaches its parent once and settles the worker
+  // Asked: 2026-12-10 · Source: approved container-lifecycle design, existing delegated park/wake behavior
+  // Catches: a dormant wake re-parking a completed worker or losing its returned summary
   it('closes the job and hands the result to the parent instead of leaving it parked with the return recorded', async() => {
     // risk (2026-11-15 merge train, Fable/Opus fix, attribution override): the timer
     // woke a dormant worker, it called return_result, and the wake turn's end
@@ -61,7 +64,10 @@ dbDescribe('dormant parked worker that returns during a timer wake (real Postgre
     const accepted = inbox.takeAgentCompletions('sulla-desktop', 'orchestrator-thread');
     expect(accepted).toHaveLength(1);
     expect(accepted[0]).toMatchObject({ jobId: job.jobId, taskIndex: 0, acceptedResult: true });
-    expect(accepted[0].results[0].result).toEqual({ summary: 'all 11 PRs merged; staging deployed' });
+    // The completion envelope may include the normalized contract status and
+    // output; the user-visible guarantee is that the returned summary reaches
+    // the parent exactly once.
+    expect(accepted[0].results[0].result).toMatchObject({ summary: 'all 11 PRs merged; staging deployed' });
     await lifecycle.agentJobLifecycle.endDormantWakeTurn(job.jobId, 0);
 
     const settled = await registry.getJob(job.jobId);

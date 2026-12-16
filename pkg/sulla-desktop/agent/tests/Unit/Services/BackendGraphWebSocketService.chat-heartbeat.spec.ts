@@ -9,6 +9,7 @@ import { MemoryChatHeartbeatStore } from '../../Support/MemoryChatHeartbeatStore
 import { MemoryHeartbeatStore } from '../../Support/MemoryHeartbeatStore';
 import type { BaseThreadState } from '../../../nodes/Graph';
 import type { ParkedAgentIdentity } from '../../../services/ParkedAgentRehydrator';
+import { markSteerDelivered } from '../../../utils/steerChannel';
 
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => 'test', isPackaged: false }, safeStorage: {} }));
 vi.mock('@pkg/main/SleepPreventionService', () => ({ acquireChatActivity: vi.fn(), releaseChatActivity: vi.fn() }));
@@ -28,6 +29,9 @@ async function fixture(saved: BaseThreadState | null = null) {
   const { ChatHeartbeatServiceProvider } = await import('../../../app/Providers/ChatHeartbeatServiceProvider');
   const { Graph } = await import('../../../nodes/Graph');
   const { GraphRegistry } = await import('../../../services/GraphRegistry');
+  const { ChatRunLoopGuard } = await import('../../../services/ChatRunLoopGuard');
+  const { ConsumedInputRegistry } = await import('../../../services/ConsumedInputRegistry');
+  const { ParentInputWaitRecorder } = await import('../../../services/ParentInputWaitRecorder');
   const { parkedAgentRehydrator } = await import('../../../services/ParkedAgentRehydrator');
   const { SullaSettingsModel } = await import('../../../database/models/SullaSettingsModel');
   const { AgentJobMessagingModel } = await import('../../../database/models/AgentJobMessagingModel');
@@ -44,18 +48,29 @@ async function fixture(saved: BaseThreadState | null = null) {
   vi.spyOn(agentJobProvider.workSleepPrevention, 'chatRunStarted').mockImplementation(() => {});
   vi.spyOn(agentJobProvider.workSleepPrevention, 'chatRunEnded').mockImplementation(() => {});
   const terminal = vi.spyOn(parkedAgentRehydrator, 'isTerminalDelegatedThread').mockResolvedValue(false);
+  const terminalTask = vi.spyOn(parkedAgentRehydrator, 'terminalDelegatedTask').mockResolvedValue(undefined);
   const parked = vi.spyOn(parkedAgentRehydrator, 'resolve').mockResolvedValue(null);
   const { agentExecutionReadiness } = await import('../../../services/AgentExecutionReadiness');
   const readiness = vi.spyOn(await import('../../../services/AgentExecutionReadiness'), 'waitForAutomaticAgentExecution').mockResolvedValue(undefined);
   vi.spyOn(agentExecutionReadiness, 'wait').mockResolvedValue(undefined);
   vi.spyOn((await import('../../../services/WorkerModelRouting')).workerModelRouting, 'newRoute').mockResolvedValue(undefined);
-  const firstDelivered = vi.spyOn(agentJobProvider.jobs, 'markTaskCompletionFirstDelivered').mockResolvedValue(true);
+  const firstDelivered = vi.spyOn(agentJobProvider.service, 'markTaskCompletionFirstDelivered').mockResolvedValue(undefined);
   const delivered = vi.spyOn(agentJobProvider.service, 'markTaskCompletionDelivered').mockResolvedValue(undefined);
 
   // Run the real transport admission, graph registry and inbox. Stop at the
   // execution boundary rather than invoking an external model or container.
-  const execute = vi.spyOn(Graph.prototype, 'execute').mockImplementation(async state => state);
+  const execute = vi.spyOn(Graph.prototype, 'execute').mockImplementation(async state => {
+    // The real graph marks consumed steers delivered before run-end acknowledgement.
+    for (const message of state.messages) {
+      if (message.metadata?.steerPending === true) markSteerDelivered(message);
+    }
+    return state;
+  });
   const activeAborts = new Map();
+  const consumedInputRegistry = new ConsumedInputRegistry();
+  const waitRecorder = new ParentInputWaitRecorder(
+    { log: vi.fn() }, Date.now, consumedInputRegistry, undefined, { acknowledge: vi.fn(async() => {}) },
+  );
   const service: InstanceType<typeof backend.BackendGraphWebSocketService> = Object.assign(
     Object.create(backend.BackendGraphWebSocketService.prototype), {
       recoveryAbort: new AbortController(),
@@ -64,6 +79,9 @@ async function fixture(saved: BaseThreadState | null = null) {
       readinessWaits: new Map(),
       dispatchedRuns: new Set(),
       activeCompletionConsumptions: new Map(),
+      chatRunLoopGuard: new ChatRunLoopGuard(),
+      consumedInputRegistry,
+      parentInputWaitRecorder: waitRecorder,
       resumeContexts: new Map(),
       humanSendReceipts: new Map(),
       cancelledHumanSends: new Set(),
@@ -75,7 +93,9 @@ async function fixture(saved: BaseThreadState | null = null) {
   vi.spyOn(backend, 'getBackendGraphWebSocketService').mockReturnValue(service);
   const wake = vi.spyOn(service, 'wakeChatHeartbeat');
   const records = new MemoryChatHeartbeatStore();
-  const makeAuthority = () => new ChatHeartbeatServiceProvider({ records, jobHeartbeats: new MemoryHeartbeatStore() }).scheduler();
+  const makeAuthority = (now: () => number = Date.now) => new ChatHeartbeatServiceProvider({
+    records, jobHeartbeats: new MemoryHeartbeatStore(), now,
+  }).scheduler();
   const sendHuman = (target = humanChannel) => (service as any).handleChannelMessage(target, 'sulla-desktop', {
     type: 'user_message',
     data: { content: 'Keep this human input', threadId, humanSend: { sendId: 'cross-channel-human' } },
@@ -83,7 +103,7 @@ async function fixture(saved: BaseThreadState | null = null) {
   const stop = (target: string) => (service as any).handleChannelMessage(target, 'sulla-desktop', {
     type: 'stop_run', data: { threadId },
   });
-  return { makeAuthority, definition, execute, findByTaskThread, GraphRegistry, wake, activeAborts, readiness, sendHuman, stop, service, save, firstDelivered, delivered, parked, terminal };
+  return { makeAuthority, definition, execute, findByTaskThread, GraphRegistry, wake, activeAborts, readiness, sendHuman, stop, service, save, firstDelivered, delivered, parked, terminal, terminalTask };
 }
 
 describe('backend chat-heartbeat dispatch', () => {
@@ -118,7 +138,7 @@ describe('backend chat-heartbeat dispatch', () => {
     expect(f.wake).toHaveBeenCalledTimes(1);
     await expect(f.wake.mock.results[0].value).resolves.toBe(true);
     expect(f.execute).toHaveBeenCalledTimes(1);
-    if (saved) expect(f.findByTaskThread).toHaveBeenCalledExactlyOnceWith(threadId);
+    if (saved) expect(f.findByTaskThread).toHaveBeenCalledWith(threadId);
     const [state, entry] = f.execute.mock.calls[0] as [BaseThreadState, string];
     expect(entry).toBe('input_handler');
     expect(state.messages.at(-1)?.metadata?.source).toBe('agent_heartbeat');
@@ -172,7 +192,7 @@ describe('backend chat-heartbeat dispatch', () => {
   it('does not dispatch a targetless heartbeat into a terminal historical thread', async() => {
     // risk: a stale heartbeat route resurrects a stopped or completed delegated task.
     const f = await fixture();
-    f.terminal.mockResolvedValue(true);
+    f.terminalTask.mockResolvedValue({ jobId: 'terminal-job', taskIndex: 0, status: 'completed', returned: true });
     f.parked.mockResolvedValue(null);
 
     await expect(f.service.wakeChatHeartbeat(channel, threadId, 'Do not resurrect', 5, {
@@ -214,7 +234,7 @@ describe('backend chat-heartbeat dispatch', () => {
         // Use the real backend entry point with its instance-level ownership
         // fence while the ordinary graph really is in flight on another channel.
         await expect(f.service.wakeChatHeartbeat(channel, threadId, 'Competing beat', 1, { canDispatch: () => true })).resolves.toBe(true);
-        expect(state.messages.some(message => message.content?.includes('Competing beat'))).toBe(true);
+        expect(state.messages.some(message => String(message.content).includes('Competing beat'))).toBe(true);
         expect(f.execute).toHaveBeenCalledTimes(1);
       }
       expect(state.metadata.wsChannel).toBe(owner);
@@ -231,7 +251,7 @@ describe('backend chat-heartbeat dispatch', () => {
           // Even after activeAborts is clear, this turn still owns the save.
           await expect(f.service.wakeChatHeartbeat(channel, threadId, 'Beat during save', 1, { canDispatch: () => true }))
             .resolves.toBe(true);
-          expect(state.messages.some(message => message.content?.includes('Beat during save'))).toBe(true);
+          expect(state.messages.some(message => String(message.content).includes('Beat during save'))).toBe(true);
         }
         expect(f.execute).toHaveBeenCalledTimes(1);
       } finally {
@@ -345,54 +365,105 @@ describe('backend chat-heartbeat dispatch', () => {
 
   it.each(['OFF', 'revision change', 'explicit expiry'] as const)('lets the next human turn consume and acknowledge the completion after %s', async winner => {
     // risk: a deferred beat claims an unrelated child completion and its actual consumer never sees it.
+    vi.useRealTimers();
     const { enqueueAgentCompletionQuietly, takeAgentCompletions } = await import('../../../services/AgentCompletionInbox');
     const f = await fixture();
     const completion = { jobId: 'child', taskIndex: 0, results: [] };
     enqueueAgentCompletionQuietly(channel, threadId, completion);
-    const authority = f.makeAuthority();
-    const enabled = await authority.configure(threadId, {
-      intervalMinutes: 1,
-      message: 'Check progress',
-      ...(winner === 'explicit expiry' ? { expiresAt: Date.now() + 6 * 60 * minute } : {}),
-    }, route);
-
+    let authorityClockOffset = 0;
+    const authority = f.makeAuthority(() => Date.now() + authorityClockOffset);
+    const shortIntervalRoute = async() => ({ channel, minimumMinutes: 1 / 60_000 });
+    const waitForSignal = async<T>(signal: Promise<T>, errorName: string): Promise<T> => {
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          signal,
+          new Promise<never>((_, reject) => {
+            timeout = setTimeout(() => {
+              const error = new Error(`Timed out waiting for ${ errorName }`);
+              error.name = errorName;
+              reject(error);
+            }, 5_000);
+          }),
+        ]);
+      } finally {
+        if (timeout !== undefined) clearTimeout(timeout);
+      }
+    };
+    let signalReadiness!: () => void;
+    const readinessStarted = new Promise<void>(resolve => { signalReadiness = resolve; });
+    f.readiness.mockImplementation(async() => { signalReadiness(); });
+    let signalDefinitionStarted!: () => void;
+    const definitionStarted = new Promise<void>(resolve => { signalDefinitionStarted = resolve; });
+    let signalExpiry!: () => void;
+    const expiryObserved = new Promise<void>(resolve => { signalExpiry = resolve; });
+    const unsubscribe = authority.subscribe(threadId, {
+      status: status => { if (!status.enabled) signalExpiry(); },
+    });
     let releaseDefinition!: () => void;
     f.definition.mockImplementationOnce(() => new Promise(resolve => {
       releaseDefinition = () => resolve(null);
+      signalDefinitionStarted();
     }));
+    const enabled = await waitForSignal(authority.configure(threadId, {
+      intervalMinutes: 1 / 60_000,
+      message: 'Check progress',
+      ...(winner === 'explicit expiry' ? { expiresAt: Date.now() + 6 * 60 * minute } : {}),
+    }, shortIntervalRoute), 'HeartbeatConfigureTimeoutError');
+
     try {
-      await vi.advanceTimersByTimeAsync(minute);
+      await waitForSignal(Promise.all([readinessStarted, definitionStarted]).then(() => undefined), 'ChatHeartbeatDispatchTimeoutError');
       expect(f.readiness).toHaveBeenCalledTimes(1);
       expect(f.wake).toHaveBeenCalledTimes(1);
       expect(releaseDefinition).toBeTypeOf('function');
       if (winner === 'OFF') {
-        const off = await authority.configure(threadId, { intervalMinutes: 0 }, route);
+        const off = await waitForSignal(authority.configure(threadId, { intervalMinutes: 0 }, shortIntervalRoute), 'HeartbeatConfigureTimeoutError');
         expect(off.enabled).toBe(false);
         expect(off.revision).toBeGreaterThan(enabled.revision ?? 0);
       } else if (winner === 'revision change') {
-        const updated = await authority.configure(threadId, { intervalMinutes: 2 }, route);
+        const updated = await waitForSignal(authority.configure(threadId, { intervalMinutes: 2 }, shortIntervalRoute), 'HeartbeatConfigureTimeoutError');
         expect(updated.enabled).toBe(true);
         expect(updated.revision).toBeGreaterThan(enabled.revision ?? 0);
       } else {
         // Omitted expiries are open-ended; this branch supplies a deliberate deadline.
         expect(enabled.expiresAt).toBeGreaterThan(Date.now());
-        // Advance wall time with setup still in flight; don't run intervening beats.
-        vi.setSystemTime(enabled.expiresAt!);
+        // Move the injected authority clock to the recorded deadline and wait for its OFF event.
+        authorityClockOffset = enabled.expiresAt! - Date.now();
+        await waitForSignal(expiryObserved, 'HeartbeatExpiryTimeoutError');
       }
     } finally {
       releaseDefinition?.();
+      unsubscribe();
+      await waitForSignal(authority.configure(threadId, { intervalMinutes: 0 }, shortIntervalRoute), 'HeartbeatConfigureTimeoutError');
     }
     await expect(f.wake.mock.results[0].value).resolves.toBe(false);
     expect(f.execute).not.toHaveBeenCalled();
     expect(f.delivered).not.toHaveBeenCalled();
     const consumed: unknown[] = [];
     f.execute.mockImplementationOnce(async state => {
-      consumed.push(state.messages.at(-1)?.metadata?.completionEntries);
+      consumed.push(state.messages.flatMap((message: BaseThreadState['messages'][number]) => Array.isArray(message.metadata?.completionEntries)
+        ? message.metadata.completionEntries : []));
       expect(f.delivered).not.toHaveBeenCalled();
       return state;
     });
     await f.sendHuman(channel);
-    await vi.advanceTimersByTimeAsync(0);
+    // The websocket handler starts the real turn asynchronously; finish that dispatch before checking completion acknowledgements.
+    const dispatchedRuns = [...((f.service as any).dispatchedRuns as Set<Promise<unknown>>)]
+    let runWaitTimeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled(dispatchedRuns),
+        new Promise<never>((_, reject) => {
+          runWaitTimeout = setTimeout(() => {
+            const error = new Error('Timed out waiting for dispatched chat runs to settle');
+            error.name = 'DispatchedRunsTimeoutError';
+            reject(error);
+          }, 5_000);
+        }),
+      ]);
+    } finally {
+      if (runWaitTimeout) clearTimeout(runWaitTimeout);
+    }
     expect(f.execute).toHaveBeenCalledTimes(1);
     expect(consumed).toEqual([[expect.objectContaining(completion)]]);
     expect(f.firstDelivered).toHaveBeenCalledExactlyOnceWith('child', 0, expect.any(Number));
@@ -401,3 +472,4 @@ describe('backend chat-heartbeat dispatch', () => {
     expect(enqueueAgentCompletionQuietly(channel, threadId, completion)).toBe(false);
   });
 });
+

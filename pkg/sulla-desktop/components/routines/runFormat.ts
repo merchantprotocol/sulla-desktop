@@ -6,11 +6,12 @@
 // Display helpers shared by the Studio workflows table and the canvas
 // run-details card. Inputs are ISO strings from workflow_executions.
 
-export type RunOutcome = 'ok' | 'failed' | 'running' | 'stopped';
+export type RunOutcome = 'ok' | 'failed' | 'queued' | 'running' | 'stopped';
 
 export const OUTCOME_LABEL: Record<RunOutcome, string> = {
   ok:      'Succeeded',
   failed:  'Failed',
+  queued:  'Queued',
   running: 'Running',
   stopped: 'Stopped',
 };

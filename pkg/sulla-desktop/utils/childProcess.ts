@@ -15,6 +15,9 @@ export type { CommonOptions, SpawnOptions } from 'node:child_process';
  */
 export const ErrorCommand = Symbol('child-process.command');
 
+/** How long spawnFile waits after exit for a Log-targeted pipe to finish. */
+const LOG_PIPE_EXIT_GRACE_MS = 250;
+
 interface SpawnOptionsWithStdioLog<
   Stdio extends IOType | Log,
 > extends SpawnOptionsLog {
@@ -205,6 +208,7 @@ export async function spawnFile(
     (typeof options.encoding === 'string') ? options.encoding : options.encoding?.stderr,
   ];
   const stdStreams: [stream.Readable | undefined, stream.Writable | undefined, stream.Writable | undefined] = [undefined, undefined, undefined];
+  const logTargets: [Log | undefined, Log | undefined, Log | undefined] = [undefined, undefined, undefined];
   let mungedStdio: StdioOptions = 'pipe';
 
   // If we're piping to a stream, and we need to override the encoding, then
@@ -216,7 +220,10 @@ export async function spawnFile(
       let munged: StdioNull | StdioPipe | number;
 
       if (isLog(original)) {
-        munged = await original.fdStream;
+        // Pipe through the rotating writer instead of handing the child an fd
+        // that could continue appending to a renamed segment.
+        munged = 'pipe';
+        logTargets[i] = original;
       } else if (i === 0 && original instanceof stream.Readable) {
         munged = 'pipe';
         stdStreams[i] = original;
@@ -232,7 +239,9 @@ export async function spawnFile(
   } else if (typeof stdio === 'string') {
     mungedStdio = [stdio, stdio, stdio];
   } else if (stdio instanceof Log) {
-    mungedStdio = ['ignore', await stdio.fdStream, await stdio.fdStream];
+    mungedStdio = ['ignore', 'pipe', 'pipe'];
+    logTargets[1] = stdio;
+    logTargets[2] = stdio;
   }
 
   // Spawn the child, overriding options.stdio.  This is necessary to support
@@ -245,6 +254,10 @@ export async function spawnFile(
   const resultMap = { 1: 'stdout', 2: 'stderr' } as const;
   const result: { stdout?: string, stderr?: string } = {};
   const promises: Promise<void>[] = [];
+  // Log-targeted pipes are not awaited like captured output: a grandchild that
+  // inherits stderr must not hold spawnFile open. They get a short grace after
+  // the child exits to flush, then keep draining into the log in the background.
+  const logStreamEnds: Promise<void>[] = [];
 
   if (Array.isArray(mungedStdio)) {
     if (stdStreams[0] instanceof stream.Readable && child.stdin) {
@@ -254,22 +267,26 @@ export async function spawnFile(
       if (mungedStdio[i] === 'pipe') {
         const encoding = encodings[i];
         const childStream = child[resultMap[i]];
+        const logTarget = logTargets[i];
 
-        if (!stdStreams[i]) {
+        if (!stdStreams[i] && !logTarget) {
           result[resultMap[i]] = '';
         }
         if (childStream) {
-          if (encoding) {
-            childStream.setEncoding(encoding);
+          if (logTarget) {
+            childStream.pipe(logTarget.stream, { end: false });
+            logStreamEnds.push(new Promise<void>(resolve => childStream.once('end', resolve)));
+          } else {
+            if (encoding) childStream.setEncoding(encoding);
+            childStream.on('data', (chunk) => {
+              if (stdStreams[i]) {
+                (stdStreams[i]).write(chunk);
+              } else {
+                result[resultMap[i]] += chunk;
+              }
+            });
+            promises.push(new Promise<void>(resolve => childStream.on('end', resolve)));
           }
-          childStream.on('data', (chunk) => {
-            if (stdStreams[i]) {
-              (stdStreams[i]).write(chunk);
-            } else {
-              result[resultMap[i]] += chunk;
-            }
-          });
-          promises.push(new Promise<void>(resolve => childStream.on('end', resolve)));
         }
       }
     }
@@ -286,7 +303,18 @@ export async function spawnFile(
     });
     child.on('error', reject);
   }));
-  await Promise.all(promises);
+  try {
+    await Promise.all(promises);
+  } finally {
+    if (logStreamEnds.length > 0) {
+      let graceTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        Promise.all(logStreamEnds),
+        new Promise<void>((resolve) => { graceTimer = setTimeout(resolve, LOG_PIPE_EXIT_GRACE_MS) }),
+      ]);
+      clearTimeout(graceTimer);
+    }
+  }
 
   return result;
 }

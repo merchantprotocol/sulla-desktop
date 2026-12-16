@@ -12,7 +12,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AgentAwarenessPolicy } from '../../../services/AgentAwarenessPolicy';
-import { createAgentContainerLifecycle, runAgentContainer, resetAgentContainerImageResolution, GuestAgentContainerRuntimeSupervisor } from '../../../services/AgentContainerLauncher';
+import { createAgentContainerLifecycle, resetAgentContainerImageResolution, GuestAgentContainerRuntimeSupervisor } from '../../../services/AgentContainerLauncher';
 import { agentContainerRuntimeRegistry, AgentContainerRuntimeRegistry, ContainerExecutionContextFactory } from '../../../services/AgentContainerRuntimeRegistry';
 import { ContainerSessionLeases } from '../../../services/ContainerSessionLeases';
 import { toolSessionOrigin } from '../../../services/ToolSessionOrigin';
@@ -333,34 +333,28 @@ function guestLauncher(version: '1' | '2') {
 }
 
 describe('launcher compatibility', () => {
-  it.each([['persistent', createAgentContainerLifecycle], ['standalone', runAgentContainer]] as const)(
-    'creates a %s container on a v1-only image that can call Clerk', async(_kind, launch) => {
-      const { files, attached, detach, created } = guestLauncher('1');
-      const port = host['port']; host['port'] = 1;
-      let lifecycle: Awaited<ReturnType<typeof createAgentContainerLifecycle>> | undefined;
-      let standalone: ReturnType<typeof runAgentContainer> | undefined;
-      try {
-        const run = { kind: 'chat' as const, jobId: 'clock', taskIndex: 0, state, provider: 'codex', instructions: 'fixture', prompt: 'fixture' };
-        if (launch === createAgentContainerLifecycle) lifecycle = await createAgentContainerLifecycle(run);
-        else {
-          standalone = runAgentContainer(run);
-          await Promise.race([attached, standalone.then(() => { throw new Error('container exited before attachment'); })]);
-        }
-        expect(created()).toBe(true);
-        const proof = await verifyCapabilityToken(files.get('SULLA_API_TOKEN'), key, { category: 'meta', tool: 'ping' });
-        expect(proof.tool_session_generation).toBeUndefined();
-        const caller = worker();
-        const bind = vi.spyOn(caller, 'bindClerkCaller');
-        await expect(resolver.bindForwarded(caller, 'clerk_get_user', files.get('SULLA_TOOL_SESSION'),
-          { ...proof, request_id: 'fixture' }, new AbortController().signal)).resolves.toBe(state);
-        expect(bind).toHaveBeenCalledOnce();
-      } finally {
-        detach();
-        try { await standalone; await lifecycle?.close() } finally {
-          host['port'] = port; vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution();
-        }
+  it('creates a persistent container on a v1-only image that can call Clerk', async() => {
+    const { files, detach, created } = guestLauncher('1');
+    const port = host['port']; host['port'] = 1;
+    let lifecycle: Awaited<ReturnType<typeof createAgentContainerLifecycle>> | undefined;
+    try {
+      const run = { kind: 'chat' as const, jobId: 'clock', taskIndex: 0, state, provider: 'codex', instructions: 'fixture', prompt: 'fixture' };
+      lifecycle = await createAgentContainerLifecycle(run);
+      expect(created()).toBe(true);
+      const proof = await verifyCapabilityToken(files.get('SULLA_API_TOKEN'), key, { category: 'meta', tool: 'ping' });
+      expect(proof.tool_session_generation).toBeUndefined();
+      const caller = worker();
+      const bind = vi.spyOn(caller, 'bindClerkCaller');
+      await expect(resolver.bindForwarded(caller, 'clerk_get_user', files.get('SULLA_TOOL_SESSION'),
+        { ...proof, request_id: 'fixture' }, new AbortController().signal)).resolves.toBe(state);
+      expect(bind).toHaveBeenCalledOnce();
+    } finally {
+      detach();
+      try { await lifecycle?.close() } finally {
+        host['port'] = port; vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution();
       }
-    });
+    }
+  });
 });
 
 describe('launcher disk-floor ordering', () => {
@@ -407,19 +401,14 @@ describe('launcher disk-floor ordering', () => {
 });
 
 describe('launcher default transport ownership', () => {
-  it.each(['persistent', 'standalone'] as const)('keeps the %s verified v2 default at launch and on real timer renewal', async kind => {
+  it('keeps the persistent verified v2 default at launch and on real timer renewal', async() => {
     const guest = guestLauncher('2');
     const port = host['port']; host['port'] = 1;
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     const run = { kind: 'chat' as const, jobId: 'clock', taskIndex: 0, state, provider: 'codex', instructions: 'fixture', prompt: 'fixture' };
     let lifecycle: Awaited<ReturnType<typeof createAgentContainerLifecycle>> | undefined;
-    let standalone: ReturnType<typeof runAgentContainer> | undefined;
     try {
-      if (kind === 'persistent') lifecycle = await createAgentContainerLifecycle(run);
-      else {
-        standalone = runAgentContainer(run);
-        await Promise.race([guest.attached, standalone.then(() => { throw new Error('container exited before attachment') })]);
-      }
+      lifecycle = await createAgentContainerLifecycle(run);
       const id = guest.files.get('SULLA_TOOL_SESSION')!;
       const verified = () => verifyCapabilityToken(guest.files.get('SULLA_API_TOKEN'), key, { category: 'clerk', tool: 'clerk_get_user' });
       const first = await verified();
@@ -450,7 +439,7 @@ describe('launcher default transport ownership', () => {
       expect(host.peekToolSession(id)?.transportVersion).toBeUndefined();
     } finally {
       guest.detach();
-      try { await standalone; await lifecycle?.close() } finally {
+      try { await lifecycle?.close() } finally {
         host['port'] = port; vi.useRealTimers(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution();
       }
     }

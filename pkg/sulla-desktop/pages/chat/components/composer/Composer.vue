@@ -178,6 +178,8 @@
           <div class="composer-halo composer-halo--stalled" aria-hidden="true" />
           <div
           :class="['composer', 'composer-pill', { recording: isRecording }]"
+          :data-sulla-active-mic="isRecording || screenRecording ? 'true' : 'false'"
+          :data-sulla-draft-dirty="draftDirty ? 'true' : 'false'"
           @mousedown="focusFromBar"
         >
           <span class="glyph">—</span>
@@ -490,6 +492,13 @@ const placeholder = computed(() => {
 const canSendDraft = computed(() => !filesImporting.value && (remoteChat.remote.value
   ? !!draft.value.trim() && !controller.staged.value.length && !useCases.intent.value && !replyTo.value && remoteChat.canSend()
   : (draft.value.trim().length > 0 || controller.staged.value.length > 0 || !!useCases.intent.value)));
+// Unsent composer state lives only in this renderer. Hidden-tab release reads this
+// bit (via the data-sulla-draft-dirty attribute) so it never closes a tab with typed
+// text, staged files, a reply target or a partly filled use-case intent.
+const draftDirty = computed(() => draft.value.trim().length > 0
+  || controller.staged.value.length > 0
+  || !!replyTo.value
+  || !!useCases.intent.value);
 // The Send button turns into Continue only for a local run paused at its step
 // limit with nothing typed; it resumes on click only, never on Enter.
 const canContinueFromSend = computed(() => !remoteChat.remote.value && canContinue(controller.runState.value));
@@ -843,6 +852,7 @@ function stopVoice(commit: boolean): void {
   void voiceAdapter.stop(commit);
 }
 
+// Hidden mounted tabs keep only the existing identity check; never refresh the remote chat session from a hidden tab.
 const refreshRemote = () => { if (tabActive?.value !== false) void remoteChat.refresh(); else void ipcRenderer.invoke('remote-chat:check-identity').catch(() => undefined) };
 const resumeRemote = () => { if (tabActive?.value !== false) void remoteChat.refresh(true) };
 let remoteRefreshTimer: ReturnType<typeof setInterval>;
