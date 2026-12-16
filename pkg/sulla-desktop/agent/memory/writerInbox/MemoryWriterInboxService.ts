@@ -237,6 +237,21 @@ export class MemoryWriterInboxService {
     return released;
   }
 
+  /**
+   * Hand threads that had no readable material back without completing them,
+   * eligible again after delayMs (the writer's growing backoff). Unlike
+   * defer, this never runs out: such a thread is never acked unreviewed.
+   */
+  async postpone(batchId: string, threadIds: readonly string[], delayMs: number): Promise<number> {
+    if (!threadIds.length) return 0;
+    const released = await this.repository.postpone(batchId, threadIds, delayMs);
+    const batch = this.outstanding.get(batchId);
+    this.log('postpone', { domain: batch?.domain ?? null, batchId, requested: threadIds.length, postponed: released, delayMs });
+    if (batch && released) this.wakeHub.wakeLater(batch.domain, 'deferred', delayMs + MemoryWriterInboxService.WAKE_SLACK_MS);
+
+    return released;
+  }
+
   /** Sweep claims older than the lease (and any left by another process). */
   async reclaimStale(): Promise<number> {
     const rows = await this.repository.reclaimStale(this.ownerId, this.options.leaseMs);
