@@ -101,11 +101,27 @@ export class AgentJobLifecycleService {
     return this.dormantWakeTurns.has(`${ jobId }#${ taskIndex }`);
   }
 
-  async waitForWake(threadId: string, signal?: AbortSignal): Promise<void> {
+  /**
+   * The runner is starting a turn (delegatedRunActive=true). Anything latched
+   * before this point was injected into the state this turn reads, so the
+   * turn consumes it; keeping the latch would wake the next park at once into
+   * an empty turn (which counts toward the empty-wake bound).
+   */
+  beginRunnerTurn(threadId: string): void {
+    this.pendingWakes.delete(threadId);
+  }
+
+  /**
+   * Waits for a wake. A wake latched while no waiter was registered returns at
+   * once, but only while it still carries input: when stillActionable says the
+   * turn in between already consumed it (no pending steer, completion or
+   * actionable input), the stale latch is dropped and this waits for a real wake.
+   */
+  async waitForWake(threadId: string, signal?: AbortSignal, stillActionable?: () => boolean): Promise<void> {
     if (signal?.aborted) return;
     const queuedAt = this.pendingWakes.get(threadId);
     this.pendingWakes.delete(threadId);
-    if (queuedAt && Date.now() - queuedAt <= AgentJobLifecycleService.PENDING_WAKE_TTL_MS) return;
+    if (queuedAt && Date.now() - queuedAt <= AgentJobLifecycleService.PENDING_WAKE_TTL_MS && (!stillActionable || stillActionable())) return;
     await new Promise<void>((resolve) => {
       const finish = () => {
         this.waiters.delete(threadId);
@@ -124,8 +140,8 @@ export class AgentJobLifecycleService {
    * task. park always finishes before this returns, so a resume never races
    * the stop. If park fails the waiter is released so it cannot leak.
    */
-  async parkAndWaitForWake(threadId: string, park: () => Promise<void>, signal?: AbortSignal): Promise<void> {
-    const woken = this.waitForWake(threadId, signal);
+  async parkAndWaitForWake(threadId: string, park: () => Promise<void>, signal?: AbortSignal, stillActionable?: () => boolean): Promise<void> {
+    const woken = this.waitForWake(threadId, signal, stillActionable);
     try {
       await park();
     } catch (error) {

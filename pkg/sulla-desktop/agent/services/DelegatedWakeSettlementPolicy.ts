@@ -10,20 +10,36 @@ export class DelegatedWakeSettlementPolicy {
     return (input.liveChildren > 0 || input.pendingWait) && input.consecutiveEmptyWakes < DelegatedWakeSettlementPolicy.MAX_EMPTY_WAKES;
   }
 
+  /** Longest backoff a re-parked empty wake waits before trying again. */
+  static readonly MAX_RETRY_WAIT_SECONDS = 15 * 60;
+  static readonly BASE_RETRY_WAIT_SECONDS = 60;
+
   /**
    * What to do after a turn and its retry both produced nothing.
-   * - park: a live child or pending wait will wake the task again (bounded).
+   * - park: something will wake the task again. Open children or deeper
+   *   descendants always park (never fail): failing a manager with live
+   *   work below it strands every later completion. The caller re-queues
+   *   unconsumed completions to the manager's own inbox and schedules a
+   *   backoff timer (retryWaitSeconds) so the retry happens even if no
+   *   other wake arrives.
    * - settle: nothing was waiting to be consumed, so hand the turn back to the
    *   ordinary settlement loop (contract reminder, then bounded auto-park).
    *   An empty reminder/ordinary turn must never kill the job outright.
-   * - fail: undelivered child completions would otherwise be stranded, or
-   *   the task has produced nothing MAX_EMPTY_WAKES times in a row.
+   * - fail: nothing runs below the task and it has produced nothing
+   *   MAX_EMPTY_WAKES times in a row.
    */
-  emptyTurnAction(input: { liveChildren: number; pendingWait: boolean; consecutiveEmptyWakes: number; pendingCompletions: number; quotaWait?: boolean }): 'park' | 'settle' | 'fail' {
+  emptyTurnAction(input: { liveChildren: number; descendantsRunning?: number; pendingWait: boolean; consecutiveEmptyWakes: number; pendingCompletions: number; quotaWait?: boolean }): 'park' | 'settle' | 'fail' {
     if (input.quotaWait) return 'park';
+    if (input.liveChildren > 0 || (input.descendantsRunning ?? 0) > 0) return 'park';
     if (input.consecutiveEmptyWakes >= DelegatedWakeSettlementPolicy.MAX_EMPTY_WAKES) return 'fail';
-    if (this.shouldPark(input)) return 'park';
-    return input.pendingCompletions > 0 ? 'fail' : 'settle';
+    if (input.pendingWait || input.pendingCompletions > 0) return 'park';
+    return 'settle';
+  }
+
+  /** Exponential backoff for the timer that re-wakes a parked empty turn: 60 s, 120 s, 240 s ... capped at 15 min. */
+  retryWaitSeconds(consecutiveEmptyWakes: number): number {
+    const exponent = Math.max(0, Math.min(10, consecutiveEmptyWakes - 1));
+    return Math.min(DelegatedWakeSettlementPolicy.MAX_RETRY_WAIT_SECONDS, DelegatedWakeSettlementPolicy.BASE_RETRY_WAIT_SECONDS * 2 ** exponent);
   }
 
   reason(liveChildren: number): string {
