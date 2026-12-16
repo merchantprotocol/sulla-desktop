@@ -5,20 +5,14 @@
 // Integration of the container-shrink stories at startup. The
 // 'agent-workspace-lifecycle-bindings' registration must hand the launcher the
 // SAME removal gate the prune pass and idle reclaim use (else a wake races a
-// removal), a lookup over the SAME saved-workspace records the prune pass
-// writes (else a removed container wakes with an empty checkout, C3), and the
-// deps before-stop hook (else park/finish never frees deps, C2/C4).
+// removal) and the deps before-stop hook (else park/finish never frees deps,
+// C1). There is no saved-workspace lookup any more: a removed container simply
+// gets a fresh one on wake.
 
-import { mkdtempSync, rmSync } from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-
-const userData = vi.hoisted(() => ({ dir: '' }));
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => {
-  const app = { getPath: (name: string) => (name === 'userData' ? userData.dir : `/nonexistent/${ name }`) };
+  const app = { getPath: (name: string) => `/nonexistent/${ name }` };
   return { app, default: { app } };
 });
 vi.mock('@pkg/main/agentContainerLifecycle/AgentDependencyReclaimRuntimeFactory', () => {
@@ -42,11 +36,9 @@ vi.mock('@pkg/main/sullaFilesWatcher', () => ({
 }));
 vi.mock('@pkg/agent/integrations', () => ({ SullaIntegrations: vi.fn() }));
 
-import { agentWorkspaceRestoreBindings } from '@pkg/agent/services/AgentWorkspaceRestorePorts';
+import { agentContainerWakeBindings, InProcessWorkspaceRemovalGate } from '@pkg/agent/services/AgentContainerWakeBindings';
 import { AgentDependencyReclaimRegistry } from '@pkg/main/agentContainerLifecycle/AgentDependencyReclaimRuntimeFactory';
 import { AgentWorkspaceRemovalGateRegistry } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
-import { AGENT_WORKSPACE_SAVE_RECORD_DIRECTORY, AgentWorkspaceSaveRecordStore } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceSaveRecordStore';
-import type { SavedWorkspaceRecord } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceSaveTypes';
 import { ApplicationServiceRegistrations } from '@pkg/main/startup/ApplicationServiceRegistrations';
 
 type Hook = () => Promise<void>;
@@ -67,57 +59,32 @@ function bindingsService() {
   return { lifecycle, service };
 }
 
-const HASH = 'persist-hash-42';
-const record: SavedWorkspaceRecord = {
-  persistenceHash: HASH,
-  kind:            'delegated',
-  jobId:           'agent-job-1',
-  taskIndex:       0,
-  repos:           [{ relativePath: 'repo', remoteUrl: 'https://github.com/example/repo', branch: 'sulla/wip/agent-job-1', head: 'a'.repeat(40) }],
-  savedAt:         '2026-12-11T12:00:00.000Z',
-  reason:          'parked',
-};
-
 describe('agent-workspace-lifecycle-bindings registration', () => {
-  const root = mkdtempSync(path.join(os.tmpdir(), 'lifecycle-bindings-'));
-
-  beforeEach(() => { userData.dir = mkdtempSync(path.join(root, 'userData-')) });
-  afterEach(async() => { await bindingsService().service.stop() });
-  afterAll(() => rmSync(root, { recursive: true, force: true }));
+  afterEach(async() => {
+    await bindingsService().service.stop();
+    agentContainerWakeBindings.useRemovalGate(new InProcessWorkspaceRemovalGate());
+  });
 
   // risk: race — the launcher and the prune pass must share one per-hash gate.
   it('binds the shared removal gate the prune pass and idle reclaim use', async() => {
     const { service } = bindingsService();
-    expect(agentWorkspaceRestoreBindings.removalGate).not.toBe(AgentWorkspaceRemovalGateRegistry.shared());
+    expect(agentContainerWakeBindings.removalGate).not.toBe(AgentWorkspaceRemovalGateRegistry.shared());
 
     await service.start();
 
-    expect(agentWorkspaceRestoreBindings.removalGate).toBe(AgentWorkspaceRemovalGateRegistry.shared());
+    expect(agentContainerWakeBindings.removalGate).toBe(AgentWorkspaceRemovalGateRegistry.shared());
   });
 
-  // risk: data accuracy (C3) — a record the prune pass saved under userData is what the wake path finds.
-  it('binds a lookup over the saved-workspace records the prune pass writes', async() => {
-    const { service } = bindingsService();
-    // Same construction as AgentContainerPruneRuntimeFactory: <userData>/<record dir>.
-    await new AgentWorkspaceSaveRecordStore(path.join(userData.dir, AGENT_WORKSPACE_SAVE_RECORD_DIRECTORY)).write(record);
-
-    await service.start();
-
-    expect(agentWorkspaceRestoreBindings.lookup).toBeInstanceOf(AgentWorkspaceSaveRecordStore);
-    expect(await agentWorkspaceRestoreBindings.lookup.find(HASH)).toEqual(record);
-    expect(await agentWorkspaceRestoreBindings.lookup.find('other-hash')).toBeNull();
-  });
-
-  // risk: business logic (C2/C4) — park/finish runs the deps before-stop hook; stop unbinds it.
+  // risk: business logic (C1) — park/finish runs the deps before-stop hook; stop unbinds it.
   it('binds the dependency before-stop hook and clears it on stop', async() => {
     const { service } = bindingsService();
-    expect(agentWorkspaceRestoreBindings.beforeStopHook).toBeUndefined();
+    expect(agentContainerWakeBindings.beforeStopHook).toBeUndefined();
 
     await service.start();
-    expect(agentWorkspaceRestoreBindings.beforeStopHook).toBe(AgentDependencyReclaimRegistry.beforeStopHook());
+    expect(agentContainerWakeBindings.beforeStopHook).toBe(AgentDependencyReclaimRegistry.beforeStopHook());
 
     await service.stop();
-    expect(agentWorkspaceRestoreBindings.beforeStopHook).toBeUndefined();
+    expect(agentContainerWakeBindings.beforeStopHook).toBeUndefined();
   });
 
   // risk: startup ordering — the pruner and idle reclaim only start after the bindings exist.
