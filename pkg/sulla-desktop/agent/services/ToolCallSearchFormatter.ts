@@ -45,10 +45,10 @@ export class ToolCallSearchFormatter {
 
   private callSection(result: ToolCallSearchResult): string {
     if (result.calls.length === 0) return 'Tool calls: none found.';
-    const total = `${ result.callTotalIsMinimum ? 'at least ' : '' }${ result.callTotal }`;
+    const total = `${ result.callTotalIsMinimum ? 'at least ' : '' }${ result.callTotal.toLocaleString('en-US') }`;
     const more = result.callTotal - result.calls.length;
-    const moreText = more > 0 || result.callTotalIsMinimum
-      ? ` ${ result.callTotalIsMinimum ? 'More' : `${ more } more` } not shown; raise "limit" or add filters.`
+    const moreText = more > 0
+      ? ` ${ result.callTotalIsMinimum ? 'About ' : '' }${ more.toLocaleString('en-US') } more not shown; raise "limit" (max 50) or add filters.`
       : '';
     const lines = result.calls.map((hit, index) => this.call(hit, index + 1));
     return `Tool calls: showing ${ result.calls.length } of ${ total }, newest first.${ moreText }\n\n${ lines.join('\n\n') }`;

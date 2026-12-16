@@ -109,7 +109,12 @@ export class ToolCallTextRenderer {
   private summariseBinary(text: string): string {
     return text
       .replace(ToolCallTextRenderer.DATA_URL, match => `[base64 data, ${ match.length } chars]`)
-      .replace(ToolCallTextRenderer.BASE64_RUN, match => `[base64 data, ${ match.length } chars]`);
+      .replace(ToolCallTextRenderer.BASE64_RUN, match => (this.looksLikeBase64(match) ? `[base64 data, ${ match.length } chars]` : match));
+  }
+
+  /** Real base64 mixes upper case, lower case and digits; a run of one repeated letter is just text. */
+  private looksLikeBase64(run: string): boolean {
+    return /[A-Z]/.test(run) && /[a-z]/.test(run) && /\d/.test(run) && new Set(run).size > 16;
   }
 
   /** Cuts at `max`; `alreadyCut` means SQL returned only the start of a longer stored value. */
