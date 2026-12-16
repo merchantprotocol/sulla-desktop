@@ -8,9 +8,9 @@ import path from 'node:path';
 
 import { resolveSullaLogsDir } from '../utils/sullaPaths';
 
-import type { Settings } from '@pkg/config/settings';
-import { getSettings } from '@pkg/config/settingsImpl';
-import mainEvents from '@pkg/main/mainEvents';
+import { EngineTrainingLogsSettingsSource } from './trainingLogs/EngineTrainingLogsSettingsSource';
+
+export { EngineTrainingLogsSettingsSource };
 
 /** The saved `application.trainingLogs` value as it appears in settings.json. */
 export interface TrainingLogsSettingsValue {
@@ -33,17 +33,6 @@ export interface TrainingLogsSettingsSource {
   current(): TrainingLogsSettingsValue | undefined;
   /** Calls `listener` with the new saved value every time settings are written. */
   subscribe(listener: (value: TrainingLogsSettingsValue | undefined) => void): void;
-}
-
-/** Main-process settings.json plus the `settings-update` event every save emits. */
-export class EngineTrainingLogsSettingsSource implements TrainingLogsSettingsSource {
-  current(): TrainingLogsSettingsValue | undefined {
-    return getSettings()?.application?.trainingLogs;
-  }
-
-  subscribe(listener: (value: TrainingLogsSettingsValue | undefined) => void): void {
-    mainEvents.on('settings-update', (settings: Settings) => listener(settings?.application?.trainingLogs));
-  }
 }
 
 /**
