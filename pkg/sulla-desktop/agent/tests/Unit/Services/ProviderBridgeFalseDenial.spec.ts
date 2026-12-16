@@ -464,7 +464,7 @@ describe('provider bridge never falsely denies a healthy container job', () => {
       expect(response.status).toBe(status);
       expect(timing).toContain(`status=${ status }`);
       expect(timing).toContain('retry_after=9s');
-      expect(timing).toContain('path=/v1/responses');
+      expect(timing).toContain('path=dynamic');
       expect(timing).not.toContain('openai_reason=');
       expect(timing).not.toContain('rate limit details');
       expect(timing).not.toContain(secret);
@@ -652,18 +652,36 @@ describe('provider bridge never falsely denies a healthy container job', () => {
     expect(timings.at(-1)).not.toContain('private detail');
   });
 
-  it('logs a route only when it matches the fixed provider route table', async() => {
-    // risk: client-controlled path strings leak through BridgeTiming
-    const { send, timings } = await openBridge({});
-    const allowed = await send('{"model":"gpt-5"}', '/responses');
-    expect(allowed.status).toBe(200);
-    expect(timings.at(-1)).toContain('path=/v1/responses');
-
+  // Story: A provider CLI can call its lease-scoped dynamic route without exposing caller-controlled paths or bypassing the lease boundary
+  // Asked: 2026-12-15 · Source: issue #3921 test brief
+  // Catches: valid dynamic provider calls being falsely denied, or invalid capabilities reaching the broker and leaking secrets into timing logs
+  it('forwards an in-scope dynamic route while denying an invalid capability without logging either secret', async() => {
+    const broker = new FakeBroker(async() => new Response('synthetic provider reply', { status: 200, headers: { 'content-type': 'text/plain' } }));
+    const { lease, send, timings } = await openBridge({ broker });
     const clientPath = '/client-supplied-secret-route';
-    const denied = await send('{"model":"gpt-5"}', clientPath);
-    expect(denied.status).toBe(404);
+
+    const allowed = await send('{"model":"gpt-5"}', clientPath);
+    expect(allowed.status).toBe(200);
+    expect(await allowed.text()).toBe('synthetic provider reply');
+    expect(broker.calls).toHaveLength(1);
+    expect(broker.calls[0]).toMatchObject({
+      operation: 'provider.cli',
+      url:       `https://chatgpt.com/backend-api/codex${ clientPath }`,
+    });
+    expect(timings.at(-1)).toContain('path=dynamic');
+    expect(timings.at(-1)).not.toContain(clientPath);
+
+    const invalidCapability = 'synthetic-invalid-capability-secret';
+    const denied = await loopback.post(
+      `${ lease.config.baseUrl }${ clientPath }`,
+      invalidCapability,
+      '{"model":"gpt-5"}',
+    );
+    expect(denied.status).toBe(401);
+    expect(broker.calls).toHaveLength(1);
     expect(timings.at(-1)).not.toContain('path=');
     expect(timings.at(-1)).not.toContain(clientPath);
+    expect(timings.at(-1)).not.toContain(invalidCapability);
   });
 
   it('treats a bare fetch failure reaching the vault as transient', async() => {

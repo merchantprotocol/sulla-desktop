@@ -41,7 +41,7 @@ function candidate(overrides: Partial<AgentWorkspaceCandidate> = {}): AgentWorks
 }
 
 describe('AgentWorkspaceRetentionPolicy', () => {
-  const policy = new AgentWorkspaceRetentionPolicy(DAY);
+  const policy = new AgentWorkspaceRetentionPolicy();
 
   // Story: A running or parked agent keeps its workspace through restart and resume so that in-progress work is not lost
   // Asked: 2026-12-10 · Source: ACCEPTANCE-agent-workspace-isolation.md, L2 and break-it cases
@@ -59,13 +59,18 @@ describe('AgentWorkspaceRetentionPolicy', () => {
       .toMatchObject({ remove: false, reason: 'conversation-owned' });
   });
 
-  // Story: A completed agent can be reopened for 24 hours before its workspace is removed
-  // Asked: 2026-12-10 · Source: ACCEPTANCE-agent-workspace-isolation.md, L1/L2 retention requirement
+  // Story: A completed agent can be reopened for the 24 h idle retention before its workspace is removed
+  // Asked: 2026-12-15 · Source: #3976 (one idle retention, default 24 h, no save step)
   // Catches: cleanup deleting a recently completed workspace before its reopen window expires
-  it('keeps a completed workspace until the 24-hour reopen window ends', () => {
+  it('keeps a completed workspace until the default 24 h reopen window ends', () => {
     const owner = { kind: 'delegated' as const, tasks: [task({ finishedAtMs: NOW - DAY + 1 })] };
+    const expiredOwner = { kind: 'delegated' as const, tasks: [task({ finishedAtMs: NOW - DAY })] };
+    const hourOld = { kind: 'delegated' as const, tasks: [task({ finishedAtMs: NOW - HOUR })] };
+
+    expect(policy.assess(candidate({ owner: hourOld }), NOW, 'timer')).toMatchObject({ remove: false, reason: 'reopen-window' });
 
     expect(policy.assess(candidate({ owner }), NOW, 'timer')).toMatchObject({ remove: false, reason: 'reopen-window' });
+    expect(policy.assess(candidate({ owner: expiredOwner }), NOW, 'timer')).toMatchObject({ remove: true, reason: 'eligible' });
   });
 
   // Story: Failed and stopped agents leave no orphan workspace after the safety grace period
@@ -229,6 +234,18 @@ describe('AgentWorkspaceSweeper', () => {
     });
 
     const pass = sweeper.beginPass({ dryRun: false, path: 'timer' });
+    await pass.sweepPrunedContainer({
+      id: 'container-1',
+      name: 'sulla-agent-job-1-0',
+      labels: { 'com.sulla.job-id': 'job-1', 'com.sulla.task-index': '0' },
+      running: false,
+      status: 'exited',
+      finishedAtMs: NOW - HOUR,
+      createdAtMs: NOW - HOUR,
+      startedAt: null,
+      sizeRwBytes: 10,
+      persistenceHash: HASH,
+    });
     await pass.sweepOrphans();
 
     expect(events).toEqual(['warn', 'remove']);
@@ -236,5 +253,47 @@ describe('AgentWorkspaceSweeper', () => {
       status: 'completed',
       removed: [{ hash: HASH, jobId: 'job-1', taskIndex: 0, gitState: 'unpushed' }],
     });
+  });
+
+  // risk: data loss — a later orphan sweep must not delete a terminal workspace while the retained container still references it.
+  it('keeps the workspace for a terminal container whose excluded file blocked removal', async() => {
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const remove = vi.fn(async() => []);
+    const references = {
+      listWorkspaceReferences: vi.fn(async() => [{
+        id: 'retained-container',
+        name: 'sulla-agent-job-1-0',
+        labels: { 'com.sulla.job-id': 'job-1', 'com.sulla.persistence-hash': HASH },
+        mountSources: [],
+        persistenceHash: HASH,
+      }]),
+    };
+    const resolve = vi.fn(async(input: Parameters<AgentWorkspaceOwnershipResolver['resolve']>[0]) => new Map<string, Awaited<ReturnType<AgentWorkspaceOwnershipResolver['resolve']>> extends Map<string, infer Ownership> ? Ownership : never>(input.hashes.map(hash => [hash, {
+      owner: { kind: 'delegated' as const, tasks: [task({ jobStatus: 'failed', taskStatus: 'error', finishedAtMs: NOW - HOUR })] },
+      referencedByContainer: input.references.some(reference => reference.persistenceHash === hash),
+    }])));
+    const sweeper = new AgentWorkspaceSweeper({
+      directories: {
+        list: vi.fn(async() => [{ hash: HASH, newestShallowMtimeMs: NOW - HOUR, legacyRepoPresent: false, unsafe: false, gitState: null }]),
+        readGitStates: vi.fn(async() => new Map()),
+        remove,
+      },
+      references,
+      owners: { resolve },
+      policy: new AgentWorkspaceRetentionPolicy(DAY),
+      reporter: new AgentWorkspaceGitStateReporter(logger),
+      logger,
+      now: () => NOW,
+    });
+
+    const pass = sweeper.beginPass({ dryRun: false, path: 'timer' });
+    await pass.sweepOrphans();
+
+    expect(references.listWorkspaceReferences).toHaveBeenCalledOnce();
+    expect(resolve).toHaveBeenCalledWith(expect.objectContaining({
+      references: expect.arrayContaining([expect.objectContaining({ id: 'retained-container', persistenceHash: HASH })]),
+    }));
+    expect(remove).not.toHaveBeenCalled();
+    expect(pass.receipt().skippedCounts['container-references-workspace']).toBe(1);
   });
 });

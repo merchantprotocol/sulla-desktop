@@ -19,7 +19,8 @@ export class DelegatedWakeSettlementPolicy {
    * - fail: undelivered child completions would otherwise be stranded, or
    *   the task has produced nothing MAX_EMPTY_WAKES times in a row.
    */
-  emptyTurnAction(input: { liveChildren: number; pendingWait: boolean; consecutiveEmptyWakes: number; pendingCompletions: number }): 'park' | 'settle' | 'fail' {
+  emptyTurnAction(input: { liveChildren: number; pendingWait: boolean; consecutiveEmptyWakes: number; pendingCompletions: number; quotaWait?: boolean }): 'park' | 'settle' | 'fail' {
+    if (input.quotaWait) return 'park';
     if (input.consecutiveEmptyWakes >= DelegatedWakeSettlementPolicy.MAX_EMPTY_WAKES) return 'fail';
     if (this.shouldPark(input)) return 'park';
     return input.pendingCompletions > 0 ? 'fail' : 'settle';

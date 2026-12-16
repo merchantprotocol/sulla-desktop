@@ -17,6 +17,7 @@ import {
 import { antigravityConversationKey } from './antigravityProfile';
 import { antigravityToolProtocol } from './antigravityToolProtocol';
 import { InfrastructureFailure } from './providerRecovery';
+import { ModelCliQuotaGateService } from './quota/ModelCliQuotaGateService';
 import { agentContainerRuntimeRegistry } from '../services/AgentContainerRuntimeRegistry';
 
 import type { ChatMessage, StreamCallbacks } from './BaseLanguageModel';
@@ -74,6 +75,8 @@ function parseAntigravityEvent(event: any): CliAgentEventResult {
 }
 
 export class AntigravityService extends CliAgentService {
+  private readonly quotaGate = new ModelCliQuotaGateService();
+
   constructor(model?: string, effort?: string) {
     super({
       id:                        ANTIGRAVITY_MODEL.id,
@@ -116,15 +119,30 @@ export class AntigravityService extends CliAgentService {
     if (!authorized) {
       throw new InfrastructureFailure('Google Antigravity requires an active Sulla Desktop chat or agent container.');
     }
+    const quota = await this.quotaGate.check('antigravity', options.state);
+    if (quota.decision.blocked) {
+      const source = typeof metadata?.source === 'string' ? metadata.source
+        : typeof metadata?.wakeSource === 'string' ? metadata.wakeSource
+          : typeof metadata?.inputSource === 'string' ? metadata.inputSource : undefined;
+      this.quotaGate.logRefusal(quota.decision, source, line => console.warn(line));
+      throw this.quotaGate.refusal(quota.decision);
+    }
     // Container runs execute `agy acp` inside the isolated agent container using
     // an opaque bridge capability; the real Google OAuth token stays on the host/VM.
-    return withAntigravityProfile(async() => {
-      const baseKey = await antigravityConversationKey(metadata.threadId);
-      const conversationId = isContainer
-        ? `container:${ baseKey }`
-        : baseKey;
-      return super.chatStream(messages, callbacks, { ...options, conversationId });
-    });
+    try {
+      const result = await withAntigravityProfile(async() => {
+        const baseKey = await antigravityConversationKey(metadata.threadId);
+        const conversationId = isContainer
+          ? `container:${ baseKey }`
+          : baseKey;
+        return super.chatStream(messages, callbacks, { ...options, conversationId });
+      });
+      this.quotaGate.recordSuccess('antigravity', quota.accountKey);
+      return result;
+    } catch (error) {
+      this.quotaGate.recordFailure('antigravity', quota.accountKey, error);
+      throw error;
+    }
   }
 }
 

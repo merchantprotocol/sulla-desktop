@@ -23,6 +23,8 @@ export interface TranscriptReadBatch {
 export interface TranscriptReadLimits {
   maxLines: number;
   maxBytes: number;
+  /** Read nothing at or past this byte (the size the legacy import recorded); defaults to the file's size. */
+  endOffset?: number;
 }
 
 export interface TranscriptFileInfo {
@@ -51,6 +53,7 @@ export class AgentTranscriptFileReader {
     try {
       const stat = await file.stat();
       const fileIdentity = `${ stat.dev }:${ stat.ino }:${ stat.birthtimeMs }`;
+      const end = Math.min(stat.size, limits.endOffset ?? stat.size);
       let startsAtLineBoundary = byteOffset === 0;
       if (byteOffset > 0 && byteOffset <= stat.size) {
         const previousByte = Buffer.allocUnsafe(1);
@@ -66,8 +69,8 @@ export class AgentTranscriptFileReader {
       let consumedBytes = 0;
       const buffer = Buffer.allocUnsafe(this.chunkBytes);
 
-      while (position < stat.size && lines.length < limits.maxLines) {
-        const bytesToRead = Math.min(buffer.length, stat.size - position);
+      while (position < end && lines.length < limits.maxLines) {
+        const bytesToRead = Math.min(buffer.length, end - position);
         const { bytesRead } = await file.read(buffer, 0, bytesToRead, position);
         if (bytesRead === 0) break;
 
@@ -103,7 +106,7 @@ export class AgentTranscriptFileReader {
       }
 
       const hitBatchLimit = lines.length >= limits.maxLines || consumedBytes >= limits.maxBytes;
-      return { fileIdentity, fileSize: stat.size, startsAtLineBoundary, lines, nextOffset, hasMore: hitBatchLimit && position < stat.size };
+      return { fileIdentity, fileSize: stat.size, startsAtLineBoundary, lines, nextOffset, hasMore: hitBatchLimit && position < end };
     } finally {
       await file.close();
     }
