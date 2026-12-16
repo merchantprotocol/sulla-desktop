@@ -22,10 +22,12 @@ function makeRecorder() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sulla-wake-recorder-'));
   temporaryDirectories.push(root);
   const power = new EventEmitter();
+  // Electron's PowerMonitor narrows `on` to its named events; the fixture emits those same events.
+  const powerMonitor = power as unknown as ConstructorParameters<typeof ResourceRecorder>[1];
   let now = Date.parse('2026-12-15T01:59:42.000Z');
   const recorder = new ResourceRecorder(
     { getAppMetrics: () => [] },
-    power,
+    powerMonitor,
     root,
     () => path.join(root, 'runtime'),
     () => path.join(root, 'user-data'),
@@ -40,7 +42,10 @@ function makeRecorder() {
       resourceUsage: () => ({ fsRead: 0, fsWrite: 0 }),
     },
     fs,
-    vi.fn() as never,
+    // Host probes (vm_stat, sysctl) report unavailable at once; a callback that never fires would hang every sample.
+    vi.fn((_command:string, _args:string[], _options:unknown, callback:(error:Error | null, stdout:string) => void) => {
+      callback(new Error('probe unavailable in spec'), '');
+    }) as never,
     () => now,
     { sample: async() => ({ fileCount: 0, bytes: 0, allocatedBytes: 0, truncated: false }) } as never,
   );
