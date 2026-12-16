@@ -41,6 +41,7 @@ import { DelegatedDescendantCounter } from '../../services/DelegatedDescendantCo
 import { DelegatedPendingInputProbe } from '../../services/DelegatedPendingInputProbe';
 import { ManagerCompletionInboxReturn } from '../../services/ManagerCompletionInboxReturn';
 import { ResumeLaunchRecovery } from '../../services/ResumeLaunchRecovery';
+import { StalledWorkBlockerReporter } from '../../services/StalledWorkBlockerReporter';
 import { RunnerTaskSettlement } from '../../services/RunnerTaskSettlement';
 import { threadSlug } from './threadSlug';
 import { DEFAULT_AGENT_RUN_LOCATION } from '../../database/models/AgentDefinitionModel';
@@ -55,7 +56,7 @@ import {
 } from '../../database/models/AgentDelegationModel';
 import { saveThreadState } from '../../nodes/ThreadStateStore';
 import { combineAborts } from '../../services/AbortService';
-import { notifyAgentCompletionsReady, requeueAgentCompletionQuietly, takeAgentCompletions } from '../../services/AgentCompletionInbox';
+import { hasQueuedAgentCompletions, notifyAgentCompletionsReady, requeueAgentCompletionQuietly, takeAgentCompletions } from '../../services/AgentCompletionInbox';
 import { agentDefinitionService } from '../../services/AgentDefinitionService';
 import { ParkedContainerLifecycle } from '../../services/ParkedContainerLifecycle';
 import { agentExecutionReadiness, executionAbort } from '../../services/AgentExecutionReadiness';
@@ -1039,20 +1040,31 @@ export class SpawnAgentWorker extends BaseTool {
         };
         const failedManagerCompletionRerouter = new FailedManagerCompletionRerouter();
         const descendantCounter = new DelegatedDescendantCounter(() => agentJobProvider.states.refreshLive());
-        const pendingInput = new DelegatedPendingInputProbe(subState);
+        const ownInboxChannel = String(subState.metadata.wsChannel || agentConfigChannel);
+        const pendingInput = new DelegatedPendingInputProbe(subState, { port: { hasQueued: hasQueuedAgentCompletions }, channel: ownInboxChannel, threadId });
         const hasUnreadInput = () => pendingInput.hasUnreadInput();
         const ownInbox = new ManagerCompletionInboxReturn(
           { take: takeAgentCompletions, requeueQuietly: requeueAgentCompletionQuietly },
-          String(subState.metadata.wsChannel || agentConfigChannel), threadId);
+          ownInboxChannel, threadId);
+        const stalledWorkBlockers = new StalledWorkBlockerReporter();
         const resumeRecovery = new ResumeLaunchRecovery({
-          park:       (jobId, taskIndex, request) => agentWaitProvider.parking.park(jobId, taskIndex, request),
+          park:        (jobId, taskIndex, request) => agentWaitProvider.parking.park(jobId, taskIndex, request),
+          pendingWait: (jobId, taskIndex) => agentWaitProvider.repository.pending(jobId, taskIndex),
+          restoreWait: wait => agentWaitProvider.parking.restore({ ...wait, state: 'scheduled' }),
           waitForWake: (wakeThreadId, signal) => agentJobLifecycle.waitForWake(wakeThreadId, signal, hasUnreadInput),
-          resume:     (jobId, taskIndex) => agentJobLifecycle.resume(jobId, taskIndex),
-          cancelWait: (jobId, taskIndex) => agentWaitProvider.cancel(jobId, taskIndex),
-          openWork:   workThreadId => descendantCounter.openDescendantsForThread(workThreadId),
-          warn:       message => Logging.background.warn(message),
+          // The runner loop's own post-wake checks: shutdown/sleep hands the task
+          // to restart recovery, a returned task stops the loop.
+          afterWake:   async() => {
+            if ((agentExecutionReadiness.draining || subState.metadata.runtimeInterrupted) && !await returnedTask()) throw Object.assign(executionAbort(), { runtimeInterrupted: true });
+            return !(combined?.signal ?? taskAbortSignal)?.aborted && !await returnedTask();
+          },
+          resume:      (jobId, taskIndex) => agentJobLifecycle.resume(jobId, taskIndex),
+          cancelWait:  (jobId, taskIndex, waitId) => agentWaitProvider.cancel(jobId, taskIndex, waitId),
+          openWork:    workThreadId => descendantCounter.openDescendantsForThread(workThreadId),
+          raiseBlocker: (blockedThreadId, summary, blocker) => stalledWorkBlockers.raise(blockedThreadId, summary, blocker),
+          warn:        message => Logging.background.warn(message),
         });
-        const resumeTarget = { jobId: activityJobId!, taskIndex: index, threadId, signal: taskAbortSignal };
+        const resumeTarget = { jobId: activityJobId!, taskIndex: index, threadId, signal: combined?.signal ?? taskAbortSignal };
         // Every turn start consumes wakes latched before it (G6).
         const beginRunnerTurn = () => {
           subState.metadata.delegatedRunActive = true;
@@ -1081,6 +1093,9 @@ export class SpawnAgentWorker extends BaseTool {
             agentJobProvider.completionAcknowledgements.acknowledge(entry))),
           openDescendants:        descendantThreadId => descendantCounter.openDescendantsForThread(descendantThreadId),
           scheduleRetryWake:      (jobId, taskIndex, seconds, reason) => agentWaitProvider.parking.park(jobId, taskIndex, AgentWaitRequest.create(seconds, reason)),
+          cancelRetryWake:        (jobId, taskIndex, waitId) => agentWaitProvider.cancel(jobId, taskIndex, waitId),
+          raiseBlocker:           (blockedThreadId, summary, blocker) => stalledWorkBlockers.raise(blockedThreadId, summary, blocker),
+          warn:                   message => Logging.background.warn(message),
           returnCompletions:      entries => ownInbox.giveBack(entries),
           reclaimCompletions:     entries => ownInbox.reclaim(entries),
         });
@@ -1137,7 +1152,7 @@ export class SpawnAgentWorker extends BaseTool {
               await this.appendQuotaWaitNotice(subState, quotaWaitPolicy, stillBlocked, true);
               continue;
             }
-            if (!await resumeRecovery.run(resumeTarget, async() => { await containerLifecycle?.resume() })) break;
+            if (!await resumeRecovery.run(resumeTarget, async() => { await containerLifecycle?.resume() })) { returned = await returnedTask(); break; }
             beginRunnerTurn();
             const turn = await runFreshTurn(finalState);
             finalState = turn.finalState;
@@ -1170,7 +1185,7 @@ export class SpawnAgentWorker extends BaseTool {
               finalState = { ...finalState, messages: [...(finalState.messages ?? []), { role: 'assistant', content: 'ended turn 3 times without returning' }] };
               break;
             }
-            if (!await resumeRecovery.run(resumeTarget, async() => { await containerLifecycle?.resume() })) break;
+            if (!await resumeRecovery.run(resumeTarget, async() => { await containerLifecycle?.resume() })) { returned = await returnedTask(); break; }
             beginRunnerTurn();
             DeferredStallInput.appendActionable(subState, { role: 'user', content: 'You ended your turn without return_result. Continue your task; call return_result when done or agents/wait to wait.', metadata: { source: 'auto_park_resume' } });
             const turn = await runFreshTurn(finalState);
@@ -1194,7 +1209,7 @@ export class SpawnAgentWorker extends BaseTool {
           // A retryable launch refusal (duplicate still stopping, vault locked,
           // tools starting) re-parks and retries; it never fails a manager
           // that still has live children (G1).
-          if (!await resumeRecovery.run(resumeTarget, async() => { await containerLifecycle?.resumeFor(settlement) })) break;
+          if (!await resumeRecovery.run(resumeTarget, async() => { await containerLifecycle?.resumeFor(settlement) })) { returned = await returnedTask(); break; }
           beginRunnerTurn();
           const turn = await runFreshTurn(finalState);
           finalState = turn.finalState;
