@@ -4,7 +4,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
-import { AgentContainerWorkspacePolicy } from '../../../services/AgentContainerWorkspacePolicy';
+import { AgentContainerMountCompatibilityError, AgentContainerWorkspacePolicy } from '../../../services/AgentContainerWorkspacePolicy';
 import { AgentContainerNameGenerator, AgentContainerWorkspaceRecovery } from '../../../services/AgentContainerWorkspaceRecovery';
 
 describe('agent container workspace policy', () => {
@@ -26,31 +26,60 @@ describe('agent container workspace policy', () => {
     expect(events).toEqual(['ensure:/mnt/data/sulla/runtime/git-cache', 'docker-create']);
   });
 
+  const seedDigest = 'a'.repeat(64);
+  const providerHomes = {
+    '/home/sulla/.claude': 'rw,uid=1000,gid=1000,mode=0700',
+    '/home/sulla/.codex': 'rw,uid=1000,gid=1000,mode=0700',
+    '/home/sulla/.gemini': 'rw,uid=1000,gid=1000,mode=0700',
+  };
+  const launcherBinds = (name: string) => [
+    `/dev/shm/sulla-agent-secrets/${ name }:/run/secrets/sulla-agent:ro`,
+    '/mnt/data/sulla/runtime/provider-transport/container-a1b2c3d4e5:/run/sulla-provider-files:ro',
+    `/mnt/data/sulla/runtime/memory-seed/memory-seed-${ seedDigest }:/opt/sulla-memory-seed:ro`,
+    '/mnt/sulla:/mnt/sulla:rslave',
+  ];
+
   it.each(['chat-lifecycle', 'delegated-job-runner'] as const)('isolates %s specs in the container layer', kind => {
     // risk: a worker checkout or scratch write still consumes shared VM workspace storage
     const policy = new AgentContainerWorkspacePolicy();
-    const base = kind === 'chat-lifecycle'
-      ? {
-        name: 'sulla-agent-chat-1-a1b2c3d4', image: 'agent-image', workingDir: '/workspace/sulla-agents/abc',
-        binds: ['/run/secrets/sulla-agent:/run/secrets/sulla-agent:ro',
-          '/mnt/worktrees:/mnt/worktrees:rw',
-          '/mnt/data/sulla/runtime/conversations/thread/workspace:/workspace/sulla-agents/abc:rw',
-          '/mnt/data/sulla/runtime/conversations/thread/home/claude:/home/sulla/.claude:rw'],
-      }
-      : {
-        name: 'sulla-agent-job-1-a1b2c3d4', image: 'agent-image', workingDir: '/workspace',
-        binds: ['/run/secrets/sulla-agent:/run/secrets/sulla-agent:rw',
-          '/mnt/data/sulla/runtime/agents/job-1:/workspace:rw',
-          '/mnt/data/sulla/runtime/memory-seed:/opt/sulla-memory-seed:ro'],
-      };
+    const name = kind === 'chat-lifecycle' ? 'sulla-agent-chat-1-a1b2c3d4' : 'sulla-agent-job-1-a1b2c3d4';
+    const base = {
+      name, image: 'agent-image', workingDir: kind === 'chat-lifecycle' ? '/workspace/sulla-agents/abc' : '/workspace',
+      binds: launcherBinds(name), tmpfs: providerHomes,
+    };
 
     const spec = policy.apply(base as any);
     expect(spec.autoRemove).toBe(false);
-    expect(spec.binds).not.toContain('/mnt/worktrees:/mnt/worktrees:rw');
-    expect(spec.binds?.some(bind => /:(?:\/workspace(?:\/|:)|\/mnt\/data\/sulla\/runtime\/conversations\/[^:]+\/workspace(?:\/|:)|\/mnt\/data\/sulla\/runtime\/agents\/[^:]+:)/.test(bind))).toBe(false);
-    expect(spec.binds).toContain('/mnt/data/sulla/runtime/git-cache:/opt/sulla/git-cache:ro');
-    // Persistent provider homes remain bind-mounted, but caches never go there.
-    if (kind === 'chat-lifecycle') expect(spec.binds).toContain('/mnt/data/sulla/runtime/conversations/thread/home/claude:/home/sulla/.claude:rw');
+    expect(spec.workingDir).toBe(base.workingDir);
+    expect(spec.binds).toEqual([...launcherBinds(name), '/mnt/data/sulla/runtime/git-cache:/opt/sulla/git-cache:ro']);
+    // Nothing writable from the VM except the Files anchor; the workspace stays in the container layer.
+    expect(policy.describeEffectiveBinds(spec.binds!).filter(mount => mount.access === 'read-write').map(mount => mount.sourceClass))
+      .toEqual(['files-anchor']);
+  });
+
+  // This branch deliberately changed apply() from silently stripping shared binds to refusing the launch.
+  it.each([
+    ['a shared VM worktree root', '/mnt/worktrees:/mnt/worktrees:rw'],
+    ['a VM-backed job workspace', '/mnt/data/sulla/runtime/agents/job-1:/workspace:rw'],
+    ['a persistent conversation workspace', '/mnt/data/sulla/runtime/conversations/thread/workspace:/workspace/sulla-agents/abc:rw'],
+    ['a persistent provider home', '/mnt/data/sulla/runtime/conversations/thread/home/claude:/home/sulla/.claude:rw'],
+    ['a writable secret bind', '/run/secrets/sulla-agent:/run/secrets/sulla-agent:rw'],
+    ['an unscoped secret source', '/run/secrets/sulla-agent:/run/secrets/sulla-agent:ro'],
+  ])('refuses %s instead of launching with it', (_label, bind) => {
+    // risk: a VM path becomes writable worker storage that the hourly sweep cannot reclaim
+    const policy = new AgentContainerWorkspacePolicy();
+    const base = { name: 'sulla-agent-job-1-a1b2c3d4', image: 'agent-image', binds: [...launcherBinds('sulla-agent-job-1-a1b2c3d4'), bind], tmpfs: providerHomes };
+
+    expect(() => policy.apply(base as any)).toThrow(AgentContainerMountCompatibilityError);
+  });
+
+  it('refuses a launch whose provider homes are not container-local tmpfs', () => {
+    // risk: provider session state lands on persistent VM storage and outlives the container
+    const policy = new AgentContainerWorkspacePolicy();
+    const { '/home/sulla/.codex': _codex, ...partial } = providerHomes;
+
+    expect(() => policy.apply({ name: 'n', image: 'i', binds: launcherBinds('n'), tmpfs: partial } as any))
+      .toThrow(/\/home\/sulla\/\.codex/);
   });
 
   it('keeps provider session homes while routing temp and package caches into the writable layer', () => {
@@ -80,28 +109,114 @@ describe('agent container generation and recovery', () => {
     expect(next).not.toBe(first);
   });
 
+  const retainedLabels = {
+    'com.sulla.workload': 'agent', 'com.sulla.launch-kind': 'delegated', 'com.sulla.workspace-mode': 'container-local-v1',
+    'com.sulla.job-id': 'job', 'com.sulla.task-index': '0', 'com.sulla.thread-id': 'thread',
+    'com.sulla.subject': 'subject', 'com.sulla.device-id': 'device', 'com.sulla.agent-id': 'agent',
+    'com.sulla.org-id': '', 'com.sulla.capability-jti': 'lease-id',
+  };
+  const retainedIdentity = { jobId: 'job', taskIndex: 0, threadId: 'thread', subject: 'subject', deviceId: 'device', launchKind: 'delegated' as const, agentId: 'agent' };
+  const tmpfs = {
+    '/home/sulla/.claude': 'rw,uid=1000,gid=1000,mode=0700',
+    '/home/sulla/.codex': 'rw,uid=1000,gid=1000,mode=0700',
+    '/home/sulla/.gemini': 'rw,uid=1000,gid=1000,mode=0700',
+  };
+  /** Docker inspect shape for a container the current launcher created (explicit binds mirrored in Mounts). */
+  const inspected = (id: string, name: string, binds: string[]) => ({
+    Id: id, Name: `/${ name }`, Created: '2026-12-10T00:00:00Z',
+    State: { Running: false, Status: 'exited', Restarting: false },
+    Config: { Labels: retainedLabels, WorkingDir: '/workspace' },
+    HostConfig: { Binds: binds, Tmpfs: tmpfs },
+    Mounts: binds.map(bind => {
+      const [source, destination, mode] = bind.split(':');
+      return mode === 'rslave'
+        ? { Type: 'bind', Source: source, Destination: destination, Mode: 'rslave', RW: true, Propagation: 'rslave' }
+        : { Type: 'bind', Source: source, Destination: destination, Mode: mode, RW: mode !== 'ro', Propagation: 'rprivate' };
+    }),
+  });
+  const currentBinds = (name: string) => [
+    `/dev/shm/sulla-agent-secrets/${ name }:/run/secrets/sulla-agent:ro`,
+    `/mnt/data/sulla/runtime/memory-seed/memory-seed-${ 'b'.repeat(64) }:/opt/sulla-memory-seed:ro`,
+    '/mnt/sulla:/mnt/sulla:rslave',
+    '/mnt/data/sulla/runtime/git-cache:/opt/sulla/git-cache:ro',
+  ];
+
   it('restarts the exact stopped container selected for the same task identity', async() => {
     // risk: a parked task silently resumes in an empty layer instead of its retained checkout
-    const id = 'container-id';
+    const id = 'c'.repeat(64);
     const name = 'sulla-agent-job-0-generation';
-    const labels = {
-      'com.sulla.workload': 'agent', 'com.sulla.launch-kind': 'delegated', 'com.sulla.workspace-mode': 'container-local-v1',
-      'com.sulla.job-id': 'job', 'com.sulla.task-index': '0', 'com.sulla.thread-id': 'thread',
-      'com.sulla.subject': 'subject', 'com.sulla.device-id': 'device', 'com.sulla.agent-id': 'agent',
-      'com.sulla.org-id': '', 'com.sulla.capability-jti': 'lease-id',
-    };
     const runtime = {
       list: async() => [{ ID: id }],
-      inspect: async() => ({ Id: id, Name: `/${ name }`, Created: '2026-12-10T00:00:00Z',
-        State: { Running: false, Status: 'exited', Restarting: false }, Config: { Labels: labels, WorkingDir: '/workspace' }, Mounts: [] }),
+      inspect: async() => inspected(id, name, currentBinds(name)),
       start: vi.fn(async() => {}),
     } as any;
     const recovery = new AgentContainerWorkspaceRecovery(runtime);
-    const retained = await recovery.find({ jobId: 'job', taskIndex: 0, threadId: 'thread', subject: 'subject', deviceId: 'device', launchKind: 'delegated', agentId: 'agent' });
+    const retained = await recovery.find(retainedIdentity);
 
     expect(retained).toMatchObject({ id, name, capabilityJti: 'lease-id' });
     await recovery.start(retained!);
     expect(runtime.start).toHaveBeenCalledExactlyOnceWith(id);
+  });
+
+  // Contract change (PR #3912 review M1): a legacy newest retained container used to make find() throw, so every
+  // wake of a job parked by the previous build failed until the 24 h prune. It now means "no retained workspace".
+  it('starts fresh with the recovery notice when the newest retained container is from the previous build, never starting it', async() => {
+    // risk: availability — a parked job never wakes again; and resuming it would keep writing provider homes to shared VM storage
+    const id = 'd'.repeat(64);
+    const name = 'sulla-agent-job-0-legacy';
+    const legacy = inspected(id, name, [...currentBinds(name), '/mnt/data/sulla/conversations/key/home/claude:/home/sulla/.claude:rw']);
+    const runtime = {
+      list: async() => [{ ID: id }],
+      inspect: async() => legacy,
+      start: vi.fn(async() => {}),
+      remove: vi.fn(async() => {}),
+      stop: vi.fn(async() => {}),
+    } as any;
+    const log = { warn: vi.fn() };
+    const recovery = new AgentContainerWorkspaceRecovery(runtime, undefined, undefined, log);
+    const messages = [{ role: 'user', content: 'Continue the task.' }];
+    const notice = 'The previous container-local checkout is unavailable. Continue from your GitHub branch; do not assume the old working tree is available.';
+
+    await expect(recovery.findForResume(retainedIdentity, messages, notice)).resolves.toBeUndefined();
+
+    expect(messages[0].content).toContain(notice);
+    expect(log.warn).toHaveBeenCalledOnce();
+    expect(log.warn.mock.calls[0][0]).toContain(name);
+    expect(runtime.start).not.toHaveBeenCalled();
+    expect(runtime.stop).not.toHaveBeenCalled();
+    expect(runtime.remove).not.toHaveBeenCalled();
+  });
+
+  it('treats a previous-build container without the container-local label as no retained workspace', async() => {
+    // risk: availability — an unlabeled pre-upgrade container must not block resume of its job
+    const id = 'e'.repeat(64);
+    const name = 'sulla-agent-job-0-unlabeled';
+    const details = inspected(id, name, currentBinds(name));
+    const { 'com.sulla.workspace-mode': _mode, ...oldLabels } = retainedLabels;
+    const runtime = {
+      list: async() => [{ ID: id }],
+      inspect: async() => ({ ...details, Config: { ...details.Config, Labels: oldLabels } }),
+      start: vi.fn(async() => {}),
+    } as any;
+    const recovery = new AgentContainerWorkspaceRecovery(runtime, undefined, undefined, { warn: vi.fn() });
+
+    await expect(recovery.find(retainedIdentity)).resolves.toBeUndefined();
+    expect(runtime.start).not.toHaveBeenCalled();
+  });
+
+  it('still resumes a supported retained container that is newer than a legacy one', async() => {
+    // risk: data loss — a legacy leftover must not hide the task's newer, verified checkout
+    const legacyId = 'f'.repeat(64);
+    const currentId = 'a'.repeat(64);
+    const legacy = { ...inspected(legacyId, 'sulla-agent-job-0-old', [...currentBinds('old'), '/mnt/worktrees:/mnt/worktrees:rw']), Created: '2026-12-09T00:00:00Z' };
+    const current = { ...inspected(currentId, 'sulla-agent-job-0-new', currentBinds('sulla-agent-job-0-new')), Created: '2026-12-11T00:00:00Z' };
+    const runtime = {
+      list: async() => [{ ID: legacyId }, { ID: currentId }],
+      inspect: async(listed: string) => (listed === legacyId ? legacy : current),
+    } as any;
+    const recovery = new AgentContainerWorkspaceRecovery(runtime, undefined, undefined, { warn: vi.fn() });
+
+    await expect(recovery.find(retainedIdentity)).resolves.toMatchObject({ id: currentId, name: 'sulla-agent-job-0-new' });
   });
 
   it('starts fresh after pruning and tells the resumed task to use its GitHub branch', async() => {

@@ -13,6 +13,7 @@ import type { BrokerStreamSink, PreparedBrokerRequest } from './LocalAuthorityTy
 import { LocalVaultError } from './LocalVaultError.js';
 import { BrokerHttpBody } from './BrokerHttpBody.js';
 import { BrokerResponseStreamRelay } from './BrokerResponseStreamRelay.js';
+import type { BrokerDispatchAttempt } from './BrokerPreDispatchStaleRecovery.js';
 
 /** Sends prepared requests and relays upstream streams without trusting provider-supplied Vault control headers. */
 export class BrokerStreamSender {
@@ -33,6 +34,7 @@ export class BrokerStreamSender {
     timeline?: CallTimeline,
     requestBody?: IncomingMessage,
     signal?: AbortSignal,
+    attempt?: BrokerDispatchAttempt,
   ): Promise<void> {
     const method = input.method.toUpperCase();
     const blockedRequestHeaders = new Set(['host', 'content-length', 'connection', 'transfer-encoding', 'cookie', 'x-sulla-git-request-id']);
@@ -76,7 +78,9 @@ export class BrokerStreamSender {
         if (settled) return;
         const failure = safeFailure(error);
         settle(failure);
-        timeline?.fail(failure);
+        // A pre-dispatch stale failure may be recovered by the caller's single
+        // re-prepare; the caller records it on the timeline if it is not.
+        if (!attempt?.failedBeforeDispatch(failure)) timeline?.fail(failure);
         abortController.abort();
         if (outputStarted && !aborted) sink.destroy(failure);
         if (response && !response.destroyed) response.destroy(failure);
@@ -107,6 +111,7 @@ export class BrokerStreamSender {
         failureMessage: 'Broker upstream stream failed',
         timeline,
         signal: abortController.signal,
+        beforeAttempt: this.guardBeforeAttempt(prepared, attempt),
       }, {
         canRetry: () => !aborted && !started && !requestBody,
         onRequest: request => {
@@ -135,7 +140,12 @@ export class BrokerStreamSender {
             status: response.statusCode ?? 502,
             headers: outputHeaders,
             signal: abortController.signal,
-            beforeFinish: () => this.host.requireGeneration(prepared.generation),
+            beforeStart: () => this.host.parts.brokerRequests.assertPreparedCredentialAuthorityAndProfileCurrent(prepared),
+            beforeChunk: () => this.host.parts.brokerRequests.assertPreparedCredentialAuthorityAndProfileCurrent(prepared),
+            beforeFinish: () => {
+              this.host.requireGeneration(prepared.generation);
+              this.host.parts.brokerRequests.assertPreparedCredentialAuthorityAndProfileCurrent(prepared);
+            },
             onStarted: () => { outputStarted = true; },
           }).then(() => {
             this.host.inFlight.delete(request);
@@ -149,4 +159,8 @@ export class BrokerStreamSender {
     });
   }
 
+  private guardBeforeAttempt(prepared: PreparedBrokerRequest, attempt: BrokerDispatchAttempt | undefined): () => void {
+    const check = () => this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared);
+    return attempt ? attempt.guardBeforeAttempt(check) : check;
+  }
 }
