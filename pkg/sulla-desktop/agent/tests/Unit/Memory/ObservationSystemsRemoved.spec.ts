@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import * as subconscious from '../../../middleware/SubconsciousMiddleware';
 import { v7MemoryScheduler } from '../../../memory/V7MemoryAgents';
+import { MemoryEngineSetting, memoryEngineSetting } from '../../../memory/MemoryEngineSetting';
 import { BaseNode } from '../../../nodes/BaseNode';
 import { toolRegistry } from '../../../tools/registry';
 import { MemorySyncV1 } from '../../../../main/cloud/memorySyncV1';
@@ -114,16 +115,39 @@ describe('tool catalog after observation memory removal', () => {
 });
 
 describe('post-turn memory after observation memory removal', () => {
-  it('schedules only the v7 writer and writes neither observation table', () => {
+  it('schedules only the v7 writer (memoryEngine v7) and writes neither observation table', async() => {
     // risk: a background writer keeps adding rows to a memory system the human removed
+    vi.spyOn(memoryEngineSetting, 'resolve').mockResolvedValue(MemoryEngineSetting.stateFor('v7'));
     const submit = vi.spyOn(v7MemoryScheduler, 'submit').mockImplementation(() => undefined as any);
 
     subconscious.runV7MemoryWriter(completedTurn(), { includeObservations: true });
 
-    expect(submit).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
     expect(submit.mock.calls[0][0]).toBe('observation-removal-turn');
     expect(f.db.statements).toEqual([]);
     expect(Object.keys(subconscious).filter(name => /observation/i.test(name) && name !== 'runSubconsciousMiddleware')).toEqual([]);
+  });
+});
+
+describe('memoryEngine switch', () => {
+  it('keeps the v7 writer off under the default multi-domain engine', async() => {
+    // risk: both memory engines write at once after the switch to multi-domain memory
+    vi.spyOn(memoryEngineSetting, 'resolve').mockResolvedValue(MemoryEngineSetting.stateFor('multi-domain'));
+    const submit = vi.spyOn(v7MemoryScheduler, 'submit').mockImplementation(() => undefined as any);
+
+    subconscious.runV7MemoryWriter(completedTurn(), { includeObservations: true });
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it('maps each engine to the right writers and readers, defaulting unknown values to multi-domain', () => {
+    // risk: the one undo setting does not actually flip both engines
+    expect(MemoryEngineSetting.normalize('v7')).toBe('v7');
+    expect(MemoryEngineSetting.normalize(undefined)).toBe('multi-domain');
+    expect(MemoryEngineSetting.normalize('garbage')).toBe('multi-domain');
+    expect(MemoryEngineSetting.stateFor('multi-domain')).toMatchObject({ multiDomainActive: true, v7WriterActive: false, v7ReaderActive: true });
+    expect(MemoryEngineSetting.stateFor('v7')).toMatchObject({ multiDomainActive: false, v7WriterActive: true, v7ReaderActive: true });
   });
 });
 
