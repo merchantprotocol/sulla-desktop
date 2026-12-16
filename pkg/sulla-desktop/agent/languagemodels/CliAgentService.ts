@@ -313,14 +313,20 @@ export class CliAgentService extends BaseLanguageModel {
     };
   }
 
+  /**
+   * The durable store is authoritative: the container launcher drops a stored id when a
+   * container starts with an empty CLI home, and this cached, long-lived service must not
+   * keep resuming that id from memory. The in-memory copy is only a fallback when the
+   * store is unavailable.
+   */
   private async getSession(conversationId: string): Promise<string | undefined> {
-    const cached = this.sessions.get(conversationId);
-    if (cached) return cached;
     try {
       const stored = await providerSessionStore.get(`${ this.spec.id }_session:${ conversationId }`);
       if (stored) this.sessions.set(conversationId, stored);
+      else this.sessions.delete(conversationId);
       return stored || undefined;
-    } catch { return undefined }
+    } catch { /* Durable store unavailable — fall back to this process's copy */ }
+    return this.sessions.get(conversationId);
   }
 
   private async setSession(conversationId: string, sessionId: string): Promise<void> {

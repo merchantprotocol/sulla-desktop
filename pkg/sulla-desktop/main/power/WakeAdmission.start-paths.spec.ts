@@ -141,7 +141,7 @@ const MODEL_CLI_GATE = /\bspawnAdmission\.start\(/;
 const LAUNCHER = 'agent/services/AgentContainerLauncher.ts';
 
 const KNOWN_SITES:KnownSite[] = [
-  // Gated agent-container starts (createAgentContainerLifecycle and runAgentContainer; retained workspaces restart by id here too).
+  // Gated agent-container start (createAgentContainerLifecycle is the only launcher since the epic retired runAgentContainer; retained workspaces restart by id here too).
   { kind: 'container-start', file: LAUNCHER, match: /startSignal => runtime\.start\(/, boundary: 'AgentContainerStartAdmission.admit', gate: CONTAINER_GATE, gateWindow: 0 },
   // Implementations reached only through the gated calls above.
   { kind: 'container-start', file: LAUNCHER, match: /async start\(id: string[^)]*\).*\['docker', 'start', id\]/, boundary: 'implementation of runtime.start', reason: 'Guest container runtime driver; callers are the gated runtime.start sites.' },
@@ -348,7 +348,7 @@ describe('W3 wake-admission start-path tripwire', () => {
     expect(result.stale, 'reviewed entries no longer match source: update the start-path table').toEqual([]);
 
     const gatedSites = [...result.matched.entries()].filter(([entry]) => entry.gate).flatMap(([, matched]) => matched);
-    expect(gatedSites.filter(site => site.kind === 'container-start')).toHaveLength(2);
+    expect(gatedSites.filter(site => site.kind === 'container-start')).toHaveLength(1);
     expect(gatedSites.filter(site => site.kind === 'model-cli-spawn').length).toBeGreaterThanOrEqual(4);
     expect(gatedSites.filter(site => site.kind === 'container-prune')).toHaveLength(2);
   });
@@ -364,7 +364,7 @@ describe('W3 wake-admission start-path tripwire', () => {
     for (const service of ['CodexService', 'ClaudeCodeService', 'CliAgentService']) {
       expect(tree.read(`agent/languagemodels/${ service }.ts`), service).toMatch(/spawnAdmission = new ModelCliStartAdmission\(\)/);
     }
-    expect(tree.read(LAUNCHER).match(/new AgentContainerStartAdmission\(getWakeAdmission\(\)\)/g)).toHaveLength(2);
+    expect(tree.read(LAUNCHER).match(/new AgentContainerStartAdmission\(getWakeAdmission\(\)\)/g)).toHaveLength(1);
   });
 
   // Story: Jonathon can see that every wake producer reaches a start only through the shared admission

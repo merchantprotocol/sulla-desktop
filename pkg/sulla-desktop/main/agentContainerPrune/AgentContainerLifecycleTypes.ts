@@ -15,6 +15,12 @@ export interface AgentContainerLifecycleSettings {
   idleRetentionMs: number;
   lowDiskTriggerFreeBytes: number;
   lowDiskTargetFreeBytes: number;
+  /**
+   * S7: the storage-maintenance scheduler measured the 95% pressure tier. Enters
+   * low-disk mode even when free space is still above lowDiskTriggerFreeBytes;
+   * reclaim still stops once free space is over lowDiskTargetFreeBytes.
+   */
+  pressureLowDisk?: boolean;
 }
 
 export type AgentContainerLifecycleMode = 'timer' | 'low-disk';

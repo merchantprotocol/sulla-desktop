@@ -187,18 +187,21 @@ export class CodexService extends BaseLanguageModel {
     return `${ convId }@${ this.launchModel() }`;
   }
 
+  /**
+   * The durable store is authoritative: the container launcher drops a stored id when a
+   * container starts with an empty ~/.codex, and this long-lived service must not keep
+   * resuming that id from memory. The in-memory copy is only a fallback when the store
+   * is unavailable.
+   */
   private async getSession(convId: string): Promise<string | undefined> {
     const key = this.sessionKey(convId);
-    const cached = this.sessions.get(key);
-    if (cached) return cached;
     try {
       const stored = await providerSessionStore.get(`${ this.SESSION_KEY_PREFIX }${ key }`);
-      if (stored) {
-        this.sessions.set(key, stored);
-        return stored;
-      }
-    } catch { /* Redis unavailable — start fresh session */ }
-    return undefined;
+      if (stored) this.sessions.set(key, stored);
+      else this.sessions.delete(key);
+      return stored || undefined;
+    } catch { /* Durable store unavailable — fall back to this process's copy */ }
+    return this.sessions.get(key);
   }
 
   private async setSession(convId: string, sessionId: string): Promise<void> {

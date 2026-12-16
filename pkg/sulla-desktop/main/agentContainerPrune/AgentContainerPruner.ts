@@ -278,7 +278,8 @@ export class AgentContainerPruner {
     const { trigger, dryRun, startedAt, before, simulatedUsagePercent, inventory, lifecycle } = input;
     const { settings } = lifecycle;
     const freeBefore = this.vmFreeBytes(before);
-    const mode: AgentContainerLifecycleMode = freeBefore !== undefined && freeBefore < settings.lowDiskTriggerFreeBytes ? 'low-disk' : 'timer';
+    const underTrigger = freeBefore !== undefined && freeBefore < settings.lowDiskTriggerFreeBytes;
+    const mode: AgentContainerLifecycleMode = underTrigger || settings.pressureLowDisk === true ? 'low-disk' : 'timer';
     const path: AgentContainerPrunePath = mode === 'low-disk' || input.path === 'pressure' ? 'pressure' : 'timer';
     const skippedCounts: Record<string, number> = {};
     const candidates: AgentContainerLifecycleCandidate[] = [];
@@ -295,7 +296,8 @@ export class AgentContainerPruner {
     }
     this.orderLifecycleCandidates(candidates);
     if (mode === 'low-disk') {
-      this.dependencies.logger.warn(`Low disk: VM free ${ freeBefore } bytes < trigger ${ settings.lowDiskTriggerFreeBytes }; timers overridden until free > ${ settings.lowDiskTargetFreeBytes }.`);
+      const cause = underTrigger ? `VM free ${ freeBefore } bytes < trigger ${ settings.lowDiskTriggerFreeBytes }` : `storage pressure at the 95% tier (VM free ${ freeBefore } bytes)`;
+      this.dependencies.logger.warn(`Low disk: ${ cause }; timers overridden until free > ${ settings.lowDiskTargetFreeBytes }.`);
     }
 
     const planned: RemovedAgentContainer[] = [];

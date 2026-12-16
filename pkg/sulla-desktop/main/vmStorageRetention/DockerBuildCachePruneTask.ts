@@ -23,12 +23,14 @@ export class DockerBuildCachePruneTask implements VmRetentionTask {
   }
 
   async run(context: VmRetentionTaskContext): Promise<VmRetentionReceipt> {
-    const keep = String(context.settings.buildCacheKeepBytes);
+    // At the 90% and 95% tiers keep only the pressure floor so the prune frees more.
+    const keepBytes = context.settings.buildCacheKeepBytesFor(context.pressure?.tier);
+    const keep = String(keepBytes);
     if (context.dryRun) {
       const output = await this.scripts.run('sulla-vm-build-cache-df', 'timeout 60 docker system df --format "{{.Type}}\\t{{.Size}}\\t{{.Reclaimable}}"', [], 90_000);
       const row = output.split('\n').map(line => line.split('\t')).find(cols => cols[0] === 'Build Cache');
       const size = row ? this.sizes.parseBytes(row[1] ?? '') ?? 0 : 0;
-      const overKeep = Math.max(0, size - context.settings.buildCacheKeepBytes);
+      const overKeep = Math.max(0, size - keepBytes);
       return VmRetentionReceipts.completed(overKeep, [`build-cache-bytes:${ size }`, `build-cache-keep:${ keep }`], true);
     }
     const script = [

@@ -95,14 +95,30 @@ export class DockerImageRetentionTask implements VmRetentionTask {
     return { removed: true, bytes: removal.uniqueBytes ?? 0 };
   }
 
+  /** The adapter sees the pass's real measured tier instead of a hard-coded normal. */
+  private adapterTier(context: VmRetentionTaskContext): RetentionAdapterContext['pressureTier'] {
+    switch (context.pressure?.tier) {
+      case 'tier80': return '80';
+      case 'tier90': return '90';
+      case 'tier95': return '95';
+      default: return 'normal';
+    }
+  }
+
+  private adapterDisk(context: VmRetentionTaskContext): RetentionAdapterContext['disk'] {
+    const pressure = context.pressure;
+    if (!pressure || pressure.status !== 'measured') return { status: 'unknown', totalBytes: null, freeBytes: null, usedPercent: null };
+    return { status: 'measured', totalBytes: pressure.totalBytes, freeBytes: pressure.freeBytes, usedPercent: pressure.usedPercent };
+  }
+
   private async runDigestAdapter(context: VmRetentionTaskContext): Promise<{ bytes: number; notes: string[] }> {
     const notes: string[] = [];
     let bytes = 0;
     const controller = new AbortController();
     const adapterContext: RetentionAdapterContext = {
       policy:        { automatic: true, maxAgeDays: 1, maxBytes: null },
-      pressureTier:  'normal',
-      disk:          { status: 'unknown', totalBytes: null, freeBytes: null, usedPercent: null },
+      pressureTier:  this.adapterTier(context),
+      disk:          this.adapterDisk(context),
       deadlineAt:    this.now() + 10 * 60_000,
       signal:        controller.signal,
       maxCandidates: MAX_ADAPTER_PLANS,

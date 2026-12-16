@@ -5,6 +5,7 @@
 import type { AgentContainerLifecycleSettings } from '@pkg/main/agentContainerPrune/AgentContainerLifecycleTypes';
 
 import type { VmStorageMaintenanceSettings } from './VmStorageMaintenanceSettings';
+import type { VmStoragePressureAssessment } from './VmStoragePressurePolicy';
 
 export interface AgentContainerPruneSettingsView {
   /** storage.maintenance.enabled && storage.dockerPrune.enabled && storage.dockerPrune.finishedAgentContainers */
@@ -21,7 +22,15 @@ export interface AgentContainerPruneSettingsView {
  * the environment; this class never touches the pruner itself.
  */
 export class AgentContainerPruneSettingsReader {
-  constructor(private readonly settings: { read(): Promise<VmStorageMaintenanceSettings> }) {}
+  /**
+   * @param pressure The maintenance scheduler's latest pressure assessment
+   *   (S7). A measured 95% tier puts the pruner into #3775's low-disk mode;
+   *   the pruner's own free-space trigger still applies on its own.
+   */
+  constructor(
+    private readonly settings: { read(): Promise<VmStorageMaintenanceSettings> },
+    private readonly pressure?: () => VmStoragePressureAssessment | undefined,
+  ) {}
 
   async read(): Promise<AgentContainerPruneSettingsView> {
     const settings = await this.settings.read();
@@ -34,7 +43,18 @@ export class AgentContainerPruneSettingsReader {
         idleRetentionMs:         settings.agentContainerRetentionMs,
         lowDiskTriggerFreeBytes: settings.lowDiskTriggerFreeBytes,
         lowDiskTargetFreeBytes:  settings.lowDiskTargetFreeBytes,
+        ...(this.isPressureLowDisk() ? { pressureLowDisk: true } : {}),
       },
     };
+  }
+
+  /** Only a measured tier95 counts; unknown or stale pressure never forces low-disk mode. */
+  private isPressureLowDisk(): boolean {
+    try {
+      const assessment = this.pressure?.();
+      return assessment?.status === 'measured' && assessment.tier === 'tier95';
+    } catch {
+      return false;
+    }
   }
 }
