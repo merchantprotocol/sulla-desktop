@@ -982,8 +982,10 @@ export class SpawnAgentWorker extends BaseTool {
               state: subState,
               signal: combined?.signal ?? taskAbortSignal,
               // A scheduled wait may exceed the container idle limit. Resume
-              // the exact retained container when it still exists; if cleanup
-              // removed it, recover only from Files or the pushed Git branch.
+              // the exact retained container when it still exists; the first
+              // launch of each task starts fresh. A container removed while
+              // idle is never restored: the wake starts fresh and recovers
+              // only from Files or the pushed Git branch.
               recoverExistingWorkspace,
               persistenceKey: delegatedThreadPersistenceKey(threadId),
             });
@@ -1127,14 +1129,15 @@ export class SpawnAgentWorker extends BaseTool {
           // parkWhenWaiting(), including its own fresh open-child check.
           if (settlement === 'child_park' && !await agentJobLifecycle.parkWhenWaiting(activityJobId, index, threadId)) continue;
           subState.metadata.delegatedRunActive = false;
-          if (settlement === 'wait_park') await containerLifecycle?.park();
+          // Child and decision/timer parks both stop the container (C2): deps reclaimed, removed after 24 h idle.
+          await containerLifecycle?.parkFor(settlement);
           await agentJobLifecycle.waitForWake(threadId, combined?.signal ?? taskAbortSignal);
           if ((agentExecutionReadiness.draining || subState.metadata.runtimeInterrupted) && !await returnedTask()) throw Object.assign(executionAbort(), { runtimeInterrupted: true });
           if (taskAbortSignal?.aborted) break;
           returned = await returnedTask();
           if (returned) continue;
           await agentJobLifecycle.resume(activityJobId, index);
-          if (settlement === 'wait_park') await containerLifecycle?.resume();
+          await containerLifecycle?.resumeFor(settlement);
           subState.metadata.delegatedRunActive = true;
           const turn = await runFreshTurn(finalState);
           finalState = turn.finalState;

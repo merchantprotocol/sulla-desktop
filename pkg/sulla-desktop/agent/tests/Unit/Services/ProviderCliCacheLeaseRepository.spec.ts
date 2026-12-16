@@ -6,8 +6,8 @@ import { PGlite } from '@electric-sql/pglite';
 import type { PoolClient } from 'pg';
 import { afterAll, describe, expect, it } from 'vitest';
 
-import { up as createProviderCliCacheLeases } from '../../../database/migrations/0192_create_provider_cli_cache_leases';
-import { up as addProviderCliCacheLeaseOwners } from '../../../database/migrations/0193_provider_cli_cache_lease_owners';
+import { up as createProviderCliCacheLeases } from '../../../database/migrations/0195_create_provider_cli_cache_leases';
+import { up as addProviderCliCacheLeaseOwners } from '../../../database/migrations/0196_provider_cli_cache_lease_owners';
 import { PostgresTransactionMode } from '../../../database/PostgresClient';
 import { ProviderCliCacheOwnershipUnavailableError } from '@pkg/backend/ProviderCliCacheOwnership';
 import { PostgresProviderCliCacheLeaseRepository, ProviderCliCacheLeaseOwner } from '@pkg/main/vmStorageRetention/repositories/ProviderCliCacheLeaseRepository';

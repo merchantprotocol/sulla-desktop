@@ -28,6 +28,8 @@ export const VM_STORAGE_MAINTENANCE_SETTING_KEYS = {
   applicationLogsMaxMb:            'storage.diagnosticLogs.applicationMaxMb',
   vmLeftoversEnabled:              'storage.vmLeftovers.enabled',
   vmLeftoversMinIdleMinutes:       'storage.vmLeftovers.minIdleMinutes',
+  homeLeftoversEnabled:            'storage.homeLeftovers.enabled',
+  homeLeftoversMinIdleMinutes:     'storage.homeLeftovers.minIdleMinutes',
   pressureSampleIntervalSeconds:   'storage.pressure.sampleIntervalSeconds',
   pressureCooldownMinutes:         'storage.pressure.cooldownMinutes',
   pressureHysteresisGb:            'storage.pressure.hysteresisGb',
@@ -42,6 +44,10 @@ export const VM_STORAGE_MAINTENANCE_SETTING_KEYS = {
   pressureTier90RunIntervalMinutes: 'storage.pressure.tier90RunIntervalMinutes',
   pressureTier95RunIntervalMinutes: 'storage.pressure.tier95RunIntervalMinutes',
   pressureBuildCacheKeepGb:        'storage.pressure.buildCacheKeepGb',
+  agentLifecycleEnabled:           'storage.agentLifecycle.enabled',
+  depsIdleMinutes:                 'storage.agentLifecycle.depsIdleMinutes',
+  lowDiskTriggerFreeGb:            'storage.lowDisk.triggerFreeGb',
+  lowDiskTargetFreeGb:             'storage.lowDisk.targetFreeGb',
 } as const;
 
 export type VmStorageMaintenanceSettingField = keyof typeof VM_STORAGE_MAINTENANCE_SETTING_KEYS;
@@ -75,10 +81,13 @@ export interface VmStorageMaintenanceSettingValues {
   diagnosticLogsIntervalHours: number;
   applicationLogsMaxAgeDays: number;
   applicationLogsMaxMb: number;
-  /** Hourly sweep of idle VM chat runtimes, worktrees and scratch folders. */
+  /** Hourly sweep of idle VM worktrees, clones and scratch folders. */
   vmLeftoversEnabled: boolean;
   /** A leftover folder is idle only when nothing inside changed for this long. */
   vmLeftoversMinIdleMinutes: number;
+  /** Sulla-owned leftovers in the Mac home directory (~/Sites/sulla/.mdm-preview.*, ~/agent-job-*-download). */
+  homeLeftoversEnabled: boolean;
+  homeLeftoversMinIdleMinutes: number;
   pressureSampleIntervalSeconds: number;
   pressureCooldownMinutes: number;
   pressureHysteresisGb: number;
@@ -94,6 +103,14 @@ export interface VmStorageMaintenanceSettingValues {
   pressureTier95RunIntervalMinutes: number;
   /** Build-cache bytes kept at the 90% and 95% tiers (never more than buildCacheKeepGb). */
   pressureBuildCacheKeepGb: number;
+  /** Master switch for the agent container shrink lifecycle (C1–C6). */
+  agentLifecycleEnabled: boolean;
+  /** C1: delete deps/build output this long after the last test/install/build. */
+  depsIdleMinutes: number;
+  /** C6: under this much VM free space, timers are overridden. */
+  lowDiskTriggerFreeGb: number;
+  /** C6: low-disk reclaim stops once free space is back over this. */
+  lowDiskTargetFreeGb: number;
 }
 
 interface NumberRule { min: number; max: number; integer: boolean }
@@ -102,7 +119,7 @@ const NUMBER_RULES: Partial<Record<VmStorageMaintenanceSettingField, NumberRule>
   maintenanceIntervalMinutes:   { min: 5, max: 24 * 60, integer: true },
   heavyTaskGraceMinutes:        { min: 0, max: 24 * 60, integer: true },
   dockerPruneIntervalHours:     { min: 1, max: 24 * 30, integer: false },
-  agentContainerRetentionHours: { min: 1, max: 24 * 90, integer: false },
+  agentContainerRetentionHours: { min: 0.25, max: 24 * 90, integer: false },
   buildCacheKeepGb:             { min: 0, max: 1024, integer: false },
   vmTrimIntervalHours:          { min: 1, max: 24 * 30, integer: false },
   logsMaxMb:                    { min: 10, max: 10 * 1024, integer: true },
@@ -110,6 +127,7 @@ const NUMBER_RULES: Partial<Record<VmStorageMaintenanceSettingField, NumberRule>
   applicationLogsMaxAgeDays:    { min: 1, max: 365, integer: false },
   applicationLogsMaxMb:         { min: 16, max: 100 * 1024, integer: true },
   vmLeftoversMinIdleMinutes:    { min: 10, max: 30 * 24 * 60, integer: true },
+  homeLeftoversMinIdleMinutes:  { min: 5, max: 30 * 24 * 60, integer: true },
   pressureSampleIntervalSeconds: { min: 1, max: 60 * 60 - 1, integer: true },
   pressureCooldownMinutes:      { min: 1, max: 60 - 1, integer: true },
   pressureHysteresisGb:         { min: 0, max: 1024, integer: false },
@@ -124,6 +142,9 @@ const NUMBER_RULES: Partial<Record<VmStorageMaintenanceSettingField, NumberRule>
   pressureTier90RunIntervalMinutes: { min: 1, max: 60, integer: true },
   pressureTier95RunIntervalMinutes: { min: 1, max: 60, integer: true },
   pressureBuildCacheKeepGb:     { min: 0, max: 1024, integer: false },
+  depsIdleMinutes:              { min: 1, max: 24 * 60, integer: false },
+  lowDiskTriggerFreeGb:         { min: 1, max: 1024, integer: false },
+  lowDiskTargetFreeGb:          { min: 1, max: 1024, integer: false },
 };
 
 export const VM_STORAGE_MAINTENANCE_DEFAULTS: Readonly<VmStorageMaintenanceSettingValues> = Object.freeze({
@@ -147,6 +168,8 @@ export const VM_STORAGE_MAINTENANCE_DEFAULTS: Readonly<VmStorageMaintenanceSetti
   applicationLogsMaxMb:         512,
   vmLeftoversEnabled:           true,
   vmLeftoversMinIdleMinutes:    60,
+  homeLeftoversEnabled:         true,
+  homeLeftoversMinIdleMinutes:  60,
   pressureSampleIntervalSeconds: 300,
   pressureCooldownMinutes:      15,
   pressureHysteresisGb:         2,
@@ -162,6 +185,10 @@ export const VM_STORAGE_MAINTENANCE_DEFAULTS: Readonly<VmStorageMaintenanceSetti
   pressureTier90RunIntervalMinutes: 30,
   pressureTier95RunIntervalMinutes: 15,
   pressureBuildCacheKeepGb:     0,
+  agentLifecycleEnabled:        true,
+  depsIdleMinutes:              15,
+  lowDiskTriggerFreeGb:         10,
+  lowDiskTargetFreeGb:          15,
 });
 
 const HOUR_MS = 60 * 60 * 1_000;
@@ -233,6 +260,11 @@ export class VmStorageMaintenanceSettings {
     if (!VmStorageMaintenanceSettings.hasValidPressureConfiguration(effectiveValues)) {
       throw new Error('Storage pressure tiers must be ordered, sampled faster than hourly, and run no slower than hourly.');
     }
+    if (Object.prototype.hasOwnProperty.call(patch, 'lowDiskTriggerFreeGb') || Object.prototype.hasOwnProperty.call(patch, 'lowDiskTargetFreeGb')) {
+      if (effectiveValues.lowDiskTargetFreeGb <= effectiveValues.lowDiskTriggerFreeGb) {
+        throw new Error('Invalid value for storage.lowDisk.targetFreeGb: must be greater than storage.lowDisk.triggerFreeGb.');
+      }
+    }
     return patch;
   }
 
@@ -295,6 +327,9 @@ export class VmStorageMaintenanceSettings {
   get pressureHysteresisBytes(): number { return Math.round(this.values.pressureHysteresisGb * GIB_BYTES) }
   /** App-log expiry runs only while the master maintenance switch is on too. */
   get diagnosticLogsEnabled(): boolean { return this.values.maintenanceEnabled && this.values.diagnosticLogsEnabled }
+  /** Home-folder leftover cleanup runs only while the master maintenance switch is on too. */
+  get homeLeftoversEnabled(): boolean { return this.values.maintenanceEnabled && this.values.homeLeftoversEnabled }
+  get homeLeftoversMinIdleMs(): number { return this.values.homeLeftoversMinIdleMinutes * MINUTE_MS }
   get diagnosticLogsIntervalMs(): number { return Math.round(this.values.diagnosticLogsIntervalHours * HOUR_MS) }
   /** The VM leftover sweep runs only while the master maintenance switch is on too. */
   get vmLeftoversEnabled(): boolean { return this.values.maintenanceEnabled && this.values.vmLeftoversEnabled }
@@ -346,6 +381,11 @@ export class VmStorageMaintenanceSettings {
     if (tier !== 'tier90' && tier !== 'tier95') return this.buildCacheKeepBytes;
     return Math.min(this.buildCacheKeepBytes, Math.round(this.values.pressureBuildCacheKeepGb * GIB_BYTES));
   }
+  get agentLifecycleEnabled(): boolean { return this.values.maintenanceEnabled && this.values.agentLifecycleEnabled }
+  get depsIdleMs(): number { return this.values.depsIdleMinutes * MINUTE_MS }
+  get lowDiskTriggerFreeBytes(): number { return Math.round(this.values.lowDiskTriggerFreeGb * GIB_BYTES) }
+  /** Never below the trigger, so a bad pair of values cannot make reclaim stop before it starts. */
+  get lowDiskTargetFreeBytes(): number { return Math.round(Math.max(this.values.lowDiskTargetFreeGb, this.values.lowDiskTriggerFreeGb) * GIB_BYTES) }
 
   dockerTaskEnabled(toggle: 'unusedImages' | 'buildCache' | 'danglingVolumes'): boolean {
     return this.values.maintenanceEnabled && this.values.dockerPruneEnabled && this.values[toggle];

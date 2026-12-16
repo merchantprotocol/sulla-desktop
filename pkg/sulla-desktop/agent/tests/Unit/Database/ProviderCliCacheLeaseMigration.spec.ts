@@ -10,8 +10,8 @@ import { migrationsRegistry } from '../../../database/migrations';
 import {
   down as dropProviderCliCacheLeases,
   up as createProviderCliCacheLeases,
-} from '../../../database/migrations/0192_create_provider_cli_cache_leases';
-import { up as addProviderCliCacheLeaseOwners } from '../../../database/migrations/0193_provider_cli_cache_lease_owners';
+} from '../../../database/migrations/0195_create_provider_cli_cache_leases';
+import { up as addProviderCliCacheLeaseOwners } from '../../../database/migrations/0196_provider_cli_cache_lease_owners';
 
 /**
  * Runs a function-form migration the way DatabaseManager does: inside one
@@ -51,7 +51,7 @@ afterEach(async() => {
 describe('provider CLI cache lease migration', () => {
   // risk: data integrity — DatabaseManager must run the fenced startup inside a transaction.
   it('registers as a transactional function migration under a unique ledger name', () => {
-    const migration = migrationsRegistry.find(entry => entry.name === '0192_create_provider_cli_cache_leases');
+    const migration = migrationsRegistry.find(entry => entry.name === '0195_create_provider_cli_cache_leases');
 
     expect(migration).toBeDefined();
     expect(typeof migration?.up).toBe('function');
@@ -119,7 +119,7 @@ describe('provider CLI cache lease migration', () => {
     expect(count.rows[0]?.count).toBe(1);
   });
 
-  // risk: availability — owner columns must apply after 0192, survive a re-run, and keep existing rows as previous-session rows.
+  // risk: availability — owner columns must apply after 0195, survive a re-run, and keep existing rows as previous-session rows.
   it('adds lease owner identity idempotently and keeps pre-owner rows recoverable', async() => {
     const { database, runner } = openDatabase();
     await runner.up(createProviderCliCacheLeases);
@@ -131,7 +131,7 @@ describe('provider CLI cache lease migration', () => {
     const rows = await database.query<{ owner_session_id: string | null; has_created_at: boolean }>(
       'SELECT owner_session_id, created_at IS NOT NULL AS has_created_at FROM provider_cli_cache_leases');
     expect(rows.rows).toEqual([{ owner_session_id: null, has_created_at: true }]);
-    expect(migrationsRegistry.findIndex(entry => entry.name === '0193_provider_cli_cache_lease_owners'))
-      .toBeGreaterThan(migrationsRegistry.findIndex(entry => entry.name === '0192_create_provider_cli_cache_leases'));
+    expect(migrationsRegistry.findIndex(entry => entry.name === '0196_provider_cli_cache_lease_owners'))
+      .toBeGreaterThan(migrationsRegistry.findIndex(entry => entry.name === '0195_create_provider_cli_cache_leases'));
   });
 });

@@ -11,8 +11,8 @@ import { PGlite } from '@electric-sql/pglite';
 import type { PoolClient } from 'pg';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { up as createProviderCliCacheLeases } from '../../../database/migrations/0192_create_provider_cli_cache_leases';
-import { up as addProviderCliCacheLeaseOwners } from '../../../database/migrations/0193_provider_cli_cache_lease_owners';
+import { up as createProviderCliCacheLeases } from '../../../database/migrations/0195_create_provider_cli_cache_leases';
+import { up as addProviderCliCacheLeaseOwners } from '../../../database/migrations/0196_provider_cli_cache_lease_owners';
 import type { ProviderCliVersionDirectory } from '@pkg/backend/ProviderCliVersionPruner';
 import { GuestDirectoryJanitor, GuestScriptRunner } from '@pkg/main/vmStorageRetention/GuestShellScripts';
 import { ProviderCliCacheRuntime } from '@pkg/main/vmStorageRetention/ProviderCliCacheRuntime';

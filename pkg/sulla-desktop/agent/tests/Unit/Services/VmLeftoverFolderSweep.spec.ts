@@ -10,19 +10,13 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: {} }));
-
-import type { AgentWorkspaceDirectoryListing, AgentWorkspaceTaskThreadRow } from '@pkg/main/agentContainerPrune/AgentContainerPruneTypes';
-import { AgentWorkspaceOwnershipResolver } from '@pkg/main/agentContainerPrune/AgentWorkspaceOwnershipResolver';
-import { PersistenceKeyHasher } from '@pkg/main/agentContainerPrune/AgentWorkspacePersistenceKeyHasher';
-import { AgentWorkspaceRetentionPolicy } from '@pkg/main/agentContainerPrune/AgentWorkspaceRetentionPolicy';
+import { AgentWorkspaceRemovalGate } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
+import { AgentContainerRemover } from '@pkg/main/agentContainerPrune/AgentContainerRemover';
 import { GuestDirectoryJanitor, GuestScriptRunner } from '@pkg/main/vmStorageRetention/GuestShellScripts';
 import {
-  ConversationLeftoverOwnership,
   GuestVmLeftoverInspector,
   UntrackedLeftoverOwnership,
   VmLeftoverFolderSweepTask,
-  VM_LEFTOVER_CONVERSATIONS_ROOT,
   VM_LEFTOVER_SCRATCH_ROOT,
   VM_LEFTOVER_WORKTREES_ROOT,
 } from '@pkg/main/vmStorageRetention/VmLeftoverFolderSweepTask';
@@ -30,8 +24,7 @@ import { VmStorageMaintenanceSettings } from '@pkg/main/vmStorageRetention/VmSto
 import type { VmGuestCommandPort } from '@pkg/main/vmStorageRetention/VmStorageRetentionTypes';
 
 const NOW = Date.parse('2026-12-15T12:00:00Z');
-const HOUR_MS = 60 * 60 * 1_000;
-const DAY_MS = 24 * HOUR_MS;
+const DAY_MS = 24 * 60 * 60 * 1_000;
 
 type GuestVerdict = 'idle' | 'fresh' | 'mounted' | 'open-by-process';
 interface FakeFolder { type: 'd' | 'l' | 'f'; verdict: GuestVerdict; bytes: number }
@@ -154,35 +147,14 @@ class RealShell {
   }
 }
 
-/** Fake agent job registry (agent_job_tasks joined to agent_jobs). */
-class FakeTaskThreads {
-  constructor(readonly rows: AgentWorkspaceTaskThreadRow[] = []) {}
-  async taskThreads(): Promise<AgentWorkspaceTaskThreadRow[]> { return this.rows }
-  async existingJobIds(jobIds: string[]): Promise<Set<string>> { return new Set(jobIds.filter(id => this.rows.some(row => row.jobId === id))) }
-}
-
-const hasher = new PersistenceKeyHasher();
-
-function sweep(guest: FakeGuest, threads = new FakeTaskThreads(), logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() }) {
-  const listings = {
-    list: async(): Promise<AgentWorkspaceDirectoryListing[]> => [...(guest.roots.get(VM_LEFTOVER_CONVERSATIONS_ROOT) ?? new Map()).keys()].map(hash => ({
-      hash, newestShallowMtimeMs: NOW - 3 * DAY_MS, legacyRepoPresent: false, unsafe: false, gitState: null,
-    })),
-  };
-  const conversations = new ConversationLeftoverOwnership(
-    listings,
-    { listWorkspaceReferences: async() => [] },
-    new AgentWorkspaceOwnershipResolver(threads, hasher),
-    new AgentWorkspaceRetentionPolicy(),
-    () => NOW,
-  );
+function sweep(guest: FakeGuest, logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() }) {
   const scripts = new GuestScriptRunner(guest);
   const task = new VmLeftoverFolderSweepTask({
     janitor:   new GuestDirectoryJanitor(scripts),
+    remover:   new AgentContainerRemover({ gate: new AgentWorkspaceRemovalGate(), logger }),
     inspector: new GuestVmLeftoverInspector(scripts),
     logger,
     roots:     [
-      { label: 'chat-runtimes', path: VM_LEFTOVER_CONVERSATIONS_ROOT, reserved: [], ownership: conversations },
       { label: 'worktrees', path: VM_LEFTOVER_WORKTREES_ROOT, reserved: ['_scratch', '_secrets', '_tools'], ownership: new UntrackedLeftoverOwnership(), gitGuard: true },
       { label: 'scratch', path: VM_LEFTOVER_SCRATCH_ROOT, reserved: [], ownership: new UntrackedLeftoverOwnership(), gitGuard: true },
     ],
@@ -192,10 +164,6 @@ function sweep(guest: FakeGuest, threads = new FakeTaskThreads(), logger = { inf
 
 function context(overrides: Partial<{ dryRun: boolean; settings: VmStorageMaintenanceSettings }> = {}) {
   return { dryRun: false, settings: VmStorageMaintenanceSettings.defaults(), freedSoFarBytes: 0, manual: false, ...overrides };
-}
-
-function finishedJobRow(threadId: string, overrides: Partial<AgentWorkspaceTaskThreadRow> = {}): AgentWorkspaceTaskThreadRow {
-  return { threadId, jobId: `job-${ threadId }`, taskIndex: 0, taskStatus: 'completed', jobStatus: 'completed', finishedAtMs: NOW - 3 * DAY_MS, visibility: 'hidden', ...overrides };
 }
 
 describe('VmLeftoverFolderSweepTask (S3 hourly VM leftover sweep)', () => {
@@ -236,42 +204,6 @@ describe('VmLeftoverFolderSweepTask (S3 hourly VM leftover sweep)', () => {
     expect(guest.exists(VM_LEFTOVER_SCRATCH_ROOT, 'open-scratch')).toBe(true);
     expect(guest.deleteCalls).toEqual([]);
     expect(receipt.notes).toEqual(expect.arrayContaining(['worktrees-kept-mounted:1', 'scratch-kept-open-by-process:1']));
-  });
-
-  // risk: killing live agent work — a running job's chat runtime stays; a long-finished hidden job's goes.
-  it('keeps a running job\'s chat runtime and removes a long-finished hidden job\'s', async() => {
-    const running = hasher.hash('thread-running');
-    const finished = hasher.hash('thread-finished');
-    const orphanUnknown = hasher.hash('thread-nobody-knows');
-    const guest = new FakeGuest()
-      .folder(VM_LEFTOVER_CONVERSATIONS_ROOT, running)
-      .folder(VM_LEFTOVER_CONVERSATIONS_ROOT, finished, { bytes: 2_048 })
-      .folder(VM_LEFTOVER_CONVERSATIONS_ROOT, orphanUnknown);
-    const threads = new FakeTaskThreads([
-      finishedJobRow('thread-running', { taskStatus: 'running', jobStatus: 'running', finishedAtMs: null }),
-      finishedJobRow('thread-finished'),
-    ]);
-
-    const receipt = await sweep(guest, threads).task.run(context());
-
-    expect(guest.exists(VM_LEFTOVER_CONVERSATIONS_ROOT, running)).toBe(true);
-    expect(guest.exists(VM_LEFTOVER_CONVERSATIONS_ROOT, orphanUnknown)).toBe(true);
-    expect(guest.exists(VM_LEFTOVER_CONVERSATIONS_ROOT, finished)).toBe(false);
-    expect(receipt.bytesFreed).toBe(2_048);
-    expect(receipt.notes).toEqual(expect.arrayContaining(['chat-runtimes-kept-job-not-terminal:1', 'chat-runtimes-kept-owner-unknown:1']));
-  });
-
-  // risk: liveness unknown — a registry read failure keeps every chat runtime.
-  it('keeps every chat runtime when the job registry cannot be read', async() => {
-    const finished = hasher.hash('thread-finished');
-    const guest = new FakeGuest().folder(VM_LEFTOVER_CONVERSATIONS_ROOT, finished);
-    const threads = new FakeTaskThreads([finishedJobRow('thread-finished')]);
-    threads.taskThreads = async() => { throw new Error('db down') };
-
-    await sweep(guest, threads).task.run(context());
-
-    expect(guest.exists(VM_LEFTOVER_CONVERSATIONS_ROOT, finished)).toBe(true);
-    expect(guest.deleteCalls).toEqual([]);
   });
 
   // risk: following a link out of the sweep roots.

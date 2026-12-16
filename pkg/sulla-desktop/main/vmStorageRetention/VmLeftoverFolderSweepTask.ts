@@ -2,20 +2,13 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { DesktopPostgresConnection } from '@pkg/agent/app/Database/DesktopPostgresConnection';
-import { postgresClient } from '@pkg/agent/database/PostgresClient';
-import { AgentContainerInventory, type AgentWorkspaceContainerReferencePort } from '@pkg/main/agentContainerPrune/AgentContainerInventory';
-import { AgentWorkspaceOwnershipResolver } from '@pkg/main/agentContainerPrune/AgentWorkspaceOwnershipResolver';
-import { PersistenceKeyHasher } from '@pkg/main/agentContainerPrune/AgentWorkspacePersistenceKeyHasher';
-import { AgentWorkspaceRetentionPolicy } from '@pkg/main/agentContainerPrune/AgentWorkspaceRetentionPolicy';
-import { GuestConversationWorkspaceRemover, type AgentWorkspaceDirectoryPort } from '@pkg/main/agentContainerPrune/GuestConversationWorkspaceRemover';
-import { AgentWorkspaceTaskThreadRepository, type AgentWorkspaceTaskThreadPort } from '@pkg/main/agentContainerPrune/repositories/AgentWorkspaceTaskThreadRepository';
+import { AgentWorkspaceRemovalGateRegistry } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
+import { AgentContainerRemover } from '@pkg/main/agentContainerPrune/AgentContainerRemover';
 
 import { GUEST_DELETION_GUARD_SHELL, GuestDirectoryJanitor, type GuestScriptRunner } from './GuestShellScripts';
 import type { VmStorageMaintenanceSettings } from './VmStorageMaintenanceSettings';
 import {
   VmRetentionReceipts,
-  type VmGuestCommandPort,
   type VmRetentionReceipt,
   type VmRetentionTask,
   type VmRetentionTaskContext,
@@ -23,7 +16,6 @@ import {
   type VmStorageRetentionLogger,
 } from './VmStorageRetentionTypes';
 
-export const VM_LEFTOVER_CONVERSATIONS_ROOT = '/mnt/data/sulla/runtime/conversations';
 export const VM_LEFTOVER_WORKTREES_ROOT = '/mnt/worktrees';
 export const VM_LEFTOVER_SCRATCH_ROOT = '/mnt/worktrees/_scratch';
 
@@ -68,6 +60,8 @@ export interface VmLeftoverJanitorPort {
 
 export interface VmLeftoverFolderSweepDependencies {
   janitor: VmLeftoverJanitorPort;
+  /** The one gated remover shared with the agent-container prune pass; the janitor deletes under its gate. */
+  remover: Pick<AgentContainerRemover, 'removeWorkspace'>;
   inspector: VmLeftoverInspectionPort;
   roots: readonly VmLeftoverRoot[];
   logger: VmStorageRetentionLogger;
@@ -165,63 +159,16 @@ export class UntrackedLeftoverOwnership implements VmLeftoverOwnershipPort {
 }
 
 /**
- * Chat runtimes reuse the agent-container pruner's ownership proof: a hash is
- * eligible only when it maps to a finished hidden delegated job past its reopen
- * window (or a job long gone from agent_jobs). Conversation-owned, tab, running,
- * parked, unknown or unreadable owners are kept.
- */
-export class ConversationLeftoverOwnership implements VmLeftoverOwnershipPort {
-  constructor(
-    private readonly directories: Pick<AgentWorkspaceDirectoryPort, 'list'>,
-    private readonly references: AgentWorkspaceContainerReferencePort,
-    private readonly owners: Pick<AgentWorkspaceOwnershipResolver, 'resolve'>,
-    private readonly policy: Pick<AgentWorkspaceRetentionPolicy, 'assess'>,
-    private readonly now: () => number = Date.now,
-  ) {}
-
-  async assess(names: readonly string[]): Promise<Map<string, string>> {
-    const decisions = new Map<string, string>();
-    if (!names.length) return decisions;
-    const listings = new Map((await this.directories.list()).map(listing => [listing.hash, listing]));
-    const known = names.filter(name => listings.has(name));
-    names.filter(name => !listings.has(name)).forEach(name => decisions.set(name, 'owner-unknown'));
-    if (!known.length) return decisions;
-    const owners = await this.owners.resolve({
-      hashes:            known,
-      references:        await this.references.listWorkspaceReferences(),
-      gitStates:         new Map(known.map(name => [name, listings.get(name)?.gitState ?? null])),
-      delegatedEvidence: new Map(),
-    });
-    const now = this.now();
-    for (const name of known) {
-      const listing = listings.get(name);
-      const ownership = owners.get(name);
-      if (!listing || !ownership) {
-        decisions.set(name, 'owner-unknown');
-        continue;
-      }
-      const decision = this.policy.assess({
-        hash:                  name,
-        owner:                 ownership.owner,
-        referencedByContainer: ownership.referencedByContainer,
-        newestMtimeMs:         listing.newestShallowMtimeMs,
-        legacyRepoPresent:     listing.legacyRepoPresent,
-        unsafe:                listing.unsafe,
-      }, now, 'timer');
-      decisions.set(name, decision.remove ? 'eligible' : decision.reason);
-    }
-    return decisions;
-  }
-}
-
-/**
- * S3: hourly removal of VM leftovers (old chat runtimes, worktrees and clones,
- * scratch folders) that no container mounts, no process uses, no live job or
- * conversation owns, and where nothing changed within
- * storage.vmLeftovers.minIdleMinutes. Only direct children of the three roots
- * are candidates; every delete goes through the guarded janitor, which
- * re-checks symlinks, canonical paths and container mounts, renames aside and
- * removes with --one-file-system. Each removal is logged with path and bytes.
+ * S3: hourly removal of VM leftovers (old worktrees and clones, scratch
+ * folders) that no container mounts, no process uses, hold no recoverable git
+ * work, and where nothing changed within storage.vmLeftovers.minIdleMinutes.
+ * Chat runtimes under /mnt/data/sulla/runtime/conversations are not swept
+ * here: the agent-container prune pass's AgentWorkspaceSweeper owns that tree.
+ * Only direct children of the two roots are candidates. Each delete runs under
+ * the shared AgentWorkspaceRemovalGate through AgentContainerRemover (the one
+ * remover), and the guarded janitor does the actual delete: it re-checks
+ * symlinks, canonical paths and container mounts, renames aside and removes
+ * with --one-file-system. Each removal is logged with path and bytes.
  */
 export class VmLeftoverFolderSweepTask implements VmRetentionTask {
   readonly name = 'vm-leftover-folders';
@@ -230,22 +177,14 @@ export class VmLeftoverFolderSweepTask implements VmRetentionTask {
   constructor(private readonly dependencies: VmLeftoverFolderSweepDependencies) {}
 
   /** Composition for the retention runtime factory. */
-  static create(scripts: GuestScriptRunner, janitor: GuestDirectoryJanitor, guest: VmGuestCommandPort, logger: VmStorageRetentionLogger): VmLeftoverFolderSweepTask {
-    const hasher = new PersistenceKeyHasher();
-    const threads: AgentWorkspaceTaskThreadPort = new AgentWorkspaceTaskThreadRepository(new DesktopPostgresConnection(postgresClient));
-    const conversations = new ConversationLeftoverOwnership(
-      new GuestConversationWorkspaceRemover({ run: (args, input, timeoutMs) => guest.run(args, { input, timeoutMs }) }, VM_LEFTOVER_CONVERSATIONS_ROOT),
-      new AgentContainerInventory({ run: args => guest.run(['docker', ...args]) }, hasher),
-      new AgentWorkspaceOwnershipResolver(threads, hasher),
-      new AgentWorkspaceRetentionPolicy(),
-    );
+  static create(scripts: GuestScriptRunner, janitor: GuestDirectoryJanitor, logger: VmStorageRetentionLogger): VmLeftoverFolderSweepTask {
     const untracked = new UntrackedLeftoverOwnership();
     return new VmLeftoverFolderSweepTask({
       janitor,
+      remover:   new AgentContainerRemover({ gate: AgentWorkspaceRemovalGateRegistry.shared(), logger }),
       inspector: new GuestVmLeftoverInspector(scripts),
       logger,
       roots:     [
-        { label: 'chat-runtimes', path: VM_LEFTOVER_CONVERSATIONS_ROOT, reserved: [], ownership: conversations },
         { label: 'worktrees', path: VM_LEFTOVER_WORKTREES_ROOT, reserved: ['_scratch', '_secrets', '_tools'], ownership: untracked, gitGuard: true },
         { label: 'scratch', path: VM_LEFTOVER_SCRATCH_ROOT, reserved: [], ownership: untracked, gitGuard: true },
       ],
@@ -318,7 +257,13 @@ export class VmLeftoverFolderSweepTask implements VmRetentionTask {
     let removed = 0;
     if (eligible.length) {
       if (!context.dryRun) await context.mutationGuard?.assertAllowed();
-      const outcomes = await this.dependencies.janitor.delete(root.path, eligible, context.dryRun);
+      const outcomes: Awaited<ReturnType<VmLeftoverJanitorPort['delete']>> = [];
+      for (const name of eligible) {
+        // Leftovers carry no persistence hash; the gate key is the folder path, so the remover serialises it.
+        const attempt = await this.dependencies.remover.removeWorkspace(`vm-leftover:${ root.path }/${ name }`, () => this.dependencies.janitor.delete(root.path, [name], context.dryRun));
+        if (attempt.ran) outcomes.push(...attempt.value);
+        else keep(attempt.reason);
+      }
       for (const outcome of outcomes) {
         if (outcome.deleted) {
           bytes += outcome.bytes;

@@ -57,7 +57,7 @@ import { getDatabaseReadGuard } from '@pkg/main/DatabaseReadGuard';
 import { listDockerLinks } from '@pkg/main/dockerLinks';
 import Logging from '@pkg/utils/logging';
 import { safeSend } from '@pkg/utils/safeSend';
-import { resolveSullaLogsDir } from '@pkg/agent/utils/sullaPaths';
+import { ConversationHistoryReader } from '@pkg/agent/services/ConversationHistoryReader';
 
 import type { IpcMainRegistrar, IpcRegistrar } from './IpcController';
 
@@ -165,7 +165,7 @@ export class MainIpcControllersProvider {
       listDockerLinks,
       isAppWindow:           sender => !!agentWindowFromSender(sender) || !!BrowserWindow.fromWebContents(sender),
     });
-    this.chatMessages = new ChatMessagesIpcController(raw, ConversationThreadStore as any, log, new ConversationToolPayloadStore(ConversationHistoryModel, resolveSullaLogsDir));
+    this.chatMessages = new ChatMessagesIpcController(raw, ConversationThreadStore as any, log, new ConversationToolPayloadStore(new ConversationHistoryReader()));
     this.conversationMessages = new ConversationMessagesIpcController(raw, ConversationMessagesModel, log);
     this.chatArtifacts = new ChatArtifactsIpcController(raw, {
       service: () => {

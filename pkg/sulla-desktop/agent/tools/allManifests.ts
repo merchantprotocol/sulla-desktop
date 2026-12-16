@@ -19,6 +19,7 @@ import { clerkToolManifests } from './clerk/manifests';
 import { conversationServersToolManifests } from './conversation_servers/manifests';
 import { desktopToolManifests } from './desktop/manifests';
 import { dockerToolManifests } from './docker/manifests';
+import { domainMemoryToolManifests } from './domainmemory/manifests';
 import { episodicToolManifests } from './episodic/manifests';
 import { extensionsToolManifests } from './extensions/manifests';
 import { filesToolManifests } from './files/manifests';
@@ -29,6 +30,7 @@ import { integrationsToolManifests } from './integrations/manifests';
 import { ledgerToolManifests } from './ledger/manifests';
 import { mailToolManifests } from './mail/manifests';
 import { marketplaceToolManifests } from './marketplace/manifests';
+import { memoryInboxToolManifests } from './memoryinbox/manifests';
 import { memoryItemToolManifests } from './memoryitems/manifests';
 import { memoryPackToolManifests } from './memorypacks/manifests';
 import { metaToolManifests } from './meta/manifests';
@@ -63,6 +65,7 @@ export const allToolManifests: ToolManifest[] = [
   ...captureToolManifests,
   ...desktopToolManifests,
   ...dockerToolManifests,
+  ...domainMemoryToolManifests,
   ...extensionsToolManifests,
   ...episodicToolManifests,
   ...functionToolManifests,
@@ -74,6 +77,7 @@ export const allToolManifests: ToolManifest[] = [
   ...marketplaceToolManifests,
   ...memoryPackToolManifests,
   ...memoryItemToolManifests,
+  ...memoryInboxToolManifests,
   ...metaToolManifests,
   ...mobileToolManifests,
   ...modelsToolManifests,
