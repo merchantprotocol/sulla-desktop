@@ -10,7 +10,8 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { AgentWorkspaceRemovalGate } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
-import { AgentWorkspaceGitStateReporter, AgentWorkspaceGitStateSaveProof } from '@pkg/main/agentContainerPrune/AgentWorkspaceGitStateReporter';
+import { AgentContainerRemover } from '@pkg/main/agentContainerPrune/AgentContainerRemover';
+import { AgentWorkspaceGitStateReporter } from '@pkg/main/agentContainerPrune/AgentWorkspaceGitStateReporter';
 import { AgentWorkspaceRetentionPolicy } from '@pkg/main/agentContainerPrune/AgentWorkspaceRetentionPolicy';
 import { AgentWorkspaceSweeper } from '@pkg/main/agentContainerPrune/AgentWorkspaceSweeper';
 import type { AgentWorkspaceGitState } from '@pkg/main/agentContainerPrune/AgentContainerPruneTypes';
@@ -53,19 +54,6 @@ function pythonRunner(pathValue: string) {
 const runner = pythonRunner('/nonexistent');
 
 const MINUTE = 60 * 1_000;
-
-function validReceipt(checkedAt = Date.now()): string {
-  return JSON.stringify({
-    version: 1,
-    checkedAt,
-    containerName: 'sulla-agent-job-1-0',
-    jobId: 'job-1',
-    taskIndex: 0,
-    persistenceKind: 'delegated',
-    repos: [],
-    error: null,
-  });
-}
 
 async function setMtime(target: string, mtimeMs: number): Promise<void> {
   const date = new Date(mtimeMs);
@@ -116,11 +104,10 @@ async function createTimedWorkspace(root: string, deepEditAfterCheckedAt: boolea
   return { hash, nowMs, workspace, checkedAt };
 }
 
-async function createReceiptSweep(
+async function createSweep(
   root: string,
   nowMs: number,
   options: {
-    savedAtMs?: number;
     gate?: AgentWorkspaceRemovalGate;
     afterDeepScan?: (hash: string) => void | Promise<void>;
   } = {},
@@ -152,19 +139,7 @@ async function createReceiptSweep(
     owners,
     policy: new AgentWorkspaceRetentionPolicy(0),
     reporter: new AgentWorkspaceGitStateReporter(logger),
-    savedWorkspaceRecords: {
-      find: vi.fn(async(persistenceHash: string) => options.savedAtMs === undefined ? null : ({
-        persistenceHash,
-        kind: 'delegated' as const,
-        jobId: 'job-1',
-        taskIndex: 0,
-        repos: [],
-        savedAt: new Date(options.savedAtMs).toISOString(),
-        reason: 'failed' as const,
-      })),
-    },
-    gitStateProof: new AgentWorkspaceGitStateSaveProof(root),
-    ...(options.gate ? { removalGate: options.gate } : {}),
+    remover: new AgentContainerRemover({ gate: options.gate ?? new AgentWorkspaceRemovalGate(), logger }),
     logger,
     now: () => nowMs,
   });
@@ -265,153 +240,72 @@ else:
     await expect(fs.readFile(content, 'utf8')).resolves.toBe('keep while a container is starting');
   });
 
-  // Story: Receipt metadata is ignored by content mtimes only when it is a valid recorder output
-  // Catches: a similarly named user file being hidden from the deep cutoff
-  // risk: disk leak (proof never passes) and data loss (a real content edit hidden from the proof)
-  it('lists a content mtime that ignores only valid receipt files and the directory itself', async() => {
+  // risk: data loss — a deep workspace edit after the cutoff must block deletion (the root mtime counts too).
+  it('keeps a workspace with a deep edit newer than the requested cutoff', async() => {
     const root = await fixture();
-    const hash = 'c'.repeat(32);
-    const workspace = path.join(root, hash);
-    await fs.mkdir(path.join(workspace, 'workspace'), { recursive: true });
-    const contentAt = new Date(Date.parse('2026-12-14T10:00:00.000Z'));
-    await fs.utimes(path.join(workspace, 'workspace'), contentAt, contentAt);
-    // Same shape as the atomic receipt writer: '.<name>.<pid>.tmp' renamed over the receipt.
-    const receipt = validReceipt(contentAt.getTime());
-    await fs.writeFile(path.join(workspace, '..workspace-git-state.json.4242.tmp'), receipt);
-    await fs.rename(path.join(workspace, '..workspace-git-state.json.4242.tmp'), path.join(workspace, '.workspace-git-state.json'));
-    await fs.writeFile(path.join(workspace, '..workspace-git-state.json.4343.tmp'), receipt);
-    const remover = new GuestConversationWorkspaceRemover(runner, root);
+    const { hash, workspace, checkedAt } = await createTimedWorkspace(root, true);
+    const bin = path.join(root, 'bin');
+    await fs.mkdir(bin);
+    await fs.writeFile(path.join(bin, 'docker'), '#!/bin/sh\nexit 0\n');
+    await fs.chmod(path.join(bin, 'docker'), 0o755);
+    const remover = new GuestConversationWorkspaceRemover(pythonRunner(bin), root);
 
-    const [listed] = await remover.list();
-
-    expect(listed.hash).toBe(hash);
-    expect(listed.newestShallowContentMtimeMs).toBe(contentAt.getTime());
-    expect(listed.newestShallowMtimeMs).toBeGreaterThan(contentAt.getTime());
-
-    const editedAt = new Date(contentAt.getTime() + 60_000);
-    await fs.writeFile(path.join(workspace, 'notes.txt'), 'edited after the receipt');
-    await fs.utimes(path.join(workspace, 'notes.txt'), editedAt, editedAt);
-
-    const [afterEdit] = await remover.list();
-
-    expect(afterEdit.newestShallowContentMtimeMs).toBe(editedAt.getTime());
-  });
-
-  // risk: data loss — a malformed file with the recorder's temp name is user content, not receipt metadata.
-  it('counts a similarly named non-receipt file in the deep cutoff', async() => {
-    const root = await fixture();
-    const hash = '4'.repeat(32);
-    const workspace = path.join(root, hash);
-    await fs.mkdir(path.join(workspace, 'workspace'), { recursive: true });
-    const checkedAt = Date.now() - 60_000;
-    const newerContentAt = checkedAt + 10_000;
-    const fakeReceiptTemp = path.join(workspace, '..workspace-git-state.json.42.tmp');
-    await fs.writeFile(path.join(workspace, 'workspace', 'saved.txt'), 'saved');
-    await fs.writeFile(path.join(workspace, '.workspace-git-state.json'), validReceipt(checkedAt));
-    await fs.writeFile(fakeReceiptTemp, 'notes, not a receipt');
-    await setMtime(path.join(workspace, 'workspace', 'saved.txt'), checkedAt - 10_000);
-    await setMtime(path.join(workspace, 'workspace'), checkedAt - 10_000);
-    await setMtime(path.join(workspace, '.workspace-git-state.json'), checkedAt + 1_000);
-    await setMtime(fakeReceiptTemp, newerContentAt);
-    const actualNewerContentMtime = Math.floor((await fs.stat(fakeReceiptTemp)).mtimeMs);
-    const remover = new GuestConversationWorkspaceRemover(runner, root);
-
-    const [listing] = await remover.list();
-    const [result] = await remover.remove([{ hash, notModifiedAfterMs: checkedAt }], 5_000);
-
-    expect(actualNewerContentMtime).toBeGreaterThan(checkedAt);
-    expect(listing.newestShallowContentMtimeMs).toBe(actualNewerContentMtime);
-    expect(result).toMatchObject({ hash, removed: false, skippedReason: 'recently-modified' });
-    await expect(fs.readFile(fakeReceiptTemp, 'utf8')).resolves.toBe('notes, not a receipt');
-  });
-
-  // Catches: a workspace holding only its receipt yielding a content mtime that would trivially pass the proof
-  // risk: data loss — the receipt proof must fail closed when there is no content to compare
-  it('lists a null content mtime when the workspace holds only its receipt', async() => {
-    const root = await fixture();
-    const hash = 'e'.repeat(32);
-    await fs.mkdir(path.join(root, hash));
-    await fs.writeFile(path.join(root, hash, '.workspace-git-state.json'), validReceipt());
-    const remover = new GuestConversationWorkspaceRemover(runner, root);
-
-    const [listed] = await remover.list();
-
-    expect(listed.newestShallowContentMtimeMs).toBeNull();
-    expect(listed.newestShallowMtimeMs).toBeGreaterThan(0);
-  });
-
-  // Catches: the guest listing hiding a loose file or unlisted directory from the receipt coverage check
-  // risk: data loss — the receipt proof can only refuse what the listing reports
-  it('lists direct entries plus the children of home/ and workspace/, without the receipt or its temp files', async() => {
-    const root = await fixture();
-    const hash = 'f'.repeat(32);
-    const workspace = path.join(root, hash);
-    await fs.mkdir(path.join(workspace, 'home', 'claude'), { recursive: true });
-    await fs.mkdir(path.join(workspace, 'workspace', 'repo', 'src'), { recursive: true });
-    await fs.writeFile(path.join(workspace, 'workspace', 'repo', 'src', 'deep.ts'), 'nested');
-    await fs.writeFile(path.join(workspace, 'notes.md'), 'loose');
-    await fs.writeFile(path.join(workspace, '.launch-lease'), '1');
-    await fs.writeFile(path.join(workspace, '.workspace-git-state.json'), validReceipt());
-    await fs.writeFile(path.join(workspace, '..workspace-git-state.json.17.tmp'), validReceipt());
-    const remover = new GuestConversationWorkspaceRemover(runner, root);
-
-    const [listed] = await remover.list();
-
-    expect(listed.shallowEntries).toEqual([
-      { path: '.launch-lease', directory: false },
-      { path: 'home', directory: true },
-      { path: 'home/claude', directory: true },
-      { path: 'notes.md', directory: false },
-      { path: 'workspace', directory: true },
-      { path: 'workspace/repo', directory: true },
-    ]);
-  });
-
-  // risk: data loss — a deep workspace edit after the save cutoff must block deletion.
-  it('keeps a workspace with a deep edit newer than the final content cutoff', async() => {
-    const root = await fixture();
-    const { hash, nowMs, workspace, checkedAt } = await createTimedWorkspace(root, true);
-    const { receipt, logger, listing, guestDirectories } = await createReceiptSweep(root, nowMs);
-
-    expect(listing.newestShallowMtimeMs).toBeGreaterThan(checkedAt);
-    expect(listing.newestShallowMtimeMs).toBeLessThan(nowMs - 10 * MINUTE);
-    expect(listing.newestShallowContentMtimeMs).toBeLessThan(checkedAt);
-    expect(receipt).toMatchObject({ removed: [], skippedCounts: { 'receipt-proof-disabled': 1 } });
-    expect(logger.info).toHaveBeenCalledWith(expect.stringContaining('receipt-proof-disabled'));
-    await expect(guestDirectories.remove([{ hash, notModifiedAfterMs: checkedAt }], 5_000)).resolves.toEqual([
+    await expect(remover.remove([{ hash, notModifiedAfterMs: checkedAt }], 5_000)).resolves.toEqual([
       expect.objectContaining({ hash, removed: false, skippedReason: 'recently-modified' }),
     ]);
     await expect(fs.readFile(path.join(workspace, 'workspace', 'repo', 'src', 'late.ts'), 'utf8')).resolves.toBe('edited after receipt proof\n');
   });
 
-  // risk: data loss — a clean receipt and old content do not authorize a workspace deletion.
-  it('keeps a clean-receipt workspace when only the receipt file and root mtime are newer than checkedAt', async() => {
-    const root = await fixture();
-    const { hash, nowMs, workspace, checkedAt } = await createTimedWorkspace(root, false);
-    const { receipt, listing } = await createReceiptSweep(root, nowMs);
-
-    expect(listing.newestShallowMtimeMs).toBeGreaterThan(checkedAt);
-    expect(listing.newestShallowMtimeMs).toBeLessThan(nowMs - 10 * MINUTE);
-    expect(listing.newestShallowContentMtimeMs).toBeLessThan(checkedAt);
-    expect(receipt).toMatchObject({ removed: [], skippedCounts: { 'receipt-proof-disabled': 1 } });
-    await expect(fs.stat(workspace)).resolves.toBeTruthy();
-  });
-
-  // risk: disk leak — a durable save record covering all current content still permits cleanup.
-  it('removes a durably saved workspace when no content is newer than the save record', async() => {
+  // risk: disk leak — with no save step, an orphaned finished-agent workspace older than the launch grace is removed.
+  it('removes an orphaned agent workspace whose content is all older than the launch-grace cutoff, with no save record', async() => {
     const root = await fixture();
     const { hash, nowMs, workspace } = await createTimedWorkspace(root, false);
-    const savedAtMs = nowMs - 5 * MINUTE;
-    const { receipt, listing } = await createReceiptSweep(root, nowMs, { savedAtMs, gate: new AgentWorkspaceRemovalGate() });
+    const { receipt, listing } = await createSweep(root, nowMs);
 
-    expect(listing.newestShallowMtimeMs).toBeLessThan(savedAtMs);
-    expect(listing.newestShallowContentMtimeMs).toBeLessThan(savedAtMs);
-    expect(receipt).toMatchObject({ removed: [{ hash }], skippedCounts: {} });
+    expect(listing.newestShallowMtimeMs).toBeLessThan(nowMs - 10 * MINUTE);
+    expect(receipt).toMatchObject({ removed: [{ hash, jobId: 'job-1', taskIndex: 0 }], skippedCounts: {} });
     await expect(fs.stat(workspace)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  // risk: data loss — a deep edit inside the launch grace (a launch just wrote there) keeps the workspace.
+  it('keeps an orphaned workspace with a deep edit inside the launch grace', async() => {
+    const root = await fixture();
+    const { nowMs, workspace } = await createTimedWorkspace(root, false);
+    const lateEdit = path.join(workspace, 'workspace', 'repo', 'src', 'fresh.ts');
+    await fs.writeFile(lateEdit, 'written by a fresh launch\n');
+    await setMtime(lateEdit, nowMs - MINUTE);
+    await setMtime(path.dirname(lateEdit), nowMs - 20 * MINUTE);
+    await setMtime(path.join(workspace, 'workspace', 'repo'), nowMs - 20 * MINUTE);
+    await setMtime(path.join(workspace, 'workspace'), nowMs - 20 * MINUTE);
+    await setMtime(workspace, nowMs - 20 * MINUTE);
+
+    const { receipt } = await createSweep(root, nowMs);
+
+    expect(receipt).toMatchObject({ removed: [], skippedCounts: { 'guest-recently-modified': 1 } });
+    await expect(fs.readFile(lateEdit, 'utf8')).resolves.toBe('written by a fresh launch\n');
+  });
+
+  // risk: data loss — a launch holding the hash keeps the workspace; the sweep never queues behind it.
+  it('keeps the workspace when a launch holds its gate', async() => {
+    const root = await fixture();
+    const { hash, nowMs, workspace } = await createTimedWorkspace(root, false);
+    const gate = new AgentWorkspaceRemovalGate();
+    let releaseHolder!: () => void;
+    const holder = gate.runExclusive(hash, () => new Promise<void>(resolve => { releaseHolder = resolve }), 'launch');
+
+    try {
+      const result = await createSweep(root, nowMs, { gate });
+
+      expect(result.receipt).toMatchObject({ removed: [], skippedCounts: { 'workspace-removal-gate-held': 1 } });
+      await expect(fs.stat(workspace)).resolves.toBeTruthy();
+    } finally {
+      releaseHolder();
+      await holder;
+    }
+  });
+
   // risk: data loss — a queued launch/wake owns the hash before the sweep acquires the gate.
-  it('keeps a durable-save workspace when a wake is already waiting at gate acquisition', async() => {
+  it('keeps the workspace when a wake is already waiting at gate acquisition', async() => {
     const root = await fixture();
     const { hash, nowMs, workspace } = await createTimedWorkspace(root, false);
     const gate = new AgentWorkspaceRemovalGate();
@@ -429,7 +323,7 @@ else:
 
     try {
       expect(gate.hasWaiter(hash)).toBe(true);
-      const result = await createReceiptSweep(root, nowMs, { savedAtMs: nowMs - 5 * MINUTE, gate });
+      const result = await createSweep(root, nowMs, { gate });
 
       expect(result.receipt).toMatchObject({ removed: [], skippedCounts: { 'workspace-removal-waiter-pending': 1 } });
       await expect(fs.stat(workspace)).resolves.toBeTruthy();
@@ -441,15 +335,14 @@ else:
   });
 
   // risk: data loss — a wake queued after deep validation must cancel the pending rename.
-  it('keeps a durable-save workspace when a wake arrives after the deep scan and before rename', async() => {
+  it('keeps the workspace when a wake arrives after the deep scan and before rename', async() => {
     const root = await fixture();
     const { hash, nowMs, workspace } = await createTimedWorkspace(root, false);
     const gate = new AgentWorkspaceRemovalGate();
     let wake!: Promise<void>;
     let queuedWake = false;
 
-    const result = await createReceiptSweep(root, nowMs, {
-      savedAtMs: nowMs - 5 * MINUTE,
+    const result = await createSweep(root, nowMs, {
       gate,
       afterDeepScan: scannedHash => {
         expect(scannedHash).toBe(hash);
