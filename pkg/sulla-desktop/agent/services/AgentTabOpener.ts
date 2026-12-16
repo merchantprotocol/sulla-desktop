@@ -28,6 +28,7 @@ import { modelRouter } from '../languagemodels/modelRouter';
 import { getActiveAgentWindow } from '@pkg/window/agentWindows';
 
 import type { WorkerModelRoute } from '../languagemodels/workerModelBindings';
+import { ModelOverrideRefusal } from '../languagemodels/ModelOverrideRefusal';
 
 const READINESS_TIMEOUT_MS = 10_000;
 const readinessWaiters = new Map<string, { threadId: string; finish: (ready: boolean) => void }>();
@@ -126,9 +127,9 @@ export async function openAgentTab(input: OpenAgentTabInput): Promise<void> {
   const precedence = resolveLaunchModelPrecedence({ override: input.runOverrides, workerModelRoute: input.workerModelRoute });
   installWorkerRoute(state, precedence.workerModelRoute, { jobId: input.jobId, taskIndex: 0 });
   meta.agent = { ...(meta.agent ?? {}), ...Object.fromEntries(Object.entries(input.runOverrides ?? {}).filter(([, value]) => value !== undefined)) };
-  if (precedence.step === 'override') await modelRouter.resolve('agents', precedence.choice).catch(() => {
+  if (precedence.step === 'override') await modelRouter.resolve('agents', precedence.choice).catch(error => {
     const requested = precedence.requested!;
-    throw new Error(`Requested model ${ requested.provider }/${ requested.model } is not available (not connected or unknown); refusing to run a different model.`);
+    throw new ModelOverrideRefusal(requested, error);
   });
   meta.modelDecision = input.modelDecision ?? { requested: precedence.requested, ran: null, step: precedence.step, ...(precedence.reason ? { reason: precedence.reason } : {}) };
   if (input.modelOverride) meta.modelOverride = input.modelOverride;

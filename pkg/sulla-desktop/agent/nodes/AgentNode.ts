@@ -9,6 +9,7 @@ import { isTerminalAgentTurn } from './agentTurnEnd';
 import { throwIfAborted } from '../services/AbortService';
 import { AGENT_ERROR_MESSAGE_PREFIX } from '../workflow/agentNodeError';
 import { isContainerLifecycleLost } from '../languagemodels/cliFaultRecovery';
+import { QuotaWaitParkingPolicy } from '../services/QuotaWaitParkingPolicy';
 import { isOverheardProtocolTurn, stripProtocolTags, unwrapFormattedDoneReply } from '../utils/stripProtocolTags';
 import { requeuePendingSteers } from '../utils/steerChannel';
 import { logVoiceSpan } from '../utils/voiceTurn';
@@ -327,7 +328,7 @@ export class AgentNode extends BaseNode {
     // CLI providers (Claude Code, Codex) run their tools inside the CLI, so
     // their turns routinely take that path — gating on the wrapper alone
     // silently skipped every post-turn writer.
-    if (!state.metadata.supportSessionId && isTerminalAgentTurn(agentOutcome.status, !!state.metadata.hadToolCalls)) {
+    if (!state.metadata.supportSessionId && !(state.metadata as any).quotaWait && isTerminalAgentTurn(agentOutcome.status, !!state.metadata.hadToolCalls)) {
       try {
         const includeObservations = await this.shouldInjectObservationsForAgent(state);
         runV7MemoryWriter(state, { includeObservations });
@@ -457,6 +458,54 @@ export class AgentNode extends BaseNode {
 
       const errorMsg = error instanceof Error ? error.message : String(error);
       console.error('[AgentNode] Execution failed:', errorMsg);
+
+      // The model diagnostics layer records the provider wait before this
+      // catch. Surface it as a durable parked state, not a generic retry hint.
+      const quotaWaitPolicy = new QuotaWaitParkingPolicy();
+      const quotaWait = quotaWaitPolicy.hasActiveWaitRefusal(error)
+        ? await quotaWaitPolicy.recordRefusal(state, error)
+        : undefined;
+      if (quotaWait) {
+        const statusText = quotaWait.statusText;
+        const resetTime = statusText.slice(statusText.lastIndexOf(' at ') + 4);
+        const unblockText = `Sulla will resume this agent automatically after the provider wait clears. Next eligible time: ${ resetTime }.`;
+        const modelOverride = (state.metadata as any).modelOverride;
+        const agentModel = (state.metadata as any).agent;
+        (state.metadata as any).quotaWait = {
+          providerId: quotaWait.providerId,
+          ...(quotaWait.accountRef ? { accountRef: quotaWait.accountRef } : {}),
+          untilMs: quotaWait.decision.untilMs,
+          reason: quotaWait.decision.reason,
+          ...(quotaWait.quiet ? { quiet: true } : {}),
+          modelOverride: {
+            ...(typeof modelOverride?.provider === 'string' ? { provider: modelOverride.provider } : {}),
+            ...(typeof modelOverride?.model === 'string' ? { model: modelOverride.model } : {}),
+          },
+          agentModel: {
+            ...(typeof agentModel?.provider === 'string' ? { provider: agentModel.provider } : {}),
+            ...(typeof agentModel?.model === 'string' ? { model: agentModel.model } : {}),
+          },
+        };
+        if (!quotaWait.quiet) {
+          const previous = (state.metadata as any).quotaWaitNotice as { episode?: string } | undefined;
+          (state.metadata as any).quotaWaitNotice = {
+            episode: quotaWaitPolicy.noticeEpisode(quotaWait, previous?.episode),
+            at: Date.now(),
+          };
+        }
+        (state.metadata as any).agent = {
+          ...((state.metadata as any).agent || {}), status: 'blocked', blocker_reason: statusText, updatedAt: Date.now(),
+        };
+        state.metadata.cycleComplete = true;
+        state.metadata.waitingForUser = !(state.metadata as any).isSubAgent;
+        if (!quotaWait.quiet) {
+          state.messages.push({ role: 'assistant', content: statusText, metadata: {
+            nodeId: this.id, nodeName: this.name, kind: 'quota_wait', timestamp: Date.now(),
+          } } as ChatMessage);
+          await this.wsChatMessage(state, statusText, 'assistant');
+        }
+        return `<AGENT_BLOCKED><BLOCKER_REASON>${ statusText }</BLOCKER_REASON><UNBLOCK_REQUIREMENTS>${ unblockText }</UNBLOCK_REQUIREMENTS></AGENT_BLOCKED>`;
+      }
 
       // Surface the error to the user instead of silently dying
       const userMessage = `${ AGENT_ERROR_MESSAGE_PREFIX }: ${ errorMsg }. Please try again or switch to a different model.`;

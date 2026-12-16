@@ -17,6 +17,7 @@ import { isAbortSignal, throwIfAborted } from '../services/AbortService';
 import { getConversationLogger } from '../services/ConversationLogger';
 import { isContainerLifecycleLost } from '../languagemodels/cliFaultRecovery';
 import { getWebSocketClientService } from '../services/WebSocketClientService';
+import { memoryWriterInboxProvider } from '../app/Providers/MemoryWriterInboxServiceProvider';
 
 import type { ChatMessage } from '../languagemodels/BaseLanguageModel';
 import type { AbortService } from '../services/AbortService';
@@ -570,6 +571,8 @@ export class Graph<TState = BaseThreadState> {
 
     // Send completion signal (skip on playbook re-entry to avoid duplicate signals)
     if (!isReentry) {
+      // Memory writer inbox: fire-and-forget, never blocks or fails the turn.
+      this.notifyMemoryWriters(state);
       const stopReason = (state as any).metadata.stopReason || null;
       const waitingForUser = !!(state as any).metadata.waitingForUser;
       const ws = getWebSocketClientService();
@@ -586,6 +589,15 @@ export class Graph<TState = BaseThreadState> {
     (state as any).metadata._isPlaybookReentry = prevReentryFlag;
 
     return state;
+  }
+
+  /** Tell the eight memory writers this thread finished a turn. Workflow and opted-out agents are skipped inside the notifier. */
+  private notifyMemoryWriters(state: TState): void {
+    try {
+      memoryWriterInboxProvider.notifier().notifyTurnFinished((state as any).metadata);
+    } catch (error) {
+      console.warn('[MemoryWriterInbox] turn notify failed', error instanceof Error ? error.message : String(error));
+    }
   }
 
   private recordAbort(error: unknown, convId: string | undefined, isReentry: boolean, abort: AbortService | AbortSignal | undefined, state?: TState): boolean {
