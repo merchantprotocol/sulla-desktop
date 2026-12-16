@@ -5,7 +5,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 
 const MAX_SNAPSHOT_PATHS = 32;
 const MAX_PROCESSES_TO_SCAN = 8_192;
@@ -13,31 +13,55 @@ const MAX_DESCRIPTORS_TO_SCAN = 65_536;
 const MAX_SNAPSHOT_DURATION_MS = 2_000;
 
 export interface DiagnosticLogPathSafety {
-  hasOpenDescriptor(filePath: string, refresh?: boolean): boolean | undefined;
+  /** Reads the most recent snapshot; undefined when the path was not scanned or the scan failed. */
+  hasOpenDescriptor(filePath: string): boolean | undefined;
   /** Refresh each distinct process/lsof scope once for a bounded unlink batch. */
-  refreshOpenDescriptorSnapshots?(filePaths: readonly string[]): boolean;
+  refreshOpenDescriptorSnapshots(filePaths: readonly string[]): Promise<boolean>;
   isMountedPath(rootPath: string, candidatePath: string): boolean | undefined;
+}
+
+export interface LsofResult {
+  /** Process exit code; undefined when lsof could not be run or timed out. */
+  readonly exitCode: number | undefined;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+/** Runs macOS lsof off the main thread. Injected so tests can supply its output. */
+export class LsofCommand {
+  constructor(private readonly binary = '/usr/sbin/lsof', private readonly timeoutMs = 2_000) {}
+
+  run(filePaths: readonly string[]): Promise<LsofResult> {
+    return new Promise((resolve) => {
+      execFile(this.binary, ['-nP', '-F', 'n', ...filePaths], {
+        encoding: 'utf8', timeout: this.timeoutMs, maxBuffer: 64 * 1024,
+      }, (error, stdout, stderr) => {
+        const failure = error as (NodeJS.ErrnoException & { code?: number | string; killed?: boolean }) | null;
+        const exitCode = !failure ? 0 : typeof failure.code === 'number' && !failure.killed ? failure.code : undefined;
+        resolve({ exitCode, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
+      });
+    });
+  }
 }
 
 /** Filesystem-specific liveness checks; inability to prove safety is represented as undefined. */
 export class ProcessDiagnosticLogPathSafety implements DiagnosticLogPathSafety {
   private readonly descriptorSnapshots = new Map<string, { scannedPaths: Set<string>; openPaths: Set<string> | undefined }>();
 
-  constructor(private readonly fileSystem: typeof fs = fs) {}
+  constructor(
+    private readonly fileSystem: typeof fs = fs,
+    private readonly lsof: LsofCommand = new LsofCommand(),
+    private readonly platform: NodeJS.Platform = process.platform,
+  ) {}
 
-  hasOpenDescriptor(filePath: string, refresh = false): boolean | undefined {
+  hasOpenDescriptor(filePath: string): boolean | undefined {
     const absolute = path.resolve(filePath);
-    const scopeRoot = this.scopeRoot(absolute);
-    const existing = this.descriptorSnapshots.get(scopeRoot);
-    if (refresh || !existing?.scannedPaths.has(absolute)) {
-      this.refreshOpenDescriptorSnapshots([absolute]);
-    }
-    const snapshot = this.descriptorSnapshots.get(scopeRoot);
+    const snapshot = this.descriptorSnapshots.get(this.scopeRoot(absolute));
     return snapshot?.scannedPaths.has(absolute) ? snapshot.openPaths?.has(absolute)
       ?? (snapshot.openPaths === undefined ? undefined : false) : undefined;
   }
 
-  refreshOpenDescriptorSnapshots(filePaths: readonly string[]): boolean {
+  async refreshOpenDescriptorSnapshots(filePaths: readonly string[]): Promise<boolean> {
     const pathsByScope = new Map<string, string[]>();
     const uniquePaths = new Set(filePaths.map(filePath => path.resolve(filePath)));
     if (uniquePaths.size > MAX_SNAPSHOT_PATHS) return false;
@@ -49,8 +73,8 @@ export class ProcessDiagnosticLogPathSafety implements DiagnosticLogPathSafety {
     }
     let complete = true;
     for (const [scopeRoot, scopePaths] of pathsByScope) {
-      const openPaths = process.platform === 'linux' ? this.linuxDescriptorSnapshot(scopeRoot)
-        : process.platform === 'darwin' ? this.macDescriptorSnapshot(scopePaths) : undefined;
+      const openPaths = this.platform === 'linux' ? this.linuxDescriptorSnapshot(scopeRoot)
+        : this.platform === 'darwin' ? await this.macDescriptorSnapshot(scopePaths) : undefined;
       this.descriptorSnapshots.set(scopeRoot, { scannedPaths: new Set(scopePaths), openPaths });
       if (openPaths === undefined) complete = false;
     }
@@ -66,7 +90,7 @@ export class ProcessDiagnosticLogPathSafety implements DiagnosticLogPathSafety {
   }
 
   isMountedPath(rootPath: string, candidatePath: string): boolean | undefined {
-    if (process.platform === 'linux') {
+    if (this.platform === 'linux') {
       try {
         const root = path.resolve(rootPath);
         const candidate = path.resolve(candidatePath);
@@ -86,7 +110,7 @@ export class ProcessDiagnosticLogPathSafety implements DiagnosticLogPathSafety {
     }
     // On macOS, a root may itself live on a mounted volume. Reject only
     // device boundaries crossed below that configured root.
-    if (process.platform === 'darwin') {
+    if (this.platform === 'darwin') {
       const root = path.resolve(rootPath);
       const candidate = path.resolve(candidatePath);
       const rootPrefix = root === path.parse(root).root ? root : `${ root }${ path.sep }`;
@@ -153,20 +177,19 @@ export class ProcessDiagnosticLogPathSafety implements DiagnosticLogPathSafety {
     }
   }
 
-  private macDescriptorSnapshot(filePaths: readonly string[]): Set<string> | undefined {
+  private async macDescriptorSnapshot(filePaths: readonly string[]): Promise<Set<string> | undefined> {
     if (filePaths.length === 0) return new Set();
-    try {
-      // Pass only this bounded candidate batch. `+D` recursively walks the
-      // entire topic tree and can turn one expiry batch into an unbounded scan.
-      const output = execFileSync('/usr/sbin/lsof', ['-nP', '-F', 'n', ...filePaths], {
-        encoding: 'utf8', timeout: 2_000, maxBuffer: 64 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
-      });
-      return new Set(output.split('\n').filter(line => line.startsWith('n')).map(line => path.resolve(line.slice(1))));
-    } catch (error) {
-      const failure = error as NodeJS.ErrnoException & { status?: number; stdout?: string | Buffer; stderr?: string | Buffer };
-      if (failure.status === 1 && String(failure.stdout ?? '').trim() === '' && String(failure.stderr ?? '').trim() === '') return new Set();
-      return undefined;
-    }
+    // Pass only this bounded candidate batch. `+D` recursively walks the
+    // entire topic tree and can turn one expiry batch into an unbounded scan.
+    let result: LsofResult;
+    try { result = await this.lsof.run(filePaths) } catch { return undefined }
+    const openPaths = new Set(result.stdout.split('\n').filter(line => line.startsWith('n')).map(line => path.resolve(line.slice(1))));
+    if (result.exitCode === 0) return openPaths;
+    // lsof exits 1 both when nothing is open and when a path vanished
+    // (stderr "No such file or directory"). Both mean "not open"; any other
+    // diagnostic leaves liveness unknown.
+    if (result.exitCode !== 1) return undefined;
+    const stderrLines = result.stderr.split('\n').map(line => line.trim()).filter(Boolean);
+    return stderrLines.every(line => /No such file or directory/.test(line)) ? openPaths : undefined;
   }
 }
-

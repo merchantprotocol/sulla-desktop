@@ -193,7 +193,7 @@ export class DiagnosticLogExpiryTask {
       }
     }
 
-    let checkedFiles = this.snapshotLiveness(files.filter(file => selected.has(file.absolutePath)));
+    let checkedFiles = await this.snapshotLiveness(files.filter(file => selected.has(file.absolutePath)));
     const totalDeletableBytes = (): number => checkedFiles.reduce(
       (total, file) => total + (file.liveness === false ? file.sizeBytes : 0), 0,
     );
@@ -208,7 +208,7 @@ export class DiagnosticLogExpiryTask {
         selected.add(file.absolutePath);
         batch.push(file);
       }
-      const snapshot = this.snapshotLiveness(batch);
+      const snapshot = await this.snapshotLiveness(batch);
       checkedFiles = checkedFiles.concat(snapshot);
     }
 
@@ -237,10 +237,11 @@ export class DiagnosticLogExpiryTask {
     const directoryCleanup = new Map<string, { root: string; path: string; preserveActivePath?: string }>();
     for (let start = 0; start < candidates.length; start += LIVENESS_BATCH_SIZE) {
       const batch = candidates.slice(start, start + LIVENESS_BATCH_SIZE);
-      // One fresh process/lsof snapshot per bounded batch, after the async gate
-      // and before any identity/liveness checks or unlink in that batch.
+      // One fresh process/lsof snapshot per bounded batch, then the async
+      // enabled gate, then only synchronous identity/liveness checks and unlink.
+      const snapshotComplete = await this.refreshLivenessSnapshots(batch);
       if (!await this.isEnabled(request)) return { bytesFreed, notes: [...notes, 'disabled-or-cancelled'], blocked: true };
-      if (!this.refreshLivenessSnapshots(batch)) {
+      if (!snapshotComplete) {
         unknownLivenessCount += batch.length;
         skippedChanged += batch.length;
         continue;
@@ -316,11 +317,11 @@ export class DiagnosticLogExpiryTask {
   }
 
   /** Collect one bounded process/lsof snapshot per path batch, not per file. */
-  private snapshotLiveness(files: readonly DiagnosticLogFileIdentity[]): DiagnosticLogFileIdentity[] {
+  private async snapshotLiveness(files: readonly DiagnosticLogFileIdentity[]): Promise<DiagnosticLogFileIdentity[]> {
     const result: DiagnosticLogFileIdentity[] = [];
     for (let start = 0; start < files.length; start += LIVENESS_BATCH_SIZE) {
       const batch = files.slice(start, start + LIVENESS_BATCH_SIZE);
-      const complete = this.refreshLivenessSnapshots(batch);
+      const complete = await this.refreshLivenessSnapshots(batch);
       for (const file of batch) {
         let liveness: boolean | undefined;
         if (complete) {
@@ -399,15 +400,14 @@ export class DiagnosticLogExpiryTask {
     try { topicNames = this.fileSystem.readdirSync(segmentsRoot).sort() } catch {
       return { files, complete: false, notes: [`${ category }:segment-root-unavailable`] };
     }
+    let skippedTopics = 0;
     for (const topicName of topicNames) {
-      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$/.test(topicName)) {
-        complete = false;
-        notes.push(`${ category }:unowned-topic-directory`);
-        continue;
-      }
-      if (!this.isDiagnosticFilename(`${ topicName }.log`, category)) {
-        complete = false;
-        notes.push(`${ category }:unowned-topic-directory`);
+      // Only allowlisted topics are owned here. Any other directory (another
+      // writer's topic, a foreign file) is left alone and does not block the
+      // allowlisted budget from being enforced.
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$/.test(topicName)
+        || !this.isDiagnosticFilename(`${ topicName }.log`, category)) {
+        skippedTopics += 1;
         continue;
       }
       const topicDirectory = path.join(segmentsRoot, topicName);
@@ -417,8 +417,7 @@ export class DiagnosticLogExpiryTask {
         continue;
       }
 
-      // A writer-created topic directory is the ownership marker for both its
-      // active file and every segment, including topics outside legacy lists.
+      // An allowlisted topic directory owns its active file and every segment.
       const activeResult = this.inspectFile(
         category, rootDirectory, path.join(rootDirectory, `${ topicName }.log`), undefined, topicDirectory,
       );
@@ -463,6 +462,7 @@ export class DiagnosticLogExpiryTask {
         if (!result.complete) complete = false;
       }
     }
+    if (skippedTopics > 0) notes.push(`${ category }:skipped-unowned-topics=${ skippedTopics }`);
     return { files, complete, notes };
   }
 
@@ -504,30 +504,10 @@ export class DiagnosticLogExpiryTask {
     return { file, complete: true };
   }
 
-  private refreshLivenessSnapshots(files: readonly DiagnosticLogFileIdentity[]): boolean {
-    const paths = files.map(file => file.absolutePath);
-    const refresh = this.pathSafety.refreshOpenDescriptorSnapshots;
-    if (refresh) {
-      try { return refresh.call(this.pathSafety, paths) === true } catch { return false }
-    }
-    // Compatibility for injected safety ports without batch support: refresh
-    // one representative per writer-owned scope, then read every candidate
-    // from that snapshot. Never trigger a full scan once per candidate.
-    const pathsByScope = new Map<string, string>();
-    for (const filePath of paths) {
-      const marker = `${ path.sep }${ DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY }${ path.sep }`;
-      const markerIndex = filePath.lastIndexOf(marker);
-      const scopeRoot = markerIndex >= 0
-        ? path.join(filePath.slice(0, markerIndex), DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY)
-        : path.dirname(filePath);
-      if (!pathsByScope.has(scopeRoot)) pathsByScope.set(scopeRoot, filePath);
-    }
-    for (const filePath of pathsByScope.values()) {
-      let liveness: boolean | undefined;
-      try { liveness = this.pathSafety.hasOpenDescriptor(filePath, true) } catch { liveness = undefined }
-      if (liveness === undefined) return false;
-    }
-    return true;
+  private async refreshLivenessSnapshots(files: readonly DiagnosticLogFileIdentity[]): Promise<boolean> {
+    try {
+      return await this.pathSafety.refreshOpenDescriptorSnapshots(files.map(file => file.absolutePath)) === true;
+    } catch { return false }
   }
 
   private revalidate(candidate: DiagnosticLogFileIdentity): 'safe' | 'open' | 'unknown' | 'changed' {

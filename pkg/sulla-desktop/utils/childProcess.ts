@@ -15,6 +15,9 @@ export type { CommonOptions, SpawnOptions } from 'node:child_process';
  */
 export const ErrorCommand = Symbol('child-process.command');
 
+/** How long spawnFile waits after exit for a Log-targeted pipe to finish. */
+const LOG_PIPE_EXIT_GRACE_MS = 250;
+
 interface SpawnOptionsWithStdioLog<
   Stdio extends IOType | Log,
 > extends SpawnOptionsLog {
@@ -251,6 +254,10 @@ export async function spawnFile(
   const resultMap = { 1: 'stdout', 2: 'stderr' } as const;
   const result: { stdout?: string, stderr?: string } = {};
   const promises: Promise<void>[] = [];
+  // Log-targeted pipes are not awaited like captured output: a grandchild that
+  // inherits stderr must not hold spawnFile open. They get a short grace after
+  // the child exits to flush, then keep draining into the log in the background.
+  const logStreamEnds: Promise<void>[] = [];
 
   if (Array.isArray(mungedStdio)) {
     if (stdStreams[0] instanceof stream.Readable && child.stdin) {
@@ -268,6 +275,7 @@ export async function spawnFile(
         if (childStream) {
           if (logTarget) {
             childStream.pipe(logTarget.stream, { end: false });
+            logStreamEnds.push(new Promise<void>(resolve => childStream.once('end', resolve)));
           } else {
             if (encoding) childStream.setEncoding(encoding);
             childStream.on('data', (chunk) => {
@@ -277,8 +285,8 @@ export async function spawnFile(
                 result[resultMap[i]] += chunk;
               }
             });
+            promises.push(new Promise<void>(resolve => childStream.on('end', resolve)));
           }
-          promises.push(new Promise<void>(resolve => childStream.on('end', resolve)));
         }
       }
     }
@@ -295,7 +303,18 @@ export async function spawnFile(
     });
     child.on('error', reject);
   }));
-  await Promise.all(promises);
+  try {
+    await Promise.all(promises);
+  } finally {
+    if (logStreamEnds.length > 0) {
+      let graceTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        Promise.all(logStreamEnds),
+        new Promise<void>((resolve) => { graceTimer = setTimeout(resolve, LOG_PIPE_EXIT_GRACE_MS) }),
+      ]);
+      clearTimeout(graceTimer);
+    }
+  }
 
   return result;
 }

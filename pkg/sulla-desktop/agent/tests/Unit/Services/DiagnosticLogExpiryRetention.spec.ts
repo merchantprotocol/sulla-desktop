@@ -16,8 +16,21 @@ import { VmStorageRetentionRunner } from '@pkg/main/vmStorageRetention/VmStorage
 import { VmStorageRetentionStateStore } from '@pkg/main/vmStorageRetention/VmStorageRetentionStateStore';
 import { VmStorageMaintenanceDisabledError } from '@pkg/main/vmStorageRetention/VmStorageRetentionTypes';
 import { DiagnosticLogExpiryTask } from '@pkg/utils/DiagnosticLogExpiryTask';
-import { APPLICATION_DIAGNOSTIC_LOG_NAMES, DiagnosticLogPathLock } from '@pkg/utils/DiagnosticLogFileWriter';
-import type { DiagnosticLogPathSafety } from '@pkg/utils/DiagnosticLogPathSafety';
+import {
+  APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES,
+  APPLICATION_DIAGNOSTIC_LOG_NAMES,
+  ApplicationDiagnosticLogFileWriter,
+  DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY,
+  DiagnosticLogPathLock,
+} from '@pkg/utils/DiagnosticLogFileWriter';
+import {
+  LsofCommand,
+  ProcessDiagnosticLogPathSafety,
+  type DiagnosticLogPathSafety,
+  type LsofResult,
+} from '@pkg/utils/DiagnosticLogPathSafety';
+import { Log } from '@pkg/utils/logging';
+import { spawnFile } from '@pkg/utils/childProcess';
 
 import { SearchConversationLogsWorker } from '../../../tools/meta/search_conversation_logs';
 
@@ -28,7 +41,7 @@ const NOW = Date.parse('2026-12-15T12:00:00Z');
 class StubPathSafety implements DiagnosticLogPathSafety {
   readonly openPaths = new Set<string>();
   hasOpenDescriptor(filePath: string): boolean { return this.openPaths.has(path.resolve(filePath)) }
-  refreshOpenDescriptorSnapshots(): boolean { return true }
+  async refreshOpenDescriptorSnapshots(): Promise<boolean> { return true }
   isMountedPath(): boolean { return false }
 }
 
@@ -377,5 +390,192 @@ describe('channel-scoped conversation logs stay searchable', () => {
 
     const recent = await worker.run({ days: 1 });
     expect(recent.responseString).toContain('sulla-desktop_thread_42.log');
+  });
+});
+
+/** Walks a log root and returns every regular file below it with its size. */
+class LogTreeSnapshot {
+  constructor(private readonly root: string) {}
+
+  files(): Map<string, number> {
+    const result = new Map<string, number>();
+    const walk = (directory: string): void => {
+      for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+        const full = path.join(directory, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (entry.isFile()) result.set(path.relative(this.root, full), fs.statSync(full).size);
+      }
+    };
+    walk(this.root);
+    return result;
+  }
+
+  segments(topic: string): string[] {
+    const topicRoot = path.join(this.root, DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY, topic);
+    if (!fs.existsSync(topicRoot)) return [];
+    return fs.readdirSync(topicRoot).map(name => path.join(topicRoot, name, `${ topic }.log`));
+  }
+}
+
+describe('S5 expiry with real writers in the same log root (M1)', () => {
+  it('completes and expires old allowlisted segments while other topics write beside them', async() => {
+    // risk: storage — a non-allowlisted topic directory must not block the 14 d / 512 MiB budget forever.
+    const logs = fixture();
+    const root = logs.applicationRoot;
+    // The expiry's own logger and other non-allowlisted topics write through the real Log class.
+    const ownLog = new Log('vm-storage-retention', root);
+    ownLog.log('expiry pass starting');
+    new Log('agent-prune', root).log('prune note');
+    // A topic directory left by an earlier build for a non-allowlisted topic.
+    const foreignSegment = path.join(root, DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY, 'threat-proxy', '2026-11-01T00-00-00-000Z-aaaaaaaa', 'threat-proxy.log');
+    fs.mkdirSync(path.dirname(foreignSegment), { recursive: true });
+    fs.writeFileSync(foreignSegment, 'foreign');
+
+    // An allowlisted app log rotates by size through the real writer.
+    const appLogPath = path.join(root, APP_LOG);
+    const writer = new ApplicationDiagnosticLogFileWriter(appLogPath);
+    const line = 'y'.repeat(1024) + '\n';
+    for (let written = 0; written <= APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES; written += line.length) writer.append(line);
+    writer.append(line);
+    writer.close();
+    const topic = APP_LOG.slice(0, -'.log'.length);
+    const [oldSegment] = new LogTreeSnapshot(root).segments(topic);
+    expect(oldSegment).toBeDefined();
+    const old = new Date(NOW - 20 * DAY_MS);
+    fs.utimesSync(oldSegment, old, old);
+
+    const result = await new RunnerFixture(logs).run(VmStorageMaintenanceSettings.defaults());
+
+    expect(result.tasks).toMatchObject([{ name: 'diagnostic-log-expiry', status: 'completed' }]);
+    expect(fs.existsSync(oldSegment)).toBe(false);
+    expect(fs.existsSync(appLogPath)).toBe(true);
+    expect(fs.existsSync(foreignSegment)).toBe(true);
+    expect(fs.readFileSync(ownLog.path, 'utf8')).toContain('expiry pass starting');
+    expect(logs.expiredPaths()).toEqual([path.relative(root, oldSegment)]);
+  });
+});
+
+describe('diagnostic log writer never deletes (M2)', () => {
+  it('keeps every rotated segment and every byte across size rotations and restarts', () => {
+    // risk: data loss — only the gated, audited expiry task may delete app logs.
+    const logs = fixture();
+    const root = logs.applicationRoot;
+    const appLogPath = path.join(root, APP_LOG);
+    const topic = APP_LOG.slice(0, -'.log'.length);
+    const line = Buffer.from('z'.repeat(4096 - 1) + '\n');
+    const linesPerSegment = Math.floor(APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES / line.length);
+    let totalWritten = 0;
+
+    // Three app "restarts", each writing about two segments of output.
+    for (let run = 0; run < 3; run += 1) {
+      const writer = new ApplicationDiagnosticLogFileWriter(appLogPath);
+      for (let index = 0; index < linesPerSegment * 2; index += 1) {
+        writer.append(line);
+        totalWritten += line.length;
+      }
+      writer.close();
+    }
+
+    const tree = new LogTreeSnapshot(root);
+    const segments = tree.segments(topic);
+    expect(segments.length).toBeGreaterThanOrEqual(5);
+    const retainedBytes = [...tree.files()].filter(([name]) => name.endsWith(APP_LOG)).reduce((sum, [, size]) => sum + size, 0);
+    expect(retainedBytes).toBe(totalWritten);
+    for (const segment of segments) expect(fs.statSync(segment).size).toBeLessThanOrEqual(APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES);
+  });
+
+  it('does not rotate on a new writer\'s first write or create lock/segment dirs below the size cap', () => {
+    // risk: data loss + performance — restarts must not churn history; appends must stay one write.
+    const logs = fixture();
+    const root = logs.applicationRoot;
+    const appLogPath = path.join(root, APP_LOG);
+    fs.writeFileSync(appLogPath, 'previous run\n');
+
+    const writer = new ApplicationDiagnosticLogFileWriter(appLogPath);
+    for (let index = 0; index < 100; index += 1) writer.append(`line ${ index }\n`);
+    writer.close();
+
+    expect(fs.readFileSync(appLogPath, 'utf8')).toMatch(/^previous run\nline 0\n[\s\S]*line 99\n$/);
+    expect(fs.existsSync(path.join(root, DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY))).toBe(false);
+    expect(fs.existsSync(path.join(root, '.sulla-diagnostic-locks'))).toBe(false);
+  });
+
+  it('never rotates a non-allowlisted topic', () => {
+    // risk: storage — segments of topics the expiry does not own would never be cleaned up.
+    const logs = fixture();
+    const filePath = path.join(logs.applicationRoot, 'vm-storage-retention.log');
+    const writer = new ApplicationDiagnosticLogFileWriter(filePath);
+    const line = 'q'.repeat(64 * 1024);
+    for (let index = 0; index < 16; index += 1) writer.append(line);
+    writer.close();
+
+    expect(fs.statSync(filePath).size).toBe(16 * line.length);
+    expect(fs.existsSync(path.join(logs.applicationRoot, DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY))).toBe(false);
+  });
+});
+
+describe('search_conversation_logs follows user-chosen symlinks (S3)', () => {
+  class Worker extends SearchConversationLogsWorker {
+    run(input: Record<string, unknown>) { return this._validatedCall(input) }
+  }
+
+  it('finds a transcript the user moved elsewhere and symlinked back', async() => {
+    // risk: data accuracy — "store it where you want" must not make search report no logs.
+    const logs = fixture();
+    const moved = path.join(logs.outsideRoot, 'conv_thread_77.jsonl');
+    fs.writeFileSync(moved, `${ JSON.stringify({ type: 'message', content: 'symlinked needle' }) }\n`);
+    fs.symlinkSync(moved, path.join(logs.conversationRoot, 'conv_thread_77.jsonl'));
+    const worker = new Worker({ resolveLogsDir: () => logs.conversationRoot, getFileAssociations: async() => ({ log_file: null }) });
+
+    const result = await worker.run({ thread_id: 'thread_77', keyword: 'needle' });
+
+    expect(result.responseString).toContain('symlinked needle');
+    expect(fs.readFileSync(moved, 'utf8')).toContain('symlinked needle');
+  });
+});
+
+class FakeLsof extends LsofCommand {
+  constructor(private readonly output: LsofResult) { super() }
+  override async run(): Promise<LsofResult> { return this.output }
+}
+
+describe('macOS lsof liveness (S6)', () => {
+  const vanished = '/tmp/sulla-s6/.sulla-diagnostic-segments/background/seg/background.log';
+  const safety = (output: LsofResult) => new ProcessDiagnosticLogPathSafety(fs, new FakeLsof(output), 'darwin');
+
+  it('treats a path that vanished (ENOENT-only stderr) as not open', async() => {
+    // risk: storage — a vanished path must not block the whole expiry pass as "unknown".
+    const port = safety({ exitCode: 1, stdout: '', stderr: `lsof: status error on ${ vanished }: No such file or directory\n` });
+    await expect(port.refreshOpenDescriptorSnapshots([vanished])).resolves.toBe(true);
+    expect(port.hasOpenDescriptor(vanished)).toBe(false);
+  });
+
+  it('reports an open path as open and any other lsof failure as unknown', async() => {
+    // risk: data loss — an unexplained lsof failure must never read as "safe to delete".
+    const open = safety({ exitCode: 0, stdout: `p123\nn${ vanished }\n`, stderr: '' });
+    await open.refreshOpenDescriptorSnapshots([vanished]);
+    expect(open.hasOpenDescriptor(vanished)).toBe(true);
+
+    const failed = safety({ exitCode: 1, stdout: '', stderr: 'lsof: WARNING: can\'t stat() nfs file system\n' });
+    await expect(failed.refreshOpenDescriptorSnapshots([vanished])).resolves.toBe(false);
+    expect(failed.hasOpenDescriptor(vanished)).toBeUndefined();
+
+    const timedOut = safety({ exitCode: undefined, stdout: '', stderr: '' });
+    await expect(timedOut.refreshOpenDescriptorSnapshots([vanished])).resolves.toBe(false);
+  });
+});
+
+describe('spawnFile with a Log target (S5)', () => {
+  it('resolves shortly after the child exits even if a grandchild keeps stderr open', async() => {
+    // risk: availability — a helper's background grandchild must not hang the caller.
+    const logs = fixture();
+    const log = new Log('spawn-target', logs.applicationRoot);
+    const startedAt = Date.now();
+
+    await spawnFile('/bin/sh', ['-c', 'echo child-output >&2; (sleep 5) & exit 0'], { stdio: log });
+
+    expect(Date.now() - startedAt).toBeLessThan(3_000);
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(fs.readFileSync(log.path, 'utf8')).toContain('child-output');
   });
 });

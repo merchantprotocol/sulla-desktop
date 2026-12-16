@@ -3,10 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import fs, { appendFileSync } from 'node:fs';
-import path from 'node:path';
-import { DiagnosticLogFileWriter, CONVERSATION_DIAGNOSTIC_LOG_NAMES } from '@pkg/utils/DiagnosticLogFileWriter';
-import { resolveSullaLogsDir } from '../utils/sullaPaths';
+import { appendFileSync } from 'node:fs';
+import { appendFile } from 'node:fs/promises';
 
 export interface ConversationEventAppender {
   append(filePath: string, contents: string): void;
@@ -15,57 +13,15 @@ export interface ConversationEventAppender {
 }
 
 export class FileConversationEventAppender implements ConversationEventAppender {
-  private readonly diagnosticWriters = new Map<string, DiagnosticLogFileWriter>();
-
-  constructor(
-    private readonly logsDir: string = resolveSullaLogsDir(),
-    private readonly writerFactory: (filePath: string) => DiagnosticLogFileWriter = filePath => new DiagnosticLogFileWriter(filePath),
-  ) {}
-
-  append(filePath: string, contents: string): void {
-    const resolved = path.resolve(filePath);
-    if (this.isConversationDiagnosticPath(resolved)) {
-      let writer = this.diagnosticWriters.get(resolved);
-      if (!writer) {
-        writer = this.writerFactory(resolved);
-        this.diagnosticWriters.set(resolved, writer);
-      }
-      writer.append(contents);
-      return;
-    }
-    // JSONL transcript/replay and index files retain their append-only path.
-    appendFileSync(filePath, contents, 'utf-8');
-  }
-
-  /** Diagnostic-only appends use promise-based filesystem operations end-to-end. */
+  append(filePath: string, contents: string): void { appendFileSync(filePath, contents, 'utf-8') }
   async appendDiagnostic(filePath: string, contents: string): Promise<void> {
-    const resolved = path.resolve(filePath);
-    if (this.isConversationDiagnosticPath(resolved)) {
-      let writer = this.diagnosticWriters.get(resolved);
-      if (!writer) {
-        writer = this.writerFactory(resolved);
-        this.diagnosticWriters.set(resolved, writer);
-      }
-      await writer.appendAsync(contents);
-      return;
-    }
-    await fs.promises.appendFile(resolved, contents, 'utf-8');
-  }
-
-  private isConversationDiagnosticPath(filePath: string): boolean {
-    if (path.dirname(filePath) !== path.resolve(this.logsDir)) return false;
-    // Only the shared agent topic logs are bounded. Per-conversation logs keep
-    // their plain append-only path: they have no retention or size cap.
-    const basename = path.basename(filePath);
-    return CONVERSATION_DIAGNOSTIC_LOG_NAMES.includes(basename as (typeof CONVERSATION_DIAGNOSTIC_LOG_NAMES)[number]);
+    await appendFile(filePath, contents, 'utf-8');
   }
 }
 
 export interface DiagnosticAppend {
   filePath: string;
   contents: string;
-  /** Invoked once this specific record is durable, even if a later diagnostic write fails. */
-  afterPersist?: () => void;
 }
 
 /** Bounded, FIFO persistence for payload-free diagnostic rows. */
@@ -117,17 +73,12 @@ export class OrderedDiagnosticAppendQueue {
           continue;
         }
         for (const write of batch.writes) {
-          let writePersisted = false;
           try {
             if (this.appender.appendDiagnostic) await this.appender.appendDiagnostic(write.filePath, write.contents);
             else this.appender.append(write.filePath, write.contents);
-            writePersisted = true;
           } catch (error) {
             persisted = false;
             this.reportError(error);
-          }
-          if (writePersisted && write.afterPersist) {
-            try { write.afterPersist() } catch { /* one record's callback must not affect later writes */ }
           }
         }
         if (persisted && batch.afterPersist) {
@@ -145,4 +96,3 @@ export class OrderedDiagnosticAppendQueue {
     try { this.onError(error) } catch { /* diagnostics must not surface writer failures */ }
   }
 }
-

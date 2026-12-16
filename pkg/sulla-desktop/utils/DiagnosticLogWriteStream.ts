@@ -8,6 +8,7 @@ import { Writable } from 'node:stream';
 export interface DiagnosticLogWriterPort {
   append(contents: string | Buffer): void;
   sync(): void;
+  reopen(): void;
 }
 
 /** Writable facade shared by console loggers and child-process output pipes. */
@@ -27,5 +28,10 @@ export class DiagnosticLogWriteStream extends Writable {
 
   sync(): void {
     this.writer.sync();
+  }
+
+  /** Re-open the underlying file on the next write (after rotation or factory reset). */
+  reopen(): void {
+    this.writer.reopen();
   }
 }

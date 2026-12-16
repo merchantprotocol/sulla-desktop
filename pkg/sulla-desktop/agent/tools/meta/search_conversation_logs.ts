@@ -10,8 +10,6 @@ import readline from 'node:readline';
 
 import { ConversationHistoryModel } from '../../database/models/ConversationHistoryModel';
 import { resolveSullaLogsDir } from '../../utils/sullaPaths';
-import { DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY } from '@pkg/utils/DiagnosticLogFileWriter';
-import { ConversationDiagnosticLogPath } from '../../services/ConversationDiagnosticLogPath';
 import { BaseTool, ToolResponse } from '../base';
 import {
   ChatStallTraceRecordProjector,
@@ -46,49 +44,31 @@ const DEFAULT_DEPENDENCIES: SearchConversationLogsDependencies = {
   getFileAssociations: threadId => ConversationHistoryModel.getFileAssociations(threadId),
 };
 
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function isThreadScopedLogFile(name: string): boolean {
   if (GLOBAL_LOG_FILES.has(name)) return false;
-  // Conversation logs have no retention or naming contract, so any non-global
-  // .log/.jsonl file in the logs directory is a recency-search candidate.
   return name.endsWith('.log') || name.endsWith('.jsonl');
 }
 
 class ConversationLogFileReader {
   async *readLines(filePath: string): AsyncGenerator<string> {
-    let descriptor: number | undefined;
+    const stream = fs.createReadStream(filePath, { encoding: 'utf8' });
+    const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
     try {
-      const before = fs.lstatSync(filePath);
-      if (!before.isFile() || before.isSymbolicLink()) throw new Error('Unsafe conversation log file');
-      const noFollow = fs.constants.O_NOFOLLOW ?? 0;
-      descriptor = fs.openSync(filePath, fs.constants.O_RDONLY | noFollow);
-      const opened = fs.fstatSync(descriptor);
-      if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino) {
-        throw new Error('Conversation log changed while opening');
-      }
-      const stream = fs.createReadStream(filePath, { fd: descriptor, autoClose: true, encoding: 'utf8' });
-      descriptor = undefined;
-      const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
-      try {
-        for await (const line of lines) yield line;
-      } finally {
-        lines.close();
-        stream.destroy();
-      }
+      for await (const line of lines) yield line;
     } finally {
-      if (descriptor !== undefined) fs.closeSync(descriptor);
+      lines.close();
+      stream.destroy();
     }
   }
 
   readTail(filePath: string, maxBytes: number): string {
-    const stat = fs.lstatSync(filePath);
-    if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Unsafe conversation log file');
-    const noFollow = fs.constants.O_NOFOLLOW ?? 0;
-    const fd = fs.openSync(filePath, fs.constants.O_RDONLY | noFollow);
+    const stat = fs.statSync(filePath);
+    const fd = fs.openSync(filePath, 'r');
     try {
-      const opened = fs.fstatSync(fd);
-      if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino) {
-        throw new Error('Conversation log changed while opening');
-      }
       const start = Math.max(0, stat.size - maxBytes);
       const length = stat.size - start;
       const buf = Buffer.alloc(length);
@@ -174,22 +154,16 @@ export class SearchConversationLogsWorker extends BaseTool {
 
     if (threadId) {
       const safeId = sanitizeConversationLogId(threadId);
+      const logPattern = new RegExp(`_${ escapeRegExp(safeId) }\\.log$`);
       const jsonlName = `conv_${ safeId }.jsonl`;
       const allFiles = fs.readdirSync(dir);
-      candidates = allFiles.filter(f => f === jsonlName
-        || ConversationDiagnosticLogPath.matchesConversationId(f, threadId)
-        || ConversationDiagnosticLogPath.matchesLegacyConversationId(f, threadId))
-        .filter(f => this.isSafeFileUnderRoot(dir, f));
-      candidates.push(...this.findSegmentFiles(dir, threadId));
+      candidates = allFiles.filter(f => logPattern.test(f) || f === jsonlName);
 
       try {
         const assoc = await this.dependencies.getFileAssociations(threadId);
         if (assoc.log_file) {
           const base = path.basename(assoc.log_file);
-          const owned = base === jsonlName
-            || ConversationDiagnosticLogPath.matchesConversationId(base, threadId)
-            || ConversationDiagnosticLogPath.matchesLegacyConversationId(base, threadId);
-          if (owned && !candidates.includes(base) && this.isSafeFileUnderRoot(dir, base)) {
+          if (!candidates.includes(base) && fs.existsSync(path.join(dir, base))) {
             candidates.push(base);
           }
         }
@@ -203,17 +177,15 @@ export class SearchConversationLogsWorker extends BaseTool {
         }
         return {
           successBoolean: true,
-          responseString: `No log files found for thread ${ threadId } (looked for canonical conv_* diagnostic files and ${ jsonlName }).`,
+          responseString: `No log files found for thread ${ threadId } (looked for *_${ safeId }.log and ${ jsonlName }).`,
         };
       }
     } else {
-      const directFiles = fs.readdirSync(dir).filter(isThreadScopedLogFile);
-      const segmentedFiles = this.findSegmentFiles(dir);
-      const withStats = [...new Set([...directFiles, ...segmentedFiles])]
-        .filter((f: string) => this.isSafeFileUnderRoot(dir, f))
-        .map((f: string) => {
+      const withStats = fs.readdirSync(dir)
+        .filter(isThreadScopedLogFile)
+        .map(f => {
           try {
-            return { f, mtimeMs: fs.lstatSync(path.join(dir, f)).mtimeMs };
+            return { f, mtimeMs: fs.statSync(path.join(dir, f)).mtimeMs };
           } catch {
             return null;
           }
@@ -338,64 +310,6 @@ export class SearchConversationLogsWorker extends BaseTool {
       successBoolean: true,
       responseString: JSON.stringify({ mode: 'chat_stall_trace', episodes, timeline }, null, 2),
     };
-  }
-
-  private findSegmentFiles(logsDirectory: string, threadId?: string): string[] {
-    const root = path.resolve(logsDirectory);
-    const segmentsRoot = DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY;
-    if (!this.isSafeDirectoryUnderRoot(root, segmentsRoot)) return [];
-
-    const files: string[] = [];
-    let topicNames: string[];
-    try { topicNames = fs.readdirSync(path.join(root, segmentsRoot)).sort() } catch { return files }
-    for (const topicName of topicNames) {
-      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$/.test(topicName)) continue;
-      const filename = `${ topicName }.log`;
-      const isCandidate = threadId
-        ? ConversationDiagnosticLogPath.matchesConversationId(filename, threadId)
-        : isThreadScopedLogFile(filename);
-      if (!isCandidate) continue;
-
-      const topicRelative = path.join(segmentsRoot, topicName);
-      if (!this.isSafeDirectoryUnderRoot(root, topicRelative)) continue;
-      let segmentNames: string[];
-      try { segmentNames = fs.readdirSync(path.join(root, topicRelative)).sort() } catch { continue }
-      for (const segmentName of segmentNames) {
-        if (!/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-[A-Za-z0-9-]{8,80}$/.test(segmentName)) continue;
-        const relativePath = path.join(topicRelative, segmentName, filename);
-        if (this.isSafeFileUnderRoot(root, relativePath)) files.push(relativePath);
-      }
-    }
-    return files;
-  }
-
-  private isSafeDirectoryUnderRoot(root: string, relativePath: string): boolean {
-    return this.isSafePathUnderRoot(root, relativePath, 'directory');
-  }
-
-  private isSafeFileUnderRoot(root: string, relativePath: string): boolean {
-    return this.isSafePathUnderRoot(root, relativePath, 'file');
-  }
-
-  private isSafePathUnderRoot(root: string, relativePath: string, finalKind: 'directory' | 'file'): boolean {
-    const resolvedRoot = path.resolve(root);
-    const resolvedPath = path.resolve(resolvedRoot, relativePath);
-    const relative = path.relative(resolvedRoot, resolvedPath);
-    if (!relative || relative === '..' || relative.startsWith(`..${ path.sep }`) || path.isAbsolute(relative)) return false;
-    const segments = relative.split(path.sep).filter(Boolean);
-    let current = resolvedRoot;
-    try {
-      for (let index = 0; index < segments.length; index += 1) {
-        current = path.join(current, segments[index]);
-        const stat = fs.lstatSync(current);
-        if (stat.isSymbolicLink()) return false;
-        const isFinal = index === segments.length - 1;
-        if (!isFinal && !stat.isDirectory()) return false;
-        if (isFinal && finalKind === 'directory' && !stat.isDirectory()) return false;
-        if (isFinal && finalKind === 'file' && !stat.isFile()) return false;
-      }
-      return true;
-    } catch { return false }
   }
 
   private matchesTraceKeyword(record: ChatStallTraceProjection, keyword: string, rawKeyword: string): boolean {

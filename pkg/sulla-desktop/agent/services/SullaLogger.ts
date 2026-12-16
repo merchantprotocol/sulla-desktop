@@ -36,14 +36,12 @@ import util from 'node:util';
 import { autoTitleAfterMessages } from './ConversationTitleService';
 import { TitleMessageBuffer } from './TitleMessageBuffer';
 import { FileConversationEventAppender, OrderedDiagnosticAppendQueue, type ConversationEventAppender } from './ConversationEventAppender';
-import { ConversationDiagnosticLogPath } from './ConversationDiagnosticLogPath';
 import { ToolCallLogWriter } from './ToolCallLogWriter';
 import { ChatStallTraceRecorder, type ChatStallTraceInput, type ChatStallTraceResult } from './ChatStallTraceRecorder';
 import { AgentTranscriptRuntime, type AgentTranscriptRuntimePort } from './AgentTranscriptRuntime';
 import { ConversationHistoryModel, type GraphHistoryOrigin } from '../database/models/ConversationHistoryModel';
 import { resolveSullaLogsDir } from '../utils/sullaPaths';
 import type { ProducerIdentity, ReplyAttemptSupersededEventPayload } from '../types/ProducerIdentity';
-import { DiagnosticLogFileWriter, DIAGNOSTIC_LOG_MAX_BYTES } from '@pkg/utils/DiagnosticLogFileWriter';
 
 // ── Types ──
 
@@ -301,29 +299,21 @@ export function setLogLevel(level: LogLevel): void {
  *   console.log('works like before');
  */
 export class TopicLog {
-  /** Lines buffered between flushes; a burst beyond this is counted, not kept. */
-  private static readonly MAX_PENDING_BYTES = 1024 * 1024;
-
-  private readonly writer: DiagnosticLogFileWriter;
+  private readonly filePath:    string;
+  private readonly maxBytes:    number;
+  private readonly backupCount: number;
+  private currentBytes:         number;
   private sessionWritten = false;
-  private pending: Buffer[] = [];
-  private pendingBytes = 0;
-  private droppedEntries = 0;
-  private flushScheduled = false;
-  private readonly flushListener = (): void => this.flush();
 
-  constructor(topic: string, dir: string, options: { maxBytes?: number; backupCount?: number; rotationIntervalMs?: number; now?: () => number } = {}) {
-    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/.test(topic)) throw new Error('Invalid diagnostic log topic');
-    // Keep transcript and per-conversation paths out of the dynamic topic namespace.
-    if (topic === 'index' || ConversationDiagnosticLogPath.isDiagnosticFilename(`${ topic }.log`)) {
-      throw new Error('Reserved diagnostic log topic');
+  constructor(topic: string, dir: string, options: { maxBytes?: number; backupCount?: number } = {}) {
+    this.filePath = path.join(dir, `${ topic }.log`);
+    this.maxBytes = Math.max(1, Math.floor(options.maxBytes ?? 25 * 1024 * 1024));
+    this.backupCount = Math.max(0, Math.floor(options.backupCount ?? 2));
+    try {
+      this.currentBytes = fs.statSync(this.filePath).size;
+    } catch {
+      this.currentBytes = 0;
     }
-    this.writer = new DiagnosticLogFileWriter(path.resolve(dir, `${ topic }.log`), {
-      maxBytes: options.maxBytes ?? DIAGNOSTIC_LOG_MAX_BYTES,
-      maxSegments: options.backupCount ?? 2,
-      rotationIntervalMs: options.rotationIntervalMs,
-      now: options.now,
-    });
   }
 
   log(message: any, ...args: any[]): void {
@@ -357,50 +347,48 @@ export class TopicLog {
       const header = this.sessionWritten
         ? ''
         : `\n${ '='.repeat(80) }\n=== SESSION START: ${ ts } (PID ${ process.pid }) ===\n${ '='.repeat(80) }\n`;
-      const payload = Buffer.from(`${ header }${ ts } [${ level }] ${ formatted }\n`, 'utf-8');
-      this.enqueue(payload);
+      let payload = Buffer.from(`${ header }${ ts } [${ level }] ${ formatted }\n`, 'utf-8');
+
+      if (payload.length > this.maxBytes) {
+        const suffix = Buffer.from('\n...[topic log entry truncated]\n', 'utf-8');
+        payload = suffix.length >= this.maxBytes
+          ? suffix.subarray(0, this.maxBytes)
+          : Buffer.concat([payload.subarray(0, this.maxBytes - suffix.length), suffix]);
+      }
+
+      if (this.currentBytes > 0 && this.currentBytes + payload.length > this.maxBytes) {
+        this.rotate();
+      }
+
+      fs.appendFileSync(this.filePath, payload);
+      this.currentBytes += payload.length;
       this.sessionWritten = true;
     } catch {
       // Silently drop — don't let logging failures crash the app
     }
   }
 
-  /**
-   * Write buffered lines now. Runs on the next event-loop turn and on process
-   * exit, so a caller such as a cold Stop never waits on the writer's
-   * directory, lock and rotation I/O.
-   */
-  flush(): void {
-    if (!this.flushScheduled) return;
-    this.flushScheduled = false;
-    process.removeListener('exit', this.flushListener);
-    const batch = this.pending;
-    if (this.droppedEntries > 0) {
-      batch.push(Buffer.from(`${ new Date().toISOString() } [WARN] ${ this.droppedEntries } log line(s) dropped while the writer was busy\n`, 'utf-8'));
-    }
-    this.pending = [];
-    this.pendingBytes = 0;
-    this.droppedEntries = 0;
-    try {
-      this.writer.append(Buffer.concat(batch));
-    } catch {
-      // Silently drop — don't let logging failures crash the app
-    }
-  }
-
-  private enqueue(payload: Buffer): void {
-    if (this.pending.length > 0 && this.pendingBytes + payload.length > TopicLog.MAX_PENDING_BYTES) {
-      this.droppedEntries += 1;
+  private rotate(): void {
+    if (this.backupCount === 0) {
+      fs.unlinkSync(this.filePath);
+      this.currentBytes = 0;
       return;
     }
-    this.pending.push(payload);
-    this.pendingBytes += payload.length;
-    if (this.flushScheduled) return;
-    this.flushScheduled = true;
-    process.once('exit', this.flushListener);
-    setImmediate(this.flushListener);
+
+    for (let index = this.backupCount; index >= 1; index--) {
+      const destination = this.backupPath(index);
+      const source = index === 1 ? this.filePath : this.backupPath(index - 1);
+
+      if (fs.existsSync(destination)) fs.unlinkSync(destination);
+      if (fs.existsSync(source)) fs.renameSync(source, destination);
+    }
+    this.currentBytes = 0;
   }
 
+  private backupPath(index: number): string {
+    const extension = path.extname(this.filePath);
+    return `${ this.filePath.slice(0, -extension.length) }.${ index }${ extension }`;
+  }
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -488,8 +476,6 @@ class SullaLogger extends EventEmitter {
   private resolveFilePath(conversationId: string, channel?: string): string {
     const cached = this.filePaths.get(conversationId);
     if (cached) return cached;
-    // Per-conversation logs keep their historical names and append-only path;
-    // they have no retention (the user chooses where training logs live).
     const safeId = conversationId.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 200);
     let filename: string;
     if (channel) {
@@ -525,13 +511,9 @@ class SullaLogger extends EventEmitter {
       // Format and freeze both rows before enqueueing; later state mutation or
       // event-object reuse cannot alter what the asynchronous writer persists.
       return this.diagnosticAppendQueue.enqueue([
-        {
-          filePath: jsonlPath,
-          contents: JSON.stringify(event) + '\n',
-          afterPersist: () => this.agentTranscriptRuntime?.notify(conversationId, jsonlPath),
-        },
         { filePath, contents: formatEvent(event) },
-      ]);
+        { filePath: jsonlPath, contents: JSON.stringify(event) + '\n' },
+      ], () => this.agentTranscriptRuntime?.notify(conversationId, jsonlPath));
     } catch (err) {
       globalThis.console.error('[SullaLogger] Failed to write chat stall trace:', err);
       return false;
@@ -607,18 +589,12 @@ class SullaLogger extends EventEmitter {
     try {
       this.ensureDir();
       const jsonlPath = this.resolveJsonlPath(conversationId);
-      // The append-only JSONL transcript is canonical and must survive any
-      // diagnostic formatting, writer, rotation, or segment failure.
+      if (!isSubconscious) {
+        const filePath = this.resolveFilePath(conversationId);
+        this.eventAppender.append(filePath, formatEvent(event));
+      }
       this.eventAppender.append(jsonlPath, JSON.stringify(event) + '\n');
       this.agentTranscriptRuntime?.notify(conversationId, jsonlPath);
-      if (!isSubconscious) {
-        try {
-          const filePath = this.resolveFilePath(conversationId);
-          this.eventAppender.append(filePath, formatEvent(event));
-        } catch (diagnosticError) {
-          globalThis.console.error('[SullaLogger] Failed to write diagnostic event:', diagnosticError);
-        }
-      }
       if (!isSubconscious) this.emit('event', { conversationId, event });
 
       // Throttled activity update to history DB (max once per 30s per conversation)
@@ -807,4 +783,3 @@ export function getSullaLogger(): SullaLogger {
 export const getConversationLogger = getSullaLogger;
 
 export { SullaLogger };
-

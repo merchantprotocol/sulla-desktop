@@ -33,11 +33,11 @@ import stream from 'stream';
 
 import paths from '@pkg/utils/paths';
 import {
-  APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES,
   ApplicationDiagnosticLogFileWriter,
   DiagnosticLogSegmentRotator,
   DiagnosticLogWriteStream,
 } from './DiagnosticLogFileWriter';
+import { LogFileRotator } from './LogFileRotator';
 
 type consoleKey = 'log' | 'error' | 'info' | 'warn';
 type logLevel = 'debug' | 'info';
@@ -81,9 +81,11 @@ export class Log {
    */
   protected reopen(mode = 'a') {
     void mode;
-    // This path-based facade opens and closes the current segment per write,
-    // so expiry can safely rotate it between writes without stale file handles.
-    if (!this.realStream) {
+    // The writer keeps one descriptor open; re-opening drops it so the next
+    // write lands in the current path (after startup rotation or factory reset).
+    if (this.realStream) {
+      this.realStream.reopen();
+    } else {
       this.realStream = new DiagnosticLogWriteStream(new ApplicationDiagnosticLogFileWriter(this.path));
       if (process.env.NODE_ENV === 'test' && (process.env.SULLA_TEST ?? '').includes('e2e')) {
         this.console = globalThis.console;
@@ -176,7 +178,15 @@ export default new Proxy<Module>({}, {
 });
 
 /**
- * Rotate only the explicitly owned application diagnostic topics at startup.
+ * Maximum size of a retained previous-run log file for topics outside the
+ * S5 allowlist (500KB, unchanged from before S5).
+ */
+const MAX_LOG_SIZE = 500 * 1024;
+
+/**
+ * Rotate logs at startup. Allowlisted application topics move into segments
+ * that DiagnosticLogExpiryTask ages out (14 days / 512 MiB); every other topic
+ * keeps its existing bounded five-run history.
  *
  * Should only be run once we are certain that this is the only instance
  * of Sulla Desktop running on the system.
@@ -185,7 +195,8 @@ export function clearLoggingDirectory(): void {
   if ((process.env.SULLA_TEST ?? '').includes('e2e') || process.type !== 'browser') {
     return;
   }
-  new DiagnosticLogSegmentRotator(fs, Date.now, undefined, APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES).rotateDirectory(paths.logs);
+  new DiagnosticLogSegmentRotator(fs).rotateDirectory(paths.logs);
+  new LogFileRotator(fs, 5, MAX_LOG_SIZE, name => !ApplicationDiagnosticLogFileWriter.isApplicationLog(name)).rotateDirectory(paths.logs);
   reopenLogs();
 }
 
