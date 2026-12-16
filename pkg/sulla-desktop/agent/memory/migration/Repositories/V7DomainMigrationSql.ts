@@ -6,6 +6,16 @@ import { up as ledgerDdl } from '../../../database/migrations/0198_create_v7_dom
 import { V7DomainMigrationIdentity } from '../V7DomainMigrationIdentity';
 import { V7ItemLabelMap } from '../V7ItemLabelMap';
 import { V7SubjectDomainMap } from '../V7SubjectDomainMap';
+import { V7DomainRoutingSql } from './V7DomainRoutingSql';
+
+/** What V7DomainMigrationRepository and V7DomainMigrationSqlFiles need from a migration version's renderer. */
+export interface V7DomainMigrationSqlRenderer {
+  /** A complete psql script: one transaction, safe with `psql -v ON_ERROR_STOP=1 -f`. */
+  file(kind: 'run' | 'rollback' | 'reconcile'): string;
+  runBody(): string;
+  rollbackBody(): string;
+  reconcileBody(): string;
+}
 
 /**
  * Renders the run / rollback / reconcile SQL for one migration version. Each body is plain SQL with no psql
@@ -16,11 +26,12 @@ import { V7SubjectDomainMap } from '../V7SubjectDomainMap';
  * The migration only reads subject_memory.*; it writes multi_domain_observations / _revisions / _evidence and
  * the ledger, with ON CONFLICT DO NOTHING on deterministic ids, so a rerun on unchanged v7 data inserts nothing.
  */
-export class V7DomainMigrationSql {
+export class V7DomainMigrationSql implements V7DomainMigrationSqlRenderer {
   constructor(
     private readonly identity: V7DomainMigrationIdentity = V7DomainMigrationIdentity.CURRENT,
     private readonly subjects: V7SubjectDomainMap = new V7SubjectDomainMap(),
     private readonly labels: V7ItemLabelMap = new V7ItemLabelMap(),
+    private readonly routing: V7DomainRoutingSql = V7DomainRoutingSql.V1,
   ) {}
 
   /** A complete psql script: one transaction, safe with `psql -v ON_ERROR_STOP=1 -f`. */
@@ -49,181 +60,18 @@ SET LOCAL statement_timeout = '10min';
 SELECT pg_advisory_xact_lock(${ this.identity.advisoryLockKeys[0] }, ${ this.identity.advisoryLockKeys[1] });
 ${ ledgerDdl.trim() }
 
--- 1. Subject -> domain map (V7SubjectDomainMap) and a one-snapshot copy of the v7 items (read only).
-CREATE TEMP TABLE v7mig_subject_domain (slug TEXT PRIMARY KEY, domain TEXT NOT NULL) ON COMMIT DROP;
-INSERT INTO v7mig_subject_domain (slug, domain) VALUES
-${ this.subjectValues() };
+${ this.planBody().trim() }
 
-CREATE TEMP TABLE v7mig_source ON COMMIT DROP AS
-SELECT i.id, i.kind, i.ptype, i.text, i.why, i.scope, i.origin, i.ts, i.supersedes, i.superseded_by, i.superseded_ts,
-       i.always_on, i.skill_slug, i.worker, i.retired_ts, i.retired_reason, i.retired_by, i.changed_by, i.change_reason
-  FROM subject_memory.items i;
-CREATE UNIQUE INDEX ON v7mig_source (id);
-
--- 2. Supersede edges (pred -> succ). superseded_by naming a real item wins; otherwise a successor's
---    supersedes pointer links it (covers items tombstoned by cloud sync whose successor recorded supersedes).
-CREATE TEMP TABLE v7mig_edge ON COMMIT DROP AS
-SELECT DISTINCT ON (pred) pred, succ
-  FROM (
-    SELECT p.id AS pred, s.id AS succ, s.ts AS succ_ts, 1 AS priority
-      FROM v7mig_source p JOIN v7mig_source s ON s.id = p.superseded_by
-     WHERE s.id <> p.id
-    UNION ALL
-    SELECT p.id, s.id, s.ts, 2
-      FROM v7mig_source s JOIN v7mig_source p ON p.id = s.supersedes
-     WHERE s.id <> p.id AND NOT EXISTS (SELECT 1 FROM v7mig_source x WHERE x.id = p.superseded_by)
-  ) e
- ORDER BY pred, priority, succ_ts, succ;
-CREATE INDEX ON v7mig_edge (pred);
-
--- 3. Walk every item to the live tail of its chain. A walk that stops on a revisit is a cycle: those items
---    become their own single-revision observations and are classified ambiguous.
-CREATE TEMP TABLE v7mig_chain ON COMMIT DROP AS
-WITH RECURSIVE walk (id, cur, depth, path) AS (
-  SELECT id, id, 0, ARRAY[id] FROM v7mig_source
-  UNION ALL
-  SELECT w.id, e.succ, w.depth + 1, w.path || e.succ
-    FROM walk w JOIN v7mig_edge e ON e.pred = w.cur
-   WHERE e.succ <> ALL (w.path)
-)
-SELECT DISTINCT ON (w.id) w.id, w.cur AS end_id,
-       EXISTS (SELECT 1 FROM v7mig_edge e WHERE e.pred = w.cur) AS cyclic
-  FROM walk w
- ORDER BY w.id, w.depth DESC;
-
--- 4. Per-item routing: domain, ambiguity, label, level.
-CREATE TEMP TABLE v7mig_item ON COMMIT DROP AS
-WITH scoped AS (
-  SELECT s.id,
-         (s.scope IS NULL OR cardinality(s.scope) = 0) AS empty_scope,
-         COALESCE(array_remove(s.scope, 'global'), '{}'::text[]) AS slugs
-    FROM v7mig_source s
-), subj AS (
-  SELECT sc.id, u.slug, u.ord, m.domain, COALESCE(NULLIF(btrim(su.name), ''), u.slug) AS title
-    FROM scoped sc
-   CROSS JOIN LATERAL unnest(sc.slugs) WITH ORDINALITY AS u(slug, ord)
-    LEFT JOIN v7mig_subject_domain m ON m.slug = u.slug
-    LEFT JOIN subject_memory.subjects su ON su.slug = u.slug
-), agg AS (
-  SELECT id,
-         count(*) FILTER (WHERE domain IS NULL) AS unknown_n,
-         count(DISTINCT domain) AS domain_n,
-         (array_agg(domain ORDER BY ord) FILTER (WHERE domain IS NOT NULL))[1] AS first_domain,
-         string_agg(slug, ', ' ORDER BY ord) AS slug_list,
-         string_agg(title, ' / ' ORDER BY ord) AS title_list,
-         string_agg(slug, ', ' ORDER BY ord) FILTER (WHERE domain IS NULL) AS unknown_list
-    FROM subj GROUP BY id
-), routed AS (
-  SELECT s.*, sc.empty_scope, a.unknown_n, a.domain_n, a.first_domain, a.slug_list, a.title_list, a.unknown_list,
-         c.cyclic, CASE WHEN c.cyclic THEN s.id ELSE c.end_id END AS tail_id,
-         (btrim(COALESCE(s.text, '')) = '') AS empty_text,
-         ${ this.labelCase('s.kind', 's.ptype') } AS label
-    FROM v7mig_source s
-    JOIN scoped sc ON sc.id = s.id
-    JOIN v7mig_chain c ON c.id = s.id
-    LEFT JOIN agg a ON a.id = s.id
-)
-SELECT r.*,
-       CASE
-         WHEN r.skill_slug IS NOT NULL THEN 'skills'
-         WHEN r.empty_scope THEN 'agent'
-         WHEN r.slug_list IS NULL THEN
-           CASE WHEN r.ptype = 'preference' THEN 'human'
-                WHEN r.kind = 'policy' THEN 'agent'
-                WHEN r.kind = 'conclusion' AND r.text ~* '^\s*(jonathon|he|his|him)\M' THEN 'human'
-                ELSE 'agent' END
-         WHEN r.unknown_n > 0 THEN COALESCE(r.first_domain, 'projects')
-         ELSE r.first_domain
-       END AS own_domain,
-       CASE
-         WHEN r.empty_text THEN 'empty-text'
-         WHEN r.cyclic THEN 'supersede-cycle'
-         WHEN r.skill_slug IS NOT NULL THEN NULL
-         WHEN r.empty_scope THEN 'empty-scope'
-         WHEN r.unknown_n > 0 THEN 'unknown-subject: ' || r.unknown_list
-         WHEN r.domain_n > 1 THEN 'mixed-domain-subjects: ' || r.slug_list
-       END AS ambiguity_reason,
-       CASE r.label ${ this.nounCases() } END AS noun,
-       CASE WHEN r.origin IN (${ this.labels.factOrigins.map(origin => this.literal(origin)).join(', ') }) THEN 'fact' ELSE 'inference' END AS level,
-       CASE
-         WHEN r.retired_ts IS NOT NULL THEN 'retired'
-         WHEN EXISTS (SELECT 1 FROM v7mig_edge e WHERE e.pred = r.id) THEN 'superseded'
-         WHEN r.superseded_by IS NOT NULL THEN 'tombstoned'
-         ELSE 'live'
-       END AS v7_state
-  FROM routed r;
-
--- 5. The plan: one revision + one evidence row per item, one observation per chain tail.
-CREATE TEMP TABLE v7mig_plan ON COMMIT DROP AS
-WITH chained AS (
-  SELECT i.*,
-         t.own_domain AS obs_domain,
-         t.ambiguity_reason AS tail_ambiguity,
-         t.retired_ts AS tail_retired_ts, t.retired_reason AS tail_retired_reason,
-         t.superseded_by AS tail_superseded_by, t.superseded_ts AS tail_superseded_ts, t.ts AS tail_ts,
-         (i.id = i.tail_id) AS is_tail,
-         md5(${ ver } || ':observation:' || i.tail_id)::uuid AS observation_id,
-         md5(${ ver } || ':revision:' || i.id)::uuid AS revision_id,
-         md5(${ ver } || ':evidence:' || i.id)::uuid AS evidence_id
-    FROM v7mig_item i JOIN v7mig_item t ON t.id = i.tail_id
-), ordered AS (
-  SELECT c.*,
-         row_number() OVER w AS revision_number,
-         lag(c.revision_id) OVER w AS supersedes_revision_id,
-         lead(c.revision_id) OVER w AS superseded_by_revision_id,
-         min(c.ts) OVER (PARTITION BY c.tail_id) AS chain_first_ts,
-         max(c.ts) OVER (PARTITION BY c.tail_id) AS chain_last_ts
-    FROM chained c
-  WINDOW w AS (PARTITION BY c.tail_id ORDER BY (c.id = c.tail_id), c.ts, c.id)
-), statused AS (
-  SELECT o.*,
-         CASE
-           WHEN o.tail_ambiguity IS NOT NULL THEN 'migration:ambiguous'
-           WHEN o.tail_retired_ts IS NOT NULL THEN 'v7-retired: ' || COALESCE(NULLIF(btrim(o.tail_retired_reason), ''), 'no reason recorded')
-           WHEN o.tail_superseded_by IS NOT NULL THEN 'v7-superseded-without-successor: ' || o.tail_superseded_by
-         END AS archive_reason,
-         CASE
-           WHEN o.tail_ambiguity IS NOT NULL THEN now()
-           WHEN o.tail_retired_ts IS NOT NULL THEN to_timestamp(o.tail_retired_ts / 1000.0)
-           WHEN o.tail_superseded_by IS NOT NULL THEN to_timestamp(COALESCE(o.tail_superseded_ts, o.tail_ts) / 1000.0)
-         END AS archived_at,
-         CASE
-           WHEN o.skill_slug IS NOT NULL THEN 'Skill ' || o.skill_slug || ' (' || o.noun || '): '
-           WHEN o.title_list IS NOT NULL THEN o.title_list || ' (' || o.noun || '): '
-           ELSE ''
-         END AS content_prefix
-    FROM ordered o
-), composed AS (
-  SELECT s.*,
-         CASE WHEN s.archive_reason IS NULL THEN 'active' ELSE 'archived' END AS obs_status,
-         s.content_prefix || CASE WHEN s.empty_text THEN '(v7 item ' || s.id || ' had no text)' ELSE btrim(s.text) END AS content,
-         format('v7 %s/%s, origin %s', s.kind, COALESCE(s.ptype, 'none'), s.origin) AS basis,
-         left(concat_ws(E'\n',
-           format('Migrated from v7 subject memory item %s by %s.', s.id, ${ marker }),
-           format('Kind: %s (v7 kind=%s, ptype=%s).', s.label, s.kind, COALESCE(s.ptype, 'none')),
-           format('Subjects: %s.', COALESCE(NULLIF(array_to_string(s.scope, ', '), ''), '(none)')),
-           format('Origin: %s. Originally recorded: %s.', s.origin, to_char(to_timestamp(s.ts / 1000.0) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')),
-           CASE WHEN s.skill_slug IS NOT NULL THEN format('Skill: %s.', s.skill_slug) END,
-           CASE WHEN s.worker IS NOT NULL THEN format('Worker: %s.', s.worker) END,
-           CASE WHEN s.always_on THEN 'Always-on in v7.' END,
-           CASE WHEN NULLIF(btrim(s.why), '') IS NOT NULL THEN 'Why: ' || btrim(s.why) END,
-           CASE WHEN s.supersedes IS NOT NULL THEN format('v7 supersedes: %s.', s.supersedes) END,
-           CASE WHEN s.superseded_by IS NOT NULL THEN format('v7 superseded_by: %s.', s.superseded_by) END,
-           CASE WHEN s.retired_ts IS NOT NULL THEN format('Retired %s by %s: %s.',
-             to_char(to_timestamp(s.retired_ts / 1000.0) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
-             COALESCE(s.retired_by, 'unknown'), COALESCE(NULLIF(btrim(s.retired_reason), ''), 'no reason recorded')) END,
-           CASE WHEN NULLIF(btrim(s.change_reason), '') IS NOT NULL THEN format('Last v7 change by %s: %s', COALESCE(s.changed_by, 'unknown'), btrim(s.change_reason)) END,
-           CASE WHEN s.ambiguity_reason IS NOT NULL THEN 'Migration ambiguity: ' || s.ambiguity_reason END
-         ), 20000) AS evidence
-    FROM statused s
-)
-SELECT c.*,
-       encode(sha256(convert_to(lower(btrim(regexp_replace(normalize(c.content, NFKC), '\s+', ' ', 'g'))), 'UTF8')), 'hex') AS content_hash,
-       CASE WHEN c.ambiguity_reason IS NOT NULL THEN 'ambiguous'
-            WHEN c.is_tail AND c.obs_status = 'active' THEN 'current'
-            ELSE 'history' END AS classification
-  FROM composed c;
-CREATE UNIQUE INDEX ON v7mig_plan (id);
+-- 5b. A chain whose observation already exists with a live writer's revision but no ledger row for this version
+--     was kept for the writer by a rollback (the writer's revision is its current head): it belongs to the writer
+--     now, so leave it untouched instead of stacking migration revisions under the writer's.
+CREATE TEMP TABLE v7mig_writer_owned ON COMMIT DROP AS
+SELECT p.tail_id
+  FROM v7mig_plan p
+ WHERE p.is_tail
+   AND EXISTS (SELECT 1 FROM multi_domain_observation_revisions r WHERE r.observation_id = p.observation_id AND r.written_by <> ${ marker })
+   AND NOT EXISTS (SELECT 1 FROM ${ L } l WHERE l.migration_version = ${ ver } AND l.observation_id = p.observation_id);
+DELETE FROM v7mig_plan p USING v7mig_writer_owned w WHERE p.tail_id = w.tail_id;
 
 -- 6. Refuse to mix versions of the source: an existing ledger for this version must match the plan exactly.
 DO $guard$
@@ -277,6 +125,7 @@ WITH ins AS (
   SELECT p.evidence_id, p.observation_id, p.revision_id, p.level, p.basis, 'v7:' || p.id, 'v7:' || p.id,
          p.worker, NULL, 0, 0, p.evidence, ${ marker }, to_timestamp(p.ts / 1000.0)
     FROM v7mig_plan p
+   WHERE EXISTS (SELECT 1 FROM multi_domain_observation_revisions r WHERE r.revision_id = p.revision_id AND r.written_by = ${ marker })
   ON CONFLICT DO NOTHING
   RETURNING 1
 ) INSERT INTO v7mig_counts SELECT 3, 'evidence_inserted', count(*) FROM ins;
@@ -288,10 +137,12 @@ WITH ins AS (
   SELECT ${ ver }, p.id, p.tail_id, p.v7_state, p.obs_domain, p.classification, p.ambiguity_reason,
          p.observation_id, p.revision_id, p.evidence_id
     FROM v7mig_plan p
+   WHERE EXISTS (SELECT 1 FROM multi_domain_observation_revisions r WHERE r.revision_id = p.revision_id AND r.written_by = ${ marker })
   ON CONFLICT DO NOTHING
   RETURNING 1
 ) INSERT INTO v7mig_counts SELECT 4, 'ledger_rows_inserted', count(*) FROM ins;
 
+INSERT INTO v7mig_counts SELECT 5, 'chains_left_to_writers', count(*) FROM v7mig_writer_owned;
 INSERT INTO v7mig_counts SELECT 10, 'v7_items_planned', count(*) FROM v7mig_plan;
 INSERT INTO v7mig_counts SELECT 11, 'observations_planned', count(*) FROM v7mig_plan WHERE is_tail;
 INSERT INTO v7mig_counts
@@ -300,6 +151,172 @@ INSERT INTO v7mig_counts
 SELECT 30, 'planned observations ' || obs_domain || ' / ' || obs_status, count(*) FROM v7mig_plan WHERE is_tail GROUP BY obs_domain, obs_status;
 
 SELECT metric, value FROM v7mig_counts ORDER BY ord, metric;
+`;
+  }
+
+  /**
+   * Steps 1-5 shared by every version: snapshot v7, chain supersedes, route each item, and build the temp table
+   * v7mig_plan (one row per v7 item with this version's deterministic ids, domain, content and evidence).
+   */
+  planBody(): string {
+    const ver = this.literal(this.identity.version);
+    const marker = this.literal(this.identity.writtenBy);
+    return String.raw`
+-- 1. Subject -> domain map (V7SubjectDomainMap) and a one-snapshot copy of the v7 items (read only).
+${ this.routing.subjectTable(withSpecificity => this.subjectValues(withSpecificity)) }
+
+CREATE TEMP TABLE v7mig_source ON COMMIT DROP AS
+SELECT i.id, i.kind, i.ptype, i.text, i.why, i.scope, i.origin, i.ts, i.supersedes, i.superseded_by, i.superseded_ts,
+       i.always_on, i.skill_slug, i.worker, i.retired_ts, i.retired_reason, i.retired_by, i.changed_by, i.change_reason
+  FROM subject_memory.items i;
+CREATE UNIQUE INDEX ON v7mig_source (id);
+
+-- 2. Supersede edges (pred -> succ). superseded_by naming a real item wins; otherwise a successor's
+--    supersedes pointer links it (covers items tombstoned by cloud sync whose successor recorded supersedes).
+CREATE TEMP TABLE v7mig_edge ON COMMIT DROP AS
+SELECT DISTINCT ON (pred) pred, succ
+  FROM (
+    SELECT p.id AS pred, s.id AS succ, s.ts AS succ_ts, 1 AS priority
+      FROM v7mig_source p JOIN v7mig_source s ON s.id = p.superseded_by
+     WHERE s.id <> p.id
+    UNION ALL
+    SELECT p.id, s.id, s.ts, 2
+      FROM v7mig_source s JOIN v7mig_source p ON p.id = s.supersedes
+     WHERE s.id <> p.id AND NOT EXISTS (SELECT 1 FROM v7mig_source x WHERE x.id = p.superseded_by)
+  ) e
+ ORDER BY pred, priority, succ_ts, succ;
+CREATE INDEX ON v7mig_edge (pred);
+
+-- 3. Walk every item to the live tail of its chain. A walk that stops on a revisit is a cycle: those items
+--    become their own single-revision observations and are classified ambiguous.
+CREATE TEMP TABLE v7mig_chain ON COMMIT DROP AS
+WITH RECURSIVE walk (id, cur, depth, path) AS (
+  SELECT id, id, 0, ARRAY[id] FROM v7mig_source
+  UNION ALL
+  SELECT w.id, e.succ, w.depth + 1, w.path || e.succ
+    FROM walk w JOIN v7mig_edge e ON e.pred = w.cur
+   WHERE e.succ <> ALL (w.path)
+)
+SELECT DISTINCT ON (w.id) w.id, w.cur AS end_id,
+       EXISTS (SELECT 1 FROM v7mig_edge e WHERE e.pred = w.cur) AS cyclic
+  FROM walk w
+ ORDER BY w.id, w.depth DESC;
+
+-- 4. Per-item routing: domain, ambiguity, label, level.
+CREATE TEMP TABLE v7mig_item ON COMMIT DROP AS
+WITH scoped AS (
+  SELECT s.id,
+         (s.scope IS NULL OR cardinality(s.scope) = 0) AS empty_scope,
+         COALESCE(array_remove(s.scope, 'global'), '{}'::text[]) AS slugs
+    FROM v7mig_source s
+), subj AS (
+  SELECT sc.id, u.slug, u.ord, m.domain, COALESCE(NULLIF(btrim(su.name), ''), u.slug) AS title${ this.routing.subjectColumns() }
+    FROM scoped sc
+   CROSS JOIN LATERAL unnest(sc.slugs) WITH ORDINALITY AS u(slug, ord)
+    LEFT JOIN v7mig_subject_domain m ON m.slug = u.slug
+    LEFT JOIN subject_memory.subjects su ON su.slug = u.slug
+), agg AS (
+  SELECT id,
+         count(*) FILTER (WHERE domain IS NULL) AS unknown_n,
+         count(DISTINCT domain) AS domain_n,
+         (array_agg(domain ORDER BY ord) FILTER (WHERE domain IS NOT NULL))[1] AS first_domain,
+         string_agg(slug, ', ' ORDER BY ord) AS slug_list,
+         string_agg(title, ' / ' ORDER BY ord) AS title_list,
+         string_agg(slug, ', ' ORDER BY ord) FILTER (WHERE domain IS NULL) AS unknown_list${ this.routing.aggregateColumns() }
+    FROM subj GROUP BY id
+), routed AS (
+  SELECT s.*, sc.empty_scope, a.unknown_n, a.domain_n, a.first_domain, a.slug_list, a.title_list, a.unknown_list${ this.routing.routedColumns() },
+         c.cyclic, CASE WHEN c.cyclic THEN s.id ELSE c.end_id END AS tail_id,
+         (btrim(COALESCE(s.text, '')) = '') AS empty_text,
+         ${ this.labelCase('s.kind', 's.ptype') } AS label
+    FROM v7mig_source s
+    JOIN scoped sc ON sc.id = s.id
+    JOIN v7mig_chain c ON c.id = s.id
+    LEFT JOIN agg a ON a.id = s.id
+)
+SELECT r.*,
+       ${ this.routing.ownDomainCase() } AS own_domain,
+       ${ this.routing.ambiguityCase() } AS ambiguity_reason,
+       CASE r.label ${ this.nounCases() } END AS noun,
+       CASE WHEN r.origin IN (${ this.labels.factOrigins.map(origin => this.literal(origin)).join(', ') }) THEN 'fact' ELSE 'inference' END AS level,
+       CASE
+         WHEN r.retired_ts IS NOT NULL THEN 'retired'
+         WHEN EXISTS (SELECT 1 FROM v7mig_edge e WHERE e.pred = r.id) THEN 'superseded'
+         WHEN r.superseded_by IS NOT NULL THEN 'tombstoned'
+         ELSE 'live'
+       END AS v7_state
+  FROM routed r;
+
+-- 5. The plan: one revision + one evidence row per item, one observation per chain tail.
+CREATE TEMP TABLE v7mig_plan ON COMMIT DROP AS
+WITH chained AS (
+  SELECT i.*,
+         t.own_domain AS obs_domain,
+         t.ambiguity_reason AS tail_ambiguity,
+         t.retired_ts AS tail_retired_ts, t.retired_reason AS tail_retired_reason,
+         t.superseded_by AS tail_superseded_by, t.superseded_ts AS tail_superseded_ts, t.ts AS tail_ts,
+         (i.id = i.tail_id) AS is_tail,
+         md5(${ ver } || ':observation:' || i.tail_id)::uuid AS observation_id,
+         md5(${ ver } || ':revision:' || i.id)::uuid AS revision_id,
+         md5(${ ver } || ':evidence:' || i.id)::uuid AS evidence_id
+    FROM v7mig_item i JOIN v7mig_item t ON t.id = i.tail_id
+), ordered AS (
+  SELECT c.*,
+         row_number() OVER w AS revision_number,
+         lag(c.revision_id) OVER w AS supersedes_revision_id,
+         lead(c.revision_id) OVER w AS superseded_by_revision_id,
+         min(c.ts) OVER (PARTITION BY c.tail_id) AS chain_first_ts,
+         max(c.ts) OVER (PARTITION BY c.tail_id) AS chain_last_ts
+    FROM chained c
+  WINDOW w AS (PARTITION BY c.tail_id ORDER BY (c.id = c.tail_id), c.ts, c.id)
+), statused AS (
+  SELECT o.*,
+         CASE
+           WHEN o.tail_ambiguity IS NOT NULL THEN 'migration:ambiguous'
+           WHEN o.tail_retired_ts IS NOT NULL THEN 'v7-retired: ' || COALESCE(NULLIF(btrim(o.tail_retired_reason), ''), 'no reason recorded')
+           WHEN o.tail_superseded_by IS NOT NULL THEN 'v7-superseded-without-successor: ' || o.tail_superseded_by
+         END AS archive_reason,
+         CASE
+           WHEN o.tail_ambiguity IS NOT NULL THEN now()
+           WHEN o.tail_retired_ts IS NOT NULL THEN to_timestamp(o.tail_retired_ts / 1000.0)
+           WHEN o.tail_superseded_by IS NOT NULL THEN to_timestamp(COALESCE(o.tail_superseded_ts, o.tail_ts) / 1000.0)
+         END AS archived_at,
+         CASE${ this.routing.contentPrefixSkillBranch() }
+           WHEN o.title_list IS NOT NULL THEN o.title_list || ' (' || o.noun || '): '
+           ELSE ''
+         END AS content_prefix
+    FROM ordered o
+), composed AS (
+  SELECT s.*,
+         CASE WHEN s.archive_reason IS NULL THEN 'active' ELSE 'archived' END AS obs_status,
+         s.content_prefix || CASE WHEN s.empty_text THEN '(v7 item ' || s.id || ' had no text)' ELSE btrim(s.text) END AS content,
+         format('v7 %s/%s, origin %s', s.kind, COALESCE(s.ptype, 'none'), s.origin) AS basis,
+         left(concat_ws(E'\n',
+           format('Migrated from v7 subject memory item %s by %s.', s.id, ${ marker }),
+           format('Kind: %s (v7 kind=%s, ptype=%s).', s.label, s.kind, COALESCE(s.ptype, 'none')),
+           format('Subjects: %s.', COALESCE(NULLIF(array_to_string(s.scope, ', '), ''), '(none)')),
+           format('Origin: %s. Originally recorded: %s.', s.origin, to_char(to_timestamp(s.ts / 1000.0) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')),
+           CASE WHEN s.skill_slug IS NOT NULL THEN format('Skill: %s.', s.skill_slug) END,
+           CASE WHEN s.worker IS NOT NULL THEN format('Worker: %s.', s.worker) END,
+           CASE WHEN s.always_on THEN 'Always-on in v7.' END,
+           CASE WHEN NULLIF(btrim(s.why), '') IS NOT NULL THEN 'Why: ' || btrim(s.why) END,
+           CASE WHEN s.supersedes IS NOT NULL THEN format('v7 supersedes: %s.', s.supersedes) END,
+           CASE WHEN s.superseded_by IS NOT NULL THEN format('v7 superseded_by: %s.', s.superseded_by) END,
+           CASE WHEN s.retired_ts IS NOT NULL THEN format('Retired %s by %s: %s.',
+             to_char(to_timestamp(s.retired_ts / 1000.0) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+             COALESCE(s.retired_by, 'unknown'), COALESCE(NULLIF(btrim(s.retired_reason), ''), 'no reason recorded')) END,
+           CASE WHEN NULLIF(btrim(s.change_reason), '') IS NOT NULL THEN format('Last v7 change by %s: %s', COALESCE(s.changed_by, 'unknown'), btrim(s.change_reason)) END,
+           CASE WHEN s.ambiguity_reason IS NOT NULL THEN 'Migration ambiguity: ' || s.ambiguity_reason END
+         ), 20000) AS evidence
+    FROM statused s
+)
+SELECT c.*,
+       encode(sha256(convert_to(lower(btrim(regexp_replace(normalize(c.content, NFKC), '\s+', ' ', 'g'))), 'UTF8')), 'hex') AS content_hash,
+       CASE WHEN c.ambiguity_reason IS NOT NULL THEN 'ambiguous'
+            WHEN c.is_tail AND c.obs_status = 'active' THEN 'current'
+            ELSE 'history' END AS classification
+  FROM composed c;
+CREATE UNIQUE INDEX ON v7mig_plan (id);
 `;
   }
 
@@ -518,9 +535,11 @@ SELECT line FROM lines ORDER BY sec, k, sort;
 `;
   }
 
-  /** Subject map rendered as VALUES rows. */
-  private subjectValues(): string {
-    return this.subjects.entries().map(([slug, domain]) => `  (${ this.literal(slug) }, ${ this.literal(domain) })`).join(',\n');
+  /** Subject map rendered as VALUES rows (with each subject's specificity when the routing resolves by it). */
+  private subjectValues(withSpecificity: boolean): string {
+    return this.subjects.entries().map(([slug, domain]) => withSpecificity
+      ? `  (${ this.literal(slug) }, ${ this.literal(domain) }, ${ this.subjects.specificityOf(slug) })`
+      : `  (${ this.literal(slug) }, ${ this.literal(domain) })`).join(',\n');
   }
 
   private labelCase(kindColumn: string, ptypeColumn: string): string {

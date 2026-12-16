@@ -8,7 +8,11 @@
  * ledger). Deterministic row ids are uuid(md5('<version>:<role>:<v7 item id>')).
  */
 export class V7DomainMigrationIdentity {
+  /** @1: the first copy of v7 into the eight domains (applied live 2026-12-16). */
   static readonly CURRENT = new V7DomainMigrationIdentity('v7-subject-memory@1');
+
+  /** @2: re-homes @1 observations whose domain the @2 routing changes (supersede by archive, never delete). */
+  static readonly REHOME = new V7DomainMigrationIdentity('v7-subject-memory@2');
 
   readonly ledgerTable = 'memory_v7_domain_migration_ledger';
   /** pg_advisory_xact_lock(key1, key2) serializes run/rollback of this migration. */
