@@ -37,3 +37,8 @@ export class AgentContainerPruneConfig {
     return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
   }
 }
+
+/** Default lifecycle timings for exited agent containers that can never be resumed. */
+export const DEFAULT_AGENT_CONTAINER_TERMINAL_GRACE_MS = 15 * 60 * 1_000;
+export const DEFAULT_AGENT_CONTAINER_SUPERSEDED_GRACE_MS = 10 * 60 * 1_000;
+export const DEFAULT_AGENT_CONTAINER_LOW_DISK_USED_PERCENT = 85;
