@@ -22,23 +22,29 @@
  *      logger.logGraphStarted(convId, 'Sulla', { channel: 'sulla-desktop' });
  *      logger.logMessage(convId, 'user', 'Hello');
  *
- * Everything lands in ~/sulla/logs/ (or $SULLA_HOME_DIR/logs/).
+ *    Every conversation event goes straight to the Postgres transcript
+ *    (AgentTranscriptDirectWriter, with a short-lived write-ahead spool), which
+ *    is the only conversation history. When the user turned "Training logs"
+ *    on, the same event is also exported to conv_<id>.jsonl in the chosen
+ *    folder (TrainingLogExportWriter). No other per-conversation file exists.
+ *
+ * Topic logs land in ~/sulla/logs/ (or $SULLA_HOME_DIR/logs/).
  */
 
 import { redactToolArgs } from '../tools/toolCardFormatters';
 
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
-import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import util from 'node:util';
 
 import { autoTitleAfterMessages } from './ConversationTitleService';
 import { TitleMessageBuffer } from './TitleMessageBuffer';
-import { FileConversationEventAppender, OrderedDiagnosticAppendQueue, type ConversationEventAppender } from './ConversationEventAppender';
 import { ToolCallLogWriter } from './ToolCallLogWriter';
 import { ChatStallTraceRecorder, type ChatStallTraceInput, type ChatStallTraceResult } from './ChatStallTraceRecorder';
 import { AgentTranscriptRuntime, type AgentTranscriptRuntimePort } from './AgentTranscriptRuntime';
+import type { LegacyTranscriptImportCounts } from './LegacyTranscriptImporter';
+import { TrainingLogExportWriterFactory } from './trainingLogs/TrainingLogExportWriterFactory';
 import { ConversationHistoryModel, type GraphHistoryOrigin } from '../database/models/ConversationHistoryModel';
 import { resolveSullaLogsDir } from '../utils/sullaPaths';
 import type { ProducerIdentity, ReplyAttemptSupersededEventPayload } from '../types/ProducerIdentity';
@@ -75,207 +81,12 @@ export interface ConversationMessageProducerMetadata {
   inputProducerId?: string;
 }
 
-// ── Formatting helpers (conversation) ──
-
-/**
- * Ephemeral subconscious conversations (memory-recall, observation
- * writer/recall, summarizer, tool-result digester) use a `subconscious_*`
- * threadId (see GraphRegistry). They are internal machinery, not user-facing
- * chats, and must never be written to conversation history or the logs.
- */
-function isSubconsciousConversationId(id: string): boolean {
-  return typeof id === 'string' && id.startsWith('subconscious_');
-}
-
-const SEPARATOR = '════════════════════════════════════════════════════════════════';
-const THIN_SEP = '────────────────────────────────────────────────────────────────';
-
-function formatMeta(meta: ConversationMeta | (Partial<ConversationMeta> & { id: string; _update?: boolean })): string {
-  const lines: string[] = [];
-  lines.push(SEPARATOR);
-  const isUpdate = '_update' in meta && (meta as any)._update;
-  lines.push(`[${ meta.startedAt || new Date().toISOString() }] CONVERSATION ${ isUpdate ? 'UPDATE' : 'START' }`);
-  lines.push(SEPARATOR);
-  lines.push(`ID:       ${ meta.id }`);
-  if (meta.type) lines.push(`Type:     ${ meta.type }`);
-  if (meta.name) lines.push(`Name:     ${ meta.name }`);
-  if (meta.channel) lines.push(`Channel:  ${ meta.channel }`);
-  if (meta.parentId) lines.push(`Parent:   ${ meta.parentId }`);
-  if (meta.workflowId) lines.push(`Workflow: ${ meta.workflowId }`);
-  if (meta.agentId) lines.push(`Agent:    ${ meta.agentId }`);
-  if (meta.status) lines.push(`Status:   ${ meta.status }`);
-  if (meta.completedAt) lines.push(`Completed: ${ meta.completedAt }`);
-  if (meta.error) lines.push(`Error:    ${ meta.error }`);
-  lines.push('');
-  return lines.join('\n');
-}
-
-function formatEvent(event: ConversationEvent): string {
-  const { ts, type, ...rest } = event;
-
-  if (typeof type === 'string' && type.startsWith('VOICE:')) {
-    return formatVoiceEvent(ts, type, rest);
-  }
-
-  switch (type) {
-  case 'llm_call':
-    return formatLLMCall(ts, rest);
-  case 'message':
-    return formatMessage(ts, rest);
-  case 'tool_call':
-    return formatToolCall(ts, rest);
-  case 'workflow_started':
-  case 'workflow_completed':
-  case 'graph_started':
-  case 'graph_aborted':
-  case 'graph_completed':
-    return formatLifecycleEvent(ts, type, rest);
-  default:
-    return formatGenericEvent(ts, type, rest);
-  }
-}
-
-function formatVoiceEvent(ts: string, type: string, data: Record<string, unknown>): string {
-  const pairs = Object.entries(data)
-    .filter(([, v]) => v !== undefined && v !== null && v !== '')
-    .map(([k, v]) => {
-      if (typeof v === 'string') {
-        const clean = v.length > 200 ? v.slice(0, 200) + '…' : v;
-        return `${ k }="${ clean.replace(/\n/g, '\\n') }"`;
-      }
-      return `${ k }=${ v }`;
-    })
-    .join(' ');
-  return `[${ ts }] [${ type }] ${ pairs }\n`;
-}
-
-function formatLLMCall(ts: string, data: Record<string, unknown>): string {
-  const lines: string[] = [];
-  const direction = String(data.direction || 'unknown').toUpperCase();
-  lines.push(SEPARATOR);
-  lines.push(`[${ ts }] LLM ${ direction }`);
-  lines.push(SEPARATOR);
-
-  if (direction === 'REQUEST') {
-    if (data.model) lines.push(`Model:    ${ data.model }`);
-    if (data.provider) lines.push(`Provider: ${ data.provider }`);
-    if (data.nodeName) lines.push(`Node:     ${ data.nodeName }`);
-    if (data.maxTokens) lines.push(`Max Tokens: ${ data.maxTokens }`);
-    if (data.temperature !== undefined) lines.push(`Temperature: ${ data.temperature }`);
-    if (data.format) lines.push(`Format:   ${ data.format }`);
-
-    if (Array.isArray(data.tools) && data.tools.length > 0) {
-      const toolNames = data.tools.map((t: any) => t?.function?.name || t?.name || 'unknown');
-      lines.push(`Tools:    [${ toolNames.join(', ') }]`);
-    }
-
-    if (Array.isArray(data.messages)) {
-      lines.push('');
-      lines.push('Messages:');
-      for (const msg of data.messages) {
-        lines.push(THIN_SEP);
-        lines.push(`  [${ msg.role }]${ msg.name ? ` (${ msg.name })` : '' }`);
-        const content = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content, null, 2);
-        lines.push(indent(content, 4));
-      }
-    }
-  } else if (direction === 'RESPONSE') {
-    if (data.model) lines.push(`Model:         ${ data.model }`);
-    if (data.finishReason) lines.push(`Finish Reason: ${ data.finishReason }`);
-    if (data.tokensUsed) lines.push(`Tokens Used:   ${ data.tokensUsed }`);
-    if (data.promptTokens) lines.push(`  Prompt:      ${ data.promptTokens }`);
-    if (data.completionTokens) lines.push(`  Completion:  ${ data.completionTokens }`);
-    if (data.timeSpent) lines.push(`Time:          ${ data.timeSpent }ms`);
-
-    if (data.content !== undefined) {
-      lines.push('');
-      lines.push('Content:');
-      lines.push(indent(String(data.content), 2));
-    }
-
-    if (data.reasoning) {
-      lines.push('');
-      lines.push('Reasoning:');
-      lines.push(indent(String(data.reasoning), 2));
-    }
-
-    if (Array.isArray(data.toolCalls) && data.toolCalls.length > 0) {
-      lines.push('');
-      lines.push('Tool Calls:');
-      for (const tc of data.toolCalls) {
-        lines.push(`  - ${ tc.name }(${ JSON.stringify(tc.args, null, 2) })`);
-      }
-    }
-
-    if (data.error) {
-      lines.push('');
-      lines.push(`ERROR: ${ data.error }`);
-    }
-  } else {
-    for (const [k, v] of Object.entries(data)) {
-      if (k === 'direction') continue;
-      lines.push(`${ k }: ${ typeof v === 'string' ? v : JSON.stringify(v, null, 2) }`);
-    }
-  }
-
-  lines.push('');
-  return lines.join('\n');
-}
-
-function formatMessage(ts: string, data: Record<string, unknown>): string {
-  const lines: string[] = [];
-  lines.push(THIN_SEP);
-  lines.push(`[${ ts }] MESSAGE [${ data.role }]`);
-  lines.push(THIN_SEP);
-  lines.push(String(data.content));
-  lines.push('');
-  return lines.join('\n');
-}
-
-function formatToolCall(ts: string, data: Record<string, unknown>): string {
-  const lines: string[] = [];
-  lines.push(THIN_SEP);
-  lines.push(`[${ ts }] TOOL CALL: ${ data.toolName }`);
-  lines.push(THIN_SEP);
-  lines.push(`Args: ${ typeof data.args === 'string' ? data.args : JSON.stringify(data.args, null, 2) }`);
-  if (data.result !== undefined) {
-    lines.push(`Result: ${ typeof data.result === 'string' ? data.result : JSON.stringify(data.result, null, 2) }`);
-  }
-  if (data.error) {
-    lines.push(`Error: ${ data.error }`);
-  }
-  lines.push('');
-  return lines.join('\n');
-}
-
-function formatLifecycleEvent(ts: string, type: string, data: Record<string, unknown>): string {
-  const lines: string[] = [];
-  const label = type.replace(/_/g, ' ').toUpperCase();
-  lines.push(SEPARATOR);
-  lines.push(`[${ ts }] ${ label }`);
-  lines.push(SEPARATOR);
-  for (const [k, v] of Object.entries(data)) {
-    lines.push(`${ k }: ${ typeof v === 'string' ? v : JSON.stringify(v, null, 2) }`);
-  }
-  lines.push('');
-  return lines.join('\n');
-}
-
-function formatGenericEvent(ts: string, type: string, data: Record<string, unknown>): string {
-  const lines: string[] = [];
-  lines.push(THIN_SEP);
-  lines.push(`[${ ts }] ${ type.toUpperCase() }`);
-  lines.push(THIN_SEP);
-  for (const [k, v] of Object.entries(data)) {
-    lines.push(`${ k }: ${ typeof v === 'string' ? v : JSON.stringify(v, null, 2) }`);
-  }
-  lines.push('');
-  return lines.join('\n');
-}
-
-function indent(text: string, spaces: number): string {
-  const pad = ' '.repeat(spaces);
-  return text.split('\n').map(line => pad + line).join('\n');
+/** Where conversation events are exported as training logs (conv_<id>.jsonl) when the user turned that on. */
+export interface TrainingLogExportPort {
+  /** Exports one event if the Training logs switch is on; never blocks or throws. */
+  write(conversationId: string, event: ConversationEvent): boolean;
+  /** The conversation ended or was deleted; its next prompt is exported in full. */
+  forgetConversation(conversationId: string): void;
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -397,15 +208,7 @@ export class TopicLog {
 
 class SullaLogger extends EventEmitter {
   private readonly chatStallTraceRecorder: ChatStallTraceRecorder;
-  private readonly diagnosticAppendQueue: OrderedDiagnosticAppendQueue;
-  private readonly agentTranscriptRuntime: AgentTranscriptRuntimePort | null;
   private readonly toolCallLogWriter: ToolCallLogWriter;
-  private readonly dir:            string;
-  private readonly indexPath:      string;
-  private readonly indexJsonlPath: string;
-  /** Maps conversationId to the channel-qualified path until that conversation ends. */
-  private readonly filePaths = new Map<string, string>();
-  private readonly jsonlPaths = new Map<string, string>();
   // ── Activity throttle: track last DB update per conversationId ──
   private lastActivityUpdate = new Map<string, number>();
   private static readonly ACTIVITY_THROTTLE_MS = 30_000; // 30 seconds
@@ -416,38 +219,24 @@ class SullaLogger extends EventEmitter {
   // ── Topic log cache (static, shared across all callers) ──
   private static topics = new Map<string, TopicLog>();
 
+  /**
+   * @param transcript   The Postgres transcript (the only conversation history).
+   * @param trainingLogs The optional conv_<id>.jsonl export; it follows the
+   *                     Training logs preference itself.
+   */
   constructor(
-    private readonly eventAppender: ConversationEventAppender = new FileConversationEventAppender(),
-    transcriptRuntime: AgentTranscriptRuntimePort | null = null,
+    private readonly transcript: AgentTranscriptRuntimePort | null = null,
+    private readonly trainingLogs: TrainingLogExportPort | null = null,
   ) {
     super();
     this.setMaxListeners(20);
-    this.dir = resolveSullaLogsDir();
-    this.agentTranscriptRuntime = transcriptRuntime;
     this.toolCallLogWriter = new ToolCallLogWriter(
-      (id, event) => this.log(id, event), id => this.resolveJsonlPath(id),
+      (id, event) => this.log(id, event),
       (name, args) => redactToolArgs(name.replace(/^mcp__.*?__|^[^/]+\//, ''), args),
-      // `start()` primes the association before tools run. A resumed thread
-      // resolves its history mapping in the background on a cache miss, so
-      // Postgres latency never blocks tool-result logging.
-      id => ConversationHistoryModel.getFileAssociations(id));
-    this.indexPath = path.join(this.dir, 'index.log');
-    this.indexJsonlPath = path.join(this.dir, 'index.jsonl');
-    this.diagnosticAppendQueue = new OrderedDiagnosticAppendQueue(
-      this.eventAppender,
-      () => mkdir(this.dir, { recursive: true }).then(() => undefined),
-      err => globalThis.console.error('[SullaLogger] Failed to write chat stall trace:', err),
     );
     this.chatStallTraceRecorder = new ChatStallTraceRecorder({
-      write: (threadId, event) => {
-        // UI-originated records must resolve to the same channel-qualified file
-        // as graph events, not create a parallel diagnostics sink.
-        return this.appendDiagnosticOnly(threadId, event);
-      },
+      write: (threadId, event) => this.recordDiagnostic(threadId, event),
     });
-    // Keep lazy construction free of synchronous disk I/O: a first Stop may
-    // construct this logger on its cancellation path. Each writer ensures its
-    // directory at the appropriate synchronous or asynchronous boundary.
   }
 
   // ── Topic logging ────────────────────────────────────────────────────────
@@ -469,84 +258,53 @@ class SullaLogger extends EventEmitter {
 
   // ── Conversation logging ─────────────────────────────────────────────────
 
-  private ensureDir(): void {
-    fs.mkdirSync(this.dir, { recursive: true });
+  /**
+   * Ephemeral subconscious conversations (memory-recall, observation
+   * writer/recall, summarizer, tool-result digester) use a `subconscious_*`
+   * threadId (see GraphRegistry). They are internal machinery, not user-facing
+   * chats: they keep their transcript but never enter conversation history.
+   */
+  private static isSubconscious(conversationId: string): boolean {
+    return typeof conversationId === 'string' && conversationId.startsWith('subconscious_');
   }
 
-  private resolveFilePath(conversationId: string, channel?: string): string {
-    const cached = this.filePaths.get(conversationId);
-    if (cached) return cached;
-    const safeId = conversationId.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 200);
-    let filename: string;
-    if (channel) {
-      const safeChannel = channel.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 100);
-      filename = `${ safeChannel }_${ safeId }.log`;
-    } else {
-      filename = `conv_${ safeId }.log`;
+  /** Writes one event to the Postgres transcript and, when switched on, the training export. */
+  private persist(conversationId: string, event: ConversationEvent): boolean {
+    const accepted = this.transcript?.accept(conversationId, event) ?? false;
+    try {
+      this.trainingLogs?.write(conversationId, event);
+    } catch (err) {
+      globalThis.console.error('[SullaLogger] Training log export failed:', err);
     }
-    const filePath = path.join(this.dir, filename);
-    this.filePaths.set(conversationId, filePath);
-    return filePath;
-  }
-
-  private resolveJsonlPath(conversationId: string): string {
-    const cached = this.jsonlPaths.get(conversationId);
-    if (cached) return cached;
-    const safeId = conversationId.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 200);
-    const filePath = path.join(this.dir, `conv_${ safeId }.jsonl`);
-    this.jsonlPaths.set(conversationId, filePath);
-    return filePath;
+    return accepted;
   }
 
   /**
-   * Append payload-free diagnostics without publishing conversation activity.
+   * Persist payload-free diagnostics without publishing conversation activity.
    * Stall telemetry must not emit normal `event` listeners or bump
    * ConversationHistory activity, either of which could alter UI/run state.
+   * The event is stored unchanged (the stall-trace projector reads it as is).
    */
-  private appendDiagnosticOnly(conversationId: string, event: ConversationEvent): boolean {
+  private recordDiagnostic(conversationId: string, event: ConversationEvent): boolean {
     if (event.type !== 'chat_stall_trace') return false;
     try {
-      const filePath = this.resolveFilePath(conversationId, 'sulla-desktop');
-      const jsonlPath = this.resolveJsonlPath(conversationId);
-      // Format and freeze both rows before enqueueing; later state mutation or
-      // event-object reuse cannot alter what the asynchronous writer persists.
-      return this.diagnosticAppendQueue.enqueue([
-        { filePath, contents: formatEvent(event) },
-        { filePath: jsonlPath, contents: JSON.stringify(event) + '\n' },
-      ], () => this.agentTranscriptRuntime?.notify(conversationId, jsonlPath));
+      return this.persist(conversationId, event);
     } catch (err) {
       globalThis.console.error('[SullaLogger] Failed to write chat stall trace:', err);
       return false;
     }
   }
 
-  /** Start a new conversation — writes an entry to the index. */
+  /** Start a new conversation — records it in conversation history. */
   start(meta: ConversationMeta, graphOrigin?: GraphHistoryOrigin): void {
-    const logFile = this.resolveJsonlPath(meta.id);
-    // Subconscious agents (memory-recall, V7 memory writer, summarizer,
-    // tool-result digester) run as ephemeral `subconscious_*` conversations.
-    // Keep them out of the history UI/index, but retain their transcript.
-    if (isSubconsciousConversationId(meta.id)) {
-      try {
-        this.ensureDir();
-        fs.closeSync(fs.openSync(logFile, 'a'));
-        this.toolCallLogWriter.associate(meta.id, logFile);
-        this.agentTranscriptRuntime?.notify(meta.id, logFile);
-      } catch (err) {
-        globalThis.console.error('[SullaLogger] Failed to initialize subconscious transcript:', err);
-      }
-      return;
-    }
+    // Subconscious agents keep their transcript (log()) but stay out of the
+    // history UI.
+    if (SullaLogger.isSubconscious(meta.id)) return;
     try {
-      this.ensureDir();
-      this.resolveFilePath(meta.id, meta.channel);
-      fs.appendFileSync(this.indexPath, formatMeta(meta), 'utf-8');
-      fs.appendFileSync(this.indexJsonlPath, JSON.stringify(meta) + '\n', 'utf-8');
-      fs.closeSync(fs.openSync(logFile, 'a'));
-      this.toolCallLogWriter.associate(meta.id, logFile);
       this.emit('conversation', { kind: 'start', meta });
 
-      // Record to conversation history DB (fire-and-forget)
+      // Record to conversation history DB (fire-and-forget). There is no
+      // per-conversation log file: the transcript lives in Postgres.
       ConversationHistoryModel.recordConversation({
         graphOrigin,
         id:         meta.id,
@@ -556,21 +314,16 @@ class SullaLogger extends EventEmitter {
         channel_id: meta.channel,
         agent_id:   meta.agentId,
         status:     'active',
-        log_file:   logFile,
       }).catch(err => globalThis.console.error('[SullaLogger] Failed to record conversation to history:', err));
-      this.agentTranscriptRuntime?.notify(meta.id, logFile);
     } catch (err) {
       // Use globalThis.console to avoid circular reference
-      globalThis.console.error('[SullaLogger] Failed to write index entry:', err);
+      globalThis.console.error('[SullaLogger] Failed to start conversation:', err);
     }
   }
 
-  /** Update a conversation's index entry (e.g. on completion). */
+  /** Update a conversation (e.g. on completion). */
   update(meta: Partial<ConversationMeta> & { id: string }): void {
     try {
-      this.ensureDir();
-      fs.appendFileSync(this.indexPath, formatMeta(meta as any), 'utf-8');
-      fs.appendFileSync(this.indexJsonlPath, JSON.stringify({ ...meta, _update: true }) + '\n', 'utf-8');
       this.emit('conversation', { kind: 'update', meta });
 
       // If status indicates completion, close in history DB
@@ -579,22 +332,15 @@ class SullaLogger extends EventEmitter {
           .catch(err => globalThis.console.error('[SullaLogger] Failed to close conversation in history:', err));
       }
     } catch (err) {
-      globalThis.console.error('[SullaLogger] Failed to update index:', err);
+      globalThis.console.error('[SullaLogger] Failed to update conversation:', err);
     }
   }
 
-  /** Append an event to a conversation's event log. */
+  /** Append an event to a conversation's transcript. True once the transcript writer accepted it. */
   log(conversationId: string, event: ConversationEvent): boolean {
-    const isSubconscious = isSubconsciousConversationId(conversationId);
+    const isSubconscious = SullaLogger.isSubconscious(conversationId);
     try {
-      this.ensureDir();
-      const jsonlPath = this.resolveJsonlPath(conversationId);
-      if (!isSubconscious) {
-        const filePath = this.resolveFilePath(conversationId);
-        this.eventAppender.append(filePath, formatEvent(event));
-      }
-      this.eventAppender.append(jsonlPath, JSON.stringify(event) + '\n');
-      this.agentTranscriptRuntime?.notify(conversationId, jsonlPath);
+      const accepted = this.persist(conversationId, event);
       if (!isSubconscious) this.emit('event', { conversationId, event });
 
       // Throttled activity update to history DB (max once per 30s per conversation)
@@ -607,7 +353,7 @@ class SullaLogger extends EventEmitter {
             .catch(err => globalThis.console.error('[SullaLogger] Failed to update activity in history:', err));
         }
       }
-      return true;
+      return accepted;
     } catch (err) {
       globalThis.console.error('[SullaLogger] Failed to write event:', err);
       return false;
@@ -645,8 +391,6 @@ class SullaLogger extends EventEmitter {
       ...(error ? { error } : {}),
     });
     this.lastActivityUpdate.delete(conversationId);
-    this.filePaths.delete(conversationId);
-    this.jsonlPaths.delete(conversationId);
   }
 
   logNodeEvent(conversationId: string, type: string, nodeId: string, nodeLabel: string, data?: Record<string, unknown>): void {
@@ -696,8 +440,6 @@ class SullaLogger extends EventEmitter {
       ...data,
     });
     this.lastActivityUpdate.delete(conversationId);
-    this.filePaths.delete(conversationId);
-    this.jsonlPaths.delete(conversationId);
   }
 
   logMessage(
@@ -735,23 +477,30 @@ class SullaLogger extends EventEmitter {
     });
   }
 
-  logToolCall(conversationId: string, toolName: string, args: unknown, result?: unknown, toolCallId?: string): Promise<boolean> { return this.toolCallLogWriter.write(conversationId, toolName, args, result, toolCallId) }
-
-  async backfillAgentTranscripts(days = 30): Promise<{ files: number; lines: number; inserted: number; skipped: number; malformed: number; errors: number }> {
-    if (!this.agentTranscriptRuntime) throw new Error('Agent transcript runtime is not available');
-    return this.agentTranscriptRuntime.backfill(days);
+  logToolCall(conversationId: string, toolName: string, args: unknown, result?: unknown, toolCallId?: string): Promise<boolean> {
+    return Promise.resolve(this.toolCallLogWriter.write(conversationId, toolName, args, result, toolCallId));
   }
 
-  async drainTranscriptBeforeDelete(threadId: string, logFile: string, waitMs = 2000): Promise<void> {
-    await this.agentTranscriptRuntime?.drainBeforeDelete(threadId, logFile, waitMs);
+  /** One-time import of conv_*.jsonl transcripts written by older installs (meta/backfill_agent_transcripts). */
+  async backfillAgentTranscripts(days = 30): Promise<LegacyTranscriptImportCounts> {
+    if (!this.transcript) throw new Error('Agent transcript runtime is not available');
+    return this.transcript.backfill(days);
   }
 
-  forgetTranscriptAssociation(conversationId: string): void {
-    this.toolCallLogWriter.disassociate(conversationId);
-    this.agentTranscriptRuntime?.cancel(conversationId);
+  /**
+   * Before a conversation's history row is deleted: save every transcript
+   * row still waiting for that thread (its spool is deleted once saved) and
+   * drop its prompt state. Never deletes or touches any training-log file.
+   * Returns false when Postgres could not confirm within the budget; the
+   * spool then stays and is replayed later.
+   */
+  async flushTranscript(threadId: string, waitMs = 2000): Promise<boolean> {
+    this.transcript?.forgetPromptState(threadId);
+    this.trainingLogs?.forgetConversation(threadId);
+    return this.transcript ? this.transcript.flushThread(threadId, waitMs) : true;
   }
 
-  /** Persist only allowlisted, payload-free chat diagnostics in the existing thread log. */
+  /** Persist only allowlisted, payload-free chat diagnostics in the thread's transcript. */
   recordChatStallTrace(input: ChatStallTraceInput, resolvedRunId?: unknown): ChatStallTraceResult {
     return this.chatStallTraceRecorder.record(input, resolvedRunId);
   }
@@ -773,7 +522,8 @@ let instance: SullaLogger | null = null;
 export function getSullaLogger(): SullaLogger {
   if (!instance) {
     const runtime = new AgentTranscriptRuntime(resolveSullaLogsDir());
-    instance = new SullaLogger(new FileConversationEventAppender(), runtime);
+    runtime.start();
+    instance = new SullaLogger(runtime, new TrainingLogExportWriterFactory().create());
   }
   return instance;
 }

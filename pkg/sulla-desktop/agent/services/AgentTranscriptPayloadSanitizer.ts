@@ -14,9 +14,35 @@ export interface SanitizedTranscriptLine {
   originalBytes: number;
 }
 
-/** Removes bulky binary/output strings and bounds each stored transcript representation. */
+export interface MediaOmissionResult {
+  value: unknown;
+  omitted: boolean;
+}
+
+/**
+ * Removes bulky binary/output strings from transcript events.
+ *
+ * `omitMedia` is the direct-writer path: it keeps every event in full and only
+ * replaces inline media (data: URIs and long raw base64 blobs) with a short
+ * marker, so Postgres holds the complete prompt and tool results. The capped
+ * `sanitizeEvent` path is kept for the one-time legacy JSONL importer only.
+ */
 export class AgentTranscriptPayloadSanitizer {
+  /** Strings shorter than this are never checked for raw base64 media. */
+  static readonly RAW_BASE64_MIN_BYTES = 24 * 1024;
+
   constructor(private readonly maxBytes = 32 * 1024) {}
+
+  /**
+   * Returns the event with inline media omitted and nothing else changed.
+   * Unchanged branches keep their original references, so the common case
+   * (no media) costs one walk and no copies.
+   */
+  omitMedia(value: unknown): MediaOmissionResult {
+    let omitted = false;
+    const result = this.omitMediaValue(value, () => { omitted = true });
+    return { value: result, omitted };
+  }
 
   sanitizeEvent(value: unknown): SanitizedTranscriptPayload {
     let source: string;
@@ -70,18 +96,10 @@ export class AgentTranscriptPayloadSanitizer {
   private clean(value: unknown, onTruncate: () => void): unknown {
     if (typeof value === 'string') {
       const byteSize = Buffer.byteLength(value, 'utf8');
-      if (/^data:[^,]*;base64,/i.test(value)) {
+      const marker = this.mediaMarker(value, byteSize > this.maxBytes * 3 / 4);
+      if (marker !== null) {
         onTruncate();
-        const encodedPayload = value.slice(value.indexOf(',') + 1);
-        const padding = encodedPayload.endsWith('==') ? 2 : encodedPayload.endsWith('=') ? 1 : 0;
-        const originalPayloadBytes = Math.max(0, Math.floor(encodedPayload.length * 3 / 4) - padding);
-        const mimeType = value.slice('data:'.length, value.indexOf(';')).toLowerCase();
-        const label = mimeType.startsWith('image/') ? 'image' : 'media';
-        return `[${ label } omitted; original_byte_size=${ originalPayloadBytes }]`;
-      }
-      if (byteSize > this.maxBytes * 3 / 4 && this.isLikelyBase64Payload(value)) {
-        onTruncate();
-        return `[base64 payload omitted; original_byte_size=${ byteSize }]`;
+        return marker;
       }
       if (byteSize > this.maxBytes * 3 / 4) {
         onTruncate();
@@ -98,6 +116,55 @@ export class AgentTranscriptPayloadSanitizer {
       return output;
     }
     return value;
+  }
+
+  private omitMediaValue(value: unknown, onOmit: () => void): unknown {
+    if (typeof value === 'string') {
+      const marker = this.mediaMarker(value, Buffer.byteLength(value, 'utf8') >= AgentTranscriptPayloadSanitizer.RAW_BASE64_MIN_BYTES);
+      if (marker === null) return value;
+      onOmit();
+      return marker;
+    }
+    if (Array.isArray(value)) {
+      let copy: unknown[] | null = null;
+      for (let index = 0; index < value.length; index += 1) {
+        const item = this.omitMediaValue(value[index], onOmit);
+        if (item !== value[index] && !copy) copy = value.slice(0, index);
+        if (copy) copy.push(item);
+      }
+      return copy ?? value;
+    }
+    if (value && typeof value === 'object') {
+      const entries = Object.entries(value);
+      let copy: Record<string, unknown> | null = null;
+      for (let index = 0; index < entries.length; index += 1) {
+        const [key, item] = entries[index];
+        const cleaned = this.omitMediaValue(item, onOmit);
+        if (cleaned !== item && !copy) {
+          copy = {};
+          for (let prior = 0; prior < index; prior += 1) copy[entries[prior][0]] = entries[prior][1];
+        }
+        if (copy) copy[key] = cleaned;
+      }
+      return copy ?? value;
+    }
+    return value;
+  }
+
+  /** The replacement marker for an inline media string, or null when it is not media. */
+  private mediaMarker(value: string, checkRawBase64: boolean): string | null {
+    if (/^data:[^,]*;base64,/i.test(value)) {
+      const encodedPayload = value.slice(value.indexOf(',') + 1);
+      const padding = encodedPayload.endsWith('==') ? 2 : encodedPayload.endsWith('=') ? 1 : 0;
+      const originalPayloadBytes = Math.max(0, Math.floor(encodedPayload.length * 3 / 4) - padding);
+      const mimeType = value.slice('data:'.length, value.indexOf(';')).toLowerCase();
+      const label = mimeType.startsWith('image/') ? 'image' : 'media';
+      return `[${ label } omitted; original_byte_size=${ originalPayloadBytes }]`;
+    }
+    if (checkRawBase64 && this.isLikelyBase64Payload(value)) {
+      return `[base64 payload omitted; original_byte_size=${ Buffer.byteLength(value, 'utf8') }]`;
+    }
+    return null;
   }
 
   private isLikelyBase64Payload(value: string): boolean {
