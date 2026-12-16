@@ -13,6 +13,7 @@ import { AgentTranscriptIngestor } from './AgentTranscriptIngestor';
 import { RepositoryTranscriptJobTaskLookup, type TranscriptLogger } from './AgentTranscriptJobTaskLookup';
 import { AgentTranscriptPayloadSanitizer } from './AgentTranscriptPayloadSanitizer';
 import { AgentTranscriptRecordEncoder } from './AgentTranscriptRecordEncoder';
+import { AgentTranscriptRetentionService } from './AgentTranscriptRetentionService';
 import { AgentTranscriptSpool } from './AgentTranscriptSpool';
 import { AgentTranscriptStoragePolicy } from './AgentTranscriptStoragePolicy';
 import { AgentTranscriptWalletSeal, type SealedTranscriptEvent } from './AgentTranscriptWalletSeal';
@@ -44,12 +45,12 @@ export interface AgentTranscriptRuntimePort extends TranscriptEventSeal {
  * Builds and starts the Postgres transcript: the direct writer with its
  * write-ahead spool, and the one-time importer for older installs' files.
  *
- * Retention: rows are no longer aged out (decided by the epic manager,
- * 2026-12-15, because Postgres is now the only conversation history and the
- * prompt is stored once per change). The disk-critical guard still pauses
- * inserts; paused rows wait in the spool. Undo: construct
- * AgentTranscriptRetentionService here and run it on
- * storagePolicy.retentionIntervalMs, as before.
+ * Retention (Jonathon, 2026-12-15: "put the seven day history trim back"):
+ * a rolling trim keeps the last 7 days by event time (3 days when the VM
+ * disk is low) and deletes older rows in short batches on
+ * storagePolicy.retentionIntervalMs. There is no byte cap. The trim only
+ * deletes committed Postgres rows; it never touches the spool or the
+ * training logs, and it never takes the lock that would pause inserts.
  */
 export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
   /** File holding wallet tool-call ids (ids only) so the seal holds across restarts. */
@@ -71,6 +72,11 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
   private readonly walletSeal: AgentTranscriptWalletSeal;
   private readonly writer: AgentTranscriptDirectWriter;
   private readonly importer: LegacyTranscriptImporter;
+  private readonly diskSpaceGuard: AgentTranscriptDiskSpaceGuard;
+  private readonly retention: AgentTranscriptRetentionService;
+  private readonly retentionIntervalMs: number;
+  private retentionTimer: ReturnType<typeof setInterval> | null = null;
+  private retentionRunning = false;
   private removeAvailabilityListener: (() => void) | null = null;
   private importRunning = false;
 
@@ -83,6 +89,9 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
     const repository = new AgentTranscriptRepository(postgresClient);
     const storagePolicy = AgentTranscriptStoragePolicy.fromEnvironment();
     const diskSpaceGuard = new AgentTranscriptDiskSpaceGuard(new PostgresVolumeFreeSpaceProbe(), storagePolicy, logger, clock);
+    this.diskSpaceGuard = diskSpaceGuard;
+    this.retention = new AgentTranscriptRetentionService(repository, storagePolicy, logger);
+    this.retentionIntervalMs = storagePolicy.retentionIntervalMs;
     const spool = new AgentTranscriptSpool(logsDir);
     this.walletCallIds = new WalletCallIdRegistry(
       new FileWalletCallIdStore(path.join(logsDir, AgentTranscriptSpool.folderName, AgentTranscriptRuntime.walletCallIdFileName)),
@@ -140,6 +149,10 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
       error => this.logger.warn(`[AgentTranscriptRuntime] Could not record the legacy import cutover (${ this.errorName(error) })`),
     );
     this.removeAvailabilityListener = this.availability.onAvailable(() => this.importLegacyOnce());
+    if (!this.retentionTimer) {
+      this.retentionTimer = setInterval(() => { void this.runRetentionSweep() }, this.retentionIntervalMs);
+      this.retentionTimer.unref?.();
+    }
   }
 
   seal(threadId: string, event: Record<string, unknown>): SealedTranscriptEvent {
@@ -165,7 +178,22 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
   dispose(): void {
     this.removeAvailabilityListener?.();
     this.removeAvailabilityListener = null;
+    if (this.retentionTimer) clearInterval(this.retentionTimer);
+    this.retentionTimer = null;
     this.writer.dispose();
+  }
+
+  /** One rolling-trim pass: 7 days by event time, 3 days when the VM disk is low. */
+  private async runRetentionSweep(): Promise<void> {
+    if (this.retentionRunning || !this.availability.isConnected()) return;
+    this.retentionRunning = true;
+    try {
+      await this.retention.runOnce(await this.diskSpaceGuard.observe());
+    } catch (error) {
+      this.logger.error(`[AgentTranscriptRuntime] Transcript retention sweep failed (${ this.errorName(error) })`);
+    } finally {
+      this.retentionRunning = false;
+    }
   }
 
   private importLegacyOnce(): void {
