@@ -48,9 +48,9 @@ const DEFAULT_DEPENDENCIES: SearchConversationLogsDependencies = {
 
 function isThreadScopedLogFile(name: string): boolean {
   if (GLOBAL_LOG_FILES.has(name)) return false;
-  return ConversationDiagnosticLogPath.isDiagnosticFilename(name)
-    || ConversationDiagnosticLogPath.isLegacyDiagnosticFilename(name)
-    || /^conv_[A-Za-z0-9._-]{1,200}\.jsonl$/.test(name);
+  // Conversation logs have no retention or naming contract, so any non-global
+  // .log/.jsonl file in the logs directory is a recency-search candidate.
+  return name.endsWith('.log') || name.endsWith('.jsonl');
 }
 
 class ConversationLogFileReader {
