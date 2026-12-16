@@ -865,7 +865,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     if (options.state) {
       try {
         const host = getMCPServerHost();
-        mcpSession = bindCodexMcpSession(host, options.state, null, currentAgentContainerRuntime());
+        // No explicit binding: the session factory reads the ambient runtime itself and guards its ownership.
+        mcpSession = bindCodexMcpSession(host, options.state, null, undefined);
         if (mcpSession) log.log(`[CodexService] MCP session minted — url=${ mcpSession.url }`);
       } catch (err) {
         log.log(`[CodexService] MCP session setup failed, continuing without sulla-native tools: ${ (err as Error)?.message ?? err }`);

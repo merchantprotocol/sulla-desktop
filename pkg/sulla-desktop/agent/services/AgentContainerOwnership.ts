@@ -41,13 +41,14 @@ export const agentContainerOwnerStamp = new AgentContainerOwnerStamp();
 /**
  * Fail-closed check that a container runtime belongs to the graph state that wants to use it.
  * Accepts the runtime's own thread, or a child graph whose stamped owner (or, for subconscious
- * graphs, parentConversationId) is that thread. A state or binding with no threadId at all is let
- * through for compatibility with pre-binding callers; that bypass is logged so it stays visible.
+ * graphs only, parentConversationId) is that thread. A state or binding with no threadId at all is let
+ * through for compatibility with pre-binding callers; that bypass is logged at warn so it stays visible.
  */
 export class AgentContainerOwnershipGuard {
+  static readonly SUBCONSCIOUS_THREAD_PREFIX = 'subconscious_';
   constructor(
     private readonly onMismatch: (error: AgentContainerOwnershipError) => void = error => console.error(`[AgentContainerIsolation] ${ error.message }`),
-    private readonly onUnverifiable: (message: string) => void = message => console.debug(`[AgentContainerIsolation] ${ message }`),
+    private readonly onUnverifiable: (message: string) => void = message => console.warn(`[AgentContainerIsolation] ${ message }`),
   ) {}
   assertOwns(state: BaseThreadState | undefined, runtime: AgentContainerRuntimeBinding | undefined): void {
     if (!state || !runtime) return;
@@ -59,7 +60,8 @@ export class AgentContainerOwnershipGuard {
     }
     if (stateThreadId === runtime.threadId) return;
     if (this.text(meta.containerOwnerThreadId) === runtime.threadId) return;
-    if (this.text(meta.parentConversationId) === runtime.threadId) return;
+    // Unstamped legacy subconscious graphs only; any other child must carry the owner stamp.
+    if (stateThreadId.startsWith(AgentContainerOwnershipGuard.SUBCONSCIOUS_THREAD_PREFIX) && this.text(meta.parentConversationId) === runtime.threadId) return;
     const error = new AgentContainerOwnershipError({ stateThreadId, runtimeThreadId: runtime.threadId, runtimeJobId: runtime.jobId, podId: runtime.podId });
     try { this.onMismatch(error) } catch { /* logging must never mask the refusal */ }
     throw error;

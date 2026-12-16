@@ -86,6 +86,14 @@ describe('cross-conversation container isolation', () => {
     expect(minter.refusals).not.toHaveBeenCalled();
   });
 
+  // risk: tenant isolation. Only legacy subconscious graphs may vouch for themselves with parentConversationId.
+  it('refuses a non-subconscious state that claims the runtime\'s conversation only through parentConversationId', () => {
+    const minter = new ChatAIdentityMinter();
+    const claimed = { metadata: { threadId: 'thread-job-M', parentConversationId: 'thread-A' } } as any;
+    expect(() => minter.mint(claimed)).toThrow(AgentContainerOwnershipError);
+    expect(minter.refusals).toHaveBeenCalledTimes(1);
+  });
+
   // risk: workflows break. Playbook sub-agents (and their ExecWorker sessions) run inside the chat's container.
   it('mints identity for a workflow sub-agent stamped with the runtime\'s conversation as owner', () => {
     const minter = new ChatAIdentityMinter();
