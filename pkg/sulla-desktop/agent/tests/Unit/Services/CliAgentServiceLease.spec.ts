@@ -159,7 +159,7 @@ describe('CliAgentService container CLI lease lifecycle', () => {
     const service = createCursorAgentService('auto');
     await expect(service.chatStream(
       [{ role: 'user', content: 'Run tool' }],
-      {},
+      { onToken: vi.fn() },
       { conversationId: 'conv-lease-reject', state: makeState() },
     )).rejects.toThrow('lease store offline');
 

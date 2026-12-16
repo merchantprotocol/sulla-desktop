@@ -189,6 +189,8 @@ describe('Antigravity CLI turns', () => {
     expect(onToken.mock.calls).toEqual([['Hello'], [' world']]);
     expect(mocks.setSession).toHaveBeenCalledWith('antigravity_session:chat-1', 'agy-session');
 
+    // The durable store is authoritative; mirror what the first turn saved.
+    mocks.getSession.mockResolvedValueOnce('agy-session');
     queueProcess([{ event: 'result', result: { status: 'SUCCESS', response: 'Still here' } }]);
     const second = await desktopChatTurn(() => service.chatStream([{ role: 'user', content: 'Continue' }], { onToken }, { state }));
 
