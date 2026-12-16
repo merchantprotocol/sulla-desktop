@@ -4,12 +4,14 @@
 
 import type { AgentContainerInventoryItem, AgentWorkspaceGitStateReading } from './AgentContainerPruneTypes';
 import type { AgentWorkspaceDirectoryPort } from './GuestConversationWorkspaceRemover';
+import type { StoppedAgentContainerGitState, StoppedAgentContainerGitStatePort } from './StoppedAgentContainerGitStateProbe';
 
 /** Why a container must be kept: proven unpushed/dirty work, or git state that cannot be proven clean. */
 export type AgentContainerGitSafetyKeepReason = 'unpushed-work' | 'git-state-unknown';
 
 export type AgentContainerGitSafetyVerdict =
-  | { safe: true }
+  /** `proof` says how the clean state was proven (receipt or offline probe); logged with the removal. */
+  | { safe: true; proof?: string }
   | { safe: false; reason: AgentContainerGitSafetyKeepReason; message: string };
 
 /** What AgentContainerRemover asks right before `docker rm -v`. */
@@ -19,6 +21,12 @@ export interface AgentContainerGitSafetyPort {
 
 export interface AgentContainerGitSafetyGateDependencies {
   directories: Pick<AgentWorkspaceDirectoryPort, 'readGitStates'>;
+  /**
+   * Offline proof for a STOPPED container whose receipt cannot prove it clean
+   * (missing, errored, stale, or written for another generation). Absent =
+   * such containers stay unknown and are kept.
+   */
+  stoppedProbe?: StoppedAgentContainerGitStatePort;
 }
 
 /**
@@ -31,12 +39,36 @@ export interface AgentContainerGitSafetyGateDependencies {
  *   by a newer one and counts as unknown);
  * - it was written during this container's current run (checkedAt >= StartedAt);
  * - every repo has 0 dirty files and 0 unpushed commits.
+ * A receipt that proves unpushed work always keeps the container. When the
+ * receipt cannot prove anything and the container is stopped, the offline
+ * stopped-container probe (docker diff, anonymous volumes, sandboxed git) is
+ * asked instead; only its proven-clean answer allows removal.
  * Anything else keeps the container.
  */
 export class AgentContainerGitSafetyGate implements AgentContainerGitSafetyPort {
   constructor(private readonly dependencies: AgentContainerGitSafetyGateDependencies) {}
 
   async check(container: AgentContainerInventoryItem): Promise<AgentContainerGitSafetyVerdict> {
+    const verdict = await this.checkReceipt(container);
+    if (verdict.safe || verdict.reason !== 'git-state-unknown') return verdict;
+    const probe = this.dependencies.stoppedProbe;
+    if (!probe || container.running) return verdict;
+    let offline: StoppedAgentContainerGitState;
+    try {
+      offline = await probe.probe(container);
+    } catch (error) {
+      return { ...verdict, message: `${ verdict.message }; offline probe failed: ${ String(error) }` };
+    }
+    if (offline.state === 'clean') return { safe: true, proof: `offline probe: ${ offline.detail }` };
+    if (offline.state === 'unpushed-work') {
+      return { safe: false, reason: 'unpushed-work', message: `agent container ${ container.name } (job ${ container.labels['com.sulla.job-id'] ?? 'unknown' }) has unpushed work (offline probe): ${ offline.detail }` };
+    }
+
+    return { ...verdict, message: `${ verdict.message }; offline probe: ${ offline.detail }` };
+  }
+
+  /** The receipt-only proof written at task close by AgentWorkspaceGitStateRecorder. */
+  private async checkReceipt(container: AgentContainerInventoryItem): Promise<AgentContainerGitSafetyVerdict> {
     const hash = container.persistenceHash;
     const jobId = container.labels['com.sulla.job-id'];
     if (!hash) return this.unknown(container, 'container has no conversation workspace hash');
@@ -59,7 +91,7 @@ export class AgentContainerGitSafetyGate implements AgentContainerGitSafetyPort 
       return this.unknown(container, `receipt checkedAt ${ gitState.checkedAt } is older than the container start ${ container.startedAt }`);
     }
     const unsafeRepos = gitState.repos.filter(repo => !(repo.dirtyFiles === 0 && repo.unpushedCommits === 0));
-    if (!unsafeRepos.length) return { safe: true };
+    if (!unsafeRepos.length) return { safe: true, proof: `receipt: ${ gitState.repos.length } repositories clean` };
     const details = unsafeRepos
       .map(repo => `${ repo.path } branch ${ repo.branch ?? '(detached)' } ${ repo.unpushedCommits } unpushed commits, ${ repo.dirtyFiles } dirty files`)
       .join('; ');

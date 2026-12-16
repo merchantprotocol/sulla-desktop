@@ -50,6 +50,7 @@ import { AgentWorkspaceSweeper } from './AgentWorkspaceSweeper';
 import { AgentWorkspaceTaskThreadRepository, type AgentWorkspaceTaskThreadPort } from './repositories/AgentWorkspaceTaskThreadRepository';
 import { GuestConversationWorkspaceRemover, type GuestScriptRunnerPort } from './GuestConversationWorkspaceRemover';
 import { SettingsDrivenAgentContainerPruner, type AgentContainerPruneSettingsPort } from './SettingsDrivenAgentContainerPruner';
+import { StoppedAgentContainerGitStateProbe } from './StoppedAgentContainerGitStateProbe';
 import { AgentDependencyReclaimRuntimeFactory } from '@pkg/main/agentContainerLifecycle/AgentDependencyReclaimRuntimeFactory';
 import { AgentWorkspaceRemovalGateRegistry } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
 import { AgentContainerLifecyclePolicy } from './AgentContainerLifecyclePolicy';
@@ -62,7 +63,7 @@ export class AgentContainerPruneRuntimeFactory {
     private readonly userDataPath: string = Electron.app.getPath('userData'),
     private readonly environment: NodeJS.ProcessEnv = process.env,
     private readonly guestCommand: (args: string[]) => Promise<string> = args => runGuest(args),
-    private readonly jobsRepository: Pick<typeof agentJobProvider.jobs, 'job'> = agentJobProvider.jobs,
+    private readonly jobsRepository: Pick<typeof agentJobProvider.jobs, 'job'> & Partial<Pick<typeof agentJobProvider.jobs, 'findByTaskThread'>> = agentJobProvider.jobs,
     private readonly readStatfs: StatfsReader = pathValue => statfsSync(pathValue),
     private readonly logger: AgentContainerPruneLogger = Logging['agent-prune'],
     private readonly guestScript: GuestScriptRunnerPort = { run: (args, input, timeoutMs) => runGuest(args, input, timeoutMs) },
@@ -96,7 +97,11 @@ export class AgentContainerPruneRuntimeFactory {
     const lock = new FileAgentContainerPruneExecutionLock(path.join(this.userDataPath, AGENT_CONTAINER_PRUNE_LOCK_FILE));
     // The one remover for containers and workspace directories, on the gate the launcher shares.
     // Every container removal must first prove the checkout in its writable layer is pushed.
-    const gitSafety = new AgentContainerGitSafetyGate({ directories: new GuestConversationWorkspaceRemover(this.guestScript, this.conversationsRoot) });
+    // A stopped container with no usable receipt (no repo cloned, app quit, newer generation) is proven offline.
+    const gitSafety = new AgentContainerGitSafetyGate({
+      directories:  new GuestConversationWorkspaceRemover(this.guestScript, this.conversationsRoot),
+      stoppedProbe: new StoppedAgentContainerGitStateProbe(this.guestScript),
+    });
     const remover = new AgentContainerRemover({ inventory, gate: AgentWorkspaceRemovalGateRegistry.shared(), logger: this.logger, gitSafety });
 
     return new AgentContainerPruner({
