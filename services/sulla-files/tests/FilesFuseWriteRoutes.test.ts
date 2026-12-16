@@ -105,17 +105,19 @@ describe.skipIf(!databaseUrl)('Files mount write routes (real app, real Postgres
     expect(sha256(content.body)).toBe(sha256((replies[0].status === 200 ? 'a' : 'b').repeat(1_572_865)));
   });
 
-  it('requires a pinned base for uploads and rejects an old base across a service restart', async() => {
+  it('saves an upload with no base as a new version and still rejects an old base across a service restart', async() => {
     // risk: lost updates at incident size — CAS state must come from Postgres, not an in-process lock.
     const path = 'mount/restart.txt';
     const id = await fixture.createFile(path);
     const initial = (await current(id)).current_version_id;
     const upload = `/v1/files/upload?collectionId=${ fixture.collectionId }&path=${ encodeURIComponent(path) }`;
     const bytes = Buffer.alloc(1_572_865, 97);
-    expect((await fixture.request(upload, 'PUT', { body: bytes })).status).toBe(428);
+    // Story: Files accepts a write over an existing file with no base version (Jonathon, 2026-12-16 brief + 2:14 PM direction).
+    // Catches: HTTP 428 returned for a write that names no base version.
     expect((await fixture.request(`${ upload }&baseVersionId=null`, 'PUT', { body: bytes })).status).toBe(400);
-    const saved = await fixture.request(`${ upload }&baseVersionId=${ initial }`, 'PUT', { body: bytes });
+    const saved = await fixture.request(upload, 'PUT', { body: bytes });
     expect(saved.status).toBe(201);
+    expect((await fixture.pool.query('SELECT parent_version_id FROM file_versions WHERE id=$1', [saved.body.current_version_id])).rows[0].parent_version_id).toBe(initial);
     await fixture.restart();
     expect((await fixture.request(`${ upload }&baseVersionId=${ initial }`, 'PUT', { body: Buffer.from('stale') })).status).toBe(409);
     const content = await fixture.request(`/v1/fuse/files/${ id }/content`);
@@ -184,7 +186,7 @@ describe.skipIf(!databaseUrl)('Files mount write routes (real app, real Postgres
     expect(content.body).toBe('body of Projects/spec/append-ambiguous.md\nonce');
   });
 
-  it('requires agent replacement preconditions but can replay the original write receipt', async() => {
+  it('saves an agent write with no base as a new version, rejects a stale base and replays the original receipt', async() => {
     // risk: data loss and duplicate versions — missing, null and stale updates may not move the head.
     const path = 'Projects/spec/artifact.md';
     const token = fixture.token({ job_id: 'artifact-run' });
@@ -192,9 +194,15 @@ describe.skipIf(!databaseUrl)('Files mount write routes (real app, real Postgres
       body: { path, collectionId: fixture.collectionId, content: 'initial', mime: 'text/markdown', ...details } });
     const first = await put({ idempotencyKey: 'initial' });
     expect(first.status).toBe(201);
-    expect((await put({ content: 'blind' })).status).toBe(428);
+    // Story: an agent write over an existing file with no expectedVersionId saves as a new version, not HTTP 428 (Jonathon, 2026-12-16).
+    // Catches: 428 returned for a write that names no base version, or the prior version being lost.
+    const blind = await put({ content: 'blind' });
+    expect(blind.status).toBe(201);
+    expect(blind.body.fileId).toBe(first.body.fileId);
+    expect((await fixture.pool.query('SELECT parent_version_id FROM file_versions WHERE id=$1', [blind.body.versionId])).rows[0].parent_version_id).toBe(first.body.versionId);
     expect((await put({ expectedVersionId: null, content: 'blind' })).status).toBe(400);
-    const update = { expectedVersionId: first.body.versionId, idempotencyKey: 'edit', content: 'changed' };
+    expect((await put({ expectedVersionId: first.body.versionId, content: 'stale' })).status).toBe(409);
+    const update = { expectedVersionId: blind.body.versionId, idempotencyKey: 'edit', content: 'changed' };
     const saved = await put(update);
     expect(saved.status).toBe(201);
     expect(await put(update)).toMatchObject({ status: 200, body: { versionId: saved.body.versionId } });
