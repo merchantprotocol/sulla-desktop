@@ -117,10 +117,18 @@ export class ProviderCliVersionPruner {
     this.mutationGuard = mutationGuard;
   }
 
-  async prune(options: { dryRun?: boolean } = {}): Promise<ProviderCliPruneProviderResult[]> {
+  /**
+   * `mutationGuard` (optional) is checked together with the constructor's
+   * guard before every delete, e.g. the scheduled pass's own guard.
+   */
+  async prune(options: { dryRun?: boolean; mutationGuard?: ProviderCliPruneMutationGuard } = {}): Promise<ProviderCliPruneProviderResult[]> {
     if (!this.ownership) return await this.retainAll('cross-process-lease-unavailable');
-    const mutationGuard = this.mutationGuard;
-    if (!mutationGuard) return await this.retainAll('mutation-guard-unavailable');
+    const baseGuard = this.mutationGuard;
+    if (!baseGuard) return await this.retainAll('mutation-guard-unavailable');
+    const runGuard = options.mutationGuard;
+    const mutationGuard: ProviderCliPruneMutationGuard = runGuard
+      ? { assertMutationAllowed: async context => await baseGuard.assertMutationAllowed(context) === true && await runGuard.assertMutationAllowed(context) === true }
+      : baseGuard;
     try {
       return await this.ownership.withCleanupLease(async owners => await this.pruneWithOwners(owners, options.dryRun === true, mutationGuard));
     } catch (error) {

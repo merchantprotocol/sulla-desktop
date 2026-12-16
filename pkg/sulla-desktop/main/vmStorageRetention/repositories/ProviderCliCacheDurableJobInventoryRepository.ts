@@ -57,9 +57,8 @@ export class ProviderCliCacheDurableJobInventoryRepository {
   async read(): Promise<ProviderCliCacheJobInventory> {
     try {
       return await this.database.transaction(async(client) => {
-        // Keep every completeness and owner query on the same read-only snapshot.
-        // PostgresClient's BEGIN/timeout setup has issued no data statement yet.
-        await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+        // Every completeness and owner query shares one read-only snapshot; the
+        // mode is set on BEGIN because SET TRANSACTION fails after any query.
         await client.query("SELECT set_config('statement_timeout', $1, true)", [`${ ProviderCliCacheDurableJobInventoryRepository.QUERY_TIMEOUT_MS }ms`]);
 
         const indexResult = await client.query(`SELECT j.job_id AS "jobId",
@@ -117,7 +116,7 @@ export class ProviderCliCacheDurableJobInventoryRepository {
         const jobs = this.groupCompleteTaskRows(taskRows, payloadCounts);
         if (!jobs) return { authoritative: false };
         return { authoritative: true, jobs };
-      });
+      }, { isolation: 'REPEATABLE READ', readOnly: true });
     } catch {
       return { authoritative: false };
     }
