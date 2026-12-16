@@ -127,13 +127,15 @@ export class ChildViewInspector {
 /** Downscales a captured frame and measures how much of it is the startup background or pure black. */
 export class ChatViewPixelAnalyzer {
   static readonly DARK_COLORS: readonly (readonly [number, number, number])[] = [
-    [0x0d, 0x11, 0x17], // STARTUP_BACKGROUND #0d1117
+    // CHAT_VIEW_NATIVE_BACKGROUND #0a0e14: the native view's own colour, painted by no theme,
+    // so matching it means no renderer frame reached the window (never a dark theme's page).
+    [0x0a, 0x0e, 0x14],
     [0, 0, 0],
   ];
 
   constructor(
-    private readonly sampleWidth = 32,
-    private readonly tolerance = 6,
+    private readonly sampleWidth = 64,
+    private readonly tolerance = 2,
     private readonly allBlackThreshold = 0.98,
   ) {}
 
@@ -250,7 +252,7 @@ export class ChatViewOnScreenProbe {
   private async samplePixels(view: WebContentsView): Promise<ChatViewPixelSample> {
     try {
       if (view.webContents.isDestroyed()) return { status: 'unavailable', reason: 'webcontents-destroyed' };
-      const image = await this.captureWithTimeout(view.webContents);
+      const image = await this.captureWithTimeout(view.webContents, this.centreRect(view));
       return this.analyzer.analyze(image);
     } catch (error) {
       return { status: 'unavailable', reason: error instanceof Error ? error.message : String(error) };
@@ -258,7 +260,14 @@ export class ChatViewOnScreenProbe {
   }
 
   /** capturePage() can hang (no compositor frame) or throw; never let it hold the record open. */
-  private captureWithTimeout(webContents: WebContents): Promise<NativeImage> {
+  /** Centre half of the view: enough to tell a painted chat from bare background, without a full-frame copy. */
+  private centreRect(view: WebContentsView): Rectangle | undefined {
+    const bounds = this.inspector.boundsOf(view);
+    if (!bounds || bounds.width < 4 || bounds.height < 4) return undefined;
+    return { x: Math.floor(bounds.width / 4), y: Math.floor(bounds.height / 4), width: Math.floor(bounds.width / 2), height: Math.floor(bounds.height / 2) };
+  }
+
+  private captureWithTimeout(webContents: WebContents, rect?: Rectangle): Promise<NativeImage> {
     return new Promise((resolve, reject) => {
       let settled = false;
       const timer = this.clock.setTimeout(() => {
@@ -273,7 +282,7 @@ export class ChatViewOnScreenProbe {
         action();
       };
       try {
-        Promise.resolve(webContents.capturePage()).then(
+        Promise.resolve(rect ? webContents.capturePage(rect) : webContents.capturePage()).then(
           image => settle(() => resolve(image)),
           error => settle(() => reject(error)),
         );
