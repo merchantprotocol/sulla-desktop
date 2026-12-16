@@ -334,6 +334,29 @@ describe("C4' low disk removes oldest idle first", () => {
   });
 });
 
+describe('Containers without a persistence hash are kept', () => {
+  // risk: wake races removal — without a hash the remover cannot share the per-hash gate with a relaunch.
+  it.each(['timer', 'low-disk'] as const)('the policy keeps a container with no persistence hash in %s mode', (mode) => {
+    const policy = new AgentContainerLifecyclePolicy(SETTINGS);
+    const unhashed = agent('nohash', 30 * HOUR, { persistenceHash: undefined });
+
+    expect(policy.assess(unhashed, FINISHED, NOW, mode)).toEqual({ action: 'keep', reason: 'persistence-hash-missing', jobId: 'nohash', taskIndex: 0 });
+  });
+
+  // risk: data loss — even on low disk the pass never removes an unhashed container (deps are still reclaimed).
+  it('is reclaimed but never removed by a low-disk pass', async() => {
+    rig.world.freeBytes = 2 * GB;
+    rig.world.add(agent('nohash', 30 * HOUR, { persistenceHash: undefined }), FINISHED);
+
+    const result = await rig.pruner().runScheduledPass();
+
+    expect(rig.world.containers.has('nohash')).toBe(true);
+    expect(rig.world.removed).toEqual([]);
+    expect(rig.reclaimed).toEqual(['nohash']);
+    expect(result.skippedCounts['persistence-hash-missing']).toBe(1);
+  });
+});
+
 describe('C8 top-level chats are never removed', () => {
   // risk: data loss — a chat waiting on the human for days keeps its container on every path.
   it('never removes a chat container, even 30 days idle and on low disk', async() => {

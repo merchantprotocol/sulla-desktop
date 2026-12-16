@@ -10,6 +10,7 @@ import { AgentContainerWorkspaceLocator } from '@pkg/main/agentContainerLifecycl
 import { AgentDependencyIdleReclaimPass, type DependencyReclaimWorkspaceGate } from '@pkg/main/agentContainerLifecycle/AgentDependencyIdleReclaimPass';
 import { AgentDependencyIdleReclaimScheduler } from '@pkg/main/agentContainerLifecycle/AgentDependencyIdleReclaimScheduler';
 import { AgentDependencyReclaimer } from '@pkg/main/agentContainerLifecycle/AgentDependencyReclaimer';
+import { AgentWorkspaceRemovalGate } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
 
 import { DependencyReclaimWorkspaceFixture, LocalCommandRunner } from './DependencyReclaimFixture';
 
@@ -53,7 +54,8 @@ class PassHarness {
   readonly settings = { agentLifecycleEnabled: true, depsIdleMs: 15 * MINUTE };
   now = Date.now();
   docker!: FakeDocker;
-  gate?: DependencyReclaimWorkspaceGate;
+  /** The real shared-gate class (required by the pass), one instance per harness. */
+  gate: DependencyReclaimWorkspaceGate = new AgentWorkspaceRemovalGate();
   private passInstance?: AgentDependencyIdleReclaimPass;
 
   constructor(readonly stopped = false) {
@@ -182,15 +184,33 @@ describe('C1 idle pass: parked (stopped) agent containers', () => {
     expect(h.workspace.exists('app/node_modules')).toBe(true);
   });
 
-  it('skips a stopped container whose workspace gate is held by a save/remove or launch', async() => {
-    // risk: racing Story B's save-then-remove or Story C's relaunch on the same workspace
+  it('skips a stopped container whose workspace gate is held by a removal or launch', async() => {
+    // risk: racing the container remover or a relaunch on the same workspace
     const h = setup(true).withContainer('job-1');
     h.workspace.ageEverything(h.now - 20 * MINUTE);
-    h.gate = { tryRunExclusive: vi.fn(async() => ({ ran: false as const })) };
+    const gate = new AgentWorkspaceRemovalGate();
+    h.gate = gate;
+    let releaseLaunch!: () => void;
+    const launch = gate.runExclusive(HASH, () => new Promise<void>(resolve => { releaseLaunch = resolve }), 'launch');
 
-    expect(await h.pass().run()).toMatchObject({ reclaimed: 0, skipped: { 'gate-held': 1 } });
-    expect(h.gate.tryRunExclusive).toHaveBeenCalledWith(HASH, expect.any(Function), 'removal');
+    const summary = await h.pass().run();
+    releaseLaunch();
+    await launch;
+
+    expect(summary).toMatchObject({ reclaimed: 0, skipped: { 'gate-held': 1 } });
     expect(h.workspace.exists('app/node_modules')).toBe(true);
+  });
+
+  it('reclaims a stopped container through the real gate once nobody holds it, and releases the gate', async() => {
+    // risk: deadlock — the required gate must not block an uncontended reclaim or stay held after it
+    const h = setup(true).withContainer('job-1');
+    h.workspace.ageEverything(h.now - 20 * MINUTE);
+    const gate = new AgentWorkspaceRemovalGate();
+    h.gate = gate;
+
+    expect(await h.pass().run()).toMatchObject({ reclaimed: 1 });
+    expect(h.workspace.exists('app/node_modules')).toBe(false);
+    expect(gate.isHeld(HASH)).toBe(false);
   });
 });
 

@@ -36,9 +36,9 @@ vi.mock('@pkg/main/sullaFilesWatcher', () => ({
 }));
 vi.mock('@pkg/agent/integrations', () => ({ SullaIntegrations: vi.fn() }));
 
-import { agentContainerWakeBindings, InProcessWorkspaceRemovalGate } from '@pkg/agent/services/AgentContainerWakeBindings';
+import { AgentContainerWakeBindings, agentContainerWakeBindings } from '@pkg/agent/services/AgentContainerWakeBindings';
 import { AgentDependencyReclaimRegistry } from '@pkg/main/agentContainerLifecycle/AgentDependencyReclaimRuntimeFactory';
-import { AgentWorkspaceRemovalGateRegistry } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
+import { AgentWorkspaceRemovalGate, AgentWorkspaceRemovalGateRegistry } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
 import { ApplicationServiceRegistrations } from '@pkg/main/startup/ApplicationServiceRegistrations';
 
 type Hook = () => Promise<void>;
@@ -62,17 +62,24 @@ function bindingsService() {
 describe('agent-workspace-lifecycle-bindings registration', () => {
   afterEach(async() => {
     await bindingsService().service.stop();
-    agentContainerWakeBindings.useRemovalGate(new InProcessWorkspaceRemovalGate());
+    agentContainerWakeBindings.useRemovalGate(AgentWorkspaceRemovalGateRegistry.shared());
   });
 
   // risk: race — the launcher and the prune pass must share one per-hash gate.
   it('binds the shared removal gate the prune pass and idle reclaim use', async() => {
     const { service } = bindingsService();
+    // A test (or stale wiring) swapped in another gate; startup must restore the shared one.
+    agentContainerWakeBindings.useRemovalGate(new AgentWorkspaceRemovalGate());
     expect(agentContainerWakeBindings.removalGate).not.toBe(AgentWorkspaceRemovalGateRegistry.shared());
 
     await service.start();
 
     expect(agentContainerWakeBindings.removalGate).toBe(AgentWorkspaceRemovalGateRegistry.shared());
+  });
+
+  // risk: race — a launch before the startup binding already serialises with the remover on the shared gate.
+  it('defaults a fresh wake binding to the shared removal gate', () => {
+    expect(new AgentContainerWakeBindings().removalGate).toBe(AgentWorkspaceRemovalGateRegistry.shared());
   });
 
   // risk: business logic (C1) — park/finish runs the deps before-stop hook; stop unbinds it.

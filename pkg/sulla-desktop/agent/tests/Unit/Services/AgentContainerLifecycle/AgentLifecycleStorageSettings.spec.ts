@@ -9,7 +9,7 @@
 // one idle retention (24 h by default) and no save step, so the old
 // parked-save / stopped-remove timers must be gone.
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { AgentContainerPruneSettingsReader } from '@pkg/main/vmStorageRetention/AgentContainerPruneSettingsReader';
 import { VmStorageMaintenanceSettingsStore } from '@pkg/main/vmStorageRetention/VmStorageMaintenanceSettingsStore';
@@ -145,6 +145,22 @@ describe('C7 agent lifecycle storage settings', () => {
     expect(values.get(retentionKey)).toBe(6);
     expect(values.get(RETENTION_MIGRATION_MARKER_KEY)).toBe(true);
     expect(writes).toEqual([{ property: RETENTION_MIGRATION_MARKER_KEY, value: true, cast: 'boolean' }]);
+  });
+
+  // risk: irreversible side effect — a read-only consumer ({ migrate: false }) never writes on read, even for a stored 1 h.
+  it('never calls backend.set on read when migrate is false', async() => {
+    const retentionKey = VM_STORAGE_MAINTENANCE_SETTING_KEYS.agentContainerRetentionHours;
+    const values = new Map<string, unknown>([[retentionKey, 1]]);
+    const set = vi.fn(async() => { throw new Error('read-only backend') });
+    const store = new VmStorageMaintenanceSettingsStore({
+      get: async(property, defaultValue) => values.has(property) ? values.get(property) : defaultValue,
+      set,
+    }, { migrate: false });
+
+    expect((await store.read()).agentContainerRetentionMs).toBe(HOUR_MS);
+    expect((await store.read()).agentContainerRetentionMs).toBe(HOUR_MS);
+    expect(set).not.toHaveBeenCalled();
+    expect(values.has(RETENTION_MIGRATION_MARKER_KEY)).toBe(false);
   });
 
   // risk: data accuracy — stored dotted values (strings from the settings table) are honoured and converted.
