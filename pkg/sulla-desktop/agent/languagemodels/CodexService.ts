@@ -7,6 +7,7 @@ import * as childProcess from 'child_process';
 import * as crypto from 'crypto';
 
 import { BaseLanguageModel, type ChatMessage, type NormalizedResponse, type StreamCallbacks, FinishReason, usageTokenTotal } from './BaseLanguageModel';
+import { ModelCliMemoryWaitActivity, ModelCliStartAdmission } from './ModelCliStartAdmission';
 import { VM_EXEC_ROUTE } from '../prompts/vmExecutionRoute';
 import {
   getProviderExecutionTransport,
@@ -157,6 +158,7 @@ const STEER_RESUME_NOTE = '[Steering message] The user sent the message below wh
  */
 export class CodexService extends BaseLanguageModel {
   private readonly toolEventEmitter = new CodexToolEventEmitter();
+  private readonly spawnAdmission = new ModelCliStartAdmission();
   private readonly agentAwarenessPolicy: AgentAwarenessPolicy;
   private readonly usageRecorder = new UsageRecorder(line => perf.log(line), recordAgentThreadTokenUsage);
   override managesOwnLoop(): boolean {
@@ -919,24 +921,49 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       configOverrides: [...(providerConfig?.codexConfigOverrides ?? []), ...(toolConfig?.codexConfigOverrides ?? [])],
     });
 
+    let mcpCleaned = false;
+    const cleanupMcp = () => {
+      if (mcpCleaned) return;
+      mcpCleaned = true;
+      for (const ref of attachmentRefs.splice(0)) ref.dispose();
+      try { mcpSession?.revoke() } catch { /* already revoked */ }
+      executionAuth?.dispose();
+    };
+    if (options.signal?.aborted) {
+      cleanupMcp();
+      instructionsFile.dispose();
+      const error = new Error('Codex run aborted');
+      error.name = 'AbortError';
+      throw error;
+    }
+    const spawnPriority = options.state?.metadata?.isSubAgent === false && messages.at(-1)?.metadata?.source === 'user'
+      ? 'human' : 'automatic';
+    let spawnedAt = 0;
+    let proc: childProcess.ChildProcessWithoutNullStreams;
+    try {
+      proc = await this.spawnAdmission.start(options.signal, spawnPriority, () => transport.spawn({
+        context: transportContext,
+        providerCommand,
+        ...(transportContext.runtime === 'guest'
+          ? {
+            guestCommand: { executable: runtimePath, args, env: { ...process.env, TERM: 'dumb' } },
+          }
+          : {}),
+      }), (_process, startedAtMs) => {
+        spawnedAt = startedAtMs;
+        options.diagnosticRun?.processStarted();
+      }, new ModelCliMemoryWaitActivity(callbacks.onActivity).onMemoryWaitChange);
+    } catch (error) {
+      cleanupMcp();
+      instructionsFile.dispose();
+      throw error;
+    }
+    proc.once('exit', () => instructionsFile.dispose());
+    if (transportContext.runtime === 'guest') {
+      proc.once('close', () => this.cleanupGuestCodexPluginTemp());
+    }
+
     return await new Promise((resolve, reject) => {
-      let mcpCleaned = false;
-      const cleanupMcp = () => {
-        if (mcpCleaned) return;
-        mcpCleaned = true;
-        for (const ref of attachmentRefs.splice(0)) ref.dispose();
-        try { mcpSession?.revoke() } catch { /* already revoked */ }
-        executionAuth?.dispose();
-      };
-      if (options.signal?.aborted) {
-        cleanupMcp();
-        instructionsFile.dispose();
-        const error = new Error('Codex run aborted');
-        error.name = 'AbortError';
-        reject(error);
-        return;
-      }
-      let spawnedAt = 0;
       let initAt = 0;
       let firstStreamAt = 0;
       let firstContentAt = 0;
@@ -949,20 +976,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         const setupParts = Object.entries(marks).map(([key, ms]) => `${ key }Ms=${ ms }`).join(' ');
         perf.log(`[RunPhase] provider=codex convId=${ convId } setupMs=${ setupDoneAt - runPhaseStart } ${ setupParts } spawnMs=${ d(setupDoneAt, spawnedAt) } initMs=${ d(spawnedAt, initAt) } firstStreamMs=${ d(initAt || spawnedAt, firstStreamAt) } firstContentMs=${ d(firstStreamAt || initAt || spawnedAt, firstContentAt) } firstTextMs=${ d(firstContentAt || firstStreamAt || initAt || spawnedAt, firstTextAt) } totalToTextMs=${ d(runPhaseStart, firstTextAt) }`);
       };
-      const proc: childProcess.ChildProcessWithoutNullStreams = transport.spawn({
-        context: transportContext,
-        providerCommand,
-        ...(transportContext.runtime === 'guest'
-          ? {
-            guestCommand: { executable: runtimePath, args, env: { ...process.env, TERM: 'dumb' } },
-          }
-          : {}),
-      });
-      proc.once('exit', () => instructionsFile.dispose());
-      if (transportContext.runtime === 'guest') {
-        proc.once('close', () => this.cleanupGuestCodexPluginTemp());
-      }
-
       // Feed the prompt through stdin instead of the command line. Guard
       // against EPIPE in case codex exits before we finish.
       proc.stdin.on('error', () => { /* EPIPE — codex already gone, non-fatal */ });
@@ -985,10 +998,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       const activityReporter = new ProviderToolActivityReporter(callbacks.onActivity);
       const emitActivity = (msg: string, reportingActivity?: 'status' | 'tool') => activityReporter.report(msg, reportingActivity);
 
-      proc.once('spawn', () => {
-        spawnedAt = Date.now();
-        emitActivity('Booting isolated environment…', 'status');
-      });
+      emitActivity('Booting isolated environment…', 'status');
 
       let stdoutBuffer = '';
       let stderrBuffer = '';
@@ -1115,7 +1125,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           ? `Codex stalled: no output for ${ quietTimeoutMinutes } minutes (rate-limited by OpenAI: ${ latestRateLimitReason })`
           : `Codex stalled: no output for ${ quietTimeoutMinutes } minutes`);
       const startStallWatchdog = () => {
-        options.diagnosticRun?.processStarted();
         liveness.start();
         stallEvidence.event('spawn');
         stallTimer = setInterval(() => {
@@ -1149,7 +1158,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             .catch(error => log.error('[CodexService] Stall teardown failed:', error));
         }, STALL_CHECK_MS);
       };
-      proc.once('spawn', startStallWatchdog);
+      startStallWatchdog();
 
       // ── Live steering ("Send now" while the turn runs) ─────────────
       // `codex exec` reads exactly one prompt, so a steer can't be written
