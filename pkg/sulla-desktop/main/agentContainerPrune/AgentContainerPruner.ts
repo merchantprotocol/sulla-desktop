@@ -29,6 +29,7 @@ import type {
 } from './AgentContainerLifecycleTypes';
 import { AgentContainerPruneWorkQueue } from './AgentContainerPruneWorkQueue';
 import { AgentContainerRemover } from './AgentContainerRemover';
+import type { AgentContainerGitSafetyPort } from './AgentContainerGitSafetyGate';
 import { AgentContainerSupersessionIndex } from './AgentContainerSupersessionIndex';
 
 /** Idle-removal lifecycle (C2'/C4'/C6). No save step; removals go through the remover. */
@@ -65,6 +66,8 @@ export interface AgentContainerPrunerDependencies {
   /** Conversation-workspace sweep run in the same single-flight pass; absent keeps container-only behavior. */
   workspaces?: AgentWorkspaceSweeper;
   lifecycle?: AgentContainerLifecycleDependencies;
+  /** Git-safety check for the legacy remover (used when no lifecycle remover is wired). Absent = every container is kept. */
+  gitSafety?: AgentContainerGitSafetyPort;
   now?: () => number;
 }
 
@@ -87,6 +90,7 @@ export class AgentContainerPruner {
       inventory: dependencies.inventory,
       gate: AgentWorkspaceRemovalGateRegistry.shared(),
       logger: dependencies.logger,
+      gitSafety: dependencies.gitSafety,
     });
   }
 
