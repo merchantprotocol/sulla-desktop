@@ -17,6 +17,21 @@ export const MEMORY_DOMAINS = [
 
 export type MemoryDomain = typeof MEMORY_DOMAINS[number];
 
+/**
+ * How many rows the recall index holds. Two allotments that never compete:
+ * - live: the newest LIVE_ROWS_PER_DOMAIN writer-authored rows of each domain (a moving window);
+ * - seeded: every active installer-authored row (core memory seed + installed memory packs), up to
+ *   SEEDED_ROWS_TOTAL across all domains. That set is bounded by what ships in resources/memory-seed plus
+ *   the installed packs (~800 rows today), not by how much the writers learn, so live rows never push it out.
+ */
+export class RecallCapacity {
+  static readonly LIVE_ROWS_PER_DOMAIN = 256;
+  static readonly SEEDED_ROWS_TOTAL = 2_048;
+  /** One domain may hold every seeded row. */
+  static readonly ROWS_PER_DOMAIN = RecallCapacity.LIVE_ROWS_PER_DOMAIN + RecallCapacity.SEEDED_ROWS_TOTAL;
+  static readonly ROWS_TOTAL = RecallCapacity.LIVE_ROWS_PER_DOMAIN * MEMORY_DOMAINS.length + RecallCapacity.SEEDED_ROWS_TOTAL;
+}
+
 /** Trusted caller-built scope; never derive these fields from model/user query text. */
 export interface RecallScopeKey {
   readonly subjectId: string;
@@ -48,8 +63,8 @@ export interface AuthorizedRecallSnapshot {
   /** Complete snapshot cursor. Opaque; compared for equality only. */
   readonly watermark: string;
   /**
-   * Authorized candidate set, at most 256 rows per domain (the index rejects more). A source that
-   * windows a larger domain must report it to the caller (MultiDomainObservationRecall.windowedDomains).
+   * Authorized candidate set within RecallCapacity (the index rejects more). A source that windows a
+   * larger domain must report it to the caller (MultiDomainObservationRecall.windowedDomains).
    */
   readonly rows: readonly AuthorizedMemoryRecord[];
 }

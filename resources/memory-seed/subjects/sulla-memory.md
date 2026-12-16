@@ -14,7 +14,7 @@ Sulla's memory is an eight-domain observation store in PostgreSQL. The domains a
 - Recall considers only the newest 256 active observations in each domain; search explicitly for older ones.
 - The domain memory tools are `memory/search_domain_memory`, `memory/list_domain_memory`, `memory/add_domain_memory`, `memory/merge_domain_memory_evidence`, `memory/supersede_domain_memory`, and `memory/archive_domain_memory`.
 - `memory/writer_inbox_status` shows the domain writers' queue lag per domain.
-- The older v7 subject-memory store and its recall pages are retired; their data was migrated into the domain store. Sulla Files under `Memory/` remains the document store.
+- The older v7 subject-memory store and its recall pages are retired; their data is migrated into the domain store. Sulla Files under `Memory/` remains the document store.
 
 ## Rules
 - DO: Treat recalled facts stated by the human as authoritative unless the human changes them.

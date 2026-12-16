@@ -18,7 +18,7 @@ import { initialize as memorySeedSeeder, MEMORY_SEED_VERSION } from './MemorySee
 // import { initialize as someOtherSeeder } from './some-other-seeder';
 
 export const seedersRegistry = [
-  { name: `memory-seed-v${ MEMORY_SEED_VERSION }`, run: memorySeedSeeder },
+  { name: `memory-seed-domains-v${ MEMORY_SEED_VERSION }`, run: memorySeedSeeder },
   {
     name: 'firstrun-remote-credentials-seeder',
     run:  firstRunRemoteCredentialsSeeder,
