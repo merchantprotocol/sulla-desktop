@@ -248,6 +248,9 @@ describe('C7 agent lifecycle storage settings', () => {
       idleRetentionMs:         3 * HOUR_MS,
       lowDiskTriggerFreeBytes: 10 * GIB,
       lowDiskTargetFreeBytes:  15 * GIB,
+      terminalGraceMs:           15 * 60 * 1_000,
+      supersededGraceMs:         10 * 60 * 1_000,
+      lowDiskTriggerUsedPercent: 85,
     });
   });
 });
