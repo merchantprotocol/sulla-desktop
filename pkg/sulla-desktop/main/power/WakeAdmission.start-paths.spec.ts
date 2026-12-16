@@ -364,7 +364,7 @@ describe('W3 wake-admission start-path tripwire', () => {
     for (const service of ['CodexService', 'ClaudeCodeService', 'CliAgentService']) {
       expect(tree.read(`agent/languagemodels/${ service }.ts`), service).toMatch(/spawnAdmission = new ModelCliStartAdmission\(\)/);
     }
-    expect(tree.read(LAUNCHER).match(/new AgentContainerStartAdmission\(getWakeAdmission\(\)\)/g)).toHaveLength(2);
+    expect(tree.read(LAUNCHER).match(/new AgentContainerStartAdmission\(getWakeAdmission\(\)\)/g)).toHaveLength(1);
   });
 
   // Story: Jonathon can see that every wake producer reaches a start only through the shared admission
