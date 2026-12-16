@@ -12,7 +12,10 @@ import { imageRepositoryKey } from '@pkg/backend/bundledImages';
 import { newerCliRelease } from '@pkg/backend/providerCliUpdates';
 import { GuestDockerImageRetentionOwner } from '@pkg/main/storageRetentionAdapters/GuestDockerImageRetentionOwner';
 import { StorageRetentionAdapterFactory } from '@pkg/main/storageRetentionAdapters/GuestStorageRetentionOwners';
+import { DiagnosticLogExpiryTask } from '@pkg/utils/DiagnosticLogExpiryTask';
+import paths from '@pkg/utils/paths';
 
+import { DiagnosticLogExpiryRetentionTask } from './DiagnosticLogExpiryRetentionTask';
 import { DockerAnonymousVolumePruneTask } from './DockerAnonymousVolumePruneTask';
 import { DockerBuildCachePruneTask } from './DockerBuildCachePruneTask';
 import { DockerImageRetentionTask } from './DockerImageRetentionTask';
@@ -99,6 +102,10 @@ export class VmStorageRetentionRuntimeFactory {
     });
     return [
       new GuestLogRotationTask(scripts),
+      new DiagnosticLogExpiryRetentionTask(new DiagnosticLogExpiryTask(
+        { application: paths.logs },
+        { logger: this.logger },
+      )),
       new LegacyRuntimeDocsRetireTask(janitor),
       new MemorySeedDigestSweepTask(janitor, new MemorySeedDirectoryDigest(() => resolveMemorySeedDir())),
       new GuestNpmCacheTask(scripts),

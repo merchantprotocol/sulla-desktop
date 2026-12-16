@@ -30,9 +30,13 @@ import { Console } from 'console';
 import fs from 'fs';
 import path from 'path';
 import stream from 'stream';
-import util from 'util';
 
 import paths from '@pkg/utils/paths';
+import {
+  ApplicationDiagnosticLogFileWriter,
+  DiagnosticLogSegmentRotator,
+  DiagnosticLogWriteStream,
+} from './DiagnosticLogFileWriter';
 import { LogFileRotator } from './LogFileRotator';
 
 type consoleKey = 'log' | 'error' | 'info' | 'warn';
@@ -45,31 +49,39 @@ export function setLogLevel(level: logLevel): void {
 }
 
 export class Log {
+  private static readonly TOPIC_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/;
+
+  /** The file topic this process writes for a requested topic name. */
+  static effectiveTopic(topic: string): string {
+    return process.type === 'renderer' ? `${ topic }-renderer` : topic;
+  }
+
+  /** True when `new Log(topic)` would accept the topic name. */
+  static isValidTopic(topic: unknown): topic is string {
+    return typeof topic === 'string' && Log.TOPIC_PATTERN.test(Log.effectiveTopic(topic));
+  }
+
   constructor(topic: string, directory = paths.logs) {
-    if (process.type === 'renderer') {
-      topic = `${ topic }-renderer`;
+    if (!Log.isValidTopic(topic)) {
+      throw new Error('Invalid diagnostic log topic');
     }
+    topic = Log.effectiveTopic(topic);
     this.path = path.join(directory, `${ topic }.log`);
     this.reopen();
-    // The following lines only exist because TypeScript can't reason about
-    // the call to this.reopen() correctly.  They are unused.
-    this.realStream ??= fs.createWriteStream(this.path, { flags: 'ERROR' });
-    this.console ??= globalThis.console;
-    this.fdPromise ??= Promise.reject();
   }
 
   /** The path to the log file. */
   readonly path: string;
 
   /** A stream to write to the log file. */
-  get stream(): fs.WriteStream {
+  get stream(): stream.Writable {
     return this.realStream;
   }
 
   /** The underlying console stream. */
-  protected console: Console;
+  protected console!: Console;
 
-  protected realStream: fs.WriteStream;
+  protected realStream!: DiagnosticLogWriteStream;
 
   /**
    * Reopen the logs; this is necessary after a factory reset because the files
@@ -78,53 +90,27 @@ export class Log {
    * @note This is only used during E2E tests where we do a factory reset.
    */
   protected reopen(mode = 'a') {
-    if ((process.env.SULLA_TEST ?? '').includes('e2e')) {
-      // If we're running E2E tests, we may need to create the log directory.
-      // We don't do this normally because it's synchronous and slow.
-      fs.mkdirSync(path.dirname(this.path), { recursive: true });
+    void mode;
+    // The writer keeps one descriptor open; re-opening drops it so the next
+    // write lands in the current path (after startup rotation or factory reset).
+    if (this.realStream) {
+      this.realStream.reopen();
+    } else {
+      this.realStream = new DiagnosticLogWriteStream(new ApplicationDiagnosticLogFileWriter(this.path));
+      if (process.env.NODE_ENV === 'test' && (process.env.SULLA_TEST ?? '').includes('e2e')) {
+        this.console = globalThis.console;
+      } else {
+        this.console = new Console(this.stream);
+      }
     }
-    this.realStream?.close();
-    this.realStream = fs.createWriteStream(this.path, { flags: mode, mode: 0o600 });
-    this.fdPromise = new Promise((resolve) => {
-      this.stream.on('open', resolve);
-    });
-    delete this._fdStream;
 
     // Write a session separator so log sessions are distinguishable
     this.realStream.write(`\n${ '='.repeat(80) }\n=== SESSION START: ${ new Date().toISOString() } (PID ${ process.pid }) ===\n${ '='.repeat(80) }\n`);
-
-    // If we're running unit tests, output to the console rather than file.
-    // However, _don't_ do so for end-to-end tests in Playwright.
-    // We detect Playwright via an environment variable we set in scripts/e2e.ts
-    if (process.env.NODE_ENV === 'test' && (process.env.SULLA_TEST ?? '').includes('e2e')) {
-      this.console = globalThis.console;
-    } else {
-      this.console = new Console(this.stream);
-    }
   }
 
-  protected fdPromise: Promise<number>;
-
-  _fdStream: Promise<stream.Writable> | undefined;
-
-  /**
-   * A stream to write to the log file, with the guarantee that it has a
-   * valid fd; this is useful for passing to child_process.spawn().
-   */
+  /** Legacy compatibility handle; childProcess pipes output through this Writable. */
   get fdStream(): Promise<stream.Writable> {
-    if (!this._fdStream) {
-      this._fdStream = (new Promise<stream.Writable>((resolve, reject) => {
-        this.stream.write('', (error) => {
-          if (error) {
-            reject(error);
-          } else {
-            resolve(this.stream);
-          }
-        });
-      }));
-    }
-
-    return this._fdStream;
+    return Promise.resolve(this.stream);
   }
 
   /** Print a log message to the log file; appends a new line as appropriate. */
@@ -174,7 +160,8 @@ export class Log {
   }
 
   async sync() {
-    await util.promisify(fs.fsync)(await this.fdPromise);
+    await new Promise<void>(resolve => this.stream.write('', () => resolve()));
+    this.realStream.sync();
   }
 }
 
@@ -188,7 +175,10 @@ const logs = new Map<string, Log>();
 // Ruby's method_missing.
 export default new Proxy<Module>({}, {
   get: (target, prop, receiver) => {
-    if (typeof prop !== 'string') {
+    // Symbols and names that are not valid topics ('__esModule', '$$typeof',
+    // '__v_skip', ...) are probes from module interop and frameworks, not log
+    // requests: answer them like a plain object instead of creating a Log.
+    if (!Log.isValidTopic(prop)) {
       return Reflect.get(target, prop, receiver);
     }
 
@@ -201,12 +191,15 @@ export default new Proxy<Module>({}, {
 });
 
 /**
- * Maximum size of a retained previous-run log file (500KB).
+ * Maximum size of a retained previous-run log file for topics outside the
+ * S5 allowlist (500KB, unchanged from before S5).
  */
 const MAX_LOG_SIZE = 500 * 1024;
 
 /**
- * Rotate logs at startup, keeping a bounded five-run history for each topic.
+ * Rotate logs at startup. Allowlisted application topics move into segments
+ * that DiagnosticLogExpiryTask ages out (14 days / 512 MiB); every other topic
+ * keeps its existing bounded five-run history.
  *
  * Should only be run once we are certain that this is the only instance
  * of Sulla Desktop running on the system.
@@ -215,7 +208,8 @@ export function clearLoggingDirectory(): void {
   if ((process.env.SULLA_TEST ?? '').includes('e2e') || process.type !== 'browser') {
     return;
   }
-  new LogFileRotator(fs, 5, MAX_LOG_SIZE).rotateDirectory(paths.logs);
+  new DiagnosticLogSegmentRotator(fs).rotateDirectory(paths.logs);
+  new LogFileRotator(fs, 5, MAX_LOG_SIZE, name => !ApplicationDiagnosticLogFileWriter.isApplicationLog(name)).rotateDirectory(paths.logs);
   reopenLogs();
 }
 
