@@ -107,6 +107,10 @@ if (agentTestConfig.test) {
   agentTestConfig.test.include = [
     ...(agentTestConfig.test.include ?? []),
     'pkg/sulla-desktop/components/studio/teams/TeamsListEditor.spec.ts',
+    // Chat tabs never go black (epic #3974)
+    'pkg/sulla-desktop/window/ChatViewOnScreenProbe.spec.ts',
+    'pkg/sulla-desktop/window/ChatViewSurfaceRefresher.spec.ts',
+    'pkg/sulla-desktop/main/TabOpenTelemetry.spec.ts',
     'pkg/sulla-desktop/pages/capture-studio/services/CapturePipAssignmentPolicy.spec.ts',
     'pkg/sulla-desktop/pages/capture-studio/services/CapturePipSlotPicker.spec.ts',
     'pkg/sulla-desktop/main/startup/OwnerChatNavigationService.spec.ts',
@@ -166,6 +170,10 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/main/cloud/__tests__/ConversationServersA2aListener.spec.ts',
     'pkg/sulla-desktop/main/cloud/__tests__/ConversationServersA2aRuntime.spec.ts',
     'pkg/sulla-desktop/main/power/A2aWakeAssertionService.spec.ts',
+    // Wake never bursts containers (epic #3854): W1/W2/W5 admission, W3 start-path tripwire, W4 recorder.
+    'pkg/sulla-desktop/main/power/WakeAdmission.spec.ts',
+    'pkg/sulla-desktop/main/power/WakeAdmission.start-paths.spec.ts',
+    'pkg/sulla-desktop/main/diagnostics/ResourceRecorder.wake-memory.spec.ts',
     // Human messages reach agents (channel + DM listener, channel-thread reply tool).
     'pkg/sulla-desktop/main/cloud/__tests__/ConversationServersHumanChannelMessages.spec.ts',
     'pkg/sulla-desktop/main/cloud/__tests__/ConversationServersSystemThreadRoot.spec.ts',

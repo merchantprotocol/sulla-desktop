@@ -3,6 +3,19 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { VmStorageMaintenanceSettings } from './VmStorageMaintenanceSettings';
+import type { VmStoragePressureAssessment } from './VmStoragePressurePolicy';
+
+/** Re-read the master maintenance switch before starting a task or mutation. */
+export interface VmStorageMutationGuard {
+  assertAllowed(): Promise<void>;
+}
+
+export class VmStorageMaintenanceDisabledError extends Error {
+  constructor() {
+    super('VM storage maintenance is disabled.');
+    this.name = 'VmStorageMaintenanceDisabledError';
+  }
+}
 
 export type VmRetentionTaskStatus = 'completed' | 'dry-run' | 'skipped' | 'blocked' | 'failed';
 
@@ -22,12 +35,20 @@ export interface VmRetentionTaskContext {
   freedSoFarBytes: number;
   /** True when the pass was started by the user (run now). */
   manual: boolean;
+  /** Aborted when maintenance is disabled or the scheduler stops. */
+  signal?: AbortSignal;
+  /** Re-reads the master setting before an operation that can mutate storage. */
+  mutationGuard?: VmStorageMutationGuard;
+  /** Most recent typed sample; an unknown reading preserves the last tier without changing it. */
+  pressure?: VmStoragePressureAssessment;
 }
 
 /** When a task may run. `intervalMs` is measured from the task's last real (non-dry) run. */
 export interface VmRetentionTaskSchedule {
   enabled: boolean;
   intervalMs: number;
+  /** Optional cadence at any 80/90/95% tier; the tier's run interval applies when this is absent. */
+  pressureIntervalMs?: number;
   /** Run regardless of the interval once the pass has freed at least this many bytes. */
   runWhenPassFreedBytes?: number;
 }

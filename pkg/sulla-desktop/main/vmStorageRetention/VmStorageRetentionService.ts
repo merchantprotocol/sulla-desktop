@@ -67,7 +67,9 @@ export class VmStorageRetentionService {
 
   /** For the agent-container pruner (S1): user toggle + retention from settings. */
   async agentContainerPruneSettings(): Promise<AgentContainerPruneSettingsReader> {
-    return new AgentContainerPruneSettingsReader((await this.get()).settings);
+    const runtime = await this.get();
+    // S7: the pruner's low-disk mode reads this scheduler's pressure tier; no second sampler or timer.
+    return new AgentContainerPruneSettingsReader(runtime.settings, () => runtime.scheduler.pressureSnapshot());
   }
 
   private get(): Promise<VmStorageRetentionRuntime> {
