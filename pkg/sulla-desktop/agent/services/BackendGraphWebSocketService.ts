@@ -36,6 +36,7 @@ import { RunActivity } from './RunActivity';
 import { ChatRunLoopGuard, type ChatRunCompletionDecision, type ChatRunStartDecision } from './ChatRunLoopGuard';
 import { TurnOutputCounter } from './TurnOutputCounter';
 import { agentJobLifecycle, returnedTaskSettlement } from './AgentJobLifecycleService';
+import { delegatedThreadPersistenceKey } from './DelegatedContainerKey';
 import { AgentJobTaskStatusPolicy } from './AgentJobTaskStatusPolicy';
 import { parkedAgentRehydrator, type RuntimeWakeRecoveryClaim } from './ParkedAgentRehydrator';
 import { ChatErrorDiagnostics } from './ChatErrorDiagnostics';
@@ -151,12 +152,18 @@ class ConversationContainerBusyError extends Error {
 
 /**
  * Folder key for a conversation container's workspace and provider homes.
- * A woken hidden delegated thread carries the key its spawn_agent run used
- * (ParkedAgentRehydrator); every chat keeps its channel-scoped key.
+ * A hidden delegated thread always uses the key its spawn_agent run used
+ * (DelegatedContainerKey), whether or not a parked identity was applied to
+ * this turn: a different key escapes the per-key launch gate and lands in an
+ * empty workspace. Tab jobs and every chat keep the channel-scoped key.
+ * delegatedVisibility is the saved task's visibility when the caller has read it.
  */
-export function conversationPersistenceKey(channelId: string, threadId: string, state: AgentGraphState): string {
-  const delegatedKey = (state.metadata as any).containerPersistenceKey;
-  return typeof delegatedKey === 'string' && delegatedKey ? delegatedKey : `conversation:${ channelId }:${ threadId }`;
+export function conversationPersistenceKey(channelId: string, threadId: string, state: AgentGraphState, delegatedVisibility?: string): string {
+  const metadata = state.metadata as any;
+  const delegatedKey = metadata.containerPersistenceKey;
+  if (typeof delegatedKey === 'string' && delegatedKey) return delegatedKey;
+  if (metadata.delegatedJobId && delegatedVisibility === 'hidden') return delegatedThreadPersistenceKey(threadId);
+  return `conversation:${ channelId }:${ threadId }`;
 }
 
 let backendGraphWebSocketServiceInstance: BackendGraphWebSocketService | null = null;
@@ -2344,7 +2351,8 @@ export class BackendGraphWebSocketService {
     let delegatedTaskIndex = recordedTaskIndex;
     let workspacePath: string | undefined;
     let recoverExistingWorkspace = false;
-    const persistenceKey = conversationPersistenceKey(channelId, threadId, state);
+    let evictDuplicateOnResume = false;
+    let persistenceKey = conversationPersistenceKey(channelId, threadId, state);
     if (delegatedJobId) {
       const { getJob } = await import('../tools/agents/jobRegistry');
       const job = await getJob(String(delegatedJobId));
@@ -2362,7 +2370,16 @@ export class BackendGraphWebSocketService {
       }
       providerCliSnapshot ??= task?.providerCliSnapshot;
       workspacePath = task?.workspacePath;
-      recoverExistingWorkspace = Boolean(workspacePath && (task?.status === 'parked' || metadata.containerPersistenceKey));
+      const hiddenTask = (task.visibility ?? job.visibility ?? 'hidden') !== 'tab';
+      persistenceKey = conversationPersistenceKey(channelId, threadId, state, hiddenTask ? 'hidden' : 'tab');
+      // A hidden task woken with no in-process runner (after a restart, or a
+      // rehydrated parked task) holds the dormant wake claim, so this turn is
+      // its only owner: a matching container still running is a stray left by
+      // a dead process (or an earlier turn) and is evicted, not fatal (G3).
+      const dormantOwner = hiddenTask && agentJobLifecycle.isDormantWakeTurn(String(delegatedJobId), delegatedTaskIndex!)
+        && !agentJobLifecycle.isRunnerOwned(threadId);
+      recoverExistingWorkspace = Boolean((workspacePath && (task?.status === 'parked' || metadata.containerPersistenceKey)) || dormantOwner);
+      evictDuplicateOnResume = dormantOwner;
     } else {
       // Ordinary conversation containers always have a stable persistence key.
       // Recreated chats should inventory their retained container so idle close
@@ -2424,6 +2441,7 @@ export class BackendGraphWebSocketService {
       provider,
       model, state, providerCliSnapshot, workspacePath,
       recoverExistingWorkspace,
+      evictDuplicateOnResume,
       legacyConversationJobId: delegatedJobId ? `chat-${ threadId }` : undefined,
       persistenceKey,
     });
@@ -3797,6 +3815,26 @@ export class BackendGraphWebSocketService {
     if (threadIdFromMsg && agentJobLifecycle.isRunnerOwned(threadIdFromMsg)) {
       return this.routeIntoOwningRunner(channelId, threadIdFromMsg, message, metadata, Boolean(heartbeat));
     }
+    // A hidden delegated task that is mid-run but has no runner here (its
+    // runner died, or this is the instant between a park and its resume) is
+    // never an ordinary chat thread. Only its restart/decision recovery turn,
+    // which restores its identity, may run it; anything else would start a
+    // second copy as some other agent (G5). Checked before any inbox entry is
+    // claimed, so the deferred input stays queued for that owner.
+    if (threadIdFromMsg && !decisionTurn && !restartTurn) {
+      const runningHidden = await parkedAgentRehydrator.runningHiddenTask?.(threadIdFromMsg);
+      if (runningHidden && !agentJobLifecycle.isDormantWakeTurn(runningHidden.jobId, runningHidden.taskIndex)) {
+        if (agentJobLifecycle.isRunnerOwned(threadIdFromMsg)) {
+          return this.routeIntoOwningRunner(channelId, threadIdFromMsg, message, metadata, Boolean(heartbeat));
+        }
+        if (!humanInput || !runningHidden.agentId) {
+          console.warn(`[BackendGraphWS] Deferred a turn for running hidden task ${ runningHidden.jobId }#${ runningHidden.taskIndex } on thread ${ threadIdFromMsg } with no live runner (source=${ String(metadata?.source ?? 'unknown') }).`);
+          return 'deferred';
+        }
+        // A human typing into the opened thread still runs as the task's own agent, never a default persona.
+        overrideAgentId = runningHidden.agentId;
+      }
+    }
     const knownTerminalTask = threadIdFromMsg && !humanInput
       ? await parkedAgentRehydrator.terminalDelegatedTask(threadIdFromMsg)
       : undefined;
@@ -3920,7 +3958,16 @@ export class BackendGraphWebSocketService {
         }
       }
 
-      if (parkedIdentity) parkedAgentRehydrator.apply(state, parkedIdentity);
+      if (parkedIdentity && parkedAgentRehydrator.apply(state, parkedIdentity) === false) {
+        // A runner claimed the thread while this turn resolved it: its state is
+        // the runner's. Hand the input to the runner instead of running a copy.
+        if (metadata?.source !== 'sub_agent_completion' && Array.isArray(metadata?.completionEntries)) {
+          for (const entry of metadata.completionEntries as PendingCompletion[]) requeueAgentCompletionQuietly(channelId, threadId, entry);
+        }
+        const routed = await this.routeIntoOwningRunner(channelId, threadId, message, metadata, Boolean(heartbeat));
+        metadata = { ...metadata, completionEntries: [] };
+        return routed;
+      }
       this.observeDefaultSullaChat({
         channelId, threadId, agentId: parkedIdentity?.agentId ?? agentId, humanSend: !!metadata?.humanSend || metadata?.workerMappingNewHumanTurn === true,
         acceptedSeq: typeof metadata?.humanTurnAcceptedSeq === 'number' ? metadata.humanTurnAcceptedSeq : this.humanTurnSequence?.next() ?? Date.now(),

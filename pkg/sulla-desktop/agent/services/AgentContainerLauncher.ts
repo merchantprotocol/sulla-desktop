@@ -319,8 +319,9 @@ export type AgentContainerLifecycleRun = Omit<AgentContainerRun, 'prompt' | 'ins
   legacyConversationJobId?: string;
   recoverExistingWorkspace?: boolean;
   /**
-   * Set only by the task's live owner (the spawn_agent runner) when it resumes
-   * after a park. A matching container found still running is then a stray
+   * Set only by the task's live owner when it resumes after a park: the
+   * spawn_agent runner, or a dormant wake turn holding the task's wake claim
+   * with no runner in this process (BackendGraphWebSocketService). A matching container found still running is then a stray
    * duplicate copy: it is removed and the resume continues, instead of
    * failing the task with "cannot be resumed twice".
    */
