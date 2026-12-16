@@ -113,7 +113,9 @@ export class AgentCompletionRecoveryService extends Service {
           // Older persisted jobs may not have timestamps; treat them as long-pending
           // so an immediate startup recovery still delivers their saved completion.
           const queuedAtMs = task.returnedAt ?? task.finishedAt ?? job.finishedAt ?? job.createdAt ?? 0;
-          if (result && this.clock() - queuedAtMs >= minimumAgeMs) pending.push({ job, task, taskIndex, result, queuedAtMs });
+          // Immediate (startup/explicit) recovery has no age gate: a durable
+          // timestamp slightly ahead of this process clock must not strand it.
+          if (result && (minimumAgeMs <= 0 || this.clock() - queuedAtMs >= minimumAgeMs)) pending.push({ job, task, taskIndex, result, queuedAtMs });
         }
       } catch (error) {
         console.warn(`[AgentCompletionRecovery] delivery preparation failed for ${ job.jobId }; will retry:`, error);
