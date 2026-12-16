@@ -8,7 +8,7 @@
 
 import { createHash } from 'crypto';
 
-import { ByoUsageSync, type ByoUsageSource } from '@pkg/main/cloud/byoUsageSync';
+import type { ByoUsageSource } from '@pkg/main/cloud/byoUsageSync';
 
 import { usesContainerVaultAuthority } from '../../vault-broker';
 import { MeterableUsageModel } from '../database/models/MeterableUsageModel';
@@ -618,6 +618,7 @@ export abstract class BaseLanguageModel {
     // enter this path, so excluding them prevents duplicate Cloud billing.
     const provider = this.providerId?.trim().toLowerCase();
     if (provider && !['ollama', 'claude-code', 'codex', 'cursor', 'opencode', 'antigravity'].includes(provider)) {
+      const { ByoUsageSync } = await import('@pkg/main/cloud/byoUsageSync');
       const source: ByoUsageSource = executionContext?.workflow_execution_id ? 'routine' : executionContext?.job_id ? 'agent' : 'chat';
       const agent = executionContext?.agent_id || nodeName;
       await ByoUsageSync.enqueue({

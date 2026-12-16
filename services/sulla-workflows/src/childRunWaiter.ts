@@ -29,7 +29,7 @@ export class ChildRunWaiter {
       }
       if (run.status === 'failed') throw new Error(`Child run ${ childExecutionId } failed: ${ run.error ?? 'unknown error' }`);
       if (run.status === 'suspended' && run.wait_kind === 'user-input') throw new Error(`Child run ${ childExecutionId } requires user input`);
-      if (run.status !== 'running' && run.status !== 'suspended') throw new Error(`Child run ${ childExecutionId } ended ${ run.status }`);
+      if (run.status !== 'running' && run.status !== 'suspended' && run.status !== 'queued') throw new Error(`Child run ${ childExecutionId } ended ${ run.status }`);
       await this.wait(1_000);
     }
   }

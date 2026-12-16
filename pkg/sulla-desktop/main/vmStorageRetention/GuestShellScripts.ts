@@ -55,6 +55,23 @@ export const GUEST_DELETION_GUARD_SHELL = [
   '  timeout 600 rm -rf --one-file-system -- "$aside" || { echo "skip rm-failed $cand"; return 0; }',
   '  echo "ok $bytes $cand"',
   '}',
+  'sulla_set_aside() {',
+  '  root="$1"; cand="$2"',
+  '  # No du here: this runs under the exclusive lease; bytes are measured by the later delete.',
+  '  if [ ! -e "$cand" ] && [ ! -L "$cand" ]; then echo "skip missing $cand"; return 0; fi',
+  '  if [ -L "$cand" ]; then echo "skip symlink $cand"; return 0; fi',
+  '  real=$(realpath -e -- "$cand" 2>/dev/null) || { echo "skip realpath $cand"; return 0; }',
+  '  if [ "$real" != "$cand" ]; then echo "skip realpath-mismatch $cand"; return 0; fi',
+  '  case "$real" in "$root"/?*) ;; *) echo "skip outside-root $cand"; return 0;; esac',
+  '  case "${real%/*}" in "$root") ;; *) echo "skip outside-root $cand"; return 0;; esac',
+  '  if sulla_path_in_use "$real"; then echo "skip mounted-or-docker-unavailable $cand"; return 0; fi',
+  '  name=".sulla-removing-${real##*/}-$$"',
+  '  aside="$root/$name"',
+  '  if [ -e "$aside" ] || [ -L "$aside" ]; then echo "skip aside-exists $cand"; return 0; fi',
+  '  mv -- "$real" "$aside" 2>/dev/null || { echo "skip rename-failed $cand"; return 0; }',
+  '  if sulla_path_in_use "$real"; then mv -- "$aside" "$real" 2>/dev/null; echo "skip mounted-after-rename $cand"; return 0; fi',
+  '  echo "aside 0 $name $cand"',
+  '}',
   'sulla_real_root() {',
   '  [ -d "$1" ] && [ ! -L "$1" ] || exit 0',
   '  [ "$(realpath -e -- "$1")" = "$1" ] || { echo "skip root-not-canonical $1"; exit 0; }',
@@ -64,6 +81,14 @@ export const GUEST_DELETION_GUARD_SHELL = [
 export interface GuestDeletionOutcome {
   path: string;
   deleted: boolean;
+  bytes: number;
+  skipReason?: string;
+}
+
+/** A child renamed to `asideName` (same directory) to be removed later, or why it was kept. */
+export interface GuestSetAsideOutcome {
+  path: string;
+  asideName?: string;
   bytes: number;
   skipReason?: string;
 }
@@ -116,6 +141,42 @@ export class GuestDirectoryJanitor {
       ].join('\n');
       const output = await this.scripts.run('sulla-vm-retention-delete', script, [root, dryRun ? '1' : '0', ...batch], 15 * 60_000);
       outcomes.push(...GuestDirectoryJanitor.parseOutcomes(output));
+    }
+    return outcomes;
+  }
+
+  /**
+   * Renames each validated child aside inside `root` after the same symlink,
+   * canonical-path and mount checks as delete, without removing it; the caller
+   * removes the returned names through delete (which re-checks mounts) later.
+   */
+  async setAside(root: string, names: readonly string[]): Promise<GuestSetAsideOutcome[]> {
+    const outcomes: GuestSetAsideOutcome[] = [];
+    for (let index = 0; index < names.length; index += GuestDirectoryJanitor.BATCH) {
+      const batch = names.slice(index, index + GuestDirectoryJanitor.BATCH).map(name => `${ root }/${ name }`);
+      const script = [
+        'set -u',
+        GUEST_DELETION_GUARD_SHELL,
+        'root="$1"; shift',
+        'sulla_real_root "$root"',
+        'for cand in "$@"; do sulla_set_aside "$root" "$cand"; done',
+      ].join('\n');
+      const output = await this.scripts.run('sulla-vm-retention-set-aside', script, [root, ...batch], 5 * 60_000);
+      outcomes.push(...GuestDirectoryJanitor.parseSetAsideOutcomes(output));
+    }
+    return outcomes;
+  }
+
+  static parseSetAsideOutcomes(output: string): GuestSetAsideOutcome[] {
+    const outcomes: GuestSetAsideOutcome[] = [];
+    for (const line of output.split('\n')) {
+      const aside = /^aside (\d+) (\.sulla-removing-[^/\s]+) (\/.+)$/.exec(line.trim());
+      if (aside) {
+        outcomes.push({ path: aside[3], asideName: aside[2], bytes: Number(aside[1]) || 0 });
+        continue;
+      }
+      const skip = /^skip (\S+) (\/.+)$/.exec(line.trim());
+      if (skip) outcomes.push({ path: skip[2], bytes: 0, skipReason: skip[1] });
     }
     return outcomes;
   }

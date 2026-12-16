@@ -65,7 +65,7 @@ export class ChatPaneChipActivation {
   icon(item: ChatPaneItem): ChatPaneIconName {
     if (item.kind === 'url') return 'browser';
     if (item.kind === 'artifact') return 'document';
-    const name = item.name || item.path;
+    const name = item.kind === 'file' ? (item.name || item.path) : '';
     if (PDF.test(name)) return 'pdf';
     if (IMAGE.test(name)) return 'image';
     if (MEDIA.test(name)) return 'media';

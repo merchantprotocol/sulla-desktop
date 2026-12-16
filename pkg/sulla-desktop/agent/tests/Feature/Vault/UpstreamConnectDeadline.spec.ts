@@ -69,7 +69,7 @@ class ConnectProbe {
       operation: 'broker.request', method: 'POST', headers: {}, timeoutMs: 30_000, generation: 1,
       failureMessage: 'Broker upstream request failed',
       timeoutError: () => new Error('request timeout') as LocalVaultError,
-    }, {
+    } as any, {
       onRequest: () => undefined,
       onResponse: () => undefined,
       onError: (_request, error) => { this.errors.push(error) },

@@ -13,6 +13,13 @@ import { loopbackOrigin } from '@pkg/utils/instance';
 const console = Logging.background;
 const DEFAULT_URL = loopbackOrigin('http', 30122);
 
+export interface WorkflowRunStartResponse {
+  executionId: string;
+  runnerId: string;
+  queued: boolean;
+  deduplicated?: boolean;
+}
+
 export class WorkflowManagerClient {
   private lastHealth: { healthy: boolean; checkedAt: number } | null = null;
   private localToken: string | null = null;
@@ -54,8 +61,8 @@ export class WorkflowManagerClient {
     return json as T;
   }
 
-  async startRun(input: Record<string, unknown>): Promise<any> {
-    return this.request('POST', '/v1/runs', input);
+  async startRun(input: Record<string, unknown>): Promise<WorkflowRunStartResponse> {
+    return this.request<WorkflowRunStartResponse>('POST', '/v1/runs', input);
   }
 
   logFallback(operation: string, error?: unknown): void {

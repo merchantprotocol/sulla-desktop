@@ -17,6 +17,7 @@ import type { WorkflowPlaybookState } from '../../../packages/workflow-engine/sr
 import { config } from './config.js';
 import { agentOccurrence, consumeAgentOccurrence } from './agentInvocation.js';
 import { ChildRunWaiter } from './childRunWaiter.js';
+import { WorkflowAdmissionNotifier } from './WorkflowAdmissionNotifier.js';
 import { closeDb, pool } from './db.js';
 import { closeEvents, emitEvent } from './events.js';
 import { OnDemandRuntimeLauncher } from './runtime.js';
@@ -90,7 +91,7 @@ async function startChild(workflowId: string, payload: unknown): Promise<{ execu
   return json;
 }
 
-async function suspend(playbook: WorkflowPlaybookState, kind: string, payload: unknown, resumeAt?: Date): Promise<void> {
+async function suspend(playbook: WorkflowPlaybookState, kind: string, payload: unknown, notifier: WorkflowAdmissionNotifier, resumeAt?: Date): Promise<void> {
   await pool.query(
     `UPDATE workflow_executions
        SET status='suspended', playbook_state=$2::jsonb, wait_kind=$3, wait_payload=$4::jsonb,
@@ -99,9 +100,10 @@ async function suspend(playbook: WorkflowPlaybookState, kind: string, payload: u
     [executionId, JSON.stringify(playbook), kind, JSON.stringify(payload ?? null), resumeAt?.toISOString() ?? null, ownerId],
   );
   await emitEvent(executionId, playbook.workflowId, 'workflow_waiting', { waitKind: kind, resumeAt: resumeAt?.toISOString(), payload });
+  await notifier.notifyStatusChange();
 }
 
-async function settle(playbook: WorkflowPlaybookState, status: 'completed' | 'failed', error?: string): Promise<void> {
+async function settle(playbook: WorkflowPlaybookState, status: 'completed' | 'failed', notifier: WorkflowAdmissionNotifier, error?: string): Promise<void> {
   await pool.query(
     `UPDATE workflow_executions
        SET status=$2, playbook_state=$3::jsonb, error=$4, completed_at=NOW(), terminal_at=NOW(),
@@ -110,6 +112,7 @@ async function settle(playbook: WorkflowPlaybookState, status: 'completed' | 'fa
     [executionId, status, JSON.stringify(playbook), error ?? null, ownerId],
   );
   await emitEvent(executionId, playbook.workflowId, status === 'completed' ? 'workflow_completed' : 'workflow_failed', error ? { error } : {});
+  await notifier.notifyStatusChange();
 }
 
 async function assertExecutionActive(leaseToken: string): Promise<void> {
@@ -125,7 +128,7 @@ async function assertExecutionActive(leaseToken: string): Promise<void> {
   if (!active.rowCount) throw new Error(`Execution ${ executionId } is no longer active`);
 }
 
-async function executeStep(playbook: WorkflowPlaybookState, step: PlaybookStepResult): Promise<{ playbook: WorkflowPlaybookState; exit?: boolean }> {
+async function executeStep(playbook: WorkflowPlaybookState, step: PlaybookStepResult, notifier: WorkflowAdmissionNotifier): Promise<{ playbook: WorkflowPlaybookState; exit?: boolean }> {
   switch (step.action) {
   case 'node_completed': {
     await emitEvent(executionId, playbook.workflowId, 'node_started', { nodeLabel: node(playbook, step.nodeId)?.data?.label ?? step.nodeId }, step.nodeId);
@@ -175,7 +178,7 @@ async function executeStep(playbook: WorkflowPlaybookState, step: PlaybookStepRe
   case 'transfer_workflow': {
     const child = await startChild(step.targetWorkflowId, step.payload);
     const next = await completeNode(playbook, step.nodeId, { transferredTo: child.executionId });
-    await settle(next, 'completed');
+    await settle(next, 'completed', notifier);
     return { playbook: next, exit: true };
   }
   case 'wait': {
@@ -183,19 +186,19 @@ async function executeStep(playbook: WorkflowPlaybookState, step: PlaybookStepRe
     const resumeAt = new Date(Date.now() + Math.max(0, step.durationMs));
     const next = completeSubAgent(playbook, step.nodeId, `Wait completed at ${ resumeAt.toISOString() }`).updatedPlaybook;
     await checkpoint(next, step.nodeId, { resumeAt: resumeAt.toISOString() });
-    await suspend(next, 'timer', { nodeId: step.nodeId }, resumeAt);
+    await suspend(next, 'timer', { nodeId: step.nodeId }, notifier, resumeAt);
     return { playbook: next, exit: true };
   }
   case 'await_user_input':
     await emitEvent(executionId, playbook.workflowId, 'node_started', { nodeLabel: node(playbook, step.nodeId)?.data?.label ?? step.nodeId }, step.nodeId);
     await emitEvent(executionId, playbook.workflowId, 'node_waiting', { promptText: step.promptText }, step.nodeId);
-    await suspend(step.updatedPlaybook, 'user-input', { nodeId: step.nodeId, promptText: step.promptText });
+    await suspend(step.updatedPlaybook, 'user-input', { nodeId: step.nodeId, promptText: step.promptText }, notifier);
     return { playbook: step.updatedPlaybook, exit: true };
   case 'workflow_completed':
-    await settle(step.updatedPlaybook, 'completed');
+    await settle(step.updatedPlaybook, 'completed', notifier);
     return { playbook: step.updatedPlaybook, exit: true };
   case 'workflow_failed':
-    await settle(step.updatedPlaybook, 'failed', step.error);
+    await settle(step.updatedPlaybook, 'failed', notifier, step.error);
     return { playbook: step.updatedPlaybook, exit: true };
   case 'waiting_for_sub_agents':
     throw new Error(`Workflow frontier is blocked on nodes: ${ step.missingUpstream.join(', ') }`);
@@ -220,6 +223,7 @@ async function main(): Promise<void> {
   if (!leased.rowCount) throw new Error(`Execution ${ executionId } is already owned or terminal`);
   let playbook = leased.rows[0].playbook_state as WorkflowPlaybookState;
   if (!playbook) throw new Error(`Execution ${ executionId } has no persisted playbook state`);
+  const admissionNotifier = new WorkflowAdmissionNotifier(config.managerUrl, runToken);
   const heartbeat = setInterval(() => void pool.query(
     `UPDATE workflow_executions SET heartbeat_at=NOW(), lease_expires_at=NOW()+INTERVAL '60 seconds'
      WHERE execution_id=$1 AND owner_id=$2 AND lease_token=$3`,
@@ -229,7 +233,7 @@ async function main(): Promise<void> {
   try {
     for (let iteration = 0; iteration < 10_000; iteration++) {
       await assertExecutionActive(leaseToken);
-      const outcome = await executeStep(playbook, processNextStep(playbook));
+      const outcome = await executeStep(playbook, processNextStep(playbook), admissionNotifier);
       playbook = outcome.playbook;
       if (outcome.exit) return;
     }
@@ -237,7 +241,7 @@ async function main(): Promise<void> {
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     playbook = { ...playbook, status: 'failed', error: message };
-    await settle(playbook, 'failed', message);
+    await settle(playbook, 'failed', admissionNotifier, message);
     throw error;
   } finally {
     clearInterval(heartbeat);

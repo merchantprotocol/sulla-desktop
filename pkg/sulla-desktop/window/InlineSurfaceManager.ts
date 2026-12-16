@@ -31,6 +31,11 @@ export interface InlineBrowserHostLayoutSource {
   onDisposed?(listener: () => void): (() => void) | null;
 }
 
+export interface InlineSurfaceVisibilityController {
+  sleep(sessionId: string, view: WebContentsView): void;
+  wake(sessionId: string, view: WebContentsView): void;
+}
+
 interface InlineHostLayoutState {
   key: object;
   bounds: Rectangle | null | undefined;
@@ -42,6 +47,7 @@ interface InlineHostLayoutState {
 export class InlineSurfaceManager {
   private readonly surfaces = new Map<string, InlineSurfaceRecord>();
   private readonly hostLayouts = new Map<string, InlineHostLayoutState>();
+  private visibilityController: InlineSurfaceVisibilityController | null = null;
 
   constructor(
     private readonly views: InlineBrowserViewSource,
@@ -49,6 +55,10 @@ export class InlineSurfaceManager {
     private readonly windows: InlineBrowserWindowLookup,
     private readonly isSyntheticInput: (webContents: WebContents) => boolean = isRecentSyntheticInput,
   ) {}
+
+  setVisibilityController(controller: InlineSurfaceVisibilityController | null): void {
+    this.visibilityController = controller;
+  }
 
   /** Attach/update or detach one session's view while leaving every tab-focus state untouched. */
   setBounds(sessionId: string, rect: InlineBrowserRect, visible: boolean): boolean {
@@ -212,6 +222,11 @@ export class InlineSurfaceManager {
       try { record.owner.contentView.removeChildView(record.view); } catch { /* already detached */ }
     }
     record.attached = false;
+    this.visibilityController?.sleep(record.sessionId, record.view);
+    if (!this.visibilityController && !record.view.webContents.isDestroyed()) {
+      record.view.setVisible(false);
+      record.view.webContents.setBackgroundThrottling(true);
+    }
   }
 
   private place(record: InlineSurfaceRecord, raised = false): boolean {
@@ -241,6 +256,11 @@ export class InlineSurfaceManager {
 
     try {
       record.view.setBounds({ x: x + (hostBounds?.x ?? 0), y: y + (hostBounds?.y ?? 0), width, height });
+      this.visibilityController?.wake(record.sessionId, record.view);
+      if (!this.visibilityController) {
+        record.view.setVisible(true);
+        record.view.webContents.setBackgroundThrottling(false);
+      }
       if (!record.attached || raised) {
         record.owner.contentView.addChildView(record.view);
         record.attached = true;

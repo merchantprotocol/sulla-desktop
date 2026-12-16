@@ -107,13 +107,7 @@
             </p>
           </div>
           <p
-            v-if="detail.missingLog"
-            class="text-sm text-[var(--text-muted)]"
-          >
-            This conversation is indexed in the database, but its message log file is missing.
-          </p>
-          <p
-            v-else-if="!detail.entries.length"
+            v-if="!detail.entries.length"
             class="text-sm text-[var(--text-muted)]"
           >
             No messages logged yet.

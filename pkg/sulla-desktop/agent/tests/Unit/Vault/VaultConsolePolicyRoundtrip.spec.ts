@@ -2,6 +2,7 @@
 
 import { describe, expect, it } from 'vitest';
 
+// @ts-ignore The Vault console fixture is JavaScript with no declaration file; ts-ignore keeps this valid in every typecheck graph.
 import { ItemEditorView } from '../../../../../../services/sulla-vault/console/local/app/ItemEditorView.js';
 
 describe('Vault console policy edit round-trip', () => {

@@ -524,6 +524,38 @@ export const GraphRegistry = {
   },
 
   /**
+   * One run of a singleton domain memory writer (memory/writers). The thread
+   * id is the writer's stable memory-writer:<domain>:<bootEpoch> id, so the
+   * provider resumes the same session every run; the state carries only the
+   * new range as one flattened observer message. modelSlot 'primary' keeps
+   * the normal native tools (the subconscious slot denies them); the tool
+   * allowance is passed through allowedToolNames unchanged. Silent, no
+   * recalled-memory injection, never compacted: the writer resets instead.
+   */
+  createDomainMemoryWriter: async function(opts: {
+    domain:       string;
+    threadId:     string;
+    systemPrompt: string;
+    userMessage:  string;
+    tools:        string[];
+    abort?:       AbortController;
+  }): Promise<{ graph: Graph<BaseThreadState>; state: BaseThreadState; threadId: string }> {
+    const graph = createSubconsciousGraph();
+    const state = await buildSubconsciousState({
+      systemPrompt:       opts.systemPrompt,
+      tools:              opts.tools,
+      userMessage:        opts.userMessage,
+      agentLabel:         `memory-writer-${ opts.domain }`,
+      silent:             true,
+      threadId:           opts.threadId,
+      modelSlot:          'primary',
+      injectObservations: false,
+      parentAbortSignal:  opts.abort,
+    });
+    return { graph, state, threadId: state.metadata.threadId };
+  },
+
+  /**
    * Create a Tool-Result Digester graph — single-pass compression of stale
    * tool_result blocks into trusted-citation digests. Uses a responseHandler
    * to parse XML <DIGEST> instructions into a tool_use_id → digest map; the
@@ -1097,8 +1129,19 @@ async function buildSubconsciousState(opts: {
       recall looks like a total stall on the canvas). */
   workflowNodeId?:       string;
   workflowParentChannel?: string;
+  /**
+   * Stable thread/conversation id. Provider CLIs (Claude Code, Codex) key
+   * their resumable session on it, so a long-lived caller (the domain memory
+   * writers) keeps one stateful session across runs. Default: a fresh
+   * ephemeral subconscious_<ts>_<n> id per run.
+   */
+  threadId?:             string;
+  /** Model slot override. Default 'subconscious' (observer: native actor tools denied). */
+  modelSlot?:            'primary' | 'subconscious';
+  /** Recorded on metadata; the subconscious node never injects recalled memory. */
+  injectObservations?:   boolean;
 }): Promise<BaseThreadState> {
-  const threadId = `subconscious_${ Date.now() }_${ ++threadCounter }`;
+  const threadId = opts.threadId || `subconscious_${ Date.now() }_${ ++threadCounter }`;
 
   const llmModel = await SullaSettingsModel.get('remoteModel', '');
   const llmLocal = false;
@@ -1145,7 +1188,8 @@ async function buildSubconsciousState(opts: {
       isSubAgent:           true,
       // Observers are the one sub-agent class that belongs on the fast
       // subconscious chat peer (see modelSlotRouting.ts).
-      modelSlot:            'subconscious',
+      modelSlot:            opts.modelSlot ?? 'subconscious',
+      injectObservations:   opts.injectObservations,
       subAgentDepth:        0,
       llmModel,
       llmLocal,

@@ -2,7 +2,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { SharedModelCatalogClient } from '../../../languagemodels/sharedModelCatalog';
 
-const jsonResponse = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+const jsonResponse = (body: unknown, headers: Record<string, string> = {}) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json', ...headers } });
 
 describe('shared model catalog', () => {
   it('rejects invalid schema and keeps the last-known-good metadata', async() => {
@@ -21,9 +21,10 @@ describe('shared model catalog', () => {
     // risk: explicit selection / unverified catalog
     const client = new SharedModelCatalogClient(vi.fn().mockRejectedValue(new Error('offline')) as any, () => 1, async() => null, async() => undefined);
     expect(await client.listProviders()).toEqual([]);
+    expect(client.getStatus().state).toBe('unavailable');
   });
 
-  it('returns persisted cache immediately and attempts stale refresh without losing it on failure', async() => {
+  it('preserves persisted cache when the awaited stale refresh fails', async() => {
     const prior = [{ id: 'deepseek', name: 'DeepSeek', models: [{ id: 'deepseek-v4-pro', name: 'deepseek-v4-pro' }] }];
     const fetcher = vi.fn().mockRejectedValue(new Error('offline'));
     const client = new SharedModelCatalogClient(fetcher as any, () => 999999, async() => ({ authority: 'shared-model-catalog', schemaVersion: 1, fetchedAt: 1, providers: prior }), async() => undefined);
@@ -52,9 +53,94 @@ describe('shared model catalog', () => {
   it('does not fetch for fresh cache reads', async() => {
     const fetcher = vi.fn();
     const cached = [{ id: 'openai', name: 'OpenAI', models: [{ id: 'gpt-6-sol', name: 'GPT 6 Sol' }] }];
-    const client = new SharedModelCatalogClient(fetcher as any, () => 200, async() => ({ authority: 'shared-model-catalog', schemaVersion: 1, fetchedAt: 100, providers: cached }), async() => undefined);
+    const client = new SharedModelCatalogClient(fetcher as any, () => 200, async() => ({ authority: 'shared-model-catalog', schemaVersion: 1, fetchedAt: 100, validatedAt: 100, providers: cached }), async() => undefined);
     expect(await client.listProviders()).toEqual(cached);
     expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  // Story: Jonathon sees a newly published model catalog on the first read after cache expiry instead of a locally recent stale revision
+  // Asked: 2026-12-14 · Source: Account Manager A3 fix-round brief
+  // Catches: an old cache envelope without validatedAt being treated as fresh because fetchedAt is recent
+  it('revalidates a legacy cache with recent fetchedAt and returns the newer revision immediately', async() => {
+    const now = Date.parse('2026-12-14T20:00:00Z');
+    const oldRevision = 'a'.repeat(64);
+    const newRevision = 'b'.repeat(64);
+    const prior = [{ id: 'codex', name: 'Codex', models: [{ id: 'gpt-6.2-astra', name: 'GPT 6.2 Astra', revision: oldRevision }] }];
+    const newer = [{ id: 'codex', name: 'Codex', models: [{ id: 'gpt-6.3-astra', name: 'GPT 6.3 Astra' }] }];
+    const legacyCache = { authority: 'shared-model-catalog', schemaVersion: 1, fetchedAt: now - 1_000, providers: prior };
+    const offlineClient = new SharedModelCatalogClient(vi.fn().mockRejectedValue(new Error('offline')) as any, () => now,
+      async() => legacyCache, async() => undefined);
+
+    expect(await offlineClient.listProviders()).toEqual(prior);
+    expect(offlineClient.getStatus()).toMatchObject({ state: 'stale', fetchedAt: now - 1_000 });
+
+    let saved: any;
+    const fetcher = vi.fn().mockResolvedValue(jsonResponse({ schemaVersion: 1, revision: newRevision, providers: newer }, { date: new Date(now).toUTCString() }));
+    const client = new SharedModelCatalogClient(fetcher as any, () => now, async() => legacyCache,
+      async(_key, value) => { saved = value; });
+
+    const refreshed = await client.listProviders();
+    expect(refreshed[0].models).toEqual([{ ...newer[0].models[0], revision: newRevision }]);
+    expect(client.getStatus()).toMatchObject({ state: 'fresh', fetchedAt: now });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(saved).toMatchObject({ fetchedAt: now, validatedAt: now, providers: refreshed });
+  });
+
+  // Story: Jonathon never has a stale edge response overwrite a previously verified model catalog
+  // Asked: 2026-12-14 · Source: Account Manager A3 fix-round brief
+  // Catches: an aged HTTP 200 advancing freshness or replacing the last-known-good catalog
+  it('keeps verified content stale when a successful HTTP response is already aged out', async() => {
+    const now = Date.parse('2026-12-14T20:00:00Z');
+    const prior = [{ id: 'codex', name: 'Codex', models: [{ id: 'gpt-6.2-astra', name: 'GPT 6.2 Astra' }] }];
+    const aged = [{ id: 'codex', name: 'Codex', models: [{ id: 'obsolete-revision', name: 'Obsolete revision' }] }];
+    const setCache = vi.fn();
+    const fetcher = vi.fn().mockResolvedValue(jsonResponse({ schemaVersion: 1, providers: aged }, {
+      date: new Date(now).toUTCString(), age: '301',
+    }));
+    const client = new SharedModelCatalogClient(fetcher as any, () => now,
+      async() => ({ authority: 'shared-model-catalog', schemaVersion: 1, fetchedAt: now - 600_000, validatedAt: now - 600_000, providers: prior }), setCache);
+
+    expect(await client.listProviders()).toEqual(prior);
+    expect(client.getStatus()).toMatchObject({ state: 'stale', fetchedAt: now - 600_000 });
+    expect(setCache).not.toHaveBeenCalled();
+  });
+
+  // Story: Jonathon sees a valid newer catalog on the first model-picker read after the verified cache expires
+  // Asked: 2026-12-14 · Source: Account Manager A3 fix-round brief
+  // Catches: an expired read returning the old revision while refresh continues in the background
+  it('returns and persists a valid newer revision on the first post-TTL read', async() => {
+    const now = Date.parse('2026-12-14T20:00:00Z');
+    const prior = [{ id: 'codex', name: 'Codex', models: [{ id: 'gpt-6.2-astra', name: 'GPT 6.2 Astra' }] }];
+    const newer = [{ id: 'codex', name: 'Codex', models: [{ id: 'gpt-6.3-astra', name: 'GPT 6.3 Astra' }] }];
+    const setCache = vi.fn();
+    const client = new SharedModelCatalogClient(vi.fn().mockResolvedValue(jsonResponse(
+      { schemaVersion: 1, providers: newer }, { date: new Date(now).toUTCString(), age: '0' },
+    )) as any, () => now,
+    async() => ({ authority: 'shared-model-catalog', schemaVersion: 1, fetchedAt: now - 300_001, validatedAt: now - 300_001, providers: prior }), setCache);
+
+    expect(await client.listProviders()).toEqual(newer);
+    expect(setCache).toHaveBeenCalledWith('sharedModelCatalogCache', expect.objectContaining({
+      fetchedAt: now, validatedAt: now, providers: newer,
+    }));
+  });
+
+  // Story: Jonathon sees current catalog models even when their upstream source receipt was collected earlier
+  // Asked: 2026-12-14 · Source: Account Manager A3 fix-round brief
+  // Catches: source fetchedAt being confused with HTTP response freshness and rejecting a current catalog
+  it('accepts a current origin response with an old upstream source receipt', async() => {
+    const now = Date.parse('2026-12-14T20:00:00Z');
+    const source = { id: 'openai-models', fetchedAt: '2026-11-01T00:00:00Z' };
+    const providers = [{ id: 'codex', name: 'Codex', models: [{
+      id: 'gpt-6.3-astra', name: 'GPT 6.3 Astra', provenance: { sourceId: source.id, upstreamModelId: 'gpt-6.3-astra', status: 'verified' },
+    }] }];
+    const client = new SharedModelCatalogClient(vi.fn().mockResolvedValue(jsonResponse(
+      { schemaVersion: 1, sources: [source], providers }, { date: new Date(now).toUTCString() },
+    )) as any, () => now, async() => null, async() => undefined);
+
+    expect(await client.listProviders()).toEqual([{
+      ...providers[0], models: [{ ...providers[0].models[0], source }],
+    }]);
+    expect(client.getStatus().state).toBe('fresh');
   });
 
   it('coalesces refresh and sends only anonymous metadata requests', async() => {
@@ -63,7 +149,7 @@ describe('shared model catalog', () => {
     await Promise.all([client.listProviders(), client.listProviders()]);
     expect(fetcher).toHaveBeenCalledTimes(1);
     const [, init] = fetcher.mock.calls[0];
-    expect(init).toEqual(expect.objectContaining({ method: 'GET', headers: { Accept: 'application/json' } }));
+    expect(init).toEqual(expect.objectContaining({ method: 'GET', cache: 'no-store', headers: { Accept: 'application/json' } }));
     expect(JSON.stringify(init)).not.toMatch(/authorization|api.?key|token|credential/i); // risk: credentials
   });
 

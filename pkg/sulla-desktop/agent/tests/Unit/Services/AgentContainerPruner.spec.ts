@@ -20,7 +20,8 @@ import type {
 } from '@pkg/main/agentContainerPrune/AgentContainerPruneTypes';
 
 const NOW = Date.parse('2026-12-10T00:00:00.000Z');
-const RETENTION = 24 * 60 * 60 * 1_000;
+const HOUR = 60 * 60 * 1_000;
+const RETENTION = 24 * HOUR;
 const TERMINAL: AgentContainerJobState = { status: 'found', jobStatus: 'completed', taskStatus: 'completed' };
 const ACTIVE: AgentContainerJobState = { status: 'found', jobStatus: 'running', taskStatus: 'running' };
 const UNKNOWN_JOB: AgentContainerJobState = { status: 'unknown' };
@@ -151,7 +152,7 @@ function makePruner(input: {
 }
 
 describe('AgentContainerPruneEligibilityPolicy', () => {
-  const policy = new AgentContainerPruneEligibilityPolicy(RETENTION);
+  const policy = new AgentContainerPruneEligibilityPolicy();
 
   // risk: data loss — a live worker may be pushing or committing even when disk pressure is high.
   it('never prunes a running container', () => {
@@ -199,8 +200,8 @@ describe('AgentContainerPruneEligibilityPolicy', () => {
     expect(decision).toMatchObject({ eligible: false, reason: 'protected-container' });
   });
 
-  // risk: data loss — the 24-hour timer must include the exact boundary and must not prune one millisecond early.
-  it('uses an inclusive 24-hour timer boundary', () => {
+  // risk: data loss — the default 24 h timer must include the exact boundary and must not prune one millisecond early.
+  it('uses an inclusive 24 h default timer boundary', () => {
     expect(policy.assess(container({ finishedAtMs: NOW - RETENTION }), TERMINAL, NOW, 'timer').eligible).toBe(true);
     expect(policy.assess(container({ finishedAtMs: NOW - RETENTION + 1 }), TERMINAL, NOW, 'timer'))
       .toMatchObject({ eligible: false, reason: 'retention-not-met' });
@@ -266,14 +267,12 @@ describe('AgentContainerPruneEligibilityPolicy', () => {
       .toMatchObject({ eligible: false, reason: 'job-not-terminal' });
   });
 
-  // risk: data loss — chat containers use Docker lifecycle evidence, never a fabricated delegated-job task index.
-  it('recognizes an exited chat container through the separate chat-lifecycle evidence path', () => {
-    const decision = policy.assess(chatContainer(), { status: 'chat-lifecycle' }, NOW, 'timer');
-
-    expect(decision).toMatchObject({ eligible: true, reason: 'eligible', jobId: 'chat-thread-1' });
-    expect(decision.taskIndex).toBeUndefined();
-    expect(policy.assess(chatContainer(), TERMINAL, NOW, 'timer'))
-      .toMatchObject({ eligible: false, reason: 'chat-lifecycle-evidence-missing' });
+  // risk: data loss — C8: a top-level chat container is never removed, on the timer or under disk pressure.
+  it('C8 never makes an exited top-level chat container eligible, on either path', () => {
+    for (const path of ['timer', 'pressure'] as const) {
+      expect(policy.assess(chatContainer({ finishedAtMs: NOW - 30 * RETENTION }), { status: 'chat-lifecycle' }, NOW, path))
+        .toMatchObject({ eligible: false, reason: 'chat-never-removed', jobId: 'chat-thread-1' });
+    }
   });
 });
 
@@ -394,7 +393,7 @@ describe('AgentContainerDiskUsageProbe and AgentContainerPruner', () => {
     ['failed probe', unavailableSnapshot()],
     ['nonsense probe', nonsenseSnapshot()],
   ])('fails closed on a %s and runs only the timer path', async(_label, initial) => {
-    const young = container({ finishedAtMs: NOW - 60 * 60 * 1_000 });
+    const young = container({ finishedAtMs: NOW - RETENTION + 1 });
     const { pruner, inventory } = makePruner({ containers: [young], readings: [initial, initial] });
 
     const result = await pruner.runScheduledPass();
@@ -519,8 +518,8 @@ describe('AgentContainerDiskUsageProbe and AgentContainerPruner', () => {
 });
 
 describe('AgentContainerPruner chat-lifecycle containers', () => {
-  // risk: orphaned chat workspace retention — exited chats have no registry row but expire from Docker FinishedAt.
-  it('prunes an exited chat container after retention without querying the delegated-job registry', async() => {
+  // risk: data loss — C8: an old exited top-level chat container is kept, without querying the delegated-job registry.
+  it('C8 keeps an exited chat container past retention without querying the delegated-job registry', async() => {
     const id = 'chat-expired';
     const finishedAt = new Date(NOW - RETENTION - 1).toISOString();
     const inspect = {
@@ -561,19 +560,17 @@ describe('AgentContainerPruner chat-lifecycle containers', () => {
 
     const result = await pruner.runScheduledPass();
 
-    expect(result.removed).toMatchObject([{ id, jobId: 'chat-thread-1', name: 'sulla-agent-chat-thread-1' }]);
-    expect(result.removed[0]).not.toHaveProperty('taskIndex');
+    expect(result.removed).toEqual([]);
+    expect(result.skippedCounts['chat-never-removed']).toBe(1);
     expect(jobRegistry.getTaskState).not.toHaveBeenCalled();
     expect(dockerCommands).toEqual([
       ['ps', '-a', '--filter', 'label=com.sulla.workload=agent', '--format', '{{.ID}}'],
       ['inspect', '--size', id],
-      ['inspect', '--size', id],
-      ['rm', '-v', id],
     ]);
   });
 
-  // risk: orphaned chat workspace retention — timer cleanup keeps chats younger than 24 hours.
-  it('keeps an exited chat container too young for the timer', async() => {
+  // risk: data loss — C8: timer cleanup keeps chat containers.
+  it('C8 keeps an exited chat container on the timer', async() => {
     const young = chatContainer({ id: 'chat-young', finishedAtMs: NOW - 60 * 60 * 1_000 });
     const inventory = new InventoryHarness([young]);
     const jobLookup = vi.fn(async() => TERMINAL);
@@ -582,12 +579,12 @@ describe('AgentContainerPruner chat-lifecycle containers', () => {
     const result = await pruner.runScheduledPass();
 
     expect(inventory.removed).toHaveLength(0);
-    expect(result.skippedCounts['retention-not-met']).toBe(1);
+    expect(result.skippedCounts['chat-never-removed']).toBe(1);
     expect(jobLookup).not.toHaveBeenCalled();
   });
 
-  // risk: disk exhaustion — young chat containers follow the same immediate pressure path as delegated workers.
-  it('prunes a dead chat container under pressure before the retention timer', async() => {
+  // risk: data loss — C8: disk pressure never removes a chat container either.
+  it('C8 keeps a dead chat container under disk pressure', async() => {
     const young = chatContainer({ id: 'chat-pressure-young', status: 'dead', finishedAtMs: NOW - 60 * 60 * 1_000 });
     const inventory = new InventoryHarness([young]);
     const jobLookup = vi.fn(async() => TERMINAL);
@@ -596,7 +593,8 @@ describe('AgentContainerPruner chat-lifecycle containers', () => {
     const result = await pruner.runScheduledPass();
 
     expect(result.path).toBe('pressure');
-    expect(inventory.removed).toEqual([young.id]);
+    expect(inventory.removed).toEqual([]);
+    expect(result.skippedCounts['chat-never-removed']).toBe(1);
     expect(jobLookup).not.toHaveBeenCalled();
   });
 

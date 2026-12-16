@@ -8,7 +8,15 @@ export type ProviderPace = 'spend' | 'steady' | 'conserve' | 'hard-conserve';
 export type MachinePriority = 'human-first' | 'balanced' | 'sulla-first';
 export interface BudgetPolicy {
   updatedAt?: string;
-  machine?: { priority?: MachinePriority; prioritySetBy?: string; priorityUntil?: string | null; max_concurrent_workers?: number; reason?: string; [key: string]: unknown };
+  machine?: {
+    priority?: MachinePriority;
+    prioritySetBy?: string;
+    priorityUntil?: string | null;
+    /** Legacy storage name for the workflow-job concurrency limit; this does not cap agent runs. */
+    max_concurrent_workers?: number;
+    reason?: string;
+    [key: string]: unknown;
+  };
   providers?: Record<string, { pace?: ProviderPace; advice?: string; [key: string]: unknown }>;
 }
 

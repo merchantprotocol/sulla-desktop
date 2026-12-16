@@ -108,7 +108,7 @@ describe('sendJobMessage', () => {
     // risk: parent sees a false delivery claim while the worker's next model call has not consumed the row.
     runtime.targetsForJob.mockResolvedValue([{ jobId: 'parent-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'running', threadId: 'parent-thread' }]);
     runtime.steerBusyMessage.mockReturnValue(true);
-    runtime.messagesForTask.mockResolvedValue([{ id: 'queued-message', deliveredAt: 123 } as any]);
+    runtime.messagesForTask.mockResolvedValue([{ id: 'queued-message', deliveredAt: 123 }] as never);
 
     const response = await sendJobMessage({ jobId: 'parent-job', taskIndex: 0, message: 'manager update' });
 

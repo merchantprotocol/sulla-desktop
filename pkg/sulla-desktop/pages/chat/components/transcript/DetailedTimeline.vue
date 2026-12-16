@@ -6,11 +6,12 @@
 -->
 <template>
   <div class="dtr-conversation" aria-label="Detailed conversation timeline">
-    <template v-for="segment in segments" :key="segment.id">
+    <div v-if="topSpacer > 0" class="dtr-window-spacer" :style="{ height: `${topSpacer}px` }" aria-hidden="true" />
+    <template v-for="segment in visibleSegments" :key="segment.id">
       <div
         v-for="item in segment.leading"
         :key="item.id"
-        :ref="element => item.kind === 'message' && registerLine(item.entry.id, element)"
+        :ref="element => item.kind === 'message' && registerWindowLine(item.id, item.entry.id, element)"
         class="dtr-message"
         data-kind="user"
       >
@@ -19,23 +20,30 @@
         </div>
       </div>
       <section v-if="segment.header || segment.items.length" class="dtr-turn" :aria-label="segment.header ? `${segment.header.header.agent} turn at ${segment.header.header.time}` : 'Detailed activity'">
-        <div v-if="segment.header" class="dtr-th">
+        <div
+          v-if="segment.header"
+          :ref="element => segment.header && registerWindowElement(segment.header.id, element)"
+          class="dtr-th"
+          :class="{ 'dtr-window-segment-end': segment.headerIsLast }"
+        >
           <strong>{{ segment.header.header.agent }}</strong>
           <time>{{ segment.header.header.time }}</time>
           <code v-if="segment.header.header.model">{{ segment.header.header.model }}</code>
           <span v-for="metadata in segment.header.header.metadata" :key="metadata">{{ metadata }}</span>
         </div>
-        <ol v-if="segment.items.length" class="dtr-trace">
-          <template v-for="item in segment.items" :key="item.id">
+        <ol v-if="segment.items.length" class="dtr-trace" :class="{ 'dtr-trace-start': segment.firstVisibleEventIsFirst }">
+          <template v-for="(item, itemIndex) in segment.items" :key="item.id">
             <TraceRow
               v-if="item.kind === 'trace'"
-              :ref="element => registerTrace(item.row, element)"
+              :ref="element => registerWindowTrace(item.id, item.row, element)"
+              :class="{ 'dtr-window-segment-end': segment.lastVisibleRowIsLast && itemIndex === segment.items.length - 1 }"
               :row="item.row"
             />
             <li
               v-else-if="item.kind === 'browser'"
-              :ref="element => registerLine(item.id, element)"
+              :ref="element => registerWindowLine(item.id, item.id, element)"
               class="dtr-browser"
+              :class="{ 'dtr-window-segment-end': segment.lastVisibleRowIsLast && itemIndex === segment.items.length - 1 }"
             >
               <AgentBrowserCard
                 :session="item.session"
@@ -47,8 +55,9 @@
             </li>
             <li
               v-else-if="item.kind === 'waiting'"
-              :ref="element => registerLine(item.id, element)"
+              :ref="element => registerWindowLine(item.id, item.id, element)"
               class="dtr-waiting"
+              :class="{ 'dtr-window-segment-end': segment.lastVisibleRowIsLast && itemIndex === segment.items.length - 1 }"
             >
               <span class="dtr-waiting-ic" aria-hidden="true"><span /></span>
               <div class="dtr-waiting-content">
@@ -62,16 +71,18 @@
             </li>
             <li
               v-else-if="item.kind === 'message' && item.entry.kind === 'activity'"
-              :ref="element => registerLine(item.entry.id, element)"
+              :ref="element => registerWindowLine(item.id, item.entry.id, element)"
               class="dtr-activity"
+              :class="{ 'dtr-window-segment-end': segment.lastVisibleRowIsLast && itemIndex === segment.items.length - 1 }"
             >
               <span class="dtr-activity-label">{{ item.entry.label }}</span>
               <span>{{ item.entry.text }}</span>
             </li>
             <li
               v-else-if="item.kind === 'message' && item.entry.kind === 'card'"
-              :ref="element => registerLine(item.entry.id, element)"
+              :ref="element => registerWindowLine(item.id, item.entry.id, element)"
               class="dtr-message"
+              :class="{ 'dtr-window-segment-end': segment.lastVisibleRowIsLast && itemIndex === segment.items.length - 1 }"
               :data-kind="item.entry.message.kind"
             >
               <div class="dtr-message-content">
@@ -86,6 +97,7 @@
         </ol>
       </section>
     </template>
+    <div v-if="bottomSpacer > 0" class="dtr-window-spacer" :style="{ height: `${bottomSpacer}px` }" aria-hidden="true" />
   </div>
 </template>
 
@@ -98,19 +110,25 @@ import MessageRouter from './MessageRouter.vue';
 import TraceRow from './TraceRow.vue';
 import TurnWaiting from './TurnWaiting.vue';
 import { DetailedTimelineElementRegistrar } from './DetailedTimelineElementRegistrar';
-import { DetailedTimelineSegmenter, type DetailedTimelineItem } from './DetailedTimelineProjection';
+import { DetailedTimelineSegmenter, type DetailedTimelineItem, type DetailedTimelineSegment } from './DetailedTimelineProjection';
 import type { TraceRow as TraceRowModel } from './traceTypes';
 
 const props = defineProps<{
   items: readonly DetailedTimelineItem[];
+  segments: readonly DetailedTimelineSegment[];
+  windowStart: number;
+  windowEnd: number;
+  topSpacer: number;
+  bottomSpacer: number;
   registerElement: (id: string, element: unknown) => void;
+  registerWindowElement: (id: string, element: unknown) => void;
   browserSessions: InlineBrowserSessionStore;
   toastController: ChatActionToastController;
 }>();
 defineEmits<{ (event: 'stop'): void; (event: 'resend'): void; (event: 'toggle-browser', sessionId: string): void }>();
 const segmenter = new DetailedTimelineSegmenter();
 const elementRegistrar = new DetailedTimelineElementRegistrar(props.registerElement);
-const segments = computed(() => segmenter.segment(props.items));
+const visibleSegments = computed(() => segmenter.window(props.segments, props.windowStart, props.windowEnd));
 const ownedMessageIds = computed(() => {
   const ids = new Set<string>();
   for (const item of props.items) if (item.kind === 'message') {
@@ -125,13 +143,28 @@ function registerTrace(row: TraceRowModel, element: unknown): void {
 }
 
 function registerLine(id: string, element: unknown): void { props.registerElement(id, element); }
+
+function registerWindowElement(id: string, element: unknown): void { props.registerWindowElement(id, element); }
+
+function registerWindowLine(itemId: string, lineId: string, element: unknown): void {
+  registerLine(lineId, element);
+  registerWindowElement(itemId, element);
+}
+
+function registerWindowTrace(itemId: string, row: TraceRowModel, element: unknown): void {
+  registerTrace(row, element);
+  registerWindowElement(itemId, element);
+}
 </script>
 
 <style scoped>
 .dtr-conversation { box-sizing: border-box; width: 100%; margin: 0; padding: 8px 0 28px; }
-.dtr-turn { margin: 0 0 8px; }
+.dtr-turn { margin: 0; }
+.dtr-window-spacer { width: 100%; pointer-events: none; }
 /* Approved row geometry: 24px icon column plus 10px text gap; the opaque icon backplate masks the centered rail. */
-.dtr-trace { position: relative; width: 100%; box-sizing: border-box; margin: 6px 0 0; padding: 0; list-style: none; }
+.dtr-trace { position: relative; width: 100%; box-sizing: border-box; margin: 0; padding: 0; list-style: none; }
+.dtr-trace-start { margin-top: 6px; }
+.dtr-window-segment-end { margin-bottom: 8px !important; }
 .dtr-trace::before { content: ''; position: absolute; left: 11.5px; top: 14px; bottom: 14px; width: 1px; background: var(--border-muted); }
 .dtr-th { position: relative; display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 14px; padding-left: 34px; color: var(--text-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .dtr-th strong { color: var(--text-primary); font-size: 13px; font-weight: 600; }
