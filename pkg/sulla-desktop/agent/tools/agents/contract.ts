@@ -130,6 +130,10 @@ export function contractCandidate(contract: AgentContractSpec, input: {
   const result = input.result && typeof input.result === 'object' && !Array.isArray(input.result)
     ? input.result as Record<string, unknown>
     : undefined;
+  // A complete envelope sent as `result` is the payload itself; never nest it
+  // again inside the default status/summary/output envelope.
+  if (result && input.status === undefined && input.summary === undefined && input.output === undefined &&
+    typeof result.status === 'string' && typeof result.summary === 'string') return result;
   const output = input.output !== undefined
     ? input.output
     : result && 'output' in result ? result.output : (result ?? input.result);

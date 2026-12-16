@@ -2009,6 +2009,9 @@ export class BackendGraphWebSocketService {
     this.unsubscribes.forEach(unsubscribe => unsubscribe());
     this.unsubscribes = [];
     agentWaitProvider.scheduler.stop();
+    void import('../app/Providers/MemoryWriterInboxServiceProvider')
+      .then(({ memoryWriterInboxProvider }) => memoryWriterInboxProvider.stopWriters())
+      .catch(error => console.warn('[BackendGraphWS] Memory writers failed to stop:', error));
     for (const abort of this.activeAborts.values()) abort.abort();
     GraphRegistry.abortRuntimeRuns();
     await Promise.all([
@@ -2771,6 +2774,10 @@ export class BackendGraphWebSocketService {
     void import('../app/Providers/ChatHeartbeatServiceProvider')
       .then(({ chatHeartbeatProvider }) => chatHeartbeatProvider.rehydrateJobHeartbeats())
       .catch(error => console.warn('[BackendGraphWS] Job heartbeat recovery failed:', error));
+    // The eight singleton domain memory writers start once per app process (idempotent) and never gate recovery.
+    void import('../app/Providers/MemoryWriterInboxServiceProvider')
+      .then(({ memoryWriterInboxProvider }) => memoryWriterInboxProvider.startWriters())
+      .catch(error => console.warn('[BackendGraphWS] Memory writers failed to start:', error));
     await recoverPendingAgentCompletions();
     await this.parentLifecycleNotices.recover();
     await this.agentInbox.replayPending();
@@ -4387,7 +4394,7 @@ export class BackendGraphWebSocketService {
               this.activeAborts.delete(abortKey);
               chatHeartbeatProvider.scheduler().activity(threadId, false);
               agentJobProvider.workSleepPrevention.chatRunEnded(abortKey);
-              if (this.activeCompletionConsumptions.get(abortKey) === completionConsumption) this.activeCompletionConsumptions.delete(abortKey);
+              if (this.activeCompletionConsumptions?.get(abortKey) === completionConsumption) this.activeCompletionConsumptions?.delete(abortKey);
               // A suspend-time abort can unwind before handleResume reads its context.
               if (turnOutcome !== 'aborted' || runAbort?.explicitlyStopped || !this.suspendedRuns?.has(abortKey)) {
                 this.resumeContexts.delete(abortKey);
