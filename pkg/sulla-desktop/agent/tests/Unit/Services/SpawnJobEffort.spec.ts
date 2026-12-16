@@ -2,6 +2,7 @@
 import '../../Support/TestHomeEnv';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { agentDefinitionService } from '@pkg/agent/services/AgentDefinitionService';
 import { toolDecisionPort } from '@pkg/agent/tools/toolDecisionPort';
 import { agentToolManifests } from '@pkg/agent/tools/agents/manifests';
 import { SpawnAgentWorker } from '@pkg/agent/tools/agents/spawn_agent';
@@ -15,6 +16,9 @@ vi.mock('@pkg/agent/services/WorkerModelRouting', () => ({ installWorkerRoute: v
 
 function harness() {
   vi.spyOn(toolDecisionPort.resolve(), 'requiresApproval').mockResolvedValue(false);
+  // No agent definition exists for the synthetic channel. Without this stub the lookup
+  // reaches Postgres and waits 20s+ on the service secret, timing out every launch case.
+  vi.spyOn(agentDefinitionService, 'findBySlug').mockResolvedValue(null);
   const worker = new SpawnAgentWorker(); worker.name = 'spawn_agent'; worker.setState({ metadata: { subAgentDepth: 0, wsChannel: 'synthetic' } } as any); worker.schemaDef = agentToolManifests.find(m => m.name === 'spawn_agent')!.schemaDef!;
   const launch = vi.spyOn(worker as any, 'launchHidden').mockResolvedValue({ successBoolean: true, responseString: 'accepted', result: {} });
   return { worker, launch };

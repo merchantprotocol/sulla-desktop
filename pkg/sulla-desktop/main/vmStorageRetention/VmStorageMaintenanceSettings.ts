@@ -20,6 +20,10 @@ export const VM_STORAGE_MAINTENANCE_SETTING_KEYS = {
   vmTrimEnabled:                   'storage.vmTrim.enabled',
   vmTrimIntervalHours:             'storage.vmTrim.intervalHours',
   logsMaxMb:                       'storage.logs.maxMb',
+  agentLifecycleEnabled:           'storage.agentLifecycle.enabled',
+  depsIdleMinutes:                 'storage.agentLifecycle.depsIdleMinutes',
+  lowDiskTriggerFreeGb:            'storage.lowDisk.triggerFreeGb',
+  lowDiskTargetFreeGb:             'storage.lowDisk.targetFreeGb',
 } as const;
 
 export type VmStorageMaintenanceSettingField = keyof typeof VM_STORAGE_MAINTENANCE_SETTING_KEYS;
@@ -37,16 +41,27 @@ export interface VmStorageMaintenanceSettingValues {
   vmTrimEnabled: boolean;
   vmTrimIntervalHours: number;
   logsMaxMb: number;
+  /** Master switch for the agent container shrink lifecycle (C1–C6). */
+  agentLifecycleEnabled: boolean;
+  /** C1: delete deps/build output this long after the last test/install/build. */
+  depsIdleMinutes: number;
+  /** C6: under this much VM free space, timers are overridden. */
+  lowDiskTriggerFreeGb: number;
+  /** C6: low-disk reclaim stops once free space is back over this. */
+  lowDiskTargetFreeGb: number;
 }
 
 interface NumberRule { min: number; max: number; integer: boolean }
 
 const NUMBER_RULES: Partial<Record<VmStorageMaintenanceSettingField, NumberRule>> = {
   dockerPruneIntervalHours:     { min: 1, max: 24 * 30, integer: false },
-  agentContainerRetentionHours: { min: 1, max: 24 * 90, integer: false },
+  agentContainerRetentionHours: { min: 0.25, max: 24 * 90, integer: false },
   buildCacheKeepGb:             { min: 0, max: 1024, integer: false },
   vmTrimIntervalHours:          { min: 1, max: 24 * 30, integer: false },
   logsMaxMb:                    { min: 10, max: 10 * 1024, integer: true },
+  depsIdleMinutes:              { min: 1, max: 24 * 60, integer: false },
+  lowDiskTriggerFreeGb:         { min: 1, max: 1024, integer: false },
+  lowDiskTargetFreeGb:          { min: 1, max: 1024, integer: false },
 };
 
 export const VM_STORAGE_MAINTENANCE_DEFAULTS: Readonly<VmStorageMaintenanceSettingValues> = Object.freeze({
@@ -62,9 +77,15 @@ export const VM_STORAGE_MAINTENANCE_DEFAULTS: Readonly<VmStorageMaintenanceSetti
   vmTrimEnabled:                true,
   vmTrimIntervalHours:          6,
   logsMaxMb:                    100,
+  agentLifecycleEnabled:        true,
+  depsIdleMinutes:              15,
+  lowDiskTriggerFreeGb:         10,
+  lowDiskTargetFreeGb:          15,
 });
 
 const HOUR_MS = 60 * 60 * 1_000;
+const MINUTE_MS = 60 * 1_000;
+const GB = 1024 * 1024 * 1024;
 
 /** Immutable, validated settings snapshot. Invalid stored values fall back to the default. */
 export class VmStorageMaintenanceSettings {
@@ -85,7 +106,10 @@ export class VmStorageMaintenanceSettings {
   }
 
   /** Strict patch validation for writes. Throws on unknown keys or invalid values. */
-  static validatePatch(input: unknown): Partial<VmStorageMaintenanceSettingValues> {
+  static validatePatch(
+    input: unknown,
+    current: Partial<VmStorageMaintenanceSettingValues> = VM_STORAGE_MAINTENANCE_DEFAULTS,
+  ): Partial<VmStorageMaintenanceSettingValues> {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Storage maintenance settings must be an object.');
     const patch: Partial<VmStorageMaintenanceSettingValues> = {};
     const entries = Object.entries(input as Record<string, unknown>);
@@ -96,6 +120,13 @@ export class VmStorageMaintenanceSettings {
       const parsed = VmStorageMaintenanceSettings.parseField(field, raw);
       if (parsed === undefined) throw new Error(`Invalid value for ${ VM_STORAGE_MAINTENANCE_SETTING_KEYS[field] }`);
       (patch as Record<string, unknown>)[field] = parsed;
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'lowDiskTriggerFreeGb') || Object.prototype.hasOwnProperty.call(patch, 'lowDiskTargetFreeGb')) {
+      const trigger = patch.lowDiskTriggerFreeGb ?? current.lowDiskTriggerFreeGb ?? VM_STORAGE_MAINTENANCE_DEFAULTS.lowDiskTriggerFreeGb;
+      const target = patch.lowDiskTargetFreeGb ?? current.lowDiskTargetFreeGb ?? VM_STORAGE_MAINTENANCE_DEFAULTS.lowDiskTargetFreeGb;
+      if (target <= trigger) {
+        throw new Error('Invalid value for storage.lowDisk.targetFreeGb: must be greater than storage.lowDisk.triggerFreeGb.');
+      }
     }
     return patch;
   }
@@ -135,6 +166,11 @@ export class VmStorageMaintenanceSettings {
   get logsMaxBytes(): number { return this.values.logsMaxMb * 1024 * 1024 }
   get buildCacheKeepBytes(): number { return Math.round(this.values.buildCacheKeepGb * 1024 * 1024 * 1024) }
   get agentContainerRetentionMs(): number { return this.values.agentContainerRetentionHours * HOUR_MS }
+  get agentLifecycleEnabled(): boolean { return this.values.maintenanceEnabled && this.values.agentLifecycleEnabled }
+  get depsIdleMs(): number { return this.values.depsIdleMinutes * MINUTE_MS }
+  get lowDiskTriggerFreeBytes(): number { return Math.round(this.values.lowDiskTriggerFreeGb * GB) }
+  /** Never below the trigger, so a bad pair of values cannot make reclaim stop before it starts. */
+  get lowDiskTargetFreeBytes(): number { return Math.round(Math.max(this.values.lowDiskTargetFreeGb, this.values.lowDiskTriggerFreeGb) * GB) }
 
   dockerTaskEnabled(toggle: 'unusedImages' | 'buildCache' | 'danglingVolumes'): boolean {
     return this.values.maintenanceEnabled && this.values.dockerPruneEnabled && this.values[toggle];
