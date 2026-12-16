@@ -8,6 +8,8 @@ import type { MemoryWriterInboxBatch, MemoryWriterInboxService } from '../writer
 import type { DomainWriterMaterialFormatter } from './DomainWriterMaterialFormatter';
 import type { DomainWriterSession } from './DomainWriterSession';
 import { MemoryEngineWriterGate } from './DomainWriterRuntimeAdapters';
+import { DomainMemoryWriteLedger } from './DomainMemoryWriteLedger';
+import type { DomainMemoryWriteOutcomeSource } from './DomainMemoryWriteLedger';
 import type {
   DomainWriterGraphRunner, DomainWriterRunResult, WriterBookmarkStore, WriterEnabledGate, WriterLogger, WriterMaterialSource, WriterTimerPort,
 } from './DomainWriterContracts';
@@ -35,6 +37,10 @@ export interface DomainMemoryWriterStats {
   resets: number;
   failures: number;
   parked: number;
+  /** Threads acked although no range of them was reviewed (no conversation or no new messages after the one defer). */
+  unreviewed: number;
+  /** Ranges whose last write attempt was refused; handed back instead of bookmarked. */
+  failedWrites: number;
 }
 
 /**
@@ -56,6 +62,9 @@ export interface DomainMemoryWriterStats {
  * out of attempts, so one poison thread can never stall the domain.
  * Already-advanced bookmarks keep a retry from re-reviewing ranges, and the
  * storage duplicate key absorbs a range whose bookmark did not advance.
+ * A run whose last domain-memory write was refused counts as a failed thread
+ * (the range is not bookmarked), and a thread acked with nothing read is
+ * logged, so "completed" in the inbox ack never hides unsaved material.
  *
  * Before every claim the writer checks the memoryEngine gate, so flipping the
  * setting to 'v7' stops draining without a restart. stop() aborts the model
@@ -74,7 +83,7 @@ export class DomainMemoryWriter {
   private retryTimer: unknown = null;
   private consecutiveFailures = 0;
   private activeRun: AbortController | null = null;
-  private readonly counters = { batches: 0, ranges: 0, failures: 0, parked: 0 };
+  private readonly counters = { batches: 0, ranges: 0, failures: 0, parked: 0, unreviewed: 0, failedWrites: 0 };
 
   constructor(
     readonly domain: MemoryDomain,
@@ -91,6 +100,7 @@ export class DomainMemoryWriter {
     private readonly logger: WriterLogger = console,
     private readonly now: () => number = Date.now,
     private readonly gate: WriterEnabledGate = new MemoryEngineWriterGate(),
+    private readonly writes: DomainMemoryWriteOutcomeSource = new DomainMemoryWriteLedger(),
   ) {
     this.options = { ...DEFAULT_DOMAIN_MEMORY_WRITER_OPTIONS, ...options };
   }
@@ -178,6 +188,9 @@ export class DomainMemoryWriter {
     try {
       const idle: string[] = [];
       const handBack: string[] = [];
+      let reviewedThreads = 0;
+      let unreviewed = 0;
+      let parked = 0;
       let firstError: unknown = null;
       for (const thread of batch.threads) {
         if (this.stopped) {
@@ -186,7 +199,16 @@ export class DomainMemoryWriter {
         }
         try {
           const reviewed = await this.reviewThread(thread.threadId);
-          if (reviewed === 0 && this.inbox.canDefer(thread)) idle.push(thread.threadId);
+          if (reviewed > 0) reviewedThreads++;
+          else if (reviewed === 0 && this.inbox.canDefer(thread)) idle.push(thread.threadId);
+          else if (reviewed === 0) {
+            // Out of defers: the ack below removes it from the queue although nothing was read.
+            unreviewed++;
+            this.counters.unreviewed++;
+            this.logger.warn(this.event('thread_acked_unreviewed', {
+              batchId: batch.batchId, threadId: thread.threadId, attempts: thread.attempts, reason: 'no_new_messages_after_defer',
+            }));
+          }
         } catch (error) {
           if (this.stopped) {
             handBack.push(thread.threadId);
@@ -199,6 +221,7 @@ export class DomainMemoryWriter {
               domain: this.domain, batchId: batch.batchId, threadId: thread.threadId, attempts: thread.attempts, error: this.errorName(error),
             });
           } else {
+            parked++;
             this.counters.parked++;
             this.logger.warn('[MemoryWriter] thread review keeps failing; parking it unreviewed', {
               domain: this.domain, batchId: batch.batchId, threadId: thread.threadId, attempts: thread.attempts, error: this.errorName(error),
@@ -208,7 +231,11 @@ export class DomainMemoryWriter {
       }
       if (handBack.length) await this.inbox.releaseThreads(batch.batchId, handBack);
       if (idle.length) await this.inbox.defer(batch.batchId, idle);
-      await this.inbox.ack(batch.batchId);
+      const acked = await this.inbox.ack(batch.batchId);
+      this.logger.info(this.event('batch_done', {
+        batchId: batch.batchId, threads: batch.threads.length, reviewed: reviewedThreads, deferred: idle.length,
+        unreviewed, parked, handedBack: handBack.length, completed: acked.completed, requeued: acked.requeued,
+      }));
       if (firstError !== null) {
         this.fail(batch.batchId, firstError);
         return false;
@@ -234,11 +261,16 @@ export class DomainMemoryWriter {
   private async reviewThread(threadId: string): Promise<number> {
     if (TurnFinishedMemoryNotifier.isMemoryWriterThread(threadId)) return -1;
     let ranges = 0;
-    for (const conversation of await this.material.conversationsForThread(threadId)) {
+    const conversations = await this.material.conversationsForThread(threadId);
+    const empty: Array<{ conversationId: string; bookmarkSeq: string }> = [];
+    for (const conversation of conversations) {
       for (;;) {
         const bookmarkSeq = await this.bookmarks.lastReviewedSeq(this.domain, conversation.conversationId);
         const messages = await this.material.messagesAfter(conversation.conversationId, bookmarkSeq, this.options.maxMessagesPerRange);
-        if (!messages.length) break;
+        if (!messages.length) {
+          if (!ranges) empty.push({ conversationId: conversation.conversationId, bookmarkSeq });
+          break;
+        }
         const fromSeq = messages[0].seq;
         const toSeq = messages[messages.length - 1].seq;
 
@@ -246,8 +278,10 @@ export class DomainMemoryWriter {
           const userMessage = this.formatter.format(messages, {
             domain: this.domain, threadId, conversationId: conversation.conversationId, agentId: conversation.agentId, bookmarkSeq, fromSeq, toSeq,
           });
+          const writeCursor = this.writes.cursor();
           const result = await this.runModel(userMessage);
           if (!result.completed) throw new Error(`${ DomainMemoryWriter.OWN_ERROR_PREFIX } ${ this.domain } ended without a reply`);
+          this.checkWrites(writeCursor, threadId, conversation.conversationId, fromSeq, toSeq);
           // The run is finished, so its writes are committed: only now may the bookmark move.
           await this.advance(conversation.conversationId, bookmarkSeq, toSeq);
           await this.session.afterRun(result);
@@ -259,8 +293,39 @@ export class DomainMemoryWriter {
         if (messages.length < this.options.maxMessagesPerRange) break;
       }
     }
+    if (!ranges) {
+      // Visible on purpose: a notified thread with nothing to read is either not persisted yet or not reviewable.
+      this.logger.info(this.event(conversations.length ? 'thread_no_new_messages' : 'thread_no_conversation', {
+        threadId, conversations: empty.slice(0, 10),
+      }));
+    }
 
     return ranges;
+  }
+
+  /**
+   * The model's write calls reach the app as separate tool requests, so a
+   * refused write does not fail the run. When the last write attempt the run
+   * made for this range was refused, the range is not bookmarked: the thread
+   * is handed back and reviewed again (identical retried writes dedupe).
+   */
+  private checkWrites(cursor: number, threadId: string, conversationId: string, fromSeq: string, toSeq: string): void {
+    const writes = this.writes.since(cursor, this.domain, conversationId);
+    if (!writes.failed) return;
+    const fields = {
+      threadId, conversationId, fromSeq, toSeq, attempted: writes.attempted, failed: writes.failed, succeeded: writes.succeeded, lastCode: writes.lastCode,
+    };
+    if (!writes.lastFailed) {
+      this.logger.info(this.event('range_write_recovered', fields));
+      return;
+    }
+    this.counters.failedWrites++;
+    this.logger.warn(this.event('range_write_failed', fields));
+    throw new Error(`${ DomainMemoryWriter.OWN_ERROR_PREFIX } ${ this.domain } left a failed write (${ writes.lastCode ?? 'error' }) in ${ conversationId } ${ fromSeq }..${ toSeq }`);
+  }
+
+  private event(event: string, fields: Record<string, unknown>): string {
+    return `[MemoryWriter] ${ JSON.stringify({ event, domain: this.domain, ...fields }) }`;
   }
 
   /** One model run, abortable by stop(). The runner enforces the per-run deadline. */
