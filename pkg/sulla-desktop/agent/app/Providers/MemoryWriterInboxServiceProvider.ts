@@ -4,6 +4,7 @@
 
 import { postgresClient } from '../../database/PostgresClient';
 import { MultiDomainObservationBookmarkRepository } from '../../database/repositories/MultiDomainObservationBookmarkRepository';
+import { memoryEngineSetting } from '../../memory/MemoryEngineSetting';
 import { MemoryWriterInboxService } from '../../memory/writerInbox/MemoryWriterInboxService';
 import { MemoryWriterInboxWakeHub } from '../../memory/writerInbox/MemoryWriterInboxWakeHub';
 import { TurnFinishedMemoryNotifier } from '../../memory/writerInbox/TurnFinishedMemoryNotifier';
@@ -58,6 +59,8 @@ export class MemoryWriterInboxServiceProvider {
       () => this.service(),
       new AgentDefinitionObservationLookup(),
       metadata => resolveAgentIdentity(metadata as Parameters<typeof resolveAgentIdentity>[0]),
+      console,
+      async() => (await memoryEngineSetting.resolve()).multiDomainActive,
     );
 
     return this.turnNotifier;
@@ -86,9 +89,13 @@ export class MemoryWriterInboxServiceProvider {
     return this.writerRunner;
   }
 
-  /** App start: start the eight writers once. Never per conversation. */
-  startWriters(): Promise<void> {
-    return this.runner().start();
+  /** App start: start the eight writers once. Never per conversation. Skipped when memoryEngine is 'v7'. */
+  async startWriters(): Promise<void> {
+    if (!(await memoryEngineSetting.resolve()).multiDomainActive) {
+      console.info('[MemoryWriterInbox] memoryEngine is v7: the eight domain writers stay stopped');
+      return;
+    }
+    await this.runner().start();
   }
 
   /** App shutdown: stop the writers and the inbox sweep. */

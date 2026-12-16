@@ -36,6 +36,8 @@ export class TurnFinishedMemoryNotifier {
     private readonly definitions: MemoryAgentDefinitionLookup,
     private readonly resolveAgentId: (metadata: TurnFinishedMetadata) => string,
     private readonly logger: { warn: (...args: unknown[]) => void; info: (...args: unknown[]) => void } = console,
+    /** The memoryEngine switch: when the multi-domain engine is off, nothing is queued. */
+    private readonly engineActive: () => Promise<boolean> = async() => true,
   ) {}
 
   /** Schedule the notification and return immediately. */
@@ -53,6 +55,7 @@ export class TurnFinishedMemoryNotifier {
 
   /** The awaited body, exposed so callers that own a promise (tests, writers) can observe completion. */
   async deliver(threadId: string, agentId: string): Promise<boolean> {
+    if (!(await this.engineActive())) return false;
     if (TurnFinishedMemoryNotifier.isMemoryWriterThread(threadId)) {
       this.logger.info(`[MemoryWriterInbox] ${ JSON.stringify({ event: 'notify_skipped', threadId, agentId, reason: 'memory_writer_thread' }) }`);
       return false;
