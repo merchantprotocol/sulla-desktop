@@ -2,7 +2,10 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { DEFAULT_AGENT_CONTAINER_SUPERSEDED_GRACE_MS } from './AgentContainerPruneConfig';
+
 import type {
+  AgentContainerLifecycleContext,
   AgentContainerLifecycleDecision,
   AgentContainerLifecycleMode,
   AgentContainerLifecycleSettings,
@@ -17,12 +20,15 @@ const PROTECTED_CONTAINER_NAMES = [
 
 /**
  * Pure C2'/C4'/C8 timing policy. It only decides WHEN a stopped delegated
- * container may be removed: any non-running agent container (parked,
- * finished, stopped or failed) idle for the one idle retention (24 h by
- * default), or any of them at once under low disk. There is no save step.
- * Running containers, top-level chats, unknown state and containers with no
- * persistence hash (not wake-serialisable) are always kept; the
- * remover re-checks all of this under the per-hash gate.
+ * container may be removed: an exited generation that a newer generation of
+ * the same job/thread replaced (after a short grace, chats included, because
+ * recovery never resumes it again); a terminal job's container after the
+ * terminal grace; any other non-running agent container (parked or job record
+ * missing) idle for the one idle retention (24 h by default); or any of them
+ * at once under low disk. There is no save step.
+ * Running containers, the current generation of a top-level chat, unknown
+ * state and containers with no persistence hash (not wake-serialisable) are
+ * always kept; the remover re-checks all of this under the per-hash gate.
  */
 export class AgentContainerLifecyclePolicy {
   private readonly protectedNames = new Set<string>(PROTECTED_CONTAINER_NAMES);
@@ -34,13 +40,15 @@ export class AgentContainerLifecyclePolicy {
     evidence: AgentContainerPruneEvidence | undefined,
     now: number,
     mode: AgentContainerLifecycleMode,
+    context: AgentContainerLifecycleContext = {},
   ): AgentContainerLifecycleDecision {
     if (container.labels['com.sulla.workload'] !== 'agent') return this.keep('not-agent-labelled');
     if (this.protectedNames.has(container.name) || container.labels['com.docker.compose.project'] === 'sulla') return this.keep('protected-container');
     if (!container.name.startsWith('sulla-agent-')) return this.keep('name-prefix-mismatch');
     if (container.running) return this.keep('container-running');
     const jobId = container.labels['com.sulla.job-id'];
-    if (jobId?.startsWith('chat-')) return this.keep('chat-never-removed', jobId);
+    const isChat = jobId?.startsWith('chat-') === true;
+    if (isChat && !context.supersededBy) return this.keep('chat-never-removed', jobId);
     if (!['exited', 'dead', 'created'].includes(container.status)) return this.keep('container-state-not-prunable');
     const idleSinceMs = container.finishedAtMs;
     if (idleSinceMs === null || !Number.isFinite(idleSinceMs) || idleSinceMs <= 0 || idleSinceMs > now) return this.keep('invalid-finished-at');
@@ -52,11 +60,17 @@ export class AgentContainerLifecyclePolicy {
     if (!container.persistenceHash) return this.keep('persistence-hash-missing', jobId, taskIndex);
 
     const ageMs = now - idleSinceMs;
+    // A replaced generation is never resumed (recovery takes the newest), whatever its job's state.
+    if (context.supersededBy) {
+      const graceMs = this.settings.supersededGraceMs ?? DEFAULT_AGENT_CONTAINER_SUPERSEDED_GRACE_MS;
+      if (mode === 'timer' && ageMs < graceMs) return this.keep('superseded-grace-not-met', jobId, taskIndex);
+      return { action: 'remove', state: 'superseded', reason: 'superseded', idleSinceMs, jobId, taskIndex };
+    }
     if (container.status === 'created' && ageMs < this.settings.idleRetentionMs) return this.keep('created-container-too-young', jobId, taskIndex);
     const state = this.stateOf(evidence, ageMs);
     if (typeof state === 'object') return this.keep(state.keep, jobId, taskIndex);
 
-    if (mode === 'timer' && ageMs < this.settings.idleRetentionMs) return this.keep(`${ state }-timer-not-met`, jobId, taskIndex);
+    if (mode === 'timer' && ageMs < this.timerRetentionMs(state, evidence)) return this.keep(`${ state }-timer-not-met`, jobId, taskIndex);
 
     return {
       action: 'remove',
@@ -66,6 +80,16 @@ export class AgentContainerLifecyclePolicy {
       jobId,
       taskIndex,
     };
+  }
+
+  /**
+   * A job the registry reports as terminal will never wake this container
+   * again, so it only waits the short terminal grace. Parked tasks and missing
+   * job records keep the full idle retention.
+   */
+  private timerRetentionMs(state: AgentContainerLifecycleState, evidence: AgentContainerPruneEvidence | undefined): number {
+    const terminal = evidence?.status === 'found' && state !== 'parked';
+    return terminal ? this.settings.terminalGraceMs ?? this.settings.idleRetentionMs : this.settings.idleRetentionMs;
   }
 
   /** The idle state of a container another policy already found removable (legacy timer/pressure path). */
