@@ -82,9 +82,13 @@ describe('SullaLogger chat stall trace append', () => {
     expect(appender.writes).toHaveLength(0);
     await appender.writesCompleted;
     expect(appender.writes).toHaveLength(2);
-    expect(appender.writes[0]?.path).toContain('sulla-desktop_');
-    expect(appender.writes[1]?.path).toContain('conv_');
-    const row = JSON.parse(appender.writes[1]?.contents.trim() ?? '{}') as ConversationEvent;
+    // The transcript row is queued first so a crash never leaves a diagnostic
+    // line without its JSONL record; find each write by its file type.
+    const diagnostic = appender.writes.find(write => write.path.endsWith('.log'));
+    const transcript = appender.writes.find(write => write.path.endsWith('.jsonl'));
+    expect(diagnostic?.path).toContain('sulla-desktop_');
+    expect(transcript?.path).toContain('conv_');
+    const row = JSON.parse(transcript?.contents.trim() ?? '{}') as ConversationEvent;
     expect(row).toMatchObject({ type: 'chat_stall_trace', schemaVersion: 1, phase: 'model_activity' });
     expect(row.threadId).toMatch(/^[a-f0-9]{64}$/);
     expect(conversationEvent).not.toHaveBeenCalled();
