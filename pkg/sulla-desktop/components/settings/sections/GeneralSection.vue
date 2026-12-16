@@ -6,13 +6,14 @@
 -->
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
 import PrefCard from '../PrefCard.vue';
 import PrefRow from '../PrefRow.vue';
 import PrefToggle from '../PrefToggle.vue';
 
 import { useEngineSettings } from '@pkg/composables/preferences/useEngineSettings';
+import type { TrainingLogsFolderReport } from '@pkg/agent/services/TrainingLogsFolderStatus';
 import type { RichUpdateState } from '@pkg/main/update/UpdateManager';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
@@ -47,7 +48,37 @@ function checkNow() {
   ipcRenderer.send('updater:check', 'manual');
 }
 
+const trainingLogsEnabled = computed(() => get<boolean>('application.trainingLogs.enabled') === true);
+const trainingLogsDirectory = computed(() => get<string>('application.trainingLogs.directory') ?? '');
+const trainingLogsFolder = ref<TrainingLogsFolderReport | null>(null);
+const trainingLogsFolderError = ref('');
+
+async function checkTrainingLogsFolder() {
+  try {
+    trainingLogsFolder.value = await ipcRenderer.invoke('training-logs:folder-status', trainingLogsDirectory.value);
+  } catch {
+    // The status line is advisory; if the check itself fails, show nothing.
+    trainingLogsFolder.value = null;
+  }
+}
+
+async function chooseTrainingLogsFolder() {
+  trainingLogsFolderError.value = '';
+  try {
+    const picked = await ipcRenderer.invoke('training-logs:choose-folder');
+
+    if (picked) {
+      await set('application.trainingLogs.directory', picked);
+    }
+  } catch (err) {
+    trainingLogsFolderError.value = `Sulla could not open the folder picker: ${ err instanceof Error ? err.message : String(err) }`;
+  }
+}
+
+watch([trainingLogsEnabled, trainingLogsDirectory], () => checkTrainingLogsFolder());
+
 onMounted(async() => {
+  void checkTrainingLogsFolder();
   ipcRenderer.on('updater:state', onState);
   update.value = await ipcRenderer.invoke('updater:get-state').catch(() => null);
 });
@@ -105,6 +136,55 @@ onBeforeUnmount(() => ipcRenderer.removeListener('updater:state', onState));
           @update:model-value="set('application.hideNotificationIcon', !$event)"
         />
       </PrefRow>
+    </PrefCard>
+
+    <PrefCard title="Training logs">
+      <PrefRow
+        title="Training logs"
+        subtitle="Save a copy of every agent conversation as training data. Conversation history is always kept in the database."
+      >
+        <PrefToggle
+          :model-value="trainingLogsEnabled"
+          :disabled="isLocked('application.trainingLogs.enabled')"
+          label="Training logs"
+          @update:model-value="set('application.trainingLogs.enabled', $event)"
+        />
+      </PrefRow>
+      <PrefRow
+        title="Folder"
+        :subtitle="trainingLogsFolder?.directory ?? (trainingLogsDirectory || '~/sulla/logs')"
+      >
+        <button
+          v-if="trainingLogsDirectory"
+          type="button"
+          class="link"
+          :disabled="isLocked('application.trainingLogs.directory')"
+          @click="set('application.trainingLogs.directory', '')"
+        >
+          Use default
+        </button>
+        <button
+          type="button"
+          class="btn sm"
+          :disabled="isLocked('application.trainingLogs.directory')"
+          @click="chooseTrainingLogsFolder"
+        >
+          Choose…
+        </button>
+      </PrefRow>
+      <p
+        v-if="trainingLogsEnabled && trainingLogsFolder && trainingLogsFolder.status !== 'ok'"
+        class="note badc"
+        aria-live="polite"
+      >
+        This folder is missing or can’t be written. No training logs are being saved.
+      </p>
+      <p
+        v-if="trainingLogsFolderError"
+        class="note badc"
+      >
+        {{ trainingLogsFolderError }}
+      </p>
     </PrefCard>
 
     <PrefCard

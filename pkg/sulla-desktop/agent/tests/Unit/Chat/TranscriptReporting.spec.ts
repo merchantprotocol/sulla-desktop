@@ -259,6 +259,7 @@ it('ignores an old page if the active thread changes while loading', async() => 
   onTestFinished(() => { vi.mocked(ipcRenderer.invoke).mockReset(); });
   live.chat.appendMessage({ id: asMessageId('original'), kind: 'user', createdAt: 1, text: 'Original chat' });
   const wrapper = live.mount('debug');
+  await flushPromises();
   await wrapper.get('.scroller').trigger('scroll');
   await flushPromises();
   expect(finishPage).toBeTypeOf('function');
@@ -841,6 +842,7 @@ it('jumps to detailed trace rows by their source message ids', async() => {
   jump('jump-thought');
   jump('jump-tool');
   jump('jump-launch');
+  await flushPromises();
 
   expect(thought.scrollIntoView).toHaveBeenCalledWith({ block: 'center', behavior: 'auto' });
   expect(tool.scrollIntoView).toHaveBeenCalledWith({ block: 'center', behavior: 'auto' });
@@ -867,6 +869,7 @@ it('keeps the reply card as the jump target when its trace row shares the source
   trace.scrollIntoView = vi.fn();
 
   window.dispatchEvent(new CustomEvent('chat:jump-to-message', { detail: { messageId: replyId } }));
+  await flushPromises();
 
   expect(reply.scrollIntoView).toHaveBeenCalledWith({ block: 'center', behavior: 'auto' });
   expect(trace.scrollIntoView).not.toHaveBeenCalled();

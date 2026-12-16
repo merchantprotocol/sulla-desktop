@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { LocalVaultBrokerClient } from '../../../vault-broker';
+import { VaultBusyRetryPolicy } from '../../../vault-broker/VaultBusyRetryPolicy';
 
 type FetchLike = (input: URL, init: RequestInit) => Promise<Response>;
 type LogRequest = Parameters<LocalVaultBrokerClient['executeStream']>[0];
@@ -21,14 +22,20 @@ export class GitHubLogStreamFetcher {
     'pipelines*.actions.githubusercontent.com',
   ];
 
-  constructor(private readonly fetchImpl: FetchLike = (input, init) => fetch(input, init)) {}
+  constructor(
+    private readonly fetchImpl: FetchLike = (input, init) => fetch(input, init),
+    private readonly vaultBusyRetry: VaultBusyRetryPolicy = new VaultBusyRetryPolicy(),
+  ) {}
 
   async fetchLogStream(
     broker: Pick<LocalVaultBrokerClient, 'executeStream'>,
     request: LogRequest,
     signal: AbortSignal | undefined,
   ): Promise<Response> {
-    const response = await broker.executeStream({ ...request, responseType: 'stream' }, signal);
+    const response = await this.vaultBusyRetry.run(
+      () => broker.executeStream({ ...request, responseType: 'stream' }, signal),
+      signal,
+    );
     if (response.status < 300 || response.status >= 400) return response;
 
     const location = response.headers.get('location');

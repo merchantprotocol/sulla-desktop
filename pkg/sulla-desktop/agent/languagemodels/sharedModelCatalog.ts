@@ -19,6 +19,12 @@ export const catalogProviderId = (id: string): string => (({ grok: 'xai', kimi: 
 export const executionProviderId = (id: string): string => (({ xai: 'grok', moonshot: 'kimi' } as Record<string, string>)[id] || id);
 export interface SharedCatalogProvider { id: string; name: string; tag?: string; models: SharedCatalogModel[]; transport?: 'api' | 'workers-ai' | 'codex-cli' | 'claude-code'; aliases?: string[] }
 interface SharedCatalog { schemaVersion: 1; providers: SharedCatalogProvider[] }
+interface CachedCatalog {
+  fetchedAt: number;
+  // Effective HTTP validation time, not the snapshot generation or source receipt time.
+  validatedAt?: number;
+  providers: SharedCatalogProvider[];
+}
 const CACHE_SETTING = 'sharedModelCatalogCache';
 const TTL_MS = 5 * 60_000;
 const RETRY_BACKOFF_MS = 60_000;
@@ -29,10 +35,14 @@ const modelIdPattern = /^[@A-Za-z0-9][@A-Za-z0-9._:/\[\]-]{0,199}$/;
 export class SharedModelCatalogClient {
   private flight?: Promise<SharedCatalogProvider[]>;
   private retryAfter = 0;
-  private lastGood: { fetchedAt: number; providers: SharedCatalogProvider[] } | null = null;
-  private status: { authority: 'shared-model-catalog'; state: 'fresh' | 'stale' | 'unavailable'; fetchedAt?: number } = { authority: 'shared-model-catalog', state: 'unavailable' };
+  private lastGood: CachedCatalog | null = null;
 
-  getStatus(): typeof this.status { return { ...this.status }; }
+  getStatus(): { authority: 'shared-model-catalog'; state: 'fresh' | 'stale' | 'unavailable'; fetchedAt?: number } {
+    const authority = 'shared-model-catalog' as const;
+    return this.lastGood
+      ? { authority, state: this.isFresh(this.lastGood) ? 'fresh' : 'stale', fetchedAt: this.lastGood.fetchedAt }
+      : { authority, state: 'unavailable' };
+  }
 
   constructor(
     private readonly fetcher: typeof fetch = fetch,
@@ -42,16 +52,20 @@ export class SharedModelCatalogClient {
   ) {}
 
   async listProviders(): Promise<SharedCatalogProvider[]> {
-    let cached: { fetchedAt: number; providers: SharedCatalogProvider[] } | null = null;
+    let cached: CachedCatalog | null = null;
     try { cached = await this.readCache(); } catch { /* Keep startup resilient if settings storage is unavailable. */ }
-    if (this.lastGood && (!cached || this.lastGood.fetchedAt > cached.fetchedAt)) cached = this.lastGood;
-    if (cached) {
-      this.status = { authority: 'shared-model-catalog', state: this.now() - cached.fetchedAt >= TTL_MS ? 'stale' : 'fresh', fetchedAt: cached.fetchedAt };
-      if (this.now() - cached.fetchedAt >= TTL_MS) void this.refresh().catch(() => undefined);
-      return cached.providers;
-    }
+    if (cached && (!this.lastGood || cached.fetchedAt > this.lastGood.fetchedAt)) this.lastGood = cached;
+    if (this.lastGood && this.isFresh(this.lastGood)) return this.lastGood.providers;
+
+    // Wait for one bounded revalidation on expiry so the first read can see a
+    // newly published revision. Offline reads still use the last known good data.
     try { return await this.refresh(); }
-    catch { this.status = { authority: 'shared-model-catalog', state: 'unavailable' }; return []; } // Offline first start: unavailable, never a competing seed.
+    catch { return this.lastGood?.providers ?? []; }
+  }
+
+  private isFresh(catalog: CachedCatalog): boolean {
+    const now = this.now();
+    return catalog.validatedAt !== undefined && catalog.validatedAt <= now && now - catalog.validatedAt < TTL_MS;
   }
 
   async listModels(providerId: string): Promise<SharedCatalogModel[]> {
@@ -65,12 +79,18 @@ export class SharedModelCatalogClient {
     if (this.now() < this.retryAfter) return Promise.reject(new Error('Shared model catalog retry is deferred'));
     this.flight = (async() => {
       const response = await this.fetcher(`https://${ SULLA_CLOUD_HOST }/shared-model-catalog`, {
-        method: 'GET', headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(5_000),
+        method: 'GET', cache: 'no-store', headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(5_000),
       });
       if (!response.ok) throw new Error(`Shared model catalog unavailable (${ response.status })`);
+      const receivedAt = this.now();
+      const age = response.headers.get('age');
+      const ageSeconds = age === null ? 0 : /^\d+$/.test(age) ? Number(age) : Infinity;
+      const responseDate = Date.parse(response.headers.get('date') ?? '');
+      const validatedAt = Math.min(receivedAt - ageSeconds * 1000, Number.isFinite(responseDate) ? responseDate : receivedAt);
       const parsed = this.validate(await this.readBoundedJson(response));
-      this.lastGood = { fetchedAt: this.now(), providers: parsed.providers };
-      this.status = { authority: 'shared-model-catalog', state: 'fresh', fetchedAt: this.lastGood.fetchedAt };
+      const catalog = { fetchedAt: receivedAt, validatedAt, providers: parsed.providers };
+      if (!this.isFresh(catalog)) throw new Error('Shared model catalog response is stale');
+      this.lastGood = catalog;
       try { await this.setCache(CACHE_SETTING, { authority: 'shared-model-catalog', schemaVersion: 1, ...this.lastGood }); }
       catch { /* Validated Cloud data remains usable in memory if persistence is unavailable. */ }
       this.retryAfter = 0;
@@ -107,13 +127,22 @@ export class SharedModelCatalogClient {
     return JSON.parse(new TextDecoder().decode(body)) as unknown;
   }
 
-  private async readCache(): Promise<{ fetchedAt: number; providers: SharedCatalogProvider[] } | null> {
+  private async readCache(): Promise<CachedCatalog | null> {
     const raw = await this.getCache(CACHE_SETTING, null) as unknown;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
     const record = raw as Record<string, unknown>;
     if (record.authority !== 'shared-model-catalog' || record.schemaVersion !== 1) return null;
     if (typeof record.fetchedAt !== 'number' || !Number.isFinite(record.fetchedAt) || record.fetchedAt < 0 || record.fetchedAt > this.now() + 60_000) return null;
-    try { return { fetchedAt: record.fetchedAt, providers: this.validate({ schemaVersion: 1, providers: record.providers }).providers }; }
+    const { fetchedAt, validatedAt } = record;
+    // Pre-fix caches kept only the local receipt time, even for stale HTTP data.
+    // Keep them for offline use but never infer positive freshness from it.
+    try {
+      return {
+        fetchedAt,
+        ...(typeof validatedAt === 'number' && Number.isFinite(validatedAt) && validatedAt >= 0 && validatedAt <= fetchedAt ? { validatedAt } : {}),
+        providers: this.validate({ schemaVersion: 1, providers: record.providers }).providers,
+      };
+    }
     catch { return null; }
   }
 

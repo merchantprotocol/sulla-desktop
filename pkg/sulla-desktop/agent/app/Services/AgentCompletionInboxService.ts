@@ -39,13 +39,29 @@ interface CompletionInbox {
   stopped: boolean;
 }
 
+interface CompletionClaim {
+  channel: string;
+  threadId: string;
+  claimedAtMs: number;
+  generation: number;
+  owner: PendingCompletion;
+}
+
+/** Synchronous authoritative predicate: true means some execution/handoff/admission owner still owns this thread. */
+export type CompletionRecoveryOwnershipGuard = (channel: string, threadId: string) => boolean;
+
 /** Owns the per-thread, per-task completion queue with no fixed delivery delay. */
 export class AgentCompletionInboxService extends Service {
   private static readonly ACKNOWLEDGED_KEY_LIMIT = 2048;
+  /** Keep the recovery-only lease aligned with the existing recovery sweep cadence. */
+  static readonly CLAIM_RECOVERY_MINIMUM_AGE_MS = 120_000;
   private validateStall?: (channel: string, threadId: string, entry: PendingCompletion) => Promise<boolean>;
   private readonly inboxes = new Map<string, CompletionInbox>();
-  private readonly claimedKeys = new Set<string>();
+  private readonly claimedKeys = new Map<string, CompletionClaim>();
+  private readonly claimTokens = new WeakMap<PendingCompletion, number>();
+  private readonly claimRecoveryInProgress = new Set<string>();
   private readonly acknowledgedKeys = new Set<string>();
+  private claimGeneration = 0;
 
   constructor(
     private readonly idleDispatcher: CompletionIdleDispatcher,
@@ -90,6 +106,54 @@ export class AgentCompletionInboxService extends Service {
     return inserted;
   }
 
+  /**
+   * Recovery-only lease backstop. The guard is deliberately synchronous and
+   * must report true while any live run, dispatch handoff, or admission wait
+   * owns the thread; false certifies that replay may compete for normal admission.
+   * Missing/failed evidence never releases a claim.
+   */
+  replayExpiredClaim(
+    channel: string,
+    threadId: string,
+    completion: PendingCompletion,
+    isThreadExecutionOwned: CompletionRecoveryOwnershipGuard,
+    minimumAgeMs = AgentCompletionInboxService.CLAIM_RECOVERY_MINIMUM_AGE_MS,
+    notify = false,
+  ): boolean {
+    const key = this.entryKey(completion);
+    const claim = this.claimedKeys.get(key);
+    if (
+      !claim ||
+      claim.channel !== channel ||
+      claim.threadId !== threadId ||
+      this.clock() - claim.claimedAtMs < minimumAgeMs ||
+      this.claimRecoveryInProgress.has(key)
+    ) return false;
+
+    this.claimRecoveryInProgress.add(key);
+    try {
+      let owned: boolean;
+      try {
+        owned = isThreadExecutionOwned(claim.channel, claim.threadId);
+      } catch {
+        return false;
+      }
+      if (owned || this.claimedKeys.get(key) !== claim) return false;
+
+      // Invalidate only the observed generation before passing through normal
+      // enqueue/deduplication. A late handler's ack/requeue can no longer
+      // remove or replace the newly admitted claim.
+      this.claimedKeys.delete(key);
+      this.claimTokens.delete(claim.owner);
+      const inserted = this.enqueueInternal(channel, threadId, completion, false);
+      if (!inserted) return false;
+      if (notify) this.notifyReady(channel, threadId);
+      return true;
+    } finally {
+      this.claimRecoveryInProgress.delete(key);
+    }
+  }
+
   private enqueueInternal(channel: string, threadId: string, completion: PendingCompletion, dispatch: boolean): boolean {
     const key = this.keyFor(channel, threadId);
     const inbox = this.inboxes.get(key) ?? { entries: [], stopped: false };
@@ -127,8 +191,20 @@ export class AgentCompletionInboxService extends Service {
     const key = this.keyFor(channel, threadId);
     const inbox = this.inboxes.get(key);
     if (!inbox?.entries.length) return [];
-    const entries = inbox.entries.splice(0);
-    for (const entry of entries) this.claimedKeys.add(this.entryKey(entry));
+    // Every delivery gets its own identity. Quiet requeue can retain its object,
+    // but a later take must not let an old handler resolve the new claim token.
+    const entries = inbox.entries.splice(0).map(entry => ({ ...entry }));
+    for (const entry of entries) {
+      const generation = ++this.claimGeneration;
+      this.claimedKeys.set(this.entryKey(entry), {
+        channel,
+        threadId,
+        claimedAtMs: this.clock(),
+        generation,
+        owner: entry,
+      });
+      this.claimTokens.set(entry, generation);
+    }
     inbox.stopped = false;
     this.inboxes.delete(key);
     return entries;
@@ -136,7 +212,7 @@ export class AgentCompletionInboxService extends Service {
 
   acknowledge(entry: PendingCompletion): void {
     const key = this.entryKey(entry);
-    this.claimedKeys.delete(key);
+    if (!this.releaseOwnedClaim(entry, key)) return;
     this.acknowledgedKeys.delete(key);
     this.acknowledgedKeys.add(key);
     while (this.acknowledgedKeys.size > AgentCompletionInboxService.ACKNOWLEDGED_KEY_LIMIT) {
@@ -148,7 +224,7 @@ export class AgentCompletionInboxService extends Service {
 
   requeue(channel: string, threadId: string, entry: PendingCompletion): boolean {
     const key = this.entryKey(entry);
-    this.claimedKeys.delete(key);
+    if (!this.releaseOwnedClaim(entry, key, { channel, threadId })) return false;
     this.acknowledgedKeys.delete(key);
     return this.enqueue(channel, threadId, entry);
   }
@@ -157,11 +233,12 @@ export class AgentCompletionInboxService extends Service {
    * Hands a claimed completion back after its delivery FAILED. It returns to
    * the inbox (and wakes the idle dispatcher) only after an exponential,
    * capped delay, so a persistent failure cannot become a hot retry loop.
-   * Returns the delay in ms, or -1 when a retry for it is already pending.
+   * Returns the delay in ms, or -1 when a retry is pending or this delivery
+   * no longer owns the claim.
    */
   requeueAfterFailure(channel: string, threadId: string, entry: PendingCompletion): number {
     const key = this.entryKey(entry);
-    this.claimedKeys.delete(key);
+    if (!this.releaseOwnedClaim(entry, key, { channel, threadId })) return -1;
     this.acknowledgedKeys.delete(key);
     return this.backoff.schedule(key, () => this.enqueue(channel, threadId, entry));
   }
@@ -172,7 +249,7 @@ export class AgentCompletionInboxService extends Service {
    */
   requeueQuietly(channel: string, threadId: string, entry: PendingCompletion): void {
     const key = this.entryKey(entry);
-    this.claimedKeys.delete(key);
+    if (!this.releaseOwnedClaim(entry, key, { channel, threadId })) return;
     this.acknowledgedKeys.delete(key);
     if (this.backoff.isWaiting(key)) return;
     const inboxKey = this.keyFor(channel, threadId);
@@ -186,7 +263,7 @@ export class AgentCompletionInboxService extends Service {
 
   /** Drops this process's claim without redelivering; the durable record still holds it for recovery. */
   releaseClaim(entry: PendingCompletion): void {
-    this.claimedKeys.delete(this.entryKey(entry));
+    this.releaseOwnedClaim(entry, this.entryKey(entry));
   }
 
   format(entries: PendingCompletion[]): string {
@@ -200,6 +277,7 @@ export class AgentCompletionInboxService extends Service {
   clear(): void {
     this.inboxes.clear();
     this.claimedKeys.clear();
+    this.claimRecoveryInProgress.clear();
     this.acknowledgedKeys.clear();
     this.backoff.clear();
     this.idleDispatcher.clear();
@@ -209,6 +287,7 @@ export class AgentCompletionInboxService extends Service {
     this.stop();
     this.inboxes.clear();
     this.claimedKeys.clear();
+    this.claimRecoveryInProgress.clear();
     this.acknowledgedKeys.clear();
     this.backoff.clear();
     this.idleDispatcher.clear();
@@ -220,6 +299,25 @@ export class AgentCompletionInboxService extends Service {
 
   private entryKey(entry: PendingCompletion): string {
     return CompletionKey.of(entry);
+  }
+
+  private releaseOwnedClaim(
+    entry: PendingCompletion,
+    key: string,
+    route?: Pick<CompletionClaim, 'channel' | 'threadId'>,
+  ): boolean {
+    const generation = this.claimTokens.get(entry);
+    const claim = this.claimedKeys.get(key);
+    if (
+      generation === undefined ||
+      !claim ||
+      claim.generation !== generation ||
+      claim.owner !== entry ||
+      (route && (claim.channel !== route.channel || claim.threadId !== route.threadId))
+    ) return false;
+    this.claimedKeys.delete(key);
+    this.claimTokens.delete(entry);
+    return true;
   }
 
   private keyFor(channel: string, threadId: string): string {

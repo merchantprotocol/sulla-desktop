@@ -58,6 +58,28 @@ function isPoolCapacityWait(error: unknown): boolean {
   return typeof code !== 'string' && message === POOL_CAPACITY_WAIT_MESSAGE;
 }
 
+export type PostgresIsolationLevel = 'READ COMMITTED' | 'REPEATABLE READ' | 'SERIALIZABLE';
+
+export interface PostgresTransactionOptions {
+  isolation?: PostgresIsolationLevel;
+  readOnly?: boolean;
+}
+
+/** Builds the BEGIN statement from a closed set of modes (never interpolates caller text). */
+export class PostgresTransactionMode {
+  private static readonly ISOLATION_LEVELS: readonly PostgresIsolationLevel[] = ['READ COMMITTED', 'REPEATABLE READ', 'SERIALIZABLE'];
+
+  static beginStatement(options: PostgresTransactionOptions = {}): string {
+    const parts = ['BEGIN'];
+    if (options.isolation !== undefined) {
+      if (!PostgresTransactionMode.ISOLATION_LEVELS.includes(options.isolation)) throw new RangeError('Unsupported transaction isolation level.');
+      parts.push(`ISOLATION LEVEL ${ options.isolation }`);
+    }
+    if (options.readOnly === true) parts.push('READ ONLY');
+    return parts.join(' ');
+  }
+}
+
 export class PostgresClient {
   private readonly availabilityListeners = new Set<() => void>();
   private pool: Pool | null = null;
@@ -313,10 +335,15 @@ export class PostgresClient {
     return this.query<T>(text, params);
   }
 
-  async transaction<T>(callback: (client: PoolClient) => Promise<T>): Promise<T> {
+  /**
+   * Runs `callback` in one transaction. Pass `isolation`/`readOnly` to set the
+   * transaction mode on BEGIN itself: Postgres rejects SET TRANSACTION once any
+   * query (including the statement-timeout set_config below) has run.
+   */
+  async transaction<T>(callback: (client: PoolClient) => Promise<T>, options: PostgresTransactionOptions = {}): Promise<T> {
     const client = await this.getClient();
     try {
-      await client.query('BEGIN');
+      await client.query(PostgresTransactionMode.beginStatement(options));
       await this.applyStatementTimeout(client, true);
       const result = await callback(client);
       await client.query('COMMIT');
