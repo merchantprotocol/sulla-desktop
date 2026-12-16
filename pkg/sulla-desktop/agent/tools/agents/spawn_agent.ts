@@ -524,6 +524,8 @@ export class SpawnAgentWorker extends BaseTool {
         };
       }
 
+      // "" and null mean "no seed", exactly like an omitted field.
+      if (this.workspaceSeedRequest.omitted(tasks[i].workspacePath)) delete tasks[i].workspacePath;
       // Refuse an unusable container seed before any worker container is created.
       if (tasks[i].workspacePath !== undefined &&
         effectiveAgentRunLocation(String(tasks[i].runLocation ?? definition?.run_location ?? DEFAULT_AGENT_RUN_LOCATION)) === 'container') {

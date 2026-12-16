@@ -20,9 +20,14 @@ export class ContainerWorkspaceSeedRequest {
 
   constructor(private readonly currentCaller: () => AgentContainerRuntimeBinding | undefined) {}
 
+  /** True when the caller asked for no seed: the field is absent, null, or the empty string. */
+  omitted(workspacePath: unknown): boolean {
+    return workspacePath === undefined || workspacePath === null || workspacePath === '';
+  }
+
   /** Returns why the seed request cannot be honoured, or undefined when it may proceed. */
   problem(workspacePath: unknown): string | undefined {
-    if (workspacePath === undefined) return undefined;
+    if (this.omitted(workspacePath)) return undefined;
     if (typeof workspacePath !== 'string' || !workspacePath.trim()) {
       return 'workspacePath must be a non-empty absolute path inside your own container.';
     }

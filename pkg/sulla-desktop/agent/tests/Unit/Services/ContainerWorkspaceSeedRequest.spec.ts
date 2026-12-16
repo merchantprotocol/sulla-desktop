@@ -20,6 +20,14 @@ describe('container workspace seed request at spawn time', () => {
     expect(new ContainerWorkspaceSeedRequest(() => undefined).problem(undefined)).toBeUndefined();
   });
 
+  it.each([['empty string', ''], ['null', null]])('treats a %s workspacePath as omitted (no seed)', (_kind, workspacePath) => {
+    // risk: availability — a caller sending "" or null for "no seed" was refused instead of launching an unseeded worker
+    const request = new ContainerWorkspaceSeedRequest(() => undefined);
+    expect(request.omitted(workspacePath)).toBe(true);
+    expect(request.problem(workspacePath)).toBeUndefined();
+    expect(request.omitted('  ')).toBe(false);
+  });
+
   it.each(['/mnt/worktrees', '/mnt/worktrees/sulla-desktop-feature', '/mnt/worktrees/../worktrees/repo'])(
     'refuses VM worktree path %s before any container is created', workspacePath => {
       // risk: storage leak — a seed that can never be staged used to leave a Created container for 24 h
