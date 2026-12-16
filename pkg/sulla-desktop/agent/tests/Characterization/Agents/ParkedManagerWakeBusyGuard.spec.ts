@@ -220,10 +220,12 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
     expect(await messaging.AgentJobMessagingModel.pendingMessagesForThread(threadId)).toEqual([]); // both delivered, neither stranded or double-delivered
   });
 
-  it('c) a heartbeat beat that races a turn already running is deferred, never aborting that live run', async() => {
+  it('c) a heartbeat beat that races a turn already running is accepted into that live run, never aborting or replacing it', async() => {
     // risk: irreversible side effect — a job heartbeat reaching dispatchToAgent with its own `source` is
     // treated as a new human turn and replaces the active run, destroying the agent's work in progress.
     // The beat goes through the real ChatHeartbeatDeliveryService and the real wakeParkedAgent.
+    // Contract (main and the epic): a due beat is injected into the live owner as a steer and
+    // accepted there (injectHeartbeatIntoActiveOwner); busy is never a reason to defer or drop it.
     const { ChatHeartbeatDeliveryService } = await import('../../../services/ChatHeartbeatDeliveryService');
     const { parkedAgentRehydrator } = await import('../../../services/ParkedAgentRehydrator');
     const channelId = 'sulla-desktop';
@@ -238,13 +240,17 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
       (slug === 'coding-manager' ? { slug, enabled: true, status: 'production', run_location: 'vm' } as any : null));
 
     const executeCalls: string[] = [];
+    let liveRunState: any;
     let releaseFirstExecute: (() => void) | undefined;
     const firstExecuteGate = new Promise<void>(resolve => { releaseFirstExecute = resolve });
     vi.spyOn(GraphRegistry, 'getOrCreateAgentGraph').mockImplementation(async() => ({
       graph: {
         execute: vi.fn(async(state: any) => {
           executeCalls.push(`call-${ executeCalls.length + 1 }`);
-          if (executeCalls.length === 1) await firstExecuteGate;
+          if (executeCalls.length === 1) {
+            liveRunState = state;
+            await firstExecuteGate;
+          }
           for (const message of state.messages) if (message.metadata?.steerPending) markSteerDelivered(message);
         }),
       },
@@ -281,19 +287,25 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
 
     const result = await delivery.deliver(channelId, threadId, 'Heartbeat: report progress.', 5, { jobId: manager.jobId, taskIndex: 0 }, { canDispatch: () => true });
 
-    expect(result).toEqual({ delivered: false, skipped: true });
+    expect(result).toEqual({ delivered: true });
     expect(dispatchSpy).toHaveBeenCalledTimes(2); // the first wake + the heartbeat's own dispatch
     const heartbeatDispatch = dispatchSpy.mock.calls[1] as unknown[];
     expect(heartbeatDispatch[2]).toBe('[Message from orchestrator]\nHeartbeat: report progress.');
     expect(heartbeatDispatch[7]).toMatchObject({ source: 'orchestrator_job_message', origin: 'agent_heartbeat' });
-    await expect(dispatchSpy.mock.results[1].value).resolves.toBe('deferred');
-    expect(executeCalls).toEqual(['call-1']); // the beat never reached graph.execute
-    expect(liveAbort.aborted).toBe(false); // and the live run was not aborted
-    expect((instance as any).activeAborts.get(abortKey)).toBe(liveAbort);
+    await expect(dispatchSpy.mock.results[1].value).resolves.toBe('accepted');
+    expect(executeCalls).toEqual(['call-1']); // no second turn was started for the beat
+    expect(liveAbort.aborted).toBe(false); // the live run was not aborted
+    expect((instance as any).activeAborts.get(abortKey)).toBe(liveAbort); // nor replaced
+    expect(instance.hasActiveRun(channelId, threadId)).toBe(true);
+    // The beat landed in the running turn's own state, exactly once.
+    const injectedBeats = liveRunState.messages.filter((message: any) => message.metadata?.origin === 'agent_heartbeat');
+    expect(injectedBeats).toHaveLength(1);
+    expect(injectedBeats[0].content).toBe('[Message from orchestrator]\nHeartbeat: report progress.');
+    expect(injectedBeats[0].metadata).toMatchObject({ steerPending: true, source: 'orchestrator_job_message' });
 
     releaseFirstExecute!();
     await firstWakePromise;
     await vi.waitFor(() => expect(instance.hasActiveRun(channelId, threadId)).toBe(false), { timeout: 2_000, interval: 10 });
-    expect(executeCalls).toEqual(['call-1']); // a dropped regular beat is not replayed as a follow-up turn
+    expect(executeCalls).toEqual(['call-1']); // the live run consumed the beat; it is not replayed as a follow-up turn
   });
 });
