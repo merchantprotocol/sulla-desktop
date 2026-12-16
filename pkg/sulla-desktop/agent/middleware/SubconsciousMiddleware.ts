@@ -377,7 +377,7 @@ export async function runSubconsciousMiddleware(
     const reset = Boolean(meta.cliCompactedAt && meta.v7LedgerCompactedAt !== meta.cliCompactedAt) || Boolean(meta.v7LedgerSummarizedAt && meta.v7LedgerSummarizedAt !== meta.lastV7LedgerSummaryReset);
     const brainBudget = MEMORY_CHAR_BUDGET - 500;
     const measureBrain = (brain: string) => measureInjectedMemoryBlocks(brain);
-    let v7RecallTask: Promise<unknown> = Promise.resolve();
+    let v7RecallTask: Promise<void> = Promise.resolve();
     if (memoryEngine.v7ReaderActive) {
       launched.push('v7-subject-memory');
       v7RecallTask = timed('v7-subject-memory', 'Recalling subject memory', recallV7SubjectMemory(
