@@ -65,6 +65,8 @@ export interface AgentTranscriptRepositoryPort {
     jobTask?: AgentTranscriptJobTask | null;
     messages: AgentTranscriptMessageInput[];
   }): Promise<number>;
+  insertDirectBatch(input: AgentTranscriptDirectBatch): Promise<number>;
+  getWalletCallIds(threadId: string): Promise<string[]>;
   getStorageStats(): Promise<AgentTranscriptStorageStats>;
   pruneOldest(input: { retentionAgeDays: 3 | 7; limit: number; reconcileLiveBytes?: boolean }): Promise<{ deletedRows: number; deletedBytes: number }>;
   updateCursorLogFile(threadId: string, logFile: string): Promise<void>;
@@ -72,6 +74,17 @@ export interface AgentTranscriptRepositoryPort {
   recordError(threadId: string, error: unknown): Promise<void>;
   listByThreadId(threadId: string): Promise<Record<string, unknown>[]>;
   listByJobTask(jobId: string, taskIndex: number): Promise<Record<string, unknown>[]>;
+}
+
+/** Rows the direct writer saves for one thread, in order. */
+export interface AgentTranscriptDirectBatch {
+  threadId: string;
+  messages: AgentTranscriptMessageInput[];
+  /** When set, earlier rows of the thread that predate the agent_job_tasks row are linked to it. */
+  linkJobTask?: AgentTranscriptJobTask | null;
+  /** Wallet tool-call ids known for the thread; merged into the persisted set. */
+  walletCallIds: string[];
+  skippedWallet: number;
 }
 
 interface EncodedRawEvent {
@@ -239,33 +252,9 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
         `, [input.threadId, input.jobTask.job_id, input.jobTask.task_index, input.jobTask.agent_id]);
       }
       for (const message of input.messages) {
-        const rawEvent = this.rawEventSanitizer.sanitize(message.raw_event);
-        const rawEventErrors = [...new Set([message.raw_event_error, rawEvent.error].filter((value): value is string => Boolean(value)))];
-        const rows = await client.query<{ id: string; storage_bytes: string }>(`
-          INSERT INTO agent_transcript_messages (
-            thread_id, file_identity, source_offset, line_sha256, event_at, event_type, role,
-            job_id, task_index, agent_id, model, provider, raw_event, raw_line, raw_event_error, storage_bytes
-          ) VALUES (
-            $1,$2,$3,$4,$5::timestamptz,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,
-            GREATEST(1,
-              COALESCE(pg_column_size($13::jsonb),0)
-              + COALESCE(pg_column_size($14::text),0)
-              + COALESCE(pg_column_size($1::text),0)
-              + COALESCE(pg_column_size($2::text),0)
-              + COALESCE(pg_column_size($4::text),0)
-              + 2048
-            )
-          )
-          ON CONFLICT (thread_id, line_sha256) DO NOTHING
-          RETURNING id, storage_bytes::text AS storage_bytes
-        `, [
-          message.thread_id, message.file_identity, message.source_offset, message.line_sha256, message.event_at,
-          message.event_type, message.role, message.job_id, message.task_index,
-          message.agent_id, message.model, message.provider, rawEvent.json, message.raw_line,
-          rawEventErrors.length > 0 ? rawEventErrors.join(',') : null,
-        ]);
-        inserted += rows.rowCount ?? rows.rows.length;
-        insertedBytes += rows.rows.reduce((sum, row) => sum + Number(row.storage_bytes), 0);
+        const rows = await this.insertMessage(client, message);
+        inserted += rows.length;
+        insertedBytes += rows.reduce((sum, row) => sum + Number(row.storage_bytes), 0);
       }
 
       await client.query(`
@@ -298,6 +287,91 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
       }
       return inserted;
     });
+  }
+
+  /**
+   * Saves direct-writer rows in one transaction, in order. Idempotent: a row
+   * whose (thread_id, line_sha256) is already stored is skipped, so replaying
+   * a spool that was partly saved inserts only what is missing. The cursor row
+   * is used only as per-thread wallet state here; a legacy import cursor on
+   * the same thread keeps its file position.
+   */
+  async insertDirectBatch(input: AgentTranscriptDirectBatch): Promise<number> {
+    return this.database.transaction(async(client: PoolClient) => {
+      await this.lockTranscriptWriter(client);
+      let inserted = 0;
+      let insertedBytes = 0;
+      if (input.linkJobTask) {
+        await client.query(`
+          UPDATE agent_transcript_messages
+          SET job_id = $2, task_index = $3, agent_id = COALESCE(agent_id, $4)
+          WHERE thread_id = $1 AND job_id IS NULL
+        `, [input.threadId, input.linkJobTask.job_id, input.linkJobTask.task_index, input.linkJobTask.agent_id]);
+      }
+      for (const message of input.messages) {
+        const rows = await this.insertMessage(client, message);
+        inserted += rows.length;
+        insertedBytes += rows.reduce((sum, row) => sum + Number(row.storage_bytes), 0);
+      }
+      if (input.walletCallIds.length > 0 || input.skippedWallet > 0) {
+        await client.query(`
+          INSERT INTO agent_transcript_cursors (thread_id, log_file, file_identity, byte_offset, skipped_wallet, wallet_call_ids, updated_at)
+          VALUES ($1, '', 'direct', 0, $2, $3, now())
+          ON CONFLICT (thread_id) DO UPDATE SET
+            skipped_wallet = agent_transcript_cursors.skipped_wallet + EXCLUDED.skipped_wallet,
+            wallet_call_ids = ARRAY(
+              SELECT DISTINCT call_id
+              FROM unnest(agent_transcript_cursors.wallet_call_ids || EXCLUDED.wallet_call_ids) AS call_id
+            ),
+            updated_at = now()
+        `, [input.threadId, input.skippedWallet, input.walletCallIds]);
+      }
+      if (insertedBytes > 0) {
+        await client.query(`
+          UPDATE agent_transcript_storage_state
+          SET live_bytes = live_bytes + $1, live_rows = live_rows + $2, updated_at = now()
+          WHERE singleton_id = 1
+        `, [insertedBytes, inserted]);
+      }
+      return inserted;
+    });
+  }
+
+  async getWalletCallIds(threadId: string): Promise<string[]> {
+    const rows = await this.database.query<{ wallet_call_ids: string[] | null }>(
+      `SELECT wallet_call_ids FROM agent_transcript_cursors WHERE thread_id = $1`,
+      [threadId],
+    );
+    return rows[0]?.wallet_call_ids ?? [];
+  }
+
+  private async insertMessage(client: PoolClient, message: AgentTranscriptMessageInput): Promise<Array<{ id: string; storage_bytes: string }>> {
+    const rawEvent = this.rawEventSanitizer.sanitize(message.raw_event);
+    const rawEventErrors = [...new Set([message.raw_event_error, rawEvent.error].filter((value): value is string => Boolean(value)))];
+    const rows = await client.query<{ id: string; storage_bytes: string }>(`
+      INSERT INTO agent_transcript_messages (
+        thread_id, file_identity, source_offset, line_sha256, event_at, event_type, role,
+        job_id, task_index, agent_id, model, provider, raw_event, raw_line, raw_event_error, storage_bytes
+      ) VALUES (
+        $1,$2,$3,$4,$5::timestamptz,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,
+        GREATEST(1,
+          COALESCE(pg_column_size($13::jsonb),0)
+          + COALESCE(pg_column_size($14::text),0)
+          + COALESCE(pg_column_size($1::text),0)
+          + COALESCE(pg_column_size($2::text),0)
+          + COALESCE(pg_column_size($4::text),0)
+          + 2048
+        )
+      )
+      ON CONFLICT (thread_id, line_sha256) DO NOTHING
+      RETURNING id, storage_bytes::text AS storage_bytes
+    `, [
+      message.thread_id, message.file_identity, message.source_offset, message.line_sha256, message.event_at,
+      message.event_type, message.role, message.job_id, message.task_index,
+      message.agent_id, message.model, message.provider, rawEvent.json, message.raw_line,
+      rawEventErrors.length > 0 ? rawEventErrors.join(',') : null,
+    ]);
+    return rows.rows;
   }
 
   async getStorageStats(): Promise<AgentTranscriptStorageStats> {
