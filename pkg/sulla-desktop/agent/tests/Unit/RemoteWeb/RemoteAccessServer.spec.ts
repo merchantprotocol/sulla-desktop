@@ -196,6 +196,7 @@ describe('RemoteAccessServer end-to-end loopback flow', () => {
     // 2. Pair with Tailscale headers
     const tsHeaders = {
       Host:                   'seths-mac.tail1234.ts.net:8443',
+      Origin:                 'https://seths-mac.tail1234.ts.net:8443',
       'X-Forwarded-Proto':    'https',
       'Tailscale-User-Login': 'seth@example.com',
     };
@@ -286,6 +287,79 @@ describe('RemoteAccessServer end-to-end loopback flow', () => {
     await auth.revokeSession(sessionId);
     activeServer.disconnectSession(sessionId);
     expect(await closedPromise).toBe(4001);
+  });
+
+  // risk: permissions — cross-site WebSocket hijacking and CSRF from another *.ts.net origin
+  it('rejects a paired cookie presented from another ts.net origin on the WS upgrade and on POST stop', async() => {
+    const auth = new RemoteAccessAuth(new MemoryStorage());
+    await auth.initialize();
+    auth.setTailscaleContext('seths-mac.tail1234.ts.net', 'seth@example.com');
+    const tabs = new RemoteTabRegistry({ sendCommand: () => true });
+    const channel = new FakeChannel();
+    const chat = new RemoteChatBridge(
+      () => channel,
+      { isReady: () => true, listRecentChats: async() => [], loadThreadMessages: async() => [], updateTitle: async() => undefined },
+      { listPending: async() => [], resolve: async() => ({ accepted: true }) },
+      { listAgents: async() => [] },
+      tabs,
+      { acquire: () => undefined, release: () => undefined },
+    );
+    activeServer = new RemoteAccessServer({
+      auth,
+      tabs,
+      chat,
+      staticDir:          path.resolve(process.cwd(), 'pkg/sulla-desktop/remote-web'),
+      getTailscaleStatus: () => ({ dnsName: 'seths-mac.tail1234.ts.net' }) as TailscaleStatusSnapshot,
+      getAppVersion:      () => '1.0.0-test',
+    });
+    const port = await activeServer.start(0);
+
+    const goodOrigin = 'https://seths-mac.tail1234.ts.net:8443';
+    const base = {
+      Host:                   'seths-mac.tail1234.ts.net:8443',
+      'X-Forwarded-Proto':    'https',
+      'Tailscale-User-Login': 'seth@example.com',
+    };
+    const paired = await httpRequest(port, 'POST', '/api/remote/v1/auth/pair', {
+      headers: { ...base, Origin: goodOrigin },
+      body:    { token: auth.getPairingToken(), deviceName: 'Seth iPhone' },
+    });
+    expect(paired.status).toBe(200);
+    const cookie = String(paired.headers['set-cookie']?.[0] ?? '').split(';')[0];
+
+    const upgradeStatus = (headers: Record<string, string>) => new Promise<number>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${ port }/ws/remote/v1`, { headers });
+      ws.once('unexpected-response', (_req, res) => { resolve(res.statusCode ?? 0); ws.terminate(); });
+      ws.once('open', () => { resolve(101); ws.close(); });
+      ws.once('error', (err) => { if (!String(err).includes('Unexpected server response')) reject(err); });
+    });
+
+    // Attacker page on another node in the same tailnet
+    const evil = 'https://other.tail1234.ts.net';
+    expect(await upgradeStatus({ ...base, Cookie: cookie, Origin: evil })).toBe(403);
+    expect(await upgradeStatus({ ...base, Cookie: cookie, Origin: `${ evil }:8443` })).toBe(403);
+    expect(await upgradeStatus({ ...base, Cookie: cookie })).toBe(403);
+    expect(await upgradeStatus({ ...base, Cookie: cookie, Origin: goodOrigin })).toBe(101);
+
+    const stopEvil = await httpRequest(port, 'POST', '/api/remote/v1/threads/thread_1/stop', { headers: { ...base, Cookie: cookie, Origin: evil } });
+    expect(stopEvil.status).toBe(403);
+    const stopNoOrigin = await httpRequest(port, 'POST', '/api/remote/v1/threads/thread_1/stop', { headers: { ...base, Cookie: cookie } });
+    expect(stopNoOrigin.status).toBe(403);
+    const logoutEvil = await httpRequest(port, 'POST', '/api/remote/v1/auth/logout', { headers: { ...base, Cookie: cookie, Origin: evil } });
+    expect(logoutEvil.status).toBe(403);
+    expect(auth.listSessions()).toHaveLength(1);
+
+    // Same request from the real origin is accepted
+    const stopOk = await httpRequest(port, 'POST', '/api/remote/v1/threads/thread_1/stop', { headers: { ...base, Cookie: cookie, Origin: goodOrigin } });
+    expect(stopOk.status).not.toBe(403);
+    expect(stopOk.status).not.toBe(401);
+
+    // PWA shell is served with a strict CSP and cannot be framed
+    const shell = await httpRequest(port, 'GET', '/', { headers: { Host: 'seths-mac.tail1234.ts.net:8443' } });
+    expect(shell.status).toBe(200);
+    expect(String(shell.headers['content-security-policy'])).toContain("script-src 'self'");
+    expect(String(shell.headers['content-security-policy'])).toContain("frame-ancestors 'none'");
+    expect(shell.headers['x-frame-options']).toBe('DENY');
   });
 
   it('preserves live running/waiting activity and statusDetail while pending decisions exist', async() => {

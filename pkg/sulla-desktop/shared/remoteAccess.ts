@@ -67,9 +67,11 @@ export interface RemoteAccessStatus {
   serverRunning:  boolean;
   localUrl:       string | null;
   tailscale:      TailscaleStatusSnapshot;
-  pairingToken:   string;
+  /** Set only while an explicit, unexpired 'Pair a device' session is showing. */
+  pairingToken:   string | null;
   pairingUrl:     string | null;
   pairingQrSvg:   string | null;
+  pairingExpiresAt: string | null;
   sessions:       PairedDeviceSummary[];
   openChatTabs:   number;
   connectedClients: number;

@@ -125,16 +125,35 @@ async function toggleLoginLock(requireLogin: boolean) {
   }
 }
 
-async function rotateToken() {
+async function startPairing() {
   busy.value = true;
   notice.value = '';
   try {
-    syncInputs(await ipcRenderer.invoke('remote-web:rotate-token'));
-    notice.value = 'Generated a new pairing code. Existing paired phones stay connected.';
+    syncInputs(await ipcRenderer.invoke('remote-web:start-pairing'));
+    notice.value = 'Scan the code within 10 minutes. It works for one device only.';
   } finally {
     busy.value = false;
   }
 }
+
+async function cancelPairing() {
+  busy.value = true;
+  notice.value = '';
+  try {
+    syncInputs(await ipcRenderer.invoke('remote-web:cancel-pairing'));
+  } finally {
+    busy.value = false;
+  }
+}
+
+const nowMs = ref(Date.now());
+let clockTimer: ReturnType<typeof setInterval> | null = null;
+const pairingRemaining = computed(() => {
+  const expiresAt = status.value?.pairingExpiresAt;
+  if (!expiresAt) return '';
+  const secs = Math.max(0, Math.round((Date.parse(expiresAt) - nowMs.value) / 1000));
+  return `${ Math.floor(secs / 60) }:${ String(secs % 60).padStart(2, '0') }`;
+});
 
 async function revokeSession(sessionId: string) {
   busy.value = true;
@@ -172,11 +191,14 @@ function openExternal(url: string) {
 
 onMounted(() => {
   ipcRenderer.on('remote-web:status-changed', onStatusPush);
+  clockTimer = setInterval(() => { nowMs.value = Date.now(); }, 1000);
   void loadStatus(true);
 });
 
 onBeforeUnmount(() => {
   ipcRenderer.removeListener('remote-web:status-changed', onStatusPush);
+  if (clockTimer) clearInterval(clockTimer);
+  clockTimer = null;
 });
 </script>
 
@@ -258,6 +280,16 @@ onBeforeUnmount(() => {
       </div>
     </PrefCard>
 
+    <PrefCard v-if="enabled && !status?.pairingUrl" title="Connect & Install Mobile PWA">
+      <div class="ts-pair-info">
+        <p>Pairing codes work once and expire after 10 minutes. Make a new one each time you add a phone.</p>
+        <div class="ts-code-row">
+          <button type="button" class="ts-btn" :disabled="busy" @click="startPairing">Pair a device</button>
+        </div>
+        <small>{{ status?.openChatTabs ?? 0 }} open chat tab(s) · {{ status?.connectedClients ?? 0 }} live phone connection(s)</small>
+      </div>
+    </PrefCard>
+
     <PrefCard v-if="enabled && status?.pairingUrl" title="Connect & Install Mobile PWA">
       <div class="ts-pair-grid">
         <div v-if="status.pairingQrSvg" class="ts-qr" v-html="status.pairingQrSvg" />
@@ -270,8 +302,10 @@ onBeforeUnmount(() => {
           <div class="ts-code-row">
             <code>{{ status.pairingToken }}</code>
             <button type="button" class="ts-btn" @click="copyText(status.pairingToken, 'Pairing code')">Copy Code</button>
-            <button type="button" class="ts-btn" :disabled="busy" @click="rotateToken">Rotate</button>
+            <button type="button" class="ts-btn" :disabled="busy" @click="startPairing">New code</button>
+            <button type="button" class="ts-btn" :disabled="busy" @click="cancelPairing">Cancel</button>
           </div>
+          <small v-if="pairingRemaining">One-time code · expires in {{ pairingRemaining }}</small>
           <small>{{ status.openChatTabs }} open chat tab(s) · {{ status.connectedClients }} live phone connection(s)</small>
         </div>
       </div>
@@ -312,7 +346,7 @@ onBeforeUnmount(() => {
 
     <PrefCard v-if="status" title="Paired Mobile Devices">
       <div v-if="!status.sessions.length" class="ts-empty">
-        No mobile devices paired yet. Enable Tailscale Remote Access above and scan the QR code from your phone.
+        No mobile devices paired yet. Enable Tailscale Remote Access above and click Pair a device, then scan the QR code from your phone.
       </div>
       <PrefRow
         v-for="session in status.sessions"

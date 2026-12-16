@@ -92,6 +92,117 @@ describe('RemoteAccessAuth & QrSvgEncoder', () => {
     }).ok).toBe(false);
   });
 
+  // risk: permissions — cross-site WebSocket hijacking / CSRF from another *.ts.net origin
+  it('accepts only the exact serve Host/Origin and fails closed when the DNS name is unknown', async() => {
+    const auth = new RemoteAccessAuth(new MemoryAuthStorage());
+    await auth.initialize();
+    auth.setTailscaleContext('seths-mac.tail1234.ts.net', 'seth@example.com');
+    const ok = (headers: Record<string, string>, requireOrigin = false) => auth.verifyHostAndOrigin(headers, { requireOrigin }).ok;
+
+    expect(ok({ host: 'seths-mac.tail1234.ts.net:8443', origin: 'https://seths-mac.tail1234.ts.net:8443' }, true)).toBe(true);
+    expect(ok({ host: 'seths-mac.tail1234.ts.net' })).toBe(true);
+    expect(ok({ host: '127.0.0.1:6125' })).toBe(true);
+
+    // Same tailnet, different node: rejected as Host and as Origin
+    expect(ok({ host: 'other.tail1234.ts.net:8443' })).toBe(false);
+    expect(ok({ host: 'seths-mac.tail1234.ts.net:8443', origin: 'https://other.tail1234.ts.net' })).toBe(false);
+    expect(ok({ host: 'seths-mac.tail1234.ts.net:8443', origin: 'https://other.tail1234.ts.net:8443' })).toBe(false);
+    // Full origin must match: scheme and port too
+    expect(ok({ host: 'seths-mac.tail1234.ts.net:8443', origin: 'http://seths-mac.tail1234.ts.net:8443' })).toBe(false);
+    expect(ok({ host: 'seths-mac.tail1234.ts.net:8443', origin: 'https://seths-mac.tail1234.ts.net:9443' })).toBe(false);
+    expect(ok({ host: 'seths-mac.tail1234.ts.net:9443' })).toBe(false);
+    // Loopback is allowed for Host only, never as an Origin
+    expect(ok({ host: '127.0.0.1:6125', origin: 'http://127.0.0.1:6125' })).toBe(false);
+    expect(ok({ host: 'seths-mac.tail1234.ts.net:8443', origin: 'null' })).toBe(false);
+    // Origin is mandatory where required
+    expect(ok({ host: 'seths-mac.tail1234.ts.net:8443' }, true)).toBe(false);
+
+    // Unknown DNS name: fail closed for the tailnet host and every origin
+    auth.setTailscaleContext(null, 'seth@example.com');
+    expect(ok({ host: 'seths-mac.tail1234.ts.net:8443' })).toBe(false);
+    expect(ok({ host: '127.0.0.1:6125', origin: 'https://seths-mac.tail1234.ts.net:8443' })).toBe(false);
+  });
+
+  // risk: permissions — a leaked pairing code must not grant lasting access
+  it('makes pairing codes single-use and rejects them after 10 minutes', async() => {
+    let nowMs = Date.parse('2026-12-16T12:00:00.000Z');
+    const auth = new RemoteAccessAuth(new MemoryAuthStorage(), () => new Date(nowMs));
+    await auth.initialize();
+    auth.setTailscaleContext('seths-mac.tail1234.ts.net', 'seth@example.com');
+    const headers = { host: 'seths-mac.tail1234.ts.net:8443', 'tailscale-user-login': 'seth@example.com' };
+
+    const first = await auth.startPairing();
+    expect(first.expiresAt).toBe('2026-12-16T12:10:00.000Z');
+    expect((await auth.pairDevice(first.token, 'Phone A', headers)).ok).toBe(true);
+
+    // Same code again: rejected, and the session count does not grow
+    const replay = await auth.pairDevice(first.token, 'Phone B', headers);
+    expect(replay.ok).toBe(false);
+    if (!replay.ok) expect(replay.status).toBe(401);
+    expect(auth.listSessions()).toHaveLength(1);
+
+    // Concurrent use of one code: exactly one wins
+    const second = await auth.startPairing();
+    const results = await Promise.all([
+      auth.pairDevice(second.token, 'Race 1', headers),
+      auth.pairDevice(second.token, 'Race 2', headers),
+    ]);
+    expect(results.filter(r => r.ok)).toHaveLength(1);
+
+    // Expired code: rejected with 401
+    const third = await auth.startPairing();
+    nowMs += 10 * 60 * 1000 + 1;
+    expect(auth.getActivePairing()).toBeNull();
+    const expired = await auth.pairDevice(third.token, 'Late Phone', headers);
+    expect(expired.ok).toBe(false);
+    if (!expired.ok) expect(expired.status).toBe(401);
+
+    // Still valid just inside the window
+    const fourth = await auth.startPairing();
+    nowMs += 10 * 60 * 1000 - 1;
+    expect((await auth.pairDevice(fourth.token, 'Phone C', headers)).ok).toBe(true);
+  });
+
+  // risk: permissions — a persisted permanent code from an older build must stop working
+  it('discards a persisted pairing code on startup', async() => {
+    const storage = new MemoryAuthStorage();
+    storage.saved = {
+      config:       { enabled: false, httpsPort: 8443, localPort: 6125, requireTailscaleLogin: true, allowedLogins: [], defaultAgentId: 'sulla-desktop' },
+      pairingToken: 'old-permanent-token-0123456789',
+      sessions:     [],
+    };
+    const auth = new RemoteAccessAuth(storage);
+    await auth.initialize();
+    auth.setTailscaleContext('seths-mac.tail1234.ts.net', 'seth@example.com');
+    const res = await auth.pairDevice('old-permanent-token-0123456789', 'Phone', {
+      host:                   'seths-mac.tail1234.ts.net:8443',
+      'tailscale-user-login': 'seth@example.com',
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.status).toBe(401);
+  });
+
+  // risk: permissions — Host is client-controlled and must not bypass the Tailscale identity lock
+  it('requires Tailscale-User-Login even when Host claims loopback', async() => {
+    const auth = new RemoteAccessAuth(new MemoryAuthStorage());
+    await auth.initialize();
+    auth.setTailscaleContext('seths-mac.tail1234.ts.net', 'seth@example.com');
+    const paired = await auth.pairDevice(auth.getPairingToken(), 'Phone', {
+      host:                   'seths-mac.tail1234.ts.net:8443',
+      'tailscale-user-login': 'seth@example.com',
+    });
+    expect(paired.ok).toBe(true);
+    if (!paired.ok) return;
+
+    const loopbackPair = await auth.pairDevice(auth.getPairingToken(), 'Sneaky', { host: '127.0.0.1:6125' });
+    expect(loopbackPair.ok).toBe(false);
+    if (!loopbackPair.ok) expect(loopbackPair.status).toBe(403);
+
+    const cookie = `${ REMOTE_SESSION_COOKIE }=${ encodeURIComponent(paired.cookieValue) }`;
+    expect(auth.verifyRequest({ host: 'localhost', cookie }).ok).toBe(false);
+    expect(auth.verifyRequest({ host: 'localhost', cookie, 'tailscale-user-login': 'seth@example.com' }).ok).toBe(true);
+  });
+
   it('encodes pairing URLs into crisp local SVG QR codes', () => {
     const encoder = new QrSvgEncoder();
     const url = 'https://seths-mac.tail1234.ts.net:8443/#pair=abcdefghijklmnopqrstuvwx123456';

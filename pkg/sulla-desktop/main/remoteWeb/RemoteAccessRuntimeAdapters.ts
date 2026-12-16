@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { BrowserWindow } from 'electron';
+import { BrowserWindow, Notification } from 'electron';
 
 import { agentJobProvider } from '@pkg/agent/app/Providers/AgentJobServiceProvider';
 import { ConversationHistoryModel } from '@pkg/agent/database/models/ConversationHistoryModel';
@@ -16,9 +16,10 @@ import { decisionService } from '@pkg/agent/services/DecisionService';
 import { stripProtocolTags } from '@pkg/agent/utils/stripProtocolTags';
 import { getWebSocketClientService } from '@pkg/agent/services/WebSocketClientService';
 import { acquireChatActivity, releaseChatActivity } from '@pkg/main/SleepPreventionService';
-import type { RemoteChatMessage, RemotePendingDecision, RemoteTabCommand, RemoteThreadActivityState } from '@pkg/shared/remoteAccess';
+import type { PairedDeviceSummary, RemoteChatMessage, RemotePendingDecision, RemoteTabCommand, RemoteThreadActivityState } from '@pkg/shared/remoteAccess';
 
 import type { RemoteAuthState, RemoteAuthStorage } from './RemoteAccessAuth';
+import type { RemotePairingNotifier } from './RemoteAccessCoordinator';
 import type {
   RemoteAgentChannel,
   RemoteAgentsCatalog,
@@ -45,6 +46,22 @@ export class SettingsRemoteAuthStorage implements RemoteAuthStorage {
 
   async save(state: RemoteAuthState): Promise<void> {
     await SullaSettingsModel.set(SETTINGS_KEY, state, 'json');
+  }
+}
+
+/** Shows an OS notification when a new phone pairs, so a silent pairing can't go unnoticed. */
+export class ElectronRemotePairingNotifier implements RemotePairingNotifier {
+  devicePaired(session: PairedDeviceSummary): void {
+    try {
+      if (!Notification.isSupported()) return;
+      const who = session.tailscaleLogin ? ` (${ session.tailscaleLogin })` : '';
+      new Notification({
+        title: 'New phone paired with Sulla',
+        body:  `${ session.deviceName }${ who } can now use Sulla Remote. Revoke it in Settings → Tailscale Remote if this wasn't you.`,
+      }).show();
+    } catch (err) {
+      console.warn('[RemoteAccess] Could not show pairing notification:', err);
+    }
   }
 }
 

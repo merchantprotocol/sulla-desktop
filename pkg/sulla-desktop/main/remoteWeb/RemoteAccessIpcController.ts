@@ -45,6 +45,8 @@ export class RemoteAccessIpcController implements IpcController {
       this.deps.coordinator.updateConfig(patch ?? {}),
     );
     this.ipc.handle('remote-web:rotate-token', () => this.deps.coordinator.rotatePairingToken());
+    this.ipc.handle('remote-web:start-pairing', () => this.deps.coordinator.startPairing());
+    this.ipc.handle('remote-web:cancel-pairing', () => this.deps.coordinator.cancelPairing());
     this.ipc.handle('remote-web:revoke-session', (_event, sessionId: string) =>
       this.deps.coordinator.revokeSession(String(sessionId ?? '')),
     );

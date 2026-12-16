@@ -5,7 +5,7 @@
 
 import { EventEmitter } from 'node:events';
 
-import type { RemoteAccessConfig, RemoteAccessStatus, TailscaleStatusSnapshot } from '@pkg/shared/remoteAccess';
+import type { PairedDeviceSummary, RemoteAccessConfig, RemoteAccessStatus, TailscaleStatusSnapshot } from '@pkg/shared/remoteAccess';
 
 import { QrSvgEncoder } from './QrSvgEncoder';
 import type { RemoteAccessAuth } from './RemoteAccessAuth';
@@ -13,6 +13,11 @@ import type { RemoteAccessServer } from './RemoteAccessServer';
 import type { RemoteChatBridge } from './RemoteChatBridge';
 import type { RemoteTabRegistry } from './RemoteTabRegistry';
 import type { TailscaleServeService } from './TailscaleServeService';
+
+/** Surfaces a newly paired device to the desktop user (e.g. an OS notification). */
+export interface RemotePairingNotifier {
+  devicePaired(session: PairedDeviceSummary): void;
+}
 
 /**
  * Coordinates the Tailscale Remote Access feature lifecycle:
@@ -25,6 +30,10 @@ export class RemoteAccessCoordinator {
   private lastTailscale: TailscaleStatusSnapshot;
   private lastError: string | null = null;
   private initialized = false;
+  /** True only between an explicit 'Pair a device' action and use, cancel or expiry. */
+  private pairingVisible = false;
+  private pairingExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly unsubPaired: () => void;
 
   constructor(
     private readonly auth: RemoteAccessAuth,
@@ -32,7 +41,9 @@ export class RemoteAccessCoordinator {
     private readonly tabs: RemoteTabRegistry,
     private readonly chat: RemoteChatBridge,
     private readonly server: RemoteAccessServer,
+    private readonly pairingNotifier: RemotePairingNotifier | null = null,
   ) {
+    this.unsubPaired = this.auth.onDevicePaired(session => this.handleDevicePaired(session));
     this.lastTailscale = {
       installed:          false,
       binaryPath:         null,
@@ -186,12 +197,30 @@ export class RemoteAccessCoordinator {
     return snap;
   }
 
-  async rotatePairingToken(): Promise<RemoteAccessStatus> {
+  /** Explicit 'Pair a device': mint a fresh one-time code and show the QR until use or expiry. */
+  async startPairing(): Promise<RemoteAccessStatus> {
     await this.auth.initialize();
+    const pairing = await this.auth.startPairing();
+    this.pairingVisible = true;
+    this.schedulePairingExpiry(Date.parse(pairing.expiresAt) - Date.now());
+    const snap = this.buildStatusSnapshot();
+    this.emitStatus(snap);
+    return snap;
+  }
+
+  /** Hide the QR and invalidate the shown code. */
+  async cancelPairing(): Promise<RemoteAccessStatus> {
+    await this.auth.initialize();
+    this.hidePairing();
     await this.auth.rotatePairingToken();
     const snap = this.buildStatusSnapshot();
     this.emitStatus(snap);
     return snap;
+  }
+
+  /** Kept for the existing 'Rotate' control: same as starting a new pairing. */
+  async rotatePairingToken(): Promise<RemoteAccessStatus> {
+    return this.startPairing();
   }
 
   async revokeSession(sessionId: string): Promise<RemoteAccessStatus> {
@@ -213,6 +242,8 @@ export class RemoteAccessCoordinator {
   }
 
   async shutdown(): Promise<void> {
+    this.hidePairing();
+    this.unsubPaired();
     this.tabs.dispose();
     this.chat.dispose();
     await this.server.stop();
@@ -222,13 +253,40 @@ export class RemoteAccessCoordinator {
     this.emitStatus(this.buildStatusSnapshot());
   }
 
+  private handleDevicePaired(session: PairedDeviceSummary): void {
+    // The code was consumed (auth already rotated it), so stop showing it.
+    this.hidePairing();
+    try { this.pairingNotifier?.devicePaired(session); } catch { /* notification is best-effort */ }
+    this.emitStatus(this.buildStatusSnapshot());
+  }
+
+  private hidePairing(): void {
+    this.pairingVisible = false;
+    if (this.pairingExpiryTimer) {
+      clearTimeout(this.pairingExpiryTimer);
+      this.pairingExpiryTimer = null;
+    }
+  }
+
+  private schedulePairingExpiry(delayMs: number): void {
+    if (this.pairingExpiryTimer) clearTimeout(this.pairingExpiryTimer);
+    this.pairingExpiryTimer = setTimeout(() => {
+      this.pairingExpiryTimer = null;
+      this.pairingVisible = false;
+      this.emitStatus(this.buildStatusSnapshot());
+    }, Math.max(0, delayMs) + 250);
+    this.pairingExpiryTimer.unref?.();
+  }
+
   private buildStatusSnapshot(): RemoteAccessStatus {
     const cfg = this.auth.getConfig();
     const running = this.server.isRunning();
     const boundPort = this.server.getPort();
-    const pairingToken = this.auth.getPairingToken();
+    const active = this.pairingVisible ? this.auth.getActivePairing() : null;
+    if (this.pairingVisible && !active) this.hidePairing();
+    const pairingToken = active?.token ?? null;
     const baseUrl = this.lastTailscale.serveUrl;
-    const pairingUrl = running && baseUrl ? `${ baseUrl }/#pair=${ encodeURIComponent(pairingToken) }` : null;
+    const pairingUrl = running && baseUrl && pairingToken ? `${ baseUrl }/#pair=${ encodeURIComponent(pairingToken) }` : null;
     let pairingQrSvg: string | null = null;
     if (pairingUrl) {
       try { pairingQrSvg = this.qr.toSvg(pairingUrl); } catch { pairingQrSvg = null; }
@@ -239,9 +297,10 @@ export class RemoteAccessCoordinator {
       serverRunning:    running,
       localUrl:         running && boundPort ? `http://127.0.0.1:${ boundPort }` : null,
       tailscale:        this.lastTailscale,
-      pairingToken,
+      pairingToken:     pairingUrl ? pairingToken : null,
       pairingUrl,
       pairingQrSvg,
+      pairingExpiresAt: pairingUrl ? active?.expiresAt ?? null : null,
       sessions:         this.auth.listSessions(),
       openChatTabs:     this.tabs.listTabs(this.chat.getRunningThreadIds()).length,
       connectedClients: this.server.getConnectedClientCount(),

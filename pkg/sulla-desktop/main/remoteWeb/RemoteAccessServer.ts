@@ -19,6 +19,23 @@ import type { RemoteHeartbeatController } from './RemoteHeartbeatAdapter';
 import type { RemoteChatBridge } from './RemoteChatBridge';
 import type { RemoteTabRegistry } from './RemoteTabRegistry';
 
+/**
+ * Strict CSP for the PWA. Scripts load only from this origin (no inline script);
+ * 'unsafe-inline' is allowed for styles only, because the views use style="" attributes.
+ */
+export const REMOTE_PWA_CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data:",
+  "connect-src 'self' wss:",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "frame-ancestors 'none'",
+].join('; ');
+
+const SAFE_METHODS = new Set(['GET', 'HEAD']);
+
 interface ConnectedClient {
   socket:    WebSocket;
   sessionId: string;
@@ -164,18 +181,25 @@ export class RemoteAccessServer {
 
   private setupMiddleware(): void {
     this.app.disable('x-powered-by');
-    this.app.use(express.json({ limit: '2mb' }));
     this.app.use((req: Request, res: Response, next: NextFunction) => {
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Referrer-Policy', 'no-referrer');
-      if (req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
-      const hostCheck = this.options.auth.verifyHostAndOrigin(req.headers);
+      res.setHeader('Content-Security-Policy', REMOTE_PWA_CSP);
+      res.setHeader('X-Frame-Options', 'DENY');
+      const isApi = req.path.startsWith('/api/');
+      if (isApi) res.setHeader('Cache-Control', 'no-store');
+      // State-changing API calls must prove they come from the PWA's own origin.
+      const hostCheck = this.options.auth.verifyHostAndOrigin(req.headers, {
+        requireOrigin: isApi && !SAFE_METHODS.has(req.method.toUpperCase()),
+      });
       if (!hostCheck.ok) {
         res.status(403).json({ ok: false, error: hostCheck.reason ?? 'Forbidden host' });
         return;
       }
       next();
     });
+    // Parse bodies only after the Host/Origin gate has accepted the request.
+    this.app.use(express.json({ limit: '2mb' }));
   }
 
   private isSecureRequest(req: Request | IncomingMessage): boolean {
@@ -208,7 +232,16 @@ export class RemoteAccessServer {
       return;
     }
 
-    const verification = this.options.auth.verifyRequest(req.headers);
+    // Browsers always send Origin on WebSocket upgrades; WebSockets skip CORS, so
+    // an exact Origin match is what stops cross-site WebSocket hijacking.
+    const originCheck = this.options.auth.verifyHostAndOrigin(req.headers, { requireOrigin: true });
+    if (!originCheck.ok) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    const verification = this.options.auth.verifyRequest(req.headers, { requireOrigin: true });
     if (!verification.ok || !verification.session) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
       socket.destroy();

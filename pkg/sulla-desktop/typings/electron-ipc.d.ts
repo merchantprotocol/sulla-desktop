@@ -296,6 +296,8 @@ export interface IpcMainInvokeEvents {
   'remote-web:recheck': () => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
   'remote-web:update-config': (patch: Partial<import('@pkg/shared/remoteAccess').RemoteAccessConfig>) => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
   'remote-web:rotate-token': () => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
+  'remote-web:start-pairing': () => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
+  'remote-web:cancel-pairing': () => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
   'remote-web:revoke-session': (sessionId: string) => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
   'remote-web:revoke-all': () => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
   // Inline browser session controls; main validates the session's window ownership.

@@ -18,6 +18,7 @@ import {
   DesktopRemoteDecisionBroker,
   DesktopRemoteSleepHold,
   DesktopRemoteThreadActivityProvider,
+  ElectronRemotePairingNotifier,
   ElectronRemoteTabWindowDispatcher,
   PostgresRemoteHistoryStore,
   SettingsRemoteAuthStorage,
@@ -78,7 +79,7 @@ export class RemoteAccessServiceProvider {
       onClientsChanged: () => coordinatorRef?.notifyClientsChanged(),
     });
 
-    const coordinator = new RemoteAccessCoordinator(auth, tailscale, tabs, chat, server);
+    const coordinator = new RemoteAccessCoordinator(auth, tailscale, tabs, chat, server, new ElectronRemotePairingNotifier());
     coordinatorRef = coordinator;
 
     // Ensure isolated test instances offset the default loopback port cleanly.
