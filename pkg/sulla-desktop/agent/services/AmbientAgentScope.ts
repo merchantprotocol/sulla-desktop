@@ -16,3 +16,14 @@ export class AmbientAgentScope {
     return withoutAgentContainerRuntime(() => withoutProviderExecutionTransport(action));
   }
 }
+
+/**
+ * Runs one delegated job turn in the scope that job owns. A container job re-enters its own
+ * lifecycle; a VM job runs outside the spawner's container runtime and provider transport.
+ */
+export class DelegatedTurnScope {
+  constructor(private readonly lifecycle?: { execute<T>(action: () => T): T }) {}
+  run<T>(action: () => T): T {
+    return this.lifecycle ? this.lifecycle.execute(action) : AmbientAgentScope.exit(action);
+  }
+}

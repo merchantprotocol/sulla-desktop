@@ -10,6 +10,7 @@ import {
 } from './KnowledgeAssociationPolicies';
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
 import { getCurrentModel } from '../languagemodels';
+import { agentContainerOwnerStamp } from './AgentContainerRuntimeRegistry';
 import { Graph, createHeartbeatGraph, createAgentGraph, createSubconsciousGraph, BaseThreadState, AgentGraphState, GeneralGraphState } from '../nodes/Graph';
 import { saveThreadState, loadThreadState } from '../nodes/ThreadStateStore';
 import { ApprovalService } from './ApprovalService';
@@ -257,6 +258,7 @@ async function buildV7MemoryGraph(parentState: BaseThreadState, options: V7Memor
     agentLabel, silent: true,
     parentWsChannel: String(parentState.metadata.wsChannel || ''),
     parentConversationId: (parentState.metadata as any).threadId || (parentState.metadata as any).conversationId,
+    containerOwnerThreadId: agentContainerOwnerStamp.ownerOf(parentState.metadata),
     responseHandler(response: string, responseState: BaseThreadState) {
       (responseState.metadata as any).v7MemoryOutput = response;
     },
@@ -413,6 +415,7 @@ export const GraphRegistry = {
     parentAbortSignal?:     any;
     agentLabel?:            string;
     parentConversationId?:  string;
+    containerOwnerThreadId?: string;
     parentWsChannel?:       string;
     deferParentThinkingComplete?: boolean;
     workflowNodeId?:        string;
@@ -459,6 +462,7 @@ export const GraphRegistry = {
       agentLabel:             'summarizer',
       parentWsChannel:        String(parentState.metadata.wsChannel || ''),
       parentConversationId:   (parentState.metadata as any).threadId || (parentState.metadata as any).conversationId,
+      containerOwnerThreadId: agentContainerOwnerStamp.ownerOf(parentState.metadata),
       deferParentThinkingComplete: true,
       parentAbortSignal:    (parentState.metadata as any).options?.abort,
       workflowNodeId:         (parentState.metadata as any).workflowNodeId,
@@ -589,6 +593,7 @@ export const GraphRegistry = {
       agentLabel:             'tool-result-digester',
       parentWsChannel:        String(parentState.metadata.wsChannel || ''),
       parentConversationId:   (parentState.metadata as any).threadId || (parentState.metadata as any).conversationId,
+      containerOwnerThreadId: agentContainerOwnerStamp.ownerOf(parentState.metadata),
       deferParentThinkingComplete: true,
       parentAbortSignal:      (parentState.metadata as any).options?.abort,
       workflowNodeId:         (parentState.metadata as any).workflowNodeId,
@@ -1119,6 +1124,8 @@ async function buildSubconsciousState(opts: {
   silent?:               boolean;
   /** Parent conversation ID for log tracing */
   parentConversationId?: string;
+  /** Conversation whose container this in-process child may use (defaults to parentConversationId). */
+  containerOwnerThreadId?: string;
   /** Parent's WebSocket channel — subconscious agents push thinking messages here */
   parentWsChannel?:      string;
   /** Let the primary turn close the parent thinking bubble after all recalls finish. */
@@ -1178,6 +1185,7 @@ async function buildSubconsciousState(opts: {
       threadId,
       conversationId:       threadId,
       parentConversationId: opts.parentConversationId,
+      containerOwnerThreadId: opts.containerOwnerThreadId ?? opts.parentConversationId,
       parentWsChannel:      opts.parentWsChannel,
       deferParentThinkingComplete: !!opts.deferParentThinkingComplete,
       agentLabel:           opts.agentLabel,

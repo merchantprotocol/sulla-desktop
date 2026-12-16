@@ -776,6 +776,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         agentId: resolveAgentIdentity(options.state?.metadata ?? {} as any),
       });
     mark('session');
+    // Refuse a foreign turn before transport.context() touches the other pod's bridge/Codex home.
+    agentContainerOwnershipGuard.assertOwns(options.state, currentAgentContainerRuntime());
     const transport = getProviderExecutionTransport();
     const initialTransportContext = await transport.context({
       provider:          'codex',
@@ -804,7 +806,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     } else {
       firstRunTrace('codex', 'credentials resolved', { source: 'vault-bridge', runtime: initialTransportContext.runtime });
     }
-    agentContainerOwnershipGuard.assertOwns(options.state, currentAgentContainerRuntime());
     const providerBridgePodId = currentAgentContainerRuntime()?.podId ?? executionAuth?.podId;
     options.onVaultPodId?.(providerBridgePodId);
     mark('executionAuth');
