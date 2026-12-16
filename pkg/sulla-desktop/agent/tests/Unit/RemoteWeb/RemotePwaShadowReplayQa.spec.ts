@@ -90,7 +90,7 @@ interface SnapshotDecisionRow {
 }
 
 function normalizeSnapshotMessage(row: SnapshotMessageRow, idx: number): RemoteChatMessage | null {
-  const m = (row.payload && typeof row.payload === 'object') ? row.payload : row;
+  const m: Record<string, any> = (row.payload && typeof row.payload === 'object') ? row.payload : row;
   if ((m as any).superseded) return null;
 
   const kind = typeof m?.kind === 'string' && m.kind

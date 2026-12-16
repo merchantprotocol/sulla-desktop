@@ -204,7 +204,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Real-Browser UX QA (iPhone & Narrow Vie
       conversationId:        'chat_cardsniper',
       displayConversationId: 'thread_cardsniper',
       title:                 'Run remote D1 migration 0015_visual_match_learning.sql',
-      questions:             [{ header: 'MIGRATION', question: 'Run 0015 migration on remote D1?', options: [{ label: 'Done' }] }],
+      questions:             [{ header: 'MIGRATION', question: 'Run 0015 migration on remote D1?', options: [{ label: 'Done' }] }] as unknown as RemotePendingDecision['questions'],
       createdAt:             String(baseTs + 350_000),
       createdAtMs:           baseTs + 350_000,
     },
@@ -214,7 +214,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Real-Browser UX QA (iPhone & Narrow Vie
       conversationId:        'chat_cardsniper',
       displayConversationId: 'thread_cardsniper',
       title:                 'Load unpacked chrome extension',
-      questions:             [{ header: 'LOAD EXTENSION', question: 'Load unpacked?', options: [{ label: 'Done' }] }],
+      questions:             [{ header: 'LOAD EXTENSION', question: 'Load unpacked?', options: [{ label: 'Done' }] }] as unknown as RemotePendingDecision['questions'],
       createdAt:             String(baseTs + 100_000),
       createdAtMs:           baseTs + 100_000,
     },
@@ -231,7 +231,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Real-Browser UX QA (iPhone & Narrow Vie
           { label: 'Canary 10%', description: 'Roll out to internal orgs first' },
           { label: 'Full Production', description: 'Promote immediately to all workspaces' },
         ],
-      }],
+      }] as unknown as RemotePendingDecision['questions'],
       createdAt:   String(baseTs + 90_000),
       createdAtMs: baseTs + 90_000,
     },
@@ -251,7 +251,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Real-Browser UX QA (iPhone & Narrow Vie
       conversationId:        'thread_ripple',
       displayConversationId: 'thread_ripple',
       title:                 'Optional post-release note?',
-      questions:             [{ header: 'NOTE', question: 'Add release note?', options: [{ label: 'Skip' }] }],
+      questions:             [{ header: 'NOTE', question: 'Add release note?', options: [{ label: 'Skip' }] }] as unknown as RemotePendingDecision['questions'],
       createdAt:             String(baseTs + 98_000),
       createdAtMs:           baseTs + 98_000,
     },
@@ -579,8 +579,9 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Real-Browser UX QA (iPhone & Narrow Vie
     await expect.poll(async() => await page.locator('#transcript .msg-reply-body', { hasText: 'Confirming migration status' }).count()).toBe(1);
     expect(await page.locator('.reply-chip').count()).toBe(0);
     expect(await page.locator('#transcript .msg-reply-quote').last().textContent()).toContain('Done — v1.6');
-    const sentQuote = [...channel.sent].reverse().find(s => typeof s.payload?.data?.content === 'string' && String(s.payload.data.content).includes('Confirming migration status'));
-    expect(String(sentQuote?.payload?.data?.content || '')).toMatch(/^> Done — v1\.6.*\n\nConfirming migration status$/);
+    const sentContent = (s?: { payload: Record<string, unknown> }): unknown => (s?.payload as { data?: { content?: unknown } } | undefined)?.data?.content;
+    const sentQuote = [...channel.sent].reverse().find(s => typeof sentContent(s) === 'string' && String(sentContent(s)).includes('Confirming migration status'));
+    expect(String(sentContent(sentQuote) || '')).toMatch(/^> Done — v1\.6.*\n\nConfirming migration status$/);
     channel.emitInbound('sulla-desktop', { type: 'transfer_data', data: { thread_id: 'thread_cardsniper', content: 'graph_execution_complete' } });
     await expect.poll(async() => await page.locator('.tab-picker-btn-sub').textContent() || '').toBe('Inactive');
 
