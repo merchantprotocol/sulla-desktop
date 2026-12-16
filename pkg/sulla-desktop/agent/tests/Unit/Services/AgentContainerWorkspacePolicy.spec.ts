@@ -158,21 +158,65 @@ describe('agent container generation and recovery', () => {
     expect(runtime.start).toHaveBeenCalledExactlyOnceWith(id);
   });
 
-  it('refuses to resume a retained container that still binds shared VM storage and leaves it untouched', async() => {
-    // risk: resuming an older-layout container keeps writing a checkout onto shared VM storage
+  // Contract change (PR #3912 review M1): a legacy newest retained container used to make find() throw, so every
+  // wake of a job parked by the previous build failed until the 24 h prune. It now means "no retained workspace".
+  it('starts fresh with the recovery notice when the newest retained container is from the previous build, never starting it', async() => {
+    // risk: availability — a parked job never wakes again; and resuming it would keep writing provider homes to shared VM storage
     const id = 'd'.repeat(64);
     const name = 'sulla-agent-job-0-legacy';
+    const legacy = inspected(id, name, [...currentBinds(name), '/mnt/data/sulla/conversations/key/home/claude:/home/sulla/.claude:rw']);
     const runtime = {
       list: async() => [{ ID: id }],
-      inspect: async() => inspected(id, name, [...currentBinds(name), '/mnt/worktrees:/mnt/worktrees:rw']),
+      inspect: async() => legacy,
       start: vi.fn(async() => {}),
       remove: vi.fn(async() => {}),
+      stop: vi.fn(async() => {}),
     } as any;
-    const recovery = new AgentContainerWorkspaceRecovery(runtime);
+    const log = { warn: vi.fn() };
+    const recovery = new AgentContainerWorkspaceRecovery(runtime, undefined, undefined, log);
+    const messages = [{ role: 'user', content: 'Continue the task.' }];
+    const notice = 'The previous container-local checkout is unavailable. Continue from your GitHub branch; do not assume the old working tree is available.';
 
-    await expect(recovery.find(retainedIdentity)).rejects.toBeInstanceOf(AgentContainerMountCompatibilityError);
+    await expect(recovery.findForResume(retainedIdentity, messages, notice)).resolves.toBeUndefined();
+
+    expect(messages[0].content).toContain(notice);
+    expect(log.warn).toHaveBeenCalledOnce();
+    expect(log.warn.mock.calls[0][0]).toContain(name);
     expect(runtime.start).not.toHaveBeenCalled();
+    expect(runtime.stop).not.toHaveBeenCalled();
     expect(runtime.remove).not.toHaveBeenCalled();
+  });
+
+  it('treats a previous-build container without the container-local label as no retained workspace', async() => {
+    // risk: availability — an unlabeled pre-upgrade container must not block resume of its job
+    const id = 'e'.repeat(64);
+    const name = 'sulla-agent-job-0-unlabeled';
+    const details = inspected(id, name, currentBinds(name));
+    const { 'com.sulla.workspace-mode': _mode, ...oldLabels } = retainedLabels;
+    const runtime = {
+      list: async() => [{ ID: id }],
+      inspect: async() => ({ ...details, Config: { ...details.Config, Labels: oldLabels } }),
+      start: vi.fn(async() => {}),
+    } as any;
+    const recovery = new AgentContainerWorkspaceRecovery(runtime, undefined, undefined, { warn: vi.fn() });
+
+    await expect(recovery.find(retainedIdentity)).resolves.toBeUndefined();
+    expect(runtime.start).not.toHaveBeenCalled();
+  });
+
+  it('still resumes a supported retained container that is newer than a legacy one', async() => {
+    // risk: data loss — a legacy leftover must not hide the task's newer, verified checkout
+    const legacyId = 'f'.repeat(64);
+    const currentId = 'a'.repeat(64);
+    const legacy = { ...inspected(legacyId, 'sulla-agent-job-0-old', [...currentBinds('old'), '/mnt/worktrees:/mnt/worktrees:rw']), Created: '2026-12-09T00:00:00Z' };
+    const current = { ...inspected(currentId, 'sulla-agent-job-0-new', currentBinds('sulla-agent-job-0-new')), Created: '2026-12-11T00:00:00Z' };
+    const runtime = {
+      list: async() => [{ ID: legacyId }, { ID: currentId }],
+      inspect: async(listed: string) => (listed === legacyId ? legacy : current),
+    } as any;
+    const recovery = new AgentContainerWorkspaceRecovery(runtime, undefined, undefined, { warn: vi.fn() });
+
+    await expect(recovery.find(retainedIdentity)).resolves.toMatchObject({ id: currentId, name: 'sulla-agent-job-0-new' });
   });
 
   it('starts fresh after pruning and tells the resumed task to use its GitHub branch', async() => {
