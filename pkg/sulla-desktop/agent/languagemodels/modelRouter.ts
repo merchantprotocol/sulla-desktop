@@ -15,6 +15,7 @@ import { copyWorkerBindings, fileOwnedBinding } from './workerModelBindings';
 import type { WorkerInheritanceChoices, WorkerModelBinding } from './workerModelBindings';
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
 import { isSubscriptionAccess, type ProviderAccessMethod } from '@pkg/shared/providerAccess';
+import { ModelCliQuotaGateService } from './quota/ModelCliQuotaGateService';
 
 import type { PoolClient } from 'pg';
 
@@ -165,6 +166,7 @@ async function migrateLegacy(persist: boolean): Promise<EditableState> {
 export class ModelRouter {
   /** Optional provider-service source; tests inject one because ESM jest has no `require`. */
   constructor(private readonly providerService?: () => any) {}
+  private readonly quotaGate = new ModelCliQuotaGateService();
   private health = new Map<string, Health>();
   private epochs = new Map<string, number>();
   private loadedHealth = false;
@@ -544,12 +546,23 @@ export class ModelRouter {
     return [...candidates.filter(row => !this.backedOff(row.provider)), ...candidates.filter(row => this.backedOff(row.provider))];
   }
 
-  async resolve(target: ModelRouteTarget, choice: AgentModelChoice = { mode: 'list' }, previewState?: EditableState): Promise<ModelCandidate[]> {
+  async resolve(
+    target: ModelRouteTarget,
+    choice: AgentModelChoice = { mode: 'list' },
+    previewState?: EditableState,
+    runtimeState?: unknown,
+  ): Promise<ModelCandidate[]> {
     const state = previewState ?? await this.getEditableState();
-    const live = await this.liveProviders();
     const pinned = choice.mode === 'pin'
       ? { provider: canonicalProviderId(choice.provider), model: choice.model, ...(choice.effort !== undefined ? { effort: choice.effort } : {}) }
       : null;
+    if (pinned) {
+      const quota = await this.quotaGate.check(pinned.provider, runtimeState);
+      if (quota.decision.blocked) {
+        this.throwQuotaWait(quota.decision, runtimeState);
+      }
+    }
+    const live = await this.liveProviders();
     // A human's explicit selector choice is a hard route boundary. Recovery may retry this
     // exact route, but it must never substitute a configured alternate provider or model.
     if (pinned) {
@@ -575,11 +588,12 @@ export class ModelRouter {
     const source = choice.mode === 'class'
       ? classWithFallback(classes, choice.class)
       : (target === 'subconscious' ? state.subconsciousList : state.agentsList).filter(row => row.enabled).flatMap(row => classes[row.class].filter(item => item.provider === row.provider).slice(0, 1));
+    const quotaFiltered = await this.quotaGate.filterCandidates(source, runtimeState);
     // Every connected provider stays in the result. Backed-off providers keep their relative order but move
     // behind the healthy ones, so they are still tried as a last resort instead of producing "no provider".
     if (!previewState) await this.loadHealth();
     const now = Date.now(); const healthy: ModelCandidate[] = []; const backedOff: ModelCandidate[] = []; const skipped: string[] = [];
-    for (let item of source) {
+    for (let item of quotaFiltered.candidates) {
       const provider = live.get(item.provider);
       // Discovery is advisory; unknown status still enters authenticated execution.
       if (!provider?.connected && !provider?.connectionUnknown) continue;
@@ -607,9 +621,24 @@ export class ModelRouter {
       return backedOff;
     }
     const configured = [...healthy, ...backedOff];
+    if (!configured.length && quotaFiltered.blocked.length) this.throwQuotaWait(quotaFiltered.blocked[0], runtimeState);
     // Nothing runnable is a failure that names its causes, not a silent fallback.
     if (!configured.length && skipped.length) throw new Error(`No configured model can run: ${ skipped.join('; ') }`);
     return configured;
+  }
+
+  private throwQuotaWait(
+    decision: Extract<import('./quota/QuotaGateTypes').QuotaGateDecision, { blocked: true }>,
+    runtimeState?: unknown,
+  ): never {
+    const metadata = runtimeState && typeof runtimeState === 'object'
+      ? (runtimeState as { metadata?: Record<string, unknown> }).metadata
+      : undefined;
+    const source = typeof metadata?.source === 'string' ? metadata.source
+      : typeof metadata?.wakeSource === 'string' ? metadata.wakeSource
+        : typeof metadata?.inputSource === 'string' ? metadata.inputSource : undefined;
+    this.quotaGate.logRefusal(decision, source, line => console.warn(line));
+    throw this.quotaGate.refusal(decision);
   }
 
   /**

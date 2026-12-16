@@ -19,11 +19,18 @@ import { applyThreadAgentRoute, resolveDefaultRouteAgent, SULLA_DESKTOP_CHANNEL_
 import { LocalA2aAgentIdentity } from './LocalA2aAgentIdentity';
 import { A2aVisibleThreadRepository, DefaultSullaChatThreadRecorder, HumanTurnSequence, type ObservedChatTurn } from './A2aVisibleDmThread';
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
+import { ProviderQuotaGateHolder } from '../languagemodels/quota/ProviderQuotaGateHolder';
+import { QuotaGateKey } from '../languagemodels/quota/QuotaGateKey';
+import { QuotaWaitChatQueue } from './QuotaWaitChatQueue';
+import { QuotaWaitNotifier } from './QuotaWaitNotifier';
+import { QuotaWaitParkingPolicy } from './QuotaWaitParkingPolicy';
+import { QuotaWaitResumeCoordinator } from './QuotaWaitResumeCoordinator';
 import { GraphRegistry, getAgentIdForTrigger, nextThreadId, nextMessageId } from './GraphRegistry';
 import { WorkflowDecisionResumer } from '../workflow/WorkflowDecisionResumer';
 import { GraphRegistryWorkflowResumeThreads } from '../workflow/GraphRegistryWorkflowResumeThreads';
 import { InterruptedAgentRecoveryService } from './InterruptedAgentRecoveryService';
 import { agentWaitProvider } from './AgentWaitServices';
+import { AgentWaitRequest } from './AgentWaitRequest';
 import { RunActivity } from './RunActivity';
 import { ChatRunLoopGuard, type ChatRunCompletionDecision, type ChatRunStartDecision } from './ChatRunLoopGuard';
 import { TurnOutputCounter } from './TurnOutputCounter';
@@ -38,6 +45,7 @@ import { settleHiddenAgentRuns } from './HiddenAgentRuns';
 import { AbortService, throwIfAborted } from './AbortService';
 import { completionInboxStore, enqueueAgentCompletion, formatCompletionBatch, registerCompletionIdleDispatcher, releaseAgentCompletionClaim, requeueAgentCompletionAfterFailure, requeueAgentCompletionQuietly, setCompletionInboxStopped, takeAgentCompletions, type PendingCompletion } from './AgentCompletionInbox';
 import { recoverPendingAgentCompletions } from './AgentCompletionRecoveryService';
+import { agentCompletionProvider } from '../app/Providers/AgentCompletionServiceProvider';
 import { agentDefinitionService } from './AgentDefinitionService';
 import { chatHeartbeatProvider } from '../app/Providers/ChatHeartbeatServiceProvider';
 import type { ChatHeartbeatDeliveryOptions } from './ChatHeartbeatScheduler';
@@ -103,6 +111,8 @@ import type { AgentGraphState } from '../nodes/Graph';
 const HEARTBEAT_CHANNEL_ID = 'heartbeat';
 const RESUME_CONTINUE_DELAY_MS = 1_000;
 const RECOVERY_DISPATCH_ACCEPTANCE_TIMEOUT_MS = 60_000;
+const MESSAGE_WAKE_START_RECEIPT_TIMEOUT_MS = 15_000;
+const MESSAGE_WAKE_START_RECEIPT_TIMEOUT_REASON = 'The wake is still pending; no graph start was confirmed within 15 seconds.';
 const CALENDAR_CHANNEL_ID = 'calendar_event';
 // Dedicated channel for chats routed from a paired mobile device via the
 // Cloudflare relay. Mobile messages arrive through `DesktopRelayClient`,
@@ -112,6 +122,16 @@ const CALENDAR_CHANNEL_ID = 'calendar_event';
 // Responses emitted by the agent land back on this channel; the relay
 // client subscribes and forwards them up to Cloudflare → mobile.
 const MOBILE_RELAY_CHANNEL_ID = 'mobile-relay';
+
+type MessageWakeDispatchOutcome = {
+  disposition: 'woken_now' | 'running_next_step' | 'could_not_wake';
+  reason?: string;
+};
+
+type MessageWakeAttempt = {
+  receipt: Promise<MessageWakeDispatchOutcome>;
+  settled: Promise<void>;
+};
 
 export function mapInboxReceiptToA2aStatus(receipt: AgentInboxDeliveryReceipt | 'delivered' | 'queued' | 'duplicate'): { status: 'delivered' | 'failed'; reason?: string } {
   if (receipt === 'failed') return { status: 'failed', reason: 'delivery failed' };
@@ -173,6 +193,13 @@ interface QueuedChatHeartbeat {
   options: ChatHeartbeatDeliveryOptions;
 }
 
+interface CompletionWakeFlight {
+  pending: boolean;
+  acknowledgedKeys: Set<string>;
+  handedOffKeys: Set<string>;
+  promise: Promise<void>;
+}
+
 class ChatHeartbeatTurnGate {
   private ordinaryTurns = 0;
   private heartbeatWaiters?: Set<() => void>;
@@ -228,6 +255,8 @@ export class BackendGraphWebSocketService {
   // run in parallel. Previously this was keyed by channelId alone, which
   // made every new tab message abort the prior tab's still-running graph.
   private activeAborts = new Map<string, AbortService>();
+  /** Prevents two concurrent durable messages from starting duplicate parked-thread turns. */
+  private readonly messageWakeAttempts = new Map<string, MessageWakeAttempt>();
   /** Bounded, per-service idempotency ledger for renderer human sends. */
   private readonly humanSendReceipts = new Map<string, { threadId: string; route: HumanSendRoute; path?: HumanSendPath }>();
   private readonly cancelledHumanSends = new Set<string>();
@@ -269,6 +298,10 @@ export class BackendGraphWebSocketService {
   private readonly parentLifecycleWakePolicy: AgentParentLifecycleWakePolicy;
   private readonly decisionAnswerTaskPolicy = new AgentJobTaskStatusPolicy();
   private readonly activeCompletionConsumptions = new Map<string, CompletionConsumptionRecorder>();
+  /** Coalesces completion hints only until the dispatched graph starts. */
+  private readonly completionWakeFlights = new Map<string, CompletionWakeFlight>();
+  /** Keeps post-start receipt settlement visible to drain after coalescing is released. */
+  private readonly completionWakeSettlements = new Set<Promise<void>>();
   private decisionAnswerRetry?:           ReturnType<typeof setTimeout>;
   private decisionAnswerRetrying = false;
   private decisionAnswerGeneration = 0;
@@ -277,6 +310,12 @@ export class BackendGraphWebSocketService {
   private readonly chatRunLoopGuard: ChatRunLoopGuard;
   private readonly orgMessengerFleet: OrgMessengerFleet;
   private orgMessagingAbort?: AbortController;
+  private quotaWaitHandling?: Promise<void>;
+  private readonly quotaWaitServiceRetries = new Map<string, ReturnType<typeof setTimeout>>();
+  private quotaWaitPolicy?: QuotaWaitParkingPolicy;
+  private quotaWaitChatQueue?: QuotaWaitChatQueue;
+  private quotaWaitResume?: QuotaWaitResumeCoordinator;
+  private quotaWaitNotifier?: QuotaWaitNotifier;
 
   /** The fallback supports prototype-only characterization harnesses that intentionally skip constructor side effects. */
   private prepareFreshTurn(state: AgentGraphState): void {
@@ -435,6 +474,12 @@ export class BackendGraphWebSocketService {
     // lets a busy turn finish and schedule its own continuation before this
     // wake decides to start another graph for the same input.
     if (heartbeat && !heartbeat.canDispatch?.()) return false;
+    if (heartbeat) {
+      // Only a thread already parked by a real quota refusal pays for this
+      // check; every other heartbeat keeps its original ownership timing.
+      const heartbeatState = GraphRegistry.get(threadId)?.state;
+      if ((heartbeatState?.metadata as any)?.quotaWait && await this.recordedQuotaWait(heartbeatState)) return false;
+    }
     // The authority's busy bit is a routing hint, not a dispatch veto. Try the
     // existing owner first; a stale hint falls through to normal wake routing.
     if (heartbeat && this.heartbeatBusyHint(heartbeat)
@@ -512,6 +557,283 @@ export class BackendGraphWebSocketService {
     return heartbeat ? receipt === 'accepted' : receipt !== 'deferred';
   }
 
+  /** Distinguishes a live-run steer from a release of a delegated in-process wait. */
+  steerOrchestratorMessageForMessageIfBusy(channelId: string, threadId: string, message: string,
+    messageMeta: Record<string, unknown> = {}): {
+      disposition: 'woken_now' | 'running_next_step';
+      reason?: string;
+    } | undefined {
+    const graph = GraphRegistry.get(threadId);
+    if (!this.hasParentInputRun(channelId, threadId, graph?.state)) return;
+    const releasesWait = agentJobLifecycle.hasLiveWaiter(threadId)
+      || Boolean((graph?.state.metadata as any)?.delegatedRunActive);
+    const injected = this.steerOrchestratorMessageIfBusy(channelId, threadId, message, messageMeta);
+    if (releasesWait) {
+      return {
+        disposition: 'woken_now',
+        reason: 'The in-process wait was released; the message remains queued for the next model step.',
+      };
+    }
+    return injected ? { disposition: 'running_next_step' } : undefined;
+  }
+
+  /** Routes one already-queued job message and reports what the wake actually did. */
+  async wakeParkedAgentForMessage(channelId: string, threadId: string, message: string, agentId: string | undefined,
+    messageMeta: Record<string, unknown> = {}): Promise<MessageWakeDispatchOutcome> {
+    return this.startMessageWakeAttempt(channelId, threadId, message, agentId, messageMeta);
+  }
+
+  private async routeMessageAfterConcurrentWake(channelId: string, threadId: string, message: string, agentId: string | undefined,
+    messageMeta: Record<string, unknown>, inFlight: Promise<void>): Promise<MessageWakeDispatchOutcome> {
+    await inFlight.catch(() => undefined);
+    const jobId = String(messageMeta.jobId ?? '');
+    const taskIndex = typeof messageMeta.taskIndex === 'number' ? messageMeta.taskIndex : -1;
+    const messageId = String(messageMeta.jobMessageId ?? '');
+    let current: Awaited<ReturnType<typeof AgentJobMessagingModel.taskForThread>>;
+    try { current = await AgentJobMessagingModel.taskForThread(threadId) }
+    catch { return { disposition: 'could_not_wake', reason: 'The current task state could not be verified; the message remains queued.' } }
+    if (!current || current.jobId !== jobId || current.taskIndex !== taskIndex) {
+      return { disposition: 'could_not_wake', reason: 'The task no longer owns this thread; the message remains queued.' };
+    }
+    if (current.jobStatus === 'stopped' || current.taskStatus === 'stopped') {
+      return { disposition: 'could_not_wake', reason: 'The job or task was stopped while another wake was in progress; the message remains queued.' };
+    }
+    if (!['running', 'parked'].includes(current.jobStatus)) {
+      return { disposition: 'could_not_wake', reason: `The job is ${ current.jobStatus } now and cannot be woken; the message remains queued.` };
+    }
+    if (!['queued', 'running', 'parked'].includes(current.taskStatus)) {
+      const state = current.taskStatus === 'completed' || current.taskStatus === 'done' || current.taskStatus === 'failed' ? 'finished' : current.taskStatus;
+      return { disposition: 'could_not_wake', reason: `The task is ${ state } now and cannot be woken; the message remains queued.` };
+    }
+    const steered = this.steerOrchestratorMessageForMessageIfBusy(channelId, threadId, message, messageMeta);
+    if (steered) return steered;
+    if (current.taskStatus === 'running') return { disposition: 'running_next_step' };
+    if (current.taskStatus === 'queued') {
+      return { disposition: 'could_not_wake', reason: 'The task has not started; the message remains queued for its first model step.' };
+    }
+    let rows: Awaited<ReturnType<typeof AgentJobMessagingModel.messagesForTask>>;
+    try { rows = await AgentJobMessagingModel.messagesForTask(jobId, taskIndex) }
+    catch { return { disposition: 'could_not_wake', reason: 'The message consumption state could not be verified after the concurrent wake; the message remains queued.' } }
+    if (!messageId) return { disposition: 'could_not_wake', reason: 'The durable message id could not be verified after the concurrent wake; the message remains queued.' };
+    const messageRow = rows.find(row => row.id === messageId);
+    if (!messageRow) return { disposition: 'could_not_wake', reason: 'The durable message could not be found after the concurrent wake; no new wake was started.' };
+    if (messageRow.deliveredAt !== undefined) {
+      return { disposition: 'running_next_step', reason: 'The message was consumed at a provider boundary during the concurrent wake.' };
+    }
+    if (current.taskStatus === 'parked') {
+      if (this.hasParentInputRun(channelId, threadId)) {
+        return { disposition: 'running_next_step', reason: 'A live turn still owns this thread; the message remains queued for its next provider step.' };
+      }
+      // The earlier wake only covered the earlier durable message. If that
+      // turn ended without consuming this message, start a fresh wake rather
+      // than reusing the earlier receipt as evidence that this message ran.
+      return this.startMessageWakeAttempt(channelId, threadId, message, agentId, messageMeta);
+    }
+    return { disposition: 'running_next_step', reason: 'A wake for this thread already started; this message is queued for its next model step.' };
+  }
+
+  private startMessageWakeAttempt(channelId: string, threadId: string, message: string, agentId: string | undefined,
+    messageMeta: Record<string, unknown>): Promise<MessageWakeDispatchOutcome> {
+    const inFlight = this.messageWakeAttempts.get(threadId);
+    if (inFlight) {
+      const liveRoute = this.steerOrchestratorMessageForMessageIfBusy(channelId, threadId, message, messageMeta);
+      if (liveRoute) {
+        void this.routeMessageAfterConcurrentWake(channelId, threadId, message, agentId, messageMeta, inFlight.settled)
+          .catch(error => console.warn(`[BackendGraphWS] Follow-up wake check failed for ${ threadId }:`, (error as Error)?.message ?? String(error)));
+        return Promise.resolve(liveRoute);
+      }
+      // Do not reuse the first message's start receipt for this message. Wait
+      // for that flight to end, then inspect this durable row and wake it only
+      // if it remains unconsumed and the task is parked without an owner.
+      return this.awaitMessageWakeStartReceipt(this.routeMessageAfterConcurrentWake(
+        channelId, threadId, message, agentId, messageMeta, inFlight.settled));
+    }
+    let resolveReceipt!: (outcome: MessageWakeDispatchOutcome) => void;
+    const receipt = new Promise<MessageWakeDispatchOutcome>(resolve => { resolveReceipt = resolve; });
+    let resolveSettled!: () => void;
+    const settled = new Promise<void>(resolve => { resolveSettled = resolve; });
+    const attempt: MessageWakeAttempt = { receipt, settled };
+    let flightFinished = false;
+    const finishFlight = () => {
+      if (flightFinished) return;
+      flightFinished = true;
+      resolveSettled();
+      if (this.messageWakeAttempts.get(threadId) === attempt) this.messageWakeAttempts.delete(threadId);
+    };
+    this.messageWakeAttempts.set(threadId, attempt);
+    void this.routeParkedAgentMessage(channelId, threadId, message, agentId, messageMeta, finishFlight).then(
+      resolveReceipt,
+      error => {
+        finishFlight();
+        console.warn(`[BackendGraphWS] Parked message wake failed for ${ threadId }:`, (error as Error)?.message ?? String(error));
+        resolveReceipt({ disposition: 'could_not_wake', reason: 'The wake failed before a graph turn started; the message remains queued.' });
+      },
+    );
+    return this.awaitMessageWakeStartReceipt(receipt);
+  }
+
+  private async awaitMessageWakeStartReceipt(attempt: Promise<MessageWakeDispatchOutcome>): Promise<MessageWakeDispatchOutcome> {
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const timeoutReceipt = new Promise<MessageWakeDispatchOutcome>(resolve => {
+      timeout = setTimeout(() => resolve({ disposition: 'could_not_wake', reason: MESSAGE_WAKE_START_RECEIPT_TIMEOUT_REASON }),
+        MESSAGE_WAKE_START_RECEIPT_TIMEOUT_MS);
+    });
+    try { return await Promise.race([attempt, timeoutReceipt]) }
+    finally { if (timeout) clearTimeout(timeout) }
+  }
+
+  private async routeParkedAgentMessage(channelId: string, threadId: string, message: string, agentId: string | undefined,
+    messageMeta: Record<string, unknown>, finishFlight: () => void): Promise<MessageWakeDispatchOutcome> {
+    const jobId = String(messageMeta.jobId ?? '');
+    const taskIndex = typeof messageMeta.taskIndex === 'number' ? messageMeta.taskIndex : -1;
+    const failed = (reason: string) => ({ disposition: 'could_not_wake' as const, reason });
+    let actualGraphStarted = false;
+    try {
+      const currentRoute = this.steerOrchestratorMessageForMessageIfBusy(channelId, threadId, message, messageMeta);
+      if (currentRoute) return currentRoute;
+
+      await waitForAutomaticAgentExecution(this.recoveryAbort.signal);
+      const racedRoute = this.steerOrchestratorMessageForMessageIfBusy(channelId, threadId, message, messageMeta);
+      if (racedRoute) return racedRoute;
+
+      const parked = await parkedAgentRehydrator.resolve(threadId);
+      if (!parked) {
+        const racedRoute = this.steerOrchestratorMessageForMessageIfBusy(channelId, threadId, message, messageMeta);
+        if (racedRoute) return racedRoute;
+        const latest = await AgentJobMessagingModel.taskForThread(threadId);
+        if (!latest || latest.jobId !== jobId || latest.taskIndex !== taskIndex) {
+          return failed('The task no longer owns this thread; the message remains queued.');
+        }
+        if (latest.jobStatus === 'stopped' || latest.taskStatus === 'stopped') {
+          return failed('The job or task was stopped before a turn could be dispatched.');
+        }
+        if (!['running', 'parked'].includes(latest.jobStatus)) {
+          const status = latest.jobStatus === 'completed' || latest.jobStatus === 'done' ? 'finished' : latest.jobStatus;
+          return failed(`The job is ${ status } now and cannot be woken; the message remains queued.`);
+        }
+        if (latest.taskStatus === 'running') return { disposition: 'running_next_step' };
+        if (latest.taskStatus === 'queued') {
+          return failed('The task has not started; the message remains queued for its first model step.');
+        }
+        if (latest.taskStatus !== 'parked') {
+          const status = ['completed', 'done', 'failed'].includes(latest.taskStatus) ? 'finished' : latest.taskStatus;
+          return failed(`The task is ${ status } now and cannot be woken; the message remains queued.`);
+        }
+        return failed('The task is parked, but its thread could not be recovered; the message remains queued.');
+      }
+      if (parked.job.jobId !== jobId || parked.taskIndex !== taskIndex) {
+        return failed('The parked thread now belongs to a different task.');
+      }
+
+      const delegated = GraphRegistry.get(threadId);
+      if (agentJobLifecycle.hasLiveWaiter(threadId)) {
+        if (!delegated) {
+          console.warn(`[BackendGraphWS] Live waiter for thread ${ threadId } has no GraphRegistry state; releasing it to read the queued message at its next step.`);
+          agentJobLifecycle.wake(threadId);
+          return { disposition: 'woken_now', reason: 'The in-process wait was released; the message remains queued for the next model step.' };
+        }
+        await this.injectActiveParentInput(channelId, threadId, 'orchestrator',
+          this.orchestratorMessageFormatter.format(message, String(messageMeta.jobMessageKind ?? '')),
+          { source: 'orchestrator_job_message', inputSource: 'system', ...messageMeta },
+          [String(messageMeta.jobMessageId ?? ''), ...(Array.isArray(messageMeta.jobMessageIds) ? messageMeta.jobMessageIds.map(String) : [])]);
+        agentJobLifecycle.wake(threadId);
+        return { disposition: 'woken_now', reason: 'The in-process wait was released; the message remains queued for the next model step.' };
+      }
+      if (delegated && (delegated.state.metadata as any)?.delegatedRunActive) {
+        await this.injectActiveParentInput(channelId, threadId, 'orchestrator',
+          this.orchestratorMessageFormatter.format(message, String(messageMeta.jobMessageKind ?? '')),
+          { source: 'orchestrator_job_message', inputSource: 'system', ...messageMeta },
+          [String(messageMeta.jobMessageId ?? ''), ...(Array.isArray(messageMeta.jobMessageIds) ? messageMeta.jobMessageIds.map(String) : [])]);
+        agentJobLifecycle.wake(threadId);
+        return { disposition: 'woken_now', reason: 'The in-process wait was released; the message remains queued for the next model step.' };
+      }
+      if (this.hasActiveRun(channelId, threadId)) {
+        return await this.injectActiveParentInput(channelId, threadId, 'orchestrator',
+          this.orchestratorMessageFormatter.format(message, String(messageMeta.jobMessageKind ?? '')),
+          { source: 'orchestrator_job_message', inputSource: 'system', ...messageMeta },
+          [String(messageMeta.jobMessageId ?? ''), ...(Array.isArray(messageMeta.jobMessageIds) ? messageMeta.jobMessageIds.map(String) : [])])
+          ? { disposition: 'running_next_step' }
+          : failed('A live turn owns this thread but did not accept the queued message.');
+      }
+
+      const latestTarget = await AgentJobMessagingModel.taskForThread(threadId);
+      if (!latestTarget || latestTarget.jobId !== parked.job.jobId || latestTarget.taskIndex !== parked.taskIndex) {
+        return failed('The task no longer owns this thread; the message remains queued.');
+      }
+      if (latestTarget.jobStatus === 'stopped' || latestTarget.taskStatus === 'stopped') {
+        return failed('The job or task was stopped before a turn could be dispatched.');
+      }
+      if (!['running', 'parked'].includes(latestTarget.jobStatus)) {
+        return failed(`The job became ${ latestTarget.jobStatus } before a turn could be dispatched.`);
+      }
+      if (latestTarget.taskStatus === 'running') {
+        return this.steerOrchestratorMessageForMessageIfBusy(channelId, threadId, message, messageMeta)
+          ?? { disposition: 'running_next_step' };
+      }
+      if (latestTarget.taskStatus !== 'parked') {
+        const status = ['completed', 'done', 'failed'].includes(latestTarget.taskStatus) ? 'finished' : latestTarget.taskStatus;
+        return failed(`The task is ${ status } and is not parked.`);
+      }
+      const lastRoute = this.steerOrchestratorMessageForMessageIfBusy(channelId, threadId, message, messageMeta);
+      if (lastRoute) return lastRoute;
+
+      let signalGraphStart!: () => void;
+      const graphStartSignal = new Promise<void>(resolve => { signalGraphStart = resolve; });
+      const dispatch = this.dispatchToAgent(channelId, channelId === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop',
+        this.orchestratorMessageFormatter.format(message, String(messageMeta.jobMessageKind ?? '')), threadId, undefined,
+        agentId || parked.agentId, 'system', { source: 'orchestrator_job_message', ...messageMeta },
+        undefined, undefined, undefined, () => { actualGraphStarted = true; signalGraphStart(); });
+      const dispatchSettled = dispatch.then(
+        receipt => { finishFlight(); return { kind: 'settled' as const, receipt } },
+        error => { finishFlight(); return { kind: 'failed' as const, error } },
+      );
+      const startResult = await Promise.race([
+        graphStartSignal.then(() => ({ kind: 'started' as const })),
+        dispatchSettled,
+      ]);
+      if (startResult.kind === 'started') {
+        return { disposition: 'woken_now', reason: 'The agent graph started; the durable message remains queued for provider-boundary consumption.' };
+      }
+      if (startResult.kind === 'failed') throw startResult.error;
+      const deferredRoute = this.steerOrchestratorMessageForMessageIfBusy(channelId, threadId, message, messageMeta);
+      if (deferredRoute) return deferredRoute;
+      if (startResult.receipt === 'deferred') return failed('The wake was deferred before a graph turn started; the message remains queued.');
+      if (startResult.receipt === 'accepted') return failed('Dispatch was accepted, but no graph start was observed; the message remains queued.');
+      return failed(`The dispatch settled as ${ startResult.receipt } before a graph turn started; the message remains queued.`);
+    } catch (error) {
+      console.warn(`[BackendGraphWS] Parked message wake failed for ${ threadId }:`, (error as Error)?.message ?? String(error));
+      const messageText = (error as Error)?.message ?? '';
+      let reason: string;
+      if (/not a parked agent job/i.test(messageText)) {
+        let latest: Awaited<ReturnType<typeof AgentJobMessagingModel.taskForThread>>;
+        try { latest = await AgentJobMessagingModel.taskForThread(threadId) }
+        catch { return failed('The current task state could not be verified after the wake failed; the message remains queued.'); }
+        if (!latest || latest.jobId !== jobId || latest.taskIndex !== taskIndex) {
+          reason = 'The task no longer owns this thread; the message remains queued.';
+        } else if (latest.jobStatus === 'stopped' || latest.taskStatus === 'stopped') {
+          reason = 'The job or task was stopped before a turn could be dispatched.';
+        } else if (!['running', 'parked'].includes(latest.jobStatus)) {
+          const status = latest.jobStatus === 'completed' || latest.jobStatus === 'done' ? 'finished' : latest.jobStatus;
+          reason = `The job is ${ status } now and cannot be woken; the message remains queued.`;
+        } else if (latest.taskStatus === 'running') {
+          return { disposition: 'running_next_step' };
+        } else if (latest.taskStatus === 'queued') {
+          reason = 'The task has not started; the message remains queued for its first model step.';
+        } else {
+          const status = ['completed', 'done', 'failed'].includes(latest.taskStatus) ? 'finished' : latest.taskStatus;
+          reason = `The task is ${ status } now and cannot be woken; the message remains queued.`;
+        }
+      } else if ((error as Error)?.name === 'AbortError') {
+        reason = 'Agent execution became unavailable while the wake was preparing.';
+      } else {
+        reason = 'The wake failed before a turn was dispatched.';
+      }
+      return failed(reason);
+    } finally {
+      if (!actualGraphStarted) finishFlight();
+    }
+  }
+
   /** Every completion claim owned by this turn, including steers injected into a live delegated run. */
   private claimedCompletionEntries(state: AgentGraphState | undefined, metadata: Record<string, any> | undefined): PendingCompletion[] {
     const entries = [
@@ -585,6 +907,23 @@ export class BackendGraphWebSocketService {
       || BackendGraphWebSocketService.hasRuntimeOwner(threadId);
   }
 
+  /** Completion recovery must preserve the live turn, its handoffs, and queued admission. */
+  static isCompletionRecoveryOwned(channelId: string, threadId: string): boolean {
+    const service = backendGraphWebSocketServiceInstance;
+    if (!service) return true;
+    try {
+      return service.hasActiveRun(channelId, threadId)
+        || service.hasActiveRunOnAnotherChannel(channelId, threadId)
+        || service.hasReadinessWaitForThread(threadId)
+        || service.hasCompletionWakeFlightForThread(threadId)
+        || BackendGraphWebSocketService.hasPendingCompletionHandoff(threadId)
+        || BackendGraphWebSocketService.hasRuntimeOwner(threadId);
+    } catch {
+      // Missing ownership evidence must never release a possibly live claim.
+      return true;
+    }
+  }
+
   private static hasRuntimeOwner(threadId: string, state = GraphRegistry.get(threadId)?.state): boolean {
     const metadata = state?.metadata as (AgentGraphState['metadata'] & { runtimeRunnerActive?: boolean; delegatedRunActive?: boolean }) | undefined;
     return Boolean(metadata?.runtimeRunnerActive || metadata?.delegatedRunActive)
@@ -594,6 +933,33 @@ export class BackendGraphWebSocketService {
   private hasActiveRunForThread(threadId: string): boolean {
     const suffix = `|${ threadId }`;
     return [...this.activeAborts.keys()].some(key => key.endsWith(suffix));
+  }
+
+  /** A dispatched turn owns its thread before and during readiness/admission waits. */
+  private hasReadinessWaitForThread(threadId: string): boolean {
+    const suffix = `|${ threadId }`;
+    return [...this.readinessWaits].some(([key, waiters]) => key.endsWith(suffix) && waiters.size > 0);
+  }
+
+  /** A completion drain owns its claim even before a dispatched turn is registered. */
+  private hasCompletionWakeFlightForThread(threadId: string): boolean {
+    const suffix = `|${ threadId }`;
+    return [...this.completionWakeFlights.keys()].some(key => key.endsWith(suffix));
+  }
+
+  /** A pending completion steer already owns its parent-input handoff. */
+  private static hasPendingCompletionHandoff(threadId: string): boolean {
+    const messages = GraphRegistry.get(threadId)?.state?.messages;
+    if (!Array.isArray(messages)) return false;
+    return messages.some((message: any) => {
+      const metadata = message?.metadata;
+      if (metadata?.steerPending !== true) return false;
+      const waits = Array.isArray(metadata.parentInputWait) ? metadata.parentInputWait as ParentInputWaitRecord[] : [];
+      if (waits.some(wait => wait?.kind === 'completion')) return true;
+      const completionEntries = Array.isArray(metadata.completionEntries) && metadata.completionEntries.length > 0;
+      const deferredStalls = DeferredStallInput.read(message)?.entries;
+      return metadata.source === 'sub_agent_completion' && (completionEntries || Boolean(deferredStalls?.length));
+    });
   }
 
   private hasParentInputRun(channelId: string, threadId: string, state = GraphRegistry.get(threadId)?.state): boolean {
@@ -669,6 +1035,7 @@ export class BackendGraphWebSocketService {
       for (const entry of completions) {
         if (CompletionKey.isTaskCompletion(entry)) await agentJobProvider.service.markTaskCompletionFirstDelivered(entry.jobId, entry.taskIndex, Date.now());
         await agentJobProvider.completionAcknowledgements.acknowledge(entry);
+        this.completionWakeFlights.get(this.abortKey(channelId, threadId))?.acknowledgedKeys.add(CompletionKey.of(entry));
       }
       (completionConsumption ?? this.activeCompletionConsumptions.get(this.abortKey(channelId, threadId)))?.confirmConsumed(completions);
 
@@ -897,6 +1264,8 @@ export class BackendGraphWebSocketService {
       ),
       { userId: () => orgSession.userId(), activeOrgId: () => orgSession.orgId() },
     );
+    agentCompletionProvider.recovery.registerRecoveryOwnershipGuard((channelId, threadId) =>
+      BackendGraphWebSocketService.isCompletionRecoveryOwned(channelId, threadId));
     registerCompletionIdleDispatcher((channelId, threadId) => this.handleCompletionWake(channelId, threadId));
     this.initialize();
   }
@@ -1429,7 +1798,46 @@ export class BackendGraphWebSocketService {
    * instead would run disconnected from that still-blocked Promise, leaving
    * it (and the job it is waiting to complete) blocked forever.
    */
-  private async handleCompletionWake(channelId: string, threadId: string): Promise<void> {
+  private handleCompletionWake(channelId: string, threadId: string): Promise<void> {
+    const wakeKey = this.abortKey(channelId, threadId);
+    const existing = this.completionWakeFlights.get(wakeKey);
+    if (existing) {
+      existing.pending = true;
+      return existing.promise;
+    }
+
+    const flight: CompletionWakeFlight = {
+      pending: false, acknowledgedKeys: new Set(), handedOffKeys: new Set(), promise: Promise.resolve(),
+    };
+    this.completionWakeFlights.set(wakeKey, flight);
+    flight.promise = (async() => {
+      try {
+        do {
+          flight.pending = false;
+          try {
+            await this.dispatchCompletionWakeBatch(channelId, threadId, flight);
+          } catch (error) {
+            console.error('[BackendGraphWS] Failed to drain completion wake:', error);
+            if (this.recoveryAbort.signal.aborted) break;
+          }
+        } while (flight.pending);
+      } catch (error) {
+        // A broken retry path must not become an unhandled rejection from the
+        // idle dispatcher; the inbox remains the recovery source of truth.
+        console.error('[BackendGraphWS] Failed to settle completion wake:', error);
+      } finally {
+        // Retire the flight in this continuation so a new hint cannot attach
+        // after the final pending check but before a chained finally runs.
+        if (this.completionWakeFlights.get(wakeKey) === flight) this.completionWakeFlights.delete(wakeKey);
+        this.completionWakeSettlements.delete(flight.promise);
+      }
+    })();
+    this.completionWakeSettlements.add(flight.promise);
+    return flight.promise;
+  }
+
+  /** Drain one stable batch through the normal dispatcher; never bypass wake admission. */
+  private async dispatchCompletionWakeBatch(channelId: string, threadId: string, flight: CompletionWakeFlight): Promise<void> {
     await waitForAutomaticAgentExecution(this.recoveryAbort.signal);
     if (this.hasActiveRun(channelId, threadId)) {
       const claimed = takeAgentCompletions(channelId, threadId);
@@ -1439,30 +1847,44 @@ export class BackendGraphWebSocketService {
       if (regular.length) {
         // Do not await advisory-stall validation before steering real helper
         // results: a later completion could otherwise overtake this batch.
-        for (const entry of regular) {
-          const completionId = CompletionKey.inputProducerId(entry);
-          const queuedAtById = new Map<string, number>([[CompletionKey.of(entry), entry.queuedAtMs ?? Date.now()]]);
-          const injected = this.injectActiveParentInput(channelId, threadId, 'completion', formatCompletionBatch([entry]), {
-            source: 'sub_agent_completion', inputSource: 'system', inputProducerId: completionId, completionEntries: [entry],
-          }, [CompletionKey.of(entry)], [entry], queuedAtById);
-          if (!injected) {
-            if (this.hasActiveRun(channelId, threadId)) requeueAgentCompletionQuietly(channelId, threadId, entry);
-            else requeueAgentCompletionAfterFailure(channelId, threadId, entry);
-          }
+        const state = GraphRegistry.get(threadId)?.state as AgentGraphState | undefined;
+        const freshRegular = state ? regular.filter(entry => !this.hasParentInput(state, 'completion', CompletionKey.of(entry))) : regular;
+        const queuedAtById = new Map(freshRegular.map(entry => [CompletionKey.of(entry), entry.queuedAtMs ?? Date.now()] as [string, number]));
+        try {
+          const injected = !freshRegular.length && state
+            ? true
+            : this.injectActiveParentInput(channelId, threadId, 'completion', formatCompletionBatch(freshRegular), {
+              source: 'sub_agent_completion', inputSource: 'system', completionEntries: freshRegular,
+            }, freshRegular.map(CompletionKey.of), freshRegular, queuedAtById);
+          if (!injected) await this.requeueUnacknowledgedCompletionWakeEntries(channelId, threadId, regular, flight);
+        } catch (error) {
+          await this.requeueUnacknowledgedCompletionWakeEntries(channelId, threadId, regular, flight);
+          console.error('[BackendGraphWS] Failed to steer completion batch:', error);
         }
       }
       if (stalls.length) {
-        const currentStalls = await completionInboxStore.currentEntries(channelId, threadId, stalls);
+        let currentStalls: PendingCompletion[];
+        try {
+          currentStalls = await completionInboxStore.currentEntries(channelId, threadId, stalls);
+        } catch (error) {
+          await this.requeueUnacknowledgedCompletionWakeEntries(channelId, threadId, stalls, flight);
+          console.error('[BackendGraphWS] Failed to validate completion stalls:', error);
+          return;
+        }
         if (!currentStalls.length) return;
-        const queuedAtById = new Map(currentStalls.map(entry => [CompletionKey.of(entry), entry.queuedAtMs ?? Date.now()] as [string, number]));
-        const injected = this.injectActiveParentInput(channelId, threadId, 'completion', formatCompletionBatch(currentStalls), {
-          source: 'sub_agent_completion',
-          inputSource: 'system',
-          completionEntries: currentStalls,
-        }, currentStalls.map(CompletionKey.of), currentStalls, queuedAtById);
-        if (!injected) for (const entry of currentStalls) {
-          if (this.hasActiveRun(channelId, threadId)) requeueAgentCompletionQuietly(channelId, threadId, entry);
-          else requeueAgentCompletionAfterFailure(channelId, threadId, entry);
+        const state = GraphRegistry.get(threadId)?.state as AgentGraphState | undefined;
+        const freshStalls = state ? currentStalls.filter(entry => !this.hasParentInput(state, 'completion', CompletionKey.of(entry))) : currentStalls;
+        const queuedAtById = new Map(freshStalls.map(entry => [CompletionKey.of(entry), entry.queuedAtMs ?? Date.now()] as [string, number]));
+        try {
+          const injected = !freshStalls.length && state
+            ? true
+            : this.injectActiveParentInput(channelId, threadId, 'completion', formatCompletionBatch(freshStalls), {
+              source: 'sub_agent_completion', inputSource: 'system', completionEntries: freshStalls,
+            }, freshStalls.map(CompletionKey.of), freshStalls, queuedAtById);
+          if (!injected) await this.requeueUnacknowledgedCompletionWakeEntries(channelId, threadId, currentStalls, flight);
+        } catch (error) {
+          await this.requeueUnacknowledgedCompletionWakeEntries(channelId, threadId, currentStalls, flight);
+          console.error('[BackendGraphWS] Failed to steer completion stalls:', error);
         }
       }
       return;
@@ -1471,15 +1893,10 @@ export class BackendGraphWebSocketService {
     // A runner-owned delegated manager (parked or mid-turn) gets the batch
     // injected and its runner woken; never a second, disconnected turn.
     if (await this.delegatedCompletionHandoff.deliver(channelId, threadId, delegated?.state as any)) return;
-    const entries = takeAgentCompletions(channelId, threadId);
+    let entries = takeAgentCompletions(channelId, threadId);
     if (!entries.length) return;
-    // Same trigger mapping as handleChannelMessage: only heartbeat has its own
-    // trigger; mobile-relay and custom agent channels dispatch as sulla-desktop.
-    const triggerType = channelId === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop';
-    // Wake the agent that owns the thread. The trigger default is the typed
-    // sulla-desktop agent, so a voice thread's worker results came back from
-    // the heavy agent instead of as a short spoken reply.
-    void parkedAgentRehydrator.isTerminalDelegatedThread(threadId).then(async(terminal) => {
+    try {
+      const terminal = await parkedAgentRehydrator.isTerminalDelegatedThread(threadId);
       // A human stop is final. Child results remain readable and durably
       // undelivered, but must never resurrect the stopped parent thread.
       // Drop the in-memory claim so a later recovery enqueue is not discarded as a duplicate.
@@ -1488,20 +1905,101 @@ export class BackendGraphWebSocketService {
         return;
       }
       const parked = await parkedAgentRehydrator.resolve(threadId);
+      // Include arrivals that landed during async routing checks in this same
+      // parent turn. Later arrivals set the flight's pending bit and drain next.
+      entries = this.mergeCompletionWakeEntries(entries, takeAgentCompletions(channelId, threadId));
+      // Same trigger mapping as handleChannelMessage: only heartbeat has its own
+      // trigger; mobile-relay and custom agent channels dispatch as sulla-desktop.
+      const triggerType = channelId === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop';
+      // Wake the agent that owns the thread. The trigger default is the typed
+      // sulla-desktop agent, so a voice thread's worker results came back from
+      // the heavy agent instead of as a short spoken reply.
       const threadAgentId = String((delegated?.state.metadata as any)?.agentId || parked?.agentId || '').trim() || undefined;
-      for (const entry of entries) {
-        await this.dispatchToAgent(channelId, triggerType, '', threadId, undefined, threadAgentId, 'system', {
-          source: 'sub_agent_completion', inputProducerId: CompletionKey.inputProducerId(entry),
-          completionEntries: [entry], renderCompletionEntries: true,
-        });
-      }
-    }).catch(err => {
-      // Requeue (enqueue would drop these claimed entries as duplicates) with
-      // backoff, so a persistent failure is retried later, not hot-looped.
-      for (const entry of entries) requeueAgentCompletionAfterFailure(channelId, threadId, entry);
-      console.error('[BackendGraphWS] Failed to dispatch completion batch:', err);
+      const batchKeys = new Set(entries.map(CompletionKey.of));
+      const receipt = await this.dispatchToAgent(channelId, triggerType, '', threadId, undefined, threadAgentId, 'system', {
+        source: 'sub_agent_completion', completionEntries: entries, renderCompletionEntries: true,
+      }, undefined, undefined, undefined,
+      () => this.releaseCompletionWakeFlightAtGraphStart(channelId, threadId, flight),
+      handedOff => handedOff.forEach(entry => {
+        const key = CompletionKey.of(entry);
+        if (batchKeys.has(key)) flight.handedOffKeys.add(key);
+      }),
+      acknowledged => acknowledged.forEach(entry => {
+        const key = CompletionKey.of(entry);
+        if (batchKeys.has(key)) flight.acknowledgedKeys.add(key);
+      }));
+      if (receipt !== 'accepted') await this.requeueUnacknowledgedCompletionWakeEntries(channelId, threadId, entries, flight);
+    } catch (error) {
+      await this.requeueUnacknowledgedCompletionWakeEntries(channelId, threadId, entries, flight);
+      console.error('[BackendGraphWS] Failed to dispatch completion batch:', error);
+    }
+  }
 
+  /** Release batch coalescing at graph start so later completions can steer the live owner. */
+  private releaseCompletionWakeFlightAtGraphStart(channelId: string, threadId: string, flight: CompletionWakeFlight): void {
+    const wakeKey = this.abortKey(channelId, threadId);
+    if (this.completionWakeFlights.get(wakeKey) !== flight) return;
+    const pending = flight.pending;
+    flight.pending = false;
+    this.completionWakeFlights.delete(wakeKey);
+    if (!pending || this.recoveryAbort.signal.aborted) return;
+    // Arrivals coalesced during route/admission setup need an immediate active
+    // drain now that the graph owns the thread. Never await it from this start
+    // callback: it may itself steer into the graph we're starting.
+    void this.handleCompletionWake(channelId, threadId).catch(error => {
+      console.error('[BackendGraphWS] Failed to drain startup completion arrivals:', error);
     });
+  }
+
+  /** Stable identity/order when arrivals race the async routing check. */
+  private mergeCompletionWakeEntries(...batches: PendingCompletion[][]): PendingCompletion[] {
+    const unique = new Map<string, PendingCompletion>();
+    for (const entry of batches.flat()) {
+      const key = CompletionKey.of(entry);
+      if (!unique.has(key)) unique.set(key, entry);
+    }
+    return [...unique.values()].sort((left, right) => (left.queuedAtMs ?? 0) - (right.queuedAtMs ?? 0));
+  }
+
+  /** Failed or deferred receipts release process-local claims, never acknowledge durable results. */
+  private async requeueUnacknowledgedCompletionWakeEntries(
+    channelId: string,
+    threadId: string,
+    entries: PendingCompletion[],
+    flight: CompletionWakeFlight,
+  ): Promise<void> {
+    const unacknowledged = new Set(entries
+      .filter(entry => {
+        const key = CompletionKey.of(entry);
+        return !flight.acknowledgedKeys.has(key) && !flight.handedOffKeys.has(key);
+      })
+      .map(CompletionKey.of));
+    const taskCompletions = entries.filter(entry => unacknowledged.has(CompletionKey.of(entry)) && CompletionKey.isTaskCompletion(entry));
+    const byJob = new Map<string, PendingCompletion[]>();
+    for (const entry of taskCompletions) {
+      const jobEntries = byJob.get(entry.jobId) ?? [];
+      jobEntries.push(entry);
+      byJob.set(entry.jobId, jobEntries);
+    }
+    for (const [jobId, jobEntries] of byJob) {
+      try {
+        const job = await agentJobProvider.jobs.job(jobId);
+        for (const entry of jobEntries) {
+          if (job?.completionDeliveredAt || job?.tasks[entry.taskIndex]?.completionDeliveredAt) {
+            unacknowledged.delete(CompletionKey.of(entry));
+            flight.acknowledgedKeys.add(CompletionKey.of(entry));
+          }
+        }
+      } catch (error) {
+        console.warn(`[BackendGraphWS] Could not verify durable completion delivery for ${ jobId } before retry:`, error);
+      }
+    }
+    for (const entry of entries) {
+      if (!unacknowledged.has(CompletionKey.of(entry))) continue;
+      // The inbox owns exponential capped retry; dispatching here would hot-loop
+      // on no-provider, readiness, or admission failures.
+      requeueAgentCompletionAfterFailure(channelId, threadId, entry);
+    }
   }
 
   async drain(): Promise<void> {
@@ -1516,12 +2014,29 @@ export class BackendGraphWebSocketService {
       .catch(error => console.warn('[BackendGraphWS] Memory writers failed to stop:', error));
     for (const abort of this.activeAborts.values()) abort.abort();
     GraphRegistry.abortRuntimeRuns();
-    await Promise.all([Promise.allSettled([...this.dispatchedRuns]), settleHiddenAgentRuns()]);
+    await Promise.all([
+      (async() => {
+        while (this.dispatchedRuns.size || this.completionWakeSettlements.size) {
+          const pending = new Set<Promise<unknown>>([
+            ...this.dispatchedRuns,
+            ...this.completionWakeSettlements,
+          ]);
+          if (!pending.size) break;
+          await Promise.allSettled([...pending]);
+        }
+      })(),
+      settleHiddenAgentRuns(),
+    ]);
     this.dispose();
   }
 
   dispose(): void {
     this.parentLifecycleNotices.stop();
+    this.quotaWaitNotifier?.dispose();
+    this.quotaWaitResume?.dispose();
+    this.quotaWaitHandling = undefined;
+    for (const retry of this.quotaWaitServiceRetries.values()) clearTimeout(retry);
+    this.quotaWaitServiceRetries.clear();
     this.orgMessagingAbort?.abort();
     this.orgMessagingAbort = undefined;
     this.decisionAnswerGeneration++;
@@ -1893,8 +2408,253 @@ export class BackendGraphWebSocketService {
     this.retryDecisionAnswers();
   }
 
+  /**
+   * The parked quota context for a thread whose last turn was refused by the
+   * provider gate, or undefined. Threads without a recorded refusal return
+   * synchronously, so normal dispatch timing is unchanged, and a failure to
+   * start the quota services never blocks or breaks a dispatch.
+   */
+  private async recordedQuotaWait(state: { metadata?: Record<string, unknown> } | undefined) {
+    if (!state?.metadata?.quotaWait) return undefined;
+    // Services are best-effort background work: notifier/DB startup must not
+    // hold a dispatch that can be checked synchronously against the gate.
+    try {
+      void this.startQuotaWaitHandling().catch(() => undefined);
+    } catch {
+      // The gate itself is still shared and persisted; check it directly.
+    }
+    return (this.quotaWaitPolicy ?? new QuotaWaitParkingPolicy()).checkRecordedWait(state);
+  }
+
+  private startQuotaWaitHandling(): Promise<void> {
+    if (this.quotaWaitHandling) return this.quotaWaitHandling;
+    this.quotaWaitHandling = (async() => {
+      // Configure the shared gate before any quota policy calls shared(); the
+      // userData-backed store is what makes waits survive app restarts.
+      // Startup (sulla.ts) configures the persistent store; shared() returns
+      // that gate, or an in-memory one that adopts the store when startup runs.
+      const gate = ProviderQuotaGateHolder.shared();
+      const chats = this.quotaWaitChatQueue ??= new QuotaWaitChatQueue(SullaSettingsModel);
+      const policy = this.quotaWaitPolicy ??= new QuotaWaitParkingPolicy(gate);
+      const resume = this.quotaWaitResume ??= new QuotaWaitResumeCoordinator(gate, chats, {
+        liveJobs: () => agentJobProvider.jobs.liveJobs(),
+        cancelWait: (jobId, taskIndex) => agentWaitProvider.cancel(jobId, taskIndex),
+        wakeTask: target => this.wakeParkedAgent(target.channel, target.threadId,
+          `[Provider quota cleared] Resume this task now.`, target.agentId,
+          { jobId: target.jobId, taskIndex: target.taskIndex, source: 'provider_quota_cleared' }),
+        retryTask: async target => {
+          const { getJob } = await import('../tools/agents/jobRegistry');
+          const task = (await getJob(target.jobId))?.tasks[target.taskIndex];
+          if (task?.status !== 'parked') return;
+          await agentWaitProvider.parking.park(target.jobId, target.taskIndex,
+            AgentWaitRequest.create(60, target.waitReason || 'Provider quota wait cleared; retrying the wake.'));
+        },
+        wakeChat: async target => {
+          const receipt = await this.dispatchToAgent(target.channel,
+            target.channel === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop',
+            '[Provider quota cleared] Resume the queued conversation input.', target.threadId,
+            undefined, target.agentId, 'system', { source: 'provider_quota_resume' });
+          return receipt === 'accepted';
+        },
+        ready: () => waitForAutomaticAgentExecution(this.recoveryAbort.signal),
+        pause: ms => new Promise(resolve => setTimeout(resolve, ms)),
+      });
+      const { decisionService } = await import('./DecisionService');
+      const notifier = this.quotaWaitNotifier ??= new QuotaWaitNotifier(
+        gate,
+        decisionService,
+        () => this.quotaNoticeTarget(),
+        (providerId, accountRef) => this.countQuotaWaitAgents(providerId, accountRef),
+        (message, error) => console.warn(message, error),
+        {
+          resolveAccountKey: (providerId, accountRef) => policy.resolveAccountKey(providerId).then(key => {
+            if (!accountRef) return key;
+            return new QuotaGateKey().accountRef(key) === accountRef ? key : undefined;
+          }),
+          switchAgents: (providerId, accountRef) => this.switchQuotaWaitAgents(providerId, accountRef),
+          resumeSwitched: (providerId, accountRef) => resume.resumeSwitched(providerId, accountRef),
+          reportAction: message => this.reportQuotaAction(message),
+        },
+        SullaSettingsModel,
+      );
+      this.startQuotaWaitService('notifier', () => notifier.start());
+      this.startQuotaWaitService('resume', () => resume.start());
+    })().catch(error => {
+      this.quotaWaitHandling = undefined;
+      this.scheduleQuotaWaitServiceRetry('setup', () => this.startQuotaWaitHandling(), error);
+    });
+    return this.quotaWaitHandling;
+  }
+
+  private startQuotaWaitService(name: string, start: () => Promise<void>): void {
+    const retry = this.quotaWaitServiceRetries.get(name);
+    if (retry) clearTimeout(retry);
+    this.quotaWaitServiceRetries.delete(name);
+    void start().catch(error => this.scheduleQuotaWaitServiceRetry(name, start, error));
+  }
+
+  private scheduleQuotaWaitServiceRetry(name: string, start: () => Promise<void>, error: unknown): void {
+    console.warn(`[BackendGraphWS] Quota-wait ${ name } initialization failed; retrying in 5 seconds.`, error);
+    if (this.quotaWaitServiceRetries.has(name)) return;
+    const retry = setTimeout(() => {
+      this.quotaWaitServiceRetries.delete(name);
+      this.startQuotaWaitService(name, start);
+    }, 5_000);
+    retry.unref?.();
+    this.quotaWaitServiceRetries.set(name, retry);
+  }
+
+  private async quotaNoticeTarget(): Promise<{ conversationId: string; channel: string } | undefined> {
+    const repository = new A2aVisibleThreadRepository(SullaSettingsModel);
+    const remembered = await repository.defaultSullaChatThread();
+    const threadId = remembered || GraphRegistry.findThreadByChannel(SULLA_DESKTOP_CHANNEL_ID);
+    return threadId ? { conversationId: threadId, channel: SULLA_DESKTOP_CHANNEL_ID } : undefined;
+  }
+
+  private async countQuotaWaitAgents(providerId: string, accountRef?: string): Promise<number> {
+    const provider = providerId.toLowerCase();
+    const keys = new QuotaGateKey();
+    const seen = new Set<string>();
+    const jobs = await agentJobProvider.jobs.liveJobs();
+    for (const job of jobs) for (const task of job.tasks) {
+      if (!['queued', 'running', 'parked', 'blocked'].includes(task.status)) continue;
+      const route = task.workerModelRoute;
+      const selected = route?.candidates?.[route.selected ?? 0];
+      const taskProvider = String(task.modelOverride?.provider || selected?.provider || task.provider || task.inheritedModel?.provider || '').toLowerCase();
+      if (taskProvider !== provider) continue;
+      const account = task.modelOverride?.connections?.[provider] || route?.connections?.[provider];
+      if (accountRef && keys.accountRef(account) !== accountRef) continue;
+      seen.add(task.threadId || `${job.jobId}#${job.tasks.indexOf(task)}`);
+    }
+    for (const chat of await this.quotaWaitChatQueue?.pending() ?? []) {
+      if (chat.providerId.toLowerCase() === provider && (!accountRef || chat.accountRef === accountRef)) seen.add(chat.threadId);
+    }
+    return Math.max(1, seen.size);
+  }
+
+  private async alternativeQuotaModel(providerId: string): Promise<{ provider: string; model: string; effort?: string } | undefined> {
+    const blocked = providerId.toLowerCase();
+    const { modelRouter } = await import('../languagemodels/modelRouter');
+    const preferred = (await modelRouter.resolve('agents').catch(() => []))
+      .filter(candidate => candidate.provider.toLowerCase() !== blocked);
+    const sort = (candidates: Array<{ provider: string; model: string; effort?: string }>) => candidates.sort((left, right) =>
+      Number(right.provider === 'claude-code') - Number(left.provider === 'claude-code'));
+    if (preferred.length) return sort(preferred)[0];
+    const providers = await modelRouter.providerInfo();
+    for (const provider of providers.filter(row => row.connected && row.id.toLowerCase() !== blocked)
+      .sort((left, right) => Number(right.id === 'claude-code') - Number(left.id === 'claude-code'))) {
+      for (const model of provider.models.filter(row => !row.unverified && row.id !== provider.id)) {
+        try {
+          return (await modelRouter.resolve('agents', { mode: 'pin', provider: provider.id, model: model.id }))[0];
+        } catch { /* Keep looking for an already-connected, validated alternative. */ }
+      }
+    }
+    return undefined;
+  }
+
+  private async quotaRoute(agentId: string, route: any, candidate: { provider: string; model: string; effort?: string }): Promise<any> {
+    const selected = route?.candidates?.findIndex((row: any, index: number) => index >= (route.selected ?? 0)
+      && String(row.provider).toLowerCase() === candidate.provider.toLowerCase() && row.model === candidate.model);
+    if (route && selected !== undefined && selected >= 0) return { ...route, selected };
+    const connections = await workerModelRouting.subscriptionConnections([candidate]);
+    return {
+      ...(route ?? {}), version: 1, slug: route?.slug || agentId, agentId: route?.agentId || agentId,
+      revision: route?.revision || 1, candidates: [candidate], connections, selected: 0, requestedModel: candidate,
+      modelTiers: undefined, candidateTiers: undefined,
+    };
+  }
+
+  private async switchQuotaWaitAgents(providerId: string, accountRef?: string): Promise<{ count: number; providerId?: string }> {
+    const alternative = await this.alternativeQuotaModel(providerId);
+    if (!alternative) return { count: 0 };
+    const provider = providerId.toLowerCase();
+    const keys = new QuotaGateKey();
+    let count = 0;
+    for (const job of await agentJobProvider.jobs.liveJobs()) {
+      for (let taskIndex = 0; taskIndex < job.tasks.length; taskIndex++) {
+        const task = job.tasks[taskIndex];
+        if (!['queued', 'running', 'parked', 'blocked'].includes(task.status)) continue;
+        const route = task.workerModelRoute;
+        const selected = route?.candidates?.[route.selected ?? 0];
+        const taskProvider = String(task.modelOverride?.provider || selected?.provider || task.provider || task.inheritedModel?.provider || '').toLowerCase();
+        if (taskProvider !== provider) continue;
+        const account = task.modelOverride?.connections?.[provider] || route?.connections?.[provider];
+        if (accountRef && keys.accountRef(account) !== accountRef) continue;
+        const switchedRoute = await this.quotaRoute(task.agentId, route, alternative).catch(() => undefined);
+        if (!switchedRoute) continue;
+        const updated = await agentJobProvider.states.mutateJob(job.jobId, current => {
+          const currentTask = current.tasks[taskIndex];
+          if (!currentTask || !['queued', 'running', 'parked', 'blocked'].includes(currentTask.status)) return undefined;
+          const tasks = current.tasks.map((row, index) => index === taskIndex ? {
+            ...row, workerModelRoute: switchedRoute, provider: undefined, model: undefined, effort: undefined,
+            modelOverride: undefined, inheritedModel: undefined, providerCliSnapshot: undefined,
+            modelDecision: { requested: { provider: alternative.provider, model: alternative.model, ...(alternative.effort ? { effort: alternative.effort } : {}) }, ran: null, step: 'agent-mapping' as const },
+          } : row);
+          return { ...current, tasks };
+        });
+        if (!updated) continue;
+        count++;
+        if (task.threadId) {
+          const state = GraphRegistry.get(task.threadId)?.state ?? await loadThreadState(task.threadId).catch(() => undefined);
+          if (state) {
+            const metadata = state.metadata as any;
+            metadata.workerModelRoute = switchedRoute;
+            metadata.modelDecision = { requested: { provider: alternative.provider, model: alternative.model, ...(alternative.effort ? { effort: alternative.effort } : {}) }, ran: null, step: 'agent-mapping' };
+            metadata.agent = { ...(metadata.agent ?? {}), provider: alternative.provider, model: alternative.model, ...(alternative.effort ? { effort: alternative.effort } : {}) };
+            delete metadata.modelOverride;
+            await saveThreadState(state);
+          }
+        }
+      }
+    }
+    for (const chat of await this.quotaWaitChatQueue?.pending() ?? []) {
+      if (chat.providerId.toLowerCase() !== provider || (accountRef && chat.accountRef !== accountRef)) continue;
+      const state = GraphRegistry.get(chat.threadId)?.state ?? await loadThreadState(chat.threadId).catch(() => undefined);
+      if (!state) continue;
+      const route = (state.metadata as any).workerModelRoute;
+      const switchedRoute = route ? await this.quotaRoute(chat.agentId || resolveAgentIdentity(state.metadata), route, alternative).catch(() => undefined) : undefined;
+      if (switchedRoute) (state.metadata as any).workerModelRoute = switchedRoute;
+      else delete (state.metadata as any).workerModelRoute;
+      (state.metadata as any).agent = { ...((state.metadata as any).agent ?? {}), provider: alternative.provider, model: alternative.model, ...(alternative.effort ? { effort: alternative.effort } : {}) };
+      delete (state.metadata as any).modelChoice;
+      delete (state.metadata as any).modelOverride;
+      await saveThreadState(state);
+      count++;
+    }
+    return { count, providerId: alternative.provider };
+  }
+
+  private async reportQuotaAction(message: string): Promise<void> {
+    const target = await this.quotaNoticeTarget();
+    if (!target) { console.info(`[BackendGraphWS] ${message}`); return; }
+    this.emitMessage(target.channel, 'assistant_message', { content: message, role: 'assistant', thread_id: target.conversationId, kind: 'notice' });
+  }
+
+  /**
+   * Boot-time quota recovery runs only after automatic agent execution is
+   * released and only when there is quota work to recover (a live wait or a
+   * queued chat input). Ordinary boots and heartbeat restarts therefore keep
+   * their original wake timing, and parked tasks still have their own wake
+   * timer as a fallback.
+   */
+  private async reconcileQuotaWaitsAtBoot(): Promise<void> {
+    try {
+      await waitForAutomaticAgentExecution(this.recoveryAbort.signal);
+      const gate = ProviderQuotaGateHolder.shared();
+      await gate.init();
+      const chats = this.quotaWaitChatQueue ??= new QuotaWaitChatQueue(SullaSettingsModel);
+      const hasQuotaWork = gate.activeEntries().length > 0 || (await chats.pending()).length > 0;
+      if (!hasQuotaWork) return;
+      await this.startQuotaWaitHandling();
+      await this.quotaWaitResume?.reconcilePendingWaits();
+    } catch {
+      // Recovery is best effort; the gate still refuses blocked runs at the chokepoint.
+    }
+  }
+
   private initialize(recover = true): void {
     this.parentLifecycleNotices.start();
+    void this.reconcileQuotaWaitsAtBoot();
     const subscriptionGeneration = this.decisionAnswerGeneration;
     import('./DecisionService').then(({ decisionService }) => {
       if (subscriptionGeneration !== this.decisionAnswerGeneration) return;
@@ -2775,7 +3535,7 @@ export class BackendGraphWebSocketService {
     }
   }
 
-  private dispatchToAgent(channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>, decisionInputs?: DecisionAnswerDeliveryInput[], relayController?: AbortController, heartbeat?: ChatHeartbeatDeliveryOptions): Promise<AgentInboxDeliveryReceipt> {
+  private dispatchToAgent(channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>, decisionInputs?: DecisionAnswerDeliveryInput[], relayController?: AbortController, heartbeat?: ChatHeartbeatDeliveryOptions, onGraphStart?: () => void, onCompletionWakeHandedOff?: (entries: PendingCompletion[]) => void, onCompletionWakeAcknowledged?: (entries: PendingCompletion[]) => void): Promise<AgentInboxDeliveryReceipt> {
     const threadId = threadIdFromMsg || nextThreadId();
     const key = this.abortKey(channelId, threadId);
     const controller = relayController ?? new AbortController();
@@ -2842,7 +3602,7 @@ export class BackendGraphWebSocketService {
           ...heartbeat,
           canDispatch: () => !controller.signal.aborted && !agentExecutionReadiness.draining && heartbeat.canDispatch?.() === true,
         };
-        return await this.executeReadyTurn(channelId, triggerType, message, threadIdFromMsg ?? threadId, scopedWorkflowId, overrideAgentId, inputSource, metadata, decisionInputs, relayController?.signal, guardedHeartbeat, currentGate);
+        return await this.executeReadyTurn(channelId, triggerType, message, threadIdFromMsg ?? threadId, scopedWorkflowId, overrideAgentId, inputSource, metadata, decisionInputs, relayController?.signal, guardedHeartbeat, currentGate, onGraphStart, onCompletionWakeHandedOff, onCompletionWakeAcknowledged);
       } catch (error: any) {
         if (error?.name === 'AbortError') return 'deferred';
         throw error;
@@ -2854,6 +3614,13 @@ export class BackendGraphWebSocketService {
         if (gate?.idle) this.heartbeatTurnGates?.delete(threadId);
         waiters.delete(controller);
         if (!waiters.size) this.readinessWaits.delete(key);
+        const pendingQuotaWait = (GraphRegistry.get(threadId)?.state.metadata as any)?.quotaWait as { providerId?: unknown; accountRef?: unknown } | undefined;
+        if (!heartbeat && typeof pendingQuotaWait?.providerId === 'string') {
+          void this.quotaWaitResume?.resumeIfClear(
+            pendingQuotaWait.providerId,
+            typeof pendingQuotaWait.accountRef === 'string' ? pendingQuotaWait.accountRef : undefined,
+          ).catch(error => console.warn('[BackendGraphWS] Could not reconcile a cleared quota wait after dispatch.', error));
+        }
         const deliverableHeartbeats = unconsumedHeartbeats.filter(item => item.options.canDispatch?.() !== false);
         if (deliverableHeartbeats.length) {
           const latest = deliverableHeartbeats.at(-1)!;
@@ -2871,7 +3638,7 @@ export class BackendGraphWebSocketService {
     return run;
   }
 
-  private async executeReadyTurn(channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>, decisionInputs?: DecisionAnswerDeliveryInput[], relaySignal?: AbortSignal, heartbeat?: ChatHeartbeatDeliveryOptions, heartbeatGate?: ChatHeartbeatTurnGate): Promise<AgentInboxDeliveryReceipt> {
+  private async executeReadyTurn(channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>, decisionInputs?: DecisionAnswerDeliveryInput[], relaySignal?: AbortSignal, heartbeat?: ChatHeartbeatDeliveryOptions, heartbeatGate?: ChatHeartbeatTurnGate, onGraphStart?: () => void, onCompletionWakeHandedOff?: (entries: PendingCompletion[]) => void, onCompletionWakeAcknowledged?: (entries: PendingCompletion[]) => void): Promise<AgentInboxDeliveryReceipt> {
     const answerInputs = decisionInputs ?? [];
     const decisionTurn = answerInputs.length > 0;
     const restartTurn = inputSource === 'system' && metadata?.source === 'runtime_restart_recovery';
@@ -3047,6 +3814,10 @@ export class BackendGraphWebSocketService {
         state.metadata.agent = { ...(state.metadata.agent ?? {}), runLocation: metadata.runLocation };
       }
 
+      // Heartbeats are disposable while a provider is parked: skip them before
+      // appending a synthetic user message or recording a delivered beat.
+      if (heartbeat && (state.metadata as any).quotaWait && await this.recordedQuotaWait(state)) return 'deferred';
+
       // Notify frontend of the threadId so it can maintain the conversation
       if (isNewThread) {
         this.wsService.send(channelId, {
@@ -3058,12 +3829,17 @@ export class BackendGraphWebSocketService {
 
       let deferredStalls: PendingCompletion[] = [];
       let regularCompletions: PendingCompletion[] | undefined;
+      let activeHandoffCompletionEntries: PendingCompletion[] = [];
+      let renderCompletionEntries = false;
+      let completionMessageIncludesRegularEntries = false;
       let separateCompletionInputs = false;
       if (!decisionTurn && Array.isArray(metadata?.completionEntries)) {
         const claimed: PendingCompletion[] = metadata.completionEntries;
         const entries = claimed.some(entry => entry.noticeKind === 'stall')
           ? await completionInboxStore.currentEntries(channelId, threadId, claimed) : claimed;
         metadata = { ...metadata, completionEntries: entries };
+        activeHandoffCompletionEntries = entries;
+        renderCompletionEntries = Boolean(metadata.renderCompletionEntries);
         if (!entries.length && metadata.source === 'sub_agent_completion' && !message && !metadata.attachments?.length && !metadata.fileReferences?.length) return 'accepted';
         deferredStalls = entries.filter(entry => CompletionKey.isStall(entry));
         regularCompletions = entries.filter(entry => !CompletionKey.isStall(entry));
@@ -3071,6 +3847,7 @@ export class BackendGraphWebSocketService {
           (metadata.source !== 'sub_agent_completion' || regularCompletions.length > 1 || Boolean(message));
         if (metadata.renderCompletionEntries && !separateCompletionInputs) {
           message = [message, formatCompletionBatch(regularCompletions)].filter(Boolean).join('\n\n');
+          completionMessageIncludesRegularEntries = true;
           if (!metadata.inputProducerId && regularCompletions.length === 1) {
             metadata.inputProducerId = CompletionKey.inputProducerId(regularCompletions[0]);
           }
@@ -3097,13 +3874,28 @@ export class BackendGraphWebSocketService {
       if ((metadata?.source === 'sub_agent_completion' || metadata?.source === 'orchestrator_job_message' || metadata?.source === 'agent_inbox') && this.activeAborts.has(abortKey) && (!decisionTurn || !isCurrentRun())) {
         const kind: ParentInputWaitKind = metadata.source === 'sub_agent_completion' ? 'completion'
           : metadata.source === 'orchestrator_job_message' ? 'orchestrator' : 'agent_inbox';
-        const completionEntries = kind === 'completion' ? metadata.completionEntries ?? [] : [];
+        const completionEntries = kind === 'completion'
+          ? activeHandoffCompletionEntries.length ? activeHandoffCompletionEntries : metadata.completionEntries ?? []
+          : [];
         const ids = kind === 'completion' ? completionEntries.map((entry: PendingCompletion) => CompletionKey.of(entry))
           : kind === 'orchestrator' ? [metadata.jobMessageId, ...(Array.isArray(metadata.jobMessageIds) ? metadata.jobMessageIds : [])].filter((id: unknown): id is string => typeof id === 'string')
             : (Array.isArray(metadata.inboxMessageIds) ? metadata.inboxMessageIds : []).filter((id: unknown): id is string => typeof id === 'string');
-        const injected = await this.injectActiveParentInput(channelId, threadId, kind, String(message ?? ''), metadata, ids, completionEntries);
-        if (!injected && kind === 'completion') {
-          // Claimed by the caller's take: requeue clears that claim (enqueue would drop them).
+        const entriesToRender = completionMessageIncludesRegularEntries
+          ? completionEntries.filter((entry: PendingCompletion) => CompletionKey.isStall(entry))
+          : completionEntries;
+        const activeHandoffMessage = kind === 'completion' && renderCompletionEntries
+          ? [String(message ?? ''), formatCompletionBatch(entriesToRender)].filter(Boolean).join('\n\n')
+          : String(message ?? '');
+        // A metadata-only empty completion steer is not a handoff. Leave its
+        // claim for the normal capped retry path rather than waking the model
+        // with an empty user message.
+        const injected = kind === 'completion' && !activeHandoffMessage.trim()
+          ? false
+          : await this.injectActiveParentInput(channelId, threadId, kind, activeHandoffMessage, metadata, ids, completionEntries);
+        if (injected && kind === 'completion') onCompletionWakeHandedOff?.(completionEntries);
+        if (!injected && kind === 'completion' && !onCompletionWakeHandedOff) {
+          // Other callers keep their existing quiet requeue semantics. The
+          // completion-wake flight applies capped retry after its receipt settles.
           for (const entry of completionEntries) requeueAgentCompletionQuietly(channelId, threadId, entry);
         }
         return 'deferred';
@@ -3330,6 +4122,65 @@ export class BackendGraphWebSocketService {
       const runLocation = parkedIdentity && state.metadata.agent?.runLocation
         ? effectiveAgentRunLocation(state.metadata.agent.runLocation)
         : this.resolveRunLocation(state, channelId);
+
+      if (decisionTurn) {
+        const { decisionService } = await import('./DecisionService');
+        const quotaAnswers = await Promise.all(answerInputs.map(input => decisionService.find(input.id)));
+        if (quotaAnswers.length && quotaAnswers.every(record => Boolean(record?.payload?.quotaWait))) {
+          // The notifier applies wait/switch/try-now directly. Do not spend a
+          // provider run just to narrate the already-settled choice.
+          await saveThreadState(state);
+          await decisionService.finishAnswers(answerInputs, threadId, true);
+          turnConsumedInput = true;
+          completionConsumption.confirmSeen();
+          return 'accepted';
+        }
+      }
+
+      const quotaWait = (state.metadata as any).quotaWait ? await this.recordedQuotaWait(state) : undefined;
+      if (quotaWait) {
+        const previous = (state.metadata as any).quotaWaitNotice as { episode?: string } | undefined;
+        const episode = this.quotaWaitPolicy!.noticeEpisode(quotaWait, previous?.episode);
+        const statusText = quotaWait.statusText;
+        state.metadata.cycleComplete = true;
+        state.metadata.waitingForUser = !parkedIdentity;
+        if (!quotaWait.quiet) (state.metadata as any).quotaWaitNotice = { episode, at: Date.now() };
+        if (!quotaWait.quiet && previous?.episode !== episode) {
+          state.messages.push({ role: 'assistant', content: statusText, metadata: {
+            nodeId: 'agent', kind: 'quota_wait', timestamp: Date.now(),
+          } } as any);
+          this.emitMessage(channelId, 'assistant_message', {
+            content: statusText, role: 'assistant', kind: 'notice', thread_id: threadId,
+          });
+        } else if (!quotaWait.quiet && parkedIdentity && !heartbeat) {
+          const stillWaiting = this.quotaWaitPolicy!.statusText(quotaWait, true);
+          state.messages.push({ role: 'assistant', content: stillWaiting, metadata: {
+            nodeId: 'agent', kind: 'quota_wait', timestamp: Date.now(),
+          } } as any);
+          this.emitMessage(channelId, 'assistant_message', {
+            content: stillWaiting, role: 'assistant', kind: 'notice', thread_id: threadId,
+          });
+        }
+        if (parkedIdentity) {
+          await agentWaitProvider.parking.park(parkedIdentity.job.jobId, parkedIdentity.taskIndex, this.quotaWaitPolicy!.waitRequest(quotaWait));
+        } else {
+          await this.quotaWaitChatQueue!.enqueue({
+            providerId: quotaWait.providerId, ...(quotaWait.accountRef ? { accountRef: quotaWait.accountRef } : {}),
+            channel: channelId, threadId, agentId,
+          });
+        }
+        await saveThreadState(state);
+        for (const entry of turnCompletions) {
+          if (CompletionKey.isTaskCompletion(entry)) {
+            await agentJobProvider.service.markTaskCompletionFirstDelivered(entry.jobId, entry.taskIndex, Date.now());
+          }
+          await agentJobProvider.completionAcknowledgements.acknowledge(entry);
+          completionConsumption.confirmConsumed([entry]);
+        }
+        turnConsumedInput = true;
+        completionConsumption.confirmSeen();
+        return 'accepted';
+      }
       const tracedProvider = String(state.metadata.agent?.provider || '').trim();
       const runId = randomUUID();
       // Only actual peer inbox messages (local agent-to-agent or remote A2A)
@@ -3400,14 +4251,29 @@ export class BackendGraphWebSocketService {
         state.metadata.reportingDecisionFollowUp = { id: answerInputs[0].id, threadId };
       }
       if (runLocation === 'container') {
-        await turnTimingLifecycle.executeGraph(() => this.runInConversationContainer(state!, channelId, threadId, () => { assertDecisionOwner(); return graph.execute(state, startNode) }, message => this.emitMessage(channelId, 'assistant_message', {
+        await turnTimingLifecycle.executeGraph(() => this.runInConversationContainer(state!, channelId, threadId, () => { assertDecisionOwner(); onGraphStart?.(); return graph.execute(state, startNode) }, message => this.emitMessage(channelId, 'assistant_message', {
           content: message, role: 'assistant', kind: 'progress', thread_id: threadId,
         }), runAbort?.signal, assertDecisionOwner), runAbort?.signal);
       } else {
         assertDecisionOwner();
-        await turnTimingLifecycle.executeGraph(() => graph.execute(state, startNode), runAbort?.signal);
+        await turnTimingLifecycle.executeGraph(() => {
+          assertDecisionOwner();
+          onGraphStart?.();
+          return graph.execute(state, startNode);
+        }, runAbort?.signal);
       }
       assertDecisionOwner();
+      const quotaWaitState = (state.metadata as any).quotaWait as { providerId?: unknown; accountRef?: unknown } | undefined;
+      if (quotaWaitState && !heartbeat && !(state.metadata as any).isSubAgent && !parkedIdentity
+          && typeof quotaWaitState.providerId === 'string') {
+        // The first run discovers the limit by failing; preserve its original
+        // chat input too, so it can be replayed after the shared wait clears.
+        await this.quotaWaitChatQueue?.enqueue({
+          providerId: quotaWaitState.providerId,
+          ...(typeof quotaWaitState.accountRef === 'string' ? { accountRef: quotaWaitState.accountRef } : {}),
+          channel: channelId, threadId, agentId,
+        });
+      }
       const guardCompletion: ChatRunCompletionDecision = this.chatRunLoopGuard.completeRun({
         threadId,
         metadata: state.metadata as any,
@@ -3431,6 +4297,7 @@ export class BackendGraphWebSocketService {
         if (CompletionKey.isTaskCompletion(entry)) await agentJobProvider.service.markTaskCompletionFirstDelivered(entry.jobId, entry.taskIndex, Date.now());
         await agentJobProvider.completionAcknowledgements.acknowledge(entry);
         completionConsumption.confirmConsumed([entry]);
+        onCompletionWakeAcknowledged?.([entry]);
       }
       for (const message of state.messages as any[]) {
         if (!decisionTurn && message?.metadata?.source === 'sub_agent_completion' && !message.metadata.steerPending) delete message.metadata.completionEntries;
