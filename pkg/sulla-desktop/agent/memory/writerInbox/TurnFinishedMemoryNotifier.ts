@@ -31,6 +31,13 @@ export class TurnFinishedMemoryNotifier {
     return String(threadId || '').trim().startsWith(TurnFinishedMemoryNotifier.MEMORY_WRITER_THREAD_PREFIX);
   }
 
+  /** Summarizer, tool-result digester and other internal runs: not conversations, never queued. */
+  static readonly SUBCONSCIOUS_THREAD_PREFIX = 'subconscious_';
+
+  static isSubconsciousThread(threadId: string, metadata?: TurnFinishedMetadata | null): boolean {
+    return String(threadId || '').trim().startsWith(TurnFinishedMemoryNotifier.SUBCONSCIOUS_THREAD_PREFIX) || metadata?.subconsciousSilent === true;
+  }
+
   constructor(
     private readonly inbox: () => MemoryWriterInboxService,
     private readonly definitions: MemoryAgentDefinitionLookup,
@@ -46,6 +53,7 @@ export class TurnFinishedMemoryNotifier {
       const threadId = typeof metadata?.threadId === 'string' ? metadata.threadId.trim() : '';
       if (!metadata || !threadId) return;
       if (metadata.workflowNodeId || metadata.activeWorkflow || metadata.scopedWorkflowId) return;
+      if (TurnFinishedMemoryNotifier.isSubconsciousThread(threadId, metadata)) return;
       const agentId = this.resolveAgentId(metadata);
       void this.deliver(threadId, agentId).catch(error => this.warn(threadId, error));
     } catch (error) {

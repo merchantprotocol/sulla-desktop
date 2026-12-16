@@ -122,16 +122,18 @@ export function contractCandidate(contract: AgentContractSpec, input: {
   output?:  unknown;
   [field: string]: unknown;
 }): unknown {
-  // An explicit result is the contract payload. Do not wrap it again in the
-  // default contract's status/summary/output envelope.
-  if (input.result !== undefined) return input.result;
   if (contract.schema) {
+    if (input.result !== undefined) return input.result;
     const { jobId: _jobId, contractId: _contractId, ...fields } = input;
     return fields;
   }
   const result = input.result && typeof input.result === 'object' && !Array.isArray(input.result)
     ? input.result as Record<string, unknown>
     : undefined;
+  // A complete envelope sent as `result` is the payload itself; never nest it
+  // again inside the default status/summary/output envelope.
+  if (result && input.status === undefined && input.summary === undefined && input.output === undefined &&
+    typeof result.status === 'string' && typeof result.summary === 'string') return result;
   const output = input.output !== undefined
     ? input.output
     : result && 'output' in result ? result.output : (result ?? input.result);
