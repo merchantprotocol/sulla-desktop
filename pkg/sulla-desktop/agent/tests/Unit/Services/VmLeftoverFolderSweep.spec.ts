@@ -3,7 +3,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { describe, expect, it, vi } from 'vitest';
+import { execFileSync, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: {} }));
 
@@ -39,6 +44,8 @@ class FakeGuest implements VmGuestCommandPort {
   readonly roots = new Map<string, Map<string, FakeFolder>>();
   readonly deleteCalls: { root: string; dry: boolean; paths: string[] }[] = [];
   readonly calls: string[] = [];
+  /** Guest roots whose inspect pass runs the real script in a real shell against a host temp dir. */
+  readonly realRoots = new Map<string, string>();
 
   folder(root: string, name: string, folder: Partial<FakeFolder> = {}): this {
     if (!this.roots.has(root)) this.roots.set(root, new Map());
@@ -54,7 +61,8 @@ class FakeGuest implements VmGuestCommandPort {
     const [, , , name, ...rest] = args;
     this.calls.push(name);
     if (name === 'sulla-vm-retention-list') return this.list(rest[0]);
-    if (name === 'sulla-vm-leftover-inspect') return this.inspect(rest[0], rest.slice(2));
+    if (name === 'sulla-vm-leftover-inspect' && this.realRoots.has(rest[0])) return RealShell.run(args[2], name, [this.realRoots.get(rest[0])!, ...rest.slice(1)]);
+    if (name === 'sulla-vm-leftover-inspect') return this.inspect(rest[0], rest.slice(3));
     if (name === 'sulla-vm-retention-delete') return this.delete(rest[0], rest[1] === '1', rest.slice(2));
     throw new Error(`unexpected guest script ${ name }`);
   }
@@ -93,6 +101,59 @@ class FakeGuest implements VmGuestCommandPort {
   }
 }
 
+/**
+ * Real git repos in a host temp dir, inspected by the real guest script under
+ * sh. docker is stubbed to list no containers and id to report root, so the
+ * git guard is the only thing that can keep a folder.
+ */
+class RealShell {
+  static readonly dirs: string[] = [];
+  private static shim = '';
+
+  static root(): string {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vm-leftover-')));
+    RealShell.dirs.push(dir);
+    return dir;
+  }
+
+  static git(cwd: string, ...args: string[]): string {
+    return execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'init.defaultBranch=main', ...args], { cwd, env: { ...process.env, HOME: cwd }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  }
+
+  /** A clone of a fresh bare remote with one pushed commit. */
+  static pushedClone(root: string, name: string): string {
+    const remote = RealShell.root();
+    RealShell.git(remote, 'init', '-q', '--bare', 'remote.git');
+    RealShell.git(root, 'clone', '-q', path.join(remote, 'remote.git'), name);
+    const clone = path.join(root, name);
+    fs.writeFileSync(path.join(clone, 'a'), 'a');
+    RealShell.git(clone, 'add', 'a');
+    RealShell.git(clone, 'commit', '-qm', 'a');
+    RealShell.git(clone, 'push', '-q', 'origin', 'HEAD:main');
+    return clone;
+  }
+
+  /** Ages every entry past the idle window so only the git guard decides. */
+  static age(root: string): void {
+    execFileSync('find', [root, '-exec', 'touch', '-h', '-d', '2 days ago', '{}', '+']);
+  }
+
+  static run(script: string, name: string, args: string[]): string {
+    if (!RealShell.shim) {
+      RealShell.shim = RealShell.root();
+      fs.writeFileSync(path.join(RealShell.shim, 'docker'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      fs.writeFileSync(path.join(RealShell.shim, 'id'), '#!/bin/sh\necho 0\n', { mode: 0o755 });
+    }
+    const result = spawnSync('sh', ['-c', script, name, ...args], { encoding: 'utf8', env: { ...process.env, PATH: `${ RealShell.shim }:${ process.env.PATH }` } });
+    return result.stdout;
+  }
+
+  static cleanup(): void {
+    for (const dir of RealShell.dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+    RealShell.shim = '';
+  }
+}
+
 /** Fake agent job registry (agent_job_tasks joined to agent_jobs). */
 class FakeTaskThreads {
   constructor(readonly rows: AgentWorkspaceTaskThreadRow[] = []) {}
@@ -122,8 +183,8 @@ function sweep(guest: FakeGuest, threads = new FakeTaskThreads(), logger = { inf
     logger,
     roots:     [
       { label: 'chat-runtimes', path: VM_LEFTOVER_CONVERSATIONS_ROOT, reserved: [], ownership: conversations },
-      { label: 'worktrees', path: VM_LEFTOVER_WORKTREES_ROOT, reserved: ['_scratch', '_secrets', '_tools'], ownership: new UntrackedLeftoverOwnership() },
-      { label: 'scratch', path: VM_LEFTOVER_SCRATCH_ROOT, reserved: [], ownership: new UntrackedLeftoverOwnership() },
+      { label: 'worktrees', path: VM_LEFTOVER_WORKTREES_ROOT, reserved: ['_scratch', '_secrets', '_tools'], ownership: new UntrackedLeftoverOwnership(), gitGuard: true },
+      { label: 'scratch', path: VM_LEFTOVER_SCRATCH_ROOT, reserved: [], ownership: new UntrackedLeftoverOwnership(), gitGuard: true },
     ],
   });
   return { task, logger };
@@ -262,5 +323,74 @@ describe('VmLeftoverFolderSweepTask (S3 hourly VM leftover sweep)', () => {
     expect(guest.deleteCalls.every(call => call.dry)).toBe(true);
     expect(receipt).toMatchObject({ status: 'dry-run', bytesFreed: 7_000 });
     expect(logger.info).toHaveBeenCalledWith(`[vm-leftovers] Would remove ${ VM_LEFTOVER_WORKTREES_ROOT }/old bytes=7000`);
+  });
+
+  describe.skipIf(process.platform !== 'linux')('git guard on worktrees and scratch (real shell, real repos)', () => {
+    afterEach(() => RealShell.cleanup());
+
+    function realWorktrees(build: (root: string) => void) {
+      const host = RealShell.root();
+      build(host);
+      RealShell.age(host);
+      const guest = new FakeGuest();
+      guest.realRoots.set(VM_LEFTOVER_WORKTREES_ROOT, host);
+      for (const name of fs.readdirSync(host)) guest.folder(VM_LEFTOVER_WORKTREES_ROOT, name);
+      return guest;
+    }
+
+    // risk: data loss — a parked agent's worktree with uncommitted edits is recoverable work.
+    it('keeps an idle worktree with uncommitted changes', async() => {
+      const guest = realWorktrees(root => fs.appendFileSync(path.join(RealShell.pushedClone(root, 'dirty'), 'a'), 'edit'));
+      const receipt = await sweep(guest).task.run(context());
+
+      expect(guest.exists(VM_LEFTOVER_WORKTREES_ROOT, 'dirty')).toBe(true);
+      expect(receipt.notes).toContain('worktrees-kept-git-dirty:1');
+    });
+
+    // risk: data loss — commits on no remote exist only in this folder.
+    it('keeps an idle worktree with unpushed commits', async() => {
+      const guest = realWorktrees((root) => {
+        const clone = RealShell.pushedClone(root, 'unpushed');
+        fs.writeFileSync(path.join(clone, 'b'), 'b');
+        RealShell.git(clone, 'add', 'b');
+        RealShell.git(clone, 'commit', '-qm', 'b');
+      });
+      const receipt = await sweep(guest).task.run(context());
+
+      expect(guest.exists(VM_LEFTOVER_WORKTREES_ROOT, 'unpushed')).toBe(true);
+      expect(receipt.notes).toContain('worktrees-kept-git-unpushed:1');
+    });
+
+    // risk: fail open — a checkout git cannot read is kept, never assumed clean.
+    it('keeps a worktree git cannot read', async() => {
+      const guest = realWorktrees((root) => {
+        fs.mkdirSync(path.join(root, 'broken'));
+        fs.writeFileSync(path.join(root, 'broken', '.git'), 'gitdir: /nonexistent\n');
+      });
+      const receipt = await sweep(guest).task.run(context());
+
+      expect(guest.exists(VM_LEFTOVER_WORKTREES_ROOT, 'broken')).toBe(true);
+      expect(receipt.notes).toContain('worktrees-kept-git-unknown:1');
+    });
+
+    // risk: data loss — deleting a main clone orphans every live linked worktree that points into it.
+    it('keeps a clean main clone while a linked worktree still exists', async() => {
+      const guest = realWorktrees((root) => {
+        RealShell.git(RealShell.pushedClone(root, 'main-clone'), 'worktree', 'add', '-q', '-b', 'side', path.join(root, 'linked'));
+      });
+      const receipt = await sweep(guest).task.run(context());
+
+      expect(guest.exists(VM_LEFTOVER_WORKTREES_ROOT, 'main-clone')).toBe(true);
+      expect(receipt.notes).toContain('worktrees-kept-git-linked-worktrees:1');
+    });
+
+    // risk: the sweep must still free space — a clean, pushed, idle clone goes.
+    it('removes a clean, fully pushed, idle clone', async() => {
+      const guest = realWorktrees(root => RealShell.pushedClone(root, 'done'));
+      const receipt = await sweep(guest).task.run(context());
+
+      expect(guest.exists(VM_LEFTOVER_WORKTREES_ROOT, 'done')).toBe(false);
+      expect(receipt.notes).toContain('worktrees-removed:1');
+    });
   });
 });

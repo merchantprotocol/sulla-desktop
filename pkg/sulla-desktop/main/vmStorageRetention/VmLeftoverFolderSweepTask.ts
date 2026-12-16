@@ -39,6 +39,8 @@ export interface VmLeftoverRoot {
   /** Children that are never candidates, on top of the dot/underscore rule. */
   reserved: readonly string[];
   ownership: VmLeftoverOwnershipPort;
+  /** Keep any child holding a git checkout with recoverable work (dirty, unpushed, stashed, linked worktrees, or unreadable). */
+  gitGuard?: boolean;
 }
 
 /** Guest evidence for one child: `idle` is the only verdict that allows a delete. */
@@ -50,7 +52,7 @@ export interface VmLeftoverInspection {
 
 export interface VmLeftoverInspectionPort {
   /** `undefined` when the root is absent or not canonical. */
-  inspect(root: string, names: readonly string[], minIdleMinutes: number): Promise<VmLeftoverInspection[] | undefined>;
+  inspect(root: string, names: readonly string[], minIdleMinutes: number, options?: { gitGuard?: boolean }): Promise<VmLeftoverInspection[] | undefined>;
 }
 
 /** Decides whether a child belongs to something still alive. Anything it cannot prove dead is kept. */
@@ -76,18 +78,39 @@ export interface VmLeftoverFolderSweepDependencies {
  * it is a real directory (not a symlink, not a mount point), no container in
  * any state mounts it or anything inside it, no process has its cwd, root or an
  * open file inside it, and a time-bounded `find -xdev` (never following links)
- * found nothing modified within the idle window. Every failure keeps the child.
+ * found nothing modified within the idle window. With the git guard on, every
+ * git checkout in the child (its own .git, or one up to two levels down) must
+ * also be clean, have no commits missing from every remote, no stashes and no
+ * linked worktrees; any git error or timeout keeps it. Every failure keeps the child.
  */
 export class GuestVmLeftoverInspector implements VmLeftoverInspectionPort {
   private static readonly SCRIPT = [
     'set -u',
     GUEST_DELETION_GUARD_SHELL,
-    'root="$1"; idle="$2"; shift 2',
+    'root="$1"; idle="$2"; gitguard="$3"; shift 3',
     'sulla_real_root "$root"',
+    // Prints nothing when the checkout at $1 holds no recoverable work, else the keep reason.
+    'sulla_git_verdict() {',
+    '  d="$1"',
+    '  g() { timeout 60 git -c safe.directory="*" -c core.fsmonitor=false --no-optional-locks -C "$d" "$@" 2>/dev/null; }',
+    '  if [ -d "$d/.git/worktrees" ] && [ -n "$(ls -A -- "$d/.git/worktrees" 2>/dev/null)" ]; then echo git-linked-worktrees; return; fi',
+    // A main clone (.git directory) is kept while any other listed worktree still exists; a linked worktree's own main clone is expected.
+    '  if [ -d "$d/.git" ]; then',
+    '    wt=$(g worktree list --porcelain) || { echo git-unknown; return; }',
+    '    if printf "%s\\n" "$wt" | sed -n "s/^worktree //p" | { while IFS= read -r w; do if [ "$w" != "$d" ] && [ -e "$w" ]; then exit 0; fi; done; exit 1; }; then echo git-linked-worktrees; return; fi',
+    '  fi',
+    '  st=$(g status --porcelain --untracked-files=all) || { echo git-unknown; return; }',
+    '  if [ -n "$st" ]; then echo git-dirty; return; fi',
+    '  if g rev-parse -q --verify HEAD >/dev/null; then refs="HEAD --branches"; else refs="--branches"; fi',
+    '  un=$(g log $refs --not --remotes --oneline) || { echo git-unknown; return; }',
+    '  if [ -n "$un" ]; then echo git-unpushed; return; fi',
+    '  sh=$(g stash list) || { echo git-unknown; return; }',
+    '  if [ -n "$sh" ]; then echo git-stashed; return; fi',
+    '}',
     'echo "#root-ok"',
     'if sources=$(sulla_mount_sources); then docker=ok; else docker=unknown; sources=""; fi',
     'procs=unknown',
-    'if [ -r /proc/self/fd ]; then',
+    'if [ "$(id -u)" = 0 ] && [ -r /proc/self/fd ]; then',
     '  opened=$(for p in /proc/[0-9]*; do for l in "$p/cwd" "$p/root" "$p"/fd/*; do readlink -- "$l" 2>/dev/null; done; done; true) && procs=ok',
     'fi',
     'for name in "$@"; do',
@@ -101,15 +124,20 @@ export class GuestVmLeftoverInspector implements VmLeftoverInspectionPort {
     '  if printf "%s\\n" "$opened" | awk -v c="$cand" \'index($0 "/", c "/") == 1 { f = 1 } END { exit f ? 0 : 1 }\'; then echo "keep open-by-process $name"; continue; fi',
     '  fresh=$(timeout 60 find "$cand" -xdev -mmin "-$idle" -print -quit 2>/dev/null) || { echo "keep scan-failed $name"; continue; }',
     '  if [ -n "$fresh" ]; then echo "keep fresh $name"; continue; fi',
+    '  if [ "$gitguard" = 1 ]; then',
+    '    gits=$(timeout 60 find "$cand" -xdev -maxdepth 3 -name .git -print 2>/dev/null) || { echo "keep git-unknown $name"; continue; }',
+    '    verdict=$(printf "%s\\n" "$gits" | while IFS= read -r dotgit; do [ -n "$dotgit" ] || continue; v=$(sulla_git_verdict "${dotgit%/.git}"); [ -n "$v" ] && { echo "$v"; break; }; done)',
+    '    if [ -n "$verdict" ]; then echo "keep $verdict $name"; continue; fi',
+    '  fi',
     '  echo "idle - $name"',
     'done',
   ].join('\n');
 
   constructor(private readonly scripts: GuestScriptRunner) {}
 
-  async inspect(root: string, names: readonly string[], minIdleMinutes: number): Promise<VmLeftoverInspection[] | undefined> {
+  async inspect(root: string, names: readonly string[], minIdleMinutes: number, options: { gitGuard?: boolean } = {}): Promise<VmLeftoverInspection[] | undefined> {
     const minutes = Math.max(1, Math.trunc(minIdleMinutes));
-    const output = await this.scripts.run('sulla-vm-leftover-inspect', GuestVmLeftoverInspector.SCRIPT, [root, String(minutes), ...names], 10 * 60_000);
+    const output = await this.scripts.run('sulla-vm-leftover-inspect', GuestVmLeftoverInspector.SCRIPT, [root, String(minutes), options.gitGuard ? '1' : '0', ...names], 10 * 60_000);
     if (!/^#root-ok$/m.test(output)) return undefined;
     const requested = new Set(names);
     const inspections: VmLeftoverInspection[] = [];
@@ -124,7 +152,12 @@ export class GuestVmLeftoverInspector implements VmLeftoverInspectionPort {
   }
 }
 
-/** Worktrees and scratch folders carry no job identity; guest evidence (mounts, processes, mtimes) decides. */
+/**
+ * Worktrees and scratch folders carry no job identity; guest evidence (mounts,
+ * processes, mtimes and the git guard) decides. agent_job_tasks has no path or
+ * branch column, so matching folders to live jobs would mean scanning task
+ * payloads; the git guard (nothing unpushed, dirty or stashed) is the proof instead.
+ */
 export class UntrackedLeftoverOwnership implements VmLeftoverOwnershipPort {
   async assess(names: readonly string[]): Promise<Map<string, string>> {
     return new Map(names.map(name => [name, 'eligible']));
@@ -213,8 +246,8 @@ export class VmLeftoverFolderSweepTask implements VmRetentionTask {
       logger,
       roots:     [
         { label: 'chat-runtimes', path: VM_LEFTOVER_CONVERSATIONS_ROOT, reserved: [], ownership: conversations },
-        { label: 'worktrees', path: VM_LEFTOVER_WORKTREES_ROOT, reserved: ['_scratch', '_secrets', '_tools'], ownership: untracked },
-        { label: 'scratch', path: VM_LEFTOVER_SCRATCH_ROOT, reserved: [], ownership: untracked },
+        { label: 'worktrees', path: VM_LEFTOVER_WORKTREES_ROOT, reserved: ['_scratch', '_secrets', '_tools'], ownership: untracked, gitGuard: true },
+        { label: 'scratch', path: VM_LEFTOVER_SCRATCH_ROOT, reserved: [], ownership: untracked, gitGuard: true },
       ],
     });
   }
@@ -261,7 +294,7 @@ export class VmLeftoverFolderSweepTask implements VmRetentionTask {
 
     const idle = new Set<string>();
     if (directories.length) {
-      const inspections = await this.dependencies.inspector.inspect(root.path, directories, context.settings.values.vmLeftoversMinIdleMinutes);
+      const inspections = await this.dependencies.inspector.inspect(root.path, directories, context.settings.values.vmLeftoversMinIdleMinutes, { gitGuard: root.gitGuard === true });
       if (!inspections) return { bytes: 0, notes: [`${ root.label }-root-absent`] };
       const verdicts = new Map(inspections.map(inspection => [inspection.name, inspection]));
       for (const name of directories) {
