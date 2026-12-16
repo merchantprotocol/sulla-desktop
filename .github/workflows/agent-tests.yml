@@ -344,7 +344,9 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test -n "$SULLA_AGENT_TEST_PLAN"
-          yarn test:pr --shard=${{ matrix.shard }}/4 --reporter=default --reporter=github-actions --reporter=./scripts/pr-shard-telemetry.mjs --reporter=json --outputFile="$SULLA_VITEST_REPORT" --exclude=pkg/sulla-desktop/agent/tests/Unit/Services/BackendGraphWebSocketService.chat-heartbeat.spec.ts
+          HEARTBEAT_SPEC=$(node --input-type=module -e "import { AGENT_TEST_DIRECT_EXCLUDED_PATH as path } from './scripts/agent-related-plan.mjs'; process.stdout.write(path)")
+          test -n "$HEARTBEAT_SPEC"
+          yarn test:pr --shard=${{ matrix.shard }}/4 --reporter=default --reporter=github-actions --reporter=./scripts/pr-shard-telemetry.mjs --reporter=json --outputFile="$SULLA_VITEST_REPORT" --exclude="$HEARTBEAT_SPEC"
       - name: Full diagnostics for failing Use Case specs
         if: always()
         env:

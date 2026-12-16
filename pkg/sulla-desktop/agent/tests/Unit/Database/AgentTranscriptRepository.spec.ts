@@ -8,7 +8,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 
 import { up as createAgentTranscriptTables } from '@pkg/agent/database/migrations/0183_agent_transcript_messages';
 import { down as unboundAgentTranscriptStorage, up as boundAgentTranscriptStorage } from '@pkg/agent/database/migrations/0187_bound_agent_transcript_storage';
-import { AgentTranscriptRepository, AgentTranscriptStorageCapacityError, type AgentTranscriptMessageInput } from '@pkg/agent/database/models/AgentTranscriptRepository';
+import { AgentTranscriptRepository, type AgentTranscriptMessageInput } from '@pkg/agent/database/models/AgentTranscriptRepository';
 import { AgentTranscriptRetentionService } from '@pkg/agent/services/AgentTranscriptRetentionService';
 import { AgentTranscriptStoragePolicy } from '@pkg/agent/services/AgentTranscriptStoragePolicy';
 
@@ -195,97 +195,82 @@ it('deduplicates the same conversation line across rewritten file identities and
   expect((await repository.getStorageStats()).rowCount).toBe(1);
 });
 
-// risk: storage exhaustion — new writes stop transactionally at the configured live-byte cap.
-it('rejects a batch that would exceed the live-storage cap without advancing its cursor', async() => {
+// Story: Transcript writes and cursor advancement continue beyond the former aggregate byte cap
+// Asked: 2026-12-15 · Source: ACCEPTANCE-transcript-rolling-trim.md A1
+// Catches: reintroducing an aggregate capacity rejection that stops recording or strands the cursor
+it('continues appending and advancing the cursor beyond the former byte cap', async() => {
   const { db, repository } = await fixture();
-  const first = {
-    threadId: 'thread-1', logFile: '/logs/conv_thread-1.jsonl', fileIdentity: '1:1',
-    nextOffset: 20, forceReset: false, skippedWallet: 0, walletCallIds: [],
-    messages: [message(0, { type: 'message', content: 'first' })],
-  };
-  await repository.appendBatch(first);
-  const current = await repository.getStorageStats();
-  await expect(repository.appendBatch({
-    ...first, nextOffset: 40,
-    messages: [{ ...message(20, { type: 'message', content: 'second' }) }],
-    maxStorageBytes: current.liveBytes + 1,
-  })).rejects.toBeInstanceOf(AgentTranscriptStorageCapacityError);
+  const payload = 'x'.repeat(4096);
+  for (let index = 0; index < 3; index += 1) {
+    await expect(repository.appendBatch({
+      threadId: 'thread-1', logFile: '/logs/conv_thread-1.jsonl', fileIdentity: '1:1',
+      nextOffset: (index + 1) * 5000, forceReset: false, skippedWallet: 0, walletCallIds: [],
+      messages: [message(index * 5000, { type: 'message', content: `${ payload }-${ index }` })],
+    })).resolves.toBe(1);
+  }
 
-  expect((await repository.getCursor('thread-1'))?.byte_offset).toBe(20);
-  expect((await db.query<{ count: number }>('SELECT count(*)::int AS count FROM agent_transcript_messages')).rows[0].count).toBe(1);
+  expect((await repository.getCursor('thread-1'))?.byte_offset).toBe(15_000);
+  expect((await db.query<{ count: number }>('SELECT count(*)::int AS count FROM agent_transcript_messages')).rows[0].count).toBe(3);
 });
 
-// Story: Jonathon keeps the transcript storage cap while pruning only the oldest eligible rows and retaining exact live counters
-// Asked: 2026-12-10 · Source: DB-HOT-PATHS-BRIEF.md S1 / ACCEPTANCE-db-hot-paths.md
-// Catches: lock-removal changing prune order, deleting extra rows, losing rows, or drifting live_bytes/live_rows
-it('prunes old and over-cap transcript rows oldest-first in bounded batches', async() => {
+// Story: Retention uses database time and event time, oldest first, with ingested-time fallback
+// Asked: 2026-12-15 · Source: ACCEPTANCE-transcript-rolling-trim.md A2
+// Catches: application-clock cutoffs, ingestion-time ordering, NULL event-time loss, or unbounded deletes
+it('prunes event-old rows oldest-first in bounded batches with NULL fallback', async() => {
   const { db, repository } = await fixture();
-  const first = {
-    threadId: 'thread-1', logFile: '/logs/conv_thread-1.jsonl', fileIdentity: '1:1',
-    nextOffset: 20, forceReset: false, skippedWallet: 0, walletCallIds: [],
-    messages: [message(0, { type: 'message', content: 'oldest' })],
-  };
-  await repository.appendBatch(first);
-  await repository.appendBatch({ ...first, nextOffset: 40, messages: [message(20, { type: 'message', content: 'newer' })] });
-  const oldestId = (await db.query<{ id: string }>("SELECT id::text AS id FROM agent_transcript_messages WHERE raw_event->>'content'='oldest'")).rows[0].id;
-  await db.query("UPDATE agent_transcript_messages SET ingested_at=now()-interval '20 days' WHERE id=$1", [oldestId]);
-
-  const aged = await repository.pruneOldest({
-    olderThan: new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString(),
-    maxLiveBytes: Number.MAX_SAFE_INTEGER, limit: 1,
+  const append = (offset: number, content: string, eventAt: string | null) => repository.appendBatch({
+    threadId: 'thread-1', logFile: '/logs/thread.jsonl', fileIdentity: '1:1',
+    nextOffset: offset + 20, forceReset: false, skippedWallet: 0, walletCallIds: [],
+    messages: [message(offset, { type: 'message', content }, eventAt)],
   });
-  expect(aged.deletedRows).toBe(1);
-  const afterAge = (await db.query<{ content: string; storage_bytes: string | number }>("SELECT raw_event->>'content' AS content, storage_bytes FROM agent_transcript_messages ORDER BY id")).rows;
-  expect(afterAge.map(row => row.content)).toEqual(['newer']);
-  const afterAgeStats = await repository.getStorageStats();
-  expect(afterAgeStats.rowCount).toBe(1);
-  expect(afterAgeStats.liveBytes).toBe(Number(afterAge[0].storage_bytes));
+  await append(0, 'oldest-event', '2000-01-01T00:00:00.000Z');
+  await append(20, 'old-null', null);
+  await append(40, 'recent-event', new Date(Date.now() + 86_400_000).toISOString());
+  await db.exec("UPDATE agent_transcript_messages SET ingested_at=now()-interval '8 days' WHERE raw_event->>'content'='old-null'");
 
-  const before = await repository.getStorageStats();
-  await db.query("UPDATE agent_transcript_messages SET ingested_at=now()-interval '8 days'");
-  const overCap = await repository.pruneOldest({
-    olderThan: '1970-01-01T00:00:00.000Z',
-    maxLiveBytes: before.liveBytes - 1, limit: 1,
-  });
-  expect(overCap.deletedRows).toBe(1);
-  expect((await repository.getStorageStats()).liveBytes).toBe(0);
+  expect((await repository.pruneOldest({ retentionAgeDays: 7, limit: 1 })).deletedRows).toBe(1);
+  expect((await db.query<{ content: string }>("SELECT raw_event->>'content' AS content FROM agent_transcript_messages ORDER BY id")).rows.map(row => row.content)).toEqual(['old-null', 'recent-event']);
+  expect((await repository.pruneOldest({ retentionAgeDays: 7, limit: 1 })).deletedRows).toBe(1);
+  expect((await repository.getStorageStats()).rowCount).toBe(1);
 });
 
-// Story: Jonathon keeps transcript live_bytes/live_rows correct after append, prune, and reconciliation
-// Asked: 2026-12-10 · Source: DB-HOT-PATHS-BRIEF.md S1 / ACCEPTANCE-db-hot-paths.md
-// Catches: atomic counter updates or reconciliation reporting values that differ from the live rows
-it('preserves recent transcript rows over cap and reconciles the live-byte counter', async() => {
+// Story: Freshly ingested backfills with old event timestamps are immediately retention-eligible
+// Asked: 2026-12-15 · Source: ACCEPTANCE-transcript-rolling-trim.md A3
+// Catches: retention keying only on ingested_at and preserving stale backfill rows for seven extra days
+it('trims a freshly ingested old-event backfill', async() => {
+  const { repository } = await fixture();
+  await repository.appendBatch({
+    threadId: 'thread-1', logFile: '/logs/backfill.jsonl', fileIdentity: '1:1',
+    nextOffset: 50, forceReset: false, skippedWallet: 0, walletCallIds: [],
+    messages: [message(0, { type: 'message', content: 'late backfill' }, '2001-01-01T00:00:00.000Z')],
+  });
+  expect((await repository.pruneOldest({ retentionAgeDays: 7, limit: 2000 })).deletedRows).toBe(1);
+  expect((await repository.getStorageStats()).rowCount).toBe(0);
+});
+
+// Story: A restart between bounded retention batches leaves live row and byte accounting exact
+// Asked: 2026-12-15 · Source: ACCEPTANCE-transcript-rolling-trim.md A9
+// Catches: restart-mid-sweep counter drift or a later reconciling sweep double-decrementing prior deletes
+it('keeps counters exact when retention restarts between bounded batches', async() => {
   const { db, repository } = await fixture();
   await repository.appendBatch({
-    threadId: 'thread-1', logFile: '/logs/conv_thread-1.jsonl', fileIdentity: '1:1',
-    nextOffset: 20, forceReset: false, skippedWallet: 0, walletCallIds: [],
-    messages: [message(0, { type: 'message', content: 'recent protected row' })],
+    threadId: 'thread-1', logFile: '/logs/thread.jsonl', fileIdentity: '1:1',
+    nextOffset: 40, forceReset: false, skippedWallet: 0, walletCallIds: [],
+    messages: [message(0, { content: 'one' }, '2000-01-01T00:00:00.000Z'), message(20, { content: 'two' }, '2000-01-02T00:00:00.000Z')],
   });
-  await db.query("UPDATE agent_transcript_messages SET ingested_at=now()-interval '1 day'");
   const before = await repository.getStorageStats();
-  await db.query(`
-    UPDATE agent_transcript_storage_state
-    SET live_bytes = live_bytes + 100000, live_rows = live_rows + 100
-    WHERE singleton_id = 1
-  `);
-  const logger = { warn: vi.fn(), info: vi.fn() };
-  const service = new AgentTranscriptRetentionService(
-    repository,
-    new AgentTranscriptStoragePolicy(14, before.liveBytes - 1, 100, 120, 32 * 1024, 10, 60_000),
-    logger,
-    { now: () => new Date() },
-  );
+  const firstBytes = Number((await db.query<{ storage_bytes: string }>('SELECT storage_bytes::text AS storage_bytes FROM agent_transcript_messages ORDER BY id LIMIT 1')).rows[0].storage_bytes);
+  const result = await repository.pruneOldest({ retentionAgeDays: 7, limit: 1, reconcileLiveBytes: false });
+  const after = await repository.getStorageStats();
+  expect(result).toEqual({ deletedRows: 1, deletedBytes: firstBytes });
+  expect(after.rowCount).toBe(1);
+  expect(after.liveBytes).toBe(before.liveBytes - firstBytes);
 
-  const result = await service.runOnce();
-
-  expect(result.deletedRows).toBe(0);
-  expect((await db.query<{ count: number }>('SELECT count(*)::int AS count FROM agent_transcript_messages')).rows[0].count).toBe(1);
-  expect((await repository.getStorageStats()).liveBytes).toBe(before.liveBytes);
-  expect((await repository.getStorageStats()).rowCount).toBe(1);
-  const correctedState = (await db.query<{ live_bytes: string | number; live_rows: string | number }>('SELECT live_bytes, live_rows FROM agent_transcript_storage_state WHERE singleton_id = 1')).rows[0];
-  expect(Number(correctedState.live_bytes)).toBe(before.liveBytes);
-  expect(Number(correctedState.live_rows)).toBe(1);
-  expect(logger.warn).toHaveBeenCalledOnce();
+  // A new repository instance represents a process restart between batches.
+  // Use the same durable database through the fixture repository's public pruning path;
+  // the default reconciliation on the resumed sweep must leave exact zero counters.
+  await repository.pruneOldest({ retentionAgeDays: 7, limit: 1 });
+  expect((await repository.getStorageStats())).toMatchObject({ liveBytes: 0, rowCount: 0 });
 });
 
 // risk: parent custody — a late job/task row must annotate already-persisted prompt turns in the same transaction.
@@ -318,24 +303,6 @@ it('loads job/task enrichment from agent_job_tasks by thread id', async() => {
   await expect(repository.getJobTask('worker-thread')).resolves.toEqual({ job_id: 'job-9', task_index: 4, agent_id: 'codex' });
 });
 
-// Story: Transcript storage caps still reject an oversized batch when the singleton counter row is missing
-// Asked: 2026-12-10 · Source: DB-HOT-PATHS-BRIEF.md S1 / Opus cross-company review
-// Catches: a deleted storage-state row silently disabling the cap and committing transcript rows or cursor progress
-it('rejects an oversized batch when the storage-state row is missing', async() => {
-  const { db, repository } = await fixture();
-  await db.exec('DELETE FROM agent_transcript_storage_state WHERE singleton_id = 1');
-
-  await expect(repository.appendBatch({
-    threadId: 'thread-1', logFile: '/logs/thread.jsonl', fileIdentity: '1:1',
-    nextOffset: 100, forceReset: false, skippedWallet: 0, walletCallIds: [],
-    maxStorageBytes: 1,
-    messages: [message(0, { type: 'message', content: 'larger than one byte' })],
-  })).rejects.toBeInstanceOf(AgentTranscriptStorageCapacityError);
-
-  expect((await db.query<{ count: number }>('SELECT count(*)::int AS count FROM agent_transcript_messages')).rows[0].count).toBe(0);
-  expect((await db.query<{ count: number }>('SELECT count(*)::int AS count FROM agent_transcript_cursors')).rows[0].count).toBe(0);
-});
-
 // Story: Non-reconciling transcript pruning uses the stored cap counter and decrements that same counter exactly
 // Asked: 2026-12-10 · Source: DB-HOT-PATHS-BRIEF.md S1 / Opus cross-company review
 // Catches: pruneOldest ignoring stored drift, reconciling despite opt-out, or replacing instead of decrementing stored bytes/rows
@@ -359,8 +326,7 @@ it('uses and decrements drifted stored counters when reconciliation is disabled'
   `, [driftBytes, driftRows]);
 
   const result = await repository.pruneOldest({
-    olderThan: '1970-01-01T00:00:00.000Z',
-    maxLiveBytes: Number(before.live_bytes) + driftBytes - 1,
+    retentionAgeDays: 7,
     limit: 1,
     reconcileLiveBytes: false,
   });

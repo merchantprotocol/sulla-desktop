@@ -117,7 +117,7 @@ export class AgentTranscriptWakeupQueue {
   private async ingest(threadId: string, work: PendingTranscript): Promise<void> {
     try {
       const result: TranscriptDrainSummary = await this.ingestor.drainThread(threadId, work.logFile);
-      if (result.pausedForDisk || result.pausedForCapacity) {
+      if (result.pausedForDisk) {
         if (!this.disposed && (this.pending.has(threadId) || this.isCurrentGeneration(threadId, work.generation))) {
           this.storagePaused.add(threadId);
           this.schedulePausedRetry(threadId, this.pending.get(threadId) ?? work);

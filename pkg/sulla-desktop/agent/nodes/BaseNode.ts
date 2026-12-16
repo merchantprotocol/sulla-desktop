@@ -20,6 +20,8 @@ import { ModelRecoveryPolicy } from '../languagemodels/ModelRecoveryPolicy';
 import { issueProviderExecutionContext } from '../languagemodels/providerBroker';
 import { classifyLLMFailure, redactLLMFailureMessage } from '../languagemodels/providerRecovery';
 import { modelRouter, type ModelCandidate } from '../languagemodels/modelRouter';
+import { ModelCliQuotaGateService } from '../languagemodels/quota/ModelCliQuotaGateService';
+import type { QuotaGateDecision } from '../languagemodels/quota/QuotaGateTypes';
 import { findVaultFailure, ProviderFailure, VaultUnreachable } from '../languagemodels/failures';
 import { isContainerLifecycleLost } from '../languagemodels/cliFaultRecovery';
 import { VaultUnreachableRecovery } from '../languagemodels/vaultGate';
@@ -589,6 +591,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
    *  still appended in call order). See ToolExecutorContext.parallelToolCalls. */
   protected parallelToolCalls = false;
   private routingCandidates: ModelCandidate[] = [];
+  private readonly quotaGateRouting = new ModelCliQuotaGateService();
 
   constructor(
     id: string,
@@ -608,7 +611,10 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     const runSignal = isAbortSignal(runAbort) ? runAbort : runAbort?.signal;
     return this.loopProviderResolution.run(async({ stage, signal }) => {
       if (workerRoute) {
-        this.routingCandidates = await stage('workerModelRouting.resolveRoute', () => workerModelRouting.resolveRoute(workerRoute, signal));
+        const routeCandidates = await stage('workerModelRouting.resolveRoute', () => workerModelRouting.resolveRoute(workerRoute, signal));
+        const quota = await stage('providerQuotaGate.filterWorkerRoute', () => this.quotaGateRouting.filterCandidates(routeCandidates, state));
+        if (!quota.candidates.length && quota.blocked.length) this.throwQuotaWait(quota.blocked[0], state);
+        this.routingCandidates = quota.candidates;
         const selected = this.routingCandidates[0];
         await stage('workerModelRouting.persistSelection', () => workerModelRouting.persistSelection(state, selected));
         const service = await stage('providerRegistry.getServiceByProvider', () => getServiceByProvider(selected.provider, selected.model, selected.effort));
@@ -616,17 +622,26 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         return service;
       }
       const resolved = await stage('turnProviderResolver.resolve', () => turnProviderResolver.resolve(state));
-      this.routingCandidates = resolved.candidates;
-      await stage('modelDecision.persist', () => this.persistModelDecision(state, resolved.provider));
+      const quota = await stage('providerQuotaGate.filterResolvedRoute', () => this.quotaGateRouting.filterCandidates(resolved.candidates, state));
+      if (!quota.candidates.length && quota.blocked.length) this.throwQuotaWait(quota.blocked[0], state);
+      this.routingCandidates = quota.candidates;
+      const selected = this.routingCandidates[0];
+      const original = resolved.candidates[0];
+      const selectedSame = !!selected && !!original && selected.provider === original.provider && selected.model === original.model && selected.effort === original.effort;
+      const provider = selected && !selectedSame
+        ? await stage('providerRegistry.getServiceByProvider', () => getServiceByProvider(selected.provider, selected.model, selected.effort))
+        : resolved.provider;
+      turnProviderMemo.set(state, provider, this.routingCandidates);
+      await stage('modelDecision.persist', () => this.persistModelDecision(state, provider));
       if ((state.metadata as any).delegatedJobId) {
-        const service = resolved.provider;
-        const provider = service.getProviderId?.();
+        const service = provider;
+        const providerId = service.getProviderId?.();
         const model = service.getModel();
         const effort = service.getEffort?.();
-        const selected = resolved.candidates[0] ?? (provider && model ? { provider, model, ...(effort ? { effort } : {}) } : undefined);
-        if (selected) await stage('workerModelRouting.recordInheritedSelection', () => workerModelRouting.recordInheritedSelection(state, selected));
+        const inheritedSelection = selected ?? (providerId && model ? { provider: providerId, model, ...(effort ? { effort } : {}) } : undefined);
+        if (inheritedSelection) await stage('workerModelRouting.recordInheritedSelection', () => workerModelRouting.recordInheritedSelection(state, inheritedSelection));
       }
-      return resolved.provider;
+      return provider;
     }, runSignal);
   }
 
@@ -1542,6 +1557,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       const candidates = new ModelRecoveryPolicy().candidates(this.routingCandidates, {
         provider: this.llm.getProviderName?.() || 'primary', model: this.llm.getModel?.() || '',
       });
+      const quota = await this.quotaGateRouting.filterCandidates(candidates, state);
+      if (!quota.candidates.length && quota.blocked.length) this.throwQuotaWait(quota.blocked[0], state);
+      const blockedProviders = new Set(quota.blocked.map(decision => decision.providerId.toLowerCase()));
       let lastErr: unknown = err;
       let lastRecovery = classifyLLMFailure(err);
       const recoveryPolicy = new ModelRecoveryPolicy();
@@ -1552,6 +1570,8 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
 
       for (let index = 0; index < candidates.length; index++) {
         const candidate = candidates[index];
+        const gateBlocked = blockedProviders.has(candidate.provider.toLowerCase());
+        if (gateBlocked && index > 0) continue;
         const attemptEpoch = index === 0 ? primaryAttemptEpoch : modelRouter.attemptToken?.(candidate.provider);
         let service: BaseLanguageModel;
         try {
@@ -1566,7 +1586,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         // The primary's initial call happened above. Every fallback candidate starts fresh;
         // its own error (never the preceding provider's) decides whether it gets two retries.
         let recovery = index === 0 ? lastRecovery : undefined;
-        const attempts = index === 0 ? recoveryPolicy.additionalAttempts(recovery!) : 3;
+        const attempts = gateBlocked ? 0 : index === 0 ? recoveryPolicy.additionalAttempts(recovery!) : 3;
 
         for (let attempt = 0; attempt < attempts; attempt++) {
           try {
@@ -1863,6 +1883,15 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
    * Extractors handle speak extraction (voice mode), thinking extraction,
    * and streaming dispatch (text mode). See ChatController + Extractors.
    */
+  private throwQuotaWait(decision: Extract<QuotaGateDecision, { blocked: true }>, state: BaseThreadState): never {
+    const metadata = state.metadata as any;
+    const source = typeof metadata?.source === 'string' ? metadata.source
+      : typeof metadata?.wakeSource === 'string' ? metadata.wakeSource
+        : typeof metadata?.inputSource === 'string' ? metadata.inputSource : undefined;
+    this.quotaGateRouting.logRefusal(decision, source, line => Logging.background.warn(line));
+    throw this.quotaGateRouting.refusal(decision);
+  }
+
   private async callLLMStreaming(
     state: BaseThreadState,
     messages: ChatMessage[],

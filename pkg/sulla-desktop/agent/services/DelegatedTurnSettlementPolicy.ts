@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-export type DelegatedTurnSettlement = 'terminal' | 'child_park' | 'wait_park' | 'remind' | 'auto_park' | 'fail';
+export type DelegatedTurnSettlement = 'terminal' | 'child_park' | 'wait_park' | 'quota_park' | 'remind' | 'auto_park' | 'fail';
 export type TurnEndClassification = 'completed' | 'not_done' | 'blocked';
 /** Classifies only worker-authored final text; tool execution is settled before this is called. */
 export class TurnEndClassifier {
@@ -15,8 +15,10 @@ export class TurnEndClassifier {
 }
 export class DelegatedTurnSettlementPolicy {
   constructor(private readonly classifier = new TurnEndClassifier()) {}
-  decide(input: { returned: boolean; openChildren: number; pendingWait: boolean; reminderSent: boolean; autoParkCount?: number; finalText?: string; schemaContract?: boolean }): DelegatedTurnSettlement {
+  decide(input: { returned: boolean; openChildren: number; pendingWait: boolean; reminderSent: boolean; quotaWait?: boolean; autoParkCount?: number; finalText?: string; schemaContract?: boolean }): DelegatedTurnSettlement {
     if (input.returned) return 'terminal';
+    // A quota wait is a durable external dependency, not missing contract or an empty turn.
+    if (input.quotaWait) return 'quota_park';
     if (input.openChildren > 0) return 'child_park';
     if (input.pendingWait) return 'wait_park';
     const classification = this.classifier.classify(input.finalText ?? '');

@@ -122,7 +122,8 @@ export class LocalVaultBrokerClient {
     this.streamResponseHandler = new BrokerStreamResponseHandler(
       (request, signal, bridgeCallId, onRequestSent) => this.send(
         '/v1/broker/execute-stream', request, signal, this.streamTransport, bridgeCallId, onRequestSent,
-        this.exposesGitHubJobLogRedirect(request) ? 'manual' : undefined,
+        // Keep provider-controlled Location visible to callers; never follow it from the authenticated Vault hop.
+        'manual',
       ),
       (response, request) => this.throwResponse(response, request),
     );
@@ -342,13 +343,6 @@ export class LocalVaultBrokerClient {
       this.observeError(error);
       throw error;
     }
-  }
-
-  /** The GitHub job-log URL returns a signed cross-host URL; surface that redirect to its consumer. */
-  private exposesGitHubJobLogRedirect(request: BrokerExecuteRequest): boolean {
-    if (request.operation !== 'github.api' || request.ref.integrationId !== 'github') return false;
-    const url = new URL(request.url);
-    return url.hostname === 'api.github.com' && /^\/repos\/[^/]+\/[^/]+\/actions\/jobs\/\d+\/logs$/.test(url.pathname);
   }
 
   private observeResponse(response: Response): void {
