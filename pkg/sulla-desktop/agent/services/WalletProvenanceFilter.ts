@@ -45,6 +45,20 @@ export class WalletProvenanceFilter {
     this.registry.markRestored(threadId);
   }
 
+  /**
+   * The wallet-origin pattern as a regex source that Postgres (`~*`) and
+   * JavaScript both accept, for read-side seals over stores that have no
+   * write-time wallet filter (conversation_messages).
+   */
+  static originPatternSource(): string {
+    return WALLET_ORIGIN.source;
+  }
+
+  /** Read-side check: true when a stored value (or any nested value) names the wallet origin. */
+  touchesWallet(value: unknown): boolean {
+    return this.containsWalletOrigin(value);
+  }
+
   getThreadCallIds(threadId: string): string[] {
     return this.registry.ids(threadId);
   }
