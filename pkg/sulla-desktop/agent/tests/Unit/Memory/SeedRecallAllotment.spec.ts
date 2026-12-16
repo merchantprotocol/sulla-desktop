@@ -93,7 +93,7 @@ describe('seed rows keep their own recall allotment', () => {
   it('keeps every seeded environment row after 300 newer live rows', async () => {
     const { store, source } = setup();
     const seeded = Array.from({ length: 5 }, (_, index) => store.add(`seeded environment fact ${ index }`, true));
-    for (let index = 0; index < 300; index++) store.add(`live environment note ${ index }`, false);
+    const liveRecords = Array.from({ length: 300 }, (_, index) => store.add(`live environment note ${ index }`, false));
 
     const snapshot = await source.snapshot(SCOPE);
     const ids = new Set(snapshot.rows.map(row => row.id));
@@ -104,6 +104,11 @@ describe('seed rows keep their own recall allotment', () => {
     expect(environment.installerRows).toBe(5);
     expect(environment.windowed).toBe(true);
     expect(environment.rows.length).toBe(5 + RecallCapacity.LIVE_ROWS_PER_DOMAIN);
+    // The live window is the newest 256 of 300: the 44 oldest are out, the newest is in.
+    expect(ids.has(liveRecords[0].observationId)).toBe(false);
+    expect(ids.has(liveRecords[43].observationId)).toBe(false);
+    expect(ids.has(liveRecords[44].observationId)).toBe(true);
+    expect(ids.has(liveRecords[299].observationId)).toBe(true);
   });
 
   it('archiving one seeded row gives exactly one remove and nothing else', async () => {
