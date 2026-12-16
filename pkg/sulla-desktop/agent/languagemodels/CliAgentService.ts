@@ -206,6 +206,31 @@ function numeric(source: any, ...keys: string[]): number | undefined {
   return undefined;
 }
 
+async function awaitWithAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined, createAbortError: () => Error): Promise<T> {
+  if (!signal) return await promise;
+  if (signal.aborted) {
+    promise.catch(() => {});
+    throw createAbortError();
+  }
+  return await new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      promise.catch(() => {});
+      reject(createAbortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      value => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      error => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 async function recordEngineUsage(providerId: string, usage: any, model: string, durationMs: number): Promise<void> {
   if (!usage || typeof usage !== 'object') return;
   await providerUsage.recordCliUsage(providerId, {
@@ -398,12 +423,13 @@ export class CliAgentService extends BaseLanguageModel {
       : maxPromptBytes ? boundedTranscript(messages, fits) : fullTranscript(messages);
     if (!rawPrompt.trim()) throw new Error(`${ this.spec.name } received no extractable prompt.`);
 
-    const preparedWorkerPrompt = await prepareWorkerTurnPrompt(options.state, rawPrompt);
-    if (options.signal?.aborted) {
+    const abortError = () => {
       const error = new Error(`${ this.spec.name } run aborted`);
       error.name = 'AbortError';
-      throw error;
-    }
+      return error;
+    };
+    const preparedWorkerPrompt = await prepareWorkerTurnPrompt(options.state, rawPrompt);
+    if (options.signal?.aborted) throw abortError();
     let prompt = format(preparedWorkerPrompt.prompt);
     if (maxPromptBytes && Buffer.byteLength(encode(preparedWorkerPrompt.prompt), 'utf8') > maxPromptBytes) {
       const { InfrastructureFailure } = await import('./providerRecovery');
@@ -426,6 +452,18 @@ export class CliAgentService extends BaseLanguageModel {
         try { void ref.dispose() } catch { /* already gone */ }
       }
     };
+    const cleanupMcpResources = () => {
+      try { mcpSession?.revoke() } catch { /* already revoked */ }
+      if (mcpConfigPath) {
+        const configPath = mcpConfigPath;
+        mcpConfigPath = null;
+        try {
+          const stat = fs.statSync(configPath);
+          if (stat.isDirectory()) fs.rmSync(configPath, { recursive: true });
+          else fs.unlinkSync(configPath);
+        } catch { /* already gone */ }
+      }
+    };
     let transportContext: Awaited<ReturnType<NonNullable<typeof transport>['context']>> | null = null;
     let proc: childProcess.ChildProcessWithoutNullStreams;
     const spawnPriority = options.state?.metadata?.isSubAgent === false && messages.at(-1)?.metadata?.source === 'user'
@@ -433,8 +471,10 @@ export class CliAgentService extends BaseLanguageModel {
     const pidFile = newRemotePidFile(`sulla-${ this.spec.id }`);
     try {
       if (mcpSession?.prepareCliLease) {
-        await mcpSession.prepareCliLease();
+        await awaitWithAbort(mcpSession.prepareCliLease(), options.signal, abortError);
       }
+      if (options.signal?.aborted) throw abortError();
+
       if (useContainerTransport && transport && this.spec.containerProvider && this.spec.containerBinary) {
         transportContext = await transport.context({
           provider:          this.spec.containerProvider,
@@ -524,15 +564,8 @@ export class CliAgentService extends BaseLanguageModel {
         }, new ModelCliMemoryWaitActivity(callbacks.onActivity).onMemoryWaitChange);
       }
     } catch (error) {
-      try { mcpSession?.revoke() } catch { /* already revoked */ }
+      cleanupMcpResources();
       disposeAttachments();
-      if (mcpConfigPath) {
-        try {
-          const stat = fs.statSync(mcpConfigPath);
-          if (stat.isDirectory()) fs.rmSync(mcpConfigPath, { recursive: true });
-          else fs.unlinkSync(mcpConfigPath);
-        } catch { /* already gone */ }
-      }
       throw error;
     }
     return await new Promise((resolve, reject) => {
@@ -556,15 +589,8 @@ export class CliAgentService extends BaseLanguageModel {
       const safeToReplay = () => !protocol?.mayHaveExecutedWork?.() && liveness.toolsInFlight === 0 && !unresolvedTool && !(this.spec.avoidReplayAfterTools && (sawToolExecution || text));
 
       const cleanup = () => {
-        try { mcpSession?.revoke() } catch { /* already revoked */ }
+        cleanupMcpResources();
         disposeAttachments();
-        if (mcpConfigPath) {
-          try {
-            const stat = fs.statSync(mcpConfigPath);
-            if (stat.isDirectory()) fs.rmSync(mcpConfigPath, { recursive: true });
-            else fs.unlinkSync(mcpConfigPath);
-          } catch { /* already gone */ }
-        }
         options.signal?.removeEventListener('abort', abort);
         if (watchdog) clearInterval(watchdog);
       };
