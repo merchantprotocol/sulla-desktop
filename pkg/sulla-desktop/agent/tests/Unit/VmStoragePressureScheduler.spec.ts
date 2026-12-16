@@ -4,8 +4,11 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
+import { GuestDataDiskPressureSource } from '../../../main/vmStorageRetention/GuestDataDiskPressureSource';
 import { VmStorageMaintenanceSettings } from '../../../main/vmStorageRetention/VmStorageMaintenanceSettings';
+import { VmStorageMaintenanceSettingReadError, VmStorageMaintenanceSettingsStore } from '../../../main/vmStorageRetention/VmStorageMaintenanceSettingsStore';
 import { VmStoragePressurePolicy, type VmStoragePressureDiskReading } from '../../../main/vmStorageRetention/VmStoragePressurePolicy';
+import type { VmStorageRetentionPassRequest } from '../../../main/vmStorageRetention/VmStorageRetentionRunner';
 import { VmStorageRetentionScheduler, type VmStorageRetentionTimers } from '../../../main/vmStorageRetention/VmStorageRetentionScheduler';
 import { VmStorageMaintenanceDisabledError } from '../../../main/vmStorageRetention/VmStorageRetentionTypes';
 
@@ -151,6 +154,38 @@ it('backs off startup reads and failed passes on the single scheduler timer', as
   await scheduler.stop();
 });
 
+// Story: Jonathon's storage sweep keeps exactly one owner timer: a pass in flight is never doubled by a second wake, and the pass hands the timer on when it ends
+// Asked: 2026-12-15 · Source: hourly storage sweep S7 / epic CI run 49541717111
+// Catches: a settings change mid-pass arming a redundant timer, or a pass made stale by that change ending with no timer armed at all
+it('never arms a second timer while a pass is in flight and re-arms once after a stale pass ends', async() => {
+  const timers = new FakeTimers();
+  const release = deferred<typeof result>();
+  const entered = deferred<void>();
+  let current = settings();
+  let listener!: (value: VmStorageMaintenanceSettings) => void;
+  const runner = { runPass: vi.fn(async() => { entered.resolve(); return release.promise; }) };
+  const scheduler = new VmStorageRetentionScheduler(runner, {
+    read: vi.fn(async() => current),
+    onChange: vi.fn(callback => { listener = callback; return vi.fn(); }),
+  }, logger, 0, 60_000, timers, 0, 1, () => 1_000);
+  const armed = () => timers.pending.filter(timer => !timer.cancelled).length;
+
+  await scheduler.start();
+  timers.take();
+  const scheduled = scheduler.runScheduled();
+  await entered.promise;
+  expect(armed()).toBe(0);
+
+  current = settings({ pressureCooldownMinutes: 2 }); listener(current);
+  expect(armed()).toBe(0);
+
+  release.resolve(result);
+  await scheduled;
+  expect(armed()).toBe(1);
+  await scheduler.stop();
+  expect(armed()).toBe(0);
+});
+
 // Story: Jonathon's maintenance master switch fails closed for real mutations, while an explicit dry-run remains available for safe reporting
 // Asked: 2026-12-14 · Source: hourly storage sweep brief / PR #3919
 // Catches: disabled or unreadable master state allowing mutation, or disabled state unnecessarily blocking a dry-run
@@ -173,5 +208,86 @@ it('denies real work when the master is off, permits dry-run, and fails closed w
   current = settings({ maintenanceEnabled: true });
   guardReadFails = true;
   await expect(scheduler.runNow({ dryRun: false })).rejects.toThrow('synthetic unreadable master');
+  await scheduler.stop();
+});
+
+// Story: Jonathon's VM disk at 80/90/95% makes the one existing maintenance timer run sooner, measured from the real VM data disk
+// Asked: 2026-12-15 · Source: hourly storage sweep acceptance S7 / epic #3893
+// Catches: production scheduler built without a disk source (tiers never escalate), or an unreadable disk inventing a healthy reading
+describe('measured VM data-disk pressure drives the single maintenance timer', () => {
+  const dfOutput = (usedKiB: number, availableKiB: number) => [
+    'Filesystem     1024-blocks      Used Available Capacity Mounted on',
+    `/dev/vdb ${ usedKiB + availableKiB } ${ usedKiB } ${ availableKiB } ${ Math.round(usedKiB / (usedKiB + availableKiB) * 100) }% /mnt/data`,
+  ].join('\n');
+  const KiBPerGiB = 1024 * 1024;
+
+  it('reads the data disk through the guest and reports unknown when df fails or is malformed', async() => {
+    const run = vi.fn(async() => dfOutput(96 * KiBPerGiB, 4 * KiBPerGiB));
+    const source = new GuestDataDiskPressureSource({ run }, () => 7_000);
+    await expect(source.read()).resolves.toEqual({ status: 'measured', totalBytes: 100 * GiB, freeBytes: 4 * GiB, observedAtMs: 7_000 });
+    expect(run).toHaveBeenCalledWith(['df', '-P', '-k', '/mnt/data'], expect.objectContaining({ timeoutMs: expect.any(Number) }));
+
+    run.mockRejectedValueOnce(new Error('synthetic guest unavailable'));
+    await expect(source.read()).resolves.toMatchObject({ status: 'unknown', totalBytes: null, freeBytes: null });
+    run.mockResolvedValueOnce('not df output');
+    await expect(source.read()).resolves.toMatchObject({ status: 'unknown', totalBytes: null, freeBytes: null });
+  });
+
+  const nextArmAfterOnePass = async(usedKiB: number, availableKiB: number) => {
+    const timers = new FakeTimers();
+    const runner = { runPass: vi.fn(async(_settings: VmStorageMaintenanceSettings, _request: VmStorageRetentionPassRequest) => result) };
+    const configured = settings({ pressureSampleIntervalSeconds: 59 * 60 });
+    const source = new GuestDataDiskPressureSource({ run: async() => dfOutput(usedKiB, availableKiB) }, () => 1_000);
+    const scheduler = new VmStorageRetentionScheduler(runner, { read: async() => configured, onChange: () => vi.fn() },
+      logger, 0, 60 * 60_000, timers, 0, 1, () => 1_000, source);
+    await scheduler.start();
+    timers.take();
+    await scheduler.runScheduled();
+    const live = timers.pending.filter(timer => !timer.cancelled);
+    await scheduler.stop();
+    return { live, runner };
+  };
+
+  it('escalates the existing timer to the 95% tier cadence and hands the tier to the pass', async() => {
+    const { live, runner } = await nextArmAfterOnePass(96 * KiBPerGiB, 4 * KiBPerGiB);
+    expect(runner.runPass).toHaveBeenCalledTimes(1);
+    expect(runner.runPass.mock.calls[0][1].pressure).toMatchObject({ status: 'measured', tier: 'tier95' });
+    expect(live).toHaveLength(1);
+    expect(live[0].milliseconds).toBe(15 * 60_000);
+  });
+
+  it('keeps the hourly cadence when the data disk is healthy', async() => {
+    const { live, runner } = await nextArmAfterOnePass(40 * KiBPerGiB, 60 * KiBPerGiB);
+    expect(runner.runPass.mock.calls[0][1].pressure).toMatchObject({ status: 'measured', tier: 'normal' });
+    expect(live).toHaveLength(1);
+    expect(live[0].milliseconds).toBeGreaterThanOrEqual(59 * 60_000);
+  });
+});
+
+// Story: Jonathon turned a cleanup task off; a flaky settings read must never quietly turn it back on with defaults
+// Asked: 2026-12-15 · Source: hourly storage sweep S7 review item (b) / epic #3893
+// Catches: an unreadable non-master setting falling back to its default (enabled) and letting a real pass delete
+it('fails closed when any storage setting cannot be read, so no real pass runs on guessed values', async() => {
+  // risk: irreversible deletion
+  const stored = new Map<string, unknown>([['storage.maintenance.enabled', true], ['storage.dockerPrune.enabled', false]]);
+  let failing: string | undefined = 'storage.dockerPrune.enabled';
+  const store = new VmStorageMaintenanceSettingsStore({
+    get: async(property, fallback) => {
+      if (property === failing) throw new Error('synthetic settings outage');
+      return stored.has(property) ? stored.get(property) : fallback;
+    },
+    set: async() => undefined,
+  });
+  await expect(store.read()).rejects.toBeInstanceOf(VmStorageMaintenanceSettingReadError);
+
+  const runner = { runPass: vi.fn(async() => result) };
+  const scheduler = new VmStorageRetentionScheduler(runner, store, logger, 0, 60_000, new FakeTimers(), 0, 1, () => 1_000);
+  await scheduler.start();
+  await expect(scheduler.runNow({ dryRun: false })).rejects.toBeInstanceOf(VmStorageMaintenanceSettingReadError);
+  await scheduler.runScheduled();
+  expect(runner.runPass).not.toHaveBeenCalled();
+
+  failing = undefined;
+  expect((await store.read()).values.dockerPruneEnabled).toBe(false);
   await scheduler.stop();
 });

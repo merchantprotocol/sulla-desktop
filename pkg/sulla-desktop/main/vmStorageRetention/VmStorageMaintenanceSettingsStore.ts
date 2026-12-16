@@ -24,6 +24,13 @@ export class VmStorageMaintenanceMasterReadError extends Error {
   }
 }
 
+/** Any other storage setting that cannot be read: no pass may run on guessed values. */
+export class VmStorageMaintenanceSettingReadError extends Error {
+  constructor(readonly setting: string) {
+    super(`Unable to read the storage maintenance setting ${ setting }.`);
+    this.name = 'VmStorageMaintenanceSettingReadError';
+  }
+}
 
 /** Reads, validates, writes and announces storage maintenance settings. */
 export class VmStorageMaintenanceSettingsStore {
@@ -38,8 +45,10 @@ export class VmStorageMaintenanceSettingsStore {
       try {
         stored[field] = await this.backend.get(VM_STORAGE_MAINTENANCE_SETTING_KEYS[field], VM_STORAGE_MAINTENANCE_DEFAULTS[field]);
       } catch {
+        // Fail closed: a read error never falls back to defaults, which could re-enable
+        // a task the user turned off. Stored values that are merely invalid still use defaults.
         if (field === 'maintenanceEnabled') throw new VmStorageMaintenanceMasterReadError();
-        stored[field] = undefined; // Unreadable non-master values use defaults; an unreadable master never authorizes work.
+        throw new VmStorageMaintenanceSettingReadError(VM_STORAGE_MAINTENANCE_SETTING_KEYS[field]);
       }
     }
     return VmStorageMaintenanceSettings.fromStored(stored);
