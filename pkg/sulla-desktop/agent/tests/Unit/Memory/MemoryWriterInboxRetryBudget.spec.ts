@@ -257,28 +257,31 @@ describe('memory writer inbox retry budget', { timeout: 60_000 }, () => {
     expect(h.bookmarks.values.size).toBe(0);
   });
 
-  // risk: data accuracy — memory deleted unreviewed during an outage
-  // Story: While the writer keeps failing, a failing thread is returned without using up its attempts, so an outage never parks it
-  // Asked: 2026-12-16 · Source: Jonathon via coding-manager brief for PR #4043
-  // Catches: outage failures counting against a thread until ack() drops it unreviewed
-  it('does not use up a thread\'s attempts or park it while the writer was already failing', async() => {
+  // risk: data accuracy — a poison thread retried forever, or parked too early
+  // Story: A thread whose model run keeps failing uses an attempt on every failure, even while the writer is already failing, and is parked after its budget
+  // Asked: 2026-12-16 · Source: Jonathon via coding-manager brief for PR #4043 (existing "parks after 5" behavior must survive)
+  // Catches: the failed thread being returned uncounted so it is never parked
+  it('counts every failure of the failed thread and parks it once the budget is used', async() => {
     const h = harness();
     h.material.addTurn('victim-thread', 'synthetic: anything');
     h.graph.failNext = 100;
     await h.inbox.notify('victim-thread');
 
+    await h.pass();
+    expect((await row('victim-thread')).attempts).toBe(1);
+    await h.pass();
+    expect((await row('victim-thread')).attempts).toBe(2); // second failure, writer already failing: still counted
+
     for (let i = 0; i < 8; i++) await h.pass();
-    const after = await row('victim-thread');
-    expect(after).not.toBeNull();
-    expect(after.attempts).toBeLessThanOrEqual(1); // only the first failure (writer healthy then) counts
-    expect(h.writer.stats().parked).toBe(0);
-    expect(h.graph.requests.length).toBeGreaterThanOrEqual(5);
+    expect(await row('victim-thread')).toBeNull(); // parked after its attempts
+    expect(h.writer.stats().parked).toBe(1);
+    expect(h.bookmarks.values.size).toBe(0);
   });
 
   // risk: availability — one poison thread stalling a domain forever
   // Story: A thread that can never be reviewed does not starve the newer threads behind it, and is still parked once its budget is used
   // Asked: 2026-12-16 · Source: Jonathon via coding-manager brief for PR #4043 (existing parking behavior must survive)
-  // Catches: the outage rule returning the oldest poison thread uncounted forever, so newer healthy threads never run
+  // Catches: the oldest poison thread being retried forever, so newer healthy threads never run
   it('still reviews healthy threads and parks the poison thread when a poison thread is the oldest', async() => {
     const h = harness();
     h.material.addTurn('poison-first', 'synthetic: POISON-MARKER');
