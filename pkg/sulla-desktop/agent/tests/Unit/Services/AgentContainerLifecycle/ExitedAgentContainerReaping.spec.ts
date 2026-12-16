@@ -1,0 +1,441 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// Exited agent containers are cleaned up: every spawn or wake creates a new
+// sulla-agent-<job>-<task>-<gen> container, and the replaced generations used
+// to stay forever and fill the VM data disk. A full lifecycle pass (real
+// pruner, policy, supersession index, gated remover and git-safety gate) over
+// a fake Docker. The agent checkout and its unpushed commits live in the
+// container's writable layer, so `docker rm -v` would destroy them: a
+// container is only removed when its own git-state receipt proves every repo
+// clean. Unpushed, missing, stale or foreign receipts keep the container.
+
+import { beforeEach, describe, expect, it } from 'vitest';
+
+import { AgentWorkspaceRemovalGate } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
+import { AgentContainerGitSafetyGate } from '@pkg/main/agentContainerPrune/AgentContainerGitSafetyGate';
+import type { AgentContainerInventoryPort } from '@pkg/main/agentContainerPrune/AgentContainerInventory';
+import { AgentContainerLifecyclePolicy } from '@pkg/main/agentContainerPrune/AgentContainerLifecyclePolicy';
+import type { AgentContainerDependencyReclaimerPort, AgentContainerLifecycleSettings } from '@pkg/main/agentContainerPrune/AgentContainerLifecycleTypes';
+import { AgentContainerPruneConfig } from '@pkg/main/agentContainerPrune/AgentContainerPruneConfig';
+import { AgentContainerPruneEligibilityPolicy } from '@pkg/main/agentContainerPrune/AgentContainerPruneEligibilityPolicy';
+import { AgentContainerPruner } from '@pkg/main/agentContainerPrune/AgentContainerPruner';
+import type {
+  AgentContainerInventoryItem,
+  AgentContainerJobState,
+  AgentWorkspaceGitState,
+  AgentWorkspaceGitStateReading,
+  DiskUsageSnapshot,
+} from '@pkg/main/agentContainerPrune/AgentContainerPruneTypes';
+import { AgentContainerRemover } from '@pkg/main/agentContainerPrune/AgentContainerRemover';
+
+const NOW = Date.parse('2026-12-16T12:00:00.000Z');
+const MIN = 60_000;
+const HOUR = 60 * MIN;
+const GB = 1024 ** 3;
+const TOTAL = 100 * GB;
+const RUNNING: AgentContainerJobState = { status: 'found', jobStatus: 'running', taskStatus: 'running' };
+const PARKED: AgentContainerJobState = { status: 'found', jobStatus: 'running', taskStatus: 'parked' };
+const COMPLETED: AgentContainerJobState = { status: 'found', jobStatus: 'completed', taskStatus: 'completed' };
+const FAILED: AgentContainerJobState = { status: 'found', jobStatus: 'failed', taskStatus: 'error' };
+const STOPPED: AgentContainerJobState = { status: 'found', jobStatus: 'stopped', taskStatus: 'stopped' };
+const BLOCKED: AgentContainerJobState = { status: 'found', jobStatus: 'completed', taskStatus: 'blocked' };
+const LOST: AgentContainerJobState = { status: 'found', jobStatus: 'running', taskStatus: 'lost' };
+const SETTINGS: AgentContainerLifecycleSettings = {
+  enabled:                   true,
+  idleRetentionMs:           24 * HOUR,
+  lowDiskTriggerFreeBytes:   10 * GB,
+  lowDiskTargetFreeBytes:    15 * GB,
+  terminalGraceMs:           15 * MIN,
+  recoveryGraceMs:           6 * HOUR,
+  supersededGraceMs:         10 * MIN,
+  lowDiskTriggerUsedPercent: 85,
+};
+
+/** One generation of an agent container, exited `idleMs` ago unless overridden. */
+function generation(id: string, jobId: string, idleMs: number, overrides: Partial<AgentContainerInventoryItem> = {}): AgentContainerInventoryItem {
+  const hash = Buffer.from(jobId).toString('hex').padEnd(32, '0').slice(0, 32);
+  return {
+    id,
+    name:   `sulla-agent-${ jobId }-0-${ id }`,
+    labels: {
+      'com.sulla.workload':    'agent', 'com.sulla.job-id': jobId, 'com.sulla.task-index': '0',
+      'com.sulla.thread-id':   `thread-${ jobId }`, 'com.sulla.launch-kind': 'delegated',
+      'com.sulla.persistence-hash': hash,
+      'com.sulla.subject':     'user-1', 'com.sulla.device-id': 'device-1', 'com.sulla.agent-id': 'sonnet-worker',
+      'com.sulla.workspace-mode': 'container-local-v1', 'com.sulla.capability-jti': `jti-${ id }`,
+    },
+    running:         false,
+    status:          'exited',
+    finishedAtMs:    NOW - idleMs,
+    createdAtMs:     NOW - idleMs - MIN,
+    startedAt:       new Date(NOW - idleMs - MIN).toISOString(),
+    finishedAt:      new Date(NOW - idleMs).toISOString(),
+    sizeRwBytes:     GB,
+    persistenceHash: hash,
+    ...overrides,
+  };
+}
+
+function live(id: string, jobId: string, createdAgoMs: number): AgentContainerInventoryItem {
+  return generation(id, jobId, 0, { running: true, status: 'running', finishedAtMs: null, finishedAt: null, createdAtMs: NOW - createdAgoMs });
+}
+
+/**
+ * Docker + guest stand-in: removing a container frees its writable layer on the VM disk, and
+ * `<conversations>/<hash>/.workspace-git-state.json` holds one receipt per persistence hash (the
+ * last generation of that hash to stop wrote it).
+ */
+class FakeDocker implements AgentContainerInventoryPort {
+  readonly containers = new Map<string, AgentContainerInventoryItem>();
+  readonly jobs = new Map<string, AgentContainerJobState>();
+  readonly receipts = new Map<string, AgentWorkspaceGitStateReading>();
+  readonly removed: string[] = [];
+  readonly reclaimed: string[] = [];
+  freeBytes = 60 * GB;
+  onInspect?: (id: string) => void;
+
+  /** The receipt `container` writes when it stops, with every repo clean unless overridden. */
+  receipt(container: AgentContainerInventoryItem, overrides: Partial<AgentWorkspaceGitState> = {}): this {
+    const hash = container.persistenceHash ?? '';
+    this.receipts.set(hash, {
+      gitState: {
+        version:         1,
+        checkedAt:       container.finishedAtMs ?? NOW,
+        containerName:   container.name,
+        jobId:           container.labels['com.sulla.job-id'] ?? null,
+        taskIndex:       0,
+        persistenceKind: 'delegated',
+        repos:           [{ path: '/workspace/repo', branch: 'feature', head: 'abc123', dirtyFiles: 0, unpushedCommits: 0, upstream: 'origin/feature' }],
+        error:           null,
+        ...overrides,
+      },
+    });
+    return this;
+  }
+
+  /** Adds the container with a clean receipt of its own. */
+  addClean(container: AgentContainerInventoryItem, state?: AgentContainerJobState): this {
+    return this.add(container, state).receipt(container);
+  }
+
+  async readGitStates(hashes: string[]): Promise<Map<string, AgentWorkspaceGitStateReading>> {
+    return new Map(hashes.flatMap(hash => (this.receipts.has(hash) ? [[hash, this.receipts.get(hash)!] as const] : [])));
+  }
+
+  add(container: AgentContainerInventoryItem, state?: AgentContainerJobState): this {
+    this.containers.set(container.id, container);
+    if (state) this.jobs.set(container.labels['com.sulla.job-id'], state);
+    return this;
+  }
+
+  async listAgentContainers(): Promise<AgentContainerInventoryItem[]> {
+    return [...this.containers.values()].filter(item => item.labels['com.sulla.workload'] === 'agent').map(item => ({ ...item }));
+  }
+
+  async inspect(id: string): Promise<AgentContainerInventoryItem> {
+    this.onInspect?.(id);
+    const found = this.containers.get(id);
+    if (!found) throw new Error(`No such container: ${ id }`);
+    return { ...found };
+  }
+
+  async removeStopped(id: string): Promise<void> {
+    const found = this.containers.get(id);
+    if (!found) throw new Error(`No such container: ${ id }`);
+    if (found.running) throw new Error(`cannot remove running container ${ id }`);
+    this.containers.delete(id);
+    this.removed.push(id);
+    this.freeBytes += found.sizeRwBytes ?? 0;
+  }
+
+  snapshot(): DiskUsageSnapshot {
+    const reading = { ok: true as const, reading: { usedPercent: 100 * (1 - this.freeBytes / TOTAL), totalBytes: TOTAL, freeBytes: this.freeBytes } };
+    return { vmData: reading, dockerRoot: reading, macData: { ok: true, reading: { usedPercent: 40, totalBytes: TOTAL, freeBytes: 60 * GB } } };
+  }
+}
+
+const silent = { info: () => {}, warn: () => {}, error: () => {} };
+
+/** Dependency reclaim stand-in: frees `bytesPerContainer` from each stopped container's caches. */
+function reclaimer(docker: FakeDocker, bytesPerContainer: number): AgentContainerDependencyReclaimerPort {
+  return {
+    reclaim: async target => {
+      docker.reclaimed.push(target.containerName);
+      docker.freeBytes += bytesPerContainer;
+      return { bytesFreed: bytesPerContainer, removedPaths: bytesPerContainer ? ['/workspace/repo/node_modules'] : [] };
+    },
+  };
+}
+
+function pruner(
+  docker: FakeDocker,
+  settings: AgentContainerLifecycleSettings = SETTINGS,
+  reclaim?: AgentContainerDependencyReclaimerPort,
+): AgentContainerPruner {
+  const gitSafety = new AgentContainerGitSafetyGate({ directories: docker });
+  const remover = new AgentContainerRemover({ inventory: docker, gate: new AgentWorkspaceRemovalGate(), logger: silent, gitSafety });
+  let held = false;
+  return new AgentContainerPruner({
+    inventory: docker,
+    jobs:      { getTaskState: async jobId => docker.jobs.get(jobId) ?? { status: 'unknown' } },
+    policy:    new AgentContainerPruneEligibilityPolicy(settings.idleRetentionMs),
+    usage:     { read: async() => docker.snapshot() },
+    results:   { read: async() => undefined, save: async() => {} },
+    lock:      { tryAcquire: async() => (held ? false : (held = true)), release: async() => { held = false } },
+    logger:    silent,
+    config:    new AgentContainerPruneConfig(settings.idleRetentionMs, 90),
+    now:       () => NOW,
+    lifecycle: { settings, policy: new AgentContainerLifecyclePolicy(settings), remover, reclaimer: reclaim, concurrency: 2 },
+  });
+}
+
+let docker: FakeDocker;
+beforeEach(() => { docker = new FakeDocker() });
+
+describe('superseded generations are removed only with their own clean receipt', () => {
+  // risk: disk full — a replaced generation whose own receipt proves it clean is never resumed and goes, even though its job is running.
+  // risk: data loss — an older generation whose receipt was overwritten by a newer one may hold the only copy of its work; kept.
+  it('removes a clean replaced generation, keeps one whose receipt belongs to a newer generation', async() => {
+    const g1 = generation('g1', 'agent-job-1', 3 * HOUR);
+    const g2 = generation('g2', 'agent-job-1', 2 * HOUR);
+    docker.add(g1).add(g2).receipt(g2).add(live('g3', 'agent-job-1', HOUR), RUNNING);
+
+    const result = await pruner(docker).runScheduledPass();
+
+    expect(docker.removed).toEqual(['g2']);
+    expect(docker.containers.has('g1')).toBe(true);
+    expect(docker.containers.has('g3')).toBe(true);
+    expect(result.removed.map(item => item.reason)).toEqual(['superseded']);
+    expect(result.skippedCounts['git-state-unknown']).toBe(1);
+  });
+
+  // risk: data loss — chat generations share one hash; the older one's receipt is the newer one's, so its git state is unknown and it stays.
+  it('keeps a replaced chat generation whose receipt was overwritten, and the newest chat container', async() => {
+    const c2 = generation('c2', 'chat-thread_1', 30 * MIN);
+    docker.add(generation('c1', 'chat-thread_1', 5 * HOUR)).addClean(c2);
+
+    const result = await pruner(docker).runScheduledPass();
+
+    expect(docker.removed).toEqual([]);
+    expect(result.skippedCounts['git-state-unknown']).toBe(1);
+    expect(result.skippedCounts['chat-never-removed']).toBe(1);
+  });
+
+  // risk: data loss — a replacement that never started (created) or a generation still in its grace does not unseat the resumable one.
+  it('keeps a generation whose replacement never started, and one inside the superseded grace', async() => {
+    docker
+      .addClean(generation('p1', 'agent-job-2', 2 * HOUR), PARKED)
+      .add(generation('p2', 'agent-job-2', 0, { status: 'created', startedAt: '0001-01-01T00:00:00Z', createdAtMs: NOW - MIN, finishedAtMs: NOW - MIN }))
+      .addClean(generation('q1', 'agent-job-3', 5 * MIN))
+      .add(live('q2', 'agent-job-3', MIN), RUNNING);
+
+    const result = await pruner(docker).runScheduledPass();
+
+    expect(docker.removed).toEqual([]);
+    expect(result.skippedCounts['superseded-grace-not-met']).toBe(1);
+  });
+
+  // risk: data loss — a "newer" generation of a different subject/device/agent/org is not the same agent; recovery would still resume the older one.
+  it.each([
+    ['subject', { 'com.sulla.subject': 'user-2' }],
+    ['device', { 'com.sulla.device-id': 'device-2' }],
+    ['agent', { 'com.sulla.agent-id': 'opus-worker' }],
+    ['org', { 'com.sulla.org-id': 'org-2' }],
+    ['legacy workspace mode', { 'com.sulla.workspace-mode': 'legacy' }],
+    ['missing capability jti', { 'com.sulla.capability-jti': '' }],
+  ])('does not treat a newer generation with a different %s as a replacement', async(_label, labels) => {
+    const old = generation('old', 'agent-job-4', 2 * HOUR);
+    const newer = live('new', 'agent-job-4', HOUR);
+    docker.addClean(old, PARKED).add({ ...newer, labels: { ...newer.labels, ...labels } });
+
+    const result = await pruner(docker).runScheduledPass();
+
+    expect(docker.removed).toEqual([]);
+    expect(result.skippedCounts['parked-timer-not-met']).toBe(1);
+  });
+
+  // risk: data loss — the index is built at pass start; if the replacement is gone by removal time, the older one is no longer superseded.
+  it('re-checks under the gate that the replacing generation still exists', async() => {
+    docker.addClean(generation('old', 'agent-job-5', 2 * HOUR)).add(live('new', 'agent-job-5', HOUR), RUNNING);
+    docker.onInspect = id => { if (id === 'old') docker.containers.delete('new') };
+
+    const result = await pruner(docker).runScheduledPass();
+
+    expect(docker.removed).toEqual([]);
+    expect(docker.containers.has('old')).toBe(true);
+    expect(result.skippedCounts['recheck-not-removable']).toBe(1);
+  });
+});
+
+describe('terminal jobs wait their grace, then need a clean receipt', () => {
+  // risk: disk full — a completed job never wakes again; with a clean receipt its container goes after 15 min, not 24 h.
+  it('removes a clean completed job container idle 16 min and keeps one idle 5 min', async() => {
+    docker.addClean(generation('old', 'agent-job-old', 16 * MIN), COMPLETED).addClean(generation('young', 'agent-job-young', 5 * MIN), COMPLETED);
+
+    await pruner(docker).runScheduledPass();
+
+    expect(docker.removed).toEqual(['old']);
+    expect(docker.containers.has('young')).toBe(true);
+  });
+
+  // risk: data loss — blocked, failed, lost and stopped tasks are recovery sources: kept for 6 h so a human can act, then only removed when clean.
+  it.each([['blocked', BLOCKED], ['failed', FAILED], ['lost', LOST], ['stopped', STOPPED]] as const)(
+    'keeps a %s task container idle 5 h and removes a clean one idle 7 h', async(_label, state) => {
+      docker.addClean(generation('old', 'agent-job-old', 7 * HOUR), state).addClean(generation('young', 'agent-job-young', 5 * HOUR), state);
+
+      await pruner(docker).runScheduledPass();
+
+      expect(docker.removed).toEqual(['old']);
+      expect(docker.containers.has('young')).toBe(true);
+    });
+
+  // risk: data loss — a parked task can still wake into its retained workspace, so it keeps the full idle retention on the timer.
+  it('keeps a parked container idle 2 h when the disk is fine', async() => {
+    docker.addClean(generation('pk', 'agent-job-pk', 2 * HOUR), PARKED);
+
+    const result = await pruner(docker).runScheduledPass();
+
+    expect(docker.removed).toEqual([]);
+    expect(result.skippedCounts['parked-timer-not-met']).toBe(1);
+  });
+});
+
+describe('git safety gate keeps any container whose work is not proven pushed', () => {
+  // risk: data loss — unpushed commits or dirty files in the writable layer would be destroyed by docker rm -v.
+  it.each([
+    ['unpushed commits', { unpushedCommits: 2, dirtyFiles: 0 }],
+    ['dirty files', { unpushedCommits: 0, dirtyFiles: 3 }],
+  ])('keeps a completed job container with %s', async(_label, counts) => {
+    const container = generation('w', 'agent-job-w', 2 * HOUR);
+    docker.add(container, COMPLETED).receipt(container, {
+      repos: [
+        { path: '/workspace/clean', branch: 'main', head: 'a', dirtyFiles: 0, unpushedCommits: 0, upstream: 'origin/main' },
+        { path: '/workspace/repo', branch: 'feature', head: 'b', upstream: 'origin/feature', ...counts },
+      ],
+    });
+
+    const result = await pruner(docker).runScheduledPass();
+
+    expect(docker.removed).toEqual([]);
+    expect(result.skippedCounts['unpushed-work']).toBe(1);
+  });
+
+  // risk: data loss — no proof is not proof: a missing, failed, stale or foreign receipt counts as unknown and keeps the container.
+  it.each([
+    ['no receipt', (_docker: FakeDocker, _c: AgentContainerInventoryItem) => {}],
+    ['a receipt the recorder failed to write', (d: FakeDocker, c: AgentContainerInventoryItem) => { d.receipt(c, { error: 'git timed out', repos: [] }) }],
+    ['an unreadable receipt', (d: FakeDocker, c: AgentContainerInventoryItem) => { d.receipts.set(c.persistenceHash!, { gitState: null, gitStateError: 'receipt unreadable' }) }],
+    ['a receipt from before this run started', (d: FakeDocker, c: AgentContainerInventoryItem) => { d.receipt(c, { checkedAt: Date.parse(c.startedAt!) - MIN }) }],
+    ['a receipt written by another container', (d: FakeDocker, c: AgentContainerInventoryItem) => { d.receipt(c, { containerName: 'sulla-agent-agent-job-w-0-other' }) }],
+  ])('keeps a completed job container with %s', async(_label, arrange) => {
+    const container = generation('w', 'agent-job-w', 2 * HOUR);
+    docker.add(container, COMPLETED);
+    arrange(docker, container);
+
+    const result = await pruner(docker).runScheduledPass();
+
+    expect(docker.removed).toEqual([]);
+    expect(result.skippedCounts['git-state-unknown']).toBe(1);
+  });
+
+  // risk: data loss — a receipt read that throws (guest unreachable) must not be read as clean.
+  it('keeps the container when the receipt read fails', async() => {
+    docker.addClean(generation('w', 'agent-job-w', 2 * HOUR), COMPLETED);
+    docker.readGitStates = async() => { throw new Error('guest unreachable') };
+
+    const result = await pruner(docker).runScheduledPass();
+
+    expect(docker.removed).toEqual([]);
+    expect(result.skippedCounts['git-state-unknown']).toBe(1);
+  });
+
+  // risk: data loss — a remover wired without a git-safety check (any legacy caller) keeps everything instead of deleting blind.
+  it('keeps every container when the remover has no git-safety check', async() => {
+    docker.addClean(generation('w', 'agent-job-w', 2 * HOUR), COMPLETED);
+    const remover = new AgentContainerRemover({ inventory: docker, gate: new AgentWorkspaceRemovalGate(), logger: silent });
+
+    const outcome = await remover.remove({ container: docker.containers.get('w')!, reason: 'finished', stillRemovable: async() => true });
+
+    expect(outcome).toEqual({ status: 'skipped', reason: 'git-state-unknown' });
+    expect(docker.containers.has('w')).toBe(true);
+  });
+});
+
+describe('never removed', () => {
+  // risk: data loss — a running container and the only container of a running job are kept even on a full disk.
+  it('keeps a running container and the exited container of a running job, even at 97% used', async() => {
+    docker.freeBytes = 3 * GB;
+    docker.add(live('run', 'agent-job-run', HOUR), RUNNING).add(generation('solo', 'agent-job-solo', 30 * HOUR), RUNNING);
+
+    const result = await pruner(docker).runScheduledPass();
+
+    expect(docker.removed).toEqual([]);
+    expect(result.skippedCounts['container-running']).toBe(1);
+    expect(result.skippedCounts['task-not-terminal']).toBe(1);
+  });
+
+  // risk: deleting someone else's container — no agent label or no sulla-agent- name is never touched, even superseded-looking.
+  it('keeps containers without the agent label or the sulla-agent- name', async() => {
+    docker.freeBytes = 3 * GB;
+    const base = generation('x1', 'agent-job-x', 30 * HOUR);
+    docker
+      .add({ ...base, id: 'nolabel', labels: { ...base.labels, 'com.sulla.workload': 'service' } }, COMPLETED)
+      .add({ ...base, id: 'badname', name: 'sulla_postgres' }, COMPLETED)
+      .add(live('x2', 'agent-job-x', MIN));
+
+    await pruner(docker).runScheduledPass();
+
+    expect(docker.removed).toEqual([]);
+    expect(docker.containers.has('nolabel')).toBe(true);
+    expect(docker.containers.has('badname')).toBe(true);
+  });
+});
+
+describe('disk pressure removes the oldest clean parked containers first', () => {
+  // risk: disk full — at 88% used (still 12 GB free, above the 10 GB trigger) clean parked containers go oldest first until under 85%.
+  it('enters low-disk mode at 85% used and stops once usage is back under it', async() => {
+    docker.freeBytes = 12 * GB;
+    docker
+      .addClean(generation('pa', 'agent-job-pa', 1 * HOUR, { sizeRwBytes: 2 * GB }), PARKED)
+      .addClean(generation('pb', 'agent-job-pb', 3 * HOUR, { sizeRwBytes: 2 * GB }), PARKED)
+      .addClean(generation('pc', 'agent-job-pc', 2 * HOUR, { sizeRwBytes: 2 * GB }), PARKED);
+    docker.jobs.set('agent-job-pa', PARKED).set('agent-job-pb', PARKED).set('agent-job-pc', PARKED);
+
+    const result = await pruner(docker).runScheduledPass();
+
+    // 88% -> pb (3 h) 86% -> pc (2 h) 84% < 85%: stop before pa.
+    expect(docker.removed).toEqual(['pb', 'pc']);
+    expect(docker.containers.has('pa')).toBe(true);
+    expect(result.removed.map(item => item.reason)).toEqual(['low-disk', 'low-disk']);
+  });
+
+  // risk: disk full — without a used-percent trigger the same 88% disk removes nothing parked (the old gap).
+  it('leaves parked containers alone at 88% used when no percent trigger is configured', async() => {
+    docker.freeBytes = 12 * GB;
+    docker.add(generation('pa', 'agent-job-pa', 3 * HOUR), PARKED);
+
+    await pruner(docker, { ...SETTINGS, lowDiskTriggerUsedPercent: undefined }).runScheduledPass();
+
+    expect(docker.removed).toEqual([]);
+  });
+
+  // risk: data loss — under pressure a parked container without clean proof is never removed; only its rebuildable caches are reclaimed,
+  // and the pass still finishes when the space is held by non-agent data.
+  it('never removes unproven parked containers at 97% used, reclaims their caches and finishes', async() => {
+    docker.freeBytes = 3 * GB;
+    const unpushed = generation('pu', 'agent-job-pu', 30 * HOUR);
+    docker
+      .add(unpushed, PARKED).receipt(unpushed, { repos: [{ path: '/workspace/repo', branch: 'wip', head: 'c', dirtyFiles: 0, unpushedCommits: 4, upstream: null }] })
+      .add(generation('pn', 'agent-job-pn', 40 * HOUR), PARKED);
+
+    const result = await pruner(docker, SETTINGS, reclaimer(docker, 0)).runScheduledPass();
+
+    expect(docker.removed).toEqual([]);
+    expect(docker.reclaimed.sort()).toEqual([unpushed.name, generation('pn', 'agent-job-pn', 0).name].sort());
+    expect(result.status).toBe('completed');
+    expect(result.skippedCounts['unpushed-work']).toBe(1);
+    expect(result.skippedCounts['git-state-unknown']).toBe(1);
+  });
+});
