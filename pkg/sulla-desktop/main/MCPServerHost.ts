@@ -147,7 +147,7 @@ export class MCPServerHost {
     if (!this.port) throw new Error(`${ LOG } cannot register session: server not started`);
     const runtime = binding ?? currentAgentContainerRuntime();
     const leases = runtime && agentContainerRuntimeRegistry.sessionLeases(runtime);
-    const id = this.sessions.register(state, ttlMs, this.containerExecutionContext(state, ttlMs, runtime), transportVersion ?? leases?.transportVersion);
+    const id = this.sessions.register(state, ttlMs, this.containerExecutionContext(state, ttlMs, binding), transportVersion ?? leases?.transportVersion);
 
     return {
       id,
@@ -188,7 +188,7 @@ export class MCPServerHost {
     const version = runtime && (this.sessions.hasLauncherOwner(id)
       ? agentContainerRuntimeRegistry.launcherTransportVersion(runtime, id)
       : agentContainerRuntimeRegistry.sessionLeases(runtime)?.transportVersion);
-    return this.sessions.rebind(id, state, ttlMs, this.containerExecutionContext(state, effectiveTtl, runtime), version);
+    return this.sessions.rebind(id, state, ttlMs, this.containerExecutionContext(state, effectiveTtl, binding), version);
   }
 
   /** Bind CLI calls to the same live graph as their provider MCP session. */

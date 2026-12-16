@@ -32,6 +32,7 @@ describe('worker runtime-restart input identity', () => {
     const service = Object.create(BackendGraphWebSocketService.prototype) as any;
     service.recoveryAbort = new AbortController();
     service.dispatchedRuns = new Set<Promise<unknown>>();
+    service.activeAborts = new Map();
     service.restartResumeCheckin = vi.fn(async() => null);
     service.dispatchToAgent = vi.fn(async() => 'accepted');
 

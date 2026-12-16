@@ -70,6 +70,7 @@ import { ConversationLoggerModelCliLifecycleTraceWriter, ModelCliErrorDiagnostic
 import { SuspendAwareClockFactory } from '../services/SuspendAwareClock';
 import { providerBridgeActivity } from '../../vault-broker/ProviderBridgeActivity';
 import { currentAgentContainerRuntime } from '../services/AgentContainerRuntimeRegistry';
+import { agentContainerOwnershipGuard } from '../services/AgentContainerOwnership';
 import paths from '@pkg/utils/paths';
 
 const log = Logging.background;
@@ -954,6 +955,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     const handoffFault = <E extends Error>(error: E): E => turn.handedOff && isCliFault(error) ? markSullaInternalFault(error) : error;
     const existingSession = retryWithoutSession ? undefined : await this.getSession(convId);
     markPhase('session');
+    agentContainerOwnershipGuard.assertOwns(options.state, currentAgentContainerRuntime());
     const transport = getProviderExecutionTransport();
     const initialTransportContext = await transport.context({
       provider:          'claude-code',
