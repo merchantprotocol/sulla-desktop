@@ -169,3 +169,43 @@ it('cancels a debounced save before deleting', async() => {
   expect(vi.mocked(ipcRenderer.invoke).mock.calls.filter(([channel]) => channel === 'chat-messages:delete')).toHaveLength(1);
   vi.useRealTimers();
 });
+
+it('refuses 150+ overflow payloads without O(M^2) stringification or re-reading the written cache', () => {
+  const target = new EventTarget();
+  const statuses = vi.fn();
+  target.addEventListener('chat:status', statuses);
+  const notice = new ChatStatusOutboxLossNotice(target);
+  const id = asThreadId('overflow-many');
+  const persister = new LocalStoragePersister(undefined, notice);
+
+  const count = 300;
+  const messages = Array.from({ length: count }, (_, index) => ({
+    id: asMessageId(`m_${ index }`),
+    kind: 'user',
+    createdAt: index + 1,
+    text: `${ index }:${ 'y'.repeat(10_000) }`,
+  } as any));
+
+  const getItemSpy = vi.spyOn(Storage.prototype, 'getItem');
+  const startedAt = performance.now();
+  try {
+    persister.saveDelta({
+      state: deltaState(id),
+      cacheState: deltaState(id, messages.slice(-60)),
+      messages,
+      removedMessageIds: [],
+    }, vi.fn());
+    const elapsedMs = performance.now() - startedAt;
+    // saveDelta must not re-read chat:thread:<id> after writeCappedCache succeeded.
+    const threadCacheReads = getItemSpy.mock.calls.filter(([key]) => key === `chat:thread:${ id }`);
+    expect(threadCacheReads).toHaveLength(0);
+
+    const restored = persister.readOutbox(id);
+    expect(restored.messages.map(m => m.id)).toContain('m_0');
+    expect(restored.messages.map(m => m.id)).not.toContain(`m_${ count - 61 }`);
+    expect(statuses).toHaveBeenCalledOnce();
+    expect(elapsedMs).toBeLessThan(250);
+  } finally {
+    getItemSpy.mockRestore();
+  }
+});

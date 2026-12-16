@@ -1484,11 +1484,13 @@ function handleTransferData(ctx: DispatchContext, agentId: string, _threadId: st
     ctx.stopReason.value = reason;
     ctx.registry.setLoading(agentId, false);
 
-    // Mark all open thinking bubbles as completed so the helix/timer stops
+    // Mark all open thinking and streaming bubbles as completed so the helix/timer/cursor stops
     for (let i = ctx.messages.length - 1; i >= 0; i--) {
       const m = ctx.messages[i];
-      if (m.kind === 'thinking' && m.role === 'assistant' && !(m as any)._completed) {
-        console.log(`[ThinkingTrace] CLOSED thinking bubble id=${ m.id } reason=${ event } (channel=${ agentId }, bubbleThreadId=${ m.threadId })`);
+      if ((m.kind === 'thinking' || m.kind === 'streaming') && m.role === 'assistant' && !(m as any)._completed) {
+        if (m.kind === 'thinking') {
+          console.log(`[ThinkingTrace] CLOSED thinking bubble id=${ m.id } reason=${ event } (channel=${ agentId }, bubbleThreadId=${ m.threadId })`);
+        }
         (ctx.messages[i] as any)._completed = true;
       }
     }

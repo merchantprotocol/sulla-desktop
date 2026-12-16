@@ -228,9 +228,12 @@ export class PersonaAdapter {
     this.stopWatchers.push(
       watch(() => this.ci.graphRunning.value, (running, previous) => {
         this.syncRunState(running);
-        // Only transient streaming/thinking projections depend on run state.
+        // Only uncompleted streaming/thinking projections depend on run state.
         for (const message of this.ci.messages.value) {
-          if (message.kind === 'streaming' || message.kind === 'thinking') this.lastRawSignature.delete(message.id);
+          if ((message.kind === 'streaming' || message.kind === 'thinking')
+              && (message as { _completed?: boolean })._completed !== true) {
+            this.lastRawSignature.delete(message.id);
+          }
         }
         this.messageSyncScheduler.flush();
         // graphRunning starts false in each renderer, so its immediate value
@@ -871,10 +874,17 @@ export class PersonaAdapter {
         this.seen.add(b.id);
         const existingId = existing?.id ?? mapped.id;
         const update = this.keepResolution(existing, this.keepCreatedAt(b.id, existing, mapped));
+        if (existing) {
+          const nextMessage = { ...existing, ...update, id: existingId } as Message;
+          if (this.sameProjectedMessage(existing, nextMessage)) {
+            if (existingIndex !== undefined) indexById.set(mapped.id, existingIndex);
+            continue;
+          }
+        }
         this.controller.updateMessage(existingId, { ...update, id: existingId } as Partial<Message>, existingIndex);
         if (existingIndex !== undefined) {
           transcript = this.controller.thread.value.messages;
-          this.indexProducerRows(transcript, indexByProducer, indexByProducerAttempt);
+          this.updateProducerRowIndex(existing, transcript[existingIndex], existingIndex, indexByProducer, indexByProducerAttempt);
           indexById.set(mapped.id, existingIndex);
         }
       } else {
@@ -997,12 +1007,59 @@ export class PersonaAdapter {
     };
   }
 
+  private sameProjectedMessage(left: Message, right: Message): boolean {
+    return this.sameProjectedValue(left, right);
+  }
+
+  private sameProjectedValue(left: unknown, right: unknown): boolean {
+    if (Object.is(left, right)) return true;
+    if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') return false;
+    if (Array.isArray(left) || Array.isArray(right)) {
+      if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+      return left.every((value, index) => this.sameProjectedValue(value, right[index]));
+    }
+    const leftRecord = left as Record<string, unknown>;
+    const rightRecord = right as Record<string, unknown>;
+    for (const key of Object.keys(leftRecord)) {
+      const leftValue = leftRecord[key];
+      const rightValue = rightRecord[key];
+      if (leftValue === undefined && rightValue === undefined) continue;
+      if (!this.sameProjectedValue(leftValue, rightValue)) return false;
+    }
+    for (const key of Object.keys(rightRecord)) {
+      if (Object.hasOwn(leftRecord, key)) continue;
+      if (rightRecord[key] !== undefined) return false;
+    }
+    return true;
+  }
+
   private producerKey(producer: ProducerIdentity): string {
-    return JSON.stringify([producer.replyId, producer.segment]);
+    return `${ producer.replyId }\0${ producer.segment }`;
   }
 
   private producerAttemptKey(producer: ProducerIdentity): string {
-    return JSON.stringify([producer.producerKind, producer.runId, producer.replyId, producer.attempt, producer.streamId, producer.segment]);
+    return `${ producer.producerKind }\0${ producer.runId }\0${ producer.replyId }\0${ producer.attempt }\0${ producer.streamId }\0${ producer.segment }`;
+  }
+
+  private updateProducerRowIndex(
+    previous: Message | undefined,
+    updated: Message | undefined,
+    index: number,
+    indexByProducer: Map<string, number>,
+    indexByProducerAttempt: Map<string, number>,
+  ): void {
+    if (previous?.producer) {
+      const previousAttemptKey = this.producerAttemptKey(previous.producer);
+      if (indexByProducerAttempt.get(previousAttemptKey) === index) indexByProducerAttempt.delete(previousAttemptKey);
+      if (previous.superseded !== true) {
+        const previousKey = this.producerKey(previous.producer);
+        if (indexByProducer.get(previousKey) === index) indexByProducer.delete(previousKey);
+      }
+    }
+    if (updated?.producer) {
+      indexByProducerAttempt.set(this.producerAttemptKey(updated.producer), index);
+      if (updated.superseded !== true) indexByProducer.set(this.producerKey(updated.producer), index);
+    }
   }
 
   private indexProducerRows(

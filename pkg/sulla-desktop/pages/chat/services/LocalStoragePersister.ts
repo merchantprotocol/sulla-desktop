@@ -223,9 +223,10 @@ export class LocalStoragePersister implements ThreadPersister {
     this.pendingSaves.set(threadId, pending);
 
     // Settings placeholders are not a restorable cache entry.
+    let writtenTail: Message[] | null = null;
     if (!delta.cacheState.settingsPatch) {
       try {
-        this.writeCappedCache(delta.cacheState);
+        writtenTail = this.writeCappedCache(delta.cacheState);
         this.touchIndex(threadId);
       } catch {
         // The durable delta must still be sent if the browser cache is unavailable.
@@ -233,7 +234,9 @@ export class LocalStoragePersister implements ThreadPersister {
       }
     }
     if (!delta.cacheState.settingsPatch) {
-      const cachedMessages = this.readCachedMessages(threadId);
+      const cachedMessages = writtenTail
+        ? new Map(writtenTail.map(message => [String(message.id), message]))
+        : this.readCachedMessages(threadId);
       for (const id of messageIds) {
         const pendingMessage = pending.messages.get(id);
         const cachedMessage = cachedMessages.get(id);
@@ -503,44 +506,49 @@ export class LocalStoragePersister implements ThreadPersister {
   }
 
   /** Cap the in-memory tail before the only complete cache serialization. */
-  private writeCappedCache(input: ThreadState): void {
-    const state = this.boundCacheState(input);
-    const originalMessages = state.thread.messages;
-    const metadata = { ...state, thread: { ...state.thread, messages: [] } };
-    const metadataUnits = JSON.stringify(metadata).length;
+  private writeCappedCache(input: ThreadState): Message[] | null {
+    const allMessages = Array.isArray(input.thread?.messages) ? input.thread.messages : [];
+    const windowed = allMessages.slice(-CACHE_TAIL_MESSAGES);
+    const baseMetadata = { ...input, thread: { ...input.thread, messages: [] } };
+    const metadataUnits = JSON.stringify({
+      ...baseMetadata,
+      [CACHE_TAIL_MARKER]: true,
+      partialHistory: true,
+    }).length;
     const budget = Math.max(0, MAX_THREAD_CACHE_UNITS - metadataUnits - 4);
-    const tail: unknown[] = [];
+    const tail: Message[] = [];
     let units = 0;
-    for (let i = originalMessages.length - 1; i >= 0; i--) {
-      const message = originalMessages[i];
+    for (let i = windowed.length - 1; i >= 0; i--) {
+      const message = windowed[i];
       const messageUnits = JSON.stringify(message).length;
       if (tail.length > 0 && units + messageUnits > budget) break;
       tail.unshift(message);
       units += messageUnits + (tail.length > 1 ? 1 : 0);
     }
-    const partial = state.partialHistory === true || tail.length < originalMessages.length;
+    const partial = input.partialHistory === true || tail.length < allMessages.length;
     let cacheJson = JSON.stringify({
-      ...metadata,
+      ...baseMetadata,
       ...(partial ? { [CACHE_TAIL_MARKER]: true, partialHistory: true } : {}),
-      thread: { ...metadata.thread, messages: tail },
+      thread: { ...baseMetadata.thread, messages: tail },
     });
     while (cacheJson.length > MAX_THREAD_CACHE_UNITS && tail.length > 1) {
       tail.shift();
       cacheJson = JSON.stringify({
-        ...metadata,
+        ...baseMetadata,
         [CACHE_TAIL_MARKER]: true,
         partialHistory: true,
-        thread: { ...metadata.thread, messages: tail },
+        thread: { ...baseMetadata.thread, messages: tail },
       });
     }
     if (cacheJson.length > MAX_THREAD_CACHE_UNITS) {
-      console.warn(`[LocalStoragePersister] threadId=${ state.thread.id } newest message exceeds cache cap; relying on DB`);
-      return;
+      console.warn(`[LocalStoragePersister] threadId=${ input.thread.id } newest message exceeds cache cap; relying on DB`);
+      return null;
     }
-    this.setItemWithEviction(KEY(state.thread.id), cacheJson, state.thread.id);
-    if (partial && state.partialHistory !== true) {
-      console.info(`[LocalStoragePersister] threadId=${ state.thread.id } cache capped to ${ tail.length } messages`);
+    const wrote = this.setItemWithEviction(KEY(input.thread.id), cacheJson, input.thread.id);
+    if (partial && input.partialHistory !== true) {
+      console.info(`[LocalStoragePersister] threadId=${ input.thread.id } cache capped to ${ tail.length } messages`);
     }
+    return wrote ? tail : null;
   }
 
   private touchIndex(threadId: ThreadId): void {
@@ -650,10 +658,10 @@ export class LocalStoragePersister implements ThreadPersister {
    * The durable copy lives in Postgres (chat-messages:save via IPC), so evicting
    * a localStorage blob only costs a DB round-trip on next load, never data.
    */
-  private setItemWithEviction(key: string, value: string, keepId: ThreadId): void {
+  private setItemWithEviction(key: string, value: string, keepId: ThreadId): boolean {
     try {
       localStorage.setItem(key, value);
-      return;
+      return true;
     } catch (e) {
       if (!isQuotaError(e)) throw e;
     }
@@ -675,7 +683,7 @@ export class LocalStoragePersister implements ThreadPersister {
         const evicted = new Set(evictedIds);
         const survivors = this.readIndex().filter(id => !evicted.has(id));
         try { localStorage.setItem(INDEX_KEY, JSON.stringify(survivors)); } catch { /* index write best-effort */ }
-        return;
+        return true;
       } catch (e) {
         if (!isQuotaError(e)) throw e;
         // still full — keep evicting
@@ -684,6 +692,7 @@ export class LocalStoragePersister implements ThreadPersister {
     // Couldn't fit even after evicting everything else; give up on localStorage.
     // The DB backup below still persists this thread.
     console.warn('[LocalStoragePersister] localStorage still full after evicting all other threads — relying on DB backup');
+    return false;
   }
 
   private readIndex(): ThreadId[] {
@@ -724,6 +733,7 @@ export class LocalStoragePersister implements ThreadPersister {
   }
 
   private sameMessagePayload(left: Message, right: Message): boolean {
+    if (left === right) return true;
     try { return JSON.stringify(left) === JSON.stringify(right); }
     catch { return left === right; }
   }
@@ -756,6 +766,20 @@ export class LocalStoragePersister implements ThreadPersister {
           ...messageIds.filter(messageId => messages[messageId] && !accepted.has(messageId)).reverse(),
           ...messageIds.filter(messageId => messages[messageId] && accepted.has(messageId)).reverse(),
         ];
+        let remainingLength = serialized.length;
+        let remainingPayloadCount = Object.keys(messages).length;
+        while (remainingLength > MAX_THREAD_OUTBOX_UNITS && candidates.length > 0) {
+          const refused = candidates.shift()!;
+          const payloadJson = JSON.stringify(messages[refused]);
+          const entryUnits = payloadJson === undefined
+            ? 0
+            : JSON.stringify(refused).length + 1 + payloadJson.length + (remainingPayloadCount > 1 ? 1 : 0);
+          delete messages[refused];
+          if (remainingPayloadCount > 0) remainingPayloadCount--;
+          refusedIds.push(refused);
+          remainingLength -= entryUnits;
+        }
+        serialized = serialize();
         while (serialized.length > MAX_THREAD_OUTBOX_UNITS && candidates.length > 0) {
           const refused = candidates.shift()!;
           delete messages[refused];
@@ -767,18 +791,53 @@ export class LocalStoragePersister implements ThreadPersister {
       // A pathological number of pending ids can also exceed the origin quota.
       // Retain the oldest unacked ids and make the loss of newer overflow loud.
       const droppedIds: string[] = [];
-      while (serialized.length > MAX_THREAD_OUTBOX_UNITS && messageIds.length > 0) {
-        const dropped = messageIds.pop()!;
-        delete messageVersions[dropped];
-        delete messages[dropped];
-        droppedIds.push(dropped);
+      if (serialized.length > MAX_THREAD_OUTBOX_UNITS && messageIds.length > 0) {
+        let remainingLength = serialized.length;
+        while (remainingLength > MAX_THREAD_OUTBOX_UNITS && messageIds.length > 0) {
+          const dropped = messageIds.pop()!;
+          let removedUnits = JSON.stringify(dropped).length + (messageIds.length > 0 ? 1 : 0);
+          if (Object.hasOwn(messageVersions, dropped)) {
+            const versionJson = JSON.stringify(messageVersions[dropped]);
+            if (versionJson !== undefined) removedUnits += JSON.stringify(dropped).length + 1 + versionJson.length;
+            delete messageVersions[dropped];
+          }
+          if (Object.hasOwn(messages, dropped)) {
+            const msgJson = JSON.stringify(messages[dropped]);
+            if (msgJson !== undefined) removedUnits += JSON.stringify(dropped).length + 1 + msgJson.length;
+            delete messages[dropped];
+          }
+          droppedIds.push(dropped);
+          remainingLength -= removedUnits;
+        }
         serialized = serialize();
+        while (serialized.length > MAX_THREAD_OUTBOX_UNITS && messageIds.length > 0) {
+          const dropped = messageIds.pop()!;
+          delete messageVersions[dropped];
+          delete messages[dropped];
+          droppedIds.push(dropped);
+          serialized = serialize();
+        }
       }
-      while (serialized.length > MAX_THREAD_OUTBOX_UNITS && removedMessageIds.length > 0) {
-        const dropped = removedMessageIds.pop()!;
-        delete removalVersions[dropped];
-        droppedIds.push(dropped);
+      if (serialized.length > MAX_THREAD_OUTBOX_UNITS && removedMessageIds.length > 0) {
+        let remainingLength = serialized.length;
+        while (remainingLength > MAX_THREAD_OUTBOX_UNITS && removedMessageIds.length > 0) {
+          const dropped = removedMessageIds.pop()!;
+          let removedUnits = JSON.stringify(dropped).length + (removedMessageIds.length > 0 ? 1 : 0);
+          if (Object.hasOwn(removalVersions, dropped)) {
+            const versionJson = JSON.stringify(removalVersions[dropped]);
+            if (versionJson !== undefined) removedUnits += JSON.stringify(dropped).length + 1 + versionJson.length;
+            delete removalVersions[dropped];
+          }
+          droppedIds.push(dropped);
+          remainingLength -= removedUnits;
+        }
         serialized = serialize();
+        while (serialized.length > MAX_THREAD_OUTBOX_UNITS && removedMessageIds.length > 0) {
+          const dropped = removedMessageIds.pop()!;
+          delete removalVersions[dropped];
+          droppedIds.push(dropped);
+          serialized = serialize();
+        }
       }
       if (droppedIds.length) this.lossNotice.idsDropped(id, droppedIds, 'overflow');
       if (serialized.length > MAX_THREAD_OUTBOX_UNITS) {
