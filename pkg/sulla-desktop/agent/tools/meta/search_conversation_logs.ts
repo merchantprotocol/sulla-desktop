@@ -205,9 +205,9 @@ export class SearchConversationLogsWorker extends BaseTool {
     } else {
       const directFiles = fs.readdirSync(dir).filter(isThreadScopedLogFile);
       const segmentedFiles = this.findSegmentFiles(dir);
-      const withStats = [...new Set([...directFiles, ...segmentedFiles])
-        .filter(f => this.isSafeFileUnderRoot(dir, f))]
-        .map(f => {
+      const withStats = [...new Set([...directFiles, ...segmentedFiles])]
+        .filter((f: string) => this.isSafeFileUnderRoot(dir, f))
+        .map((f: string) => {
           try {
             return { f, mtimeMs: fs.lstatSync(path.join(dir, f)).mtimeMs };
           } catch {
