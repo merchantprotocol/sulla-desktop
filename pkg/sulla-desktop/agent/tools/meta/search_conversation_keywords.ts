@@ -49,11 +49,11 @@ export class SearchConversationKeywordsWorker extends BaseTool {
         return { successBoolean: true, responseString: `No conversations found matching "${ term }".` };
       }
       const lines = hits.map(h =>
-        `[${ h.match_reason }] thread:${ h.thread_id } channel:${ h.channel_id ?? '—' } agent:${ h.agent_id ?? '—' } — ${ h.title || '(untitled)' }${ h.summary ? ` — ${ h.summary }` : '' }${ h.log_file ? ` (log: ${ h.log_file })` : '' }`,
+        `[${ h.match_reason }] thread:${ h.thread_id } channel:${ h.channel_id ?? '—' } agent:${ h.agent_id ?? '—' } — ${ h.title || '(untitled)' }${ h.summary ? ` — ${ h.summary }` : '' }`,
       );
       return {
         successBoolean: true,
-        responseString: `Found ${ hits.length } conversation(s) matching "${ term }":\n${ lines.join('\n') }`,
+        responseString: `Found ${ hits.length } conversation(s) matching "${ term }". Read one with recall_conversations action:"read" and its thread id:\n${ lines.join('\n') }`,
       };
     } catch (err: any) {
       return { successBoolean: false, responseString: `Search failed: ${ err?.message || err }` };

@@ -35,6 +35,7 @@ import {
 import { agentJobLifecycle } from '../../services/AgentJobLifecycleService';
 import { agentWaitProvider } from '../../services/AgentWaitServices';
 import { AgentWaitRequest } from '../../services/AgentWaitRequest';
+import { QuotaWaitParkingPolicy } from '../../services/QuotaWaitParkingPolicy';
 import { DelegatedTurnSettlementPolicy, MissingContractAfterReminderError } from '../../services/DelegatedTurnSettlementPolicy';
 import { DelegatedFreshTurnRunner } from '../../services/DelegatedFreshTurnRunner';
 import { RunnerTaskSettlement } from '../../services/RunnerTaskSettlement';
@@ -71,6 +72,8 @@ import { JobLineageRootChatThreadFinder, TabVisibilityResolver, type TabVisibili
 import { resolveAgentIdentity } from '../../utils/agentIdentity';
 import { AgentTaskLastStateSnapshot, AgentTaskWorkspaceInspector } from '../../app/Services/AgentTaskOperationalSnapshot';
 import { AgentJobTerminalErrorFormatter } from '../../app/Services/AgentJobTerminalErrorFormatter';
+import { ContainerWorkspaceSeedRequest } from '../../services/ContainerWorkspaceSeedRequest';
+import { currentAgentContainerRuntime } from '../../services/AgentContainerRuntimeRegistry';
 
 import { effectiveAgentRunLocation } from '@pkg/backend/sullaRuntime/state';
 import Logging from '@pkg/utils/logging';
@@ -80,6 +83,7 @@ import type { ResultReference } from '../../../shared/agentResults/AgentResultCa
 import type { WorkerModelRoute } from '../../languagemodels/workerModelBindings';
 import type { ModelDecision } from '../../languagemodels/modelPrecedence';
 import type { RoutableAgent } from '../../services/ChatAgentRouting';
+import { ModelOverrideRefusal } from '../../languagemodels/ModelOverrideRefusal';
 
 export function childAbortForJob(asyncJob: boolean, parentAbort: any, taskAbortSignal?: AbortSignal) {
   return asyncJob ? combineAborts(undefined, taskAbortSignal) : combineAborts(parentAbort, taskAbortSignal);
@@ -116,7 +120,7 @@ interface SpawnTask {
   label?:     string;
   /** Optional legacy task correlation id. */
   projectTaskId?: string;
-  /** Existing worktree to clone into the container job's retained workspace. */
+  /** Clean Git checkout inside the live caller container; never a VM /mnt/worktrees path. */
   workspacePath?: string;
   /** What the child must return. Omit for the default {status, summary, output}. */
   contract?:   unknown;
@@ -233,6 +237,7 @@ export class SpawnAgentWorker extends BaseTool {
     workspaceInspector = new AgentTaskWorkspaceInspector(),
     lastStateSnapshot = new AgentTaskLastStateSnapshot(),
     terminalErrors = new AgentJobTerminalErrorFormatter(),
+    private readonly workspaceSeedRequest = new ContainerWorkspaceSeedRequest(currentAgentContainerRuntime),
   ) {
     super();
     this.workspaceInspector = workspaceInspector;
@@ -240,12 +245,26 @@ export class SpawnAgentWorker extends BaseTool {
     this.terminalErrors = terminalErrors;
   }
 
-  private async operationalSnapshot(workspacePath: string | undefined, state: unknown): Promise<{
+  private async operationalSnapshot(workspacePath: string | undefined, state: unknown, containerWorkspace = false): Promise<{
     branch?: string;
     lastState: ReturnType<AgentTaskLastStateSnapshot['capture']>;
   }> {
-    const branch = await this.workspaceInspector.branch(workspacePath);
+    const branch = containerWorkspace ? undefined : await this.workspaceInspector.branch(workspacePath);
     return { ...(branch ? { branch } : {}), lastState: this.lastStateSnapshot.capture(state) };
+  }
+
+  private async appendQuotaWaitNotice(state: any, policy: QuotaWaitParkingPolicy,
+    context: import('../../services/QuotaWaitParkingPolicy').QuotaWaitContext, stillWaiting: boolean): Promise<void> {
+    const previous = state.metadata.quotaWaitNotice as { episode?: string } | undefined;
+    const episode = policy.noticeEpisode(context, previous?.episode);
+    const text = policy.statusText(context, stillWaiting);
+    if (!context.quiet) state.metadata.quotaWaitNotice = { episode, at: Date.now() };
+    state.metadata.agent = { ...(state.metadata.agent ?? {}), status: 'blocked', blocker_reason: context.statusText };
+    state.metadata.waitingForUser = false;
+    if (!context.quiet && (stillWaiting || previous?.episode !== episode)) {
+      state.messages.push({ role: 'assistant', content: text, metadata: { nodeId: 'agent', kind: 'quota_wait', timestamp: Date.now() } });
+      await saveThreadState(state);
+    }
   }
 
   private assertDeduplicatedEffort(tasks: SpawnTask[], existing: AgentJobTask[]): void {
@@ -432,8 +451,8 @@ export class SpawnAgentWorker extends BaseTool {
         if (precedence.step === 'override') {
           const { modelRouter } = await import('../../languagemodels/modelRouter');
           const requested = precedence.requested!;
-          try { await modelRouter.resolve('agents', precedence.choice); } catch {
-            throw new Error(`Requested model ${ requested.provider }/${ requested.model } is not available (not connected or unknown); refusing to run a different model.`);
+          try { await modelRouter.resolve('agents', precedence.choice); } catch (error) {
+            throw new ModelOverrideRefusal(requested, error);
           }
           tasks[i].provider = requested.provider;
           tasks[i].model = requested.model;
@@ -488,15 +507,33 @@ export class SpawnAgentWorker extends BaseTool {
         tabLaunchEnabled:  this.allowVisibleTabs,
         callerThreadId:    parentThreadId,
       });
+      if (tasks[i].workspacePath && decision.visibility === 'tab') {
+        const reason = 'workspacePath seeding is unsupported for visible agent tabs; use a hidden container task.';
+        await this.rejectTasks([tasks[i]], reason);
+        return { successBoolean: false, responseString: `Task at index ${ i }: ${ reason }` };
+      }
       plans.push({ decision, routable });
 
       // A downgraded tab runs hidden, so it still needs a real agent selector.
-      if (decision.visibility === 'hidden' && selector && !await agentDefinitionService.findBySlug(selector)) {
+      const definition = decision.visibility === 'hidden' && selector ? await agentDefinitionService.findBySlug(selector) : undefined;
+      if (decision.visibility === 'hidden' && selector && !definition) {
         await this.rejectTasks([tasks[i]], `unknown agent "${ selector }"`);
         return {
           successBoolean: false,
           responseString: `Task at index ${ i } references agent "${ selector }" but no enabled agent definition exists. Use a valid agentId (or omit it to use the default agent).`,
         };
+      }
+
+      // "" and null mean "no seed", exactly like an omitted field.
+      if (this.workspaceSeedRequest.omitted(tasks[i].workspacePath)) delete tasks[i].workspacePath;
+      // Refuse an unusable container seed before any worker container is created.
+      if (tasks[i].workspacePath !== undefined &&
+        effectiveAgentRunLocation(String(tasks[i].runLocation ?? definition?.run_location ?? DEFAULT_AGENT_RUN_LOCATION)) === 'container') {
+        const seedProblem = this.workspaceSeedRequest.problem(tasks[i].workspacePath);
+        if (seedProblem) {
+          await this.rejectTasks([tasks[i]], seedProblem);
+          return { successBoolean: false, responseString: `Task at index ${ i }: ${ seedProblem }` };
+        }
       }
     }
 
@@ -702,7 +739,12 @@ export class SpawnAgentWorker extends BaseTool {
     const parentThreadId: string | undefined = (this.state as any)?.metadata?.threadId;
     const parentAgentId = resolveAgentIdentity((this.state as any)?.metadata) || undefined;
     const contracts: AgentContractSpec[] = tasks.map(task => normalizeContract(task.contract));
-    const workspaceBranches = await Promise.all(tasks.map(task => this.workspaceInspector.branch(task.workspacePath)));
+    const workspaceBranches = await Promise.all(tasks.map(async task => {
+      const selector = taskAgentSelector(task);
+      const definition = selector ? await agentDefinitionService.findBySlug(selector) : null;
+      const location = effectiveAgentRunLocation(String(task.runLocation ?? definition?.run_location ?? DEFAULT_AGENT_RUN_LOCATION));
+      return location === 'container' ? undefined : this.workspaceInspector.branch(task.workspacePath);
+    }));
     const jobTasks: AgentJobTask[] = tasks.map((task, index) => {
       const agentId = taskAgentSelector(task) || parentChannel;
       return {
@@ -781,6 +823,7 @@ export class SpawnAgentWorker extends BaseTool {
 
       let subStateRef: any;
       let containerLifecycle: ParkedContainerLifecycle | undefined;
+      let runLocation: 'vm' | 'container' = 'container';
       let taskResult: AgentJobResult | undefined;
       const returnedTask = async() => {
         if (!activityJobId) return undefined;
@@ -836,8 +879,8 @@ export class SpawnAgentWorker extends BaseTool {
           const { modelRouter } = await import('../../languagemodels/modelRouter');
           const precedence = resolveLaunchModelPrecedence({ override: { provider: task.provider, model: task.model, effort: task.effort } });
           const requested = precedence.requested!;
-          await modelRouter.resolve('agents', precedence.choice).catch(() => {
-            throw new Error(`Requested model ${ requested.provider }/${ requested.model } is not available (not connected or unknown); refusing to run a different model.`);
+          await modelRouter.resolve('agents', precedence.choice).catch(error => {
+            throw new ModelOverrideRefusal(requested, error);
           });
         }
 
@@ -908,7 +951,9 @@ export class SpawnAgentWorker extends BaseTool {
           if (!active.includes(threadId)) active.push(threadId);
         }
 
-        const runLocation = effectiveAgentRunLocation(String(subState.metadata.agent?.runLocation ?? DEFAULT_AGENT_RUN_LOCATION));
+        runLocation = effectiveAgentRunLocation(String(subState.metadata.agent?.runLocation ?? DEFAULT_AGENT_RUN_LOCATION)) === 'vm'
+          ? 'vm'
+          : 'container';
         if (runLocation === 'container') {
           const { modelRouter } = await import('../../languagemodels/modelRouter');
           const { effectiveModelChoice } = await import('../../languagemodels/threadModelChoice');
@@ -918,7 +963,7 @@ export class SpawnAgentWorker extends BaseTool {
           if (!activityJobId) throw new Error('Container agents require a durable job identity');
           const promptMessage = subState.messages[subState.messages.length - 1];
           if (typeof promptMessage?.content === 'string') {
-            promptMessage.content += '\n\n[Container workspace] Agent-local file, shell, and Git work runs in the bounded job workspace shown by pwd. The workspace survives container exit; the container itself is removed when this job ends.';
+            promptMessage.content += '\n\n[Container workspace] Agent-local file, shell, and Git work runs in this container. Save important work to Sulla Files or a pushed GitHub branch; local workspace and provider homes may be removed with the container.';
           }
           const { createAgentContainerLifecycle } = await import('../../services/AgentContainerLauncher');
           const { delegatedThreadPersistenceKey } = await import('../../services/DelegatedContainerKey');
@@ -936,9 +981,11 @@ export class SpawnAgentWorker extends BaseTool {
               workspacePath:  task.workspacePath,
               state: subState,
               signal: combined?.signal ?? taskAbortSignal,
-              // A scheduled wait may exceed the container idle limit. Its
-              // replacement resumes the same retained workspace and home;
-              // the first launch of each task starts fresh.
+              // A scheduled wait may exceed the container idle limit. Resume
+              // the exact retained container when it still exists; the first
+              // launch of each task starts fresh. A container removed while
+              // idle is never restored: the wake starts fresh and recovers
+              // only from Files or the pushed Git branch.
               recoverExistingWorkspace,
               persistenceKey: delegatedThreadPersistenceKey(threadId),
             });
@@ -946,13 +993,21 @@ export class SpawnAgentWorker extends BaseTool {
           containerLifecycle = new ParkedContainerLifecycle(await createLifecycle(), createLifecycle);
         }
 
+        const quotaWaitPolicy = new QuotaWaitParkingPolicy();
         // Execute and settle every delegated turn through one policy loop.
         // The loop is intentionally re-entered after every wake/reminder so a
         // worker can schedule any number of waits on the same thread.
         const executeGraph = async() => {
           if (agentExecutionReadiness.active) await agentExecutionReadiness.wait(combined?.signal ?? taskAbortSignal);
+          const quotaWait = (subState.metadata as any).quotaWait
+            ? await quotaWaitPolicy.checkRecordedWait(subState)
+            : undefined;
+          if (quotaWait) {
+            await this.appendQuotaWaitNotice(subState, quotaWaitPolicy, quotaWait, Boolean((subState.metadata as any).quotaWaitNotice));
+            return subState;
+          }
           const result = containerLifecycle ? await containerLifecycle.execute(() => graph.execute(subState)) : await graph.execute(subState);
-          if (activityJobId) await updateJobTask(activityJobId, index, await this.operationalSnapshot(task.workspacePath, result));
+          if (activityJobId) await updateJobTask(activityJobId, index, await this.operationalSnapshot(task.workspacePath, result, runLocation === 'container'));
           if ((agentExecutionReadiness.draining || subState.metadata.runtimeInterrupted) && !await returnedTask()) throw Object.assign(executionAbort(), { runtimeInterrupted: true });
           return result;
         };
@@ -993,11 +1048,49 @@ export class SpawnAgentWorker extends BaseTool {
           // missing-contract failure.
           const taskStillParked = (await getJob(activityJobId))?.tasks[index]?.status === 'parked';
           const turnOutcome = extractAgentTurnOutcome(finalState, task.prompt);
+          const hadQuotaWait = Boolean((subState.metadata as any).quotaWait);
+          const quotaWait = hadQuotaWait ? await quotaWaitPolicy.checkRecordedWait(subState) : undefined;
+          if (!returned && hadQuotaWait && !quotaWait) {
+            // A reset may pass between the refusal and settlement. Clear the
+            // stale blocker and make one ordinary run instead of completing a
+            // task as blocked.
+            const turn = await runFreshTurn(finalState);
+            finalState = turn.finalState;
+            returned = turn.returned;
+            continue;
+          }
           const settlement = settlementPolicy.decide({
             returned: Boolean(returned), openChildren, pendingWait: Boolean(pendingWait) || taskStillParked, reminderSent,
-            autoParkCount, finalText: turnOutcome.text, schemaContract: Boolean(contract.schema),
+            quotaWait: Boolean(quotaWait), autoParkCount, finalText: turnOutcome.text, schemaContract: Boolean(contract.schema),
           });
           if (settlement === 'terminal' || settlement === 'fail') break;
+
+          if (settlement === 'quota_park' && quotaWait) {
+            await agentWaitProvider.parking.park(activityJobId, index, quotaWaitPolicy.waitRequest(quotaWait));
+            subState.metadata.delegatedRunActive = false;
+            await containerLifecycle?.park();
+            await agentJobLifecycle.waitForWake(threadId, combined?.signal ?? taskAbortSignal);
+            if ((agentExecutionReadiness.draining || subState.metadata.runtimeInterrupted) && !await returnedTask()) throw Object.assign(executionAbort(), { runtimeInterrupted: true });
+            if (taskAbortSignal?.aborted) break;
+            returned = await returnedTask();
+            if (returned) continue;
+            await agentJobLifecycle.resume(activityJobId, index);
+            await agentWaitProvider.cancel(activityJobId, index);
+            const stillBlocked = await quotaWaitPolicy.checkRecordedWait(subState);
+            if (stillBlocked) {
+              // This wake may carry a message for the parked task. Persist the
+              // explanation now because the next loop iteration re-parks
+              // directly and never calls executeGraph.
+              await this.appendQuotaWaitNotice(subState, quotaWaitPolicy, stillBlocked, true);
+              continue;
+            }
+            await containerLifecycle?.resume();
+            subState.metadata.delegatedRunActive = true;
+            const turn = await runFreshTurn(finalState);
+            finalState = turn.finalState;
+            returned = turn.returned;
+            continue;
+          }
 
           if (settlement === 'remind') {
             DeferredStallInput.appendActionable(subState, { role: 'user', content: CONTRACT_REMINDER, metadata: { source: 'contract_reminder' } });
@@ -1036,14 +1129,15 @@ export class SpawnAgentWorker extends BaseTool {
           // parkWhenWaiting(), including its own fresh open-child check.
           if (settlement === 'child_park' && !await agentJobLifecycle.parkWhenWaiting(activityJobId, index, threadId)) continue;
           subState.metadata.delegatedRunActive = false;
-          if (settlement === 'wait_park') await containerLifecycle?.park();
+          // Child and decision/timer parks both stop the container (C2): deps reclaimed, removed after 24 h idle.
+          await containerLifecycle?.parkFor(settlement);
           await agentJobLifecycle.waitForWake(threadId, combined?.signal ?? taskAbortSignal);
           if ((agentExecutionReadiness.draining || subState.metadata.runtimeInterrupted) && !await returnedTask()) throw Object.assign(executionAbort(), { runtimeInterrupted: true });
           if (taskAbortSignal?.aborted) break;
           returned = await returnedTask();
           if (returned) continue;
           await agentJobLifecycle.resume(activityJobId, index);
-          if (settlement === 'wait_park') await containerLifecycle?.resume();
+          await containerLifecycle?.resumeFor(settlement);
           subState.metadata.delegatedRunActive = true;
           const turn = await runFreshTurn(finalState);
           finalState = turn.finalState;
@@ -1076,7 +1170,7 @@ export class SpawnAgentWorker extends BaseTool {
         });
         if (activityJobId) {
           await updateJobTask(activityJobId, index, {
-            status: taskResult.status, threadId, finishedAt: Date.now(), ...await this.operationalSnapshot(task.workspacePath, finalState),
+            status: taskResult.status, threadId, finishedAt: Date.now(), ...await this.operationalSnapshot(task.workspacePath, finalState, runLocation === 'container'),
           });
           await emitSubAgentExchange(parentChannel, parentThreadId, {
             direction: 'from_agent',
@@ -1102,7 +1196,7 @@ export class SpawnAgentWorker extends BaseTool {
           if (activityJobId) {
             await updateJobTask(activityJobId, index, {
               status: taskResult.status, threadId, finishedAt: Date.now(),
-              ...(subStateRef ? await this.operationalSnapshot(task.workspacePath, subStateRef) : {}),
+              ...(subStateRef ? await this.operationalSnapshot(task.workspacePath, subStateRef, runLocation === 'container') : {}),
             });
           }
           return taskResult;
@@ -1123,7 +1217,7 @@ export class SpawnAgentWorker extends BaseTool {
         if (activityJobId) {
           await updateJobTask(activityJobId, index, {
             status: stopped ? 'stopped' : 'error', threadId, finishedAt: Date.now(),
-            ...(subStateRef ? await this.operationalSnapshot(task.workspacePath, subStateRef) : {}),
+            ...(subStateRef ? await this.operationalSnapshot(task.workspacePath, subStateRef, runLocation === 'container') : {}),
           });
           await emitSubAgentExchange(parentChannel, parentThreadId, {
             direction: 'from_agent',

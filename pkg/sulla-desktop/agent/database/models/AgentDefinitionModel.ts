@@ -178,6 +178,14 @@ function toAgentModelSlot(value: unknown): AgentModelSlot | null {
 function toIso(value: unknown): string {
   return value instanceof Date ? value.toISOString() : String(value ?? '');
 }
+export interface AgentRuntimeContentRow {
+  name: string | null; description: string | null; system_prompt: string | null; prompt_content: string | null;
+  soul_content: string | null; goals_content: string | null; allowed_tools: string[] | null; skill_refs: string[] | null;
+  routine_refs: string[] | null; prompt_files: unknown; config: unknown; when_to_call: string | null; when_not_to_call: string | null;
+  send: string | null; returns: string | null; cost_tier: string | null; can_call: string[] | null; agent_awareness: boolean | null;
+  run_location: string | null; model_slot: string | null;
+}
+
 export function rowToDefinition(row: any): AgentDefinition {
   const policy = new AgentModelCategoryPolicy();
   const category = policy.resolve({ choice: row.model_choice, model: row.model, slot: row.model_slot, slug: row.slug });
@@ -269,6 +277,13 @@ export class AgentDefinitionModel {
   static async findExactBySlug(slug: string): Promise<AgentDefinition | null> {
     const row = await postgresClient.queryOne('SELECT * FROM agent_definitions WHERE slug = $1 LIMIT 1', [slug]);
     return row ? rowToDefinition(row) : null;
+  }
+
+  /** Raw runtime content columns, unnormalized, for comparing a row with a Files projection. */
+  static async findRuntimeContent(slug: string): Promise<AgentRuntimeContentRow | null> {
+    return postgresClient.queryOne<AgentRuntimeContentRow>(`SELECT name,description,system_prompt,prompt_content,soul_content,goals_content,
+      allowed_tools,skill_refs,routine_refs,prompt_files,config,when_to_call,when_not_to_call,send,returns,cost_tier,can_call,
+      agent_awareness,run_location,model_slot FROM agent_definitions WHERE slug=$1 LIMIT 1`, [slug]);
   }
 
   static async findBySlug(slug: string): Promise<AgentDefinition | null> {
@@ -414,6 +429,11 @@ export class AgentDefinitionModel {
     if (!row) return null;
     useCaseChanges.announce({ type: 'agent', slug: String(row.slug), change: 'updated' });
     return rowToDefinition(row);
+  }
+
+  /** Persist a Files manifest's explicit run location inside the activation transaction. */
+  static async updateRunLocation(client: PoolClient, id: string, runLocation: AgentRunLocation): Promise<void> {
+    await client.query('UPDATE agent_definitions SET run_location=$2 WHERE id=$1', [id,runLocation]);
   }
 
   /**

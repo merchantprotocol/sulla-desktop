@@ -22,6 +22,8 @@ export interface TranscriptWindowingOptions<T> {
   estimateHeightOf: (item: T) => number;
   spacingBeforeOf?: (item: T) => number;
   onChange: () => void;
+  /** Called once each time an attached scroller first becomes measurable. */
+  onScrollerReady?: (scroller: HTMLElement) => void;
   overscan?: number;
   gap?: number;
   resizeObserverFactory?: (callback: ResizeObserverCallback) => ResizeObserver;
@@ -43,6 +45,9 @@ export class TranscriptWindowingController<T> {
   private visibleEnd = 0;
   private viewportStart = 0;
   private viewportHeight = 720;
+  private observedScroller: HTMLElement | null = null;
+  private scrollerListStart?: () => number;
+  private scrollerHasRealHeight = false;
 
   constructor(private readonly options: TranscriptWindowingOptions<T>) {
     this.overscan = Math.max(0, options.overscan ?? 8);
@@ -91,12 +96,55 @@ export class TranscriptWindowingController<T> {
 
   /** Recalculate the visible indices from the scroll container's current position. */
   refreshViewport(scroller: HTMLElement, listStart: number): void {
-    this.viewportStart = Math.max(0, scroller.scrollTop - listStart);
-    this.viewportHeight = Math.max(1, scroller.clientHeight);
+    // First measurement of a new scroller starts observing its own size, so a
+    // tab that mounts at 0px fills its window once the view gets real bounds.
+    if (this.observedScroller !== scroller) {
+      this.attachScroller(scroller, listStart);
+      return;
+    }
+    const previousHeight = this.viewportHeight;
+    if (this.updateViewport(scroller, listStart) || previousHeight !== this.viewportHeight) this.options.onChange();
+    if (scroller === this.observedScroller) this.notifyScrollerReady(scroller);
+  }
+
+  /** Pin the virtual window to the newest rows without trusting a stale DOM position. */
+  pinWindowToEnd(scroller: HTMLElement): void {
+    const previousHeight = this.viewportHeight;
     const previousStart = this.visibleStart;
     const previousEnd = this.visibleEnd;
+    this.viewportHeight = Math.max(1, scroller.clientHeight);
+    this.viewportStart = Math.max(0, this.totalHeight() - this.viewportHeight);
     this.updateRange();
-    if (previousStart !== this.visibleStart || previousEnd !== this.visibleEnd) this.options.onChange();
+    if (previousHeight !== this.viewportHeight || previousStart !== this.visibleStart ||
+      previousEnd !== this.visibleEnd) {
+      this.options.onChange();
+    }
+  }
+
+  /** Observe the scroller itself so a delayed WebContentsView size updates the window without scrolling. */
+  attachScroller(scroller: HTMLElement, listStart: number | (() => number)): void {
+    const getListStart = typeof listStart === 'function' ? listStart : () => listStart;
+    if (this.observedScroller === scroller) {
+      this.scrollerListStart = getListStart;
+      this.refreshAttachedScroller();
+      return;
+    }
+    this.detachScroller();
+    this.observedScroller = scroller;
+    this.scrollerListStart = getListStart;
+    this.scrollerHasRealHeight = false;
+    this.resizeObserver?.observe(scroller);
+    this.refreshAttachedScroller();
+  }
+
+  /** Stop observing the scroller while this transcript is deactivated or unmounted. */
+  detachScroller(scroller?: HTMLElement): void {
+    const current = this.observedScroller;
+    if (!current || (scroller && current !== scroller)) return;
+    this.resizeObserver?.unobserve(current);
+    this.observedScroller = null;
+    this.scrollerListStart = undefined;
+    this.scrollerHasRealHeight = false;
   }
 
   /** Keep an observed row attached to the variable-height measurement cache. */
@@ -177,6 +225,7 @@ export class TranscriptWindowingController<T> {
   }
 
   dispose(): void {
+    this.detachScroller();
     this.resizeObserver?.disconnect();
     this.elements.clear();
     this.idsByElement.clear();
@@ -186,7 +235,22 @@ export class TranscriptWindowingController<T> {
 
   private measure(entries: ResizeObserverEntry[]): void {
     let changed = false;
+    let scrollerChanged = false;
+    let readyScroller: HTMLElement | null = null;
     for (const entry of entries) {
+      if (entry.target === this.observedScroller) {
+        const scroller = this.observedScroller;
+        if (scroller) {
+          const previousHeight = this.viewportHeight;
+          const previousStart = this.visibleStart;
+          const previousEnd = this.visibleEnd;
+          this.updateViewport(scroller, this.scrollerListStart?.() ?? 0);
+          scrollerChanged ||= previousHeight !== this.viewportHeight ||
+            previousStart !== this.visibleStart || previousEnd !== this.visibleEnd;
+          readyScroller = scroller;
+        }
+        continue;
+      }
       const id = this.idsByElement.get(entry.target);
       if (!id) continue;
       const height = this.measuredHeight(entry.target);
@@ -196,10 +260,43 @@ export class TranscriptWindowingController<T> {
       this.estimates.set(id, height);
       changed = true;
     }
-    if (!changed) return;
-    this.rebuildOffsets();
+    if (changed) {
+      this.rebuildOffsets();
+      this.updateRange();
+    }
+    if (changed || scrollerChanged) this.options.onChange();
+    // Publish the resized window before letting the transcript follow the
+    // bottom. Its ready callback waits for Vue's next tick before it pins the
+    // virtual window to the newest rows, independent of stale mounted geometry.
+    if (readyScroller) this.notifyScrollerReady(readyScroller);
+  }
+
+  private refreshAttachedScroller(): void {
+    const scroller = this.observedScroller;
+    if (!scroller) return;
+    const previousHeight = this.viewportHeight;
+    const previousStart = this.visibleStart;
+    const previousEnd = this.visibleEnd;
+    this.updateViewport(scroller, this.scrollerListStart?.() ?? 0);
+    if (previousHeight !== this.viewportHeight || previousStart !== this.visibleStart || previousEnd !== this.visibleEnd) {
+      this.options.onChange();
+    }
+    this.notifyScrollerReady(scroller);
+  }
+
+  private updateViewport(scroller: HTMLElement, listStart: number): boolean {
+    const previousStart = this.visibleStart;
+    const previousEnd = this.visibleEnd;
+    this.viewportStart = Math.max(0, scroller.scrollTop - listStart);
+    this.viewportHeight = Math.max(1, scroller.clientHeight);
     this.updateRange();
-    this.options.onChange();
+    return previousStart !== this.visibleStart || previousEnd !== this.visibleEnd;
+  }
+
+  private notifyScrollerReady(scroller: HTMLElement): void {
+    if (scroller.clientHeight <= 0 || this.scrollerHasRealHeight) return;
+    this.scrollerHasRealHeight = true;
+    this.options.onScrollerReady?.(scroller);
   }
 
   private measuredHeight(element: Element): number {
@@ -211,8 +308,9 @@ export class TranscriptWindowingController<T> {
   }
 
   private rowHeight(index: number): number {
-    const item = this.items[index];
-    if (!item) return 0;
+    if (index < 0 || index >= this.items.length) return 0;
+    const item = this.items[index]!;
+    // Zero and other falsy values are valid rows; bounds checks detect absence.
     const id = this.options.idOf(item);
     return this.estimates.get(id) ?? Math.max(1, this.options.estimateHeightOf(item));
   }

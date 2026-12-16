@@ -112,6 +112,21 @@ export class ProviderSessionStore {
     ]);
   }
 
+  /** Removes every durable and cached entry whose key starts with `prefix`; returns the removed keys. */
+  async deleteByPrefix(prefix: string): Promise<string[]> {
+    if (!prefix) throw new Error('Provider session prefix must not be empty');
+    const removed: string[] = [];
+    await this.mutate(entries => {
+      for (const key of Object.keys(entries)) {
+        if (!key.startsWith(prefix)) continue;
+        removed.push(key);
+        delete entries[key];
+      }
+    });
+    await Promise.all(removed.map(key => this.cache.del(key).catch(() => undefined)));
+    return removed;
+  }
+
   private async readFile(): Promise<SessionFile> {
     try {
       const parsed = JSON.parse(await fs.readFile(this.filePath, 'utf8')) as Partial<SessionFile>;

@@ -151,9 +151,7 @@ export class AdmissionController implements BrokerAdmissionController {
       const requestReservationBytes = declaredBytes ?? (rawStream ? this.chunkedRequestReservationBytes : maxRequestBytes);
       const totalReservation = requestReservationBytes + this.responseWindowBytes;
       const rssBytes = this.safeRssBytes();
-      const eventLoopLagP99Ms = this.safeEventLoopLagP99Ms();
-      if (rssBytes + this.reservedBytes + totalReservation > this.memoryBudgetBytes ||
-          eventLoopLagP99Ms > this.eventLoopLagThresholdMs) {
+      if (rssBytes + this.reservedBytes + totalReservation > this.memoryBudgetBytes) {
         this.rejectedCount++;
         this.sendRefusal(request, response, 503, 'VAULT_BUSY', 'Vault is busy; retry this call', recordRefusal);
         return;
