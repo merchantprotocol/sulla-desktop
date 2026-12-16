@@ -8,6 +8,8 @@ import {
   ConversationHistoryReader,
   type ConversationHistoryEvent,
 } from '../../services/ConversationHistoryReader';
+import { ToolCallSearchFormatter } from '../../services/ToolCallSearchFormatter';
+import { ToolCallSearchService } from '../../services/ToolCallSearchService';
 import { BaseTool, ToolResponse } from '../base';
 
 /**
@@ -17,8 +19,11 @@ import { BaseTool, ToolResponse } from '../base';
  * it returns the same conversation whether training logs are on or off and
  * after those files are deleted or edited.
  *
- * This is distinct from `search_conversations` (which queries the DB metadata:
- * titles + summaries) — this tool searches and returns the message CONTENT.
+ * "search" covers message text AND every tool call any agent made (including
+ * sub-agent and worker jobs), through the shared ToolCallSearchService, with
+ * filters: tool, failedOnly, since/before, agent, jobId, conversationId and
+ * excludeConversationIds (drops those conversations and every worker they
+ * launched). `search_conversations` uses the same search.
  *
  * PERFORMANCE: this runs as an AWAITED subconscious lane that blocks the
  * primary agent, so every read is bounded by a statement time limit and a row
@@ -26,11 +31,10 @@ import { BaseTool, ToolResponse } from '../base';
  * carry the decisions). Coverage limits are reported, never silent.
  *
  *   action: "list"    — the most recent conversations
- *   action: "search"  — content-search across past conversations for terms
+ *   action: "search"  — find tool calls and messages across every agent's history
  *   action: "read"    — render one conversation's transcript by id
  */
 
-const SEARCH_RESULT_LIMIT = 8;
 const LIST_RESULT_LIMIT = 20;
 const PER_MESSAGE_CHAR_CAP = 600;
 const TRANSCRIPT_CHAR_BUDGET = 9000;
@@ -41,8 +45,9 @@ const TITLE_CHARS = 120;
 /**
  * Automation threads that live alongside real conversations but are NOT
  * human↔Sulla dialogue — spawned sub-agent job prompts, workflow node runs,
- * routine executions and subconscious lanes. They dominate the corpus by count
- * and would dilute recall, so list and search skip them. `read` accepts any id.
+ * routine executions and subconscious lanes. They dominate the corpus by count,
+ * so `list` skips them. `search` does not: most tool calls happen in worker
+ * threads. `read` accepts any id.
  */
 const NON_CONVERSATION_ID_PREFIXES = [
   'spawn-agent',
@@ -100,10 +105,12 @@ export class RecallConversationsWorker extends BaseTool {
   description = '';
 
   private readonly formatter: RecallTranscriptFormatter;
+  private readonly searchFormatter = new ToolCallSearchFormatter('action:"read"');
 
   constructor(
     private readonly history: ConversationHistoryReader = new ConversationHistoryReader(),
     renderer: ConversationContentRenderer = new ConversationContentRenderer(),
+    private readonly searchService: ToolCallSearchService = new ToolCallSearchService(),
   ) {
     super();
     this.formatter = new RecallTranscriptFormatter(renderer);
@@ -146,28 +153,16 @@ export class RecallConversationsWorker extends BaseTool {
     };
   }
 
+  /** Tool calls and message text across every agent's history, with filters. Never throws. */
   private async search(input: any): Promise<ToolResponse> {
-    const query = String(input.query || '').trim();
-    if (!query) return { successBoolean: false, responseString: '"query" is required for search action.' };
-    const limit = Math.max(1, Math.min(Number(input.limit) || SEARCH_RESULT_LIMIT, 20));
-    const terms = query.toLowerCase().split(/\s+/).filter(term => term.length >= 3);
-    if (terms.length === 0) terms.push(query.toLowerCase());
-
-    const hits = await this.history.searchConversations({ terms, limit, excludeThreadPrefixes: NON_CONVERSATION_ID_PREFIXES });
-    if (hits.length === 0) return { successBoolean: true, responseString: `No past conversations mention "${ query }".` };
-
-    const ids = hits.map(hit => hit.id);
-    const [firstUser, counts] = await Promise.all([this.history.firstUserMessages(ids), this.history.countMessages(ids)]);
-    const lines = hits.map((hit) => {
-      const first = firstUser.get(hit.id);
-      const title = first ? this.formatter.title(this.formatter.messages([first])[0]?.text) : '';
-      const snippet = hit.snippet.replace(/\s+/g, ' ').trim();
-      return `- id=${ hit.id } — ${ this.formatter.when(hit.latestAt) } (${ counts.get(hit.id) ?? 0 } msgs, ${ hit.matchedTerms.length }/${ terms.length } terms)\n    "${ title }"\n    …${ snippet }…`;
-    });
-    return {
-      successBoolean: true,
-      responseString: `Found ${ hits.length } past conversation(s) mentioning "${ query }". Call action:"read" with an id to read the full transcript:\n${ lines.join('\n') }`,
-    };
+    const outcome = await this.searchService.searchInput(input ?? {});
+    if (!outcome.ok) return { successBoolean: false, responseString: outcome.message };
+    const result = outcome.result;
+    if (this.searchFormatter.isEmpty(result)) {
+      const notes = result.notes.length ? `\n${ result.notes.map(note => `- ${ note }`).join('\n') }` : '';
+      return { successBoolean: true, responseString: `No tool calls or past conversations match ${ this.searchFormatter.describe(result) }.${ notes }` };
+    }
+    return { successBoolean: true, responseString: this.searchFormatter.format(result) };
   }
 
   private async read(input: any): Promise<ToolResponse> {
