@@ -62,11 +62,12 @@ export const SUPPORT_NATIVE_TOOL_DENYLIST = 'Bash Read Write Edit MultiEdit Note
 /**
  * Full `--disallowedTools` value for a spawn. Every acting agent — primary
  * chat, heartbeat, reviewers, workflow nodes, spawned sub-agents — gets the same base set. Only subconscious observers (memory
- * curators, never a swimlane actor) additionally lose the native actor tools.
+ * curators, never a swimlane actor) additionally lose the native actor tools; the domain memory writers are the one
+ * subconscious exception (isDomainMemoryWriter).
  */
 export class ClaudeToolPolicy {
   public disallowedToolsFor(metadata: Record<string, unknown> | null | undefined): string {
-    if (this.isObserverSpawn(metadata)) return `${ BASE_DISALLOWED_TOOLS } ${ SUBCONSCIOUS_NATIVE_TOOL_DENYLIST }`;
+    if (this.isObserverSpawn(metadata) && !this.isDomainMemoryWriter(metadata)) return `${ BASE_DISALLOWED_TOOLS } ${ SUBCONSCIOUS_NATIVE_TOOL_DENYLIST }`;
     const acting = `${ BASE_DISALLOWED_TOOLS } ${ ACTING_NATIVE_TOOL_DENYLIST }`;
     if (this.isSupportSession(metadata)) return `${ acting } ${ SUPPORT_NATIVE_TOOL_DENYLIST }`;
     return this.isDelegatedSpawn(metadata) ? `${ acting } ${ DELEGATED_NATIVE_TOOL_DENYLIST }` : acting;
@@ -80,6 +81,17 @@ export class ClaudeToolPolicy {
   /** Delegated workers and delegated managers share the Sulla-only controls. */
   public isDelegatedSpawn(metadata: Record<string, unknown> | null | undefined): boolean {
     return metadata?.isSubAgent === true;
+  }
+
+  /**
+   * The eight singleton domain memory writers run on the subconscious slot
+   * but record memory through `sulla memory/<tool>`, so they keep the same
+   * native tool set they had on the primary slot (the delegated set: they
+   * are sub-agents). Only GraphRegistry.createDomainMemoryWriter stamps this
+   * flag; every other subconscious caller stays locked down.
+   */
+  public isDomainMemoryWriter(metadata: Record<string, unknown> | null | undefined): boolean {
+    return metadata?.domainMemoryWriter === true;
   }
 
   /** Observers lose native actor tools; acting primary agents retain Bash/Read/etc. */

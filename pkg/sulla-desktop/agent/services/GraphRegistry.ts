@@ -531,10 +531,12 @@ export const GraphRegistry = {
    * One run of a singleton domain memory writer (memory/writers). The thread
    * id is the writer's stable memory-writer:<domain>:<bootEpoch> id, so the
    * provider resumes the same session every run; the state carries only the
-   * new range as one flattened observer message. modelSlot 'primary' keeps
-   * the normal native tools (the subconscious slot denies them); the tool
-   * allowance is passed through allowedToolNames unchanged. Silent, no
-   * recalled-memory injection, never compacted: the writer resets instead.
+   * new range as one flattened observer message. Writers run on the
+   * subconscious model slot; domainMemoryWriter is the writer-only allowance
+   * that keeps their native tools there (ClaudeToolPolicy.isDomainMemoryWriter;
+   * other subconscious callers stay locked down). The Sulla tool allowance is
+   * passed through allowedToolNames unchanged. Silent, no recalled-memory
+   * injection, never compacted: the writer resets instead.
    */
   createDomainMemoryWriter: async function(opts: {
     domain:       string;
@@ -552,7 +554,8 @@ export const GraphRegistry = {
       agentLabel:         `memory-writer-${ opts.domain }`,
       silent:             true,
       threadId:           opts.threadId,
-      modelSlot:          'primary',
+      modelSlot:          'subconscious',
+      domainMemoryWriter: true,
       injectObservations: false,
       omitWorkerGuidance: true,
       parentAbortSignal:  opts.abort,
@@ -1150,6 +1153,8 @@ async function buildSubconsciousState(opts: {
   injectObservations?:   boolean;
   /** Not a delegated job: leave the worker check-in/return_result guidance out of its prompt. */
   omitWorkerGuidance?:   boolean;
+  /** Domain memory writer run: keeps its native tools on the subconscious slot (ClaudeToolPolicy). */
+  domainMemoryWriter?:   boolean;
 }): Promise<BaseThreadState> {
   const threadId = opts.threadId || `subconscious_${ Date.now() }_${ ++threadCounter }`;
 
@@ -1202,6 +1207,7 @@ async function buildSubconsciousState(opts: {
       modelSlot:            opts.modelSlot ?? 'subconscious',
       injectObservations:   opts.injectObservations,
       omitWorkerGuidance:   opts.omitWorkerGuidance === true,
+      domainMemoryWriter:   opts.domainMemoryWriter === true,
       subAgentDepth:        0,
       llmModel,
       llmLocal,
