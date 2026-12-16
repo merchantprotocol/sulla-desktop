@@ -10,7 +10,12 @@ export interface DescendantCounter {
 }
 
 /**
- * Counts open (queued/running/parked) tasks in every live job below a thread.
+ * Counts open tasks in every live job below a thread: queued and running
+ * tasks, plus parked tasks that hold their own timed wait (they resume on
+ * their own). A parked descendant with no timer of its own is waiting on a
+ * decision, a message or this very thread, so counting it would keep the
+ * manager re-parking for work that can never settle without it; its own
+ * children are still counted at the next depth.
  * A manager whose direct children all finished can still have grandchildren
  * running (a direct child parked, then returned while its own workers run),
  * so "no open direct children" must never be read as "nothing will wake me".
@@ -18,10 +23,10 @@ export interface DescendantCounter {
  */
 export class DelegatedDescendantCounter implements DescendantCounter {
   private static readonly MAX_DEPTH = 8;
-  private static readonly OPEN_TASK = new Set(['queued', 'running', 'parked']);
+  private static readonly OPEN_TASK = new Set(['queued', 'running']);
   private static readonly OPEN_JOB = new Set(['running', 'parked']);
 
-  constructor(private readonly liveJobs: () => Promise<AgentJob[]>) {}
+  constructor(private readonly liveJobs: () => Promise<AgentJob[]>, private readonly now: () => number = () => Date.now()) {}
 
   async openDescendantsForThread(threadId: string): Promise<number> {
     if (!threadId) return 0;
@@ -35,7 +40,7 @@ export class DelegatedDescendantCounter implements DescendantCounter {
       for (const job of jobs) {
         if (!job.parentThreadId || !parents.has(job.parentThreadId)) continue;
         for (const task of job.tasks ?? []) {
-          if (DelegatedDescendantCounter.OPEN_TASK.has(String(task?.status))) open += 1;
+          if (this.settlesOnItsOwn(task)) open += 1;
           if (task?.threadId && !visited.has(task.threadId)) {
             visited.add(task.threadId);
             frontier.push(task.threadId);
@@ -44,5 +49,10 @@ export class DelegatedDescendantCounter implements DescendantCounter {
       }
     }
     return open;
+  }
+
+  private settlesOnItsOwn(task: { status?: unknown; wakeAt?: unknown } | undefined): boolean {
+    if (DelegatedDescendantCounter.OPEN_TASK.has(String(task?.status))) return true;
+    return task?.status === 'parked' && typeof task.wakeAt === 'number' && task.wakeAt > this.now();
   }
 }

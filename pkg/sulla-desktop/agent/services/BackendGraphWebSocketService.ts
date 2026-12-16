@@ -3779,10 +3779,17 @@ export class BackendGraphWebSocketService {
    * bursts); they are deferred like any heartbeat that finds a live owner.
    */
   private async routeIntoOwningRunner(channelId: string, threadId: string, message: string,
-    metadata: Record<string, any> | undefined, heartbeat: boolean): Promise<AgentInboxDeliveryReceipt> {
+    metadata: Record<string, any> | undefined, heartbeat: boolean, restartTurn: boolean): Promise<AgentInboxDeliveryReceipt> {
     console.warn(`[BackendGraphWS] Refused a second turn for runner-owned thread ${ threadId } (source=${ String(metadata?.source ?? 'unknown') }); routing the input to its live runner.`);
     if (heartbeat) return 'deferred';
     const state = GraphRegistry.get(threadId)?.state;
+    // A restart-recovery turn, or any input for a runner already interrupted by
+    // sleep/restart, must never be swallowed by that dying runner: defer so the
+    // recovery scheduler retries once the old runner's claim is released.
+    if (restartTurn || (state?.metadata as any)?.runtimeInterrupted) {
+      console.warn(`[BackendGraphWS] Deferred ${ restartTurn ? 'restart-recovery' : 'interrupted-runner' } input for thread ${ threadId } until its old runner releases the claim.`);
+      return 'deferred';
+    }
     if (metadata?.source === 'sub_agent_completion' && Array.isArray(metadata.completionEntries)) {
       for (const entry of metadata.completionEntries as PendingCompletion[]) requeueAgentCompletionQuietly(channelId, threadId, entry);
       return await this.delegatedCompletionHandoff.deliver(channelId, threadId, state as any) ? 'accepted' : 'deferred';
@@ -3813,7 +3820,7 @@ export class BackendGraphWebSocketService {
     // Last-resort fence: a live spawn_agent runner owns this thread, so no
     // producer may start a second turn (and container) for it.
     if (threadIdFromMsg && agentJobLifecycle.isRunnerOwned(threadIdFromMsg)) {
-      return this.routeIntoOwningRunner(channelId, threadIdFromMsg, message, metadata, Boolean(heartbeat));
+      return this.routeIntoOwningRunner(channelId, threadIdFromMsg, message, metadata, Boolean(heartbeat), restartTurn);
     }
     // A hidden delegated task that is mid-run but has no runner here (its
     // runner died, or this is the instant between a park and its resume) is
@@ -3825,7 +3832,7 @@ export class BackendGraphWebSocketService {
       const runningHidden = await parkedAgentRehydrator.runningHiddenTask?.(threadIdFromMsg);
       if (runningHidden && !agentJobLifecycle.isDormantWakeTurn(runningHidden.jobId, runningHidden.taskIndex)) {
         if (agentJobLifecycle.isRunnerOwned(threadIdFromMsg)) {
-          return this.routeIntoOwningRunner(channelId, threadIdFromMsg, message, metadata, Boolean(heartbeat));
+          return this.routeIntoOwningRunner(channelId, threadIdFromMsg, message, metadata, Boolean(heartbeat), restartTurn);
         }
         if (!humanInput || !runningHidden.agentId) {
           console.warn(`[BackendGraphWS] Deferred a turn for running hidden task ${ runningHidden.jobId }#${ runningHidden.taskIndex } on thread ${ threadIdFromMsg } with no live runner (source=${ String(metadata?.source ?? 'unknown') }).`);
@@ -3964,7 +3971,7 @@ export class BackendGraphWebSocketService {
         if (metadata?.source !== 'sub_agent_completion' && Array.isArray(metadata?.completionEntries)) {
           for (const entry of metadata.completionEntries as PendingCompletion[]) requeueAgentCompletionQuietly(channelId, threadId, entry);
         }
-        const routed = await this.routeIntoOwningRunner(channelId, threadId, message, metadata, Boolean(heartbeat));
+        const routed = await this.routeIntoOwningRunner(channelId, threadId, message, metadata, Boolean(heartbeat), restartTurn);
         metadata = { ...metadata, completionEntries: [] };
         return routed;
       }

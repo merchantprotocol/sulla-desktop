@@ -271,6 +271,11 @@ export class AgentCompletionInboxService extends Service {
     return entries;
   }
 
+  /** True while completions for this thread are still queued (not yet taken). */
+  hasQueued(channel: string, threadId: string): boolean {
+    return (this.inboxes.get(this.keyFor(channel, threadId))?.entries.length ?? 0) > 0;
+  }
+
   acknowledge(entry: PendingCompletion): void {
     const key = this.entryKey(entry);
     if (!this.releaseOwnedClaim(entry, key)) return;
