@@ -153,8 +153,10 @@ type PageFetcher = (cursor: ToolCallScanCursor, size: number, timeoutMs: number)
  * Calls come from tool_call rows (the canonical record), from cli_event and
  * llm_call rows (only calls that never got a tool_call row: still running or
  * the worker died) and from chat-store tool rows (only when the transcript
- * holds no twin); those exclusions run inside the search statements. Scans page newest-first under one deadline; each statement
- * gets at most the remaining budget. The wallet seal runs inside the search
+ * holds no twin); those exclusions, and dropping a Codex started item whose
+ * completed item exists, run inside the search statements. Scans page
+ * newest-first under one deadline; each statement gets at most the remaining
+ * budget. The wallet seal runs inside the search
  * statements (saved wallet call ids, wallet-origin chat rows) and again here
  * on every value shown, including titles.
  */
@@ -234,7 +236,7 @@ export class ToolCallSearchService {
       notes.push('Ran out of time before pairing Claude calls with their results; some may show "no result recorded".');
     }
     calls = this.sealed(this.deduplicated(calls), companions);
-    if (request.failedOnly) calls = calls.filter(row => this.outcomeOf(row, companions) === 'failed');
+    if (request.failedOnly) calls = calls.filter(row => this.outcomeOf(row, companions, true) === 'failed');
 
     const messageGroups = this.groupMessages(messagePage?.rows ?? []);
     const shownCalls = calls.slice(0, request.limit);
@@ -261,7 +263,7 @@ export class ToolCallSearchService {
       ok:     true,
       result: {
         request,
-        calls:              shownCalls.map(row => this.hit(row, companions, threads)),
+        calls:              shownCalls.map(row => this.hit(row, companions, threads, request.failedOnly)),
         callTotal,
         callTotalIsMinimum: transcript.fetchCapped || chat.fetchCapped || !complete || companionsSkipped || transcript.failed || chat.failed
           || (removed > 0 && transcript.matchTotal + chat.matchTotal > calls.length),
@@ -278,8 +280,8 @@ export class ToolCallSearchService {
    * budget: a fast chunk doubles the next one, a slow one halves it. Stops
    * when the source is exhausted, the budget (less the reserve) is spent, or
    * enough matches were found and the extra counting time is used. A chunk
-   * that fails or times out is retried once at a quarter of the size; a
-   * second failure ends the scan with a note.
+   * that hits its statement timeout is retried once at a quarter of the
+   * size; any other error, or a second timeout, ends the scan with a note.
    */
   private async scanPages(
     fetch: PageFetcher, sizes: { first: number; min: number; max: number }, limit: number,
@@ -300,7 +302,7 @@ export class ToolCallSearchService {
         page = await fetch(cursor, size, timeoutMs);
       } catch (error) {
         // A chunk that timed out on a busy database is retried once, four times smaller, while time remains.
-        if (!retried && size > sizes.min && this.statementBudget(deadline) >= 1_000) {
+        if (!retried && this.isTimeout(error) && size > sizes.min && this.statementBudget(deadline) >= 1_000) {
           retried = true;
           size = Math.max(sizes.min, Math.floor(size / 4));
           continue;
@@ -362,20 +364,25 @@ export class ToolCallSearchService {
     return request.query ? [request.query.toLowerCase()] : [];
   }
 
-  /** The tool_result blocks of the Claude cli calls, each looked up around its own time. */
+  /**
+   * The tool_result blocks of the Claude cli calls, each looked up around its
+   * own time. `calls` is newest first, so the rows shown are paired first; every
+   * kept row (both scans) is paired when the statement allows.
+   */
   private companionsFor(calls: ToolCallRow[], deadline: SearchDeadline): Promise<ToolCallCompanionRow[]> {
     const claude = calls
       .filter(row => row.shape === 'claude_cli' && row.callId)
       .map(row => ({ threadId: row.threadId, callId: row.callId as string, at: row.at }));
-    return this.repository.findClaudeResults(claude, Math.min(deadline.remaining(), 6_000));
+    return this.repository.findClaudeResults(claude, Math.min(deadline.remaining(), 6_000), this.options.keepRows * 2);
   }
 
   /**
    * Keeps one record per call. The search statements already drop cli/llm
-   * rows that have a canonical tool_call row and chat rows the transcript
-   * records; here a Codex started item is dropped when its completed item is
-   * present, a fallback row whose id a shown tool_call row carries is dropped,
-   * and repeated rows of the same call collapse.
+   * rows that have a canonical tool_call row, Codex started items that have a
+   * completed item, and chat rows the transcript records; this is the
+   * backstop for what slips past them (a fallback row whose id a shown
+   * tool_call row carries, a started item whose completion is in the same
+   * fetched rows), and repeated rows of the same call collapse.
    */
   private deduplicated(calls: ToolCallRow[]): ToolCallRow[] {
     const recordedIds = new Map<string, string[]>();
@@ -408,9 +415,16 @@ export class ToolCallSearchService {
     });
   }
 
-  private outcomeOf(row: ToolCallRow, companions: ToolCallCompanionRow[]): ToolCallOutcome {
+  /**
+   * A Claude cli call's outcome comes from its paired tool_result. Under
+   * failed-only, an unpaired Claude call is failed: the search statement only
+   * admits one whose tool_result has is_error (pairing may have been skipped
+   * or timed out).
+   */
+  private outcomeOf(row: ToolCallRow, companions: ToolCallCompanionRow[], failedOnly = false): ToolCallOutcome {
     const paired = this.claudeResult(row, companions);
     if (paired) return paired.isError ? 'failed' : 'worked';
+    if (failedOnly && row.shape === 'claude_cli') return 'failed';
     if (row.storage?.truncated === true && !row.hasResult) return 'result not stored';
     if (row.hasResult && this.outcomes.isFailed(row.outcome)) return 'failed';
     if (row.shape === 'codex_cli' && this.outcomes.isFailed(row.outcome)) return 'failed';
@@ -423,8 +437,8 @@ export class ToolCallSearchService {
     return companions.find(companion => companion.kind === 'claude_result' && companion.threadId === row.threadId && companion.callId === row.callId);
   }
 
-  private hit(row: ToolCallRow, companions: ToolCallCompanionRow[], threads: Map<string, ThreadDescriptionRow>): ToolCallHit {
-    const outcome = this.outcomeOf(row, companions);
+  private hit(row: ToolCallRow, companions: ToolCallCompanionRow[], threads: Map<string, ThreadDescriptionRow>, failedOnly = false): ToolCallHit {
+    const outcome = this.outcomeOf(row, companions, failedOnly);
     const paired = this.claudeResult(row, companions);
     let result = '';
     if (paired) result = this.renderer.result(paired.resultText, paired.resultLength);
@@ -504,20 +518,21 @@ export class ToolCallSearchService {
     return [...rows].sort((a, b) => at(b) - at(a) || b.rowId.localeCompare(a.rowId));
   }
 
-
-
-
   /** The id form ProviderToolTranscriptSink appends to scoped tool_call ids. */
   private scopedSuffix(callId: string): string {
     return callId.replace(/[^\w.-]/g, '-');
   }
 
   private failureMessage(step: string, error: unknown): string {
+    if (this.isTimeout(error)) return `${ step } hit its time limit; narrow it with since/before, tool, agent or jobId.`;
+    const text = error instanceof Error ? error.message : String(error);
+    return `${ step } failed: ${ text.slice(0, 200) }`;
+  }
+
+  /** A Postgres statement timeout (SQLSTATE 57014) or its cancel message. */
+  private isTimeout(error: unknown): boolean {
     const text = error instanceof Error ? error.message : String(error);
     const code = (error as { code?: unknown } | null)?.code;
-    if (code === '57014' || /statement timeout|canceling statement/i.test(text)) {
-      return `${ step } hit its time limit; narrow it with since/before, tool, agent or jobId.`;
-    }
-    return `${ step } failed: ${ text.slice(0, 200) }`;
+    return code === '57014' || /statement timeout|canceling statement/i.test(text);
   }
 }

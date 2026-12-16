@@ -86,8 +86,6 @@ export interface ToolCallCompanionRow {
   kind:         'claude_result';
   threadId:     string;
   callId:       string;
-  toolName:     string | null;
-  argsText:     string | null;
   at:           string | null;
   resultText:   string | null;
   resultLength: number;
@@ -218,6 +216,17 @@ interface ScanSource {
  * when their call, result or arguments name the wallet origin.
  */
 export class ToolCallSearchRepository {
+  /** Most Claude calls paired with their results in one statement. */
+  private static readonly MAX_PAIRED_CALLS = 500;
+
+  /** Words too common to narrow a trigram-index message search. */
+  private static readonly STOP_WORDS: ReadonlySet<string> = new Set([
+    'the', 'and', 'for', 'are', 'but', 'not', 'you', 'all', 'any', 'can', 'was', 'our', 'out', 'has', 'had', 'his', 'her', 'its',
+    'how', 'who', 'why', 'did', 'does', 'what', 'with', 'this', 'that', 'from', 'have', 'they', 'will', 'your', 'into', 'than',
+    'then', 'them', 'these', 'those', 'were', 'been', 'also', 'just', 'some', 'when', 'where', 'there', 'their', 'which',
+    'would', 'could', 'should', 'about', 'only', 'over', 'very', 'more', 'most', 'such', 'each', 'here', 'like', 'make',
+  ]);
+
   constructor(
     private readonly database: SearchDatabase = postgresClient,
     private readonly limits: ToolCallSearchLimits = DEFAULT_TOOL_CALL_SEARCH_LIMITS,
@@ -298,6 +307,7 @@ export class ToolCallSearchRepository {
         FROM cli_scan r
         WHERE r.ev->>'type' IN ('item.started', 'item.completed')
           AND r.ev->'item'->>'type' IN ('command_execution', 'mcp_tool_call', 'function_call', 'web_search', 'file_change')
+          AND ${ this.noCodexCompletion('r') }
       ),
       llm_scan AS (
         SELECT id, thread_id, job_id, agent_id, provider, COALESCE(event_at, ingested_at) AS at,
@@ -363,7 +373,7 @@ export class ToolCallSearchRepository {
     const from = this.keyset(options.cursor, p, 'ch.last_active_at', 'ch.id', 'text');
     const conversationCap = p.add(conversations);
     const perConversation = p.add(this.limits.chatRowsPerConversation);
-    const filters = (alias: string) => `${ this.callFilters(scope, p, alias) } AND ${ this.walletIdSeal(alias) } AND ${ this.noTranscriptTwin(alias) }`;
+    const filters = (alias: string) => `${ this.callFilters(scope, p, alias) } AND ${ this.walletIdSeal(alias, 'chat') } AND ${ this.noTranscriptTwin(alias) }`;
 
     const rows = await this.read<RawCallRow>(`
       WITH chat_scan AS (
@@ -428,14 +438,16 @@ export class ToolCallSearchRepository {
   /**
    * The tool_result block for each Claude cli call (same thread, from the
    * call to two hours after it), looked up per call on the (thread_id,
-   * event_type, time) index. Duplicates and wallet calls are already removed
+   * event_type, time) index. An is_error block wins over an earlier
+   * success block, matching the failed-only SQL test (claudeErrorResult). Duplicates and wallet calls are already removed
    * inside the search statements.
    */
   async findClaudeResults(
     calls: ReadonlyArray<{ threadId: string; callId: string; at: string | null }>,
     timeoutMs?: number,
+    maxCalls: number = this.limits.fetchRows,
   ): Promise<ToolCallCompanionRow[]> {
-    const wanted = calls.filter(row => row.at && row.callId).slice(0, this.limits.fetchRows);
+    const wanted = calls.filter(row => row.at && row.callId).slice(0, this.clamp(maxCalls, ToolCallSearchRepository.MAX_PAIRED_CALLS));
     if (wanted.length === 0) return [];
     const p = new SqlParameterList();
     const threads = p.add(wanted.map(row => row.threadId));
@@ -454,7 +466,7 @@ export class ToolCallSearchRepository {
         WHERE m.thread_id = c.thread_id AND m.event_type = 'cli_event'
           AND COALESCE(m.event_at, m.ingested_at) BETWEEN c.at AND c.at + interval '2 hours'
           AND m.raw_event->'event'->>'type' = 'user' AND block.value->>'type' = 'tool_result' AND block.value->>'tool_use_id' = c.call_id
-        ORDER BY COALESCE(m.event_at, m.ingested_at) ASC
+        ORDER BY ((block.value->>'is_error') = 'true') DESC, COALESCE(m.event_at, m.ingested_at) ASC
         LIMIT 1
       ) r
     `, p.values, timeoutMs);
@@ -462,8 +474,6 @@ export class ToolCallSearchRepository {
       kind:         'claude_result' as const,
       threadId:     row.thread_id,
       callId:       row.call_id,
-      toolName:     null,
-      argsText:     null,
       at:           this.iso(row.at),
       resultText:   row.result_text,
       resultLength: Number(row.result_len ?? 0),
@@ -475,7 +485,9 @@ export class ToolCallSearchRepository {
    * Messages (not tool calls) containing any of `scope.messageTerms`, newest
    * first. When every term has three or more characters the candidates come
    * from the trigram indexes on message content (migration 0192), capped at
-   * `messageScanRows`; a shorter term can't use them, so the search then reads
+   * `messageScanRows`; only distinctive terms (indexCandidateTerms) select
+   * candidates, so a common word can't turn the index lookup into a read of
+   * most of the table. A shorter term can't use the indexes, so the search then reads
    * only the newest `messageScanRows` transcript messages and the newest
    * `messageScanConversations` chat conversations. Each row reports which
    * terms it contains so callers can rank by matched-term count.
@@ -492,10 +504,11 @@ export class ToolCallSearchRepository {
     const conversationScope = this.chatConversationScope(scope, p);
     const messageWindow = this.chatMessageWindow(scope, p);
     const scanRows = p.add(this.limits.messageScanRows);
-    const indexed = terms.every(term => term.length >= 3);
+    const candidates = this.indexCandidateTerms(terms);
+    const indexed = candidates.length > 0;
     const scanConversations = indexed ? '' : p.add(this.limits.messageScanConversations);
-    const transcriptAny = indexed ? `AND (${ terms.map(term => this.termMatch(term, p, "(raw_event->>'content')")).join(' OR ') })` : '';
-    const chatAny = indexed ? `AND (${ terms.map(term => this.termMatch(term, p, 'm.content')).join(' OR ') })` : '';
+    const transcriptAny = indexed ? `AND (${ candidates.map(term => this.termMatch(term, p, "(raw_event->>'content')")).join(' OR ') })` : '';
+    const chatAny = indexed ? `AND (${ candidates.map(term => this.termMatch(term, p, 'm.content')).join(' OR ') })` : '';
     const transcriptMatch = this.termMatches(terms, p, 'r.content');
     const chatMatch = this.termMatches(terms, p, 'r.content');
     const chatSource = indexed
@@ -657,11 +670,17 @@ export class ToolCallSearchRepository {
     const seed = this.idSet(ids, 50);
     if (seed.length === 0) return { threadIds: [], jobIds: [], capped: false };
     const rows = await this.read<{ thread_id: string | null; job_id: string | null }>(`
-      WITH RECURSIVE seed AS (
+      WITH RECURSIVE related AS (
+        SELECT ch.id, ch.thread_id, NULLIF(ch.thread_state->'thread'->>'backendThreadId', '') AS backend_thread
+        FROM conversation_history ch
+        WHERE ch.id = ANY($1::text[]) OR ch.thread_id = ANY($1::text[])
+           OR ch.thread_state->'thread'->>'backendThreadId' = ANY($1::text[])
+      ),
+      seed AS (
         SELECT s AS thread_id FROM unnest($1::text[]) AS s
-        UNION SELECT ch.id FROM conversation_history ch WHERE ch.id = ANY($1::text[]) OR ch.thread_id = ANY($1::text[])
-        UNION SELECT ch.thread_id FROM conversation_history ch
-              WHERE (ch.id = ANY($1::text[]) OR ch.thread_id = ANY($1::text[])) AND ch.thread_id IS NOT NULL
+        UNION SELECT id FROM related
+        UNION SELECT thread_id FROM related WHERE thread_id IS NOT NULL
+        UNION SELECT backend_thread FROM related WHERE backend_thread IS NOT NULL
       ),
       tree(thread_id, job_id, depth) AS (
         SELECT thread_id, NULL::text, 0 FROM seed
@@ -683,13 +702,27 @@ export class ToolCallSearchRepository {
     return { threadIds: [...threadIds], jobIds: [...jobIds], capped: rows.length > this.limits.maxDescendants };
   }
 
-  /** The thread ids naming one conversation or job: related history ids, thread ids, and a job's task threads. */
+  /**
+   * The thread ids naming one conversation or job: related history ids,
+   * thread ids, the backend (transcript) thread a chat tab records in
+   * thread_state.thread.backendThreadId (and, given that backend thread, the
+   * chat tabs linked to it), and a job's task threads. The backend thread
+   * must be in scope: chat rows whose transcript twin lives there are hidden,
+   * so its transcript rows are where those calls are found.
+   */
   async resolveConversation(id: string, timeoutMs?: number): Promise<string[]> {
     if (!id) return [];
     const rows = await this.read<{ id: string | null }>(`
+      WITH related AS (
+        SELECT ch.id, ch.thread_id, NULLIF(ch.thread_state->'thread'->>'backendThreadId', '') AS backend_thread
+        FROM conversation_history ch
+        WHERE ch.id = $1 OR ch.thread_id = $1 OR ch.thread_state->'thread'->>'backendThreadId' = $1
+        LIMIT 50
+      )
       SELECT $1::text AS id
-      UNION SELECT ch.id FROM conversation_history ch WHERE ch.id = $1 OR ch.thread_id = $1
-      UNION SELECT ch.thread_id FROM conversation_history ch WHERE (ch.id = $1 OR ch.thread_id = $1) AND ch.thread_id IS NOT NULL
+      UNION SELECT id FROM related
+      UNION SELECT thread_id FROM related WHERE thread_id IS NOT NULL
+      UNION SELECT backend_thread FROM related WHERE backend_thread IS NOT NULL
       UNION SELECT t.thread_id FROM agent_job_tasks t WHERE t.job_id = $1 AND t.thread_id IS NOT NULL
       LIMIT 50
     `, [id], timeoutMs);
@@ -784,17 +817,40 @@ export class ToolCallSearchRepository {
   /**
    * A chat-store tool row that the transcript already records: a tool_call row
    * in the conversation's transcript thread (conversation_history
-   * backendThreadId, else its thread id) within two minutes, carrying the chat
-   * row's call id (chat tab rows store `tool_<transcript call id>`) or the
-   * same tool name.
+   * backendThreadId, else its thread id). A chat row with a call id (chat tab
+   * rows store `tool_<transcript call id>`) needs that exact id (or the scoped
+   * `-<id>` form) from shortly before it to two hours after, since a tool_call
+   * row's time can be when a long call finished. Only a chat row with no call
+   * id falls back to the same tool name within two minutes.
    */
   private noTranscriptTwin(alias: string): string {
+    const id = this.chatCallId(alias);
     return `NOT EXISTS (
       SELECT 1 FROM agent_transcript_messages tw
       WHERE tw.thread_id IN (${ alias }.transcript_thread, ${ alias }.thread_id) AND tw.event_type = 'tool_call'
-        AND COALESCE(tw.event_at, tw.ingested_at) BETWEEN ${ alias }.at - interval '2 minutes' AND ${ alias }.at + interval '2 minutes'
-        AND (tw.raw_event->>'toolCallId' = regexp_replace(COALESCE(${ alias }.call_id, ''), '^tool_', '')
-             OR lower(tw.raw_event->>'toolName') = lower(${ alias }.tool_name)))`;
+        AND CASE WHEN NULLIF(${ alias }.call_id, '') IS NOT NULL
+          THEN COALESCE(tw.event_at, tw.ingested_at) BETWEEN ${ alias }.at - interval '1 minute' AND ${ alias }.at + interval '2 hours'
+               AND (tw.raw_event->>'toolCallId' = ${ id }
+                    OR right(tw.raw_event->>'toolCallId', length(${ id }) + 1) = '-' || regexp_replace(${ id }, '[^A-Za-z0-9_.-]', '-', 'g'))
+          ELSE COALESCE(tw.event_at, tw.ingested_at) BETWEEN ${ alias }.at - interval '2 minutes' AND ${ alias }.at + interval '2 minutes'
+               AND lower(tw.raw_event->>'toolName') = lower(${ alias }.tool_name)
+        END)`;
+  }
+
+  /** A chat row's call id in transcript form (chat tab rows prefix it with `tool_`). */
+  private chatCallId(alias: string): string {
+    return `regexp_replace(${ alias }.call_id, '^tool_', '')`;
+  }
+
+  /** A Codex item.started row whose item.completed row (same thread and item id, within two hours) exists. */
+  private noCodexCompletion(alias: string): string {
+    return `NOT (${ alias }.ev->>'type' = 'item.started' AND EXISTS (
+      SELECT 1 FROM agent_transcript_messages cc
+      WHERE cc.thread_id = ${ alias }.thread_id AND cc.event_type = 'cli_event'
+        AND COALESCE(cc.event_at, cc.ingested_at) BETWEEN ${ alias }.at AND ${ alias }.at + interval '2 hours'
+        AND cc.raw_event->'event'->>'type' = 'item.completed'
+        AND COALESCE(cc.raw_event->'event'->'item'->>'id', cc.raw_event->'event'->'item'->>'call_id')
+            = COALESCE(${ alias }.ev->'item'->>'id', ${ alias }.ev->'item'->>'call_id')))`;
   }
 
   /** A Claude tool_use whose tool_result block (same thread, within two hours) has is_error = true. */
@@ -814,15 +870,34 @@ export class ToolCallSearchRepository {
    * Excludes a call whose id is one of its thread's saved wallet call ids,
    * exactly or as the `-<id>` suffix ProviderToolTranscriptSink gives scoped
    * ids (characters outside [A-Za-z0-9_.-] become '-'), in either direction.
+   * Chat rows are checked by their transcript-form id (`tool_` prefix
+   * stripped) against the wallet ids of both the conversation's transcript
+   * (backend) thread and its own thread.
    */
-  private walletIdSeal(alias: string): string {
+  private walletIdSeal(alias: string, shape: 'transcript' | 'chat' = 'transcript'): string {
+    const id = shape === 'chat' ? this.chatCallId(alias) : `${ alias }.call_id`;
+    const threads = shape === 'chat' ? `wc.thread_id IN (${ alias }.transcript_thread, ${ alias }.thread_id)` : `wc.thread_id = ${ alias }.thread_id`;
     return `NOT EXISTS (
       SELECT 1 FROM agent_transcript_cursors wc
       CROSS JOIN LATERAL unnest(wc.wallet_call_ids) AS w(id)
-      WHERE wc.thread_id = ${ alias }.thread_id AND ${ alias }.call_id IS NOT NULL
-        AND (${ alias }.call_id = w.id
-             OR right(${ alias }.call_id, length(w.id) + 1) = '-' || regexp_replace(w.id, '[^A-Za-z0-9_.-]', '-', 'g')
-             OR right(w.id, length(${ alias }.call_id) + 1) = '-' || ${ alias }.call_id))`;
+      WHERE ${ threads } AND ${ alias }.call_id IS NOT NULL
+        AND (${ id } = w.id
+             OR right(${ id }, length(w.id) + 1) = '-' || regexp_replace(w.id, '[^A-Za-z0-9_.-]', '-', 'g')
+             OR right(w.id, length(${ id }) + 1) = '-' || ${ id }))`;
+  }
+
+  /**
+   * The message terms that select trigram-index candidates: never stop-words,
+   * and the four-plus-character terms when there are any (a three-letter
+   * word matches too many rows to narrow the scan). Empty = no term can use
+   * the indexes, so the recency scan runs; that also happens when any term
+   * is shorter than three characters.
+   */
+  private indexCandidateTerms(terms: readonly string[]): string[] {
+    if (terms.length === 0 || terms.some(term => term.length < 3)) return [];
+    const distinct = terms.filter(term => !ToolCallSearchRepository.STOP_WORDS.has(term));
+    const long = distinct.filter(term => term.length >= 4);
+    return long.length > 0 ? long : distinct;
   }
 
   /** Chat conversations in scope, by conversation_history columns (indexed recency order). */
