@@ -57,7 +57,7 @@ export interface DependencyReclaimOptions {
   budgetMs?: number;
 }
 
-/** Story B (low-disk C6) calls reclaim through this interface. */
+/** The low-disk (C6) prune step calls reclaim through this interface. */
 export interface DependencyReclaimer {
   reclaim(target: DependencyReclaimTarget, options?: DependencyReclaimOptions): Promise<DependencyReclaimResult>;
 }

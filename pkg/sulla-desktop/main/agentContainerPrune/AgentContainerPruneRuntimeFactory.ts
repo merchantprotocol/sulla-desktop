@@ -64,7 +64,7 @@ export class AgentContainerPruneRuntimeFactory {
 
       return vmStorageRetentionService.agentContainerPruneSettings();
     },
-    /** Story A's AgentDependencyReclaimer for the C6 deps step; wired by the composition root. */
+    /** The AgentDependencyReclaimer for the C6 deps step, under the shared removal gate. */
     private readonly dependencyReclaimer: () => AgentContainerDependencyReclaimerPort | undefined =
       () => new AgentDependencyReclaimRuntimeFactory().createPruneReclaimer(AgentWorkspaceRemovalGateRegistry.shared()),
   ) {}

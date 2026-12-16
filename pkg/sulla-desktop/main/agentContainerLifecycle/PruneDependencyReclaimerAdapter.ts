@@ -19,7 +19,7 @@ export interface PruneReclaimWorkspaceLocator {
 }
 
 /**
- * C6 low-disk deps step: lets the prune pass (Story B) drive Story A's reclaimer. Only stopped
+ * C6 low-disk deps step: lets the prune pass drive the dependency reclaimer. Only stopped
  * containers are touched, always under the shared per-hash workspace gate with a fresh re-inspect,
  * so a wake that restarts the container is never raced. No idle cutoff: low disk overrides timers.
  */

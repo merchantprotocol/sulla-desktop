@@ -37,7 +37,7 @@ export type AgentContainerLifecycleDecision =
     taskIndex: number;
   };
 
-/** Minimal local port for Story A's AgentDependencyReclaimer (deps + build output only, never source). */
+/** Minimal local port for AgentDependencyReclaimer (deps + build output only, never source). */
 export interface AgentContainerDependencyReclaimTarget {
   containerId: string;
   containerName: string;

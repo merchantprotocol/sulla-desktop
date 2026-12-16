@@ -17,6 +17,14 @@ export interface VmStorageSettingsBackend {
 
 export type VmStorageSettingsChangeListener = (settings: VmStorageMaintenanceSettings) => void;
 
+export interface VmStorageMaintenanceSettingsStoreOptions {
+  /**
+   * Run the one-time 24 h retention migration on read/update (default true). Read-only
+   * consumers whose backend cannot write pass false, so a read never attempts a write.
+   */
+  migrate?: boolean;
+}
+
 /** Reads, validates, writes and announces storage maintenance settings. */
 export class VmStorageMaintenanceSettingsStore {
   /**
@@ -30,7 +38,11 @@ export class VmStorageMaintenanceSettingsStore {
   private readonly listeners = new Set<VmStorageSettingsChangeListener>();
   private updateSerial: Promise<unknown> = Promise.resolve();
 
-  constructor(private readonly backend: VmStorageSettingsBackend) {}
+  private readonly migrate: boolean;
+
+  constructor(private readonly backend: VmStorageSettingsBackend, options: VmStorageMaintenanceSettingsStoreOptions = {}) {
+    this.migrate = options.migrate ?? true;
+  }
 
   read(): Promise<VmStorageMaintenanceSettings> {
     return this.serialize(async() => {
@@ -78,6 +90,7 @@ export class VmStorageMaintenanceSettingsStore {
   }
 
   private async migrateAgentContainerRetentionDefault(): Promise<void> {
+    if (!this.migrate) return;
     try {
       const marker = await this.backend.get(VmStorageMaintenanceSettingsStore.AGENT_CONTAINER_RETENTION_MIGRATION_MARKER, false);
       if (marker === true || marker === 'true' || marker === 1 || marker === '1') return;

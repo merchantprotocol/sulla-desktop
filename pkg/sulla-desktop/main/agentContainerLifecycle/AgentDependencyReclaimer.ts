@@ -25,9 +25,12 @@ export type {
 /**
  * Deletes git-ignored dependency and build output (node_modules, .venv, dist, ...) from one agent
  * container's workspace, keeping the checkout and any uncommitted or unpushed work. A running
- * container is handled by ONE in-container script that runs the busy guard and the deletes
- * together, so an install cannot start between the check and the delete. A stopped container is
- * handled through its overlay writable layer on the VM (no processes can be busy there).
+ * container is handled by ONE in-container script that re-checks the busy guard (and the dir's
+ * idle cutoff) immediately before every rename, so an install that starts mid-run stops the run
+ * before its dir is touched; dirs already deleted stay deleted and their bytes are reported. The
+ * remaining window is the few shell steps between that last check and the atomic rename. A
+ * stopped container is handled through its overlay writable layer on the VM (no processes can be
+ * busy there).
  * It never throws: failures come back as `skippedReason: 'error'`.
  */
 export class AgentDependencyReclaimer implements DependencyReclaimer {
@@ -80,9 +83,15 @@ export class AgentDependencyReclaimer implements DependencyReclaimer {
       ...(report.newestActivitySec ? { newestActivityMs: report.newestActivitySec * 1000 } : {}),
     };
     if (report.busyProcesses.length) {
+      // A B line after D/P/L lines means an install started mid-run: stopped, freed bytes still count.
       result.skippedReason = 'busy';
       result.busyProcesses = report.busyProcesses;
-      this.logger.info(`[AgentDependencyReclaim] ${ label } skipped: install/test/build running (${ report.busyProcesses.slice(0, 3).join('; ') })`);
+      const busy = report.busyProcesses.slice(0, 3).join('; ');
+      if (report.removed.length) {
+        this.logger.info(`[AgentDependencyReclaim] ${ label } stopped mid-run: install/test/build started (${ busy }); freed=${ bytesFreed } bytes removed=${ result.removedPaths.length }`);
+      } else {
+        this.logger.info(`[AgentDependencyReclaim] ${ label } skipped: install/test/build running (${ busy })`);
+      }
     } else if (report.errors.length) {
       result.skippedReason = 'error';
       result.error = report.errors.join('; ');
