@@ -2,9 +2,9 @@
 
 This folder is what a fresh Sulla Desktop install knows about itself. It replaces
 the retired `Docs/` reference pack. A versioned seeder (`agent/database/seeders/MemorySeedSeeder.ts`)
-loads it into the v7 subject memory (`subject_memory` schema). Recall then hands
-agents the parts that matter for the current turn, instead of putting a large
-environment block in every system prompt.
+loads it into the legacy v7 `subject_memory` tables. Live recall now reads only the
+eight-domain memory store (see `subjects/sulla-memory.md`), so seeded rows are kept
+for history and migration, not served to agents by recall.
 
 Everything here must be **true of current `main`**. Every tool name, parameter, path,
 port, setting key and UI label must be checked against the source before it goes in.
@@ -58,7 +58,7 @@ global
     ├── sulla-desktop    (system) the app, windows, tabs, settings
     ├── sulla-vm         (system) the VM, exec vs exechost, paths, disk vs restart-lost dirs
     ├── sulla-files      (system) Files, the FUSE mount, versioning, folder metadata
-    ├── sulla-memory     (system) v7 subject memory, what recall gives you
+    ├── sulla-memory     (system) eight-domain memory, what recall gives you
     ├── sulla-tools      (system) the `sulla <category>/<tool>` CLI, browse_tools, integrations proxy, MCP
     │   └── tool-<category>  (tool) one per tool category, e.g. tool-browser, tool-github
     ├── sulla-agents     (system) agents, spawn_agent, jobs, channels, heartbeat
@@ -109,8 +109,8 @@ scope: [tool-browser]             # subject slugs this skill belongs to
 ## How the seeder loads it
 
 - Subjects: inserted if the slug is new. Existing subjects keep their name and parent; aliases are merged.
-- Recall shows seeded rules and facts under their subject, or under a `sulla.md` section. It never
-  shows them as things the human said.
+- Seeded rules and facts are stored as seeded items, never as things the human said. Live recall
+  reads only the eight-domain memory store, not these tables.
 - Overview: stored with a timestamp older than any real activity (`version` ms since epoch 0),
   so an overview the install wrote itself always wins.
 - Rules in `subjects/sulla.md` (the `major` subject) are the core harness rules. They are seeded

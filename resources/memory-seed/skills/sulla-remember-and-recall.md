@@ -10,9 +10,9 @@ scope: [sulla-memory, sulla-identity]
 **When:** Preserve context that should change future behavior, or retrieve context that recall did not surface.
 
 **Do:**
-1. Search subject memory: `sulla memory/episodic_recall '{"query":"<topic>"}'`, or `sulla memory/episodic_search '{"query":"<topic>"}'` for what was said before.
+1. Search domain memory: `sulla memory/search_domain_memory '{"domains":["human","business"],"query":"<topic>"}'`; recall Knowledge Base nodes with `sulla memory/episodic_recall '{"query":"<topic>"}'`, or use `sulla memory/episodic_search '{"query":"<topic>"}'` for what was said before.
 2. Search conversations: `sulla memory/recall_conversations '{"action":"search","query":"<topic>"}'`.
-3. Durable rules and facts the human states are written to subject memory automatically after each turn; there is no manual observation tool.
+3. Durable rules and facts the human states are written to domain memory automatically after each turn. Add one yourself only when it was missed: `sulla memory/add_domain_memory` (search first).
 4. For a fact that must be kept as a document, write a memory file under `/mnt/sulla-files/Memory/<provider>/`.
 5. Preserve the human's wording when recording a goal; do not infer a replacement goal.
 6. Use recall-index lookup before rereading researched sources and store a digest after research.
