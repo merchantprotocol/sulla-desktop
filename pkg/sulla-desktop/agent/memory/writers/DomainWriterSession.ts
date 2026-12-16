@@ -50,6 +50,15 @@ export class DomainWriterSession {
     this.budget = { ...DEFAULT_WRITER_CONTEXT_BUDGET, ...budget };
   }
 
+  /** The domain of a memory-writer:<domain>:<epoch> thread id, or null for any other thread. */
+  static domainOfThread(threadId: string | null | undefined): string | null {
+    const id = String(threadId ?? '').trim();
+    if (!id.startsWith(DomainWriterSession.THREAD_PREFIX)) return null;
+    const domain = id.slice(DomainWriterSession.THREAD_PREFIX.length).split(':')[0]?.trim();
+
+    return domain || null;
+  }
+
   get threadId(): string {
     return `${ DomainWriterSession.THREAD_PREFIX }${ this.domain }:${ this.epoch }`;
   }
