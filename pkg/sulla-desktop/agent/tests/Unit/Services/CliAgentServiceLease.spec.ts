@@ -50,6 +50,17 @@ vi.mock('child_process', async(importOriginal) => {
 });
 
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => 'test', isPackaged: false }, safeStorage: {} }));
+vi.mock('../../../languagemodels/ModelCliStartAdmission', async(importOriginal) => ({
+  ...await importOriginal<object>(),
+  // Pass-through: the real admission needs the Electron power monitor and a 'spawn' event from the child.
+  ModelCliStartAdmission: class {
+    start(_signal: unknown, _priority: unknown, spawn: () => any, onSpawn: (p: any, t: number) => void = () => {}) {
+      const child = spawn();
+      onSpawn(child, Date.now());
+      return Promise.resolve(child);
+    }
+  },
+}));
 vi.mock('@pkg/main/MCPServerHost', () => ({ getMCPServerHost: () => mcpHost }));
 vi.mock('../../../languagemodels/providerSessionStore', () => ({ providerSessionStore: { get: vi.fn(), set: vi.fn(), delete: vi.fn() } }));
 vi.mock('../../../tools/agents/workerMessaging', () => ({ prepareWorkerTurnPrompt: (_state: unknown, prompt: string) => ({ prompt, acknowledge: vi.fn(async() => {}) }) }));

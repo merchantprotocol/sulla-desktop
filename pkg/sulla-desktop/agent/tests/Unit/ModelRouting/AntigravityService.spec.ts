@@ -21,6 +21,17 @@ import type { BaseThreadState } from '../../../nodes/Graph';
 const mocks = vi.hoisted(() => ({ spawn: vi.fn(), getSession: vi.fn(), setSession: vi.fn(), deleteSession: vi.fn(), registerSession: vi.fn(), revoke: vi.fn(), acknowledgeWorkerPrompt: vi.fn(() => Promise.resolve()), mcpRunning: false }));
 
 vi.mock('electron', () => ({ app: { getPath: () => tmpdir(), getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
+vi.mock('../../../languagemodels/ModelCliStartAdmission', async(importOriginal) => ({
+  ...await importOriginal<object>(),
+  // Pass-through: the real admission needs the Electron power monitor and a 'spawn' event from the child.
+  ModelCliStartAdmission: class {
+    start(_signal: unknown, _priority: unknown, spawn: () => any, onSpawn: (p: any, t: number) => void = () => {}) {
+      const child = spawn();
+      onSpawn(child, Date.now());
+      return Promise.resolve(child);
+    }
+  },
+}));
 vi.mock('@pkg/main/MCPServerHost', () => ({ getMCPServerHost: () => ({ running: mocks.mcpRunning, registerSession: mocks.registerSession }) }));
 vi.mock('child_process', async(importOriginal) => ({ ...await importOriginal<object>(), spawn: mocks.spawn }));
 vi.mock('@pkg/utils/logging', () => ({ default: new Proxy({}, { get: (_target, topic) => typeof topic === 'string' ? console : undefined }) }));
