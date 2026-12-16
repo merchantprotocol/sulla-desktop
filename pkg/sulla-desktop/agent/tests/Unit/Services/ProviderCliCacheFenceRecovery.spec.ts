@@ -109,7 +109,8 @@ describe('provider CLI launch fence under lease failures', () => {
     const runtime = runtimeOver(database);
     const ownership = await runtime.ownership();
 
-    database.failLeaseDeletes = 1;
+    // The release and its background retries all fail (database blip).
+    database.failLeaseDeletes = 10;
     await ownership.withCleanupLease(async() => 'pruned');
     expect(await database.leaseModes()).toEqual(['exclusive']);
 
@@ -118,8 +119,9 @@ describe('provider CLI launch fence under lease failures', () => {
     const elapsed = Date.now() - startedAt;
 
     expect(admission.leased).toBe(true);
-    expect(elapsed).toBeLessThanOrEqual(3_000);
+    expect(elapsed).toBeLessThan(1_000);
     expect(await database.leaseModes()).toEqual(['shared']);
+    database.failLeaseDeletes = 0;
     admission.release();
     await vi.waitFor(async() => expect(await database.leaseModes()).toEqual([]));
   });
