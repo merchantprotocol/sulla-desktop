@@ -7,7 +7,7 @@ import * as childProcess from 'child_process';
 import * as crypto from 'crypto';
 
 import { BaseLanguageModel, type ChatMessage, type NormalizedResponse, type StreamCallbacks, FinishReason, usageTokenTotal } from './BaseLanguageModel';
-import { ModelCliMemoryWaitActivity, ModelCliStartAdmission } from './ModelCliStartAdmission';
+import { ModelCliStartAdmission } from './ModelCliStartAdmission';
 import { VM_EXEC_ROUTE } from '../prompts/vmExecutionRoute';
 import {
   getProviderExecutionTransport,
@@ -956,7 +956,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       }), (_process, startedAtMs) => {
         spawnedAt = startedAtMs;
         options.diagnosticRun?.processStarted();
-      }, new ModelCliMemoryWaitActivity(callbacks.onActivity).onMemoryWaitChange);
+      });
     } catch (error) {
       cleanupMcp();
       instructionsFile.dispose();

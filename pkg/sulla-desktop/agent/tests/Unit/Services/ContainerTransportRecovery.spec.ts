@@ -48,9 +48,9 @@ beforeEach(() => {
 vi.mock('node:child_process', async original => ({ ...await original<typeof import('node:child_process')>(), spawn: edges.spawn }));
 vi.mock('electron', () => ({ default: { app: { getVersion: () => 'test', getPath: () => '/tmp' } } }));
 vi.mock('@pkg/main/chatCompletionsServer', () => ({ getChatCompletionsServer: () => ({ getApiToken: edges.getApiToken }) }));
-// Admission itself is covered by WakeAdmission specs; these launches run on an awake, memory-ready host.
+// Admission itself is covered by WakeAdmission specs; these launches run on an awake host.
 vi.mock('@pkg/main/power/WakeAdmissionRuntime', () => ({ getWakeAdmission: () => ({
-  readiness: async() => ({ ready: true }),
+  readiness: () => ({ ready: true }),
   onHumanWakeEvidence: () => undefined,
   admitStart: async(_request: unknown, start: (signal: AbortSignal) => unknown) => start(new AbortController().signal),
 }) }));

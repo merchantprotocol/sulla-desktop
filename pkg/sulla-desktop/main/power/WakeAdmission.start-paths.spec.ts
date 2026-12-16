@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 
 import { WakeAdmission } from './WakeAdmission';
-import type { WakeAdmissionMemoryReading, WakeAdmissionTimers } from './WakeAdmissionTypes';
+import type { WakeAdmissionTimers } from './WakeAdmissionTypes';
 
 // The runtime composition root pulls in Electron; every gate under test receives its admission explicitly.
 vi.mock('@pkg/main/power/WakeAdmissionRuntime', () => ({
@@ -314,17 +314,13 @@ class ManualTime {
   }
 }
 
-const MiB = 1024 * 1024;
-
 async function settle():Promise<void> {
   for (let index = 0; index < 20; index++) await Promise.resolve();
 }
 
-function admission(probe:() => Promise<WakeAdmissionMemoryReading>) {
+function admission() {
   const time = new ManualTime();
-  const gate = new WakeAdmission({ probe }, {
-    hostMemoryFloorBytes: 500 * MiB,
-    guestMemoryFloorBytes: 500 * MiB,
+  const gate = new WakeAdmission({
     startupProtectionMs: 60_000,
     wakeProtectionMs: 60_000,
   }, { now: () => time.now }, time.timers);
@@ -391,13 +387,13 @@ describe('W3 wake-admission start-path tripwire', () => {
 });
 
 describe('W3 gates enforce the shared admission at runtime', () => {
-  // Story: Jonathon's waiting agents never spawn a model CLI below the memory floor
+  // Story: Jonathon's waiting agents never spawn a model CLI while the Mac sleeps
   // Asked: 2026-12-14 · Source: ACCEPTANCE-wake-container-burst.md W2/W3
   // Catches: ModelCliStartAdmission invoking the spawn factory before WakeAdmission admits it
   it('ModelCliStartAdmission does not call the spawn factory until the shared admission admits it', async() => {
     const { ModelCliStartAdmission } = await import('@pkg/agent/languagemodels/ModelCliStartAdmission');
-    let reading:WakeAdmissionMemoryReading = { hostAvailableBytes: 100 * MiB, guestAvailableBytes: 900 * MiB };
-    const { gate, time } = admission(async() => reading);
+    const { gate } = admission();
+    gate.onSuspend();
     const child = new FakeChildProcess();
     const spawn = vi.fn(() => {
       queueMicrotask(() => child.emit('spawn'));
@@ -407,10 +403,9 @@ describe('W3 gates enforce the shared admission at runtime', () => {
     const started = new ModelCliStartAdmission(() => gate).start(undefined, 'automatic', spawn);
     await settle();
     expect(spawn).not.toHaveBeenCalled();
-    expect(gate.status()).toMatchObject({ waitingFor: 'memory', queuedLaunches: 1 });
+    expect(gate.status()).toMatchObject({ waitingFor: 'suspended', queuedLaunches: 1 });
 
-    reading = { hostAvailableBytes: 900 * MiB, guestAvailableBytes: 900 * MiB };
-    await time.advance(1_000);
+    gate.onResume();
     await expect(started).resolves.toBe(child);
     expect(spawn).toHaveBeenCalledTimes(1);
   });
@@ -420,7 +415,7 @@ describe('W3 gates enforce the shared admission at runtime', () => {
   // Catches: AgentContainerStartAdmission submitting as a non-container kind or human priority, escaping the wake-rate budget
   it('AgentContainerStartAdmission submits delegated starts as automatic containers under the wake-rate budget', async() => {
     const { AgentContainerStartAdmission } = await import('@pkg/agent/services/AgentContainerStartAdmission');
-    const { gate, time } = admission(async() => ({ hostAvailableBytes: 900 * MiB, guestAvailableBytes: 900 * MiB }));
+    const { gate, time } = admission();
     gate.onResume();
     const containerGate = new AgentContainerStartAdmission(gate);
     const state = { metadata: {}, messages: [] } as never;
@@ -439,7 +434,7 @@ describe('W3 gates enforce the shared admission at runtime', () => {
   // Catches: the prune scheduler removing containers during wake protection instead of deferring to the next tick
   it('AgentContainerPruneScheduler defers prune during wake protection and runs once it clears', async() => {
     const { AgentContainerPruneScheduler } = await import('@pkg/main/agentContainerPrune/AgentContainerPruneScheduler');
-    const { gate, time } = admission(async() => ({ hostAvailableBytes: 900 * MiB, guestAvailableBytes: 900 * MiB }));
+    const { gate, time } = admission();
     const pruner = { runScheduledPass: vi.fn(async() => ({}) as never) };
     const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
     const scheduler = new AgentContainerPruneScheduler(pruner, logger as never, 60_000, 1_000, undefined, () => gate.maintenanceDeferral());
