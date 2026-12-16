@@ -156,14 +156,14 @@ export class AgentTranscriptDiskSpaceGuard {
     }
     if (this.criticalPauseActive) {
       this.criticalPauseActive = false;
-      this.logger.warn(`[AgentTranscriptStorage] VM Postgres volume recovered to ${ this.toMiB(freeBytes) } MiB free; resuming transcript ingestion and preserved JSONL recovery`);
+      this.logger.warn(`[AgentTranscriptStorage] VM Postgres volume recovered to ${ this.toMiB(freeBytes) } MiB free; resuming transcript inserts from the spool`);
     }
 
     if (freeBytes < this.policy.criticalDiskFloorBytes) {
       this.criticalPauseActive = true;
       this.emergencyPressureActive = true;
       this.cachedMode = 'critical';
-      const warning = `[AgentTranscriptStorage] CRITICAL: VM Postgres volume has ${ this.toMiB(freeBytes) } MiB free; pausing ingestion while 3-day emergency retention runs. JSONL and cursor state are preserved.`;
+      const warning = `[AgentTranscriptStorage] CRITICAL: VM Postgres volume has ${ this.toMiB(freeBytes) } MiB free; pausing transcript inserts; rows wait in the transcript spool and nothing is dropped.`;
       if (this.logger.error) this.logger.error(warning);
       else this.logger.warn(warning);
       return this.cachedMode;
@@ -171,7 +171,7 @@ export class AgentTranscriptDiskSpaceGuard {
 
     if (freeBytes < this.policy.diskFloorBytes) {
       if (!this.emergencyPressureActive) {
-        this.logger.warn(`[AgentTranscriptStorage] Low measured VM Postgres volume space (${ this.toMiB(freeBytes) } MiB free); using fixed 3-day emergency retention. DELETE makes tuples reusable within PostgreSQL and does not directly return bytes to the VM filesystem.`);
+        this.logger.warn(`[AgentTranscriptStorage] Low measured VM Postgres volume space (${ this.toMiB(freeBytes) } MiB free); transcript rows are not aged out; inserts pause only below the critical floor.`);
       }
       this.emergencyPressureActive = true;
       this.cachedMode = 'emergency';
@@ -180,7 +180,7 @@ export class AgentTranscriptDiskSpaceGuard {
 
     if (this.emergencyPressureActive) {
       this.emergencyPressureActive = false;
-      this.logger.warn(`[AgentTranscriptStorage] VM Postgres volume recovered above its emergency floor (${ this.toMiB(freeBytes) } MiB free); returning to the fixed 7-day retention horizon`);
+      this.logger.warn(`[AgentTranscriptStorage] VM Postgres volume recovered above its emergency floor (${ this.toMiB(freeBytes) } MiB free); low-space warning cleared`);
     }
     this.cachedMode = 'normal';
     return this.cachedMode;
@@ -200,7 +200,7 @@ export class AgentTranscriptDiskSpaceGuard {
   private warnUnknown(nowMs: number): void {
     if (nowMs - this.lastUnknownWarningAt < AgentTranscriptDiskSpaceGuard.UNKNOWN_WARNING_INTERVAL_MS) return;
     this.lastUnknownWarningAt = nowMs;
-    this.logger.warn('[AgentTranscriptStorage] VM Postgres volume disk usage is unknown; keeping the normal 7-day retention policy and allowing transcript ingestion unless a prior measured critical pause is still active');
+    this.logger.warn('[AgentTranscriptStorage] VM Postgres volume disk usage is unknown; allowing transcript inserts unless a prior measured critical pause is still active');
   }
 
   private toMiB(bytes: number): number {

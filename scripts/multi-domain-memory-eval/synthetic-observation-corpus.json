@@ -1,0 +1,5105 @@
+{
+ "syntheticOnly": true,
+ "description": "Fictional eight-domain observation corpus for the multi-domain recall retrieval benchmark. Every name, place, machine and fact is invented. Generated deterministically (seed 20261214).",
+ "seed": 20261214,
+ "volumes": {
+  "projects": 140,
+  "human": 70,
+  "agent": 60,
+  "environment": 50,
+  "world": 30,
+  "business": 20,
+  "skills": 8,
+  "observation": 6
+ },
+ "observations": [
+  {
+   "observationId": "b61b29bc-42eb-4771-8664-9351d52c36fa",
+   "revisionId": "462f61c3-4629-456f-84ab-ac5d82bd0e83",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Copperleaf schedule uses the shared deploy schedule.",
+   "createdAt": "2026-11-03T01:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-016"
+  },
+  {
+   "observationId": "5d5ebccd-478c-4743-8fec-840324563a39",
+   "revisionId": "ba8c953d-c99b-47b1-8baa-0e6bfc545ef8",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Driftwood migration was split into two tickets.",
+   "createdAt": "2026-11-27T17:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-004"
+  },
+  {
+   "observationId": "3d6d3769-1e8e-4608-8e29-ed7bd14f3f93",
+   "revisionId": "088a1060-e9bd-4342-8fbc-72df6010ad98",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon ticket moved to the next sprint.",
+   "createdAt": "2026-11-04T03:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-040"
+  },
+  {
+   "observationId": "2382594d-311e-43c2-85eb-77337d2332a0",
+   "revisionId": "a4f8d1bb-62c2-43d4-805c-6936dd5d8424",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Bluegill build moved to the next sprint.",
+   "createdAt": "2026-11-17T13:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-012"
+  },
+  {
+   "observationId": "59e63d9d-b770-467f-8d02-062e755b2999",
+   "revisionId": "b1a34e9f-d2cc-4571-8067-eeb6c0d1de6b",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Copperleaf dashboard needs a second reviewer.",
+   "createdAt": "2026-11-06T00:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-034"
+  },
+  {
+   "observationId": "caab665c-2099-445e-8722-32168ee6996a",
+   "revisionId": "beefc54b-e768-4c42-87df-ea241c2a7c51",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon release ships with the color theme update.",
+   "createdAt": "2026-11-22T06:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-037"
+  },
+  {
+   "observationId": "6c6f1871-4183-4263-8fa7-38ed68bde998",
+   "revisionId": "e6c5e966-a59b-42cf-893f-56f3f823f55a",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon migration uses the shared deploy schedule.",
+   "createdAt": "2026-11-15T22:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-040"
+  },
+  {
+   "observationId": "a6383ca0-b272-454a-864e-0d10b3c5c4ff",
+   "revisionId": "1cc63423-4ae7-436f-8b67-131df72a338f",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon deploy is blocked on the staging database.",
+   "createdAt": "2026-11-27T20:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-019"
+  },
+  {
+   "observationId": "d862434d-10fa-4cc6-821b-e90c96b53a4a",
+   "revisionId": "6e0345a3-cfc1-433e-8d49-4325bffd6bb7",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Copperleaf schedule keeps a weekly status note.",
+   "createdAt": "2026-11-07T21:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-040"
+  },
+  {
+   "observationId": "4df98d9d-38f9-40e8-8657-60e96ddfd9ab",
+   "revisionId": "361b783f-950f-4303-8c1c-f6fcd58e19fb",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Saltmarsh build is blocked on the staging database.",
+   "createdAt": "2026-11-06T06:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-033"
+  },
+  {
+   "observationId": "ff93eb31-d55e-4772-8c6f-750b46c5c399",
+   "revisionId": "40ee2cc6-3221-45e6-8bad-1ee09b3bb997",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Ironfern migration targets the spring milestone.",
+   "createdAt": "2026-11-09T23:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-010"
+  },
+  {
+   "observationId": "d95fb923-6958-46f6-8ab9-57a4c8c54ec5",
+   "revisionId": "a65292bb-3557-41e7-8340-178346b18257",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Saltmarsh review adds a nightly build check.",
+   "createdAt": "2026-11-24T20:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-004"
+  },
+  {
+   "observationId": "5848e0f8-94aa-4b87-8308-12ef36667609",
+   "revisionId": "9bf694df-aaca-4585-8108-6a2306c0da57",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon deploy targets the spring milestone.",
+   "createdAt": "2026-11-11T05:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-024"
+  },
+  {
+   "observationId": "f374ec18-3f77-4e13-800f-e86c83e5d1bf",
+   "revisionId": "a83e6df5-41bd-45f3-806b-7c34bd3bfa88",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon migration is blocked on the staging database.",
+   "createdAt": "2026-11-01T16:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-021"
+  },
+  {
+   "observationId": "cd8810e7-881e-400c-8796-0ac74eda4f06",
+   "revisionId": "10733436-b38c-41c7-802a-f28f17e6c491",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Saltmarsh schedule adds a nightly build check.",
+   "createdAt": "2026-11-21T08:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-026"
+  },
+  {
+   "observationId": "4a7527fd-42f5-4d21-814f-77b0fbe5be83",
+   "revisionId": "e6a0173b-b300-4683-82a1-f8f504745897",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Driftwood schedule adds a nightly build check.",
+   "createdAt": "2026-11-08T20:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-006"
+  },
+  {
+   "observationId": "f718b916-00e8-4708-875a-69438da1e2ea",
+   "revisionId": "3eddc251-8dd0-4782-850d-0d1434046fea",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Saltmarsh build was split into two tickets.",
+   "createdAt": "2026-11-09T19:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-017"
+  },
+  {
+   "observationId": "eb39cd20-0947-41a5-844e-cab20b9a4227",
+   "revisionId": "ae1ab61b-18e8-4152-8e6f-81a372d49531",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Ironfern build keeps a weekly status note.",
+   "createdAt": "2026-11-23T05:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-031"
+  },
+  {
+   "observationId": "963bace2-3bdb-43be-8b41-38b45417a01a",
+   "revisionId": "75479673-0b03-4b97-8cb2-11a510b43024",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Copperleaf backlog keeps a weekly status note.",
+   "createdAt": "2026-11-08T01:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-019"
+  },
+  {
+   "observationId": "e36739e3-9486-4927-8c62-5e01936ec774",
+   "revisionId": "204ef46a-9b79-4afe-844c-4f498d9523d2",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Saltmarsh sprint is blocked on the staging database.",
+   "createdAt": "2026-11-06T08:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-030"
+  },
+  {
+   "observationId": "bf5951be-c525-42e1-8ca1-f605a8f85aa6",
+   "revisionId": "4f7b2299-b70c-44b8-83b4-28116a6a95d1",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Ironfern backlog adds a nightly build check.",
+   "createdAt": "2026-11-19T19:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-018"
+  },
+  {
+   "observationId": "16054ce9-f5fd-49ee-853e-348df6302077",
+   "revisionId": "ce2c8eda-828e-4016-8381-e0a317dfa18a",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Bluegill schedule was split into two tickets.",
+   "createdAt": "2026-11-12T19:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-025"
+  },
+  {
+   "observationId": "d86aff78-b8a4-4b00-866d-4f9e4a07fffa",
+   "revisionId": "a17ccc18-6aa6-4a80-838e-57912a16ec7b",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Ironfern migration uses the shared deploy schedule.",
+   "createdAt": "2026-11-12T08:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-028"
+  },
+  {
+   "observationId": "1803df8f-12ec-445b-8ee6-463f2e2314e2",
+   "revisionId": "a72bf27c-cd91-40e1-879b-5335e5f16886",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Driftwood ticket is blocked on the staging database.",
+   "createdAt": "2026-11-08T06:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-035"
+  },
+  {
+   "observationId": "b592348a-d230-4580-8f4d-8fb47cedfe55",
+   "revisionId": "534b92d9-089a-43da-863d-9082c283ec79",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Copperleaf dashboard ships with the color theme update.",
+   "createdAt": "2026-11-08T23:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-036"
+  },
+  {
+   "observationId": "b7760bec-ccb8-41eb-8bce-e667d1e7e463",
+   "revisionId": "e1ff0c97-3d04-4de6-833a-922fea3440d7",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Bluegill deploy waits on the design review.",
+   "createdAt": "2026-11-08T06:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-013"
+  },
+  {
+   "observationId": "b741f435-c8db-48bf-8a36-fe25d31fa5f5",
+   "revisionId": "40396a97-cbc7-406e-8a19-88f361545955",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Driftwood sprint waits on the design review.",
+   "createdAt": "2026-11-11T08:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-035"
+  },
+  {
+   "observationId": "b1eda886-0825-471a-8836-55fe5975dbfc",
+   "revisionId": "6e13e22c-22d1-4ac0-83ec-1ffecedcce72",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Bluegill ticket was split into two tickets.",
+   "createdAt": "2026-11-07T14:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-035"
+  },
+  {
+   "observationId": "dc350297-a923-4007-8e88-3fb02e1e7562",
+   "revisionId": "9bad358d-9a93-4fc7-8339-bdbe3228c8e8",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Copperleaf build waits on the design review.",
+   "createdAt": "2026-11-22T18:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-002"
+  },
+  {
+   "observationId": "d458e3e2-0563-4ca0-8ac7-ae427d83e3b7",
+   "revisionId": "98d72e17-caa2-48a9-8124-ca0bd7b13804",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Ironfern migration adds a nightly build check.",
+   "createdAt": "2026-11-25T03:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-001"
+  },
+  {
+   "observationId": "10a63710-77e2-44e0-8e2d-74b6ce7c194a",
+   "revisionId": "457b3fd9-9e5f-4056-8e1f-dd3569e6a601",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Ironfern ticket needs a second reviewer.",
+   "createdAt": "2026-11-27T04:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-023"
+  },
+  {
+   "observationId": "281e65c7-1817-4256-8b4e-89e0e055e0d2",
+   "revisionId": "69ae29e8-cc5c-481a-8f0a-16fe1984156f",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon review targets the spring milestone.",
+   "createdAt": "2026-11-12T04:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-005"
+  },
+  {
+   "observationId": "57519f15-472a-47e9-81b4-a38d5c7af876",
+   "revisionId": "ddea8be6-1662-470e-812e-82a7db8e2e40",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Bluegill ticket waits on the design review.",
+   "createdAt": "2026-11-11T10:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-032"
+  },
+  {
+   "observationId": "ecccb1c2-fed7-433b-8bd4-cf21b6fb147d",
+   "revisionId": "d341507c-e69e-45ea-8d4b-a417ee8760f4",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Ironfern release is blocked on the staging database.",
+   "createdAt": "2026-11-19T13:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-038"
+  },
+  {
+   "observationId": "99e5cc53-5f1e-449b-8da4-85d34f2e35eb",
+   "revisionId": "d7303d51-b9de-4b1c-81a0-e7b1886fc845",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Ironfern dashboard targets the spring milestone.",
+   "createdAt": "2026-11-08T17:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-007"
+  },
+  {
+   "observationId": "66653d49-b880-4944-85c2-fa0fc488858d",
+   "revisionId": "483f681f-484c-4da1-8a10-c6f4bab61c6c",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Driftwood dashboard uses the shared deploy schedule.",
+   "createdAt": "2026-11-25T13:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-006"
+  },
+  {
+   "observationId": "9bceac26-8de9-4941-8be0-1b212010b0f9",
+   "revisionId": "5213eea3-b602-487c-8e2e-f84ee233b2ea",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Saltmarsh build moved to the next sprint.",
+   "createdAt": "2026-11-12T02:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-006"
+  },
+  {
+   "observationId": "6cf5b5a9-ad76-4ecb-8bcb-9dbeb0f29681",
+   "revisionId": "ce45251e-fd31-4d68-88e1-07cd506b0f53",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Driftwood migration is blocked on the staging database.",
+   "createdAt": "2026-11-09T05:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-017"
+  },
+  {
+   "observationId": "8a906e78-4e7e-403f-84a1-ce687354a9c4",
+   "revisionId": "5c74f49a-b514-498d-85a6-bec3b5541193",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon sprint uses the shared deploy schedule.",
+   "createdAt": "2026-11-02T05:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-029"
+  },
+  {
+   "observationId": "23ac2c36-9ba1-4831-8cb3-140e89804300",
+   "revisionId": "f57cde8e-22e9-4a30-8eb6-559ac0cb40ea",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Saltmarsh migration ships with the color theme update.",
+   "createdAt": "2026-11-04T22:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-027"
+  },
+  {
+   "observationId": "fe49b3e8-79b9-42b4-8ba6-5cb19106bf32",
+   "revisionId": "18e464cf-335b-4dd6-8f6e-2c4bceae4701",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Saltmarsh backlog uses the shared deploy schedule.",
+   "createdAt": "2026-11-16T20:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-014"
+  },
+  {
+   "observationId": "5666d3f3-da75-43a3-8b6c-659562d7db37",
+   "revisionId": "40983089-3a80-4590-8739-ad36ac7b0e1e",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Copperleaf release needs a second reviewer.",
+   "createdAt": "2026-11-10T06:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-037"
+  },
+  {
+   "observationId": "cf4d4471-f562-46ec-8d53-d3af853b3620",
+   "revisionId": "83a9f33f-a407-4817-8aba-3fc119a6c2b5",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Bluegill review was split into two tickets.",
+   "createdAt": "2026-11-27T04:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-028"
+  },
+  {
+   "observationId": "b3f3f3ea-d5c7-4114-83c3-aba336edaada",
+   "revisionId": "15af4220-337e-4e45-86ee-29975aeaa93d",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Ironfern schedule needs a second reviewer.",
+   "createdAt": "2026-11-09T14:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-036"
+  },
+  {
+   "observationId": "213973e5-0941-47da-89eb-c8597d2995fb",
+   "revisionId": "3c5f2092-eff5-453e-8b1a-bc731dc5345c",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Ironfern build is blocked on the staging database.",
+   "createdAt": "2026-11-12T19:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-015"
+  },
+  {
+   "observationId": "58d2bfac-e9c2-4afd-867e-09d34f2ef730",
+   "revisionId": "b18e9539-9dc5-48c9-8d23-1b678bd3a7fe",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Copperleaf review needs a second reviewer.",
+   "createdAt": "2026-11-07T13:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-008"
+  },
+  {
+   "observationId": "d9aca802-2270-484e-8753-0118eca47ae3",
+   "revisionId": "4780bbdb-8a7b-48ee-80f6-3f34f0278c79",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Driftwood schedule needs a second reviewer.",
+   "createdAt": "2026-11-09T23:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-039"
+  },
+  {
+   "observationId": "e0d5a9ad-d34f-4eec-8e7c-1b1b97749d1d",
+   "revisionId": "b54f8f94-6e1c-4597-878e-69a8da067f77",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Copperleaf backlog uses the shared deploy schedule.",
+   "createdAt": "2026-11-09T23:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-024"
+  },
+  {
+   "observationId": "f86dd49a-a083-4150-836a-c7dd7ba5037d",
+   "revisionId": "d770a553-e7a4-4b2d-852e-d33270ca589a",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon schedule was split into two tickets.",
+   "createdAt": "2026-11-28T06:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-004"
+  },
+  {
+   "observationId": "14090c26-b462-4323-806e-c61c9c8af3c0",
+   "revisionId": "40532319-0414-47d6-8110-154d53041dc7",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon migration ships with the color theme update.",
+   "createdAt": "2026-11-11T20:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-023"
+  },
+  {
+   "observationId": "30f3079f-c48d-4923-8182-49bd6efdbb4d",
+   "revisionId": "3618b203-6084-45bc-8dc3-038b68a8614d",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Copperleaf ticket moved to the next sprint.",
+   "createdAt": "2026-11-27T22:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-026"
+  },
+  {
+   "observationId": "9a570ab8-1b20-41c8-882d-9d4a64454d95",
+   "revisionId": "47a28f33-8306-4259-8ea4-9b5fccd80d0c",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon backlog adds a nightly build check.",
+   "createdAt": "2026-11-19T08:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-015"
+  },
+  {
+   "observationId": "1bb09a18-2b1a-4054-8c62-8a4e54ffed06",
+   "revisionId": "84a76f1e-7ce9-41fa-82bf-1a2a9999348f",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon dashboard waits on the design review.",
+   "createdAt": "2026-11-08T11:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-001"
+  },
+  {
+   "observationId": "2eb0d2b9-5aab-41f9-8a1a-959f417d15f3",
+   "revisionId": "9ca5a7e7-f3e9-4e29-8008-e41fb8bab648",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon build adds a nightly build check.",
+   "createdAt": "2026-11-06T01:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-005"
+  },
+  {
+   "observationId": "1175d24b-3827-4c05-8b26-b90476ab8e73",
+   "revisionId": "c669adab-cad5-426d-8085-64c67e050400",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon release adds a nightly build check.",
+   "createdAt": "2026-11-02T22:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-018"
+  },
+  {
+   "observationId": "69db7f78-cc83-49d2-8e62-6a5847ffeb14",
+   "revisionId": "9ee6555d-c369-4bff-8761-f234a9e047a5",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Bluegill deploy moved to the next sprint.",
+   "createdAt": "2026-11-10T00:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-013"
+  },
+  {
+   "observationId": "ae5af128-3a73-42e5-892e-431593af0850",
+   "revisionId": "ff21fec6-10eb-4ec3-8ae0-0502533ac415",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Saltmarsh release ships with the color theme update.",
+   "createdAt": "2026-11-12T14:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-033"
+  },
+  {
+   "observationId": "ebe59c77-af28-4f21-85b7-97465577094c",
+   "revisionId": "eab08260-ad3e-446d-8f44-246e958ce1f2",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Saltmarsh release needs a second reviewer.",
+   "createdAt": "2026-11-05T14:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-023"
+  },
+  {
+   "observationId": "e33275f2-ea0d-450e-8c22-483590aa9552",
+   "revisionId": "8449a1a5-3718-4dd2-81b4-03cddaa58c7c",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Ironfern migration needs a second reviewer.",
+   "createdAt": "2026-11-03T18:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-031"
+  },
+  {
+   "observationId": "80403c59-974a-4685-85b0-b3d71801889d",
+   "revisionId": "23e590fe-0323-4661-8126-9a26aec16b5d",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Ironfern dashboard ships with the color theme update.",
+   "createdAt": "2026-11-24T06:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-030"
+  },
+  {
+   "observationId": "edd924b2-fb03-41cd-829e-35a46e45824b",
+   "revisionId": "fbd7a98b-8565-4576-8c06-9b4b62540083",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Bluegill release keeps a weekly status note.",
+   "createdAt": "2026-11-16T05:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-013"
+  },
+  {
+   "observationId": "9d05f8f5-1611-4313-8c86-ee6547bf36fe",
+   "revisionId": "ad669df5-23d1-457d-8c53-a1996c644e14",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Saltmarsh dashboard needs a second reviewer.",
+   "createdAt": "2026-11-16T12:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-011"
+  },
+  {
+   "observationId": "f7c26730-579a-4116-86a8-e82cc79819be",
+   "revisionId": "b0df25c3-5a87-453b-8938-95222be4fa5a",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Ironfern ticket keeps a weekly status note.",
+   "createdAt": "2026-11-01T11:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-029"
+  },
+  {
+   "observationId": "9bc6a7ca-56eb-47c9-80d2-da63fd25e47a",
+   "revisionId": "fb7bda57-6255-4373-8786-d2b678fa7a22",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Saltmarsh backlog needs a second reviewer.",
+   "createdAt": "2026-11-19T01:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-007"
+  },
+  {
+   "observationId": "fc914ae1-3198-47f9-89c7-c172bb6add54",
+   "revisionId": "a51ee30e-d256-4e70-8582-0b0795462332",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Copperleaf dashboard ships with the color theme update.",
+   "createdAt": "2026-11-27T16:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-003"
+  },
+  {
+   "observationId": "4ec5449e-81f7-4dda-8340-14196629444f",
+   "revisionId": "3df7fecf-b8f9-4a8b-81ab-a1193b2d51bc",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Driftwood release adds a nightly build check.",
+   "createdAt": "2026-11-14T21:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-034"
+  },
+  {
+   "observationId": "1ce05ada-2b84-426f-8b24-0be8471f9ce6",
+   "revisionId": "18f54919-59bc-4d6b-8f63-fcc67696092e",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Ironfern sprint needs a second reviewer.",
+   "createdAt": "2026-11-01T14:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-028"
+  },
+  {
+   "observationId": "0a45f168-4f23-4bcf-8316-e4abe233ba5a",
+   "revisionId": "76e93f0c-cf6b-4ab0-85dd-299d46d3b8ee",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon deploy uses the shared deploy schedule.",
+   "createdAt": "2026-11-10T02:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-008"
+  },
+  {
+   "observationId": "465d727e-2c37-4f57-85df-f2da0354fbca",
+   "revisionId": "29279537-3938-4dd1-8d8a-105fd3271402",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Saltmarsh schedule keeps a weekly status note.",
+   "createdAt": "2026-11-21T05:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-018"
+  },
+  {
+   "observationId": "f108c44c-1b54-4b59-85a2-21b5d3b333ff",
+   "revisionId": "a1f91f2d-14a4-43cc-8e96-301a8b6d6d78",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Saltmarsh backlog ships with the color theme update.",
+   "createdAt": "2026-11-01T23:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-015"
+  },
+  {
+   "observationId": "406a9828-9088-4f68-8b1c-08b695d205d5",
+   "revisionId": "d844394d-05e4-4e04-87a9-de68933eab3b",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon deploy needs a second reviewer.",
+   "createdAt": "2026-11-02T21:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-013"
+  },
+  {
+   "observationId": "92bdc7d7-09c4-422a-836d-71a3a74c56c6",
+   "revisionId": "690d33a6-dab0-4824-87ce-29b8f06aed8d",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Ironfern migration uses the shared deploy schedule.",
+   "createdAt": "2026-11-24T12:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-037"
+  },
+  {
+   "observationId": "3a1bbfda-9e9a-4566-8f14-bccf0b6692a8",
+   "revisionId": "a950627a-341e-45fb-81e4-05098fa1ad9b",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Ironfern dashboard adds a nightly build check.",
+   "createdAt": "2026-11-22T16:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-024"
+  },
+  {
+   "observationId": "f808c445-f70b-4906-8f9f-c6e7753d1c2d",
+   "revisionId": "1d6d7f2c-52bb-49ae-8304-1b171005a153",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon backlog targets the spring milestone.",
+   "createdAt": "2026-11-08T03:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-024"
+  },
+  {
+   "observationId": "3fc126f1-d7c9-4edf-893e-d13536af3fa7",
+   "revisionId": "802cb7ef-538f-409e-80d5-acf2a0eaddb8",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Saltmarsh release was split into two tickets.",
+   "createdAt": "2026-11-15T10:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-024"
+  },
+  {
+   "observationId": "2bdcb580-91cd-4e96-80bc-526b38cbbac2",
+   "revisionId": "35f134ae-3f9d-49ee-8ddd-d09a8610c94f",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Driftwood release ships with the color theme update.",
+   "createdAt": "2026-11-12T04:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-012"
+  },
+  {
+   "observationId": "12b8586e-35da-4239-82af-6b22c2a9ff72",
+   "revisionId": "c856876a-c534-45aa-8b25-9e1cc3df0621",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Ironfern review moved to the next sprint.",
+   "createdAt": "2026-11-21T08:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-007"
+  },
+  {
+   "observationId": "d4d5e2b4-eb31-47b2-8f0d-27a1651987ae",
+   "revisionId": "bf106567-90e6-4622-8bfe-a6a11e916dd6",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon review is blocked on the staging database.",
+   "createdAt": "2026-11-20T02:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-009"
+  },
+  {
+   "observationId": "fbb6c49d-0ac2-43a5-8429-a241be1379d4",
+   "revisionId": "a972d7b1-5a36-4fb4-8d7b-8a75d36fe174",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Bluegill migration waits on the design review.",
+   "createdAt": "2026-11-03T12:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-021"
+  },
+  {
+   "observationId": "a79df0cb-3f9a-4c57-8bf2-ce24316b37d7",
+   "revisionId": "b99bd3fb-8ae2-4886-8773-097ad8e1777b",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Copperleaf sprint adds a nightly build check.",
+   "createdAt": "2026-11-09T10:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-010"
+  },
+  {
+   "observationId": "f38d1e45-7c50-4470-8015-db3a4f349bcb",
+   "revisionId": "c889fa75-cec9-4219-8d85-6998e54fc2a4",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Bluegill dashboard needs a second reviewer.",
+   "createdAt": "2026-11-08T18:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-002"
+  },
+  {
+   "observationId": "e8557f96-9ff0-4bd6-86d9-cfe30822c5c3",
+   "revisionId": "5144d962-9fb4-440a-8bd5-593893c968d3",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon ticket keeps a weekly status note.",
+   "createdAt": "2026-11-21T01:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-005"
+  },
+  {
+   "observationId": "b86ae572-6842-426e-816d-b9ef14c9a0af",
+   "revisionId": "1a1a6a1b-ad46-4b3a-8d53-762b8cfaafbc",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Ironfern schedule keeps a weekly status note.",
+   "createdAt": "2026-11-05T14:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-037"
+  },
+  {
+   "observationId": "9770572d-e485-4318-879f-c91417405eb0",
+   "revisionId": "8a4ab330-1a06-457e-8023-f7d41591d6d6",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Driftwood ticket is blocked on the staging database.",
+   "createdAt": "2026-11-16T22:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-008"
+  },
+  {
+   "observationId": "a6fd749f-44d4-4ad9-8530-441548817f44",
+   "revisionId": "e0b920e4-92b1-4659-8097-2c319b1a8bb5",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Copperleaf dashboard keeps a weekly status note.",
+   "createdAt": "2026-11-27T18:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-033"
+  },
+  {
+   "observationId": "2c2237cc-37d9-42d4-8a10-0352ca068acd",
+   "revisionId": "12f9721a-f452-4eb4-84fc-c08d511c0e02",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Saltmarsh migration waits on the design review.",
+   "createdAt": "2026-11-27T21:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-038"
+  },
+  {
+   "observationId": "0cb57bf4-573e-4253-8f55-9f0bab736592",
+   "revisionId": "1628d20d-ede2-4186-871b-0715e81d70ab",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Ironfern backlog moved to the next sprint.",
+   "createdAt": "2026-11-12T18:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-013"
+  },
+  {
+   "observationId": "1cc1729a-05c1-42af-81f2-57e03208ca80",
+   "revisionId": "a158e988-be37-4794-830c-262fc5332520",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Saltmarsh backlog keeps a weekly status note.",
+   "createdAt": "2026-11-04T10:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-009"
+  },
+  {
+   "observationId": "febe4c17-2ffa-4227-899d-a8494ba3c3bf",
+   "revisionId": "88146e3e-0074-4ab6-8c54-bec02be1bb78",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Bluegill deploy adds a nightly build check.",
+   "createdAt": "2026-11-09T05:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-005"
+  },
+  {
+   "observationId": "e541117c-3b92-4a91-8e52-bf6c06c7819c",
+   "revisionId": "ef6bc1d9-ecc8-4026-85e2-0c4ebee6ead1",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Copperleaf schedule is blocked on the staging database.",
+   "createdAt": "2026-11-12T02:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-014"
+  },
+  {
+   "observationId": "150ad1e1-809e-4a30-8674-f8f452a3a9e5",
+   "revisionId": "ef42db8b-ac40-47f5-8ff5-11241749f0c0",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Driftwood review uses the shared deploy schedule.",
+   "createdAt": "2026-11-16T10:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-014"
+  },
+  {
+   "observationId": "717d2a09-aea7-4e77-8601-8d07b62bd7ba",
+   "revisionId": "bb02dece-4f90-4d5e-876b-fb6cae8095ea",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Copperleaf sprint moved to the next sprint.",
+   "createdAt": "2026-11-07T05:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-038"
+  },
+  {
+   "observationId": "9f0ab7c8-f302-4246-855d-3a5cdd9bdaab",
+   "revisionId": "d348a80e-c944-4c4a-8763-09000d92710c",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon schedule waits on the design review.",
+   "createdAt": "2026-11-11T07:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-032"
+  },
+  {
+   "observationId": "b684ac69-6d06-47c2-8ddb-8cccaff9c150",
+   "revisionId": "11a6b2e6-e7b0-421d-8b64-a02842dde075",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Saltmarsh schedule adds a nightly build check.",
+   "createdAt": "2026-11-07T07:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-001"
+  },
+  {
+   "observationId": "eaf10abe-0e05-4812-8c48-418a13e62ae5",
+   "revisionId": "dddf5d5c-20ad-4bbb-85d9-43597b0a3398",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Driftwood migration keeps a weekly status note.",
+   "createdAt": "2026-11-17T02:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-024"
+  },
+  {
+   "observationId": "81de08a3-2309-4f14-88c9-1fd526f8fee2",
+   "revisionId": "5b34585b-749c-40db-8fd6-ed3da011ac0b",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Copperleaf dashboard was split into two tickets.",
+   "createdAt": "2026-11-22T18:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-002"
+  },
+  {
+   "observationId": "62421ed9-9710-460a-8af0-ca93d65bb869",
+   "revisionId": "46096995-6f96-405a-8f6d-578183ca694a",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon build was split into two tickets.",
+   "createdAt": "2026-11-21T05:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-008"
+  },
+  {
+   "observationId": "93b53253-fa28-4de8-8984-355bd74afd47",
+   "revisionId": "e725f2e3-c37d-4664-8121-7a85dee151ab",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Copperleaf schedule waits on the design review.",
+   "createdAt": "2026-11-15T02:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-031"
+  },
+  {
+   "observationId": "8930e1e4-b0d2-4e91-8fac-7397810a22f6",
+   "revisionId": "5f5e0888-4d7f-463e-8858-88da7a8594ae",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Driftwood build targets the spring milestone.",
+   "createdAt": "2026-11-26T23:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-038"
+  },
+  {
+   "observationId": "958d0b58-d2ff-4590-88db-c5481c722110",
+   "revisionId": "ab9f94fc-bc53-48ed-864a-24ec956999ae",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Saltmarsh release ships with the color theme update.",
+   "createdAt": "2026-11-26T18:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-023"
+  },
+  {
+   "observationId": "92687036-6fd1-4e2c-8ba6-87c3eae4e512",
+   "revisionId": "bdd2dadb-6b63-4608-86ee-3a412767acdc",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Driftwood review was split into two tickets.",
+   "createdAt": "2026-11-24T11:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-002"
+  },
+  {
+   "observationId": "12b25799-daad-42fd-84d7-3c2c5af5e72d",
+   "revisionId": "d5492985-64b4-44b7-8685-f80c5c9cf929",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon build uses the shared deploy schedule.",
+   "createdAt": "2026-11-27T02:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-037"
+  },
+  {
+   "observationId": "51b65675-9e63-4f28-8dc5-fb8add770bef",
+   "revisionId": "de9ea7aa-6b95-4e55-88d0-b69a95d55c03",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Ironfern dashboard ships with the color theme update.",
+   "createdAt": "2026-11-15T14:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-037"
+  },
+  {
+   "observationId": "64f7ef2c-a466-4eff-83c7-40c9dc762ba9",
+   "revisionId": "a5eeecf5-7de4-4475-8d41-126d11eb6d7c",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Driftwood migration ships with the color theme update.",
+   "createdAt": "2026-11-14T05:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-029"
+  },
+  {
+   "observationId": "c02f0410-419d-4330-841e-44b6bee5c728",
+   "revisionId": "b0699e96-ae1a-4bd7-8770-99a4aafacf3a",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Saltmarsh release was split into two tickets.",
+   "createdAt": "2026-11-28T22:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-013"
+  },
+  {
+   "observationId": "1c9daceb-d834-42a8-8f92-994c2b002abe",
+   "revisionId": "19522130-72c6-4da5-885c-4dd901c16f75",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Bluegill ticket needs a second reviewer.",
+   "createdAt": "2026-11-19T14:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-033"
+  },
+  {
+   "observationId": "2a0c0339-1e6b-46d9-8ade-105dd4ff0dd0",
+   "revisionId": "268f3bd1-2c48-4d81-8f3b-9bba5361b0d4",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Driftwood dashboard is blocked on the staging database.",
+   "createdAt": "2026-11-25T07:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-026"
+  },
+  {
+   "observationId": "f17a526d-f761-48c0-813f-84845431b441",
+   "revisionId": "82cbf4ff-0431-48b0-804a-a498a5aa25b3",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Copperleaf sprint was split into two tickets.",
+   "createdAt": "2026-11-23T23:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-005"
+  },
+  {
+   "observationId": "a20cda4d-acfd-47e2-8a25-332971b62bf7",
+   "revisionId": "dac07e71-c0b7-40f9-8481-0ab419b362fc",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Driftwood deploy targets the spring milestone.",
+   "createdAt": "2026-11-15T21:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-036"
+  },
+  {
+   "observationId": "375d1710-3ea6-4365-8b7c-33b0f1dadb42",
+   "revisionId": "69c3034b-eaa2-434e-8bce-e0591e307c92",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Bluegill schedule keeps a weekly status note.",
+   "createdAt": "2026-11-11T11:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-003"
+  },
+  {
+   "observationId": "479a85a2-30d1-4401-8e36-54744744ba75",
+   "revisionId": "253e0a9d-2cd1-40db-886f-2dfa576641a4",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Ironfern dashboard waits on the design review.",
+   "createdAt": "2026-11-09T15:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-034"
+  },
+  {
+   "observationId": "5ca14b92-04f1-48b9-8a83-03f4793e66d6",
+   "revisionId": "67c3c556-54ef-4b6d-850b-9a7074b5654e",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Ironfern sprint ships with the color theme update.",
+   "createdAt": "2026-11-13T04:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-008"
+  },
+  {
+   "observationId": "9d17745a-4685-4368-8240-2f4940cc2cc7",
+   "revisionId": "180acb82-84b6-48fe-8c4f-dcb3597517cf",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Ironfern release ships with the color theme update.",
+   "createdAt": "2026-11-22T12:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-040"
+  },
+  {
+   "observationId": "d454f5fc-1b2c-476b-841b-4f1886e45860",
+   "revisionId": "97e5a509-53bf-491f-8d22-a6a04ad08f46",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Saltmarsh build needs a second reviewer.",
+   "createdAt": "2026-11-24T03:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-005"
+  },
+  {
+   "observationId": "4a9e9873-17a1-4ac0-8860-980f91018a58",
+   "revisionId": "cf05a7cb-78e6-4323-87aa-098226f5b2b5",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Saltmarsh backlog ships with the color theme update.",
+   "createdAt": "2026-11-12T00:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-030"
+  },
+  {
+   "observationId": "d94e4367-a730-4ae8-8844-8177cff2b2f5",
+   "revisionId": "fffcfee5-1c9f-4af6-85ad-8ffb5790ae8a",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Saltmarsh review targets the spring milestone.",
+   "createdAt": "2026-11-21T05:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-040"
+  },
+  {
+   "observationId": "783be5ac-6578-40f7-8f46-34e046711929",
+   "revisionId": "df9731dd-870d-4718-8dca-614773b04602",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Saltmarsh schedule adds a nightly build check.",
+   "createdAt": "2026-11-13T03:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-007"
+  },
+  {
+   "observationId": "329677e0-acbe-443a-819c-aee2a1cf833a",
+   "revisionId": "76dd327d-f2b8-4ab6-8612-f18e94ef194b",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Bluegill release adds a nightly build check.",
+   "createdAt": "2026-11-13T18:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-026"
+  },
+  {
+   "observationId": "f9ff4f7e-86e5-4279-8c9b-cb40ed6209bc",
+   "revisionId": "46b78a1a-31b7-43b7-8915-ea12a5283dbd",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Copperleaf migration ships with the color theme update.",
+   "createdAt": "2026-11-07T06:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-032"
+  },
+  {
+   "observationId": "e6087c81-e41e-4a4f-8756-8b7ee3dae121",
+   "revisionId": "7a6f0c41-489b-419a-8c42-8a05905592b7",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Copperleaf sprint needs a second reviewer.",
+   "createdAt": "2026-11-13T09:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-014"
+  },
+  {
+   "observationId": "f5239eed-86ce-44d5-85a0-07eae366596f",
+   "revisionId": "d202d084-8ea2-44f0-8173-90e68c2cbfd6",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Bluegill backlog is blocked on the staging database.",
+   "createdAt": "2026-11-11T02:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-006"
+  },
+  {
+   "observationId": "b4332f7a-fe74-4a4b-8a28-47d3842e46c2",
+   "revisionId": "84ed575e-dcc8-4139-84db-fc7b2386b127",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Bluegill dashboard ships with the color theme update.",
+   "createdAt": "2026-11-19T23:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-036"
+  },
+  {
+   "observationId": "761521f6-98a6-4441-8764-a418256221c0",
+   "revisionId": "df8356e3-d4de-4318-83ac-12793dfa7e82",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Bluegill backlog uses the shared deploy schedule.",
+   "createdAt": "2026-11-12T10:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-031"
+  },
+  {
+   "observationId": "26a5cc11-e52f-4262-8e29-d42164206246",
+   "revisionId": "a95f1b31-e176-46b7-83b6-25e758b31012",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Bluegill schedule moved to the next sprint.",
+   "createdAt": "2026-11-05T04:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-020"
+  },
+  {
+   "observationId": "ca6b9770-4a63-413d-8ffe-f3c0c2678eb9",
+   "revisionId": "0ea0e3bb-1f87-4110-8d61-56e6841a3104",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Driftwood schedule keeps a weekly status note.",
+   "createdAt": "2026-11-28T12:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-040"
+  },
+  {
+   "observationId": "ecad4dd0-5ef4-431d-8977-b0d05f00554d",
+   "revisionId": "d4ee20a9-43f6-4c11-8407-6514f78af2bd",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Driftwood backlog uses the shared deploy schedule.",
+   "createdAt": "2026-11-22T09:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-033"
+  },
+  {
+   "observationId": "63053545-61cb-4266-80f6-f0e604dd2166",
+   "revisionId": "fefb96a8-cd94-4985-8592-da25b0aa33bb",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Driftwood sprint uses the shared deploy schedule.",
+   "createdAt": "2026-11-24T16:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-035"
+  },
+  {
+   "observationId": "343b96a0-6806-4b9d-841c-07a91b324f5c",
+   "revisionId": "b8940cfd-d4ea-40f2-8ee6-3bc8f09e2b41",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon release is blocked on the staging database.",
+   "createdAt": "2026-11-21T14:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-040"
+  },
+  {
+   "observationId": "8b5433e7-a423-4909-8f7d-4cf1e65f10e4",
+   "revisionId": "aa8bcf95-c0c9-469e-8c18-b5a94654b636",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon release ships with the color theme update.",
+   "createdAt": "2026-11-24T22:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-020"
+  },
+  {
+   "observationId": "5d6bf70a-dcad-4877-8965-d35d10ba00db",
+   "revisionId": "cfb54f51-3dc9-4e37-8dbf-0d663f2216ab",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Copperleaf schedule ships with the color theme update.",
+   "createdAt": "2026-11-20T01:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-028"
+  },
+  {
+   "observationId": "f2b5f3ac-0c82-47ce-8f2d-0e1aef6e3ecb",
+   "revisionId": "dbd4d951-529c-44db-84e1-05f905700f0d",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Saltmarsh backlog ships with the color theme update.",
+   "createdAt": "2026-11-28T02:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-021"
+  },
+  {
+   "observationId": "2a4bfb68-b0d3-4135-83f3-84e9d375163e",
+   "revisionId": "bfb32f30-8eb7-4077-862b-749d80ed207e",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Driftwood release uses the shared deploy schedule.",
+   "createdAt": "2026-11-27T08:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-004"
+  },
+  {
+   "observationId": "09920171-f6c4-407b-881a-a16549c4eb0d",
+   "revisionId": "1ea11e06-22d5-4180-803a-13046d5f3da8",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon schedule needs a second reviewer.",
+   "createdAt": "2026-11-25T07:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-025"
+  },
+  {
+   "observationId": "6a7c50a2-efc8-49ae-86d4-5bf418941806",
+   "revisionId": "748134a0-5cfa-4efa-8466-3b1aff8ed77e",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Copperleaf ticket needs a second reviewer.",
+   "createdAt": "2026-11-16T10:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-005"
+  },
+  {
+   "observationId": "63a2e588-0612-4b25-8a19-cc120f5bf520",
+   "revisionId": "61a276d9-edf5-4f65-8c08-0c04ae82bd5b",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon deploy was split into two tickets.",
+   "createdAt": "2026-11-24T05:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-025"
+  },
+  {
+   "observationId": "f1b46bbc-167f-47ae-83a5-d3538ad84250",
+   "revisionId": "efe962ef-8407-4591-85cc-2dfa571cbe2b",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Bluegill dashboard waits on the design review.",
+   "createdAt": "2026-11-20T21:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-005"
+  },
+  {
+   "observationId": "de83dd58-6efd-4e79-8172-1d5ac660571d",
+   "revisionId": "0e8e287a-54a2-4a0e-89f2-872142714198",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Bluegill sprint needs a second reviewer.",
+   "createdAt": "2026-11-26T02:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-010"
+  },
+  {
+   "observationId": "ef8807a5-255e-4748-8aba-e067ff3baa37",
+   "revisionId": "5b67f49d-5598-406e-829c-2077d06aed83",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon deploy needs a second reviewer.",
+   "createdAt": "2026-11-17T08:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-009"
+  },
+  {
+   "observationId": "6c7bebeb-f37f-487b-89cd-57793cbb8928",
+   "revisionId": "0afa813a-29d1-4551-8033-c8473ea4d82c",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Ironfern deploy waits on the design review.",
+   "createdAt": "2026-11-17T22:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-039"
+  },
+  {
+   "observationId": "bde02795-d064-44f2-8ec6-aa837c8f4e06",
+   "revisionId": "54f3cc45-aa7f-4fe4-8304-ff82e1277ddc",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon schedule moved to the next sprint.",
+   "createdAt": "2026-11-26T11:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-006"
+  },
+  {
+   "observationId": "3d08ece7-5b93-4107-811a-d5559b11749c",
+   "revisionId": "ecc7085d-f240-4e0c-88bc-df10d4edce8a",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo likes fewer notifications.",
+   "createdAt": "2026-11-13T05:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-025"
+  },
+  {
+   "observationId": "44f91839-4ccf-40a5-8bfe-b0f640b90d49",
+   "revisionId": "a6fe1b11-e5c2-4b29-88ec-a751290947d6",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo dislikes meetings after lunch.",
+   "createdAt": "2026-11-24T07:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-023"
+  },
+  {
+   "observationId": "b1cc9528-66e8-4081-8b83-335fbe8f7daa",
+   "revisionId": "7ecb7f6f-0c1a-45f9-8a5d-07d4a86ca84e",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo likes plain language in reviews.",
+   "createdAt": "2026-11-24T23:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-026"
+  },
+  {
+   "observationId": "d7f5a53a-9233-4059-830d-05a52a6b44b2",
+   "revisionId": "beedcaba-da27-426f-8145-92e51282298b",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo usually wants weekly summaries on Fridays.",
+   "createdAt": "2026-11-12T09:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-022"
+  },
+  {
+   "observationId": "5afec781-6f65-4eeb-8900-800d7b97f2ae",
+   "revisionId": "56efebf1-6fcf-4396-8b2d-a558efd653ae",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo likes meetings after lunch.",
+   "createdAt": "2026-11-03T16:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-013"
+  },
+  {
+   "observationId": "c46de554-6857-47d4-87f2-b3571973e372",
+   "revisionId": "090a8760-0b75-4781-85e2-470732538fce",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo asked for meetings after lunch.",
+   "createdAt": "2026-11-23T14:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-005"
+  },
+  {
+   "observationId": "bd699b84-8757-4314-8f71-a892f354492b",
+   "revisionId": "370b24ea-57a8-476d-80d2-3b8c6febcdf5",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo decided on the deploy schedule in the calendar.",
+   "createdAt": "2026-11-18T07:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-034"
+  },
+  {
+   "observationId": "94cb7e53-0ce7-44eb-8e84-2c263f1a6146",
+   "revisionId": "c341d044-4ac5-4363-81b1-e1c5818197fc",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo usually wants meetings after lunch.",
+   "createdAt": "2026-11-09T21:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-006"
+  },
+  {
+   "observationId": "1704eeea-92d2-48a3-8be8-96c17370c972",
+   "revisionId": "265b7b2e-6daf-4a99-8edc-a668ce25f50c",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo decided on weekly summaries on Fridays.",
+   "createdAt": "2026-11-12T22:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-005"
+  },
+  {
+   "observationId": "57025294-3070-46b4-8674-7a4b0c38c9fb",
+   "revisionId": "c98b28c6-03f9-4621-8995-b5fd0f03a558",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo asked for weekly summaries on Fridays.",
+   "createdAt": "2026-11-05T06:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-034"
+  },
+  {
+   "observationId": "e7d01947-ac13-4c5a-88b1-e6aef6d410da",
+   "revisionId": "ddef631f-17d4-4d63-8d3a-16cd9af60493",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo likes plain language in reviews.",
+   "createdAt": "2026-11-13T20:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-026"
+  },
+  {
+   "observationId": "bfcd4806-4e69-4466-865f-5a8420ea5e06",
+   "revisionId": "97534699-c26f-47b7-8457-6a9798489c6d",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo decided on bullet lists for plans.",
+   "createdAt": "2026-11-08T03:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-003"
+  },
+  {
+   "observationId": "c4d67399-a546-4a20-8f16-747a3220aca4",
+   "revisionId": "e89b5026-6272-4796-8ac9-a14912a9c07e",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo asked for weekly summaries on Fridays.",
+   "createdAt": "2026-11-19T17:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-038"
+  },
+  {
+   "observationId": "db2a9e4d-9eee-4811-8396-0bc31217184e",
+   "revisionId": "5d4e68f1-acc3-42a3-8451-28accd918aa7",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo dislikes short status updates in the morning.",
+   "createdAt": "2026-11-17T10:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-026"
+  },
+  {
+   "observationId": "4d0d4143-07a1-48fc-8420-71b0ae3e8315",
+   "revisionId": "2c8c19c1-65d5-44c4-8e70-591abaf689f0",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo usually wants the deploy schedule in the calendar.",
+   "createdAt": "2026-11-03T05:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-027"
+  },
+  {
+   "observationId": "1b5f9e11-6069-4f6d-8183-33daad5518ee",
+   "revisionId": "7e17debd-0693-4895-80b6-cb8f92d1e46d",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo likes bullet lists for plans.",
+   "createdAt": "2026-11-27T04:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-005"
+  },
+  {
+   "observationId": "8de16478-4620-4efa-8281-20272f6cb477",
+   "revisionId": "28af0a1f-f245-4ba2-81fb-f90399b0fb2f",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo dislikes short status updates in the morning.",
+   "createdAt": "2026-11-14T06:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-025"
+  },
+  {
+   "observationId": "d5974308-e944-43d3-82b4-331c6227117a",
+   "revisionId": "5b7401f3-a659-4611-8640-ed7683d2425f",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo decided on the deploy schedule in the calendar.",
+   "createdAt": "2026-11-26T12:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-004"
+  },
+  {
+   "observationId": "5c6f3a96-a569-4a0d-84fe-5b170661b9d9",
+   "revisionId": "d241bfce-36bc-4e22-8f2a-13c42476cb43",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo dislikes short status updates in the morning.",
+   "createdAt": "2026-11-03T15:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-021"
+  },
+  {
+   "observationId": "aa25fefd-7d0a-41f3-8ade-ef89c9e91e46",
+   "revisionId": "1c053070-d2ca-4071-8cf5-24061710a05c",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo decided on green check marks for finished tasks.",
+   "createdAt": "2026-11-15T04:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-007"
+  },
+  {
+   "observationId": "9591aed7-59d8-418d-8bd4-adfc726e6fdc",
+   "revisionId": "c99a6b4e-e351-40f3-8e04-b3fc56ec58b2",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo asked for fewer notifications.",
+   "createdAt": "2026-11-08T07:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-035"
+  },
+  {
+   "observationId": "ac82da65-5082-4bfe-80f7-d852b9e8e802",
+   "revisionId": "f262184d-2389-4e71-82c2-a69028566c51",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo prefers the deploy schedule in the calendar.",
+   "createdAt": "2026-11-23T14:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-010"
+  },
+  {
+   "observationId": "116eea0d-a541-485c-8394-d2a54602a199",
+   "revisionId": "587cbb82-a080-46e5-8254-7c5fa532c439",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo prefers fewer notifications.",
+   "createdAt": "2026-11-25T04:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-012"
+  },
+  {
+   "observationId": "63a54bf4-1183-4e43-876c-47064426f469",
+   "revisionId": "5044d90c-84e8-4f59-898f-167e96da1914",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo likes dark color themes.",
+   "createdAt": "2026-11-02T09:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-006"
+  },
+  {
+   "observationId": "b7a9407f-3ebe-43cc-8c6f-1decdffd558b",
+   "revisionId": "0a18bf84-23de-4f24-8db0-b39a573557b4",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo dislikes green check marks for finished tasks.",
+   "createdAt": "2026-11-14T08:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-009"
+  },
+  {
+   "observationId": "69bd33fd-96e6-4a11-8a9e-eede3fe46952",
+   "revisionId": "5090df5b-00f6-4c97-8801-b33c37a55ce7",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo dislikes green check marks for finished tasks.",
+   "createdAt": "2026-11-15T23:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-013"
+  },
+  {
+   "observationId": "e8410220-36a0-4c86-8688-e8794bf4ffe7",
+   "revisionId": "3c8c822c-235e-4b1a-843b-d2cfff0db74f",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo dislikes the deploy schedule in the calendar.",
+   "createdAt": "2026-11-01T12:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-006"
+  },
+  {
+   "observationId": "c7b45530-cc60-420c-8db8-8f6fc3dc51be",
+   "revisionId": "53cf3f99-3146-47af-8847-332422d3fa5e",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo dislikes fewer notifications.",
+   "createdAt": "2026-11-25T22:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-028"
+  },
+  {
+   "observationId": "d01c71b4-ee47-4761-8d82-114ec1497e35",
+   "revisionId": "e57b1ef3-fa07-4a9d-8961-a7b2c0655c6d",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo asked for plain language in reviews.",
+   "createdAt": "2026-11-14T20:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-034"
+  },
+  {
+   "observationId": "71295cb4-a032-47cc-82d7-98c9a691f1a9",
+   "revisionId": "9925eea9-524e-4fa7-8658-ef0af4437435",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo usually wants bullet lists for plans.",
+   "createdAt": "2026-11-27T09:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-039"
+  },
+  {
+   "observationId": "603a7ff1-c7c2-4cc0-80ac-35773a8d4f54",
+   "revisionId": "61bb8dba-e81d-47ca-8724-6f55118d4b69",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo usually wants dark color themes.",
+   "createdAt": "2026-11-07T11:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-022"
+  },
+  {
+   "observationId": "01183eac-9a88-45cf-8758-dade987874b4",
+   "revisionId": "1817a9e6-b8e9-4b83-8aec-330697edb4f1",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo prefers short status updates in the morning.",
+   "createdAt": "2026-11-27T19:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-029"
+  },
+  {
+   "observationId": "07fad7f2-7e62-49ab-8900-5e9cc011eef4",
+   "revisionId": "e9808882-3a01-41ba-8818-baaada866cdb",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo likes dark color themes.",
+   "createdAt": "2026-11-03T15:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-026"
+  },
+  {
+   "observationId": "b31a7cc0-0054-4feb-895b-1dbb674fefef",
+   "revisionId": "19caef91-5de7-44a6-8057-812a5b5bded8",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo prefers fewer notifications.",
+   "createdAt": "2026-11-06T19:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-036"
+  },
+  {
+   "observationId": "6a27131b-b337-4de0-8236-0003ee74c77b",
+   "revisionId": "fb9c9591-2864-46ca-843a-e81fe3d48541",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo usually wants dark color themes.",
+   "createdAt": "2026-11-01T03:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-020"
+  },
+  {
+   "observationId": "8cb1fce3-bbe4-4e65-8d84-083fea0197ba",
+   "revisionId": "8f016bb1-c090-406f-83d6-ea4055c12c7b",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo asked for tables over long paragraphs.",
+   "createdAt": "2026-11-13T02:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-020"
+  },
+  {
+   "observationId": "faf64851-96ec-4f0e-8cd9-3d3c0917861b",
+   "revisionId": "7084097e-58fc-4d11-8819-ed1041f3c2d7",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo decided on bullet lists for plans.",
+   "createdAt": "2026-11-03T15:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-021"
+  },
+  {
+   "observationId": "1deeb9df-7356-4c39-8958-a6205acc2e6e",
+   "revisionId": "d32b99b5-081a-43a7-8aef-0a79dfd5cb18",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo prefers weekly summaries on Fridays.",
+   "createdAt": "2026-11-17T17:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-011"
+  },
+  {
+   "observationId": "4e2271b6-85e5-4d55-85de-39c5f1c9478c",
+   "revisionId": "823c4c38-9754-4575-87c4-5ea8037fb991",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo asked for meetings after lunch.",
+   "createdAt": "2026-11-24T07:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-012"
+  },
+  {
+   "observationId": "180de20c-db47-4e7f-8fb8-431401749332",
+   "revisionId": "c6854fed-d971-4544-867e-3424e6710bee",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo dislikes tables over long paragraphs.",
+   "createdAt": "2026-11-08T06:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-029"
+  },
+  {
+   "observationId": "df02032e-6234-4c6a-8926-7402a88f86ec",
+   "revisionId": "affdcc51-e14e-4460-8ca0-f7b0eb8c0af1",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo decided on fewer notifications.",
+   "createdAt": "2026-11-17T18:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-039"
+  },
+  {
+   "observationId": "1345cb64-cebd-4941-8995-9e444492d462",
+   "revisionId": "ab876ab6-93b7-4145-843f-ac694f4f4e90",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo usually wants green check marks for finished tasks.",
+   "createdAt": "2026-11-04T13:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-020"
+  },
+  {
+   "observationId": "e5f1ae17-3b5f-4337-86b3-6681ece2123d",
+   "revisionId": "a4883a5f-32a1-47e9-8c5f-3a40c12a25f6",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo usually wants weekly summaries on Fridays.",
+   "createdAt": "2026-11-02T15:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-025"
+  },
+  {
+   "observationId": "f1163ff1-8968-47b5-8da8-8be0bf450a59",
+   "revisionId": "4dc3ccf6-cb05-40a9-8683-97660098c3c0",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo decided on weekly summaries on Fridays.",
+   "createdAt": "2026-11-16T20:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-011"
+  },
+  {
+   "observationId": "d43c78dc-1901-490c-827c-e005ad2b66e8",
+   "revisionId": "1571b55b-98cd-4cbe-8500-4c207ee6a42a",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo usually wants weekly summaries on Fridays.",
+   "createdAt": "2026-11-04T09:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-021"
+  },
+  {
+   "observationId": "e1501197-0872-46ac-81f9-90d8af6d32fd",
+   "revisionId": "03df4b50-c655-4a7a-89e4-d446c67ca339",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo usually wants plain language in reviews.",
+   "createdAt": "2026-11-16T10:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-035"
+  },
+  {
+   "observationId": "b94ea1d6-b8f0-46d9-8759-9a60b5934229",
+   "revisionId": "5a6f8adc-8efb-4d25-861f-fd7c22a1213e",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo prefers weekly summaries on Fridays.",
+   "createdAt": "2026-11-18T02:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-009"
+  },
+  {
+   "observationId": "d248ef2c-9a22-495b-8751-cff993faebbd",
+   "revisionId": "2b98bb42-f6d2-4343-8b3f-edca40546428",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo asked for short status updates in the morning.",
+   "createdAt": "2026-11-24T06:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-038"
+  },
+  {
+   "observationId": "e11103a5-df75-4f37-83fe-4fc71c3a0e33",
+   "revisionId": "f2d0bfbc-cebf-43a5-8e11-5f4f46c664cd",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo prefers fewer notifications.",
+   "createdAt": "2026-11-24T15:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-036"
+  },
+  {
+   "observationId": "3fdaa739-dedf-459e-8a2b-c16c19735885",
+   "revisionId": "328d7c67-ca49-4db9-84ff-a98b90c3ee24",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo likes the deploy schedule in the calendar.",
+   "createdAt": "2026-11-16T02:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-005"
+  },
+  {
+   "observationId": "df78869d-c131-4839-80da-7c6624319ece",
+   "revisionId": "ea192b8f-4b97-4884-85a9-8ffe26f992d3",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo usually wants bullet lists for plans.",
+   "createdAt": "2026-11-24T04:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-035"
+  },
+  {
+   "observationId": "4b30e003-b785-48b6-8e40-63683afa5979",
+   "revisionId": "f9c8eb5d-39bd-4214-829d-de3b4afeb8a3",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo prefers tables over long paragraphs.",
+   "createdAt": "2026-11-18T12:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-037"
+  },
+  {
+   "observationId": "1f487932-3294-4aa8-8940-9b01e3f4979e",
+   "revisionId": "1e74cd34-1566-4961-8c32-13efd860af3e",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo dislikes weekly summaries on Fridays.",
+   "createdAt": "2026-11-25T23:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-027"
+  },
+  {
+   "observationId": "811b214c-5254-4425-8945-a31af558375e",
+   "revisionId": "439a850f-79eb-4bc5-8c0b-da006177a71d",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo asked for plain language in reviews.",
+   "createdAt": "2026-11-12T07:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-020"
+  },
+  {
+   "observationId": "a39e5e08-8616-4645-8422-426eb678f8a1",
+   "revisionId": "67ad2e56-30ff-49a1-8133-07ca52d2b89a",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo asked for short status updates in the morning.",
+   "createdAt": "2026-11-06T13:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-001"
+  },
+  {
+   "observationId": "b47280f9-cabd-4737-8d1c-f3163386034d",
+   "revisionId": "15078d87-2666-4abb-87b0-698c8de9bd73",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo likes fewer notifications.",
+   "createdAt": "2026-11-04T01:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-024"
+  },
+  {
+   "observationId": "13264863-cba2-4bae-8cb4-7bcb1756364d",
+   "revisionId": "5705f6b5-ba12-4553-8dfd-189a939672e2",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo usually wants weekly summaries on Fridays.",
+   "createdAt": "2026-11-13T00:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-017"
+  },
+  {
+   "observationId": "e23290c9-f39f-4d68-8572-68678c162c3c",
+   "revisionId": "783f5123-1ea7-47cd-8b89-a6f3d32e2885",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo usually wants tables over long paragraphs.",
+   "createdAt": "2026-11-25T17:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-015"
+  },
+  {
+   "observationId": "87e45de3-4e39-41c1-8d17-02f8ef880223",
+   "revisionId": "73ee89d6-76f2-473c-8bca-795d08bbcd90",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo usually wants weekly summaries on Fridays.",
+   "createdAt": "2026-11-14T19:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-004"
+  },
+  {
+   "observationId": "562ae746-6694-4c3b-8e70-776af3f32c57",
+   "revisionId": "7208007d-ac6c-42ab-8858-7f8fac5841a6",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo asked for tables over long paragraphs.",
+   "createdAt": "2026-11-09T15:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-021"
+  },
+  {
+   "observationId": "4a713355-aa9c-4bd9-8e1c-4df062dbc8c1",
+   "revisionId": "ef6e790b-6f62-4098-83f3-605b255cb92a",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo dislikes plain language in reviews.",
+   "createdAt": "2026-11-18T20:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-006"
+  },
+  {
+   "observationId": "573c32f8-d0b7-4ce0-8b20-cbfb1399f3d8",
+   "revisionId": "9df85680-cb8a-40f6-8351-8957296826ae",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo dislikes dark color themes.",
+   "createdAt": "2026-11-12T19:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-004"
+  },
+  {
+   "observationId": "3328ac57-05a5-491c-86ff-b8f3ec534c94",
+   "revisionId": "b2d01a53-72aa-48ac-89f5-f5d3f8dd70d1",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo asked for bullet lists for plans.",
+   "createdAt": "2026-11-24T04:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-036"
+  },
+  {
+   "observationId": "70e952e5-ae39-4f51-8a24-b91732452680",
+   "revisionId": "26f2ff71-79dd-4b9d-809a-8479e2323724",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo prefers dark color themes.",
+   "createdAt": "2026-11-19T01:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-015"
+  },
+  {
+   "observationId": "a84eeb25-e65e-4ba2-8988-2a59f30ade54",
+   "revisionId": "ed4cb640-352d-4bf5-86e4-b164f02a15be",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo asked for weekly summaries on Fridays.",
+   "createdAt": "2026-11-11T20:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-039"
+  },
+  {
+   "observationId": "3e533c71-90f1-4a29-8d2f-33fdb1688939",
+   "revisionId": "c5640a5d-e2c4-460e-8add-8ad88ff01d32",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo likes tables over long paragraphs.",
+   "createdAt": "2026-11-10T02:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-004"
+  },
+  {
+   "observationId": "d0bf8ca3-5fb6-44a6-8946-fdc75c9ee2b7",
+   "revisionId": "b4483abe-f2a3-4309-81e7-12bf7b779479",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo decided on plain language in reviews.",
+   "createdAt": "2026-11-15T16:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-003"
+  },
+  {
+   "observationId": "5c0ed1dc-91ee-412e-8832-8bcae1eda58b",
+   "revisionId": "2930cc6d-7f47-4c26-8b1a-a6c10a34523d",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo asked for bullet lists for plans.",
+   "createdAt": "2026-11-21T06:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-019"
+  },
+  {
+   "observationId": "7a9fca76-0f06-48d7-8395-03d45061ab4e",
+   "revisionId": "1ba281a2-e2ae-4216-8204-d7093b91cca2",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo usually wants bullet lists for plans.",
+   "createdAt": "2026-11-08T06:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-004"
+  },
+  {
+   "observationId": "05d0456e-c11c-4c3d-84a9-6181ec80ff68",
+   "revisionId": "9ee65b59-eae5-41f0-8b2f-0282ea234d79",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo dislikes the deploy schedule in the calendar.",
+   "createdAt": "2026-11-20T11:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-011"
+  },
+  {
+   "observationId": "c80d993d-2251-4923-84f7-63fab6d3f473",
+   "revisionId": "013d4ec0-339b-455a-8863-f30d3931078a",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell was told to summarize reviews in three lines.",
+   "createdAt": "2026-11-09T19:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-024"
+  },
+  {
+   "observationId": "da00e000-7e64-4b65-8b3d-06c401c4cb08",
+   "revisionId": "53b588f8-e8ee-485e-89f3-681f8b029def",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell tends to use the weekly status template.",
+   "createdAt": "2026-11-21T01:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-032"
+  },
+  {
+   "observationId": "7b444425-13ea-4bbf-8917-9d0b1d2870b7",
+   "revisionId": "6b09148f-f9f0-4a17-89c2-35612f8f2431",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell should report deploy results with links.",
+   "createdAt": "2026-11-06T23:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-001"
+  },
+  {
+   "observationId": "0474ac42-7c64-4e62-8630-47675104d472",
+   "revisionId": "78eb9a5c-e24b-4f20-8be4-be68fc38bee2",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell tends to avoid repeating the schedule.",
+   "createdAt": "2026-11-05T23:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-029"
+  },
+  {
+   "observationId": "a0522add-1964-47ca-865f-1c99058e2598",
+   "revisionId": "8e9e2d8b-c5eb-4774-822c-42ea1610f5d9",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell should check the build log before reporting.",
+   "createdAt": "2026-11-04T15:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-030"
+  },
+  {
+   "observationId": "2296e372-1e87-4dce-8161-9f5f0fbe0f4a",
+   "revisionId": "95aae130-4c30-4dd0-8846-40d5cdea9988",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell tends to mention blockers first.",
+   "createdAt": "2026-11-12T21:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-005"
+  },
+  {
+   "observationId": "7a65086c-a74f-494f-8150-77b6fcf2d258",
+   "revisionId": "883af447-818c-4aa3-89a4-07fe5a48b01c",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell was told to group notifications by project.",
+   "createdAt": "2026-11-24T21:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-002"
+  },
+  {
+   "observationId": "a2aa729d-4d03-4c99-859f-6a6123565008",
+   "revisionId": "3012e353-8ef2-4005-8e5c-297966650c78",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell should keep color choices consistent.",
+   "createdAt": "2026-11-26T06:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-027"
+  },
+  {
+   "observationId": "93387f92-a0ec-4a9a-8100-5ca1a04ba13a",
+   "revisionId": "fa9b55fa-337a-400d-8e34-2ef5470e9390",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell tends to use the weekly status template.",
+   "createdAt": "2026-11-15T13:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-012"
+  },
+  {
+   "observationId": "8c6c5a95-affa-48c9-83a8-0dc22a5c1f37",
+   "revisionId": "63d50afb-e89a-4fc0-85ad-82c3b03673a3",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell should ask before deleting tickets.",
+   "createdAt": "2026-11-08T17:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-022"
+  },
+  {
+   "observationId": "3ebd5b20-d88e-4aa2-80ca-472ab5f6c074",
+   "revisionId": "438c7aff-7b43-4ac1-8e7d-abae94841c51",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell must not report deploy results with links.",
+   "createdAt": "2026-11-20T07:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-025"
+  },
+  {
+   "observationId": "b12b3ca6-c7ff-45e8-8d1f-26c0bdf3ec87",
+   "revisionId": "dc8f57c2-7e8f-42fe-80fc-bc06833d3e83",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell learned to summarize reviews in three lines.",
+   "createdAt": "2026-11-03T22:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-030"
+  },
+  {
+   "observationId": "8b9f8c4f-d1a5-42f0-881b-4a99ee4a2b57",
+   "revisionId": "a925bfc7-c2bb-48a4-8805-d21e254aa6b5",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell tends to check the build log before reporting.",
+   "createdAt": "2026-11-25T10:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-018"
+  },
+  {
+   "observationId": "d1806763-25ae-431a-8f39-9f9086faa109",
+   "revisionId": "c34ca196-6dba-427d-8704-5783bf52898c",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell was told to summarize reviews in three lines.",
+   "createdAt": "2026-11-12T04:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-013"
+  },
+  {
+   "observationId": "e98ba919-8278-42f8-803d-4c308b83bbef",
+   "revisionId": "53b64ffa-8e31-4c40-80af-6c2fb6d98b51",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell should avoid repeating the schedule.",
+   "createdAt": "2026-11-17T12:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-024"
+  },
+  {
+   "observationId": "2e75da0a-88d3-4578-82b7-38b0c85baa02",
+   "revisionId": "22ea8e39-3c02-4416-8fd6-815981a04b59",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell tends to check the build log before reporting.",
+   "createdAt": "2026-11-06T01:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-001"
+  },
+  {
+   "observationId": "971db84d-9679-4627-87a2-fbe2d97ef942",
+   "revisionId": "6709e12d-7267-438a-8bb4-f8b1b292a2e7",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell was told to ask before deleting tickets.",
+   "createdAt": "2026-11-18T21:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-020"
+  },
+  {
+   "observationId": "30fa194b-6973-4325-8963-f2d184a04adb",
+   "revisionId": "921da56b-c4a4-4964-8440-0290c9fcf3cb",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell should report deploy results with links.",
+   "createdAt": "2026-11-07T03:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-030"
+  },
+  {
+   "observationId": "3051f51d-a113-4a6f-8d07-52760c824a0b",
+   "revisionId": "44e5e19b-b805-4411-8fe9-7cc637933916",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell should avoid repeating the schedule.",
+   "createdAt": "2026-11-11T06:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-038"
+  },
+  {
+   "observationId": "4774f83c-9417-4c6c-852b-bc8b3c16a88b",
+   "revisionId": "516f1021-91d7-4c3d-826a-a4c9d3e5b698",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell learned to mention blockers first.",
+   "createdAt": "2026-11-08T15:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-008"
+  },
+  {
+   "observationId": "af86413b-c1ab-4215-82be-92fc6eb0cfcc",
+   "revisionId": "35227328-6653-4337-8a04-1ab6b0889544",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell learned to mention blockers first.",
+   "createdAt": "2026-11-12T19:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-014"
+  },
+  {
+   "observationId": "535477f1-1223-4c74-8aee-74c5fac32789",
+   "revisionId": "cd857df3-14d2-419c-8354-4140a5d11028",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell was told to use the weekly status template.",
+   "createdAt": "2026-11-25T13:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-019"
+  },
+  {
+   "observationId": "20837de4-59c5-4106-8b9c-829e53c618d5",
+   "revisionId": "fbc55483-1a7e-4271-818c-1e4abd04a4fc",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell was told to use the weekly status template.",
+   "createdAt": "2026-11-25T15:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-009"
+  },
+  {
+   "observationId": "3d64d136-6395-408b-8ea5-c36571a85e90",
+   "revisionId": "f9a67d47-265b-41b3-8a89-dcd0ef1ea4e0",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell learned to avoid repeating the schedule.",
+   "createdAt": "2026-11-03T16:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-037"
+  },
+  {
+   "observationId": "927fe3f1-fdd9-4d49-834f-6723dd44b590",
+   "revisionId": "79697982-4d5b-45d6-89ed-e962983f83e6",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell learned to mention blockers first.",
+   "createdAt": "2026-11-20T20:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-011"
+  },
+  {
+   "observationId": "d0d1ab7c-a809-4d91-890a-37332e26579a",
+   "revisionId": "c0324272-3eb8-4d2e-897c-ed739f21b21e",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell must not check the build log before reporting.",
+   "createdAt": "2026-11-20T09:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-037"
+  },
+  {
+   "observationId": "fe9cce08-d625-4ca3-84b5-73b064e5ef54",
+   "revisionId": "37a384f0-3ab4-442a-862e-09bed784d018",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell was told to report deploy results with links.",
+   "createdAt": "2026-11-13T13:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-001"
+  },
+  {
+   "observationId": "550172be-0fdc-4341-8681-c0e8c1307118",
+   "revisionId": "159cee6c-ddb8-4a10-82a0-2276d5079263",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell learned to keep color choices consistent.",
+   "createdAt": "2026-11-11T21:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-006"
+  },
+  {
+   "observationId": "5ce895e8-65d8-4257-807c-9bbde70f6b65",
+   "revisionId": "0a1c74af-e271-4ebc-833a-652c957447ad",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell tends to group notifications by project.",
+   "createdAt": "2026-11-01T01:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-023"
+  },
+  {
+   "observationId": "4dae4fa2-a6fe-4208-8230-88a8ca02a64e",
+   "revisionId": "7af28a29-2f3a-435a-8b07-1af448481e26",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell must not group notifications by project.",
+   "createdAt": "2026-11-18T22:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-008"
+  },
+  {
+   "observationId": "5e124143-f147-44f7-8294-2100bcd71862",
+   "revisionId": "41f69926-88fc-4b9c-8372-9c3408c824a5",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell tends to use the weekly status template.",
+   "createdAt": "2026-11-24T05:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-001"
+  },
+  {
+   "observationId": "50f2193e-c950-4e7a-8c9a-241fe5870be9",
+   "revisionId": "7beb343c-db79-474c-85c5-4893a7c57037",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell was told to group notifications by project.",
+   "createdAt": "2026-11-16T19:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-001"
+  },
+  {
+   "observationId": "a148d46d-37f9-49b9-88ae-937820f54efc",
+   "revisionId": "0b6d4b26-ca0d-4b30-88c0-9c37accc6149",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell learned to avoid repeating the schedule.",
+   "createdAt": "2026-11-25T11:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-013"
+  },
+  {
+   "observationId": "8d2c4685-2137-412a-83c6-4a1f15cd6b54",
+   "revisionId": "493b355a-75e9-4806-8d7a-41bba8f3f216",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell should avoid repeating the schedule.",
+   "createdAt": "2026-11-27T00:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-031"
+  },
+  {
+   "observationId": "7aecb102-d453-4809-846d-509d653a455f",
+   "revisionId": "c775cb23-b69d-4087-8448-8c148655bea1",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell learned to group notifications by project.",
+   "createdAt": "2026-11-23T00:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-024"
+  },
+  {
+   "observationId": "28116a10-ec91-47bb-8789-6e917a0f15d6",
+   "revisionId": "72f6e63b-6b39-475d-8c86-b9b014e42ccd",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell should avoid repeating the schedule.",
+   "createdAt": "2026-11-25T12:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-039"
+  },
+  {
+   "observationId": "54a44b07-86a9-4317-8d1d-0febdec683ad",
+   "revisionId": "8287900c-c78e-4c9a-8a97-fd90a557efd6",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell was told to avoid repeating the schedule.",
+   "createdAt": "2026-11-08T17:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-018"
+  },
+  {
+   "observationId": "c34d2b8f-31fc-4788-8062-349e496bdf49",
+   "revisionId": "3ca6cf5f-f024-4624-80ee-fb56a75edbf7",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell learned to ask before deleting tickets.",
+   "createdAt": "2026-11-08T17:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-004"
+  },
+  {
+   "observationId": "6e817ef6-1a2f-4e4c-8499-8eac732b6d58",
+   "revisionId": "60eed48e-7e25-443f-8c60-91255f4ec225",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell was told to check the build log before reporting.",
+   "createdAt": "2026-11-15T11:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-017"
+  },
+  {
+   "observationId": "483be29b-d986-44f7-8d44-d3b350f6b19e",
+   "revisionId": "3cb1440f-5169-4543-8b09-f6e81873cb98",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell must not use the weekly status template.",
+   "createdAt": "2026-11-10T03:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-019"
+  },
+  {
+   "observationId": "4bbbd72a-aee2-4a9e-8e57-5277f8d2cc44",
+   "revisionId": "b4987251-796d-44f8-83e6-ac9c054c40da",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell must not avoid repeating the schedule.",
+   "createdAt": "2026-11-17T01:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-028"
+  },
+  {
+   "observationId": "bc55c61d-9a1a-4b96-8e8c-932215df7494",
+   "revisionId": "30988ec3-4d4f-4d80-86e1-ae55b487a48a",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell learned to ask before deleting tickets.",
+   "createdAt": "2026-11-19T03:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-040"
+  },
+  {
+   "observationId": "1bbcbb18-b7f9-4ff3-825e-519cb6675e84",
+   "revisionId": "941f8576-1b27-4e8e-899a-934699453f96",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell should keep color choices consistent.",
+   "createdAt": "2026-11-22T10:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-026"
+  },
+  {
+   "observationId": "6509aa41-58be-45ab-81d2-9f8465fc00db",
+   "revisionId": "6c99e05f-93b9-42ec-8679-569436816540",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell must not use the weekly status template.",
+   "createdAt": "2026-11-01T12:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-011"
+  },
+  {
+   "observationId": "6809eab5-164c-401c-8ec8-f781707980f3",
+   "revisionId": "e05f92d0-cba1-420c-8eb8-7eeacad1634f",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell was told to close finished dashboards.",
+   "createdAt": "2026-11-18T15:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-019"
+  },
+  {
+   "observationId": "56d2ebe1-76c0-4e60-8c49-a1dfd7e8794c",
+   "revisionId": "dd63bae2-e9d6-4bcf-809c-760ce122c041",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell was told to avoid repeating the schedule.",
+   "createdAt": "2026-11-10T20:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-035"
+  },
+  {
+   "observationId": "cd85b6e3-237e-4cd2-859f-d780f4997828",
+   "revisionId": "9c17460a-81d0-4804-8f31-1960ba3c9a45",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell should mention blockers first.",
+   "createdAt": "2026-11-09T20:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-028"
+  },
+  {
+   "observationId": "5ece986a-6f1b-4c64-8f3b-267f118536d6",
+   "revisionId": "970791a6-1f3a-44f1-885d-7866d4f0e722",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell learned to close finished dashboards.",
+   "createdAt": "2026-11-28T10:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-005"
+  },
+  {
+   "observationId": "99dc4e0d-7d39-4065-8f03-c48cd60ba84a",
+   "revisionId": "2e06e3ce-5163-4d60-8eb3-0dd81b14b635",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell tends to ask before deleting tickets.",
+   "createdAt": "2026-11-01T08:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-005"
+  },
+  {
+   "observationId": "2a865ddc-faf8-4a52-8792-a27f8884ebe1",
+   "revisionId": "fd49ccee-932d-494d-8da8-d7cb71ec65ee",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell was told to use the weekly status template.",
+   "createdAt": "2026-11-25T09:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-028"
+  },
+  {
+   "observationId": "c8e329e1-60d4-465d-8e9a-4847a5cb0ea8",
+   "revisionId": "e810b040-b123-4573-815a-1ebf652640ec",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell learned to close finished dashboards.",
+   "createdAt": "2026-11-20T13:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-022"
+  },
+  {
+   "observationId": "352e066a-9474-4aa4-8aa8-092f53c5fb93",
+   "revisionId": "339040ef-e168-4536-8624-2fb283e8ec7e",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell must not avoid repeating the schedule.",
+   "createdAt": "2026-11-02T09:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-037"
+  },
+  {
+   "observationId": "7e19a94d-0ce0-49f2-81a9-f598fb7f92ce",
+   "revisionId": "478156e0-8cc5-4c8c-88ca-9a8d67d2c3f8",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell learned to mention blockers first.",
+   "createdAt": "2026-11-11T18:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-017"
+  },
+  {
+   "observationId": "48081b62-4ae3-4ac9-8685-5e5e9b27f2f3",
+   "revisionId": "b10c7472-47f3-43dd-8fd7-bf19174245c3",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell learned to group notifications by project.",
+   "createdAt": "2026-11-06T01:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-016"
+  },
+  {
+   "observationId": "b1db7c4c-6277-4427-8444-c72341a3d872",
+   "revisionId": "f53d46d4-a9e5-4fdc-84c7-fa8e126b96a5",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell was told to ask before deleting tickets.",
+   "createdAt": "2026-11-23T10:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-037"
+  },
+  {
+   "observationId": "78285ad3-cae5-45af-8641-243c95551a57",
+   "revisionId": "a9ead32e-5665-4af8-8937-8ada0edb9ca4",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell should summarize reviews in three lines.",
+   "createdAt": "2026-11-25T14:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-034"
+  },
+  {
+   "observationId": "d2c971f2-e918-4d20-8d1d-4805ddc51e11",
+   "revisionId": "d03733bd-2db7-4914-88c8-5ec1b3d295a6",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell learned to ask before deleting tickets.",
+   "createdAt": "2026-11-26T19:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-014"
+  },
+  {
+   "observationId": "944b3743-5e2e-44ab-84ec-0dc98d812747",
+   "revisionId": "479c0b56-574c-42d5-8d81-7a4a1286a1dc",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell must not close finished dashboards.",
+   "createdAt": "2026-11-12T07:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-005"
+  },
+  {
+   "observationId": "713b134d-be5b-4aeb-8d12-2bec8281b29c",
+   "revisionId": "48b6d382-757c-4cd1-8c1a-f2503bf35422",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell learned to check the build log before reporting.",
+   "createdAt": "2026-11-27T11:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-014"
+  },
+  {
+   "observationId": "3359bddf-fd55-4bbf-8dbc-94945359f640",
+   "revisionId": "fbad9ca4-317e-42a2-84b3-8f387099371f",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell should keep color choices consistent.",
+   "createdAt": "2026-11-06T23:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-038"
+  },
+  {
+   "observationId": "0c9b01c5-3ada-4e17-899d-0b1c59eb0463",
+   "revisionId": "2da731af-1ba1-4e53-8740-80eb84b2048c",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine quartz-box uses the nightly build at two.",
+   "createdAt": "2026-11-17T16:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-020"
+  },
+  {
+   "observationId": "1a5cbd61-a43d-4650-8a50-2180caf3ba10",
+   "revisionId": "1eecd9b9-0877-4a74-8a21-62ce3ee14e08",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine lantern-07 schedules a staging database replica.",
+   "createdAt": "2026-11-27T06:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-020"
+  },
+  {
+   "observationId": "495db3ff-5f72-41a0-8c96-29124d25e077",
+   "revisionId": "50a5b9e8-083d-4604-8708-9777252b6632",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine harbor-vm runs the dashboard service on port 4100.",
+   "createdAt": "2026-11-15T08:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-008"
+  },
+  {
+   "observationId": "5e0060ca-da21-42c6-8cf9-e67129f13722",
+   "revisionId": "b2e6c9fc-e6e8-49d1-80b3-42eb0015f567",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine quartz-box stores a staging database replica.",
+   "createdAt": "2026-11-05T14:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-035"
+  },
+  {
+   "observationId": "edf9d0e1-0866-4b73-8594-9b917e84d87e",
+   "revisionId": "6d4d2493-9075-4eaa-8bea-e2108f6f09bf",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine quartz-box uses the review bot container.",
+   "createdAt": "2026-11-08T19:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-021"
+  },
+  {
+   "observationId": "1545231f-38f2-46e4-8e1f-dae6e9dbe7d1",
+   "revisionId": "26788c9e-c319-406f-8d7e-45252175d931",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine mesa-node schedules backups every Sunday.",
+   "createdAt": "2026-11-10T16:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-012"
+  },
+  {
+   "observationId": "d9a248d2-baa3-4bb1-81ce-f584efb0f5f2",
+   "revisionId": "98a11cb2-7617-40f8-87bb-6b57f8ad8b95",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine mesa-node stores a shared deploy key slot.",
+   "createdAt": "2026-11-19T08:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-026"
+  },
+  {
+   "observationId": "c9ce2627-d18b-4d94-85c9-9b76b7d93e55",
+   "revisionId": "9807be3c-3767-416b-880f-28eb36d29258",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine harbor-vm runs the dashboard service on port 4100.",
+   "createdAt": "2026-11-12T10:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-022"
+  },
+  {
+   "observationId": "60cfe3ba-06cb-48fb-8380-7992608d07e7",
+   "revisionId": "17b9aba0-1b12-4e26-8310-437619a23645",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine lantern-07 uses the ticket mirror cache.",
+   "createdAt": "2026-11-26T15:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-011"
+  },
+  {
+   "observationId": "f3bf2581-0f3a-4b79-80b9-faaf8295278f",
+   "revisionId": "f8b70781-78a0-4814-8947-ac3de5e262b3",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine harbor-vm schedules a weekly cleanup job.",
+   "createdAt": "2026-11-01T02:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-038"
+  },
+  {
+   "observationId": "e3f68135-53c4-4525-8ded-dcc7dfcd34b0",
+   "revisionId": "138fb41f-3da9-41ca-8d0a-135d4714f125",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine lantern-07 runs a color profile for screenshots.",
+   "createdAt": "2026-11-24T05:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-038"
+  },
+  {
+   "observationId": "0408fe14-8fa6-43c9-8b1e-f6216b98a754",
+   "revisionId": "754823cb-aa5b-4671-8fa1-589ff3635411",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine quartz-box stores the review bot container.",
+   "createdAt": "2026-11-03T18:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-037"
+  },
+  {
+   "observationId": "d9a612e4-503f-4753-8c40-bc3137b09843",
+   "revisionId": "ad76e6cd-af90-4b6e-83fe-3d8092797b02",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine harbor-vm stores the ticket mirror cache.",
+   "createdAt": "2026-11-23T12:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-017"
+  },
+  {
+   "observationId": "85f277e2-efe6-415b-84c6-b44792ac55a0",
+   "revisionId": "c0744744-a862-4354-838c-61c90323e03f",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine quartz-box has backups every Sunday.",
+   "createdAt": "2026-11-05T23:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-002"
+  },
+  {
+   "observationId": "96803620-8e9f-4b5f-8926-08416878fbd4",
+   "revisionId": "aa55234e-d923-4345-8a9b-f7c9f516e250",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine mesa-node runs a shared deploy key slot.",
+   "createdAt": "2026-11-03T13:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-030"
+  },
+  {
+   "observationId": "1568910b-e202-4ebf-8f64-fd916a61942c",
+   "revisionId": "7e7f2131-0c5e-44c7-84f9-b9db9572d61b",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine mesa-node has the ticket mirror cache.",
+   "createdAt": "2026-11-21T10:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-033"
+  },
+  {
+   "observationId": "34eb03bf-b19e-4364-87d4-59edc84cf9fe",
+   "revisionId": "1a0390f3-aab5-4587-8e4d-28a73f7cac45",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine harbor-vm uses the ticket mirror cache.",
+   "createdAt": "2026-11-04T01:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-021"
+  },
+  {
+   "observationId": "49af3e53-75df-4420-8250-6e6b7dc77813",
+   "revisionId": "f2da5b75-c26b-4599-89d5-4f19a777b48e",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine lantern-07 runs the nightly build at two.",
+   "createdAt": "2026-11-11T16:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-001"
+  },
+  {
+   "observationId": "d0627781-3303-4269-82ce-6a780048c71e",
+   "revisionId": "c590ffd6-f67f-4311-8c0f-411312f438ee",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine lantern-07 has the dashboard service on port 4100.",
+   "createdAt": "2026-11-20T06:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-011"
+  },
+  {
+   "observationId": "0b4b2953-7f89-490c-846c-150290f2c278",
+   "revisionId": "923eae94-f040-4740-8bfe-32f907894841",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine quartz-box schedules the review bot container.",
+   "createdAt": "2026-11-25T05:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-010"
+  },
+  {
+   "observationId": "93b1b730-30ac-4101-85c5-acdecb0ae260",
+   "revisionId": "ff88aca5-5ad2-4bcc-8200-6a094dec90af",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine quartz-box uses the review bot container.",
+   "createdAt": "2026-11-15T09:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-013"
+  },
+  {
+   "observationId": "b06fd9fb-4036-426d-8914-73a6145bd086",
+   "revisionId": "c56fa595-b6a5-42ee-8d28-b4ac768419de",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine lantern-07 stores a staging database replica.",
+   "createdAt": "2026-11-11T13:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-026"
+  },
+  {
+   "observationId": "48f4effa-036f-40c4-876b-fe3211714b36",
+   "revisionId": "0b81e0ef-7de8-4e6c-8478-1f64458afd92",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine mesa-node stores the dashboard service on port 4100.",
+   "createdAt": "2026-11-24T18:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-006"
+  },
+  {
+   "observationId": "93cad216-d61b-4cf2-82c9-16c471aa0843",
+   "revisionId": "c5c8c0b0-ef3c-4dab-8455-ebf83311e17e",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine harbor-vm uses a staging database replica.",
+   "createdAt": "2026-11-16T13:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-029"
+  },
+  {
+   "observationId": "4b8dfb68-6282-494d-8213-4c7dae436c05",
+   "revisionId": "58dee108-1dc2-4cd0-8db6-b16e86c06d66",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine harbor-vm runs a small disk for logs.",
+   "createdAt": "2026-11-11T14:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-012"
+  },
+  {
+   "observationId": "3daec6b5-523d-4e29-8ca2-8c53d4e5fa1a",
+   "revisionId": "b4d06294-758b-42b6-8f84-677f667e9d24",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine lantern-07 stores a shared deploy key slot.",
+   "createdAt": "2026-11-21T09:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-035"
+  },
+  {
+   "observationId": "ff48d557-74d1-4704-8a54-021726f90485",
+   "revisionId": "ccc752dc-5846-4f05-8923-410e56a344cd",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine quartz-box runs the nightly build at two.",
+   "createdAt": "2026-11-14T15:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-008"
+  },
+  {
+   "observationId": "a4b19c14-9e77-4933-8acc-76b8d042d394",
+   "revisionId": "f312acff-fd57-411d-8de6-b3b4219ddf37",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine mesa-node schedules a weekly cleanup job.",
+   "createdAt": "2026-11-10T13:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-027"
+  },
+  {
+   "observationId": "6c1a1d8b-96b2-4658-86b0-cb83885bd667",
+   "revisionId": "bfdbf935-8b0e-44cb-843f-31f434ba434e",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine quartz-box schedules the review bot container.",
+   "createdAt": "2026-11-11T17:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-026"
+  },
+  {
+   "observationId": "22679a48-61ea-407b-8100-70c05249ac1e",
+   "revisionId": "4564759d-ca34-4da8-8647-b4901c38c01c",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine quartz-box uses backups every Sunday.",
+   "createdAt": "2026-11-19T23:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-003"
+  },
+  {
+   "observationId": "8e8cea8c-bb36-48b0-80e0-5bf0e12f90d0",
+   "revisionId": "374a29e6-486f-4926-814c-87635f21d59a",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine lantern-07 uses a small disk for logs.",
+   "createdAt": "2026-11-23T03:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-009"
+  },
+  {
+   "observationId": "61390abf-ca26-4975-8d0a-440d324b6938",
+   "revisionId": "2419b412-3603-4b5b-894e-24fec3b3eae2",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine harbor-vm schedules the ticket mirror cache.",
+   "createdAt": "2026-11-20T22:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-010"
+  },
+  {
+   "observationId": "fa0d075d-9a7f-4e2f-8d87-8d73847343dd",
+   "revisionId": "0516c2e3-4d2b-4d34-8641-7f89ddf8cbc2",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine lantern-07 schedules the ticket mirror cache.",
+   "createdAt": "2026-11-15T17:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-031"
+  },
+  {
+   "observationId": "7c825ced-7e51-444c-8f63-35b319e8ef4e",
+   "revisionId": "dcb2e03d-f9cf-4ee6-886c-6965164e7a14",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine lantern-07 schedules the ticket mirror cache.",
+   "createdAt": "2026-11-24T18:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-018"
+  },
+  {
+   "observationId": "08d1a934-e85f-4772-885f-1393c84fb244",
+   "revisionId": "40166949-b611-4cfd-84aa-8f39ca78db51",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine quartz-box stores backups every Sunday.",
+   "createdAt": "2026-11-19T07:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-013"
+  },
+  {
+   "observationId": "65c496c7-a534-4ae4-85d3-9a817cf66219",
+   "revisionId": "5747b54e-c55a-41fb-8620-43ed41600725",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine mesa-node schedules a color profile for screenshots.",
+   "createdAt": "2026-11-08T13:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-013"
+  },
+  {
+   "observationId": "074b1700-ad36-451b-8dc3-e5d2ac72fdfc",
+   "revisionId": "ea97ba4b-1089-4c6e-8016-89238c4b9cbc",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine mesa-node schedules a shared deploy key slot.",
+   "createdAt": "2026-11-22T06:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-037"
+  },
+  {
+   "observationId": "b5f8d79e-9fce-49ec-8b1c-b56764c74ae3",
+   "revisionId": "21328e57-f3b1-4bc1-8ead-104556013840",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine lantern-07 has a staging database replica.",
+   "createdAt": "2026-11-28T20:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-007"
+  },
+  {
+   "observationId": "acbce0fc-c518-4a85-8e86-1e8e5e1b3a5c",
+   "revisionId": "53579e59-5686-4317-835f-5a4a434dd70a",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine mesa-node schedules the ticket mirror cache.",
+   "createdAt": "2026-11-19T13:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-001"
+  },
+  {
+   "observationId": "91900869-25c2-408d-8314-715d52f69995",
+   "revisionId": "5098c63a-3c7d-4c09-8e64-967e48d2d825",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine mesa-node uses the ticket mirror cache.",
+   "createdAt": "2026-11-20T15:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-004"
+  },
+  {
+   "observationId": "fd9e6586-cb53-4d6c-86ff-3bafd4d78574",
+   "revisionId": "c6182c1e-6787-4ecc-877c-63231cc51dc4",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine lantern-07 has the nightly build at two.",
+   "createdAt": "2026-11-09T03:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-033"
+  },
+  {
+   "observationId": "9f81a3ba-f771-42df-8cc0-2221c3828039",
+   "revisionId": "2ef3149d-a76f-4a47-804a-5685d28a6a20",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine quartz-box uses the dashboard service on port 4100.",
+   "createdAt": "2026-11-16T22:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-028"
+  },
+  {
+   "observationId": "0c98a4f9-4107-492f-8624-18f6e9cd966f",
+   "revisionId": "c5f2d24f-67b9-44d2-80da-348d43a28034",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine lantern-07 uses a staging database replica.",
+   "createdAt": "2026-11-14T23:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-006"
+  },
+  {
+   "observationId": "a0b9410e-df86-4e7b-8e39-fd4cc98a090d",
+   "revisionId": "4ed7772f-3aa0-42df-843c-eebd0f050bec",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine mesa-node runs a shared deploy key slot.",
+   "createdAt": "2026-11-01T08:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-035"
+  },
+  {
+   "observationId": "3a19de6d-1384-42b4-8558-5d01ec9acec0",
+   "revisionId": "207e617a-8acb-45ba-870c-0ad7288d7668",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine harbor-vm schedules the review bot container.",
+   "createdAt": "2026-11-28T14:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-027"
+  },
+  {
+   "observationId": "44501767-fdcc-4d90-8794-d26cfc36787d",
+   "revisionId": "bc7f620a-f946-4ae4-868b-b09e282f1d4b",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine lantern-07 has the review bot container.",
+   "createdAt": "2026-11-25T00:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-027"
+  },
+  {
+   "observationId": "dc8fff56-1d87-4c75-82b0-6ddbf9dd2b10",
+   "revisionId": "21f75c7b-ff71-4408-86cf-673e8daf4e28",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine mesa-node schedules the review bot container.",
+   "createdAt": "2026-11-12T19:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-018"
+  },
+  {
+   "observationId": "8f2a3c64-7052-4a39-8ce7-7c524306f311",
+   "revisionId": "3d64d6f2-61aa-489e-80e6-0dbbc20b654e",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine lantern-07 uses the review bot container.",
+   "createdAt": "2026-11-01T08:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-019"
+  },
+  {
+   "observationId": "a75cca2e-b56f-48b6-8ae9-6cd2548cf253",
+   "revisionId": "b1e8477d-a59d-492e-8993-ca9466e521ac",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine quartz-box has a weekly cleanup job.",
+   "createdAt": "2026-11-25T19:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-024"
+  },
+  {
+   "observationId": "5bf24406-2568-4aee-8e35-1b2e996f2283",
+   "revisionId": "785cac9d-753c-446d-83ee-5239fb156c72",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine quartz-box has a staging database replica.",
+   "createdAt": "2026-11-22T11:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-004"
+  },
+  {
+   "observationId": "2dbdab3d-9ab7-4926-8164-e1994e763e5f",
+   "revisionId": "7c3e5ae1-f2f2-47c8-80e0-ae7788d931fe",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "Osterly has a slow ferry schedule.",
+   "createdAt": "2026-11-02T08:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-027"
+  },
+  {
+   "observationId": "198a430d-e755-425c-83b0-f305bd96969c",
+   "revisionId": "1f088e2a-c2e1-42a0-837b-15e96109d9e3",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "Brindle holds a spring kite festival.",
+   "createdAt": "2026-11-22T13:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-011"
+  },
+  {
+   "observationId": "185d77e4-1fb1-479b-8b9f-e5c8709b2045",
+   "revisionId": "7c77098c-020f-4d01-81d6-495876c653a0",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "the Velm valley holds a weekly night market.",
+   "createdAt": "2026-11-25T01:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-028"
+  },
+  {
+   "observationId": "9680d975-6ca9-4f73-89b8-1804fea3aa04",
+   "revisionId": "c64ca0a8-ca22-43d7-8bcd-a66552eb77ca",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "Brindle has heavy autumn fog.",
+   "createdAt": "2026-11-20T13:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-014"
+  },
+  {
+   "observationId": "a656b799-f918-4c7f-8d5f-8b8d9d3351f8",
+   "revisionId": "e92990e6-3094-4612-8746-88e473d08c96",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "Brindle is known for a famous glass bridge.",
+   "createdAt": "2026-11-02T11:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-029"
+  },
+  {
+   "observationId": "23f7f3bf-4357-432e-8c63-eb96344ac5c7",
+   "revisionId": "192f3556-5a57-4713-8899-25db7a32d056",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "the Velm valley hosts a slow ferry schedule.",
+   "createdAt": "2026-11-16T20:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-039"
+  },
+  {
+   "observationId": "ee935577-fe78-4731-8207-e8285530d8d5",
+   "revisionId": "04daa1b2-536f-483d-8910-ec47badad1b4",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "the Velm valley hosts a teal river crossing the old town.",
+   "createdAt": "2026-11-19T00:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-012"
+  },
+  {
+   "observationId": "63663735-dc4a-4570-84a0-5db311db53b0",
+   "revisionId": "d8ab79b2-60cc-46fa-8e76-bd33e35703f7",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "the Velm valley is known for a weekly night market.",
+   "createdAt": "2026-11-06T08:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-021"
+  },
+  {
+   "observationId": "06cd73d9-16aa-4ca2-8c0f-b6638a8fa2f1",
+   "revisionId": "9616eff3-ddb2-4af3-8415-6defb251ce4b",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "Brindle holds a teal river crossing the old town.",
+   "createdAt": "2026-11-04T23:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-002"
+  },
+  {
+   "observationId": "b443e7e2-967d-45a7-8200-12e277f9fe03",
+   "revisionId": "1d8379d6-b8f8-4b7f-8cd3-2feb4f16b79a",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "Port Arrow hosts heavy autumn fog.",
+   "createdAt": "2026-11-21T16:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-040"
+  },
+  {
+   "observationId": "6484c974-cd26-42f2-87fb-87aec31e8131",
+   "revisionId": "acd9b72a-f4af-4afc-8d6b-34b3d5de2d84",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "Brindle holds heavy autumn fog.",
+   "createdAt": "2026-11-09T03:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-016"
+  },
+  {
+   "observationId": "25c3ef4b-1ff5-44c3-89d9-05daa4fb1c4d",
+   "revisionId": "a1f5658c-7361-4f61-851d-8640f2a731af",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "Osterly hosts a quiet harbor library.",
+   "createdAt": "2026-11-02T02:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-024"
+  },
+  {
+   "observationId": "0f576a38-c223-4a82-80c5-42e23068e185",
+   "revisionId": "ae890d07-a0f5-41a3-8aed-d75d2485924b",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "Brindle is known for a quiet harbor library.",
+   "createdAt": "2026-11-24T01:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-008"
+  },
+  {
+   "observationId": "0ac28b36-701b-451d-80d2-c9d892cc3d5f",
+   "revisionId": "9697467e-8eae-4f60-8bc8-06d65b060932",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "Port Arrow hosts a spring kite festival.",
+   "createdAt": "2026-11-05T04:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-008"
+  },
+  {
+   "observationId": "442380d4-c428-483b-8095-a75b0a80e9b2",
+   "revisionId": "e0af049f-354a-492f-87c9-7f13425b7cdb",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "Osterly has a spring kite festival.",
+   "createdAt": "2026-11-03T01:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-026"
+  },
+  {
+   "observationId": "43fe8eeb-ce11-4396-8bec-ae7bd3d09b47",
+   "revisionId": "4f5251cb-c862-4ea8-8f31-fac53920f0f7",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "Osterly has a slow ferry schedule.",
+   "createdAt": "2026-11-26T22:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-034"
+  },
+  {
+   "observationId": "8a268c07-20fb-4f3f-8949-5f79838fe28c",
+   "revisionId": "a0bc9270-1172-40e8-8c42-a4dfad48f953",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "Osterly holds a regional color fair.",
+   "createdAt": "2026-11-14T15:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-009"
+  },
+  {
+   "observationId": "aa10bad1-67a7-47a9-81bc-f378a037b368",
+   "revisionId": "8eab1298-522e-4659-831b-c39ff9d3e8b0",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "Brindle has a weekly night market.",
+   "createdAt": "2026-11-23T11:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-010"
+  },
+  {
+   "observationId": "7bad1f11-5a98-423e-8d87-56a3af91f817",
+   "revisionId": "348bfff2-4640-4326-8d13-c4d2b7727be5",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "Brindle has a famous glass bridge.",
+   "createdAt": "2026-11-17T04:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-027"
+  },
+  {
+   "observationId": "4ab93699-65c1-4843-8bd6-928d2b31658f",
+   "revisionId": "b2925c12-accf-4187-886d-b068678c5c4d",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "Port Arrow hosts a spring kite festival.",
+   "createdAt": "2026-11-07T23:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-009"
+  },
+  {
+   "observationId": "ab838b42-0f1d-4dad-8682-b768a580c868",
+   "revisionId": "0135249d-f779-459d-8ece-fb4d882bad5b",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "Brindle has a weekly night market.",
+   "createdAt": "2026-11-22T04:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-017"
+  },
+  {
+   "observationId": "4b243dec-9021-45de-8772-e39296fd0551",
+   "revisionId": "c4cb2737-9bf5-47b4-85aa-85477b9c4969",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "Osterly has a teal river crossing the old town.",
+   "createdAt": "2026-11-20T14:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-002"
+  },
+  {
+   "observationId": "30a45c8e-a90a-4044-87c0-b40d37633383",
+   "revisionId": "da699078-9623-47d9-8f00-771e0dc50205",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "the Velm valley holds a regional color fair.",
+   "createdAt": "2026-11-18T04:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-022"
+  },
+  {
+   "observationId": "d55d4718-3104-47c9-8db3-a0a393716b8d",
+   "revisionId": "88eb45e8-afa2-4f56-8293-005603497ed5",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "Osterly is known for a weekly night market.",
+   "createdAt": "2026-11-08T21:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-020"
+  },
+  {
+   "observationId": "50f1f3a6-8de7-415f-8e92-ff941787a20c",
+   "revisionId": "1033c853-5426-4bba-8790-d9bedde94955",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "Osterly is known for a famous glass bridge.",
+   "createdAt": "2026-11-18T02:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-031"
+  },
+  {
+   "observationId": "922f0f4b-6e5e-484f-8232-27d5960e2ae5",
+   "revisionId": "81409b6e-c318-4fd0-8968-8c403dd6a353",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "Port Arrow is known for a famous glass bridge.",
+   "createdAt": "2026-11-12T10:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-037"
+  },
+  {
+   "observationId": "d5988d89-8844-4cd3-8904-54b55a1e3a8c",
+   "revisionId": "774afdca-8ff5-488d-8b8d-209be2c195f3",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "Port Arrow has a spring kite festival.",
+   "createdAt": "2026-11-17T04:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-031"
+  },
+  {
+   "observationId": "25fa5b33-24b0-4565-879b-5a2d3e7dbb7e",
+   "revisionId": "78898cb0-70d1-4fea-8821-880ff6e58208",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "Osterly is known for a teal river crossing the old town.",
+   "createdAt": "2026-11-08T07:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-021"
+  },
+  {
+   "observationId": "56fc8f29-999f-4a0a-8ab4-ba89f106346e",
+   "revisionId": "858ae4b6-8ddc-4894-88b5-ed76cbbc6ef4",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "Brindle holds a regional color fair.",
+   "createdAt": "2026-11-01T02:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-031"
+  },
+  {
+   "observationId": "8035e3b0-04c4-4765-8d6f-7bac4db6adaf",
+   "revisionId": "9069a192-07da-409a-88c7-4441395740f3",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "Osterly is known for heavy autumn fog.",
+   "createdAt": "2026-11-12T09:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-033"
+  },
+  {
+   "observationId": "12b9231d-4bb9-48da-811c-2fa3c58a92bb",
+   "revisionId": "1cf020f5-e086-49db-81a4-81c3941944ab",
+   "revisionNumber": 1,
+   "domain": "business",
+   "content": "Harrowgate Kites invoices in euros for overseas buyers.",
+   "createdAt": "2026-11-13T17:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-002"
+  },
+  {
+   "observationId": "867d5d6c-ec43-4d56-8cc8-7b88bd1f2599",
+   "revisionId": "4883015f-9344-409b-896c-fe0d5298c237",
+   "revisionNumber": 1,
+   "domain": "business",
+   "content": "Harrowgate Kites invoices kite repair kits in spring.",
+   "createdAt": "2026-11-27T08:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-031"
+  },
+  {
+   "observationId": "84013d8b-1b0f-485c-873d-989bbb98ba9e",
+   "revisionId": "e4a6bafa-9928-4a36-86fd-5c2fffaf4576",
+   "revisionNumber": 1,
+   "domain": "business",
+   "content": "Harrowgate Kites budgets with a two week payment term.",
+   "createdAt": "2026-11-25T09:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-004"
+  },
+  {
+   "observationId": "693d096e-30e8-4522-8d93-b6152c1435ee",
+   "revisionId": "9f4e2ecb-ac6e-4cac-8db7-5571aa5f1d38",
+   "revisionNumber": 1,
+   "domain": "business",
+   "content": "Harrowgate Kites sells in euros for overseas buyers.",
+   "createdAt": "2026-11-11T23:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-022"
+  },
+  {
+   "observationId": "4a3ea155-5005-4c2d-81bd-9614207dc371",
+   "revisionId": "88cf123c-1952-4f15-8310-77e7a3d101a8",
+   "revisionNumber": 1,
+   "domain": "business",
+   "content": "Harrowgate Kites ships with a two week payment term.",
+   "createdAt": "2026-11-08T23:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-011"
+  },
+  {
+   "observationId": "a91a5d33-b11a-4d27-8fac-4c1f44b99ee0",
+   "revisionId": "1c03fddb-efac-4b83-8a01-3d914b19af3c",
+   "revisionNumber": 1,
+   "domain": "business",
+   "content": "Harrowgate Kites sells sample packs to new shops.",
+   "createdAt": "2026-11-05T20:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-031"
+  },
+  {
+   "observationId": "7529f548-b54c-4c55-814d-5b9661ff382d",
+   "revisionId": "8ccbea32-96a8-408b-821f-25e7a6ecd109",
+   "revisionNumber": 1,
+   "domain": "business",
+   "content": "Harrowgate Kites budgets kite repair kits in spring.",
+   "createdAt": "2026-11-28T17:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-007"
+  },
+  {
+   "observationId": "4563a2e6-fafb-4ae6-8e69-36b20c1d5c80",
+   "revisionId": "a0f43755-34b3-4c6d-880f-43897e6ad590",
+   "revisionNumber": 1,
+   "domain": "business",
+   "content": "Harrowgate Kites sells in euros for overseas buyers.",
+   "createdAt": "2026-11-26T03:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-031"
+  },
+  {
+   "observationId": "454892fd-7cf9-4e5e-823b-b1d325ab04f7",
+   "revisionId": "18f2c460-ecb5-4250-860d-b7698d49b83c",
+   "revisionNumber": 1,
+   "domain": "business",
+   "content": "Harrowgate Kites sells kite repair kits in spring.",
+   "createdAt": "2026-11-02T10:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-025"
+  },
+  {
+   "observationId": "ce5017fd-9f88-4962-8cc3-8698afe0f850",
+   "revisionId": "f728a4db-6626-4108-8ffd-2f17398b4dee",
+   "revisionNumber": 1,
+   "domain": "business",
+   "content": "Harrowgate Kites invoices kite repair kits in spring.",
+   "createdAt": "2026-11-24T02:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-030"
+  },
+  {
+   "observationId": "709180f5-78d1-4a74-89cf-fdeafced73b2",
+   "revisionId": "2b3b2e77-b74c-4483-8895-e79114bd560c",
+   "revisionNumber": 1,
+   "domain": "business",
+   "content": "Harrowgate Kites budgets sample packs to new shops.",
+   "createdAt": "2026-11-20T07:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-033"
+  },
+  {
+   "observationId": "f45485ca-092a-4ed2-84b8-1667abd36b46",
+   "revisionId": "38243c9d-db51-4a8f-8ed9-3f9350d8e80b",
+   "revisionNumber": 1,
+   "domain": "business",
+   "content": "Harrowgate Kites prices kite repair kits in spring.",
+   "createdAt": "2026-11-19T12:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-010"
+  },
+  {
+   "observationId": "b3eadde8-760f-4e31-83a8-1e0fb166aada",
+   "revisionId": "01ee1134-afef-4b7f-82ee-36a468d042df",
+   "revisionNumber": 1,
+   "domain": "business",
+   "content": "Harrowgate Kites budgets sample packs to new shops.",
+   "createdAt": "2026-11-17T23:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-011"
+  },
+  {
+   "observationId": "9c2b9a14-47cb-4f63-85e1-12d3f4ffd820",
+   "revisionId": "62838c53-1a2c-4311-8173-eb6c7738722f",
+   "revisionNumber": 1,
+   "domain": "business",
+   "content": "Harrowgate Kites budgets kite repair kits in spring.",
+   "createdAt": "2026-11-18T17:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-028"
+  },
+  {
+   "observationId": "d2023729-9e49-4813-8ee9-9b4767b3baca",
+   "revisionId": "e4ead25e-ba09-4d89-8e0f-d08f88bdd28f",
+   "revisionNumber": 1,
+   "domain": "business",
+   "content": "Harrowgate Kites invoices with a two week payment term.",
+   "createdAt": "2026-11-22T12:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-019"
+  },
+  {
+   "observationId": "94325257-8968-4359-80db-83f84338cae2",
+   "revisionId": "0d186f20-f673-491e-85b4-18f358bb41a5",
+   "revisionNumber": 1,
+   "domain": "business",
+   "content": "Harrowgate Kites sells in euros for overseas buyers.",
+   "createdAt": "2026-11-07T00:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-035"
+  },
+  {
+   "observationId": "9586c3de-9546-4272-8bd1-78c485817621",
+   "revisionId": "3f2047f6-02cd-4f6b-8d8a-c37ea6ecb3d0",
+   "revisionNumber": 1,
+   "domain": "business",
+   "content": "Harrowgate Kites sells through a monthly reseller list.",
+   "createdAt": "2026-11-03T07:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-015"
+  },
+  {
+   "observationId": "013fb134-1b56-4227-86fe-01431f407db6",
+   "revisionId": "b8f23305-58e0-40cb-8033-2c9c8171aae5",
+   "revisionNumber": 1,
+   "domain": "business",
+   "content": "Harrowgate Kites sells kite repair kits in spring.",
+   "createdAt": "2026-11-17T07:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-006"
+  },
+  {
+   "observationId": "3fd4b7c9-fabe-450a-842d-9fe8aa700aca",
+   "revisionId": "c62f204c-7385-4764-89b2-7ac057702c18",
+   "revisionNumber": 1,
+   "domain": "business",
+   "content": "Harrowgate Kites invoices sample packs to new shops.",
+   "createdAt": "2026-11-10T02:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-036"
+  },
+  {
+   "observationId": "8868d6f7-c91a-4b6a-8ed5-fd169dafd005",
+   "revisionId": "04005db7-3122-46b6-8b9d-71ecbd5c2085",
+   "revisionNumber": 1,
+   "domain": "business",
+   "content": "Harrowgate Kites invoices kite repair kits in spring.",
+   "createdAt": "2026-11-28T10:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-015"
+  },
+  {
+   "observationId": "1eb4c869-68b4-41f1-8591-26d92bf7ecfc",
+   "revisionId": "a5ca1736-b9e7-4a05-8c4a-3b4691b0937b",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo wants invoices summarized as a single total with the overdue count beside it.",
+   "createdAt": "2026-11-23T17:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-018"
+  },
+  {
+   "observationId": "9d8ad2d2-87e7-4b5e-87e4-afb8fd3f2594",
+   "revisionId": "38443141-2d47-4bf7-89a2-07685ba47d45",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell must attach the rollback command to every migration report.",
+   "createdAt": "2026-11-11T04:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-009"
+  },
+  {
+   "observationId": "8f954453-4bc4-4631-800a-7b09d4b1e80a",
+   "revisionId": "f6d66799-d484-4209-8b6d-f1d7add67d52",
+   "revisionNumber": 1,
+   "domain": "business",
+   "content": "Harrowgate Kites closes its books on the third working day of each month.",
+   "createdAt": "2026-11-15T09:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-006"
+  },
+  {
+   "observationId": "e2d46e28-7271-4b75-8b97-dd0294e82b32",
+   "revisionId": "88600ce8-2438-4a2b-8506-9602560c1777",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "Osterly switched its tram fares to a flat rate of two crowns.",
+   "createdAt": "2026-11-24T14:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-011"
+  },
+  {
+   "observationId": "2e8a88bd-69f9-43c3-8ba9-14d6863368c2",
+   "revisionId": "9d4e502e-0129-42d3-82ad-207049477a02",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine quartz-box keeps its certificate bundle under the vault mount.",
+   "createdAt": "2026-11-09T22:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-035"
+  },
+  {
+   "observationId": "cb2d8459-2959-4a89-8ac4-27583ac91cb9",
+   "revisionId": "f2a31a92-8073-44d1-8c5b-66a402477c6d",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Ironfern renamed the checkout service to ledger-gateway.",
+   "createdAt": "2026-11-28T07:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-019"
+  },
+  {
+   "observationId": "6569189d-a5a7-4bcb-84de-d965e281802c",
+   "revisionId": "74be2dd5-2d01-4206-8d20-c4cabc01a5d8",
+   "revisionNumber": 1,
+   "domain": "skills",
+   "content": "To rotate a webhook secret: create the new secret, deploy both, then revoke the old one after an hour.",
+   "createdAt": "2026-11-01T20:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-027"
+  },
+  {
+   "observationId": "5c6771ae-99f0-44e1-8616-a3f4625a92f1",
+   "revisionId": "6c262896-00b3-4e28-84fc-18795c93c4da",
+   "revisionNumber": 1,
+   "domain": "observation",
+   "content": "Marlo answers questions faster when the options are numbered.",
+   "createdAt": "2026-11-21T22:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-037"
+  },
+  {
+   "observationId": "041e9dfc-68d4-4b7a-8478-59bdbbde6074",
+   "revisionId": "5cc65acd-dce1-41ee-8f99-85b15203f43b",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo cannot stand being pinged on weekends.",
+   "createdAt": "2026-11-15T12:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-009"
+  },
+  {
+   "observationId": "6f599aa4-2d34-41d4-8964-c29ec295561b",
+   "revisionId": "265ea102-cccb-4136-8de5-58851519774d",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell should never push straight to the main branch.",
+   "createdAt": "2026-11-01T08:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-022"
+  },
+  {
+   "observationId": "83c51f10-00f4-4769-81b0-55864f4d4b33",
+   "revisionId": "86d87f18-1210-4931-8a78-6becc8b8fcad",
+   "revisionNumber": 1,
+   "domain": "business",
+   "content": "Harrowgate Kites refuses wholesale orders below forty units.",
+   "createdAt": "2026-11-06T05:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-015"
+  },
+  {
+   "observationId": "bb7c4e40-4630-40b2-8d85-77eae55cb854",
+   "revisionId": "37b316b0-b887-4e7d-8c41-9fd6e70f5018",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "Port Arrow freezes over in January and the ferries stop.",
+   "createdAt": "2026-11-16T13:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-004"
+  },
+  {
+   "observationId": "dc9f2641-b91e-47e1-8867-2e1ceb1c2576",
+   "revisionId": "ea4cf57e-c745-4313-8c87-1664a87b5235",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine mesa-node only has eight gigabytes of memory.",
+   "createdAt": "2026-11-15T16:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-005"
+  },
+  {
+   "observationId": "c7ec6056-6f5f-49fb-8a10-cbb5cc591277",
+   "revisionId": "8157a671-8dd3-4d6e-870a-f3961512a668",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Bluegill dropped support for the legacy mobile app.",
+   "createdAt": "2026-11-04T04:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-039"
+  },
+  {
+   "observationId": "57036acf-1b3a-4a1a-8d13-1fd7d41722e0",
+   "revisionId": "e678a9fb-12b9-4e06-8455-b15c5604e374",
+   "revisionNumber": 1,
+   "domain": "skills",
+   "content": "When a container keeps crashing, read its last fifty log lines before restarting it.",
+   "createdAt": "2026-11-14T15:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-025"
+  },
+  {
+   "observationId": "404ebb94-d5a4-4c18-8c83-e1305406b452",
+   "revisionId": "72ed91c6-4306-4c46-82be-b2d9f6a3f8a2",
+   "revisionNumber": 1,
+   "domain": "observation",
+   "content": "Pell's long answers are usually skimmed, short ones get read.",
+   "createdAt": "2026-11-06T04:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-010"
+  },
+  {
+   "observationId": "a22b7e82-8628-4e10-8721-d4d23b210d6b",
+   "revisionId": "9aa737de-8c37-4455-8213-7a027a5f19ae",
+   "revisionNumber": 1,
+   "domain": "skills",
+   "content": "Deploy schedule checklist: freeze merges, tag the build, deploy, then post the dashboard link.",
+   "createdAt": "2026-11-03T01:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-008"
+  },
+  {
+   "observationId": "8054e30d-9b68-406f-8b50-fa31e8bd8d02",
+   "revisionId": "b2af01a4-5446-4822-89cb-f0e0796ac937",
+   "revisionNumber": 1,
+   "domain": "observation",
+   "content": "Reviews of the color theme stalled each time the deploy schedule changed.",
+   "createdAt": "2026-11-03T17:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-032"
+  },
+  {
+   "observationId": "51cef6da-8269-4b23-85c1-cc849af0acf9",
+   "revisionId": "2d1c8c5c-8788-4914-8b7c-261a004b271a",
+   "revisionNumber": 1,
+   "domain": "business",
+   "content": "Harrowgate Kites budgets the dashboard license as a monthly review cost.",
+   "createdAt": "2026-11-04T13:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-019"
+  },
+  {
+   "observationId": "e723cc48-fe21-4721-81bb-446b30e8cc89",
+   "revisionId": "97f79a2f-4d47-4ef5-8ea7-2862cc172b31",
+   "revisionNumber": 1,
+   "domain": "skills",
+   "content": "Weekly status note recipe: list blockers, then finished tickets, then next sprint goals.",
+   "createdAt": "2026-11-13T19:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-012"
+  },
+  {
+   "observationId": "aa2d02ae-527e-44ae-82e4-8cfb9b7edce5",
+   "revisionId": "240e1227-de84-4a3b-8e07-dcf5bf667e0a",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Saltmarsh launch date is the ninth of March.",
+   "createdAt": "2026-11-28T23:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-040"
+  },
+  {
+   "observationId": "f151ecdf-8a5f-4835-811d-198f856e2728",
+   "revisionId": "22637a9b-9edc-4cdf-8fe6-daed48323985",
+   "revisionNumber": 1,
+   "domain": "business",
+   "content": "Harrowgate Kites pays the Saltmarsh launch agency on delivery.",
+   "createdAt": "2026-11-16T16:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-040"
+  },
+  {
+   "observationId": "2fed64a6-538c-47e3-82e5-fa11f15010a1",
+   "revisionId": "983f7390-8d94-4708-83de-fcc6ff7fdb5e",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine harbor-vm hosts the Saltmarsh launch countdown page.",
+   "createdAt": "2026-11-13T21:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-033"
+  },
+  {
+   "observationId": "6ed7650d-f9aa-454f-816f-c4ef761f856f",
+   "revisionId": "f6bfafdc-6123-4b11-81cd-15b860ff86b9",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo is allergic to peanuts.",
+   "createdAt": "2026-11-27T16:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-008"
+  },
+  {
+   "observationId": "f97e5342-1593-4cd9-8ec6-c02243bbe064",
+   "revisionId": "d0a16962-f62c-4d21-8aaf-07d8c892339e",
+   "revisionNumber": 1,
+   "domain": "world",
+   "content": "Brindle's night market food stalls mostly cook with peanut oil.",
+   "createdAt": "2026-11-28T05:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-009"
+  },
+  {
+   "observationId": "abe3c6e6-5df2-4a4f-83b9-da901595f9c7",
+   "revisionId": "21d7ac01-9f24-4cd5-8ac7-dc0031d3c2dc",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell posts the Copperleaf incident summary in the team channel.",
+   "createdAt": "2026-11-05T23:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-031"
+  },
+  {
+   "observationId": "b9d29c3f-a0e1-4191-854b-8ba50236c83e",
+   "revisionId": "954a305c-2f4d-45ef-83c1-8e67e78e8434",
+   "revisionNumber": 1,
+   "domain": "skills",
+   "content": "Incident summary format: impact, timeline, root cause, follow-ups.",
+   "createdAt": "2026-11-18T14:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-011"
+  },
+  {
+   "observationId": "13b53188-243c-4da2-827c-66f8116e56ff",
+   "revisionId": "d46072a0-1cb5-4252-89e3-9a84dd50abaa",
+   "revisionNumber": 1,
+   "domain": "human",
+   "content": "Marlo's standup is at nine in the morning.",
+   "createdAt": "2026-11-02T22:00:00.000Z",
+   "isCurrent": false,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-003"
+  },
+  {
+   "observationId": "13b53188-243c-4da2-827c-66f8116e56ff",
+   "revisionId": "180c678e-6561-40af-810d-c605f876737a",
+   "revisionNumber": 2,
+   "domain": "human",
+   "content": "Marlo's standup moved to ten thirty in the morning.",
+   "createdAt": "2026-11-02T14:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-004"
+  },
+  {
+   "observationId": "371a1d67-b705-49ac-860c-82afe2f647e1",
+   "revisionId": "4a9154c5-8bae-43dd-842c-f6f7f0706e05",
+   "revisionNumber": 1,
+   "domain": "environment",
+   "content": "The machine lantern-07 runs Postgres 14.",
+   "createdAt": "2026-11-05T18:00:00.000Z",
+   "isCurrent": false,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-012"
+  },
+  {
+   "observationId": "371a1d67-b705-49ac-860c-82afe2f647e1",
+   "revisionId": "6b575308-b319-450a-8dd9-f995e63a0159",
+   "revisionNumber": 2,
+   "domain": "environment",
+   "content": "The machine lantern-07 was upgraded to Postgres 16.",
+   "createdAt": "2026-11-01T04:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-005"
+  },
+  {
+   "observationId": "7327cddf-52ad-46b2-853d-324e26cae652",
+   "revisionId": "358174a3-8083-44a6-8401-d1522583150e",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon uses the blue logo.",
+   "createdAt": "2026-11-20T02:00:00.000Z",
+   "isCurrent": true,
+   "status": "archived",
+   "sourceConversationId": "synthetic-conversation-017"
+  },
+  {
+   "observationId": "c09ae6ce-801f-4b52-8987-cf8aeab1aab8",
+   "revisionId": "8875eb55-a042-4076-84bd-e06f4326311d",
+   "revisionNumber": 1,
+   "domain": "projects",
+   "content": "Project Quillon adopted the orange logo after the rebrand.",
+   "createdAt": "2026-11-18T08:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-038"
+  },
+  {
+   "observationId": "f99c955f-e5c2-456b-8554-2e2751c13efe",
+   "revisionId": "c87d400d-a9cf-4077-8d33-b6fb6f59ce5f",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell signs reports as Pell the Helper.",
+   "createdAt": "2026-11-24T21:00:00.000Z",
+   "isCurrent": true,
+   "status": "archived",
+   "sourceConversationId": "synthetic-conversation-037"
+  },
+  {
+   "observationId": "c19dce9f-66e4-46de-88d2-fdfaee6b7e17",
+   "revisionId": "d6de8871-39bd-48b9-8d95-6350c6439175",
+   "revisionNumber": 1,
+   "domain": "agent",
+   "content": "Pell signs reports with just its name.",
+   "createdAt": "2026-11-22T20:00:00.000Z",
+   "isCurrent": true,
+   "status": "active",
+   "sourceConversationId": "synthetic-conversation-007"
+  }
+ ],
+ "staleRevisionIds": [
+  "d46072a0-1cb5-4252-89e3-9a84dd50abaa",
+  "4a9154c5-8bae-43dd-842c-f6f7f0706e05",
+  "358174a3-8083-44a6-8401-d1522583150e",
+  "c87d400d-a9cf-4077-8d33-b6fb6f59ce5f"
+ ],
+ "conversations": [
+  {
+   "id": "conv-ex-1",
+   "conversationId": "synthetic-conversation-101",
+   "revision": "m-1",
+   "quote": "Marlo: let's codename the autumn campaign Juniper Lantern."
+  },
+  {
+   "id": "conv-ex-2",
+   "conversationId": "synthetic-conversation-102",
+   "revision": "m-1",
+   "quote": "Marlo: the offsite budget cap is nine hundred crowns."
+  },
+  {
+   "id": "conv-ex-3",
+   "conversationId": "synthetic-conversation-103",
+   "revision": "m-1",
+   "quote": "Marlo: send the Driftwood contract draft to Odile by Thursday."
+  },
+  {
+   "id": "conv-ex-4",
+   "conversationId": "synthetic-conversation-104",
+   "revision": "m-1",
+   "quote": "Marlo: the wifi password hint for the studio is the cat's name."
+  },
+  {
+   "id": "conv-noise-0",
+   "conversationId": "synthetic-conversation-200",
+   "revision": "m-1",
+   "quote": "Marlo: check the dashboard color for Copperleaf."
+  },
+  {
+   "id": "conv-noise-1",
+   "conversationId": "synthetic-conversation-201",
+   "revision": "m-1",
+   "quote": "Marlo: post the weekly status for Copperleaf."
+  },
+  {
+   "id": "conv-noise-2",
+   "conversationId": "synthetic-conversation-202",
+   "revision": "m-1",
+   "quote": "Marlo: post the weekly status for Copperleaf."
+  },
+  {
+   "id": "conv-noise-3",
+   "conversationId": "synthetic-conversation-203",
+   "revision": "m-1",
+   "quote": "Marlo: review the sprint backlog for Copperleaf."
+  },
+  {
+   "id": "conv-noise-4",
+   "conversationId": "synthetic-conversation-204",
+   "revision": "m-1",
+   "quote": "Marlo: review the sprint backlog for Saltmarsh."
+  },
+  {
+   "id": "conv-noise-5",
+   "conversationId": "synthetic-conversation-205",
+   "revision": "m-1",
+   "quote": "Marlo: check the dashboard color for Driftwood."
+  },
+  {
+   "id": "conv-noise-6",
+   "conversationId": "synthetic-conversation-206",
+   "revision": "m-1",
+   "quote": "Marlo: move the deploy schedule for Driftwood."
+  },
+  {
+   "id": "conv-noise-7",
+   "conversationId": "synthetic-conversation-207",
+   "revision": "m-1",
+   "quote": "Marlo: post the weekly status for Saltmarsh."
+  },
+  {
+   "id": "conv-noise-8",
+   "conversationId": "synthetic-conversation-208",
+   "revision": "m-1",
+   "quote": "Marlo: check the dashboard color for Saltmarsh."
+  },
+  {
+   "id": "conv-noise-9",
+   "conversationId": "synthetic-conversation-209",
+   "revision": "m-1",
+   "quote": "Marlo: check the dashboard color for Driftwood."
+  },
+  {
+   "id": "conv-noise-10",
+   "conversationId": "synthetic-conversation-210",
+   "revision": "m-1",
+   "quote": "Marlo: post the weekly status for Saltmarsh."
+  },
+  {
+   "id": "conv-noise-11",
+   "conversationId": "synthetic-conversation-211",
+   "revision": "m-1",
+   "quote": "Marlo: check the dashboard color for Copperleaf."
+  }
+ ],
+ "cases": [
+  {
+   "caseId": "direct-human",
+   "family": "direct",
+   "domainId": "human",
+   "query": "How does Marlo want invoices summarized?",
+   "expected": [
+    {
+     "evidenceId": "1eb4c869-68b4-41f1-8591-26d92bf7ecfc",
+     "revisionId": "a5ca1736-b9e7-4a05-8c4a-3b4691b0937b"
+    }
+   ],
+   "caseTags": [
+    "direct"
+   ]
+  },
+  {
+   "caseId": "direct-agent",
+   "family": "direct",
+   "domainId": "agent",
+   "query": "What must Pell attach to a migration report?",
+   "expected": [
+    {
+     "evidenceId": "9d8ad2d2-87e7-4b5e-87e4-afb8fd3f2594",
+     "revisionId": "38443141-2d47-4bf7-89a2-07685ba47d45"
+    }
+   ],
+   "caseTags": [
+    "direct"
+   ]
+  },
+  {
+   "caseId": "direct-business",
+   "family": "direct",
+   "domainId": "business",
+   "query": "When does Harrowgate Kites close its books?",
+   "expected": [
+    {
+     "evidenceId": "8f954453-4bc4-4631-800a-7b09d4b1e80a",
+     "revisionId": "f6d66799-d484-4209-8b6d-f1d7add67d52"
+    }
+   ],
+   "caseTags": [
+    "direct",
+    "quiet-domain"
+   ]
+  },
+  {
+   "caseId": "direct-world",
+   "family": "direct",
+   "domainId": "world",
+   "query": "What are the tram fares in Osterly?",
+   "expected": [
+    {
+     "evidenceId": "e2d46e28-7271-4b75-8b97-dd0294e82b32",
+     "revisionId": "88600ce8-2438-4a2b-8506-9602560c1777"
+    }
+   ],
+   "caseTags": [
+    "direct"
+   ]
+  },
+  {
+   "caseId": "direct-environment",
+   "family": "direct",
+   "domainId": "environment",
+   "query": "Where does quartz-box keep its certificate bundle?",
+   "expected": [
+    {
+     "evidenceId": "2e8a88bd-69f9-43c3-8ba9-14d6863368c2",
+     "revisionId": "9d4e502e-0129-42d3-82ad-207049477a02"
+    }
+   ],
+   "caseTags": [
+    "direct"
+   ]
+  },
+  {
+   "caseId": "direct-projects",
+   "family": "direct",
+   "domainId": "projects",
+   "query": "What did Ironfern rename the checkout service to?",
+   "expected": [
+    {
+     "evidenceId": "cb2d8459-2959-4a89-8ac4-27583ac91cb9",
+     "revisionId": "f2a31a92-8073-44d1-8c5b-66a402477c6d"
+    }
+   ],
+   "caseTags": [
+    "direct"
+   ]
+  },
+  {
+   "caseId": "direct-skills",
+   "family": "direct",
+   "domainId": "skills",
+   "query": "How do I rotate a webhook secret?",
+   "expected": [
+    {
+     "evidenceId": "6569189d-a5a7-4bcb-84de-d965e281802c",
+     "revisionId": "74be2dd5-2d01-4206-8d20-c4cabc01a5d8"
+    }
+   ],
+   "caseTags": [
+    "direct",
+    "quiet-domain"
+   ]
+  },
+  {
+   "caseId": "direct-observation",
+   "family": "direct",
+   "domainId": "observation",
+   "query": "Does Marlo answer faster with numbered options?",
+   "expected": [
+    {
+     "evidenceId": "5c6771ae-99f0-44e1-8616-a3f4625a92f1",
+     "revisionId": "6c262896-00b3-4e28-84fc-18795c93c4da"
+    }
+   ],
+   "caseTags": [
+    "direct",
+    "quiet-domain"
+   ]
+  },
+  {
+   "caseId": "para-human",
+   "family": "paraphrase",
+   "domainId": "human",
+   "query": "Should I message the user on Saturday or Sunday?",
+   "expected": [
+    {
+     "evidenceId": "041e9dfc-68d4-4b7a-8478-59bdbbde6074",
+     "revisionId": "5cc65acd-dce1-41ee-8f99-85b15203f43b"
+    }
+   ],
+   "caseTags": [
+    "paraphrase"
+   ]
+  },
+  {
+   "caseId": "para-agent",
+   "family": "paraphrase",
+   "domainId": "agent",
+   "query": "Is it fine to commit directly to the primary git line?",
+   "expected": [
+    {
+     "evidenceId": "6f599aa4-2d34-41d4-8964-c29ec295561b",
+     "revisionId": "265ea102-cccb-4136-8de5-58851519774d"
+    }
+   ],
+   "caseTags": [
+    "paraphrase"
+   ]
+  },
+  {
+   "caseId": "para-business",
+   "family": "paraphrase",
+   "domainId": "business",
+   "query": "What is the minimum quantity for bulk purchases?",
+   "expected": [
+    {
+     "evidenceId": "83c51f10-00f4-4769-81b0-55864f4d4b33",
+     "revisionId": "86d87f18-1210-4931-8a78-6becc8b8fcad"
+    }
+   ],
+   "caseTags": [
+    "paraphrase",
+    "quiet-domain"
+   ]
+  },
+  {
+   "caseId": "para-world",
+   "family": "paraphrase",
+   "domainId": "world",
+   "query": "Can I take a boat to Port Arrow in winter?",
+   "expected": [
+    {
+     "evidenceId": "bb7c4e40-4630-40b2-8d85-77eae55cb854",
+     "revisionId": "37b316b0-b887-4e7d-8c41-9fd6e70f5018"
+    }
+   ],
+   "caseTags": [
+    "paraphrase"
+   ]
+  },
+  {
+   "caseId": "para-environment",
+   "family": "paraphrase",
+   "domainId": "environment",
+   "query": "How much RAM does mesa-node have?",
+   "expected": [
+    {
+     "evidenceId": "dc9f2641-b91e-47e1-8867-2e1ceb1c2576",
+     "revisionId": "ea4cf57e-c745-4313-8c87-1664a87b5235"
+    }
+   ],
+   "caseTags": [
+    "paraphrase"
+   ]
+  },
+  {
+   "caseId": "para-projects",
+   "family": "paraphrase",
+   "domainId": "projects",
+   "query": "Does Bluegill still work with the old phone application?",
+   "expected": [
+    {
+     "evidenceId": "c7ec6056-6f5f-49fb-8a10-cbb5cc591277",
+     "revisionId": "8157a671-8dd3-4d6e-870a-f3961512a668"
+    }
+   ],
+   "caseTags": [
+    "paraphrase"
+   ]
+  },
+  {
+   "caseId": "para-skills",
+   "family": "paraphrase",
+   "domainId": "skills",
+   "query": "A service container restarts in a loop; what do I check first?",
+   "expected": [
+    {
+     "evidenceId": "57036acf-1b3a-4a1a-8d13-1fd7d41722e0",
+     "revisionId": "e678a9fb-12b9-4e06-8455-b15c5604e374"
+    }
+   ],
+   "caseTags": [
+    "paraphrase",
+    "quiet-domain"
+   ]
+  },
+  {
+   "caseId": "para-observation",
+   "family": "paraphrase",
+   "domainId": "observation",
+   "query": "Do people read lengthy replies?",
+   "expected": [
+    {
+     "evidenceId": "404ebb94-d5a4-4c18-8c83-e1305406b452",
+     "revisionId": "72ed91c6-4306-4c46-82be-b2d9f6a3f8a2"
+    }
+   ],
+   "caseTags": [
+    "paraphrase",
+    "quiet-domain"
+   ]
+  },
+  {
+   "caseId": "quiet-skills-deploy",
+   "family": "quiet-under-noise",
+   "domainId": "skills",
+   "query": "What is the deploy schedule checklist for a build?",
+   "expected": [
+    {
+     "evidenceId": "a22b7e82-8628-4e10-8721-d4d23b210d6b",
+     "revisionId": "9aa737de-8c37-4455-8213-7a027a5f19ae"
+    }
+   ],
+   "caseTags": [
+    "quiet-domain"
+   ]
+  },
+  {
+   "caseId": "quiet-observation-color",
+   "family": "quiet-under-noise",
+   "domainId": "observation",
+   "query": "Why did the color theme review stall around the deploy schedule?",
+   "expected": [
+    {
+     "evidenceId": "8054e30d-9b68-406f-8b50-fa31e8bd8d02",
+     "revisionId": "b2af01a4-5446-4822-89cb-f0e0796ac937"
+    }
+   ],
+   "caseTags": [
+    "quiet-domain"
+   ]
+  },
+  {
+   "caseId": "quiet-business-dashboard",
+   "family": "quiet-under-noise",
+   "domainId": "business",
+   "query": "How is the dashboard license budgeted for review?",
+   "expected": [
+    {
+     "evidenceId": "51cef6da-8269-4b23-85c1-cc849af0acf9",
+     "revisionId": "2d1c8c5c-8788-4914-8b7c-261a004b271a"
+    }
+   ],
+   "caseTags": [
+    "quiet-domain"
+   ]
+  },
+  {
+   "caseId": "quiet-skills-status",
+   "family": "quiet-under-noise",
+   "domainId": "skills",
+   "query": "How do I write the weekly status note with blockers and tickets?",
+   "expected": [
+    {
+     "evidenceId": "e723cc48-fe21-4721-81bb-446b30e8cc89",
+     "revisionId": "97f79a2f-4d47-4ef5-8ea7-2862cc172b31"
+    }
+   ],
+   "caseTags": [
+    "quiet-domain"
+   ]
+  },
+  {
+   "caseId": "multi-saltmarsh",
+   "family": "multi-domain",
+   "domainId": "projects",
+   "query": "Everything about the Saltmarsh launch: date, agency payment, countdown page.",
+   "expected": [
+    {
+     "evidenceId": "aa2d02ae-527e-44ae-82e4-8cfb9b7edce5",
+     "revisionId": "240e1227-de84-4a3b-8e07-dcf5bf667e0a"
+    },
+    {
+     "evidenceId": "f151ecdf-8a5f-4835-811d-198f856e2728",
+     "revisionId": "22637a9b-9edc-4cdf-8fe6-daed48323985"
+    },
+    {
+     "evidenceId": "2fed64a6-538c-47e3-82e5-fa11f15010a1",
+     "revisionId": "983f7390-8d94-4708-83de-fcc6ff7fdb5e"
+    }
+   ],
+   "caseTags": [
+    "multi-domain"
+   ]
+  },
+  {
+   "caseId": "multi-peanut",
+   "family": "multi-domain",
+   "domainId": "human",
+   "query": "Is the Brindle night market safe for Marlo given the peanut allergy?",
+   "expected": [
+    {
+     "evidenceId": "6ed7650d-f9aa-454f-816f-c4ef761f856f",
+     "revisionId": "f6bfafdc-6123-4b11-81cd-15b860ff86b9"
+    },
+    {
+     "evidenceId": "f97e5342-1593-4cd9-8ec6-c02243bbe064",
+     "revisionId": "d0a16962-f62c-4d21-8aaf-07d8c892339e"
+    }
+   ],
+   "caseTags": [
+    "multi-domain"
+   ]
+  },
+  {
+   "caseId": "multi-incident",
+   "family": "multi-domain",
+   "domainId": "agent",
+   "query": "Where and in what format does Pell post the Copperleaf incident summary?",
+   "expected": [
+    {
+     "evidenceId": "abe3c6e6-5df2-4a4f-83b9-da901595f9c7",
+     "revisionId": "21d7ac01-9f24-4cd5-8ac7-dc0031d3c2dc"
+    },
+    {
+     "evidenceId": "b9d29c3f-a0e1-4191-854b-8ba50236c83e",
+     "revisionId": "954a305c-2f4d-45ef-83c1-8e67e78e8434"
+    }
+   ],
+   "caseTags": [
+    "multi-domain"
+   ]
+  },
+  {
+   "caseId": "correction-standup",
+   "family": "correction",
+   "domainId": "human",
+   "query": "What time is Marlo's standup?",
+   "expected": [
+    {
+     "evidenceId": "13b53188-243c-4da2-827c-66f8116e56ff",
+     "revisionId": "180c678e-6561-40af-810d-c605f876737a"
+    }
+   ],
+   "caseTags": [
+    "correction-revocation"
+   ]
+  },
+  {
+   "caseId": "correction-postgres",
+   "family": "correction",
+   "domainId": "environment",
+   "query": "Which Postgres version runs on lantern-07?",
+   "expected": [
+    {
+     "evidenceId": "371a1d67-b705-49ac-860c-82afe2f647e1",
+     "revisionId": "6b575308-b319-450a-8dd9-f995e63a0159"
+    }
+   ],
+   "caseTags": [
+    "correction-revocation"
+   ]
+  },
+  {
+   "caseId": "correction-logo",
+   "family": "correction",
+   "domainId": "projects",
+   "query": "What color is the Quillon logo?",
+   "expected": [
+    {
+     "evidenceId": "c09ae6ce-801f-4b52-8987-cf8aeab1aab8",
+     "revisionId": "8875eb55-a042-4076-84bd-e06f4326311d"
+    }
+   ],
+   "caseTags": [
+    "correction-revocation"
+   ]
+  },
+  {
+   "caseId": "correction-signature",
+   "family": "correction",
+   "domainId": "agent",
+   "query": "How does Pell sign reports?",
+   "expected": [
+    {
+     "evidenceId": "c19dce9f-66e4-46de-88d2-fdfaee6b7e17",
+     "revisionId": "d6de8871-39bd-48b9-8d95-6350c6439175"
+    }
+   ],
+   "caseTags": [
+    "correction-revocation"
+   ]
+  },
+  {
+   "caseId": "none-1",
+   "family": "no-answer",
+   "domainId": "world",
+   "query": "What is the population of the moon colony Tessaract?",
+   "expected": [],
+   "caseTags": [
+    "no-answer"
+   ]
+  },
+  {
+   "caseId": "none-2",
+   "family": "no-answer",
+   "domainId": "business",
+   "query": "What is Harrowgate Kites' stock ticker symbol?",
+   "expected": [],
+   "caseTags": [
+    "no-answer"
+   ]
+  },
+  {
+   "caseId": "none-3",
+   "family": "no-answer",
+   "domainId": "human",
+   "query": "What is Marlo's shoe size?",
+   "expected": [],
+   "caseTags": [
+    "no-answer"
+   ]
+  },
+  {
+   "caseId": "none-4",
+   "family": "no-answer",
+   "domainId": "skills",
+   "query": "How do I tune a violin?",
+   "expected": [],
+   "caseTags": [
+    "no-answer"
+   ]
+  },
+  {
+   "caseId": "conv-codename",
+   "family": "conversation",
+   "domainId": "human",
+   "query": "What codename did we pick for the autumn campaign?",
+   "expected": [
+    {
+     "evidenceId": "conv-ex-1",
+     "revisionId": "m-1"
+    }
+   ],
+   "caseTags": [
+    "conversation"
+   ]
+  },
+  {
+   "caseId": "conv-offsite",
+   "family": "conversation",
+   "domainId": "business",
+   "query": "What is the offsite budget cap?",
+   "expected": [
+    {
+     "evidenceId": "conv-ex-2",
+     "revisionId": "m-1"
+    }
+   ],
+   "caseTags": [
+    "conversation"
+   ]
+  },
+  {
+   "caseId": "conv-contract",
+   "family": "conversation",
+   "domainId": "projects",
+   "query": "Who gets the Driftwood contract draft and when?",
+   "expected": [
+    {
+     "evidenceId": "conv-ex-3",
+     "revisionId": "m-1"
+    }
+   ],
+   "caseTags": [
+    "conversation"
+   ]
+  },
+  {
+   "caseId": "conv-wifi",
+   "family": "conversation",
+   "domainId": "environment",
+   "query": "What is the studio wifi password hint?",
+   "expected": [
+    {
+     "evidenceId": "conv-ex-4",
+     "revisionId": "m-1"
+    }
+   ],
+   "caseTags": [
+    "conversation"
+   ]
+  }
+ ]
+}
