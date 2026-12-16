@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { execFile } from 'node:child_process';
 import os from 'os';
 
 import Electron from 'electron';
@@ -17,7 +18,77 @@ const MEBIBYTE = 1024 * 1024;
 
 type PowerMonitorPort = Pick<Electron.PowerMonitor, 'on'>;
 type GuestMemoryReaderHolderPort = Pick<typeof resourceRecorderHolder, 'getGuestMemoryReader'>;
-type HostMemoryPort = Pick<typeof os, 'freemem'>;
+
+/** Bytes the host can hand to a new process without swapping hard; undefined when unknown. */
+export interface HostMemoryPort {
+  availableBytes(): Promise<number | undefined>;
+}
+
+/** Non-macOS hosts: the kernel's free-memory counter is the available figure. */
+export class NodeHostMemory implements HostMemoryPort {
+  constructor(private readonly freemem: () => number = () => os.freemem()) {}
+
+  async availableBytes(): Promise<number | undefined> {
+    try {
+      const value = this.freemem();
+
+      return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+}
+
+type VmStatRunner = (file: string, args: string[], options: { timeout: number }) => Promise<string>;
+
+/**
+ * macOS: os.freemem() counts only free pages, so a healthy Mac sits far below the
+ * floor. Reclaimable pages (inactive, speculative, purgeable) are available too.
+ */
+export class DarwinVmStatHostMemory implements HostMemoryPort {
+  static readonly VM_STAT_PATH = '/usr/bin/vm_stat';
+  static readonly TIMEOUT_MS = 2_000;
+  private static readonly AVAILABLE_COUNTERS = ['Pages free', 'Pages inactive', 'Pages speculative', 'Pages purgeable'];
+
+  constructor(private readonly run: VmStatRunner = DarwinVmStatHostMemory.execFileRunner) {}
+
+  async availableBytes(): Promise<number | undefined> {
+    try {
+      return this.parse(await this.run(DarwinVmStatHostMemory.VM_STAT_PATH, [], { timeout: DarwinVmStatHostMemory.TIMEOUT_MS }));
+    } catch {
+      return undefined;
+    }
+  }
+
+  parse(output: string): number | undefined {
+    const pageSize = Number(/page size of (\d+) bytes/.exec(output)?.[1]);
+    if (!Number.isSafeInteger(pageSize) || pageSize <= 0) return undefined;
+
+    const counters = new Map<string, number>();
+    for (const line of output.split('\n')) {
+      const match = /^([^:]+):\s+(\d+)\.?\s*$/.exec(line.trim());
+      if (match) counters.set(match[1].trim(), Number(match[2]));
+    }
+    let pages = 0;
+    for (const name of DarwinVmStatHostMemory.AVAILABLE_COUNTERS) {
+      const value = counters.get(name);
+      if (value === undefined || !Number.isSafeInteger(value)) return undefined;
+      pages += value;
+    }
+    const bytes = pages * pageSize;
+
+    return Number.isSafeInteger(bytes) ? bytes : undefined;
+  }
+
+  private static execFileRunner(file: string, args: string[], options: { timeout: number }): Promise<string> {
+    return new Promise((resolve, reject) => {
+      execFile(file, args, { timeout: options.timeout, encoding: 'utf8' }, (error, stdout) => {
+        if (error) reject(error);
+        else resolve(stdout);
+      });
+    });
+  }
+}
 
 interface WakeAdmissionRuntimeDependencies {
   powerMonitor: PowerMonitorPort;
@@ -51,7 +122,7 @@ export class WakeAdmissionRuntime implements WakeAdmissionMemoryPolicy {
 
   /** Host and guest counters only; this deliberately never enumerates host processes. */
   async probe(): Promise<WakeAdmissionMemoryReading> {
-    const hostAvailableBytes = this.readHostAvailableBytes();
+    const hostAvailableBytes = await this.readHostAvailableBytes();
 
     if (hostAvailableBytes === undefined) return {};
 
@@ -132,11 +203,11 @@ export class WakeAdmissionRuntime implements WakeAdmissionMemoryPolicy {
     }
   }
 
-  private readHostAvailableBytes(): number | undefined {
+  private async readHostAvailableBytes(): Promise<number | undefined> {
     try {
-      const availableBytes = this.dependencies.hostMemory.freemem();
+      const availableBytes = await this.dependencies.hostMemory.availableBytes();
 
-      return this.isValidMemoryValue(availableBytes) ? availableBytes : undefined;
+      return availableBytes !== undefined && this.isValidMemoryValue(availableBytes) ? availableBytes : undefined;
     } catch {
       return undefined;
     }
@@ -158,7 +229,7 @@ class ElectronMainWakeAdmissionProvider {
       this.runtime = new WakeAdmissionRuntime({
         powerMonitor: Electron.powerMonitor,
         guestMemoryReaderHolder: resourceRecorderHolder,
-        hostMemory: os,
+        hostMemory: process.platform === 'darwin' ? new DarwinVmStatHostMemory() : new NodeHostMemory(),
         platform: process.platform,
         now: () => Date.now(),
       });

@@ -2,13 +2,14 @@
 // Copyright (c) 2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   WAKE_ADMISSION_DEFAULTS,
   type WakeAdmissionClock,
   type WakeAdmissionConfiguration,
+  type WakeAdmissionLogger,
   type WakeAdmissionMemoryObservation,
   type WakeAdmissionMemoryPolicy,
+  type WakeAdmissionMemoryReading,
   type WakeAdmissionMemoryState,
   type WakeAdmissionPowerState,
   type WakeAdmissionReadiness,
@@ -30,17 +31,25 @@ export class WakeAdmission {
   private readonly wakeProtectionMs: number;
   private readonly memoryProbeIntervalMs: number;
   private readonly memorySampleMaxAgeMs: number;
-  private readonly launchContext = new AsyncLocalStorage<number>();
+  private readonly maxLaunchHoldMs: number;
+  private readonly probeTimeoutMs: number;
+  /** A dark-wake hold must be at least this old before human launch evidence can release it. */
+  static readonly HUMAN_WAKE_EVIDENCE_MIN_DARK_WAKE_MS = 60_000;
+
   private powerState: WakeAdmissionPowerState = 'awake';
+  private darkWakeSinceMs = Number.NEGATIVE_INFINITY;
   private protectionUntilMs: number;
   private generation = 0;
   private nextSequence = 0;
   private protectedThroughSequence = 0;
   private lastObservedNow: number;
+  /** Bumped by every physical launch so no later launch reuses a pre-launch memory sample. */
+  private launchEpoch = 0;
   private memoryObservation?: WakeAdmissionMemoryObservation;
   private memoryProbe?: WakeAdmissionSharedProbe;
   private readonly queue: WakeAdmissionQueuedLaunch[] = [];
-  private readonly automaticContainerStarts: number[] = [];
+  /** Automatic starts of either kind (container or model CLI) inside the rolling wake window. */
+  private readonly automaticWakeStarts: number[] = [];
   private activeLaunches = 0;
   private pumpRunning = false;
   private pumpRequested = false;
@@ -55,6 +64,7 @@ export class WakeAdmission {
       setTimeout:   (callback, milliseconds) => setTimeout(callback, milliseconds),
       clearTimeout: timer => clearTimeout(timer),
     },
+    private readonly logger: WakeAdmissionLogger = { warn: (message, details) => console.warn(message, details) },
   ) {
     this.hostMemoryFloorBytes = this.positive('hostMemoryFloorBytes', configuration.hostMemoryFloorBytes);
     this.guestMemoryFloorBytes = this.positive('guestMemoryFloorBytes', configuration.guestMemoryFloorBytes);
@@ -68,14 +78,17 @@ export class WakeAdmission {
     this.wakeProtectionMs = this.positive('wakeProtectionMs', configuration.wakeProtectionMs ?? WAKE_ADMISSION_DEFAULTS.wakeProtectionMs, true);
     this.memoryProbeIntervalMs = this.positive('memoryProbeIntervalMs', configuration.memoryProbeIntervalMs ?? WAKE_ADMISSION_DEFAULTS.memoryProbeIntervalMs, true);
     this.memorySampleMaxAgeMs = this.positive('memorySampleMaxAgeMs', configuration.memorySampleMaxAgeMs ?? WAKE_ADMISSION_DEFAULTS.memorySampleMaxAgeMs, true);
+    this.maxLaunchHoldMs = this.positive('maxLaunchHoldMs', configuration.maxLaunchHoldMs ?? WAKE_ADMISSION_DEFAULTS.maxLaunchHoldMs, true);
+    this.probeTimeoutMs = this.positive('probeTimeoutMs', configuration.probeTimeoutMs ?? WAKE_ADMISSION_DEFAULTS.probeTimeoutMs, true);
     this.lastObservedNow = this.readClock();
     this.protectionUntilMs = this.lastObservedNow + this.positive('startupProtectionMs', configuration.startupProtectionMs ?? WAKE_ADMISSION_DEFAULTS.startupProtectionMs, true);
   }
 
+  /**
+   * Queue one physical start. Safe to call from anywhere, including a previously
+   * admitted child's close/exit/data handler or a promise chain from it.
+   */
   admitStart<T>(request: WakeAdmissionRequest, start: WakeAdmissionStartCallback<T>): Promise<T> {
-    if (this.launchContext.getStore() !== undefined) {
-      return Promise.reject(new Error('Nested wake-admission permits are not allowed.'));
-    }
     if (request.signal?.aborted) return Promise.reject(this.abortError());
     if (request.kind !== 'container' && request.kind !== 'model-cli') return Promise.reject(new TypeError('Unsupported launch kind.'));
 
@@ -129,7 +142,7 @@ export class WakeAdmission {
       activeLaunches: this.activeLaunches,
       maxPhysicalLaunches: this.maxPhysicalLaunches,
       queuedLaunches: this.queue.length,
-      automaticStartsInWindow: this.automaticContainerStarts.length,
+      automaticStartsInWindow: this.automaticWakeStarts.length,
       protectionUntilMs: this.protectionUntilMs,
       maintenance,
     };
@@ -153,6 +166,7 @@ export class WakeAdmission {
   }
 
   onDarkWake(): void {
+    if (this.powerState !== 'dark-wake') this.darkWakeSinceMs = this.readClock();
     this.powerState = 'dark-wake';
     this.invalidateMemoryObservation();
     this.clearTimer('wake');
@@ -165,6 +179,19 @@ export class WakeAdmission {
     this.protectedThroughSequence = Math.max(this.protectedThroughSequence, this.nextSequence);
     this.extendProtection(this.wakeProtectionMs);
     this.requestPump();
+  }
+
+  /**
+   * A verified human container launch proves the session is fully awake when Electron
+   * missed resume after a DarkWake. Real DarkWakes last seconds, so only a dark-wake
+   * hold older than humanWakeEvidenceMinDarkWakeMs is released (a retried pre-sleep
+   * launch inside a real DarkWake cannot release the backlog). Never releases a
+   * suspend. Memory floors still apply.
+   */
+  onHumanWakeEvidence(): void {
+    if (this.powerState !== 'dark-wake') return;
+    if (this.readClock() - this.darkWakeSinceMs < WakeAdmission.HUMAN_WAKE_EVIDENCE_MIN_DARK_WAKE_MS) return;
+    this.onResume();
   }
 
   onUnlock(): void {
@@ -208,27 +235,44 @@ export class WakeAdmission {
     item.state = 'starting';
     item.slotHeld = true;
     this.activeLaunches += 1;
-    if (item.kind === 'container' && item.priority === 'automatic') {
-      this.automaticContainerStarts.push(this.readClock());
-    }
+    if (item.priority === 'automatic') this.automaticWakeStarts.push(this.readClock());
+    // Every launch changes memory pressure: the next launch needs a fresh probe.
+    this.launchEpoch += 1;
+    this.memoryObservation = undefined;
+    this.memoryProbe = undefined;
     this.clearTimer('wake');
     void this.completeLaunch(item);
   }
 
   private async completeLaunch(item: WakeAdmissionQueuedLaunch): Promise<void> {
+    item.holdTimer = this.timers.setTimeout(() => {
+      item.holdTimer = undefined;
+      if (!item.slotHeld) return;
+      this.logger.warn('Wake admission reclaimed a launch slot held past maxLaunchHoldMs.', {
+        kind: item.kind, priority: item.priority, maxLaunchHoldMs: this.maxLaunchHoldMs,
+      });
+      this.releaseSlot(item);
+    }, this.maxLaunchHoldMs);
     try {
-      const result = await this.launchContext.run(item.sequence, () => item.start(item.signal));
-      item.resolve(result);
+      item.resolve(await item.start(item.signal));
     } catch (error) {
       item.reject(error);
     } finally {
-      if (item.slotHeld) {
-        item.slotHeld = false;
-        item.state = 'complete';
-        this.activeLaunches -= 1;
-      } else item.reject(new Error('Wake-admission launch slot was released more than once.'));
-      this.requestPump();
+      if (item.holdTimer !== undefined) {
+        this.timers.clearTimeout(item.holdTimer);
+        item.holdTimer = undefined;
+      }
+      item.state = 'complete';
+      this.releaseSlot(item);
     }
+  }
+
+  /** Idempotent: a late settle after the hold bound fired never releases twice. */
+  private releaseSlot(item: WakeAdmissionQueuedLaunch): void {
+    if (!item.slotHeld) return;
+    item.slotHeld = false;
+    this.activeLaunches -= 1;
+    this.requestPump();
   }
 
   private async ensureMemoryObservation(): Promise<WakeAdmissionMemoryObservation> {
@@ -240,26 +284,32 @@ export class WakeAdmission {
     if (this.memoryProbe?.generation === this.generation) return this.memoryProbe.promise;
 
     const generation = this.generation;
-    const promise = Promise.resolve().then(() => this.memory.probe()).then(reading => {
-      const observation: WakeAdmissionMemoryObservation = {
-        hostAvailableBytes: this.validMemoryValue(reading?.hostAvailableBytes),
-        guestAvailableBytes: this.validMemoryValue(reading?.guestAvailableBytes),
-        sampledAtMs: this.readClock(),
-        generation,
-      };
-      if (generation === this.generation) this.memoryObservation = observation;
+    const launchEpoch = this.launchEpoch;
+    const store = (observation: WakeAdmissionMemoryObservation) => {
+      if (generation === this.generation && launchEpoch === this.launchEpoch) this.memoryObservation = observation;
       return observation;
-    }).catch(() => {
-      const observation: WakeAdmissionMemoryObservation = { sampledAtMs: this.readClock(), generation };
-      if (generation === this.generation) this.memoryObservation = observation;
-      return observation;
-    });
+    };
+    const unknown = () => store({ sampledAtMs: this.readClock(), generation });
+    const promise = this.probeWithTimeout().then(reading => store({
+      hostAvailableBytes: this.validMemoryValue(reading?.hostAvailableBytes),
+      guestAvailableBytes: this.validMemoryValue(reading?.guestAvailableBytes),
+      sampledAtMs: this.readClock(),
+      generation,
+    }), unknown);
     this.memoryProbe = { generation, promise };
     try {
       return await promise;
     } finally {
       if (this.memoryProbe?.promise === promise) this.memoryProbe = undefined;
     }
+  }
+
+  /** A wedged probe rejects after probeTimeoutMs so the pump never stays stuck on it. */
+  private probeWithTimeout(): Promise<WakeAdmissionMemoryReading> {
+    return new Promise<WakeAdmissionMemoryReading>((resolve, reject) => {
+      const timer = this.timers.setTimeout(() => reject(new Error('Wake-admission memory probe timed out.')), this.probeTimeoutMs);
+      Promise.resolve().then(() => this.memory.probe()).then(resolve, reject).finally(() => this.timers.clearTimeout(timer));
+    });
   }
 
   private isMemoryReady(observation?: WakeAdmissionMemoryObservation): boolean {
@@ -301,10 +351,10 @@ export class WakeAdmission {
   }
 
   private isWakeRateLimited(item: WakeAdmissionQueuedLaunch, now = this.readClock()): boolean {
-    if (item.kind !== 'container' || item.priority !== 'automatic') return false;
+    if (item.priority !== 'automatic') return false;
     this.pruneAutomaticStarts(now);
     const rateProtected = now < this.protectionUntilMs || item.sequence <= this.protectedThroughSequence;
-    return rateProtected && this.automaticContainerStarts.length >= this.maxAutomaticContainerStarts;
+    return rateProtected && this.automaticWakeStarts.length >= this.maxAutomaticContainerStarts;
   }
 
   private scheduleMemoryRetry(): void {
@@ -314,7 +364,7 @@ export class WakeAdmission {
 
   private scheduleWakeWindowTimer(): void {
     if (this.wakeWindowTimer !== null || this.queue.length === 0) return;
-    const nextStart = this.automaticContainerStarts[0];
+    const nextStart = this.automaticWakeStarts[0];
     if (nextStart === undefined) return;
     const delay = Math.max(0, nextStart + this.automaticContainerWindowMs - this.readClock());
     this.wakeWindowTimer = this.timers.setTimeout(() => { this.wakeWindowTimer = null; this.requestPump() }, delay);
@@ -349,8 +399,8 @@ export class WakeAdmission {
 
   private pruneAutomaticStarts(now: number): void {
     const cutoff = now - this.automaticContainerWindowMs;
-    while (this.automaticContainerStarts[0] !== undefined && this.automaticContainerStarts[0] <= cutoff) {
-      this.automaticContainerStarts.shift();
+    while (this.automaticWakeStarts[0] !== undefined && this.automaticWakeStarts[0] <= cutoff) {
+      this.automaticWakeStarts.shift();
     }
   }
 

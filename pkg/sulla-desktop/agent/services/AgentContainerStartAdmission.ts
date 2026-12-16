@@ -9,10 +9,21 @@ export type AgentContainerLaunchKind = 'chat' | 'delegated' | 'standalone';
 
 /** Applies the shared admission policy to a single physical container start. */
 export class AgentContainerStartAdmission {
+  /** A physical `docker start` that hangs this long is aborted rather than held. */
+  static readonly PHYSICAL_START_TIMEOUT_MS = 60_000;
+
   constructor(private readonly admission: ReturnType<typeof getWakeAdmission>) {}
 
-  /** Wait for a fresh memory-ready observation without reserving a launch slot. */
-  async waitForMemoryReadiness(signal?: AbortSignal, onMemoryWaitChange?: (waiting: boolean) => void): Promise<void> {
+  /**
+   * Wait for a fresh memory-ready observation without reserving a launch slot.
+   * A human launch counts as proof of full wake, so a dark-wake hold never parks it.
+   */
+  async waitForMemoryReadiness(
+    signal?: AbortSignal,
+    onMemoryWaitChange?: (waiting: boolean) => void,
+    launch?: { kind: AgentContainerLaunchKind; state: BaseThreadState },
+  ): Promise<void> {
+    const humanLaunch = launch !== undefined && this.priority(launch.kind, launch.state) === 'human';
     let waitingForMemory = false;
     const setWaitingForMemory = (waiting: boolean) => {
       if (waitingForMemory === waiting) return;
@@ -23,6 +34,8 @@ export class AgentContainerStartAdmission {
     try {
       for (;;) {
         if (signal?.aborted) throw this.abortError();
+        // Re-offered every check: the admission releases only a long-stuck dark-wake hold.
+        if (humanLaunch) this.admission.onHumanWakeEvidence();
         const readiness = await this.readiness(signal);
         if (signal?.aborted) throw this.abortError();
         // Readiness also reports power states. Only label the memory-specific
@@ -40,13 +53,16 @@ export class AgentContainerStartAdmission {
     kind: AgentContainerLaunchKind,
     state: BaseThreadState,
     signal: AbortSignal | undefined,
-    start: () => T | Promise<T>,
+    start: (startSignal: AbortSignal) => T | Promise<T>,
   ): Promise<T> {
     return this.admission.admitStart({
       kind: 'container',
       priority: this.priority(kind, state),
       ...(signal ? { signal } : {}),
-    }, start);
+    }, admissionSignal => start(AbortSignal.any([
+      admissionSignal,
+      AbortSignal.timeout(AgentContainerStartAdmission.PHYSICAL_START_TIMEOUT_MS),
+    ])));
   }
 
   private priority(kind: AgentContainerLaunchKind, state: BaseThreadState): 'automatic' | 'human' {
