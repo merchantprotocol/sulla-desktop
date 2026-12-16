@@ -11,7 +11,9 @@
 // container is only removed when its own git-state receipt proves every repo
 // clean. Unpushed, missing, stale or foreign receipts keep the container.
 
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { WORKSPACE_GIT_STATE_RECEIPT_VERSION } from '@pkg/agent/services/AgentWorkspaceGitStateRecorder';
 
 import { AgentWorkspaceRemovalGate } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
 import { AgentContainerGitSafetyGate } from '@pkg/main/agentContainerPrune/AgentContainerGitSafetyGate';
@@ -103,7 +105,7 @@ class FakeDocker implements AgentContainerInventoryPort {
     const hash = container.persistenceHash ?? '';
     this.receipts.set(hash, {
       gitState: {
-        version:         1,
+        version:         WORKSPACE_GIT_STATE_RECEIPT_VERSION,
         checkedAt:       container.finishedAtMs ?? NOW,
         containerName:   container.name,
         jobId:           container.labels['com.sulla.job-id'] ?? null,
@@ -455,17 +457,91 @@ describe('S5 · dead containers of finished jobs are removed; parked, chat and u
   const spawnedJob = 'chat-spawn-agent-abc-0-1';
   const SPAWN_THREAD = 'spawn-agent-abc-0-1';
 
-  // Story: A finished job's dead container is removed after its grace, and a container that never cloned a repo (zero-repo clean receipt) counts as clean
-  // Asked: 2026-12-16 · Source: VM disk cleanup epic brief (#4047), S5
-  // Catches: dead containers piling up because "no repositories" was treated as unknown state
-  it('removes a finished job container whose clean receipt lists zero repositories', async() => {
+  // Story: A zero-repository receipt alone never lets a dead container be removed; the offline probe decides (F1 data-loss fix)
+  // Asked: 2026-12-16 · Source: VM disk cleanup epic brief (#4047), S5 + F1 follow-up
+  // Catches: "0 repositories clean" deleting a container whose real checkout in /workspace was never scanned
+  it.each([
+    ['clean', async() => ({ state: 'clean' as const, detail: 'no repositories' }), ['zr'], undefined],
+    ['unpushed work', async() => ({ state: 'unpushed-work' as const, detail: '/workspace/sulla-agents/h/repo 3 unpushed' }), [], 'unpushed-work'],
+    ['unknown', async() => ({ state: 'unknown' as const, detail: 'diff unavailable' }), [], 'git-state-unknown'],
+  ])('a v2 receipt with repos=[] and error=null plus an offline probe saying %s', async(_label, probe, removed, skipReason) => {
     const container = generation('zr', 'agent-job-zr', 16 * MIN);
+    docker.add(container, COMPLETED).receipt(container, { repos: [], error: null });
+
+    const result = await pruner(docker, SETTINGS, undefined, { probe }).runScheduledPass();
+
+    expect(docker.removed).toEqual(removed);
+    if (skipReason) expect(result.skippedCounts[skipReason]).toBe(1);
+  });
+
+  // Story: Cleanup never deletes a stopped agent container with unpushed git work (F1)
+  // Asked: 2026-12-16 · Source: epic review message from orchestrator (#4047 F1)
+  // Catches: a zero-repo receipt or an old-schema receipt being trusted without the offline probe
+  it('keeps a container whose zero-repo receipt has no probe to confirm it', async() => {
+    const container = generation('zn', 'agent-job-zn', 16 * MIN);
     docker.add(container, COMPLETED).receipt(container, { repos: [] });
 
     const result = await pruner(docker).runScheduledPass();
 
-    expect(docker.removed).toEqual(['zr']);
-    expect(result.removed.map(item => item.reason)).toEqual(['finished']);
+    expect(docker.removed).toEqual([]);
+    expect(result.skippedCounts['git-state-unknown']).toBe(1);
+  });
+
+  // Story: Cleanup never deletes a stopped agent container with unpushed git work (F1)
+  // Asked: 2026-12-16 · Source: epic review message from orchestrator (#4047 F1)
+  // Catches: a receipt from the old recorder (schema v1) being trusted as clean proof
+  it('sends a clean-looking v1 receipt to the offline probe and keeps the container when it finds unpushed work', async() => {
+    const container = generation('v1', 'agent-job-v1', 16 * MIN);
+    docker.add(container, COMPLETED).receipt(container, { version: 1 as never });
+    const probe = vi.fn(async() => ({ state: 'unpushed-work' as const, detail: 'repo 1 unpushed' }));
+
+    const result = await pruner(docker, SETTINGS, undefined, { probe }).runScheduledPass();
+
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(docker.removed).toEqual([]);
+    expect(result.skippedCounts['unpushed-work']).toBe(1);
+  });
+
+  // Story: Cleanup never deletes a stopped agent container with unpushed git work (F1)
+  // Asked: 2026-12-16 · Source: epic review message from orchestrator (#4047 F1)
+  // Catches: an errored or old-schema receipt that still lists unpushed commits being overruled by a clean probe
+  it.each([
+    ['errored', { error: 'git repository scan did not finish' }],
+    ['old schema (v1)', { version: 1 as never }],
+    ['errored and old schema', { error: 'scan failed', version: 1 as never }],
+  ])('keeps a container whose %s receipt still shows unpushed commits, even if the probe says clean', async(_label, extra) => {
+    const container = generation('ue', 'agent-job-ue', 2 * HOUR);
+    docker.add(container, COMPLETED).receipt(container, {
+      ...extra,
+      repos: [{ path: '/workspace/repo', branch: 'wip', head: 'a', dirtyFiles: 0, unpushedCommits: 1, upstream: null }],
+    });
+    const probe = vi.fn(async() => ({ state: 'clean' as const, detail: 'clean' }));
+
+    const result = await pruner(docker, SETTINGS, undefined, { probe }).runScheduledPass();
+
+    expect(docker.removed).toEqual([]);
+    expect(probe).not.toHaveBeenCalled();
+    expect(result.skippedCounts['unpushed-work']).toBe(1);
+  });
+
+  // Story: Cleanup never deletes a stopped agent container that was started again while its git state was being checked (F1)
+  // Asked: 2026-12-16 · Source: epic review message from orchestrator (#4047 F1)
+  // Catches: docker rm -v on a container that woke up during the minutes-long offline probe
+  it('skips removal as recheck-not-removable when the container restarts during the git check', async() => {
+    const container = generation('rs', 'agent-job-rs', 2 * HOUR);
+    docker.add(container, COMPLETED);
+    const probe = {
+      probe: async() => {
+        docker.containers.set('rs', { ...docker.containers.get('rs')!, startedAt: new Date(NOW - MIN).toISOString(), running: true });
+        return { state: 'clean' as const, detail: 'clean' };
+      },
+    };
+
+    const result = await pruner(docker, SETTINGS, undefined, probe).runScheduledPass();
+
+    expect(docker.removed).toEqual([]);
+    expect(docker.containers.has('rs')).toBe(true);
+    expect(result.skippedCounts['recheck-not-removable']).toBe(1);
   });
 
   // Story: A dead container with no usable receipt is removed only when the offline probe proves it clean

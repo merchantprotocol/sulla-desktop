@@ -9,6 +9,7 @@ import {
   AgentWorkspaceGitStateRecorder,
   PERSISTENCE_HASH_LABEL,
   PERSISTENCE_KIND_LABEL,
+  WORKSPACE_GIT_STATE_RECEIPT_VERSION,
   type AgentWorkspaceGitStateReceipt,
 } from '@pkg/agent/services/AgentWorkspaceGitStateRecorder';
 import {
@@ -20,7 +21,7 @@ const CHECKED_AT = Date.parse('2026-12-10T18:00:00.000Z');
 const TARGET = {
   containerName: 'sulla-agent-job-1-0',
   persistenceDir: '/mnt/data/sulla/runtime/conversations/0123456789abcdef0123456789abcdef',
-  workspaceRoot: '/workspace',
+  workspaceRoots: ['/workspace'],
   jobId: 'job-1',
   taskIndex: 0,
   persistenceKind: 'delegated' as const,
@@ -60,7 +61,7 @@ describe('AgentWorkspaceGitStateRecorder', () => {
     });
     expect(writes).toHaveLength(1);
     expect(JSON.parse(writes[0].content) as AgentWorkspaceGitStateReceipt).toEqual({
-      version: 1,
+      version: WORKSPACE_GIT_STATE_RECEIPT_VERSION,
       checkedAt: CHECKED_AT,
       containerName: TARGET.containerName,
       jobId: TARGET.jobId,
@@ -173,7 +174,7 @@ describe('Git-state receipt never carries a remote credential', () => {
         20_000,
       );
 
-      await recorder.record({ ...TARGET, workspaceRoot: workspace });
+      await recorder.record({ ...TARGET, workspaceRoots: [workspace] });
 
       const receipt = JSON.parse(writes[0]) as AgentWorkspaceGitStateReceipt;
       const repo = receipt.repos.find(candidate => candidate.path === nodePath.join(workspace, 'repo'));
@@ -184,5 +185,59 @@ describe('Git-state receipt never carries a remote credential', () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Git-state receipt scans every requested root', () => {
+  // Story: Cleanup never deletes a stopped agent container with unpushed git work (F1)
+  // Asked: 2026-12-16 · Source: epic review message from orchestrator (#4047 F1)
+  // Catches: a requested scan root that does not exist being recorded as "0 repositories clean" (the data-loss bug)
+  it('records an error receipt, not a clean one, when a requested root is missing (real shell)', async() => {
+    const { spawnSync } = await import('node:child_process');
+    const { mkdtempSync, mkdirSync, rmSync } = await import('node:fs');
+    const os = await import('node:os');
+    const nodePath = await import('node:path');
+    const root = mkdtempSync(nodePath.join(os.tmpdir(), 'sulla-git-roots-'));
+    try {
+      const present = nodePath.join(root, 'present');
+      mkdirSync(present);
+      const writes: string[] = [];
+      const recorder = new AgentWorkspaceGitStateRecorder(
+        { exec: async(_name, args) => spawnSync(args[0], args.slice(1), { env: { ...process.env, HOME: root }, encoding: 'utf8' }).stdout },
+        { replace: async(_path, content) => { writes.push(content) } },
+        { now: () => CHECKED_AT },
+        logger(),
+        undefined,
+        20_000,
+      );
+
+      await recorder.record({ ...TARGET, workspaceRoots: [present, nodePath.join(root, 'missing')] });
+
+      const receipt = JSON.parse(writes[0]) as AgentWorkspaceGitStateReceipt;
+      expect(receipt.version).toBe(WORKSPACE_GIT_STATE_RECEIPT_VERSION);
+      expect(receipt.error).toEqual(expect.any(String));
+      expect(receipt.error).toContain('missing');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // Story: Cleanup never deletes a stopped agent container with unpushed git work (F1)
+  // Asked: 2026-12-16 · Source: epic review message from orchestrator (#4047 F1)
+  // Catches: the wrapper dropping a root so a checkout is never scanned
+  it('passes seconds, the script and every root to the container shell in that order', async() => {
+    const exec = vi.fn(async() => 'D\n');
+    const recorder = new AgentWorkspaceGitStateRecorder(
+      { exec },
+      { replace: vi.fn(async() => {}) },
+      { now: () => CHECKED_AT },
+      logger(),
+    );
+
+    await recorder.record({ ...TARGET, workspaceRoots: ['/workspace/sulla-agents/h', '/workspace'] });
+
+    const args = (exec.mock.calls[0] as unknown as [string, string[]])[1];
+    expect(args.slice(0, 2)).toEqual(['sh', '-c']);
+    expect(args.slice(-2)).toEqual(['/workspace/sulla-agents/h', '/workspace']);
   });
 });
