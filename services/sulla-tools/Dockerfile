@@ -22,12 +22,10 @@ COPY services/sulla-vault/src/sullaCloudRelay.ts ./services/sulla-vault/src/sull
 COPY services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.ts ./services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.ts
 # The settings model the catalog loads imports the primary color tokens (dependency-free).
 COPY pkg/sulla-desktop/config/primaryColor.ts ./pkg/sulla-desktop/config/primaryColor.ts
-# The startup migrations share the built-in agent rename table with Desktop.
-COPY pkg/sulla-desktop/shared/agentJobNames.ts ./pkg/sulla-desktop/shared/agentJobNames.ts
-# Dependency-free modules the Files read tools import (FilesListingPager ships with agent/ above). Copy exact files only;
-# the rest of shared/ and main/ stay out of the container.
-COPY pkg/sulla-desktop/shared/providerCliUpdateAuthority.ts ./pkg/sulla-desktop/shared/providerCliUpdateAuthority.ts
-COPY pkg/sulla-desktop/shared/filesReferences.ts ./pkg/sulla-desktop/shared/filesReferences.ts
+# Agent job recovery loads dependency-free shared contracts/helpers and workflow-engine code.
+# Copy their source directories so the image stays aligned as the graph grows; Electron main/ stays out.
+COPY pkg/sulla-desktop/shared ./pkg/sulla-desktop/shared
+COPY packages/workflow-engine/src ./packages/workflow-engine/src
 # Preserve the root ESM package boundary for TypeScript imported from pkg/.
 # Without it, tsx loads those modules as CommonJS and named imports fail.
 COPY package.json ./package.json
@@ -35,6 +33,14 @@ COPY package.json ./package.json
 # also run in this container, so give their guarded lookups an inert authority
 # instead of copying the Electron-only store (and its entire main-process graph).
 COPY services/sulla-tools/src/pendingCredentials.container.ts ./pkg/sulla-desktop/main/firstRun/pendingCredentials.ts
+# The training-logs preference reads Electron's settings.json through one module; give the
+# container an inert source (training logs stay off) instead of the main-process settings graph.
+COPY services/sulla-tools/src/trainingLogsSettingsSource.container.ts ./pkg/sulla-desktop/agent/services/trainingLogs/EngineTrainingLogsSettingsSource.ts
+# The transcript disk guard (loaded by the logger) uses these dependency-free backend helpers
+# for the Postgres volume name and df parsing; copy only them, not the backend graph.
+COPY pkg/sulla-desktop/backend/GuestServiceSecretInstallState.ts ./pkg/sulla-desktop/backend/GuestServiceSecretInstallState.ts
+COPY pkg/sulla-desktop/backend/Repositories/GuestSettingsSecretRepository.ts ./pkg/sulla-desktop/backend/Repositories/GuestSettingsSecretRepository.ts
+COPY pkg/sulla-desktop/backend/sullaRuntime/DataDiskHealthService.ts ./pkg/sulla-desktop/backend/sullaRuntime/DataDiskHealthService.ts
 COPY tsconfig.json ./tsconfig.json
 # Private checkouts can have owner-only permissions. Keep the copied files
 # root-owned while giving the runtime user read and directory traversal access.
@@ -48,6 +54,9 @@ RUN env -u SULLA_DATABASE_URL NODE_ENV=production node --import tsx --input-type
 RUN ./node_modules/.bin/tsx -e "import('/app/pkg/sulla-desktop/main/firstRun/pendingCredentials.ts').then(m=>{if(m.getPendingCredential('grok')!==undefined||m.hasPendingCredential('grok'))process.exit(1)})"
 # Loading the container's tool approval registration must not arm Desktop's agent completion recovery sweep.
 RUN ./node_modules/.bin/tsx -e "import('./services/sulla-tools/src/toolDecisionPortRegistration.ts').then(async()=>{const{agentCompletionProvider}=await import('./pkg/sulla-desktop/agent/app/Providers/AgentCompletionServiceProvider.ts');if(agentCompletionProvider.recovery.isRunning())process.exit(1)})"
+# Completion recovery loads the job registry lazily. Exercise that real import graph during the image build
+# so missing runtime modules fail the image workflow instead of recurring in production sweeps.
+RUN ./node_modules/.bin/tsx -e "import('./pkg/sulla-desktop/agent/tools/agents/jobRegistry.ts').then(({getPendingCompletions})=>{if(typeof getPendingCompletions!=='function')throw new Error('jobRegistry recovery import did not resolve')}).catch(error=>{console.error(error);process.exit(1)})"
 # Import the real catalog entrypoint so every manifest/registry dependency must
 # resolve while the image is built, rather than failing later in production.
 RUN ./node_modules/.bin/tsx -e "import('./services/sulla-tools/src/catalog.ts').then(({initializeCatalog})=>initializeCatalog())"

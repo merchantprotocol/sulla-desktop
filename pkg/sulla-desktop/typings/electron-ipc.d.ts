@@ -85,6 +85,7 @@ export interface IpcMainEvents {
   'mode-rail-tooltip:hide': (requestId: string) => void;
   'internal-tab-view:owner-chat-ack': (acknowledgement: import('@pkg/shared/ownerChatNavigation').OwnerChatNavigationAcknowledgement) => void;
   'internal-tab-view:chat-running': (...args: ChatTabActivityArgs) => void;
+  'internal-tab-view:open-timing': (tabId: string, mark: import('@pkg/shared/TabOpenTiming').TabOpenRendererMark, timestamp: number) => void;
   'internal-tab-view:update': (tabId: string, descriptor: unknown) => void;
   'internal-tab-view:descriptor': (tabId: string) => void;
   'tabs:drag-start': (payload: {
@@ -493,7 +494,7 @@ export interface IpcMainInvokeEvents {
   'browser-tab-view:exec-js':       (tabId: string, code: string) => unknown;
   'internal-tab-view:open-workspace-tab': (request: import('@pkg/shared/workspaceTabRequest').WorkspaceTabRequest) => void;
   'internal-tab-view:open-owner-chat': (request: import('@pkg/shared/ownerChatNavigation').OwnerChatNavigationInput) => import('@pkg/shared/ownerChatNavigation').OwnerChatNavigationResult;
-  'internal-tab-view:activate': (tabId: string, windowKey: string, bounds: Electron.Rectangle, descriptor?: unknown) => void;
+  'internal-tab-view:activate': (tabId: string, windowKey: string, bounds: Electron.Rectangle, descriptor?: unknown, shellStart?: number) => void;
   'internal-tab-view:chrome-ready': () => void;
   'internal-tab-view:bounds': (tabId: string, bounds: Electron.Rectangle) => void;
   'internal-tab-view:visible': (tabId: string, visible: boolean) => void;
@@ -757,6 +758,8 @@ export interface IpcMainInvokeEvents {
   'files-storage-cleanup:plan': (input:{ targetIds:string[] }) => import('@pkg/main/storageCleanup/StorageCleanupService').StorageCleanupPlan;
   'files-storage-cleanup:confirm': (input:{ planId:string }) => import('@pkg/main/storageCleanup/StorageCleanupService').StorageCleanupReceipt;
   'agent-container-prune:status': () => import('@pkg/main/agentContainerPrune/AgentContainerPruneTypes').AgentContainerPruneStatus;
+  'training-logs:choose-folder': () => string | undefined;
+  'training-logs:folder-status': (directory?: string) => import('@pkg/agent/services/TrainingLogsFolderStatus').TrainingLogsFolderReport;
   'storage-retention:maintenance-status': () => import('@pkg/main/vmStorageRetention/VmStorageRetentionService').VmStorageMaintenanceStatus;
   'storage-retention:maintenance-update': (patch: Record<string, boolean | number>) => import('@pkg/main/vmStorageRetention/VmStorageRetentionService').VmStorageMaintenanceUpdateResult;
   'storage-retention:maintenance-run': (options?: { dryRun?: boolean }) => import('@pkg/main/vmStorageRetention/VmStorageRetentionTypes').VmStorageRetentionPassResult;
@@ -1050,6 +1053,7 @@ export interface IpcMainInvokeEvents {
     name:              string;
     version:           string;
     alreadyInstalled?: boolean;
+    localEditKept?:    boolean;
     previousVersion?:  string;
     updated?:          boolean;
     warnings?:         string[];
@@ -1061,6 +1065,7 @@ export interface IpcMainInvokeEvents {
     name:              string;
     version:           string;
     alreadyInstalled?: boolean;
+    localEditKept?:    boolean;
     previousVersion?:  string;
     updated?:          boolean;
     warnings?:         string[];
@@ -1385,9 +1390,9 @@ export interface IpcMainInvokeEvents {
   // #endregion
 
   // #region Chat Messages (persistent storage with DB fallback)
-  'chat-messages:save':          (id: string, state: any) => { success: boolean; error?: string };
-  'chat-messages:load':          (id: string) => { success: boolean; data?: any; error?: string }; 'chat-messages:tool-payload': (input: { threadId: string; toolRunId: string }) => { success: boolean; data?: unknown; error?: string };
-  'chat-messages:load-before':   (input: { threadId: string; beforeMessageId: string; limit?: number }) => { success: boolean; data?: any[]; error?: string };
+  'chat-messages:save':          (id: string, delta: import('@pkg/agent/database/models/ConversationThreadStore').ChatThreadDelta) => { success: boolean; error?: string };
+  'chat-messages:load':          (id: string, options?: { full?: boolean }) => { success: boolean; data?: any; page?: { hasMore: boolean; cursor: string | null }; approxBytes?: number; error?: string }; 'chat-messages:tool-payload': (input: { threadId: string; toolRunId: string }) => { success: boolean; data?: unknown; error?: string };
+  'chat-messages:load-before':   (input: { threadId: string; cursor?: string; beforeMessageId?: string; limit?: number }) => { success: boolean; data?: any[]; hasMore?: boolean; cursor?: string | null; error?: string };
   'chat-messages:delete':        (id: string) => { success: boolean; error?: string };
   'chat-messages:delete-messages': (input: { threadId: string; messageIds: string[] }) => { success: boolean; error?: string };
   'chat-messages:message-count': (id: string) => { success: boolean; count: number; error?: string };

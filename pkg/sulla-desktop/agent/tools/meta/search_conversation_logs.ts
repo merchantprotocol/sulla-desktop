@@ -4,104 +4,55 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { createHash } from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
-import readline from 'node:readline';
 
-import { ConversationHistoryModel } from '../../database/models/ConversationHistoryModel';
-import { resolveSullaLogsDir } from '../../utils/sullaPaths';
+import {
+  AgentTranscriptQueryRepository,
+  type AgentTranscriptEvent,
+} from '../../database/models/AgentTranscriptQueryRepository';
+import { ConversationMessageQueryRepository } from '../../database/models/ConversationMessageQueryRepository';
 import { BaseTool, ToolResponse } from '../base';
 import {
   ChatStallTraceRecordProjector,
-  sanitizeConversationLogId,
   type ChatStallTraceEpisode,
   type ChatStallTraceProjection,
 } from './ChatStallTraceRecordProjector';
 
-/**
- * Log files with no embedded thread/conversation id — global infra logs,
- * never candidates for thread-scoped or recency-window search. Audited
- * 2026-08-21 against the live log dir (task DxHy).
- */
-const GLOBAL_LOG_FILES = new Set([
-  'frontend-graph.log',
-  'chat.log',
-  'dispatcher.log',
-  'index.log',
-  'index.jsonl',
-  'persona.log',
-  'playbook-debug.log',
-  'background-web-requests.log',
-]);
+/** Events shown per thread when a thread is read without a keyword. */
+const THREAD_TAIL_EVENTS = 10;
 
-export interface SearchConversationLogsDependencies {
-  resolveLogsDir: () => string;
-  getFileAssociations: (threadId: string) => Promise<{ log_file: string | null }>;
-}
-
-const DEFAULT_DEPENDENCIES: SearchConversationLogsDependencies = {
-  resolveLogsDir: () => resolveSullaLogsDir(),
-  getFileAssociations: threadId => ConversationHistoryModel.getFileAssociations(threadId),
-};
-
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function isThreadScopedLogFile(name: string): boolean {
-  if (GLOBAL_LOG_FILES.has(name)) return false;
-  return name.endsWith('.log') || name.endsWith('.jsonl');
-}
-
-class ConversationLogFileReader {
-  async *readLines(filePath: string): AsyncGenerator<string> {
-    const stream = fs.createReadStream(filePath, { encoding: 'utf8' });
-    const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
-    try {
-      for await (const line of lines) yield line;
-    } finally {
-      lines.close();
-      stream.destroy();
-    }
-  }
-
-  readTail(filePath: string, maxBytes: number): string {
-    const stat = fs.statSync(filePath);
-    const fd = fs.openSync(filePath, 'r');
-    try {
-      const start = Math.max(0, stat.size - maxBytes);
-      const length = stat.size - start;
-      const buf = Buffer.alloc(length);
-      fs.readSync(fd, buf, 0, length, start);
-      return buf.toString('utf8');
-    } finally {
-      fs.closeSync(fd);
-    }
+/** Renders one stored transcript event as a single searchable result line. */
+class ConversationLogLineFormatter {
+  line(event: AgentTranscriptEvent): string {
+    let body: string;
+    try { body = JSON.stringify(event.event ?? {}) } catch { body = '{}' }
+    return `${ event.threadId } #${ event.id } ${ event.eventAt ?? '' } ${ event.eventType ?? 'event' }: ${ body }`;
   }
 }
 
 /**
- * Read-only search over ~/sulla/logs/ for the Conversation Reader. Two
- * lookup modes:
- *  - thread_id: resolve the specific <channel>_<id>.log / conv_<id>.jsonl
- *    file(s) for that conversation (filename sanitization matches
- *    SullaLogger; conversation_history.log_file is consulted as a
- *    secondary, more robust source).
- *  - no thread_id: scan all thread-scoped files within a recency window
- *    (since / days), excluding the fixed set of global non-thread logs.
- * Optional `keyword` filters matched files down to content lines. Content
- * search is only as useful as what BaseNode actually logs for assistant
- * turns — see task 7BAO; filename/recency lookup does not depend on that.
+ * Read-only search over stored conversation history for the Conversation
+ * Reader. Everything comes from Postgres — the agent transcript
+ * (agent_transcript_messages) plus the chat store (conversation_messages) —
+ * never from `~/sulla/logs` files, so results are the same whether training
+ * logs are on or off and after those files are deleted or edited.
+ *  - thread_id: that conversation's newest events, or its events matching
+ *    `keyword`.
+ *  - no thread_id: threads with activity in the recency window (since /
+ *    days), or events in that window matching `keyword`.
+ *  - diagnostic_mode chat_stall_trace: validated, payload-free chat stall
+ *    trace metadata from the transcript's `chat_stall_trace` events.
+ * Every query has a time limit and a row cap; capped results say so.
  */
 export class SearchConversationLogsWorker extends BaseTool {
   name = '';
   description = '';
 
   private readonly traceProjector = new ChatStallTraceRecordProjector();
+  private readonly formatter = new ConversationLogLineFormatter();
 
   constructor(
-    private readonly dependencies: SearchConversationLogsDependencies = DEFAULT_DEPENDENCIES,
-    private readonly fileReader: ConversationLogFileReader = new ConversationLogFileReader(),
+    private readonly transcript: AgentTranscriptQueryRepository = new AgentTranscriptQueryRepository(),
+    private readonly chatMessages: ConversationMessageQueryRepository = new ConversationMessageQueryRepository(),
   ) {
     super();
   }
@@ -121,180 +72,117 @@ export class SearchConversationLogsWorker extends BaseTool {
     const since = typeof input.since === 'string' ? input.since.trim() : '';
     const limit = this.resolveLimit(input.limit);
 
-    let dir: string;
+    let cutoffMs: number | undefined;
+    if (!threadId) {
+      if (since) {
+        const t = Date.parse(since);
+        if (!Number.isNaN(t)) cutoffMs = t;
+      } else if (days !== undefined) {
+        cutoffMs = Date.now() - days * 24 * 60 * 60 * 1000;
+      }
+    }
+
     try {
-      dir = this.dependencies.resolveLogsDir();
+      if (diagnosticMode === 'chat_stall_trace') {
+        return await this.searchChatStallTrace(threadId, cutoffMs, keyword, rawKeyword, limit);
+      }
+      if (threadId) return keyword ? await this.searchThread(threadId, keyword, limit) : await this.readThreadTail(threadId);
+      return keyword ? await this.searchWindow(keyword, cutoffMs, limit) : await this.listWindow(cutoffMs, limit);
     } catch (err: any) {
       return {
         successBoolean: false,
         responseString: diagnosticMode === 'chat_stall_trace'
-          ? 'Could not resolve the local trace log directory.'
-          : `Could not resolve log directory: ${ err?.message || err }`,
+          ? 'Could not read chat stall trace records from the database.'
+          : `Conversation history search failed: ${ err?.message || err }`,
       };
     }
+  }
 
-    if (!fs.existsSync(dir)) {
-      return {
-        successBoolean: true,
-        responseString: diagnosticMode === 'chat_stall_trace'
-          ? 'The local chat-stall trace log directory does not exist yet.'
-          : `Log directory ${ dir } does not exist yet — no logs to search.`,
-      };
-    }
-
-    let cutoffMs: number | undefined;
-    if (since) {
-      const t = Date.parse(since);
-      if (!Number.isNaN(t)) cutoffMs = t;
-    } else if (days !== undefined) {
-      cutoffMs = Date.now() - days * 24 * 60 * 60 * 1000;
-    }
-
-    let candidates: string[];
-
-    if (threadId) {
-      const safeId = sanitizeConversationLogId(threadId);
-      const logPattern = new RegExp(`_${ escapeRegExp(safeId) }\\.log$`);
-      const jsonlName = `conv_${ safeId }.jsonl`;
-      const allFiles = fs.readdirSync(dir);
-      candidates = allFiles.filter(f => logPattern.test(f) || f === jsonlName);
-
-      try {
-        const assoc = await this.dependencies.getFileAssociations(threadId);
-        if (assoc.log_file) {
-          const base = path.basename(assoc.log_file);
-          if (!candidates.includes(base) && fs.existsSync(path.join(dir, base))) {
-            candidates.push(base);
-          }
-        }
-      } catch {
-        // DB lookup is a best-effort enrichment; filename matching alone still works.
-      }
-
-      if (candidates.length === 0) {
-        if (diagnosticMode === 'chat_stall_trace') {
-          return { successBoolean: true, responseString: 'No chat stall trace JSONL file found for the requested thread.' };
-        }
-        return {
-          successBoolean: true,
-          responseString: `No log files found for thread ${ threadId } (looked for *_${ safeId }.log and ${ jsonlName }).`,
-        };
-      }
-    } else {
-      const withStats = fs.readdirSync(dir)
-        .filter(isThreadScopedLogFile)
-        .map(f => {
-          try {
-            return { f, mtimeMs: fs.statSync(path.join(dir, f)).mtimeMs };
-          } catch {
-            return null;
-          }
-        })
-        .filter((x): x is { f: string; mtimeMs: number } => x !== null)
-        .filter(x => cutoffMs === undefined || x.mtimeMs >= cutoffMs)
-        .sort((a, b) => b.mtimeMs - a.mtimeMs);
-      candidates = withStats.map(x => x.f);
-
-      if (candidates.length === 0) {
-        return {
-          successBoolean: true,
-          responseString: cutoffMs !== undefined
-            ? `No thread-scoped log files modified since ${ new Date(cutoffMs).toISOString() }.`
-            : 'No thread-scoped log files found.',
-        };
-      }
-
-      if (!keyword && diagnosticMode !== 'chat_stall_trace') {
-        const preview = (limit === undefined ? candidates : candidates.slice(0, limit)).join('\n');
-        const overflow = limit !== undefined && candidates.length > limit
-          ? `\n… (${ candidates.length - limit } more — narrow with keyword or a shorter window)`
-          : '';
-        return {
-          successBoolean: true,
-          responseString: `${ candidates.length } thread-scoped log file(s) in the recency window:\n${ preview }${ overflow }`,
-        };
-      }
-    }
-
-    if (diagnosticMode === 'chat_stall_trace') {
-      return this.searchChatStallTrace(dir, candidates, threadId, keyword, rawKeyword, limit);
-    }
-
-    if (!keyword) {
-      const sections = candidates.map((f) => {
-        try {
-          const tail = this.fileReader.readTail(path.join(dir, f), 4096).trim();
-          const lastLines = tail.split('\n').slice(-10).join('\n');
-          return `── ${ f } ──\n${ lastLines }`;
-        } catch (err: any) {
-          return `── ${ f } ── (read failed: ${ err?.message || err })`;
-        }
-      });
-      return { successBoolean: true, responseString: sections.join('\n\n') };
-    }
-
-    const matches: string[] = [];
-    for (const f of candidates) {
-      if (limit !== undefined && matches.length >= limit) break;
-      try {
-        for await (const line of this.fileReader.readLines(path.join(dir, f))) {
-          if (!line.toLowerCase().includes(keyword)) continue;
-          matches.push(`${ f }: ${ line }`);
-          if (limit !== undefined && matches.length >= limit) break;
-        }
-      } catch {
-        continue;
-      }
-    }
-
-    if (matches.length === 0) {
-      return {
-        successBoolean: true,
-        responseString: `No lines matching "${ keyword }" found across ${ candidates.length } candidate log file(s).`,
-      };
+  private async readThreadTail(threadId: string): Promise<ToolResponse> {
+    const events = await this.transcript.listThreadEvents(threadId, { limit: THREAD_TAIL_EVENTS, fromEnd: true });
+    if (events.length === 0) {
+      const chat = await this.chatMessages.listByConversation(await this.chatMessages.relatedIds(threadId), { limit: THREAD_TAIL_EVENTS, fromEnd: true });
+      if (chat.length === 0) return { successBoolean: true, responseString: `No stored conversation history found for thread ${ threadId }.` };
+      const lines = chat.map(row => `${ row.conversationId } ${ row.createdAt ?? '' } message ${ row.role }: ${ row.content ?? '' }`);
+      return { successBoolean: true, responseString: `── ${ threadId } (chat messages, newest ${ chat.length }) ──\n${ lines.join('\n') }` };
     }
     return {
       successBoolean: true,
-      responseString: `${ matches.length } matching line(s) for "${ keyword }":\n${ matches.join('\n') }`,
+      responseString: `── ${ threadId } (newest ${ events.length } transcript event(s)) ──\n${ events.map(event => this.formatter.line(event)).join('\n') }`,
     };
   }
 
+  private async searchThread(threadId: string, keyword: string, limit: number | undefined): Promise<ToolResponse> {
+    const ids = await this.chatMessages.relatedIds(threadId);
+    const transcriptMatches = (await Promise.all(ids.map(id => this.transcript.searchEvents({ keyword, threadId: id, limit }))))
+      .flat()
+      .map(event => this.formatter.line(event));
+    const chatMatches = (await this.chatMessages.listByConversation(ids))
+      .filter(row => (row.content ?? '').toLowerCase().includes(keyword))
+      .map(row => `${ row.conversationId } ${ row.createdAt ?? '' } message ${ row.role }: ${ row.content ?? '' }`);
+    return this.matchResponse(keyword, [...transcriptMatches, ...chatMatches], limit, `thread ${ threadId }`);
+  }
+
+  private async searchWindow(keyword: string, cutoffMs: number | undefined, limit: number | undefined): Promise<ToolResponse> {
+    const [events, chatHits] = await Promise.all([
+      this.transcript.searchEvents({ keyword, sinceMs: cutoffMs, limit }),
+      this.chatMessages.searchContent({ terms: [keyword], limit }),
+    ]);
+    const chatLines = chatHits
+      .filter(hit => cutoffMs === undefined || (hit.createdAt !== null && Date.parse(hit.createdAt) >= cutoffMs))
+      .map(hit => `${ hit.threadId ?? hit.conversationId } ${ hit.createdAt ?? '' } message ${ hit.role }: …${ hit.snippet }…`);
+    const window = cutoffMs !== undefined ? `since ${ new Date(cutoffMs).toISOString() }` : 'all stored conversations';
+    return this.matchResponse(keyword, [...events.map(event => this.formatter.line(event)), ...chatLines], limit, window);
+  }
+
+  private async listWindow(cutoffMs: number | undefined, limit: number | undefined): Promise<ToolResponse> {
+    const { threads, scanCapped } = await this.transcript.listRecentThreads({ sinceMs: cutoffMs, limit });
+    if (threads.length === 0) {
+      return {
+        successBoolean: true,
+        responseString: cutoffMs !== undefined
+          ? `No conversation activity since ${ new Date(cutoffMs).toISOString() }.`
+          : 'No stored conversation activity found.',
+      };
+    }
+    const lines = threads.map(thread => `${ thread.threadId } — last event ${ thread.lastEventAt ?? 'unknown' } (${ thread.eventCount } event(s) in window)`);
+    const coverage = scanCapped ? '\n(Coverage: only the most recent transcript activity was scanned; narrow with since/days or a keyword.)' : '';
+    return {
+      successBoolean: true,
+      responseString: `${ threads.length } thread(s) with conversation activity in the recency window:\n${ lines.join('\n') }${ coverage }`,
+    };
+  }
+
+  private matchResponse(keyword: string, matches: string[], limit: number | undefined, scope: string): ToolResponse {
+    const shown = limit === undefined ? matches : matches.slice(0, limit);
+    if (shown.length === 0) {
+      return { successBoolean: true, responseString: `No stored events matching "${ keyword }" found in ${ scope }.` };
+    }
+    return { successBoolean: true, responseString: `${ shown.length } matching event(s) for "${ keyword }":\n${ shown.join('\n') }` };
+  }
+
   private async searchChatStallTrace(
-    dir: string,
-    candidates: string[],
     requestedThreadId: string,
+    cutoffMs: number | undefined,
     keyword: string,
     rawKeyword: string,
     limit: number | undefined,
   ): Promise<ToolResponse> {
-    const jsonlFiles = candidates.filter(file => file.endsWith('.jsonl'));
+    const rows = await this.transcript.listEventsByType('chat_stall_trace', {
+      threadId: requestedThreadId || undefined,
+      sinceMs:  cutoffMs,
+    });
     const timeline: ChatStallTraceProjection[] = [];
     const seenEvents = new Set<string>();
-    const typeMarker = /"type"\s*:\s*"chat_stall_trace"/;
 
-    for (const filename of jsonlFiles) {
-      try {
-        const filePath = path.join(dir, filename);
-        if (!fs.lstatSync(filePath).isFile()) continue;
-        for await (const line of this.fileReader.readLines(filePath)) {
-          if (!typeMarker.test(line)) continue;
-          let row: unknown;
-          try { row = JSON.parse(line) } catch { continue }
-          const projected = this.traceProjector.project(row, filename, requestedThreadId || undefined);
-          if (!projected) continue;
-          const identity = JSON.stringify([projected.threadId, projected.eventId]);
-          if (limit === undefined) {
-            if (seenEvents.has(identity)) continue;
-            seenEvents.add(identity);
-          } else if (timeline.some(event => event.threadId === projected.threadId && event.eventId === projected.eventId)) {
-            continue;
-          }
-          if (keyword && !this.matchesTraceKeyword(projected, keyword, rawKeyword)) continue;
-          this.keepMostRecent(timeline, projected, limit);
-        }
-      } catch {
-        continue;
-      }
+    for (const row of rows) {
+      const projected = this.traceProjector.project(row.event, row.threadId, requestedThreadId || undefined);
+      if (!projected) continue;
+      const identity = JSON.stringify([projected.threadId, projected.eventId]);
+      if (seenEvents.has(identity)) continue;
+      seenEvents.add(identity);
+      if (keyword && !this.matchesTraceKeyword(projected, keyword, rawKeyword)) continue;
+      this.keepMostRecent(timeline, projected, limit);
     }
 
     timeline.sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts) || a.eventId.localeCompare(b.eventId));
@@ -302,7 +190,9 @@ export class SearchConversationLogsWorker extends BaseTool {
     if (timeline.length === 0) {
       return {
         successBoolean: true,
-        responseString: `No chat stall trace records matched across ${ jsonlFiles.length } thread JSONL log file(s).`,
+        responseString: requestedThreadId
+          ? 'No chat stall trace records matched for the requested thread.'
+          : 'No chat stall trace records matched in the stored conversation history.',
       };
     }
 

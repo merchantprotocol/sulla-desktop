@@ -8,6 +8,7 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 
 import { BaseLanguageModel, type ChatMessage, type NormalizedResponse, type StreamCallbacks, FinishReason, usageTokenTotal } from './BaseLanguageModel';
+import { ModelCliMemoryWaitActivity, ModelCliStartAdmission } from './ModelCliStartAdmission';
 import { VM_EXEC_ROUTE } from '../prompts/vmExecutionRoute';
 import {
   getProviderExecutionTransport,
@@ -148,6 +149,7 @@ const PROC_MCP_SESSION_TTL_MS = BACKGROUND_TASK_MAX_HOLD_MS + 30 * 60_000;
 
 /** Environment policy applied to every Claude Code CLI process Sulla starts. */
 const CLAUDE_PROCESS_ENV = {
+  CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG: '1',
   CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
   DISABLE_AUTOUPDATER: '1',
@@ -252,6 +254,7 @@ export function resumeSessionUnusable(stderr: string): boolean {
 export class ClaudeCodeService extends BaseLanguageModel {
   private readonly toolPolicy: ClaudeToolPolicy;
   private readonly agentAwarenessPolicy: AgentAwarenessPolicy;
+  private readonly spawnAdmission = new ModelCliStartAdmission();
   override managesOwnLoop(): boolean {
     return true;
   }
@@ -1137,15 +1140,26 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     }
 
     const setupDoneAt = Date.now();
-    const proc: childProcess.ChildProcessWithoutNullStreams = transport.spawn({
-      context: transportContext,
-      providerCommand,
-      ...(transportContext.runtime === 'guest'
-        ? {
-          guestCommand: { executable: runtimePath, args, env: { ...process.env, TERM: 'dumb' } },
-        }
-        : {}),
-    });
+    const spawnPriority = options.state?.metadata?.isSubAgent === false && messages.at(-1)?.metadata?.source === 'user'
+      ? 'human' : 'automatic';
+    let processSpawnedAt = 0;
+    let proc: childProcess.ChildProcessWithoutNullStreams;
+    try {
+      proc = await this.spawnAdmission.start(options.signal, spawnPriority, () => transport.spawn({
+        context: transportContext,
+        providerCommand,
+        ...(transportContext.runtime === 'guest'
+          ? {
+            guestCommand: { executable: runtimePath, args, env: { ...process.env, TERM: 'dumb' } },
+          }
+          : {}),
+      }), (_process, startedAtMs) => { processSpawnedAt = startedAtMs }, new ModelCliMemoryWaitActivity(callbacks.onActivity).onMemoryWaitChange);
+    } catch (error) {
+      cleanupMcp();
+      releaseLease(authLease);
+      systemPromptFile.dispose();
+      throw handoffFault(error as Error);
+    }
     proc.once('exit', () => systemPromptFile.dispose());
     bindLeaseToProcess(proc, authLease);
 
@@ -1371,7 +1385,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         }, Date.now);
         let firstTokenAt = 0;
         const runStartedAt = Date.now();
-        let spawnedAt = 0;
+        let spawnedAt = processSpawnedAt;
         let initAt = 0;
         let firstStreamAt = 0;
         let firstContentAt = 0;
@@ -1471,8 +1485,9 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           });
         };
 
-        // Start the heartbeat + stall watchdog once the process has spawned.
-        proc.once('spawn', () => { spawnedAt = Date.now(); onSpawned() });
+        // Admission resolves only after the process has spawned, so handle the
+        // spawn boundary here rather than subscribing after that event passed.
+        onSpawned();
 
         /**
        * Summarise a tool_use block for the activity line. The structured

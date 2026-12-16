@@ -2,6 +2,8 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { WalletCallIdRegistry } from './WalletCallIdRegistry';
+
 const WALLET_ORIGIN = /(?:https?:\/\/)?(?:localhost|127\.0\.0\.1):4777(?:[/:?#\s"'`]|$)/i;
 
 export interface WalletFilterResult {
@@ -15,25 +17,36 @@ interface SanitizedValue {
   removed: number;
 }
 
-/** Excludes only wallet-origin tool calls and matching results from transcript events. */
+/**
+ * Excludes only wallet-origin tool calls and matching results from transcript events.
+ * Wallet call ids live in a WalletCallIdRegistry; pass a shared, persisted one
+ * so results logged later (or in a later run) are still recognized.
+ */
 export class WalletProvenanceFilter {
-  private readonly callIdsByThread = new Map<string, Set<string>>();
-
-  constructor(private readonly maxThreads = 1000, private readonly maxCallIdsPerThread = 512) {}
+  constructor(private readonly registry: WalletCallIdRegistry = new WalletCallIdRegistry()) {}
 
   restoreThreadCallIds(threadId: string, callIds: string[]): void {
-    this.callIdsByThread.delete(threadId);
-    if (callIds.length === 0) return;
-    if (this.callIdsByThread.size >= this.maxThreads) {
-      const oldestThread = this.callIdsByThread.keys().next().value;
-      if (oldestThread) this.callIdsByThread.delete(oldestThread);
-    }
-    const boundedIds = callIds.slice(-this.maxCallIdsPerThread);
-    this.callIdsByThread.set(threadId, new Set(boundedIds));
+    this.registry.replace(threadId, callIds);
+  }
+
+  /** Adds ids saved elsewhere (Postgres) without forgetting ids already known. */
+  mergeThreadCallIds(threadId: string, callIds: readonly string[]): void {
+    this.registry.merge(threadId, callIds);
+  }
+
+  /** True when the thread's Postgres-saved ids must be merged (again) before relying on them. */
+  needsThreadRestore(threadId: string): boolean {
+    return this.registry.needsRestore(threadId);
+  }
+
+  /** Merges the thread's Postgres-saved ids and records that it was restored. */
+  restoreFromStore(threadId: string, callIds: readonly string[]): void {
+    this.registry.merge(threadId, callIds);
+    this.registry.markRestored(threadId);
   }
 
   getThreadCallIds(threadId: string): string[] {
-    return [...(this.callIdsByThread.get(threadId) ?? [])];
+    return this.registry.ids(threadId);
   }
 
   filter(threadId: string, event: unknown): WalletFilterResult {
@@ -180,27 +193,11 @@ export class WalletProvenanceFilter {
   }
 
   private rememberCallId(threadId: string, callId: string): void {
-    let ids = this.callIdsByThread.get(threadId);
-    if (!ids) {
-      if (this.callIdsByThread.size >= this.maxThreads) {
-        const oldestThread = this.callIdsByThread.keys().next().value;
-        if (oldestThread) this.callIdsByThread.delete(oldestThread);
-      }
-      ids = new Set<string>();
-      this.callIdsByThread.set(threadId, ids);
-    } else {
-      this.callIdsByThread.delete(threadId);
-      this.callIdsByThread.set(threadId, ids);
-    }
-    if (ids.size >= this.maxCallIdsPerThread && !ids.has(callId)) {
-      const oldestId = ids.values().next().value;
-      if (oldestId) ids.delete(oldestId);
-    }
-    ids.add(callId);
+    this.registry.remember(threadId, callId);
   }
 
   private hasCallId(threadId: string, callId: string): boolean {
-    return this.callIdsByThread.get(threadId)?.has(callId) ?? false;
+    return this.registry.has(threadId, callId);
   }
 
   private extractMalformedCallIds(rawLine: string): string[] {

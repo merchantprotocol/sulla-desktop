@@ -5,9 +5,10 @@
 import http from 'node:http';
 import { describe, expect, it, vi } from 'vitest';
 import { withGitHubBrokerRemote } from '../../../../tools/github/gitBrokerTransport';
+import { VaultBrokerError } from '../../../../../vault-broker/VaultBrokerError';
 
-const { executeStream, info } = vi.hoisted(() => ({ executeStream: vi.fn(), info: vi.fn() }));
-vi.mock('@pkg/utils/logging', () => ({ default: { background: { info } } }));
+const { debug, executeStream, info } = vi.hoisted(() => ({ debug: vi.fn(), executeStream: vi.fn(), info: vi.fn() }));
+vi.mock('@pkg/utils/logging', () => ({ default: { background: { debug, info } } }));
 vi.mock('../../../../../vault-broker', () => ({
   configuredVaultBrokerProvider: { requireConfiguredCredentialBroker: () => ({ requestFor: (_ctx: unknown, request: unknown) => request, executeStream }) },
 }));
@@ -68,5 +69,30 @@ describe('GitHub broker HTTP transport', () => {
     expect(record.startedAt).toEqual(expect.any(String));
     expect(executeStream.mock.calls.at(-1)?.[0].headers['x-sulla-git-request-id']).toBe(record.requestId);
     expect(String(info.mock.calls.at(-1)?.[0])).not.toContain(token);
+  });
+
+  // Story: Git pushes are never replayed after Vault refuses a receive-pack request
+  // Asked: 2026-12-15 · Source: issue #3921 follow-up review
+  // Catches: retrying a mutating receive-pack after an explicit typed VAULT_BUSY refusal
+  it('does not replay receive-pack after a typed Vault busy refusal', async() => {
+    executeStream.mockClear();
+    executeStream.mockRejectedValue(new VaultBrokerError('VAULT_BUSY', 'Vault is busy', 503));
+
+    const received = await withGitHubBrokerRemote({} as any, 'https://github.com/acme/repo.git', async proxyUrl => {
+      const parsed = new URL(proxyUrl);
+      return await new Promise<{ body: string; status: number }>((resolve, reject) => {
+        const request = http.request({ host: '127.0.0.1', port: Number(parsed.port), path: `${ parsed.pathname }/git-receive-pack`, method: 'POST' }, response => {
+          const chunks: Buffer[] = [];
+          response.on('data', chunk => chunks.push(chunk));
+          response.on('end', () => resolve({ body: Buffer.concat(chunks).toString(), status: response.statusCode ?? 0 }));
+          response.on('error', reject);
+        });
+        request.on('error', reject);
+        request.end();
+      });
+    });
+
+    expect(received).toEqual({ body: 'github.git broker failed', status: 502 });
+    expect(executeStream).toHaveBeenCalledTimes(1);
   });
 });

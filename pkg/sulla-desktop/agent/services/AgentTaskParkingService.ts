@@ -28,11 +28,11 @@ export class AgentTaskParkingService {
 
   async park(jobId: string, taskIndex: number, request: AgentWaitRequest): Promise<void> {
     const wait = { jobId, taskIndex, wakeAt: request.wakeAt, reason: request.reason, state: 'scheduled' as const };
-    await this.waits.schedule(wait);
+    const scheduledWait = await this.waits.schedule(wait);
     if (!await this.parkTask(wait)) {
-      await this.waits.cancel(jobId, taskIndex);
+      await this.waits.cancel(jobId, taskIndex, scheduledWait.waitId);
       throw new Error('The delegated task is no longer running and cannot be parked.');
     }
-    this.scheduler.schedule(wait);
+    this.scheduler.schedule(scheduledWait);
   }
 }

@@ -60,20 +60,24 @@ export class DelegatedFreshTurnRunner {
     const progress = new DelegatedTurnProgressProbe(state);
     currentState = await this.executeOnce();
     let returned = await ports.returnedTask();
-    if (!returned && !progress.madeProgress()) {
+    if (!returned && !progress.waitingOnQuota() && !progress.madeProgress()) {
       entries = this.claimWakeEntries(entries);
       currentInputs = [...currentInputs, ...DeferredStallInput.actionableMessages(state)];
       currentState = await this.executeOnce();
       returned = await ports.returnedTask();
-      if (!returned && !progress.madeProgress()) return this.settleEmptyTurn(currentState, entries, currentInputs.length > 0, currentInputs.at(-1)?.metadata?.source);
+      if (!returned && !progress.waitingOnQuota() && !progress.madeProgress()) return this.settleEmptyTurn(currentState, entries, currentInputs.length > 0, currentInputs.at(-1)?.metadata?.source);
     }
     if (jobId && (returned || progress.madeProgress())) {
       const currentTask = (await ports.getJob(jobId))?.tasks[taskIndex];
-      const completionUpdate = currentTask && this.policy.completionUpdate(currentTask);
+      const completionUpdate = currentTask && !progress.waitingOnQuota() && this.policy.completionUpdate(currentTask);
       if (completionUpdate) await ports.updateJobTask(jobId, taskIndex, completionUpdate);
     }
     const completions = entries.filter(entry => CompletionKey.isTaskCompletion(entry));
-    if (completions.length) await ports.acknowledgeCompletions(completions);
+    if (completions.length && !returned && progress.waitingOnQuota()) {
+      // Keep the completion claim alive: the manager's injected steer remains
+      // pending in its transcript, but it cannot read it until the provider is back.
+      DelegatedCompletionHandoff.recordWakeEntries(state, completions);
+    } else if (completions.length) await ports.acknowledgeCompletions(completions);
     return { finalState: currentState, returned };
   }
 
@@ -104,7 +108,7 @@ export class DelegatedFreshTurnRunner {
     const liveChildren = await ports.openChildren(threadId);
     const pendingWait = Boolean(await ports.pendingWait(jobId, taskIndex));
     const emptyWakeCount = (job?.tasks[taskIndex]?.emptyWakeCount ?? 0) + 1;
-    const action = this.policy.emptyTurnAction({ liveChildren, pendingWait, consecutiveEmptyWakes: emptyWakeCount, pendingCompletions: completionEntries.length });
+    const action = this.policy.emptyTurnAction({ liveChildren, pendingWait, consecutiveEmptyWakes: emptyWakeCount, pendingCompletions: completionEntries.length, quotaWait: Boolean(currentState?.metadata?.quotaWait) });
     if (action === 'park') {
       await ports.updateJobTask(jobId, taskIndex, { emptyWakeCount, waitReason: this.policy.reason(liveChildren) });
       await ports.endWakeTurn(jobId, taskIndex);

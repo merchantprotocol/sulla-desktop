@@ -43,11 +43,17 @@ async function harness() {
 }
 
 describe('Stop during a worker route catalog wait', () => {
+  // Story: Jonathon can stop a quota-blocked worker without waiting for provider recovery
+  // Asked: 2026-12-15 · Source: quota-wait CI fix brief
+  // Catches: Stop failing to abort a turn before provider catalog lookup begins
   it('ends the waiting turn through its own run handle without launching or reporting an error', async() => {
-    const { service, state, graph, sent, providerInfo } = await harness();
+    const { service, state, graph, sent } = await harness();
     const turn = service.executeReadyTurn(CHANNEL, CHANNEL, 'continue the review', THREAD, undefined, CHANNEL, 'keyboard');
-    await vi.waitFor(() => expect(providerInfo).toHaveBeenCalled());
-    const runHandle = service.activeAborts.get(service.abortKey(CHANNEL, THREAD));
+    let runHandle: any;
+    await vi.waitFor(() => {
+      runHandle = service.activeAborts.get(service.abortKey(CHANNEL, THREAD));
+      expect(runHandle).toBeDefined();
+    });
     expect(runHandle?.signal.aborted).toBe(false);
 
     const stoppedAt = Date.now();
