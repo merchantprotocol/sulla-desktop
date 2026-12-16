@@ -70,7 +70,12 @@ export interface AgentTranscriptRepositoryPort {
   getStorageStats(): Promise<AgentTranscriptStorageStats>;
   pruneOldest(input: { retentionAgeDays: 3 | 7; limit: number; reconcileLiveBytes?: boolean }): Promise<{ deletedRows: number; deletedBytes: number }>;
   updateCursorLogFile(threadId: string, logFile: string): Promise<void>;
-  deleteCursor(threadId: string, fileIdentity: string): Promise<void>;
+  /**
+   * The legacy file this cursor tracked is fully imported and gone: forget
+   * its file position, keeping the thread's wallet state (wallet_call_ids,
+   * skipped_wallet). Only when there is no wallet state is the row deleted.
+   */
+  releaseFileCursor(threadId: string, fileIdentity: string): Promise<void>;
   recordError(threadId: string, error: unknown): Promise<void>;
   listByThreadId(threadId: string): Promise<Record<string, unknown>[]>;
   listByJobTask(jobId: string, taskIndex: number): Promise<Record<string, unknown>[]>;
@@ -270,7 +275,12 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
           END,
           file_identity = EXCLUDED.file_identity,
           skipped_wallet = agent_transcript_cursors.skipped_wallet + EXCLUDED.skipped_wallet,
-          wallet_call_ids = EXCLUDED.wallet_call_ids,
+          -- A union, never an overwrite: the direct writer may have saved ids
+          -- for this thread since the importer read the cursor.
+          wallet_call_ids = ARRAY(
+            SELECT DISTINCT call_id
+            FROM unnest(agent_transcript_cursors.wallet_call_ids || EXCLUDED.wallet_call_ids) AS call_id
+          ),
           updated_at = now(),
           last_error = NULL
       `, [input.threadId, input.logFile, input.fileIdentity, input.nextOffset, input.skippedWallet, input.forceReset, input.walletCallIds]);
@@ -447,8 +457,21 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
     `, [threadId, logFile]);
   }
 
-  async deleteCursor(threadId: string, fileIdentity: string): Promise<void> {
-    await this.database.query(`DELETE FROM agent_transcript_cursors WHERE thread_id = $1 AND file_identity = $2`, [threadId, fileIdentity]);
+  async releaseFileCursor(threadId: string, fileIdentity: string): Promise<void> {
+    await this.database.transaction(async(client: PoolClient) => {
+      await this.lockTranscriptWriter(client);
+      await client.query(`
+        DELETE FROM agent_transcript_cursors
+        WHERE thread_id = $1 AND file_identity = $2
+          AND cardinality(wallet_call_ids) = 0 AND skipped_wallet = 0
+      `, [threadId, fileIdentity]);
+      // Same file-free shape the direct writer uses for its wallet-only rows.
+      await client.query(`
+        UPDATE agent_transcript_cursors
+        SET log_file = '', file_identity = 'direct', byte_offset = 0, last_error = NULL, updated_at = now()
+        WHERE thread_id = $1 AND file_identity = $2
+      `, [threadId, fileIdentity]);
+    });
   }
 
   async recordError(threadId: string, error: unknown): Promise<void> {

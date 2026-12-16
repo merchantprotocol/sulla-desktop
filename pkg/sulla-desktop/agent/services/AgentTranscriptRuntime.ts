@@ -6,7 +6,7 @@ import path from 'node:path';
 
 import { AgentTranscriptRepository } from '../database/models/AgentTranscriptRepository';
 import { postgresClient } from '../database/PostgresClient';
-import { AgentTranscriptDirectWriter, type TranscriptDatabaseAvailability } from './AgentTranscriptDirectWriter';
+import { AgentTranscriptDirectWriter, type TranscriptAcceptOutcome, type TranscriptDatabaseAvailability } from './AgentTranscriptDirectWriter';
 import { AgentTranscriptDiskSpaceGuard, PostgresVolumeFreeSpaceProbe } from './AgentTranscriptDiskSpaceGuard';
 import { AgentTranscriptFileReader } from './AgentTranscriptFileReader';
 import { AgentTranscriptIngestor } from './AgentTranscriptIngestor';
@@ -15,17 +15,23 @@ import { AgentTranscriptPayloadSanitizer } from './AgentTranscriptPayloadSanitiz
 import { AgentTranscriptRecordEncoder } from './AgentTranscriptRecordEncoder';
 import { AgentTranscriptSpool } from './AgentTranscriptSpool';
 import { AgentTranscriptStoragePolicy } from './AgentTranscriptStoragePolicy';
-import { AgentTranscriptWalletSeal } from './AgentTranscriptWalletSeal';
+import { AgentTranscriptWalletSeal, type SealedTranscriptEvent } from './AgentTranscriptWalletSeal';
 import { FileWalletCallIdStore } from './FileWalletCallIdStore';
 import { FileLegacyTranscriptImportMarkerStore, LegacyTranscriptImporter, type LegacyTranscriptImportCounts } from './LegacyTranscriptImporter';
 import { PromptSnapshotDeduplicator } from './PromptSnapshotDeduplicator';
 import { WalletCallIdRegistry } from './WalletCallIdRegistry';
 import { WalletProvenanceFilter } from './WalletProvenanceFilter';
 
+/** The one crypto-wallet seal every conversation sink receives its events through. */
+export interface TranscriptEventSeal {
+  /** Removes wallet data from one event (null when it is all wallet data). Synchronous; never touches disk. */
+  seal(threadId: string, event: Record<string, unknown>): SealedTranscriptEvent;
+}
+
 /** What SullaLogger needs from the Postgres transcript. */
-export interface AgentTranscriptRuntimePort {
-  /** Queues one event for the thread's Postgres transcript. True when it was handled. */
-  accept(threadId: string, event: Record<string, unknown>): boolean;
+export interface AgentTranscriptRuntimePort extends TranscriptEventSeal {
+  /** Queues one event, sealed by seal(), for the thread's Postgres transcript. */
+  accept(threadId: string, sealed: SealedTranscriptEvent): TranscriptAcceptOutcome;
   /** Waits (bounded) until the thread's rows are saved and its spool is gone. */
   flushThread(threadId: string, timeoutMs?: number): Promise<boolean>;
   /** The thread's next model request is stored with a full prompt snapshot. */
@@ -50,11 +56,19 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
   static readonly walletCallIdFileName = 'wallet-call-ids.json';
 
   /**
-   * Wallet tool-call ids shared by every wallet filter on the live path (this
-   * transcript and the training export). Loaded once, synchronously, in the
-   * constructor, before any event can be encoded.
+   * Wallet tool-call ids behind the live seal. Loaded once, synchronously, in
+   * the constructor, before any event can be sealed.
    */
   readonly walletCallIds: WalletCallIdRegistry;
+  /**
+   * Settles once the legacy import cutover is recorded (or could not be).
+   * The training export waits for it before its first append, so the
+   * importer's record of older-install files is taken before the export can
+   * add to any conv_<id>.jsonl.
+   */
+  legacyCutover: Promise<void> = Promise.resolve();
+  /** The one seal for the live path: SullaLogger seals each event here once for every sink. */
+  private readonly walletSeal: AgentTranscriptWalletSeal;
   private readonly writer: AgentTranscriptDirectWriter;
   private readonly importer: LegacyTranscriptImporter;
   private removeAvailabilityListener: (() => void) | null = null;
@@ -75,9 +89,10 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
       logger,
     );
     this.walletCallIds.load();
+    this.walletSeal = new AgentTranscriptWalletSeal(new WalletProvenanceFilter(this.walletCallIds));
     this.writer = new AgentTranscriptDirectWriter(
       new AgentTranscriptRecordEncoder(
-        new AgentTranscriptWalletSeal(new WalletProvenanceFilter(this.walletCallIds)),
+        this.walletSeal,
         new PromptSnapshotDeduplicator(),
         new AgentTranscriptPayloadSanitizer(),
         clock,
@@ -97,9 +112,12 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
       new WalletProvenanceFilter(),
       logger,
       clock,
-      new AgentTranscriptPayloadSanitizer(storagePolicy.maxPayloadBytes),
+      // Same as the direct path: full content, only inline media omitted.
+      new AgentTranscriptPayloadSanitizer(),
       diskSpaceGuard,
       storagePolicy,
+      // Ids the import finds also teach the live seal, right away.
+      this.walletCallIds,
     );
     this.importer = new LegacyTranscriptImporter(
       logsDir,
@@ -115,13 +133,21 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
   start(): void {
     process.once('exit', () => this.walletCallIds.flushSyncOnExit());
     this.writer.start();
-    // Record the cutover before any training-log export can touch conv_*.jsonl.
-    this.importer.cutover().catch(error => this.logger.warn(`[AgentTranscriptRuntime] Could not record the legacy import cutover (${ this.errorName(error) })`));
+    // Record the cutover before any training-log export can touch conv_*.jsonl
+    // (the export waits on legacyCutover before its first append).
+    this.legacyCutover = this.importer.cutover().then(
+      () => undefined,
+      error => this.logger.warn(`[AgentTranscriptRuntime] Could not record the legacy import cutover (${ this.errorName(error) })`),
+    );
     this.removeAvailabilityListener = this.availability.onAvailable(() => this.importLegacyOnce());
   }
 
-  accept(threadId: string, event: Record<string, unknown>): boolean {
-    return this.writer.accept(threadId, event);
+  seal(threadId: string, event: Record<string, unknown>): SealedTranscriptEvent {
+    return this.walletSeal.seal(threadId, event);
+  }
+
+  accept(threadId: string, sealed: SealedTranscriptEvent): TranscriptAcceptOutcome {
+    return this.writer.accept(threadId, sealed);
   }
 
   flushThread(threadId: string, timeoutMs = 2000): Promise<boolean> {

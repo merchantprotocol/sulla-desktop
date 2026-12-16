@@ -9,6 +9,15 @@ import { AgentTranscriptLane } from './AgentTranscriptLane';
 import { AgentTranscriptSpoolLineDecoder, type AgentTranscriptRecordEncoder, type AgentTranscriptSpoolLine } from './AgentTranscriptRecordEncoder';
 import type { AgentTranscriptSpoolPort } from './AgentTranscriptSpool';
 import { AgentTranscriptSpoolReplayer } from './AgentTranscriptSpoolReplayer';
+import type { SealedTranscriptEvent } from './AgentTranscriptWalletSeal';
+
+/**
+ * What became of one accepted event:
+ * - queued: its rows are on their way to Postgres (spooled first);
+ * - excluded: the whole event was crypto-wallet data, so nothing is stored;
+ * - refused: it could not be queued (logged), so nothing is stored.
+ */
+export type TranscriptAcceptOutcome = 'queued' | 'excluded' | 'refused';
 
 /** Postgres connection state, as PostgresClient reports it. */
 export interface TranscriptDatabaseAvailability {
@@ -57,10 +66,10 @@ class RecentThreadSet {
  * Writes every agent transcript event straight to Postgres, with no loss.
  *
  * Path of one event (all per thread, strictly in order):
- * 1. `accept()` (synchronous, on the agent's call): wallet seal (with every
- *    wallet call id from earlier runs already loaded), media
- *    omission, prompt-once dedup, serialize, hash. Nothing else; the agent
- *    never waits on disk or Postgres.
+ * 1. `accept()` (synchronous, on the agent's call) takes an event already
+ *    sealed by SullaLogger (wallet seal, with every wallet call id from
+ *    earlier runs already loaded), then media omission, prompt-once dedup,
+ *    serialize, hash. Nothing else; the agent never waits on disk or Postgres.
  * 2. Write-ahead: the rows are appended to the thread's spool file with one
  *    async append per batch (everything logged in the same tick shares one
  *    append).
@@ -73,8 +82,14 @@ class RecentThreadSet {
  * FIFO order, before anything newer for that thread. A spool left by an
  * earlier run is replayed at startup the same way, and a thread's new rows are
  * appended behind it. On process exit, rows not yet on disk are appended
- * synchronously. A force-quit can lose only rows still in memory (the current
- * tick, before their append starts).
+ * synchronously and fsynced. Rows still waiting in a spool are fsynced about a
+ * second after they land (skipped when Postgres saved them first). The exact
+ * window a force-quit, crash or power loss can still lose is documented in
+ * docs/training-log-format.md ("Transcript durability").
+ *
+ * Postgres down: a lane with rows waits for the availability signal, and a
+ * writer-level probe (at most every few seconds) also tries one insert, so a
+ * restarted Postgres is noticed even when nothing else in the app touches it.
  */
 export class AgentTranscriptDirectWriter {
   /** Rows waiting for their first append, across all threads. Beyond this, rows are refused (and logged). */
@@ -85,16 +100,16 @@ export class AgentTranscriptDirectWriter {
   static readonly maxBytesPerInsert = 4 * 1024 * 1024;
   static readonly maxConcurrentInserts = 4;
   private static readonly maxRetryDelayMs = 30_000;
+  /** Longest wait between probes for a Postgres that went away. */
+  static readonly maxDatabaseProbeDelayMs = 5_000;
+  /** How long rows sit in a spool before it is fsynced (skipped when Postgres saved them first). */
+  static readonly spoolSyncDelayMs = 1_000;
 
   private readonly lanes = new Map<string, AgentTranscriptLane>();
-  /**
-   * Threads whose Postgres-saved wallet call ids were merged in this run. The
-   * seal does not depend on this: its shared registry already holds the ids
-   * saved locally by earlier runs before the first event is encoded. This
-   * adds ids that exist only in Postgres (saved by the legacy importer, or
-   * before the local registry existed).
-   */
-  private readonly walletRestored = new RecentThreadSet(5000);
+  /** Lanes with rows to save that found Postgres disconnected; the probe retries them. */
+  private readonly waitingForDatabase = new Set<AgentTranscriptLane>();
+  private databaseProbeTimer: ReturnType<typeof setTimeout> | null = null;
+  private databaseProbeAttempts = 0;
   /** Threads whose earlier rows were already linked to their agent_job_tasks row in this run. */
   private readonly jobTaskLinked = new RecentThreadSet(5000);
   private readonly insertPermitWaiters: Array<() => void> = [];
@@ -131,16 +146,16 @@ export class AgentTranscriptDirectWriter {
   }
 
   /**
-   * Accepts one event for the thread's transcript. Returns true when the
-   * event is handled: queued for Postgres, or fully excluded as wallet data.
-   * Never throws and never waits.
+   * Accepts one sealed event for the thread's transcript (see
+   * TranscriptAcceptOutcome). Never throws and never waits.
    */
-  accept(threadId: string, event: Record<string, unknown>): boolean {
+  accept(threadId: string, sealed: SealedTranscriptEvent): TranscriptAcceptOutcome {
     try {
-      const encoded = this.encoder.encode(threadId, event);
+      const encoded = this.encoder.encode(threadId, sealed);
       const lane = this.lane(threadId);
       lane.skippedWallet += encoded.excluded;
-      if (encoded.lines.length === 0) return true;
+      // A fully excluded event stores nothing; its skip count is saved with the thread's next insert.
+      if (encoded.lines.length === 0) return encoded.excluded > 0 ? 'excluded' : 'refused';
 
       const bytes = encoded.lines.reduce((sum, line) => sum + line.bytes, 0);
       if (this.pendingBytes + bytes > AgentTranscriptDirectWriter.maxPendingBytes) {
@@ -151,7 +166,7 @@ export class AgentTranscriptDirectWriter {
           this.refusing = true;
           this.logger.error(`[AgentTranscriptWriter] Spool and Postgres both unavailable and ${ AgentTranscriptDirectWriter.maxPendingBytes } bytes are waiting; refusing transcript rows until they drain (${ threadId })`);
         }
-        return false;
+        return 'refused';
       }
       lane.pending.push(...encoded.lines);
       lane.pendingBytes += bytes;
@@ -160,11 +175,11 @@ export class AgentTranscriptDirectWriter {
       // append is retried on its own timer.
       if (lane.appendBlocked) this.requestInsert(lane);
       else this.scheduleAppend(lane);
-      return true;
+      return 'queued';
     } catch (error) {
       this.encoder.forget(threadId);
       this.logger.error(`[AgentTranscriptWriter] Could not encode a transcript event (${ this.errorName(error) }, ${ threadId })`);
-      return false;
+      return 'refused';
     }
   }
 
@@ -195,19 +210,25 @@ export class AgentTranscriptDirectWriter {
   dispose(): void {
     this.removeAvailabilityListener?.();
     this.removeAvailabilityListener = null;
+    if (this.databaseProbeTimer) this.timers.clearTimeout(this.databaseProbeTimer);
+    this.databaseProbeTimer = null;
+    this.waitingForDatabase.clear();
     for (const lane of this.lanes.values()) {
       if (lane.retryTimer) this.timers.clearTimeout(lane.retryTimer);
       if (lane.appendRetryTimer) this.timers.clearTimeout(lane.appendRetryTimer);
+      if (lane.syncTimer) this.timers.clearTimeout(lane.syncTimer);
       lane.retryTimer = null;
       lane.appendRetryTimer = null;
+      lane.syncTimer = null;
     }
   }
 
   /**
    * Process-exit path: appends rows that are not yet on disk, synchronously,
-   * so a normal quit loses nothing. Rows of an append that was still running
-   * are written again after a line break; a duplicate is a no-op on replay
-   * and a torn half-line is skipped.
+   * and fsyncs them, so a normal quit loses nothing even if the machine loses
+   * power right after. Rows of an append that was still running are written
+   * again after a line break; a duplicate is a no-op on replay and a torn
+   * half-line is skipped.
    */
   flushSyncOnExit(): void {
     for (const lane of this.lanes.values()) {
@@ -235,6 +256,12 @@ export class AgentTranscriptDirectWriter {
 
   /** Postgres is (back) up: every waiting thread retries now instead of after its backoff. */
   private resumeAll(): void {
+    this.waitingForDatabase.clear();
+    this.databaseProbeAttempts = 0;
+    if (this.databaseProbeTimer) {
+      this.timers.clearTimeout(this.databaseProbeTimer);
+      this.databaseProbeTimer = null;
+    }
     for (const lane of this.lanes.values()) {
       if (lane.retryTimer) {
         this.timers.clearTimeout(lane.retryTimer);
@@ -254,22 +281,46 @@ export class AgentTranscriptDirectWriter {
     return lane;
   }
 
-  /** Learns whether an earlier run left rows for this thread; they go first. */
-  private open(lane: AgentTranscriptLane): Promise<void> {
-    lane.opened ??= lane.runFileOperation(async() => {
-      try {
-        const state = await this.spool.inspect(lane.threadId);
-        if (state.size > 0) {
-          lane.fileBytes = state.size;
-          lane.confirmedBytes = 0;
-          lane.replayMode = true;
-          lane.needsNewline = !state.endsWithNewline;
+  /**
+   * Learns whether an earlier run left rows for this thread; they go first.
+   * Returns false when the spool could not be inspected: the lane then stays
+   * unopened (nothing is appended, inserted or deleted for it, so rows an
+   * earlier run left can never be removed unsaved) and the next append or
+   * insert attempt inspects again. Its rows wait in memory meanwhile.
+   */
+  private async open(lane: AgentTranscriptLane): Promise<boolean> {
+    const opening = lane.opened ??= lane.runFileOperation(async() => {
+      const state = await this.spool.inspect(lane.threadId);
+      if (state.size > 0) {
+        lane.fileBytes = state.size;
+        lane.confirmedBytes = 0;
+        lane.replayMode = true;
+        lane.needsNewline = !state.endsWithNewline;
+      }
+      lane.inspected = true;
+      if (lane.openFailing) {
+        lane.openFailing = false;
+        this.logger.warn(`[AgentTranscriptWriter] Transcript spool readable again (${ lane.threadId })`);
+        if (!lane.appendBlocked) {
+          // The waiting rows go to the spool now, not after the append backoff.
+          lane.appendRetryAttempts = 0;
+          if (lane.appendRetryTimer) this.timers.clearTimeout(lane.appendRetryTimer);
+          lane.appendRetryTimer = null;
+          this.scheduleAppend(lane);
         }
-      } catch (error) {
-        this.logger.error(`[AgentTranscriptWriter] Could not inspect the transcript spool (${ this.errorName(error) }, ${ lane.threadId })`);
       }
     });
-    return lane.opened;
+    try {
+      await opening;
+      return true;
+    } catch (error) {
+      if (lane.opened === opening) lane.opened = null;
+      if (!lane.openFailing) {
+        lane.openFailing = true;
+        this.logger.error(`[AgentTranscriptWriter] Could not inspect the transcript spool (${ this.errorName(error) }); rows wait in memory and it is inspected again (${ lane.threadId })`);
+      }
+      return false;
+    }
   }
 
   private scheduleAppend(lane: AgentTranscriptLane): void {
@@ -280,14 +331,17 @@ export class AgentTranscriptDirectWriter {
 
   private async appendPending(lane: AgentTranscriptLane): Promise<void> {
     try {
-      await this.open(lane);
+      if (!await this.open(lane)) {
+        this.scheduleAppendRetry(lane);
+        return;
+      }
       while (lane.pending.length > 0) {
         if (!await this.appendBatch(lane)) return;
         this.requestInsert(lane);
       }
     } finally {
       lane.appending = false;
-      if (lane.pending.length > 0 && !lane.appendBlocked) this.scheduleAppend(lane);
+      if (lane.pending.length > 0 && !lane.appendBlocked && !lane.appendRetryTimer) this.scheduleAppend(lane);
       this.settle(lane);
     }
   }
@@ -307,6 +361,7 @@ export class AgentTranscriptDirectWriter {
         lane.needsNewline = false;
         lane.fileBytes += batchBytes + prefix.length;
         lane.inFlight = [];
+        this.scheduleSpoolSync(lane);
         if (!lane.replayMode) {
           lane.live.push(...batch);
           lane.liveBytes += batchBytes;
@@ -376,15 +431,26 @@ export class AgentTranscriptDirectWriter {
     lane.liveBytes = 0;
   }
 
-  private requestInsert(lane: AgentTranscriptLane): void {
+  /**
+   * Starts saving the lane's rows unless a save is running or backing off.
+   * While Postgres reports disconnected, the lane waits for the availability
+   * signal and the writer's probe; `force` (the probe and the backoff timer)
+   * tries anyway, because PostgresClient reconnects only when someone asks.
+   */
+  private requestInsert(lane: AgentTranscriptLane, force = false): void {
     if (lane.inserting) {
       lane.insertRequested = true;
       return;
     }
-    if (!this.availability.isConnected() || lane.retryTimer) return;
+    if (lane.retryTimer) return;
     // An unopened lane may have a spool from an earlier run; an opened one
     // needs work only while its spool exists or blocked rows wait.
     if (lane.opened !== null && lane.fileBytes === 0 && !lane.hasUnsavedRows()) return;
+    if (!force && !this.availability.isConnected()) {
+      this.waitForDatabase(lane);
+      return;
+    }
+    this.waitingForDatabase.delete(lane);
     lane.inserting = true;
     lane.insertRequested = false;
     void this.insertSaved(lane);
@@ -393,10 +459,14 @@ export class AgentTranscriptDirectWriter {
   private async insertSaved(lane: AgentTranscriptLane): Promise<void> {
     await this.acquireInsertPermit();
     try {
-      await this.open(lane);
-      if (!this.walletRestored.has(lane.threadId)) {
+      if (!await this.open(lane)) {
+        this.scheduleRetry(lane);
+        return;
+      }
+      // Ids that exist only in Postgres (legacy import, or before the local
+      // registry), merged again whenever the registry evicted the thread.
+      if (this.encoder.needsWalletRestore(lane.threadId)) {
         this.encoder.restoreWalletCallIds(lane.threadId, await this.store.getWalletCallIds(lane.threadId));
-        this.walletRestored.add(lane.threadId);
       }
       for (;;) {
         const batch = await this.nextInsertBatch(lane);
@@ -422,7 +492,10 @@ export class AgentTranscriptDirectWriter {
         lane.insertFailing = true;
         this.logger.error(`[AgentTranscriptWriter] Postgres transcript write failed (${ this.errorName(error) }); rows stay in the spool and are retried in order (${ lane.threadId })`);
       }
-      this.scheduleRetry(lane);
+      // Postgres went away: the writer's probe retries within seconds of its return.
+      // Any other failure backs off on the lane's own timer.
+      if (this.availability.isConnected()) this.scheduleRetry(lane);
+      else this.waitForDatabase(lane);
     } finally {
       lane.directInsertInFlight = false;
       this.releaseInsertPermit();
@@ -532,10 +605,14 @@ export class AgentTranscriptDirectWriter {
     if (jobTask) this.jobTaskLinked.add(lane.threadId);
   }
 
-  /** Deletes the thread's spool once every row in it is saved. */
+  /**
+   * Deletes the thread's spool once every row in it is saved. Never for a lane
+   * whose spool was not inspected: its file may hold rows of an earlier run
+   * that the counters do not cover.
+   */
   private async removeSpoolIfSaved(lane: AgentTranscriptLane): Promise<void> {
     await lane.runFileOperation(async() => {
-      if (lane.fileBytes === 0 || lane.confirmedBytes < lane.fileBytes) return;
+      if (!lane.inspected || lane.fileBytes === 0 || lane.confirmedBytes < lane.fileBytes) return;
       await this.spool.remove(lane.threadId);
       lane.fileBytes = 0;
       lane.confirmedBytes = 0;
@@ -552,10 +629,69 @@ export class AgentTranscriptDirectWriter {
     const delayMs = Math.min(AgentTranscriptDirectWriter.maxRetryDelayMs, 500 * (2 ** Math.min(lane.retryAttempts, 6)));
     lane.retryTimer = this.timers.setTimeout(() => {
       lane.retryTimer = null;
-      this.requestInsert(lane);
+      // Forced: a disconnected Postgres only reconnects when a query asks for it.
+      this.requestInsert(lane, true);
       this.settle(lane);
     }, delayMs);
     (lane.retryTimer as { unref?: () => void }).unref?.();
+  }
+
+  /** The lane has rows but Postgres is disconnected: the writer's probe will retry it. */
+  private waitForDatabase(lane: AgentTranscriptLane): void {
+    this.waitingForDatabase.add(lane);
+    this.scheduleDatabaseProbe();
+  }
+
+  private scheduleDatabaseProbe(): void {
+    if (this.databaseProbeTimer || this.waitingForDatabase.size === 0) return;
+    this.databaseProbeAttempts += 1;
+    const delayMs = Math.min(AgentTranscriptDirectWriter.maxDatabaseProbeDelayMs, 250 * (2 ** Math.min(this.databaseProbeAttempts, 5)));
+    this.databaseProbeTimer = this.timers.setTimeout(() => {
+      this.databaseProbeTimer = null;
+      this.probeDatabase();
+    }, delayMs);
+    (this.databaseProbeTimer as { unref?: () => void }).unref?.();
+  }
+
+  /**
+   * One forced insert for the longest-waiting lane. Its connection attempt
+   * makes PostgresClient reconnect, and its availability signal then resumes
+   * every lane. If Postgres is still away, that lane joins the queue again and
+   * the probe repeats (at most every maxDatabaseProbeDelayMs) until it is back.
+   */
+  private probeDatabase(): void {
+    if (this.availability.isConnected()) {
+      // Reconnected without an availability signal (another caller's query).
+      this.resumeAll();
+      return;
+    }
+    const lane = this.waitingForDatabase.values().next().value;
+    if (lane === undefined) {
+      this.databaseProbeAttempts = 0;
+      return;
+    }
+    this.waitingForDatabase.delete(lane);
+    if (this.lanes.get(lane.threadId) === lane) this.requestInsert(lane, true);
+    this.scheduleDatabaseProbe();
+  }
+
+  /**
+   * fsyncs the spool about a second after rows land in it, so a power loss or
+   * OS crash cannot take rows that were already appended. Skipped when
+   * Postgres saved them and the spool was deleted first (the usual case).
+   */
+  private scheduleSpoolSync(lane: AgentTranscriptLane): void {
+    if (lane.syncTimer) return;
+    lane.syncTimer = this.timers.setTimeout(() => {
+      lane.syncTimer = null;
+      void lane.runFileOperation(async() => {
+        if (lane.fileBytes === 0 || lane.confirmedBytes >= lane.fileBytes) return;
+        await this.spool.sync(lane.threadId);
+      }).catch(error => {
+        this.logger.warn(`[AgentTranscriptWriter] Could not fsync the transcript spool (${ this.errorName(error) }, ${ lane.threadId })`);
+      }).finally(() => this.settle(lane));
+    }, AgentTranscriptDirectWriter.spoolSyncDelayMs);
+    (lane.syncTimer as { unref?: () => void }).unref?.();
   }
 
   private scheduleAppendRetry(lane: AgentTranscriptLane): void {

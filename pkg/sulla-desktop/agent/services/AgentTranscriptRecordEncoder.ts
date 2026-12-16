@@ -7,7 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
 
 import type { AgentTranscriptMessageInput } from '../database/models/AgentTranscriptRepository';
 import { AgentTranscriptPayloadSanitizer } from './AgentTranscriptPayloadSanitizer';
-import { AgentTranscriptWalletSeal } from './AgentTranscriptWalletSeal';
+import { AgentTranscriptWalletSeal, type SealedTranscriptEvent } from './AgentTranscriptWalletSeal';
 import { PromptSnapshotDeduplicator, type PromptDedupEvent } from './PromptSnapshotDeduplicator';
 
 /**
@@ -46,9 +46,13 @@ export interface EncodedTranscriptEvent {
 }
 
 /**
- * Turns one logged conversation event into the exact rows the transcript
+ * Turns one sealed conversation event into the exact rows the transcript
  * stores, in this order:
- *   wallet seal → inline-media omission → prompt-once dedup → serialize + hash.
+ *   inline-media omission → prompt-once dedup → serialize + hash.
+ *
+ * The event arrives already sealed (SullaLogger runs the wallet seal once and
+ * hands the same sealed event to every sink). The encoder holds the seal only
+ * to persist and restore its wallet call ids.
  *
  * Everything else is stored in full: the full prompt goes in once per change
  * as a prompt_snapshot row, tool results are never cut. Synchronous and
@@ -74,8 +78,7 @@ export class AgentTranscriptRecordEncoder {
     this.runId = runId;
   }
 
-  encode(threadId: string, event: Record<string, unknown>): EncodedTranscriptEvent {
-    const sealed = this.seal.seal(threadId, event);
+  encode(threadId: string, sealed: SealedTranscriptEvent): EncodedTranscriptEvent {
     if (!sealed.event) return { lines: [], excluded: sealed.excluded };
 
     const media = this.sanitizer.omitMedia(sealed.event);
@@ -100,9 +103,14 @@ export class AgentTranscriptRecordEncoder {
     return this.seal.callIds(threadId);
   }
 
+  /** True when the thread's Postgres-saved wallet call ids must be merged (again). */
+  needsWalletRestore(threadId: string): boolean {
+    return this.seal.needsRestore(threadId);
+  }
+
   /** Merge wallet call ids saved in Postgres (a second source behind the local registry). */
   restoreWalletCallIds(threadId: string, ids: readonly string[]): void {
-    this.seal.merge(threadId, ids);
+    this.seal.restore(threadId, ids);
   }
 
   private serialize(threadId: string, record: PromptDedupEvent, errors: string | null): AgentTranscriptSpoolLine {

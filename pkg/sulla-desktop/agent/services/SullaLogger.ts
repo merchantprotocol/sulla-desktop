@@ -22,11 +22,12 @@
  *      logger.logGraphStarted(convId, 'Sulla', { channel: 'sulla-desktop' });
  *      logger.logMessage(convId, 'user', 'Hello');
  *
- *    Every conversation event goes straight to the Postgres transcript
- *    (AgentTranscriptDirectWriter, with a short-lived write-ahead spool), which
- *    is the only conversation history. When the user turned "Training logs"
- *    on, the same event is also exported to conv_<id>.jsonl in the chosen
- *    folder (TrainingLogExportWriter). No other per-conversation file exists.
+ *    Every conversation event is sealed once (crypto-wallet data removed),
+ *    then goes straight to the Postgres transcript (AgentTranscriptDirectWriter,
+ *    with a short-lived write-ahead spool), which is the only conversation
+ *    history. When the user turned "Training logs" on, the same sealed event is
+ *    also exported to conv_<id>.jsonl in the chosen folder
+ *    (TrainingLogExportWriter). No other per-conversation file exists.
  *
  * Topic logs land in ~/sulla/logs/ (or $SULLA_HOME_DIR/logs/).
  */
@@ -42,7 +43,8 @@ import { autoTitleAfterMessages } from './ConversationTitleService';
 import { TitleMessageBuffer } from './TitleMessageBuffer';
 import { ToolCallLogWriter } from './ToolCallLogWriter';
 import { ChatStallTraceRecorder, type ChatStallTraceInput, type ChatStallTraceResult } from './ChatStallTraceRecorder';
-import { AgentTranscriptRuntime, type AgentTranscriptRuntimePort } from './AgentTranscriptRuntime';
+import { AgentTranscriptRuntime, type AgentTranscriptRuntimePort, type TranscriptEventSeal } from './AgentTranscriptRuntime';
+import { AgentTranscriptWalletSeal } from './AgentTranscriptWalletSeal';
 import type { LegacyTranscriptImportCounts } from './LegacyTranscriptImporter';
 import { TrainingLogExportWriterFactory } from './trainingLogs/TrainingLogExportWriterFactory';
 import { ConversationHistoryModel, type GraphHistoryOrigin } from '../database/models/ConversationHistoryModel';
@@ -83,8 +85,8 @@ export interface ConversationMessageProducerMetadata {
 
 /** Where conversation events are exported as training logs (conv_<id>.jsonl) when the user turned that on. */
 export interface TrainingLogExportPort {
-  /** Exports one event if the Training logs switch is on; never blocks or throws. */
-  write(conversationId: string, event: ConversationEvent): boolean;
+  /** Exports one already-sealed event if the Training logs switch is on; never blocks or throws. */
+  write(conversationId: string, sealedEvent: ConversationEvent): boolean;
   /** The conversation ended or was deleted; its next prompt is exported in full. */
   forgetConversation(conversationId: string): void;
 }
@@ -209,6 +211,8 @@ export class TopicLog {
 class SullaLogger extends EventEmitter {
   private readonly chatStallTraceRecorder: ChatStallTraceRecorder;
   private readonly toolCallLogWriter: ToolCallLogWriter;
+  /** The one crypto-wallet seal; every sink gets the event it produced. */
+  private readonly walletSeal: TranscriptEventSeal;
   // ── Activity throttle: track last DB update per conversationId ──
   private lastActivityUpdate = new Map<string, number>();
   private static readonly ACTIVITY_THROTTLE_MS = 30_000; // 30 seconds
@@ -221,14 +225,20 @@ class SullaLogger extends EventEmitter {
 
   /**
    * @param transcript   The Postgres transcript (the only conversation history).
+   *                     It also owns the wallet seal (with the persisted ids).
    * @param trainingLogs The optional conv_<id>.jsonl export; it follows the
    *                     Training logs preference itself.
+   * @param walletSeal   Defaults to the transcript's seal; without a
+   *                     transcript, an in-memory seal, so no sink ever gets an
+   *                     unsealed event.
    */
   constructor(
     private readonly transcript: AgentTranscriptRuntimePort | null = null,
     private readonly trainingLogs: TrainingLogExportPort | null = null,
+    walletSeal: TranscriptEventSeal | null = null,
   ) {
     super();
+    this.walletSeal = walletSeal ?? transcript ?? new AgentTranscriptWalletSeal();
     this.setMaxListeners(20);
     this.toolCallLogWriter = new ToolCallLogWriter(
       (id, event) => this.log(id, event),
@@ -268,15 +278,32 @@ class SullaLogger extends EventEmitter {
     return typeof conversationId === 'string' && conversationId.startsWith('subconscious_');
   }
 
-  /** Writes one event to the Postgres transcript and, when switched on, the training export. */
+  /**
+   * Seals one event once, then hands the same sealed event to the Postgres
+   * transcript and the training export. Every event passes the seal whether
+   * Training logs are on or off, so it learns every wallet call id (tool_call,
+   * llm_call and cli_event alike) before a later result can reach either sink.
+   * True only when the transcript queued rows for it; false when it was
+   * excluded as wallet data or could not be queued.
+   */
   private persist(conversationId: string, event: ConversationEvent): boolean {
-    const accepted = this.transcript?.accept(conversationId, event) ?? false;
+    let sealed: ReturnType<TranscriptEventSeal['seal']>;
     try {
-      this.trainingLogs?.write(conversationId, event);
+      sealed = this.walletSeal.seal(conversationId, event);
     } catch (err) {
-      globalThis.console.error('[SullaLogger] Training log export failed:', err);
+      // An event the seal cannot read is never written anywhere unsealed.
+      globalThis.console.error(`[SullaLogger] Could not seal a conversation event; it was not stored (${ err instanceof Error ? err.name : 'UnknownError' }, ${ conversationId })`);
+      return false;
     }
-    return accepted;
+    const outcome = this.transcript?.accept(conversationId, sealed) ?? 'refused';
+    if (sealed.event) {
+      try {
+        this.trainingLogs?.write(conversationId, sealed.event as ConversationEvent);
+      } catch (err) {
+        globalThis.console.error('[SullaLogger] Training log export failed:', err);
+      }
+    }
+    return outcome === 'queued';
   }
 
   /**
@@ -336,7 +363,7 @@ class SullaLogger extends EventEmitter {
     }
   }
 
-  /** Append an event to a conversation's transcript. True once the transcript writer accepted it. */
+  /** Append an event to a conversation's transcript. True once the transcript writer queued it (false for wallet data). */
   log(conversationId: string, event: ConversationEvent): boolean {
     const isSubconscious = SullaLogger.isSubconscious(conversationId);
     try {
@@ -523,7 +550,7 @@ export function getSullaLogger(): SullaLogger {
   if (!instance) {
     const runtime = new AgentTranscriptRuntime(resolveSullaLogsDir());
     runtime.start();
-    instance = new SullaLogger(runtime, new TrainingLogExportWriterFactory(runtime.walletCallIds).create());
+    instance = new SullaLogger(runtime, new TrainingLogExportWriterFactory(runtime.legacyCutover).create());
   }
   return instance;
 }

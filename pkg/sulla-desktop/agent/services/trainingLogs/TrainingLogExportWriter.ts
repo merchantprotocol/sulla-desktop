@@ -7,7 +7,6 @@ import path from 'node:path';
 
 import { PromptSnapshotDeduplicator, type PromptDedupEvent } from '../PromptSnapshotDeduplicator';
 import type { TrainingLogsPreference, TrainingLogsState } from '../TrainingLogsPreference';
-import { WalletProvenanceFilter } from '../WalletProvenanceFilter';
 
 import { TrainingLogAppendQueue, type TrainingLogAppendListener } from './TrainingLogAppendQueue';
 import { TrainingLogFileName } from './TrainingLogFileName';
@@ -37,12 +36,16 @@ export interface TrainingLogWarningSink {
  * reads it for history; Postgres holds the transcript.
  *
  * - Off: writes nothing and opens nothing.
- * - On: every event passes through the WalletProvenanceFilter (in
- *   production backed by the transcript's shared, persisted wallet call id
- *   registry, so ids from earlier runs apply from the first event), then the
- *   PromptSnapshotDeduplicator (full prompt once per change), and is appended
+ * - On: every event arrives already sealed: SullaLogger runs the one
+ *   crypto-wallet seal (shared with the Postgres transcript, with the
+ *   persisted ids of earlier runs, fed every event whether this switch is on
+ *   or off) and hands both sinks the same sealed event. Events then pass the
+ *   PromptSnapshotDeduplicator (full prompt once per change) and are appended
  *   to <folder>/conv_<safeId>.jsonl asynchronously, in order per
  *   conversation. write() never blocks, never throws and never waits on disk.
+ * - The first append waits for `appendGate` (the legacy import cutover in
+ *   production), so that record is taken before this export can add to a
+ *   conv_<id>.jsonl an older install left.
  * - A switch or folder change applies to the next event: new events go to the
  *   new folder or stop. Turning it off drops text not yet written.
  * - Only the built-in default folder is ever created. A chosen folder that is
@@ -67,7 +70,7 @@ export class TrainingLogExportWriter implements TrainingLogAppendListener {
     private readonly preferenceSource: TrainingLogsPreferenceSource,
     private readonly fileSystem: TrainingLogFileSystem = new NodeTrainingLogFileSystem(),
     private readonly deduplicator: PromptSnapshotDeduplicator = new PromptSnapshotDeduplicator(),
-    private readonly walletFilter: WalletProvenanceFilter = new WalletProvenanceFilter(),
+    private readonly appendGate: Promise<unknown> = Promise.resolve(),
     private readonly fileName: TrainingLogFileName = new TrainingLogFileName(),
     private readonly messages: TrainingLogWarningSink = globalThis.console,
     maxPendingChars: number = TrainingLogAppendQueue.defaultMaxPendingChars,
@@ -79,24 +82,20 @@ export class TrainingLogExportWriter implements TrainingLogAppendListener {
     if (this.preference.enabled) this.prepareFolder();
   }
 
-  /** Queue one conversation event for the export. Returns true when it was accepted. */
-  write(conversationId: string, event: PromptDedupEvent): boolean {
+  /**
+   * Queue one conversation event, already sealed by the caller's wallet seal,
+   * for the export. Returns true when it was accepted.
+   */
+  write(conversationId: string, sealedEvent: PromptDedupEvent): boolean {
     try {
-      if (!this.preference.enabled || this.disposed) {
-        // Keep wallet tool-call ids known so a result logged after the
-        // switch turns on is still recognized as wallet data.
-        if (event.type === 'tool_call') this.walletFilter.filter(conversationId, event);
-        return false;
-      }
+      if (!this.preference.enabled || this.disposed) return false;
       const filePath = this.fileName.filePath(this.preference.directory, conversationId);
       if (!filePath) {
         this.setStatus({ state: 'unavailable', directory: this.preference.directory, reason: 'not an absolute folder path' });
         return false;
       }
 
-      const filtered = this.walletFilter.filter(conversationId, event);
-      if (filtered.skip) return false;
-      const { records } = this.deduplicator.encode(conversationId, filtered.event as PromptDedupEvent);
+      const { records } = this.deduplicator.encode(conversationId, sealedEvent);
       // Serialize now: callers keep mutating the message arrays they logged.
       const text = records.map(record => JSON.stringify(record)).join('\n') + '\n';
 
@@ -145,7 +144,7 @@ export class TrainingLogExportWriter implements TrainingLogAppendListener {
   // ── TrainingLogAppendListener ──
 
   beforeAppend(): Promise<void> {
-    return this.preparation;
+    return this.appendGate.then(() => this.preparation, () => this.preparation);
   }
 
   appended(_conversationId: string, filePath: string): void {
