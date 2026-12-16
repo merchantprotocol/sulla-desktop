@@ -2,18 +2,22 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+// A removed agent container's conversation workspace is swept in the same
+// pass with no save step: the only guards are ownership, the launch-grace
+// content cutoff and the shared per-hash gate (a launch of the same hash
+// keeps both the container and its workspace).
+
 import { describe, expect, it, vi } from 'vitest';
 
 import { AgentWorkspaceRemovalGate } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
-import type { SavedWorkspaceRecord } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceSaveTypes';
 import { AgentContainerLifecyclePolicy } from '@pkg/main/agentContainerPrune/AgentContainerLifecyclePolicy';
 import { AgentContainerPruneConfig } from '@pkg/main/agentContainerPrune/AgentContainerPruneConfig';
 import { AgentContainerPruneEligibilityPolicy } from '@pkg/main/agentContainerPrune/AgentContainerPruneEligibilityPolicy';
 import { AgentContainerPruner } from '@pkg/main/agentContainerPrune/AgentContainerPruner';
-import { AgentContainerSaveThenRemove } from '@pkg/main/agentContainerPrune/AgentContainerSaveThenRemove';
+import { AgentContainerRemover } from '@pkg/main/agentContainerPrune/AgentContainerRemover';
 import { AgentWorkspaceGitStateReporter } from '@pkg/main/agentContainerPrune/AgentWorkspaceGitStateReporter';
 import type { AgentWorkspaceOwnershipInput } from '@pkg/main/agentContainerPrune/AgentWorkspaceOwnershipResolver';
-import { AgentWorkspaceRetentionPolicy } from '@pkg/main/agentContainerPrune/AgentWorkspaceRetentionPolicy';
+import { AGENT_WORKSPACE_LAUNCH_GRACE_MS, AgentWorkspaceRetentionPolicy } from '@pkg/main/agentContainerPrune/AgentWorkspaceRetentionPolicy';
 import { AgentWorkspaceSweeper } from '@pkg/main/agentContainerPrune/AgentWorkspaceSweeper';
 import type {
   AgentContainerInventoryItem,
@@ -27,12 +31,9 @@ import type { AgentContainerLifecycleSettings } from '@pkg/main/agentContainerPr
 
 const NOW = Date.parse('2026-12-10T18:00:00.000Z');
 const HOUR = 60 * 60 * 1_000;
-const SAME_PASS_SAVED_AT = NOW - HOUR;
 const HASH = 'b'.repeat(32);
 const CONTAINER_ID = '0123456789abcdef';
 const JOB_STATE: AgentContainerJobState = { status: 'found', jobStatus: 'failed', taskStatus: 'error' };
-
-type SavedWorkspaceRecordFinder = (persistenceHash: string) => Promise<SavedWorkspaceRecord | null>;
 
 const OLD_GIT_STATE: AgentWorkspaceGitState = {
   version: 1,
@@ -79,27 +80,13 @@ function usageSnapshot() {
 function lifecycleSettings(enabled: boolean): AgentContainerLifecycleSettings {
   return {
     enabled,
-    parkedSaveAfterMs: HOUR,
-    finishedRetentionMs: HOUR,
-    stoppedRemoveMs: 0,
+    idleRetentionMs: HOUR,
     lowDiskTriggerFreeBytes: 1,
     lowDiskTargetFreeBytes: 2,
   };
 }
 
-function savedRecord(savedAtMs: number): SavedWorkspaceRecord {
-  return {
-    persistenceHash: HASH,
-    kind: 'delegated',
-    jobId: 'job-1',
-    taskIndex: 0,
-    repos: [],
-    savedAt: new Date(savedAtMs).toISOString(),
-    reason: 'failed',
-  };
-}
-
-function createHarness(lifecycleEnabled: boolean | undefined, findSavedRecord: SavedWorkspaceRecordFinder = async() => null) {
+function createHarness(lifecycleEnabled: boolean | undefined, gate = new AgentWorkspaceRemovalGate()) {
   const item = container();
   const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
   const inventory = {
@@ -133,26 +120,16 @@ function createHarness(lifecycleEnabled: boolean | undefined, findSavedRecord: S
       referencedByContainer: false,
     }]))),
   };
-  const savedWorkspaceRecords = { find: vi.fn(findSavedRecord) };
+  const remover = new AgentContainerRemover({ inventory, gate, logger });
   const workspaces = new AgentWorkspaceSweeper({
     directories,
     references: { listWorkspaceReferences: vi.fn(async() => []) },
     owners,
     policy: new AgentWorkspaceRetentionPolicy(0),
     reporter: new AgentWorkspaceGitStateReporter(logger),
-    savedWorkspaceRecords,
+    remover,
     logger,
     now: () => NOW,
-  });
-  const save = vi.fn(async() => ({ ok: true as const, repos: [], states: [] }));
-  const writeRecord = vi.fn(async() => {});
-  const remover = new AgentContainerSaveThenRemove({
-    inventory,
-    saver: { save },
-    records: { write: writeRecord },
-    gate: new AgentWorkspaceRemovalGate(),
-    logger,
-    now: () => SAME_PASS_SAVED_AT,
   });
   const results = {
     read: vi.fn(async() => undefined),
@@ -180,109 +157,72 @@ function createHarness(lifecycleEnabled: boolean | undefined, findSavedRecord: S
     now: () => NOW,
   });
 
-  return { pruner, inventory, directories, save, writeRecord, savedWorkspaceRecords, logger };
+  return { pruner, inventory, directories, logger, gate };
 }
 
-describe('AgentWorkspaceSweepPass save-proof guard', () => {
-  // risk: data loss — legacy docker removal plus a stale git-state receipt must not authorize workspace deletion.
-  it('keeps a legacy-pruned orphan when the pass has no verified save outcome', async() => {
-    const harness = createHarness(undefined);
-
-    const result = await harness.pruner.runScheduledPass();
-
-    expect(harness.inventory.removeStopped).toHaveBeenCalledWith(CONTAINER_ID);
-    expect(harness.directories.remove).not.toHaveBeenCalled();
-    expect(result.workspaces).toMatchObject({
-      removed: [],
-      skippedCounts: { 'saved-record-missing': 1 },
-    });
-    expect(harness.logger.warn).toHaveBeenCalledWith(expect.stringContaining('no readable durable saved-workspace record'));
-  });
-
-  // risk: data loss — the same-pass sweep is permitted only after SaveThenRemove verified and removed the container.
-  it.each([true, false])('keeps verified lifecycle workspace cleanup working (lifecycle timers enabled=%s)', async(enabled) => {
+describe('Same-pass workspace sweep after a container removal (no save step)', () => {
+  // risk: disk leak — a removed container's workspace goes in the same pass, needing no save record or receipt proof.
+  it.each([true, false])('removes the container and then its workspace up to the launch-grace cutoff (lifecycle timers enabled=%s)', async(enabled) => {
     const harness = createHarness(enabled);
 
     const result = await harness.pruner.runScheduledPass();
 
-    expect(harness.save).toHaveBeenCalledTimes(1);
-    expect(harness.writeRecord).toHaveBeenCalledTimes(1);
-    expect(harness.savedWorkspaceRecords.find).not.toHaveBeenCalled();
     expect(harness.inventory.removeStopped).toHaveBeenCalledWith(CONTAINER_ID);
     expect(harness.directories.remove).toHaveBeenCalledTimes(1);
     expect(harness.directories.remove).toHaveBeenCalledWith(
-      [{ hash: HASH, notModifiedAfterMs: SAME_PASS_SAVED_AT }], expect.any(Number), expect.any(Function),
+      [{ hash: HASH, notModifiedAfterMs: NOW - AGENT_WORKSPACE_LAUNCH_GRACE_MS }], expect.any(Number), expect.any(Function),
     );
     expect(result.workspaces).toMatchObject({
-      removed: [{ hash: HASH, gitState: 'unpushed' }],
+      removed: [{ hash: HASH, jobId: 'job-1', taskIndex: 0, gitState: 'unpushed' }],
       skippedCounts: {},
     });
   });
 
-  // risk: data loss — an earlier verified save must only authorize deletion if it covers the latest workspace contents.
-  it('deletes an earlier-pass workspace when its durable save record is newer than the workspace mtime', async() => {
-    const findSavedRecord = vi.fn(async() => savedRecord(NOW - HOUR));
-    const harness = createHarness(undefined, findSavedRecord);
+  // risk: visibility — unpushed work in the removed workspace is still reported in the log (there is no save to rescue it).
+  it('logs the unpushed git state of the workspace it removes', async() => {
+    const harness = createHarness(true);
+
+    await harness.pruner.runScheduledPass();
+
+    expect(harness.logger.warn).toHaveBeenCalledWith(expect.stringContaining('with unpushed work: /workspace/repo branch feature 2 unpushed commits, 1 dirty files'));
+  });
+
+  // risk: double ownership — a launch holding the hash keeps both the container and its workspace this pass.
+  it('keeps the container and its workspace while a launch holds the gate', async() => {
+    const gate = new AgentWorkspaceRemovalGate();
+    const harness = createHarness(true, gate);
+    let releaseLaunch!: () => void;
+    const launch = gate.runExclusive(HASH, () => new Promise<void>(resolve => { releaseLaunch = resolve }), 'launch');
 
     const result = await harness.pruner.runScheduledPass();
+    releaseLaunch();
+    await launch;
 
-    expect(findSavedRecord).toHaveBeenCalledWith(HASH);
-    expect(harness.directories.remove).toHaveBeenCalledTimes(1);
-    expect(harness.directories.remove).toHaveBeenCalledWith(
-      [{ hash: HASH, notModifiedAfterMs: NOW - HOUR }], expect.any(Number), expect.any(Function),
-    );
-    expect(result.workspaces).toMatchObject({
-      removed: [{ hash: HASH, gitState: 'unpushed' }],
-      skippedCounts: {},
+    expect(harness.inventory.removeStopped).not.toHaveBeenCalled();
+    expect(harness.directories.remove).not.toHaveBeenCalled();
+    expect(result.skippedCounts['gate-held-by-launch']).toBe(1);
+    expect(result.workspaces).toMatchObject({ removed: [], skippedCounts: { 'workspace-removal-gate-held': 1 } });
+  });
+
+  // risk: wake races removal — a launch that queues on the hash during the guest rename window cancels the rename.
+  it('passes the guest a stillWanted check that turns false once a launch queues on the hash', async() => {
+    const gate = new AgentWorkspaceRemovalGate();
+    const harness = createHarness(true, gate);
+    let stillWantedBefore: boolean | undefined;
+    let stillWantedAfter: boolean | undefined;
+    let wake: Promise<void> | undefined;
+    vi.mocked(harness.directories.remove).mockImplementation(async(requests, _budget, stillWanted) => {
+      stillWantedBefore = await stillWanted?.(HASH);
+      wake = gate.runExclusive(HASH, async() => {}, 'launch');
+      stillWantedAfter = await stillWanted?.(HASH);
+      return requests.map(request => ({ hash: request.hash, removed: false, skippedReason: 'workspace-removal-waiter-pending', bytes: 0, gitState: null }));
     });
-  });
-
-  // risk: data loss — stale save evidence must not discard workspace changes made after the save.
-  it('keeps an earlier-pass workspace when its durable save record predates the workspace mtime', async() => {
-    const findSavedRecord = vi.fn(async() => savedRecord(NOW - 3 * HOUR));
-    const harness = createHarness(undefined, findSavedRecord);
 
     const result = await harness.pruner.runScheduledPass();
+    await wake;
 
-    expect(harness.directories.remove).not.toHaveBeenCalled();
-    expect(result.workspaces).toMatchObject({ removed: [], skippedCounts: { 'saved-record-stale': 1 } });
-    expect(harness.logger.warn).toHaveBeenCalledWith(expect.stringContaining('record predates the newest workspace modification'));
-    const staleRecordWarnings = harness.logger.warn.mock.calls.filter(([message]) =>
-      String(message).includes('record predates the newest workspace modification'));
-    expect(staleRecordWarnings).toHaveLength(1);
-  });
-
-  // risk: data loss — absence of a durable save receipt must leave an orphan workspace intact.
-  it('keeps an earlier-pass workspace when no durable save record exists', async() => {
-    const findSavedRecord = vi.fn(async() => null);
-    const harness = createHarness(undefined, findSavedRecord);
-
-    const result = await harness.pruner.runScheduledPass();
-
-    expect(findSavedRecord).toHaveBeenCalledWith(HASH);
-    expect(harness.directories.remove).not.toHaveBeenCalled();
-    expect(result.workspaces).toMatchObject({ removed: [], skippedCounts: { 'saved-record-missing': 1 } });
-    expect(harness.logger.warn).toHaveBeenCalledWith(expect.stringContaining('no readable durable saved-workspace record'));
-    const missingRecordWarnings = harness.logger.warn.mock.calls.filter(([message]) =>
-      String(message).includes('no readable durable saved-workspace record'));
-    expect(missingRecordWarnings).toHaveLength(1);
-  });
-
-  // risk: data loss — a saved-record store read failure must fail closed rather than authorize deletion.
-  it('keeps an earlier-pass workspace when reading its durable save record fails', async() => {
-    const findSavedRecord = vi.fn(async(): Promise<SavedWorkspaceRecord | null> => {
-      throw new Error('record read failed');
-    });
-    const harness = createHarness(undefined, findSavedRecord);
-
-    const result = await harness.pruner.runScheduledPass();
-
-    expect(findSavedRecord).toHaveBeenCalledWith(HASH);
-    expect(harness.directories.remove).not.toHaveBeenCalled();
-    expect(result.workspaces).toMatchObject({ removed: [], skippedCounts: { 'saved-record-read-failed': 1 } });
-    expect(harness.logger.warn).toHaveBeenCalledWith(expect.stringContaining('saved-workspace record could not be read'));
-    const readFailureWarnings = harness.logger.warn.mock.calls.filter(([message]) =>
-      String(message).includes('saved-workspace record could not be read'));
-    expect(readFailureWarnings).toHaveLength(1);
+    expect(stillWantedBefore).toBe(true);
+    expect(stillWantedAfter).toBe(false);
+    expect(result.workspaces).toMatchObject({ removed: [], skippedCounts: { 'guest-workspace-removal-waiter-pending': 1 } });
   });
 });

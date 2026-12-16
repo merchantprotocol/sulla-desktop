@@ -59,12 +59,15 @@ describe('AgentWorkspaceRetentionPolicy', () => {
       .toMatchObject({ remove: false, reason: 'conversation-owned' });
   });
 
-  // Story: A completed agent can be reopened for 1 hour before its workspace is removed
-  // Asked: 2026-12-10 · Source: ACCEPTANCE-agent-workspace-isolation.md, L1/L2 retention requirement
+  // Story: A completed agent can be reopened for the 24 h idle retention before its workspace is removed
+  // Asked: 2026-12-15 · Source: #3976 (one idle retention, default 24 h, no save step)
   // Catches: cleanup deleting a recently completed workspace before its reopen window expires
-  it('keeps a completed workspace until the one-hour reopen window ends', () => {
-    const owner = { kind: 'delegated' as const, tasks: [task({ finishedAtMs: NOW - HOUR + 1 })] };
-    const expiredOwner = { kind: 'delegated' as const, tasks: [task({ finishedAtMs: NOW - HOUR })] };
+  it('keeps a completed workspace until the default 24 h reopen window ends', () => {
+    const owner = { kind: 'delegated' as const, tasks: [task({ finishedAtMs: NOW - DAY + 1 })] };
+    const expiredOwner = { kind: 'delegated' as const, tasks: [task({ finishedAtMs: NOW - DAY })] };
+    const hourOld = { kind: 'delegated' as const, tasks: [task({ finishedAtMs: NOW - HOUR })] };
+
+    expect(policy.assess(candidate({ owner: hourOld }), NOW, 'timer')).toMatchObject({ remove: false, reason: 'reopen-window' });
 
     expect(policy.assess(candidate({ owner }), NOW, 'timer')).toMatchObject({ remove: false, reason: 'reopen-window' });
     expect(policy.assess(candidate({ owner: expiredOwner }), NOW, 'timer')).toMatchObject({ remove: true, reason: 'eligible' });

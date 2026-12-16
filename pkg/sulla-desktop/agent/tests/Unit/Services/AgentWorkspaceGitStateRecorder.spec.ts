@@ -119,9 +119,10 @@ describe('workspace identity and guest write guards', () => {
   });
 });
 
-describe('C3 manual docker rm fallback: the git-state receipt carries a credential-free remote', () => {
-  it('records the upstream remote URL with any embedded token stripped (real git probe)', async() => {
+describe('Git-state receipt never carries a remote credential', () => {
+  it('records the repo state without any remote URL or embedded token (real git probe)', async() => {
     // risk: security — the receipt sits on the VM disk; a token in a remote URL must never land in it.
+    // With no save step there is no remote to record: the receipt holds branch/head/counts only.
     const { spawnSync } = await import('node:child_process');
     const { mkdtempSync, rmSync } = await import('node:fs');
     const os = await import('node:os');
@@ -153,7 +154,9 @@ describe('C3 manual docker rm fallback: the git-state receipt carries a credenti
 
       const receipt = JSON.parse(writes[0]) as AgentWorkspaceGitStateReceipt;
       const repo = receipt.repos.find(candidate => candidate.path === nodePath.join(workspace, 'repo'));
-      expect(repo?.remoteUrl).toBe('https://github.com/acme/widget.git');
+      expect(repo).toMatchObject({ branch: 'main', dirtyFiles: 0, unpushedCommits: 0, upstream: null });
+      expect(repo).not.toHaveProperty('remoteUrl');
+      expect(writes[0]).not.toContain('github.com');
       expect(writes[0]).not.toContain('ghp_SECRETSECRET');
     } finally {
       rmSync(root, { recursive: true, force: true });

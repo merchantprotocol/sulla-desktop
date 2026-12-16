@@ -2,6 +2,10 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { execFile, execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { AgentDependencyReclaimer } from '@pkg/main/agentContainerLifecycle/AgentDependencyReclaimer';
@@ -406,5 +410,114 @@ describe('mount check: exact or prefix match on unescaped mountinfo', () => {
     const result = await h.reclaimer.reclaim(h.containerTarget());
 
     expect(result.removedPaths).toContain(`${ h.workspace.root }/app/node_modules`);
+  });
+});
+
+/**
+ * Runs the reclaim command like LocalCommandRunner, but with a `du` shim first on PATH. The
+ * script calls `du` once per eligible dir right before that dir's re-checks and rename, so the
+ * shim's `onSecondDir` action fires after the first dir was deleted and before the second is
+ * touched: exactly the "install starts mid-run" / "dir written mid-run" window.
+ */
+class MidRunRunner extends LocalCommandRunner {
+  readonly shimDir: string;
+
+  constructor(base: string, onSecondDir: string) {
+    super();
+    this.shimDir = path.join(base, 'shim');
+    fs.mkdirSync(this.shimDir, { recursive: true });
+    const realDu = execFileSync('sh', ['-c', 'command -v du'], { encoding: 'utf8' }).trim();
+    const counter = path.join(this.shimDir, 'count');
+    fs.writeFileSync(path.join(this.shimDir, 'du'), [
+      '#!/bin/sh',
+      `n=$(cat ${ JSON.stringify(counter) } 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > ${ JSON.stringify(counter) }`,
+      `if [ "$n" = 2 ]; then ${ onSecondDir }; fi`,
+      `exec ${ JSON.stringify(realDu) } "$@"`,
+      '',
+    ].join('\n'));
+    fs.chmodSync(path.join(this.shimDir, 'du'), 0o755);
+  }
+
+  override run(args: string[], timeoutMs: number): Promise<string> {
+    return new Promise((resolve, reject) => {
+      execFile(args[0], args.slice(1), {
+        timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, PATH: `${ this.shimDir }:${ process.env.PATH ?? '/usr/bin:/bin' }` },
+      }, (error, stdout) => {
+        if (error) reject(error); else resolve(stdout);
+      });
+    });
+  }
+}
+
+function midRunReclaimer(workspace: DependencyReclaimWorkspaceFixture, runner: LocalCommandRunner, logs: string[]): AgentDependencyReclaimer {
+  return new AgentDependencyReclaimer(
+    runner,
+    runner,
+    { info: message => logs.push(message), warn: message => logs.push(message) },
+    [`${ workspace.base }/conversations`],
+    undefined,
+    30_000,
+    workspace.proc,
+  );
+}
+
+const HEAVY_DIRS = ['app/dist', 'app/node_modules', 'app/packages/web/node_modules', 'scratch/node_modules'];
+
+describe('busy and idle re-check before every rename (install or write that starts mid-run)', () => {
+  let workspace: DependencyReclaimWorkspaceFixture | undefined;
+  afterEach(() => { workspace?.dispose(); workspace = undefined });
+
+  it('stops when an install starts after the first dir is deleted: dir 1 gone with its bytes counted, the rest kept, busy', async() => {
+    // risk: data loss / broken install — deleting deps under an install that started mid-run
+    workspace = new DependencyReclaimWorkspaceFixture();
+    workspace.ageEverything(Date.now() - 20 * MINUTE);
+    // A real-looking install process, staged outside the fake /proc until the second dir comes up.
+    const staged = path.join(workspace.base, 'staged-proc');
+    const install = path.join(staged, '4242');
+    fs.mkdirSync(install, { recursive: true });
+    fs.writeFileSync(path.join(install, 'cmdline'), ['node', '/usr/lib/node_modules/npm/bin/npm-cli.js', 'install', ''].join('\0'));
+    fs.symlinkSync(`${ workspace.root }/app`, path.join(install, 'cwd'));
+    const runner = new MidRunRunner(workspace.base, `mv ${ JSON.stringify(install) } ${ JSON.stringify(path.join(workspace.proc, '4242')) }`);
+    const logs: string[] = [];
+
+    const result = await midRunReclaimer(workspace, runner, logs).reclaim(
+      { kind: 'container', containerName: 'sulla-agent-job-1-0', workspaceRoot: workspace.root },
+      { idleCutoffMs: Date.now() - IDLE_MS },
+    );
+
+    expect(result.skippedReason).toBe('busy');
+    expect(result.removedPaths).toHaveLength(1);
+    expect(result.bytesFreed).toBeGreaterThan(0);
+    expect(result.busyProcesses?.join('\n')).toContain('4242');
+    const [deleted] = result.removedPaths;
+    const kept = HEAVY_DIRS.filter(dir => `${ workspace!.root }/${ dir }` !== deleted);
+    expect(kept).toHaveLength(HEAVY_DIRS.length - 1);
+    expect(workspace.exists(deleted.slice(workspace.root.length + 1))).toBe(false);
+    for (const dir of kept) expect(workspace.exists(dir)).toBe(true);
+    expect(workspace.reclaimLeftovers()).toEqual([]);
+    expect(workspace.read('app/src/index.js')).toContain('uncommitted edit');
+    expect(logs.some(line => line.includes('stopped mid-run') && line.includes(`freed=${ result.bytesFreed }`))).toBe(true);
+  });
+
+  it('keeps a dir written after the idle cutoff mid-run as became-active and still deletes the others', async() => {
+    // risk: data loss — a dir that became active after the scan is deleted from under its writer
+    workspace = new DependencyReclaimWorkspaceFixture();
+    workspace.ageEverything(Date.now() - 20 * MINUTE);
+    // The shim gets `du -sk <dir>`: touch that second dir now (newer than the 15 min cutoff).
+    const runner = new MidRunRunner(workspace.base, 'touch "$2"');
+
+    const result = await midRunReclaimer(workspace, runner, []).reclaim(
+      { kind: 'container', containerName: 'sulla-agent-job-1-0', workspaceRoot: workspace.root },
+      { idleCutoffMs: Date.now() - IDLE_MS },
+    );
+
+    expect(result.skippedReason).toBeUndefined();
+    const becameActive = (result.skippedPaths ?? []).filter(item => item.reason === 'became-active');
+    expect(becameActive).toHaveLength(1);
+    expect(result.removedPaths).toHaveLength(HEAVY_DIRS.length - 1);
+    expect(result.removedPaths).not.toContain(becameActive[0].path);
+    expect(workspace.exists(becameActive[0].path.slice(workspace.root.length + 1))).toBe(true);
+    for (const removed of result.removedPaths) expect(workspace.exists(removed.slice(workspace.root.length + 1))).toBe(false);
+    expect(result.bytesFreed).toBeGreaterThan(0);
   });
 });
