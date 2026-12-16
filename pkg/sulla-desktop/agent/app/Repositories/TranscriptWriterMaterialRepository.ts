@@ -66,6 +66,7 @@ export class TranscriptWriterMaterialRepository {
       threadId,
       rows.map(row => ({ id: String(row.id), eventType: row.event_type ?? null, role: row.role ?? null, rawEvent: this.parse(row.raw_event) })),
       await this.walletCallIds(threadId),
+      await this.priorWalletToolUseIds(threadId, afterSeq),
     );
 
     return rows.map((row, index) => ({
@@ -85,6 +86,27 @@ export class TranscriptWriterMaterialRepository {
       SELECT wallet_call_ids FROM agent_transcript_cursors WHERE thread_id = $1`, [threadId]);
 
     return (rows[0]?.wallet_call_ids ?? []).map(String);
+  }
+
+  /**
+   * Ids of wallet/crypto Claude Code tool calls on earlier pages (id <=
+   * afterSeq), so a tool_result whose call was on a previous page is still
+   * dropped. Reads only the tool_use id and name, never arguments or results.
+   */
+  private async priorWalletToolUseIds(threadId: string, afterSeq: string): Promise<string[]> {
+    if (afterSeq === '0') return [];
+    const rows = await this.database.query<{ id: string }>(`
+      SELECT DISTINCT block->>'id' AS id
+        FROM agent_transcript_messages m
+       CROSS JOIN LATERAL jsonb_array_elements(
+             CASE WHEN jsonb_typeof(m.raw_event->'event'->'message'->'content') = 'array'
+                  THEN m.raw_event->'event'->'message'->'content' ELSE '[]'::jsonb END) AS block
+       WHERE m.thread_id = $1 AND m.id <= $2::bigint
+         AND m.event_type = 'cli_event' AND m.raw_event->'event'->>'type' = 'assistant'
+         AND block->>'type' = 'tool_use' AND NULLIF(block->>'id', '') IS NOT NULL
+         AND block->>'name' ~* '(wallet|crypto)'`, [threadId, afterSeq]);
+
+    return rows.map(row => String(row.id));
   }
 
   private excluded(threadId: string): boolean {

@@ -153,7 +153,11 @@ export class MemoryWriterInboxService {
     await this.start();
     const batchId = this.createBatchId();
     const threads = await this.repository.claimBatch(lane, batchId, this.ownerId, this.options.settleMs);
-    if (!threads.length) return null;
+    if (!threads.length) {
+      await this.armNextEligible(lane);
+
+      return null;
+    }
 
     const claimedAt = this.now();
     this.outstanding.set(batchId, { domain: lane, size: threads.length, at: claimedAt });
@@ -178,6 +182,7 @@ export class MemoryWriterInboxService {
     if (batch) this.lastAcks.set(batch.domain, { batchId, size: batch.size, at: this.now(), ...outcome });
     this.log('ack', { domain: batch?.domain ?? null, batchId, ...outcome, heldMs: batch ? this.now() - batch.at : null });
     if (batch && outcome.requeued > 0) this.wakeHub.wakeLater(batch.domain, 'requeued', this.settleWakeDelayMs());
+    if (batch) await this.armNextEligible(batch.domain);
 
     return outcome;
   }
@@ -215,8 +220,10 @@ export class MemoryWriterInboxService {
 
   /**
    * Whether a thread whose review failed may be handed back for another try.
-   * False once it has been claimed maxFailedAttempts times: the writer then
-   * parks it so one poison thread can never stall the whole domain.
+   * False once it has used maxFailedAttempts claims: the writer then parks it
+   * so one poison thread can never stall the whole domain. No-material
+   * postpones give their claim back (repository.postpone), so only real
+   * failures (and the current claim) count here.
    */
   canRetryFailure(thread: ClaimedInboxThread): boolean {
     return thread.attempts < this.options.maxFailedAttempts;
@@ -277,6 +284,21 @@ export class MemoryWriterInboxService {
   }
 
   private static readonly WAKE_SLACK_MS = 250;
+
+  /**
+   * The wake hub keeps one timer per domain (the earliest wins), so a short
+   * wake can replace a postponed thread's longer one. After every claim and
+   * ack, re-arm for the domain's next not-yet-eligible row from the database.
+   * Best effort: a failed lookup is logged and never fails the batch.
+   */
+  private async armNextEligible(domain: MemoryDomain): Promise<void> {
+    try {
+      const nextInMs = await this.repository.nextEligibleInMs(domain, this.options.settleMs);
+      if (nextInMs !== null) this.wakeHub.wakeLater(domain, 'deferred', nextInMs + MemoryWriterInboxService.WAKE_SLACK_MS);
+    } catch (error) {
+      this.logger.warn('[MemoryWriterInbox] next-eligible lookup failed', { domain, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
 
   private settleWakeDelayMs(): number {
     return this.options.settleMs + MemoryWriterInboxService.WAKE_SLACK_MS;

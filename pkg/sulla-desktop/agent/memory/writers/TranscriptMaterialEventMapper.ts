@@ -47,6 +47,35 @@ export class InMemoryTranscriptWalletSealFactory implements TranscriptWalletSeal
 }
 
 /**
+ * Claude Code tool_use ids seen while mapping one thread, so a tool_result can
+ * be labelled with (and sealed by) the name of the call it answers. Wallet or
+ * crypto calls are tracked separately and may be seeded with ids from earlier
+ * pages, so a result whose call was on a previous page is still dropped.
+ */
+export class TranscriptToolUseIndex {
+  private readonly names = new Map<string, string>();
+  private readonly walletIds: Set<string>;
+
+  constructor(priorWalletToolUseIds: readonly string[] = []) {
+    this.walletIds = new Set(priorWalletToolUseIds.map(String).filter(Boolean));
+  }
+
+  remember(id: string, name: string, wallet: boolean): void {
+    if (!id) return;
+    this.names.set(id, name);
+    if (wallet) this.walletIds.add(id);
+  }
+
+  isWallet(id: string): boolean {
+    return !!id && this.walletIds.has(id);
+  }
+
+  nameOf(id: string): string | null {
+    return this.names.get(id) ?? null;
+  }
+}
+
+/**
  * Turns persisted transcript events of a job thread into the role + text
  * material the domain writers review: user and assistant messages, Claude
  * Code / Codex tool calls rendered compactly (name + trimmed arguments) and
@@ -57,7 +86,9 @@ export class InMemoryTranscriptWalletSealFactory implements TranscriptWalletSeal
  * Crypto-wallet seal: rows were sealed on ingest; every event is sealed again
  * here with the thread's saved wallet call ids (agent_transcript_cursors), and
  * any tool whose name mentions a wallet or crypto is dropped outright, so no
- * wallet call or result ever reaches a writer.
+ * wallet call or result ever reaches a writer. The caller passes the ids of
+ * wallet/crypto tool calls on earlier pages, so a result that lands on the
+ * next page is dropped too.
  */
 export class TranscriptMaterialEventMapper {
   private static readonly WALLET_TOOL_NAME = /wallet|crypto/i;
@@ -76,10 +107,12 @@ export class TranscriptMaterialEventMapper {
    * order) so the caller's seq range covers every row read; rows that are not
    * material, or were sealed away, map to empty content.
    */
-  map(threadId: string, rows: readonly TranscriptMaterialRow[], walletCallIds: readonly string[]): TranscriptMaterialEntry[] {
+  map(
+    threadId: string, rows: readonly TranscriptMaterialRow[], walletCallIds: readonly string[], priorWalletToolUseIds: readonly string[] = [],
+  ): TranscriptMaterialEntry[] {
     const seal = this.seals.create();
     seal.restore(threadId, walletCallIds);
-    const toolNames = new Map<string, string>();
+    const toolNames = new TranscriptToolUseIndex(priorWalletToolUseIds);
 
     return rows.map(row => {
       const event = this.record(row.rawEvent);
@@ -91,7 +124,7 @@ export class TranscriptMaterialEventMapper {
     });
   }
 
-  private entry(row: TranscriptMaterialRow, event: Record<string, unknown>, toolNames: Map<string, string>): TranscriptMaterialEntry {
+  private entry(row: TranscriptMaterialRow, event: Record<string, unknown>, toolNames: TranscriptToolUseIndex): TranscriptMaterialEntry {
     const type = String(row.eventType ?? event.type ?? '');
     if (type === 'message') return this.message(row, event);
     if (type === 'tool_call') return this.sullaToolCall(event);
@@ -117,7 +150,7 @@ export class TranscriptMaterialEventMapper {
     return { role: 'tool', kind: 'tool', content: `${ call }${ result }`, toolName: name };
   }
 
-  private cliEvent(inner: Record<string, unknown> | null, toolNames: Map<string, string>): TranscriptMaterialEntry {
+  private cliEvent(inner: Record<string, unknown> | null, toolNames: TranscriptToolUseIndex): TranscriptMaterialEntry {
     if (!inner) return this.empty();
     const type = this.text(inner.type);
     if (type === 'assistant') return this.claudeAssistant(this.record(inner.message), toolNames);
@@ -128,7 +161,7 @@ export class TranscriptMaterialEventMapper {
   }
 
   /** Claude Code assistant event: text and tool_use blocks; thinking is never material. */
-  private claudeAssistant(message: Record<string, unknown> | null, toolNames: Map<string, string>): TranscriptMaterialEntry {
+  private claudeAssistant(message: Record<string, unknown> | null, toolNames: TranscriptToolUseIndex): TranscriptMaterialEntry {
     const parts: string[] = [];
     let onlyTools = true;
     let lastTool: string | null = null;
@@ -142,9 +175,9 @@ export class TranscriptMaterialEventMapper {
         }
       } else if (blockType === 'tool_use') {
         const name = this.text(block.name) || 'tool';
-        const id = this.text(block.id);
-        if (id) toolNames.set(id, name);
-        if (this.isWalletTool(name)) continue;
+        const wallet = this.isWalletTool(name);
+        toolNames.remember(this.text(block.id), name, wallet);
+        if (wallet) continue;
         parts.push(`[tool call ${ name }] ${ this.clip(this.compact(block.input), this.limits.maxToolArgsChars) }`.trim());
         lastTool = name;
       }
@@ -157,12 +190,14 @@ export class TranscriptMaterialEventMapper {
   }
 
   /** Claude Code user event: only tool_result blocks are material (string prompts duplicate the user message event). */
-  private claudeToolResults(message: Record<string, unknown> | null, toolNames: Map<string, string>): TranscriptMaterialEntry {
+  private claudeToolResults(message: Record<string, unknown> | null, toolNames: TranscriptToolUseIndex): TranscriptMaterialEntry {
     const parts: string[] = [];
     let lastTool: string | null = null;
     for (const block of this.blocks(message?.content)) {
       if (this.text(block.type) !== 'tool_result') continue;
-      const name = toolNames.get(this.text(block.tool_use_id)) ?? 'tool';
+      const toolUseId = this.text(block.tool_use_id);
+      if (toolNames.isWallet(toolUseId)) continue;
+      const name = toolNames.nameOf(toolUseId) ?? 'tool';
       if (this.isWalletTool(name)) continue;
       parts.push(`[tool result ${ name }] ${ this.clip(this.plainText(block.content), this.limits.maxToolResultChars) }`);
       lastTool = name;

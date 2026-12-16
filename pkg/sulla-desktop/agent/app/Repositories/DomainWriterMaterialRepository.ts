@@ -36,9 +36,10 @@ export interface WriterMaterialMessage {
  * Read-only access to the material the domain memory writers review: the
  * sources a finished thread wrote to, and the persisted messages after a
  * writer's bookmark. Tab threads are read from conversation_messages exactly
- * as before. A job thread (sub-agent, manager, worker) has a header with no
- * conversation_messages; its work lives in agent_transcript_messages, so it
- * is read from its transcript instead. Never writes.
+ * as before. A job thread (sub-agent, manager, worker) has no tab header (at
+ * most a placeholder with no conversation_messages); its work lives in
+ * agent_transcript_messages, so it is read from its transcript instead.
+ * Never writes.
  */
 export class DomainWriterMaterialRepository {
   constructor(
@@ -49,20 +50,28 @@ export class DomainWriterMaterialRepository {
   /**
    * Live chat headers linked to a thread id: the header itself, a header whose
    * thread_id is the thread, or a tab linked to it as its backend thread.
-   * When none of them holds any conversation_messages, the thread's transcript
-   * is its one source (none when it has no transcript material either).
+   *
+   * The transcript is read only for a job thread: one with no tab header
+   * (no header at all, as for spawn-agent-* or container thread ids, or only
+   * thread-placeholder headers holding no conversation_messages). A tab
+   * thread is always read from its headers, even before its messages are
+   * persisted (it then has no material yet and is postponed), so it is never
+   * reviewed under two bookmark keys.
    */
   async conversationsForThread(threadId: string): Promise<WriterConversationRef[]> {
-    const rows = await this.database.query<{ id: string; agent_id: string | null; has_messages: boolean }>(`
+    const rows = await this.database.query<{ id: string; agent_id: string | null; has_messages: boolean; is_tab: boolean }>(`
       SELECT h.id, NULLIF(BTRIM(h.thread_state->'thread'->>'agentId'), '') AS agent_id,
-             EXISTS (SELECT 1 FROM conversation_messages cm WHERE cm.conversation_id = h.id AND cm.deleted_at IS NULL) AS has_messages
+             EXISTS (SELECT 1 FROM conversation_messages cm WHERE cm.conversation_id = h.id AND cm.deleted_at IS NULL) AS has_messages,
+             -- A placeholder is what a job thread gets (resolveOrCreateHeader); any other live header is a tab.
+             -- Read through to_jsonb so a schema without the source column reads as a tab.
+             (to_jsonb(h)->>'source') IS DISTINCT FROM 'thread-placeholder' AS is_tab
         FROM conversation_history h
        WHERE h.deleted_at IS NULL
          AND (h.id = $1 OR h.thread_id = $1 OR h.thread_state->'thread'->>'backendThreadId' = $1)
        ORDER BY h.id`, [threadId]);
 
     const headers: WriterConversationRef[] = rows.map(row => ({ conversationId: String(row.id), agentId: row.agent_id ?? null, source: 'conversation' }));
-    if (rows.some(row => row.has_messages === true)) return headers;
+    if (rows.some(row => row.has_messages === true || row.is_tab === true)) return headers;
 
     const transcript = await this.transcripts.sourceForThread(threadId);
     if (!transcript) return headers;

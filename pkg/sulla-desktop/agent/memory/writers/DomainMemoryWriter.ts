@@ -5,6 +5,7 @@
 import { TurnFinishedMemoryNotifier } from '../writerInbox/TurnFinishedMemoryNotifier';
 import type { MemoryDomain } from '../writerInbox/MemoryDomainCatalog';
 import type { MemoryWriterInboxBatch, MemoryWriterInboxService } from '../writerInbox/MemoryWriterInboxService';
+import type { ClaimedInboxThread } from '../../app/Repositories/MemoryWriterInboxRepository';
 import type { DomainWriterMaterialFormatter } from './DomainWriterMaterialFormatter';
 import type { DomainWriterSession } from './DomainWriterSession';
 import { MemoryEngineWriterGate } from './DomainWriterRuntimeAdapters';
@@ -22,8 +23,12 @@ export interface DomainMemoryWriterOptions {
   maxBackoffMs: number;
   /** First delay before a thread with no readable material (or a failed read) is offered again; doubles per attempt. */
   noMaterialBackoffMs: number;
-  /** Longest such delay. The thread is never acked unreviewed; a new turn on it clears the delay. */
+  /** Longest such delay. A new turn on the thread clears the delay. */
   noMaterialMaxBackoffMs: number;
+  /** Postpones for no material (since the thread's last notify) after which it is abandoned, logged and counted. */
+  noMaterialMaxPostpones: number;
+  /** Age since the thread's first notify after which a thread that still has no material is abandoned. */
+  noMaterialMaxAgeMs: number;
 }
 
 export const DEFAULT_DOMAIN_MEMORY_WRITER_OPTIONS: Readonly<DomainMemoryWriterOptions> = Object.freeze({
@@ -32,6 +37,8 @@ export const DEFAULT_DOMAIN_MEMORY_WRITER_OPTIONS: Readonly<DomainMemoryWriterOp
   maxBackoffMs:        10 * 60_000,
   noMaterialBackoffMs:    60_000,
   noMaterialMaxBackoffMs: 6 * 60 * 60_000,
+  noMaterialMaxPostpones: 20,
+  noMaterialMaxAgeMs:     7 * 24 * 60 * 60_000,
 });
 
 /**
@@ -69,6 +76,8 @@ export interface DomainMemoryWriterStats {
   caughtUp: number;
   /** Times a thread with no readable material yet was handed back with backoff instead of acked. */
   awaitingMaterial: number;
+  /** Threads given up on after noMaterialMaxPostpones postpones or noMaterialMaxAgeMs with no material (logged as abandoned_no_material). */
+  abandonedNoMaterial: number;
   /** Times reading a thread's material or bookmark failed; the thread was handed back with backoff. */
   readFailures: number;
   /** Ranges whose last write attempt was refused; handed back instead of bookmarked. */
@@ -88,8 +97,11 @@ export interface DomainMemoryWriterStats {
  * worker) from their transcript in agent_transcript_messages. A thread whose
  * material was all reviewed earlier is deferred once (new messages may not be
  * persisted yet) and then acked. A thread with no readable material at all,
- * or whose material could not be read, is never acked: it is handed back
- * with a growing delay and logged, until material appears.
+ * or whose material could not be read, is handed back with a growing delay
+ * and logged, until material appears. Postpones never use up the failure
+ * budget. A thread that still has no material after noMaterialMaxPostpones
+ * postpones or noMaterialMaxAgeMs is abandoned explicitly: logged as
+ * abandoned_no_material with its thread id and counted, never silently.
  *
  * Failures are per thread: a thread whose review fails (provider error, no
  * reply, run timeout) is handed back alone and retried after backoff, while
@@ -119,7 +131,7 @@ export class DomainMemoryWriter {
   private retryTimer: unknown = null;
   private consecutiveFailures = 0;
   private activeRun: AbortController | null = null;
-  private readonly counters = { batches: 0, ranges: 0, failures: 0, parked: 0, caughtUp: 0, awaitingMaterial: 0, readFailures: 0, failedWrites: 0 };
+  private readonly counters = { batches: 0, ranges: 0, failures: 0, parked: 0, caughtUp: 0, awaitingMaterial: 0, abandonedNoMaterial: 0, readFailures: 0, failedWrites: 0 };
 
   constructor(
     readonly domain: MemoryDomain,
@@ -228,6 +240,7 @@ export class DomainMemoryWriter {
       let reviewedThreads = 0;
       let caughtUp = 0;
       let awaiting = 0;
+      let abandoned = 0;
       let parked = 0;
       let firstError: unknown = null;
       for (const thread of batch.threads) {
@@ -243,14 +256,21 @@ export class DomainMemoryWriter {
             caughtUp++;
             this.counters.caughtUp++;
             this.logger.info(this.event('thread_caught_up', { batchId: batch.batchId, threadId: thread.threadId, attempts: thread.attempts }));
+          } else if (review.kind === 'no_material' && this.shouldAbandon(thread)) {
+            // Left claimed, so the ack removes it; never silent: logged with the thread id and counted.
+            abandoned++;
+            this.counters.abandonedNoMaterial++;
+            this.logger.warn(this.event('abandoned_no_material', {
+              batchId: batch.batchId, threadId: thread.threadId, postpones: this.postpones(thread), firstNotifiedAt: thread.firstNotifiedAt.toISOString(),
+            }));
           } else if (review.kind === 'no_material') {
-            // Never acked unreviewed: handed back with a growing delay until its material can be read.
+            // Handed back with a growing delay until its material can be read (or it is abandoned above).
             awaiting++;
             this.counters.awaitingMaterial++;
-            const delayMs = this.noMaterialDelay(thread.attempts);
+            const delayMs = this.noMaterialDelay(thread);
             this.postponeLater(postponed, delayMs, thread.threadId);
             this.logger.warn(this.event('thread_awaiting_material', {
-              batchId: batch.batchId, threadId: thread.threadId, attempts: thread.attempts, retryInMs: delayMs,
+              batchId: batch.batchId, threadId: thread.threadId, attempts: thread.attempts, postpones: this.postpones(thread), retryInMs: delayMs,
             }));
           }
         } catch (error) {
@@ -261,7 +281,7 @@ export class DomainMemoryWriter {
           if (error instanceof WriterMaterialReadError) {
             // A read failure is not the thread's fault: retry with backoff, never park it.
             this.counters.readFailures++;
-            const delayMs = this.noMaterialDelay(thread.attempts);
+            const delayMs = this.noMaterialDelay(thread);
             this.postponeLater(postponed, delayMs, thread.threadId);
             this.logger.warn(this.event('thread_material_read_failed', {
               batchId: batch.batchId, threadId: thread.threadId, attempts: thread.attempts, step: error.step, error: error.causeName, retryInMs: delayMs,
@@ -289,7 +309,7 @@ export class DomainMemoryWriter {
       const acked = await this.inbox.ack(batch.batchId);
       this.logger.info(this.event('batch_done', {
         batchId: batch.batchId, threads: batch.threads.length, reviewed: reviewedThreads, deferred: idle.length,
-        caughtUp, awaitingMaterial: awaiting, parked, handedBack: handBack.length, completed: acked.completed, requeued: acked.requeued,
+        caughtUp, awaitingMaterial: awaiting, abandonedNoMaterial: abandoned, parked, handedBack: handBack.length, completed: acked.completed, requeued: acked.requeued,
       }));
       if (firstError !== null) {
         this.fail(batch.batchId, firstError);
@@ -372,9 +392,22 @@ export class DomainMemoryWriter {
     }
   }
 
-  /** Delay before a thread with no readable material is offered again: doubles per claim, capped. */
-  private noMaterialDelay(attempts: number): number {
-    const exponent = Math.max(0, Math.min(30, Math.floor(attempts) - 1));
+  /** Postpones since the thread's last notify (failures are not counted). */
+  private postpones(thread: ClaimedInboxThread): number {
+    const count = Number(thread.postponeCount ?? 0);
+
+    return Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+  }
+
+  /** A thread with still no material after noMaterialMaxPostpones postpones, or noMaterialMaxAgeMs since its first notify. */
+  private shouldAbandon(thread: ClaimedInboxThread): boolean {
+    return this.postpones(thread) >= this.options.noMaterialMaxPostpones
+      || this.now() - thread.firstNotifiedAt.getTime() >= this.options.noMaterialMaxAgeMs;
+  }
+
+  /** Delay before a thread with no readable material is offered again: doubles per postpone, capped. */
+  private noMaterialDelay(thread: ClaimedInboxThread): number {
+    const exponent = Math.max(0, Math.min(30, this.postpones(thread)));
 
     return Math.min(this.options.noMaterialMaxBackoffMs, this.options.noMaterialBackoffMs * 2 ** exponent);
   }

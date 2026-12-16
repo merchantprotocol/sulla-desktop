@@ -65,27 +65,35 @@ export class DomainMemoryToolResponder {
     raw: MultiDomainObservationRawInput,
     domainOf: ObservationDomainLookup,
     work: () => Promise<MultiDomainObservationWriteResult>,
+    executionThreadId: string | null = null,
   ): Promise<ToolResponse> {
     const conversationId = this.text(raw.source_conversation_id);
-    const threadId = this.text(raw.source_thread_id);
+    const writerThreadId = this.text(executionThreadId);
+    const threadId = writerThreadId ?? this.text(raw.source_thread_id);
     try {
       const result = await work();
-      await this.report({ action, domain: result?.record?.domain ?? this.text(raw.domain), conversationId, ok: true, code: null }, threadId);
+      await this.report({ action, domain: result?.record?.domain ?? this.text(raw.domain), conversationId, ok: true, code: null, writerThreadId }, threadId);
       return this.ok(result);
     } catch (err: any) {
       const domain = this.text(raw.domain) ?? await this.lookupDomain(raw.observation_id, domainOf);
-      await this.report({ action, domain, conversationId, ok: false, code: this.code(err) }, threadId);
+      await this.report({ action, domain, conversationId, ok: false, code: this.code(err), writerThreadId }, threadId);
       return this.refusal(action, err);
     }
   }
 
-  /** A write refused by the tool's input schema before it ran: reported like any other refused write. */
-  async reportRejectedInput(action: string, rawInput: unknown, domainOf: ObservationDomainLookup): Promise<void> {
+  /**
+   * A write refused by the tool's input schema before it ran: reported like
+   * any other refused write. executionThreadId is the thread the call ran in
+   * (execution context, not tool args), so a writer's refused call is
+   * attributed to its run even when its arguments were unusable.
+   */
+  async reportRejectedInput(action: string, rawInput: unknown, domainOf: ObservationDomainLookup, executionThreadId: string | null = null): Promise<void> {
     const raw = this.object(rawInput);
+    const writerThreadId = this.text(executionThreadId);
     const domain = this.text(raw.domain) ?? await this.lookupDomain(raw.observation_id, domainOf);
     await this.report({
-      action, domain, conversationId: this.text(raw.source_conversation_id), ok: false, code: 'invalid_tool_input',
-    }, this.text(raw.source_thread_id));
+      action, domain, conversationId: this.text(raw.source_conversation_id), ok: false, code: 'invalid_tool_input', writerThreadId,
+    }, writerThreadId ?? this.text(raw.source_thread_id));
   }
 
   private object(value: unknown): MultiDomainObservationRawInput {
