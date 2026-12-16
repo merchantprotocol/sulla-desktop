@@ -92,6 +92,9 @@ export class ProviderCliLaunchFence {
     delay:      new ProviderCliAbortableDelay(),
   };
 
+  /** Safety cap on attempts within one deadline (a zero or synchronous delay cannot spin). */
+  static readonly MAX_ATTEMPTS = 50;
+
   private readonly timing: ProviderCliLaunchFenceTiming;
 
   constructor(
@@ -109,8 +112,8 @@ export class ProviderCliLaunchFence {
     const stop = signal ? AbortSignal.any([deadline.signal, signal]) : deadline.signal;
     let detail = 'aborted';
     try {
-      for (let attempt = 0; attempt <= this.timing.delays.length; attempt++) {
-        if (stop.aborted) break;
+      // Retries continue (at the last delay) only until the deadline or the launch aborts.
+      for (let attempt = 0; !stop.aborted && attempt < ProviderCliLaunchFence.MAX_ATTEMPTS; attempt++) {
         const outcome = await this.attempt(stop);
         if (outcome.kind === 'leased') {
           const lease = outcome.lease;
@@ -123,7 +126,8 @@ export class ProviderCliLaunchFence {
         detail = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
         // Only a held exclusive lease clears by itself soon; anything else fails fast.
         if (!this.isExclusiveHeld(outcome.error)) break;
-        if (attempt < this.timing.delays.length) await this.timing.delay.wait(this.timing.delays[attempt], stop);
+        const delays = this.timing.delays;
+        await this.timing.delay.wait(delays.length ? delays[Math.min(attempt, delays.length - 1)] : 0, stop);
         if (stop.aborted) detail = deadline.signal.aborted ? `no lease within ${ this.timing.deadlineMs } ms` : 'launch aborted';
       }
     } finally {

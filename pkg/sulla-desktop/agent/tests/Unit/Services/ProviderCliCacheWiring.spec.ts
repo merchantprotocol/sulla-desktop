@@ -158,32 +158,78 @@ describe('provider CLI launch fence', () => {
     const leases = new MemoryLeases();
     const { ownership } = cacheWith(parkedJob, undefined, leases);
     const prune = await leases.tryAcquireExclusive();
-    const sleep = vi.fn(async() => { await prune!.release() });
-    const fence = new ProviderCliLaunchFence(async() => ownership, { warn: vi.fn() }, [5, 5], sleep);
+    const wait = vi.fn(async() => { await prune!.release() });
+    const fence = new ProviderCliLaunchFence(async() => ownership, { warn: vi.fn() }, { delays: [5, 5], delay: { wait } });
 
     const admission = await fence.admit(1);
 
     expect(admission.leased).toBe(true);
-    expect(sleep).toHaveBeenCalledOnce();
+    expect(wait).toHaveBeenCalledOnce();
     expect(leases.shared).toBe(1);
-    await admission.release();
-    expect(leases.shared).toBe(0);
+    admission.release();
+    await vi.waitFor(() => expect(leases.shared).toBe(0));
   });
 
-  // Story: A launch never fails because of the CLI cache lease
-  // Asked: 2026-12-15 · Source: hourly storage sweep review S2
-  // Catches: a stuck lease (or offline lease storage) failing every agent launch
-  it('launches without the lease after bounded retries and warns', async() => {
+  // Story: A launch never waits on a database outage
+  // Asked: 2026-12-15 · Source: PR #3987 review M1
+  // Catches: every launch retrying a dead database for ~63 s (each attempt up to ~115 s in pool checkout)
+  it('fails fast and launches unfenced on any error other than a held exclusive lease', async() => {
+    // risk: availability — launch stall during a database outage
     const warn = vi.fn();
-    const fence = new ProviderCliLaunchFence(async() => { throw new Error('lease storage offline') }, { warn }, [1, 1], async() => undefined);
+    const acquire = vi.fn(async() => { throw new Error('lease storage offline') });
+    const wait = vi.fn(async() => undefined);
+    const fence = new ProviderCliLaunchFence(acquire, { warn }, { delays: [1, 1], delay: { wait } });
+
     const admission = await fence.admit(2);
+
     expect(admission.leased).toBe(false);
+    expect(acquire).toHaveBeenCalledOnce();
+    expect(wait).not.toHaveBeenCalled();
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('lease storage offline'));
 
     const ownership = vi.fn();
     const noPins = await new ProviderCliLaunchFence(ownership, { warn }).admit(0);
     expect(noPins.leased).toBe(false);
     expect(ownership).not.toHaveBeenCalled();
+  });
+
+  // Story: A hung database cannot hold a launch past the fence deadline
+  // Asked: 2026-12-15 · Source: PR #3987 review M1
+  // Catches: one acquisition stuck in pool checkout (~115 s) delaying the launch, and a late lease never being released
+  it('gives up at the deadline on a hung acquisition and releases the lease if it arrives later', async() => {
+    // risk: availability — launch stall; lease leak blocking pruning
+    let grant!: (lease: { cancel(): Promise<void> }) => void;
+    const cancel = vi.fn(async() => undefined);
+    const ownership = async() => ({ acquireUseLease: () => new Promise(resolve => { grant = resolve as typeof grant }) }) as never;
+    const fence = new ProviderCliLaunchFence(ownership, { warn: vi.fn() }, { deadlineMs: 40 });
+
+    const startedAt = Date.now();
+    const admission = await fence.admit(1);
+
+    expect(admission.leased).toBe(false);
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+    grant({ cancel });
+    await vi.waitFor(() => expect(cancel).toHaveBeenCalledOnce());
+  });
+
+  // Story: Cancelling a launch stops its wait for the CLI cache lease
+  // Asked: 2026-12-15 · Source: PR #3987 review M1
+  // Catches: retry sleeps that ignore launchSignal
+  it('stops waiting as soon as the launch is aborted', async() => {
+    // risk: availability — a cancelled launch keeps a slot busy
+    const leases = new MemoryLeases();
+    const { ownership } = cacheWith(parkedJob, undefined, leases);
+    await leases.tryAcquireExclusive();
+    const launch = new AbortController();
+    const fence = new ProviderCliLaunchFence(async() => ownership, { warn: vi.fn() }, { deadlineMs: 60_000, delays: [60_000] });
+
+    const startedAt = Date.now();
+    const pending = fence.admit(1, launch.signal);
+    setTimeout(() => launch.abort(), 20);
+    const admission = await pending;
+
+    expect(admission.leased).toBe(false);
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
   });
 
   // Story: A version held by a launch or recovery is owned until it is released
