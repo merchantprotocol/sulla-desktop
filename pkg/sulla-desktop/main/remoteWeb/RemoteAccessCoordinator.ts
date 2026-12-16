@@ -153,6 +153,7 @@ export class RemoteAccessCoordinator {
     const cfg = this.auth.getConfig();
     const localPort = this.server.getPort() ?? cfg.localPort;
 
+    this.hidePairing();
     await this.server.stop().catch(() => undefined);
     this.lastTailscale = await this.tailscale.disableServe(cfg.httpsPort, localPort);
     this.auth.setTailscaleContext(this.lastTailscale.dnsName, this.lastTailscale.tailscaleUserLogin);
