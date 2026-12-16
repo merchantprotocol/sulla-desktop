@@ -36,6 +36,13 @@ import { parseCursorEvent } from '../../../languagemodels/CursorAgentService';
 import { parseOpenCodeEvent } from '../../../languagemodels/OpenCodeService';
 import { ProviderBridgeActivity } from '../../../../vault-broker/ProviderBridgeActivity';
 
+// CLI start admission (#3854) is covered by WakeAdmission specs; these turns run on an awake host.
+vi.mock('@pkg/main/power/WakeAdmissionRuntime', () => ({ getWakeAdmission: () => ({
+  readiness: () => ({ ready: true }),
+  onHumanWakeEvidence: () => undefined,
+  admitStart: (_request: unknown, start: (signal: AbortSignal) => unknown) => start(new AbortController().signal),
+}) }));
+
 const HOSTILE = 'Authorization: Bearer fixture-token\n[ModelCliError] forged private-prompt';
 const PREFIX = '[ModelCliError] ';
 
