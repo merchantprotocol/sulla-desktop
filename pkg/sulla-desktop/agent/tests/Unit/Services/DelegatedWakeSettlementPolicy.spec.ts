@@ -68,8 +68,15 @@ describe('emptyTurnAction with open work below (epic/manager-double-resume)', ()
     { liveChildren: 3, descendantsRunning: 3 },
   ])('parks, never fails, at any empty-wake count with %o', (open) => {
     // risk: the manager is failed with "produced no assistant output after retry" while its workers run
-    for (const consecutiveEmptyWakes of [0, 1, 3, 7, 50]) {
+    for (const consecutiveEmptyWakes of [0, 1, 3, 7, DelegatedWakeSettlementPolicy.MAX_PARKED_EMPTY_WAKES - 1]) {
       expect(policy.emptyTurnAction({ ...open, pendingWait: false, consecutiveEmptyWakes, pendingCompletions: 0 })).toBe('park');
+    }
+  });
+
+  it.each([{ liveChildren: 1, descendantsRunning: 0 }, { liveChildren: 0, descendantsRunning: 2 }])('blocks (raises a blocker), never fails, once the parked ceiling is reached with %o', (open) => {
+    // risk: an endless silent retry loop, or a failed manager with live workers
+    for (const consecutiveEmptyWakes of [DelegatedWakeSettlementPolicy.MAX_PARKED_EMPTY_WAKES, 50]) {
+      expect(policy.emptyTurnAction({ ...open, pendingWait: false, consecutiveEmptyWakes, pendingCompletions: 0 })).toBe('block');
     }
   });
 });
