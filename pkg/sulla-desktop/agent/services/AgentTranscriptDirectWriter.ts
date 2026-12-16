@@ -57,7 +57,8 @@ class RecentThreadSet {
  * Writes every agent transcript event straight to Postgres, with no loss.
  *
  * Path of one event (all per thread, strictly in order):
- * 1. `accept()` (synchronous, on the agent's call): wallet seal, media
+ * 1. `accept()` (synchronous, on the agent's call): wallet seal (with every
+ *    wallet call id from earlier runs already loaded), media
  *    omission, prompt-once dedup, serialize, hash. Nothing else; the agent
  *    never waits on disk or Postgres.
  * 2. Write-ahead: the rows are appended to the thread's spool file with one
@@ -86,7 +87,13 @@ export class AgentTranscriptDirectWriter {
   private static readonly maxRetryDelayMs = 30_000;
 
   private readonly lanes = new Map<string, AgentTranscriptLane>();
-  /** Threads whose persisted wallet call ids were merged in this run. */
+  /**
+   * Threads whose Postgres-saved wallet call ids were merged in this run. The
+   * seal does not depend on this: its shared registry already holds the ids
+   * saved locally by earlier runs before the first event is encoded. This
+   * adds ids that exist only in Postgres (saved by the legacy importer, or
+   * before the local registry existed).
+   */
   private readonly walletRestored = new RecentThreadSet(5000);
   /** Threads whose earlier rows were already linked to their agent_job_tasks row in this run. */
   private readonly jobTaskLinked = new RecentThreadSet(5000);
