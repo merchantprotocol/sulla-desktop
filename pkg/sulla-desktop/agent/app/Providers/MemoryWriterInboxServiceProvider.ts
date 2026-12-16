@@ -4,7 +4,6 @@
 
 import { postgresClient } from '../../database/PostgresClient';
 import { MultiDomainObservationBookmarkRepository } from '../../database/repositories/MultiDomainObservationBookmarkRepository';
-import { memoryEngineSetting } from '../../memory/MemoryEngineSetting';
 import { MemoryWriterInboxService } from '../../memory/writerInbox/MemoryWriterInboxService';
 import { MemoryWriterInboxWakeHub } from '../../memory/writerInbox/MemoryWriterInboxWakeHub';
 import { TurnFinishedMemoryNotifier } from '../../memory/writerInbox/TurnFinishedMemoryNotifier';
@@ -18,7 +17,7 @@ import { DomainWriterMaterialFormatter } from '../../memory/writers/DomainWriter
 import { DomainWriterSession } from '../../memory/writers/DomainWriterSession';
 import { DomainMemoryWriteLedger } from '../../memory/writers/DomainMemoryWriteLedger';
 import {
-  GraphRegistryDomainWriterRunner, MemoryEngineWriterGate, NodeWriterTimers, ProviderSessionStoreDropper, ThreadTokenUsageProbe,
+  AlwaysEnabledWriterGate, GraphRegistryDomainWriterRunner, NodeWriterTimers, ProviderSessionStoreDropper, ThreadTokenUsageProbe,
 } from '../../memory/writers/DomainWriterRuntimeAdapters';
 import type { WriterLogger } from '../../memory/writers/DomainWriterContracts';
 import { MemoryWriterRunner } from '../../memory/writers/MemoryWriterRunner';
@@ -80,7 +79,6 @@ export class MemoryWriterInboxServiceProvider {
       new AgentDefinitionObservationLookup(),
       metadata => resolveAgentIdentity(metadata as Parameters<typeof resolveAgentIdentity>[0]),
       this.logger(),
-      async() => (await memoryEngineSetting.resolve()).multiDomainActive,
     );
 
     return this.turnNotifier;
@@ -99,7 +97,7 @@ export class MemoryWriterInboxServiceProvider {
     const formatter = new DomainWriterMaterialFormatter();
     const timers = new NodeWriterTimers();
     const logger = this.logger();
-    const gate = new MemoryEngineWriterGate();
+    const gate = new AlwaysEnabledWriterGate();
     this.writerRunner = new MemoryWriterRunner(inbox, (domain: MemoryDomain, bootEpoch: number) => new DomainMemoryWriter(
       domain,
       new DomainWriterSession(domain, bootEpoch, usage, sessions, {}, Date.now, logger),
@@ -112,12 +110,8 @@ export class MemoryWriterInboxServiceProvider {
     return this.writerRunner;
   }
 
-  /** App start: start the eight writers once. Never per conversation. Skipped when memoryEngine is 'v7'. */
+  /** App start: start the eight writers once. Never per conversation. */
   async startWriters(): Promise<void> {
-    if (!(await memoryEngineSetting.resolve()).multiDomainActive) {
-      this.logger().info('[MemoryWriterInbox] memoryEngine is v7: the eight domain writers stay stopped');
-      return;
-    }
     await this.runner().start();
   }
 
