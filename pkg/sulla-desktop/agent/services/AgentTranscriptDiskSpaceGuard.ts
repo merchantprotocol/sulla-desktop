@@ -171,7 +171,7 @@ export class AgentTranscriptDiskSpaceGuard {
 
     if (freeBytes < this.policy.diskFloorBytes) {
       if (!this.emergencyPressureActive) {
-        this.logger.warn(`[AgentTranscriptStorage] Low measured VM Postgres volume space (${ this.toMiB(freeBytes) } MiB free); transcript rows are not aged out; inserts pause only below the critical floor.`);
+        this.logger.warn(`[AgentTranscriptStorage] Low measured VM Postgres volume space (${ this.toMiB(freeBytes) } MiB free); the transcript trim keeps only 3 days of history until space recovers; inserts pause only below the critical floor.`);
       }
       this.emergencyPressureActive = true;
       this.cachedMode = 'emergency';
