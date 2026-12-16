@@ -4,8 +4,10 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
+import { GuestDataDiskPressureSource } from '../../../main/vmStorageRetention/GuestDataDiskPressureSource';
 import { VmStorageMaintenanceSettings } from '../../../main/vmStorageRetention/VmStorageMaintenanceSettings';
 import { VmStoragePressurePolicy, type VmStoragePressureDiskReading } from '../../../main/vmStorageRetention/VmStoragePressurePolicy';
+import type { VmStorageRetentionPassRequest } from '../../../main/vmStorageRetention/VmStorageRetentionRunner';
 import { VmStorageRetentionScheduler, type VmStorageRetentionTimers } from '../../../main/vmStorageRetention/VmStorageRetentionScheduler';
 import { VmStorageMaintenanceDisabledError } from '../../../main/vmStorageRetention/VmStorageRetentionTypes';
 
@@ -206,4 +208,57 @@ it('denies real work when the master is off, permits dry-run, and fails closed w
   guardReadFails = true;
   await expect(scheduler.runNow({ dryRun: false })).rejects.toThrow('synthetic unreadable master');
   await scheduler.stop();
+});
+
+// Story: Jonathon's VM disk at 80/90/95% makes the one existing maintenance timer run sooner, measured from the real VM data disk
+// Asked: 2026-12-15 · Source: hourly storage sweep acceptance S7 / epic #3893
+// Catches: production scheduler built without a disk source (tiers never escalate), or an unreadable disk inventing a healthy reading
+describe('measured VM data-disk pressure drives the single maintenance timer', () => {
+  const dfOutput = (usedKiB: number, availableKiB: number) => [
+    'Filesystem     1024-blocks      Used Available Capacity Mounted on',
+    `/dev/vdb ${ usedKiB + availableKiB } ${ usedKiB } ${ availableKiB } ${ Math.round(usedKiB / (usedKiB + availableKiB) * 100) }% /mnt/data`,
+  ].join('\n');
+  const KiBPerGiB = 1024 * 1024;
+
+  it('reads the data disk through the guest and reports unknown when df fails or is malformed', async() => {
+    const run = vi.fn(async() => dfOutput(96 * KiBPerGiB, 4 * KiBPerGiB));
+    const source = new GuestDataDiskPressureSource({ run }, () => 7_000);
+    await expect(source.read()).resolves.toEqual({ status: 'measured', totalBytes: 100 * GiB, freeBytes: 4 * GiB, observedAtMs: 7_000 });
+    expect(run).toHaveBeenCalledWith(['df', '-P', '-k', '/mnt/data'], expect.objectContaining({ timeoutMs: expect.any(Number) }));
+
+    run.mockRejectedValueOnce(new Error('synthetic guest unavailable'));
+    await expect(source.read()).resolves.toMatchObject({ status: 'unknown', totalBytes: null, freeBytes: null });
+    run.mockResolvedValueOnce('not df output');
+    await expect(source.read()).resolves.toMatchObject({ status: 'unknown', totalBytes: null, freeBytes: null });
+  });
+
+  const nextArmAfterOnePass = async(usedKiB: number, availableKiB: number) => {
+    const timers = new FakeTimers();
+    const runner = { runPass: vi.fn(async(_settings: VmStorageMaintenanceSettings, _request: VmStorageRetentionPassRequest) => result) };
+    const configured = settings({ pressureSampleIntervalSeconds: 59 * 60 });
+    const source = new GuestDataDiskPressureSource({ run: async() => dfOutput(usedKiB, availableKiB) }, () => 1_000);
+    const scheduler = new VmStorageRetentionScheduler(runner, { read: async() => configured, onChange: () => vi.fn() },
+      logger, 0, 60 * 60_000, timers, 0, 1, () => 1_000, source);
+    await scheduler.start();
+    timers.take();
+    await scheduler.runScheduled();
+    const live = timers.pending.filter(timer => !timer.cancelled);
+    await scheduler.stop();
+    return { live, runner };
+  };
+
+  it('escalates the existing timer to the 95% tier cadence and hands the tier to the pass', async() => {
+    const { live, runner } = await nextArmAfterOnePass(96 * KiBPerGiB, 4 * KiBPerGiB);
+    expect(runner.runPass).toHaveBeenCalledTimes(1);
+    expect(runner.runPass.mock.calls[0][1].pressure).toMatchObject({ status: 'measured', tier: 'tier95' });
+    expect(live).toHaveLength(1);
+    expect(live[0].milliseconds).toBe(15 * 60_000);
+  });
+
+  it('keeps the hourly cadence when the data disk is healthy', async() => {
+    const { live, runner } = await nextArmAfterOnePass(40 * KiBPerGiB, 60 * KiBPerGiB);
+    expect(runner.runPass.mock.calls[0][1].pressure).toMatchObject({ status: 'measured', tier: 'normal' });
+    expect(live).toHaveLength(1);
+    expect(live[0].milliseconds).toBeGreaterThanOrEqual(59 * 60_000);
+  });
 });
