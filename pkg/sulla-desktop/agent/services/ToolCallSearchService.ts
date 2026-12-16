@@ -375,6 +375,7 @@ export class ToolCallSearchService {
       },
       {
         threadIds: chat.map(row => row.threadId),
+        callIds:   chat.map(row => this.transcriptIdOfChat(row.callId)).filter((id): id is string => Boolean(id)),
         from:      chatTimes.length ? new Date(Math.min(...chatTimes) - window) : undefined,
         to:        chatTimes.length ? new Date(Math.max(...chatTimes) + window) : undefined,
       },
@@ -403,7 +404,11 @@ export class ToolCallSearchService {
       ...companions.filter(row => row.kind === 'chat_twin').map(row => ({ threadId: row.threadId, toolName: row.toolName, argsText: row.argsText, at: row.at })),
       ...calls.filter(row => row.shape === 'tool_call').map(row => ({ threadId: row.threadId, toolName: row.toolName, argsText: row.argsText, at: row.at })),
     ];
-    const hasTranscriptTwin = (row: ToolCallRow) => twins.some(twin => twin.threadId === row.threadId
+    const transcriptIds = new Set([
+      ...companions.filter(row => row.kind === 'chat_twin' && row.callId).map(row => row.callId),
+      ...calls.filter(row => row.shape === 'tool_call' && row.callId).map(row => row.callId as string),
+    ]);
+    const hasTranscriptTwin = (row: ToolCallRow) => transcriptIds.has(this.transcriptIdOfChat(row.callId) ?? '\u0000') || twins.some(twin => twin.threadId === row.threadId
       && (twin.toolName ?? '').toLowerCase() === (row.toolName ?? '').toLowerCase()
       && Math.abs(Date.parse(twin.at ?? '') - Date.parse(row.at ?? '')) <= this.options.chatTwinWindowMs
       && (!twin.argsText || !row.argsText || this.sameArgs(twin.argsText, row.argsText)));
@@ -540,6 +545,12 @@ export class ToolCallSearchService {
       return Object.fromEntries(Object.keys(record).sort().map(key => [key, this.sortedKeys(record[key])]));
     }
     return value;
+  }
+
+  /** Chat tab tool rows store the transcript's call id with a `tool_` prefix. */
+  private transcriptIdOfChat(callId: string | null): string | null {
+    if (!callId) return null;
+    return callId.startsWith('tool_') ? callId.slice('tool_'.length) : callId;
   }
 
   /** The id form ProviderToolTranscriptSink appends to scoped tool_call ids. */

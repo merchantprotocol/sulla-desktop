@@ -164,8 +164,8 @@ export const DEFAULT_TOOL_CALL_SEARCH_LIMITS: ToolCallSearchLimits = Object.free
   fetchRows:                120,
   argsChars:                4_000,
   resultChars:              2_000,
-  messageScanRows:          6_000,
-  messageScanConversations: 300,
+  messageScanRows:          2_000,
+  messageScanConversations: 150,
   maxThreads:               200,
   maxDescendants:           2_000,
   maxDepth:                 8,
@@ -427,24 +427,26 @@ export class ToolCallSearchRepository {
    * Follow-up facts for candidate calls. For cli/llm fallback calls: the
    * canonical tool_call rows that already record them (CLI providers log each
    * finished call as a tool_call row with a scoped id ending in `-<raw id>`)
-   * and Claude tool_result blocks. For chat rows: transcript tool_call rows in
-   * the same thread near the same time (chat UI rows carry a UI id, not the
-   * model's call id, so they are matched by tool name, arguments and time).
+   * and Claude tool_result blocks. For chat rows: transcript tool_call rows
+   * near the same time, in the same thread or carrying the chat row's call id
+   * (chat tab tool rows store `tool_<transcript call id>` under a different
+   * thread id; older rows are matched by tool name, arguments and time).
    */
   async findCompanions(
     fallback: { threadIds: readonly string[]; callIds: readonly string[]; scopedSuffixes: readonly string[]; since?: Date },
-    chat: { threadIds: readonly string[]; from?: Date; to?: Date },
+    chat: { threadIds: readonly string[]; callIds?: readonly string[]; from?: Date; to?: Date },
     timeoutMs?: number,
   ): Promise<ToolCallCompanionRow[]> {
     const fallbackThreads = this.idSet(fallback.threadIds);
     const chatThreads = this.idSet(chat.threadIds);
-    if (fallbackThreads.length === 0 && chatThreads.length === 0) return [];
+    if (fallbackThreads.length === 0 && chatThreads.length === 0 && !(chat.callIds?.length)) return [];
     const p = new SqlParameterList();
     const threadParam = p.add(fallbackThreads);
     const idParam = p.add(this.idSet(fallback.callIds, 1_000));
     const suffixParam = p.add(fallback.scopedSuffixes.slice(0, 1_000).map(suffix => `%-${ this.escapeLike(suffix) }`));
     const since = p.add((fallback.since ?? new Date(0)).toISOString());
     const chatThreadParam = p.add(chatThreads);
+    const chatIdParam = p.add(this.idSet(chat.callIds ?? [], 1_000));
     const chatFrom = p.add((chat.from ?? new Date(0)).toISOString());
     const chatTo = p.add((chat.to ?? new Date()).toISOString());
     const resultCap = p.add(this.limits.resultChars);
@@ -478,8 +480,9 @@ export class ToolCallSearchRepository {
       (SELECT 'chat_twin'::text, thread_id, raw_event->>'toolCallId', raw_event->>'toolName', left((raw_event->'args')::text, ${ argsCap }::int),
               COALESCE(event_at, ingested_at), NULL::text, 0, NULL::boolean
        FROM agent_transcript_messages
-       WHERE thread_id = ANY(${ chatThreadParam }::text[]) AND event_type = 'tool_call'
+       WHERE event_type = 'tool_call'
          AND COALESCE(event_at, ingested_at) BETWEEN ${ chatFrom }::timestamptz AND ${ chatTo }::timestamptz
+         AND (thread_id = ANY(${ chatThreadParam }::text[]) OR raw_event->>'toolCallId' = ANY(${ chatIdParam }::text[]))
        LIMIT ${ cap }::int)
     `, p.values, timeoutMs);
     return rows.map(row => ({
@@ -497,9 +500,12 @@ export class ToolCallSearchRepository {
 
   /**
    * Messages (not tool calls) containing any of `scope.messageTerms`, newest
-   * first, from the newest `messageScanRows` transcript messages and the
-   * newest `messageScanConversations` chat conversations. Each row reports
-   * which terms it contains so callers can rank by matched-term count.
+   * first. When every term has three or more characters the candidates come
+   * from the trigram indexes on message content (migration 0192), capped at
+   * `messageScanRows`; a shorter term can't use them, so the search then reads
+   * only the newest `messageScanRows` transcript messages and the newest
+   * `messageScanConversations` chat conversations. Each row reports which
+   * terms it contains so callers can rank by matched-term count.
    */
   async searchMessages(scope: ToolCallSearchScope, walletPattern: string, options: { snippetRadius?: number; timeoutMs?: number } = {}): Promise<MessageSearchPage> {
     const terms = scope.messageTerms ?? [];
@@ -513,20 +519,24 @@ export class ToolCallSearchRepository {
     const conversationScope = this.chatConversationScope(scope, p);
     const messageWindow = this.chatMessageWindow(scope, p);
     const scanRows = p.add(this.limits.messageScanRows);
-    const scanConversations = p.add(this.limits.messageScanConversations);
+    const indexed = terms.every(term => term.length >= 3);
+    const scanConversations = indexed ? '' : p.add(this.limits.messageScanConversations);
+    const transcriptAny = indexed ? `AND (${ terms.map(term => this.termMatch(term, p, "(raw_event->>'content')")).join(' OR ') })` : '';
+    const chatAny = indexed ? `AND (${ terms.map(term => this.termMatch(term, p, 'm.content')).join(' OR ') })` : '';
     const transcriptMatch = this.termMatches(terms, p, 'r.content');
     const chatMatch = this.termMatches(terms, p, 'r.content');
-    const rows = await this.read<{
-      source: 'transcript' | 'chat' | null; thread_id: string; conversation_id: string | null; role: string | null;
-      at: Date | string | null; matched: number[] | null; snippet: string | null; transcript_scanned: number | string; chat_scanned: number | string;
-    }>(`
-      WITH transcript_scan AS (
-        SELECT thread_id, role, COALESCE(event_at, ingested_at) AS at, id, raw_event->>'content' AS content
-        FROM agent_transcript_messages
-        WHERE event_type = 'message' ${ transcriptScope }
-        ORDER BY COALESCE(event_at, ingested_at) DESC, id DESC
+    const chatSource = indexed
+      ? `
+      chat_messages AS (
+        SELECT m.conversation_id, COALESCE(ch.thread_id, m.conversation_id) AS thread_id, m.role, m.created_at AS at, m.seq, m.content
+        FROM conversation_messages m
+        JOIN conversation_history ch ON ch.id = m.conversation_id
+        WHERE m.deleted_at IS NULL AND m.tool_name IS NULL ${ chatAny } ${ messageWindow }
+          AND ch.deleted_at IS NULL ${ conversationScope }
+        ORDER BY m.created_at DESC, m.seq DESC
         LIMIT ${ scanRows }::int
-      ),
+      )`
+      : `
       chat_scan AS (
         SELECT ch.id, ch.thread_id
         FROM conversation_history ch
@@ -543,9 +553,21 @@ export class ToolCallSearchRepository {
           ORDER BY m.created_at DESC, m.seq DESC
           LIMIT 200
         ) m
-      )
+      )`;
+    const rows = await this.read<{
+      source: 'transcript' | 'chat' | null; thread_id: string; conversation_id: string | null; role: string | null;
+      at: Date | string | null; matched: number[] | null; snippet: string | null; transcript_scanned: number | string; chat_scanned: number | string;
+    }>(`
+      WITH transcript_scan AS (
+        SELECT thread_id, role, COALESCE(event_at, ingested_at) AS at, id, raw_event->>'content' AS content
+        FROM agent_transcript_messages
+        WHERE event_type = 'message' ${ transcriptAny } ${ transcriptScope }
+        ORDER BY COALESCE(event_at, ingested_at) DESC, id DESC
+        LIMIT ${ scanRows }::int
+      ),${ chatSource }
       SELECT u.*, s.*
-      FROM (SELECT (SELECT count(*) FROM transcript_scan)::int AS transcript_scanned, (SELECT count(*) FROM chat_scan)::int AS chat_scanned) s
+      FROM (SELECT (SELECT count(*) FROM transcript_scan)::int AS transcript_scanned,
+                   (SELECT count(*) FROM ${ indexed ? 'chat_messages' : 'chat_scan' })::int AS chat_scanned) s
       LEFT JOIN (
         (SELECT 'transcript'::text AS source, r.thread_id, NULL::text AS conversation_id, r.role, r.at, x.matched,
                 substr(r.content, GREATEST(1, strpos(lower(r.content), ${ first }) - ${ radius }::int), ${ radius }::int * 2) AS snippet
@@ -571,7 +593,7 @@ export class ToolCallSearchRepository {
     return {
       capped,
       scanCapped: Number(stats?.transcript_scanned ?? 0) >= this.limits.messageScanRows
-        || Number(stats?.chat_scanned ?? 0) >= this.limits.messageScanConversations,
+        || Number(stats?.chat_scanned ?? 0) >= (indexed ? this.limits.messageScanRows : this.limits.messageScanConversations),
       rows: matched.map(row => ({
         source:         row.source as 'transcript' | 'chat',
         threadId:       row.thread_id,
