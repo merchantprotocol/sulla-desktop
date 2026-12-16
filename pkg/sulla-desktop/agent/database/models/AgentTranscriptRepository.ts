@@ -403,8 +403,12 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
   }
 
   async pruneOldest(input: { retentionAgeDays: 3 | 7; limit: number; reconcileLiveBytes?: boolean }): Promise<{ deletedRows: number; deletedBytes: number }> {
+    const reconcile = input.reconcileLiveBytes ?? true;
     return this.database.transaction(async(client: PoolClient) => {
-      await this.lockTranscriptPruner(client);
+      // Only a full reconcile needs writers paused; a plain age trim shares the
+      // writers' lock and only deletes committed rows older than the window.
+      if (reconcile) await this.lockTranscriptPruner(client);
+      else await this.lockTranscriptWriter(client);
       const storageState = await client.query<{ live_bytes: string; live_rows: string }>(`
         SELECT live_bytes::text AS live_bytes, live_rows::text AS live_rows
         FROM agent_transcript_storage_state WHERE singleton_id = 1
@@ -412,7 +416,7 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
       const storedState = storageState.rows[0];
       let liveBytes = storedState?.live_bytes ?? null;
       let liveRows = storedState?.live_rows ?? null;
-      if ((input.reconcileLiveBytes ?? true) && storedState) {
+      if (reconcile && storedState) {
         const actualTotals = await client.query<{ live_bytes: string; live_rows: string }>(`
           SELECT COALESCE(sum(storage_bytes), 0)::text AS live_bytes,
                  count(*)::text AS live_rows
@@ -429,12 +433,23 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
           WHERE COALESCE(event_at, ingested_at) < now() - ($1::integer * interval '1 day')
           ORDER BY COALESCE(event_at, ingested_at), id
           LIMIT $2
+          -- Skip rows a writer holds (job link update) so the trim never waits on or deadlocks with inserts.
+          FOR UPDATE SKIP LOCKED
         )
         RETURNING storage_bytes::text AS storage_bytes
       `, [input.retentionAgeDays, input.limit]);
       const deletedRows = rows.rowCount ?? rows.rows.length;
       const deletedBytes = rows.rows.reduce((sum, row) => sum + Number(row.storage_bytes), 0);
-      if (liveBytes !== null && liveRows !== null) {
+      if (!reconcile && storedState) {
+        // Relative decrement: concurrent writers' increments are never overwritten.
+        await client.query(`
+          UPDATE agent_transcript_storage_state
+          SET live_bytes = GREATEST(0::bigint, live_bytes - $1::bigint),
+              live_rows = GREATEST(0::bigint, live_rows - $2::bigint),
+              updated_at = now()
+          WHERE singleton_id = 1
+        `, [deletedBytes, deletedRows]);
+      } else if (liveBytes !== null && liveRows !== null) {
         // Apply this bounded decrement (or the reconciled total minus deletes)
         // only after the ordered delete has completed; this is the first and
         // only singleton-row lock in the prune transaction.
