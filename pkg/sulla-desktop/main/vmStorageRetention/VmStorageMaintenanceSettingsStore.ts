@@ -19,7 +19,13 @@ export type VmStorageSettingsChangeListener = (settings: VmStorageMaintenanceSet
 
 /** Reads, validates, writes and announces storage maintenance settings. */
 export class VmStorageMaintenanceSettingsStore {
-  private static readonly AGENT_CONTAINER_RETENTION_MIGRATION_MARKER = 'storage.dockerPrune.agentContainerRetentionMigratedTo1h';
+  /**
+   * New marker so installs that already ran the earlier 1 h migration
+   * (storage.dockerPrune.agentContainerRetentionMigratedTo1h) also move to 24 h.
+   */
+  private static readonly AGENT_CONTAINER_RETENTION_MIGRATION_MARKER = 'storage.dockerPrune.agentContainerRetentionMigratedTo24h';
+  /** Retention values only ever written as defaults (1 h by the earlier migration, 2 h by the epic's first default). */
+  private static readonly SUPERSEDED_RETENTION_DEFAULT_HOURS: ReadonlySet<number> = new Set([1, 2]);
 
   private readonly listeners = new Set<VmStorageSettingsChangeListener>();
   private updateSerial: Promise<unknown> = Promise.resolve();
@@ -79,7 +85,9 @@ export class VmStorageMaintenanceSettingsStore {
       const retentionKey = VM_STORAGE_MAINTENANCE_SETTING_KEYS.agentContainerRetentionHours;
       const stored = await this.backend.get(retentionKey, VM_STORAGE_MAINTENANCE_DEFAULTS.agentContainerRetentionHours);
       const hours = typeof stored === 'number' ? stored : typeof stored === 'string' && stored.trim() !== '' ? Number(stored) : Number.NaN;
-      if (hours === 24 || hours === 2) await this.backend.set(retentionKey, 1, 'number');
+      if (VmStorageMaintenanceSettingsStore.SUPERSEDED_RETENTION_DEFAULT_HOURS.has(hours)) {
+        await this.backend.set(retentionKey, VM_STORAGE_MAINTENANCE_DEFAULTS.agentContainerRetentionHours, 'number');
+      }
 
       await this.backend.set(VmStorageMaintenanceSettingsStore.AGENT_CONTAINER_RETENTION_MIGRATION_MARKER, true, 'boolean');
     } catch {

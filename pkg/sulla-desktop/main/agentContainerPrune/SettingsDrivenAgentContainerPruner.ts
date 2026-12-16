@@ -25,7 +25,7 @@ interface AgentContainerPruneSettingsView {
  * settings can't be read, the last successfully read settings are reused; with
  * none read yet the pass is a dry run (deletion fails closed).
  * When pruning is turned off, the pass runs as a dry run so nothing is removed.
- * The C7 lifecycle settings (parked/finished/stopped timers, low disk) ride on
+ * The C7 lifecycle settings (one 24 h idle retention, low disk) ride on
  * the same read; storage.agentLifecycle.enabled=false keeps the legacy timer.
  */
 export class SettingsDrivenAgentContainerPruner implements ScheduledAgentContainerPruner {
@@ -48,7 +48,7 @@ export class SettingsDrivenAgentContainerPruner implements ScheduledAgentContain
       return pruner.runManualPass({ dryRun: true });
     }
     const retentionMs = this.retentionOverridden ? this.defaultRetentionMs : settings.retentionMs;
-    const pruner = this.prunerFor(retentionMs, settings.lifecycle && { ...settings.lifecycle, finishedRetentionMs: retentionMs });
+    const pruner = this.prunerFor(retentionMs, settings.lifecycle && { ...settings.lifecycle, idleRetentionMs: retentionMs });
     if (!settings.enabled) {
       this.logger.info('Agent-container pruning is turned off in storage settings; running a dry pass only.');
       return pruner.runManualPass({ dryRun: true });

@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import type { AgentWorkspaceRemovalGatePort } from '@pkg/agent/services/AgentWorkspaceRestoreTypes';
+import type { AgentWorkspaceRemovalGatePort } from '@pkg/agent/services/AgentContainerWakeTypes';
 
 /** Who holds a persistence hash right now; used only for logging and skip reasons. */
 export type AgentWorkspaceGateHolder = 'removal' | 'launch';
@@ -11,11 +11,12 @@ export type AgentWorkspaceGateAttempt<T> = { ran: true; value: T } | { ran: fals
 
 /**
  * One main-process async gate per persistence hash. The prune pass holds it
- * across save -> verify -> record -> docker rm; the launcher (Story C) holds it
- * across find/resume/restore. A wake that arrives during a removal waits for it
- * to finish; a removal that finds a launch in progress skips that container.
- * Satisfies Story C's AgentWorkspaceRemovalGatePort (the holder argument is
- * optional and defaults to 'launch', which is what C's callers are).
+ * across re-check -> docker rm (and the workspace sweep across re-check ->
+ * rename); the launcher holds it from inventory through container start. A
+ * launch that arrives during a removal waits for it to finish; a removal that
+ * finds a launch in progress (or queued) skips that container. Satisfies the
+ * launcher's AgentWorkspaceRemovalGatePort (the holder argument is optional
+ * and defaults to 'launch', which is what the launcher is).
  */
 export class AgentWorkspaceRemovalGate implements AgentWorkspaceRemovalGatePort {
   private readonly tails = new Map<string, Promise<void>>();

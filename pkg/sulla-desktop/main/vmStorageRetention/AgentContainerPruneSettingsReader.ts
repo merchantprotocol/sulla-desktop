@@ -11,7 +11,7 @@ export interface AgentContainerPruneSettingsView {
   enabled: boolean;
   /** storage.dockerPrune.agentContainerRetentionHours in ms. */
   retentionMs: number;
-  /** C2/C4/C5/C6 save-then-remove timers (storage.agentLifecycle.* and storage.lowDisk.*). */
+  /** C2'/C4' idle-removal settings (storage.agentLifecycle.*, the retention hours and storage.lowDisk.*). */
   lifecycle: AgentContainerLifecycleSettings;
 }
 
@@ -31,9 +31,7 @@ export class AgentContainerPruneSettingsReader {
       retentionMs: settings.agentContainerRetentionMs,
       lifecycle:   {
         enabled:                 settings.agentLifecycleEnabled,
-        parkedSaveAfterMs:       settings.parkedSaveAfterMs,
-        finishedRetentionMs:     settings.agentContainerRetentionMs,
-        stoppedRemoveMs:         settings.stoppedRemoveMs,
+        idleRetentionMs:         settings.agentContainerRetentionMs,
         lowDiskTriggerFreeBytes: settings.lowDiskTriggerFreeBytes,
         lowDiskTargetFreeBytes:  settings.lowDiskTargetFreeBytes,
       },

@@ -74,28 +74,24 @@ export class ApplicationServiceRegistrations implements LifecycleRegistrationPro
       },
     );
 
-    // Agent container lifecycle (container-shrink epic): the launcher's wake/close
-    // path shares the prune pass's per-hash removal gate and saved-workspace
-    // records (C3), and runs the deps before-stop hook (C2/C4). Bound before the
-    // pruner and idle reclaim start so every pass and launch see one gate.
+    // Agent container lifecycle (container-shrink epic): the launcher's launch/close
+    // path shares the prune pass's per-hash removal gate, and runs the deps
+    // before-stop hook (C1/C2). Bound before the pruner and idle reclaim start so
+    // every pass and launch see one gate.
     lifecycle.registerOnce('agent-workspace-lifecycle-bindings', ['database-manager'],
       async() => {
-        const [{ agentWorkspaceRestoreBindings }, { AgentWorkspaceRemovalGateRegistry }, { AgentWorkspaceSaveRecordStore, AGENT_WORKSPACE_SAVE_RECORD_DIRECTORY }, { AgentDependencyReclaimRegistry }, path, { app }] = await Promise.all([
-          import('@pkg/agent/services/AgentWorkspaceRestorePorts'),
+        const [{ agentContainerWakeBindings }, { AgentWorkspaceRemovalGateRegistry }, { AgentDependencyReclaimRegistry }] = await Promise.all([
+          import('@pkg/agent/services/AgentContainerWakeBindings'),
           import('@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate'),
-          import('@pkg/main/agentContainerLifecycle/AgentWorkspaceSaveRecordStore'),
           import('@pkg/main/agentContainerLifecycle/AgentDependencyReclaimRuntimeFactory'),
-          import('node:path'),
-          import('electron'),
         ]);
-        agentWorkspaceRestoreBindings.useRemovalGate(AgentWorkspaceRemovalGateRegistry.shared());
-        agentWorkspaceRestoreBindings.useLookup(new AgentWorkspaceSaveRecordStore(path.join(app.getPath('userData'), AGENT_WORKSPACE_SAVE_RECORD_DIRECTORY)));
-        agentWorkspaceRestoreBindings.useBeforeStopHook(AgentDependencyReclaimRegistry.beforeStopHook());
+        agentContainerWakeBindings.useRemovalGate(AgentWorkspaceRemovalGateRegistry.shared());
+        agentContainerWakeBindings.useBeforeStopHook(AgentDependencyReclaimRegistry.beforeStopHook());
         console.log('[Background] Agent workspace lifecycle bindings ready');
       },
       async() => {
-        const { agentWorkspaceRestoreBindings } = await import('@pkg/agent/services/AgentWorkspaceRestorePorts');
-        agentWorkspaceRestoreBindings.useBeforeStopHook(undefined);
+        const { agentContainerWakeBindings } = await import('@pkg/agent/services/AgentContainerWakeBindings');
+        agentContainerWakeBindings.useBeforeStopHook(undefined);
       },
     );
 

@@ -2,10 +2,10 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import type { SavedWorkspaceLookup } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceSaveTypes';
-import { AgentWorkspaceRemovalGateRegistry, type AgentWorkspaceRemovalGate } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
+import { AgentWorkspaceRemovalGateRegistry } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
 
 import { AGENT_PERSISTENCE_KIND_LABEL } from './AgentContainerInventory';
+import { AgentContainerRemover } from './AgentContainerRemover';
 import { AGENT_WORKSPACE_REMOVE_BATCH_LIMIT } from './GuestConversationWorkspaceRemover';
 
 import type { AgentWorkspaceContainerReferencePort } from './AgentContainerInventory';
@@ -22,8 +22,7 @@ import type {
   AgentWorkspaceSweepReceipt,
   RemovedAgentWorkspace,
 } from './AgentContainerPruneTypes';
-import type { AgentContainerRemovalOutcome } from './AgentContainerLifecycleTypes';
-import type { AgentWorkspaceGitStateReporter, AgentWorkspaceGitStateSaveProof } from './AgentWorkspaceGitStateReporter';
+import type { AgentWorkspaceGitStateReporter } from './AgentWorkspaceGitStateReporter';
 import type { AgentWorkspaceDelegatedEvidence, AgentWorkspaceOwnership, AgentWorkspaceOwnershipResolver } from './AgentWorkspaceOwnershipResolver';
 import type { AgentWorkspaceRetentionPolicy } from './AgentWorkspaceRetentionPolicy';
 import type { AgentWorkspaceDirectoryPort } from './GuestConversationWorkspaceRemover';
@@ -36,10 +35,8 @@ export interface AgentWorkspaceSweeperDependencies {
   owners: Pick<AgentWorkspaceOwnershipResolver, 'resolve'>;
   policy: Pick<AgentWorkspaceRetentionPolicy, 'assess'>;
   reporter: AgentWorkspaceGitStateReporter;
-  savedWorkspaceRecords?: Pick<SavedWorkspaceLookup, 'find'>;
-  /** Receipt evidence is diagnostic only; durable save records are the only prior-pass proof. */
-  gitStateProof?: Pick<AgentWorkspaceGitStateSaveProof, 'evaluate'>;
-  removalGate?: Pick<AgentWorkspaceRemovalGate, 'hasWaiter' | 'tryRunExclusive'>;
+  /** The single gated remover (shared with the container pass); defaults to one on the shared gate. */
+  remover?: Pick<AgentContainerRemover, 'removeWorkspace'>;
   logger: AgentContainerPruneLogger;
   now?: () => number;
   maxRemovalsPerPass?: number;
@@ -65,8 +62,6 @@ interface PlannedRemoval {
   decision: AgentWorkspaceRetentionDecision & { notModifiedAfterMs: number };
 }
 
-type VerifiedContainerRemoval = Extract<AgentContainerRemovalOutcome, { status: 'removed' }>;
-
 /**
  * One sweep of conversation-workspace directories inside a single-flight prune pass. Containers
  * pruned in this pass only contribute evidence while the container loop runs; one batched sweep
@@ -79,10 +74,9 @@ export class AgentWorkspaceSweepPass {
   private readonly now: () => number;
   private readonly maxRemovals: number;
   private readonly timeBudgetMs: number;
-  private readonly removalGate: Pick<AgentWorkspaceRemovalGate, 'hasWaiter' | 'tryRunExclusive'>;
+  private readonly remover: Pick<AgentContainerRemover, 'removeWorkspace'>;
   private readonly ignoredContainerIds = new Set<string>();
   private readonly delegatedEvidence = new Map<string, AgentWorkspaceDelegatedEvidence>();
-  private readonly verifiedSaveTimes = new Map<string, number>();
   private readonly removed: RemovedAgentWorkspace[] = [];
   private readonly planned: RemovedAgentWorkspace[] = [];
   private readonly skippedCounts: Record<string, number> = {};
@@ -99,7 +93,7 @@ export class AgentWorkspaceSweepPass {
     this.now = dependencies.now ?? Date.now;
     this.maxRemovals = Math.min(dependencies.maxRemovalsPerPass ?? AGENT_WORKSPACE_REMOVE_BATCH_LIMIT, AGENT_WORKSPACE_REMOVE_BATCH_LIMIT);
     this.timeBudgetMs = dependencies.timeBudgetMs ?? AGENT_WORKSPACE_SWEEP_TIME_BUDGET_MS;
-    this.removalGate = dependencies.removalGate ?? AgentWorkspaceRemovalGateRegistry.shared();
+    this.remover = dependencies.remover ?? new AgentContainerRemover({ gate: AgentWorkspaceRemovalGateRegistry.shared(), logger: dependencies.logger });
   }
 
   /**
@@ -122,13 +116,8 @@ export class AgentWorkspaceSweepPass {
     if (report.verdict !== 'clean') this.warnings.push(report.message);
   }
 
-  /**
-   * Records a pruned container's identity (its labels die with it) for the batched sweep.
-   * A successful save-then-remove outcome proves the workspace may be deleted this pass. A
-   * durable save record from an earlier pass also proves it, but only when it covers the latest
-   * workspace modification. Git-state receipts are diagnostic only; a Docker removal alone is not proof.
-   */
-  async sweepPrunedContainer(container: AgentContainerInventoryItem, verifiedRemoval?: VerifiedContainerRemoval): Promise<void> {
+  /** Records a pruned container's identity (its labels die with it) for the batched sweep. */
+  async sweepPrunedContainer(container: AgentContainerInventoryItem): Promise<void> {
     const jobId = this.delegatedJobId(container);
     const hash = container.persistenceHash ?? null;
     if (!jobId || !hash) return;
@@ -139,7 +128,6 @@ export class AgentWorkspaceSweepPass {
       ...(taskText !== undefined && /^\d+$/.test(taskText) ? { taskIndex: Number(taskText) } : {}),
       ...(persistenceKind ? { persistenceKind } : {}),
     });
-    if (verifiedRemoval?.status === 'removed') this.verifiedSaveTimes.set(hash, verifiedRemoval.savedAtMs);
     // A dry run plans as if the planned container removal had happened.
     if (this.options.dryRun) this.ignoredContainerIds.add(container.id);
   }
@@ -191,9 +179,7 @@ export class AgentWorkspaceSweepPass {
           }
           continue;
         }
-        const proofTimeMs = await this.verifiedSaveProofTime(listing);
-        if (proofTimeMs === undefined) continue;
-        candidates.push({ listing, decision: { ...decision, notModifiedAfterMs: Math.min(decision.notModifiedAfterMs, proofTimeMs) } });
+        candidates.push({ listing, decision: { ...decision, notModifiedAfterMs: decision.notModifiedAfterMs } });
       }
       candidates.sort((left, right) => (left.listing.newestShallowMtimeMs ?? 0) - (right.listing.newestShallowMtimeMs ?? 0));
 
@@ -228,23 +214,11 @@ export class AgentWorkspaceSweepPass {
         this.increment('time-budget-exhausted');
         continue;
       }
-      if (this.removalGate.hasWaiter(hash)) {
-        this.increment('workspace-removal-waiter-pending');
-        this.dependencies.logger.info(`Kept agent workspace ${ hash }: workspace launch or wake is waiting for removal gate`);
-        continue;
-      }
 
-      const attempt = await this.removalGate.tryRunExclusive(hash, async() => {
-        // A launch can queue after tryRunExclusive reserves this hash but before its callback runs.
-        if (this.removalGate.hasWaiter(hash)) {
-          this.increment('workspace-removal-waiter-pending');
-          this.dependencies.logger.info(`Kept agent workspace ${ hash }: workspace launch or wake is waiting for removal gate`);
-          return;
-        }
-
-        // Keep ownership validation, guest deep-mtime validation and the final rename inside the
-        // same per-hash critical section as wake/launch. Guest removal rechecks the waiter state
-        // after its deep scan, immediately before the rename phase starts.
+      // Ownership validation, the guest deep-mtime validation and the final rename all run inside
+      // the same per-hash critical section as launch/wake. The guest re-checks `stillWanted` (no
+      // launch queued on the hash) after its deep scan, immediately before the rename.
+      const attempt = await this.remover.removeWorkspace(hash, async stillWanted => {
         const [confirmed] = await this.recheckOwners([candidate]);
         if (!confirmed) return;
 
@@ -259,7 +233,7 @@ export class AgentWorkspaceSweepPass {
           hash,
           notModifiedAfterMs: candidate.decision.notModifiedAfterMs,
         };
-        const [result] = await this.dependencies.directories.remove([request], remainingMs, () => !this.removalGate.hasWaiter(hash));
+        const [result] = await this.dependencies.directories.remove([request], remainingMs, stillWanted);
         if (!result?.removed) {
           const reason = result?.skippedReason ?? 'not-returned';
           this.increment(`guest-${ reason.split(':')[0] }`);
@@ -269,12 +243,11 @@ export class AgentWorkspaceSweepPass {
         const record = this.record(candidate, result.bytes, report.verdict);
         this.removed.push(record);
         this.dependencies.logger.info(`Removed agent workspace ${ record.hash } job=${ record.jobId ?? 'unknown' } task=${ record.taskIndex ?? 'unknown' } bytes=${ record.bytes } gitState=${ record.gitState }`);
-      }, 'removal');
+      });
 
       if (!attempt.ran) {
-        const reason = this.removalGate.hasWaiter(hash) ? 'workspace-removal-waiter-pending' : 'workspace-removal-gate-held';
-        this.increment(reason);
-        this.dependencies.logger.info(`Kept agent workspace ${ hash }: ${ reason }`);
+        this.increment(attempt.reason);
+        this.dependencies.logger.info(`Kept agent workspace ${ hash }: ${ attempt.reason }`);
       }
     }
   }
@@ -286,66 +259,6 @@ export class AgentWorkspaceSweepPass {
       gitStates:         new Map<string, AgentWorkspaceGitState | null>(listings.map(listing => [listing.hash, listing.gitState])),
       delegatedEvidence: this.delegatedEvidence,
     });
-  }
-
-  /**
-   * Same-pass save/remove is the fast path; otherwise a durable save record must cover current data.
-   * Without one, git-state receipts are evaluated for diagnostics only and cannot prove deletion is
-   * safe. The scan is shallow; only the guest's final deep-mtime and no-reference checks authorize
-   * removing data after a durable save record.
-   * Ownership and container references were already checked by the policy and are re-checked
-   * before removal. A kept workspace logs exactly one line.
-   */
-  private async verifiedSaveProofTime(listing: AgentWorkspaceDirectoryListing): Promise<number | undefined> {
-    const samePassSavedAtMs = this.verifiedSaveTimes.get(listing.hash);
-    if (typeof samePassSavedAtMs === 'number' && Number.isFinite(samePassSavedAtMs) && samePassSavedAtMs > 0) return samePassSavedAtMs;
-    if (this.remainingBudgetMs() <= 0) {
-      this.increment('time-budget-exhausted');
-      return undefined;
-    }
-
-    const savedRecord = await this.savedRecordProof(listing);
-    if ('savedAtMs' in savedRecord) return savedRecord.savedAtMs;
-
-    const proof = this.dependencies.gitStateProof;
-    if (!proof) {
-      this.increment(savedRecord.reason);
-      this.dependencies.logger.warn(`Kept agent workspace ${ listing.hash }: ${ savedRecord.message }`);
-      return undefined;
-    }
-
-    const receipt = proof.evaluate(listing, listing.newestShallowContentMtimeMs ?? null);
-    if (receipt.proven) {
-      this.increment('receipt-proof-disabled');
-      this.dependencies.logger.info(`Kept agent workspace ${ listing.hash }: receipt-proof-disabled (${ receipt.message })`);
-      return undefined;
-    }
-    this.increment(savedRecord.reason);
-    this.increment(`git-state-receipt-${ receipt.reason }`);
-    this.dependencies.logger.warn(`Kept agent workspace ${ listing.hash }: ${ savedRecord.message }; ${ receipt.message }`);
-    return undefined;
-  }
-
-  /** Returns the save time only when a durable record covers the newest workspace modification. */
-  private async savedRecordProof(listing: AgentWorkspaceDirectoryListing): Promise<{ savedAtMs: number } | { reason: string; message: string }> {
-    let record: Awaited<ReturnType<SavedWorkspaceLookup['find']>> | undefined;
-    try {
-      record = await this.dependencies.savedWorkspaceRecords?.find(listing.hash);
-    } catch {
-      return { reason: 'saved-record-read-failed', message: 'saved-workspace record could not be read' };
-    }
-    if (!record) return { reason: 'saved-record-missing', message: 'no readable durable saved-workspace record' };
-
-    const savedAtMs = Date.parse(record.savedAt);
-    const newestMtimeMs = listing.newestShallowMtimeMs;
-    if (
-      newestMtimeMs === null || newestMtimeMs <= 0 || !Number.isFinite(newestMtimeMs) ||
-      !Number.isFinite(savedAtMs) || savedAtMs < newestMtimeMs
-    ) {
-      return { reason: 'saved-record-stale', message: 'saved-workspace record predates the newest workspace modification' };
-    }
-
-    return { savedAtMs };
   }
 
   /**
