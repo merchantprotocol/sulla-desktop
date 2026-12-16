@@ -22,6 +22,8 @@ export interface MemoryWriterInboxOptions {
   deferMs: number;
   /** Claims a row may take before defer stops releasing it (1 = no defers). */
   maxAttempts: number;
+  /** Claims a failing thread may take before the writer parks it (acks it unreviewed) so it cannot stall the domain. */
+  maxFailedAttempts: number;
 }
 
 export const DEFAULT_MEMORY_WRITER_INBOX_OPTIONS: Readonly<MemoryWriterInboxOptions> = Object.freeze({
@@ -30,6 +32,7 @@ export const DEFAULT_MEMORY_WRITER_INBOX_OPTIONS: Readonly<MemoryWriterInboxOpti
   reclaimIntervalMs: 60_000,
   deferMs:           15_000,
   maxAttempts:       2,
+  maxFailedAttempts: 5,
 });
 
 export interface MemoryWriterInboxBatch {
@@ -205,6 +208,30 @@ export class MemoryWriterInboxService {
     const batch = this.outstanding.get(batchId);
     this.outstanding.delete(batchId);
     this.log('release', { domain: batch?.domain ?? null, batchId, released });
+    if (batch && released) this.wakeHub.wakeLater(batch.domain, 'requeued', this.settleWakeDelayMs());
+
+    return released;
+  }
+
+  /**
+   * Whether a thread whose review failed may be handed back for another try.
+   * False once it has been claimed maxFailedAttempts times: the writer then
+   * parks it so one poison thread can never stall the whole domain.
+   */
+  canRetryFailure(thread: ClaimedInboxThread): boolean {
+    return thread.attempts < this.options.maxFailedAttempts;
+  }
+
+  /**
+   * Hand specific threads of a batch back without completing them (their
+   * review failed or never ran). Attempts are kept. The rest of the batch
+   * stays claimed for ack.
+   */
+  async releaseThreads(batchId: string, threadIds: readonly string[]): Promise<number> {
+    if (!threadIds.length) return 0;
+    const released = await this.repository.releaseThreads(batchId, threadIds);
+    const batch = this.outstanding.get(batchId);
+    this.log('release_threads', { domain: batch?.domain ?? null, batchId, requested: threadIds.length, released });
     if (batch && released) this.wakeHub.wakeLater(batch.domain, 'requeued', this.settleWakeDelayMs());
 
     return released;

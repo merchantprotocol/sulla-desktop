@@ -121,6 +121,17 @@ export class MemoryWriterInboxRepository {
     return this.releaseBatchRows(batchId, null, 0, false);
   }
 
+  /**
+   * Hand specific claimed threads back (one thread failed; the rest of the
+   * batch is acked). Attempts are kept so a thread that keeps failing can be
+   * parked by the caller. Returns the number of rows released.
+   */
+  async releaseThreads(batchId: string, threadIds: readonly string[]): Promise<number> {
+    if (!threadIds.length) return 0;
+
+    return this.releaseBatchRows(batchId, threadIds, 0, false);
+  }
+
   /** Release claims left by another process (crash/restart) and claims older than the lease. */
   async reclaimStale(currentOwnerId: string, leaseMs: number): Promise<{ domain: MemoryDomain; threadId: string }[]> {
     const rows = await this.database.query<any>(`UPDATE memory_writer_inbox SET

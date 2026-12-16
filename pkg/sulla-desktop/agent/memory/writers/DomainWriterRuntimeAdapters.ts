@@ -4,7 +4,7 @@
 
 import type {
   DomainWriterGraphRunner, DomainWriterRunRequest, DomainWriterRunResult,
-  WriterContextUsageProbe, WriterProviderSessionDropper, WriterTimerPort,
+  WriterContextUsageProbe, WriterEnabledGate, WriterProviderSessionDropper, WriterTimerPort,
 } from './DomainWriterContracts';
 
 /*
@@ -13,27 +13,74 @@ import type {
  * GraphRegistry here would be an import cycle.
  */
 
-/** Runs one writer turn on the subconscious graph with the writer's stable thread id. */
+/**
+ * Runs one writer turn on the subconscious graph with the writer's stable
+ * thread id. Every run has a hard deadline (well below the inbox lease) and
+ * follows the writer's stop signal: either aborts the model call through the
+ * graph's AbortController and rejects, so a hung provider call can never hold
+ * the writer forever. The writer treats the rejection as a failed thread.
+ */
 export class GraphRegistryDomainWriterRunner implements DomainWriterGraphRunner {
-  constructor(private readonly maxIterations = 12) {}
+  static readonly DEFAULT_RUN_TIMEOUT_MS = 8 * 60_000;
+
+  constructor(
+    private readonly maxIterations = 12,
+    private readonly runTimeoutMs = GraphRegistryDomainWriterRunner.DEFAULT_RUN_TIMEOUT_MS,
+    private readonly timers: WriterTimerPort = new NodeWriterTimers(),
+  ) {}
 
   async run(request: DomainWriterRunRequest): Promise<DomainWriterRunResult> {
-    const { GraphRegistry } = await import('../../services/GraphRegistry');
-    const { graph, state } = await GraphRegistry.createDomainMemoryWriter({
-      domain:       request.domain,
-      threadId:     request.threadId,
-      systemPrompt: request.systemPrompt,
-      userMessage:  request.userMessage,
-      tools:        [...request.tools],
+    if (request.signal?.aborted) throw new Error(`memory writer run for ${ request.domain } was stopped`);
+    const abort = new AbortController();
+    let reason = `memory writer run for ${ request.domain } was stopped`;
+    const aborted = new Promise<never>((_resolve, reject) => {
+      abort.signal.addEventListener('abort', () => reject(new Error(reason)), { once: true });
     });
-    const finished = await graph.execute(state, 'subconscious', { maxIterations: this.maxIterations });
-    const metadata = (finished?.metadata ?? state.metadata) as Record<string, unknown>;
-    const messages = (finished?.messages ?? state.messages) as Array<{ role?: string; content?: unknown }>;
+    aborted.catch(() => undefined);
+    const onStop = () => abort.abort();
+    request.signal?.addEventListener('abort', onStop, { once: true });
+    const timer = this.timers.set(() => {
+      reason = `memory writer run for ${ request.domain } timed out after ${ this.runTimeoutMs }ms`;
+      abort.abort();
+    }, this.runTimeoutMs);
 
-    return {
-      completed:         messages.some(message => message?.role === 'assistant' && typeof message.content === 'string' && message.content.trim() !== ''),
-      providerCompacted: typeof metadata.cliCompactedAt === 'number',
-    };
+    try {
+      const { GraphRegistry } = await import('../../services/GraphRegistry');
+      const { graph, state } = await Promise.race([GraphRegistry.createDomainMemoryWriter({
+        domain:       request.domain,
+        threadId:     request.threadId,
+        systemPrompt: request.systemPrompt,
+        userMessage:  request.userMessage,
+        tools:        [...request.tools],
+        abort,
+      }), aborted]);
+      const finished = await Promise.race([graph.execute(state, 'subconscious', { maxIterations: this.maxIterations }), aborted]);
+      // A run that resolved after its abort is not trusted as reviewed.
+      if (abort.signal.aborted) throw new Error(reason);
+      const metadata = (finished?.metadata ?? state.metadata) as Record<string, unknown>;
+      const messages = (finished?.messages ?? state.messages) as Array<{ role?: string; content?: unknown }>;
+
+      return {
+        completed:         messages.some(message => message?.role === 'assistant' && typeof message.content === 'string' && message.content.trim() !== ''),
+        providerCompacted: typeof metadata.cliCompactedAt === 'number',
+      };
+    } finally {
+      this.timers.clear(timer);
+      request.signal?.removeEventListener('abort', onStop);
+    }
+  }
+}
+
+/**
+ * The memoryEngine switch as seen by the writers: false once it is flipped to
+ * 'v7', so running writers stop draining without an app restart. Lazy import
+ * keeps the settings model out of the writer's static import graph.
+ */
+export class MemoryEngineWriterGate implements WriterEnabledGate {
+  async isEnabled(): Promise<boolean> {
+    const { memoryEngineSetting } = await import('../MemoryEngineSetting');
+
+    return (await memoryEngineSetting.resolve()).multiDomainActive;
   }
 }
 
