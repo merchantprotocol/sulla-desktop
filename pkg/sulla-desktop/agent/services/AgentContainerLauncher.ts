@@ -80,6 +80,7 @@ import {
   THREAT_PROXY_PUBLIC_DIR,
 } from '@pkg/backend/threatProxyEgress';
 import { getMCPServerHost } from '@pkg/main/MCPServerHost';
+import { getWakeAdmission } from '@pkg/main/power/WakeAdmissionRuntime';
 import { firstRunTrace } from '@pkg/utils/firstRunTraceSink';
 import { getChatCompletionsServer } from '@pkg/main/chatCompletionsServer';
 import { getDesktopDeviceId } from '@pkg/main/deviceIdentity';
@@ -96,6 +97,7 @@ import paths from '@pkg/utils/paths';
 
 import type { BaseThreadState } from '../nodes/Graph';
 import { ContainerReplyStream, type ContainerReplyTextRouter } from './ContainerReplyStream';
+import { AgentContainerStartAdmission } from './AgentContainerStartAdmission';
 import { StreamSegmentPolicy } from './StreamSegmentPolicy';
 import { hostPort, loopbackOrigin } from '@pkg/utils/instance';
 
@@ -169,6 +171,52 @@ export class AgentLaunchError extends Error {
   constructor(message: string, readonly retryable: boolean, readonly detail = '') {
     super(message);
     this.name = 'AgentLaunchError';
+  }
+}
+
+type AgentContainerMemoryWaitMessage = {
+  type: 'assistant_message';
+  data: {
+    content: string;
+    role: 'assistant';
+    kind: 'thinking' | 'thinking_complete';
+    thread_id: string;
+    timestamp: number;
+    reportingActivity?: 'status';
+  };
+};
+
+interface AgentContainerMemoryWaitBus {
+  send(channel: string, message: unknown): Promise<unknown>;
+}
+
+/** Reuses the launcher's existing typed thinking event for memory-only wait status. */
+class AgentContainerMemoryWaitNotice {
+  private isWaiting = false;
+
+  constructor(private readonly state: BaseThreadState, private readonly bus: AgentContainerMemoryWaitBus) {}
+
+  setWaiting(waiting: boolean): void {
+    if (this.isWaiting === waiting) return;
+    this.isWaiting = waiting;
+
+    const metadata = this.state.metadata as Record<string, unknown>;
+    const channel = (typeof metadata.parentWsChannel === 'string' && metadata.parentWsChannel) || metadata.wsChannel;
+    const threadId = (typeof metadata.parentConversationId === 'string' && metadata.parentConversationId) || metadata.threadId;
+    if (typeof channel !== 'string' || !channel || typeof threadId !== 'string' || !threadId) return;
+
+    const message: AgentContainerMemoryWaitMessage = {
+      type: 'assistant_message',
+      data: {
+        content: waiting ? 'Waiting for memory' : '',
+        role: 'assistant',
+        kind: waiting ? 'thinking' : 'thinking_complete',
+        thread_id: threadId,
+        timestamp: Date.now(),
+        ...(waiting ? { reportingActivity: 'status' } : {}),
+      },
+    };
+    void this.bus.send(channel, message).catch(() => {});
   }
 }
 
@@ -429,7 +477,7 @@ class GuestDockerRuntimeDriver implements ContainerRuntimeDriver {
     return (await guestExec(args)).stdout.trim();
   }
 
-  async start(id: string): Promise<void> { await guestExec(['docker', 'start', id]) }
+  async start(id: string, signal?: AbortSignal): Promise<void> { await guestExec(['docker', 'start', id], undefined, signal) }
   async stop(id: string, timeoutSeconds = 5): Promise<void> {
     await guestExec(['docker', 'stop', '--time', String(Math.max(0, Math.floor(timeoutSeconds))), id]).catch(error => {
       if (!/no such (container|object)|not running/i.test(String(error))) throw error;
@@ -542,11 +590,10 @@ export async function stopAgentContainer(
       if (!runtime.stop) throw new Error('Container runtime does not support stopping retained worker containers');
       await runtime.stop(id, 5);
     } else if (state.Status === 'created') {
-      // A create-success/start-failure still needs FinishedAt for retention;
-      // starting it without attaching sends no prompt, then stop it at once.
-      if (!runtime.stop) throw new Error('Container runtime does not support stopping retained worker containers');
-      await runtime.start(id);
-      await runtime.stop(id, 5);
+      // A created container has never run, and workspace recovery only selects
+      // exited containers. Remove it without booting it; the guest adapter's
+      // non-forced `docker rm` preserves bind workspaces and anonymous volumes.
+      await runtime.remove(id, false);
     }
   } finally {
     liveAgentContainerNames.delete(name);
@@ -1420,6 +1467,10 @@ class LaunchWakeFlowFactory {
 }
 
 export async function createAgentContainerLifecycle(run: AgentContainerLifecycleRun): Promise<AgentContainerLifecycle> {
+  const launchSignal = run.signal ?? run.state.metadata.options?.abort?.signal;
+  const startAdmission = new AgentContainerStartAdmission(getWakeAdmission());
+  const memoryWaitNotice = new AgentContainerMemoryWaitNotice(run.state, getWebSocketClientService());
+  await startAdmission.waitForMemoryReadiness(launchSignal, waiting => memoryWaitNotice.setWaiting(waiting), { kind: run.kind, state: run.state });
   const cliSettings = providerCliContainerSettings(run.providerCliSnapshot);
   const { image, version } = await ensureAgentImage().catch((error) => {
     throw new AgentLaunchError('Sulla is still loading its assistant', true, (error as Error)?.message ?? String(error));
@@ -1429,7 +1480,6 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     throw new AgentLaunchError('Sulla is still starting its tools', true, (error as Error)?.message ?? String(error));
   });
   log.info('[AgentContainer] Host relay ready');
-  const launchSignal = run.signal ?? run.state.metadata.options?.abort?.signal;
   await waitForDiskFloor(launchSignal, message => log.warn(`[AgentContainer] ${ message }`), {
     execGuest: (args, signal) => guestExec(args, undefined, signal).then(result => result.stdout),
   });
@@ -1768,8 +1818,9 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       phase('network', () => connectServiceNetwork(containerName)),
     ]);
     const startWorker = () => phase('start', () => retryIdempotent(async() => {
-      if (retainedContainer) await workspaceRecovery.start(retainedContainer);
-      else await runtime.start(containerId!);
+      await startAdmission.admit(run.kind, run.state, launchSignal, startSignal => runtime.start(
+        retainedContainer ? retainedContainer.id : containerId!, startSignal,
+      ));
       liveAgentContainerNames.add(containerName);
       if (dirs.persistentRoot) {
         gitStateTarget = {
@@ -2065,6 +2116,10 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
 }
 
 export async function runAgentContainer(run: AgentContainerRun): Promise<AgentContainerResult> {
+  const launchSignal = run.signal ?? run.state.metadata.options?.abort?.signal;
+  const startAdmission = new AgentContainerStartAdmission(getWakeAdmission());
+  const memoryWaitNotice = new AgentContainerMemoryWaitNotice(run.state, getWebSocketClientService());
+  await startAdmission.waitForMemoryReadiness(launchSignal, waiting => memoryWaitNotice.setWaiting(waiting));
   const { image, version } = await ensureAgentImage();
   await ensureHostRelay(image);
   const runtime = new GuestDockerRuntimeDriver();
@@ -2201,8 +2256,9 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
     await workspaceSeeder.startWithSeed(
       startedContainerId, workspacePath, identity,
       async() => {
-        if (retainedContainer) await workspaceRecovery.start(retainedContainer);
-        else await runtime.start(startedContainerId);
+        await startAdmission.admit('standalone', run.state, launchSignal, startSignal => runtime.start(
+          retainedContainer ? retainedContainer.id : startedContainerId, startSignal,
+        ));
         liveAgentContainerNames.add(containerName);
       },
       workspaceSeedSource,

@@ -15,6 +15,7 @@ import {
   type ProviderName,
 } from './ProviderExecutionTransport';
 import { BaseLanguageModel, type ChatMessage, type NormalizedResponse, type StreamCallbacks, FinishReason, usageTokenTotal } from './BaseLanguageModel';
+import { ModelCliMemoryWaitActivity, ModelCliStartAdmission } from './ModelCliStartAdmission';
 import { buildRemoteKillCommand, buildRemotePidRecordCommand, newRemotePidFile } from './claudeLaunchCommand';
 import { CliFaultError, isPermanentCliFailure, recoveryMessages, runWithCliFaultRecovery, terminateCliChild, waitForKillHelper } from './cliFaultRecovery';
 import { ConversationLoggerModelCliLifecycleTraceWriter, ModelCliErrorDiagnostics, type ModelCliDiagnosticRun, type ModelCliId, type ModelCliProviderEvidence } from './ModelCliErrorDiagnostics';
@@ -203,6 +204,7 @@ async function recordEngineUsage(providerId: string, usage: any, model: string, 
  */
 export class CliAgentService extends BaseLanguageModel {
   private readonly sessions = new Map<string, string>();
+  private readonly spawnAdmission = new ModelCliStartAdmission();
   protected effort = '';
 
   constructor(
@@ -392,6 +394,8 @@ export class CliAgentService extends BaseLanguageModel {
     let mcpConfigPath: string | null = null;
     let transportContext: Awaited<ReturnType<NonNullable<typeof transport>['context']>> | null = null;
     let proc: childProcess.ChildProcessWithoutNullStreams;
+    const spawnPriority = options.state?.metadata?.isSubAgent === false && messages.at(-1)?.metadata?.source === 'user'
+      ? 'human' : 'automatic';
     const pidFile = newRemotePidFile(`sulla-${ this.spec.id }`);
     try {
       if (useContainerTransport && transport && this.spec.containerProvider && this.spec.containerBinary) {
@@ -418,15 +422,18 @@ export class CliAgentService extends BaseLanguageModel {
           ...toolConfig?.environment,
           ...(this.spec.buildEnv?.(context) ?? {}),
         };
-        proc = transport.spawn({
-          context:         transportContext,
+        proc = await this.spawnAdmission.start(options.signal, spawnPriority, () => transport.spawn({
+          context:         transportContext!,
           providerCommand: {
-            executable: this.spec.containerBinary,
+            executable: this.spec.containerBinary!,
             args:       this.spec.buildArgs(context),
             env:        containerEnv,
-            cwd:        transportContext.workspaceRoot,
+            cwd:        transportContext!.workspaceRoot,
           },
-        });
+        }), () => {
+          options.diagnosticRun?.runtimeExecStarted();
+          try { callbacks.onModelRequestStart?.() } catch { /* renderer unavailable */ }
+        }, new ModelCliMemoryWaitActivity(callbacks.onActivity).onMemoryWaitChange);
       } else {
         if (mcpSession && this.spec.writeMcpConfig) {
           mcpConfigPath = this.spec.writeMcpConfig(mcpSession);
@@ -445,9 +452,12 @@ export class CliAgentService extends BaseLanguageModel {
           return `${ key }=${ shq(value) }`;
         }).join(' ');
         const innerCommand = `${ buildRemotePidRecordCommand(pidFile) }; export ${ envAssignments }; exec ${ args }`;
-        proc = childProcess.spawn(paths.sullaRuntime, ['exec', '--', 'sh', '-c', innerCommand], {
+        proc = await this.spawnAdmission.start(options.signal, spawnPriority, () => childProcess.spawn(paths.sullaRuntime, ['exec', '--', 'sh', '-c', innerCommand], {
           env: { ...process.env, TERM: 'dumb' },
-        });
+        }), () => {
+          options.diagnosticRun?.runtimeExecStarted();
+          try { callbacks.onModelRequestStart?.() } catch { /* renderer unavailable */ }
+        }, new ModelCliMemoryWaitActivity(callbacks.onActivity).onMemoryWaitChange);
       }
     } catch (error) {
       try { mcpSession?.revoke() } catch { /* already revoked */ }
@@ -460,11 +470,6 @@ export class CliAgentService extends BaseLanguageModel {
       }
       throw error;
     }
-    proc.once('spawn', () => {
-      options.diagnosticRun?.runtimeExecStarted();
-      callbacks.onModelRequestStart?.();
-    });
-
     return await new Promise((resolve, reject) => {
       const started = Date.now();
       let stdoutBuffer = '';
