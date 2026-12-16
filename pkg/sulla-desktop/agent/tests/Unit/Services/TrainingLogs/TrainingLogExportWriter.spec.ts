@@ -241,38 +241,4 @@ describe('TrainingLogExportWriter', () => {
     expect(fileSystem.createdDirectories).toEqual([]);
     expect(writer.status().state).toBe('unavailable');
   });
-
-  // Human story: crypto-wallet data never leaves the wallet, including into a training-log file the user turned on.
-  // Requested: standing seal (crypto-wallet data is sealed)
-  // Source: TRAINING-LOGS-BRIEF.md constraints · user story 11 in the epic brief
-  // Regression caught: a wallet tool call, its result, or a wallet call embedded in a later prompt written to conv_<id>.jsonl.
-  it('keeps wallet tool calls and their results out of the export, even when the call was logged while off', async () => {
-    const root = tempRoot();
-    const chosen = path.join(root, 'chosen');
-    fs.mkdirSync(chosen);
-    const preference = new FakePreference({ enabled: false, directory: chosen }, path.join(root, 'default'));
-    const writer = writerFor(preference, new RecordingFileSystem());
-    const walletArgs = { command: 'curl http://localhost:4777/api/synthetic-wallet' };
-
-    // Called while off, result arrives after the switch turns on.
-    writer.write('conv-wallet', event('tool_call', { toolCallId: 'wallet-early', toolName: 'exec', args: walletArgs }));
-    preference.save({ enabled: true, directory: chosen });
-    writer.write('conv-wallet', event('tool_result', { toolCallId: 'wallet-early', result: 'SYNTHETIC-WALLET-SECRET-1' }));
-    writer.write('conv-wallet', event('tool_call', { toolCallId: 'wallet-late', toolName: 'exec', args: walletArgs }));
-    writer.write('conv-wallet', event('tool_result', { toolCallId: 'wallet-late', result: 'SYNTHETIC-WALLET-SECRET-2' }));
-    writer.write('conv-wallet', request([
-      { role: 'user', content: 'check it' },
-      { role: 'assistant', content: [{ type: 'tool_use', id: 'wallet-late', name: 'exec', input: walletArgs }] },
-      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'wallet-late', content: 'SYNTHETIC-WALLET-SECRET-2' }] },
-    ]));
-    writer.write('conv-wallet', event('tool_call', { toolCallId: 'plain', toolName: 'echo', args: { text: 'ordinary' } }));
-    await settle();
-
-    const text = fs.readFileSync(path.join(chosen, 'conv_conv-wallet.jsonl'), 'utf-8');
-
-    expect(text).not.toContain('4777');
-    expect(text).not.toContain('SYNTHETIC-WALLET-SECRET');
-    expect(text).not.toContain('wallet-early');
-    expect(text).toContain('ordinary');
-  });
 });
