@@ -66,8 +66,11 @@ describe('retained worker cleanup', () => {
     expect(runtime.remove).not.toHaveBeenCalled();
   });
 
-  it('starts then stops a created container after startup failure so it has a FinishedAt retention time', async() => {
-    // risk: an unstarted failed launch has no Docker FinishedAt and becomes an unprunable orphan
+  // This branch deliberately changed the contract: cleanup used to start then stop a Created container to give it a
+  // FinishedAt. A Created container may have been refused by mount verification, so it must never be started; the
+  // prune inventory ages a never-started container from its Created time instead (AgentContainerInventory).
+  it('never starts a created container during startup-failure cleanup and leaves it for created-time pruning', async() => {
+    // risk: cleanup starts a container whose mounts were refused, running it with unverified VM storage
     const runtime = {
       inspect: vi.fn().mockResolvedValue({ Id: oldId, State: { Running: false, Status: 'created' } }),
       start: vi.fn().mockResolvedValue(undefined),
@@ -75,8 +78,8 @@ describe('retained worker cleanup', () => {
       remove: vi.fn(),
     } as any;
     await removeAgentContainer(runtime, oldId, spec.name, 'startup-failed', 'unit-test');
-    expect(runtime.start).toHaveBeenCalledExactlyOnceWith(oldId);
-    expect(runtime.stop).toHaveBeenCalledExactlyOnceWith(oldId, 5);
+    expect(runtime.start).not.toHaveBeenCalled();
+    expect(runtime.stop).not.toHaveBeenCalled();
     expect(runtime.remove).not.toHaveBeenCalled();
   });
 

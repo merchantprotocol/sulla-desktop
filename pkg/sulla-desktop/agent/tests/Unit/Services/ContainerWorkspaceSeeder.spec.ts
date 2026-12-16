@@ -112,7 +112,7 @@ describe('ContainerWorkspaceSeeder', () => {
     expect(install?.join(' ')).not.toContain('git clone');
     expect(fixture.events.indexOf('directory-stage')).toBeLessThan(fixture.events.indexOf('start'));
     expect(fixture.events.indexOf('seed-install')).toBeGreaterThan(fixture.events.indexOf('start'));
-    expect(fixture.removedTemporaryDirectories).toEqual(fixture.createdTemporaryDirectories);
+    expect([...fixture.removedTemporaryDirectories].sort()).toEqual([...fixture.createdTemporaryDirectories].sort());
     expect(fixture.removedTemporaryDirectories).toHaveLength(2);
     expect(start).toHaveBeenCalledOnce();
   });
@@ -185,7 +185,7 @@ describe('ContainerWorkspaceSeeder', () => {
     await expect(seeder.startWithSeed('worker-container', '/workspace/job-0', identity, start,
       '/workspace/parent/repo', caller, 'job/one')).rejects.toThrow('bundle copy failed');
 
-    expect(fixture.removedTemporaryDirectories).toEqual(fixture.createdTemporaryDirectories);
+    expect([...fixture.removedTemporaryDirectories].sort()).toEqual([...fixture.createdTemporaryDirectories].sort());
     expect(fixture.removedTemporaryDirectories).toHaveLength(1);
     expect(start).not.toHaveBeenCalled();
   });
@@ -200,7 +200,7 @@ describe('ContainerWorkspaceSeeder', () => {
     await expect(seeder.startWithSeed('worker-container', '/workspace/job-0', identity, start,
       '/workspace/parent/repo', caller, 'job/one')).rejects.toThrow('directory copy failed');
 
-    expect(fixture.removedTemporaryDirectories).toEqual(fixture.createdTemporaryDirectories);
+    expect([...fixture.removedTemporaryDirectories].sort()).toEqual([...fixture.createdTemporaryDirectories].sort());
     expect(fixture.removedTemporaryDirectories).toHaveLength(2);
     expect(start).not.toHaveBeenCalled();
   });
