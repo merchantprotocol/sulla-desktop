@@ -113,10 +113,13 @@ export class FileWriteRoutes {
   /** POST /v1/files/:id/restore, mounted after the Trash routes. */
   registerRestore(app:express.Express):void {
     app.post('/v1/files/:id/restore', async(request:RequestWithIdentity, response, next) => { try {
-      const expected = request.body?.expectedVersionId;
-      if (typeof expected !== 'string' || !UUID.test(expected)) throw new HttpError(428, 'Restore requires the displayed current version');
+      // expectedVersionId is optional. Without it the restore lands on the locked current head as a new
+      // version (parent = that head), so history keeps every prior version. A stale named version still gets 409.
+      const supplied = request.body?.expectedVersionId;
+      if (supplied !== undefined && supplied !== null && (typeof supplied !== 'string' || !UUID.test(supplied))) throw new HttpError(400, 'expectedVersionId must be a version id');
+      const expected:string | undefined = typeof supplied === 'string' ? supplied : undefined;
       const file = await this.access.requireFile(request, request.params.id, 'edit');
-      if (file.current_version_id !== expected) throw new HttpError(409, 'Files changed since you selected the restore version');
+      if (expected !== undefined && file.current_version_id !== expected) throw new HttpError(409, 'Files changed since you selected the restore version');
       const actor = this.access.identity(request);
       const source = await this.restores.liveVersion(await this.access.visibleVersion(request, file, String(request.body.versionId ?? '')), file.id);
       if (!source) throw new HttpError(404, 'version not found');
@@ -124,10 +127,10 @@ export class FileWriteRoutes {
         await lockStoredNamespace(client, file.collection_id, file.path);
         await this.restores.lockFile(client, file.id);
         const current = await this.access.requireFile(request, file.id, 'edit', client);
-        if (current.current_version_id !== expected || current.path !== file.path || current.collection_id !== file.collection_id)
+        if ((expected !== undefined && current.current_version_id !== expected) || current.path !== file.path || current.collection_id !== file.collection_id)
           throw new HttpError(409, 'Files version changed while preparing restore');
         if (!await this.restores.lockLiveVersion(client, source.id, file.id)) throw new HttpError(409, 'Restore source changed');
-        const version = await this.restores.insertRestored(client, file.id, source.chunk_collection_id, expected, source.manifest_hash, source.size, actor.userId,
+        const version = await this.restores.insertRestored(client, file.id, source.chunk_collection_id, current.current_version_id, source.manifest_hash, source.size, actor.userId,
           request.body.comment ?? 'Restored as a new version', actor.deviceId || 'server-web');
         await this.restores.referenceManifestChunks(client, source.chunk_collection_id, source.manifest_hash);
         await this.restores.makeCurrent(client, file.id, version.id, source.size);

@@ -42,9 +42,10 @@ export class FolderGuidanceRepository {
     return (await this.db.query('SELECT * FROM file_folders WHERE id=$1 AND deleted_at IS NULL', [folderId])).rows[0];
   }
 
-  async describeFolder(client:Queryable, folderId:string, collectionId:string, path:string, expectedRevision:string, description:string | null, namingHint:string | null):Promise<any> {
+  /** A null expectedRevision applies the guidance to the current folder row; a named revision must still match. */
+  async describeFolder(client:Queryable, folderId:string, collectionId:string, path:string, expectedRevision:string | null, description:string | null, namingHint:string | null):Promise<any> {
     return (await client.query(`UPDATE file_folders SET description=$5,naming_hint=$6,metadata_revision=metadata_revision+1,updated_at=NOW()
-      WHERE id=$1 AND collection_id=$2 AND path=$3 AND operation_revision::text=$4 AND deleted_at IS NULL
+      WHERE id=$1 AND collection_id=$2 AND path=$3 AND ($4::text IS NULL OR operation_revision::text=$4) AND deleted_at IS NULL
       RETURNING id AS "folderId",collection_id AS "collectionId",path,operation_revision::text AS revision,description,naming_hint AS "namingHint"`,
     [folderId, collectionId, path, expectedRevision, description, namingHint])).rows[0];
   }
