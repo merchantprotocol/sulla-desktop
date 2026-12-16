@@ -54,6 +54,7 @@ vi.mock('@pkg/main/power/WakeAdmissionRuntime', () => ({ getWakeAdmission: () =>
   onHumanWakeEvidence: () => undefined,
   admitStart: async(_request: unknown, start: (signal: AbortSignal) => unknown) => start(new AbortController().signal),
 }) }));
+vi.mock('../../../services/WebSocketClientService', () => ({ getWebSocketClientService: () => ({ send: async() => true }) }));
 vi.mock('../../../services/AgentLaunchDiskFloor', () => ({ waitForDiskFloor: edges.waitForDiskFloor }));
 vi.mock('@pkg/backend/sullaServiceImages', () => ({ resolveSullaServiceImage: () => ({ image: 'fixture:v1' }), shouldRefreshSullaServiceImage: () => false }));
 vi.mock('@pkg/main/sullaFilesMountManager', () => ({ getSullaFilesMountManager: () => ({ guestMountAvailable: () => false }) }));
