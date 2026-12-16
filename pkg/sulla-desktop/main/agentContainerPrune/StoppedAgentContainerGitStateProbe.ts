@@ -63,7 +63,8 @@ const DEFAULT_OPTIONS: StoppedAgentContainerGitStateProbeOptions = {
  *    container's own image (no network, read-only root, no capabilities) and the
  *    shared git-state script counts dirty files, unpushed commits and stashes.
  *    A repository created in the container is read straight from its overlay
- *    upper dir; any other is copied with a size-capped `docker cp` into a VM
+ *    upper dir when the graph driver exposes one (overlay2); otherwise (the
+ *    containerd snapshotter) it is copied with a size-capped `docker cp` into a VM
  *    scratch directory that is deleted afterwards. Running git in the sandbox
  *    means a repository's own config (filters, hooks) never runs as VM root.
  * Anything that cannot be proven is `unknown`, which keeps the container.
