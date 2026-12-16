@@ -83,13 +83,17 @@ export class AgentContainerLifecyclePolicy {
   }
 
   /**
-   * A job the registry reports as terminal will never wake this container
-   * again, so it only waits the short terminal grace. Parked tasks and missing
-   * job records keep the full idle retention.
+   * A cleanly completed job only waits the short terminal grace. A blocked,
+   * failed, lost or stopped task is a recovery source, so it waits the longer
+   * recovery grace. Parked tasks and missing job records keep the full idle
+   * retention. Removal still needs the remover's clean git-state proof.
    */
   private timerRetentionMs(state: AgentContainerLifecycleState, evidence: AgentContainerPruneEvidence | undefined): number {
-    const terminal = evidence?.status === 'found' && state !== 'parked';
-    return terminal ? this.settings.terminalGraceMs ?? this.settings.idleRetentionMs : this.settings.idleRetentionMs;
+    if (evidence?.status !== 'found' || state === 'parked') return this.settings.idleRetentionMs;
+    const completed = state === 'finished' && evidence.taskStatus === 'completed';
+    const grace = completed ? this.settings.terminalGraceMs : this.settings.recoveryGraceMs;
+
+    return grace ?? this.settings.idleRetentionMs;
   }
 
   /** The idle state of a container another policy already found removable (legacy timer/pressure path). */

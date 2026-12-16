@@ -335,7 +335,7 @@ export class AgentContainerPruner {
           container: candidate.container,
           reason: candidate.decision.reason,
           stillRemovable: async latest => lifecycle.policy.assess(latest, await this.readPruneEvidence(latest), this.now(), mode,
-            { supersededBy: supersession.supersededBy(latest) }).action === 'remove',
+            { supersededBy: await this.confirmSupersededBy(supersession, latest) }).action === 'remove',
         });
         if (outcome.status === 'skipped') {
           this.increment(skippedCounts, outcome.reason);
@@ -403,6 +403,21 @@ export class AgentContainerPruner {
     this.dependencies.logger.info(`Low disk: dependency reclaim freed ${ total } bytes across ${ targets.length } containers; VM free now ${ String(this.vmFreeBytes(after)) } bytes.`);
 
     return after;
+  }
+
+  /**
+   * Under the gate, the newer generation must still exist and still be resumable: the index was
+   * built at pass start, and a replacement removed or broken since then no longer supersedes.
+   */
+  private async confirmSupersededBy(supersession: AgentContainerSupersessionIndex, container: AgentContainerInventoryItem): Promise<string | undefined> {
+    const newer = supersession.supersedingContainer(container);
+    if (!newer) return undefined;
+    try {
+      const current = await this.dependencies.inventory.inspect(newer.id);
+      return current && AgentContainerSupersessionIndex.canSupersede(current) ? current.name : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   /** Candidates sharing one removal gate, in their existing order. */

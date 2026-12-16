@@ -40,5 +40,7 @@ export class AgentContainerPruneConfig {
 
 /** Default lifecycle timings for exited agent containers that can never be resumed. */
 export const DEFAULT_AGENT_CONTAINER_TERMINAL_GRACE_MS = 15 * 60 * 1_000;
+/** Blocked, failed, lost and stopped tasks are recovery sources: give a human time to act. */
+export const DEFAULT_AGENT_CONTAINER_RECOVERY_GRACE_MS = 6 * 60 * 60 * 1_000;
 export const DEFAULT_AGENT_CONTAINER_SUPERSEDED_GRACE_MS = 10 * 60 * 1_000;
 export const DEFAULT_AGENT_CONTAINER_LOW_DISK_USED_PERCENT = 85;

@@ -22,10 +22,15 @@ export interface AgentContainerLifecycleSettings {
    */
   pressureLowDisk?: boolean;
   /**
-   * How long a container of a terminal job (completed, failed, stopped) stays
-   * after it exits before the timer removes it. Absent = idleRetentionMs.
+   * How long a container of a cleanly completed job stays after it exits
+   * before the timer removes it. Absent = idleRetentionMs.
    */
   terminalGraceMs?: number;
+  /**
+   * How long a container of a blocked, failed, lost or stopped task stays
+   * (it is a recovery source a human may act on). Absent = idleRetentionMs.
+   */
+  recoveryGraceMs?: number;
   /**
    * How long an exited generation that a newer generation of the same
    * job/thread has replaced stays before removal. Absent = 10 minutes.
