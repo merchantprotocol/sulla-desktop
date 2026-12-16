@@ -97,6 +97,15 @@ export class VmStoragePressurePolicy {
     return this.snapshot();
   }
 
+  /**
+   * Low disk = any pressure tier (tier80 or worse: used >= its percent or free
+   * <= its GiB floor) or the source's absolute low-disk mode. Heavy cleanup must
+   * not wait out the startup grace while this holds.
+   */
+  isLowDisk(): boolean {
+    return this.tier !== 'normal' || this.assessment.absoluteLowDiskMode === true;
+  }
+
   /** The current pressure state is exposed as a copy for a runner/task context. */
   snapshot(): VmStoragePressureAssessment {
     return { ...this.assessment, tier: this.tier };
