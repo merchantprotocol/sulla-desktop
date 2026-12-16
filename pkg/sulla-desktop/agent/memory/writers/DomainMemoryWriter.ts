@@ -20,13 +20,41 @@ export interface DomainMemoryWriterOptions {
   /** First retry delay after a failed batch; doubles up to maxBackoffMs. */
   backoffMs: number;
   maxBackoffMs: number;
+  /** First delay before a thread with no readable material (or a failed read) is offered again; doubles per attempt. */
+  noMaterialBackoffMs: number;
+  /** Longest such delay. The thread is never acked unreviewed; a new turn on it clears the delay. */
+  noMaterialMaxBackoffMs: number;
 }
 
 export const DEFAULT_DOMAIN_MEMORY_WRITER_OPTIONS: Readonly<DomainMemoryWriterOptions> = Object.freeze({
   maxMessagesPerRange: 200,
   backoffMs:           30_000,
   maxBackoffMs:        10 * 60_000,
+  noMaterialBackoffMs:    60_000,
+  noMaterialMaxBackoffMs: 6 * 60 * 60_000,
 });
+
+/**
+ * What reviewing one thread found:
+ * - reviewed: at least one range was read past the bookmark (and reviewed or bookmarked as empty text).
+ * - caught_up: the thread has material, all of it already under a bookmark set by an earlier review.
+ * - no_material: nothing readable at all yet (no source, or sources with no rows past a zero bookmark).
+ * - not_material: a memory-writer thread, never reviewed by design.
+ */
+export type ThreadReviewKind = 'reviewed' | 'caught_up' | 'no_material' | 'not_material';
+
+export interface ThreadReviewOutcome {
+  kind: ThreadReviewKind;
+  ranges: number;
+}
+
+/** Reading a thread's material or bookmarks failed; the thread is postponed and retried, never parked. */
+export class WriterMaterialReadError extends Error {
+  constructor(readonly threadId: string, readonly step: string, readonly causeName: string) {
+    super(`${ DomainMemoryWriter.OWN_ERROR_PREFIX } material read failed (${ step }: ${ causeName }) for ${ threadId }`);
+    this.name = 'WriterMaterialReadError';
+  }
+}
 
 export interface DomainMemoryWriterStats {
   domain: MemoryDomain;
@@ -37,8 +65,12 @@ export interface DomainMemoryWriterStats {
   resets: number;
   failures: number;
   parked: number;
-  /** Threads acked although no range of them was reviewed (no conversation or no new messages after the one defer). */
-  unreviewed: number;
+  /** Threads acked with nothing new because every message was already reviewed by an earlier run. */
+  caughtUp: number;
+  /** Times a thread with no readable material yet was handed back with backoff instead of acked. */
+  awaitingMaterial: number;
+  /** Times reading a thread's material or bookmark failed; the thread was handed back with backoff. */
+  readFailures: number;
   /** Ranges whose last write attempt was refused; handed back instead of bookmarked. */
   failedWrites: number;
 }
@@ -51,9 +83,13 @@ export interface DomainMemoryWriterStats {
  * last pickup, duplicates merged). For each thread it reads the persisted
  * messages past this domain's bookmark, one range at a time, hands the range
  * to its stateful model session as material, and advances the bookmark only
- * after that run committed its writes. Then it acks the batch. A thread with
- * nothing new past the bookmark is deferred once (its messages may not have
- * been persisted yet).
+ * after that run committed its writes. Then it acks the batch. Tab threads
+ * are read from conversation_messages; job threads (sub-agent, manager,
+ * worker) from their transcript in agent_transcript_messages. A thread whose
+ * material was all reviewed earlier is deferred once (new messages may not be
+ * persisted yet) and then acked. A thread with no readable material at all,
+ * or whose material could not be read, is never acked: it is handed back
+ * with a growing delay and logged, until material appears.
  *
  * Failures are per thread: a thread whose review fails (provider error, no
  * reply, run timeout) is handed back alone and retried after backoff, while
@@ -63,8 +99,8 @@ export interface DomainMemoryWriterStats {
  * Already-advanced bookmarks keep a retry from re-reviewing ranges, and the
  * storage duplicate key absorbs a range whose bookmark did not advance.
  * A run whose last domain-memory write was refused counts as a failed thread
- * (the range is not bookmarked), and a thread acked with nothing read is
- * logged, so "completed" in the inbox ack never hides unsaved material.
+ * (the range is not bookmarked), so "completed" in the inbox ack never hides
+ * unsaved or unread material.
  *
  * Before every claim the writer checks the memoryEngine gate, so flipping the
  * setting to 'v7' stops draining without a restart. stop() aborts the model
@@ -83,7 +119,7 @@ export class DomainMemoryWriter {
   private retryTimer: unknown = null;
   private consecutiveFailures = 0;
   private activeRun: AbortController | null = null;
-  private readonly counters = { batches: 0, ranges: 0, failures: 0, parked: 0, unreviewed: 0, failedWrites: 0 };
+  private readonly counters = { batches: 0, ranges: 0, failures: 0, parked: 0, caughtUp: 0, awaitingMaterial: 0, readFailures: 0, failedWrites: 0 };
 
   constructor(
     readonly domain: MemoryDomain,
@@ -188,8 +224,10 @@ export class DomainMemoryWriter {
     try {
       const idle: string[] = [];
       const handBack: string[] = [];
+      const postponed = new Map<number, string[]>();
       let reviewedThreads = 0;
-      let unreviewed = 0;
+      let caughtUp = 0;
+      let awaiting = 0;
       let parked = 0;
       let firstError: unknown = null;
       for (const thread of batch.threads) {
@@ -198,20 +236,36 @@ export class DomainMemoryWriter {
           continue;
         }
         try {
-          const reviewed = await this.reviewThread(thread.threadId);
-          if (reviewed > 0) reviewedThreads++;
-          else if (reviewed === 0 && this.inbox.canDefer(thread)) idle.push(thread.threadId);
-          else if (reviewed === 0) {
-            // Out of defers: the ack below removes it from the queue although nothing was read.
-            unreviewed++;
-            this.counters.unreviewed++;
-            this.logger.warn(this.event('thread_acked_unreviewed', {
-              batchId: batch.batchId, threadId: thread.threadId, attempts: thread.attempts, reason: 'no_new_messages_after_defer',
+          const review = await this.reviewThread(thread.threadId);
+          if (review.kind === 'reviewed') reviewedThreads++;
+          else if (review.kind === 'caught_up' && this.inbox.canDefer(thread)) idle.push(thread.threadId);
+          else if (review.kind === 'caught_up') {
+            caughtUp++;
+            this.counters.caughtUp++;
+            this.logger.info(this.event('thread_caught_up', { batchId: batch.batchId, threadId: thread.threadId, attempts: thread.attempts }));
+          } else if (review.kind === 'no_material') {
+            // Never acked unreviewed: handed back with a growing delay until its material can be read.
+            awaiting++;
+            this.counters.awaitingMaterial++;
+            const delayMs = this.noMaterialDelay(thread.attempts);
+            this.postponeLater(postponed, delayMs, thread.threadId);
+            this.logger.warn(this.event('thread_awaiting_material', {
+              batchId: batch.batchId, threadId: thread.threadId, attempts: thread.attempts, retryInMs: delayMs,
             }));
           }
         } catch (error) {
           if (this.stopped) {
             handBack.push(thread.threadId);
+            continue;
+          }
+          if (error instanceof WriterMaterialReadError) {
+            // A read failure is not the thread's fault: retry with backoff, never park it.
+            this.counters.readFailures++;
+            const delayMs = this.noMaterialDelay(thread.attempts);
+            this.postponeLater(postponed, delayMs, thread.threadId);
+            this.logger.warn(this.event('thread_material_read_failed', {
+              batchId: batch.batchId, threadId: thread.threadId, attempts: thread.attempts, step: error.step, error: error.causeName, retryInMs: delayMs,
+            }));
             continue;
           }
           firstError ??= error;
@@ -231,10 +285,11 @@ export class DomainMemoryWriter {
       }
       if (handBack.length) await this.inbox.releaseThreads(batch.batchId, handBack);
       if (idle.length) await this.inbox.defer(batch.batchId, idle);
+      for (const [delayMs, threadIds] of postponed) await this.inbox.postpone(batch.batchId, threadIds, delayMs);
       const acked = await this.inbox.ack(batch.batchId);
       this.logger.info(this.event('batch_done', {
         batchId: batch.batchId, threads: batch.threads.length, reviewed: reviewedThreads, deferred: idle.length,
-        unreviewed, parked, handedBack: handBack.length, completed: acked.completed, requeued: acked.requeued,
+        caughtUp, awaitingMaterial: awaiting, parked, handedBack: handBack.length, completed: acked.completed, requeued: acked.requeued,
       }));
       if (firstError !== null) {
         this.fail(batch.batchId, firstError);
@@ -255,20 +310,26 @@ export class DomainMemoryWriter {
   }
 
   /**
-   * Review everything past the bookmark in every conversation of the thread.
-   * Returns the number of ranges reviewed; -1 for a thread that is never material.
+   * Review everything past the bookmark in every material source of the
+   * thread (its conversations, or its transcript for a job thread).
+   * Material and bookmark read failures throw WriterMaterialReadError.
    */
-  private async reviewThread(threadId: string): Promise<number> {
-    if (TurnFinishedMemoryNotifier.isMemoryWriterThread(threadId)) return -1;
+  private async reviewThread(threadId: string): Promise<ThreadReviewOutcome> {
+    if (TurnFinishedMemoryNotifier.isMemoryWriterThread(threadId)) {
+      this.logger.info(this.event('thread_not_material', { threadId, reason: 'memory_writer_thread' }));
+      return { kind: 'not_material', ranges: 0 };
+    }
     let ranges = 0;
-    const conversations = await this.material.conversationsForThread(threadId);
-    const empty: Array<{ conversationId: string; bookmarkSeq: string }> = [];
+    let reviewedEarlier = false;
+    const conversations = await this.read(threadId, 'sources', () => this.material.conversationsForThread(threadId));
+    const empty: Array<{ conversationId: string; source: string; bookmarkSeq: string }> = [];
     for (const conversation of conversations) {
       for (;;) {
-        const bookmarkSeq = await this.bookmarks.lastReviewedSeq(this.domain, conversation.conversationId);
-        const messages = await this.material.messagesAfter(conversation.conversationId, bookmarkSeq, this.options.maxMessagesPerRange);
+        const bookmarkSeq = await this.read(threadId, 'bookmark', () => this.bookmarks.lastReviewedSeq(this.domain, conversation.conversationId));
+        const messages = await this.read(threadId, 'messages', () => this.material.messagesAfter(conversation.conversationId, bookmarkSeq, this.options.maxMessagesPerRange));
         if (!messages.length) {
-          if (!ranges) empty.push({ conversationId: conversation.conversationId, bookmarkSeq });
+          if (bookmarkSeq !== '0') reviewedEarlier = true;
+          if (!ranges) empty.push({ conversationId: conversation.conversationId, source: conversation.source ?? 'conversation', bookmarkSeq });
           break;
         }
         const fromSeq = messages[0].seq;
@@ -293,14 +354,35 @@ export class DomainMemoryWriter {
         if (messages.length < this.options.maxMessagesPerRange) break;
       }
     }
-    if (!ranges) {
-      // Visible on purpose: a notified thread with nothing to read is either not persisted yet or not reviewable.
-      this.logger.info(this.event(conversations.length ? 'thread_no_new_messages' : 'thread_no_conversation', {
-        threadId, conversations: empty.slice(0, 10),
-      }));
-    }
+    if (ranges) return { kind: 'reviewed', ranges };
+    // Visible on purpose: a notified thread with nothing to read is either not persisted yet or already reviewed.
+    this.logger.info(this.event(conversations.length ? 'thread_no_new_messages' : 'thread_no_conversation', {
+      threadId, reviewedEarlier, conversations: empty.slice(0, 10),
+    }));
 
-    return ranges;
+    return { kind: reviewedEarlier ? 'caught_up' : 'no_material', ranges: 0 };
+  }
+
+  /** Runs one material or bookmark read; any failure becomes a WriterMaterialReadError (logged by name, never by content). */
+  private async read<T>(threadId: string, step: string, load: () => Promise<T>): Promise<T> {
+    try {
+      return await load();
+    } catch (error) {
+      throw new WriterMaterialReadError(threadId, step, error instanceof Error ? error.name : 'unknown error');
+    }
+  }
+
+  /** Delay before a thread with no readable material is offered again: doubles per claim, capped. */
+  private noMaterialDelay(attempts: number): number {
+    const exponent = Math.max(0, Math.min(30, Math.floor(attempts) - 1));
+
+    return Math.min(this.options.noMaterialMaxBackoffMs, this.options.noMaterialBackoffMs * 2 ** exponent);
+  }
+
+  private postponeLater(postponed: Map<number, string[]>, delayMs: number, threadId: string): void {
+    const threadIds = postponed.get(delayMs) ?? [];
+    threadIds.push(threadId);
+    postponed.set(delayMs, threadIds);
   }
 
   /**

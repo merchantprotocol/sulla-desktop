@@ -132,6 +132,18 @@ export class MemoryWriterInboxRepository {
     return this.releaseBatchRows(batchId, threadIds, 0, false);
   }
 
+  /**
+   * Hand claimed threads back, eligible again only after delayMs, whatever
+   * their attempts (a thread with no readable material yet is never acked).
+   * Attempts are kept so the caller's backoff keeps growing. A new turn on the
+   * thread clears the delay (notify resets not_before).
+   */
+  async postpone(batchId: string, threadIds: readonly string[], delayMs: number): Promise<number> {
+    if (!threadIds.length) return 0;
+
+    return this.releaseBatchRows(batchId, threadIds, Math.max(1, Math.floor(delayMs)), false);
+  }
+
   /** Release claims left by another process (crash/restart) and claims older than the lease. */
   async reclaimStale(currentOwnerId: string, leaseMs: number): Promise<{ domain: MemoryDomain; threadId: string }[]> {
     const rows = await this.database.query<any>(`UPDATE memory_writer_inbox SET
