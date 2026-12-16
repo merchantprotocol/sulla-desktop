@@ -64,7 +64,8 @@ export class AgentTranscriptRetentionService {
 
     if (hasMoreEligibleRows && this.runClock.now() >= deadline) budgetYielded = true;
     const size = await this.repository.getStorageStats();
-    this.logger.info?.(
+    // Quiet when there was nothing to trim; this runs every minute.
+    if (deletedRows > 0 || budgetYielded) this.logger.info?.(
       `[AgentTranscriptStorage] retention_days=${ retentionAgeDays } batches=${ batchCount } table_bytes=${ size.tableBytes } live_bytes=${ size.liveBytes } rows=${ size.rowCount } deleted=${ deletedRows } postgres_reusable_bytes=${ deletedBytes } physical_vm_bytes_returned=0 budget_yielded=${ budgetYielded}`,
     );
     return { deletedRows, liveBytes: size.liveBytes, tableBytes: size.tableBytes };
