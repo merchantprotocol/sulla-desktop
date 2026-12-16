@@ -4,7 +4,6 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { usesContainerVaultAuthority } from '../../vault-broker';
-import { getPendingCredential } from '@pkg/main/firstRun/pendingCredentials';
 import { getIntegrationService } from '../services/IntegrationService';
 import { clearBrokeredModelListCache, listProviderModelsBrokered } from '../services/brokeredModelList';
 import { GROK_SUBSCRIPTION_BASE_URL, grokCliHeaders } from './GrokService';
@@ -34,6 +33,8 @@ const defaultTransport: GrokModelCatalogTransport = {
 
     let token: string | undefined;
     try {
+      // Lazy: pendingCredentials loads Electron at module load, so a static import breaks non-main processes.
+      const { getPendingCredential } = await import('@pkg/main/firstRun/pendingCredentials');
       token = getPendingCredential('grok')?.values.access_token;
     } catch { /* Pending credentials are available only in the main process. */ }
     if (!token) {
