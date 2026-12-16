@@ -5,7 +5,6 @@
 import { GuestServiceSecretInstallState } from '@pkg/backend/GuestServiceSecretInstallState';
 import { DATA_DISK_MOUNT_PATH, DataDiskHealthParser } from '@pkg/backend/sullaRuntime/DataDiskHealthService';
 
-import { runGuest } from './GuestRuntimeTransport';
 import type { AgentTranscriptStoragePolicy } from './AgentTranscriptStoragePolicy';
 
 export type TranscriptDiskPressureMode = 'normal' | 'emergency' | 'critical' | 'unknown';
@@ -27,15 +26,27 @@ export interface TranscriptStorageGuardLogger {
   error?(message: string, ...args: unknown[]): void;
 }
 
+/**
+ * Runs guest commands through GuestRuntimeTransport, loaded on first use.
+ * The transport pulls in Electron-host modules (bundled seed scripts, app paths),
+ * so a static import would drag them into every graph that loads the logger,
+ * including the sulla-tools container image.
+ */
+export class LazyGuestRuntimeCommandPort implements TranscriptVmGuestCommandPort {
+  async run(args: string[], timeoutMs: number): Promise<string> {
+    const { runGuest } = await import('./GuestRuntimeTransport');
+
+    return runGuest(args, undefined, timeoutMs);
+  }
+}
+
 /** Measures only the VM filesystem holding PostgreSQL's named Docker volume. */
 export class PostgresVolumeFreeSpaceProbe implements TranscriptFreeSpaceProbe {
   private static readonly COMMAND_TIMEOUT_MS = 10_000;
   private readonly parser: Pick<DataDiskHealthParser, 'parseDfOutput'>;
 
   constructor(
-    private readonly guest: TranscriptVmGuestCommandPort = {
-      run: (args, timeoutMs) => runGuest(args, undefined, timeoutMs),
-    },
+    private readonly guest: TranscriptVmGuestCommandPort = new LazyGuestRuntimeCommandPort(),
     parser = new DataDiskHealthParser(),
     private readonly volumeName = GuestServiceSecretInstallState.POSTGRES_DATA_VOLUME,
   ) {
