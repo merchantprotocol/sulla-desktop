@@ -2,6 +2,9 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import fs from 'node:fs';
+import os from 'node:os';
+
 import { DesktopPostgresConnection } from '@pkg/agent/app/Database/DesktopPostgresConnection';
 import { postgresClient } from '@pkg/agent/database/PostgresClient';
 import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
@@ -26,12 +29,14 @@ import { GuestLogRotationTask } from './GuestLogRotationTask';
 import { GuestNpmCacheTask } from './GuestNpmCacheTask';
 import { GuestDirectoryJanitor, GuestScriptRunner } from './GuestShellScripts';
 import { GuestStorageRetentionRuntime } from './GuestStorageRetentionRuntime';
+import { HostHomeLeftoverJanitorTask } from './HostHomeLeftoverJanitorTask';
 import { LegacyRuntimeDocsRetireTask } from './LegacyRuntimeDocsRetireTask';
 import { ManagedImageGenerationPolicy } from './ManagedImageGenerationPolicy';
 import { MemorySeedDigestSweepTask, MemorySeedDirectoryDigest } from './MemorySeedDigestSweepTask';
 import { providerCliCacheRuntime } from './ProviderCliCacheRuntime';
 import { ProviderCliMaintenanceMutationGuard } from './ProviderCliMaintenanceMutationGuard';
 import { ProviderCliVersionPruneTask } from './ProviderCliVersionPruneTask';
+import { HomeLeftoverJobLivenessRepository } from './repositories/HomeLeftoverJobLivenessRepository';
 import { ProviderCliPinnedVersionRepository } from './repositories/ProviderCliPinnedVersionRepository';
 import type { RuntimeBackendPinSource } from './RuntimeBackendPinSource';
 import { ReadySullaSettingsBackend } from './ReadySullaSettingsBackend';
@@ -106,6 +111,12 @@ export class VmStorageRetentionRuntimeFactory {
         { application: paths.logs },
         { logger: this.logger },
       )),
+      new HostHomeLeftoverJanitorTask({
+        homeDir: os.homedir(),
+        fs:      fs.promises,
+        jobs:    new HomeLeftoverJobLivenessRepository(new DesktopPostgresConnection(postgresClient)),
+        logger:  this.logger,
+      }),
       new LegacyRuntimeDocsRetireTask(janitor),
       new MemorySeedDigestSweepTask(janitor, new MemorySeedDirectoryDigest(() => resolveMemorySeedDir())),
       new GuestNpmCacheTask(scripts),
