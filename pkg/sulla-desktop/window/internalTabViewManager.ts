@@ -5,6 +5,7 @@
 import Electron, { WebContentsView } from 'electron';
 
 import { agentWindowUrl } from './agentWindowUrl';
+import { ChatViewSurfaceRefresher } from './ChatViewSurfaceRefresher';
 import { ChatViewOnScreenProbe, ChatViewPixelAnalyzer, ChildViewInspector, TabViewLayoutDebugLog, type ChildViewIdentity, type ChatViewOnScreenReport, type OnScreenProbePhase } from './ChatViewOnScreenProbe';
 import { HiddenTabReleaser, type HiddenTabReleaseClock } from '../shared/HiddenTabReleaser';
 import { TAB_OPEN_RENDERER_MARKS, type TabOpenRendererMark } from '../shared/TabOpenTiming';
@@ -64,6 +65,7 @@ export class InternalTabViewManager {
   private readonly hiddenTabReleaser: HiddenTabReleaser;
   private readonly beforeUnloadTimeoutMs: number;
   private readonly tabOpenTelemetry: TabOpenTelemetry;
+  private readonly surfaceRefresher: ChatViewSurfaceRefresher;
   private readonly onScreenProbe: ChatViewOnScreenProbe;
   private readonly tabViewLayoutLog: TabViewLayoutDebugLog;
 
@@ -79,6 +81,7 @@ export class InternalTabViewManager {
       clearTimeout: handle => globalThis.clearTimeout(handle as ReturnType<typeof globalThis.setTimeout>),
     };
     this.beforeUnloadTimeoutMs = Math.max(0, options.beforeUnloadTimeoutMs ?? 3_000);
+    this.surfaceRefresher = new ChatViewSurfaceRefresher(this.clock);
     // On-screen telemetry: [TabOpen] is complete only when the chat view is proven on screen.
     const childViews = new ChildViewInspector(view => this.identifyChildView(view));
     this.onScreenProbe = new ChatViewOnScreenProbe(childViews, new ChatViewPixelAnalyzer(), {
@@ -281,23 +284,43 @@ export class InternalTabViewManager {
   private attach(tab: InternalTabView): void {
     const view = tab.view;
     if (this.shuttingDown || tab.owner.isDestroyed() || tab.crashed || !tab.visible || !view || tab.releasing) return;
-    const chatView = this.isReleasableChatTab(tab);
-    if (chatView) view.webContents.setBackgroundThrottling(false);
-    else view.setVisible(true);
-    // Every attach tells the renderer it is visible; a loaded chat view also gets one
-    // post-bounds repaint below.
+    if (this.isReleasableChatTab(tab)) {
+      this.attachChatView(tab, view);
+      return;
+    }
+    view.setVisible(true);
     view.webContents.send('internal-tab-view:visibility', true);
     tab.owner.contentView.addChildView(view);
     tab.attached = true;
-    if (chatView) view.setVisible(true);
     view.setBounds(tab.bounds);
     this.tabOpenTelemetry.mark(tab.id, 'attached');
     this.tabViewLayoutLog.dump(tab.owner, 'attach', tab.id); // on-screen telemetry (SULLA_DEBUG_TAB_VIEWS=1)
     this.notifyHostLayout(tab, true);
-    if (chatView) this.repaintChatViewWhenReady(tab);
   }
 
-  /** Chat renderers can complete their first layout while detached; repaint only after load and attachment. */
+  /**
+   * Chat views mirror browserTabViewManager's proven Electron 40 order: real bounds and
+   * visibility first, then addChildView, so the view never enters the window at 0x0 or
+   * hidden. Throttling is never toggled here: the view was created with
+   * backgroundThrottling:false, and calling setBackgroundThrottling() on a hidden view
+   * leaves macOS showing only the background colour (electron#52844).
+   */
+  private attachChatView(tab: InternalTabView, view: WebContentsView): void {
+    view.setBounds(tab.bounds);
+    view.setVisible(true);
+    view.webContents.send('internal-tab-view:visibility', true);
+    tab.owner.contentView.addChildView(view);
+    tab.attached = true;
+    this.tabOpenTelemetry.mark(tab.id, 'attached');
+    this.tabViewLayoutLog.dump(tab.owner, 'attach', tab.id); // on-screen telemetry (SULLA_DEBUG_TAB_VIEWS=1)
+    this.notifyHostLayout(tab, true);
+    this.repaintChatViewWhenReady(tab);
+  }
+
+  /**
+   * Chat renderers can complete their first layout while detached; repaint only after load
+   * and attachment, then nudge the size so macOS re-embeds a fresh surface.
+   */
   private repaintChatViewWhenReady(tab: InternalTabView): void {
     const view = tab.view;
     if (!this.isReleasableChatTab(tab) || !tab.visible || !tab.attached || !tab.loadFinished
@@ -305,6 +328,29 @@ export class InternalTabViewManager {
     view.webContents.invalidate();
     view.webContents.send('internal-tab-view:visibility', true);
     tab.repaintedForAttachment = true;
+    this.refreshChatSurface(tab, view);
+  }
+
+  /**
+   * Self-heal a visible chat tab that is showing only its background colour. Returns false
+   * when the tab is not a loaded, visible, attached chat view.
+   */
+  recoverPresentation(tabId: string): boolean {
+    const tab = this.tabs.get(tabId);
+    const view = tab?.view;
+    if (!tab || !view || !this.isReleasableChatTab(tab) || !this.isPresentedChatView(tab, view) || !tab.loadFinished) return false;
+    view.webContents.invalidate();
+    this.refreshChatSurface(tab, view);
+    return true;
+  }
+
+  private refreshChatSurface(tab: InternalTabView, view: WebContentsView): void {
+    this.surfaceRefresher.refresh(view, () => this.tabs.get(tab.id) === tab && this.isPresentedChatView(tab, view) ? tab.bounds : null);
+  }
+
+  private isPresentedChatView(tab: InternalTabView, view: WebContentsView): boolean {
+    return tab.view === view && tab.visible && tab.attached && !tab.releasing && !tab.crashed
+      && !this.shuttingDown && !tab.owner.isDestroyed() && !view.webContents.isDestroyed();
   }
 
   setBounds(owner: Electron.BrowserWindow, tabId: string, bounds: Electron.Rectangle): void {
@@ -436,8 +482,9 @@ export class InternalTabViewManager {
     this.tabOpenTelemetry.forget(tabId);
     tab.releasing = true;
     this.notifyHostLayout(tab);
+    // No setBackgroundThrottling(true) on a view being hidden: see attachChatView (electron#52844).
     view.setVisible(false);
-    webContents.setBackgroundThrottling(true);
+    this.surfaceRefresher.cancel(view);
     try { tab.owner.contentView.removeChildView(view); } catch { /* already detached */ }
 
     let finished = false;
@@ -519,9 +566,12 @@ export class InternalTabViewManager {
       this.notifyHostLayout(tab);
       if (tab.view && !tab.view.webContents.isDestroyed()) {
         if (this.isReleasableChatTab(tab)) {
+          // Chat views stay unthrottled while hidden; toggling throttling on a hidden view
+          // breaks its surface on re-show (electron#52844). The renderer still learns it is
+          // hidden through the visibility message.
           tab.view.webContents.send('internal-tab-view:visibility', false);
           tab.view.setVisible(false);
-          tab.view.webContents.setBackgroundThrottling(true);
+          this.surfaceRefresher.cancel(tab.view);
         }
         try { owner.contentView.removeChildView(tab.view); } catch { /* already detached */ }
         this.tabViewLayoutLog.dump(owner, 'detach', tabId); // on-screen telemetry (SULLA_DEBUG_TAB_VIEWS=1)
@@ -772,7 +822,14 @@ export class InternalTabViewManager {
     const stillVisible = (): boolean => this.tabs.get(tabId) === tab && tab.view === view && tab.visible && !tab.releasing
       && !tab.crashed && !this.shuttingDown && !tab.owner.isDestroyed() && !view.webContents.isDestroyed();
     if (!stillVisible()) return Promise.resolve(null);
-    return this.onScreenProbe.probe({ owner: tab.owner, view, tabId }, phase, stillVisible);
+    return this.onScreenProbe.probe({ owner: tab.owner, view, tabId }, phase, stillVisible).then(report => {
+      // Self-heal: a visible chat view showing only its background gets a fresh surface.
+      // The failure is still logged; a later recheck shows whether the nudge recovered it.
+      if (report?.failure === 'black' && this.recoverPresentation(tabId)) {
+        Logging.sulla.warn(`[TabOpen] ${ tabId } black at ${ phase }; surface nudged to recover`);
+      }
+      return report;
+    });
   }
 
   private identifyChildView(view: Electron.View): ChildViewIdentity | null {
