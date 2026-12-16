@@ -9,6 +9,7 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
 import { configuredVaultBrokerProvider } from '../../../vault-broker';
+import { VaultBusyRetryPolicy } from '../../../vault-broker/VaultBusyRetryPolicy';
 import Logging from '@pkg/utils/logging';
 import { getIntegrationService } from '../../services/IntegrationService';
 
@@ -123,6 +124,7 @@ export async function withGitHubBrokerRemote<T>(
   const brokerContext = scopeGitHubRepositoryContext(ctx, accountId, repository);
   const broker = configuredVaultBrokerProvider.requireConfiguredCredentialBroker();
   const headerAdapter = new GitBrokerHeaderAdapter();
+  const vaultBusyRetry = new VaultBusyRetryPolicy();
 
   const server = http.createServer(async(request, response) => {
     const requestId = crypto.randomUUID();
@@ -162,7 +164,10 @@ export async function withGitHubBrokerRemote<T>(
         injections:   [{ field: 'token', target: 'header', name: 'authorization', scheme: 'GitHubBasic' }],
         responseType: 'binary-stream',
       });
-      const upstream = await broker.executeStream(brokerRequest, abort.signal);
+      const upstream = incoming.pathname.endsWith('/git-upload-pack')
+        ? await vaultBusyRetry.run(() => broker.executeStream(brokerRequest, abort.signal), abort.signal)
+        // receive-pack can mutate a repository; never replay it after a request may have started.
+        : await broker.executeStream(brokerRequest, abort.signal);
       logger.debug(JSON.stringify({
         component: 'github.git.broker',
         requestId,

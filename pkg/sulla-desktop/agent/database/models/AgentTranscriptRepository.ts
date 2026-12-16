@@ -47,13 +47,6 @@ export interface AgentTranscriptStorageStats {
   rowCount: number;
 }
 
-export class AgentTranscriptStorageCapacityError extends Error {
-  constructor() {
-    super('Agent transcript storage is at its configured size cap');
-    this.name = 'AgentTranscriptStorageCapacityError';
-  }
-}
-
 export interface AgentTranscriptRepositoryPort {
   getCursor(threadId: string): Promise<AgentTranscriptCursor | null>;
   initializeCursor(threadId: string, logFile: string, fileIdentity: string): Promise<void>;
@@ -69,12 +62,11 @@ export interface AgentTranscriptRepositoryPort {
     forceReset: boolean;
     skippedWallet: number;
     walletCallIds: string[];
-    maxStorageBytes?: number;
     jobTask?: AgentTranscriptJobTask | null;
     messages: AgentTranscriptMessageInput[];
   }): Promise<number>;
   getStorageStats(): Promise<AgentTranscriptStorageStats>;
-  pruneOldest(input: { olderThan: string; maxLiveBytes: number; limit: number; reconcileLiveBytes?: boolean }): Promise<{ deletedRows: number; deletedBytes: number }>;
+  pruneOldest(input: { retentionAgeDays: 3 | 7; limit: number; reconcileLiveBytes?: boolean }): Promise<{ deletedRows: number; deletedBytes: number }>;
   updateCursorLogFile(threadId: string, logFile: string): Promise<void>;
   deleteCursor(threadId: string, fileIdentity: string): Promise<void>;
   recordError(threadId: string, error: unknown): Promise<void>;
@@ -232,7 +224,6 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
     forceReset: boolean;
     skippedWallet: number;
     walletCallIds: string[];
-    maxStorageBytes?: number;
     jobTask?: AgentTranscriptJobTask | null;
     messages: AgentTranscriptMessageInput[];
   }): Promise<number> {
@@ -295,22 +286,15 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
           last_error = NULL
       `, [input.threadId, input.logFile, input.fileIdentity, input.nextOffset, input.skippedWallet, input.forceReset, input.walletCallIds]);
 
-      // Reserve capacity after all row/cursor work. The state-row lock is held
-      // only by this final atomic update, and an over-cap result rolls the whole
-      // transaction back (including the cursor) so concurrent writers cannot
-      // both commit past the configured cap.
+      // Keep storage accounting in the same cursor/row transaction. The shared
+      // advisory writer lock remains held through commit so pruning cannot
+      // reconcile while this batch's rows and cursor are only partly visible.
       if (insertedBytes > 0) {
-        const storageRows = await client.query<{ live_bytes: string }>(`
+        await client.query(`
           UPDATE agent_transcript_storage_state
           SET live_bytes = live_bytes + $1, live_rows = live_rows + $2, updated_at = now()
           WHERE singleton_id = 1
-          RETURNING live_bytes::text AS live_bytes
         `, [insertedBytes, inserted]);
-        // A missing state row counts as zero live bytes, as before: the batch alone must fit the cap.
-        const liveBytes = storageRows.rows[0] ? Number(storageRows.rows[0].live_bytes) : insertedBytes;
-        if (liveBytes > (input.maxStorageBytes ?? Number.MAX_SAFE_INTEGER)) {
-          throw new AgentTranscriptStorageCapacityError();
-        }
       }
       return inserted;
     });
@@ -334,7 +318,7 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
     } : { liveBytes: 0, tableBytes: 0, rowCount: 0 };
   }
 
-  async pruneOldest(input: { olderThan: string; maxLiveBytes: number; limit: number; reconcileLiveBytes?: boolean }): Promise<{ deletedRows: number; deletedBytes: number }> {
+  async pruneOldest(input: { retentionAgeDays: 3 | 7; limit: number; reconcileLiveBytes?: boolean }): Promise<{ deletedRows: number; deletedBytes: number }> {
     return this.database.transaction(async(client: PoolClient) => {
       await this.lockTranscriptPruner(client);
       const storageState = await client.query<{ live_bytes: string; live_rows: string }>(`
@@ -358,16 +342,12 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
         DELETE FROM agent_transcript_messages
         WHERE id IN (
           SELECT id FROM agent_transcript_messages
-          WHERE ingested_at < now() - interval '7 days'
-            AND (
-              ingested_at < $1::timestamptz
-              OR $2::bigint > $3::bigint
-            )
-          ORDER BY ingested_at, id
-          LIMIT $4
+          WHERE COALESCE(event_at, ingested_at) < now() - ($1::integer * interval '1 day')
+          ORDER BY COALESCE(event_at, ingested_at), id
+          LIMIT $2
         )
         RETURNING storage_bytes::text AS storage_bytes
-      `, [input.olderThan, liveBytes, input.maxLiveBytes, input.limit]);
+      `, [input.retentionAgeDays, input.limit]);
       const deletedRows = rows.rowCount ?? rows.rows.length;
       const deletedBytes = rows.rows.reduce((sum, row) => sum + Number(row.storage_bytes), 0);
       if (liveBytes !== null && liveRows !== null) {

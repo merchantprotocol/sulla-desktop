@@ -143,7 +143,7 @@ describe('Desktop-only vault service', () => {
     server = new DesktopVaultServer();
     await server.start();
 
-    await expect(server.request('GET', '/healthz')).resolves.toEqual({ status: 200, json: { ok: true, mode: 'desktop' } });
+    await expect(server.request('GET', '/healthz')).resolves.toEqual({ status: 200, json: { ok: true, mode: 'desktop', commitSha: 'unknown' } });
   });
 
   it('keeps the Desktop broker on the local vault authority even if server mode leaks into the environment', () => { // risk: credentials routed away from the local vault
