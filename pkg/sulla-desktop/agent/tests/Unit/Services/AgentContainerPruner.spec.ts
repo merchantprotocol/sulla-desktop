@@ -21,7 +21,7 @@ import type {
 
 const NOW = Date.parse('2026-12-10T00:00:00.000Z');
 const HOUR = 60 * 60 * 1_000;
-const RETENTION = HOUR;
+const RETENTION = 24 * HOUR;
 const TERMINAL: AgentContainerJobState = { status: 'found', jobStatus: 'completed', taskStatus: 'completed' };
 const ACTIVE: AgentContainerJobState = { status: 'found', jobStatus: 'running', taskStatus: 'running' };
 const UNKNOWN_JOB: AgentContainerJobState = { status: 'unknown' };
@@ -200,8 +200,8 @@ describe('AgentContainerPruneEligibilityPolicy', () => {
     expect(decision).toMatchObject({ eligible: false, reason: 'protected-container' });
   });
 
-  // risk: data loss — the one-hour timer must include the exact boundary and must not prune one millisecond early.
-  it('uses an inclusive one-hour timer boundary', () => {
+  // risk: data loss — the default 24 h timer must include the exact boundary and must not prune one millisecond early.
+  it('uses an inclusive 24 h default timer boundary', () => {
     expect(policy.assess(container({ finishedAtMs: NOW - RETENTION }), TERMINAL, NOW, 'timer').eligible).toBe(true);
     expect(policy.assess(container({ finishedAtMs: NOW - RETENTION + 1 }), TERMINAL, NOW, 'timer'))
       .toMatchObject({ eligible: false, reason: 'retention-not-met' });
