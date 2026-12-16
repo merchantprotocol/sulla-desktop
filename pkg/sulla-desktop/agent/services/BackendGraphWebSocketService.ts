@@ -262,7 +262,7 @@ export class BackendGraphWebSocketService {
   /** Prevents two concurrent durable messages from starting duplicate parked-thread turns. */
   private readonly messageWakeAttempts = new Map<string, MessageWakeAttempt>();
   /** Bounded, per-service idempotency ledger for renderer human sends. */
-  private readonly humanSendReceipts = new Map<string, { threadId: string; route: HumanSendRoute; path?: HumanSendPath }>();
+  private readonly humanSendReceipts = new Map<string, { threadId: string; route: HumanSendRoute; path?: HumanSendPath; deliveredLive?: boolean }>();
   private readonly cancelledHumanSends = new Set<string>();
   private readonly humanSendInFlight = new Set<string>();
   private readonly humanSendWaitRecorder = new HumanSendWaitRecorder(line => Logging.perf.log(line));
@@ -370,7 +370,7 @@ export class BackendGraphWebSocketService {
     return [...new Set(ids.filter(id => typeof id === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(id)))].slice(0, 101);
   }
 
-  private emitHumanSendReceipt(channelId: string, send: HumanSendDispatch, threadId: string, status: 'accepted' | 'cancelled' | 'rejected'): void {
+  private emitHumanSendReceipt(channelId: string, send: HumanSendDispatch, threadId: string, status: 'accepted' | 'cancelled' | 'rejected', deliveredLive?: boolean): void {
     for (const sendId of this.humanSendIds(send)) {
       this.emitMessage(channelId, 'human_send_receipt', {
         ...send,
@@ -379,16 +379,25 @@ export class BackendGraphWebSocketService {
         threadId,
         thread_id: threadId,
         status,
+        ...(status === 'accepted' && typeof deliveredLive === 'boolean' ? { deliveredLive } : {}),
       });
     }
   }
 
   /** Accept once the backend owns the send in a graph state, never on optimistic UI alone. */
-  private acceptHumanSend(channelId: string, threadId: string, send: HumanSendDispatch): boolean {
+  private acceptHumanSend(channelId: string, threadId: string, send: HumanSendDispatch, deliveredLive?: boolean): boolean {
     const key = this.humanSendKey(channelId, threadId, send.sendId);
     const prior = this.humanSendReceipts.get(key);
     if (prior) {
-      this.emitHumanSendReceipt(channelId, { ...send, route: prior.route, path: prior.path }, threadId, 'accepted');
+      if (deliveredLive === undefined && send.route !== 'steer') {
+        const hasDeferred = this.humanSendIds(send).some(sendId =>
+          this.humanSendReceipts.get(this.humanSendKey(channelId, threadId, sendId))?.deliveredLive === false);
+        if (hasDeferred) {
+          this.markHumanSendDeliveredLive(channelId, threadId, send);
+          return true;
+        }
+      }
+      this.emitHumanSendReceipt(channelId, { ...send, route: prior.route, path: prior.path }, threadId, 'accepted', prior.deliveredLive);
       return true;
     }
     const sendIds = this.humanSendIds(send);
@@ -399,7 +408,7 @@ export class BackendGraphWebSocketService {
       return false;
     }
     for (const sendKey of sendKeys) {
-      this.humanSendReceipts.set(sendKey, { threadId, route: send.route, path: send.path });
+      this.humanSendReceipts.set(sendKey, { threadId, route: send.route, path: send.path, ...(typeof deliveredLive === 'boolean' ? { deliveredLive } : {}) });
       this.humanSendInFlight.delete(sendKey);
     }
     if (this.humanSendReceipts.size > 2048) {
@@ -407,15 +416,36 @@ export class BackendGraphWebSocketService {
       if (oldest) this.humanSendReceipts.delete(oldest);
     }
     for (const sendId of sendIds) this.humanSendWaitRecorder.accepted({ ...send, sendId, coalescedSendIds: undefined }, threadId);
-    this.emitHumanSendReceipt(channelId, send, threadId, 'accepted');
+    this.emitHumanSendReceipt(channelId, send, threadId, 'accepted', deliveredLive);
     return true;
+  }
+
+  /** Notify the renderer once a deferred steer is actually delivered to the model/provider. */
+  private markHumanSendDeliveredLive(channelId: string, threadId: string, send: HumanSendDispatch): void {
+    const promotedSendIds: string[] = [];
+    for (const sendId of this.humanSendIds(send)) {
+      const key = this.humanSendKey(channelId, threadId, sendId);
+      const prior = this.humanSendReceipts.get(key);
+      if (!prior || prior.deliveredLive === true) continue;
+      this.humanSendReceipts.set(key, { ...prior, route: 'steer', path: 'injected', deliveredLive: true });
+      promotedSendIds.push(sendId);
+    }
+    if (!promotedSendIds.length) return;
+    const [primarySendId, ...coalescedSendIds] = promotedSendIds;
+    this.emitHumanSendReceipt(channelId, {
+      ...send,
+      sendId: primarySendId,
+      coalescedSendIds: coalescedSendIds.length ? coalescedSendIds : undefined,
+      route: 'steer',
+      path: 'injected',
+    }, threadId, 'accepted', true);
   }
 
   private rejectHumanSend(channelId: string, threadId: string, send: HumanSendDispatch): void {
     const key = this.humanSendKey(channelId, threadId, send.sendId);
     const accepted = this.humanSendReceipts.get(key);
     if (accepted) {
-      this.emitHumanSendReceipt(channelId, { ...send, route: accepted.route, path: accepted.path }, threadId, 'accepted');
+      this.emitHumanSendReceipt(channelId, { ...send, route: accepted.route, path: accepted.path }, threadId, 'accepted', accepted.deliveredLive);
       return;
     }
     const sendKeys = this.humanSendIds(send).map(sendId => this.humanSendKey(channelId, threadId, sendId));
@@ -3302,7 +3332,7 @@ export class BackendGraphWebSocketService {
         const key = this.humanSendKey(channelId, threadId, rawId);
         const accepted = this.humanSendReceipts.get(key);
         if (accepted) {
-          this.emitHumanSendReceipt(channelId, { sendId: rawId, route: accepted.route, path: accepted.path, enqueuedAtMs }, threadId, 'accepted');
+          this.emitHumanSendReceipt(channelId, { sendId: rawId, route: accepted.route, path: accepted.path, enqueuedAtMs }, threadId, 'accepted', accepted.deliveredLive);
           continue;
         }
         this.cancelledHumanSends.add(key);
@@ -3325,7 +3355,7 @@ export class BackendGraphWebSocketService {
     if (send && sendKey) {
       const existingReceipt = this.humanSendReceipts.get(sendKey);
       if (existingReceipt) {
-        this.emitHumanSendReceipt(channelId, { ...send, route: existingReceipt.route, path: existingReceipt.path }, humanThreadId!, 'accepted');
+        this.emitHumanSendReceipt(channelId, { ...send, route: existingReceipt.route, path: existingReceipt.path }, humanThreadId!, 'accepted', existingReceipt.deliveredLive);
         return;
       }
       if (this.cancelledHumanSends.has(sendKey)) {
@@ -3335,6 +3365,17 @@ export class BackendGraphWebSocketService {
       if (this.humanSendInFlight.has(sendKey)) return;
       this.humanSendInFlight.add(sendKey);
     }
+    const releaseInFlightSend = (reject: boolean) => {
+      if (reject && send && humanThreadId) {
+        this.rejectHumanSend(channelId, humanThreadId, send);
+        return;
+      }
+      if (send && humanThreadId) {
+        for (const id of this.humanSendIds(send)) this.humanSendInFlight.delete(this.humanSendKey(channelId, humanThreadId, id));
+      } else if (sendKey) {
+        this.humanSendInFlight.delete(sendKey);
+      }
+    };
     // Stamped before the steer/fresh-dispatch split: both paths order the default-chat write by it.
     const humanTurnAcceptedSeq = this.humanTurnSequence?.next() ?? Date.now();
 
@@ -3363,10 +3404,16 @@ export class BackendGraphWebSocketService {
       const threadId = data?.threadId as string | undefined;
       const hasAttachments = (Array.isArray(data?.metadata?.attachments) && data.metadata.attachments.length > 0)
         || (Array.isArray(data?.metadata?.fileReferences) && data.metadata.fileReferences.length > 0);
-      if ((!content && !hasAttachments) || !threadId) return;
+      if ((!content && !hasAttachments) || !threadId) {
+        releaseInFlightSend(true);
+        return;
+      }
       if (channelId === MOBILE_RELAY_CHANNEL_ID) {
         const run = this.relayRuns.get(threadId);
-        if (!run || run.id !== data?.relayRunId || run.controller.signal.aborted) return;
+        if (!run || run.id !== data?.relayRunId || run.controller.signal.aborted) {
+          releaseInFlightSend(true);
+          return;
+        }
       }
 
       // Only a thread with a run in flight can absorb a steer. A registered
@@ -3376,7 +3423,12 @@ export class BackendGraphWebSocketService {
       const existing = activeRun && !activeRun.signal.aborted ? GraphRegistry.get(threadId) : undefined;
       if (existing) {
         if (existing.state.metadata.supportSessionId !== data?.metadata?.supportSessionId && data?.metadata?.supportSessionId) {
-          await this.applySupportSessionCapability(existing.state, data?.metadata);
+          try {
+            await this.applySupportSessionCapability(existing.state, data?.metadata);
+          } catch (error) {
+            releaseInFlightSend(true);
+            throw error;
+          }
         }
         if (send && humanThreadId && this.cancelledHumanSend(channelId, humanThreadId, send)) return;
         // The run can finish while support capabilities are loaded. Only append
@@ -3398,7 +3450,8 @@ export class BackendGraphWebSocketService {
           ? [{ type: 'text', text: contextualContent }, ...attachments.filter((a: any) => a?.type === 'image' && a?.source?.type === 'base64')]
           : contextualContent;
 
-        injectSteer(existing.state, {
+        const steerSend: HumanSendDispatch | undefined = send ? { ...send, route: 'steer', path: 'injected' } : undefined;
+        const takenLive = injectSteer(existing.state, {
           id:        send ? `user_${ send.sendId }` : nextMessageId(),
           role:      'user',
           content:   messageContent,
@@ -3409,9 +3462,9 @@ export class BackendGraphWebSocketService {
             source: data?.metadata?.source || 'inject',
             inputSource: data?.metadata?.inputSource || 'keyboard',
           },
-        } as any);
-        if (send) {
-          this.acceptHumanSend(channelId, threadId, { ...send, route: 'steer', path: 'injected' });
+        } as any, steerSend ? { onDelivered: () => this.markHumanSendDeliveredLive(channelId, threadId, steerSend) } : {});
+        if (steerSend) {
+          this.acceptHumanSend(channelId, threadId, steerSend, takenLive);
           // A steer into an already-running Sulla chat makes it the chat the human is using now.
           this.observeDefaultSullaChat({
             channelId, threadId, agentId: String((existing.state.metadata as any)?.agentId || existing.state.metadata.wsChannel || ''),
@@ -3423,19 +3476,28 @@ export class BackendGraphWebSocketService {
         }
       }
 
-      if (channelId === MOBILE_RELAY_CHANNEL_ID) return;
+      if (channelId === MOBILE_RELAY_CHANNEL_ID) {
+        releaseInFlightSend(true);
+        return;
+      }
 
       // Graph not found — fall through to full dispatch (triggers execution)
       console.log(`[BackendGraphWS] inject_message: no running state for thread ${ threadId }, falling back to full dispatch`);
     }
 
-    if (msg.type !== 'user_message' && msg.type !== 'inject_message') return;
+    if (msg.type !== 'user_message' && msg.type !== 'inject_message') {
+      releaseInFlightSend(true);
+      return;
+    }
 
     const data = typeof msg.data === 'string' ? { content: msg.data } : (msg.data as any);
     const content = (data?.content ?? '').trim();
     const hasAttachments = (Array.isArray(data?.metadata?.attachments) && data.metadata.attachments.length > 0)
       || (Array.isArray(data?.metadata?.fileReferences) && data.metadata.fileReferences.length > 0);
-    if (!content && !hasAttachments) return;
+    if (!content && !hasAttachments) {
+      releaseInFlightSend(true);
+      return;
+    }
 
     // A hidden sub-agent opened in a tab is still driven by its spawn_agent
     // runner. A message typed into that tab steers the live run; starting a
@@ -3449,13 +3511,20 @@ export class BackendGraphWebSocketService {
       const delegatedState = delegated.state;
       const hasLiveWaiter = parkedWaiter;
       if (delegatedState.metadata.supportSessionId !== data?.metadata?.supportSessionId && data?.metadata?.supportSessionId) {
-        await this.applySupportSessionCapability(delegatedState, data?.metadata);
+        try {
+          await this.applySupportSessionCapability(delegatedState, data?.metadata);
+        } catch (error) {
+          releaseInFlightSend(true);
+          throw error;
+        }
       }
       if (send && humanThreadId && this.cancelledHumanSend(channelId, humanThreadId, send)) return;
       const stillDelegated = GraphRegistry.get(data.threadId as string)?.state === delegatedState
         && (hasLiveWaiter || (delegatedState.metadata as any)?.delegatedRunActive);
       if (stillDelegated) {
-        injectSteer(delegatedState, {
+        const delegatedThreadId = data.threadId as string;
+        const steerSend: HumanSendDispatch | undefined = send ? { ...send, route: 'steer', path: 'injected' } : undefined;
+        const takenLive = injectSteer(delegatedState, {
           id:        send ? `user_${ send.sendId }` : nextMessageId(),
           role:      'user',
           content,
@@ -3466,10 +3535,10 @@ export class BackendGraphWebSocketService {
             source: data?.metadata?.source || 'inject',
             inputSource: data?.metadata?.inputSource || 'keyboard',
           },
-        } as any);
-        if (send) this.acceptHumanSend(channelId, data.threadId as string, { ...send, route: 'steer', path: 'injected' });
-        if (parkedWaiter) agentJobLifecycle.wake(data.threadId as string);
-        console.log(`[BackendGraphWS] Steered delegated run ${ data.threadId }`);
+        } as any, steerSend ? { onDelivered: () => this.markHumanSendDeliveredLive(channelId, delegatedThreadId, steerSend) } : {});
+        if (steerSend) this.acceptHumanSend(channelId, delegatedThreadId, steerSend, takenLive);
+        if (parkedWaiter) agentJobLifecycle.wake(delegatedThreadId);
+        console.log(`[BackendGraphWS] Steered delegated run ${ delegatedThreadId }`);
         return;
       }
     }
@@ -3494,7 +3563,10 @@ export class BackendGraphWebSocketService {
 
     if (channelId === MOBILE_RELAY_CHANNEL_ID) {
       if (msg.type !== 'user_message' || !threadIdFromMsg || typeof data?.relayRunId !== 'string'
-          || this.relayRuns.has(threadIdFromMsg)) return;
+          || this.relayRuns.has(threadIdFromMsg)) {
+        releaseInFlightSend(true);
+        return;
+      }
       const run = { id: data.relayRunId as string, controller: new AbortController() };
       this.relayRuns.set(threadIdFromMsg, run);
       inboundWakeHold.hold(this.abortKey(channelId, threadIdFromMsg), 'inbound mobile relay message');
@@ -3503,6 +3575,7 @@ export class BackendGraphWebSocketService {
         status = await this.dispatchToAgent(channelId, _triggerType, content, threadIdFromMsg, scopedWorkflowId,
           overrideAgentId, inputSource, metadata, undefined, run.controller);
       } finally {
+        releaseInFlightSend(false);
         this.relayRuns.delete(threadIdFromMsg);
         inboundWakeHold.release(this.abortKey(channelId, threadIdFromMsg));
         this.emitMessage(channelId, 'relay_dispatch_complete', {
@@ -4503,6 +4576,9 @@ export class BackendGraphWebSocketService {
               ...(jobMessageIds.length ? { jobMessageIds, jobMessageThreadId: threadId } : {}),
               ...(inboxMessageIds.length ? { inboxMessageIds } : {}),
             })
+              .then(status => {
+                if (status === 'accepted' && continuationSend) this.markHumanSendDeliveredLive(channelId, threadId, continuationSend);
+              })
               .catch(err => console.error('[BackendGraphWS] Failed to dispatch follow-up steer:', err));
           } else if (!runAbort?.signal.aborted && (turnConsumedInput || metadata?.source !== 'orchestrator_job_message')) {
           // An orchestrator message that arrived while this thread was busy

@@ -184,6 +184,156 @@ describe('human message acceptance during an active run', () => {
     expect(sent.filter(item => item.msg.type === 'human_send_receipt').map(item => item.msg.data.status)).toEqual(['accepted']);
   });
 
+  it('tells the renderer whether a steer reached the live turn or waits for the next step, then promotes on delivery', async() => {
+    // risk: Send now into a provider without live input (CLI agents, API models mid-tool) looks like nothing happened,
+    // and later delivery must clear the pending row without duplicating synchronous live receipts
+    const { state, sent, handle } = await createIntakeHarness();
+    const { onSteer } = await import('../../../utils/steerChannel');
+    const send = (sendId: string) => handle('inject_message', { content: sendId, threadId, metadata: {}, humanSend: { sendId, route: 'steer', enqueuedAtMs: 400 } });
+
+    await send('hs-next-step');
+    await send('hs-next-step'); // retried packet keeps the same answer while still deferred
+    const stop = onSteer(state, () => true); // consumes the deferred steer -> emits deliveredLive: true
+    await send('hs-next-step'); // duplicate after delivery now reflects deliveredLive: true
+    await send('hs-live'); // synchronous live steer emits ONLY one receipt (deliveredLive: true)
+    stop();
+
+    const receipts = sent.filter(item => item.msg.type === 'human_send_receipt').map(item => [item.msg.data.sendId, item.msg.data.deliveredLive]);
+    expect(receipts).toEqual([
+      ['hs-next-step', false],
+      ['hs-next-step', false],
+      ['hs-next-step', true],
+      ['hs-next-step', true],
+      ['hs-live', true],
+    ]);
+  });
+
+  it('promotes a deferred steer to deliveredLive: true when markSteerDelivered or reofferPendingSteers fires, including delegated runs', async() => {
+    // risk: pending row stays stuck as "Delivered — next step" for the entire multi-cycle run after the model starts reading it
+    const { service, state, sent, handle } = await createIntakeHarness();
+    const { markSteerDelivered, markSteerPending, onSteer, reofferPendingSteers } = await import('../../../utils/steerChannel');
+
+    // 1. Deferred steer promoted via direct markSteerDelivered (e.g. BaseNode.onModelRequestStart)
+    await handle('inject_message', {
+      content: 'read on next step', threadId, metadata: {},
+      humanSend: { sendId: 'hs-direct', route: 'steer', enqueuedAtMs: 500 },
+    });
+    expect(sent.filter(item => item.msg.type === 'human_send_receipt').map(item => [item.msg.data.sendId, item.msg.data.deliveredLive]))
+      .toEqual([['hs-direct', false]]);
+
+    markSteerDelivered(state.messages[0], 'api_prompt');
+    // Repeated markSteerPending + markSteerDelivered must be idempotent (no duplicate receipts)
+    markSteerPending(state.messages[0]);
+    markSteerDelivered(state.messages[0], 'api_prompt');
+
+    // Duplicate cancel_human_send after promotion also reflects deliveredLive: true
+    await handle('cancel_human_send', { threadId, sendIds: ['hs-direct'] });
+
+    expect(sent.filter(item => item.msg.type === 'human_send_receipt').map(item => [item.msg.data.sendId, item.msg.data.deliveredLive]))
+      .toEqual([['hs-direct', false], ['hs-direct', true], ['hs-direct', true]]);
+    expect(service.humanSendReceipts.get(`${ channelId }|${ threadId }|hs-direct`)?.deliveredLive).toBe(true);
+
+    // 2. Deferred steer promoted via reofferPendingSteers (e.g. post-tool boundary)
+    let acceptNow = false;
+    const stop = onSteer(state, () => acceptNow);
+    await handle('inject_message', {
+      content: 'wait for tool end', threadId, metadata: {},
+      humanSend: { sendId: 'hs-reoffer', route: 'steer', enqueuedAtMs: 510 },
+    });
+    expect(sent.filter(item => item.msg.type === 'human_send_receipt' && item.msg.data.sendId === 'hs-reoffer')
+      .map(item => item.msg.data.deliveredLive)).toEqual([false]);
+
+    acceptNow = true;
+    reofferPendingSteers(state);
+    stop();
+    expect(sent.filter(item => item.msg.type === 'human_send_receipt' && item.msg.data.sendId === 'hs-reoffer')
+      .map(item => item.msg.data.deliveredLive)).toEqual([false, true]);
+
+    // 3. Delegated running thread also promotes when markSteerDelivered fires
+    (state.metadata as any).delegatedRunActive = true;
+    service.activeAborts.clear();
+    await handle('inject_message', {
+      content: 'delegated steer', threadId, metadata: {},
+      humanSend: { sendId: 'hs-delegated', route: 'steer', enqueuedAtMs: 520 },
+    });
+    const delegatedMsg = state.messages.find(m => m.id === 'user_hs-delegated');
+    expect(delegatedMsg).toBeTruthy();
+    markSteerDelivered(delegatedMsg, 'api_prompt');
+    expect(sent.filter(item => item.msg.type === 'human_send_receipt' && item.msg.data.sendId === 'hs-delegated')
+      .map(item => item.msg.data.deliveredLive)).toEqual([false, true]);
+  });
+
+  it('promotes deferred steer ledger entries to deliveredLive: true when replayed as a run-end follow-up turn', async() => {
+    // risk: a leftover steer replayed as a follow-up turn previously hit prior in acceptHumanSend and re-emitted deliveredLive: false
+    const { service, state, sent, handle } = await createIntakeHarness();
+    const { takePendingSteers } = await import('../../../utils/steerChannel');
+
+    await handle('inject_message', {
+      content: 'leftover 1', threadId, metadata: {},
+      humanSend: { sendId: 'hs-leftover-1', route: 'steer', enqueuedAtMs: 700 },
+    });
+    await handle('inject_message', {
+      content: 'leftover 2', threadId, metadata: {},
+      humanSend: { sendId: 'hs-leftover-2', route: 'steer', enqueuedAtMs: 705 },
+    });
+    expect(service.humanSendReceipts.get(`${ channelId }|${ threadId }|hs-leftover-1`)?.deliveredLive).toBe(false);
+    expect(service.humanSendReceipts.get(`${ channelId }|${ threadId }|hs-leftover-2`)?.deliveredLive).toBe(false);
+
+    const leftovers = takePendingSteers(state as any);
+    expect(leftovers).toHaveLength(2);
+
+    // Follow-up turn accepts the coalesced continuationSend (route: 'new_turn', deliveredLive: undefined)
+    const continuationSend = {
+      sendId: 'hs-leftover-1',
+      coalescedSendIds: ['hs-leftover-2'],
+      route: 'new_turn' as const,
+      path: 'sent_fresh' as const,
+      enqueuedAtMs: 700,
+    };
+    expect(service.acceptHumanSend(channelId, threadId, continuationSend)).toBe(true);
+    expect(service.humanSendReceipts.get(`${ channelId }|${ threadId }|hs-leftover-1`)?.deliveredLive).toBe(true);
+    expect(service.humanSendReceipts.get(`${ channelId }|${ threadId }|hs-leftover-2`)?.deliveredLive).toBe(true);
+
+    // Duplicate cancel_human_send after promotion also reports deliveredLive: true
+    await handle('cancel_human_send', { threadId, sendIds: ['hs-leftover-1', 'hs-leftover-2'] });
+    expect(sent.filter(item => item.msg.type === 'human_send_receipt' && item.msg.data.sendId === 'hs-leftover-1')
+      .map(item => item.msg.data.deliveredLive)).toEqual([false, true, true]);
+    expect(sent.filter(item => item.msg.type === 'human_send_receipt' && item.msg.data.sendId === 'hs-leftover-2')
+      .map(item => item.msg.data.deliveredLive)).toEqual([false, true, true]);
+  });
+
+  it('does not leak humanSendInFlight on early exits so retries with the same sendId are not blackholed', async() => {
+    // risk: an early return after adding sendKey to humanSendInFlight permanently swallows every subsequent retry with that sendId
+    const { service, state, sent, handle } = await createIntakeHarness();
+
+    // Early exit: unknown msg.type with a valid humanSend + content
+    await handle('unknown_message_type', {
+      content: 'ignored type', threadId, metadata: {},
+      humanSend: { sendId: 'hs-early-unknown', route: 'steer', enqueuedAtMs: 600 },
+    });
+    expect(service.humanSendInFlight.size).toBe(0);
+    expect(sent.filter(item => item.msg.type === 'human_send_receipt' && item.msg.data.sendId === 'hs-early-unknown')
+      .map(item => item.msg.data.status)).toEqual(['rejected']);
+
+    // Subsequent valid retry with the same sendId succeeds cleanly instead of being dropped as in-flight
+    await handle('inject_message', {
+      content: 'now valid', threadId, metadata: {},
+      humanSend: { sendId: 'hs-early-unknown', route: 'steer', enqueuedAtMs: 600 },
+    });
+    expect(state.messages.some(m => m.id === 'user_hs-early-unknown')).toBe(true);
+    expect(service.humanSendInFlight.size).toBe(0);
+
+    // Early exit: mobile relay channel with no active relay run
+    service.relayRuns = new Map();
+    await service.handleChannelMessage('mobile-relay', 'mobile-relay', {
+      type: 'inject_message',
+      data: { content: 'relay steer', threadId, metadata: {}, humanSend: { sendId: 'hs-relay-early', route: 'steer', enqueuedAtMs: 610 } },
+    });
+    expect(service.humanSendInFlight.size).toBe(0);
+    expect(sent.filter(item => item.msg.type === 'human_send_receipt' && item.msg.data.sendId === 'hs-relay-early')
+      .map(item => item.msg.data.status)).toEqual(['rejected']);
+  });
+
   it('appends five rapid steers once each and preserves send order', async() => {
     // risk: bursts of typed messages must be delivered once and in FIFO order
     const { service, state, handle } = await createIntakeHarness();
