@@ -23,7 +23,7 @@ export interface AgentContainerWorkspaceInventoryPort {
 export type DependencyReclaimGateAttempt<T> = { ran: true; value: T } | { ran: false };
 
 /**
- * Per-persistence-hash exclusion with the save/remove pass and the launcher (Story B's
+ * Per-persistence-hash exclusion with the container remover and the launcher (the shared
  * AgentWorkspaceRemovalGate fits structurally). A stopped container's overlay is only touched while
  * the gate is free, so a wake that starts relaunching it is never raced.
  */

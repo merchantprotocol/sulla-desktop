@@ -120,14 +120,14 @@ function byteSize(value:number | null | undefined) {
 
 const agentContainerPruneStatusText = computed(() => {
   const config = agentContainerPruneStatus.value?.config;
-  const retentionHours = config ? config.retentionMs / (60 * 60 * 1_000) : 1;
+  const retentionHours = config ? config.retentionMs / (60 * 60 * 1_000) : 24;
   const retentionLabel = Number.isInteger(retentionHours) ? String(retentionHours) : retentionHours.toFixed(1);
   const threshold = config?.thresholdPercent ?? 90;
   const lastResult = agentContainerPruneStatus.value?.lastResult;
   const lastRun = lastResult ? new Date(lastResult.finishedAt).toLocaleString() : 'not yet run';
   const freed = byteSize(lastResult?.totalBytesFreed ?? 0);
 
-  return `Finished agent containers are removed automatically after ${ retentionLabel } h, or right away when disk reaches ${ threshold }%. Last run: ${ lastRun }, freed ${ freed }.`;
+  return `Idle agent containers (parked, finished, stopped or failed) are removed after ${ retentionLabel } h with no save step, or sooner when disk reaches ${ threshold }%. Last run: ${ lastRun }, freed ${ freed }.`;
 });
 
 async function loadAgentContainerPruneStatus() {

@@ -33,7 +33,7 @@ export interface AgentContainerInventoryItem {
   finishedAtMs: number | null;
   createdAtMs: number | null;
   startedAt: string | null;
-  /** Exact State.FinishedAt string so save/remove races compare the inspected run, not rounded milliseconds. */
+  /** Exact State.FinishedAt string so remove races compare the inspected run, not rounded milliseconds. */
   finishedAt?: string | null;
   sizeRwBytes: number | null;
   /** Absolute bind-mount sources; optional so legacy fixtures stay valid. */
@@ -134,27 +134,11 @@ export interface AgentWorkspaceGitStateReading {
   gitStateError?: string;
 }
 
-/** One entry of a workspace directory, relative to `<conversations root>/<hash>`. */
-export interface AgentWorkspaceShallowEntry {
-  path: string;
-  directory: boolean;
-}
-
 /** Cheap per-directory facts gathered by one guest listing. */
 export interface AgentWorkspaceDirectoryListing extends AgentWorkspaceGitStateReading {
   hash: string;
   /** Newest mtime of the directory and its direct children; the remover re-checks the full tree. */
   newestShallowMtimeMs: number | null;
-  /**
-   * Newest mtime of the direct children only, excluding only valid root receipt/temp metadata and
-   * the directory itself. Used for receipt diagnostics; missing or null never authorizes removal.
-   */
-  newestShallowContentMtimeMs?: number | null;
-  /**
-   * Direct children (minus valid receipt metadata and removal trash) plus children of `home/` and
-   * `workspace/`. Used for receipt diagnostics; missing or null never authorizes removal.
-   */
-  shallowEntries?: AgentWorkspaceShallowEntry[] | null;
   legacyRepoPresent: boolean;
   /** Symlinked, non-directory or cross-device entry: never removed. */
   unsafe: boolean;
