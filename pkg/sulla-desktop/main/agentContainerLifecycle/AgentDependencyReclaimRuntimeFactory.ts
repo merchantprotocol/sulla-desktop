@@ -12,7 +12,7 @@ import { AgentContainerWorkspaceLocator } from './AgentContainerWorkspaceLocator
 import { AgentDependencyIdleReclaimPass, type DependencyReclaimWorkspaceGate } from './AgentDependencyIdleReclaimPass';
 import { AgentDependencyIdleReclaimScheduler } from './AgentDependencyIdleReclaimScheduler';
 import { AgentDependencyReclaimer } from './AgentDependencyReclaimer';
-import type { DependencyReclaimLogger } from './AgentDependencyReclaimTypes';
+import type { DependencyReclaimClock, DependencyReclaimLogger } from './AgentDependencyReclaimTypes';
 import { DependencyReclaimBeforeStopHook, type ContainerBeforeStopHook, type DependencyReclaimSettingsPort } from './ContainerBeforeStopHook';
 import { PruneDependencyReclaimerAdapter } from './PruneDependencyReclaimerAdapter';
 
@@ -24,16 +24,17 @@ export class AgentDependencyReclaimRuntimeFactory {
     private readonly conversationsRoot: string = GUEST_CONVERSATIONS_ROOT,
     private readonly settings: DependencyReclaimSettingsPort = new VmStorageMaintenanceSettingsStore({
       get: (property, defaultValue) => SullaSettingsModel.get(property, defaultValue),
-      // Read-only here: settings are written by the storage maintenance IPC only.
+      // Read-only here: settings (and the 24 h migration) are written by the storage maintenance store only.
       set: async() => { throw new Error('Dependency reclaim never writes storage settings') },
-    }),
+    }, { migrate: false }),
+    private readonly clock: DependencyReclaimClock = { now: () => Date.now() },
   ) {}
 
   createLocator(): AgentContainerWorkspaceLocator {
     return new AgentContainerWorkspaceLocator({ run: args => this.guestCommand(['docker', ...args], undefined, 30_000) }, this.conversationsRoot);
   }
 
-  /** Story B (low-disk C6) uses this through the DependencyReclaimer interface. */
+  /** The low-disk (C6) prune step uses this through the DependencyReclaimer interface. */
   createReclaimer(): AgentDependencyReclaimer {
     return new AgentDependencyReclaimer(
       new GuestDockerContainerExec((args, input, timeoutMs) => this.guestCommand(args, input, timeoutMs)),
@@ -54,9 +55,9 @@ export class AgentDependencyReclaimRuntimeFactory {
     return new PruneDependencyReclaimerAdapter(this.createLocator(), this.createReclaimer(), gate);
   }
 
-  /** C1: the 5-minute idle pass. Pass Story B's shared AgentWorkspaceRemovalGate once both are on one branch. */
-  createScheduler(gate?: DependencyReclaimWorkspaceGate): AgentDependencyIdleReclaimScheduler {
-    const pass = new AgentDependencyIdleReclaimPass(this.createLocator(), this.createReclaimer(), this.settings, this.logger, undefined, gate);
+  /** C1: the 5-minute idle pass, gated by the shared AgentWorkspaceRemovalGate (required). */
+  createScheduler(gate: DependencyReclaimWorkspaceGate): AgentDependencyIdleReclaimScheduler {
+    const pass = new AgentDependencyIdleReclaimPass(this.createLocator(), this.createReclaimer(), this.settings, this.logger, this.clock, gate);
     return new AgentDependencyIdleReclaimScheduler(pass, this.logger);
   }
 }
