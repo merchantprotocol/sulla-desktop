@@ -177,9 +177,17 @@ function pruner(
   docker: FakeDocker,
   settings: AgentContainerLifecycleSettings = SETTINGS,
   reclaim?: AgentContainerDependencyReclaimerPort,
-  stoppedProbe?: StoppedAgentContainerGitStatePort,
+  stoppedProbe?: Partial<StoppedAgentContainerGitStatePort>,
 ): AgentContainerPruner {
-  const gitSafety = new AgentContainerGitSafetyGate({ directories: docker, stoppedProbe });
+  // Default offline port: the docker-diff listing finds exactly the receipt's repos (so a clean receipt cross-checks), and the full probe proves nothing.
+  const port: StoppedAgentContainerGitStatePort = {
+    probe:        stoppedProbe?.probe ?? (async() => ({ state: 'unknown' as const, detail: 'no offline proof in this test' })),
+    listGitRoots: stoppedProbe?.listGitRoots ?? (async container => ({
+      state: 'listed' as const,
+      roots: (docker.receipts.get(container.persistenceHash ?? '')?.gitState?.repos ?? []).map(repo => repo.path),
+    })),
+  };
+  const gitSafety = new AgentContainerGitSafetyGate({ directories: docker, stoppedProbe: port });
   const remover = new AgentContainerRemover({ inventory: docker, gate: new AgentWorkspaceRemovalGate(), logger: silent, gitSafety });
   let held = false;
   return new AgentContainerPruner({
@@ -539,6 +547,29 @@ describe('S5 · dead containers of finished jobs are removed; parked, chat and u
     expect(probe).toHaveBeenCalledTimes(1);
     expect(docker.removed).toEqual([]);
     expect(result.skippedCounts['unpushed-work']).toBe(1);
+  });
+
+  // Story: Cleanup never deletes a stopped agent container with unpushed git work (F2/M2)
+  // Asked: 2026-12-16 · Source: epic review message from orchestrator (#4047 F2)
+  // Catches: a clean receipt being trusted when docker diff lists a repo the receipt never scanned
+  it('keeps a container whose clean v2 receipt does not cover a repo the offline listing found, and removes it when every listed repo is covered', async() => {
+    const clean = { branch: 'main', head: 'a', dirtyFiles: 0, unpushedCommits: 0, upstream: 'origin/main' };
+    const uncovered = generation('uc', 'agent-job-uc', 2 * HOUR);
+    const covered = generation('cv', 'agent-job-cv', 2 * HOUR);
+    docker.add(uncovered, COMPLETED).receipt(uncovered, { repos: [{ path: '/workspace/repo', ...clean }] });
+    docker.add(covered, COMPLETED).receipt(covered, { repos: [{ path: '/workspace/repo', ...clean }] });
+    const listGitRoots = vi.fn(async (c: AgentContainerInventoryItem) => ({
+      state: 'listed' as const,
+      roots: c.name === uncovered.name ? ['/workspace/repo', '/var/tmp/other'] : ['/workspace/repo'],
+    }));
+    const probe = vi.fn(async() => ({ state: 'unknown' as const, detail: 'cannot prove' }));
+
+    const result = await pruner(docker, SETTINGS, undefined, { probe, listGitRoots }).runScheduledPass();
+
+    expect(docker.removed).toEqual(['cv']);
+    expect(docker.containers.has('uc')).toBe(true);
+    expect(result.skippedCounts['git-state-unknown']).toBe(1);
+    expect(probe).toHaveBeenCalledTimes(1);
   });
 
   // Story: Cleanup never deletes a stopped agent container that was started again while its git state was being checked (F1)
