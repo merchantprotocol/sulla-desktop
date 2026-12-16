@@ -151,6 +151,38 @@ it('backs off startup reads and failed passes on the single scheduler timer', as
   await scheduler.stop();
 });
 
+// Story: Jonathon's storage sweep keeps exactly one owner timer: a pass in flight is never doubled by a second wake, and the pass hands the timer on when it ends
+// Asked: 2026-12-15 · Source: hourly storage sweep S7 / epic CI run 49541717111
+// Catches: a settings change mid-pass arming a redundant timer, or a pass made stale by that change ending with no timer armed at all
+it('never arms a second timer while a pass is in flight and re-arms once after a stale pass ends', async() => {
+  const timers = new FakeTimers();
+  const release = deferred<typeof result>();
+  const entered = deferred<void>();
+  let current = settings();
+  let listener!: (value: VmStorageMaintenanceSettings) => void;
+  const runner = { runPass: vi.fn(async() => { entered.resolve(); return release.promise; }) };
+  const scheduler = new VmStorageRetentionScheduler(runner, {
+    read: vi.fn(async() => current),
+    onChange: vi.fn(callback => { listener = callback; return vi.fn(); }),
+  }, logger, 0, 60_000, timers, 0, 1, () => 1_000);
+  const armed = () => timers.pending.filter(timer => !timer.cancelled).length;
+
+  await scheduler.start();
+  timers.take();
+  const scheduled = scheduler.runScheduled();
+  await entered.promise;
+  expect(armed()).toBe(0);
+
+  current = settings({ pressureCooldownMinutes: 2 }); listener(current);
+  expect(armed()).toBe(0);
+
+  release.resolve(result);
+  await scheduled;
+  expect(armed()).toBe(1);
+  await scheduler.stop();
+  expect(armed()).toBe(0);
+});
+
 // Story: Jonathon's maintenance master switch fails closed for real mutations, while an explicit dry-run remains available for safe reporting
 // Asked: 2026-12-14 · Source: hourly storage sweep brief / PR #3919
 // Catches: disabled or unreadable master state allowing mutation, or disabled state unnecessarily blocking a dry-run

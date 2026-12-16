@@ -193,7 +193,7 @@ export class VmStorageRetentionScheduler {
       } catch {
         return undefined;
       } finally {
-        if (this.isCurrent(requestedLease)) this.rearmTimer();
+        this.rearmTimer();
       }
     }
     if (this.settingsRetryNotBeforeMs !== undefined && this.now() < this.settingsRetryNotBeforeMs) {
@@ -294,7 +294,9 @@ export class VmStorageRetentionScheduler {
       this.logFailure('scheduled pass', error);
       return undefined;
     } finally {
-      if (this.isCurrent(lease)) this.rearmTimer();
+      // Re-arm from current state even when this pass went stale: timers are never
+      // armed while a pass is in flight, so the pass that ends must hand the slot on.
+      this.rearmTimer();
     }
   }
 
@@ -367,7 +369,9 @@ export class VmStorageRetentionScheduler {
       if (!result) throw new Error('VM storage maintenance pass did not complete.');
       return result;
     } finally {
-      if (this.isCurrent(lease)) this.rearmTimer();
+      // Re-arm from current state even when this pass went stale: timers are never
+      // armed while a pass is in flight, so the pass that ends must hand the slot on.
+      this.rearmTimer();
     }
   }
 
@@ -401,7 +405,9 @@ export class VmStorageRetentionScheduler {
   }
 
   private armNextTimer(settings = this.latestSettings): void {
-    if (!this.started || this.timer !== undefined) return;
+    // One owner: while a pass holds the admission slot, its completion re-arms the
+    // timer. Arming here too would wake a second, redundant scheduled run mid-pass.
+    if (!this.started || this.timer !== undefined || this.inFlight) return;
     const nowMs = this.now();
     let deadline: number;
 
