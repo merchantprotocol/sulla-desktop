@@ -29,6 +29,7 @@ import type {
 } from './AgentContainerLifecycleTypes';
 import { AgentContainerPruneWorkQueue } from './AgentContainerPruneWorkQueue';
 import { AgentContainerRemover } from './AgentContainerRemover';
+import { AgentContainerSupersessionIndex } from './AgentContainerSupersessionIndex';
 
 /** Idle-removal lifecycle (C2'/C4'/C6). No save step; removals go through the remover. */
 export interface AgentContainerLifecycleDependencies {
@@ -278,16 +279,20 @@ export class AgentContainerPruner {
     const { trigger, dryRun, startedAt, before, simulatedUsagePercent, inventory, lifecycle } = input;
     const { settings } = lifecycle;
     const freeBefore = this.vmFreeBytes(before);
-    const underTrigger = freeBefore !== undefined && freeBefore < settings.lowDiskTriggerFreeBytes;
+    const usedBefore = this.vmUsedPercent(before);
+    const usedTrigger = settings.lowDiskTriggerUsedPercent;
+    const overUsedTrigger = usedTrigger !== undefined && usedBefore !== undefined && usedBefore >= usedTrigger;
+    const underTrigger = (freeBefore !== undefined && freeBefore < settings.lowDiskTriggerFreeBytes) || overUsedTrigger;
     const mode: AgentContainerLifecycleMode = underTrigger || settings.pressureLowDisk === true ? 'low-disk' : 'timer';
     const path: AgentContainerPrunePath = mode === 'low-disk' || input.path === 'pressure' ? 'pressure' : 'timer';
     const skippedCounts: Record<string, number> = {};
     const candidates: AgentContainerLifecycleCandidate[] = [];
     let activeContainerCount = 0;
+    const supersession = new AgentContainerSupersessionIndex(inventory);
     for (const container of inventory) {
       const evidence = await this.readPruneEvidence(container);
       if (this.isActive(container, evidence)) activeContainerCount++;
-      const decision = lifecycle.policy.assess(container, evidence, this.now(), mode);
+      const decision = lifecycle.policy.assess(container, evidence, this.now(), mode, { supersededBy: supersession.supersededBy(container) });
       if (decision.action === 'keep') {
         this.increment(skippedCounts, decision.reason);
         continue;
@@ -296,7 +301,7 @@ export class AgentContainerPruner {
     }
     this.orderLifecycleCandidates(candidates);
     if (mode === 'low-disk') {
-      const cause = underTrigger ? `VM free ${ freeBefore } bytes < trigger ${ settings.lowDiskTriggerFreeBytes }` : `storage pressure at the 95% tier (VM free ${ freeBefore } bytes)`;
+      const cause = overUsedTrigger ? `VM disk ${ usedBefore }% used >= trigger ${ usedTrigger }%` : underTrigger ? `VM free ${ freeBefore } bytes < trigger ${ settings.lowDiskTriggerFreeBytes }` : `storage pressure at the 95% tier (VM free ${ freeBefore } bytes)`;
       this.dependencies.logger.warn(`Low disk: ${ cause }; timers overridden until free > ${ settings.lowDiskTargetFreeBytes }.`);
     }
 
@@ -316,7 +321,9 @@ export class AgentContainerPruner {
     } else {
       const targetReached = () => {
         const free = this.vmFreeBytes(after);
-        return mode === 'low-disk' && free !== undefined && free > settings.lowDiskTargetFreeBytes;
+        const used = this.vmUsedPercent(after);
+        const underUsedTrigger = usedTrigger === undefined || (used !== undefined && used < usedTrigger);
+        return mode === 'low-disk' && free !== undefined && free > settings.lowDiskTargetFreeBytes && underUsedTrigger;
       };
       if (mode === 'low-disk') {
         after = await this.reclaimDependencies(inventory, lifecycle, simulatedUsagePercent, after);
@@ -327,7 +334,8 @@ export class AgentContainerPruner {
         const outcome = await this.remover.remove({
           container: candidate.container,
           reason: candidate.decision.reason,
-          stillRemovable: async latest => lifecycle.policy.assess(latest, await this.readPruneEvidence(latest), this.now(), mode).action === 'remove',
+          stillRemovable: async latest => lifecycle.policy.assess(latest, await this.readPruneEvidence(latest), this.now(), mode,
+            { supersededBy: supersession.supersededBy(latest) }).action === 'remove',
         });
         if (outcome.status === 'skipped') {
           this.increment(skippedCounts, outcome.reason);
@@ -343,8 +351,13 @@ export class AgentContainerPruner {
           this.dependencies.logger.info(`Low disk: removed ${ candidate.container.name } (${ candidate.decision.state }) freed ${ freed } bytes (SizeRw ${ String(outcome.sizeRwBytes) }); VM free now ${ String(freeNow) } bytes.`);
         }
       };
-      const queue = new AgentContainerPruneWorkQueue(mode === 'low-disk' ? 1 : lifecycle.concurrency ?? 2);
-      await queue.run(candidates, removeOne, () => !targetReached());
+      if (mode === 'low-disk') {
+        await new AgentContainerPruneWorkQueue(1).run(candidates, removeOne, () => !targetReached());
+      } else {
+        // Generations of one job share a persistence hash (one removal gate): remove them in turn, not side by side.
+        const removeGroup = async(group: AgentContainerLifecycleCandidate[]) => { for (const candidate of group) await removeOne(candidate) };
+        await new AgentContainerPruneWorkQueue(lifecycle.concurrency ?? 2).run(this.groupByGate(candidates), removeGroup);
+      }
       if (mode === 'low-disk' && !targetReached()) {
         message ??= `Low disk: VM free ${ String(this.vmFreeBytes(after)) } bytes is still under the target after removing ${ removed.length } containers; running agents and chats are never touched.`;
         this.dependencies.logger.warn(message);
@@ -392,9 +405,20 @@ export class AgentContainerPruner {
     return after;
   }
 
-  /** C4' order: oldest idle first, whatever the state. */
+  /** Candidates sharing one removal gate, in their existing order. */
+  private groupByGate(candidates: AgentContainerLifecycleCandidate[]): AgentContainerLifecycleCandidate[][] {
+    const groups = new Map<string, AgentContainerLifecycleCandidate[]>();
+    for (const candidate of candidates) {
+      const key = this.remover.gateKey(candidate.container);
+      groups.set(key, [...groups.get(key) ?? [], candidate]);
+    }
+    return [...groups.values()];
+  }
+
+  /** C4' order: replaced generations first (never resumable), then oldest idle first, whatever the state. */
   private orderLifecycleCandidates(candidates: AgentContainerLifecycleCandidate[]): void {
-    candidates.sort((left, right) => left.decision.idleSinceMs - right.decision.idleSinceMs);
+    const rank = (candidate: AgentContainerLifecycleCandidate) => candidate.decision.state === 'superseded' ? 0 : 1;
+    candidates.sort((left, right) => rank(left) - rank(right) || left.decision.idleSinceMs - right.decision.idleSinceMs);
   }
 
   private lifecycleRecord(candidate: AgentContainerLifecycleCandidate): RemovedAgentContainer {
@@ -407,6 +431,15 @@ export class AgentContainerPruner {
       sizeRwBytes: candidate.container.sizeRwBytes,
       reason: candidate.decision.reason,
     };
+  }
+
+  /** VM used percentage: the larger of the VM data disk and the Docker root readings. */
+  private vmUsedPercent(snapshot: DiskUsageSnapshot): number | undefined {
+    const readings = [snapshot.vmData, snapshot.dockerRoot]
+      .filter((outcome): outcome is Extract<DiskUsageProbeOutcome, { ok: true }> => !!outcome?.ok)
+      .map(outcome => outcome.reading.usedPercent)
+      .filter(value => Number.isFinite(value));
+    return readings.length ? Math.max(...readings) : undefined;
   }
 
   /** VM free space: the smaller of the VM data disk and the Docker root readings. */
