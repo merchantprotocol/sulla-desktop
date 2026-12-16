@@ -3,12 +3,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { MEMORY_DOMAINS, type AuthorizedMemoryChange, type AuthorizedMemoryRecord,
+import { MEMORY_DOMAINS, RecallCapacity, type AuthorizedMemoryChange, type AuthorizedMemoryRecord,
   type AuthorizedMemorySource, type RecallEmbedder, type RecallScopeKey } from './RecallTypes';
 import { RecallText } from './RecallText';
 import { RecallRequestDeadline } from './RecallRequestDeadline';
 
-const MAX_RECORDS_PER_DOMAIN = 256;
+/** Live window plus the seeded allotment (see RecallCapacity). */
+const MAX_RECORDS_PER_DOMAIN = RecallCapacity.ROWS_PER_DOMAIN;
 const MAX_DELTA_CHANGES = 1_024;
 const MAX_TEXT_CHARACTERS = 8_000;
 const MAX_VECTOR_DIMENSIONS = 4_096;
@@ -231,7 +232,7 @@ export class AuthorizedRecallIndex {
     if (!snapshot || typeof snapshot !== 'object') return false;
     const candidate = snapshot as { epoch?: unknown; watermark?: unknown; rows?: unknown };
     return this.isOpaqueString(candidate.epoch) && this.isOpaqueString(candidate.watermark, true) &&
-      Array.isArray(candidate.rows) && candidate.rows.length <= MAX_RECORDS_PER_DOMAIN * MEMORY_DOMAINS.length &&
+      Array.isArray(candidate.rows) && candidate.rows.length <= RecallCapacity.ROWS_TOTAL &&
       this.embedder.modelVersion === expectedModelVersion;
   }
 

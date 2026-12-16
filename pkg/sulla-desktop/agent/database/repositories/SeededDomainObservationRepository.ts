@@ -88,6 +88,17 @@ export class SeededDomainObservationRepository {
   static readonly SOURCE_PREFIX = 'seeded:';
   static readonly LEGACY_PREFIX = 'v7:';
   static readonly LOCK_NAME = 'multi_domain_observations.seeded';
+  /**
+   * SQL condition over revision alias `r`: true when the revision carries installer-authored text, i.e. this
+   * repository wrote it ('seeded:<key>') or adopted the v7 migration's copy of a seed/pack item ('v7:seed:...' by
+   * 'memory-seed', 'v7:pack:<slug>:...' by 'memory-pack:<slug>'). Must match the identities heads() owns. Recall
+   * gives these rows their own allotment so live writer rows never push them out of the index.
+   */
+  static readonly INSTALLER_REVISION_SQL = `COALESCE(
+      left(r.source_thread_id, 7) = 'seeded:'
+      OR (left(r.source_thread_id, 8) = 'v7:seed:' AND r.source_agent_id = 'memory-seed')
+      OR (left(r.source_thread_id, 8) = 'v7:pack:' AND r.source_agent_id = 'memory-pack:' || split_part(r.source_thread_id, ':', 3)),
+    FALSE)`;
 
   constructor(
     private readonly database: MultiDomainObservationTransactionalDatabase = postgresClient,

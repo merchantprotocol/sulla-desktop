@@ -4,9 +4,10 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { IndexedMemoryEntry, RecallIndexView } from './AuthorizedRecallIndex';
-import { MEMORY_DOMAINS, type MemoryDomain, type PreparedRecallQuery } from './RecallTypes';
+import { MEMORY_DOMAINS, RecallCapacity, type MemoryDomain, type PreparedRecallQuery } from './RecallTypes';
 
-const MAX_COLD_SCAN_PER_DOMAIN = 256;
+/** Lexical-only scans cover everything the index may hold for a domain, seeded rows included. */
+const MAX_COLD_SCAN_PER_DOMAIN = RecallCapacity.ROWS_PER_DOMAIN;
 const MAX_QUALIFYING_PER_DOMAIN = 16;
 const BM25_K1 = 1.2;
 const BM25_B = 0.75;
