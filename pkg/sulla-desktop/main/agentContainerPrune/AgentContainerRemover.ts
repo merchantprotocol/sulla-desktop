@@ -121,7 +121,8 @@ export class AgentContainerRemover {
       return { status: 'skipped', reason: 'remove-failed' };
     }
     const sizeRwBytes = current.sizeRwBytes ?? request.container.sizeRwBytes;
-    this.dependencies.logger.info(`Removed agent container ${ name } (${ request.reason }); no save step; SizeRw=${ String(sizeRwBytes) }`);
+    const proof = gitSafety.safe && gitSafety.proof ? `; git ${ gitSafety.proof }` : '';
+    this.dependencies.logger.info(`Removed agent container ${ name } (${ request.reason }); no save step${ proof }; SizeRw=${ String(sizeRwBytes) }`);
 
     return { status: 'removed', sizeRwBytes };
   }

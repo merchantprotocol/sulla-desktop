@@ -103,14 +103,19 @@ export interface AgentWorkspaceGitStateTarget {
  * container user's $HOME (depth <= 4, same filesystem only, skipping node_modules), de-duplicated,
  * and prints one tab-separated `R` line per repo. GIT_OPTIONAL_LOCKS=0 keeps `git status` from
  * rewriting the index, so the probe changes nothing it inspects. A count that fails prints -1.
+ * Stash entries are added to the unpushed count, since a stash never leaves the machine.
+ * A root whose `find` fails prints an `E` line, and the script prints a final `D` line only when
+ * the whole scan ran to the end, so "no repositories" is only trusted from a complete, error-free scan.
+ * Shared with StoppedAgentContainerGitStateProbe, which runs it read-only against a stopped container.
  */
-const GIT_STATE_SCRIPT = [
+export const AGENT_WORKSPACE_GIT_STATE_SCRIPT = [
   'export GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0',
   'g() { git -c safe.directory="*" -c core.fsmonitor=false "$@"; }',
   'for root in "$1" /tmp "${HOME:-}"; do',
   '  [ -n "$root" ] && [ -d "$root" ] || continue',
-  '  find "$root" -xdev -maxdepth 4 -name node_modules -prune -o -name .git -print -prune 2>/dev/null',
+  '  find "$root" -xdev -maxdepth 4 -name node_modules -prune -o -name .git -print -prune 2>/dev/null || printf "%s\\n" "!scan-error:$root"',
   'done | sort -u | while IFS= read -r marker; do',
+  '  case "$marker" in "!scan-error:"*) printf "E\\t%s\\n" "${marker#!scan-error:}"; continue ;; esac',
   '  d=$(dirname "$marker")',
   '  cd "$d" 2>/dev/null || continue',
   '  branch=$(g symbolic-ref --quiet --short HEAD 2>/dev/null || true)',
@@ -120,20 +125,44 @@ const GIT_STATE_SCRIPT = [
   '  if [ -z "$head" ]; then unpushed=0',
   '  elif [ -n "$upstream" ]; then unpushed=$(g rev-list --count "@{u}..HEAD" 2>/dev/null) || unpushed=-1',
   '  else unpushed=$(g rev-list --count HEAD --not --remotes 2>/dev/null) || unpushed=-1; fi',
+  // A stash is local-only work too: each stash entry counts as one unpushed commit.
+  '  stashes=0',
+  '  if g rev-parse --verify --quiet refs/stash >/dev/null 2>&1; then stashes=$(g rev-list --walk-reflogs --count refs/stash 2>/dev/null) || stashes=-1; fi',
+  '  if [ "$unpushed" -ge 0 ] 2>/dev/null && [ "$stashes" -ge 0 ] 2>/dev/null; then unpushed=$((unpushed + stashes)); else unpushed=-1; fi',
   '  printf "R\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n" "$d" "$branch" "$head" "$upstream" "$dirty" "$unpushed"',
   'done',
+  'printf "D\\n"',
 ].join('\n');
 
 /** Runs the script under `timeout` when the image has it; the caller's deadline bounds it either way. */
-const GIT_STATE_WRAPPER = 'if command -v timeout >/dev/null 2>&1; then exec timeout "$1" sh -c "$2" sulla-git-state "$3"; else exec sh -c "$2" sulla-git-state "$3"; fi';
+export const AGENT_WORKSPACE_GIT_STATE_WRAPPER = 'if command -v timeout >/dev/null 2>&1; then exec timeout "$1" sh -c "$2" sulla-git-state "$3"; else exec sh -c "$2" sulla-git-state "$3"; fi';
 
-/** Parses the probe's `R` lines into repo states; counts of -1 are reported as unknown. */
+/** One parsed probe run: repos, repos whose counts failed, roots whose scan failed, and whether the scan finished. */
+export interface AgentWorkspaceGitStateScan {
+  repos:         AgentWorkspaceGitRepoState[];
+  unknownCounts: string[];
+  scanErrors:    string[];
+  /** The script's final `D` line was seen: the scan ran to the end and was not cut off. */
+  completed:     boolean;
+}
+
+/** Parses the probe's `R`/`E`/`D` lines into repo states; counts of -1 are reported as unknown. */
 export class AgentWorkspaceGitStateParser {
-  parse(stdout: string): { repos: AgentWorkspaceGitRepoState[]; unknownCounts: string[] } {
+  parse(stdout: string): AgentWorkspaceGitStateScan {
     const repos: AgentWorkspaceGitRepoState[] = [];
     const unknownCounts: string[] = [];
+    const scanErrors: string[] = [];
+    let completed = false;
     for (const line of stdout.split('\n')) {
       const fields = line.split('\t');
+      if (fields[0] === 'D' && fields.length === 1) {
+        completed = true;
+        continue;
+      }
+      if (fields[0] === 'E' && fields.length === 2) {
+        scanErrors.push(fields[1]);
+        continue;
+      }
       if (fields[0] !== 'R' || fields.length !== 7) continue;
       const [, repoPath, branch, head, upstream, dirty, unpushed] = fields;
       const dirtyFiles = this.count(dirty);
@@ -148,7 +177,7 @@ export class AgentWorkspaceGitStateParser {
         upstream: upstream || null,
       });
     }
-    return { repos, unknownCounts };
+    return { repos, unknownCounts, scanErrors, completed };
   }
 
   private count(value: string): number {
@@ -216,20 +245,29 @@ export class AgentWorkspaceGitStateRecorder {
       const innerSeconds = String(Math.max(1, Math.floor(probeMs / 1000) - 1));
       const stdout = await this.withDeadline(this.containerExec.exec(
         target.containerName,
-        ['sh', '-c', GIT_STATE_WRAPPER, 'sulla-git-state-wrapper', innerSeconds, GIT_STATE_SCRIPT, target.workspaceRoot],
+        ['sh', '-c', AGENT_WORKSPACE_GIT_STATE_WRAPPER, 'sulla-git-state-wrapper', innerSeconds, AGENT_WORKSPACE_GIT_STATE_SCRIPT, target.workspaceRoot],
         probeMs,
       ), 'git state probe', probeMs);
-      const { repos, unknownCounts } = this.parser.parse(stdout);
-      // Finding nothing is not proof of a clean checkout: the clone may live somewhere unscanned.
-      const error = unknownCounts.length
-        ? `git counts unavailable for: ${ unknownCounts.join(', ') }`
-        : repos.length ? null : 'no git repositories found under the workspace, /tmp or $HOME';
-      return { ...base, checkedAt: this.clock.now(), repos, error };
+      const scan = this.parser.parse(stdout);
+      return { ...base, checkedAt: this.clock.now(), repos: scan.repos, error: this.scanError(scan) };
     } catch (error) {
       const message = this.message(error);
       this.logger.warn(`[AgentWorkspaceGitState] ${ target.containerName } git state unknown: ${ message }`);
       return { ...base, checkedAt: this.clock.now(), repos: [], error: message };
     }
+  }
+
+  /**
+   * Null when the scan proves the state. A complete scan with no scan errors that found no
+   * repositories is clean: the agent cloned nothing there, so there is nothing to lose. A scan
+   * that was cut off, hit an unreadable root, or could not count a repo stays unknown.
+   */
+  private scanError(scan: AgentWorkspaceGitStateScan): string | null {
+    if (scan.unknownCounts.length) return `git counts unavailable for: ${ scan.unknownCounts.join(', ') }`;
+    if (scan.scanErrors.length) return `git repository scan failed under: ${ scan.scanErrors.join(', ') }`;
+    if (!scan.completed) return 'git repository scan did not finish';
+
+    return null;
   }
 
   private report(containerName: string, receipt: AgentWorkspaceGitStateReceipt, summary: AgentWorkspaceGitStateSummary): void {
