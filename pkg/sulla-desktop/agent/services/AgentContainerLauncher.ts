@@ -38,7 +38,6 @@ import {
   type GuestRuntimeIdentity,
 } from './GuestRuntimeTransport';
 import { getIntegrationService } from './IntegrationService';
-import { getWebSocketClientService } from './WebSocketClientService';
 import { AgentPersistenceKey, AgentWorkspaceGitStateRecorder, type AgentWorkspaceGitStateSummary, type AgentWorkspaceGitStateTarget } from './AgentWorkspaceGitStateRecorder';
 import { GuestAtomicFileWriter, GuestDockerContainerExec, GuestWorkspaceLaunchLease } from './AgentWorkspaceGitStateGuestPorts';
 import { GuestCommandRunner } from './GuestCommandRunner';
@@ -168,52 +167,6 @@ export class AgentLaunchError extends Error {
   constructor(message: string, readonly retryable: boolean, readonly detail = '') {
     super(message);
     this.name = 'AgentLaunchError';
-  }
-}
-
-type AgentContainerMemoryWaitMessage = {
-  type: 'assistant_message';
-  data: {
-    content: string;
-    role: 'assistant';
-    kind: 'thinking' | 'thinking_complete';
-    thread_id: string;
-    timestamp: number;
-    reportingActivity?: 'status';
-  };
-};
-
-interface AgentContainerMemoryWaitBus {
-  send(channel: string, message: unknown): Promise<unknown>;
-}
-
-/** Reuses the launcher's existing typed thinking event for memory-only wait status. */
-class AgentContainerMemoryWaitNotice {
-  private isWaiting = false;
-
-  constructor(private readonly state: BaseThreadState, private readonly bus: AgentContainerMemoryWaitBus) {}
-
-  setWaiting(waiting: boolean): void {
-    if (this.isWaiting === waiting) return;
-    this.isWaiting = waiting;
-
-    const metadata = this.state.metadata as Record<string, unknown>;
-    const channel = (typeof metadata.parentWsChannel === 'string' && metadata.parentWsChannel) || metadata.wsChannel;
-    const threadId = (typeof metadata.parentConversationId === 'string' && metadata.parentConversationId) || metadata.threadId;
-    if (typeof channel !== 'string' || !channel || typeof threadId !== 'string' || !threadId) return;
-
-    const message: AgentContainerMemoryWaitMessage = {
-      type: 'assistant_message',
-      data: {
-        content: waiting ? 'Waiting for memory' : '',
-        role: 'assistant',
-        kind: waiting ? 'thinking' : 'thinking_complete',
-        thread_id: threadId,
-        timestamp: Date.now(),
-        ...(waiting ? { reportingActivity: 'status' } : {}),
-      },
-    };
-    void this.bus.send(channel, message).catch(() => {});
   }
 }
 
@@ -1456,8 +1409,7 @@ class LaunchWakeFlowFactory {
 export async function createAgentContainerLifecycle(run: AgentContainerLifecycleRun): Promise<AgentContainerLifecycle> {
   const launchSignal = run.signal ?? run.state.metadata.options?.abort?.signal;
   const startAdmission = new AgentContainerStartAdmission(getWakeAdmission());
-  const memoryWaitNotice = new AgentContainerMemoryWaitNotice(run.state, getWebSocketClientService());
-  await startAdmission.waitForMemoryReadiness(launchSignal, waiting => memoryWaitNotice.setWaiting(waiting), { kind: run.kind, state: run.state });
+  await startAdmission.waitUntilAwake(launchSignal, { kind: run.kind, state: run.state });
   const cliSettings = providerCliContainerSettings(run.providerCliSnapshot);
   const { image, version } = await ensureAgentImage().catch((error) => {
     throw new AgentLaunchError('Sulla is still loading its assistant', true, (error as Error)?.message ?? String(error));

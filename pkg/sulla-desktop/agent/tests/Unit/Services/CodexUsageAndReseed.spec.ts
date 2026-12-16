@@ -43,8 +43,7 @@ vi.mock('../../../utils/steerChannel', () => ({
 }));
 // CLI start admission (#3854) is covered by WakeAdmission specs; these turns run on an awake host.
 vi.mock('@pkg/main/power/WakeAdmissionRuntime', () => ({ getWakeAdmission: () => ({
-  status: () => ({ waitingFor: undefined, memory: { state: 'ready' } }),
-  readiness: async() => ({ ready: true }),
+  readiness: () => ({ ready: true }),
   onHumanWakeEvidence: () => undefined,
   admitStart: (_request: unknown, start: (signal: AbortSignal) => unknown) => start(new AbortController().signal),
 }) }));

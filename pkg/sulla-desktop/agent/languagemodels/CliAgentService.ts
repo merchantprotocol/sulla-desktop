@@ -15,7 +15,7 @@ import {
   type ProviderName,
 } from './ProviderExecutionTransport';
 import { BaseLanguageModel, type ChatMessage, type NormalizedResponse, type StreamCallbacks, FinishReason, usageTokenTotal } from './BaseLanguageModel';
-import { ModelCliMemoryWaitActivity, ModelCliStartAdmission } from './ModelCliStartAdmission';
+import { ModelCliStartAdmission } from './ModelCliStartAdmission';
 import { buildRemoteKillCommand, buildRemotePidRecordCommand, newRemotePidFile } from './claudeLaunchCommand';
 import { CliFaultError, isPermanentCliFailure, recoveryMessages, runWithCliFaultRecovery, terminateCliChild, waitForKillHelper } from './cliFaultRecovery';
 import { ConversationLoggerModelCliLifecycleTraceWriter, ModelCliErrorDiagnostics, type ModelCliDiagnosticRun, type ModelCliId, type ModelCliProviderEvidence } from './ModelCliErrorDiagnostics';
@@ -459,7 +459,7 @@ export class CliAgentService extends BaseLanguageModel {
         }), () => {
           options.diagnosticRun?.runtimeExecStarted();
           try { callbacks.onModelRequestStart?.() } catch { /* renderer unavailable */ }
-        }, new ModelCliMemoryWaitActivity(callbacks.onActivity).onMemoryWaitChange);
+        });
       } else {
         if (mcpSession && this.spec.writeMcpConfig) {
           mcpConfigPath = this.spec.writeMcpConfig(mcpSession);
@@ -483,7 +483,7 @@ export class CliAgentService extends BaseLanguageModel {
         }), () => {
           options.diagnosticRun?.runtimeExecStarted();
           try { callbacks.onModelRequestStart?.() } catch { /* renderer unavailable */ }
-        }, new ModelCliMemoryWaitActivity(callbacks.onActivity).onMemoryWaitChange);
+        });
       }
     } catch (error) {
       try { mcpSession?.revoke() } catch { /* already revoked */ }
