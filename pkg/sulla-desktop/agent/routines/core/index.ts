@@ -19,11 +19,8 @@
  */
 
 import { DEFAULT_CORE_ROUTINE_AGENT_ID } from './defaultCoreAgent';
-import { DREAMER_DEFINITION } from './dreamer';
 
-export const CORE_ROUTINES: readonly Record<string, any>[] = [
-  DREAMER_DEFINITION,
-];
+export const CORE_ROUTINES: readonly Record<string, any>[] = [];
 
 /**
  * Core routines that no longer ship. Their rows are kept (history, executions)
@@ -33,6 +30,8 @@ export const RETIRED_CORE_ROUTINES: readonly { id: string; reason: string }[] = 
   // Per-domain nightly identity dreamer over the legacy identity_observations
   // table; replaced by the single hourly batching Dreamer over v7 memory.
   { id: 'core-routine-dream-about-human', reason: 'replaced by the single batching Dreamer (core-routine-dreamer)' },
+  // Hourly batching Dreamer over v7 subject memory; v7 memory code removed.
+  { id: 'core-routine-dreamer', reason: 'v7 memory removed' },
 ];
 
 for (const retired of RETIRED_CORE_ROUTINES) {
