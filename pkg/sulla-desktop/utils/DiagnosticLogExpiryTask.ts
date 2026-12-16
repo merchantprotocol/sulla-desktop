@@ -5,10 +5,8 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { ConversationDiagnosticLogPath } from '../agent/services/ConversationDiagnosticLogPath';
 import {
   APPLICATION_DIAGNOSTIC_LOG_NAMES,
-  CONVERSATION_DIAGNOSTIC_LOG_NAMES,
   DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY,
   DiagnosticLogPathLock,
 } from './DiagnosticLogFileWriter';
@@ -18,7 +16,12 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const MIB = 1024 * 1024;
 const LIVENESS_BATCH_SIZE = 32;
 
-export type DiagnosticLogExpiryCategory = 'conversation' | 'application';
+/**
+ * Only application logs have a retention budget. Conversation transcripts and
+ * per-conversation logs are training data the user chooses where to keep;
+ * this task never expires, caps or deletes them.
+ */
+export type DiagnosticLogExpiryCategory = 'application';
 
 export interface DiagnosticLogCategoryRetentionPolicy {
   readonly maxAgeMs: number;
@@ -26,12 +29,10 @@ export interface DiagnosticLogCategoryRetentionPolicy {
 }
 
 export interface DiagnosticLogRetentionPolicy {
-  readonly conversation: DiagnosticLogCategoryRetentionPolicy;
   readonly application: DiagnosticLogCategoryRetentionPolicy;
 }
 
 export const DEFAULT_DIAGNOSTIC_LOG_RETENTION_POLICY: DiagnosticLogRetentionPolicy = Object.freeze({
-  conversation: Object.freeze({ maxAgeMs: 7 * DAY_MS, maxBytes: 256 * MIB }),
   application: Object.freeze({ maxAgeMs: 14 * DAY_MS, maxBytes: 512 * MIB }),
 });
 
@@ -63,10 +64,9 @@ export interface DiagnosticLogExpiryDependencies {
   readonly now?: () => number;
 }
 
-/** Separate allowlisted roots for application logs and Sulla conversation diagnostics. */
+/** Allowlisted application log root. */
 export interface DiagnosticLogExpiryRoots {
   readonly application: string;
-  readonly conversation: string;
 }
 
 interface DiagnosticLogFileIdentity {
@@ -107,7 +107,6 @@ export class DiagnosticLogExpiryTask {
   constructor(roots: DiagnosticLogExpiryRoots, dependencies: DiagnosticLogExpiryDependencies) {
     this.roots = Object.freeze({
       application: path.resolve(roots.application),
-      conversation: path.resolve(roots.conversation),
     });
     this.fileSystem = dependencies.fileSystem ?? fs;
     this.pathSafety = dependencies.pathSafety ?? new ProcessDiagnosticLogPathSafety(this.fileSystem);
@@ -128,7 +127,7 @@ export class DiagnosticLogExpiryTask {
     let bytesFreed = 0;
     const notes: string[] = [];
     let blocked = false;
-    for (const category of ['conversation', 'application'] as const) {
+    for (const category of ['application'] as const) {
       if (!await this.isEnabled(request)) return this.receipt('blocked', bytesFreed, [...notes, 'disabled-or-cancelled']);
       let inventory: DiagnosticLogInventory;
       const rootDirectory = this.realpathRoot(this.roots[category]);
@@ -583,12 +582,8 @@ export class DiagnosticLogExpiryTask {
   private isDiagnosticFilename(filename: string, category: DiagnosticLogExpiryCategory): boolean {
     const legacyBackup = filename.match(/^(.*)\.(\d+)\.log$/);
     const canonicalName = legacyBackup ? `${ legacyBackup[1] }.log` : filename;
-    if (category === 'application') {
-      return APPLICATION_DIAGNOSTIC_LOG_NAMES.includes(canonicalName as (typeof APPLICATION_DIAGNOSTIC_LOG_NAMES)[number]);
-    }
-    return CONVERSATION_DIAGNOSTIC_LOG_NAMES.includes(canonicalName as (typeof CONVERSATION_DIAGNOSTIC_LOG_NAMES)[number])
-      || ConversationDiagnosticLogPath.isDiagnosticFilename(canonicalName)
-      || ConversationDiagnosticLogPath.isLegacyDiagnosticFilename(canonicalName);
+    return category === 'application'
+      && APPLICATION_DIAGNOSTIC_LOG_NAMES.includes(canonicalName as (typeof APPLICATION_DIAGNOSTIC_LOG_NAMES)[number]);
   }
 
   private isSafePath(rootDirectory: string, candidatePath: string): boolean {
@@ -620,10 +615,9 @@ export class DiagnosticLogExpiryTask {
 
   private copyAndValidatePolicy(policy: DiagnosticLogRetentionPolicy): DiagnosticLogRetentionPolicy {
     const copy: DiagnosticLogRetentionPolicy = {
-      conversation: Object.freeze({ ...policy.conversation }),
       application: Object.freeze({ ...policy.application }),
     };
-    for (const category of ['conversation', 'application'] as const) {
+    for (const category of ['application'] as const) {
       const item = copy[category];
       if (!Number.isSafeInteger(item.maxAgeMs) || item.maxAgeMs < 0
         || !Number.isSafeInteger(item.maxBytes) || item.maxBytes < 0) {

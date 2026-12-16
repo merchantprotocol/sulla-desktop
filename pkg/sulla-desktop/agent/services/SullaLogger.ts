@@ -488,7 +488,17 @@ class SullaLogger extends EventEmitter {
   private resolveFilePath(conversationId: string, channel?: string): string {
     const cached = this.filePaths.get(conversationId);
     if (cached) return cached;
-    const filePath = path.join(this.dir, ConversationDiagnosticLogPath.basename(conversationId, channel));
+    // Per-conversation logs keep their historical names and append-only path;
+    // they have no retention (the user chooses where training logs live).
+    const safeId = conversationId.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 200);
+    let filename: string;
+    if (channel) {
+      const safeChannel = channel.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 100);
+      filename = `${ safeChannel }_${ safeId }.log`;
+    } else {
+      filename = `conv_${ safeId }.log`;
+    }
+    const filePath = path.join(this.dir, filename);
     this.filePaths.set(conversationId, filePath);
     return filePath;
   }
@@ -500,18 +510,6 @@ class SullaLogger extends EventEmitter {
     const filePath = path.join(this.dir, `conv_${ safeId }.jsonl`);
     this.jsonlPaths.set(conversationId, filePath);
     return filePath;
-  }
-
-  private closeDiagnosticFile(conversationId: string): void {
-    const filePath = this.filePaths.get(conversationId);
-    if (!filePath || !this.eventAppender.closeDiagnostic) return;
-    try {
-      void Promise.resolve(this.eventAppender.closeDiagnostic(filePath)).catch(error => {
-        globalThis.console.error('[SullaLogger] Failed to close diagnostic conversation log:', error);
-      });
-    } catch (error) {
-      globalThis.console.error('[SullaLogger] Failed to close diagnostic conversation log:', error);
-    }
   }
 
   /**
@@ -671,7 +669,6 @@ class SullaLogger extends EventEmitter {
       ...(error ? { error } : {}),
     });
     this.lastActivityUpdate.delete(conversationId);
-    this.closeDiagnosticFile(conversationId);
     this.filePaths.delete(conversationId);
     this.jsonlPaths.delete(conversationId);
   }
@@ -723,7 +720,6 @@ class SullaLogger extends EventEmitter {
       ...data,
     });
     this.lastActivityUpdate.delete(conversationId);
-    this.closeDiagnosticFile(conversationId);
     this.filePaths.delete(conversationId);
     this.jsonlPaths.delete(conversationId);
   }

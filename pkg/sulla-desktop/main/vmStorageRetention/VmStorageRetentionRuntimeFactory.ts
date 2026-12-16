@@ -7,7 +7,7 @@ import { postgresClient } from '@pkg/agent/database/PostgresClient';
 import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
 import { GitMirrorCache } from '@pkg/agent/services/gitCache/GitMirrorCache';
 import { runGuest } from '@pkg/agent/services/GuestRuntimeTransport';
-import { resolveMemorySeedDir, resolveSullaLogsDir } from '@pkg/agent/utils/sullaPaths';
+import { resolveMemorySeedDir } from '@pkg/agent/utils/sullaPaths';
 import { imageRepositoryKey } from '@pkg/backend/bundledImages';
 import { newerCliRelease } from '@pkg/backend/providerCliUpdates';
 import { ProviderCliVersionPruner } from '@pkg/backend/ProviderCliVersionPruner';
@@ -102,7 +102,7 @@ export class VmStorageRetentionRuntimeFactory {
     return [
       new GuestLogRotationTask(scripts),
       new DiagnosticLogExpiryRetentionTask(new DiagnosticLogExpiryTask(
-        { application: paths.logs, conversation: resolveSullaLogsDir() },
+        { application: paths.logs },
         { logger: this.logger },
       )),
       new LegacyRuntimeDocsRetireTask(janitor),

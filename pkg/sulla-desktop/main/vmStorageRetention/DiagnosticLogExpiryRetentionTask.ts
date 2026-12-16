@@ -18,8 +18,9 @@ export interface DiagnosticLogExpiryPort {
 }
 
 /**
- * S5: keeps conversation diagnostic logs and application logs inside their
- * age and size budgets (defaults 7 days / 256 MiB and 14 days / 512 MiB).
+ * S5: keeps application logs inside their age and size budget (default
+ * 14 days / 512 MiB). Conversation transcripts and per-conversation logs are
+ * never touched: they have no retention and live where the user chooses.
  * Runs on the one existing VM storage maintenance timer; it has no timer of
  * its own. Every unlink re-checks the master switch and the pass's abort
  * signal, so turning maintenance off stops it mid-pass.

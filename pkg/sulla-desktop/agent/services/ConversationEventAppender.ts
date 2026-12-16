@@ -7,12 +7,9 @@ import fs, { appendFileSync } from 'node:fs';
 import path from 'node:path';
 import { DiagnosticLogFileWriter, CONVERSATION_DIAGNOSTIC_LOG_NAMES } from '@pkg/utils/DiagnosticLogFileWriter';
 import { resolveSullaLogsDir } from '../utils/sullaPaths';
-import { ConversationDiagnosticLogPath } from './ConversationDiagnosticLogPath';
 
 export interface ConversationEventAppender {
   append(filePath: string, contents: string): void;
-  /** Release the per-conversation writer after its terminal diagnostic event. */
-  closeDiagnostic?(filePath: string): void | Promise<void>;
   /** Diagnostic-only path; unlike normal conversation logging, this never blocks its caller. */
   appendDiagnostic?(filePath: string, contents: string): Promise<void>;
 }
@@ -40,14 +37,6 @@ export class FileConversationEventAppender implements ConversationEventAppender 
     appendFileSync(filePath, contents, 'utf-8');
   }
 
-  closeDiagnostic(filePath: string): Promise<void> {
-    const resolved = path.resolve(filePath);
-    const writer = this.diagnosticWriters.get(resolved);
-    if (!writer) return Promise.resolve();
-    this.diagnosticWriters.delete(resolved);
-    return writer.closeSegmentAsync();
-  }
-
   /** Diagnostic-only appends use promise-based filesystem operations end-to-end. */
   async appendDiagnostic(filePath: string, contents: string): Promise<void> {
     const resolved = path.resolve(filePath);
@@ -65,9 +54,10 @@ export class FileConversationEventAppender implements ConversationEventAppender 
 
   private isConversationDiagnosticPath(filePath: string): boolean {
     if (path.dirname(filePath) !== path.resolve(this.logsDir)) return false;
+    // Only the shared agent topic logs are bounded. Per-conversation logs keep
+    // their plain append-only path: they have no retention or size cap.
     const basename = path.basename(filePath);
-    return CONVERSATION_DIAGNOSTIC_LOG_NAMES.includes(basename as (typeof CONVERSATION_DIAGNOSTIC_LOG_NAMES)[number])
-      || ConversationDiagnosticLogPath.isDiagnosticFilename(basename);
+    return CONVERSATION_DIAGNOSTIC_LOG_NAMES.includes(basename as (typeof CONVERSATION_DIAGNOSTIC_LOG_NAMES)[number]);
   }
 }
 

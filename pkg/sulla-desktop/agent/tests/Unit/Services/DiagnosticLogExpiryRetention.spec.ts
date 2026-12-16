@@ -46,7 +46,7 @@ class DiagnosticLogFixture {
 
   expiry(): DiagnosticLogExpiryTask {
     return new DiagnosticLogExpiryTask(
-      { application: this.applicationRoot, conversation: this.conversationRoot },
+      { application: this.applicationRoot },
       { logger: this.logger, pathSafety: this.safety, now: () => NOW },
     );
   }
@@ -105,50 +105,48 @@ afterEach(() => {
 });
 
 const APP_LOG = APPLICATION_DIAGNOSTIC_LOG_NAMES[0];
+const [, APP_LOG_B, APP_LOG_C, APP_LOG_D] = APPLICATION_DIAGNOSTIC_LOG_NAMES;
 
-describe('S5 diagnostic log expiry on the maintenance timer', () => {
-  it('expires conversation logs after 7 days and app logs after 14, logging each expiry', async() => {
+describe('S5 app log expiry on the maintenance timer', () => {
+  it('expires app logs after 14 days and logs each expiry', async() => {
     // risk: data accuracy — the wrong age budget deletes logs a user still needs, or keeps them forever.
     const logs = fixture();
-    const oldConversation = logs.write(logs.conversationRoot, 'conv_sulla-desktop_thread_old.log', 8);
-    const freshConversation = logs.write(logs.conversationRoot, 'conv_sulla-desktop_thread_new.log', 6);
-    const transcript = logs.write(logs.conversationRoot, 'conv_thread_old.jsonl', 30);
-    const oldApplication = logs.write(logs.applicationRoot, APP_LOG, 15);
-    const midApplication = logs.write(logs.applicationRoot, APPLICATION_DIAGNOSTIC_LOG_NAMES[1], 10);
+    const old = logs.write(logs.applicationRoot, APP_LOG, 15);
+    const recent = logs.write(logs.applicationRoot, APP_LOG_B, 10);
 
     const result = await new RunnerFixture(logs).run(VmStorageMaintenanceSettings.defaults());
 
-    expect(result.tasks).toMatchObject([{ name: 'diagnostic-log-expiry', status: 'completed' }]);
-    expect(fs.existsSync(oldConversation)).toBe(false);
-    expect(fs.existsSync(oldApplication)).toBe(false);
-    expect(fs.existsSync(freshConversation)).toBe(true);
-    expect(fs.existsSync(midApplication)).toBe(true);
-    // risk: irreversible — the canonical JSONL transcript is never a diagnostic log.
-    expect(fs.existsSync(transcript)).toBe(true);
-    expect(logs.expiredPaths().sort()).toEqual(['conv_sulla-desktop_thread_old.log', APP_LOG].sort());
-    expect(result.tasks[0]?.bytesFreed).toBe(128);
+    expect(result.tasks).toMatchObject([{ name: 'diagnostic-log-expiry', status: 'completed', bytesFreed: 64 }]);
+    expect(fs.existsSync(old)).toBe(false);
+    expect(fs.existsSync(recent)).toBe(true);
+    expect(logs.expiredPaths()).toEqual([APP_LOG]);
   });
 
-  it('ages pre-S5 <channel>_<id>.log conversation logs with the same budget', async() => {
-    // risk: storage — legacy logs outside the budget would grow forever.
+  it('never expires, caps or deletes conversation transcripts or per-conversation logs', async() => {
+    // risk: irreversible — training logs have no retention; the user chooses where they live.
     const logs = fixture();
-    const legacyOld = logs.write(logs.conversationRoot, 'sulla-desktop_thread_1700000000000_1.log', 9);
-    const legacyNew = logs.write(logs.conversationRoot, 'mobile-relay_thread_1700000000000_2.log', 1);
+    const settings = VmStorageMaintenanceSettings.fromStored({ applicationLogsMaxMb: 16 });
+    const keep = [
+      logs.write(logs.applicationRoot, 'conv_thread_1700000000000_1.jsonl', 90, 4 * 1024 * 1024),
+      logs.write(logs.applicationRoot, 'conv_thread_1700000000000_1.log', 90, 4 * 1024 * 1024),
+      logs.write(logs.applicationRoot, 'sulla-desktop_thread_1700000000000_2.log', 90, 16 * 1024 * 1024),
+    ];
+    const old = logs.write(logs.applicationRoot, APP_LOG, 30);
 
-    await new RunnerFixture(logs).run(VmStorageMaintenanceSettings.defaults());
+    await new RunnerFixture(logs).run(settings);
 
-    expect(fs.existsSync(legacyOld)).toBe(false);
-    expect(fs.existsSync(legacyNew)).toBe(true);
+    for (const file of keep) expect(fs.existsSync(file)).toBe(true);
+    expect(fs.existsSync(old)).toBe(false);
   });
 
-  it('removes the oldest conversation logs first when the size budget is exceeded', async() => {
+  it('removes the oldest app logs first when the size budget is exceeded', async() => {
     // risk: storage — the size cap must trim oldest-first and stop once under budget.
     const logs = fixture();
-    const settings = VmStorageMaintenanceSettings.fromStored({ conversationLogsMaxMb: 16 });
+    const settings = VmStorageMaintenanceSettings.fromStored({ applicationLogsMaxMb: 16 });
     const mib = 1024 * 1024;
-    const oldest = logs.write(logs.conversationRoot, 'conv_a.log', 3, 8 * mib);
-    const middle = logs.write(logs.conversationRoot, 'conv_b.log', 2, 8 * mib);
-    const newest = logs.write(logs.conversationRoot, 'conv_c.log', 1, 8 * mib);
+    const oldest = logs.write(logs.applicationRoot, APP_LOG_B, 3, 8 * mib);
+    const middle = logs.write(logs.applicationRoot, APP_LOG_C, 2, 8 * mib);
+    const newest = logs.write(logs.applicationRoot, APP_LOG_D, 1, 8 * mib);
 
     await new RunnerFixture(logs).run(settings);
 
@@ -160,7 +158,7 @@ describe('S5 diagnostic log expiry on the maintenance timer', () => {
   it('deletes nothing when storage.maintenance.enabled is false', async() => {
     // risk: consent — the master switch must stop every destructive maintenance task.
     const logs = fixture();
-    const old = logs.write(logs.conversationRoot, 'conv_old.log', 30);
+    const old = logs.write(logs.applicationRoot, APP_LOG, 30);
     const settings = VmStorageMaintenanceSettings.fromStored({ maintenanceEnabled: false });
 
     const result = await new RunnerFixture(logs).run(settings, { trigger: 'manual' });
@@ -184,7 +182,7 @@ describe('S5 diagnostic log expiry on the maintenance timer', () => {
   it('stops before unlinking when maintenance is turned off during the pass', async() => {
     // risk: consent — disabling mid-pass must be re-checked before each mutation.
     const logs = fixture();
-    const old = logs.write(logs.conversationRoot, 'conv_old.log', 30);
+    const old = logs.write(logs.applicationRoot, APP_LOG, 30);
     let checks = 0;
     const mutationGuard = {
       assertAllowed: async() => {
@@ -203,7 +201,7 @@ describe('S5 diagnostic log expiry on the maintenance timer', () => {
   it('honours storage.diagnosticLogs.intervalHours between scheduled passes', async() => {
     // risk: performance — the task must ride the existing timer at its own interval, not every tick.
     const logs = fixture();
-    const old = logs.write(logs.conversationRoot, 'conv_old.log', 30);
+    const old = logs.write(logs.applicationRoot, APP_LOG, 30);
     const settings = VmStorageMaintenanceSettings.fromStored({ diagnosticLogsIntervalHours: 6 });
 
     const notDue = await new RunnerFixture(logs, NOW - 2 * 60 * 60 * 1000).run(settings);
@@ -218,7 +216,7 @@ describe('S5 diagnostic log expiry on the maintenance timer', () => {
   it('reports but does not delete in a dry run', async() => {
     // risk: irreversible — a dry run must never mutate the filesystem.
     const logs = fixture();
-    const old = logs.write(logs.conversationRoot, 'conv_old.log', 30, 100);
+    const old = logs.write(logs.applicationRoot, APP_LOG, 30, 100);
 
     const result = await new RunnerFixture(logs).run(VmStorageMaintenanceSettings.defaults(), { trigger: 'manual', dryRun: true });
 
@@ -230,8 +228,8 @@ describe('S5 diagnostic log expiry on the maintenance timer', () => {
   it('keeps a file a live writer holds open while expiring closed ones', async() => {
     // risk: data loss — unlinking an open log loses the writer's later lines.
     const logs = fixture();
-    const open = logs.write(logs.conversationRoot, 'conv_open.log', 30);
-    const closed = logs.write(logs.conversationRoot, 'conv_closed.log', 30);
+    const open = logs.write(logs.applicationRoot, APP_LOG, 30);
+    const closed = logs.write(logs.applicationRoot, APP_LOG_B, 30);
     logs.safety.openPaths.add(open);
 
     await new RunnerFixture(logs).run(VmStorageMaintenanceSettings.defaults());
@@ -241,10 +239,10 @@ describe('S5 diagnostic log expiry on the maintenance timer', () => {
   });
 
   it('never follows a symlink out of the log root', async() => {
-    // risk: data loss — a diagnostic-looking link must not delete a file outside the root.
+    // risk: data loss — an allowlisted name that is a link must not delete a file outside the root.
     const logs = fixture();
     const outside = logs.write(logs.outsideRoot, 'secret.txt', 30);
-    fs.symlinkSync(outside, path.join(logs.conversationRoot, 'conv_link.log'));
+    fs.symlinkSync(outside, path.join(logs.applicationRoot, APP_LOG));
 
     await new RunnerFixture(logs).run(VmStorageMaintenanceSettings.defaults());
 
@@ -253,29 +251,28 @@ describe('S5 diagnostic log expiry on the maintenance timer', () => {
   });
 });
 
-describe('S5 diagnostic log settings', () => {
-  it('defaults to 7 days / 256 MiB and 14 days / 512 MiB, hourly', () => {
-    // risk: data accuracy — the acceptance budgets are the defaults.
+describe('S5 app log settings', () => {
+  it('defaults to 14 days / 512 MiB, hourly, with no conversation budget', () => {
+    // risk: data accuracy — the acceptance budget is the default and conversation logs have none.
     const settings = VmStorageMaintenanceSettings.defaults();
     expect(settings.diagnosticLogsEnabled).toBe(true);
     expect(settings.diagnosticLogsIntervalMs).toBe(60 * 60 * 1000);
     expect(settings.diagnosticLogBudgets()).toEqual({
-      conversation: { maxAgeMs: 7 * DAY_MS, maxBytes: 256 * 1024 * 1024 },
       application: { maxAgeMs: 14 * DAY_MS, maxBytes: 512 * 1024 * 1024 },
     });
+    expect(() => VmStorageMaintenanceSettings.validatePatch({ 'storage.diagnosticLogs.conversationMaxMb': 256 })).toThrow(/Unknown/);
   });
 
   it('falls back to defaults for invalid stored values and rejects them on write', () => {
     // risk: storage — a bad stored value must not disable or zero the budget.
     const settings = VmStorageMaintenanceSettings.fromStored({
-      conversationLogsMaxMb: 'lots',
-      conversationLogsMaxAgeDays: 0,
-      applicationLogsMaxMb: 12.5,
+      applicationLogsMaxMb: 'lots',
+      applicationLogsMaxAgeDays: 0,
       diagnosticLogsIntervalHours: 500,
-    } as any);
+    });
     expect(settings.diagnosticLogBudgets()).toEqual(VmStorageMaintenanceSettings.defaults().diagnosticLogBudgets());
     expect(settings.diagnosticLogsIntervalMs).toBe(60 * 60 * 1000);
-    expect(() => VmStorageMaintenanceSettings.validatePatch({ 'storage.diagnosticLogs.conversationMaxMb': 8 })).toThrow();
+    expect(() => VmStorageMaintenanceSettings.validatePatch({ 'storage.diagnosticLogs.applicationMaxMb': 8 })).toThrow();
     expect(VmStorageMaintenanceSettings.validatePatch({ 'storage.diagnosticLogs.applicationMaxAgeDays': 30 }))
       .toEqual({ applicationLogsMaxAgeDays: 30 });
   });
@@ -362,13 +359,13 @@ describe('S5 diagnostic log lock reclaim', () => {
   });
 });
 
-describe('S5 legacy conversation logs stay searchable', () => {
+describe('channel-scoped conversation logs stay searchable', () => {
   class Worker extends SearchConversationLogsWorker {
     run(input: Record<string, unknown>) { return this._validatedCall(input) }
   }
 
-  it('finds pre-S5 <channel>_<id>.log files by thread and in the recency listing', async() => {
-    // risk: data accuracy — upgrading must not hide a user's older conversation logs.
+  it('finds <channel>_<id>.log files by thread and in the recency listing', async() => {
+    // risk: data accuracy — search must not hide a user's channel-scoped conversation logs (regression from conv_-only matching).
     const logs = fixture();
     fs.writeFileSync(path.join(logs.conversationRoot, 'sulla-desktop_thread_42.log'), 'legacy line needle\n');
     fs.writeFileSync(path.join(logs.conversationRoot, 'sulla-desktop_thread_420.log'), 'other thread needle\n');
