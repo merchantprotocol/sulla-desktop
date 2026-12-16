@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import type { ProviderCliCacheConsumerInventory, ProviderCliCacheOwnership } from './ProviderCliCacheOwnership';
+import { ProviderCliCacheOwnershipUnavailableError, type ProviderCliCacheConsumerInventory, type ProviderCliCacheOwnership } from './ProviderCliCacheOwnership';
 
 /** One registered owner; releasing it twice is a no-op. */
 export interface ProviderCliLiveSnapshotHold {
@@ -38,49 +38,99 @@ export class ProviderCliLiveSnapshotRegistry {
   }
 }
 
-/** Released once the launch has created its container (or failed). */
+/** Released once the launch has created its container (or failed). Never awaits the database. */
 export interface ProviderCliLaunchAdmission {
   readonly leased: boolean;
-  release(): Promise<void>;
+  release(): void;
 }
 
 export interface ProviderCliLaunchFenceLogger {
   warn(message: string): void;
 }
 
+/** A delay that ends early when its signal aborts; never rejects. */
+export class ProviderCliAbortableDelay {
+  wait(milliseconds: number, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, milliseconds);
+      signal?.addEventListener('abort', finish, { once: true });
+    });
+  }
+}
+
+/** Timing for ProviderCliLaunchFence; every value is bounded by `deadlineMs`. */
+export interface ProviderCliLaunchFenceTiming {
+  deadlineMs: number;
+  delays: readonly number[];
+  delay: Pick<ProviderCliAbortableDelay, 'wait'>;
+}
+
+type ProviderCliLeaseAttempt =
+  | { kind: 'leased'; lease: Awaited<ReturnType<ProviderCliCacheOwnership['acquireUseLease']>> }
+  | { kind: 'failed'; error: unknown }
+  | { kind: 'stopped' };
+
 /**
  * Shared-lease admission for a launch or install that resolves a versioned
- * CLI path. A prune holds the exclusive lease only while it deletes, so a busy
- * lease is retried with a short backoff. A launch never fails because of the
- * lease: when it stays unavailable the launch continues with main's pre-lease
- * protection (task pins, live inventory and the janitor's mount re-check).
+ * CLI path. A launch is never delayed past `deadlineMs` (or its own abort):
+ * only a held exclusive lease (a prune deciding what to delete) is retried,
+ * any other failure — database outage, slow pool checkout, missing lease
+ * table — continues unfenced at once with main's pre-lease protection (task
+ * pins, the live inventory, the prune's per-delete live check and the
+ * janitor's mount re-check). Release never blocks the caller.
  */
 export class ProviderCliLaunchFence {
-  static readonly RETRY_DELAYS_MS: readonly number[] = [250, 1_000, 2_000, 5_000, 10_000, 15_000, 30_000];
+  static readonly DEFAULT_TIMING: ProviderCliLaunchFenceTiming = {
+    deadlineMs: 3_000,
+    delays:     [100, 250, 500, 1_000],
+    delay:      new ProviderCliAbortableDelay(),
+  };
+
+  private readonly timing: ProviderCliLaunchFenceTiming;
 
   constructor(
     private readonly ownership: () => Promise<Pick<ProviderCliCacheOwnership, 'acquireUseLease'>>,
     private readonly logger: ProviderCliLaunchFenceLogger,
-    private readonly delays: readonly number[] = ProviderCliLaunchFence.RETRY_DELAYS_MS,
-    private readonly sleep: (milliseconds: number) => Promise<void> = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds)),
-  ) {}
+    timing: Partial<ProviderCliLaunchFenceTiming> = {},
+  ) {
+    this.timing = { ...ProviderCliLaunchFence.DEFAULT_TIMING, ...timing };
+  }
 
   async admit(pinnedVersionCount: number, signal?: AbortSignal): Promise<ProviderCliLaunchAdmission> {
-    if (!(pinnedVersionCount > 0)) return { leased: false, release: async() => undefined };
-    let lastError: unknown;
-    for (let attempt = 0; attempt <= this.delays.length; attempt++) {
-      if (signal?.aborted) break;
-      try {
-        const lease = await (await this.ownership()).acquireUseLease();
-        return { leased: true, release: () => lease.cancel() };
-      } catch (error) {
-        lastError = error;
+    if (!(pinnedVersionCount > 0)) return this.unleased();
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(), this.timing.deadlineMs);
+    const stop = signal ? AbortSignal.any([deadline.signal, signal]) : deadline.signal;
+    let detail = 'aborted';
+    try {
+      for (let attempt = 0; attempt <= this.timing.delays.length; attempt++) {
+        if (stop.aborted) break;
+        const outcome = await this.attempt(stop);
+        if (outcome.kind === 'leased') {
+          const lease = outcome.lease;
+          return { leased: true, release: () => this.releaseQuietly(lease) };
+        }
+        if (outcome.kind === 'stopped') {
+          detail = deadline.signal.aborted ? `no lease within ${ this.timing.deadlineMs } ms` : 'launch aborted';
+          break;
+        }
+        detail = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
+        // Only a held exclusive lease clears by itself soon; anything else fails fast.
+        if (!this.isExclusiveHeld(outcome.error)) break;
+        if (attempt < this.timing.delays.length) await this.timing.delay.wait(this.timing.delays[attempt], stop);
+        if (stop.aborted) detail = deadline.signal.aborted ? `no lease within ${ this.timing.deadlineMs } ms` : 'launch aborted';
       }
-      if (attempt < this.delays.length) await this.sleep(this.delays[attempt]);
+    } finally {
+      clearTimeout(timer);
     }
-    const detail = lastError instanceof Error ? lastError.message : String(lastError ?? 'aborted');
     this.logger.warn(`[provider-cli] CLI cache lease unavailable; launching without it: ${ detail }`);
-    return { leased: false, release: async() => undefined };
+    return this.unleased();
   }
 
   /** Runs `operation` while holding a shared lease when one can be taken. */
@@ -89,9 +139,44 @@ export class ProviderCliLaunchFence {
     try {
       return await operation();
     } finally {
-      await admission.release().catch((error: unknown) => {
-        this.logger.warn(`[provider-cli] CLI cache lease release failed: ${ error instanceof Error ? error.message : String(error) }`);
-      });
+      admission.release();
     }
+  }
+
+  /** One acquisition raced against `stop`; a lease that arrives late is released in the background. */
+  private async attempt(stop: AbortSignal): Promise<ProviderCliLeaseAttempt> {
+    const acquisition = Promise.resolve().then(async() => await (await this.ownership()).acquireUseLease());
+    let onAbort: (() => void) | undefined;
+    const stopped = new Promise<ProviderCliLeaseAttempt>((resolve) => {
+      onAbort = () => resolve({ kind: 'stopped' });
+      if (stop.aborted) onAbort();
+      else stop.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      const outcome = await Promise.race([
+        acquisition.then(lease => ({ kind: 'leased' as const, lease }), (error: unknown) => ({ kind: 'failed' as const, error })),
+        stopped,
+      ]);
+      if (outcome.kind === 'stopped') {
+        acquisition.then(lease => this.releaseQuietly(lease), () => undefined);
+      }
+      return outcome;
+    } finally {
+      if (onAbort) stop.removeEventListener('abort', onAbort);
+    }
+  }
+
+  private isExclusiveHeld(error: unknown): boolean {
+    return error instanceof ProviderCliCacheOwnershipUnavailableError && error.reason === 'cross-process-lease-unavailable';
+  }
+
+  private releaseQuietly(lease: { cancel(): Promise<void> }): void {
+    void Promise.resolve().then(() => lease.cancel()).catch((error: unknown) => {
+      this.logger.warn(`[provider-cli] CLI cache lease release failed: ${ error instanceof Error ? error.message : String(error) }`);
+    });
+  }
+
+  private unleased(): ProviderCliLaunchAdmission {
+    return { leased: false, release: () => undefined };
   }
 }

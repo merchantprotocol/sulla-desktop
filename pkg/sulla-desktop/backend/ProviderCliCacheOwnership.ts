@@ -276,7 +276,9 @@ export class ProviderCliCacheOwnership {
       if (!owners.ready) throw new ProviderCliCacheOwnershipUnavailableError(owners.reason);
       return await operation(owners);
     } finally {
-      await lease.release();
+      // A failed release must not discard the operation's result: the lease
+      // repository retries in the background and the next admission purges it.
+      await lease.release().catch(() => undefined);
     }
   }
 

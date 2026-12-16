@@ -1752,7 +1752,8 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
         oomScoreAdj: AGENT_OOM_SCORE_ADJ,
       }))));
     }
-    await cliAdmission?.release().catch(error => log.warn(`[AgentContainer] CLI cache lease release failed: ${ (error as Error)?.message ?? String(error) }`));
+    // Released in the background; a slow database never delays the launch.
+    cliAdmission?.release();
     await Promise.all([
       phase('filesActor', () => registerSullaFilesActor(containerId!, agentId, run.jobId)),
       phase('network', () => connectServiceNetwork(containerName)),
@@ -2023,7 +2024,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       get closed() { return closePromise !== undefined || lifecycleAbort.signal.aborted; },
     };
   } catch (error) {
-    await cliAdmission?.release().catch(() => undefined);
+    cliAdmission?.release();
     // The container (if any) is removed below; while it exists its mounts protect the versions.
     cliSnapshotHold?.release();
     lifecycleAbort.abort();
