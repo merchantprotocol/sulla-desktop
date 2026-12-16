@@ -48,6 +48,12 @@ beforeEach(() => {
 vi.mock('node:child_process', async original => ({ ...await original<typeof import('node:child_process')>(), spawn: edges.spawn }));
 vi.mock('electron', () => ({ default: { app: { getVersion: () => 'test', getPath: () => '/tmp' } } }));
 vi.mock('@pkg/main/chatCompletionsServer', () => ({ getChatCompletionsServer: () => ({ getApiToken: edges.getApiToken }) }));
+// Admission itself is covered by WakeAdmission specs; these launches run on an awake, memory-ready host.
+vi.mock('@pkg/main/power/WakeAdmissionRuntime', () => ({ getWakeAdmission: () => ({
+  readiness: async() => ({ ready: true }),
+  onHumanWakeEvidence: () => undefined,
+  admitStart: async(_request: unknown, start: (signal: AbortSignal) => unknown) => start(new AbortController().signal),
+}) }));
 vi.mock('../../../services/AgentLaunchDiskFloor', () => ({ waitForDiskFloor: edges.waitForDiskFloor }));
 vi.mock('@pkg/backend/sullaServiceImages', () => ({ resolveSullaServiceImage: () => ({ image: 'fixture:v1' }), shouldRefreshSullaServiceImage: () => false }));
 vi.mock('@pkg/main/sullaFilesMountManager', () => ({ getSullaFilesMountManager: () => ({ guestMountAvailable: () => false }) }));
@@ -173,6 +179,7 @@ describe('session registration authority', () => {
 
   it('does not project graph-only restrictions onto an unrestricted container session', async() => {
     // risk: permissions — a graph-authored tool subset must not become the container's CLI capability limit.
+    const port = host['port']; host['port'] = 1;
     const registered = host.registerSession(state, 60_000, binding);
     const session = host.peekToolSession(registered.id)!;
     const server = host['buildMcpServer'](session);
@@ -184,7 +191,7 @@ describe('session registration authority', () => {
       const result = await client.listTools();
       expect(session.executionContext?.scopes).toEqual(['*']);
       expect(result.tools.map(tool => tool.name)).not.toContain('sulla_tool');
-    } finally { registered.revoke(); await client.close(); await server.close() }
+    } finally { registered.revoke(); await client.close(); await server.close(); host['port'] = port }
   });
 
   it('projects only an explicit custom-definition tool limit for a container', async() => {
@@ -193,6 +200,7 @@ describe('session registration authority', () => {
       ...state,
       metadata: { ...state.metadata, agent: { tools: ['files/search'] } },
     } as ContainerTransportThreadState;
+    const port = host['port']; host['port'] = 1;
     const registered = host.registerSession(definitionState, 60_000, binding);
     const session = host.peekToolSession(registered.id)!;
     const server = host['buildMcpServer'](session);
@@ -209,7 +217,7 @@ describe('session registration authority', () => {
         type: 'text', text: 'sulla_tool: "meta/ping" is not in this agent\'s configured tool surface. Allowed: files/search',
       }]);
       expect(createWorker).not.toHaveBeenCalled();
-    } finally { createWorker.mockRestore(); registered.revoke(); await client.close(); await server.close() }
+    } finally { createWorker.mockRestore(); registered.revoke(); await client.close(); await server.close(); host['port'] = port }
   });
 
   it('allows a host-local root and a live registered container rebind', async() => {

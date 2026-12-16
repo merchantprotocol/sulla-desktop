@@ -6,7 +6,7 @@
 import { workflowTerminalResult } from '../services/WorkflowTerminalResult';
 import { AgentJobLivenessPolicy } from '../services/AgentJobLivenessPolicy';
 import { SubAgentToolHold } from '../services/SubAgentToolHold';
-import { agentContainerOwnerStamp } from '../services/AgentContainerRuntimeRegistry';
+import { agentContainerOwnerStamp } from '../services/AgentContainerOwnership';
 /**
  * PlaybookController — workflow/playbook orchestration extracted from Graph.ts.
  *

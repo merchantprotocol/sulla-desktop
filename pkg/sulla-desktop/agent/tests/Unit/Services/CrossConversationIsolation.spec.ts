@@ -6,9 +6,9 @@
 import { AsyncResource } from 'node:async_hooks';
 import { describe, expect, it, vi } from 'vitest';
 import {
-  AgentContainerOwnershipError, AgentContainerOwnershipGuard, AgentContainerOwnerStamp, AgentContainerRuntimeRegistry,
-  ContainerExecutionContextFactory, currentAgentContainerRuntime, withAgentContainerRuntime,
+  AgentContainerRuntimeRegistry, ContainerExecutionContextFactory, currentAgentContainerRuntime, withAgentContainerRuntime,
 } from '../../../services/AgentContainerRuntimeRegistry';
+import { AgentContainerOwnershipError, AgentContainerOwnershipGuard, AgentContainerOwnerStamp } from '../../../services/AgentContainerOwnership';
 import type { AgentContainerRuntimeBinding } from '../../../services/AgentContainerRuntimeRegistry';
 import { AmbientAgentScope, DelegatedTurnScope } from '../../../services/AmbientAgentScope';
 import { BackendGraphWebSocketService } from '../../../services/BackendGraphWebSocketService';
@@ -54,6 +54,17 @@ describe('cross-conversation container isolation', () => {
     const minter = new ChatAIdentityMinter();
     expect(() => minter.mint(jobState)).toThrow(AgentContainerOwnershipError);
     expect(minter.refusals).toHaveBeenCalledTimes(1);
+  });
+
+  // risk: tenant isolation. Only the ambient (ALS) fallback can leak; an explicit launcher binding is its own authority.
+  it('guards the ambient runtime fallback but not an explicit binding passed by the session owner', () => {
+    const refusals = vi.fn();
+    const registry = new AgentContainerRuntimeRegistry();
+    const factory = new ContainerExecutionContextFactory(() => registry.current(), undefined, new AgentContainerOwnershipGuard(refusals));
+    expect(factory.create(jobState, 60_000, chatA)?.thread_id).toBe('thread-A');
+    expect(refusals).not.toHaveBeenCalled();
+    expect(() => registry.withRuntime(chatA, () => factory.create(jobState, 60_000))).toThrow(AgentContainerOwnershipError);
+    expect(refusals).toHaveBeenCalledTimes(1);
   });
 
   it('mints identity from the matching runtime (own thread) unchanged', () => {

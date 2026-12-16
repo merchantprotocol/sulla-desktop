@@ -10,7 +10,7 @@ import {
 } from './KnowledgeAssociationPolicies';
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
 import { getCurrentModel } from '../languagemodels';
-import { agentContainerOwnerStamp } from './AgentContainerRuntimeRegistry';
+import { agentContainerOwnerStamp } from './AgentContainerOwnership';
 import { Graph, createHeartbeatGraph, createAgentGraph, createSubconsciousGraph, BaseThreadState, AgentGraphState, GeneralGraphState } from '../nodes/Graph';
 import { saveThreadState, loadThreadState } from '../nodes/ThreadStateStore';
 import { ApprovalService } from './ApprovalService';

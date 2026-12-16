@@ -23,16 +23,16 @@ vi.mock('@pkg/agent/nodes/Graph', () => ({
 vi.mock('@pkg/agent/nodes/ThreadStateStore', () => ({ loadThreadState: async() => undefined, saveThreadState: async() => undefined }));
 vi.mock('@pkg/agent/database/models/SullaSettingsModel', () => ({ SullaSettingsModel: { get: async() => '' } }));
 vi.mock('@pkg/agent/services/AgentDefinitionService', () => ({ agentDefinitionService: { findBySlug: async() => null } }));
-vi.mock('@pkg/agent/tools/registry', () => ({ toolRegistry: { convertToolToLLM: async(name: string) => ({ name }) } }));
+vi.mock('@pkg/agent/tools/registry', () => ({ toolRegistry: { convertToolToLLM: async(name: string) => ({ name }), registerManifests: () => undefined } }));
 vi.mock('@pkg/agent/database/models/ConversationThreadStore', () => ({ ConversationThreadStore: { saveThreadState: async() => undefined } }));
 vi.mock('@pkg/utils/logging', () => ({
   default: { background: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), log: vi.fn() } },
 }));
 
 import {
-  AgentContainerOwnershipError, AgentContainerOwnershipGuard, AgentContainerRuntimeRegistry, ContainerExecutionContextFactory,
-  withAgentContainerRuntime,
+  AgentContainerRuntimeRegistry, ContainerExecutionContextFactory, withAgentContainerRuntime,
 } from '@pkg/agent/services/AgentContainerRuntimeRegistry';
+import { AgentContainerOwnershipError, AgentContainerOwnershipGuard } from '@pkg/agent/services/AgentContainerOwnership';
 import type { AgentContainerRuntimeBinding } from '@pkg/agent/services/AgentContainerRuntimeRegistry';
 import { GraphRegistry } from '@pkg/agent/services/GraphRegistry';
 import { PlaybookController } from '@pkg/agent/controllers/PlaybookController';

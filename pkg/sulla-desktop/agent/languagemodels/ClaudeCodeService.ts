@@ -69,7 +69,8 @@ import { CliStallRecoveryPolicy } from './CliStallRecoveryPolicy';
 import { ConversationLoggerModelCliLifecycleTraceWriter, ModelCliErrorDiagnostics, type ModelCliDiagnosticRun } from './ModelCliErrorDiagnostics';
 import { SuspendAwareClockFactory } from '../services/SuspendAwareClock';
 import { providerBridgeActivity } from '../../vault-broker/ProviderBridgeActivity';
-import { agentContainerOwnershipGuard, currentAgentContainerRuntime } from '../services/AgentContainerRuntimeRegistry';
+import { currentAgentContainerRuntime } from '../services/AgentContainerRuntimeRegistry';
+import { agentContainerOwnershipGuard } from '../services/AgentContainerOwnership';
 import paths from '@pkg/utils/paths';
 
 const log = Logging.background;
