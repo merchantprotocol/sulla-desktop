@@ -33,9 +33,21 @@ interface TimelineEvent {
 
 export interface DetailedTimelineSegment {
   id: string;
+  startIndex: number;
+  endIndex: number;
   leading: DetailedTimelineItem[];
   header?: Extract<DetailedTimelineItem, { kind: 'header' }>;
   items: DetailedTimelineItem[];
+}
+
+export interface VisibleDetailedTimelineSegment {
+  id: string;
+  leading: DetailedTimelineItem[];
+  header?: Extract<DetailedTimelineItem, { kind: 'header' }>;
+  items: DetailedTimelineItem[];
+  firstVisibleEventIsFirst: boolean;
+  lastVisibleRowIsLast: boolean;
+  headerIsLast: boolean;
 }
 
 /** Groups the already-ordered stream only into visual turn sections, never into a work summary. */
@@ -45,30 +57,78 @@ export class DetailedTimelineSegmenter {
     let leading: DetailedTimelineItem[] = [];
     let header: Extract<DetailedTimelineItem, { kind: 'header' }> | undefined;
     let content: DetailedTimelineItem[] = [];
-    const flush = (): void => {
+    let segmentStartIndex = 0;
+    const flush = (endIndex: number): void => {
       if (!leading.length && !header && !content.length) return;
       segments.push({ id: leading[0]?.id ?? header?.id ?? content[0]?.id ?? `segment:${segments.length}`,
+        startIndex: segmentStartIndex, endIndex,
         leading, ...(header ? { header } : {}), items: content });
       leading = [];
       header = undefined;
       content = [];
+      segmentStartIndex = endIndex;
     };
 
-    for (const item of items) {
+    for (let index = 0; index < items.length; index++) {
+      const item = items[index];
       if (this.isUserMessage(item)) {
-        if (header || content.length || leading.length) flush();
+        if (header || content.length || leading.length) flush(index);
         leading.push(item);
         continue;
       }
       if (item.kind === 'header') {
-        if (header || content.length) flush();
+        if (header || content.length) flush(index);
         header = item;
         continue;
       }
       content.push(item);
     }
-    flush();
+    flush(items.length);
     return segments;
+  }
+
+  window(segments: readonly DetailedTimelineSegment[], start: number, end: number): VisibleDetailedTimelineSegment[] {
+    const result: VisibleDetailedTimelineSegment[] = [];
+    let low = 0;
+    let high = segments.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (segments[middle].endIndex <= start) low = middle + 1;
+      else high = middle;
+    }
+
+    for (let index = low; index < segments.length; index++) {
+      const segment = segments[index];
+      if (segment.startIndex >= end) break;
+      const visibleStart = Math.max(start, segment.startIndex) - segment.startIndex;
+      const visibleEnd = Math.min(end, segment.endIndex) - segment.startIndex;
+      const leadingEnd = Math.min(visibleEnd, segment.leading.length);
+      const leading = segment.leading.slice(Math.min(visibleStart, leadingEnd), leadingEnd);
+      let cursor = segment.leading.length;
+      let header: Extract<DetailedTimelineItem, { kind: 'header' }> | undefined;
+      const headerIndex = cursor;
+      if (segment.header) {
+        if (visibleStart <= cursor && visibleEnd > cursor) header = segment.header;
+        cursor++;
+      }
+      const contentStart = cursor;
+      const contentSliceStart = Math.max(0, visibleStart - contentStart);
+      const contentSliceEnd = Math.max(0, visibleEnd - contentStart);
+      const items = segment.items.slice(contentSliceStart, contentSliceEnd);
+      if (!leading.length && !header && !items.length) continue;
+      const firstEventIndex = segment.startIndex + contentStart;
+      const fullLastRowIndex = segment.endIndex - 1;
+      result.push({
+        id: segment.id,
+        leading,
+        ...(header ? { header } : {}),
+        items,
+        firstVisibleEventIsFirst: items.length > 0 && segment.startIndex + contentStart + contentSliceStart === firstEventIndex,
+        lastVisibleRowIsLast: items.length > 0 && segment.startIndex + contentStart + contentSliceEnd - 1 === fullLastRowIndex,
+        headerIsLast: !!header && segment.items.length === 0 && segment.startIndex + headerIndex === fullLastRowIndex,
+      });
+    }
+    return result;
   }
 
   private isUserMessage(item: DetailedTimelineItem): item is Extract<DetailedTimelineItem, { kind: 'message' }> {

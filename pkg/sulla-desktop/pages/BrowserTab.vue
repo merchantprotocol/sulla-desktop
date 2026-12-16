@@ -255,10 +255,11 @@
 
     <!-- Chat mode: independent chat session per tab -->
     <template v-else-if="tabMode === 'chat'">
-      <div class="flex-1 min-h-0 overflow-hidden relative">
+      <div ref="chatPageContainer" class="flex-1 min-h-0 overflow-hidden relative">
         <BrowserTabChat
+          v-if="!props.isPageReleased"
           :tab-id="props.tabId"
-          :is-active="props.isVisible"
+          :is-active="chatIsActive"
           :initial-agent-id="agentChat?.agentId"
           :handoff-agent-id="initialAgentId || undefined"
           :agent-tab-contract-id="agentChat?.contractId"
@@ -266,6 +267,7 @@
           @navigate-url="onNavigateUrl"
           @handoff-agent-consumed="updateTab(props.tabId, { initialAgentId: undefined })"
         />
+        <div v-else class="h-full w-full" aria-hidden="true" />
       </div>
     </template>
 
@@ -426,6 +428,8 @@ import { useFocusGuard } from '@pkg/composables/useFocusGuard';
 import { useTheme } from '@pkg/composables/useTheme';
 import { useVaultUnlock } from '@pkg/composables/useVaultUnlock';
 import { VaultPopupPageGate } from '@pkg/pages/VaultPopupPageGate';
+import { HiddenChatTabPageState } from './chat/HiddenChatTabPageState';
+import { isChatTabActivitySnapshot, type ChatTabActivitySnapshot } from '@pkg/shared/ChatTabActivity';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import { BrowserTabViewCreation } from './BrowserTabViewCreation';
 
@@ -480,8 +484,9 @@ const MODE_TITLES: Record<BrowserTabMode, string> = {
 const isTabHost = new URLSearchParams(window.location.search).get('tabHost') === '1';
 
 const props = defineProps<{
-  tabId:     string;
-  isVisible: boolean;
+  tabId:          string;
+  isVisible:      boolean;
+  isPageReleased?: boolean;
 }>();
 
 const { isDark, toggleTheme } = useTheme();
@@ -501,6 +506,46 @@ const tabMode = computed<BrowserTabMode>(() => getTab(props.tabId)?.mode || 'wel
 const tabContent = computed(() => getTab(props.tabId)?.content || '');
 const agentChat = computed(() => getTab(props.tabId)?.agentChat);
 const initialAgentId = computed(() => getTab(props.tabId)?.initialAgentId || '');
+const chatPageContainer = ref<HTMLElement | null>(null);
+const internalTabVisible = ref(true);
+const documentVisible = ref(typeof document === 'undefined' || !document.hidden);
+const chatIsActive = computed(() => props.isVisible && (!isTabHost || (internalTabVisible.value && documentVisible.value)));
+const windowKey = new URLSearchParams(window.location.search).get('windowKey') || 'main';
+const chatPageState = new HiddenChatTabPageState(window.localStorage, window);
+let stopChatPageActivity: (() => void) | undefined;
+
+watch(() => [chatPageContainer.value, tabMode.value, props.isPageReleased] as const, ([container, mode, released]) => {
+  stopChatPageActivity?.();
+  stopChatPageActivity = undefined;
+  if (mode !== 'chat' || released || !container) return;
+  const chatRoot = container.querySelector<HTMLElement>('.chat-root') ?? container;
+  stopChatPageActivity = chatPageState.observe(windowKey, props.tabId, chatRoot, activity => {
+    if (isTabHost) ipcRenderer.send('internal-tab-view:chat-page-activity' as any, props.tabId, activity);
+  });
+}, { immediate: true, flush: 'post' });
+
+function updateDocumentVisibility(): void {
+  documentVisible.value = !document.hidden;
+}
+
+function onInternalTabVisibility(_event: unknown, visible: unknown): void {
+  if (typeof visible === 'boolean') internalTabVisible.value = visible;
+}
+
+function onChatRunning(event: Event): void {
+  if (!isTabHost) return;
+  const detail = (event as CustomEvent<{ tabId?: string; running?: boolean }>).detail;
+  if (detail?.tabId !== props.tabId || typeof detail.running !== 'boolean') return;
+  ipcRenderer.send('internal-tab-view:chat-running' as any, props.tabId, detail.running);
+}
+
+function onChatActivity(event: Event): void {
+  if (!isTabHost) return;
+  const detail = (event as CustomEvent<ChatTabActivitySnapshot & { tabId?: string }>).detail;
+  if (detail?.tabId !== props.tabId || !isChatTabActivitySnapshot(detail)) return;
+  const running = detail.state === 'working' || detail.state === 'stalled';
+  ipcRenderer.send('internal-tab-view:chat-running' as any, props.tabId, running, detail);
+}
 
 function navigateToAgentParent(): void {
   const parentThreadId = agentChat.value?.parentThreadId;
@@ -1228,6 +1273,13 @@ function onModeRailSelect(e: Event) {
 }
 
 onMounted(() => {
+  updateDocumentVisibility();
+  document.addEventListener('visibilitychange', updateDocumentVisibility);
+  if (isTabHost) {
+    ipcRenderer.on('internal-tab-view:visibility' as any, onInternalTabVisibility as any);
+    window.addEventListener('sulla:chat-running', onChatRunning);
+    window.addEventListener('sulla:chat-activity', onChatActivity);
+  }
   // Listen for state updates from the main process
   ipcRenderer.on('browser-tab-view:state-update' as any, onStateUpdate);
   ipcRenderer.on('browser-context-menu:ai-action' as any, onContextMenuAIAction);
@@ -1256,6 +1308,14 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  stopChatPageActivity?.();
+  stopChatPageActivity = undefined;
+  document.removeEventListener('visibilitychange', updateDocumentVisibility);
+  if (isTabHost) {
+    ipcRenderer.removeListener('internal-tab-view:visibility' as any, onInternalTabVisibility as any);
+    window.removeEventListener('sulla:chat-running', onChatRunning);
+    window.removeEventListener('sulla:chat-activity', onChatActivity);
+  }
   window.removeEventListener('keydown', onKeydown);
   window.removeEventListener('sulla:mode-rail-select', onModeRailSelect);
   window.removeEventListener('sulla:browser-tab-transfer-release', onTransferRelease as EventListener);

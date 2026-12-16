@@ -29,7 +29,7 @@ class Fixture {
     this.clearTimer = vi.fn(timers?.clearTimer ?? clearTimeout);
     this.service = new ChatHeartbeatExpiryService({
       now: Date.now,
-      setTimer: this.setTimer,
+      setTimer: this.setTimer as unknown as typeof setTimeout,
       clearTimer: this.clearTimer,
       deliver: this.deliver,
       isCurrent: () => true,

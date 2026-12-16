@@ -44,7 +44,11 @@ export interface ChatStallTraceEpisode {
   clearedAt?: string;
 }
 
-/** Validates the on-disk trace contract and emits only an explicit metadata projection. */
+/**
+ * Validates the stored trace contract and emits only an explicit metadata
+ * projection. Records come from the Postgres agent transcript; the source
+ * thread id is the transcript row's thread_id.
+ */
 export class ChatStallTraceRecordProjector {
   private readonly allowedKeys = new Set([
     'type', 'schemaVersion', 'ts', 'eventId', 'threadId', 'runId', 'clientRunId', 'callId', 'phase',
@@ -68,7 +72,7 @@ export class ChatStallTraceRecordProjector {
   private readonly receipts = new Set<'observed' | 'unknown'>(['observed', 'unknown']);
   private readonly providerAcks = new Set<'unknown'>(['unknown']);
 
-  project(value: unknown, filename: string, requestedThreadId?: string): ChatStallTraceProjection | undefined {
+  project(value: unknown, sourceThreadId: string, requestedThreadId?: string): ChatStallTraceProjection | undefined {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
     const row = value as Record<string, unknown>;
     if (Object.keys(row).some(key => !this.allowedKeys.has(key))) return undefined;
@@ -80,12 +84,10 @@ export class ChatStallTraceRecordProjector {
     const phase = typeof row.phase === 'string' && this.phases.has(row.phase as ChatStallTracePhase)
       ? row.phase as ChatStallTracePhase : undefined;
     const ts = this.isoTimestamp(row.ts);
-    const fileThreadId = filename.startsWith('conv_') && filename.endsWith('.jsonl')
-      ? filename.slice('conv_'.length, -'.jsonl'.length) : '';
-    const canonicalThreadId = this.canonicalThreadIdentity(fileThreadId);
+    const canonicalThreadId = this.canonicalThreadIdentity(sourceThreadId);
     const expectedThreadDigest = canonicalThreadId ? this.hashIdentifier(canonicalThreadId) : undefined;
-    const requestedFileMatches = !requestedThreadId || sanitizeConversationLogId(requestedThreadId) === fileThreadId;
-    if (!threadId || !eventId || !phase || !ts || !expectedThreadDigest || threadId !== expectedThreadDigest || !requestedFileMatches) {
+    const requestedThreadMatches = !requestedThreadId || requestedThreadId === sourceThreadId;
+    if (!threadId || !eventId || !phase || !ts || !expectedThreadDigest || threadId !== expectedThreadDigest || !requestedThreadMatches) {
       return undefined;
     }
 
@@ -143,11 +145,10 @@ export class ChatStallTraceRecordProjector {
 
   private canonicalThreadIdentity(value: unknown): string | undefined {
     if (typeof value !== 'string' || value.length > 100) return undefined;
-    // SullaLogger.resolveJsonlPath replaces invalid characters but preserves UUID case;
-    // hash the exact canonical basename spelling that the writer used.
+    // The recorder hashes the exact thread id it was given; preserve UUID case.
     const canonical = /^(?:thread_[0-9]{1,16}_[a-z0-9]{1,16}|t_[a-z0-9]{1,16}_[a-z0-9]{1,16}|[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})$/i.test(value)
       ? value : undefined;
-    return canonical && sanitizeConversationLogId(canonical) === canonical ? canonical : undefined;
+    return canonical;
   }
 
   private digestIdentifier(value: unknown): string | undefined {
@@ -186,12 +187,4 @@ export class ChatStallTraceRecordProjector {
     const value = row[key];
     return typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= max ? value : false;
   }
-}
-
-// Matches the sanitization SullaLogger applies when building filenames
-// (resolveFilePath / resolveJsonlPath in SullaLogger.ts) — must stay in
-// sync with that logic or thread-id lookups silently miss.
-
-export function sanitizeConversationLogId(id: string): string {
-  return id.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 200);
 }

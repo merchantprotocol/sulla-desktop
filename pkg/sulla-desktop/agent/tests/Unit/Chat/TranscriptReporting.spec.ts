@@ -16,6 +16,8 @@ import { TracePayloadSerializer } from '@pkg/pages/chat/components/transcript/Tr
 import { TranscriptReporting } from '@pkg/pages/chat/components/transcript/toolGroups';
 import { ChatController } from '@pkg/pages/chat/controller/ChatController';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
+import { CHAT_ACTION_TOAST_KEY, ChatActionToastController } from '@pkg/pages/chat/services/browser/ChatActionToastController';
+import { INLINE_BROWSER_SESSION_STORE_KEY, InlineBrowserSessionStore } from '@pkg/pages/chat/services/browser/InlineBrowserSessionStore';
 import type { Message, SullaMessage } from '@pkg/pages/chat/models/Message';
 import type { ReportingLevel } from '@pkg/pages/chat/models/ReportingLevel';
 import { PersonaAdapter } from '@pkg/pages/chat/services/PersonaAdapter';
@@ -61,7 +63,12 @@ class ReportingFixture {
     if (!scroll) Object.defineProperty(HTMLElement.prototype, 'scrollTo', { configurable: true, value() {} });
     const wrapper = mount(Transcript, {
       props:  { reportingLevel: level },
-      global: { provide: { [ChatControllerKey as symbol]: this.chat } },
+      // ChatPage provides these to its Transcript (ChatPage.vue provide calls); no inline browser sessions here.
+      global: { provide: {
+        [ChatControllerKey as symbol]:                this.chat,
+        [INLINE_BROWSER_SESSION_STORE_KEY as symbol]: new InlineBrowserSessionStore({ invoke: () => Promise.resolve([]), on: () => undefined } as any),
+        [CHAT_ACTION_TOAST_KEY as symbol]:            new ChatActionToastController(),
+      } },
     });
     onTestFinished(() => {
       wrapper.unmount();
@@ -252,6 +259,7 @@ it('ignores an old page if the active thread changes while loading', async() => 
   onTestFinished(() => { vi.mocked(ipcRenderer.invoke).mockReset(); });
   live.chat.appendMessage({ id: asMessageId('original'), kind: 'user', createdAt: 1, text: 'Original chat' });
   const wrapper = live.mount('debug');
+  await flushPromises();
   await wrapper.get('.scroller').trigger('scroll');
   await flushPromises();
   expect(finishPage).toBeTypeOf('function');
@@ -834,6 +842,7 @@ it('jumps to detailed trace rows by their source message ids', async() => {
   jump('jump-thought');
   jump('jump-tool');
   jump('jump-launch');
+  await flushPromises();
 
   expect(thought.scrollIntoView).toHaveBeenCalledWith({ block: 'center', behavior: 'auto' });
   expect(tool.scrollIntoView).toHaveBeenCalledWith({ block: 'center', behavior: 'auto' });
@@ -860,6 +869,7 @@ it('keeps the reply card as the jump target when its trace row shares the source
   trace.scrollIntoView = vi.fn();
 
   window.dispatchEvent(new CustomEvent('chat:jump-to-message', { detail: { messageId: replyId } }));
+  await flushPromises();
 
   expect(reply.scrollIntoView).toHaveBeenCalledWith({ block: 'center', behavior: 'auto' });
   expect(trace.scrollIntoView).not.toHaveBeenCalled();

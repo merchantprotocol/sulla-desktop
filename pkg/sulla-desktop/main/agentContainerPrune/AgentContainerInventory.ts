@@ -95,7 +95,8 @@ export class AgentContainerInventory implements AgentContainerInventoryPort, Age
       // Missing State.Running is not evidence of a stopped container.
       const running = state.Running !== false;
       const createdAtMs = AgentContainerInventory.parseTimestamp(item.Created);
-      const dockerFinishedAt = AgentContainerInventory.parseTimestamp(state.FinishedAt);
+      const finishedAt = typeof state.FinishedAt === 'string' ? state.FinishedAt : null;
+      const dockerFinishedAt = AgentContainerInventory.parseTimestamp(finishedAt);
       const startedAt = typeof state.StartedAt === 'string' ? state.StartedAt : null;
       const neverStarted = status === 'created' && !running && AgentContainerInventory.isZeroTimestamp(startedAt);
       const finishedAtMs = dockerFinishedAt ?? (neverStarted ? createdAtMs : null);
@@ -117,6 +118,7 @@ export class AgentContainerInventory implements AgentContainerInventoryPort, Age
         finishedAtMs,
         createdAtMs,
         startedAt,
+        finishedAt,
         sizeRwBytes: Number.isSafeInteger(item.SizeRw) && item.SizeRw >= 0 ? item.SizeRw : null,
         mountSources,
         persistenceHash: this.persistenceHashOf(labels, mountSources),

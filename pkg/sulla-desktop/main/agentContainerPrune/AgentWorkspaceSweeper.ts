@@ -2,7 +2,10 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { AgentWorkspaceRemovalGateRegistry } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
+
 import { AGENT_PERSISTENCE_KIND_LABEL } from './AgentContainerInventory';
+import { AgentContainerRemover } from './AgentContainerRemover';
 import { AGENT_WORKSPACE_REMOVE_BATCH_LIMIT } from './GuestConversationWorkspaceRemover';
 
 import type { AgentWorkspaceContainerReferencePort } from './AgentContainerInventory';
@@ -32,6 +35,8 @@ export interface AgentWorkspaceSweeperDependencies {
   owners: Pick<AgentWorkspaceOwnershipResolver, 'resolve'>;
   policy: Pick<AgentWorkspaceRetentionPolicy, 'assess'>;
   reporter: AgentWorkspaceGitStateReporter;
+  /** The single gated remover (shared with the container pass); defaults to one on the shared gate. */
+  remover?: Pick<AgentContainerRemover, 'removeWorkspace'>;
   logger: AgentContainerPruneLogger;
   now?: () => number;
   maxRemovalsPerPass?: number;
@@ -69,6 +74,7 @@ export class AgentWorkspaceSweepPass {
   private readonly now: () => number;
   private readonly maxRemovals: number;
   private readonly timeBudgetMs: number;
+  private readonly remover: Pick<AgentContainerRemover, 'removeWorkspace'>;
   private readonly ignoredContainerIds = new Set<string>();
   private readonly delegatedEvidence = new Map<string, AgentWorkspaceDelegatedEvidence>();
   private readonly removed: RemovedAgentWorkspace[] = [];
@@ -87,6 +93,7 @@ export class AgentWorkspaceSweepPass {
     this.now = dependencies.now ?? Date.now;
     this.maxRemovals = Math.min(dependencies.maxRemovalsPerPass ?? AGENT_WORKSPACE_REMOVE_BATCH_LIMIT, AGENT_WORKSPACE_REMOVE_BATCH_LIMIT);
     this.timeBudgetMs = dependencies.timeBudgetMs ?? AGENT_WORKSPACE_SWEEP_TIME_BUDGET_MS;
+    this.remover = dependencies.remover ?? new AgentContainerRemover({ gate: AgentWorkspaceRemovalGateRegistry.shared(), logger: dependencies.logger });
   }
 
   /**
@@ -201,42 +208,47 @@ export class AgentWorkspaceSweepPass {
     const batch = candidates.slice(0, Math.max(0, remaining));
     for (let index = batch.length; index < candidates.length; index++) this.increment('batch-limit-reached');
     if (!batch.length) return;
-    if (this.remainingBudgetMs() <= 0) {
-      batch.forEach(() => this.increment('time-budget-exhausted'));
-      return;
-    }
-    const confirmed = await this.recheckOwners(batch);
-    if (!confirmed.length) return;
-
-    // Log first: unpushed or unknown git state is visible before anything is deleted.
-    const verdicts = new Map<string, RemovedAgentWorkspace['gitState']>();
-    for (const candidate of confirmed) {
-      const report = this.dependencies.reporter.report(`agent workspace ${ candidate.listing.hash }`, candidate.decision.jobId, candidate.listing);
-      verdicts.set(candidate.listing.hash, report.verdict);
-      if (report.verdict !== 'clean') this.warnings.push(report.message);
-    }
-
-    const requests: AgentWorkspaceRemovalRequest[] = confirmed.map(candidate => ({
-      hash:               candidate.listing.hash,
-      notModifiedAfterMs: candidate.decision.notModifiedAfterMs,
-    }));
-    const remainingMs = this.remainingBudgetMs();
-    if (remainingMs <= 0) {
-      confirmed.forEach(() => this.increment('time-budget-exhausted'));
-      return;
-    }
-    const results = new Map((await this.dependencies.directories.remove(requests, remainingMs)).map(result => [result.hash, result]));
-    for (const candidate of confirmed) {
-      const result = results.get(candidate.listing.hash);
-      if (!result?.removed) {
-        const reason = result?.skippedReason ?? 'not-returned';
-        this.increment(`guest-${ reason.split(':')[0] }`);
-        this.dependencies.logger.info(`Kept agent workspace ${ candidate.listing.hash } after the final guest check: ${ reason }`);
+    for (const candidate of batch) {
+      const hash = candidate.listing.hash;
+      if (this.remainingBudgetMs() <= 0) {
+        this.increment('time-budget-exhausted');
         continue;
       }
-      const record = this.record(candidate, result.bytes, verdicts.get(candidate.listing.hash) ?? 'unknown');
-      this.removed.push(record);
-      this.dependencies.logger.info(`Removed agent workspace ${ record.hash } job=${ record.jobId ?? 'unknown' } task=${ record.taskIndex ?? 'unknown' } bytes=${ record.bytes } gitState=${ record.gitState }`);
+
+      // Ownership validation, the guest deep-mtime validation and the final rename all run inside
+      // the same per-hash critical section as launch/wake. The guest re-checks `stillWanted` (no
+      // launch queued on the hash) after its deep scan, immediately before the rename.
+      const attempt = await this.remover.removeWorkspace(hash, async stillWanted => {
+        const [confirmed] = await this.recheckOwners([candidate]);
+        if (!confirmed) return;
+
+        const report = this.dependencies.reporter.report(`agent workspace ${ hash }`, candidate.decision.jobId, candidate.listing);
+        if (report.verdict !== 'clean') this.warnings.push(report.message);
+        const remainingMs = this.remainingBudgetMs();
+        if (remainingMs <= 0) {
+          this.increment('time-budget-exhausted');
+          return;
+        }
+        const request: AgentWorkspaceRemovalRequest = {
+          hash,
+          notModifiedAfterMs: candidate.decision.notModifiedAfterMs,
+        };
+        const [result] = await this.dependencies.directories.remove([request], remainingMs, stillWanted);
+        if (!result?.removed) {
+          const reason = result?.skippedReason ?? 'not-returned';
+          this.increment(`guest-${ reason.split(':')[0] }`);
+          this.dependencies.logger.info(`Kept agent workspace ${ hash } after the final guest check: ${ reason }`);
+          return;
+        }
+        const record = this.record(candidate, result.bytes, report.verdict);
+        this.removed.push(record);
+        this.dependencies.logger.info(`Removed agent workspace ${ record.hash } job=${ record.jobId ?? 'unknown' } task=${ record.taskIndex ?? 'unknown' } bytes=${ record.bytes } gitState=${ record.gitState }`);
+      });
+
+      if (!attempt.ran) {
+        this.increment(attempt.reason);
+        this.dependencies.logger.info(`Kept agent workspace ${ hash }: ${ attempt.reason }`);
+      }
     }
   }
 

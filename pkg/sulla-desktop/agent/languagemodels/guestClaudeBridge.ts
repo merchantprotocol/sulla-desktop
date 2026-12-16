@@ -10,8 +10,6 @@ import { ProviderCliBridgeService, usesContainerVaultAuthority, type ProviderCli
 import { getIntegrationService } from '../services/IntegrationService';
 import { ProviderBridgeRunCorrelation } from './ProviderBridgeRunCorrelation';
 
-import { getMCPServerHost } from '@pkg/main/MCPServerHost';
-import { getDesktopDeviceId } from '@pkg/main/deviceIdentity';
 import Logging from '@pkg/utils/logging';
 
 import type { BaseThreadState } from '../nodes/Graph';
@@ -100,10 +98,12 @@ export async function createGuestClaudeAuth(input: {
     jobId:           `guest-${ crypto.randomUUID() }`,
     orgId:           metadata.orgId,
   });
+  const { getDesktopDeviceId } = await import('@pkg/main/deviceIdentity');
   const context = { ...base, device_id: await getDesktopDeviceId() };
   const turnTiming = input.turnTiming ?? ((input.state as any)?.__turnTiming as TurnTimingProviderRequestSink | undefined);
   const bridgeCorrelation = input.bridgeCorrelation ?? new ProviderBridgeRunCorrelation(input.state, input.runId, turnTiming);
   const bridgeTiming = bridgeCorrelation.getTimingContext();
+  const { getMCPServerHost } = await import('@pkg/main/MCPServerHost');
   const renewed = () => {
     const now = Math.floor(Date.now() / 1000);
     return { ...context, iat: now, exp: now + CONTEXT_TTL_S };
