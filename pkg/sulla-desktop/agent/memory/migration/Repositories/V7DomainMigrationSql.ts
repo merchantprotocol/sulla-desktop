@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { up as ledgerDdl } from '../../../database/migrations/0197_create_v7_domain_migration_ledger';
+import { up as ledgerDdl } from '../../../database/migrations/0198_create_v7_domain_migration_ledger';
 import { V7DomainMigrationIdentity } from '../V7DomainMigrationIdentity';
 import { V7ItemLabelMap } from '../V7ItemLabelMap';
 import { V7SubjectDomainMap } from '../V7SubjectDomainMap';

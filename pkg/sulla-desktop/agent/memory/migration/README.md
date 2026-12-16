@@ -14,7 +14,7 @@ reversible, and it only **reads** `subject_memory.*`.
 | `V7ItemLabelMap.ts` | kind/ptype → label, label → noun, origin → level (data) |
 | `V7DomainMigrationIdentity.ts` | version, `written_by` marker, ledger table, advisory lock |
 | `V7DomainMigrationSqlFiles.ts` | writes `sql/*.sql` from the renderer |
-| `../../database/migrations/0197_create_v7_domain_migration_ledger.ts` | ledger table (run.sql also creates it `IF NOT EXISTS`, so it works before an app rebuild) |
+| `../../database/migrations/0198_create_v7_domain_migration_ledger.ts` | ledger table (run.sql also creates it `IF NOT EXISTS`, so it works before an app rebuild) |
 
 Regenerate the SQL after changing a map (any TS runner works), e.g.:
 
