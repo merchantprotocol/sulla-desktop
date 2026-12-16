@@ -46,6 +46,7 @@ import { up as up_0193, down as down_0193 } from './0193_create_multi_domain_obs
 import { up as up_0194, down as down_0194 } from './0194_create_memory_writer_inbox';
 import { up as up_0195, down as down_0195 } from './0195_create_provider_cli_cache_leases';
 import { up as up_0196, down as down_0196 } from './0196_provider_cli_cache_lease_owners';
+import { up as up_0197, down as down_0197 } from './0197_create_v7_domain_migration_ledger';
 import { up as up_0166, down as down_0166 } from './0166_agent_job_custody';
 import { up as up_0106, down as down_0106 } from './0106_create_chat_artifacts';
 import { up as up_0107, down as down_0107 } from './0107_create_work_file_claims';
@@ -365,4 +366,5 @@ export const migrationsRegistry = [
   { name: '0194_create_memory_writer_inbox', up: up_0194, down: down_0194 },
   { name: '0195_create_provider_cli_cache_leases', up: up_0195, down: down_0195 },
   { name: '0196_provider_cli_cache_lease_owners', up: up_0196, down: down_0196 },
+  { name: '0197_create_v7_domain_migration_ledger', up: up_0197, down: down_0197 },
 ] as const;
