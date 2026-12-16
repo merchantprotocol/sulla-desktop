@@ -10,7 +10,6 @@ import { runGuest } from '@pkg/agent/services/GuestRuntimeTransport';
 import { resolveMemorySeedDir } from '@pkg/agent/utils/sullaPaths';
 import { imageRepositoryKey } from '@pkg/backend/bundledImages';
 import { newerCliRelease } from '@pkg/backend/providerCliUpdates';
-import { ProviderCliVersionPruner } from '@pkg/backend/ProviderCliVersionPruner';
 import { GuestDockerImageRetentionOwner } from '@pkg/main/storageRetentionAdapters/GuestDockerImageRetentionOwner';
 import { StorageRetentionAdapterFactory } from '@pkg/main/storageRetentionAdapters/GuestStorageRetentionOwners';
 import { DiagnosticLogExpiryTask } from '@pkg/utils/DiagnosticLogExpiryTask';
@@ -30,9 +29,12 @@ import { GuestStorageRetentionRuntime } from './GuestStorageRetentionRuntime';
 import { LegacyRuntimeDocsRetireTask } from './LegacyRuntimeDocsRetireTask';
 import { ManagedImageGenerationPolicy } from './ManagedImageGenerationPolicy';
 import { MemorySeedDigestSweepTask, MemorySeedDirectoryDigest } from './MemorySeedDigestSweepTask';
+import { providerCliCacheRuntime } from './ProviderCliCacheRuntime';
+import { ProviderCliMaintenanceMutationGuard } from './ProviderCliMaintenanceMutationGuard';
 import { ProviderCliVersionPruneTask } from './ProviderCliVersionPruneTask';
 import { ProviderCliPinnedVersionRepository } from './repositories/ProviderCliPinnedVersionRepository';
 import type { RuntimeBackendPinSource } from './RuntimeBackendPinSource';
+import { ReadySullaSettingsBackend } from './ReadySullaSettingsBackend';
 import { VmStorageMaintenanceSettingsStore } from './VmStorageMaintenanceSettingsStore';
 import { VmStorageRetentionRunner } from './VmStorageRetentionRunner';
 import { VmStorageRetentionScheduler } from './VmStorageRetentionScheduler';
@@ -55,10 +57,7 @@ export class VmStorageRetentionRuntimeFactory {
   ) {}
 
   create(): VmStorageRetentionRuntime {
-    const settings = new VmStorageMaintenanceSettingsStore({
-      get: (property, defaultValue) => SullaSettingsModel.get(property, defaultValue),
-      set: (property, value, cast) => SullaSettingsModel.set(property, value, cast),
-    });
+    const settings = new VmStorageMaintenanceSettingsStore(new ReadySullaSettingsBackend());
     const state = VmStorageRetentionStateStore.inDirectory(this.userDataPath);
     const runner = new VmStorageRetentionRunner(this.createTasks(), state, this.logger);
     // The pressure source lets the one existing maintenance timer run sooner at the 80/90/95% tiers.
@@ -93,12 +92,14 @@ export class VmStorageRetentionRuntimeFactory {
         try { return imageRepositoryKey(reference.split('@')[0]) } catch { return undefined }
       },
     });
-    const pruner = new ProviderCliVersionPruner(
-      { read: async() => await SullaSettingsModel.get('approvedProviderCliVersions', {}) as Record<string, unknown> },
-      janitor,
-      newerCliRelease,
-      new ProviderCliPinnedVersionRepository(new DesktopPostgresConnection(postgresClient)),
-    );
+    // Ownership (leases + job/live inventories) lets the pruner delete unowned versions.
+    const pruner = () => providerCliCacheRuntime.createPruner({
+      selections:    { read: async() => await SullaSettingsModel.get('approvedProviderCliVersions', {}) as Record<string, unknown> },
+      directory:     janitor,
+      isNewer:       newerCliRelease,
+      pins:          new ProviderCliPinnedVersionRepository(new DesktopPostgresConnection(postgresClient)),
+      mutationGuard: new ProviderCliMaintenanceMutationGuard(new VmStorageMaintenanceSettingsStore(new ReadySullaSettingsBackend())),
+    });
     return [
       new GuestLogRotationTask(scripts),
       new DiagnosticLogExpiryRetentionTask(new DiagnosticLogExpiryTask(
