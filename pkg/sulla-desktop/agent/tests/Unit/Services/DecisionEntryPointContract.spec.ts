@@ -88,6 +88,8 @@ const REGISTRY: RegisteredSite[] = [
   { file: 'agent/database/models/MessageDispatcher.ts', scope: 'handleChatMessage', signal: 'card:tool_approval', why: 'Decodes a delivered card into the transcript (deduplicated by id).' },
   { file: 'pages/chat/services/PersonaAdapter.ts', scope: 'PersonaAdapter.mapBackendMessage', signal: 'card:tool_question', why: 'Renderer maps a delivered card.' },
   { file: 'pages/chat/services/PersonaAdapter.ts', scope: 'PersonaAdapter.mapBackendMessage', signal: 'card:tool_approval', why: 'Renderer maps a delivered card.' },
+  { file: 'shared/BackendMessageProjector.ts', scope: 'BackendMessageProjector.project', signal: 'card:tool_question', why: 'Shared projector maps an already-delivered backend question card into the transcript.' },
+  { file: 'shared/BackendMessageProjector.ts', scope: 'BackendMessageProjector.project', signal: 'card:tool_approval', why: 'Shared projector maps an already-delivered backend approval card into the transcript.' },
   { file: 'pages/chat/services/ApprovalTranscriptProjector.ts', scope: 'ApprovalTranscriptProjector.project', signal: 'card:tool_question', why: 'Renderer projects an existing row it does not already show (same id).' },
   { file: 'pages/chat/services/ApprovalTranscriptProjector.ts', scope: 'ApprovalTranscriptProjector.project', signal: 'card:tool_approval', why: 'Renderer projects an existing row it does not already show (same id).' },
   { file: 'shared/BackendMessageProjector.ts', scope: 'BackendMessageProjector.project', signal: 'card:tool_question', why: 'Shared projector transports an existing question card by id; never creates one.' },

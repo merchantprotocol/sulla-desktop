@@ -110,3 +110,131 @@ describe('ChatInterface local restore', () => {
     }
   });
 });
+
+describe('PersonaAdapter run-state sync efficiency', () => {
+  it('skips completed historical messages on graphRunning flips while sealing uncompleted bubbles', async() => {
+    const saveDelta = vi.fn((_delta: unknown, acknowledge: () => void) => acknowledge());
+    const controller = new ChatController({
+      save: vi.fn(),
+      saveDelta,
+      load: vi.fn(() => null),
+      remove: vi.fn(),
+      list: vi.fn(() => []),
+      setTabThread: vi.fn(),
+      getTabThread: vi.fn(() => null),
+    } as any);
+    const updatedIds: string[] = [];
+    controller.on('messageUpdated', event => updatedIds.push(String(event.messageId)));
+
+    const backend = [
+      { id: 'hist-think', role: 'assistant', kind: 'thinking', content: 'Done thinking', _completed: true, createdAt: 1000 },
+      { id: 'hist-stream', role: 'assistant', kind: 'streaming', content: 'Done reply', _completed: true, createdAt: 1001 },
+      { id: 'live-think', role: 'assistant', kind: 'thinking', content: 'Working', createdAt: 1002 },
+      { id: 'live-stream', role: 'assistant', kind: 'streaming', content: 'Streaming...', createdAt: 1003 },
+    ] as any[];
+    const ci = {
+      messages: ref(backend),
+      messagesRevision: ref(0),
+      graphRunning: ref(false),
+      threadId: ref('backend-thread'),
+      hasMessages: ref(true),
+      showContinueButton: ref(false),
+      dispose: vi.fn(),
+      onHumanSendReceipt: () => () => {},
+      onSpeakDispatch: () => () => {},
+      totalTokensUsed: ref(0),
+      totalPromptTokens: ref(0),
+      totalCompletionTokens: ref(0),
+      totalInputCost: ref(0),
+      totalOutputCost: ref(0),
+      totalCost: ref(0),
+      responseCount: ref(0),
+      averageResponseTime: ref(0),
+      tokensPerSecond: ref(0),
+    };
+    const fakeWindow = { addEventListener: vi.fn(), removeEventListener: vi.fn(), dispatchEvent: vi.fn() };
+    vi.stubGlobal('window', fakeWindow);
+    vi.stubGlobal('CustomEvent', class { constructor(readonly type: string, readonly init?: unknown) {} });
+    const adapter = new PersonaAdapter(controller, {}, ci as any);
+
+    try {
+      updatedIds.length = 0;
+      saveDelta.mockClear();
+
+      ci.graphRunning.value = true;
+      await nextTick();
+
+      expect(updatedIds).not.toContain('hist-think');
+      expect(updatedIds).not.toContain('hist-stream');
+      expect(updatedIds).toContain('live-think');
+      expect(updatedIds).toContain('live-stream');
+
+      updatedIds.length = 0;
+      ci.graphRunning.value = false;
+      await nextTick();
+
+      expect(updatedIds).not.toContain('hist-think');
+      expect(updatedIds).not.toContain('hist-stream');
+      expect(updatedIds).toContain('live-think');
+      expect(updatedIds).toContain('live-stream');
+      expect(controller.messages.value.find(m => m.id === 'live-think')).toMatchObject({ kind: 'thinking', completed: true });
+      expect(controller.messages.value.find(m => m.id === 'live-stream')).toMatchObject({ kind: 'sulla', text: 'Streaming...' });
+    } finally {
+      adapter.dispose();
+      controller.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('does not emit messageUpdated or mark rows dirty when syncMessages re-projects identical messages', () => {
+    const saveDelta = vi.fn((_delta: unknown, acknowledge: () => void) => acknowledge());
+    const controller = new ChatController({
+      save: vi.fn(),
+      saveDelta,
+      load: vi.fn(() => null),
+      remove: vi.fn(),
+      list: vi.fn(() => []),
+      setTabThread: vi.fn(),
+      getTabThread: vi.fn(() => null),
+    } as any);
+    const updatedIds: string[] = [];
+    controller.on('messageUpdated', event => updatedIds.push(String(event.messageId)));
+
+    const backend = [
+      { id: 'msg-1', role: 'assistant', kind: 'streaming', content: 'Hello', _completed: true, createdAt: 1000 },
+    ] as any[];
+    const adapter = Object.create(PersonaAdapter.prototype) as any;
+    Object.assign(adapter, {
+      controller,
+      ci: { messages: ref(backend), graphRunning: ref(false), threadId: ref('backend-thread') },
+      seen: new Set(),
+      optimisticUserMessages: new Map(),
+      pendingA2aStatuses: new Map(),
+      firstSeenAt: new Map(),
+      firstCompletedAt: new Map(),
+      seenRunning: new Set(),
+      lastMappedHash: new Map(),
+      lastRawSignature: new Map(),
+      decisionStatus: new Map(),
+      decisionExpiry: new Map(),
+      voiceTranscriptTagger: { userText: (text: string) => text },
+    });
+
+    try {
+      adapter.syncMessages();
+      controller.flushPersistence();
+      updatedIds.length = 0;
+      saveDelta.mockClear();
+
+      // Force rawSignature invalidation without actual content/state change.
+      adapter.lastRawSignature.clear();
+      adapter.syncMessages();
+      controller.flushPersistence();
+
+      expect(updatedIds).toEqual([]);
+      expect(saveDelta).not.toHaveBeenCalled();
+    } finally {
+      controller.dispose();
+    }
+  });
+});

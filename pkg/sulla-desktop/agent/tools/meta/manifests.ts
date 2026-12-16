@@ -91,12 +91,13 @@ export const metaToolManifests: ToolManifest[] = [
   },
   {
     name:        'ask_user_question',
-    description: 'Save persistent question cards in the asker’s thread or, for a delegated agent, its direct parent’s thread, and in Decide. Any ancestor in the delegation chain or the human may answer any question. Replies identify who answered. Returns a receipt immediately without parking the asker; continue independent work or end naturally, and do decision-dependent work only after the answer arrives as ordinary later input.',
+    description: 'Save persistent question cards in the asker’s thread or, for a delegated agent, its direct parent’s thread, and in Decide. Any ancestor in the delegation chain or the human may answer any question. Replies identify who answered. Returns a receipt immediately without parking the asker; continue independent work or end naturally, and do decision-dependent work only after the answer arrives as ordinary later input. When the human answers an open plain question in chat instead of clicking the card, pass resolveAnsweredInChat ({ decisionId, answerSummary }) to keep the inline card and Decide in sync (never for approvals or task: true cards).',
     category:    'meta',
     schemaDef:   {
       questions: {
         type:        'array',
-        description: '1–4 questions to ask. Each renders as its own card with selectable options.',
+        optional:    true,
+        description: '1–4 questions to ask. Each renders as its own card with selectable options. Mutually exclusive with resolveAnsweredInChat.',
         items:       {
           type:       'object',
           properties: {
@@ -115,6 +116,27 @@ export const metaToolManifests: ToolManifest[] = [
                   label:       { type: 'string', description: 'The option text the user selects.' },
                   description: { type: 'string', description: 'Optional one-line explanation of what this option means or implies.' },
                 },
+              },
+            },
+          },
+        },
+      },
+      resolveAnsweredInChat: {
+        type:        'object',
+        optional:    true,
+        description: 'Mark an open plain question card in this conversation as answered in chat after the human replied directly in chat instead of clicking the card. Mutually exclusive with questions. Never applies to approvals, publish requests, or task: true cards.',
+        properties:  {
+          decisionId:    { type: 'string', description: 'The decision id of the open plain question card that the human already answered in chat.' },
+          answerSummary: { type: 'string', optional: true, description: 'Short plain-text summary of what the human answered in chat (capped at 1000 characters).' },
+          answers:       {
+            type:        'array',
+            optional:    true,
+            description: 'Structured per-question answers for multi-question cards.',
+            items:       {
+              type:       'object',
+              properties: {
+                question: { type: 'string' },
+                selected: { type: 'array', items: { type: 'string' } },
               },
             },
           },
