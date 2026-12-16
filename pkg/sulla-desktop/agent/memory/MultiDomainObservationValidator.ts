@@ -41,7 +41,7 @@ export class MultiDomainObservationValidator {
   static readonly MAX_LIMIT = 100;
   static readonly DEFAULT_LIMIT = 20;
   /** Largest value of a Postgres BIGINT. */
-  static readonly MAX_SEQ = 9_223_372_036_854_775_807n;
+  static readonly MAX_SEQ = BigInt('9223372036854775807');
 
   validateAdd(raw: MultiDomainObservationRawInput, writtenBy: string): MultiDomainObservationAddInput {
     return {
