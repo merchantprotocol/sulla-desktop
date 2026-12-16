@@ -82,8 +82,8 @@ describe('SullaLogger chat stall trace append', () => {
     expect(appender.writes).toHaveLength(0);
     await appender.writesCompleted;
     expect(appender.writes).toHaveLength(2);
-    // The transcript row is queued first so a crash never leaves a diagnostic
-    // line without its JSONL record; find each write by its file type.
+    // The canonical JSONL transcript row is persisted before the diagnostic
+    // .log row (06dd3296c); find each write by its file type, not its index.
     const diagnostic = appender.writes.find(write => write.path.endsWith('.log'));
     const transcript = appender.writes.find(write => write.path.endsWith('.jsonl'));
     expect(diagnostic?.path).toContain('sulla-desktop_');

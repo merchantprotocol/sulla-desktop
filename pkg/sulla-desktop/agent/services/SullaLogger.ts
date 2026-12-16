@@ -301,8 +301,16 @@ export function setLogLevel(level: LogLevel): void {
  *   console.log('works like before');
  */
 export class TopicLog {
+  /** Lines buffered between flushes; a burst beyond this is counted, not kept. */
+  private static readonly MAX_PENDING_BYTES = 1024 * 1024;
+
   private readonly writer: DiagnosticLogFileWriter;
   private sessionWritten = false;
+  private pending: Buffer[] = [];
+  private pendingBytes = 0;
+  private droppedEntries = 0;
+  private flushScheduled = false;
+  private readonly flushListener = (): void => this.flush();
 
   constructor(topic: string, dir: string, options: { maxBytes?: number; backupCount?: number; rotationIntervalMs?: number; now?: () => number } = {}) {
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/.test(topic)) throw new Error('Invalid diagnostic log topic');
@@ -350,11 +358,47 @@ export class TopicLog {
         ? ''
         : `\n${ '='.repeat(80) }\n=== SESSION START: ${ ts } (PID ${ process.pid }) ===\n${ '='.repeat(80) }\n`;
       const payload = Buffer.from(`${ header }${ ts } [${ level }] ${ formatted }\n`, 'utf-8');
-      this.writer.append(payload);
+      this.enqueue(payload);
       this.sessionWritten = true;
     } catch {
       // Silently drop — don't let logging failures crash the app
     }
+  }
+
+  /**
+   * Write buffered lines now. Runs on the next event-loop turn and on process
+   * exit, so a caller such as a cold Stop never waits on the writer's
+   * directory, lock and rotation I/O.
+   */
+  flush(): void {
+    if (!this.flushScheduled) return;
+    this.flushScheduled = false;
+    process.removeListener('exit', this.flushListener);
+    const batch = this.pending;
+    if (this.droppedEntries > 0) {
+      batch.push(Buffer.from(`${ new Date().toISOString() } [WARN] ${ this.droppedEntries } log line(s) dropped while the writer was busy\n`, 'utf-8'));
+    }
+    this.pending = [];
+    this.pendingBytes = 0;
+    this.droppedEntries = 0;
+    try {
+      this.writer.append(Buffer.concat(batch));
+    } catch {
+      // Silently drop — don't let logging failures crash the app
+    }
+  }
+
+  private enqueue(payload: Buffer): void {
+    if (this.pending.length > 0 && this.pendingBytes + payload.length > TopicLog.MAX_PENDING_BYTES) {
+      this.droppedEntries += 1;
+      return;
+    }
+    this.pending.push(payload);
+    this.pendingBytes += payload.length;
+    if (this.flushScheduled) return;
+    this.flushScheduled = true;
+    process.once('exit', this.flushListener);
+    setImmediate(this.flushListener);
   }
 
 }

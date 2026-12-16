@@ -181,18 +181,20 @@ describe('BackendGraphWebSocketService stop_run scope', () => {
     const oldRunHash = createHash('sha256').update('backend-run-before-stop').digest('hex');
     const newRunHash = createHash('sha256').update('backend-run-after-stop').digest('hex');
     expect(order).toEqual(['abort', 'persist']);
-    expect(appender.writes[0]?.path).toContain('sulla-desktop_');
-    expect(appender.writes[0]?.contents).toContain(`runId: ${ oldRunHash }`);
-    expect(appender.writes[0]?.contents).toContain(`lastActivityAt: ${ lastActivityMs }`);
+    // The canonical JSONL transcript row is persisted before the diagnostic .log row.
+    expect(appender.writes[0]?.path).toMatch(/conv_[^/]*\.jsonl$/);
+    expect(appender.writes[0]?.contents).toContain(`"runId":"${ oldRunHash }"`);
     expect(appender.writes[0]?.contents).not.toContain(newRunHash);
 
-    // First write remains deferred; Stop already resolved. A failed text-log
-    // append must be caught so the ordered JSONL write can still proceed.
+    // First write remains deferred; Stop already resolved. A failed transcript
+    // append must be caught so the ordered diagnostic write can still proceed.
     appender.rejectWrite(0, new Error('synthetic disk failure'));
     await secondWriteStarted;
     expect(traceError).toHaveBeenCalled();
-    expect(appender.writes[1]?.path).toContain('conv_');
-    expect(appender.writes[1]?.contents).toContain(`"runId":"${ oldRunHash }"`);
+    expect(appender.writes[1]?.path).toMatch(/sulla-desktop_[^/]*\.log$/);
+    expect(appender.writes[1]?.contents).toContain(`runId: ${ oldRunHash }`);
+    expect(appender.writes[1]?.contents).toContain(`lastActivityAt: ${ lastActivityMs }`);
+    expect(appender.writes[1]?.contents).not.toContain(newRunHash);
     appender.resolveWrite(1);
   });
 });
