@@ -5,7 +5,7 @@
 
 import path from 'node:path';
 
-import { chromium, type Browser, type Page } from 'playwright';
+import { type Browser, type Page } from 'playwright';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { RemoteAccessAuth } from '@pkg/main/remoteWeb/RemoteAccessAuth';
@@ -22,13 +22,14 @@ import { RemoteTabRegistry } from '@pkg/main/remoteWeb/RemoteTabRegistry';
 import type { RemoteChatMessage } from '@pkg/shared/remoteAccess';
 
 import {
-  CHROME_PATH,
   FakeChannel,
   HAS_CHROME,
   MemoryStorage,
   createMobileQaContext,
   defaultTailscaleSnapshot,
+  launchQaBrowser,
   pairMobilePage,
+  startTailscaleServeTestProxy,
 } from './RemotePwaQaHarness';
 
 async function installMonotonicTranscriptGuard(page: Page): Promise<void> {
@@ -147,14 +148,28 @@ async function startFuzzerServer(initialMessages: RemoteChatMessage[]) {
     getAppVersion:      () => '1.7.6-fuzzer',
   });
   const port = await server.start(0);
-  return { server, port, auth, tabs, channel, persisted };
+  const proxy = await startTailscaleServeTestProxy(port);
+  await auth.updateConfig({ httpsPort: proxy.port });
+  return {
+    server,
+    port,
+    baseUrl: proxy.baseUrl,
+    stop:    async() => {
+      await proxy.close().catch(() => undefined);
+      await server.stop().catch(() => undefined);
+    },
+    auth,
+    tabs,
+    channel,
+    persisted,
+  };
 }
 
 describe.skipIf(!HAS_CHROME)('Mobile PWA Stream Race Fuzzer & Monotonic Visibility QA', () => {
   let browser: Browser;
 
   beforeAll(async() => {
-    browser = await chromium.launch({ executablePath: CHROME_PATH, headless: true });
+    browser = await launchQaBrowser();
   }, 30_000);
 
   afterAll(async() => {
@@ -185,7 +200,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Stream Race Fuzzer & Monotonic Visibili
     const { context, page, pageErrors, consoleErrors, failedRequests } = await createMobileQaContext(browser);
 
     try {
-      await pairMobilePage(page, qa.port, qa.auth.getPairingToken());
+      await pairMobilePage(page, qa.baseUrl, qa.auth.getPairingToken());
       await expect.poll(async() => await page.locator('#transcript').textContent() || '').toContain('Have you tested this yourself');
       await installMonotonicTranscriptGuard(page);
 
@@ -195,7 +210,10 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Stream Race Fuzzer & Monotonic Visibili
       await page.route('**/api/remote/v1/threads/thread_fuzz/messages*', async(route) => {
         pollCount++;
         if (pollCount === 1) {
-          const staleResponse = await route.fetch();
+          const reqUrl = new URL(route.request().url());
+          const staleResponse = await route.fetch({
+            url: `http://127.0.0.1:${ qa.port }${ reqUrl.pathname }${ reqUrl.search }`,
+          });
           await new Promise<void>((resolve) => { releaseStalePoll = resolve; });
           try { await route.fulfill({ response: staleResponse }); } catch { /* context closed */ }
           return;
@@ -335,7 +353,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Stream Race Fuzzer & Monotonic Visibili
       expect(failedRequests).toEqual([]);
     } finally {
       await context.close();
-      await qa.server.stop();
+      await qa.stop();
     }
   }, 60_000);
 
@@ -347,7 +365,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Stream Race Fuzzer & Monotonic Visibili
     const { context, page, pageErrors } = await createMobileQaContext(browser);
 
     try {
-      await pairMobilePage(page, qa.port, qa.auth.getPairingToken());
+      await pairMobilePage(page, qa.baseUrl, qa.auth.getPairingToken());
       await page.evaluate(() => { (window as any).__SULLA_FETCH_TIMEOUT_MS = 600; });
 
       // Hang the first silent GET /messages permanently while allowing subsequent requests through
@@ -379,7 +397,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Stream Race Fuzzer & Monotonic Visibili
       expect(pageErrors).toEqual([]);
     } finally {
       await context.close();
-      await qa.server.stop();
+      await qa.stop();
     }
   }, 60_000);
 
@@ -390,7 +408,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Stream Race Fuzzer & Monotonic Visibili
     const { context, page, pageErrors, consoleErrors, failedRequests } = await createMobileQaContext(browser);
 
     try {
-      await pairMobilePage(page, qa.port, qa.auth.getPairingToken());
+      await pairMobilePage(page, qa.baseUrl, qa.auth.getPairingToken());
       await expect.poll(async() => await page.locator('#transcript').textContent() || '').toContain('Run 2.5 minute live test');
 
       // Emit a live segment, then age its local message timestamp by 150s while Postgres still lags behind
@@ -438,7 +456,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Stream Race Fuzzer & Monotonic Visibili
       expect(failedRequests).toEqual([]);
     } finally {
       await context.close();
-      await qa.server.stop();
+      await qa.stop();
     }
   }, 60_000);
 
@@ -451,7 +469,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Stream Race Fuzzer & Monotonic Visibili
     const { context, page, pageErrors, consoleErrors, failedRequests } = await createMobileQaContext(browser);
 
     try {
-      await pairMobilePage(page, qa.port, qa.auth.getPairingToken());
+      await pairMobilePage(page, qa.baseUrl, qa.auth.getPairingToken());
       await expect.poll(async() => await page.locator('#transcript').textContent() || '').toContain('Baseline ready.');
 
       // Send 2 user messages via the PWA composer so both client and server live buffers record them
@@ -551,7 +569,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Stream Race Fuzzer & Monotonic Visibili
       expect(failedRequests).toEqual([]);
     } finally {
       await context.close();
-      await qa.server.stop();
+      await qa.stop();
     }
   }, 60_000);
 
@@ -614,7 +632,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Stream Race Fuzzer & Monotonic Visibili
         });
       });
 
-      await pairMobilePage(page, qa.port, qa.auth.getPairingToken());
+      await pairMobilePage(page, qa.baseUrl, qa.auth.getPairingToken());
       await expect.poll(async() => await page.locator('#transcript').textContent() || '').toContain('CLEAN_SEG_25');
 
       // Trigger an additional silent sync poll as well
@@ -634,7 +652,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Stream Race Fuzzer & Monotonic Visibili
       expect(failedRequests).toEqual([]);
     } finally {
       await context.close();
-      await qa.server.stop();
+      await qa.stop();
     }
   }, 60_000);
 });

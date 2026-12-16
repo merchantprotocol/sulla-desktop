@@ -6,7 +6,7 @@
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 
-import { chromium, type Browser } from 'playwright';
+import { type Browser } from 'playwright';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { stripProtocolTags } from '@pkg/agent/utils/stripProtocolTags';
@@ -28,14 +28,15 @@ import type {
 } from '@pkg/shared/remoteAccess';
 
 import {
-  CHROME_PATH,
   FakeChannel,
   HAS_CHROME,
   MemoryStorage,
   captureQaScreenshot,
   createMobileQaContext,
   defaultTailscaleSnapshot,
+  launchQaBrowser,
   pairMobilePage,
+  startTailscaleServeTestProxy,
 } from './RemotePwaQaHarness';
 
 function runReadOnlySqlJson<T>(selectSql: string): T {
@@ -201,7 +202,7 @@ describe.skipIf(!HAS_REAL_POSTGRES)('Pack 5: Read-Only Real-Postgres Shadow Repl
   let browser: Browser;
 
   beforeAll(async() => {
-    browser = await chromium.launch({ executablePath: CHROME_PATH, headless: true });
+    browser = await launchQaBrowser();
   }, 30_000);
 
   afterAll(async() => {
@@ -350,10 +351,12 @@ describe.skipIf(!HAS_REAL_POSTGRES)('Pack 5: Read-Only Real-Postgres Shadow Repl
       getAppVersion:      () => '1.7.6-shadow',
     });
     const port = await server.start(0);
+    const proxy = await startTailscaleServeTestProxy(port);
+    await auth.updateConfig({ httpsPort: proxy.port });
     const { context, page, pageErrors, consoleErrors, failedRequests } = await createMobileQaContext(browser);
 
     try {
-      await pairMobilePage(page, port, auth.getPairingToken());
+      await pairMobilePage(page, proxy.baseUrl, auth.getPairingToken());
 
       const remainingAfterFilter = await chat.listPendingDecisions();
       for (let i = 0; i < tabsList.length; i++) {
@@ -395,6 +398,7 @@ describe.skipIf(!HAS_REAL_POSTGRES)('Pack 5: Read-Only Real-Postgres Shadow Repl
       expect(failedRequests).toEqual([]);
     } finally {
       await context.close();
+      await proxy.close().catch(() => undefined);
       await server.stop();
     }
   }, 60_000);

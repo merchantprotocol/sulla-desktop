@@ -5,7 +5,7 @@
 
 import path from 'node:path';
 
-import { chromium, type Browser } from 'playwright';
+import { type Browser } from 'playwright';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { RemoteAccessAuth } from '@pkg/main/remoteWeb/RemoteAccessAuth';
@@ -28,14 +28,15 @@ import type {
 } from '@pkg/shared/remoteAccess';
 
 import {
-  CHROME_PATH,
   FakeChannel,
   HAS_CHROME,
   MemoryStorage,
   captureQaScreenshot,
   createMobileQaContext,
   defaultTailscaleSnapshot,
+  launchQaBrowser,
   pairMobilePage,
+  startTailscaleServeTestProxy,
 } from './RemotePwaQaHarness';
 
 interface HarnessOptions {
@@ -206,9 +207,16 @@ async function startQaServer(opts: HarnessOptions) {
     getAppVersion:      () => '1.7.6-qa',
   });
   const port = await server.start(0);
+  const proxy = await startTailscaleServeTestProxy(port);
+  await auth.updateConfig({ httpsPort: proxy.port });
   return {
     server,
     port,
+    baseUrl: proxy.baseUrl,
+    stop:    async() => {
+      await proxy.close().catch(() => undefined);
+      await server.stop().catch(() => undefined);
+    },
     auth,
     tabs,
     channel,
@@ -223,7 +231,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Stress & Edge-Case UX QA (Packs 1-4)', 
   let browser: Browser;
 
   beforeAll(async() => {
-    browser = await chromium.launch({ executablePath: CHROME_PATH, headless: true });
+    browser = await launchQaBrowser();
   }, 30_000);
 
   afterAll(async() => {
@@ -263,7 +271,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Stress & Edge-Case UX QA (Packs 1-4)', 
     const { context, page, pageErrors, consoleErrors, failedRequests } = await createMobileQaContext(browser);
 
     try {
-      await pairMobilePage(page, qa.port, qa.auth.getPairingToken());
+      await pairMobilePage(page, qa.baseUrl, qa.auth.getPairingToken());
 
       // A. Double-tap Submit Answer with 350ms slow route -> strictly 1 POST
       let resolvePostCount = 0;
@@ -377,7 +385,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Stress & Edge-Case UX QA (Packs 1-4)', 
       expect(failedRequests.filter(r => r.status !== 503)).toEqual([]);
     } finally {
       await context.close();
-      await qa.server.stop();
+      await qa.stop();
     }
   }, 60_000);
 
@@ -416,7 +424,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Stress & Edge-Case UX QA (Packs 1-4)', 
     const { context, page, pageErrors, consoleErrors, failedRequests } = await createMobileQaContext(browser);
 
     try {
-      await pairMobilePage(page, qa.port, qa.auth.getPairingToken());
+      await pairMobilePage(page, qa.baseUrl, qa.auth.getPairingToken());
       await expect.poll(async() => await page.locator('#transcript').textContent() || '').toContain('Historical turn #500');
 
       // A. Cross-thread stream isolation while on Thread 1
@@ -497,7 +505,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Stress & Edge-Case UX QA (Packs 1-4)', 
       expect(failedRequests).toEqual([]);
     } finally {
       await context.close();
-      await qa.server.stop();
+      await qa.stop();
     }
   }, 60_000);
 
@@ -560,7 +568,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Stress & Edge-Case UX QA (Packs 1-4)', 
     const { context, page, pageErrors, consoleErrors, failedRequests } = await createMobileQaContext(browser);
 
     try {
-      await pairMobilePage(page, qa.port, qa.auth.getPairingToken());
+      await pairMobilePage(page, qa.baseUrl, qa.auth.getPairingToken());
       await expect.poll(async() => await page.locator('#transcript').textContent() || '').toContain('All messy edge cases rendered safely.');
 
       // XSS safety
@@ -616,7 +624,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Stress & Edge-Case UX QA (Packs 1-4)', 
       expect(failedRequests).toEqual([]);
     } finally {
       await context.close();
-      await qa.server.stop();
+      await qa.stop();
     }
   }, 60_000);
 
@@ -686,7 +694,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Stress & Edge-Case UX QA (Packs 1-4)', 
     const { context, page, pageErrors, consoleErrors, failedRequests } = await createMobileQaContext(browser);
 
     try {
-      await pairMobilePage(page, qa.port, qa.auth.getPairingToken());
+      await pairMobilePage(page, qa.baseUrl, qa.auth.getPairingToken());
 
       // A. Multi-question card empty validation -> pick multiSelect + custom -> submit; then 409 expiry cleanup
       await page.locator('.decisions-bar-toggle').click();
@@ -759,7 +767,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Stress & Edge-Case UX QA (Packs 1-4)', 
       expect(failedRequests.filter(r => r.status !== 409)).toEqual([]);
     } finally {
       await context.close();
-      await qa.server.stop();
+      await qa.stop();
     }
   }, 60_000);
 });

@@ -34,8 +34,6 @@ export const REMOTE_PWA_CSP = [
   "frame-ancestors 'none'",
 ].join('; ');
 
-const SAFE_METHODS = new Set(['GET', 'HEAD']);
-
 interface ConnectedClient {
   socket:    WebSocket;
   sessionId: string;
@@ -189,8 +187,9 @@ export class RemoteAccessServer {
       const isApi = req.path.startsWith('/api/');
       if (isApi) res.setHeader('Cache-Control', 'no-store');
       // State-changing API calls must prove they come from the PWA's own origin.
+      const method = req.method.toUpperCase();
       const hostCheck = this.options.auth.verifyHostAndOrigin(req.headers, {
-        requireOrigin: isApi && !SAFE_METHODS.has(req.method.toUpperCase()),
+        requireOrigin: isApi && method !== 'GET' && method !== 'HEAD',
       });
       if (!hostCheck.ok) {
         res.status(403).json({ ok: false, error: hostCheck.reason ?? 'Forbidden host' });

@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
+import { type Browser, type BrowserContext, type Page } from 'playwright';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { RemoteAccessAuth, type RemoteAuthState, type RemoteAuthStorage } from '@pkg/main/remoteWeb/RemoteAccessAuth';
@@ -28,9 +28,7 @@ import type {
   TailscaleStatusSnapshot,
 } from '@pkg/shared/remoteAccess';
 
-const CHROME_PATH = process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-const HAS_CHROME = fs.existsSync(CHROME_PATH);
-const SCREENSHOT_DIR = process.env.PWA_QA_SCREENSHOT_DIR || '';
+import { HAS_CHROME, SCREENSHOT_DIR, launchQaBrowser, startTailscaleServeTestProxy } from './RemotePwaQaHarness';
 
 class MemoryStorage implements RemoteAuthStorage {
   data: RemoteAuthState | null = null;
@@ -179,10 +177,10 @@ function buildCardSniperHistory(baseTs: number): RemoteChatMessage[] {
 
 describe.skipIf(!HAS_CHROME)('Mobile PWA Real-Browser UX QA (iPhone & Narrow Viewport)', () => {
   let server: RemoteAccessServer;
+  let proxy: { port: number; baseUrl: string; close: () => Promise<void> };
   let browser: Browser;
   let context: BrowserContext;
   let page: Page;
-  let port = 0;
   let auth: RemoteAccessAuth;
   let tabs: RemoteTabRegistry;
   let channel: FakeChannel;
@@ -458,14 +456,18 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Real-Browser UX QA (iPhone & Narrow Vie
       getTailscaleStatus: () => tsSnapshot,
       getAppVersion:      () => '1.7.6-qa',
     });
-    port = await server.start(0);
+    const serverPort = await server.start(0);
+    proxy = await startTailscaleServeTestProxy(serverPort);
+    await auth.updateConfig({ httpsPort: proxy.port });
 
-    browser = await chromium.launch({ executablePath: CHROME_PATH, headless: true });
+    browser = await launchQaBrowser();
     context = await browser.newContext({
       viewport:          { width: 390, height: 844 },
       deviceScaleFactor: 2,
       hasTouch:          true,
       isMobile:          true,
+      ignoreHTTPSErrors: true,
+      serviceWorkers:    'block',
       permissions:       ['clipboard-read', 'clipboard-write'],
     });
     page = await context.newPage();
@@ -483,12 +485,13 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Real-Browser UX QA (iPhone & Narrow Vie
   afterAll(async() => {
     await context?.close().catch(() => undefined);
     await browser?.close().catch(() => undefined);
+    await proxy?.close().catch(() => undefined);
     await server?.stop().catch(() => undefined);
   });
 
   it('passes end-to-end iPhone UX walkthrough with zero false flashes, readable markdown, copy buttons, live streaming, and zero overflow', async() => {
     // 1. Pair & Settings diagnostics
-    await page.goto(`http://127.0.0.1:${ port }/`, { waitUntil: 'networkidle' });
+    await page.goto(`${ proxy.baseUrl }/`, { waitUntil: 'networkidle' });
     await page.locator('#pair-device').fill("Seth's iPhone");
     await page.locator('#pair-token').fill(auth.getPairingToken());
     await page.locator('form[data-form="pair"] button[type="submit"]').click();
