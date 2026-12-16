@@ -93,6 +93,15 @@ function buildCardSniperHistory(baseTs: number): RemoteChatMessage[] {
   ].join('\n');
 
   const longScriptMarkdown = [
+    '---',
+    '',
+    '### Cycle-by-Cycle Scorecard (48 / 50 Total Live Scans)',
+    '',
+    '| Pass | Commit | Live Scans | Quota Left | What Happened | Review Verdict |',
+    '| --- | --- | --- | --- | --- | --- |',
+    '| **Pass 0 (v1.6 Baseline)** | `32e8fe61` | 8 (`8/50`) | `1970/2000` | Found 5 live bugs (`1/1` Superfractor false auto-lock, missed PSA `REFRACTOR`, prompt bleed, raw singles, seller iPhone Card Ladder) | — |',
+    '| **Cycle 1 (`v1.6.1`)** | `8adf12c5` | 10 (`18/50`) | `1965/2000` | Killed Card Ladder iPhone, puck & whiteboard blocked, **0% false MAX BID** while catching 4 new edge cases. | R1 `REQUEST_CHANGES` |',
+    '',
     'Cycle 1 script artifacts archived cleanly:',
     '',
     '```json',
@@ -485,7 +494,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Real-Browser UX QA (iPhone & Narrow Vie
     await page.locator('form[data-form="pair"] button[type="submit"]').click();
 
     await page.locator('[data-action="refresh-pwa"]').waitFor({ state: 'visible' });
-    expect(await page.locator('[data-action="refresh-pwa"]').textContent()).toContain('v34');
+    expect(await page.locator('[data-action="refresh-pwa"]').textContent()).toContain('v37');
     await capture(page, '01-settings.png');
 
     await page.locator('[data-action="close-settings"]').click();
@@ -533,8 +542,57 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Real-Browser UX QA (iPhone & Narrow Vie
     expect(transcriptText).not.toContain('file:///');
     expect(await page.locator('#transcript .md-file-ref').textContent()).toBe('PROJECT.md');
     expect(await page.locator('#transcript .md-link').getAttribute('href')).toBe('https://github.com/dataripple-org/ripplecore-frontend-react-v3/pull/1792');
-    expect(await page.locator('#transcript table.md-table thead th').count()).toBe(4);
-    expect(await page.locator('#transcript table.md-table tbody tr').count()).toBe(3);
+    expect(await page.locator('#transcript table.md-table').first().locator('thead th').count()).toBe(4);
+    expect(await page.locator('#transcript table.md-table').first().locator('tbody tr').count()).toBe(3);
+
+    // 3c. Horizontal rules render as <hr class="md-hr"> and wide/prose tables stack without off-screen blank boxes
+    expect(await page.locator('#transcript hr.md-hr').count()).toBeGreaterThanOrEqual(1);
+    const scorecardTable = page.locator('#transcript table.md-table-stacked').nth(1);
+    await scorecardTable.scrollIntoViewIfNeeded();
+    await capture(page, '03b-scorecard-stacked.png');
+    const scorecardMetrics = await scorecardTable.evaluate((tbl) => {
+      const wrap = tbl.closest('.md-table-wrap');
+      const longCell = tbl.querySelector('td.md-cell-long');
+      const rect = tbl.getBoundingClientRect();
+      const longRect = longCell?.getBoundingClientRect();
+      const firstRow = tbl.querySelector('tbody tr');
+      const commitVal = firstRow?.querySelector('td[data-label="Commit"] .md-cell-val');
+      const commitCode = firstRow?.querySelector('td[data-label="Commit"] code.md-code');
+      const scansVal = firstRow?.querySelector('td[data-label="Live Scans"] .md-cell-val');
+      const quotaVal = firstRow?.querySelector('td[data-label="Quota Left"] .md-cell-val');
+      return {
+        wrapOverflowX:   wrap ? wrap.scrollWidth - wrap.clientWidth : 0,
+        tableRight:      Math.round(rect.right),
+        longWidth:       longRect ? Math.round(longRect.width) : 0,
+        longLabel:       longCell?.getAttribute('data-label') || '',
+        innerWidth:      window.innerWidth,
+        hasScansVal:     Boolean(scansVal),
+        scansHeight:     scansVal ? Math.round(scansVal.getBoundingClientRect().height) : 999,
+        commitCodeWidth: commitCode ? Math.round(commitCode.getBoundingClientRect().width) : 999,
+        commitLeft:      commitVal ? Math.round(commitVal.getBoundingClientRect().left) : -1,
+        scansLeft:       scansVal ? Math.round(scansVal.getBoundingClientRect().left) : -2,
+        quotaLeft:       quotaVal ? Math.round(quotaVal.getBoundingClientRect().left) : -3,
+      };
+    });
+    expect(scorecardMetrics.wrapOverflowX).toBeLessThanOrEqual(1);
+    expect(scorecardMetrics.tableRight).toBeLessThanOrEqual(scorecardMetrics.innerWidth);
+    expect(scorecardMetrics.longWidth).toBeGreaterThanOrEqual(300);
+    expect(scorecardMetrics.longLabel).toBe('What Happened');
+    expect(scorecardMetrics.hasScansVal).toBe(true);
+    expect(scorecardMetrics.scansHeight).toBeLessThanOrEqual(32);
+    expect(scorecardMetrics.commitCodeWidth).toBeGreaterThan(30);
+    expect(scorecardMetrics.commitCodeWidth).toBeLessThan(120);
+    expect(Math.abs(scorecardMetrics.commitLeft - scorecardMetrics.scansLeft)).toBeLessThanOrEqual(2);
+    expect(Math.abs(scorecardMetrics.commitLeft - scorecardMetrics.quotaLeft)).toBeLessThanOrEqual(2);
+
+    const sideStripeViolations = await page.evaluate(() => {
+      const els = [...document.querySelectorAll('.msg, .reply-chip, .trace-row')];
+      return els.filter((el) => {
+        const cs = getComputedStyle(el);
+        return parseFloat(cs.borderLeftWidth || '0') > 1;
+      }).length;
+    });
+    expect(sideStripeViolations).toBe(0);
 
     // Scroll to the heading / file-ref / table / code block for visual screenshot + test Copy button
     await page.locator('#transcript .md-file-ref').first().scrollIntoViewIfNeeded();
@@ -547,9 +605,25 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Real-Browser UX QA (iPhone & Narrow Vie
     expect(clipboardText).toContain('npx wrangler d1 migrations apply betapp-db --remote');
     expect(await page.locator('#transcript .msg-meta-tray').count()).toBe(0);
 
-    // 3a. Tap-to-expand concise date/time + Copy tray under message bubbles (accordion toggle)
+    // 3a. Tap-to-expand concise date/time + Copy tray under borderless centered assistant posts (accordion toggle)
     const assistantMsg = page.locator('#transcript .msg.assistant', { hasText: 'Running the remote D1 migration' }).first();
     await assistantMsg.scrollIntoViewIfNeeded();
+    const borderMetrics = await assistantMsg.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      const trRect = document.getElementById('transcript')?.getBoundingClientRect();
+      return {
+        borderLeft:   cs.borderLeftWidth,
+        borderRight:  cs.borderRightWidth,
+        borderBottom: cs.borderBottomStyle,
+        leftGap:      trRect ? Math.round(rect.left - trRect.left) : -1,
+        rightGap:     trRect ? Math.round(trRect.right - rect.right) : -1,
+      };
+    });
+    expect(borderMetrics.borderLeft).toBe('0px');
+    expect(borderMetrics.borderRight).toBe('0px');
+    expect(borderMetrics.borderBottom).toBe('solid');
+    expect(Math.abs(borderMetrics.leftGap - borderMetrics.rightGap)).toBeLessThanOrEqual(2);
     await assistantMsg.click();
     const asstTray = page.locator('#transcript .msg-meta-tray.assistant');
     await asstTray.waitFor({ state: 'visible' });
@@ -660,6 +734,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Real-Browser UX QA (iPhone & Narrow Vie
     await page.locator('.tab-dropdown-item[data-tab-id="tab_ripple"]').click();
     await page.locator('.decisions-dock .decisions-bar-toggle').waitFor({ state: 'visible' });
     expect(await page.locator('.decisions-drawer').count()).toBe(0);
+    expect(await page.locator('#activity-bar').isVisible()).toBe(false);
     await capture(page, '05-decisions-collapsed.png');
 
     await page.locator('.decisions-bar-toggle').click();

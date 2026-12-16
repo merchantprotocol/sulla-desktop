@@ -295,12 +295,28 @@ export class TranscriptFormatter {
           bodyRows.push(splitTableRow(lines[j]));
           j++;
         }
+        const hasLongCell = bodyRows.some(r => r.some(c => String(c || '').length > 60));
+        const stacked = headers.length >= 4 || hasLongCell;
+        const headerLabels = headers.map(h => String(h || '').replace(/[*_`]/g, '').trim());
         const thead = `<thead><tr>${ headers.map(h => `<th>${ this.renderInline(h) }</th>`).join('') }</tr></thead>`;
         const tbody = bodyRows.length
-          ? `<tbody>${ bodyRows.map(r => `<tr>${ headers.map((_, ci) => `<td>${ this.renderInline(r[ci] ?? '') }</td>`).join('') }</tr>`).join('') }</tbody>`
+          ? `<tbody>${ bodyRows.map(r => `<tr>${ headers.map((_, ci) => {
+            const rawCell = r[ci] ?? '';
+            const label = headerLabels[ci] || '';
+            const cls = rawCell.length > 60 ? ' class="md-cell-long"' : '';
+            const dataAttr = label ? ` data-label="${ this.escapeHtml(label) }"` : '';
+            const cellBody = rawCell.trim() ? `<span class="md-cell-val">${ this.renderInline(rawCell) }</span>` : '';
+            return `<td${ cls }${ dataAttr }>${ cellBody }</td>`;
+          }).join('') }</tr>`).join('') }</tbody>`
           : '';
-        chunks.push(`<div class="md-table-wrap"><table class="md-table">${ thead }${ tbody }</table></div>`);
+        chunks.push(`<div class="md-table-wrap${ stacked ? ' md-table-wrap-stacked' : '' }"><table class="md-table${ stacked ? ' md-table-stacked' : '' }">${ thead }${ tbody }</table></div>`);
         i = j - 1;
+        continue;
+      }
+
+      if (/^\s*(?:[-*_]\s*){3,}$/.test(line)) {
+        closeList();
+        chunks.push('<hr class="md-hr" />');
         continue;
       }
 

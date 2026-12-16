@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { ThreadStateIcons } from './stateIcons.js?v=34';
-import { TranscriptFormatter } from './transcript.js?v=34';
+import { ThreadStateIcons } from './stateIcons.js?v=37';
+import { TranscriptFormatter } from './transcript.js?v=37';
 
 export class RemoteViewsRenderer {
   constructor(transcript = new TranscriptFormatter(), heartbeat = null) {
@@ -112,7 +112,7 @@ export class RemoteViewsRenderer {
           <button class="btn primary" data-action="run-diagnostics" ${ state.busy ? 'disabled' : '' }>
             ${ state.busy ? 'Checking…' : 'Confirm Tailscale & Sulla' }
           </button>
-          <button class="btn" data-action="refresh-pwa">↻ Refresh App (v34)</button>
+          <button class="btn" data-action="refresh-pwa">↻ Refresh App (v37)</button>
         </div>
 
         ${ state.error ? `<div class="error-banner">${ this.escapeHtml(state.error) }</div>` : '' }
@@ -237,7 +237,8 @@ export class RemoteViewsRenderer {
       running,
       msgCount:     visibleMessages.length,
     });
-    const activityBarHtml = strip.visible
+    const hideDuplicateNeedsInput = decisions.length > 0 && !running && activeState === 'needs_you' && !statusReport;
+    const activityBarHtml = strip.visible && !hideDuplicateNeedsInput
       ? `<div class="activity-row"><span class="activity-left">${ this.icons.renderIcon(strip.tone, strip.label) }<span id="activity-bar-main" class="activity-main">${ this.escapeHtml(strip.label) }</span>${ strip.detail ? `<span class="activity-detail">· ${ this.escapeHtml(strip.detail) }</span>` : '' }</span><span class="activity-meta">${ this.escapeHtml(strip.meta) }</span></div>`
       : '';
 
