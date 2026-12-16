@@ -9,11 +9,13 @@ import path from 'node:path';
 import { DesktopPostgresConnection } from '@pkg/agent/app/Database/DesktopPostgresConnection';
 import { agentJobProvider } from '@pkg/agent/app/Providers/AgentJobServiceProvider';
 import { postgresClient } from '@pkg/agent/database/PostgresClient';
+import { AgentContainerWorkspacePolicy } from '@pkg/agent/services/AgentContainerWorkspacePolicy';
 import { GUEST_CONVERSATIONS_ROOT, runGuest } from '@pkg/agent/services/GuestRuntimeTransport';
 import { DataDiskHealthService } from '@pkg/backend/sullaRuntime/DataDiskHealthService';
 import { getWakeAdmission } from '@pkg/main/power/WakeAdmissionRuntime';
 import Logging from '@pkg/utils/logging';
 
+import { AgentContainerDependencyCacheDirectories } from './AgentContainerDependencyCacheDirectories';
 import { AgentContainerGitSafetyGate } from './AgentContainerGitSafetyGate';
 import { AgentContainerInventory, type AgentContainerDockerCommandPort } from './AgentContainerInventory';
 import {
@@ -59,6 +61,9 @@ import { AgentContainerRemover } from './AgentContainerRemover';
 
 /** Main-process composition root. Behavior remains injectable in the component classes. */
 export class AgentContainerPruneRuntimeFactory {
+  /** One offline probe for the life of this factory, so its per-run answers survive across prune passes. */
+  private stoppedProbe: StoppedAgentContainerGitStateProbe | undefined;
+
   constructor(
     private readonly userDataPath: string = Electron.app.getPath('userData'),
     private readonly environment: NodeJS.ProcessEnv = process.env,
@@ -100,7 +105,7 @@ export class AgentContainerPruneRuntimeFactory {
     // A stopped container with no usable receipt (no repo cloned, app quit, newer generation) is proven offline.
     const gitSafety = new AgentContainerGitSafetyGate({
       directories:  new GuestConversationWorkspaceRemover(this.guestScript, this.conversationsRoot),
-      stoppedProbe: new StoppedAgentContainerGitStateProbe(this.guestScript),
+      stoppedProbe: this.stoppedContainerGitProbe(),
     });
     const remover = new AgentContainerRemover({ inventory, gate: AgentWorkspaceRemovalGateRegistry.shared(), logger: this.logger, gitSafety });
 
@@ -116,6 +121,14 @@ export class AgentContainerPruneRuntimeFactory {
       workspaces: this.createWorkspaceSweeper(config, inventory, hasher, remover),
       lifecycle: this.createLifecycle(config, remover, lifecycle),
     });
+  }
+
+  private stoppedContainerGitProbe(): StoppedAgentContainerGitStateProbe {
+    this.stoppedProbe ??= new StoppedAgentContainerGitStateProbe(this.guestScript, {
+      cacheDirectories: new AgentContainerDependencyCacheDirectories(new AgentContainerWorkspacePolicy()).paths(),
+    });
+
+    return this.stoppedProbe;
   }
 
   /** Always present, so every removal path uses the one remover; `enabled` only switches the C2'/C4' timers on. */

@@ -2,6 +2,8 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { WORKSPACE_GIT_STATE_RECEIPT_VERSION } from '@pkg/agent/services/AgentWorkspaceGitStateRecorder';
+
 import type { AgentContainerInventoryItem, AgentWorkspaceGitStateReading } from './AgentContainerPruneTypes';
 import type { AgentWorkspaceDirectoryPort } from './GuestConversationWorkspaceRemover';
 import type { StoppedAgentContainerGitState, StoppedAgentContainerGitStatePort } from './StoppedAgentContainerGitStateProbe';
@@ -32,21 +34,31 @@ export interface AgentContainerGitSafetyGateDependencies {
 /**
  * An agent's checkout and its unpushed commits live in the container's
  * writable layer, so `docker rm -v` destroys them. A stopped container may
- * only be removed when its own git-state receipt proves every repo clean:
- * - the receipt exists, was read without error and has no error itself;
- * - it was written by THIS container (generations of one job share a
- *   persistence hash, so an older generation's receipt has been overwritten
- *   by a newer one and counts as unknown);
- * - it was written during this container's current run (checkedAt >= StartedAt);
- * - every repo has 0 dirty files and 0 unpushed commits.
- * A receipt that proves unpushed work always keeps the container. When the
- * receipt cannot prove anything and the container is stopped, the offline
- * stopped-container probe (docker diff, anonymous volumes, sandboxed git) is
- * asked instead; only its proven-clean answer allows removal.
+ * only be removed with positive proof that nothing unpushed would be lost.
+ *
+ * The git-state receipt written at task close is read first. It is only used
+ * when it was written by THIS container (generations of one job share a
+ * persistence hash, so an older generation's receipt has been overwritten) and
+ * during this container's current run (checkedAt >= StartedAt). Then:
+ * - any repo with dirty files or unpushed commits/stashes keeps the container
+ *   as `unpushed-work`, whatever else the receipt says; nothing overrides that;
+ * - the receipt alone proves the container clean only when it has no error,
+ *   carries the current schema version, and lists at least one repository,
+ *   every one clean.
+ * A receipt that lists ZERO repositories is never proof on its own: an older
+ * recorder scanned a VM path that does not exist inside container-local
+ * agents and reported "0 repositories" while the agent's real checkout sat in
+ * /workspace/sulla-agents/<hash>. Such receipts, receipts from an older schema
+ * version, errored, stale, missing or foreign receipts are all "unknown", and
+ * for a STOPPED container the offline probe (docker diff, anonymous volumes,
+ * sandboxed git) decides: only its proven-clean answer allows removal.
  * Anything else keeps the container.
  */
 export class AgentContainerGitSafetyGate implements AgentContainerGitSafetyPort {
-  constructor(private readonly dependencies: AgentContainerGitSafetyGateDependencies) {}
+  constructor(
+    private readonly dependencies: AgentContainerGitSafetyGateDependencies,
+    private readonly receiptVersion: number = WORKSPACE_GIT_STATE_RECEIPT_VERSION,
+  ) {}
 
   async check(container: AgentContainerInventoryItem): Promise<AgentContainerGitSafetyVerdict> {
     const verdict = await this.checkReceipt(container);
@@ -67,7 +79,7 @@ export class AgentContainerGitSafetyGate implements AgentContainerGitSafetyPort 
     return { ...verdict, message: `${ verdict.message }; offline probe: ${ offline.detail }` };
   }
 
-  /** The receipt-only proof written at task close by AgentWorkspaceGitStateRecorder. */
+  /** The receipt written at task close by AgentWorkspaceGitStateRecorder; see the class comment. */
   private async checkReceipt(container: AgentContainerInventoryItem): Promise<AgentContainerGitSafetyVerdict> {
     const hash = container.persistenceHash;
     const jobId = container.labels['com.sulla.job-id'];
@@ -79,9 +91,7 @@ export class AgentContainerGitSafetyGate implements AgentContainerGitSafetyPort 
       return this.unknown(container, `receipt read failed: ${ String(error) }`);
     }
     const gitState = reading?.gitState ?? null;
-    if (!gitState || gitState.error || reading?.gitStateError) {
-      return this.unknown(container, gitState?.error ?? reading?.gitStateError ?? 'no .workspace-git-state.json receipt');
-    }
+    if (!gitState) return this.unknown(container, reading?.gitStateError ?? 'no .workspace-git-state.json receipt');
     if (gitState.containerName !== container.name) {
       return this.unknown(container, `receipt belongs to ${ gitState.containerName || 'an unnamed container' }, not this generation`);
     }
@@ -90,13 +100,25 @@ export class AgentContainerGitSafetyGate implements AgentContainerGitSafetyPort 
     if (!Number.isFinite(gitState.checkedAt) || gitState.checkedAt < startedAtMs) {
       return this.unknown(container, `receipt checkedAt ${ gitState.checkedAt } is older than the container start ${ container.startedAt }`);
     }
-    const unsafeRepos = gitState.repos.filter(repo => !(repo.dirtyFiles === 0 && repo.unpushedCommits === 0));
-    if (!unsafeRepos.length) return { safe: true, proof: `receipt: ${ gitState.repos.length } repositories clean` };
-    const details = unsafeRepos
-      .map(repo => `${ repo.path } branch ${ repo.branch ?? '(detached)' } ${ repo.unpushedCommits } unpushed commits, ${ repo.dirtyFiles } dirty files`)
-      .join('; ');
+    // Proven work in this run's receipt always keeps the container, even when the receipt is also errored or old-schema.
+    const unsafeRepos = gitState.repos.filter(repo => repo.dirtyFiles > 0 || repo.unpushedCommits > 0);
+    if (unsafeRepos.length) {
+      const details = unsafeRepos
+        .map(repo => `${ repo.path } branch ${ repo.branch ?? '(detached)' } ${ repo.unpushedCommits } unpushed commits, ${ repo.dirtyFiles } dirty files`)
+        .join('; ');
 
-    return { safe: false, reason: 'unpushed-work', message: `agent container ${ container.name } (job ${ jobId ?? 'unknown' }) has unpushed work: ${ details }` };
+      return { safe: false, reason: 'unpushed-work', message: `agent container ${ container.name } (job ${ jobId ?? 'unknown' }) has unpushed work: ${ details }` };
+    }
+    if (gitState.error || reading?.gitStateError) return this.unknown(container, gitState.error ?? reading?.gitStateError ?? 'receipt error');
+    if (gitState.version !== this.receiptVersion) {
+      return this.unknown(container, `receipt schema version ${ gitState.version } is not the current version ${ this.receiptVersion }`);
+    }
+    if (!gitState.repos.length) return this.unknown(container, 'receipt lists no repositories, which alone does not prove the checkout is gone');
+    if (gitState.repos.some(repo => repo.dirtyFiles !== 0 || repo.unpushedCommits !== 0)) {
+      return this.unknown(container, 'receipt has repositories whose git counts are unreadable');
+    }
+
+    return { safe: true, proof: `receipt v${ gitState.version }: ${ gitState.repos.length } repositories clean` };
   }
 
   private unknown(container: AgentContainerInventoryItem, reason: string): AgentContainerGitSafetyVerdict {
