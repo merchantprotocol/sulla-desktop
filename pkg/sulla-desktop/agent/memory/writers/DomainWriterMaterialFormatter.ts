@@ -4,6 +4,7 @@
 
 import { buildV7MemoryTranscriptMessage } from '../../utils/v7MemoryTranscript';
 import type { MemoryDomain } from '../writerInbox/MemoryDomainCatalog';
+import { TranscriptMaterialKey } from './TranscriptMaterialKey';
 import type { WriterMaterialMessage } from '../../app/Repositories/DomainWriterMaterialRepository';
 
 export interface WriterRangeProvenance {
@@ -50,6 +51,9 @@ export class DomainWriterMaterialFormatter {
       `- from_seq: ${ range.fromSeq }`,
       `- to_seq: ${ range.toSeq }`,
       `(Messages up to seq ${ range.bookmarkSeq } of this conversation were reviewed earlier.)`,
+      ...(TranscriptMaterialKey.isTranscript(range.conversationId)
+        ? ['(This is a sub-agent or worker job thread read from its transcript: copy source_conversation_id exactly as given; seqs are transcript row ids.)']
+        : []),
     ].join('\n');
   }
 

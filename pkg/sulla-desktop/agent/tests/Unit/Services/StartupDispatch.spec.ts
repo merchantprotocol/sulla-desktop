@@ -15,6 +15,8 @@ async function fixture() {
   const service = Object.create(BackendGraphWebSocketService.prototype);
   service.readinessWaits = new Map();
   service.dispatchedRuns = new Set();
+  service.completionWakeSettlements = new Set();
+  service.completionWakeFlights = new Map();
   service.recoveryAbort = new AbortController();
   service.recoveryScheduler = new RecoveryScheduler();
   service.workflowRecoveryScheduler = new RecoveryScheduler({ concurrency: 1 });

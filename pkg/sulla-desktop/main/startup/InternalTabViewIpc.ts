@@ -29,6 +29,23 @@ export class InternalTabViewIpc implements MainProcessIpcStep {
     ipc.handle('internal-tab-view:visible', (event: Electron.IpcMainInvokeEvent, tabId: string, visible: boolean) => manager.setVisible(owner(event), tabId, visible));
     ipc.handle('internal-tab-view:close', (event: Electron.IpcMainInvokeEvent, tabId: string) => manager.destroy(owner(event), tabId));
     ipc.handle('internal-tab-view:reload', (event: Electron.IpcMainInvokeEvent, tabId: string) => manager.reload(owner(event), tabId));
+    ipc.handle('internal-tab-view:rename', (event: Electron.IpcMainInvokeEvent, tabId: string, title: string, conversationId?: unknown) => {
+      const result = manager.renameTab(owner(event), tabId, title, conversationId);
+
+      if (!result) return false;
+      if (!result.delivered && result.isChat) {
+        const ids = result.historyIds?.length
+          ? result.historyIds
+          : (result.conversationId ? [result.conversationId] : []);
+
+        for (const id of new Set(ids)) {
+          void ConversationHistoryModel.updateTitle(id, result.sanitized).catch((err: unknown) => {
+            console.warn('[InternalTabViewIpc] Failed to persist renamed background chat title:', err);
+          });
+        }
+      }
+      return true;
+    });
     ipc.handle('internal-tab-view:open-workspace-tab', (event: Electron.IpcMainInvokeEvent, request: unknown) => {
       manager.openWorkspaceTab(event.sender, request);
     });

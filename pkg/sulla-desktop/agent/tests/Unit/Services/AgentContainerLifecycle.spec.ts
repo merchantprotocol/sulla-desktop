@@ -167,7 +167,7 @@ class Rig {
   };
 
   remover(): AgentContainerRemover {
-    return new AgentContainerRemover({ inventory: this.world, gate: this.gate, logger: this.logs });
+    return new AgentContainerRemover({ inventory: this.world, gate: this.gate, logger: this.logs , gitSafety: { check: async() => ({ safe: true as const }) } });
   }
 
   pruner(settings: Partial<AgentContainerLifecycleSettings> = {}, workspaces?: AgentWorkspaceSweeper): AgentContainerPruner {

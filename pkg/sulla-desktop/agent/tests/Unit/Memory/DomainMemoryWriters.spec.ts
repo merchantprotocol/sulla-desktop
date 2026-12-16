@@ -79,6 +79,19 @@ class InMemoryInboxRepository {
     return released;
   }
 
+  /** Hand threads back eligible again after a delay; never runs out of attempts (repository.postpone). */
+  readonly postponed: { threadId: string; delayMs: number }[] = [];
+  async postpone(batchId: string, threadIds: readonly string[], delayMs: number) {
+    let released = 0;
+    for (const row of this.rows.values()) {
+      if (row.batchId === batchId && threadIds.includes(row.threadId)) {
+        row.batchId = null; row.deferred = true; released++;
+        this.postponed.push({ threadId: row.threadId, delayMs });
+      }
+    }
+    return released;
+  }
+
   async release(batchId: string) {
     let released = 0;
     for (const row of this.rows.values()) if (row.batchId === batchId) { row.batchId = null; released++ }
@@ -219,7 +232,9 @@ function harness(options: { domains?: readonly MemoryDomain[]; graphLatencyMs?: 
     const session = new DomainWriterSession(domain, bootEpoch, usage, dropper, { contextWindowTokens: 100_000, resetRatio: 0.75 }, () => ++clock, silent);
     sessions.set(domain, session);
     return new DomainMemoryWriter(domain, session, prompts.promptFor(domain), ['exec'], inbox, material, bookmarks, graph,
-      new DomainWriterMaterialFormatter(), retryTimers, { maxMessagesPerRange: 50, backoffMs: 10, maxBackoffMs: 10 }, silent, () => writerTime);
+      new DomainWriterMaterialFormatter(), retryTimers, { maxMessagesPerRange: 50, backoffMs: 10, maxBackoffMs: 10 }, silent, () => writerTime,
+      // The engine switch lives in settings (Postgres); these specs are about draining, so it is simply on.
+      { isEnabled: async() => true });
   }, silent, () => 1_000);
   const claims: { domain: MemoryDomain; size: number }[] = [];
   const claimBatches: { domain: MemoryDomain; threadIds: string[]; oldestLagMs: number }[] = [];
@@ -363,8 +378,10 @@ describe('DomainMemoryWriter batching', () => {
     }) }`);
   });
 
-  it('defers a thread with nothing past the bookmark once, then acks it', async() => {
-    // risk: a turn whose messages were not persisted yet is dropped, or is retried forever
+  // Story: A finished turn is never silently dropped: a thread with no readable material yet is kept and retried
+  // Asked: 2026-12-15 · Source: Product Owner chat, memory writers (never acked unreviewed)
+  // Catches: a thread whose messages are not readable yet being acked, so its memory is lost forever
+  it('postpones a thread with no readable material instead of acking it, and reviews it once material appears', async() => {
     const h = harness();
     await h.runner.start();
     await h.inbox.notify('thread-unsaved');
@@ -372,14 +389,43 @@ describe('DomainMemoryWriter batching', () => {
     await h.settle();
 
     expect(h.graph.requests).toHaveLength(0);
-    expect(h.repository.rows.size).toBe(8);
+    expect(h.repository.rows.size).toBe(8); // still queued, not acked
+    expect(h.repository.postponed).toHaveLength(8);
 
+    // Material is persisted later; the next pass reviews it and only then clears the queue.
+    h.material.addTurn('thread-unsaved', ['synthetic fact stated', 'synthetic acknowledgement']);
     h.repository.undefer();
     for (const domain of MemoryDomainCatalog.ALL) h.runner.writer(domain)?.wake();
     await h.settle();
 
+    expect(h.graph.requests).toHaveLength(8);
     expect(h.repository.rows.size).toBe(0);
-    expect(h.claims.filter(claim => claim.domain === 'human')).toHaveLength(2);
+  });
+
+  // Story: A thread whose material was all reviewed already is not re-reviewed, and does not stay queued forever
+  // Asked: 2026-12-15 · Source: Product Owner chat, memory writers
+  // Catches: a caught-up thread being sent to the model again, or never leaving the queue
+  it('defers a fully reviewed thread once, then acks it without another model run', async() => {
+    const h = harness();
+    await h.runner.start();
+    h.material.addTurn('thread-done', ['synthetic fact stated', 'synthetic acknowledgement']);
+    await h.inbox.notify('thread-done');
+    h.wakeTimers.flush();
+    await h.settle();
+    expect(h.graph.requests).toHaveLength(8);
+    expect(h.repository.rows.size).toBe(0);
+
+    await h.inbox.notify('thread-done'); // nothing new past the bookmark
+    h.wakeTimers.flush();
+    await h.settle();
+    expect(h.repository.rows.size).toBe(8); // deferred once
+    h.repository.undefer();
+    for (const domain of MemoryDomainCatalog.ALL) h.runner.writer(domain)?.wake();
+    await h.settle();
+
+    expect(h.repository.rows.size).toBe(0); // then acked
+    expect(h.graph.requests).toHaveLength(8); // never reviewed again
+    expect(h.repository.postponed).toHaveLength(0);
   });
 });
 

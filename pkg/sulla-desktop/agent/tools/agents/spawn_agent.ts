@@ -84,6 +84,7 @@ import type { WorkerModelRoute } from '../../languagemodels/workerModelBindings'
 import type { ModelDecision } from '../../languagemodels/modelPrecedence';
 import type { RoutableAgent } from '../../services/ChatAgentRouting';
 import { ModelOverrideRefusal } from '../../languagemodels/ModelOverrideRefusal';
+import { DelegatedTurnScope } from '../../services/AmbientAgentScope';
 
 export function childAbortForJob(asyncJob: boolean, parentAbort: any, taskAbortSignal?: AbortSignal) {
   return asyncJob ? combineAborts(undefined, taskAbortSignal) : combineAborts(parentAbort, taskAbortSignal);
@@ -836,6 +837,17 @@ export class SpawnAgentWorker extends BaseTool {
       // Set only once this runner registered with sleep prevention, so a runner that throws
       // earlier never decrements another live runner's count in the finally below.
       let runnerRegistered = false;
+      // This runner is the only turn owner for its thread from before its
+      // first turn until its loop has fully ended, across every park and the
+      // container stop/start around it. Wake producers that see the claim
+      // inject + wake() instead of dispatching a second (dormant) turn.
+      agentJobLifecycle.claimRunner(threadId);
+      let runnerClaimed = true;
+      const releaseRunnerClaim = () => {
+        if (!runnerClaimed) return;
+        runnerClaimed = false;
+        agentJobLifecycle.releaseRunner(threadId);
+      };
       try {
         const { graph, state: subState } = await GraphRegistry.getOrCreateAgentGraph(
           agentConfigChannel,
@@ -987,6 +999,9 @@ export class SpawnAgentWorker extends BaseTool {
               // idle is never restored: the wake starts fresh and recovers
               // only from Files or the pushed Git branch.
               recoverExistingWorkspace,
+              // This runner owns the task: a matching container still running
+              // on resume is a stray duplicate, evicted rather than fatal.
+              evictDuplicateOnResume: recoverExistingWorkspace,
               persistenceKey: delegatedThreadPersistenceKey(threadId),
             });
           };
@@ -1006,7 +1021,8 @@ export class SpawnAgentWorker extends BaseTool {
             await this.appendQuotaWaitNotice(subState, quotaWaitPolicy, quotaWait, Boolean((subState.metadata as any).quotaWaitNotice));
             return subState;
           }
-          const result = containerLifecycle ? await containerLifecycle.execute(() => graph.execute(subState)) : await graph.execute(subState);
+          // VM jobs must not inherit the spawner's container scope; container jobs enter their own.
+          const result = await new DelegatedTurnScope(containerLifecycle).run(() => graph.execute(subState));
           if (activityJobId) await updateJobTask(activityJobId, index, await this.operationalSnapshot(task.workspacePath, result, runLocation === 'container'));
           if ((agentExecutionReadiness.draining || subState.metadata.runtimeInterrupted) && !await returnedTask()) throw Object.assign(executionAbort(), { runtimeInterrupted: true });
           return result;
@@ -1068,8 +1084,9 @@ export class SpawnAgentWorker extends BaseTool {
           if (settlement === 'quota_park' && quotaWait) {
             await agentWaitProvider.parking.park(activityJobId, index, quotaWaitPolicy.waitRequest(quotaWait));
             subState.metadata.delegatedRunActive = false;
-            await containerLifecycle?.park();
-            await agentJobLifecycle.waitForWake(threadId, combined?.signal ?? taskAbortSignal);
+            // Waiter first, then stop the container: a wake during the stop is
+            // latched/released here instead of starting a second copy.
+            await agentJobLifecycle.parkAndWaitForWake(threadId, async() => { await containerLifecycle?.park() }, combined?.signal ?? taskAbortSignal);
             if ((agentExecutionReadiness.draining || subState.metadata.runtimeInterrupted) && !await returnedTask()) throw Object.assign(executionAbort(), { runtimeInterrupted: true });
             if (taskAbortSignal?.aborted) break;
             returned = await returnedTask();
@@ -1106,8 +1123,9 @@ export class SpawnAgentWorker extends BaseTool {
             const reason = 'ended turn without returning; auto-parked';
             await agentWaitProvider.parking.park(activityJobId, index, AgentWaitRequest.create(300, reason));
             subState.metadata.delegatedRunActive = false;
-            await containerLifecycle?.park();
-            await agentJobLifecycle.waitForWake(threadId, combined?.signal ?? taskAbortSignal);
+            // Waiter first, then stop the container: a wake during the stop is
+            // latched/released here instead of starting a second copy.
+            await agentJobLifecycle.parkAndWaitForWake(threadId, async() => { await containerLifecycle?.park() }, combined?.signal ?? taskAbortSignal);
             if ((agentExecutionReadiness.draining || subState.metadata.runtimeInterrupted) && !await returnedTask()) throw Object.assign(executionAbort(), { runtimeInterrupted: true });
             if (taskAbortSignal?.aborted) break;
             await agentJobLifecycle.resume(activityJobId, index);
@@ -1130,8 +1148,8 @@ export class SpawnAgentWorker extends BaseTool {
           if (settlement === 'child_park' && !await agentJobLifecycle.parkWhenWaiting(activityJobId, index, threadId)) continue;
           subState.metadata.delegatedRunActive = false;
           // Child and decision/timer parks both stop the container (C2): deps reclaimed, removed after 24 h idle.
-          await containerLifecycle?.parkFor(settlement);
-          await agentJobLifecycle.waitForWake(threadId, combined?.signal ?? taskAbortSignal);
+          // The waiter is registered before the stop so a wake during it is never routed as dormant.
+          await agentJobLifecycle.parkAndWaitForWake(threadId, async() => { await containerLifecycle?.parkFor(settlement) }, combined?.signal ?? taskAbortSignal);
           if ((agentExecutionReadiness.draining || subState.metadata.runtimeInterrupted) && !await returnedTask()) throw Object.assign(executionAbort(), { runtimeInterrupted: true });
           if (taskAbortSignal?.aborted) break;
           returned = await returnedTask();
@@ -1252,6 +1270,10 @@ export class SpawnAgentWorker extends BaseTool {
             }
           }
         } finally {
+          // First, so nothing below can skip it: the loop has ended and the
+          // container is closed, so later input (including the completions
+          // re-notified below) must take the ordinary dormant-wake path.
+          releaseRunnerClaim();
           taskAbortSignal?.removeEventListener('abort', cancelScheduledWait);
           if (activityJobId && !agentExecutionReadiness.draining && !subStateRef?.metadata?.runtimeInterrupted) await agentWaitProvider.cancel(activityJobId, index).catch(() => {});
           if (subStateRef?.metadata) {

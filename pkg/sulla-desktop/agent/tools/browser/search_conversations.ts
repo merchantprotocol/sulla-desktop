@@ -9,6 +9,8 @@ import { ConversationThreadStore } from '@pkg/agent/database/models/Conversation
 import { ConversationHistoryModel } from '@pkg/agent/database/models/ConversationHistoryModel';
 import { postgresClient } from '@pkg/agent/database/PostgresClient';
 import { ConversationHistoryReader } from '@pkg/agent/services/ConversationHistoryReader';
+import { ToolCallSearchFormatter } from '@pkg/agent/services/ToolCallSearchFormatter';
+import { ToolCallSearchService } from '@pkg/agent/services/ToolCallSearchService';
 
 /** Max messages returned by the `messages` action before tail-trimming. */
 const MESSAGES_DEFAULT_LIMIT = 40;
@@ -62,14 +64,57 @@ function buildTranscript(messages: Array<{ role?: string; content?: any }>): str
 
 /**
  * Search Conversations Tool — search past chat conversations, browser visits,
- * and workflow executions stored in the conversation history database.
+ * and workflow executions stored in the conversation history database. The
+ * "search" action also searches message text and every agent's tool calls
+ * (including worker jobs) through the shared ToolCallSearchService.
  */
 export class SearchConversationsWorker extends BaseTool {
   name = '';
   description = '';
 
-  constructor(private readonly history: ConversationHistoryReader = new ConversationHistoryReader()) {
+  private readonly searchFormatter = new ToolCallSearchFormatter('action:"messages"');
+
+  constructor(
+    private readonly history: ConversationHistoryReader = new ConversationHistoryReader(),
+    private readonly searchService: ToolCallSearchService = new ToolCallSearchService(),
+  ) {
     super();
+  }
+
+  /** Title/summary hits (unchanged format), then tool-call and message-text hits. */
+  private async search(input: any): Promise<ToolResponse> {
+    const query = typeof input.query === 'string' ? input.query.trim() : '';
+    // Title/summary matches can't honour tool, outcome, time, agent or job filters, so a filtered search skips them.
+    const filtered = ['tool', 'failedOnly', 'since', 'before', 'agent', 'jobId', 'conversationId'].some(key => input[key] !== undefined && input[key] !== null && input[key] !== '' && input[key] !== false);
+    const [titleResults, deep] = await Promise.all([
+      query && !filtered ? ConversationHistoryModel.search(query).catch(() => [] as any[]) : Promise.resolve([] as any[]),
+      this.searchService.searchInput(input ?? {}),
+    ]);
+    if (!deep.ok && titleResults.length === 0) return { successBoolean: false, responseString: deep.message };
+
+    // Excluded conversations stay out of title hits too (their workers are excluded from the deep search).
+    const excluded = new Set(deep.ok ? deep.result.request.excludeConversationIds : []);
+    const titleHits = titleResults.filter((r: any) => !excluded.has(r.id) && !(r.thread_id && excluded.has(r.thread_id)));
+    const sections: string[] = [];
+    if (titleHits.length > 0) {
+      const lines = titleHits.map((r: any) => {
+        const date = new Date(r.last_active_at || r.created_at).toLocaleString();
+        const status = r.status === 'active' ? '' : ` [${ r.status }]`;
+        const ref = `id=${ r.id }${ r.thread_id ? ` thread=${ r.thread_id }` : '' }`;
+
+        return `  [${ r.type }] ${ r.title || 'Untitled' } — ${ date }${ status }${ r.url ? ` (${ r.url })` : '' }\n      ${ ref }${ r.summary ? `\n      summary: ${ r.summary }` : '' }`;
+      });
+      sections.push(`Found ${ titleHits.length } conversation(s). Use action:"messages" with a threadId/id to read a transcript:\n${ lines.join('\n') }`);
+    }
+    if (deep.ok && !this.searchFormatter.isEmpty(deep.result)) sections.push(this.searchFormatter.format(deep.result));
+    else if (deep.ok && deep.result.notes.length) sections.push(`Notes:\n${ deep.result.notes.map(note => `- ${ note }`).join('\n') }`);
+    else if (!deep.ok) sections.push(`Message and tool-call search: ${ deep.message }`);
+
+    if (sections.length === 0 || (titleHits.length === 0 && deep.ok && this.searchFormatter.isEmpty(deep.result))) {
+      const described = deep.ok ? this.searchFormatter.describe(deep.result) : `"${ query }"`;
+      return { successBoolean: true, responseString: `No conversations, messages or tool calls found matching ${ described }.${ sections.length ? `\n\n${ sections.join('\n\n') }` : '' }` };
+    }
+    return { successBoolean: true, responseString: sections.join('\n\n') };
   }
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
@@ -77,33 +122,7 @@ export class SearchConversationsWorker extends BaseTool {
       const action = (input.action as string) || 'search';
 
       switch (action) {
-      case 'search': {
-        if (!input.query) {
-          return { successBoolean: false, responseString: '"query" is required for search action.' };
-        }
-
-        const results = await ConversationHistoryModel.search(input.query);
-
-        if (results.length === 0) {
-          return {
-            successBoolean: true,
-            responseString: `No conversations found matching "${ input.query }".`,
-          };
-        }
-
-        const lines = results.map((r: any) => {
-          const date = new Date(r.last_active_at || r.created_at).toLocaleString();
-          const status = r.status === 'active' ? '' : ` [${ r.status }]`;
-          const ref = `id=${ r.id }${ r.thread_id ? ` thread=${ r.thread_id }` : '' }`;
-
-          return `  [${ r.type }] ${ r.title || 'Untitled' } — ${ date }${ status }${ r.url ? ` (${ r.url })` : '' }\n      ${ ref }${ r.summary ? `\n      summary: ${ r.summary }` : '' }`;
-        });
-
-        return {
-          successBoolean: true,
-          responseString: `Found ${ results.length } conversation(s). Use action:"messages" with a threadId/id to read a transcript:\n${ lines.join('\n') }`,
-        };
-      }
+      case 'search': return await this.search(input);
 
       case 'recent': {
         const limit = input.limit || 20;

@@ -61,6 +61,11 @@ dbDescribe('dormant parked worker that returns during a timer wake (real Postgre
 
     expect(returned.responseString).toContain('returned');
     expect(returned.successBoolean).toBe(true);
+    // A dormant wake has no runner, so the return is only recorded here; the
+    // wake-turn settlement owns the single parent delivery (#3865).
+    expect(inbox.takeAgentCompletions('sulla-desktop', 'orchestrator-thread')).toEqual([]);
+    await lifecycle.agentJobLifecycle.endDormantWakeTurn(job.jobId, 0);
+
     const accepted = inbox.takeAgentCompletions('sulla-desktop', 'orchestrator-thread');
     expect(accepted).toHaveLength(1);
     expect(accepted[0]).toMatchObject({ jobId: job.jobId, taskIndex: 0, acceptedResult: true });
@@ -68,12 +73,12 @@ dbDescribe('dormant parked worker that returns during a timer wake (real Postgre
     // output; the user-visible guarantee is that the returned summary reaches
     // the parent exactly once.
     expect(accepted[0].results[0].result).toMatchObject({ summary: 'all 11 PRs merged; staging deployed' });
-    await lifecycle.agentJobLifecycle.endDormantWakeTurn(job.jobId, 0);
 
     const settled = await registry.getJob(job.jobId);
 
     expect(settled?.status).toBe('completed');
     expect(settled?.tasks[0]).toMatchObject({ status: 'completed', completion: expect.objectContaining({ output: expect.stringContaining('staging deployed') }) });
+    expect(lifecycle.agentJobLifecycle.isDormantWakeTurn(job.jobId, 0)).toBe(false);
     expect(inbox.takeAgentCompletions('sulla-desktop', 'orchestrator-thread')).toEqual([]);
   });
 

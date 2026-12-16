@@ -279,13 +279,19 @@ class ModelProviderService {
         }
       }
       let cliInstalled = false;
+      let cliStatusUnknown = false;
       // OpenCode and Cursor own credentials in their CLIs. A runnable CLI is
       // enough to show the provider; spawn-time errors give the exact login step.
       if (!selected.unknown && !selected.account && (integration.id === 'opencode' || integration.id === 'cursor' || antigravity)) {
         try {
           const status = await getCliStatus(integration.id);
-          cliInstalled = antigravity ? status.authenticated === true : status.installed;
+          if (status.unavailable) {
+            cliStatusUnknown = true;
+          } else {
+            cliInstalled = antigravity ? status.authenticated === true : status.installed;
+          }
         } catch (err) {
+          cliStatusUnknown = true;
           console.warn(`[ModelProviderService] CLI status check failed for ${ integration.id }: ${ err instanceof Error ? err.message : String(err) }`);
         }
       }
@@ -298,10 +304,10 @@ class ModelProviderService {
         hasApiKeyProperty: integration.properties?.some(property => property.key === 'api_key') === true,
       });
       const pendingUnknown = !selected.account && !cliInstalled && hasPendingCredential(integration.id);
-      // Only a real lookup fault, a not-yet-stored first-run credential, or a
-      // connected account whose lane cannot be classified is "unknown". A
-      // missing or disconnected selected account is known and not runnable.
-      const connectionStatus: 'unknown' | undefined = selected.unknown || pendingUnknown || (selected.account?.connected === true && access.method === 'unknown') ? 'unknown' : undefined;
+      // Only a real lookup fault, a transient CLI probe timeout, a not-yet-stored first-run credential,
+      // or a connected account whose lane cannot be classified is "unknown". A missing or disconnected
+      // selected account is known and not runnable.
+      const connectionStatus: 'unknown' | undefined = selected.unknown || cliStatusUnknown || pendingUnknown || (selected.account?.connected === true && access.method === 'unknown') ? 'unknown' : undefined;
       const connected = access.selectable && !connectionStatus;
       return {
         id: integration.id,

@@ -12,6 +12,7 @@ import { TAB_OPEN_RENDERER_MARKS, type TabOpenRendererMark } from '../shared/Tab
 import { isChatTabActivitySnapshot, type ChatTabActivitySnapshot } from '../shared/ChatTabActivity';
 import type { DecisionRecord } from '../shared/decisions';
 import { DURABLE_FILE_ID_PATTERN } from '../shared/filesReferences';
+import { sanitizeTabTitle } from '../shared/TabStripPopup';
 
 import { CHAT_VIEW_NATIVE_BACKGROUND, STARTUP_BACKGROUND } from '@pkg/config/theme';
 import { AppStartupTelemetry } from '@pkg/main/startup/AppStartupTelemetry';
@@ -49,6 +50,14 @@ export interface InternalTabViewManagerOptions {
   hiddenTabRetryMs?: number;
   beforeUnloadTimeoutMs?: number;
   clock?: HiddenTabReleaseClock;
+}
+
+export interface InternalTabRenameResult {
+  delivered:       boolean;
+  sanitized:       string;
+  isChat:          boolean;
+  conversationId?: string;
+  historyIds?:     string[];
 }
 
 /** Owns one isolated Electron renderer for each mounted internal tab. */
@@ -364,6 +373,65 @@ export class InternalTabViewManager {
     tab.bounds = bounds;
     if (tab.visible && tab.view) tab.view.setBounds(bounds);
     this.notifyHostLayout(tab);
+  }
+
+  /**
+   * Forward an owner-initiated tab rename (hover card or right-click rename) into the
+   * isolated host renderer and keep the cached descriptor in sync for released/unmounted views.
+   */
+  renameTab(
+    owner: Electron.BrowserWindow,
+    tabId: string,
+    rawTitle: unknown,
+    rawConversationId?: unknown,
+  ): InternalTabRenameResult | null {
+    if (typeof tabId !== 'string' || !tabId || tabId.length > 128) return null;
+    const sanitized = sanitizeTabTitle(rawTitle);
+
+    if (!sanitized) return null;
+    const explicitConversationId = normalizeConversationId(rawConversationId);
+    const tab = this.tabs.get(tabId);
+
+    if (!tab) {
+      // Unopened background tab (not yet activated in this session): the owner's descriptor
+      // already holds customTitle for future activation; return both tab-keyed and thread-keyed
+      // ConversationHistoryModel row IDs for best-effort persistence.
+      return {
+        delivered: false,
+        sanitized,
+        isChat:    true,
+        ...(explicitConversationId ? { conversationId: explicitConversationId } : {}),
+        historyIds: buildHistoryIds(tabId, explicitConversationId),
+      };
+    }
+    if (tab.owner !== owner) return null;
+
+    const baseDescriptor = tab.descriptor && typeof tab.descriptor === 'object'
+      ? (tab.descriptor as Record<string, unknown>)
+      : { id: tabId };
+
+    tab.descriptor = { ...baseDescriptor, customTitle: sanitized };
+
+    const isChat = this.isChatTabDescriptor(tab.descriptor);
+
+    if (tab.view && !tab.view.webContents.isDestroyed() && !tab.crashed) {
+      tab.view.webContents.send('internal-tab-view:rename', tabId, sanitized);
+      return { delivered: true, sanitized, isChat };
+    }
+
+    const descriptor = tab.descriptor as { agentChat?: { threadId?: unknown }; conversationId?: unknown };
+    const descriptorConversationId =
+      explicitConversationId
+      ?? normalizeConversationId(descriptor.agentChat?.threadId)
+      ?? normalizeConversationId(descriptor.conversationId);
+
+    return {
+      delivered: false,
+      sanitized,
+      isChat,
+      ...(descriptorConversationId ? { conversationId: descriptorConversationId } : {}),
+      historyIds: buildHistoryIds(tabId, descriptorConversationId),
+    };
   }
 
   notifyTabUpdate(sender: Electron.WebContents, tabId: string, descriptor: unknown): void {
@@ -864,6 +932,17 @@ export class InternalTabViewManager {
       for (const [id, tab] of this.tabs) if (tab.owner === owner) this.destroy(owner, id);
     });
   }
+}
+
+function normalizeConversationId(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length > 128) return undefined;
+  const trimmed = value.trim();
+
+  return trimmed || undefined;
+}
+
+function buildHistoryIds(tabId: string, conversationId?: string): string[] {
+  return conversationId && conversationId !== tabId ? [tabId, conversationId] : [tabId];
 }
 
 function sameActivity(left?: ChatTabActivitySnapshot, right?: ChatTabActivitySnapshot): boolean {
