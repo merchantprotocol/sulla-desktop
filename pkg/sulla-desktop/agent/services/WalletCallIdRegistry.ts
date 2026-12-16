@@ -37,6 +37,12 @@ export interface WalletCallIdRegistryLogger {
  */
 export class WalletCallIdRegistry {
   private readonly callIdsByThread = new Map<string, Set<string>>();
+  /**
+   * Threads whose Postgres-saved ids were merged in this process. Bounded like
+   * the ids and cleared when a thread's ids are evicted, so an evicted thread
+   * is always restored from Postgres again before it is trusted.
+   */
+  private readonly restoredThreads = new Set<string>();
   private loaded = false;
   private dirty = false;
   private saving: Promise<void> | null = null;
@@ -70,6 +76,21 @@ export class WalletCallIdRegistry {
 
   ids(threadId: string): string[] {
     return [...(this.callIdsByThread.get(threadId) ?? [])];
+  }
+
+  /** True until this thread's Postgres-saved ids were merged in (again, after an eviction). */
+  needsRestore(threadId: string): boolean {
+    return !this.restoredThreads.has(threadId);
+  }
+
+  /** Records that this thread's Postgres-saved ids are merged in. */
+  markRestored(threadId: string): void {
+    this.restoredThreads.delete(threadId);
+    if (this.restoredThreads.size >= this.maxThreads) {
+      const oldest = this.restoredThreads.values().next().value;
+      if (oldest !== undefined) this.restoredThreads.delete(oldest);
+    }
+    this.restoredThreads.add(threadId);
   }
 
   remember(threadId: string, callId: string): void {
@@ -127,7 +148,10 @@ export class WalletCallIdRegistry {
   private evictOldestThreadIfFull(): void {
     if (this.callIdsByThread.size < this.maxThreads) return;
     const oldestThread = this.callIdsByThread.keys().next().value;
-    if (oldestThread !== undefined) this.callIdsByThread.delete(oldestThread);
+    if (oldestThread === undefined) return;
+    this.callIdsByThread.delete(oldestThread);
+    // Its ids are gone from memory; the next insert must restore them from Postgres.
+    this.restoredThreads.delete(oldestThread);
   }
 
   /** Schedules a save off the caller's stack; saves coalesce while one is running. */

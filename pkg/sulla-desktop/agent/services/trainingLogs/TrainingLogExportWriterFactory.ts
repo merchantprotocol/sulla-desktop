@@ -4,8 +4,6 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { trainingLogsPreference } from '../TrainingLogsPreference';
-import { WalletCallIdRegistry } from '../WalletCallIdRegistry';
-import { WalletProvenanceFilter } from '../WalletProvenanceFilter';
 
 import { TrainingLogExportWriter, type TrainingLogsPreferenceSource } from './TrainingLogExportWriter';
 
@@ -14,14 +12,14 @@ import { TrainingLogExportWriter, type TrainingLogsPreferenceSource } from './Tr
  * and keep the writer for the life of the process; it follows the
  * preference by itself.
  *
- * Pass the transcript's shared WalletCallIdRegistry so the export's wallet
- * filter knows every wallet call id from this and earlier runs from the
- * first event on.
+ * The writer has no wallet filter of its own: SullaLogger hands it events
+ * already sealed by the transcript's one seal. `appendGate` is the legacy
+ * import cutover; the writer's first append waits for it.
  */
 export class TrainingLogExportWriterFactory {
-  constructor(private readonly walletCallIds: WalletCallIdRegistry = new WalletCallIdRegistry()) {}
+  constructor(private readonly appendGate: Promise<unknown> = Promise.resolve()) {}
 
   create(preference: TrainingLogsPreferenceSource = trainingLogsPreference): TrainingLogExportWriter {
-    return new TrainingLogExportWriter(preference, undefined, undefined, new WalletProvenanceFilter(this.walletCallIds));
+    return new TrainingLogExportWriter(preference, undefined, undefined, this.appendGate);
   }
 }

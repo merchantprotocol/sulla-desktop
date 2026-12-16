@@ -34,6 +34,17 @@ export class WalletProvenanceFilter {
     this.registry.merge(threadId, callIds);
   }
 
+  /** True when the thread's Postgres-saved ids must be merged (again) before relying on them. */
+  needsThreadRestore(threadId: string): boolean {
+    return this.registry.needsRestore(threadId);
+  }
+
+  /** Merges the thread's Postgres-saved ids and records that it was restored. */
+  restoreFromStore(threadId: string, callIds: readonly string[]): void {
+    this.registry.merge(threadId, callIds);
+    this.registry.markRestored(threadId);
+  }
+
   getThreadCallIds(threadId: string): string[] {
     return this.registry.ids(threadId);
   }

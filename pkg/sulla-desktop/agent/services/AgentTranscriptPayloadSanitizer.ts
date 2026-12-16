@@ -2,36 +2,22 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-export interface SanitizedTranscriptPayload {
-  value: unknown;
-  truncated: boolean;
-  originalBytes: number;
-}
-
-export interface SanitizedTranscriptLine {
-  base64: string;
-  truncated: boolean;
-  originalBytes: number;
-}
-
 export interface MediaOmissionResult {
   value: unknown;
   omitted: boolean;
 }
 
 /**
- * Removes bulky binary/output strings from transcript events.
+ * Replaces inline media in transcript events with a short marker.
  *
- * `omitMedia` is the direct-writer path: it keeps every event in full and only
- * replaces inline media (data: URIs and long raw base64 blobs) with a short
- * marker, so Postgres holds the complete prompt and tool results. The capped
- * `sanitizeEvent` path is kept for the one-time legacy JSONL importer only.
+ * Every Postgres transcript path (the direct writer and the one-time legacy
+ * importer) keeps each event in full and only replaces inline media (data:
+ * URIs and long raw base64 blobs) with a short marker, so Postgres holds the
+ * complete prompt and tool results. Nothing else is cut.
  */
 export class AgentTranscriptPayloadSanitizer {
   /** Strings shorter than this are never checked for raw base64 media. */
   static readonly RAW_BASE64_MIN_BYTES = 24 * 1024;
-
-  constructor(private readonly maxBytes = 32 * 1024) {}
 
   /**
    * Returns the event with inline media omitted and nothing else changed.
@@ -42,80 +28,6 @@ export class AgentTranscriptPayloadSanitizer {
     let omitted = false;
     const result = this.omitMediaValue(value, () => { omitted = true });
     return { value: result, omitted };
-  }
-
-  sanitizeEvent(value: unknown): SanitizedTranscriptPayload {
-    let source: string;
-    try {
-      source = JSON.stringify(value) ?? 'null';
-    } catch {
-      source = '';
-    }
-    const originalBytes = Buffer.byteLength(source, 'utf8');
-    let truncated = false;
-    const cleaned = this.clean(value, () => { truncated = true });
-    let serialized: string;
-    try {
-      serialized = JSON.stringify(cleaned) ?? 'null';
-    } catch {
-      serialized = 'null';
-      truncated = true;
-    }
-
-    if (Buffer.byteLength(serialized, 'utf8') > this.maxBytes) {
-      truncated = true;
-      const sourceEvent = value && typeof value === 'object' && !Array.isArray(value)
-        ? value as Record<string, unknown>
-        : {};
-      const compact: Record<string, unknown> = {
-        _transcript_storage: { truncated: true, original_byte_size: originalBytes },
-      };
-      for (const key of ['type', 'ts', 'role']) {
-        const field = sourceEvent[key];
-        if (typeof field === 'string' && Buffer.byteLength(field, 'utf8') <= 256) compact[key] = field;
-      }
-      serialized = JSON.stringify(compact);
-      return { value: JSON.parse(serialized), truncated, originalBytes };
-    }
-    return { value: JSON.parse(serialized), truncated, originalBytes };
-  }
-
-  sanitizeMalformedLine(rawLineBase64: string): SanitizedTranscriptLine {
-    const bytes = Buffer.from(rawLineBase64, 'base64');
-    const maxEncodedBytes = Math.max(4, Math.floor(this.maxBytes / 2 / 4) * 4);
-    if (rawLineBase64.length <= maxEncodedBytes) {
-      return { base64: rawLineBase64, truncated: false, originalBytes: bytes.length };
-    }
-    return {
-      base64: rawLineBase64.slice(0, maxEncodedBytes),
-      truncated: true,
-      originalBytes: bytes.length,
-    };
-  }
-
-  private clean(value: unknown, onTruncate: () => void): unknown {
-    if (typeof value === 'string') {
-      const byteSize = Buffer.byteLength(value, 'utf8');
-      const marker = this.mediaMarker(value, byteSize > this.maxBytes * 3 / 4);
-      if (marker !== null) {
-        onTruncate();
-        return marker;
-      }
-      if (byteSize > this.maxBytes * 3 / 4) {
-        onTruncate();
-        return `[tool output truncated; original_byte_size=${ byteSize }]`;
-      }
-      return value;
-    }
-    if (Array.isArray(value)) return value.map(item => this.clean(item, onTruncate));
-    if (value && typeof value === 'object') {
-      const output: Record<string, unknown> = Object.create(null);
-      for (const [key, item] of Object.entries(value)) {
-        output[key] = this.clean(item, onTruncate);
-      }
-      return output;
-    }
-    return value;
   }
 
   private omitMediaValue(value: unknown, onOmit: () => void): unknown {

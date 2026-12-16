@@ -22,7 +22,9 @@ export interface AgentTranscriptSpoolPort {
   read(threadId: string, start: number, end: number): Promise<Buffer>;
   remove(threadId: string): Promise<void>;
   listThreadIds(): Promise<string[]>;
-  /** Process-exit path only: synchronous so it completes before the process ends. */
+  /** Flushes the thread's spool to stable storage (fsync). No-op when it does not exist. */
+  sync(threadId: string): Promise<void>;
+  /** Process-exit path only: synchronous (append + fsync) so it completes before the process ends. */
   appendSyncOnExit(threadId: string, text: string): void;
 }
 
@@ -114,9 +116,30 @@ export class AgentTranscriptSpool implements AgentTranscriptSpoolPort {
     return threadIds;
   }
 
+  async sync(threadId: string): Promise<void> {
+    let handle: fsp.FileHandle;
+    try {
+      handle = await fsp.open(this.filePath(threadId), 'r+');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
+    try {
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  }
+
   appendSyncOnExit(threadId: string, text: string): void {
     fs.mkdirSync(this.directory, { recursive: true });
-    fs.appendFileSync(this.filePath(threadId), text, 'utf8');
+    const descriptor = fs.openSync(this.filePath(threadId), 'a');
+    try {
+      fs.writeFileSync(descriptor, text, 'utf8');
+      fs.fsyncSync(descriptor);
+    } finally {
+      fs.closeSync(descriptor);
+    }
   }
 
   private ensureDirectory(): Promise<void> {

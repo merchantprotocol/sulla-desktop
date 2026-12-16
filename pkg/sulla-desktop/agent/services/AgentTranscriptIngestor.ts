@@ -14,6 +14,7 @@ import type { AgentTranscriptDiskSpaceGuard } from './AgentTranscriptDiskSpaceGu
 import { AgentTranscriptPayloadSanitizer } from './AgentTranscriptPayloadSanitizer';
 import { AgentTranscriptStoragePolicy } from './AgentTranscriptStoragePolicy';
 import type { TranscriptJobTaskLookup, TranscriptLogger } from './AgentTranscriptJobTaskLookup';
+import type { WalletCallIdRegistry } from './WalletCallIdRegistry';
 import { WalletProvenanceFilter } from './WalletProvenanceFilter';
 
 export { RepositoryTranscriptJobTaskLookup, type TranscriptJobTaskLookup, type TranscriptLogger } from './AgentTranscriptJobTaskLookup';
@@ -34,7 +35,9 @@ export interface TranscriptDrainSummary {
 
 /**
  * Reads an older install's conv_*.jsonl transcript files into Postgres from a
- * byte cursor. Used only by LegacyTranscriptImporter; live transcripts are
+ * byte cursor. Content is stored in full, like the direct writer stores it:
+ * only inline media (data: URIs, long raw base64) is replaced by a marker, and
+ * a malformed line is kept whole. Used only by LegacyTranscriptImporter; live transcripts are
  * written directly by AgentTranscriptDirectWriter.
  */
 export class AgentTranscriptIngestor {
@@ -53,25 +56,30 @@ export class AgentTranscriptIngestor {
     private readonly payloadSanitizer = new AgentTranscriptPayloadSanitizer(),
     private readonly diskSpaceGuard: Pick<AgentTranscriptDiskSpaceGuard, 'canIngest'> = { canIngest: async() => true },
     private readonly storagePolicy = new AgentTranscriptStoragePolicy(),
+    /** The live seal's registry: wallet ids this import finds are merged in right away. */
+    private readonly liveWalletCallIds: Pick<WalletCallIdRegistry, 'merge'> | null = null,
   ) {}
 
-  async ingestNextBatch(threadId: string, logFile: string): Promise<TranscriptDrainSummary> {
+  /**
+   * Imports the next batch of `logFile` into Postgres. `endOffset` stops the
+   * import at that byte (the size the importer recorded at cutover), so text
+   * a training-log export appended later to the same file is never imported.
+   */
+  async ingestNextBatch(threadId: string, logFile: string, endOffset?: number): Promise<TranscriptDrainSummary> {
     if (!await this.diskSpaceGuard.canIngest()) {
       return { lines: 0, inserted: 0, skipped: 0, malformed: 0, skippedWallet: 0, hasMore: true, pausedForDisk: true };
     }
     const cursor = await this.repository.getCursor(threadId);
     const cursorOffset = cursor?.byte_offset ?? 0;
-    const firstRead = await this.fileReader.readBatch(logFile, cursorOffset, {
-      maxLines: this.batchLines,
-      maxBytes: this.batchBytes,
-    });
+    const limits = { maxLines: this.batchLines, maxBytes: this.batchBytes, endOffset };
+    const firstRead = await this.fileReader.readBatch(logFile, cursorOffset, limits);
     const forceReset = Boolean(cursor && (
       cursor.file_identity !== firstRead.fileIdentity ||
       firstRead.fileSize < cursorOffset ||
       firstRead.startsAtLineBoundary === false
     ));
     const read = forceReset
-      ? await this.fileReader.readBatch(logFile, 0, { maxLines: this.batchLines, maxBytes: this.batchBytes })
+      ? await this.fileReader.readBatch(logFile, 0, limits)
       : firstRead;
     // Wallet call ids are thread-scoped rather than file-generation-scoped:
     // a result can arrive after a file replacement or a cursor reset.
@@ -100,12 +108,11 @@ export class AgentTranscriptIngestor {
         }
         malformed += 1;
         this.logger.warn(`[AgentTranscriptIngestor] Stored malformed transcript line at byte ${ line.sourceOffset } (${ threadId })`);
-        const safeLine = this.payloadSanitizer.sanitizeMalformedLine(line.rawLineBase64);
+        // Stored whole (as base64 of its exact bytes): full content, nothing cut.
         messages.push(this.toMessage(
-          threadId, read.fileIdentity, line.sourceOffset, line.rawLineBase64, safeLine.base64,
-          { _transcript_storage: { malformed_json: true, original_byte_size: safeLine.originalBytes } },
-          'malformed', jobTask, agentId,
-          safeLine.truncated ? 'malformed_json,payload_truncated' : 'malformed_json',
+          threadId, read.fileIdentity, line.sourceOffset, line.rawLineBase64, line.rawLineBase64,
+          { _transcript_storage: { malformed_json: true, original_byte_size: Buffer.byteLength(line.rawLineBase64, 'base64') } },
+          'malformed', jobTask, agentId, 'malformed_json',
         ));
         continue;
       }
@@ -130,6 +137,7 @@ export class AgentTranscriptIngestor {
       ));
     }
 
+    const walletCallIds = this.walletFilter.getThreadCallIds(threadId);
     let inserted: number;
     try {
       inserted = await this.repository.appendBatch({
@@ -139,7 +147,7 @@ export class AgentTranscriptIngestor {
         nextOffset: read.nextOffset,
         forceReset,
         skippedWallet,
-        walletCallIds: this.walletFilter.getThreadCallIds(threadId),
+        walletCallIds,
         jobTask,
         messages,
       });
@@ -150,6 +158,8 @@ export class AgentTranscriptIngestor {
       throw error;
     }
 
+    // A resumed legacy thread's live events must be sealed against these ids too.
+    this.liveWalletCallIds?.merge(threadId, walletCallIds);
     if (skippedWallet > 0) {
       this.logger.warn(`[AgentTranscriptIngestor] skipped_wallet=${ skippedWallet } (${ threadId })`);
     }
@@ -164,8 +174,9 @@ export class AgentTranscriptIngestor {
     };
   }
 
-  async drainThread(threadId: string, logFile: string): Promise<TranscriptDrainSummary> {
-    return this.withThreadDrain(threadId, () => this.drainInBatches(threadId, logFile));
+  /** Imports `logFile` in bounded batches, up to `endOffset` when given. */
+  async drainThread(threadId: string, logFile: string, endOffset?: number): Promise<TranscriptDrainSummary> {
+    return this.withThreadDrain(threadId, () => this.drainInBatches(threadId, logFile, endOffset));
   }
 
   canIngest(): Promise<boolean> {
@@ -191,12 +202,12 @@ export class AgentTranscriptIngestor {
     }
   }
 
-  private async drainInBatches(threadId: string, logFile: string): Promise<TranscriptDrainSummary> {
+  private async drainInBatches(threadId: string, logFile: string, endOffset?: number): Promise<TranscriptDrainSummary> {
     const total: TranscriptDrainSummary = {
       lines: 0, inserted: 0, skipped: 0, malformed: 0, skippedWallet: 0, hasMore: false,
     };
     for (let batchIndex = 0; batchIndex < this.maxBatchesPerDrain; batchIndex += 1) {
-      const result = await this.ingestNextBatch(threadId, logFile);
+      const result = await this.ingestNextBatch(threadId, logFile, endOffset);
       total.lines += result.lines;
       total.inserted += result.inserted;
       total.skipped += result.skipped;
@@ -239,8 +250,9 @@ export class AgentTranscriptIngestor {
     const event = rawEvent && typeof rawEvent === 'object' && !Array.isArray(rawEvent)
       ? rawEvent as Record<string, unknown>
       : null;
-    const sanitized = this.payloadSanitizer.sanitizeEvent(rawEvent);
-    const rawEventErrors = [rawEventError, sanitized.truncated ? 'payload_truncated' : null].filter(Boolean).join(',') || null;
+    // Full content, as the direct writer stores it: only inline media is omitted.
+    const sanitized = this.payloadSanitizer.omitMedia(rawEvent);
+    const rawEventErrors = [rawEventError, sanitized.omitted ? 'media_omitted' : null].filter(Boolean).join(',') || null;
     const eventType = malformedType ?? this.boundedMetadata(event?.type);
     const timestamp = this.boundedMetadata(event?.ts);
     const eventTimestamp = timestamp && !Number.isNaN(Date.parse(timestamp))

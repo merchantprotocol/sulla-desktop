@@ -13,17 +13,21 @@ export interface SealedTranscriptEvent {
 }
 
 /**
- * The crypto-wallet seal for the Postgres transcript. Every event passes
- * through here synchronously, before it is serialized, spooled or inserted,
- * so neither the spool file nor Postgres ever holds wallet data.
+ * The crypto-wallet seal for every conversation sink. SullaLogger seals each
+ * event once, synchronously, before anything is serialized, and hands the
+ * same sealed event to the Postgres transcript (spool and Postgres) and to the
+ * training-log export. Every event type passes through here whether Training
+ * logs are on or off, so wallet tool-call ids seen in tool_call, llm_call and
+ * cli_event events (e.g. a Claude Code tool_use) are remembered before their
+ * results arrive, and no sink can see an event the seal has not.
  *
  * The filter remembers wallet tool-call ids per thread so a result logged
  * later is still recognized. In production its WalletCallIdRegistry is the
  * shared, locally persisted one (loaded synchronously at startup), so ids
  * learned in an earlier run apply from a thread's first event in this run,
- * even with Postgres down. The writer also saves each thread's ids in
- * agent_transcript_cursors.wallet_call_ids and merges them back in here as a
- * second source.
+ * even with Postgres down. The transcript writer also saves each thread's ids
+ * in agent_transcript_cursors.wallet_call_ids and merges them back in here as
+ * a second source (again after the registry evicts a thread).
  */
 export class AgentTranscriptWalletSeal {
   constructor(private readonly filter: WalletProvenanceFilter = new WalletProvenanceFilter()) {}
@@ -42,8 +46,13 @@ export class AgentTranscriptWalletSeal {
     return this.filter.getThreadCallIds(threadId);
   }
 
-  /** Adds persisted ids from an earlier run without forgetting ids seen in this run. */
-  merge(threadId: string, persistedIds: readonly string[]): void {
-    this.filter.mergeThreadCallIds(threadId, persistedIds);
+  /** True when the thread's Postgres-saved ids are not (or no longer) merged in. */
+  needsRestore(threadId: string): boolean {
+    return this.filter.needsThreadRestore(threadId);
+  }
+
+  /** Merges the thread's Postgres-saved ids without forgetting ids seen in this run, and marks it restored. */
+  restore(threadId: string, persistedIds: readonly string[]): void {
+    this.filter.restoreFromStore(threadId, persistedIds);
   }
 }

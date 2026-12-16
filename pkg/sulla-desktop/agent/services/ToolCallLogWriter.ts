@@ -16,7 +16,7 @@ export class ToolCallLogWriter {
     private readonly redactArgs: (toolName: string, args: unknown) => unknown,
   ) {}
 
-  /** True once the Postgres transcript writer has accepted the event (queued or spooled). */
+  /** True once the Postgres transcript writer queued the event; false when it was excluded as wallet data or refused. */
   write(conversationId: string, toolName: string, args: unknown, result?: unknown, toolCallId?: string): boolean {
     return this.append(conversationId, {
       ts: new Date().toISOString(), type: 'tool_call', toolName,

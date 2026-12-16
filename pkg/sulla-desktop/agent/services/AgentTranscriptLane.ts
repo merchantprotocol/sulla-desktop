@@ -50,7 +50,14 @@ export class AgentTranscriptLane {
   appendRetryAttempts = 0;
   /** Next spool append attempt after the disk refused one. */
   appendRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The spool inspection that is running or succeeded; null until then and after a failed one. */
   opened: Promise<void> | null = null;
+  /** The spool was inspected successfully, so the counters cover everything in it. */
+  inspected = false;
+  /** Inspecting the spool is failing; logged once per episode. */
+  openFailing = false;
+  /** Next fsync of the spool's unconfirmed rows. */
+  syncTimer: ReturnType<typeof setTimeout> | null = null;
 
   private fileQueue: Promise<void> = Promise.resolve();
   private readonly flushWaiters: Array<() => void> = [];
@@ -71,7 +78,7 @@ export class AgentTranscriptLane {
 
   /** True when the lane holds nothing at all and can be dropped. */
   isIdle(): boolean {
-    return this.isFlushed() && !this.inserting && this.retryTimer === null && this.appendRetryTimer === null;
+    return this.isFlushed() && !this.inserting && this.retryTimer === null && this.appendRetryTimer === null && this.syncTimer === null;
   }
 
   /** True when something durable or blocked is waiting for Postgres. */
