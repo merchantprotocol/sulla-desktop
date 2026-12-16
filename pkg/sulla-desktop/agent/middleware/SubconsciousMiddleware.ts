@@ -362,6 +362,10 @@ export async function runSubconsciousMiddleware(
   if (options.includeObservations && analyzable) {
     const threadId = String(meta.threadId || meta.conversationId || 'unknown');
     launched.push('multi-domain-memory');
+    // recallMeta is the thread's persistent metadata: clear last turn's block
+    // first so a failed, empty or over-budget recall never re-injects it.
+    recallMeta.brainMemoryContext = '';
+    recallMeta.brainMemoryStats = undefined;
     const multiDomainTask: Promise<void> = (async(): Promise<void> => {
       const wrapperPrefix = '<multi_domain_memory>\n';
       const wrapperSuffix = '\n</multi_domain_memory>';
