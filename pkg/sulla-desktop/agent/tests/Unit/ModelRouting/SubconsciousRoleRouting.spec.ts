@@ -241,6 +241,35 @@ describe('AC-4: LegacyRoutingMigrator read-time migration and legacy settings', 
     expect(withLocal.classes.standard).toEqual([{ provider: 'claude-code', model: 'claude-sonnet-5-5' }]);
     expect(withLocal.classes.local).toEqual([{ provider: 'ollama', model: 'qwen3-coder' }]);
     expect(withLocal.classes.subconscious).toEqual([{ provider: 'claude-code', model: 'claude-haiku-5-5' }]);
+
+    // Legacy 'default' sentinel for subconscious falls back to primary, and 'default' model strings are ignored.
+    const withDefaultSubconscious = migrator.migrateLegacySettings(
+      {
+        primary:           'anthropic',
+        primaryModel:      'default',
+        subconscious:      'default',
+        subconsciousModel: 'claude-haiku-5-5',
+      },
+      recommendedState([]),
+      new Set(['ollama']),
+    );
+    expect(withDefaultSubconscious.subconsciousList).toEqual([{ provider: 'anthropic', class: 'subconscious', enabled: true }]);
+    expect(withDefaultSubconscious.classes.subconscious).toEqual([{ provider: 'anthropic', model: 'claude-haiku-5-5' }]);
+    expect(withDefaultSubconscious.classes.standard).toEqual([]);
+
+    const withDefaultModel = migrator.migrateLegacySettings(
+      {
+        primary:           'anthropic',
+        primaryModel:      'claude-sonnet-5-5',
+        subconscious:      'default',
+        subconsciousModel: 'default',
+      },
+      recommendedState([]),
+      new Set(['ollama']),
+    );
+    expect(withDefaultModel.subconsciousList).toEqual([{ provider: 'anthropic', class: 'subconscious', enabled: true }]);
+    expect(withDefaultModel.classes.subconscious).toEqual([]);
+    expect(withDefaultModel.classes.standard).toEqual([{ provider: 'anthropic', model: 'claude-sonnet-5-5' }]);
   });
 });
 
@@ -390,6 +419,8 @@ describe('AC-6: Agent editor contract and model-routing IPC accept Subconscious 
     expect(afterReset.followProviderOrder.subconscious).toBe(false);
 
     await expect(ipc.invoke(MODEL_ROUTING_IPC.set, { classes: { bogus: [] } })).rejects.toThrow(/Unknown model class/);
+    await expect(ipc.invoke(MODEL_ROUTING_IPC.set, { classes: [] })).rejects.toThrow(/Invalid classes payload/);
+    await expect(ipc.invoke(MODEL_ROUTING_IPC.set, { followProviderOrder: [] })).rejects.toThrow(/Invalid followProviderOrder payload/);
     await expect(ipc.invoke(MODEL_ROUTING_IPC.reset, { section: 'classes', class: 'bogus' })).rejects.toThrow(/Invalid model routing reset class/);
   });
 });
