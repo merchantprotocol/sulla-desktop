@@ -5,6 +5,26 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+vi.mock('electron', () => {
+  const app = { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false, on: vi.fn(), once: vi.fn() };
+  const ipcMain = { handle: vi.fn(), on: vi.fn(), removeHandler: vi.fn() };
+  const BrowserWindow = { getAllWindows: () => [] };
+  const shell = { openExternal: vi.fn() };
+  const safeStorage = { isEncryptionAvailable: () => false };
+  const session = { defaultSession: {} };
+  const webContents = { getAllWebContents: () => [] };
+  return {
+    default: { app, ipcMain, BrowserWindow, shell, safeStorage, session, webContents },
+    app,
+    ipcMain,
+    BrowserWindow,
+    shell,
+    safeStorage,
+    session,
+    webContents,
+  };
+});
+
 import {
   BirchAccountResolver,
   BirchAuthTransport,
@@ -637,12 +657,14 @@ describe('Birch CLI tools (sulla birch/*)', () => {
     const secretBearer = 'birch_live_bearer_secret_999';
     const secretAccess = 'birch_access_secret_abc';
     const secretRefresh = 'birch_refresh_secret_xyz';
+    const secretRegistration = 'birch_reg_access_secret_777';
+    const secretVerifier = 'birch_pkce_code_verifier_888';
     const secretJwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyXzEifQ.signature_secret_456';
 
     harness.brokerErrorOverride = (_accountId, method) => {
       if (method === 'tools/call') {
         return new Response(
-          `Upstream rejected Authorization: Bearer ${ secretBearer } {"access_token":"${ secretAccess }","refresh_token":"${ secretRefresh }"} jwt=${ secretJwt }`,
+          `Upstream rejected Authorization: Bearer ${ secretBearer } {"access_token":"${ secretAccess }","refresh_token":"${ secretRefresh }","registration_access_token":"${ secretRegistration }","code_verifier":"${ secretVerifier }"} jwt=${ secretJwt }`,
           {
             status:  429,
             headers: {
@@ -664,6 +686,8 @@ describe('Birch CLI tools (sulla birch/*)', () => {
     expect(rawText).not.toContain(secretBearer);
     expect(rawText).not.toContain(secretAccess);
     expect(rawText).not.toContain(secretRefresh);
+    expect(rawText).not.toContain(secretRegistration);
+    expect(rawText).not.toContain(secretVerifier);
     expect(rawText).not.toContain(secretJwt);
 
     const parsed = parseToolPayload(response);

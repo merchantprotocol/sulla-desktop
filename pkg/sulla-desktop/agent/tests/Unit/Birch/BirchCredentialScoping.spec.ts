@@ -145,12 +145,14 @@ describe('Birch multi-account credential scoping (sulla-tools catalog)', () => {
       integration_id: 'birch',
       account_id:     'org-alpha',
     });
+    expect(getActiveAccountIdMock).toHaveBeenLastCalledWith('birch', { strict: true });
 
     const nullAccountScoped = await scopeCatalogToolExecutionContext(baseContext(), statusTool, { account_id: null });
     expect(nullAccountScoped.credential_scope).toEqual({
       integration_id: 'birch',
       account_id:     'org-alpha',
     });
+    expect(getActiveAccountIdMock).toHaveBeenLastCalledWith('birch', { strict: true });
 
     expect(setActiveAccountMock).not.toHaveBeenCalled();
   });
@@ -208,12 +210,20 @@ describe('Birch multi-account credential scoping (sulla-tools catalog)', () => {
       expect(res.credential_scope).toBeUndefined();
     }
 
-    // Zero configured Birch accounts (no active account)
+    // Zero configured Birch accounts (no active account under strict: true)
     getAccountsMock.mockResolvedValueOnce([]);
     getActiveAccountIdMock.mockRejectedValueOnce(new Error('No active birch account'));
     const emptyScoped = await scopeCatalogToolExecutionContext(ctx, statusTool, {});
     expect(emptyScoped).toBe(ctx);
     expect(emptyScoped.credential_scope).toBeUndefined();
+    expect(getActiveAccountIdMock).toHaveBeenLastCalledWith('birch', { strict: true });
+
+    // Strict active account check rejects disconnected default account -> pass through unscoped for structured tool error
+    getActiveAccountIdMock.mockRejectedValueOnce(new Error('Active birch account is not connected'));
+    const strictRejectedScoped = await scopeCatalogToolExecutionContext(ctx, statusTool, {});
+    expect(strictRejectedScoped).toBe(ctx);
+    expect(strictRejectedScoped.credential_scope).toBeUndefined();
+    expect(getActiveAccountIdMock).toHaveBeenLastCalledWith('birch', { strict: true });
   });
 });
 

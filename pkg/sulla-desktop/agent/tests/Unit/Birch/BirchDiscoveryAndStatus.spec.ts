@@ -5,6 +5,26 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+vi.mock('electron', () => {
+  const app = { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false, on: vi.fn(), once: vi.fn() };
+  const ipcMain = { handle: vi.fn(), on: vi.fn(), removeHandler: vi.fn() };
+  const BrowserWindow = { getAllWindows: () => [] };
+  const shell = { openExternal: vi.fn() };
+  const safeStorage = { isEncryptionAvailable: () => false };
+  const session = { defaultSession: {} };
+  const webContents = { getAllWebContents: () => [] };
+  return {
+    default: { app, ipcMain, BrowserWindow, shell, safeStorage, session, webContents },
+    app,
+    ipcMain,
+    BrowserWindow,
+    shell,
+    safeStorage,
+    session,
+    webContents,
+  };
+});
+
 import toolPlacementsJson from '../../../../../../resources/tool-placements.json';
 import {
   BirchAccountResolver,
