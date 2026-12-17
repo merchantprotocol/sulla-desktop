@@ -14,6 +14,7 @@ import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { HumanWebsiteLoginAccountProjector } from './HumanWebsiteLoginAccountProjector.js';
 import { HumanWebsiteLoginPolicy } from './HumanWebsiteLoginPolicy.js';
 import { HumanWebsiteLoginResolver } from './HumanWebsiteLoginResolver.js';
+import { TwilioAccountMetadata } from './TwilioAccountMetadata.js';
 import { WebsiteLoginMetadata } from './WebsiteLoginMetadata.js';
 
 /** Reads and projects integration metadata after the account service has authenticated the caller. */
@@ -24,6 +25,7 @@ export class IntegrationAccountMetadataReader {
     private readonly humanWebsiteLoginProjector: HumanWebsiteLoginAccountProjector = new HumanWebsiteLoginAccountProjector(websiteLoginMetadata),
     private readonly humanWebsiteLoginResolver: HumanWebsiteLoginResolver = new HumanWebsiteLoginResolver(websiteLoginMetadata),
     private readonly itemAccessLevel: HumanWebsiteLoginPolicy = new HumanWebsiteLoginPolicy(),
+    private readonly twilioMetadata: TwilioAccountMetadata = new TwilioAccountMetadata(),
   ) {}
 
   async read(
@@ -88,6 +90,15 @@ export class IntegrationAccountMetadataReader {
       if (humanOwnedWebsite && item.integration_ref.startsWith('website/')) {
         return this.projectHumanLogin(item, plaintext, requestingAgentId ?? '', activeAccountId);
       }
+      if (integrationId === 'twilio') {
+        return this.twilioMetadata.projectAccount({
+          item,
+          plaintext,
+          accountId,
+          activeAccountId,
+          requestingAgentId,
+        });
+      }
       const sourceProperties = plaintext.integration?.properties ?? {};
       const accessLevel = this.accessLevelForItem(item, plaintext);
       const properties = BrokerCredentialFields.safeIntegrationMetadata(
@@ -127,6 +138,14 @@ export class IntegrationAccountMetadataReader {
       ? projectedAccounts.filter(account => account.accountId === accountFilter)
       : projectedAccounts;
     this.host.requireGeneration(generation);
+    if (integrationId === 'twilio' && requestingAgentId !== undefined) {
+      const visibleActive = this.twilioMetadata.resolveAgentActiveAccountId(configuredActive, accounts);
+      return {
+        integrationId,
+        activeAccountId: visibleActive,
+        accounts: accounts.map(account => ({ ...account, active: account.accountId === visibleActive })),
+      };
+    }
     // The active account is returned only when it is in the current projection.
     const visibleActive = typeof activeAccountId === 'string' && accounts.some(account => account.accountId === activeAccountId)
       ? activeAccountId

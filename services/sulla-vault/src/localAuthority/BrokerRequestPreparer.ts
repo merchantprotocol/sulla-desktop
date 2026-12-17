@@ -96,6 +96,9 @@ export class BrokerRequestPreparer {
   ): Promise<PreparedBrokerRequest> {
     if (timeline) timeline.measureSync('callerIdentityMs', () => this.validateBrokerRequestIdentity(input, serviceId, token));
     else this.validateBrokerRequestIdentity(input, serviceId, token);
+    if (input.ref.integrationId === 'twilio') {
+      throw new LocalVaultError('invalid_operation', 400, 'Twilio credentials must be used through the twilio.api operation.');
+    }
     const keys = this.host.requireKeys();
     input = this.withUnlockedPrincipal(input, keys.userId, serviceId);
     const generation = this.host.generation;
@@ -129,6 +132,9 @@ export class BrokerRequestPreparer {
         : await this.host.openItemText(encryptedItem, keys.userKey, { itemId: item.id, ownerId: item.collection_id ?? item.owner_user_id ?? keys.userId });
       const parsed = JSON.parse(plaintextText) as VaultItemPlaintext;
       plaintext = parsed;
+    }
+    if (plaintext.integration?.integrationId === 'twilio') {
+      throw new LocalVaultError('invalid_operation', 400, 'Twilio credentials must be used through the twilio.api operation.');
     }
     const itemPolicy = item.agent_policy ?? plaintext.agentPolicy;
     if (input.operation === 'item.http') {

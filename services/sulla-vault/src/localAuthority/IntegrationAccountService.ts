@@ -11,11 +11,13 @@ import type { BrokerClaims, BrokerIntegrationAccountImportRequest, BrokerOAuthAc
 import { isNativeOAuthIntegration } from '../oauthPolicy.js';
 import { trustedOriginsForIntegration } from '../operationPolicy.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
+import { BROKER_IDENTIFIER_PATTERN } from './LocalAuthorityLimits.js';
 import type { ItemRow } from './LocalAuthorityTypes.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { ClerkAuthority, ClerkSavedPairRejectedError } from './ClerkAuthority.js';
 import { IntegrationAccountMetadataReader } from './IntegrationAccountMetadataReader.js';
+import { TwilioCredentialFormat } from './TwilioCredentialFormat.js';
 
 /**
  * Integration accounts: safe metadata reads, the active-account choice, Desktop-imported and
@@ -66,13 +68,38 @@ export class IntegrationAccountService {
         (accountId !== undefined && (typeof accountId !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(accountId)))) {
       throw new LocalVaultError('invalid_operation', 400, 'Agent metadata reference is invalid.');
     }
-    // Agent-scoped discovery is limited to the two surfaces that authorize per agent inside
-    // Vault: Clerk's default account and website logins. Other integrations stay settings-only.
-    if (!(integrationId === 'clerk' && accountId === 'default') && integrationId !== 'website') {
-      throw new LocalVaultError('invalid_operation', 400, 'Agent metadata is available only for the Clerk default account and website logins.');
+    // Agent-scoped discovery is limited to the surfaces that authorize per agent inside
+    // Vault: Clerk's default account, Twilio accounts, and website logins. Other integrations stay settings-only.
+    if (!(integrationId === 'clerk' && accountId === 'default') && integrationId !== 'website' && integrationId !== 'twilio') {
+      throw new LocalVaultError('invalid_operation', 400, 'Agent metadata is available only for the Clerk default account, Twilio accounts, and website logins.');
+    }
+    let effectiveAccountId = accountId;
+    if (integrationId === 'twilio') {
+      const keys = this.host.requireKeys();
+      if (!claims || claims.sub !== keys.userId) {
+        throw new LocalVaultError('invalid_caller_identity', 403, 'Broker principal is not unlocked');
+      }
+      if (typeof claims.agent_id !== 'string' || !BROKER_IDENTIFIER_PATTERN.test(claims.agent_id) ||
+          typeof claims.pod_id !== 'string' || !BROKER_IDENTIFIER_PATTERN.test(claims.pod_id)) {
+        throw new LocalVaultError('invalid_caller_identity', 403, 'Broker caller identity is invalid');
+      }
+      if (claims.credential_scope !== undefined) {
+        if (typeof claims.credential_scope !== 'object' || claims.credential_scope === null || Array.isArray(claims.credential_scope) ||
+            claims.credential_scope.integration_id !== 'twilio') {
+          throw new LocalVaultError('invalid_caller_identity', 403, 'Broker credential scope does not permit Twilio metadata.');
+        }
+        const scopedAccountId = claims.credential_scope.account_id;
+        if (scopedAccountId !== undefined) {
+          if (typeof scopedAccountId !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(scopedAccountId) ||
+              (accountId !== undefined && scopedAccountId !== accountId)) {
+            throw new LocalVaultError('invalid_caller_identity', 403, 'Broker credential scope does not permit this Twilio account.');
+          }
+          effectiveAccountId = scopedAccountId;
+        }
+      }
     }
     const requestingAgentId = typeof claims?.agent_id === 'string' ? claims.agent_id : undefined;
-    return this.metadataReader.read(integrationId, accountId, requestingAgentId);
+    return this.metadataReader.read(integrationId, effectiveAccountId, requestingAgentId);
   }
 
   async setActiveIntegrationAccount(
@@ -192,10 +219,16 @@ export class IntegrationAccountService {
         keys.userKey, { itemId, ownerId: keys.userId },
       )) as VaultItemPlaintext;
       plaintext.integration ??= { integrationId, accountId, properties: {} };
+      if (integrationId === 'twilio') {
+        new TwilioCredentialFormat().validateImportValues(values, plaintext.integration.properties, input.connected !== false);
+      }
       if (clerk) previousClerkValues = plaintext.integration.properties;
       else plaintext.integration.properties = { ...plaintext.integration.properties, ...values };
       plaintext.name = label;
     } else {
+      if (integrationId === 'twilio') {
+        new TwilioCredentialFormat().validateImportValues(values, {}, input.connected !== false);
+      }
       const sites = trustedOriginsForIntegration(integrationId);
       if (['custom', 'azure-openai'].includes(integrationId) && (values.base_url || values.resource_url)) {
         try {
