@@ -116,8 +116,8 @@ afterEach(async() => {
 });
 
 describe('ConversationHistoryModel LIKE escaping and limit clamping (S8)', () => {
-  // Story: Jonathon can search conversation titles and summaries for %, _, \, quotes, SQL-like text and emoji without wildcard leaks or SQL errors
-  // Asked: 2026-12-16 · Source: ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S8)
+  // Story: Jonathon can search conversation titles and summaries for %, _, \, quotes, SQL-like text, emoji and regex chars without wildcard leaks or SQL errors
+  // Asked: 2026-12-15 · Source: CONVERSATION-SEARCH-TOOL-CALLS-BRIEF.md & ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S8)
   // Catches: unescaped %, _ or \ matching unrelated conversations, or break-it input throwing SQL errors
   it('treats %, _ and \\ literally in search() and handles break-it queries cleanly', async() => {
     await insertConversation({ id: 'c-pct', title: '100% done', summary: 'shipped 50% early' });
@@ -127,29 +127,31 @@ describe('ConversationHistoryModel LIKE escaping and limit clamping (S8)', () =>
     await insertConversation({ id: 'c-slash', title: 'C:\\temp\\build', summary: 'win\\path' });
     await insertConversation({ id: 'c-noslash', title: 'C:tempbuild', summary: 'winpath' });
     await insertConversation({ id: 'c-special', title: 'say "hello" it\'s 😀', summary: 'emoji summary' });
+    await insertConversation({ id: 'c-regex', title: 'pattern a[b(c*+?.^$|\\ end', summary: 'regex chars' });
     await insertConversation({ id: 'c-plain', title: 'ordinary planning thread', summary: 'nothing special' });
 
     expect((await ConversationHistoryModel.search('%')).map(r => r.id)).toEqual(['c-pct']);
     expect((await ConversationHistoryModel.search('100%')).map(r => r.id)).toEqual(['c-pct']);
     expect((await ConversationHistoryModel.search('_')).map(r => r.id)).toEqual(['c-under']);
     expect((await ConversationHistoryModel.search('foo_bar')).map(r => r.id)).toEqual(['c-under']);
-    expect((await ConversationHistoryModel.search('\\')).map(r => r.id)).toEqual(['c-slash']);
+    expect((await ConversationHistoryModel.search('\\')).map(r => r.id).sort()).toEqual(['c-regex', 'c-slash']);
     expect((await ConversationHistoryModel.search('C:\\temp')).map(r => r.id)).toEqual(['c-slash']);
     expect((await ConversationHistoryModel.search('"hello"')).map(r => r.id)).toEqual(['c-special']);
     expect((await ConversationHistoryModel.search("it's")).map(r => r.id)).toEqual(['c-special']);
     expect((await ConversationHistoryModel.search('😀')).map(r => r.id)).toEqual(['c-special']);
+    expect((await ConversationHistoryModel.search('a[b(c*+?.^$|\\')).map(r => r.id)).toEqual(['c-regex']);
 
-    for (const query of ['', 'a', 'x'.repeat(700), "'; DROP TABLE conversation_history; --"]) {
+    for (const query of ['', 'a', 'x'.repeat(700), "'; DROP TABLE conversation_history; --", '[unterminated(']) {
       const rows = await ConversationHistoryModel.search(query);
       expect(Array.isArray(rows)).toBe(true);
     }
 
     const total = (await dbState.db!.query<{ n: number }>('SELECT count(*)::int AS n FROM conversation_history')).rows[0].n;
-    expect(total).toBe(8);
+    expect(total).toBe(9);
   });
 
   // Story: Jonathon can search History views (active, archived, deleted) for literal %, _ and \ across title, summary and preview without wildcard matches
-  // Asked: 2026-12-16 · Source: ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S8)
+  // Asked: 2026-12-15 · Source: CONVERSATION-SEARCH-TOOL-CALLS-BRIEF.md & ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S8)
   // Catches: searchView() omitting ESCAPE '\\' and matching unrelated active, archived or deleted rows
   it('treats %, _ and \\ literally in searchView() across title, summary and last_message_preview', async() => {
     await insertConversation({ id: 'v-pct', title: 'plain', lastMessagePreview: 'progress 99%' });
@@ -164,7 +166,7 @@ describe('ConversationHistoryModel LIKE escaping and limit clamping (S8)', () =>
   });
 
   // Story: ConversationHistoryModel.search() honors an explicit limit and clamps it to [1, 100] while preserving default 100
-  // Asked: 2026-12-16 · Source: ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S8)
+  // Asked: 2026-12-15 · Source: CONVERSATION-SEARCH-TOOL-CALLS-BRIEF.md & ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S8)
   // Catches: search() ignoring caller limit or rejecting out-of-range/zero limit inputs
   it('honors explicit limit and clamps to [1, 100] with default 100', async() => {
     for (let i = 1; i <= 12; i++) {
@@ -185,7 +187,7 @@ describe('ConversationHistoryModel LIKE escaping and limit clamping (S8)', () =>
 
 describe('browser/search_conversations break-it queries, 500-char cap and limit (S8)', () => {
   // Story: Calling browser/search_conversations with break-it queries never errors, escapes wildcards literally, and caps 500+ char queries cleanly
-  // Asked: 2026-12-16 · Source: ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S8)
+  // Asked: 2026-12-15 · Source: CONVERSATION-SEARCH-TOOL-CALLS-BRIEF.md & ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S8)
   // Catches: wildcard queries matching unrelated titles, unnormalized 500+ char queries failing or bypassing parser cap, or break-it input crashing search_conversations
   it('handles all break-it queries cleanly without wildcard leaks and caps 500+ char queries', async() => {
     const longPrefix = 'q'.repeat(500);
@@ -193,6 +195,7 @@ describe('browser/search_conversations break-it queries, 500-char cap and limit 
     await insertConversation({ id: 'b-under', title: 'deploy_script run' });
     await insertConversation({ id: 'b-slash', title: 'D:\\repo\\app' });
     await insertConversation({ id: 'b-special', title: 'quoted "ok" it\'s 😀' });
+    await insertConversation({ id: 'b-regex', title: 'regex a[b(c*+?.^$|\\ literal' });
     await insertConversation({ id: 'b-long', title: `${ longPrefix } tail` });
     await insertConversation({ id: 'b-plain', title: 'Unrelated Alpha Thread' });
 
@@ -227,8 +230,8 @@ describe('browser/search_conversations break-it queries, 500-char cap and limit 
     expect(overlong.responseString).toContain('id=b-long');
     expect(overlong.responseString).toMatch(/500 characters/i);
 
-    // Other break-it queries (1 char, quotes, apostrophe, SQL-looking text, emoji) never throw.
-    for (const query of ['a', '"ok"', "it's", "'; DROP TABLE conversation_history; --", '😀']) {
+    // Other break-it queries (1 char, quotes, apostrophe, SQL-looking text, emoji, regex chars) never throw.
+    for (const query of ['a', '"ok"', "it's", "'; DROP TABLE conversation_history; --", '😀', 'a[b(c*+?.^$|\\', '[unterminated(']) {
       const response = await (worker as any)._validatedCall({ action: 'search', query });
       expect(response.successBoolean).toBe(true);
     }
@@ -237,10 +240,12 @@ describe('browser/search_conversations break-it queries, 500-char cap and limit 
     expect(quoted.responseString).toContain('id=b-special');
     const emoji = await (worker as any)._validatedCall({ action: 'search', query: '😀' });
     expect(emoji.responseString).toContain('id=b-special');
+    const regexHit = await (worker as any)._validatedCall({ action: 'search', query: 'a[b(c*+?.^$|\\' });
+    expect(regexHit.responseString).toContain('id=b-regex');
   });
 
   // Story: Calling browser/search_conversations honors explicit limit (default 10, max 50) and keeps exclusions out of title hits without under-filling
-  // Asked: 2026-12-16 · Source: ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S8)
+  // Asked: 2026-12-15 · Source: CONVERSATION-SEARCH-TOOL-CALLS-BRIEF.md & ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S8)
   // Catches: search_conversations returning up to 100 title rows despite limit, or losing slots when excluded conversations are filtered out
   it('enforces limit (default 10, explicit N, max 50) and honors excludeConversationIds on title hits', async() => {
     for (let i = 1; i <= 55; i++) {

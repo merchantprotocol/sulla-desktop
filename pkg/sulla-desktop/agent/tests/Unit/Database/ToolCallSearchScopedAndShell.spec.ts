@@ -3,13 +3,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-// Epic A ("Conversation search finds tool calls"), acceptance stories S11 and S12:
-// - S11: tool filter + shell `sulla <tool>` across run_command/Bash/command_execution/exec,
-//   negative false-positive rejection, prefix matching, failedOnly, and regex metacharacters.
+// Epic A ("Conversation search finds tool calls"), acceptance stories S11 and S12
+// plus #4084 review-fix regression coverage (MF1, MF2, SF1-SF5, N4):
+// - S11: tool filter + shell `sulla <tool>` across run_command/Bash/command_execution/exec/shell_command,
+//   multi-segment MCP prefixes (SF1), explicit /usr/local/bin/sulla paths (SF2),
+//   shell control prefixes if|while|until|!|{ (N4), JSONB scalar/array/stringified/double-encoded/malformed/null/primitive/empty-array
+//   extractShellCommandFromJsonb() (MF1), negative false-positive rejection, failedOnly, and regex metacharacters.
 // - S12: index-aligned scoped transcript scans (threadIds, jobId, agent, combined),
-//   wallet seal (S7) and exclusions (S13) under scoped scans, exhausted cursors (key === null),
-//   short-term and indexed message queries, migration 0201 up/down/idempotency/repair,
-//   and EXPLAIN query-plan proof against real Postgres (SULLA_TEST_DATABASE_URL in CI).
+//   wallet seal (S7) and exclusions (S13) under scoped scans, scopedTwoLegScan() materialized Leg 1 floor bound +
+//   sparse agent fallback + contiguous keyset pagination (MF2), jobId Leg 2 disjointness (SF3),
+//   pre-LIMIT 200 taskThreadExclusions (SF4), exhausted cursors (key === null), short-term and indexed message queries,
+//   migration 0201 up/down/idempotency/repair + INCLUDE (thread_id) (SF5),
+//   and real-Postgres EXPLAIN query-plan proof including Leg 2 floor Index Cond pushdown.
 
 import { randomUUID } from 'node:crypto';
 
@@ -286,11 +291,11 @@ beforeEach(async() => {
   tick = 0;
 });
 
-describe('S11: tool filter with shell sulla <tool>, negative cases and regex metacharacters', () => {
-  // Story: Jonathon can filter by tool name (exact or prefix, with or without failedOnly and empty query) and find shell invocations across Antigravity run_command, Claude Bash, Codex command_execution (string or array) and exec without false positives
-  // Asked: 2026-12-16 · Source: ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S11)
-  // Catches: run_command/CommandLine or array command_execution being missed, grep/rg/echo/partial-prefix false positives leaking in, or failedOnly dropping shell failures
-  it('matches command-position sulla <tool> across run_command, Bash, Codex string/array and exec while rejecting false positives', async() => {
+describe('S11: tool filter with shell sulla <tool>, #4084 MF1/SF1/SF2/N4, negative cases and regex metacharacters', () => {
+  // Story: Jonathon can filter by tool name (exact, prefix, or multi-segment MCP prefix, with or without failedOnly and empty query) and find shell invocations across Antigravity run_command, Claude Bash, Codex command_execution (string or array), exec and shell_command, including explicit /usr/local/bin/sulla paths and shell control prefixes, without false positives
+  // Asked: 2026-12-15 · Source: CONVERSATION-SEARCH-TOOL-CALLS-BRIEF.md & ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S11; #4084 SF1, SF2, N4)
+  // Catches: run_command/CommandLine, array command_execution, multi-segment MCP prefix, explicit sulla binary path, or shell control keywords (if/while/until/!/{) being missed, grep/rg/echo/partial-prefix false positives leaking in, or failedOnly dropping shell failures
+  it('matches command-position sulla <tool> across providers, explicit paths, control prefixes and MCP prefixes while rejecting false positives', async() => {
     // Positive invocations of sulla github/git_push in command position
     await insertToolCall('t-agy-ok', {
       id: 'agy-ok', name: 'run_command',
@@ -328,6 +333,45 @@ describe('S11: tool filter with shell sulla <tool>, negative cases and regex met
       result: { success: true, output: 'ok' }, at: at(10, 7),
     });
 
+    // SF2: explicit binary path (/usr/local/bin/sulla and env-prefixed absolute path)
+    await insertToolCall('t-abs-path', {
+      id: 'abs-path', name: 'run_command',
+      args: { CommandLine: "/usr/local/bin/sulla github/git_push '{}'" },
+      result: { success: true, output: 'ok' }, at: at(10, 7, 10),
+    });
+    await insertToolCall('t-abs-path-env', {
+      id: 'abs-path-env', name: 'exec',
+      args: { command: "CI=1 /opt/sulla/bin/sulla github/git_push '{}'" },
+      result: { success: false, error: 'rejected' }, at: at(10, 7, 20),
+    });
+
+    // N4: shell control prefixes (if, while, until, !, {)
+    await insertToolCall('t-ctrl-if', {
+      id: 'ctrl-if', name: 'run_command',
+      args: { CommandLine: "if sulla github/git_push '{}'; then echo ok; fi" },
+      result: { success: true }, at: at(10, 7, 30),
+    });
+    await insertToolCall('t-ctrl-while', {
+      id: 'ctrl-while', name: 'exec',
+      args: { command: "while sulla github/git_push '{}'; do break; done" },
+      result: { success: true }, at: at(10, 7, 35),
+    });
+    await insertToolCall('t-ctrl-until', {
+      id: 'ctrl-until', name: 'exec',
+      args: { command: "until sulla github/git_push '{}'; do sleep 1; done" },
+      result: { success: true }, at: at(10, 7, 40),
+    });
+    await insertToolCall('t-ctrl-bang', {
+      id: 'ctrl-bang', name: 'run_command',
+      args: { CommandLine: "! sulla github/git_push '{}'" },
+      result: { success: false, error: 'negated' }, at: at(10, 7, 45),
+    });
+    await insertToolCall('t-ctrl-brace', {
+      id: 'ctrl-brace', name: 'run_command',
+      args: { CommandLine: "{ sulla github/git_push '{}'; }" },
+      result: { success: true }, at: at(10, 7, 50),
+    });
+
     // Another github/ tool (must match prefix 'github/', must NOT match exact 'github/git_push')
     await insertToolCall('t-prefix-pr', {
       id: 'prefix-pr', name: 'run_command',
@@ -339,6 +383,28 @@ describe('S11: tool filter with shell sulla <tool>, negative cases and regex met
       id: 'partial-extra', name: 'run_command',
       args: { CommandLine: "sulla github/git_push_extra '{}'" },
       result: { success: true }, at: at(10, 9),
+    });
+
+    // SF1: multi-segment MCP prefix ('acct-1/' matching 'sulla acct-1/mcp/create_issue' and deeper segments)
+    await insertToolCall('t-mcp-ok', {
+      id: 'mcp-ok', name: 'run_command',
+      args: { CommandLine: "sulla acct-1/mcp/create_issue '{\"title\":\"bug\"}'" },
+      result: { success: true }, at: at(10, 9, 10),
+    });
+    await insertToolCall('t-mcp-fail', {
+      id: 'mcp-fail', name: 'exec',
+      args: { command: "/usr/local/bin/sulla acct-1/mcp/create_issue '{\"title\":\"fail\"}'" },
+      result: { success: false, error: 'rate limited' }, at: at(10, 9, 20),
+    });
+    await insertToolCall('t-mcp-other-acct', {
+      id: 'mcp-other-acct', name: 'run_command',
+      args: { CommandLine: "sulla acct-10/mcp/create_issue '{}'" },
+      result: { success: true }, at: at(10, 9, 30),
+    });
+    await insertToolCall('t-mcp-fp-echo', {
+      id: 'mcp-fp-echo', name: 'exec',
+      args: { command: 'echo "sulla acct-1/mcp/create_issue"' },
+      result: { success: true }, at: at(10, 9, 40),
     });
 
     // Negative false positives (must NOT match either 'github/git_push' or 'github/')
@@ -362,6 +428,16 @@ describe('S11: tool filter with shell sulla <tool>, negative cases and regex met
       args: { command: "sh -lc \"echo 'sulla github/git_push'\"" },
       result: { success: true }, at: at(10, 13),
     });
+    await insertToolCall('t-fp-echo-path', {
+      id: 'fp-echo-path', name: 'exec',
+      args: { command: 'echo /usr/local/bin/sulla github/git_push' },
+      result: { success: true }, at: at(10, 13, 30),
+    });
+    await insertToolCall('t-fp-rel-path', {
+      id: 'fp-rel-path', name: 'exec',
+      args: { command: "foo/sulla github/git_push '{}'" },
+      result: { success: true }, at: at(10, 13, 45),
+    });
     await insertToolCall('t-fp-other-ns', {
       id: 'fp-other-ns', name: 'run_command',
       args: { CommandLine: "sulla memory/episodic_recall '{\"query\":\"github/git_push\"}'" },
@@ -373,23 +449,143 @@ describe('S11: tool filter with shell sulla <tool>, negative cases and regex met
       result: { success: true }, at: at(10, 15),
     });
 
+    const expectedExact = [
+      'abs-path', 'abs-path-env', 'agy-fail', 'agy-ok', 'cmd-field', 'codex-arr', 'codex-str',
+      'ctrl-bang', 'ctrl-brace', 'ctrl-if', 'ctrl-until', 'ctrl-while', 'exec-env', 'toolu_push',
+    ];
     const exact = await runSearch({ tool: 'github/git_push', limit: 50 });
-    expect(exact.calls.map(c => c.callId).sort()).toEqual([
-      'agy-fail', 'agy-ok', 'cmd-field', 'codex-arr', 'codex-str', 'exec-env', 'toolu_push',
-    ]);
+    expect(exact.calls.map(c => c.callId).sort()).toEqual(expectedExact);
 
     const exactFailed = await runSearch({ tool: 'github/git_push', failedOnly: true, limit: 50 });
-    expect(exactFailed.calls.map(c => c.callId).sort()).toEqual(['agy-fail', 'codex-arr', 'toolu_push']);
+    expect(exactFailed.calls.map(c => c.callId).sort()).toEqual([
+      'abs-path-env', 'agy-fail', 'codex-arr', 'ctrl-bang', 'toolu_push',
+    ]);
     expect(exactFailed.calls.every(c => c.outcome === 'failed')).toBe(true);
 
     const prefix = await runSearch({ tool: 'github/', limit: 50 });
     expect(prefix.calls.map(c => c.callId).sort()).toEqual([
-      'agy-fail', 'agy-ok', 'cmd-field', 'codex-arr', 'codex-str', 'exec-env', 'partial-extra', 'prefix-pr', 'toolu_push',
+      ...expectedExact, 'partial-extra', 'prefix-pr',
+    ].sort());
+
+    const mcpPrefix = await runSearch({ tool: 'acct-1/', limit: 50 });
+    expect(mcpPrefix.calls.map(c => c.callId).sort()).toEqual(['mcp-fail', 'mcp-ok']);
+
+    const mcpPrefixFailed = await runSearch({ tool: 'acct-1/', failedOnly: true, limit: 50 });
+    expect(mcpPrefixFailed.calls.map(c => c.callId)).toEqual(['mcp-fail']);
+    expect(mcpPrefixFailed.calls[0].outcome).toBe('failed');
+  });
+
+  // Story: Tool filtering extracts shell commands safely across every JSONB arg shape (scalar, array, stringified JSON, double-encoded string, malformed JSON, null, primitives, empty arrays) with zero SQL cast errors
+  // Asked: 2026-12-15 · Source: CONVERSATION-SEARCH-TOOL-CALLS-BRIEF.md & ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S11; #4084 MF1)
+  // Catches: Postgres SQLSTATE 22P02 / invalid JSONB cast or operator errors when transcript or chat shell tool args are non-object JSONB values or malformed strings
+  it('extracts shell commands across scalar, array, stringified-JSON, double-encoded, malformed, null, primitive and empty-array JSONB args with zero SQL errors', async() => {
+    // Positive shapes that MUST extract and match `github/git_push`
+    await insertToolCall('t-mf1-str', {
+      id: 'mf1-plain-str', name: 'exec',
+      args: "sulla github/git_push '{}'",
+      result: { success: true }, at: at(11, 1),
+    });
+    await insertToolCall('t-mf1-arr', {
+      id: 'mf1-top-arr', name: 'exec',
+      args: ['/bin/bash', '-lc', "sulla github/git_push '{}'"],
+      result: { success: false, error: 'boom' }, at: at(11, 2),
+    });
+    await insertToolCall('t-mf1-str-obj', {
+      id: 'mf1-str-obj', name: 'run_command',
+      args: JSON.stringify({ CommandLine: "sulla github/git_push '{}'" }),
+      result: { success: true }, at: at(11, 3),
+    });
+    await insertToolCall('t-mf1-str-obj-arr', {
+      id: 'mf1-str-obj-arr', name: 'exec',
+      args: JSON.stringify({ command: ['/bin/sh', '-c', "sulla github/git_push '{}'"] }),
+      result: { success: true }, at: at(11, 4),
+    });
+    await insertToolCall('t-mf1-str-arr', {
+      id: 'mf1-str-arr', name: 'exec',
+      args: JSON.stringify(['/bin/bash', '-lc', "sulla github/git_push '{}'"]),
+      result: { success: true }, at: at(11, 5),
+    });
+    await insertToolCall('t-mf1-dbl', {
+      id: 'mf1-double-encoded', name: 'exec',
+      args: JSON.stringify("sulla github/git_push '{}'"),
+      result: { success: true }, at: at(11, 6),
+    });
+
+    // Chat-store tool row with OpenAI-style stringified JSON function.arguments
+    await db.query(
+      `INSERT INTO conversation_history (id, thread_id, type, title, last_active_at)
+       VALUES ('conv-mf1-chat', 'thread-mf1-chat', 'chat', 'Chat stringified args', $1)`,
+      [at(11, 7)],
+    );
+    await db.query(
+      `INSERT INTO conversation_messages (id, conversation_id, role, content, tool_calls, tool_call_id, tool_name, tool_result, created_at)
+       VALUES ('cm-mf1-1', 'conv-mf1-chat', 'tool', 'pushed', $1::jsonb, 'mf1-chat-str-obj', 'run_command', '{"success":true}'::jsonb, $2)`,
+      [
+        JSON.stringify([{ id: 'mf1-chat-str-obj', function: { arguments: JSON.stringify({ CommandLine: "sulla github/git_push '{}'" }) } }]),
+        at(11, 7),
+      ],
+    );
+
+    // Non-matching / hostile JSONB shapes that MUST NOT raise SQL errors or falsely match
+    await insertToolCall('t-mf1-malformed', {
+      id: 'mf1-malformed', name: 'run_command',
+      args: '{"CommandLine": "unclosed echo sulla github/git_push',
+      result: { success: true }, at: at(11, 8),
+    });
+    await insertToolCall('t-mf1-null', {
+      id: 'mf1-null', name: 'exec',
+      args: null,
+      result: { success: true }, at: at(11, 9),
+    });
+    await insertTranscript({
+      thread: 't-mf1-missing',
+      type:   'tool_call',
+      at:     at(11, 10),
+      event:  { type: 'tool_call', toolName: 'exec', toolCallId: 'mf1-missing-args', result: { success: true } },
+    });
+    await insertToolCall('t-mf1-num', {
+      id: 'mf1-num', name: 'exec',
+      args: 42,
+      result: { success: true }, at: at(11, 11),
+    });
+    await insertToolCall('t-mf1-bool', {
+      id: 'mf1-bool', name: 'exec',
+      args: true,
+      result: { success: true }, at: at(11, 12),
+    });
+    await insertToolCall('t-mf1-empty-arr', {
+      id: 'mf1-empty-arr', name: 'exec',
+      args: [],
+      result: { success: true }, at: at(11, 13),
+    });
+    await insertToolCall('t-mf1-obj-empty-arr', {
+      id: 'mf1-obj-empty-arr', name: 'exec',
+      args: { command: [] },
+      result: { success: true }, at: at(11, 14),
+    });
+    await insertToolCall('t-mf1-str-obj-fp', {
+      id: 'mf1-str-obj-fp', name: 'run_command',
+      args: JSON.stringify({ CommandLine: 'echo "sulla github/git_push"' }),
+      result: { success: true }, at: at(11, 15),
+    });
+
+    const outcome = await createService().searchInput({ tool: 'github/git_push', limit: 50 });
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.result.notes).toEqual([]);
+    expect(outcome.result.calls.map(c => c.callId).sort()).toEqual([
+      'mf1-chat-str-obj',
+      'mf1-double-encoded',
+      'mf1-plain-str',
+      'mf1-str-arr',
+      'mf1-str-obj',
+      'mf1-str-obj-arr',
+      'mf1-top-arr',
     ]);
   });
 
   // Story: Passing regex metacharacters in the tool filter never triggers Postgres SQLSTATE 2201B and matches literally
-  // Asked: 2026-12-16 · Source: ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S11)
+  // Asked: 2026-12-15 · Source: CONVERSATION-SEARCH-TOOL-CALLS-BRIEF.md & ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S11)
   // Catches: unescaped regex metacharacters crashing ~* with invalid regular expression (SQLSTATE 2201B)
   it('handles regex metacharacters in tool filter without Postgres 2201B errors', async() => {
     const weirdTool = 'a[b(c*+?.^$|\\';
@@ -414,9 +610,9 @@ describe('S11: tool filter with shell sulla <tool>, negative cases and regex met
   });
 });
 
-describe('S12: scoped scans, wallet seal, exclusions, exhausted cursors and message queries', () => {
+describe('S12: scoped scans, #4084 MF2/SF3/SF4, wallet seal, exclusions, exhausted cursors and message queries', () => {
   // Story: Scoped jobId, agent, conversationId and combined filters return only in-scope calls and messages while preserving S7 wallet seal and S13 exclusions
-  // Asked: 2026-12-16 · Source: ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S12 + S7 + S13)
+  // Asked: 2026-12-15 · Source: CONVERSATION-SEARCH-TOOL-CALLS-BRIEF.md & ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S12 + S7 + S13)
   // Catches: scoped LATERAL/UNION ALL scans returning out-of-scope rows, duplicating rows matched by both column and task thread, or bypassing wallet seal / exclusions
   it('scopes jobId, agent, conversationId and combined filters cleanly while keeping S7 wallet seal and S13 exclusions intact', async() => {
     await db.query(`INSERT INTO conversation_history (id, thread_id, type, title, agent_id) VALUES
@@ -431,7 +627,7 @@ describe('S12: scoped scans, wallet seal, exclusions, exhausted cursors and mess
       ('job-beta', 0, 'thread-beta-0', 'sonnet-worker', 'Beta worker'),
       ('job-excl-child', 0, 'thread-excl-worker', 'codex-sol-worker', 'Excluded child')`);
 
-    // Matches both job_id='job-alpha' AND task thread 'thread-alpha-0' -> must be deduplicated by DISTINCT ON (id)
+    // Matches both job_id='job-alpha' AND task thread 'thread-alpha-0' -> must be emitted once via Leg 2 disjointness
     await insertToolCall('thread-alpha-0', {
       id: 'alpha-both', args: { command: 'scope-marker alpha-both' }, result: { success: true },
       at: at(10, 12), job: 'job-alpha', agent: 'codex-sol-worker',
@@ -508,8 +704,133 @@ describe('S12: scoped scans, wallet seal, exclusions, exhausted cursors and mess
     expect(combined.conversations.map(c => c.thread.threadId)).toEqual(['thread-alpha-0']);
   });
 
+  // Story: Scoped two-leg scans bound Leg 2 by Leg 1's materialized floor, fall back to -infinity for sparse agents (< limit), keep jobId Leg 2 disjoint without DISTINCT ON, and paginate contiguously with zero overlap or dropped rows
+  // Asked: 2026-12-15 · Source: CONVERSATION-SEARCH-TOOL-CALLS-BRIEF.md & ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S12; #4084 MF2, SF3)
+  // Catches: floor bound dropping older legacy rows on later pages or sparse agents, Leg 2 duplicating stamped rows after DISTINCT ON removal, or keyset pagination overlapping/skipping rows
+  it('paginates scopedTwoLegScan contiguously across floor bounds, sparse agents (< limit), and disjoint jobId legs with zero overlap or duplication', async() => {
+    const repo = createRepository();
+
+    // --- 1. Agent scope (MF2): interleaved stamped + legacy rows across multiple keyset pages ---
+    await db.query(`INSERT INTO agent_job_tasks (job_id, task_index, thread_id, agent_id, label) VALUES
+      ('job-pag-1', 0, 't-pag-task-a', 'agent-pag', 'Pag task A'),
+      ('job-pag-2', 0, 't-pag-task-b', 'agent-pag', 'Pag task B')`);
+
+    const expectedAgentOrder = [
+      { id: 'ag-10', thread: 't-pag-task-a', at: at(10, 10), agent: 'agent-pag' },  // stamped ON task thread (must not duplicate!)
+      { id: 'ag-09', thread: 't-pag-task-a', at: at(10, 9),  agent: null },          // legacy above page 1 floor
+      { id: 'ag-08', thread: 't-pag-direct', at: at(10, 8),  agent: 'agent-pag' },  // stamped
+      { id: 'ag-07', thread: 't-pag-direct', at: at(10, 7),  agent: 'agent-pag' },  // stamped (page 1 Leg 1 floor when chunkRows=3)
+      { id: 'ag-06', thread: 't-pag-task-b', at: at(10, 6),  agent: null },          // legacy below page 1 floor -> must surface on page 2
+      { id: 'ag-05', thread: 't-pag-direct', at: at(10, 5),  agent: 'agent-pag' },  // stamped
+      { id: 'ag-04', thread: 't-pag-task-b', at: at(10, 4),  agent: null },          // legacy
+      { id: 'ag-03', thread: 't-pag-direct', at: at(10, 3),  agent: 'agent-pag' },  // stamped
+      { id: 'ag-02', thread: 't-pag-task-a', at: at(10, 2),  agent: null },          // legacy oldest
+      { id: 'ag-01', thread: 't-pag-direct', at: at(10, 1),  agent: 'agent-pag' },  // stamped oldest
+    ];
+    for (const row of expectedAgentOrder) {
+      await insertToolCall(row.thread, { id: row.id, args: { command: `echo ${ row.id }` }, result: { success: true }, at: row.at, agent: row.agent });
+    }
+
+    const collectAllPages = async(scope: ToolCallSearchScope, chunkRows: number) => {
+      const seenCallIds: string[] = [];
+      const seenRowIds = new Set<string>();
+      let cursor: ToolCallScanCursor | undefined;
+      let pages = 0;
+      for (;;) {
+        const page = await repo.searchTranscriptCalls(scope, { cursor, chunkRows });
+        pages += 1;
+        for (const r of page.rows) {
+          expect(seenRowIds.has(r.rowId), `duplicate rowId ${ r.rowId } (${ r.callId }) across pages`).toBe(false);
+          seenRowIds.add(r.rowId);
+          seenCallIds.push(r.callId ?? '');
+        }
+        if (page.exhausted || pages > 20) break;
+        cursor = page.next;
+      }
+      return { seenCallIds, pages };
+    };
+
+    const agentWalk = await collectAllPages({ terms: [], agent: 'agent-pag' }, 3);
+    expect(agentWalk.pages).toBeGreaterThanOrEqual(3);
+    expect(agentWalk.seenCallIds).toEqual(expectedAgentOrder.map(r => r.id));
+
+    // --- 2. Sparse agent (< limit) fallback (MF2): 1 stamped row + 2 older legacy rows must all return on page 1 ---
+    await db.query(`INSERT INTO agent_job_tasks (job_id, task_index, thread_id, agent_id, label)
+      VALUES ('job-sparse', 0, 't-sparse-task', 'agent-sparse', 'Sparse task')`);
+    await insertToolCall('t-sparse-direct', { id: 'sp-3', args: { command: 'echo sp-3' }, result: { success: true }, at: at(11, 10), agent: 'agent-sparse' });
+    await insertToolCall('t-sparse-task', { id: 'sp-2', args: { command: 'echo sp-2' }, result: { success: true }, at: at(11, 5), agent: null });
+    await insertToolCall('t-sparse-task', { id: 'sp-1', args: { command: 'echo sp-1' }, result: { success: true }, at: at(11, 2), agent: null });
+
+    const sparsePage = await repo.searchTranscriptCalls({ terms: [], agent: 'agent-sparse' }, { chunkRows: 5 });
+    expect(sparsePage.rows.map(r => r.callId)).toEqual(['sp-3', 'sp-2', 'sp-1']);
+    expect(sparsePage.exhausted).toBe(true);
+
+    // --- 3. jobId Leg 2 disjointness (job_id IS NULL OR job_id <> $job) + floor bound + pagination (SF3) ---
+    await db.query(`INSERT INTO agent_job_tasks (job_id, task_index, thread_id, agent_id, label)
+      VALUES ('job-disjoint', 0, 't-jd-0', 'agent-jd', 'Disjoint task')`);
+    const expectedJobOrder = [
+      { id: 'jd-6', at: at(12, 6), job: 'job-disjoint' }, // stamped ON task thread (Leg 1 only)
+      { id: 'jd-5', at: at(12, 5), job: null },           // legacy above page 1 floor (Leg 2)
+      { id: 'jd-4', at: at(12, 4), job: 'job-disjoint' }, // stamped ON task thread (Leg 1 floor for chunkRows=2)
+      { id: 'jd-3', at: at(12, 3), job: 'job-other' },    // shared task thread with different job_id (Leg 2 disjoint)
+      { id: 'jd-2', at: at(12, 2), job: 'job-disjoint' }, // stamped ON task thread (Leg 1)
+      { id: 'jd-1', at: at(12, 1), job: null },           // legacy below page 1 floor (Leg 2 on later page)
+    ];
+    for (const row of expectedJobOrder) {
+      await insertToolCall('t-jd-0', { id: row.id, args: { command: `echo ${ row.id }` }, result: { success: true }, at: row.at, job: row.job });
+    }
+
+    const jobWalk = await collectAllPages({ terms: [], jobId: 'job-disjoint' }, 2);
+    expect(jobWalk.pages).toBeGreaterThanOrEqual(3);
+    expect(jobWalk.seenCallIds).toEqual(expectedJobOrder.map(r => r.id));
+  });
+
+  // Story: Excluding threads or jobs on an agent-scoped search filters agent_job_tasks BEFORE the 200-thread cap so older non-excluded task threads are still found
+  // Asked: 2026-12-15 · Source: CONVERSATION-SEARCH-TOOL-CALLS-BRIEF.md & ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S12; #4084 SF4)
+  // Catches: 200+ excluded task threads consuming the AGENT_TASK_THREAD_CAP (200) slots and hiding surviving non-excluded legacy task threads
+  it('applies excludeThreadIds and excludeJobIds to agent_job_tasks before LIMIT 200 (SF4)', async() => {
+    const excludedJobs: string[] = [];
+    const excludedThreads: string[] = [];
+    for (let i = 1; i <= 201; i += 1) {
+      const padded = String(i).padStart(4, '0');
+      excludedJobs.push(`job-sf4-9${ padded }`);
+      excludedThreads.push(`t-sf4-excl-${ padded }`);
+    }
+
+    await db.query(
+      `INSERT INTO agent_job_tasks (job_id, task_index, thread_id, agent_id, label)
+       SELECT j, 0, t, 'agent-sf4', 'Excluded newer task'
+       FROM unnest($1::text[], $2::text[]) AS u(j, t)`,
+      [excludedJobs, excludedThreads],
+    );
+    await db.query(
+      `INSERT INTO agent_job_tasks (job_id, task_index, thread_id, agent_id, label)
+       VALUES ('job-sf4-0001', 0, 't-sf4-keep', 'agent-sf4', 'Surviving older task')`,
+    );
+
+    await insertToolCall('t-sf4-excl-0001', {
+      id: 'sf4-excl-call', args: { command: 'echo excluded' }, result: { success: true }, at: at(10, 12), agent: null,
+    });
+    await insertToolCall('t-sf4-keep', {
+      id: 'sf4-keep-call', args: { command: 'echo surviving' }, result: { success: true }, at: at(10, 6), agent: null,
+    });
+
+    const repo = createRepository();
+    const byExcludedThreads = await repo.searchTranscriptCalls(
+      { terms: [], agent: 'agent-sf4', excludeThreadIds: excludedThreads },
+      { chunkRows: 50 },
+    );
+    expect(byExcludedThreads.rows.map(r => r.callId)).toEqual(['sf4-keep-call']);
+
+    const byExcludedJobs = await repo.searchTranscriptCalls(
+      { terms: [], agent: 'agent-sf4', excludeJobIds: excludedJobs },
+      { chunkRows: 50 },
+    );
+    expect(byExcludedJobs.rows.map(r => r.callId)).toEqual(['sf4-keep-call']);
+  });
+
   // Story: Exhausted transcript scan cursors (key === null) and short-term vs indexed message searches execute with zero bind-parameter errors
-  // Asked: 2026-12-16 · Source: ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S12)
+  // Asked: 2026-12-15 · Source: CONVERSATION-SEARCH-TOOL-CALLS-BRIEF.md & ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S12)
   // Catches: WHERE FALSE emitting unused bind parameters, or unconditional chatScanRows parameter binding failing on short-term/stop-word message searches
   it('handles exhausted cursors (key === null) and both short-term and indexed message queries with zero bind errors', async() => {
     await db.query(`INSERT INTO conversation_history (id, thread_id, type, title, agent_id) VALUES ('conv-m', 'thread-m', 'chat', 'Msg chat', 'worker-m')`);
@@ -558,11 +879,13 @@ describe('S12: scoped scans, wallet seal, exclusions, exhausted cursors and mess
   });
 });
 
-describe('S12: migration 0201 lifecycle and real-Postgres EXPLAIN query plans', () => {
-  // Story: Migration 0201 is registered non-transactionally, applies and rolls back cleanly without touching data, repairs invalid remnants and releases its advisory lock on error
-  // Asked: 2026-12-16 · Source: ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S12)
-  // Catches: migration 0201 wrapped in a transaction, broken CONCURRENTLY DDL, non-idempotent up/down, or leaked advisory locks
-  it('registers migration 0201 as non-transactional and applies, reverses, repairs and unlocks cleanly', async() => {
+describe('S12: migration 0201 lifecycle (SF5) and real-Postgres EXPLAIN query plans', () => {
+  // Story: Migration 0201 is registered non-transactionally with unique ledger name, includes thread_id on idx_agent_job_tasks_agent_job (SF5), applies and rolls back cleanly without touching data, repairs invalid remnants and releases its advisory lock on error
+  // Asked: 2026-12-15 · Source: CONVERSATION-SEARCH-TOOL-CALLS-BRIEF.md & ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S12; #4084 SF5)
+  // Catches: migration 0201 wrapped in a transaction, duplicate migration names, missing INCLUDE (thread_id) covering column, broken CONCURRENTLY DDL, non-idempotent up/down, or leaked advisory locks
+  it('registers migration 0201 uniquely and non-transactionally, includes thread_id on idx_agent_job_tasks_agent_job, and applies, reverses, repairs and unlocks cleanly', async() => {
+    const migrationNames = migrationsRegistry.map(m => m.name);
+    expect(new Set(migrationNames).size).toBe(migrationNames.length);
     const entry = migrationsRegistry.find(m => m.name === '0201_agent_transcript_scoped_search_indexes');
     expect(entry).toBeDefined();
     expect('transactional' in entry! && entry.transactional).toBe(false);
@@ -577,8 +900,10 @@ describe('S12: migration 0201 lifecycle and real-Postgres EXPLAIN query plans', 
     ];
 
     const listValidIndexes = async() => {
-      const rows = await db.query<{ name: string; valid: boolean }>(`
-        SELECT c.relname AS name, (i.indisvalid AND i.indisready AND i.indislive) AS valid
+      const rows = await db.query<{ name: string; valid: boolean; def: string }>(`
+        SELECT c.relname AS name,
+               (i.indisvalid AND i.indisready AND i.indislive) AS valid,
+               pg_get_indexdef(i.indexrelid) AS def
         FROM pg_index i
         JOIN pg_class c ON c.oid = i.indexrelid
         JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -589,10 +914,13 @@ describe('S12: migration 0201 lifecycle and real-Postgres EXPLAIN query plans', 
       return rows;
     };
 
-    // Idempotent up
+    // Idempotent up + SF5 INCLUDE (thread_id) covering index verification
     await db.withClient(client => AgentTranscriptScopedSearchIndexes.up(client));
     await db.withClient(client => AgentTranscriptScopedSearchIndexes.up(client));
-    expect(await listValidIndexes()).toEqual(expectedIndexes.slice().sort().map(name => ({ name, valid: true })));
+    const afterUp = await listValidIndexes();
+    expect(afterUp.map(({ name, valid }) => ({ name, valid }))).toEqual(expectedIndexes.slice().sort().map(name => ({ name, valid: true })));
+    const taskIdxDef = afterUp.find(r => r.name === 'idx_agent_job_tasks_agent_job')?.def ?? '';
+    expect(taskIdxDef).toMatch(/INCLUDE\s*\(\s*thread_id\s*\)/i);
 
     // Idempotent down leaves table data intact
     await db.withClient(client => AgentTranscriptScopedSearchIndexes.down(client));
@@ -607,10 +935,11 @@ describe('S12: migration 0201 lifecycle and real-Postgres EXPLAIN query plans', 
       )).rejects.toMatchObject({ code: '23505' });
     });
     const invalidRow = (await listValidIndexes()).find(r => r.name === 'idx_agent_transcript_job_type_time');
-    expect(invalidRow).toEqual({ name: 'idx_agent_transcript_job_type_time', valid: false });
+    expect(invalidRow).toMatchObject({ name: 'idx_agent_transcript_job_type_time', valid: false });
 
     await db.withClient(client => AgentTranscriptScopedSearchIndexes.up(client));
-    expect(await listValidIndexes()).toEqual(expectedIndexes.slice().sort().map(name => ({ name, valid: true })));
+    const afterRepair = await listValidIndexes();
+    expect(afterRepair.map(({ name, valid }) => ({ name, valid }))).toEqual(expectedIndexes.slice().sort().map(name => ({ name, valid: true })));
 
     // Verify advisory lock is always released when CREATE INDEX throws
     const queries: string[] = [];
@@ -627,10 +956,10 @@ describe('S12: migration 0201 lifecycle and real-Postgres EXPLAIN query plans', 
     expect(queries.at(-1)).toContain('pg_advisory_unlock');
   });
 
-  // Story: Scoped jobId, threadIds and agent transcript scans use index-aligned scans (0192 + 0201) rather than full-table sequential scans
-  // Asked: 2026-12-16 · Source: ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S12)
-  // Catches: scoped transcript scan SQL drifting off the partial B-tree indexes and falling back to unindexed Seq Scan on agent_transcript_messages
-  it('plans scoped threadIds, jobId and agent transcript scans using index-aligned scans without Seq Scan on agent_transcript_messages', async() => {
+  // Story: Scoped jobId, threadIds and agent transcript scans use index-aligned scans (0192 + 0201) with Leg 2 floor Index Cond pushdown rather than full-table sequential scans
+  // Asked: 2026-12-15 · Source: CONVERSATION-SEARCH-TOOL-CALLS-BRIEF.md & ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S12; #4084 MF2, SF3, SF5)
+  // Catches: scoped transcript scan SQL drifting off the partial B-tree indexes, losing Leg 2 floor Index Cond pushdown, or falling back to unindexed Seq Scan on agent_transcript_messages
+  it('plans scoped threadIds, jobId and agent transcript scans using index-aligned scans with floor Index Cond pushdown and zero Seq Scan on agent_transcript_messages', async() => {
     // Seed 4,000 noise rows across 100 threads/jobs/agents and 1,000 task rows so Postgres naturally prefers index plans.
     await db.exec(`
       INSERT INTO agent_job_tasks (job_id, task_index, thread_id, agent_id, label)
@@ -692,7 +1021,11 @@ describe('S12: migration 0201 lifecycle and real-Postgres EXPLAIN query plans', 
       return section.join('\n');
     };
 
-    const assertScanCtesIndexed = (plan: string, expectedIndexes: readonly string[]): void => {
+    const assertScanCtesIndexed = (
+      plan: string,
+      expectedIndexes: readonly string[],
+      options: { expectFloorIndexCond?: boolean } = {},
+    ): void => {
       for (const cteName of ['tc_scan', 'cli_scan', 'llm_scan'] as const) {
         const section = extractCtePlan(plan, cteName);
         for (const indexName of expectedIndexes) {
@@ -700,6 +1033,10 @@ describe('S12: migration 0201 lifecycle and real-Postgres EXPLAIN query plans', 
         }
         expect(section, `${ cteName } must not Seq Scan agent_transcript_messages:\n${ section }`)
           .not.toMatch(/Seq Scan on agent_transcript_messages\b/);
+        if (options.expectFloorIndexCond) {
+          expect(section, `${ cteName } Leg 2 should push floor bound into Index Cond:\n${ section }`)
+            .toMatch(/Index Cond:[^\n]*floor\.min_at[^\n]*floor\.min_id/);
+        }
       }
     };
 
@@ -722,17 +1059,25 @@ describe('S12: migration 0201 lifecycle and real-Postgres EXPLAIN query plans', 
 
     const jobResult = await explainTranscriptScan({ terms: [], jobId: 'job-plan-target' });
     expect(jobResult.callIds).toEqual(['plan-j1']);
-    assertScanCtesIndexed(jobResult.plan, ['idx_agent_transcript_job_type_time', 'idx_agent_transcript_thread_type_time']);
+    assertScanCtesIndexed(
+      jobResult.plan,
+      ['idx_agent_transcript_job_type_time', 'idx_agent_transcript_thread_type_time'],
+      { expectFloorIndexCond: true },
+    );
 
     const agentResult = await explainTranscriptScan({ terms: [], agent: 'agent-plan-target' });
     expect(agentResult.callIds).toEqual(['plan-a1']);
-    assertScanCtesIndexed(agentResult.plan, [
-      'idx_agent_transcript_agent_type_time',
-      'idx_agent_job_tasks_agent_job',
-      'idx_agent_transcript_thread_type_time',
-    ]);
+    assertScanCtesIndexed(
+      agentResult.plan,
+      [
+        'idx_agent_transcript_agent_type_time',
+        'idx_agent_job_tasks_agent_job',
+        'idx_agent_transcript_thread_type_time',
+      ],
+      { expectFloorIndexCond: true },
+    );
 
-    // Also verify windowed scoped scan keeps index-aligned plan
+    // Also verify windowed scoped scan keeps index-aligned plan + floor Index Cond pushdown
     const windowedJobResult = await explainTranscriptScan({
       terms:  [],
       jobId:  'job-plan-target',
@@ -740,6 +1085,10 @@ describe('S12: migration 0201 lifecycle and real-Postgres EXPLAIN query plans', 
       before: new Date('2026-12-16T00:00:00Z'),
     });
     expect(windowedJobResult.callIds).toEqual(['plan-j1']);
-    assertScanCtesIndexed(windowedJobResult.plan, ['idx_agent_transcript_job_type_time', 'idx_agent_transcript_thread_type_time']);
+    assertScanCtesIndexed(
+      windowedJobResult.plan,
+      ['idx_agent_transcript_job_type_time', 'idx_agent_transcript_thread_type_time'],
+      { expectFloorIndexCond: true },
+    );
   });
 });
