@@ -363,13 +363,8 @@ export class TwilioClient {
       url = this.envelope.validateV2010PageUri(input.pageUri, `${ scope.basePath }/`);
     } else {
       const query: TwilioFlatRecord = {};
-      if (input.log !== undefined) {
-        const level = typeof input.log === 'number' ? input.log : Number(input.log);
-        if (level !== 0 && level !== 1) {
-          throw new TwilioError(400, 'Twilio list_alerts log level must be 0 (ERROR) or 1 (WARNING).');
-        }
-        query.Log = level;
-      }
+      const logLevel = this.optionalAlertLogLevel(input.log);
+      if (logLevel !== undefined) query.Log = logLevel;
       const messageDate = this.optionalString(input.messageDate, 'messageDate');
       if (messageDate !== undefined) query.MessageDate = messageDate;
       const after = this.optionalString(input.messageDateAfter, 'messageDateAfter');
@@ -970,6 +965,19 @@ export class TwilioClient {
       throw new TwilioError(400, `Twilio pageSize must be an integer between 1 and ${ MAX_PAGE_SIZE }.`);
     }
     return input;
+  }
+
+  private optionalAlertLogLevel(input: unknown): 0 | 1 | undefined {
+    if (input === undefined) return undefined;
+    if (typeof input === 'number') {
+      if (input === 0) return 0;
+      if (input === 1) return 1;
+    } else if (typeof input === 'string') {
+      const trimmed = input.trim();
+      if (trimmed === '0') return 0;
+      if (trimmed === '1') return 1;
+    }
+    throw new TwilioError(400, 'Twilio list_alerts log level must be 0 (ERROR) or 1 (WARNING).');
   }
 
   private requireEnum<T extends string>(input: unknown, allowed: readonly T[], field: string): T {

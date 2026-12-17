@@ -425,7 +425,7 @@ export const nativeSlackIntegration: Record<string, Integration> = {
         required:    false,
         placeholder: '+15551234567',
         validation:  {
-          pattern: '^\\+[1-9][0-9]{1,14}$',
+          pattern: '^\\+[1-9][0-9]{6,14}$',
         },
       },
       {
