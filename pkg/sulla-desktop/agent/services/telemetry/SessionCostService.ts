@@ -118,8 +118,8 @@ export class SessionCostService implements SessionCostReader {
   /** Computes a deterministic, wallet-sealed cost report for `boundary`. */
   async readCost(boundary: TelemetryBoundary): Promise<SessionCostReport> {
     const catalog = PricingCatalog.fromSnapshot(boundary.pricingContext);
-    const coverage = this.cloneCoverage(boundary.coverage);
-    const rowCap = this.resolveRowCap(boundary.coverage.rowCap);
+    const rowCap = this.resolveRowCap();
+    const coverage = this.cloneCoverage(boundary.coverage, rowCap);
     const batchSize = this.options.threadBatchSize ?? SessionCostRepository.DEFAULT_THREAD_BATCH_SIZE;
     const timeoutMs = this.options.statementTimeoutMs ?? SessionCostRepository.DEFAULT_STATEMENT_TIMEOUT_MS;
 
@@ -594,10 +594,12 @@ export class SessionCostService implements SessionCostReader {
       },
     };
 
+    const allUsageUnpriced = pricedTokens === 0 && unpricedTokens > 0;
     const unitEconomics = this.computeUnitEconomics(
       boundary.outcomeInventory,
       totalCostUsd,
       tokens.totalTokens,
+      allUsageUnpriced,
     );
 
     const report: SessionCostReport = {
@@ -628,14 +630,15 @@ export class SessionCostService implements SessionCostReader {
     inventory: NormalizedOutcomeInventory | null,
     totalCostUsd: number,
     totalTokens: number,
+    allUsageUnpriced: boolean,
   ): SessionOutcomeUnitEconomics | null {
     if (!inventory) return null;
     return {
       acceptedCount:       inventory.acceptedCount,
       notAcceptedCount:    inventory.notAcceptedCount,
       totalCount:          inventory.totalCount,
-      costPerAcceptedUsd:  inventory.acceptedCount > 0 ? totalCostUsd / inventory.acceptedCount : null,
-      costPerOutcomeUsd:   inventory.totalCount > 0 ? totalCostUsd / inventory.totalCount : null,
+      costPerAcceptedUsd:  !allUsageUnpriced && inventory.acceptedCount > 0 ? totalCostUsd / inventory.acceptedCount : null,
+      costPerOutcomeUsd:   !allUsageUnpriced && inventory.totalCount > 0 ? totalCostUsd / inventory.totalCount : null,
       tokensPerAccepted:   inventory.acceptedCount > 0 ? totalTokens / inventory.acceptedCount : null,
       sourceKind:          inventory.sourceKind,
       sourceRef:           this.walletGuard.scrubSafeLabel(inventory.sourceRef, null),
@@ -845,17 +848,14 @@ export class SessionCostService implements SessionCostReader {
       && /statement timeout|canceling statement due to statement timeout/i.test(record.message);
   }
 
-  private resolveRowCap(boundaryRowCap: number): number {
+  private resolveRowCap(): number {
     if (typeof this.options.rowCap === 'number' && Number.isFinite(this.options.rowCap) && this.options.rowCap >= 1) {
       return Math.floor(this.options.rowCap);
-    }
-    if (typeof boundaryRowCap === 'number' && Number.isFinite(boundaryRowCap) && boundaryRowCap >= 1) {
-      return Math.floor(boundaryRowCap);
     }
     return SessionCostRepository.DEFAULT_ROW_CAP;
   }
 
-  private cloneCoverage(source: TelemetryCoverage): TelemetryCoverage {
+  private cloneCoverage(source: TelemetryCoverage, rowCap: number): TelemetryCoverage {
     return {
       complete:        source.complete,
       truncated:       source.truncated,
@@ -864,7 +864,7 @@ export class SessionCostService implements SessionCostReader {
       threadCount:     source.threadCount,
       threadCap:       source.threadCap,
       depthCap:        source.depthCap,
-      rowCap:          this.resolveRowCap(source.rowCap),
+      rowCap,
       timedOutSources: [...source.timedOutSources],
       fallbackThreads: [...source.fallbackThreads],
       notes:           [...source.notes],
