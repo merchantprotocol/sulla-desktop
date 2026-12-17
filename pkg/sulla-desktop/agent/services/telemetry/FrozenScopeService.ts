@@ -123,6 +123,20 @@ export class FrozenScopeService implements FrozenScopeResolver {
       if (!resolved.ok) return resolved;
 
       const boundary = resolved.value;
+      if (boundary.resolvedThreadIds.length === 0 && boundary.resolvedJobIds.length === 0) {
+        if (boundary.coverage.timedOutSources.length > 0) {
+          return {
+            ok:    false,
+            error: {
+              code:    'NOT_FOUND',
+              message: 'Scope resolution timed out before any sessions or jobs could be resolved; retry creating the scope.',
+              field:   null,
+            },
+          };
+        }
+        return { ok: false, error: FrozenScopeService.GENERIC_SESSION_NOT_FOUND_ERROR };
+      }
+
       const coverage = this.cloneCoverage(boundary.coverage);
 
       // 5. Snapshot un-transcripted sulla_settings fallback rows at freeze time (GAP-A3-1).

@@ -208,17 +208,20 @@ export class TelemetryBundleExportService {
       ]);
 
       // Fetch any wallet_call_ids stored specifically under chat conversation_ids
-      // not already present in queryThreadIds (parity with SQL chatWalletIdSeal).
-      const walletCallIdsByThread = new Map<string, ReadonlySet<string>>(walletCallsRes.map);
+      // not already present in queryThreadIds (parity with SQL chatWalletIdSeal),
+      // then canonicalize across all thread aliases into shared canonical Sets (MF-2).
+      const rawWalletCallIds = new Map<string, Set<string>>();
+      this.mergeWalletCallIds(rawWalletCallIds, walletCallsRes.map);
       const extraConversationIds = this.collectExtraConversationIds(chatRes.rows, prepared.queryThreadIdSet);
       let extraWalletCursorsTimedOut = false;
       if (extraConversationIds.length > 0) {
         const extraRes = await this.exportRepository.fetchWalletCallIds(extraConversationIds, opts.timeoutMs);
         extraWalletCursorsTimedOut = extraRes.timedOut;
-        for (const [key, ids] of extraRes.map.entries()) {
-          walletCallIdsByThread.set(key, ids);
-        }
+        this.mergeWalletCallIds(rawWalletCallIds, extraRes.map);
       }
+
+      const effectiveCanonicalMap = this.extendCanonicalMapWithChatRows(prepared.canonicalMap, chatRes.rows);
+      const walletCallIdsByThread = this.buildCanonicalWalletMap(rawWalletCallIds, effectiveCanonicalMap);
 
       // Merge honest coverage across all telemetry readers and export scans.
       const baseScannedRows = boundary.coverage.scannedRows;
@@ -959,6 +962,100 @@ export class TelemetryBundleExportService {
       }
     }
     return ids;
+  }
+
+  private mergeWalletCallIds(
+    target: Map<string, Set<string>>,
+    incoming: ReadonlyMap<string, ReadonlySet<string>>,
+  ): void {
+    for (const [key, ids] of incoming.entries()) {
+      if (ids.size === 0) continue;
+      let existing = target.get(key);
+      if (!existing) {
+        existing = new Set<string>();
+        target.set(key, existing);
+      }
+      for (const id of ids) {
+        existing.add(id);
+      }
+    }
+  }
+
+  private extendCanonicalMapWithChatRows(
+    baseCanonicalMap: ReadonlyMap<string, string>,
+    chatRows: readonly ChatExportRow[],
+  ): Map<string, string> {
+    const extended = new Map<string, string>(baseCanonicalMap);
+    for (const row of chatRows) {
+      const canonical = extended.get(row.transcriptThreadId)
+        ?? extended.get(row.threadId)
+        ?? extended.get(row.conversationId)
+        ?? (row.transcriptThreadId || row.threadId || row.conversationId);
+      if (!canonical) continue;
+      if (row.conversationId && !extended.has(row.conversationId)) {
+        extended.set(row.conversationId, canonical);
+      }
+      if (row.threadId && !extended.has(row.threadId)) {
+        extended.set(row.threadId, canonical);
+      }
+      if (row.transcriptThreadId && !extended.has(row.transcriptThreadId)) {
+        extended.set(row.transcriptThreadId, canonical);
+      }
+    }
+    return extended;
+  }
+
+  /**
+   * Merges `wallet_call_ids` across every alias sharing a canonical thread ID
+   * (mirroring `SessionTimelineNormalizer.buildCanonicalWalletMap`), indexing
+   * the shared Set under the raw threadId, canonicalThreadId, and every alias
+   * mapped to that canonical thread.
+   */
+  private buildCanonicalWalletMap(
+    rawMap: ReadonlyMap<string, ReadonlySet<string>>,
+    canonicalMap: ReadonlyMap<string, string>,
+  ): Map<string, ReadonlySet<string>> {
+    const aliasesByCanonical = new Map<string, Set<string>>();
+    for (const [alias, canonical] of canonicalMap.entries()) {
+      let group = aliasesByCanonical.get(canonical);
+      if (!group) {
+        group = new Set<string>([canonical]);
+        aliasesByCanonical.set(canonical, group);
+      }
+      group.add(alias);
+    }
+
+    const mergedByCanonical = new Map<string, Set<string>>();
+    for (const [threadId, ids] of rawMap.entries()) {
+      if (ids.size === 0) continue;
+      const canonical = canonicalMap.get(threadId) ?? threadId;
+      let shared = mergedByCanonical.get(canonical);
+      if (!shared) {
+        shared = new Set<string>();
+        mergedByCanonical.set(canonical, shared);
+      }
+      for (const id of ids) {
+        shared.add(id);
+      }
+      let group = aliasesByCanonical.get(canonical);
+      if (!group) {
+        group = new Set<string>([canonical]);
+        aliasesByCanonical.set(canonical, group);
+      }
+      group.add(threadId);
+    }
+
+    const canonicalized = new Map<string, ReadonlySet<string>>();
+    for (const [canonical, sharedIds] of mergedByCanonical.entries()) {
+      canonicalized.set(canonical, sharedIds);
+      const aliases = aliasesByCanonical.get(canonical);
+      if (aliases) {
+        for (const alias of aliases) {
+          canonicalized.set(alias, sharedIds);
+        }
+      }
+    }
+    return canonicalized;
   }
 
   private collectExtraConversationIds(
