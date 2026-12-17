@@ -115,14 +115,22 @@ export class TelemetryRequestValidator {
       afterCursor = decoded.value;
     }
 
+    const includeInputs = this.validateOptionalBoolean(record.value.includeInputs, 'includeInputs', false);
+    if (!includeInputs.ok) return includeInputs;
+
+    const includeOutputs = this.validateOptionalBoolean(record.value.includeOutputs, 'includeOutputs', false);
+    if (!includeOutputs.ok) return includeOutputs;
+
     return {
       ok:    true,
       value: {
         ...selector.value,
-        limit:       limit.value,
+        limit:          limit.value,
         after,
         afterCursor,
-        outputLimit: outputLimit.value,
+        includeInputs:  includeInputs.value,
+        includeOutputs: includeOutputs.value,
+        outputLimit:    outputLimit.value,
       },
     };
   }
@@ -149,6 +157,12 @@ export class TelemetryRequestValidator {
     );
     if (!outputLimit.ok) return outputLimit;
 
+    const includeInputs = this.validateOptionalBoolean(record.value.includeInputs, 'includeInputs', true);
+    if (!includeInputs.ok) return includeInputs;
+
+    const includeOutputs = this.validateOptionalBoolean(record.value.includeOutputs, 'includeOutputs', true);
+    if (!includeOutputs.ok) return includeOutputs;
+
     return {
       ok:    true,
       value: {
@@ -157,6 +171,8 @@ export class TelemetryRequestValidator {
         scopeName:      selector.value.scopeName,
         seedIds:        selector.value.seedIds,
         through:        selector.value.through,
+        includeInputs:  includeInputs.value,
+        includeOutputs: includeOutputs.value,
         outputLimit:    outputLimit.value,
       },
     };
@@ -196,7 +212,7 @@ export class TelemetryRequestValidator {
       || record.ids !== undefined
       || record.conversationId !== undefined
       || record.jobId !== undefined;
-    const hasThrough = record.through !== undefined;
+    const hasThrough = record.through !== undefined || record.since !== undefined || record.before !== undefined;
     const hasOutcomes = record.outcomes !== undefined || record.outcomesFile !== undefined;
 
     if (hasScope) {
@@ -206,7 +222,7 @@ export class TelemetryRequestValidator {
       if (hasRawSelector || hasThrough || hasOutcomes) {
         return this.fail(
           'SCOPE_CONFLICT',
-          'Cannot combine "scope" with raw selectors (id, ids, conversationId, jobId), "through", "outcomes", or "outcomesFile".',
+          'Cannot combine "scope" with raw selectors (id, ids, conversationId, jobId), time bounds ("through", "since", "before"), "outcomes", or "outcomesFile".',
           'scope',
         );
       }

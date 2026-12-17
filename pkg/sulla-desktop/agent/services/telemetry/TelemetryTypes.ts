@@ -3,6 +3,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import type {
+  PricingCatalogSnapshot,
+  PricingRuleDefinition,
+  ResolvedPricingTier,
+} from '../../app/Services/ProviderUsage/PricingCatalog';
+
+export type {
+  PricingCatalogSnapshot,
+  PricingRuleDefinition,
+  ResolvedPricingTier,
+};
+
 /**
  * Shared shell tool names recognized across telemetry providers (Claude, Codex,
  * Sulla runtime, and Antigravity's `run_command`).
@@ -36,23 +48,6 @@ export type TelemetrySourceRank = 0 | 1 | 2;
 
 /** Source identifier encoded in deterministic `actionId` strings. */
 export type TelemetryActionSource = 'transcript' | 'chat' | 'job';
-
-/** Lightweight serializable pricing rule snapshot compatible with PricingCatalog.snapshot(). */
-export interface PricingRuleSnapshot {
-  readonly pattern: string;
-  readonly flags?: string;
-  readonly input: number;
-  readonly output: number;
-  readonly cacheRead?: number;
-  readonly cacheWrite?: number;
-}
-
-/** Lightweight serializable pricing catalog snapshot compatible with PricingCatalog.snapshot(). */
-export interface PricingCatalogSnapshot {
-  readonly version?: string;
-  readonly capturedAt?: string;
-  readonly rules: readonly PricingRuleSnapshot[];
-}
 
 /** Pricing catalog frozen with the boundary watermark time. */
 export type TelemetryPricingContext = PricingCatalogSnapshot & {
@@ -246,7 +241,11 @@ export interface SessionCostBucket {
   readonly key: string;
   readonly provider: string | null;
   readonly model: string | null;
+  readonly pricingRuleId?: string | null;
+  readonly pricingTier?: ResolvedPricingTier;
   readonly tokens: SessionCostTokens;
+  readonly pricedTokens?: number;
+  readonly unpricedTokens?: number;
   readonly costUsd: number;
   readonly cacheSavingsUsd: number;
   readonly callCount: number;
@@ -261,6 +260,22 @@ export interface SessionOutcomeUnitEconomics {
   readonly costPerAcceptedUsd: number | null;
   readonly costPerOutcomeUsd: number | null;
   readonly tokensPerAccepted: number | null;
+  readonly sourceKind?: OutcomeInventorySourceKind;
+  readonly sourceRef?: string | null;
+  readonly sourceHash?: string;
+  readonly duplicatesCollapsed?: number;
+}
+
+/** Pricing provenance and coverage summary attached to a cost report. */
+export interface SessionPricingCoverage {
+  readonly catalogVersion: string;
+  readonly catalogHash: string;
+  readonly pricedTokens: number;
+  readonly unpricedTokens: number;
+  readonly totalTokens: number;
+  readonly pricedCoveragePct: number | null;
+  readonly unpricedModels: readonly string[];
+  readonly tiers: Readonly<Record<ResolvedPricingTier, number>>;
 }
 
 /** Full cost report returned by a SessionCostReader. */
@@ -269,6 +284,9 @@ export interface SessionCostReport {
   readonly scopeName: string | null;
   readonly through: string;
   readonly pricingReferenceTime: string;
+  readonly pricingCatalogVersion?: string;
+  readonly pricingCatalogHash?: string;
+  readonly pricingCoverage?: SessionPricingCoverage;
   readonly totalCostUsd: number;
   readonly totalCacheSavingsUsd: number;
   readonly tokens: SessionCostTokens;
@@ -325,6 +343,8 @@ export interface SessionSummaryReport {
   readonly boundaryKind: TelemetryBoundaryKind;
   readonly scopeName: string | null;
   readonly through: string;
+  readonly observedStartAt: string | null;
+  readonly observedEndAt: string | null;
   readonly seedIds: readonly string[];
   readonly resolvedThreadCount: number;
   readonly resolvedJobCount: number;
@@ -424,6 +444,8 @@ export interface TelemetryTimelineRequest extends TelemetryScopeSelector {
   readonly limit: number;
   readonly after: string | null;
   readonly afterCursor: TelemetryTimelineCursor | null;
+  readonly includeInputs: boolean;
+  readonly includeOutputs: boolean;
   readonly outputLimit: number;
 }
 
@@ -434,6 +456,8 @@ export interface TelemetryActionRequest {
   readonly scopeName: string | null;
   readonly seedIds: readonly string[];
   readonly through: string | null;
+  readonly includeInputs: boolean;
+  readonly includeOutputs: boolean;
   readonly outputLimit: number;
 }
 

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { PricingCatalog } from '../../app/Services/ProviderUsage/PricingCatalog';
 import {
   TelemetryScopeRepository,
   type ScopeConversationRow,
@@ -147,7 +148,7 @@ export class TelemetryScopeResolver {
   constructor(
     private readonly repository: TelemetryScopeRepository = new TelemetryScopeRepository(),
     private readonly walletGuard: TelemetryWalletGuard = new TelemetryWalletGuard(),
-    private readonly pricingProvider: PricingSnapshotProvider = { snapshot: () => ({ rules: [] }) },
+    private readonly pricingProvider: PricingSnapshotProvider = new PricingCatalog(),
     private readonly clock: () => Date = () => new Date(),
     private readonly defaults: TelemetryScopeLimits = DEFAULT_TELEMETRY_SCOPE_LIMITS,
   ) {}
