@@ -9,7 +9,17 @@ import { PassThrough } from 'node:stream';
 
 import { describe, expect, it, vi } from 'vitest';
 
-vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
+vi.mock('electron', () => {
+  const electron = { app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} };
+  return { ...electron, default: electron };
+});
+
+// CLI start admission (#3854) is covered by WakeAdmission specs; these turns run on an awake host.
+vi.mock('@pkg/main/power/WakeAdmissionRuntime', () => ({ getWakeAdmission: () => ({
+  readiness: () => ({ ready: true }),
+  onHumanWakeEvidence: () => undefined,
+  admitStart: (_request: unknown, start: (signal: AbortSignal) => unknown) => start(new AbortController().signal),
+}) }));
 
 import { ClaudeAssistantMessageStream, ClaudeCodeService } from '../../../languagemodels/ClaudeCodeService';
 import { BaseNode } from '../../../nodes/BaseNode';
@@ -73,7 +83,6 @@ async function replayCapturedFixture(
   throughChatStream = false,
 ): Promise<{ tokens: string[]; text: string; records: FixtureTranscriptLogger['records'] }> {
   const fixture = readFileSync(new URL(`./fixtures/${ filename }`, import.meta.url), 'utf8').trim().split('\n');
-  const process = new FixtureCliProcess(fixture);
   const transcriptLogger = new FixtureTranscriptLogger();
   const configRef = 'synthetic-claude-fixture';
   const transport: ProviderExecutionTransport = {
@@ -96,7 +105,9 @@ async function replayCapturedFixture(
         },
       },
     }),
-    spawn: () => process as unknown as ReturnType<ProviderExecutionTransport['spawn']>,
+    // Construct the process when spawn() is called so its 'spawn' microtask fires
+    // after ModelCliStartAdmission attaches process.once('spawn', ...).
+    spawn: () => new FixtureCliProcess(fixture) as unknown as ReturnType<ProviderExecutionTransport['spawn']>,
     terminate: () => {},
   };
   const service = new ClaudeCodeService(undefined, undefined, undefined, undefined, undefined, transcriptLogger) as any;

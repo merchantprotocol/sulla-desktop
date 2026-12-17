@@ -98,6 +98,7 @@ export interface Thread {
   /** Chat-local inference selection. Never written to global model settings. */
   agentId?:         string | null;
   providerId?:      string | null;
+  effort?:          string | null;
   runLocation?: 'vm' | 'container';
   remote?: RemoteThreadBinding;
 }

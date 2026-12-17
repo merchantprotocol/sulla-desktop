@@ -469,33 +469,7 @@ export class AgentNode extends BaseNode {
         const statusText = quotaWait.statusText;
         const resetTime = statusText.slice(statusText.lastIndexOf(' at ') + 4);
         const unblockText = `Sulla will resume this agent automatically after the provider wait clears. Next eligible time: ${ resetTime }.`;
-        const modelOverride = (state.metadata as any).modelOverride;
-        const agentModel = (state.metadata as any).agent;
-        (state.metadata as any).quotaWait = {
-          providerId: quotaWait.providerId,
-          ...(quotaWait.accountRef ? { accountRef: quotaWait.accountRef } : {}),
-          untilMs: quotaWait.decision.untilMs,
-          reason: quotaWait.decision.reason,
-          ...(quotaWait.quiet ? { quiet: true } : {}),
-          modelOverride: {
-            ...(typeof modelOverride?.provider === 'string' ? { provider: modelOverride.provider } : {}),
-            ...(typeof modelOverride?.model === 'string' ? { model: modelOverride.model } : {}),
-          },
-          agentModel: {
-            ...(typeof agentModel?.provider === 'string' ? { provider: agentModel.provider } : {}),
-            ...(typeof agentModel?.model === 'string' ? { model: agentModel.model } : {}),
-          },
-        };
-        if (!quotaWait.quiet) {
-          const previous = (state.metadata as any).quotaWaitNotice as { episode?: string } | undefined;
-          (state.metadata as any).quotaWaitNotice = {
-            episode: quotaWaitPolicy.noticeEpisode(quotaWait, previous?.episode),
-            at: Date.now(),
-          };
-        }
-        (state.metadata as any).agent = {
-          ...((state.metadata as any).agent || {}), status: 'blocked', blocker_reason: statusText, updatedAt: Date.now(),
-        };
+        quotaWaitPolicy.recordWaitState(state, quotaWait);
         state.metadata.cycleComplete = true;
         state.metadata.waitingForUser = !(state.metadata as any).isSubAgent;
         if (!quotaWait.quiet) {

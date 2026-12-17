@@ -46,6 +46,7 @@ import { z } from 'zod';
 
 import { toolRegistry } from '@pkg/agent/tools/registry';
 import { AgentDefinitionToolPolicy } from '@pkg/agent/services/AgentDefinitionToolPolicy';
+import type { ContainerSessionLeases } from '@pkg/agent/services/ContainerSessionLeases';
 import { agentContainerRuntimeRegistry, ContainerExecutionContextFactory, currentAgentContainerRuntime, type AgentContainerRuntimeBinding } from '@pkg/agent/services/AgentContainerRuntimeRegistry';
 import { activateWorkflowOnState } from '@pkg/agent/tools/workflow/execute_workflow';
 import { registerGraphBrowserControllerMcp } from '@pkg/agent/utils/graphBrowserControllerMcp';
@@ -88,6 +89,14 @@ export interface RegisteredSession {
   revoke: () => void;
   prepareCliLease?: () => Promise<void>;
 }
+
+export interface AcquiredContainerSession {
+  session:    RegisteredSession;
+  /** True when bound to a live container lease issuer and reusable across turns. */
+  persistent: boolean;
+  /** True when an existing container-scoped session was rebound rather than newly minted. */
+  reused:     boolean;
+}
 let hostInstance: MCPServerHost | null = null;
 
 export function getMCPServerHost(): MCPServerHost {
@@ -107,6 +116,7 @@ export class MCPServerHost {
   private starting: Promise<void> | null = null;
 
   private readonly sessions = new ToolSessionRegistry();
+  private containerProviderSessions = new WeakMap<ContainerSessionLeases, RegisteredSession>();
   private readonly executionContexts = new ContainerExecutionContextFactory();
   private readonly containerToolPolicy = new AgentDefinitionToolPolicy();
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
@@ -160,6 +170,42 @@ export class MCPServerHost {
         if (leases) void leases.retire(id).catch(() => {});
       },
     };
+  }
+
+  /**
+   * Acquire a stable per-container provider session (and its CLI lease) so
+   * turns inside one persistent container reuse the same `SULLA_TOOL_SESSION`,
+   * `LEASE_<SHA256>`, and MCP config instead of recreating them every turn.
+   * Outside a live container lease lifecycle, falls back to a per-turn session.
+   */
+  acquireContainerSession(
+    state: BaseThreadState,
+    ttlMs: number = DEFAULT_SESSION_TTL_MS,
+    binding?: AgentContainerRuntimeBinding,
+  ): AcquiredContainerSession {
+    if (!this.port) throw new Error(`${ LOG } cannot register session: server not started`);
+    const runtime = binding ?? currentAgentContainerRuntime();
+    const leases = runtime && agentContainerRuntimeRegistry.sessionLeases(runtime);
+    if (!leases || leases.isClosed) {
+      return { session: this.registerSession(state, ttlMs, binding), persistent: false, reused: false };
+    }
+    const existing = this.containerProviderSessions.get(leases);
+    if (existing) {
+      this.rebindSession(existing.id, state, ttlMs, binding);
+      return { session: existing, persistent: true, reused: true };
+    }
+    const base = this.registerSession(state, ttlMs, binding);
+    const session: RegisteredSession = {
+      ...base,
+      revoke: () => {
+        if (this.containerProviderSessions.get(leases) === session) {
+          this.containerProviderSessions.delete(leases);
+        }
+        base.revoke();
+      },
+    };
+    this.containerProviderSessions.set(leases, session);
+    return { session, persistent: true, reused: false };
   }
 
   ownLauncherSession(id: string): () => boolean {
@@ -332,6 +378,7 @@ export class MCPServerHost {
       this.sweepTimer = null;
     }
     this.sessions.clear();
+    this.containerProviderSessions = new WeakMap<ContainerSessionLeases, RegisteredSession>();
     if (!s) return;
     await new Promise<void>((resolve) => {
       s.close(() => resolve());

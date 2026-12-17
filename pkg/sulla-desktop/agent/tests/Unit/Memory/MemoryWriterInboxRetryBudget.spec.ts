@@ -6,11 +6,22 @@
 // disposable in-process Postgres (PGlite) holding the real memory_writer_inbox table (migrations 0194 + 0199).
 // Only the model run, material source and bookmark store are fakes. Fixtures are synthetic.
 import { PGlite } from '@electric-sql/pglite';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { VaultBrokerError } from '../../../../vault-broker/VaultBrokerError';
 import { MemoryWriterInboxRepository } from '../../../app/Repositories/MemoryWriterInboxRepository';
 import { up as up0194 } from '../../../database/migrations/0194_create_memory_writer_inbox';
 import { up as up0199 } from '../../../database/migrations/0199_memory_writer_inbox_postpone_count';
+import {
+  AuthExpired,
+  CliExhausted,
+  QuotaExceeded,
+  RateLimited,
+  TimedOut,
+  Transient,
+  VaultUnreachable,
+} from '../../../languagemodels/failures';
+import { InfrastructureFailure } from '../../../languagemodels/providerRecovery';
 import { MemoryWriterInboxService } from '../../../memory/writerInbox/MemoryWriterInboxService';
 import { MemoryWriterInboxWakeHub } from '../../../memory/writerInbox/MemoryWriterInboxWakeHub';
 import { DomainMemoryWriteLedger } from '../../../memory/writers/DomainMemoryWriteLedger';
@@ -63,22 +74,27 @@ class SyntheticBookmarks implements WriterBookmarkStore {
   }
 }
 
-/** Model boundary: fails the next `failNext` runs with a provider-style error, then completes. */
+/** Model boundary: fails the next `failNext` runs with a configured error, then completes. */
 class FlakyGraph implements DomainWriterGraphRunner {
   readonly requests: DomainWriterRunRequest[] = [];
   failNext = 0;
   /** Fails every run whose message contains this text (a thread that can never be reviewed). */
   failWhenMessageHas: string | null = null;
+  /** Optional factory for the thrown error when failing; defaults to a plain thread-scoped error. */
+  errorFactory: ((attemptIndex: number) => Error) | null = null;
+  private failureIndex = 0;
 
   async run(request: DomainWriterRunRequest): Promise<DomainWriterRunResult> {
     this.requests.push(request);
     if (this.failWhenMessageHas && request.userMessage.includes(this.failWhenMessageHas)) {
+      if (this.errorFactory) throw this.errorFactory(this.failureIndex++);
       const error = new Error('synthetic permanent provider error');
       error.name = 'SyntheticProviderError';
       throw error;
     }
     if (this.failNext > 0) {
       this.failNext--;
+      if (this.errorFactory) throw this.errorFactory(this.failureIndex++);
       const error = new Error('synthetic transient provider error');
       error.name = 'SyntheticProviderError';
       throw error;
@@ -296,6 +312,108 @@ describe('memory writer inbox retry budget', { timeout: 60_000 }, () => {
     expect(await row('healthy-second')).toBeNull(); // reviewed and completed
     expect(await row('poison-first')).toBeNull(); // parked
     expect(h.writer.stats().parked).toBe(1);
+  });
+
+  // risk: data accuracy — an extended provider/CLI outage parking a healthy single-thread inbox unreviewed
+  // Story: A single-thread inbox hitting repeated provider/CLI outages (>5 batches) returns the thread uncounted with
+  //        growing backoff every time, never calls releaseThreads or parks it, never advances the bookmark, and reviews it once healthy
+  // Asked: 2026-12-16 · Source: Jonathon, FEATURE-memory-writers-unblock.md / PR #4043 (AC-8)
+  // Catches: outage failures calling releaseThreads and parking a single queued thread after maxFailedAttempts (5)
+  it('returns a single thread uncounted with backoff across >5 outage batches without parking or bookmarking it', async() => {
+    const h = harness({ backoffMs: 10, maxBackoffMs: 40 });
+    const returnUncountedSpy = vi.spyOn(h.inbox, 'returnUncounted');
+    const releaseThreadsSpy = vi.spyOn(h.inbox, 'releaseThreads');
+    const outageErrors = [
+      () => new RateLimited('claude-code'),
+      () => new Transient('claude-code'),
+      () => new InfrastructureFailure('synthetic spawn failure'),
+      () => new CliExhausted('claude-code'),
+      () => new VaultUnreachable(),
+      () => new QuotaExceeded('claude-code'),
+      () => new AuthExpired('claude-code'),
+      () => new VaultBrokerError('vault_locked', 'Vault is locked', 423),
+      () => Object.assign(new Error('Provider bridge lifecycle revoked'), { code: 'SULLA_INFRA', providerBridgeRevoked: true }),
+      () => new Error('HTTP 503: Service Unavailable'),
+      () => new TypeError('fetch failed', { cause: Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:443'), { code: 'ECONNREFUSED' }) }),
+    ];
+    h.material.addTurn('outage-only-thread', 'synthetic: preserve across outage');
+    h.graph.failNext = outageErrors.length;
+    h.graph.errorFactory = index => outageErrors[index % outageErrors.length]();
+    await h.inbox.notify('outage-only-thread');
+
+    for (let i = 0; i < outageErrors.length; i++) {
+      await h.pass();
+      if (i === 0) {
+        // Immediate wake before the writer backoff window elapses must not launch another run.
+        h.writer.wake();
+        await h.writer.idle();
+        expect(h.graph.requests).toHaveLength(1);
+      }
+      const queued = await row('outage-only-thread');
+      expect(queued).not.toBeNull();
+      expect(queued.claimed_batch_id).toBeNull();
+      expect(queued.attempts).toBe(0);
+      expect(queued.postpone_count).toBe(0);
+      expect(h.writer.stats().parked).toBe(0);
+      expect(h.bookmarks.values.size).toBe(0);
+    }
+
+    expect(releaseThreadsSpy).not.toHaveBeenCalled();
+    expect(returnUncountedSpy).toHaveBeenCalledTimes(outageErrors.length);
+    expect(returnUncountedSpy.mock.calls.map(([, threadIds, delayMs]) => [threadIds, delayMs])).toEqual(
+      outageErrors.map((_, index) => [['outage-only-thread'], Math.min(40, 10 * 2 ** index)]),
+    );
+
+    // Once the outage clears, the thread is reviewed, bookmarked, and acked.
+    await h.pass();
+    expect(await row('outage-only-thread')).toBeNull();
+    expect(h.bookmarks.values.get(`${ DOMAIN }|conv-outage-only-thread`)).toBe('1');
+    expect(h.writer.stats().parked).toBe(0);
+    expect(h.graph.requests).toHaveLength(outageErrors.length + 1);
+  });
+
+  // risk: availability / data accuracy — poison threads starving healthy threads or unreached threads burning attempts
+  // Story: Thread-scoped failures still consume attempts via releaseThreads and park after 5 attempts while unreached
+  //        subsequent threads in the same batch return via returnUncounted without losing attempts
+  // Asked: 2026-12-16 · Source: Jonathon, FEATURE-memory-writers-unblock.md / PR #4043 (AC-8)
+  // Catches: outage classification stopping poison-thread parking, or unreached sibling threads burning attempts
+  it('consumes attempts via releaseThreads for thread-scoped failures while returning unreached threads uncounted', async() => {
+    const h = harness({ backoffMs: 10, maxBackoffMs: 40 });
+    const returnUncountedSpy = vi.spyOn(h.inbox, 'returnUncounted');
+    const releaseThreadsSpy = vi.spyOn(h.inbox, 'releaseThreads');
+    h.material.addTurn('poison-scoped', 'synthetic: POISON-SCOPED');
+    h.material.addTurn('unreached-sibling', 'synthetic: healthy sibling turn');
+    h.graph.failWhenMessageHas = 'POISON-SCOPED';
+    h.graph.errorFactory = () => new TimedOut('claude-code');
+    await h.inbox.notify('poison-scoped');
+    await pause(5);
+    await h.inbox.notify('unreached-sibling');
+
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      await h.pass();
+      expect((await row('poison-scoped')).attempts).toBe(attempt);
+      expect((await row('unreached-sibling')).attempts).toBe(0);
+      expect(h.writer.stats().parked).toBe(0);
+      expect(h.bookmarks.values.size).toBe(0);
+    }
+    expect(releaseThreadsSpy).toHaveBeenCalledTimes(4);
+    expect(releaseThreadsSpy.mock.calls.every(([, ids]) => ids.length === 1 && ids[0] === 'poison-scoped')).toBe(true);
+    expect(returnUncountedSpy).toHaveBeenCalledTimes(4);
+    expect(returnUncountedSpy.mock.calls.every(([, ids]) => ids.length === 1 && ids[0] === 'unreached-sibling')).toBe(true);
+
+    // 5th failure: poison thread is out of attempts and parked; unreached sibling still returns uncounted.
+    await h.pass();
+    expect(await row('poison-scoped')).toBeNull();
+    expect(h.writer.stats().parked).toBe(1);
+    expect(releaseThreadsSpy).toHaveBeenCalledTimes(4);
+    expect(returnUncountedSpy).toHaveBeenCalledTimes(5);
+    expect((await row('unreached-sibling')).attempts).toBe(0);
+    expect(h.bookmarks.values.has(`${ DOMAIN }|conv-poison-scoped`)).toBe(false);
+
+    // Next pass reviews and bookmarks the unreached sibling cleanly.
+    await h.pass();
+    expect(await row('unreached-sibling')).toBeNull();
+    expect(h.bookmarks.values.get(`${ DOMAIN }|conv-unreached-sibling`)).toBe('1');
   });
 
   describe('returnUncounted', () => {
