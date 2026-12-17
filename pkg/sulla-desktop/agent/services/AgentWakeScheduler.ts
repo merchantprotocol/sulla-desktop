@@ -16,6 +16,8 @@ export type AgentWakeHandler = (wait: AgentTaskWait) => Promise<boolean | void>;
 interface InFlightDelivery {
   token: symbol;
   leaseExpiresAtMs: number | null;
+  active: boolean;
+  tookOwnership: boolean;
 }
 
 /**
@@ -165,13 +167,25 @@ export class AgentWakeScheduler {
         return;
       }
     }
-    const inFlight: InFlightDelivery = { token: Symbol('agent-wake-delivery'), leaseExpiresAtMs: null };
+    const previous = existing;
+    const inFlight: InFlightDelivery = {
+      token:            Symbol('agent-wake-delivery'),
+      leaseExpiresAtMs: null,
+      active:           true,
+      tookOwnership:    false,
+    };
     this.deliveriesInFlight.set(deliveryKey, inFlight);
+    let tookOwnership = false;
     try {
-      await this.deliver(wait, key, generation, inFlight, reclaimedLeaseExpiresAtMs);
+      tookOwnership = await this.deliver(wait, key, generation, inFlight, reclaimedLeaseExpiresAtMs);
     } finally {
+      inFlight.active = false;
       if (this.deliveriesInFlight.get(deliveryKey)?.token === inFlight.token) {
-        this.deliveriesInFlight.delete(deliveryKey);
+        if (!tookOwnership && !inFlight.tookOwnership && previous?.active) {
+          this.deliveriesInFlight.set(deliveryKey, previous);
+        } else {
+          this.deliveriesInFlight.delete(deliveryKey);
+        }
       }
     }
   }
@@ -182,18 +196,18 @@ export class AgentWakeScheduler {
     generation: number,
     inFlight: InFlightDelivery,
     reclaimedLeaseExpiresAtMs?: number,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const { jobId, taskIndex } = wait;
     this.clearTimer(key);
     const signal = this.stopping.signal;
     try { await this.beforeClaim(signal) } catch (error: any) {
-      if (error?.name === 'AbortError' || signal.aborted) return;
-      if (this.deliveryGenerations.get(key) !== generation) return;
+      if (error?.name === 'AbortError' || signal.aborted) return false;
+      if (this.deliveryGenerations.get(key) !== generation) return false;
       // No durable claim or attempt has been spent while infrastructure is unavailable.
       this.armLocalRetry(wait, key, AgentWakeScheduler.RETRY_DELAY_MS, reclaimedLeaseExpiresAtMs);
-      return;
+      return false;
     }
-    if (signal.aborted) return;
+    if (signal.aborted) return false;
     const claimed = await this.waits.claim(jobId, taskIndex, wait.waitId);
     if (!claimed) {
       if (wait.waitId && await this.waits.isConsumed?.(wait.waitId)) {
@@ -204,12 +218,21 @@ export class AgentWakeScheduler {
         // instead of mutating durable wake_at.
         await this.rearmUnclaimedWait(wait, key, generation);
       }
-      return;
+      return false;
     }
     this.earlyClaimAttempts.delete(key);
-    if (signal.aborted || this.deliveryGenerations.get(key) !== generation) return;
-    if (claimed.claimedUntil && await this.waits.ownsClaim?.(jobId, taskIndex, claimed.claimedUntil, claimed.waitId) === false) return;
-    if (signal.aborted || this.deliveryGenerations.get(key) !== generation) return;
+    if (this.deliveryGenerations.get(key) !== generation) return false;
+    if (signal.aborted) {
+      await this.releaseAbortedClaim(claimed);
+      return false;
+    }
+    if (claimed.claimedUntil && await this.waits.ownsClaim?.(jobId, taskIndex, claimed.claimedUntil, claimed.waitId) === false) return false;
+    if (this.deliveryGenerations.get(key) !== generation) return false;
+    if (signal.aborted) {
+      await this.releaseAbortedClaim(claimed);
+      return false;
+    }
+    inFlight.tookOwnership = true;
     inFlight.leaseExpiresAtMs = claimed.claimedUntil && Number.isFinite(claimed.claimedUntil.getTime())
       ? claimed.claimedUntil.getTime()
       : null;
@@ -228,7 +251,7 @@ export class AgentWakeScheduler {
         this.clearClaimLeaseIfOwned(jobId, taskIndex, claimed.claimedUntil);
         this.failedAttempts.delete(key);
       }
-      return;
+      return true;
     }
     // A claimed wake that was not delivered must go back on the schedule;
     // keeping it claimed strands the parked task with nothing left to wake it.
@@ -242,6 +265,16 @@ export class AgentWakeScheduler {
       this.failedAttempts.set(key, attempts);
       this.clearClaimLeaseIfOwned(jobId, taskIndex, claimed.claimedUntil);
       if (!signal.aborted && this.deliveryGenerations.get(key) === generation) this.schedule(released);
+    }
+    return true;
+  }
+
+  private async releaseAbortedClaim(claimed: AgentTaskWait): Promise<void> {
+    if (!claimed.claimedUntil) return;
+    try {
+      await this.waits.release(claimed.jobId, claimed.taskIndex, claimed.wakeAt, claimed.claimedUntil, claimed.waitId);
+    } catch (error) {
+      console.warn(`[AgentWakeScheduler] Failed to release aborted claim for ${ this.taskKey(claimed.jobId, claimed.taskIndex) }:`, error);
     }
   }
 

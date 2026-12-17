@@ -38,7 +38,14 @@ export class AgentTaskParkingService {
     const scheduledWait = Number.isFinite(request.seconds) && request.seconds > 0
       ? await this.waits.schedule(wait, { delayMs: request.seconds * 1_000 })
       : await this.waits.schedule(wait);
-    if (!await this.parkTask(scheduledWait)) {
+    let parked = false;
+    try {
+      parked = await this.parkTask(scheduledWait);
+    } catch (error) {
+      await this.waits.cancel(jobId, taskIndex, scheduledWait.waitId).catch(() => undefined);
+      throw error;
+    }
+    if (!parked) {
       await this.waits.cancel(jobId, taskIndex, scheduledWait.waitId);
       throw new Error('The delegated task is no longer running and cannot be parked.');
     }
