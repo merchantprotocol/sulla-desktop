@@ -1,0 +1,67 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+import { VaultBrokerError } from '../../../vault-broker';
+
+const RETRY_AFTER_PATTERN = /^\d{1,15}$/;
+const SECRET_KEY_PATTERN = /\bSK[0-9a-fA-F]{32}\b/g;
+
+/** A Twilio failure with the HTTP status and optional Retry-After the caller should see. */
+export class TwilioError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+    public readonly retryAfter?: string,
+    public readonly twilioCode?: number,
+  ) {
+    super(message);
+    this.name = 'TwilioError';
+  }
+
+  static safeRetryAfter(value: unknown): string | undefined {
+    if (typeof value !== 'string' || !RETRY_AFTER_PATTERN.test(value)) return undefined;
+    const seconds = Number(value);
+    return Number.isSafeInteger(seconds) && seconds > 0 ? String(seconds) : undefined;
+  }
+
+  static sanitizeMessage(message: string): string {
+    const cleaned = message.replace(SECRET_KEY_PATTERN, '[REDACTED]').replace(/[\x00-\x1f\x7f]/g, ' ').trim();
+    return cleaned.length > 300 ? `${ cleaned.slice(0, 300) }…` : cleaned;
+  }
+
+  static fromFailure(error: unknown): TwilioError {
+    if (error instanceof TwilioError) return error;
+    if (error instanceof VaultBrokerError) {
+      if (error.status === 429) {
+        return new TwilioError(429, 'Twilio is rate limiting requests. Retry later.', TwilioError.safeRetryAfter(error.retryAfter));
+      }
+      if (error.code === 'credential_field_missing') {
+        return new TwilioError(404, 'Twilio is not connected for this account. Configure it in Integrations.');
+      }
+      if (error.code === 'vault_locked') {
+        return new TwilioError(423, 'Unlock the Vault to use Twilio.');
+      }
+      if (error.code === 'invalid_operation' && error.status === 400) {
+        return new TwilioError(400, TwilioError.sanitizeMessage(error.message));
+      }
+      if (error.code === 'invalid_operation' && error.status === 409) {
+        return new TwilioError(409, 'Twilio settings changed. Start a new request.');
+      }
+      if (error.code === 'twilio_write_outcome_unknown') {
+        return new TwilioError(502, TwilioError.sanitizeMessage(error.message));
+      }
+      if (error.code === 'policy_denied') {
+        return new TwilioError(403, 'Twilio authorization was denied, expired, or the connection changed. Nothing further was sent.');
+      }
+      if (error.code === 'upstream_unavailable' || error.code === 'upstream_timeout') {
+        return new TwilioError(502, 'Twilio did not return a response. Check whether a write succeeded before retrying.');
+      }
+      if (error.status === 400) {
+        return new TwilioError(400, TwilioError.sanitizeMessage(error.message));
+      }
+    }
+    return new TwilioError(503, 'The local Twilio connection is unavailable. Check Vault and try again.');
+  }
+}
