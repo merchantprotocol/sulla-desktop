@@ -38,7 +38,7 @@ export class AgentTranscriptScopedSearchIndexes {
     {
       name:       'idx_agent_job_tasks_agent_job',
       table:      'agent_job_tasks',
-      definition: 'ON agent_job_tasks (agent_id, job_id DESC) WHERE agent_id IS NOT NULL AND thread_id IS NOT NULL',
+      definition: 'ON agent_job_tasks (agent_id, job_id DESC) INCLUDE (thread_id) WHERE agent_id IS NOT NULL AND thread_id IS NOT NULL',
     },
   ];
 
