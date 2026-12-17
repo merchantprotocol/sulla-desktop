@@ -34,7 +34,7 @@ beforeEach(() => {
   f.listeners.clear(); f.on.mockClear(); f.removeListener.mockClear();
   Object.defineProperty(document, 'hidden', { configurable: true, value: false });
   f.agent = { id: 'luna-id', slug: 'codex-luna-worker', name: 'Codex LUNA Worker', description: 'Existing worker', provider: 'codex', modelSlot: 'secondary', modelChoice: { mode: 'class', class: 'fast' }, prompt: 'Original workflow instructions', sourceKind: 'builtin' };
-  f.state = { workers: [{ id: 'luna-id', slug: 'codex-luna-worker' }], agentsList: [], classes: { fast: [], standard: [], frontier: [], coding: [], local: [] }, followProviderOrder: { fast: false }, neverUse: [], providers: [{ id: 'codex', name: 'OpenAI Codex', connected: true, models: [{ id: 'gpt-6-luna', label: 'GPT-6-Luna', efforts: [{ id: 'high' }, { id: 'max' }] }] }, { id: 'claude-code', name: 'Claude Code', connected: true, models: [{ id: 'sonnet', label: 'Sonnet', efforts: [{ id: 'high' }] }] }], workerBindings: { 'codex-luna-worker': { agentId: 'luna-id', revision: 4, editToken: 'old-token', candidates: [{ provider: 'codex', model: 'gpt-6-luna', effort: 'max' }, { provider: 'claude-code', model: 'sonnet', effort: 'high' }] } } };
+  f.state = { workers: [{ id: 'luna-id', slug: 'codex-luna-worker' }], agentsList: [], classes: { fast: [], standard: [], frontier: [], coding: [], subconscious: [], local: [] }, followProviderOrder: { fast: false }, neverUse: [], providers: [{ id: 'codex', name: 'OpenAI Codex', connected: true, models: [{ id: 'gpt-6-luna', label: 'GPT-6-Luna', efforts: [{ id: 'high' }, { id: 'max' }] }] }, { id: 'claude-code', name: 'Claude Code', connected: true, models: [{ id: 'sonnet', label: 'Sonnet', efforts: [{ id: 'high' }] }] }], workerBindings: { 'codex-luna-worker': { agentId: 'luna-id', revision: 4, editToken: 'old-token', candidates: [{ provider: 'codex', model: 'gpt-6-luna', effort: 'max' }, { provider: 'claude-code', model: 'sonnet', effort: 'high' }] } } };
   f.invoke.mockReset(); f.invoke.mockImplementation(async(name:string, ...args:any[]) => {
     await Promise.resolve();
     if (name === 'model-routing:get') return structuredClone(f.state);
@@ -260,7 +260,7 @@ it('cleans the provider listener and periodic refresh on unmount', async() => {
 });
 
 it('keeps shared routing in AI Models without the redundant worker configuration section', async() => {
-  const wrapper = mount(ModelsSection, { global: { stubs: { DefaultsCard: { template: '<div>Shared defaults</div>' }, RoleLedger: { template: '<div>Shared role models</div>' }, RoutingList: { template: '<div />' }, RouteTrace: { template: '<div />' }, PrefMore: { template: '<div />' } } } }); mounted.push(wrapper); await flushPromises();
+  const wrapper = mount(ModelsSection, { global: { stubs: { DefaultsCard: { template: '<div>Shared defaults</div>' }, RoleLedger: { template: '<div>Shared role models</div>' }, RouteTrace: { template: '<div />' }, PrefMore: { template: '<div />' } } } }); mounted.push(wrapper); await flushPromises();
   expect(wrapper.text()).toContain('Shared role models'); expect(wrapper.text()).not.toContain('Agent model mappings'); expect(wrapper.find('[aria-label="Agent model mappings"]').exists()).toBe(false);
 });
 

@@ -66,7 +66,7 @@ const routing = {
   providers:           [],
   agentsList:          [],
   subconsciousList:    [],
-  classes:             { frontier: [], standard: [], fast: [], coding: [], local: [] },
+  classes:             { frontier: [], standard: [], fast: [], coding: [], subconscious: [], local: [] },
   followProviderOrder: {},
   neverUse:            [],
 };
