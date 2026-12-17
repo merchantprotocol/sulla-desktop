@@ -17,16 +17,17 @@ import { modelSelectionModeLabel, providerAccessLabel } from '@pkg/shared/provid
 
 export type RoutingListKey = 'agents' | 'subconscious';
 
-export const CLASS_LABELS: Record<ModelClass, string> = { frontier: 'Frontier', standard: 'Standard', fast: 'Fast', coding: 'Coding', local: 'Local' };
+export const CLASS_LABELS: Record<ModelClass, string> = { frontier: 'Frontier', standard: 'Standard', fast: 'Fast', coding: 'Coding', subconscious: 'Subconscious', local: 'Local' };
 export const CLASS_DESCRIPTIONS: Record<ModelClass, string> = {
-  frontier: 'Hardest reasoning, planning, reviews',
-  standard: 'Everyday chat and most workers',
-  fast:     'Cheap, light, background work',
-  coding:   'Code-writing workers',
-  local:    'Stays on this Mac',
+  frontier:     'Hardest reasoning, planning, reviews',
+  standard:     'Everyday chat and most workers',
+  fast:         'Cheap, light, background work',
+  coding:       'Code-writing workers',
+  subconscious: 'Memory curators, observers, and background watchers',
+  local:        'Stays on this Mac',
 };
 /** Where an agent that asks for an empty class goes instead. Local never leaves the Mac. */
-export const CLASS_FALLBACK: Partial<Record<ModelClass, ModelClass>> = { frontier: 'standard', coding: 'standard', fast: 'standard', standard: 'frontier' };
+export const CLASS_FALLBACK: Partial<Record<ModelClass, ModelClass>> = { frontier: 'standard', coding: 'standard', fast: 'standard', subconscious: 'fast', standard: 'frontier' };
 
 // ── Provider and model display ────────────────────────────────────────────
 

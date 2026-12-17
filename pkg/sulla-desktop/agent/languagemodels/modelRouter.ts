@@ -52,7 +52,7 @@ export function backoffMs(failures: number): number {
 const SETTING = 'modelRouting';
 const HEALTH_SETTING = 'modelRoutingProviderHealth';
 const CATALOG_SETTING = 'modelCatalogCheck';
-const fallback: Partial<Record<ModelClass, ModelClass>> = { frontier: 'standard', coding: 'standard', fast: 'standard', standard: 'frontier' };
+const fallback: Partial<Record<ModelClass, ModelClass>> = { frontier: 'standard', coding: 'standard', fast: 'standard', subconscious: 'fast', standard: 'frontier' };
 const localProviders = new Set(['ollama']);
 const subscriptionProviders = new Set(['claude-code', 'codex', 'antigravity']);
 const providerOrder = Object.keys(PROVIDER_FACTORIES);
@@ -83,7 +83,7 @@ export function classWithFallback(classes: Record<ModelClass, ClassModel[]>, cls
 }
 
 function emptyClasses(): Record<ModelClass, ClassModel[]> {
-  return { frontier: [], standard: [], fast: [], coding: [], local: [] };
+  return { frontier: [], standard: [], fast: [], coding: [], subconscious: [], local: [] };
 }
 
 export function recommendedState(connected = providerOrder): EditableState {
@@ -96,7 +96,7 @@ export function recommendedState(connected = providerOrder): EditableState {
     agentsList: connected.map(provider => ({ provider, class: strongest(provider), enabled: true })),
     subconsciousList: [...connected].sort((a, b) => Number(!localProviders.has(a)) - Number(!localProviders.has(b)) || Number(subscriptionProviders.has(a)) - Number(subscriptionProviders.has(b)) || providerOrder.indexOf(a) - providerOrder.indexOf(b)).map(provider => ({ provider, class: DEFAULT_MODELS[provider]?.fast?.length ? 'fast' : strongest(provider), enabled: !(onlineAlternative && subscriptionProviders.has(provider)) })),
     classes,
-    followProviderOrder: { frontier: true, standard: true, fast: true, coding: true, local: true },
+    followProviderOrder: { frontier: true, standard: true, fast: true, coding: true, subconscious: false, local: true },
     neverUse: [],
   };
 }
