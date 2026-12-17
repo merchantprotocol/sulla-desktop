@@ -229,24 +229,38 @@ export class SessionCostService implements SessionCostReader {
     let fallbackEvents: readonly ExtractedUsageEvent[] = [];
     if (fallbackCandidateAliases.length > 0) {
       fallbackCandidateAliases.sort();
-      const settingsBatch = await this.safeReadSource(
-        'settings_fallback',
-        () => this.repository.fetchSettingsThreadUsageFallback({
-          threadIds: fallbackCandidateAliases,
-          batchSize,
-          timeoutMs,
-        }),
-        coverage,
-      );
-      this.applyBatchCoverage('settings_fallback', settingsBatch, rowCap, coverage);
+      if (boundary.boundaryKind === 'frozen_scope') {
+        const candidateAliasSet = new Set<string>(fallbackCandidateAliases);
+        const frozenRows = (boundary.frozenSettingsFallback ?? []).filter(
+          row => candidateAliasSet.has(row.queriedThreadId),
+        );
+        const fallbackExtracted = this.extractor.extractSettingsFallbackUsage(
+          frozenRows,
+          canonicalMap,
+          excludedThreadIds,
+        );
+        fallbackEvents = fallbackExtracted.events;
+        this.recordFallbackProvenance(boundary, fallbackExtracted.fallbackCanonicalThreadIds, coverage);
+      } else {
+        const settingsBatch = await this.safeReadSource(
+          'settings_fallback',
+          () => this.repository.fetchSettingsThreadUsageFallback({
+            threadIds: fallbackCandidateAliases,
+            batchSize,
+            timeoutMs,
+          }),
+          coverage,
+        );
+        this.applyBatchCoverage('settings_fallback', settingsBatch, rowCap, coverage);
 
-      const fallbackExtracted = this.extractor.extractSettingsFallbackUsage(
-        settingsBatch.rows,
-        canonicalMap,
-        excludedThreadIds,
-      );
-      fallbackEvents = fallbackExtracted.events;
-      this.recordFallbackProvenance(boundary, fallbackExtracted.fallbackCanonicalThreadIds, coverage);
+        const fallbackExtracted = this.extractor.extractSettingsFallbackUsage(
+          settingsBatch.rows,
+          canonicalMap,
+          excludedThreadIds,
+        );
+        fallbackEvents = fallbackExtracted.events;
+        this.recordFallbackProvenance(boundary, fallbackExtracted.fallbackCanonicalThreadIds, coverage);
+      }
     }
 
     // 5. Price every normalized usage event through the frozen/boundary PricingCatalog snapshot.
@@ -777,12 +791,16 @@ export class SessionCostService implements SessionCostReader {
     const isPastWatermark = Number.isFinite(throughMs)
       && throughMs < nowMs - SessionCostService.PAST_WATERMARK_SKEW_MS;
 
-    if (boundary.boundaryKind === 'frozen_scope' || isPastWatermark) {
-      const reason = boundary.boundaryKind === 'frozen_scope'
-        ? 'frozen_scope boundary'
-        : `past watermark (${ boundary.through })`;
+    if (boundary.boundaryKind === 'frozen_scope') {
       coverage.notes.push(
-        `thread_aggregate_unbounded: ${ fallbackCanonicalThreadIds.length } un-transcripted thread(s) used sulla_settings lifetime aggregate fallback against a ${ reason }; counts are not clipped to the watermark.`,
+        `thread_aggregate_unbounded: ${ fallbackCanonicalThreadIds.length } un-transcripted thread(s) used frozen sulla_settings snapshot captured at scope freeze time; counts reflect the lifetime aggregate at freeze time.`,
+      );
+      return;
+    }
+
+    if (isPastWatermark) {
+      coverage.notes.push(
+        `thread_aggregate_unbounded: ${ fallbackCanonicalThreadIds.length } un-transcripted thread(s) used sulla_settings lifetime aggregate fallback against a past watermark (${ boundary.through }); counts are not clipped to the watermark.`,
       );
       return;
     }

@@ -145,6 +145,8 @@ export class SessionSummaryService {
         () => this.repository.fetchChatEvents({
           threadIds:         boundary.resolvedThreadIds,
           throughIso:        boundary.through,
+          throughChatSeq:    boundary.throughChatSeq ?? null,
+          isFrozenScope:     boundary.boundaryKind === 'frozen_scope',
           rowCap,
           previewLimitChars: 0,
           walletPattern,
@@ -156,7 +158,7 @@ export class SessionSummaryService {
         'job_lifecycle',
         () => this.repository.fetchJobLifecycleEvents({
           jobIds:        boundary.resolvedJobIds,
-          threadIds:     boundary.resolvedThreadIds,
+          threadIds:     boundary.boundaryKind === 'frozen_scope' ? [] : boundary.resolvedThreadIds,
           throughIso:    boundary.through,
           walletPattern,
           timeoutMs,
@@ -200,9 +202,11 @@ export class SessionSummaryService {
     for (const node of safeTreeNodes) {
       if (node.jobId) resolvedJobSet.add(node.jobId);
     }
-    for (const jobRow of jobsRes.rows) {
-      if (!this.walletGuard.touchesWalletText(jobRow.jobId)) {
-        resolvedJobSet.add(jobRow.jobId);
+    if (boundary.boundaryKind !== 'frozen_scope') {
+      for (const jobRow of jobsRes.rows) {
+        if (!this.walletGuard.touchesWalletText(jobRow.jobId)) {
+          resolvedJobSet.add(jobRow.jobId);
+        }
       }
     }
 
@@ -222,7 +226,7 @@ export class SessionSummaryService {
 
     const diagnostics = includeDiagnostics
       ? this.walletGuard.filterDiagnostics(
-        this.detectDiagnostics(normalized.entries, safeTreeNodes, jobsRes.rows, boundary.through, coverage),
+        this.detectDiagnostics(normalized.entries, safeTreeNodes, jobsRes.rows, boundary, coverage),
       )
       : [];
 
@@ -354,11 +358,13 @@ export class SessionSummaryService {
     entries: readonly SessionTimelineEntry[],
     treeNodes: readonly TelemetryTreeNode[],
     jobRows: readonly JobLifecycleTelemetryRow[],
-    throughIso: string,
+    boundary: TelemetryBoundary,
     coverage: TelemetryCoverage,
   ): TelemetryDiagnosticObservation[] {
     const observations: TelemetryDiagnosticObservation[] = [];
+    const throughIso = boundary.through;
     const throughMs = Date.parse(throughIso);
+    const isFrozenScope = boundary.boundaryKind === 'frozen_scope';
 
     // 1. Repeated tool failures, retry loops, unpaired calls, and unstored results per thread.
     const failuresByThreadTool = new Map<string, { threadId: string; jobId: string | null; toolName: string; count: number }>();
@@ -512,49 +518,93 @@ export class SessionSummaryService {
     // 2. Unhealthy child jobs observed at or before `through`.
     const evaluatedJobIds = new Set<string>();
     const reportedUnhealthyJobs = new Set<string>();
-    for (const jobRow of jobRows) {
-      evaluatedJobIds.add(jobRow.jobId);
-      const finishedMs = jobRow.finishedAtMs ?? (jobRow.finishedAt ? Date.parse(jobRow.finishedAt) : Number.NaN);
-      const finishedWithinBoundary = Number.isFinite(finishedMs) && finishedMs <= throughMs;
-      const status = (jobRow.taskStatus ?? jobRow.jobStatus ?? '').toLowerCase();
-      if (!SessionSummaryService.UNHEALTHY_JOB_STATUSES.has(status)) continue;
-      // Only flag terminal error/stopped statuses when their finish time is within the boundary (or no finish timestamp exists).
-      if (Number.isFinite(finishedMs) && !finishedWithinBoundary) continue;
-      if (reportedUnhealthyJobs.has(jobRow.jobId)) continue;
-      reportedUnhealthyJobs.add(jobRow.jobId);
-
-      observations.push({
-        code:     'CHILD_JOB_UNHEALTHY',
-        severity: status === 'error' || status === 'failed' || status === 'lost' ? 'error' : 'warning',
-        message:  `Diagnostic observation (not an accepted finding): child job ${ jobRow.jobId } has status "${ status }".`,
-        threadId: jobRow.threadId,
-        jobId:    jobRow.jobId,
-        toolName: null,
-        count:    1,
-      });
-    }
-
-    for (const node of treeNodes) {
-      if (
-        node.depth === 0
-        || !node.jobId
-        || evaluatedJobIds.has(node.jobId)
-        || reportedUnhealthyJobs.has(node.jobId)
-      ) {
-        continue;
+    if (isFrozenScope) {
+      // MF-4 & GAP-A3-5: For frozen scopes, derive CHILD_JOB_UNHEALTHY from frozen
+      // boundary.treeNodes (including depth === 0 nodes with jobId !== null) rather than
+      // mutable live jobRow.taskStatus/jobStatus.
+      const frozenJobNodeIds = new Set<string>();
+      for (const node of treeNodes) {
+        if (!node.jobId) continue;
+        frozenJobNodeIds.add(node.jobId);
+        if (reportedUnhealthyJobs.has(node.jobId)) continue;
+        const status = (node.status ?? '').toLowerCase();
+        if (!SessionSummaryService.UNHEALTHY_JOB_STATUSES.has(status)) continue;
+        reportedUnhealthyJobs.add(node.jobId);
+        observations.push({
+          code:     'CHILD_JOB_UNHEALTHY',
+          severity: status === 'error' || status === 'failed' || status === 'lost' ? 'error' : 'warning',
+          message:  `Diagnostic observation (not an accepted finding): child job ${ node.jobId } has status "${ status }".`,
+          threadId: node.threadId,
+          jobId:    node.jobId,
+          toolName: null,
+          count:    1,
+        });
       }
-      const status = (node.status ?? '').toLowerCase();
-      if (!SessionSummaryService.UNHEALTHY_JOB_STATUSES.has(status)) continue;
-      reportedUnhealthyJobs.add(node.jobId);
-      observations.push({
-        code:     'CHILD_JOB_UNHEALTHY',
-        severity: status === 'error' || status === 'failed' || status === 'lost' ? 'error' : 'warning',
-        message:  `Diagnostic observation (not an accepted finding): child job ${ node.jobId } has status "${ status }".`,
-        threadId: node.threadId,
-        jobId:    node.jobId,
-        toolName: null,
-        count:    1,
-      });
+
+      // For direct-seed jobs that had no treeNode at freeze time, only consider rows
+      // whose finish timestamp is finite and strictly <= throughMs (never NaN or > throughMs).
+      for (const jobRow of jobRows) {
+        if (frozenJobNodeIds.has(jobRow.jobId) || reportedUnhealthyJobs.has(jobRow.jobId)) continue;
+        const finishedMs = jobRow.finishedAtMs ?? (jobRow.finishedAt ? Date.parse(jobRow.finishedAt) : Number.NaN);
+        if (!Number.isFinite(finishedMs) || finishedMs > throughMs) continue;
+        const status = (jobRow.taskStatus ?? jobRow.jobStatus ?? '').toLowerCase();
+        if (!SessionSummaryService.UNHEALTHY_JOB_STATUSES.has(status)) continue;
+        reportedUnhealthyJobs.add(jobRow.jobId);
+        observations.push({
+          code:     'CHILD_JOB_UNHEALTHY',
+          severity: status === 'error' || status === 'failed' || status === 'lost' ? 'error' : 'warning',
+          message:  `Diagnostic observation (not an accepted finding): child job ${ jobRow.jobId } has status "${ status }".`,
+          threadId: jobRow.threadId,
+          jobId:    jobRow.jobId,
+          toolName: null,
+          count:    1,
+        });
+      }
+    } else {
+      for (const jobRow of jobRows) {
+        evaluatedJobIds.add(jobRow.jobId);
+        const finishedMs = jobRow.finishedAtMs ?? (jobRow.finishedAt ? Date.parse(jobRow.finishedAt) : Number.NaN);
+        const finishedWithinBoundary = Number.isFinite(finishedMs) && finishedMs <= throughMs;
+        const status = (jobRow.taskStatus ?? jobRow.jobStatus ?? '').toLowerCase();
+        if (!SessionSummaryService.UNHEALTHY_JOB_STATUSES.has(status)) continue;
+        // Only flag terminal error/stopped statuses when their finish time is within the boundary (or no finish timestamp exists).
+        if (Number.isFinite(finishedMs) && !finishedWithinBoundary) continue;
+        if (reportedUnhealthyJobs.has(jobRow.jobId)) continue;
+        reportedUnhealthyJobs.add(jobRow.jobId);
+
+        observations.push({
+          code:     'CHILD_JOB_UNHEALTHY',
+          severity: status === 'error' || status === 'failed' || status === 'lost' ? 'error' : 'warning',
+          message:  `Diagnostic observation (not an accepted finding): child job ${ jobRow.jobId } has status "${ status }".`,
+          threadId: jobRow.threadId,
+          jobId:    jobRow.jobId,
+          toolName: null,
+          count:    1,
+        });
+      }
+
+      for (const node of treeNodes) {
+        if (
+          node.depth === 0
+          || !node.jobId
+          || evaluatedJobIds.has(node.jobId)
+          || reportedUnhealthyJobs.has(node.jobId)
+        ) {
+          continue;
+        }
+        const status = (node.status ?? '').toLowerCase();
+        if (!SessionSummaryService.UNHEALTHY_JOB_STATUSES.has(status)) continue;
+        reportedUnhealthyJobs.add(node.jobId);
+        observations.push({
+          code:     'CHILD_JOB_UNHEALTHY',
+          severity: status === 'error' || status === 'failed' || status === 'lost' ? 'error' : 'warning',
+          message:  `Diagnostic observation (not an accepted finding): child job ${ node.jobId } has status "${ status }".`,
+          threadId: node.threadId,
+          jobId:    node.jobId,
+          toolName: null,
+          count:    1,
+        });
+      }
     }
 
     // 3. Incomplete coverage / caps / timeouts.

@@ -129,21 +129,27 @@ export class TelemetryScopeRepository {
           NULLIF(btrim(ch.thread_id), '') AS thread_id,
           NULLIF(btrim(ch.thread_state->'thread'->>'backendThreadId'), '') AS backend_thread_id
         FROM conversation_history ch
-        WHERE ch.deleted_at IS NULL AND ch.id = ANY($1::text[])
+        WHERE (ch.deleted_at IS NULL OR ch.deleted_at > $2::timestamptz)
+          AND (ch.created_at IS NULL OR ch.created_at <= $2::timestamptz)
+          AND ch.id = ANY($1::text[])
         UNION
         SELECT
           ch.id AS conversation_id,
           NULLIF(btrim(ch.thread_id), '') AS thread_id,
           NULLIF(btrim(ch.thread_state->'thread'->>'backendThreadId'), '') AS backend_thread_id
         FROM conversation_history ch
-        WHERE ch.deleted_at IS NULL AND ch.thread_id = ANY($1::text[])
+        WHERE (ch.deleted_at IS NULL OR ch.deleted_at > $2::timestamptz)
+          AND (ch.created_at IS NULL OR ch.created_at <= $2::timestamptz)
+          AND ch.thread_id = ANY($1::text[])
         UNION
         SELECT
           ch.id AS conversation_id,
           NULLIF(btrim(ch.thread_id), '') AS thread_id,
           NULLIF(btrim(ch.thread_state->'thread'->>'backendThreadId'), '') AS backend_thread_id
         FROM conversation_history ch
-        WHERE ch.deleted_at IS NULL AND ch.thread_state->'thread'->>'backendThreadId' = ANY($1::text[])
+        WHERE (ch.deleted_at IS NULL OR ch.deleted_at > $2::timestamptz)
+          AND (ch.created_at IS NULL OR ch.created_at <= $2::timestamptz)
+          AND ch.thread_state->'thread'->>'backendThreadId' = ANY($1::text[])
       ),
       seed_jobs_direct AS (
         SELECT j.job_id, j.parent_thread_id, j.parent_job_id
@@ -188,7 +194,7 @@ export class TelemetryScopeRepository {
           NULLIF(btrim(ch.thread_id), '') AS thread_id,
           NULLIF(btrim(ch.thread_state->'thread'->>'backendThreadId'), '') AS backend_thread_id
         FROM conversation_history ch
-        WHERE ch.deleted_at IS NULL
+        WHERE (ch.deleted_at IS NULL OR ch.deleted_at > $2::timestamptz)
           AND ch.id IN (SELECT st.thread_id FROM seed_tasks st WHERE st.thread_id IS NOT NULL)
         UNION
         SELECT
@@ -196,7 +202,7 @@ export class TelemetryScopeRepository {
           NULLIF(btrim(ch.thread_id), '') AS thread_id,
           NULLIF(btrim(ch.thread_state->'thread'->>'backendThreadId'), '') AS backend_thread_id
         FROM conversation_history ch
-        WHERE ch.deleted_at IS NULL
+        WHERE (ch.deleted_at IS NULL OR ch.deleted_at > $2::timestamptz)
           AND ch.thread_id IN (SELECT st.thread_id FROM seed_tasks st WHERE st.thread_id IS NOT NULL)
         UNION
         SELECT
@@ -204,7 +210,7 @@ export class TelemetryScopeRepository {
           NULLIF(btrim(ch.thread_id), '') AS thread_id,
           NULLIF(btrim(ch.thread_state->'thread'->>'backendThreadId'), '') AS backend_thread_id
         FROM conversation_history ch
-        WHERE ch.deleted_at IS NULL
+        WHERE (ch.deleted_at IS NULL OR ch.deleted_at > $2::timestamptz)
           AND ch.thread_state->'thread'->>'backendThreadId' IN (SELECT st.thread_id FROM seed_tasks st WHERE st.thread_id IS NOT NULL)
       ),
       seed_roots AS (
@@ -307,9 +313,20 @@ export class TelemetryScopeRepository {
     threadIds: readonly string[],
     walletPattern: string,
     timeoutMs?: number,
+    throughIso?: string | null,
   ): Promise<ScopeConversationRow[]> {
     const ids = this.cleanIds(threadIds);
     if (ids.length === 0) return [];
+
+    const effectiveThroughIso = typeof throughIso === 'string' && throughIso.trim().length > 0
+      ? throughIso.trim()
+      : null;
+    const chAliveClause = effectiveThroughIso !== null
+      ? '(ch.deleted_at IS NULL OR ch.deleted_at > $3::timestamptz)'
+      : 'ch.deleted_at IS NULL';
+    const queryParams = effectiveThroughIso !== null
+      ? [ids, walletPattern, effectiveThroughIso]
+      : [ids, walletPattern];
 
     const rows = await this.read<{
       id: string;
@@ -328,11 +345,11 @@ export class TelemetryScopeRepository {
       wallet_origin_sql: boolean | null;
     }>(`
       WITH matched_ids AS (
-        SELECT ch.id FROM conversation_history ch WHERE ch.deleted_at IS NULL AND ch.id = ANY($1::text[])
+        SELECT ch.id FROM conversation_history ch WHERE ${ chAliveClause } AND ch.id = ANY($1::text[])
         UNION
-        SELECT ch.id FROM conversation_history ch WHERE ch.deleted_at IS NULL AND ch.thread_id = ANY($1::text[])
+        SELECT ch.id FROM conversation_history ch WHERE ${ chAliveClause } AND ch.thread_id = ANY($1::text[])
         UNION
-        SELECT ch.id FROM conversation_history ch WHERE ch.deleted_at IS NULL AND ch.thread_state->'thread'->>'backendThreadId' = ANY($1::text[])
+        SELECT ch.id FROM conversation_history ch WHERE ${ chAliveClause } AND ch.thread_state->'thread'->>'backendThreadId' = ANY($1::text[])
       )
       SELECT
         ch.id,
@@ -351,7 +368,7 @@ export class TelemetryScopeRepository {
         (concat_ws(' ', ch.title, ch.summary, ch.last_summary, ch.last_message_preview, ch.url) ~* $2) AS wallet_origin_sql
       FROM conversation_history ch
       JOIN matched_ids m ON m.id = ch.id
-    `, [ids, walletPattern], timeoutMs);
+    `, queryParams, timeoutMs);
 
     return rows.map(row => ({
       id:                 row.id,

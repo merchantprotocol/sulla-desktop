@@ -183,6 +183,8 @@ export interface TranscriptMessageThreadsQueryParams {
 export interface ChatEventQueryParams {
   readonly threadIds: readonly string[];
   readonly throughIso: string;
+  readonly throughChatSeq?: string | null;
+  readonly isFrozenScope?: boolean;
   readonly afterFloorIso?: string | null;
   readonly rowCap: number;
   readonly minPerBatch?: number;
@@ -805,9 +807,25 @@ export class SessionTelemetryRepository {
       const walletParam = p.add(params.walletPattern);
       const previewParam = p.add(previewCap);
       const limitParam = p.add(perBatchLimit + 1);
+      const freezeMode = params.isFrozenScope === true || this.isDigitString(params.throughChatSeq);
+      const chAlive = freezeMode
+        ? `(ch.deleted_at IS NULL OR ch.deleted_at > ${ throughParam }::timestamptz)`
+        : 'ch.deleted_at IS NULL';
+      const aAlive = freezeMode
+        ? `(a.deleted_at IS NULL OR a.deleted_at > ${ throughParam }::timestamptz)`
+        : 'a.deleted_at IS NULL';
+      const mAlive = freezeMode
+        ? `(m.deleted_at IS NULL OR m.deleted_at > ${ throughParam }::timestamptz)`
+        : 'm.deleted_at IS NULL';
+      const seqClause = this.isDigitString(params.throughChatSeq)
+        ? `AND m.seq <= ${ p.add(params.throughChatSeq) }::bigint`
+        : '';
       const afterClause = params.afterFloorIso
         ? `AND m.created_at >= ${ p.add(params.afterFloorIso) }::timestamptz`
         : '';
+      const postWatermarkToolMutation = freezeMode
+        ? this.chatPostWatermarkToolMutationExpr('m', throughParam)
+        : 'FALSE';
 
       try {
         const rows = await this.read<{
@@ -835,7 +853,7 @@ export class SessionTelemetryRepository {
               COALESCE(NULLIF(btrim(ch.thread_state->'thread'->>'backendThreadId'), ''), NULLIF(btrim(ch.thread_id), ''), ch.id) AS transcript_thread_id,
               ch.agent_id
             FROM conversation_history ch
-            WHERE ch.deleted_at IS NULL AND ch.id = ANY(${ threadsParam }::text[])
+            WHERE ${ chAlive } AND ch.id = ANY(${ threadsParam }::text[])
               AND NOT (concat_ws(' ', ch.title, ch.summary, ch.last_summary, ch.last_message_preview, ch.url) ~* ${ walletParam })
             UNION
             SELECT
@@ -844,7 +862,7 @@ export class SessionTelemetryRepository {
               COALESCE(NULLIF(btrim(ch.thread_state->'thread'->>'backendThreadId'), ''), NULLIF(btrim(ch.thread_id), ''), ch.id) AS transcript_thread_id,
               ch.agent_id
             FROM conversation_history ch
-            WHERE ch.deleted_at IS NULL AND ch.thread_id = ANY(${ threadsParam }::text[])
+            WHERE ${ chAlive } AND ch.thread_id = ANY(${ threadsParam }::text[])
               AND NOT (concat_ws(' ', ch.title, ch.summary, ch.last_summary, ch.last_message_preview, ch.url) ~* ${ walletParam })
             UNION
             SELECT
@@ -853,7 +871,7 @@ export class SessionTelemetryRepository {
               COALESCE(NULLIF(btrim(ch.thread_state->'thread'->>'backendThreadId'), ''), NULLIF(btrim(ch.thread_id), ''), ch.id) AS transcript_thread_id,
               ch.agent_id
             FROM conversation_history ch
-            WHERE ch.deleted_at IS NULL AND ch.thread_state->'thread'->>'backendThreadId' = ANY(${ threadsParam }::text[])
+            WHERE ${ chAlive } AND ch.thread_state->'thread'->>'backendThreadId' = ANY(${ threadsParam }::text[])
               AND NOT (concat_ws(' ', ch.title, ch.summary, ch.last_summary, ch.last_message_preview, ch.url) ~* ${ walletParam })
           ),
           chat_rows AS (
@@ -870,8 +888,14 @@ export class SessionTelemetryRepository {
               m.created_at AS at,
               m.tool_name,
               m.tool_call_id AS call_id,
-              m.tool_result,
-              m.content,
+              CASE
+                WHEN m.tool_name IS NOT NULL AND ${ postWatermarkToolMutation } THEN NULL::jsonb
+                ELSE m.tool_result
+              END AS tool_result,
+              CASE
+                WHEN m.tool_name IS NOT NULL AND ${ postWatermarkToolMutation } THEN NULL::text
+                ELSE m.content
+              END AS content,
               m.tool_calls,
               call.value AS call_json
             FROM matched_conv mc
@@ -884,7 +908,8 @@ export class SessionTelemetryRepository {
                 AND jsonb_typeof(m.tool_calls) IS DISTINCT FROM 'array'
                 AND m.tool_call_id IS NOT NULL
                 AND a.conversation_id = m.conversation_id
-                AND a.deleted_at IS NULL
+                AND ${ aAlive }
+                AND a.created_at <= ${ throughParam }::timestamptz
                 AND a.seq < m.seq
                 AND a.seq >= m.seq - 500
                 AND jsonb_typeof(a.tool_calls) = 'array'
@@ -905,8 +930,9 @@ export class SessionTelemetryRepository {
               ORDER BY (c.value->>'id' = m.tool_call_id) DESC NULLS LAST
               LIMIT 1
             ) call ON TRUE
-            WHERE m.deleted_at IS NULL
+            WHERE ${ mAlive }
               AND m.created_at <= ${ throughParam }::timestamptz
+              ${ seqClause }
               ${ afterClause }
               AND NOT (concat_ws(' ', m.tool_name, m.content, m.tool_calls::text, call.value::text, m.tool_result::text) ~* ${ walletParam })
               AND (
@@ -1042,6 +1068,32 @@ export class SessionTelemetryRepository {
       if (batchJobs.length === 0 && batchThreads.length === 0) continue;
 
       try {
+        const matchedJobsCte = batchThreads.length === 0
+          ? `
+          WITH matched_jobs AS (
+            SELECT j.job_id
+            FROM agent_jobs j
+            WHERE j.job_id = ANY($1::text[])
+              AND j.created_at <= $2::timestamptz
+          )`
+          : `
+          WITH matched_jobs AS (
+            SELECT j.job_id
+            FROM agent_jobs j
+            WHERE j.job_id = ANY($1::text[])
+              AND j.created_at <= $3::timestamptz
+            UNION
+            SELECT t.job_id
+            FROM agent_job_tasks t
+            JOIN agent_jobs j ON j.job_id = t.job_id
+            WHERE t.thread_id = ANY($2::text[])
+              AND j.created_at <= $3::timestamptz
+          )`;
+        const walletParamIndex = batchThreads.length === 0 ? '$3' : '$4';
+        const queryParams = batchThreads.length === 0
+          ? [batchJobs, params.throughIso, params.walletPattern]
+          : [batchJobs, batchThreads, params.throughIso, params.walletPattern];
+
         const rows = await this.read<{
           job_id: string;
           task_index: number | string | null;
@@ -1064,18 +1116,7 @@ export class SessionTelemetryRepository {
           finished_at_ms: number | string | null;
           returned_at_ms: number | string | null;
         }>(`
-          WITH matched_jobs AS (
-            SELECT j.job_id
-            FROM agent_jobs j
-            WHERE j.job_id = ANY($1::text[])
-              AND j.created_at <= $3::timestamptz
-            UNION
-            SELECT t.job_id
-            FROM agent_job_tasks t
-            JOIN agent_jobs j ON j.job_id = t.job_id
-            WHERE t.thread_id = ANY($2::text[])
-              AND j.created_at <= $3::timestamptz
-          )
+          ${ matchedJobsCte }
           SELECT
             j.job_id,
             t.task_index,
@@ -1101,10 +1142,10 @@ export class SessionTelemetryRepository {
           JOIN agent_jobs j ON j.job_id = mj.job_id
           LEFT JOIN agent_job_tasks t ON t.job_id = j.job_id
           WHERE NOT (
-            concat_ws(' ', t.label, t.summary, t.stop_reason, t.wait_reason, j.error, j.stop_reason, j.results::text) ~* $4
+            concat_ws(' ', t.label, t.summary, t.stop_reason, t.wait_reason, j.error, j.stop_reason, j.results::text) ~* ${ walletParamIndex }
           )
           ORDER BY j.created_at ASC, j.job_id ASC, t.task_index ASC NULLS FIRST
-        `, [batchJobs, batchThreads, params.throughIso, params.walletPattern], params.timeoutMs);
+        `, queryParams, params.timeoutMs);
 
         scannedRows += rows.length;
         for (const row of rows) {
@@ -1362,12 +1403,40 @@ export class SessionTelemetryRepository {
     throughIso: string | null,
     walletPattern: string,
     timeoutMs?: number,
+    throughChatSeq?: string | null,
+    isFrozenScope?: boolean,
   ): Promise<SingleChatRow | null> {
     if (!rowId) return null;
+    if (
+      rowId.startsWith('seq_')
+      && this.isDigitString(rowId.slice(4))
+      && this.isDigitString(throughChatSeq)
+      && BigInt(rowId.slice(4)) > BigInt(throughChatSeq)
+    ) {
+      return null;
+    }
 
     const p = new SqlParamList();
     const walletParam = p.add(walletPattern);
-    const throughClause = throughIso ? `AND m.created_at <= ${ p.add(throughIso) }::timestamptz` : '';
+    const throughParam = throughIso ? p.add(throughIso) : null;
+    const throughClause = throughParam ? `AND m.created_at <= ${ throughParam }::timestamptz` : '';
+    const seqClause = this.isDigitString(throughChatSeq)
+      ? `AND m.seq <= ${ p.add(throughChatSeq) }::bigint`
+      : '';
+    const freezeMode = throughParam !== null && (isFrozenScope === true || this.isDigitString(throughChatSeq));
+    const chAlive = freezeMode
+      ? `(ch.deleted_at IS NULL OR ch.deleted_at > ${ throughParam }::timestamptz)`
+      : 'ch.deleted_at IS NULL';
+    const aAlive = freezeMode
+      ? `(a.deleted_at IS NULL OR a.deleted_at > ${ throughParam }::timestamptz)`
+      : 'a.deleted_at IS NULL';
+    const aThroughClause = throughParam ? `AND a.created_at <= ${ throughParam }::timestamptz` : '';
+    const mAlive = freezeMode
+      ? `(m.deleted_at IS NULL OR m.deleted_at > ${ throughParam }::timestamptz)`
+      : 'm.deleted_at IS NULL';
+    const postWatermarkToolMutation = freezeMode && throughParam !== null
+      ? this.chatPostWatermarkToolMutationExpr('m', throughParam)
+      : 'FALSE';
 
     let convCte = '';
     let matchPredicate: string;
@@ -1376,11 +1445,11 @@ export class SessionTelemetryRepository {
       const threadParam = p.add(canonicalThreadId);
       convCte = `
       WITH matched_conv_ids AS (
-        SELECT ch.id FROM conversation_history ch WHERE ch.deleted_at IS NULL AND ch.id = ${ threadParam }
+        SELECT ch.id FROM conversation_history ch WHERE ${ chAlive } AND ch.id = ${ threadParam }
         UNION
-        SELECT ch.id FROM conversation_history ch WHERE ch.deleted_at IS NULL AND ch.thread_id = ${ threadParam }
+        SELECT ch.id FROM conversation_history ch WHERE ${ chAlive } AND ch.thread_id = ${ threadParam }
         UNION
-        SELECT ch.id FROM conversation_history ch WHERE ch.deleted_at IS NULL AND ch.thread_state->'thread'->>'backendThreadId' = ${ threadParam }
+        SELECT ch.id FROM conversation_history ch WHERE ${ chAlive } AND ch.thread_state->'thread'->>'backendThreadId' = ${ threadParam }
       )`;
       matchPredicate = `m.conversation_id IN (SELECT id FROM matched_conv_ids) AND m.seq = ${ seqParam }::bigint`;
     } else {
@@ -1416,9 +1485,15 @@ export class SessionTelemetryRepository {
         m.created_at AS at,
         m.tool_name,
         m.tool_call_id AS call_id,
-        m.content,
+        CASE
+          WHEN m.tool_name IS NOT NULL AND ${ postWatermarkToolMutation } THEN NULL::text
+          ELSE m.content
+        END AS content,
         call.value AS call_json,
-        m.tool_result
+        CASE
+          WHEN m.tool_name IS NOT NULL AND ${ postWatermarkToolMutation } THEN NULL::jsonb
+          ELSE m.tool_result
+        END AS tool_result
       FROM conversation_messages m
       JOIN conversation_history ch ON ch.id = m.conversation_id
       LEFT JOIN LATERAL (
@@ -1428,7 +1503,8 @@ export class SessionTelemetryRepository {
           AND jsonb_typeof(m.tool_calls) IS DISTINCT FROM 'array'
           AND m.tool_call_id IS NOT NULL
           AND a.conversation_id = m.conversation_id
-          AND a.deleted_at IS NULL
+          AND ${ aAlive }
+          ${ aThroughClause }
           AND a.seq < m.seq
           AND a.seq >= m.seq - 500
           AND jsonb_typeof(a.tool_calls) = 'array'
@@ -1450,9 +1526,10 @@ export class SessionTelemetryRepository {
         LIMIT 1
       ) call ON TRUE
       WHERE ${ matchPredicate }
-        AND m.deleted_at IS NULL
-        AND ch.deleted_at IS NULL
+        AND ${ mAlive }
+        AND ${ chAlive }
         ${ throughClause }
+        ${ seqClause }
         AND NOT (
           concat_ws(
             ' ',
@@ -1621,11 +1698,11 @@ export class SessionTelemetryRepository {
         wallet_origin_sql: boolean | null;
       }>(`
         WITH matched_ids AS (
-          SELECT ch.id FROM conversation_history ch WHERE ch.deleted_at IS NULL AND ch.id = ANY($1::text[])
+          SELECT ch.id FROM conversation_history ch WHERE (ch.deleted_at IS NULL OR ch.deleted_at > $3::timestamptz) AND ch.id = ANY($1::text[])
           UNION
-          SELECT ch.id FROM conversation_history ch WHERE ch.deleted_at IS NULL AND ch.thread_id = ANY($1::text[])
+          SELECT ch.id FROM conversation_history ch WHERE (ch.deleted_at IS NULL OR ch.deleted_at > $3::timestamptz) AND ch.thread_id = ANY($1::text[])
           UNION
-          SELECT ch.id FROM conversation_history ch WHERE ch.deleted_at IS NULL AND ch.thread_state->'thread'->>'backendThreadId' = ANY($1::text[])
+          SELECT ch.id FROM conversation_history ch WHERE (ch.deleted_at IS NULL OR ch.deleted_at > $3::timestamptz) AND ch.thread_state->'thread'->>'backendThreadId' = ANY($1::text[])
         )
         SELECT
           ch.id,
@@ -1634,7 +1711,7 @@ export class SessionTelemetryRepository {
           (concat_ws(' ', ch.title, ch.summary, ch.last_summary, ch.last_message_preview, ch.url) ~* $2) AS wallet_origin_sql
         FROM conversation_history ch
         JOIN matched_ids m ON m.id = ch.id
-      `, [cleanThreads, walletPattern], timeoutMs);
+      `, [cleanThreads, walletPattern, throughIso], timeoutMs);
 
       for (const row of convRows) {
         aliases.add(row.id);
@@ -1763,6 +1840,46 @@ export class SessionTelemetryRepository {
           OR right(${ normalized }, length(w.id) + 1) = '-' || (regexp_replace(w.id, '[^A-Za-z0-9_.-]', '-', 'g'))
           OR right(w.id, length(${ normalized }) + 1) = '-' || ${ normalized }
         )
+    )`;
+  }
+
+  /**
+   * MF-3 post-watermark `tool_result` masking predicate for frozen-scope chat reads.
+   *
+   * Masks `tool_result` ONLY when:
+   * - the row was updated after `through` AND NOT purely by a post-freeze soft-delete
+   *   (`updated_at > through AND (deleted_at IS NULL OR updated_at < deleted_at)`), OR
+   * - `tool_result` JSON carries an explicit `completedAt` or `finishedAt` strictly `> through`
+   *   (wrapped in `CASE WHEN` so PostgreSQL never evaluates `::timestamptz` or `to_timestamp` on
+   *   malformed or out-of-range strings).
+   */
+  private chatPostWatermarkToolMutationExpr(alias: string, throughParam: string): string {
+    const safeIsoRe = '^[1-9][0-9]{3}-((0[13578]|1[02])-(0[1-9]|[12][0-9]|3[01])|(0[469]|11)-(0[1-9]|[12][0-9]|30)|02-(0[1-9]|1[0-9]|2[0-8]))[T ]([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]+)?(Z|[+-](0[0-9]|1[0-5]):[0-5][0-9])$';
+    const safeEpochMsRe = '^[0-9]{12,15}$';
+    const checkJsonTs = (key: string): string => {
+      const expr = `NULLIF(btrim(${ alias }.tool_result->>'${ key }'), '')`;
+      return `(
+          CASE
+            WHEN ${ expr } ~ '${ safeIsoRe }' THEN (${ expr })::timestamptz > ${ throughParam }::timestamptz
+            WHEN ${ expr } ~ '${ safeEpochMsRe }' THEN to_timestamp(((${ expr })::double precision) / 1000.0) > ${ throughParam }::timestamptz
+            ELSE FALSE
+          END
+        )`;
+    };
+    return `(
+      (
+        ${ alias }.updated_at > ${ throughParam }::timestamptz
+        AND (${ alias }.deleted_at IS NULL OR ${ alias }.updated_at < ${ alias }.deleted_at)
+      )
+      OR (
+        jsonb_typeof(${ alias }.tool_result) = 'object'
+        AND (
+          ${ checkJsonTs('completedAt') }
+          OR ${ checkJsonTs('finishedAt') }
+          OR ${ checkJsonTs('completed_at') }
+          OR ${ checkJsonTs('finished_at') }
+        )
+      )
     )`;
   }
 
