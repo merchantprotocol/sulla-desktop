@@ -31,6 +31,7 @@ describe('restart completion claim ownership', () => {
     const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
     const { parkedAgentRehydrator } = await import('../../../services/ParkedAgentRehydrator');
     vi.spyOn(await import('../../../services/GraphRegistry'), 'getAgentIdForTrigger').mockResolvedValue('builder');
+    vi.spyOn(parkedAgentRehydrator, 'terminalDelegatedTask').mockResolvedValue(undefined);
     vi.spyOn(parkedAgentRehydrator, 'resolve').mockResolvedValue({
       job: { jobId: 'job-1' }, task: { ...task, returnedAt: undefined }, taskIndex: 3, agentId: 'builder',
     } as any);

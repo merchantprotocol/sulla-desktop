@@ -81,7 +81,7 @@ describe('BackendGraphWebSocketService stop_run scope', () => {
     const { abortJob } = await import('../../../tools/agents/jobRegistry');
     const parentAbort = new AbortController();
     const service = Object.create(BackendGraphWebSocketService.prototype) as any;
-    service.activeAborts = new Map([['desktop|parent-thread', { abort: () => parentAbort.abort() }]]);
+    service.activeAborts = new Map([['desktop|parent-thread', { stop: () => parentAbort.abort() }]]);
 
     await service.handleChannelMessage('desktop', 'sulla-desktop', { type: 'stop_run', data: { threadId: 'parent-thread' } });
 
@@ -95,7 +95,7 @@ describe('BackendGraphWebSocketService stop_run scope', () => {
     const current = new AbortController();
     const service = Object.create(BackendGraphWebSocketService.prototype) as any;
     service.relayRuns = new Map([['relay-thread', { id: 'next', controller: new AbortController() }]]);
-    service.activeAborts = new Map([['mobile-relay|relay-thread', { abort: () => current.abort() }]]);
+    service.activeAborts = new Map([['mobile-relay|relay-thread', { stop: () => current.abort() }]]);
     await service.handleChannelMessage('mobile-relay', 'sulla-desktop', { type: 'stop_run', data: { threadId: 'relay-thread', relayRunId: 'stale' } });
     expect(current.signal.aborted).toBe(false);
     await service.handleChannelMessage('mobile-relay', 'sulla-desktop', { type: 'stop_run', data: { threadId: 'relay-thread', relayRunId: 'next' } });
