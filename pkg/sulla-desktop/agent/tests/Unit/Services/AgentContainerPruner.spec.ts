@@ -700,12 +700,19 @@ describe('AgentContainerPruneScheduler', () => {
   it('single-flights overlapping timer passes and logs the joined caller', async() => {
     let settle!: (result: AgentContainerPruneLastResult) => void;
     const result = {} as AgentContainerPruneLastResult;
-    const pruner = { runScheduledPass: vi.fn(() => new Promise<AgentContainerPruneLastResult>(resolve => { settle = value => resolve(value) })) };
+    let entered!: () => void;
+    const passEntered = new Promise<void>(resolve => { entered = resolve });
+    const pruner = {
+      runScheduledPass: vi.fn(() => {
+        entered();
+        return new Promise<AgentContainerPruneLastResult>(resolve => { settle = value => resolve(value) });
+      }),
+    };
     const logger = loggerHarness();
     const scheduler = new AgentContainerPruneScheduler(pruner, logger);
 
     const first = scheduler.runNow();
-    await Promise.resolve();
+    await passEntered;
     const second = scheduler.runNow();
     expect(pruner.runScheduledPass).toHaveBeenCalledTimes(1);
     expect(logger.info).toHaveBeenCalledWith('Agent-container prune tick joined the active single-flight pass.');

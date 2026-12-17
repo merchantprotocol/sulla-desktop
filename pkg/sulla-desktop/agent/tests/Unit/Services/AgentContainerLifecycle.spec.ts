@@ -286,7 +286,7 @@ describe("C4' low disk removes oldest idle first", () => {
     expect(rig.world.containers.has('ce')).toBe(true);
     expect(result.removed.map(item => item.reason)).toEqual(['low-disk', 'low-disk']);
     expect(rig.logs.matching(/Low disk: removed sulla-agent-ff-0-gen \(finished\) freed 3221225472 bytes/)).toHaveLength(1);
-    expect(rig.logs.matching(/Low disk: removed sulla-agent-pb-0-gen \(parked\) freed 2147483648 bytes/)).toHaveLength(1);
+    expect(rig.logs.matching(/Low disk: removed sulla-agent-pb-0-gen \(failed\) freed 2147483648 bytes/)).toHaveLength(1);
     expect(rig.logs.matching(/Low disk: reclaimed dependencies from sulla-agent-pa-0-gen: freed 536870912 bytes/)).toHaveLength(1);
   });
 

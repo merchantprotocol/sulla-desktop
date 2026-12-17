@@ -11,6 +11,8 @@
 // container is only removed when its own git-state receipt proves every repo
 // clean. Unpushed, missing, stale or foreign receipts keep the container.
 
+import { createHash } from 'node:crypto';
+
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { WORKSPACE_GIT_STATE_RECEIPT_VERSION } from '@pkg/agent/services/AgentWorkspaceGitStateRecorder';
@@ -58,7 +60,7 @@ const SETTINGS: AgentContainerLifecycleSettings = {
 
 /** One generation of an agent container, exited `idleMs` ago unless overridden. */
 function generation(id: string, jobId: string, idleMs: number, overrides: Partial<AgentContainerInventoryItem> = {}): AgentContainerInventoryItem {
-  const hash = Buffer.from(jobId).toString('hex').padEnd(32, '0').slice(0, 32);
+  const hash = createHash('sha256').update(jobId).digest('hex').slice(0, 32);
   return {
     id,
     name:   `sulla-agent-${ jobId }-0-${ id }`,
@@ -541,8 +543,9 @@ describe('S5 · dead containers of finished jobs are removed; parked, chat and u
       repos: [{ path: '/workspace/repo', branch: 'main', head: 'a', dirtyFiles: 0, unpushedCommits: 0, upstream: 'origin/main' }],
     });
     const probe = vi.fn(async() => ({ state: 'unpushed-work' as const, detail: '/var/tmp/deep/a/b/c/d/repo branch wip 2 unpushed commits/stashes, 0 dirty files' }));
+    const listGitRoots = vi.fn(async() => ({ state: 'listed' as const, roots: ['/workspace/repo', '/var/tmp/deep/a/b/c/d/repo'] }));
 
-    const result = await pruner(docker, SETTINGS, undefined, { probe }).runScheduledPass();
+    const result = await pruner(docker, SETTINGS, undefined, { probe, listGitRoots }).runScheduledPass();
 
     expect(probe).toHaveBeenCalledTimes(1);
     expect(docker.removed).toEqual([]);
