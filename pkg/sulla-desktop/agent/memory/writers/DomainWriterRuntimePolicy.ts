@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import Logging from '@pkg/utils/logging';
 import { isCliManagedLoop, type BaseLanguageModel } from '../../languagemodels/BaseLanguageModel';
 import type { ModelCandidate } from '../../languagemodels/modelRouter';
 import { InfrastructureFailure } from '../../languagemodels/providerRecovery';
@@ -187,8 +186,8 @@ export class DefaultSubconsciousCandidateResolver implements SubconsciousCandida
 
   private static defaultLogger(): WriterLogger {
     return {
-      info: (...args: unknown[]) => Logging.background.info(args[0], ...args.slice(1)),
-      warn: (...args: unknown[]) => Logging.background.warn(args[0], ...args.slice(1)),
+      info: (...args: unknown[]) => console.info(...args),
+      warn: (...args: unknown[]) => console.warn(...args),
     };
   }
 }
