@@ -253,7 +253,7 @@ export class ToolCallSearchRepository {
   private static readonly SHELL_SULLA_PREFIX =
     '(?:(?:^|\\r?\\n|[;|&(`])[ \\t]*'
     + '|(?:^|[\\s;|&(`/])(?:ba|z|da|a)?sh(?:[ \\t]+-[a-z]+)*[ \\t]+-[a-z]*c[ \\t]+[\'"]?[ \\t]*)'
-    + '(?:(?:command|env|sudo|then|do|else|elif|time|exec|nohup)[ \\t]+'
+    + '(?:(?:command|env|sudo|if|while|until|then|do|else|elif|time|exec|nohup|!|[{])[ \\t]+'
     + '|timeout[ \\t]+(?:(?:-[a-zA-Z0-9=-]+|[0-9.]+[smhd]?)[ \\t]+)+'
     + '|[A-Za-z_][A-Za-z0-9_]*=(?:\'[^\']*\'|"[^"]*"|[^\\s\'"]*)[ \\t]+)*';
 
@@ -1010,84 +1010,47 @@ export class ToolCallSearchRepository {
     if (scope.jobId) {
       const job = p.add(scope.jobId);
       const remaining = this.transcriptRemainingFilters(scope, p, 'jobId');
-      return `
-        SELECT u.*
-        FROM (
-          SELECT DISTINCT ON (id) *
-          FROM (
-            (
-              SELECT ${ columns }
-              FROM agent_transcript_messages
-              WHERE job_id = ${ job } AND event_type = '${ eventType }' ${ remaining } ${ keyset } ${ extraWhere }
-              ORDER BY COALESCE(event_at, ingested_at) DESC, id DESC
-              LIMIT ${ limitParam }::int
-            )
-            UNION ALL
-            (
-              SELECT m.*
-              FROM (
-                SELECT DISTINCT thread_id AS tid
-                FROM agent_job_tasks
-                WHERE job_id = ${ job } AND thread_id IS NOT NULL
-              ) jt
-              CROSS JOIN LATERAL (
-                SELECT ${ columns }
-                FROM agent_transcript_messages
-                WHERE thread_id = jt.tid AND event_type = '${ eventType }' ${ remaining } ${ keyset } ${ extraWhere }
-                ORDER BY COALESCE(event_at, ingested_at) DESC, id DESC
-                LIMIT ${ limitParam }::int
-              ) m
-            )
-          ) combined
-          ORDER BY id
-        ) u
-        ORDER BY u.at DESC, u.id DESC
-        LIMIT ${ limitParam }::int`;
+      const taskExclusions = this.taskThreadExclusions(scope, p);
+      return this.scopedTwoLegScan({
+        columns,
+        eventType,
+        leg1Where:      `job_id = ${ job }`,
+        leg2Disjoint:   `(job_id IS NULL OR job_id <> ${ job })`,
+        taskThreadsSql: `
+          SELECT DISTINCT thread_id AS tid
+          FROM agent_job_tasks
+          WHERE job_id = ${ job } AND thread_id IS NOT NULL ${ taskExclusions }`,
+        remaining,
+        keyset,
+        extraWhere,
+        limitParam,
+      });
     }
 
     if (scope.agent) {
       const agent = p.add(scope.agent);
       const remaining = this.transcriptRemainingFilters(scope, p, 'agent');
-      return `
-        SELECT u.*
-        FROM (
-          SELECT DISTINCT ON (id) *
+      const taskExclusions = this.taskThreadExclusions(scope, p);
+      return this.scopedTwoLegScan({
+        columns,
+        eventType,
+        leg1Where:      `agent_id = ${ agent }`,
+        leg2Disjoint:   `(agent_id IS NULL OR agent_id <> ${ agent })`,
+        taskThreadsSql: `
+          SELECT thread_id AS tid
           FROM (
-            (
-              SELECT ${ columns }
-              FROM agent_transcript_messages
-              WHERE agent_id = ${ agent } AND event_type = '${ eventType }' ${ remaining } ${ keyset } ${ extraWhere }
-              ORDER BY COALESCE(event_at, ingested_at) DESC, id DESC
-              LIMIT ${ limitParam }::int
-            )
-            UNION ALL
-            (
-              SELECT m.*
-              FROM (
-                SELECT thread_id AS tid
-                FROM (
-                  SELECT DISTINCT ON (thread_id) thread_id, job_id
-                  FROM agent_job_tasks
-                  WHERE agent_id = ${ agent } AND thread_id IS NOT NULL
-                  ORDER BY thread_id, job_id DESC
-                ) t
-                ORDER BY job_id DESC
-                LIMIT ${ ToolCallSearchRepository.AGENT_TASK_THREAD_CAP }
-              ) jt
-              CROSS JOIN LATERAL (
-                SELECT ${ columns }
-                FROM agent_transcript_messages
-                WHERE thread_id = jt.tid AND event_type = '${ eventType }'
-                  AND (agent_id IS NULL OR agent_id <> ${ agent }) ${ remaining } ${ keyset } ${ extraWhere }
-                ORDER BY COALESCE(event_at, ingested_at) DESC, id DESC
-                LIMIT ${ limitParam }::int
-              ) m
-            )
-          ) combined
-          ORDER BY id
-        ) u
-        ORDER BY u.at DESC, u.id DESC
-        LIMIT ${ limitParam }::int`;
+            SELECT DISTINCT ON (thread_id) thread_id, job_id
+            FROM agent_job_tasks
+            WHERE agent_id = ${ agent } AND thread_id IS NOT NULL ${ taskExclusions }
+            ORDER BY thread_id, job_id DESC
+          ) t
+          ORDER BY job_id DESC
+          LIMIT ${ ToolCallSearchRepository.AGENT_TASK_THREAD_CAP }`,
+        remaining,
+        keyset,
+        extraWhere,
+        limitParam,
+      });
     }
 
     const remaining = this.transcriptRemainingFilters(scope, p);
@@ -1097,6 +1060,76 @@ export class ToolCallSearchRepository {
       WHERE event_type = '${ eventType }' ${ remaining } ${ keyset } ${ extraWhere }
       ORDER BY COALESCE(event_at, ingested_at) DESC, id DESC
       LIMIT ${ limitParam }::int`;
+  }
+
+  /**
+   * Two-leg index-aligned scan for `jobId` or `agent` scope: Leg 1 reads rows
+   * stamped with the scope key; Leg 2 walks distinct task threads from
+   * `agent_job_tasks` for strictly disjoint legacy/untagged rows bounded by
+   * Leg 1's oldest `(at, id)` when Leg 1 filled the chunk, so older task
+   * threads stop at the first B-tree entry with zero heap fetches.
+   */
+  private scopedTwoLegScan(params: {
+    columns:        string;
+    eventType:      TranscriptScanOptions['eventType'];
+    leg1Where:      string;
+    leg2Disjoint:   string;
+    taskThreadsSql: string;
+    remaining:      string;
+    keyset:         string;
+    extraWhere:     string;
+    limitParam:     string;
+  }): string {
+    const { columns, eventType, leg1Where, leg2Disjoint, taskThreadsSql, remaining, keyset, extraWhere, limitParam } = params;
+    return `
+      WITH leg1 AS MATERIALIZED (
+        SELECT ${ columns }
+        FROM agent_transcript_messages
+        WHERE ${ leg1Where } AND event_type = '${ eventType }' ${ remaining } ${ keyset } ${ extraWhere }
+        ORDER BY COALESCE(event_at, ingested_at) DESC, id DESC
+        LIMIT ${ limitParam }::int
+      ),
+      floor AS MATERIALIZED (
+        SELECT
+          COALESCE(b.at, '-infinity'::timestamptz) AS min_at,
+          COALESCE(b.id, '-9223372036854775808'::bigint) AS min_id
+        FROM (SELECT (SELECT count(*) FROM leg1) >= ${ limitParam }::int AS full) s
+        LEFT JOIN LATERAL (
+          SELECT at, id FROM leg1 WHERE s.full ORDER BY at ASC, id ASC LIMIT 1
+        ) b ON TRUE
+      )
+      SELECT *
+      FROM (
+        (SELECT * FROM leg1)
+        UNION ALL
+        (
+          SELECT m.*
+          FROM (
+            ${ taskThreadsSql }
+          ) jt
+          CROSS JOIN floor
+          CROSS JOIN LATERAL (
+            SELECT ${ columns }
+            FROM agent_transcript_messages
+            WHERE thread_id = jt.tid AND event_type = '${ eventType }'
+              AND ${ leg2Disjoint }
+              AND (COALESCE(event_at, ingested_at), id) > (floor.min_at, floor.min_id)
+              ${ remaining } ${ keyset } ${ extraWhere }
+            ORDER BY COALESCE(event_at, ingested_at) DESC, id DESC
+            LIMIT ${ limitParam }::int
+          ) m
+        )
+      ) u
+      ORDER BY u.at DESC, u.id DESC
+      LIMIT ${ limitParam }::int`;
+  }
+
+  /** Exclusion predicates applied to `agent_job_tasks` before deduplicating or capping task threads. */
+  private taskThreadExclusions(scope: ToolCallSearchScope, p: SqlParameterList): string {
+    const parts: string[] = [];
+    if (scope.excludeThreadIds?.length) parts.push(`NOT (thread_id = ANY(${ p.add([...scope.excludeThreadIds]) }::text[]))`);
+    if (scope.excludeJobIds?.length) parts.push(`NOT (job_id = ANY(${ p.add([...scope.excludeJobIds]) }::text[]))`);
+    return parts.map(part => `AND ${ part }`).join(' ');
   }
 
   /** Secondary scope predicates applied inside each transcript scan branch. */
@@ -1175,16 +1208,51 @@ export class ToolCallSearchRepository {
     return `(${ clauses.join(' OR ') })`;
   }
 
-  /** Extracts the shell command string from structured tool args, falling back to raw args text. */
+  /** Extracts the shell command string from structured or scalar/array tool args, falling back to raw args text. */
   private shellCommandText(alias: string): string {
-    return `COALESCE(${ alias }.args_json->>'CommandLine', CASE jsonb_typeof(${ alias }.args_json->'command') WHEN 'string' THEN ${ alias }.args_json->>'command' WHEN 'array' THEN (SELECT string_agg(elem, ' ') FROM jsonb_array_elements_text(${ alias }.args_json->'command') AS elem) END, ${ alias }.args_json->>'cmd', ${ alias }.args_full)`;
+    return this.extractShellCommandFromJsonb(`${ alias }.args_json`, `${ alias }.args_full`);
+  }
+
+  /**
+   * Normalizes JSONB tool args (objects, stringified-JSON scalars, plain string
+   * scalars, and top-level command arrays) using nested CASE short-circuiting so
+   * non-JSON strings, nulls, primitives, and empty arrays never raise cast errors.
+   */
+  private extractShellCommandFromJsonb(expr: string, fallback: string): string {
+    return `(
+      SELECT COALESCE(
+        CASE jsonb_typeof(norm.val)
+          WHEN 'object' THEN COALESCE(
+            norm.val->>'CommandLine',
+            CASE jsonb_typeof(norm.val->'command')
+              WHEN 'string' THEN norm.val->>'command'
+              WHEN 'array' THEN (SELECT string_agg(elem, ' ') FROM jsonb_array_elements_text(norm.val->'command') AS elem)
+            END,
+            norm.val->>'cmd'
+          )
+          WHEN 'array' THEN (SELECT string_agg(elem, ' ') FROM jsonb_array_elements_text(norm.val) AS elem)
+          WHEN 'string' THEN norm.val #>> '{}'
+        END,
+        CASE jsonb_typeof(${ expr })
+          WHEN 'string' THEN ${ expr } #>> '{}'
+          WHEN 'array' THEN (SELECT string_agg(elem, ' ') FROM jsonb_array_elements_text(${ expr }) AS elem)
+        END,
+        ${ fallback }
+      )
+      FROM (
+        SELECT CASE jsonb_typeof(${ expr })
+          WHEN 'object' THEN ${ expr }
+          WHEN 'string' THEN CASE WHEN pg_input_is_valid(${ expr } #>> '{}', 'jsonb') THEN (${ expr } #>> '{}')::jsonb END
+        END AS val
+      ) norm
+    )`;
   }
 
   /** Builds a POSIX regex matching `sulla <tool>` in command-invocation position with strict right boundary. */
   private shellSullaPattern(loweredTool: string): string {
     const escapedTool = this.escapeRegex(loweredTool);
-    const toolMatch = loweredTool.endsWith('/') ? `${ escapedTool }[a-z0-9_.-]+` : escapedTool;
-    return `${ ToolCallSearchRepository.SHELL_SULLA_PREFIX }sulla[ \\t]+${ toolMatch }${ ToolCallSearchRepository.SHELL_TOOL_BOUNDARY }`;
+    const toolMatch = loweredTool.endsWith('/') ? `${ escapedTool }[a-z0-9_.-]+(?:/[a-z0-9_.-]+)*` : escapedTool;
+    return `${ ToolCallSearchRepository.SHELL_SULLA_PREFIX }(?:(?:/[A-Za-z0-9_.-]+)+/)?sulla[ \\t]+${ toolMatch }${ ToolCallSearchRepository.SHELL_TOOL_BOUNDARY }`;
   }
 
   /** The SQL form of ToolCallOutcomeClassifier's failure signals. */
