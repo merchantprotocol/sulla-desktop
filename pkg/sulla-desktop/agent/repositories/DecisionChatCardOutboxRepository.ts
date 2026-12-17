@@ -41,10 +41,18 @@ export class DecisionChatCardOutboxRepository {
   async undelivered(threadId?: string, limit = 200): Promise<DecisionChatCard[]> {
     const scope = threadId === undefined ? '' : 'AND c.thread_id = $2';
     const rows = await this.client.query<OutboxRow>(`SELECT c.decision_id, c.channel, c.thread_id, c.kind, c.card,
-        CASE WHEN jsonb_typeof(d.record->'createdAt') = 'number'
-          THEN ROUND((d.record->>'createdAt')::numeric)::bigint
-          ELSE ROUND(EXTRACT(EPOCH FROM c.created_at) * 1000)::bigint
-        END AS created_at_ms
+        COALESCE(
+          CASE
+            WHEN jsonb_typeof(d.record->'createdAt') = 'number'
+            THEN CASE
+              WHEN (d.record->>'createdAt')::numeric > 0
+              THEN ROUND((d.record->>'createdAt')::numeric)::bigint
+              ELSE NULL
+            END
+            ELSE NULL
+          END,
+          ROUND(EXTRACT(EPOCH FROM c.created_at) * 1000)::bigint
+        ) AS created_at_ms
       FROM decision_chat_cards c
       LEFT JOIN human_decisions d ON d.id = c.decision_id
       WHERE c.delivered_at IS NULL ${ scope } ORDER BY c.created_at ASC LIMIT $1`, threadId === undefined ? [limit] : [limit, threadId]);

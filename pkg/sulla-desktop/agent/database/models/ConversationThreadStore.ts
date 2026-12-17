@@ -18,6 +18,7 @@
 
 import type { AgentResultItem, SavedOutcomeReport } from '../../../shared/agentResults/AgentResultCard';
 import { ChatPaneReferenceHydrator } from '../../../shared/chatPaneReference';
+import { MessageTimestampPolicy } from '../../../shared/MessageTimestampPolicy';
 import { postgresClient } from '../PostgresClient';
 import { ConversationMessageTimestampGuard } from './ConversationMessageTimestampGuard';
 import { StoredThreadSettings } from './StoredThreadSettings';
@@ -177,6 +178,33 @@ function contentText(m: any): string {
   return '';
 }
 
+/** Converts stored DB timestamp columns (Date, ISO string, or rounded epoch ms) into a valid positive epoch ms fallback. */
+class ConversationMessageRowTimestampParser {
+  constructor(private readonly timestamps: MessageTimestampPolicy = new MessageTimestampPolicy()) {}
+
+  toEpochMs(value: unknown): number | undefined {
+    if (value === null || value === undefined) return undefined;
+    if (typeof value === 'number') {
+      const rounded = Math.round(value);
+      return this.timestamps.isValidTimestamp(rounded) ? rounded : undefined;
+    }
+    if (value instanceof Date) {
+      const ms = value.getTime();
+      return this.timestamps.isValidTimestamp(ms) ? ms : undefined;
+    }
+    if (typeof value === 'string') {
+      const numeric = Number(value);
+      if (Number.isFinite(numeric)) {
+        const rounded = Math.round(numeric);
+        return this.timestamps.isValidTimestamp(rounded) ? rounded : undefined;
+      }
+      const parsed = Date.parse(value);
+      return this.timestamps.isValidTimestamp(parsed) ? parsed : undefined;
+    }
+    return undefined;
+  }
+}
+
 /**
  * Pure mapper: thread state → conversation_messages rows. Row ids are
  * `${threadId}:${message.id}` (graph messages without an id use `i${index}`);
@@ -185,6 +213,7 @@ function contentText(m: any): string {
  */
 export function threadStateToRows(threadId: string, state: ChatThreadState | null | undefined): ConversationMessageRow[] {
   const messages = Array.isArray(state?.thread?.messages) ? state.thread.messages : [];
+  const timestamps = new MessageTimestampPolicy();
   const seen = new Set<string>();
   const rows: ConversationMessageRow[] = [];
 
@@ -253,7 +282,7 @@ export function threadStateToRows(threadId: string, state: ChatThreadState | nul
       model:        str(m.model),
       status:       str(m.status),
       meta,
-      created_ms:   typeof m.createdAt === 'number' && Number.isFinite(m.createdAt) ? m.createdAt : null,
+      created_ms:   timestamps.isValidTimestamp(m.createdAt) ? m.createdAt : null,
       payload:      m,
     });
   });
@@ -593,6 +622,12 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
   };
   const guardedCreatedAtSql = timestampGuard.createdAtSql(conflictGuardRefs);
   const guardedPayloadSql = timestampGuard.payloadSql(conflictGuardRefs);
+  const guardedStatusSql = timestampGuard.statusSql({
+    existingPayload: 'conversation_messages.payload',
+    incomingPayload: 'EXCLUDED.payload',
+    existingStatus:  'conversation_messages.status',
+    incomingStatus:  'EXCLUDED.status',
+  });
   const clampCreatedAtEarlierSql = timestampGuard.shouldClampCreatedAtEarlierSql(conflictGuardRefs);
 
   const producerRows = rows.filter(row => row.producer_id !== null);
@@ -636,7 +671,7 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
         tool_name       = EXCLUDED.tool_name,
         tool_result     = EXCLUDED.tool_result,
         model           = EXCLUDED.model,
-        status          = EXCLUDED.status,
+        status          = ${ guardedStatusSql },
         kind            = EXCLUDED.kind,
         turn_id         = EXCLUDED.turn_id,
         position        = COALESCE(conversation_messages.position, EXCLUDED.position),
@@ -715,7 +750,7 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
         tool_name       = EXCLUDED.tool_name,
         tool_result     = EXCLUDED.tool_result,
         model           = EXCLUDED.model,
-        status          = EXCLUDED.status,
+        status          = ${ guardedStatusSql },
         kind            = EXCLUDED.kind,
         turn_id         = EXCLUDED.turn_id,
         position        = COALESCE(conversation_messages.position, EXCLUDED.position),
@@ -840,6 +875,12 @@ export class ConversationThreadDeltaWriter {
     };
     const guardedCreatedAtSql = timestampGuard.createdAtSql(conflictGuardRefs);
     const guardedPayloadSql = timestampGuard.payloadSql(conflictGuardRefs);
+    const guardedStatusSql = timestampGuard.statusSql({
+      existingPayload: 'conversation_messages.payload',
+      incomingPayload: 'EXCLUDED.payload',
+      existingStatus:  'conversation_messages.status',
+      incomingStatus:  'EXCLUDED.status',
+    });
     const clampCreatedAtEarlierSql = timestampGuard.shouldClampCreatedAtEarlierSql(conflictGuardRefs);
 
     const producerRows = rows.filter(row => row.producer_id !== null);
@@ -879,7 +920,7 @@ export class ConversationThreadDeltaWriter {
           tool_name       = EXCLUDED.tool_name,
           tool_result     = EXCLUDED.tool_result,
           model           = EXCLUDED.model,
-          status          = EXCLUDED.status,
+          status          = ${ guardedStatusSql },
           kind            = EXCLUDED.kind,
           turn_id         = EXCLUDED.turn_id,
           position        = COALESCE(conversation_messages.position, EXCLUDED.position),
@@ -934,7 +975,7 @@ export class ConversationThreadDeltaWriter {
           tool_name       = EXCLUDED.tool_name,
           tool_result     = EXCLUDED.tool_result,
           model           = EXCLUDED.model,
-          status          = EXCLUDED.status,
+          status          = ${ guardedStatusSql },
           kind            = EXCLUDED.kind,
           turn_id         = EXCLUDED.turn_id,
           position        = COALESCE(conversation_messages.position, EXCLUDED.position),
@@ -1025,6 +1066,12 @@ export async function appendThreadMessagesWith(
   };
   const guardedCreatedAtSql = timestampGuard.createdAtSql(appendGuardRefs);
   const guardedPayloadSql = timestampGuard.payloadSql(appendGuardRefs);
+  const guardedStatusSql = timestampGuard.statusSql({
+    existingPayload: 'conversation_messages.payload',
+    incomingPayload: '$15::jsonb',
+    existingStatus:  'conversation_messages.status',
+    incomingStatus:  '$11::text',
+  });
   const clampCreatedAtEarlierSql = timestampGuard.shouldClampCreatedAtEarlierSql(appendGuardRefs);
 
   for (const header of headers) {
@@ -1080,7 +1127,7 @@ export async function appendThreadMessagesWith(
           UPDATE conversation_messages SET
             producer_id = COALESCE(producer_id, $3),
             role = $4, content = $5, tool_calls = $6::jsonb, tool_call_id = $7,
-            tool_name = $8, tool_result = $9::jsonb, model = $10, status = $11,
+            tool_name = $8, tool_result = $9::jsonb, model = $10, status = ${ guardedStatusSql },
             kind = $12, turn_id = $13, meta = $14::jsonb,
             created_at = ${ guardedCreatedAtSql },
             payload = ${ guardedPayloadSql },
@@ -1089,7 +1136,7 @@ export async function appendThreadMessagesWith(
             AND (producer_id IS DISTINCT FROM $3 OR role IS DISTINCT FROM $4 OR content IS DISTINCT FROM $5
               OR tool_calls IS DISTINCT FROM $6::jsonb OR tool_call_id IS DISTINCT FROM $7
               OR tool_name IS DISTINCT FROM $8 OR tool_result IS DISTINCT FROM $9::jsonb
-              OR model IS DISTINCT FROM $10 OR status IS DISTINCT FROM $11 OR kind IS DISTINCT FROM $12
+              OR model IS DISTINCT FROM $10 OR status IS DISTINCT FROM ${ guardedStatusSql } OR kind IS DISTINCT FROM $12
               OR turn_id IS DISTINCT FROM $13 OR meta IS DISTINCT FROM $14::jsonb
               OR payload IS DISTINCT FROM ${ guardedPayloadSql }
               OR ${ clampCreatedAtEarlierSql }
@@ -1190,9 +1237,14 @@ export async function loadRecentThreadMessagesWith(
       UNION ALL
       SELECT * FROM trace_rows
     )
-    SELECT payload FROM combined ORDER BY ${ ascOrder }
+    SELECT payload, ROUND((EXTRACT(EPOCH FROM created_at) * 1000)::numeric)::bigint AS created_at_ms FROM combined ORDER BY ${ ascOrder }
   `, [headerId, Math.max(1, Math.floor(maxConv)), Math.max(0, Math.floor(maxTrace))]);
-  return chips.messages(r.rows.map(row => row.payload));
+  const parser = new ConversationMessageRowTimestampParser();
+  const rows = r.rows;
+  return chips.messages(
+    rows.map(row => row.payload),
+    (_message, index) => parser.toEpochMs(rows[index]?.created_at_ms ?? rows[index]?.created_at),
+  );
 }
 
 /** Reads ordered message pages with one index-aligned query per thread kind. */
@@ -1222,7 +1274,8 @@ export class ConversationMessagePageReader {
     const isRemote = typeof remoteThreadId === 'string' && remoteThreadId.length > 0;
     const candidates = isRemote
       ? await db.query(`
-          SELECT m.id, m.position, m.seq::text AS seq,
+          SELECT m.id, m.position, m.seq::text AS seq, m.created_at,
+                 ROUND((EXTRACT(EPOCH FROM m.created_at) * 1000)::numeric)::bigint AS created_at_ms,
                  to_char(m.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at,
                  m.payload, octet_length(m.payload::text)::bigint AS payload_bytes
           FROM conversation_messages m
@@ -1232,6 +1285,7 @@ export class ConversationMessagePageReader {
         `, [header.id, safeLimit + 1])
       : await db.query(`
           SELECT m.id, m.position, m.seq::text AS seq, m.created_at,
+                 ROUND((EXTRACT(EPOCH FROM m.created_at) * 1000)::numeric)::bigint AS created_at_ms,
                  m.payload, octet_length(m.payload::text)::bigint AS payload_bytes
           FROM conversation_messages m
           WHERE m.conversation_id = $1 AND m.deleted_at IS NULL AND m.payload IS NOT NULL
@@ -1278,7 +1332,12 @@ export class ConversationMessagePageReader {
             `, [header.id, String(oldest.seq)]);
       hasMore = older.rows[0]?.has_more === true;
     }
-    const messages = chips.messages(pageRows.reverse().map(row => row.payload));
+    const orderedRows = pageRows.reverse();
+    const parser = new ConversationMessageRowTimestampParser();
+    const messages = chips.messages(
+      orderedRows.map(row => row.payload),
+      (_message, index) => parser.toEpochMs(orderedRows[index]?.created_at_ms ?? orderedRows[index]?.created_at),
+    );
     const base = header.thread_state && typeof header.thread_state === 'object' ? header.thread_state : null;
     if (!base && messages.length === 0) return { state: null, hasMore: false, cursor: null, approxBytes };
     const { partialHistory: _partialHistory, ...state }: ChatThreadState = base ?? {
@@ -1349,6 +1408,7 @@ export class ConversationMessagePageReader {
     const result = isRemote
       ? await db.query(`
           SELECT id, created_at,
+                 ROUND((EXTRACT(EPOCH FROM created_at) * 1000)::numeric)::bigint AS created_at_ms,
                  to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at,
                  payload
           FROM conversation_messages
@@ -1359,7 +1419,9 @@ export class ConversationMessagePageReader {
         `, [headerId, key.createdAt ?? null, key.id ?? null, safeLimit + 1])
       : keyPosition !== null
         ? await db.query(`
-            SELECT m.id, m.position, m.seq::text AS seq, m.payload
+            SELECT m.id, m.position, m.seq::text AS seq, m.created_at,
+                   ROUND((EXTRACT(EPOCH FROM m.created_at) * 1000)::numeric)::bigint AS created_at_ms,
+                   m.payload
             FROM conversation_messages m
             WHERE m.conversation_id = $1 AND m.deleted_at IS NULL AND m.payload IS NOT NULL
               AND (m.position IS NULL OR m.position < $2::integer OR (m.position = $2::integer AND m.seq < $3::bigint))
@@ -1367,7 +1429,9 @@ export class ConversationMessagePageReader {
             LIMIT $4
           `, [headerId, keyPosition, key.seq ?? null, safeLimit + 1])
         : await db.query(`
-            SELECT m.id, m.position, m.seq::text AS seq, m.payload
+            SELECT m.id, m.position, m.seq::text AS seq, m.created_at,
+                   ROUND((EXTRACT(EPOCH FROM m.created_at) * 1000)::numeric)::bigint AS created_at_ms,
+                   m.payload
             FROM conversation_messages m
             WHERE m.conversation_id = $1 AND m.deleted_at IS NULL AND m.payload IS NOT NULL
               AND (m.position IS NULL AND m.seq < $2::bigint)
@@ -1386,8 +1450,13 @@ export class ConversationMessagePageReader {
           seq: String(oldest.seq),
         })
       : null;
+    const orderedRows = pageRows.reverse();
+    const parser = new ConversationMessageRowTimestampParser();
     return {
-      data: chips.messages(pageRows.reverse().map(row => row.payload)),
+      data: chips.messages(
+        orderedRows.map(row => row.payload),
+        (_message, index) => parser.toEpochMs(orderedRows[index]?.created_at_ms ?? orderedRows[index]?.created_at),
+      ),
       hasMore: result.rows.length > safeLimit,
       cursor: nextCursor,
     };
@@ -1411,21 +1480,32 @@ async function readThreadStateWith(db: Queryable, idOrThreadId: string, chips: C
   if (!headerId) return null;
   const r = await db.query(`
     SELECT h.id, h.thread_id, h.title, h.thread_state,
-           COALESCE((
-             SELECT jsonb_agg(m.payload ORDER BY
-               CASE WHEN h.thread_state->'thread'->'remote'->>'threadId' IS NOT NULL THEN m.created_at END,
-               CASE WHEN h.thread_state->'thread'->'remote'->>'threadId' IS NOT NULL THEN m.id END,
-               m.position, m.seq)
-             FROM conversation_messages m
-             WHERE m.conversation_id = h.id AND m.deleted_at IS NULL AND m.payload IS NOT NULL
-           ), '[]'::jsonb) AS messages
+           COALESCE(msgs.messages, '[]'::jsonb) AS messages,
+           COALESCE(msgs.message_created_at_ms, '[]'::jsonb) AS message_created_at_ms
     FROM conversation_history h
+    LEFT JOIN LATERAL (
+      SELECT
+        jsonb_agg(m.payload ORDER BY
+          CASE WHEN h.thread_state->'thread'->'remote'->>'threadId' IS NOT NULL THEN m.created_at END,
+          CASE WHEN h.thread_state->'thread'->'remote'->>'threadId' IS NOT NULL THEN m.id END,
+          m.position, m.seq) AS messages,
+        jsonb_agg(ROUND((EXTRACT(EPOCH FROM m.created_at) * 1000)::numeric)::bigint ORDER BY
+          CASE WHEN h.thread_state->'thread'->'remote'->>'threadId' IS NOT NULL THEN m.created_at END,
+          CASE WHEN h.thread_state->'thread'->'remote'->>'threadId' IS NOT NULL THEN m.id END,
+          m.position, m.seq) AS message_created_at_ms
+      FROM conversation_messages m
+      WHERE m.conversation_id = h.id AND m.deleted_at IS NULL AND m.payload IS NOT NULL
+    ) msgs ON TRUE
     WHERE h.id = $1
   `, [headerId]);
   const row = r.rows[0];
   if (!row) return null;
   const stored: any[] = Array.isArray(row.messages) ? row.messages : [];
-  const messages: any[] = chips ? chips.messages(stored) : stored;
+  const createdAtMsList: unknown[] = Array.isArray(row.message_created_at_ms) ? row.message_created_at_ms : [];
+  const parser = new ConversationMessageRowTimestampParser();
+  const messages: any[] = chips
+    ? chips.messages(stored, (_message, index) => parser.toEpochMs(createdAtMsList[index]))
+    : stored;
   const base = row.thread_state && typeof row.thread_state === 'object' ? row.thread_state : null;
   if (!base && messages.length === 0) return null;
   const { partialHistory: _partialHistory, ...state }: ChatThreadState = base ?? { thread: { id: row.thread_id || row.id, title: row.title ?? '', messages: [] } };
