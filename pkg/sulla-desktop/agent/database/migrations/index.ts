@@ -50,6 +50,7 @@ import { up as up_0197, down as down_0197 } from './0197_repair_reopened_chat_me
 import { up as up_0198, down as down_0198 } from './0198_create_v7_domain_migration_ledger';
 import { up as up_0199, down as down_0199 } from './0199_memory_writer_inbox_postpone_count';
 import { RequeueParkedMemoryWriterThreads } from './0200_requeue_parked_memory_writer_threads';
+import { AgentTranscriptScopedSearchIndexes } from './0201_agent_transcript_scoped_search_indexes';
 import { up as up_0166, down as down_0166 } from './0166_agent_job_custody';
 import { up as up_0106, down as down_0106 } from './0106_create_chat_artifacts';
 import { up as up_0107, down as down_0107 } from './0107_create_work_file_claims';
@@ -373,4 +374,5 @@ export const migrationsRegistry = [
   { name: '0198_create_v7_domain_migration_ledger', up: up_0198, down: down_0198 },
   { name: '0199_memory_writer_inbox_postpone_count', up: up_0199, down: down_0199 },
   { name: '0200_requeue_parked_memory_writer_threads', up: RequeueParkedMemoryWriterThreads.up, down: RequeueParkedMemoryWriterThreads.down },
+  { name: '0201_agent_transcript_scoped_search_indexes', up: AgentTranscriptScopedSearchIndexes.up, down: AgentTranscriptScopedSearchIndexes.down, transactional: false },
 ] as const;
