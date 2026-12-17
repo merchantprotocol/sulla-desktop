@@ -3,6 +3,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { birchTeardownRegistry, type BirchTeardownRegistry } from '../oauth/birchTeardownRegistry';
 import { BirchMcpClient } from './BirchMcpClient';
 
 export {
@@ -57,15 +58,21 @@ export {
 } from './BirchMcpClient';
 
 /**
- * Thin OOP composition root owning the shared BirchMcpClient lifecycle.
- * Story 3 wires this registry into birchTeardownRegistry once Stories 1 & 2 merge.
+ * Thin OOP composition root owning the shared BirchMcpClient lifecycle and
+ * disconnect teardown registration against birchTeardownRegistry.
  */
 export class BirchClientRegistry {
   private client: BirchMcpClient | null = null;
+  private unsubscribeTeardown: (() => void) | null = null;
 
   constructor(
     private readonly clientFactory: () => BirchMcpClient = () => new BirchMcpClient(),
-  ) {}
+    teardownRegistry: Pick<BirchTeardownRegistry, 'register'> | null = birchTeardownRegistry,
+  ) {
+    if (teardownRegistry) {
+      this.unsubscribeTeardown = teardownRegistry.register((accountId) => this.teardownAccount(accountId));
+    }
+  }
 
   getClient(): BirchMcpClient {
     if (!this.client) {
@@ -80,6 +87,14 @@ export class BirchClientRegistry {
   }
 
   reset(): void {
+    this.client = null;
+  }
+
+  dispose(): void {
+    if (this.unsubscribeTeardown) {
+      this.unsubscribeTeardown();
+      this.unsubscribeTeardown = null;
+    }
     this.client = null;
   }
 }

@@ -104,8 +104,8 @@ export class BirchMcpClient {
     this.timeoutMs = deps.timeoutMs ?? this.transport.getTimeoutMs();
   }
 
-  async listAccounts(): Promise<BirchListAccountsResult> {
-    return this.accountResolver.listAccounts();
+  async listAccounts(ctx?: ToolExecutionContext): Promise<BirchListAccountsResult> {
+    return this.accountResolver.listAccounts(ctx);
   }
 
   async getStatus(
