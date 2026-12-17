@@ -3870,7 +3870,7 @@ export class BackendGraphWebSocketService {
     }
 
     let state: AgentGraphState | undefined;
-    let parkedIdentity: Awaited<ReturnType<typeof parkedAgentRehydrator.resolve>>;
+    let parkedIdentity: Awaited<ReturnType<typeof parkedAgentRehydrator.resolve>> = null;
     let turnCompletions: PendingCompletion[] = [];
     let turnConsumedInput = false;
     let parkedForQuotaWait = false;
