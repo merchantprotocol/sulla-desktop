@@ -494,7 +494,7 @@ describe('AgentWakeScheduler clock-skew resilience (Story A)', () => {
       reason:    'first wait',
       state:     'scheduled',
     });
-    const wake = vi.fn(() => Promise.resolve(true));
+    const wake = vi.fn<(_wait: AgentTaskWait) => Promise<boolean>>(() => Promise.resolve(true));
     const scheduler = new AgentWakeScheduler(repo as any, wake, () => hostNowMs);
     const scheduleSpy = vi.spyOn(scheduler, 'schedule');
 
@@ -537,6 +537,254 @@ describe('AgentWakeScheduler clock-skew resilience (Story A)', () => {
       reason: 'replacement wait',
     });
     expect(repo.raw('job-replace', 0)?.state).toBe('consumed');
+    scheduler.stop();
+  });
+
+  // Story: Stopping the scheduler while a claim or ownsClaim check is in flight releases the claimed wait immediately without pushing wake_at forward
+  // Asked: 2026-12-15 · Source: Projects/sulla-desktop/BUG-manager-double-resume.md (PR #4129 R-2 releaseAbortedClaim)
+  // Catches: stop() aborting between claim()/ownsClaim() and wake(), stranding the wait row in state='claimed' for the 5-minute lease window
+  it('releases an aborted claim without delayMs when stop() interrupts between claim() and wake() or between ownsClaim() and wake()', async() => {
+    vi.useFakeTimers();
+    const dbStartMs = 8_000_000;
+    const repo = new SkewedDbWaitRepository(dbStartMs);
+    const originalWakeAt = new Date(dbStartMs - 500);
+    const wait1 = repo.put({
+      waitId:    'wait-abort-after-claim',
+      jobId:     'job-abort-claim',
+      taskIndex: 0,
+      wakeAt:    originalWakeAt,
+      reason:    'shutdown mid-claim',
+      state:     'scheduled',
+    });
+    const baseClaim = repo.claim.bind(repo);
+    let resolveClaimGate!: () => void;
+    const claimGate = new Promise<void>((resolve) => { resolveClaimGate = resolve });
+    const claimSpy = vi.spyOn(repo, 'claim').mockImplementationOnce(async(jobId, taskIndex, waitId) => {
+      const claimed = await baseClaim(jobId, taskIndex, waitId);
+      await claimGate;
+      return claimed;
+    });
+    const releaseSpy = vi.spyOn(repo, 'release');
+    const wake = vi.fn(() => Promise.resolve(true));
+    const scheduler = new AgentWakeScheduler(repo as any, wake, () => dbStartMs);
+
+    scheduler.schedule(wait1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(claimSpy).toHaveBeenCalledTimes(1);
+    const claimedAfterClaim = repo.raw('job-abort-claim', 0)!;
+    expect(claimedAfterClaim.state).toBe('claimed');
+
+    // Abort scheduler before claim() resolves -> must release immediately with original wakeAt and NO delayMs.
+    scheduler.stop();
+    resolveClaimGate();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(wake).not.toHaveBeenCalled();
+    expect(releaseSpy).toHaveBeenCalledTimes(1);
+    expect(releaseSpy).toHaveBeenCalledWith(
+      'job-abort-claim',
+      0,
+      originalWakeAt,
+      claimedAfterClaim.claimedUntil,
+      'wait-abort-after-claim',
+    );
+    expect(releaseSpy.mock.calls[0]).toHaveLength(5);
+    expect(repo.raw('job-abort-claim', 0)?.state).toBe('scheduled');
+    expect(repo.raw('job-abort-claim', 0)?.wakeAt.getTime()).toBe(originalWakeAt.getTime());
+
+    // Now test stop() interrupting between ownsClaim() and wake().
+    const wait2 = repo.put({
+      waitId:    'wait-abort-after-owns',
+      jobId:     'job-abort-owns',
+      taskIndex: 0,
+      wakeAt:    originalWakeAt,
+      reason:    'shutdown mid-ownsClaim',
+      state:     'scheduled',
+    });
+    const baseOwnsClaim = repo.ownsClaim.bind(repo);
+    let resolveOwnsGate!: () => void;
+    const ownsGate = new Promise<void>((resolve) => { resolveOwnsGate = resolve });
+    vi.spyOn(repo, 'ownsClaim').mockImplementationOnce(async(jobId, taskIndex, claimedUntil, waitId) => {
+      const owns = await baseOwnsClaim(jobId, taskIndex, claimedUntil, waitId);
+      await ownsGate;
+      return owns;
+    });
+    releaseSpy.mockClear();
+    const scheduler2 = new AgentWakeScheduler(repo as any, wake, () => dbStartMs);
+
+    scheduler2.schedule(wait2);
+    await vi.advanceTimersByTimeAsync(0);
+    const claimedAfterOwns = repo.raw('job-abort-owns', 0)!;
+    expect(claimedAfterOwns.state).toBe('claimed');
+
+    scheduler2.stop();
+    resolveOwnsGate();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(wake).not.toHaveBeenCalled();
+    expect(releaseSpy).toHaveBeenCalledTimes(1);
+    expect(releaseSpy).toHaveBeenCalledWith(
+      'job-abort-owns',
+      0,
+      originalWakeAt,
+      claimedAfterOwns.claimedUntil,
+      'wait-abort-after-owns',
+    );
+    expect(releaseSpy.mock.calls[0]).toHaveLength(5);
+    expect(repo.raw('job-abort-owns', 0)?.state).toBe('scheduled');
+    expect(repo.raw('job-abort-owns', 0)?.wakeAt.getTime()).toBe(originalWakeAt.getTime());
+  });
+
+  // Story: When cancel() or schedule() supersedes an in-flight claim before abort, the stale delivery does not call release() on the superseded generation
+  // Asked: 2026-12-15 · Source: Projects/sulla-desktop/BUG-manager-double-resume.md (PR #4129 R-2 generation guard)
+  // Catches: stale aborted delivery releasing a wait after cancel() or replacement schedule() already bumped delivery generation
+  it('does not call release() when cancel() or schedule() bumps generation before stop()', async() => {
+    vi.useFakeTimers();
+    const dbStartMs = 9_000_000;
+    const repo = new SkewedDbWaitRepository(dbStartMs);
+    const baseClaim = repo.claim.bind(repo);
+    const releaseSpy = vi.spyOn(repo, 'release');
+    const wake = vi.fn(() => Promise.resolve(true));
+
+    // Case 1: cancel() bumps generation before stop()
+    const waitCancel = repo.put({
+      waitId:    'wait-gen-cancel',
+      jobId:     'job-gen-cancel',
+      taskIndex: 0,
+      wakeAt:    new Date(dbStartMs - 100),
+      reason:    'cancelled mid-claim',
+      state:     'scheduled',
+    });
+    let resolveCancelGate!: () => void;
+    const cancelGate = new Promise<void>((resolve) => { resolveCancelGate = resolve });
+    vi.spyOn(repo, 'claim').mockImplementationOnce(async(jobId, taskIndex, waitId) => {
+      const claimed = await baseClaim(jobId, taskIndex, waitId);
+      await cancelGate;
+      return claimed;
+    });
+    const scheduler1 = new AgentWakeScheduler(repo as any, wake, () => dbStartMs);
+    scheduler1.schedule(waitCancel);
+    await vi.advanceTimersByTimeAsync(0);
+
+    scheduler1.cancel('job-gen-cancel', 0);
+    scheduler1.stop();
+    resolveCancelGate();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(releaseSpy).not.toHaveBeenCalled();
+    expect(wake).not.toHaveBeenCalled();
+
+    // Case 2: schedule() bumps generation before stop()
+    const waitResched = repo.put({
+      waitId:    'wait-gen-resched-1',
+      jobId:     'job-gen-resched',
+      taskIndex: 0,
+      wakeAt:    new Date(dbStartMs - 100),
+      reason:    'superseded mid-claim',
+      state:     'scheduled',
+    });
+    let resolveReschedGate!: () => void;
+    const reschedGate = new Promise<void>((resolve) => { resolveReschedGate = resolve });
+    vi.spyOn(repo, 'claim').mockImplementationOnce(async(jobId, taskIndex, waitId) => {
+      const claimed = await baseClaim(jobId, taskIndex, waitId);
+      await reschedGate;
+      return claimed;
+    });
+    const scheduler2 = new AgentWakeScheduler(repo as any, wake, () => dbStartMs);
+    scheduler2.schedule(waitResched);
+    await vi.advanceTimersByTimeAsync(0);
+
+    scheduler2.schedule({
+      ...waitResched,
+      waitId: 'wait-gen-resched-2',
+      wakeAt: new Date(dbStartMs + 60_000),
+    });
+    scheduler2.stop();
+    resolveReschedGate();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(releaseSpy).not.toHaveBeenCalled();
+    expect(wake).not.toHaveBeenCalled();
+  });
+
+  // Story: When a lease-reclaim attempt fails before taking claim ownership, the active previous in-flight delivery entry is restored so duplicate non-lease wakes remain refused
+  // Asked: 2026-12-15 · Source: Projects/sulla-desktop/BUG-manager-double-resume.md (PR #4129 nice-to-have #1 InFlightDelivery dedupe restore)
+  // Catches: failed lease-reclaim deleting the still-active previous deliveriesInFlight entry and letting a duplicate non-lease wake slip through
+  it('restores the active previous in-flight delivery when a lease-reclaim attempt fails before taking ownership (claim null or beforeClaim throw)', async() => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const dbStartMs = 10_000_000;
+    let hostNowMs = dbStartMs;
+    const repo = new SkewedDbWaitRepository(dbStartMs);
+    const dueWait = repo.put({
+      waitId:    'wait-dedupe-restore',
+      jobId:     'job-dedupe-restore',
+      taskIndex: 0,
+      wakeAt:    new Date(dbStartMs - 1_000),
+      reason:    'hung with failed reclaim attempts',
+      state:     'scheduled',
+    });
+
+    let failBeforeClaimOnce = false;
+    const beforeClaim = vi.fn(() => {
+      if (failBeforeClaimOnce) {
+        failBeforeClaimOnce = false;
+        return Promise.reject(new Error('transient readiness outage'));
+      }
+      return Promise.resolve();
+    });
+    const wake = vi.fn<() => Promise<boolean>>()
+      .mockImplementationOnce(() => new Promise<boolean>(() => {}))
+      .mockResolvedValueOnce(true);
+    const scheduler = new AgentWakeScheduler(repo as any, wake, () => hostNowMs, beforeClaim);
+
+    // Start first delivery; wake hangs while holding the lease.
+    scheduler.schedule(dueWait);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(wake).toHaveBeenCalledTimes(1);
+    const firstLeaseExpiresAtMs = repo.raw('job-dedupe-restore', 0)!.claimedUntil!.getTime();
+
+    // Attempt 1: Lease reclaim fires while DB still has 500ms left on claimed_until -> claim() returns null.
+    const firstLeaseWaitMs = AgentTaskWaitRepository.CLAIM_LEASE_MS + AgentWakeScheduler.SKEW_CUSHION_MS;
+    hostNowMs += firstLeaseWaitMs;
+    repo.advanceDb(AgentTaskWaitRepository.CLAIM_LEASE_MS - 500);
+    await vi.advanceTimersByTimeAsync(firstLeaseWaitMs);
+    expect(repo.claimCalls).toHaveLength(2);
+    expect(wake).toHaveBeenCalledTimes(1);
+
+    // Previous in-flight delivery must have been restored: a non-lease duplicate fire is still refused.
+    await (scheduler as any).fire(dueWait);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('duplicate wake refused'));
+    expect(repo.claimCalls).toHaveLength(2);
+    expect(wake).toHaveBeenCalledTimes(1);
+
+    // Attempt 2: Lease reclaim fires at DB lease expiry, but beforeClaim throws transiently before claim().
+    warn.mockClear();
+    failBeforeClaimOnce = true;
+    hostNowMs += 525;
+    repo.advanceDb(525);
+    await vi.advanceTimersByTimeAsync(525);
+    expect(repo.claimCalls).toHaveLength(2);
+    expect(wake).toHaveBeenCalledTimes(1);
+
+    // Previous in-flight delivery must STILL be restored after beforeClaim threw: duplicate non-lease fire refused.
+    await (scheduler as any).fire(dueWait);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('duplicate wake refused'));
+    expect(repo.claimCalls).toHaveLength(2);
+    expect(wake).toHaveBeenCalledTimes(1);
+
+    // Matching lease reclaim retry after RETRY_DELAY_MS still owns the right leaseExpiresAtMs and succeeds once.
+    expect((scheduler as any).deliveriesInFlight.get('wait-dedupe-restore')?.leaseExpiresAtMs).toBe(firstLeaseExpiresAtMs);
+    hostNowMs += AgentWakeScheduler.RETRY_DELAY_MS;
+    repo.advanceDb(AgentWakeScheduler.RETRY_DELAY_MS);
+    await vi.advanceTimersByTimeAsync(AgentWakeScheduler.RETRY_DELAY_MS);
+    expect(repo.claimCalls).toHaveLength(3);
+    expect(wake).toHaveBeenCalledTimes(2);
+    expect(repo.raw('job-dedupe-restore', 0)?.state).toBe('consumed');
     scheduler.stop();
   });
 });

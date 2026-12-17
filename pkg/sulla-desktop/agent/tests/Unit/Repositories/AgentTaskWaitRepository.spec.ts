@@ -27,7 +27,7 @@ describe('AgentTaskWaitRepository SQL clock-skew contract', () => {
   // Asked: 2026-12-15 · Source: Projects/sulla-desktop/BUG-manager-double-resume.md (live acceptance failures on afec44f564)
   // Catches: schedule() writing host-clock wake_at instead of DB-anchored delayMs, or dropping dbNow/remainingMs/claimedRemainingMs
   it('passes normalized delayMs to schedule() SQL and maps dbNow, remainingMs, and claimedRemainingMs', async() => {
-    const query = vi.fn(() => Promise.resolve([makeDbRow({
+    const query = vi.fn<(_sql: string, _params?: unknown[]) => Promise<Record<string, unknown>[]>>(() => Promise.resolve([makeDbRow({
       remaining_ms:         '45123',
       claimed_until:        '2026-12-17T12:05:00.000Z',
       claimed_remaining_ms: '300000',
@@ -43,7 +43,7 @@ describe('AgentTaskWaitRepository SQL clock-skew contract', () => {
     }, { delayMs: 45_000 });
 
     expect(query).toHaveBeenCalledTimes(1);
-    const [sql, params] = query.mock.calls[0] as [string, unknown[]];
+    const [sql, params] = query.mock.calls[0];
     expect(sql).toContain("COALESCE(now() + ($6::double precision * interval '1 millisecond'), $4::timestamptz)");
     expect(sql).toContain('now() AS db_now');
     expect(sql).toContain('AS remaining_ms');
@@ -74,7 +74,7 @@ describe('AgentTaskWaitRepository SQL clock-skew contract', () => {
   // Asked: 2026-12-15 · Source: Projects/sulla-desktop/BUG-manager-double-resume.md (live acceptance failures on afec44f564)
   // Catches: invalid or extreme delayMs breaking PostgreSQL interval arithmetic
   it('normalizes invalid delayMs to null and caps oversized delayMs at MAX_DELAY_MS', async() => {
-    const query = vi.fn(() => Promise.resolve([makeDbRow({ remaining_ms: '-5' })]));
+    const query = vi.fn<(_sql: string, _params?: unknown[]) => Promise<Record<string, unknown>[]>>(() => Promise.resolve([makeDbRow({ remaining_ms: '-5' })]));
     const repository = new AgentTaskWaitRepository({ query } as any, () => 'wait-norm');
     const baseWait = {
       jobId:     'job-norm',
@@ -87,21 +87,21 @@ describe('AgentTaskWaitRepository SQL clock-skew contract', () => {
     for (const invalid of [undefined, 0, -100, Number.NaN, Number.POSITIVE_INFINITY]) {
       query.mockClear();
       const mapped = await repository.schedule(baseWait, invalid === undefined ? undefined : { delayMs: invalid });
-      expect((query.mock.calls[0] as [string, unknown[]])[1][5]).toBeNull();
+      expect(query.mock.calls[0][1]?.[5]).toBeNull();
       expect(mapped.remainingMs).toBe(0);
       expect('claimedRemainingMs' in mapped).toBe(false);
     }
 
     query.mockClear();
     await repository.schedule(baseWait, { delayMs: AgentTaskWaitRepository.MAX_DELAY_MS * 5 });
-    expect((query.mock.calls[0] as [string, unknown[]])[1][5]).toBe(AgentTaskWaitRepository.MAX_DELAY_MS);
+    expect(query.mock.calls[0][1]?.[5]).toBe(AgentTaskWaitRepository.MAX_DELAY_MS);
   });
 
   // Story: Scheduler recovery inspects both scheduled and claimed rows via current() while pending() stays strictly scheduled-only
   // Asked: 2026-12-15 · Source: Projects/sulla-desktop/BUG-manager-double-resume.md (live acceptance failures on afec44f564)
   // Catches: current() missing claimed rows or pending() returning claimed rows
   it('queries scheduled+claimed in current(), scheduled-only in pending(), and removes deferScheduled', async() => {
-    const query = vi.fn(() => Promise.resolve([makeDbRow({
+    const query = vi.fn<(_sql: string, _params?: unknown[]) => Promise<Record<string, unknown>[]>>(() => Promise.resolve([makeDbRow({
       state:                'claimed',
       claimed_until:        '2026-12-17T12:05:00.000Z',
       claimed_remaining_ms: '12000',
@@ -115,7 +115,7 @@ describe('AgentTaskWaitRepository SQL clock-skew contract', () => {
       remainingMs:        60_000,
       claimedRemainingMs: 12_000,
     });
-    expect((query.mock.calls[0] as [string, unknown[]])[0]).toContain("state IN ('scheduled', 'claimed')");
+    expect(query.mock.calls[0][0]).toContain("state IN ('scheduled', 'claimed')");
 
     query.mockResolvedValueOnce([makeDbRow({ state: 'scheduled' })]);
     const scheduled = await repository.pending('job-1', 0);
@@ -123,8 +123,8 @@ describe('AgentTaskWaitRepository SQL clock-skew contract', () => {
       state:       'scheduled',
       remainingMs: 60_000,
     });
-    expect((query.mock.calls[1] as [string, unknown[]])[0]).toContain("WHERE job_id=$1 AND task_index=$2 AND state='scheduled'");
-    expect((query.mock.calls[1] as [string, unknown[]])[0]).not.toContain("'claimed'");
+    expect(query.mock.calls[1][0]).toContain("WHERE job_id=$1 AND task_index=$2 AND state='scheduled'");
+    expect(query.mock.calls[1][0]).not.toContain("'claimed'");
 
     expect('deferScheduled' in repository).toBe(false);
   });
@@ -133,7 +133,7 @@ describe('AgentTaskWaitRepository SQL clock-skew contract', () => {
   // Asked: 2026-12-15 · Source: Projects/sulla-desktop/BUG-manager-double-resume.md (live acceptance failures on afec44f564)
   // Catches: release() ignoring delayMs and writing skewed host retry timestamps
   it('anchors release() wake_at in DB clock frame when delayMs is provided and falls back to wakeAt otherwise', async() => {
-    const query = vi.fn(() => Promise.resolve([makeDbRow({
+    const query = vi.fn<(_sql: string, _params?: unknown[]) => Promise<Record<string, unknown>[]>>(() => Promise.resolve([makeDbRow({
       state:        'scheduled',
       remaining_ms: '30000',
     })]));
@@ -146,11 +146,11 @@ describe('AgentTaskWaitRepository SQL clock-skew contract', () => {
       state:       'scheduled',
       remainingMs: 30_000,
     });
-    const [sql, paramsWithDelay] = query.mock.calls[0] as [string, unknown[]];
+    const [sql, paramsWithDelay] = query.mock.calls[0];
     expect(sql).toContain("wake_at=COALESCE(now() + ($6::double precision * interval '1 millisecond'), $3::timestamptz)");
     expect(paramsWithDelay).toEqual(['job-1', 0, retryAt, claimedUntil, 'wait-1', 30_000]);
 
     await repository.release('job-1', 0, retryAt, claimedUntil, 'wait-1');
-    expect((query.mock.calls[1] as [string, unknown[]])[1][5]).toBeNull();
+    expect(query.mock.calls[1][1]?.[5]).toBeNull();
   });
 });
