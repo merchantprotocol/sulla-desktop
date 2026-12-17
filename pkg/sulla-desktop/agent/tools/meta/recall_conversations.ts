@@ -10,12 +10,14 @@ import {
 } from '../../services/ConversationHistoryReader';
 import { ToolCallSearchFormatter } from '../../services/ToolCallSearchFormatter';
 import { ToolCallSearchService } from '../../services/ToolCallSearchService';
-import { SessionTelemetryFacade } from '../../services/telemetry/SessionTelemetryFacade';
+import {
+  SessionTelemetryFacade,
+  type TelemetryFacadeResult,
+} from '../../services/telemetry/SessionTelemetryFacade';
 import {
   SessionTelemetryFormatter,
   type TelemetryOutputFormat,
 } from '../../services/telemetry/SessionTelemetryFormatter';
-import type { TelemetryResult } from '../../services/telemetry/TelemetryTypes';
 import { BaseTool, ToolResponse } from '../base';
 
 /**
@@ -36,13 +38,17 @@ import { BaseTool, ToolResponse } from '../base';
  * cap in the repositories, and transcript reads are tail-biased (recent turns
  * carry the decisions). Coverage limits are reported, never silent.
  *
- *   action: "list"     — the most recent conversations
- *   action: "search"   — find tool calls and messages across every agent's history
- *   action: "read"     — render one conversation's transcript by id
- *   action: "summary"  — bounded session/job-tree telemetry summary, top tools, diagnostics, and cost
- *   action: "timeline" — paginated chronological timeline with opaque `after`/`nextAfter` cursors
- *   action: "action"   — bounded single-action payload detail by `actionId`
- *   action: "cost"     — deterministic token/USD cost report and optional outcome unit economics
+ *   action: "list"         — the most recent conversations
+ *   action: "search"       — find tool calls and messages across every agent's history
+ *   action: "read"         — render one conversation's transcript by id
+ *   action: "summary"      — bounded session/job-tree telemetry summary, top tools, diagnostics, and cost
+ *   action: "timeline"     — paginated chronological timeline with opaque `after`/`nextAfter` cursors
+ *   action: "action"       — bounded single-action payload detail by `actionId`
+ *   action: "cost"         — deterministic token/USD cost report and optional outcome unit economics
+ *   action: "scope_create" — freeze an immutable named analysis scope with watermarks and pricing snapshot
+ *   action: "scope_list"   — list immutable named frozen analysis scopes
+ *   action: "scope_show"   — show the immutable manifest for one frozen analysis scope
+ *   action: "export"       — write a portable wallet-sealed JSON or NDJSON bundle to `outputPath`
  */
 
 const LIST_RESULT_LIMIT = 20;
@@ -111,6 +117,23 @@ class RecallTranscriptFormatter {
 }
 
 export class RecallConversationsWorker extends BaseTool {
+  private static readonly TELEMETRY_ACTIONS: ReadonlySet<string> = new Set([
+    'summary',
+    'timeline',
+    'action',
+    'cost',
+    'scope_create',
+    'scope_list',
+    'scope_show',
+    'export',
+  ]);
+
+  private static readonly FORBIDDEN_EXTRA_KEYS: ReadonlySet<string> = new Set([
+    '__proto__',
+    'constructor',
+    'prototype',
+  ]);
+
   name = '';
   description = '';
 
@@ -126,6 +149,74 @@ export class RecallConversationsWorker extends BaseTool {
   ) {
     super();
     this.formatter = new RecallTranscriptFormatter(renderer);
+  }
+
+  /**
+   * Preserves undeclared raw keys for the 8 telemetry actions so A4 scope
+   * conflict validation rejects unknown/forbidden overrides instead of letting
+   * `BaseTool.parseInput` silently drop them. Holds zero per-call state on
+   * `this` and leaves `list`, `search`, and `read` untouched.
+   */
+  protected parseInput(raw: unknown): Record<string, unknown> {
+    const source = this.extractSourceRecord(raw);
+    const parsed = super.parseInput(raw);
+    const action = typeof parsed.action === 'string' ? parsed.action : '';
+    if (!source || !RecallConversationsWorker.TELEMETRY_ACTIONS.has(action)) {
+      return parsed;
+    }
+
+    const preserved: Record<string, unknown> = { ...parsed };
+    for (const [key, value] of Object.entries(source)) {
+      if (value === undefined) continue;
+      if (key in this.schemaDef) continue;
+      if (RecallConversationsWorker.FORBIDDEN_EXTRA_KEYS.has(key)) continue;
+      preserved[key] = this.toCloneableExtraValue(value);
+    }
+    return preserved;
+  }
+
+  private extractSourceRecord(raw: unknown): Record<string, unknown> | null {
+    let source: unknown = raw;
+    if (typeof source === 'string') {
+      try {
+        source = JSON.parse(source) as unknown;
+      } catch {
+        return null;
+      }
+    }
+
+    if (!source || typeof source !== 'object' || Array.isArray(source)) {
+      return null;
+    }
+
+    const record = source as Record<string, unknown>;
+    const nestedInput = record.input;
+    if (nestedInput && typeof nestedInput === 'object' && !Array.isArray(nestedInput)) {
+      const nestedRecord = nestedInput as Record<string, unknown>;
+      const schemaKeys = Object.keys(this.schemaDef);
+      const topLevelHasSchemaFields = schemaKeys.some(key => record[key] !== undefined);
+      const nestedHasSchemaFields = schemaKeys.some(key => nestedRecord[key] !== undefined);
+      if (!topLevelHasSchemaFields && nestedHasSchemaFields) {
+        return nestedRecord;
+      }
+    }
+
+    return record;
+  }
+
+  private toCloneableExtraValue(value: unknown): unknown {
+    if (value === null) return null;
+    const kind = typeof value;
+    if (kind === 'string' || kind === 'boolean') return value;
+    if (kind === 'number') return Number.isFinite(value) ? value : true;
+    if (kind === 'function' || kind === 'symbol' || kind === 'bigint') return true;
+    try {
+      const serialized = JSON.stringify(value);
+      if (serialized === undefined) return true;
+      return JSON.parse(serialized) as unknown;
+    } catch {
+      return true;
+    }
   }
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
@@ -159,10 +250,34 @@ export class RecallConversationsWorker extends BaseTool {
           () => this.telemetryFacade.getCostReport(input),
           (report, format) => this.telemetryFormatter.formatCostReport(report, format),
         );
+      case 'scope_create':
+        return await this.runTelemetryAction(
+          input,
+          () => this.telemetryFacade.createScope(input),
+          (result, format) => this.telemetryFormatter.formatScopeCreate(result, format),
+        );
+      case 'scope_list':
+        return await this.runTelemetryAction(
+          input,
+          () => this.telemetryFacade.listScopes(input),
+          (result, format) => this.telemetryFormatter.formatScopeList(result, format),
+        );
+      case 'scope_show':
+        return await this.runTelemetryAction(
+          input,
+          () => this.telemetryFacade.showScope(input),
+          (result, format) => this.telemetryFormatter.formatScopeShow(result, format),
+        );
+      case 'export':
+        return await this.runTelemetryAction(
+          input,
+          () => this.telemetryFacade.exportBundle(input),
+          (summary, format) => this.telemetryFormatter.formatExport(summary, format),
+        );
       default:
         return {
           successBoolean: false,
-          responseString: `Unknown action: ${ action }. Use "list", "search", "read", "summary", "timeline", "action", or "cost".`,
+          responseString: `Unknown action: ${ action }. Use "list", "search", "read", "summary", "timeline", "action", "cost", "scope_create", "scope_list", "scope_show", or "export".`,
         };
       }
     } catch (error) {
@@ -172,7 +287,7 @@ export class RecallConversationsWorker extends BaseTool {
 
   private async runTelemetryAction<T>(
     input: any,
-    execute: () => Promise<TelemetryResult<T>>,
+    execute: () => Promise<TelemetryFacadeResult<T>>,
     formatValue: (value: T, format: TelemetryOutputFormat) => string,
   ): Promise<ToolResponse> {
     const formatResult = this.telemetryFormatter.resolveFormat(input?.format);

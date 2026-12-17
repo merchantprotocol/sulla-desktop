@@ -4,7 +4,12 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type {
+  FrozenScopeManifest,
+  FrozenScopeSummaryItem,
   NormalizedOutcomeInventory,
+  ScopeCreateResult,
+  ScopeListResult,
+  ScopeShowResult,
   SessionActionDetailReport,
   SessionCostReport,
   SessionSummaryReport,
@@ -14,15 +19,30 @@ import type {
   TelemetryDiagnosticObservation,
   TelemetryOutcomeState,
   TelemetryResult,
-  TelemetryValidationError,
   Utf8TruncationResult,
 } from './TelemetryTypes';
+import type { TelemetryExportSummary } from './export/TelemetryExportTypes';
 
 /** Supported output formats for `memory/recall_conversations` telemetry actions. */
 export type TelemetryOutputFormat = 'json' | 'text';
 
 /** Telemetry actions exposed through `memory/recall_conversations`. */
-export type TelemetryActionKind = 'summary' | 'timeline' | 'action' | 'cost';
+export type TelemetryActionKind =
+  | 'summary'
+  | 'timeline'
+  | 'action'
+  | 'cost'
+  | 'scope_create'
+  | 'scope_list'
+  | 'scope_show'
+  | 'export';
+
+/** Structured telemetry error shape accepted by `formatError` (validation and export errors). */
+export interface TelemetryFormattableError {
+  readonly code: string;
+  readonly message: string;
+  readonly field: string | null;
+}
 
 /**
  * Formats session telemetry reports and structured validation errors in either
@@ -52,8 +72,8 @@ export class SessionTelemetryFormatter {
     };
   }
 
-  /** Formats a structured telemetry error in `json` or `text`. */
-  formatError(error: TelemetryValidationError, format: TelemetryOutputFormat = 'json'): string {
+  /** Formats a structured telemetry validation or export error in `json` or `text`. */
+  formatError(error: TelemetryFormattableError, format: TelemetryOutputFormat = 'json'): string {
     if (format === 'text') {
       const fieldSuffix = error.field ? ` (${ error.field })` : '';
       return `Error [${ error.code }]${ fieldSuffix }: ${ error.message }`;
@@ -257,6 +277,127 @@ export class SessionTelemetryFormatter {
 
     lines.push('', ...this.formatCoverageLines(report.coverage));
     return lines.join('\n');
+  }
+
+  /** Formats a `ScopeCreateResult` in `json` or compact `text`. */
+  formatScopeCreate(result: ScopeCreateResult, format: TelemetryOutputFormat = 'json'): string {
+    if (format === 'json') {
+      return JSON.stringify({ ok: true, action: 'scope_create' as TelemetryActionKind, ...result }, null, 2);
+    }
+
+    const lines: string[] = [
+      `Frozen Scope Created: ${ result.scope.scopeName } (schemaVersion=${ result.scope.schemaVersion })`,
+      ...this.formatScopeManifestLines(result.scope),
+    ];
+    return lines.join('\n');
+  }
+
+  /** Formats a `ScopeListResult` in `json` or compact `text`. */
+  formatScopeList(result: ScopeListResult, format: TelemetryOutputFormat = 'json'): string {
+    if (format === 'json') {
+      return JSON.stringify({ ok: true, action: 'scope_list' as TelemetryActionKind, ...result }, null, 2);
+    }
+
+    const lines: string[] = [
+      `Frozen Scopes (${ result.scopes.length } of ${ result.totalCount }, limit=${ result.limit }, offset=${ result.offset }, hasMore=${ result.hasMore })`,
+    ];
+
+    if (result.scopes.length === 0) {
+      lines.push('', '(no frozen scopes found)');
+      return lines.join('\n');
+    }
+
+    lines.push('');
+    result.scopes.forEach((item, index) => {
+      if (index > 0) lines.push('');
+      lines.push(...this.formatScopeSummaryLines(item));
+    });
+    return lines.join('\n');
+  }
+
+  /** Formats a `ScopeShowResult` in `json` or compact `text`. */
+  formatScopeShow(result: ScopeShowResult, format: TelemetryOutputFormat = 'json'): string {
+    if (format === 'json') {
+      return JSON.stringify({ ok: true, action: 'scope_show' as TelemetryActionKind, ...result }, null, 2);
+    }
+
+    const lines: string[] = [
+      `Frozen Scope: ${ result.scope.scopeName } (schemaVersion=${ result.scope.schemaVersion })`,
+      ...this.formatScopeManifestLines(result.scope),
+    ];
+    return lines.join('\n');
+  }
+
+  /** Formats a `TelemetryExportSummary` in `json` or compact `text`. */
+  formatExport(summary: TelemetryExportSummary, format: TelemetryOutputFormat = 'json'): string {
+    if (format === 'json') {
+      return JSON.stringify({ ok: true, action: 'export' as TelemetryActionKind, ...summary }, null, 2);
+    }
+
+    const lines: string[] = [
+      `Telemetry Bundle Exported (${ summary.boundaryKind }${ summary.scopeName ? ` · scope=${ summary.scopeName }` : '' })`,
+      `Output Path: ${ summary.outputPath }`,
+      `Format: ${ summary.format } (schemaVersion=${ summary.schemaVersion })`,
+      `Bytes Written: ${ summary.bytesWritten }`,
+      `Content Digest: ${ summary.contentDigest }`,
+      `Through: ${ summary.through }`,
+      `Counts: threads=${ summary.counts.threads }, jobs=${ summary.counts.jobs }, timelineEntries=${ summary.counts.timelineEntries }, transcriptEntries=${ summary.counts.transcriptEntries }, chatEntries=${ summary.counts.chatEntries }`,
+      '',
+      ...this.formatCoverageLines(summary.coverage),
+    ];
+    return lines.join('\n');
+  }
+
+  private formatScopeManifestLines(scope: FrozenScopeManifest): string[] {
+    const lines: string[] = [
+      `Created At: ${ scope.createdAt }`,
+      `Through: ${ scope.through } (transcriptId=${ scope.throughTranscriptId }, chatSeq=${ scope.throughChatSeq })`,
+      `Manifest Digest: ${ scope.manifestDigest }`,
+      `Scope: ${ scope.resolvedThreadIds.length } thread(s), ${ scope.resolvedJobIds.length } job(s) · seeds=${ scope.seedIds.join(', ') || '(none)' }`,
+      `Pricing Snapshot: version=${ scope.pricingContext.version } · hash=${ scope.pricingContext.hash } · refTime=${ scope.pricingContext.referenceTime }`,
+    ];
+
+    if (scope.outcomeInventory) {
+      const sourceHash = scope.outcomeSourceHash ?? scope.outcomeInventory.sourceHash;
+      lines.push(`${ this.formatOutcomeInventoryLine(scope.outcomeInventory) } · outcomeSourceHash=${ sourceHash }`);
+    } else if (scope.outcomeSourceHash) {
+      lines.push(`Outcomes: outcomeSourceHash=${ scope.outcomeSourceHash }`);
+    } else {
+      lines.push('Outcomes: none');
+    }
+
+    if (scope.frozenSettingsFallbackCount > 0) {
+      lines.push(`Frozen Settings Fallback Rows: ${ scope.frozenSettingsFallbackCount }`);
+    }
+
+    if (scope.treeNodes.length > 0) {
+      lines.push('', `Tree (${ scope.treeNodes.length }):`);
+      for (const node of scope.treeNodes) {
+        const indent = '  '.repeat(Math.min(Math.max(0, node.depth), 8));
+        const parts = [node.threadId];
+        if (node.agentId) parts.push(`agent=${ node.agentId }`);
+        if (node.jobId) parts.push(`job=${ node.jobId }`);
+        if (node.status) parts.push(`status=${ node.status }`);
+        if (node.label) parts.push(`"${ node.label }"`);
+        lines.push(`${ indent }- ${ parts.join(' · ') }`);
+      }
+    }
+
+    lines.push('', ...this.formatCoverageLines(scope.coverage));
+    return lines;
+  }
+
+  private formatScopeSummaryLines(item: FrozenScopeSummaryItem): string[] {
+    const outcomesLabel = item.hasOutcomes
+      ? (item.outcomeSourceHash ? `sourceHash=${ item.outcomeSourceHash }` : 'present')
+      : 'none';
+    return [
+      `- ${ item.scopeName } (schemaVersion=${ item.schemaVersion }) · createdAt=${ item.createdAt }`,
+      `  through: ${ item.through } (transcriptId=${ item.throughTranscriptId }, chatSeq=${ item.throughChatSeq })`,
+      `  counts: seeds=${ item.seedCount }, threads=${ item.threadCount }, jobs=${ item.jobCount }`,
+      `  pricing: version=${ item.pricingCatalogVersion } · hash=${ item.pricingCatalogHash } · outcomes=${ outcomesLabel }`,
+      `  manifestDigest: ${ item.manifestDigest }`,
+    ];
   }
 
   private formatCostOverviewLines(report: SessionCostReport): string[] {
