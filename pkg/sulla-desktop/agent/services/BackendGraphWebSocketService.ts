@@ -3888,7 +3888,7 @@ export class BackendGraphWebSocketService {
       : typeof metadata?.inputSource === 'string' && metadata.inputSource
         ? metadata.inputSource
         : '';
-    const humanInput = this.isHumanRunInput(metadata, decisionTurn, guardInputSource);
+    const humanInput = this.isHumanRunInput(metadata, decisionTurn, inputSource);
     if (decisionTurn && threadIdFromMsg && this.decisionThreadOwned(channelId, threadIdFromMsg)) return 'deferred';
     // Last-resort fence: a live spawn_agent runner owns this thread, so no
     // producer may start a second turn (and container) for it.
@@ -3901,11 +3901,7 @@ export class BackendGraphWebSocketService {
     // which restores its identity, may run it; anything else would start a
     // second copy as some other agent (G5). Checked before any inbox entry is
     // claimed, so the deferred input stays queued for that owner.
-    const explicitOverrideAgentId = typeof overrideAgentId === 'string' ? overrideAgentId.trim() : '';
-    const needsHiddenTaskGuard = !humanInput
-      || !explicitOverrideAgentId
-      || explicitOverrideAgentId === SULLA_DESKTOP_CHANNEL_ID;
-    if (threadIdFromMsg && !decisionTurn && !restartTurn && needsHiddenTaskGuard) {
+    if (threadIdFromMsg && !decisionTurn && !restartTurn) {
       const runningHidden = await parkedAgentRehydrator.runningHiddenTask?.(threadIdFromMsg);
       if (runningHidden && !agentJobLifecycle.isDormantWakeTurn(runningHidden.jobId, runningHidden.taskIndex)) {
         if (agentJobLifecycle.isRunnerOwned(threadIdFromMsg)) {
@@ -4797,11 +4793,10 @@ export class BackendGraphWebSocketService {
 
   private isHumanRunInput(metadata: Record<string, any> | undefined, decisionTurn: boolean, inputSource?: string): boolean {
     if (decisionTurn || metadata?.humanSend || metadata?.source === 'slack' || metadata?.remoteA2a?.authorKind === 'human') return true;
-    const resolvedInputSource = typeof inputSource === 'string' && inputSource.trim()
-      ? inputSource.trim().toLowerCase()
-      : typeof metadata?.inputSource === 'string'
-        ? metadata.inputSource.trim().toLowerCase()
-        : '';
+    const metaInputSource = typeof metadata?.inputSource === 'string' ? metadata.inputSource.trim().toLowerCase() : '';
+    const directInputSource = typeof inputSource === 'string' ? inputSource.trim().toLowerCase() : '';
+    if (metadata?.source === 'system_resume' || metaInputSource === 'system' || directInputSource === 'system') return false;
+    const resolvedInputSource = metaInputSource || directInputSource;
     return ['keyboard', 'voice', 'microphone', 'secretary-chat', 'secretary-wake'].includes(resolvedInputSource);
   }
 
