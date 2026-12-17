@@ -8,6 +8,7 @@
 import { PGlite } from '@electric-sql/pglite';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { VaultBrokerError } from '../../../../vault-broker/VaultBrokerError';
 import { MemoryWriterInboxRepository } from '../../../app/Repositories/MemoryWriterInboxRepository';
 import { up as up0194 } from '../../../database/migrations/0194_create_memory_writer_inbox';
 import { up as up0199 } from '../../../database/migrations/0199_memory_writer_inbox_postpone_count';
@@ -330,6 +331,10 @@ describe('memory writer inbox retry budget', { timeout: 60_000 }, () => {
       () => new VaultUnreachable(),
       () => new QuotaExceeded('claude-code'),
       () => new AuthExpired('claude-code'),
+      () => new VaultBrokerError('vault_locked', 'Vault is locked', 423),
+      () => Object.assign(new Error('Provider bridge lifecycle revoked'), { code: 'SULLA_INFRA', providerBridgeRevoked: true }),
+      () => new Error('HTTP 503: Service Unavailable'),
+      () => new TypeError('fetch failed', { cause: Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:443'), { code: 'ECONNREFUSED' }) }),
     ];
     h.material.addTurn('outage-only-thread', 'synthetic: preserve across outage');
     h.graph.failNext = outageErrors.length;
@@ -355,15 +360,9 @@ describe('memory writer inbox retry budget', { timeout: 60_000 }, () => {
 
     expect(releaseThreadsSpy).not.toHaveBeenCalled();
     expect(returnUncountedSpy).toHaveBeenCalledTimes(outageErrors.length);
-    expect(returnUncountedSpy.mock.calls.map(([, threadIds, delayMs]) => [threadIds, delayMs])).toEqual([
-      [['outage-only-thread'], 10],
-      [['outage-only-thread'], 20],
-      [['outage-only-thread'], 40],
-      [['outage-only-thread'], 40],
-      [['outage-only-thread'], 40],
-      [['outage-only-thread'], 40],
-      [['outage-only-thread'], 40],
-    ]);
+    expect(returnUncountedSpy.mock.calls.map(([, threadIds, delayMs]) => [threadIds, delayMs])).toEqual(
+      outageErrors.map((_, index) => [['outage-only-thread'], Math.min(40, 10 * 2 ** index)]),
+    );
 
     // Once the outage clears, the thread is reviewed, bookmarked, and acked.
     await h.pass();
