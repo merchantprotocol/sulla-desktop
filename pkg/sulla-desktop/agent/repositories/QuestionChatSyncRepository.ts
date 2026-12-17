@@ -83,12 +83,22 @@ export class QuestionChatSyncRepository implements QuestionChatSyncStore {
         AND m.role = 'user'
         AND m.deleted_at IS NULL
         AND (m.kind IS NULL OR m.kind = 'user')
-        AND COALESCE(
+        AND LEAST(
+              ROUND((EXTRACT(EPOCH FROM m.created_at) * 1000)::numeric)::bigint,
               CASE
-                WHEN (m.payload->>'createdAt') ~ '^[0-9]+$' THEN (m.payload->>'createdAt')::bigint
+                WHEN jsonb_typeof(m.payload) = 'object'
+                THEN CASE
+                  WHEN jsonb_typeof(m.payload->'createdAt') = 'number'
+                  THEN CASE
+                    WHEN (m.payload->>'createdAt')::numeric > 0
+                     AND (m.payload->>'createdAt')::numeric <= 9223372036854775000
+                    THEN ROUND((m.payload->>'createdAt')::numeric)::bigint
+                    ELSE NULL
+                  END
+                  ELSE NULL
+                END
                 ELSE NULL
-              END,
-              (EXTRACT(EPOCH FROM m.created_at) * 1000)::bigint
+              END
             ) > $2::bigint
         AND m.id NOT LIKE '%decision-answer%'
         AND COALESCE(m.payload->>'id', '') NOT LIKE '%decision-answer%'
