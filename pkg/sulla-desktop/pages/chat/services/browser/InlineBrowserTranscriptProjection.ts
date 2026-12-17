@@ -58,8 +58,12 @@ export class InlineBrowserCardExpansionState {
   }
 }
 
-/** Inserts only the root chat's own sessions at their createdAt position. */
+/** Inserts only the root chat's own sessions at their createdAt position without re-sorting canonical entries. */
 export class InlineBrowserTranscriptProjection {
+  private isValidTimestamp(value: unknown): value is number {
+    return typeof value === 'number' && Number.isFinite(value) && value > 0;
+  }
+
   project(
     entries: readonly TranscriptEntry[],
     sessions: readonly InlineBrowserSessionSnapshot[],
@@ -76,12 +80,26 @@ export class InlineBrowserTranscriptProjection {
         expanded: expansion.isExpanded(session.sessionId),
       }));
 
-    return [
-      ...entries.map((entry, index) => ({ entry, index, createdAt: entry.createdAt, priority: 0 })),
-      ...browserEntries.map((entry, index) => ({ entry, index: entries.length + index, createdAt: entry.createdAt, priority: 1 })),
-    ]
-      .sort((left, right) => left.createdAt - right.createdAt || left.priority - right.priority || left.index - right.index)
-      .map(item => item.entry);
+    if (browserEntries.length === 0) return [...entries];
+
+    const projected: RenderedTranscriptEntry[] = [...entries];
+    const sortedBrowserEntries = [...browserEntries].sort((left, right) => {
+      const leftAt = this.isValidTimestamp(left.createdAt) ? left.createdAt : Number.MAX_SAFE_INTEGER;
+      const rightAt = this.isValidTimestamp(right.createdAt) ? right.createdAt : Number.MAX_SAFE_INTEGER;
+      return leftAt - rightAt || left.id.localeCompare(right.id);
+    });
+    for (const browserEntry of sortedBrowserEntries) {
+      if (!this.isValidTimestamp(browserEntry.createdAt)) {
+        projected.push(browserEntry);
+        continue;
+      }
+      const nextIndex = projected.findIndex(entry =>
+        this.isValidTimestamp(entry.createdAt) && entry.createdAt > browserEntry.createdAt,
+      );
+      if (nextIndex < 0) projected.push(browserEntry);
+      else projected.splice(nextIndex, 0, browserEntry);
+    }
+    return projected;
   }
 
   /** Adds the main chat agent's browser activity to the detailed chronological stream. */
@@ -101,9 +119,19 @@ export class InlineBrowserTranscriptProjection {
         expanded: expansion.isExpanded(session.sessionId),
       }));
 
+    if (browserItems.length === 0) return [...items];
+
     const projected = [...items];
-    for (const browserItem of browserItems.sort((left, right) => left.at - right.at || left.id.localeCompare(right.id))) {
-      const nextItemIndex = projected.findIndex(item => item.at > browserItem.at);
+    for (const browserItem of browserItems.sort((left, right) => {
+      const leftAt = this.isValidTimestamp(left.at) ? left.at : Number.MAX_SAFE_INTEGER;
+      const rightAt = this.isValidTimestamp(right.at) ? right.at : Number.MAX_SAFE_INTEGER;
+      return leftAt - rightAt || left.id.localeCompare(right.id);
+    })) {
+      if (!this.isValidTimestamp(browserItem.at)) {
+        projected.push(browserItem);
+        continue;
+      }
+      const nextItemIndex = projected.findIndex(item => this.isValidTimestamp(item.at) && item.at > browserItem.at);
       if (nextItemIndex < 0) projected.push(browserItem);
       else projected.splice(nextItemIndex, 0, browserItem);
     }

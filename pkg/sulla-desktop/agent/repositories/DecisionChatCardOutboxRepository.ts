@@ -10,7 +10,14 @@ interface OutboxQueryClient {
   query<T = any>(sql: string, params?: unknown[]): Promise<T[]>;
 }
 
-interface OutboxRow { decision_id: string; channel: string; thread_id: string; kind: DecisionChatCard['kind']; card: Record<string, unknown> }
+interface OutboxRow {
+  decision_id: string;
+  channel: string;
+  thread_id: string;
+  kind: DecisionChatCard['kind'];
+  card: Record<string, unknown>;
+  created_at_ms?: string | number | null;
+}
 
 /**
  * A decision that still needs the human: an open question (including a late
@@ -32,10 +39,26 @@ export class DecisionChatCardOutboxRepository {
   constructor(private readonly client: OutboxQueryClient) {}
 
   async undelivered(threadId?: string, limit = 200): Promise<DecisionChatCard[]> {
-    const scope = threadId === undefined ? '' : 'AND thread_id = $2';
-    const rows = await this.client.query<OutboxRow>(`SELECT decision_id, channel, thread_id, kind, card FROM decision_chat_cards
-      WHERE delivered_at IS NULL ${ scope } ORDER BY created_at ASC LIMIT $1`, threadId === undefined ? [limit] : [limit, threadId]);
-    return rows.map(row => ({ decisionId: row.decision_id, channel: row.channel, threadId: row.thread_id, kind: row.kind, card: row.card }));
+    const scope = threadId === undefined ? '' : 'AND c.thread_id = $2';
+    const rows = await this.client.query<OutboxRow>(`SELECT c.decision_id, c.channel, c.thread_id, c.kind, c.card,
+        CASE WHEN jsonb_typeof(d.record->'createdAt') = 'number'
+          THEN ROUND((d.record->>'createdAt')::numeric)::bigint
+          ELSE ROUND(EXTRACT(EPOCH FROM c.created_at) * 1000)::bigint
+        END AS created_at_ms
+      FROM decision_chat_cards c
+      LEFT JOIN human_decisions d ON d.id = c.decision_id
+      WHERE c.delivered_at IS NULL ${ scope } ORDER BY c.created_at ASC LIMIT $1`, threadId === undefined ? [limit] : [limit, threadId]);
+    return rows.map(row => {
+      const createdAt = Number(row.created_at_ms);
+      return {
+        decisionId: row.decision_id,
+        channel: row.channel,
+        threadId: row.thread_id,
+        kind: row.kind,
+        card: row.card,
+        ...(Number.isFinite(createdAt) && createdAt > 0 ? { createdAt } : {}),
+      };
+    });
   }
 
   /** True only for the attempt that first marked the card delivered. */
