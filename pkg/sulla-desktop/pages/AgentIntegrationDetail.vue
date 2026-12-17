@@ -376,6 +376,29 @@
                   v-if="(integration.authType === 'oauth' || integration.oauth) && !isEditingAccount"
                   class="space-y-2 mb-6"
                 >
+                  <div
+                    v-if="integration.id !== 'claude-code' && !integration.sullaManagedOAuth"
+                    class="space-y-1.5 mb-3"
+                  >
+                    <label
+                      for="__oauth_account_label"
+                      class="block text-sm font-medium text-[var(--text-primary)]"
+                    >
+                      Organization / Account Label
+                      <span class="text-xs font-normal text-[var(--text-muted)]">(optional)</span>
+                    </label>
+                    <input
+                      id="__oauth_account_label"
+                      v-model="oauthAccountLabel"
+                      type="text"
+                      maxlength="120"
+                      :placeholder="`e.g. ${integration.name} US, Client A`"
+                      class="w-full rounded-lg border border-[var(--border-subtle)] px-3 py-2 text-sm focus:border-[var(--accent)] focus:[--tw-ring-color:var(--accent)]"
+                    >
+                    <p class="text-xs text-[var(--text-muted)]">
+                      Add a label to distinguish multiple organizations or accounts.
+                    </p>
+                  </div>
                   <button
                     :disabled="isLoading"
                     class="w-full rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[var(--text-on-accent)] transition-colors hover:bg-[var(--accent-hover)] flex items-center justify-center"
@@ -711,6 +734,15 @@
                       @click="setAccountActive(account.account_id)"
                     >
                       Make active
+                    </button>
+                    <button
+                      v-if="(integration.authType === 'oauth' || integration.oauth) && account.connected"
+                      type="button"
+                      :disabled="accountBusy"
+                      class="rounded-md border border-[var(--status-error)] px-2.5 py-1 text-xs text-[var(--status-error)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-50"
+                      @click="disconnectOAuthAccount(account.account_id)"
+                    >
+                      Disconnect
                     </button>
                     <button
                       type="button"
@@ -1122,6 +1154,7 @@ const isAddingAccount = ref(false);
 const isEditingAccount = ref(false);
 const editingAccountId = ref<string | null>(null);
 const newAccountLabel = ref('');
+const oauthAccountLabel = ref('');
 const oauthError = ref('');
 const oauthSuccess = ref('');
 const connectMessage = ref('');
@@ -1415,6 +1448,33 @@ const setAccountActive = async(accountId: string) => {
   }
 };
 
+/** Revoke OAuth tokens for a connected OAuth account via main-process IPC and refresh state */
+const disconnectOAuthAccount = async(accountId: string) => {
+  if (!integration.value) return;
+  accountBusy.value = true;
+  accountError.value = '';
+  oauthSuccess.value = '';
+  try {
+    const result = await ipcRenderer.invoke('integration-oauth:revoke', {
+      integrationId: integration.value.id,
+      accountId,
+    });
+    if (!result?.success) {
+      accountError.value = result?.error || `Couldn't disconnect ${ integration.value.name }.`;
+      return;
+    }
+    await refreshAccounts();
+    integration.value.connected = accounts.value.some(account => account.connected);
+    if (mergedIntegrations.value[integration.value.id]) {
+      mergedIntegrations.value[integration.value.id].connected = integration.value.connected;
+    }
+  } catch (error) {
+    accountError.value = `Couldn't disconnect this account: ${ error instanceof Error ? error.message : String(error) }`;
+  } finally {
+    accountBusy.value = false;
+  }
+};
+
 /** Disconnect (and delete) a specific account */
 const disconnectAccount = async(accountId: string) => {
   if (!integration.value) return;
@@ -1558,6 +1618,64 @@ const validateForm = (): boolean => {
   return isValid;
 };
 
+const OAUTH_ACCOUNT_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
+
+const resolveOAuthTargetAccount = (
+  integrationId: string,
+  integrationName: string,
+  rawLabel: string,
+  existingAccounts: IntegrationAccount[],
+): { accountId: string; label: string } => {
+  const existingIds = new Set(existingAccounts.map(account => account.account_id.toLowerCase()));
+  const trimmedLabel = rawLabel.trim().slice(0, 120);
+  const safePrefix = integrationId
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^[^a-z0-9]+/, '')
+    .replace(/-+$/, '')
+    .slice(0, 118) || 'oauth';
+
+  const deduplicate = (base: string): string => {
+    const normalizedBase = OAUTH_ACCOUNT_ID_PATTERN.test(base) ? base.slice(0, 128) : safePrefix;
+    if (!existingIds.has(normalizedBase.toLowerCase())) return normalizedBase;
+    const stem = normalizedBase.slice(0, 118);
+    let suffix = 2;
+    while (existingIds.has(`${ stem }-${ suffix }`.toLowerCase())) {
+      suffix += 1;
+    }
+    return `${ stem }-${ suffix }`;
+  };
+
+  if (trimmedLabel) {
+    const slug = trimmedLabel
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, '-')
+      .replace(/^[^a-z0-9]+/, '')
+      .replace(/-+$/, '')
+      .slice(0, 120);
+    return {
+      accountId: deduplicate(slug && OAUTH_ACCOUNT_ID_PATTERN.test(slug) ? slug : safePrefix),
+      label:     trimmedLabel,
+    };
+  }
+
+  if (!existingIds.has('oauth')) {
+    return {
+      accountId: 'oauth',
+      label:     `${ integrationName } OAuth`,
+    };
+  }
+
+  let suffix = 2;
+  while (existingIds.has(`${ safePrefix }-${ suffix }`.toLowerCase())) {
+    suffix += 1;
+  }
+  return {
+    accountId: `${ safePrefix }-${ suffix }`,
+    label:     `${ integrationName } ${ suffix }`,
+  };
+};
+
 const handleOAuthConnect = async() => {
   if (!integration.value) return;
 
@@ -1565,8 +1683,12 @@ const handleOAuthConnect = async() => {
   oauthError.value = '';
   oauthSuccess.value = '';
 
-  // OAuth connections use a fixed account id — no label needed
-  const targetAccountId = 'oauth';
+  const { accountId: targetAccountId, label: targetLabel } = resolveOAuthTargetAccount(
+    integration.value.id,
+    integration.value.name,
+    oauthAccountLabel.value,
+    accounts.value,
+  );
 
   // Claude uses the dedicated setup-token IPC behind the shared presenter.
   if (integration.value.id === 'claude-code') {
@@ -1634,7 +1756,7 @@ const handleOAuthConnect = async() => {
 
   isLoading.value = true;
   try {
-    await integrationService.prepareOAuthAccount(integration.value.id, targetAccountId, integration.value.name + ' OAuth');
+    await integrationService.prepareOAuthAccount(integration.value.id, targetAccountId, targetLabel);
 
     // Start the OAuth flow in the MAIN process — it opens the (possibly
     // embedded) auth window and waits for the callback. Must run in main:
@@ -1656,12 +1778,13 @@ const handleOAuthConnect = async() => {
     // Set the OAuth account as active
     await integrationService.setActiveAccount(integration.value.id, targetAccountId);
 
+    oauthAccountLabel.value = '';
     await refreshAccounts();
     integration.value.connected = await integrationService.isAnyAccountConnected(integration.value.id);
     mergedIntegrations.value[integration.value.id].connected = integration.value.connected;
     // Say so: the connect form stays on screen, so without this a successful
     // sign-in looked like nothing happened.
-    oauthSuccess.value = `Connected to ${ integration.value.name }.`;
+    oauthSuccess.value = `Connected ${ targetLabel }.`;
   } catch (error: any) {
     console.error('OAuth connection failed:', error);
     oauthError.value = error?.message || 'OAuth authorization failed. Please try again.';
