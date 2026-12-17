@@ -485,13 +485,16 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
     await jobDelivery.wakeParentGraph('coding-manager', managerThreadId, workerJobId, [result], undefined, 0);
     (bareInstance() as any).handleCompletionWake('coding-manager', managerThreadId);
 
+    // An empty wake with a completion still waiting parks and retries; the job fails only once
+    // the empty-wake bound is spent. Keep waking the parked runner until it gives up.
     await vi.waitFor(async() => {
+      if (agentJobLifecycle.hasLiveWaiter(managerThreadId)) agentJobLifecycle.wake(managerThreadId);
       const job = await registry.getJob(launch.jobId);
       expect(job?.status).toBe('failed');
       // The failure row and its lifecycle diagnostic are the observable unit;
       // don't stop waiting at an unrelated intermediate failed rollup.
       expect(job?.error).toContain(`job=${ launch.jobId }`);
-    }, { timeout: 2_000, interval: 10 });
+    }, { timeout: 5_000, interval: 10 });
     const failed = await registry.getJob(launch.jobId);
     expect(failed?.error).toContain(`job=${ launch.jobId }`);
     expect(failed?.error).toContain('wake=sub_agent_completion');

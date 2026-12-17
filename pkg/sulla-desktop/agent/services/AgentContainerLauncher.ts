@@ -318,6 +318,14 @@ export type AgentContainerLifecycleRun = Omit<AgentContainerRun, 'prompt' | 'ins
   /** Old container identity used for delegated conversations before job-scoped WebSocket launches. */
   legacyConversationJobId?: string;
   recoverExistingWorkspace?: boolean;
+  /**
+   * Set only by the task's live owner when it resumes after a park: the
+   * spawn_agent runner, or a dormant wake turn holding the task's wake claim
+   * with no runner in this process (BackendGraphWebSocketService). A matching container found still running is then a stray
+   * duplicate copy: it is removed and the resume continues, instead of
+   * failing the task with "cannot be resumed twice".
+   */
+  evictDuplicateOnResume?: boolean;
 };
 
 /**
@@ -1568,12 +1576,32 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     launchGate = await wakeFlow.holdRemovalGate(launchPersistence?.hash);
     if (shouldRecoverExistingWorkspace) {
       try {
-        retainedContainer = await wakeFlow.findRetained(() => workspaceRecovery.findForResume(
+        const findForResume = () => wakeFlow.findRetained(() => workspaceRecovery.findForResume(
           { ...restartIdentity, launchKind: run.kind },
           run.state.messages as Array<{ role?: string; content?: unknown }>,
           WORKSPACE_RECOVERY_NOTICE,
         ), Boolean(launchGate?.contended));
+        try {
+          retainedContainer = await findForResume();
+        } catch (error) {
+          if (!(error instanceof AgentContainerAlreadyRunningError) || !run.evictDuplicateOnResume) throw error;
+          // The owner is resuming, so a running match is a stray duplicate
+          // copy. Exactly one copy may survive: the owner's. Remove the stray
+          // (logged loudly with job/task/container) and resume once more.
+          log.error(`[AgentContainer] Resume of job ${ run.jobId } task ${ run.taskIndex } found a running duplicate (${ error.message }); evicting it instead of failing the task`);
+          try {
+            await workspaceRecovery.evictRunningDuplicates({ ...restartIdentity, launchKind: run.kind });
+          } catch (evictError) {
+            // The stray may still be running: never fall through to a fresh
+            // container beside it. Retryable, so the resume re-parks and tries again (G1).
+            const evictDetail = evictError instanceof Error ? `${ evictError.name }: ${ evictError.message }` : String(evictError);
+            log.error(`[AgentContainer] Could not evict the running duplicate for job ${ run.jobId } task ${ run.taskIndex }: ${ evictDetail }`);
+            throw new AgentLaunchError('A duplicate worker container is still running and could not be removed yet.', true, evictDetail);
+          }
+          retainedContainer = await findForResume();
+        }
       } catch (error) {
+        if (error instanceof AgentLaunchError) throw error;
         const detail = error instanceof Error ? `${ error.name }: ${ error.message }` : String(error);
         if (error instanceof AgentContainerAlreadyRunningError) {
           log.warn(`[AgentContainer] Workspace resume rejected because its matching container is running: ${ detail }`);

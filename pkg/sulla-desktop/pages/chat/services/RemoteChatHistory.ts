@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { MessageTimestampPolicy } from '@pkg/shared/MessageTimestampPolicy';
 import type { Message } from '../models/Message';
 import { asMessageId } from '../types/chat';
 
@@ -14,7 +15,10 @@ type Reply = { status: number; page?: Page };
 type Request = (thread: string, cursor: string, ids: string[], reconcileOnly: boolean) => Promise<Reply>;
 
 export class RemoteChatHistory {
-  constructor(private readonly fetchPage: Request) {}
+  constructor(
+    private readonly fetchPage: Request,
+    private readonly timestamps: MessageTimestampPolicy = new MessageTimestampPolicy(),
+  ) {}
 
   async catchUp(binding: RemoteThreadBinding, cached: readonly Message[], alive: () => boolean): Promise<{ cursor: string; messages: Message[]; removed: string[]; confirmed: string[] } | undefined> {
     let cursor = binding.cursor ?? 'start';
@@ -27,10 +31,12 @@ export class RemoteChatHistory {
       for (const id of page.removedMessageIds ?? []) { rows.delete(id); removed.add(id) }
       for (const row of page.messages) {
         if (typeof row.id !== 'string' || typeof row.content !== 'string') continue;
-        const createdAt = Date.parse(row.created_at);
-        if (!Number.isFinite(createdAt)) continue;
+        const parsedCreatedAt = Date.parse(row.created_at);
+        if (!this.timestamps.isValidTimestamp(parsedCreatedAt)) continue;
         const revision = Date.parse(row.updated_at ?? row.created_at);
         if ((revisions.get(row.id) ?? 0) > revision) continue;
+        const existing = rows.get(row.id);
+        const createdAt = this.timestamps.earliest(parsedCreatedAt, existing?.createdAt) ?? parsedCreatedAt;
         const base = { id: asMessageId(row.id), text: row.content, createdAt };
         if (row.role === 'user') rows.set(row.id, { ...base, kind: 'user' });
         else if (row.role === 'assistant') rows.set(row.id, { ...base, kind: 'sulla', model: '' });

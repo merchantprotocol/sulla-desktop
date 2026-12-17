@@ -119,7 +119,7 @@ export interface SessionCostDataStore {
  *
  * - Runs every statement inside `withStatementTimeout` (5000 ms default).
  * - Batches thread IDs (25 per statement by default) with explicit row caps.
- * - Matches migration `0201` partial index predicates (`idx_agent_transcript_cli_usage`
+ * - Matches migration `0203` partial index predicates (`idx_agent_transcript_cli_usage`
  *   and `idx_agent_transcript_cli_tools`) and projects ONLY targeted JSONB leaves
  *   (never selecting `raw_event` whole).
  */
@@ -164,7 +164,7 @@ export class SessionCostRepository implements SessionCostDataStore {
 
   /**
    * Fetches `cli_event` usage (`result`, `turn.completed`) and `system/init` rows
-   * using the exact partial index predicate from migration `0201` (`idx_agent_transcript_cli_usage`),
+   * using the exact partial index predicate from migration `0203` (`idx_agent_transcript_cli_usage`),
    * projecting only targeted JSONB leaves.
    */
   async fetchCliUsageEvents(params: CliUsageQueryParams): Promise<CostSourceBatchResult<CliUsageTranscriptRow>> {

@@ -32,6 +32,22 @@ export interface PendingCompletion {
   stall?: { childThread: string; baseline: string; label?: string; hungTool?: string };
   dedupeKey?: string;
   queuedAtMs?: number;
+  /** Header only: a failed manager handed this result up. Never part of the completion identity. */
+  orphanedFrom?: OrphanedCompletionOrigin;
+}
+
+/** Where an orphaned completion came from; informational, so rerouting keeps the child's identity. */
+export interface OrphanedCompletionOrigin {
+  managerJobId: string;
+  taskIndex: number;
+  reason: string;
+}
+
+/** The thread a completion is being moved away from. */
+export interface CompletionTransferSource {
+  threadId?: string;
+  /** The exact entry the failed owner claimed (its take() copy), when it still has it. */
+  claimed?: PendingCompletion;
 }
 
 interface CompletionInbox {
@@ -154,6 +170,51 @@ export class AgentCompletionInboxService extends Service {
     }
   }
 
+  /**
+   * True when this completion identity is already settled or waiting outside
+   * the given thread: acknowledged by a consuming turn, scheduled for a backoff
+   * retry, or queued in ANOTHER thread's inbox (for example an orphan reroute).
+   * Recovery must not add another copy. A copy queued in the target thread is
+   * left to ordinary dedupe so recovery can still reissue its wake hint; live
+   * claims are left to the recovery lease backstop.
+   */
+  isSettledOrQueuedElsewhere(completion: PendingCompletion, channel: string, threadId: string): boolean {
+    const key = this.entryKey(completion);
+    if (this.acknowledgedKeys.has(key) || this.backoff.isWaiting(key)) return true;
+    const target = this.keyFor(channel, threadId);
+    for (const [inboxKey, inbox] of this.inboxes) {
+      if (inboxKey !== target && inbox.entries.some(entry => this.entryKey(entry) === key)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Moves a completion away from a thread whose owner failed, into another
+   * thread's inbox, under the SAME identity. The source thread's claim and any
+   * queued copy are dropped so exactly one copy exists. A completion a turn
+   * already consumed, or one claimed by some other thread, is never moved.
+   */
+  transfer(source: CompletionTransferSource, channel: string, threadId: string, completion: PendingCompletion): boolean {
+    const key = this.entryKey(completion);
+    if (this.acknowledgedKeys.has(key)) return false;
+    const claim = this.claimedKeys.get(key);
+    if (claim && !this.releaseOwnedClaim(source.claimed ?? completion, key)) {
+      if (!source.threadId || claim.threadId !== source.threadId) return false;
+      this.claimedKeys.delete(key);
+      this.claimTokens.delete(claim.owner);
+    }
+    if (source.threadId) this.dropQueued(source.threadId, key);
+    return this.enqueueInternal(channel, threadId, completion, true);
+  }
+
+  private dropQueued(sourceThreadId: string, key: string): void {
+    for (const [inboxKey, inbox] of this.inboxes) {
+      if (!inboxKey.endsWith(`|${ sourceThreadId }`)) continue;
+      inbox.entries = inbox.entries.filter(entry => this.entryKey(entry) !== key);
+      if (!inbox.entries.length && !inbox.stopped) this.inboxes.delete(inboxKey);
+    }
+  }
+
   private enqueueInternal(channel: string, threadId: string, completion: PendingCompletion, dispatch: boolean): boolean {
     const key = this.keyFor(channel, threadId);
     const inbox = this.inboxes.get(key) ?? { entries: [], stopped: false };
@@ -208,6 +269,11 @@ export class AgentCompletionInboxService extends Service {
     inbox.stopped = false;
     this.inboxes.delete(key);
     return entries;
+  }
+
+  /** True while completions for this thread are still queued (not yet taken). */
+  hasQueued(channel: string, threadId: string): boolean {
+    return (this.inboxes.get(this.keyFor(channel, threadId))?.entries.length ?? 0) > 0;
   }
 
   acknowledge(entry: PendingCompletion): void {
