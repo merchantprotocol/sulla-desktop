@@ -19,6 +19,7 @@ import { MODEL_DEFAULTS_CHANGED, MODEL_DEFAULTS_IPC, type ModelDefaultsState } f
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 import { supportsReasoningEffort, type ModelSelectionMode } from '@pkg/shared/providerAccess';
+import { SubconsciousAgentFilter } from '@pkg/shared/SubconsciousAgentFilter';
 import type { ComputedRef, Ref } from 'vue';
 
 export interface ModelOption {
@@ -84,15 +85,18 @@ export class AgentModelSelectorController {
   readonly activeModelLabel: ComputedRef<string>;
   readonly isRunningValue:   ComputedRef<boolean>;
 
-  constructor(private readonly deps: {
-    systemReady: Ref<boolean>;
-    loading:     Ref<boolean>;
-    isRunning:   Ref<boolean>;
+  constructor(
+    private readonly deps: {
+      systemReady: Ref<boolean>;
+      loading:     Ref<boolean>;
+      isRunning:   Ref<boolean>;
 
-    modelName:        Ref<string>;
-    modelMode:        Ref<'remote'>;
-    onSelectForChat?: (selection: { providerId: string; modelId: string; effort?: string; agentId: string | null; label: string }) => void;
-  }) {
+      modelName:        Ref<string>;
+      modelMode:        Ref<'remote'>;
+      onSelectForChat?: (selection: { providerId: string; modelId: string; effort?: string; agentId: string | null; label: string }) => void;
+    },
+    private readonly subconsciousFilter: SubconsciousAgentFilter = new SubconsciousAgentFilter(),
+  ) {
     this.activeModelLabel = computed(() => {
       const agent = this.agentOptions.value.find(item => item.slug === this.activeAgentId.value);
       if (agent) return agent.name;
@@ -325,7 +329,9 @@ export class AgentModelSelectorController {
 
   async refreshAgents(): Promise<void> {
     try {
-      this.agentOptions.value = (await ipcRenderer.invoke('agent-definitions:list'))
+      const definitions = await ipcRenderer.invoke('agent-definitions:list');
+      this.agentOptions.value = this.subconsciousFilter
+        .excludeInternalSubconscious(definitions)
         .filter(agent => agent.enabled && agent.status === 'production');
     } catch { this.agentOptions.value = [] }
   }

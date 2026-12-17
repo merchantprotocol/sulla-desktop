@@ -4,10 +4,12 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { newerBuiltinAgentSlug } from '../../../shared/agentJobNames';
+import { DomainWriterIdentity, type SubconsciousIdentityCandidate } from '../../../shared/DomainWriterIdentity';
 
 import { randomUUID } from 'node:crypto';
 
 import { AgentModelCategoryPolicy } from '../../languagemodels/AgentModelCategoryPolicy';
+import type { AgentModelChoice } from '../../languagemodels/modelRoutingTypes';
 import { postgresClient } from '../PostgresClient';
 import { JsonObjectParser } from './JsonObjectParser';
 import { RedisUseCaseChangePublisherFactory } from '../../useCases/RedisUseCaseChangePublisherFactory';
@@ -186,9 +188,104 @@ export interface AgentRuntimeContentRow {
   run_location: string | null; model_slot: string | null;
 }
 
+export interface SubconsciousSlotResolution {
+  modelSlot:     AgentModelSlot | null;
+  modelChoice:   AgentModelChoice;
+  provider:      null;
+  model:         null;
+  modelPriority: ModelPriorityEntry[];
+  config:        Record<string, unknown>;
+}
+
+/**
+ * Resolves model slot and choice normalization for agent definitions.
+ *
+ * Preserves `model_slot = 'subconscious'` strictly for marked internal
+ * subconscious definitions (`DomainWriterIdentity.isInternalSubconscious`),
+ * keeping legacy migration-0137 user rows normalized to `model_slot = null`.
+ * Never accepts pinned providers/models or non-subconscious classes on internal
+ * subconscious definitions so the user's Subconscious routing role stays in charge.
+ */
+export class SubconsciousDefinitionSlotPolicy {
+  constructor(private readonly categoryPolicy: AgentModelCategoryPolicy = new AgentModelCategoryPolicy()) {}
+
+  isInternalSubconscious(candidate: SubconsciousIdentityCandidate | null | undefined): boolean {
+    return DomainWriterIdentity.isInternalSubconscious(candidate);
+  }
+
+  resolve(input: {
+    candidate: SubconsciousIdentityCandidate;
+    choice?:   AgentModelChoice | null;
+    model?:    unknown;
+    slot?:     unknown;
+    slug?:     string;
+    config?:   Record<string, unknown>;
+  }): SubconsciousSlotResolution {
+    const rawConfig = input.config ?? {};
+    if (this.isInternalSubconscious(input.candidate)) {
+      const incomingClass = input.choice?.mode === 'class' ? String(input.choice.class) : '';
+      const resolved = this.categoryPolicy.resolve({
+        choice: incomingClass === 'subconscious' ? input.choice : undefined,
+        model:  null,
+        slot:   'subconscious',
+        slug:   input.slug,
+      });
+      const modelChoice: AgentModelChoice = String(resolved.mode === 'class' ? resolved.class : '') === 'subconscious'
+        ? resolved
+        : { mode: 'list' };
+      return {
+        modelSlot:     'subconscious',
+        modelChoice,
+        provider:      null,
+        model:         null,
+        modelPriority: [],
+        config:        this.configWithChoice(rawConfig, modelChoice),
+      };
+    }
+
+    const category = this.categoryPolicy.resolve({
+      choice: input.choice,
+      model:  input.model,
+      slot:   input.slot,
+      slug:   input.slug,
+    });
+    return {
+      modelSlot:     null,
+      modelChoice:   category,
+      provider:      null,
+      model:         null,
+      modelPriority: [],
+      config:        this.categoryPolicy.config(rawConfig, category),
+    };
+  }
+
+  private configWithChoice(config: Record<string, unknown>, choice: AgentModelChoice): Record<string, unknown> {
+    const {
+      provider: _provider,
+      model: _model,
+      modelSlot: _slot,
+      modelPriority: _priority,
+      model_choice: _snake,
+      ...rest
+    } = config;
+    return { ...rest, modelChoice: choice };
+  }
+}
+
 export function rowToDefinition(row: any): AgentDefinition {
-  const policy = new AgentModelCategoryPolicy();
-  const category = policy.resolve({ choice: row.model_choice, model: row.model, slot: row.model_slot, slug: row.slug });
+  const parsedConfig = JsonObjectParser.parse(row.config);
+  const resolved = new SubconsciousDefinitionSlotPolicy().resolve({
+    candidate: {
+      slug:       row.slug == null ? null : String(row.slug),
+      is_builtin: row.is_builtin === true,
+      config:     parsedConfig,
+    },
+    choice: row.model_choice,
+    model:  row.model,
+    slot:   row.model_slot,
+    slug:   row.slug == null ? undefined : String(row.slug),
+    config: parsedConfig,
+  });
   return {
     id:                      String(row.id),
     slug:                    String(row.slug),
@@ -199,20 +296,20 @@ export function rowToDefinition(row: any): AgentDefinition {
     allowed_tools:           toStringArray(row.allowed_tools),
     skill_refs:              toStringArray(row.skill_refs),
     routine_refs:            toStringArray(row.routine_refs),
-    model_priority:          [],
+    model_priority:          resolved.modelPriority,
     version:                 row.version == null ? null : String(row.version),
     status:                  row.status as AgentDefinitionStatus,
     enabled:                 row.enabled !== false,
     source_template_slug:    row.source_template_slug == null ? null : String(row.source_template_slug),
     content_hash:            row.content_hash == null ? null : String(row.content_hash),
-    config:                  policy.config(JsonObjectParser.parse(row.config), category),
+    config:                  resolved.config,
     prompt_content:          String(row.prompt_content ?? ''),
     goals_content:           String(row.goals_content ?? ''),
     prompt_files:            JsonObjectParser.parse(row.prompt_files) as Record<string, string>,
-    provider:                null,
-    model:                   null,
-    model_slot:              null,
-    model_choice:            category,
+    provider:                resolved.provider,
+    model:                   resolved.model,
+    model_slot:              resolved.modelSlot,
+    model_choice:            resolved.modelChoice,
     source_kind:             (row.source_kind ?? 'local') as AgentSourceKind,
     marketplace_template_id: row.marketplace_template_id == null ? null : String(row.marketplace_template_id),
     marketplace_slug:        row.marketplace_slug == null ? null : String(row.marketplace_slug),
@@ -303,9 +400,27 @@ export class AgentDefinitionModel {
 
   /** `useCaseChanges` hears the committed row (post-commit, never throws). */
   static async create(input: AgentDefinitionInput, useCaseChanges: UseCaseChangePublisher = new RedisUseCaseChangePublisherFactory().create(), transaction?: { client: PoolClient; id: string }): Promise<AgentDefinition> {
-    const categoryPolicy = new AgentModelCategoryPolicy();
-    const category = categoryPolicy.resolve({ choice: input.modelChoice, model: input.model, slot: input.modelSlot, slug: input.slug });
-    input = { ...input, modelChoice: category, provider: null, model: null, modelSlot: null, modelPriority: [], config: categoryPolicy.config(input.config ?? {}, category) };
+    const resolved = new SubconsciousDefinitionSlotPolicy().resolve({
+      candidate: {
+        slug:      input.slug,
+        isBuiltin: input.isBuiltin === true,
+        config:    input.config ?? {},
+      },
+      choice: input.modelChoice,
+      model:  input.model,
+      slot:   input.modelSlot,
+      slug:   input.slug,
+      config: input.config ?? {},
+    });
+    input = {
+      ...input,
+      modelChoice:   resolved.modelChoice,
+      provider:      resolved.provider,
+      model:         resolved.model,
+      modelSlot:     resolved.modelSlot,
+      modelPriority: resolved.modelPriority,
+      config:        resolved.config,
+    };
     // Stamp after the policy rewrite so an explicit null is not dropped. Undefined stays fillable.
     if (input.frontDoor === null) {
       const marked = configForFrontDoorChoice(input.config, null);
@@ -356,12 +471,35 @@ export class AgentDefinitionModel {
    * otherwise null is returned and nothing is written.
    */
   static async update(id: string, patch: AgentDefinitionPatch, expectedUpdatedAt?: string, useCaseChanges: UseCaseChangePublisher = new RedisUseCaseChangePublisherFactory().create()): Promise<AgentDefinition | null> {
-    if (patch.modelChoice !== undefined || patch.provider !== undefined || patch.model !== undefined || patch.modelSlot !== undefined || patch.modelPriority !== undefined || patch.config !== undefined) {
+    if (patch.modelChoice !== undefined || patch.provider !== undefined || patch.model !== undefined || patch.modelSlot !== undefined || patch.modelPriority !== undefined || patch.config !== undefined || patch.isBuiltin !== undefined) {
       const current = await this.get(id);
       if (!current) return null;
-      const policy = new AgentModelCategoryPolicy();
-      const choice = policy.resolve({ choice: patch.modelChoice ?? current.model_choice, model: patch.model, slot: patch.modelSlot, slug: current.slug });
-      patch = { ...patch, modelChoice: choice, provider: null, model: null, modelSlot: null, modelPriority: [], config: policy.config(patch.config ?? current.config, choice) };
+      const slotPolicy = new SubconsciousDefinitionSlotPolicy();
+      const mergedConfig = patch.config ?? current.config;
+      const candidate: SubconsciousIdentityCandidate = slotPolicy.isInternalSubconscious(current)
+        ? current
+        : {
+          slug:       current.slug,
+          is_builtin: patch.isBuiltin ?? current.is_builtin,
+          config:     mergedConfig,
+        };
+      const resolved = slotPolicy.resolve({
+        candidate,
+        choice: patch.modelChoice ?? current.model_choice,
+        model:  patch.model,
+        slot:   patch.modelSlot,
+        slug:   current.slug,
+        config: mergedConfig,
+      });
+      patch = {
+        ...patch,
+        modelChoice:   resolved.modelChoice,
+        provider:      resolved.provider,
+        model:         resolved.model,
+        modelSlot:     resolved.modelSlot,
+        modelPriority: resolved.modelPriority,
+        config:        resolved.config,
+      };
     }
     if (patch.frontDoor !== undefined) {
       let base = patch.config;
