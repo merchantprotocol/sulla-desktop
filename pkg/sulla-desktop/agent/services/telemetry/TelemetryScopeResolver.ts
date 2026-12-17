@@ -229,7 +229,7 @@ export class TelemetryScopeResolver {
     const [conversations, jobTasks] = await Promise.all([
       this.safeQuery(
         'conversation_history',
-        () => this.repository.fetchConversationMetadata([...candidateThreads], walletPattern, timeoutMs),
+        () => this.repository.fetchConversationMetadata([...candidateThreads], walletPattern, timeoutMs, through),
         [] as ScopeConversationRow[],
         coverage,
       ),

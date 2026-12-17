@@ -114,10 +114,11 @@ export class TelemetryExportRepository {
   private static readonly MIN_TIMEOUT_MS = 250;
   private static readonly MAX_PAGE_SIZE = 1_000;
   private static readonly DIGITS_RE = /^\d+$/;
-  // Strict calendar-safe ISO-8601 regex excluding Feb 29 so Postgres ::timestamptz never throws
-  // on invalid calendar dates; Node-side timestamp check covers leap days and arbitrary ISO dates.
+  // Strict calendar-safe ISO-8601 regex excluding year 0000, Feb 29, and out-of-range
+  // timezone offsets (> ±15:59) so Postgres ::timestamptz never throws SQLSTATE 22008/22009;
+  // Node-side timestamp check covers leap days and arbitrary ISO dates.
   private static readonly PG_SAFE_ISO_TS_RE =
-    '^[0-9]{4}-((0[13578]|1[02])-(0[1-9]|[12][0-9]|3[01])|(0[469]|11)-(0[1-9]|[12][0-9]|30)|02-(0[1-9]|1[0-9]|2[0-8]))[T ]([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$';
+    '^[1-9][0-9]{3}-((0[13578]|1[02])-(0[1-9]|[12][0-9]|3[01])|(0[469]|11)-(0[1-9]|[12][0-9]|30)|02-(0[1-9]|1[0-9]|2[0-8]))[T ]([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]+)?(Z|[+-](0[0-9]|1[0-5]):[0-5][0-9])$';
   private static readonly PG_EPOCH_MS_RE = '^[0-9]{12,15}$';
   private static readonly TOOL_RESULT_TIMESTAMP_KEYS: readonly string[] = Object.freeze([
     'completedAt',
@@ -424,11 +425,12 @@ export class TelemetryExportRepository {
           );
         }
 
-        // MF-3: mask tool_result ONLY when updated after freeze (not merely soft-deleted after freeze)
-        // OR when tool_result carries a completedAt/finishedAt timestamp strictly > $through.
+        // MF-3: mask tool_result, content, and status on tool rows when updated after freeze
+        // (not merely soft-deleted after freeze) OR when tool_result carries a
+        // completedAt/finishedAt timestamp strictly > $through.
         const toolResultMaskSql = isFrozen
           ? `(
-              m.tool_result IS NOT NULL
+              m.tool_name IS NOT NULL
               AND (
                 (
                   m.updated_at > ${ throughParam }::timestamptz
@@ -513,7 +515,7 @@ export class TelemetryExportRepository {
               m.kind,
               m.created_at AS at,
               to_char(m.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_at,
-              m.content,
+              CASE WHEN COALESCE(${ toolResultMaskSql }, FALSE) THEN NULL::text ELSE m.content END AS content,
               m.tool_name,
               m.tool_call_id AS call_id,
               m.tool_calls,
@@ -521,7 +523,7 @@ export class TelemetryExportRepository {
               CASE WHEN COALESCE(${ toolResultMaskSql }, FALSE) THEN NULL::jsonb ELSE m.tool_result END AS tool_result,
               COALESCE(${ toolResultMaskSql }, FALSE) AS tool_result_masked,
               m.model,
-              m.status
+              CASE WHEN COALESCE(${ toolResultMaskSql }, FALSE) THEN NULL::text ELSE m.status END AS status
             FROM matched_conv mc
             JOIN conversation_messages m
               ON m.conversation_id = mc.conversation_id
@@ -605,6 +607,7 @@ export class TelemetryExportRepository {
               && Number.isFinite(throughMs)
               && this.hasPostWatermarkToolResultTimestamp(row.tool_result, throughMs);
             const toolResultMasked = sqlMasked || nodeMasked;
+            const maskToolRowFields = toolResultMasked && row.tool_name !== null;
 
             collected.push({
               messageId:          row.message_id,
@@ -616,7 +619,7 @@ export class TelemetryExportRepository {
               role:               row.role,
               kind:               row.kind,
               at:                 this.iso(row.at),
-              content:            row.content,
+              content:            maskToolRowFields ? null : row.content,
               toolName:           row.tool_name,
               callId:             row.call_id,
               toolCalls:          row.tool_calls ?? null,
@@ -624,7 +627,7 @@ export class TelemetryExportRepository {
               toolResult:         toolResultMasked ? null : (row.tool_result ?? null),
               toolResultMasked,
               model:              row.model,
-              status:             row.status,
+              status:             maskToolRowFields ? null : row.status,
             });
           }
 
@@ -679,15 +682,36 @@ export class TelemetryExportRepository {
   /**
    * SQL wallet-call-id seal for `agent_transcript_messages` rows covering
    * top-level tool calls, Codex `item` calls, and Claude `cli_event` content
-   * array `tool_use` / `tool_result` blocks. All expressions around `||` vs
-   * `->>` are strictly parenthesized.
+   * array `tool_use` / `tool_result` blocks across both `m.thread_id` and any
+   * `conversation_history` thread alias (`id`, `thread_id`, `backendThreadId`).
+   * All expressions around `||` vs `->>` are strictly parenthesized.
    */
   private transcriptWalletIdSeal(alias: string): string {
     const directCallId = `COALESCE((${ alias }.raw_event->>'toolCallId'), (${ alias }.raw_event->>'tool_call_id'), (${ alias }.raw_event->>'call_id'), (${ alias }.raw_event->'event'->'item'->>'id'), (${ alias }.raw_event->'event'->'item'->>'call_id'))`;
     return `NOT EXISTS (
       SELECT 1 FROM agent_transcript_cursors wc
       CROSS JOIN LATERAL unnest(wc.wallet_call_ids) AS w(id)
-      WHERE wc.thread_id = (${ alias }.thread_id)
+      WHERE wc.thread_id IN (
+          SELECT (${ alias }.thread_id)
+          UNION
+          SELECT v.alias_id
+          FROM conversation_history ch
+          CROSS JOIN LATERAL (VALUES (ch.id), (NULLIF(btrim(ch.thread_id), '')), (NULLIF(btrim((ch.thread_state->'thread'->>'backendThreadId')), ''))) AS v(alias_id)
+          WHERE ch.id = (${ alias }.thread_id)
+            AND v.alias_id IS NOT NULL
+          UNION
+          SELECT v.alias_id
+          FROM conversation_history ch
+          CROSS JOIN LATERAL (VALUES (ch.id), (NULLIF(btrim(ch.thread_id), '')), (NULLIF(btrim((ch.thread_state->'thread'->>'backendThreadId')), ''))) AS v(alias_id)
+          WHERE ch.thread_id = (${ alias }.thread_id)
+            AND v.alias_id IS NOT NULL
+          UNION
+          SELECT v.alias_id
+          FROM conversation_history ch
+          CROSS JOIN LATERAL (VALUES (ch.id), (NULLIF(btrim(ch.thread_id), '')), (NULLIF(btrim((ch.thread_state->'thread'->>'backendThreadId')), ''))) AS v(alias_id)
+          WHERE (ch.thread_state->'thread'->>'backendThreadId') = (${ alias }.thread_id)
+            AND v.alias_id IS NOT NULL
+        )
         AND (
           ${ this.callIdMatchesSql(directCallId, 'w.id') }
           OR (
