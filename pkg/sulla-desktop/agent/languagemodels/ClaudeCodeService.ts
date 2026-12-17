@@ -1276,6 +1276,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         let currentMessageCanRetry = false;
         let capturedSessionId: string | undefined = existingSession;
         let lastUsage: any;
+        let initModel: string | undefined;
         let reportedModel: string | undefined;
         let errored = false;
         let errorMessage = '';
@@ -1750,6 +1751,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           // call itself can still add 20–60s.
           if (parsed.type === 'system' && parsed.subtype === 'init') {
             if (!initAt) initAt = Date.now();
+            const initCandidate = this.nonSyntheticModel(parsed.model);
+            if (initCandidate) initModel = initCandidate;
             emitActivity('Tools connected — calling model', 'status');
             return;
           }
@@ -1855,8 +1858,9 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           // well as tool_use blocks when a CLI version batches assistant data
           // without text deltas. Streamed text is reconciled block-by-block.
           if (parsed.type === 'assistant' && parsed.message?.content) {
-            if (promptConsumed && !parsed.parent_tool_use_id && typeof parsed.message.model === 'string' && !parsed.message.model.startsWith('<')) {
-              reportedModel = parsed.message.model;
+            const assistantModel = this.nonSyntheticModel(parsed.message.model);
+            if (promptConsumed && !parsed.parent_tool_use_id && assistantModel) {
+              reportedModel = assistantModel;
             }
             const blocks: unknown[] = Array.isArray(parsed.message.content) ? parsed.message.content : [];
             for (const b of assistantMessages.projectAssistantBlocks(blocks)) {
@@ -1920,12 +1924,13 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
               breakdown.push(`${ name }x${ agg.count }=${ agg.ms }ms`);
             });
             const ttft = firstTokenAt ? firstTokenAt - runStartedAt : -1;
+            const resolvedModel = this.resolveResultModel(parsed, reportedModel, initModel);
             this.usageRecorder.recordClaude(lastUsage, {
               runId:       options.state?.metadata?.runId,
               convId,
               threadId:    task?.threadId ?? options.state?.metadata?.threadId ?? convId,
               sessionId:   capturedSessionId ?? existingSession,
-              model:       parsed.model ?? this.getModel(),
+              model:       resolvedModel ?? this.getModel(),
               effort:      this.getEffort(),
               sessionMode: retryWithoutSession ? 'reseed' : existingSession ? 'resume' : 'new',
             });
@@ -1943,7 +1948,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
                 try { callbacks.onToken?.(parsed.result) } catch { /* ignore */ }
               }
               // Usage capture is best-effort — never block on failure.
-              recordUsage(parsed).catch(() => { /* ignore */ });
+              recordUsage(parsed, resolvedModel).catch(() => { /* ignore */ });
             }
             assistantMessages.finish();
             // A steer written after Claude's last tool boundary hasn't been
@@ -2293,6 +2298,74 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       mode:          0o600,
     });
   }
+
+  private nonSyntheticModel(value: unknown): string | undefined {
+    if (typeof value !== 'string') return undefined;
+    const trimmed = value.trim();
+    if (!trimmed || trimmed.startsWith('<')) return undefined;
+    return trimmed;
+  }
+
+  private nonGenericModel(value: unknown): string | undefined {
+    const candidate = this.nonSyntheticModel(value);
+    if (!candidate) return undefined;
+    const normalized = candidate.toLowerCase();
+    if (
+      normalized === 'claude-code' ||
+      normalized === 'default' ||
+      normalized === 'auto' ||
+      normalized === 'unknown' ||
+      normalized === '(unknown model)'
+    ) {
+      return undefined;
+    }
+    return candidate;
+  }
+
+  private primaryModelUsageKey(modelUsage: unknown): string | undefined {
+    if (!modelUsage || typeof modelUsage !== 'object' || Array.isArray(modelUsage)) return undefined;
+    let bestModel: string | undefined;
+    let bestTokens = -1;
+    for (const [rawKey, rawEntry] of Object.entries(modelUsage as Record<string, unknown>)) {
+      const model = this.nonSyntheticModel(rawKey);
+      if (!model) continue;
+      const tokens = this.modelUsageTokens(rawEntry);
+      if (bestModel === undefined || tokens > bestTokens) {
+        bestModel = model;
+        bestTokens = tokens;
+      }
+    }
+    return bestModel;
+  }
+
+  private modelUsageTokens(entry: unknown): number {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return 0;
+    const usage = entry as Record<string, unknown>;
+    const finite = (value: unknown): number =>
+      typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+    const explicitTotal = finite(usage.totalTokens) || finite(usage.total_tokens);
+    if (explicitTotal > 0) return explicitTotal;
+    return (
+      finite(usage.inputTokens) +
+      finite(usage.input_tokens) +
+      finite(usage.outputTokens) +
+      finite(usage.output_tokens) +
+      finite(usage.cacheReadInputTokens) +
+      finite(usage.cache_read_input_tokens) +
+      finite(usage.cacheCreationInputTokens) +
+      finite(usage.cache_creation_input_tokens)
+    );
+  }
+
+  private resolveResultModel(parsed: any, reportedModel?: string, initModel?: string): string | undefined {
+    return (
+      this.nonSyntheticModel(parsed?.model) ??
+      this.primaryModelUsageKey(parsed?.modelUsage) ??
+      this.nonSyntheticModel(reportedModel) ??
+      this.nonSyntheticModel(initModel) ??
+      this.nonGenericModel(this.getModel())
+    );
+  }
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -2303,9 +2376,12 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
  * Append a single usage sample from Claude Code's result event to
  * the shared provider usage registry.
  */
-async function recordUsage(result: any): Promise<void> {
+async function recordUsage(result: any, resolvedModel?: string): Promise<void> {
   const u = result?.usage;
   if (!u) return;
+  const fallbackModel = typeof result.model === 'string' && result.model.trim() && !result.model.trim().startsWith('<')
+    ? result.model.trim()
+    : undefined;
   await recordCliUsage('claude-code', {
     duration_ms:                 typeof result.duration_ms === 'number' ? result.duration_ms : undefined,
     input_tokens:                typeof u.input_tokens === 'number' ? u.input_tokens : undefined,
@@ -2315,7 +2391,7 @@ async function recordUsage(result: any): Promise<void> {
     cache_creation_input_tokens: typeof u.cache_creation_input_tokens === 'number' ? u.cache_creation_input_tokens : undefined,
     cache_read_input_tokens:     typeof u.cache_read_input_tokens === 'number' ? u.cache_read_input_tokens : undefined,
     cost_usd:                    typeof result.total_cost_usd === 'number' ? result.total_cost_usd : undefined,
-    model:                       typeof result.model === 'string' ? result.model : undefined,
+    model:                       resolvedModel ?? fallbackModel,
   });
 }
 
