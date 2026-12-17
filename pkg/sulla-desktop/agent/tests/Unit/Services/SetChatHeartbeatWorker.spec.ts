@@ -205,4 +205,125 @@ describe('scoped heartbeat tools', () => {
     expect(await authority.read('other-chat')).toMatchObject({ enabled: false, revision: 0 });
     expect(await authority.read('authenticated-chat')).toMatchObject({ enabled: false, revision: 0 });
   });
+
+  // Story: Callers invoking chat/set_heartbeat with wrong parameter keys like "prompt" receive a clear error without mutating the armed schedule
+  // Asked: 2026-12-17 · Source: CHAT-HEARTBEAT-VISIBILITY-BRIEF.md (AC5, BK1)
+  // Catches: unknown keys (top-level or nested under input), malformed JSON, bad wrappers, or message-without-interval silently succeeding or overwriting stored state
+  it('rejects unknown keys and malformed payloads through the installed tool without mutating the armed schedule', async() => {
+    const approval = vi.spyOn(toolDecisionPort.resolve(), 'requiresApproval').mockResolvedValue(false);
+    try {
+      const registry = new ToolRegistry();
+      registry.registerManifests(chatToolManifests.filter(manifest => manifest.name === 'set_heartbeat'));
+      const worker: SetChatHeartbeatWorker = await registry.createTool('set_heartbeat');
+      worker.setState({ metadata: { threadId: 'strict-validation-chat', wsChannel: 'sulla-desktop' } } as any);
+
+      const armed = await worker.call({ intervalMinutes: 15, message: 'Keep watching PR #4131.' });
+      expect(armed.success).toBe(true);
+      const before = await authority.read('strict-validation-chat');
+
+      const promptErr = await worker.call({ intervalMinutes: 20, prompt: 'Stale prompt key' });
+      expect(promptErr.success).toBe(false);
+      expect(promptErr.error).toContain('prompt');
+      expect(promptErr.error).toContain('Use "message" instead of "prompt".');
+      expect(await authority.read('strict-validation-chat')).toEqual(before);
+
+      const nestedPromptErr = await worker.call({ input: { intervalMinutes: 20, prompt: 'Nested prompt key' } });
+      expect(nestedPromptErr.success).toBe(false);
+      expect(nestedPromptErr.error).toContain('prompt');
+      expect(nestedPromptErr.error).toContain('Use "message" instead of "prompt".');
+      expect(await authority.read('strict-validation-chat')).toEqual(before);
+
+      const multiUnknownErr = await worker.call({ intervalMinutes: 10, text: 'wrong', extraKey: true });
+      expect(multiUnknownErr.success).toBe(false);
+      expect(multiUnknownErr.error).toContain('text');
+      expect(multiUnknownErr.error).toContain('extraKey');
+      expect(await authority.read('strict-validation-chat')).toEqual(before);
+
+      for (const badPayload of [
+        '{bad-json',
+        '[]',
+        { input: { input: { intervalMinutes: 5 } } },
+        { input: { intervalMinutes: 5 }, prompt: 'sibling' },
+        { message: 'Only message without interval' },
+        { intervalMinutes: 5, message: 123 },
+        { intervalMinutes: -5 },
+        { intervalMinutes: Number.NaN },
+      ]) {
+        const res = await worker.call(badPayload);
+        expect(res.success).toBe(false);
+        expect(await authority.read('strict-validation-chat')).toEqual(before);
+      }
+    } finally { approval.mockRestore() }
+  });
+
+  // Story: Callers can verify the active saved heartbeat message in set_heartbeat responses, preserve it across interval-only updates, and see null when off
+  // Asked: 2026-12-17 · Source: CHAT-HEARTBEAT-VISIBILITY-BRIEF.md (AC6, BK1, BK3)
+  // Catches: set_heartbeat omitting the active message, losing a custom message on interval-only updates, failing on unicode/long/nested payloads, or leaking stale message when disabled
+  it('echoes the active saved message on set/read, preserves it across interval updates, and returns null when disabled', async() => {
+    const approval = vi.spyOn(toolDecisionPort.resolve(), 'requiresApproval').mockResolvedValue(false);
+    try {
+      const registry = new ToolRegistry();
+      registry.registerManifests(chatToolManifests.filter(manifest => manifest.name === 'set_heartbeat'));
+      const worker: SetChatHeartbeatWorker = await registry.createTool('set_heartbeat');
+      worker.setState({ metadata: { threadId: 'message-echo-chat', wsChannel: 'sulla-desktop' } } as any);
+
+      const parseJsonLine = (result: unknown): Record<string, unknown> => {
+        const line = String(result).split('\n').find(l => l.trim().startsWith('{'));
+        expect(line).toBeDefined();
+        return JSON.parse(line!);
+      };
+
+      const customMessage = `Check build 🚀 確認 ${ 'z'.repeat(1500) }`;
+      const setRes = await worker.call({ intervalMinutes: 1, message: customMessage });
+      expect(setRes.success).toBe(true);
+      expect(parseJsonLine(setRes.result)).toMatchObject({
+        enabled: true,
+        intervalMinutes: 1,
+        message: customMessage,
+      });
+
+      // Interval-only update preserves existing message.
+      const keepMsgRes = await worker.call({ intervalMinutes: 5 });
+      expect(keepMsgRes.success).toBe(true);
+      expect(parseJsonLine(keepMsgRes.result)).toMatchObject({
+        enabled: true,
+        intervalMinutes: 5,
+        message: customMessage,
+      });
+
+      // Nested input wrapper updates message cleanly.
+      const nestedRes = await worker.call({ input: { intervalMinutes: 3, message: 'Nested update' } });
+      expect(nestedRes.success).toBe(true);
+      expect(parseJsonLine(nestedRes.result)).toMatchObject({
+        enabled: true,
+        intervalMinutes: 3,
+        message: 'Nested update',
+      });
+
+      // Empty/whitespace message falls back to default message cleanly without crashing.
+      const whitespaceRes = await worker.call({ intervalMinutes: 2, message: '   ' });
+      expect(whitespaceRes.success).toBe(true);
+      const whitespaceJson = parseJsonLine(whitespaceRes.result);
+      expect(typeof whitespaceJson.message).toBe('string');
+      expect(String(whitespaceJson.message).trim().length).toBeGreaterThan(0);
+
+      // Read-only {} echoes active message.
+      const readRes = await worker.call({});
+      expect(readRes.success).toBe(true);
+      expect(JSON.parse(String(readRes.result))).toMatchObject({
+        enabled: true,
+        intervalMinutes: 2,
+        message: whitespaceJson.message,
+      });
+
+      // Disabling reports message: null.
+      const offRes = await worker.call({ intervalMinutes: 0 });
+      expect(offRes.success).toBe(true);
+      expect(parseJsonLine(offRes.result)).toMatchObject({
+        enabled: false,
+        intervalMinutes: null,
+        message: null,
+      });
+    } finally { approval.mockRestore() }
+  });
 });
