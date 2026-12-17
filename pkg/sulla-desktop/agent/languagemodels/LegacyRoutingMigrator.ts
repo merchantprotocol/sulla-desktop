@@ -74,7 +74,7 @@ export class LegacyRoutingMigrator {
       if (!state.agentsList.some(row => row.provider === provider)) {
         state.agentsList.push({ provider, class: cls, enabled: true });
       }
-      if (model && model !== provider && !state.classes[cls].some(entry => entry.provider === provider)) {
+      if (model && model !== 'default' && model !== provider && !state.classes[cls].some(entry => entry.provider === provider)) {
         state.classes[cls].push({ provider, model });
       }
     };
@@ -82,11 +82,12 @@ export class LegacyRoutingMigrator {
     seedPrimary(legacy.primary, legacy.primaryModel);
     seedPrimary(legacy.secondary, legacy.secondaryModel);
 
-    const subconsciousProvider = legacy.subconscious || legacy.primary;
+    const subconsciousProvider = (legacy.subconscious && legacy.subconscious !== 'default') ? legacy.subconscious : legacy.primary;
     if (subconsciousProvider && subconsciousProvider !== 'default') {
       state.subconsciousList.push({ provider: subconsciousProvider, class: 'subconscious', enabled: true });
       if (
         legacy.subconsciousModel &&
+        legacy.subconsciousModel !== 'default' &&
         legacy.subconsciousModel !== subconsciousProvider &&
         !state.classes.subconscious.some(entry => entry.provider === subconsciousProvider)
       ) {

@@ -23,7 +23,7 @@ import type { ProviderCliVersion } from '@pkg/backend/providerCliUpdates';
 import { useSullaSetting } from '@pkg/composables/preferences/useSullaSetting';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
-type Patch = Partial<Pick<ModelRoutingState, 'classes' | 'followProviderOrder' | 'neverUse' | 'workerBindings'>>;
+type Patch = Partial<Pick<ModelRoutingState, 'classes' | 'followProviderOrder' | 'neverUse'>>;
 
 const state = ref<ModelRoutingState | null>(null);
 const unavailable = ref(false);
@@ -268,38 +268,39 @@ onBeforeUnmount(() => {
                 <small>No provider CLIs detected.</small>
               </div>
             </div>
-            <div
-              v-for="row in cliVersions"
-              v-else
-              :key="row.provider"
-              class="set"
-            >
-              <div class="l">
-                <b>{{ providerName(state, row.provider) }}</b>
-                <small>Worker image: {{ row.imageInstalled || 'Not installed in worker image' }}</small>
-                <small>Selected for new workers: {{ row.installed || 'Image default' }}<template v-if="row.latest"> · Latest {{ row.latest }}</template></small>
-                <small v-if="row.vmInstalled">VM CLI: {{ row.vmInstalled }}</small>
-                <small
-                  v-if="row.error"
-                  class="mr-er"
-                >{{ row.error }}</small>
+            <template v-else>
+              <div
+                v-for="row in cliVersions"
+                :key="row.provider"
+                class="set"
+              >
+                <div class="l">
+                  <b>{{ providerName(state, row.provider) }}</b>
+                  <small>Worker image: {{ row.imageInstalled || 'Not installed in worker image' }}</small>
+                  <small>Selected for new workers: {{ row.installed || 'Image default' }}<template v-if="row.latest"> · Latest {{ row.latest }}</template></small>
+                  <small v-if="row.vmInstalled">VM CLI: {{ row.vmInstalled }}</small>
+                  <small
+                    v-if="row.error"
+                    class="mr-er"
+                  >{{ row.error }}</small>
+                </div>
+                <div class="c">
+                  <button
+                    v-if="row.updateAvailable && row.updateSupported"
+                    type="button"
+                    class="btn sm"
+                    :disabled="!!updatingCli"
+                    @click="updateCli(row)"
+                  >
+                    {{ updatingCli === row.provider ? 'Updating…' : `Review update to ${ row.latest }` }}
+                  </button>
+                  <span
+                    v-else
+                    class="mr-chip off"
+                  ><i aria-hidden="true" />{{ cliStatusLabel(row) }}</span>
+                </div>
               </div>
-              <div class="c">
-                <button
-                  v-if="row.updateAvailable && row.updateSupported"
-                  type="button"
-                  class="btn sm"
-                  :disabled="!!updatingCli"
-                  @click="updateCli(row)"
-                >
-                  {{ updatingCli === row.provider ? 'Updating…' : `Review update to ${ row.latest }` }}
-                </button>
-                <span
-                  v-else
-                  class="mr-chip off"
-                ><i aria-hidden="true" />{{ cliStatusLabel(row) }}</span>
-              </div>
-            </div>
+            </template>
           </section>
           <section
             class="card mr-card"
@@ -407,7 +408,6 @@ onBeforeUnmount(() => {
   .mr-card.picking { z-index: 30; }
   .mr-link { font-size: 12.5px; }
   .mr-link[disabled] { color: var(--text-dim); text-decoration: none; cursor: default; }
-  .mr-inline-link { font-size: 12px; color: inherit; text-decoration: underline; }
 
   /* Status chip */
   .mr-chip {
@@ -421,92 +421,12 @@ onBeforeUnmount(() => {
   .mr-chip.off { background: var(--bg-surface-alt); color: var(--text-muted); }
 
   /* Shared row parts */
-  .mr-grip {
-    width: 20px; height: 28px; display: grid; place-items: center; border: 0; background: none; padding: 0; color: var(--text-dim);
-    cursor: grab; border-radius: 6px; touch-action: none;
-  }
-  .mr-grip:hover { color: var(--text-primary); background: var(--bg-surface-hover); }
-  .mr-grip .mr-i { width: 14px; height: 14px; }
-  .mr-rank { font-size: 11.5px; font-weight: 600; color: var(--text-dim); text-align: center; font-variant-numeric: tabular-nums; }
   .mr-logo {
     width: 28px; height: 28px; border-radius: 8px; display: grid; place-items: center; background: var(--bg-surface);
     box-shadow: inset 0 0 0 1px var(--border-default); font-weight: 650; font-size: 12px; color: var(--text-primary); flex: none;
   }
-  .mr-pname { min-width: 0; }
-  .mr-pname b { display: block; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .mr-pname small { display: block; color: var(--text-dim); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .mr-cd { color: var(--warn-ink); }
   .mr-er { color: var(--status-error); }
-  .mr-moves { display: flex; gap: 2px; }
-  .mr-ib {
-    width: 24px; height: 24px; display: grid; place-items: center; border: 0; border-radius: 6px; background: none; color: var(--text-muted);
-    padding: 0; transition: background var(--t-instant) var(--ease-std), transform var(--t-instant) var(--ease-std);
-  }
-  .mr-ib:hover { background: var(--bg-surface-hover); color: var(--text-primary); }
-  .mr-ib:active { transform: scale(.92); }
-  .mr-ib:disabled { opacity: .3; pointer-events: none; }
-  .mr-ib .mr-i { width: 14px; height: 14px; }
-  .mr-rm:hover { color: var(--status-error); background: var(--status-error-soft); }
-
-  /* Provider lists */
-  .mr-who { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 18px 2px; }
-  .mr-who span { padding: 1px 8px; border-radius: 6px; background: var(--bg-surface-hover); color: var(--text-muted); font-size: 11.5px; font-weight: 500; }
-  .mr-plist { list-style: none; margin: 0; padding: 6px 0; position: relative; }
-  .mr-prow {
-    display: grid; grid-template-columns: 20px 22px 28px minmax(0, 1fr) 222px 206px auto 34px; grid-template-areas: "g r l n c s m t";
-    align-items: center; gap: 10px; padding: 9px 18px 9px 12px; position: relative; background: transparent;
-    transition: background var(--t-instant) var(--ease-std), opacity var(--t-std) var(--ease-std);
-  }
-  .mr-prow + .mr-prow { box-shadow: inset 0 1px 0 var(--border-subtle); }
-  .mr-prow:hover { background: var(--ink-03); }
-  .mr-prow.skip .mr-pname, .mr-prow.skip .mr-logo, .mr-prow.skip .mr-rank, .mr-prow.skip .mr-cls { opacity: .5; }
-  .mr-prow > .mr-grip { grid-area: g; }
-  .mr-prow > .mr-rank { grid-area: r; }
-  .mr-prow > .mr-logo { grid-area: l; }
-  .mr-prow > .mr-pname { grid-area: n; }
-  .mr-prow > .mr-cls { grid-area: c; }
-  .mr-prow > .mr-chip { grid-area: s; justify-self: start; }
-  .mr-prow > .mr-moves { grid-area: m; }
-  .mr-prow > .tog { grid-area: t; }
-  .mr-prow.drag {
-    z-index: 5; background: var(--bg-surface); border-radius: 10px; box-shadow: var(--elev-float), 0 0 0 1px var(--border-subtle);
-    transform-origin: 30% 50%; transition: none;
-  }
-  .mr-prow.drag .mr-grip, .mr-mrow.drag .mr-grip { cursor: grabbing; }
-  .mr-plist.dragging .mr-prow:not(.drag) { transition: transform var(--t-std) var(--ease-std); }
-  .mr-cls { display: flex; align-items: center; gap: 8px; min-width: 0; }
-  select.sel.mr-sel-sm {
-    height: 28px; width: 104px; min-width: 0; flex: none; padding: 0 24px 0 9px; font-size: 12px;
-    background-position: calc(100% - 14px) 12px, calc(100% - 9px) 12px !important;
-  }
-  .mr-res { min-width: 0; font-size: 11.5px; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .mr-res b { color: var(--text-muted); font-weight: 500; }
-  .mr-res.none { color: var(--warn-ink); }
-  .mr-lfoot { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 4px 18px 14px; }
-  .mr-lfoot small { color: var(--text-dim); font-size: 12px; }
-  .mr-lempty {
-    display: flex; align-items: center; gap: 10px; margin: 4px 18px 6px; padding: 12px 14px; border: 1px dashed var(--border-default);
-    border-radius: 10px; color: var(--text-muted); font-size: 12.5px;
-  }
-  .mr-lempty .mr-i, .mr-mempty .mr-i { color: var(--text-dim); }
-  .mr-sub {
-    display: flex; align-items: center; gap: 8px; padding: 10px 18px 6px; border-top: 1px solid var(--border-subtle); font-size: 10.5px;
-    font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--text-dim);
-  }
-  .mr-sub .r { margin-left: auto; text-transform: none; letter-spacing: 0; font-size: 12px; font-weight: 500; }
-  .mr-offlist { list-style: none; margin: 0; padding: 0 0 6px; }
-  .mr-offrow { display: grid; grid-template-columns: 28px minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 7px 18px 7px 54px; }
-  .mr-offrow .mr-logo { opacity: .55; box-shadow: inset 0 0 0 1px var(--border-subtle); background: transparent; color: var(--text-muted); }
-  .mr-offrow .mr-pname b { color: var(--text-muted); font-weight: 500; }
-  .mr-offrow:hover .mr-logo { opacity: .8; }
-  .mr-offmore .mr-i { width: 13px; height: 13px; transition: transform var(--t-std) var(--ease-std); }
-  .mr-offmore.open .mr-i { transform: rotate(90deg); }
-  .mr-hint {
-    display: flex; gap: 12px; align-items: center; margin: 4px 18px 12px; padding: 11px 14px; border-radius: 10px;
-    background: var(--accent-dim); color: var(--text-link); font-size: 12.5px;
-  }
-  .mr-hint > span:not(.mr-i) { flex: 1; min-width: 0; color: var(--text-primary); }
-  .mr-hint > span b { font-weight: 600; }
+  .mr-seg button { transition: background var(--t-fast) var(--ease-std), color var(--t-fast) var(--ease-std); }
 
   /* Defaults (new chats, heartbeat) */
   .mr-def .set { align-items: flex-start; padding: 15px 18px; }
@@ -550,94 +470,6 @@ onBeforeUnmount(() => {
   .mr-ddi:hover, .mr-ddi:focus-visible { outline: 0; box-shadow: none; background: var(--accent-soft); }
   .mr-ddi:hover b, .mr-ddi:focus-visible b { color: var(--accent-2); }
   .mr-ddsep { height: 1px; margin: 4px 0; background: var(--line); }
-
-  /* Models in each class */
-  .mr-cats { list-style: none; margin: 0; padding: 0; }
-  .mr-cat + .mr-cat { box-shadow: inset 0 1px 0 var(--border-subtle); }
-  .mr-cat-h {
-    width: 100%; display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 12px 18px;
-    border: 0; background: none; text-align: left; color: var(--text-primary); transition: background var(--t-instant) var(--ease-std);
-  }
-  .mr-cat-h:hover { background: var(--ink-03); }
-  .mr-cat-h > .mr-i { width: 13px; height: 13px; color: var(--text-dim); transition: transform var(--t-std) var(--ease-std); }
-  .mr-cat.open .mr-cat-h > .mr-i { transform: rotate(90deg); }
-  .mr-ct { min-width: 0; }
-  .mr-ct b { font-weight: 600; font-size: 13px; }
-  .mr-cp { color: var(--text-dim); font-size: 12px; margin-left: 8px; }
-  .mr-sum { display: block; margin-top: 2px; color: var(--text-muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .mr-sum s { text-decoration: none; color: var(--text-dim); }
-  .mr-sum em { font-style: normal; color: var(--text-dim); padding: 0 4px; }
-  .mr-se { color: var(--warn-ink); }
-  .mr-cat.open .mr-sum { display: none; }
-  .mr-cnow { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-muted); white-space: nowrap; }
-  .mr-cnow b { color: var(--text-primary); font-weight: 600; }
-  .mr-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--status-success); box-shadow: 0 0 0 2px var(--status-success-soft); flex: none; }
-  .mr-dot.cool { background: var(--status-warning); box-shadow: 0 0 0 2px var(--status-warning-soft); }
-  .mr-dot.off { background: var(--border-muted); box-shadow: 0 0 0 2px var(--bg-surface-alt); }
-  .mr-cat-b { display: grid; grid-template-rows: 0fr; transition: grid-template-rows var(--t-move) var(--ease-std); }
-  .mr-cat.open .mr-cat-b { grid-template-rows: 1fr; }
-  .mr-cat-b > div { overflow: hidden; min-height: 0; }
-  .mr-cat-in { padding: 0 18px 14px 46px; opacity: 0; transition: opacity var(--t-std) var(--ease-std); }
-  .mr-cat.open .mr-cat-in { opacity: 1; }
-  .mr-ctools { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
-  .mr-chelp { color: var(--text-dim); font-size: 12px; }
-  .mr-ctools .mr-link { margin-left: auto; }
-  .mr-seg button { transition: background var(--t-fast) var(--ease-std), color var(--t-fast) var(--ease-std); }
-  .mr-ctools .mr-seg button { padding: 2px 9px; font-size: 11.5px; }
-  .mr-mlist { list-style: none; margin: 0; padding: 0; border: 1px solid var(--border-subtle); border-radius: 10px; background: var(--bg-surface); position: relative; }
-  .mr-mrow {
-    display: grid; grid-template-columns: 20px 16px 24px minmax(0, 1fr) auto auto 24px; align-items: center; gap: 9px;
-    padding: 6px 8px 6px 6px; position: relative; background: var(--bg-surface); border-radius: 10px;
-    transition: background var(--t-instant) var(--ease-std);
-  }
-  .mr-mrow + .mr-mrow { box-shadow: inset 0 1px 0 var(--border-subtle); border-radius: 0; }
-  .mr-mrow:first-child { border-radius: 10px 10px 0 0; }
-  .mr-mrow:last-child { border-radius: 0 0 10px 10px; }
-  .mr-mrow:only-child { border-radius: 10px; }
-  .mr-mrow:hover { background: var(--bg-surface-hover); }
-  .mr-mrow .mr-logo { width: 24px; height: 24px; border-radius: 7px; font-size: 10.5px; }
-  .mr-mrow .mr-rank { font-size: 11px; }
-  .mr-mrow.out .mr-mname b { color: var(--text-muted); font-weight: 500; }
-  .mr-mrow.out .mr-logo, .mr-mrow.out .mr-rank { opacity: .5; }
-  .mr-mrow.drag { z-index: 5; border-radius: 10px; box-shadow: var(--elev-float), 0 0 0 1px var(--border-subtle); transform-origin: 30% 50%; transition: none; }
-  .mr-mlist.dragging .mr-mrow:not(.drag) { transition: transform var(--t-std) var(--ease-std); }
-  .mr-mname { min-width: 0; display: flex; align-items: center; gap: 8px; }
-  .mr-mname b { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-  .mr-pb { flex: none; padding: 1px 7px; border-radius: 6px; background: var(--bg-surface-hover); color: var(--text-muted); font-size: 11px; font-weight: 500; white-space: nowrap; }
-  .mr-now { flex: none; padding: 1px 7px; border-radius: 6px; background: var(--accent-dim); color: var(--text-link); font-size: 11px; font-weight: 600; white-space: nowrap; }
-  .mr-mempty {
-    display: flex; align-items: center; gap: 10px; padding: 12px 14px; border: 1px dashed var(--border-default); border-radius: 10px;
-    color: var(--text-muted); font-size: 12.5px;
-  }
-  .mr-cfoot { display: flex; align-items: center; gap: 12px; margin-top: 10px; flex-wrap: wrap; }
-  .mr-fb { color: var(--text-dim); font-size: 12px; }
-
-  /* Pickers (Add provider, Add model): menus, so they open instantly */
-  .mr-picker {
-    position: absolute; z-index: 40; width: 330px; max-width: calc(100vw - 24px); display: flex; flex-direction: column;
-    border-radius: 12px; background: var(--bg-surface); box-shadow: var(--elev-float), 0 0 0 1px var(--border-subtle); overflow: hidden; outline: 0;
-  }
-  .mr-pk-h { padding: 11px 14px 9px; border-bottom: 1px solid var(--border-subtle); }
-  .mr-pk-h b { display: block; font-weight: 600; }
-  .mr-pk-h small { display: block; color: var(--text-dim); font-size: 11.5px; margin-top: 1px; }
-  .mr-pk-b { overflow-y: auto; padding: 4px 0 6px; }
-  .mr-pg + .mr-pg { box-shadow: inset 0 1px 0 var(--border-subtle); margin-top: 4px; padding-top: 4px; }
-  .mr-pgh { display: flex; align-items: center; gap: 8px; padding: 6px 14px 4px; font-size: 12px; }
-  .mr-pgh .mr-logo { width: 20px; height: 20px; border-radius: 6px; font-size: 10px; }
-  .mr-pgh b { font-weight: 600; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .mr-pgh .mr-chip { font-size: 10.5px; padding: 1px 7px 1px 6px; }
-  .mr-pi {
-    display: flex; width: 100%; align-items: center; gap: 10px; padding: 6px 14px 6px 42px; border: 0; background: none;
-    text-align: left; font-size: 12.5px; color: var(--text-primary);
-  }
-  .mr-pi:hover:not(:disabled), .mr-pi:focus-visible { background: var(--accent-dim); color: var(--text-link); box-shadow: none; border-radius: 0; }
-  .mr-pi span { flex: 1; min-width: 0; }
-  .mr-pi code { font: 11px var(--font-mono); color: var(--text-dim); }
-  .mr-pi:disabled { cursor: default; color: var(--text-dim); }
-  .mr-pi:disabled code { font-family: var(--font-body); font-size: 11.5px; display: inline-flex; align-items: center; gap: 4px; }
-  .mr-pi:disabled code .mr-i { width: 12px; height: 12px; }
-  .mr-pi small { font-size: 11.5px; color: var(--text-dim); white-space: nowrap; }
-  .mr-pk-none { padding: 14px; color: var(--text-muted); font-size: 12.5px; }
 
   /* How a request is routed */
   .mr-route { padding: 14px 18px 16px; }
@@ -704,37 +536,13 @@ onBeforeUnmount(() => {
   }
   .mr-toast.show { opacity: 1; transform: translate(-50%, 0); transition: opacity var(--t-std) var(--ease-enter), transform var(--t-std) var(--ease-enter); }
 
-  /* Narrow: the chip moves under the name, then each row stacks */
-  @media (max-width: 1180px) {
-    .mr-prow { grid-template-columns: 20px 22px 28px minmax(0, 1fr) 222px auto 34px; grid-template-areas: "g r l n c m t" ". . . s . . ."; row-gap: 4px; }
-  }
-  @media (max-width: 1000px) {
-    .mr-prow { grid-template-columns: 20px 28px minmax(0, 1fr) auto 34px; grid-template-areas: "g l n m t" ". . c c c" ". . s s s"; row-gap: 6px; padding-left: 10px; padding-right: 14px; }
-    .mr-prow > .mr-rank { display: none; }
-    select.sel.mr-sel-sm { width: 112px; }
-  }
+  /* Responsive adjustments */
   @media (max-width: 1000px) {
     .mr-def .set { flex-direction: column; align-items: stretch; gap: 10px; }
     .mr-def .set .c { align-items: flex-start; }
     .mr-defctl { justify-content: flex-start; }
   }
   @media (max-width: 720px) {
-    .mr-cat-in { padding: 0 12px 14px; }
-    .mr-cat-h { padding: 12px 14px; }
-    .mr-cp { display: block; margin: 1px 0 0; }
-    .mr-cnow { display: none; }
-    .mr-mrow { grid-template-columns: 20px 24px minmax(0, 1fr) 24px; grid-template-areas: "g l n x" ". . s m"; row-gap: 4px; padding: 8px 6px; }
-    .mr-mrow .mr-rank { display: none; }
-    .mr-mrow > .mr-grip { grid-area: g; }
-    .mr-mrow > .mr-logo { grid-area: l; }
-    .mr-mrow > .mr-mname { grid-area: n; flex-wrap: wrap; row-gap: 3px; }
-    .mr-mrow > .mr-rm { grid-area: x; }
-    .mr-mrow > .mr-chip { grid-area: s; justify-self: start; }
-    .mr-mrow > .mr-moves { grid-area: m; grid-column: 3 / 5; justify-self: end; }
-    .mr-ctools .mr-link { margin-left: 0; }
-    .mr-lfoot { padding: 4px 14px 14px; }
-    .mr-lempty { margin: 4px 14px 6px; }
-    .mr-offrow { padding-left: 18px; }
     .mr-sbox b, .mr-sbox small { white-space: normal; }
     .card-h { flex-wrap: wrap; }
     .card-h .r { margin-left: 0; }

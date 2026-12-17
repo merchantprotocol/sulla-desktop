@@ -72,7 +72,7 @@ function showFallbackDivider(index: number): boolean {
     <div class="mr-route">
       <p class="mr-rule">
         A request walks its role top to bottom: <b>Standard</b> for default agents (falls back to <b>Frontier</b>),
-        <b>Subconscious</b> for memory and background tasks (falls back to <b>Fast → Standard</b>). Sulla skips models
+        <b>Subconscious</b> for memory and background tasks (falls back to <b>Fast → Standard → Frontier</b>). Sulla skips models
         whose provider is disconnected, cooling down, erroring, unlisted, or on your never-use list, and <b>uses the first
         ready model</b>. If that provider hits a usage limit, it cools down across roles and Sulla moves to the next provider.
         Once the limit resets, it starts from the top again.

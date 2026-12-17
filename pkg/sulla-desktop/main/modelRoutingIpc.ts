@@ -82,16 +82,20 @@ export class ModelRoutingIpcController implements IpcController {
     if (['workerBindings', 'workerInheritance'].some(key => Object.hasOwn(record, key))) {
       throw new Error('Save an individual worker mapping through its dedicated control.');
     }
-    if (record.classes && typeof record.classes === 'object') {
+    if (record.classes && typeof record.classes === 'object' && !Array.isArray(record.classes)) {
       for (const cls of Object.keys(record.classes as Record<string, unknown>)) {
         if (!MODEL_CLASSES.includes(cls as ModelClass)) throw new Error(`Unknown model class: ${ cls }`);
       }
+    } else if (record.classes !== undefined) {
+      throw new Error('Invalid classes payload');
     }
-    if (record.followProviderOrder && typeof record.followProviderOrder === 'object') {
+    if (record.followProviderOrder && typeof record.followProviderOrder === 'object' && !Array.isArray(record.followProviderOrder)) {
       for (const [cls, value] of Object.entries(record.followProviderOrder as Record<string, unknown>)) {
         if (!MODEL_CLASSES.includes(cls as ModelClass)) throw new Error(`Unknown model class: ${ cls }`);
         if (typeof value !== 'boolean') throw new Error(`Invalid followProviderOrder value for ${ cls }`);
       }
+    } else if (record.followProviderOrder !== undefined) {
+      throw new Error('Invalid followProviderOrder payload');
     }
   }
 
