@@ -83,8 +83,10 @@ export class VersionWriter {
       } else {
         if (file?.collection_id !== input.collectionId) throw new HttpError(404, 'file not found');
         // Hold the persisted head lock through the history insert and head update.
-        if (!input.baseVersionId || file.current_version_id !== input.baseVersionId || file.path !== input.path || (file.deleted_at && !input.reviveTrashed)) {
-          throw new HttpError(input.baseVersionId ? 409 : 428, 'Files replacement requires the original current version');
+        // A base version is optional. Without one the write lands on the locked current head as a new
+        // version, so history and restore keep the prior content. A caller that names a base still gets 409 when it is stale.
+        if ((input.baseVersionId && file.current_version_id !== input.baseVersionId) || file.path !== input.path || (file.deleted_at && !input.reviveTrashed)) {
+          throw new HttpError(409, 'Files replacement requires the original current version');
         }
         await this.versions.reviveFile(client, file.id, input.path, input.mime, input.bytes.length);
       }

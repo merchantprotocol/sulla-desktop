@@ -27,7 +27,15 @@ export class DockerBuildCachePruneTask implements VmRetentionTask {
     const keepBytes = context.settings.buildCacheKeepBytesFor(context.pressure?.tier);
     const keep = String(keepBytes);
     if (context.dryRun) {
-      const output = await this.scripts.run('sulla-vm-build-cache-df', 'timeout 60 docker system df --format "{{.Type}}\\t{{.Size}}\\t{{.Reclaimable}}"', [], 90_000);
+      let output: string;
+      try {
+        output = await this.scripts.run('sulla-vm-build-cache-df', 'timeout 60 docker system df --format "{{.Type}}\\t{{.Size}}\\t{{.Reclaimable}}"', [], 90_000);
+      } catch (error) {
+        // `docker system df` can fail on a damaged image store; the estimate is then
+        // unknown, but the real prune does not depend on it.
+        const text = (error instanceof Error ? error.message : String(error)).replace(/\s+/g, ' ').trim().slice(0, 160);
+        return VmRetentionReceipts.completed(0, [`build-cache-size-unavailable:${ text || 'unknown-error' }`, `build-cache-keep:${ keep }`], true);
+      }
       const row = output.split('\n').map(line => line.split('\t')).find(cols => cols[0] === 'Build Cache');
       const size = row ? this.sizes.parseBytes(row[1] ?? '') ?? 0 : 0;
       const overKeep = Math.max(0, size - keepBytes);

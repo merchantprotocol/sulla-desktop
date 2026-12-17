@@ -561,7 +561,8 @@ main()
   private validGitState(raw: unknown): AgentWorkspaceGitState | null {
     if (!raw || typeof raw !== 'object') return null;
     const value = raw as Record<string, unknown>;
-    if (value.version !== 1 || !Array.isArray(value.repos)) return null;
+    const version = Number(value.version);
+    if (!Number.isSafeInteger(version) || version < 1 || !Array.isArray(value.repos)) return null;
     const repos = value.repos.flatMap((repo: unknown) => {
       if (!repo || typeof repo !== 'object') return [];
       const item = repo as Record<string, unknown>;
@@ -582,7 +583,7 @@ main()
     const taskIndex = Number(value.taskIndex);
 
     return {
-      version:       1,
+      version,
       checkedAt:     Number.isFinite(checkedAt) ? checkedAt : 0,
       containerName: typeof value.containerName === 'string' ? value.containerName : '',
       jobId:         typeof value.jobId === 'string' && value.jobId ? value.jobId : null,

@@ -2,6 +2,8 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { AgentContainerJobIdentity } from './AgentContainerJobIdentity';
+import { AgentContainerParkedJobRule } from './AgentContainerParkedJobRule';
 import { DEFAULT_AGENT_CONTAINER_SUPERSEDED_GRACE_MS } from './AgentContainerPruneConfig';
 
 import type {
@@ -23,9 +25,10 @@ const PROTECTED_CONTAINER_NAMES = [
  * container may be removed: an exited generation that a newer generation of
  * the same job/thread replaced (after a short grace, chats included, because
  * recovery never resumes it again); a terminal job's container after the
- * terminal grace; any other non-running agent container (parked or job record
- * missing) idle for the one idle retention (24 h by default); or any of them
- * at once under low disk. There is no save step.
+ * terminal grace; a container whose job record is missing after the one idle
+ * retention (24 h by default); or any of them at once under low disk. There is
+ * no save step. A parked or waiting job's containers are kept in every mode
+ * (`job-parked`); spawned tab leads (chat-spawn-*) follow their job's state.
  * Running containers, the current generation of a top-level chat, unknown
  * state and containers with no persistence hash (not wake-serialisable) are
  * always kept; the remover re-checks all of this under the per-hash gate.
@@ -33,7 +36,10 @@ const PROTECTED_CONTAINER_NAMES = [
 export class AgentContainerLifecyclePolicy {
   private readonly protectedNames = new Set<string>(PROTECTED_CONTAINER_NAMES);
 
-  constructor(private readonly settings: AgentContainerLifecycleSettings) {}
+  constructor(
+    private readonly settings: AgentContainerLifecycleSettings,
+    private readonly parkedRule = new AgentContainerParkedJobRule(),
+  ) {}
 
   assess(
     container: AgentContainerInventoryItem,
@@ -47,7 +53,8 @@ export class AgentContainerLifecyclePolicy {
     if (!container.name.startsWith('sulla-agent-')) return this.keep('name-prefix-mismatch');
     if (container.running) return this.keep('container-running');
     const jobId = container.labels['com.sulla.job-id'];
-    const isChat = jobId?.startsWith('chat-') === true;
+    // Spawned tab leads (chat-spawn-*) are delegated tasks and follow their job's state like any job.
+    const isChat = new AgentContainerJobIdentity(jobId).isPlainChat();
     if (isChat && !context.supersededBy) return this.keep('chat-never-removed', jobId);
     if (!['exited', 'dead', 'created'].includes(container.status)) return this.keep('container-state-not-prunable');
     const idleSinceMs = container.finishedAtMs;
@@ -60,6 +67,9 @@ export class AgentContainerLifecyclePolicy {
     if (!container.persistenceHash) return this.keep('persistence-hash-missing', jobId, taskIndex);
 
     const ageMs = now - idleSinceMs;
+    // A parked or waiting job will wake again: its containers are never removed, in any mode
+    // and whatever generation they are (the Product Owner's rule).
+    if (this.parkedRule.isParked(evidence)) return this.keep('job-parked', jobId, taskIndex);
     // A replaced generation is never resumed (recovery takes the newest), whatever its job's state.
     if (context.supersededBy) {
       const graceMs = this.settings.supersededGraceMs ?? DEFAULT_AGENT_CONTAINER_SUPERSEDED_GRACE_MS;
@@ -85,11 +95,11 @@ export class AgentContainerLifecyclePolicy {
   /**
    * A cleanly completed job only waits the short terminal grace. A blocked,
    * failed, lost or stopped task is a recovery source, so it waits the longer
-   * recovery grace. Parked tasks and missing job records keep the full idle
-   * retention. Removal still needs the remover's clean git-state proof.
+   * recovery grace. Missing job records keep the full idle retention (parked
+   * jobs never reach here). Removal still needs the remover's clean git-state proof.
    */
   private timerRetentionMs(state: AgentContainerLifecycleState, evidence: AgentContainerPruneEvidence | undefined): number {
-    if (evidence?.status !== 'found' || state === 'parked') return this.settings.idleRetentionMs;
+    if (evidence?.status !== 'found') return this.settings.idleRetentionMs;
     const completed = state === 'finished' && evidence.taskStatus === 'completed';
     const grace = completed ? this.settings.terminalGraceMs : this.settings.recoveryGraceMs;
 
@@ -108,9 +118,9 @@ export class AgentContainerLifecyclePolicy {
     if (evidence.status === 'missing-job') {
       return ageMs > this.settings.idleRetentionMs ? 'finished' : { keep: 'job-record-missing-too-young' };
     }
+    if (this.parkedRule.isParked(evidence)) return { keep: 'job-parked' };
     const { jobStatus, taskStatus } = evidence;
-    if (taskStatus === 'parked' && (jobStatus === 'running' || jobStatus === 'parked')) return 'parked';
-    if (taskStatus === 'queued' || taskStatus === 'running' || taskStatus === 'parked') return { keep: 'task-not-terminal' };
+    if (taskStatus === 'queued' || taskStatus === 'running') return { keep: 'task-not-terminal' };
     if (taskStatus === 'error') return 'failed';
     if (taskStatus === 'stopped' || taskStatus === 'lost') return 'stopped';
     if (taskStatus === 'completed' || taskStatus === 'blocked') {

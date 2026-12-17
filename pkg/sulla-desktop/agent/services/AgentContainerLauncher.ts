@@ -1816,7 +1816,10 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
         gitStateTarget = {
           containerName,
           persistenceDir: dirs.persistentRoot,
-          workspaceRoot:  dirs.workspace,
+          // Scan where the agent really works: the container-local provider workspace (its
+          // WorkingDir, in the writable layer) and /workspace. dirs.workspace is a VM path that
+          // does not exist inside container-local agents; scanning it proved nothing.
+          workspaceRoots: [...new Set([providerWorkspace, AgentContainerWorkspacePolicy.WORKSPACE_ROOT])],
           jobId:          run.jobId ?? null,
           taskIndex:      Number.isSafeInteger(run.taskIndex) ? run.taskIndex : null,
           persistenceKind: persistence?.kind ?? null,

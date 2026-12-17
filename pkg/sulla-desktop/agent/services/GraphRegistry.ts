@@ -554,6 +554,7 @@ export const GraphRegistry = {
       threadId:           opts.threadId,
       modelSlot:          'primary',
       injectObservations: false,
+      omitWorkerGuidance: true,
       parentAbortSignal:  opts.abort,
     });
     return { graph, state, threadId: state.metadata.threadId };
@@ -1147,6 +1148,8 @@ async function buildSubconsciousState(opts: {
   modelSlot?:            'primary' | 'subconscious';
   /** Recorded on metadata; the subconscious node never injects recalled memory. */
   injectObservations?:   boolean;
+  /** Not a delegated job: leave the worker check-in/return_result guidance out of its prompt. */
+  omitWorkerGuidance?:   boolean;
 }): Promise<BaseThreadState> {
   const threadId = opts.threadId || `subconscious_${ Date.now() }_${ ++threadCounter }`;
 
@@ -1198,6 +1201,7 @@ async function buildSubconsciousState(opts: {
       // subconscious chat peer (see modelSlotRouting.ts).
       modelSlot:            opts.modelSlot ?? 'subconscious',
       injectObservations:   opts.injectObservations,
+      omitWorkerGuidance:   opts.omitWorkerGuidance === true,
       subAgentDepth:        0,
       llmModel,
       llmLocal,

@@ -31,6 +31,7 @@ import { AgentContainerPruneWorkQueue } from './AgentContainerPruneWorkQueue';
 import { AgentContainerRemover } from './AgentContainerRemover';
 import type { AgentContainerGitSafetyPort } from './AgentContainerGitSafetyGate';
 import { AgentContainerSupersessionIndex } from './AgentContainerSupersessionIndex';
+import { AgentContainerJobIdentity } from './AgentContainerJobIdentity';
 
 /** Idle-removal lifecycle (C2'/C4'/C6). No save step; removals go through the remover. */
 export interface AgentContainerLifecycleDependencies {
@@ -532,6 +533,9 @@ export class AgentContainerPruner {
 
   private async readPruneEvidence(container: AgentContainerInventoryItem): Promise<AgentContainerPruneEvidence> {
     const jobId = container.labels['com.sulla.job-id'];
+    // A spawned tab lead (`chat-spawn-agent-*`) is a delegated task: it follows its job's state.
+    const spawnedThread = new AgentContainerJobIdentity(jobId).spawnedTabThreadId();
+    if (spawnedThread) return this.readSpawnedTabEvidence(jobId!, spawnedThread);
     if (jobId?.startsWith('chat-')) return { status: 'chat-lifecycle' };
 
     const taskText = container.labels['com.sulla.task-index'];
@@ -540,6 +544,17 @@ export class AgentContainerPruner {
       return await this.dependencies.jobs.getTaskState(jobId, Number(taskText));
     } catch (error) {
       this.dependencies.logger.warn(`Could not read durable state for agent job ${ jobId }; keeping its container: ${ String(error) }`);
+      return { status: 'unknown' };
+    }
+  }
+
+  private async readSpawnedTabEvidence(jobId: string, threadId: string): Promise<AgentContainerPruneEvidence> {
+    const lookup = this.dependencies.jobs.getTaskStateByThread;
+    if (!lookup) return { status: 'unknown' };
+    try {
+      return await lookup.call(this.dependencies.jobs, threadId);
+    } catch (error) {
+      this.dependencies.logger.warn(`Could not read durable state for spawned tab ${ jobId }; keeping its container: ${ String(error) }`);
       return { status: 'unknown' };
     }
   }

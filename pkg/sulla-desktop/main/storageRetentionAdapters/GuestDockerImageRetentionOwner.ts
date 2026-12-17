@@ -63,20 +63,30 @@ export class GuestDockerImageRetentionOwner implements DockerImageRetentionOwner
   async inspect(): Promise<DockerImageRetentionSnapshot> {
     const observedAt = new Date(this.now()).toISOString();
     const blockers: string[] = [];
+    const notes: string[] = [];
     const pins = this.readPins(blockers);
 
     try {
-      const [imageIdsOutput, containerIdsOutput, summaryOutput, verboseOutput] = await Promise.all([
+      const [imageIdsOutput, containerIdsOutput] = await Promise.all([
         this.capture(['image', 'ls', '--no-trunc', '--quiet']),
         this.capture(['container', 'ls', '--all', '--quiet', '--no-trunc']),
-        this.capture(['system', 'df']),
-        this.capture(['system', 'df', '--verbose']),
       ]);
       const imageIds = this.ids(imageIdsOutput, 'docker-image-id-invalid', blockers);
       const containerIds = this.ids(containerIdsOutput, 'docker-container-id-invalid', blockers);
-      const usedBytes = this.diskUsage.parseImageStoreBytes(summaryOutput);
+      // `docker system df` only feeds size accounting. A daemon that cannot walk its
+      // store (e.g. a dangling containerd snapshot record) must not block the
+      // generation policy, which runs off `image ls` / `inspect` data alone.
+      const [summary, verbose] = await Promise.all([
+        this.captureOptional(['system', 'df']),
+        this.captureOptional(['system', 'df', '--verbose']),
+      ]);
+      const sizeError = summary.error ?? verbose.error;
+      if (sizeError) notes.push(`docker-system-df-failed:${ sizeError }`);
+      const usedBytes = summary.output === undefined ? undefined : this.diskUsage.parseImageStoreBytes(summary.output);
       if (usedBytes === undefined) blockers.push('docker-image-total-size-unavailable');
-      const uniqueInventory = this.diskUsage.parseUniqueImageBytes(verboseOutput);
+      const uniqueInventory = verbose.output === undefined
+        ? { complete: false, bytesByImageId: new Map<string, number>() }
+        : this.diskUsage.parseUniqueImageBytes(verbose.output);
       if (!uniqueInventory.complete) blockers.push('docker-image-exclusive-size-inventory-incomplete');
 
       const images: DockerImageRetentionImage[] = [];
@@ -117,6 +127,7 @@ export class GuestDockerImageRetentionOwner implements DockerImageRetentionOwner
         containers: containerInventory.containers,
         pins,
         blockers: [...new Set(blockers)],
+        notes,
       };
     } catch {
       return {
@@ -338,6 +349,16 @@ export class GuestDockerImageRetentionOwner implements DockerImageRetentionOwner
 
   private async capture(args: string[]): Promise<string> {
     return this.guest.execCommand({ capture: true, root: true }, 'docker', ...args);
+  }
+
+  /** Size-only queries: a failure is reported as a one-line reason, never thrown. */
+  private async captureOptional(args: string[]): Promise<{ output?: string; error?: string }> {
+    try {
+      return { output: await this.capture(args) };
+    } catch (error) {
+      const text = error instanceof Error ? error.message : String(error);
+      return { error: text.replace(/\s+/g, ' ').trim().slice(0, 160) || 'unknown-error' };
+    }
   }
 
   private ids(output: string, blocker: string, blockers: string[] | undefined): string[] {

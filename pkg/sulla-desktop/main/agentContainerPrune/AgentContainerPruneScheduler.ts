@@ -2,7 +2,13 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { AGENT_CONTAINER_PRUNE_INTERVAL_MS, AGENT_CONTAINER_PRUNE_STARTUP_DELAY_MS } from './AgentContainerPruneConfig';
+import {
+  AGENT_CONTAINER_PRUNE_INTERVAL_MS,
+  AGENT_CONTAINER_PRUNE_LOW_DISK_CATCH_UP_MS,
+  AGENT_CONTAINER_PRUNE_LOW_DISK_MAX_CONSECUTIVE_DEFERRALS,
+  AGENT_CONTAINER_PRUNE_STARTUP_DELAY_MS,
+} from './AgentContainerPruneConfig';
+import type { PruneLowDiskCheckPort, PruneLowDiskReading } from './AgentContainerPruneLowDiskCheck';
 import type { AgentContainerPruneLogger } from './AgentContainerPruner';
 import type { AgentContainerPruneLastResult } from './AgentContainerPruneTypes';
 
@@ -22,11 +28,26 @@ export interface PruneSchedulerTimers {
   clearInterval(timer: ReturnType<typeof setInterval>): void;
 }
 
-/** Delayed boot and five-minute passes are single-flight; manual/on-demand passes bypass this scheduler. */
+/** How the scheduler treats wake-admission deferrals while the VM is low on disk. */
+export interface PruneLowDiskOverride {
+  check: PruneLowDiskCheckPort;
+  catchUpDelayMs?: number;
+  maxConsecutiveDeferrals?: number;
+}
+
+/**
+ * Delayed boot and five-minute passes are single-flight; manual/on-demand passes bypass this scheduler.
+ * When the VM is low on disk, wake admission may no longer starve the pass: backlog and launch-active
+ * never defer it (removals only touch stopped containers behind the per-hash gate), wake-protection
+ * defers at most a few times with a short catch-up retry, and only power still defers unconditionally.
+ */
 export class AgentContainerPruneScheduler {
   private startupTimer?: ReturnType<typeof setTimeout>;
   private intervalTimer?: ReturnType<typeof setInterval>;
+  private catchUpTimer?: ReturnType<typeof setTimeout>;
   private inFlight?: Promise<void>;
+  private started = false;
+  private lowDiskDeferrals = 0;
 
   constructor(
     private readonly pruner: ScheduledAgentContainerPruner,
@@ -40,10 +61,12 @@ export class AgentContainerPruneScheduler {
       clearInterval: timer => clearInterval(timer),
     },
     private readonly maintenanceDeferral: () => PruneMaintenanceDeferral = () => ({ defer: false, reasons: [] }),
+    private readonly lowDisk?: PruneLowDiskOverride,
   ) {}
 
   start(): void {
     if (this.startupTimer || this.intervalTimer) return;
+    this.started = true;
     this.logger.info(`Agent-container pruner scheduled: first pass in ${ this.startupDelayMs }ms, then every ${ this.intervalMs }ms.`);
     this.startupTimer = this.timers.setTimeout(() => {
       this.startupTimer = undefined;
@@ -53,8 +76,10 @@ export class AgentContainerPruneScheduler {
   }
 
   async stop(): Promise<void> {
+    this.started = false;
     if (this.startupTimer) this.timers.clearTimeout(this.startupTimer);
     if (this.intervalTimer) this.timers.clearInterval(this.intervalTimer);
+    this.clearCatchUp();
     this.startupTimer = undefined;
     this.intervalTimer = undefined;
     await this.inFlight;
@@ -67,8 +92,8 @@ export class AgentContainerPruneScheduler {
       return;
     }
 
-    const current = Promise.resolve().then(() => {
-      if (this.deferForMaintenanceIfNeeded()) return undefined;
+    const current = Promise.resolve().then(async() => {
+      if (await this.deferForMaintenanceIfNeeded()) return undefined;
       return this.pruner.runScheduledPass();
     }).then(() => undefined).catch(error => {
       this.logger.error(`Agent-container prune scheduler pass failed: ${ String(error) }`);
@@ -81,7 +106,7 @@ export class AgentContainerPruneScheduler {
     }
   }
 
-  private deferForMaintenanceIfNeeded(): boolean {
+  private async deferForMaintenanceIfNeeded(): Promise<boolean> {
     let maintenance: PruneMaintenanceDeferral;
     try {
       maintenance = this.maintenanceDeferral();
@@ -89,10 +114,73 @@ export class AgentContainerPruneScheduler {
       this.logger.warn(`Agent-container prune deferred because wake-admission maintenance status could not be read: ${ String(error) }; retrying on the next existing scheduled tick.`);
       return true;
     }
-    if (!maintenance.defer) return false;
+    if (!maintenance.defer) {
+      this.lowDiskDeferrals = 0;
+      this.clearCatchUp();
+      return false;
+    }
 
     const reasons = maintenance.reasons.length > 0 ? ` (${ maintenance.reasons.join(', ') })` : '';
-    this.logger.info(`Agent-container prune deferred by wake admission${ reasons }; retrying on the next existing scheduled tick.`);
-    return true;
+    if (maintenance.reasons.includes('power')) {
+      this.logger.info(`Agent-container prune deferred by wake admission${ reasons }; retrying on the next existing scheduled tick.`);
+      return true;
+    }
+
+    const disk = await this.readLowDisk();
+    if (!disk?.low) {
+      this.lowDiskDeferrals = 0;
+      this.logger.info(`Agent-container prune deferred by wake admission${ reasons }; retrying on the next existing scheduled tick.`);
+      return true;
+    }
+
+    const maxDeferrals = this.lowDisk?.maxConsecutiveDeferrals ?? AGENT_CONTAINER_PRUNE_LOW_DISK_MAX_CONSECUTIVE_DEFERRALS;
+    const diskState = this.describeLowDisk(disk);
+    if (maintenance.reasons.includes('wake-protection') && this.lowDiskDeferrals < maxDeferrals) {
+      this.lowDiskDeferrals++;
+      const delayMs = this.lowDisk?.catchUpDelayMs ?? AGENT_CONTAINER_PRUNE_LOW_DISK_CATCH_UP_MS;
+      this.logger.info(`Agent-container prune deferred by wake admission${ reasons } under low disk (${ diskState }); deferral ${ this.lowDiskDeferrals }/${ maxDeferrals }, catch-up in ${ delayMs }ms.`);
+      this.scheduleCatchUp(delayMs);
+      return true;
+    }
+
+    const why = maintenance.reasons.includes('wake-protection')
+      ? `after ${ this.lowDiskDeferrals } consecutive low-disk deferrals`
+      : 'backlog/launch-active never defer cleanup of stopped containers';
+    this.logger.warn(`Low-disk override: running agent-container prune despite wake admission${ reasons } (${ diskState }); ${ why }.`);
+    this.lowDiskDeferrals = 0;
+    this.clearCatchUp();
+    return false;
+  }
+
+  /** Undefined (keep the existing deferral) when no check is wired or the disk can't be read. */
+  private async readLowDisk(): Promise<PruneLowDiskReading | undefined> {
+    if (!this.lowDisk) return undefined;
+    try {
+      return await this.lowDisk.check.read();
+    } catch (error) {
+      this.logger.warn(`Agent-container prune could not read VM free space for the low-disk override: ${ String(error) }; keeping the wake-admission deferral.`);
+      return undefined;
+    }
+  }
+
+  private describeLowDisk(disk: PruneLowDiskReading): string {
+    const free = disk.freeBytes === undefined ? 'VM free unknown' : `VM free ${ disk.freeBytes } bytes`;
+    const used = disk.usedPercent === undefined ? '' : `, ${ disk.usedPercent }% used`;
+    const usedTrigger = disk.triggerUsedPercent === undefined ? '' : ` / ${ disk.triggerUsedPercent }% used`;
+    return `${ free }${ used }; trigger ${ disk.triggerFreeBytes } bytes free${ usedTrigger }`;
+  }
+
+  private scheduleCatchUp(delayMs: number): void {
+    if (!this.started) return;
+    this.clearCatchUp();
+    this.catchUpTimer = this.timers.setTimeout(() => {
+      this.catchUpTimer = undefined;
+      void this.runNow();
+    }, delayMs);
+  }
+
+  private clearCatchUp(): void {
+    if (this.catchUpTimer) this.timers.clearTimeout(this.catchUpTimer);
+    this.catchUpTimer = undefined;
   }
 }
