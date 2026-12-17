@@ -91,11 +91,12 @@ class AntigravityStatusCache {
         if (!flags.includes('--input-format') || !flags.includes('--output-format')) {
           return { ...installed, authenticated: false, error: 'Choose Connect Google Antigravity to update the CLI.' };
         }
-        const models = await runCommand(antigravityGuestCommand('models'), [], options);
+        const models = await runCommand(antigravityGuestCommand('models'), [], { ...options, maxOutputChars: 32_000 });
         if (isTransientCliProbeFailure(models)) {
           return { ...installed, authenticated: false, unavailable: true, error: 'Google Antigravity account check timed out or the VM is temporarily busy.' };
         }
         const authenticated = models.exitCode === 0 && !!models.stdout.trim();
+        if (authenticated && this.cache === cache) antigravityModelCatalog.seedFromOutput(models.stdout);
         const status = authenticated
           ? { ...installed, authenticated }
           : {

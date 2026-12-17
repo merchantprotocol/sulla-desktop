@@ -24,7 +24,7 @@ import { ProviderQuotaGateHolder } from '../languagemodels/quota/ProviderQuotaGa
 import { QuotaGateKey } from '../languagemodels/quota/QuotaGateKey';
 import { QuotaWaitChatQueue } from './QuotaWaitChatQueue';
 import { QuotaWaitNotifier } from './QuotaWaitNotifier';
-import { QuotaWaitParkingPolicy } from './QuotaWaitParkingPolicy';
+import { QuotaWaitParkingPolicy, type QuotaWaitContext } from './QuotaWaitParkingPolicy';
 import { QuotaWaitResumeCoordinator } from './QuotaWaitResumeCoordinator';
 import { GraphRegistry, getAgentIdForTrigger, nextThreadId, nextMessageId } from './GraphRegistry';
 import { WorkflowDecisionResumer } from '../workflow/WorkflowDecisionResumer';
@@ -2498,8 +2498,7 @@ export class BackendGraphWebSocketService {
    * synchronously, so normal dispatch timing is unchanged, and a failure to
    * start the quota services never blocks or breaks a dispatch.
    */
-  private async recordedQuotaWait(state: { metadata?: Record<string, unknown> } | undefined) {
-    if (!state?.metadata?.quotaWait) return undefined;
+  private ensureQuotaWaitPolicy(): QuotaWaitParkingPolicy {
     // Services are best-effort background work: notifier/DB startup must not
     // hold a dispatch that can be checked synchronously against the gate.
     try {
@@ -2507,7 +2506,77 @@ export class BackendGraphWebSocketService {
     } catch {
       // The gate itself is still shared and persisted; check it directly.
     }
-    return (this.quotaWaitPolicy ?? new QuotaWaitParkingPolicy()).checkRecordedWait(state);
+    return this.quotaWaitPolicy ??= new QuotaWaitParkingPolicy(ProviderQuotaGateHolder.shared());
+  }
+
+  private async parkQuotaWaitTurn(params: {
+    state: AgentGraphState;
+    channelId: string;
+    threadId: string;
+    agentId: string;
+    quotaWait: QuotaWaitContext;
+    policy: QuotaWaitParkingPolicy;
+    parkedIdentity: Awaited<ReturnType<typeof parkedAgentRehydrator.resolve>>;
+    heartbeat: ChatHeartbeatDeliveryOptions | undefined;
+    turnCompletions: PendingCompletion[];
+    completionConsumption: CompletionConsumptionRecorder;
+    emitGraphComplete: boolean;
+  }): Promise<void> {
+    const {
+      state, channelId, threadId, agentId, quotaWait, policy,
+      parkedIdentity, heartbeat, turnCompletions, completionConsumption, emitGraphComplete,
+    } = params;
+    const { isNewEpisode } = policy.recordWaitState(state, quotaWait);
+    const statusText = quotaWait.statusText;
+    state.metadata.cycleComplete = true;
+    state.metadata.waitingForUser = !parkedIdentity && !(state.metadata as any).isSubAgent;
+    if (isNewEpisode) {
+      state.messages.push({ role: 'assistant', content: statusText, metadata: {
+        nodeId: 'agent', kind: 'quota_wait', timestamp: Date.now(),
+      } } as any);
+      this.emitMessage(channelId, 'assistant_message', {
+        content: statusText, role: 'assistant', kind: 'notice', thread_id: threadId,
+        ...(emitGraphComplete ? { runEnded: true } : {}),
+      });
+    } else if (!quotaWait.quiet && parkedIdentity && !heartbeat) {
+      const stillWaiting = policy.statusText(quotaWait, true);
+      state.messages.push({ role: 'assistant', content: stillWaiting, metadata: {
+        nodeId: 'agent', kind: 'quota_wait', timestamp: Date.now(),
+      } } as any);
+      this.emitMessage(channelId, 'assistant_message', {
+        content: stillWaiting, role: 'assistant', kind: 'notice', thread_id: threadId,
+        ...(emitGraphComplete ? { runEnded: true } : {}),
+      });
+    }
+    if (emitGraphComplete) {
+      this.emitMessage(channelId, 'transfer_data', {
+        role: 'system', content: 'graph_execution_complete', stopReason: null,
+        waitingForUser: Boolean(state.metadata.waitingForUser), thread_id: threadId,
+      });
+    }
+    if (parkedIdentity) {
+      await agentWaitProvider.parking.park(parkedIdentity.job.jobId, parkedIdentity.taskIndex, policy.waitRequest(quotaWait));
+    } else if (!heartbeat && !(state.metadata as any).isSubAgent) {
+      const chats = this.quotaWaitChatQueue ??= new QuotaWaitChatQueue(SullaSettingsModel);
+      await chats.enqueue({
+        providerId: quotaWait.providerId, ...(quotaWait.accountRef ? { accountRef: quotaWait.accountRef } : {}),
+        channel: channelId, threadId, agentId,
+      });
+    }
+    await saveThreadState(state);
+    for (const entry of turnCompletions) {
+      if (CompletionKey.isTaskCompletion(entry)) {
+        await agentJobProvider.service.markTaskCompletionFirstDelivered(entry.jobId, entry.taskIndex, Date.now());
+      }
+      await agentJobProvider.completionAcknowledgements.acknowledge(entry);
+      completionConsumption.confirmConsumed([entry]);
+    }
+    completionConsumption.confirmSeen();
+  }
+
+  private async recordedQuotaWait(state: { metadata?: Record<string, unknown> } | undefined) {
+    if (!state?.metadata?.quotaWait) return undefined;
+    return this.ensureQuotaWaitPolicy().checkRecordedWait(state);
   }
 
   private startQuotaWaitHandling(): Promise<void> {
@@ -3902,7 +3971,10 @@ export class BackendGraphWebSocketService {
     }
 
     let state: AgentGraphState | undefined;
+    let parkedIdentity: Awaited<ReturnType<typeof parkedAgentRehydrator.resolve>> = null;
+    let turnCompletions: PendingCompletion[] = [];
     let turnConsumedInput = false;
+    let parkedForQuotaWait = false;
     let loopGuardRejected = false;
     const loopGuardInputMessageIds = new Set<string>();
     let turnTiming: TurnTiming | undefined;
@@ -3926,7 +3998,7 @@ export class BackendGraphWebSocketService {
 
     try {
       const wakeClaim = restartTurn ? metadata?.runtimeWakeRecovery as RuntimeWakeRecoveryClaim | undefined : undefined;
-      const parkedIdentity = await parkedAgentRehydrator.resolve(threadId, decisionTurn, wakeClaim);
+      parkedIdentity = await parkedAgentRehydrator.resolve(threadId, decisionTurn, wakeClaim);
       const restartIdentityValid = Boolean(parkedIdentity && parkedIdentity.job.jobId === metadata?.delegatedJobId &&
         parkedIdentity.taskIndex === metadata?.delegatedTaskIndex && (parkedIdentity.task.generation ?? 1) === metadata?.generation &&
         parkedIdentity.task.status === 'running' && !parkedIdentity.task.returnedAt && !(await this.hasPendingDecision(threadId)));
@@ -4107,7 +4179,7 @@ export class BackendGraphWebSocketService {
       // inputs are committed only after the graph actually consumes them.
       // Split completion messages are appended to state later, so track those
       // claims here before execution too.
-      const turnCompletions = decisionTurn ? [] : [
+      turnCompletions = decisionTurn ? [] : [
         ...this.claimedCompletionEntries(state, metadata),
         ...(separateCompletionInputs ? (regularCompletions ?? []) : []),
       ];
@@ -4341,46 +4413,12 @@ export class BackendGraphWebSocketService {
 
       const quotaWait = (state.metadata as any).quotaWait ? await this.recordedQuotaWait(state) : undefined;
       if (quotaWait) {
-        const previous = (state.metadata as any).quotaWaitNotice as { episode?: string } | undefined;
-        const episode = this.quotaWaitPolicy!.noticeEpisode(quotaWait, previous?.episode);
-        const statusText = quotaWait.statusText;
-        state.metadata.cycleComplete = true;
-        state.metadata.waitingForUser = !parkedIdentity;
-        if (!quotaWait.quiet) (state.metadata as any).quotaWaitNotice = { episode, at: Date.now() };
-        if (!quotaWait.quiet && previous?.episode !== episode) {
-          state.messages.push({ role: 'assistant', content: statusText, metadata: {
-            nodeId: 'agent', kind: 'quota_wait', timestamp: Date.now(),
-          } } as any);
-          this.emitMessage(channelId, 'assistant_message', {
-            content: statusText, role: 'assistant', kind: 'notice', thread_id: threadId,
-          });
-        } else if (!quotaWait.quiet && parkedIdentity && !heartbeat) {
-          const stillWaiting = this.quotaWaitPolicy!.statusText(quotaWait, true);
-          state.messages.push({ role: 'assistant', content: stillWaiting, metadata: {
-            nodeId: 'agent', kind: 'quota_wait', timestamp: Date.now(),
-          } } as any);
-          this.emitMessage(channelId, 'assistant_message', {
-            content: stillWaiting, role: 'assistant', kind: 'notice', thread_id: threadId,
-          });
-        }
-        if (parkedIdentity) {
-          await agentWaitProvider.parking.park(parkedIdentity.job.jobId, parkedIdentity.taskIndex, this.quotaWaitPolicy!.waitRequest(quotaWait));
-        } else {
-          await this.quotaWaitChatQueue!.enqueue({
-            providerId: quotaWait.providerId, ...(quotaWait.accountRef ? { accountRef: quotaWait.accountRef } : {}),
-            channel: channelId, threadId, agentId,
-          });
-        }
-        await saveThreadState(state);
-        for (const entry of turnCompletions) {
-          if (CompletionKey.isTaskCompletion(entry)) {
-            await agentJobProvider.service.markTaskCompletionFirstDelivered(entry.jobId, entry.taskIndex, Date.now());
-          }
-          await agentJobProvider.completionAcknowledgements.acknowledge(entry);
-          completionConsumption.confirmConsumed([entry]);
-        }
+        await this.parkQuotaWaitTurn({
+          state, channelId, threadId, agentId, quotaWait, policy: this.quotaWaitPolicy!,
+          parkedIdentity, heartbeat, turnCompletions, completionConsumption,
+          emitGraphComplete: false,
+        });
         turnConsumedInput = true;
-        completionConsumption.confirmSeen();
         return 'accepted';
       }
       const tracedProvider = String(state.metadata.agent?.provider || '').trim();
@@ -4511,9 +4549,29 @@ export class BackendGraphWebSocketService {
       turnConsumedInput = true;
       completionConsumption.confirmSeen();
     } catch (err: any) {
-      turnOutcome = err?.name === 'AbortError' ? 'aborted' : 'error';
-      turnTimingLifecycle?.setOutcome(turnOutcome);
-      if (err?.name === 'AbortError') {
+      const quotaPolicy = state && !runAbort?.signal.aborted && err?.name !== 'AbortError'
+        ? this.ensureQuotaWaitPolicy()
+        : undefined;
+      const quotaWait = quotaPolicy?.hasActiveWaitRefusal(err)
+        ? await quotaPolicy.recordRefusal(state!, err)
+        : undefined;
+      if (quotaWait && quotaPolicy && state) {
+        turnOutcome = 'ok';
+        turnTimingLifecycle?.setOutcome('ok');
+        await this.parkQuotaWaitTurn({
+          state, channelId, threadId, agentId, quotaWait, policy: quotaPolicy,
+          parkedIdentity, heartbeat, turnCompletions, completionConsumption,
+          emitGraphComplete: true,
+        });
+        if (decisionTurn) {
+          const { decisionService } = await import('./DecisionService');
+          await decisionService.finishAnswers(answerInputs, threadId, true);
+        }
+        parkedForQuotaWait = true;
+        turnConsumedInput = true;
+      } else if (err?.name === 'AbortError') {
+        turnOutcome = 'aborted';
+        turnTimingLifecycle?.setOutcome(turnOutcome);
         if (isCurrentRun()) {
           const reason = runAbort?.explicitlyStopped ? 'stopped' : 'interrupted';
           if (state) {
@@ -4526,6 +4584,8 @@ export class BackendGraphWebSocketService {
           });
         }
       } else {
+        turnOutcome = 'error';
+        turnTimingLifecycle?.setOutcome(turnOutcome);
         console.error(`[BackendGraphWS] Agent execution FAILED on ${ channelId }:`, err);
         // The turn is over even though it failed. Keep the graph's lifecycle
         // state accurate independently of execution ownership.
@@ -4615,7 +4675,7 @@ export class BackendGraphWebSocketService {
             message?.metadata?.steerPending === true
               && Array.isArray(message?.metadata?.parentInputWait)
               && message.metadata.parentInputWait.some((wait: ParentInputWaitRecord) => wait.kind === 'agent_inbox'));
-          if (!loopGuardRejected && !inboxSteerPending && !runAbort?.explicitlyStopped) {
+          if (!loopGuardRejected && !parkedForQuotaWait && !inboxSteerPending && !runAbort?.explicitlyStopped) {
             const flushing = this.agentInbox?.flush({ channel: channelId, threadId, agentId })
               .catch(err => console.error('[BackendGraphWS] Failed to flush agent inbox:', err));
             // Flush can await a new dispatch for this thread, which itself
@@ -4643,8 +4703,8 @@ export class BackendGraphWebSocketService {
           // A steer that landed after the agent's last look at the transcript
           // would otherwise sit unread in an idle thread. Run it as a new turn.
           // Skipped when the run was stopped by the user — stop means stop.
-          let leftovers = !loopGuardRejected && state && !runAbort?.signal.aborted ? takePendingSteers(state as any) : [];
-          let completions = !loopGuardRejected && !runAbort?.signal.aborted ? takeAgentCompletions(channelId, threadId) : [];
+          let leftovers = !loopGuardRejected && !parkedForQuotaWait && state && !runAbort?.signal.aborted ? takePendingSteers(state as any) : [];
+          let completions = !loopGuardRejected && !parkedForQuotaWait && !runAbort?.signal.aborted ? takeAgentCompletions(channelId, threadId) : [];
           ({ leftovers, completions } = await this.filterConsumedFollowUpInputs(leftovers, completions));
           if (leftovers.length || completions.length) {
             const completionSteers = leftovers.filter(message => DeferredStallInput.read(message)
@@ -4690,7 +4750,7 @@ export class BackendGraphWebSocketService {
                 if (status === 'accepted' && continuationSend) this.markHumanSendDeliveredLive(channelId, threadId, continuationSend);
               })
               .catch(err => console.error('[BackendGraphWS] Failed to dispatch follow-up steer:', err));
-          } else if (!runAbort?.signal.aborted && (turnConsumedInput || metadata?.source !== 'orchestrator_job_message')) {
+          } else if (!runAbort?.signal.aborted && !parkedForQuotaWait && (turnConsumedInput || metadata?.source !== 'orchestrator_job_message')) {
           // An orchestrator message that arrived while this thread was busy
           // (wakeParkedAgent or dispatchToAgent's own busy-guard declined to
           // dispatch for it) is not a steer and would otherwise be stranded

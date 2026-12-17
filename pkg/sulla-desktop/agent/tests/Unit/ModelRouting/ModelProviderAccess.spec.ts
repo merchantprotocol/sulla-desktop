@@ -11,6 +11,7 @@ const f = vi.hoisted(() => ({
   fault:    {} as Record<string, boolean>,
   cli:      {} as Record<string, boolean>,
   antigravityAuthenticated: false,
+  grokLive: [] as any[],
   get:      vi.fn(),
   set:      vi.fn(),
 }));
@@ -40,7 +41,11 @@ vi.mock('../../../tools/models/shared', () => ({ getCliStatus: async(providerId:
   ...(providerId === 'antigravity' ? { authenticated: f.antigravityAuthenticated } : {}),
 }) }));
 vi.mock('@pkg/main/firstRun/firstRunTrace', () => ({ firstRunTrace: vi.fn() }));
-vi.mock('@pkg/main/firstRun/pendingCredentials', () => ({ hasPendingCredential: () => false }));
+vi.mock('@pkg/main/firstRun/pendingCredentials', () => ({ hasPendingCredential: () => false, getPendingCredential: () => undefined }));
+vi.mock('../../../languagemodels/GrokModelCatalog', () => ({ grokModelCatalog: {
+  list: async() => f.grokLive,
+  clear: vi.fn(),
+} }));
 vi.mock('../../../languagemodels/sharedModelCatalog', () => ({ sharedModelCatalog: {
   getStatus: () => ({ authority: 'shared-model-catalog', state: 'fresh' }),
   listModels: async(provider: string) => provider === 'codex' ? [
@@ -50,6 +55,8 @@ vi.mock('../../../languagemodels/sharedModelCatalog', () => ({ sharedModelCatalo
     { id: 'claude-code', name: 'Auto (Claude picks)', selectionMode: 'auto' },
     { id: 'claude-opus-5-5', name: 'Opus 5.5', supportedReasoningEfforts: ['high'], selectionMode: 'exact' },
     { id: 'opus', name: 'Opus 5.5 (CLI alias)', supportedReasoningEfforts: ['high'], selectionMode: 'alias' },
+  ] : provider === 'grok' ? [
+    { id: 'xai/grok-4.6', name: 'Grok 4.6 (API)', selectionMode: 'exact' },
   ] : [],
 } }));
 
@@ -71,6 +78,7 @@ describe('ModelProviderService access metadata', () => {
     f.fault = {};
     f.cli = { cursor: true };
     f.antigravityAuthenticated = false;
+    f.grokLive = [];
     f.get.mockReset(); f.set.mockReset();
   });
 
@@ -158,5 +166,34 @@ describe('ModelProviderService access metadata', () => {
       { id: 'claude-opus-5-5', name: 'Opus 5.5', efforts: [{ id: 'high' }], selectionMode: 'exact' },
       { id: 'opus', name: 'Opus 5.5 (CLI alias)', efforts: [{ id: 'high' }], selectionMode: 'alias' },
     ]);
+  });
+
+  it('uses live subscription discovery for Grok OAuth with efforts, keeps API-key on shared catalog, and logs discovered summary without secrets', async() => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    try {
+      // API-key lane stays on sharedModelCatalog
+      await expect(getModelProviderService().getModelsForProvider('grok')).resolves.toMatchObject([
+        { id: 'xai/grok-4.6', source: 'shared-model-catalog' },
+      ]);
+
+      // Connected OAuth subscription lane discovers live proxy models + efforts
+      f.accounts.grok = [account('oauth')];
+      f.active.grok = 'oauth';
+      f.grokLive = [
+        { id: 'grok-4.7-build-fast', name: 'Grok 4.7 Build Fast', efforts: [{ id: 'low' }, { id: 'high' }], defaultEffort: 'high' },
+        { id: 'grok-4.6', name: 'Grok 4.6', efforts: [{ id: 'low' }, { id: 'medium' }, { id: 'high' }, { id: 'xhigh' }], defaultEffort: 'high' },
+      ];
+      await expect(getModelProviderService().getModelsForProvider('grok')).resolves.toMatchObject([
+        { id: 'grok-4.7-build-fast', source: 'private-endpoint', efforts: [{ id: 'low' }, { id: 'high' }], defaultEffort: 'high', selectionMode: 'exact' },
+        { id: 'grok-4.6', source: 'private-endpoint', efforts: [{ id: 'low' }, { id: 'medium' }, { id: 'high' }, { id: 'xhigh' }], defaultEffort: 'high', selectionMode: 'exact' },
+        { id: 'grok', name: 'Auto (Grok picks)', source: 'private-endpoint', selectionMode: 'automatic' },
+      ]);
+      const lines = log.mock.calls.flat().join('\n');
+      expect(lines).toContain('[ModelCatalog] provider=grok source=grok-subscription-proxy');
+      expect(lines).toContain('grok-4.6[low,medium,high,xhigh]');
+      expect(lines).not.toMatch(/bearer|token|secret/i);
+    } finally {
+      log.mockRestore();
+    }
   });
 });

@@ -32,6 +32,7 @@ import { ProviderToolActivityReporter } from './ProviderToolActivityReporter';
 import {
   CliFaultError, CliHandoffFailure, isCliFault, isPermanentCliFailure, markSullaInternalFault, recoveryMessages, runWithCliFaultRecovery, terminateCliChild,
 } from './cliFaultRecovery';
+import { CliExitEvidence } from './CliExitEvidence';
 import { legacyProviderFailure, vaultBrokerFailure } from './failures';
 import { systemPromptFromMessages } from './cliSystemPromptFile';
 import { AgentAwarenessPolicy } from '../services/AgentAwarenessPolicy';
@@ -156,6 +157,18 @@ const CLAUDE_PROCESS_ENV = {
   DISABLE_AUTOUPDATER: '1',
   DISABLE_TELEMETRY: '1',
   DISABLE_ERROR_REPORTING: '1',
+} as const;
+
+/**
+ * Extra environment for Claude Code launched in the Sulla VM (guest runtime).
+ * `sulla-runtime exec` runs as root there, and Claude Code refuses
+ * --dangerously-skip-permissions as root ("cannot be used with root/sudo
+ * privileges", exit 1 before any output) unless IS_SANDBOX=1 marks the host
+ * as a sandbox. The VM is that sandbox. Agent containers run as a normal
+ * user and never need it.
+ */
+export const CLAUDE_GUEST_PROCESS_ENV = {
+  IS_SANDBOX: '1',
 } as const;
 
 /** Disable Claude Code's separate background memory-consolidation cycle. */
@@ -379,7 +392,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
     const shq = (s: string) => `'${ s.replace(/'/g, "'\\''") }'`;
 
     const envAssignments: string[] = [];
-    for (const [name, value] of Object.entries(CLAUDE_PROCESS_ENV)) envAssignments.push(`${ name }=${ value }`);
+    for (const [name, value] of Object.entries({ ...CLAUDE_PROCESS_ENV, ...CLAUDE_GUEST_PROCESS_ENV })) envAssignments.push(`${ name }=${ value }`);
     if (p.toolSessionId) envAssignments.push(`SULLA_TOOL_SESSION=${ shq(p.toolSessionId) }`);
     if (p.oauthToken) envAssignments.push(`CLAUDE_CODE_OAUTH_TOKEN=${ shq(p.oauthToken) }`);
     if (p.apiKey) envAssignments.push(`ANTHROPIC_API_KEY=${ shq(p.apiKey) }`);
@@ -1029,18 +1042,25 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     // the in-process MCP server is listening. Lifetime: revoked + config
     // deleted when the process is done (turn end, or end of a background hold).
     let mcpSession: RegisteredSession | null = null;
+    let mcpSessionPersistent = false;
     let mcpConfigPath: string | null = null;
     let mcpConfigFile: ProviderFileRef | null = null;
     if (options.state) {
       try {
         const host = getMCPServerHost();
         if (host.running) {
-          mcpSession = host.registerSession(options.state, PROC_MCP_SESSION_TTL_MS);
+          if (transport.runtime === 'container' && typeof host.acquireContainerSession === 'function') {
+            const acquired = host.acquireContainerSession(options.state, PROC_MCP_SESSION_TTL_MS);
+            mcpSession = acquired.session;
+            mcpSessionPersistent = acquired.persistent;
+          } else {
+            mcpSession = host.registerSession(options.state, PROC_MCP_SESSION_TTL_MS);
+          }
           if (transport.runtime === 'guest') {
             mcpConfigFile = await this.writeMcpConfig(mcpSession, initialTransportContext);
             mcpConfigPath = mcpConfigFile.path;
           }
-          log.log(`[ClaudeCodeService] MCP session minted — config=${ mcpConfigPath ?? '(transport-owned)' } url=${ mcpSession.url }`);
+          log.log(`[ClaudeCodeService] MCP session ${ mcpSessionPersistent ? 'bound' : 'minted' } — config=${ mcpConfigPath ?? '(transport-owned)' } url=${ mcpSession.url }`);
         }
       } catch (err) {
         log.log(`[ClaudeCodeService] MCP session setup failed, continuing without sulla-native tools: ${ (err as Error)?.message ?? err }`);
@@ -1121,10 +1141,12 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       environment: { ...providerConfig?.environment, ...toolConfig?.environment },
     });
 
-    const cleanupMcp = () => {
+    const cleanupMcp = (revokePersistent = false) => {
       for (const ref of attachmentRefs.splice(0)) ref.dispose();
       if (mcpSession) {
-        try { mcpSession.revoke() } catch { /* ignore */ }
+        if (!mcpSessionPersistent || revokePersistent) {
+          try { mcpSession.revoke() } catch { /* ignore */ }
+        }
         mcpSession = null;
       }
       mcpConfigFile?.dispose();
@@ -1133,7 +1155,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     };
 
     if (options.signal?.aborted) {
-      cleanupMcp();
+      cleanupMcp(true);
       releaseLease(authLease);
       systemPromptFile.dispose();
       const error = new Error('Claude Code run aborted');
@@ -1157,7 +1179,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           : {}),
       }), (_process, startedAtMs) => { processSpawnedAt = startedAtMs });
     } catch (error) {
-      cleanupMcp();
+      cleanupMcp(true);
       releaseLease(authLease);
       systemPromptFile.dispose();
       throw handoffFault(error as Error);
@@ -1243,7 +1265,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
                 if (status === 'failed' || status === 'timed_out') log.warn(`[ClaudeCodeService] CLI stall evidence was not persisted before teardown (${ status })`);
               })
               .finally(() => {
-                cleanupMcp();
+                cleanupMcp(true);
                 log.warn(`[ClaudeCodeService] Stall watchdog: no stream activity for ${ Math.round(silentMs / 1000) }s — killing claude (convId=${ convId })`);
                 killSpawn();
                 scheduleForcedSettlement(() => stallRecoveryPolicy.createFault(stallMessage(), liveness.toolsInFlight, unresolvedTool));
@@ -1299,7 +1321,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             proc.on('error', () => { /* late child error after forced teardown */ });
             proc.removeAllListeners('close');
             const persistenceError = await persistSession();
-            cleanupMcp();
+            cleanupMcp(true);
             reject(persistenceError ?? makeError());
           }, async(error) => {
             if (settled) return;
@@ -1309,7 +1331,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             closeSteering();
             options.signal?.removeEventListener('abort', onAbort);
             const persistenceError = await persistSession();
-            cleanupMcp();
+            cleanupMcp(true);
             reject(options.signal?.aborted ? makeError() : (persistenceError ?? error));
           }).catch(() => {});
         };
@@ -1478,7 +1500,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           stopHeartbeat();
           stopStallWatchdog();
           closeSteering();
-          cleanupMcp();
+          cleanupMcp(true);
           killSpawn();
           scheduleForcedSettlement(() => {
             const error = new Error('Claude Code run aborted');
@@ -2131,7 +2153,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           transcriptRecorder.recordExit({ code, signal });
           options.diagnosticRun?.processExited(options.signal?.aborted ? 'cancelled'
             : stalled ? 'timeout'
-              : code === 0 ? 'completed' : code === null ? 'unknown' : 'failed');
+              : code === 0 ? 'completed' : code === null ? 'unknown' : 'failed', CliExitEvidence.from(code, signal, stderrBuffer));
           logRunPhase();
           const awaitingForcedSettlement = !!terminationPromise && (options.signal?.aborted || stalled);
           stopHeartbeat();

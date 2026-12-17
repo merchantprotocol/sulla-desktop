@@ -161,6 +161,26 @@ export class MemoryWriterInboxRepository {
   }
 
   /**
+   * Hand claimed threads back unreviewed because the writer itself is failing
+   * (its model runs fail, whatever the thread), eligible again after delayMs.
+   * Not the thread's failure and not a no-material postpone: the claim's
+   * attempt is given back and postpone_count is untouched, so an outage never
+   * parks a thread (acks it unreviewed) or speeds up its no-material
+   * abandonment. Same generation guard as postpone().
+   */
+  async returnUncounted(batchId: string, threadIds: readonly string[], delayMs: number): Promise<number> {
+    if (!threadIds.length) return 0;
+    const rows = await this.database.query<any>(`UPDATE memory_writer_inbox SET
+        claimed_batch_id = NULL, claimed_by = NULL, claimed_at = NULL, claimed_generation = NULL,
+        attempts       = GREATEST(0, attempts - 1),
+        not_before     = now() + ($3::int * interval '1 millisecond')
+      WHERE claimed_batch_id = $1 AND thread_id = ANY($2::text[]) AND notify_generation = claimed_generation
+      RETURNING thread_id`, [batchId, [...threadIds], Math.max(1, Math.floor(delayMs))]);
+
+    return rows.length;
+  }
+
+  /**
    * Milliseconds until the domain's next unclaimed row that is not eligible
    * yet (still settling or postponed) becomes eligible, by the DB clock; null
    * when there is none. Rows eligible right now are left to the running drain.

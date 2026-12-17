@@ -23,6 +23,7 @@ import GeneralSection from '@pkg/components/settings/sections/GeneralSection.vue
 import HeartbeatSection from '@pkg/components/settings/sections/HeartbeatSection.vue';
 import ModelsSection from '@pkg/components/settings/sections/ModelsSection.vue';
 import PersonalitySection from '@pkg/components/settings/sections/PersonalitySection.vue';
+import RemoteAccessSection from '@pkg/components/settings/sections/RemoteAccessSection.vue';
 import SecuritySection from '@pkg/components/settings/sections/SecuritySection.vue';
 import ThreatProtectionSection from '@pkg/components/settings/sections/ThreatProtectionSection.vue';
 import VoiceSection from '@pkg/components/settings/sections/VoiceSection.vue';
@@ -57,6 +58,7 @@ const SECTIONS: Record<PreferencesSectionId, unknown> = {
   workflows:   WorkflowsSection,
   extensions:  ExtensionsSection,
   account:     AccountSection,
+  remote:      RemoteAccessSection,
   files:       FilesSection,
   security:    SecuritySection,
   threat:      ThreatProtectionSection,
@@ -75,6 +77,7 @@ const KEYWORDS: Record<PreferencesSectionId, string> = {
   workflows:   'workers concurrency',
   extensions:  'permissions hooks integrations use cases activity grants',
   account:     'profile email cloud sign in remote access phone servers master password vault passwords',
+  remote:      'tailscale remote pwa mobile phone qr tabs serve tailnet https',
   files:       'folders sync finder backups exclusions',
   security:    'host access telemetry usage sandbox vault password encryption approvals rules audit',
   threat:      'security threat proxy malware phishing url link injection allowlist safe browsing virustotal fail open reputation traffic log',

@@ -162,6 +162,46 @@ export class QuotaWaitParkingPolicy {
     return this.contextFor(providerId, accountKey, this.gate.check(providerId, accountKey));
   }
 
+  /** Persists the quota-wait marker, notice episode, and blocked agent status on thread metadata. */
+  recordWaitState(state: { metadata?: Record<string, unknown> }, context: QuotaWaitContext): { episode?: string; isNewEpisode: boolean } {
+    const meta = (state.metadata ??= {}) as AgentModelMetadata & {
+      quotaWaitNotice?: { episode?: string; at?: number };
+    };
+    const modelOverride = meta.modelOverride;
+    const agentModel = meta.agent;
+    const now = this.now();
+    meta.quotaWait = {
+      providerId: context.providerId,
+      ...(context.accountRef ? { accountRef: context.accountRef } : {}),
+      untilMs: context.decision.untilMs,
+      reason: context.decision.reason,
+      ...(context.quiet ? { quiet: true } : {}),
+      modelOverride: {
+        ...(typeof modelOverride?.provider === 'string' ? { provider: modelOverride.provider } : {}),
+        ...(typeof modelOverride?.model === 'string' ? { model: modelOverride.model } : {}),
+      },
+      agentModel: {
+        ...(typeof agentModel?.provider === 'string' ? { provider: agentModel.provider } : {}),
+        ...(typeof agentModel?.model === 'string' ? { model: agentModel.model } : {}),
+      },
+    };
+    let episode: string | undefined;
+    let isNewEpisode = false;
+    if (!context.quiet) {
+      const previous = meta.quotaWaitNotice?.episode;
+      episode = this.noticeEpisode(context, previous);
+      isNewEpisode = previous !== episode;
+      meta.quotaWaitNotice = { episode, at: now };
+    }
+    meta.agent = {
+      ...(meta.agent ?? {}),
+      status: 'blocked',
+      blocker_reason: context.statusText,
+      updatedAt: now,
+    } as AgentModelMetadata['agent'] & { updatedAt: number };
+    return { episode, isNewEpisode };
+  }
+
   clearState(state: { metadata?: Record<string, unknown> }): void {
     const meta = (state.metadata ?? {}) as AgentModelMetadata;
     if (!meta.quotaWait) return;

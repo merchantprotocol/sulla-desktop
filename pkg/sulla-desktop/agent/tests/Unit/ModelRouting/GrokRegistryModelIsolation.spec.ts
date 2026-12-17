@@ -29,7 +29,10 @@ vi.mock('../../../services/IntegrationService', () => ({
 }));
 vi.mock('../../../services/ModelProviderService', () => ({
   getModelProviderService: () => ({
-    getModelsForProvider: async() => [{ id: 'grok-4.6' }, { id: 'grok-4.7' }],
+    getModelsForProvider: async() => [
+      { id: 'grok-4.6', efforts: [{ id: 'low' }, { id: 'high' }, { id: 'xhigh' }] },
+      { id: 'grok-4.7', efforts: [{ id: 'low' }, { id: 'high' }] },
+    ],
   }),
 }));
 vi.mock('../../../database/models/SullaSettingsModel', () => ({
@@ -114,5 +117,21 @@ describe('Grok model instance isolation in the LLM registry', () => {
     const registry = new LLMRegistryImpl();
     await expect(registry.getServiceByProvider('grok', 'missing-model')).rejects.toThrow('unavailable in the validated catalog');
     expect(fixture.fetch).not.toHaveBeenCalled();
+  });
+
+  it('isolates Grok instances by effort level and sends reasoning.effort on /responses', async() => {
+    const registry = new LLMRegistryImpl();
+    const defaultEffort = await registry.getServiceByProvider('grok', 'grok-4.6');
+    const xhigh = await registry.getServiceByProvider('grok', 'grok-4.6', 'xhigh');
+    expect(xhigh).not.toBe(defaultEffort);
+    expect(xhigh.getEffort()).toBe('xhigh');
+    expect(defaultEffort.getEffort()).toBeNull();
+
+    await xhigh.chat([{ role: 'user', content: 'Hello' }]);
+    const [, request] = fixture.fetch.mock.calls[0];
+    expect(JSON.parse(String(request.body))).toMatchObject({
+      model: 'grok-4.6',
+      reasoning: { effort: 'xhigh' },
+    });
   });
 });

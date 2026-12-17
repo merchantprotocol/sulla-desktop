@@ -42,6 +42,11 @@ class FakeInbox {
   canDefer(thread: { attempts: number }) { return thread.attempts < 2 }
   canRetryFailure(thread: { attempts: number }) { return thread.attempts < MAX_FAILED_ATTEMPTS }
   async releaseThreads(_batchId: string, threadIds: string[]) { this.handedBack = [...threadIds]; return threadIds }
+  async returnUncounted(_batchId: string, threadIds: string[]) {
+    for (const threadId of threadIds) this.queued.set(threadId, Math.max(0, (this.queued.get(threadId) ?? 1) - 1));
+    this.handedBack = [...this.handedBack, ...threadIds];
+    return threadIds.length;
+  }
   async defer() { return [] }
   async postpone() { return 0 }
   async release() { return 0 }
