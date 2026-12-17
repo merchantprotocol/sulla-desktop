@@ -3,12 +3,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 //
-// Migration 0201 against real Postgres semantics (PGlite): chats damaged by the old reopen bug get their original
+// Migration 0202 against real Postgres semantics (PGlite): chats damaged by the old reopen bug get their original
 // times and order back, safely. All rows are synthetic.
 import { PGlite } from '@electric-sql/pglite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { up } from '@pkg/agent/database/migrations/0201_repair_reopened_chat_message_times_round2';
+import { up } from '@pkg/agent/database/migrations/0202_repair_reopened_chat_message_times_round2';
 
 const T0 = 1_765_000_000_000;
 const m = (n: number) => T0 + n * 600_000; // ten-minute steps, well beyond every drift threshold
@@ -62,7 +62,7 @@ const order = async(conv: string) => (await db.query<{ id: string }>(
 // Story: A chat damaged by the old reopen bug gets its original times back, for every kind of row, in one safe upgrade
 // Asked: 2026-12-15 8:56 PM PT · Source: CHAT-REOPEN-ORDER-BRIEF.md (Break-it: pre-fix corrupted chats repaired safely; R3/R4/R6)
 // Catches: any of the six repair passes leaving a reopen time in place, touching updated_at, or touching a remote-bound chat
-describe('migration 0201: repair reopened chat message times (passes 1-5)', () => {
+describe('migration 0202: repair reopened chat message times (passes 1-5)', () => {
   async function damagedChat() {
     await conversation('c1');
     await db.query(`INSERT INTO human_decisions (id, record) VALUES ('q1', $1::jsonb)`, [JSON.stringify({ createdAt: m(1) })]);
@@ -136,7 +136,7 @@ describe('migration 0201: repair reopened chat message times (passes 1-5)', () =
 // Story: A card that the old bug dumped at the bottom of the chat goes back between the right messages
 // Asked: 2026-12-15 8:56 PM PT · Source: CHAT-REOPEN-ORDER-BRIEF.md (R4, Break-it: pre-fix corrupted chats)
 // Catches: a repaired card keeping its tail position, a legitimate chat being reshuffled by one odd time, or a clock spike reordering most of a chat
-describe('migration 0201: pass 6 position re-seating', () => {
+describe('migration 0202: pass 6 position re-seating', () => {
   it('moves a repaired card from the tail back to its place in the timeline', async() => {
     await conversation('c2');
     await db.query(`INSERT INTO human_decisions (id, record) VALUES ('q2', $1::jsonb)`, [JSON.stringify({ createdAt: m(2) })]);

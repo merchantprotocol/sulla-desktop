@@ -17,7 +17,7 @@ import { InlineBrowserCardExpansionState, InlineBrowserTranscriptProjection } fr
 import { asMessageId } from '@pkg/pages/chat/types/chat';
 import { ChatPaneReferenceHydrator } from '@pkg/shared/chatPaneReference';
 import { LiveThreadStateMerge } from '@pkg/shared/LiveThreadStateMerge';
-import { MessageTimestampPolicy } from '@pkg/shared/MessageTimestampPolicy';
+import { MessageTimestampPolicy, type TimestampedMessageLike } from '@pkg/shared/MessageTimestampPolicy';
 
 const T0 = 1_765_000_000_000; // the original conversation
 const REOPEN = T0 + 6 * 3_600_000; // the moment the chat was reopened
@@ -293,7 +293,7 @@ describe('message timestamp policy', () => {
     expect(policy.keepDurableCreatedAt({ createdAt: REOPEN }, { createdAt: T0 }).createdAt).toBe(T0);
     expect(policy.keepDurableCreatedAt({ createdAt: 0 }, { createdAt: T0 }).createdAt).toBe(T0);
     expect(policy.keepDurableCreatedAt({ createdAt: Number.NaN }, { createdAt: T0 }).createdAt).toBe(T0);
-    expect(policy.keepDurableCreatedAt({}, { createdAt: T0 }).createdAt).toBe(T0);
+    expect(policy.keepDurableCreatedAt<TimestampedMessageLike>({}, { createdAt: T0 }).createdAt).toBe(T0);
     expect(policy.keepDurableCreatedAt({ createdAt: T0 }, { createdAt: REOPEN }).createdAt).toBe(T0);
   });
 

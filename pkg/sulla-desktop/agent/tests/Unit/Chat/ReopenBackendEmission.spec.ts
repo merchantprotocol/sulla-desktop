@@ -20,8 +20,11 @@ const T0 = 1_765_000_000_000;
 const REOPEN = T0 + 6 * 3_600_000;
 
 describe('user messages projected from stored history keep the time they were sent (BackendMessageProjector)', () => {
-  const project = (projector: BackendMessageProjector, message: Record<string, unknown>) =>
-    projector.project({ role: 'user', content: 'hello', ...message } as any, { graphRunning: false }).message as any;
+  const project = (projector: BackendMessageProjector, message: Record<string, unknown>) => {
+    const projected = projector.project({ role: 'user', content: 'hello', ...message } as any, { graphRunning: false });
+    if (!projected.handled) throw new Error('Expected user message projection to be handled');
+    return projected.message as any;
+  };
 
   // Story: Jonathon's message shows the time he sent it after reopen, never a blank time or the reopen time
   // Asked: 2026-12-15 8:56 PM PT · Source: CHAT-REOPEN-ORDER-BRIEF.md (R3)
