@@ -15,37 +15,17 @@ export class AgentContainerStartAdmission {
   constructor(private readonly admission: ReturnType<typeof getWakeAdmission>) {}
 
   /**
-   * Wait for a fresh memory-ready observation without reserving a launch slot.
-   * A human launch counts as proof of full wake, so a dark-wake hold never parks it.
+   * Wait until the Mac is awake, without reserving a launch slot. A human launch
+   * counts as proof of full wake, so a dark-wake hold never parks it.
    */
-  async waitForMemoryReadiness(
-    signal?: AbortSignal,
-    onMemoryWaitChange?: (waiting: boolean) => void,
-    launch?: { kind: AgentContainerLaunchKind; state: BaseThreadState },
-  ): Promise<void> {
-    const humanLaunch = launch !== undefined && this.priority(launch.kind, launch.state) === 'human';
-    let waitingForMemory = false;
-    const setWaitingForMemory = (waiting: boolean) => {
-      if (waitingForMemory === waiting) return;
-      waitingForMemory = waiting;
-      try { onMemoryWaitChange?.(waiting) } catch { /* Progress reporting must not affect launch admission. */ }
-    };
-
-    try {
-      for (;;) {
-        if (signal?.aborted) throw this.abortError();
-        // Re-offered every check: the admission releases only a long-stuck dark-wake hold.
-        if (humanLaunch) this.admission.onHumanWakeEvidence();
-        const readiness = await this.readiness(signal);
-        if (signal?.aborted) throw this.abortError();
-        // Readiness also reports power states. Only label the memory-specific
-        // wait; suspended/dark-wake and admission-rate waits have other causes.
-        setWaitingForMemory(!readiness.ready && readiness.waitingFor === 'memory');
-        if (readiness.ready) return;
-        await this.waitBeforeReadinessCheck(signal);
-      }
-    } finally {
-      setWaitingForMemory(false);
+  async waitUntilAwake(signal: AbortSignal | undefined, launch: { kind: AgentContainerLaunchKind; state: BaseThreadState }): Promise<void> {
+    const humanLaunch = this.priority(launch.kind, launch.state) === 'human';
+    for (;;) {
+      if (signal?.aborted) throw this.abortError();
+      // Re-offered every check: the admission releases only a long-stuck dark-wake hold.
+      if (humanLaunch) this.admission.onHumanWakeEvidence();
+      if (this.admission.readiness().ready) return;
+      await this.waitBeforeReadinessCheck(signal);
     }
   }
 
@@ -140,22 +120,6 @@ export class AgentContainerStartAdmission {
       : undefined;
   }
 
-  private async readiness(signal?: AbortSignal): Promise<Awaited<ReturnType<ReturnType<typeof getWakeAdmission>['readiness']>>> {
-    if (!signal) return await this.admission.readiness();
-    if (signal.aborted) throw this.abortError();
-    return await new Promise<Awaited<ReturnType<ReturnType<typeof getWakeAdmission>['readiness']>>>((resolve, reject) => {
-      const onAbort = () => {
-        signal.removeEventListener('abort', onAbort);
-        reject(this.abortError());
-      };
-      signal.addEventListener('abort', onAbort, { once: true });
-      if (signal.aborted) onAbort();
-      void this.admission.readiness().then(resolve, reject).finally(() => {
-        signal.removeEventListener('abort', onAbort);
-      });
-    });
-  }
-
   private waitBeforeReadinessCheck(signal?: AbortSignal): Promise<void> {
     if (signal?.aborted) return Promise.reject(this.abortError());
     return new Promise((resolve, reject) => {
@@ -173,7 +137,7 @@ export class AgentContainerStartAdmission {
   }
 
   private abortError(): Error {
-    const error = new Error('Agent container startup was aborted while waiting for memory readiness.');
+    const error = new Error('Agent container startup was aborted while waiting for the Mac to wake.');
     error.name = 'AbortError';
     return error;
   }

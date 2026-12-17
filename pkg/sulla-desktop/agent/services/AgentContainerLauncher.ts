@@ -38,7 +38,6 @@ import {
   type GuestRuntimeIdentity,
 } from './GuestRuntimeTransport';
 import { getIntegrationService } from './IntegrationService';
-import { getWebSocketClientService } from './WebSocketClientService';
 import { AgentPersistenceKey, AgentWorkspaceGitStateRecorder, type AgentWorkspaceGitStateSummary, type AgentWorkspaceGitStateTarget } from './AgentWorkspaceGitStateRecorder';
 import { GuestAtomicFileWriter, GuestDockerContainerExec, GuestWorkspaceLaunchLease } from './AgentWorkspaceGitStateGuestPorts';
 import { GuestCommandRunner } from './GuestCommandRunner';
@@ -59,7 +58,7 @@ import { ANTIGRAVITY_CONTAINER_BIN_DIR, ANTIGRAVITY_CONTAINER_GEMINI_DIR } from 
 import { ContainerLifecycleLostError, isContainerLifecycleLost } from '../languagemodels/cliFaultRecovery';
 import { providerSessionStore } from '../languagemodels/providerSessionStore';
 import { ProviderBridgeLeasePool } from './ProviderBridgeLeasePool';
-import { waitForDiskFloor } from './AgentLaunchDiskFloor';
+import { AgentLaunchDiskPressureNotice } from './AgentLaunchDiskPressureNotice';
 import { claudeCredentialResolver } from '../languagemodels/credentials/ClaudeCredentialResolver';
 import { vaultBrokerFailure } from '../languagemodels/failures';
 import { assertWorkerSubscription } from '../languagemodels/workerSubscriptionGuard';
@@ -171,52 +170,6 @@ export class AgentLaunchError extends Error {
   }
 }
 
-type AgentContainerMemoryWaitMessage = {
-  type: 'assistant_message';
-  data: {
-    content: string;
-    role: 'assistant';
-    kind: 'thinking' | 'thinking_complete';
-    thread_id: string;
-    timestamp: number;
-    reportingActivity?: 'status';
-  };
-};
-
-interface AgentContainerMemoryWaitBus {
-  send(channel: string, message: unknown): Promise<unknown>;
-}
-
-/** Reuses the launcher's existing typed thinking event for memory-only wait status. */
-class AgentContainerMemoryWaitNotice {
-  private isWaiting = false;
-
-  constructor(private readonly state: BaseThreadState, private readonly bus: AgentContainerMemoryWaitBus) {}
-
-  setWaiting(waiting: boolean): void {
-    if (this.isWaiting === waiting) return;
-    this.isWaiting = waiting;
-
-    const metadata = this.state.metadata as Record<string, unknown>;
-    const channel = (typeof metadata.parentWsChannel === 'string' && metadata.parentWsChannel) || metadata.wsChannel;
-    const threadId = (typeof metadata.parentConversationId === 'string' && metadata.parentConversationId) || metadata.threadId;
-    if (typeof channel !== 'string' || !channel || typeof threadId !== 'string' || !threadId) return;
-
-    const message: AgentContainerMemoryWaitMessage = {
-      type: 'assistant_message',
-      data: {
-        content: waiting ? 'Waiting for memory' : '',
-        role: 'assistant',
-        kind: waiting ? 'thinking' : 'thinking_complete',
-        thread_id: threadId,
-        timestamp: Date.now(),
-        ...(waiting ? { reportingActivity: 'status' } : {}),
-      },
-    };
-    void this.bus.send(channel, message).catch(() => {});
-  }
-}
-
 export async function toolsServiceHealthy(): Promise<boolean> {
   return await fetch(`${ loopbackOrigin('http', 30123) }/healthz`, { signal: AbortSignal.timeout(1_000) })
     .then(response => response.ok).catch(() => false);
@@ -311,6 +264,15 @@ const HOST_RELAY_VERSION_LABEL = 'com.sulla.host-relay.version';
 // The Mac's loopback as seen from containers on the Sulla runtime.
 const SULLA_RUNTIME_HOST_GATEWAY = '192.168.5.2';
 const cleanupOwner = new AgentContainerCleanupOwner(message => log.error(`[AgentContainer] ${ message }`));
+// Low disk never holds a launch: warn once per launch and nudge the existing retention pass.
+const launchDiskPressureNotice = new AgentLaunchDiskPressureNotice({
+  execGuest:   (args, signal) => guestExec(args, undefined, signal).then(result => result.stdout),
+  warn:        message => log.warn(`[AgentContainer] ${ message }`),
+  kickCleanup: async() => {
+    const { vmStorageRetentionService } = await import('@pkg/main/vmStorageRetention/VmStorageRetentionService');
+    return vmStorageRetentionService.runNow({ dryRun: false });
+  },
+});
 
 export interface AgentContainerRun {
   jobId:          string;
@@ -1456,8 +1418,7 @@ class LaunchWakeFlowFactory {
 export async function createAgentContainerLifecycle(run: AgentContainerLifecycleRun): Promise<AgentContainerLifecycle> {
   const launchSignal = run.signal ?? run.state.metadata.options?.abort?.signal;
   const startAdmission = new AgentContainerStartAdmission(getWakeAdmission());
-  const memoryWaitNotice = new AgentContainerMemoryWaitNotice(run.state, getWebSocketClientService());
-  await startAdmission.waitForMemoryReadiness(launchSignal, waiting => memoryWaitNotice.setWaiting(waiting), { kind: run.kind, state: run.state });
+  await startAdmission.waitUntilAwake(launchSignal, { kind: run.kind, state: run.state });
   const cliSettings = providerCliContainerSettings(run.providerCliSnapshot);
   const { image, version } = await ensureAgentImage().catch((error) => {
     throw new AgentLaunchError('Sulla is still loading its assistant', true, (error as Error)?.message ?? String(error));
@@ -1467,9 +1428,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     throw new AgentLaunchError('Sulla is still starting its tools', true, (error as Error)?.message ?? String(error));
   });
   log.info('[AgentContainer] Host relay ready');
-  await waitForDiskFloor(launchSignal, message => log.warn(`[AgentContainer] ${ message }`), {
-    execGuest: (args, signal) => guestExec(args, undefined, signal).then(result => result.stdout),
-  });
+  launchDiskPressureNotice.notice();
   if (launchSignal?.aborted) {
     const error = new Error('Agent container lifecycle was aborted before provisioning');
     error.name = 'AbortError';

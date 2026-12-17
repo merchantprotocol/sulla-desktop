@@ -8,7 +8,7 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 
 import { BaseLanguageModel, type ChatMessage, type NormalizedResponse, type StreamCallbacks, FinishReason, usageTokenTotal } from './BaseLanguageModel';
-import { ModelCliMemoryWaitActivity, ModelCliStartAdmission } from './ModelCliStartAdmission';
+import { ModelCliStartAdmission } from './ModelCliStartAdmission';
 import { VM_EXEC_ROUTE } from '../prompts/vmExecutionRoute';
 import {
   getProviderExecutionTransport,
@@ -1029,18 +1029,25 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     // the in-process MCP server is listening. Lifetime: revoked + config
     // deleted when the process is done (turn end, or end of a background hold).
     let mcpSession: RegisteredSession | null = null;
+    let mcpSessionPersistent = false;
     let mcpConfigPath: string | null = null;
     let mcpConfigFile: ProviderFileRef | null = null;
     if (options.state) {
       try {
         const host = getMCPServerHost();
         if (host.running) {
-          mcpSession = host.registerSession(options.state, PROC_MCP_SESSION_TTL_MS);
+          if (transport.runtime === 'container' && typeof host.acquireContainerSession === 'function') {
+            const acquired = host.acquireContainerSession(options.state, PROC_MCP_SESSION_TTL_MS);
+            mcpSession = acquired.session;
+            mcpSessionPersistent = acquired.persistent;
+          } else {
+            mcpSession = host.registerSession(options.state, PROC_MCP_SESSION_TTL_MS);
+          }
           if (transport.runtime === 'guest') {
             mcpConfigFile = await this.writeMcpConfig(mcpSession, initialTransportContext);
             mcpConfigPath = mcpConfigFile.path;
           }
-          log.log(`[ClaudeCodeService] MCP session minted — config=${ mcpConfigPath ?? '(transport-owned)' } url=${ mcpSession.url }`);
+          log.log(`[ClaudeCodeService] MCP session ${ mcpSessionPersistent ? 'bound' : 'minted' } — config=${ mcpConfigPath ?? '(transport-owned)' } url=${ mcpSession.url }`);
         }
       } catch (err) {
         log.log(`[ClaudeCodeService] MCP session setup failed, continuing without sulla-native tools: ${ (err as Error)?.message ?? err }`);
@@ -1121,10 +1128,12 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       environment: { ...providerConfig?.environment, ...toolConfig?.environment },
     });
 
-    const cleanupMcp = () => {
+    const cleanupMcp = (revokePersistent = false) => {
       for (const ref of attachmentRefs.splice(0)) ref.dispose();
       if (mcpSession) {
-        try { mcpSession.revoke() } catch { /* ignore */ }
+        if (!mcpSessionPersistent || revokePersistent) {
+          try { mcpSession.revoke() } catch { /* ignore */ }
+        }
         mcpSession = null;
       }
       mcpConfigFile?.dispose();
@@ -1133,7 +1142,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     };
 
     if (options.signal?.aborted) {
-      cleanupMcp();
+      cleanupMcp(true);
       releaseLease(authLease);
       systemPromptFile.dispose();
       const error = new Error('Claude Code run aborted');
@@ -1155,9 +1164,9 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             guestCommand: { executable: runtimePath, args, env: { ...process.env, TERM: 'dumb' } },
           }
           : {}),
-      }), (_process, startedAtMs) => { processSpawnedAt = startedAtMs }, new ModelCliMemoryWaitActivity(callbacks.onActivity).onMemoryWaitChange);
+      }), (_process, startedAtMs) => { processSpawnedAt = startedAtMs });
     } catch (error) {
-      cleanupMcp();
+      cleanupMcp(true);
       releaseLease(authLease);
       systemPromptFile.dispose();
       throw handoffFault(error as Error);
@@ -1243,7 +1252,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
                 if (status === 'failed' || status === 'timed_out') log.warn(`[ClaudeCodeService] CLI stall evidence was not persisted before teardown (${ status })`);
               })
               .finally(() => {
-                cleanupMcp();
+                cleanupMcp(true);
                 log.warn(`[ClaudeCodeService] Stall watchdog: no stream activity for ${ Math.round(silentMs / 1000) }s — killing claude (convId=${ convId })`);
                 killSpawn();
                 scheduleForcedSettlement(() => stallRecoveryPolicy.createFault(stallMessage(), liveness.toolsInFlight, unresolvedTool));
@@ -1299,7 +1308,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             proc.on('error', () => { /* late child error after forced teardown */ });
             proc.removeAllListeners('close');
             const persistenceError = await persistSession();
-            cleanupMcp();
+            cleanupMcp(true);
             reject(persistenceError ?? makeError());
           }, async(error) => {
             if (settled) return;
@@ -1309,7 +1318,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             closeSteering();
             options.signal?.removeEventListener('abort', onAbort);
             const persistenceError = await persistSession();
-            cleanupMcp();
+            cleanupMcp(true);
             reject(options.signal?.aborted ? makeError() : (persistenceError ?? error));
           }).catch(() => {});
         };
@@ -1478,7 +1487,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           stopHeartbeat();
           stopStallWatchdog();
           closeSteering();
-          cleanupMcp();
+          cleanupMcp(true);
           killSpawn();
           scheduleForcedSettlement(() => {
             const error = new Error('Claude Code run aborted');

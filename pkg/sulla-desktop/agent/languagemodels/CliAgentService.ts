@@ -15,7 +15,7 @@ import {
   type ProviderName,
 } from './ProviderExecutionTransport';
 import { BaseLanguageModel, type ChatMessage, type NormalizedResponse, type StreamCallbacks, FinishReason, usageTokenTotal } from './BaseLanguageModel';
-import { ModelCliMemoryWaitActivity, ModelCliStartAdmission } from './ModelCliStartAdmission';
+import { ModelCliStartAdmission } from './ModelCliStartAdmission';
 import { buildRemoteKillCommand, buildRemotePidRecordCommand, newRemotePidFile } from './claudeLaunchCommand';
 import { CliFaultError, isPermanentCliFailure, recoveryMessages, runWithCliFaultRecovery, terminateCliChild, waitForKillHelper } from './cliFaultRecovery';
 import { ConversationLoggerModelCliLifecycleTraceWriter, ModelCliErrorDiagnostics, type ModelCliDiagnosticRun, type ModelCliId, type ModelCliProviderEvidence } from './ModelCliErrorDiagnostics';
@@ -359,11 +359,18 @@ export class CliAgentService extends BaseLanguageModel {
     try { await providerSessionStore.delete(`${ this.spec.id }_session:${ conversationId }`) } catch { /* non-fatal */ }
   }
 
-  private registerMcpSession(state?: BaseThreadState): RegisteredSession | null {
+  private acquireMcpSession(
+    state?: BaseThreadState,
+    useContainerTransport = false,
+  ): { session: RegisteredSession; persistent: boolean; reused: boolean } | null {
     if (!state) return null;
     try {
       const host = getMCPServerHost();
-      return host.running ? host.registerSession(state, MCP_SESSION_TTL_MS) : null;
+      if (!host.running) return null;
+      if (useContainerTransport && typeof host.acquireContainerSession === 'function') {
+        return host.acquireContainerSession(state, MCP_SESSION_TTL_MS);
+      }
+      return { session: host.registerSession(state, MCP_SESSION_TTL_MS), persistent: false, reused: false };
     } catch (err) {
       log.warn(`[${ this.spec.name }] MCP session unavailable: ${ (err as Error)?.message ?? err }`);
       return null;
@@ -407,9 +414,14 @@ export class CliAgentService extends BaseLanguageModel {
       const { InfrastructureFailure } = await import('./providerRecovery');
       throw new InfrastructureFailure(`${ this.spec.name } cannot send this turn within its input limit. Shorten the latest message or start a new chat with less context.`);
     }
-    const mcpSession = this.spec.buildEnv || this.spec.writeMcpConfig || this.spec.createToolProtocol ? this.registerMcpSession(options.state) : null;
     const transport = this.spec.containerProvider && this.spec.containerBinary ? getProviderExecutionTransport() : null;
     const useContainerTransport = transport?.runtime === 'container';
+    const acquiredMcp = this.spec.buildEnv || this.spec.writeMcpConfig || this.spec.createToolProtocol
+      ? this.acquireMcpSession(options.state, useContainerTransport)
+      : null;
+    const mcpSession = acquiredMcp?.session ?? null;
+    const mcpSessionPersistent = acquiredMcp?.persistent ?? false;
+    const mcpSessionReused = acquiredMcp?.reused ?? false;
     const context: CliAgentRunContext = {
       existingSession,
       mcpSession,
@@ -423,7 +435,12 @@ export class CliAgentService extends BaseLanguageModel {
     const spawnPriority = options.state?.metadata?.isSubAgent === false && messages.at(-1)?.metadata?.source === 'user'
       ? 'human' : 'automatic';
     const pidFile = newRemotePidFile(`sulla-${ this.spec.id }`);
+    let cliLeasePrepared = !mcpSession?.prepareCliLease;
     try {
+      if (mcpSession?.prepareCliLease) {
+        await mcpSession.prepareCliLease();
+        cliLeasePrepared = true;
+      }
       if (useContainerTransport && transport && this.spec.containerProvider && this.spec.containerBinary) {
         transportContext = await transport.context({
           provider:          this.spec.containerProvider,
@@ -459,7 +476,7 @@ export class CliAgentService extends BaseLanguageModel {
         }), () => {
           options.diagnosticRun?.runtimeExecStarted();
           try { callbacks.onModelRequestStart?.() } catch { /* renderer unavailable */ }
-        }, new ModelCliMemoryWaitActivity(callbacks.onActivity).onMemoryWaitChange);
+        });
       } else {
         if (mcpSession && this.spec.writeMcpConfig) {
           mcpConfigPath = this.spec.writeMcpConfig(mcpSession);
@@ -483,10 +500,12 @@ export class CliAgentService extends BaseLanguageModel {
         }), () => {
           options.diagnosticRun?.runtimeExecStarted();
           try { callbacks.onModelRequestStart?.() } catch { /* renderer unavailable */ }
-        }, new ModelCliMemoryWaitActivity(callbacks.onActivity).onMemoryWaitChange);
+        });
       }
     } catch (error) {
-      try { mcpSession?.revoke() } catch { /* already revoked */ }
+      if (!mcpSessionPersistent || !mcpSessionReused || !cliLeasePrepared) {
+        try { mcpSession?.revoke() } catch { /* already revoked */ }
+      }
       if (mcpConfigPath) {
         try {
           const stat = fs.statSync(mcpConfigPath);
@@ -519,8 +538,10 @@ export class CliAgentService extends BaseLanguageModel {
       let protocol: CliTurnProtocol | undefined;
       const safeToReplay = () => !protocol?.mayHaveExecutedWork?.() && liveness.toolsInFlight === 0 && !unresolvedTool && !(this.spec.avoidReplayAfterTools && (sawToolExecution || text));
 
-      const cleanup = (handBackSteers = true) => {
-        try { mcpSession?.revoke() } catch { /* already revoked */ }
+      const cleanup = (handBackSteers = true, revokePersistent = false) => {
+        if (!mcpSessionPersistent || revokePersistent) {
+          try { mcpSession?.revoke() } catch { /* already revoked */ }
+        }
         if (mcpConfigPath) {
           try {
             const stat = fs.statSync(mcpConfigPath);

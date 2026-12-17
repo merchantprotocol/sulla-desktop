@@ -8,7 +8,10 @@ import type { MemoryDomain } from '../../memory/writerInbox/MemoryDomainCatalog'
 export interface ClaimedInboxThread {
   threadId: string;
   notifyCount: number;
+  /** Claims that counted against the failure budget (a no-material postpone gives its claim back). */
   attempts: number;
+  /** Times the thread was postponed for having no readable material since its last notify. */
+  postponeCount: number;
   firstNotifiedAt: Date;
   lastNotifiedAt: Date;
 }
@@ -50,7 +53,8 @@ export class MemoryWriterInboxRepository {
         last_notified_at  = now(),
         notify_count      = memory_writer_inbox.notify_count + 1,
         notify_generation = memory_writer_inbox.notify_generation + 1,
-        not_before        = NULL`, [[...domains], threadId]);
+        not_before        = NULL,
+        postpone_count    = 0`, [[...domains], threadId]);
   }
 
   /**
@@ -73,13 +77,14 @@ export class MemoryWriterInboxRepository {
         ORDER BY first_notified_at
         FOR UPDATE SKIP LOCKED
       )
-      RETURNING inbox.thread_id, inbox.notify_count, inbox.attempts, inbox.first_notified_at, inbox.last_notified_at`,
+      RETURNING inbox.thread_id, inbox.notify_count, inbox.attempts, inbox.postpone_count, inbox.first_notified_at, inbox.last_notified_at`,
     [domain, batchId, ownerId, Math.max(0, Math.floor(settleMs))]);
 
     return rows.map(row => ({
       threadId:        String(row.thread_id),
       notifyCount:     Number(row.notify_count),
       attempts:        Number(row.attempts),
+      postponeCount:   Number(row.postpone_count ?? 0),
       firstNotifiedAt: new Date(row.first_notified_at),
       lastNotifiedAt:  new Date(row.last_notified_at),
     }));
@@ -132,6 +137,48 @@ export class MemoryWriterInboxRepository {
     return this.releaseBatchRows(batchId, threadIds, 0, false);
   }
 
+  /**
+   * Hand claimed threads back, eligible again only after delayMs, whatever
+   * their attempts (a thread with no readable material yet is never acked).
+   * A postpone is not a failure: the claim's attempt is given back and
+   * postpone_count grows instead (the caller's backoff reads it), so a later
+   * transient failure still gets the full retry budget. Only rows whose
+   * generation did not move while claimed are delayed; a row re-notified
+   * mid-batch stays claimed so ack() requeues it with no delay. A new turn on
+   * the thread clears the delay and the count (notify).
+   */
+  async postpone(batchId: string, threadIds: readonly string[], delayMs: number): Promise<number> {
+    if (!threadIds.length) return 0;
+    const rows = await this.database.query<any>(`UPDATE memory_writer_inbox SET
+        claimed_batch_id = NULL, claimed_by = NULL, claimed_at = NULL, claimed_generation = NULL,
+        attempts       = GREATEST(0, attempts - 1),
+        postpone_count = postpone_count + 1,
+        not_before     = now() + ($3::int * interval '1 millisecond')
+      WHERE claimed_batch_id = $1 AND thread_id = ANY($2::text[]) AND notify_generation = claimed_generation
+      RETURNING thread_id`, [batchId, [...threadIds], Math.max(1, Math.floor(delayMs))]);
+
+    return rows.length;
+  }
+
+  /**
+   * Milliseconds until the domain's next unclaimed row that is not eligible
+   * yet (still settling or postponed) becomes eligible, by the DB clock; null
+   * when there is none. Rows eligible right now are left to the running drain.
+   */
+  async nextEligibleInMs(domain: MemoryDomain, settleMs: number): Promise<number | null> {
+    const rows = await this.database.query<any>(`SELECT
+        (EXTRACT(EPOCH FROM (min(due) - now())) * 1000)::bigint AS next_eligible_in_ms
+      FROM (
+        SELECT GREATEST(last_notified_at + ($2::int * interval '1 millisecond'), COALESCE(not_before, last_notified_at)) AS due
+          FROM memory_writer_inbox
+         WHERE domain = $1 AND claimed_batch_id IS NULL
+      ) pending
+      WHERE due > now()`, [domain, Math.max(0, Math.floor(settleMs))]);
+    const value = rows[0]?.next_eligible_in_ms;
+
+    return value == null ? null : Math.max(0, Number(value));
+  }
+
   /** Release claims left by another process (crash/restart) and claims older than the lease. */
   async reclaimStale(currentOwnerId: string, leaseMs: number): Promise<{ domain: MemoryDomain; threadId: string }[]> {
     const rows = await this.database.query<any>(`UPDATE memory_writer_inbox SET
@@ -170,6 +217,7 @@ export class MemoryWriterInboxRepository {
     const rows = await this.database.query<any>(`UPDATE memory_writer_inbox SET
         claimed_batch_id = NULL, claimed_by = NULL, claimed_at = NULL, claimed_generation = NULL,
         attempts = CASE WHEN $4::boolean THEN 0 ELSE attempts END,
+        postpone_count = CASE WHEN $4::boolean THEN 0 ELSE postpone_count END,
         not_before = CASE WHEN $3::int > 0 THEN now() + ($3::int * interval '1 millisecond') ELSE not_before END
       WHERE claimed_batch_id = $1 AND ($2::text[] IS NULL OR thread_id = ANY($2::text[]))
       RETURNING thread_id`, [batchId, threadIds ? [...threadIds] : null, Math.max(0, Math.floor(delayMs)), resetAttempts]);

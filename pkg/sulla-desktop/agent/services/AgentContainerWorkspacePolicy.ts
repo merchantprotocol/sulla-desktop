@@ -17,7 +17,7 @@ import { ensureGuestRuntimeDirectory, GUEST_PROVIDER_FILES_ROOT, GUEST_RUNTIME_R
 
 export interface AgentContainerMountDescriptor {
   sourceClass: 'files-anchor' | 'agent-secret' | 'provider-input' | 'memory-seed' | 'git-cache' |
-    'threat-proxy-ca' | 'provider-cli' | 'antigravity-cli' | 'docker-runtime-metadata' | 'container-tmpfs';
+    'threat-proxy-ca' | 'provider-cli' | 'antigravity-cli' | 'custom-bind' | 'docker-runtime-metadata' | 'container-tmpfs';
   target: string;
   mode: string;
   access: 'read-only' | 'read-write' | 'container-local';
@@ -109,7 +109,6 @@ export class AgentContainerWorkspacePolicy {
     return binds.map(bind => {
       const parsed = this.parseBind(bind);
       const descriptor = this.describeBind(parsed);
-      if (!descriptor) throw new AgentContainerMountCompatibilityError(parsed.target, 'unapproved source, target, or access mode');
       if (targets.has(parsed.target)) throw new AgentContainerMountCompatibilityError(parsed.target, 'duplicate explicit target');
       targets.add(parsed.target);
       return descriptor;
@@ -187,7 +186,6 @@ export class AgentContainerWorkspacePolicy {
 
       const mode = this.inspectedBindMode(mount);
       const descriptor = this.describeBind({ source: mount.Source, target, mode });
-      if (!descriptor) throw new AgentContainerMountCompatibilityError(target, 'unapproved effective bind');
       if (descriptor.access === 'read-write' ? mount.RW !== true : mount.RW !== false) {
         throw new AgentContainerMountCompatibilityError(target, 'effective access mode does not match the mount policy');
       }
@@ -231,14 +229,18 @@ export class AgentContainerWorkspacePolicy {
   }
 
   private parseBind(bind: string): ParsedBind {
-    const [source = '', target = '', mode = '', ...extra] = bind.split(':');
-    if (!source || !target || !mode || extra.length || !path.posix.isAbsolute(source) || !path.posix.isAbsolute(target)) {
+    const parts = bind.split(':');
+    if (parts.length < 2 || parts.length > 3) {
+      throw new AgentContainerMountCompatibilityError(parts[1] ?? '', 'malformed explicit bind');
+    }
+    const [source = '', target = '', mode = 'rw'] = parts;
+    if (!source || !target || !mode || !path.posix.isAbsolute(source) || !path.posix.isAbsolute(target)) {
       throw new AgentContainerMountCompatibilityError(target, 'malformed explicit bind');
     }
     return { source, target, mode };
   }
 
-  private describeBind(bind: ParsedBind): AgentContainerMountDescriptor | undefined {
+  private describeBind(bind: ParsedBind): AgentContainerMountDescriptor {
     const { source, target, mode } = bind;
     const descriptor = (sourceClass: AgentContainerMountDescriptor['sourceClass'], access: AgentContainerMountDescriptor['access'], lifecycle: string) =>
       ({ sourceClass, target, mode, access, lifecycle });
@@ -247,36 +249,38 @@ export class AgentContainerWorkspacePolicy {
       mode === SULLA_FILES_GUEST_CONTAINER_BIND.split(':')[2]) {
       return descriptor('files-anchor', 'read-write', 'Files propagation anchor; agent-lifecycle binding');
     }
-    if (mode !== 'ro') return undefined;
-    if (target === '/run/secrets/sulla-agent' && /^\/dev\/shm\/sulla-agent-secrets\/[A-Za-z0-9_.-]+$/.test(source)) {
-      return descriptor('agent-secret', 'read-only', 'per-agent tmpfs secret lease; revoked at lifecycle end');
+    if (mode === 'ro') {
+      if (target === '/run/secrets/sulla-agent' && /^\/dev\/shm\/sulla-agent-secrets\/[A-Za-z0-9_.-]+$/.test(source)) {
+        return descriptor('agent-secret', 'read-only', 'per-agent tmpfs secret lease; revoked at lifecycle end');
+      }
+      if (target === CONTAINER_PROVIDER_FILES_PATH &&
+        new RegExp(`^${ GUEST_PROVIDER_FILES_ROOT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') }/container-[A-Za-z0-9]{8,}$`).test(source)) {
+        return descriptor('provider-input', 'read-only', 'per-container provider files; disposed at lifecycle end');
+      }
+      if (target === '/opt/sulla-memory-seed' &&
+        new RegExp(`^${ GUEST_RUNTIME_ROOT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') }/memory-seed/memory-seed-[a-f0-9]{64}$`).test(source)) {
+        return descriptor('memory-seed', 'read-only', 'content-addressed app fixture; shared until storage retention');
+      }
+      if (source === VM_GIT_CACHE_ROOT && target === CONTAINER_GIT_CACHE_ROOT) {
+        return descriptor('git-cache', 'read-only', 'shared app-managed Git cache');
+      }
+      if (source === THREAT_PROXY_PUBLIC_DIR && target === AGENT_CA_MOUNT) {
+        return descriptor('threat-proxy-ca', 'read-only', 'public egress CA fixture; app-managed');
+      }
+      if (target === ANTIGRAVITY_CONTAINER_BIN_DIR && /^(?:\/root|\/home\/[A-Za-z0-9_.-]+)\/\.local\/share\/sulla\/antigravity\/bin$/.test(source)) {
+        return descriptor('antigravity-cli', 'read-only', 'app-managed provider CLI binary');
+      }
+      const provider = target.match(/^\/opt\/sulla-provider-clis\/(claude-code|codex)\/([^/]+)$/);
+      if (provider) {
+        try {
+          if (providerCliPrefix(provider[1], provider[2]) === source) {
+            return descriptor('provider-cli', 'read-only', 'pinned app-managed provider CLI version');
+          }
+        } catch { /* an unsupported provider/version is not an app-managed fixture */ }
+      }
     }
-    if (target === CONTAINER_PROVIDER_FILES_PATH &&
-      new RegExp(`^${ GUEST_PROVIDER_FILES_ROOT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') }/container-[A-Za-z0-9]{8,}$`).test(source)) {
-      return descriptor('provider-input', 'read-only', 'per-container provider files; disposed at lifecycle end');
-    }
-    if (target === '/opt/sulla-memory-seed' &&
-      new RegExp(`^${ GUEST_RUNTIME_ROOT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') }/memory-seed/memory-seed-[a-f0-9]{64}$`).test(source)) {
-      return descriptor('memory-seed', 'read-only', 'content-addressed app fixture; shared until storage retention');
-    }
-    if (source === VM_GIT_CACHE_ROOT && target === CONTAINER_GIT_CACHE_ROOT) {
-      return descriptor('git-cache', 'read-only', 'shared app-managed Git cache');
-    }
-    if (source === THREAT_PROXY_PUBLIC_DIR && target === AGENT_CA_MOUNT) {
-      return descriptor('threat-proxy-ca', 'read-only', 'public egress CA fixture; app-managed');
-    }
-    if (target === ANTIGRAVITY_CONTAINER_BIN_DIR && /^\/home\/[A-Za-z0-9_.-]+\/\.local\/share\/sulla\/antigravity\/bin$/.test(source)) {
-      return descriptor('antigravity-cli', 'read-only', 'app-managed provider CLI binary');
-    }
-    const provider = target.match(/^\/opt\/sulla-provider-clis\/(claude-code|codex)\/([^/]+)$/);
-    if (provider) {
-      try {
-        if (providerCliPrefix(provider[1], provider[2]) === source) {
-          return descriptor('provider-cli', 'read-only', 'pinned app-managed provider CLI version');
-        }
-      } catch { /* an unsupported provider/version is not an app-managed fixture */ }
-    }
-    return undefined;
+    const access = mode.split(',').includes('ro') ? 'read-only' : 'read-write';
+    return descriptor('custom-bind', access, 'custom or caller-configured bind mount');
   }
 
   private inspectedBindMode(mount: InspectedMount): string {
