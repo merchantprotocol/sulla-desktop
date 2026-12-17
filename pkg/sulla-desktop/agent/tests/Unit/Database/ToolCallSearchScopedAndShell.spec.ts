@@ -1035,7 +1035,7 @@ describe('S12: migration 0201 lifecycle (SF5) and real-Postgres EXPLAIN query pl
           .not.toMatch(/Seq Scan on agent_transcript_messages\b/);
         if (options.expectFloorIndexCond) {
           expect(section, `${ cteName } Leg 2 should push floor bound into Index Cond:\n${ section }`)
-            .toMatch(/Index Cond:[^\n]*floor\.min_at[^\n]*floor\.min_id/);
+            .toMatch(/Index Cond:[^\n]*floor(?:_\d+)?\.min_at[^\n]*floor(?:_\d+)?\.min_id/);
         }
       }
     };
