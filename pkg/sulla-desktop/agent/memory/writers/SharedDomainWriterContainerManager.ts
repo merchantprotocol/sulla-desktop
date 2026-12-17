@@ -461,7 +461,7 @@ export class SharedDomainWriterContainerManager {
           slug:  DomainWriterIdentity.SLUG,
           tools: resolvedTools,
         },
-      } as BaseThreadState['metadata'],
+      } as unknown as BaseThreadState['metadata'],
     };
   }
 
