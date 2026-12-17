@@ -126,7 +126,7 @@ export class AgentPersonaService {
   private wsService = getWebSocketClientService();
   private readonly wsUnsub = new Map<string, () => void>();
   private readonly dispatcher = createMessageDispatcher();
-  private readonly localUserMessageFactory = new LocalUserMessageFactory();
+  private localUserMessageFactory?: LocalUserMessageFactory;
   private readonly sendRetryDelays = [250, 750, 1500];
 
   readonly messages:     ProducerAwareChatMessage[] = reactive([]);
@@ -237,6 +237,12 @@ export class AgentPersonaService {
     }
   }
 
+  /** Resolves the factory lazily so prototype-built instances (`Object.create`) work without running the constructor. */
+  private resolveLocalUserMessageFactory(): LocalUserMessageFactory {
+    this.localUserMessageFactory ??= new LocalUserMessageFactory();
+    return this.localUserMessageFactory;
+  }
+
   // Kept old signature for compatibility, but agentId is now ignored (service owns its channel)
   async addUserMessage(_agentId: string, content: string, metadata?: Record<string, unknown>, humanSend?: HumanSendDispatch): Promise<boolean> {
     return this._addUserMessage(content, metadata, humanSend);
@@ -255,7 +261,7 @@ export class AgentPersonaService {
     this.currentActivity.value = 'Thinking';
 
     // Build local message with optional image preview for the chat UI
-    const localMessage = this.localUserMessageFactory.create(id, this.state.threadId, content, extraMetadata, humanSend);
+    const localMessage = this.resolveLocalUserMessageFactory().create(id, this.state.threadId, content, extraMetadata, humanSend);
     this.appendOptimisticHumanMessage(localMessage, humanSend);
 
     this.registry.setLoading(id, true);
@@ -306,7 +312,7 @@ export class AgentPersonaService {
     console.log(`[AgentPersonaService] injectMessage() — channel="${ id }", threadId="${ this.state.threadId || '(none)' }"`);
 
     // Optimistic UI — push the user message locally so it appears in chat immediately
-    const localMessage = this.localUserMessageFactory.create(id, this.state.threadId, content, extraMetadata, humanSend);
+    const localMessage = this.resolveLocalUserMessageFactory().create(id, this.state.threadId, content, extraMetadata, humanSend);
     this.appendOptimisticHumanMessage(localMessage, humanSend);
 
     // Send inject_message — backend will push to state.messages without calling graph.execute()
