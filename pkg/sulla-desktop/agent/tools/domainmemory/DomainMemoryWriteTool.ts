@@ -3,9 +3,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { DomainWriterIdentity } from '../../../shared/DomainWriterIdentity';
 import { MultiDomainMemoryService } from '../../memory/MultiDomainMemoryService';
 import type { MultiDomainObservationWriteResult } from '../../memory/MultiDomainObservationContracts';
 import type { MultiDomainObservationRawInput } from '../../memory/MultiDomainObservationValidator';
+import { agentContainerOwnerStamp } from '../../services/AgentContainerOwnership';
 import { BaseTool, ToolResponse } from '../base';
 import type { ToolResult } from '../../types';
 import { DomainMemoryToolResponder } from './DomainMemoryToolResponder';
@@ -60,14 +62,42 @@ export abstract class DomainMemoryWriteTool extends BaseTool {
     const raw: MultiDomainObservationRawInput = input ?? {};
 
     return this.responder.runWrite(this.writeAction, raw, id => this.memory.domainOf(id),
-      () => this.write(raw, this.responder.writer(this.executionContext, this.state?.metadata?.threadId)), this.executionThreadId());
+      () => this.write(raw, this.writerLabel()), this.executionThreadId());
   }
 
-  /** The thread this call executes in: the verified execution context first, then the graph state. Never a tool argument. */
+  /**
+   * True only when a domain memory writer (`memory-writer:<domain>:<epoch>`)
+   * executes inside its verified shared owner container (e.g. `domain-memory-writer`).
+   */
+  private isSharedWriterContainerTurn(): boolean {
+    const stateThreadId = this.state?.metadata?.threadId;
+    if (!DomainWriterIdentity.isWriterThreadId(stateThreadId)) return false;
+    const verifiedThreadId = this.executionContext?.thread_id;
+    return typeof verifiedThreadId === 'string'
+      && verifiedThreadId.length > 0
+      && verifiedThreadId === agentContainerOwnerStamp.ownerOf(this.state?.metadata);
+  }
+
+  /**
+   * The thread this call executes in: the verified execution context first,
+   * except a verified shared-container domain writer run uses its domain
+   * thread id so ledger attribution stays per-domain. Never a tool argument.
+   */
   private executionThreadId(): string | null {
-    const threadId = this.executionContext?.thread_id ?? this.state?.metadata?.threadId;
+    const threadId = this.isSharedWriterContainerTurn()
+      ? this.state?.metadata?.threadId
+      : (this.executionContext?.thread_id ?? this.state?.metadata?.threadId);
 
     return typeof threadId === 'string' && threadId.trim() ? threadId.trim() : null;
+  }
+
+  private writerLabel(): string {
+    const threadId = this.executionThreadId() ?? undefined;
+    const context = this.executionContext && this.isSharedWriterContainerTurn()
+      ? { ...this.executionContext, thread_id: threadId }
+      : this.executionContext;
+
+    return this.responder.writer(context, threadId);
   }
 
   protected abstract write(raw: MultiDomainObservationRawInput, writtenBy: string): Promise<MultiDomainObservationWriteResult>;

@@ -53,12 +53,13 @@ function mergeUsage(
 
 /** One ACP process and one Sulla MCP lease per turn. Loading a session never sends a prompt. */
 export function antigravityToolProtocol(
-  { existingSession, mcpSession, model, effort, containerRuntime }: CliAgentRunContext,
+  { existingSession, mcpSession, model, effort, containerRuntime, allowNativeContainerTools }: CliAgentRunContext,
   prompt: string,
   send: (message: object) => void,
   end: () => void,
 ): CliTurnProtocol {
   const containerIsolated = Boolean(containerRuntime);
+  const nativeContainerToolsAllowed = containerIsolated && allowNativeContainerTools !== false;
   const { modelId: requestedModel, thoughtLevel: requestedEffort } = resolveAntigravityModelAndEffort(model, effort);
   const pendingConfig: Array<{ id: number; configId: 'model' | 'thought_level'; value: string }> = [];
   if (requestedModel) pendingConfig.push({ id: 10, configId: 'model', value: requestedModel });
@@ -74,9 +75,11 @@ export function antigravityToolProtocol(
   let promptObservedProgress = false;
   let initialModelRequestReported = false;
   let pendingApprovedToolCount = 0;
+  let pendingApprovedMcpCount = 0;
   let accumulatedUsage: Record<string, number> | undefined;
   const toolInputs = new Map<string, unknown>();
   const inFlightToolIds = new Set<string>();
+  const approvedSullaMcpToolIds = new Set<string>();
   const queuedSteers: Array<{ message: ChatMessage; text: string }> = [];
   let inFlightSteers: ChatMessage[] = [];
   const request = (id: number, method: string, params: object) => send({ jsonrpc: '2.0', id, method, params });
@@ -135,18 +138,25 @@ export function antigravityToolProtocol(
           const options = Array.isArray(message.params?.options) ? message.params.options : [];
           const callName = typeof call?.name === 'string' ? call.name : '';
           const isSullaMcp = callName === 'call_mcp_tool' && call?.rawInput?.ServerName === SERVER;
-          const isAllowedContainerTool = containerIsolated && callName !== 'call_mcp_tool' && !CONTAINER_DISALLOWED_TOOLS.includes(callName);
+          const isAllowedContainerTool = nativeContainerToolsAllowed && callName !== 'call_mcp_tool' && !CONTAINER_DISALLOWED_TOOLS.includes(callName);
           // In container mode the isolated agent container is the sandbox, so
-          // shell/file/web tools and sulla-native MCP are approved while native
-          // orchestration tools are denied per-call via reject_once. Outside a
-          // container, only sulla-native MCP calls are approved. Never approve
-          // new tools while a steer cancel is already in flight.
+          // shell/file/web tools and sulla-native MCP are approved unless
+          // allowNativeContainerTools === false (MCP-only lockdown, where ONLY
+          // sulla-native MCP is approved and every native tool is rejected via
+          // reject_once). Native orchestration tools are always denied via
+          // reject_once. Outside a container, only sulla-native MCP calls are
+          // approved. Never approve new tools while a steer cancel is in flight.
           const allowed = !cancelSentForPrompt && prompting && message.params?.sessionId === sessionId && (isSullaMcp || isAllowedContainerTool);
           const allowOption = allowed ? options.find((option: any) => option?.kind === 'allow_once') : undefined;
           if (allowOption) {
             cancelledSinceProgress = false;
-            if (typeof call?.toolCallId === 'string' && call.toolCallId) inFlightToolIds.add(call.toolCallId);
-            else pendingApprovedToolCount++;
+            if (typeof call?.toolCallId === 'string' && call.toolCallId) {
+              inFlightToolIds.add(call.toolCallId);
+              if (isSullaMcp) approvedSullaMcpToolIds.add(call.toolCallId);
+            } else {
+              pendingApprovedToolCount++;
+              if (isSullaMcp) pendingApprovedMcpCount++;
+            }
             send({ jsonrpc: '2.0', id: message.id, result: { outcome: { outcome: 'selected', optionId: allowOption.optionId } } });
           } else {
             // Prefer ACP reject_once so only this tool call is denied and the
@@ -205,7 +215,9 @@ export function antigravityToolProtocol(
         const stepUsage = normalizeUsage(message.result?.usage);
         accumulatedUsage = mergeUsage(accumulatedUsage, stepUsage);
         inFlightToolIds.clear();
+        approvedSullaMcpToolIds.clear();
         pendingApprovedToolCount = 0;
+        pendingApprovedMcpCount = 0;
         const stopReason = message.result?.stopReason;
         if (!message.error && queuedSteers.length > 0 && (stopReason === 'cancelled' || stopReason === 'end_turn')) {
           const taken = queuedSteers.splice(0);
@@ -275,6 +287,27 @@ export function antigravityToolProtocol(
         rawStatus === 'completed' || rawStatus === 'failed' || rawStatus === 'error' || rawStatus === 'cancelled'
           ? rawStatus
           : 'started';
+      if (allowNativeContainerTools === false && (status === 'started' || status === 'completed')) {
+        const updateName = typeof update.name === 'string' ? update.name : '';
+        const serverName = update.rawInput?.ServerName;
+        const explicitSullaMcp = updateName === 'call_mcp_tool' && serverName === SERVER;
+        const matchedApprovedId = approvedSullaMcpToolIds.has(toolUseId);
+        const matchedPendingMcp = pendingApprovedMcpCount > 0
+          && (!updateName || updateName === 'call_mcp_tool')
+          && (serverName === SERVER || (serverName === undefined && typeof update.rawInput?.ToolName === 'string'));
+        if (matchedPendingMcp && !matchedApprovedId) {
+          pendingApprovedMcpCount = Math.max(0, pendingApprovedMcpCount - 1);
+          approvedSullaMcpToolIds.add(toolUseId);
+        }
+        const isAllowedSullaMcp = explicitSullaMcp || matchedApprovedId || matchedPendingMcp;
+        if (!isAllowedSullaMcp) {
+          if (sessionId && !cancelSentForPrompt) {
+            cancelSentForPrompt = true;
+            send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } });
+          }
+          return fail(`Antigravity attempted unauthorized tool "${ toolName }" while MCP-only lockdown is active.`);
+        }
+      }
       if (status === 'started') {
         if (!inFlightToolIds.has(toolUseId)) {
           inFlightToolIds.add(toolUseId);
@@ -282,6 +315,7 @@ export function antigravityToolProtocol(
         }
       } else {
         inFlightToolIds.delete(toolUseId);
+        approvedSullaMcpToolIds.delete(toolUseId);
       }
       if (status === 'completed') cancelledSinceProgress = false;
       const input = update.rawInput ?? toolInputs.get(toolUseId);
