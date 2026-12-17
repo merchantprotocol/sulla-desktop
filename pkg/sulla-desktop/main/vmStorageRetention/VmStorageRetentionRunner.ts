@@ -151,8 +151,21 @@ export class VmStorageRetentionRunner {
   summaryLine(result: VmStorageRetentionPassResult): string {
     const parts = result.tasks
       .filter(task => task.status !== 'skipped' || !task.notes.includes('not-due'))
-      .map(task => `${ task.name }=${ task.status }:${ task.bytesFreed }B`);
+      .map(task => `${ task.name }=${ task.status }:${ task.bytesFreed }B${ this.noteSuffix(task) }`);
     return `[vm-storage-retention] ${ result.dryRun ? 'dry-run ' : '' }${ result.trigger } pass freed ${ result.totalBytesFreed }B in ${ Date.parse(result.finishedAt) - Date.parse(result.startedAt) }ms: ${ parts.join(' ') || 'no tasks due' }`;
+  }
+
+  /**
+   * Why a step did what it did, in brackets: the first note (blocked/failed also get
+   * the second, which carries the concrete blocker). Kept on the single pass line.
+   */
+  private noteSuffix(task: VmRetentionTaskResult): string {
+    const count = task.status === 'blocked' || task.status === 'failed' ? 2 : 1;
+    const notes = task.notes
+      .slice(0, count)
+      .map(note => String(note).replace(/\s+/g, ' ').trim().slice(0, 160))
+      .filter(Boolean);
+    return notes.length ? `[${ notes.join(',') }]` : '';
   }
 
   private reason(error: unknown): string {

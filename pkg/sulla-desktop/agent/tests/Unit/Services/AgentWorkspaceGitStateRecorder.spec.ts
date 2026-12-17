@@ -9,6 +9,7 @@ import {
   AgentWorkspaceGitStateRecorder,
   PERSISTENCE_HASH_LABEL,
   PERSISTENCE_KIND_LABEL,
+  WORKSPACE_GIT_STATE_RECEIPT_VERSION,
   type AgentWorkspaceGitStateReceipt,
 } from '@pkg/agent/services/AgentWorkspaceGitStateRecorder';
 import {
@@ -20,7 +21,7 @@ const CHECKED_AT = Date.parse('2026-12-10T18:00:00.000Z');
 const TARGET = {
   containerName: 'sulla-agent-job-1-0',
   persistenceDir: '/mnt/data/sulla/runtime/conversations/0123456789abcdef0123456789abcdef',
-  workspaceRoot: '/workspace',
+  workspaceRoots: ['/workspace'],
   jobId: 'job-1',
   taskIndex: 0,
   persistenceKind: 'delegated' as const,
@@ -41,6 +42,7 @@ describe('AgentWorkspaceGitStateRecorder', () => {
       { exec: vi.fn(async() => [
         'R\t/workspace/repo\tfeature/work\tabc123\torigin/feature/work\t2\t3',
         'R\t/workspace/clean\tmain\tdef456\torigin/main\t0\t0',
+        'D',
       ].join('\n')) },
       { replace: vi.fn(async(path, content) => { writes.push({ path, content }); }) },
       { now: () => CHECKED_AT },
@@ -59,7 +61,7 @@ describe('AgentWorkspaceGitStateRecorder', () => {
     });
     expect(writes).toHaveLength(1);
     expect(JSON.parse(writes[0].content) as AgentWorkspaceGitStateReceipt).toEqual({
-      version: 1,
+      version: WORKSPACE_GIT_STATE_RECEIPT_VERSION,
       checkedAt: CHECKED_AT,
       containerName: TARGET.containerName,
       jobId: TARGET.jobId,
@@ -90,6 +92,28 @@ describe('AgentWorkspaceGitStateRecorder', () => {
     await expect(recorder.record(TARGET)).resolves.toMatchObject({ written: true, repos: 0, error: 'container disappeared during restart' });
     expect(receipt).toMatchObject({ repos: [], error: 'container disappeared during restart' });
     expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('git state unknown: container disappeared during restart'));
+  });
+
+  // Story: A finished agent container that never cloned a repository is proven clean, so its dead container can be removed (B2)
+  // Asked: 2026-12-16 · Source: VM disk cleanup epic brief (#4047), S5
+  // Catches: "no repositories found" being recorded as an unknown state, which keeps every repo-less dead container forever
+  it.each([
+    { name: 'a complete scan with no repositories is clean', stdout: 'D\n', error: null },
+    { name: 'a scan that was cut off (no final D line) stays unknown', stdout: '', error: 'git repository scan did not finish' },
+    { name: 'a root whose scan failed stays unknown even with D', stdout: 'E\t/home/agent\nD\n', error: 'git repository scan failed under: /home/agent' },
+    { name: 'a repo whose counts failed stays unknown', stdout: 'R\t/workspace/repo\tmain\tabc\t\t-1\t0\nD\n', error: 'git counts unavailable for: /workspace/repo' },
+  ])('$name', async({ stdout, error }) => {
+    let receipt: AgentWorkspaceGitStateReceipt | undefined;
+    const recorder = new AgentWorkspaceGitStateRecorder(
+      { exec: vi.fn(async() => stdout) },
+      { replace: vi.fn(async(_path, content) => { receipt = JSON.parse(content) as AgentWorkspaceGitStateReceipt; }) },
+      { now: () => CHECKED_AT },
+      logger(),
+    );
+
+    await recorder.record(TARGET);
+
+    expect(receipt?.error ?? null).toBe(error);
   });
 });
 
@@ -150,7 +174,7 @@ describe('Git-state receipt never carries a remote credential', () => {
         20_000,
       );
 
-      await recorder.record({ ...TARGET, workspaceRoot: workspace });
+      await recorder.record({ ...TARGET, workspaceRoots: [workspace] });
 
       const receipt = JSON.parse(writes[0]) as AgentWorkspaceGitStateReceipt;
       const repo = receipt.repos.find(candidate => candidate.path === nodePath.join(workspace, 'repo'));
@@ -158,6 +182,112 @@ describe('Git-state receipt never carries a remote credential', () => {
       expect(repo).not.toHaveProperty('remoteUrl');
       expect(writes[0]).not.toContain('github.com');
       expect(writes[0]).not.toContain('ghp_SECRETSECRET');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Git-state receipt scans every requested root', () => {
+  // Story: Cleanup never deletes a stopped agent container with unpushed git work (F1)
+  // Asked: 2026-12-16 · Source: epic review message from orchestrator (#4047 F1)
+  // Catches: a requested scan root that does not exist being recorded as "0 repositories clean" (the data-loss bug)
+  it('records an error receipt, not a clean one, when a requested root is missing (real shell)', async() => {
+    const { spawnSync } = await import('node:child_process');
+    const { mkdtempSync, mkdirSync, rmSync } = await import('node:fs');
+    const os = await import('node:os');
+    const nodePath = await import('node:path');
+    const root = mkdtempSync(nodePath.join(os.tmpdir(), 'sulla-git-roots-'));
+    try {
+      const present = nodePath.join(root, 'present');
+      mkdirSync(present);
+      const writes: string[] = [];
+      const recorder = new AgentWorkspaceGitStateRecorder(
+        { exec: async(_name, args) => spawnSync(args[0], args.slice(1), { env: { ...process.env, HOME: root }, encoding: 'utf8' }).stdout },
+        { replace: async(_path, content) => { writes.push(content) } },
+        { now: () => CHECKED_AT },
+        logger(),
+        undefined,
+        20_000,
+      );
+
+      await recorder.record({ ...TARGET, workspaceRoots: [present, nodePath.join(root, 'missing')] });
+
+      const receipt = JSON.parse(writes[0]) as AgentWorkspaceGitStateReceipt;
+      expect(receipt.version).toBe(WORKSPACE_GIT_STATE_RECEIPT_VERSION);
+      expect(receipt.error).toEqual(expect.any(String));
+      expect(receipt.error).toContain('missing');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // Story: Cleanup never deletes a stopped agent container with unpushed git work (F1)
+  // Asked: 2026-12-16 · Source: epic review message from orchestrator (#4047 F1)
+  // Catches: the wrapper dropping a root so a checkout is never scanned
+  it('passes seconds, the script and every root to the container shell in that order', async() => {
+    const exec = vi.fn(async() => 'D\n');
+    const recorder = new AgentWorkspaceGitStateRecorder(
+      { exec },
+      { replace: vi.fn(async() => {}) },
+      { now: () => CHECKED_AT },
+      logger(),
+    );
+
+    await recorder.record({ ...TARGET, workspaceRoots: ['/workspace/sulla-agents/h', '/workspace'] });
+
+    const args = (exec.mock.calls[0] as unknown as [string, string[]])[1];
+    expect(args.slice(0, 2)).toEqual(['sh', '-c']);
+    expect(args.slice(-2)).toEqual(['/workspace/sulla-agents/h', '/workspace']);
+  });
+
+  // Story: Cleanup never deletes a stopped agent container with unpushed git work (F2/M3)
+  // Asked: 2026-12-16 · Source: epic review message from orchestrator (#4047 F2)
+  // Catches: a commit on a local branch that was never pushed being invisible once HEAD is back on a branch equal to its upstream
+  it('counts an unpushed commit on another local branch after checking out the pushed branch (real git)', async() => {
+    const { spawnSync } = await import('node:child_process');
+    const { mkdtempSync, mkdirSync, rmSync } = await import('node:fs');
+    const os = await import('node:os');
+    const nodePath = await import('node:path');
+    const root = mkdtempSync(nodePath.join(os.tmpdir(), 'sulla-git-branches-'));
+    const env = {
+      ...process.env, HOME: root, GIT_CONFIG_NOSYSTEM: '1',
+      GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid',
+    };
+    const git = (cwd: string, ...args: string[]) => {
+      const result = spawnSync('git', args, { cwd, env, encoding: 'utf8' });
+      if (result.status !== 0) throw new Error(result.stderr);
+    };
+    try {
+      const remote = nodePath.join(root, 'remote.git');
+      const workspace = nodePath.join(root, 'workspace');
+      const repo = nodePath.join(workspace, 'repo');
+      mkdirSync(workspace);
+      git(root, 'init', '--quiet', '--bare', '--initial-branch=main', remote);
+      git(root, 'clone', '--quiet', remote, repo);
+      git(repo, 'checkout', '--quiet', '-B', 'main');
+      git(repo, 'commit', '--quiet', '--allow-empty', '-m', 'base');
+      git(repo, 'push', '--quiet', '-u', 'origin', 'main');
+      git(repo, 'checkout', '--quiet', '-b', 'feature');
+      git(repo, 'commit', '--quiet', '--allow-empty', '-m', 'never pushed');
+      git(repo, 'checkout', '--quiet', 'main');
+
+      const writes: string[] = [];
+      const recorder = new AgentWorkspaceGitStateRecorder(
+        { exec: async(_name, args) => spawnSync(args[0], args.slice(1), { env, encoding: 'utf8' }).stdout },
+        { replace: async(_path, content) => { writes.push(content) } },
+        { now: () => CHECKED_AT },
+        logger(),
+        undefined,
+        20_000,
+      );
+
+      await recorder.record({ ...TARGET, workspaceRoots: [workspace] });
+
+      const receipt = JSON.parse(writes[0]) as AgentWorkspaceGitStateReceipt;
+      const entry = receipt.repos.find(candidate => candidate.path === repo);
+      expect(entry?.branch).toBe('main');
+      expect(entry?.unpushedCommits).toBeGreaterThan(0);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

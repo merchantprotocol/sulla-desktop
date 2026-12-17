@@ -164,10 +164,24 @@ describe('AgentContainerPruneEligibilityPolicy', () => {
   });
 
   // risk: restart recovery — queued, running, parked, or resuming durable work must retain its workspace.
-  it.each(['queued', 'running', 'parked', 'resuming', 'blocked', 'lost'])('keeps a container whose job is %s', jobStatus => {
+  it.each(['queued', 'running', 'resuming', 'blocked', 'lost'])('keeps a container whose job is %s', jobStatus => {
     const decision = policy.assess(container(), { status: 'found', jobStatus, taskStatus: 'completed' }, NOW, 'pressure');
 
     expect(decision).toMatchObject({ eligible: false, reason: 'job-not-terminal' });
+  });
+
+  // Story: A parked or waiting job's container is never eligible, on the timer or under pressure
+  // Asked: 2026-12-16 · Source: VM disk cleanup epic brief (#4047), S5
+  // Catches: the parked/waiting exemption disappearing so a job that will wake loses its workspace
+  it.each([
+    ['parked job', { jobStatus: 'parked', taskStatus: 'completed' }],
+    ['waiting job', { jobStatus: 'waiting', taskStatus: 'completed' }],
+    ['parked task of a completed job', { jobStatus: 'completed', taskStatus: 'parked' }],
+    ['waiting task of a completed job', { jobStatus: 'completed', taskStatus: 'waiting' }],
+  ])('keeps the container of a %s', (_label, state) => {
+    for (const path of ['timer', 'pressure'] as const) {
+      expect(policy.assess(container(), { status: 'found', ...state }, NOW, path)).toMatchObject({ eligible: false, reason: 'job-parked' });
+    }
   });
 
   // risk: data loss — only the three terminal job rollups may authorize delegated-container cleanup.
@@ -686,12 +700,19 @@ describe('AgentContainerPruneScheduler', () => {
   it('single-flights overlapping timer passes and logs the joined caller', async() => {
     let settle!: (result: AgentContainerPruneLastResult) => void;
     const result = {} as AgentContainerPruneLastResult;
-    const pruner = { runScheduledPass: vi.fn(() => new Promise<AgentContainerPruneLastResult>(resolve => { settle = value => resolve(value) })) };
+    let entered!: () => void;
+    const passEntered = new Promise<void>(resolve => { entered = resolve });
+    const pruner = {
+      runScheduledPass: vi.fn(() => {
+        entered();
+        return new Promise<AgentContainerPruneLastResult>(resolve => { settle = value => resolve(value) });
+      }),
+    };
     const logger = loggerHarness();
     const scheduler = new AgentContainerPruneScheduler(pruner, logger);
 
     const first = scheduler.runNow();
-    await Promise.resolve();
+    await passEntered;
     const second = scheduler.runNow();
     expect(pruner.runScheduledPass).toHaveBeenCalledTimes(1);
     expect(logger.info).toHaveBeenCalledWith('Agent-container prune tick joined the active single-flight pass.');

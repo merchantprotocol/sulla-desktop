@@ -2,6 +2,8 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { AgentContainerJobIdentity } from './AgentContainerJobIdentity';
+import { AgentContainerParkedJobRule } from './AgentContainerParkedJobRule';
 import { DEFAULT_AGENT_CONTAINER_RETENTION_MS } from './AgentContainerPruneConfig';
 
 import type {
@@ -29,7 +31,10 @@ const PROTECTED_CONTAINER_NAMES = [
 export class AgentContainerPruneEligibilityPolicy {
   private readonly protectedNames = new Set<string>(PROTECTED_CONTAINER_NAMES);
 
-  constructor(private readonly retentionMs = DEFAULT_AGENT_CONTAINER_RETENTION_MS) {}
+  constructor(
+    private readonly retentionMs = DEFAULT_AGENT_CONTAINER_RETENTION_MS,
+    private readonly parkedRule = new AgentContainerParkedJobRule(),
+  ) {}
 
   assess(
     container: AgentContainerInventoryItem,
@@ -49,7 +54,8 @@ export class AgentContainerPruneEligibilityPolicy {
 
     const jobId = container.labels['com.sulla.job-id'];
     // C8: top-level chat containers are never removed, on any path; only their deps are reclaimed.
-    if (jobId?.startsWith('chat-')) return this.skip('chat-never-removed', jobId);
+    // Spawned tab leads (chat-spawn-*) are delegated tasks and follow their job's state below.
+    if (new AgentContainerJobIdentity(jobId).isPlainChat()) return this.skip('chat-never-removed', jobId);
 
     if (!['exited', 'dead', 'created'].includes(container.status)) return this.skip('container-state-not-prunable');
     const taskText = container.labels['com.sulla.task-index'];
@@ -62,6 +68,9 @@ export class AgentContainerPruneEligibilityPolicy {
     // Terminal job rows expire; a confirmed missing row cannot authorize pruning until the same retention age.
     if (evidence.status === 'missing-job' && ageMs <= this.retentionMs) {
       return this.skip('job-record-missing-too-young', jobId, taskIndex);
+    }
+    if (this.parkedRule.isParked(evidence)) {
+      return this.skip('job-parked', jobId, taskIndex);
     }
     if (evidence.status === 'found' && !['completed', 'failed', 'stopped'].includes(evidence.jobStatus)) {
       return this.skip('job-not-terminal', jobId, taskIndex);

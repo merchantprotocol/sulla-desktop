@@ -37,16 +37,21 @@ export class FuseMetadataRoutes {
       const keys=[...Object.keys(set),...unset];
       if(keys.some(key=>!key||key.length>128||key.includes('\0'))) throw new HttpError(400,'invalid metadata key');
       if(keys.some(key=>!this.canWriteMetadata(actor,key))) throw new HttpError(403,'metadata field is not writable by this actor');
+      // targetId and baseRevision are optional. Without them the set/unset patch applies to the current
+      // metadata under the row lock; a caller that names a stale target or revision still gets 409.
       const { baseRevision, targetId } = request.body;
-      if (!Number.isSafeInteger(baseRevision) || baseRevision < 0 || typeof targetId !== 'string' || !FilesRequestInput.UUID.test(targetId))
-        throw new HttpError(428, 'Metadata write requires its original targetId and revision');
+      if (baseRevision !== undefined && baseRevision !== null && (!Number.isSafeInteger(baseRevision) || baseRevision < 0)) throw new HttpError(400, 'baseRevision must be a non-negative integer');
+      if (targetId !== undefined && targetId !== null && (typeof targetId !== 'string' || !FilesRequestInput.UUID.test(targetId))) throw new HttpError(400, 'targetId must be a Files id');
+      const expectedRevision = typeof baseRevision === 'number' ? baseRevision : undefined;
+      const expectedTarget = typeof targetId === 'string' ? targetId : undefined;
       const updatedTarget=await this.transactions.run('metadata-write',async client=>{
       const observed=await this.metadataTarget(request,collectionId,path,'edit',client);
       const table:MetadataTable=observed.kind==='file'?'files':'file_folders';
-      if(observed.row.id!==targetId) throw new HttpError(409,'metadata target changed');
-      await this.metadata.lockRow(client,table,targetId);
+      if(expectedTarget!==undefined&&observed.row.id!==expectedTarget) throw new HttpError(409,'metadata target changed');
+      await this.metadata.lockRow(client,table,observed.row.id);
       const target=await this.metadataTarget(request,collectionId,path,'edit',client);
-      if(target.row.id!==targetId||target.kind!==observed.kind||baseRevision!==Number(target.row.metadata_revision))
+      if(target.row.id!==observed.row.id||target.kind!==observed.kind) throw new HttpError(409,'Files changed concurrently or are busy; retry the metadata write');
+      if(expectedRevision!==undefined&&expectedRevision!==Number(target.row.metadata_revision))
         throw new HttpError(409,'metadata revision changed');
       const old=this.metadataValue(target.row,target.kind==='folder'); const next={...old,...set}; for(const key of unset) delete next[key];
       if(target.kind==='folder'){

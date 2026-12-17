@@ -86,9 +86,6 @@ export class AgentWriteRoutes {
           return { prior: { fileId: prior.file_id as string, versionId: prior.id as string } };
         }
       }
-      if (existing && expectedVersionId === undefined) {
-        throw new HttpError(428, 'An existing Files document requires expectedVersionId from the version being edited');
-      }
       if (expectedVersionId !== undefined && (!existing || existing.current_version_id !== expectedVersionId)) {
         throw new HttpError(409, `file version conflict; current version is ${ existing?.current_version_id ?? 'missing' }`);
       }
