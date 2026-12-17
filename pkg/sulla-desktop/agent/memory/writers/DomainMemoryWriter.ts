@@ -105,11 +105,13 @@ export interface DomainMemoryWriterStats {
  * postpones or noMaterialMaxAgeMs is abandoned explicitly: logged as
  * abandoned_no_material with its thread id and counted, never silently.
  *
- * Failures are per thread: a thread whose review fails (provider error, no
- * reply, run timeout) is handed back alone and retried after backoff, while
- * every other thread of the batch is still reviewed and acked. A thread that
- * keeps failing is parked (acked unreviewed, logged) once the inbox says it is
- * out of attempts, so one poison thread can never stall the domain.
+ * Failures stop the rest of the batch and back off: provider/infrastructure
+ * outages and any unreached threads behind a failure are returned uncounted
+ * with backoff instead of consuming attempts, while thread-scoped failures
+ * (no reply, run timeout, refused write, poison-thread errors) consume an
+ * attempt, are handed back while attempts remain, and are parked (acked
+ * unreviewed, logged) once the inbox says attempts are exhausted so one
+ * poison thread can never stall the domain.
  * Already-advanced bookmarks keep a retry from re-reviewing ranges, and the
  * storage duplicate key absorbs a range whose bookmark did not advance.
  * A run whose last domain-memory write was refused counts as a failed thread
