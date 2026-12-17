@@ -59,6 +59,7 @@ import {
 } from '@pkg/agent/tools/meta/askUserQuestionShared';
 import { configuredVaultBrokerProvider } from '@pkg/vault-broker';
 import { ClerkToolSessionResolver } from './ClerkToolSessionResolver';
+import { TwilioToolSessionResolver } from './TwilioToolSessionResolver';
 import { buildGraphToolHandler, resolveGraphToolSurface, type GraphToolCallResult } from './graphToolSurface';
 import { AgentAwarenessPolicy } from '@pkg/agent/services/AgentAwarenessPolicy';
 import { firstRunTracePath } from './firstRun/firstRunTraceFile';
@@ -173,10 +174,12 @@ export class MCPServerHost {
   ]);
 
   private readonly clerkSessions: ClerkToolSessionResolver;
+  private readonly twilioSessions: TwilioToolSessionResolver;
 
   constructor(private readonly agentAwarenessPolicy = new AgentAwarenessPolicy()) {
     // This listener authenticates exclusively against its own live MCP session registry, never an installation key.
     this.clerkSessions = new ClerkToolSessionResolver(this, configuredVaultBrokerProvider, () => null, agentAwarenessPolicy);
+    this.twilioSessions = new TwilioToolSessionResolver(this, configuredVaultBrokerProvider, () => null, agentAwarenessPolicy);
   }
 
   private httpServer: HttpServer | null = null;
@@ -748,10 +751,11 @@ export class MCPServerHost {
         graphToolSurface,
         name => toolRegistry.createTool(name),
         {
-          state:              projectionState,
-          executionContext:   session.executionContext,
-          resolveClerkCaller: (name, signal) => this.clerkSessions.resolveSession(session.id, name, signal, projectionState),
-          executionTarget:    name => toolRegistry.getExecutionTarget(name),
+          state:               projectionState,
+          executionContext:    session.executionContext,
+          resolveClerkCaller:  (name, signal) => this.clerkSessions.resolveSession(session.id, name, signal, projectionState),
+          resolveTwilioCaller: (name, signal) => this.twilioSessions.resolveSession(session.id, name, signal, projectionState),
+          executionTarget:     name => toolRegistry.getExecutionTarget(name),
         },
         this.agentAwarenessPolicy,
       );
@@ -809,10 +813,11 @@ export class MCPServerHost {
       directTools,
       name => toolRegistry.createTool(name),
       {
-        state:              projectionState,
-        executionContext:   session.executionContext,
-        resolveClerkCaller: (name, signal) => this.clerkSessions.resolveSession(session.id, name, signal, projectionState),
-        executionTarget:    name => toolRegistry.getExecutionTarget(name),
+        state:               projectionState,
+        executionContext:    session.executionContext,
+        resolveClerkCaller:  (name, signal) => this.clerkSessions.resolveSession(session.id, name, signal, projectionState),
+        resolveTwilioCaller: (name, signal) => this.twilioSessions.resolveSession(session.id, name, signal, projectionState),
+        executionTarget:     name => toolRegistry.getExecutionTarget(name),
       },
       this.agentAwarenessPolicy,
     );

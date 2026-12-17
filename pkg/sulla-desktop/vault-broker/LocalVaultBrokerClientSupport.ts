@@ -23,7 +23,7 @@ export class LocalVaultBrokerClientSupport {
     };
   }
 
-  /** Agent metadata is restricted to website logins and the default Clerk account. */
+  /** Agent metadata is restricted to website logins, Twilio accounts, and the default Clerk account. */
   static agentMetadataRequest(
     ctx: ToolExecutionContext,
     integrationId: string,
@@ -42,7 +42,7 @@ export class LocalVaultBrokerClientSupport {
         Object.keys(scope).every(key => key === 'account_id') &&
         (!Object.hasOwn(scope, 'account_id') || (typeof scope.account_id === 'string' && /^[A-Za-z0-9._-]{1,128}$/.test(scope.account_id))));
     if (unbound &&
-        (integrationId === 'website' || (integrationId === 'clerk' && accountId === 'default'))) {
+        (integrationId === 'website' || integrationId === 'twilio' || (integrationId === 'clerk' && accountId === 'default'))) {
       const boundAccountId = scope?.account_id ?? accountId;
       claims.credential_scope = {
         integration_id: integrationId,

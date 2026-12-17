@@ -12,6 +12,7 @@ import cors from 'cors';
 import express, { Request, Response, NextFunction } from 'express';
 
 import { ClerkApiRoute } from './ClerkApiRoute';
+import { TwilioApiRoute } from './TwilioApiRoute';
 import { getMCPServerHost } from './MCPServerHost';
 import { ChatToolRequestSecurity } from './ChatToolRequestSecurity';
 import { HostRuntimeClockSyncEndpoint } from './runtimeClockSync';
@@ -23,12 +24,16 @@ import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsMode
 import { createDesktopClerkClient, type ClerkCaller } from '@pkg/agent/integrations/clerk/ClerkClient';
 import { CLERK_DEADLINE_MS } from '@pkg/agent/integrations/clerk/ClerkEndpoints';
 import { CLERK_CONTAINER_DENIAL, ClerkToolSessionResolver } from './ClerkToolSessionResolver';
+import { TwilioClient, type TwilioCaller } from '@pkg/agent/integrations/twilio/TwilioClient';
+import { TWILIO_DEADLINE_MS } from '@pkg/agent/integrations/twilio/TwilioEndpoints';
+import { TWILIO_CONTAINER_DENIAL, TwilioToolSessionResolver } from './TwilioToolSessionResolver';
 import { containerRuntimeForExecution, containerRuntimeForForwardedExecution, withAgentContainerRuntime } from '@pkg/agent/services/AgentContainerRuntimeRegistry';
 import { AgentDefinitionToolPolicy } from '@pkg/agent/services/AgentDefinitionToolPolicy';
 import { GraphRegistry, nextThreadId, nextMessageId } from '@pkg/agent/services/GraphRegistry';
 import { SlackAccountResolver } from '@pkg/agent/integrations/slack/SlackAccountResolver';
 import { ToolInputValidationError, type BaseTool } from '@pkg/agent/tools/base';
 import type { ClerkWorker } from '@pkg/agent/tools/clerk/ClerkWorker';
+import type { TwilioWorker } from '@pkg/agent/tools/twilio/TwilioWorker';
 import { githubRepositoryFromArgs, scopeToolExecutionContext, scopeToolExecutionContextToAccount, scopeItemExecutionContext } from '@pkg/agent/tools/credentialScope';
 import { AgentMailLaneSelector } from '@pkg/agent/tools/mail/AgentMailLaneSelector';
 import { getWebSocketClientService, type WebSocketMessage } from '@pkg/agent/services/WebSocketClientService';
@@ -378,6 +383,10 @@ export class ChatCompletionsServer {
           res.status(400).json({ success: false, error: 'Malformed Clerk tool arguments. Provide valid JSON.' });
           return;
         }
+        if (/\/twilio(?:\/|$)/.test(req.path)) {
+          res.status(400).json({ success: false, error: 'Malformed Twilio tool arguments. Provide valid JSON.' });
+          return;
+        }
         const raw = (req as any).rawBody ?? '';
         const pos = typeof err.body === 'string' ? err.body.length : raw.length;
         const pointer = raw.length > 0
@@ -585,6 +594,51 @@ export class ChatCompletionsServer {
           if (sendToolRejection(reply, result)) return;
           return reply.send(200, { success: true, result });
         }
+        if (category === 'twilio') {
+          // Twilio keeps one absolute budget from request arrival, capped by its session lease;
+          // the caller going away still ends it.
+          const executionDeadlineAt = startedAt + Math.min(requestedDeadlineMs, TWILIO_DEADLINE_MS);
+          const remainingMs = executionDeadlineAt - Date.now();
+          if (remainingMs <= 0) throw new Error('Desktop executor deadline exceeded before Twilio dispatch');
+          deadlineMs = remainingMs;
+          worker.deadlineAt = executionDeadlineAt;
+          const deadline = AbortSignal.timeout(deadlineMs);
+          // Every twilio manifest (agent/tools/twilio/manifests.ts) builds a TwilioWorker; type-only narrowing, no runtime change.
+          const twilioWorker = worker as TwilioWorker;
+          let verifiedState: Awaited<ReturnType<TwilioToolSessionResolver['bindForwarded']>>;
+          try {
+            verifiedState = await this.twilioSessionResolver().bindForwarded(twilioWorker, toolName, req.headers['x-sulla-tool-session'], ctx,
+              AbortSignal.any([deadline, call.callerSignal]));
+          } catch (error) {
+            if (error instanceof Error && error.message.startsWith(`${ TWILIO_CONTAINER_DENIAL }:`)) {
+              return reply.send(403, { success: false, error: { code: TWILIO_CONTAINER_DENIAL, message: error.message, details: { httpStatus: 403 } } });
+            }
+            throw error;
+          }
+          if (verifiedState) worker.setState?.(verifiedState);
+          const result = await Promise.race([
+            worker.call(args),
+            new Promise<never>((_resolve, reject) => deadline.addEventListener('abort', () => reject(new Error('Desktop executor deadline exceeded')), { once: true })),
+          ]);
+          if (result && typeof result === 'object' && (result as { success?: unknown }).success === false) {
+            const failure = result as { status?: unknown; result?: unknown; retryAfter?: unknown };
+            const status = typeof failure.status === 'number' && Number.isInteger(failure.status) && failure.status >= 400 && failure.status <= 599 ? failure.status : 400;
+            const retryAfter = typeof failure.retryAfter === 'string' && /^\d{1,15}$/.test(failure.retryAfter) && Number.isSafeInteger(Number(failure.retryAfter)) && Number(failure.retryAfter) > 0
+              ? String(Number(failure.retryAfter))
+              : undefined;
+            if (status === 429 && retryAfter && !res.headersSent) res.setHeader('Retry-After', retryAfter);
+            return reply.send(status, {
+              success: false,
+              error: {
+                code: status === 429 ? 'twilio_rate_limited' : 'twilio_request_failed',
+                message: typeof failure.result === 'string' ? failure.result : 'Twilio request failed.',
+                details: { httpStatus: status, ...(retryAfter ? { retryAfter } : {}) },
+              },
+            });
+          }
+          if (sendToolRejection(reply, result)) return;
+          return reply.send(200, { success: true, result });
+        }
         let runtime: ReturnType<typeof containerRuntimeForForwardedExecution>;
         try {
           runtime = containerRuntimeForForwardedExecution(ctx, toolRegistry.getExecutionTarget(toolName));
@@ -607,8 +661,8 @@ export class ChatCompletionsServer {
       } catch (error) {
         if (error instanceof ToolInputValidationError) {
           return reply.send(400, { success: false, error: { code: 'invalid_tool_input', message: error.message,
-            // A committed human-wait reply keeps its 200, so Clerk callers read the logical status from the body.
-            ...(category === 'clerk' ? { details: { httpStatus: 400 } } : {}) } });
+            // A committed human-wait reply keeps its 200, so Clerk and Twilio callers read the logical status from the body.
+            ...(category === 'clerk' || category === 'twilio' ? { details: { httpStatus: 400 } } : {}) } });
         }
         const timedOut = error instanceof Error && /deadline exceeded/i.test(error.message);
         // One line per failed tool call, so routine tool errors can be told apart from platform outages.
@@ -618,9 +672,9 @@ export class ChatCompletionsServer {
           error: {
             code: timedOut ? 'deadline_exceeded' : 'desktop_execution_failed',
             message: error instanceof Error ? error.message : String(error),
-            ...(timedOut || category === 'clerk' ? { details: {
+            ...(timedOut || category === 'clerk' || category === 'twilio' ? { details: {
               ...(timedOut ? this.toolDeadlinePolicy.timeoutDetails(toolName, deadlineMs, Date.now() - startedAt, operationTypes) : {}),
-              ...(category === 'clerk' ? { httpStatus: timedOut ? 504 : 500 } : {}),
+              ...(category === 'clerk' || category === 'twilio' ? { httpStatus: timedOut ? 504 : 500 } : {}),
             } } : {}),
           },
         });
@@ -1389,11 +1443,26 @@ export class ChatCompletionsServer {
     return new ClerkApiRoute(createDesktopClerkClient, (request, name, signal) => callerResolver.resolve(request, name, signal));
   }
 
+  private twilioSessionResolver(): TwilioToolSessionResolver {
+    return new TwilioToolSessionResolver(
+      getMCPServerHost(), configuredVaultBrokerProvider, () => this.apiToken, this.agentAwarenessPolicy,
+    );
+  }
+
+  private twilioRoute(): TwilioApiRoute {
+    const callerResolver = this.twilioSessionResolver();
+    return new TwilioApiRoute(
+      () => TwilioClient.createDesktop(),
+      (request, name, signal, accountId) => callerResolver.resolve(request, name, signal, accountId),
+    );
+  }
+
   private async handleIntegrationCall(req: Request, res: Response) {
     const accountId = String(req.params.accountId);
     const slug = String(req.params.slug);
     const endpoint = String(req.params.endpoint);
     if (slug === 'clerk' && accountId !== 'internal') return this.clerkRoute().handle(req, res, endpoint);
+    if (slug === 'twilio' && accountId !== 'internal') return this.twilioRoute().handle(req, res, endpoint);
 
     try {
       // Route internal tool calls — reconstruct full tool name from slug + endpoint
@@ -1500,7 +1569,39 @@ export class ChatCompletionsServer {
           bindCaller.call(tool, clerkCaller);
         }
 
-        let sessionContext = clerkCaller?.execution ?? session?.executionContext;
+        let twilioCaller: TwilioCaller | undefined;
+        let twilioDisconnect: AbortController | undefined;
+        let twilioDisconnectHandler: (() => void) | undefined;
+        let cleanupTwilioDisconnect: (() => void) | undefined;
+        if (canonicalCategory === 'twilio') {
+          const registeredTwilioName = toolRegistry.resolveRegisteredName('twilio', toolName);
+          if (!registeredTwilioName || !toolRegistry.getToolNamesForCategory('twilio').includes(registeredTwilioName)) {
+            return res.status(403).json({ success: false, error: 'Twilio tool is not registered in the Twilio category' });
+          }
+          twilioDisconnect = new AbortController();
+          twilioDisconnectHandler = () => { if (!res.writableEnded) twilioDisconnect?.abort() };
+          cleanupTwilioDisconnect = () => {
+            if (twilioDisconnectHandler) res.off('close', twilioDisconnectHandler);
+            res.off('finish', cleanupTwilioDisconnect!);
+          };
+          res.once('close', twilioDisconnectHandler);
+          res.once('finish', cleanupTwilioDisconnect);
+          try {
+            twilioCaller = await new TwilioToolSessionResolver(host, configuredVaultBrokerProvider, () => this.apiToken, this.agentAwarenessPolicy)
+              .resolve(req, registeredTwilioName, twilioDisconnect.signal);
+          } catch (error) {
+            cleanupTwilioDisconnect();
+            return res.status(403).json({ success: false, error: error instanceof Error ? error.message : 'Twilio tool session is not authorized' });
+          }
+          const bindCaller = (tool as { bindTwilioCaller?: (caller: TwilioCaller) => void }).bindTwilioCaller;
+          if (typeof bindCaller !== 'function') {
+            cleanupTwilioDisconnect();
+            return res.status(403).json({ success: false, error: 'Twilio executor cannot revalidate its caller session' });
+          }
+          bindCaller.call(tool, twilioCaller);
+        }
+
+        let sessionContext = clerkCaller?.execution ?? twilioCaller?.execution ?? session?.executionContext;
         let trustedDesktopSessionFallback = false;
         if (session && needsGitHubCredential && usesContainerVaultAuthority() && !sessionContext) {
           const metadata = session.state.metadata as Record<string, any>;
@@ -1548,7 +1649,7 @@ export class ChatCompletionsServer {
         }
 
         let bearerContext: ToolExecutionContext | undefined;
-        if (canonicalCategory !== 'clerk' && bearer && bearer !== this.apiToken && bearer !== sessionToken) {
+        if (canonicalCategory !== 'clerk' && canonicalCategory !== 'twilio' && bearer && bearer !== this.apiToken && bearer !== sessionToken) {
           try {
             bearerContext = {
               ...await verifyCapabilityToken(bearer, deriveCapabilitySigningKey(this.apiToken!), { category: canonicalCategory, tool: toolName }),
@@ -1716,28 +1817,31 @@ export class ChatCompletionsServer {
           return res.json({ success: true, result });
         }
 
-        const disconnected = clerkDisconnect ?? new AbortController();
-        const onDisconnect = clerkDisconnectHandler ?? (() => { if (!res.writableEnded) disconnected.abort(); });
-        if (!clerkDisconnectHandler) res.once('close', onDisconnect);
-        tool.approvalSignal = clerkCaller?.signal ?? disconnected.signal;
+        const disconnected = clerkDisconnect ?? twilioDisconnect ?? new AbortController();
+        const onDisconnect = clerkDisconnectHandler ?? twilioDisconnectHandler ?? (() => { if (!res.writableEnded) disconnected.abort(); });
+        if (!clerkDisconnectHandler && !twilioDisconnectHandler) res.once('close', onDisconnect);
+        tool.approvalSignal = clerkCaller?.signal ?? twilioCaller?.signal ?? disconnected.signal;
         try {
           const runtime = executionContext && !trustedDesktopSessionFallback
             ? containerRuntimeForExecution(executionContext, toolRegistry.getExecutionTarget(toolName))
             : undefined;
           const callTool = (): Promise<AgentToolResult> => invoke(tool, canonicalCategory, toolName, session?.state.metadata?.threadId, params);
           const result = runtime ? await withAgentContainerRuntime(runtime, callTool) : await callTool();
-          if (canonicalCategory === 'clerk' && result && typeof result === 'object' && (result as { success?: unknown }).success === false) {
+          if ((canonicalCategory === 'clerk' || canonicalCategory === 'twilio') && result && typeof result === 'object' && (result as { success?: unknown }).success === false) {
             const failure = result as { status?: unknown; result?: unknown; retryAfter?: unknown };
             const status = typeof failure.status === 'number' && Number.isInteger(failure.status) && failure.status >= 400 && failure.status <= 599 ? failure.status : 400;
             const retryAfter = typeof failure.retryAfter === 'string' && /^\d{1,15}$/.test(failure.retryAfter) && Number.isSafeInteger(Number(failure.retryAfter)) && Number(failure.retryAfter) > 0
               ? String(Number(failure.retryAfter))
               : undefined;
             if (status === 429 && retryAfter) res.setHeader('Retry-After', retryAfter);
+            const isTwilio = canonicalCategory === 'twilio';
             return res.status(status).json({
               success: false,
               error: {
-                code: status === 429 ? 'clerk_rate_limited' : 'clerk_request_failed',
-                message: typeof failure.result === 'string' ? failure.result : 'Clerk request failed.',
+                code: status === 429
+                  ? (isTwilio ? 'twilio_rate_limited' : 'clerk_rate_limited')
+                  : (isTwilio ? 'twilio_request_failed' : 'clerk_request_failed'),
+                message: typeof failure.result === 'string' ? failure.result : (isTwilio ? 'Twilio request failed.' : 'Clerk request failed.'),
                 details: { httpStatus: status, ...(retryAfter ? { retryAfter } : {}) },
               },
             });
@@ -1747,6 +1851,7 @@ export class ChatCompletionsServer {
         } finally {
           res.off('close', onDisconnect);
           cleanupClerkDisconnect?.();
+          cleanupTwilioDisconnect?.();
         }
       }
 
@@ -1861,6 +1966,7 @@ export class ChatCompletionsServer {
     const accountId = String(req.params.accountId);
     const slug = String(req.params.slug);
     if (slug === 'clerk') return this.clerkRoute().handle(req, res);
+    if (slug === 'twilio') return this.twilioRoute().handle(req, res);
 
     const {
       method = 'GET',

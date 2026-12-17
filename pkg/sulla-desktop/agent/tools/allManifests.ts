@@ -16,6 +16,7 @@ import { calendarToolManifests } from './calendar/manifests';
 import { captureToolManifests } from './capture/manifests';
 import { chatToolManifests } from './chat/manifests';
 import { clerkToolManifests } from './clerk/manifests';
+import { twilioToolManifests } from './twilio/manifests';
 import { conversationServersToolManifests } from './conversation_servers/manifests';
 import { desktopToolManifests } from './desktop/manifests';
 import { dockerToolManifests } from './docker/manifests';
@@ -60,6 +61,7 @@ export const allToolManifests: ToolManifest[] = [
   ...calendarToolManifests,
   ...chatToolManifests,
   ...clerkToolManifests,
+  ...twilioToolManifests,
   ...conversationServersToolManifests,
   ...captureToolManifests,
   ...desktopToolManifests,
