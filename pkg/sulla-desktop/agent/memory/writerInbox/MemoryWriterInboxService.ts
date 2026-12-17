@@ -245,6 +245,22 @@ export class MemoryWriterInboxService {
   }
 
   /**
+   * Hand threads back unreviewed while the writer itself is failing (an
+   * outage, not the threads' fault), eligible again after delayMs. Their
+   * attempts and no-material postpone counts are not used up, so an outage
+   * never parks a thread unreviewed.
+   */
+  async returnUncounted(batchId: string, threadIds: readonly string[], delayMs: number): Promise<number> {
+    if (!threadIds.length) return 0;
+    const released = await this.repository.returnUncounted(batchId, threadIds, delayMs);
+    const batch = this.outstanding.get(batchId);
+    this.log('return_uncounted', { domain: batch?.domain ?? null, batchId, requested: threadIds.length, returned: released, delayMs });
+    if (batch && released) this.wakeHub.wakeLater(batch.domain, 'deferred', delayMs + MemoryWriterInboxService.WAKE_SLACK_MS);
+
+    return released;
+  }
+
+  /**
    * Hand threads that had no readable material back without completing them,
    * eligible again after delayMs (the writer's growing backoff). Unlike
    * defer, this never runs out: such a thread is never acked unreviewed.

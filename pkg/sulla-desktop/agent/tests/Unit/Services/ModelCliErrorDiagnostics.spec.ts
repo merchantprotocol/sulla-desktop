@@ -1,10 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import * as childProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const { spawnMock } = vi.hoisted(() => ({ spawnMock: vi.fn() }));
+vi.mock('child_process', async original => ({ ...await original<typeof import('node:child_process')>(), spawn: spawnMock }));
+vi.mock('node:child_process', async original => ({ ...await original<typeof import('node:child_process')>(), spawn: spawnMock }));
+
+vi.mock('electron', () => {
+  const electron = { app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} };
+  return { ...electron, default: electron };
+});
+
+import { InMemoryQuotaGateStore, ProviderQuotaGateHolder } from '../../../languagemodels/quota';
 
 import { providerUsageProvider } from '../../../app/Providers/ProviderUsageServiceProvider';
 import { redisClient } from '../../../database/RedisClient';
@@ -13,6 +23,7 @@ import { CodexService } from '../../../languagemodels/CodexService';
 import { CursorAgentService } from '../../../languagemodels/CursorAgentService';
 import { OpenCodeService } from '../../../languagemodels/OpenCodeService';
 import type { ChatMessage, NormalizedResponse } from '../../../languagemodels/BaseLanguageModel';
+import { CliExitEvidence } from '../../../languagemodels/CliExitEvidence';
 import { CliFaultError, isPermanentCliFailure } from '../../../languagemodels/cliFaultRecovery';
 import {
   ConversationLoggerModelCliLifecycleTraceWriter,
@@ -35,8 +46,25 @@ import { parseCursorEvent } from '../../../languagemodels/CursorAgentService';
 import { parseOpenCodeEvent } from '../../../languagemodels/OpenCodeService';
 import { ProviderBridgeActivity } from '../../../../vault-broker/ProviderBridgeActivity';
 
+// CLI start admission (#3854) is covered by WakeAdmission specs; these turns run on an awake host.
+vi.mock('@pkg/main/power/WakeAdmissionRuntime', () => ({ getWakeAdmission: () => ({
+  readiness: () => ({ ready: true }),
+  onHumanWakeEvidence: () => undefined,
+  admitStart: (_request: unknown, start: (signal: AbortSignal) => unknown) => start(new AbortController().signal),
+}) }));
+
 const HOSTILE = 'Authorization: Bearer fixture-token\n[ModelCliError] forged private-prompt';
 const PREFIX = '[ModelCliError] ';
+
+beforeEach(() => {
+  ProviderQuotaGateHolder.reset();
+  ProviderQuotaGateHolder.configure({ store: new InMemoryQuotaGateStore(), logger: { warn() {} } });
+});
+
+afterEach(() => {
+  ProviderQuotaGateHolder.reset();
+  spawnMock.mockReset();
+});
 
 class CapturedDiagnosticSink {
   readonly lines: string[] = [];
@@ -493,7 +521,7 @@ describe('public model CLI lifecycle diagnostics', () => {
         ? { exitCode: 1, stdout: [JSON.stringify({ type: 'error', error: { message: HOSTILE, data: { status: 429, code: 'rate_limit_error' } } })] }
         : cli === 'claude-code'
           ? { exitCode: 1, stdout: [JSON.stringify({ type: 'system', subtype: 'init' })] }
-          : { exitCode: 1 };
+          : { exitCode: 1, stdout: [JSON.stringify({ type: 'turn.started' })] };
     const successEvents = cli === 'claude-code'
       ? [
         JSON.stringify({ type: 'user', isReplay: true, message: { content: 'synthetic test request' } }),
@@ -542,7 +570,7 @@ describe('public model CLI lifecycle diagnostics', () => {
     let response: NormalizedResponse | null;
 
     if (cli === 'cursor' || cli === 'opencode') {
-      vi.spyOn(childProcess, 'spawn').mockImplementation(() => processes.next() as any);
+      spawnMock.mockImplementation(() => processes.next() as any);
       response = cli === 'cursor'
         ? await new CursorAgentService(diagnostics).chatStream(messages, callbacks, options)
         : await new OpenCodeService(diagnostics).chatStream(messages, callbacks, options);
@@ -619,7 +647,7 @@ describe('public model CLI lifecycle diagnostics', () => {
     const traces = new CapturedLifecycleTraceWriter();
     const diagnostics = new ModelCliErrorDiagnostics(() => {}, () => 1_700_000_000_000, () => `remote-failure-${ cli }`, traces);
     const processes = new SyntheticProcessSequence([{ exitCode: 127, stderr: 'synthetic remote executable unavailable' }]);
-    vi.spyOn(childProcess, 'spawn').mockImplementation(() => processes.next() as any);
+    spawnMock.mockImplementation(() => processes.next() as any);
     vi.spyOn(providerSessionStore, 'get').mockResolvedValue(undefined);
     const messages: ChatMessage[] = [
       { role: 'system', content: 'Synthetic test system instructions' },
@@ -707,5 +735,155 @@ describe('public model CLI lifecycle diagnostics', () => {
     expect(JSON.stringify(traces.records)).not.toContain('fixture-token');
     expect(JSON.stringify(traces.records)).not.toContain('private-prompt');
     expect(traces.records.some(record => String(record.phase) === 'cli_receipt' || String(record.phase) === 'provider_ack_unknown')).toBe(false);
+  });
+});
+
+describe('failed CLI process exit evidence', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  function failedExitLine(exit: CliExitEvidence | undefined) {
+    const h = harness();
+    const run = h.diagnostics.start('claude-code');
+    run.beginAttempt(1);
+    run.processStarted();
+    run.processExited('failed', exit);
+    run.failed(new Error('synthetic exit 1'));
+    return h.records();
+  }
+
+  // Story: When a model CLI process exits with an error, the existing [ModelCliError] line says the exit code and the last
+  //        stderr lines, so a failure like "cannot be used with root/sudo privileges" is diagnosable from the log
+  // Asked: 2026-12-16 · Source: Jonathon via coding-manager brief for PR #4043 ("record the CLI exit code and last stderr lines through the existing logging path")
+  // Catches: process_exit failures logging only reason=unknown with no exit code or stderr
+  it('puts the exit code and stderr tail on the failure line', () => {
+    const stderr = 'noise line\nmore noise\n--dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons\n';
+    const [record] = failedExitLine(CliExitEvidence.from(1, null, stderr));
+    expect(record.outcome).toBe('failed');
+    expect(record.exitCode).toBe(1);
+    expect(record.stderrTail).toContain('cannot be used with root/sudo privileges');
+  });
+
+  // Story: Secrets in a CLI's stderr never reach the log line
+  // Asked: 2026-12-16 · Source: Jonathon via coding-manager brief for PR #4043 (secrets masked)
+  // Catches: an OAuth token, bearer token or API key echoed in stderr being written to the thread log
+  it('masks tokens, bearer values and api keys in the stderr tail', () => {
+    const secrets = ['oat-synthetic-secret-1234567890', 'bearer-synthetic-value-9876', 'sk-synthetic0123456789'];
+    const stderr = [
+      `env CLAUDE_CODE_OAUTH_TOKEN=${ secrets[0] } failed`,
+      `Authorization: Bearer ${ secrets[1] }`,
+      `key ${ secrets[2] }`,
+    ].join('\n');
+    const line = JSON.stringify(failedExitLine(CliExitEvidence.from(1, null, stderr)));
+    for (const secret of secrets) expect(line).not.toContain(secret);
+    expect(line).toContain('CLAUDE_CODE_OAUTH_TOKEN');
+  });
+
+  // Story: The stderr tail is only the last three lines and stays short, so one noisy CLI cannot flood the log
+  // Asked: 2026-12-16 · Source: Jonathon via coding-manager brief for PR #4043 (last 3 stderr lines, ≤300 chars)
+  // Catches: the whole stderr stream (or a huge line) being written to the log
+  it('keeps only the last three lines within 300 characters', () => {
+    const stderr = ['first-line', 'second-line', 'third-line', 'fourth-line', `fifth-${ 'x'.repeat(500) }`].join('\n');
+    const [record] = failedExitLine(CliExitEvidence.from(1, null, stderr));
+    expect(record.stderrTail).not.toContain('first-line');
+    expect(record.stderrTail).not.toContain('second-line');
+    expect(record.stderrTail.length).toBeLessThanOrEqual(300);
+  });
+
+  // Story: When a model CLI process is terminated by a signal, the failure line records the signal (not invalid text)
+  // Asked: 2026-12-16 · Source: Jonathon, FEATURE-memory-writers-unblock.md ("log exitCode, signal, and stderrTail")
+  // Catches: signal kills (SIGKILL/SIGTERM) losing their signal field or allowing arbitrary text in signal
+  it('records a valid POSIX signal and drops invalid signal strings', () => {
+    const [killed] = failedExitLine(CliExitEvidence.from(null, 'SIGKILL', 'terminated by oom'));
+    expect(killed.signal).toBe('SIGKILL');
+    expect(killed).not.toHaveProperty('exitCode');
+    expect(killed.stderrTail).toBe('terminated by oom');
+
+    const [badSignal] = failedExitLine(CliExitEvidence.from(1, 'not-a-signal', 'boom'));
+    expect(badSignal.exitCode).toBe(1);
+    expect(badSignal).not.toHaveProperty('signal');
+  });
+
+  // Story: Exit evidence is reported once, on the failure it belongs to
+  // Asked: 2026-12-16 · Source: Jonathon via coding-manager brief for PR #4043 ("once")
+  // Catches: a stale exit code from attempt 1 being repeated on the next line
+  it('reports the exit evidence on one line only', () => {
+    const h = harness();
+    const run = h.diagnostics.start('claude-code');
+    run.beginAttempt(1);
+    run.processStarted();
+    run.processExited('failed', CliExitEvidence.from(1, null, 'boom'));
+    run.retry(new Error('synthetic'), 2);
+    run.failed(new Error('synthetic again'));
+    const records = h.records();
+    expect(records.filter(r => r.exitCode === 1)).toHaveLength(1);
+  });
+
+  // Story: Starting a new CLI attempt clears any unconsumed exit evidence from an earlier attempt so attempt 1's exit
+  //        code, signal, or stderr cannot leak onto attempt 2's diagnostic record
+  // Asked: 2026-12-16 · Source: Jonathon, FEATURE-memory-writers-unblock.md / PR #4043
+  // Catches: ModelCliDiagnosticRun.beginAttempt() leaving lastExit populated across attempts
+  it('clears attempt 1 exit evidence when beginAttempt starts attempt 2', () => {
+    const h = harness();
+    const run = h.diagnostics.start('claude-code');
+    run.beginAttempt(1);
+    run.processStarted();
+    run.processExited('failed', CliExitEvidence.from(137, 'SIGKILL', 'attempt-1-oom-stderr'));
+
+    run.beginAttempt(2);
+    run.failed(new CliFaultError('transport', 'synthetic attempt 2 transport failure'));
+
+    const [record] = h.records();
+    expect(record).toMatchObject({ attempt: 2, phase: 'transport', outcome: 'failed' });
+    expect(record).not.toHaveProperty('exitCode');
+    expect(record).not.toHaveProperty('signal');
+    expect(record).not.toHaveProperty('stderrTail');
+  });
+
+  // Story: A failing Claude Code CLI run attaches its real exit code and masked stderr tail to [ModelCliError] once
+  // Asked: 2026-12-16 · Source: Jonathon, FEATURE-memory-writers-unblock.md
+  // Catches: ClaudeCodeService.close not wiring CliExitEvidence into ModelCliDiagnosticRun.processExited
+  it('records exitCode and masked stderrTail once through ClaudeCodeService on process exit', async() => {
+    const sink = new CapturedDiagnosticSink();
+    const diagnostics = new ModelCliErrorDiagnostics(sink.write, () => 1_700_000_000_000, () => 'claude-exit-evidence');
+    const secret = 'sk-synthetic9876543210';
+    const processes = new SyntheticProcessSequence([
+      {
+        exitCode: 1,
+        stderr: `line-1\nline-2\nkey ${ secret }\n--dangerously-skip-permissions cannot be used with root/sudo privileges\n`,
+      },
+      {
+        exitCode: 0,
+        stdout: [
+          JSON.stringify({ type: 'user', isReplay: true, message: { content: 'synthetic test request' } }),
+          JSON.stringify({ type: 'result', result: 'Recovered.' }),
+        ],
+      },
+    ]);
+    vi.spyOn(providerSessionStore, 'get').mockResolvedValue(undefined);
+    vi.spyOn(providerSessionStore, 'set').mockResolvedValue(undefined);
+    vi.spyOn(providerSessionStore, 'delete').mockResolvedValue(undefined);
+    vi.spyOn(redisClient, 'get').mockResolvedValue(null);
+    vi.spyOn(redisClient, 'set').mockResolvedValue('OK');
+    vi.spyOn(providerUsageProvider.usage, 'record').mockResolvedValue(undefined);
+    vi.spyOn(providerUsageProvider.agentThreadUsage, 'record').mockResolvedValue(undefined);
+
+    const transport = new SyntheticProviderExecutionTransport(processes);
+    const service = new ClaudeCodeService(undefined, undefined, undefined, undefined, diagnostics);
+    const response = await withProviderExecutionTransport(transport, () => service.chatStream(
+      [{ role: 'system', content: 'Synthetic system' }, { role: 'user', content: 'Synthetic test request' }],
+      { onToken: () => {} },
+      { conversationId: 'synthetic-claude-exit', state: { metadata: { conversationId: 'synthetic-claude-exit', threadId: 'synthetic-claude-exit' } } as any },
+    ));
+
+    expect(response?.content).toBe('Recovered.');
+    const records = sink.lines.map(line => JSON.parse(line.slice(PREFIX.length)));
+    expect(records).toHaveLength(2);
+    expect(records[0]).toMatchObject({ cli: 'claude-code', outcome: 'retrying', exitCode: 1 });
+    expect(records[0].stderrTail).toContain('cannot be used with root/sudo privileges');
+    expect(records[0].stderrTail).not.toContain('line-1');
+    expect(records[0].stderrTail).not.toContain(secret);
+    expect(records[1]).toMatchObject({ cli: 'claude-code', outcome: 'recovered' });
+    expect(records[1]).not.toHaveProperty('exitCode');
+    expect(records[1]).not.toHaveProperty('stderrTail');
   });
 });

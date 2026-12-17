@@ -32,6 +32,7 @@ import { ProviderToolActivityReporter } from './ProviderToolActivityReporter';
 import {
   CliFaultError, CliHandoffFailure, isCliFault, isPermanentCliFailure, markSullaInternalFault, recoveryMessages, runWithCliFaultRecovery, terminateCliChild,
 } from './cliFaultRecovery';
+import { CliExitEvidence } from './CliExitEvidence';
 import { legacyProviderFailure, vaultBrokerFailure } from './failures';
 import { systemPromptFromMessages } from './cliSystemPromptFile';
 import { AgentAwarenessPolicy } from '../services/AgentAwarenessPolicy';
@@ -156,6 +157,18 @@ const CLAUDE_PROCESS_ENV = {
   DISABLE_AUTOUPDATER: '1',
   DISABLE_TELEMETRY: '1',
   DISABLE_ERROR_REPORTING: '1',
+} as const;
+
+/**
+ * Extra environment for Claude Code launched in the Sulla VM (guest runtime).
+ * `sulla-runtime exec` runs as root there, and Claude Code refuses
+ * --dangerously-skip-permissions as root ("cannot be used with root/sudo
+ * privileges", exit 1 before any output) unless IS_SANDBOX=1 marks the host
+ * as a sandbox. The VM is that sandbox. Agent containers run as a normal
+ * user and never need it.
+ */
+export const CLAUDE_GUEST_PROCESS_ENV = {
+  IS_SANDBOX: '1',
 } as const;
 
 /** Disable Claude Code's separate background memory-consolidation cycle. */
@@ -379,7 +392,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
     const shq = (s: string) => `'${ s.replace(/'/g, "'\\''") }'`;
 
     const envAssignments: string[] = [];
-    for (const [name, value] of Object.entries(CLAUDE_PROCESS_ENV)) envAssignments.push(`${ name }=${ value }`);
+    for (const [name, value] of Object.entries({ ...CLAUDE_PROCESS_ENV, ...CLAUDE_GUEST_PROCESS_ENV })) envAssignments.push(`${ name }=${ value }`);
     if (p.toolSessionId) envAssignments.push(`SULLA_TOOL_SESSION=${ shq(p.toolSessionId) }`);
     if (p.oauthToken) envAssignments.push(`CLAUDE_CODE_OAUTH_TOKEN=${ shq(p.oauthToken) }`);
     if (p.apiKey) envAssignments.push(`ANTHROPIC_API_KEY=${ shq(p.apiKey) }`);
@@ -2140,7 +2153,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           transcriptRecorder.recordExit({ code, signal });
           options.diagnosticRun?.processExited(options.signal?.aborted ? 'cancelled'
             : stalled ? 'timeout'
-              : code === 0 ? 'completed' : code === null ? 'unknown' : 'failed');
+              : code === 0 ? 'completed' : code === null ? 'unknown' : 'failed', CliExitEvidence.from(code, signal, stderrBuffer));
           logRunPhase();
           const awaitingForcedSettlement = !!terminationPromise && (options.signal?.aborted || stalled);
           stopHeartbeat();

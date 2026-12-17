@@ -11,6 +11,8 @@ import type { DomainWriterSession } from './DomainWriterSession';
 import { MemoryEngineWriterGate } from './DomainWriterRuntimeAdapters';
 import { DomainMemoryWriteLedger } from './DomainMemoryWriteLedger';
 import type { DomainMemoryWriteOutcomeSource } from './DomainMemoryWriteLedger';
+import { WriterFailureClassifier } from './WriterFailureClassifier';
+import type { WriterFailureClassifierPort } from './WriterFailureClassifier';
 import type {
   DomainWriterGraphRunner, DomainWriterRunResult, WriterBookmarkStore, WriterEnabledGate, WriterLogger, WriterMaterialSource, WriterTimerPort,
 } from './DomainWriterContracts';
@@ -103,11 +105,13 @@ export interface DomainMemoryWriterStats {
  * postpones or noMaterialMaxAgeMs is abandoned explicitly: logged as
  * abandoned_no_material with its thread id and counted, never silently.
  *
- * Failures are per thread: a thread whose review fails (provider error, no
- * reply, run timeout) is handed back alone and retried after backoff, while
- * every other thread of the batch is still reviewed and acked. A thread that
- * keeps failing is parked (acked unreviewed, logged) once the inbox says it is
- * out of attempts, so one poison thread can never stall the domain.
+ * Failures stop the rest of the batch and back off: provider/infrastructure
+ * outages and any unreached threads behind a failure are returned uncounted
+ * with backoff instead of consuming attempts, while thread-scoped failures
+ * (no reply, run timeout, refused write, poison-thread errors) consume an
+ * attempt, are handed back while attempts remain, and are parked (acked
+ * unreviewed, logged) once the inbox says attempts are exhausted so one
+ * poison thread can never stall the domain.
  * Already-advanced bookmarks keep a retry from re-reviewing ranges, and the
  * storage duplicate key absorbs a range whose bookmark did not advance.
  * A run whose last domain-memory write was refused counts as a failed thread
@@ -149,6 +153,7 @@ export class DomainMemoryWriter {
     private readonly now: () => number = Date.now,
     private readonly gate: WriterEnabledGate = new MemoryEngineWriterGate(),
     private readonly writes: DomainMemoryWriteOutcomeSource = new DomainMemoryWriteLedger(),
+    private readonly failureClassifier: WriterFailureClassifierPort = new WriterFailureClassifier(),
   ) {
     this.options = { ...DEFAULT_DOMAIN_MEMORY_WRITER_OPTIONS, ...options };
   }
@@ -227,9 +232,11 @@ export class DomainMemoryWriter {
 
   /**
    * Review every thread of the batch, each on its own. Succeeded and parked
-   * threads are acked; failed threads with attempts left (and threads never
-   * reached because the writer stopped) are handed back alone. True when every
-   * thread succeeded; false when any failed (the writer then backs off).
+   * threads are acked; outage failures and unreached threads behind a failure
+   * are returned uncounted with backoff; thread-scoped failures with attempts
+   * left (and threads never reached because the writer stopped) are handed
+   * back. True when every thread succeeded; false when any failed (the writer
+   * then backs off).
    */
   private async processBatch(batch: MemoryWriterInboxBatch): Promise<boolean> {
     this.counters.batches++;
@@ -243,9 +250,20 @@ export class DomainMemoryWriter {
       let abandoned = 0;
       let parked = 0;
       let firstError: unknown = null;
+      // Provider/infrastructure outage failures (and threads left unreviewed
+      // behind any failure) return uncounted so an outage never consumes
+      // attempts or parks threads. Thread-scoped failures still consume an
+      // attempt so a poison thread parks once its attempts are used.
+      const returnUncounted: string[] = [];
       for (const thread of batch.threads) {
         if (this.stopped) {
           handBack.push(thread.threadId);
+          continue;
+        }
+        if (firstError !== null) {
+          // One failed model run stops the batch: the rest wait for the backoff
+          // instead of each launching another doomed run right away.
+          returnUncounted.push(thread.threadId);
           continue;
         }
         try {
@@ -289,7 +307,12 @@ export class DomainMemoryWriter {
             continue;
           }
           firstError ??= error;
-          if (this.inbox.canRetryFailure(thread)) {
+          if (this.failureClassifier.isOutageError(error)) {
+            returnUncounted.push(thread.threadId);
+            this.logger.warn('[MemoryWriter] thread review failed due to provider outage; returning uncounted', {
+              domain: this.domain, batchId: batch.batchId, threadId: thread.threadId, attempts: thread.attempts, error: this.errorName(error),
+            });
+          } else if (this.inbox.canRetryFailure(thread)) {
             handBack.push(thread.threadId);
             this.logger.warn('[MemoryWriter] thread review failed; handing it back', {
               domain: this.domain, batchId: batch.batchId, threadId: thread.threadId, attempts: thread.attempts, error: this.errorName(error),
@@ -304,12 +327,13 @@ export class DomainMemoryWriter {
         }
       }
       if (handBack.length) await this.inbox.releaseThreads(batch.batchId, handBack);
+      if (returnUncounted.length) await this.inbox.returnUncounted(batch.batchId, returnUncounted, this.nextBackoffMs());
       if (idle.length) await this.inbox.defer(batch.batchId, idle);
       for (const [delayMs, threadIds] of postponed) await this.inbox.postpone(batch.batchId, threadIds, delayMs);
       const acked = await this.inbox.ack(batch.batchId);
       this.logger.info(this.event('batch_done', {
         batchId: batch.batchId, threads: batch.threads.length, reviewed: reviewedThreads, deferred: idle.length,
-        caughtUp, awaitingMaterial: awaiting, abandonedNoMaterial: abandoned, parked, handedBack: handBack.length, completed: acked.completed, requeued: acked.requeued,
+        caughtUp, awaitingMaterial: awaiting, abandonedNoMaterial: abandoned, parked, handedBack: handBack.length, returnedUncounted: returnUncounted.length, completed: acked.completed, requeued: acked.requeued,
       }));
       if (firstError !== null) {
         this.fail(batch.batchId, firstError);
@@ -474,10 +498,15 @@ export class DomainMemoryWriter {
     }
   }
 
+  /** The backoff the next fail() will set: doubles per consecutive failed batch, capped. */
+  private nextBackoffMs(): number {
+    return Math.min(this.options.maxBackoffMs, this.options.backoffMs * 2 ** Math.min(30, this.consecutiveFailures));
+  }
+
   private fail(batchId: string | null, error: unknown): void {
+    const delay = this.nextBackoffMs();
     this.counters.failures++;
     this.consecutiveFailures++;
-    const delay = Math.min(this.options.maxBackoffMs, this.options.backoffMs * 2 ** (this.consecutiveFailures - 1));
     this.retryAt = this.now() + delay;
     this.logger.warn('[MemoryWriter] batch failed; retrying later', {
       domain: this.domain, batchId, retryInMs: delay, error: this.errorName(error),
