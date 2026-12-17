@@ -60,6 +60,22 @@ export interface DailyUsageSummary extends UsageAggregate {
   date: string;
   providers: Array<{ id: string; label: string; totalTokens: number }>;
 }
+export interface UnpricedModelUsage {
+  providerId: string;
+  model: string;
+  totalTokens: number;
+  requestCount: number;
+}
+export interface UsagePricingCoverage {
+  catalogVersion: string;
+  catalogHash: string;
+  referenceTime: string;
+  pricedTokens: number;
+  unpricedTokens: number;
+  totalTokens: number;
+  pricingCoverageRatio: number;
+  unpricedModels: UnpricedModelUsage[];
+}
 export interface UsageSummary {
   generatedAt: string;
   windowHours: number;
@@ -69,6 +85,7 @@ export interface UsageSummary {
   models: ModelUsageSummary[];
   daily: DailyUsageSummary[];
   limits: Record<string, UsageLimitSnapshot | null>;
+  pricing: UsagePricingCoverage;
 }
 export interface NormalizedUsageRecord extends CliUsageRecord {
   providerId: string;
