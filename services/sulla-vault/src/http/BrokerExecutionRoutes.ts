@@ -32,7 +32,9 @@ export class BrokerExecutionRoutes {
         if (timeline) timeline.measureSync('callerIdentityMs', () => localAuthority.requireBrokerIdentity(identity.serviceId, identity.token));
         else localAuthority.requireBrokerIdentity(identity.serviceId, identity.token);
         this.calls.trustAuthenticatedCorrelation(request, response);
-        const controller = request.body?.operation === 'clerk.backend' ? new AbortController() : undefined;
+        const controller = request.body?.operation === 'clerk.backend' || request.body?.operation === 'twilio.api'
+          ? new AbortController()
+          : undefined;
         if (controller) response.once('close', () => {
           if (!response.writableFinished) controller.abort();
         });
