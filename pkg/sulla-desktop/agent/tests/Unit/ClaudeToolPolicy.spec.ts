@@ -44,4 +44,32 @@ describe('delegated Claude native-tool policy', () => {
     expect(denied).toEqual(expect.arrayContaining(SUPPORT_NATIVE_TOOL_DENYLIST.split(' ')));
     expect(denied).toContain('Bash');
   });
+
+  // Story: The eight domain memory writers can still run `sulla memory/<tool>` through Bash after moving to the subconscious model slot
+  // Asked: 2026-12-16 · Source: FEATURE-memory-writers-unblock.md / PR #4057 (AC-3 & Break-It Charter, Jonathon)
+  // Catches: the slot move silently stripping Bash/Read/Write from the writers so no memory is ever recorded
+  it('does not deny Bash to a domain memory writer on the subconscious slot', () => {
+    const denied = policy.disallowedToolsFor({ modelSlot: 'subconscious', isSubAgent: true, domainMemoryWriter: true }).split(' ');
+    for (const tool of ['Bash', 'Read', 'Write', 'Edit']) expect(denied).not.toContain(tool);
+    expect(denied).toEqual(expect.arrayContaining(BASE_DISALLOWED_TOOLS.split(' ')));
+    expect(denied).toEqual(expect.arrayContaining(DELEGATED_NATIVE_TOOL_DENYLIST.split(' ')));
+  });
+
+  // Story: Other subconscious callers (summarizer, digester, dreamer, recall) keep the native-tool denylist; only the writers are exempt
+  // Asked: 2026-12-16 · Source: FEATURE-memory-writers-unblock.md / PR #4057 (AC-3 & Break-It Charter, Jonathon)
+  // Catches: the writer allowance leaking to every subconscious caller (or a truthy-but-not-true flag), handing them host shell access
+  it('still denies native actor tools to subconscious callers without the writer flag', () => {
+    const callers: Record<string, unknown>[] = [
+      { modelSlot: 'subconscious' },
+      { modelSlot: 'subconscious', isSubAgent: true },
+      { modelSlot: 'subconscious', isSubAgent: true, domainMemoryWriter: false },
+      { modelSlot: 'subconscious', isSubAgent: true, domainMemoryWriter: 'true' },
+      { modelSlot: 'subconscious', isSubAgent: true, domainMemoryWriter: 1 },
+    ];
+    for (const metadata of callers) {
+      const denied = policy.disallowedToolsFor(metadata).split(' ');
+      expect(denied).toEqual(expect.arrayContaining(SUBCONSCIOUS_NATIVE_TOOL_DENYLIST.split(' ')));
+      expect(denied).toContain('Bash');
+    }
+  });
 });

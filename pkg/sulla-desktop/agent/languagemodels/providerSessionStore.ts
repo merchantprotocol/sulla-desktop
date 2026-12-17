@@ -127,6 +127,33 @@ export class ProviderSessionStore {
     return removed;
   }
 
+  /**
+   * Removes every provider's stored session for one conversation/thread id,
+   * whatever provider ran it: `<provider>_session:<threadId>` (Claude Code and
+   * the generic CLI agents) and `<provider>_session:<threadId>@<model>` (Codex).
+   * Returns the removed keys.
+   */
+  async deleteForThread(threadId: string): Promise<string[]> {
+    if (!threadId) throw new Error('Provider session thread id must not be empty');
+    const removed: string[] = [];
+    await this.mutate(entries => {
+      for (const key of Object.keys(entries)) {
+        if (!this.keyBelongsToThread(key, threadId)) continue;
+        removed.push(key);
+        delete entries[key];
+      }
+    });
+    await Promise.all(removed.map(key => this.cache.del(key).catch(() => undefined)));
+    return removed;
+  }
+
+  private keyBelongsToThread(key: string, threadId: string): boolean {
+    const separator = key.indexOf('_session:');
+    if (separator < 0) return false;
+    const conversation = key.slice(separator + '_session:'.length);
+    return conversation === threadId || conversation.startsWith(`${ threadId }@`);
+  }
+
   private async readFile(): Promise<SessionFile> {
     try {
       const parsed = JSON.parse(await fs.readFile(this.filePath, 'utf8')) as Partial<SessionFile>;

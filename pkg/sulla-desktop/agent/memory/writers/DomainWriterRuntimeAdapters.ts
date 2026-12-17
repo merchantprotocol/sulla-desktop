@@ -125,14 +125,16 @@ export class ThreadTokenUsageProbe implements WriterContextUsageProbe {
 }
 
 /**
- * Forgets the stored Claude Code session of a retired writer thread. Codex
- * keys its session on <thread>@<model>; that entry is never read again once
- * the thread id rotates and expires with the store TTL.
+ * Forgets the stored provider session of a retired writer thread, whichever
+ * provider the subconscious slot routed it to (Claude Code, Codex's
+ * <thread>@<model> key, or any other CLI agent). The thread id rotates on
+ * reset, so nothing resumes the old session either way; this only stops dead
+ * entries from lingering until the store TTL.
  */
 export class ProviderSessionStoreDropper implements WriterProviderSessionDropper {
   async drop(threadId: string): Promise<void> {
     const { providerSessionStore } = await import('../../languagemodels/providerSessionStore');
-    await providerSessionStore.delete(`claude_code_session:${ threadId }`);
+    await providerSessionStore.deleteForThread(threadId);
   }
 }
 
