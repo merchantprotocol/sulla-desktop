@@ -83,6 +83,25 @@ export class CanonicalThreadReconciler {
       return live.status === 'running'
         || (live.status === 'error' && live.error === INTERRUPTED_RESTART_ERROR);
     }
+    // Resolved decision cards in Postgres must never be reopened by a stale pending copy.
+    if (
+      live.kind === 'tool_approval'
+      && durable.kind === 'tool_approval'
+      && (!live.decision || live.decision === 'pending')
+      && Boolean(durable.decision)
+      && durable.decision !== 'pending'
+    ) {
+      return true;
+    }
+    if (
+      live.kind === 'tool_question'
+      && durable.kind === 'tool_question'
+      && (!live.status || live.status === 'pending')
+      && Boolean(durable.status)
+      && durable.status !== 'pending'
+    ) {
+      return true;
+    }
     return false;
   }
 
@@ -95,6 +114,7 @@ export class CanonicalThreadReconciler {
     for (const message of canonical) canonicalById.set(String(message.id), message);
     const canonicalByLogical = this.identity.latestByKey(canonical);
 
+    const existingDirty = new Set<string>(input.existingDirtyIds ? [...input.existingDirtyIds].map(String) : []);
     const oldestCanonical = this.oldestCanonicalMessage(canonical);
     const pageBoundary: LiveThreadPageBoundary | undefined = page?.hasMore && oldestCanonical
       ? {
@@ -102,6 +122,7 @@ export class CanonicalThreadReconciler {
         oldestCreatedAt: this.timestamps.isValidTimestamp(oldestCanonical.createdAt)
           ? oldestCanonical.createdAt
           : undefined,
+        ...(existingDirty.size > 0 ? { protectedLiveIds: existingDirty } : {}),
       }
       : undefined;
 
@@ -119,7 +140,7 @@ export class CanonicalThreadReconciler {
         continue;
       }
       if (page?.hasMore && oldestCanonical) {
-        if (this.isExcludedPrePage(message, index, firstCanonicalLiveIndex, oldestCanonical, isRemote)) {
+        if (this.isExcludedPrePage(message, index, firstCanonicalLiveIndex, oldestCanonical, isRemote, existingDirty)) {
           droppedPrePageIds.add(String(message.id));
           continue;
         }
@@ -162,7 +183,6 @@ export class CanonicalThreadReconciler {
       }
     }
 
-    const existingDirty = new Set<string>(input.existingDirtyIds ? [...input.existingDirtyIds].map(String) : []);
     const idsToDiscard = new Set<string>([...droppedPrePageIds, ...replacedLiveIds]);
     const dirtyMap = new Map<string, Message>();
 
@@ -523,11 +543,22 @@ export class CanonicalThreadReconciler {
     firstCanonicalLiveIndex: number,
     oldestCanonical: Message,
     isRemote: boolean,
+    existingDirty: ReadonlySet<string>,
   ): boolean {
-    if (firstCanonicalLiveIndex >= 0 && liveIndex < firstCanonicalLiveIndex) return true;
-
     const msgValid = this.timestamps.isValidTimestamp(message.createdAt);
     const oldestValid = this.timestamps.isValidTimestamp(oldestCanonical.createdAt);
+    const isDirty = existingDirty.has(String(message.id));
+
+    if (isDirty) {
+      if (msgValid && oldestValid) {
+        return message.createdAt < oldestCanonical.createdAt;
+      }
+      if (!oldestValid) return false;
+      return firstCanonicalLiveIndex >= 0 && liveIndex < firstCanonicalLiveIndex;
+    }
+
+    if (firstCanonicalLiveIndex >= 0 && liveIndex < firstCanonicalLiveIndex) return true;
+
     if (msgValid && oldestValid) {
       if (message.createdAt < oldestCanonical.createdAt) return true;
       if (message.createdAt === oldestCanonical.createdAt) {

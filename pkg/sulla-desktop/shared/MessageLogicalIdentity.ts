@@ -44,6 +44,8 @@ export interface IdentifiableMessageLike {
   readonly metadata?:            unknown;
   readonly approvalId?:          unknown;
   readonly questionId?:          unknown;
+  readonly decision?:            unknown;
+  readonly status?:              unknown;
   readonly toolApproval?:        unknown;
   readonly toolQuestion?:        unknown;
   readonly threadId?:            unknown;
@@ -183,11 +185,13 @@ export class MessageLogicalIdentity {
     const nested = this.asRecord(item.toolApproval);
     const approvalId = this.nonEmptyString(item.approvalId) ?? this.nonEmptyString(nested?.approvalId);
     if (!approvalId) return undefined;
+    const decision = this.nonEmptyString(item.decision) ?? this.nonEmptyString(nested?.decision);
+    const disposition = decision === 'approved' || decision === 'denied' || decision === 'timed_out' ? 1 : 0;
     return {
       key: `decision-approval:${ approvalId }`,
       category: 'decision_approval',
       attempt: 0,
-      disposition: 0,
+      disposition,
       preserveStoredId: true,
     };
   }
@@ -196,11 +200,13 @@ export class MessageLogicalIdentity {
     const nested = this.asRecord(item.toolQuestion);
     const questionId = this.nonEmptyString(item.questionId) ?? this.nonEmptyString(nested?.questionId);
     if (!questionId) return undefined;
+    const status = this.nonEmptyString(item.status) ?? this.nonEmptyString(nested?.status);
+    const disposition = status === 'answered' || status === 'timed_out' ? 1 : 0;
     return {
       key: `decision-question:${ questionId }`,
       category: 'decision_question',
       attempt: 0,
-      disposition: 0,
+      disposition,
       preserveStoredId: true,
     };
   }

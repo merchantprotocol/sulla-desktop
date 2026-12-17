@@ -20,6 +20,8 @@ type Identified = IdentifiableMessageLike & {
 export interface LiveThreadPageBoundary {
   hasMore: boolean;
   oldestCreatedAt?: number;
+  /** Live message ids known to be dirty in the current session (never excluded when oldestCreatedAt is unavailable). */
+  protectedLiveIds?: ReadonlySet<string>;
 }
 
 /** Collection item ids the live chat removed while the stored copy was unknown. */
@@ -282,11 +284,13 @@ export class LiveThreadStateMerge<S extends MergeableThreadState = MergeableThre
     oldestBoundary: number | undefined,
   ): boolean {
     if (!pageBoundary?.hasMore) return false;
-    if (firstMatchedLiveIndex >= 0 && liveIndex < firstMatchedLiveIndex) return true;
     if (oldestBoundary !== undefined && this.timestamps.isValidTimestamp(candidate.createdAt)) {
-      if (candidate.createdAt < oldestBoundary) return true;
+      return candidate.createdAt < oldestBoundary;
     }
-    return false;
+    if (oldestBoundary === undefined && pageBoundary.protectedLiveIds?.has(candidate.id)) {
+      return false;
+    }
+    return firstMatchedLiveIndex >= 0 && liveIndex < firstMatchedLiveIndex;
   }
 
   private insertChronologically<T extends Identified>(merged: T[], candidate: T): void {

@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { ConversationDecisionPayloadGuard, type DecisionStatusGuardSqlRefs } from './ConversationDecisionPayloadGuard';
+
 export interface TimestampGuardSqlRefs {
   existingCreatedAt: string;
   existingPayload:   string;
@@ -15,7 +17,8 @@ export interface TimestampGuardSqlRefs {
 /**
  * Generates reusable SQL expressions that prevent local (non-remote)
  * conversation_messages conflict/update writes from drifting timestamps
- * forward on chat reopen or replay.
+ * forward on chat reopen or replay, and prevents replayed `pending`
+ * decision cards from overwriting already-resolved Postgres rows.
  *
  * Accepts any finite positive epoch millisecond value (> 0) so synthetic
  * timestamp fixtures work unchanged, and uses ROUND((EXTRACT(EPOCH ...) * 1000)::numeric)
@@ -23,6 +26,10 @@ export interface TimestampGuardSqlRefs {
  */
 export class ConversationMessageTimestampGuard {
   private static readonly MAX_SAFE_BIGINT_MS = '9223372036854775000';
+
+  constructor(
+    private readonly decisionGuard: ConversationDecisionPayloadGuard = new ConversationDecisionPayloadGuard(),
+  ) {}
 
   /** Rounded positive epoch ms from a timestamptz expression, or NULL if non-positive/missing. */
   columnMsSql(timestampExpr: string): string {
@@ -92,38 +99,52 @@ export class ConversationMessageTimestampGuard {
 
   /**
    * Guarded payload expression for both SET payload = ... and WHERE payload IS DISTINCT FROM ...:
-   * - Remote rows keep incomingPayload verbatim.
    * - Local object payloads clamp payload.createdAt to earliest_ms (never drifting forward,
    *   allowing earlier corrections) and clamp payload.startedAt to LEAST(startedAt, earliest_ms)
    *   for thinking/streaming/interim rows when startedAt > clamped_started_ms.
-   * Applying the identical expression in SET and WHERE turns reopen-only timestamp drift into
-   * a clean Postgres no-op without bumping updated_at.
+   * - Resolved `tool_approval` / `tool_question` rows preserve their terminal decision/status/answers
+   *   against replayed `pending` (or missing-decision/status) frames even if timestamps are null.
+   * Applying the identical expression in SET and WHERE turns reopen-only timestamp drift and
+   * stale pending decision replays into clean Postgres no-ops without bumping updated_at.
    */
   payloadSql(refs: TimestampGuardSqlRefs): string {
     const earliestMs = this.earliestMsSql(refs);
     const incomingStartedAtMs = this.positivePayloadMsSql(refs.incomingPayload, 'startedAt');
     const existingStartedAtMs = this.positivePayloadMsSql(refs.existingPayload, 'startedAt');
     const clampedStartedAtMs = `LEAST(${ incomingStartedAtMs }, ${ existingStartedAtMs }, ${ earliestMs })`;
-    const remoteBranch = refs.remoteFlag
-      ? `WHEN ${ refs.remoteFlag } THEN ${ refs.incomingPayload }\n      `
-      : '';
+    const decisionRefs = {
+      existingPayload: refs.existingPayload,
+      incomingPayload: refs.incomingPayload,
+    };
+    const baseObjectPayload = this.decisionGuard.baseObjectPayloadSql(decisionRefs);
+    const decisionPatch = this.decisionGuard.preservePatchSql(decisionRefs);
+    const remoteGuard = refs.remoteFlag ? `NOT (${ refs.remoteFlag }) AND ` : '';
     return `(CASE
-      ${ remoteBranch }WHEN jsonb_typeof(${ refs.incomingPayload }) <> 'object' THEN ${ refs.incomingPayload }
-      WHEN ${ earliestMs } IS NULL THEN ${ refs.incomingPayload }
-      ELSE ${ refs.incomingPayload }
+      WHEN jsonb_typeof(${ refs.incomingPayload }) IS DISTINCT FROM 'object' THEN ${ refs.incomingPayload }
+      ELSE ${ baseObjectPayload }
         || CASE
-             WHEN (${ refs.incomingPayload } ? 'createdAt')
-               OR (jsonb_typeof(${ refs.existingPayload }) = 'object' AND ${ refs.existingPayload } ? 'createdAt')
+             WHEN ${ remoteGuard }${ earliestMs } IS NOT NULL
+              AND (
+                (${ refs.incomingPayload } ? 'createdAt')
+                OR (jsonb_typeof(${ refs.existingPayload }) = 'object' AND ${ refs.existingPayload } ? 'createdAt')
+              )
              THEN jsonb_build_object('createdAt', ${ earliestMs })
              ELSE '{}'::jsonb
            END
         || CASE
-             WHEN (${ refs.incomingPayload }->>'kind') IN ('thinking', 'streaming', 'interim')
+             WHEN ${ remoteGuard }${ earliestMs } IS NOT NULL
+              AND (${ refs.incomingPayload }->>'kind') IN ('thinking', 'streaming', 'interim')
               AND ${ incomingStartedAtMs } IS NOT NULL
               AND ${ incomingStartedAtMs } > ${ clampedStartedAtMs }
              THEN jsonb_build_object('startedAt', ${ clampedStartedAtMs })
              ELSE '{}'::jsonb
            END
+        || ${ decisionPatch }
     END)`;
+  }
+
+  /** Guarded `conversation_messages.status` column expression paired with `payloadSql`. */
+  statusSql(refs: DecisionStatusGuardSqlRefs): string {
+    return this.decisionGuard.statusSql(refs);
   }
 }

@@ -550,14 +550,16 @@ export class RepairReopenedChatMessageTimes {
           b.col_ms,
           CASE
             WHEN jsonb_typeof(b.payload->'createdAt') = 'number'
-            THEN (b.payload->>'createdAt')::numeric > b.col_ms + ${ thresholdMs }
+            THEN (b.payload->>'createdAt')::numeric <= 0
+              OR (b.payload->>'createdAt')::numeric > b.col_ms + ${ thresholdMs }
             ELSE TRUE
           END AS needs_created_at_fix,
           CASE
             WHEN b.payload->>'kind' IN ('thinking', 'streaming', 'interim')
             THEN CASE
               WHEN jsonb_typeof(b.payload->'startedAt') = 'number'
-              THEN (b.payload->>'startedAt')::numeric > b.col_ms + ${ thresholdMs }
+              THEN (b.payload->>'startedAt')::numeric <= 0
+                OR (b.payload->>'startedAt')::numeric > b.col_ms + ${ thresholdMs }
               ELSE FALSE
             END
             ELSE FALSE
