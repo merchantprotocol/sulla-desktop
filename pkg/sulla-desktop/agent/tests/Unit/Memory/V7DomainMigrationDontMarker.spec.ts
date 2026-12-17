@@ -158,9 +158,9 @@ describe('V7DomainMigration @3 DON\'T marker', { timeout: 60_000 }, () => {
   it('corrects exactly the unmarked DON\'T heads of old @1 rows and nothing else', async() => {
     await old1.run();
     expect(await contentOf('dont-scoped')).not.toContain("DON'T:"); // the old rendering lost the negation
-    const before = await snapshot();
     const updatedBefore = await rows(db, 'SELECT observation_id, updated_at FROM multi_domain_observations ORDER BY observation_id');
     await writerRevises('dont-sulla', V1);
+    const before = await snapshot();
 
     const result = await v3.run();
     expect(metric(result, 'revisions_superseded')).toBe(2); // dont-scoped + dont-global; dont-sulla (writer) and dont-marked (already marked) stay
