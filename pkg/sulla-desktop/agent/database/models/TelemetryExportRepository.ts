@@ -118,7 +118,7 @@ export class TelemetryExportRepository {
   // on invalid calendar dates; Node-side timestamp check covers leap days and arbitrary ISO dates.
   private static readonly PG_SAFE_ISO_TS_RE =
     '^[0-9]{4}-((0[13578]|1[02])-(0[1-9]|[12][0-9]|3[01])|(0[469]|11)-(0[1-9]|[12][0-9]|30)|02-(0[1-9]|1[0-9]|2[0-8]))[T ]([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$';
-  private static readonly PG_EPOCH_MS_RE = '^[0-9]{12,16}$';
+  private static readonly PG_EPOCH_MS_RE = '^[0-9]{12,15}$';
   private static readonly TOOL_RESULT_TIMESTAMP_KEYS: readonly string[] = Object.freeze([
     'completedAt',
     'finishedAt',
@@ -747,16 +747,13 @@ export class TelemetryExportRepository {
    * ISO-8601 timestamp or Unix epoch-ms value strictly greater than `throughParam`.
    */
   private jsonTimestampAfterSql(jsonTextExpr: string, throughParam: string): string {
-    const expr = `(${ jsonTextExpr })`;
+    const expr = `NULLIF(btrim(${ jsonTextExpr }), '')`;
     return `(
-      (
-        ${ expr } ~ '${ TelemetryExportRepository.PG_SAFE_ISO_TS_RE }'
-        AND (${ expr })::timestamptz > ${ throughParam }::timestamptz
-      )
-      OR (
-        ${ expr } ~ '${ TelemetryExportRepository.PG_EPOCH_MS_RE }'
-        AND to_timestamp(((${ expr })::double precision) / 1000.0) > ${ throughParam }::timestamptz
-      )
+      CASE
+        WHEN ${ expr } ~ '${ TelemetryExportRepository.PG_SAFE_ISO_TS_RE }' THEN (${ expr })::timestamptz > ${ throughParam }::timestamptz
+        WHEN ${ expr } ~ '${ TelemetryExportRepository.PG_EPOCH_MS_RE }' THEN to_timestamp(((${ expr })::double precision) / 1000.0) > ${ throughParam }::timestamptz
+        ELSE FALSE
+      END
     )`;
   }
 

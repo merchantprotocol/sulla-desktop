@@ -170,7 +170,7 @@ export class SessionCostUsageExtractor {
         if (!usage) continue;
 
         const rawInput = this.safeCount(usage.input_tokens);
-        const rawCached = this.safeCount(usage.cached_input_tokens ?? usage.cache_read_input_tokens);
+        const rawCached = this.safeCount(this.extractCodexCachedTokens(usage));
         const rawCacheWrite = this.safeCount(usage.cache_write_input_tokens ?? usage.cache_creation_input_tokens);
         // reasoning_output_tokens is already included inside output_tokens — never add it!
         const rawOutput = this.safeCount(usage.output_tokens);
@@ -532,6 +532,18 @@ export class SessionCostUsageExtractor {
 
   private sessionKey(canonicalThreadId: string, cliSessionId: string): string {
     return `${ canonicalThreadId }\u0000${ cliSessionId }`;
+  }
+
+  private extractCodexCachedTokens(usage: Readonly<Record<string, unknown>>): unknown {
+    const direct = usage.cached_input_tokens ?? usage.cache_read_input_tokens;
+    if (direct !== undefined && direct !== null) {
+      return direct;
+    }
+    const details = usage.input_tokens_details;
+    if (details && typeof details === 'object' && !Array.isArray(details)) {
+      return (details as Readonly<Record<string, unknown>>).cached_tokens;
+    }
+    return undefined;
   }
 
   private safeCount(value: unknown): number {

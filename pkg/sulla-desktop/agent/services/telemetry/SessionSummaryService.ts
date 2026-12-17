@@ -94,7 +94,7 @@ export class SessionSummaryService {
   ): Promise<SessionSummaryReport> {
     const includeCost = options.includeCost !== false;
     const includeDiagnostics = options.includeDiagnostics !== false;
-    const rowCap = this.clampPositiveInt(options.rowCap ?? boundary.coverage.rowCap, this.defaults.defaultRowCap);
+    const rowCap = this.clampPositiveInt(options.rowCap, this.defaults.defaultRowCap);
     const topToolsLimit = this.clampPositiveInt(options.topToolsLimit, this.defaults.defaultTopToolsLimit);
     const timeoutMs = this.clampPositiveInt(options.timeoutMs, this.defaults.statementTimeoutMs);
     const walletPattern = this.walletGuard.originPatternSource();
@@ -516,6 +516,7 @@ export class SessionSummaryService {
     }
 
     // 2. Unhealthy child jobs observed at or before `through`.
+    const evaluatedJobIds = new Set<string>();
     const reportedUnhealthyJobs = new Set<string>();
     if (isFrozenScope) {
       // MF-4 & GAP-A3-5: For frozen scopes, derive CHILD_JOB_UNHEALTHY from frozen
@@ -561,6 +562,7 @@ export class SessionSummaryService {
       }
     } else {
       for (const jobRow of jobRows) {
+        evaluatedJobIds.add(jobRow.jobId);
         const finishedMs = jobRow.finishedAtMs ?? (jobRow.finishedAt ? Date.parse(jobRow.finishedAt) : Number.NaN);
         const finishedWithinBoundary = Number.isFinite(finishedMs) && finishedMs <= throughMs;
         const status = (jobRow.taskStatus ?? jobRow.jobStatus ?? '').toLowerCase();
@@ -582,7 +584,14 @@ export class SessionSummaryService {
       }
 
       for (const node of treeNodes) {
-        if (node.depth === 0 || !node.jobId || reportedUnhealthyJobs.has(node.jobId)) continue;
+        if (
+          node.depth === 0
+          || !node.jobId
+          || evaluatedJobIds.has(node.jobId)
+          || reportedUnhealthyJobs.has(node.jobId)
+        ) {
+          continue;
+        }
         const status = (node.status ?? '').toLowerCase();
         if (!SessionSummaryService.UNHEALTHY_JOB_STATUSES.has(status)) continue;
         reportedUnhealthyJobs.add(node.jobId);
