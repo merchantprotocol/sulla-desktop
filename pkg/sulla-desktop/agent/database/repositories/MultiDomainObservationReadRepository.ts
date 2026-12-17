@@ -4,11 +4,13 @@
 
 import { postgresClient } from '../PostgresClient';
 import type {
+  MultiDomainObservationInstallerListInput,
   MultiDomainObservationListInput,
   MultiDomainObservationRecord,
   MultiDomainObservationSearchInput,
 } from '../../memory/MultiDomainObservationContracts';
 import { MultiDomainObservationRecordMapper, type MultiDomainObservationRecordRow } from './MultiDomainObservationRecordMapper';
+import { SeededDomainObservationRepository } from './SeededDomainObservationRepository';
 
 export interface MultiDomainObservationQueryDatabase {
   query<T = any>(text: string, params?: any[]): Promise<T[]>;
@@ -43,9 +45,25 @@ export class MultiDomainObservationReadRepository {
         AND ($2::boolean OR o.status = 'active')
         AND ($3::text IS NULL OR r.level = $3)
         AND ($4::text IS NULL OR r.source_conversation_id = $4)
+        AND (NOT $7::boolean OR NOT ${ SeededDomainObservationRepository.INSTALLER_REVISION_SQL })
       ORDER BY o.updated_at DESC, r.observation_id
       LIMIT $5 OFFSET $6`,
-    [[...input.domains], input.includeArchived, input.level ?? null, input.sourceConversationId ?? null, input.limit, input.offset]);
+    [[...input.domains], input.includeArchived, input.level ?? null, input.sourceConversationId ?? null, input.limit, input.offset,
+      input.excludeInstallerRows === true]);
+    return rows.map(row => this.mapper.toRecord(row));
+  }
+
+  /**
+   * Active current revisions the memory seed or a memory pack authored (see SeededDomainObservationRepository),
+   * newest-updated first. Uses the current-revision domain index; the installer predicate filters within it.
+   */
+  async listInstallerAuthored(input: MultiDomainObservationInstallerListInput): Promise<MultiDomainObservationRecord[]> {
+    const rows = await this.database.query<MultiDomainObservationRecordRow>(`${ this.mapper.select }
+      WHERE r.domain = ANY($1::text[]) AND r.scope = 'global' AND r.is_current AND o.status = 'active'
+        AND ${ SeededDomainObservationRepository.INSTALLER_REVISION_SQL }
+      ORDER BY o.updated_at DESC, r.observation_id
+      LIMIT $2`,
+    [[...input.domains], input.limit]);
     return rows.map(row => this.mapper.toRecord(row));
   }
 

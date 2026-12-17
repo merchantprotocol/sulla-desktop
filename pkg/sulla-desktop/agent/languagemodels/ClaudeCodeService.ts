@@ -856,8 +856,9 @@ Rules that apply on every turn:
      the exact existing command.
   4. Sulla's knowledge about this environment (tools, workflows, functions,
      sub-agents, host/VM behavior, its own source repository) arrives through
-     memory recall: \`sulla.md\`, \`project-*.md\` subject pages and
-     \`skills.md\`. Read them before guessing.
+     memory recall: the \`<brain_memory>\` block from the eight-domain memory
+     store. Read it before guessing; search more with
+     \`sulla memory/search_domain_memory\`.
 - Scheduling → Sulla Workflows (\`sulla workflow/import_workflow\`), never CronCreate or cron
 - Git/GitHub → \`sulla github/git_push\` / \`sulla github/git_pull\`, never SSH or raw curl
 - Browser → \`sulla browser/tab\` with action \`upsert\` or \`remove\` only
@@ -883,7 +884,8 @@ Every time, in this order:
    confirmed by searching that no cataloged tool covers the job.
 2. NEED TO KNOW HOW SOMETHING WORKS — running sub-agents, scheduling, git, the
    browser, functions, workflows, any internal procedure — read
-   your recalled memory FIRST (\`skills.md\` and the subject pages). The
+   your recalled memory FIRST (the \`<brain_memory>\` block, then
+   \`sulla memory/search_domain_memory\`). The
    \`search\` tool also searches Sulla's shipped knowledge pack by default.
 
 This is a hard rule, not a suggestion: catalog and memory first, improvise last.

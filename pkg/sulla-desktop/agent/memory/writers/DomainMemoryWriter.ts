@@ -8,7 +8,7 @@ import type { MemoryWriterInboxBatch, MemoryWriterInboxService } from '../writer
 import type { ClaimedInboxThread } from '../../app/Repositories/MemoryWriterInboxRepository';
 import type { DomainWriterMaterialFormatter } from './DomainWriterMaterialFormatter';
 import type { DomainWriterSession } from './DomainWriterSession';
-import { MemoryEngineWriterGate } from './DomainWriterRuntimeAdapters';
+import { AlwaysEnabledWriterGate } from './DomainWriterRuntimeAdapters';
 import { DomainMemoryWriteLedger } from './DomainMemoryWriteLedger';
 import type { DomainMemoryWriteOutcomeSource } from './DomainMemoryWriteLedger';
 import { WriterFailureClassifier } from './WriterFailureClassifier';
@@ -127,9 +127,8 @@ export interface DomainMemoryWriterStats {
  * (the range is not bookmarked), so "completed" in the inbox ack never hides
  * unsaved or unread material.
  *
- * Before every claim the writer checks the memoryEngine gate, so flipping the
- * setting to 'v7' stops draining without a restart. stop() aborts the model
- * run in flight.
+ * Before every claim the writer checks its enabled gate (always enabled in
+ * production; injectable for tests). stop() aborts the model run in flight.
  */
 export class DomainMemoryWriter {
   /** Prefix of the writer's and runner's own error messages, which never carry message content. */
@@ -160,7 +159,7 @@ export class DomainMemoryWriter {
     options: Partial<DomainMemoryWriterOptions> = {},
     private readonly logger: WriterLogger = console,
     private readonly now: () => number = Date.now,
-    private readonly gate: WriterEnabledGate = new MemoryEngineWriterGate(),
+    private readonly gate: WriterEnabledGate = new AlwaysEnabledWriterGate(),
     private readonly writes: DomainMemoryWriteOutcomeSource = new DomainMemoryWriteLedger(),
     private readonly failureClassifier: WriterFailureClassifierPort = new WriterFailureClassifier(),
   ) {

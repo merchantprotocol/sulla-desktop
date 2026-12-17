@@ -23,6 +23,11 @@ export interface V7ItemLabelRule {
  *   conclusion/(none) -> TRUE, policy/(none) -> DO, anything else -> TRUE.
  * level: 'fact' when origin is user_stated (Jonathon said it) or seeded (authored instructions); 'inference'
  * for observed_outcome, model_inferred and anything else (v7 drew it from evidence).
+ *
+ * Content markers: labels whose meaning the "(noun)" cannot carry are also written in front of the text as
+ * "<LABEL>: ", the way v7 displayed them ("**DON'T** text") and the way seed packs author them ("DON'T: text").
+ * Only DON'T needs it: "(rule)" says DO, so without the marker a prohibition reads as its opposite. legacy() is
+ * the map as @1/@2 first applied it (no markers); v7-subject-memory@3 corrects rows written that way.
  */
 export class V7ItemLabelMap {
   static readonly RULES: readonly V7ItemLabelRule[] = Object.freeze([
@@ -48,11 +53,19 @@ export class V7ItemLabelMap {
 
   static readonly FACT_ORIGINS: readonly string[] = Object.freeze(['user_stated', 'seeded']);
 
+  static readonly CONTENT_MARKERS: readonly V7ItemLabel[] = Object.freeze(["DON'T"]);
+
+  /** The map exactly as @1/@2 first applied it: no content markers (DON'T rendered as a bare "(rule)"). */
+  static legacy(): V7ItemLabelMap {
+    return new V7ItemLabelMap(V7ItemLabelMap.RULES, V7ItemLabelMap.FALLBACK_LABEL, V7ItemLabelMap.NOUNS, V7ItemLabelMap.FACT_ORIGINS, []);
+  }
+
   constructor(
     readonly rules: readonly V7ItemLabelRule[] = V7ItemLabelMap.RULES,
     readonly fallbackLabel: V7ItemLabel = V7ItemLabelMap.FALLBACK_LABEL,
     readonly nouns: Readonly<Record<V7ItemLabel, string>> = V7ItemLabelMap.NOUNS,
     readonly factOrigins: readonly string[] = V7ItemLabelMap.FACT_ORIGINS,
+    readonly contentMarkers: readonly V7ItemLabel[] = V7ItemLabelMap.CONTENT_MARKERS,
   ) {}
 
   labelOf(kind: string, ptype: string | null): V7ItemLabel {
@@ -62,6 +75,11 @@ export class V7ItemLabelMap {
 
   nounOf(label: V7ItemLabel): string {
     return this.nouns[label];
+  }
+
+  /** The text written in front of the item's own text ("DON'T: "), or '' when the noun already says it. */
+  textMarkerOf(label: V7ItemLabel): string {
+    return this.contentMarkers.includes(label) ? `${ label }: ` : '';
   }
 
   levelOf(origin: string): MultiDomainObservationLevel {

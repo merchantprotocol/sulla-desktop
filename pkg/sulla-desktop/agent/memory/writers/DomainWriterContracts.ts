@@ -71,7 +71,7 @@ export interface WriterTimerPort {
   clear(handle: unknown): void;
 }
 
-/** Whether the writers may drain right now (memoryEngine is 'multi-domain' and definition is enabled). Checked before every claim and thread. */
+/** Whether the writers may drain right now (definition is enabled). Checked before every claim and thread. */
 export interface WriterEnabledGate {
   isEnabled(): Promise<boolean>;
 }

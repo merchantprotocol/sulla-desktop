@@ -228,16 +228,10 @@ export class DefinitionDomainToolSource implements DomainWriterToolSource {
   }
 }
 
-/**
- * The memoryEngine switch as seen by the writers: false once it is flipped to
- * 'v7', so running writers stop draining without an app restart. Lazy import
- * keeps the settings model out of the writer's static import graph.
- */
-export class MemoryEngineWriterGate implements WriterEnabledGate {
+/** The production gate: the eight domain writers are the only memory writers, so they always drain. */
+export class AlwaysEnabledWriterGate implements WriterEnabledGate {
   async isEnabled(): Promise<boolean> {
-    const { memoryEngineSetting } = await import('../MemoryEngineSetting');
-
-    return (await memoryEngineSetting.resolve()).multiDomainActive;
+    return true;
   }
 }
 

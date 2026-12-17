@@ -44,7 +44,7 @@ export class TurnFinishedMemoryNotifier {
     private readonly definitions: MemoryAgentDefinitionLookup,
     private readonly resolveAgentId: (metadata: TurnFinishedMetadata) => string,
     private readonly logger: { warn: (...args: unknown[]) => void; info: (...args: unknown[]) => void } = console,
-    /** The memoryEngine switch: when the multi-domain engine is off, nothing is queued. */
+    /** Whether the domain writers accept work; production always does, tests may inject false. */
     private readonly engineActive: () => Promise<boolean> = async() => true,
     /**
      * The writers are global, not owned by the finishing chat. The hand-off (and every inbox

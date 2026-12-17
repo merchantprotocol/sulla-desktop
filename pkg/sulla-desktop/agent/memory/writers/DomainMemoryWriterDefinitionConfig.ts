@@ -123,7 +123,7 @@ export class DomainMemoryWriterDefinitionConfig implements DomainMemoryWriterDef
 
 /**
  * Composes multiple `WriterEnabledGate` instances with logical AND and
- * fail-closed error handling (e.g., `MemoryEngineWriterGate` +
+ * fail-closed error handling (for example, wrapping
  * `DomainMemoryWriterDefinitionConfig`).
  */
 export class CompositeWriterEnabledGate implements WriterEnabledGate {

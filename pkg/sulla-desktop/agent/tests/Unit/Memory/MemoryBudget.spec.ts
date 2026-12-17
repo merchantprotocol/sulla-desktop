@@ -11,8 +11,6 @@ import {
   measureInjectedMemoryBlocks,
   type MemoryCandidate,
 } from '../../../memory/MemoryBudget';
-import { recallV7SubjectMemory } from '../../../memory/V7SubjectMemory';
-import { CheckinIdentity } from '../../../memory/CheckinIdentity';
 
 const candidate = (overrides: Partial<MemoryCandidate> = {}): MemoryCandidate => ({
   page: 'human',
@@ -207,90 +205,6 @@ describe('MemoryBudgetPacker', () => {
     expect(packed.keys).not.toContain('e:dropped');
     expect(packed.text).toContain('Complete skill body.');
     expect(packed.text).toContain('- [2026-11-22] A past lesson.');
-  });
-
-  it('injects a database-free recall and records only the keys actually emitted', async () => {
-    // risk: a dropped memory is marked sent forever, or a displayed origin/lesson is replayed
-    const episodes = [
-      { id: 'project-episode', ts: 100, conversationId: null, source: 'user', sentiment: 'neutral', text: 'Alpha memory project timeline.', keys: ['project-alpha'] },
-      { id: 'lesson-episode', ts: 99, conversationId: null, source: 'user', sentiment: 'neutral', text: 'Alpha memory lesson timeline.', keys: [] },
-      ...Array.from({ length: 20 }, (_, index) => ({
-        id: `other-${index}`, ts: 98 - index, conversationId: null, source: 'user', sentiment: 'neutral', text: `Alpha memory context ${index}.`, keys: [],
-      })),
-      { id: 'origin-episode', ts: 1, conversationId: null, source: 'user', sentiment: 'neutral', text: 'Alpha memory source for a rule.', keys: [] },
-    ];
-    const cache = {
-      signature: 'unit',
-      subjects: new Map([['project-alpha', { slug: 'project-alpha', kind: 'project', name: 'Alpha', parent: null, aliases: ['Alpha'] }]]),
-      episodes,
-      checkinIdentities: new Map(),
-      items: [{
-        id: 'rule-1', kind: 'policy', ptype: 'do', text: 'Keep the result accurate.', why: null,
-        scope: ['global'], ts: 1, always_on: true, confirmed: true, supersedes: null, origin: 'human',
-      }],
-      evidence: new Map([['origin-episode', ['rule-1']]]),
-      overviews: new Map(), skills: [], epVectors: new Map(), itemVectors: new Map(),
-      skillVectors: new Map(), subjectVectors: new Map(),
-    };
-    const ledger = {
-      clearThread: vi.fn(async () => undefined),
-      deleteExpiredBatch: vi.fn(async () => 0),
-      activeKeys: vi.fn(async () => new Set<string>()),
-      record: vi.fn(async () => undefined),
-    };
-    const result = await recallV7SubjectMemory(['Alpha memory'], 'thread-1', true, {
-      dependencies: {
-        load: async () => cache as any,
-        embedder: () => ({ embed: () => new Float32Array([1]) }) as any,
-        packer: new MemoryBudgetPacker(100_000),
-        sentLedger: ledger,
-        getPrimaryUserName: async () => 'Jonathon',
-      },
-    });
-
-    expect(result).not.toBeNull();
-    expect(result?.text).toContain('Alpha memory lesson timeline.');
-    expect(result?.text).toContain('Came from: [1970-01-01] Alpha memory source for a rule.');
-    expect(result?.keys).toContain('e:origin-episode');
-    expect(result?.keys).toContain('e:lesson-episode');
-    expect(ledger.clearThread).toHaveBeenCalledWith('thread-1');
-    expect(ledger.record).toHaveBeenCalledWith('thread-1', result?.keys);
-  });
-
-  it('keeps only the newest check-in per identity and drops a sent winner with its older group', () => {
-    // risk: stale check-ins reappear across turns and crowd out current task state
-    const packer = new MemoryBudgetPacker();
-    const checkins = Array.from({ length: 20 }, (_, index) => ({
-      id: `checkin-${index}`,
-      ts: index,
-      source: 'observed',
-      keys: [],
-      conversationId: 'thread-memory-epic',
-      sentiment: 'neutral',
-      text: `Detailed chat trace in epic #2816. Check-in update ${index}.`,
-    }));
-    const identityFor = (entry: typeof checkins[number]) => CheckinIdentity.keyFor(entry);
-    const newest = packer.collapseCheckinGroups(checkins, identityFor, new Set());
-    const sent = packer.collapseCheckinGroups(checkins, identityFor, new Set(['e:checkin-19']));
-
-    expect(newest.entries.map((entry) => entry.id)).toEqual(['checkin-19']);
-    expect(newest.collapsed).toBe(19);
-    expect(sent.entries).toEqual([]);
-    expect(sent.collapsed).toBe(19);
-  });
-
-  it('assigns a multi-subject episode once to the deepest, highest-ranked subject', () => {
-    // risk: one check-in is injected repeatedly under several project domains
-    const packer = new MemoryBudgetPacker();
-    const episode = { id: 'episode-1', keys: ['project-a', 'project-a-feature', 'project-b-feature'] };
-    const assigned = packer.assignMostSpecificSubject([episode], [
-      { slug: 'project-a', depth: 1, rank: 0 },
-      { slug: 'project-a-feature', depth: 2, rank: 1 },
-      { slug: 'project-b-feature', depth: 2, rank: 0 },
-    ]);
-
-    expect([...assigned.keys()]).toEqual(['project-b-feature']);
-    expect(assigned.get('project-b-feature')).toEqual([episode]);
   });
 
   it('logs total and cap without leaking memory entry text', () => {

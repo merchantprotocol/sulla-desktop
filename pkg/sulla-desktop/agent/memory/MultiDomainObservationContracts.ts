@@ -80,6 +80,13 @@ export interface MultiDomainObservationListInput {
   readonly level?: MultiDomainObservationLevel;
   readonly sourceConversationId?: string;
   readonly includeArchived: boolean;
+  /** Leave out installer-authored rows (core memory seed and memory packs); recall reads those separately. */
+  readonly excludeInstallerRows?: boolean;
+}
+
+export interface MultiDomainObservationInstallerListInput {
+  readonly domains: readonly MultiDomainObservationDomain[];
+  readonly limit: number;
 }
 
 export interface MultiDomainObservationRecord {

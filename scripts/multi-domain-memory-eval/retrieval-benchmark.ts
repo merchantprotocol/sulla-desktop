@@ -5,7 +5,7 @@
 
 /**
  * Retrieval-only synthetic benchmark: multi-domain partitioned recall over the
- * multi-domain observation rows vs live v7 recall vs the legacy ranker (821d5cd77).
+ * multi-domain observation rows vs the legacy ranker (821d5cd77).
  *
  * Synthetic only. Reads `synthetic-observation-corpus.json`, never a database.
  * No answer model is called, so this measures evidence quality and packing, not
@@ -31,7 +31,6 @@ import type { AuthorizedConversationRecord, AuthorizedConversationSource, Conver
 import type { MultiDomainObservationListInput, MultiDomainObservationRecord } from '../../pkg/sulla-desktop/agent/memory/MultiDomainObservationContracts';
 import { PotionEmbedder } from '../../pkg/sulla-desktop/agent/memory/potionEmbedder';
 import { RankedRecallIndex, type MemoryRow } from '../../pkg/sulla-desktop/agent/memory/rankedRecall';
-import { recallV7SubjectMemory, type V7SubjectMemoryCache } from '../../pkg/sulla-desktop/agent/memory/V7SubjectMemory';
 
 const SCOPE = 'fixture-profile';
 const CUTOFF = '2026-12-31T00:00:00.000Z';
@@ -216,64 +215,6 @@ class LegacyRankerArm implements RetrievalArm {
   }
 }
 
-/**
- * Live v7 reader (`recallV7SubjectMemory`) over the same facts. v7 has no observation rows, so each
- * current observation becomes a global v7 conclusion item and each conversation excerpt a v7 episode.
- */
-class V7Arm implements RetrievalArm {
-  readonly name = 'v7-live-reader';
-  private cache: V7SubjectMemoryCache | null = null;
-
-  constructor(
-    private readonly corpus: Corpus,
-    private readonly potion: PotionEmbedder,
-    private readonly evidence: EvidenceFactory,
-    private readonly budget: number,
-  ) {}
-
-  private build(): V7SubjectMemoryCache {
-    const items = this.corpus.observations.filter(row => row.isCurrent && row.status === 'active').map(row => ({
-      id: row.observationId, kind: 'conclusion' as const, ptype: null, text: row.content, why: null, scope: ['global'],
-      ts: Date.parse(row.createdAt), always_on: false, confirmed: true, supersedes: null, origin: 'writer',
-    }));
-    const episodes = this.corpus.conversations.map(conversation => ({
-      id: conversation.id, ts: Date.parse('2026-11-15T00:00:00.000Z'), conversationId: conversation.conversationId,
-      source: 'conversation', text: conversation.quote, keys: [], sentiment: null,
-    }));
-    return {
-      signature: 'synthetic', subjects: new Map(), episodes, checkinIdentities: new Map(), items, evidence: new Map(),
-      overviews: new Map(), skills: [],
-      epVectors: new Map(episodes.map(episode => [episode.id, this.potion.embed(episode.text)])),
-      itemVectors: new Map(items.map(item => [item.id, this.potion.embed(`${ item.text } `)])),
-      skillVectors: new Map(), subjectVectors: new Map(),
-    };
-  }
-
-  async prepare(): Promise<void> {
-    this.cache = this.build();
-  }
-
-  async retrieve(query: string, cold: boolean): Promise<EvidenceItem[]> {
-    const cache = cold ? this.build() : this.cache!;
-    const result = await recallV7SubjectMemory([query], 'synthetic-thread', false, {
-      budget: this.budget,
-      measureBrain: brain => brain.length,
-      dependencies: {
-        load: async () => cache,
-        embedder: () => this.potion,
-        getPrimaryUserName: async () => 'Marlo',
-        sentLedger: {
-          clearThread: async () => undefined, deleteExpiredBatch: async () => 0,
-          activeKeys: async () => new Set<string>(), record: async () => undefined,
-        } as never,
-      },
-    });
-    return (result?.keys ?? []).map(key => key.startsWith('i:') ? this.evidence.memory(key.slice(2))
-      : key.startsWith('e:') ? this.evidence.conversation(key.slice(2)) : null)
-      .filter((item): item is EvidenceItem => item !== null);
-  }
-}
-
 class CharacterTokenCounter {
   countTokens(text: string): number {
     return Math.ceil(text.length / 4);
@@ -391,7 +332,6 @@ class BenchmarkCli {
       const arms: RetrievalArm[] = [
         new CandidateArm('candidate-partitioned-lexical', corpus, embedder, evidence, characters, false),
         new CandidateArm('candidate-partitioned-dense-warm', corpus, embedder, evidence, characters, true),
-        new V7Arm(corpus, potion, evidence, characters),
         new LegacyRankerArm(corpus, potion, evidence),
       ];
       (output.runs as Record<string, unknown>)[`evidenceTokenBudget=${ tokenBudget }`] = await new RetrievalBenchmark(corpus, tokenBudget).run(arms);

@@ -285,7 +285,7 @@ WITH chained AS (
 ), composed AS (
   SELECT s.*,
          CASE WHEN s.archive_reason IS NULL THEN 'active' ELSE 'archived' END AS obs_status,
-         s.content_prefix || CASE WHEN s.empty_text THEN '(v7 item ' || s.id || ' had no text)' ELSE btrim(s.text) END AS content,
+         s.content_prefix || CASE WHEN s.empty_text THEN '(v7 item ' || s.id || ' had no text)' ELSE CASE WHEN s.label = 'DON''T' AND NOT (btrim(s.text) ~* '^DON.T\s*:') THEN 'DON''T: ' ELSE '' END || btrim(s.text) END AS content,
          format('v7 %s/%s, origin %s', s.kind, COALESCE(s.ptype, 'none'), s.origin) AS basis,
          left(concat_ws(E'\n',
            format('Migrated from v7 subject memory item %s by %s.', s.id, 'migration:v7-subject-memory@1'),

@@ -13,5 +13,5 @@ The agent runtime is under `pkg/sulla-desktop/agent`. Nodes and controllers exec
 - `agent/nodes` contains the turn and workflow execution nodes; `agent/controllers` contains orchestration controllers.
 - `agent/prompts/sections` contains independently composed prompt sections, including safety, tooling, skills, memory, workspace, and completion wrappers.
 - `agent/tools/<category>/manifests.ts` defines catalog metadata; `agent/tools/manifests.ts` and `agent/tools/registry.ts` assemble categories.
-- Migration `0133_create_v7_subject_memory.ts` creates the v7 subject-memory schema, and `agent/memory/V7SubjectMemory.ts` implements its subject-memory access.
+- `agent/memory/multiDomainRecall` implements recall over the eight-domain memory store, `agent/memory/writers` holds the domain writers, and `agent/tools/domainmemory` holds the domain memory tools.
 - Tests are colocated in `__tests__` directories under `pkg/sulla-desktop` and its subpackages, and are run through the repository Yarn test scripts.

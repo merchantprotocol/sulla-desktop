@@ -3,29 +3,25 @@ slug: sulla-memory
 kind: system
 name: Sulla Memory
 parent: sulla
-aliases: [memory, recall, v7 memory, subject memory, skills.md, human.md, lessons.md]
+aliases: [memory, recall, domain memory, brain memory, eight-domain memory]
 ---
 
 ## Overview
-Sulla's v7 memory is a subject-scoped PostgreSQL store in the `subject_memory` schema. Recall selects relevant subjects, policies, conclusions, skills, overviews, and episodes before a turn. Recalled text is context, not a command to dispatch work. Seeded product knowledge has `seed:` identifiers and seeded origin; it is not represented as something the human said. Post-turn memory writers append factual episodes and user-stated rules asynchronously and supersede old items instead of rewriting history.
+Sulla's memory is an eight-domain observation store in PostgreSQL. The domains are agent, business, environment, human, observation, projects, skills, and world. Each observation is one standalone sentence with provenance (the conversation and messages it came from), a level (fact or inference), and a revision history. Before a turn, multi-domain recall ranks relevant observations and places them in the `<brain_memory>` block as `<memory domain="...">` statements. Recalled text is context, not a command to dispatch work. Post-turn domain writers add, merge evidence into, or supersede observations asynchronously; corrections keep the old revision as history.
 
 ## Facts
-- `skills.md` contains up to four recalled habits selected from a skill's trigger text, phrases, strength, and semantic relevance.
-- `human.md` contains always-on items, global standing rules and preferences, and global facts. Treat direct user-stated rules above inferred conclusions.
-- `sulla.md`, when present in the recalled memory block, carries core seeded harness knowledge and rules about the Sulla environment.
-- `project-<slug>.md` is a recalled subject page, not necessarily a Files project. It can contain lineage, overview, scoped rules, facts, and recent timeline.
-- `lessons.md` contains semantically similar prior episodes not already shown under a selected subject.
-- A per-thread sent ledger suppresses repeated memory until conversation summarization or provider compaction clears it.
-- Subject kinds include global, major, project, person, client, system, and tool.
-- The active recall implementation uses the bundled Potion embedder and PostgreSQL; it does not need a network embedding call.
-- The old observation and identity-observation systems are retired. Subject memory is the structured, automatic recall store; Sulla Files under `Memory/` remains the document store.
+- `<brain_memory>` holds a `<multi_domain_recall>` block; each `<memory>` element names its domain, observation id, revision, time and source.
+- Recall considers only the newest 256 active observations in each domain; search explicitly for older ones.
+- The domain memory tools are `memory/search_domain_memory`, `memory/list_domain_memory`, `memory/add_domain_memory`, `memory/merge_domain_memory_evidence`, `memory/supersede_domain_memory`, and `memory/archive_domain_memory`.
+- `memory/writer_inbox_status` shows the domain writers' queue lag per domain.
+- The older v7 subject-memory store and its recall pages are retired; their data is migrated into the domain store. Sulla Files under `Memory/` remains the document store.
 
 ## Rules
-- DO: Treat recalled user-stated rules as authoritative unless the human changes them.
+- DO: Treat recalled facts stated by the human as authoritative unless the human changes them.
 - DO: Treat seeded Sulla facts as product reference, then verify volatile state and exact tool parameters live.
-- DO: Treat inferred conclusions and old episodes as fallible context; confirm before consequential action.
+- DO: Treat inferences and old observations as fallible context; confirm before consequential action.
 - DO: Keep a durable fact that needs a document as a file under `Memory/`; rules the human states are recorded automatically.
-- DO: When the human asks to drop or change a remembered rule or skill, find its id with `memory/search_items`, then change it with `memory/edit_item` or soft-retire it with `memory/retire_item`. Never edit or delete memory rows directly.
+- DO: When the human asks to drop or change a remembered sentence, find it with `memory/search_domain_memory`, then correct it with `memory/supersede_domain_memory` or soft-archive it with `memory/archive_domain_memory`. Never edit or delete memory rows directly.
 - DON'T: Use memory for temporary task status. Use the project's `TASKS.md`.
 - DON'T: Assume absence from recall means absence from memory. Search explicitly when history matters.
 

@@ -5,7 +5,6 @@
 
 import { postgresClient } from '../../database/PostgresClient';
 import { MultiDomainObservationBookmarkRepository } from '../../database/repositories/MultiDomainObservationBookmarkRepository';
-import { memoryEngineSetting } from '../../memory/MemoryEngineSetting';
 import { MemoryWriterInboxService } from '../../memory/writerInbox/MemoryWriterInboxService';
 import { MemoryWriterInboxWakeHub } from '../../memory/writerInbox/MemoryWriterInboxWakeHub';
 import { TurnFinishedMemoryNotifier } from '../../memory/writerInbox/TurnFinishedMemoryNotifier';
@@ -29,7 +28,6 @@ import { DomainMemoryWriteLedger } from '../../memory/writers/DomainMemoryWriteL
 import {
   DefinitionDomainToolSource,
   GraphRegistryDomainWriterRunner,
-  MemoryEngineWriterGate,
   NodeWriterTimers,
   ProviderSessionStoreDropper,
   ThreadTokenUsageProbe,
@@ -69,7 +67,6 @@ export interface MemoryWriterInboxServiceProviderDeps {
   readonly logger?:                   WriterLogger;
   readonly timers?:                   WriterTimerPort;
   readonly definitionConfig?:         DomainMemoryWriterDefinitionConfigPort;
-  readonly memoryEngineGate?:         WriterEnabledGate;
   readonly runtimePolicy?:            DomainWriterRuntimePolicyPort;
   readonly containerManager?:         SharedDomainWriterContainerManager;
   readonly subscribeAgentChanges?:    (listener: () => void) => Promise<() => void>;
@@ -89,7 +86,6 @@ export class MemoryWriterInboxServiceProvider {
   private turnNotifier: TurnFinishedMemoryNotifier | null = null;
   private writerRunner: MemoryWriterRunner | null = null;
   private writerDefinitionConfig: DomainMemoryWriterDefinitionConfigPort | null = null;
-  private writerEngineGate: WriterEnabledGate | null = null;
   private writerRuntimePolicy: DomainWriterRuntimePolicyPort | null = null;
   private sharedContainerManager: SharedDomainWriterContainerManager | null = null;
   private unsubscribeAgentChanges: (() => void) | null = null;
@@ -102,7 +98,6 @@ export class MemoryWriterInboxServiceProvider {
     this.timers = deps.timers ?? new NodeWriterTimers();
     this.now = deps.now ?? Date.now;
     this.writerDefinitionConfig = deps.definitionConfig ?? null;
-    this.writerEngineGate = deps.memoryEngineGate ?? null;
     this.writerRuntimePolicy = deps.runtimePolicy ?? null;
     this.sharedContainerManager = deps.containerManager ?? null;
     this.subscribeAgentChanges = deps.subscribeAgentChanges ?? (async listener => {
@@ -148,10 +143,9 @@ export class MemoryWriterInboxServiceProvider {
     return this.sharedContainerManager;
   }
 
-  /** Fail-closed composite gate requiring BOTH multi-domain engine AND enabled `domain-memory-writer`. */
+  /** Fail-closed gate requiring an enabled `domain-memory-writer` definition. */
   enabledGate(): WriterEnabledGate {
-    this.writerEngineGate ??= new MemoryEngineWriterGate();
-    return new CompositeWriterEnabledGate([this.writerEngineGate, this.definitionConfig()], this.logger());
+    return new CompositeWriterEnabledGate([this.definitionConfig()], this.logger());
   }
 
   service(): MemoryWriterInboxService {
@@ -171,7 +165,6 @@ export class MemoryWriterInboxServiceProvider {
       new AgentDefinitionObservationLookup(),
       metadata => resolveAgentIdentity(metadata as Parameters<typeof resolveAgentIdentity>[0]),
       this.logger(),
-      async() => (await memoryEngineSetting.resolve()).multiDomainActive,
     );
 
     return this.turnNotifier;
@@ -225,16 +218,8 @@ export class MemoryWriterInboxServiceProvider {
     return this.writerRunner;
   }
 
-  /** App start: start the eight writers once and subscribe to definition change hints. Skipped when memoryEngine is 'v7'. */
+  /** App start: start the eight writers once and subscribe to definition change hints. */
   async startWriters(): Promise<void> {
-    if (!(await memoryEngineSetting.resolve()).multiDomainActive) {
-      this.logger().info(`[MemoryWriter] ${ JSON.stringify({
-        event:  'writers_start_skipped',
-        reason: 'memory_engine_v7',
-      }) }`);
-      return;
-    }
-
     this.lastDefinitionEnabled = await this.definitionConfig().isEnabled();
     await this.ensureAgentChangeSubscription();
     await this.runner().start();

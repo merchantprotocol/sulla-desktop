@@ -4,8 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { BaseNode } from './BaseNode';
-import { runSubconsciousMiddleware, runV7MemoryWriter } from '../middleware/SubconsciousMiddleware';
-import { isTerminalAgentTurn } from './agentTurnEnd';
+import { runSubconsciousMiddleware } from '../middleware/SubconsciousMiddleware';
 import { throwIfAborted } from '../services/AbortService';
 import { AGENT_ERROR_MESSAGE_PREFIX } from '../workflow/agentNodeError';
 import { isContainerLifecycleLost } from '../languagemodels/cliFaultRecovery';
@@ -313,28 +312,6 @@ export class AgentNode extends BaseNode {
       state.metadata.cycleComplete = false;
       state.metadata.waitingForUser = false;
       this.bumpStateVersion(state);
-    }
-
-    // ----------------------------------------------------------------
-    // POST-TURN — the v7 memory writer sees the COMPLETED exchange
-    // ----------------------------------------------------------------
-    // state.messages now holds the whole turn (user message + this agent's
-    // response + any tool results), so fire the v7 writer here to process
-    // what actually happened — not the pre-turn state the middleware used to see.
-    // Only when the loop has truly ended, never on intermediate tool-call
-    // iterations; fire-and-forget, since the response is already out. "Ended"
-    // must match the graph's own exit rule: a reply with no wrapper and no
-    // in-graph tool calls also ends the turn (the edge defaults it to done).
-    // CLI providers (Claude Code, Codex) run their tools inside the CLI, so
-    // their turns routinely take that path — gating on the wrapper alone
-    // silently skipped every post-turn writer.
-    if (!state.metadata.supportSessionId && !(state.metadata as any).quotaWait && isTerminalAgentTurn(agentOutcome.status, !!state.metadata.hadToolCalls)) {
-      try {
-        const includeObservations = await this.shouldInjectObservationsForAgent(state);
-        runV7MemoryWriter(state, { includeObservations });
-      } catch (err) {
-        console.warn('[AgentNode] post-turn v7 memory writer failed to launch:', err);
-      }
     }
 
     // ----------------------------------------------------------------

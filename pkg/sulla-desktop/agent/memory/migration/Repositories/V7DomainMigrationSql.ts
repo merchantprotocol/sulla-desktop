@@ -6,6 +6,8 @@ import { up as ledgerDdl } from '../../../database/migrations/0198_create_v7_dom
 import { V7DomainMigrationIdentity } from '../V7DomainMigrationIdentity';
 import { V7ItemLabelMap } from '../V7ItemLabelMap';
 import { V7SubjectDomainMap } from '../V7SubjectDomainMap';
+import { V7ContentMarkerSql } from './V7ContentMarkerSql';
+import { V7DependentVersionGuardSql } from './V7DependentVersionGuardSql';
 import { V7DomainRoutingSql } from './V7DomainRoutingSql';
 
 /** What V7DomainMigrationRepository and V7DomainMigrationSqlFiles need from a migration version's renderer. */
@@ -32,6 +34,7 @@ export class V7DomainMigrationSql implements V7DomainMigrationSqlRenderer {
     private readonly subjects: V7SubjectDomainMap = new V7SubjectDomainMap(),
     private readonly labels: V7ItemLabelMap = new V7ItemLabelMap(),
     private readonly routing: V7DomainRoutingSql = V7DomainRoutingSql.V1,
+    private readonly markers: V7ContentMarkerSql = new V7ContentMarkerSql(labels),
   ) {}
 
   /** A complete psql script: one transaction, safe with `psql -v ON_ERROR_STOP=1 -f`. */
@@ -289,7 +292,7 @@ WITH chained AS (
 ), composed AS (
   SELECT s.*,
          CASE WHEN s.archive_reason IS NULL THEN 'active' ELSE 'archived' END AS obs_status,
-         s.content_prefix || CASE WHEN s.empty_text THEN '(v7 item ' || s.id || ' had no text)' ELSE btrim(s.text) END AS content,
+         s.content_prefix || CASE WHEN s.empty_text THEN '(v7 item ' || s.id || ' had no text)' ELSE ${ this.markers.prefixFor('s.label', 'btrim(s.text)') }btrim(s.text) END AS content,
          format('v7 %s/%s, origin %s', s.kind, COALESCE(s.ptype, 'none'), s.origin) AS basis,
          left(concat_ws(E'\n',
            format('Migrated from v7 subject memory item %s by %s.', s.id, ${ marker }),
@@ -321,21 +324,13 @@ CREATE UNIQUE INDEX ON v7mig_plan (id);
   }
 
   /**
-   * @1 rollback refuses while the @2 re-home still has ledger rows: @2 observations point at @1 rows (evidence,
-   * archived history), so rolling @1 back first would orphan them. Roll @2 back first. Other versions: no guard.
+   * @1 rollback refuses while a later version still has ledger rows: @2 observations point at @1 rows (evidence,
+   * archived history) and @3 revisions supersede @1 revisions, so rolling @1 back first would orphan them or keep
+   * them as if a live writer had written them. Roll back @3, then @2, then @1. Other versions: no guard.
    */
   private dependentVersionGuard(): string {
     if (this.identity.version !== V7DomainMigrationIdentity.CURRENT.version) return '';
-    const L = this.identity.ledgerTable;
-    const dependent = this.literal(V7DomainMigrationIdentity.REHOME.version);
-    return String.raw`
-DO $$
-BEGIN
-  IF EXISTS (SELECT 1 FROM ${ L } WHERE migration_version = ${ dependent }) THEN
-    RAISE EXCEPTION 'Refusing to roll back % while % ledger rows exist; roll % back first.', ${ this.literal(this.identity.version) }, ${ dependent }, ${ dependent };
-  END IF;
-END $$;
-`;
+    return new V7DependentVersionGuardSql(this.identity, [V7DomainMigrationIdentity.REHOME, V7DomainMigrationIdentity.DONT_MARKER]).sql();
   }
 
   rollbackBody(): string {
