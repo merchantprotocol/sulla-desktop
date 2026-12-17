@@ -173,7 +173,7 @@ describe('immediate-parent stall delivery', () => {
       queuedAtMs: expect.any(Number),
     }));
     expect(h.marks).toEqual([]);
-    markSteerDelivered(terminalSteer, 'cli_stdin');
+    markSteerDelivered(terminalSteer, 'steer_listener');
     await awaitSteerAcknowledgements(state as any);
     await h.acknowledgements.release(notice);
     h.inbox.requeueQuietly('manager-channel', 'middle-task-1', notice);

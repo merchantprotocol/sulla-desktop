@@ -53,7 +53,7 @@ async function answerTurnFixture(parked = false) {
   vi.spyOn(agentJobLifecycle, 'beginWakeTurn').mockResolvedValue(undefined);
   vi.spyOn(agentDefinitionService, 'findBySlug').mockResolvedValue({ run_location: 'vm' } as any);
   vi.spyOn(store, 'saveThreadState').mockResolvedValue(undefined);
-  vi.spyOn(decisionService, 'find').mockResolvedValue(null);
+  vi.spyOn(decisionService, 'find').mockResolvedValue(undefined);
   vi.spyOn(decisionService, 'startAnswers').mockResolvedValue(['decision-answer:q']);
   const finish = vi.spyOn(decisionService, 'finishAnswers').mockResolvedValue(undefined);
   const service:any = Object.create(backend.BackendGraphWebSocketService.prototype);
