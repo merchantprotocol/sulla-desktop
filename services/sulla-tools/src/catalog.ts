@@ -122,7 +122,7 @@ class BirchCatalogCredentialScoper {
           explicitAccountId,
         );
       }
-      return await scopeCredentialExecutionContext(ctx, BirchCatalogCredentialScoper.INTEGRATION_ID);
+      return await scopeCredentialExecutionContext(ctx, BirchCatalogCredentialScoper.INTEGRATION_ID, undefined, { strict: true });
     } catch (error) {
       if (this.isScopeMismatchError(error)) {
         throw error;
