@@ -18,6 +18,7 @@ import { BaseLanguageModel, type ChatMessage, type NormalizedResponse, type Stre
 import { ModelCliStartAdmission } from './ModelCliStartAdmission';
 import { buildRemoteKillCommand, buildRemotePidRecordCommand, newRemotePidFile } from './claudeLaunchCommand';
 import { CliFaultError, isPermanentCliFailure, recoveryMessages, runWithCliFaultRecovery, terminateCliChild, waitForKillHelper } from './cliFaultRecovery';
+import { InfrastructureFailure } from './providerRecovery';
 import { ConversationLoggerModelCliLifecycleTraceWriter, ModelCliErrorDiagnostics, type ModelCliDiagnosticRun, type ModelCliId, type ModelCliProviderEvidence } from './ModelCliErrorDiagnostics';
 import { truncateToolPayload } from './cliTranscriptToolPayload';
 import { systemPromptFromMessages } from './cliSystemPromptFile';
@@ -67,12 +68,13 @@ export interface CliAgentEventResult {
 }
 
 export interface CliAgentRunContext {
-  existingSession?:  string;
-  mcpSession:        RegisteredSession | null;
-  mcpConfigPath?:    string;
-  systemPrompt:      string;
-  model?:            string;
-  effort?:           string;
+  existingSession?:           string;
+  mcpSession:                 RegisteredSession | null;
+  mcpConfigPath?:             string;
+  systemPrompt:               string;
+  model?:                     string;
+  effort?:                    string;
+  allowNativeContainerTools?: boolean;
   containerRuntime?: {
     workspaceRoot: string;
     bridgeBaseUrl: string;
@@ -233,6 +235,14 @@ export class CliAgentService extends BaseLanguageModel {
 
   override managesOwnLoop(): boolean {
     return true;
+  }
+
+  override supportsContainerTransport(): boolean {
+    return Boolean(this.spec.containerProvider && this.spec.containerBinary);
+  }
+
+  override requiredContainerBinary(): string | null {
+    return this.spec.containerBinary ?? null;
   }
 
   override getProviderName(): string {
@@ -411,11 +421,14 @@ export class CliAgentService extends BaseLanguageModel {
     }
     const prompt = format(preparedWorkerPrompt.prompt);
     if (maxPromptBytes && Buffer.byteLength(encode(preparedWorkerPrompt.prompt), 'utf8') > maxPromptBytes) {
-      const { InfrastructureFailure } = await import('./providerRecovery');
       throw new InfrastructureFailure(`${ this.spec.name } cannot send this turn within its input limit. Shorten the latest message or start a new chat with less context.`);
     }
+    const mcpOnlyTools = options.state?.metadata?.mcpOnlyTools === true;
     const transport = this.spec.containerProvider && this.spec.containerBinary ? getProviderExecutionTransport() : null;
     const useContainerTransport = transport?.runtime === 'container';
+    if (mcpOnlyTools && !useContainerTransport) {
+      throw new InfrastructureFailure('Subconscious writer CLI execution requires an isolated non-root container; VM guest fallback is forbidden.');
+    }
     const acquiredMcp = this.spec.buildEnv || this.spec.writeMcpConfig || this.spec.createToolProtocol
       ? this.acquireMcpSession(options.state, useContainerTransport)
       : null;
@@ -426,8 +439,9 @@ export class CliAgentService extends BaseLanguageModel {
       existingSession,
       mcpSession,
       systemPrompt,
-      model:  this.model && this.model !== this.spec.autoModel ? this.model : undefined,
-      effort: this.effort || undefined,
+      model:                     this.model && this.model !== this.spec.autoModel ? this.model : undefined,
+      effort:                    this.effort || undefined,
+      allowNativeContainerTools: mcpOnlyTools ? false : undefined,
     };
     let mcpConfigPath: string | null = null;
     let transportContext: Awaited<ReturnType<NonNullable<typeof transport>['context']>> | null = null;
@@ -802,7 +816,6 @@ export class CliAgentService extends BaseLanguageModel {
           return;
         }
         if (code === 127) {
-          const { InfrastructureFailure } = await import('./providerRecovery');
           reject(new InfrastructureFailure(this.spec.missingMessage));
           return;
         }

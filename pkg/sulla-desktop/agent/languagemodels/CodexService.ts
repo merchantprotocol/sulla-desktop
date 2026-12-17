@@ -20,6 +20,7 @@ import { buildRemotePidRecordCommand, newRemotePidFile } from './claudeLaunchCom
 import { truncateToolPayload } from './cliTranscriptToolPayload';
 import { CliFaultError, isPermanentCliFailure, recoveryMessages, runWithCliFaultRecovery, terminateCliChild } from './cliFaultRecovery';
 import { legacyProviderFailure } from './failures';
+import { InfrastructureFailure } from './providerRecovery';
 import { systemPromptFromMessages } from './cliSystemPromptFile';
 import { AgentAwarenessPolicy } from '../services/AgentAwarenessPolicy';
 import { stageImagePaths, type ImageStager } from './providerImageStaging';
@@ -34,7 +35,7 @@ import { CliStallRecoveryPolicy } from './CliStallRecoveryPolicy';
 import { SuspendAwareClockFactory } from '../services/SuspendAwareClock';
 import { ConversationLoggerModelCliLifecycleTraceWriter, ModelCliErrorDiagnostics, type ModelCliDiagnosticRun } from './ModelCliErrorDiagnostics';
 import { CODEX_SAFE_DEFAULT_MODEL, CodexModelResolver } from './CodexModelResolver';
-import { codexSandboxArgs, CODEX_MEMORY_CONFIG_OVERRIDES, CODEX_NATIVE_SPAWN_FEATURE_PINS } from './codexSandboxPolicy';
+import { codexSandboxArgs, CODEX_MCP_ONLY_CONFIG_OVERRIDES, CODEX_MEMORY_CONFIG_OVERRIDES, CODEX_NATIVE_SPAWN_FEATURE_PINS } from './codexSandboxPolicy';
 import { CodexToolEventEmitter } from './codexToolEvents';
 import { ProviderToolActivityReporter } from './ProviderToolActivityReporter';
 import { CodexTurnOutcome } from './codexTurnOutcome';
@@ -166,6 +167,14 @@ export class CodexService extends BaseLanguageModel {
     return true;
   }
 
+  override supportsContainerTransport(): boolean {
+    return true;
+  }
+
+  override requiredContainerBinary(): string | null {
+    return null;
+  }
+
   // conversationId → codex thread_id — in-memory cache backed by Redis.
   private sessions = new Map<string, string>();
   private readonly recallDedupe = new RecallDedupe();
@@ -246,6 +255,7 @@ export class CodexService extends BaseLanguageModel {
     /** ContainerBrokerLease / PendingMemoryBridge capability, exported before `exec codex …`. Omitted for guest-auth-file. */
     environment?:          Readonly<Record<string, string>>;
     codexConfigOverrides?: readonly string[];
+    mcpOnlyTools?:         boolean;
   }): string[] {
     const shq = (s: string) => `'${ s.replace(/'/g, "'\\''") }'`;
 
@@ -285,6 +295,11 @@ export class CodexService extends BaseLanguageModel {
     for (const override of CODEX_MEMORY_CONFIG_OVERRIDES) {
       codexArgs.push('-c', shq(override));
     }
+    if (p.mcpOnlyTools) {
+      for (const override of CODEX_MCP_ONLY_CONFIG_OVERRIDES) {
+        codexArgs.push('-c', shq(override));
+      }
+    }
     codexArgs.push('-'); // read the prompt from stdin
 
     // `exec` replaces the inner sh with codex so there's no shell layer
@@ -312,6 +327,7 @@ export class CodexService extends BaseLanguageModel {
     instructionsPath?: string | null;
     environment?:      Readonly<Record<string, string>>;
     configOverrides?:  readonly string[];
+    mcpOnlyTools?:     boolean;
   }): { executable: string; args: string[]; env?: NodeJS.ProcessEnv } {
     const args = ['exec', '-c', 'shell_environment_policy.inherit=all'];
     if (p.existingSession) args.push('resume', p.existingSession);
@@ -322,6 +338,9 @@ export class CodexService extends BaseLanguageModel {
     args.push('--model', this.launchModel());
     if (this.effort) args.push('-c', `model_reasoning_effort=${ JSON.stringify(this.effort) }`);
     for (const override of CODEX_MEMORY_CONFIG_OVERRIDES) args.push('-c', override);
+    if (p.mcpOnlyTools) {
+      for (const override of CODEX_MCP_ONLY_CONFIG_OVERRIDES) args.push('-c', override);
+    }
     args.push('-');
 
     return { executable: 'codex', args, env: p.environment ? { ...p.environment } : undefined };
@@ -661,6 +680,7 @@ export class CodexService extends BaseLanguageModel {
     state: BaseThreadState | undefined,
     opts: { convId: string; isNewSession: boolean },
   ): Promise<{ prefix: string; stableHash: string }> {
+    if (state?.metadata?.mcpOnlyTools === true) return { prefix: '', stableHash: '' };
     const stableParts: string[] = [];
     const agentNetworkDirective = this.agentAwarenessPolicy.agentNetworkDirective(state?.metadata);
 
@@ -780,6 +800,10 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     // Refuse a foreign turn before transport.context() touches the other pod's bridge/Codex home.
     agentContainerOwnershipGuard.assertOwns(options.state, currentAgentContainerRuntime());
     const transport = getProviderExecutionTransport();
+    const mcpOnlyTools = options.state?.metadata?.mcpOnlyTools === true;
+    if (mcpOnlyTools && transport.runtime === 'guest') {
+      throw new InfrastructureFailure('Subconscious writer CLI execution requires an isolated non-root container; VM guest fallback is forbidden.');
+    }
     const initialTransportContext = await transport.context({
       provider:          'codex',
       model:             this.launchModel(),
@@ -787,6 +811,9 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       state:             options.state,
       providerSessionId: existingSession,
     });
+    if (mcpOnlyTools && initialTransportContext.runtime === 'guest') {
+      throw new InfrastructureFailure('Subconscious writer CLI execution requires an isolated non-root container; VM guest fallback is forbidden.');
+    }
     requireBrokeredContainerAuth(initialTransportContext);
     mark('initialContext');
     // Pick and validate exactly one execution auth before anything else is
@@ -923,6 +950,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       pidFile,
       environment:          executionAuth?.environment,
       codexConfigOverrides: executionAuth?.codexConfigOverrides,
+      mcpOnlyTools,
     });
     const providerCommand = this.buildProviderCommand({
       existingSession,
@@ -930,6 +958,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       instructionsPath,
       environment:     { ...providerConfig?.environment, ...toolConfig?.environment },
       configOverrides: [...(providerConfig?.codexConfigOverrides ?? []), ...(toolConfig?.codexConfigOverrides ?? [])],
+      mcpOnlyTools,
     });
 
     let mcpCleaned = false;
@@ -1561,7 +1590,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         // session must survive so the conversation resumes once codex is
         // re-provisioned).
         if (code === 127) {
-          import('./providerRecovery').then(({ InfrastructureFailure }) => reject(new InfrastructureFailure('codex CLI is not installed in the VM yet. Restart Sulla Desktop to re-provision, or run: npm install --prefix /mnt/data/npm-global -g @openai/codex@0.177.4')));
+          reject(new InfrastructureFailure('codex CLI is not installed in the VM yet. Restart Sulla Desktop to re-provision, or run: npm install --prefix /mnt/data/npm-global -g @openai/codex@0.177.4'));
           return;
         }
 

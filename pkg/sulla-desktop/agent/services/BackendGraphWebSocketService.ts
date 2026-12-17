@@ -2078,8 +2078,8 @@ export class BackendGraphWebSocketService {
     this.unsubscribes.forEach(unsubscribe => unsubscribe());
     this.unsubscribes = [];
     agentWaitProvider.scheduler.stop();
-    void import('../app/Providers/MemoryWriterInboxServiceProvider')
-      .then(({ memoryWriterInboxProvider }) => memoryWriterInboxProvider.stopWriters())
+    const stopMemoryWriters = import('../app/Providers/MemoryWriterInboxServiceProvider')
+      .then(({ memoryWriterInboxProvider }) => memoryWriterInboxProvider.stopWriters(10_000))
       .catch(error => console.warn('[BackendGraphWS] Memory writers failed to stop:', error));
     for (const abort of this.activeAborts.values()) abort.abort();
     GraphRegistry.abortRuntimeRuns();
@@ -2095,6 +2095,7 @@ export class BackendGraphWebSocketService {
         }
       })(),
       settleHiddenAgentRuns(),
+      stopMemoryWriters,
     ]);
     this.dispose();
   }

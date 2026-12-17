@@ -34,6 +34,7 @@ import {
 } from './cliFaultRecovery';
 import { CliExitEvidence } from './CliExitEvidence';
 import { legacyProviderFailure, vaultBrokerFailure } from './failures';
+import { InfrastructureFailure } from './providerRecovery';
 import { systemPromptFromMessages } from './cliSystemPromptFile';
 import { AgentAwarenessPolicy } from '../services/AgentAwarenessPolicy';
 import { StreamSegmentPolicy } from '../services/StreamSegmentPolicy';
@@ -273,6 +274,14 @@ export class ClaudeCodeService extends BaseLanguageModel {
     return true;
   }
 
+  override supportsContainerTransport(): boolean {
+    return true;
+  }
+
+  override requiredContainerBinary(): string | null {
+    return null;
+  }
+
   // conversationId → Claude session_id — in-memory cache backed by Redis.
   private sessions = new Map<string, string>();
   private readonly usageRecorder = new UsageRecorder(line => perf.log(line), recordAgentThreadTokenUsage);
@@ -377,6 +386,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
      */
     disallowedTools:   string;
     scopedSupport:     boolean;
+    mcpOnlyTools?:     boolean;
     /**
      * Host path of this spawn's system prompt file (cliSystemPromptFile).
      * Passed as --append-system-prompt-file. The CLI runs in the VM under its
@@ -435,7 +445,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
     if (this.model && this.model !== 'claude-code') claudeArgs.push('--model', shq(this.model));
     if (this.effort) claudeArgs.push('--effort', shq(this.effort));
     if (p.existingSession) claudeArgs.push('--resume', shq(p.existingSession));
-    if (p.scopedSupport) claudeArgs.push('--tools', shq(''), '--strict-mcp-config', '--setting-sources', shq(''));
+    if (p.scopedSupport || p.mcpOnlyTools) claudeArgs.push('--tools', shq(''), '--strict-mcp-config', '--setting-sources', shq(''));
     if (p.mcpConfigPath) claudeArgs.push('--mcp-config', shq(p.mcpConfigPath));
     if (p.systemPromptPath) claudeArgs.push('--append-system-prompt-file', shq(p.systemPromptPath));
 
@@ -456,6 +466,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
     mcpConfigPath:     string | null;
     disallowedTools:   string;
     scopedSupport:     boolean;
+    mcpOnlyTools?:     boolean;
     systemPromptPath?: string | null;
     environment?:      Readonly<Record<string, string>>;
   }): { executable: string; args: string[]; env?: NodeJS.ProcessEnv } {
@@ -472,7 +483,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
     if (this.model && this.model !== 'claude-code') args.push('--model', this.model);
     if (this.effort) args.push('--effort', this.effort);
     if (p.existingSession) args.push('--resume', p.existingSession);
-    if (p.scopedSupport) args.push('--tools', '', '--strict-mcp-config', '--setting-sources', '');
+    if (p.scopedSupport || p.mcpOnlyTools) args.push('--tools', '', '--strict-mcp-config', '--setting-sources', '');
     if (p.mcpConfigPath) args.push('--mcp-config', p.mcpConfigPath);
     if (p.systemPromptPath) args.push('--append-system-prompt-file', p.systemPromptPath);
 
@@ -825,6 +836,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
     state: BaseThreadState | undefined,
     opts: { convId: string; isNewSession: boolean },
   ): Promise<string> {
+    if (this.toolPolicy.isMcpOnlyTools(state?.metadata)) return '';
     const stableParts: string[] = [];
     const agentNetworkDirective = this.agentAwarenessPolicy.agentNetworkDirective(state?.metadata);
     const agentBackgroundWorkDirective = this.agentAwarenessPolicy.agentBackgroundWorkDirective(state?.metadata);
@@ -970,6 +982,10 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     markPhase('session');
     agentContainerOwnershipGuard.assertOwns(options.state, currentAgentContainerRuntime());
     const transport = getProviderExecutionTransport();
+    const mcpOnlyTools = this.toolPolicy.isMcpOnlyTools(options.state?.metadata);
+    if (mcpOnlyTools && transport.runtime === 'guest') {
+      throw new InfrastructureFailure('Subconscious writer CLI execution requires an isolated non-root container; VM guest fallback is forbidden.');
+    }
     const initialTransportContext = await transport.context({
       provider:          'claude-code',
       model:             this.launchModel(),
@@ -977,6 +993,9 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       state:             options.state,
       providerSessionId: existingSession,
     });
+    if (mcpOnlyTools && initialTransportContext.runtime === 'guest') {
+      throw new InfrastructureFailure('Subconscious writer CLI execution requires an isolated non-root container; VM guest fallback is forbidden.');
+    }
     requireBrokeredContainerAuth(initialTransportContext);
     markPhase('initialContext');
     const attachmentRefs: ProviderFileRef[] = [];
@@ -1131,12 +1150,13 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     const systemPromptPath = systemPromptFile.path;
     markPhase('systemPromptFile');
     const pidFile = newRemotePidFile();
-    const args = this.buildSpawnArgs({ oauthToken, apiKey, baseUrl, existingSession, mcpConfigPath, toolSessionId: mcpSession?.id, disallowedTools, scopedSupport, systemPromptPath, pidFile });
+    const args = this.buildSpawnArgs({ oauthToken, apiKey, baseUrl, existingSession, mcpConfigPath, toolSessionId: mcpSession?.id, disallowedTools, scopedSupport, mcpOnlyTools, systemPromptPath, pidFile });
     const providerCommand = this.buildProviderCommand({
       existingSession,
       mcpConfigPath,
       disallowedTools,
       scopedSupport,
+      mcpOnlyTools,
       systemPromptPath,
       environment: { ...providerConfig?.environment, ...toolConfig?.environment },
     });

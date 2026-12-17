@@ -3,6 +3,7 @@
 import { modelRouter } from '../agent/languagemodels/modelRouter';
 import { effectiveModelChoice } from '../agent/languagemodels/threadModelChoice';
 import { LaunchPreviewSession } from '../agent/services/ModelLaunchPreview';
+import { SubconsciousAgentFilter } from '../shared/SubconsciousAgentFilter';
 
 import type { AgentDefinition } from '../agent/database/models/AgentDefinitionModel';
 import type { TeamDirectoryEntry, TeamModelSummary } from '../shared/teamDirectory';
@@ -10,7 +11,10 @@ import type { TeamDirectoryEntry, TeamModelSummary } from '../shared/teamDirecto
 export const TEAM_ROUTING_UNAVAILABLE = 'Teams model routing is temporarily unavailable.';
 
 export class TeamDirectoryProjection {
-  constructor(private readonly routing: Pick<typeof modelRouter, 'providerInfo' | 'getEditableState'> = modelRouter) {}
+  constructor(
+    private readonly routing: Pick<typeof modelRouter, 'providerInfo' | 'getEditableState'> = modelRouter,
+    private readonly subconsciousFilter: SubconsciousAgentFilter = new SubconsciousAgentFilter(),
+  ) {}
 
   async project(definitions: readonly AgentDefinition[]): Promise<TeamDirectoryEntry[]> {
     const live = definitions.filter(row => row.status !== 'archive');
@@ -46,8 +50,9 @@ export class TeamDirectoryProjection {
       model: row.model_slot || row.model,
       agentChoice: row.model_choice,
     });
-    // Delegated work stamps modelSlot=primary, independently of legacy agent-config model aliases.
-    const preview = await session.preview({ agentId: row.id, slug: row.slug, choice }, { slot: 'agents' });
+    // Internal subconscious definitions preview against the subconscious slot; all other definitions use the agents slot.
+    const slot = this.subconsciousFilter.isInternalSubconscious(row) ? 'subconscious' : 'agents';
+    const preview = await session.preview({ agentId: row.id, slug: row.slug, choice }, { slot });
     const binding = settings.workerBindings?.[row.slug];
     const configured = binding?.agentId === row.id ? binding.candidates[0] : choice.mode === 'pin' ? choice : undefined;
     const selected = preview.candidates[0] ?? configured;

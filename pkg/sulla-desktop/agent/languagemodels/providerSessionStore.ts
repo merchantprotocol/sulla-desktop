@@ -127,10 +127,14 @@ export class ProviderSessionStore {
     return removed;
   }
 
+  private static readonly UUID_SEGMENT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
   /**
    * Removes every provider's stored session for one conversation/thread id,
    * whatever provider ran it: `<provider>_session:<threadId>` (Claude Code and
-   * the generic CLI agents) and `<provider>_session:<threadId>@<model>` (Codex).
+   * generic CLI agents), `<provider>_session:<threadId>@<model>` (Codex), and
+   * anchored Antigravity keys (`container:<threadId>`, `<uuid>:<threadId>`,
+   * `container:<uuid>:<threadId>`, with optional `@<model>` suffix).
    * Returns the removed keys.
    */
   async deleteForThread(threadId: string): Promise<string[]> {
@@ -150,7 +154,23 @@ export class ProviderSessionStore {
   private keyBelongsToThread(key: string, threadId: string): boolean {
     const separator = key.indexOf('_session:');
     if (separator < 0) return false;
-    const conversation = key.slice(separator + '_session:'.length);
+    let conversation = key.slice(separator + '_session:'.length);
+    if (this.conversationMatchesThread(conversation, threadId)) return true;
+    if (conversation.startsWith('container:')) {
+      conversation = conversation.slice('container:'.length);
+      if (this.conversationMatchesThread(conversation, threadId)) return true;
+    }
+    const colon = conversation.indexOf(':');
+    if (colon > 0) {
+      const profileSegment = conversation.slice(0, colon);
+      if (ProviderSessionStore.UUID_SEGMENT.test(profileSegment)) {
+        return this.conversationMatchesThread(conversation.slice(colon + 1), threadId);
+      }
+    }
+    return false;
+  }
+
+  private conversationMatchesThread(conversation: string, threadId: string): boolean {
     return conversation === threadId || conversation.startsWith(`${ threadId }@`);
   }
 

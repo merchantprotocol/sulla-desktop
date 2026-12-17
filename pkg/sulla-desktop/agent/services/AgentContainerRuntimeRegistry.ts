@@ -130,12 +130,13 @@ export class AgentContainerRuntimeRegistry {
       this.bindings.get(binding.podId) === registration);
   }
 
-  /** True when executing inside any live Desktop-launched agent container (chat or delegated worker) for this thread. */
-  ownsCurrentContainer(threadId?: string): boolean {
+  /** True when executing inside any live Desktop-launched agent container (chat or delegated worker) for this thread or its stamped owner thread. */
+  ownsCurrentContainer(threadId?: string, ownerThreadId?: string): boolean {
     const binding = this.current();
     if (!binding) return false;
     const registration = this.launchedBindings.get(binding);
-    return Boolean(registration && (!threadId || !binding.threadId || binding.threadId === threadId) &&
+    const expectedThreadId = ownerThreadId ?? threadId;
+    return Boolean(registration && (!expectedThreadId || !binding.threadId || binding.threadId === expectedThreadId) &&
       this.bindings.get(binding.podId) === registration);
   }
 
