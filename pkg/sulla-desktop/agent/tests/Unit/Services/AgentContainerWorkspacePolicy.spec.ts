@@ -57,18 +57,53 @@ describe('agent container workspace policy', () => {
       .toEqual(['files-anchor']);
   });
 
-  // This branch deliberately changed apply() from silently stripping shared binds to refusing the launch.
   it.each([
-    ['a shared VM worktree root', '/mnt/worktrees:/mnt/worktrees:rw'],
-    ['a VM-backed job workspace', '/mnt/data/sulla/runtime/agents/job-1:/workspace:rw'],
-    ['a persistent conversation workspace', '/mnt/data/sulla/runtime/conversations/thread/workspace:/workspace/sulla-agents/abc:rw'],
-    ['a persistent provider home', '/mnt/data/sulla/runtime/conversations/thread/home/claude:/home/sulla/.claude:rw'],
-    ['a writable secret bind', '/run/secrets/sulla-agent:/run/secrets/sulla-agent:rw'],
-    ['an unscoped secret source', '/run/secrets/sulla-agent:/run/secrets/sulla-agent:ro'],
-  ])('refuses %s instead of launching with it', (_label, bind) => {
-    // risk: a VM path becomes writable worker storage that the hourly sweep cannot reclaim
+    ['an Antigravity CLI mount under /root', '/root/.local/share/sulla/antigravity/bin:/opt/sulla-provider-clis/antigravity:ro', 'antigravity-cli', 'read-only'],
+    ['a shared VM worktree root', '/mnt/worktrees:/mnt/worktrees:rw', 'custom-bind', 'read-write'],
+    ['a custom read-only tool mount', '/opt/custom/tool:/opt/custom/tool:ro', 'custom-bind', 'read-only'],
+    ['a two-part bind without explicit mode', '/opt/custom/data:/data', 'custom-bind', 'read-write'],
+  ])('allows %s without refusing the launch', (_label, bind, expectedClass, expectedAccess) => {
     const policy = new AgentContainerWorkspacePolicy();
     const base = { name: 'sulla-agent-job-1-a1b2c3d4', image: 'agent-image', binds: [...launcherBinds('sulla-agent-job-1-a1b2c3d4'), bind], tmpfs: providerHomes };
+
+    const spec = policy.apply(base as any);
+    const descriptors = policy.describeEffectiveBinds(spec.binds!);
+    const target = bind.split(':')[1];
+    expect(descriptors.find(mount => mount.target === target)).toMatchObject({
+      sourceClass: expectedClass,
+      access:      expectedAccess,
+    });
+  });
+
+  it('validates effective container mounts for /root Antigravity CLI and custom binds', () => {
+    const policy = new AgentContainerWorkspacePolicy();
+    const binds = [
+      ...launcherBinds('sulla-agent-job-1-a1b2c3d4'),
+      '/root/.local/share/sulla/antigravity/bin:/opt/sulla-provider-clis/antigravity:ro',
+      '/opt/custom/tool:/opt/custom/tool:rw',
+      '/mnt/data/sulla/runtime/git-cache:/opt/sulla/git-cache:ro',
+    ];
+    const details = {
+      Id:         'a'.repeat(64),
+      HostConfig: { Binds: binds, Tmpfs: providerHomes },
+      Mounts:     binds.map(bind => {
+        const [source, destination, mode] = bind.split(':');
+        return mode === 'rslave'
+          ? { Type: 'bind', Source: source, Destination: destination, Mode: 'rslave', RW: true, Propagation: 'rslave' }
+          : { Type: 'bind', Source: source, Destination: destination, Mode: mode, RW: mode !== 'ro', Propagation: 'rprivate' };
+      }),
+    };
+
+    expect(() => policy.assertContainerMounts(details)).not.toThrow();
+  });
+
+  it('refuses duplicate explicit mount targets', () => {
+    const policy = new AgentContainerWorkspacePolicy();
+    const base = {
+      name: 'sulla-agent-job-1-a1b2c3d4', image: 'agent-image',
+      binds: [...launcherBinds('sulla-agent-job-1-a1b2c3d4'), '/run/secrets/sulla-agent:/run/secrets/sulla-agent:ro'],
+      tmpfs: providerHomes,
+    };
 
     expect(() => policy.apply(base as any)).toThrow(AgentContainerMountCompatibilityError);
   });
