@@ -55,7 +55,14 @@ export class TwilioError extends Error {
       if (error.code === 'policy_denied') {
         return new TwilioError(403, 'Twilio authorization was denied, expired, or the connection changed. Nothing further was sent.');
       }
-      if (error.code === 'upstream_unavailable' || error.code === 'upstream_timeout') {
+      if (error.code === 'invalid_caller_identity' || error.code === 'destination_denied') {
+        const message = TwilioError.sanitizeMessage(error.message);
+        return new TwilioError(403, message || 'Twilio request was denied by Vault authorization policy.');
+      }
+      if (error.code === 'upstream_timeout') {
+        return new TwilioError(504, 'Twilio request timed out before a response arrived. Check whether a write succeeded before retrying.');
+      }
+      if (error.code === 'upstream_unavailable') {
         return new TwilioError(502, 'Twilio did not return a response. Check whether a write succeeded before retrying.');
       }
       if (error.status === 400) {

@@ -35,7 +35,7 @@ const TWILIO_FIELDS: readonly string[] = Object.freeze(['action', 'confirm', 'de
 const REF_FIELDS: readonly string[] = Object.freeze(['integrationId', 'accountId']);
 const ACTION_PATTERN = /^[a-z_]{1,64}$/;
 const MAX_URL_LENGTH = 8_192;
-const FORBIDDEN_ENCODED_PATTERN = /%2f|%5c|%2e/i;
+const FORBIDDEN_ENCODED_PATTERN = /%2f|%5c|%2e|%00/i;
 
 // Canonical Twilio REST API paths only. Encoded separators, dot segments,
 // duplicate slashes, matrix params, and fragments cannot reach upstream.
@@ -43,9 +43,9 @@ const API_TWILIO_PATH = /^\/2010-04-01\/Accounts(?:\.json|\/AC[0-9a-fA-F]{32}(?:
 const VERSIONED_TWILIO_PATH = /^\/v[12](?:\/[A-Za-z0-9._~-]+)+$/;
 const LOOKUPS_PHONE_PATH = /^\/v2\/PhoneNumbers\/(?:\+|%2[Bb])[1-9]\d{6,14}$/;
 
-const BUY_NUMBER_PATH = /^\/2010-04-01\/Accounts\/AC[0-9a-fA-F]{32}\/IncomingPhoneNumbers(?:\/(?:Local|TollFree|Mobile))?\.json$/;
-const SUBACCOUNT_PATH = /^\/2010-04-01\/Accounts\/AC[0-9a-fA-F]{32}\.json$/;
-const NUMBER_INSTANCE_PATH = /^\/2010-04-01\/Accounts\/AC[0-9a-fA-F]{32}\/IncomingPhoneNumbers\/PN[0-9a-fA-F]{32}\.json$/;
+const BUY_NUMBER_PATH = /^\/2010-04-01\/Accounts\/AC[0-9a-fA-F]{32}\/IncomingPhoneNumbers(?:\/(?:Local|TollFree|Mobile))?\.json$/i;
+const SUBACCOUNT_PATH = /^\/2010-04-01\/Accounts\/AC[0-9a-fA-F]{32}\.json$/i;
+const NUMBER_INSTANCE_PATH = /^\/2010-04-01\/Accounts\/AC[0-9a-fA-F]{32}\/IncomingPhoneNumbers\/PN[0-9a-fA-F]{32}\.json$/i;
 
 interface ResolvedTwilioCredential extends TwilioResolvedAuth {
   readonly item: ItemRow;
@@ -249,7 +249,7 @@ export class TwilioAuthority {
     if (typeof raw !== 'string' || raw.length === 0 || raw.length > MAX_URL_LENGTH || !raw.startsWith('https://')) {
       throw this.invalid('Twilio requests must target an allowlisted HTTPS Twilio API origin.');
     }
-    if (raw.includes('#') || raw.includes(';') || raw.includes('\\') || FORBIDDEN_ENCODED_PATTERN.test(raw)) {
+    if (raw.includes('#') || raw.includes('\\')) {
       throw this.invalid('Twilio request URL contains forbidden path or encoding characters.');
     }
 
@@ -259,8 +259,21 @@ export class TwilioAuthority {
       throw this.invalid('Twilio request URL must include a canonical API path.');
     }
     const rawAuthority = afterScheme.slice(0, slashIndex);
+    if (rawAuthority.includes('?')) {
+      throw this.invalid('Twilio request URL must include a canonical API path.');
+    }
     if (rawAuthority.includes(':') || rawAuthority.includes('@')) {
       throw this.invalid('Twilio request URL must not include userinfo or an explicit port.');
+    }
+
+    const rawPath = afterScheme.slice(slashIndex).split('?', 1)[0];
+    if (
+      rawAuthority.includes(';') ||
+      FORBIDDEN_ENCODED_PATTERN.test(rawAuthority) ||
+      rawPath.includes(';') ||
+      FORBIDDEN_ENCODED_PATTERN.test(rawPath)
+    ) {
+      throw this.invalid('Twilio request URL contains forbidden path or encoding characters.');
     }
 
     let url: URL;
@@ -274,7 +287,6 @@ export class TwilioAuthority {
       throw this.invalid('Twilio requests must target an allowlisted Twilio API host.');
     }
 
-    const rawPath = afterScheme.slice(slashIndex).split('?', 1)[0];
     if (rawPath.includes('//') || rawPath.split('/').some(segment => segment === '.' || segment === '..') || url.pathname !== rawPath) {
       throw this.invalid('Twilio request path is not canonical.');
     }
@@ -291,7 +303,7 @@ export class TwilioAuthority {
 
   private requiresConfirmation(method: string, url: URL, body: unknown): boolean {
     if (method === 'DELETE') return true;
-    if (method !== 'POST' || url.hostname !== 'api.twilio.com') return false;
+    if ((method !== 'POST' && method !== 'PUT') || url.hostname !== 'api.twilio.com') return false;
 
     const path = url.pathname;
     if (BUY_NUMBER_PATH.test(path)) return true;
@@ -299,18 +311,25 @@ export class TwilioAuthority {
     const fields = body !== null && typeof body === 'object' && !Array.isArray(body)
       ? body as Record<string, unknown>
       : undefined;
-    if (!fields) return false;
 
     if (SUBACCOUNT_PATH.test(path)) {
-      for (const [key, value] of Object.entries(fields)) {
-        if (!/^status$/i.test(key)) continue;
-        if (typeof value === 'string' && /^closed$/i.test(value.trim())) return true;
-        if (Array.isArray(value) && value.some(entry => typeof entry === 'string' && /^closed$/i.test(entry.trim()))) return true;
+      if (fields) {
+        for (const [key, value] of Object.entries(fields)) {
+          if (!/^status$/i.test(key)) continue;
+          if (typeof value === 'string' && /^closed$/i.test(value.trim())) return true;
+          if (Array.isArray(value) && value.some(entry => typeof entry === 'string' && /^closed$/i.test(entry.trim()))) return true;
+        }
+      }
+      for (const [key, value] of url.searchParams.entries()) {
+        if (/^status$/i.test(key) && /^closed$/i.test(value.trim())) return true;
       }
     }
 
     if (NUMBER_INSTANCE_PATH.test(path)) {
-      if (Object.keys(fields).some(key => /^AccountSid$/i.test(key))) return true;
+      if (fields && Object.keys(fields).some(key => /^AccountSid$/i.test(key))) return true;
+      for (const [key] of url.searchParams.entries()) {
+        if (/^AccountSid$/i.test(key)) return true;
+      }
     }
 
     return false;
