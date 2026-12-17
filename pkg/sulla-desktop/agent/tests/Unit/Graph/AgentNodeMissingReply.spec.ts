@@ -9,7 +9,6 @@ vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => 'te
 
 vi.mock('../../../middleware/SubconsciousMiddleware', () => ({
   runSubconsciousMiddleware: vi.fn(),
-  runV7MemoryWriter: vi.fn(),
 }));
 
 import { AgentGraphRouter } from '../../../nodes/AgentGraphRouter';

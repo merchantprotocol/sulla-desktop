@@ -266,11 +266,11 @@ const WAKE_PRODUCERS:WakeProducer[] = [
     ],
   },
   {
-    producer: 'subconscious / V7 memory background graphs',
+    producer: 'subconscious / domain memory writer background graphs',
     boundary: 'ModelCliStartAdmission (CLI); no container start',
     hops: [
-      { file: 'agent/memory/V7MemoryAgents.ts', reaches: /GraphRegistry\.createV7Elephant\(/, note: 'memory agents build in-process graphs' },
-      { file: 'agent/services/GraphRegistry.ts', reaches: /createV7Elephant: async function\(/, note: 'graph factory, executed in-process' },
+      { file: 'agent/memory/writers/DomainWriterRuntimeAdapters.ts', reaches: /GraphRegistry\.createDomainMemoryWriter\(/, note: 'memory agents build in-process graphs' },
+      { file: 'agent/services/GraphRegistry.ts', reaches: /createDomainMemoryWriter: async function\(/, note: 'graph factory, executed in-process' },
     ],
   },
   {
