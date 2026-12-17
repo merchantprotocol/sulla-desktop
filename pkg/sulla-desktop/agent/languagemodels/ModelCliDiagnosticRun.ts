@@ -91,6 +91,7 @@ export class ModelCliDiagnosticRun {
     this.runtimeExecStartedForAttempt = false;
     this.timeoutRecordedForAttempt = false;
     this.lastActivityTraceAt = undefined;
+    this.lastExit = undefined;
   }
 
   /** Called only from an observed provider child-process `spawn`, never its runtime wrapper. */
