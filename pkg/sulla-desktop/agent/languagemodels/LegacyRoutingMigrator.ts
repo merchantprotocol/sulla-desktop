@@ -107,9 +107,10 @@ export class LegacyRoutingMigrator {
     savedClasses: Partial<Record<ModelClass, ClassModel[]>> | undefined,
   ): ClassModel[] {
     if (!Array.isArray(rows) || !savedClasses) return [];
+    const list: readonly RoutingRow[] = rows;
     const seeded: ClassModel[] = [];
     const seenProviders = new Set<string>();
-    for (const row of rows) {
+    for (const row of list) {
       if (!row?.enabled || !row.provider || !row.class) continue;
       if (seenProviders.has(row.provider)) continue;
       const sourceLane = savedClasses[row.class];
