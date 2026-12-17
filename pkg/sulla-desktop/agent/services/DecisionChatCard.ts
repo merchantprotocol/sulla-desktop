@@ -16,6 +16,7 @@ export interface DecisionChatCard {
   kind:       'tool_question' | 'tool_approval';
   /** Wire extras merged into the assistant_message data, e.g. `{ toolQuestion }`. */
   card:       Record<string, unknown>;
+  createdAt?: number;
 }
 
 /**
@@ -28,9 +29,12 @@ export class DecisionChatCardComposer {
   compose(record: DecisionRecord, target: DecisionCardTarget): DecisionChatCard {
     if (!record.id) throw new Error('A decision card requires its decision id.');
     if (!target.channel || !target.threadId) throw new Error('A decision card requires its chat thread.');
+    const createdAt = typeof record.createdAt === 'number' && Number.isFinite(record.createdAt) && record.createdAt > 0
+      ? record.createdAt
+      : undefined;
     return record.kind === 'question'
-      ? { decisionId: record.id, ...target, kind: 'tool_question', card: { toolQuestion: { questionId: record.id, questions: record.questions ?? [] } } }
-      : { decisionId: record.id, ...target, kind: 'tool_approval', card: { toolApproval: this.approval(record) } };
+      ? { decisionId: record.id, ...target, kind: 'tool_question', card: { toolQuestion: { questionId: record.id, questions: record.questions ?? [] } }, ...(createdAt !== undefined ? { createdAt } : {}) }
+      : { decisionId: record.id, ...target, kind: 'tool_approval', card: { toolApproval: this.approval(record) }, ...(createdAt !== undefined ? { createdAt } : {}) };
   }
 
   private approval(record: DecisionRecord): Record<string, unknown> {

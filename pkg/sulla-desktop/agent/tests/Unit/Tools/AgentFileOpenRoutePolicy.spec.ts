@@ -83,13 +83,30 @@ describe('InlineFileReferenceMessageFactory', () => {
       capability: 'synthetic-capability',
       deniedMetadata: 'synthetic-denial-detail',
     };
-    expect(factory.create(input)).toEqual({
+    // createdAt is the one intentional extra field (Epic D R2): it anchors the card in the timeline.
+    const created = factory.create(input);
+    expect(created).toEqual({
       role: 'system',
       content: '',
       thread_id: 'thread-a',
       tool_call_id: 'call-a',
       reference: { file_id: 'file-a', collection_id: 'collection-a' },
+      createdAt: expect.any(Number),
     });
+    expect(Object.keys(created).sort()).toEqual(['content', 'createdAt', 'reference', 'role', 'thread_id', 'tool_call_id']);
+  });
+
+  // Story: Jonathon sees an opened-file card at the point in the chat where the file was opened, after sleep/wake and cold tab load
+  // Asked: 2026-12-16 7:27 PM PT · Source: CHAT-REOPEN-ORDER-BRIEF.md (expanded live recurrence)
+  // Catches: the file card being stamped with the reopen time (or blank) instead of when the agent opened the file
+  it('stamps the card with the caller\'s original time, and only falls back to now when that time is unusable', () => {
+    const base = { threadId: 'thread-a', toolCallId: 'call-a', fileId: 'file-a', collectionId: 'collection-a' };
+    const stamped = new InlineFileReferenceMessageFactory(() => 9_999_999_999_999);
+
+    expect(stamped.create({ ...base, createdAt: 1_700_000_000_000 }).createdAt).toBe(1_700_000_000_000);
+    for (const unusable of [0, -5, Number.NaN, undefined]) {
+      expect(stamped.create({ ...base, createdAt: unusable as number | undefined }).createdAt).toBe(9_999_999_999_999);
+    }
   });
 
   it('rejects incomplete reference identities instead of emitting an unresolvable message', () => {
