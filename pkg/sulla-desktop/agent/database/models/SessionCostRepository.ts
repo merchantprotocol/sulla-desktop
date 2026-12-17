@@ -632,7 +632,7 @@ export class SessionCostRepository implements SessionCostDataStore {
 
   private parseJsonRecord(value: unknown): Readonly<Record<string, unknown>> | null {
     if (value === null || value === undefined) return null;
-    let parsed = value;
+    let parsed: unknown = value;
     if (typeof parsed === 'string') {
       try {
         parsed = JSON.parse(parsed) as unknown;
