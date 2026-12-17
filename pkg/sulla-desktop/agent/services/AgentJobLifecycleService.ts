@@ -2,8 +2,8 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { LiveDescendantWaitCounter } from './LiveDescendantWaitCounter';
 import { ReturnedTaskSettlement } from './ReturnedTaskSettlement';
+import { WaitingChildrenResolver } from './WaitingChildrenResolver';
 import { agentJobProvider } from '../app/Providers/AgentJobServiceProvider';
 import { deliverJobCompletion, returnedJobResult } from '../tools/agents/jobDelivery';
 import { completeJob, getJob, parkJobTask, recordTaskCompletionOnce, resumeParkedJob } from '../tools/agents/jobRegistry';
@@ -204,7 +204,13 @@ export class AgentJobLifecycleService {
   }
 
   private async parkWithWaitingCount(jobId: string, taskIndex: number): Promise<void> {
-    const waitingOnChildren = await this.resolveWaitingChildren(jobId, taskIndex);
+    let waitingOnChildren = 0;
+    try {
+      const resolved = await this.resolveWaitingChildren(jobId, taskIndex);
+      waitingOnChildren = Number.isFinite(resolved) ? Math.max(0, Math.floor(resolved)) : 0;
+    } catch (error) {
+      console.warn(`[AgentJobLifecycle] Failed to resolve waitingOnChildren for ${ jobId }#${ taskIndex }; falling back to 0:`, error);
+    }
     await this.parkTask(jobId, taskIndex, waitingOnChildren);
   }
 
@@ -244,9 +250,11 @@ export const returnedTaskSettlement: ReturnedTaskSettlement = new ReturnedTaskSe
   hasLiveRunner:        (threadId: string): boolean => agentJobLifecycle.hasLiveWaiter(threadId) || agentJobLifecycle.isRunnerOwned(threadId),
 });
 
-const liveDescendantCounter = new LiveDescendantWaitCounter(
-  () => agentJobProvider.states?.refreshLive?.() ?? Promise.resolve([]),
-  jobId => agentJobProvider.states?.hasPendingTerminalWrite?.(jobId) ?? false,
+const waitingChildrenResolver = new WaitingChildrenResolver(
+  getJob,
+  {
+    openChildrenForThread: (threadId: string) => agentJobProvider.jobs?.openChildrenForThread?.(threadId) ?? Promise.resolve(0),
+  },
 );
 
 export const agentJobLifecycle: AgentJobLifecycleService = new AgentJobLifecycleService(
@@ -255,9 +263,5 @@ export const agentJobLifecycle: AgentJobLifecycleService = new AgentJobLifecycle
   resumeParkedJob,
   (jobId: string, taskIndex: number): Promise<boolean> => returnedTaskSettlement.settle(jobId, taskIndex),
   undefined,
-  async(jobId: string, taskIndex: number): Promise<number> => {
-    const job = await getJob(jobId);
-    const threadId = job?.tasks[taskIndex]?.threadId;
-    return threadId ? liveDescendantCounter.countForThread(threadId) : 0;
-  },
+  (jobId: string, taskIndex: number): Promise<number> => waitingChildrenResolver.countForTask(jobId, taskIndex),
 );

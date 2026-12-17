@@ -5,14 +5,15 @@
 import { waitForAutomaticAgentExecution } from './AgentExecutionReadiness';
 import { AgentTaskParkingService } from './AgentTaskParkingService';
 import { AgentWakeScheduler } from './AgentWakeScheduler';
-import { LiveDescendantWaitCounter, type WaitingChildrenCounter } from './LiveDescendantWaitCounter';
+import { WaitingChildrenResolver, type OpenChildrenCounter } from './WaitingChildrenResolver';
 import { agentJobProvider } from '../app/Providers/AgentJobServiceProvider';
 import { AgentTaskWaitRepository } from '../app/Repositories/AgentTaskWaitRepository';
 import { postgresClient } from '../database/PostgresClient';
 import { getJob, type AgentJob } from '../tools/agents/jobRegistry';
 
 export interface AgentWaitServiceProviderDependencies {
-  waitingCounter?: WaitingChildrenCounter;
+  waitingChildren?: OpenChildrenCounter;
+  waitingResolver?: WaitingChildrenResolver;
   getJob?: (jobId: string) => Promise<AgentJob | undefined>;
   mutateJob?: (jobId: string, updater: (current: AgentJob) => AgentJob | undefined) => Promise<AgentJob | undefined>;
 }
@@ -22,17 +23,17 @@ export class AgentWaitServiceProvider {
   readonly repository: AgentTaskWaitRepository;
   readonly scheduler: AgentWakeScheduler;
   readonly parking: AgentTaskParkingService;
-  private readonly waitingCounter: WaitingChildrenCounter;
+  private readonly waitingResolver: WaitingChildrenResolver;
   private readonly loadJob: (jobId: string) => Promise<AgentJob | undefined>;
   private readonly mutateJob: (jobId: string, updater: (current: AgentJob) => AgentJob | undefined) => Promise<AgentJob | undefined>;
 
   constructor(dependencies: AgentWaitServiceProviderDependencies = {}) {
     this.loadJob = dependencies.getJob ?? getJob;
     this.mutateJob = dependencies.mutateJob ?? ((jobId, updater) => agentJobProvider.states.mutateJob(jobId, updater));
-    this.waitingCounter = dependencies.waitingCounter ?? new LiveDescendantWaitCounter(
-      () => agentJobProvider.states?.refreshLive?.() ?? Promise.resolve([]),
-      jobId => agentJobProvider.states?.hasPendingTerminalWrite?.(jobId) ?? false,
-    );
+    const waitingChildren: OpenChildrenCounter = dependencies.waitingChildren ?? {
+      openChildrenForThread: (threadId: string) => agentJobProvider.jobs?.openChildrenForThread?.(threadId) ?? Promise.resolve(0),
+    };
+    this.waitingResolver = dependencies.waitingResolver ?? new WaitingChildrenResolver(this.loadJob, waitingChildren);
     this.repository = new AgentTaskWaitRepository(postgresClient);
     this.scheduler = new AgentWakeScheduler(this.repository, async(wait) => {
       const job = await this.loadJob(wait.jobId);
@@ -48,9 +49,7 @@ export class AgentWaitServiceProvider {
         });
     }, () => Date.now(), waitForAutomaticAgentExecution);
     this.parking = new AgentTaskParkingService(this.repository, async(wait) => {
-      const currentJob = await this.loadJob(wait.jobId);
-      const threadId = currentJob?.tasks[wait.taskIndex]?.threadId;
-      const waitingOnChildren = threadId ? await this.waitingCounter.countForThread(threadId) : 0;
+      const waitingOnChildren = await this.waitingResolver.countForTask(wait.jobId, wait.taskIndex);
       return Boolean(await this.mutateJob(wait.jobId, current =>
         AgentTaskParkingService.parkedJob(current, wait, waitingOnChildren)));
     }, this.scheduler);
