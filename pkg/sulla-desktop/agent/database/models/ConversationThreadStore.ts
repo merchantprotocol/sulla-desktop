@@ -188,6 +188,10 @@ class ConversationMessageRowTimestampParser {
       const rounded = Math.round(value);
       return this.timestamps.isValidTimestamp(rounded) ? rounded : undefined;
     }
+    if (typeof value === 'bigint') {
+      const numeric = Number(value);
+      return this.timestamps.isValidTimestamp(numeric) ? numeric : undefined;
+    }
     if (value instanceof Date) {
       const ms = value.getTime();
       return this.timestamps.isValidTimestamp(ms) ? ms : undefined;

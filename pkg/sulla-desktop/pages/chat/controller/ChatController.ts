@@ -1541,6 +1541,11 @@ export class ChatController {
     return this.dirtySet.hasPendingChanges();
   }
 
+  /** Message ids currently pending persistence (including writes still inside the debounce window). */
+  pendingDirtyMessageIds(): readonly MessageId[] {
+    return this.dirtySet.dirtyMessageIds();
+  }
+
   // Every live write to queue / staged / artifacts goes through these, so an id the chat removes is
   // recorded at the removal (LiveThreadEdits) and an older stored copy can't bring it back.
   private writeQueue(next: QueuedMessage[]): void {

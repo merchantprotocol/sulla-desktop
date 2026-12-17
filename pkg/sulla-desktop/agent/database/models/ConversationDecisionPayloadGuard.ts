@@ -68,6 +68,7 @@ export class ConversationDecisionPayloadGuard {
         || CASE WHEN ${ ex } ? 'resolutionNote' THEN jsonb_build_object('resolutionNote', ${ ex }->'resolutionNote') ELSE '{}'::jsonb END
         || CASE WHEN ${ ex } ? 'resolutionError' THEN jsonb_build_object('resolutionError', ${ ex }->'resolutionError') ELSE '{}'::jsonb END
         || CASE WHEN (${ ex } ? 'requestedBy') AND NOT (${ inc } ? 'requestedBy') THEN jsonb_build_object('requestedBy', ${ ex }->'requestedBy') ELSE '{}'::jsonb END
+        || CASE WHEN (${ ex } ? 'expiresAt') AND NOT (${ inc } ? 'expiresAt') THEN jsonb_build_object('expiresAt', ${ ex }->'expiresAt') ELSE '{}'::jsonb END
       WHEN ${ isQuestion } THEN jsonb_build_object('status', ${ ex }->'status')
         || CASE WHEN ${ ex } ? 'answers' THEN jsonb_build_object('answers', ${ ex }->'answers') ELSE '{}'::jsonb END
         || CASE WHEN ${ ex } ? 'resolutionNote' THEN jsonb_build_object('resolutionNote', ${ ex }->'resolutionNote') ELSE '{}'::jsonb END
