@@ -29,6 +29,7 @@ import type { UseCaseChangePublisher } from '@pkg/agent/useCases/UseCaseChangeBu
 import { FilesListingPager } from '../agent/files/FilesListingPager';
 import { agentPackageModels, readAgentPackage } from './marketplace/agentPackageManifest';
 import { UseCaseFilesMigrationService } from './UseCaseFilesMigrationService';
+import { RuntimeDraftExportSummary } from './RuntimeDraftExportSummary';
 import { PublishedSkillDocument } from './PublishedSkillDocument';
 import { UseCaseFilesWorkflowScheduleAdapter, type UseCaseWorkflowScheduleRefresher } from './UseCaseFilesWorkflowScheduleAdapter';
 import { PublishedAgentRuntimeComparison, type ProjectedAgentContent } from './PublishedAgentRuntimeComparison';
@@ -99,6 +100,7 @@ export class SullaUseCaseFiles {
   private readonly migration: UseCaseFilesMigrationService;
   private readonly publishedSkillDocument = new PublishedSkillDocument(parseSkillMarkdown, splitSkillMarkdown, text);
   private readonly runtimeComparison = new PublishedAgentRuntimeComparison();
+  private readonly runtimeDraftSummary = new RuntimeDraftExportSummary(console);
 
   constructor(private readonly request:Request, private readonly notifier?:UseCaseChangePublisher,
     private readonly renamedPublications = new RenamedAgentPublicationRepository(postgresClient),
@@ -221,21 +223,24 @@ export class SullaUseCaseFiles {
   }
 
   /** Keep a newer runtime row live and offer its content to the Files author as a draft. */
-  /** Never throws: returns the failure so the caller keeps the row and the next scan retries the export. */
-  private async exportRuntimeDraft(slug:string, packageRows:FilesRow[], anchor:FilesRow, versionId:string, runtime:AgentRuntimeContentRow):Promise<true | { error:string }> {
+  /**
+   * Never throws: a failure keeps the row and the next scan retries the export. Outcomes are tallied in
+   * the per-scan summary instead of being logged per agent.
+   */
+  private async exportRuntimeDraft(slug:string, packageRows:FilesRow[], anchor:FilesRow, versionId:string, runtime:AgentRuntimeContentRow):Promise<'exported'|'unchanged'|'failed'> {
     try {
       const area = (await this.areas()).find(item => item.systemArea === OWNER_HOME_AREA);
       if (!area) throw new Error('Files reported no owner home area for Use Cases');
       const runLocation = runtime.run_location === 'vm' || runtime.run_location === 'container' ? runtime.run_location : undefined;
-      await this.migration.exportRuntimeDraft(area.id, {
+      const outcome = await this.migration.exportRuntimeDraft(area.id, {
         slug, packageRows, publishedAnchor:{ id:anchor.id, versionId },
         runtime:{ runLocation, modelSlot:runtime.model_slot, prompt:this.runtimeComparison.rowPrompt(runtime) },
       });
-      return true;
+      this.runtimeDraftSummary.record(slug, outcome);
+      return outcome;
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      console.warn(`[UseCases] agents/${ slug }: runtime draft export failed; the runtime row was kept: ${ message }`);
-      return { error:message };
+      this.runtimeDraftSummary.record(slug, 'failed', this.errorMessage(error));
+      return 'failed';
     }
   }
 
@@ -394,9 +399,9 @@ export class SullaUseCaseFiles {
         if (runtime && changed.length) {
           // A failed draft export must not fail the scan or overwrite the row; the next scan retries it.
           const exported = await this.exportRuntimeDraft(slug, packageRows, anchor, versionId, runtime);
-          this.logPackageOutcome(type, slug, 'skipped', anchor, exported === true
-            ? `kept-runtime; exported draft for review (differs: ${ changed.join(', ') })`
-            : `kept-runtime; draft export failed and will retry (differs: ${ changed.join(', ') }): ${ exported.error }`);
+          this.logPackageOutcome(type, slug, 'skipped', anchor, exported === 'failed'
+            ? `kept-runtime; draft export pending (differs: ${ changed.join(', ') })`
+            : `kept-runtime; exported draft for review (differs: ${ changed.join(', ') })`);
           return false;
         }
       }
@@ -876,6 +881,7 @@ export class SullaUseCaseFiles {
       throw error;
     } finally {
       this.running = false;
+      this.runtimeDraftSummary.endScan();
     }
   }
 }
