@@ -15,6 +15,17 @@ import { CONTAINER_GIT_CACHE_ROOT, VM_GIT_CACHE_ROOT } from './gitCache/GitCache
 import { CONTAINER_PROVIDER_FILES_PATH } from './ContainerProviderFileTransport';
 import { ensureGuestRuntimeDirectory, GUEST_PROVIDER_FILES_ROOT, GUEST_RUNTIME_ROOT } from './GuestRuntimeTransport';
 
+export type AgentContainerProfile = 'standard' | 'subconscious-writer';
+
+export interface AgentContainerResourceLimits {
+  memory?: string;
+  cpus?:   string;
+}
+
+export interface AgentContainerWorkspacePolicyOptions {
+  profile?: AgentContainerProfile;
+}
+
 export interface AgentContainerMountDescriptor {
   sourceClass: 'files-anchor' | 'agent-secret' | 'provider-input' | 'memory-seed' | 'git-cache' |
     'threat-proxy-ca' | 'provider-cli' | 'antigravity-cli' | 'custom-bind' | 'docker-runtime-metadata' | 'container-tmpfs';
@@ -55,6 +66,13 @@ export class AgentContainerWorkspacePolicy {
   private static readonly PROVIDER_HOME_TMPFS_TARGETS = [
     '/home/sulla/.claude', '/home/sulla/.codex', ANTIGRAVITY_CONTAINER_GEMINI_DIR,
   ] as const;
+  private static readonly SUBCONSCIOUS_WRITER_ALLOWED_BIND_CLASSES: ReadonlySet<AgentContainerMountDescriptor['sourceClass']> = new Set([
+    'agent-secret',
+    'provider-input',
+    'provider-cli',
+    'antigravity-cli',
+    'threat-proxy-ca',
+  ]);
 
   constructor(private readonly ensureRuntimeDirectory: typeof ensureGuestRuntimeDirectory = ensureGuestRuntimeDirectory) {}
 
@@ -116,7 +134,8 @@ export class AgentContainerWorkspacePolicy {
   }
 
   /** Validate effective mounts before starting either a fresh or retained worker. */
-  assertContainerMounts(details: unknown): void {
+  assertContainerMounts(details: unknown, options?: AgentContainerWorkspacePolicyOptions): void {
+    const profile: AgentContainerProfile = options?.profile ?? 'standard';
     const inventory = details as {
       Id?: unknown;
       HostsPath?: unknown;
@@ -203,6 +222,10 @@ export class AgentContainerWorkspacePolicy {
     const configuredExplicit = configured.filter(mount => mount.sourceClass !== 'docker-runtime-metadata');
     const effectiveExplicit = effective.filter(mount => mount.descriptor.sourceClass !== 'docker-runtime-metadata' &&
       mount.descriptor.sourceClass !== 'container-tmpfs');
+    if (profile === 'subconscious-writer') {
+      this.assertSubconsciousWriterDescriptors(configuredExplicit);
+      this.assertSubconsciousWriterDescriptors(effectiveExplicit.map(mount => mount.descriptor));
+    }
     if (configuredExplicit.length !== effectiveExplicit.length || configuredExplicit.some(expected =>
       !effectiveExplicit.some(actual => actual.source === expected.source && actual.target === expected.target &&
         actual.descriptor.sourceClass === expected.sourceClass && actual.descriptor.mode === expected.mode &&
@@ -212,11 +235,17 @@ export class AgentContainerWorkspacePolicy {
   }
 
   /** Applies the worker-only storage policy without changing service containers. */
-  apply(spec: ContainerSpec): ContainerSpec {
+  apply(spec: ContainerSpec, options?: AgentContainerWorkspacePolicyOptions): ContainerSpec {
+    const profile: AgentContainerProfile = options?.profile ?? 'standard';
     const binds = [...(spec.binds ?? [])];
-    const gitCacheBind = this.gitCacheBind();
-    if (!binds.includes(gitCacheBind)) binds.push(gitCacheBind);
-    this.describeEffectiveBinds(binds);
+    if (profile === 'standard') {
+      const gitCacheBind = this.gitCacheBind();
+      if (!binds.includes(gitCacheBind)) binds.push(gitCacheBind);
+    }
+    const descriptors = this.describeEffectiveBinds(binds);
+    if (profile === 'subconscious-writer') {
+      this.assertSubconsciousWriterDescriptors(descriptors);
+    }
     this.assertProviderHomeTmpfsOptions(spec.tmpfs ?? {});
 
     return {
@@ -226,6 +255,23 @@ export class AgentContainerWorkspacePolicy {
       env: { ...spec.env, ...this.runtimeEnvironment() },
       binds,
     };
+  }
+
+  private assertSubconsciousWriterDescriptors(descriptors: readonly AgentContainerMountDescriptor[]): void {
+    for (const descriptor of descriptors) {
+      if (!AgentContainerWorkspacePolicy.SUBCONSCIOUS_WRITER_ALLOWED_BIND_CLASSES.has(descriptor.sourceClass)) {
+        throw new AgentContainerMountCompatibilityError(
+          descriptor.target,
+          `subconscious-writer profile forbids ${ descriptor.sourceClass } bind mounts`,
+        );
+      }
+      if (descriptor.access !== 'read-only') {
+        throw new AgentContainerMountCompatibilityError(
+          descriptor.target,
+          'subconscious-writer profile requires all explicit bind mounts to be read-only',
+        );
+      }
+    }
   }
 
   private parseBind(bind: string): ParsedBind {
