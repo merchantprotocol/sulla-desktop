@@ -634,7 +634,7 @@ describe('S12: migration 0201 lifecycle and real-Postgres EXPLAIN query plans', 
     // Seed 4,000 noise rows across 100 threads/jobs/agents and 1,000 task rows so Postgres naturally prefers index plans.
     await db.exec(`
       INSERT INTO agent_job_tasks (job_id, task_index, thread_id, agent_id, label)
-      SELECT 'job-noise-' || (g % 250), g / 250, 'thread-noise-' || (g % 100), 'agent-noise-' || (g % 100), 'Noise task ' || g
+      SELECT 'job-noise-' || (g % 250), g / 250, 'thread-noise-' || (g % 100), 'agent-noise-' || (g % 100), 'Noise task ' || repeat('n', 80) || g
       FROM generate_series(1, 1000) g;
 
       INSERT INTO agent_job_tasks (job_id, task_index, thread_id, agent_id, label) VALUES
@@ -678,6 +678,31 @@ describe('S12: migration 0201 lifecycle and real-Postgres EXPLAIN query plans', 
       ANALYZE agent_job_tasks;
     `);
 
+    const extractCtePlan = (plan: string, cteName: string): string => {
+      const lines = plan.split('\n');
+      const headerIdx = lines.findIndex(line => new RegExp(`^\\s*CTE ${ cteName }\\b`).test(line));
+      if (headerIdx < 0) throw new Error(`Expected CTE ${ cteName } in EXPLAIN plan:\n${ plan }`);
+      const headerIndent = lines[headerIdx].match(/^\s*/)?.[0].length ?? 0;
+      const section = [lines[headerIdx]];
+      for (let i = headerIdx + 1; i < lines.length; i += 1) {
+        const indent = lines[i].match(/^\s*/)?.[0].length ?? 0;
+        if (indent <= headerIndent) break;
+        section.push(lines[i]);
+      }
+      return section.join('\n');
+    };
+
+    const assertScanCtesIndexed = (plan: string, expectedIndexes: readonly string[]): void => {
+      for (const cteName of ['tc_scan', 'cli_scan', 'llm_scan'] as const) {
+        const section = extractCtePlan(plan, cteName);
+        for (const indexName of expectedIndexes) {
+          expect(section, `${ cteName } should use ${ indexName }:\n${ section }`).toContain(indexName);
+        }
+        expect(section, `${ cteName } must not Seq Scan agent_transcript_messages:\n${ section }`)
+          .not.toMatch(/Seq Scan on agent_transcript_messages\b/);
+      }
+    };
+
     const explainTranscriptScan = async(scope: ToolCallSearchScope): Promise<{ plan: string; callIds: string[] }> => {
       const captured: CapturedStatement[] = [];
       const repo = createRepository(captured);
@@ -693,21 +718,19 @@ describe('S12: migration 0201 lifecycle and real-Postgres EXPLAIN query plans', 
 
     const threadResult = await explainTranscriptScan({ terms: [], threadIds: ['thread-plan-target'] });
     expect(threadResult.callIds).toEqual(['plan-t1']);
-    expect(threadResult.plan).toContain('idx_agent_transcript_thread_type_time');
-    expect(threadResult.plan).not.toMatch(/Seq Scan on agent_transcript_messages\b/);
+    assertScanCtesIndexed(threadResult.plan, ['idx_agent_transcript_thread_type_time']);
 
     const jobResult = await explainTranscriptScan({ terms: [], jobId: 'job-plan-target' });
     expect(jobResult.callIds).toEqual(['plan-j1']);
-    expect(jobResult.plan).toContain('idx_agent_transcript_job_type_time');
-    expect(jobResult.plan).toContain('idx_agent_transcript_thread_type_time');
-    expect(jobResult.plan).not.toMatch(/Seq Scan on agent_transcript_messages\b/);
+    assertScanCtesIndexed(jobResult.plan, ['idx_agent_transcript_job_type_time', 'idx_agent_transcript_thread_type_time']);
 
     const agentResult = await explainTranscriptScan({ terms: [], agent: 'agent-plan-target' });
     expect(agentResult.callIds).toEqual(['plan-a1']);
-    expect(agentResult.plan).toContain('idx_agent_transcript_agent_type_time');
-    expect(agentResult.plan).toContain('idx_agent_job_tasks_agent_job');
-    expect(agentResult.plan).toContain('idx_agent_transcript_thread_type_time');
-    expect(agentResult.plan).not.toMatch(/Seq Scan on agent_transcript_messages\b/);
+    assertScanCtesIndexed(agentResult.plan, [
+      'idx_agent_transcript_agent_type_time',
+      'idx_agent_job_tasks_agent_job',
+      'idx_agent_transcript_thread_type_time',
+    ]);
 
     // Also verify windowed scoped scan keeps index-aligned plan
     const windowedJobResult = await explainTranscriptScan({
@@ -717,7 +740,6 @@ describe('S12: migration 0201 lifecycle and real-Postgres EXPLAIN query plans', 
       before: new Date('2026-12-16T00:00:00Z'),
     });
     expect(windowedJobResult.callIds).toEqual(['plan-j1']);
-    expect(windowedJobResult.plan).toContain('idx_agent_transcript_job_type_time');
-    expect(windowedJobResult.plan).not.toMatch(/Seq Scan on agent_transcript_messages\b/);
+    assertScanCtesIndexed(windowedJobResult.plan, ['idx_agent_transcript_job_type_time', 'idx_agent_transcript_thread_type_time']);
   });
 });
