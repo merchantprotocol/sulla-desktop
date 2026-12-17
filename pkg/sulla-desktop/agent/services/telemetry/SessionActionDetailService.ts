@@ -51,6 +51,9 @@ interface ThreadWalletVerification {
 export class SessionActionDetailService {
   private static readonly DEFAULT_TIMEOUT_MS = 5_000;
   private static readonly MAX_ERROR_CHARS = 400;
+  private static readonly DIGITS_RE = /^\d+$/;
+  private static readonly ISO_8601_UTC_OR_OFFSET_RE =
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
 
   private static readonly NOT_FOUND_ERROR = Object.freeze({
     code:    'NOT_FOUND' as const,
@@ -158,7 +161,7 @@ export class SessionActionDetailService {
     if (!row) return this.notFound();
     coverage.scannedRows += 1;
 
-    if (!this.isTimestampWithinCutoff(row.at, effectiveThroughMs)) {
+    if (!this.isTimestampWithinCutoff(row.at, effectiveThroughMs, effectiveThrough)) {
       return this.notFound();
     }
 
@@ -554,11 +557,19 @@ export class SessionActionDetailService {
       effectiveThrough,
       walletPattern,
       timeoutMs,
+      boundary?.throughChatSeq ?? null,
+      boundary?.boundaryKind === 'frozen_scope',
     );
     if (!row) return this.notFound();
     coverage.scannedRows += 1;
 
-    if (!this.isTimestampWithinCutoff(row.at, effectiveThroughMs)) {
+    const maxChatSeq = this.parseBigInt(boundary?.throughChatSeq);
+    const rowSeq = this.parseBigInt(row.seq);
+    if (maxChatSeq !== null && rowSeq !== null && rowSeq > maxChatSeq) {
+      return this.notFound();
+    }
+
+    if (!this.isTimestampWithinCutoff(row.at, effectiveThroughMs, effectiveThrough)) {
       return this.notFound();
     }
 
@@ -712,6 +723,10 @@ export class SessionActionDetailService {
     if (!decoded) return this.notFound();
     const rawJobId = this.normalizer.decodeJobRowId(rowId);
 
+    if (boundary && !boundary.resolvedJobIds.includes(rawJobId)) {
+      return this.notFound();
+    }
+
     const row = await this.repository.fetchJobTaskByKey(
       rawJobId,
       decoded.taskIndex,
@@ -720,9 +735,12 @@ export class SessionActionDetailService {
       timeoutMs,
     );
     if (!row) return this.notFound();
+    if (boundary && !boundary.resolvedJobIds.includes(row.jobId)) {
+      return this.notFound();
+    }
     coverage.scannedRows += 1;
 
-    const phaseAtIso = this.resolveJobPhaseTimestamp(row, decoded.phase, effectiveThroughMs);
+    const phaseAtIso = this.resolveJobPhaseTimestamp(row, decoded.phase, effectiveThroughMs, effectiveThrough);
     if (!phaseAtIso) return this.notFound();
 
     const threadCandidates = [row.threadId, row.parentThreadId, canonicalThreadId].filter(
@@ -745,30 +763,66 @@ export class SessionActionDetailService {
       return this.notFound();
     }
 
-    const safeLabel = this.walletGuard.scrubSafeLabel(row.label, null);
-    const status = row.taskStatus ?? row.jobStatus ?? decoded.phase;
-    const isErrorStatus = status === 'error' || status === 'failed' || status === 'lost' || status === 'stopped';
-    const error = decoded.phase === 'finished' && isErrorStatus
-      ? this.extractErrorText(row.jobError ?? row.stopReason ?? row.jobStopReason)
+    const isFrozenScope = boundary?.boundaryKind === 'frozen_scope';
+    const finishedMs = row.finishedAtMs ?? (row.finishedAt ? Date.parse(row.finishedAt) : Number.NaN);
+    const finishedAfterOrMissing = !Number.isFinite(finishedMs)
+      || (Number.isFinite(effectiveThroughMs) && finishedMs > effectiveThroughMs)
+      || (row.finishedAt !== null && !this.isTimestampWithinCutoff(row.finishedAt, effectiveThroughMs, effectiveThrough));
+    const suppressMutableFields = isFrozenScope && finishedAfterOrMissing;
+    const frozenTreeNode = isFrozenScope && boundary
+      ? boundary.treeNodes.find(node => node.jobId === row.jobId) ?? null
       : null;
 
-    const summary = this.formatJobDetailSummary(row, decoded.phase, decoded.taskIndex, safeLabel);
-    const result = request.includeOutputs && row.summary
-      ? this.truncator.truncate(row.summary, outputLimit)
+    const effectiveTaskStatus = suppressMutableFields
+      ? (frozenTreeNode?.status ?? decoded.phase)
+      : row.taskStatus;
+    const effectiveJobStatus = suppressMutableFields
+      ? (frozenTreeNode?.status ?? decoded.phase)
+      : row.jobStatus;
+    const effectiveCompletionStatus = suppressMutableFields ? null : row.completionStatus;
+    const effectiveSummary = suppressMutableFields ? null : row.summary;
+    const effectiveStopReason = suppressMutableFields ? null : (row.stopReason ?? row.jobStopReason);
+    const effectiveWaitReason = suppressMutableFields ? null : row.waitReason;
+    const effectiveJobError = suppressMutableFields ? null : row.jobError;
+
+    const safeLabel = this.walletGuard.scrubSafeLabel(row.label, null);
+    const status = effectiveTaskStatus ?? effectiveJobStatus ?? decoded.phase;
+    const isErrorStatus = status === 'error' || status === 'failed' || status === 'lost' || status === 'stopped';
+    const error = decoded.phase === 'finished' && isErrorStatus
+      ? this.extractErrorText(effectiveJobError ?? effectiveStopReason)
+      : null;
+
+    const maskedRow: JobLifecycleTelemetryRow = suppressMutableFields
+      ? {
+          ...row,
+          taskStatus:       effectiveTaskStatus,
+          jobStatus:        effectiveJobStatus,
+          completionStatus: effectiveCompletionStatus,
+          summary:          effectiveSummary,
+          stopReason:       effectiveStopReason,
+          waitReason:       effectiveWaitReason,
+          jobError:         effectiveJobError,
+          jobStopReason:    null,
+        }
+      : row;
+
+    const summary = this.formatJobDetailSummary(maskedRow, decoded.phase, decoded.taskIndex, safeLabel);
+    const result = request.includeOutputs && effectiveSummary
+      ? this.truncator.truncate(effectiveSummary, outputLimit)
       : null;
     const rawPayload = request.includeInputs && request.includeOutputs
       ? this.truncatePayload({
           jobId:            row.jobId,
           taskIndex:        row.taskIndex,
           phase:            decoded.phase,
-          taskStatus:       row.taskStatus,
-          jobStatus:        row.jobStatus,
-          completionStatus: row.completionStatus,
+          taskStatus:       effectiveTaskStatus,
+          jobStatus:        effectiveJobStatus,
+          completionStatus: effectiveCompletionStatus,
           label:            safeLabel,
-          summary:          row.summary,
-          stopReason:       row.stopReason ?? row.jobStopReason,
-          waitReason:       row.waitReason,
-          jobError:         row.jobError,
+          summary:          effectiveSummary,
+          stopReason:       effectiveStopReason,
+          waitReason:       effectiveWaitReason,
+          jobError:         effectiveJobError,
         }, outputLimit)
       : null;
 
@@ -855,7 +909,7 @@ export class SessionActionDetailService {
   ): boolean {
     if (parsed.source === 'job') {
       const decodedJobId = this.normalizer.decodeJobRowId(parsed.rowId);
-      if (boundary.resolvedJobIds.includes(decodedJobId)) return true;
+      return boundary.resolvedJobIds.includes(decodedJobId);
     }
     if (boundary.resolvedThreadIds.includes(parsed.canonicalThreadId)) return true;
     if (Object.values(boundary.canonicalThreadMap).includes(parsed.canonicalThreadId)) return true;
@@ -868,6 +922,14 @@ export class SessionActionDetailService {
     boundary: TelemetryBoundary | null,
     aliases: ReadonlySet<string>,
   ): boolean {
+    if (boundary?.boundaryKind === 'frozen_scope') {
+      if (actualThreadId === expectedCanonical) {
+        return boundary.resolvedThreadIds.includes(actualThreadId)
+          || Object.prototype.hasOwnProperty.call(boundary.canonicalThreadMap, actualThreadId)
+          || Object.values(boundary.canonicalThreadMap).includes(actualThreadId);
+      }
+      return boundary.canonicalThreadMap[actualThreadId] === expectedCanonical;
+    }
     if (actualThreadId === expectedCanonical) return true;
     if (boundary && boundary.canonicalThreadMap[actualThreadId] === expectedCanonical) return true;
     if (aliases.has(actualThreadId) && aliases.has(expectedCanonical)) return true;
@@ -878,14 +940,15 @@ export class SessionActionDetailService {
     row: JobLifecycleTelemetryRow,
     phase: JobLifecyclePhase,
     throughMs: number,
+    throughIso: string,
   ): string | null {
     switch (phase) {
     case 'created':
-      return this.boundedIso(row.createdAt, throughMs);
+      return this.boundedIso(row.createdAt, throughMs, throughIso);
     case 'started':
       return this.boundedMsToIso(row.startedAtMs, throughMs);
     case 'finished':
-      return this.boundedMsToIso(row.finishedAtMs, throughMs) ?? this.boundedIso(row.finishedAt, throughMs);
+      return this.boundedMsToIso(row.finishedAtMs, throughMs) ?? this.boundedIso(row.finishedAt, throughMs, throughIso);
     case 'returned':
       return this.boundedMsToIso(row.returnedAtMs, throughMs);
     }
@@ -1057,20 +1120,58 @@ export class SessionActionDetailService {
     }
   }
 
-  private isTimestampWithinCutoff(iso: string | null, throughMs: number): boolean {
+  private isTimestampWithinCutoff(iso: string | null, throughMs: number, throughIso?: string): boolean {
     if (!iso) return true;
+    if (throughIso) {
+      const candidateMicros = this.parseIsoEpochMicros(iso);
+      const throughMicros = this.parseIsoEpochMicros(throughIso);
+      if (candidateMicros !== null && throughMicros !== null) {
+        return candidateMicros <= throughMicros;
+      }
+    }
     const ms = Date.parse(iso);
     if (!Number.isFinite(ms)) return false;
     if (Number.isFinite(throughMs) && ms > throughMs) return false;
     return true;
   }
 
-  private boundedIso(iso: string | null, throughMs: number): string | null {
+  private boundedIso(iso: string | null, throughMs: number, throughIso?: string): string | null {
     if (!iso) return null;
+    if (!this.isTimestampWithinCutoff(iso, throughMs, throughIso)) return null;
     const ms = Date.parse(iso);
     if (!Number.isFinite(ms) || ms < 0) return null;
-    if (Number.isFinite(throughMs) && ms > throughMs) return null;
     return new Date(ms).toISOString();
+  }
+
+  private parseBigInt(raw: string | null | undefined): bigint | null {
+    if (typeof raw !== 'string' || !SessionActionDetailService.DIGITS_RE.test(raw)) return null;
+    return BigInt(raw);
+  }
+
+  private parseIsoEpochMicros(raw: string): bigint | null {
+    const match = SessionActionDetailService.ISO_8601_UTC_OR_OFFSET_RE.exec(raw.trim());
+    if (!match) return null;
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const hour = Number(match[4]);
+    const minute = Number(match[5]);
+    const second = Number(match[6]);
+    const rawFrac = match[7] ?? '';
+    const tz = match[8];
+
+    let offsetMs = 0;
+    if (tz !== 'Z') {
+      const sign = tz[0] === '+' ? 1 : -1;
+      const tzHour = Number(tz.slice(1, 3));
+      const tzMinute = Number(tz.slice(4, 6));
+      offsetMs = sign * ((tzHour * 60) + tzMinute) * 60_000;
+    }
+    const utcWholeSecondMs = Date.UTC(year, month - 1, day, hour, minute, second) - offsetMs;
+    if (!Number.isFinite(utcWholeSecondMs)) return null;
+    const micros = Number(rawFrac.slice(0, 6).padEnd(6, '0'));
+    if (!Number.isFinite(micros)) return null;
+    return (BigInt(utcWholeSecondMs) * 1000n) + BigInt(micros);
   }
 
   private boundedMsToIso(ms: number | null, throughMs: number): string | null {

@@ -190,6 +190,7 @@ import { up as up_0189, down as down_0189 } from './0189_consume_agent_task_wait
 import { AgentTranscriptEventRetentionIndex } from './0191_agent_transcript_event_retention_index';
 import { ConversationHistoryReaderIndexes } from './0192_conversation_history_reader_indexes';
 import { AgentTranscriptTelemetryIndexes } from './0201_agent_transcript_telemetry_indexes';
+import { CreateTelemetryFrozenScopesMigration } from './0202_create_telemetry_frozen_scopes';
 
 export const migrationsRegistry = [
   { name: '0001_create_migrations_and_seeders_table', up: up_0001, down: down_0001 },
@@ -375,4 +376,5 @@ export const migrationsRegistry = [
   { name: '0199_memory_writer_inbox_postpone_count', up: up_0199, down: down_0199 },
   { name: '0200_requeue_parked_memory_writer_threads', up: RequeueParkedMemoryWriterThreads.up, down: RequeueParkedMemoryWriterThreads.down },
   { name: '0201_agent_transcript_telemetry_indexes', up: AgentTranscriptTelemetryIndexes.up, down: AgentTranscriptTelemetryIndexes.down, transactional: false },
+  { name: '0202_create_telemetry_frozen_scopes', up: CreateTelemetryFrozenScopesMigration.up, down: CreateTelemetryFrozenScopesMigration.down },
 ] as const;

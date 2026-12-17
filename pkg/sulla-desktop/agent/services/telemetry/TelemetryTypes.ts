@@ -113,6 +113,13 @@ export interface TelemetryCoverage {
   notes: string[];
 }
 
+/** Immutable snapshot of a `sulla_settings` aggregate usage row captured at scope freeze time. */
+export interface FrozenSettingsThreadUsageRow {
+  readonly property: string;
+  readonly queriedThreadId: string;
+  readonly rawValue: unknown;
+}
+
 /** Shared resolved boundary passed into summary, timeline, action, and cost readers. */
 export interface TelemetryBoundary {
   readonly boundaryKind: TelemetryBoundaryKind;
@@ -124,8 +131,10 @@ export interface TelemetryBoundary {
   readonly treeNodes: readonly TelemetryTreeNode[];
   readonly through: string;
   readonly throughTranscriptId: string | null;
+  readonly throughChatSeq?: string | null;
   readonly pricingContext: TelemetryPricingContext;
   readonly outcomeInventory: NormalizedOutcomeInventory | null;
+  readonly frozenSettingsFallback?: readonly FrozenSettingsThreadUsageRow[];
   readonly coverage: TelemetryCoverage;
 }
 
@@ -137,6 +146,7 @@ export type TelemetryValidationErrorCode =
   | 'INVALID_ID'
   | 'INVALID_IDS'
   | 'SCOPE_CONFLICT'
+  | 'SCOPE_ALREADY_EXISTS'
   | 'INVALID_SCOPE'
   | 'INVALID_THROUGH'
   | 'INVALID_LIMIT'
@@ -155,6 +165,9 @@ export type TelemetryValidationErrorCode =
   | 'OUTCOME_FILE_TOO_LARGE'
   | 'OUTCOME_FILE_UNREADABLE'
   | 'UNSUPPORTED_OUTCOME_FILE';
+
+/** Alias for structured telemetry validation error codes. */
+export type TelemetryErrorCode = TelemetryValidationErrorCode;
 
 /** Structured, non-throwing error returned by validators, codecs, and outcome parsing. */
 export interface TelemetryValidationError {
@@ -466,4 +479,109 @@ export interface TelemetryActionRequest {
 export interface TelemetryCostRequest extends TelemetryScopeSelector {
   readonly outcomes?: unknown;
   readonly outcomesFile: string | null;
+}
+
+/** Persisted immutable frozen analysis scope record in Postgres. */
+export interface FrozenScopeRecord {
+  readonly scopeName: string;
+  readonly schemaVersion: number;
+  readonly createdAt: string;
+  readonly throughAt: string;
+  readonly throughIso: string;
+  readonly throughTranscriptId: string;
+  readonly throughChatSeq: string;
+  readonly seedIds: readonly string[];
+  readonly resolvedThreadIds: readonly string[];
+  readonly resolvedJobIds: readonly string[];
+  readonly canonicalThreadMap: Readonly<Record<string, string>>;
+  readonly treeNodes: readonly TelemetryTreeNode[];
+  readonly pricingContext: TelemetryPricingContext;
+  readonly outcomeInventory: NormalizedOutcomeInventory | null;
+  readonly outcomeSourceHash: string | null;
+  readonly frozenSettingsFallback: readonly FrozenSettingsThreadUsageRow[];
+  readonly coverage: TelemetryCoverage;
+  readonly manifestDigest: string;
+}
+
+/** Public immutable manifest returned by `scope_create` and `scope_show`. */
+export interface FrozenScopeManifest {
+  readonly scopeName: string;
+  readonly schemaVersion: number;
+  readonly createdAt: string;
+  readonly through: string;
+  readonly throughTranscriptId: string;
+  readonly throughChatSeq: string;
+  readonly seedIds: readonly string[];
+  readonly resolvedThreadIds: readonly string[];
+  readonly resolvedJobIds: readonly string[];
+  readonly canonicalThreadMap: Readonly<Record<string, string>>;
+  readonly treeNodes: readonly TelemetryTreeNode[];
+  readonly pricingContext: TelemetryPricingContext;
+  readonly outcomeInventory: NormalizedOutcomeInventory | null;
+  readonly outcomeSourceHash: string | null;
+  readonly frozenSettingsFallbackCount: number;
+  readonly coverage: TelemetryCoverage;
+  readonly manifestDigest: string;
+}
+
+/** Compact summary entry returned by `scope_list`. */
+export interface FrozenScopeSummaryItem {
+  readonly scopeName: string;
+  readonly schemaVersion: number;
+  readonly createdAt: string;
+  readonly through: string;
+  readonly throughTranscriptId: string;
+  readonly throughChatSeq: string;
+  readonly seedCount: number;
+  readonly threadCount: number;
+  readonly jobCount: number;
+  readonly pricingCatalogVersion: string;
+  readonly pricingCatalogHash: string;
+  readonly hasOutcomes: boolean;
+  readonly outcomeSourceHash: string | null;
+  readonly manifestDigest: string;
+}
+
+/** Validated request for creating an immutable frozen analysis scope. */
+export interface ScopeCreateRequest {
+  readonly scopeName: string;
+  readonly seedIds: readonly string[];
+  readonly id: string | null;
+  readonly ids: readonly string[];
+  readonly conversationId: string | null;
+  readonly jobId: string | null;
+  readonly through: string | null;
+  readonly outcomes?: unknown;
+  readonly outcomesFile: string | null;
+}
+
+/** Validated request for listing immutable frozen analysis scopes. */
+export interface ScopeListRequest {
+  readonly limit: number;
+  readonly offset: number;
+}
+
+/** Validated request for showing a single immutable frozen analysis scope. */
+export interface ScopeShowRequest {
+  readonly scopeName: string;
+}
+
+/** Result returned by `FrozenScopeService.createScope`. */
+export interface ScopeCreateResult {
+  readonly created: true;
+  readonly scope: FrozenScopeManifest;
+}
+
+/** Result returned by `FrozenScopeService.listScopes`. */
+export interface ScopeListResult {
+  readonly scopes: readonly FrozenScopeSummaryItem[];
+  readonly limit: number;
+  readonly offset: number;
+  readonly totalCount: number;
+  readonly hasMore: boolean;
+}
+
+/** Result returned by `FrozenScopeService.showScope`. */
+export interface ScopeShowResult {
+  readonly scope: FrozenScopeManifest;
 }

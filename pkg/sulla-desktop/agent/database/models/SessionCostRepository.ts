@@ -321,6 +321,7 @@ export class SessionCostRepository implements SessionCostDataStore {
             AND ((m.raw_event -> 'event') ->> 'type') IN ('assistant', 'user', 'item.started', 'item.completed')
             AND ((m.raw_event -> 'event') ->> 'type') = 'assistant'
             AND (COALESCE(m.event_at, m.ingested_at), m.id) < (t.event_at, t.result_id)
+            AND m.id < t.result_id
             AND NULLIF(btrim(m.raw_event->'event'->'message'->>'model'), '') IS NOT NULL
             AND btrim(m.raw_event->'event'->'message'->>'model') NOT LIKE '<%'
           ORDER BY COALESCE(m.event_at, m.ingested_at) DESC, m.id DESC

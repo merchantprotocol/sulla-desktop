@@ -39,6 +39,7 @@ export interface TelemetryScopeResolveInput {
   readonly seedIds: readonly string[];
   readonly through?: string | null;
   readonly throughTranscriptId?: string | null;
+  readonly throughChatSeq?: string | null;
   readonly outcomeInventory?: NormalizedOutcomeInventory | null;
   readonly pricingSnapshot?: PricingCatalogSnapshot;
   readonly depthCap?: number;
@@ -139,6 +140,9 @@ interface MutableCanonicalNode {
  * crypto-wallet seals, and recording honest coverage and cap telemetry.
  */
 export class TelemetryScopeResolver {
+  private static readonly ISO_8601_UTC_OR_OFFSET_RE =
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
+
   private static readonly NOT_FOUND_ERROR = Object.freeze({
     code:    'NOT_FOUND' as const,
     message: 'No matching session or job was found.',
@@ -457,7 +461,6 @@ export class TelemetryScopeResolver {
       if (task.agentId) node.agentId = task.agentId;
       const safeLabel = this.walletGuard.scrubSafeLabel(task.label, null);
       if (safeLabel) node.label = safeLabel;
-      if (task.taskStatus || task.jobStatus) node.status = task.taskStatus ?? task.jobStatus;
       const createdAt = task.startedAtMs !== null && task.startedAtMs > 0
         ? new Date(task.startedAtMs).toISOString()
         : task.createdAt;
@@ -467,8 +470,17 @@ export class TelemetryScopeResolver {
       const rawFinishedAt = task.finishedAtMs !== null && task.finishedAtMs > 0
         ? new Date(task.finishedAtMs).toISOString()
         : task.finishedAt;
-      if (rawFinishedAt && this.isAtOrBefore(rawFinishedAt, through)) {
+      const finishedAfterCutoff = rawFinishedAt !== null && !this.isAtOrBefore(rawFinishedAt, through);
+      if (rawFinishedAt && !finishedAfterCutoff) {
         node.finishedAt = rawFinishedAt;
+      }
+      if (finishedAfterCutoff) {
+        const startedBeforeCutoff = task.startedAtMs !== null
+          && task.startedAtMs > 0
+          && this.isAtOrBefore(new Date(task.startedAtMs).toISOString(), through);
+        node.status = startedBeforeCutoff ? 'running' : 'queued';
+      } else if (task.taskStatus || task.jobStatus) {
+        node.status = task.taskStatus ?? task.jobStatus;
       }
     }
 
@@ -580,6 +592,7 @@ export class TelemetryScopeResolver {
       treeNodes,
       through,
       throughTranscriptId: input.throughTranscriptId ?? null,
+      ...(input.throughChatSeq !== undefined ? { throughChatSeq: input.throughChatSeq } : {}),
       pricingContext:      {
         ...pricingSnapshot,
         referenceTime: through,
@@ -657,6 +670,11 @@ export class TelemetryScopeResolver {
   }
 
   private isAtOrBefore(candidateIso: string, watermarkIso: string): boolean {
+    const candidateMicros = this.parseIsoEpochMicros(candidateIso);
+    const watermarkMicros = this.parseIsoEpochMicros(watermarkIso);
+    if (candidateMicros !== null && watermarkMicros !== null) {
+      return candidateMicros <= watermarkMicros;
+    }
     const candidateMs = Date.parse(candidateIso);
     const watermarkMs = Date.parse(watermarkIso);
     if (!Number.isFinite(candidateMs) || !Number.isFinite(watermarkMs)) return false;
@@ -665,12 +683,69 @@ export class TelemetryScopeResolver {
 
   private normalizeThrough(raw: string | null | undefined): string {
     if (typeof raw === 'string' && raw.trim().length > 0) {
-      const parsed = Date.parse(raw.trim());
+      const trimmed = raw.trim();
+      const match = TelemetryScopeResolver.ISO_8601_UTC_OR_OFFSET_RE.exec(trimmed);
+      if (match) {
+        const year = Number(match[1]);
+        const month = Number(match[2]);
+        const day = Number(match[3]);
+        const hour = Number(match[4]);
+        const minute = Number(match[5]);
+        const second = Number(match[6]);
+        const rawFrac = match[7] ?? '';
+        const tz = match[8];
+
+        let offsetMs = 0;
+        if (tz !== 'Z') {
+          const sign = tz[0] === '+' ? 1 : -1;
+          const tzHour = Number(tz.slice(1, 3));
+          const tzMinute = Number(tz.slice(4, 6));
+          offsetMs = sign * ((tzHour * 60) + tzMinute) * 60_000;
+        }
+        const utcWholeSecondMs = Date.UTC(year, month - 1, day, hour, minute, second) - offsetMs;
+        if (Number.isFinite(utcWholeSecondMs)) {
+          const date = new Date(utcWholeSecondMs);
+          if (!Number.isNaN(date.getTime())) {
+            const prefix = date.toISOString().slice(0, 19);
+            const fractional = rawFrac.length > 3
+              ? rawFrac.slice(0, 6).padEnd(6, '0')
+              : rawFrac.padEnd(3, '0');
+            return `${ prefix }.${ fractional }Z`;
+          }
+        }
+      }
+      const parsed = Date.parse(trimmed);
       if (Number.isFinite(parsed)) {
         return new Date(parsed).toISOString();
       }
     }
     return this.clock().toISOString();
+  }
+
+  private parseIsoEpochMicros(raw: string): bigint | null {
+    const match = TelemetryScopeResolver.ISO_8601_UTC_OR_OFFSET_RE.exec(raw.trim());
+    if (!match) return null;
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const hour = Number(match[4]);
+    const minute = Number(match[5]);
+    const second = Number(match[6]);
+    const rawFrac = match[7] ?? '';
+    const tz = match[8];
+
+    let offsetMs = 0;
+    if (tz !== 'Z') {
+      const sign = tz[0] === '+' ? 1 : -1;
+      const tzHour = Number(tz.slice(1, 3));
+      const tzMinute = Number(tz.slice(4, 6));
+      offsetMs = sign * ((tzHour * 60) + tzMinute) * 60_000;
+    }
+    const utcWholeSecondMs = Date.UTC(year, month - 1, day, hour, minute, second) - offsetMs;
+    if (!Number.isFinite(utcWholeSecondMs)) return null;
+    const micros = Number(rawFrac.slice(0, 6).padEnd(6, '0'));
+    if (!Number.isFinite(micros)) return null;
+    return (BigInt(utcWholeSecondMs) * 1000n) + BigInt(micros);
   }
 
   private cleanIds(ids: readonly string[]): string[] {

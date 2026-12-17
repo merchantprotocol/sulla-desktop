@@ -129,21 +129,27 @@ export class TelemetryScopeRepository {
           NULLIF(btrim(ch.thread_id), '') AS thread_id,
           NULLIF(btrim(ch.thread_state->'thread'->>'backendThreadId'), '') AS backend_thread_id
         FROM conversation_history ch
-        WHERE ch.deleted_at IS NULL AND ch.id = ANY($1::text[])
+        WHERE (ch.deleted_at IS NULL OR ch.deleted_at > $2::timestamptz)
+          AND (ch.created_at IS NULL OR ch.created_at <= $2::timestamptz)
+          AND ch.id = ANY($1::text[])
         UNION
         SELECT
           ch.id AS conversation_id,
           NULLIF(btrim(ch.thread_id), '') AS thread_id,
           NULLIF(btrim(ch.thread_state->'thread'->>'backendThreadId'), '') AS backend_thread_id
         FROM conversation_history ch
-        WHERE ch.deleted_at IS NULL AND ch.thread_id = ANY($1::text[])
+        WHERE (ch.deleted_at IS NULL OR ch.deleted_at > $2::timestamptz)
+          AND (ch.created_at IS NULL OR ch.created_at <= $2::timestamptz)
+          AND ch.thread_id = ANY($1::text[])
         UNION
         SELECT
           ch.id AS conversation_id,
           NULLIF(btrim(ch.thread_id), '') AS thread_id,
           NULLIF(btrim(ch.thread_state->'thread'->>'backendThreadId'), '') AS backend_thread_id
         FROM conversation_history ch
-        WHERE ch.deleted_at IS NULL AND ch.thread_state->'thread'->>'backendThreadId' = ANY($1::text[])
+        WHERE (ch.deleted_at IS NULL OR ch.deleted_at > $2::timestamptz)
+          AND (ch.created_at IS NULL OR ch.created_at <= $2::timestamptz)
+          AND ch.thread_state->'thread'->>'backendThreadId' = ANY($1::text[])
       ),
       seed_jobs_direct AS (
         SELECT j.job_id, j.parent_thread_id, j.parent_job_id
