@@ -22,7 +22,7 @@ import type { ToolSideEffect } from '../toolPlacement';
 const ACCOUNT_ID_FIELD: FieldSchema = Object.freeze({
   type:        'string',
   optional:    true,
-  description: 'Twilio account slug in Vault (e.g. "praxeic" or "main"). Defaults to the active account.',
+  description: 'Twilio account slug in Vault (e.g. "production" or "main"). Defaults to the active account.',
 });
 
 const SUBACCOUNT_SID_FIELD: FieldSchema = Object.freeze({
