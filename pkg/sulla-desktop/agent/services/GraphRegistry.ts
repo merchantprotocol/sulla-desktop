@@ -19,6 +19,8 @@ import { GraphStateAgentIdentity } from './GraphStateAgentIdentity';
 import { DelegatedTaskIdentityRestorer } from './DelegatedTaskIdentityRestorer';
 // Side-effect: ensure tool manifests are registered before any graph runs
 import '../tools/manifests';
+import { DomainWriterIdentity } from '../../shared/DomainWriterIdentity';
+import { DomainMemoryToolCatalog } from '../tools/domainmemory/DomainMemoryToolCatalog';
 import { FULL_AGENT_TOOL_NAMES } from '../tools/fullAgentTools';
 import { toolRegistry } from '../tools/registry';
 import { buildV7MemoryTranscriptMessage } from '../utils/v7MemoryTranscript';
@@ -82,6 +84,13 @@ Files: /mnt/sulla-files is your Human's own file system, not your workspace. You
 This context does not expand your authority. If you are a subconscious observer,
 stay within your assigned prompt and allowed tools; observe and write memory only
 when your prompt says to do so.`;
+
+const SUBCONSCIOUS_MCP_ONLY_ANCHOR = `## Sulla Desktop subconscious context
+
+You are running inside Sulla Desktop as a restricted background subconscious observer.
+Use ONLY the direct tools explicitly provided to this session and stay strictly within
+your assigned prompt. Do not attempt to run shell commands, browse tools, access files,
+or act outside your allowed tools.`;
 
 // ============================================================================
 // SUBCONSCIOUS MIDDLEWARE PROMPTS
@@ -532,33 +541,42 @@ export const GraphRegistry = {
    * id is the writer's stable memory-writer:<domain>:<bootEpoch> id, so the
    * provider resumes the same session every run; the state carries only the
    * new range as one flattened observer message. Writers run on the
-   * subconscious model slot; domainMemoryWriter is the writer-only allowance
-   * that keeps their native tools there (ClaudeToolPolicy.isDomainMemoryWriter;
-   * other subconscious callers stay locked down). The Sulla tool allowance is
-   * passed through allowedToolNames unchanged. Silent, no recalled-memory
-   * injection, never compacted: the writer resets instead.
+   * subconscious model slot (`modelSlot: 'subconscious'`, never hardcoded
+   * providers/models/fallbacks), bound to the shared `domain-memory-writer`
+   * identity/owner container with `mcpOnlyTools: true` and strictly intersected
+   * direct domain-memory tools (`DomainMemoryToolCatalog.NAMES`, never `exec`).
+   * Silent, no recalled-memory injection, never compacted: the writer resets instead.
    */
   createDomainMemoryWriter: async function(opts: {
-    domain:       string;
-    threadId:     string;
-    systemPrompt: string;
-    userMessage:  string;
-    tools:        string[];
-    abort?:       AbortController;
+    domain:        string;
+    threadId:      string;
+    systemPrompt:  string;
+    userMessage:   string;
+    allowedTools?: readonly string[];
+    /** @deprecated Use `allowedTools`. Always intersected with `DomainMemoryToolCatalog.NAMES`. */
+    tools?:        readonly string[];
+    abort?:        AbortController;
   }): Promise<{ graph: Graph<BaseThreadState>; state: BaseThreadState; threadId: string }> {
+    const allowedTools = DomainMemoryToolCatalog.intersectAllowed(opts.allowedTools ?? opts.tools);
     const graph = createSubconsciousGraph();
     const state = await buildSubconsciousState({
-      systemPrompt:       opts.systemPrompt,
-      tools:              opts.tools,
-      userMessage:        opts.userMessage,
-      agentLabel:         `memory-writer-${ opts.domain }`,
-      silent:             true,
-      threadId:           opts.threadId,
-      modelSlot:          'subconscious',
-      domainMemoryWriter: true,
-      injectObservations: false,
-      omitWorkerGuidance: true,
-      parentAbortSignal:  opts.abort,
+      systemPrompt:           opts.systemPrompt,
+      tools:                  allowedTools,
+      userMessage:            opts.userMessage,
+      agentId:                DomainWriterIdentity.SLUG,
+      agentLabel:             `memory-writer-${ opts.domain }`,
+      containerOwnerThreadId: DomainWriterIdentity.OWNER_THREAD_ID,
+      silent:                 true,
+      threadId:               opts.threadId,
+      modelSlot:              'subconscious',
+      mcpOnlyTools:           true,
+      agent:                  {
+        slug:  DomainWriterIdentity.SLUG,
+        tools: allowedTools,
+      },
+      injectObservations:     false,
+      omitWorkerGuidance:     true,
+      parentAbortSignal:      opts.abort,
     });
     return { graph, state, threadId: state.metadata.threadId };
   },
@@ -1114,6 +1132,8 @@ async function buildSubconsciousState(opts: {
   maxTokens?:            number;
   responseHandler?:      (response: string, state: BaseThreadState) => void;
   parentAbortSignal?:    any;
+  /** Stable agent definition slug (e.g. `domain-memory-writer`) so `resolveAgentIdentity` resolves it. */
+  agentId?:              string;
   /** Label for logging — identifies which subconscious agent this is */
   agentLabel?:           string;
   /**
@@ -1153,8 +1173,10 @@ async function buildSubconsciousState(opts: {
   injectObservations?:   boolean;
   /** Not a delegated job: leave the worker check-in/return_result guidance out of its prompt. */
   omitWorkerGuidance?:   boolean;
-  /** Domain memory writer run: keeps its native tools on the subconscious slot (ClaudeToolPolicy). */
-  domainMemoryWriter?:   boolean;
+  /** Restricts the turn strictly to direct MCP/declared tools with zero native shell/file/web tools. */
+  mcpOnlyTools?:         boolean;
+  /** Minimal agent identity metadata (slug + allowed tools only — never provider/model/effort pins). */
+  agent?:                { slug: string; tools: readonly string[] };
 }): Promise<BaseThreadState> {
   const threadId = opts.threadId || `subconscious_${ Date.now() }_${ ++threadCounter }`;
 
@@ -1183,6 +1205,10 @@ async function buildSubconsciousState(opts: {
     }]
     : [...context, { role: 'user', content: opts.userMessage, metadata: { source: 'subconscious' } }];
 
+  const environmentAnchor = opts.mcpOnlyTools === true
+    ? SUBCONSCIOUS_MCP_ONLY_ANCHOR
+    : SUBCONSCIOUS_ENVIRONMENT_ANCHOR;
+
   return {
     messages,
     // llmTools must be on the top-level state object — normalizedChat()
@@ -1192,6 +1218,7 @@ async function buildSubconsciousState(opts: {
       action:               'use_tools',
       threadId,
       conversationId:       threadId,
+      ...(opts.agentId ? { agentId: opts.agentId } : {}),
       parentConversationId: opts.parentConversationId,
       containerOwnerThreadId: opts.containerOwnerThreadId ?? opts.parentConversationId,
       parentWsChannel:      opts.parentWsChannel,
@@ -1207,7 +1234,8 @@ async function buildSubconsciousState(opts: {
       modelSlot:            opts.modelSlot ?? 'subconscious',
       injectObservations:   opts.injectObservations,
       omitWorkerGuidance:   opts.omitWorkerGuidance === true,
-      domainMemoryWriter:   opts.domainMemoryWriter === true,
+      ...(opts.mcpOnlyTools === true ? { mcpOnlyTools: true } : {}),
+      ...(opts.agent ? { agent: { slug: opts.agent.slug, tools: [...opts.agent.tools] } } : {}),
       subAgentDepth:        0,
       llmModel,
       llmLocal,
@@ -1224,8 +1252,8 @@ async function buildSubconsciousState(opts: {
       returnTo:             null,
 
       // Subconscious-specific fields
-      systemPrompt:     `${ SUBCONSCIOUS_ENVIRONMENT_ANCHOR }\n\n${ opts.systemPrompt }`,
-      allowedToolNames: opts.tools,
+      systemPrompt:     `${ environmentAnchor }\n\n${ opts.systemPrompt }`,
+      allowedToolNames: [...opts.tools],
       temperature:      opts.temperature,
       format:           opts.format,
       maxTokens:        opts.maxTokens,

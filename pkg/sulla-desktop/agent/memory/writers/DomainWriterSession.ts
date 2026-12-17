@@ -91,9 +91,12 @@ export class DomainWriterSession {
     const retired = this.threadId;
     this.epoch = Math.max(Math.floor(this.now()), this.epoch + 1);
     this.resetCount++;
-    await this.sessions.drop(retired).catch(error => this.logger.warn('[MemoryWriter] provider session drop failed', {
-      domain: this.domain, threadId: retired, error: error instanceof Error ? error.message : String(error),
-    }));
+    await this.sessions.drop(retired).catch(error => this.logger.warn(`[MemoryWriter] ${ JSON.stringify({
+      event:    'provider_session_drop_failed',
+      domain:   this.domain,
+      threadId: retired,
+      error:    error instanceof Error ? error.message : String(error),
+    }) }`));
     this.logger.info(`[MemoryWriter] ${ JSON.stringify({
       event: 'session_reset', domain: this.domain, reason, promptTokens, thresholdTokens: this.resetThresholdTokens, retired, threadId: this.threadId,
     }) }`);
