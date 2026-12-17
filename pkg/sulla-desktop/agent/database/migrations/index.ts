@@ -188,6 +188,7 @@ import { ConversationBackendThreadIndex } from './0188_conversation_backend_thre
 import { up as up_0189, down as down_0189 } from './0189_consume_agent_task_waits';
 import { AgentTranscriptEventRetentionIndex } from './0191_agent_transcript_event_retention_index';
 import { ConversationHistoryReaderIndexes } from './0192_conversation_history_reader_indexes';
+import { AgentTranscriptTelemetryIndexes } from './0201_agent_transcript_telemetry_indexes';
 
 export const migrationsRegistry = [
   { name: '0001_create_migrations_and_seeders_table', up: up_0001, down: down_0001 },
@@ -371,4 +372,5 @@ export const migrationsRegistry = [
   { name: '0197_repair_reopened_chat_message_times', up: up_0197, down: down_0197 },
   { name: '0198_create_v7_domain_migration_ledger', up: up_0198, down: down_0198 },
   { name: '0199_memory_writer_inbox_postpone_count', up: up_0199, down: down_0199 },
+  { name: '0201_agent_transcript_telemetry_indexes', up: AgentTranscriptTelemetryIndexes.up, down: AgentTranscriptTelemetryIndexes.down, transactional: false },
 ] as const;
