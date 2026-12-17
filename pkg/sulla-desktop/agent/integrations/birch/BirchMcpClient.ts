@@ -115,8 +115,11 @@ export class BirchMcpClient {
   ): Promise<BirchStatusResult> {
     const account = await this.accountResolver.resolveAccount(accountId, ctx);
     await this.ensureInitialized(account.account_id, ctx, signal);
+    const teardownGen = this.sessionStore.getTeardownGeneration(account.account_id);
     const tools = await this.fetchToolsFromServer(account.account_id, ctx, signal);
-    this.sessionStore.setCachedTools(account.account_id, tools);
+    if (this.sessionStore.getTeardownGeneration(account.account_id) === teardownGen) {
+      this.sessionStore.setCachedTools(account.account_id, tools);
+    }
 
     return {
       account_id:     account.account_id,
@@ -147,12 +150,18 @@ export class BirchMcpClient {
         allTools = cachedTools;
         cached = true;
       } else {
+        const teardownGen = this.sessionStore.getTeardownGeneration(account.account_id);
         allTools = await this.fetchToolsFromServer(account.account_id, ctx, signal);
-        this.sessionStore.setCachedTools(account.account_id, allTools);
+        if (this.sessionStore.getTeardownGeneration(account.account_id) === teardownGen) {
+          this.sessionStore.setCachedTools(account.account_id, allTools);
+        }
       }
     } else {
+      const teardownGen = this.sessionStore.getTeardownGeneration(account.account_id);
       allTools = await this.fetchToolsFromServer(account.account_id, ctx, signal);
-      this.sessionStore.setCachedTools(account.account_id, allTools);
+      if (this.sessionStore.getTeardownGeneration(account.account_id) === teardownGen) {
+        this.sessionStore.setCachedTools(account.account_id, allTools);
+      }
     }
 
     const needle = typeof rawQuery === 'string' ? rawQuery.trim().toLowerCase() : '';
