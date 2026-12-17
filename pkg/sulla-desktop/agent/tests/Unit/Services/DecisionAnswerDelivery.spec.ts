@@ -33,6 +33,7 @@ describe('private decision mailbox ownership', () => {
 
 async function answerTurnFixture(parked = false) {
   const backend = await import('../../../services/BackendGraphWebSocketService');
+  const { ChatRunLoopGuard } = await import('../../../services/ChatRunLoopGuard');
   const graphs = await import('../../../services/GraphRegistry');
   const { agentJobLifecycle } = await import('../../../services/AgentJobLifecycleService');
   const { parkedAgentRehydrator } = await import('../../../services/ParkedAgentRehydrator');
@@ -48,14 +49,15 @@ async function answerTurnFixture(parked = false) {
   vi.spyOn(graphs.GraphRegistry, 'getOrCreateAgentGraph').mockResolvedValue({ state, graph } as any);
   vi.spyOn(agentJobLifecycle, 'hasLiveWaiter').mockReturnValue(false);
   vi.spyOn(parkedAgentRehydrator, 'resolve').mockResolvedValue(parked ? { job: { jobId: 'parked-job' }, task: { status: 'parked' }, taskIndex: 0 } as any : null);
-  vi.spyOn(parkedAgentRehydrator, 'apply').mockImplementation(() => {});
+  vi.spyOn(parkedAgentRehydrator, 'apply').mockImplementation(() => true);
   vi.spyOn(agentJobLifecycle, 'beginWakeTurn').mockResolvedValue(undefined);
   vi.spyOn(agentDefinitionService, 'findBySlug').mockResolvedValue({ run_location: 'vm' } as any);
   vi.spyOn(store, 'saveThreadState').mockResolvedValue(undefined);
+  vi.spyOn(decisionService, 'find').mockResolvedValue(undefined);
   vi.spyOn(decisionService, 'startAnswers').mockResolvedValue(['decision-answer:q']);
   const finish = vi.spyOn(decisionService, 'finishAnswers').mockResolvedValue(undefined);
   const service:any = Object.create(backend.BackendGraphWebSocketService.prototype);
-  Object.assign(service, { runLocationResolver: { resolve: () => 'vm' }, activeAborts: new Map(), activeCompletionConsumptions: new Map(), resumeContexts: new Map(), claimedCompletionEntries: () => [], prepareFreshTurn: () => {}, emitMessage: () => {}, agentInbox: { flush: () => Promise.resolve(0) } });
+  Object.assign(service, { runLocationResolver: { resolve: () => 'vm' }, chatRunLoopGuard: new ChatRunLoopGuard(), activeAborts: new Map(), activeCompletionConsumptions: new Map(), resumeContexts: new Map(), claimedCompletionEntries: () => [], prepareFreshTurn: () => {}, emitMessage: () => {}, agentInbox: { flush: () => Promise.resolve(0) } });
   const run = () => service.executeReadyTurn('test', 'sulla-desktop', 'saved', 'thread', undefined, 'codex-luna-worker', 'keyboard', { source: 'agent_inbox', workerMappingNewHumanTurn: true }, [{ id: 'decision-answer:q', attempt: 'a', body: 'saved' }]);
   return { state, graph, service, finish, run };
 }
@@ -327,7 +329,16 @@ describe('late answer receiver after the backend graph was rebuilt on the shared
     const repositories = await import('@pkg/agent/app/Repositories/ThreadStateRepository');
     const store = await import('../../../nodes/ThreadStateStore');
     const expiredRedis = { available: async() => true, load: async() => null } as any;
-    const states = new repositories.FallbackThreadStateRepository(expiredRedis, new repositories.MemoryThreadStateRepository(), new repositories.LogRecoveryThreadStateRepository(ConversationHistoryModel), { log: () => undefined, error: () => undefined });
+    const history = {
+      readConversation: async(id: string) => {
+        const row = await ConversationHistoryModel.getByThread(id);
+        if (!row?.log_file) return [];
+        const fs = await import('node:fs');
+        return fs.readFileSync(row.log_file, 'utf8').trim().split('\n').filter(Boolean)
+          .map(line => ({ type: 'message', event: JSON.parse(line) }));
+      },
+    };
+    const states = new repositories.FallbackThreadStateRepository(expiredRedis, new repositories.MemoryThreadStateRepository(), new repositories.TranscriptRecoveryThreadStateRepository(ConversationHistoryModel, history), { log: () => undefined, error: () => undefined });
     const load = vi.spyOn(store, 'loadThreadState').mockImplementation(id => states.load(id) as any);
     vi.spyOn(GraphRegistry, 'get').mockReturnValue(live ? { state: { metadata: live } } as any : undefined);
     const inbox: any = Object.create(BackendGraphWebSocketService.prototype);

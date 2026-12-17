@@ -45,14 +45,38 @@ describe('DelegatedWakeSettlementPolicy.emptyTurnAction', () => {
     expect(policy.emptyTurnAction({ liveChildren: 0, pendingWait: false, consecutiveEmptyWakes: 1, pendingCompletions: 0 })).toBe('settle');
   });
 
-  it('fails when undelivered completions have nothing left to wake the manager', () => {
-    // risk: stranded child results
-    expect(policy.emptyTurnAction({ liveChildren: 0, pendingWait: false, consecutiveEmptyWakes: 1, pendingCompletions: 1 })).toBe('fail');
+  it('parks (re-queues the results) while undelivered completions remain, and fails only past the bound', () => {
+    // risk: stranded child results; epic/manager-double-resume changed 'fail' to 'park' so they are re-delivered, not dropped
+    expect(policy.emptyTurnAction({ liveChildren: 0, pendingWait: false, consecutiveEmptyWakes: 1, pendingCompletions: 1 })).toBe('park');
+    expect(policy.emptyTurnAction({ liveChildren: 0, pendingWait: false, consecutiveEmptyWakes: 3, pendingCompletions: 1 })).toBe('fail');
   });
 
   it('parks while a child is live and fails past the empty-turn bound', () => {
     // risk: indefinitely looping manager
     expect(policy.emptyTurnAction({ liveChildren: 1, pendingWait: false, consecutiveEmptyWakes: 1, pendingCompletions: 1 })).toBe('park');
     expect(policy.emptyTurnAction({ liveChildren: 0, pendingWait: false, consecutiveEmptyWakes: 3, pendingCompletions: 0 })).toBe('fail');
+  });
+});
+
+// Story: A manager with workers still running is parked, never failed, for an empty wake turn.
+// Asked: 2026-12-16 · Source: Coding Manager brief for epic/manager-double-resume (PR #4022), Story 5
+describe('emptyTurnAction with open work below (epic/manager-double-resume)', () => {
+  const policy = new DelegatedWakeSettlementPolicy();
+  it.each([
+    { liveChildren: 1, descendantsRunning: 0 },
+    { liveChildren: 0, descendantsRunning: 2 },
+    { liveChildren: 3, descendantsRunning: 3 },
+  ])('parks, never fails, at any empty-wake count with %o', (open) => {
+    // risk: the manager is failed with "produced no assistant output after retry" while its workers run
+    for (const consecutiveEmptyWakes of [0, 1, 3, 7, DelegatedWakeSettlementPolicy.MAX_PARKED_EMPTY_WAKES - 1]) {
+      expect(policy.emptyTurnAction({ ...open, pendingWait: false, consecutiveEmptyWakes, pendingCompletions: 0 })).toBe('park');
+    }
+  });
+
+  it.each([{ liveChildren: 1, descendantsRunning: 0 }, { liveChildren: 0, descendantsRunning: 2 }])('blocks (raises a blocker), never fails, once the parked ceiling is reached with %o', (open) => {
+    // risk: an endless silent retry loop, or a failed manager with live workers
+    for (const consecutiveEmptyWakes of [DelegatedWakeSettlementPolicy.MAX_PARKED_EMPTY_WAKES, 50]) {
+      expect(policy.emptyTurnAction({ ...open, pendingWait: false, consecutiveEmptyWakes, pendingCompletions: 0 })).toBe('block');
+    }
   });
 });

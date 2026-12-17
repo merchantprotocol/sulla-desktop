@@ -6,7 +6,7 @@ export interface ReadinessStatus {
 }
 
 /** A transient check is updated in place, then removed on recovery or cancellation. */
-interface ReadinessMessage { id: string; channelId: string; threadId?: string; role: string; kind?: string; content: string; readinessCleared?: boolean }
+interface ReadinessMessage { id: string; channelId: string; threadId?: string; role: string; kind?: string; content: string; createdAt?: number; readinessCleared?: boolean }
 const LEGACY_WAIT = /^Waiting for (?:required services|database|recovery storage|model configuration|Password Vault|vault unlock|paused agents)\. (?:Work|Sulla) will continue when it is ready\.$/;
 
 export class AgentReadinessStatus {
@@ -37,7 +37,7 @@ export class AgentReadinessStatus {
   }
 
   /** Consumes only our scoped status events, without changing chat run state. */
-  static apply(messages: ReadinessMessage[], channelId: string, threadId: string, data: Record<string, unknown>): boolean {
+  static apply(messages: ReadinessMessage[], channelId: string, threadId: string, data: Record<string, unknown>, timestamp?: number): boolean {
     const id = data.readinessWaitId;
     const state = data.readinessState;
     if (typeof id !== 'string' || !/^readiness-[a-f0-9-]{36}$/.test(id) || !['waiting', 'resumed', 'cancelled'].includes(String(state))) return false;
@@ -50,9 +50,19 @@ export class AgentReadinessStatus {
       return true;
     }
     if (typeof data.content !== 'string' || !data.content.trim()) return true;
+    const resolvedAt = typeof timestamp === 'number' && Number.isFinite(timestamp) && timestamp > 0
+      ? timestamp
+      : typeof data.createdAt === 'number' && Number.isFinite(data.createdAt) && data.createdAt > 0
+        ? data.createdAt
+        : typeof data.timestamp === 'number' && Number.isFinite(data.timestamp) && data.timestamp > 0
+          ? data.timestamp
+          : undefined;
     const existing = messages.find(message => message.id === id && scoped(message));
     if (existing) existing.content = data.content;
-    else messages.push({ id, channelId, threadId, role: 'assistant', kind: 'progress', content: data.content });
+    else messages.push({
+      id, channelId, threadId, role: 'assistant', kind: 'progress', content: data.content,
+      ...(resolvedAt !== undefined ? { createdAt: resolvedAt } : {}),
+    });
     return true;
   }
 }
