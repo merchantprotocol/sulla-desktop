@@ -32,11 +32,16 @@ describe('spawn_agent effort input', () => {
     expect(resolve).toHaveBeenCalledWith('agents', { mode: 'pin', provider: 'codex', model: 'gpt-6-luna', effort: 'max' });
     expect(launch.mock.calls[0][0]).toEqual([expect.objectContaining({ model: 'gpt-6-luna', provider: 'codex', effort: 'max' })]);
   });
-  it('leaves an omitted effort alone and does not require the new catalog check', async() => {
+  it('leaves an omitted effort alone and only runs the catalog check when an explicit model override is passed', async() => {
     const { worker, launch } = harness();
-    await worker.call({ tasks: [{ prompt: 'synthetic work', model: 'gpt-6-luna' }] });
+    await worker.call({ tasks: [{ prompt: 'synthetic work' }] });
     expect(resolve).not.toHaveBeenCalled();
-    const tasks = launch.mock.calls[0][0] as { effort?: string }[];
+    expect((launch.mock.calls[0][0] as { effort?: string }[])[0].effort).toBeUndefined();
+
+    await worker.call({ tasks: [{ prompt: 'synthetic work', model: 'gpt-6-luna' }] });
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(resolve).toHaveBeenCalledWith('agents', { mode: 'pin', provider: 'codex', model: 'gpt-6-luna' });
+    const tasks = launch.mock.calls[1][0] as { effort?: string }[];
     expect(tasks[0].effort).toBeUndefined();
   });
   it('refuses unsupported effort before launching any child', async() => {

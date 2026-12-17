@@ -20,6 +20,7 @@ const { getJob, SAVED_CLI, savedJob } = vi.hoisted(() => {
       threadId:            index === 0 ? 'spawn-agent-merge-train-11-perf-audit-prs-staging-1794711421361-0' : `other-thread-${ index }`,
       providerCliSnapshot: saved,
       workspacePath:       index === 3 ? '/mnt/worktrees/saved' : undefined,
+      visibility:          undefined as 'hidden' | 'tab' | undefined,
     })),
   };
   // The durable job row is the only source of a delegated task's creation-time CLI selection.
@@ -46,13 +47,18 @@ const THREAD_ID = 'spawn-agent-merge-train-11-perf-audit-prs-staging-17947114213
 const ORIGINAL_FOLDER = '3f18ac0d000fd6df9f3f27daf8dfb18d';
 const folderOf = (key: string) => crypto.createHash('sha256').update(key).digest('hex').slice(0, 32);
 
-const parkedIdentity = (visibility: 'hidden' | 'tab' | undefined, threadId = THREAD_ID, taskIndex = 0) => ({
-  job:       { jobId: 'job-1', status: 'running', parentChannel: 'sulla-desktop', visibility, tasks: [] },
-  task:      { agentId: 'codex-sol-worker', threadId, status: 'parked', depth: 1, visibility },
-  taskIndex,
-  modelPrecedence: resolveLaunchModelPrecedence({}),
-  agentId:   'codex-sol-worker',
-}) as any;
+const parkedIdentity = (visibility: 'hidden' | 'tab' | undefined, threadId = THREAD_ID, taskIndex = 0) => {
+  const task = { agentId: 'codex-sol-worker', threadId, status: 'parked', depth: 1, visibility };
+  const tasks: any[] = [];
+  tasks[taskIndex] = task;
+  return {
+    job:             { jobId: 'job-1', status: 'running', parentChannel: 'sulla-desktop', visibility, tasks },
+    task,
+    taskIndex,
+    modelPrecedence: resolveLaunchModelPrecedence({}),
+    agentId:         'codex-sol-worker',
+  } as any;
+};
 
 const chatState = (threadId: string) => ({ metadata: { threadId, agentId: 'codex-sol-worker', agent: {} }, messages: [] }) as any;
 
@@ -70,6 +76,7 @@ async function containerKeyFor(channelId: string, threadId: string, state: any):
 describe('conversation container persistence key after a parked delegated wake', () => {
   beforeEach(() => {
     savedJob.tasks[0].threadId = THREAD_ID;
+    savedJob.tasks[0].visibility = undefined;
     savedJob.tasks[3].threadId = 'other-thread-3';
     createAgentContainerLifecycle.mockClear();
     getJob.mockClear();
@@ -129,6 +136,7 @@ describe('conversation container persistence key after a parked delegated wake',
     const { parkedAgentRehydrator } = await import('../../../services/ParkedAgentRehydrator');
     const state = chatState('tab-thread');
     savedJob.tasks[0].threadId = 'tab-thread';
+    savedJob.tasks[0].visibility = 'tab';
     parkedAgentRehydrator.apply(state, parkedIdentity('tab', 'tab-thread'));
 
     expect(await containerKeyFor('sulla-desktop', 'tab-thread', state)).toBe('conversation:sulla-desktop:tab-thread');
