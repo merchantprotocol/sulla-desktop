@@ -23,6 +23,7 @@ export interface ChatWindowHistoryLogger {
 
 interface ThreadRuntime {
   dispatcher: MessageDispatcher;
+  projector: BackendMessageProjector;
   context: DispatchContext;
   persistedPayloads: Map<string, string>;
   pendingPayloads: Map<string, string>;
@@ -40,12 +41,16 @@ export class ChatWindowHistoryRecorder {
   private static readonly IDLE_RUNTIME_TTL_MS = 30 * 60 * 1_000;
   private readonly runtimes = new Map<string, ThreadRuntime>();
 
+  private readonly createProjector: () => BackendMessageProjector;
+
   constructor(
     private readonly store: ChatWindowHistoryAppendStore,
-    private readonly projector: BackendMessageProjector,
-    private readonly logger: ChatWindowHistoryLogger,
+    projectorFactory: (() => BackendMessageProjector) | BackendMessageProjector = () => new BackendMessageProjector(),
+    private readonly logger: ChatWindowHistoryLogger = { debug: () => undefined, warn: () => undefined },
     private readonly createDispatcher: () => MessageDispatcher = createMessageDispatcher,
-  ) {}
+  ) {
+    this.createProjector = typeof projectorFactory === 'function' ? projectorFactory : () => projectorFactory;
+  }
 
   async recordOutbound(channelId: string, input: unknown): Promise<void> {
     const frame = this.readFrame(input);
@@ -62,7 +67,7 @@ export class ChatWindowHistoryRecorder {
       this.applyPendingA2aStatuses(runtime);
       let terminalUpdate = false;
       for (const backendMessage of runtime.context.messages) {
-        const projected = this.projector.project(backendMessage as ChatMessage, {
+        const projected = runtime.projector.project(backendMessage as ChatMessage, {
           graphRunning: runtime.context.graphRunning.value,
         });
         if (!projected.handled || !projected.message) continue;
@@ -130,6 +135,7 @@ export class ChatWindowHistoryRecorder {
     } as unknown as DispatchContext;
     const runtime: ThreadRuntime = {
       dispatcher: this.createDispatcher(),
+      projector: this.createProjector(),
       context,
       persistedPayloads: new Map(),
       pendingPayloads: new Map(),

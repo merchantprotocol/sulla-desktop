@@ -87,7 +87,7 @@ describe('orphaned child job delivery', () => {
     // risk: salvage routing must not give one child result a second logical reply identity.
     const inbox = new AgentCompletionInboxService(new CompletionIdleDispatcher(), new CompletionFormatter(8_000));
     const rerouter = new FailedManagerCompletionRerouter({
-      enqueue: (channel, threadId, entry) => inbox.enqueue(channel, threadId, entry),
+      transfer: (source, channel, threadId, entry) => inbox.transfer(source, channel, threadId, entry),
     });
     const manager: any = { jobId: 'failed-manager', parentChannel: 'grandparent', parentThreadId: 'grandparent-thread', tasks: [] };
 
@@ -96,7 +96,8 @@ describe('orphaned child job delivery', () => {
     }]);
 
     const [input] = inbox.take('grandparent', 'grandparent-thread');
-    expect(input.dedupeKey).toBe('orphaned:failed-manager#1:orphan-child#2');
+    expect(input.dedupeKey).toBeUndefined();
+    expect(input.orphanedFrom).toEqual({ managerJobId: 'failed-manager', taskIndex: 1, reason: 'runner failed' });
     expect(input.inputProducerId).toBe('completion:orphan-child:2');
   });
 

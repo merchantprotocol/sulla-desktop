@@ -217,7 +217,7 @@ class SqlParamList {
  * `conversation_messages`, `agent_jobs`, `agent_job_tasks`, and
  * `agent_transcript_cursors`.
  *
- * Enforces MF-1 (exact partial index predicates from migration 0201, no
+ * Enforces MF-1 (exact partial index predicates from migration 0203, no
  * unfiltered `cli_event` scans, no whole `raw_event` projections in list
  * queries, no `OR` + `ORDER BY` on `agent_transcript_messages`, 25-thread
  * batching, `withStatementTimeout(5000)`) and MF-3 (SQL crypto-wallet seals
@@ -504,7 +504,7 @@ export class SessionTelemetryRepository {
   /**
    * Reads Claude `assistant`/`user` tool blocks and Codex `item.started`/`item.completed`
    * tool rows using the EXACT partial index predicate of `idx_agent_transcript_cli_tools`
-   * from migration `0201_agent_transcript_telemetry_indexes.ts`.
+   * from migration `0203_agent_transcript_telemetry_indexes.ts`.
    * Never scans unfiltered `cli_event` prompt rows and never projects `raw_event` whole.
    */
   async fetchCliToolEvents(

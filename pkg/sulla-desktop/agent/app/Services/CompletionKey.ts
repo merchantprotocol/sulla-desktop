@@ -26,7 +26,7 @@ export class CompletionKey {
 
   /** Producer identity for the single parent input representing this completion. */
   static inputProducerId(entry: CompletionIdentity): string {
-    // Orphan rerouting changes the inbox dedupe key, not the child's result identity.
+    // Orphan rerouting keeps this identity; the orphan origin is a header field only.
     return InputProducerId.completion(entry.jobId, entry.taskIndex);
   }
 }

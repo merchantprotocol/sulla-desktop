@@ -21,6 +21,7 @@ export interface InlineFileReferenceMessage {
   thread_id: string;
   tool_call_id: string;
   reference: InlineFileReference;
+  createdAt?: number;
 }
 
 export interface CreateInlineFileReferenceMessage {
@@ -28,14 +29,20 @@ export interface CreateInlineFileReferenceMessage {
   toolCallId: string;
   fileId: string;
   collectionId: string;
+  createdAt?: number;
 }
 
 export class InlineFileReferenceMessageFactory {
+  constructor(private readonly now: () => number = Date.now) {}
+
   create(input: CreateInlineFileReferenceMessage): InlineFileReferenceMessage {
     const values = [input.threadId, input.toolCallId, input.fileId, input.collectionId];
     if (values.some(value => typeof value !== 'string' || !value.trim())) {
       throw new Error('thread, tool-call, file, and collection identities are required');
     }
+    const createdAt = typeof input.createdAt === 'number' && Number.isFinite(input.createdAt) && input.createdAt > 0
+      ? input.createdAt
+      : this.now();
 
     return {
       role: 'system',
@@ -46,6 +53,7 @@ export class InlineFileReferenceMessageFactory {
         file_id: input.fileId,
         collection_id: input.collectionId,
       },
+      createdAt,
     };
   }
 }

@@ -15,6 +15,8 @@ export interface DelegatedCompletionInbox {
 }
 export interface DelegatedRunLifecycle {
   hasLiveWaiter(threadId: string): boolean;
+  /** True while a live spawn_agent runner claims the thread, including while it parks its container. */
+  isRunnerOwned?(threadId: string): boolean;
   /** Releases a parked runner, or latches the wake for its next waitForWake(). */
   wake(threadId: string): boolean;
 }
@@ -58,7 +60,8 @@ export class DelegatedCompletionHandoff {
 
   /** True when this thread is owned by a live in-process runner (the caller must not dispatch a new turn). */
   owns(state: DelegatedThreadState | undefined, threadId: string): boolean {
-    return this.lifecycle.hasLiveWaiter(threadId) || Boolean(state?.metadata?.delegatedRunActive);
+    return this.lifecycle.hasLiveWaiter(threadId) || this.lifecycle.isRunnerOwned?.(threadId) === true
+      || Boolean(state?.metadata?.delegatedRunActive);
   }
 
   /** Delivers queued completions to a runner-owned thread. Returns false when the thread is not runner-owned. */

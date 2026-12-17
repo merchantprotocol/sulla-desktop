@@ -13,7 +13,7 @@ import type { PoolClient } from 'pg';
  */
 export class CreateTelemetryFrozenScopesMigration {
   private static readonly LOCK_KEY_HIGH = 0x53554c4c; // 'SULL'
-  private static readonly LOCK_KEY_LOW = 202;
+  private static readonly LOCK_KEY_LOW = 204;
 
   static async up(client: Pick<PoolClient, 'query'>): Promise<void> {
     await new CreateTelemetryFrozenScopesMigration(client).applyUp();
