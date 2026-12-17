@@ -7,8 +7,8 @@
 <script setup lang="ts">
 /**
  * Defaults: who answers a new chat when no agent is picked, and who runs the heartbeat. Each row is
- * Agent (an enabled agent, with its own Model setting) or Model (Sulla on a model choice: Agents list,
- * a class, or a pinned model). The line under each row shows what it resolves to right now, from the
+ * Agent (an enabled agent, with its own Model setting) or Model (Sulla on a model choice: Standard (default),
+ * a role, or a pinned model). The line under each row shows what it resolves to right now, from the
  * same routing state as the rest of the page. Approved mockup: Projects/sulla-desktop/mockups/model-routing.
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
@@ -315,7 +315,7 @@ onBeforeUnmount(() => closeMenu());
             @change="setChoice(row.key, ($event.target as HTMLSelectElement).value)"
           >
             <option value="list">
-              Agents list (default)
+              Standard (default)
             </option>
             <option
               v-for="c in MODEL_CLASSES"

@@ -7,7 +7,7 @@
 <script setup lang="ts">
 /**
  * Preferences → AI models. Approved mockup: Projects/sulla-desktop/mockups/model-routing.
- * Defaults → Models for each role (ledger) → Agents → More routing settings (Subconscious agents, routing, request settings).
+ * Defaults → Models for each role (ledger) → Advanced (Provider CLI versions, Request settings, Route Trace).
  */
 import { onBeforeUnmount, onMounted, ref } from 'vue';
 
@@ -17,13 +17,13 @@ import DefaultsCard from './modelRouting/DefaultsCard.vue';
 import RoleLedger from './modelRouting/RoleLedger.vue';
 import RouteTrace from './modelRouting/RouteTrace.vue';
 import RoutingIcon from './modelRouting/RoutingIcon.vue';
-import RoutingList from './modelRouting/RoutingList.vue';
-import { applyFollowOrder, sameModels } from './modelRouting/routingLogic';
-import { MODEL_CLASSES, MODEL_ROUTING_IPC, type ModelClass, type ModelRoutingState, type RoutingProviderInfo, type RoutingRow } from '@pkg/agent/languagemodels/modelRoutingTypes';
+import { providerName } from './modelRouting/routingLogic';
+import { MODEL_ROUTING_IPC, type ModelRoutingState, type RoutingProviderInfo } from '@pkg/agent/languagemodels/modelRoutingTypes';
+import type { ProviderCliVersion } from '@pkg/backend/providerCliUpdates';
 import { useSullaSetting } from '@pkg/composables/preferences/useSullaSetting';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
-type Patch = Partial<Pick<ModelRoutingState, 'agentsList' | 'subconsciousList' | 'classes' | 'followProviderOrder' | 'neverUse' | 'workerBindings'>>;
+type Patch = Partial<Pick<ModelRoutingState, 'classes' | 'followProviderOrder' | 'neverUse' | 'workerBindings'>>;
 
 const state = ref<ModelRoutingState | null>(null);
 const unavailable = ref(false);
@@ -84,51 +84,39 @@ function save(patch: Patch) {
   }, 300);
 }
 
-function setList(key: 'agentsList' | 'subconsciousList', rows: RoutingRow[]) {
-  if (!state.value) return;
-  state.value[key] = rows;
-  const patch: Patch = { [key]: rows };
-  if (key === 'agentsList') {
-    // Classes that follow provider order re-sort with the Agents list, so the saved order is the order Sulla tries.
-    const classes = applyFollowOrder(state.value);
-    if (MODEL_CLASSES.some(c => !sameModels(classes[c], state.value!.classes[c]))) { state.value.classes = classes; patch.classes = classes; }
-  }
-  save(patch);
-}
 function saveLanes(patch: Pick<ModelRoutingState, 'classes' | 'followProviderOrder' | 'neverUse'>) {
   if (!state.value) return;
   Object.assign(state.value, clone(patch));
   save(patch);
 }
-const cliVersions = ref<import('@pkg/backend/providerCliUpdates').ProviderCliVersion[]>([]);
+const cliVersions = ref<ProviderCliVersion[]>([]);
+const cliVersionsLoading = ref(true);
 const updatingCli = ref('');
-async function checkCliVersions() { cliVersions.value = await ipcRenderer.invoke(MODEL_ROUTING_IPC.cliCheck); }
-async function updateCli(row: import('@pkg/backend/providerCliUpdates').ProviderCliVersion) {
+async function checkCliVersions() {
+  cliVersionsLoading.value = true;
+  try {
+    const rows = await ipcRenderer.invoke(MODEL_ROUTING_IPC.cliCheck);
+    cliVersions.value = Array.isArray(rows) ? rows : [];
+  } finally {
+    cliVersionsLoading.value = false;
+  }
+}
+function cliStatusLabel(row: ProviderCliVersion): string {
+  if (!row.updateSupported) return 'VM-managed';
+  return row.latest ? 'Up to date' : 'Status unavailable';
+}
+async function updateCli(row: ProviderCliVersion) {
   if (!row.updateAvailable || !row.updateSupported || !row.latest || updatingCli.value) return;
   updatingCli.value = row.provider;
   error.value = '';
   try {
     const [updated] = await ipcRenderer.invoke(MODEL_ROUTING_IPC.cliUpdate, { provider: row.provider, version: row.latest });
     if (updated) cliVersions.value = cliVersions.value.map(current => current.provider === row.provider ? updated : current);
-    if (updated?.installedVersion === row.latest) toast(`${ row.provider } is selected for new workers at ${ row.latest }.`);
+    if (updated?.installedVersion === row.latest) toast(`${ providerName(state.value, row.provider) } is selected for new workers at ${ row.latest }.`);
   } catch (e) {
     showError(e instanceof Error ? e.message : String(e), 'Couldn’t update provider CLI', 'The current CLI selection was preserved.');
   } finally {
     updatingCli.value = '';
-  }
-}
-async function reset(section: 'agents' | 'subconscious' | 'classes', modelClass?: ModelClass) {
-  if (!state.value) return;
-  error.value = '';
-  try {
-    state.value = await ipcRenderer.invoke(MODEL_ROUTING_IPC.reset, { section, class: modelClass });
-    snapshot = JSON.stringify(state.value);
-    flashSaved();
-    toast(section === 'agents' ? 'Agents are back to the default: subscriptions first, then API keys, then on this Mac, each on its strongest class.'
-      : section === 'subconscious' ? 'Subconscious is back to the default: on this Mac first, then the cheapest online providers, all on Fast.'
-        : `${ modelClass ? modelClass[0].toUpperCase() + modelClass.slice(1) : 'Every class' } is back on the recommended models, in provider order.`);
-  } catch (e) {
-    showError(e instanceof Error ? e.message : String(e));
   }
 }
 function onStatus(_: unknown, providers: RoutingProviderInfo[]) {
@@ -176,7 +164,11 @@ function watchConnections() {
 }
 
 onMounted(() => {
-  load().then(async() => { watchConnections(); await checkCliVersions() }).catch(() => undefined);
+  load().then(async() => {
+    if (!state.value) return;
+    watchConnections();
+    await checkCliVersions();
+  }).catch(() => undefined);
   ipcRenderer.on(MODEL_ROUTING_IPC.status, onStatus);
   clock = setInterval(() => { now.value = Date.now() }, 30_000);
 });
@@ -248,89 +240,119 @@ onBeforeUnmount(() => {
         :now="now"
         @save="saveLanes"
       />
-      <section v-if="cliVersions.length" class="cli-versions" aria-label="Provider CLI versions">
-        <h3>Provider CLI versions</h3>
-        <div v-for="row in cliVersions" :key="row.provider" class="cli-version">
-          <div><strong>{{ row.provider }}</strong><small>Worker image: {{ row.imageInstalled || 'Not installed in worker image' }}</small><small>Selected for new workers: {{ row.installed || 'Image default' }}<template v-if="row.latest"> · Latest {{ row.latest }}</template></small><small v-if="row.vmInstalled">VM CLI: {{ row.vmInstalled }}</small><small v-if="row.error">{{ row.error }}</small></div>
-          <button v-if="row.updateAvailable && row.updateSupported" type="button" :disabled="!!updatingCli" @click="updateCli(row)">
-            {{ updatingCli === row.provider ? 'Updating…' : `Review update to ${row.latest}` }}
-          </button>
-        </div>
-      </section>
-      <RoutingList
-        list-key="agents"
-        title="Agents"
-        subtitle="Tried top to bottom. Drag to reorder."
-        reset-label="Reset to default order"
-        foot-hint="The same provider can serve more than one class."
-        :state="state"
-        :rows="state.agentsList"
-        :now="now"
-        connections
-        @update="setList('agentsList', $event)"
-        @reset="reset('agents')"
-        @toast="toast"
-      />
-      <details class="mr-more">
-        <summary>More routing settings</summary>
-      <RoutingList
-        list-key="subconscious"
-        title="Subconscious agents"
-        subtitle="Models for memory and background tasks."
-        reset-label="Reset to default"
-        foot-hint=""
-        :who="['Memory curators', 'Observers', 'Background watchers', 'The Brain']"
-        :state="state"
-        :rows="state.subconsciousList"
-        :now="now"
-        @update="setList('subconsciousList', $event)"
-        @reset="reset('subconscious')"
-        @toast="toast"
-      />
-      <RouteTrace
-        :state="state"
-        :now="now"
-      />
-      <section class="card mr-req">
-      <PrefMore label="Request settings">
-        <PrefRow
-          title="Retries per provider"
-          subtitle="Before trying the next provider."
-        >
-          <input
-            class="inp sm mr-num"
-            type="number"
-            min="0"
-            max="10"
-            aria-label="Retries per provider"
-            :value="retries.value.value"
-            @change="saveNumber(retries, $event, 0, 10)"
+      <div class="mr-adv">
+        <PrefMore label="Advanced">
+          <section
+            class="card mr-card mr-cli"
+            aria-label="Provider CLI versions"
           >
-        </PrefRow>
-        <PrefRow
-          title="Request timeout"
-          subtitle="Wait time before trying the next provider."
-        >
-          <input
-            class="inp sm mr-num"
-            type="number"
-            min="5"
-            max="600"
-            aria-label="Request timeout in seconds"
-            :value="timeout.value.value"
-            @change="saveNumber(timeout, $event, 5, 600)"
+            <div class="card-h">
+              <div>
+                <h2>Provider CLI versions</h2>
+                <p>CLI runtimes used by worker containers and the VM.</p>
+              </div>
+            </div>
+            <div
+              v-if="cliVersionsLoading && !cliVersions.length"
+              class="set"
+            >
+              <div class="l">
+                <small>Checking provider CLI versions…</small>
+              </div>
+            </div>
+            <div
+              v-else-if="!cliVersions.length"
+              class="set"
+            >
+              <div class="l">
+                <small>No provider CLIs detected.</small>
+              </div>
+            </div>
+            <div
+              v-for="row in cliVersions"
+              v-else
+              :key="row.provider"
+              class="set"
+            >
+              <div class="l">
+                <b>{{ providerName(state, row.provider) }}</b>
+                <small>Worker image: {{ row.imageInstalled || 'Not installed in worker image' }}</small>
+                <small>Selected for new workers: {{ row.installed || 'Image default' }}<template v-if="row.latest"> · Latest {{ row.latest }}</template></small>
+                <small v-if="row.vmInstalled">VM CLI: {{ row.vmInstalled }}</small>
+                <small
+                  v-if="row.error"
+                  class="mr-er"
+                >{{ row.error }}</small>
+              </div>
+              <div class="c">
+                <button
+                  v-if="row.updateAvailable && row.updateSupported"
+                  type="button"
+                  class="btn sm"
+                  :disabled="!!updatingCli"
+                  @click="updateCli(row)"
+                >
+                  {{ updatingCli === row.provider ? 'Updating…' : `Review update to ${ row.latest }` }}
+                </button>
+                <span
+                  v-else
+                  class="mr-chip off"
+                ><i aria-hidden="true" />{{ cliStatusLabel(row) }}</span>
+              </div>
+            </div>
+          </section>
+          <section
+            class="card mr-card"
+            aria-label="Request settings"
           >
-          <span class="dimc">sec</span>
-        </PrefRow>
-        <p
-          v-if="retries.error.value || timeout.error.value"
-          class="note badc"
-        >
-          {{ retries.error.value || timeout.error.value }}
-        </p>
-      </PrefMore>
-      </section>
-      </details>
+            <div class="card-h">
+              <div>
+                <h2>Request settings</h2>
+                <p>Retry and timeout limits applied before trying the next provider.</p>
+              </div>
+            </div>
+            <PrefRow
+              title="Retries per provider"
+              subtitle="Before trying the next provider."
+            >
+              <input
+                class="inp sm mr-num"
+                type="number"
+                min="0"
+                max="10"
+                aria-label="Retries per provider"
+                :value="retries.value.value"
+                @change="saveNumber(retries, $event, 0, 10)"
+              >
+            </PrefRow>
+            <PrefRow
+              title="Request timeout"
+              subtitle="Wait time before trying the next provider."
+            >
+              <input
+                class="inp sm mr-num"
+                type="number"
+                min="5"
+                max="600"
+                aria-label="Request timeout in seconds"
+                :value="timeout.value.value"
+                @change="saveNumber(timeout, $event, 5, 600)"
+              >
+              <span class="dimc">sec</span>
+            </PrefRow>
+            <p
+              v-if="retries.error.value || timeout.error.value"
+              class="note badc"
+            >
+              {{ retries.error.value || timeout.error.value }}
+            </p>
+          </section>
+          <RouteTrace
+            :state="state"
+            :now="now"
+          />
+        </PrefMore>
+      </div>
     </template>
 
     <div
@@ -648,9 +670,29 @@ onBeforeUnmount(() => {
   .mr-after .mr-i { width: 13px; height: 13px; margin-top: 2px; }
   .mr-after > span:not(.mr-i) { flex: 1; min-width: 0; }
 
-  /* Request settings */
-  .mr-req > .more { border-top: 0; border-radius: var(--r); }
-  .mr-req > .more[aria-expanded="true"] { border-radius: var(--r) var(--r) 0 0; }
+  /* Bottom Advanced disclosure & Request settings */
+  .mr-adv {
+    margin-top: 4px;
+    > .more {
+      border: 1px solid var(--line);
+      border-radius: var(--r);
+      background: var(--card);
+      box-shadow: var(--shadow);
+      margin-bottom: 16px;
+      transition: border-color var(--t-instant) var(--ease-std), background var(--t-instant) var(--ease-std);
+    }
+    > .more:hover {
+      border-color: var(--line-2);
+      background: var(--bg-surface-hover);
+    }
+    > .adv {
+      background: transparent;
+      border-top: 0;
+    }
+    .card .set { padding-left: 18px; }
+  }
+  .mr-cli .set { align-items: flex-start; flex-wrap: wrap; gap: 10px 18px; }
+  .mr-cli .set .l small.mr-er { color: var(--status-error); }
   .mr-num { width: 76px; text-align: right; font-variant-numeric: tabular-nums; }
 
   /* Toast */
@@ -706,13 +748,4 @@ onBeforeUnmount(() => {
 @keyframes mr-in { to { opacity: 1; transform: none; } }
 @keyframes mr-pop { from { opacity: 0; transform: translateY(-4px) scale(.985); } }
 @keyframes mr-in-next { to { opacity: .6; transform: none; } }
-</style>
-
-<style scoped>
-.cli-versions { padding: 20px; border: 1px solid var(--border-subtle); border-radius: 12px; background: var(--bg-surface); color: var(--text-primary); }
-.cli-versions h3 { margin: 0 0 8px; font-size: 15px; }
-.cli-version small { color: var(--text-muted); font-size: 12px; }
-.cli-version { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 0; border-top: 1px solid var(--border-subtle); }
-.cli-version small { display: block; margin-top: 4px; }
-.cli-version button { border: 1px solid var(--border-subtle); border-radius: 6px; padding: 6px 10px; color: var(--text-primary); background: var(--bg-surface); }
 </style>
