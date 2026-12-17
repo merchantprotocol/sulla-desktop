@@ -7,6 +7,7 @@ import type { RankedRecallCandidate } from './RecallCandidateRanker';
 import { MEMORY_DOMAINS, type AuthorizedConversationRecord, type ConversationEvidence, type MemoryDomain,
   type MemoryEvidence, type MultiDomainRecallOptions, type RecallSourceReference } from './RecallTypes';
 import { RecallText } from './RecallText';
+import { RecallFullTextLane } from './RecallFullTextLane';
 
 const DEFAULT_RENDERED_BUDGET = 40_000;
 const DEFAULT_CONVERSATION_SHARE = 0.2;
@@ -25,14 +26,20 @@ export interface RecallPackResult {
   readonly renderedBudget: number;
 }
 
-/** Selects per-domain floors first, then bounded priority and relevance lanes. */
+/**
+ * Selects per-domain floors first, then bounded priority lanes, full-text lanes (the top skills come back whole,
+ * see RecallFullTextLane) and relevance lanes.
+ */
 export class RecallResultPacker {
   private readonly budget: number;
   private readonly conversationShare: number;
   private readonly priorityShare: number;
   private readonly conversationLimit: number;
 
-  constructor(options: MultiDomainRecallOptions = {}) {
+  constructor(
+    options: MultiDomainRecallOptions = {},
+    private readonly fullTextLanes: readonly RecallFullTextLane[] = [RecallFullTextLane.SKILLS],
+  ) {
     this.budget = RecallResultPacker.boundedInteger(options.renderedBudget, DEFAULT_RENDERED_BUDGET, 512, 100_000);
     this.conversationShare = RecallResultPacker.boundedShare(options.conversationBudgetShare, DEFAULT_CONVERSATION_SHARE);
     this.priorityShare = RecallResultPacker.boundedShare(options.priorityBudgetShare, DEFAULT_PRIORITY_SHARE);
@@ -122,6 +129,24 @@ export class RecallResultPacker {
       priorityCharacters += addedCharacters;
     }
 
+    // Full-text lanes: a domain's best matches are recalled whole (skills: the top 4, as v7 sent them). A match
+    // already selected as a short floor or priority excerpt is upgraded in place; otherwise it is added. Each stays
+    // within the overall budget; a match that does not fit whole falls through to the relevance excerpt below.
+    for (const lane of this.fullTextLanes) {
+      for (const candidate of lane.select(rankedByDomain.get(lane.domain) ?? [])) {
+        const key = this.memoryKey(candidate);
+        const evidence = this.memoryEvidence(candidate, lane.textCharacters);
+        const index = memory.findIndex(value => this.evidenceKey(value) === key);
+        if (index >= 0 && evidence.statement.length <= memory[index].statement.length) continue;
+        const proposed = [...memory];
+        if (index >= 0) proposed[index] = evidence;
+        else proposed.push(evidence);
+        if (this.render(proposed, conversations, epoch, watermark).length > budget) continue;
+        memory.splice(0, memory.length, ...proposed);
+        selectedMemoryKeys.add(key);
+      }
+    }
+
     const cursors = new Map<MemoryDomain, number>(MEMORY_DOMAINS.map(domain => [domain, 0] as const));
     let madeProgress = true;
     while (madeProgress) {
@@ -208,6 +233,10 @@ export class RecallResultPacker {
 
   private memoryKey(candidate: RankedRecallCandidate): string {
     return JSON.stringify([candidate.entry.record.domain, candidate.entry.record.id, candidate.entry.record.revision])!;
+  }
+
+  private evidenceKey(value: MemoryEvidence): string {
+    return JSON.stringify([value.domain, value.id, value.revision])!;
   }
 
   private conversationKey(record: AuthorizedConversationRecord): string {
