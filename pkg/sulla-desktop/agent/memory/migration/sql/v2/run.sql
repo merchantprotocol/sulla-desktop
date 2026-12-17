@@ -292,7 +292,7 @@ WITH chained AS (
 ), composed AS (
   SELECT s.*,
          CASE WHEN s.archive_reason IS NULL THEN 'active' ELSE 'archived' END AS obs_status,
-         s.content_prefix || CASE WHEN s.empty_text THEN '(v7 item ' || s.id || ' had no text)' ELSE btrim(s.text) END AS content,
+         s.content_prefix || CASE WHEN s.empty_text THEN '(v7 item ' || s.id || ' had no text)' ELSE CASE WHEN s.label = 'DON''T' AND NOT (btrim(s.text) ~* '^DON.T\s*:') THEN 'DON''T: ' ELSE '' END || btrim(s.text) END AS content,
          format('v7 %s/%s, origin %s', s.kind, COALESCE(s.ptype, 'none'), s.origin) AS basis,
          left(concat_ws(E'\n',
            format('Migrated from v7 subject memory item %s by %s.', s.id, 'migration:v7-subject-memory@2'),
@@ -340,8 +340,8 @@ WITH member AS (
 SELECT m.*, t.observation_id AS v2_observation_id, t.obs_domain AS v2_domain, t.tail_ambiguity AS v2_ambiguity,
        o.domain AS v1_domain, o.status AS v1_status, o.archived_by AS v1_archived_by, o.archive_reason AS v1_archive_reason,
        EXISTS (SELECT 1 FROM memory_v7_domain_migration_ledger l2 WHERE l2.migration_version = 'v7-subject-memory@2' AND l2.v7_tail_item_id = m.tail_id) AS applied,
-       (EXISTS (SELECT 1 FROM multi_domain_observation_revisions r WHERE r.observation_id = o.observation_id AND r.written_by <> 'migration:v7-subject-memory@1')
-        OR EXISTS (SELECT 1 FROM multi_domain_observation_evidence e WHERE e.observation_id = o.observation_id AND e.written_by <> 'migration:v7-subject-memory@1')) AS writer_touched,
+       (EXISTS (SELECT 1 FROM multi_domain_observation_revisions r WHERE r.observation_id = o.observation_id AND r.written_by NOT IN ('migration:v7-subject-memory@1', 'migration:v7-subject-memory@3'))
+        OR EXISTS (SELECT 1 FROM multi_domain_observation_evidence e WHERE e.observation_id = o.observation_id AND e.written_by NOT IN ('migration:v7-subject-memory@1', 'migration:v7-subject-memory@3'))) AS writer_touched,
        NULL::text AS action
   FROM member m
   JOIN v7mig_plan t ON t.id = m.tail_id

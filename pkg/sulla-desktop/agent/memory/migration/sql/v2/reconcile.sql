@@ -60,8 +60,8 @@ WITH l1 AS (
   UNION ALL SELECT 135, 0, '', format('| %s ambiguous items (any chain position) | %s |', 'v7-subject-memory@1', (SELECT count(*) FROM l1 WHERE classification = 'ambiguous'))
   UNION ALL SELECT 136, 0, '', format('| migrated observations a live writer has revised or added evidence to (left in place) | %s |', (SELECT count(*) FROM (
       SELECT observation_id FROM l1 UNION SELECT observation_id FROM l2) m
-     WHERE EXISTS (SELECT 1 FROM multi_domain_observation_revisions r WHERE r.observation_id = m.observation_id AND r.written_by NOT IN ('migration:v7-subject-memory@1', 'migration:v7-subject-memory@2'))
-        OR EXISTS (SELECT 1 FROM multi_domain_observation_evidence e WHERE e.observation_id = m.observation_id AND e.written_by NOT IN ('migration:v7-subject-memory@1', 'migration:v7-subject-memory@2'))))
+     WHERE EXISTS (SELECT 1 FROM multi_domain_observation_revisions r WHERE r.observation_id = m.observation_id AND r.written_by NOT IN ('migration:v7-subject-memory@1', 'migration:v7-subject-memory@2', 'migration:v7-subject-memory@3'))
+        OR EXISTS (SELECT 1 FROM multi_domain_observation_evidence e WHERE e.observation_id = m.observation_id AND e.written_by NOT IN ('migration:v7-subject-memory@1', 'migration:v7-subject-memory@2', 'migration:v7-subject-memory@3'))))
   UNION ALL SELECT 300, 0, '', ''
   UNION ALL SELECT 301, 0, '', '## Checks (expected value in brackets)'
   UNION ALL SELECT 302, 0, '', '| check | value |'

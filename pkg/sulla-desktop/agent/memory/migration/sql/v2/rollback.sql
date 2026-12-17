@@ -24,6 +24,13 @@ CREATE TABLE IF NOT EXISTS memory_v7_domain_migration_ledger (
   CREATE INDEX IF NOT EXISTS memory_v7_domain_migration_ledger_observation_idx
     ON memory_v7_domain_migration_ledger (migration_version, observation_id);
 
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM memory_v7_domain_migration_ledger WHERE migration_version = 'v7-subject-memory@3') THEN
+    RAISE EXCEPTION 'Refusing to roll back % while % ledger rows exist; roll % back first.', 'v7-subject-memory@2', 'v7-subject-memory@3', 'v7-subject-memory@3';
+  END IF;
+END $$;
+
 CREATE TEMP TABLE v7rb2_counts (ord INT, metric TEXT, value BIGINT) ON COMMIT DROP;
 
 -- @2 rows: listed in the @2 ledger AND written by the @2 marker.

@@ -14,6 +14,9 @@ export class V7DomainMigrationIdentity {
   /** @2: re-homes @1 observations whose domain the @2 routing changes (supersede by archive, never delete). */
   static readonly REHOME = new V7DomainMigrationIdentity('v7-subject-memory@2');
 
+  /** @3: supersedes migrated DON'T items whose content lost the negation (rendered as a bare "(rule)"). */
+  static readonly DONT_MARKER = new V7DomainMigrationIdentity('v7-subject-memory@3');
+
   readonly ledgerTable = 'memory_v7_domain_migration_ledger';
   /** pg_advisory_xact_lock(key1, key2) serializes run/rollback of this migration. */
   readonly advisoryLockKeys: readonly [number, number] = [1_446_466_123, 7];
