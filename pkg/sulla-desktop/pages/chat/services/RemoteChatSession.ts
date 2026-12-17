@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { computed, ref, watch, type Ref } from 'vue';
+import { MessageTimestampPolicy } from '@pkg/shared/MessageTimestampPolicy';
 
 import type { ChatController } from '../controller/ChatController';
 import type { Message } from '../models/Message';
@@ -65,6 +66,7 @@ export class RemoteChatSession {
   /** The bind a send in flight made, and what was recorded for the binding before it. */
   private tentative?: { pendingId: string; prior: RecordedField<'remote'> };
   private readonly unsent: RemoteUnsentMessages;
+  private readonly timestamps = new MessageTimestampPolicy();
 
   constructor(private readonly chat: ChatController, private readonly transport: RemoteChatTransport,
     private readonly acceptedDraft: (text: string) => void, private readonly active: () => boolean,
@@ -376,11 +378,21 @@ export class RemoteChatSession {
       if (this.historyDirty) void this.catchUp(binding);
       return;
     }
-    const merged = new Map(result.messages.map(message => [String(message.id), message]));
+    const existingById = new Map(this.chat.messages.value.map(message => [String(message.id), message]));
+    const merged = new Map<string, Message>();
+    for (const message of result.messages) {
+      const id = String(message.id);
+      const existing = existingById.get(id);
+      merged.set(id, existing ? this.timestamps.keepDurableCreatedAt(message, existing) : message);
+    }
     const unconfirmed = new Set(this.bound.value?.unconfirmedMessageIds ?? []);
     for (const id of result.confirmed) unconfirmed.delete(id);
     for (const [id, message] of live) {
-      if (merged.has(id)) continue;
+      const existing = merged.get(id);
+      if (existing) {
+        merged.set(id, this.timestamps.keepDurableCreatedAt(existing, message));
+        continue;
+      }
       merged.set(id, message);
       unconfirmed.add(id);
     }
@@ -424,10 +436,14 @@ export class RemoteChatSession {
         const { pending, ...binding } = b;
         this.routing = false;
         const thread = this.chat.thread.value;
-        const accepted: Message = { kind: 'user', id: asMessageId(pending.id), text: pending.text, createdAt: Date.now() };
+        const serverTimestamp = this.frameTimestamp(frame);
+        const accepted: Message = { kind: 'user', id: asMessageId(pending.id), text: pending.text, createdAt: serverTimestamp };
         const unconfirmedMessageIds = [...new Set([...(binding.unconfirmedMessageIds ?? []), pending.id])];
-        this.chat.bindRemote({ ...binding, unconfirmedMessageIds },
-          thread.messages.some(message => message.id === pending.id) ? this.unsent.delivered(thread.messages, pending.id) : [...thread.messages, accepted]);
+        const nextMessages = thread.messages.some(message => message.id === pending.id)
+          ? this.unsent.delivered(thread.messages, pending.id).map(message =>
+            message.id === pending.id ? this.timestamps.keepDurableCreatedAt(message, accepted) : message)
+          : [...thread.messages, accepted];
+        this.chat.bindRemote({ ...binding, unconfirmedMessageIds }, nextMessages);
         this.chat.persistThread();
         if (this.chat.thread.value.title === 'New chat') {
           this.chat.renameThread(pending.text.trim().slice(0, 44));
@@ -491,11 +507,14 @@ export class RemoteChatSession {
     const stream = asMessageId(`relay-draft:${ this.liveRun }`);
     if (frame.type === 'chunk' && typeof frame.delta === 'string') {
       if (thread.messages.some(message => message.id === stream)) this.chat.updateMessage(stream, { text: frame.delta });
-      else this.chat.appendMessage({ kind: 'streaming', id: stream, text: frame.delta, createdAt: Date.now(), startedAt: Date.now() });
+      else {
+        const startedAt = this.frameTimestamp(frame);
+        this.chat.appendMessage({ kind: 'streaming', id: stream, text: frame.delta, createdAt: startedAt, startedAt });
+      }
     }
     if (['done', 'message'].includes(String(frame.type)) && typeof frame.id === 'string' && typeof frame.content === 'string' && frame.content) {
       this.chat.thread.value = { ...thread, messages: thread.messages.filter(message => message.id !== stream) };
-      this.committed({ kind: 'sulla', id: asMessageId(frame.id), text: frame.content, model: '', createdAt: Date.now() });
+      this.committed({ kind: 'sulla', id: asMessageId(frame.id), text: frame.content, model: '', createdAt: this.frameTimestamp(frame) });
     }
     if (frame.type === 'done' || frame.type === 'stopped') {
       this.liveRun = '';
@@ -504,5 +523,17 @@ export class RemoteChatSession {
       if (frame.outcome === 'failed') this.note.value = 'The remote run failed.';
       this.chat.persistThread();
     }
+  }
+
+  /** Prefer a finite positive server timestamp on the relay frame over local Date.now(). */
+  private frameTimestamp(frame: Frame): number {
+    for (const candidate of [frame.createdAt, frame.created_at, frame.timestamp]) {
+      if (this.timestamps.isValidTimestamp(candidate)) return candidate;
+      if (typeof candidate === 'string') {
+        const parsed = Date.parse(candidate);
+        if (this.timestamps.isValidTimestamp(parsed)) return parsed;
+      }
+    }
+    return Date.now();
   }
 }

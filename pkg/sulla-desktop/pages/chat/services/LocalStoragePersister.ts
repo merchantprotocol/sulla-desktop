@@ -323,6 +323,51 @@ export class LocalStoragePersister implements ThreadPersister {
     this.lossNotice.idsDropped(id, droppedIds, 'unresolved');
   }
 
+  /** Refresh the bounded localStorage cache without triggering a DB write; skips if an unacknowledged outbox exists. */
+  refreshCache(state: ThreadState): void {
+    const threadId = state.thread?.id;
+    if (!threadId || state.settingsPatch) return;
+    const outbox = this.readOutboxRecord(threadId);
+    if (outbox.messageIds.length > 0 || outbox.removedMessageIds.length > 0) return;
+    if (this.pendingSaves.has(threadId)) return;
+    try {
+      this.writeCappedCache(state);
+      this.touchIndex(threadId);
+    } catch {
+      console.warn(`[LocalStoragePersister] cache refresh failed for threadId=${ threadId }`);
+    }
+  }
+
+  /** Clear outbox message ids that already reconciled to durable DB state without firing a loss notice. */
+  acknowledgeOutboxMessages(id: ThreadId, messageIds: readonly string[]): void {
+    if (!messageIds.length) return;
+    const pending = this.pendingSaves.get(id);
+    const current = this.readOutboxRecord(id);
+    const nextIds = new Set(current.messageIds);
+    const messageVersions = { ...current.messageVersions };
+    const messages = { ...current.messages };
+    let changed = false;
+    for (const rawId of new Set(messageIds.map(String))) {
+      if (!nextIds.has(rawId) || pending?.messages.has(rawId)) continue;
+      nextIds.delete(rawId);
+      delete messageVersions[rawId];
+      delete messages[rawId];
+      changed = true;
+    }
+    if (!changed) return;
+    if (nextIds.size === 0 && current.removedMessageIds.length === 0) {
+      try { localStorage.removeItem(OUTBOX_KEY(id)); } catch { /* Storage is best-effort. */ }
+    } else {
+      this.writeOutboxRecord(id, {
+        messageIds: [...nextIds],
+        removedMessageIds: current.removedMessageIds,
+        messageVersions,
+        removalVersions: current.removalVersions,
+        messages,
+      });
+    }
+  }
+
   flushThread(id: ThreadId): void {
     const pending = this.pendingSaves.get(id);
     if (!pending) return;
