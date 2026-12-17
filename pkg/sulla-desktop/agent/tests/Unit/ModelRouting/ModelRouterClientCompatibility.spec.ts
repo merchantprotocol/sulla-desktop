@@ -68,13 +68,13 @@ describe('model routing over per-candidate client compatibility', () => {
   it('routes Antigravity role and list choices across desktop, agents, and subconscious', async() => {
     const antigravity = { provider: 'antigravity', model: 'antigravity' };
     const codex = { provider: 'codex', model: 'gpt-6.2-sol' };
-    f.saved.classes = { frontier: [antigravity], standard: [codex], fast: [antigravity], coding: [antigravity], local: [] };
-    f.saved.agentsList = [{ provider: 'antigravity', class: 'coding', enabled: true }];
-    f.saved.subconsciousList = f.saved.agentsList;
+    f.saved.classes = {
+      frontier: [antigravity], standard: [codex], fast: [antigravity], coding: [antigravity], subconscious: [antigravity], local: [],
+    };
     const subject = router(['antigravity', 'codex']);
 
     await expect(subject.resolve('desktop', { mode: 'class', class: 'fast' })).resolves.toEqual([antigravity]);
-    await expect(subject.resolve('desktop')).resolves.toEqual([antigravity]);
+    await expect(subject.resolve('desktop')).resolves.toEqual([codex]);
     await expect(subject.resolve('agents', { mode: 'class', class: 'fast' })).resolves.toEqual([antigravity]);
     await expect(subject.resolve('subconscious')).resolves.toEqual([antigravity]);
   });
@@ -88,10 +88,11 @@ describe('model routing over per-candidate client compatibility', () => {
       standard: [claude, codex, antigravity],
       fast: [codex, antigravity, claude],
       coding: [antigravity, codex, claude],
+      subconscious: [antigravity, claude, codex],
       local: [],
     };
     const desktop = router(['antigravity', 'claude-code', 'codex']);
-    for (const role of ['frontier', 'standard', 'fast', 'coding'] as const) {
+    for (const role of ['frontier', 'standard', 'fast', 'coding', 'subconscious'] as const) {
       await expect(desktop.resolve('desktop', { mode: 'class', class: role })).resolves.toEqual(f.saved.classes[role]);
     }
 

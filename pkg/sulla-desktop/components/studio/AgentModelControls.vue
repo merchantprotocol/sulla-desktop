@@ -72,7 +72,7 @@ function move(index: number, delta: number) { const rows = [...props.fallbacks];
   <div class="mc">
     <div class="mc-set">
       <div class="mc-l">
-        <b>Shared defaults</b><small>Use the Agents list or a model class from AI Models.</small><p v-if="!pin && current">
+        <b>Shared defaults</b><small>Use Standard (default) or a model role from AI Models.</small><p v-if="!pin && current">
           Right now: {{ current.model }} {{ current.text }}
         </p>
       </div>
@@ -84,7 +84,7 @@ function move(index: number, delta: number) { const rows = [...props.fallbacks];
         @change="base(($event.target as HTMLSelectElement).value)"
       >
         <option value="list">
-          Agents list (default)
+          Standard (default)
         </option><option
           v-for="modelClass in MODEL_CLASSES"
           :key="modelClass"

@@ -11,22 +11,26 @@
  */
 
 import {
+  effectiveEffort, isAutoEntry, isLiveList, isPairBlocked, isUnlisted,
+} from '@pkg/agent/languagemodels/modelCatalogRules';
+import {
   MODEL_CLASSES, type AgentModelChoice, type ClassModel, type ModelClass, type ModelRoutingState, type RoutingProviderInfo, type RoutingRow,
 } from '@pkg/agent/languagemodels/modelRoutingTypes';
 import { modelSelectionModeLabel, providerAccessLabel } from '@pkg/shared/providerAccess';
 
 export type RoutingListKey = 'agents' | 'subconscious';
 
-export const CLASS_LABELS: Record<ModelClass, string> = { frontier: 'Frontier', standard: 'Standard', fast: 'Fast', coding: 'Coding', local: 'Local' };
+export const CLASS_LABELS: Record<ModelClass, string> = { frontier: 'Frontier', standard: 'Standard', fast: 'Fast', coding: 'Coding', subconscious: 'Subconscious', local: 'Local' };
 export const CLASS_DESCRIPTIONS: Record<ModelClass, string> = {
-  frontier: 'Hardest reasoning, planning, reviews',
-  standard: 'Everyday chat and most workers',
-  fast:     'Cheap, light, background work',
-  coding:   'Code-writing workers',
-  local:    'Stays on this Mac',
+  frontier:     'Hardest reasoning, planning, reviews',
+  standard:     'Everyday chat and most workers',
+  fast:         'Cheap, light, background work',
+  coding:       'Code-writing workers',
+  subconscious: 'Memory curators, observers, and background watchers',
+  local:        'Stays on this Mac',
 };
 /** Where an agent that asks for an empty class goes instead. Local never leaves the Mac. */
-export const CLASS_FALLBACK: Partial<Record<ModelClass, ModelClass>> = { frontier: 'standard', coding: 'standard', fast: 'standard', standard: 'frontier' };
+export const CLASS_FALLBACK: Partial<Record<ModelClass, ModelClass>> = { frontier: 'standard', coding: 'standard', fast: 'standard', subconscious: 'fast', standard: 'frontier' };
 
 // ── Provider and model display ────────────────────────────────────────────
 
@@ -68,7 +72,7 @@ const MODEL_NAMES: Record<string, string> = {
 };
 
 export function findProvider(state: Pick<ModelRoutingState, 'providers'>, id: string): RoutingProviderInfo | undefined {
-  return state.providers.find(p => p.id === id);
+  return state.providers?.find(p => p.id === id);
 }
 
 export function providerName(state: Pick<ModelRoutingState, 'providers'> | null | undefined, id: string): string {
@@ -137,7 +141,7 @@ export function canUseClass(state: Pick<ModelRoutingState, 'providers'>, modelCl
 
 /** Classes this provider has at least one model in. */
 export function modelsForProvider(state: ModelRoutingState, provider: RoutingProviderInfo): ModelClass[] {
-  return MODEL_CLASSES.filter(c => canUseClass(state, c, provider.id) && state.classes[c].some(m => m.provider === provider.id));
+  return MODEL_CLASSES.filter(c => canUseClass(state, c, provider.id) && (state.classes?.[c] ?? []).some(m => m.provider === provider.id));
 }
 
 export interface ClassOption { value: ModelClass; label: string; disabled: boolean }
@@ -145,7 +149,7 @@ export interface ClassOption { value: ModelClass; label: string; disabled: boole
 /** The class selector of one list row: classes the provider has models in, plus the row's own class even if it's empty. */
 export function classOptions(state: ModelRoutingState, rows: readonly RoutingRow[], row: RoutingRow): ClassOption[] {
   return MODEL_CLASSES.filter(c => canUseClass(state, c, row.provider)).flatMap((c) => {
-    const has = state.classes[c].some(m => m.provider === row.provider);
+    const has = (state.classes?.[c] ?? []).some(m => m.provider === row.provider);
     if (!has && c !== row.class) return [];
     const taken = c !== row.class && rows.some(r => r !== row && r.provider === row.provider && r.class === c);
     return [{ value: c, label: `${ CLASS_LABELS[c] }${ has ? '' : ' (no models)' }${ taken ? ' (in list)' : '' }`, disabled: taken }];
@@ -160,9 +164,9 @@ export function resolvedModel(state: ModelRoutingState, row: Pick<RoutingRow, 'p
 /** First appearance in the Agents list, then every other connected provider, then the rest. */
 export function providerOrder(state: ModelRoutingState): string[] {
   return [...new Set([
-    ...state.agentsList.map(r => r.provider),
-    ...state.providers.filter(p => p.connected).map(p => p.id),
-    ...state.providers.map(p => p.id),
+    ...(state.agentsList ?? []).map(r => r.provider),
+    ...(state.providers ?? []).filter(p => p.connected).map(p => p.id),
+    ...(state.providers ?? []).map(p => p.id),
   ])];
 }
 
@@ -174,7 +178,8 @@ export function sortByProviderOrder(state: ModelRoutingState, models: readonly C
 }
 
 export function orderedClassModels(state: ModelRoutingState, modelClass: ModelClass): ClassModel[] {
-  return state.followProviderOrder[modelClass] ? sortByProviderOrder(state, state.classes[modelClass]) : [...state.classes[modelClass]];
+  const list = state.classes?.[modelClass] ?? [];
+  return state.followProviderOrder?.[modelClass] ? sortByProviderOrder(state, list) : [...list];
 }
 
 /** Class lists re-sorted wherever "Follow provider order" is on, so the saved order is the order Sulla tries. */
@@ -247,7 +252,7 @@ export interface ListTrace { steps: TraceStep[]; chosen?: TraceStep; next?: Trac
  * provider hits a limit (other rows of the same provider would be cooling down too).
  */
 export function traceRoute(state: ModelRoutingState, list: RoutingListKey, now = Date.now()): ListTrace {
-  const rows = list === 'agents' ? state.agentsList : state.subconsciousList;
+  const rows = (list === 'agents' ? state.agentsList : state.subconsciousList) ?? [];
   const steps: TraceStep[] = []; const waits: TraceStep[] = []; let chosen: TraceStep | undefined; let next: TraceStep | undefined;
   for (const [index, row] of rows.entries()) {
     const model = resolvedModel(state, row); const a = availability(state, row.provider, now);
@@ -266,24 +271,70 @@ export function traceRoute(state: ModelRoutingState, list: RoutingListKey, now =
   return { steps, chosen, next, waits };
 }
 
-export interface ClassStep { model: ClassModel; kind: 'use' | 'cool' | 'err' | 'off'; why: string }
+export interface ClassStep { model: ClassModel; kind: 'use' | 'cool' | 'err' | 'off'; why: string; modelClass?: ModelClass }
 export interface ClassTrace { steps: ClassStep[]; chosen?: ClassModel; next?: ClassModel; waits: ClassModel[]; via?: ModelClass; empty: ModelClass[] }
 
-/** An agent that asks for a class walks that class's whole model list; empty classes fall back (never in a loop). */
+function candidateIssue(
+  state: ModelRoutingState,
+  m: ClassModel,
+  now: number,
+): { kind: 'cool' | 'err' | 'off'; why: string } | null {
+  const a = availability(state, m.provider, now);
+  if (!a.ok) return { kind: a.kind ?? 'off', why: a.why ?? '' };
+  const provider = findProvider(state, m.provider);
+  const models = provider?.models ?? [];
+  if (isPairBlocked(state.neverUse ?? [], m.provider, m.model, effectiveEffort(m, models))) {
+    return { kind: 'off', why: 'On your never-use list' };
+  }
+  if (
+    provider &&
+    !(m.provider === 'antigravity' && models.some(x => x.id === m.model)) &&
+    isLiveList(models.filter(x => !isAutoEntry(m.provider, x.id))) &&
+    isUnlisted(m, models)
+  ) {
+    return { kind: 'off', why: 'Not offered by this account' };
+  }
+  return null;
+}
+
+/**
+ * Walk a role's model list top to bottom, skipping unavailable, never-use, and unlisted entries.
+ * Empty roles or roles with zero runnable candidates (and none cooling down to wait on) fall back
+ * along CLASS_FALLBACK without looping, preserving skipped steps from earlier roles.
+ */
 export function traceClass(state: ModelRoutingState, modelClass: ModelClass, now = Date.now(), seen: ModelClass[] = []): ClassTrace {
   const list = orderedClassModels(state, modelClass);
+  const nextSeen = [...seen, modelClass];
   if (!list.length) {
     const fb = CLASS_FALLBACK[modelClass];
-    if (!fb || seen.includes(fb)) return { steps: [], waits: [], empty: [modelClass] };
-    const r = traceClass(state, fb, now, [...seen, modelClass]);
-    return { ...r, via: r.via ?? fb, empty: [modelClass, ...r.empty] };
+    if (!fb || nextSeen.includes(fb)) return { steps: [], waits: [], empty: [modelClass] };
+    const r = traceClass(state, fb, now, nextSeen);
+    return { ...r, via: r.via ?? (r.chosen || r.waits.length ? fb : undefined), empty: [modelClass, ...r.empty] };
   }
   const steps: ClassStep[] = []; const waits: ClassModel[] = []; let chosen: ClassModel | undefined; let next: ClassModel | undefined;
   for (const m of list) {
-    const a = availability(state, m.provider, now);
-    if (chosen) { if (a.ok && m.provider !== chosen.provider) { next = m; break; } continue; }
-    if (!a.ok) { steps.push({ model: m, kind: a.kind ?? 'off', why: a.why ?? '' }); if (a.kind === 'cool') waits.push(m); continue; }
-    steps.push({ model: m, kind: 'use', why: '' }); chosen = m;
+    const issue = candidateIssue(state, m, now);
+    if (chosen) { if (!issue && m.provider !== chosen.provider) { next = m; break; } continue; }
+    if (issue) {
+      steps.push({ model: m, kind: issue.kind, why: issue.why, modelClass });
+      if (issue.kind === 'cool') waits.push(m);
+      continue;
+    }
+    steps.push({ model: m, kind: 'use', why: '', modelClass }); chosen = m;
+  }
+  if (!chosen && !waits.length) {
+    const fb = CLASS_FALLBACK[modelClass];
+    if (fb && !nextSeen.includes(fb)) {
+      const r = traceClass(state, fb, now, nextSeen);
+      return {
+        steps:  [...steps, ...r.steps],
+        chosen: r.chosen,
+        next:   r.next,
+        waits:  r.waits,
+        via:    r.via ?? (r.chosen || r.waits.length ? fb : undefined),
+        empty:  r.empty,
+      };
+    }
   }
   return { steps, chosen, next, waits, empty: [] };
 }
@@ -295,11 +346,19 @@ export function fallbackChain(modelClass: ModelClass): ModelClass[] {
   return chain;
 }
 
+function fallbackReason(start: ModelClass, t: ClassTrace, compact = false): string {
+  if (!t.via) return '';
+  const from = CLASS_LABELS[start];
+  const to = CLASS_LABELS[t.via];
+  if (t.empty.includes(start)) return compact ? `${ from } is empty, so ${ to }` : `${ from } is empty, so it uses ${ to }`;
+  return compact ? `nothing in ${ from } can run, so ${ to }` : `nothing in ${ from } can run, so it uses ${ to }`;
+}
+
 // ── Agent model choice ────────────────────────────────────────────────────
 
-/** Short label for an agent's Model setting: "Agents list", "Class: Coding" or "Claude Code · claude-opus-5-5". */
+/** Short label for an agent's Model setting: "Standard (default)", "Class: Coding" or "Claude Code · claude-opus-5-5". */
 export function choiceLabel(choice: AgentModelChoice | null | undefined, state?: Pick<ModelRoutingState, 'providers'> | null): string {
-  if (!choice || choice.mode === 'list') return 'Agents list';
+  if (!choice || choice.mode === 'list') return 'Standard (default)';
   if (choice.mode === 'class') return `Class: ${ CLASS_LABELS[choice.class] ?? choice.class }`;
   return `${ providerName(state, choice.provider) } · ${ choice.model }`;
 }
@@ -323,16 +382,11 @@ export function resolveChoice(state: ModelRoutingState, choice: AgentModelChoice
     if (!a.ok) return { model: choice.model, provider: choice.provider, availability: 'unavailable', text: `${ name }: ${ a.why ?? 'Unavailable' }. A pinned agent doesn’t fall back.`, warn: true };
     return { model: choice.model, provider: choice.provider, availability: 'ready', text: `A pinned agent doesn’t fall back. If ${ name } hits its limit, this agent waits until it resets.`, warn: true };
   }
-  if (choice.mode === 'list') {
-    const t = traceRoute(state, 'agents', now);
-    if (t.chosen?.model) return { model: t.chosen.model.model, provider: t.chosen.row.provider, availability: 'ready', text: `through ${ providerName(state, t.chosen.row.provider) } (Agents row ${ t.chosen.index + 1 }, ${ CLASS_LABELS[t.chosen.row.class] })` };
-    if (t.waits.length) return { availability: 'waiting', text: `waiting for ${ providerName(state, t.waits[0].row.provider) } at ${ formatClock(findProvider(state, t.waits[0].row.provider)?.coolingUntil) }`, warn: true };
-    return { availability: 'unavailable', text: 'nothing in the Agents list can run', warn: true };
-  }
-  const t = traceClass(state, choice.class, now);
-  if (t.chosen) return { model: t.chosen.model, provider: t.chosen.provider, availability: 'ready', text: `through ${ providerName(state, t.chosen.provider) }${ t.via ? ` (${ CLASS_LABELS[choice.class] } is empty, so it uses ${ CLASS_LABELS[t.via] })` : '' }` };
+  const startClass: ModelClass = choice.mode === 'list' ? 'standard' : choice.class;
+  const t = traceClass(state, startClass, now);
+  if (t.chosen) return { model: t.chosen.model, provider: t.chosen.provider, availability: 'ready', text: `through ${ providerName(state, t.chosen.provider) }${ t.via ? ` (${ fallbackReason(startClass, t) })` : '' }` };
   if (t.waits.length) return { availability: 'waiting', text: `waiting for ${ providerName(state, t.waits[0].provider) } at ${ formatClock(findProvider(state, t.waits[0].provider)?.coolingUntil) }`, warn: true };
-  return { availability: 'unavailable', text: `no model in ${ CLASS_LABELS[choice.class] } can run`, warn: true };
+  return { availability: 'unavailable', text: `no model in ${ CLASS_LABELS[startClass] } can run`, warn: true };
 }
 
 // ── Reset links ───────────────────────────────────────────────────────────
@@ -344,7 +398,9 @@ export function sameRows(a: readonly RoutingRow[], b: readonly RoutingRow[]): bo
 /** True when a list already equals what its Reset link restores (the link is disabled then). */
 export function listIsRecommended(state: ModelRoutingState, list: RoutingListKey): boolean {
   if (!state.recommended) return false;
-  return list === 'agents' ? sameRows(state.agentsList, state.recommended.agentsList) : sameRows(state.subconsciousList, state.recommended.subconsciousList);
+  return list === 'agents'
+    ? sameRows(state.agentsList ?? [], state.recommended.agentsList ?? [])
+    : sameRows(state.subconsciousList ?? [], state.recommended.subconsciousList ?? []);
 }
 
 // ── Defaults (new chats, heartbeat) ───────────────────────────────────────
@@ -352,7 +408,7 @@ export function listIsRecommended(state: ModelRoutingState, list: RoutingListKey
 export interface DefaultResolution {
   /** Who runs it: the chosen agent, or Sulla for a model default. */
   agent:  string;
-  /** "Agents list", "Class: Coding", "its pinned model" or "a pinned model". */
+  /** "Standard (default)", "Class: Coding", "its pinned model" or "a pinned model". */
   uses:   string;
   /** Short model name in bold, when something can run. */
   model?: string;
@@ -362,7 +418,7 @@ export interface DefaultResolution {
 }
 
 /**
- * The live "→ Account Manager · uses Agents list → Opus 5.5 via Claude Code right now" line under a
+ * The live "→ Account Manager · Standard (default) · Opus 5.5 · Claude Code" line under a
  * Defaults row, from the same routing state and router rules as the rest of the page.
  */
 export function defaultResolution(state: ModelRoutingState, agent: string, choice: AgentModelChoice, ownChoice: boolean, now = Date.now()): DefaultResolution {
@@ -375,16 +431,11 @@ export function defaultResolution(state: ModelRoutingState, agent: string, choic
     if (!a.ok) return { agent, uses, text: `${ name }: ${ a.why ?? 'Error' } (no fallback)`, warn: true };
     return { agent, uses, model: shortModelName(modelName(state, choice.provider, choice.model)), text: `${ name } (no fallback)`, warn: false };
   }
-  if (choice.mode === 'list') {
-    const t = traceRoute(state, 'agents', now);
-    if (t.chosen?.model) return { agent, uses: 'Agents list', model: shortModelName(modelName(state, t.chosen.model.provider, t.chosen.model.model)), text: providerName(state, t.chosen.row.provider), warn: false };
-    if (t.waits.length) return { agent, uses: 'Agents list', text: `waits for ${ providerName(state, t.waits[0].row.provider) } until ${ formatClock(findProvider(state, t.waits[0].row.provider)?.coolingUntil) }`, warn: true };
-    return { agent, uses: 'Agents list', text: 'nothing can run right now', warn: true };
-  }
-  const uses = `Class: ${ CLASS_LABELS[choice.class] }`;
-  const t = traceClass(state, choice.class, now);
+  const startClass: ModelClass = choice.mode === 'list' ? 'standard' : choice.class;
+  const uses = choice.mode === 'list' ? 'Standard (default)' : `Class: ${ CLASS_LABELS[choice.class] }`;
+  const t = traceClass(state, startClass, now);
   if (t.chosen) {
-    const via = t.via ? ` (${ CLASS_LABELS[choice.class] } is empty, so ${ CLASS_LABELS[t.via] })` : '';
+    const via = t.via ? ` (${ fallbackReason(startClass, t, true) })` : '';
     return { agent, uses, model: shortModelName(modelName(state, t.chosen.provider, t.chosen.model)), text: `${ providerName(state, t.chosen.provider) }${ via }`, warn: false };
   }
   if (t.waits.length) return { agent, uses, text: `waits for ${ providerName(state, t.waits[0].provider) } until ${ formatClock(findProvider(state, t.waits[0].provider)?.coolingUntil) }`, warn: true };

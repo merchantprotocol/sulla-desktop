@@ -22,10 +22,10 @@ const state: EditableState = {
   ],
   subconsciousList: [],
   classes: {
-    frontier: [], fast: [], coding: [], local: [],
+    frontier: [], fast: [], coding: [], subconscious: [], local: [],
     standard: [{ provider: 'openai', model: 'top' }, { provider: 'anthropic', model: 'next' }],
   },
-  followProviderOrder: { frontier: true, standard: true, fast: true, coding: true, local: true },
+  followProviderOrder: { frontier: true, standard: true, fast: true, coding: true, subconscious: false, local: true },
   neverUse: [],
 };
 

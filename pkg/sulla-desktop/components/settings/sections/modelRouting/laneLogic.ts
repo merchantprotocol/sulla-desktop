@@ -16,7 +16,7 @@ export type ChipHealth = 'ok' | 'unlisted' | 'unverified' | 'blocked' | 'offline
 export function provenance(state: Pick<ModelRoutingState, 'recommended'>, cls: ModelClass, item: ClassModel): Provenance {
   if (item.rule) return 'rule';
   if (item.chosen) return 'chosen';
-  return state.recommended?.classes[cls]?.some(r => r.provider === item.provider && r.model === item.model) ? 'default' : 'earlier';
+  return state.recommended?.classes?.[cls]?.some(r => r.provider === item.provider && r.model === item.model) ? 'default' : 'earlier';
 }
 
 export function provenanceText(state: Pick<ModelRoutingState, 'recommended'>, cls: ModelClass, item: ClassModel): string {
@@ -42,17 +42,19 @@ export function visibleRoles(state: Pick<ModelRoutingState, 'providers'>): Model
   return MODEL_CLASSES.filter(c => c !== 'local' || state.providers.some(p => p.local && p.connected));
 }
 
-/** Who uses a role: the main and background lists (when a row asks for it) and agents set to the class. */
-export function usedBy(state: Pick<ModelRoutingState, 'agentsList' | 'subconsciousList' | 'classUsers'>, cls: ModelClass): string[] {
-  const out: string[] = [];
-  if (state.agentsList.some(r => r.enabled && r.class === cls)) out.push('Main agents');
-  if (state.subconsciousList.some(r => r.enabled && r.class === cls)) out.push('Background agents');
-  return [...out, ...(state.classUsers?.[cls] ?? [])];
+const ROLE_BUILTIN_USERS: Partial<Record<ModelClass, readonly string[]>> = {
+  standard:     ['Default for agents'],
+  subconscious: ['Memory curators', 'Observers', 'Background watchers', 'The Brain'],
+};
+
+/** Who uses a role: built-in defaults for Standard and Subconscious, plus agents set to the role. */
+export function usedBy(state: Pick<ModelRoutingState, 'classUsers'> & Partial<Pick<ModelRoutingState, 'agentsList' | 'subconsciousList'>>, cls: ModelClass): string[] {
+  return [...new Set([...(ROLE_BUILTIN_USERS[cls] ?? []), ...(state.classUsers?.[cls] ?? [])])];
 }
 
 /** Connected providers not yet in a role, in the page's provider order. */
 export function addableProviders(state: ModelRoutingState, cls: ModelClass, lane: readonly ClassModel[]): string[] {
-  return state.providers.filter(p => p.connected && (cls !== 'local' || p.local) && !lane.some(m => m.provider === p.id)).map(p => p.id);
+  return (state.providers ?? []).filter(p => p.connected && (cls !== 'local' || p.local) && !lane.some(m => m.provider === p.id)).map(p => p.id);
 }
 
 /** The model a new chip starts on: the provider's first real model, never on the never-use list. */

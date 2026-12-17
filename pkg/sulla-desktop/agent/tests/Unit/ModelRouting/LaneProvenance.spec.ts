@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
 
 import { chipHealth, provenanceText, usedBy } from '@pkg/components/settings/sections/modelRouting/laneLogic';
 
-const recommended = { classes: { frontier: [], standard: [], fast: [{ provider: 'codex', model: 'gpt-5.6-luna' }], coding: [], local: [] } } as any;
+const recommended = { classes: { frontier: [], standard: [], fast: [{ provider: 'codex', model: 'gpt-5.6-luna' }], coding: [], subconscious: [], local: [] } } as any;
 const providers = [
   { id: 'codex', connected: true, models: [{ id: 'gpt-5.6-luna', label: 'GPT-5.6 Luna' }, { id: 'gpt-6-sol', label: 'GPT-6 Sol' }] },
   { id: 'vllm', connected: true, models: [] },
@@ -33,8 +33,23 @@ describe('chip health is honest about what Sulla can verify', () => {
     expect(chipHealth(state, { provider: 'grok', model: 'grok-code' })).toBe('offline');
   });
 
-  it('names who uses a role from the lists and agent settings', () => {
-    const state = { agentsList: [{ provider: 'codex', class: 'coding', enabled: true }], subconsciousList: [{ provider: 'codex', class: 'coding', enabled: false }], classUsers: { coding: ['Coding Manager'] } } as any;
-    expect(usedBy(state, 'coding')).toEqual(['Main agents', 'Coding Manager']);
+  // Story: Jonathon sees which built-in roles and agents use each model role in AI Models so that role assignments stay clear
+  // Asked: 2026-12-17 · Source: Projects/sulla-desktop/SUBCONSCIOUS-MODEL-ROLE-BRIEF.md (AC-1)
+  // Catches: stale Main agents labels from removed routing lists or missing Subconscious/Standard built-in users
+  it('names who uses a role from built-in defaults and agent settings', () => {
+    const state = {
+      agentsList:       [{ provider: 'codex', class: 'coding', enabled: true }],
+      subconsciousList: [{ provider: 'codex', class: 'coding', enabled: false }],
+      classUsers:       { coding: ['Coding Manager'], standard: ['Analyst'], subconscious: ['Custom Watcher'] },
+    } as any;
+    expect(usedBy(state, 'coding')).toEqual(['Coding Manager']);
+    expect(usedBy(state, 'standard')).toEqual(['Default for agents', 'Analyst']);
+    expect(usedBy(state, 'subconscious')).toEqual([
+      'Memory curators',
+      'Observers',
+      'Background watchers',
+      'The Brain',
+      'Custom Watcher',
+    ]);
   });
 });

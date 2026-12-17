@@ -11,9 +11,10 @@ import { MODEL_CLASSES, type AgentModelChoice, type ModelClass } from './modelRo
 export class AgentModelCategoryPolicy {
   resolve(input: { choice?: AgentModelChoice | null; model?: unknown; slot?: unknown; slug?: string }): { mode: 'class'; class: ModelClass } {
     if (input.choice?.mode === 'class' && MODEL_CLASSES.includes(input.choice.class)) return { mode: 'class', class: input.choice.class };
+    if (input.slot === 'subconscious') return { mode: 'class', class: 'subconscious' };
     const legacy = String(input.choice?.mode === 'pin' ? input.choice.model : input.model ?? '').toLowerCase();
     if (MODEL_CLASSES.includes(legacy as ModelClass)) return { mode: 'class', class: legacy as ModelClass };
-    if (/(haiku|mini|flash|nano|lite|luna|fast)/.test(legacy) || input.slot === 'subconscious') return { mode: 'class', class: 'fast' };
+    if (/(haiku|mini|flash|nano|lite|luna|fast)/.test(legacy)) return { mode: 'class', class: 'fast' };
     if (/(opus|astra|fable|powerful)/.test(legacy)) return { mode: 'class', class: 'frontier' };
     if (/(codex|coder)/.test(legacy) || /cod(e|ing)|test-implementer|technical-architect/.test(input.slug ?? '')) return { mode: 'class', class: 'coding' };
     if (/(sonnet|sol|turbo|balanced)/.test(legacy)) return { mode: 'class', class: 'standard' };
