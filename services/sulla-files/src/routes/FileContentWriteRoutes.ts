@@ -89,7 +89,6 @@ export class FileContentWriteRoutes {
       // idle-in-transaction sessions after 60 s, and the lock would block every other writer).
       const before = await this.writes.fileAt(collectionId, path);
       await authorize(before);
-      if (before && !baseVersionId) throw new HttpError(428, 'An existing Files document requires baseVersionId from the version being edited');
       if (baseVersionId && (before?.current_version_id !== baseVersionId || before?.deleted_at)) return conflict(before);
       await beginUploadIntent(this.db, uploadId, collectionId);
       const streamed = await streamUploadChunks(this.config, this.store, { uploadId, collectionId, expectedBytes, maxBytes: 2 * 1024 * 1024 * 1024, body: request, intentDb: this.db });
@@ -98,8 +97,8 @@ export class FileContentWriteRoutes {
       await lockStoredNamespace(client, collectionId);
       const existing = await this.writes.lockFileAt(client, collectionId, path);
       if (existing?.id !== before?.id) await authorize(existing,client); else if (existing) await assertUnprotectedFile(client, existing);
-      if (existing?.id !== before?.id || (existing && (!baseVersionId || existing.current_version_id !== baseVersionId || existing.deleted_at))) { return {conflict:existing} }
-      const file = await commitStreamedUpload(client, { uploadId, collectionId, path, mime: request.header('content-type') ?? 'application/octet-stream', expectedBytes, maxBytes: 2 * 1024 * 1024 * 1024, actor, body: request, intentDb: this.db, existingFile: existing ? { id: existing.id, current_version_id: baseVersionId! } : undefined, message: 'Uploaded' }, streamed);
+      if (existing?.id !== before?.id || (existing && ((baseVersionId && existing.current_version_id !== baseVersionId) || existing.deleted_at))) { return {conflict:existing} }
+      const file = await commitStreamedUpload(client, { uploadId, collectionId, path, mime: request.header('content-type') ?? 'application/octet-stream', expectedBytes, maxBytes: 2 * 1024 * 1024 * 1024, actor, body: request, intentDb: this.db, existingFile: existing ? { id: existing.id, current_version_id: baseVersionId ?? existing.current_version_id } : undefined, message: 'Uploaded' }, streamed);
       await this.audit.record(request,'upload',file,{},client);
       return {file}; });
       if(!outcome.file)return conflict(outcome.conflict); const file=outcome.file;

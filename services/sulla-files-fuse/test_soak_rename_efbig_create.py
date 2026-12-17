@@ -34,6 +34,8 @@ class Api:
         self.deleted = []
         self.writes = []
         self.create_conflicts = set()
+        self.replaced = []
+        self.replace_error = None
 
     def add(self, path, file_id, content=b"", kind="file"):
         self.rows[path] = {"id": file_id, "kind": kind, "size": len(content), "versionId": "v1", "collection_id": "home"}
@@ -61,6 +63,17 @@ class Api:
     async def rename_folder(self, collection_id, path, target_collection_id, target_path):
         for key in [key for key in self.rows if key == path or key.startswith(path + "/")]:
             self.rows[target_path + key[len(path):]] = self.rows.pop(key)
+
+    async def replace(self, target_id, source_id):
+        # Files' POST /replace with no base: the source's bytes become a new version of the target and the source is trashed.
+        if self.replace_error:
+            raise self.replace_error
+        self.replaced.append((target_id, source_id))
+        self.contents[target_id] = self.contents.pop(source_id)
+        source_path = next(key for key, row in self.rows.items() if row["id"] == source_id)
+        del self.rows[source_path]
+        content = self.contents[target_id]
+        return {"versionId": "v-replaced", "sourceHash": hashlib.sha256(content).hexdigest(), "size": len(content)}
 
     async def delete(self, file_id):
         self.deleted.append(file_id)
@@ -137,14 +150,37 @@ class SoakRegressionTests(unittest.TestCase):
         self.assertEqual(self.ops.nodes[child]["filesPath"], "new/f.txt")
         self.assertEqual(self.ops.nodes[folder]["path"], "new")
 
-    # risk: an editor's temporary file must not replace a destination without its edit base.
-    def test_save_over_an_existing_file_fails_closed_and_keeps_both_paths(self):
+    # Story: Saving over an existing document through the mount (an editor or agent writes a temp file and renames it over the document) saves through Files replace.
+    # Asked: 2026-12-16 2:14 PM · Source: Sulla Desktop chat, "agent edits reaching Files is VITAL" (PR #4048)
+    # Catches: rename-over answering EAGAIN (the save is lost), or the target losing its Files id / the temp path lingering.
+    def test_save_over_an_existing_file_goes_through_replace_and_keeps_the_target(self):
+        self.api.add("tmp.swp", "file-tmp", b"new")
+        self.api.add("doc.txt", "file-doc", b"old")
+        self.lookup(self.root, "tmp.swp")
+        target = self.lookup(self.root, "doc.txt")
+
+        self.run_op(self.ops.rename(self.root, b"tmp.swp", self.root, b"doc.txt", 0, self.ctx))
+
+        self.assertEqual(self.api.replaced, [("file-doc", "file-tmp")])
+        self.assertEqual(self.api.contents["file-doc"], b"new")
+        self.assertEqual(self.lookup(self.root, "doc.txt"), target)
+        self.assertEqual(self.ops.nodes[target]["id"], "file-doc")
+        self.assertEqual(self.ops.nodes[target]["versionId"], "v-replaced")
+        self.assert_fuse_errno(errno.ENOENT, self.ops.lookup(self.root, b"tmp.swp", self.ctx))
+
+    # Story: A rename-over that Files refuses as invalid (for example across collections) fails cleanly and loses neither file.
+    # Asked: 2026-12-16 2:14 PM · Source: Sulla Desktop chat (PR #4048)
+    # Catches: a refused replace removing the temp file or the target from the mount.
+    def test_save_over_refused_by_files_gives_einval_and_keeps_both_paths(self):
         self.api.add("tmp.swp", "file-tmp", b"new")
         self.api.add("doc.txt", "file-doc", b"old")
         source = self.lookup(self.root, "tmp.swp")
         target = self.lookup(self.root, "doc.txt")
+        error = OSError(errno.EINVAL, "replacement source must be in the target collection")
+        error.status = 400
+        self.api.replace_error = error
 
-        self.assert_fuse_errno(errno.EAGAIN, self.ops.rename(self.root, b"tmp.swp", self.root, b"doc.txt", 0, self.ctx))
+        self.assert_fuse_errno(errno.EINVAL, self.ops.rename(self.root, b"tmp.swp", self.root, b"doc.txt", 0, self.ctx))
 
         self.assertEqual(self.lookup(self.root, "tmp.swp"), source)
         self.assertEqual(self.lookup(self.root, "doc.txt"), target)

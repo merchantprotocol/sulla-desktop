@@ -36,6 +36,9 @@ export interface UseCaseMigrationFilesGateway {
   publishVersion(fileId: string, versionId: string): Promise<void>;
 }
 
+/** How one runtime draft package export ended; a thrown error means it failed and will retry. */
+export type RuntimeDraftExportOutcome = 'exported' | 'unchanged';
+
 interface DatabaseArtifact {
   kind: InstallableKind;
   manifest: object;
@@ -128,7 +131,7 @@ export class UseCaseFilesMigrationService {
     packageRows: UseCaseMigrationFileRow[];
     publishedAnchor: { id: string; versionId: string };
     runtime: ConfigYamlRuntimeFields;
-  }): Promise<void> {
+  }): Promise<RuntimeDraftExportOutcome> {
     const artifact = await this.artifacts.read({ kind: 'agent', slug: input.slug, updated_at: '', use_case_file_id: null });
     const files = configYamlAgentPackage(artifact.manifest as Record<string, any>, input.runtime);
     // A package-root prompt file the row no longer has would be read back as a prompt; blank it so the
@@ -139,15 +142,18 @@ export class UseCaseFilesMigrationService {
       if (!row.deleted_at && name.endsWith('.md') && !name.includes('/') && name !== 'environment.md' && files[name] === undefined) files[name] = '';
     }
     const entries = Object.entries(files).sort(([left], [right]) => left === 'config.yaml' ? 1 : right === 'config.yaml' ? -1 : left.localeCompare(right));
+    let wrote = false;
     for (const [name, content] of entries) {
       const path = `${ ROOT }/agents/${ input.slug }/${ name }`;
       const desired = Buffer.from(content);
       const existing = input.packageRows.find(row => row.path === path && !row.deleted_at);
       if (existing?.current_version_id && (await this.files.readVersion(existing, existing.current_version_id)).equals(desired)) continue;
       await this.files.ingestDraft(collectionId, path, desired);
+      wrote = true;
     }
     await this.repository.recordRuntimeDraftExport(this.packageKey('agent', input.slug), this.hashArtifact(files),
       input.publishedAnchor.id, input.publishedAnchor.versionId);
+    return wrote ? 'exported' : 'unchanged';
   }
 
   private async exportCandidate(collectionId: string, candidate: UseCaseExportCandidate,

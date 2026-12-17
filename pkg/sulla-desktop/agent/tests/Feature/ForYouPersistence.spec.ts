@@ -219,8 +219,13 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     expect(capturedSql).toContain("jsonb_build_object('id',$16::text,'kind','user','text',$5::text");
     expect(capturedParams).toHaveLength(16);
 
-    // Reconstruct the pre-hotfix SQL without changing any other binding or query semantics.
-    const originalSql = capturedSql.replace("'id',$16::text,'kind','user','text',$5::text", "'id',$16,'kind','user','text',$5");
+    // Reconstruct the pre-hotfix SQL without changing any other binding or query semantics. The transcript-id CASE also
+    // casts $16 now, which would let Postgres infer its type; point those arms at the text parameter $15 so $16 is
+    // only used untyped inside jsonb_build_object, exactly like the old statement.
+    const originalSql = capturedSql
+      .replaceAll(":' || $16::text", ":' || $15::text")
+      .replace("'id',$16::text,'kind','user','text',$5::text", "'id',$16,'kind','user','text',$5");
+    expect(originalSql).not.toContain('$16::text');
     expect(originalSql).not.toBe(capturedSql);
     const baselineError = await db.query(originalSql, capturedParams).then(() => undefined, error => error as { code?: string; message?: string });
     expect(baselineError).toMatchObject({ code: '42P18' });

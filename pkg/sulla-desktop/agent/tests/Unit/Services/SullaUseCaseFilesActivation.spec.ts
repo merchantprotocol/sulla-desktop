@@ -10,10 +10,15 @@ const f = vi.hoisted(() => ({
   insertSql: [] as string[],
   initializedRoutes: [] as any[][],
   routeCreated: false,
+  backgroundLog: {
+    warn: vi.fn<(message?: unknown, ...args: unknown[]) => void>(),
+    info: vi.fn<(message?: unknown, ...args: unknown[]) => void>(),
+    debug: vi.fn<(message?: unknown, ...args: unknown[]) => void>(),
+  },
 }));
 
 vi.mock('electron', () => ({ Notification: { isSupported: () => false } }));
-vi.mock('@pkg/utils/logging', () => ({ default: { background: { warn: vi.fn(), info: vi.fn(), debug: vi.fn() } } }));
+vi.mock('@pkg/utils/logging', () => ({ default: { background: f.backgroundLog } }));
 vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: {
   queryOne: vi.fn(async(sql: string, params: any[] = []) => {
     if (sql.includes('initial_export_completed_at')) return { initial_export_completed_at: 'done' };
@@ -163,6 +168,9 @@ describe('published legacy agent registration retry', () => {
     packageRows.splice(0, packageRows.length, { ...defaultPackageRow });
     f.initializedRoutes = [];
     f.routeCreated = false;
+    f.backgroundLog.warn.mockClear();
+    f.backgroundLog.info.mockClear();
+    f.backgroundLog.debug.mockClear();
   });
 
   it('routes the exact approved model before registration and retries a failed projection without caching success', async() => {
@@ -386,6 +394,17 @@ describe('published legacy agent registration retry', () => {
     }
   }
 
+  /** Background log lines the scan wrote: the one-per-scan export summary and any per-agent export warning. */
+  function spyScanLogs() {
+    f.backgroundLog.info.mockClear();
+    f.backgroundLog.warn.mockClear();
+    return {
+      summaries: () => f.backgroundLog.info.mock.calls.map(call => String(call[0])).filter(line => line.includes('runtime draft export')),
+      exportWarnings: () => f.backgroundLog.warn.mock.calls.map(call => call.map(String).join(' ')).filter(line => /export/i.test(line)),
+      restore: () => { f.backgroundLog.info.mockClear(); f.backgroundLog.warn.mockClear() },
+    };
+  }
+
   const runtimeColumns = `name,description,system_prompt,prompt_content,soul_content,goals_content,allowed_tools,skill_refs,
     routine_refs,config->>'type' AS type,when_to_call,when_not_to_call,send,returns,cost_tier,can_call,run_location,agent_awareness,enabled`;
 
@@ -413,7 +432,13 @@ describe('published legacy agent registration retry', () => {
       ['stale-soul', 'soul.md', 'Old Files soul.', 'stale-soul-v1'],
     ]);
 
+    // Story: one summary line per scan, none per agent or file; an identical repeat scan logs nothing new.
+    // Asked: 2026-12-16 · Source: Product Owner brief, Use Cases sync to Files again
+    const logs = spyScanLogs();
     await new SullaUseCaseFiles(request).scan();
+    expect(logs.summaries()).toHaveLength(1);
+    expect(logs.summaries()[0]).toContain('exported 1, unchanged 0, failed 0');
+    expect(logs.exportWarnings()).toEqual([]);
 
     // The runtime row keeps running unchanged and stays unlinked.
     expect((await db.query(`SELECT ${ runtimeColumns } FROM agent_definitions WHERE slug=$1`, [slug])).rows[0]).toEqual(before);
@@ -432,8 +457,15 @@ describe('published legacy agent registration retry', () => {
       .toEqual([{ package_key: `agents/${ slug }`, anchor_file_id: configId, anchor_version_id: staleVersion, completed: true }]);
 
     // A restart before the owner publishes re-exports nothing.
-    await new SullaUseCaseFiles(request).scan();
+    const restarted = new SullaUseCaseFiles(request);
+    await restarted.scan();
     expect(ingested).toHaveLength(3);
+    expect(logs.summaries()).toHaveLength(2);
+    expect(logs.summaries()[1]).toContain('exported 0, unchanged 1, failed 0');
+    await restarted.scan();
+    expect(logs.summaries()).toHaveLength(2);
+    expect(ingested).toHaveLength(3);
+    logs.restore();
 
     // The owner publishes the exported drafts; the next scan adopts the package without changing the row.
     for (const row of packageRows) row.published_version_id = row.current_version_id;
@@ -503,7 +535,14 @@ describe('published legacy agent registration retry', () => {
     ]);
     ingestFailure.status = 503;
 
-    await new SullaUseCaseFiles(request).scan();
+    // Story: a failed export is summarised once (with the slug), never as a per-agent warning, and does not fail the scan.
+    const logs = spyScanLogs();
+    await expect(new SullaUseCaseFiles(request).scan()).resolves.not.toThrow();
+    expect(logs.summaries()).toHaveLength(1);
+    expect(logs.summaries()[0]).toContain('failed 1');
+    expect(logs.summaries()[0]).toContain(slug);
+    expect(logs.exportWarnings()).toEqual([]);
+    logs.restore();
 
     expect((await db.query('SELECT system_prompt,use_case_file_id FROM agent_definitions WHERE slug=$1', [slug])).rows)
       .toEqual([{ system_prompt: 'Newer runtime prompt.', use_case_file_id: null }]);
