@@ -745,7 +745,7 @@ export class TelemetryScopeResolver {
     if (!Number.isFinite(utcWholeSecondMs)) return null;
     const micros = Number(rawFrac.slice(0, 6).padEnd(6, '0'));
     if (!Number.isFinite(micros)) return null;
-    return (BigInt(utcWholeSecondMs) * 1000n) + BigInt(micros);
+    return (BigInt(utcWholeSecondMs) * BigInt(1000)) + BigInt(micros);
   }
 
   private cleanIds(ids: readonly string[]): string[] {
