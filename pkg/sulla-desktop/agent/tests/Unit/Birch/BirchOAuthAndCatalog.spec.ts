@@ -69,6 +69,8 @@ const mocks = vi.hoisted(() => {
 });
 
 vi.mock('electron', () => ({
+  app:           { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false },
+  safeStorage:   { isEncryptionAvailable: () => false },
   shell:         { openExternal: mocks.openExternal },
   BrowserWindow: vi.fn(),
 }));
@@ -78,7 +80,12 @@ vi.mock('@pkg/main/containedAuthWindow', () => ({
   },
 }));
 vi.mock('@pkg/utils/firstRunTraceSink', () => ({
-  firstRunTrace: vi.fn(),
+  firstRunTrace:           vi.fn(),
+  initFirstRunTraceEvents: vi.fn(),
+  firstRunTraceSink:       {
+    register: vi.fn(),
+    resolve:  () => ({ trace: vi.fn(), listenForUiEvents: vi.fn() }),
+  },
 }));
 vi.mock('../../../services/OAuthCallbackServer', () => ({
   OAuthCallbackPortInUseError: mocks.OAuthCallbackPortInUseError,
@@ -253,11 +260,15 @@ describe('Birch Paid Ads Catalog, OAuth 2.1 PKCE+DCR, and Revocation', () => {
     };
 
     const service = new OAuthService();
-    const firstTokens = await service.startFlow('birch', 'birch', 'ignored-stale-arg', '', 'org-alpha');
-    const secondTokens = await service.startFlow('birch', 'birch', 'ignored-stale-arg', '', 'org-alpha');
+    try {
+      const firstTokens = await service.startFlow('birch', 'birch', 'ignored-stale-arg', '', 'org-alpha');
+      const secondTokens = await service.startFlow('birch', 'birch', 'ignored-stale-arg', '', 'org-alpha');
 
-    expect(firstTokens.oauth_client_id).toBe('fresh-dcr-client-1');
-    expect(secondTokens.oauth_client_id).toBe('fresh-dcr-client-2');
+      expect(firstTokens.oauth_client_id).toBe('fresh-dcr-client-1');
+      expect(secondTokens.oauth_client_id).toBe('fresh-dcr-client-2');
+    } finally {
+      service.shutdown();
+    }
 
     const registerCalls = mocks.state.brokerRequests.filter(r => r.operation === 'oauth.register');
     const exchangeCalls = mocks.state.brokerRequests.filter(r => r.operation === 'oauth.exchange');
@@ -344,17 +355,21 @@ describe('Birch Paid Ads Catalog, OAuth 2.1 PKCE+DCR, and Revocation', () => {
     };
 
     const service = new OAuthService();
-    const flowPromise = service.startFlow('birch', 'birch', '', '', 'org-cancel');
+    try {
+      const flowPromise = service.startFlow('birch', 'birch', '', '', 'org-cancel');
 
-    // Wait until the browser authorize URL is opened, then cancel the active flow.
-    await vi.waitFor(() => {
-      expect(mocks.openExternal).toHaveBeenCalledOnce();
-    });
-    expect(service.cancelFlow('birch')).toBe(true);
+      // Wait until the browser authorize URL is opened, then cancel the active flow.
+      await vi.waitFor(() => {
+        expect(mocks.openExternal).toHaveBeenCalledOnce();
+      });
+      expect(service.cancelFlow('birch')).toBe(true);
 
-    await expect(flowPromise).rejects.toThrow(/cancel/i);
-    expect(mocks.state.brokerRequests.some(r => r.operation === 'oauth.exchange')).toBe(false);
-    expect(service.cancelFlow('birch')).toBe(false);
+      await expect(flowPromise).rejects.toThrow(/cancel/i);
+      expect(mocks.state.brokerRequests.some(r => r.operation === 'oauth.exchange')).toBe(false);
+      expect(service.cancelFlow('birch')).toBe(false);
+    } finally {
+      service.shutdown();
+    }
   });
 
   // Story: Disconnecting a Birch account in Vault mode revokes tokens using catalog fallback, passes client_id, and tears down only that account's MCP session

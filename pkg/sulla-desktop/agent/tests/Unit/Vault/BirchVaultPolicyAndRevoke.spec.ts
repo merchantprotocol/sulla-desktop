@@ -85,8 +85,9 @@ class SyntheticBirchVaultHost {
         policy:         policy as Record<string, unknown>,
         plaintext,
       });
-      this.itemsByRef.set(String(integrationRef), { row, plaintext });
-      this.itemsById.set(String(itemId), { row, plaintext });
+      const entry = { row, plaintext };
+      this.itemsByRef.set(String(integrationRef), entry);
+      this.itemsById.set(String(itemId), entry);
       return { rowCount: 1, rows: [row] };
     },
     findBrokerCredential: async([_userId, itemId, integrationRef]: unknown[]) => {
@@ -194,13 +195,16 @@ class SyntheticBirchVaultHost {
       revision:           1,
       integration_ref:    integrationRef,
     } as unknown as ItemRow;
-    this.itemsByRef.set(integrationRef, { row, plaintext });
-    this.itemsById.set(itemId, { row, plaintext });
+    const entry = { row, plaintext };
+    this.itemsByRef.set(integrationRef, entry);
+    this.itemsById.set(itemId, entry);
   }
 
   getStoredProperties(integrationRef: string): Record<string, string> {
     const entry = this.itemsByRef.get(integrationRef);
-    return { ...(entry?.plaintext.integration?.properties ?? {}) };
+    if (!entry) return {};
+    const parsed = JSON.parse((entry.row.ciphertext as { plaintext: string }).plaintext) as VaultItemPlaintext;
+    return { ...(parsed.integration?.properties ?? {}) };
   }
 
   requireKeys() {

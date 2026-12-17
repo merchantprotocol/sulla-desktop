@@ -94,7 +94,7 @@ describe('Birch Streamable HTTP Parser and Secret Sanitizer', () => {
         encoder.encode('data: "id":42,"result":{"label":"Launch '),
         emojiBytes.subarray(0, 2),
         emojiBytes.subarray(2),
-        encoder.encode('"}\n\n'),
+        encoder.encode('"}}\n\n'),
         // Trailing unread chunk that should never keep the socket open once id 42 arrives.
         'data: {"jsonrpc":"2.0","method":"notifications/tail"}\n\n',
       ],

@@ -5,6 +5,13 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
+vi.mock('electron', () => ({
+  app:           { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false },
+  safeStorage:   { isEncryptionAvailable: () => false },
+  shell:         { openExternal: vi.fn(async() => undefined) },
+  BrowserWindow: vi.fn(),
+}));
+
 import {
   BirchAccountResolver,
   BirchAuthError,
