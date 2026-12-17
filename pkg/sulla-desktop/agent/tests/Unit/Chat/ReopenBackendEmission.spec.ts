@@ -107,7 +107,7 @@ describe('decision cards delivered after a reopen carry the time the decision wa
           delivered_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL DEFAULT now()
         );
       `);
-      const insert = async(id: string, decisionCreatedAt: number | null, outboxCreatedAt: number) => {
+      const insert = async(id: string, decisionCreatedAt: unknown, outboxCreatedAt: number) => {
         await pg.query('INSERT INTO human_decisions (id, record) VALUES ($1, $2::jsonb)', [id, JSON.stringify(decisionCreatedAt === null ? {} : { createdAt: decisionCreatedAt })]);
         await pg.query(
           `INSERT INTO decision_chat_cards (decision_id, channel, thread_id, kind, card, created_at)
@@ -115,12 +115,19 @@ describe('decision cards delivered after a reopen carry the time the decision wa
       };
       await insert('with-decision-time', T0 + 2000, REOPEN);
       await insert('without-decision-time', null, T0 + 3000);
+      await insert('with-zero-decision-time', 0, T0 + 4000);
+      await insert('with-negative-decision-time', -500, T0 + 5000);
+      await insert('with-string-decision-time', 'not-a-number', T0 + 6000);
       const outbox = new DecisionChatCardOutboxRepository({ query: async<T>(sql: string, params?: unknown[]) => (await pg.query(sql, params as any[])).rows as T[] });
 
       const cards = await outbox.undelivered('chat-1');
 
       expect(Object.fromEntries(cards.map(card => [card.decisionId, card.createdAt]))).toEqual({
-        'with-decision-time': T0 + 2000, 'without-decision-time': T0 + 3000,
+        'with-decision-time': T0 + 2000,
+        'without-decision-time': T0 + 3000,
+        'with-zero-decision-time': T0 + 4000,
+        'with-negative-decision-time': T0 + 5000,
+        'with-string-decision-time': T0 + 6000,
       });
     } finally {
       await pg.close();

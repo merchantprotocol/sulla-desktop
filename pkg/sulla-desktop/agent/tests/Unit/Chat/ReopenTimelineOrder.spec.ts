@@ -16,6 +16,7 @@ import { ApprovalTranscriptProjector } from '@pkg/pages/chat/services/ApprovalTr
 import { InlineBrowserCardExpansionState, InlineBrowserTranscriptProjection } from '@pkg/pages/chat/services/browser/InlineBrowserTranscriptProjection';
 import { asMessageId } from '@pkg/pages/chat/types/chat';
 import { ChatPaneReferenceHydrator } from '@pkg/shared/chatPaneReference';
+import { LiveThreadStateMerge } from '@pkg/shared/LiveThreadStateMerge';
 import { MessageTimestampPolicy } from '@pkg/shared/MessageTimestampPolicy';
 
 const T0 = 1_765_000_000_000; // the original conversation
@@ -167,6 +168,118 @@ describe('reopening a chat keeps its timeline (CanonicalThreadReconciler)', () =
     expect(ids([...result.prefixed, ...result.filteredCurrent])).toEqual(['o1', 'decision-question-q0', 'o3', 'u1', 's1']);
     expect(result.replacedTailIds.map(String)).toEqual(['ws_tool_q0']);
     expect(times(result.filteredCurrent)).toEqual([at(0), at(1)]);
+  });
+
+  // Story: Jonathon's already-resolved approval and question cards never revert to pending when a reopened tab replays stale pending copies
+  // Asked: 2026-12-15 8:56 PM PT · Source: CHAT-REOPEN-ORDER-BRIEF.md (R4, Break-it; PR #4094 Must-Fix 1)
+  // Catches: stale pending or missing-state live cards (same id or legacy ws_tool_* id) overwriting resolved durable cards or marking them dirty
+  it('keeps resolved approval and question cards over stale pending live copies without marking them dirty', () => {
+    const canonical = [
+      user('u1', at(0)),
+      { id: asMessageId('decision-approval-a1'), kind: 'tool_approval', approvalId: 'a1', createdAt: at(1), decision: 'approved', reason: 'ok', resolvedAt: at(2), text: 'Run it?' } as any,
+      { id: asMessageId('decision-approval-a2'), kind: 'tool_approval', approvalId: 'a2', createdAt: at(2), decision: 'denied', text: 'Delete it?' } as any,
+      { id: asMessageId('decision-approval-a3'), kind: 'tool_approval', approvalId: 'a3', createdAt: at(3), decision: 'timed_out', text: 'Timeout?' } as any,
+      { id: asMessageId('decision-question-q1'), kind: 'tool_question', questionId: 'q1', createdAt: at(4), status: 'answered', answers: [{ question: 'Pick?', selected: ['A'] }], resolvedAt: at(5), text: 'Pick?' } as any,
+      { id: asMessageId('decision-question-q2'), kind: 'tool_question', questionId: 'q2', createdAt: at(5), status: 'timed_out', text: 'Expired?' } as any,
+      { id: asMessageId('decision-approval-a4'), kind: 'tool_approval', approvalId: 'a4', createdAt: at(6), decision: 'pending', text: 'Newly resolved?' } as any,
+    ];
+    const live = [
+      user('u1', at(0)),
+      { id: asMessageId('ws_tool_a1'), kind: 'tool_approval', approvalId: 'a1', createdAt: REOPEN, decision: 'pending', text: 'Run it?' } as any,
+      { id: asMessageId('decision-approval-a2'), kind: 'tool_approval', approvalId: 'a2', createdAt: REOPEN, text: 'Delete it?' } as any,
+      { id: asMessageId('ws_tool_a3'), kind: 'tool_approval', approvalId: 'a3', createdAt: REOPEN, decision: 'pending', text: 'Timeout?' } as any,
+      { id: asMessageId('ws_tool_q1'), kind: 'tool_question', questionId: 'q1', createdAt: REOPEN, status: 'pending', text: 'Pick?' } as any,
+      { id: asMessageId('decision-question-q2'), kind: 'tool_question', questionId: 'q2', createdAt: REOPEN, text: 'Expired?' } as any,
+      { id: asMessageId('decision-approval-a4'), kind: 'tool_approval', approvalId: 'a4', createdAt: at(6), decision: 'approved', resolvedAt: at(7), text: 'Newly resolved?' } as any,
+    ];
+
+    const result = reconciler.reconcileMessages({ canonical, live });
+
+    expect(ids(result.merged)).toEqual([
+      'u1', 'decision-approval-a1', 'decision-approval-a2', 'decision-approval-a3',
+      'decision-question-q1', 'decision-question-q2', 'decision-approval-a4',
+    ]);
+    expect(result.merged[1]).toMatchObject({ decision: 'approved', reason: 'ok', resolvedAt: at(2), createdAt: at(1) });
+    expect(result.merged[2]).toMatchObject({ decision: 'denied', createdAt: at(2) });
+    expect(result.merged[3]).toMatchObject({ decision: 'timed_out', createdAt: at(3) });
+    expect(result.merged[4]).toMatchObject({ status: 'answered', answers: [{ question: 'Pick?', selected: ['A'] }], resolvedAt: at(5), createdAt: at(4) });
+    expect(result.merged[5]).toMatchObject({ status: 'timed_out', createdAt: at(5) });
+    expect(result.merged[6]).toMatchObject({ decision: 'approved', resolvedAt: at(7), createdAt: at(6) });
+    expect(ids(result.dirtyToUpsert)).toEqual(['decision-approval-a4']);
+    expect(result.idsToDiscardFromDirty.map(String)).toEqual(expect.arrayContaining(['ws_tool_a1', 'ws_tool_a3', 'ws_tool_q1']));
+  });
+
+  // Story: Stale pending decision cards left in a local outbox or live cache never win over resolved cards during merge or outbox replay
+  // Asked: 2026-12-15 8:56 PM PT · Source: CHAT-REOPEN-ORDER-BRIEF.md (R4, Break-it; PR #4094 Must-Fix 1)
+  // Catches: MessageLogicalIdentity disposition tie-breaking letting a pending card beat a resolved one in LiveThreadStateMerge, deduplicateMessages, or reconcileOutbox
+  it('prefers resolved decision cards over pending copies across LiveThreadStateMerge, deduplicateMessages and reconcileOutbox', () => {
+    const resolvedApproval = { id: asMessageId('decision-approval-a1'), kind: 'tool_approval', approvalId: 'a1', createdAt: at(1), decision: 'approved', text: 'Run?' } as any;
+    const pendingApproval = { id: asMessageId('ws_tool_a1'), kind: 'tool_approval', toolApproval: { approvalId: 'a1', decision: 'pending' }, createdAt: REOPEN, text: 'Run?' } as any;
+    const resolvedQuestion = { id: asMessageId('decision-question-q1'), kind: 'tool_question', toolQuestion: { questionId: 'q1', status: 'answered' }, createdAt: at(2), text: 'Which?' } as any;
+    const pendingQuestion = { id: asMessageId('ws_tool_q1'), kind: 'tool_question', questionId: 'q1', createdAt: REOPEN, status: 'pending', text: 'Which?' } as any;
+
+    const merged = new LiveThreadStateMerge().list([resolvedApproval, resolvedQuestion], [pendingApproval, pendingQuestion]);
+    expect(ids(merged)).toEqual(['decision-approval-a1', 'decision-question-q1']);
+    expect(merged[0]).toMatchObject({ decision: 'approved', createdAt: at(1) });
+    expect((merged[1] as any).toolQuestion?.status).toBe('answered');
+
+    const deduped = reconciler.deduplicateMessages([resolvedApproval, pendingApproval, resolvedQuestion, pendingQuestion]);
+    expect(ids(deduped)).toEqual(['decision-approval-a1', 'decision-question-q1']);
+    expect(deduped[0]).toMatchObject({ decision: 'approved' });
+    expect((deduped[1] as any).toolQuestion?.status).toBe('answered');
+
+    const outbox = reconciler.reconcileOutbox(
+      ['ws_tool_a1', 'ws_tool_q1'],
+      [pendingApproval, pendingQuestion],
+      [resolvedApproval, resolvedQuestion],
+    );
+    expect(outbox.dirtyToUpsert).toEqual([]);
+    expect(outbox.staleOutboxIds).toEqual(['ws_tool_a1', 'ws_tool_q1']);
+  });
+
+  // Story: Jonathon sends a message on a long paged chat before restore completes and a backend reply arrives in Postgres first; his message is not dropped
+  // Asked: 2026-12-15 8:56 PM PT · Source: CHAT-REOPEN-ORDER-BRIEF.md (R5, Break-it paged cold restore; PR #4094 Must-Fix 3)
+  // Catches: isExcludedPrePage or LiveThreadStateMerge dropping a dirty post-mount send because it precedes the first matched canonical row in live[]
+  it('preserves a dirty post-mount send on a paged thread when a backend reply lands first while still dropping pre-page items', () => {
+    const olderInPage = user('u-page-start', at(10));
+    const dirtySend = user('u-dirty-send', at(15));
+    const backendReply = reply('s-backend-reply', at(20));
+    const genuinePrePage = user('u-pre-page', at(5));
+
+    const result = reconciler.reconcileMessages({
+      canonical: [olderInPage, backendReply],
+      live: [genuinePrePage, dirtySend, backendReply],
+      page: { hasMore: true, cursor: 'older' },
+      existingDirtyIds: ['u-dirty-send', 'u-pre-page'],
+    });
+
+    expect(ids(result.merged)).toEqual(['u-page-start', 'u-dirty-send', 's-backend-reply']);
+    expect(ids(result.dirtyToUpsert)).toEqual(['u-dirty-send']);
+    expect(result.idsToDiscardFromDirty.map(String)).toContain('u-pre-page');
+
+    // When the oldest canonical row has no valid timestamp, protectedLiveIds still protects the dirty send.
+    const timelessCanonical = user('u-timeless', 0);
+    const timelessBackendReply = reply('s-timeless-reply', 0);
+    const timelessDirty = user('u-dirty-timeless', 0);
+    const noBoundary = reconciler.reconcileMessages({
+      canonical: [timelessCanonical, timelessBackendReply],
+      live: [timelessDirty, timelessBackendReply],
+      page: { hasMore: true, cursor: 'older' },
+      existingDirtyIds: ['u-dirty-timeless'],
+    });
+    expect(ids(noBoundary.merged)).toContain('u-dirty-timeless');
+    expect(ids(noBoundary.dirtyToUpsert)).toContain('u-dirty-timeless');
+
+    // Direct LiveThreadStateMerge boundary check: protectedLiveIds preserves dirty items when oldestCreatedAt is absent,
+    // while unprotected pre-page live items before the first matched canonical row are still excluded.
+    const directMerge = new LiveThreadStateMerge().list(
+      [timelessCanonical, timelessBackendReply],
+      [user('u-unprotected-old', 0), timelessDirty, timelessBackendReply],
+      undefined,
+      { hasMore: true, oldestCreatedAt: undefined, protectedLiveIds: new Set(['u-dirty-timeless']) },
+    );
+    expect(ids(directMerge)).toContain('u-dirty-timeless');
+    expect(ids(directMerge)).not.toContain('u-unprotected-old');
   });
 });
 

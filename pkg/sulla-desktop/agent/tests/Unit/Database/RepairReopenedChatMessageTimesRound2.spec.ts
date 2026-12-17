@@ -110,6 +110,27 @@ describe('migration 0201: repair reopened chat message times (passes 1-5)', () =
       for (const snap of Object.values(rows)) expect(snap.updatedAt).toBe('2026-01-02 03:04:05+00');
     }
   });
+
+  // Story: Legacy rows stored with zero or negative sentinel payload timestamps are repaired from their valid created_at column idempotently
+  // Asked: 2026-12-16 7:27 PM PT · Source: CHAT-REOPEN-ORDER-BRIEF.md (Break-it legacy repair; PR #4094 Gap 5)
+  // Catches: Pass 5 leaving payload.createdAt <= 0 or thinking/streaming payload.startedAt <= 0 unfixed, or mutating on a second migration run
+  it('repairs zero and negative sentinel payload createdAt and startedAt from created_at idempotently', async() => {
+    await conversation('c-zero');
+    await row('c-zero', 'zero-user', { position: 0, col: m(1), payload: { createdAt: 0 } });
+    await row('c-zero', 'neg-user', { position: 1, col: m(2), payload: { createdAt: -500 } });
+    await row('c-zero', 'zero-think', { kind: 'thinking', position: 2, col: m(3), payload: { createdAt: 0, startedAt: 0 } });
+    await row('c-zero', 'neg-stream', { kind: 'streaming', position: 3, col: m(4), payload: { createdAt: m(4), startedAt: -100 } });
+
+    await up(db as any);
+    const afterFirst = await snapshot('c-zero');
+    expect(afterFirst['zero-user']).toMatchObject({ created: m(1), payload: m(1), updatedAt: UNTOUCHED_UPDATED_AT });
+    expect(afterFirst['neg-user']).toMatchObject({ created: m(2), payload: m(2), updatedAt: UNTOUCHED_UPDATED_AT });
+    expect(afterFirst['zero-think']).toMatchObject({ created: m(3), payload: m(3), started: m(3), updatedAt: UNTOUCHED_UPDATED_AT });
+    expect(afterFirst['neg-stream']).toMatchObject({ created: m(4), payload: m(4), started: m(4), updatedAt: UNTOUCHED_UPDATED_AT });
+
+    await up(db as any);
+    expect(await snapshot('c-zero')).toEqual(afterFirst);
+  });
 });
 
 // Story: A card that the old bug dumped at the bottom of the chat goes back between the right messages
