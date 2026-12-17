@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { LiveDescendantWaitCounter } from './LiveDescendantWaitCounter';
 import { ReturnedTaskSettlement } from './ReturnedTaskSettlement';
 import { agentJobProvider } from '../app/Providers/AgentJobServiceProvider';
 import { deliverJobCompletion, returnedJobResult } from '../tools/agents/jobDelivery';
@@ -43,6 +44,7 @@ export class AgentJobLifecycleService {
     private readonly resumeTask: (jobId: string, taskIndex: number) => Promise<unknown>,
     private readonly settleReturn: (jobId: string, taskIndex: number) => Promise<boolean> = () => Promise.resolve(false),
     private readonly settleDelay: SettleRetryDelay = new TimerSettleRetryDelay(),
+    private readonly resolveWaitingChildren: (jobId: string, taskIndex: number) => Promise<number> = () => Promise.resolve(0),
   ) {}
 
   openChildren(threadId: string): Promise<number> {
@@ -183,7 +185,7 @@ export class AgentJobLifecycleService {
 
   /** Re-park only if the woken turn ended without completing the job (still 'running'). */
   async endWakeTurn(jobId: string, taskIndex: number): Promise<void> {
-    await this.parkTask(jobId, taskIndex, 0);
+    await this.parkWithWaitingCount(jobId, taskIndex);
   }
 
   /**
@@ -195,10 +197,15 @@ export class AgentJobLifecycleService {
   async endDormantWakeTurn(jobId: string, taskIndex: number): Promise<void> {
     try {
       if (await this.settleWithRetry(jobId, taskIndex)) return;
-      await this.parkTask(jobId, taskIndex, 0);
+      await this.parkWithWaitingCount(jobId, taskIndex);
     } finally {
       this.dormantWakeTurns.delete(`${ jobId }#${ taskIndex }`);
     }
+  }
+
+  private async parkWithWaitingCount(jobId: string, taskIndex: number): Promise<void> {
+    const waitingOnChildren = await this.resolveWaitingChildren(jobId, taskIndex);
+    await this.parkTask(jobId, taskIndex, waitingOnChildren);
   }
 
   /**
@@ -237,9 +244,20 @@ export const returnedTaskSettlement: ReturnedTaskSettlement = new ReturnedTaskSe
   hasLiveRunner:        (threadId: string): boolean => agentJobLifecycle.hasLiveWaiter(threadId) || agentJobLifecycle.isRunnerOwned(threadId),
 });
 
+const liveDescendantCounter = new LiveDescendantWaitCounter(
+  () => agentJobProvider.states?.refreshLive?.() ?? Promise.resolve([]),
+  jobId => agentJobProvider.states?.hasPendingTerminalWrite?.(jobId) ?? false,
+);
+
 export const agentJobLifecycle: AgentJobLifecycleService = new AgentJobLifecycleService(
   agentJobProvider.jobs,
   parkJobTask,
   resumeParkedJob,
   (jobId: string, taskIndex: number): Promise<boolean> => returnedTaskSettlement.settle(jobId, taskIndex),
+  undefined,
+  async(jobId: string, taskIndex: number): Promise<number> => {
+    const job = await getJob(jobId);
+    const threadId = job?.tasks[taskIndex]?.threadId;
+    return threadId ? liveDescendantCounter.countForThread(threadId) : 0;
+  },
 );
