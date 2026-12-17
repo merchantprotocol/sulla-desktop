@@ -50,7 +50,8 @@ export class AgentCompletionRecoveryService extends Service {
   /**
    * Registers the authoritative synchronous owner check used only by recovery
    * when ordinary replay is blocked by a stale in-memory claim. It must include
-   * live executions, handoffs, and queued admission; absent evidence fails closed.
+   * live executions, handoffs, queued admission and runner-owned threads
+   * (running, parking, parked or resuming); absent evidence fails closed.
    */
   registerRecoveryOwnershipGuard(guard: CompletionRecoveryOwnershipGuard): void {
     this.recoveryOwnershipGuard = guard;
@@ -142,6 +143,10 @@ export class AgentCompletionRecoveryService extends Service {
           ? `[re-delivery: first delivered at ${new Date(task.completionFirstDeliveredAt).toISOString()}] [job state: ${job.status}]\n\n${result.output}`
           : undefined,
       };
+      // One identity everywhere: a result already consumed, backing off, or
+      // rerouted into another thread's inbox (orphaned from a failed manager)
+      // is never replayed again from the durable record.
+      if (this.inbox.isSettledOrQueuedElsewhere(completion, channel, threadId)) continue;
       const inserted = this.inbox.replay(channel, threadId, completion, false);
       if (!inserted && this.recoveryOwnershipGuard) {
         this.inbox.replayExpiredClaim(

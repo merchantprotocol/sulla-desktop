@@ -9,6 +9,7 @@ import { installWorkerRoute } from './WorkerModelRouting';
 import { resolveLaunchModelPrecedence } from '../languagemodels/modelPrecedence';
 import { agentJobProvider } from '../app/Providers/AgentJobServiceProvider';
 import { failJob } from '../tools/agents/jobRegistry';
+import { agentJobLifecycle } from './AgentJobLifecycleService';
 
 import type { AgentJob, AgentJobTask } from '../tools/agents/jobRegistry';
 import type { AgentJobFailureOutcome } from '../app/Services/AgentJobService';
@@ -18,6 +19,9 @@ export interface ParkedAgentIdentity { job: AgentJob; task: AgentJobTask; taskIn
 export interface TerminalDelegatedTaskIdentity { jobId: string; taskIndex: number; status: string; returned: boolean; }
 export interface RuntimeWakeRecoveryClaim { jobId: string; taskIndex: number; generation: number; threadId: string }
 export interface ParkedJobReader { findByTaskThread(threadId: string): Promise<AgentJob | undefined>; }
+/** Whether a live in-process spawn_agent runner owns a thread's turns (AgentJobLifecycleService). */
+export interface RunnerOwnership { isRunnerOwned(threadId: string): boolean; }
+export interface HiddenDelegatedTaskIdentity { jobId: string; taskIndex: number; agentId: string; }
 export interface AgentDefinitionReader { findBySlug(slug: string): Promise<{ enabled?: boolean; status?: string; model_choice?: import('../languagemodels/modelRoutingTypes').AgentModelChoice | null } | null>; }
 
 /**
@@ -42,6 +46,7 @@ export class ParkedAgentRehydrator {
     private readonly fail: (jobId: string, error: string, taskIndex?: number) => Promise<AgentJobFailureOutcome>,
     private readonly notifyFailure: (job: AgentJob, error: string, taskIndex?: number) => void,
     private readonly taskStatusPolicy = new AgentJobTaskStatusPolicy(),
+    private readonly runners: RunnerOwnership = { isRunnerOwned: () => false },
   ) {
     this.identityRestorer = new DelegatedTaskIdentityRestorer(jobs, taskStatusPolicy);
   }
@@ -107,7 +112,33 @@ export class ParkedAgentRehydrator {
     return { job, task, taskIndex, agentId, modelPrecedence };
   }
 
-  apply(state: any, identity: ParkedAgentIdentity): void {
+  /**
+   * A hidden delegated task that is mid-run (queued/running, not returned, job
+   * not terminal). Such a thread belongs to its runner (or to a restart/decision
+   * recovery turn); resolve() deliberately returns null for it, so a caller
+   * must not treat "no parked identity" as "ordinary chat" and start a turn
+   * as some other agent on it.
+   */
+  async runningHiddenTask(threadId: string): Promise<HiddenDelegatedTaskIdentity | undefined> {
+    const job = await this.jobs.findByTaskThread(threadId);
+    if (!job || ['stopped', 'failed', 'completed', 'done', 'returned', 'cancelled'].includes(String(job.status))) return undefined;
+    const taskIndex = job.tasks.findIndex(task => task.threadId === threadId);
+    const task = job.tasks[taskIndex];
+    if (!task || task.returnedAt !== undefined || (task.visibility ?? job.visibility) === 'tab') return undefined;
+    if (!['queued', 'running'].includes(String(task.status))) return undefined;
+    // After a restart resolve() rehydrates a running task itself (restartResumeCount).
+    if (Number(job.restartResumeCount) > 0) return undefined;
+    return { jobId: job.jobId, taskIndex, agentId: String(task.agentId || job.parentAgentId || '').trim() };
+  }
+
+  /**
+   * Restores the durable task identity onto a dormant thread's state. Returns
+   * false and changes nothing when a live runner owns the thread: that state is
+   * the runner's (it controls delegatedRunActive, its route and its persona),
+   * and the caller must route its input into the runner instead.
+   */
+  apply(state: any, identity: ParkedAgentIdentity): boolean {
+    if (identity.task.threadId && this.runners.isRunnerOwned(identity.task.threadId)) return false;
     const precedence = identity.modelPrecedence;
     installWorkerRoute(state, precedence.workerModelRoute, { jobId: identity.job.jobId, taskIndex: identity.taskIndex, generation: identity.task.generation });
     // The graph is recreated with the saved persona, but the restored state can
@@ -140,6 +171,7 @@ export class ParkedAgentRehydrator {
       ...(identity.task.effort !== undefined ? { effort: identity.task.effort } : {}),
       ...(identity.task.runLocation ? { runLocation: identity.task.runLocation } : {}),
     };
+    return true;
   }
 }
 
@@ -153,4 +185,7 @@ export const parkedAgentRehydrator = new ParkedAgentRehydrator(
       ? { jobId: job.jobId, taskIndex: -1, results: [], failureReason: error }
       : { jobId: job.jobId, taskIndex, results: [], notice: `[sub-agent task ${ taskIndex } of job ${ job.jobId } failed to resume] ${ error }\n\nThis task is marked failed; sibling tasks retain their own status.` }));
   },
+  new AgentJobTaskStatusPolicy(),
+  // Lazy: the lifecycle singleton is only read when apply() runs, never at import.
+  { isRunnerOwned: threadId => agentJobLifecycle.isRunnerOwned(threadId) },
 );
