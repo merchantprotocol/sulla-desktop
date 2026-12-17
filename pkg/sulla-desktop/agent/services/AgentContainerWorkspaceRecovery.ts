@@ -137,6 +137,40 @@ export class AgentContainerWorkspaceRecovery {
     return retained;
   }
 
+  /**
+   * Removes every RUNNING container that matches this task identity. Only the
+   * task's live owner (the spawn_agent runner resuming after a park) may call
+   * this: a matching container that is still running while the owner was
+   * parked is a stray duplicate copy (for example a dormant wake turn that
+   * raced the park). It is force-removed, not stopped, so the stray turn's own
+   * later close finds nothing to stop and can never take down the owner's
+   * resumed container. Exited (retained) containers are left untouched so the
+   * owner can resume its own checkout. Returns the removed container names.
+   */
+  async evictRunningDuplicates(identity: RetainedAgentContainerIdentity): Promise<string[]> {
+    const removed: string[] = [];
+    for (const entry of await this.runtime.list('com.sulla.workload=agent')) {
+      const listedId = entry.ID ?? entry.Id;
+      if (!listedId) continue;
+      let details: any;
+      try {
+        details = await this.runtime.inspect(listedId);
+      } catch (error) {
+        if (/no such (container|object)|not found/i.test(String(error))) continue;
+        throw error;
+      }
+      if (!this.matchesIdentity(details?.Config?.Labels ?? {}, identity)) continue;
+      const running = details?.State?.Running === true || details?.State?.Status === 'running' || details?.State?.Restarting === true;
+      if (!running) continue;
+      const name = details.Name?.replace(/^\//, '') ?? entry.Names ?? listedId;
+      this.log.warn(`[AgentContainer] DUPLICATE AGENT COPY: job ${ identity.jobId } task ${ identity.taskIndex } thread ${ identity.threadId } `
+        + `has a second running container ${ name } while its owner resumes; force-removing the stray copy so exactly one copy survives`);
+      await this.runtime.remove(details.Id ?? listedId, true);
+      removed.push(name);
+    }
+    return removed;
+  }
+
   private matchesIdentity(labels: Record<string, string>, identity: RetainedAgentContainerIdentity): boolean {
     return labels['com.sulla.workload'] === 'agent' && labels['com.sulla.launch-kind'] === identity.launchKind &&
       labels['com.sulla.job-id'] === identity.jobId && labels['com.sulla.task-index'] === String(identity.taskIndex) &&

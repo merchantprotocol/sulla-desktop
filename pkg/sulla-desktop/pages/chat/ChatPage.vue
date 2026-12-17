@@ -353,22 +353,45 @@ const restore = restoreId
     linkTab: id => { if (props.tabId) persister.setTabThread(props.tabId, id) },
   })
   : null;
-if (restore) void restore.run().finally(() => restorePendingOutbox(restore.id));
+const restorePromise: Promise<void> = restore
+  ? restore.run().finally(() => restorePendingOutbox(restore.id))
+  : Promise.resolve();
+let resolveCanonicalMerge: (() => void) | undefined;
+const canonicalMergePromise: Promise<void> = cachedHistoryId
+  ? new Promise<void>(resolve => { resolveCanonicalMerge = resolve; })
+  : Promise.resolve();
+const awaitCanonicalRestoreReady = async(): Promise<void> => {
+  await Promise.all([restorePromise, canonicalMergePromise]);
+};
+let unmounted = false;
+onBeforeUnmount(() => {
+  unmounted = true;
+  resolveCanonicalMerge?.();
+});
 // Closing the tab or quitting mid-restore saves the live state instead of losing it.
 const flushRestore = (): void => restore?.flush();
 onMounted(() => window.addEventListener('beforeunload', flushRestore));
 onMounted(() => {
   if (cachedHistoryId) {
     const id = cachedHistoryId;
-    void mergeCanonicalHistoryFromDatabase(id).finally(() => restorePendingOutbox(id));
+    void mergeCanonicalHistoryFromDatabase(id)
+      .finally(() => restorePendingOutbox(id))
+      .finally(() => resolveCanonicalMerge?.());
   }
 });
 onMounted(async() => {
-  const threadId = controller.thread.value.backendThreadId;
+  // Wait for canonical DB restore/merge before checking backend run state so cached
+  // `running` tools aren't prematurely marked interrupted before DB `'ok'` arrives,
+  // and cache-miss restores run once `backendThreadId` is populated from the DB.
+  await awaitCanonicalRestoreReady();
+  if (unmounted) return;
+  const threadId = controller.thread.value.backendThreadId || adapter.backendThreadId;
   if (!threadId) return;
+  const expectedThreadId = controller.thread.value.id;
   try {
     const settlementCutoff = Date.now();
     const running = await ipcRenderer.invoke('chat:run-state', 'sulla-desktop', threadId);
+    if (unmounted || controller.thread.value.id !== expectedThreadId) return;
     if (running === false) {
       // This IPC asks the backend for the authoritative state of this thread;
       // local graphRunning alone starts false on every renderer load.
@@ -489,6 +512,7 @@ const adapter = new PersonaAdapter(controller, {
   supportSessionId:    props.supportSessionId,
   supportToolNames:    props.supportToolNames,
   supportSendBlocked:  props.supportSendBlocked,
+  awaitRestoreReady:   awaitCanonicalRestoreReady,
 });
 watch(() => [props.supportSessionId, props.supportToolNames, props.supportSendBlocked] as const, ([sessionId, names, blocked]) => {
   adapter.setSupportSessionContext(sessionId, names || [], blocked);

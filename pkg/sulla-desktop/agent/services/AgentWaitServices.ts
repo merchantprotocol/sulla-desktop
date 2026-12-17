@@ -35,9 +35,10 @@ export class AgentWaitServiceProvider {
       AgentTaskParkingService.parkedJob(current, wait))), this.scheduler);
   }
 
-  async cancel(jobId: string, taskIndex: number): Promise<boolean> {
-    const cancelled = await this.repository.cancel(jobId, taskIndex);
-    this.scheduler.cancel(jobId, taskIndex);
+  /** Cancels the task's wait; with waitId, only that wait (a newer wait for the task is left scheduled). */
+  async cancel(jobId: string, taskIndex: number, waitId?: string): Promise<boolean> {
+    const cancelled = await this.repository.cancel(jobId, taskIndex, waitId);
+    if (cancelled || !waitId) this.scheduler.cancel(jobId, taskIndex);
     return cancelled;
   }
 }

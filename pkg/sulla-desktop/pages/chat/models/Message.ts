@@ -41,6 +41,11 @@ export type MessageKind =
   | 'inline_file_reference'
   | 'pane_reference';  // "Showing in pane" chip (an agent showed something in the chat pane)
 
+export interface MessageMetadata extends RemoteA2aMessageMetadata {
+  inputProducerId?: string;
+  sendId?:          string;
+}
+
 export interface MessageBase {
   readonly id:        MessageId;
   readonly kind:      MessageKind;
@@ -54,8 +59,8 @@ export interface MessageBase {
   /** For pinning/bookmarking */
   agentReporting?: 'brief' | 'standard';
   pinned?:            boolean;
-  /** Backend provenance for inbound remote A2A cards; remote text stays in metadata. */
-  metadata?:          RemoteA2aMessageMetadata;
+  /** Backend provenance for inbound remote A2A cards and input correlation; remote text stays in metadata. */
+  metadata?:          MessageMetadata;
   /** The agent and model that were running when this block arrived (work blocks only). */
   by?:                { agent?: string; model?: string; modelStatus?: import('../../../shared/agentState/AgentModelStatus').AgentModelStatusValue };
 }
