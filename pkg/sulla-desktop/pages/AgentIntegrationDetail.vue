@@ -736,7 +736,7 @@
                       Make active
                     </button>
                     <button
-                      v-if="(integration.authType === 'oauth' || integration.oauth) && account.connected"
+                      v-if="supportsOAuthRevoke && account.connected"
                       type="button"
                       :disabled="accountBusy"
                       class="rounded-md border border-[var(--status-error)] px-2.5 py-1 text-xs text-[var(--status-error)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-50"
@@ -1166,6 +1166,15 @@ const visibleProperties = computed(() => integration.value?.properties?.filter(p
 
 /** Only accounts that are connected */
 const connectedAccounts = computed(() => accounts.value.filter(a => a.connected));
+
+const REVOCABLE_OAUTH_PROVIDER_IDS = new Set(['birch', 'google', 'cloudflare', 'grok', 'intuit']);
+const supportsOAuthRevoke = computed(() => {
+  const current = integration.value;
+  if (!current) return false;
+  if (current.id === 'claude-code' || current.sullaManagedOAuth) return false;
+  if (!(current.authType === 'oauth' || current.oauth)) return false;
+  return Boolean(current.oauthProviderId && REVOCABLE_OAUTH_PROVIDER_IDS.has(current.oauthProviderId));
+});
 
 // ── Claude Code usage hook ────────────────────────────────────────────
 //
@@ -1619,6 +1628,7 @@ const validateForm = (): boolean => {
 };
 
 const OAUTH_ACCOUNT_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
+const MULTI_ORG_OAUTH_INTEGRATION_IDS = new Set(['birch']);
 
 const resolveOAuthTargetAccount = (
   integrationId: string,
@@ -1626,7 +1636,7 @@ const resolveOAuthTargetAccount = (
   rawLabel: string,
   existingAccounts: IntegrationAccount[],
 ): { accountId: string; label: string } => {
-  const existingIds = new Set(existingAccounts.map(account => account.account_id.toLowerCase()));
+  const existingById = new Map(existingAccounts.map(account => [account.account_id.toLowerCase(), account]));
   const trimmedLabel = rawLabel.trim().slice(0, 120);
   const safePrefix = integrationId
     .toLowerCase()
@@ -1637,10 +1647,10 @@ const resolveOAuthTargetAccount = (
 
   const deduplicate = (base: string): string => {
     const normalizedBase = OAUTH_ACCOUNT_ID_PATTERN.test(base) ? base.slice(0, 128) : safePrefix;
-    if (!existingIds.has(normalizedBase.toLowerCase())) return normalizedBase;
+    if (!existingById.has(normalizedBase.toLowerCase())) return normalizedBase;
     const stem = normalizedBase.slice(0, 118);
     let suffix = 2;
-    while (existingIds.has(`${ stem }-${ suffix }`.toLowerCase())) {
+    while (existingById.has(`${ stem }-${ suffix }`.toLowerCase())) {
       suffix += 1;
     }
     return `${ stem }-${ suffix }`;
@@ -1653,21 +1663,24 @@ const resolveOAuthTargetAccount = (
       .replace(/^[^a-z0-9]+/, '')
       .replace(/-+$/, '')
       .slice(0, 120);
+    const candidateId = slug && OAUTH_ACCOUNT_ID_PATTERN.test(slug) ? slug : safePrefix;
+    const existingMatch = existingById.get(candidateId.toLowerCase());
     return {
-      accountId: deduplicate(slug && OAUTH_ACCOUNT_ID_PATTERN.test(slug) ? slug : safePrefix),
+      accountId: existingMatch && !existingMatch.connected ? existingMatch.account_id : deduplicate(candidateId),
       label:     trimmedLabel,
     };
   }
 
-  if (!existingIds.has('oauth')) {
+  const oauthAccount = existingById.get('oauth');
+  if (!oauthAccount || !oauthAccount.connected || !MULTI_ORG_OAUTH_INTEGRATION_IDS.has(integrationId)) {
     return {
       accountId: 'oauth',
-      label:     `${ integrationName } OAuth`,
+      label:     oauthAccount?.label || `${ integrationName } OAuth`,
     };
   }
 
   let suffix = 2;
-  while (existingIds.has(`${ safePrefix }-${ suffix }`.toLowerCase())) {
+  while (existingById.has(`${ safePrefix }-${ suffix }`.toLowerCase())) {
     suffix += 1;
   }
   return {

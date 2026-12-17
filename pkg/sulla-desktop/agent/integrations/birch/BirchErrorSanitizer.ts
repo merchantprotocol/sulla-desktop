@@ -78,11 +78,11 @@ export class BirchErrorSanitizer {
   private static readonly MAX_RETRY_AFTER_LENGTH = 64;
   private static readonly TRUNCATION_SUFFIX = '... [truncated]';
 
-  private static readonly SENSITIVE_KEY_PATTERN = /^(?:authorization|proxy-authorization|access_token|refresh_token|client_secret|id_token|oauth_token|cookie|set-cookie|x-api-key)$/i;
+  private static readonly SENSITIVE_KEY_PATTERN = /^(?:authorization|proxy-authorization|access_token|refresh_token|registration_access_token|code_verifier|client_secret|id_token|oauth_token|cookie|set-cookie|x-api-key)$/i;
 
-  private static readonly JSON_SECRET_PATTERN = /("(?:access_token|refresh_token|client_secret|id_token|oauth_token|authorization|proxy-authorization|cookie|set-cookie|x-api-key)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)(")/gi;
-  private static readonly HEADER_OR_COLON_SECRET_PATTERN = /(\b(?:authorization|proxy-authorization|access_token|refresh_token|client_secret|id_token|oauth_token|cookie|set-cookie|x-api-key)\s*:\s*)([^\r\n,;}\]]+)/gi;
-  private static readonly QUERY_OR_FORM_SECRET_PATTERN = /(\b(?:access_token|refresh_token|client_secret|id_token|oauth_token|authorization)\s*=\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s&;,}"'\r\n]+)/gi;
+  private static readonly JSON_SECRET_PATTERN = /("(?:access_token|refresh_token|registration_access_token|code_verifier|client_secret|id_token|oauth_token|authorization|proxy-authorization|cookie|set-cookie|x-api-key)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)(")/gi;
+  private static readonly HEADER_OR_COLON_SECRET_PATTERN = /(\b(?:authorization|proxy-authorization|access_token|refresh_token|registration_access_token|code_verifier|client_secret|id_token|oauth_token|cookie|set-cookie|x-api-key)\s*:\s*)([^\r\n,;}\]]+)/gi;
+  private static readonly QUERY_OR_FORM_SECRET_PATTERN = /(\b(?:access_token|refresh_token|registration_access_token|code_verifier|client_secret|id_token|oauth_token|authorization)\s*=\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s&;,}"'\r\n]+)/gi;
   private static readonly AUTH_SCHEME_PATTERN = /\b(Bearer|Basic)(?:\s+|%20)([^\s"',;}\]\r\n]+)/gi;
   private static readonly JWT_PATTERN = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]*)?/g;
 

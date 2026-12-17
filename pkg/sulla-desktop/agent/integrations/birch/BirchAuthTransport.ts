@@ -165,6 +165,8 @@ export class BirchAuthTransport {
 
     if (
       parsed.protocol !== 'https:' ||
+      parsed.username !== '' ||
+      parsed.password !== '' ||
       parsed.hostname !== BirchAuthTransport.BIRCH_MCP_HOST ||
       parsed.port !== '' ||
       parsed.pathname !== '/mcp' ||
