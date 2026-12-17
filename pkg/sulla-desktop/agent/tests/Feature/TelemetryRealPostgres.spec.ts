@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import { up as createTelemetryIndexes } from '@pkg/agent/database/migrations/0202_agent_transcript_telemetry_indexes';
+import { up as createTelemetryIndexes } from '@pkg/agent/database/migrations/0203_agent_transcript_telemetry_indexes';
 import { SessionCostRepository } from '@pkg/agent/database/models/SessionCostRepository';
 import { SessionTelemetryRepository } from '@pkg/agent/database/models/SessionTelemetryRepository';
 import { TelemetryScopeRepository } from '@pkg/agent/database/models/TelemetryScopeRepository';
@@ -31,7 +31,7 @@ function collectPlanIndexNames(node: unknown, out: Set<string>): void {
   }
 }
 
-dbDescribe('Session telemetry real-Postgres migration 0202 EXPLAIN & repositories (T1, T2, T5, T8, T9, T11)', () => {
+dbDescribe('Session telemetry real-Postgres migration 0203 EXPLAIN & repositories (T1, T2, T5, T8, T9, T11)', () => {
   const database = new TestDatabase();
   const walletGuard = new TelemetryWalletGuard();
   const walletPattern = walletGuard.originPatternSource();
@@ -50,10 +50,10 @@ dbDescribe('Session telemetry real-Postgres migration 0202 EXPLAIN & repositorie
 
   afterAll(async() => database.dispose());
 
-  // Story: Migration 0202 builds valid partial B-tree indexes that Postgres chooses for cli_event usage and tool-call queries so large job trees stay fast
+  // Story: Migration 0203 builds valid partial B-tree indexes that Postgres chooses for cli_event usage and tool-call queries so large job trees stay fast
   // Asked: 2026-12-16 · Source: TELEMETRY-SUMMARY-COST-BRIEF.md / ACCEPTANCE-telemetry-summary-cost.md (T11)
   // Why real Postgres is required: partial B-tree index creation (CONCURRENTLY) and planner index selection (EXPLAIN) can only be verified against real Postgres
-  // Catches: invalid/missing migration 0202 indexes or query predicate mismatch preventing index use
+  // Catches: invalid/missing migration 0203 indexes or query predicate mismatch preventing index use
   it('registers valid idx_agent_transcript_cli_usage and idx_agent_transcript_cli_tools indexes and selects them in EXPLAIN', async() => {
     // Re-running migration up() must be safely idempotent
     await createTelemetryIndexes({
