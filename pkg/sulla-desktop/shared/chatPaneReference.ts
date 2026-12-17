@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { ChatPaneItem } from './chatPane';
+import { MessageTimestampPolicy } from './MessageTimestampPolicy';
 
 /** Main → chat renderer: a "Showing in pane" chip for the chat that owns the pane. */
 export const CHAT_PANE_REFERENCE_CHANNEL = 'chat-pane:reference';
@@ -70,20 +71,53 @@ export class ChatPaneChipTitlePolicy {
  * load-time hydration (`parse`) share one filter.
  */
 export class ChatPaneReferenceFactory {
-  constructor(private readonly titles = new ChatPaneChipTitlePolicy()) {}
+  constructor(
+    private readonly titles = new ChatPaneChipTitlePolicy(),
+    private readonly timestamps = new MessageTimestampPolicy(),
+  ) {}
 
   messageId(threadId: string, toolCallId: string): string {
     return `pane-ref:${ threadId }:${ toolCallId }`;
   }
 
   create(input: CreateChatPaneReference): ChatPaneReferenceRecord {
+    const createdAt = this.timestamps.isValidTimestamp(input.createdAt) ? input.createdAt : Date.now();
+    return this.buildRecord(input, createdAt);
+  }
+
+  /**
+   * Untrusted input (IPC payload, stored row) → a clean record, or null.
+   * Never defaults historical rows lacking `createdAt` to reopen-time `Date.now()`:
+   * uses `fallbackCreatedAt` when finite positive, otherwise preserves `0` sentinel.
+   */
+  parse(value: unknown, fallbackCreatedAt?: number): ChatPaneReferenceRecord | null {
+    if (!value || typeof value !== 'object') return null;
+    const raw = value as Partial<ChatPaneReferenceRecord>;
+    if (raw.kind !== 'pane_reference') return null;
+    try {
+      const createdAt = this.timestamps.isValidTimestamp(raw.createdAt)
+        ? raw.createdAt
+        : (this.timestamps.isValidTimestamp(fallbackCreatedAt) ? fallbackCreatedAt : 0);
+      const record = this.buildRecord({
+        threadId:   raw.threadId as string,
+        toolCallId: raw.toolCallId as string,
+        item:       raw.item as ChatPaneItem,
+        status:     raw.status as ChatPaneReferenceStatus,
+        createdAt,
+      }, createdAt);
+      return raw.id === record.id ? record : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private buildRecord(input: CreateChatPaneReference, createdAt: number): ChatPaneReferenceRecord {
     const threadId = this.id(input.threadId);
     const toolCallId = this.id(input.toolCallId);
     if (!threadId || !toolCallId) throw new Error('A pane reference needs a thread and a tool call.');
     if (input.status !== 'shown' && input.status !== 'recorded_not_visible') throw new Error('A pane reference needs a delivery status.');
     const item = this.item(input.item);
     if (!item) throw new Error('A pane reference needs a valid pane item.');
-    const createdAt = Number.isFinite(input.createdAt) ? input.createdAt : Date.now();
     return {
       id:     this.messageId(threadId, toolCallId),
       kind:   'pane_reference',
@@ -94,25 +128,6 @@ export class ChatPaneReferenceFactory {
       label:  this.label(item),
       status: input.status,
     };
-  }
-
-  /** Untrusted input (IPC payload, stored row) → a clean record, or null. */
-  parse(value: unknown): ChatPaneReferenceRecord | null {
-    if (!value || typeof value !== 'object') return null;
-    const raw = value as Partial<ChatPaneReferenceRecord>;
-    if (raw.kind !== 'pane_reference') return null;
-    try {
-      const record = this.create({
-        threadId:   raw.threadId as string,
-        toolCallId: raw.toolCallId as string,
-        item:       raw.item as ChatPaneItem,
-        status:     raw.status as ChatPaneReferenceStatus,
-        createdAt:  typeof raw.createdAt === 'number' ? raw.createdAt : Number.NaN,
-      });
-      return raw.id === record.id ? record : null;
-    } catch {
-      return null;
-    }
   }
 
   private item(value: unknown): ChatPaneItem | null {
@@ -184,19 +199,20 @@ export class ChatPaneReferenceHydrator {
   constructor(private readonly references = new ChatPaneReferenceFactory()) {}
 
   /** A clean chip for a stored `pane_reference` message, or null if it does not parse. */
-  chip(value: unknown): ChatPaneReferenceRecord | null {
-    return this.references.parse(value);
+  chip(value: unknown, fallbackCreatedAt?: number): ChatPaneReferenceRecord | null {
+    return this.references.parse(value, fallbackCreatedAt);
   }
 
   /** Every non-chip message unchanged; every chip rebuilt clean or dropped. */
-  messages<T>(messages: readonly T[]): T[] {
+  messages<T>(messages: readonly T[], fallbackCreatedAt?: (message: T, index: number) => number | undefined): T[] {
     const out: T[] = [];
-    for (const message of messages) {
+    for (let index = 0; index < messages.length; index++) {
+      const message = messages[index];
       if (!this.isChip(message)) {
         out.push(message);
         continue;
       }
-      const chip = this.chip(message);
+      const chip = this.chip(message, fallbackCreatedAt?.(message, index));
       if (chip) out.push(chip as unknown as T);
     }
     return out;

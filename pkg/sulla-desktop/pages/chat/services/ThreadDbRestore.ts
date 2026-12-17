@@ -3,22 +3,27 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { RestoredThreadMerger } from '../models/RestoredThreadMerger';
+import { MessageEqualityComparator } from '@pkg/shared/MessageEqualityComparator';
+import { MessageLogicalIdentity } from '@pkg/shared/MessageLogicalIdentity';
+
+import { CanonicalThreadReconciler } from '../models/CanonicalThreadReconciler';
 import type { InjectionKey } from 'vue';
 import type { ChatController, ThreadHistoryPage, ThreadSaveDelta } from '../controller/ChatController';
+import type { Message } from '../models/Message';
 import type { ThreadState } from '../models/Thread';
 import type { MessageId, ThreadId } from '../types/chat';
 import type { ReleasedThreadSave, RestoringThreadPersister } from './RestoringThreadPersister';
 
 export type RestoringChat = Pick<ChatController,
-  'thread' | 'serializeCacheTail' | 'persistThread' | 'flushPersistence' | 'adoptMissingThread' | 'removalsBeforeMerge'>;
+  'thread' | 'serializeCacheTail' | 'persistThread' | 'flushPersistence' | 'adoptMissingThread' | 'removalsBeforeMerge'> &
+  Partial<Pick<ChatController, 'discardUnreconciledDirtyMessages' | 'hasPendingDirtyChanges'>>;
 
 export interface ThreadDbRestoreOptions {
   id: ThreadId;
   chat: RestoringChat;
   holder: RestoringThreadPersister;
   store: {
-    loadPageAsync(id: ThreadId): Promise<{ state: ThreadState | null; page: ThreadHistoryPage } | null>;
+    loadPageAsync(id: ThreadId, opts?: { preferDatabase?: boolean }): Promise<{ state: ThreadState | null; page: ThreadHistoryPage } | null>;
     saveDelta(delta: ThreadSaveDelta, acknowledge: () => void): void;
   };
   adopt: (state: ThreadState, page: ThreadHistoryPage) => void;
@@ -49,8 +54,13 @@ export class ThreadDbRestore implements PendingThreadRestore {
   private readonly whenSettled: Promise<boolean>;
   private release!: (holdsThread: boolean) => void;
   private detached: { live: ThreadState; removed: ReadonlySet<MessageId> } | null = null;
+  private readonly initialMessageIds: ReadonlySet<string>;
+  private readonly identity = new MessageLogicalIdentity();
+  private readonly comparator = new MessageEqualityComparator();
+  private readonly reconciler = new CanonicalThreadReconciler(this.identity, undefined, this.comparator);
 
   constructor(private readonly opts: ThreadDbRestoreOptions) {
+    this.initialMessageIds = new Set(opts.chat.thread.value.messages.map(message => String(message.id)));
     opts.holder.hold(opts.id);
     this.whenSettled = new Promise(resolve => { this.release = resolve; });
   }
@@ -75,7 +85,11 @@ export class ThreadDbRestore implements PendingThreadRestore {
     this.release(false);
   }
 
-  /** Release held writes, then dispatch them immediately so beforeunload does not strand the delta. */
+  /**
+   * Release held writes on mid-restore close or unload. Discards ONLY unreconciled
+   * pre-restore/cached entries while preserving genuinely new post-mount mutations
+   * (e.g. RemoteUnsentMessages.hold() or post-mount human sends/setting edits).
+   */
   flush(): void {
     if (this.isSettled) return;
     this.settle();
@@ -86,18 +100,32 @@ export class ThreadDbRestore implements PendingThreadRestore {
       return;
     }
     if (this.opts.chat.thread.value.id === this.opts.id) {
-      this.opts.chat.persistThread();
-      this.opts.chat.flushPersistence();
+      if (this.initialMessageIds.size > 0) {
+        this.opts.chat.discardUnreconciledDirtyMessages?.(this.initialMessageIds);
+      }
+      const hasDirty = this.opts.chat.hasPendingDirtyChanges?.() ?? false;
+      const hasSettingsPatch = Object.keys(this.opts.chat.serializeCacheTail().settingsPatch ?? {}).length > 0;
+      const hasPostMountHeld = this.hasPostMountHeldChanges(held);
+      if (hasDirty || hasSettingsPatch || hasPostMountHeld) {
+        this.opts.chat.persistThread();
+        this.opts.chat.flushPersistence();
+      } else {
+        held?.acknowledge();
+      }
       return;
     }
-    if (held) this.saveHeld(held);
+    if (held) {
+      const filtered = this.filterPostMountHeld(held);
+      if (filtered) this.saveHeld(filtered);
+      else held.acknowledge();
+    }
   }
 
   private async read(): Promise<Outcome> {
     const attempts = this.opts.attempts ?? ThreadDbRestore.ATTEMPTS;
     for (let attempt = 0; attempt < attempts && !this.isSettled; attempt++) {
       try {
-        const page = await this.opts.store.loadPageAsync(this.opts.id);
+        const page = await this.opts.store.loadPageAsync(this.opts.id, { preferDatabase: true });
         return page?.state ? { kind: 'found', state: page.state, page: page.page } : { kind: 'missing' };
       } catch (error) {
         console.error(`[ThreadDbRestore] history page read failed (attempt ${ attempt + 1 })`);
@@ -115,14 +143,29 @@ export class ThreadDbRestore implements PendingThreadRestore {
     const { chat } = this.opts;
     if (chat.thread.value.id !== this.opts.id) return;
     try {
-      if (outcome.kind === 'found') this.opts.adopt(outcome.state, outcome.page);
-      else if (outcome.kind === 'missing') {
+      if (outcome.kind === 'found') {
+        const reconciliation = this.reconciler.reconcileMessages({
+          canonical: outcome.state.thread.messages,
+          live: chat.thread.value.messages,
+          removedBeforeMerge: new Set([...chat.removalsBeforeMerge()].map(String)),
+          page: outcome.page,
+          isRemote: Boolean(outcome.state.thread.remote ?? chat.thread.value.remote),
+          existingDirtyIds: held?.delta.messages.map(message => String(message.id)),
+        });
+        this.opts.adopt(outcome.state, outcome.page);
+        if (reconciliation.idsToDiscardFromDirty.length > 0) {
+          chat.discardUnreconciledDirtyMessages?.(new Set(reconciliation.idsToDiscardFromDirty.map(String)));
+        }
+        if (held && reconciliation.dirtyToUpsert.length === 0 && !(chat.hasPendingDirtyChanges?.() ?? false)) {
+          held.acknowledge();
+        }
+      } else if (outcome.kind === 'missing') {
         const reportMissing = !held && !this.hasContent(chat.serializeCacheTail());
         chat.adoptMissingThread();
         if (reportMissing) this.opts.onMissing?.();
       }
     } finally {
-      // The controller still owns the unacknowledged ids and will resend them after the merge.
+      // Any remaining unacknowledged dirty rows will be sent by persistThread below.
     }
     this.opts.linkTab(this.opts.id);
     if (outcome.kind === 'found' || held || this.hasContent(chat.serializeCacheTail())) chat.persistThread();
@@ -143,12 +186,31 @@ export class ThreadDbRestore implements PendingThreadRestore {
       removed: this.opts.chat.removalsBeforeMerge(),
     };
     if (!held && !this.hasContent(live)) return;
-    const merged = outcome.kind === 'found'
-      ? new RestoredThreadMerger(removed).state(outcome.state, live)
-      : live;
-    // A found DB page already contains the durable history. Only held dirty
-    // deltas are new; copying its whole cache tail would resend unchanged rows.
-    const messages = held?.delta.messages ?? (outcome.kind === 'found' ? [] : live.thread.messages);
+
+    let merged: ThreadState = live;
+    let messages: Message[];
+    if (outcome.kind === 'found') {
+      const reconciled = this.reconciler.reconcileState(outcome.state, live, {
+        removedBeforeMerge: new Set([...removed].map(String)),
+        page: outcome.page,
+        isRemote: Boolean(outcome.state.thread.remote ?? live.thread.remote),
+        existingDirtyIds: held?.delta.messages.map(message => String(message.id)),
+      });
+      merged = reconciled.state;
+      // Map held.delta.messages through merged.thread.messages (reconciled timestamps/ids);
+      // never send raw un-reconciled held rows.
+      messages = this.reconcileHeldMessages(
+        held?.delta.messages,
+        merged.thread.messages,
+        outcome.state.thread.messages,
+      );
+    } else {
+      const rawMessages = held?.delta.messages ?? live.thread.messages;
+      messages = this.initialMessageIds.size > 0 && outcome.kind === 'unavailable'
+        ? rawMessages.filter(message => !this.initialMessageIds.has(String(message.id)))
+        : [...rawMessages];
+    }
+
     const removedMessageIds = new Set<string>([
       ...(held?.delta.removedMessageIds ?? []),
       ...[...removed].map(String),
@@ -170,6 +232,75 @@ export class ThreadDbRestore implements PendingThreadRestore {
       thread: { ...live.thread, messages: live.thread.messages.slice(-60) },
     };
     this.opts.store.saveDelta({ state, cacheState, messages, removedMessageIds: [...removedMessageIds] }, () => held?.acknowledge());
+  }
+
+  private reconcileHeldMessages(
+    heldMessages: readonly Message[] | undefined,
+    mergedMessages: readonly Message[],
+    canonicalMessages: readonly Message[],
+  ): Message[] {
+    if (!heldMessages?.length) return [];
+
+    const mergedById = new Map<string, Message>();
+    for (const message of mergedMessages) mergedById.set(String(message.id), message);
+    const mergedByLogical = this.identity.latestByKey(mergedMessages);
+
+    const canonicalById = new Map<string, Message>();
+    for (const message of canonicalMessages) canonicalById.set(String(message.id), message);
+    const canonicalByLogical = this.identity.latestByKey(canonicalMessages);
+
+    const out: Message[] = [];
+    const seenIds = new Set<string>();
+    for (const heldMessage of heldMessages) {
+      const resolved = this.lookupMessage(heldMessage, mergedById, mergedByLogical);
+      if (!resolved) continue;
+      const resolvedId = String(resolved.id);
+      if (seenIds.has(resolvedId)) continue;
+
+      const durable = this.lookupMessage(resolved, canonicalById, canonicalByLogical);
+      if (durable && this.comparator.sameMessage(resolved, durable)) continue;
+
+      seenIds.add(resolvedId);
+      out.push(resolved);
+    }
+    return out;
+  }
+
+  private lookupMessage(
+    message: Message,
+    byId: ReadonlyMap<string, Message>,
+    byLogical: ReadonlyMap<string, Message>,
+  ): Message | undefined {
+    const logical = this.identity.resolve(message);
+    if (logical) {
+      const matched = byLogical.get(logical.key);
+      if (matched) return matched;
+      const legacy = byId.get(String(message.id));
+      if (legacy && !this.identity.resolve(legacy)) return legacy;
+      return undefined;
+    }
+    return byId.get(String(message.id));
+  }
+
+  private hasPostMountHeldChanges(held: ReleasedThreadSave | null): boolean {
+    if (!held) return false;
+    if (held.delta.removedMessageIds.length > 0) return true;
+    if (Object.keys(held.delta.state.settingsPatch ?? {}).length > 0) return true;
+    return held.delta.messages.some(message => !this.initialMessageIds.has(String(message.id)));
+  }
+
+  private filterPostMountHeld(held: ReleasedThreadSave): ReleasedThreadSave | null {
+    const messages = this.initialMessageIds.size > 0
+      ? held.delta.messages.filter(message => !this.initialMessageIds.has(String(message.id)))
+      : [...held.delta.messages];
+    const hasSettingsPatch = Object.keys(held.delta.state.settingsPatch ?? {}).length > 0;
+    if (messages.length === 0 && held.delta.removedMessageIds.length === 0 && !hasSettingsPatch) {
+      return null;
+    }
+    return {
+      delta: { ...held.delta, messages },
+      acknowledge: held.acknowledge,
+    };
   }
 
   private hasContent(state: ThreadState): boolean {
