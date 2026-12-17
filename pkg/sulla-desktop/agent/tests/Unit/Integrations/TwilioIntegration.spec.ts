@@ -1,0 +1,622 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+import { existsSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+
+import { describe, expect, it, vi } from 'vitest';
+import yaml from 'yaml';
+
+import { nativeSlackIntegration } from '../../../integrations/native/communication';
+import { nativeIntegrations } from '../../../integrations/native/index';
+import { TwilioClient, type TwilioCaller } from '../../../integrations/twilio/TwilioClient';
+import { TWILIO_DEADLINE_MS } from '../../../integrations/twilio/TwilioEndpoints';
+import { TwilioError } from '../../../integrations/twilio/TwilioError';
+import { twilioToolManifests } from '../../../tools/twilio/manifests';
+import { TwilioWorker } from '../../../tools/twilio/TwilioWorker';
+import { toolDecisionPort } from '../../../tools/toolDecisionPort';
+import { LocalVaultBrokerClient, VaultBrokerError } from '../../../../vault-broker';
+
+import type {
+  BrokerExecuteRequest,
+  BrokerExecuteResponse,
+  BrokerIntegrationMetadataResponse,
+} from '../../../../../../services/sulla-vault/src/contracts';
+import type { ToolExecutionContext } from '../../../tools/executionContext';
+
+const ALPHA_SID = 'AC11111111111111111111111111111111';
+const ALPHA_KEY_SID = `${ 'SK' }${ '1'.repeat(32) }`;
+const ALPHA_FROM = '+15551110001';
+
+const BETA_SID = 'AC22222222222222222222222222222222';
+const BETA_FROM = '+15552220002';
+
+const NO_FROM_SID = 'AC33333333333333333333333333333333';
+const SUBACCOUNT_SID = 'AC44444444444444444444444444444444';
+const PHONE_SID = 'PN55555555555555555555555555555555';
+const CALL_SID = 'CA66666666666666666666666666666666';
+const MSG_SID = 'SM77777777777777777777777777777777';
+const APP_SID = 'AP88888888888888888888888888888888';
+const MSG_SVC_SID = 'MG99999999999999999999999999999999';
+
+const TRUSTED_CONTEXT: ToolExecutionContext = {
+  sub: '01234567-89ab-4000-a000-0123456789ab',
+  agent_id: 'synthetic-agent',
+  pod_id: 'synthetic-pod',
+  exp: Number.MAX_SAFE_INTEGER,
+  thread_id: 'synthetic-thread',
+  request_id: 'synthetic-request',
+  jti: 'synthetic-jti',
+  job_id: 'synthetic-job',
+  scopes: ['twilio/*'],
+  credential_scope: { integration_id: 'twilio' },
+} as ToolExecutionContext;
+
+const EXPECTED_27_TOOLS = [
+  // Account Management (8)
+  'twilio_get_config',
+  'twilio_get_account',
+  'twilio_get_balance',
+  'twilio_list_subaccounts',
+  'twilio_create_subaccount',
+  'twilio_update_subaccount',
+  'twilio_list_usage',
+  'twilio_list_alerts',
+  // Phone Numbers (6)
+  'twilio_list_numbers',
+  'twilio_get_number',
+  'twilio_search_available_numbers',
+  'twilio_buy_number',
+  'twilio_update_number',
+  'twilio_release_number',
+  // Voice (5)
+  'twilio_make_call',
+  'twilio_list_calls',
+  'twilio_get_call',
+  'twilio_update_call',
+  'twilio_list_recordings',
+  // Messaging (3)
+  'twilio_send_message',
+  'twilio_list_messages',
+  'twilio_get_message',
+  // TwiML & Messaging Services (4)
+  'twilio_list_twiml_apps',
+  'twilio_create_twiml_app',
+  'twilio_update_twiml_app',
+  'twilio_list_messaging_services',
+  // Raw Escape Hatch (1)
+  'twilio_raw_request',
+] as const;
+
+const CONFIRM_SUPPORTED_TOOLS = new Set([
+  'twilio_buy_number',
+  'twilio_release_number',
+  'twilio_update_subaccount',
+  'twilio_update_number',
+  'twilio_raw_request',
+]);
+
+function defaultMetadataResponse(accountFilter?: string): BrokerIntegrationMetadataResponse {
+  const allAccounts: BrokerIntegrationMetadataResponse['accounts'] = [
+    {
+      accountId: 'alpha',
+      label: 'Alpha Workspace',
+      connected: true,
+      credentialRequired: true,
+      active: true,
+      revision: 1,
+      properties: {
+        account_sid: ALPHA_SID,
+        api_key_sid: ALPHA_KEY_SID,
+        friendly_name: 'Alpha Workspace',
+        default_from_number: ALPHA_FROM,
+        region: 'us1',
+        has_api_key: 'true',
+        has_auth_token: 'false',
+        usable: 'true',
+      },
+    },
+    {
+      accountId: 'beta',
+      label: 'Beta Workspace',
+      connected: true,
+      credentialRequired: true,
+      active: false,
+      revision: 1,
+      properties: {
+        account_sid: BETA_SID,
+        friendly_name: 'Beta Workspace',
+        default_from_number: BETA_FROM,
+        region: 'us1',
+        has_api_key: 'false',
+        has_auth_token: 'true',
+        usable: 'true',
+      },
+    },
+    {
+      accountId: 'nofrom',
+      label: 'No Default Sender',
+      connected: true,
+      credentialRequired: true,
+      active: false,
+      revision: 1,
+      properties: {
+        account_sid: NO_FROM_SID,
+        friendly_name: 'No Default Sender',
+        region: 'us1',
+        has_api_key: 'false',
+        has_auth_token: 'true',
+        usable: 'true',
+      },
+    },
+  ];
+  const accounts = accountFilter ? allAccounts.filter(a => a.accountId === accountFilter) : allAccounts;
+  return {
+    integrationId: 'twilio',
+    activeAccountId: accounts.some(a => a.accountId === 'alpha') ? 'alpha' : undefined,
+    accounts,
+  };
+}
+
+function createClientFixture(options: {
+  metadata?: (accountId?: string) => BrokerIntegrationMetadataResponse;
+  execute?: (request: BrokerExecuteRequest) => BrokerExecuteResponse | Promise<BrokerExecuteResponse>;
+} = {}) {
+  const requests: BrokerExecuteRequest[] = [];
+  const broker = new LocalVaultBrokerClient(
+    'https://127.0.0.1',
+    { serviceId: 'synthetic-desktop', serviceToken: 'synthetic-token' },
+    async() => Response.json({ ok: true }),
+  );
+
+  const metadataSpy = vi.spyOn(broker, 'integrationMetadataForAgent').mockImplementation(
+    async(_context, _integrationId, accountId) => (options.metadata ? options.metadata(accountId) : defaultMetadataResponse(accountId)),
+  );
+
+  const executeSpy = vi.spyOn(broker, 'execute').mockImplementation(async(request) => {
+    requests.push(request);
+    if (options.execute) return options.execute(request);
+    return { status: 200, headers: { 'content-type': 'application/json' }, body: { ok: true, url: request.url, method: request.method } };
+  });
+
+  const client = new TwilioClient({
+    broker,
+    context: async(caller, accountId) => ({
+      ...(caller.execution ?? TRUSTED_CONTEXT),
+      credential_scope: {
+        integration_id: 'twilio',
+        ...(accountId ? { account_id: accountId } : {}),
+      },
+    }),
+  });
+
+  const caller: TwilioCaller = { execution: TRUSTED_CONTEXT };
+  return { client, broker, caller, requests, metadataSpy, executeSpy };
+}
+
+describe('Twilio tool manifests', () => {
+  // Story: All 27 requested Twilio CLI tools are declared as desktop-local, non-relayable manifests with raw 'any' confirm fields where destructive confirmation applies
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criteria 1, 4)
+  // Catches: missing/renamed Twilio tools, leaking Twilio tools off desktop-local placement, or declaring confirm as 'boolean' (which would coerce string "true")
+  it('declares all 27 expected twilio_* tools with desktop-local placement, relayable: false, and raw any confirm fields', () => {
+    const names = twilioToolManifests.map(manifest => manifest.name);
+    expect(names).toEqual([...EXPECTED_27_TOOLS]);
+    expect(new Set(names).size).toBe(27);
+
+    for (const manifest of twilioToolManifests) {
+      expect(manifest.category).toBe('twilio');
+      expect(manifest.executionTarget).toBe('desktop-local');
+      expect(manifest.placements).toEqual(['desktop']);
+      expect(manifest.relayable).toBe(false);
+      expect(manifest.credential).toEqual({ integration: 'twilio' });
+      expect(manifest.deadlineMs).toBe(TWILIO_DEADLINE_MS);
+      expect(manifest.schemaDef.accountId).toMatchObject({ type: 'string', optional: true });
+
+      if (CONFIRM_SUPPORTED_TOOLS.has(manifest.name)) {
+        expect(manifest.schemaDef.confirm, `${ manifest.name } confirm schema`).toMatchObject({
+          type: 'any',
+          optional: true,
+        });
+      } else {
+        expect(manifest.schemaDef.confirm, `${ manifest.name } should not define confirm`).toBeUndefined();
+      }
+    }
+  });
+});
+
+describe('TwilioClient multi-account routing, sender defaults, and confirm safety', () => {
+  // Story: Multi-account Twilio calls route strictly to the requested account's AccountSid and Vault ref, and unknown accounts fail 404 without fallback
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criterion 5, Break-it Charter)
+  // Catches: sending beta calls to alpha's AccountSid, falling back silently when an unknown accountId is requested, or failing to apply subaccountSid override
+  it('isolates alpha vs beta accounts, supports subaccountSid override, and fails 404 on unknown accountId without fallback', async() => {
+    const f = createClientFixture();
+
+    await f.client.named('list_numbers', {}, f.caller);
+    await f.client.named('list_numbers', { accountId: 'beta' }, f.caller);
+    await f.client.named('get_balance', { accountId: 'alpha', subaccountSid: SUBACCOUNT_SID }, f.caller);
+
+    expect(f.requests).toHaveLength(3);
+    expect(f.requests[0]).toMatchObject({
+      operation: 'twilio.api',
+      ref: { integrationId: 'twilio', accountId: 'alpha' },
+      url: `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/IncomingPhoneNumbers.json`,
+      method: 'GET',
+    });
+    expect(f.requests[1]).toMatchObject({
+      ref: { integrationId: 'twilio', accountId: 'beta' },
+      url: `https://api.twilio.com/2010-04-01/Accounts/${ BETA_SID }/IncomingPhoneNumbers.json`,
+      method: 'GET',
+    });
+    expect(f.requests[2]).toMatchObject({
+      ref: { integrationId: 'twilio', accountId: 'alpha' },
+      url: `https://api.twilio.com/2010-04-01/Accounts/${ SUBACCOUNT_SID }/Balance.json`,
+      method: 'GET',
+    });
+
+    // Unknown account fails 404 without silently using alpha.
+    await expect(f.client.named('list_numbers', { accountId: 'missing-account' }, f.caller))
+      .rejects.toMatchObject({ status: 404 });
+    expect(f.requests).toHaveLength(3);
+  });
+
+  // Story: make_call and send_message default From to the account's default_from_number when omitted, honor messagingServiceSid, and reject missing senders with 400
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criterion 5)
+  // Catches: failing outbound calls/messages when default_from_number is configured, overriding MessagingServiceSid with From, or dispatching without any sender
+  it('applies default_from_number for make_call and send_message, respects messagingServiceSid, and returns 400 when sender is missing', async() => {
+    const f = createClientFixture();
+
+    // make_call defaults From from alpha's default_from_number and supports statusCallbackEvent array.
+    await f.client.named('make_call', {
+      to: '+15559990000',
+      twiml: '<Response><Say>Hello</Say></Response>',
+      statusCallbackEvent: ['initiated', 'answered', 'completed'],
+    }, f.caller);
+    expect(f.requests[0]).toMatchObject({
+      method: 'POST',
+      url: `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Calls.json`,
+      body: {
+        To: '+15559990000',
+        From: ALPHA_FROM,
+        Twiml: '<Response><Say>Hello</Say></Response>',
+        StatusCallbackEvent: ['initiated', 'answered', 'completed'],
+      },
+    });
+
+    // send_message defaults From from beta's default_from_number when messagingServiceSid is omitted.
+    await f.client.named('send_message', {
+      accountId: 'beta',
+      to: '+15559990000',
+      body: 'Synthetic SMS',
+      mediaUrl: ['https://example.invalid/a.jpg', 'https://example.invalid/b.jpg'],
+    }, f.caller);
+    expect(f.requests[1]).toMatchObject({
+      method: 'POST',
+      ref: { integrationId: 'twilio', accountId: 'beta' },
+      url: `https://api.twilio.com/2010-04-01/Accounts/${ BETA_SID }/Messages.json`,
+      body: {
+        To: '+15559990000',
+        From: BETA_FROM,
+        Body: 'Synthetic SMS',
+        MediaUrl: ['https://example.invalid/a.jpg', 'https://example.invalid/b.jpg'],
+      },
+    });
+
+    // send_message with messagingServiceSid does NOT inject default From.
+    await f.client.named('send_message', {
+      accountId: 'nofrom',
+      to: '+15559990000',
+      messagingServiceSid: MSG_SVC_SID,
+      body: 'Via messaging service',
+    }, f.caller);
+    expect(f.requests[2].body).toEqual({
+      To: '+15559990000',
+      MessagingServiceSid: MSG_SVC_SID,
+      Body: 'Via messaging service',
+    });
+
+    // Both make_call and send_message reject with 400 when sender and default_from_number are absent.
+    await expect(f.client.named('make_call', {
+      accountId: 'nofrom',
+      to: '+15559990000',
+      url: 'https://example.invalid/twiml',
+    }, f.caller)).rejects.toMatchObject({ status: 400 });
+
+    await expect(f.client.named('send_message', {
+      accountId: 'nofrom',
+      to: '+15559990000',
+      body: 'Missing sender',
+    }, f.caller)).rejects.toMatchObject({ status: 400 });
+
+    expect(f.requests).toHaveLength(3);
+  });
+
+  // Story: list_alerts routes to api.twilio.com Notifications.json (never monitor.twilio.com) and list_messaging_services routes to messaging.twilio.com/v1/Services
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criteria 1, 3, 5)
+  // Catches: routing alerts to blocked monitor.twilio.com host or mis-formatting v2010 filter query params
+  it('routes list_alerts to api.twilio.com Notifications.json and list_messaging_services to messaging.twilio.com/v1/Services', async() => {
+    const f = createClientFixture();
+
+    await f.client.named('list_alerts', {
+      log: 0,
+      messageDateAfter: '2026-12-01',
+      messageDateBefore: '2026-12-17',
+      pageSize: 25,
+    }, f.caller);
+
+    const alertUrl = new URL(f.requests[0].url);
+    expect(alertUrl.origin).toBe('https://api.twilio.com');
+    expect(alertUrl.pathname).toBe(`/2010-04-01/Accounts/${ ALPHA_SID }/Notifications.json`);
+    expect(alertUrl.searchParams.get('Log')).toBe('0');
+    expect(alertUrl.searchParams.get('MessageDate>')).toBe('2026-12-01');
+    expect(alertUrl.searchParams.get('MessageDate<')).toBe('2026-12-17');
+    expect(alertUrl.searchParams.get('PageSize')).toBe('25');
+
+    await f.client.named('list_messaging_services', { pageSize: 10 }, f.caller);
+    expect(f.requests[1].url).toBe('https://messaging.twilio.com/v1/Services?PageSize=10');
+
+    // Subaccount endpoints return the Main API Key / Auth Token hint on upstream 403.
+    const subaccountDenied = createClientFixture({
+      execute: () => ({ status: 403, headers: {}, body: { message: 'Forbidden' } }),
+    });
+    await expect(subaccountDenied.client.named('list_subaccounts', {}, subaccountDenied.caller))
+      .rejects.toMatchObject({
+        status: 403,
+        message: expect.stringContaining('Main API key or auth token'),
+      });
+  });
+
+  // Story: get_config returns only non-secret Twilio account metadata and strips any secret-like properties
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criterion 2)
+  // Catches: exposing api_key_secret or auth_token through get_config output
+  it('returns only non-secret fields from get_config', async() => {
+    const f = createClientFixture({
+      metadata: () => ({
+        integrationId: 'twilio',
+        activeAccountId: 'alpha',
+        accounts: [{
+          accountId: 'alpha',
+          label: 'Alpha Workspace',
+          connected: true,
+          credentialRequired: true,
+          active: true,
+          revision: 2,
+          properties: {
+            account_sid: ALPHA_SID,
+            api_key_sid: ALPHA_KEY_SID,
+            api_key_secret: 'SHOULD_NEVER_BE_MAPPED',
+            auth_token: 'SHOULD_NEVER_BE_MAPPED_TOKEN',
+            friendly_name: 'Alpha Workspace',
+            default_from_number: ALPHA_FROM,
+            region: 'us1',
+            has_api_key: 'true',
+            has_auth_token: 'false',
+            usable: 'true',
+          },
+        }],
+      }),
+    });
+
+    const config = await f.client.named('get_config', {}, f.caller);
+    expect(config).toEqual({
+      activeAccountId: 'alpha',
+      accounts: [{
+        accountId: 'alpha',
+        active: true,
+        connected: true,
+        usable: true,
+        account_sid: ALPHA_SID,
+        api_key_sid: ALPHA_KEY_SID,
+        friendly_name: 'Alpha Workspace',
+        default_from_number: ALPHA_FROM,
+        region: 'us1',
+        auth_mode: 'api_key',
+        has_api_key: true,
+        has_auth_token: false,
+      }],
+    });
+    expect(JSON.stringify(config)).not.toContain('SHOULD_NEVER_BE_MAPPED');
+  });
+
+  // Story: TwilioClient rejects destructive operations unless raw JSON boolean confirm: true is provided
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criterion 4, Break-it Charter)
+  // Catches: sending buy_number, release_number, subaccount close, number transfer, or DELETE raw_request without raw boolean confirm: true
+  it('enforces strict raw-boolean confirm: true in TwilioClient before calling Vault broker', async() => {
+    const f = createClientFixture();
+
+    const cases: Array<{ tool: string; input: Record<string, unknown> }> = [
+      { tool: 'buy_number', input: { phoneNumber: '+15550009999' } },
+      { tool: 'release_number', input: { phoneNumberSid: PHONE_SID } },
+      { tool: 'update_subaccount', input: { subaccountSid: SUBACCOUNT_SID, status: 'closed' } },
+      { tool: 'update_number', input: { phoneNumberSid: PHONE_SID, newAccountSid: SUBACCOUNT_SID } },
+      { tool: 'raw_request', input: { method: 'DELETE', path: `/2010-04-01/Accounts/${ ALPHA_SID }/IncomingPhoneNumbers/${ PHONE_SID }.json` } },
+    ];
+
+    for (const c of cases) {
+      for (const badConfirm of [undefined, false, 'true', 1, {}]) {
+        const input = badConfirm === undefined ? c.input : { ...c.input, confirm: badConfirm };
+        await expect(f.client.named(c.tool, input, f.caller), `${ c.tool } confirm=${ JSON.stringify(badConfirm) }`)
+          .rejects.toMatchObject({ status: 400 });
+      }
+    }
+    expect(f.requests).toHaveLength(0);
+
+    // Raw boolean confirm: true succeeds and forwards confirm: true in request.twilio.
+    for (const c of cases) {
+      await f.client.named(c.tool, { ...c.input, confirm: true }, f.caller);
+    }
+    expect(f.requests).toHaveLength(cases.length);
+    for (const req of f.requests) {
+      expect(req.twilio?.confirm).toBe(true);
+    }
+  });
+});
+
+describe('TwilioWorker dispatch and TwilioError redaction', () => {
+  // Story: TwilioWorker executes all wired Twilio actions through BaseTool validation without coercing string "true" into boolean confirm
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criteria 1, 2, 4)
+  // Catches: BaseTool coercing confirm: "true" into true, dropping caller context/deadline, or returning raw unmapped VaultBrokerError text
+  it('dispatches through BaseTool, preserves raw confirm values against coercion, and maps VaultBrokerError failures', async() => {
+    const f = createClientFixture();
+
+    const makeWorker = (toolName: string) => {
+      const manifest = twilioToolManifests.find(m => m.name === toolName)!;
+      const worker = new TwilioWorker(() => f.client);
+      worker.name = manifest.name;
+      worker.description = manifest.description;
+      worker.schemaDef = manifest.schemaDef;
+      worker.bindTwilioCaller(f.caller);
+      return worker;
+    };
+
+    const savedDecisionPort = toolDecisionPort.resolve();
+    toolDecisionPort.register({
+      request: () => Promise.reject(new Error('unexpected approval request')),
+      requiresApproval: () => Promise.resolve(false),
+    });
+    try {
+      // 1. Successful named tool dispatches across representative categories.
+      const callsResult = await makeWorker('twilio_get_call').call({ callSid: CALL_SID });
+      expect(callsResult.success).toBe(true);
+      expect(f.requests[0].url).toBe(`https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Calls/${ CALL_SID }.json`);
+
+      const msgResult = await makeWorker('twilio_get_message').call({ messageSid: MSG_SID });
+      expect(msgResult.success).toBe(true);
+      expect(f.requests[1].url).toBe(`https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Messages/${ MSG_SID }.json`);
+
+      const appResult = await makeWorker('twilio_update_twiml_app').call({ applicationSid: APP_SID, friendlyName: 'Updated App' });
+      expect(appResult.success).toBe(true);
+      expect(f.requests[2].url).toBe(`https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Applications/${ APP_SID }.json`);
+
+      // 2. String "true" for confirm MUST NOT be coerced by BaseTool into boolean true!
+      const buyCoerced = await makeWorker('twilio_buy_number').call({
+        phoneNumber: '+15550009999',
+        confirm: 'true',
+      });
+      expect(buyCoerced.success).toBe(false);
+      expect(buyCoerced.result).toContain('confirm: true');
+      expect(f.requests).toHaveLength(3);
+
+      // 3. VaultBrokerError 429 and 502 twilio_write_outcome_unknown map cleanly through TwilioWorker.
+      const rateLimited = createClientFixture({
+        execute: () => {
+          throw new VaultBrokerError('rate_limited', 'Rate limit hit', 429, '15');
+        },
+      });
+      const rlWorker = new TwilioWorker(() => rateLimited.client);
+      const rlManifest = twilioToolManifests.find(m => m.name === 'twilio_list_calls')!;
+      rlWorker.name = rlManifest.name;
+      rlWorker.description = rlManifest.description;
+      rlWorker.schemaDef = rlManifest.schemaDef;
+      rlWorker.bindTwilioCaller(rateLimited.caller);
+
+      const rlResponse = await rlWorker.call({});
+      expect(rlResponse.success).toBe(false);
+      expect(rlResponse.result).toContain('rate limiting');
+    } finally {
+      toolDecisionPort.register(savedDecisionPort);
+    }
+  });
+
+  // Story: TwilioError redacts SK-prefixed key SIDs, strips control characters, bounds length, and sanitizes Retry-After
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criteria 2, 6)
+  // Catches: leaking SK key SIDs or control chars into agent-visible error messages or accepting invalid Retry-After values
+  it('redacts SK SIDs and control characters in TwilioError and maps VaultBrokerError statuses safely', () => {
+    const fakeKeySid = `${ 'SK' }${ 'ab'.repeat(16) }`;
+    const sanitized = TwilioError.sanitizeMessage(`Failed using ${ fakeKeySid }\r\nline2 ${ 'z'.repeat(350) }`);
+    expect(sanitized).toContain('[REDACTED]');
+    expect(sanitized).not.toContain(fakeKeySid);
+    expect(sanitized).not.toMatch(/[\r\n]/);
+    expect(sanitized.length).toBeLessThanOrEqual(301);
+
+    expect(TwilioError.safeRetryAfter('12')).toBe('12');
+    expect(TwilioError.safeRetryAfter('0')).toBeUndefined();
+    expect(TwilioError.safeRetryAfter('-5')).toBeUndefined();
+    expect(TwilioError.safeRetryAfter('12\r\nEvil: 1')).toBeUndefined();
+
+    expect(TwilioError.fromFailure(new VaultBrokerError('vault_locked', 'locked', 423))).toMatchObject({ status: 423 });
+    expect(TwilioError.fromFailure(new VaultBrokerError('credential_field_missing', 'missing', 404))).toMatchObject({ status: 404 });
+    expect(TwilioError.fromFailure(new VaultBrokerError('policy_denied', 'denied', 403))).toMatchObject({ status: 403 });
+    expect(TwilioError.fromFailure(new VaultBrokerError('invalid_operation', 'changed', 409))).toMatchObject({ status: 409 });
+    expect(TwilioError.fromFailure(new VaultBrokerError('twilio_write_outcome_unknown', 'write unknown', 502))).toMatchObject({ status: 502 });
+    expect(TwilioError.fromFailure(new VaultBrokerError('invalid_operation', `bad ${ fakeKeySid }`, 400)).message).not.toContain(fakeKeySid);
+  });
+});
+
+describe('Twilio Integrations Settings catalog and integration.yaml manifest', () => {
+  // Story: Sulla Desktop Integrations Settings exposes Twilio with masked secret fields, text region input, and AC/SK/E.164 validation patterns
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criterion 7)
+  // Catches: rendering api_key_secret or auth_token as unmasked text fields, missing twilio.svg icon, or broken Account/API Key/E.164 validation regexes
+  it('registers Twilio in nativeIntegrations with credentials authType, masked password secrets, text region, and valid AC/SK/E.164 patterns', () => {
+    const twilio = nativeSlackIntegration.twilio;
+    expect(twilio).toBeDefined();
+    expect(nativeIntegrations.twilio).toBe(twilio);
+    expect(twilio.id).toBe('twilio');
+    expect(twilio.authType).toBe('credentials');
+    expect(twilio.icon).toBe('twilio.svg');
+    expect(twilio.category).toBe('Communication');
+
+    const prop = (key: string) => twilio.properties?.find(field => field.key === key);
+
+    expect(prop('api_key_secret')).toMatchObject({ type: 'password', required: false });
+    expect(prop('auth_token')).toMatchObject({ type: 'password', required: false });
+    expect(prop('region')).toMatchObject({ type: 'text', required: false });
+    expect(prop('friendly_name')).toMatchObject({ type: 'text', required: false });
+
+    const accountSidPattern = new RegExp(prop('account_sid')!.validation!.pattern!);
+    expect(prop('account_sid')).toMatchObject({ type: 'text', required: true });
+    expect(accountSidPattern.test(ALPHA_SID)).toBe(true);
+    expect(accountSidPattern.test('ACshort')).toBe(false);
+    expect(accountSidPattern.test(ALPHA_KEY_SID)).toBe(false);
+
+    const apiKeySidPattern = new RegExp(prop('api_key_sid')!.validation!.pattern!);
+    expect(prop('api_key_sid')).toMatchObject({ type: 'text', required: false });
+    expect(apiKeySidPattern.test(ALPHA_KEY_SID)).toBe(true);
+    expect(apiKeySidPattern.test('SKshort')).toBe(false);
+    expect(apiKeySidPattern.test(ALPHA_SID)).toBe(false);
+
+    const e164Pattern = new RegExp(prop('default_from_number')!.validation!.pattern!);
+    expect(prop('default_from_number')).toMatchObject({ type: 'text', required: false });
+    expect(e164Pattern.test('+15551234567')).toBe(true);
+    expect(e164Pattern.test('15551234567')).toBe(false);
+    expect(e164Pattern.test('+05551234567')).toBe(false);
+  });
+
+  // Story: resources/integrations/twilio/integration.yaml and twilio.svg provide a valid bundled integration manifest matching the settings catalog
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criterion 7)
+  // Catches: invalid YAML syntax, missing twilio.svg asset, or unmasked secret field types in the bundled integration manifest
+  it('ships a valid resources/integrations/twilio/integration.yaml with masked secrets and twilio.svg asset', () => {
+    const repoRoot = resolve(import.meta.dirname, '../../../../../..');
+    const yamlPath = resolve(repoRoot, 'resources/integrations/twilio/integration.yaml');
+    const svgPath = resolve(repoRoot, 'resources/integrations/twilio/twilio.svg');
+
+    expect(existsSync(yamlPath)).toBe(true);
+    expect(existsSync(svgPath)).toBe(true);
+
+    const parsed = yaml.parse(readFileSync(yamlPath, 'utf8')) as {
+      apiVersion: string;
+      kind: string;
+      id: string;
+      authType: string;
+      icon: string;
+      properties: Array<{ key: string; type: string; required: boolean; validation?: { pattern?: string } }>;
+    };
+
+    expect(parsed.apiVersion).toBe('sulla/v1');
+    expect(parsed.kind).toBe('Integration');
+    expect(parsed.id).toBe('twilio');
+    expect(parsed.authType).toBe('credentials');
+    expect(parsed.icon).toBe('twilio.svg');
+
+    const byKey = new Map(parsed.properties.map(p => [p.key, p]));
+    expect(byKey.get('account_sid')).toMatchObject({ type: 'text', required: true });
+    expect(new RegExp(byKey.get('account_sid')!.validation!.pattern!).test(ALPHA_SID)).toBe(true);
+    expect(byKey.get('api_key_sid')).toMatchObject({ type: 'text', required: false });
+    expect(new RegExp(byKey.get('api_key_sid')!.validation!.pattern!).test(ALPHA_KEY_SID)).toBe(true);
+    expect(byKey.get('api_key_secret')).toMatchObject({ type: 'password', required: false });
+    expect(byKey.get('auth_token')).toMatchObject({ type: 'password', required: false });
+    expect(byKey.get('region')).toMatchObject({ type: 'text', required: false });
+    expect(byKey.get('default_from_number')).toMatchObject({ type: 'text', required: false });
+  });
+});
