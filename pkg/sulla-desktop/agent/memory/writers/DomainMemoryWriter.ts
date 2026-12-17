@@ -523,9 +523,9 @@ export class DomainMemoryWriter {
       const systemPrompt = typeof this.systemPrompt === 'string'
         ? this.systemPrompt
         : await this.systemPrompt.promptFor(this.domain);
-      const tools = Array.isArray(this.tools)
-        ? this.tools
-        : await this.tools.allowedTools();
+      const tools = typeof this.tools === 'object' && this.tools !== null && 'allowedTools' in this.tools
+        ? await this.tools.allowedTools()
+        : this.tools;
       if (run.signal.aborted || this.stopped) {
         throw new Error(`${ DomainMemoryWriter.OWN_ERROR_PREFIX } ${ this.domain } was stopped`);
       }

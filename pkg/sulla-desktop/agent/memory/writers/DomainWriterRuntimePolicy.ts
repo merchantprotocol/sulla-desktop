@@ -15,8 +15,8 @@ import type { WriterLogger } from './DomainWriterContracts';
  * writer runtime never hardcodes provider names, model IDs, or fallback chains.
  */
 export interface ContainerCapableModel extends BaseLanguageModel {
-  supportsContainerTransport?(): boolean;
-  requiredContainerBinary?(): string | null;
+  supportsContainerTransport(): boolean;
+  requiredContainerBinary(): string | null;
 }
 
 /** One candidate from the Subconscious role paired with its instantiated service. */
