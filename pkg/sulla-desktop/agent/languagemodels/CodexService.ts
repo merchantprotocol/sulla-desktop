@@ -24,7 +24,7 @@ import { systemPromptFromMessages } from './cliSystemPromptFile';
 import { AgentAwarenessPolicy } from '../services/AgentAwarenessPolicy';
 import { stageImagePaths, type ImageStager } from './providerImageStaging';
 import { providerSessionStore } from './providerSessionStore';
-import { bindCodexMcpSession, buildCodexMcpOverrides, CODEX_MCP_TOKEN_ENV } from './codexMcpConfig';
+import { bindCodexMcpSession, buildCodexMcpOverrides, CODEX_MCP_SESSION_TTL_MS, CODEX_MCP_TOKEN_ENV } from './codexMcpConfig';
 import { currentAgentContainerRuntime } from '../services/AgentContainerRuntimeRegistry';
 import { agentContainerOwnershipGuard } from '../services/AgentContainerOwnership';
 import { providerBridgeActivity } from '../../vault-broker/ProviderBridgeActivity';
@@ -862,12 +862,19 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     const readOnly = !!(options.state?.metadata as any)?.verifierReadOnly;
 
     let mcpSession: RegisteredSession | null = null;
+    let mcpSessionPersistent = false;
     if (options.state) {
       try {
         const host = getMCPServerHost();
-        // No explicit binding: the session factory reads the ambient runtime itself and guards its ownership.
-        mcpSession = bindCodexMcpSession(host, options.state, null, undefined);
-        if (mcpSession) log.log(`[CodexService] MCP session minted — url=${ mcpSession.url }`);
+        if (transport.runtime === 'container' && host.running && typeof host.acquireContainerSession === 'function') {
+          const acquired = host.acquireContainerSession(options.state, CODEX_MCP_SESSION_TTL_MS);
+          mcpSession = acquired.session;
+          mcpSessionPersistent = acquired.persistent;
+        } else {
+          // No explicit binding: the session factory reads the ambient runtime itself and guards its ownership.
+          mcpSession = bindCodexMcpSession(host, options.state, null, undefined);
+        }
+        if (mcpSession) log.log(`[CodexService] MCP session ${ mcpSessionPersistent ? 'bound' : 'minted' } — url=${ mcpSession.url }`);
       } catch (err) {
         log.log(`[CodexService] MCP session setup failed, continuing without sulla-native tools: ${ (err as Error)?.message ?? err }`);
       }
@@ -926,15 +933,17 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     });
 
     let mcpCleaned = false;
-    const cleanupMcp = () => {
+    const cleanupMcp = (revokePersistent = false) => {
       if (mcpCleaned) return;
       mcpCleaned = true;
       for (const ref of attachmentRefs.splice(0)) ref.dispose();
-      try { mcpSession?.revoke() } catch { /* already revoked */ }
+      if (!mcpSessionPersistent || revokePersistent) {
+        try { mcpSession?.revoke() } catch { /* already revoked */ }
+      }
       executionAuth?.dispose();
     };
     if (options.signal?.aborted) {
-      cleanupMcp();
+      cleanupMcp(true);
       instructionsFile.dispose();
       const error = new Error('Codex run aborted');
       error.name = 'AbortError';
@@ -958,7 +967,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         options.diagnosticRun?.processStarted();
       });
     } catch (error) {
-      cleanupMcp();
+      cleanupMcp(true);
       instructionsFile.dispose();
       throw error;
     }
@@ -1074,7 +1083,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           proc.on('error', () => { /* late child error after forced teardown */ });
           proc.removeAllListeners('close');
           const persistenceError = await persistSession();
-          cleanupMcp();
+          cleanupMcp(true);
           reject(persistenceError ?? makeError());
         }, async(error) => {
           if (settled) return;
@@ -1083,7 +1092,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           closeSteering(true);
           options.signal?.removeEventListener('abort', onAbort);
           const persistenceError = await persistSession();
-          cleanupMcp();
+          cleanupMcp(true);
           reject(options.signal?.aborted ? makeError() : (persistenceError ?? error));
         }).catch(() => {});
       };
@@ -1154,7 +1163,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
               if (status === 'failed' || status === 'timed_out') log.warn(`[CodexService] CLI stall evidence was not persisted before teardown (${ status })`);
             })
             .finally(() => {
-              cleanupMcp();
+              cleanupMcp(true);
               log.warn(`[CodexService] Stall watchdog: no stream activity for ${ Math.round(silentMs / 1000) }s — killing codex (convId=${ convId })`);
               killSpawn();
               scheduleForcedSettlement(() => stallRecoveryPolicy.createFault(stallErrorMessage(), liveness.toolsInFlight, unresolvedTool));
@@ -1217,7 +1226,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       const onAbort = () => {
         stopStallWatchdog();
         closeSteering(true);
-        cleanupMcp();
+        cleanupMcp(true);
         killSpawn();
         scheduleForcedSettlement(() => {
           const error = new Error('Codex run aborted');

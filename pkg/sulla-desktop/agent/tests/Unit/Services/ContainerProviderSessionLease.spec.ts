@@ -1,0 +1,174 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import { AgentContainerOwnershipError } from '../../../services/AgentContainerOwnership';
+import {
+  agentContainerRuntimeRegistry,
+  type AgentContainerRuntimeBinding,
+} from '../../../services/AgentContainerRuntimeRegistry';
+import { ContainerSessionLeases } from '../../../services/ContainerSessionLeases';
+import { MCPServerHost } from '@pkg/main/MCPServerHost';
+import { deriveCapabilitySigningKey, verifyCapabilityToken } from '@pkg/runtime/capabilityToken';
+
+import type { BaseThreadState } from '../../../nodes/Graph';
+
+const SECRET_ENV_HELPER = fileURLToPath(new URL('../../../../../../services/sulla-agent/secret-env.sh', import.meta.url));
+
+function makeState(threadId: string, turn: number): BaseThreadState {
+  return {
+    metadata: {
+      threadId,
+      conversationId: threadId,
+      turnNumber:     turn,
+    },
+  } as unknown as BaseThreadState;
+}
+
+function runSecretEnv(secretDir: string, sessionId: string): { ok: boolean; token: string } {
+  try {
+    const out = execFileSync('/bin/sh', [
+      '-c',
+      `. "$1" && load_sulla_tool_session "$2" && load_sulla_api_token "$2" && printf '%s' "$SULLA_API_TOKEN"`,
+      'sh',
+      SECRET_ENV_HELPER,
+      secretDir,
+    ], {
+      env:      { PATH: process.env.PATH ?? '/usr/bin:/bin', SULLA_TOOL_SESSION: sessionId },
+      encoding: 'utf8',
+      stdio:    ['ignore', 'pipe', 'pipe'],
+    });
+    return { ok: true, token: out };
+  } catch {
+    return { ok: false, token: '' };
+  }
+}
+
+describe('Container per-session CLI lease lifecycle', () => {
+  let dir: string;
+  let host: MCPServerHost;
+  let leases: ContainerSessionLeases;
+  let unregister: () => void;
+  const key = deriveCapabilitySigningKey('container-provider-session-lease-spec');
+  const binding: AgentContainerRuntimeBinding = {
+    podId:         'pod-antigravity-chat-1',
+    subject:       'desktop-user',
+    jobId:         'chat-thread-1',
+    taskIndex:     0,
+    threadId:      'thread-1',
+    deviceId:      'device-1',
+    workspacePath: '/workspace',
+    desktopChat:   true,
+  };
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'sulla-session-lease-'));
+    host = new MCPServerHost();
+    (host as any).port = 54321;
+    (host as any).httpServer = { close: (cb: () => void) => cb() };
+    leases = new ContainerSessionLeases(binding, host, ['meta/*', 'memory/*'], 'lifecycle-1', key, 15 * 60_000, {
+      replace: async(name, value) => { writeFileSync(join(dir, name), value, { mode: 0o600 }) },
+      remove:  async(name) => { rmSync(join(dir, name), { force: true }) },
+    });
+    unregister = agentContainerRuntimeRegistry.register(binding, leases);
+    const launcher = host.registerSession(makeState('thread-1', 0), 30 * 60_000, binding);
+    writeFileSync(join(dir, 'SULLA_TOOL_SESSION'), launcher.id, { mode: 0o600 });
+    writeFileSync(join(dir, 'SULLA_API_TOKEN'), leases.issue(launcher.id), { mode: 0o600 });
+  });
+
+  afterEach(async() => {
+    unregister();
+    await leases.close();
+    await host.stop();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('reuses one stable SULLA_TOOL_SESSION and LEASE_<SHA256> across Turn 1, Turn 2, and Turn 3 and keeps secret-env.sh strict', async() => {
+    const state1 = makeState('thread-1', 1);
+    const state2 = makeState('thread-1', 2);
+    const state3 = makeState('thread-1', 3);
+
+    const turn1 = agentContainerRuntimeRegistry.withRuntime(binding, () => host.acquireContainerSession(state1, 60_000));
+    expect(turn1.persistent).toBe(true);
+    expect(turn1.reused).toBe(false);
+    await turn1.session.prepareCliLease!();
+
+    const expectedLeaseFile = `LEASE_${ createHash('sha256').update(turn1.session.id).digest('hex').toUpperCase() }`;
+    expect(readdirSync(dir).filter(f => f.startsWith('LEASE_'))).toEqual([expectedLeaseFile]);
+
+    const shellTurn1 = runSecretEnv(dir, turn1.session.id);
+    expect(shellTurn1.ok).toBe(true);
+    const claims1 = await verifyCapabilityToken(shellTurn1.token, key, { category: 'memory', tool: 'recall_conversations' });
+    expect(claims1.tool_session_generation).toBe(host.peekToolSession(turn1.session.id)?.executionContext?.jti);
+    expect(host.getToolSessionState(turn1.session.id)).toBe(state1);
+
+    // Turn 2 reuses the exact same session id, rebinds to state2, and updates the single lease file in place.
+    const turn2 = agentContainerRuntimeRegistry.withRuntime(binding, () => host.acquireContainerSession(state2, 60_000));
+    expect(turn2.persistent).toBe(true);
+    expect(turn2.reused).toBe(true);
+    expect(turn2.session.id).toBe(turn1.session.id);
+    await turn2.session.prepareCliLease!();
+
+    expect(readdirSync(dir).filter(f => f.startsWith('LEASE_'))).toEqual([expectedLeaseFile]);
+    expect(host.getToolSessionState(turn2.session.id)).toBe(state2);
+
+    const shellTurn2 = runSecretEnv(dir, turn2.session.id);
+    expect(shellTurn2.ok).toBe(true);
+    const claims2 = await verifyCapabilityToken(shellTurn2.token, key, { category: 'memory', tool: 'recall_conversations' });
+    expect(claims2.tool_session_generation).toBe(host.peekToolSession(turn2.session.id)?.executionContext?.jti);
+    expect(claims2.tool_session_generation).not.toBe(claims1.tool_session_generation);
+
+    // Turn 3 continues reusing the exact same session id and lease file.
+    const turn3 = agentContainerRuntimeRegistry.withRuntime(binding, () => host.acquireContainerSession(state3, 60_000));
+    expect(turn3.reused).toBe(true);
+    expect(turn3.session.id).toBe(turn1.session.id);
+    await turn3.session.prepareCliLease!();
+    expect(readdirSync(dir).filter(f => f.startsWith('LEASE_'))).toEqual([expectedLeaseFile]);
+    expect(runSecretEnv(dir, turn3.session.id).ok).toBe(true);
+
+    // Unknown or fabricated sessions are still rejected by secret-env.sh (no fallback to SULLA_API_TOKEN).
+    expect(runSecretEnv(dir, 'fabricated-session-id').ok).toBe(false);
+
+    // Foreign conversation state is still refused on rebind.
+    expect(() => agentContainerRuntimeRegistry.withRuntime(binding, () => host.acquireContainerSession(makeState('foreign-thread', 1), 60_000)))
+      .toThrow(AgentContainerOwnershipError);
+  });
+
+  it('renews the persistent lease file in place and revokes cleanly on explicit abort or container close', async() => {
+    const state1 = makeState('thread-1', 1);
+    const launcherId = execFileSync('/bin/cat', [join(dir, 'SULLA_TOOL_SESSION')], { encoding: 'utf8' });
+
+    const turn1 = agentContainerRuntimeRegistry.withRuntime(binding, () => host.acquireContainerSession(state1, 60_000));
+    await turn1.session.prepareCliLease!();
+
+    // Periodic renewal updates the existing lease file in place.
+    await leases.renew(launcherId, () => host.rebindSession(launcherId, state1, 60_000, binding));
+    expect(readdirSync(dir).filter(f => f.startsWith('LEASE_'))).toHaveLength(1);
+    expect(runSecretEnv(dir, turn1.session.id).ok).toBe(true);
+
+    // Explicit revoke (abort/stall) removes the lease and forces the next turn to mint a fresh session.
+    turn1.session.revoke();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(runSecretEnv(dir, turn1.session.id).ok).toBe(false);
+
+    const turn2 = agentContainerRuntimeRegistry.withRuntime(binding, () => host.acquireContainerSession(makeState('thread-1', 2), 60_000));
+    expect(turn2.reused).toBe(false);
+    expect(turn2.session.id).not.toBe(turn1.session.id);
+    await turn2.session.prepareCliLease!();
+    expect(runSecretEnv(dir, turn2.session.id).ok).toBe(true);
+
+    // Closing the container lifecycle revokes the active persistent session.
+    await leases.close();
+    expect(host.peekToolSession(turn2.session.id)).toBeNull();
+  });
+});

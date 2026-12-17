@@ -18,9 +18,17 @@ import { ensureGuestCli } from '@pkg/backend/guestClis';
 
 import type { BaseThreadState } from '../../../nodes/Graph';
 
-const mocks = vi.hoisted(() => ({ spawn: vi.fn(), getSession: vi.fn(), setSession: vi.fn(), deleteSession: vi.fn(), registerSession: vi.fn(), revoke: vi.fn(), acknowledge: vi.fn(), mcpRunning: false }));
+const mocks = vi.hoisted(() => ({ spawn: vi.fn(), getSession: vi.fn(), setSession: vi.fn(), deleteSession: vi.fn(), registerSession: vi.fn(), acquireContainerSession: vi.fn(), revoke: vi.fn(), acknowledge: vi.fn(), mcpRunning: false }));
 
-vi.mock('@pkg/main/MCPServerHost', () => ({ getMCPServerHost: () => ({ running: mocks.mcpRunning, registerSession: mocks.registerSession }) }));
+vi.mock('@pkg/main/MCPServerHost', () => ({
+  getMCPServerHost: () => ({
+    running:                 mocks.mcpRunning,
+    registerSession:         mocks.registerSession,
+    acquireContainerSession: (...args: any[]) => mocks.acquireContainerSession.getMockImplementation()
+      ? mocks.acquireContainerSession(...args)
+      : { session: mocks.registerSession(...args), persistent: false, reused: false },
+  }),
+}));
 vi.mock('child_process', async(importOriginal) => ({ ...await importOriginal<object>(), spawn: mocks.spawn }));
 vi.mock('@pkg/utils/logging', () => ({ default: new Proxy({}, { get: (_target, topic) => typeof topic === 'string' ? console : undefined }) }));
 vi.mock('../../../languagemodels/providerSessionStore', () => ({
@@ -1182,5 +1190,118 @@ describe('Antigravity CLI turns', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('prepares the CLI lease before container transport setup, reuses persistent sessions across turns, and revokes on lease prep failure', async() => {
+    mocks.mcpRunning = true;
+    const events: string[] = [];
+    const prepareFailing = vi.fn(async() => {
+      events.push('prepare-fail');
+      throw new Error('guest lease write failed');
+    });
+    const revokeFailing = vi.fn();
+    mocks.acquireContainerSession.mockReturnValueOnce({
+      session: {
+        id:              'broken-lease',
+        url:             'http://host.sulla.internal:54005/mcp',
+        header:          'Bearer broken-lease',
+        prepareCliLease: prepareFailing,
+        revoke:          revokeFailing,
+      },
+      persistent: true,
+      reused:     false,
+    });
+    const failingTransport: ProviderExecutionTransport = {
+      runtime:   'container',
+      context:   vi.fn(async() => { events.push('context-should-not-run'); throw new Error('unexpected') }),
+      spawn:     vi.fn(),
+      terminate: vi.fn(),
+      files:     { write: vi.fn() },
+    };
+
+    await expect(withProviderExecutionTransport(failingTransport, () =>
+      desktopChatTurn(() => new AntigravityService().chatStream([{ role: 'user', content: 'Hello' }], { onToken: vi.fn() }, { state }))))
+      .rejects.toThrow('guest lease write failed');
+    expect(revokeFailing).toHaveBeenCalledOnce();
+    expect(failingTransport.context).not.toHaveBeenCalled();
+    expect(failingTransport.spawn).not.toHaveBeenCalled();
+
+    // Persistent session across Turn 1 and Turn 2: prepareCliLease runs before transport.context on both turns and session is not revoked on clean exit.
+    events.length = 0;
+    const prepareOk = vi.fn(async() => { events.push('prepare') });
+    const revokePersistent = vi.fn();
+    const persistentSession = {
+      id:              'stable-session-id',
+      url:             'http://host.sulla.internal:54005/mcp',
+      header:          'Bearer stable-session-id',
+      prepareCliLease: prepareOk,
+      revoke:          revokePersistent,
+    };
+    mocks.acquireContainerSession
+      .mockReturnValueOnce({ session: persistentSession, persistent: true, reused: false })
+      .mockReturnValueOnce({ session: persistentSession, persistent: true, reused: true });
+
+    const makeTurnChild = (reply: string) => {
+      const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() }) as any;
+      const emit = (event: object) => child.stdout.write(`${ JSON.stringify(event) }\n`);
+      child.stdin.on('data', (chunk: Buffer) => {
+        for (const line of chunk.toString().split('\n').filter(Boolean)) {
+          const request = JSON.parse(line);
+          queueMicrotask(() => {
+            if (request.method === 'initialize') emit({ id: 1, result: { agentCapabilities: { mcpCapabilities: { http: true } } } });
+            if (request.method === 'session/new' || request.method === 'session/load') emit({ id: 2, result: { sessionId: 'container-session' } });
+            if (request.method === 'session/prompt') {
+              emit({ method: 'session/update', params: { sessionId: 'container-session', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: reply } } } });
+              emit({ id: 3, result: { stopReason: 'end_turn' } });
+            }
+          });
+        }
+      });
+      child.stdin.on('end', () => child.emit('close', 0));
+      return child;
+    };
+
+    const spawnMock = vi.fn()
+      .mockReturnValueOnce(makeTurnChild('Turn 1 ok'))
+      .mockReturnValueOnce(makeTurnChild('Turn 2 ok'));
+    const contextMock = vi.fn(async(input: Parameters<ProviderExecutionTransport['context']>[0]) => {
+      events.push(`context:${ input.toolSessionId }`);
+      return {
+        runtime:        'container' as const,
+        provider:       'antigravity' as const,
+        conversationId: input.conversationId,
+        workspaceRoot:  '/workspace/sulla-agents/session-1',
+        auth:           { kind: 'broker' as const, opaqueConfigRef: 'ref-1' },
+        session:        {
+          opaqueProviderConfigRef: 'ref-1',
+          providerConfig:          { opaqueConfigRef: 'ref-1', baseUrl: 'http://sulla-host-relay:30124/_sulla/45000/scoped', environment: {} },
+          opaqueToolConfigRef:     'tool-1',
+          toolConfig:              { opaqueConfigRef: 'tool-1', mcpUrl: 'http://sulla-host-relay:30124/_sulla/54005/mcp', environment: { SULLA_MCP_SESSION_TOKEN: input.toolSessionId!, SULLA_TOOL_SESSION: input.toolSessionId! } },
+        },
+      };
+    });
+    const transport: ProviderExecutionTransport = {
+      runtime:   'container',
+      context:   contextMock,
+      spawn:     spawnMock,
+      terminate: vi.fn(),
+      files:     { write: vi.fn() },
+    };
+
+    const first = await withProviderExecutionTransport(transport, () =>
+      desktopChatTurn(() => new AntigravityService().chatStream([{ role: 'user', content: 'Turn 1' }], { onToken: vi.fn() }, { state })));
+    const second = await withProviderExecutionTransport(transport, () =>
+      desktopChatTurn(() => new AntigravityService().chatStream([{ role: 'user', content: 'Turn 2' }], { onToken: vi.fn() }, { state })));
+
+    expect(first?.content).toBe('Turn 1 ok');
+    expect(second?.content).toBe('Turn 2 ok');
+    expect(events).toEqual([
+      'prepare', 'context:stable-session-id',
+      'prepare', 'context:stable-session-id',
+    ]);
+    expect(prepareOk).toHaveBeenCalledTimes(2);
+    expect(revokePersistent).not.toHaveBeenCalled();
+    expect(spawnMock.mock.calls[0][0].providerCommand.env).toMatchObject({ SULLA_TOOL_SESSION: 'stable-session-id' });
+    expect(spawnMock.mock.calls[1][0].providerCommand.env).toMatchObject({ SULLA_TOOL_SESSION: 'stable-session-id' });
   });
 });
