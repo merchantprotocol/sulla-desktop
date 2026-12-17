@@ -191,6 +191,8 @@ import { ConversationBackendThreadIndex } from './0188_conversation_backend_thre
 import { up as up_0189, down as down_0189 } from './0189_consume_agent_task_waits';
 import { AgentTranscriptEventRetentionIndex } from './0191_agent_transcript_event_retention_index';
 import { ConversationHistoryReaderIndexes } from './0192_conversation_history_reader_indexes';
+import { AgentTranscriptTelemetryIndexes } from './0203_agent_transcript_telemetry_indexes';
+import { CreateTelemetryFrozenScopesMigration } from './0204_create_telemetry_frozen_scopes';
 
 export const migrationsRegistry = [
   { name: '0001_create_migrations_and_seeders_table', up: up_0001, down: down_0001 },
@@ -377,4 +379,6 @@ export const migrationsRegistry = [
   { name: '0200_requeue_parked_memory_writer_threads', up: RequeueParkedMemoryWriterThreads.up, down: RequeueParkedMemoryWriterThreads.down },
   { name: '0201_agent_transcript_scoped_search_indexes', up: AgentTranscriptScopedSearchIndexes.up, down: AgentTranscriptScopedSearchIndexes.down, transactional: false },
   { name: '0202_repair_reopened_chat_message_times_round2', up: RepairReopenedChatMessageTimes.up, down: RepairReopenedChatMessageTimes.down },
+  { name: '0203_agent_transcript_telemetry_indexes', up: AgentTranscriptTelemetryIndexes.up, down: AgentTranscriptTelemetryIndexes.down, transactional: false },
+  { name: '0204_create_telemetry_frozen_scopes', up: CreateTelemetryFrozenScopesMigration.up, down: CreateTelemetryFrozenScopesMigration.down },
 ] as const;
