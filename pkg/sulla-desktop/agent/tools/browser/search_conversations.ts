@@ -10,6 +10,7 @@ import { ConversationHistoryModel } from '@pkg/agent/database/models/Conversatio
 import { postgresClient } from '@pkg/agent/database/PostgresClient';
 import { ConversationHistoryReader } from '@pkg/agent/services/ConversationHistoryReader';
 import { ToolCallSearchFormatter } from '@pkg/agent/services/ToolCallSearchFormatter';
+import { ToolCallSearchRequestParser } from '@pkg/agent/services/ToolCallSearchRequest';
 import { ToolCallSearchService } from '@pkg/agent/services/ToolCallSearchService';
 
 /** Max messages returned by the `messages` action before tail-trimming. */
@@ -73,6 +74,7 @@ export class SearchConversationsWorker extends BaseTool {
   description = '';
 
   private readonly searchFormatter = new ToolCallSearchFormatter('action:"messages"');
+  private readonly requestParser = new ToolCallSearchRequestParser();
 
   constructor(
     private readonly history: ConversationHistoryReader = new ConversationHistoryReader(),
@@ -83,18 +85,33 @@ export class SearchConversationsWorker extends BaseTool {
 
   /** Title/summary hits (unchanged format), then tool-call and message-text hits. */
   private async search(input: any): Promise<ToolResponse> {
-    const query = typeof input.query === 'string' ? input.query.trim() : '';
+    const safeInput = input ?? {};
+    const parsed = this.requestParser.parse(safeInput);
+    const titleQuery = parsed.ok ? parsed.request.query : '';
+    const titleLimit = parsed.ok ? parsed.request.limit : 0;
     // Title/summary matches can't honour tool, outcome, time, agent or job filters, so a filtered search skips them.
-    const filtered = ['tool', 'failedOnly', 'since', 'before', 'agent', 'jobId', 'conversationId'].some(key => input[key] !== undefined && input[key] !== null && input[key] !== '' && input[key] !== false);
+    const filtered = parsed.ok ? this.requestParser.hasFilter(parsed.request) : true;
+    const titleFetchLimit = parsed.ok
+      ? Math.min(100, titleLimit + parsed.request.excludeConversationIds.length)
+      : 0;
     const [titleResults, deep] = await Promise.all([
-      query && !filtered ? ConversationHistoryModel.search(query).catch(() => [] as any[]) : Promise.resolve([] as any[]),
-      this.searchService.searchInput(input ?? {}),
+      titleQuery && !filtered
+        ? ConversationHistoryModel.search(titleQuery, titleFetchLimit).catch(() => [] as any[])
+        : Promise.resolve([] as any[]),
+      this.searchService.searchInput(safeInput),
     ]);
-    if (!deep.ok && titleResults.length === 0) return { successBoolean: false, responseString: deep.message };
 
     // Excluded conversations stay out of title hits too (their workers are excluded from the deep search).
-    const excluded = new Set(deep.ok ? deep.result.request.excludeConversationIds : []);
-    const titleHits = titleResults.filter((r: any) => !excluded.has(r.id) && !(r.thread_id && excluded.has(r.thread_id)));
+    const excluded = new Set([
+      ...(parsed.ok ? parsed.request.excludeConversationIds : []),
+      ...(deep.ok ? deep.result.request.excludeConversationIds : []),
+    ]);
+    const effectiveLimit = parsed.ok ? titleLimit : (deep.ok ? deep.result.request.limit : 0);
+    const titleHits = titleResults
+      .filter((r: any) => !excluded.has(r.id) && !(r.thread_id && excluded.has(r.thread_id)))
+      .slice(0, effectiveLimit);
+    if (!deep.ok && titleHits.length === 0) return { successBoolean: false, responseString: deep.message };
+
     const sections: string[] = [];
     if (titleHits.length > 0) {
       const lines = titleHits.map((r: any) => {
@@ -111,7 +128,7 @@ export class SearchConversationsWorker extends BaseTool {
     else if (!deep.ok) sections.push(`Message and tool-call search: ${ deep.message }`);
 
     if (sections.length === 0 || (titleHits.length === 0 && deep.ok && this.searchFormatter.isEmpty(deep.result))) {
-      const described = deep.ok ? this.searchFormatter.describe(deep.result) : `"${ query }"`;
+      const described = deep.ok ? this.searchFormatter.describe(deep.result) : `"${ titleQuery }"`;
       return { successBoolean: true, responseString: `No conversations, messages or tool calls found matching ${ described }.${ sections.length ? `\n\n${ sections.join('\n\n') }` : '' }` };
     }
     return { successBoolean: true, responseString: sections.join('\n\n') };
