@@ -6,7 +6,9 @@ import type { AgentTaskWait, AgentTaskWaitRepository } from '../app/Repositories
 import type { AgentWaitRequest } from './AgentWaitRequest';
 import type { AgentWakeScheduler } from './AgentWakeScheduler';
 
-interface ParkableJob { waitingOnChildren?: number; tasks: Array<{ status: string; waitReason?: string; wakeAt?: number }> }
+export interface ParkableJob { waitingOnChildren?: number; tasks: Array<{ status: string; waitReason?: string; wakeAt?: number }> }
+export interface ParkedTaskWait { jobId: string; taskIndex: number; reason: string; wakeAt: Date }
+export type ParkTaskHandler = (wait: ParkedTaskWait) => Promise<boolean>;
 
 export class AgentTaskParkingService {
   /**
@@ -16,15 +18,20 @@ export class AgentTaskParkingService {
    * steer) is stale and may be re-parked; refusing it told live managers their
    * task was "no longer running".
    */
-  static parkedJob<J extends ParkableJob>(current: J, wait: { taskIndex: number; reason: string; wakeAt: Date }): J | undefined {
+  static parkedJob<J extends ParkableJob>(
+    current: J,
+    wait: { taskIndex: number; reason: string; wakeAt: Date },
+    waitingOnChildren = 0,
+  ): J | undefined {
     const status = current.tasks[wait.taskIndex]?.status;
     if (status !== 'running' && status !== 'parked') return undefined;
-    return { ...current, waitingOnChildren: 0,
+    const normalizedWaiting = Number.isFinite(waitingOnChildren) ? Math.max(0, Math.floor(waitingOnChildren)) : 0;
+    return { ...current, waitingOnChildren: normalizedWaiting,
       tasks: current.tasks.map((task, index) => index === wait.taskIndex
         ? { ...task, status: 'parked', waitReason: wait.reason, wakeAt: wait.wakeAt.getTime() } : task) };
   }
 
-  constructor(private readonly waits: AgentTaskWaitRepository, private readonly parkTask: (wait: AgentTaskWaitRepository extends never ? never : { jobId: string; taskIndex: number; reason: string; wakeAt: Date }) => Promise<boolean>, private readonly scheduler: AgentWakeScheduler) {}
+  constructor(private readonly waits: AgentTaskWaitRepository, private readonly parkTask: ParkTaskHandler, private readonly scheduler: AgentWakeScheduler) {}
 
   async park(jobId: string, taskIndex: number, request: AgentWaitRequest): Promise<AgentTaskWait> {
     const wait = { jobId, taskIndex, wakeAt: request.wakeAt, reason: request.reason, state: 'scheduled' as const };
