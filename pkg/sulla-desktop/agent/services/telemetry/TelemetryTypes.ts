@@ -391,6 +391,7 @@ export interface SessionTimelineReport {
   readonly entries: readonly SessionTimelineEntry[];
   readonly limit: number;
   readonly hasMore: boolean;
+  readonly nextAfter: string | null;
   readonly nextCursor: string | null;
   readonly coverage: TelemetryCoverage;
 }

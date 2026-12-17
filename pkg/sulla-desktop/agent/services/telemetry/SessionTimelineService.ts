@@ -213,6 +213,7 @@ export class SessionTimelineService {
       entries:      pageEntries,
       limit,
       hasMore,
+      nextAfter:    nextCursor,
       nextCursor,
       coverage,
     };
