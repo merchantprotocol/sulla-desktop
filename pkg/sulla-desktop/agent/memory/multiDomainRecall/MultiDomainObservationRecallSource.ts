@@ -6,12 +6,14 @@
 import { createHash } from 'crypto';
 
 import type {
+  MultiDomainObservationInstallerListInput,
   MultiDomainObservationListInput,
   MultiDomainObservationRecord,
 } from '../MultiDomainObservationContracts';
 import { RecallText } from './RecallText';
 import {
   MEMORY_DOMAINS,
+  RecallCapacity,
   type AuthorizedCurrentRevisions,
   type AuthorizedMemoryChange,
   type AuthorizedMemoryRecord,
@@ -23,8 +25,8 @@ import {
   type RecallScopeKey,
 } from './RecallTypes';
 
-/** Rows per domain the recall index accepts (AuthorizedRecallIndex rejects a larger partition). */
-export const MULTI_DOMAIN_RECALL_ROWS_PER_DOMAIN = 256;
+/** Live (writer-authored) rows per domain in the recall window; installer-authored rows ride on top (RecallCapacity). */
+export const MULTI_DOMAIN_RECALL_ROWS_PER_DOMAIN = RecallCapacity.LIVE_ROWS_PER_DOMAIN;
 
 const MAX_STATEMENT_CHARACTERS = 8_000;
 const MAX_SOURCE_ID_CHARACTERS = 128;
@@ -38,6 +40,11 @@ const WATERMARK_PREFIX = 'mdm2';
 /** Read-only port onto the multi-domain observation tables. MultiDomainObservationReadRepository satisfies it. */
 export interface MultiDomainObservationRecordReader {
   list(input: MultiDomainObservationListInput): Promise<MultiDomainObservationRecord[]>;
+  /**
+   * Active installer-authored rows (memory seed + memory packs). Optional: a reader without it has no
+   * installer allotment and recall uses the live window alone.
+   */
+  listInstallerAuthored?(input: MultiDomainObservationInstallerListInput): Promise<MultiDomainObservationRecord[]>;
 }
 
 /** Decides which stored observations enter the recall priority lane. */
@@ -61,8 +68,10 @@ export interface MultiDomainRecallPartition {
   readonly rows: readonly AuthorizedMemoryRecord[];
   /** Per-domain watermark: changes only when this domain's visible rows change. */
   readonly watermark: string;
-  /** True when the domain holds more active observations than the 256-row window keeps. */
+  /** True when the domain holds more live (non-installer) observations than the 256-row window keeps. */
   readonly windowed: boolean;
+  /** Installer-authored (seed/pack) rows in `rows`; they never count against the live window. */
+  readonly installerRows: number;
   /** Stored rows skipped because the index would reject their text or provenance. */
   readonly skipped: number;
 }
@@ -85,9 +94,12 @@ interface ServedSnapshot {
  * Feeds the multi-domain recall engine from the multi-domain observation tables.
  *
  * - Read-only: current revisions of active observations, one list query per domain.
- * - Each of the eight domains is its own partition, newest-updated first, capped at the
- *   index's 256-row window. Windowed domains are reported through `windowedDomains` and
- *   MultiDomainObservationRecall's result; older active rows beyond the window are not recalled.
+ * - Each of the eight domains is its own partition made of two allotments that never compete:
+ *   the newest 256 live (writer-authored) rows, and every active installer-authored row (core memory
+ *   seed + memory packs, see SeededDomainObservationRepository) up to RecallCapacity.SEEDED_ROWS_TOTAL
+ *   across all domains. Live domains past their window are reported through `windowedDomains`
+ *   and MultiDomainObservationRecall's result; older live rows beyond the window are not recalled.
+ *   Installer rows past the safety cap are reported through `installerCapReached`.
  * - The watermark is per domain. `changes` sends an incremental page that touches only the
  *   domains whose rows changed (see MultiDomainRecallDomainChange); a full rebuild happens only
  *   for an unknown cursor, a new epoch, or a delta larger than the index accepts.
@@ -96,6 +108,7 @@ interface ServedSnapshot {
  */
 export class MultiDomainObservationRecallSource implements AuthorizedMemorySource {
   private lastWindowedDomains: readonly MemoryDomain[] = [];
+  private lastInstallerCapReached = false;
   private lastDomainChanges: ReadonlyMap<MemoryDomain, MultiDomainRecallDomainChange> = new Map();
   private readonly served = new Map<string, ServedSnapshot>();
   private requestDepth = 0;
@@ -109,6 +122,11 @@ export class MultiDomainObservationRecallSource implements AuthorizedMemorySourc
   /** Domains whose latest read was cut to the 256-row window. */
   get windowedDomains(): readonly MemoryDomain[] {
     return this.lastWindowedDomains;
+  }
+
+  /** True when the latest full read found more installer-authored rows than RecallCapacity.SEEDED_ROWS_TOTAL. */
+  get installerCapReached(): boolean {
+    return this.lastInstallerCapReached;
   }
 
   /** Per-domain outcome of the latest incremental `changes` page. */
@@ -207,35 +225,70 @@ export class MultiDomainObservationRecallSource implements AuthorizedMemorySourc
     return partitions;
   }
 
+  /**
+   * Installer-authored rows for the given domains, grouped by domain. One query for all domains,
+   * hard-capped at RecallCapacity.SEEDED_ROWS_TOTAL (newest-updated kept); one extra row detects the cap.
+   */
+  private async readInstallerRows(
+    domains: readonly MemoryDomain[],
+    signal?: AbortSignal,
+  ): Promise<{ readonly byDomain: ReadonlyMap<MemoryDomain, readonly MultiDomainObservationRecord[]>; readonly capReached: boolean }> {
+    const byDomain = new Map<MemoryDomain, MultiDomainObservationRecord[]>();
+    if (!this.reader.listInstallerAuthored || domains.length === 0) return { byDomain, capReached: false };
+    this.throwIfAborted(signal);
+    const stored = await this.reader.listInstallerAuthored({ domains, limit: RecallCapacity.SEEDED_ROWS_TOTAL + 1 });
+    for (const record of stored.slice(0, RecallCapacity.SEEDED_ROWS_TOTAL)) {
+      const domain = record?.domain as MemoryDomain;
+      if (!domains.includes(domain)) continue;
+      let rows = byDomain.get(domain);
+      if (!rows) {
+        rows = [];
+        byDomain.set(domain, rows);
+      }
+      rows.push(record);
+    }
+    return { byDomain, capReached: stored.length > RecallCapacity.SEEDED_ROWS_TOTAL };
+  }
+
   private async readPartitionsForDomains(
     domains: readonly MemoryDomain[],
     signal?: AbortSignal,
   ): Promise<MultiDomainRecallPartition[]> {
+    const installer = await this.readInstallerRows(domains, signal);
+    if (domains.length === MEMORY_DOMAINS.length) this.lastInstallerCapReached = installer.capReached;
     const partitions: MultiDomainRecallPartition[] = [];
     for (const domain of domains) {
       this.throwIfAborted(signal);
-      // One extra row tells a full window apart from a domain with exactly 256 observations.
-      const stored = await this.reader.list({
+      // One extra row tells a full window apart from a domain with exactly 256 live observations.
+      const live = await this.reader.list({
         domains: [domain],
         limit: MULTI_DOMAIN_RECALL_ROWS_PER_DOMAIN + 1,
         offset: 0,
         includeArchived: false,
+        excludeInstallerRows: true,
       });
       const rows: AuthorizedMemoryRecord[] = [];
       const seen = new Set<string>();
       let skipped = 0;
-      for (const record of stored.slice(0, MULTI_DOMAIN_RECALL_ROWS_PER_DOMAIN)) {
+      let installerRows = 0;
+      const accept = (record: MultiDomainObservationRecord): boolean => {
         const row = this.toRecallRow(record, domain);
-        if (!row || seen.has(row.id)) {
+        if (!row) {
           skipped++;
-          continue;
+          return false;
         }
+        if (seen.has(row.id)) return false;
         seen.add(row.id);
         rows.push(row);
+        return true;
+      };
+      for (const record of installer.byDomain.get(domain) ?? []) {
+        if (accept(record)) installerRows++;
       }
+      for (const record of live.slice(0, MULTI_DOMAIN_RECALL_ROWS_PER_DOMAIN)) accept(record);
       partitions.push({
         domain, rows, watermark: this.domainWatermark(rows),
-        windowed: stored.length > MULTI_DOMAIN_RECALL_ROWS_PER_DOMAIN, skipped,
+        windowed: live.length > MULTI_DOMAIN_RECALL_ROWS_PER_DOMAIN, installerRows, skipped,
       });
     }
     this.throwIfAborted(signal);

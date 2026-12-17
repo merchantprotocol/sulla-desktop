@@ -518,13 +518,6 @@
       },
       "reason": "pre-existing procedural module; convert to a Service/Repository class"
     },
-    "pkg/sulla-desktop/agent/memory/MemoryPackLoader.ts": {
-      "rules": {
-        "raw-sql": 61,
-        "procedural-module": 10
-      },
-      "reason": "pre-existing raw SQL outside a repository; move into app/Repositories; pre-existing procedural module; convert to a Service/Repository class"
-    },
     "pkg/sulla-desktop/agent/memory/rankedRecall.ts": {
       "rules": {
         "mutable-state": 2
