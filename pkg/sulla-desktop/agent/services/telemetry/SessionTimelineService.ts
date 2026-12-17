@@ -84,17 +84,19 @@ export class SessionTimelineService {
     const outputLimit = this.clampPositiveInt(options.outputLimit, this.defaults.defaultOutputLimit);
     const previewByteBudget = Math.min(outputLimit, this.defaults.maxPreviewBytes);
     const sqlPreviewChars = includeInputs || includeOutputs ? Math.min(previewByteBudget * 2, 1_024) : 0;
-    const rowCap = this.clampPositiveInt(options.rowCap ?? boundary.coverage.rowCap, this.defaults.defaultRowCap);
+    const rowCap = this.clampPositiveInt(options.rowCap, this.defaults.defaultRowCap);
+    const minPerBatch = limit + 1;
     const timeoutMs = this.clampPositiveInt(options.timeoutMs, this.defaults.statementTimeoutMs);
     const walletPattern = this.walletGuard.originPatternSource();
     const coverage = this.cloneCoverage(boundary.coverage, rowCap);
 
-    const { transcriptAfterFloorIso, transcriptAfterMinId, chatAfterFloorIso } = this.computeLowerBounds(afterCursor);
+    const bounds = this.computeLowerBounds(afterCursor);
 
     const [
       walletCallsRes,
-      transcriptRes,
-      cliRes,
+      transcriptMsgThreadsRes,
+      initialTranscriptRes,
+      initialCliRes,
       chatRes,
       jobsRes,
     ] = await Promise.all([
@@ -104,15 +106,30 @@ export class SessionTimelineService {
         { map: new Map<string, ReadonlySet<string>>(), timedOut: false },
         coverage,
       ),
+      afterCursor !== null
+        ? this.safeRun(
+            'transcript_message_threads',
+            () => this.repository.fetchThreadsWithTranscriptMessages({
+              threadIds:           boundary.resolvedThreadIds,
+              throughIso:          boundary.through,
+              throughTranscriptId: boundary.throughTranscriptId,
+              walletPattern,
+              timeoutMs,
+            }),
+            { threadIds: new Set<string>() as ReadonlySet<string>, timedOut: false },
+            coverage,
+          )
+        : Promise.resolve({ threadIds: new Set<string>() as ReadonlySet<string>, timedOut: false }),
       this.safeBatchQuery<TranscriptTelemetryRow>(
         'transcript_events',
         () => this.repository.fetchNonCliTranscriptEvents({
           threadIds:           boundary.resolvedThreadIds,
           throughIso:          boundary.through,
           throughTranscriptId: boundary.throughTranscriptId,
-          afterFloorIso:       transcriptAfterFloorIso,
-          afterMinId:          transcriptAfterMinId,
+          afterFloorIso:       bounds.transcriptAfterFloorIso,
+          afterMinId:          bounds.transcriptAfterMinId,
           rowCap,
+          minPerBatch,
           previewLimitChars:   sqlPreviewChars,
           walletPattern,
           timeoutMs,
@@ -125,9 +142,10 @@ export class SessionTimelineService {
           threadIds:           boundary.resolvedThreadIds,
           throughIso:          boundary.through,
           throughTranscriptId: boundary.throughTranscriptId,
-          afterFloorIso:       transcriptAfterFloorIso,
-          afterMinId:          transcriptAfterMinId,
+          afterFloorIso:       bounds.transcriptAfterFloorIso,
+          afterMinId:          bounds.transcriptAfterMinId,
           rowCap,
+          minPerBatch,
           previewLimitChars:   sqlPreviewChars,
           walletPattern,
           timeoutMs,
@@ -139,8 +157,9 @@ export class SessionTimelineService {
         () => this.repository.fetchChatEvents({
           threadIds:         boundary.resolvedThreadIds,
           throughIso:        boundary.through,
-          afterFloorIso:     chatAfterFloorIso,
+          afterFloorIso:     bounds.chatAfterFloorIso,
           rowCap,
+          minPerBatch,
           previewLimitChars: sqlPreviewChars,
           walletPattern,
           timeoutMs,
@@ -160,8 +179,63 @@ export class SessionTimelineService {
       ),
     ]);
 
+    // Guard against starvation on Page 2+: if a dense 120s dedup lookback window hit
+    // `rowCap`, perform a tight post-cursor scan so post-cursor rows are never starved.
+    let transcriptRes = initialTranscriptRes;
+    let cliRes = initialCliRes;
+    if (afterCursor !== null && (initialTranscriptRes.rowCapHit || initialCliRes.rowCapHit)) {
+      const [tightTranscriptRes, tightCliRes] = await Promise.all([
+        initialTranscriptRes.rowCapHit
+          ? this.safeBatchQuery<TranscriptTelemetryRow>(
+              'transcript_events',
+              () => this.repository.fetchNonCliTranscriptEvents({
+                threadIds:           boundary.resolvedThreadIds,
+                throughIso:          boundary.through,
+                throughTranscriptId: boundary.throughTranscriptId,
+                afterFloorIso:       bounds.tightTranscriptAfterFloorIso,
+                afterMinId:          bounds.tightTranscriptAfterMinId,
+                rowCap,
+                minPerBatch,
+                previewLimitChars:   sqlPreviewChars,
+                walletPattern,
+                timeoutMs,
+              }),
+              coverage,
+            )
+          : Promise.resolve<TelemetryQueryBatchResult<TranscriptTelemetryRow> | null>(null),
+        initialCliRes.rowCapHit
+          ? this.safeBatchQuery<CliToolTelemetryRow>(
+              'cli_tool_events',
+              () => this.repository.fetchCliToolEvents({
+                threadIds:           boundary.resolvedThreadIds,
+                throughIso:          boundary.through,
+                throughTranscriptId: boundary.throughTranscriptId,
+                afterFloorIso:       bounds.tightTranscriptAfterFloorIso,
+                afterMinId:          bounds.tightTranscriptAfterMinId,
+                rowCap,
+                minPerBatch,
+                previewLimitChars:   sqlPreviewChars,
+                walletPattern,
+                timeoutMs,
+              }),
+              coverage,
+            )
+          : Promise.resolve<TelemetryQueryBatchResult<CliToolTelemetryRow> | null>(null),
+      ]);
+
+      if (tightTranscriptRes) {
+        transcriptRes = this.mergeTranscriptBatch(initialTranscriptRes, tightTranscriptRes);
+      }
+      if (tightCliRes) {
+        cliRes = this.mergeCliBatch(initialCliRes, tightCliRes);
+      }
+    }
+
     if (walletCallsRes.timedOut) {
       this.recordTimeout(coverage, 'agent_transcript_cursors');
+    }
+    if (transcriptMsgThreadsRes.timedOut) {
+      this.recordTimeout(coverage, 'transcript_message_threads');
     }
 
     const anyRowCapHit = transcriptRes.rowCapHit || cliRes.rowCapHit || chatRes.rowCapHit || jobsRes.rowCapHit;
@@ -172,11 +246,12 @@ export class SessionTimelineService {
 
     const normalized = this.normalizer.normalize({
       boundary,
-      transcriptRows:        transcriptRes.rows,
-      cliRows:               cliRes.rows,
-      chatRows:              chatRes.rows,
-      jobRows:               jobsRes.rows,
-      walletCallIdsByThread: walletCallsRes.map,
+      transcriptRows:                transcriptRes.rows,
+      cliRows:                       cliRes.rows,
+      chatRows:                      chatRes.rows,
+      jobRows:                       jobsRes.rows,
+      walletCallIdsByThread:         walletCallsRes.map,
+      knownTranscriptMessageThreads: afterCursor !== null ? transcriptMsgThreadsRes.threadIds : undefined,
       includeInputs,
       includeOutputs,
       previewByteBudget,
@@ -224,41 +299,96 @@ export class SessionTimelineService {
 
   /**
    * Derives index-safe lower bounds for SQL pushdown from a validated 5-part
-   * `afterCursor` without dropping microsecond ties or same-row sub-indexes.
+   * `afterCursor`. Widens transcript/CLI lower bounds by `CHAT_TWIN_WINDOW_MS`
+   * (with `afterMinId = null`) so cross-page chat-twin and canonical/CLI dedup
+   * stay invariant, while keeping `chatAfterFloorIso` tight at `afterCursor`
+   * and retaining tight post-cursor transcript bounds for starvation recovery.
    */
   private computeLowerBounds(afterCursor: TelemetryTimelineCursor | null): {
     readonly transcriptAfterFloorIso: string | null;
     readonly transcriptAfterMinId: string | null;
+    readonly tightTranscriptAfterFloorIso: string | null;
+    readonly tightTranscriptAfterMinId: string | null;
     readonly chatAfterFloorIso: string | null;
   } {
     if (!afterCursor) {
       return {
-        transcriptAfterFloorIso: null,
-        transcriptAfterMinId:    null,
-        chatAfterFloorIso:       null,
+        transcriptAfterFloorIso:      null,
+        transcriptAfterMinId:         null,
+        tightTranscriptAfterFloorIso: null,
+        tightTranscriptAfterMinId:    null,
+        chatAfterFloorIso:            null,
       };
     }
 
     const sameMsIso = new Date(afterCursor.eventAtMs).toISOString();
+    const lookbackFloorIso = new Date(
+      Math.max(0, afterCursor.eventAtMs - SessionTimelineNormalizer.CHAT_TWIN_WINDOW_MS),
+    ).toISOString();
+
     if (afterCursor.sourceRank === 0) {
       return {
-        transcriptAfterFloorIso: sameMsIso,
-        transcriptAfterMinId:    null,
-        chatAfterFloorIso:       sameMsIso,
+        transcriptAfterFloorIso:      lookbackFloorIso,
+        transcriptAfterMinId:         null,
+        tightTranscriptAfterFloorIso: sameMsIso,
+        tightTranscriptAfterMinId:    null,
+        chatAfterFloorIso:            sameMsIso,
       };
     }
     if (afterCursor.sourceRank === 1) {
       return {
-        transcriptAfterFloorIso: sameMsIso,
-        transcriptAfterMinId:    afterCursor.primarySeq,
-        chatAfterFloorIso:       sameMsIso,
+        transcriptAfterFloorIso:      lookbackFloorIso,
+        transcriptAfterMinId:         null,
+        tightTranscriptAfterFloorIso: sameMsIso,
+        tightTranscriptAfterMinId:    afterCursor.primarySeq,
+        chatAfterFloorIso:            sameMsIso,
       };
     }
     // sourceRank === 2 (chat): all transcript rows at eventAtMs were already before `afterCursor`.
     return {
-      transcriptAfterFloorIso: new Date(afterCursor.eventAtMs + 1).toISOString(),
-      transcriptAfterMinId:    null,
-      chatAfterFloorIso:       sameMsIso,
+      transcriptAfterFloorIso:      lookbackFloorIso,
+      transcriptAfterMinId:         null,
+      tightTranscriptAfterFloorIso: new Date(afterCursor.eventAtMs + 1).toISOString(),
+      tightTranscriptAfterMinId:    null,
+      chatAfterFloorIso:            sameMsIso,
+    };
+  }
+
+  private mergeTranscriptBatch(
+    initial: TelemetryQueryBatchResult<TranscriptTelemetryRow>,
+    postCursor: TelemetryQueryBatchResult<TranscriptTelemetryRow>,
+  ): TelemetryQueryBatchResult<TranscriptTelemetryRow> {
+    const byId = new Map<string, TranscriptTelemetryRow>();
+    for (const row of initial.rows) {
+      byId.set(row.rowId, row);
+    }
+    for (const row of postCursor.rows) {
+      byId.set(row.rowId, row);
+    }
+    return {
+      rows:        [...byId.values()],
+      scannedRows: initial.scannedRows + postCursor.scannedRows,
+      rowCapHit:   postCursor.timedOut ? initial.rowCapHit : postCursor.rowCapHit,
+      timedOut:    initial.timedOut || postCursor.timedOut,
+    };
+  }
+
+  private mergeCliBatch(
+    initial: TelemetryQueryBatchResult<CliToolTelemetryRow>,
+    postCursor: TelemetryQueryBatchResult<CliToolTelemetryRow>,
+  ): TelemetryQueryBatchResult<CliToolTelemetryRow> {
+    const byKey = new Map<string, CliToolTelemetryRow>();
+    for (const row of initial.rows) {
+      byKey.set(`${ row.shape }\u0000${ row.rowId }\u0000${ row.subIndex }`, row);
+    }
+    for (const row of postCursor.rows) {
+      byKey.set(`${ row.shape }\u0000${ row.rowId }\u0000${ row.subIndex }`, row);
+    }
+    return {
+      rows:        [...byKey.values()],
+      scannedRows: initial.scannedRows + postCursor.scannedRows,
+      rowCapHit:   postCursor.timedOut ? initial.rowCapHit : postCursor.rowCapHit,
+      timedOut:    initial.timedOut || postCursor.timedOut,
     };
   }
 

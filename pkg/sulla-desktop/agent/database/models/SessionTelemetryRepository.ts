@@ -166,7 +166,16 @@ export interface TranscriptEventQueryParams {
   readonly afterFloorIso?: string | null;
   readonly afterMinId?: string | null;
   readonly rowCap: number;
+  readonly minPerBatch?: number;
   readonly previewLimitChars: number;
+  readonly walletPattern: string;
+  readonly timeoutMs?: number;
+}
+
+export interface TranscriptMessageThreadsQueryParams {
+  readonly threadIds: readonly string[];
+  readonly throughIso: string;
+  readonly throughTranscriptId?: string | null;
   readonly walletPattern: string;
   readonly timeoutMs?: number;
 }
@@ -176,6 +185,7 @@ export interface ChatEventQueryParams {
   readonly throughIso: string;
   readonly afterFloorIso?: string | null;
   readonly rowCap: number;
+  readonly minPerBatch?: number;
   readonly previewLimitChars: number;
   readonly walletPattern: string;
   readonly timeoutMs?: number;
@@ -263,6 +273,59 @@ export class SessionTelemetryRepository {
   }
 
   /**
+   * Lightweight index-aligned lookup returning the subset of `threadIds` that
+   * have at least one transcript `event_type = 'message'` row at or before
+   * `throughIso` (and optional `throughTranscriptId`), respecting the wallet
+   * seal and bounded by `withStatementTimeout`.
+   */
+  async fetchThreadsWithTranscriptMessages(
+    params: TranscriptMessageThreadsQueryParams,
+  ): Promise<{ readonly threadIds: ReadonlySet<string>; readonly timedOut: boolean }> {
+    const clean = this.cleanIds(params.threadIds);
+    const threadIds = new Set<string>();
+    if (clean.length === 0) return { threadIds, timedOut: false };
+
+    let timedOut = false;
+    for (const batch of this.chunk(clean)) {
+      const p = new SqlParamList();
+      const threadsParam = p.add(batch);
+      const throughParam = p.add(params.throughIso);
+      const walletParam = p.add(params.walletPattern);
+      const throughIdClause = this.isDigitString(params.throughTranscriptId)
+        ? `AND m.id <= ${ p.add(params.throughTranscriptId) }::bigint`
+        : '';
+
+      try {
+        const rows = await this.read<{ thread_id: string }>(`
+          SELECT t.thread_id
+          FROM unnest(${ threadsParam }::text[]) AS t(thread_id)
+          WHERE NOT (t.thread_id ~* ${ walletParam })
+            AND EXISTS (
+              SELECT 1
+              FROM agent_transcript_messages m
+              WHERE m.thread_id = t.thread_id
+                AND m.event_type = 'message'
+                AND COALESCE(m.event_at, m.ingested_at) <= ${ throughParam }::timestamptz
+                ${ throughIdClause }
+            )
+        `, p.values, params.timeoutMs);
+
+        for (const row of rows) {
+          if (row.thread_id) threadIds.add(row.thread_id);
+        }
+      } catch (err) {
+        if (this.isTimeoutError(err)) {
+          timedOut = true;
+          break;
+        }
+        throw err;
+      }
+    }
+
+    return { threadIds, timedOut };
+  }
+
+  /**
    * Reads non-`cli_event` transcript rows (`tool_call`, `graph_started`,
    * `graph_completed`, `graph_aborted`, `message`) on the
    * `(thread_id, event_type, COALESCE(event_at, ingested_at), id)` index.
@@ -278,24 +341,20 @@ export class SessionTelemetryRepository {
 
     const rowCap = Math.max(1, Math.floor(params.rowCap));
     const previewCap = Math.max(0, Math.floor(params.previewLimitChars));
+    const batches = this.chunk(cleanThreads);
+    const perBatchLimit = this.computePerBatchLimit(rowCap, batches.length, params.minPerBatch);
     const collected: TranscriptTelemetryRow[] = [];
     let scannedRows = 0;
     let rowCapHit = false;
     let timedOut = false;
 
-    for (const batch of this.chunk(cleanThreads)) {
-      const remaining = rowCap - collected.length;
-      if (remaining <= 0) {
-        rowCapHit = true;
-        break;
-      }
-
+    for (const batch of batches) {
       const p = new SqlParamList();
       const threadsParam = p.add(batch);
       const throughParam = p.add(params.throughIso);
       const walletParam = p.add(params.walletPattern);
       const previewParam = p.add(previewCap);
-      const limitParam = p.add(remaining + 1);
+      const limitParam = p.add(perBatchLimit + 1);
 
       const extraWhere: string[] = [];
       if (this.isDigitString(params.throughTranscriptId)) {
@@ -401,8 +460,8 @@ export class SessionTelemetryRepository {
         `, p.values, params.timeoutMs);
 
         scannedRows += rows.length;
-        const hitInBatch = rows.length > remaining;
-        const kept = hitInBatch ? rows.slice(0, remaining) : rows;
+        const hitInBatch = rows.length > perBatchLimit;
+        const kept = hitInBatch ? rows.slice(0, perBatchLimit) : rows;
         for (const row of kept) {
           collected.push({
             rowId:         row.row_id,
@@ -427,7 +486,6 @@ export class SessionTelemetryRepository {
         }
         if (hitInBatch) {
           rowCapHit = true;
-          break;
         }
       } catch (err) {
         if (this.isTimeoutError(err)) {
@@ -457,25 +515,21 @@ export class SessionTelemetryRepository {
 
     const rowCap = Math.max(1, Math.floor(params.rowCap));
     const previewCap = Math.max(0, Math.floor(params.previewLimitChars));
+    const batches = this.chunk(cleanThreads);
+    const perBatchLimit = this.computePerBatchLimit(rowCap, batches.length, params.minPerBatch);
     const collected: CliToolTelemetryRow[] = [];
     let scannedRows = 0;
     let rowCapHit = false;
     let timedOut = false;
 
-    for (const batch of this.chunk(cleanThreads)) {
-      const remaining = rowCap - scannedRows;
-      if (remaining <= 0) {
-        rowCapHit = true;
-        break;
-      }
-
+    for (const batch of batches) {
       const p = new SqlParamList();
       const threadsParam = p.add(batch);
       const throughParam = p.add(params.throughIso);
       const walletParam = p.add(params.walletPattern);
       const previewParam = p.add(previewCap);
-      const keepParam = p.add(remaining);
-      const limitParam = p.add(remaining + 1);
+      const keepParam = p.add(perBatchLimit);
+      const limitParam = p.add(perBatchLimit + 1);
 
       const extraWhere: string[] = [];
       if (this.isDigitString(params.throughTranscriptId)) {
@@ -680,8 +734,8 @@ export class SessionTelemetryRepository {
         `, p.values, params.timeoutMs);
 
         const batchScanned = Number(rows[0]?.scan_count ?? 0);
-        const hitInBatch = batchScanned > remaining;
-        scannedRows += Math.min(batchScanned, remaining);
+        const hitInBatch = batchScanned > perBatchLimit;
+        scannedRows += Math.min(batchScanned, perBatchLimit);
 
         for (const row of rows) {
           if (!row.shape || !row.row_id || !row.thread_id) continue;
@@ -708,7 +762,6 @@ export class SessionTelemetryRepository {
 
         if (hitInBatch) {
           rowCapHit = true;
-          break;
         }
       } catch (err) {
         if (this.isTimeoutError(err)) {
@@ -737,25 +790,21 @@ export class SessionTelemetryRepository {
 
     const rowCap = Math.max(1, Math.floor(params.rowCap));
     const previewCap = Math.max(0, Math.floor(params.previewLimitChars));
+    const batches = this.chunk(cleanThreads);
+    const perBatchLimit = this.computePerBatchLimit(rowCap, batches.length, params.minPerBatch);
     const collected: ChatTelemetryRow[] = [];
     const seenMessageIds = new Set<string>();
     let scannedRows = 0;
     let rowCapHit = false;
     let timedOut = false;
 
-    for (const batch of this.chunk(cleanThreads)) {
-      const remaining = rowCap - collected.length;
-      if (remaining <= 0) {
-        rowCapHit = true;
-        break;
-      }
-
+    for (const batch of batches) {
       const p = new SqlParamList();
       const threadsParam = p.add(batch);
       const throughParam = p.add(params.throughIso);
       const walletParam = p.add(params.walletPattern);
       const previewParam = p.add(previewCap);
-      const limitParam = p.add(remaining + 1);
+      const limitParam = p.add(perBatchLimit + 1);
       const afterClause = params.afterFloorIso
         ? `AND m.created_at >= ${ p.add(params.afterFloorIso) }::timestamptz`
         : '';
@@ -862,7 +911,7 @@ export class SessionTelemetryRepository {
               AND NOT (concat_ws(' ', m.tool_name, m.content, m.tool_calls::text, call.value::text, m.tool_result::text) ~* ${ walletParam })
               AND (
                 m.tool_call_id IS NULL
-                OR ${ this.chatWalletIdSeal('mc.transcript_thread_id', 'mc.thread_id', 'm.tool_call_id') }
+                OR ${ this.chatWalletIdSeal('mc.transcript_thread_id', 'mc.thread_id', 'mc.conversation_id', 'm.tool_call_id') }
               )
             ORDER BY m.created_at ASC, m.seq ASC, m.id ASC
             LIMIT ${ limitParam }::int
@@ -924,8 +973,8 @@ export class SessionTelemetryRepository {
         `, p.values, params.timeoutMs);
 
         scannedRows += rows.length;
-        const hitInBatch = rows.length > remaining;
-        const kept = hitInBatch ? rows.slice(0, remaining) : rows;
+        const hitInBatch = rows.length > perBatchLimit;
+        const kept = hitInBatch ? rows.slice(0, perBatchLimit) : rows;
         for (const row of kept) {
           if (seenMessageIds.has(row.message_id)) continue;
           seenMessageIds.add(row.message_id);
@@ -950,7 +999,6 @@ export class SessionTelemetryRepository {
         }
         if (hitInBatch) {
           rowCapHit = true;
-          break;
         }
       } catch (err) {
         if (this.isTimeoutError(err)) {
@@ -1417,6 +1465,7 @@ export class SessionTelemetryRepository {
           OR ${ this.chatWalletIdSeal(
             "COALESCE(NULLIF(btrim(ch.thread_state->'thread'->>'backendThreadId'), ''), NULLIF(btrim(ch.thread_id), ''), ch.id)",
             "COALESCE(NULLIF(btrim(ch.thread_id), ''), ch.id)",
+            'm.conversation_id',
             'm.tool_call_id',
           ) }
         )
@@ -1563,100 +1612,105 @@ export class SessionTelemetryRepository {
     const walletCallIds = new Set<string>();
     let walletOriginDetected = false;
 
-    const [convRows, jobRows, cursorRows] = await Promise.all([
-      cleanThreads.length > 0
-        ? this.read<{
-            id: string;
-            thread_id: string | null;
-            backend_thread_id: string | null;
-            wallet_origin_sql: boolean | null;
-          }>(`
-            WITH matched_ids AS (
-              SELECT ch.id FROM conversation_history ch WHERE ch.deleted_at IS NULL AND ch.id = ANY($1::text[])
-              UNION
-              SELECT ch.id FROM conversation_history ch WHERE ch.deleted_at IS NULL AND ch.thread_id = ANY($1::text[])
-              UNION
-              SELECT ch.id FROM conversation_history ch WHERE ch.deleted_at IS NULL AND ch.thread_state->'thread'->>'backendThreadId' = ANY($1::text[])
-            )
-            SELECT
-              ch.id,
-              NULLIF(btrim(ch.thread_id), '') AS thread_id,
-              NULLIF(btrim(ch.thread_state->'thread'->>'backendThreadId'), '') AS backend_thread_id,
-              (concat_ws(' ', ch.title, ch.summary, ch.last_summary, ch.last_message_preview, ch.url) ~* $2) AS wallet_origin_sql
-            FROM conversation_history ch
-            JOIN matched_ids m ON m.id = ch.id
-          `, [cleanThreads, walletPattern], timeoutMs)
-        : Promise.resolve([]),
-      cleanJobs.length > 0 || cleanThreads.length > 0
-        ? this.read<{
-            thread_id: string | null;
-            wallet_origin_sql: boolean | null;
-          }>(`
-            WITH matched_jobs AS (
-              SELECT j.job_id FROM agent_jobs j WHERE j.job_id = ANY($1::text[]) AND j.created_at <= $3::timestamptz
-              UNION
-              SELECT t.job_id FROM agent_job_tasks t JOIN agent_jobs j ON j.job_id = t.job_id
-              WHERE t.thread_id = ANY($2::text[]) AND j.created_at <= $3::timestamptz
-            )
-            SELECT
-              NULLIF(btrim(t.thread_id), '') AS thread_id,
-              (concat_ws(' ', t.label, t.summary, t.stop_reason, t.wait_reason, j.error, j.stop_reason, j.results::text) ~* $4) AS wallet_origin_sql
-            FROM matched_jobs mj
-            JOIN agent_jobs j ON j.job_id = mj.job_id
-            LEFT JOIN agent_job_tasks t ON t.job_id = j.job_id
-          `, [cleanJobs, cleanThreads, throughIso, walletPattern], timeoutMs)
-        : Promise.resolve([]),
-      cleanThreads.length > 0
-        ? this.read<{
-            skipped_wallet: number | string | null;
-            wallet_call_ids: string[] | null;
-            has_transcript_rows: boolean | null;
-          }>(`
-            SELECT
-              c.skipped_wallet,
-              c.wallet_call_ids,
-              EXISTS (
-                SELECT 1
-                FROM agent_transcript_messages m
-                WHERE m.thread_id = c.thread_id
-                  AND COALESCE(m.event_at, m.ingested_at) <= $2::timestamptz
-              ) AS has_transcript_rows
-            FROM agent_transcript_cursors c
-            WHERE c.thread_id = ANY($1::text[])
-          `, [cleanThreads, throughIso], timeoutMs)
-        : Promise.resolve([]),
-    ]);
+    // Phase 1: resolve conversation_history aliases and wallet-origin flags first.
+    if (cleanThreads.length > 0) {
+      const convRows = await this.read<{
+        id: string;
+        thread_id: string | null;
+        backend_thread_id: string | null;
+        wallet_origin_sql: boolean | null;
+      }>(`
+        WITH matched_ids AS (
+          SELECT ch.id FROM conversation_history ch WHERE ch.deleted_at IS NULL AND ch.id = ANY($1::text[])
+          UNION
+          SELECT ch.id FROM conversation_history ch WHERE ch.deleted_at IS NULL AND ch.thread_id = ANY($1::text[])
+          UNION
+          SELECT ch.id FROM conversation_history ch WHERE ch.deleted_at IS NULL AND ch.thread_state->'thread'->>'backendThreadId' = ANY($1::text[])
+        )
+        SELECT
+          ch.id,
+          NULLIF(btrim(ch.thread_id), '') AS thread_id,
+          NULLIF(btrim(ch.thread_state->'thread'->>'backendThreadId'), '') AS backend_thread_id,
+          (concat_ws(' ', ch.title, ch.summary, ch.last_summary, ch.last_message_preview, ch.url) ~* $2) AS wallet_origin_sql
+        FROM conversation_history ch
+        JOIN matched_ids m ON m.id = ch.id
+      `, [cleanThreads, walletPattern], timeoutMs);
 
-    for (const row of convRows) {
-      aliases.add(row.id);
-      if (row.thread_id) aliases.add(row.thread_id);
-      if (row.backend_thread_id) aliases.add(row.backend_thread_id);
-      if (row.wallet_origin_sql === true) walletOriginDetected = true;
-    }
-
-    for (const row of jobRows) {
-      if (row.thread_id) aliases.add(row.thread_id);
-      if (row.wallet_origin_sql === true) walletOriginDetected = true;
-    }
-
-    let skippedWalletTotal = 0;
-    let hasAnyTranscript = false;
-    for (const row of cursorRows) {
-      skippedWalletTotal += Number(row.skipped_wallet ?? 0);
-      hasAnyTranscript = hasAnyTranscript || row.has_transcript_rows === true;
-      if (Array.isArray(row.wallet_call_ids)) {
-        for (const callId of row.wallet_call_ids) {
-          if (callId) walletCallIds.add(callId);
-        }
+      for (const row of convRows) {
+        aliases.add(row.id);
+        if (row.thread_id) aliases.add(row.thread_id);
+        if (row.backend_thread_id) aliases.add(row.backend_thread_id);
+        if (row.wallet_origin_sql === true) walletOriginDetected = true;
       }
     }
-    if (skippedWalletTotal > 0 && !hasAnyTranscript) {
-      walletOriginDetected = true;
+
+    // Phase 2: query agent_jobs/agent_job_tasks using expanded conversation aliases and jobs.
+    const aliasesAfterConv = [...aliases];
+    if (cleanJobs.length > 0 || aliasesAfterConv.length > 0) {
+      const jobRows = await this.read<{
+        thread_id: string | null;
+        wallet_origin_sql: boolean | null;
+      }>(`
+        WITH matched_jobs AS (
+          SELECT j.job_id FROM agent_jobs j WHERE j.job_id = ANY($1::text[]) AND j.created_at <= $3::timestamptz
+          UNION
+          SELECT t.job_id FROM agent_job_tasks t JOIN agent_jobs j ON j.job_id = t.job_id
+          WHERE t.thread_id = ANY($2::text[]) AND j.created_at <= $3::timestamptz
+        )
+        SELECT
+          NULLIF(btrim(t.thread_id), '') AS thread_id,
+          (concat_ws(' ', t.label, t.summary, t.stop_reason, t.wait_reason, j.error, j.stop_reason, j.results::text) ~* $4) AS wallet_origin_sql
+        FROM matched_jobs mj
+        JOIN agent_jobs j ON j.job_id = mj.job_id
+        LEFT JOIN agent_job_tasks t ON t.job_id = j.job_id
+      `, [cleanJobs, aliasesAfterConv, throughIso, walletPattern], timeoutMs);
+
+      for (const row of jobRows) {
+        if (row.thread_id) aliases.add(row.thread_id);
+        if (row.wallet_origin_sql === true) walletOriginDetected = true;
+      }
+    }
+
+    // Phase 3: query agent_transcript_cursors using the complete expanded alias set.
+    const allAliases = [...aliases];
+    if (allAliases.length > 0) {
+      const cursorRows = await this.read<{
+        skipped_wallet: number | string | null;
+        wallet_call_ids: string[] | null;
+        has_transcript_rows: boolean | null;
+      }>(`
+        SELECT
+          c.skipped_wallet,
+          c.wallet_call_ids,
+          EXISTS (
+            SELECT 1
+            FROM agent_transcript_messages m
+            WHERE m.thread_id = c.thread_id
+              AND COALESCE(m.event_at, m.ingested_at) <= $2::timestamptz
+          ) AS has_transcript_rows
+        FROM agent_transcript_cursors c
+        WHERE c.thread_id = ANY($1::text[])
+      `, [allAliases, throughIso], timeoutMs);
+
+      let skippedWalletTotal = 0;
+      let hasAnyTranscript = false;
+      for (const row of cursorRows) {
+        skippedWalletTotal += Number(row.skipped_wallet ?? 0);
+        hasAnyTranscript = hasAnyTranscript || row.has_transcript_rows === true;
+        if (Array.isArray(row.wallet_call_ids)) {
+          for (const callId of row.wallet_call_ids) {
+            if (callId) walletCallIds.add(callId);
+          }
+        }
+      }
+      if (skippedWalletTotal > 0 && !hasAnyTranscript) {
+        walletOriginDetected = true;
+      }
     }
 
     return {
       walletOriginDetected,
-      aliases:       [...aliases],
+      aliases:       allAliases,
       walletCallIds: [...walletCallIds],
     };
   }
@@ -1664,38 +1718,66 @@ export class SessionTelemetryRepository {
   /**
    * SQL wallet-call-id seal matching `agent_transcript_cursors.wallet_call_ids`
    * (exact, or `-<id>` scoped suffix in either direction).
+   * Parenthesizes `threadExpr` and `callIdExpr` so PostgreSQL `||` never binds
+   * more tightly than JSONB `->`/`->>` operators.
    */
   private walletIdSeal(threadExpr: string, callIdExpr: string): string {
+    const thread = `(${ threadExpr })`;
+    const callId = `(${ callIdExpr })`;
     return `NOT EXISTS (
       SELECT 1 FROM agent_transcript_cursors wc
       CROSS JOIN LATERAL unnest(wc.wallet_call_ids) AS w(id)
-      WHERE wc.thread_id = ${ threadExpr }
-        AND ${ callIdExpr } IS NOT NULL
+      WHERE wc.thread_id = ${ thread }
+        AND ${ callId } IS NOT NULL
         AND (
-          ${ callIdExpr } = w.id
-          OR right(${ callIdExpr }, length(w.id) + 1) = '-' || regexp_replace(w.id, '[^A-Za-z0-9_.-]', '-', 'g')
-          OR right(w.id, length(${ callIdExpr }) + 1) = '-' || ${ callIdExpr }
+          ${ callId } = w.id
+          OR right(${ callId }, length(w.id) + 1) = '-' || (regexp_replace(w.id, '[^A-Za-z0-9_.-]', '-', 'g'))
+          OR right(w.id, length(${ callId }) + 1) = '-' || ${ callId }
         )
     )`;
   }
 
   /**
    * SQL wallet-call-id seal for chat tool rows (`tool_` prefix stripped, checked
-   * against both transcript thread and chat thread).
+   * against transcript thread, chat thread, and conversation_id).
+   * Parenthesizes all injected expressions for PostgreSQL `||` vs `->`/`->>` safety.
    */
-  private chatWalletIdSeal(transcriptThreadExpr: string, threadExpr: string, callIdExpr: string): string {
-    const normalized = `regexp_replace(${ callIdExpr }, '^tool_', '')`;
+  private chatWalletIdSeal(
+    transcriptThreadExpr: string,
+    threadExpr: string,
+    conversationIdExpr: string,
+    callIdExpr: string,
+  ): string {
+    const transcriptThread = `(${ transcriptThreadExpr })`;
+    const thread = `(${ threadExpr })`;
+    const conversationId = `(${ conversationIdExpr })`;
+    const callId = `(${ callIdExpr })`;
+    const normalized = `(regexp_replace(${ callId }, '^tool_', ''))`;
     return `NOT EXISTS (
       SELECT 1 FROM agent_transcript_cursors wc
       CROSS JOIN LATERAL unnest(wc.wallet_call_ids) AS w(id)
-      WHERE wc.thread_id IN (${ transcriptThreadExpr }, ${ threadExpr })
-        AND ${ callIdExpr } IS NOT NULL
+      WHERE wc.thread_id IN (${ transcriptThread }, ${ thread }, ${ conversationId })
+        AND ${ callId } IS NOT NULL
         AND (
           ${ normalized } = w.id
-          OR right(${ normalized }, length(w.id) + 1) = '-' || regexp_replace(w.id, '[^A-Za-z0-9_.-]', '-', 'g')
+          OR right(${ normalized }, length(w.id) + 1) = '-' || (regexp_replace(w.id, '[^A-Za-z0-9_.-]', '-', 'g'))
           OR right(w.id, length(${ normalized }) + 1) = '-' || ${ normalized }
         )
     )`;
+  }
+
+  /**
+   * Computes a bounded per-batch row limit for multi-batch thread scans so
+   * every 25-thread batch contributes its earliest rows before Node-side
+   * chronological merging (preventing later batches from being starved).
+   */
+  private computePerBatchLimit(rowCap: number, batchCount: number, minPerBatch?: number): number {
+    if (batchCount <= 1) return rowCap;
+    const fairShare = Math.ceil(rowCap / batchCount);
+    const floor = typeof minPerBatch === 'number' && Number.isFinite(minPerBatch)
+      ? Math.max(1, Math.floor(minPerBatch))
+      : 1;
+    return Math.min(rowCap, Math.max(floor, fairShare));
   }
 
   /** Converts a JSONB expression into display text without wrapping JSON strings in quotes. */
