@@ -10,10 +10,15 @@ const f = vi.hoisted(() => ({
   insertSql: [] as string[],
   initializedRoutes: [] as any[][],
   routeCreated: false,
+  backgroundLog: {
+    warn: vi.fn<(message?: unknown, ...args: unknown[]) => void>(),
+    info: vi.fn<(message?: unknown, ...args: unknown[]) => void>(),
+    debug: vi.fn<(message?: unknown, ...args: unknown[]) => void>(),
+  },
 }));
 
 vi.mock('electron', () => ({ Notification: { isSupported: () => false } }));
-vi.mock('@pkg/utils/logging', () => ({ default: { background: { warn: vi.fn(), info: vi.fn(), debug: vi.fn() } } }));
+vi.mock('@pkg/utils/logging', () => ({ default: { background: f.backgroundLog } }));
 vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: {
   queryOne: vi.fn(async(sql: string, params: any[] = []) => {
     if (sql.includes('initial_export_completed_at')) return { initial_export_completed_at: 'done' };
@@ -163,6 +168,9 @@ describe('published legacy agent registration retry', () => {
     packageRows.splice(0, packageRows.length, { ...defaultPackageRow });
     f.initializedRoutes = [];
     f.routeCreated = false;
+    f.backgroundLog.warn.mockClear();
+    f.backgroundLog.info.mockClear();
+    f.backgroundLog.debug.mockClear();
   });
 
   it('routes the exact approved model before registration and retries a failed projection without caching success', async() => {
@@ -386,14 +394,14 @@ describe('published legacy agent registration retry', () => {
     }
   }
 
-  /** Console lines the scan wrote: the one-per-scan export summary and any per-agent export warning. */
+  /** Background log lines the scan wrote: the one-per-scan export summary and any per-agent export warning. */
   function spyScanLogs() {
-    const info = vi.spyOn(console, 'info').mockImplementation(() => undefined);
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    f.backgroundLog.info.mockClear();
+    f.backgroundLog.warn.mockClear();
     return {
-      summaries: () => info.mock.calls.map(call => String(call[0])).filter(line => line.includes('runtime draft export')),
-      exportWarnings: () => warn.mock.calls.map(call => String(call[0])).filter(line => /export/i.test(line)),
-      restore: () => { info.mockRestore(); warn.mockRestore() },
+      summaries: () => f.backgroundLog.info.mock.calls.map(call => String(call[0])).filter(line => line.includes('runtime draft export')),
+      exportWarnings: () => f.backgroundLog.warn.mock.calls.map(call => call.map(String).join(' ')).filter(line => /export/i.test(line)),
+      restore: () => { f.backgroundLog.info.mockClear(); f.backgroundLog.warn.mockClear() },
     };
   }
 
