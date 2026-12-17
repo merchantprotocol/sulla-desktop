@@ -18,18 +18,21 @@ import { antigravityConversationKey } from './antigravityProfile';
 import { antigravityToolProtocol } from './antigravityToolProtocol';
 import { InfrastructureFailure } from './providerRecovery';
 import { ModelCliQuotaGateService } from './quota/ModelCliQuotaGateService';
+import { agentContainerOwnerStamp } from '../services/AgentContainerOwnership';
 import { agentContainerRuntimeRegistry } from '../services/AgentContainerRuntimeRegistry';
 
 import type { ChatMessage, StreamCallbacks } from './BaseLanguageModel';
 
-function antigravityArgs({ existingSession, model, effort, mcpSession, containerRuntime }: CliAgentRunContext): string[] {
+function antigravityArgs({ existingSession, model, effort, mcpSession, containerRuntime, allowNativeContainerTools }: CliAgentRunContext): string[] {
   if (containerRuntime) {
-    return [
+    const args = [
       'acp',
       '--gemini-dir', ANTIGRAVITY_CONTAINER_GEMINI_DIR,
       '--cloud_code_endpoint', containerRuntime.bridgeBaseUrl,
       '--disable-telemetry',
     ];
+    if (allowNativeContainerTools === false) args.push('--include-default-customizations=false');
+    return args;
   }
   if (mcpSession) return [...ANTIGRAVITY_COMMAND, 'acp', '--sandbox'];
   const args = [...ANTIGRAVITY_COMMAND, '--input-format', 'stream-json', '--output-format', 'stream-json', '--sandbox'];
@@ -111,9 +114,12 @@ export class AntigravityService extends CliAgentService {
   override async chatStream(messages: ChatMessage[], callbacks: StreamCallbacks, options: Parameters<CliAgentService['chatStream']>[2] = {}) {
     const metadata = options.state?.metadata;
     const isContainer = getProviderExecutionTransport().runtime === 'container';
+    if (metadata?.mcpOnlyTools === true && !isContainer) {
+      throw new InfrastructureFailure('Subconscious writer CLI execution requires an isolated non-root container; VM guest fallback is forbidden.');
+    }
     const authorized = Boolean(metadata?.threadId) && (
       isContainer
-        ? agentContainerRuntimeRegistry.ownsCurrentContainer(metadata.threadId)
+        ? agentContainerRuntimeRegistry.ownsCurrentContainer(metadata.threadId, agentContainerOwnerStamp.ownerOf(metadata))
         : isDesktopAntigravityThread(metadata) && agentContainerRuntimeRegistry.ownsCurrentDesktopChat(metadata.threadId)
     );
     if (!authorized) {

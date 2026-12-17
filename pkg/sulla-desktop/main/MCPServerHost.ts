@@ -45,6 +45,8 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { z } from 'zod';
 
 import { toolRegistry } from '@pkg/agent/tools/registry';
+import { domainMemoryToolManifests } from '@pkg/agent/tools/domainmemory/manifests';
+import type { FieldSchema } from '@pkg/agent/tools/ToolTypes';
 import { AgentDefinitionToolPolicy } from '@pkg/agent/services/AgentDefinitionToolPolicy';
 import type { ContainerSessionLeases } from '@pkg/agent/services/ContainerSessionLeases';
 import { agentContainerRuntimeRegistry, ContainerExecutionContextFactory, currentAgentContainerRuntime, type AgentContainerRuntimeBinding } from '@pkg/agent/services/AgentContainerRuntimeRegistry';
@@ -57,7 +59,7 @@ import {
 } from '@pkg/agent/tools/meta/askUserQuestionShared';
 import { configuredVaultBrokerProvider } from '@pkg/vault-broker';
 import { ClerkToolSessionResolver } from './ClerkToolSessionResolver';
-import { buildGraphToolHandler, resolveGraphToolSurface } from './graphToolSurface';
+import { buildGraphToolHandler, resolveGraphToolSurface, type GraphToolCallResult } from './graphToolSurface';
 import { AgentAwarenessPolicy } from '@pkg/agent/services/AgentAwarenessPolicy';
 import { firstRunTracePath } from './firstRun/firstRunTraceFile';
 import { DEFAULT_SESSION_TTL_MS, ToolSessionRegistry, type ToolSession } from './mcpToolSessions';
@@ -97,6 +99,62 @@ export interface AcquiredContainerSession {
   /** True when an existing container-scoped session was rebound rather than newly minted. */
   reused:     boolean;
 }
+
+interface DynamicMcpToolRegistrar {
+  registerTool(
+    name: string,
+    config: { description: string; inputSchema: Record<string, z.ZodTypeAny> },
+    handler: (args: Record<string, unknown>, extra: { signal: AbortSignal }) => Promise<GraphToolCallResult>,
+  ): unknown;
+}
+
+/** Converts declarative Sulla tool `schemaDef` records into Zod raw shapes for MCP `registerTool`. */
+class McpToolSchemaConverter {
+  toZodShape(schemaDef: Record<string, FieldSchema>): Record<string, z.ZodTypeAny> {
+    const shape: Record<string, z.ZodTypeAny> = {};
+    for (const [key, spec] of Object.entries(schemaDef)) {
+      if (!spec || typeof spec !== 'object') continue;
+      shape[key] = this.fieldToZod(spec);
+    }
+    return shape;
+  }
+
+  private fieldToZod(spec: FieldSchema): z.ZodTypeAny {
+    let schema: z.ZodTypeAny;
+    const enumValues = Array.isArray(spec.enum) && spec.enum.length > 0 && spec.enum.every(v => typeof v === 'string')
+      ? spec.enum as [string, ...string[]]
+      : null;
+
+    switch (spec.type) {
+    case 'enum':
+    case 'string':
+      schema = enumValues ? z.enum(enumValues) : z.string();
+      break;
+    case 'number':
+      schema = z.number();
+      break;
+    case 'boolean':
+      schema = z.boolean();
+      break;
+    case 'array':
+      schema = z.array(spec.items ? this.fieldToZod(spec.items) : z.any());
+      break;
+    case 'object':
+      schema = spec.properties ? z.object(this.toZodShape(spec.properties)) : z.record(z.any());
+      break;
+    case 'any':
+    default:
+      schema = z.any();
+      break;
+    }
+
+    if (spec.nullable) schema = schema.nullable();
+    if (spec.optional) schema = schema.optional();
+    if (spec.description) schema = schema.describe(spec.description);
+    return schema;
+  }
+}
+
 let hostInstance: MCPServerHost | null = null;
 
 export function getMCPServerHost(): MCPServerHost {
@@ -104,6 +162,16 @@ export function getMCPServerHost(): MCPServerHost {
   return hostInstance;
 }
 export class MCPServerHost {
+  private static readonly MCP_ONLY_SUPPRESSED_TOOLS: ReadonlySet<string> = new Set([
+    'ping',
+    'sulla_session_info',
+    'browse_tools',
+    'execute_workflow',
+    'ask_user_question',
+    'sulla_tool',
+    'browser_controller',
+  ]);
+
   private readonly clerkSessions: ClerkToolSessionResolver;
 
   constructor(private readonly agentAwarenessPolicy = new AgentAwarenessPolicy()) {
@@ -116,9 +184,10 @@ export class MCPServerHost {
   private starting: Promise<void> | null = null;
 
   private readonly sessions = new ToolSessionRegistry();
-  private containerProviderSessions = new WeakMap<ContainerSessionLeases, RegisteredSession>();
+  private containerProviderSessions = new WeakMap<ContainerSessionLeases, Map<string, RegisteredSession>>();
   private readonly executionContexts = new ContainerExecutionContextFactory();
   private readonly containerToolPolicy = new AgentDefinitionToolPolicy();
+  private readonly schemaConverter = new McpToolSchemaConverter();
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
 
   get running(): boolean {
@@ -173,10 +242,12 @@ export class MCPServerHost {
   }
 
   /**
-   * Acquire a stable per-container provider session (and its CLI lease) so
-   * turns inside one persistent container reuse the same `SULLA_TOOL_SESSION`,
-   * `LEASE_<SHA256>`, and MCP config instead of recreating them every turn.
-   * Outside a live container lease lifecycle, falls back to a per-turn session.
+   * Acquire a stable per-container, per-thread provider session (and its CLI
+   * lease) so turns for each thread inside a persistent container (including
+   * multiple concurrent domain writers sharing one container) reuse their own
+   * `SULLA_TOOL_SESSION`, `LEASE_<SHA256>`, and MCP config without clobbering
+   * other threads. Outside a live container lease lifecycle, or when `threadId`
+   * is missing/empty, falls back to a fresh uncached per-turn session.
    */
   acquireContainerSession(
     state: BaseThreadState,
@@ -186,10 +257,12 @@ export class MCPServerHost {
     if (!this.port) throw new Error(`${ LOG } cannot register session: server not started`);
     const runtime = binding ?? currentAgentContainerRuntime();
     const leases = runtime && agentContainerRuntimeRegistry.sessionLeases(runtime);
-    if (!leases || leases.isClosed) {
+    const threadId = typeof state?.metadata?.threadId === 'string' ? state.metadata.threadId.trim() : '';
+    if (!leases || leases.isClosed || !threadId) {
       return { session: this.registerSession(state, ttlMs, binding), persistent: false, reused: false };
     }
-    const existing = this.containerProviderSessions.get(leases);
+    let byThread = this.containerProviderSessions.get(leases);
+    const existing = byThread?.get(threadId);
     if (existing) {
       this.rebindSession(existing.id, state, ttlMs, binding);
       return { session: existing, persistent: true, reused: true };
@@ -198,14 +271,32 @@ export class MCPServerHost {
     const session: RegisteredSession = {
       ...base,
       revoke: () => {
-        if (this.containerProviderSessions.get(leases) === session) {
-          this.containerProviderSessions.delete(leases);
+        const currentByThread = this.containerProviderSessions.get(leases);
+        if (currentByThread?.get(threadId) === session) {
+          currentByThread.delete(threadId);
+          if (currentByThread.size === 0) this.containerProviderSessions.delete(leases);
         }
         base.revoke();
       },
     };
-    this.containerProviderSessions.set(leases, session);
+    if (!byThread) {
+      byThread = new Map<string, RegisteredSession>();
+      this.containerProviderSessions.set(leases, byThread);
+    }
+    byThread.set(threadId, session);
     return { session, persistent: true, reused: false };
+  }
+
+  /** Remove and revoke a single thread's cached container provider session (e.g. on domain writer reset/close). */
+  releaseContainerSession(leases: ContainerSessionLeases, threadId: string): void {
+    const key = typeof threadId === 'string' ? threadId.trim() : '';
+    if (!key) return;
+    const byThread = this.containerProviderSessions.get(leases);
+    const existing = byThread?.get(key);
+    if (!existing) return;
+    byThread!.delete(key);
+    if (byThread!.size === 0) this.containerProviderSessions.delete(leases);
+    existing.revoke();
   }
 
   ownLauncherSession(id: string): () => boolean {
@@ -378,7 +469,7 @@ export class MCPServerHost {
       this.sweepTimer = null;
     }
     this.sessions.clear();
-    this.containerProviderSessions = new WeakMap<ContainerSessionLeases, RegisteredSession>();
+    this.containerProviderSessions = new WeakMap<ContainerSessionLeases, Map<string, RegisteredSession>>();
     if (!s) return;
     await new Promise<void>((resolve) => {
       s.close(() => resolve());
@@ -434,6 +525,15 @@ export class MCPServerHost {
         return { content: [{ type: 'text' as const, text: JSON.stringify(info, null, 2) }] };
       },
     );
+
+    // MCP-only lockdown (e.g. domain memory writers): expose ONLY `ping`,
+    // `sulla_session_info`, and each explicitly allowed tool directly with its
+    // real JSON input schema. Suppress `execute_workflow`, `ask_user_question`,
+    // `browse_tools`, generic `sulla_tool`, and `browser_controller`.
+    if (session.state.metadata?.mcpOnlyTools === true) {
+      this.registerMcpOnlyTools(server, session);
+      return server;
+    }
 
     // execute_workflow — the whole reason this bridge exists. Delegates to
     // the same activateWorkflowOnState function that the in-process
@@ -684,6 +784,58 @@ export class MCPServerHost {
     registerGraphBrowserControllerMcp(server, session.state);
 
     return server;
+  }
+
+  private registerMcpOnlyTools(server: McpServer, session: ToolSession): void {
+    const projectionState = session.state;
+    const containerProjection = !!session.executionContext;
+    const definitionToolNames = containerProjection ? this.containerToolPolicy.definitionToolNames(projectionState.metadata) : null;
+    const graphAllowed = resolveGraphToolSurface(projectionState.metadata, this.agentAwarenessPolicy);
+    let candidateTools: string[];
+    if (definitionToolNames && graphAllowed) {
+      const graphSet = new Set(graphAllowed);
+      candidateTools = definitionToolNames.filter(name => graphSet.has(name));
+    } else if (definitionToolNames) {
+      candidateTools = this.agentAwarenessPolicy.filterToolNames(definitionToolNames, { agent_awareness: projectionState.metadata.agentAwareness });
+    } else {
+      candidateTools = graphAllowed ?? [];
+    }
+
+    const directTools = candidateTools.filter(name =>
+      name !== 'exec' && !MCPServerHost.MCP_ONLY_SUPPRESSED_TOOLS.has(name));
+    if (directTools.length === 0) return;
+
+    const dispatch = buildGraphToolHandler(
+      directTools,
+      name => toolRegistry.createTool(name),
+      {
+        state:              projectionState,
+        executionContext:   session.executionContext,
+        resolveClerkCaller: (name, signal) => this.clerkSessions.resolveSession(session.id, name, signal, projectionState),
+        executionTarget:    name => toolRegistry.getExecutionTarget(name),
+      },
+      this.agentAwarenessPolicy,
+    );
+
+    const registrar = server as unknown as DynamicMcpToolRegistrar;
+    for (const toolName of directTools) {
+      const { description, inputSchema } = this.directToolMetadata(toolName);
+      registrar.registerTool(
+        toolName,
+        { description, inputSchema },
+        (args, extra) => dispatch({ tool: toolName, args: args ?? {} }, extra),
+      );
+    }
+  }
+
+  private directToolMetadata(toolName: string): { description: string; inputSchema: Record<string, z.ZodTypeAny> } {
+    const manifest = domainMemoryToolManifests.find(entry => entry.name === toolName);
+    const schemaDef = toolRegistry.getSchemaDef?.(toolName) ?? manifest?.schemaDef;
+    const description = toolRegistry.getToolDescription?.(toolName) || manifest?.description || `Run the ${ toolName } tool.`;
+    const inputSchema = schemaDef
+      ? this.schemaConverter.toZodShape(schemaDef as Record<string, FieldSchema>)
+      : {};
+    return { description, inputSchema };
   }
 
   private containerExecutionContext(state: BaseThreadState, ttlMs: number, binding?: AgentContainerRuntimeBinding): ToolExecutionContext | undefined {

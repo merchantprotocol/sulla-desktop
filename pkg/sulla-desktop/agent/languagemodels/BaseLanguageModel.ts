@@ -239,6 +239,16 @@ export abstract class BaseLanguageModel {
     return false;
   }
 
+  /** True when this provider supports running inside an isolated agent container via container transport. */
+  supportsContainerTransport(): boolean {
+    return false;
+  }
+
+  /** Required container CLI binary path/name when this provider depends on an optional binary, or null otherwise. */
+  requiredContainerBinary(): string | null {
+    return null;
+  }
+
   constructor(config: LLMServiceConfig | RemoteProviderConfig) {
     this.config = config;
     this.model = config.model;
@@ -1033,4 +1043,14 @@ export interface ILLMService {
 export function isCliManagedLoop(provider: BaseLanguageModel | null | undefined): boolean {
   // Providers that predate managesOwnLoop (and test doubles) are not CLI-managed.
   return typeof provider?.managesOwnLoop === 'function' && provider.managesOwnLoop() === true;
+}
+
+/** True when a provider supports isolated container-transport execution. */
+export function supportsContainerTransport(provider: BaseLanguageModel | null | undefined): boolean {
+  return typeof provider?.supportsContainerTransport === 'function' && provider.supportsContainerTransport() === true;
+}
+
+/** Required container CLI binary for the provider, or null when built into the base image / not applicable. */
+export function requiredContainerBinary(provider: BaseLanguageModel | null | undefined): string | null {
+  return typeof provider?.requiredContainerBinary === 'function' ? provider.requiredContainerBinary() : null;
 }
