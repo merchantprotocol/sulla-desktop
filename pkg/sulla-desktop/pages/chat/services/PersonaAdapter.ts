@@ -155,6 +155,15 @@ type ProducerAwareBackendMessage = BackendMessage & {
   supersessionMarker?: boolean;
 };
 
+interface AgentTabSnapshotMessage {
+  id?:        string;
+  role?:      string;
+  content?:   unknown;
+  timestamp?: unknown;
+  createdAt?: unknown;
+  metadata?:  Record<string, unknown>;
+}
+
 export class PersonaAdapter {
   private projectorInstance?: BackendMessageProjector;
   private readonly voiceAgentRouting = new VoiceAgentRouting();
@@ -296,9 +305,9 @@ export class PersonaAdapter {
       console.warn('[PersonaAdapter] artifact load failed:', err));
     this.watchOptimisticUserMessages();
 
-    // Seed seen/signatures from any pre-existing cached persona rows (e.g. sleep/wake)
-    // without replaying them onto ChatController. Canonical restore/merge owns history,
-    // while subsequent post-mount live frames and mutations sync normally.
+    // Seed seen/signatures from pre-existing completed persona rows (e.g. sleep/wake)
+    // without replaying history onto ChatController, while syncing any uncompleted
+    // in-flight streaming/thinking bubbles so live turns stay visible and seal on run-end.
     this.seedPreExistingBackendMessages();
     if (opts.agentTabContractId && opts.agentTabThreadId) {
       void this.acknowledgeAndHydrateAgentTab(opts.agentTabContractId, opts.agentTabThreadId);
@@ -326,8 +335,7 @@ export class PersonaAdapter {
         if (previous !== undefined) {
           // Only uncompleted streaming/thinking projections depend on run state.
           for (const message of this.ci.messages.value) {
-            if ((message.kind === 'streaming' || message.kind === 'thinking')
-                && (message as { _completed?: boolean })._completed !== true) {
+            if (this.isUncompletedInFlightBubble(message)) {
               this.lastRawSignature.delete(message.id);
             }
           }
@@ -920,6 +928,17 @@ export class PersonaAdapter {
     const saved = existing?.createdAt;
     if (typeof saved !== 'number' || !Number.isFinite(saved) || saved <= 0 || saved === mapped.createdAt) return mapped;
     this.firstSeenAt?.set(backendId, saved);
+    if (mapped.kind === 'thinking' || mapped.kind === 'streaming' || mapped.kind === 'interim') {
+      const existingStartedAt = existing && 'startedAt' in existing
+        && typeof existing.startedAt === 'number' && Number.isFinite(existing.startedAt) && existing.startedAt > 0
+        ? existing.startedAt
+        : undefined;
+      return {
+        ...mapped,
+        createdAt: saved,
+        startedAt: existingStartedAt !== undefined ? Math.min(existingStartedAt, saved) : saved,
+      };
+    }
     return { ...mapped, createdAt: saved };
   }
 
@@ -954,12 +973,25 @@ export class PersonaAdapter {
     return status === 'approved' ? 'approved' : status === 'denied' ? 'denied' : 'timed_out';
   }
 
+  private isUncompletedInFlightBubble(message: BackendMessage): boolean {
+    return (message.kind === 'streaming' || message.kind === 'thinking')
+      && (message as { _completed?: boolean })._completed !== true;
+  }
+
   private seedPreExistingBackendMessages(): void {
+    let hasUncompletedInFlight = false;
     for (const message of this.ci.messages.value) {
       if (!message?.id) continue;
+      if (this.isUncompletedInFlightBubble(message)) {
+        hasUncompletedInFlight = true;
+        continue;
+      }
       this.seen.add(message.id);
       this.preExistingBackendIds.add(message.id);
       this.lastRawSignature.set(message.id, this.rawSignature(message));
+    }
+    if (hasUncompletedInFlight) {
+      this.syncMessages();
     }
   }
 
@@ -1111,7 +1143,9 @@ export class PersonaAdapter {
         this.supportOptions.awaitRestoreReady?.().catch(() => undefined),
       ]);
       if (this.disposed) return;
-      const rawMessages = Array.isArray(snapshot?.messages) ? snapshot.messages : [];
+      const rawMessages: readonly AgentTabSnapshotMessage[] = Array.isArray(snapshot?.messages)
+        ? snapshot.messages
+        : [];
       if (rawMessages.length === 0) return;
 
       const existingIds = new Set(this.controller.thread.value.messages.map(message => String(message.id)));
