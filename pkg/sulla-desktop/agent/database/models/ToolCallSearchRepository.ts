@@ -196,6 +196,17 @@ interface ScanSource {
   chunk: number;
 }
 
+/** Parameters for building an index-aligned transcript scan CTE. */
+interface TranscriptScanOptions {
+  columns:     string;
+  eventType:   'tool_call' | 'cli_event' | 'llm_call' | 'message';
+  scope:       ToolCallSearchScope;
+  p:           SqlParameterList;
+  limit:       number;
+  key?:        ToolCallScanKey | null;
+  extraWhere?: string;
+}
+
 /**
  * Read side of tool-call search over agent_transcript_messages (tool_call,
  * cli_event and llm_call rows) and conversation_messages tool rows. Every
@@ -218,6 +229,36 @@ interface ScanSource {
 export class ToolCallSearchRepository {
   /** Most Claude calls paired with their results in one statement. */
   private static readonly MAX_PAIRED_CALLS = 500;
+
+  /** Most recent task threads inspected for legacy/null-agent transcript rows on an agent-scoped scan. */
+  private static readonly AGENT_TASK_THREAD_CAP = 200;
+
+  /** Lower-cased shell tool names whose command text can invoke `sulla <tool>`. */
+  private static readonly SHELL_TOOL_NAMES: readonly string[] = [
+    'bash',
+    'shell',
+    'shell_command',
+    'exec',
+    'exechost',
+    'meta/exec',
+    'meta/exechost',
+    'exec_command',
+    'command_execution',
+    'local_shell',
+    'run_command',
+    'execute_command',
+  ];
+
+  /** Command-invocation prefix before `sulla <tool>` inside a shell command string. */
+  private static readonly SHELL_SULLA_PREFIX =
+    '(?:(?:^|\\r?\\n|[;|&(`])[ \\t]*'
+    + '|(?:^|[\\s;|&(`/])(?:ba|z|da|a)?sh(?:[ \\t]+-[a-z]+)*[ \\t]+-[a-z]*c[ \\t]+[\'"]?[ \\t]*)'
+    + '(?:(?:command|env|sudo|then|do|else|elif|time|exec|nohup)[ \\t]+'
+    + '|timeout[ \\t]+(?:(?:-[a-zA-Z0-9=-]+|[0-9.]+[smhd]?)[ \\t]+)+'
+    + '|[A-Za-z_][A-Za-z0-9_]*=(?:\'[^\']*\'|"[^"]*"|[^\\s\'"]*)[ \\t]+)*';
+
+  /** Right-side token boundary immediately after a shell `sulla <tool>` invocation. */
+  private static readonly SHELL_TOOL_BOUNDARY = '(?:$|[\\s\'"`;|&)\\]])';
 
   /** Words too common to narrow a trigram-index message search. */
   private static readonly STOP_WORDS: ReadonlySet<string> = new Set([
@@ -248,20 +289,19 @@ export class ToolCallSearchRepository {
     const argsCap = p.add(this.limits.argsChars);
     const resultCap = p.add(this.limits.resultChars);
     const fetch = p.add(this.limits.fetchRows);
-    const scopeSql = this.transcriptScope(scope, p);
-    const chunk = p.add(chunkRows);
-    const llmChunk = p.add(llmRows);
-    const from = (key: ToolCallScanKey | null | undefined) => this.keyset(key, p, 'COALESCE(event_at, ingested_at)', 'id', 'bigint');
     const filters = (alias: string) => `${ this.callFilters(scope, p, alias) } AND ${ this.walletIdSeal(alias) }`;
     const fallbackFilters = (alias: string) => `${ filters(alias) } AND ${ this.noToolCallRow(alias) }`;
 
     const rows = await this.read<RawCallRow>(`
       WITH tc_scan AS (
-        SELECT id, thread_id, job_id, agent_id, provider, COALESCE(event_at, ingested_at) AS at, raw_event
-        FROM agent_transcript_messages
-        WHERE event_type = 'tool_call' ${ scopeSql } ${ from(cursor.toolCall) }
-        ORDER BY COALESCE(event_at, ingested_at) DESC, id DESC
-        LIMIT ${ chunk }::int
+        ${ this.transcriptScanQuery({
+          columns:   'id, thread_id, job_id, agent_id, provider, COALESCE(event_at, ingested_at) AS at, raw_event',
+          eventType: 'tool_call',
+          scope,
+          p,
+          limit:     chunkRows,
+          key:       cursor.toolCall,
+        }) }
       ),
       tc AS (
         SELECT 'tool_call'::text AS shape, r.id::text AS row_id, r.thread_id, NULL::text AS conversation_id, r.job_id, r.agent_id,
@@ -273,11 +313,14 @@ export class ToolCallSearchRepository {
         FROM tc_scan r
       ),
       cli_scan AS (
-        SELECT id, thread_id, job_id, agent_id, raw_event->>'provider' AS provider, COALESCE(event_at, ingested_at) AS at, raw_event->'event' AS ev
-        FROM agent_transcript_messages
-        WHERE event_type = 'cli_event' ${ scopeSql } ${ from(cursor.cli) }
-        ORDER BY COALESCE(event_at, ingested_at) DESC, id DESC
-        LIMIT ${ chunk }::int
+        ${ this.transcriptScanQuery({
+          columns:   "id, thread_id, job_id, agent_id, raw_event->>'provider' AS provider, COALESCE(event_at, ingested_at) AS at, raw_event->'event' AS ev",
+          eventType: 'cli_event',
+          scope,
+          p,
+          limit:     chunkRows,
+          key:       cursor.cli,
+        }) }
       ),
       cli AS (
         SELECT 'claude_cli'::text AS shape, r.id::text || ':' || block.ordinality AS row_id, r.thread_id, NULL::text AS conversation_id,
@@ -310,12 +353,14 @@ export class ToolCallSearchRepository {
           AND ${ this.noCodexCompletion('r') }
       ),
       llm_scan AS (
-        SELECT id, thread_id, job_id, agent_id, provider, COALESCE(event_at, ingested_at) AS at,
-               CASE WHEN raw_event->>'direction' = 'response' THEN raw_event->'toolCalls' END AS calls
-        FROM agent_transcript_messages
-        WHERE event_type = 'llm_call' ${ scopeSql } ${ from(cursor.llm) }
-        ORDER BY COALESCE(event_at, ingested_at) DESC, id DESC
-        LIMIT ${ llmChunk }::int
+        ${ this.transcriptScanQuery({
+          columns:   "id, thread_id, job_id, agent_id, provider, COALESCE(event_at, ingested_at) AS at, CASE WHEN raw_event->>'direction' = 'response' THEN raw_event->'toolCalls' END AS calls",
+          eventType: 'llm_call',
+          scope,
+          p,
+          limit:     llmRows,
+          key:       cursor.llm,
+        }) }
       ),
       llm AS (
         SELECT 'llm_call'::text AS shape, r.id::text || ':' || c.ordinality AS row_id, r.thread_id, NULL::text AS conversation_id,
@@ -500,12 +545,11 @@ export class ToolCallSearchRepository {
     const radius = p.add(options.snippetRadius ?? 160);
     const wallet = p.add(walletPattern);
     const fetch = p.add(this.limits.fetchRows);
-    const transcriptScope = this.transcriptScope(scope, p);
     const conversationScope = this.chatConversationScope(scope, p);
     const messageWindow = this.chatMessageWindow(scope, p);
-    const scanRows = p.add(this.limits.messageScanRows);
     const candidates = this.indexCandidateTerms(terms);
     const indexed = candidates.length > 0;
+    const chatScanRows = indexed ? p.add(this.limits.messageScanRows) : '';
     const scanConversations = indexed ? '' : p.add(this.limits.messageScanConversations);
     const transcriptAny = indexed ? `AND (${ candidates.map(term => this.termMatch(term, p, "(raw_event->>'content')")).join(' OR ') })` : '';
     const chatAny = indexed ? `AND (${ candidates.map(term => this.termMatch(term, p, 'm.content')).join(' OR ') })` : '';
@@ -520,7 +564,7 @@ export class ToolCallSearchRepository {
         WHERE m.deleted_at IS NULL AND m.tool_name IS NULL ${ chatAny } ${ messageWindow }
           AND ch.deleted_at IS NULL ${ conversationScope }
         ORDER BY m.created_at DESC, m.seq DESC
-        LIMIT ${ scanRows }::int
+        LIMIT ${ chatScanRows }::int
       )`
       : `
       chat_scan AS (
@@ -545,11 +589,14 @@ export class ToolCallSearchRepository {
       at: Date | string | null; matched: number[] | null; snippet: string | null; transcript_scanned: number | string; chat_scanned: number | string;
     }>(`
       WITH transcript_scan AS (
-        SELECT thread_id, role, COALESCE(event_at, ingested_at) AS at, id, raw_event->>'content' AS content
-        FROM agent_transcript_messages
-        WHERE event_type = 'message' ${ transcriptAny } ${ transcriptScope }
-        ORDER BY COALESCE(event_at, ingested_at) DESC, id DESC
-        LIMIT ${ scanRows }::int
+        ${ this.transcriptScanQuery({
+          columns:    "thread_id, role, COALESCE(event_at, ingested_at) AS at, id, raw_event->>'content' AS content",
+          eventType:  'message',
+          scope,
+          p,
+          limit:      this.limits.messageScanRows,
+          extraWhere: transcriptAny,
+        }) }
       ),${ chatSource }
       SELECT u.*, s.*
       FROM (SELECT (SELECT count(*) FROM transcript_scan)::int AS transcript_scanned,
@@ -929,16 +976,146 @@ export class ToolCallSearchRepository {
     return parts.map(part => `AND ${ part }`).join(' ');
   }
 
-  private transcriptScope(scope: ToolCallSearchScope, p: SqlParameterList): string {
+  /**
+   * Builds an index-aligned scan over `agent_transcript_messages` for one event
+   * type, avoiding `OR` and `ANY()` predicates that defeat B-tree index order
+   * scans on scoped `conversationId`, `jobId` or `agent` searches.
+   */
+  private transcriptScanQuery(options: TranscriptScanOptions): string {
+    const { columns, eventType, scope, p, limit, key, extraWhere = '' } = options;
+    if (key === null) {
+      return `SELECT ${ columns } FROM agent_transcript_messages WHERE FALSE`;
+    }
+
+    const limitParam = p.add(limit);
+    const keyset = this.keyset(key, p, 'COALESCE(event_at, ingested_at)', 'id', 'bigint');
+
+    if (scope.threadIds?.length) {
+      const threads = p.add(this.idSet(scope.threadIds));
+      const remaining = this.transcriptRemainingFilters(scope, p, 'threadIds');
+      return `
+        SELECT m.*
+        FROM unnest(${ threads }::text[]) AS scope_t(tid)
+        CROSS JOIN LATERAL (
+          SELECT ${ columns }
+          FROM agent_transcript_messages
+          WHERE thread_id = scope_t.tid AND event_type = '${ eventType }' ${ remaining } ${ keyset } ${ extraWhere }
+          ORDER BY COALESCE(event_at, ingested_at) DESC, id DESC
+          LIMIT ${ limitParam }::int
+        ) m
+        ORDER BY m.at DESC, m.id DESC
+        LIMIT ${ limitParam }::int`;
+    }
+
+    if (scope.jobId) {
+      const job = p.add(scope.jobId);
+      const remaining = this.transcriptRemainingFilters(scope, p, 'jobId');
+      return `
+        SELECT u.*
+        FROM (
+          SELECT DISTINCT ON (id) *
+          FROM (
+            (
+              SELECT ${ columns }
+              FROM agent_transcript_messages
+              WHERE job_id = ${ job } AND event_type = '${ eventType }' ${ remaining } ${ keyset } ${ extraWhere }
+              ORDER BY COALESCE(event_at, ingested_at) DESC, id DESC
+              LIMIT ${ limitParam }::int
+            )
+            UNION ALL
+            (
+              SELECT m.*
+              FROM (
+                SELECT DISTINCT thread_id AS tid
+                FROM agent_job_tasks
+                WHERE job_id = ${ job } AND thread_id IS NOT NULL
+              ) jt
+              CROSS JOIN LATERAL (
+                SELECT ${ columns }
+                FROM agent_transcript_messages
+                WHERE thread_id = jt.tid AND event_type = '${ eventType }' ${ remaining } ${ keyset } ${ extraWhere }
+                ORDER BY COALESCE(event_at, ingested_at) DESC, id DESC
+                LIMIT ${ limitParam }::int
+              ) m
+            )
+          ) combined
+          ORDER BY id
+        ) u
+        ORDER BY u.at DESC, u.id DESC
+        LIMIT ${ limitParam }::int`;
+    }
+
+    if (scope.agent) {
+      const agent = p.add(scope.agent);
+      const remaining = this.transcriptRemainingFilters(scope, p, 'agent');
+      return `
+        SELECT u.*
+        FROM (
+          SELECT DISTINCT ON (id) *
+          FROM (
+            (
+              SELECT ${ columns }
+              FROM agent_transcript_messages
+              WHERE agent_id = ${ agent } AND event_type = '${ eventType }' ${ remaining } ${ keyset } ${ extraWhere }
+              ORDER BY COALESCE(event_at, ingested_at) DESC, id DESC
+              LIMIT ${ limitParam }::int
+            )
+            UNION ALL
+            (
+              SELECT m.*
+              FROM (
+                SELECT thread_id AS tid
+                FROM (
+                  SELECT DISTINCT ON (thread_id) thread_id, job_id
+                  FROM agent_job_tasks
+                  WHERE agent_id = ${ agent } AND thread_id IS NOT NULL
+                  ORDER BY thread_id, job_id DESC
+                ) t
+                ORDER BY job_id DESC
+                LIMIT ${ ToolCallSearchRepository.AGENT_TASK_THREAD_CAP }
+              ) jt
+              CROSS JOIN LATERAL (
+                SELECT ${ columns }
+                FROM agent_transcript_messages
+                WHERE thread_id = jt.tid AND event_type = '${ eventType }'
+                  AND (agent_id IS NULL OR agent_id <> ${ agent }) ${ remaining } ${ keyset } ${ extraWhere }
+                ORDER BY COALESCE(event_at, ingested_at) DESC, id DESC
+                LIMIT ${ limitParam }::int
+              ) m
+            )
+          ) combined
+          ORDER BY id
+        ) u
+        ORDER BY u.at DESC, u.id DESC
+        LIMIT ${ limitParam }::int`;
+    }
+
+    const remaining = this.transcriptRemainingFilters(scope, p);
+    return `
+      SELECT ${ columns }
+      FROM agent_transcript_messages
+      WHERE event_type = '${ eventType }' ${ remaining } ${ keyset } ${ extraWhere }
+      ORDER BY COALESCE(event_at, ingested_at) DESC, id DESC
+      LIMIT ${ limitParam }::int`;
+  }
+
+  /** Secondary scope predicates applied inside each transcript scan branch. */
+  private transcriptRemainingFilters(
+    scope: ToolCallSearchScope,
+    p: SqlParameterList,
+    primary?: 'threadIds' | 'jobId' | 'agent',
+  ): string {
     const parts: string[] = [];
     if (scope.since) parts.push(`COALESCE(event_at, ingested_at) >= ${ p.add(scope.since.toISOString()) }::timestamptz`);
     if (scope.before) parts.push(`COALESCE(event_at, ingested_at) < ${ p.add(scope.before.toISOString()) }::timestamptz`);
-    if (scope.threadIds?.length) parts.push(`thread_id = ANY(${ p.add(this.idSet(scope.threadIds)) }::text[])`);
-    if (scope.jobId) {
+    if (primary !== 'threadIds' && scope.threadIds?.length) {
+      parts.push(`thread_id = ANY(${ p.add(this.idSet(scope.threadIds)) }::text[])`);
+    }
+    if (primary !== 'jobId' && scope.jobId) {
       const job = p.add(scope.jobId);
       parts.push(`(job_id = ${ job } OR thread_id IN (SELECT t.thread_id FROM agent_job_tasks t WHERE t.job_id = ${ job } AND t.thread_id IS NOT NULL))`);
     }
-    if (scope.agent) {
+    if (primary !== 'agent' && scope.agent) {
       const agent = p.add(scope.agent);
       parts.push(`(agent_id = ${ agent } OR thread_id IN (SELECT t.thread_id FROM agent_job_tasks t WHERE t.agent_id = ${ agent } AND t.thread_id IS NOT NULL LIMIT 5000))`);
     }
@@ -981,7 +1158,7 @@ export class ToolCallSearchRepository {
   /**
    * Matches the logged tool name exactly, as a namespaced suffix
    * (`server/tool`, `mcp__server__tool`), as a prefix when the filter ends in
-   * `/`, or a shell call running `sulla <tool>`.
+   * `/`, or a shell call executing `sulla <tool>` in command position.
    */
   private toolPredicate(tool: string, p: SqlParameterList, alias: string): string {
     const name = `lower(COALESCE(${ alias }.tool_name, ''))`;
@@ -990,11 +1167,24 @@ export class ToolCallSearchRepository {
     const exact = p.add(lowered);
     const suffix = p.add(`%/${ escaped }`);
     const mcpSuffix = p.add(`%\\_\\_${ this.escapeLike(lowered.replace(/\//g, '_')) }`);
-    const shell = p.add(`%sulla ${ escaped }%`);
+    const shellTools = ToolCallSearchRepository.SHELL_TOOL_NAMES.map(item => `'${ item }'`).join(', ');
+    const shellPattern = p.add(this.shellSullaPattern(lowered));
     const clauses = [`${ name } = ${ exact }`, `${ name } LIKE ${ suffix } ESCAPE '\\'`, `${ name } LIKE ${ mcpSuffix } ESCAPE '\\'`];
     if (lowered.endsWith('/')) clauses.push(`${ name } LIKE ${ p.add(`${ escaped }%`) } ESCAPE '\\'`);
-    clauses.push(`(${ name } IN ('bash', 'shell', 'exec', 'exec_command', 'command_execution', 'local_shell') AND ${ alias }.args_full ILIKE ${ shell } ESCAPE '\\')`);
+    clauses.push(`(${ name } IN (${ shellTools }) AND ${ this.shellCommandText(alias) } ~* ${ shellPattern })`);
     return `(${ clauses.join(' OR ') })`;
+  }
+
+  /** Extracts the shell command string from structured tool args, falling back to raw args text. */
+  private shellCommandText(alias: string): string {
+    return `COALESCE(${ alias }.args_json->>'CommandLine', CASE jsonb_typeof(${ alias }.args_json->'command') WHEN 'string' THEN ${ alias }.args_json->>'command' WHEN 'array' THEN (SELECT string_agg(elem, ' ') FROM jsonb_array_elements_text(${ alias }.args_json->'command') AS elem) END, ${ alias }.args_json->>'cmd', ${ alias }.args_full)`;
+  }
+
+  /** Builds a POSIX regex matching `sulla <tool>` in command-invocation position with strict right boundary. */
+  private shellSullaPattern(loweredTool: string): string {
+    const escapedTool = this.escapeRegex(loweredTool);
+    const toolMatch = loweredTool.endsWith('/') ? `${ escapedTool }[a-z0-9_.-]+` : escapedTool;
+    return `${ ToolCallSearchRepository.SHELL_SULLA_PREFIX }sulla[ \\t]+${ toolMatch }${ ToolCallSearchRepository.SHELL_TOOL_BOUNDARY }`;
   }
 
   /** The SQL form of ToolCallOutcomeClassifier's failure signals. */
@@ -1065,6 +1255,10 @@ export class ToolCallSearchRepository {
 
   private escapeLike(value: string): string {
     return value.replace(/[\\%_]/g, character => `\\${ character }`);
+  }
+
+  private escapeRegex(value: string): string {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   }
 
   private millis(value: Date | string | null): number {
