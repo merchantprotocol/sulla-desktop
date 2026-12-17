@@ -60,6 +60,15 @@ export interface BrokerInjection {
   scheme?: 'Bearer' | 'Basic' | 'BasicClient' | 'Bot' | 'GitHubBasic' | 'Token' | 'raw';
 }
 
+export interface BrokerTwilioOptions {
+  /** Tool action name for audit records only; never used for authorization. */
+  action?:     string;
+  /** Destructive writes require raw JSON boolean true; never coerced. */
+  confirm?:    unknown;
+  /** Caller epoch-ms deadline; bounded server-side to at most now + 15000 ms. */
+  deadlineAt?: number;
+}
+
 export interface BrokerExecuteRequest {
   claims:        BrokerClaims;
   operation:     string;
@@ -81,6 +90,8 @@ export interface BrokerExecuteRequest {
     action?: string;
     binding?: { taskIndex: number; generation: string };
   };
+  /** Optional Twilio audit/confirm/deadline metadata; never forwarded upstream. */
+  twilio?:       BrokerTwilioOptions;
   /** 'base64': raw upstream bytes returned base64-encoded in body (Files sync chunk reads only). */
   responseType?: 'json' | 'text' | 'stream' | 'binary-stream' | 'base64';
 }
