@@ -327,6 +327,7 @@ export class TelemetryBundleExportService {
           transcriptEntries: safeTranscriptEntries,
           chatEntries:       safeChatEntries,
           coverage,
+          excludedIds:       prepared.allExcludedIds,
           maxBundleBytes:    opts.maxBundleBytes,
         });
         if (!built.ok) return built;
@@ -346,6 +347,7 @@ export class TelemetryBundleExportService {
           chatEntries:       safeChatEntries,
           counts,
           coverage,
+          excludedIds:       prepared.allExcludedIds,
           maxBundleBytes:    opts.maxBundleBytes,
         });
         if (!built.ok) return built;
@@ -704,6 +706,7 @@ export class TelemetryBundleExportService {
     readonly transcriptEntries: readonly ExportedTranscriptEntry[];
     readonly chatEntries: readonly ExportedChatEntry[];
     readonly coverage: TelemetryCoverage;
+    readonly excludedIds: ReadonlySet<string>;
     readonly maxBundleBytes: number;
   }): TelemetryExportResult<{ readonly contentDigest: string; readonly serialized: string }> {
     const payloadWithoutDigest = {
@@ -751,7 +754,7 @@ export class TelemetryBundleExportService {
     }
 
     // MF-6: Final full-string pre-write wallet leak assertion BEFORE touching disk.
-    this.walletGuard.assertNoWalletLeak(serialized, undefined, 'serialized json telemetry bundle');
+    this.walletGuard.assertNoWalletLeak(serialized, input.excludedIds, 'serialized json telemetry bundle');
 
     return {
       ok:   true,
@@ -772,6 +775,7 @@ export class TelemetryBundleExportService {
     readonly chatEntries: readonly ExportedChatEntry[];
     readonly counts: TelemetryExportCounts;
     readonly coverage: TelemetryCoverage;
+    readonly excludedIds: ReadonlySet<string>;
     readonly maxBundleBytes: number;
   }): TelemetryExportResult<{ readonly contentDigest: string; readonly lines: readonly string[] }> {
     const bodyRecords: TelemetryBundleNdjsonRecord[] = [
@@ -811,7 +815,7 @@ export class TelemetryBundleExportService {
     for (const record of bodyRecords) {
       const line = `${ this.canonicalJsonStringify(record) }\n`;
       // MF-6: Assert every NDJSON line is wallet-clean BEFORE any disk write.
-      this.walletGuard.assertNoWalletLeak(line, undefined, `serialized ndjson ${ record.recordType }`);
+      this.walletGuard.assertNoWalletLeak(line, input.excludedIds, `serialized ndjson ${ record.recordType }`);
       const lineBytes = Buffer.byteLength(line, 'utf8');
       totalBytes += lineBytes;
       if (totalBytes > input.maxBundleBytes) {
@@ -834,7 +838,7 @@ export class TelemetryBundleExportService {
       coverage:      input.coverage,
     };
     const footerLine = `${ this.canonicalJsonStringify(footer) }\n`;
-    this.walletGuard.assertNoWalletLeak(footerLine, undefined, 'serialized ndjson footer');
+    this.walletGuard.assertNoWalletLeak(footerLine, input.excludedIds, 'serialized ndjson footer');
 
     totalBytes += Buffer.byteLength(footerLine, 'utf8');
     if (totalBytes > input.maxBundleBytes) {

@@ -461,24 +461,24 @@ export class TelemetryScopeResolver {
       if (task.agentId) node.agentId = task.agentId;
       const safeLabel = this.walletGuard.scrubSafeLabel(task.label, null);
       if (safeLabel) node.label = safeLabel;
-      const createdAt = task.startedAtMs !== null && task.startedAtMs > 0
+      const startedAt = task.startedAtMs !== null && task.startedAtMs > 0
         ? new Date(task.startedAtMs).toISOString()
-        : task.createdAt;
+        : null;
+      const startedWithinBoundary = startedAt !== null && this.isAtOrBefore(startedAt, through);
+      const createdAt = startedWithinBoundary ? startedAt : task.createdAt;
       if (createdAt && (!node.createdAt || createdAt < node.createdAt)) {
         node.createdAt = createdAt;
       }
       const rawFinishedAt = task.finishedAtMs !== null && task.finishedAtMs > 0
         ? new Date(task.finishedAtMs).toISOString()
         : task.finishedAt;
-      const finishedAfterCutoff = rawFinishedAt !== null && !this.isAtOrBefore(rawFinishedAt, through);
+      const finishedAfterCutoff = rawFinishedAt !== null && rawFinishedAt.length > 0
+        && !this.isAtOrBefore(rawFinishedAt, through);
       if (rawFinishedAt && !finishedAfterCutoff) {
         node.finishedAt = rawFinishedAt;
       }
       if (finishedAfterCutoff) {
-        const startedBeforeCutoff = task.startedAtMs !== null
-          && task.startedAtMs > 0
-          && this.isAtOrBefore(new Date(task.startedAtMs).toISOString(), through);
-        node.status = startedBeforeCutoff ? 'running' : 'queued';
+        node.status = startedWithinBoundary ? 'running' : 'queued';
       } else if (task.taskStatus || task.jobStatus) {
         node.status = task.taskStatus ?? task.jobStatus;
       }

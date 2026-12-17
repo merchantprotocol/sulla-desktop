@@ -37,6 +37,7 @@ export interface SessionTimelineNormalizeInput {
   readonly chatRows: readonly ChatTelemetryRow[];
   readonly jobRows: readonly JobLifecycleTelemetryRow[];
   readonly walletCallIdsByThread: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly knownTranscriptMessageThreads?: ReadonlySet<string>;
   readonly includeInputs: boolean;
   readonly includeOutputs: boolean;
   readonly previewByteBudget: number;
@@ -63,12 +64,12 @@ interface TranscriptToolFingerprint {
  * records strictly bounded by `boundary.through` (and `throughTranscriptId`).
  */
 export class SessionTimelineNormalizer {
+  static readonly CHAT_TWIN_WINDOW_MS = 120_000;
   private static readonly SHELL_TOOL_SET: ReadonlySet<string> = new Set<string>(SHELL_TOOL_NAMES);
   private static readonly DIGITS_RE = /^\d+$/;
   private static readonly UNSAFE_ID_RE = /[:\s\u0000-\u001f\u007f]/;
   private static readonly ISO_8601_UTC_OR_OFFSET_RE =
     /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
-  private static readonly CHAT_TWIN_WINDOW_MS = 120_000;
   private static readonly MAX_ERROR_CHARS = 240;
 
   constructor(
@@ -146,6 +147,13 @@ export class SessionTimelineNormalizer {
     const transcriptToolFingerprints = new Map<string, TranscriptToolFingerprint[]>();
     const threadsWithAnyTranscript = new Set<string>();
     const threadsWithTranscriptMessages = new Set<string>();
+    if (input.knownTranscriptMessageThreads) {
+      for (const threadId of input.knownTranscriptMessageThreads) {
+        const canonical = this.canonicalize(boundary, threadId);
+        threadsWithTranscriptMessages.add(canonical);
+        threadsWithAnyTranscript.add(canonical);
+      }
+    }
 
     // 1. Normalize non-cli transcript rows (`tool_call`, `graph_*`, `message`).
     for (const row of input.transcriptRows) {
@@ -441,6 +449,7 @@ export class SessionTimelineNormalizer {
       const canonicalThreadId = this.canonicalize(boundary, row.transcriptThreadId || row.threadId || row.conversationId);
       if (this.isWalletCall(row.callId, row.threadId, canonicalThreadId, walletByCanonical)) continue;
       if (this.isWalletCall(row.callId, row.transcriptThreadId, canonicalThreadId, walletByCanonical)) continue;
+      if (this.isWalletCall(row.callId, row.conversationId, canonicalThreadId, walletByCanonical)) continue;
 
       const treeNode = treeNodeByThread.get(canonicalThreadId);
       const safeRowId = this.safeChatRowId(row.messageId, row.seq);

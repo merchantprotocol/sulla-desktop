@@ -2340,7 +2340,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     let bestModel: string | undefined;
     let bestTokens = -1;
     for (const [rawKey, rawEntry] of Object.entries(modelUsage as Record<string, unknown>)) {
-      const model = this.nonSyntheticModel(rawKey);
+      const model = this.nonGenericModel(rawKey);
       if (!model) continue;
       const tokens = this.modelUsageTokens(rawEntry);
       if (bestModel === undefined || tokens > bestTokens) {
@@ -2372,10 +2372,10 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
 
   private resolveResultModel(parsed: any, reportedModel?: string, initModel?: string): string | undefined {
     return (
-      this.nonSyntheticModel(parsed?.model) ??
+      this.nonGenericModel(parsed?.model) ??
       this.primaryModelUsageKey(parsed?.modelUsage) ??
-      this.nonSyntheticModel(reportedModel) ??
-      this.nonSyntheticModel(initModel) ??
+      this.nonGenericModel(reportedModel) ??
+      this.nonGenericModel(initModel) ??
       this.nonGenericModel(this.getModel())
     );
   }
