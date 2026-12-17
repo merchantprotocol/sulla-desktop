@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { ReturnedTaskSettlement } from './ReturnedTaskSettlement';
+import { WaitingChildrenResolver } from './WaitingChildrenResolver';
 import { agentJobProvider } from '../app/Providers/AgentJobServiceProvider';
 import { deliverJobCompletion, returnedJobResult } from '../tools/agents/jobDelivery';
 import { completeJob, getJob, parkJobTask, recordTaskCompletionOnce, resumeParkedJob } from '../tools/agents/jobRegistry';
@@ -43,6 +44,7 @@ export class AgentJobLifecycleService {
     private readonly resumeTask: (jobId: string, taskIndex: number) => Promise<unknown>,
     private readonly settleReturn: (jobId: string, taskIndex: number) => Promise<boolean> = () => Promise.resolve(false),
     private readonly settleDelay: SettleRetryDelay = new TimerSettleRetryDelay(),
+    private readonly resolveWaitingChildren: (jobId: string, taskIndex: number) => Promise<number> = () => Promise.resolve(0),
   ) {}
 
   openChildren(threadId: string): Promise<number> {
@@ -183,7 +185,7 @@ export class AgentJobLifecycleService {
 
   /** Re-park only if the woken turn ended without completing the job (still 'running'). */
   async endWakeTurn(jobId: string, taskIndex: number): Promise<void> {
-    await this.parkTask(jobId, taskIndex, 0);
+    await this.parkWithWaitingCount(jobId, taskIndex);
   }
 
   /**
@@ -195,10 +197,21 @@ export class AgentJobLifecycleService {
   async endDormantWakeTurn(jobId: string, taskIndex: number): Promise<void> {
     try {
       if (await this.settleWithRetry(jobId, taskIndex)) return;
-      await this.parkTask(jobId, taskIndex, 0);
+      await this.parkWithWaitingCount(jobId, taskIndex);
     } finally {
       this.dormantWakeTurns.delete(`${ jobId }#${ taskIndex }`);
     }
+  }
+
+  private async parkWithWaitingCount(jobId: string, taskIndex: number): Promise<void> {
+    let waitingOnChildren = 0;
+    try {
+      const resolved = await this.resolveWaitingChildren(jobId, taskIndex);
+      waitingOnChildren = Number.isFinite(resolved) ? Math.max(0, Math.floor(resolved)) : 0;
+    } catch (error) {
+      console.warn(`[AgentJobLifecycle] Failed to resolve waitingOnChildren for ${ jobId }#${ taskIndex }; falling back to 0:`, error);
+    }
+    await this.parkTask(jobId, taskIndex, waitingOnChildren);
   }
 
   /**
@@ -237,9 +250,18 @@ export const returnedTaskSettlement: ReturnedTaskSettlement = new ReturnedTaskSe
   hasLiveRunner:        (threadId: string): boolean => agentJobLifecycle.hasLiveWaiter(threadId) || agentJobLifecycle.isRunnerOwned(threadId),
 });
 
+const waitingChildrenResolver = new WaitingChildrenResolver(
+  getJob,
+  {
+    openChildrenForThread: (threadId: string) => agentJobProvider.jobs?.openChildrenForThread?.(threadId) ?? Promise.resolve(0),
+  },
+);
+
 export const agentJobLifecycle: AgentJobLifecycleService = new AgentJobLifecycleService(
   agentJobProvider.jobs,
   parkJobTask,
   resumeParkedJob,
   (jobId: string, taskIndex: number): Promise<boolean> => returnedTaskSettlement.settle(jobId, taskIndex),
+  undefined,
+  (jobId: string, taskIndex: number): Promise<number> => waitingChildrenResolver.countForTask(jobId, taskIndex),
 );

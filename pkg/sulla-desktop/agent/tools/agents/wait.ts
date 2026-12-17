@@ -19,8 +19,8 @@ export class AgentWaitWorker extends BaseTool {
         return { successBoolean: false, responseString: 'The current thread is not an open delegated task.' };
       }
       const request = AgentWaitRequest.create(input.seconds, input.reason);
-      await agentWaitProvider.parking.park(task.jobId, task.taskIndex, request);
-      return { successBoolean: true, responseString: `Parked. End your turn now; you will be woken at ${ request.wakeAt.toISOString() } or when your manager messages you.` };
+      const scheduled = await agentWaitProvider.parking.park(task.jobId, task.taskIndex, request);
+      return { successBoolean: true, responseString: `Parked. End your turn now; you will be woken at ${ (scheduled?.wakeAt ?? request.wakeAt).toISOString() } or when your manager messages you.` };
     } catch (error) {
       return { successBoolean: false, responseString: (error as Error).message };
     }

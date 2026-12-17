@@ -134,7 +134,10 @@ suite('model tiers, parking and restart', () => {
           expect(await provider.chat([])).toMatchObject({ content: 'fixture reply from ' + A.model });
           deliveries.push(provider.getModel());
         };
-        for (let i = 0; i < 2; i++) schedulers.push(new AgentWakeScheduler(agentWaitProvider.repository, wake, () => Date.now() + 120_000));
+        // Advance the durable PostgreSQL deadline to due (rather than injecting fake host-clock skew,
+        // which DB-authoritative remaining_ms now properly ignores) so both restarted schedulers race claim().
+        await postgresClient.query(`UPDATE agent_task_waits SET wake_at = now() - interval '1 second' WHERE job_id = $1 AND task_index = 0`, [jobId]);
+        for (let i = 0; i < 2; i++) schedulers.push(new AgentWakeScheduler(agentWaitProvider.repository, wake));
         await Promise.all(schedulers.map(scheduler => scheduler.start()));
         await vi.waitFor(() => { expect(claims).toHaveBeenCalledTimes(2); expect(deliveries).toEqual([A.model]) });
         expect(await agentWaitProvider.repository.pending(jobId, 0)).toBeNull();
