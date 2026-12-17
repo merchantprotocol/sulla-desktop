@@ -4,11 +4,16 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { SkillDefinitionModel } from '../../database/models/SkillDefinitionModel';
+import { SkillActivationPolicy } from '../../services/SkillActivationPolicy';
 import { BaseTool, ToolResponse } from '../base';
 
 export class SkillListWorker extends BaseTool {
   name = '';
   description = '';
+
+  constructor(private readonly activationPolicy: SkillActivationPolicy = new SkillActivationPolicy()) {
+    super();
+  }
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const query = String(input.query ?? '').trim();
@@ -23,8 +28,9 @@ export class SkillListWorker extends BaseTool {
 
     const lines = rows.map((row) => {
       const state = row.deleted_at ? ' [deleted]' : row.enabled ? '' : ' [disabled]';
-      const triggers = row.triggers.length ? ` — use when: ${ row.triggers.slice(0, 6).join('; ') }` : '';
-      return `- ${ row.slug }${ state } (${ row.source_kind }): ${ row.title }${ triggers }`;
+      const explicitOnly = this.activationPolicy.isExplicitOnly(row.frontmatter) ? ' [explicit-only]' : '';
+      const triggers = !explicitOnly && row.triggers.length ? ` — use when: ${ row.triggers.slice(0, 6).join('; ') }` : '';
+      return `- ${ row.slug }${ state }${ explicitOnly } (${ row.source_kind }): ${ row.title }${ triggers }`;
     });
     return { successBoolean: true, responseString: `${ rows.length } skill(s):\n${ lines.join('\n') }` };
   }

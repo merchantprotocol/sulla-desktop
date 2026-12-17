@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { SkillActivationPolicy } from '../../services/SkillActivationPolicy';
 import type { UseCaseCatalogItem, UseCaseCatalogSource, UseCaseInput, UseCaseType } from '../UseCaseSuggestionIndex';
 
 export interface SuggestionSqlClient { query<T = any>(sql: string, params?: unknown[]): Promise<T[]> }
@@ -24,7 +25,11 @@ const PUBLISHED = {
 } as const;
 
 const COLUMNS: Record<UseCaseType, { key: string; select: string; content: string }> = {
-  skill:    { key: 'slug', select: `slug,title,description,tags,triggers`, content: `COALESCE(title,'')||'|'||COALESCE(description,'')||'|'||COALESCE(tags::text,'')||'|'||COALESCE(triggers::text,'')` },
+  skill:    {
+    key:     'slug',
+    select:  `slug,title,description,tags,triggers,frontmatter->'explicit_only' AS explicit_only,frontmatter->'explicitOnly' AS explicit_only_camel,frontmatter->'auto_inject' AS auto_inject,frontmatter->'autoInject' AS auto_inject_camel`,
+    content: `COALESCE(title,'')||'|'||COALESCE(description,'')||'|'||COALESCE(tags::text,'')||'|'||COALESCE(triggers::text,'')||'|'||COALESCE((frontmatter->'explicit_only')::text,'')||'|'||COALESCE((frontmatter->'explicitOnly')::text,'')||'|'||COALESCE((frontmatter->'auto_inject')::text,'')||'|'||COALESCE((frontmatter->'autoInject')::text,'')`,
+  },
   agent:    { key: 'slug', select: `slug,name,description,when_to_call`, content: `COALESCE(name,'')||'|'||COALESCE(description,'')||'|'||COALESCE(when_to_call::text,'')` },
   // Only spec.inputs leaves the database: the rest of a routine definition can carry node config.
   workflow: { key: 'id', select: `id AS slug,name,description,definition->'spec'->'inputs' AS inputs`, content: `COALESCE(name,'')||'|'||COALESCE(description,'')||'|'||COALESCE((definition->'spec'->'inputs')::text,'')` },
@@ -45,7 +50,11 @@ const MAX_LABEL = 120;
  * enter process memory or agent context.
  */
 export class PostgresUseCaseCatalogSource implements UseCaseCatalogSource {
-  constructor(private readonly db: SuggestionSqlClient, private readonly builtinSkillSlugs: readonly string[] = []) {}
+  constructor(
+    private readonly db: SuggestionSqlClient,
+    private readonly builtinSkillSlugs: readonly string[] = [],
+    private readonly activationPolicy: SkillActivationPolicy = new SkillActivationPolicy(),
+  ) {}
 
   async listPublished(): Promise<UseCaseCatalogItem[]> {
     const items: UseCaseCatalogItem[] = [];
@@ -79,17 +88,30 @@ export class PostgresUseCaseCatalogSource implements UseCaseCatalogSource {
 
   private item(type: UseCaseType, row: any): UseCaseCatalogItem {
     const triggers = row.triggers ?? row.when_to_call;
-    const item: UseCaseCatalogItem = {
+    const inputs = this.declaredInputs(row.inputs);
+    const explicitOnly = type === 'skill' ? this.resolveSkillExplicitOnly(row) : undefined;
+    return {
       type,
       slug:        String(row.slug),
       title:       String(row.title ?? row.name ?? row.slug),
       description: String(row.description ?? ''),
       triggers:    Array.isArray(triggers) ? triggers.map(String) : triggers ? [String(triggers)] : [],
       tags:        Array.isArray(row.tags) ? row.tags.map(String) : [],
+      ...(explicitOnly !== undefined ? { explicitOnly } : {}),
+      ...(inputs.length ? { inputs } : {}),
     };
-    const inputs = this.declaredInputs(row.inputs);
-    if (inputs.length) item.inputs = inputs;
-    return item;
+  }
+
+  private resolveSkillExplicitOnly(row: any): boolean {
+    const frontmatter = row?.frontmatter && typeof row.frontmatter === 'object' && !Array.isArray(row.frontmatter)
+      ? (row.frontmatter as Record<string, unknown>)
+      : undefined;
+    return this.activationPolicy.isExplicitOnly({
+      explicit_only: row?.explicit_only ?? frontmatter?.explicit_only,
+      explicitOnly:  row?.explicit_only_camel ?? row?.explicitOnly ?? frontmatter?.explicitOnly,
+      auto_inject:   row?.auto_inject ?? frontmatter?.auto_inject,
+      autoInject:    row?.auto_inject_camel ?? row?.autoInject ?? frontmatter?.autoInject,
+    });
   }
 
   /**
