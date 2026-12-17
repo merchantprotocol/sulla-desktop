@@ -1042,6 +1042,54 @@ export async function loadThreadStateWith(
   return readThreadStateWith(db, idOrThreadId, chips);
 }
 
+/** Fast bounded tail read for Remote PWA sync: loads at most maxConv conversation rows + maxTrace trace rows in order. */
+export async function loadRecentThreadMessagesWith(
+  db: Queryable,
+  idOrThreadId: string,
+  maxConv = 400,
+  maxTrace = 150,
+  chips: ChatPaneReferenceHydrator = new ChatPaneReferenceHydrator(),
+): Promise<any[] | null> {
+  if (!idOrThreadId) return null;
+  const headerId = await resolveHeaderId(db, idOrThreadId);
+  if (!headerId) return null;
+  const meta = await db.query(`
+    SELECT (thread_state->'thread'->'remote'->>'threadId') IS NOT NULL AS is_remote
+    FROM conversation_history
+    WHERE id = $1
+  `, [headerId]);
+  const isRemote = meta.rows[0]?.is_remote === true;
+  const convPred = `(
+    m.kind IN ('user', 'sulla', 'streaming', 'html', 'proactive', 'assistant', 'error', 'notice')
+    OR (m.kind IS NULL AND m.role IN ('user', 'assistant'))
+  )`;
+  const descOrder = isRemote ? 'm.created_at DESC, m.id DESC' : 'm.position DESC NULLS LAST, m.seq DESC';
+  const ascOrder = isRemote ? 'created_at ASC, id ASC' : 'position ASC NULLS LAST, seq ASC';
+  const r = await db.query(`
+    WITH conv_rows AS (
+      SELECT m.id, m.position, m.seq, m.created_at, m.payload
+      FROM conversation_messages m
+      WHERE m.conversation_id = $1 AND m.deleted_at IS NULL AND m.payload IS NOT NULL AND ${ convPred }
+      ORDER BY ${ descOrder }
+      LIMIT $2
+    ),
+    trace_rows AS (
+      SELECT m.id, m.position, m.seq, m.created_at, m.payload
+      FROM conversation_messages m
+      WHERE m.conversation_id = $1 AND m.deleted_at IS NULL AND m.payload IS NOT NULL AND NOT ${ convPred }
+      ORDER BY ${ descOrder }
+      LIMIT $3
+    ),
+    combined AS (
+      SELECT * FROM conv_rows
+      UNION ALL
+      SELECT * FROM trace_rows
+    )
+    SELECT payload FROM combined ORDER BY ${ ascOrder }
+  `, [headerId, Math.max(1, Math.floor(maxConv)), Math.max(0, Math.floor(maxTrace))]);
+  return chips.messages(r.rows.map(row => row.payload));
+}
+
 /** Reads ordered message pages with one index-aligned query per thread kind. */
 export class ConversationMessagePageReader {
   constructor(private readonly db: Queryable) {}
@@ -1355,6 +1403,23 @@ export async function getMessageCountWith(db: Queryable, idOrThreadId: string): 
   return r.rows[0]?.n ?? 0;
 }
 
+export async function getLatestUserMessageTimestampWith(db: Queryable, idOrThreadId: string): Promise<number> {
+  if (!idOrThreadId) return 0;
+  const headerId = await resolveHeaderId(db, idOrThreadId);
+  const linked = await resolveLinkedHeaderIds(db, idOrThreadId);
+  const headerIds = [...new Set([...(headerId ? [headerId] : []), ...linked.map(item => item.id)])];
+  if (!headerIds.length) return 0;
+  const r = await db.query(`
+    SELECT EXTRACT(EPOCH FROM MAX(created_at)) * 1000 AS ts_ms
+    FROM conversation_messages
+    WHERE conversation_id = ANY($1::text[])
+      AND deleted_at IS NULL
+      AND role = 'user'
+  `, [headerIds]);
+  const n = Number(r.rows[0]?.ts_ms ?? 0);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
 /**
  * The exact agent the user selected on the chat(s) linked to a backend thread, read from the
  * renderer's saved thread state. Null when no chat is linked or the one selection is the default.
@@ -1433,6 +1498,10 @@ export class ConversationThreadStore {
     return postgresClient.transaction(client => loadThreadStateWith(client, idOrThreadId));
   }
 
+  static loadRecentMessages(idOrThreadId: string, maxConv = 400, maxTrace = 150): Promise<any[] | null> {
+    return postgresClient.transaction(client => loadRecentThreadMessagesWith(client, idOrThreadId, maxConv, maxTrace));
+  }
+
   static loadThreadStatePage(idOrThreadId: string, limit = 100): Promise<ChatThreadStatePage> {
     return postgresClient.transaction(client => loadThreadStatePageWith(client, idOrThreadId, limit));
   }
@@ -1472,6 +1541,10 @@ export class ConversationThreadStore {
 
   static getMessageCount(idOrThreadId: string): Promise<number> {
     return postgresClient.transaction(client => getMessageCountWith(client, idOrThreadId));
+  }
+
+  static getLatestUserMessageTimestamp(idOrThreadId: string): Promise<number> {
+    return postgresClient.transaction(client => getLatestUserMessageTimestampWith(client, idOrThreadId));
   }
 
   static adoptThreadMessages(tabId: string, threadId: string): Promise<boolean> {
