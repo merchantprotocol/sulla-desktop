@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 const NATIVE_OAUTH_INTEGRATIONS: Readonly<Record<string, true>> = Object.freeze({
+  birch: true,
   gmail: true,
   google_drive: true,
   cloudflare: true,
