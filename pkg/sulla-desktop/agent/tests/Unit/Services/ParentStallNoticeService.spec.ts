@@ -13,7 +13,7 @@ import { CompletionFormatter } from '../../../app/Services/CompletionFormatter';
 import { CompletionIdleDispatcher } from '../../../app/Services/CompletionIdleDispatcher';
 import { CompletionKey } from '../../../app/Services/CompletionKey';
 import { DeferredStallInput } from '../../../app/Services/DeferredStallInput';
-import { injectSteer, onSteer } from '../../../utils/steerChannel';
+import { awaitSteerAcknowledgements, injectSteer, markSteerDelivered, onSteer } from '../../../utils/steerChannel';
 import type { ChatMessage } from '../../../languagemodels/BaseLanguageModel';
 import { DelegatedCompletionHandoff } from '../../../app/Services/DelegatedCompletionHandoff';
 import { ParentStallNoticeService } from '../../../app/Services/ParentStallNoticeService';
@@ -129,7 +129,11 @@ describe('immediate-parent stall delivery', () => {
       ...(change === 'error' ? { failureReason: 'child failed' } : {}) };
     if (change === 'completed' || change === 'error') {
       expect(h.inbox.enqueue('manager-channel', 'middle-task-1', terminal)).toBe(true);
-      expect(await h.current(h.take())).toEqual([terminal]);
+      expect(await h.current(h.take())).toEqual([expect.objectContaining({
+        ...terminal,
+        inputProducerId: expect.any(String),
+        queuedAtMs: expect.any(Number),
+      })]);
       await h.acknowledgements.acknowledge(terminal);
       expect(h.marks).toEqual(['delivered:child:0']);
     } else expect(await h.current(h.take())).toEqual([]);
@@ -150,12 +154,12 @@ describe('immediate-parent stall delivery', () => {
     }, {
       firstDelivered: async entry => { h.marks.push(`first:${ entry.jobId }:${ entry.taskIndex }`) },
       acknowledge: entry => h.acknowledgements.acknowledge(entry),
-    }, (target, message) => { injectSteer(target, message) }, () => 'steer');
+    }, (target, message, options) => { injectSteer(target, message, options) }, () => 'steer');
     const liveInput: ChatMessage[] = [];
     const unsubscribe = onSteer(state, message => { liveInput.push(message); return true });
     expect(await handoff.deliver('manager-channel', 'middle-task-1', state)).toBe(true);
     expect(wakes).toEqual(['middle-task-1']);
-    const [placeholder, terminalSteer] = state.messages;
+    const [terminalSteer, placeholder] = state.messages;
     const [notice] = DeferredStallInput.read(placeholder)!.entries;
     const [actualTerminal] = terminalSteer.metadata!.completionEntries;
     expect(placeholder.content).toBe('');
@@ -163,10 +167,17 @@ describe('immediate-parent stall delivery', () => {
     expect(placeholder.metadata?.steerPending).toBe(true);
     unsubscribe();
     expect(notice.noticeKind).toBe('stall');
-    expect(actualTerminal).toEqual(terminal);
+    expect(actualTerminal).toEqual(expect.objectContaining({
+      ...terminal,
+      inputProducerId: expect.any(String),
+      queuedAtMs: expect.any(Number),
+    }));
+    expect(h.marks).toEqual([]);
+    markSteerDelivered(terminalSteer, 'steer_listener');
+    await awaitSteerAcknowledgements(state as any);
     await h.acknowledgements.release(notice);
     h.inbox.requeueQuietly('manager-channel', 'middle-task-1', notice);
-    expect(await h.current(h.take())).toEqual([notice]);
+    expect(await h.current(h.take())).toEqual([]);
     expect(h.marks).toEqual(['first:other-child:0', 'delivered:other-child:0']);
 
     const input = new DeferredStallInput(h.inbox);

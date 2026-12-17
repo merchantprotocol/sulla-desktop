@@ -127,6 +127,53 @@ export class ProviderSessionStore {
     return removed;
   }
 
+  private static readonly UUID_SEGMENT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  /**
+   * Removes every provider's stored session for one conversation/thread id,
+   * whatever provider ran it: `<provider>_session:<threadId>` (Claude Code and
+   * generic CLI agents), `<provider>_session:<threadId>@<model>` (Codex), and
+   * anchored Antigravity keys (`container:<threadId>`, `<uuid>:<threadId>`,
+   * `container:<uuid>:<threadId>`, with optional `@<model>` suffix).
+   * Returns the removed keys.
+   */
+  async deleteForThread(threadId: string): Promise<string[]> {
+    if (!threadId) throw new Error('Provider session thread id must not be empty');
+    const removed: string[] = [];
+    await this.mutate(entries => {
+      for (const key of Object.keys(entries)) {
+        if (!this.keyBelongsToThread(key, threadId)) continue;
+        removed.push(key);
+        delete entries[key];
+      }
+    });
+    await Promise.all(removed.map(key => this.cache.del(key).catch(() => undefined)));
+    return removed;
+  }
+
+  private keyBelongsToThread(key: string, threadId: string): boolean {
+    const separator = key.indexOf('_session:');
+    if (separator < 0) return false;
+    let conversation = key.slice(separator + '_session:'.length);
+    if (this.conversationMatchesThread(conversation, threadId)) return true;
+    if (conversation.startsWith('container:')) {
+      conversation = conversation.slice('container:'.length);
+      if (this.conversationMatchesThread(conversation, threadId)) return true;
+    }
+    const colon = conversation.indexOf(':');
+    if (colon > 0) {
+      const profileSegment = conversation.slice(0, colon);
+      if (ProviderSessionStore.UUID_SEGMENT.test(profileSegment)) {
+        return this.conversationMatchesThread(conversation.slice(colon + 1), threadId);
+      }
+    }
+    return false;
+  }
+
+  private conversationMatchesThread(conversation: string, threadId: string): boolean {
+    return conversation === threadId || conversation.startsWith(`${ threadId }@`);
+  }
+
   private async readFile(): Promise<SessionFile> {
     try {
       const parsed = JSON.parse(await fs.readFile(this.filePath, 'utf8')) as Partial<SessionFile>;

@@ -647,14 +647,36 @@ class FilesApi:
         raise OSError(errno.EROFS, "Upgrade the Files service before editing through this mount")
 
     def _write_sync(self, file_id, file, size, version_id, source_hash):
-        # The content hash lets Files recognise a retried PUT whose first attempt already committed.
-        headers = {"Content-Type": "application/octet-stream", "If-Match": f'"{version_id}"', "X-Sulla-Source-Hash": source_hash,
-                   "X-Sulla-Content-Hash": _spool_sha256(file, size)}
-        if source_hash is None:
-            # O_TRUNC never read the old bytes. CAS on its pinned version only;
-            # never pair that version with a digest cached for another revision.
-            headers.pop("X-Sulla-Source-Hash")
-            headers["X-Sulla-Write-Mode"] = "truncate"
+        # The content hash lets Files recognise a retried PUT whose first attempt already committed,
+        # and makes a plain write of the bytes the head already holds a no-op.
+        content_hash = _spool_sha256(file, size)
+        try:
+            return self._put_content(file_id, file, size, content_hash, version_id, source_hash)
+        except OSError as error:
+            if not version_id or not self._is_stale_base(error):
+                raise
+        # Files moved on since this handle opened (another writer, the UI, a sync). The spool always
+        # holds the whole file, so never drop the writer's bytes: save them as a new version on the
+        # current head. The version that was current stays in history and can be restored.
+        emit("file-commit-rebased", logging.WARNING, fileId=file_id, baseVersionId=version_id, bytes=size)
+        return self._put_content(file_id, file, size, content_hash, None, None)
+
+    @staticmethod
+    def _is_stale_base(error):
+        """True for Files' 409 that only says the If-Match base is no longer the current version."""
+        detail = getattr(error, "detail", None) or {}
+        return getattr(error, "status", None) == 409 and "version changed" in str(detail.get("error", "")).lower()
+
+    def _put_content(self, file_id, file, size, content_hash, version_id, source_hash):
+        headers = {"Content-Type": "application/octet-stream", "X-Sulla-Content-Hash": content_hash}
+        if version_id:
+            headers["If-Match"] = f'"{version_id}"'
+            if source_hash is None:
+                # O_TRUNC never read the old bytes. CAS on its pinned version only;
+                # never pair that version with a digest cached for another revision.
+                headers["X-Sulla-Write-Mode"] = "truncate"
+            else:
+                headers["X-Sulla-Source-Hash"] = source_hash
         if size > STREAMING_WRITE_THRESHOLD:
             body = FileBody(file.fileno(), size)
             headers["Content-Length"] = str(size)
@@ -696,6 +718,12 @@ class FilesApi:
 
     async def create(self, collection_id, path):
         return await trio.to_thread.run_sync(self._create_sync, collection_id, path, limiter=self.network_limiter)
+
+    async def replace(self, target_file_id, source_file_id):
+        """Save the source file's current bytes as a new version of the target (no base: Files uses the target's current head)."""
+        body = json.dumps({"sourceFileId": source_file_id}).encode()
+        _, _, payload = await trio.to_thread.run_sync(self._request, f"/v1/fuse/files/{target_file_id}/replace", "POST", body, {"Content-Type":"application/json"}, limiter=self.network_limiter)
+        return json.loads(payload)
 
     async def rename(self, file_id, collection_id, path):
         body = json.dumps({"path": path, "targetCollectionId": collection_id}).encode()
@@ -1657,9 +1685,14 @@ class SullaFiles(pyfuse3.Operations):
             if target and target.get("virtualMetadata"):
                 raise OSError(errno.EROFS, "Virtual folder metadata is read-only")
             elif target and not target.get("directory") and not node.get("directory"):
-                # rename(2) gives no destination edit base. A cached inode may reflect
-                # a lookup or invalidation after the actual edit began.
-                raise OSError(errno.EAGAIN, "Cannot replace a Files document without its original version; save in place or use Files Replace")
+                # Atomic save: an editor or tool wrote a temp file and renames it over the document.
+                # Commit anything still buffered for the temp file, then Files saves its bytes as a new
+                # version on the target's current head (no base needed) and trashes the temp file.
+                # The target keeps its Files id and history, so the previous content stays restorable.
+                if not node.get("id") or not target.get("id"):
+                    raise OSError(errno.EAGAIN, "Files document is still being created; retry the save")
+                await self._commit_open_handles(node["id"])
+                replaced = await self._as_actor(actor, self.api.replace(target["id"], node["id"]))
             elif node.get("directory"):
                 await self._as_actor(actor, self.api.rename_folder(source_collection,source_files_path,target_collection,target_files_path))
             else:
@@ -1668,6 +1701,9 @@ class SullaFiles(pyfuse3.Operations):
             mapped = errno.EINVAL if getattr(error, "status", None) == 400 else errno.EACCES if getattr(error, "status", None) == 403 else error.errno
             log.error("Rename/save rejected: %s", error)
             raise pyfuse3.FUSEError(mapped) from error
+        if target and not target.get("virtualMetadata") and not target.get("directory") and not node.get("directory"):
+            target.pop("pageCacheVersion", None)
+            target.update({"versionId": replaced.get("versionId"), "sourceHash": replaced.get("sourceHash"), "size": int(replaced.get("size") or 0)})
         if target and (target.get("virtualMetadata") or (not target.get("directory") and not node.get("directory"))):
             # Saved into the target (replace or folder metadata): the source path is gone. The
             # target keeps its inode and Files id.
@@ -1680,6 +1716,12 @@ class SullaFiles(pyfuse3.Operations):
         self.directory_complete.discard(target_parent["path"])
         self.queue_invalidation(old_path)
         self.queue_invalidation(new_path)
+
+    async def _commit_open_handles(self, file_id):
+        """Flush every dirty handle still open on a file so a rename-over saves its final bytes."""
+        for fh, handle in list(self.handles.items()):
+            if handle.get("fileId") == file_id and handle.get("dirty"):
+                await self._commit(fh)
 
     @traced("unlink", lambda s, a: s._child_info(a[0], a[1], a[-1]), mutating=True)
     async def unlink(self, parent_inode, name, ctx):

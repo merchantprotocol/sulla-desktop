@@ -49,4 +49,30 @@ describe('WorkerPromptBuilder', () => {
     await prepared.acknowledge();
     expect(rows[0]).toHaveProperty('deliveredAt', 2);
   });
+
+  // Story: Domain memory writers skip delegated worker check-in/review guidance while normal sub-agents keep it
+  // Asked: 2026-12-16 · Source: ACCEPTANCE-memory-writers-unblock.md (AC-5), PR #4054
+  // Catches: worker check-in/return_result instructions leaking into memory-writer turns or disappearing from normal delegated workers
+  it('omits worker guidance when omitWorkerGuidance is true, while keeping it for normal sub-agents', async() => {
+    const queue = {
+      pendingMessagesForThread: async() => [{ id: 'msg-1', jobId: 'job-1', taskIndex: 0, message: 'Orchestrator note', createdAt: 1 }],
+      markMessagesDelivered: async() => undefined,
+    };
+    const builder = new WorkerTurnPromptBuilder(queue as any);
+
+    const writerPrepared = await builder.build({
+      metadata: { isSubAgent: true, omitWorkerGuidance: true, threadId: 'memory-writer:world' },
+      messages: [],
+    }, 'Review world observations.');
+    expect(writerPrepared.prompt).toBe('Review world observations.');
+
+    const workerPrepared = await builder.build({
+      metadata: { isSubAgent: true, threadId: 'worker-thread-1', delegatedJobId: 'job-9', delegatedTaskIndex: 0 },
+      messages: [],
+    }, 'Implement the change.');
+    expect(workerPrepared.prompt).toContain('[Worker check-ins]');
+    expect(workerPrepared.prompt).toContain('Tracked review items arrive with ids');
+    expect(workerPrepared.prompt).toContain('[How your job works]');
+    expect(workerPrepared.prompt).toContain('Implement the change.');
+  });
 });

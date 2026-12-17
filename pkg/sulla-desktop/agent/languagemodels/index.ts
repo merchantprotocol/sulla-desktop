@@ -89,7 +89,7 @@ export class LLMRegistryImpl {
    */
   async getRemoteService(overrideModel?: string): Promise<BaseLanguageModel> {
     const service = await this.routes().remote(overrideModel);
-    if (!service) throw new Error('No connected AI provider is available in the Agents routing list.');
+    if (!service) throw new Error('No connected AI provider is available in the Standard role.');
     return service;
   }
 
@@ -117,7 +117,7 @@ export class LLMRegistryImpl {
       if (metadata.selectionMode === 'automatic') modelOverride = undefined;
     }
     // Effort only applies to the CLI providers that take it, and only with an explicit model.
-    const runEffort = modelOverride && (providerId === 'claude-code' || providerId === 'codex' || providerId === 'antigravity') ? effort || '' : '';
+    const runEffort = modelOverride && (providerId === 'claude-code' || providerId === 'codex' || providerId === 'antigravity' || providerId === 'grok') ? effort || '' : '';
     const key = modelOverride ? `provider:${ providerId }:${ modelOverride }${ runEffort ? `@${ runEffort }` : '' }` : `provider:${ providerId }`;
     let svc = this.services.get(key);
     if (!svc) {
@@ -136,7 +136,7 @@ export class LLMRegistryImpl {
       } else if (modelOverride && providerId === 'grok') {
         // Keep explicit models separate from each other and the default singleton.
         const { GrokService } = await import('./GrokService');
-        svc = await GrokService.create(modelOverride);
+        svc = await GrokService.create(modelOverride, runEffort || undefined);
       } else if (modelOverride && providerId === 'opencode') {
         const { createOpenCodeService } = await import('./OpenCodeService');
         svc = createOpenCodeService(modelOverride);
@@ -172,7 +172,7 @@ export class LLMRegistryImpl {
    */
   async getPrimaryService(): Promise<BaseLanguageModel> {
     const service = await this.routes().primary();
-    if (!service) throw new Error('No connected AI provider is available in the Agents routing list.');
+    if (!service) throw new Error('No connected AI provider is available in the Standard role.');
     return service;
   }
 
@@ -189,7 +189,7 @@ export class LLMRegistryImpl {
   async getSecondaryService(): Promise<BaseLanguageModel> {
     const { modelRouter } = await import('./modelRouter');
     const routed = (await modelRouter.resolve('agents', { mode: 'list' }))[1];
-    if (!routed) throw new Error('No second connected AI provider is available in the Agents routing list.');
+    if (!routed) throw new Error('No second connected AI provider is available in the Standard role.');
     return this.getServiceByProvider(routed.provider, routed.model);
   }
 
@@ -200,7 +200,7 @@ export class LLMRegistryImpl {
    */
   async getHeartbeatLLM(): Promise<BaseLanguageModel> {
     const service = await this.routes().subconscious();
-    if (!service) throw new Error('No connected AI provider is available in the Subconscious routing list.');
+    if (!service) throw new Error('No connected AI provider is available in the Subconscious role.');
     return service;
   }
 
@@ -220,7 +220,7 @@ export class LLMRegistryImpl {
    */
   async getSubconsciousLLM(): Promise<BaseLanguageModel> {
     const service = await this.routes().subconscious();
-    if (!service) throw new Error('No connected AI provider is available in the Subconscious routing list.');
+    if (!service) throw new Error('No connected AI provider is available in the Subconscious role.');
     return service;
   }
 

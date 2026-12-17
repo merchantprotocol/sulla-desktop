@@ -353,22 +353,45 @@ const restore = restoreId
     linkTab: id => { if (props.tabId) persister.setTabThread(props.tabId, id) },
   })
   : null;
-if (restore) void restore.run().finally(() => restorePendingOutbox(restore.id));
+const restorePromise: Promise<void> = restore
+  ? restore.run().finally(() => restorePendingOutbox(restore.id))
+  : Promise.resolve();
+let resolveCanonicalMerge: (() => void) | undefined;
+const canonicalMergePromise: Promise<void> = cachedHistoryId
+  ? new Promise<void>(resolve => { resolveCanonicalMerge = resolve; })
+  : Promise.resolve();
+const awaitCanonicalRestoreReady = async(): Promise<void> => {
+  await Promise.all([restorePromise, canonicalMergePromise]);
+};
+let unmounted = false;
+onBeforeUnmount(() => {
+  unmounted = true;
+  resolveCanonicalMerge?.();
+});
 // Closing the tab or quitting mid-restore saves the live state instead of losing it.
 const flushRestore = (): void => restore?.flush();
 onMounted(() => window.addEventListener('beforeunload', flushRestore));
 onMounted(() => {
   if (cachedHistoryId) {
     const id = cachedHistoryId;
-    void mergeCanonicalHistoryFromDatabase(id).finally(() => restorePendingOutbox(id));
+    void mergeCanonicalHistoryFromDatabase(id)
+      .finally(() => restorePendingOutbox(id))
+      .finally(() => resolveCanonicalMerge?.());
   }
 });
 onMounted(async() => {
-  const threadId = controller.thread.value.backendThreadId;
+  // Wait for canonical DB restore/merge before checking backend run state so cached
+  // `running` tools aren't prematurely marked interrupted before DB `'ok'` arrives,
+  // and cache-miss restores run once `backendThreadId` is populated from the DB.
+  await awaitCanonicalRestoreReady();
+  if (unmounted) return;
+  const threadId = controller.thread.value.backendThreadId || adapter.backendThreadId;
   if (!threadId) return;
+  const expectedThreadId = controller.thread.value.id;
   try {
     const settlementCutoff = Date.now();
     const running = await ipcRenderer.invoke('chat:run-state', 'sulla-desktop', threadId);
+    if (unmounted || controller.thread.value.id !== expectedThreadId) return;
     if (running === false) {
       // This IPC asks the backend for the authoritative state of this thread;
       // local graphRunning alone starts false on every renderer load.
@@ -413,19 +436,19 @@ const modelSelector   = new AgentModelSelectorController({
   isRunning:   _modelIsRunning,
   modelName:   _modelName,
   modelMode:   _modelMode,
-  onSelectForChat: ({ providerId, modelId, agentId, label }) => {
+  onSelectForChat: ({ providerId, modelId, effort, agentId, label }) => {
     const known = findModel(modelId);
     const selected = modelId
       ? known ?? { id: modelId, name: label || modelId, tier: 'hosted' as const, ctx: '' }
       : { id: '', name: 'Default', tier: 'hosted' as const, ctx: '' };
-    controller.selectForChatByHuman(selected, providerId || null, agentId);
+    controller.selectForChatByHuman(selected, providerId || null, agentId, effort || null);
   },
 });
 controller.agentModelOf = agentId => modelSelector.agentOptions.value.find(agent => agent.slug === agentId)?.model;
 /** Point the selector at this chat's own saved pin (provider, exact model, agent). */
 function restoreSelectorFromThread(): void {
-  const { providerId, agentId } = controller.thread.value;
-  if (providerId || agentId) modelSelector.restoreForChat(providerId, controller.model.value.id, agentId);
+  const { providerId, agentId, effort } = controller.thread.value;
+  if (providerId || agentId) modelSelector.restoreForChat(providerId, controller.model.value.id, agentId, effort);
 }
 // Restore before the mirror below first runs, so it reads the chat's pin instead of
 // clearing controller.model; the selector keeps that pin when its settings load later.
@@ -489,6 +512,7 @@ const adapter = new PersonaAdapter(controller, {
   supportSessionId:    props.supportSessionId,
   supportToolNames:    props.supportToolNames,
   supportSendBlocked:  props.supportSendBlocked,
+  awaitRestoreReady:   awaitCanonicalRestoreReady,
 });
 watch(() => [props.supportSessionId, props.supportToolNames, props.supportSendBlocked] as const, ([sessionId, names, blocked]) => {
   adapter.setSupportSessionContext(sessionId, names || [], blocked);

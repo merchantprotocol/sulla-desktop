@@ -147,6 +147,8 @@ export interface BaseThreadState {
     supportSessionId?: string;
     supportContext?:    string;
     allowedToolNames?:  string[];
+    /** Restricts the turn strictly to direct MCP/declared tools with zero native shell/file/web tools. */
+    mcpOnlyTools?:      boolean;
 
     options: {
       abort?: AbortService;

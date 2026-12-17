@@ -9,9 +9,10 @@ import type {
   AgentModelSlot,
 } from '../agent/database/models/AgentDefinitionModel';
 import type { ModelCandidate } from '../agent/languagemodels/modelRouter';
-import type {
-  AgentModelChoice,
-  ModelClass,
+import {
+  MODEL_CLASSES as ROUTING_MODEL_CLASSES,
+  type AgentModelChoice,
+  type ModelClass,
 } from '../agent/languagemodels/modelRoutingTypes';
 import type {
   AgentEditorCreateInput,
@@ -28,13 +29,7 @@ const MODEL_SLOTS = new Set<AgentModelSlot>([
   'secondary',
   'subconscious',
 ]);
-const MODEL_CLASSES = new Set<ModelClass>([
-  'frontier',
-  'standard',
-  'fast',
-  'coding',
-  'local',
-]);
+const MODEL_CLASSES = new Set<ModelClass>(ROUTING_MODEL_CLASSES);
 const COST_TIERS = new Set<AgentCostTier>(['low', 'medium', 'high']);
 
 const CREATE_KEYS = new Set([

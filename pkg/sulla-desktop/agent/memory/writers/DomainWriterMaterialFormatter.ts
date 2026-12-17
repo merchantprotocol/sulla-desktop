@@ -45,7 +45,7 @@ export class DomainWriterMaterialFormatter {
 
   private instruction(range: WriterRangeProvenance): string {
     return [
-      `Review this range for the ${ range.domain } domain only. Recording memory through the domain memory tools (sulla memory/search_domain_memory, add_domain_memory, merge_domain_memory_evidence, supersede_domain_memory, archive_domain_memory) is the one action you may take.`,
+      `Review this range for the ${ range.domain } domain only. Recording memory through the direct domain-memory tools (search_domain_memory, list_domain_memory, add_domain_memory, merge_domain_memory_evidence, supersede_domain_memory, archive_domain_memory) is the one action you may take.`,
       'Search your domain memory first, then add, merge evidence, supersede a correction, archive, or skip. Skipping is the normal outcome.',
       'Provenance for every write in this range:',
       `- source_thread_id: ${ range.threadId }`,

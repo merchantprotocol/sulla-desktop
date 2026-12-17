@@ -9,7 +9,7 @@ import { TeamsPageDirectory, type TeamsDirectoryAgent } from '@pkg/components/st
 
 const BUILDER_ID = 'builder-definition';
 const BUILDER_SLUG = 'builder';
-const EMPTY_CLASSES: ModelRoutingState['classes'] = { frontier: [], standard: [], fast: [], coding: [], local: [] };
+const EMPTY_CLASSES: ModelRoutingState['classes'] = { frontier: [], standard: [], fast: [], coding: [], subconscious: [], local: [] };
 const FUTURE = new Date(Date.now() + 60_000).toISOString();
 
 class TeamsPageDirectoryHarness {
@@ -63,7 +63,7 @@ function routingState(overrides: Partial<ModelRoutingState> = {}): ModelRoutingS
     agentsList: [],
     subconsciousList: [],
     classes: EMPTY_CLASSES,
-    followProviderOrder: { frontier: false, standard: false, fast: false, coding: false, local: false },
+    followProviderOrder: { frontier: false, standard: false, fast: false, coding: false, subconscious: false, local: false },
     neverUse: [],
     ...overrides,
   };
@@ -104,15 +104,14 @@ describe('TeamsPageDirectory model parity with the Agents editor', () => {
     expect(agent.modelAvailability).toBe('ready');
   });
 
-  it('skips disabled Agents rows, uses the next runnable row, and marks an all-skipped list unavailable', async () => {
-    // risk: availability — disabled routes must not be reported as the effective agent model.
+  // Story: Teams directory resolves default-role agents through the Standard role (skipping unavailable entries)
+  // Asked: 2026-12-17 · Source: Projects/sulla-desktop/SUBCONSCIOUS-MODEL-ROLE-BRIEF.md (AC-5, AC-6)
+  // Catches: stale Agents-list routing or reporting disconnected/empty Standard candidates as runnable
+  it('skips unavailable Standard candidates, uses the next runnable model, and marks an empty Standard role unavailable', async () => {
+    // risk: availability — unavailable routes must not be reported as the effective agent model.
     const state = routingState({
-      providers: [provider('first', 'First Provider'), provider('second', 'Second Provider', 'ready', true, 'second-model')],
-      agentsList: [
-        { provider: 'first', class: 'standard', enabled: false },
-        { provider: 'second', class: 'standard', enabled: true },
-      ],
-      classes: { ...EMPTY_CLASSES, standard: [{ provider: 'second', model: 'second-model' }] },
+      providers: [provider('first', 'First Provider', 'disconnected', false), provider('second', 'Second Provider', 'ready', true, 'second-model')],
+      classes: { ...EMPTY_CLASSES, standard: [{ provider: 'first', model: 'selected-model' }, { provider: 'second', model: 'second-model' }] },
     });
     const selected = await new TeamsPageDirectoryHarness(state, [TeamsPageDirectoryHarness.definition({ mode: 'list' })]).agent();
     expect(selected.modelId).toBe('second/second-model');
@@ -120,7 +119,6 @@ describe('TeamsPageDirectory model parity with the Agents editor', () => {
 
     const waitingState = routingState({
       providers: [provider('first', 'First Provider', 'cooling')],
-      agentsList: [{ provider: 'first', class: 'standard', enabled: true }],
       classes: { ...EMPTY_CLASSES, standard: [{ provider: 'first', model: 'selected-model' }] },
     });
     const waiting = await new TeamsPageDirectoryHarness(waitingState, [TeamsPageDirectoryHarness.definition({ mode: 'list' })]).agent();
@@ -129,13 +127,13 @@ describe('TeamsPageDirectory model parity with the Agents editor', () => {
     expect(waiting.modelStatus).toBe('waiting');
 
     const skippedState = routingState({
-      providers: [provider('first', 'First Provider')],
-      agentsList: [{ provider: 'first', class: 'standard', enabled: false }],
+      providers: [provider('first', 'First Provider', 'disconnected', false)],
+      classes: { ...EMPTY_CLASSES, standard: [{ provider: 'first', model: 'selected-model' }] },
     });
     const unavailable = await new TeamsPageDirectoryHarness(skippedState, [TeamsPageDirectoryHarness.definition({ mode: 'list' })]).agent();
     expect(unavailable.modelId).toBeNull();
     expect(unavailable.modelAvailability).toBe('unavailable');
-    expect(unavailable.modelLabel).toContain('nothing in the Agents list can run');
+    expect(unavailable.modelLabel).toContain('no model in Standard can run');
   });
 
   it.each([

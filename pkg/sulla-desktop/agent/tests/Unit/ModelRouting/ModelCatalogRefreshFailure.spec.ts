@@ -16,13 +16,14 @@ const saved: EditableState = {
   agentsList:       [{ provider: 'codex', class: 'standard', enabled: true }],
   subconsciousList: [{ provider: 'codex', class: 'fast', enabled: true }],
   classes:          {
-    frontier: [],
-    standard: [{ provider: 'codex', model: 'gpt-saved' }],
-    fast:     [{ provider: 'codex', model: 'gpt-saved-fast' }],
-    coding:   [],
-    local:    [],
+    frontier:     [],
+    standard:     [{ provider: 'codex', model: 'gpt-saved' }],
+    fast:         [{ provider: 'codex', model: 'gpt-saved-fast' }],
+    coding:       [],
+    subconscious: [],
+    local:        [],
   },
-  followProviderOrder: { frontier: true, standard: true, fast: true, coding: true, local: true },
+  followProviderOrder: { frontier: true, standard: true, fast: true, coding: true, subconscious: false, local: true },
   neverUse:            [],
 };
 

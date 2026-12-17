@@ -35,6 +35,8 @@ export class ContainerSessionLeases {
 
   get transportVersion(): '1' | '2' { return this.version }
 
+  get isClosed(): boolean { return this.closed }
+
   ownsLauncher(id: string): boolean {
     return !this.closed && this.launcher?.id === id && this.launcher.owned();
   }

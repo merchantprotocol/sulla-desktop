@@ -9,6 +9,7 @@ import { PROVIDER_FACTORIES } from './index';
 import { candidateKey, cleanAgentModelTiers, tierEntries, type AgentModelTiers } from './agentModelTiers';
 import { applyRules, compareCatalogs, effectiveEffort, isPairBlocked } from './modelCatalogRules';
 import { LiveProviderSnapshot, type LiveProviderMap } from './LiveProviderSnapshot';
+import { LegacyRoutingMigrator } from './LegacyRoutingMigrator';
 import { MODEL_CLASSES, type AgentModelChoice, type ClassModel, type EditableRoutingState, type ModelCatalogReport, type ModelClass, type RoutingModelInfo, type RoutingProviderInfo, type RoutingRow } from './modelRoutingTypes';
 import { classifyLLMFailure, redactLLMFailureMessage } from './providerRecovery';
 import { copyWorkerBindings, fileOwnedBinding } from './workerModelBindings';
@@ -16,6 +17,7 @@ import type { WorkerInheritanceChoices, WorkerModelBinding } from './workerModel
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
 import { isSubscriptionAccess, type ProviderAccessMethod } from '@pkg/shared/providerAccess';
 import { ModelCliQuotaGateService } from './quota/ModelCliQuotaGateService';
+import type { QuotaGateDecision } from './quota/QuotaGateTypes';
 
 import type { PoolClient } from 'pg';
 
@@ -52,7 +54,7 @@ export function backoffMs(failures: number): number {
 const SETTING = 'modelRouting';
 const HEALTH_SETTING = 'modelRoutingProviderHealth';
 const CATALOG_SETTING = 'modelCatalogCheck';
-const fallback: Partial<Record<ModelClass, ModelClass>> = { frontier: 'standard', coding: 'standard', fast: 'standard', standard: 'frontier' };
+const fallback: Partial<Record<ModelClass, ModelClass>> = { frontier: 'standard', coding: 'standard', fast: 'standard', subconscious: 'fast', standard: 'frontier' };
 const localProviders = new Set(['ollama']);
 const subscriptionProviders = new Set(['claude-code', 'codex', 'antigravity']);
 const providerOrder = Object.keys(PROVIDER_FACTORIES);
@@ -69,7 +71,7 @@ function strongest(provider: string): ModelClass {
   return (['frontier', 'standard', 'fast', 'coding', 'local'] as ModelClass[]).find(c => table[c]?.length) || (localProviders.has(provider) ? 'local' : 'standard');
 }
 
-/** fast/coding/frontier → standard, standard → frontier, local → none; stops before repeating a class. */
+/** subconscious → fast → standard → frontier; fast/coding/frontier → standard; standard → frontier; local → none; stops before repeating a class. */
 export function classFallbackChain(cls: ModelClass): ModelClass[] {
   const chain: ModelClass[] = [cls];
   for (let next = fallback[cls]; next && !chain.includes(next); next = fallback[next]) chain.push(next);
@@ -83,7 +85,7 @@ export function classWithFallback(classes: Record<ModelClass, ClassModel[]>, cls
 }
 
 function emptyClasses(): Record<ModelClass, ClassModel[]> {
-  return { frontier: [], standard: [], fast: [], coding: [], local: [] };
+  return { frontier: [], standard: [], fast: [], coding: [], subconscious: [], local: [] };
 }
 
 export function recommendedState(connected = providerOrder): EditableState {
@@ -96,7 +98,7 @@ export function recommendedState(connected = providerOrder): EditableState {
     agentsList: connected.map(provider => ({ provider, class: strongest(provider), enabled: true })),
     subconsciousList: [...connected].sort((a, b) => Number(!localProviders.has(a)) - Number(!localProviders.has(b)) || Number(subscriptionProviders.has(a)) - Number(subscriptionProviders.has(b)) || providerOrder.indexOf(a) - providerOrder.indexOf(b)).map(provider => ({ provider, class: DEFAULT_MODELS[provider]?.fast?.length ? 'fast' : strongest(provider), enabled: !(onlineAlternative && subscriptionProviders.has(provider)) })),
     classes,
-    followProviderOrder: { frontier: true, standard: true, fast: true, coding: true, local: true },
+    followProviderOrder: { frontier: true, standard: true, fast: true, coding: true, subconscious: false, local: true },
     neverUse: [],
   };
 }
@@ -127,7 +129,7 @@ function legacyNeverUse(saved: any): EditableState['neverUse'] {
 function normalize(saved: Partial<EditableState>, defaults: EditableState): EditableState {
   const classes = emptyClasses();
   for (const cls of MODEL_CLASSES) classes[cls] = Array.isArray(saved.classes?.[cls]) ? saved.classes![cls] : defaults.classes[cls];
-  return {
+  const normalized: EditableState = {
     agentsList: Array.isArray(saved.agentsList) ? saved.agentsList : defaults.agentsList,
     subconsciousList: Array.isArray(saved.subconsciousList) ? saved.subconsciousList : defaults.subconsciousList,
     classes,
@@ -136,29 +138,19 @@ function normalize(saved: Partial<EditableState>, defaults: EditableState): Edit
     ...(saved.workerInheritance && Object.keys(saved.workerInheritance).length ? { workerInheritance: structuredClone(saved.workerInheritance) } : {}),
     neverUse: Array.isArray(saved.neverUse) ? saved.neverUse : legacyNeverUse(saved),
   };
+  return new LegacyRoutingMigrator().migrate(saved, normalized);
 }
 
 async function migrateLegacy(persist: boolean): Promise<EditableState> {
-  const state = recommendedState();
-  const primary = await SullaSettingsModel.get('primaryProvider', '');
-  const primaryModel = await SullaSettingsModel.get('activeModelId', '');
-  const secondary = await SullaSettingsModel.get('secondaryProvider', '');
-  const secondaryModel = await SullaSettingsModel.get('secondaryModelId', '');
-  const subconscious = await SullaSettingsModel.get('subconsciousProvider', '');
-  const subconsciousModel = await SullaSettingsModel.get('subconsciousModelId', '');
-  const seed = (provider: string, model: string, list: RoutingRow[]) => {
-    if (!provider || provider === 'default') return;
-    const cls = strongest(provider);
-    list.unshift({ provider, class: cls, enabled: true });
-    if (model && model !== provider && !state.classes[cls].some(x => x.provider === provider && x.model === model)) state.classes[cls].unshift({ provider, model });
+  const legacy = {
+    primary: await SullaSettingsModel.get('primaryProvider', ''),
+    primaryModel: await SullaSettingsModel.get('activeModelId', ''),
+    secondary: await SullaSettingsModel.get('secondaryProvider', ''),
+    secondaryModel: await SullaSettingsModel.get('secondaryModelId', ''),
+    subconscious: await SullaSettingsModel.get('subconsciousProvider', ''),
+    subconsciousModel: await SullaSettingsModel.get('subconsciousModelId', ''),
   };
-  state.agentsList = [];
-  state.subconsciousList = [];
-  seed(primary, primaryModel, state.agentsList);
-  seed(secondary, secondaryModel, state.agentsList);
-  seed(subconscious || primary, subconsciousModel, state.subconsciousList);
-  if (!state.agentsList.length) state.agentsList = recommendedState().agentsList;
-  if (!state.subconsciousList.length) state.subconsciousList = recommendedState().subconsciousList;
+  const state = new LegacyRoutingMigrator().migrateLegacySettings(legacy, recommendedState(), localProviders);
   if (persist) await SullaSettingsModel.set(SETTING, state, 'json');
   return state;
 }
@@ -209,6 +201,10 @@ export class ModelRouter {
         }
         if (item.effort !== undefined && !/^[a-z]{2,10}$/.test(item.effort)) throw new Error(`Invalid effort for ${ item.provider }`);
       }
+    }
+    if (patch.followProviderOrder) for (const [cls, value] of Object.entries(patch.followProviderOrder)) {
+      if (!MODEL_CLASSES.includes(cls as ModelClass)) throw new Error(`Unknown model class: ${ cls }`);
+      if (typeof value !== 'boolean') throw new Error(`Invalid followProviderOrder value for ${ cls }`);
     }
     for (const [slug, binding] of Object.entries(patch.workerBindings ?? {})) {
       if (!slug || !binding.agentId || !Number.isInteger(binding.revision) || binding.revision < 1 || !Array.isArray(binding.candidates) || !binding.candidates.length || binding.candidates.length > (binding.modelTiers ? 100 : 10)) throw new Error('Invalid worker model mapping');
@@ -390,6 +386,7 @@ export class ModelRouter {
   }
 
   async reset(target: { section: 'agents'|'subconscious'|'classes'; class?: ModelClass }): Promise<EditableState> {
+    if (target.class !== undefined && !MODEL_CLASSES.includes(target.class)) throw new Error(`Unknown model class: ${ target.class }`);
     const current = await this.getEditableState(); const defaults = recommendedState();
     if (target.section === 'agents') current.agentsList = defaults.agentsList;
     else if (target.section === 'subconscious') current.subconsciousList = defaults.subconsciousList;
@@ -582,18 +579,76 @@ export class ModelRouter {
     // Rules pick from the live lists; never-use models are skipped everywhere except an explicit pin above.
     const liveModels = new Map([...live].map(([id, p]) => [id, p.models] as const));
     const classes = applyRules(state.classes, liveModels, state.neverUse).classes;
-    // A list row uses its provider's first model in the row's own class. If that class has no model for the
-    // provider the row is skipped: it never silently changes class. Only an agent that asks for a class
-    // directly walks the class fallback chain (approved mockup, Projects/sulla-desktop/mockups/model-routing).
-    const source = choice.mode === 'class'
-      ? classWithFallback(classes, choice.class)
-      : (target === 'subconscious' ? state.subconsciousList : state.agentsList).filter(row => row.enabled).flatMap(row => classes[row.class].filter(item => item.provider === row.provider).slice(0, 1));
+    const startClass: ModelClass = choice.mode === 'class'
+      ? choice.class
+      : target === 'subconscious' ? 'subconscious' : 'standard';
+    if (!previewState) await this.loadHealth();
+    return this.resolveClassChain(startClass, classes, state, live, !previewState, runtimeState);
+  }
+
+  private async resolveClassChain(
+    startClass: ModelClass,
+    classes: Record<ModelClass, ClassModel[]>,
+    state: EditableState,
+    live: LiveProviderMap,
+    allowHealthClear: boolean,
+    runtimeState?: unknown,
+  ): Promise<ModelCandidate[]> {
+    const now = Date.now();
+    const skipped: string[] = [];
+    const quotaBlocked: Extract<QuotaGateDecision, { blocked: true }>[] = [];
+
+    for (const cls of classFallbackChain(startClass)) {
+      const source = classes[cls] ?? [];
+      if (!source.length) continue;
+
+      const { healthy, backedOff, skipped: classSkipped, blocked: classBlocked } = await this.filterClassCandidates(
+        source,
+        state.neverUse,
+        live,
+        now,
+        runtimeState,
+      );
+      if (healthy.length + backedOff.length > 0) {
+        // If every connected candidate is backed off, health has stopped being useful. Reset it so the next
+        // message starts from the configured top rather than preserving a de-facto lockout.
+        if (allowHealthClear && !healthy.length && backedOff.length) {
+          this.health.clear();
+          this.expire();
+          this.emit();
+          return backedOff;
+        }
+        return [...healthy, ...backedOff];
+      }
+      skipped.push(...classSkipped);
+      quotaBlocked.push(...classBlocked);
+    }
+
+    if (quotaBlocked.length) this.throwQuotaWait(quotaBlocked[0], runtimeState);
+    // Nothing runnable is a failure that names its causes, not a silent fallback.
+    if (skipped.length) throw new Error(`No configured model can run: ${ skipped.join('; ') }`);
+    return [];
+  }
+
+  private async filterClassCandidates(
+    source: ClassModel[],
+    neverUse: EditableState['neverUse'],
+    live: LiveProviderMap,
+    now: number,
+    runtimeState?: unknown,
+  ): Promise<{
+    healthy: ModelCandidate[];
+    backedOff: ModelCandidate[];
+    skipped: string[];
+    blocked: Extract<QuotaGateDecision, { blocked: true }>[];
+  }> {
     const quotaFiltered = await this.quotaGate.filterCandidates(source, runtimeState);
     // Every connected provider stays in the result. Backed-off providers keep their relative order but move
     // behind the healthy ones, so they are still tried as a last resort instead of producing "no provider".
-    if (!previewState) await this.loadHealth();
-    const now = Date.now(); const healthy: ModelCandidate[] = []; const backedOff: ModelCandidate[] = []; const skipped: string[] = [];
-    for (let item of quotaFiltered.candidates) {
+    const healthy: ModelCandidate[] = [];
+    const backedOff: ModelCandidate[] = [];
+    const skipped: string[] = [];
+    for (const item of quotaFiltered.candidates) {
       const provider = live.get(item.provider);
       // Discovery is advisory; unknown status still enters authenticated execution.
       if (!provider?.connected && !provider?.connectionUnknown) continue;
@@ -607,28 +662,16 @@ export class ModelRouter {
         continue;
       }
       // A never-use pair is skipped whole: that model is never run at that effort.
-      if (isPairBlocked(state.neverUse, item.provider, item.model, effectiveEffort(item, provider?.models ?? []))) continue;
-      item = { provider: item.provider, model: item.model, ...(item.effort ? { effort: item.effort } : {}) };
-      if ([...healthy, ...backedOff].some(x => x.provider === item.provider && x.model === item.model)) continue;
-      (this.backedOff(item.provider, now) ? backedOff : healthy).push(item);
+      if (isPairBlocked(neverUse, item.provider, item.model, effectiveEffort(item, provider?.models ?? []))) continue;
+      const candidate: ModelCandidate = { provider: item.provider, model: item.model, ...(item.effort ? { effort: item.effort } : {}) };
+      if ([...healthy, ...backedOff].some(x => x.provider === candidate.provider && x.model === candidate.model)) continue;
+      (this.backedOff(candidate.provider, now) ? backedOff : healthy).push(candidate);
     }
-    // If every connected candidate is backed off, health has stopped being useful. Reset it so the next
-    // message starts from the configured top rather than preserving a de-facto lockout.
-    if (!previewState && !healthy.length && backedOff.length) {
-      this.health.clear();
-      this.expire();
-      this.emit();
-      return backedOff;
-    }
-    const configured = [...healthy, ...backedOff];
-    if (!configured.length && quotaFiltered.blocked.length) this.throwQuotaWait(quotaFiltered.blocked[0], runtimeState);
-    // Nothing runnable is a failure that names its causes, not a silent fallback.
-    if (!configured.length && skipped.length) throw new Error(`No configured model can run: ${ skipped.join('; ') }`);
-    return configured;
+    return { healthy, backedOff, skipped, blocked: quotaFiltered.blocked };
   }
 
   private throwQuotaWait(
-    decision: Extract<import('./quota/QuotaGateTypes').QuotaGateDecision, { blocked: true }>,
+    decision: Extract<QuotaGateDecision, { blocked: true }>,
     runtimeState?: unknown,
   ): never {
     const metadata = runtimeState && typeof runtimeState === 'object'
@@ -646,8 +689,12 @@ export class ModelRouter {
    * and record what changed since the previous check.
    */
   async refreshCatalog(): Promise<ModelCatalogReport> {
-    const { clearAntigravityStatus } = await import('../tools/models/shared');
+    const [{ clearAntigravityStatus }, { grokModelCatalog }] = await Promise.all([
+      import('../tools/models/shared'),
+      import('./GrokModelCatalog'),
+    ]);
     clearAntigravityStatus();
+    grokModelCatalog.clear();
     const { sharedModelCatalog } = await import('./sharedModelCatalog');
     await sharedModelCatalog.refreshNow();
     this.invalidateLiveProviders();
@@ -656,7 +703,7 @@ export class ModelRouter {
     const checks: NonNullable<ModelCatalogReport['checks']> = [];
     for (const [id, p] of live) {
       if (!p.connected) continue;
-      const reported = p.models.filter(model => !model.unverified && !['claude-code', 'codex', 'cursor', 'opencode', 'antigravity'].includes(model.id));
+      const reported = p.models.filter(model => !model.unverified && !['claude-code', 'codex', 'cursor', 'opencode', 'antigravity', 'grok'].includes(model.id));
       // Codex and Antigravity Auto sentinels are valid selectable CLI routes; they are intentionally
       // excluded from concrete catalog diffs, but must not turn a successful refresh
       // into an unavailable-provider error. Auto-only after a failed live lookup is still a failure.

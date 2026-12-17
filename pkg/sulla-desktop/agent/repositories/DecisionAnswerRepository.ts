@@ -32,11 +32,16 @@ export class DecisionAnswerRepository {
     }];
     const actorThreadId = actor.kind === 'agent' ? actor.threadId ?? '' : '';
     const rows = await this.client.query<{ record: DecisionRecord }>(`WITH eligible_origin AS MATERIALIZED (
-      SELECT origin.id,origin.agent_id
+      SELECT origin.id,origin.agent_id,origin.thread_id,origin.thread_state->'thread'->>'id' AS ui_thread_id
       FROM conversation_history origin
-      WHERE origin.type='chat' AND (origin.id=$2 OR origin.thread_id=$2) AND origin.deleted_at IS NULL
-      ORDER BY (NOT COALESCE(origin.hidden,FALSE)) DESC,(origin.source IS DISTINCT FROM 'thread-placeholder') DESC,
-        origin.last_active_at DESC NULLS LAST
+      WHERE origin.type='chat'
+        AND (origin.id=$2 OR origin.thread_id=$2 OR (NOT COALESCE(origin.hidden,FALSE) AND origin.thread_state->'thread'->>'backendThreadId'=$2))
+        AND origin.deleted_at IS NULL
+      ORDER BY (NOT COALESCE(origin.hidden,FALSE)) DESC,
+        COALESCE(origin.id=$2 OR origin.thread_id=$2,FALSE) DESC,
+        (origin.source IS DISTINCT FROM 'thread-placeholder') DESC,
+        origin.last_active_at DESC NULLS LAST,
+        origin.id DESC
       LIMIT 1
     ), chosen AS (
       UPDATE human_decisions SET status='answered',record=record || jsonb_build_object('status','answered','attention','answered','answerDelivery',$14::text,'answers',$3::jsonb,'answerAttempt',$7::text,'answeredBy',$8::jsonb) ||
@@ -60,10 +65,12 @@ export class DecisionAnswerRepository {
         CASE WHEN $10::text='human' THEN COALESCE(
           NULLIF((SELECT agent_id FROM eligible_origin),''),
           (SELECT receiver_origin.agent_id FROM conversation_history receiver_origin
-            WHERE receiver_origin.type='chat' AND (receiver_origin.id=$2 OR receiver_origin.thread_id=$2)
+            WHERE receiver_origin.type='chat'
+              AND (receiver_origin.id=$2 OR receiver_origin.thread_id=$2 OR receiver_origin.thread_state->'thread'->>'backendThreadId'=$2)
               AND receiver_origin.deleted_at IS NULL AND NOT COALESCE(receiver_origin.hidden,FALSE)
               AND NULLIF(receiver_origin.agent_id,'') IS NOT NULL
-            ORDER BY (receiver_origin.source IS DISTINCT FROM 'thread-placeholder') DESC,
+            ORDER BY COALESCE(receiver_origin.id=$2 OR receiver_origin.thread_id=$2,FALSE) DESC,
+              (receiver_origin.source IS DISTINCT FROM 'thread-placeholder') DESC,
               receiver_origin.last_active_at DESC NULLS LAST,receiver_origin.id DESC LIMIT 1))
           ELSE (SELECT agent_id FROM conversation_history WHERE (thread_id=$2 OR id=$2) AND deleted_at IS NULL AND NULLIF(agent_id,'') IS NOT NULL
             ORDER BY CASE WHEN thread_id=$2 THEN 0 ELSE 1 END,last_active_at DESC NULLS LAST,id DESC LIMIT 1) END,
@@ -72,7 +79,11 @@ export class DecisionAnswerRepository {
       ON CONFLICT(message_id) DO UPDATE SET sender=EXCLUDED.sender,kind=EXCLUDED.kind,body=EXCLUDED.body,ids=EXCLUDED.ids,receiver_agent_id=EXCLUDED.receiver_agent_id,delivered_at=EXCLUDED.delivered_at,lease_owner=NULL,lease_expires_at=NULL RETURNING message_id
     ), transcript AS (
       INSERT INTO conversation_messages(id,conversation_id,role,content,kind,position,payload,created_at,updated_at)
-      SELECT $15,origin.id,'user',$5,'user',
+      SELECT CASE
+          WHEN NULLIF(origin.thread_id,'') IS NOT NULL THEN origin.thread_id || ':' || $16::text
+          WHEN NULLIF(origin.ui_thread_id,'') IS NOT NULL THEN origin.ui_thread_id || ':' || $16::text
+          ELSE $15::text
+        END,origin.id,'user',$5,'user',
         COALESCE((SELECT MAX(position)+1 FROM conversation_messages WHERE conversation_id=origin.id),0),
         jsonb_build_object('id',$16::text,'kind','user','text',$5::text,'createdAt',(EXTRACT(EPOCH FROM NOW())*1000)::bigint),NOW(),NOW()
       FROM chosen

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import type { ModelUsageSummary, UsagePricingCoverage, UsageSummary } from '../../app/Services/ProviderUsage/ProviderUsageTypes';
 import { getUsageSummary } from '../../usage/providerUsage';
 import { BaseTool, ToolResponse } from '../base';
 
@@ -24,6 +25,10 @@ export class ModelsUsageWorker extends BaseTool {
       ? input.hours
       : 24;
     const summary = await getUsageSummary(hours, profileId, provider);
+    const filteredModels = model ? summary.models.filter(row => row.model === model) : summary.models;
+    const pricing = summary.pricing
+      ? this.pricingForModels(summary, filteredModels, model)
+      : undefined;
 
     return {
       successBoolean: true,
@@ -32,8 +37,34 @@ export class ModelsUsageWorker extends BaseTool {
         note: 'Costs are API-equivalent estimates, not subscription charges or a provider bill. A missing limit snapshot means the provider CLI has not emitted limit data yet.',
         filters: { provider: provider ?? null, model: model ?? null },
         ...summary,
-        models: model ? summary.models.filter(row => row.model === model) : summary.models,
+        ...(pricing ? { pricing } : {}),
+        models: filteredModels,
       }, null, 2),
+    };
+  }
+
+  private pricingForModels(
+    summary: UsageSummary,
+    filteredModels: ReadonlyArray<ModelUsageSummary>,
+    model?: string,
+  ): UsagePricingCoverage {
+    if (!model) {
+      return summary.pricing;
+    }
+    const unpricedModels = summary.pricing.unpricedModels.filter(row => row.model === model);
+    const totalTokens = filteredModels.reduce((sum, row) => sum + row.totalTokens, 0);
+    const pricedTokens = filteredModels.reduce((sum, row) => sum + row.pricedTokens, 0);
+    const unpricedTokens = Math.max(0, totalTokens - pricedTokens);
+    const pricingCoverageRatio = totalTokens > 0
+      ? pricedTokens / totalTokens
+      : unpricedModels.length === 0 ? 1 : 0;
+    return {
+      ...summary.pricing,
+      pricedTokens,
+      unpricedTokens,
+      totalTokens,
+      pricingCoverageRatio,
+      unpricedModels,
     };
   }
 }

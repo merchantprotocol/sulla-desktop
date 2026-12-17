@@ -217,7 +217,7 @@ describe('settings a person changed during the restore read (explicit, never inf
     const detachedMissing = await detachedSave(async() => null, pick);
     expect(detachedMissing.model).toEqual(LUNA);
     expect(detachedMissing.thread.providerId).toBe('codex');
-    expect(detachedMissing.settingsPatch).toEqual({ model: LUNA, providerId: 'codex', agentId: null });
+    expect(detachedMissing.settingsPatch).toEqual({ model: LUNA, providerId: 'codex', agentId: null, effort: null });
   });
 
   // risk: data integrity — a timeout/flush save must carry only the human changes, never placeholders.
@@ -229,11 +229,11 @@ describe('settings a person changed during the restore read (explicit, never inf
     timedOut.chat.appendMessage({ id: asMessageId('live'), kind: 'user', createdAt: 1, text: 'live' } as any);
     void timedOut.restore.run();
     await vi.advanceTimersByTimeAsync(ThreadDbRestore.DEADLINE_MS + 1);
-    expect(timedOut.saves.at(-1)?.settingsPatch).toEqual({ model: LUNA, providerId: 'codex', agentId: null });
+    expect(timedOut.saves.at(-1)?.settingsPatch).toEqual({ model: LUNA, providerId: 'codex', agentId: null, effort: null });
     expect(timedOut.saves.at(-1)?.partialHistory).toBe(true);
     // Later saves while the stored settings stay unknown keep the mark too.
     timedOut.chat.persistThread();
-    expect(timedOut.saves.at(-1)?.settingsPatch).toEqual({ model: LUNA, providerId: 'codex', agentId: null });
+    expect(timedOut.saves.at(-1)?.settingsPatch).toEqual({ model: LUNA, providerId: 'codex', agentId: null, effort: null });
 
     const flushed = setup(() => new Promise(() => undefined));
     flushed.chat.switchModel(DEFAULT);

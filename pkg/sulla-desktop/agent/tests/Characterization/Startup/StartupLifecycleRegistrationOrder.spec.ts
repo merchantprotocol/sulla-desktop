@@ -91,6 +91,7 @@ const EXPECTED: [string, string[]][] = [
   ['mcp-server-host', []],
   ['headless-browser-reaper', []],
   ['accounts', []],
+  ['remote-web', ['database-manager']],
   ['vault', ['database-manager']],
   ['sulla-files-runtime', ['vault']],
   ['model-provider', ['database-manager', 'redis']],

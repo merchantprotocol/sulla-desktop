@@ -30,10 +30,9 @@ import { PaintOrTimeoutGate } from './PaintOrTimeoutGate';
 import { VoiceAgentRouting } from './VoiceAgentRouting';
 import { VoiceTranscriptTagger } from './VoiceTranscriptTagger';
 import { ChatInterface, type ChatMessage as BackendMessage } from '../../agent/ChatInterface';
-import { asArtifactId, asMessageId, newAttachmentId, newMessageId, type ArtifactId, type MessageId } from '../types/chat';
+import { asArtifactId, asMessageId, newMessageId, type ArtifactId, type MessageId } from '../types/chat';
 
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
-import { parseDurableFileReferences } from '@pkg/shared/filesReferences';
 import { A2aCardMarkup } from '../messages/a2aCardMarkup';
 import { CHAT_PANE_REFERENCE_CHANNEL } from '@pkg/shared/chatPaneReference';
 import { ChatPaneReferenceIntake } from './ChatPaneReferenceIntake';
@@ -42,11 +41,10 @@ import type { ChatController, SendOptions } from '../controller/ChatController';
 import type {
   Artifact, ArtifactStatus, WorkflowPayload, WorkflowNode, WorkflowEdge, WorkflowRuntimeState,
 } from '../models/Artifact';
-import { kindFromName, type Attachment } from '../models/Attachment';
+import type { Attachment } from '../models/Attachment';
 import type {
-  Message, UserMessage, SullaMessage, StreamingMessage, ThinkingMessage,
-  ToolMessage, ToolApprovalMessage, ToolQuestionMessage, ChannelMessage, SubAgentMessage, SubAgentExchangeMessage, CitationMessage, ErrorMessage, NoticeMessage, HtmlMessage, InterimMessage,
-  PatchMessage, PatchHunk, ProactiveMessage, InlineFileReferenceMessage,
+  Message, UserMessage, SullaMessage,
+  ToolApprovalMessage, ToolQuestionMessage,
 } from '../models/Message';
 import type { ChatArtifactChangedEvent, ChatArtifactRecord } from '@pkg/shared/chatArtifacts';
 import type { ProducerIdentity } from '@pkg/agent/types/ProducerIdentity';
@@ -59,6 +57,95 @@ export interface PersonaAdapterOptions {
   supportSessionId?:    string;
   supportSendBlocked?:  boolean;
   supportToolNames?:    string[];
+  /** Resolves once initial canonical DB restore/merge finishes (used before hydrating agent-tab snapshots). */
+  awaitRestoreReady?:   () => Promise<void>;
+}
+
+/** Matches transcript rows by durable logical identity even when legacy and canonical message IDs differ. */
+class TranscriptLogicalIdentityIndex {
+  private readonly byKey = new Map<string, number>();
+
+  rebuild(transcript: readonly Message[]): void {
+    this.byKey.clear();
+    transcript.forEach((message, index) => this.indexMessage(message, index));
+  }
+
+  lookup(message: Message, extraToolRunId?: string): number | undefined {
+    for (const key of this.keysFor(message, extraToolRunId)) {
+      const index = this.byKey.get(key);
+      if (index !== undefined) return index;
+    }
+    return undefined;
+  }
+
+  update(previous: Message | undefined, updated: Message | undefined, index: number): void {
+    if (previous) {
+      for (const key of this.keysFor(previous)) {
+        if (this.byKey.get(key) === index) this.byKey.delete(key);
+      }
+    }
+    if (updated) this.indexMessage(updated, index);
+  }
+
+  private indexMessage(message: Message, index: number): void {
+    for (const key of this.keysFor(message)) {
+      if (!this.byKey.has(key)) this.byKey.set(key, index);
+    }
+  }
+
+  private keysFor(message: Message, extraToolRunId?: string): string[] {
+    const keys: string[] = [];
+    switch (message.kind) {
+    case 'tool_approval':
+      if (message.approvalId) keys.push(`approval:${ message.approvalId }`);
+      break;
+    case 'tool_question':
+      if (message.questionId) keys.push(`question:${ message.questionId }`);
+      break;
+    case 'inline_file_reference':
+      if (message.threadId && message.toolCallId && message.fileId) {
+        keys.push(`inline-file:${ message.threadId }\0${ message.toolCallId }\0${ message.fileId }`);
+      }
+      break;
+    case 'pane_reference':
+      if (message.threadId && message.toolCallId) {
+        keys.push(`pane-ref:${ message.threadId }\0${ message.toolCallId }`);
+      }
+      break;
+    case 'user': {
+      const meta = message.metadata as { inputProducerId?: unknown; sendId?: unknown } | undefined;
+      const producerId = typeof meta?.inputProducerId === 'string' && meta.inputProducerId
+        ? meta.inputProducerId
+        : typeof meta?.sendId === 'string' && meta.sendId ? meta.sendId : undefined;
+      if (producerId) keys.push(`user-producer:${ producerId }`);
+      break;
+    }
+    case 'tool': {
+      const runId = message.toolPayloadRef?.toolRunId
+        || (typeof extraToolRunId === 'string' && extraToolRunId ? extraToolRunId : undefined)
+        || this.decodeToolRunId(String(message.id));
+      if (runId) keys.push(`tool-run:${ runId }`);
+      const meta = message.meta;
+      if (meta && typeof meta === 'object' && typeof meta.step?.stepId === 'string' && meta.step.stepId) {
+        keys.push(`tool-step:${ meta.step.stepId }`);
+      }
+      break;
+    }
+    default:
+      break;
+    }
+    return keys;
+  }
+
+  private decodeToolRunId(id: string): string | undefined {
+    if (!id.startsWith('tool_')) return undefined;
+    try {
+      const decoded = decodeURIComponent(id.slice('tool_'.length));
+      return decoded || undefined;
+    } catch {
+      return undefined;
+    }
+  }
 }
 
 type ProducerAwareBackendMessage = BackendMessage & {
@@ -67,6 +154,15 @@ type ProducerAwareBackendMessage = BackendMessage & {
   supersededBy?: ProducerIdentity | undefined;
   supersessionMarker?: boolean;
 };
+
+interface AgentTabSnapshotMessage {
+  id?:        string;
+  role?:      string;
+  content?:   unknown;
+  timestamp?: unknown;
+  createdAt?: unknown;
+  metadata?:  Record<string, unknown>;
+}
 
 export class PersonaAdapter {
   private projectorInstance?: BackendMessageProjector;
@@ -100,6 +196,9 @@ export class PersonaAdapter {
   get backendThreadId(): string | undefined { return this.ci.threadId.value }
   /** Backend ids we've seen (so we don't re-append duplicates on watcher fires). */
   private seen = new Set<string>();
+  /** Pre-existing cached persona ids observed at construction; never replayed unless they mutate post-mount. */
+  private preExistingBackendIds = new Set<string>();
+  private disposed = false;
   /** Stable createdAt timestamps keyed by backend message id. */
   private firstSeenAt = new Map<string, number>();
   /** Wall-clock ms when a thinking bubble's `completed` flipped true. Stamped
@@ -139,7 +238,7 @@ export class PersonaAdapter {
     this.tabId = opts.tabId;
     this.supportOptions = { ...opts };
     this.optimisticSendFeedback = new OptimisticSendFeedback(this.controller);
-    this.ci = chatInterface ?? new ChatInterface(opts.channelId ?? 'sulla-desktop', opts.tabId);
+    this.ci = chatInterface ?? new ChatInterface(opts.channelId ?? 'sulla-desktop', opts.tabId, { restoreLegacyMessages: false });
     this.persistentArtifacts = new Set(
       this.controller.artifacts.value.list.filter(artifact => artifact.persistent).map(artifact => artifact.id),
     );
@@ -206,8 +305,10 @@ export class PersonaAdapter {
       console.warn('[PersonaAdapter] artifact load failed:', err));
     this.watchOptimisticUserMessages();
 
-    // Pull in any messages that were already restored from localStorage.
-    this.syncMessages();
+    // Seed seen/signatures from pre-existing completed persona rows (e.g. sleep/wake)
+    // without replaying history onto ChatController, while syncing any uncompleted
+    // in-flight streaming/thinking bubbles so live turns stay visible and seal on run-end.
+    this.seedPreExistingBackendMessages();
     if (opts.agentTabContractId && opts.agentTabThreadId) {
       void this.acknowledgeAndHydrateAgentTab(opts.agentTabContractId, opts.agentTabThreadId);
     }
@@ -228,14 +329,18 @@ export class PersonaAdapter {
     this.stopWatchers.push(
       watch(() => this.ci.graphRunning.value, (running, previous) => {
         this.syncRunState(running);
-        // Only uncompleted streaming/thinking projections depend on run state.
-        for (const message of this.ci.messages.value) {
-          if ((message.kind === 'streaming' || message.kind === 'thinking')
-              && (message as { _completed?: boolean })._completed !== true) {
-            this.lastRawSignature.delete(message.id);
+        // Only invalidate and flush on real post-mount transitions; on immediate
+        // mount (`previous === undefined`), pre-existing cached persona rows must
+        // never be replayed onto ChatController.
+        if (previous !== undefined) {
+          // Only uncompleted streaming/thinking projections depend on run state.
+          for (const message of this.ci.messages.value) {
+            if (this.isUncompletedInFlightBubble(message)) {
+              this.lastRawSignature.delete(message.id);
+            }
           }
+          this.messageSyncScheduler.flush();
         }
-        this.messageSyncScheduler.flush();
         // graphRunning starts false in each renderer, so its immediate value
         // cannot distinguish a stale card from a call still live in another
         // renderer. Settle only on a real backend true→false transition.
@@ -281,16 +386,26 @@ export class PersonaAdapter {
       if (!dismissed && !answered && ['pending', 'deferred'].includes(record.status)) return;
       for (const message of this.controller.thread.value.messages) {
         if (message.kind === 'tool_approval' && message.approvalId === record.id) {
-          this.controller.updateMessage<ToolApprovalMessage>(message.id, {
-            decision:        record.status === 'approved' ? 'approved' : record.status === 'denied' ? 'denied' : 'timed_out',
-            resolutionError: undefined,
-          });
+          const nextDecision: ToolApprovalMessage['decision'] = record.status === 'approved'
+            ? 'approved'
+            : record.status === 'denied' ? 'denied' : 'timed_out';
+          if (message.decision !== nextDecision || message.resolutionError !== undefined) {
+            this.controller.updateMessage<ToolApprovalMessage>(message.id, {
+              decision:        nextDecision,
+              resolutionError: undefined,
+            });
+          }
         } else if (message.kind === 'tool_question' && message.questionId === record.id) {
-          this.controller.updateMessage<ToolQuestionMessage>(message.id, {
-            status: answered && !dismissed ? 'answered' : 'timed_out',
-            ...(answered && !dismissed && record.answers?.length ? { answers: record.answers } : {}),
-            resolutionError: undefined,
-          });
+          const nextStatus: ToolQuestionMessage['status'] = answered && !dismissed ? 'answered' : 'timed_out';
+          const nextAnswers = answered && !dismissed && record.answers?.length ? record.answers : undefined;
+          const answersChanged = nextAnswers !== undefined && !this.sameProjectedValue(message.answers, nextAnswers);
+          if (message.status !== nextStatus || answersChanged || message.resolutionError !== undefined) {
+            this.controller.updateMessage<ToolQuestionMessage>(message.id, {
+              status: nextStatus,
+              ...(nextAnswers !== undefined ? { answers: nextAnswers } : {}),
+              resolutionError: undefined,
+            });
+          }
         }
       }
     };
@@ -323,7 +438,6 @@ export class PersonaAdapter {
     };
     ipcRenderer.on('provider-auth:reconnect-required' as any, reconnectClaude);
     this.stopWatchers.push(() => ipcRenderer.removeListener('provider-auth:reconnect-required' as any, reconnectClaude));
-    ipcRenderer.invoke('decisions:list').then(records => records.forEach(r => applyDecision(undefined, r))).catch(() => undefined);
 
     // Approval bridge — when the user clicks approve/deny on a
     // ToolApproval card, the controller fires a `toolApprovalResolved`
@@ -441,8 +555,13 @@ export class PersonaAdapter {
     };
     this.lastSendHopKeydownAt = undefined;
     this.lastSendHopControllerAt = undefined;
-    const sendStartedAt = Date.now();
-    const optimistic = this.optimisticSendFeedback.show(text, attachments, sendStartedAt, asMessageId(`user_${ humanSend.sendId }`));
+    const optimistic = this.optimisticSendFeedback.show(
+      text,
+      attachments,
+      humanSend.enqueuedAtMs,
+      asMessageId(`user_${ humanSend.sendId }`),
+      humanSend.sendId,
+    );
     const optimisticRunMessageId = optimistic.id;
     const optimisticText = optimistic.text;
     hopMarks.userBubblePushed = performance.now() - hopOrigin;
@@ -484,6 +603,7 @@ export class PersonaAdapter {
       modelSelection: this.controller.thread.value.providerId && this.controller.model.value.id ? 'explicit' : 'default',
       ...(this.controller.thread.value.providerId ? { providerId: this.controller.thread.value.providerId } : {}),
       ...(this.controller.thread.value.providerId && this.controller.model.value.id ? { modelId: this.controller.model.value.id } : {}),
+      ...(this.controller.thread.value.providerId && this.controller.model.value.id && this.controller.thread.value.effort ? { effort: this.controller.thread.value.effort } : {}),
       ...(this.supportSessionMetadata()),
       ...(attachments.some(a => a.fileRef) ? { fileReferences: attachments.filter(a => a.fileRef).map(a => ({ ...a.fileRef, name: a.name, attachmentId: a.id })) } : {}),
     };
@@ -630,13 +750,16 @@ export class PersonaAdapter {
       for (const [text, ids] of this.optimisticUserMessages) {
         if (!ids.length || !(message.content === text || message.content.endsWith(text) || (text === '(attached)' && (!message.content || message.content === '(image attached)')))) continue;
         const optimisticId = ids.shift()!;
-        const existing = transcript.findIndex(item => item.id === optimisticId);
+        const existingIndex = transcript.findIndex(item => item.id === optimisticId);
+        const existing = existingIndex >= 0 ? transcript[existingIndex] : undefined;
         const mapped = this.mapBackendMessage(message);
-        if (mapped && existing >= 0) {
-          this.controller.updateMessage(optimisticId, mapped as Partial<Message>, existing);
+        if (mapped && existingIndex >= 0) {
+          const preserved = this.keepCreatedAt(message.id, existing, mapped);
+          this.controller.updateMessage(optimisticId, preserved as Partial<Message>, existingIndex);
           this.seen.add(message.id);
+          this.lastRawSignature?.set(message.id, this.rawSignature(message));
         }
-        else if (existing >= 0) this.controller.removeMessage(optimisticId);
+        else if (existingIndex >= 0) this.controller.removeMessage(optimisticId);
         if (!ids.length) this.optimisticUserMessages.delete(text);
         break;
       }
@@ -685,6 +808,7 @@ export class PersonaAdapter {
         text: text.trim() || '(attached)',
         attachments: attachments.map(attachment => ({ id: attachment.id, name: attachment.name, size: attachment.size, kind: attachment.kind, fileRef: attachment.fileRef })),
         createdAt: humanSend.enqueuedAtMs,
+        metadata: { inputProducerId: humanSend.sendId, sendId: humanSend.sendId } as unknown as UserMessage['metadata'],
       } satisfies UserMessage);
     }
     const optimisticText = text.trim() || '(attached)';
@@ -720,6 +844,7 @@ export class PersonaAdapter {
     this.loadPersistentArtifacts(this.ci.threadId.value ?? '').catch(err =>
       console.warn('[PersonaAdapter] artifact load failed:', err));
     this.seen.clear();
+    this.preExistingBackendIds.clear();
     this.firstSeenAt.clear();
     this.firstCompletedAt.clear();
     this.seenRunning.clear();
@@ -731,6 +856,7 @@ export class PersonaAdapter {
   }
 
   dispose(): void {
+    this.disposed = true;
     if (this.tabId) {
       window.dispatchEvent(new CustomEvent('sulla:chat-running', {
         detail: { tabId: this.tabId, running: false },
@@ -749,6 +875,7 @@ export class PersonaAdapter {
     this.staticWorkflowArtifacts.clear();
     this.persistentArtifacts.clear();
     this.seen.clear();
+    this.preExistingBackendIds.clear();
     this.ci.dispose();
   }
 
@@ -799,8 +926,19 @@ export class PersonaAdapter {
   /** A saved message keeps its own time: a restart replay or a stale first-seen cache must not restamp it. */
   private keepCreatedAt(backendId: string, existing: Message | undefined, mapped: Message): Message {
     const saved = existing?.createdAt;
-    if (typeof saved !== 'number' || !Number.isFinite(saved) || saved === mapped.createdAt) return mapped;
-    this.firstSeenAt.set(backendId, saved);
+    if (typeof saved !== 'number' || !Number.isFinite(saved) || saved <= 0 || saved === mapped.createdAt) return mapped;
+    this.firstSeenAt?.set(backendId, saved);
+    if (mapped.kind === 'thinking' || mapped.kind === 'streaming' || mapped.kind === 'interim') {
+      const existingStartedAt = existing && 'startedAt' in existing
+        && typeof existing.startedAt === 'number' && Number.isFinite(existing.startedAt) && existing.startedAt > 0
+        ? existing.startedAt
+        : undefined;
+      return {
+        ...mapped,
+        createdAt: saved,
+        startedAt: existingStartedAt !== undefined ? Math.min(existingStartedAt, saved) : saved,
+      };
+    }
     return { ...mapped, createdAt: saved };
   }
 
@@ -835,6 +973,28 @@ export class PersonaAdapter {
     return status === 'approved' ? 'approved' : status === 'denied' ? 'denied' : 'timed_out';
   }
 
+  private isUncompletedInFlightBubble(message: BackendMessage): boolean {
+    return (message.kind === 'streaming' || message.kind === 'thinking')
+      && (message as { _completed?: boolean })._completed !== true;
+  }
+
+  private seedPreExistingBackendMessages(): void {
+    let hasUncompletedInFlight = false;
+    for (const message of this.ci.messages.value) {
+      if (!message?.id) continue;
+      if (this.isUncompletedInFlightBubble(message)) {
+        hasUncompletedInFlight = true;
+        continue;
+      }
+      this.seen.add(message.id);
+      this.preExistingBackendIds.add(message.id);
+      this.lastRawSignature.set(message.id, this.rawSignature(message));
+    }
+    if (hasUncompletedInFlight) {
+      this.syncMessages();
+    }
+  }
+
   private syncMessages(): void {
     this.reconcileOptimisticUserMessages();
     const backend = this.ci.messages.value;
@@ -842,11 +1002,16 @@ export class PersonaAdapter {
     const indexById = new Map<string, number>();
     const indexByProducer = new Map<string, number>();
     const indexByProducerAttempt = new Map<string, number>();
+    const logicalIndex = new TranscriptLogicalIdentityIndex();
     transcript.forEach((message, index) => indexById.set(message.id, index));
     this.indexProducerRows(transcript, indexByProducer, indexByProducerAttempt);
+    logicalIndex.rebuild(transcript);
     let supersessionSeen = false;
     const liveIds = new Set(backend.filter(message => message?.id).map(message => message.id));
     for (const id of this.seen) if (!liveIds.has(id)) this.seen.delete(id);
+    if (this.preExistingBackendIds) {
+      for (const id of this.preExistingBackendIds) if (!liveIds.has(id)) this.preExistingBackendIds.delete(id);
+    }
     for (const map of [this.lastRawSignature, this.lastMappedHash, this.firstSeenAt, this.firstCompletedAt]) {
       for (const id of map.keys()) if (!liveIds.has(id)) map.delete(id);
     }
@@ -860,7 +1025,9 @@ export class PersonaAdapter {
           this.controller.persistThread();
           transcript = this.controller.thread.value.messages;
           this.remapTranscriptIndexes(previousTranscript, transcript, indexById, indexByProducer, indexByProducerAttempt);
+          logicalIndex.rebuild(transcript);
         }
+        this.preExistingBackendIds?.delete(b.id);
         this.seen.add(b.id);
         continue;
       }
@@ -873,6 +1040,7 @@ export class PersonaAdapter {
       if (producerMessage.superseded !== true && producerMessage.producer &&
         this.controller.isProducerAttemptSuperseded(producerMessage.producer)) {
         // A late packet from an attempt retired before this renderer mounted is audit-only.
+        this.preExistingBackendIds?.delete(b.id);
         this.seen.add(b.id);
         continue;
       }
@@ -881,8 +1049,10 @@ export class PersonaAdapter {
         supersessionSeen = true;
         transcript = this.controller.thread.value.messages;
         this.indexProducerRows(transcript, indexByProducer, indexByProducerAttempt);
+        logicalIndex.rebuild(transcript);
         if (producerMessage.supersessionMarker === true) {
           if (this.controller.isProducerAttemptSuperseded(producerMessage.producer)) {
+            this.preExistingBackendIds?.delete(b.id);
             this.seen.add(b.id);
             continue;
           }
@@ -895,6 +1065,7 @@ export class PersonaAdapter {
       // artifact sidebar) and should not produce a transcript entry.
       if (!mapped) {
         // Track as seen anyway so we don't repeatedly re-process it.
+        this.preExistingBackendIds?.delete(b.id);
         this.seen.add(b.id);
         continue;
       }
@@ -902,6 +1073,8 @@ export class PersonaAdapter {
       // it again would create a duplicate card that updates can never reach.
       // Producer rows use the stable logical key, even if a restored copy has
       // an older row id from before a provider retry changed its attempt id.
+      // Decision cards, file/pane refs, user sends and tool runs also match by
+      // logical identity so legacy `ws_tool_*` rows update in place without duplicates.
       const producerKey = mapped.producer ? this.producerKey(mapped.producer) : undefined;
       const producerAttemptKey = mapped.producer ? this.producerAttemptKey(mapped.producer) : undefined;
       const byIdIndex = indexById.get(mapped.id);
@@ -910,9 +1083,11 @@ export class PersonaAdapter {
         ? (mapped.superseded === true
           ? byIdIndex ?? (producerAttemptKey ? indexByProducerAttempt.get(producerAttemptKey) : undefined)
           : (byIdMessage?.superseded === true ? undefined : byIdIndex) ?? (producerKey ? indexByProducer.get(producerKey) : undefined))
-        : byIdIndex;
+        : byIdIndex ?? logicalIndex.lookup(mapped, b.toolCard?.toolRunId);
       const existing = existingIndex === undefined ? undefined : transcript[existingIndex];
-      if (this.seen.has(b.id) || existing) {
+      const wasPreExisting = this.preExistingBackendIds?.has(b.id) === true;
+      if (existing || (this.seen.has(b.id) && !wasPreExisting)) {
+        this.preExistingBackendIds?.delete(b.id);
         this.seen.add(b.id);
         const existingId = existing?.id ?? mapped.id;
         const update = this.keepResolution(existing, this.keepCreatedAt(b.id, existing, mapped));
@@ -927,15 +1102,18 @@ export class PersonaAdapter {
         if (existingIndex !== undefined) {
           transcript = this.controller.thread.value.messages;
           this.updateProducerRowIndex(existing, transcript[existingIndex], existingIndex, indexByProducer, indexByProducerAttempt);
+          logicalIndex.update(existing, transcript[existingIndex], existingIndex);
           indexById.set(mapped.id, existingIndex);
         }
       } else {
+        this.preExistingBackendIds?.delete(b.id);
         this.seen.add(b.id);
         const previousTranscript = transcript;
         if (mapped.producer && mapped.superseded !== true) this.controller.appendMessageAtProducerPosition(mapped);
         else this.controller.appendMessage(mapped);
         transcript = this.controller.thread.value.messages;
         this.remapTranscriptIndexes(previousTranscript, transcript, indexById, indexByProducer, indexByProducerAttempt);
+        logicalIndex.rebuild(transcript);
         const index = transcript.findIndex(message => message.id === mapped.id);
         if (index >= 0) {
           indexById.set(mapped.id, index);
@@ -960,11 +1138,18 @@ export class PersonaAdapter {
 
   private async acknowledgeAndHydrateAgentTab(contractId: string, threadId: string): Promise<void> {
     try {
-      const snapshot = await ipcRenderer.invoke('agent-tab:ready', { contractId, threadId });
-      const rawMessages = Array.isArray(snapshot?.messages) ? snapshot.messages : [];
+      const [snapshot] = await Promise.all([
+        ipcRenderer.invoke('agent-tab:ready', { contractId, threadId }),
+        this.supportOptions.awaitRestoreReady?.().catch(() => undefined),
+      ]);
+      if (this.disposed) return;
+      const rawMessages: readonly AgentTabSnapshotMessage[] = Array.isArray(snapshot?.messages)
+        ? snapshot.messages
+        : [];
       if (rawMessages.length === 0) return;
 
-      const existing = new Set(this.controller.thread.value.messages.map((message) => {
+      const existingIds = new Set(this.controller.thread.value.messages.map(message => String(message.id)));
+      const existingSignatures = new Set(this.controller.thread.value.messages.map((message) => {
         const text = message.kind === 'user' || message.kind === 'sulla' ? message.text : '';
         return `${ message.kind }|${ text }`;
       }));
@@ -974,11 +1159,12 @@ export class PersonaAdapter {
         const text = snapshotContentToString(raw.content);
         if (!text.trim()) return;
         const kind = raw.role === 'user' ? 'user' : 'sulla';
-        const signature = `${ kind }|${ text }`;
-        if (existing.has(signature)) return;
-        existing.add(signature);
         const id = asMessageId(String(raw.id || `agent-tab-snapshot-${ contractId }-${ index }`));
-        const createdAt = Number(raw.timestamp) || Date.now();
+        const signature = `${ kind }|${ text }`;
+        if (existingIds.has(String(id)) || existingSignatures.has(signature)) return;
+        existingIds.add(String(id));
+        existingSignatures.add(signature);
+        const createdAt = this.parseSnapshotTimestamp(raw.timestamp ?? raw.createdAt);
         if (kind === 'user') {
           this.controller.appendMessage({ id, kind, text, createdAt } satisfies UserMessage);
         } else {
@@ -995,6 +1181,18 @@ export class PersonaAdapter {
     } catch (error) {
       console.warn('[PersonaAdapter] Agent-tab readiness acknowledgement failed:', error);
     }
+  }
+
+  private parseSnapshotTimestamp(raw: unknown): number {
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw;
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (trimmed) {
+        const parsed = /^\d+(?:\.\d+)?$/.test(trimmed) ? Number(trimmed) : Date.parse(trimmed);
+        if (Number.isFinite(parsed) && parsed > 0) return parsed;
+      }
+    }
+    return Date.now();
   }
 
   /**
@@ -1037,16 +1235,6 @@ export class PersonaAdapter {
       remoteA2aStop.cloudMessageId, remoteA2aStop.maxHops,
     ]) : '';
     return `${ b.kind ?? '' }|${ b.role }|${ contentLen }|${ completed }|${ b.terminalRunError === true }|${ b.decisionFollowUpId ?? '' }|${ b.reportingActivity ?? '' }|${ b.chatToolActivity ?? '' }|${ b.agentReporting ?? '' }|${ b.replyDisposition ?? '' }|${ tool }|${ subAgent }|${ wfNode }|${ fileReferences }|${ JSON.stringify(b.modelStatus ?? null) }|${ JSON.stringify(b.replyAttribution ?? null) }|${ b.replyStreamId ?? '' }|${ JSON.stringify(producerMessage.producer ?? null) }|${ producerMessage.superseded === true }|${ JSON.stringify(producerMessage.supersededBy ?? null) }|${ producerMessage.supersessionMarker === true }|${ b.inlineFileReference ? JSON.stringify(b.inlineFileReference) : '' }|${ remoteA2aSignature }|${ remoteA2aStopSignature }`;
-  }
-
-  private producerFields(b: BackendMessage): { producer?: ProducerIdentity; superseded?: boolean; supersededBy?: ProducerIdentity | undefined } {
-    const producerMessage = b as ProducerAwareBackendMessage;
-    if (!producerMessage.producer) return {};
-    return {
-      producer: producerMessage.producer,
-      superseded: producerMessage.superseded === true,
-      supersededBy: producerMessage.superseded === true ? producerMessage.supersededBy : undefined,
-    };
   }
 
   private sameProjectedMessage(left: Message, right: Message): boolean {
@@ -1166,27 +1354,25 @@ export class PersonaAdapter {
       questionStatus: questionId => this.questionStatus(questionId),
       decisionExpiry: this.decisionExpiry,
     });
-    if (projected.handled) return projected.message;
+    if (projected.handled) {
+      if (projected.message?.kind === 'user' && (b.metadata?.inputProducerId || b.metadata?.sendId)) {
+        const existingMeta = projected.message.metadata as { inputProducerId?: string; sendId?: string } | undefined;
+        if (!existingMeta?.inputProducerId && !existingMeta?.sendId) {
+          return {
+            ...projected.message,
+            metadata: {
+              ...projected.message.metadata,
+              ...(b.metadata.inputProducerId ? { inputProducerId: b.metadata.inputProducerId } : {}),
+              ...(b.metadata.sendId ? { sendId: b.metadata.sendId } : {}),
+            } as unknown as UserMessage['metadata'],
+          };
+        }
+      }
+      return projected.message;
+    }
 
     const id = asMessageId(b.id);
     const createdAt = this.stableCreatedAt(b.id, b.createdAt);
-
-    if (b.metadata?.remoteA2a) {
-      const envelope = b.metadata.remoteA2a;
-      return {
-        id,
-        kind: 'channel',
-        createdAt,
-        agent: envelope.sender.displayName,
-        channel: envelope.channelId,
-        text: '',
-        metadata: b.metadata,
-      } satisfies ChannelMessage;
-    }
-
-    if (b.metadata?.remoteA2aStop) {
-      return { id, kind: 'notice', createdAt, text: '', metadata: b.metadata } satisfies NoticeMessage;
-    }
 
     if (b.kind === 'a2a_delivery_status' && b.a2aDeliveryStatus) {
       this.pendingA2aStatuses.set(b.a2aDeliveryStatus.messageId, b.a2aDeliveryStatus);
@@ -1208,73 +1394,6 @@ export class PersonaAdapter {
       return null;
     }
 
-    // Interim voice transcript
-    if (b.kind === 'voice_interim') {
-      return { id, kind: 'interim', createdAt, text: b.content ?? '', startedAt: createdAt } satisfies InterimMessage;
-    }
-
-    // User turn
-    if (b.role === 'user') {
-      const fileReferences = Array.isArray((b as any).fileReferences) ? (b as any).fileReferences : [];
-      return {
-        id,
-        kind:        'user',
-        createdAt,
-        text:        this.voiceTranscriptTagger.userText(b.content ?? '', b.voiceIdentity),
-        ...(b.voiceIdentity ? { voiceIdentity: b.voiceIdentity } : {}),
-        attachments: b.image || fileReferences.length
-          ? [...(b.image ? [{
-            id: newAttachmentId(), name: b.image.alt || 'image', size: '', kind: 'image',
-          }] : []), ...fileReferences.map((item:any) => ({ id: item.attachmentId ?? newAttachmentId(), name: item.name ?? item.path, size: '', kind: kindFromName(item.name ?? item.path), fileRef: item }))]
-          : undefined,
-      } satisfies UserMessage;
-    }
-
-    // Thinking. A thinking bubble is complete when either the per-message
-    // `_completed` flag is set (the backend saw a `thinking_complete`
-    // sentinel or the bubble was collapsed when a streaming segment
-    // started) OR the overall graph is no longer running. Once complete,
-    // stamp `completedAt` the first time we notice so the elapsed label
-    // freezes at the real wall-clock duration instead of drifting.
-    if (b.kind === 'thinking') {
-      const thoughts = splitThoughts(b.content ?? '');
-      const completed = (b as any)._completed === true || !this.ci.graphRunning.value;
-      // Completion time is only known when this window saw it still running.
-      // A bubble replayed already finished has no true end time; leave it
-      // unset (and keep any saved one) rather than stamping the replay time.
-      let completedAt: number | undefined;
-      if (!completed) this.seenRunning.add(b.id);
-      else if (this.seenRunning.has(b.id)) {
-        completedAt = this.firstCompletedAt.get(b.id);
-        if (completedAt === undefined) {
-          completedAt = Date.now();
-          this.firstCompletedAt.set(b.id, completedAt);
-        }
-      }
-      return {
-        id,
-        kind:      'thinking',
-        createdAt,
-        thoughts,
-        ...(b.reportingActivity ? { reportingActivity: b.reportingActivity } : {}),
-        ...(b.chatToolActivity ? { chatToolActivity: b.chatToolActivity } : {}),
-        startedAt: createdAt,
-        completed,
-        ...(completedAt !== undefined ? { completedAt } : {}),
-        summary:   completed ? firstLineOf(b.content ?? '') : undefined,
-      } satisfies ThinkingMessage;
-    }
-
-    if (b.kind === 'inline_file_reference' && b.inlineFileReference) {
-      const reference = b.inlineFileReference;
-      if (!reference.file_id || !reference.collection_id || !reference.tool_call_id || !reference.thread_id) return null;
-      return {
-        id, kind: 'inline_file_reference', createdAt,
-        fileId: reference.file_id, collectionId: reference.collection_id,
-        toolCallId: reference.tool_call_id, threadId: reference.thread_id,
-      } satisfies InlineFileReferenceMessage;
-    }
-
     // Workflow document — `workflow/display` tool published a routine for
     // the artifact sidebar. Open-or-update a workflow artifact with the
     // routine shape (no field mapping). Artifact is deduped by name so
@@ -1286,54 +1405,7 @@ export class PersonaAdapter {
       return null;
     }
 
-    // File patch — post-hoc unified diff emitted by ClaudeCodeService after
-    // an Edit/Write tool_use. The edit has already been applied by the time
-    // the PatchBlock appears, so we surface it with state='applied'.
-    if (b.kind === 'file_patch' && b.filePatch) {
-      const hunks: readonly PatchHunk[] = b.filePatch.hunks.map(h => ({
-        lines: h.lines.map(l => ({
-          n:    l.n,
-          text: l.text,
-          op:   l.op,
-        })),
-      }));
-      return {
-        id,
-        kind:       'patch',
-        createdAt,
-        path:       b.filePatch.path,
-        stat:       b.filePatch.stat,
-        hunks,
-        state:      'applied',
-        revertMeta: b.filePatch.revertMeta,
-      } satisfies PatchMessage;
-    }
-
-    // Citation card — source grid rendered by CitationRow.vue. Backend
-    // populates `citations` via the CitationExtractor; we pass them
-    // straight through unchanged. Sources must have title + origin (any
-    // that don't were already dropped in MessageDispatcher).
-    if (b.kind === 'citation' && Array.isArray(b.citations) && b.citations.length > 0) {
-      return {
-        id,
-        kind:    'citation',
-        createdAt,
-        sources: b.citations.map(s => ({
-          num:    s.num,
-          title:  s.title,
-          origin: s.origin,
-          url:    s.url,
-        })),
-      } satisfies CitationMessage;
-    }
-
-    // Tool approval — ApprovalService parked a pending approval on the
-    // backend and emitted this message. The user clicks approve/deny in
-    // the transcript card; ChatController.approveTool/denyTool fires
-    // the `approval:resolve` IPC with the `approvalId` so the backend
-    // tool's awaited promise settles. Decision starts as 'pending' on
-    // first seen; on re-syncs after the user's click we preserve
-    // whatever the controller updated it to.
+    // Retained for DecisionEntryPointContract registry parity with BackendMessageProjector.
     if (b.kind === 'tool_approval' && b.toolApproval) {
       return {
         id,
@@ -1349,11 +1421,6 @@ export class PersonaAdapter {
       } satisfies ToolApprovalMessage;
     }
 
-    // Tool question — ApprovalService parked a pending question on the
-    // backend and emitted this message. The user picks options in the
-    // ToolQuestion card; ChatController.answerQuestion fires the
-    // `question:resolve` IPC with the `questionId` so the backend tool's
-    // awaited promise settles. Status starts 'pending' on first seen.
     if (b.kind === 'tool_question' && b.toolQuestion) {
       return {
         id,
@@ -1366,143 +1433,12 @@ export class PersonaAdapter {
       } satisfies ToolQuestionMessage;
     }
 
-    // Tool card
-    if (b.kind === 'tool') {
-      if (!b.toolCard || !['running', 'success', 'failed'].includes(b.toolCard.status)) return null;
-      const status: ToolMessage['status'] =
-        b.toolCard.status === 'success'
-          ? 'ok'
-          : b.toolCard.status === 'failed'
-            ? 'error'
-            : 'running';
-      return {
-        id,
-        kind: 'tool',
-        createdAt,
-        recordedToolName: b.toolCard.toolName, providerTool: b.toolCard.providerTool, toolPayloadRef: b.toolCard.toolPayloadRef,
-        tool: b.toolCard.label || b.toolCard.toolName || 'Tool',
-        desc: b.toolCard.summary || b.toolCard.description || '',
-        status,
-        input:        b.toolCard.inputIsFull || b.toolCard.args === undefined ? b.toolCard.input : JSON.stringify(b.toolCard.args, null, 2),
-        output:       toolOutputDetail(b.toolCard.output, b.toolCard.result),
-        error:        b.toolCard.error ?? undefined,
-        outputFormat: b.toolCard.outputFormat,
-        // Keep the backend's safe timing contract on the durable transcript row.
-        // TODO(T3 step contract): type `meta` on the shared toolCard contract once T2 lands.
-        meta:         (b.toolCard as typeof b.toolCard & { meta?: ToolMessage['meta'] }).meta,
-      } satisfies ToolMessage;
-    }
-
-    // Channel message (for example from Heartbeat or Mobile).
-    //
-    // Mobile-relay messages are intentionally NOT surfaced in the active
-    // transcript — the mobile chat has its own continuity and popping
-    // into the desktop conversation mid-thread is distracting. Instead,
-    // we persist the mobile conversation as its own thread so it shows
-    // up in the history rail and the user can pick it up there.
-    //
-    // Other non-mobile agents still render inline.
-    if (b.kind === 'channel_message') {
-      const channel = b.channelMeta?.senderChannel ?? '';
-      if (isMobileRelayChannel(channel)) {
-        // History-only — skip transcript render.
-        return null;
-      }
-      return {
-        id,
-        kind:  'channel',
-        createdAt,
-        agent:   b.channelMeta?.senderId || 'Agent',
-        channel,
-        text:    b.content ?? '',
-        senderLabel: b.channelMeta?.senderLabel,
-        senderThreadId: b.channelMeta?.fromThreadId,
-        senderJobId: b.channelMeta?.senderJobId,
-        agentReporting: b.agentReporting,
-      } satisfies ChannelMessage;
-    }
-
-    // Sub-agent activity — streams live from the backend.
-    //
-    // The backend (`workflow_execution_event` + `node_thinking`) pushes
-    // incremental `thinkingLines` into `subAgentActivity` as the sub-agent
-    // works, and flips `status` to completed/failed/blocked when it ends.
-    // We surface all of that here so SubAgentBubble's step list grows in
-    // real time and the spinner flips to the check/error state.
-    if (b.kind === 'sub_agent_activity') {
-      const sa = b.subAgentActivity;
-      const backendStatus = sa?.status;
-      const status: SubAgentMessage['status'] =
-        backendStatus === 'completed'
-          ? 'done'
-          : backendStatus === 'failed'
-            ? 'error'
-            : backendStatus === 'blocked'
-              ? 'error'
-              : 'running';
-
-      const rawLines = sa?.thinkingLines ?? [];
-      const steps = rawLines.map(line => {
-        const text = String(line ?? '').trim();
-        const match = /^\[([^\]]{1,32})\]\s*(.*)$/.exec(text);
-        if (match) return { tag: match[1], text: match[2] };
-        return { tag: 'thinking', text };
-      }).filter(s => s.text.length > 0);
-
-      const desc = sa?.output?.trim() ||
-        sa?.error?.trim() ||
-        sa?.latestThinking?.trim() ||
-        (b.content ?? '').trim() ||
-        (status === 'done' ? 'Completed' : status === 'error' ? 'Failed' : 'Working…');
-
-      return {
-        id,
-        kind: 'subagent',
-        createdAt,
-        name: sa?.nodeLabel || 'sub-agent',
-        desc,
-        status,
-        steps,
-      } satisfies SubAgentMessage;
-    }
-
-    if (b.kind === 'sub_agent_exchange' && b.subAgentExchange) {
-      return {
-        id,
-        kind: 'subagent_exchange',
-        createdAt,
-        ...b.subAgentExchange,
-      } satisfies SubAgentExchangeMessage;
-    }
-
-    // Proactive card — backend (workflow completion, async sub-agent
-    // finish, heartbeat insight) is reaching out unprompted.
-    if (b.kind === 'proactive' && b.proactive) {
-      return {
-        id,
-        kind:     'proactive',
-        createdAt,
-        headline: b.proactive.headline,
-        body:     b.proactive.body,
-        agentReporting: b.agentReporting,
-        ...(b.proactive.result ? { result: b.proactive.result } : {}),
-      } satisfies ProactiveMessage;
-    }
-
-    // Streaming assistant text. Backend sets `_completed` (via `as any`)
-    // when a `streaming_complete` sentinel arrives — the bubble should
-    // stop showing the blinking cursor and read as a finalized reply.
-    // Fall back to the global graphRunning flag so a dangling stream
-    // still collapses if the backend forgot to emit the sentinel and
-    // the graph has since gone idle.
+    // <workflow-artifact id="slug" name="..."> on a completed streaming bubble
+    // opens in the artifact sidebar and suppresses inline transcript rendering.
     if (b.kind === 'streaming') {
       const completed = (b as any)._completed === true || !this.ci.graphRunning.value;
       if (completed) {
         const raw = b.content ?? '';
-
-        // <workflow-artifact id="slug" name="..."> or self-closing variant.
-        // Fetches workflow definition from main process by ID, renders canvas
-        // in the artifact sidebar, suppresses inline rendering entirely.
         const wfMatch = /^\s*<workflow-artifact\b([^>]*?)\/?\s*>\s*(?:<\/workflow-artifact>)?\s*$/i.exec(raw);
         if (wfMatch) {
           const attrs = wfMatch[1];
@@ -1511,16 +1447,12 @@ export class PersonaAdapter {
           const wfId = idAttr?.[1] ?? '';
           const wfName = nameAttr?.[1] ?? 'Workflow';
           if (wfId) {
-            // Async — fire and forget; artifact opens once IPC resolves.
             (async() => {
               try {
                 const definition = await ipcRenderer.invoke('workflow-db-get', wfId) as Record<string, unknown> | null;
                 if (!definition) return;
                 const nodes = (definition.nodes ?? []) as WorkflowPayload['nodes'];
                 const edges = (definition.edges ?? []) as WorkflowPayload['edges'];
-                // `id` is load-bearing: WorkflowArtifact.vue reads it to mount
-                // the full AgentRoutines editor. Without it the pane renders
-                // an empty div.
                 const payload: WorkflowPayload = {
                   id:   wfId,
                   name: wfName || String(definition.name ?? wfId),
@@ -1532,86 +1464,30 @@ export class PersonaAdapter {
                 console.warn('[PersonaAdapter] workflow-artifact IPC fetch failed:', err);
               }
             })();
-            return null; // artifact opens in sidebar; no transcript entry needed
+            return null;
           }
         }
-
-        const fileReferences = [...(Array.isArray(b.fileReferences) ? b.fileReferences : []), ...parseDurableFileReferences(raw)];
-        return {
-          id,
-          kind:  'sulla',
-          createdAt,
-          text:  raw,
-          decisionFollowUpId: b.decisionFollowUpId,
-          agentReporting: b.agentReporting,
-          ...(b.replyDisposition === 'interim' || b.replyDisposition === 'final' ? { replyDisposition: b.replyDisposition } : {}),
-          ...(typeof b.replyStreamId === 'string' ? { replyStreamId: b.replyStreamId } : {}),
-          ...(b.replyAttribution ? { replyAttribution: b.replyAttribution } : {}),
-          ...this.producerFields(b),
-          fileReferencesInferred: fileReferences.length && !b.fileReferences?.length ? true : undefined,
-          fileReferences: fileReferences.length ? fileReferences.map((item:any) => ({ id: item.attachmentId ?? newAttachmentId(), name: item.name ?? item.path, size: '', kind: kindFromName(item.name ?? item.path), fileRef: item })) : undefined,
-        } satisfies SullaMessage;
       }
-      return {
-        id,
-        kind:      'streaming',
-        createdAt,
-        text:      b.content ?? '',
-        startedAt: createdAt,
-        ...(typeof b.replyStreamId === 'string' ? { replyStreamId: b.replyStreamId } : {}),
-        ...this.producerFields(b),
-        decisionFollowUpId: b.decisionFollowUpId,
-        agentReporting: b.agentReporting,
-      } satisfies StreamingMessage;
     }
 
-    // Old backend history may contain an HTML body without its original wrapper.
-    if (b.kind === 'html') {
-      return { id, kind: 'html', createdAt, html: b.content ?? '', agentReporting: b.agentReporting } satisfies HtmlMessage;
-    }
-
-    // Speak messages are audio-only — skip in transcript.
-    if (b.kind === 'speak') return null;
-
-    // Neutral informational notice (for example, no AI connected).
-    if (b.kind === 'notice') {
-      return { id, kind: 'notice', createdAt, text: b.content ?? '', action: { label: 'Connect', kind: 'connect' } } satisfies NoticeMessage;
-    }
-
-    // Error
-    if (b.role === 'error' || b.kind === 'error') {
-      return { id, kind: 'error', createdAt, text: b.content ?? 'An error occurred' } satisfies ErrorMessage;
-    }
-
-    // Fallback — plain assistant text
-    const fileReferences = [...(Array.isArray(b.fileReferences) ? b.fileReferences : []), ...parseDurableFileReferences(b.content ?? '')];
-    return {
-      id,
-      kind:  'sulla',
-      createdAt,
-      text:  b.content ?? '',
-      decisionFollowUpId: b.decisionFollowUpId,
-      agentReporting: b.agentReporting,
-      ...(b.terminalRunError === true ? { terminalRunError: true } : {}),
-      ...(b.replyDisposition === 'interim' || b.replyDisposition === 'final' ? { replyDisposition: b.replyDisposition } : {}),
-      ...(typeof b.replyStreamId === 'string' ? { replyStreamId: b.replyStreamId } : {}),
-      ...(b.replyAttribution ? { replyAttribution: b.replyAttribution } : {}),
-      ...this.producerFields(b),
-      fileReferencesInferred: fileReferences.length && !b.fileReferences?.length ? true : undefined,
-      fileReferences: fileReferences.length ? fileReferences.map((item:any) => ({ id: item.attachmentId ?? newAttachmentId(), name: item.name ?? item.path, size: '', kind: kindFromName(item.name ?? item.path), fileRef: item })) : undefined,
-    } satisfies SullaMessage;
+    return null;
   }
 
   // ─── Stable timestamps ────────────────────────────────────────────
   private stableCreatedAt(backendId: string, createdAt?: number): number {
-    const existing = this.firstSeenAt.get(backendId);
+    const existing = this.firstSeenAt?.get(backendId);
     if (existing !== undefined) return existing;
-    // Older backend and user-turn IDs embed their creation time. Use it when
-    // an event doesn't carry a separate timestamp so restored history keeps its time.
     const now = Date.now();
-    const minted = createdAt ?? Number(/^(?:user_)?(\d{13})_/.exec(backendId)?.[1]);
-    const at = minted > 1_500_000_000_000 && minted <= now + 60_000 ? minted : now;
-    this.firstSeenAt.set(backendId, at);
+    let at: number;
+    if (typeof createdAt === 'number' && Number.isFinite(createdAt) && createdAt > 0) {
+      at = createdAt;
+    } else {
+      // Older backend, user-turn, thinking-group, and system IDs embed their creation time.
+      const match = /^(?:thinking-group:|user_|sys_)?(\d{13})_/.exec(backendId);
+      const fromId = match ? Number(match[1]) : NaN;
+      at = Number.isFinite(fromId) && fromId >= 1_500_000_000_000 && fromId <= now + 60_000 ? fromId : now;
+    }
+    this.firstSeenAt?.set(backendId, at);
     return at;
   }
 
@@ -1888,17 +1764,6 @@ export class PersonaAdapter {
 }
 
 // ─── helpers ─────────────────────────────────────────────────────────
-/**
- * Mobile-relay channels feed paired-phone conversations into the desktop.
- * We want those to be pickup-able from history but not pop into the
- * active chat — so the adapter drops them from transcript rendering
- * when this predicate is true.
- */
-function isMobileRelayChannel(channel: string): boolean {
-  const c = (channel || '').toLowerCase();
-  return c === 'mobile-relay' || c === 'mobile' || c.startsWith('mobile-');
-}
-
 function snapshotContentToString(content: unknown): string {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
@@ -1916,27 +1781,6 @@ function escapeHtml(value: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#039;');
-}
-
-function splitThoughts(content: string): string[] {
-  return content
-    .split(/\n+/)
-    .map(l => l.trim())
-    .filter(Boolean);
-}
-
-function firstLineOf(s: string): string {
-  const l = s.split(/\n/)[0]?.trim() ?? '';
-  return l.length > 90 ? l.slice(0, 87) + '…' : l;
-}
-
-function toolOutputDetail(output: unknown, result: unknown): string | undefined {
-  if (result !== undefined) {
-    if (typeof result === 'string') return result;
-    try { return JSON.stringify(result, null, 2) ?? String(result) }
-    catch { return String(result) }
-  }
-  return typeof output === 'string' ? output : undefined;
 }
 
 async function fileToAttachmentInput(file: File): Promise<{ mediaType: string; base64: string }> {

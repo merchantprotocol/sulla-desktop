@@ -81,6 +81,8 @@ export interface SullaFileReference {
  * i.e. ipcRenderer.send() -> ipcMain.on().
  */
 export interface IpcMainEvents {
+  'remote-tabs:snapshot': (snapshot: import('@pkg/shared/remoteAccess').RemoteChatTabsSnapshot) => void;
+  'remote-tabs:command-result': (result: import('@pkg/shared/remoteAccess').RemoteTabCommandResult) => void;
   'mode-rail-tooltip:show': (request: ModeRailTooltipRequest) => void;
   'mode-rail-tooltip:hide': (requestId: string) => void;
   'internal-tab-view:owner-chat-ack': (acknowledgement: import('@pkg/shared/ownerChatNavigation').OwnerChatNavigationAcknowledgement) => void;
@@ -292,6 +294,16 @@ export interface IpcMainEvents {
  * invoke on the main process, i.e. ipcRenderer.invoke() -> ipcMain.handle()
  */
 export interface IpcMainInvokeEvents {
+  'remote-web:status': (options?: { probe?: boolean }) => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
+  'remote-web:enable': () => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
+  'remote-web:disable': () => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
+  'remote-web:recheck': () => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
+  'remote-web:update-config': (patch: Partial<import('@pkg/shared/remoteAccess').RemoteAccessConfig>) => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
+  'remote-web:rotate-token': () => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
+  'remote-web:start-pairing': () => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
+  'remote-web:cancel-pairing': () => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
+  'remote-web:revoke-session': (sessionId: string) => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
+  'remote-web:revoke-all': () => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
   // Inline browser session controls; main validates the session's window ownership.
   'inline-browser:list':          (rootThreadId: string) => InlineBrowserSessionSnapshot[];
   'inline-browser:take-control':  (sessionId: string) => void;
@@ -875,7 +887,7 @@ export interface IpcMainInvokeEvents {
   'model-defaults:reset': () => import('@pkg/agent/languagemodels/modelDefaultsTypes').ModelDefaultsState;
   'model-routing:preview': (input: import('@pkg/shared/modelLaunchPreview').AgentPreviewRequest) => import('@pkg/shared/modelLaunchPreview').ModelLaunchPreview;
   'model-routing:get':   () => import('@pkg/agent/languagemodels/modelRoutingTypes').ModelRoutingState;
-  'model-routing:set':   (patch: Partial<Pick<import('@pkg/agent/languagemodels/modelRoutingTypes').ModelRoutingState, 'agentsList' | 'subconsciousList' | 'classes' | 'followProviderOrder'>>) => import('@pkg/agent/languagemodels/modelRoutingTypes').ModelRoutingState;
+  'model-routing:set':   (patch: Partial<Pick<import('@pkg/agent/languagemodels/modelRoutingTypes').ModelRoutingState, 'agentsList' | 'subconsciousList' | 'classes' | 'followProviderOrder' | 'neverUse'>>) => import('@pkg/agent/languagemodels/modelRoutingTypes').ModelRoutingState;
   'model-routing:reset': (target: { section: 'agents' | 'subconscious' | 'classes'; class?: import('@pkg/agent/languagemodels/modelRoutingTypes').ModelClass }) => import('@pkg/agent/languagemodels/modelRoutingTypes').ModelRoutingState;
   'agents-get-prompt-templates':   () => { soul: string; environment: string };
   'agents-delete':                 (agentId: string) => boolean;
@@ -1470,6 +1482,8 @@ export interface IpcMainInvokeEvents {
  * process, i.e. webContents.send() -> ipcRenderer.on().
  */
 export interface IpcRendererEvents {
+  'remote-web:status-changed': (status: import('@pkg/shared/remoteAccess').RemoteAccessStatus) => void;
+  'remote-tabs:command': (command: import('@pkg/shared/remoteAccess').RemoteTabCommand) => void;
   'inline-browser:session-updated': (snapshot: InlineBrowserSessionSnapshot) => void;
   'remote-chat:frame': (frame: Record<string, unknown>) => void;
   'sulla:theme-changed': (theme: string) => void;

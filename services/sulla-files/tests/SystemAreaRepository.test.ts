@@ -106,6 +106,12 @@ describe.skipIf(!databaseUrl)('system areas (real Postgres)', () => {
     hash = 'm2';
     const second = await mirror.mirror({ ...input, manifestHash: 'm2' }, steps);
     expect(second).toMatchObject({ id: first.id, unchanged: false });
+    // Story: system-area ingest of an existing path with different content and no base version succeeds as a new version (no 428). Asked 2026-12-16.
+    expect(second.current_version_id).not.toBe(first.current_version_id);
+    // A supplied but stale base is still a conflict.
+    hash = 'm3';
+    await expect(mirror.mirror({ ...input, manifestHash: 'm3', baseVersionId: first.current_version_id }, steps)).rejects.toMatchObject({ status: 409 });
+    expect((await pool.query('SELECT current_version_id FROM files WHERE id=$1', [first.id])).rows[0].current_version_id).toBe(second.current_version_id);
     expect((await pool.query('SELECT count(*)::int n FROM file_index_jobs')).rows[0].n).toBe(0);
     expect((await pool.query('SELECT count(*)::int n FROM file_search_text')).rows[0].n).toBe(0);
     expect((await pool.query('SELECT extraction_status,extraction_reason_code FROM files WHERE id=$1', [first.id])).rows[0])

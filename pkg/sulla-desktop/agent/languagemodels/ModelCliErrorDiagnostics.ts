@@ -41,6 +41,11 @@ export interface ModelCliDiagnosticRecord {
   retryAfterSeconds?: number;
   resetAfterSeconds?: number;
   source?: string;
+  /** Exit code of the provider process, when a failed attempt's process exited. */
+  exitCode?: number;
+  signal?: string;
+  /** Last stderr lines of that process (bounded, secrets masked; see CliExitEvidence). */
+  stderrTail?: string;
 }
 
 export type ModelCliLifecycleTracePhase =

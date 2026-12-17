@@ -71,6 +71,8 @@ export class DockerImageRetentionTask implements VmRetentionTask {
       }
     }
     notes.unshift(`image-generations-${ context.dryRun ? 'planned' : 'removed' }:${ context.dryRun ? removals.length : removed }`);
+    // A daemon-side size failure leads, so the one pass log line names it.
+    notes.unshift(...(snapshot.notes ?? []));
 
     const adapterResult = await this.runDigestAdapter(context);
     bytes += adapterResult.bytes;

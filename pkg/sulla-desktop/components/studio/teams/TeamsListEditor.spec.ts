@@ -126,8 +126,8 @@ describe('Teams page directory', () => {
         status: 'ready', coolingUntil: null, lastError: null, models: [{ id: 'model-id', label: 'Model' }],
       }],
       agentsList: [], subconsciousList: [],
-      classes: { frontier: [], standard: [], fast: [], coding: [], local: [] },
-      followProviderOrder: { frontier: false, standard: false, fast: false, coding: false, local: false },
+      classes: { frontier: [], standard: [], fast: [], coding: [], subconscious: [], local: [] },
+      followProviderOrder: { frontier: false, standard: false, fast: false, coding: false, subconscious: false, local: false },
       neverUse: [],
     });
     const reader = new TeamsPageDirectory(options => {

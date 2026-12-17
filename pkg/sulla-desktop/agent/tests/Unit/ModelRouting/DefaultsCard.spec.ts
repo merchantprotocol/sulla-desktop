@@ -24,7 +24,7 @@ vi.mock('@pkg/agent/languagemodels/modelRouter', () => ({ isKnownProvider: (id: 
 import { setModelDefaults, validateModelDefault } from '@pkg/agent/languagemodels/modelDefaults';
 
 const modelState: any = {
-  workers: [], agentsList: [], subconsciousList: [], classes: { frontier: [], standard: [], fast: [], coding: [], local: [] },
+  workers: [], agentsList: [], subconsciousList: [], classes: { frontier: [], standard: [], fast: [], coding: [], subconscious: [], local: [] },
   followProviderOrder: {}, neverUse: [], providers: [{
     id: 'antigravity', name: 'Google Antigravity', connected: true, accessMethod: 'subscription-cli', accessLabel: 'Subscription · CLI',
     local: false, subscription: true, status: 'ready', coolingUntil: null, lastError: null,

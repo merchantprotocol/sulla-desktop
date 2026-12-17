@@ -68,6 +68,8 @@ export class VmStorageRetentionScheduler {
   private initialPassAtMs = 0;
   private initialPassPending = false;
   private lastPassAtMs?: number;
+  /** The last completed pass ran light tasks only (startup grace); heavy work is still owed. */
+  private heavyWorkDeferred = false;
   private latestSettings?: VmStorageMaintenanceSettings;
   private settingsRetryCount = 0;
   private settingsRetryNotBeforeMs?: number;
@@ -114,6 +116,7 @@ export class VmStorageRetentionScheduler {
     this.initialPassAtMs = this.startedAtMs + this.startupDelayMs;
     this.initialPassPending = true;
     this.lastPassAtMs = undefined;
+    this.heavyWorkDeferred = false;
     this.latestSettings = undefined;
     this.clearSettingsRetry();
     this.clearPassRetry();
@@ -147,6 +150,7 @@ export class VmStorageRetentionScheduler {
     this.cancellation.abort();
     this.initialPassPending = false;
     this.lastPassAtMs = undefined;
+    this.heavyWorkDeferred = false;
     this.latestSettings = undefined;
     this.clearSettingsRetry();
     this.clearPassRetry();
@@ -177,6 +181,7 @@ export class VmStorageRetentionScheduler {
       this.pressurePolicy.reset();
       this.initialPassPending = true;
       this.lastPassAtMs = undefined;
+      this.heavyWorkDeferred = false;
       this.clearPassRetry();
       return;
     }
@@ -185,6 +190,7 @@ export class VmStorageRetentionScheduler {
       this.initialPassPending = true;
       this.initialPassAtMs = this.now() + this.startupDelayMs;
       this.lastPassAtMs = undefined;
+      this.heavyWorkDeferred = false;
       this.pressurePolicy.reset();
       this.clearPassRetry();
     } else if (!previousSettings || !this.samePressureSettings(previousSettings, settings)) {
@@ -275,7 +281,9 @@ export class VmStorageRetentionScheduler {
       const pressure = this.pressurePolicy.snapshot();
       if (nowMs < this.nextPassDeadline(settings, nowMs)) return undefined;
 
-      const lightOnly = nowMs - this.startedAtMs < this.heavyGraceMs(settings);
+      // The startup grace protects a healthy disk from boot-time churn. On a low
+      // disk the heavy steps are the only ones that free real space, so run them now.
+      const lightOnly = !this.pressurePolicy.isLowDisk() && nowMs - this.startedAtMs < this.heavyGraceMs(settings);
       try {
         const result = await this.runner.runPass(settings, {
           trigger: 'scheduled',
@@ -289,6 +297,7 @@ export class VmStorageRetentionScheduler {
         if (!this.isCurrent(lease) || lease.signal.aborted) return undefined;
         this.lastPassAtMs = this.now();
         this.initialPassPending = false;
+        this.heavyWorkDeferred = lightOnly;
         this.clearPassRetry();
         return result;
       } catch (error) {
@@ -365,6 +374,7 @@ export class VmStorageRetentionScheduler {
         if (!options.dryRun && settings.enabled && this.isCurrent(lease) && !lease.signal.aborted) {
           this.lastPassAtMs = this.now();
           this.initialPassPending = false;
+          this.heavyWorkDeferred = false;
           this.clearPassRetry();
         }
         return result;
@@ -422,7 +432,11 @@ export class VmStorageRetentionScheduler {
       ? this.initialPassAtMs
       : this.lastPassAtMs === undefined
         ? nowMs + this.normalIntervalMs(settings)
-        : this.lastPassAtMs + this.runIntervalMs(settings, this.pressurePolicy.snapshot().tier);
+        : this.heavyWorkDeferred && this.pressurePolicy.isLowDisk()
+          // A light-only startup pass left heavy work owed and the disk is now low:
+          // run it at this pressure sample instead of a full tier interval later.
+          ? this.lastPassAtMs
+          : this.lastPassAtMs + this.runIntervalMs(settings, this.pressurePolicy.snapshot().tier);
     return this.passRetryNotBeforeMs === undefined ? deadline : Math.max(deadline, this.passRetryNotBeforeMs);
   }
 

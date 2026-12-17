@@ -1,36 +1,112 @@
 // Sulla Desktop · https://sulladesktop.com
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
 
+import { InfrastructureFailure } from '../../languagemodels/providerRecovery';
+import {
+  DomainMemoryToolCatalog,
+  type DomainMemoryToolName,
+} from '../../tools/domainmemory/DomainMemoryToolCatalog';
+import type { BaseThreadState, Graph } from '../../nodes/Graph';
+import type { DomainMemoryWriterDefinitionConfigPort } from './DomainMemoryWriterDefinitionConfig';
 import type {
-  DomainWriterGraphRunner, DomainWriterRunRequest, DomainWriterRunResult,
-  WriterContextUsageProbe, WriterEnabledGate, WriterProviderSessionDropper, WriterTimerPort,
+  DomainWriterGraphRunner,
+  DomainWriterRunRequest,
+  DomainWriterRunResult,
+  DomainWriterRuntimePolicyPort,
+  DomainWriterToolSource,
+  WriterContainerTurnRunner,
+  WriterContextUsageProbe,
+  WriterEnabledGate,
+  WriterLogger,
+  WriterProviderSessionDropper,
+  WriterTimerPort,
 } from './DomainWriterContracts';
 
 /*
- * Runtime adapters for the domain writers. Every heavy dependency is imported
- * lazily: nodes/Graph.ts imports the inbox provider, so a static import of
- * GraphRegistry here would be an import cycle.
+ * Runtime adapters for the domain writers. Heavy runtime dependencies are
+ * imported lazily so `nodes/Graph.ts -> MemoryWriterInboxServiceProvider ->
+ * writers/` never creates a static import cycle.
  */
+
+export interface DomainWriterGraphCreateOptions {
+  readonly domain:       string;
+  readonly threadId:     string;
+  readonly systemPrompt: string;
+  readonly userMessage:  string;
+  readonly allowedTools: readonly string[];
+  readonly abort?:       AbortController;
+}
+
+export type DomainWriterGraphCreator = (
+  opts: DomainWriterGraphCreateOptions,
+) => Promise<{ graph: Graph<BaseThreadState>; state: BaseThreadState; threadId: string }>;
+
+export interface GraphRegistryDomainWriterRunnerOptions {
+  readonly maxIterations?:    number;
+  readonly runTimeoutMs?:     number;
+  readonly timers?:           WriterTimerPort;
+  readonly runtimePolicy?:    DomainWriterRuntimePolicyPort;
+  readonly containerManager?: WriterContainerTurnRunner;
+  readonly createWriter?:     DomainWriterGraphCreator;
+  readonly exitAmbientScope?: <T>(action: () => T) => T;
+}
 
 /**
  * Runs one writer turn on the subconscious graph with the writer's stable
- * thread id. Every run has a hard deadline (well below the inbox lease) and
- * follows the writer's stop signal: either aborts the model call through the
- * graph's AbortController and rejects, so a hung provider call can never hold
- * the writer forever. The writer treats the rejection as a failed thread.
+ * thread id, routing execution strictly through `DomainWriterRuntimePolicy`
+ * and `SharedDomainWriterContainerManager`:
+ *
+ * - `'api'` -> runs directly inside `AmbientAgentScope.exit()` (zero containers).
+ * - `'container-cli'` -> runs inside `containerManager.runInContainer(...)`
+ *   using the resolved triggering provider and required binaries.
+ * - `'unsupported-cli'` -> throws `InfrastructureFailure` (fail-closed, zero
+ *   VM root execution).
+ *
+ * Passing the constructed `state` into `runtimePolicy.decide(state)` memoizes
+ * the Subconscious-role candidate resolution via `TurnProviderResolver` so the
+ * subsequent `graph.execute(state, ...)` reuses the exact same resolution.
+ *
+ * Every run has a hard deadline (well below the inbox lease) and follows the
+ * writer's stop signal so a hung provider call can never hold the writer forever.
  */
 export class GraphRegistryDomainWriterRunner implements DomainWriterGraphRunner {
   static readonly DEFAULT_RUN_TIMEOUT_MS = 8 * 60_000;
 
+  private readonly maxIterations: number;
+  private readonly runTimeoutMs: number;
+  private readonly timers: WriterTimerPort;
+  private runtimePolicy?: DomainWriterRuntimePolicyPort;
+  private containerManager?: WriterContainerTurnRunner;
+  private readonly createWriter?: DomainWriterGraphCreator;
+  private readonly exitAmbientScope?: <T>(action: () => T) => T;
+
   constructor(
-    private readonly maxIterations = 12,
-    private readonly runTimeoutMs = GraphRegistryDomainWriterRunner.DEFAULT_RUN_TIMEOUT_MS,
-    private readonly timers: WriterTimerPort = new NodeWriterTimers(),
-  ) {}
+    optionsOrMaxIterations: GraphRegistryDomainWriterRunnerOptions | number = {},
+    runTimeoutMs = GraphRegistryDomainWriterRunner.DEFAULT_RUN_TIMEOUT_MS,
+    timers: WriterTimerPort = new NodeWriterTimers(),
+  ) {
+    if (typeof optionsOrMaxIterations === 'number') {
+      this.maxIterations = optionsOrMaxIterations;
+      this.runTimeoutMs = runTimeoutMs;
+      this.timers = timers;
+    } else {
+      this.maxIterations = optionsOrMaxIterations.maxIterations ?? 12;
+      this.runTimeoutMs = optionsOrMaxIterations.runTimeoutMs ?? GraphRegistryDomainWriterRunner.DEFAULT_RUN_TIMEOUT_MS;
+      this.timers = optionsOrMaxIterations.timers ?? new NodeWriterTimers();
+      this.runtimePolicy = optionsOrMaxIterations.runtimePolicy;
+      this.containerManager = optionsOrMaxIterations.containerManager;
+      this.createWriter = optionsOrMaxIterations.createWriter;
+      this.exitAmbientScope = optionsOrMaxIterations.exitAmbientScope;
+    }
+  }
 
   /** Writers are global: a run never inherits a chat's container runtime or provider transport. */
   async run(request: DomainWriterRunRequest): Promise<DomainWriterRunResult> {
+    if (this.exitAmbientScope) {
+      return this.exitAmbientScope(() => this.runOutsideAnyTurn(request));
+    }
     const { AmbientAgentScope } = await import('../../services/AmbientAgentScope');
 
     return AmbientAgentScope.exit(() => this.runOutsideAnyTurn(request));
@@ -52,16 +128,49 @@ export class GraphRegistryDomainWriterRunner implements DomainWriterGraphRunner 
     }, this.runTimeoutMs);
 
     try {
-      const { GraphRegistry } = await import('../../services/GraphRegistry');
-      const { graph, state } = await Promise.race([GraphRegistry.createDomainMemoryWriter({
-        domain:       request.domain,
-        threadId:     request.threadId,
-        systemPrompt: request.systemPrompt,
-        userMessage:  request.userMessage,
-        tools:        [...request.tools],
-        abort,
-      }), aborted]);
-      const finished = await Promise.race([graph.execute(state, 'subconscious', { maxIterations: this.maxIterations }), aborted]);
+      const allowedTools = DomainMemoryToolCatalog.intersectAllowed(request.tools);
+      const { graph, state } = await Promise.race([
+        this.createWriterGraph({
+          domain:       request.domain,
+          threadId:     request.threadId,
+          systemPrompt: request.systemPrompt,
+          userMessage:  request.userMessage,
+          allowedTools,
+          abort,
+        }),
+        aborted,
+      ]);
+
+      // Resolve Subconscious candidates against `state` so TurnProviderResolver
+      // memoizes the exact candidate resolution reused by graph.execute().
+      const policy = await this.resolveRuntimePolicy();
+      const decision = await Promise.race([policy.decide(state), aborted]);
+      if (abort.signal.aborted) throw new Error(reason);
+
+      let finished: BaseThreadState | undefined;
+      if (decision.mode === 'unsupported-cli') {
+        throw new InfrastructureFailure(decision.reason);
+      } else if (decision.mode === 'api') {
+        finished = await Promise.race([
+          graph.execute(state, 'subconscious', { maxIterations: this.maxIterations }),
+          aborted,
+        ]);
+      } else {
+        const containerManager = await this.resolveContainerManager();
+        finished = await Promise.race([
+          containerManager.runInContainer(
+            {
+              threadId:         request.threadId,
+              provider:         decision.triggeringProvider,
+              requiredBinaries: decision.requiredBinaries,
+              signal:           abort.signal,
+            },
+            () => graph.execute(state, 'subconscious', { maxIterations: this.maxIterations }),
+          ),
+          aborted,
+        ]);
+      }
+
       // A run that resolved after its abort is not trusted as reviewed.
       if (abort.signal.aborted) throw new Error(reason);
       const metadata = (finished?.metadata ?? state.metadata) as Record<string, unknown>;
@@ -75,6 +184,47 @@ export class GraphRegistryDomainWriterRunner implements DomainWriterGraphRunner 
       this.timers.clear(timer);
       request.signal?.removeEventListener('abort', onStop);
     }
+  }
+
+  private async createWriterGraph(opts: DomainWriterGraphCreateOptions): Promise<{
+    graph:    Graph<BaseThreadState>;
+    state:    BaseThreadState;
+    threadId: string;
+  }> {
+    if (this.createWriter) return this.createWriter(opts);
+    const { GraphRegistry } = await import('../../services/GraphRegistry');
+
+    return GraphRegistry.createDomainMemoryWriter(opts);
+  }
+
+  private async resolveRuntimePolicy(): Promise<DomainWriterRuntimePolicyPort> {
+    if (!this.runtimePolicy) {
+      const { DomainWriterRuntimePolicy } = await import('./DomainWriterRuntimePolicy');
+      this.runtimePolicy = new DomainWriterRuntimePolicy();
+    }
+    return this.runtimePolicy;
+  }
+
+  private async resolveContainerManager(): Promise<WriterContainerTurnRunner> {
+    if (!this.containerManager) {
+      const { SharedDomainWriterContainerManager } = await import('./SharedDomainWriterContainerManager');
+      this.containerManager = new SharedDomainWriterContainerManager({ timers: this.timers });
+    }
+    return this.containerManager;
+  }
+}
+
+/**
+ * Resolves the single authoritative allowed domain-memory tool list from the
+ * shared `domain-memory-writer` definition, strictly intersected with
+ * `DomainMemoryToolCatalog.NAMES` (never `exec`).
+ */
+export class DefinitionDomainToolSource implements DomainWriterToolSource {
+  constructor(private readonly definitionConfig: DomainMemoryWriterDefinitionConfigPort) {}
+
+  async allowedTools(): Promise<readonly DomainMemoryToolName[]> {
+    const config = await this.definitionConfig.resolveConfig();
+    return DomainMemoryToolCatalog.intersectAllowed(config.allowedTools);
   }
 }
 
@@ -118,15 +268,76 @@ export class ThreadTokenUsageProbe implements WriterContextUsageProbe {
   }
 }
 
+export interface ProviderSessionStoreDropperDeps {
+  readonly deleteProviderSession?:       (threadId: string) => Promise<void>;
+  readonly releaseContainerMcpSessions?: (threadId: string) => Promise<void>;
+  readonly logger?:                      WriterLogger;
+}
+
 /**
- * Forgets the stored Claude Code session of a retired writer thread. Codex
- * keys its session on <thread>@<model>; that entry is never read again once
- * the thread id rotates and expires with the store TTL.
+ * Provider-neutral cleanup for a retired domain writer thread: deletes its
+ * durable provider session entries from `providerSessionStore` and releases any
+ * cached per-container MCP sessions held by `MCPServerHost` for that thread.
  */
 export class ProviderSessionStoreDropper implements WriterProviderSessionDropper {
+  private readonly deleteProviderSession: (threadId: string) => Promise<void>;
+  private readonly releaseContainerMcpSessions: (threadId: string) => Promise<void>;
+  private readonly logger: WriterLogger;
+
+  constructor(deps: ProviderSessionStoreDropperDeps = {}) {
+    this.logger = deps.logger ?? ProviderSessionStoreDropper.defaultLogger();
+    this.deleteProviderSession = deps.deleteProviderSession ?? (async threadId => {
+      const { providerSessionStore } = await import('../../languagemodels/providerSessionStore');
+      await providerSessionStore.deleteForThread(threadId);
+    });
+    this.releaseContainerMcpSessions = deps.releaseContainerMcpSessions ?? (async threadId => {
+      await ProviderSessionStoreDropper.releaseSharedContainerMcpSessions(threadId, this.logger);
+    });
+  }
+
   async drop(threadId: string): Promise<void> {
-    const { providerSessionStore } = await import('../../languagemodels/providerSessionStore');
-    await providerSessionStore.delete(`claude_code_session:${ threadId }`);
+    const normalized = String(threadId ?? '').trim();
+    if (!normalized) return;
+    await this.deleteProviderSession(normalized);
+    await this.releaseContainerMcpSessions(normalized);
+  }
+
+  private static async releaseSharedContainerMcpSessions(threadId: string, logger: WriterLogger): Promise<void> {
+    const [{ agentContainerRuntimeRegistry }, { getMCPServerHost }, { DomainWriterIdentity }] = await Promise.all([
+      import('../../services/AgentContainerRuntimeRegistry'),
+      import('@pkg/main/MCPServerHost'),
+      import('../../../shared/DomainWriterIdentity'),
+    ]);
+
+    const mcpHost = getMCPServerHost() as unknown as {
+      releaseContainerSession?: (leases: unknown, threadId: string) => void | Promise<void>;
+    };
+    if (typeof mcpHost?.releaseContainerSession !== 'function') return;
+
+    const snapshot = agentContainerRuntimeRegistry.snapshot();
+    const writerBindings = snapshot.bindings.filter(binding =>
+      binding.jobId === DomainWriterIdentity.JOB_ID && binding.threadId === DomainWriterIdentity.OWNER_THREAD_ID,
+    );
+
+    for (const binding of writerBindings) {
+      try {
+        const leases = agentContainerRuntimeRegistry.sessionLeases(binding);
+        if (leases) await mcpHost.releaseContainerSession(leases, threadId);
+      } catch (error) {
+        logger.warn(`[MemoryWriter] ${ JSON.stringify({
+          event: 'writer_mcp_session_release_failed',
+          threadId,
+          error: error instanceof Error ? error.message : String(error),
+        }) }`);
+      }
+    }
+  }
+
+  private static defaultLogger(): WriterLogger {
+    return {
+      info: (...args: unknown[]) => console.info(...args),
+      warn: (...args: unknown[]) => console.warn(...args),
+    };
   }
 }
 

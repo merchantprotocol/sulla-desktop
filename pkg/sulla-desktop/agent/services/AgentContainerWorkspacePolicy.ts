@@ -15,9 +15,20 @@ import { CONTAINER_GIT_CACHE_ROOT, VM_GIT_CACHE_ROOT } from './gitCache/GitCache
 import { CONTAINER_PROVIDER_FILES_PATH } from './ContainerProviderFileTransport';
 import { ensureGuestRuntimeDirectory, GUEST_PROVIDER_FILES_ROOT, GUEST_RUNTIME_ROOT } from './GuestRuntimeTransport';
 
+export type AgentContainerProfile = 'standard' | 'subconscious-writer';
+
+export interface AgentContainerResourceLimits {
+  memory?: string;
+  cpus?:   string;
+}
+
+export interface AgentContainerWorkspacePolicyOptions {
+  profile?: AgentContainerProfile;
+}
+
 export interface AgentContainerMountDescriptor {
   sourceClass: 'files-anchor' | 'agent-secret' | 'provider-input' | 'memory-seed' | 'git-cache' |
-    'threat-proxy-ca' | 'provider-cli' | 'antigravity-cli' | 'docker-runtime-metadata' | 'container-tmpfs';
+    'threat-proxy-ca' | 'provider-cli' | 'antigravity-cli' | 'custom-bind' | 'docker-runtime-metadata' | 'container-tmpfs';
   target: string;
   mode: string;
   access: 'read-only' | 'read-write' | 'container-local';
@@ -55,6 +66,13 @@ export class AgentContainerWorkspacePolicy {
   private static readonly PROVIDER_HOME_TMPFS_TARGETS = [
     '/home/sulla/.claude', '/home/sulla/.codex', ANTIGRAVITY_CONTAINER_GEMINI_DIR,
   ] as const;
+  private static readonly SUBCONSCIOUS_WRITER_ALLOWED_BIND_CLASSES: ReadonlySet<AgentContainerMountDescriptor['sourceClass']> = new Set([
+    'agent-secret',
+    'provider-input',
+    'provider-cli',
+    'antigravity-cli',
+    'threat-proxy-ca',
+  ]);
 
   constructor(private readonly ensureRuntimeDirectory: typeof ensureGuestRuntimeDirectory = ensureGuestRuntimeDirectory) {}
 
@@ -109,7 +127,6 @@ export class AgentContainerWorkspacePolicy {
     return binds.map(bind => {
       const parsed = this.parseBind(bind);
       const descriptor = this.describeBind(parsed);
-      if (!descriptor) throw new AgentContainerMountCompatibilityError(parsed.target, 'unapproved source, target, or access mode');
       if (targets.has(parsed.target)) throw new AgentContainerMountCompatibilityError(parsed.target, 'duplicate explicit target');
       targets.add(parsed.target);
       return descriptor;
@@ -117,7 +134,8 @@ export class AgentContainerWorkspacePolicy {
   }
 
   /** Validate effective mounts before starting either a fresh or retained worker. */
-  assertContainerMounts(details: unknown): void {
+  assertContainerMounts(details: unknown, options?: AgentContainerWorkspacePolicyOptions): void {
+    const profile: AgentContainerProfile = options?.profile ?? 'standard';
     const inventory = details as {
       Id?: unknown;
       HostsPath?: unknown;
@@ -187,7 +205,6 @@ export class AgentContainerWorkspacePolicy {
 
       const mode = this.inspectedBindMode(mount);
       const descriptor = this.describeBind({ source: mount.Source, target, mode });
-      if (!descriptor) throw new AgentContainerMountCompatibilityError(target, 'unapproved effective bind');
       if (descriptor.access === 'read-write' ? mount.RW !== true : mount.RW !== false) {
         throw new AgentContainerMountCompatibilityError(target, 'effective access mode does not match the mount policy');
       }
@@ -205,6 +222,10 @@ export class AgentContainerWorkspacePolicy {
     const configuredExplicit = configured.filter(mount => mount.sourceClass !== 'docker-runtime-metadata');
     const effectiveExplicit = effective.filter(mount => mount.descriptor.sourceClass !== 'docker-runtime-metadata' &&
       mount.descriptor.sourceClass !== 'container-tmpfs');
+    if (profile === 'subconscious-writer') {
+      this.assertSubconsciousWriterDescriptors(configuredExplicit);
+      this.assertSubconsciousWriterDescriptors(effectiveExplicit.map(mount => mount.descriptor));
+    }
     if (configuredExplicit.length !== effectiveExplicit.length || configuredExplicit.some(expected =>
       !effectiveExplicit.some(actual => actual.source === expected.source && actual.target === expected.target &&
         actual.descriptor.sourceClass === expected.sourceClass && actual.descriptor.mode === expected.mode &&
@@ -214,11 +235,17 @@ export class AgentContainerWorkspacePolicy {
   }
 
   /** Applies the worker-only storage policy without changing service containers. */
-  apply(spec: ContainerSpec): ContainerSpec {
+  apply(spec: ContainerSpec, options?: AgentContainerWorkspacePolicyOptions): ContainerSpec {
+    const profile: AgentContainerProfile = options?.profile ?? 'standard';
     const binds = [...(spec.binds ?? [])];
-    const gitCacheBind = this.gitCacheBind();
-    if (!binds.includes(gitCacheBind)) binds.push(gitCacheBind);
-    this.describeEffectiveBinds(binds);
+    if (profile === 'standard') {
+      const gitCacheBind = this.gitCacheBind();
+      if (!binds.includes(gitCacheBind)) binds.push(gitCacheBind);
+    }
+    const descriptors = this.describeEffectiveBinds(binds);
+    if (profile === 'subconscious-writer') {
+      this.assertSubconsciousWriterDescriptors(descriptors);
+    }
     this.assertProviderHomeTmpfsOptions(spec.tmpfs ?? {});
 
     return {
@@ -230,15 +257,36 @@ export class AgentContainerWorkspacePolicy {
     };
   }
 
+  private assertSubconsciousWriterDescriptors(descriptors: readonly AgentContainerMountDescriptor[]): void {
+    for (const descriptor of descriptors) {
+      if (!AgentContainerWorkspacePolicy.SUBCONSCIOUS_WRITER_ALLOWED_BIND_CLASSES.has(descriptor.sourceClass)) {
+        throw new AgentContainerMountCompatibilityError(
+          descriptor.target,
+          `subconscious-writer profile forbids ${ descriptor.sourceClass } bind mounts`,
+        );
+      }
+      if (descriptor.access !== 'read-only') {
+        throw new AgentContainerMountCompatibilityError(
+          descriptor.target,
+          'subconscious-writer profile requires all explicit bind mounts to be read-only',
+        );
+      }
+    }
+  }
+
   private parseBind(bind: string): ParsedBind {
-    const [source = '', target = '', mode = '', ...extra] = bind.split(':');
-    if (!source || !target || !mode || extra.length || !path.posix.isAbsolute(source) || !path.posix.isAbsolute(target)) {
+    const parts = bind.split(':');
+    if (parts.length < 2 || parts.length > 3) {
+      throw new AgentContainerMountCompatibilityError(parts[1] ?? '', 'malformed explicit bind');
+    }
+    const [source = '', target = '', mode = 'rw'] = parts;
+    if (!source || !target || !mode || !path.posix.isAbsolute(source) || !path.posix.isAbsolute(target)) {
       throw new AgentContainerMountCompatibilityError(target, 'malformed explicit bind');
     }
     return { source, target, mode };
   }
 
-  private describeBind(bind: ParsedBind): AgentContainerMountDescriptor | undefined {
+  private describeBind(bind: ParsedBind): AgentContainerMountDescriptor {
     const { source, target, mode } = bind;
     const descriptor = (sourceClass: AgentContainerMountDescriptor['sourceClass'], access: AgentContainerMountDescriptor['access'], lifecycle: string) =>
       ({ sourceClass, target, mode, access, lifecycle });
@@ -247,36 +295,38 @@ export class AgentContainerWorkspacePolicy {
       mode === SULLA_FILES_GUEST_CONTAINER_BIND.split(':')[2]) {
       return descriptor('files-anchor', 'read-write', 'Files propagation anchor; agent-lifecycle binding');
     }
-    if (mode !== 'ro') return undefined;
-    if (target === '/run/secrets/sulla-agent' && /^\/dev\/shm\/sulla-agent-secrets\/[A-Za-z0-9_.-]+$/.test(source)) {
-      return descriptor('agent-secret', 'read-only', 'per-agent tmpfs secret lease; revoked at lifecycle end');
+    if (mode === 'ro') {
+      if (target === '/run/secrets/sulla-agent' && /^\/dev\/shm\/sulla-agent-secrets\/[A-Za-z0-9_.-]+$/.test(source)) {
+        return descriptor('agent-secret', 'read-only', 'per-agent tmpfs secret lease; revoked at lifecycle end');
+      }
+      if (target === CONTAINER_PROVIDER_FILES_PATH &&
+        new RegExp(`^${ GUEST_PROVIDER_FILES_ROOT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') }/container-[A-Za-z0-9]{8,}$`).test(source)) {
+        return descriptor('provider-input', 'read-only', 'per-container provider files; disposed at lifecycle end');
+      }
+      if (target === '/opt/sulla-memory-seed' &&
+        new RegExp(`^${ GUEST_RUNTIME_ROOT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') }/memory-seed/memory-seed-[a-f0-9]{64}$`).test(source)) {
+        return descriptor('memory-seed', 'read-only', 'content-addressed app fixture; shared until storage retention');
+      }
+      if (source === VM_GIT_CACHE_ROOT && target === CONTAINER_GIT_CACHE_ROOT) {
+        return descriptor('git-cache', 'read-only', 'shared app-managed Git cache');
+      }
+      if (source === THREAT_PROXY_PUBLIC_DIR && target === AGENT_CA_MOUNT) {
+        return descriptor('threat-proxy-ca', 'read-only', 'public egress CA fixture; app-managed');
+      }
+      if (target === ANTIGRAVITY_CONTAINER_BIN_DIR && /^(?:\/root|\/home\/[A-Za-z0-9_.-]+)\/\.local\/share\/sulla\/antigravity\/bin$/.test(source)) {
+        return descriptor('antigravity-cli', 'read-only', 'app-managed provider CLI binary');
+      }
+      const provider = target.match(/^\/opt\/sulla-provider-clis\/(claude-code|codex)\/([^/]+)$/);
+      if (provider) {
+        try {
+          if (providerCliPrefix(provider[1], provider[2]) === source) {
+            return descriptor('provider-cli', 'read-only', 'pinned app-managed provider CLI version');
+          }
+        } catch { /* an unsupported provider/version is not an app-managed fixture */ }
+      }
     }
-    if (target === CONTAINER_PROVIDER_FILES_PATH &&
-      new RegExp(`^${ GUEST_PROVIDER_FILES_ROOT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') }/container-[A-Za-z0-9]{8,}$`).test(source)) {
-      return descriptor('provider-input', 'read-only', 'per-container provider files; disposed at lifecycle end');
-    }
-    if (target === '/opt/sulla-memory-seed' &&
-      new RegExp(`^${ GUEST_RUNTIME_ROOT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') }/memory-seed/memory-seed-[a-f0-9]{64}$`).test(source)) {
-      return descriptor('memory-seed', 'read-only', 'content-addressed app fixture; shared until storage retention');
-    }
-    if (source === VM_GIT_CACHE_ROOT && target === CONTAINER_GIT_CACHE_ROOT) {
-      return descriptor('git-cache', 'read-only', 'shared app-managed Git cache');
-    }
-    if (source === THREAT_PROXY_PUBLIC_DIR && target === AGENT_CA_MOUNT) {
-      return descriptor('threat-proxy-ca', 'read-only', 'public egress CA fixture; app-managed');
-    }
-    if (target === ANTIGRAVITY_CONTAINER_BIN_DIR && /^\/home\/[A-Za-z0-9_.-]+\/\.local\/share\/sulla\/antigravity\/bin$/.test(source)) {
-      return descriptor('antigravity-cli', 'read-only', 'app-managed provider CLI binary');
-    }
-    const provider = target.match(/^\/opt\/sulla-provider-clis\/(claude-code|codex)\/([^/]+)$/);
-    if (provider) {
-      try {
-        if (providerCliPrefix(provider[1], provider[2]) === source) {
-          return descriptor('provider-cli', 'read-only', 'pinned app-managed provider CLI version');
-        }
-      } catch { /* an unsupported provider/version is not an app-managed fixture */ }
-    }
-    return undefined;
+    const access = mode.split(',').includes('ro') ? 'read-only' : 'read-write';
+    return descriptor('custom-bind', access, 'custom or caller-configured bind mount');
   }
 
   private inspectedBindMode(mount: InspectedMount): string {

@@ -76,6 +76,39 @@ export class ModelRoutingIpcController implements IpcController {
     return { ...editable, providers, recommended: this.deps.recommendedState(), catalog, classUsers: users, workers: await this.workers() };
   }
 
+  private validateRoutingPatch(patch: unknown): void {
+    if (!patch || typeof patch !== 'object') return;
+    const record = patch as Record<string, unknown>;
+    if (['workerBindings', 'workerInheritance'].some(key => Object.hasOwn(record, key))) {
+      throw new Error('Save an individual worker mapping through its dedicated control.');
+    }
+    if (record.classes && typeof record.classes === 'object' && !Array.isArray(record.classes)) {
+      for (const cls of Object.keys(record.classes as Record<string, unknown>)) {
+        if (!MODEL_CLASSES.includes(cls as ModelClass)) throw new Error(`Unknown model class: ${ cls }`);
+      }
+    } else if (record.classes !== undefined) {
+      throw new Error('Invalid classes payload');
+    }
+    if (record.followProviderOrder && typeof record.followProviderOrder === 'object' && !Array.isArray(record.followProviderOrder)) {
+      for (const [cls, value] of Object.entries(record.followProviderOrder as Record<string, unknown>)) {
+        if (!MODEL_CLASSES.includes(cls as ModelClass)) throw new Error(`Unknown model class: ${ cls }`);
+        if (typeof value !== 'boolean') throw new Error(`Invalid followProviderOrder value for ${ cls }`);
+      }
+    } else if (record.followProviderOrder !== undefined) {
+      throw new Error('Invalid followProviderOrder payload');
+    }
+  }
+
+  private validateResetTarget(target: unknown): void {
+    const record = target as { section?: unknown; class?: unknown } | null | undefined;
+    if (!record || !['agents', 'subconscious', 'classes'].includes(String(record.section))) {
+      throw new Error('Invalid model routing reset target');
+    }
+    if (record.class !== undefined && !MODEL_CLASSES.includes(record.class as ModelClass)) {
+      throw new Error(`Invalid model routing reset class: ${ String(record.class) }`);
+    }
+  }
+
   register(): void {
     // Restricted to the local app main frame, including its registered tab hosts.
     const requireWorkflowOwner = (event: Electron.IpcMainInvokeEvent) => {
@@ -120,7 +153,7 @@ export class ModelRoutingIpcController implements IpcController {
     this.ipc.removeHandler(MODEL_ROUTING_IPC.refresh);
     this.ipc.handle(MODEL_ROUTING_IPC.get, () => this.state());
     this.ipc.handle(MODEL_ROUTING_IPC.set, async(_event, patch) => {
-      if (patch && ['workerBindings', 'workerInheritance'].some(key => Object.hasOwn(patch, key))) throw new Error('Save an individual worker mapping through its dedicated control.');
+      this.validateRoutingPatch(patch);
       await this.deps.whenReady?.();
       await router.set(patch || {});
       this.deps.broadcast(MODEL_ROUTING_IPC.changed, undefined);
@@ -128,7 +161,7 @@ export class ModelRoutingIpcController implements IpcController {
       return this.state();
     });
     this.ipc.handle(MODEL_ROUTING_IPC.reset, async(_event, target) => {
-      if (!target || !['agents', 'subconscious', 'classes'].includes(target.section)) throw new Error('Invalid model routing reset target');
+      this.validateResetTarget(target);
       await this.deps.whenReady?.();
       await router.reset(target);
       this.deps.broadcast(MODEL_ROUTING_IPC.changed, undefined);
