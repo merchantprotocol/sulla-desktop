@@ -51,6 +51,7 @@ import { up as up_0198, down as down_0198 } from './0198_create_v7_domain_migrat
 import { up as up_0199, down as down_0199 } from './0199_memory_writer_inbox_postpone_count';
 import { RequeueParkedMemoryWriterThreads } from './0200_requeue_parked_memory_writer_threads';
 import { AgentTranscriptScopedSearchIndexes } from './0201_agent_transcript_scoped_search_indexes';
+import { RepairReopenedChatMessageTimes } from './0202_repair_reopened_chat_message_times_round2';
 import { up as up_0166, down as down_0166 } from './0166_agent_job_custody';
 import { up as up_0106, down as down_0106 } from './0106_create_chat_artifacts';
 import { up as up_0107, down as down_0107 } from './0107_create_work_file_claims';
@@ -375,4 +376,5 @@ export const migrationsRegistry = [
   { name: '0199_memory_writer_inbox_postpone_count', up: up_0199, down: down_0199 },
   { name: '0200_requeue_parked_memory_writer_threads', up: RequeueParkedMemoryWriterThreads.up, down: RequeueParkedMemoryWriterThreads.down },
   { name: '0201_agent_transcript_scoped_search_indexes', up: AgentTranscriptScopedSearchIndexes.up, down: AgentTranscriptScopedSearchIndexes.down, transactional: false },
+  { name: '0202_repair_reopened_chat_message_times_round2', up: RepairReopenedChatMessageTimes.up, down: RepairReopenedChatMessageTimes.down },
 ] as const;

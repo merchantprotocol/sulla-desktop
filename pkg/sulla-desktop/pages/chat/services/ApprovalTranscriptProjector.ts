@@ -31,8 +31,26 @@ export class ApprovalTranscriptProjector {
       this.projectedDescendantDecisions.clear();
     }
 
-    const existingApprovals = new Set(messages.flatMap(message => message.kind === 'tool_approval' && message.approvalId ? [message.approvalId] : []));
-    const existingQuestions = new Set(messages.flatMap(message => message.kind === 'tool_question' && message.questionId ? [message.questionId] : []));
+    const decisionById = new Map<string, DecisionRecord>();
+    for (const record of decisions) {
+      if (record.id && !decisionById.has(record.id)) decisionById.set(record.id, record);
+    }
+
+    const normalizedMessages = messages.map(message => {
+      const decisionId = message.kind === 'tool_approval'
+        ? message.approvalId
+        : message.kind === 'tool_question' ? message.questionId : undefined;
+      if (!decisionId) return message;
+      const record = decisionById.get(decisionId);
+      if (!record || !this.isValidTimestamp(record.createdAt)) return message;
+      if (!this.isValidTimestamp(message.createdAt) || message.createdAt > record.createdAt) {
+        return { ...message, createdAt: record.createdAt };
+      }
+      return message;
+    });
+
+    const existingApprovals = new Set(normalizedMessages.flatMap(message => message.kind === 'tool_approval' && message.approvalId ? [message.approvalId] : []));
+    const existingQuestions = new Set(normalizedMessages.flatMap(message => message.kind === 'tool_question' && message.questionId ? [message.questionId] : []));
     const fallbacks = decisions.filter(record =>
       record.kind === 'approval' && record.payload?.filesPublishRequestId && (['pending', 'deferred'].includes(record.status) || this.projected.has(record.id)) &&
       (record.conversationId === conversationId || record.relatedConversationIds?.includes(conversationId)) && !existingApprovals.has(record.id) &&
@@ -64,22 +82,23 @@ export class ApprovalTranscriptProjector {
       reason: record.approvalPresentation?.reason ?? record.title,
       command: record.approvalPresentation?.command ?? 'Files draft publication',
       expiresAt: record.expiresAt,
-      decision: 'pending',
+      decision: this.approvalDecision(record),
       approvalId: record.id,
       origin: record.approvalPresentation?.origin,
       requestedBy: record.requestedBy ? { agentId: record.requestedBy.agentId, label: record.requestedBy.label } : undefined,
     } satisfies ToolApprovalMessage));
 
     const descendantDecisions = decisionTranscript
-      ? [...this.projectedDescendantDecisions.values()].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+      ? [...this.projectedDescendantDecisions.values()].sort((a, b) => {
+        const aAt = this.isValidTimestamp(a.createdAt) ? a.createdAt : Number.MAX_SAFE_INTEGER;
+        const bAt = this.isValidTimestamp(b.createdAt) ? b.createdAt : Number.MAX_SAFE_INTEGER;
+        return aAt - bAt || a.id.localeCompare(b.id);
+      })
       : [];
     const descendantCards = descendantDecisions.flatMap<ToolApprovalMessage | ToolQuestionMessage>(record => {
       if (record.kind === 'approval') {
         if (existingApprovals.has(record.id)) return [];
-        const active = DecisionAttention.humanActionable(record);
-        const decision: ToolApprovalMessage['decision'] = record.status === 'approved' || record.status === 'denied'
-          ? record.status
-          : record.status === 'expired' || !active ? 'timed_out' : 'pending';
+        const decision = this.approvalDecision(record);
         return [{
           id: asMessageId(`decision-approval-${ record.id }`),
           kind: 'tool_approval',
@@ -113,7 +132,18 @@ export class ApprovalTranscriptProjector {
       } satisfies ToolQuestionMessage];
     });
 
-    return this.inTimeline(messages, [...fileCards, ...descendantCards]);
+    return this.inTimeline(normalizedMessages, [...fileCards, ...descendantCards]);
+  }
+
+  private approvalDecision(record: DecisionRecord): ToolApprovalMessage['decision'] {
+    const active = DecisionAttention.humanActionable(record);
+    return record.status === 'approved' || record.status === 'denied'
+      ? record.status
+      : record.status === 'expired' || !active ? 'timed_out' : 'pending';
+  }
+
+  private isValidTimestamp(value: unknown): value is number {
+    return typeof value === 'number' && Number.isFinite(value) && value > 0;
   }
 
   /**
@@ -124,12 +154,21 @@ export class ApprovalTranscriptProjector {
    */
   private inTimeline(messages: readonly Message[], cards: readonly Message[]): Message[] {
     if (!cards.length) return [...messages];
-    const pending = [...cards].sort((a, b) => a.createdAt - b.createdAt);
+    const pending = [...cards].sort((a, b) => {
+      const aAt = this.isValidTimestamp(a.createdAt) ? a.createdAt : Number.MAX_SAFE_INTEGER;
+      const bAt = this.isValidTimestamp(b.createdAt) ? b.createdAt : Number.MAX_SAFE_INTEGER;
+      return aAt - bAt;
+    });
     const timeline: Message[] = [];
     let next = 0;
 
     for (const message of messages) {
-      while (next < pending.length && Number.isFinite(message.createdAt) && pending[next].createdAt < message.createdAt) {
+      while (
+        next < pending.length &&
+        this.isValidTimestamp(pending[next].createdAt) &&
+        this.isValidTimestamp(message.createdAt) &&
+        pending[next].createdAt < message.createdAt
+      ) {
         timeline.push(pending[next++]);
       }
       timeline.push(message);
