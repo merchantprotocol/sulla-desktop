@@ -16,6 +16,11 @@ export interface RemoteA2aMessageMetadata {
   remoteA2aStop?: RemoteA2aStopMetadata;
 }
 
+export interface ChatMessageMetadata extends RemoteA2aMessageMetadata {
+  inputProducerId?: string;
+  sendId?: string;
+}
+
 export interface ChatMessage {
   id:        string;
   createdAt?: number;
@@ -23,7 +28,7 @@ export interface ChatMessage {
   threadId?: string;
   role:      'user' | 'assistant' | 'error' | 'system';
   content:   string;
-  metadata?: RemoteA2aMessageMetadata;
+  metadata?: ChatMessageMetadata;
   readinessCleared?: boolean;
   terminalRunError?: boolean;
   decisionFollowUpId?: string;

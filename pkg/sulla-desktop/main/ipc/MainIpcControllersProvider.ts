@@ -106,7 +106,7 @@ export class MainIpcControllersProvider {
       for (const win of BrowserWindow.getAllWindows()) win.webContents.send(channel, payload);
     };
 
-    this.chatWindowHistory = new ChatWindowHistoryRecorder(ConversationThreadStore, new BackendMessageProjector(), {
+    this.chatWindowHistory = new ChatWindowHistoryRecorder(ConversationThreadStore, () => new BackendMessageProjector(), {
       debug: (message, details) => log.log(message, details),
       warn:  (message, details) => log.warn(message, details),
     });

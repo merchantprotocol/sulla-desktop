@@ -8,8 +8,11 @@ import fs from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ChatRunStateIpcController } from '@pkg/main/chatRunStateIpc';
 import { GraphRegistry } from '../../../services/GraphRegistry';
-import { SullaLogger } from '../../../services/SullaLogger';
-import type { ConversationEventAppender } from '../../../services/ConversationEventAppender';
+import { SullaLogger, type ConversationEvent, type TrainingLogExportPort } from '../../../services/SullaLogger';
+import type { AgentTranscriptRuntimePort } from '../../../services/AgentTranscriptRuntime';
+import type { TranscriptAcceptOutcome } from '../../../services/AgentTranscriptDirectWriter';
+import type { SealedTranscriptEvent } from '../../../services/AgentTranscriptWalletSeal';
+import type { LegacyTranscriptImportCounts } from '../../../services/LegacyTranscriptImporter';
 
 const stopLoggerRef = vi.hoisted(() => ({ current: null as any, useActualLogger: false }));
 
@@ -33,39 +36,39 @@ vi.mock('../../../tools/agents/jobRegistry', async() => {
 
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
 
-class DeferredConversationAppender implements ConversationEventAppender {
-  readonly writes: Array<{ path: string; contents: string }> = [];
-  private readonly completions: Array<{ resolve: () => void; reject: (error: Error) => void }> = [];
-  private readonly waiters: Array<{ count: number; resolve: () => void }> = [];
+class RecordingTranscriptRuntime implements AgentTranscriptRuntimePort {
+  readonly accepted: Array<{ threadId: string; event: Record<string, unknown> | null }> = [];
 
-  constructor(private readonly onWrite: () => void = () => undefined) {}
+  constructor(private readonly onAccept: () => void = () => undefined) {}
 
-  append(): void {}
-
-  appendDiagnostic(filePath: string, contents: string): Promise<void> {
-    this.onWrite();
-    this.writes.push({ path: filePath, contents });
-    this.notifyWaiters();
-    return new Promise((resolve, reject) => this.completions.push({ resolve, reject }));
+  seal(_threadId: string, event: Record<string, unknown>): SealedTranscriptEvent {
+    return { event, excluded: 0 };
   }
 
-  waitForCallCount(count: number): Promise<void> {
-    if (this.writes.length >= count) return Promise.resolve();
-    return new Promise(resolve => this.waiters.push({ count, resolve }));
+  accept(threadId: string, sealed: SealedTranscriptEvent): TranscriptAcceptOutcome {
+    this.onAccept();
+    this.accepted.push({ threadId, event: sealed.event });
+    return 'queued';
   }
 
-  resolveWrite(index: number): void { this.completions[index]?.resolve() }
-  rejectWrite(index: number, error: Error): void { this.completions[index]?.reject(error) }
-
-  private notifyWaiters(): void {
-    for (let index = this.waiters.length - 1; index >= 0; index--) {
-      const waiter = this.waiters[index]!;
-      if (this.writes.length >= waiter.count) {
-        this.waiters.splice(index, 1);
-        waiter.resolve();
-      }
-    }
+  async flushThread(): Promise<boolean> { return true }
+  forgetPromptState(): void {}
+  async backfill(): Promise<LegacyTranscriptImportCounts> {
+    return { files: 0, lines: 0, inserted: 0, skipped: 0, malformed: 0, errors: 0 };
   }
+}
+
+class ThrowingTrainingLogExport implements TrainingLogExportPort {
+  readonly writes: Array<{ conversationId: string; event: ConversationEvent }> = [];
+
+  constructor(private readonly error: Error) {}
+
+  write(conversationId: string, sealedEvent: ConversationEvent): boolean {
+    this.writes.push({ conversationId, event: sealedEvent });
+    throw this.error;
+  }
+
+  forgetConversation(): void {}
 }
 
 afterEach(() => {
@@ -81,7 +84,7 @@ describe('BackendGraphWebSocketService stop_run scope', () => {
     const { abortJob } = await import('../../../tools/agents/jobRegistry');
     const parentAbort = new AbortController();
     const service = Object.create(BackendGraphWebSocketService.prototype) as any;
-    service.activeAborts = new Map([['desktop|parent-thread', { abort: () => parentAbort.abort() }]]);
+    service.activeAborts = new Map([['desktop|parent-thread', { stop: () => parentAbort.abort() }]]);
 
     await service.handleChannelMessage('desktop', 'sulla-desktop', { type: 'stop_run', data: { threadId: 'parent-thread' } });
 
@@ -95,7 +98,7 @@ describe('BackendGraphWebSocketService stop_run scope', () => {
     const current = new AbortController();
     const service = Object.create(BackendGraphWebSocketService.prototype) as any;
     service.relayRuns = new Map([['relay-thread', { id: 'next', controller: new AbortController() }]]);
-    service.activeAborts = new Map([['mobile-relay|relay-thread', { abort: () => current.abort() }]]);
+    service.activeAborts = new Map([['mobile-relay|relay-thread', { stop: () => current.abort() }]]);
     await service.handleChannelMessage('mobile-relay', 'sulla-desktop', { type: 'stop_run', data: { threadId: 'relay-thread', relayRunId: 'stale' } });
     expect(current.signal.aborted).toBe(false);
     await service.handleChannelMessage('mobile-relay', 'sulla-desktop', { type: 'stop_run', data: { threadId: 'relay-thread', relayRunId: 'next' } });
@@ -146,8 +149,9 @@ describe('BackendGraphWebSocketService stop_run scope', () => {
     // risk: cancellation — Stop must not wait on disk or lose the pre-mutation run/activity snapshot.
     const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
     const order: string[] = [];
-    const appender = new DeferredConversationAppender(() => order.push('persist'));
-    const logger = new SullaLogger(appender);
+    const transcript = new RecordingTranscriptRuntime(() => order.push('persist'));
+    const trainingLogs = new ThrowingTrainingLogExport(new Error('synthetic disk failure'));
+    const logger = new SullaLogger(transcript, trainingLogs);
     stopLoggerRef.current = logger;
     const traceError = vi.spyOn(globalThis.console, 'error').mockImplementation(() => undefined);
     const threadId = 'thread_1700000000000_1';
@@ -171,28 +175,24 @@ describe('BackendGraphWebSocketService stop_run scope', () => {
       },
     }]]);
 
-    const secondWriteStarted = appender.waitForCallCount(2);
-    const stopResult = service.handleChannelMessage('sulla-desktop', 'sulla-desktop', {
+    await service.handleChannelMessage('sulla-desktop', 'sulla-desktop', {
       type: 'stop_run', data: { threadId },
     });
-    await stopResult;
-    await appender.waitForCallCount(1);
 
     const oldRunHash = createHash('sha256').update('backend-run-before-stop').digest('hex');
     const newRunHash = createHash('sha256').update('backend-run-after-stop').digest('hex');
-    expect(order).toEqual(['abort', 'persist']);
-    expect(appender.writes[0]?.path).toContain('sulla-desktop_');
-    expect(appender.writes[0]?.contents).toContain(`runId: ${ oldRunHash }`);
-    expect(appender.writes[0]?.contents).toContain(`lastActivityAt: ${ lastActivityMs }`);
-    expect(appender.writes[0]?.contents).not.toContain(newRunHash);
-
-    // First write remains deferred; Stop already resolved. A failed text-log
-    // append must be caught so the ordered JSONL write can still proceed.
-    appender.rejectWrite(0, new Error('synthetic disk failure'));
-    await secondWriteStarted;
+    expect(order).toEqual(['persist', 'abort']);
+    expect(transcript.accepted).toHaveLength(1);
+    expect(transcript.accepted[0]?.threadId).toBe(threadId);
+    expect(transcript.accepted[0]?.event).toMatchObject({
+      type: 'chat_stall_trace',
+      phase: 'stop_snapshot',
+      runId: oldRunHash,
+      lastActivityAt: lastActivityMs,
+    });
+    expect(JSON.stringify(transcript.accepted[0]?.event)).not.toContain(newRunHash);
+    // A failing training-log export must be contained without failing Stop or dropping the transcript write.
+    expect(trainingLogs.writes).toHaveLength(1);
     expect(traceError).toHaveBeenCalled();
-    expect(appender.writes[1]?.path).toContain('conv_');
-    expect(appender.writes[1]?.contents).toContain(`"runId":"${ oldRunHash }"`);
-    appender.resolveWrite(1);
   });
 });
