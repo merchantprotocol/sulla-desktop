@@ -10,6 +10,12 @@ import {
 } from '../../services/ConversationHistoryReader';
 import { ToolCallSearchFormatter } from '../../services/ToolCallSearchFormatter';
 import { ToolCallSearchService } from '../../services/ToolCallSearchService';
+import { SessionTelemetryFacade } from '../../services/telemetry/SessionTelemetryFacade';
+import {
+  SessionTelemetryFormatter,
+  type TelemetryOutputFormat,
+} from '../../services/telemetry/SessionTelemetryFormatter';
+import type { TelemetryResult } from '../../services/telemetry/TelemetryTypes';
 import { BaseTool, ToolResponse } from '../base';
 
 /**
@@ -30,9 +36,13 @@ import { BaseTool, ToolResponse } from '../base';
  * cap in the repositories, and transcript reads are tail-biased (recent turns
  * carry the decisions). Coverage limits are reported, never silent.
  *
- *   action: "list"    — the most recent conversations
- *   action: "search"  — find tool calls and messages across every agent's history
- *   action: "read"    — render one conversation's transcript by id
+ *   action: "list"     — the most recent conversations
+ *   action: "search"   — find tool calls and messages across every agent's history
+ *   action: "read"     — render one conversation's transcript by id
+ *   action: "summary"  — bounded session/job-tree telemetry summary, top tools, diagnostics, and cost
+ *   action: "timeline" — paginated chronological timeline with opaque `after`/`nextAfter` cursors
+ *   action: "action"   — bounded single-action payload detail by `actionId`
+ *   action: "cost"     — deterministic token/USD cost report and optional outcome unit economics
  */
 
 const LIST_RESULT_LIMIT = 20;
@@ -111,24 +121,81 @@ export class RecallConversationsWorker extends BaseTool {
     private readonly history: ConversationHistoryReader = new ConversationHistoryReader(),
     renderer: ConversationContentRenderer = new ConversationContentRenderer(),
     private readonly searchService: ToolCallSearchService = new ToolCallSearchService(),
+    private readonly telemetryFacade: SessionTelemetryFacade = new SessionTelemetryFacade(),
+    private readonly telemetryFormatter: SessionTelemetryFormatter = new SessionTelemetryFormatter(),
   ) {
     super();
     this.formatter = new RecallTranscriptFormatter(renderer);
   }
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
-    const action = (input.action as string) || 'search';
+    const action = (input?.action as string) || 'search';
     try {
       switch (action) {
       case 'list': return await this.list(input);
       case 'search': return await this.search(input);
       case 'read': return await this.read(input);
+      case 'summary':
+        return await this.runTelemetryAction(
+          input,
+          () => this.telemetryFacade.getSummary(input),
+          (report, format) => this.telemetryFormatter.formatSummary(report, format),
+        );
+      case 'timeline':
+        return await this.runTelemetryAction(
+          input,
+          () => this.telemetryFacade.getTimeline(input),
+          (report, format) => this.telemetryFormatter.formatTimeline(report, format),
+        );
+      case 'action':
+        return await this.runTelemetryAction(
+          input,
+          () => this.telemetryFacade.getActionDetail(input),
+          (report, format) => this.telemetryFormatter.formatActionDetail(report, format),
+        );
+      case 'cost':
+        return await this.runTelemetryAction(
+          input,
+          () => this.telemetryFacade.getCostReport(input),
+          (report, format) => this.telemetryFormatter.formatCostReport(report, format),
+        );
       default:
-        return { successBoolean: false, responseString: `Unknown action: ${ action }. Use "list", "search" or "read".` };
+        return {
+          successBoolean: false,
+          responseString: `Unknown action: ${ action }. Use "list", "search", "read", "summary", "timeline", "action", or "cost".`,
+        };
       }
     } catch (error) {
       return { successBoolean: false, responseString: `recall_conversations failed: ${ (error as Error).message }` };
     }
+  }
+
+  private async runTelemetryAction<T>(
+    input: any,
+    execute: () => Promise<TelemetryResult<T>>,
+    formatValue: (value: T, format: TelemetryOutputFormat) => string,
+  ): Promise<ToolResponse> {
+    const formatResult = this.telemetryFormatter.resolveFormat(input?.format);
+    if (!formatResult.ok) {
+      return {
+        successBoolean: false,
+        responseString: this.telemetryFormatter.formatError(formatResult.error, 'json'),
+      };
+    }
+
+    const format = formatResult.value;
+    const result = await execute();
+    if (!result.ok) {
+      return {
+        successBoolean: false,
+        responseString: this.telemetryFormatter.formatError(result.error, format),
+      };
+    }
+
+    return {
+      successBoolean: true,
+      responseString: formatValue(result.value, format),
+    };
   }
 
   private async list(input: any): Promise<ToolResponse> {
