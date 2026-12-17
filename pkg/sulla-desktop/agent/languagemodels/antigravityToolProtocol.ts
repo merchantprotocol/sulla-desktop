@@ -287,14 +287,14 @@ export function antigravityToolProtocol(
         rawStatus === 'completed' || rawStatus === 'failed' || rawStatus === 'error' || rawStatus === 'cancelled'
           ? rawStatus
           : 'started';
-      if (allowNativeContainerTools === false && (status === 'started' || status === 'completed')) {
+      if (allowNativeContainerTools === false && rawStatus !== 'pending' && (status === 'started' || status === 'completed')) {
         const updateName = typeof update.name === 'string' ? update.name : '';
         const serverName = update.rawInput?.ServerName;
         const explicitSullaMcp = updateName === 'call_mcp_tool' && serverName === SERVER;
         const matchedApprovedId = approvedSullaMcpToolIds.has(toolUseId);
         const matchedPendingMcp = pendingApprovedMcpCount > 0
           && (!updateName || updateName === 'call_mcp_tool')
-          && (serverName === SERVER || (serverName === undefined && typeof update.rawInput?.ToolName === 'string'));
+          && (serverName === SERVER || serverName === undefined);
         if (matchedPendingMcp && !matchedApprovedId) {
           pendingApprovedMcpCount = Math.max(0, pendingApprovedMcpCount - 1);
           approvedSullaMcpToolIds.add(toolUseId);

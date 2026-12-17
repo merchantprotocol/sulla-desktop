@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import Logging from '@pkg/utils/logging';
 import { DomainWriterIdentity } from '../../../shared/DomainWriterIdentity';
 import {
   DomainMemoryToolCatalog,
@@ -116,8 +115,8 @@ export class DomainMemoryWriterDefinitionConfig implements DomainMemoryWriterDef
 
   private static defaultLogger(): WriterLogger {
     return {
-      info: (...args: unknown[]) => Logging.background.info(args[0], ...args.slice(1)),
-      warn: (...args: unknown[]) => Logging.background.warn(args[0], ...args.slice(1)),
+      info: (...args: unknown[]) => console.info(...args),
+      warn: (...args: unknown[]) => console.warn(...args),
     };
   }
 }
@@ -157,8 +156,8 @@ export class CompositeWriterEnabledGate implements WriterEnabledGate {
 
   private static defaultLogger(): WriterLogger {
     return {
-      info: (...args: unknown[]) => Logging.background.info(args[0], ...args.slice(1)),
-      warn: (...args: unknown[]) => Logging.background.warn(args[0], ...args.slice(1)),
+      info: (...args: unknown[]) => console.info(...args),
+      warn: (...args: unknown[]) => console.warn(...args),
     };
   }
 }
