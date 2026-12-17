@@ -16,7 +16,7 @@ import type { ReleasedThreadSave, RestoringThreadPersister } from './RestoringTh
 
 export type RestoringChat = Pick<ChatController,
   'thread' | 'serializeCacheTail' | 'persistThread' | 'flushPersistence' | 'adoptMissingThread' | 'removalsBeforeMerge'> &
-  Partial<Pick<ChatController, 'discardUnreconciledDirtyMessages' | 'hasPendingDirtyChanges'>>;
+  Partial<Pick<ChatController, 'discardUnreconciledDirtyMessages' | 'hasPendingDirtyChanges' | 'pendingDirtyMessageIds'>>;
 
 export interface ThreadDbRestoreOptions {
   id: ThreadId;
@@ -53,7 +53,7 @@ export class ThreadDbRestore implements PendingThreadRestore {
   private deadline: ReturnType<typeof setTimeout> | undefined;
   private readonly whenSettled: Promise<boolean>;
   private release!: (holdsThread: boolean) => void;
-  private detached: { live: ThreadState; removed: ReadonlySet<MessageId> } | null = null;
+  private detached: { live: ThreadState; removed: ReadonlySet<MessageId>; dirtyIds: readonly string[] } | null = null;
   private readonly initialMessageIds: ReadonlySet<string>;
   private readonly identity = new MessageLogicalIdentity();
   private readonly comparator = new MessageEqualityComparator();
@@ -81,7 +81,11 @@ export class ThreadDbRestore implements PendingThreadRestore {
   detach(): void {
     const { chat } = this.opts;
     if (this.isSettled || this.detached || chat.thread.value.id !== this.opts.id) return;
-    this.detached = { live: chat.serializeCacheTail(), removed: chat.removalsBeforeMerge() };
+    this.detached = {
+      live: chat.serializeCacheTail(),
+      removed: chat.removalsBeforeMerge(),
+      dirtyIds: chat.pendingDirtyMessageIds?.().map(String) ?? [],
+    };
     this.release(false);
   }
 
@@ -150,7 +154,7 @@ export class ThreadDbRestore implements PendingThreadRestore {
           removedBeforeMerge: new Set([...chat.removalsBeforeMerge()].map(String)),
           page: outcome.page,
           isRemote: Boolean(outcome.state.thread.remote ?? chat.thread.value.remote),
-          existingDirtyIds: held?.delta.messages.map(message => String(message.id)),
+          existingDirtyIds: this.collectExistingDirtyIds(held, chat.pendingDirtyMessageIds?.()),
         });
         this.opts.adopt(outcome.state, outcome.page);
         if (reconciliation.idsToDiscardFromDirty.length > 0) {
@@ -181,26 +185,33 @@ export class ThreadDbRestore implements PendingThreadRestore {
   }
 
   private saveDetached(outcome: Outcome, held: ReleasedThreadSave | null): void {
-    const { live, removed } = this.detached ?? {
+    const { live, removed, dirtyIds } = this.detached ?? {
       live: this.opts.chat.serializeCacheTail(),
       removed: this.opts.chat.removalsBeforeMerge(),
+      dirtyIds: this.opts.chat.pendingDirtyMessageIds?.().map(String) ?? [],
     };
     if (!held && !this.hasContent(live)) return;
 
     let merged: ThreadState = live;
     let messages: Message[];
     if (outcome.kind === 'found') {
+      const existingDirtyIds = this.collectExistingDirtyIds(held, dirtyIds);
       const reconciled = this.reconciler.reconcileState(outcome.state, live, {
         removedBeforeMerge: new Set([...removed].map(String)),
         page: outcome.page,
         isRemote: Boolean(outcome.state.thread.remote ?? live.thread.remote),
-        existingDirtyIds: held?.delta.messages.map(message => String(message.id)),
+        existingDirtyIds,
       });
       merged = reconciled.state;
-      // Map held.delta.messages through merged.thread.messages (reconciled timestamps/ids);
+      // Map held + debounced dirty messages through merged.thread.messages (reconciled timestamps/ids);
       // never send raw un-reconciled held rows.
+      const dirtyIdSet = new Set(dirtyIds);
+      const pendingMessages: Message[] = [
+        ...(held?.delta.messages ?? []),
+        ...live.thread.messages.filter(message => dirtyIdSet.has(String(message.id))),
+      ];
       messages = this.reconcileHeldMessages(
-        held?.delta.messages,
+        pendingMessages,
         merged.thread.messages,
         outcome.state.thread.messages,
       );
@@ -301,6 +312,16 @@ export class ThreadDbRestore implements PendingThreadRestore {
       delta: { ...held.delta, messages },
       acknowledge: held.acknowledge,
     };
+  }
+
+  private collectExistingDirtyIds(
+    held: ReleasedThreadSave | null,
+    pendingDirtyIds?: readonly (MessageId | string)[],
+  ): string[] | undefined {
+    const ids = new Set<string>();
+    for (const message of held?.delta.messages ?? []) ids.add(String(message.id));
+    for (const id of pendingDirtyIds ?? []) ids.add(String(id));
+    return ids.size > 0 ? [...ids] : undefined;
   }
 
   private hasContent(state: ThreadState): boolean {
