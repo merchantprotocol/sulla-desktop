@@ -3,8 +3,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { FrozenScopeNameValidator } from './FrozenScopeNameValidator';
 import { TelemetryCursorCodec } from './TelemetryCursorCodec';
 import type {
+  ScopeCreateRequest,
+  ScopeListRequest,
+  ScopeShowRequest,
   TelemetryActionRequest,
   TelemetryCostRequest,
   TelemetryResult,
@@ -43,10 +47,103 @@ export class TelemetryRequestValidator {
   private static readonly ISO_8601_UTC_OR_OFFSET_RE =
     /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
   private static readonly CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+  private static readonly MAX_SCOPE_LIST_OFFSET = 100_000;
+
+  /**
+   * Keys forbidden whenever `scope` is supplied to a read/export operation
+   * (`summary`, `timeline`, `action`, `cost`, `export`) — Epic C A4 override rejection.
+   */
+  private static readonly SCOPE_OVERRIDE_CONFLICT_KEYS: readonly string[] = Object.freeze([
+    // Selection / filter keys
+    'id',
+    'ids',
+    'conversationId',
+    'conversation_id',
+    'conversationIds',
+    'jobId',
+    'job_id',
+    'jobIds',
+    'threadId',
+    'thread_id',
+    'threadIds',
+    'seedIds',
+    'excludeConversationIds',
+    'exclude_conversation_ids',
+    'agent',
+    'agentId',
+    'tool',
+    'failedOnly',
+    'query',
+    'depthCap',
+    'threadCap',
+    // Cutoff keys
+    'through',
+    'since',
+    'before',
+    'throughTranscriptId',
+    'through_transcript_id',
+    'throughChatSeq',
+    'through_chat_seq',
+    'from',
+    'to',
+    'until',
+    'hours',
+    // Pricing keys
+    'pricing',
+    'pricingContext',
+    'pricingSnapshot',
+    'pricingCatalog',
+    'pricingVersion',
+    'pricingCatalogVersion',
+    'pricingHash',
+    'pricingCatalogHash',
+    'pricingReferenceTime',
+    'referenceTime',
+    'pricingRules',
+    'rates',
+    'profile_id',
+    // Outcome keys
+    'outcomes',
+    'outcomesFile',
+    'outcomes_file',
+    'outcomeInventory',
+  ]);
+
+  /**
+   * Window, watermark-spoof, and pricing override keys rejected on `scope_create`
+   * (MF-1 & A4).
+   */
+  private static readonly SCOPE_CREATE_FORBIDDEN_KEYS: readonly string[] = Object.freeze([
+    'since',
+    'before',
+    'from',
+    'to',
+    'until',
+    'hours',
+    'throughTranscriptId',
+    'through_transcript_id',
+    'throughChatSeq',
+    'through_chat_seq',
+    'pricing',
+    'pricingContext',
+    'pricingSnapshot',
+    'pricingCatalog',
+    'pricingVersion',
+    'pricingCatalogVersion',
+    'pricingHash',
+    'pricingCatalogHash',
+    'pricingReferenceTime',
+    'referenceTime',
+    'pricingRules',
+    'rates',
+    'profile_id',
+    'outcomeInventory',
+  ]);
 
   constructor(
     private readonly cursorCodec: TelemetryCursorCodec = new TelemetryCursorCodec(),
     private readonly limits: TelemetryRequestValidatorLimits = DEFAULT_TELEMETRY_REQUEST_LIMITS,
+    private readonly scopeNameValidator: FrozenScopeNameValidator = new FrozenScopeNameValidator(),
   ) {}
 
   /** Validates a `summary` telemetry request. */
@@ -200,6 +297,105 @@ export class TelemetryRequestValidator {
   }
 
   /**
+   * Validates a `scope_create` request (MF-1): combines `scope` with seed
+   * selectors, optional `through`, and optional `outcomes`/`outcomesFile`,
+   * while strictly rejecting window/watermark overrides (`since`, `before`,
+   * `from`, `to`, `until`, `hours`, sequence watermarks) and ALL pricing
+   * override keys.
+   */
+  validateScopeCreate(raw: unknown): TelemetryResult<ScopeCreateRequest> {
+    const recordResult = this.requireObject(raw);
+    if (!recordResult.ok) return recordResult;
+    const record = recordResult.value;
+
+    const scopeName = this.scopeNameValidator.validate(record.scope, 'scope');
+    if (!scopeName.ok) return scopeName;
+
+    for (const forbiddenKey of TelemetryRequestValidator.SCOPE_CREATE_FORBIDDEN_KEYS) {
+      if (record[forbiddenKey] !== undefined) {
+        return this.fail(
+          'SCOPE_CONFLICT',
+          `Cannot pass "${ forbiddenKey }" when creating a frozen scope.`,
+          forbiddenKey,
+        );
+      }
+    }
+
+    const rawSelectors = this.validateRawSelectors(record, true);
+    if (!rawSelectors.ok) return rawSelectors;
+
+    const outcomesInput = this.validateOutcomesInputs(record);
+    if (!outcomesInput.ok) return outcomesInput;
+
+    return {
+      ok:    true,
+      value: {
+        scopeName:      scopeName.value,
+        seedIds:        rawSelectors.value.seedIds,
+        id:             rawSelectors.value.id,
+        ids:            rawSelectors.value.ids,
+        conversationId: rawSelectors.value.conversationId,
+        jobId:          rawSelectors.value.jobId,
+        through:        rawSelectors.value.through,
+        outcomes:       outcomesInput.value.outcomes,
+        outcomesFile:   outcomesInput.value.outcomesFile,
+      },
+    };
+  }
+
+  /** Validates a `scope_list` request (`limit`, `offset`). */
+  validateScopeList(raw: unknown): TelemetryResult<ScopeListRequest> {
+    const recordResult = this.requireObject(raw ?? {});
+    if (!recordResult.ok) return recordResult;
+    const record = recordResult.value;
+
+    const limit = this.validateIntegerRange(
+      record.limit,
+      'limit',
+      1,
+      this.limits.maxLimit,
+      this.limits.defaultLimit,
+      'INVALID_LIMIT',
+    );
+    if (!limit.ok) return limit;
+
+    const offset = this.validateIntegerRange(
+      record.offset,
+      'offset',
+      0,
+      TelemetryRequestValidator.MAX_SCOPE_LIST_OFFSET,
+      0,
+      'INVALID_OPTION',
+    );
+    if (!offset.ok) return offset;
+
+    return {
+      ok:    true,
+      value: {
+        limit:  limit.value,
+        offset: offset.value,
+      },
+    };
+  }
+
+  /** Validates a `scope_show` request (`scope`). */
+  validateScopeShow(raw: unknown): TelemetryResult<ScopeShowRequest> {
+    const recordResult = this.requireObject(raw);
+    if (!recordResult.ok) return recordResult;
+    const record = recordResult.value;
+
+    const scope = this.validateNonEmptyId(record.scope, 'scope', 'INVALID_SCOPE');
+    if (!scope.ok) return scope;
+
+    return {
+      ok:    true,
+      value: {
+        scopeName: scope.value,
+      },
+    };
+  }
+
+  /**
    * Validates scope vs raw selector mutual exclusivity (Epic C A4 hook) and
    * normalizes `id`, `ids`, `conversationId`, `jobId`, and `through`.
    */
@@ -208,21 +404,16 @@ export class TelemetryRequestValidator {
     requireSelector: boolean,
   ): TelemetryResult<TelemetryScopeSelector> {
     const hasScope = record.scope !== undefined;
-    const hasRawSelector = record.id !== undefined
-      || record.ids !== undefined
-      || record.conversationId !== undefined
-      || record.jobId !== undefined;
-    const hasThrough = record.through !== undefined || record.since !== undefined || record.before !== undefined;
-    const hasOutcomes = record.outcomes !== undefined || record.outcomesFile !== undefined;
 
     if (hasScope) {
       const scope = this.validateNonEmptyId(record.scope, 'scope', 'INVALID_SCOPE');
       if (!scope.ok) return scope;
 
-      if (hasRawSelector || hasThrough || hasOutcomes) {
+      const conflictKey = this.findScopeOverrideConflict(record);
+      if (conflictKey !== null) {
         return this.fail(
           'SCOPE_CONFLICT',
-          'Cannot combine "scope" with raw selectors (id, ids, conversationId, jobId), time bounds ("through", "since", "before"), "outcomes", or "outcomesFile".',
+          `Cannot combine "scope" with override parameter "${ conflictKey }". Frozen scopes carry immutable selectors, watermarks, pricing snapshots, and outcomes.`,
           'scope',
         );
       }
@@ -241,6 +432,22 @@ export class TelemetryRequestValidator {
       };
     }
 
+    return this.validateRawSelectors(record, requireSelector);
+  }
+
+  private findScopeOverrideConflict(record: Record<string, unknown>): string | null {
+    for (const key of TelemetryRequestValidator.SCOPE_OVERRIDE_CONFLICT_KEYS) {
+      if (record[key] !== undefined) {
+        return key;
+      }
+    }
+    return null;
+  }
+
+  private validateRawSelectors(
+    record: Record<string, unknown>,
+    requireSelector: boolean,
+  ): TelemetryResult<TelemetryScopeSelector> {
     const id = record.id !== undefined ? this.validateNonEmptyId(record.id, 'id', 'INVALID_ID') : null;
     if (id && !id.ok) return id;
 
@@ -306,7 +513,7 @@ export class TelemetryRequestValidator {
     };
   }
 
-  /** Strictly validates an ISO-8601 timestamp with explicit UTC (`Z`) or numeric offset. */
+  /** Strictly validates an ISO-8601 timestamp with explicit UTC (`Z`) or numeric offset, preserving 6-digit microsecond precision. */
   validateIsoTimestamp(raw: unknown, field = 'through'): TelemetryResult<string> {
     if (typeof raw !== 'string') {
       return this.fail('INVALID_THROUGH', `"${ field }" must be an ISO-8601 timestamp string.`, field);
@@ -331,6 +538,7 @@ export class TelemetryRequestValidator {
     const hour = Number(match[4]);
     const minute = Number(match[5]);
     const second = Number(match[6]);
+    const rawFrac = match[7] ?? '';
     const tz = match[8];
 
     if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
@@ -347,20 +555,32 @@ export class TelemetryRequestValidator {
       return this.fail('INVALID_THROUGH', `"${ field }" is not a valid calendar date.`, field);
     }
 
+    let offsetMs = 0;
     if (tz !== 'Z') {
       const tzHour = Number(tz.slice(1, 3));
       const tzMinute = Number(tz.slice(4, 6));
       if (tzHour > 23 || tzMinute > 59) {
         return this.fail('INVALID_THROUGH', `"${ field }" has an invalid timezone offset.`, field);
       }
+      const sign = tz[0] === '+' ? 1 : -1;
+      offsetMs = sign * ((tzHour * 60) + tzMinute) * 60_000;
     }
 
-    const parsedMs = Date.parse(trimmed);
-    if (!Number.isFinite(parsedMs)) {
+    const utcWholeSecondMs = Date.UTC(year, month - 1, day, hour, minute, second) - offsetMs;
+    if (!Number.isFinite(utcWholeSecondMs)) {
       return this.fail('INVALID_THROUGH', `"${ field }" could not be parsed as a valid timestamp.`, field);
     }
 
-    return { ok: true, value: new Date(parsedMs).toISOString() };
+    const parsedDate = new Date(utcWholeSecondMs);
+    if (Number.isNaN(parsedDate.getTime())) {
+      return this.fail('INVALID_THROUGH', `"${ field }" could not be parsed as a valid timestamp.`, field);
+    }
+
+    const prefix = parsedDate.toISOString().slice(0, 19);
+    const fractional = rawFrac.length > 3
+      ? rawFrac.slice(0, 6).padEnd(6, '0')
+      : rawFrac.padEnd(3, '0');
+    return { ok: true, value: `${ prefix }.${ fractional }Z` };
   }
 
   private requireObject(raw: unknown): TelemetryResult<Record<string, unknown>> {

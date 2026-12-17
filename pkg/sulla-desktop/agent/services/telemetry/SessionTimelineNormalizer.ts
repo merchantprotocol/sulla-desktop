@@ -66,6 +66,8 @@ export class SessionTimelineNormalizer {
   private static readonly SHELL_TOOL_SET: ReadonlySet<string> = new Set<string>(SHELL_TOOL_NAMES);
   private static readonly DIGITS_RE = /^\d+$/;
   private static readonly UNSAFE_ID_RE = /[:\s\u0000-\u001f\u007f]/;
+  private static readonly ISO_8601_UTC_OR_OFFSET_RE =
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
   private static readonly CHAT_TWIN_WINDOW_MS = 120_000;
   private static readonly MAX_ERROR_CHARS = 240;
 
@@ -130,7 +132,12 @@ export class SessionTimelineNormalizer {
   normalize(input: SessionTimelineNormalizeInput): SessionTimelineNormalizedData {
     const { boundary } = input;
     const throughMs = Date.parse(boundary.through);
+    const throughMicros = this.parseIsoEpochMicros(boundary.through);
     const maxTranscriptId = this.parseBigInt(boundary.throughTranscriptId);
+    const maxChatSeq = this.parseBigInt(boundary.throughChatSeq);
+    const frozenJobIdSet = boundary.boundaryKind === 'frozen_scope'
+      ? new Set<string>(boundary.resolvedJobIds)
+      : null;
     const walletByCanonical = this.buildCanonicalWalletMap(boundary, input.walletCallIdsByThread);
     const treeNodeByThread = new Map(boundary.treeNodes.map(node => [node.threadId, node]));
 
@@ -142,7 +149,7 @@ export class SessionTimelineNormalizer {
 
     // 1. Normalize non-cli transcript rows (`tool_call`, `graph_*`, `message`).
     for (const row of input.transcriptRows) {
-      const eventAtMs = this.parseBoundedTimestamp(row.at, throughMs);
+      const eventAtMs = this.parseBoundedTimestamp(row.at, throughMs, throughMicros);
       if (eventAtMs === null) continue;
       if (maxTranscriptId !== null && this.parseBigInt(row.rowId) !== null && BigInt(row.rowId) > maxTranscriptId) {
         continue;
@@ -278,7 +285,7 @@ export class SessionTimelineNormalizer {
     const codexStartedMsByKey = new Map<string, number>();
 
     for (const row of input.cliRows) {
-      const eventAtMs = this.parseBoundedTimestamp(row.at, throughMs);
+      const eventAtMs = this.parseBoundedTimestamp(row.at, throughMs, throughMicros);
       if (eventAtMs === null) continue;
       if (maxTranscriptId !== null && this.parseBigInt(row.rowId) !== null && BigInt(row.rowId) > maxTranscriptId) {
         continue;
@@ -309,7 +316,7 @@ export class SessionTimelineNormalizer {
     const seenCliCalls = new Set<string>();
     for (const row of input.cliRows) {
       if (row.shape === 'claude_tool_result') continue;
-      const eventAtMs = this.parseBoundedTimestamp(row.at, throughMs);
+      const eventAtMs = this.parseBoundedTimestamp(row.at, throughMs, throughMicros);
       if (eventAtMs === null) continue;
       if (maxTranscriptId !== null && this.parseBigInt(row.rowId) !== null && BigInt(row.rowId) > maxTranscriptId) {
         continue;
@@ -424,8 +431,12 @@ export class SessionTimelineNormalizer {
     // 3. Normalize chat rows (`conversation_messages`), deduplicating transcript twins.
     const fallbackThreadSet = new Set<string>();
     for (const row of input.chatRows) {
-      const eventAtMs = this.parseBoundedTimestamp(row.at, throughMs);
+      const eventAtMs = this.parseBoundedTimestamp(row.at, throughMs, throughMicros);
       if (eventAtMs === null) continue;
+      const rowSeq = this.parseBigInt(row.seq);
+      if (maxChatSeq !== null && rowSeq !== null && rowSeq > maxChatSeq) {
+        continue;
+      }
 
       const canonicalThreadId = this.canonicalize(boundary, row.transcriptThreadId || row.threadId || row.conversationId);
       if (this.isWalletCall(row.callId, row.threadId, canonicalThreadId, walletByCanonical)) continue;
@@ -518,13 +529,14 @@ export class SessionTimelineNormalizer {
     // 4. Normalize `job_lifecycle` events (`created`, `started`, `finished`, `returned`), strictly `<= through`.
     const createdEmittedJobs = new Set<string>();
     for (const row of input.jobRows) {
+      if (frozenJobIdSet && !frozenJobIdSet.has(row.jobId)) continue;
       const taskIndex = Math.max(0, row.taskIndex ?? 0);
       const rawThreadId = row.threadId ?? row.parentThreadId ?? row.jobId;
       const canonicalThreadId = this.canonicalize(boundary, rawThreadId);
       const safeLabel = this.walletGuard.scrubSafeLabel(row.label, null);
       const safeJobRowId = this.safeJobRowId(row.jobId);
 
-      const createdMs = this.parseBoundedTimestamp(row.createdAt, throughMs);
+      const createdMs = this.parseBoundedTimestamp(row.createdAt, throughMs, throughMicros);
       if (createdMs !== null && !createdEmittedJobs.has(row.jobId)) {
         createdEmittedJobs.add(row.jobId);
         entries.push(this.buildJobEntry({
@@ -560,7 +572,7 @@ export class SessionTimelineNormalizer {
       }
 
       const finishedMs = this.boundedEpochMs(row.finishedAtMs, throughMs)
-        ?? this.parseBoundedTimestamp(row.finishedAt, throughMs);
+        ?? this.parseBoundedTimestamp(row.finishedAt, throughMs, throughMicros);
       if (finishedMs !== null) {
         const status = row.taskStatus ?? row.jobStatus ?? 'finished';
         const isErrorStatus = status === 'error' || status === 'failed' || status === 'lost' || status === 'stopped';
@@ -856,12 +868,48 @@ export class SessionTimelineNormalizer {
     return callId.replace(/[^A-Za-z0-9_.-]/g, '-');
   }
 
-  private parseBoundedTimestamp(iso: string | null | undefined, throughMs: number): number | null {
+  private parseBoundedTimestamp(
+    iso: string | null | undefined,
+    throughMs: number,
+    throughMicros: bigint | null = null,
+  ): number | null {
     if (!iso) return null;
+    if (throughMicros !== null) {
+      const candidateMicros = this.parseIsoEpochMicros(iso);
+      if (candidateMicros !== null && candidateMicros > throughMicros) {
+        return null;
+      }
+    }
     const ms = Date.parse(iso);
     if (!Number.isFinite(ms) || ms < 0) return null;
     if (Number.isFinite(throughMs) && ms > throughMs) return null;
     return ms;
+  }
+
+  private parseIsoEpochMicros(raw: string): bigint | null {
+    const match = SessionTimelineNormalizer.ISO_8601_UTC_OR_OFFSET_RE.exec(raw.trim());
+    if (!match) return null;
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const hour = Number(match[4]);
+    const minute = Number(match[5]);
+    const second = Number(match[6]);
+    const rawFrac = match[7] ?? '';
+    const tz = match[8];
+
+    let offsetMs = 0;
+    if (tz !== 'Z') {
+      const sign = tz[0] === '+' ? 1 : -1;
+      const tzHour = Number(tz.slice(1, 3));
+      const tzMinute = Number(tz.slice(4, 6));
+      offsetMs = sign * ((tzHour * 60) + tzMinute) * 60_000;
+    }
+    const utcWholeSecondMs = Date.UTC(year, month - 1, day, hour, minute, second) - offsetMs;
+    if (!Number.isFinite(utcWholeSecondMs)) return null;
+    const micros = Number(rawFrac.slice(0, 6).padEnd(6, '0'));
+    if (!Number.isFinite(micros)) return null;
+    return (BigInt(utcWholeSecondMs) * 1000n) + BigInt(micros);
   }
 
   private boundedEpochMs(ms: number | null | undefined, throughMs: number): number | null {

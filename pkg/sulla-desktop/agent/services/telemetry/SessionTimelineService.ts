@@ -139,6 +139,8 @@ export class SessionTimelineService {
         () => this.repository.fetchChatEvents({
           threadIds:         boundary.resolvedThreadIds,
           throughIso:        boundary.through,
+          throughChatSeq:    boundary.throughChatSeq ?? null,
+          isFrozenScope:     boundary.boundaryKind === 'frozen_scope',
           afterFloorIso:     chatAfterFloorIso,
           rowCap,
           previewLimitChars: sqlPreviewChars,
@@ -151,7 +153,7 @@ export class SessionTimelineService {
         'job_lifecycle',
         () => this.repository.fetchJobLifecycleEvents({
           jobIds:        boundary.resolvedJobIds,
-          threadIds:     boundary.resolvedThreadIds,
+          threadIds:     boundary.boundaryKind === 'frozen_scope' ? [] : boundary.resolvedThreadIds,
           throughIso:    boundary.through,
           walletPattern,
           timeoutMs,
