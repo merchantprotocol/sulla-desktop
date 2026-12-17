@@ -353,18 +353,26 @@ export class ConversationHistoryModel {
   }
 
   /**
+   * Escape SQL LIKE/ILIKE wildcard characters (\, %, _) so user input matches literally.
+   */
+  private static escapeLike(value: string): string {
+    return value.replace(/[\\%_]/g, ch => `\\${ ch }`);
+  }
+
+  /**
    * Search conversations by title and summary using ILIKE.
    */
-  static async search(query: string): Promise<ConversationHistoryRecord[]> {
+  static async search(query: string, limit = 100): Promise<ConversationHistoryRecord[]> {
     try {
-      const pattern = `%${ query }%`;
+      const safeLimit = Math.max(1, Math.min(Math.floor(Number(limit) || 100), 100));
+      const pattern = `%${ ConversationHistoryModel.escapeLike(query) }%`;
       return await postgresClient.query<ConversationHistoryRecord>(`
         SELECT * FROM ${ ConversationHistoryModel.TABLE }
-        WHERE (title ILIKE $1 OR summary ILIKE $1) AND deleted_at IS NULL AND archived = FALSE
+        WHERE (title ILIKE $1 ESCAPE '\\' OR summary ILIKE $1 ESCAPE '\\') AND deleted_at IS NULL AND archived = FALSE
           AND hidden = FALSE
         ORDER BY pinned DESC, pinned_at DESC NULLS LAST, last_active_at DESC
-        LIMIT 100
-      `, [pattern]);
+        LIMIT $2
+      `, [pattern, safeLimit]);
     } catch (err) {
       console.error('[ConversationHistoryModel] Failed to search:', err);
       return [];
@@ -511,12 +519,13 @@ export class ConversationHistoryModel {
     const visibility = view === 'deleted'
       ? 'deleted_at IS NOT NULL'
       : view === 'archived' ? 'deleted_at IS NULL AND archived = TRUE' : 'deleted_at IS NULL';
+    const pattern = `%${ ConversationHistoryModel.escapeLike(query) }%`;
     return await postgresClient.query<ConversationHistoryRecord>(`
       SELECT * FROM ${ ConversationHistoryModel.TABLE }
       WHERE ${ visibility } AND hidden = FALSE AND ($2::text IS NULL OR type = $2)
-        AND (title ILIKE $1 OR summary ILIKE $1 OR last_message_preview ILIKE $1)
+        AND (title ILIKE $1 ESCAPE '\\' OR summary ILIKE $1 ESCAPE '\\' OR last_message_preview ILIKE $1 ESCAPE '\\')
       ORDER BY pinned DESC, pinned_at DESC NULLS LAST, last_active_at DESC LIMIT 100
-    `, [`%${ query }%`, type ?? null]);
+    `, [pattern, type ?? null]);
   }
 
   /**
