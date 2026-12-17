@@ -262,7 +262,7 @@ export class AgentWorkspaceGitStateRecorder {
   }
 
   private async probe(target: AgentWorkspaceGitStateTarget, deadlineAt: number): Promise<AgentWorkspaceGitStateReceipt> {
-    const base = {
+    const base: Omit<AgentWorkspaceGitStateReceipt, 'checkedAt' | 'repos' | 'error'> = {
       version:         WORKSPACE_GIT_STATE_RECEIPT_VERSION,
       containerName:   target.containerName,
       jobId:           target.jobId,
