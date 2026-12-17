@@ -5,18 +5,24 @@
 import type { AgentDefinitionService } from '../../agent/services/AgentDefinitionService';
 import { LocalA2aAgentIdentity } from '../../agent/services/LocalA2aAgentIdentity';
 import type { OrgMembershipSource } from '../../agent/services/OrgMembershipDirectory';
+import { SubconsciousAgentFilter } from '../../shared/SubconsciousAgentFilter';
 import type { ConversationOrgIdSource, EnabledRoutableLocalAgentSource, RoutableLocalAgent } from './ConversationAgentRegistrar';
 
 /** Converts enabled AgentDefinition slugs into the registrar's routable-agent model. */
 export class AgentDefinitionRoutableAgentSource implements EnabledRoutableLocalAgentSource {
-  constructor(private readonly definitions: Pick<AgentDefinitionService, 'list'>) {}
+  constructor(
+    private readonly definitions: Pick<AgentDefinitionService, 'list'>,
+    private readonly subconsciousFilter: SubconsciousAgentFilter = new SubconsciousAgentFilter(),
+  ) {}
 
   async listEnabledRoutableAgents(): Promise<readonly RoutableLocalAgent[]> {
-    return (await this.definitions.list()).flatMap(agent => {
-      const localAgentId = agent.slug.trim();
-      if (!agent.enabled || agent.status === 'archive' || !localAgentId) return [];
-      return [{ localAgentId, displayName: agent.name.trim() || localAgentId }];
-    });
+    return this.subconsciousFilter
+      .excludeInternalSubconscious(await this.definitions.list())
+      .flatMap(agent => {
+        const localAgentId = agent.slug.trim();
+        if (!agent.enabled || agent.status === 'archive' || !localAgentId) return [];
+        return [{ localAgentId, displayName: agent.name.trim() || localAgentId }];
+      });
   }
 }
 

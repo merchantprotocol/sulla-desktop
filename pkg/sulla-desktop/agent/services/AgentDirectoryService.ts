@@ -1,4 +1,5 @@
 import { findAgentBySlug } from '../../shared/agentJobNames';
+import { SubconsciousAgentFilter } from '../../shared/SubconsciousAgentFilter';
 import { agentDefinitionService } from './AgentDefinitionService';
 import { modelRouter } from '../languagemodels/modelRouter';
 import { AgentAwarenessPolicy } from './AgentAwarenessPolicy';
@@ -142,7 +143,7 @@ export function scoreCard(card: AgentDirectoryCard, text: string): number {
 }
 
 export async function listAgentDirectory(opts: AgentDirectoryQuery = {}): Promise<AgentDirectoryCard[]> {
-  const agents = await agentDefinitionService.list();
+  const agents = new SubconsciousAgentFilter().excludeInternalSubconscious(await agentDefinitionService.list());
   const identities = agents.map(agent => ({ slug: agent.slug, isBuiltin: agent.is_builtin }));
   const slugFilter = opts.slugs?.length && !opts.slugs.includes(CAN_CALL_WILDCARD)
     ? new Set(opts.slugs.map(slug => findAgentBySlug(identities, slug)?.slug)) : null;
