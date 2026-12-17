@@ -13,9 +13,10 @@ import { ProviderSessionStore } from '../../../languagemodels/providerSessionSto
 
 class SessionCacheFixture {
   readonly ttls: Record<string, number | undefined> = {};
+  readonly deleted: string[] = [];
   async get(): Promise<string | null> { return null; }
   async set(key: string, _value: string, ttl?: number): Promise<void> { this.ttls[key] = ttl; }
-  async del(): Promise<void> {}
+  async del(key: string): Promise<void> { this.deleted.push(key); }
 }
 
 describe('provider session lifetimes', () => {
@@ -36,27 +37,40 @@ describe('provider session lifetimes', () => {
     }
   });
 
-  // Story: Clearing a thread's provider sessions removes every provider's session for that thread (including Codex's per-model key) and no other thread's
-  // Asked: 2026-12-16 · Source: Product Owner chat, PR #4057
-  // Catches: a stale session surviving a reset (thread resumes a dead provider session), or a reset wiping a neighbouring thread
+  // Story: Clearing a thread's provider sessions removes every provider's session for that thread (including Claude Code and Codex's per-model keys) and no other thread's
+  // Asked: 2026-12-16 · Source: FEATURE-memory-writers-unblock.md / PR #4057 (AC-3 & Break-It Charter, Jonathon)
+  // Catches: a stale session surviving a reset (thread resumes a dead provider session), or a reset wiping a neighbouring thread with a shared prefix
   it('deleteForThread removes <provider>_session:<thread> and :<thread>@<model> for the matching thread only', async () => {
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'provider-session-test-'));
     try {
       const cache = new SessionCacheFixture();
       const store = new ProviderSessionStore({ filePath: path.join(directory, 'sessions.json'), cache });
-      const keys = [
-        'claude_session:thread-1', 'codex_session:thread-1', 'codex_session:thread-1@gpt-5', 'openai_session:thread-1@other-model',
-        'claude_session:thread-10', 'codex_session:thread-10@gpt-5', 'claude_session:other', 'claude_session:xthread-1',
+      const threadId = 'memory-writer:world:1';
+      const matchingKeys = [
+        `claude_code_session:${ threadId }`,
+        `claude_session:${ threadId }`,
+        `codex_session:${ threadId }`,
+        `codex_session:${ threadId }@gpt-5`,
+        `gemini_session:${ threadId }`,
+        `openai_session:${ threadId }@other-model`,
       ];
-      for (const key of keys) await store.set(key, `id-${ key }`);
+      const untouchedKeys = [
+        `claude_code_session:${ threadId }2`,
+        `codex_session:${ threadId }2@gpt-5`,
+        `claude_session:${ threadId }0`,
+        `codex_session:${ threadId }0@gpt-5`,
+        `claude_code_session:x${ threadId }`,
+        `claude_session:x${ threadId }`,
+        'claude_session:other',
+      ];
+      for (const key of [...matchingKeys, ...untouchedKeys]) await store.set(key, `id-${ key }`);
 
-      const removed = await store.deleteForThread('thread-1');
+      const removed = await store.deleteForThread(threadId);
 
-      expect(removed.sort()).toEqual(['claude_session:thread-1', 'codex_session:thread-1', 'codex_session:thread-1@gpt-5', 'openai_session:thread-1@other-model']);
-      for (const key of removed) expect(await store.get(key)).toBeUndefined();
-      for (const key of ['claude_session:thread-10', 'codex_session:thread-10@gpt-5', 'claude_session:other', 'claude_session:xthread-1']) {
-        expect(await store.get(key)).toBe(`id-${ key }`);
-      }
+      expect(removed.sort()).toEqual([...matchingKeys].sort());
+      expect(cache.deleted.sort()).toEqual([...matchingKeys].sort());
+      for (const key of matchingKeys) expect(await store.get(key)).toBeUndefined();
+      for (const key of untouchedKeys) expect(await store.get(key)).toBe(`id-${ key }`);
     } finally {
       await fs.rm(directory, { recursive: true, force: true });
     }

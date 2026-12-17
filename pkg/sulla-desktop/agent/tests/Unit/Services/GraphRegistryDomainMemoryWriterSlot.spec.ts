@@ -25,16 +25,18 @@ import { resolveModelSlot } from '@pkg/agent/languagemodels/modelSlotRouting';
 import { GraphRegistry } from '@pkg/agent/services/GraphRegistry';
 
 describe('GraphRegistry.createDomainMemoryWriter', () => {
-  // Story: The domain memory writers run on the subconscious model slot, not the primary one, and keep Bash for `sulla memory/<tool>`
-  // Asked: 2026-12-16 · Source: Product Owner chat, PR #4057 (Jonathon's rule: writers on the subconscious slot)
-  // Catches: writers drifting back to the primary slot (expensive model) or losing the flag that keeps their native tools
-  it('builds writer state on the subconscious slot with native tools still allowed', async() => {
+  // Story: The domain memory writers run on the subconscious model slot, keep omitWorkerGuidance, and retain Bash for `sulla memory/<tool>`
+  // Asked: 2026-12-16 · Source: FEATURE-memory-writers-unblock.md / PR #4057 (AC-3 & Break-It Charter, Jonathon)
+  // Catches: writers drifting back to the primary slot (expensive model), dropping omitWorkerGuidance, or losing the flag that keeps their native tools
+  it('builds writer state on the subconscious slot with native tools still allowed and worker guidance omitted', async() => {
     const { state } = await GraphRegistry.createDomainMemoryWriter({
       domain: 'world', threadId: 'memory-writer:world', systemPrompt: 'sys', userMessage: 'go', tools: ['memory_x'],
     });
-    expect(state.metadata.modelSlot).toBe('subconscious');
-    expect(resolveModelSlot(state.metadata as any)).toBe('subconscious');
-    expect((state.metadata as any).domainMemoryWriter).toBe(true);
-    expect(new ClaudeToolPolicy().disallowedToolsFor(state.metadata as any).split(' ')).not.toContain('Bash');
+    const metadata = state.metadata as Record<string, unknown>;
+    expect(metadata.modelSlot).toBe('subconscious');
+    expect(resolveModelSlot(metadata)).toBe('subconscious');
+    expect(metadata.domainMemoryWriter).toBe(true);
+    expect(metadata.omitWorkerGuidance).toBe(true);
+    expect(new ClaudeToolPolicy().disallowedToolsFor(metadata).split(' ')).not.toContain('Bash');
   });
 });
