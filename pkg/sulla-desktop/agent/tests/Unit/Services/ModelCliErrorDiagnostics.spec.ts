@@ -818,6 +818,27 @@ describe('failed CLI process exit evidence', () => {
     expect(records.filter(r => r.exitCode === 1)).toHaveLength(1);
   });
 
+  // Story: Starting a new CLI attempt clears any unconsumed exit evidence from an earlier attempt so attempt 1's exit
+  //        code, signal, or stderr cannot leak onto attempt 2's diagnostic record
+  // Asked: 2026-12-16 · Source: Jonathon, FEATURE-memory-writers-unblock.md / PR #4043
+  // Catches: ModelCliDiagnosticRun.beginAttempt() leaving lastExit populated across attempts
+  it('clears attempt 1 exit evidence when beginAttempt starts attempt 2', () => {
+    const h = harness();
+    const run = h.diagnostics.start('claude-code');
+    run.beginAttempt(1);
+    run.processStarted();
+    run.processExited('failed', CliExitEvidence.from(137, 'SIGKILL', 'attempt-1-oom-stderr'));
+
+    run.beginAttempt(2);
+    run.failed(new CliFaultError('transport', 'synthetic attempt 2 transport failure'));
+
+    const [record] = h.records();
+    expect(record).toMatchObject({ attempt: 2, phase: 'transport', outcome: 'failed' });
+    expect(record).not.toHaveProperty('exitCode');
+    expect(record).not.toHaveProperty('signal');
+    expect(record).not.toHaveProperty('stderrTail');
+  });
+
   // Story: A failing Claude Code CLI run attaches its real exit code and masked stderr tail to [ModelCliError] once
   // Asked: 2026-12-16 · Source: Jonathon, FEATURE-memory-writers-unblock.md
   // Catches: ClaudeCodeService.close not wiring CliExitEvidence into ModelCliDiagnosticRun.processExited
