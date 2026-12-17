@@ -851,9 +851,20 @@ describe('SessionTelemetryFacade & RecallConversationsWorker (T12 & Epic C DI ho
     const searchRes = await (tool as any)._validatedCall({ action: 'search' });
     expect(searchRes.successBoolean).toBe(false);
 
-    // Unconfigured FrozenScopeResolver returns structured NOT_FOUND
-    const defaultFacade = new SessionTelemetryFacade();
-    const missingStore = await defaultFacade.getSummary({ scope: 'epic-b-snap' });
+    // Explicitly unconfigured FrozenScopeResolver (null) returns structured NOT_FOUND without touching Postgres
+    // (Under Epic C Story 4, omitted 9th arg defaults to Postgres-backed FrozenScopeService.)
+    const unconfiguredFacade = new SessionTelemetryFacade(
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      null,
+    );
+    const missingStore = await unconfiguredFacade.getSummary({ scope: 'epic-b-snap' });
     expect(missingStore).toMatchObject({ ok: false, error: { code: 'NOT_FOUND', field: 'scope' } });
   });
 });
