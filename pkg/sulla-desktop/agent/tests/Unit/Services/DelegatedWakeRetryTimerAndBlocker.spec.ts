@@ -65,7 +65,7 @@ describe('empty wake retry timer and ceiling (B3)', () => {
 
     expect(outcome).not.toMatch(/produced no assistant output after retry/);
     expect(raiseBlocker).toHaveBeenCalledTimes(1);
-    expect(raiseBlocker.mock.calls[0][0]).toBe('thread-b');
+    expect(raiseBlocker).toHaveBeenCalledWith('thread-b', expect.any(String), expect.any(String));
     expect(scheduleRetryWake).not.toHaveBeenCalled();
     expect(calls).toContain('endWakeTurn');
     expect(warn).toHaveBeenCalled();

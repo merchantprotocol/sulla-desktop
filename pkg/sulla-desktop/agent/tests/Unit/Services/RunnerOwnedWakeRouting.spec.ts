@@ -59,8 +59,9 @@ function service() {
 }
 
 describe('input for a manager whose runner owns the thread but has no waiter yet', () => {
-  beforeEach(() => { queued.length = 0 });
-  afterEach(() => { agentJobLifecycle.releaseRunner(THREAD); vi.restoreAllMocks() });
+  // the lifecycle is a process-wide singleton: drop any wake a previous test latched for THREAD
+  beforeEach(() => { queued.length = 0; agentJobLifecycle.beginRunnerTurn(THREAD) });
+  afterEach(() => { agentJobLifecycle.releaseRunner(THREAD); agentJobLifecycle.beginRunnerTurn(THREAD); vi.restoreAllMocks() });
 
   // Story 1b/2: an orchestrator message in the gap reaches the runner and no second turn starts
   it('delivers an orchestrator message to the runner and starts no second turn', async() => {

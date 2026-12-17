@@ -10,6 +10,8 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { AgentJobLifecycleService } from '../../../services/AgentJobLifecycleService';
 
+vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
+
 function service(): AgentJobLifecycleService {
   return new AgentJobLifecycleService({ openChildrenForThread: async() => 1 }, vi.fn(), vi.fn());
 }

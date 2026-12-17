@@ -56,7 +56,7 @@ describe('resume launch recovery', () => {
 
     expect(launch).toHaveBeenCalledTimes(ResumeLaunchRecovery.MAX_OPEN_WORK_ATTEMPTS);
     expect(raiseBlocker).toHaveBeenCalledTimes(1);
-    expect(raiseBlocker.mock.calls[0][0]).toBe('thread-r');
+    expect(raiseBlocker).toHaveBeenCalledWith('thread-r', expect.any(String), expect.any(String));
   });
 
   it("keeps the agent's own pending agents/wait deadline across the retry park and restores it after resume", async() => {
