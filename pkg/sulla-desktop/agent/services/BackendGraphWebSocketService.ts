@@ -318,7 +318,7 @@ export class BackendGraphWebSocketService {
   private decisionAnswerGeneration = 0;
   private readonly inboxReceiverResolver: AgentInboxReceiverResolver;
   private readonly inboxRunGuard: ReceiverRunGuard;
-  private readonly chatRunLoopGuard: ChatRunLoopGuard;
+  private chatRunLoopGuard?: ChatRunLoopGuard;
   private readonly orgMessengerFleet: OrgMessengerFleet;
   private orgMessagingAbort?: AbortController;
   private quotaWaitHandling?: Promise<void>;
@@ -1115,6 +1115,10 @@ export class BackendGraphWebSocketService {
 
   private getConsumedInputRegistry(): ConsumedInputRegistry {
     return this.consumedInputRegistry ?? sharedParentInputWaitRecorderProvider.getConsumedInputRegistry();
+  }
+
+  private getChatRunLoopGuard(): ChatRunLoopGuard {
+    return (this.chatRunLoopGuard ??= new ChatRunLoopGuard());
   }
 
   /** A consumed input may still be present in a replay queue after its source ack failed. */
@@ -3884,7 +3888,7 @@ export class BackendGraphWebSocketService {
       : typeof metadata?.inputSource === 'string' && metadata.inputSource
         ? metadata.inputSource
         : '';
-    const humanInput = this.isHumanRunInput(metadata, decisionTurn);
+    const humanInput = this.isHumanRunInput(metadata, decisionTurn, guardInputSource);
     if (decisionTurn && threadIdFromMsg && this.decisionThreadOwned(channelId, threadIdFromMsg)) return 'deferred';
     // Last-resort fence: a live spawn_agent runner owns this thread, so no
     // producer may start a second turn (and container) for it.
@@ -3897,7 +3901,11 @@ export class BackendGraphWebSocketService {
     // which restores its identity, may run it; anything else would start a
     // second copy as some other agent (G5). Checked before any inbox entry is
     // claimed, so the deferred input stays queued for that owner.
-    if (threadIdFromMsg && !decisionTurn && !restartTurn) {
+    const explicitOverrideAgentId = typeof overrideAgentId === 'string' ? overrideAgentId.trim() : '';
+    const needsHiddenTaskGuard = !humanInput
+      || !explicitOverrideAgentId
+      || explicitOverrideAgentId === SULLA_DESKTOP_CHANNEL_ID;
+    if (threadIdFromMsg && !decisionTurn && !restartTurn && needsHiddenTaskGuard) {
       const runningHidden = await parkedAgentRehydrator.runningHiddenTask?.(threadIdFromMsg);
       if (runningHidden && !agentJobLifecycle.isDormantWakeTurn(runningHidden.jobId, runningHidden.taskIndex)) {
         if (agentJobLifecycle.isRunnerOwned(threadIdFromMsg)) {
@@ -4434,7 +4442,7 @@ export class BackendGraphWebSocketService {
         && !metadata?.remoteA2aSkip;
       const outputCounter = new TurnOutputCounter(state.metadata as any);
       const terminalTask = !humanInput ? await parkedAgentRehydrator.terminalDelegatedTask(threadId) : undefined;
-      const guardStart: ChatRunStartDecision = this.chatRunLoopGuard.beginRun({
+      const guardStart: ChatRunStartDecision = this.getChatRunLoopGuard().beginRun({
         threadId,
         metadata: state.metadata as any,
         messages: state.messages,
@@ -4514,7 +4522,7 @@ export class BackendGraphWebSocketService {
           channel: channelId, threadId, agentId,
         });
       }
-      const guardCompletion: ChatRunCompletionDecision = this.chatRunLoopGuard.completeRun({
+      const guardCompletion: ChatRunCompletionDecision = this.getChatRunLoopGuard().completeRun({
         threadId,
         metadata: state.metadata as any,
         messages: state.messages,
@@ -4787,10 +4795,14 @@ export class BackendGraphWebSocketService {
   // Shared helpers
   // ------------------------------------------------------------------
 
-  private isHumanRunInput(metadata: Record<string, any> | undefined, decisionTurn: boolean): boolean {
+  private isHumanRunInput(metadata: Record<string, any> | undefined, decisionTurn: boolean, inputSource?: string): boolean {
     if (decisionTurn || metadata?.humanSend || metadata?.source === 'slack' || metadata?.remoteA2a?.authorKind === 'human') return true;
-    const inputSource = typeof metadata?.inputSource === 'string' ? metadata.inputSource.trim().toLowerCase() : '';
-    return ['keyboard', 'voice', 'microphone', 'secretary-chat', 'secretary-wake'].includes(inputSource);
+    const resolvedInputSource = typeof inputSource === 'string' && inputSource.trim()
+      ? inputSource.trim().toLowerCase()
+      : typeof metadata?.inputSource === 'string'
+        ? metadata.inputSource.trim().toLowerCase()
+        : '';
+    return ['keyboard', 'voice', 'microphone', 'secretary-chat', 'secretary-wake'].includes(resolvedInputSource);
   }
 
   private isPeerAgentInboxInput(metadata: Record<string, any> | undefined): boolean {
@@ -4843,7 +4855,7 @@ export class BackendGraphWebSocketService {
       });
     }
 
-    this.chatRunLoopGuard.markStopNoticePosted(threadId, state.metadata as any, state.messages.length);
+    this.getChatRunLoopGuard().markStopNoticePosted(threadId, state.metadata as any, state.messages.length);
     try {
       await saveThreadState(state);
     } catch (error) {
