@@ -325,19 +325,19 @@ export const nativeSlackIntegration: Record<string, Integration> = {
           title:   'Create a Standard API Key (Recommended)',
           content: `1. In Twilio Console, open Account → API keys & tokens
 2. Click "Create API key"
-3. Choose Region "United States (US1)" and Key type "Standard"
+3. Choose Region "United States (US1)" and Key type "Standard" (or "Main" to manage subaccounts)
 4. Copy both the API Key SID (starts with SK) and API Key Secret (shown only once)
 5. Alternatively, leave API Key fields blank and supply your account Auth Token instead`,
         },
         {
           title:   'Set a Default From Number (Optional)',
           content: `1. Go to Phone Numbers → Manage → Active numbers
-2. Copy the phone number in E.164 format (e.g. +12084284430)
+2. Copy the phone number in E.164 format (e.g. +15551234567)
 3. Enter it as your Default From Number so calls and SMS/MMS have a default sender`,
         },
         {
           title:   'Manage Multiple Accounts',
-          content: `1. Use a clear Account Label (such as "praxeic" or "main") for each Twilio account
+          content: `1. Use a clear Account Label (such as "production" or "main") for each Twilio account
 2. Switch the default account at any time from the "Your accounts" section
 3. When updating an existing account, leave API Key Secret and Auth Token blank to keep saved secrets`,
         },
@@ -420,10 +420,10 @@ export const nativeSlackIntegration: Record<string, Integration> = {
       {
         key:         'default_from_number',
         title:       'Default From Number',
-        hint:        'Default E.164 Twilio phone number for outbound calls and SMS/MMS (e.g. +12084284430).',
+        hint:        'Default E.164 Twilio phone number for outbound calls and SMS/MMS (e.g. +15551234567).',
         type:        'text',
         required:    false,
-        placeholder: '+12084284430',
+        placeholder: '+15551234567',
         validation:  {
           pattern: '^\\+[1-9][0-9]{1,14}$',
         },
@@ -434,7 +434,7 @@ export const nativeSlackIntegration: Record<string, Integration> = {
         hint:        'Optional friendly display name for this Twilio account or subaccount.',
         type:        'text',
         required:    false,
-        placeholder: 'Praxeic',
+        placeholder: 'Production',
       },
       {
         key:         'region',
