@@ -440,6 +440,11 @@ export interface IpcMainInvokeEvents {
   'chat-artifacts:list': (input: { threadId: string; includeClosed?: boolean }) => import('@pkg/shared/chatArtifacts').ChatArtifactRecord[] | null;
   'chat-artifacts:get': (input: { threadId: string; idOrName: string }) => import('@pkg/shared/chatArtifacts').ChatArtifactRecord;
   'chat-artifacts:open-file': (input: { threadId: string; fileId: string }) => import('@pkg/agent/services/ChatArtifactService').CreateArtifactResult;
+  'chat-artifacts:get-by-id': (input: { artifactId: string }) => {
+    threadId: string;
+    artifact: import('@pkg/shared/chatArtifacts').ChatArtifactRecord;
+    history:  any;
+  } | null;
   'chat-artifacts:save': (input: {
     threadId: string;
     idOrName: string;
@@ -546,16 +551,23 @@ export interface IpcMainInvokeEvents {
   'internal-tab-view:visible': (tabId: string, visible: boolean) => void;
   'internal-tab-view:close': (tabId: string) => void;
   'internal-tab-view:reload': (tabId: string) => void;
+  'internal-tab-view:reload-document': (tabId: string, documentFile: { fileId: string; path?: string; collectionId?: string | null; reloadNonce?: number }) => void;
   'internal-tab-view:rename': (tabId: string, title: string, conversationId?: string) => boolean;
   'browser-tab-view:reclaim-chrome-focus': () => boolean;
 
   // #region Bookmarks
-  'bookmarks:list':   () => import('@pkg/agent/database/models/BrowserBookmarkModel').BookmarkRecord[];
-  'bookmarks:create': (input: { kind: 'bookmark' | 'folder'; title?: string; url?: string; parentId?: string | null; tabId?: string }) => import('@pkg/agent/database/models/BrowserBookmarkModel').BookmarkRecord;
-  'bookmarks:update': (id: string, input: { title?: string; url?: string }) => import('@pkg/agent/database/models/BrowserBookmarkModel').BookmarkRecord | null;
-  'bookmarks:delete': (id: string) => boolean;
-  'bookmarks:move':   (id: string, parentId: string | null, index: number) => void;
-  'bookmarks:docker-links': () => import('@pkg/main/dockerLinks').DockerLinksResult;
+  'bookmarks:list':           () => import('@pkg/agent/database/models/BrowserBookmarkModel').BookmarkRecord[];
+  'bookmarks:create':         (input: { kind: 'bookmark' | 'folder'; title?: string; url?: string; parentId?: string | null; tabId?: string; pinned?: boolean; pinnedPosition?: number | null }) => import('@pkg/agent/database/models/BrowserBookmarkModel').BookmarkRecord;
+  'bookmarks:update':         (id: string, input: { title?: string; url?: string; pinned?: boolean; pinnedPosition?: number | null }) => import('@pkg/agent/database/models/BrowserBookmarkModel').BookmarkRecord | null;
+  'bookmarks:delete':         (id: string) => boolean;
+  'bookmarks:move':           (id: string, parentId: string | null, index: number) => void;
+  'bookmarks:reorder-pinned': (ids: string[]) => void;
+  'bookmarks:docker-links':   () => import('@pkg/main/dockerLinks').DockerLinksResult;
+  // #endregion
+
+  // #region Dashboard Actions
+  'dashboard-action:mark-ready':  () => void;
+  'dashboard-action:send-prompt': (payload: { action: 'send-prompt'; prompt: string; mode?: 'new-chat' | 'prefill' }) => { ok: boolean; reason?: string };
   // #endregion
   'browser-tab:exec-in-frame':      (code: string, targetUrl?: string) => unknown;
   'browser-tab:send-input-event':   (inputEvent: { key: string; type: 'keyDown' | 'keyUp' | 'char' }) => boolean;
@@ -1547,6 +1559,7 @@ export interface IpcRendererEvents {
   'internal-tab-view:open-workspace-tab': (request: import('@pkg/shared/workspaceTabRequest').WorkspaceTabRequest) => void;
   'internal-tab-view:updated': (tabId: string, descriptor: unknown) => void;
   'internal-tab-view:rename': (tabId: string, title: string) => void;
+  'internal-tab-view:reload-document': (tabId: string, documentFile: { fileId: string; path?: string; collectionId?: string | null; reloadNonce?: number }) => void;
   'internal-tab-view:loaded': (tabId: string) => void;
   'conversation-servers:changed': (event: { channelId: string }) => void;
   'conversation-agent-dms:changed': (event: { dmId: string }) => void;

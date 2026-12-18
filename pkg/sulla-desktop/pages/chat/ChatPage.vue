@@ -73,8 +73,8 @@
 
               <EmptyState
                 v-if="!hasTranscript"
-                :suggestions="suggestions"
-                @pick="onSuggestion"
+                :pills="startPagePills"
+                @pick="onStartPagePillPick"
               />
               <Transcript v-else :reporting-level="reportingLevel">
                 <!-- The worker chart lives inside the transcript's scroll area, sticky on the right. -->
@@ -136,7 +136,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, inject, onBeforeUnmount, onMounted, provide, ref, toRef, watch } from 'vue';
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, toRef, watch } from 'vue';
 
 import ChatArtifactPane   from './components/artifact/pane/ChatArtifactPane.vue';
 import ChatFilesDrawer    from './components/files/ChatFilesDrawer.vue';
@@ -153,6 +153,9 @@ import Composer          from './components/composer/Composer.vue';
 import WorkerChart       from './components/workerChart/WorkerChart.vue';
 import HistoryRail       from './components/history/HistoryRail.vue';
 import EmptyState        from './components/empty/EmptyState.vue';
+import { StartPagePillActionRouter } from './components/empty/StartPagePillActionRouter';
+import { StartPagePillResolver, type StartPagePill } from './components/empty/StartPagePillResolver';
+import { InitialPromptHandoff } from './services/InitialPromptHandoff';
 import SubAgentDrawer    from './components/subagent/SubAgentDrawer.vue';
 import SideDock          from './components/sidedock/SideDock.vue';
 import QuickSwitcher     from './components/sidedock/QuickSwitcher.vue';
@@ -194,7 +197,10 @@ import { useResizeSync }         from './composables/useResizeSync';
 import { ipcRenderer }           from '@pkg/utils/ipcRenderer';
 import { AGENT_STATE_CLIENT_KEY } from '@pkg/services/agentState/AgentStateInjection';
 import { ShelfNotes } from './messages/shelfNote';
-import { useBrowserTabs }        from '@pkg/composables/useBrowserTabs';
+import { useBookmarks, type BookmarkRecord } from '@pkg/composables/useBookmarks';
+import { openWorkspaceTab, useBrowserTabs }  from '@pkg/composables/useBrowserTabs';
+import { supportsDocumentEditor }            from '@pkg/pages/files/editor/editorTypes';
+import type { WorkspaceChatPromptMode }      from '@pkg/shared/workspaceTabRequest';
 
 import type { ReportingLevel } from './models/ReportingLevel';
 import { TraceDisclosureController } from './components/transcript/traceDisclosure';
@@ -237,6 +243,10 @@ const props = defineProps<{
    * brand-new thread, then reported consumed; a later human choice in the chat always wins.
    */
   handoffAgentId?:     string;
+  /** One-time prompt handed off when opening a chat tab from a dashboard or prompt bookmark. */
+  initialPrompt?:      string;
+  /** Delivery mode for `initialPrompt` (`new-chat` sends immediately; `prefill` drafts in composer). */
+  initialPromptMode?:  WorkspaceChatPromptMode;
   /** Contract metadata used to acknowledge and hydrate an agent-owned tab. */
   agentTabContractId?: string;
   agentTabThreadId?:   string;
@@ -258,6 +268,7 @@ let artifactOpenSequence = 0;
 const emit = defineEmits<{
   (e: 'navigate-url', url: string): void;
   (e: 'handoff-agent-consumed'): void;
+  (e: 'initial-prompt-consumed'): void;
 }>();
 
 // ─── Registry + controller (single-source-of-truth root) ─────────
@@ -733,16 +744,57 @@ const allThreads = computed<Thread[]>(() => {
   return out.sort((a, b) => Number(pinnedIds.has(b.id)) - Number(pinnedIds.has(a.id)) || b.updatedAt - a.updatedAt);
 });
 
-const suggestions = Object.freeze([
-  'What\'s on my calendar today?',
-  'Summarize my unread emails',
-  'Help me draft an email',
-  'What should I focus on today?',
-]);
+const startPagePillResolver = new StartPagePillResolver();
+const startPagePillActionRouter = new StartPagePillActionRouter({
+  sendPrompt:           prompt => controller.send(prompt),
+  openWorkspaceTab:     request => openWorkspaceTab(request),
+  canOpenInEditor:      path => supportsDocumentEditor(path),
+  openWithFilesHandler: fileId => ipcRenderer.invoke('files-ui:open-file', { fileId }),
+});
+const bookmarks = useBookmarks();
+const startPagePills = computed<StartPagePill[]>(() => {
+  let pinned: readonly BookmarkRecord[] = [];
+  if (!bookmarks.records || Array.isArray(bookmarks.records.value)) {
+    try {
+      const value = bookmarks.pinnedBookmarks.value;
+      if (Array.isArray(value)) pinned = value;
+    } catch {
+      pinned = [];
+    }
+  }
 
-function onSuggestion(text: string): void {
-  controller.send(text);
+  return startPagePillResolver.resolve(pinned);
+});
+
+function onStartPagePillPick(pill: StartPagePill): void {
+  void startPagePillActionRouter.handle(pill).catch((error: unknown) => {
+    console.warn('[ChatPage] Could not activate start-page pill:', error);
+    actionToasts.show(`Could not open "${ pill.title }".`);
+  });
 }
+
+const initialPromptHandoff = new InitialPromptHandoff({
+  startedNewThread,
+  getMessageCount:   () => controller.thread.value.messages.length,
+  getThreadId:       () => controller.thread.value.id,
+  isUnmounted:       () => unmounted,
+  awaitRestoreReady: awaitCanonicalRestoreReady,
+  nextTick,
+  onConsumed:        () => emit('initial-prompt-consumed'),
+  sendPrompt:        prompt => controller.send(prompt),
+  dispatchDraft:     (threadId, text) => {
+    window.dispatchEvent(new CustomEvent('chat:draft', { detail: { threadId, text } }));
+  },
+});
+watch(
+  () => [props.initialPrompt, props.initialPromptMode] as const,
+  ([prompt, mode]) => {
+    void initialPromptHandoff.tryConsume(prompt, mode);
+  },
+);
+onMounted(() => {
+  void initialPromptHandoff.tryConsume(props.initialPrompt, props.initialPromptMode);
+});
 
 // Every conversation lives in its own tab: the page renders ONE controller
 // and the persona is bound to this tab's backend thread. Opening another

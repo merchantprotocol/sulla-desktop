@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { BrowserWindow, dialog, ipcMain, webContents } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, webContents } from 'electron';
 import * as fs from 'fs/promises';
 
 import { AgentTabContractIpcController } from '../agentTabContractIpc';
@@ -20,6 +20,8 @@ import { ConversationAgentDmLiveSubscription, ConversationAgentDmsIpcController,
 import { ConversationAgentDmsCloudClient } from '../cloud/ConversationAgentDmsCloudClient';
 import { ConversationServerPresenceIpcController } from '../ConversationServerPresenceIpc';
 import { ConversationMessagesIpcController } from '../conversationMessagesIpc';
+import { DashboardPromptBridgeGuard } from '../dashboard/DashboardPromptBridgeGuard';
+import { DashboardPromptBridgeIpc } from '../dashboard/DashboardPromptBridgeIpc';
 import { ExtensionUiIpcController } from '../extensionUiIpc';
 import { IntegrationGrantIpcController, IntegrationGrantPackageStore } from '../integrationGrantIpc';
 import { getIpcMainProxy } from '../ipcMain';
@@ -83,6 +85,7 @@ export class MainIpcControllersProvider {
   readonly conversationPresence: ConversationServerPresenceIpcController;
   readonly conversationAgentDms: ConversationAgentDmsIpcController;
   readonly bookmarks:            BookmarksIpcController;
+  readonly dashboardPromptBridge: DashboardPromptBridgeIpc;
   readonly chatMessages:         ChatMessagesIpcController;
   readonly conversationMessages: ConversationMessagesIpcController;
   readonly chatArtifacts:        ChatArtifactsIpcController;
@@ -167,6 +170,15 @@ export class MainIpcControllersProvider {
       configureArtifactSync: () => configureChatArtifactBookmarkSync(getArtifactBookmarkSync()),
       listDockerLinks,
       isAppWindow:           sender => !!agentWindowFromSender(sender) || !!BrowserWindow.fromWebContents(sender),
+    });
+    const dashboardPromptBridgeGuard = new DashboardPromptBridgeGuard();
+    this.dashboardPromptBridge = new DashboardPromptBridgeIpc(raw, dashboardPromptBridgeGuard, {
+      isAppWindow:        sender => !!agentWindowFromSender(sender) || !!BrowserWindow.fromWebContents(sender),
+      resolveOwnerWindow: sender => agentWindowFromSender(sender),
+      attachWebContents:  attach => {
+        for (const wc of webContents.getAllWebContents()) attach(wc);
+        app.on('web-contents-created', (_event, contents) => attach(contents));
+      },
     });
     this.chatMessages = new ChatMessagesIpcController(raw, ConversationThreadStore as any, log, new ConversationToolPayloadStore(new ConversationHistoryReader()));
     this.conversationMessages = new ConversationMessagesIpcController(raw, ConversationMessagesModel, log);

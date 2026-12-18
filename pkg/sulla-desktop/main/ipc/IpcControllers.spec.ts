@@ -33,6 +33,8 @@ import { ChatArtifactsIpcController } from '../chatArtifactsIpc';
 import { ChatHeartbeatIpcController } from '../chatHeartbeatIpc';
 import { ChatMessagesIpcController } from '../chatMessagesIpc';
 import { ConversationMessagesIpcController } from '../conversationMessagesIpc';
+import { DashboardPromptBridgeGuard } from '../dashboard/DashboardPromptBridgeGuard';
+import { DashboardPromptBridgeIpc } from '../dashboard/DashboardPromptBridgeIpc';
 import { ExtensionUiIpcController } from '../extensionUiIpc';
 import { IntegrationGrantIpcController } from '../integrationGrantIpc';
 import { MessageBusIpcController } from '../messageBusIpc';
@@ -78,7 +80,8 @@ describe('IpcController channel registration', () => {
     ['extension ui', ipc => new ExtensionUiIpcController(ipc, { readGuard: guard as any, onHookAudit: vi.fn(async() => undefined), broadcast: vi.fn() }), ['extensions-ui:list', 'extension-permissions:local', 'extension-permissions:list', 'extension-permissions:audit', 'extension-permissions:set-hook', 'extension-permissions:revoke-all', 'extension-permissions:set-rail-hidden']],
     ['chat messages', ipc => new ChatMessagesIpcController(ipc, { saveThreadDelta: vi.fn(), loadThreadState: vi.fn(), loadThreadStatePage: vi.fn(), loadMessagesBefore: vi.fn(), deleteThreadState: vi.fn(), deleteMessages: vi.fn(), getMessageCount: vi.fn() }, log), ['chat-messages:save', 'chat-messages:load', 'chat-messages:tool-payload', 'chat-messages:load-before', 'chat-messages:delete', 'chat-messages:delete-messages', 'chat-messages:message-count']],
     ['chat artifacts', ipc => new ChatArtifactsIpcController(ipc, { service: () => ({}) as any, readGuard: guard as any, getArtifactById: vi.fn(), getHistoryByThread: vi.fn() }), ['chat-artifacts:list', 'chat-artifacts:get', 'chat-artifacts:open-file', 'chat-artifacts:get-by-id', 'chat-artifacts:save', 'chat-artifacts:close', 'chat-artifacts:focus', 'chat-artifacts:reopen', 'chat-artifacts:retry-files-registration']],
-    ['bookmarks', ipc => new BookmarksIpcController(ipc, { bookmarks: {} as any, configureArtifactSync: vi.fn(), listDockerLinks: vi.fn(), isAppWindow: () => true }), ['bookmarks:list', 'bookmarks:create', 'bookmarks:update', 'bookmarks:delete', 'bookmarks:move', 'bookmarks:docker-links']],
+    ['bookmarks', ipc => new BookmarksIpcController(ipc, { bookmarks: {} as any, configureArtifactSync: vi.fn(), listDockerLinks: vi.fn(), isAppWindow: () => true }), ['bookmarks:list', 'bookmarks:create', 'bookmarks:update', 'bookmarks:delete', 'bookmarks:move', 'bookmarks:reorder-pinned', 'bookmarks:docker-links']],
+    ['dashboard prompt bridge', ipc => new DashboardPromptBridgeIpc(ipc, new DashboardPromptBridgeGuard(), { isAppWindow: () => true, resolveOwnerWindow: () => null }), ['dashboard-action:mark-ready', 'dashboard-action:send-prompt']],
     ['message bus', ipc => new MessageBusIpcController(ipc, { bus: () => ({ dispatch: vi.fn(), setOutboundListener: vi.fn() }), allWebContents: () => [], send: vi.fn(), log: vi.fn() }), ['message-bus:connect']],
     ['usage', ipc => new UsageIpcController(ipc, { summary: vi.fn(), agentThreadSummary: vi.fn(), activeContractorId: vi.fn() }), ['usage:summary', 'usage:agent-thread-summary']],
     ['bundles', ipc => new SullaBundleIpcController(ipc, { install: vi.fn(), publish: vi.fn() }, log), ['bundles-install-from-marketplace', 'bundles-publish', 'bundles-publish-bulk-from-dir']],
@@ -274,6 +277,75 @@ describe('IpcController delegation', () => {
     expect(bookmarks.list).not.toHaveBeenCalled();
     const appFrame = { url: 'app://index.html' };
     expect(await ipc.invoke('bookmarks:list', { sender: { mainFrame: appFrame }, senderFrame: appFrame })).toEqual([]);
+  });
+
+  // Story: Jonathon can reorder pinned start-page pills and is blocked from pinning folders over IPC so that bookmark ordering stays valid and app-only
+  // Asked: 2026-12-17 · Source: START-PAGE-PILLS-BRIEF.md / ACCEPTANCE-start-page-pills.md (A6, B1; decision eeb4a86c-1d71-4e65-9fb1-85dc7a05e7f2)
+  // Catches: bookmarks:reorder-pinned accepting non-arrays or untrusted frames, or bookmarks:create allowing folders to be pinned
+  it('bookmarks: validates reorder-pinned and rejects pinning folders over IPC', async() => {
+    const ipc = new FakeIpc();
+    const bookmarks = {
+      list:          vi.fn(async() => []),
+      create:        vi.fn(async(input: unknown) => input),
+      update:        vi.fn(async() => null),
+      remove:        vi.fn(async() => true),
+      move:          vi.fn(async() => undefined),
+      reorderPinned: vi.fn(async() => undefined),
+    };
+    new BookmarksIpcController(ipc, { bookmarks, configureArtifactSync: vi.fn(), listDockerLinks: vi.fn(), isAppWindow: () => true }).register();
+    const appFrame = { url: 'app://index.html' };
+    const appEvent = { sender: { mainFrame: appFrame }, senderFrame: appFrame };
+    const evilFrame = { url: 'https://evil.example' };
+    const evilEvent = { sender: { mainFrame: evilFrame }, senderFrame: evilFrame };
+
+    await expect(ipc.invoke('bookmarks:reorder-pinned', evilEvent, ['bm_1'])).rejects.toThrow('Only the Desktop application');
+    await expect(ipc.invoke('bookmarks:reorder-pinned', appEvent, 'not-an-array')).rejects.toThrow('Pinned bookmark ids must be an array.');
+    await ipc.invoke('bookmarks:reorder-pinned', appEvent, ['bm_2', 'bm_1']);
+    expect(bookmarks.reorderPinned).toHaveBeenCalledExactlyOnceWith(['bm_2', 'bm_1']);
+
+    await expect(ipc.invoke('bookmarks:create', appEvent, { kind: 'folder', title: 'Pinned Folder', pinned: true })).rejects.toThrow('Folders cannot be pinned');
+    await expect(ipc.invoke('bookmarks:create', appEvent, { kind: 'folder', title: 'Pinned Folder', pinnedPosition: 1 })).rejects.toThrow('Folders cannot be pinned');
+    expect(bookmarks.create).not.toHaveBeenCalled();
+  });
+
+  // Story: Jonathon can click a button in a Sulla Files HTML dashboard to open a chat prompt while untrusted frames are rejected
+  // Asked: 2026-12-17 · Source: START-PAGE-PILLS-BRIEF.md / ACCEPTANCE-start-page-pills.md (A9, B3; decision eeb4a86c-1d71-4e65-9fb1-85dc7a05e7f2)
+  // Catches: DashboardPromptBridgeIpc allowing untrusted callers or failing to forward gesture-authorized prompts to the owner window
+  it('dashboard prompt bridge: rejects untrusted frames and forwards gesture-authorized prompts to the owner window', async() => {
+    let now = 10_000;
+    const ipc = new FakeIpc();
+    const bridgeGuard = new DashboardPromptBridgeGuard(() => now, () => false);
+    const sendToOwner = vi.fn();
+    const owner = { isDestroyed: () => false, webContents: { isDestroyed: () => false, send: vi.fn() } } as any;
+    const listeners = new Map<string, (...args: any[]) => void>();
+    const appFrame = { url: 'app://./agent.html' };
+    const sender = {
+      mainFrame: appFrame,
+      on:        (event: string, listener: (...args: any[]) => void) => { listeners.set(event, listener); },
+      once:      vi.fn(),
+    } as any;
+
+    new DashboardPromptBridgeIpc(ipc, bridgeGuard, {
+      isAppWindow:        () => true,
+      resolveOwnerWindow: () => owner,
+      attachWebContents:  attach => attach(sender),
+      sendToOwner,
+    }).register();
+
+    const evilFrame = { url: 'https://evil.example' };
+    expect(await ipc.invoke('dashboard-action:send-prompt', { sender: { mainFrame: evilFrame }, senderFrame: evilFrame }, { action: 'send-prompt', prompt: 'hi' })).toEqual({ ok: false, reason: 'untrusted-sender' });
+
+    await ipc.invoke('dashboard-action:mark-ready', { sender, senderFrame: appFrame });
+    now += 50;
+    listeners.get('input-event')?.({}, { type: 'mouseUp' });
+    now += 20;
+
+    expect(await ipc.invoke('dashboard-action:send-prompt', { sender, senderFrame: appFrame }, { action: 'send-prompt', prompt: 'Summarize revenue', mode: 'prefill' })).toEqual({ ok: true });
+    expect(sendToOwner).toHaveBeenCalledExactlyOnceWith(owner, 'internal-tab-view:open-workspace-tab', {
+      mode:              'chat',
+      initialPrompt:     'Summarize revenue',
+      initialPromptMode: 'prefill',
+    });
   });
 
   it('message bus: subscriptions are per controller and sends are not echoed to the sender', async() => {

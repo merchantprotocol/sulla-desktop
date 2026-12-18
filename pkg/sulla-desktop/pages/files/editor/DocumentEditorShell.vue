@@ -57,7 +57,7 @@
           @revoke="revokeFilesApp"
           @stop-chat="stopFilesAppChat"
         />
-        <component :is="editorType.component" ref="area" v-model="content" :read-only="readOnly" :live="liveBinding" :file-name="fileName" :file-path="props.item.path" :save-state="saveState" :saved-source="editorType.id==='html'?savedContent:undefined" :preview-url="editorType.id==='html'?effectiveHtmlPreviewUrl:undefined" :sandbox-flags="editorType.id==='html'?htmlSandboxFlags:undefined" :on-frame-render="editorType.id==='html'?handleHtmlFrameRender:undefined" :peers="htmlPeers" :on-back="htmlBack" :on-rename="renameHtml" :on-history="htmlHistory" :on-share="openShare" :on-save="saveNow" :on-create-bookmark="createFileBookmark" :on-navigate="requestFileNavigation" :on-open-external="openExternal" :can-back="props.canBack" :can-forward="props.canForward" :on-navigate-history="navigateHistory" @update:model-value="queueSave" @insert-menu="openInsertMenu">
+        <component :is="editorType.component" ref="area" v-model="content" :read-only="readOnly" :live="liveBinding" :file-name="fileName" :file-path="props.item.path" :save-state="saveState" :saved-source="editorType.id==='html'?savedContent:undefined" :preview-url="editorType.id==='html'?effectiveHtmlPreviewUrl:undefined" :reload-key="editorType.id==='html'?htmlReloadSeq:undefined" :sandbox-flags="editorType.id==='html'?htmlSandboxFlags:undefined" :on-frame-render="editorType.id==='html'?handleHtmlFrameRender:undefined" :peers="htmlPeers" :on-back="htmlBack" :on-rename="renameHtml" :on-history="htmlHistory" :on-share="openShare" :on-save="saveNow" :on-create-bookmark="createFileBookmark" :on-navigate="requestFileNavigation" :on-open-external="openExternal" :can-back="props.canBack" :can-forward="props.canForward" :on-navigate-history="navigateHistory" @update:model-value="queueSave" @insert-menu="openInsertMenu">
           <template
             #download
           >
@@ -151,19 +151,19 @@ function openEditorContextMenu(event:MouseEvent){editorContextTarget.value=(even
 function runEditorCommand(command:'copy'|'paste'|'selectAll'){editorContextMenu.value=null;editorContextTarget.value?.focus();if(command==='paste'){void navigator.clipboard?.readText().then(value=>{editorContextTarget.value?.focus();document.execCommand('insertText',false,value)}).catch(()=>{});return}document.execCommand(command==='selectAll'?'selectAll':command);}
 async function createFileBookmark(){editorContextMenu.value=null;const url=SullaFileBookmarkLink.build({id:props.item.id,path:props.item.path,name:fileName.value});const existing=records.value.find(record=>SullaFileBookmarkLink.parse(record.url||'')?.fileId===props.item.id);if(existing){bookmarkNotice.value='Already bookmarked';}else{await addBookmark({url,title:title.value||fileName.value});bookmarkNotice.value='Bookmarked — Move';}clearTimeout(bookmarkNoticeTimer);bookmarkNoticeTimer=setTimeout(()=>bookmarkNotice.value='',5000);}
 function openBookmarksForMove(){const record=records.value.find(item=>SullaFileBookmarkLink.parse(item.url||'')?.fileId===props.item.id);if(record)window.dispatchEvent(new CustomEvent('sulla:bookmarks-reveal',{detail:{id:record.id}}));bookmarkNotice.value='';}
-const props=defineProps<{ dataSource:FilesDataSource; item:FilesItem; collectionId?:string; files?:FilesItem[]; canBack?:boolean; canForward?:boolean }>();
+const props=defineProps<{ dataSource:FilesDataSource; item:FilesItem; collectionId?:string; files?:FilesItem[]; canBack?:boolean; canForward?:boolean; reloadKey?:number }>();
 const emit=defineEmits<{ back:[]; saved:[item:FilesItem]; navigate:[href:string]; openExternal:[href:string]; navigateHistory:[direction:'back'|'forward'] }>();
 // Yjs objects must never be wrapped in Vue proxies.
 const liveBinding=shallowRef<EditorCollaboration|null>(null);
 const liveEditingBlocked=ref(false);
 const recoveryDrafts=shallowRef<readonly string[]>([]);
 const liveState=ref<'live'|'syncing'|'offline'|null>(null),peers=ref<{id:string;name:string;kind:string}[]>([]);
-let live:LiveDocument|undefined;let loadGeneration=0;
+let live:LiveDocument|undefined;let loadGeneration=0;let refreshGeneration=0;
 const area=ref<{revealProperties?:()=>void;insertBlock?:(text:string)=>void;addProperty?:()=>void}|null>(null);
 const titleInput=ref<HTMLInputElement>(),editingTitle=ref(false),titleDraft=ref(''),renameError=ref(''),renaming=ref(false);
 const insertMenu=ref<HTMLElement>(),moreMenu=ref<HTMLElement>(),moreOpen=ref(false),menuPoint=ref({x:0,y:0}),collection=ref<FilesSnapshot['collection']>();
 const shareTarget=ref<InstanceType<typeof ShareSheet>['$props']['target']|null>(null),shareError=ref('');
-const loading=ref(true), loadError=ref(''), content=ref(''), savedContent=ref(''), previewUrl=ref('');let previewToken=''; const baseVersionId=ref(''), saveState=ref<'saved'|'saving'|'merged'|'conflict'|'error'>('saved'), saveError=ref(''), conflict=ref<{currentVersionId:string}|null>(null), slashOpen=ref(false), drawer=ref<'history'|'links'|null>(null), drawerLoading=ref(false), versions=ref<FilesVersion[]>([]), detail=ref<FilesDetail|null>(null); let timer:ReturnType<typeof setTimeout>|undefined;
+const loading=ref(true), loadError=ref(''), content=ref(''), savedContent=ref(''), previewUrl=ref(''), htmlReloadSeq=ref(0);let previewToken=''; const baseVersionId=ref(''), saveState=ref<'saved'|'saving'|'merged'|'conflict'|'error'>('saved'), saveError=ref(''), conflict=ref<{currentVersionId:string}|null>(null), slashOpen=ref(false), drawer=ref<'history'|'links'|null>(null), drawerLoading=ref(false), versions=ref<FilesVersion[]>([]), detail=ref<FilesDetail|null>(null); let timer:ReturnType<typeof setTimeout>|undefined;
 const filesAppIpc=new FilesAppIpcClient();
 const filesAppNavigator=new FilesAppPageNavigator();
 const filesAppInspect=shallowRef<FilesAppInspectResult|null>(null);
@@ -282,9 +282,27 @@ function revokeRegularHtmlPreview():void{
 async function openRegularHtmlPreview(fileId:string,generation:number):Promise<void>{
   if(!props.dataSource.openHtmlPreview)return;
   const collectionId=props.collectionId||(await loadCollection()).id;
+  if(generation!==loadGeneration||props.item.id!==fileId||filesAppSession.value)return;
   const grant=await props.dataSource.openHtmlPreview(collectionId,fileId);
-  if(generation===loadGeneration){previewToken=grant.token;previewUrl.value=grant.url}
-  else void props.dataSource.revokeHtmlPreview?.(grant.token);
+  if(generation===loadGeneration&&props.item.id===fileId&&!filesAppSession.value){
+    const previousToken=previewToken;
+    previewToken=grant.token;
+    previewUrl.value=grant.url;
+    if(previousToken&&previousToken!==grant.token){
+      void props.dataSource.revokeHtmlPreview?.(previousToken);
+    }
+  }else{
+    void props.dataSource.revokeHtmlPreview?.(grant.token);
+  }
+}
+async function recoverAfterFilesAppLoss(fileId:string,generation:number):Promise<void>{
+  if(!filesAppIpc.isAvailable())return;
+  const inspected=await filesAppIpc.inspect(fileId);
+  if(generation!==loadGeneration||props.item.id!==fileId||filesAppSession.value)return;
+  if(inspected.ok)filesAppInspect.value=inspected.data;
+  if(!previewUrl.value&&editorType.value.id==='html'){
+    await openRegularHtmlPreview(fileId,generation).catch(()=>{});
+  }
 }
 async function openGrantedFilesAppSession(fileId:string,generation:number,previousSessionId?:string):Promise<boolean>{
   const sessionResult=await filesAppIpc.openSession({fileId,...(previousSessionId?{previousSessionId}:{})});
@@ -310,9 +328,10 @@ async function rotateFilesAppSession():Promise<void>{
   const generation=loadGeneration;
   const appGen=++filesAppGeneration;
   filesAppRotating=true;
+  let failed=false;
   try{
     const sessionResult=await filesAppIpc.openSession({fileId,previousSessionId});
-    if(generation!==loadGeneration||appGen!==filesAppGeneration){
+    if(generation!==loadGeneration||appGen!==filesAppGeneration||props.item.id!==fileId||filesAppSession.value?.sessionId!==previousSessionId){
       if(sessionResult.ok)void filesAppIpc.closeSession({sessionId:sessionResult.data.sessionId});
       return;
     }
@@ -322,11 +341,16 @@ async function rotateFilesAppSession():Promise<void>{
       filesAppSession.value={...sessionResult.data,previewUrl:nextPreviewUrl};
     }else{
       filesAppError.value=sessionResult.error;
-      await filesAppBridge.detach({closeRemoteSession:false});
       filesAppSession.value=null;
+      filesAppChatBusy.value=false;
+      failed=true;
+      await filesAppBridge.detach({closeRemoteSession:false});
     }
   }finally{
     if(appGen===filesAppGeneration)filesAppRotating=false;
+  }
+  if(failed&&generation===loadGeneration&&props.item.id===fileId){
+    await recoverAfterFilesAppLoss(fileId,generation);
   }
 }
 function handleHtmlFrameRender(state:{frame:HTMLIFrameElement;useSavedUrl:boolean;previewUrl:string}):void{
@@ -345,15 +369,7 @@ function handleHtmlFrameRender(state:{frame:HTMLIFrameElement;useSavedUrl:boolea
 async function handleFilesAppRevoked(_event:FilesAppSessionRevokedEvent):Promise<void>{
   filesAppSession.value=null;
   filesAppChatBusy.value=false;
-  if(!filesAppIpc.isAvailable())return;
-  const generation=loadGeneration;
-  const fileId=props.item.id;
-  const inspected=await filesAppIpc.inspect(fileId);
-  if(generation!==loadGeneration)return;
-  if(inspected.ok)filesAppInspect.value=inspected.data;
-  if(!previewUrl.value&&editorType.value.id==='html'){
-    await openRegularHtmlPreview(fileId,generation).catch(()=>{});
-  }
+  await recoverAfterFilesAppLoss(props.item.id,loadGeneration);
 }
 async function allowFilesApp():Promise<void>{
   const inspected=filesAppInspect.value;
@@ -423,7 +439,7 @@ async function revokeFilesApp():Promise<void>{
 async function stopFilesAppChat():Promise<void>{
   await filesAppBridge.stopActiveChats();
 }
-async function load(versionId?:string){const generation=++loadGeneration;const fileId=props.item.id;const adoptedSession=!versionId&&editorType.value.id==='html'&&filesAppSession.value&&pendingNavigatedSessionId===filesAppSession.value.sessionId&&filesAppSession.value.resolvedFileId===fileId?filesAppSession.value:null;pendingNavigatedSessionId=null;const previous=live;live=undefined;liveBinding.value=null;liveState.value=null;peers.value=[];recoveryDrafts.value=[];liveEditingBlocked.value=false;await previous?.close();if(!adoptedSession){await teardownFilesApp(true);filesAppInspect.value=null;}filesAppError.value='';revokeRegularHtmlPreview();loading.value=true;loadError.value='';clearTimeout(timer);pendingSave=false;try{const metadata=await props.dataSource.detail(fileId);if(generation!==loadGeneration)return;const loadedVersion=versionId||metadata.version?.id||props.item.currentVersionId;const preview=await props.dataSource.preview(fileId,loadedVersion);if(generation!==loadGeneration)return;content.value=new TextDecoder().decode(preview.data);savedContent.value=content.value;baseVersionId.value=loadedVersion;detail.value=metadata;saveState.value='saved';conflict.value=null;
+async function load(versionId?:string){const generation=++loadGeneration;++refreshGeneration;const fileId=props.item.id;const adoptedSession=!versionId&&editorType.value.id==='html'&&filesAppSession.value&&pendingNavigatedSessionId===filesAppSession.value.sessionId&&filesAppSession.value.resolvedFileId===fileId?filesAppSession.value:null;pendingNavigatedSessionId=null;const previous=live;live=undefined;liveBinding.value=null;liveState.value=null;peers.value=[];recoveryDrafts.value=[];liveEditingBlocked.value=false;await previous?.close();if(!adoptedSession){await teardownFilesApp(true);filesAppInspect.value=null;}filesAppError.value='';revokeRegularHtmlPreview();loading.value=true;loadError.value='';clearTimeout(timer);pendingSave=false;try{const metadata=await props.dataSource.detail(fileId);if(generation!==loadGeneration)return;const loadedVersion=versionId||metadata.version?.id||props.item.currentVersionId;const preview=await props.dataSource.preview(fileId,loadedVersion);if(generation!==loadGeneration)return;content.value=new TextDecoder().decode(preview.data);savedContent.value=content.value;baseVersionId.value=loadedVersion;detail.value=metadata;saveState.value='saved';conflict.value=null;
 if(!versionId&&editorType.value.id==='html'){
   let openedFilesApp=false;
   if(filesAppIpc.isAvailable()){
@@ -451,8 +467,105 @@ if(!versionId&&editorType.value.id==='html'){
     await openRegularHtmlPreview(fileId,generation);
   }
 }
-if(!versionId&&props.dataSource.openLive){const session=new LiveDocument(props.dataSource,fileId,value=>{if(generation===loadGeneration)content.value=value;},value=>{if(generation===loadGeneration)liveState.value=value;},value=>{if(generation===loadGeneration)peers.value=value;},undefined,drafts=>{if(generation===loadGeneration)recoveryDrafts.value=drafts;},blocked=>{if(generation===loadGeneration)liveEditingBlocked.value=blocked;});live=session;try{await session.start();if(generation===loadGeneration&&live===session)liveBinding.value=markRaw({ytext:session.ytext,undoManager:session.undoManager});}catch{await session.close();if(live===session){live=undefined;liveBinding.value=null;liveState.value=null;liveEditingBlocked.value=false;}}}
+if(!versionId&&props.dataSource.openLive){const session=new LiveDocument(props.dataSource,fileId,value=>{if(generation===loadGeneration){const wasClean=content.value===savedContent.value;content.value=value;if(wasClean&&(liveState.value==='live'||!liveBinding.value))savedContent.value=value;}},value=>{if(generation===loadGeneration){liveState.value=value;if(value==='live'&&!saving&&!conflict.value)savedContent.value=content.value;}},value=>{if(generation===loadGeneration)peers.value=value;},undefined,drafts=>{if(generation===loadGeneration)recoveryDrafts.value=drafts;},blocked=>{if(generation===loadGeneration)liveEditingBlocked.value=blocked;});live=session;try{await session.start();if(generation===loadGeneration&&live===session)liveBinding.value=markRaw({ytext:session.ytext,undoManager:session.undoManager});}catch{await session.close();if(live===session){live=undefined;liveBinding.value=null;liveState.value=null;liveEditingBlocked.value=false;}}}
 }catch(cause){loadError.value=cause instanceof Error?cause.message:String(cause)}finally{if(generation===loadGeneration)loading.value=false}}
+async function refreshInPlace(){
+  if(loadError.value){await load();return}
+  if(loading.value||saving||conflict.value||saveState.value==='saving'||content.value!==savedContent.value)return;
+  const generation=loadGeneration;
+  const refreshGen=++refreshGeneration;
+  const fileId=props.item.id;
+  const isStaleOrDirty=()=>generation!==loadGeneration||refreshGen!==refreshGeneration||props.item.id!==fileId||saving||Boolean(conflict.value)||saveState.value==='saving'||content.value!==savedContent.value;
+  try{
+    const metadata=await props.dataSource.detail(fileId);
+    if(isStaleOrDirty())return;
+    const latestVersion=metadata.version?.id||props.item.currentVersionId;
+    const preview=await props.dataSource.preview(fileId,latestVersion);
+    if(isStaleOrDirty())return;
+    let nextGrant:{token:string;url:string}|null=null;
+    let nextFilesAppSession:FilesAppSessionInfo|null=null;
+    let filesAppRotationFailed=false;
+    let filesAppRotationFailureError='';
+    const usingFilesApp=editorType.value.id==='html'&&Boolean(filesAppSession.value);
+    const filesAppRotationAlreadyInFlight=usingFilesApp&&filesAppRotating;
+    if(usingFilesApp){
+      const currentSession=filesAppSession.value;
+      if(currentSession&&!filesAppRotationAlreadyInFlight&&filesAppIpc.isAvailable()){
+        const previousSessionId=currentSession.sessionId;
+        const { suffix }=filesAppNavigator.splitPageAndSuffix(currentSession.previewUrl);
+        const appGen=++filesAppGeneration;
+        filesAppRotating=true;
+        try{
+          const sessionResult=await filesAppIpc.openSession({fileId,previousSessionId});
+          if(isStaleOrDirty()||appGen!==filesAppGeneration||filesAppSession.value?.sessionId!==previousSessionId){
+            if(sessionResult.ok)void filesAppIpc.closeSession({sessionId:sessionResult.data.sessionId});
+            return;
+          }
+          if(sessionResult.ok){
+            const nextPreviewUrl=filesAppNavigator.withPreservedQueryHash(sessionResult.data,suffix);
+            nextFilesAppSession={...sessionResult.data,previewUrl:nextPreviewUrl};
+          }else{
+            filesAppRotationFailed=true;
+            filesAppRotationFailureError=sessionResult.error;
+          }
+        }finally{
+          if(appGen===filesAppGeneration)filesAppRotating=false;
+        }
+      }
+    }else if(editorType.value.id==='html'&&props.dataSource.openHtmlPreview){
+      try{
+        const collectionId=props.collectionId||(await loadCollection()).id;
+        if(isStaleOrDirty()||Boolean(filesAppSession.value))return;
+        const grant=await props.dataSource.openHtmlPreview(collectionId,fileId);
+        if(isStaleOrDirty()||Boolean(filesAppSession.value)){
+          void props.dataSource.revokeHtmlPreview?.(grant.token);
+          return;
+        }
+        nextGrant=grant;
+      }catch{
+        if(isStaleOrDirty()||Boolean(filesAppSession.value))return;
+      }
+    }
+    const nextContent=new TextDecoder().decode(preview.data);
+    const prevContent=content.value;
+    const prevSaved=savedContent.value;
+    const prevUrl=effectiveHtmlPreviewUrl.value;
+    detail.value=metadata;
+    baseVersionId.value=latestVersion;
+    if(!live){
+      content.value=nextContent;
+      savedContent.value=nextContent;
+      saveState.value='saved';
+    }else if(liveState.value!=='offline'&&content.value===savedContent.value){
+      content.value=nextContent;
+      savedContent.value=nextContent;
+    }
+    if(nextFilesAppSession){
+      filesAppError.value='';
+      filesAppSession.value=nextFilesAppSession;
+    }else if(filesAppRotationFailed){
+      filesAppError.value=filesAppRotationFailureError;
+      filesAppSession.value=null;
+      filesAppChatBusy.value=false;
+      await filesAppBridge.detach({closeRemoteSession:false});
+      if(generation!==loadGeneration||props.item.id!==fileId)return;
+      await recoverAfterFilesAppLoss(fileId,generation);
+      return;
+    }else if(nextGrant){
+      const previousToken=previewToken;
+      previewToken=nextGrant.token;
+      previewUrl.value=nextGrant.url;
+      if(previousToken&&previousToken!==nextGrant.token){
+        void props.dataSource.revokeHtmlPreview?.(previousToken);
+      }
+    }
+    const contentChanged=content.value!==prevContent||savedContent.value!==prevSaved;
+    const urlChanged=effectiveHtmlPreviewUrl.value!==prevUrl;
+    if(editorType.value.id==='html'&&!contentChanged&&!urlChanged&&!filesAppRotationAlreadyInFlight&&!filesAppRotating){
+      htmlReloadSeq.value+=1;
+    }
+  }catch{}
+}
 function queueSave(){if(readOnly.value)return;if(live){live.edit(content.value);return;}saveState.value='saving';conflict.value=null;saveError.value='';clearTimeout(timer);timer=setTimeout(saveNow,850)}
 // Single-range diff: enough to tell whether two edits touch the same span.
 function rangeDiff(from:string,to:string){let start=0;while(start<from.length&&start<to.length&&from[start]===to[start])start++;let end=0;while(end<from.length-start&&end<to.length-start&&from[from.length-1-end]===to[to.length-1-end])end++;return{from:start,to:from.length-end,insert:to.slice(start,to.length-end)}}
@@ -464,7 +577,7 @@ async function reloadLatest(){const versionId=conflict.value?.currentVersionId||
 async function keepMine(){if(conflict.value?.currentVersionId)baseVersionId.value=conflict.value.currentVersionId;conflict.value=null;await saveNow()}
 function insertMarkdown(value:string){area.value?.insertBlock?.(value);slashOpen.value=false}
 async function toggleDrawer(value:'history'|'links'){drawer.value=drawer.value===value?null:value;if(!drawer.value)return;drawerLoading.value=true;try{if(value==='history')versions.value=await props.dataSource.history(props.item.id,baseVersionId.value);else detail.value=await props.dataSource.detail(props.item.id)}finally{drawerLoading.value=false}}
-watch(()=>props.item.id,()=>{cancelTitle();closeMenus();renameError.value='';shareError.value='';shareTarget.value=null;drawer.value=null;void load();void loadCollection().catch(()=>{})});onMounted(()=>{void load();void loadCollection().catch(()=>{});document.addEventListener('pointerdown',outsideClick)});onBeforeUnmount(()=>{document.removeEventListener('pointerdown',outsideClick);++loadGeneration;liveBinding.value=null;void live?.close();void teardownFilesApp(true);revokeRegularHtmlPreview();clearTimeout(bookmarkNoticeTimer);clearTimeout(timer);if(saveState.value==='saving'&&!readOnly.value)void saveNow()});
+watch(()=>props.item.id,()=>{cancelTitle();closeMenus();renameError.value='';shareError.value='';shareTarget.value=null;drawer.value=null;void load();void loadCollection().catch(()=>{})});watch(()=>props.reloadKey,(next,prev)=>{if(next===undefined||next===prev)return;void refreshInPlace()});onMounted(()=>{void load();void loadCollection().catch(()=>{});document.addEventListener('pointerdown',outsideClick)});onBeforeUnmount(()=>{document.removeEventListener('pointerdown',outsideClick);++loadGeneration;++refreshGeneration;liveBinding.value=null;void live?.close();void teardownFilesApp(true);revokeRegularHtmlPreview();clearTimeout(bookmarkNoticeTimer);clearTimeout(timer);if(saveState.value==='saving'&&!readOnly.value)void saveNow()});
 </script>
 <style scoped>
 .download-error{color:var(--editor-text);font-size:12px;max-width:24em;overflow-wrap:anywhere}

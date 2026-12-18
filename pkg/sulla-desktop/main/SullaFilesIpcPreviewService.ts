@@ -76,6 +76,11 @@ export class SullaFilesIpcPreviewService {
     return undefined;
   }
 
+  private buildPreviewCsp(token:string):string {
+    const origin = `sulla-files-preview://${ token }`;
+    return `default-src 'none'; script-src 'unsafe-inline' ${ origin }; style-src 'unsafe-inline' ${ origin }; img-src ${ origin } data: blob:; font-src ${ origin } data:; connect-src ${ origin }; media-src ${ origin } blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors app: file:;`;
+  }
+
   private async serve(request:Request, injectNavigationBridge:boolean):Promise<Response> {
     const noStore = { 'cache-control':'no-store', 'x-content-type-options':'nosniff' };
     if (request.method !== 'GET') return new Response(null, { status:404, headers:noStore });
@@ -104,8 +109,13 @@ export class SullaFilesIpcPreviewService {
     if (!upstream.ok) { await upstream.body?.cancel(); return new Response(null, { status:404, headers:noStore }) }
     const headers = new Headers(noStore);
     headers.set('content-type', result.mime);
+    if (!binding.filesApp) headers.set('access-control-allow-origin', '*');
     if (result.attachment) headers.set('content-disposition', 'attachment');
-    if (binding.filesApp) headers.set('content-security-policy', this.shim.buildCspHeader(token));
+    if (binding.filesApp) {
+      headers.set('content-security-policy', this.shim.buildCspHeader(token));
+    } else if (injectNavigationBridge) {
+      headers.set('content-security-policy', this.buildPreviewCsp(token));
+    }
     let body = upstream.body;
     if (binding.filesApp && appSession) {
       if (targetPath === documentPath && /\.html?$/i.test(targetPath) && body) {
