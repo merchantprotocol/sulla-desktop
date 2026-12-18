@@ -409,7 +409,7 @@ describe('HostChromeGestureIsolator & SullaHtmlBuilder preview bridge', () => {
     mountedWrappers.push(wrapper);
 
     const iframe = wrapper.element.querySelector('iframe')!;
-    const toastEl = wrapper.element.querySelector<HTMLElement>('#toast')!;
+    const toastEl = wrapper.element.querySelector('#toast') as HTMLElement;
     const resetToast = () => {
       toastEl.classList.remove('on');
       toastEl.innerHTML = '';
