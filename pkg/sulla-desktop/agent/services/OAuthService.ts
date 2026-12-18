@@ -163,8 +163,9 @@ export class OAuthService {
     const provider = getOAuthProvider(providerId);
     if (!provider) throw new Error(`${ LOG_PREFIX } Unknown OAuth provider: ${ providerId }`);
     const cfg = provider.config;
-    let effectiveClientId = cfg.builtInClientId || clientId;
-    if (custody.kind === 'vault' && !effectiveClientId) {
+    const requiresFreshDynamicRegistration = Boolean(cfg.registrationEndpoint && !cfg.fixedCallbackPort);
+    let effectiveClientId = requiresFreshDynamicRegistration ? '' : (cfg.builtInClientId || clientId);
+    if (custody.kind === 'vault' && !effectiveClientId && !requiresFreshDynamicRegistration) {
       const metadata = await getIntegrationService().getMetadataValues(integrationId, accountId);
       const values = Object.fromEntries(metadata.map(value => [value.property, value.value]));
       effectiveClientId = values.oauth_client_id || values.client_id || '';
@@ -179,7 +180,7 @@ export class OAuthService {
       providerId,
       config: cfg,
       buildAuthorizeUrl: async({ redirectUri, state, codeChallenge }) => {
-        if (!effectiveClientId && cfg.registrationEndpoint) {
+        if ((requiresFreshDynamicRegistration || !effectiveClientId) && cfg.registrationEndpoint) {
           const registration = await this.registerDynamicClient(custody, cfg, redirectUri, integrationId, accountId);
           effectiveClientId = registration.clientId;
           if (custody.kind !== 'vault') {
@@ -687,40 +688,77 @@ export class OAuthService {
     const custody = this.custodyResolver.resolve();
     if (custody.kind === 'vault') {
       const metadata = await custody.getMetadata(integrationId, accountId);
-      const provider = getOAuthProvider(metadata?.providerId || '');
+      let providerId = metadata?.providerId || '';
+      if (!providerId || !getOAuthProvider(providerId)) {
+        const { integrations } = await import('../integrations/catalog');
+        const catalogProvider = integrations[integrationId]?.oauthProviderId;
+        if (catalogProvider && getOAuthProvider(catalogProvider)) providerId = catalogProvider;
+      }
+      const provider = getOAuthProvider(providerId);
       if (!provider?.config.revokeUrl) throw new Error(`${ LOG_PREFIX } OAuth provider does not expose a revoke endpoint`);
+      const body: Record<string, string> = {};
+      if (provider.config.clientAuthMethod === 'none' && metadata?.clientId) {
+        body.client_id = metadata.clientId;
+      }
       const context = await configuredVaultBrokerProvider.issueLocalBrokerContext({
         agentId:         'oauth-revoke',
         podId:           'desktop-main',
         credentialScope: { integration_id: integrationId, account_id: accountId },
       });
       const broker = configuredVaultBrokerProvider.requireConfiguredCredentialBroker();
-      await broker.execute(broker.requestFor(context, {
-        operation:  'oauth.revoke',
-        ref:        { integrationId, accountId },
-        url:        provider.config.revokeUrl,
-        method:     'POST',
-        headers:    { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' },
-        body:       {},
-        injections: [{ field: 'access_token', target: 'form', name: 'token', scheme: 'raw' }],
-      }));
+      try {
+        await broker.execute(broker.requestFor(context, {
+          operation:  'oauth.revoke',
+          ref:        { integrationId, accountId },
+          url:        provider.config.revokeUrl,
+          method:     'POST',
+          headers:    { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' },
+          body,
+          injections: [{ field: 'access_token', target: 'form', name: 'token', scheme: 'raw' }],
+        }));
+      } catch (err) {
+        const errCode = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code || '') : '';
+        const errStatus = err && typeof err === 'object' && 'status' in err ? Number((err as { status?: unknown }).status) : 0;
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const alreadyCleared = errCode === 'credential_field_missing' || (errStatus === 404 && /credential field is unavailable/i.test(errMsg));
+        if (!alreadyCleared) throw err;
+      }
       await custody.remove(integrationId, accountId);
       this.clearRefreshTimer(integrationId, accountId);
+      try {
+        await provider.onTokensRevoked({
+          integrationId,
+          accountId,
+          providerId,
+        });
+      } catch (err) {
+        console.warn(`${ LOG_PREFIX } provider onTokensRevoked failed (non-fatal):`, err);
+      }
       return;
     }
     const stored = await custody.getRawTokens(integrationId, accountId);
     if (!stored) return;
 
     const metadata = await custody.getMetadata(integrationId, accountId);
-    const provider = getOAuthProvider(metadata?.providerId || '');
+    let providerId = metadata?.providerId || '';
+    if (!providerId || !getOAuthProvider(providerId)) {
+      const { integrations } = await import('../integrations/catalog');
+      const catalogProvider = integrations[integrationId]?.oauthProviderId;
+      if (catalogProvider && getOAuthProvider(catalogProvider)) providerId = catalogProvider;
+    }
+    const provider = getOAuthProvider(providerId);
     const revokeUrl = provider?.config.revokeUrl;
 
     if (revokeUrl && stored.access_token) {
       try {
+        const revokeBody: Record<string, string> = { token: stored.access_token };
+        if (provider?.config.clientAuthMethod === 'none' && metadata?.clientId) {
+          revokeBody.client_id = metadata.clientId;
+        }
         await fetch(revokeUrl, {
           method:  'POST',
           headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body:    new URLSearchParams({ token: stored.access_token }).toString(),
+          body:    new URLSearchParams(revokeBody).toString(),
         });
         console.log(`${ LOG_PREFIX } Token revoked at provider for ${ integrationId }/${ accountId }`);
       } catch (err) {
@@ -744,7 +782,7 @@ export class OAuthService {
       await provider?.onTokensRevoked({
         integrationId,
         accountId,
-        providerId: metadata?.providerId || '',
+        providerId,
       });
     } catch (err) {
       console.warn(`${ LOG_PREFIX } provider onTokensRevoked failed (non-fatal):`, err);
