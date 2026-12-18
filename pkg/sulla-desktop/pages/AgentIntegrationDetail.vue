@@ -400,8 +400,8 @@
                     </p>
                   </div>
                   <button
-                    :disabled="isLoading"
-                    class="w-full rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[var(--text-on-accent)] transition-colors hover:bg-[var(--accent-hover)] flex items-center justify-center"
+                    :disabled="isLoading || accountBusy"
+                    class="w-full rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[var(--text-on-accent)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50 flex items-center justify-center"
                     @click="handleOAuthConnect()"
                   >
                     <svg
@@ -727,10 +727,19 @@
                       </div>
                     </div>
                     <button
-                      v-if="account.account_id !== activeAccountId"
+                      v-if="supportsOAuthReconnect && !account.connected"
                       type="button"
-                      :disabled="accountBusy"
-                      class="rounded-md border border-[var(--border-subtle)] px-2.5 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+                      :disabled="accountBusy || isLoading"
+                      class="rounded-md border border-[var(--accent)] px-2.5 py-1 text-xs text-[var(--accent)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-50"
+                      @click="handleOAuthConnect({ accountId: account.account_id, label: account.label || account.account_id })"
+                    >
+                      Reconnect
+                    </button>
+                    <button
+                      v-if="account.account_id !== activeAccountId && (!isOAuthIntegration || account.connected)"
+                      type="button"
+                      :disabled="accountBusy || isLoading"
+                      class="rounded-md border border-[var(--border-subtle)] px-2.5 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-50"
                       @click="setAccountActive(account.account_id)"
                     >
                       Make active
@@ -738,7 +747,7 @@
                     <button
                       v-if="supportsOAuthRevoke && account.connected"
                       type="button"
-                      :disabled="accountBusy"
+                      :disabled="accountBusy || isLoading"
                       class="rounded-md border border-[var(--status-error)] px-2.5 py-1 text-xs text-[var(--status-error)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-50"
                       @click="disconnectOAuthAccount(account.account_id)"
                     >
@@ -746,8 +755,8 @@
                     </button>
                     <button
                       type="button"
-                      :disabled="accountBusy"
-                      class="rounded-md border border-[var(--border-subtle)] px-2.5 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+                      :disabled="accountBusy || isLoading"
+                      class="rounded-md border border-[var(--border-subtle)] px-2.5 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-50"
                       @click="openSecureVault(account.account_id)"
                     >
                       Edit or remove
@@ -1094,6 +1103,8 @@ import YouTubePlayer from '@pkg/components/YouTubePlayer.vue';
 import { useTheme } from '@pkg/composables/useTheme';
 import { formatFuzzyTime } from '@pkg/utils/dateFormat';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
+import { OAuthAccountTargetResolver } from '@pkg/utils/OAuthAccountTargetResolver';
+import { usesContainerVaultAuthority } from '@pkg/vault-broker';
 
 const pageProps = defineProps<{
   /** When provided, use this instead of route.params.id */
@@ -1168,6 +1179,17 @@ const visibleProperties = computed(() => integration.value?.properties?.filter(p
 const connectedAccounts = computed(() => accounts.value.filter(a => a.connected));
 
 const REVOCABLE_OAUTH_PROVIDER_IDS = new Set(['birch', 'google', 'cloudflare', 'grok', 'intuit']);
+const oauthTargetResolver = new OAuthAccountTargetResolver();
+const isOAuthIntegration = computed(() => {
+  const current = integration.value;
+  return Boolean(current && (current.authType === 'oauth' || current.oauth));
+});
+const supportsOAuthReconnect = computed(() => {
+  const current = integration.value;
+  if (!current) return false;
+  if (current.id === 'claude-code' || current.sullaManagedOAuth) return false;
+  return (current.authType === 'oauth' || Boolean(current.oauth)) && Boolean(current.oauthProviderId);
+});
 const supportsOAuthRevoke = computed(() => {
   const current = integration.value;
   if (!current) return false;
@@ -1445,6 +1467,11 @@ const openSecureVault = async(accountId?: string) => {
 /** Set a specific account as the active one */
 const setAccountActive = async(accountId: string) => {
   if (!integration.value) return;
+  const targetAccount = accounts.value.find(account => account.account_id === accountId);
+  if (isOAuthIntegration.value && !targetAccount?.connected) {
+    accountError.value = 'Reconnect this account before making it active.';
+    return;
+  }
   accountBusy.value = true;
   accountError.value = '';
   try {
@@ -1627,81 +1654,23 @@ const validateForm = (): boolean => {
   return isValid;
 };
 
-const OAUTH_ACCOUNT_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
-const MULTI_ORG_OAUTH_INTEGRATION_IDS = new Set(['birch']);
-
-const resolveOAuthTargetAccount = (
-  integrationId: string,
-  integrationName: string,
-  rawLabel: string,
-  existingAccounts: IntegrationAccount[],
-): { accountId: string; label: string } => {
-  const existingById = new Map(existingAccounts.map(account => [account.account_id.toLowerCase(), account]));
-  const trimmedLabel = rawLabel.trim().slice(0, 120);
-  const safePrefix = integrationId
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, '-')
-    .replace(/^[^a-z0-9]+/, '')
-    .replace(/-+$/, '')
-    .slice(0, 118) || 'oauth';
-
-  const deduplicate = (base: string): string => {
-    const normalizedBase = OAUTH_ACCOUNT_ID_PATTERN.test(base) ? base.slice(0, 128) : safePrefix;
-    if (!existingById.has(normalizedBase.toLowerCase())) return normalizedBase;
-    const stem = normalizedBase.slice(0, 118);
-    let suffix = 2;
-    while (existingById.has(`${ stem }-${ suffix }`.toLowerCase())) {
-      suffix += 1;
-    }
-    return `${ stem }-${ suffix }`;
-  };
-
-  if (trimmedLabel) {
-    const slug = trimmedLabel
-      .toLowerCase()
-      .replace(/[^a-z0-9._-]+/g, '-')
-      .replace(/^[^a-z0-9]+/, '')
-      .replace(/-+$/, '')
-      .slice(0, 120);
-    const candidateId = slug && OAUTH_ACCOUNT_ID_PATTERN.test(slug) ? slug : safePrefix;
-    const existingMatch = existingById.get(candidateId.toLowerCase());
-    return {
-      accountId: existingMatch && !existingMatch.connected ? existingMatch.account_id : deduplicate(candidateId),
-      label:     trimmedLabel,
-    };
-  }
-
-  const oauthAccount = existingById.get('oauth');
-  if (!oauthAccount || !oauthAccount.connected || !MULTI_ORG_OAUTH_INTEGRATION_IDS.has(integrationId)) {
-    return {
-      accountId: 'oauth',
-      label:     oauthAccount?.label || `${ integrationName } OAuth`,
-    };
-  }
-
-  let suffix = 2;
-  while (existingById.has(`${ safePrefix }-${ suffix }`.toLowerCase())) {
-    suffix += 1;
-  }
-  return {
-    accountId: `${ safePrefix }-${ suffix }`,
-    label:     `${ integrationName } ${ suffix }`,
-  };
-};
-
-const handleOAuthConnect = async() => {
+const handleOAuthConnect = async(target?: { accountId: string; label?: string }) => {
   if (!integration.value) return;
+
+  const isRowReconnect = Boolean(target?.accountId);
 
   errors.value = {};
   oauthError.value = '';
   oauthSuccess.value = '';
+  accountError.value = '';
 
-  const { accountId: targetAccountId, label: targetLabel } = resolveOAuthTargetAccount(
-    integration.value.id,
-    integration.value.name,
-    oauthAccountLabel.value,
-    accounts.value,
-  );
+  const { accountId: targetAccountId, label: targetLabel } = oauthTargetResolver.resolve({
+    integrationId:     integration.value.id,
+    integrationName:   integration.value.name,
+    explicitAccountId: target?.accountId,
+    accountLabel:      isRowReconnect ? (target?.label ?? '') : oauthAccountLabel.value,
+    existingAccounts:  accounts.value,
+  });
 
   // Claude uses the dedicated setup-token IPC behind the shared presenter.
   if (integration.value.id === 'claude-code') {
@@ -1748,8 +1717,12 @@ const handleOAuthConnect = async() => {
 
   // Only check for client_id/client_secret when the integration is
   // authType 'oauth' (OAuth-only with user-supplied credentials like Google).
+  // When reconnecting an existing Vault account, client_id/client_secret live
+  // in Vault metadata and do not need to be re-entered in the form.
   let clientId = '';
   let clientSecret = '';
+  const targetingExistingVaultAccount = usesContainerVaultAuthority()
+    && accounts.value.some(account => account.account_id.toLowerCase() === targetAccountId.toLowerCase());
 
   if (integration.value.authType === 'oauth') {
     const props = integration.value.properties ?? [];
@@ -1760,8 +1733,10 @@ const handleOAuthConnect = async() => {
       clientId = formData.value['client_id'] || '';
       clientSecret = formData.value['client_secret'] || '';
 
-      if (!clientId || !clientSecret) {
-        oauthError.value = 'Client ID and Client Secret are required for OAuth connection.';
+      if ((!clientId || !clientSecret) && !targetingExistingVaultAccount) {
+        const message = 'Client ID and Client Secret are required for OAuth connection.';
+        oauthError.value = message;
+        if (isRowReconnect) accountError.value = message;
         return;
       }
     }
@@ -1769,29 +1744,29 @@ const handleOAuthConnect = async() => {
 
   isLoading.value = true;
   try {
-    await integrationService.prepareOAuthAccount(integration.value.id, targetAccountId, targetLabel);
-
     // Start the OAuth flow in the MAIN process — it opens the (possibly
     // embedded) auth window and waits for the callback. Must run in main:
     // embedded-window providers (Codex, Grok) construct a BrowserWindow, which
     // is undefined in the renderer ("BrowserWindow is not a constructor").
     const connected = await oauthConnection.start({
-      integrationId: integration.value.id,
+      integrationId:   integration.value.id,
       oauthProviderId: integration.value.oauthProviderId!,
       clientId,
       clientSecret,
-      accountId: targetAccountId,
-      extraScopes: integration.value.oauthScopes ? [...integration.value.oauthScopes] : undefined,
+      accountId:       targetAccountId,
+      accountLabel:    targetLabel,
+      extraScopes:     integration.value.oauthScopes ? [...integration.value.oauthScopes] : undefined,
     });
     if (!connected) {
       oauthError.value = oauthConnection.state.errorMessage;
+      if (isRowReconnect) accountError.value = oauthConnection.state.errorMessage;
       return;
     }
 
     // Set the OAuth account as active
     await integrationService.setActiveAccount(integration.value.id, targetAccountId);
 
-    oauthAccountLabel.value = '';
+    if (!isRowReconnect) oauthAccountLabel.value = '';
     await refreshAccounts();
     integration.value.connected = await integrationService.isAnyAccountConnected(integration.value.id);
     mergedIntegrations.value[integration.value.id].connected = integration.value.connected;
@@ -1800,7 +1775,9 @@ const handleOAuthConnect = async() => {
     oauthSuccess.value = `Connected ${ targetLabel }.`;
   } catch (error: any) {
     console.error('OAuth connection failed:', error);
-    oauthError.value = error?.message || 'OAuth authorization failed. Please try again.';
+    const message = error?.message || 'OAuth authorization failed. Please try again.';
+    oauthError.value = message;
+    if (isRowReconnect) accountError.value = message;
   } finally {
     isLoading.value = false;
   }

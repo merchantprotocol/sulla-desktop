@@ -69,7 +69,10 @@
               v-if="isEditing"
               class="editor-hero-badges"
             >
-              <span class="editor-badge editor-badge-connected">Connected</span>
+              <span
+                class="editor-badge"
+                :class="accountConnected ? 'editor-badge-connected' : 'editor-badge-disconnected'"
+              >{{ accountConnected ? 'Connected' : 'Disconnected' }}</span>
               <span class="editor-badge editor-badge-type">{{ integration.category }}</span>
             </div>
           </div>
@@ -102,7 +105,7 @@
                 y2="12"
               />
             </svg>
-            {{ isEditing ? 'Reconnect' : 'Sign in with' }} {{ integration.name }}
+            {{ oauthButtonLabel }}
           </button>
           <p
             v-if="oauthError"
@@ -583,10 +586,12 @@ import { ref, computed, onBeforeUnmount, onMounted, watch } from 'vue';
 import { integrations as baseCatalog } from '@pkg/agent/integrations/catalog';
 import type { Integration } from '@pkg/agent/integrations/types';
 import { getExtensionService } from '@pkg/agent/services/ExtensionService';
-import { getIntegrationService } from '@pkg/agent/services/IntegrationService';
+import { getIntegrationService, type IntegrationAccount } from '@pkg/agent/services/IntegrationService';
 import type { ClaudeReconnectRequiredEvent } from '@pkg/agent/languagemodels/credentials/ClaudeAuthFailureCoordinator';
 import { useOAuthConnection } from '@pkg/composables/useOAuthConnection';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
+import { OAuthAccountTargetResolver } from '@pkg/utils/OAuthAccountTargetResolver';
+import { usesContainerVaultAuthority } from '@pkg/vault-broker';
 
 const props = defineProps<{
   integrationId:    string;
@@ -603,7 +608,10 @@ const emit = defineEmits<{
 }>();
 
 const integrationService = getIntegrationService();
+const oauthTargetResolver = new OAuthAccountTargetResolver();
 const integration = ref<Integration | null>(null);
+const existingAccounts = ref<IntegrationAccount[]>([]);
+const accountConnected = ref(false);
 const oauthConnection = useOAuthConnection(
   () => integration.value?.id || props.integrationId,
   () => integration.value?.name || 'The provider',
@@ -612,6 +620,13 @@ const loading = ref(true);
 const saving = ref(false);
 
 const isEditing = computed(() => !!props.accountId);
+const oauthButtonLabel = computed(() => {
+  const providerName = integration.value?.name || props.integrationId;
+  if (!isEditing.value) return `Sign in with ${ providerName }`;
+  return accountConnected.value
+    ? `Reconnect ${ providerName }`
+    : `Connect ${ providerName }`;
+});
 
 // Form state
 const accountLabel = ref('');
@@ -643,6 +658,17 @@ const integrationIcon = computed(() => {
     return null;
   }
 });
+
+async function refreshAccountStatus() {
+  const accounts = await integrationService.getAccounts(props.integrationId);
+  existingAccounts.value = accounts;
+  if (props.accountId) {
+    const current = accounts.find(account => account.account_id === props.accountId);
+    accountConnected.value = Boolean(current?.connected);
+  } else {
+    accountConnected.value = false;
+  }
+}
 
 async function loadIntegration() {
   loading.value = true;
@@ -676,6 +702,10 @@ async function loadIntegration() {
           ],
         };
       }
+    }
+
+    if (integration.value) {
+      await refreshAccountStatus();
     }
 
     if (props.accountId && integration.value) {
@@ -830,10 +860,12 @@ async function handleSave() {
     if (!isEditing.value) {
       await integrationService.setConnectionStatus(props.integrationId, true, targetAccountId);
       const accounts = await integrationService.getAccounts(props.integrationId);
+      existingAccounts.value = accounts;
       if (accounts.length <= 1) {
         await integrationService.setActiveAccount(props.integrationId, targetAccountId);
       }
     }
+    await refreshAccountStatus();
     emit('saved', targetAccountId);
   } catch (err) {
     console.error('[AccountEditor] Save failed:', err);
@@ -855,6 +887,7 @@ async function handleOAuthConnect() {
         oauthError.value = oauthConnection.state.errorMessage;
         return;
       }
+      await refreshAccountStatus();
       emit('saved', 'oauth');
     } finally {
       saving.value = false;
@@ -863,10 +896,18 @@ async function handleOAuthConnect() {
   }
 
   try {
-    // Reconnecting refreshes the account being edited; a new sign-in uses the default one.
-    const targetAccountId = props.accountId || 'oauth';
+    await refreshAccountStatus();
+    const { accountId: targetAccountId, label: targetLabel } = oauthTargetResolver.resolve({
+      integrationId:     props.integrationId,
+      integrationName:   integration.value.name,
+      explicitAccountId: props.accountId,
+      accountLabel:      accountLabel.value,
+      existingAccounts:  existingAccounts.value,
+    });
     let clientId = '';
     let clientSecret = '';
+    const targetingExistingVaultAccount = usesContainerVaultAuthority()
+      && existingAccounts.value.some(account => account.account_id.toLowerCase() === targetAccountId.toLowerCase());
     if (integration.value.authType === 'oauth') {
       const integrationProps = integration.value.properties ?? [];
       const hasClientIdProp = integrationProps.some(p => p.key === 'client_id');
@@ -874,32 +915,30 @@ async function handleOAuthConnect() {
       if (hasClientIdProp && hasClientSecretProp) {
         clientId = formData.value['client_id'] || '';
         clientSecret = formData.value['client_secret'] || '';
-        if (!clientId || !clientSecret) {
+        if ((!clientId || !clientSecret) && !targetingExistingVaultAccount) {
           oauthError.value = 'Client ID and Client Secret are required.';
           saving.value = false;
           return;
         }
       }
     }
-    if (!isEditing.value) {
-      const displayLabel = accountLabel.value.trim() || `${ integration.value.name } OAuth`;
-      await integrationService.prepareOAuthAccount(props.integrationId, targetAccountId, displayLabel);
-    }
     // Run the OAuth flow in the MAIN process so embedded-window providers
     // (Codex, Grok) can construct a BrowserWindow — undefined in the renderer.
     const connected = await oauthConnection.start({
-      integrationId: props.integrationId,
+      integrationId:   props.integrationId,
       oauthProviderId: integration.value.oauthProviderId!,
       clientId,
       clientSecret,
-      accountId: targetAccountId,
-      extraScopes: integration.value.oauthScopes ? [...integration.value.oauthScopes] : undefined,
+      accountId:       targetAccountId,
+      accountLabel:    targetLabel,
+      extraScopes:     integration.value.oauthScopes ? [...integration.value.oauthScopes] : undefined,
     });
     if (!connected) {
       oauthError.value = oauthConnection.state.errorMessage;
       return;
     }
     await integrationService.setActiveAccount(props.integrationId, targetAccountId);
+    await refreshAccountStatus();
     emit('saved', targetAccountId);
   } catch (err: any) {
     oauthError.value = err?.message || 'OAuth failed. Please try again.';
@@ -950,6 +989,9 @@ watch(() => [props.integrationId, props.accountId], () => {
   formData.value = {};
   errors.value = {};
   accountLabel.value = '';
+  oauthError.value = '';
+  existingAccounts.value = [];
+  accountConnected.value = false;
   loadIntegration();
 });
 </script>
@@ -1098,6 +1140,11 @@ watch(() => [props.integrationId, props.accountId], () => {
 .editor-badge-connected {
   background: color-mix(in srgb, var(--accent) 12%, transparent);
   color: var(--accent);
+}
+
+.editor-badge-disconnected {
+  background: color-mix(in srgb, var(--status-warning) 14%, transparent);
+  color: var(--status-warning);
 }
 
 .editor-badge-type {
@@ -1602,6 +1649,16 @@ watch(() => [props.integrationId, props.accountId], () => {
   border-radius: 50%;
   background: var(--status-success);
   box-shadow: 0 0 8px color-mix(in srgb, var(--status-success) 70%, transparent);
+  content: '';
+}
+
+.editor-badge-disconnected::before {
+  width: 6px;
+  height: 6px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--status-warning);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--status-warning) 60%, transparent);
   content: '';
 }
 

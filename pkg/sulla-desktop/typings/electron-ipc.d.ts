@@ -616,6 +616,7 @@ export interface IpcMainInvokeEvents {
     clientId?:     string;
     clientSecret?: string;
     accountId?:    string;
+    accountLabel?: string;
     extraScopes?:  string[];
     firstRun?:     boolean;
   }) => { success: boolean; error?: string };

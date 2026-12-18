@@ -472,6 +472,7 @@ export function initIntegrationOAuthEvents(): void {
       clientId?:     string;
       clientSecret?: string;
       accountId?:    string;
+      accountLabel?: string;
       extraScopes?:  string[];
       firstRun?:     boolean;
     },
@@ -500,6 +501,7 @@ export function initIntegrationOAuthEvents(): void {
         payload.accountId,
         payload.extraScopes,
         !payload.firstRun,
+        payload.accountLabel,
       );
 
       if (payload.firstRun) {
