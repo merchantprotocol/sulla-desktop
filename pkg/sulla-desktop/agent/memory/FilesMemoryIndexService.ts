@@ -312,7 +312,7 @@ export class FilesMemoryIndexService implements FilesMemoryIndexPort {
       }
 
       const exceededReadLimit = offset > readLimit;
-      let raw = exceededReadLimit ? readSlice.subarray(0, readLimit) : readSlice;
+      let raw: Buffer = exceededReadLimit ? readSlice.subarray(0, readLimit) : readSlice;
       if (exceededReadLimit) {
         raw = FilesMemoryIndexService.trimIncompleteTrailingUtf8(raw);
       }
