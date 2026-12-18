@@ -12,9 +12,9 @@ type Frame = Record<string, unknown>;
 class FixtureTransport implements RemoteChatTransport {
   readonly sent: Frame[] = [];
   private listener?: (frame: Frame) => void;
-  scope = { accountId: 'account-a', workspaceId: 'team-a', deviceId: 'viewer-a', historyOnly: false };
-  readonly opened: (boolean | undefined)[] = [];
-  async connect(bound?: boolean) { this.opened.push(bound); return this.scope }
+  scope = { accountId: 'account-a', workspaceId: 'team-a', deviceId: 'viewer-a' };
+  connectCalls = 0;
+  async connect() { this.connectCalls++; return this.scope }
   async send(frame: Frame) { this.sent.push(frame); return true }
   listen(listener: (frame: Frame) => void) {
     this.listener = listener;
@@ -157,10 +157,11 @@ it.each([{ accountId: 'account-b' }, { workspaceId: 'team-b' }, { deviceId: 'vie
     }
   });
 
-// risk: rollback may reopen existing history but must not start or stop execution.
-it('subscribes a cold bound thread for history only with no starting inventory', async () => {
+// Story: A desktop user with a paired device can open a bound remote thread in full live mode without pilot flags or historyOnly gates
+// Asked: 2026-12-18 · Source: Jonathon's mobile-relay / coding-manager epic directive (PR #4235)
+// Catches: RemoteChatSession blocking inventory, sending, or stopping on a bound thread behind a removed historyOnly or available gate
+it('connects a cold bound thread in full live mode, fetches inventory, catches up history, and allows live send and stop', async () => {
   const transport = new FixtureTransport();
-  transport.scope.historyOnly = true;
   const chat = new ChatController();
   const binding = { accountId: 'account-a', workspaceId: 'team-a', threadId: 'remote_canonical_123456', deviceId: 'host-a', name: 'Mac' };
   chat.thread.value = { ...chat.thread.value, remote: binding };
@@ -169,15 +170,28 @@ it('subscribes a cold bound thread for history only with no starting inventory',
   try {
     const history = vi.spyOn(transport, 'history');
     await viewer.refresh();
-    expect(transport.opened).toEqual([true]);
-    expect(transport.sent.map(frame => frame.type)).toEqual(['relay_subscribe']);
+    expect(transport.connectCalls).toBe(1);
+    expect(transport.sent.map(frame => frame.type)).toEqual(['relay_inventory', 'relay_subscribe']);
+
+    const inventoryReq = transport.sent[0].requestId;
+    const subscribeReq = transport.sent[1].subscriptionId;
+    const model = { providerId: 'openai', modelId: 'gpt-4o-mini' };
+    transport.emit({ type: 'relay_inventory_device', requestId: inventoryReq, device: { id: 'host-a', name: 'Mac', models: [model] } });
+    transport.emit({ type: 'relay_inventory_complete', requestId: inventoryReq });
     transport.emit({ type: 'relay_subscribed', historyOnly: true, conversationId: binding.threadId,
-      deviceId: binding.deviceId, subscriptionId: transport.sent[0].subscriptionId });
+      deviceId: binding.deviceId, subscriptionId: subscribeReq, clientRunId: 'live-run-1' });
     await vi.waitFor(() => expect(history).toHaveBeenCalled());
-    expect(viewer.canSend()).toBe(false);
-    await viewer.sendDraft('do not execute');
+
+    // Legacy historyOnly field on relay_subscribed is ignored; active run can be stopped and live send works once idle.
+    expect(viewer.running.value).toBe(true);
     viewer.stop();
-    expect(transport.sent.map(frame => frame.type)).toEqual(['relay_subscribe']);
+    expect(transport.sent.at(-1)).toMatchObject({ type: 'cancel', conversationId: binding.threadId, targetDeviceId: 'host-a', clientRunId: 'live-run-1' });
+
+    transport.emit({ type: 'stopped', conversationId: binding.threadId, deviceId: 'host-a', clientRunId: 'live-run-1' });
+    viewer.model.value = model;
+    expect(viewer.canSend()).toBe(true);
+    await viewer.sendDraft('follow up live');
+    expect(transport.sent.at(-1)).toMatchObject({ type: 'chat', conversationId: binding.threadId, targetDeviceId: 'host-a', text: 'follow up live', ...model });
   } finally {
     viewer.dispose();
     chat.dispose();

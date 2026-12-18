@@ -71,7 +71,7 @@ class Relay implements RemoteChatTransport {
   readonly sent: Record<string, unknown>[] = [];
   private listener?: (frame: Record<string, unknown>) => void;
   constructor(public reachable: boolean) {}
-  async connect() { return { accountId: 'account-a', workspaceId: 'team-a', deviceId: 'viewer-a', historyOnly: false } }
+  async connect() { return { accountId: 'account-a', workspaceId: 'team-a', deviceId: 'viewer-a' } }
   async send(frame: Record<string, unknown>) { this.sent.push(frame); return this.reachable || frame.type !== 'chat' }
   listen(listener: (frame: Record<string, unknown>) => void) { this.listener = listener; return () => { this.listener = undefined } }
   historyReply: Awaited<ReturnType<RemoteChatTransport['history']>> = { status: 404 };
