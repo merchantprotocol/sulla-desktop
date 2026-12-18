@@ -24,14 +24,20 @@ const mocks = vi.hoisted(() => {
   });
 
   const state = {
-    containerVault: true,
-    metadataValues: [] as Array<{ integration_id: string; account_id: string; property: string; value: string }>,
-    brokerRequests: [] as Array<Record<string, unknown>>,
-    brokerResponder: async(_req: Record<string, unknown>): Promise<{ status: number; headers: Record<string, string>; body: unknown }> => ({
+    containerVault:          true,
+    approvalClientAvailable: true,
+    accounts:                [] as Array<{ integration_id: string; account_id: string; label: string; active: boolean; connected: boolean }>,
+    metadataValues:          [] as Array<{ integration_id: string; account_id: string; property: string; value: string }>,
+    brokerRequests:          [] as Array<Record<string, unknown>>,
+    brokerResponder:         async(_req: Record<string, unknown>): Promise<{ status: number; headers: Record<string, string>; body: unknown }> => ({
       status:  200,
       headers: { 'content-type': 'application/json' },
       body:    {},
     }),
+  };
+
+  const approvalClient = {
+    importIntegrationAccount: vi.fn(async(_integrationId: string, _payload: Record<string, unknown>) => undefined),
   };
 
   const broker = {
@@ -46,9 +52,18 @@ const mocks = vi.hoisted(() => {
   };
 
   const integrationService = {
+    getAccounts:         vi.fn(async(_integrationId: string, _opts?: Record<string, unknown>) => state.accounts.map(a => ({ ...a }))),
     getMetadataValues:   vi.fn(async(_integrationId: string, accountId: string) => state.metadataValues.filter(v => v.account_id === accountId)),
-    setIntegrationValue: vi.fn(async() => undefined),
+    prepareOAuthAccount: vi.fn(async(_integrationId: string, _accountId: string, _label?: string) => undefined),
+    setAccountLabel:     vi.fn(async(_integrationId: string, _accountId: string, _label: string) => undefined),
+    setIntegrationValue: vi.fn(async(_input: Record<string, unknown>) => undefined),
     setConnectionStatus: vi.fn(async() => undefined),
+    setMultipleValues:   vi.fn(async() => undefined),
+  };
+
+  const postgresClient = {
+    query:    vi.fn(async() => []),
+    queryOne: vi.fn(async() => null),
   };
 
   class OAuthCallbackPortInUseError extends Error {
@@ -63,8 +78,10 @@ const mocks = vi.hoisted(() => {
     startOAuthCallbackServer,
     OAuthCallbackPortInUseError,
     state,
+    approvalClient,
     broker,
     integrationService,
+    postgresClient,
   };
 });
 
@@ -94,9 +111,13 @@ vi.mock('../../../services/OAuthCallbackServer', () => ({
 vi.mock('@pkg/vault-broker', () => ({
   usesContainerVaultAuthority:   () => mocks.state.containerVault,
   configuredVaultBrokerProvider: {
+    getConfiguredApprovalClient:       vi.fn(() => (mocks.state.approvalClientAvailable ? mocks.approvalClient : null)),
     issueLocalBrokerContext:           vi.fn(async(input: Record<string, unknown>) => ({ sub: 'synthetic-user', ...input })),
     requireConfiguredCredentialBroker: () => mocks.broker,
   },
+}));
+vi.mock('../../../database/PostgresClient', () => ({
+  postgresClient: mocks.postgresClient,
 }));
 vi.mock('../../../services/IntegrationService', () => ({
   getIntegrationService: () => mocks.integrationService,
@@ -113,15 +134,24 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 
 describe('Birch Paid Ads Catalog, OAuth 2.1 PKCE+DCR, and Revocation', () => {
   beforeEach(() => {
-    mocks.openExternal.mockClear();
+    mocks.openExternal.mockReset().mockImplementation(async() => undefined);
     mocks.startOAuthCallbackServer.mockClear();
     mocks.callbackQueue.length = 0;
     mocks.broker.requestFor.mockClear();
     mocks.broker.execute.mockClear();
+    mocks.approvalClient.importIntegrationAccount.mockReset().mockImplementation(async() => undefined);
+    mocks.integrationService.getAccounts.mockClear();
     mocks.integrationService.getMetadataValues.mockClear();
-    mocks.integrationService.setIntegrationValue.mockClear();
+    mocks.integrationService.prepareOAuthAccount.mockReset().mockImplementation(async() => undefined);
+    mocks.integrationService.setAccountLabel.mockReset().mockImplementation(async() => undefined);
+    mocks.integrationService.setIntegrationValue.mockReset().mockImplementation(async() => undefined);
     mocks.integrationService.setConnectionStatus.mockClear();
+    mocks.integrationService.setMultipleValues.mockClear();
+    mocks.postgresClient.query.mockClear();
+    mocks.postgresClient.queryOne.mockClear();
     mocks.state.containerVault = true;
+    mocks.state.approvalClientAvailable = true;
+    mocks.state.accounts = [];
     mocks.state.metadataValues = [];
     mocks.state.brokerRequests = [];
     mocks.state.brokerResponder = async() => ({
@@ -462,5 +492,362 @@ describe('Birch Paid Ads Catalog, OAuth 2.1 PKCE+DCR, and Revocation', () => {
     unsubGood();
     await provider.onTokensRevoked({ integrationId: 'birch', accountId: 'org-beta', providerId: 'birch' });
     expect(called).toEqual(['org-beta']);
+  });
+
+  // Story: Cancelling or failing a UI-initiated public DCR OAuth flow (Birch or Robinhood) leaves zero Vault writes and never corrupts existing accounts
+  // Asked: 2026-12-17 · Source: Projects/sulla-desktop/acceptance-evidence/birch/acceptance-report-2026-12-18.md (BIRCH-2)
+  // Catches: pre-consent Vault writes (importIntegrationAccount, prepareOAuthAccount, or broker oauth.register) leaving orphan disconnected accounts on cancel
+  it('performs zero Vault writes when a UI-initiated Birch or Robinhood public DCR flow is cancelled mid-browser', async() => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async() => new Response(
+      JSON.stringify({ client_id: 'direct-public-dcr-cancel-id' }),
+      { status: 201, headers: { 'content-type': 'application/json' } },
+    ));
+
+    for (const [integrationId, providerId, expectedRegUrl] of [
+      ['birch', 'birch', 'https://app.bir.ch/oauth/register'],
+      ['robinhood', 'robinhood', 'https://agent.robinhood.com/oauth/trading/register'],
+    ] as const) {
+      let rejectCallback!: (err: Error) => void;
+      const codePromise = new Promise<{ code: string }>((_resolve, reject) => {
+        rejectCallback = reject;
+      });
+      const shutdown = vi.fn(() => {
+        rejectCallback(new Error('OAuth flow cancelled by user'));
+      });
+      mocks.callbackQueue.push({
+        redirectUri: 'http://127.0.0.1:54111/oauth/callback',
+        codePromise,
+        shutdown,
+      });
+
+      const service = new OAuthService();
+      try {
+        const flowPromise = service.startFlow(integrationId, providerId, '', '', 'org-cancel', [], true, 'Cancelled Org');
+        await vi.waitFor(() => {
+          expect(mocks.openExternal).toHaveBeenCalled();
+        });
+        expect(service.cancelFlow(integrationId)).toBe(true);
+        await expect(flowPromise).rejects.toThrow(/cancel/i);
+      } finally {
+        service.shutdown();
+      }
+
+      expect(fetchSpy).toHaveBeenCalledWith(expectedRegUrl, expect.objectContaining({ method: 'POST' }));
+      expect(mocks.approvalClient.importIntegrationAccount).not.toHaveBeenCalled();
+      expect(mocks.integrationService.prepareOAuthAccount).not.toHaveBeenCalled();
+      expect(mocks.state.brokerRequests).toHaveLength(0);
+      mocks.openExternal.mockClear();
+    }
+  });
+
+  // Story: Completing a UI-initiated public DCR OAuth flow persists the account atomically in Vault only after browser consent succeeds
+  // Asked: 2026-12-17 · Source: Projects/sulla-desktop/acceptance-evidence/birch/acceptance-report-2026-12-18.md (BIRCH-2)
+  // Catches: writing oauth_client_id before browser consent, passing connected in importIntegrationAccount payload, or routing UI public DCR through broker oauth.register
+  it('registers public DCR directly over HTTPS and persists atomically via importIntegrationAccount only after browser consent succeeds (Birch & Robinhood)', async() => {
+    for (const [integrationId, providerId, expectedRegUrl] of [
+      ['birch', 'birch', 'https://app.bir.ch/oauth/register'],
+      ['robinhood', 'robinhood', 'https://agent.robinhood.com/oauth/trading/register'],
+    ] as const) {
+      const events: string[] = [];
+      let resolveCallback!: (value: { code: string }) => void;
+      const codePromise = new Promise<{ code: string }>((resolve) => {
+        resolveCallback = resolve;
+      });
+
+      mocks.callbackQueue.push({
+        redirectUri: 'http://127.0.0.1:54222/oauth/callback',
+        codePromise,
+        shutdown:    vi.fn(),
+      });
+
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async(input) => {
+        events.push(`dcr:${ String(input) }`);
+        return new Response(
+          JSON.stringify({ client_id: `direct-dcr-${ integrationId }` }),
+          { status: 201, headers: { 'content-type': 'application/json' } },
+        );
+      });
+      mocks.openExternal.mockImplementation(async() => {
+        events.push('openExternal');
+      });
+      mocks.approvalClient.importIntegrationAccount.mockImplementation(async() => {
+        events.push('importIntegrationAccount');
+      });
+      mocks.state.brokerResponder = async(req) => {
+        events.push(`broker:${ String(req.operation) }`);
+        return {
+          status:  200,
+          headers: { 'content-type': 'application/json' },
+          body:    { updated: true, operation: 'oauth.exchange', token_type: 'Bearer', expires_in: 3600 },
+        };
+      };
+
+      const service = new OAuthService();
+      try {
+        const flowPromise = service.startFlow(integrationId, providerId, '', '', 'acme-ads', [], true, 'Acme Ads');
+
+        await vi.waitFor(() => {
+          expect(events).toContain('openExternal');
+        });
+        // Before browser consent resolves, zero Vault writes may have occurred.
+        expect(mocks.approvalClient.importIntegrationAccount).not.toHaveBeenCalled();
+        expect(mocks.integrationService.prepareOAuthAccount).not.toHaveBeenCalled();
+
+        events.push('callbackResolved');
+        resolveCallback({ code: 'synthetic-consent-code' });
+        const tokens = await flowPromise;
+        expect(tokens.oauth_client_id).toBe(`direct-dcr-${ integrationId }`);
+      } finally {
+        service.shutdown();
+      }
+
+      expect(events).toEqual([
+        `dcr:${ expectedRegUrl }`,
+        'openExternal',
+        'callbackResolved',
+        'importIntegrationAccount',
+        'broker:oauth.exchange',
+      ]);
+      expect(mocks.approvalClient.importIntegrationAccount).toHaveBeenCalledWith(integrationId, {
+        accountId: 'acme-ads',
+        label:     'Acme Ads',
+        active:    false,
+        values:    { oauth_client_id: `direct-dcr-${ integrationId }` },
+      });
+      const persistedPayload = mocks.approvalClient.importIntegrationAccount.mock.calls[0][1];
+      expect('connected' in persistedPayload).toBe(false);
+      expect(mocks.integrationService.prepareOAuthAccount).not.toHaveBeenCalled();
+      expect(mocks.state.brokerRequests.some(r => r.operation === 'oauth.register')).toBe(false);
+
+      mocks.approvalClient.importIntegrationAccount.mockClear();
+      mocks.state.brokerRequests = [];
+      mocks.openExternal.mockReset().mockImplementation(async() => undefined);
+    }
+  });
+
+  // Story: Failed or malformed direct DCR responses throw sanitized errors without leaking raw body secrets or misclassifying as offline fetch errors
+  // Asked: 2026-12-17 · Source: Projects/sulla-desktop/acceptance-evidence/birch/acceptance-report-2026-12-18.md (BIRCH-2)
+  // Catches: raw DCR error bodies leaking into UI/logs, error messages containing "fetch" (causing offline misclassification), or invalid client_ids being accepted
+  it('sanitizes direct DCR errors for non-2xx, invalid JSON, and missing/empty/oversized client_id without leaking body or "fetch"', async() => {
+    const oversizedId = 'c'.repeat(4097);
+    const cases: Array<{ name: string; response: () => Response; expectedMatch: RegExp; forbiddenSubstrings: string[] }> = [
+      {
+        name:                'non-2xx status',
+        response:            () => new Response('raw_secret_body_leak fetch error', { status: 502 }),
+        expectedMatch:       /Dynamic client registration failed \(status 502\)/,
+        forbiddenSubstrings: ['raw_secret_body_leak', 'fetch'],
+      },
+      {
+        name:                'invalid JSON',
+        response:            () => new Response('<html>secret_html_leak fetch</html>', { status: 200 }),
+        expectedMatch:       /Dynamic client registration returned an invalid response/,
+        forbiddenSubstrings: ['secret_html_leak', 'fetch'],
+      },
+      {
+        name:                'missing client_id',
+        response:            () => new Response(JSON.stringify({ ok: true }), { status: 201 }),
+        expectedMatch:       /Dynamic client registration returned an invalid client_id/,
+        forbiddenSubstrings: ['fetch'],
+      },
+      {
+        name:                'empty client_id',
+        response:            () => new Response(JSON.stringify({ client_id: '' }), { status: 201 }),
+        expectedMatch:       /Dynamic client registration returned an invalid client_id/,
+        forbiddenSubstrings: ['fetch'],
+      },
+      {
+        name:                'oversized client_id (>4096)',
+        response:            () => new Response(JSON.stringify({ client_id: oversizedId }), { status: 201 }),
+        expectedMatch:       /Dynamic client registration returned an invalid client_id/,
+        forbiddenSubstrings: ['fetch', oversizedId.slice(0, 100)],
+      },
+    ];
+
+    for (const testCase of cases) {
+      mocks.callbackQueue.push({
+        redirectUri: 'http://127.0.0.1:54333/oauth/callback',
+        codePromise: new Promise(() => undefined),
+        shutdown:    vi.fn(),
+      });
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(testCase.response());
+
+      const service = new OAuthService();
+      try {
+        let caught: Error | null = null;
+        try {
+          await service.startFlow('birch', 'birch', '', '', 'org-err', [], true, 'Error Org');
+        } catch (err) {
+          caught = err as Error;
+        }
+        expect(caught, testCase.name).toBeInstanceOf(Error);
+        expect(caught!.message, testCase.name).toMatch(testCase.expectedMatch);
+        for (const forbidden of testCase.forbiddenSubstrings) {
+          expect(caught!.message.toLowerCase(), `${ testCase.name } must not contain ${ forbidden }`).not.toContain(forbidden.toLowerCase());
+        }
+      } finally {
+        service.shutdown();
+      }
+    }
+
+    expect(mocks.openExternal).not.toHaveBeenCalled();
+    expect(mocks.approvalClient.importIntegrationAccount).not.toHaveBeenCalled();
+    expect(mocks.state.brokerRequests).toHaveLength(0);
+  });
+
+  // Story: UI-initiated OAuth in Vault mode fails fast before opening the browser when the Vault approval client is unavailable
+  // Asked: 2026-12-17 · Source: Projects/sulla-desktop/acceptance-evidence/birch/acceptance-report-2026-12-18.md (BIRCH-2)
+  // Catches: opening the browser or running DCR when Desktop Vault approval client is null
+  it('fails fast before opening browser or running DCR when getConfiguredApprovalClient returns null', async() => {
+    mocks.state.approvalClientAvailable = false;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+    const service = new OAuthService();
+    try {
+      await expect(
+        service.startFlow('birch', 'birch', '', '', 'org-no-vault', [], true, 'No Vault Org'),
+      ).rejects.toThrow(/Desktop vault service is unavailable/);
+    } finally {
+      service.shutdown();
+    }
+
+    expect(mocks.startOAuthCallbackServer).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(mocks.openExternal).not.toHaveBeenCalled();
+    expect(mocks.approvalClient.importIntegrationAccount).not.toHaveBeenCalled();
+  });
+
+  // Story: Non-DCR native OAuth providers check existing accounts strictly, defer prepareOAuthAccount until after consent only when missing, and never call importIntegrationAccount
+  // Asked: 2026-12-17 · Source: Projects/sulla-desktop/acceptance-evidence/birch/acceptance-report-2026-12-18.md (BIRCH-2)
+  // Catches: non-DCR providers calling importIntegrationAccount, creating accounts before consent, or duplicating prepareOAuthAccount for an existing account
+  it('defers prepareOAuthAccount until after consent for missing non-DCR native OAuth accounts and skips it when account already exists', async() => {
+    const events: string[] = [];
+    mocks.state.accounts = [];
+    mocks.state.brokerResponder = async(req) => {
+      events.push(`broker:${ String(req.operation) }`);
+      return {
+        status:  200,
+        headers: { 'content-type': 'application/json' },
+        body:    { updated: true, operation: 'oauth.exchange', token_type: 'Bearer', expires_in: 3600 },
+      };
+    };
+    mocks.integrationService.prepareOAuthAccount.mockImplementation(async() => {
+      events.push('prepareOAuthAccount');
+    });
+
+    // 1. Missing account + cancelled -> prepareOAuthAccount is NEVER called.
+    let rejectCancel!: (err: Error) => void;
+    mocks.callbackQueue.push({
+      redirectUri: 'http://127.0.0.1:54444/oauth/callback',
+      codePromise: new Promise<{ code: string }>((_resolve, reject) => { rejectCancel = reject; }),
+      shutdown:    vi.fn(() => rejectCancel(new Error('OAuth flow cancelled by user'))),
+    });
+
+    const service = new OAuthService();
+    try {
+      const cancelledFlow = service.startFlow('gmail', 'google', 'google-cid', 'google-csec', 'work', [], true, 'Work Gmail');
+      await vi.waitFor(() => expect(mocks.openExternal).toHaveBeenCalledOnce());
+      service.cancelFlow('gmail');
+      await expect(cancelledFlow).rejects.toThrow(/cancel/i);
+      expect(mocks.integrationService.getAccounts).toHaveBeenCalledWith('gmail', { strict: true });
+      expect(mocks.integrationService.prepareOAuthAccount).not.toHaveBeenCalled();
+      expect(mocks.approvalClient.importIntegrationAccount).not.toHaveBeenCalled();
+
+      // 2. Missing account + authorized -> prepareOAuthAccount runs AFTER consent and BEFORE exchange; importIntegrationAccount never called.
+      mocks.callbackQueue.push({
+        redirectUri: 'http://127.0.0.1:54445/oauth/callback',
+        codePromise: Promise.resolve({ code: 'google-code-1' }),
+        shutdown:    vi.fn(),
+      });
+      await service.startFlow('gmail', 'google', 'google-cid', 'google-csec', 'work', [], true, 'Work Gmail');
+      expect(mocks.integrationService.prepareOAuthAccount).toHaveBeenCalledWith('gmail', 'work', 'Work Gmail');
+      expect(events).toEqual(['prepareOAuthAccount', 'broker:oauth.exchange']);
+      expect(mocks.approvalClient.importIntegrationAccount).not.toHaveBeenCalled();
+
+      // 3. Existing account (case-insensitive match) -> prepareOAuthAccount is skipped even after consent.
+      mocks.integrationService.prepareOAuthAccount.mockClear();
+      mocks.state.accounts = [
+        { integration_id: 'gmail', account_id: 'WORK', label: 'Work Gmail', active: true, connected: false },
+      ];
+      mocks.callbackQueue.push({
+        redirectUri: 'http://127.0.0.1:54446/oauth/callback',
+        codePromise: Promise.resolve({ code: 'google-code-2' }),
+        shutdown:    vi.fn(),
+      });
+      await service.startFlow('gmail', 'google', 'google-cid', 'google-csec', 'work', [], true, 'Work Gmail');
+      expect(mocks.integrationService.prepareOAuthAccount).not.toHaveBeenCalled();
+      expect(mocks.approvalClient.importIntegrationAccount).not.toHaveBeenCalled();
+    } finally {
+      service.shutdown();
+    }
+  });
+
+  // Story: Legacy DB mode defers oauth_client_id and setAccountLabel writes until after token exchange succeeds
+  // Asked: 2026-12-17 · Source: Projects/sulla-desktop/acceptance-evidence/birch/acceptance-report-2026-12-18.md (BIRCH-2)
+  // Catches: legacy DB mode writing oauth_client_id during DCR before consent or writing labels on cancelled flows
+  it('defers oauth_client_id and setAccountLabel in legacy DB mode until after token exchange succeeds', async() => {
+    mocks.state.containerVault = false;
+    const events: string[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async(input) => {
+      const url = String(input);
+      if (url === 'https://app.bir.ch/oauth/register') {
+        events.push('dcr');
+        return new Response(JSON.stringify({ client_id: 'legacy-dcr-client' }), {
+          status:  201,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url === 'https://app.bir.ch/oauth/token') {
+        events.push('exchange');
+        return new Response(JSON.stringify({ access_token: 'legacy-access', token_type: 'Bearer', expires_in: 3600 }), {
+          status:  200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${ url }`);
+    });
+    mocks.integrationService.setIntegrationValue.mockImplementation(async() => {
+      events.push('setIntegrationValue');
+    });
+    mocks.integrationService.setAccountLabel.mockImplementation(async() => {
+      events.push('setAccountLabel');
+    });
+
+    // 1. Cancelled legacy DB flow writes neither oauth_client_id nor account label.
+    let rejectCancel!: (err: Error) => void;
+    mocks.callbackQueue.push({
+      redirectUri: 'http://127.0.0.1:54555/oauth/callback',
+      codePromise: new Promise<{ code: string }>((_resolve, reject) => { rejectCancel = reject; }),
+      shutdown:    vi.fn(() => rejectCancel(new Error('OAuth flow cancelled by user'))),
+    });
+
+    const service = new OAuthService();
+    try {
+      const cancelled = service.startFlow('birch', 'birch', '', '', 'org-legacy', [], true, 'Legacy Org');
+      await vi.waitFor(() => expect(mocks.openExternal).toHaveBeenCalledOnce());
+      service.cancelFlow('birch');
+      await expect(cancelled).rejects.toThrow(/cancel/i);
+      expect(mocks.integrationService.setIntegrationValue).not.toHaveBeenCalled();
+      expect(mocks.integrationService.setAccountLabel).not.toHaveBeenCalled();
+
+      // 2. Successful legacy DB flow writes oauth_client_id and setAccountLabel only after token exchange.
+      events.length = 0;
+      mocks.callbackQueue.push({
+        redirectUri: 'http://127.0.0.1:54556/oauth/callback',
+        codePromise: Promise.resolve({ code: 'legacy-auth-code' }),
+        shutdown:    vi.fn(),
+      });
+      await service.startFlow('birch', 'birch', '', '', 'org-legacy', [], true, 'Legacy Org');
+      expect(events).toEqual(['dcr', 'exchange', 'setIntegrationValue', 'setAccountLabel']);
+      expect(mocks.integrationService.setIntegrationValue).toHaveBeenCalledWith({
+        integration_id: 'birch',
+        account_id:     'org-legacy',
+        property:       'oauth_client_id',
+        value:          'legacy-dcr-client',
+      });
+      expect(mocks.integrationService.setAccountLabel).toHaveBeenCalledWith('birch', 'org-legacy', 'Legacy Org');
+    } finally {
+      service.shutdown();
+    }
   });
 });

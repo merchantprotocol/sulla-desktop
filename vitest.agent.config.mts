@@ -201,6 +201,9 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/main/update/index.spec.ts',
     'pkg/sulla-desktop/pages/chat/components/chrome/ModeRailTooltip.spec.ts',
     'pkg/sulla-desktop/main/modeRailTooltipWindow.spec.ts',
+    // Birch Epic C multi-account OAuth UI fixes (BIRCH-1..BIRCH-3).
+    'pkg/sulla-desktop/utils/OAuthAccountTargetResolver.spec.ts',
+    'pkg/sulla-desktop/pages/BirchOAuthUi.spec.ts',
   ];
 }
 
