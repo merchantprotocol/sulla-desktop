@@ -2,10 +2,30 @@
 name: Publish sulla-relay image
 on:
   workflow_dispatch:
+  pull_request:
+    paths:
+      - 'services/sulla-relay/**'
+      - 'pkg/sulla-desktop/runtime/relayProtocol.ts'
+      - 'pkg/sulla-desktop/runtime/relayTunnelClient.ts'
+      - 'pkg/sulla-desktop/runtime/LateToolResultStore.ts'
+      - 'packages/relay-protocol/**'
+      - 'packages/runtime-protocol/**'
+      - 'packages/runtime-protocol/src/toolDeadlinePolicy.ts'
+      - 'scripts/contracts/write-base-image-metadata.mjs'
+      - '.github/workflows/sulla-relay-image.yml'
   push:
     branches: [main]
     tags: ['v*']
-    paths: ['services/sulla-relay/**', 'pkg/sulla-desktop/runtime/relayProtocol.ts', 'pkg/sulla-desktop/runtime/relayTunnelClient.ts', 'pkg/sulla-desktop/runtime/LateToolResultStore.ts', 'packages/runtime-protocol/src/toolDeadlinePolicy.ts', '.github/workflows/sulla-relay-image.yml']
+    paths:
+      - 'services/sulla-relay/**'
+      - 'pkg/sulla-desktop/runtime/relayProtocol.ts'
+      - 'pkg/sulla-desktop/runtime/relayTunnelClient.ts'
+      - 'pkg/sulla-desktop/runtime/LateToolResultStore.ts'
+      - 'packages/relay-protocol/**'
+      - 'packages/runtime-protocol/**'
+      - 'packages/runtime-protocol/src/toolDeadlinePolicy.ts'
+      - 'scripts/contracts/write-base-image-metadata.mjs'
+      - '.github/workflows/sulla-relay-image.yml'
 permissions:
   contents: read
   packages: write
@@ -14,9 +34,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Pin QEMU: binfmt:latest (QEMU 10.x) intermittently SIGILLs (exit 132) Node in the
+      # emulated linux/arm64 leg during npm/yarn install on some runner hosts. QEMU 7.0.0 does not.
       - uses: docker/setup-qemu-action@v3
+        with:
+          image: tonistiigi/binfmt:qemu-v7.0.0@sha256:66e11bea77a5ea9d6f0fe79b57cd2b189b5d15b93a2bdb925be22949232e4e55
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
+        if: github.event_name != 'pull_request'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -36,13 +61,15 @@ jobs:
         with:
           context: .
           file: services/sulla-relay/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
+          platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
+          push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
       - name: Write immutable base image metadata
+        if: github.event_name != 'pull_request'
         run: node scripts/contracts/write-base-image-metadata.mjs ghcr.io/merchantprotocol/sulla-relay ${{ steps.build.outputs.digest }} ${{ github.sha }} sulla-relay-base-image.json
       - name: Upload immutable base image metadata
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: sulla-relay-base-image-${{ github.sha }}
