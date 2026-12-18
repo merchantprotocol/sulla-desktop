@@ -502,7 +502,7 @@ describe('Vault TwilioAuthority broker execution', () => {
     const askReq = makeTwilioRequest({
       ref: { integrationId: 'twilio', accountId: 'ask-first' },
       method: 'POST',
-      url: `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Messages.json?api_key=${ ALPHA_KEY_SECRET }&FriendlyName=SafeLabel`,
+      url: `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Messages.json?ApiKey=${ ALPHA_KEY_SECRET }&FriendlyName=SafeLabel`,
       body: { To: '+15559990000', From: '+15551110001', Body: `Msg ${ ALPHA_KEY_SECRET }`, AuthToken: ALPHA_AUTH_TOKEN },
       headers: { 'Idempotency-Key': 'idem-ask-1' },
       twilio: { action: 'send_message', deadlineAt: currentNow + 30_000 },
@@ -529,7 +529,7 @@ describe('Vault TwilioAuthority broker execution', () => {
     const serializedContext = JSON.stringify(challenge?.approvalContext);
     expect(serializedContext).not.toContain(ALPHA_KEY_SECRET);
     expect(serializedContext).not.toContain(ALPHA_AUTH_TOKEN);
-    expect(challenge?.approvalContext?.query).toContain('api_key=[REDACTED]');
+    expect(challenge?.approvalContext?.query).toContain('ApiKey=[REDACTED]');
     expect(host.upstream.requests).toHaveLength(0);
 
     // 3. Approve via BrokerExecutionService.approve() -> mints single-use approvalId (2 min TTL), cannot be approved twice.
