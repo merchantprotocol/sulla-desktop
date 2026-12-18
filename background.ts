@@ -51,6 +51,7 @@ import { registerTabContextMenuIpc } from '@pkg/main/tabContextMenuWindow';
 import { registerModeRailTooltipIpc } from '@pkg/main/modeRailTooltipWindow';
 import { registerTeleprompterIpc } from '@pkg/main/teleprompterWindow';
 import { CaptureStudioDisplayMediaPolicy } from '@pkg/main/CaptureStudioDisplayMediaPolicy';
+import { PrivilegedSchemeRegistry } from '@pkg/main/PrivilegedSchemeRegistry';
 import { registerCaptureStudioRpc } from '@pkg/main/captureStudioRpc';
 import { registerTeleprompterTrackingIpc } from '@pkg/main/teleprompterTracking';
 import { agentWindowFromSender, isTrustedStartupSender } from '@pkg/window/agentWindowTrust';
@@ -272,12 +273,8 @@ if (process.platform === 'linux') {
   });
 }
 
-// Scheme must be registered before the app is ready
-Electron.protocol.registerSchemesAsPrivileged([
-  { scheme: 'app', privileges: { secure: true, standard: true } },
-  { scheme: 'sulla-files-media', privileges: { secure: true, standard: true, supportFetchAPI: true, stream: true } },
-  { scheme: 'sulla-files-preview', privileges: { secure: true, standard: true, supportFetchAPI: true, corsEnabled: true } },
-]);
+// Schemes must be registered once before the app is ready (Electron overwrites earlier calls).
+new PrivilegedSchemeRegistry(Electron.protocol).register();
 
 process.on('unhandledRejection', (reason: any, promise: any) => {
   if (reason?.code === '57P01') {
@@ -368,18 +365,6 @@ mainEvents.on('settings-update', async(newSettings) => {
 mainEvents.handle('settings-fetch', () => {
   return Promise.resolve(cfg);
 });
-
-Electron.protocol.registerSchemesAsPrivileged([{ scheme: 'app', privileges: { secure: true, standard: true } }, {
-  scheme:     'x-sulla-extension',
-  privileges: {
-    standard:            true,
-    secure:              true,
-    bypassCSP:           true,
-    allowServiceWorkers: true,
-    supportFetchAPI:     true,
-    corsEnabled:         true,
-  },
-}]);
 
 // /////////////////////////////////////////////////////////////////////////////
 // SULLA DESKTOP - START
