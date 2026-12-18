@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import type { FilesPreviewFolderIndexCache } from './FilesPreviewFolderIndexCache';
 import type { SullaFilesIpcMediaService } from './SullaFilesIpcMediaService';
 import type { SullaFilesIpcUploadService } from './SullaFilesIpcUploadService';
 import type { SullaFilesIpcApi, SullaFilesIpcDesktop, SullaFilesIpcLogger, SullaFilesIpcRegistrar } from './SullaFilesIpcSupport';
@@ -15,6 +16,7 @@ export class SullaFilesIpcUploadHandlers {
     private readonly media:Pick<SullaFilesIpcMediaService, 'capability'>,
     private readonly desktop:Pick<SullaFilesIpcDesktop, 'ownerWindow' | 'showOpenDialog'>,
     private readonly logger:SullaFilesIpcLogger,
+    private readonly previewFolderCache?:FilesPreviewFolderIndexCache,
   ) {}
 
   registerMedia(ipc:SullaFilesIpcRegistrar):void {
@@ -31,16 +33,33 @@ export class SullaFilesIpcUploadHandlers {
       const picked = await this.desktop.showOpenDialog(owner, { title: 'Upload to Sulla Files', properties: ['openFile', 'multiSelections'] });
       if (picked.canceled) return 0;
 
-      return this.upload.importPaths(picked.filePaths, destination, progress => event.sender.send('files-ui:upload-progress', progress), collectionId);
+      try {
+        return await this.upload.importPaths(picked.filePaths, destination, progress => event.sender.send('files-ui:upload-progress', progress), collectionId);
+      } finally {
+        this.invalidateUploadDestination(collectionId, destination);
+      }
     });
   }
 
   registerPaths(ipc:SullaFilesIpcRegistrar):void {
     ipc.handle('files-ui:upload-paths', async(event, input:{ paths: string[]; destination?: string; collectionId?: string }) => {
-      try { return await this.upload.importPaths(input.paths, input.destination, progress => event.sender.send('files-ui:upload-progress', progress), input.collectionId) } catch (error) {
+      try {
+        return await this.upload.importPaths(input.paths, input.destination, progress => event.sender.send('files-ui:upload-progress', progress), input.collectionId);
+      } catch (error) {
         this.logger.warn('[SullaFiles] upload-paths failed:', error instanceof Error ? error.message : String(error));
         throw error;
+      } finally {
+        this.invalidateUploadDestination(input.collectionId, input.destination ?? '');
       }
     });
+  }
+
+  private invalidateUploadDestination(collectionId:string | undefined, destination:string):void {
+    if (!this.previewFolderCache) return;
+    if (collectionId) {
+      this.previewFolderCache.invalidateFolder(collectionId, destination);
+    } else {
+      this.previewFolderCache.invalidateAll();
+    }
   }
 }

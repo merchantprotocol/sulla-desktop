@@ -5,6 +5,7 @@
 import path from 'node:path';
 
 import { FilesPreviewTokenRegistry } from '../FilesPreviewTokenRegistry';
+import type { FilesPreviewFolderIndexCache } from '../FilesPreviewFolderIndexCache';
 import type { SullaFilesIpcApi } from '../SullaFilesIpcSupport';
 
 import { FilesAppChatRelay } from './FilesAppChatRelay';
@@ -57,16 +58,17 @@ export interface FilesAppBridgeEventSink {
 }
 
 export interface FilesAppBridgeServiceDependencies extends FilesAppBridgeEventSink {
-  api:                SullaFilesIpcApi;
-  previewTokens:      FilesPreviewTokenRegistry;
-  grantStore:         FilesAppGrantStore;
-  sessions:           FilesAppSessionRegistry;
-  manifestParser?:    FilesAppManifestParser;
-  pathPolicy?:        FilesAppPathPolicy;
-  rateLimiter?:       FilesAppRateLimiter;
-  filesService?:      FilesAppFilesService;
-  chatRelay?:         FilesAppChatRelay;
-  authorityProvider?: () => Promise<string>;
+  api:                 SullaFilesIpcApi;
+  previewTokens:       FilesPreviewTokenRegistry;
+  previewFolderCache?: FilesPreviewFolderIndexCache;
+  grantStore:          FilesAppGrantStore;
+  sessions:            FilesAppSessionRegistry;
+  manifestParser?:     FilesAppManifestParser;
+  pathPolicy?:         FilesAppPathPolicy;
+  rateLimiter?:        FilesAppRateLimiter;
+  filesService?:       FilesAppFilesService;
+  chatRelay?:          FilesAppChatRelay;
+  authorityProvider?:  () => Promise<string>;
 }
 
 const MANIFEST_STREAM_READ_LIMIT_BYTES = 32 * 1024;
@@ -85,6 +87,7 @@ type ManifestLoadResult =
 export class FilesAppBridgeService {
   private readonly api: SullaFilesIpcApi;
   private readonly previewTokens: FilesPreviewTokenRegistry;
+  private readonly previewFolderCache?: FilesPreviewFolderIndexCache;
   private readonly grantStore: FilesAppGrantStore;
   private readonly sessions: FilesAppSessionRegistry;
   private readonly pathPolicy: FilesAppPathPolicy;
@@ -98,12 +101,20 @@ export class FilesAppBridgeService {
   constructor(deps: FilesAppBridgeServiceDependencies) {
     this.api = deps.api;
     this.previewTokens = deps.previewTokens;
+    this.previewFolderCache = deps.previewFolderCache;
     this.grantStore = deps.grantStore;
     this.sessions = deps.sessions;
     this.pathPolicy = deps.pathPolicy ?? new FilesAppPathPolicy();
     this.manifestParser = deps.manifestParser ?? new FilesAppManifestParser(this.pathPolicy);
     this.rateLimiter = deps.rateLimiter ?? new FilesAppRateLimiter();
-    this.filesService = deps.filesService ?? new FilesAppFilesService(this.api, this.pathPolicy, this.rateLimiter);
+    this.filesService = deps.filesService ?? new FilesAppFilesService(
+      this.api,
+      this.pathPolicy,
+      this.rateLimiter,
+      undefined,
+      undefined,
+      this.previewFolderCache,
+    );
     this.chatRelay = deps.chatRelay ?? new FilesAppChatRelay({ rateLimiter: this.rateLimiter });
     this.authorityProvider = deps.authorityProvider ?? (() => this.api.client.currentAuthorityId());
     this.eventSink = {
@@ -378,6 +389,11 @@ export class FilesAppBridgeService {
         return this.fail('PATH_DENIED', pageCheck.error);
       }
 
+      const targetFolder = this.parentFolder(pageCheck.fullPath);
+
+      this.previewFolderCache?.invalidateFolder(collectionId, targetFolder);
+      const rootCacheEpoch = this.previewFolderCache?.currentEpoch(collectionId, targetFolder);
+
       const targetFile = await this.filesService.findFileInFolder(
         collectionId,
         rootCheck.rootFolder,
@@ -401,6 +417,9 @@ export class FilesAppBridgeService {
         rootCheck.rootFolder,
         pageCheck.page,
         true,
+        rootCacheEpoch !== undefined
+          ? { rootFileId: String(targetFile.id), rootCacheEpoch }
+          : undefined,
       );
 
       let session: FilesAppSessionRecord;
@@ -427,6 +446,7 @@ export class FilesAppBridgeService {
 
       this.sessions.addCleanup(session.sessionId, () => {
         this.previewTokens.revoke(previewToken);
+        this.previewFolderCache?.invalidateFolder(collectionId, targetFolder);
         this.filesService.stopWatch(session.sessionId);
         this.chatRelay.abortSessionTurns(session.sessionId);
       });

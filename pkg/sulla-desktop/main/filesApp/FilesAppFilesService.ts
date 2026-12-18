@@ -5,6 +5,7 @@
 import path from 'node:path';
 
 import { FilesListingPager } from '../../agent/files/FilesListingPager';
+import type { FilesPreviewFolderIndexCache } from '../FilesPreviewFolderIndexCache';
 import { FilesChangeFeed } from '../sullaFilesChangeFeed';
 import { SULLA_FILES_UUID, type SullaFilesIpcApi } from '../SullaFilesIpcSupport';
 import { FilesAppPathPolicy } from './FilesAppPathPolicy';
@@ -79,6 +80,7 @@ export class FilesAppFilesService {
     private readonly rateLimiter: FilesAppRateLimiter = new FilesAppRateLimiter(),
     private readonly changeFeedFactory: FilesAppChangeFeedFactory = (read, changed) => new FilesChangeFeed(read, changed),
     private readonly now: () => number = () => Date.now(),
+    private readonly previewFolderCache?: FilesPreviewFolderIndexCache,
   ) {}
 
   async read(
@@ -233,6 +235,7 @@ export class FilesAppFilesService {
       });
 
       if (response.status === 409) {
+        this.previewFolderCache?.invalidateFolder(session.collectionId, this.parentFolder(pathCheck.fullPath));
         const body = await response.json().catch(() => ({})) as {
           error?:              string;
           message?:            string;
@@ -281,6 +284,8 @@ export class FilesAppFilesService {
         : typeof saved.updatedAt === 'string'
           ? saved.updatedAt
           : null;
+
+      this.previewFolderCache?.invalidateFolder(session.collectionId, this.parentFolder(pathCheck.fullPath));
 
       return {
         ok:   true,
@@ -543,6 +548,8 @@ export class FilesAppFilesService {
     if (!Array.isArray(paths) || paths.length === 0) {
       return;
     }
+
+    this.previewFolderCache?.invalidatePaths(entry.collectionId, paths);
 
     const timestamp = this.now();
 
