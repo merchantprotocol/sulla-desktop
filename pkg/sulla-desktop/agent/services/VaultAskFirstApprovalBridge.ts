@@ -188,7 +188,9 @@ export class VaultAskFirstApprovalBridge implements VaultAskFirstExecutor {
       }
       let minted: Awaited<ReturnType<VaultApprovalClientPort['approve']>>;
       try {
-        minted = await approvalClient.approve(operationId, options.signal);
+        minted = options.signal
+          ? await approvalClient.approve(operationId, options.signal)
+          : await approvalClient.approve(operationId);
       } catch (approveError) {
         if (options.signal?.aborted) {
           throw new VaultBrokerError(
