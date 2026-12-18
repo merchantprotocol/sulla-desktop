@@ -159,6 +159,35 @@ describe('bookmarkService · Live sync broadcasts and folder-pin hardening', () 
     await expect(bookmarkService.update(folder.id, { pinned: true })).rejects.toThrow('Folders cannot be pinned');
     expect(broadcastSend).not.toHaveBeenCalled();
   });
+
+  // Story: Updating a legacy bookmark row whose existing URL predates current URL normalization completes cleanly without crashing (NIT-2)
+  // Asked: 2026-12-17 · Source: START-PAGE-PILLS-BRIEF.md / ACCEPTANCE-start-page-pills.md (A2, B1; remediation b5f2df88 NIT-2)
+  // Catches: bookmarkService.update throwing on a legacy stored URL that fails normalizeBookmarkUrl()
+  it('updates a legacy bookmark row whose stored URL fails normalizeBookmarkUrl without crashing', async() => {
+    const { db, broadcastSend } = await setupBookmarksDb();
+
+    await db.query(
+      `INSERT INTO browser_bookmarks (id, parent_id, kind, title, url, favicon, position, pinned, pinned_position)
+       VALUES ($1, NULL, 'bookmark', $2, $3, $4, 1, FALSE, NULL)`,
+      ['legacy-1', 'Legacy Row', 'not a valid url', 'data:image/png;base64,old'],
+    );
+    await db.query(
+      `INSERT INTO browser_bookmarks (id, parent_id, kind, title, url, favicon, position, pinned, pinned_position)
+       VALUES ($1, NULL, 'bookmark', $2, $3, $4, 2, FALSE, NULL)`,
+      ['legacy-2', 'Legacy Bad Scheme', 'ftp://legacy.example/archive', 'data:image/png;base64,old2'],
+    );
+
+    const renamed = await bookmarkService.update('legacy-1', { title: 'Legacy Renamed', pinned: true });
+    expect(renamed).toMatchObject({ id: 'legacy-1', title: 'Legacy Renamed', url: 'not a valid url', pinned: true });
+
+    const migrated = await bookmarkService.update('legacy-2', { url: 'https://migrated.example/docs', title: 'Migrated' });
+    expect(migrated).toMatchObject({ id: 'legacy-2', title: 'Migrated', url: 'https://migrated.example/docs' });
+    expect(broadcastSend).toHaveBeenCalledWith('bookmarks:changed');
+
+    // Origin changed from legacy unnormalizable URL to https://migrated.example -> stale favicon cleared.
+    const rowAfter = await db.query<{ favicon: string | null }>('SELECT favicon FROM browser_bookmarks WHERE id = $1', ['legacy-2']);
+    expect(rowAfter.rows[0]?.favicon).toBeNull();
+  });
 });
 
 describe('bookmarks/* agent tools · Pinning, querying, and exact tool-name preservation', () => {
@@ -255,6 +284,46 @@ describe('bookmarks/* agent tools · Pinning, querying, and exact tool-name pres
     expect(badUrlRes.success).toBe(false);
 
     expect(broadcastSend).toHaveBeenCalledWith('bookmarks:changed');
+  });
+
+  // Story: bookmarks_add validates URL and pinnedPosition preconditions before creating destination folders so failed calls never leave orphan folders (SF-5)
+  // Asked: 2026-12-17 · Source: START-PAGE-PILLS-BRIEF.md / ACCEPTANCE-start-page-pills.md (A7, B1; remediation b5f2df88 SF-5)
+  // Catches: invalid URL or pinnedPosition without pinned: true creating nested folderPath records before failing validation
+  it('rejects invalid URLs and pinnedPosition without pinned: true before resolveDestination creates any folders', async() => {
+    const { broadcastSend } = await setupBookmarksDb();
+    const addTool = configureTool(new BookmarksAddWorker(), 'bookmarks_add');
+
+    const badUrlRes = await addTool.invoke({
+      url:        'javascript:alert(1)',
+      title:      'Injected',
+      folderPath: 'OrphanParentA/OrphanChildA',
+      pinned:     true,
+    });
+    expect(badUrlRes.success).toBe(false);
+
+    const posWithoutPinRes = await addTool.invoke({
+      url:            'https://valid.example/page',
+      title:          'Missing Pin Flag',
+      folderPath:     'OrphanParentB/OrphanChildB',
+      pinnedPosition: 1,
+    });
+    expect(posWithoutPinRes.success).toBe(false);
+    expect(posWithoutPinRes.error).toContain('pinnedPosition requires pinned to be true');
+
+    const posWithFalsePinRes = await addTool.invoke({
+      url:            'https://valid.example/page-2',
+      title:          'False Pin Flag',
+      folderPath:     'OrphanParentC/OrphanChildC',
+      pinned:         false,
+      pinnedPosition: 2,
+    });
+    expect(posWithFalsePinRes.success).toBe(false);
+    expect(posWithFalsePinRes.error).toContain('pinnedPosition requires pinned to be true');
+
+    // Zero orphan folders or bookmarks were created and zero broadcasts fired.
+    const allRows = await bookmarkService.list();
+    expect(allRows).toEqual([]);
+    expect(broadcastSend).not.toHaveBeenCalled();
   });
 });
 

@@ -132,6 +132,16 @@ describe('WorkspaceTabRequestValidator', () => {
     });
 
     expect(WorkspaceTabRequestValidator.validate({
+      mode: 'browser',
+      url: 'http://localhost:30201/',
+      title: 'Local Service',
+    })).toEqual({
+      mode: 'browser',
+      url: 'http://localhost:30201/',
+      title: 'Local Service',
+    });
+
+    expect(WorkspaceTabRequestValidator.validate({
       mode: 'artifact',
       artifactId: '  art_123  ',
       title: 'Q4 Report',
@@ -157,6 +167,9 @@ describe('WorkspaceTabRequestValidator', () => {
       { mode: 'browser', url: 'javascript:alert(1)' },
       { mode: 'browser', url: 'data:text/html,hi' },
       { mode: 'browser', url: 'file:///etc/passwd' },
+      { mode: 'browser', url: 'file:///Users/jonathon/dashboard.html' },
+      { mode: 'browser', url: 'ftp://example.com/archive.zip' },
+      { mode: 'browser', url: 'sulla-file://file_1?path=index.html' },
       { mode: 'browser', url: 'app://./index.html' },
       { mode: 'browser', url: 'https://example.com', reuseExisting: 'yes' },
       { mode: 'paper', documentFile: { fileId: 'file_1', path: 'a.html', reloadNonce: Number.POSITIVE_INFINITY } },

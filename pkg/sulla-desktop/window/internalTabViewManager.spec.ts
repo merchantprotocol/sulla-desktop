@@ -1218,10 +1218,10 @@ describe('InternalTabViewManager · Start-Page Pills routing, B4 fresh reload & 
     });
   });
 
-  // Story: Sandboxed Sulla Files HTML preview iframes inside internal tabs cannot pop out or navigate to external or cross-token origins
-  // Asked: 2026-12-17 · Source: START-PAGE-PILLS-BRIEF.md / ACCEPTANCE-start-page-pills.md (A9, B3; decision eeb4a86c-1d71-4e65-9fb1-85dc7a05e7f2)
-  // Catches: preview iframes opening external popups (including noreferrer) or navigating frames outside their capability token origin
-  it('contains preview iframe popups and frame navigations strictly to the same capability token origin', () => {
+  // Story: Internal tab views deny all raw child popup windows (preview-initiated, opaque/noreferrer, and host-initiated) while containing preview iframe navigations and permitting trusted host preview transitions
+  // Asked: 2026-12-17 · Source: START-PAGE-PILLS-BRIEF.md / ACCEPTANCE-start-page-pills.md (A8, B3; decision eeb4a86c-1d71-4e65-9fb1-85dc7a05e7f2; remediation b5f2df88 MF-1/MF-2)
+  // Catches: preview or host popups spawning privileged BrowserWindows, opaque/noreferrer frames targeting app:/file:, or preview iframes escaping same-token origin while breaking host preview reloads/transitions
+  it('denies all popup windows and contains preview iframe navigations while allowing trusted host preview transitions', () => {
     const owner = ownerWindow(405);
     const instance = manager() as any;
     let windowOpenHandler: ((details: any) => { action: string }) | undefined;
@@ -1233,23 +1233,60 @@ describe('InternalTabViewManager · Start-Page Pills routing, B4 fresh reload & 
     wc.mainFrame = { framesInSubtree: [{ url: 'sulla-files-preview://tok-a/index.html' }] };
     instance.installPreviewContainment(wc);
 
+    // MF-1: Unconditional deny for preview-initiated popups (external, cross-token, AND same-token).
     expect(windowOpenHandler!({ frame: { url: 'sulla-files-preview://tok-a/index.html' }, url: 'https://evil.example/phish' })).toEqual({ action: 'deny' });
     expect(windowOpenHandler!({ frame: { url: 'sulla-files-preview://tok-a/index.html' }, url: 'sulla-files-preview://tok-b/secret.html' })).toEqual({ action: 'deny' });
-    expect(windowOpenHandler!({ frame: { url: 'sulla-files-preview://tok-a/index.html' }, url: 'sulla-files-preview://tok-a/sub.html' })).toEqual({ action: 'allow' });
-    // Defends against noreferrer popups where frame and referrer URLs are empty while a preview frame is mounted.
+    expect(windowOpenHandler!({ frame: { url: 'sulla-files-preview://tok-a/index.html' }, url: 'sulla-files-preview://tok-a/sub.html' })).toEqual({ action: 'deny' });
+    // MF-1: Opaque / noreferrer preview frames targeting external, app:, or file: schemes are all denied.
     expect(windowOpenHandler!({ url: 'https://evil.example/noreferrer' })).toEqual({ action: 'deny' });
+    expect(windowOpenHandler!({ url: 'app://./agent.html' })).toEqual({ action: 'deny' });
+    expect(windowOpenHandler!({ url: 'file:///etc/passwd' })).toEqual({ action: 'deny' });
+    expect(windowOpenHandler!({ frame: { url: 'about:blank' }, url: 'app://./agent.html' })).toEqual({ action: 'deny' });
+    expect(windowOpenHandler!({ frame: { url: 'about:srcdoc' }, url: 'file:///Users/test/secret.txt' })).toEqual({ action: 'deny' });
+    // MF-1: Host-initiated popups also default-deny (matching window/index.ts), even when no preview frame is mounted.
+    expect(windowOpenHandler!({ frame: { url: 'app://./agent.html' }, url: 'https://example.com' })).toEqual({ action: 'deny' });
+    wc.mainFrame = { framesInSubtree: [] };
+    expect(windowOpenHandler!({ frame: { url: 'app://./agent.html' }, url: 'app://./other.html' })).toEqual({ action: 'deny' });
+    expect(windowOpenHandler!({ frame: { url: 'file:///app/index.html' }, url: 'https://example.com' })).toEqual({ action: 'deny' });
 
     const navHandler = wc.listeners['will-frame-navigate'];
-    const externalNav = { frame: { url: 'sulla-files-preview://tok-a/index.html' }, url: 'https://evil.example', preventDefault: vi.fn() };
+    // Preview-initiated cross-origin and cross-token navigations are blocked.
+    const externalNav = { isMainFrame: false, frame: { url: 'sulla-files-preview://tok-a/index.html' }, url: 'https://evil.example', preventDefault: vi.fn() };
     navHandler(externalNav);
     expect(externalNav.preventDefault).toHaveBeenCalledOnce();
 
-    const crossTokenNav = { frame: { url: 'about:blank' }, initiator: { url: 'sulla-files-preview://tok-a/index.html' }, url: 'sulla-files-preview://tok-b/other.html', preventDefault: vi.fn() };
+    const crossTokenNav = { isMainFrame: false, frame: { url: 'about:blank' }, initiator: { url: 'sulla-files-preview://tok-a/index.html' }, url: 'sulla-files-preview://tok-b/other.html', preventDefault: vi.fn() };
     navHandler(crossTokenNav);
     expect(crossTokenNav.preventDefault).toHaveBeenCalledOnce();
 
-    const sameTokenNav = { frame: { url: 'sulla-files-preview://tok-a/index.html' }, url: 'sulla-files-preview://tok-a/details.html', preventDefault: vi.fn() };
+    const sameTokenNav = { isMainFrame: false, frame: { url: 'sulla-files-preview://tok-a/index.html' }, url: 'sulla-files-preview://tok-a/details.html', preventDefault: vi.fn() };
     navHandler(sameTokenNav);
     expect(sameTokenNav.preventDefault).not.toHaveBeenCalled();
+
+    // MF-2: Host-initiated iframe transitions are permitted for about:srcdoc, about:blank, and fresh preview tokens.
+    const hostToSrcdoc = { isMainFrame: false, frame: { url: 'sulla-files-preview://tok-a/index.html' }, initiator: { url: 'app://./agent.html' }, url: 'about:srcdoc', preventDefault: vi.fn() };
+    navHandler(hostToSrcdoc);
+    expect(hostToSrcdoc.preventDefault).not.toHaveBeenCalled();
+
+    const hostToBlank = { isMainFrame: false, frame: { url: 'sulla-files-preview://tok-a/index.html' }, initiator: 'file:///app/agent.html', url: 'about:blank', preventDefault: vi.fn() };
+    navHandler(hostToBlank);
+    expect(hostToBlank.preventDefault).not.toHaveBeenCalled();
+
+    const hostToFreshToken = { isMainFrame: false, frame: { url: 'sulla-files-preview://tok-a/index.html' }, initiator: { url: 'app://./agent.html' }, url: 'sulla-files-preview://tok-rotated/index.html', preventDefault: vi.fn() };
+    navHandler(hostToFreshToken);
+    expect(hostToFreshToken.preventDefault).not.toHaveBeenCalled();
+
+    // MF-2: Non-preview host-initiated iframe targets (external, file:, or empty-host preview URL) are blocked.
+    const hostToEvil = { isMainFrame: false, frame: { url: 'sulla-files-preview://tok-a/index.html' }, initiator: { url: 'app://./agent.html' }, url: 'https://evil.example/', preventDefault: vi.fn() };
+    navHandler(hostToEvil);
+    expect(hostToEvil.preventDefault).toHaveBeenCalledOnce();
+
+    const hostToFile = { isMainFrame: false, frame: { url: 'sulla-files-preview://tok-a/index.html' }, initiator: { url: 'app://./agent.html' }, url: 'file:///etc/passwd', preventDefault: vi.fn() };
+    navHandler(hostToFile);
+    expect(hostToFile.preventDefault).toHaveBeenCalledOnce();
+
+    const hostToEmptyPreviewHost = { isMainFrame: false, frame: { url: 'sulla-files-preview://tok-a/index.html' }, initiator: { url: 'app://./agent.html' }, url: 'sulla-files-preview:///index.html', preventDefault: vi.fn() };
+    navHandler(hostToEmptyPreviewHost);
+    expect(hostToEmptyPreviewHost.preventDefault).toHaveBeenCalledOnce();
   });
 });

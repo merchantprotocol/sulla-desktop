@@ -67,9 +67,15 @@ describe('DashboardPromptBridgeGuard', () => {
       reason: 'missing-user-gesture',
     });
 
-    // Non-gesture events (mouseMove/mouseWheel) and synthetic inputs cannot authorize dispatch.
-    wc.emitInput('mouseMove');
-    wc.emitInput('mouseWheel');
+    // Non-gesture events (mouseMove/mouseWheel), non-activating key/mouse phases (mouseDown/keyUp/rawKeyDown, MF-3), and synthetic inputs cannot arm a gesture.
+    for (const nonActivatingInput of ['mouseMove', 'mouseWheel', 'mouseDown', 'keyUp', 'rawKeyDown']) {
+      wc.emitInput(nonActivatingInput);
+      now += 10;
+      expect(guard.validateAndConsume(wc as any, { action: 'send-prompt', prompt: `Blocked ${ nonActivatingInput }` })).toEqual({
+        ok:     false,
+        reason: 'missing-user-gesture',
+      });
+    }
     synthetic = true;
     wc.emitInput('mouseUp');
     synthetic = false;
@@ -79,8 +85,8 @@ describe('DashboardPromptBridgeGuard', () => {
       reason: 'missing-user-gesture',
     });
 
-    // Stale gesture (> 1000ms old) is rejected and cleared.
-    wc.emitInput('mouseDown');
+    // Stale gesture (> 1000ms old) from a valid activating input (mouseUp) is rejected and cleared.
+    wc.emitInput('mouseUp');
     now += DashboardPromptBridgeGuard.GESTURE_WINDOW_MS + 1;
     expect(guard.validateAndConsume(wc as any, { action: 'send-prompt', prompt: 'Too late' })).toEqual({
       ok: false,
