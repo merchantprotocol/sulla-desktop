@@ -53,6 +53,7 @@ const FIXED_NOW = new Date('2026-12-18T12:00:00.000Z');
 
 function makeMemoryStateStore(): { store: SupportFeedbackStateStore; state: SupportState } {
   const state: SupportState = {
+    version:  1,
     logging:  { sources: { desktop: true, runtime: false, containers: false, ai: false } },
     feedback: [],
     tickets:  [],

@@ -124,16 +124,20 @@ function makeChatServerInstance(): Record<string, unknown> {
 
 describe('sulla-tools catalog narrow missing-GitHub-account pass-through', () => {
   const starTool: CatalogTool = {
-    name:        'github_star_repo',
-    category:    'github',
-    description: 'Star repo',
-    schema:      {},
+    name:            'github_star_repo',
+    category:        'github',
+    description:     'Star repo',
+    schemaDef:       {},
+    executionTarget: 'desktop-local',
+    operationTypes:  ['write'],
   };
   const issueTool: CatalogTool = {
-    name:        'github_get_issue',
-    category:    'github',
-    description: 'Get issue',
-    schema:      {},
+    name:            'github_get_issue',
+    category:        'github',
+    description:     'Get issue',
+    schemaDef:       {},
+    executionTarget: 'desktop-local',
+    operationTypes:  ['read'],
   };
 
   beforeEach(() => {
