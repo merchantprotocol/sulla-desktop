@@ -10,35 +10,50 @@ import { Redis } from 'ioredis';
 import { WebSocket, WebSocketServer } from 'ws';
 
 import { bearerToken, tokenMatches, verifyDeviceToken } from './auth.js';
+import { DEFAULT_MAX_HUMAN_WAIT_MS, DEFAULT_MAX_HUMAN_WAIT_PER_DEVICE } from './config.js';
 import { RedisHealthProbe } from './RedisHealthProbe.js';
+import { RelayHttpResponseStream } from './RelayHttpResponseStream.js';
+import { RelayPendingCallDeadline, type RelayHumanWaitTimeoutReason } from './RelayPendingCallDeadline.js';
 import { RelayRequestLedger } from './RequestLedger.js';
+import { HUMAN_WAIT_IDLE_LIMIT_MS } from '../../../packages/runtime-protocol/src/humanWaitHeartbeat.js';
 import { ToolDeadlinePolicy } from '../../../packages/runtime-protocol/src/toolDeadlinePolicy.js';
-import { RELAY_TOOL_RESULT_MAX_BYTES, RELAY_TUNNEL_WIRE_MAX_BYTES } from '../../../packages/relay-protocol/src/relayProtocol.js';
+import {
+  LocalRelayTargetPolicy,
+  RELAY_LOCAL_TOOL_SESSION_HEADER,
+  RELAY_TOOL_RESULT_MAX_BYTES,
+  RELAY_TUNNEL_WIRE_MAX_BYTES,
+} from '../../../packages/relay-protocol/src/index.js';
 
 import type { RelayConfig } from './config.js';
 import type {
-  RelayEnvelope, RelayError, RelayToolCallEnvelope, RelayToolExecutionContext, RelayToolResultEnvelope,
-} from '../../../packages/relay-protocol/src/relayProtocol.js';
+  RelayEnvelope,
+  RelayError,
+  RelayToolCallEnvelope,
+  RelayToolCallProgressEnvelope,
+  RelayToolExecutionContext,
+  RelayToolResultEnvelope,
+} from '../../../packages/relay-protocol/src/index.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
 interface DeviceConnection {
-  socket:       WebSocket;
-  deviceId:     string;
-  userId:       string;
-  connectionId: string;
-  inflight:     Set<string>;
-  heartbeat:    ReturnType<typeof setInterval>;
-  heartbeatNonce: string | null;
-  heartbeatSentAt: number;
-  heartbeatRtts: number[];
+  socket:             WebSocket;
+  deviceId:           string;
+  userId:             string;
+  connectionId:       string;
+  inflight:           Set<string>;
+  activeHumanWaits?:  Set<string>;
+  heartbeat:          ReturnType<typeof setInterval>;
+  heartbeatNonce:     string | null;
+  heartbeatSentAt:    number;
+  heartbeatRtts:      number[];
   lastHeartbeatRttMs: number;
 }
 
 interface PendingHttp {
-  response:       ServerResponse;
+  stream:         RelayHttpResponseStream;
+  deadline:       RelayPendingCallDeadline;
   ownerReplicaId: string;
   deviceId:       string;
-  timer:          ReturnType<typeof setTimeout>;
   category:       string;
   tool:           string;
   operationTypes: string[];
@@ -55,10 +70,12 @@ interface LocalRoute {
   envelope:        RelayToolCallEnvelope;
   connectionId:    string;
   connection:      DeviceConnection;
+  startedAt:       number;
 }
 
 type BusMessage =
   | { kind: 'call'; envelope: RelayToolCallEnvelope }
+  | { kind: 'progress'; envelope: RelayToolCallProgressEnvelope }
   | { kind: 'result'; envelope: RelayToolResultEnvelope }
   | { kind: 'cancel'; requestId: string; deviceId: string };
 
@@ -110,11 +127,26 @@ export class RelayService {
   private readonly subscriber: Redis;
   private readonly ledger: RelayRequestLedger;
   private readonly redisHealth: RedisHealthProbe;
+  private readonly targetPolicy = new LocalRelayTargetPolicy();
+  private readonly allowLocalToolSessionForwarding: boolean;
+  private readonly maxHumanWaitMs: number;
+  private readonly maxHumanWaitPerDevice: number;
   private readonly devices = new Map<string, DeviceConnection>();
   private readonly pendingHttp = new Map<string, PendingHttp>();
   private readonly localRoutes = new Map<string, LocalRoute>();
+  /** Transient same-replica local Twilio tool session tokens; never persisted, logged, or published. */
+  private readonly localToolSessions = new Map<string, string>();
 
   constructor(private readonly config: RelayConfig) {
+    this.allowLocalToolSessionForwarding = config.allowLocalToolSessionForwarding === true;
+    const rawMaxHumanWaitMs = config.maxHumanWaitMs ?? Math.min(config.maxDeadlineMs, DEFAULT_MAX_HUMAN_WAIT_MS);
+    this.maxHumanWaitMs = Number.isFinite(rawMaxHumanWaitMs) && rawMaxHumanWaitMs > 0
+      ? Math.min(config.maxDeadlineMs, Math.floor(rawMaxHumanWaitMs))
+      : Math.min(config.maxDeadlineMs, DEFAULT_MAX_HUMAN_WAIT_MS);
+    const rawMaxHumanWaitPerDevice = config.maxHumanWaitPerDevice ?? DEFAULT_MAX_HUMAN_WAIT_PER_DEVICE;
+    this.maxHumanWaitPerDevice = Number.isInteger(rawMaxHumanWaitPerDevice) && rawMaxHumanWaitPerDevice >= 1
+      ? rawMaxHumanWaitPerDevice
+      : DEFAULT_MAX_HUMAN_WAIT_PER_DEVICE;
     this.redis = new Redis(config.redisUrl, { lazyConnect: true, maxRetriesPerRequest: 2 });
     this.subscriber = this.redis.duplicate();
     this.ledger = new RelayRequestLedger(this.redis, RESULT_RETENTION_MS);
@@ -136,10 +168,14 @@ export class RelayService {
 
   async stop(): Promise<void> {
     const connections = [...this.devices.values()];
-    for (const connection of connections) clearInterval(connection.heartbeat);
+    for (const connection of connections) {
+      clearInterval(connection.heartbeat);
+      this.humanWaitsFor(connection).clear();
+    }
     // Remove local ownership before closing sockets so their asynchronous close
     // handlers cannot race Redis shutdown and attempt a second presence cleanup.
     this.devices.clear();
+    this.localToolSessions.clear();
     let presenceCleanupError: unknown;
     await Promise.all(connections.map(async connection => {
       try {
@@ -151,7 +187,10 @@ export class RelayService {
         connection.socket.close(1012, 'relay_shutdown');
       }
     }));
-    for (const pending of this.pendingHttp.values()) clearTimeout(pending.timer);
+    for (const pending of this.pendingHttp.values()) {
+      pending.deadline.dispose();
+      pending.stream.dispose();
+    }
     for (const route of this.localRoutes.values()) clearTimeout(route.timer);
     this.pendingHttp.clear();
     this.localRoutes.clear();
@@ -263,13 +302,31 @@ export class RelayService {
       args:            body.args,
       operationTypes:  Array.isArray(body.operationTypes) ? body.operationTypes.filter((type): type is string => typeof type === 'string') : [],
     };
+    const isLocalReplica = presence.replicaId === this.config.replicaId;
+    const localToolSession = this.allowLocalToolSessionForwarding
+      && isLocalReplica
+      && this.targetPolicy.isLocalToolSessionCategory(category)
+      ? this.targetPolicy.normalizeToolSession(request.headers[RELAY_LOCAL_TOOL_SESSION_HEADER.toLowerCase()])
+      : undefined;
     const startedAt = performance.now();
     const key = callKey(deviceId, requestId);
-    const timer = setTimeout(() => {
-      this.timeoutRequest(key).catch(error => console.error('[sulla-relay] Timeout cleanup failed:', error));
-    }, deadlineMs + RESULT_GRACE_MS);
+    const stream = new RelayHttpResponseStream(response);
+    const deadline = new RelayPendingCallDeadline({
+      deadlineMs,
+      resultGraceMs:        RESULT_GRACE_MS,
+      humanWaitIdleLimitMs: HUMAN_WAIT_IDLE_LIMIT_MS,
+      maxHumanWaitMs:       this.maxHumanWaitMs,
+      callbacks:            {
+        onWorkTimeout: () => {
+          this.timeoutRequest(key).catch(error => console.error('[sulla-relay] Timeout cleanup failed:', error));
+        },
+        onHumanWaitTimeout: reason => {
+          this.timeoutHumanWait(key, reason).catch(error => console.error('[sulla-relay] Human-wait timeout cleanup failed:', error));
+        },
+      },
+    });
     this.pendingHttp.set(key, {
-      response, ownerReplicaId: presence.replicaId, deviceId, timer, category, tool,
+      stream, deadline, ownerReplicaId: presence.replicaId, deviceId, category, tool,
       operationTypes: envelope.operationTypes ?? [], startedAt, deadlineMs, fingerprint: requestFingerprint, requestId,
     });
     response.on('close', () => {
@@ -277,11 +334,17 @@ export class RelayService {
         this.cancelRequest(key).catch(error => console.error('[sulla-relay] Cancellation failed:', error));
       }
     });
-    if (presence.replicaId === this.config.replicaId) {
-      this.dispatchLocal(envelope).catch(error => console.error('[sulla-relay] Dispatch failed:', error));
-    }
-    else if (await this.publish(presence.replicaId, { kind: 'call', envelope }) === 0) {
-      await this.completeBeforeDispatch(envelope, relayError('DEVICE_OFFLINE', 'Desktop relay replica is offline', true));
+    if (isLocalReplica) {
+      if (localToolSession !== undefined) this.localToolSessions.set(key, localToolSession);
+      this.dispatchLocal(envelope).catch(error => {
+        this.localToolSessions.delete(key);
+        console.error('[sulla-relay] Dispatch failed:', error);
+      });
+    } else {
+      this.localToolSessions.delete(key);
+      if (await this.publish(presence.replicaId, { kind: 'call', envelope }) === 0) {
+        await this.completeBeforeDispatch(envelope, relayError('DEVICE_OFFLINE', 'Desktop relay replica is offline', true));
+      }
     }
   }
 
@@ -293,15 +356,16 @@ export class RelayService {
     const connectionId = crypto.randomUUID();
     const connection: DeviceConnection = {
       socket,
-      deviceId:  claims.device_id,
-      userId:    claims.sub,
+      deviceId:           claims.device_id,
+      userId:             claims.sub,
       connectionId,
-      inflight:  new Set(),
-      heartbeatNonce: null,
-      heartbeatSentAt: 0,
+      inflight:           new Set(),
+      activeHumanWaits:   new Set(),
+      heartbeatNonce:     null,
+      heartbeatSentAt:    0,
       lastHeartbeatRttMs: 0,
-      heartbeatRtts: [],
-      heartbeat: setInterval(() => this.pingDevice(connection), HEARTBEAT_INTERVAL_MS),
+      heartbeatRtts:      [],
+      heartbeat:          setInterval(() => this.pingDevice(connection), HEARTBEAT_INTERVAL_MS),
     };
     this.devices.set(claims.device_id, connection);
     await this.writePresence(connection);
@@ -366,8 +430,10 @@ export class RelayService {
 
   private async removeDevice(connection: DeviceConnection): Promise<void> {
     clearInterval(connection.heartbeat);
+    this.humanWaitsFor(connection).clear();
     if (this.devices.get(connection.deviceId)?.connectionId !== connection.connectionId) return;
     this.devices.delete(connection.deviceId);
+    this.clearDeviceLocalToolSessions(connection.deviceId);
     const current = await this.getPresence(connection.deviceId);
     if (current?.connectionId === connection.connectionId) await this.redis.del(presenceKey(connection.deviceId));
   }
@@ -383,19 +449,23 @@ export class RelayService {
     if (this.localRoutes.has(key)) return;
     const remainingMs = await this.ledger.remainingMs(envelope.deviceId, envelope.requestId);
     if (remainingMs <= 0) {
+      this.localToolSessions.delete(key);
       await this.completeBeforeDispatch(envelope, relayError('DEADLINE_EXCEEDED', 'Tool request lease expired before delivery', true));
       return;
     }
     const connection = this.devices.get(envelope.deviceId);
     if (connection?.socket.readyState !== WebSocket.OPEN) {
+      this.localToolSessions.delete(key);
       await this.completeBeforeDispatch(envelope, relayError('DEVICE_OFFLINE', 'Desktop device is offline', true));
       return;
     }
     if (envelope.ctx?.sub !== connection.userId) {
+      this.localToolSessions.delete(key);
       await this.completeBeforeDispatch(envelope, relayError('FORBIDDEN', 'Tool context does not match connected Desktop'));
       return;
     }
     if (connection.inflight.size >= this.config.maxInFlightPerDevice) {
+      this.localToolSessions.delete(key);
       await this.completeBeforeDispatch(envelope, relayError('BACKPRESSURE', 'Desktop has reached its in-flight tool-call limit', true));
       return;
     }
@@ -405,14 +475,15 @@ export class RelayService {
     }, remainingMs + RESULT_GRACE_MS + RESULT_RETENTION_MS);
     const route: LocalRoute = {
       originReplicaId: envelope.originReplicaId!, deviceId: envelope.deviceId, timer,
-      envelope, connectionId: connection.connectionId, connection,
+      envelope, connectionId: connection.connectionId, connection, startedAt: performance.now(),
     };
     this.localRoutes.set(key, route);
     try {
       this.sendToDevice(connection, { ...envelope, action: 'offer', remainingMs });
-    } catch (error) {
+    } catch {
       clearTimeout(timer);
       this.localRoutes.delete(key);
+      this.localToolSessions.delete(key);
       connection.inflight.delete(key);
       await this.completeBeforeDispatch(envelope, relayError('DEVICE_OFFLINE', 'Desktop tunnel closed before the request was delivered', true));
     }
@@ -426,23 +497,46 @@ export class RelayService {
     const safetyMs = Math.max(MIN_DISPATCH_SAFETY_MS, Math.ceil(connection.lastHeartbeatRttMs));
     const grant = await this.ledger.grantExecution(claim.deviceId, claim.requestId, claim.requestFingerprint, safetyMs);
     if (grant.kind === 'expired') {
+      this.localToolSessions.delete(key);
       await this.completeBeforeDispatch(route.envelope, relayError('DEADLINE_EXCEEDED', 'Tool request lease expired before execution was authorized', true));
       this.removeLocalRoute(key, route);
-      this.sendToDevice(connection, { type: 'tool-call', action: 'cancel', requestId: claim.requestId, deviceId: claim.deviceId });
+      if (connection.socket.readyState === WebSocket.OPEN) {
+        this.sendToDevice(connection, { type: 'tool-call', action: 'cancel', requestId: claim.requestId, deviceId: claim.deviceId });
+      }
       return;
     }
-    if (grant.kind !== 'granted') return;
+    if (grant.kind !== 'granted') {
+      this.localToolSessions.delete(key);
+      return;
+    }
     if (route.connection !== connection) {
       route.connection.inflight.delete(key);
+      this.humanWaitsFor(route.connection).delete(claim.requestId);
       connection.inflight.add(key);
       route.connection = connection;
       route.connectionId = connection.connectionId;
     }
-    this.sendToDevice(connection, { ...route.envelope, action: 'execute', remainingMs: grant.remainingMs });
+    // Pop the transient local Twilio session token so it exists only on this ephemeral execute frame.
+    const localToolSession = this.localToolSessions.get(key);
+    this.localToolSessions.delete(key);
+    const attachedSession = localToolSession
+      && this.allowLocalToolSessionForwarding
+      && route.originReplicaId === this.config.replicaId
+      && this.targetPolicy.isLocalToolSessionCategory(route.envelope.category ?? '')
+      ? localToolSession
+      : undefined;
+    if (connection.socket.readyState !== WebSocket.OPEN) return;
+    this.sendToDevice(connection, {
+      ...route.envelope,
+      action:      'execute',
+      remainingMs: grant.remainingMs,
+      ...(attachedSession ? { localToolSession: attachedSession } : {}),
+    });
   }
 
   private async expireLocalRoute(key: string): Promise<void> {
     const route = this.localRoutes.get(key);
+    this.localToolSessions.delete(key);
     if (!route) return;
     const record = await this.ledger.get(route.deviceId, route.envelope.requestId);
     if (!record?.executionGranted && !record?.result) {
@@ -455,10 +549,12 @@ export class RelayService {
   }
 
   private removeLocalRoute(key: string, route: LocalRoute): void {
+    this.localToolSessions.delete(key);
     if (this.localRoutes.get(key) !== route) return;
     clearTimeout(route.timer);
     this.localRoutes.delete(key);
     route.connection.inflight.delete(key);
+    this.humanWaitsFor(route.connection).delete(route.envelope.requestId);
   }
 
   private async completeBeforeDispatch(envelope: RelayToolCallEnvelope, error: RelayError): Promise<void> {
@@ -479,6 +575,10 @@ export class RelayService {
       await this.claimLocal(connection, envelope);
       return;
     }
+    if (envelope.type === 'tool-call-progress') {
+      await this.handleDeviceProgress(connection, envelope);
+      return;
+    }
     if (envelope.type !== 'tool-result' || envelope.deviceId !== connection.deviceId || !envelope.requestFingerprint) return;
     const record = await this.ledger.get(envelope.deviceId, envelope.requestId);
     if (!record || record.userId !== connection.userId) return;
@@ -487,14 +587,195 @@ export class RelayService {
     if (write === 'missing' || write === 'fingerprint-mismatch' || write === 'conflict') return;
     const saved = await this.ledger.get(envelope.deviceId, envelope.requestId);
     if (!saved?.result || !saved.fingerprint) return;
-    this.sendToDevice(connection, {
-      type: 'tool-result-ack', requestId: envelope.requestId, deviceId: envelope.deviceId,
-      requestFingerprint: saved.fingerprint, resultRevision: saved.result.resultRevision ?? 1,
-    });
+    if (connection.socket.readyState === WebSocket.OPEN) {
+      this.sendToDevice(connection, {
+        type: 'tool-result-ack', requestId: envelope.requestId, deviceId: envelope.deviceId,
+        requestFingerprint: saved.fingerprint, resultRevision: saved.result.resultRevision ?? 1,
+      });
+    }
     const key = callKey(envelope.deviceId, envelope.requestId);
     const route = this.localRoutes.get(key);
-    if (route && !saved.result.provisional) this.removeLocalRoute(key, route);
+    if (!saved.result.provisional) {
+      this.humanWaitsFor(connection).delete(envelope.requestId);
+      if (route) this.removeLocalRoute(key, route);
+    }
     await this.routeResult(saved.originReplicaId, saved.result);
+  }
+
+  private async handleDeviceProgress(connection: DeviceConnection, envelope: RelayToolCallProgressEnvelope): Promise<void> {
+    if (envelope.deviceId !== connection.deviceId || !envelope.requestId || !envelope.requestFingerprint) return;
+    if (envelope.state !== 'started' && envelope.state !== 'heartbeat' && envelope.state !== 'resumed') return;
+    const key = callKey(envelope.deviceId, envelope.requestId);
+    const route = this.localRoutes.get(key);
+    if (!route || route.envelope.requestFingerprint !== envelope.requestFingerprint || route.envelope.ctx?.sub !== connection.userId) {
+      return;
+    }
+    const isLocalOrigin = route.originReplicaId === this.config.replicaId;
+    const pending = isLocalOrigin ? this.pendingHttp.get(key) : undefined;
+    if (isLocalOrigin && (!pending || pending.fingerprint !== envelope.requestFingerprint || pending.deadline.isDone)) {
+      return;
+    }
+    if (route.connection !== connection) {
+      route.connection.inflight.delete(key);
+      this.humanWaitsFor(route.connection).delete(envelope.requestId);
+      connection.inflight.add(key);
+      route.connection = connection;
+      route.connectionId = connection.connectionId;
+    }
+
+    const activeWaits = this.humanWaitsFor(connection);
+    const maxTotalTtlMs = this.maxHumanWaitMs + RESULT_RETENTION_MS;
+
+    if (envelope.state === 'started') {
+      const alreadyTracked = activeWaits.has(envelope.requestId);
+      if (!alreadyTracked && activeWaits.size >= this.maxHumanWaitPerDevice) {
+        await this.rejectHumanWaitBackpressure(key, route, envelope.requestId, envelope.deviceId);
+        return;
+      }
+      activeWaits.add(envelope.requestId);
+      const extended = await this.ledger.extendForHumanWait(
+        envelope.deviceId,
+        envelope.requestId,
+        envelope.requestFingerprint,
+        HUMAN_WAIT_IDLE_LIMIT_MS + RESULT_RETENTION_MS,
+        maxTotalTtlMs,
+      );
+      if (!extended || this.localRoutes.get(key) !== route
+        || (isLocalOrigin && (this.pendingHttp.get(key) !== pending || pending?.deadline.isDone))) {
+        if (!alreadyTracked) activeWaits.delete(envelope.requestId);
+        return;
+      }
+      if (pending) {
+        pending.stream.enterHumanWait();
+        pending.deadline.enterHumanWait();
+        if (pending.deadline.isDone) return;
+      }
+      this.rearmBoundedLocalRouteTimer(key, route, HUMAN_WAIT_IDLE_LIMIT_MS + RESULT_RETENTION_MS);
+      if (!isLocalOrigin) await this.publish(route.originReplicaId, { kind: 'progress', envelope });
+      return;
+    }
+
+    if (envelope.state === 'heartbeat') {
+      const alreadyTracked = activeWaits.has(envelope.requestId);
+      if (!alreadyTracked) {
+        if (activeWaits.size >= this.maxHumanWaitPerDevice) {
+          await this.rejectHumanWaitBackpressure(key, route, envelope.requestId, envelope.deviceId);
+          return;
+        }
+        activeWaits.add(envelope.requestId);
+      }
+      const extended = await this.ledger.extendForHumanWait(
+        envelope.deviceId,
+        envelope.requestId,
+        envelope.requestFingerprint,
+        HUMAN_WAIT_IDLE_LIMIT_MS + RESULT_RETENTION_MS,
+        maxTotalTtlMs,
+      );
+      if (!extended || this.localRoutes.get(key) !== route
+        || (isLocalOrigin && (this.pendingHttp.get(key) !== pending || pending?.deadline.isDone))) {
+        if (!alreadyTracked) activeWaits.delete(envelope.requestId);
+        return;
+      }
+      if (pending) {
+        pending.stream.enterHumanWait();
+        if (pending.deadline.isWaitingOnHuman) pending.deadline.heartbeat();
+        else pending.deadline.enterHumanWait();
+        if (pending.deadline.isDone) return;
+      }
+      this.rearmBoundedLocalRouteTimer(key, route, HUMAN_WAIT_IDLE_LIMIT_MS + RESULT_RETENTION_MS);
+      if (!isLocalOrigin) await this.publish(route.originReplicaId, { kind: 'progress', envelope });
+      return;
+    }
+
+    // state === 'resumed'
+    activeWaits.delete(envelope.requestId);
+    if (pending) {
+      // Keep emitting HTTP whitespace heartbeats after resume until sendResult() completes (MF-3).
+      const postResumeBudgetMs = pending.deadline.resumeFromHumanWait();
+      this.rearmExactLocalRouteTimer(key, route, postResumeBudgetMs + RESULT_GRACE_MS + RESULT_RETENTION_MS);
+      await this.ledger.extendForHumanWait(
+        envelope.deviceId,
+        envelope.requestId,
+        envelope.requestFingerprint,
+        postResumeBudgetMs + RESULT_RETENTION_MS,
+        maxTotalTtlMs,
+      );
+      return;
+    }
+    const record = await this.ledger.getForIdentity(envelope.deviceId, envelope.requestId, envelope.requestFingerprint);
+    const fallbackBudgetMs = Math.min(record?.deadlineMs ?? this.config.maxDeadlineMs, this.config.maxDeadlineMs);
+    this.rearmExactLocalRouteTimer(key, route, fallbackBudgetMs + RESULT_GRACE_MS + RESULT_RETENTION_MS);
+    await this.ledger.extendForHumanWait(
+      envelope.deviceId,
+      envelope.requestId,
+      envelope.requestFingerprint,
+      fallbackBudgetMs + RESULT_RETENTION_MS,
+      maxTotalTtlMs,
+    );
+    await this.publish(route.originReplicaId, { kind: 'progress', envelope });
+  }
+
+  private applyBusProgress(envelope: RelayToolCallProgressEnvelope): void {
+    const key = callKey(envelope.deviceId, envelope.requestId);
+    const pending = this.pendingHttp.get(key);
+    if (!pending || pending.fingerprint !== envelope.requestFingerprint || pending.deadline.isDone) return;
+    if (envelope.state === 'started') {
+      pending.stream.enterHumanWait();
+      pending.deadline.enterHumanWait();
+    } else if (envelope.state === 'heartbeat') {
+      pending.stream.enterHumanWait();
+      if (pending.deadline.isWaitingOnHuman) pending.deadline.heartbeat();
+      else pending.deadline.enterHumanWait();
+    } else if (envelope.state === 'resumed') {
+      pending.deadline.resumeFromHumanWait();
+    }
+  }
+
+  private async rejectHumanWaitBackpressure(
+    key: string,
+    route: LocalRoute,
+    requestId: string,
+    deviceId: string,
+  ): Promise<void> {
+    const error = relayError('BACKPRESSURE', 'Too many concurrent human approval waits on this device', true);
+    const pending = this.pendingHttp.get(key);
+    if (pending) {
+      this.pendingHttp.delete(key);
+      pending.deadline.dispose();
+      pending.stream.sendResult(503, { error });
+    } else if (route.originReplicaId !== this.config.replicaId) {
+      await this.routeResult(route.originReplicaId, {
+        type: 'tool-result', requestId, deviceId,
+        requestFingerprint: route.envelope.requestFingerprint, resultRevision: 1, error,
+      });
+    }
+    this.cancelLocal(requestId, deviceId);
+  }
+
+  private rearmBoundedLocalRouteTimer(key: string, route: LocalRoute, requestedMs: number): void {
+    const startedAt = route.startedAt ?? performance.now();
+    const elapsedMs = Math.max(0, performance.now() - startedAt);
+    const maxRemainingMs = Math.max(0, (this.maxHumanWaitMs + RESULT_RETENTION_MS) - elapsedMs);
+    this.rearmExactLocalRouteTimer(key, route, Math.min(Math.max(0, requestedMs), maxRemainingMs));
+  }
+
+  private rearmExactLocalRouteTimer(key: string, route: LocalRoute, delayMs: number): void {
+    clearTimeout(route.timer);
+    route.timer = setTimeout(() => {
+      this.expireLocalRoute(key).catch(error => console.error('[sulla-relay] Route expiry failed:', error));
+    }, Math.max(0, delayMs));
+  }
+
+  private humanWaitsFor(connection: DeviceConnection): Set<string> {
+    connection.activeHumanWaits ??= new Set();
+    return connection.activeHumanWaits;
+  }
+
+  private clearDeviceLocalToolSessions(deviceId: string): void {
+    const prefix = `${ deviceId }\0`;
+    for (const key of this.localToolSessions.keys()) {
+      if (key.startsWith(prefix)) this.localToolSessions.delete(key);
+    }
   }
 
   private boundResult(envelope: RelayToolResultEnvelope): RelayToolResultEnvelope {
@@ -512,8 +793,8 @@ export class RelayService {
     else await this.publish(originReplicaId, { kind: 'result', envelope });
   }
 
-  private sendResultResponse(response: ServerResponse, envelope: RelayToolResultEnvelope): void {
-    const status = envelope.error?.code === 'FORBIDDEN'
+  private resultStatusCode(envelope: RelayToolResultEnvelope): number {
+    return envelope.error?.code === 'FORBIDDEN'
       ? 403
       : envelope.error?.code === 'DEVICE_OFFLINE'
         ? 503
@@ -523,34 +804,66 @@ export class RelayService {
             : envelope.error?.code === 'REQUEST_IN_PROGRESS' ? 202
               : envelope.error?.code === 'RESULT_TOO_LARGE' ? 413
                 : envelope.error ? 500 : 200;
-    sendJson(response, status, envelope.error ? { error: envelope.error } : { result: envelope.result });
+  }
+
+  private resultBody(envelope: RelayToolResultEnvelope): unknown {
+    return envelope.error ? { error: envelope.error } : { result: envelope.result };
+  }
+
+  private sendResultResponse(response: ServerResponse, envelope: RelayToolResultEnvelope): void {
+    sendJson(response, this.resultStatusCode(envelope), this.resultBody(envelope));
   }
 
   private finishHttp(envelope: RelayToolResultEnvelope): void {
-    const pending = this.pendingHttp.get(callKey(envelope.deviceId, envelope.requestId));
+    const key = callKey(envelope.deviceId, envelope.requestId);
+    const pending = this.pendingHttp.get(key);
     if (!pending) return;
-    clearTimeout(pending.timer);
-    this.pendingHttp.delete(callKey(envelope.deviceId, envelope.requestId));
-    this.sendResultResponse(pending.response, envelope);
+    this.pendingHttp.delete(key);
+    pending.deadline.complete();
+    pending.stream.sendResult(this.resultStatusCode(envelope), this.resultBody(envelope));
   }
 
   private async timeoutRequest(key: string): Promise<void> {
     const pending = this.pendingHttp.get(key);
     if (!pending) return;
     this.pendingHttp.delete(key);
+    pending.deadline.dispose();
     const elapsedMs = Math.max(0, Math.round(performance.now() - pending.startedAt));
     const details = new ToolDeadlinePolicy().timeoutDetails(
       `${ pending.category }/${ pending.tool }`, pending.deadlineMs, elapsedMs, pending.operationTypes);
-    sendJson(pending.response, 504, { error: { ...relayError('DEADLINE_EXCEEDED', 'Desktop tool call deadline exceeded', true), details } });
+    pending.stream.sendResult(504, {
+      error: { ...relayError('DEADLINE_EXCEEDED', 'Desktop tool call deadline exceeded', true), details },
+    });
     // Do not cancel here: the result may still arrive after an interrupted/ambiguous write.
     // The Desktop owns its deadline abort, and the relay keeps the request route for retrieval.
+  }
+
+  private async timeoutHumanWait(key: string, reason: RelayHumanWaitTimeoutReason): Promise<void> {
+    const pending = this.pendingHttp.get(key);
+    if (!pending) return;
+    this.pendingHttp.delete(key);
+    pending.deadline.dispose();
+    const message = reason === 'hard_cap'
+      ? 'Desktop tool call exceeded the maximum human approval wait duration'
+      : 'Desktop stopped sending human approval wait heartbeats';
+    pending.stream.sendResult(504, {
+      error: {
+        code:              'DEADLINE_EXCEEDED' as const,
+        message,
+        retryable:         false,
+        sideEffectUnknown: true,
+      },
+    });
+    await this.publishOrCancelLocal(pending.ownerReplicaId, pending.requestId, pending.deviceId);
   }
 
   private async cancelRequest(key: string): Promise<void> {
     const pending = this.pendingHttp.get(key);
     if (!pending) return;
-    clearTimeout(pending.timer);
     this.pendingHttp.delete(key);
+    pending.deadline.dispose();
+    pending.stream.dispose();
+    this.localToolSessions.delete(key);
     await this.publishOrCancelLocal(pending.ownerReplicaId, pending.requestId, pending.deviceId);
   }
 
@@ -561,10 +874,16 @@ export class RelayService {
 
   private cancelLocal(requestId: string, deviceId: string): void {
     const key = callKey(deviceId, requestId);
+    this.localToolSessions.delete(key);
     const route = this.localRoutes.get(key);
     if (route) this.removeLocalRoute(key, route);
     const connection = this.devices.get(deviceId);
-    if (connection) this.sendToDevice(connection, { type: 'tool-call', action: 'cancel', requestId, deviceId });
+    if (connection) {
+      this.humanWaitsFor(connection).delete(requestId);
+      if (connection.socket.readyState === WebSocket.OPEN) {
+        this.sendToDevice(connection, { type: 'tool-call', action: 'cancel', requestId, deviceId });
+      }
+    }
   }
 
   private sendToDevice(connection: DeviceConnection, envelope: RelayEnvelope): void {
@@ -580,6 +899,7 @@ export class RelayService {
     let message: BusMessage;
     try { message = JSON.parse(raw) as BusMessage } catch { return }
     if (message.kind === 'call') await this.dispatchLocal(message.envelope);
+    else if (message.kind === 'progress') this.applyBusProgress(message.envelope);
     else if (message.kind === 'result') this.finishHttp(message.envelope);
     else this.cancelLocal(message.requestId, message.deviceId);
   }
