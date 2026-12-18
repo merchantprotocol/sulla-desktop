@@ -325,7 +325,10 @@ function refreshInternalTabBounds(tabId: string): void {
     void ipcRenderer.invoke('internal-tab-view:bounds' as any, tabId, internalTabBounds(element)).catch(() => undefined);
   });
 }
-function onInternalTabLoaded(_event: unknown, tabId: string) { refreshInternalTabBounds(tabId); }
+function onInternalTabLoaded(_event: unknown, tabId: string) {
+  crashedInternalTabIds.delete(tabId);
+  refreshInternalTabBounds(tabId);
+}
 function onInternalTabsWindowResize() {
   for (const tabId of internalTabElements.keys()) refreshInternalTabBounds(tabId);
 }
