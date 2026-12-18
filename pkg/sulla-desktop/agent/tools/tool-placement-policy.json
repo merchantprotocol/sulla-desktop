@@ -72,7 +72,6 @@
     "workflow/find_repeated_tasks"
   ],
   "notRelayable": [
-    "birch/birch_call",
     "browser/agent_storage",
     "browser/eval_js",
     "browser/manage_cookies",
