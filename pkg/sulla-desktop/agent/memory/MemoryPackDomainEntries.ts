@@ -4,9 +4,9 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { SeededDomainEntry } from '../database/repositories/SeededDomainObservationRepository';
+import { MemoryPackDomainMap } from './MemoryPackDomainMap';
+import { MemoryPackItemLabelMap } from './MemoryPackItemLabelMap';
 import type { MultiDomainObservationDomain } from './MultiDomainObservationContracts';
-import { V7ItemLabelMap } from './migration/V7ItemLabelMap';
-import { V7SubjectDomainMap } from './migration/V7SubjectDomainMap';
 
 /** A parsed Facts/Rules bullet of a memory-pack subject. `id` is the historical v7 item id (stable identity). */
 export interface MemoryPackItem {
@@ -42,8 +42,8 @@ export interface MemoryPackOrigin {
 }
 
 /**
- * Chooses the memory domain of a pack subject: the v7 re-home map (V7SubjectDomainMap @2) first, then the
- * nearest mapped parent, then the subject kind (tool/system -> environment, person -> human,
+ * Chooses the memory domain of a pack subject: the explicit subject-to-domain map (MemoryPackDomainMap) first,
+ * then the nearest mapped parent, then the subject kind (tool/system -> environment, person -> human,
  * client/business -> business, anything else -> projects).
  */
 export class MemoryPackSubjectDomainResolver {
@@ -56,7 +56,7 @@ export class MemoryPackSubjectDomainResolver {
   });
 
   constructor(
-    private readonly map: V7SubjectDomainMap = V7SubjectDomainMap.v2(),
+    private readonly map: MemoryPackDomainMap = new MemoryPackDomainMap(),
     private readonly kindDomains: Readonly<Record<string, MultiDomainObservationDomain>> = MemoryPackSubjectDomainResolver.KIND_DOMAINS,
     private readonly fallback: MultiDomainObservationDomain = 'projects',
   ) {}
@@ -80,8 +80,8 @@ export class MemoryPackSubjectDomainResolver {
  *  - each Facts/Rules bullet -> one sentence in its subject's domain, "<Subject name> (<noun>): <LABEL>: <text> Why: <why>";
  *  - each subject Overview -> "<Subject name> (overview): <overview>" in the same domain;
  *  - each skill -> one 'skills' sentence: slug, label, trigger, scope and the procedure body.
- * Labels, nouns and the fact level come from V7ItemLabelMap (authored text is a fact, as the migration treats 'seeded').
- * Bullets also carry the migration's rendering as `legacyContent`, so a migrated copy of an unchanged item is adopted as-is.
+ * Labels, nouns and the fact level come from MemoryPackItemLabelMap (authored text is recorded as a fact via the 'seeded' origin).
+ * Bullets also carry the bare rendering as `legacyContent`, so a previously migrated copy of an unchanged item is adopted as-is.
  */
 export class MemoryPackDomainEntryBuilder {
   /** Recall skips sentences over 8,000 characters (MultiDomainObservationRecallSource); stay under it. */
@@ -90,7 +90,7 @@ export class MemoryPackDomainEntryBuilder {
 
   constructor(
     private readonly domains: MemoryPackSubjectDomainResolver = new MemoryPackSubjectDomainResolver(),
-    private readonly labels: V7ItemLabelMap = new V7ItemLabelMap(),
+    private readonly labels: MemoryPackItemLabelMap = new MemoryPackItemLabelMap(),
   ) {}
 
   build(pack: ParsedMemoryPack, origin: MemoryPackOrigin): SeededDomainEntry[] {
@@ -113,7 +113,7 @@ export class MemoryPackDomainEntryBuilder {
       for (const item of subject.items) {
         const label = this.labels.labelOf(item.kind, item.ptype);
         const noun = this.labels.nounOf(label);
-        const marker = label === V7ItemLabelMap.FALLBACK_LABEL ? '' : `${ label }: `;
+        const marker = label === MemoryPackItemLabelMap.FALLBACK_LABEL ? '' : `${ label }: `;
         entries.push({
           key:           item.id,
           domain,
