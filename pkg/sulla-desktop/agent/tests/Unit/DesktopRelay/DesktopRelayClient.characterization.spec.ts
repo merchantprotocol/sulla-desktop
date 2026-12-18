@@ -112,6 +112,7 @@ import { up as conversations } from '../../../database/migrations/0020_create_cl
 import { up as messages } from '../../../database/migrations/0021_create_claude_messages_table';
 import { up as scopedReceipts } from '../../../database/migrations/0167_scoped_relay_receipts';
 import { up as terminalDelivery } from '../../../database/migrations/0168_scoped_terminal_delivery';
+import { up as historyDelivery } from '../../../database/migrations/0169_scoped_history_delivery';
 
 const { FakeSocket } = fakes;
 
@@ -194,6 +195,9 @@ describe('DesktopRelayClient characterization', () => {
 
   afterEach(() => {
     vi.clearAllMocks();
+    fakes.accept.mockReset();
+    fakes.admit.mockReset();
+    fakes.token.mockReset();
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     vi.useRealTimers();
@@ -434,10 +438,17 @@ describe('DesktopRelayClient characterization', () => {
       expect(fakes.agentChannel.send).not.toHaveBeenCalled();
       commit('accepted');
       await flush();
+      expect(fakes.agentChannel.send).toHaveBeenCalledTimes(1);
+      expect(socket.frames()).toEqual([
+        expect.objectContaining({ type: 'ack', userMessageId: 'u1', clientRunId: 'u1' }),
+      ]);
+      // Complete the winning run so waitForIdle releases the queued duplicate into durable acceptance.
+      await fakes.bridge.handler!({ type: 'relay_dispatch_complete', data: { thread_id: 'thread_1', relayRunId: 'u1', outcome: 'accepted' } });
+      await flush();
       retry('duplicate');
       await flush();
       expect(fakes.agentChannel.send).toHaveBeenCalledTimes(1);
-      expect(socket.frames()).toEqual([
+      expect(socket.frames().filter(frame => frame.type === 'ack')).toEqual([
         expect.objectContaining({ type: 'ack', userMessageId: 'u1', clientRunId: 'u1' }),
         expect.objectContaining({ type: 'ack', userMessageId: 'u1', clientRunId: 'u1', duplicate: true }),
       ]);
@@ -525,9 +536,60 @@ describe('DesktopRelayClient characterization', () => {
       expect(respond).toHaveBeenCalledWith({ type: 'error', reason: 'missing_conversation_id', userMessageId: 'u3' });
     });
 
+    // Story: Desktop host always serves relay_inventory_check and scoped commands without SULLA_SHARED_LIVE_RELAY so paired desktop chat works out of the box
+    // Asked: 2026-12-18 · Source: Jonathon's mobile-relay / coding-manager epic directive (PR #4235)
+    // Catches: DesktopRelayClient gating relay_inventory_check or scoped commands behind SULLA_SHARED_LIVE_RELAY or sharedRelayEnabled
+    it('routes relay_inventory_check and scoped commands without SULLA_SHARED_LIVE_RELAY', async() => {
+      vi.stubEnv('SULLA_SHARED_LIVE_RELAY', 'off');
+      fakes.historySync.mockReturnValue(true);
+      const base = new DesktopRelayRuntimePorts().create();
+      const client = new DesktopRelayClient({
+        ...base,
+        chat: {
+          ...base.chat,
+          modelCapabilities: async() => [{ providerId: 'openai', modelId: 'gpt-4o-mini' }],
+          discoverThreads: async() => [{ id: 'remote_discovered_1234', updatedAt: 1700000000000 }],
+        },
+      });
+      await client.setPairedUserId('account-a');
+      await flush();
+      const socket = FakeSocket.instances[0];
+      socket.open();
+      socket.deliver({ type: 'relay_device_challenge', nonce: '12345678-1234-1234-1234-123456789abc' });
+      await flush();
+      socket.deliver({ type: 'relay_device_ready' });
+      await flush();
+
+      const scopedBase = {
+        targetDeviceId: 'desk-1',
+        relayScope: 'v1',
+        accountId: 'account-a',
+        workspaceId: 'workspace-a',
+        viewerId: 'viewer-a',
+        viewerKey: 'fixture-viewer-key',
+      };
+      socket.deliver({ ...scopedBase, type: 'relay_inventory_check', relayRequest: 'inv-1' });
+      await flush();
+      expect(socket.frames()).toContainEqual({
+        type: 'relay_inventory_result',
+        relayScope: 'v1',
+        relayRequest: 'inv-1',
+        allowed: true,
+        models: [{ providerId: 'openai', modelId: 'gpt-4o-mini' }],
+        threads: [{ id: 'remote_discovered_1234', updatedAt: 1700000000000 }],
+      });
+
+      socket.deliver({ ...scopedBase, type: 'relay_subscribe', conversationId: 'remote_fixture_1234', relayRequest: 'sub-1' });
+      await flush();
+      expect(socket.frames()).toContainEqual(expect.objectContaining({
+        type: 'relay_subscribed',
+        conversationId: 'remote_fixture_1234',
+        relayRequest: 'sub-1',
+      }));
+    });
+
     it('answers scoped denial without dispatch and grants history only with current pairing and consent', async() => {
       // risk: silently dropped cancellations and history disclosure outside current consent.
-      vi.stubEnv('SULLA_SHARED_LIVE_RELAY', 'on');
       await pairedClient();
       const socket = FakeSocket.instances[0];
       socket.open();
@@ -546,7 +608,6 @@ describe('DesktopRelayClient characterization', () => {
       await flush();
       expect(socket.frames().at(-1)).toMatchObject({ type: 'error', relayRequest: 'request-b' });
       fakes.historySync.mockReturnValue(true);
-      vi.stubEnv('SULLA_SHARED_LIVE_RELAY', 'off');
       socket.deliver({ ...frame, type: 'relay_history_check', relayRequest: 'request-c' });
       await flush();
       expect(socket.frames().at(-1)).toMatchObject({ type: 'relay_history_allowed', relayRequest: 'request-c' });
@@ -590,16 +651,16 @@ describe('DesktopRelayClient characterization', () => {
       };
       const rows = () => db.query("SELECT content, relay_terminal_pending FROM claude_messages WHERE role='tool'");
       try {
-        vi.stubEnv('SULLA_SHARED_LIVE_RELAY', 'on');
         fakes.historySync.mockReturnValue(true);
-        await db.exec(conversations + messages + scopedReceipts + terminalDelivery + `
+        await db.exec(conversations + messages + scopedReceipts + terminalDelivery + historyDelivery + `
           INSERT INTO claude_conversations (id, contractor_id, relay_workspace_id, relay_host_device_id)
             VALUES ('remote_fixture_1234','account-a','workspace-a','desk-1');
           INSERT INTO claude_messages (id, contractor_id, conversation_id, role, content, status, routed_to)
             VALUES ('run-a','account-a','remote_fixture_1234','user','local user text','sent','desktop');
           ALTER TABLE claude_messages ADD CONSTRAINT fixture_outage CHECK (role != 'tool');
         `);
-        first = new DesktopRelayClient({ ...ports, terminal: new DesktopRelayTerminalRepository(terminalDb) });
+        const firstTerminal = new DesktopRelayTerminalRepository(terminalDb);
+        first = new DesktopRelayClient({ ...ports, terminal: firstTerminal, scopedText: firstTerminal });
         await first.setPairedUserId('account-a');
         await flush();
         const socket = FakeSocket.instances[0];
@@ -629,9 +690,9 @@ describe('DesktopRelayClient characterization', () => {
         // any local status commit cannot recover the in-memory result.
         await first.setPairedUserId('');
 
-        vi.stubEnv('SULLA_SHARED_LIVE_RELAY', 'off');
         fakes.approve.mockReturnValue(false);
-        restarted = new DesktopRelayClient({ ...ports, terminal: new DesktopRelayTerminalRepository(terminalDb) });
+        const restartedTerminal = new DesktopRelayTerminalRepository(terminalDb);
+        restarted = new DesktopRelayClient({ ...ports, terminal: restartedTerminal, scopedText: restartedTerminal });
         await restarted.setPairedUserId('account-a');
         await flush();
         const replacement = FakeSocket.instances.at(-1)!;
@@ -651,6 +712,7 @@ describe('DesktopRelayClient characterization', () => {
         expect(report).toEqual({
           type: 'relay_terminal', relayScope: 'v1', conversationId: thread, accountId: 'account-a', workspaceId: 'workspace-a',
           viewerId: 'viewer-a', viewerKey: 'fixture-viewer-key', clientRunId: 'run-a', outcome: 'stopped',
+          relayApprovals: [['viewer-a', 'fixture-viewer-key']],
         });
         replacement.deliver({ ...frame, type: 'relay_terminal_committed', clientRunId: 'run-a', outcome: 'stopped' });
         await vi.waitFor(async() => expect((await rows()).rows).toEqual([expect.objectContaining({ relay_terminal_pending: null })]));
@@ -673,19 +735,19 @@ describe('DesktopRelayClient characterization', () => {
       }
     });
 
-    it('never stages attachments for denied or duplicate claims, and keeps a retry canonical', async() => {
+    it('never stages attachments for denied, scoped, or duplicate claims, and keeps a retry canonical', async() => {
       // risk: filesystem mutations and duplicate execution.
-      vi.stubEnv('SULLA_SHARED_LIVE_RELAY', 'on');
       fakes.accept.mockResolvedValueOnce('duplicate').mockResolvedValueOnce('accepted');
       await pairedClient();
       const socket = FakeSocket.instances[0];
       socket.open();
+      const attachmentMessages = [{ role: 'user', content: [
+        { type: 'text', text: 'Review' },
+        { type: 'document', source: { type: 'base64', media_type: 'text/plain', data: 'eA==' }, title: 'fixture.txt' },
+      ] }];
       const frame = { type: 'chat', conversationId: 'remote_fixture_1234', targetDeviceId: 'desk-1',
         relayScope: 'v1', accountId: 'account-a', workspaceId: 'workspace-a', viewerId: 'viewer-a', viewerKey: 'fixture-viewer-key', relayRequest: 'request-a',
-        userMessageId: 'msg-unique', clientRunId: 'unstable-retry', messages: [{ role: 'user', content: [
-          { type: 'text', text: 'Review' },
-          { type: 'document', source: { type: 'base64', media_type: 'text/plain', data: 'eA==' }, title: 'fixture.txt' },
-        ] }] };
+        userMessageId: 'msg-unique', clientRunId: 'unstable-retry', messages: [{ role: 'user', content: 'Review' }] };
       socket.deliver(frame);
       await flush();
       expect(fakes.accept).not.toHaveBeenCalled();
@@ -696,6 +758,15 @@ describe('DesktopRelayClient characterization', () => {
       socket.deliver({ ...frame, targetDeviceId: 'different-host' });
       await flush();
       expect(fakes.accept).not.toHaveBeenCalled();
+      // Scoped remote chats reject attachments before acceptance or staging.
+      socket.deliver({ ...frame, relayRequest: 'request-att', messages: attachmentMessages });
+      await flush();
+      expect(socket.frames()).toContainEqual(expect.objectContaining({
+        type: 'error', reason: 'unsupported_attachments', relayRequest: 'request-att', definitelyNotAccepted: true,
+      }));
+      expect(fakes.accept).not.toHaveBeenCalled();
+      expect(fakes.persist).not.toHaveBeenCalled();
+
       fakes.admit.mockResolvedValueOnce(false);
       socket.deliver(frame);
       await flush();
@@ -711,8 +782,18 @@ describe('DesktopRelayClient characterization', () => {
       }));
       socket.deliver({ ...frame, relayRequest: 'request-c' });
       await flush();
-      expect(fakes.persist).toHaveBeenCalledOnce();
       expect(fakes.agentChannel.send).toHaveBeenCalledOnce();
+
+      // Legacy mobile chat with attachments never stages on duplicate, and stages once on accepted claim.
+      fakes.accept.mockResolvedValueOnce('duplicate').mockResolvedValueOnce('accepted');
+      const mobileFrame = { type: 'chat', conversationId: 'mobile-thread-1', userMessageId: 'mobile-att-1', messages: attachmentMessages };
+      socket.deliver(mobileFrame);
+      await flush();
+      expect(fakes.persist).not.toHaveBeenCalled();
+      socket.deliver(mobileFrame);
+      await flush();
+      expect(fakes.persist).toHaveBeenCalledOnce();
+      expect(fakes.agentChannel.send).toHaveBeenCalledTimes(2);
     });
 
     it('streams a shared file as start, base64 chunk and end frames', async() => {

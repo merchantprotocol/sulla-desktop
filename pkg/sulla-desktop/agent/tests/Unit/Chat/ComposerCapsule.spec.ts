@@ -68,7 +68,6 @@ vi.mock('@pkg/pages/chat/services/RemoteChatSession', async() => {
   const { ref } = await import('vue');
   class RemoteChatSession {
     declare remote: Ref<boolean>;
-    declare available: Ref<boolean>;
     declare running: Ref<boolean>;
     declare bound: Ref<unknown>;
     declare selected: Ref<unknown>;
@@ -87,7 +86,6 @@ vi.mock('@pkg/pages/chat/services/RemoteChatSession', async() => {
     constructor() {
       const device = { id: 'fixture-device', name: 'Fixture device', online: true, models: [{ providerId: 'openai', modelId: 'gpt-4o-mini' }] };
       this.remote = ref(false);
-      this.available = ref(true);
       this.running = ref(false);
       this.bound = ref(undefined);
       this.selected = ref(undefined);
@@ -406,6 +404,44 @@ describe('Capsule chat composer', () => {
     await flushPromises();
     await capsule().get('select.remote-model').setValue(JSON.stringify(['openai', 'gpt-4o-mini']));
     expect(remote.model.value).toEqual(remote.models.value[0]);
+  });
+
+  // Story: A desktop user sees the EnvironmentPicker only when at least one other paired device exists (online or offline) or a remote thread is bound/selected so solo-device composers stay uncluttered
+  // Asked: 2026-12-18 · Source: Jonathon's mobile-relay / coding-manager epic directive (PR #4235)
+  // Catches: EnvironmentPicker showing with zero other paired devices on a local chat, or hiding when an offline paired device or bound/selected remote thread exists
+  it('hides EnvironmentPicker with no other paired devices and shows it for online devices, offline devices, or a remote thread', async() => {
+    const remote = fixture.remoteSessions.at(-1);
+
+    // 1. No other paired devices and local thread -> hidden.
+    remote.pickerDevices.value = [];
+    remote.remote.value = false;
+    await flushPromises();
+    expect(capsule().find('[aria-label="Environment"]').exists()).toBe(false);
+
+    // 2. At least one online paired device -> shown and selectable.
+    const onlineDevice = { id: 'host-online', name: 'Studio Mac', online: true, models: [{ providerId: 'openai', modelId: 'gpt-4o-mini' }] };
+    remote.pickerDevices.value = [onlineDevice];
+    await flushPromises();
+    expect(capsule().find('[aria-label="Environment"]').exists()).toBe(true);
+    await capsule().get('[aria-label="Environment"]').trigger('click');
+    const onlineOption = capsule().findAll('.environment-menu button').find(button => button.text().includes('Studio Mac'));
+    expect(onlineOption).toBeDefined();
+    expect(onlineOption!.attributes('disabled')).toBeUndefined();
+
+    // 3. Only an offline paired device (zero online) -> still shown, with offline device disabled.
+    const offlineDevice = { id: 'host-offline', name: 'Office Mini', online: false, models: [] };
+    remote.pickerDevices.value = [offlineDevice];
+    await flushPromises();
+    expect(capsule().find('[aria-label="Environment"]').exists()).toBe(true);
+    const offlineOption = capsule().findAll('.environment-menu button').find(button => button.text().includes('Office Mini'));
+    expect(offlineOption).toBeDefined();
+    expect(offlineOption!.attributes('disabled')).toBeDefined();
+
+    // 4. Zero paired devices in inventory, but a remote thread is bound/selected -> still shown.
+    remote.pickerDevices.value = [];
+    remote.remote.value = true;
+    await flushPromises();
+    expect(capsule().find('[aria-label="Environment"]').exists()).toBe(true);
   });
 
   it('opens the existing model modal from the relocated model chip', async() => {
