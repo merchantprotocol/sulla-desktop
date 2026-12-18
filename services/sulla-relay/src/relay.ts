@@ -509,6 +509,10 @@ export class RelayService {
       this.localToolSessions.delete(key);
       return;
     }
+    if (this.localRoutes.get(key) !== route) {
+      this.localToolSessions.delete(key);
+      return;
+    }
     if (route.connection !== connection) {
       route.connection.inflight.delete(key);
       this.humanWaitsFor(route.connection).delete(claim.requestId);
@@ -703,6 +707,7 @@ export class RelayService {
       return;
     }
     const record = await this.ledger.getForIdentity(envelope.deviceId, envelope.requestId, envelope.requestFingerprint);
+    if (this.localRoutes.get(key) !== route) return;
     const fallbackBudgetMs = Math.min(record?.deadlineMs ?? this.config.maxDeadlineMs, this.config.maxDeadlineMs);
     this.rearmExactLocalRouteTimer(key, route, fallbackBudgetMs + RESULT_GRACE_MS + RESULT_RETENTION_MS);
     await this.ledger.extendForHumanWait(
@@ -827,6 +832,7 @@ export class RelayService {
     const pending = this.pendingHttp.get(key);
     if (!pending) return;
     this.pendingHttp.delete(key);
+    this.localToolSessions.delete(key);
     pending.deadline.dispose();
     const elapsedMs = Math.max(0, Math.round(performance.now() - pending.startedAt));
     const details = new ToolDeadlinePolicy().timeoutDetails(
@@ -842,6 +848,7 @@ export class RelayService {
     const pending = this.pendingHttp.get(key);
     if (!pending) return;
     this.pendingHttp.delete(key);
+    this.localToolSessions.delete(key);
     pending.deadline.dispose();
     const message = reason === 'hard_cap'
       ? 'Desktop tool call exceeded the maximum human approval wait duration'

@@ -54,6 +54,7 @@ export class HumanWaitAwareDeadline implements HumanWaitScope {
   private armedAt = 0;
   private timer: unknown;
   private humanWaits = 0;
+  private disposed = false;
 
   constructor(
     budgetMs: number,
@@ -78,12 +79,17 @@ export class HumanWaitAwareDeadline implements HumanWaitScope {
   }
 
   dispose(): void {
+    this.disposed = true;
+    this.clearTimer();
+  }
+
+  private clearTimer(): void {
     if (this.timer !== undefined) this.timers.clear(this.timer);
     this.timer = undefined;
   }
 
   private arm(): void {
-    if (this.controller.signal.aborted) return;
+    if (this.disposed || this.controller.signal.aborted) return;
     this.armedAt = this.clock();
     this.timer = this.timers.set(() => {
       this.timer = undefined;
@@ -92,8 +98,8 @@ export class HumanWaitAwareDeadline implements HumanWaitScope {
   }
 
   private pause(): void {
-    if (this.humanWaits++ > 0 || this.controller.signal.aborted) return;
-    this.dispose();
+    if (this.disposed || this.humanWaits++ > 0 || this.controller.signal.aborted) return;
+    this.clearTimer();
     this.remainingMs = Math.max(0, this.remainingMs - (this.clock() - this.armedAt));
     this.listener?.humanWaitStarted();
   }
@@ -136,7 +142,7 @@ export class HumanWaitAwareRequestDeadline {
 
   /** The response headers arrived. */
   headers(headers: { get(name: string): string | null }): void {
-    if (!headers.get(HUMAN_WAIT_HEADER) || this.waitingOnHuman || this.controller.signal.aborted) return;
+    if (headers.get(HUMAN_WAIT_HEADER)?.trim() !== '1' || this.waitingOnHuman || this.controller.signal.aborted) return;
     this.waitingOnHuman = true;
     this.schedule(this.idleLimitMs);
     this.armHardCap();
