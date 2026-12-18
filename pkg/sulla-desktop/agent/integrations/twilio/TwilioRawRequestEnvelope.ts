@@ -15,8 +15,8 @@ import {
 import { TwilioError } from './TwilioError';
 
 const MAX_PATH_LENGTH = 8192;
-const MAX_HEADER_COUNT = 32;
-const MAX_HEADER_VALUE_LENGTH = 8192;
+const MAX_HEADER_COUNT = 16;
+const MAX_HEADER_VALUE_LENGTH = 2_048;
 const ENCODED_TRAVERSAL_PATTERN = /%(?:2f|5c|2e|00)/i;
 const SAFE_SEGMENT_PATTERN = /^(?:[A-Za-z0-9._~+@:()-]|%[0-9A-Fa-f]{2})+$/;
 const HEADER_NAME_PATTERN = /^[A-Za-z0-9-]{1,64}$/;
