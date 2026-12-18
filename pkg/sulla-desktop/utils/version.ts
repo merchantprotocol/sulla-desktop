@@ -88,7 +88,17 @@ export class LazyElectronAppVersionPort implements ElectronAppVersionPort {
     if (!loaded || typeof loaded !== 'object') {
       return undefined;
     }
-    const candidate = (loaded as ElectronModuleLike).app ?? (loaded as ElectronModuleLike).default?.app;
+    const record = loaded as ElectronModuleLike;
+    const directApp = 'app' in record ? record.app : undefined;
+
+    if (directApp && typeof directApp.getVersion === 'function') {
+      return directApp;
+    }
+
+    const defaultExport = 'default' in record ? record.default : undefined;
+    const candidate = defaultExport && typeof defaultExport === 'object' && 'app' in defaultExport
+      ? defaultExport.app
+      : undefined;
 
     if (!candidate || typeof candidate.getVersion !== 'function') {
       return undefined;
