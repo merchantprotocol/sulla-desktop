@@ -1051,3 +1051,600 @@ describe('HttpDesktopExecutor & ChatCompletionsServer Twilio session fencing', (
     }
   });
 });
+
+describe('Epic D-Fix 2 · TwilioToolSessionResolver unrestricted chat/worker authorization & fail-closed boundaries', () => {
+  const toolName = 'twilio_list_numbers';
+  const signingKey = deriveCapabilitySigningKey('synthetic-epic-d-fix-2-twilio-key');
+
+  class DenyingAwarenessPolicy extends AgentAwarenessPolicy {
+    override allowsTool(): boolean {
+      return false;
+    }
+  }
+
+  function makeBinding(suffix: string, agentId: string, taskIndex = 0): AgentContainerRuntimeBinding {
+    return {
+      podId:         `sulla-agent-dfix2-${ suffix }`,
+      subject:       SYNTHETIC_SUBJECT,
+      orgId:         'org-synthetic',
+      agentId,
+      jobId:         `job-dfix2-${ suffix }`,
+      taskIndex,
+      threadId:      `thread-dfix2-${ suffix }`,
+      deviceId:      `device-dfix2-${ suffix }`,
+      workspacePath: '/fixture',
+    };
+  }
+
+  function makeBrokerIssuer(binding: AgentContainerRuntimeBinding) {
+    return vi.fn(async(input: {
+      agentId:         string;
+      podId:           string;
+      jobId?:          string;
+      orgId?:          string;
+      credentialScope: NonNullable<ToolExecutionContext['credential_scope']>;
+      threadId:        string;
+      signal:          AbortSignal;
+    }): Promise<ToolExecutionContext> => ({
+      v:                1,
+      iss:              'sulla-desktop',
+      aud:              'sulla-tools',
+      sub:              binding.subject,
+      org_id:           binding.orgId,
+      agent_id:         input.agentId,
+      pod_id:           input.podId,
+      job_id:           input.jobId,
+      thread_id:        input.threadId,
+      credential_scope: input.credentialScope,
+      scopes:           [],
+      iat:              Math.floor(Date.now() / 1_000),
+      exp:              Math.floor(Date.now() / 1_000) + 300,
+      jti:              'broker-dfix2-jti',
+      request_id:       'broker-dfix2-req',
+    }));
+  }
+
+  async function makeContainerFixture(options: {
+    suffix:           string;
+    agentId:          string;
+    taskIndex?:       number;
+    metadata:         Record<string, unknown>;
+    leaseScopes?:     string[];
+    awarenessPolicy?: AgentAwarenessPolicy;
+    useGlobalReg?:    boolean;
+  }) {
+    const binding = makeBinding(options.suffix, options.agentId, options.taskIndex ?? 0);
+    const host = new MCPServerHost();
+    host['port'] = 1;
+    let latestLeaseToken: string | undefined;
+    const leases = new ContainerSessionLeases(
+      binding,
+      host,
+      options.leaseScopes ?? ['*'],
+      `lifecycle-dfix2-${ options.suffix }`,
+      signingKey,
+      120_000,
+      {
+        replace: async(_name: string, value: string) => { latestLeaseToken = value },
+        remove:  async() => { latestLeaseToken = undefined },
+      },
+      '2',
+    );
+    const registry = options.useGlobalReg ? agentContainerRuntimeRegistry : new AgentContainerRuntimeRegistry();
+    const unregister = registry.register(binding, leases);
+    const state = {
+      metadata: {
+        agentId:  binding.agentId,
+        threadId: binding.threadId,
+        jobId:    binding.jobId,
+        ...options.metadata,
+      },
+    } as unknown as BaseThreadState;
+    const issueLocalBrokerContext = makeBrokerIssuer(binding);
+    const resolver = new TwilioToolSessionResolver(
+      host,
+      { issueLocalBrokerContext },
+      () => 'installation-secret-token',
+      options.awarenessPolicy ?? new AgentAwarenessPolicy(),
+      Date.now,
+      registry,
+    );
+
+    const latestPreparedClaims = async(sessionId: string, requestId: string): Promise<ToolExecutionContext> => {
+      await leases.prepare(sessionId);
+      if (!latestLeaseToken) throw new Error('Expected prepared CLI lease token');
+      const claims = await verifyCapabilityToken(latestLeaseToken, signingKey, { category: 'twilio', tool: toolName });
+      return { ...claims, request_id: requestId };
+    };
+
+    const makeHostLocalResolver = (localMetadata: Record<string, unknown>) => {
+      const localState = {
+        metadata: {
+          agentId:  binding.agentId,
+          threadId: binding.threadId,
+          jobId:    binding.jobId,
+          ...localMetadata,
+        },
+      } as unknown as BaseThreadState;
+      const localSession: ToolSession = {
+        id:              `bearer-dfix2-local-${ options.suffix }`,
+        clerk:           'local',
+        clerkGeneration: `host-gen-dfix2-${ options.suffix }`,
+        state:           localState,
+        createdAt:       FIXED_NOW,
+        lastUsedAt:      FIXED_NOW,
+        expiresAt:       FIXED_NOW + 60_000,
+        ttlMs:           60_000,
+      };
+      const localBroker = makeBrokerIssuer(binding);
+      const localResolver = new TwilioToolSessionResolver(
+        { getToolSession: (id: string) => (id === localSession.id ? localSession : null) },
+        { issueLocalBrokerContext: localBroker },
+        () => 'installation-secret-token',
+        options.awarenessPolicy ?? new AgentAwarenessPolicy(),
+        () => FIXED_NOW,
+      );
+      return { localSession, localResolver, localBroker };
+    };
+
+    const release = async() => {
+      unregister();
+      await leases.close();
+    };
+
+    return {
+      binding,
+      host,
+      leases,
+      state,
+      resolver,
+      issueLocalBrokerContext,
+      latestPreparedClaims,
+      makeHostLocalResolver,
+      release,
+    };
+  }
+
+  // Story: Ordinary chat sessions (account-manager, sulla-desktop, custom exec agent) and unrestricted delegated workers succeed on Twilio resolve, resolveSession, and bindForwarded across Turn 1 (reused: false) and Turn 2 (reused: true, rotated tool_session_generation)
+  // Asked: 2026-12-18 · Source: Epic D-Fix 2 (TwilioToolSessionResolver unrestricted chat/worker authorization, PR #4241)
+  // Catches: rejecting unrestricted chat or worker sessions (allowedToolNames: undefined) with 403 on Turn 1 or Turn 2 after session rebind
+  it.each([
+    {
+      label:     'account-manager ordinary chat (agent.tools: [])',
+      suffix:    'acct-mgr',
+      agentId:   'account-manager',
+      taskIndex: 0,
+      metadata:  { agent: { tools: [] } } as Record<string, unknown>,
+    },
+    {
+      label:     'sulla-desktop ordinary chat (agent: undefined)',
+      suffix:    'sulla-desktop',
+      agentId:   'sulla-desktop',
+      taskIndex: 0,
+      metadata:  {} as Record<string, unknown>,
+    },
+    {
+      label:     'custom agent with exec tool (agent.tools: ["exec"])',
+      suffix:    'custom-exec',
+      agentId:   'custom-exec-agent',
+      taskIndex: 0,
+      metadata:  { agent: { tools: ['exec'] } } as Record<string, unknown>,
+    },
+    {
+      label:     'unrestricted delegated worker (task_index: 1)',
+      suffix:    'worker-t1',
+      agentId:   'codex-sol-worker',
+      taskIndex: 1,
+      metadata:  { delegatedJobId: 'job-dfix2-worker-t1', delegatedTaskIndex: 1 } as Record<string, unknown>,
+    },
+  ])('authorizes $label on resolve, resolveSession, and bindForwarded across Turn 1 and Turn 2', async(persona) => {
+    const f = await makeContainerFixture({
+      suffix:       persona.suffix,
+      agentId:      persona.agentId,
+      taskIndex:    persona.taskIndex,
+      metadata:     persona.metadata,
+      leaseScopes:  ['*'],
+      useGlobalReg: true,
+    });
+    const turn1 = f.host.acquireContainerSession(f.state, 120_000, f.binding);
+    const { localSession, localResolver, localBroker } = f.makeHostLocalResolver(persona.metadata);
+
+    try {
+      // Host-local resolve() and resolveSession() succeed when allowedToolNames is undefined.
+      const localCaller = await localResolver.resolve(
+        makeHeaderRequest(`Bearer ${ localSession.id }`, { 'x-sulla-tool-session': localSession.id }),
+        toolName,
+        new AbortController().signal,
+        'alpha',
+      );
+      expect(localCaller.execution).toMatchObject({ agent_id: persona.agentId, thread_id: f.binding.threadId });
+      await expect(localCaller.revalidate?.()).resolves.toMatchObject({ agent_id: persona.agentId });
+      await expect(localResolver.resolveSession(localSession.id, toolName, new AbortController().signal, localSession.state))
+        .resolves.toMatchObject({ toolName });
+      expect(localBroker).toHaveBeenCalledTimes(3);
+
+      // Turn 1 (reused: false): resolve(), resolveSession(), and bindForwarded() all succeed.
+      expect(turn1.reused).toBe(false);
+      expect(turn1.persistent).toBe(true);
+      const turn1Jti = f.host.peekToolSession(turn1.session.id)!.executionContext!.jti;
+      const turn1Claims = await f.latestPreparedClaims(turn1.session.id, `req-t1-${ persona.suffix }`);
+      expect(turn1Claims.tool_session_generation).toBe(turn1Jti);
+
+      const turn1DirectCaller = await f.resolver.resolve(
+        makeHeaderRequest(`Bearer ${ turn1.session.id }`, { 'x-sulla-tool-session': turn1.session.id }),
+        toolName,
+        new AbortController().signal,
+      );
+      expect(turn1DirectCaller.execution).toMatchObject({
+        agent_id:                persona.agentId,
+        pod_id:                  f.binding.podId,
+        task_index:              persona.taskIndex,
+        tool_session_generation: turn1Jti,
+      });
+
+      const worker1 = { bindTwilioCaller: vi.fn() } as any;
+      const verified1 = await f.resolver.bindForwarded(
+        worker1,
+        toolName,
+        turn1.session.id,
+        turn1Claims,
+        new AbortController().signal,
+        'alpha',
+      );
+      expect(verified1).toBe(f.state);
+      expect((worker1.bindTwilioCaller.mock.calls[0]?.[0] as TwilioCaller).execution).toMatchObject({
+        agent_id:                persona.agentId,
+        pod_id:                  f.binding.podId,
+        task_index:              persona.taskIndex,
+        tool_session_generation: turn1Jti,
+      });
+
+      // Turn 2 (reused: true): acquireContainerSession calls rebindSession, rotating tool_session_generation.
+      const turn2State = {
+        metadata: {
+          agentId:  f.binding.agentId,
+          threadId: f.binding.threadId,
+          jobId:    f.binding.jobId,
+          ...persona.metadata,
+        },
+      } as unknown as BaseThreadState;
+      const turn2 = f.host.acquireContainerSession(turn2State, 120_000, f.binding);
+      expect(turn2.reused).toBe(true);
+      expect(turn2.session.id).toBe(turn1.session.id);
+
+      const turn2Jti = f.host.peekToolSession(turn2.session.id)!.executionContext!.jti;
+      expect(turn2Jti).not.toBe(turn1Jti);
+
+      // Stale Turn 1 lease is rejected after rebindSession rotates jti.
+      await expect(f.resolver.bindForwarded(
+        { bindTwilioCaller: vi.fn() } as any,
+        toolName,
+        turn2.session.id,
+        turn1Claims,
+        new AbortController().signal,
+      )).rejects.toMatchObject({ status: 403, message: expect.stringContaining(TWILIO_CONTAINER_DENIAL) });
+
+      // Refreshed Turn 2 lease succeeds on bindForwarded and resolveSession.
+      const turn2Claims = await f.latestPreparedClaims(turn2.session.id, `req-t2-${ persona.suffix }`);
+      expect(turn2Claims.tool_session_generation).toBe(turn2Jti);
+
+      const worker2 = { bindTwilioCaller: vi.fn() } as any;
+      const verified2 = await f.resolver.bindForwarded(
+        worker2,
+        toolName,
+        turn2.session.id,
+        turn2Claims,
+        new AbortController().signal,
+        'alpha',
+      );
+      expect(verified2).toBe(turn2State);
+      expect((worker2.bindTwilioCaller.mock.calls[0]?.[0] as TwilioCaller).execution).toMatchObject({
+        agent_id:                persona.agentId,
+        pod_id:                  f.binding.podId,
+        task_index:              persona.taskIndex,
+        tool_session_generation: turn2Jti,
+      });
+
+      const turn2DirectCaller = await f.resolver.resolveSession(
+        turn2.session.id,
+        toolName,
+        new AbortController().signal,
+        turn2State,
+      );
+      expect(turn2DirectCaller.execution).toMatchObject({
+        agent_id:                persona.agentId,
+        task_index:              persona.taskIndex,
+        tool_session_generation: turn2Jti,
+      });
+    } finally {
+      turn1.session.revoke();
+      await f.release();
+    }
+  });
+
+  // Story: Sessions with an explicit empty allowedToolNames: [] (such as SubconsciousAgentNode or a revoked allowlist) fail closed with 403 on Twilio calls
+  // Asked: 2026-12-18 · Source: Epic D-Fix 2 (TwilioToolSessionResolver unrestricted chat/worker authorization, PR #4241)
+  // Catches: treating explicit allowedToolNames: [] as unrestricted and granting Twilio access to zero-tool sessions
+  it('denies explicit empty allowedToolNames: [] with 403 on resolve, resolveSession, and bindForwarded', async() => {
+    const metadata = { allowedToolNames: [] };
+    const f = await makeContainerFixture({
+      suffix:      'empty-allowlist',
+      agentId:     'subconscious-agent',
+      metadata,
+      leaseScopes: ['*'],
+    });
+    const session = f.host.registerSession(f.state, 120_000, f.binding);
+    const { localSession, localResolver, localBroker } = f.makeHostLocalResolver(metadata);
+
+    try {
+      const claims = await f.latestPreparedClaims(session.id, 'req-empty-allowlist');
+      const worker = { bindTwilioCaller: vi.fn() } as any;
+
+      await expect(localResolver.resolve(
+        makeHeaderRequest(`Bearer ${ localSession.id }`, { 'x-sulla-tool-session': localSession.id }),
+        toolName,
+        new AbortController().signal,
+      )).rejects.toMatchObject({ status: 403, message: expect.stringContaining('not authorized') });
+      await expect(localResolver.resolveSession(localSession.id, toolName, new AbortController().signal))
+        .rejects.toMatchObject({ status: 403, message: expect.stringContaining('not authorized') });
+      await expect(f.resolver.resolveSession(session.id, toolName, new AbortController().signal))
+        .rejects.toMatchObject({ status: 403, message: expect.stringContaining('not authorized') });
+      await expect(f.resolver.bindForwarded(worker, toolName, session.id, claims, new AbortController().signal))
+        .rejects.toMatchObject({ status: 403, message: expect.stringContaining(TWILIO_CONTAINER_DENIAL) });
+
+      expect(localBroker).not.toHaveBeenCalled();
+      expect(f.issueLocalBrokerContext).not.toHaveBeenCalled();
+      expect(worker.bindTwilioCaller).not.toHaveBeenCalled();
+    } finally {
+      session.revoke();
+      await f.release();
+    }
+  });
+
+  // Story: Sessions with malformed non-array allowedToolNames (null, 'exec', {}) fail closed with 403 on Twilio calls
+  // Asked: 2026-12-18 · Source: Epic D-Fix 2 (TwilioToolSessionResolver unrestricted chat/worker authorization, PR #4241)
+  // Catches: treating non-array allowedToolNames values as unrestricted or coercing strings like 'exec' into allowlists
+  it.each([
+    ['null', null],
+    ["string 'exec'", 'exec'],
+    ['plain object {}', {}],
+  ])('denies malformed non-array allowedToolNames (%s) with 403 on resolve, resolveSession, and bindForwarded', async(_label, malformed) => {
+    const metadata = { allowedToolNames: malformed };
+    const f = await makeContainerFixture({
+      suffix:      'malformed-allowlist',
+      agentId:     'account-manager',
+      metadata,
+      leaseScopes: ['*'],
+    });
+    const session = f.host.registerSession(f.state, 120_000, f.binding);
+    const { localSession, localResolver, localBroker } = f.makeHostLocalResolver(metadata);
+
+    try {
+      const claims = await f.latestPreparedClaims(session.id, 'req-malformed-allowlist');
+      const worker = { bindTwilioCaller: vi.fn() } as any;
+
+      await expect(localResolver.resolve(
+        makeHeaderRequest(`Bearer ${ localSession.id }`, { 'x-sulla-tool-session': localSession.id }),
+        toolName,
+        new AbortController().signal,
+      )).rejects.toMatchObject({ status: 403, message: expect.stringContaining('not authorized') });
+      await expect(localResolver.resolveSession(localSession.id, toolName, new AbortController().signal))
+        .rejects.toMatchObject({ status: 403, message: expect.stringContaining('not authorized') });
+      await expect(f.resolver.bindForwarded(worker, toolName, session.id, claims, new AbortController().signal))
+        .rejects.toMatchObject({ status: 403, message: expect.stringContaining(TWILIO_CONTAINER_DENIAL) });
+
+      expect(localBroker).not.toHaveBeenCalled();
+      expect(f.issueLocalBrokerContext).not.toHaveBeenCalled();
+      expect(worker.bindTwilioCaller).not.toHaveBeenCalled();
+    } finally {
+      session.revoke();
+      await f.release();
+    }
+  });
+
+  // Story: Restricted sessions (allowedToolNames: ['files/search']) and Support Tab sessions (allowedToolNames: ['support.*']) are denied Twilio access even when JWT scopes are ['*']
+  // Asked: 2026-12-18 · Source: Epic D-Fix 2 (TwilioToolSessionResolver unrestricted chat/worker authorization, PR #4241)
+  // Catches: bypassing session allowlists or Support Tab isolation for Twilio tools when container leases carry wildcard scopes
+  it.each([
+    ['restricted allowlist ["files/search"]', ['files/search']],
+    ['Support Tab allowlist ["support.*"]', ['support.*']],
+  ])('denies %s with 403 on resolve, resolveSession, and bindForwarded even with JWT scopes ["*"]', async(_label, allowedToolNames) => {
+    const metadata = { allowedToolNames };
+    const f = await makeContainerFixture({
+      suffix:      'restricted-allowlist',
+      agentId:     'support-agent',
+      metadata,
+      leaseScopes: ['*'],
+    });
+    const session = f.host.registerSession(f.state, 120_000, f.binding);
+    const { localSession, localResolver, localBroker } = f.makeHostLocalResolver(metadata);
+
+    try {
+      const claims = await f.latestPreparedClaims(session.id, 'req-restricted-allowlist');
+      expect(claims.scopes).toEqual(['*']);
+      const worker = { bindTwilioCaller: vi.fn() } as any;
+
+      await expect(localResolver.resolve(
+        makeHeaderRequest(`Bearer ${ localSession.id }`, { 'x-sulla-tool-session': localSession.id }),
+        toolName,
+        new AbortController().signal,
+      )).rejects.toMatchObject({ status: 403, message: expect.stringContaining('not authorized') });
+      await expect(localResolver.resolveSession(localSession.id, toolName, new AbortController().signal))
+        .rejects.toMatchObject({ status: 403, message: expect.stringContaining('not authorized') });
+      await expect(f.resolver.bindForwarded(worker, toolName, session.id, claims, new AbortController().signal))
+        .rejects.toMatchObject({ status: 403, message: expect.stringContaining(TWILIO_CONTAINER_DENIAL) });
+
+      expect(localBroker).not.toHaveBeenCalled();
+      expect(f.issueLocalBrokerContext).not.toHaveBeenCalled();
+      expect(worker.bindTwilioCaller).not.toHaveBeenCalled();
+    } finally {
+      session.revoke();
+      await f.release();
+    }
+  });
+
+  // Story: Unrestricted-allowlist sessions whose custom agent definition restricts tools (['files/search']) or supplies malformed tools (null, 'exec', [123], [' ']) fail closed with 403 on Twilio calls
+  // Asked: 2026-12-18 · Source: Epic D-Fix 2 (TwilioToolSessionResolver unrestricted chat/worker authorization, PR #4241)
+  // Catches: letting restricted custom agents or malformed metadata.agent.tools definitions fall through to wildcard Twilio access
+  it.each([
+    ['restricted custom agent tools ["files/search"]', ['files/search']],
+    ['malformed null agent.tools', null],
+    ["malformed string 'exec' agent.tools", 'exec'],
+    ['malformed numeric array [123] agent.tools', [123]],
+    ["malformed blank string array [' '] agent.tools", [' ']],
+  ])('denies allowedToolNames: undefined with %s on resolve, resolveSession, and bindForwarded', async(_label, tools) => {
+    const metadata = { agent: { tools } };
+    const f = await makeContainerFixture({
+      suffix:      'agent-def-denied',
+      agentId:     'custom-restricted-agent',
+      metadata,
+      leaseScopes: ['*'],
+    });
+    const session = f.host.registerSession(f.state, 120_000, f.binding);
+    const { localSession, localResolver, localBroker } = f.makeHostLocalResolver(metadata);
+
+    try {
+      const claims = await f.latestPreparedClaims(session.id, 'req-agent-def-denied');
+      expect(claims.scopes).toEqual(['*']);
+      const worker = { bindTwilioCaller: vi.fn() } as any;
+
+      await expect(localResolver.resolve(
+        makeHeaderRequest(`Bearer ${ localSession.id }`, { 'x-sulla-tool-session': localSession.id }),
+        toolName,
+        new AbortController().signal,
+      )).rejects.toMatchObject({ status: 403, message: expect.stringContaining('not authorized') });
+      await expect(localResolver.resolveSession(localSession.id, toolName, new AbortController().signal))
+        .rejects.toMatchObject({ status: 403, message: expect.stringContaining('not authorized') });
+      await expect(f.resolver.bindForwarded(worker, toolName, session.id, claims, new AbortController().signal))
+        .rejects.toMatchObject({ status: 403, message: expect.stringContaining(TWILIO_CONTAINER_DENIAL) });
+
+      expect(localBroker).not.toHaveBeenCalled();
+      expect(f.issueLocalBrokerContext).not.toHaveBeenCalled();
+      expect(worker.bindTwilioCaller).not.toHaveBeenCalled();
+    } finally {
+      session.revoke();
+      await f.release();
+    }
+  });
+
+  // Story: Unrestricted-allowlist sessions are denied Twilio access with 403 when AgentAwarenessPolicy disallows the tool
+  // Asked: 2026-12-18 · Source: Epic D-Fix 2 (TwilioToolSessionResolver unrestricted chat/worker authorization, PR #4241)
+  // Catches: skipping awarenessPolicy.allowsTool enforcement when metadata.allowedToolNames is undefined
+  it('denies allowedToolNames: undefined with 403 on resolve, resolveSession, and bindForwarded when awarenessPolicy disallows the tool', async() => {
+    const metadata = { agent: { tools: [] } };
+    const f = await makeContainerFixture({
+      suffix:          'awareness-denied',
+      agentId:         'account-manager',
+      metadata,
+      leaseScopes:     ['*'],
+      awarenessPolicy: new DenyingAwarenessPolicy(),
+    });
+    const session = f.host.registerSession(f.state, 120_000, f.binding);
+    const { localSession, localResolver, localBroker } = f.makeHostLocalResolver(metadata);
+
+    try {
+      const claims = await f.latestPreparedClaims(session.id, 'req-awareness-denied');
+      const worker = { bindTwilioCaller: vi.fn() } as any;
+
+      await expect(localResolver.resolve(
+        makeHeaderRequest(`Bearer ${ localSession.id }`, { 'x-sulla-tool-session': localSession.id }),
+        toolName,
+        new AbortController().signal,
+      )).rejects.toMatchObject({ status: 403, message: expect.stringContaining('not authorized') });
+      await expect(localResolver.resolveSession(localSession.id, toolName, new AbortController().signal))
+        .rejects.toMatchObject({ status: 403, message: expect.stringContaining('not authorized') });
+      await expect(f.resolver.bindForwarded(worker, toolName, session.id, claims, new AbortController().signal))
+        .rejects.toMatchObject({ status: 403, message: expect.stringContaining(TWILIO_CONTAINER_DENIAL) });
+
+      expect(localBroker).not.toHaveBeenCalled();
+      expect(f.issueLocalBrokerContext).not.toHaveBeenCalled();
+      expect(worker.bindTwilioCaller).not.toHaveBeenCalled();
+    } finally {
+      session.revoke();
+      await f.release();
+    }
+  });
+
+  // Story: Turn 2 sessionContext.scopes narrowing via rebindSession is enforced on bindForwarded even when the launch-time container lease still carries forwarded.scopes: ['*']
+  // Asked: 2026-12-18 · Source: Epic D-Fix 2 (TwilioToolSessionResolver unrestricted chat/worker authorization, PR #4241, PR #4245)
+  // Catches: Turn 2 scope drift allowing Twilio calls after rebindSession narrows sessionContext.scopes to ['files/search'] while launch-time forwarded.scopes stays ['*']
+  it('denies bindForwarded with 403 when Turn 2 rebindSession narrows sessionContext.scopes while launch-time forwarded.scopes remains ["*"]', async() => {
+    const f = await makeContainerFixture({
+      suffix:       'turn2-scope-tightening',
+      agentId:      'account-manager',
+      metadata:     { agent: { tools: [] } },
+      leaseScopes:  ['*'],
+      useGlobalReg: true,
+    });
+    const turn1 = f.host.acquireContainerSession(f.state, 120_000, f.binding);
+
+    try {
+      // Turn 1 unrestricted session succeeds with launch-time wildcard lease scopes.
+      expect(turn1.reused).toBe(false);
+      const turn1Claims = await f.latestPreparedClaims(turn1.session.id, 'req-scope-t1');
+      expect(turn1Claims.scopes).toEqual(['*']);
+      await expect(f.resolver.bindForwarded(
+        { bindTwilioCaller: vi.fn() } as any,
+        toolName,
+        turn1.session.id,
+        turn1Claims,
+        new AbortController().signal,
+      )).resolves.toBe(f.state);
+      const brokerCallsAfterTurn1 = f.issueLocalBrokerContext.mock.calls.length;
+
+      // Turn 2a: rebindSession narrows sessionContext.scopes to ['files/search'] while allowedToolNames
+      // still lists the Twilio tool (isolates the sessionContext.scopes parity guard from isSessionToolAuthorized)
+      // and launch-time forwarded.scopes remains ['*'].
+      const narrowedWithAllowlistState = {
+        metadata: {
+          agentId:          f.binding.agentId,
+          threadId:         f.binding.threadId,
+          jobId:            f.binding.jobId,
+          allowedToolNames: [toolName],
+          agent:            { tools: ['files/search'] },
+        },
+      } as unknown as BaseThreadState;
+      const turn2a = f.host.acquireContainerSession(narrowedWithAllowlistState, 120_000, f.binding);
+      expect(turn2a.reused).toBe(true);
+      expect(f.host.peekToolSession(turn2a.session.id)!.executionContext!.scopes).toEqual(['files/search']);
+      const turn2aClaims = await f.latestPreparedClaims(turn2a.session.id, 'req-scope-t2a');
+      expect(turn2aClaims.scopes).toEqual(['*']);
+
+      const worker2a = { bindTwilioCaller: vi.fn() } as any;
+      await expect(f.resolver.bindForwarded(worker2a, toolName, turn2a.session.id, turn2aClaims, new AbortController().signal))
+        .rejects.toMatchObject({ status: 403, message: expect.stringContaining(TWILIO_CONTAINER_DENIAL) });
+      expect(worker2a.bindTwilioCaller).not.toHaveBeenCalled();
+
+      // Turn 2b: rebindSession with allowedToolNames: undefined and narrowed agent.tools: ['files/search'].
+      const narrowedUnrestrictedState = {
+        metadata: {
+          agentId:  f.binding.agentId,
+          threadId: f.binding.threadId,
+          jobId:    f.binding.jobId,
+          agent:    { tools: ['files/search'] },
+        },
+      } as unknown as BaseThreadState;
+      expect(f.host.rebindSession(turn1.session.id, narrowedUnrestrictedState, 120_000, f.binding)).toBe(true);
+      expect(f.host.peekToolSession(turn1.session.id)!.executionContext!.scopes).toEqual(['files/search']);
+      const turn2bClaims = await f.latestPreparedClaims(turn1.session.id, 'req-scope-t2b');
+      expect(turn2bClaims.scopes).toEqual(['*']);
+
+      const worker2b = { bindTwilioCaller: vi.fn() } as any;
+      await expect(f.resolver.bindForwarded(worker2b, toolName, turn1.session.id, turn2bClaims, new AbortController().signal))
+        .rejects.toMatchObject({ status: 403, message: expect.stringContaining(TWILIO_CONTAINER_DENIAL) });
+      expect(worker2b.bindTwilioCaller).not.toHaveBeenCalled();
+
+      // Turn 2c: malformed non-array sessionContext.scopes fails closed even while forwarded.scopes is ['*'].
+      f.host.peekToolSession(turn1.session.id)!.executionContext!.scopes = null as unknown as string[];
+      const worker2c = { bindTwilioCaller: vi.fn() } as any;
+      await expect(f.resolver.bindForwarded(worker2c, toolName, turn1.session.id, turn2bClaims, new AbortController().signal))
+        .rejects.toMatchObject({ status: 403, message: expect.stringContaining(TWILIO_CONTAINER_DENIAL) });
+      expect(worker2c.bindTwilioCaller).not.toHaveBeenCalled();
+
+      expect(f.issueLocalBrokerContext.mock.calls.length).toBe(brokerCallsAfterTurn1);
+    } finally {
+      turn1.session.revoke();
+      await f.release();
+    }
+  });
+});
