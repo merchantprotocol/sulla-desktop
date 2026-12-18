@@ -40,6 +40,7 @@ export class HeartbeatNoticeBuilder {
       '--- HEARTBEAT NOTICE ---',
       `Heartbeat notice: This message was sent automatically by your heartbeat, not typed just now by your manager. It fires every ${ interval }; it was set at ${ this.formatLocalTime(input.startedAt) } by ${ setter }${ input.expiresAt === null ? ' and has no automatic off time' : ` and switches itself off at ${ this.formatLocalTime(input.expiresAt) }` }.`,
       'Use it to check on your work and move it forward.',
+      'Always post a concise visible check-in reply in chat so the user can see what you checked — even if nothing changed or work is still running. Never use <overheard> or a silent turn on a heartbeat wake.',
     ];
     if (!input.autoOff) lines.push(`Turn it off as soon as the work it watches is finished: sulla chat/set_heartbeat '{"intervalMinutes":0}'.`);
     if (input.pendingWait) lines.push('Your agents/wait timer is still pending and will still wake you.');

@@ -37,6 +37,7 @@ import { DEFAULT_IGNORES, NATIVE_POLL_ACTIVE_MS, NATIVE_POLL_IDLE_MAX_MS, UNLOCK
 import { SullaFilesWatcherRequestService } from './SullaFilesWatcherRequestService';
 import { SullaFilesWatcherTrackedRoots, type SullaFilesTrackedRoot } from './SullaFilesWatcherTrackedRoots';
 import { SullaFilesWatcherOperations } from './SullaFilesWatcherOperations';
+import { getFilesAppTeardownBus } from './filesApp/FilesAppTeardownBus';
 
 export class SullaFilesWatcher {
   readonly folder = resolveSullaFilesUserRoot().activePath;
@@ -111,6 +112,7 @@ export class SullaFilesWatcher {
 
   async lockService(): Promise<void> {
     if (this.lockPromise) return this.lockPromise;
+    getFilesAppTeardownBus().emit('vault-locked');
     this.unlockRetryEpoch++;
     if (this.nativeRevalidationTimer) clearTimeout(this.nativeRevalidationTimer);
     this.nativeRevalidationTimer = undefined;

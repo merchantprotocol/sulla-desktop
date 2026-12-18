@@ -15,6 +15,36 @@ import semver from 'semver';
 
 import { SnapshotDialog, SnapshotEvent } from '@pkg/main/snapshots/types';
 import type { ChatTabActivityArgs } from '@pkg/shared/ChatTabActivity';
+import type {
+  FilesAppChatEvent,
+  FilesAppChatHistoryRequest,
+  FilesAppChatHistoryResponse,
+  FilesAppChatSendRequest,
+  FilesAppChatSendResponse,
+  FilesAppChatStopRequest,
+  FilesAppChatStopResponse,
+  FilesAppCloseSessionRequest,
+  FilesAppCloseSessionResponse,
+  FilesAppFileChangedEvent,
+  FilesAppGrantRecord,
+  FilesAppGrantRequest,
+  FilesAppInspectRequest,
+  FilesAppInspectResult,
+  FilesAppListRequest,
+  FilesAppListResponse,
+  FilesAppOpenSessionRequest,
+  FilesAppReadRequest,
+  FilesAppReadResponse,
+  FilesAppResult,
+  FilesAppRevokeRequest,
+  FilesAppRevokeResponse,
+  FilesAppSessionInfo,
+  FilesAppSessionRevokedEvent,
+  FilesAppWatchRequest,
+  FilesAppWatchResponse,
+  FilesAppWriteRequest,
+  FilesAppWriteResponse,
+} from '@pkg/shared/filesAppBridge';
 import type { InlineBrowserBoundsRequest, InlineBrowserSessionSnapshot } from '@pkg/shared/inlineBrowser';
 import type { ModeRailTooltipRequest } from '@pkg/shared/ModeRailTooltip';
 import type { TabContextMenuRequest, TabGroupPopoverChange, TabGroupPopoverRequest, TabHoverRequest } from '@pkg/shared/TabStripPopup';
@@ -589,6 +619,11 @@ export interface IpcMainInvokeEvents {
     extraScopes?:  string[];
     firstRun?:     boolean;
   }) => { success: boolean; error?: string };
+  /** Revoke OAuth tokens for a connected integration account in main and tear down provider session state */
+  'integration-oauth:revoke': (payload: {
+    integrationId: string;
+    accountId?:    string;
+  }) => { success: boolean; error?: string };
 
   /** Sulla Cloud account auth (phone OTP / email / Apple) */
   'sulla-cloud:get-status':            () => { signedIn: boolean; userId: string; activeContractorId: string; phone: string; name: string; contractorCount: number; lastError?: string };
@@ -858,6 +893,23 @@ export interface IpcMainInvokeEvents {
   'files-experiment:recover-native-source': (fileId: string) => { fileId: string; versionId: string } | undefined;
   'files-experiment:revoke-native-source': (handle:string) => void;
   'files-experiment:publish-native-source': (input:{ handle:string; sourceRevision:string; fileId:string; versionId:string }) => { operationId:string; sourceRevision:string; contentHash:string };
+
+  // #region Files App Bridge
+  'files-app:chat-history':      (request: FilesAppChatHistoryRequest) => FilesAppResult<FilesAppChatHistoryResponse>;
+  'files-app:chat-send':         (request: FilesAppChatSendRequest) => FilesAppResult<FilesAppChatSendResponse>;
+  'files-app:chat-stop':         (request: FilesAppChatStopRequest) => FilesAppResult<FilesAppChatStopResponse>;
+  'files-app:close-session':     (request: FilesAppCloseSessionRequest) => FilesAppResult<FilesAppCloseSessionResponse>;
+  'files-app:deny':              (request: FilesAppGrantRequest) => FilesAppResult<FilesAppGrantRecord>;
+  'files-app:files-list':        (request: FilesAppListRequest) => FilesAppResult<FilesAppListResponse>;
+  'files-app:files-read':        (request: FilesAppReadRequest) => FilesAppResult<FilesAppReadResponse>;
+  'files-app:files-watch-start': (request: FilesAppWatchRequest) => FilesAppResult<FilesAppWatchResponse>;
+  'files-app:files-watch-stop':  (request: FilesAppWatchRequest) => FilesAppResult<FilesAppWatchResponse>;
+  'files-app:files-write':       (request: FilesAppWriteRequest) => FilesAppResult<FilesAppWriteResponse>;
+  'files-app:grant':             (request: FilesAppGrantRequest) => FilesAppResult<FilesAppGrantRecord>;
+  'files-app:inspect':           (request: FilesAppInspectRequest) => FilesAppResult<FilesAppInspectResult>;
+  'files-app:open-session':      (request: FilesAppOpenSessionRequest) => FilesAppResult<FilesAppSessionInfo>;
+  'files-app:revoke':            (request: FilesAppRevokeRequest) => FilesAppResult<FilesAppRevokeResponse>;
+  // #endregion
 
   'filesystem-get-root':        () => string;
   'filesystem-get-git-changes': (path: string) => Promise<{ status: string, file: string }[]>;
@@ -1529,6 +1581,11 @@ export interface IpcRendererEvents {
   'files-ui:changed': (change:{ collectionId:string; seq:string; paths:string[] }) => void;
   'files-ui:upload-progress': (progress: { current: number; total: number; name: string; percent: number; done: boolean }) => void;
   'files-ui:native-runtime-changed': (status: import('@pkg/utils/sullaFilesNativeSource').SullaFilesNativeRuntimeStatus) => void;
+  // #region Files App Bridge push events (main → renderer)
+  'files-app:chat-event':      (event: FilesAppChatEvent) => void;
+  'files-app:file-changed':    (event: FilesAppFileChangedEvent) => void;
+  'files-app:session-revoked': (event: FilesAppSessionRevokedEvent) => void;
+  // #endregion
   'capture-studio:recording-state': (status: { recording: boolean }) => void;
   'chat-artifacts:changed': (change: import('@pkg/shared/chatArtifacts').ChatArtifactChangedEvent) => void;
   'chat-pane:show': (event: import('@pkg/shared/chatPane').ChatPaneShowEvent) => void;

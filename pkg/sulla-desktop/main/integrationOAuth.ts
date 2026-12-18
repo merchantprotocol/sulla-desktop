@@ -565,6 +565,37 @@ export function initIntegrationOAuthEvents(): void {
     return cancelled;
   });
 
+  ipcMainProxy.handle('integration-oauth:revoke', async(
+    event: Electron.IpcMainInvokeEvent,
+    payload: {
+      integrationId: string;
+      accountId?:    string;
+    },
+  ): Promise<{ success: boolean; error?: string }> => {
+    assertFirstRunOrMainSender(event);
+    const integrationId = typeof payload?.integrationId === 'string' ? payload.integrationId.trim() : '';
+    const accountId = typeof payload?.accountId === 'string' && payload.accountId.trim() ? payload.accountId.trim() : 'default';
+    if (!integrationId || !/^[A-Za-z0-9._-]{1,128}$/.test(integrationId) || !/^[A-Za-z0-9._-]{1,128}$/.test(accountId)) {
+      return { success: false, error: 'Invalid integration account identifier.' };
+    }
+    try {
+      await getOAuthService().revokeTokens(integrationId, accountId);
+      console.log(`${ LOG_PREFIX } OAuth tokens revoked for ${ integrationId }/${ accountId }`);
+      aiConnectionStatusCache.invalidate();
+      return { success: true };
+    } catch (err) {
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      console.error(`${ LOG_PREFIX } OAuth revoke failed for ${ integrationId }/${ accountId }:`, rawMessage);
+      const lower = rawMessage.toLowerCase();
+      const error = lower.includes('vault') && lower.includes('lock')
+        ? 'Unlock Password Vault to disconnect this account.'
+        : lower.includes('revoke endpoint')
+          ? 'This integration does not support OAuth token revocation.'
+          : 'Could not disconnect this account. Try again.';
+      return { success: false, error };
+    }
+  });
+
 
   const clerkSettings = createClerkSettingsService();
   const assertClerkSettingsSender = (event: Electron.IpcMainInvokeEvent) => {

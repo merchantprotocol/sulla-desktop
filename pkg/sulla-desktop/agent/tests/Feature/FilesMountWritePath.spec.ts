@@ -50,7 +50,8 @@ class MountWriteFixture {
     this.root = await mkdtemp(join(tmpdir(), 'sulla-mount-write-'));
     const filesRoot = join(this.root, 'files'); const chunkRoot = join(this.root, 'chunks');
     await mkdir(filesRoot, { recursive: true }); await mkdir(chunkRoot, { recursive: true });
-    const keyring = { unlocked: true, keys: async() => ({ data: Buffer.alloc(32, 1), dedup: Buffer.alloc(32, 2) }) };
+    const keys = async() => ({ data: Buffer.alloc(32, 1), dedup: Buffer.alloc(32, 2) });
+    const keyring = { unlocked: true, keys, keysFresh: keys, invalidate: () => undefined };
     const config:any = { port: 0, databaseUrl: this.url, chunkRoot, dataRoot: this.root, filesRoot, caseInsensitiveRoot: false,
       capabilitySigningKey: this.signingKey, mode: 'desktop', deviceId: 'local-device', userId: this.userId, cloudUrl: '', paused: true, modelDir: this.root,
       fuseExperiment: true, keyring, fileRoots: [{ id: 'default', name: 'Files', path: filesRoot, syncMode: 'local', paused: true, exclusions: [], primary: true }] };
@@ -127,8 +128,13 @@ describeWithDatabase('Files mount write path under load (real routes, real Postg
     // and writes held BEGIN across chunk I/O, so a burst starved the pool until Postgres killed them.
     const watcher = fixture.watchIdleTransactions();
     const files = Array.from({ length: 24 }, (_, index) => ({ path: `Stress/burst/f${ String(index).padStart(5, '0') }.txt`, content: Buffer.from(`file ${ index } `.repeat(150)) }));
-    const results = await Promise.all(files.map(file => fixture.createAndWrite(file.path, file.content)));
-    const stalled = await watcher.stop();
+    let results: Array<{ fileId: string; versionId: string; ms: number }>;
+    let stalled: string[];
+    try {
+      results = await Promise.all(files.map(file => fixture.createAndWrite(file.path, file.content)));
+    } finally {
+      stalled = await watcher.stop();
+    }
     expect(stalled).toEqual([]);
     for (const [index, result] of results.entries()) expect(await fixture.read(result.fileId)).toBe(files[index].content.toString());
     const latencies = results.map(result => result.ms).sort((a, b) => a - b);
