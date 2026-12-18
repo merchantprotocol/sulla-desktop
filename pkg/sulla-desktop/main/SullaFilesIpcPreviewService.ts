@@ -8,7 +8,13 @@ import { FilesListingPager } from '../agent/files/FilesListingPager';
 import { FilesPreviewMimeMap } from './FilesPreviewMimeMap';
 import { FilesPreviewPathGuard } from './FilesPreviewPathGuard';
 import { FilesPreviewTokenRegistry } from './FilesPreviewTokenRegistry';
+import { FilesAppClientShim } from './filesApp/FilesAppClientShim';
+import type { FilesAppSessionRecord } from './filesApp/FilesAppSessionRegistry';
 import type { SullaFilesIpcApi, SullaFilesIpcRegistrar } from './SullaFilesIpcSupport';
+
+export interface FilesAppPreviewSessionLookup {
+  getByPreviewToken(token:string):FilesAppSessionRecord | null;
+}
 
 const NAVIGATION_BRIDGE = `<script>(function(){document.addEventListener('click',function(event){var link=event.target&&event.target.closest&&event.target.closest('a[href]');if(!link)return;var href=link.getAttribute('href')||'';if(href.charAt(0)==='#')return;if(/^https?:\\/\\//i.test(href)){event.preventDefault();parent.postMessage({type:'sulla-files-nav',kind:'external',href:href},'*');return}if(/^(mailto:|tel:)/i.test(href))return;if(/^[a-z][a-z\\d+.-]*:/i.test(href)||href.slice(0,2)==='//')return;event.preventDefault();parent.postMessage({type:'sulla-files-nav',kind:'relative',href:href},'*')},true)})()</script>`;
 
@@ -20,6 +26,8 @@ export class SullaFilesIpcPreviewService {
     private readonly tokens = new FilesPreviewTokenRegistry(),
     private readonly paths = new FilesPreviewPathGuard(),
     private readonly mime = new FilesPreviewMimeMap(),
+    private readonly shim = new FilesAppClientShim(),
+    private readonly sessionLookup?:FilesAppPreviewSessionLookup,
   ) {}
 
   register(ipc:SullaFilesIpcRegistrar):void {
@@ -71,13 +79,20 @@ export class SullaFilesIpcPreviewService {
   private async serve(request:Request, injectNavigationBridge:boolean):Promise<Response> {
     const noStore = { 'cache-control':'no-store', 'x-content-type-options':'nosniff' };
     if (request.method !== 'GET') return new Response(null, { status:404, headers:noStore });
-    const binding = this.tokens.resolve(new URL(request.url).hostname);
+    const parsedUrl = new URL(request.url);
+    const token = parsedUrl.hostname;
+    const binding = this.tokens.resolve(token);
     if (!binding) return new Response(null, { status:403, headers:noStore });
-    const relative = new URL(request.url).pathname.slice(1);
+    const appSession = binding.filesApp ? (this.sessionLookup?.getByPreviewToken(token) ?? null) : null;
+    if (binding.filesApp && !appSession) return new Response(null, { status:403, headers:noStore });
+    const relative = parsedUrl.pathname.slice(1);
     const targetPath = this.paths.resolve(binding.rootFolder, relative);
     if (!targetPath) return new Response(null, { status:404, headers:noStore });
     // Compare decoded paths: the URL pathname stays percent-encoded (e.g. "My%20Page.html").
     const documentPath = binding.rootFolder ? `${ binding.rootFolder }/${ binding.rootDocument }` : binding.rootDocument;
+    if (binding.filesApp && /\.html?$/i.test(targetPath) && targetPath !== documentPath) {
+      return new Response(null, { status:403, headers:noStore });
+    }
     const folder = path.posix.dirname(targetPath) === '.' ? '' : path.posix.dirname(targetPath);
     let file:any;
     try {
@@ -90,8 +105,26 @@ export class SullaFilesIpcPreviewService {
     const headers = new Headers(noStore);
     headers.set('content-type', result.mime);
     if (result.attachment) headers.set('content-disposition', 'attachment');
+    if (binding.filesApp) headers.set('content-security-policy', this.shim.buildCspHeader(token));
     let body = upstream.body;
-    if (injectNavigationBridge && targetPath === documentPath && /\.html?$/i.test(targetPath) && body) {
+    if (binding.filesApp && appSession) {
+      if (targetPath === documentPath && /\.html?$/i.test(targetPath) && body) {
+        const html = await upstream.text();
+        const injection = this.shim.buildBootstrapScript({
+          nonce:        appSession.nonce,
+          sessionId:    appSession.sessionId,
+          appName:      appSession.manifest.name,
+          rootFolder:   appSession.rootFolder,
+          activePage:   appSession.activePage,
+          allowedPages: [...appSession.manifest.allowedPages],
+          filesEnabled: appSession.manifest.files.enabled,
+          chatEnabled:  appSession.manifest.chat.enabled,
+          agentId:      appSession.manifest.chat.agentId,
+        }) + NAVIGATION_BRIDGE;
+        const head = /<head(?:\s[^>]*)?>/i.exec(html);
+        body = new Blob([head ? html.slice(0, head.index + head[0].length) + injection + html.slice(head.index + head[0].length) : injection + html], { type:result.mime }).stream();
+      }
+    } else if (injectNavigationBridge && targetPath === documentPath && /\.html?$/i.test(targetPath) && body) {
       const html = await upstream.text();
       const head = /<head(?:\s[^>]*)?>/i.exec(html);
       body = new Blob([head ? html.slice(0, head.index + head[0].length) + NAVIGATION_BRIDGE + html.slice(head.index + head[0].length) : NAVIGATION_BRIDGE + html], { type:result.mime }).stream();
