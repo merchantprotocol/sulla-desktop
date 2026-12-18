@@ -398,7 +398,7 @@ describe('container-local provider session reset', () => {
 
   it('still drops Codex ids when the Antigravity key cannot be derived, and ignores an empty thread id', async() => {
     // risk: availability — one provider's profile failure must not leave another provider's stale id in place
-    const store = { delete: vi.fn(async() => {}), deleteByPrefix: vi.fn(async() => ['codex_session:thread-1@gpt-5.6-luna']) };
+    const store = { delete: vi.fn(async(_key: string) => {}), deleteByPrefix: vi.fn(async(_prefix: string) => ['codex_session:thread-1@gpt-5.6-luna']) };
     const reset = new ContainerProviderSessionReset(store, async() => { throw new Error('profile unavailable') });
 
     await expect(reset.reset('thread-1')).resolves.toContain('codex_session:thread-1@gpt-5.6-luna');

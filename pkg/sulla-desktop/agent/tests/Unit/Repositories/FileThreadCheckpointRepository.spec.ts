@@ -13,9 +13,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   FallbackThreadStateRepository,
   FileThreadCheckpointRepository,
-  LogRecoveryThreadStateRepository,
   MemoryThreadStateRepository,
   RedisThreadStateRepository,
+  TranscriptRecoveryThreadStateRepository,
 } from '../../../app/Repositories/ThreadStateRepository';
 
 import type { ConversationHistoryRecord } from '../../../database/models/ConversationHistoryModel';
@@ -394,11 +394,10 @@ describe('large thread checkpoints', () => {
     const client = redisClient();
     const badId = await files().write('thread', 'private-body: not JSON');
     client.values.set('sulla:threadstate:thread', JSON.stringify({ sullaCheckpointFile: 1, id: badId }));
-    const log = path.join(directory, 'recovery.jsonl');
-    await fs.promises.writeFile(log, JSON.stringify({ type: 'message', role: 'user', content: 'from log' }));
-    const recovery = new LogRecoveryThreadStateRepository({
-      getByThread: () => Promise.resolve({ id: 'tab', log_file: log } as ConversationHistoryRecord),
-    });
+    const recovery = new TranscriptRecoveryThreadStateRepository(
+      { getByThread: () => Promise.resolve({ id: 'tab' } as ConversationHistoryRecord) },
+      { readConversation: async() => [{ type: 'message', event: { type: 'message', role: 'user', content: 'from log' } }] },
+    );
     const repo = new FallbackThreadStateRepository(
       new RedisThreadStateRepository({ getClient: () => client }, 3600, files()),
       new MemoryThreadStateRepository(), recovery, logger,

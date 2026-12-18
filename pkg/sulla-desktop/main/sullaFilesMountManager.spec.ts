@@ -47,7 +47,10 @@ describe('SullaFilesMountAdapterService agent mount recovery', () => {
   it('recognizes the shared parent anchor before the child FUSE mount exists', async() => {
     // risk: availability — treating the bare child directory as a missing anchor prevents the adapter from starting.
     const execCommand = vi.fn(async(_options:unknown, ...args:string[]) => args[0] === 'cat'
-      ? '1 0 8:1 /mnt/sulla /mnt/sulla rw - ext4 /dev/vda rw'
+      ? [
+        '1 0 8:1 / / rw - ext4 /dev/vda rw',
+        '2 1 8:1 /mnt/sulla /mnt/sulla rw - ext4 /dev/vda rw',
+      ].join('\n')
       : '');
     const revokeAnchor = vi.fn();
     const service = new SullaFilesMountAdapterService(async() => undefined, revokeAnchor);

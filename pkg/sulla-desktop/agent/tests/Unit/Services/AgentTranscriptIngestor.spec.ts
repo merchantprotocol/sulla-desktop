@@ -9,6 +9,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 
 import {
   type AgentTranscriptCursor,
+  type AgentTranscriptDirectBatch,
   type AgentTranscriptJobTask,
   type AgentTranscriptMessageInput,
   type AgentTranscriptRepositoryPort,
@@ -17,10 +18,19 @@ import { AgentTranscriptFileReader } from '@pkg/agent/services/AgentTranscriptFi
 import { AgentTranscriptDiskSpaceGuard, type TranscriptFreeSpaceProbe } from '@pkg/agent/services/AgentTranscriptDiskSpaceGuard';
 import { AgentTranscriptPayloadSanitizer } from '@pkg/agent/services/AgentTranscriptPayloadSanitizer';
 import { AgentTranscriptStoragePolicy } from '@pkg/agent/services/AgentTranscriptStoragePolicy';
-import { AgentTranscriptBackfillService } from '@pkg/agent/services/AgentTranscriptBackfillService';
 import { AgentTranscriptIngestor, RepositoryTranscriptJobTaskLookup } from '@pkg/agent/services/AgentTranscriptIngestor';
-import { AgentTranscriptWakeupQueue } from '@pkg/agent/services/AgentTranscriptWakeupQueue';
+import {
+  LegacyTranscriptImporter,
+  type LegacyTranscriptImportMarker,
+  type LegacyTranscriptImportMarkerStore,
+} from '@pkg/agent/services/LegacyTranscriptImporter';
 import { WalletProvenanceFilter } from '@pkg/agent/services/WalletProvenanceFilter';
+
+class InMemoryMarkerStore implements LegacyTranscriptImportMarkerStore {
+  marker: LegacyTranscriptImportMarker | null = null;
+  async read(): Promise<LegacyTranscriptImportMarker | null> { return this.marker }
+  async write(marker: LegacyTranscriptImportMarker): Promise<void> { this.marker = marker }
+}
 
 class InMemoryTranscriptRepository implements AgentTranscriptRepositoryPort {
   readonly rows: AgentTranscriptMessageInput[] = [];
@@ -103,10 +113,19 @@ class InMemoryTranscriptRepository implements AgentTranscriptRepositoryPort {
   }
 
   async recordError(): Promise<void> {}
+  async insertDirectBatch(input: AgentTranscriptDirectBatch): Promise<number> {
+    this.rows.push(...input.messages);
+    return input.messages.length;
+  }
+  async getWalletCallIds(): Promise<string[]> {
+    return this.cursor ? [...this.cursor.wallet_call_ids] : [];
+  }
   async updateCursorLogFile(_threadId: string, logFile: string): Promise<void> {
     if (this.cursor) this.cursor.log_file = logFile;
   }
-  async deleteCursor(): Promise<void> { this.cursor = null }
+  async releaseFileCursor(_threadId: string, fileIdentity: string): Promise<void> {
+    if (this.cursor?.file_identity === fileIdentity) this.cursor = null;
+  }
   async listByThreadId(): Promise<Record<string, unknown>[]> {
     return [...this.rows].sort((a, b) => a.source_offset - b.source_offset) as unknown as Record<string, unknown>[];
   }
@@ -336,10 +355,11 @@ it('backfills recent JSONL files through the same idempotent ingestor', async() 
   await writeFile(staleFile, `${ JSON.stringify({ type: 'message', content: 'stale' }) }\n`, 'utf8');
   const staleDate = new Date('2026-10-01T00:00:00.000Z');
   await utimes(staleFile, staleDate, staleDate);
-  const backfill = new AgentTranscriptBackfillService(
+  const backfill = new LegacyTranscriptImporter(
     directory,
     ingestor,
     repo,
+    new InMemoryMarkerStore(),
     { warn: vi.fn(), error: vi.fn() },
     { now: () => new Date('2026-12-08T12:00:00.000Z') },
   );
@@ -356,10 +376,11 @@ it('resolves historical thread ids through conversation_history.log_file before 
   const { directory, logFile, repo, ingestor } = await fixture();
   await writeFile(logFile, `${ JSON.stringify({ type: 'message', content: 'legacy' }) }\n`, 'utf8');
   repo.conversationLogFiles = [{ thread_id: 'thread#old+id', log_file: logFile }];
-  const backfill = new AgentTranscriptBackfillService(
+  const backfill = new LegacyTranscriptImporter(
     directory,
     ingestor,
     repo,
+    new InMemoryMarkerStore(),
     { warn: vi.fn(), error: vi.fn() },
     { now: () => new Date('2026-12-08T12:00:00.000Z') },
   );
@@ -376,10 +397,11 @@ it('drains complete pending files but retains incomplete pending tails', async()
   const encodedThread = Buffer.from('thread-1', 'utf8').toString('hex');
   const completePending = path.join(pendingDir, `conv_pending-${ encodedThread }-1-1-1.jsonl`);
   await writeFile(completePending, `${ JSON.stringify({ type: 'message', content: 'pending one' }) }\n${ JSON.stringify({ type: 'message', content: 'pending two' }) }\n`, 'utf8');
-  const backfill = new AgentTranscriptBackfillService(
+  const backfill = new LegacyTranscriptImporter(
     directory,
     ingestor,
     repo,
+    new InMemoryMarkerStore(),
     { warn: vi.fn(), error: vi.fn() },
     { now: () => new Date('2026-12-08T12:00:00.000Z') },
   );
@@ -409,15 +431,16 @@ it('re-ingests a shrunken pending generation before deleting it', async() => {
     thread_id: 'thread-1', log_file: pendingFile, file_identity: fileIdentity,
     byte_offset: 10_000, skipped_wallet: 0, wallet_call_ids: [], last_error: null,
   };
-  const backfill = new AgentTranscriptBackfillService(
+  const backfill = new LegacyTranscriptImporter(
     directory,
     ingestor,
     repo,
+    new InMemoryMarkerStore(),
     { warn: vi.fn(), error: vi.fn() },
     { now: () => new Date('2026-12-08T12:00:00.000Z') },
   );
 
-  const result = await backfill.scanRecovery();
+  const result = await backfill.backfill();
 
   expect(result).toMatchObject({ lines: 1, inserted: 1, errors: 0 });
   expect(repo.rows).toHaveLength(1);
@@ -457,18 +480,22 @@ it('deduplicates unchanged lines when a transcript is rewritten under a new file
 it('backfills the same transcript idempotently across repeated runs', async() => {
   const { directory, logFile, repo, ingestor } = await fixture();
   const logger = { warn: vi.fn(), error: vi.fn() };
-  const backfill = new AgentTranscriptBackfillService(
-    directory, ingestor, repo, logger,
+  const firstBackfill = new LegacyTranscriptImporter(
+    directory, ingestor, repo, new InMemoryMarkerStore(), logger,
     { now: () => new Date('2026-12-08T12:00:00.000Z') },
   );
   const line = JSON.stringify({ type: 'message', role: 'assistant', content: 'backfill once' });
   await writeFile(logFile, `${ line }\n`, 'utf8');
 
-  const first = await backfill.backfill();
+  const first = await firstBackfill.backfill();
   // Keep the old inode alive so the replacement is guaranteed to have a new file identity.
   await rename(logFile, path.join(directory, 'retired-transcript.log'));
   await writeFile(logFile, `${ line }\n`, 'utf8');
-  const second = await backfill.backfill();
+  const secondBackfill = new LegacyTranscriptImporter(
+    directory, ingestor, repo, new InMemoryMarkerStore(), logger,
+    { now: () => new Date('2026-12-08T12:00:00.000Z') },
+  );
+  const second = await secondBackfill.backfill();
 
   expect(first.inserted).toBe(1);
   expect(second.inserted).toBe(0);
@@ -660,48 +687,4 @@ it('keeps wallet call ids across file-generation resets', async() => {
   expect(drain.skippedWallet).toBe(1);
   expect(repo.rows).toHaveLength(0);
   expect(JSON.stringify(repo.cursor)).not.toContain('wallet result body');
-});
-
-// risk: agent availability — enqueue and the agent turn remain non-blocking when Postgres rejects the first batch.
-it('never throws from notify when the downstream database writer is down', async() => {
-  const directory = await mkdtemp(path.join(tmpdir(), 'agent-transcript-db-down-'));
-  temporaryPaths.push(directory);
-  const logFile = path.join(directory, 'conv_thread-1.jsonl');
-  await writeFile(logFile, `${ JSON.stringify({ type: 'message', content: 'retry' }) }\n`, 'utf8');
-  const repository = new InMemoryTranscriptRepository();
-  repository.failNextAppend = true;
-  const logger = { warn: vi.fn(), error: vi.fn() };
-  const ingestor = new AgentTranscriptIngestor(
-    repository,
-    new AgentTranscriptFileReader(),
-    new RepositoryTranscriptJobTaskLookup(repository),
-    new WalletProvenanceFilter(),
-    logger,
-    { now: () => new Date() },
-  );
-  const queue = new AgentTranscriptWakeupQueue(ingestor, logger, { debounceMs: 0 });
-
-  try {
-    expect(() => queue.notify('thread-1', logFile)).not.toThrow();
-    await vi.waitFor(() => expect(logger.error).toHaveBeenCalled());
-  } finally {
-    queue.dispose();
-  }
-});
-
-// risk: resource leak — deleting a source transcript should cancel its queued work without retries.
-it('drops ENOENT wakeups instead of reserving retry slots forever', async() => {
-  const missingFileIngestor = {
-    drainThread: vi.fn(async() => { throw Object.assign(new Error('missing transcript'), { code: 'ENOENT' }) }),
-  } as unknown as AgentTranscriptIngestor;
-  const logger = { warn: vi.fn(), error: vi.fn() };
-  const queue = new AgentTranscriptWakeupQueue(missingFileIngestor, logger, { debounceMs: 0 });
-  try {
-    queue.notify('deleted-thread', '/logs/conv-deleted-thread.jsonl');
-    await vi.waitFor(() => expect(missingFileIngestor.drainThread).toHaveBeenCalledTimes(1));
-    expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('retry scheduled'), expect.anything());
-    queue.cancel('deleted-thread');
-  } finally {
-    queue.dispose();
-  }
 });

@@ -225,7 +225,8 @@ interface WakeProducer {
 
 const BGWS = 'agent/services/BackendGraphWebSocketService.ts';
 const SHARED_TURN_PATH:ProducerHop[] = [
-  { file: BGWS, within: /^\s*private dispatchToAgent\(/, reaches: /this\.executeReadyTurn\(/, note: 'dispatchToAgent -> executeReadyTurn' },
+  { file: BGWS, within: /^\s*dispatchToAgent\(/, reaches: /this\.dispatchToAgentInScope\(/, note: 'dispatchToAgent -> dispatchToAgentInScope' },
+  { file: BGWS, within: /^\s*private dispatchToAgentInScope\(/, reaches: /this\.executeReadyTurn\(/, note: 'dispatchToAgentInScope -> executeReadyTurn' },
   { file: BGWS, within: /^\s*private async executeReadyTurn\(/, reaches: /this\.runInConversationContainer\(/, note: 'container turns -> runInConversationContainer' },
   { file: BGWS, within: /^\s*private async executeReadyTurn\(/, reaches: /graph\.execute\(state, startNode\)/, note: 'vm turns -> in-process graph (model CLI via gated spawnAdmission)' },
   { file: BGWS, within: /^\s*private async runInConversationContainer</, reaches: /this\.conversationContainer\(/, note: 'runInConversationContainer -> conversationContainer' },
@@ -267,10 +268,12 @@ const WAKE_PRODUCERS:WakeProducer[] = [
   },
   {
     producer: 'subconscious / domain memory writer background graphs',
-    boundary: 'ModelCliStartAdmission (CLI); no container start',
+    boundary: 'AgentContainerStartAdmission (shared writer container) + ModelCliStartAdmission (CLI)',
     hops: [
-      { file: 'agent/memory/writers/DomainWriterRuntimeAdapters.ts', reaches: /GraphRegistry\.createDomainMemoryWriter\(/, note: 'memory agents build in-process graphs' },
-      { file: 'agent/services/GraphRegistry.ts', reaches: /createDomainMemoryWriter: async function\(/, note: 'graph factory, executed in-process' },
+      { file: 'agent/memory/writers/DomainWriterRuntimeAdapters.ts', reaches: /GraphRegistry\.createDomainMemoryWriter\(/, note: 'memory agents build graphs' },
+      { file: 'agent/services/GraphRegistry.ts', reaches: /createDomainMemoryWriter: async function\(/, note: 'graph factory' },
+      { file: 'agent/memory/writers/SharedDomainWriterContainerManager.ts', reaches: /createAgentContainerLifecycle\(run\)/, note: 'shared domain writer container -> createAgentContainerLifecycle' },
+      ...SHARED_TURN_PATH.slice(-2),
     ],
   },
   {
@@ -376,10 +379,18 @@ describe('W3 wake-admission start-path tripwire', () => {
   // Asked: 2026-12-14 · Source: ACCEPTANCE-wake-container-burst.md W3
   // Catches: memory/middleware/node code that spawns a process or launches a container outside the gated services
   it('keeps subconscious memory, middleware, and graph nodes free of direct process or container starts', () => {
+    const vettedCall = {
+      file: 'agent/memory/writers/SharedDomainWriterContainerManager.ts',
+      line: /^return createAgentContainerLifecycle\(run\);$/,
+    };
     const offenders = tree.files()
       .filter(file => /^agent\/(?:memory|middleware|nodes)\//.test(file))
       .flatMap(file => tree.read(file).split('\n').map((text, index) => ({ file, line: index + 1, text })))
-      .filter(({ text }) => /\b(?:spawn|execFile|fork)\(|createAgentContainerLifecycle\(|runAgentContainer\(/.test(text) && !/^\s*(?:\/\/|\*)/.test(text))
+      .filter(({ file, text }) => {
+        if (/^\s*(?:\/\/|\*)/.test(text)) return false;
+        if (!/\b(?:spawn|execFile|fork)\(|createAgentContainerLifecycle\(|runAgentContainer\(/.test(text)) return false;
+        return !(file === vettedCall.file && vettedCall.line.test(text.trim()));
+      })
       .map(({ file, line, text }) => `${ file }:${ line } ${ text.trim() }`);
     expect(offenders).toEqual([]);
   });
