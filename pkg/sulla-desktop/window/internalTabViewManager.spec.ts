@@ -1338,4 +1338,94 @@ describe('InternalTabViewManager · Start-Page Pills routing, B4 fresh reload & 
     expect(owner.contentView.addChildView).toHaveBeenCalledWith(tab.view);
     expect(tab.descriptor.documentFile.reloadNonce).toBe(4);
   });
+
+  // Story: Reloading a Paper tab enforces a strictly monotonic reloadNonce even when rapid reloads reuse the same timestamp or pass stale nonces
+  // Asked: 2026-12-18 · Source: FAST-DOCUMENT-NAVIGATION-BRIEF.md / ACCEPTANCE-fast-document-navigation.md (N12; PR #4261)
+  // Catches: two rapid reloads within the same millisecond sharing a reloadNonce and silently skipping the second DocumentPage reload
+  it('enforces strictly monotonic reloadNonce in reloadDocument across duplicate, lower, or omitted nonces', () => {
+    const owner = ownerWindow(913);
+    const instance = manager() as any;
+    const bounds = { x: 0, y: 0, width: 900, height: 640 };
+
+    instance.markChromeReady(owner);
+    instance.activate(owner, 'paper-mono', 'main', bounds, {
+      id:           'paper-mono',
+      mode:         'paper',
+      documentFile: { fileId: 'file-m1', path: 'Reports/kpi.html', collectionId: 'col-1', reloadNonce: 10 },
+    });
+
+    const tab = instance.tabs.get('paper-mono');
+    const send = tab.view.webContents.send;
+    send.mockClear();
+
+    // Same nonce (e.g. Date.now() collision within 1ms) -> bumped to 11.
+    instance.reloadDocument(owner, 'paper-mono', { fileId: 'file-m1', path: 'Reports/kpi.html', collectionId: 'col-1', reloadNonce: 10 });
+    expect(send).toHaveBeenLastCalledWith('internal-tab-view:reload-document', 'paper-mono', expect.objectContaining({ reloadNonce: 11 }));
+
+    // Lower stale nonce -> bumped to 12.
+    instance.reloadDocument(owner, 'paper-mono', { fileId: 'file-m1', path: 'Reports/kpi.html', collectionId: 'col-1', reloadNonce: 3 });
+    expect(send).toHaveBeenLastCalledWith('internal-tab-view:reload-document', 'paper-mono', expect.objectContaining({ reloadNonce: 12 }));
+
+    // Omitted nonce -> bumped to 13.
+    instance.reloadDocument(owner, 'paper-mono', { fileId: 'file-m1', path: 'Reports/kpi.html', collectionId: 'col-1' });
+    expect(send).toHaveBeenLastCalledWith('internal-tab-view:reload-document', 'paper-mono', expect.objectContaining({ reloadNonce: 13 }));
+    expect(tab.descriptor.documentFile.reloadNonce).toBe(13);
+  });
+
+  // Story: Reloading a background tab keeps it hidden instead of stealing focus or covering the foreground tab, and guards against destroyed owners
+  // Asked: 2026-12-18 · Source: FAST-DOCUMENT-NAVIGATION-BRIEF.md / ACCEPTANCE-fast-document-navigation.md (N12; PR #4261)
+  // Catches: context-menu Reload Tab on an inactive tab forcing tab.visible=true and attaching its WebContentsView over the active tab
+  it('preserves hidden visibility when reloading background live, crashed, or paper tabs', () => {
+    const owner = ownerWindow(914);
+    const instance = manager() as any;
+    const bounds = { x: 0, y: 0, width: 900, height: 640 };
+
+    instance.markChromeReady(owner);
+    instance.activate(owner, 'bg-chat', 'main', bounds, { id: 'bg-chat', mode: 'chat' });
+    instance.activate(owner, 'bg-paper', 'main', bounds, {
+      id:           'bg-paper',
+      mode:         'paper',
+      documentFile: { fileId: 'file-bg', path: 'Reports/bg.html', collectionId: 'col-1', reloadNonce: 1 },
+    });
+    // Switch foreground focus to fg-tab so bg-chat and bg-paper are background tabs.
+    instance.setVisible(owner, 'bg-chat', false);
+    instance.setVisible(owner, 'bg-paper', false);
+    instance.activate(owner, 'fg-tab', 'main', bounds, { id: 'fg-tab', mode: 'chat' });
+
+    const bgChat = instance.tabs.get('bg-chat');
+    const bgPaper = instance.tabs.get('bg-paper');
+    owner.contentView.addChildView.mockClear();
+    bgChat.view.setVisible.mockClear();
+    bgChat.view.webContents.reload.mockClear();
+    bgPaper.view.webContents.send.mockClear();
+
+    // 1. Live background chat tab reloads in place without becoming visible or attaching.
+    instance.reload(owner, 'bg-chat');
+    expect(bgChat.visible).toBe(false);
+    expect(bgChat.view.setVisible).toHaveBeenCalledWith(false);
+    expect(owner.contentView.addChildView).not.toHaveBeenCalled();
+    expect(bgChat.view.webContents.reload).toHaveBeenCalledOnce();
+
+    // 2. Background paper tab reloads via reload-document without becoming visible or attaching.
+    instance.reload(owner, 'bg-paper');
+    expect(bgPaper.visible).toBe(false);
+    expect(owner.contentView.addChildView).not.toHaveBeenCalled();
+    expect(bgPaper.view.webContents.send).toHaveBeenCalledWith('internal-tab-view:reload-document', 'bg-paper', expect.objectContaining({ reloadNonce: 2 }));
+
+    // 3. Crashed background chat tab recreates/reloads while staying hidden (never attached over fg-tab).
+    bgChat.crashed = true;
+    bgChat.view.webContents.isDestroyed = () => true;
+    owner.contentView.addChildView.mockClear();
+    instance.reload(owner, 'bg-chat');
+    expect(bgChat.crashed).toBe(false);
+    expect(bgChat.visible).toBe(false);
+    expect(owner.contentView.addChildView).not.toHaveBeenCalled();
+
+    // 4. Destroyed owner during background reload of destroyed view returns safely without creating a view.
+    bgChat.view.webContents.isDestroyed = () => true;
+    const prevView = bgChat.view;
+    owner.isDestroyed = () => true;
+    instance.reload(owner, 'bg-chat');
+    expect(bgChat.view).toBe(prevView);
+  });
 });

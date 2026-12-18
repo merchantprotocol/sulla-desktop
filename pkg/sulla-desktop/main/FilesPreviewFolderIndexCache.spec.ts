@@ -150,4 +150,74 @@ describe('FilesPreviewFolderIndexCache', () => {
     expect(fetchB).toHaveBeenCalledTimes(2);
     expect(fetchC).toHaveBeenCalledTimes(1);
   });
+
+  // Story: Subtree invalidation clears the target folder and all nested descendant folders without disturbing sibling-prefix folders or other collections
+  // Asked: 2026-12-18 · Source: FAST-DOCUMENT-NAVIGATION-BRIEF.md / ACCEPTANCE-fast-document-navigation.md (N7; PR #4261)
+  // Catches: stale nested asset folder caches surviving a root preview reload or reopen, prefix collisions evicting sibling folders (e.g. reports vs reports-archive), or in-flight descendant fetches re-poisoning cache
+  it('invalidates root and nested descendant folders via invalidateSubtree while preserving sibling prefixes and other collections', async() => {
+    const cache = new FilesPreviewFolderIndexCache({ ttlMs: 60_000 });
+    let releaseDescendant!: () => void;
+    const descendantGate = new Promise<void>(resolve => { releaseDescendant = resolve });
+
+    const fetchRoot = vi.fn(pagesOf([[{ id: 'r1', path: 'reports/index.html' }]]));
+    const fetchAssets = vi.fn(pagesOf([[{ id: 'a1', path: 'reports/assets/app.css' }]]));
+    const fetchDeep = vi.fn(pagesOf([[{ id: 'd1', path: 'reports/assets/fonts/font.woff2' }]]));
+    const fetchSiblingPrefix = vi.fn(pagesOf([[{ id: 's1', path: 'reports-archive/old.css' }]]));
+    const fetchOtherCol = vi.fn(pagesOf([[{ id: 'o1', path: 'reports/assets/app.css' }]]));
+
+    await cache.lookup('col-1', 'reports', 'reports/index.html', fetchRoot);
+    await cache.lookup('col-1', 'reports/assets', 'reports/assets/app.css', fetchAssets);
+    await cache.lookup('col-1', 'reports/assets/fonts', 'reports/assets/fonts/font.woff2', fetchDeep);
+    await cache.lookup('col-1', 'reports-archive', 'reports-archive/old.css', fetchSiblingPrefix);
+    await cache.lookup('col-2', 'reports/assets', 'reports/assets/app.css', fetchOtherCol);
+
+    const epochRootBefore = cache.currentEpoch('col-1', 'reports');
+    const epochDeepBefore = cache.currentEpoch('col-1', 'reports/assets/fonts');
+    const epochSiblingBefore = cache.currentEpoch('col-1', 'reports-archive');
+    const epochOtherColBefore = cache.currentEpoch('col-2', 'reports/assets');
+
+    // Start an in-flight lookup for a nested descendant folder before invalidating the parent subtree.
+    const staleDescendantFetch = vi.fn(() => (async function* () {
+      await descendantGate;
+      yield [{ id: 'stale-img', path: 'reports/img/hero.png' }];
+    })());
+    const inflightDescendant = cache.lookup('col-1', 'reports/img', 'reports/img/hero.png', staleDescendantFetch);
+
+    cache.invalidateSubtree('col-1', 'reports');
+
+    expect(cache.currentEpoch('col-1', 'reports')).toBeGreaterThan(epochRootBefore);
+    expect(cache.currentEpoch('col-1', 'reports/assets/fonts')).toBeGreaterThan(epochDeepBefore);
+    expect(cache.currentEpoch('col-1', 'reports-archive')).toBe(epochSiblingBefore);
+    expect(cache.currentEpoch('col-2', 'reports/assets')).toBe(epochOtherColBefore);
+
+    releaseDescendant();
+    await inflightDescendant;
+
+    // Root and nested folders must miss cache; sibling-prefix and other-collection folders stay cached hits.
+    await cache.lookup('col-1', 'reports', 'reports/index.html', fetchRoot);
+    await cache.lookup('col-1', 'reports/assets', 'reports/assets/app.css', fetchAssets);
+    await cache.lookup('col-1', 'reports/assets/fonts', 'reports/assets/fonts/font.woff2', fetchDeep);
+    await cache.lookup('col-1', 'reports-archive', 'reports-archive/old.css', fetchSiblingPrefix);
+    await cache.lookup('col-2', 'reports/assets', 'reports/assets/app.css', fetchOtherCol);
+
+    const freshDescendantFetch = vi.fn(pagesOf([[{ id: 'fresh-img', path: 'reports/img/hero.png' }]]));
+    expect(await cache.lookup('col-1', 'reports/img', 'reports/img/hero.png', freshDescendantFetch)).toEqual({
+      id:   'fresh-img',
+      path: 'reports/img/hero.png',
+    });
+
+    expect(fetchRoot).toHaveBeenCalledTimes(2);
+    expect(fetchAssets).toHaveBeenCalledTimes(2);
+    expect(fetchDeep).toHaveBeenCalledTimes(2);
+    expect(fetchSiblingPrefix).toHaveBeenCalledTimes(1);
+    expect(fetchOtherCol).toHaveBeenCalledTimes(1);
+    expect(freshDescendantFetch).toHaveBeenCalledTimes(1);
+
+    // Empty rootFolder invalidates the entire collection without affecting other collections.
+    cache.invalidateSubtree('col-1', '');
+    await cache.lookup('col-1', 'reports-archive', 'reports-archive/old.css', fetchSiblingPrefix);
+    await cache.lookup('col-2', 'reports/assets', 'reports/assets/app.css', fetchOtherCol);
+    expect(fetchSiblingPrefix).toHaveBeenCalledTimes(2);
+    expect(fetchOtherCol).toHaveBeenCalledTimes(1);
+  });
 });

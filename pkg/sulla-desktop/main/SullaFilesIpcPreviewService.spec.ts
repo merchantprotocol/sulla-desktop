@@ -309,6 +309,73 @@ describe('SullaFilesIpcPreviewService', () => {
     expect(afterRevoke.status).toBe(403);
   });
 
+  // Story: Reopening an HTML preview or reloading its root document with ?_r= invalidates nested asset subfolders so updated CSS/JS/JSON assets load fresh
+  // Asked: 2026-12-18 · Source: FAST-DOCUMENT-NAVIGATION-BRIEF.md / ACCEPTANCE-fast-document-navigation.md (N7; PR #4261)
+  // Catches: stale cached nested subfolder assets (e.g. reports/assets/app.css) surviving a root ?_r= reload or preview:open reopen
+  it('invalidates nested asset subfolders on root ?_r= reload and preview:open via invalidateSubtree', async() => {
+    let handler:((request:Request)=>Promise<Response>)|undefined;
+    const protocol = { isProtocolHandled:()=>false, handle:(_scheme:string, callback:typeof handler)=>{ handler = callback } };
+    const ipcHandlers = new Map<string, (...args:any[])=>any>();
+    const ipc = { handle:(channel:string, fn:(...args:any[])=>unknown) => { ipcHandlers.set(channel, fn) } };
+
+    let assetVersion = 'css-v1';
+    const api = {
+      listingRequest:vi.fn(async(url:string) => {
+        const parsed = new URL(url, 'http://localhost');
+        if (parsed.searchParams.get('path') === 'reports/assets') {
+          return new Response(JSON.stringify([{ id: assetVersion, path: 'reports/assets/app.css' }]), { status:200 });
+        }
+        return new Response(JSON.stringify([{ id: 'file-html', path: 'reports/index.html' }]), { status:200 });
+      }),
+      client:{
+        stream:vi.fn(async(endpoint:string) => {
+          if (endpoint.includes('file-html')) return new Response('<html><head></head><body>Report</body></html>', { status:200 });
+          if (endpoint.includes('css-v1')) return new Response('body{color:red}', { status:200 });
+          if (endpoint.includes('css-v2')) return new Response('body{color:green}', { status:200 });
+          if (endpoint.includes('css-v3')) return new Response('body{color:blue}', { status:200 });
+          return new Response(null, { status:404 });
+        }),
+      },
+      json:vi.fn(async() => ({ id: 'file-html', path: 'reports/index.html' })),
+    };
+
+    const now = 1_000;
+    const tokens = new FilesPreviewTokenRegistry(() => now, 60_000, 10_000);
+    const cache = new FilesPreviewFolderIndexCache({ ttlMs: 60_000, now: () => now });
+    const service = new SullaFilesIpcPreviewService(protocol as never, api as never, tokens, undefined, undefined, undefined, undefined, cache);
+    service.register(ipc as never);
+    service.initialize();
+
+    const opened1 = await ipcHandlers.get('files:preview:open')!(
+      { senderFrame: { url: 'app://./index.html' } },
+      { collectionId: 'col-1', fileId: 'file-html' },
+    );
+
+    // Prime nested subfolder cache with css-v1.
+    const cssV1 = await handler!({ url:`sulla-files-preview://${ opened1.token }/assets/app.css`, method:'GET' } as Request);
+    expect(cssV1.status).toBe(200);
+    expect(await cssV1.text()).toBe('body{color:red}');
+
+    // 1) Update nested asset upstream and trigger root ?_r= reload -> must invalidate reports/assets subtree!
+    assetVersion = 'css-v2';
+    const reloadedRoot = await handler!({ url:`${ opened1.url }?_r=1`, method:'GET' } as Request);
+    expect(reloadedRoot.status).toBe(200);
+
+    const cssV2 = await handler!({ url:`sulla-files-preview://${ opened1.token }/assets/app.css`, method:'GET' } as Request);
+    expect(cssV2.status).toBe(200);
+    expect(await cssV2.text()).toBe('body{color:green}');
+
+    // 2) Update nested asset again and reopen preview via files:preview:open -> must also invalidate reports/assets subtree!
+    assetVersion = 'css-v3';
+    const opened2 = await ipcHandlers.get('files:preview:open')!(
+      { senderFrame: { url: 'app://./index.html' } },
+      { collectionId: 'col-1', fileId: 'file-html' },
+    );
+    const cssV3 = await handler!({ url:`sulla-files-preview://${ opened2.token }/assets/app.css`, method:'GET' } as Request);
+    expect(cssV3.status).toBe(200);
+    expect(await cssV3.text()).toBe('body{color:blue}');
+  });
+
   async function injectedHtml(rootDocument:string, requestPath:string):Promise<string> {
     let handler:((request:Request)=>Promise<Response>)|undefined;
     const protocol = { isProtocolHandled:()=>false, handle:(_scheme:string, callback:typeof handler)=>{ handler=callback } };

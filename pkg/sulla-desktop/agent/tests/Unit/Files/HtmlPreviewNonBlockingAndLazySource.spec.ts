@@ -73,6 +73,7 @@ vi.mock('@pkg/pages/files/editor/codeMirror', async(importOriginal) => {
 });
 
 import DocumentEditorShell from '@pkg/pages/files/editor/DocumentEditorShell.vue';
+import HtmlEditingArea from '@pkg/pages/files/editor/HtmlEditingArea.vue';
 import { DocumentErrorFormatter } from '@pkg/pages/files/editor/DocumentErrorFormatter';
 import { HtmlSourceEditorAdapter } from '@pkg/pages/files/editor/HtmlSourceEditorAdapter';
 import { LiveDocumentSessionController, type LiveDocumentSessionHost } from '@pkg/pages/files/editor/LiveDocumentSessionController';
@@ -459,6 +460,140 @@ describe('DocumentEditorShell · parallel non-blocking HTML preview, lazy source
       baseVersionId: 'ver-1',
       content:       '# Plan\n\nUpdated',
     }));
+  });
+
+  // Story: Lazy HTML source hydration passes hydrateOnly so the live preview iframe does not flicker or reload while source loads in the background
+  // Asked: 2026-12-18 · Source: FAST-DOCUMENT-NAVIGATION-BRIEF.md / ACCEPTANCE-fast-document-navigation.md (N5; PR #4261)
+  // Catches: sourceLoaded flipping false -> true triggering a redundant iframe reload/re-render while staying on the same saved previewUrl
+  it('skips redundant preview iframe re-render on lazy source hydration (sourceLoaded false -> true) and still re-renders on URL change', async() => {
+    const onFrameRender = vi.fn();
+    const wrapper = mount(HtmlEditingArea, {
+      props: {
+        modelValue:   '',
+        savedSource:  '',
+        previewUrl:   'sulla-files-preview://tok-hydrate/dashboard.html',
+        sourceLoaded: false,
+        readOnly:     false,
+        onFrameRender,
+      },
+    });
+    mounted.push(wrapper);
+    await flushPromises();
+    await nextTick();
+
+    // Initial mount renders the preview iframe once.
+    expect(onFrameRender).toHaveBeenCalledTimes(1);
+    onFrameRender.mockClear();
+
+    // Hydrating clean source with same previewUrl (sourceLoaded: false -> true) passes { hydrateOnly: true } and skips re-rendering the iframe.
+    await wrapper.setProps({
+      modelValue:   '<!doctype html><html><body><h1>Hydrated</h1></body></html>',
+      savedSource:  '<!doctype html><html><body><h1>Hydrated</h1></body></html>',
+      sourceLoaded: true,
+    });
+    await flushPromises();
+    await nextTick();
+    expect(onFrameRender).not.toHaveBeenCalled();
+
+    // Genuine previewUrl rotation still triggers a real iframe render.
+    await wrapper.setProps({
+      previewUrl: 'sulla-files-preview://tok-hydrate-2/dashboard.html',
+    });
+    await flushPromises();
+    await nextTick();
+    expect(onFrameRender).toHaveBeenCalledTimes(1);
+  });
+
+  // Story: Switching documents shows loading immediately before async Files App teardown settles and ignores stale loads whose teardown finishes late
+  // Asked: 2026-12-18 · Source: FAST-DOCUMENT-NAVIGATION-BRIEF.md / ACCEPTANCE-fast-document-navigation.md (N8, N13; PR #4261)
+  // Catches: delayed loading indicator while teardownFilesApp awaits IPC, or a stale load continuing past teardownFilesApp and overwriting a newer document
+  it('sets loading immediately before teardownFilesApp completes and discards stale loads after teardownFilesApp', async() => {
+    const closeGate = deferred<{ ok: true; data: { closed: boolean } }>();
+    let closeCalls = 0;
+
+    ipcInvoke.mockImplementation(async(channel?: string, payload?: any) => {
+      if (channel === 'files-app:inspect') {
+        if (payload?.fileId === 'file_app_1') {
+          return {
+            ok:   true,
+            data: {
+              hasManifest:    true,
+              valid:          true,
+              collectionId:   'col_1',
+              rootFolder:     'Apps/a',
+              requestedPage:  'index.html',
+              pageAllowed:    true,
+              grantStatus:    'granted',
+              manifestSha256: 'a'.repeat(64),
+              agentAvailable: true,
+              manifest:       { version: 1, name: 'App A', entry: 'index.html', pages: [], allowedPages: ['index.html'] },
+            },
+          };
+        }
+        return { ok: true, data: { hasManifest: false } };
+      }
+      if (channel === 'files-app:open-session') {
+        return {
+          ok:   true,
+          data: {
+            sessionId:      'sess_a',
+            grantId:        'grant_a',
+            collectionId:   'col_1',
+            rootFolder:     'Apps/a',
+            activePage:     'index.html',
+            resolvedFileId: 'file_app_1',
+            previewUrl:     'sulla-files-preview://tok-app-a/index.html',
+            nonce:          'b'.repeat(64),
+            manifest:       { version: 1, name: 'App A', entry: 'index.html', pages: [], allowedPages: ['index.html'] },
+            manifestSha256: 'a'.repeat(64),
+            allowedPages:   ['index.html'],
+          },
+        };
+      }
+      if (channel === 'files-app:close-session') {
+        closeCalls += 1;
+        if (closeCalls === 1) return closeGate.promise;
+        return { ok: true, data: { closed: true } };
+      }
+      return { ok: true, data: {} };
+    });
+
+    const dataSource = makeDataSource({
+      openHtmlPreview: vi.fn(async(_colId: string, fileId: string) => ({
+        token: `tok-${ fileId }`,
+        url:   `sulla-files-preview://tok-${ fileId }/page.html`,
+      })),
+    });
+
+    const wrapper = mount(DocumentEditorShell, {
+      props:  { dataSource, item: makeItem({ id: 'file_app_1', path: 'Apps/a/index.html' }), collectionId: 'col_1' },
+      global: { stubs: { ShareSheet: true } },
+    });
+    mounted.push(wrapper);
+    await flushPromises();
+    await nextTick();
+    expect(wrapper.element.querySelector('iframe')?.getAttribute('src')).toBe('sulla-files-preview://tok-app-a/index.html');
+
+    // Navigate to file_b: close-session hangs -> loading indicator MUST already be true up front before close-session resolves.
+    await wrapper.setProps({ item: makeItem({ id: 'file_b', path: 'Reports/b.html' }) });
+    await nextTick();
+    expect(wrapper.find('[role="status"]').exists()).toBe(true);
+
+    // Rapidly navigate to file_c while file_b is still awaiting teardownFilesApp.
+    await wrapper.setProps({ item: makeItem({ id: 'file_c', path: 'Reports/c.html' }) });
+    await flushPromises();
+    await nextTick();
+
+    // file_c finishes cleanly.
+    expect(wrapper.element.querySelector('iframe')?.getAttribute('src')).toBe('sulla-files-preview://tok-file_c/page.html');
+
+    // Now stale close-session from file_b settles -> file_b MUST NOT run openHtmlPreview or overwrite file_c!
+    closeGate.resolve({ ok: true, data: { closed: true } });
+    await flushPromises();
+    await nextTick();
+
+    expect(dataSource.openHtmlPreview).not.toHaveBeenCalledWith('col_1', 'file_b');
+    expect(wrapper.element.querySelector('iframe')?.getAttribute('src')).toBe('sulla-files-preview://tok-file_c/page.html');
   });
 });
 
