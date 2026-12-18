@@ -23,6 +23,7 @@ vi.mock('@pkg/main/power/WakeAdmissionRuntime', () => ({ getWakeAdmission: () =>
 
 import { ClaudeAssistantMessageStream, ClaudeCodeService } from '../../../languagemodels/ClaudeCodeService';
 import { BaseNode } from '../../../nodes/BaseNode';
+import { OverheardTurnPolicy } from '../../../utils/OverheardTurnPolicy';
 import type { CliTranscriptLogger } from '../../../languagemodels/CliTranscriptRecorder';
 import type { ConversationEvent } from '../../../services/SullaLogger';
 import {
@@ -141,6 +142,7 @@ async function replayCapturedFixture(
 function savedAssistantHistory(text: string): string[] {
   const node = Object.create(BaseNode.prototype) as any;
   node.id = 'synthetic-node';
+  node.overheardPolicy = new OverheardTurnPolicy();
   const state = { metadata: { threadId: 'synthetic-thread' }, messages: [] as { role: string; content: string }[] };
   node.appendResponse(state, text);
   return state.messages.filter(message => message.role === 'assistant').map(message => message.content);

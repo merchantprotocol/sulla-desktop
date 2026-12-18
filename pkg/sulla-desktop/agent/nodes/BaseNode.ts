@@ -47,6 +47,7 @@ import { toolRegistry } from '../tools/registry';
 import { resolveAgentIdentity } from '../utils/agentIdentity';
 import { DeferredStallInput } from '../app/Services/DeferredStallInput';
 import { markSteerDelivered, pendingSteers } from '../utils/steerChannel';
+import { OverheardTurnPolicy } from '../utils/OverheardTurnPolicy';
 import { a2aMarkersToText, isOverheardProtocolTurn, stripProtocolTags, stripProtocolTagsForUi, stripProtocolTagsStreaming } from '../utils/stripProtocolTags';
 import { resolveSullaProjectsDir, resolveSullaSkillsDir, resolveSullaAgentsDir, resolveSullaCodebaseDir, resolveSullaHomeDir, resolveMemorySeedDir } from '../utils/sullaPaths';
 import { firstRunTrace } from '@pkg/utils/firstRunTraceSink';
@@ -599,6 +600,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     private readonly agentAwarenessPolicy: AgentAwarenessPolicy = new AgentAwarenessPolicy(),
     private readonly loopProviderResolution: LoopProviderResolution = new LoopProviderResolution(),
     private readonly turnTimingRouteLabel: TurnTimingRouteLabel = new TurnTimingRouteLabel(cliPinnedModelId),
+    protected readonly overheardPolicy: OverheardTurnPolicy = new OverheardTurnPolicy(),
   ) {
     this.id = id;
     this.name = name;
@@ -1447,18 +1449,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
 
       // Configure the ChatController mode based on request metadata.
       // The controller's extractors will handle prompt enrichment and response parsing.
-      const inputSource = (state.metadata as any).inputSource ?? '';
-      const voiceMode = (state.metadata as any).voiceMode ?? '';
-      // 'voice' is what the chat surfaces send for spoken turns; 'microphone' is the
-      // sensory/relay spelling. Both mean the user is talking — answer in voice mode.
-      if (inputSource === 'microphone' || inputSource === 'voice') {
-        chatMode = (voiceMode === 'secretary' || voiceMode === 'intake') ? voiceMode as ChatMode : 'voice';
-      } else if (inputSource === 'secretary-analysis' || voiceMode === 'secretary') {
-        // Only the periodic transcript analysis is an extraction turn. Wake-word
-        // commands and private messages from the Secretary tab ('secretary-wake',
-        // 'secretary-chat') are questions for Sulla and get a normal reply.
-        chatMode = 'secretary';
-      }
+      chatMode = this.overheardPolicy.resolveChatMode(state);
       controller.setMode(chatMode);
 
       // Always use streaming when available — voice mode adds progressive TTS dispatch
@@ -1807,8 +1798,11 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
      */
   protected appendResponse(state: BaseThreadState, content: string, rawProviderContent?: any, producer?: ProducerIdentity): void {
     const contentStr = typeof content === 'string' ? content : JSON.stringify(content);
-    const normalizedContent = stripProtocolTagsForUi(contentStr);
-    const keepPrivateOverheardContext = isOverheardProtocolTurn(contentStr);
+    const allowSilent = this.overheardPolicy.allowsSilentOverheard(state);
+    const keepPrivateOverheardContext = allowSilent && isOverheardProtocolTurn(contentStr);
+    const visibleContent = allowSilent
+      ? stripProtocolTagsForUi(contentStr)
+      : this.overheardPolicy.normalizeNonVoiceOverheard(contentStr);
 
     // Determine if the raw provider content has tool_use blocks
     const hasToolUseBlocks = Array.isArray(rawProviderContent) &&
@@ -1816,10 +1810,10 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
 
     // Count user-visible output only after protocol wrappers have been stripped;
     // tool-use blocks remain meaningful progress even when they carry no text.
-    if (normalizedContent.trim() || hasToolUseBlocks) new TurnOutputCounter(state.metadata as any).record();
+    if (visibleContent.trim() || hasToolUseBlocks) new TurnOutputCounter(state.metadata as any).record();
 
     // If pure tool_use response with no text, still store the native content
-    if (!normalizedContent && !hasToolUseBlocks && !keepPrivateOverheardContext) {
+    if (!visibleContent && !hasToolUseBlocks && !keepPrivateOverheardContext) {
       return;
     }
 
@@ -1829,12 +1823,15 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     if (hasToolUseBlocks) {
       messageContent = rawProviderContent.map((block: any) => {
         if (block?.type === 'text' && typeof block.text === 'string') {
-          return { ...block, text: isOverheardProtocolTurn(block.text) ? block.text.trim() : stripProtocolTagsForUi(block.text) };
+          const blockText = allowSilent && isOverheardProtocolTurn(block.text)
+            ? block.text.trim()
+            : (allowSilent ? stripProtocolTagsForUi(block.text) : this.overheardPolicy.normalizeNonVoiceOverheard(block.text));
+          return { ...block, text: blockText };
         }
         return block;
       });
     } else {
-      messageContent = keepPrivateOverheardContext ? contentStr.trim() : stripProtocolTagsForUi(contentStr);
+      messageContent = keepPrivateOverheardContext ? contentStr.trim() : visibleContent;
     }
 
     const messageMeta: Record<string, any> = {
@@ -1846,17 +1843,25 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     if (this.currentNodeRunContext) {
       this.currentNodeRunContext.messages.push({
         role:     'assistant',
-        content:  normalizedContent || '',
+        content:  visibleContent || '',
         metadata: messageMeta,
       });
     }
 
-    // Deduplicate — skip if a recent assistant message is identical or near-identical
+    // Deduplicate — skip if a recent assistant message in the same turn is identical or near-identical.
+    // Stop at any non-tool user message so consecutive identical replies across separate turns
+    // (such as repeated heartbeat check-ins) are still persisted.
     if (typeof messageContent === 'string' && messageContent.trim().length > 0) {
       const DEDUP_WINDOW = 3;
       const SIMILARITY_THRESHOLD = 0.85;
       for (let i = state.messages.length - 1; i >= 0 && i >= state.messages.length - DEDUP_WINDOW; i--) {
-        const prev = state.messages[i];
+        const prev = state.messages[i] as any;
+        if (prev.role === 'user') {
+          const isToolResult = prev.metadata?.kind === 'tool_result'
+            || (Array.isArray(prev.content) && prev.content.some((block: any) => block?.type === 'tool_result'));
+          if (!isToolResult) break;
+          continue;
+        }
         if (prev.role === 'assistant' && typeof prev.content === 'string') {
           if (prev.content.trim() === messageContent.trim() ||
               BaseNode.jaccardSimilarity(prev.content, messageContent) > SIMILARITY_THRESHOLD) {
@@ -1984,6 +1989,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         return false;
       }
     }, STREAM_THROTTLE_MS);
+    const unwrappedOverheardSegments = new Map<string, string>();
     let requestCheckpoint = {
       contentBuffer,
       displayBuffer,
@@ -1992,16 +1998,22 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       streamingOpen,
       segments: segments.checkpoint(),
       extractorStream: controller.checkpointStream?.() ?? [],
+      unwrappedOverheardSegments: [...unwrappedOverheardSegments.entries()],
     };
     const flushOpenSegmentText = (): boolean => {
       streamThrottle.reset();
       if (isVoiceMode) return false;
       const hadText = contentBuffer.trim().length > 0;
       if (hadText) {
-        const stripped = stripProtocolTagsStreaming(displayBuffer);
-        if (stripped.trim()) {
-          sendStreamingUpdate(stripped);
+        const resolved = this.overheardPolicy.resolveSegmentFlushText(state, displayBuffer);
+        if (resolved.text.trim()) {
+          sendStreamingUpdate(resolved.text);
           streamingWsSent = true;
+          if (resolved.fromOverheard) {
+            unwrappedOverheardSegments.set(segments.currentSegmentId, displayBuffer);
+          } else {
+            unwrappedOverheardSegments.delete(segments.currentSegmentId);
+          }
         }
       }
       return hadText;
@@ -2080,7 +2092,8 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       // skipping it left the bubble on its first update and glued the next
       // paragraph onto it. Other repeated lines (status heartbeats) stay
       // suppressed and don't split the reply.
-      const hasText = !isVoiceMode && segments.hasOpenText && stripProtocolTagsStreaming(displayBuffer).trim().length > 0;
+      const hasText = !isVoiceMode && segments.hasOpenText
+        && this.overheardPolicy.resolveSegmentFlushText(state, displayBuffer).text.trim().length > 0;
       if (message === lastActivity && !(segments.isToolActivity(reportingActivity) && hasText)) return;
       const flushedStreaming = segments.isToolActivity(reportingActivity)
         ? closeSegmentForToolWork()
@@ -2241,8 +2254,12 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
           streamingOpen = requestCheckpoint.streamingOpen;
           segments.restore(requestCheckpoint.segments);
           controller.restoreStream?.(requestCheckpoint.extractorStream);
+          unwrappedOverheardSegments.clear();
+          for (const [segmentId, rawSegment] of requestCheckpoint.unwrappedOverheardSegments) {
+            unwrappedOverheardSegments.set(segmentId, rawSegment);
+          }
           if (!isVoiceMode && replaceVisibleBubble) {
-            sendStreamingUpdate(stripProtocolTagsStreaming(displayBuffer));
+            sendStreamingUpdate(this.overheardPolicy.resolveSegmentFlushText(state, displayBuffer).text);
             streamingWsSent = true;
           }
         },
@@ -2255,6 +2272,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
             streamingOpen,
             segments: segments.checkpoint(),
             extractorStream: controller.checkpointStream?.() ?? [],
+            unwrappedOverheardSegments: [...unwrappedOverheardSegments.entries()],
           };
           for (const steer of promptSteers) {
             if (steer.metadata?.steerPending === true) markSteerDelivered(steer);
@@ -2303,10 +2321,15 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       streamThrottle.stop();
       if (!isVoiceMode) {
         if (contentBuffer.trim()) {
-          const stripped = stripProtocolTagsStreaming(displayBuffer);
-          if (stripped.trim()) {
-            sendStreamingUpdate(stripped);
+          const resolved = this.overheardPolicy.resolveSegmentFlushText(state, displayBuffer);
+          if (resolved.text.trim()) {
+            sendStreamingUpdate(resolved.text);
             streamingWsSent = true;
+            if (resolved.fromOverheard) {
+              unwrappedOverheardSegments.set(segments.currentSegmentId, displayBuffer);
+            } else {
+              unwrappedOverheardSegments.delete(segments.currentSegmentId);
+            }
           }
           contentBuffer = '';
           displayBuffer = '';
@@ -2368,6 +2391,16 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     // Run post-completion processing through all active extractors
     // (thinking extraction, speak tag cleanup, secretary analysis, etc.)
     controller.processComplete(reply, ctx);
+
+    // Ensure persisted reply content reflects any non-voice overheard-only segments
+    // that were unwrapped during streaming without duplicating earlier prose.
+    if (!isVoiceMode && !this.overheardPolicy.allowsSilentOverheard(state)
+      && unwrappedOverheardSegments.size > 0 && typeof reply.content === 'string') {
+      reply.content = this.overheardPolicy.materializeUnwrappedSegments(
+        reply.content,
+        [...unwrappedOverheardSegments.values()],
+      );
+    }
 
     return reply;
   }
