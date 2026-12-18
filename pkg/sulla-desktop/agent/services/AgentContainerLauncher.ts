@@ -1927,8 +1927,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
         if (provider === 'antigravity') {
           const { antigravityProfileAccountId } = await import('../languagemodels/antigravityProfile');
           const bridge = new AntigravityDirectAuthService().createLease({
-            antigravityHome: dirs.antigravityHome,
-            signal:          lifecycleAbort.signal,
+            signal: lifecycleAbort.signal,
           });
           const account = await antigravityProfileAccountId();
           providerBridgeAuth.set(bridge.config.opaqueConfigRef, { integration: 'antigravity', account, mode: 'oauth' });
