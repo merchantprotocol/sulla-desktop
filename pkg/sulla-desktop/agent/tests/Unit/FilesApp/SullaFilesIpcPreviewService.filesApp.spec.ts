@@ -61,15 +61,17 @@ function makePreviewHarness(sessionMap = new Map<string, FilesAppSessionRecord>(
     { id: 'f_morning', path: 'Projects/goal-journal/morning-report.html' },
     { id: 'f_checkin', path: 'Projects/goal-journal/checkin.html' },
     { id: 'f_spaced', path: 'Projects/goal-journal/My Report.html' },
+    { id: 'f_commented', path: 'Projects/goal-journal/commented-head.html' },
     { id: 'f_css', path: 'Projects/goal-journal/style.css' },
     { id: 'f_js', path: 'Projects/goal-journal/app.js' },
   ];
   const contents: Record<string, string> = {
-    f_morning: '<!doctype html><html><head><title>Morning</title></head><body><h1>Morning</h1></body></html>',
-    f_checkin: '<!doctype html><html><head><title>Check-In</title></head><body><h1>Check-In</h1></body></html>',
-    f_spaced:  '<!doctype html><html><body><h1>No Head</h1></body></html>',
-    f_css:     'body { color: #111; }',
-    f_js:      'console.log("app");',
+    f_morning:   '<!doctype html><html><head><title>Morning</title></head><body><h1>Morning</h1></body></html>',
+    f_checkin:   '<!doctype html><html><head><title>Check-In</title></head><body><h1>Check-In</h1></body></html>',
+    f_spaced:    '<!doctype html><html><body><h1>No Head</h1></body></html>',
+    f_commented: '<!doctype html><!-- <head><title>Fake</title> --><html><head data-real="1"><title>Real</title></head><body><h1>Real</h1></body></html>',
+    f_css:       'body { color: #111; }',
+    f_js:        'console.log("app");',
   };
   const api = {
     listingRequest: vi.fn(async () => new Response(JSON.stringify(files), { status: 200 })),
@@ -233,5 +235,39 @@ describe('SullaFilesIpcPreviewService (Files App isolation & shim injection)', (
     const postRes = await fetchPreview(`sulla-files-preview://${ token }/morning-report.html`, 'POST');
 
     expect(postRes.status).toBe(404);
+  });
+
+  // Story: HTML files containing a commented-out `<head>` tag still receive the bootstrap shim and navigation bridge inside the real `<head>` element
+  // Asked: 2026-12-17 · Source: Projects/goal-journal/PROJECT.md & ACCEPTANCE.md (Story 2 comment-safe shim injection, SHOULD-5)
+  // Catches: injecting the bootstrap shim inside `<!-- <head> -->` comments where browsers ignore the script completely
+  it('skips HTML comments containing <head> before injecting bootstrap shim and navigation bridge into the real <head>', async () => {
+    const sessionMap = new Map<string, FilesAppSessionRecord>();
+    const { tokens, fetchPreview } = makePreviewHarness(sessionMap);
+
+    // Granted Files App page: shim lands after real `<head data-real="1">`, not inside the comment.
+    const appToken = tokens.issue('col_home', 'Projects/goal-journal', 'commented-head.html', true);
+
+    sessionMap.set(appToken, makeSession(appToken, 'commented-head.html'));
+    const appRes = await fetchPreview(`sulla-files-preview://${ appToken }/commented-head.html`);
+    const appHtml = await appRes.text();
+    const realHeadIdx = appHtml.indexOf('<head data-real="1">');
+    const shimIdx = appHtml.indexOf('sulla-app-hello');
+    const titleIdx = appHtml.indexOf('<title>Real</title>');
+
+    expect(appRes.status).toBe(200);
+    expect(appHtml).toContain('<!-- <head><title>Fake</title> -->');
+    expect(realHeadIdx).toBeGreaterThan(0);
+    expect(shimIdx).toBeGreaterThan(realHeadIdx);
+    expect(shimIdx).toBeLessThan(titleIdx);
+
+    // Ordinary read-only HTML preview: navigation bridge also skips `<!-- <head> -->` comments.
+    const plainToken = tokens.issue('col_home', 'Projects/goal-journal', 'commented-head.html');
+    const plainRes = await fetchPreview(`sulla-files-preview://${ plainToken }/commented-head.html`);
+    const plainHtml = await plainRes.text();
+
+    expect(plainRes.status).toBe(200);
+    expect(plainHtml).not.toContain('sulla-app-hello');
+    expect(plainHtml.indexOf('sulla-files-nav')).toBeGreaterThan(plainHtml.indexOf('<head data-real="1">'));
+    expect(plainHtml.indexOf('sulla-files-nav')).toBeLessThan(plainHtml.indexOf('<title>Real</title>'));
   });
 });

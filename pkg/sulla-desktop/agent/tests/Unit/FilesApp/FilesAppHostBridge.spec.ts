@@ -10,6 +10,7 @@ vi.mock('@pkg/utils/ipcRenderer', () => ({
 
 import { FilesAppClientShim } from '@pkg/main/filesApp/FilesAppClientShim';
 import { FilesAppHostBridge } from '@pkg/pages/files/apps/FilesAppHostBridge';
+import { FilesAppNavigationError } from '@pkg/pages/files/apps/FilesAppPageNavigator';
 import {
   FilesAppIpcClient,
   type FilesAppIpcTransport,
@@ -218,12 +219,13 @@ describe('FilesAppHostBridge', () => {
     expect(bridge.currentSessionId).toBe(session.sessionId);
     expect(bridge.hasTransferred(session.sessionId)).toBe(false);
 
-    // Frame load before handshake sends sulla-app-ping once.
+    // Frame load before handshake sends sulla-app-ping once without leaking the session nonce (MUST-1).
     iframe.dispatchLoad();
     iframe.dispatchLoad();
     expect(iframe.posted).toEqual([
-      { data: { type: 'sulla-app-ping', nonce: session.nonce }, targetOrigin: '*', transfer: undefined },
+      { data: { type: 'sulla-app-ping' }, targetOrigin: '*', transfer: undefined },
     ]);
+    expect('nonce' in (iframe.posted[0].data as Record<string, unknown>)).toBe(false);
 
     // Wrong source is rejected.
     hostWin.dispatchMessage({
@@ -248,7 +250,7 @@ describe('FilesAppHostBridge', () => {
     hostWin.dispatchMessage({
       source: iframe.contentWindow as unknown as MessageEventSource,
       origin: previewOrigin,
-      data:   { type: 'sulla-app-ping', nonce: session.nonce },
+      data:   { type: 'sulla-app-ping' },
     });
 
     expect(bridge.hasTransferred(session.sessionId)).toBe(false);
@@ -310,6 +312,17 @@ describe('FilesAppHostBridge', () => {
       if (page === 'bad.html') {
         throw new Error('Page not allowed');
       }
+
+      if (page === '../outside.html') {
+        throw new FilesAppNavigationError('PATH_DENIED', 'Path escapes app root folder');
+      }
+
+      if (page === 'bogus-code.html') {
+        const err = new Error('Unknown error code') as Error & { code: string };
+
+        err.code = 'NOT_A_REAL_CODE';
+        throw err;
+      }
     });
     const activityChanges: boolean[] = [];
 
@@ -360,6 +373,23 @@ describe('FilesAppHostBridge', () => {
     const navErr = await sendPortRpc(guestPort, 'r4', 'app.navigate', { page: 'bad.html' });
 
     expect(navErr.result).toMatchObject({ ok: false, code: 'INVALID_REQUEST', error: 'Page not allowed' });
+
+    // MUST-2: FilesAppNavigationError preserves structured FilesAppErrorCode (e.g. PATH_DENIED); invalid codes fall back to INVALID_REQUEST.
+    const navDenied = await sendPortRpc(guestPort, 'r4b', 'app.navigate', { page: '../outside.html' });
+
+    expect(navDenied.result).toEqual({
+      ok:    false,
+      code:  'PATH_DENIED',
+      error: 'Path escapes app root folder',
+    });
+
+    const navBogusCode = await sendPortRpc(guestPort, 'r4c', 'app.navigate', { page: 'bogus-code.html' });
+
+    expect(navBogusCode.result).toEqual({
+      ok:    false,
+      code:  'INVALID_REQUEST',
+      error: 'Unknown error code',
+    });
 
     // 3. files.read (host injects session.sessionId even if guest tries to spoof sessionId)
     fakeIpc.invoke.mockResolvedValueOnce({ ok: true, data: { path: 'goals.json', content: '{}' } });

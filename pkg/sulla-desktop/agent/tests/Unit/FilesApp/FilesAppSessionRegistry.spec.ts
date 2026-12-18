@@ -124,16 +124,29 @@ describe('FilesAppSessionRegistry', () => {
     }));
     expect(otherWindow.ownerWebContentsId).toBe(99);
 
-    // Closing one session frees both the cap slot and its previewToken.
-    const closed = registry.close(createdIds[0]);
-    expect(closed?.sessionId).toBe(createdIds[0]);
-    expect(registry.getByPreviewToken('tok_cap_0')).toBeNull();
-
-    const replacement = registry.create(makeSessionInput({
+    // SHOULD-3: At the per-WebContents cap, replaceSessionId belonging to another owner or unknown ID still throws,
+    // while a valid owned replaceSessionId succeeds so in-app page navigation works at 16/16.
+    expect(() => registry.create(makeSessionInput({
       ownerWebContentsId: 42,
-      previewToken:       'tok_cap_0',
+      previewToken:       'tok_cap_wrong_owner_replace',
+      replaceSessionId:   otherWindow.sessionId,
+    }))).toThrow();
+    expect(() => registry.create(makeSessionInput({
+      ownerWebContentsId: 42,
+      previewToken:       'tok_cap_unknown_replace',
+      replaceSessionId:   'sess_does_not_exist',
+    }))).toThrow();
+
+    const atomicReplacement = registry.create(makeSessionInput({
+      ownerWebContentsId: 42,
+      previewToken:       'tok_cap_atomic_replace',
+      replaceSessionId:   createdIds[0],
     }));
-    expect(registry.getByPreviewToken('tok_cap_0')).toBe(replacement);
+
+    expect(atomicReplacement.ownerWebContentsId).toBe(42);
+    expect(registry.close(createdIds[0])?.sessionId).toBe(createdIds[0]);
+    expect(registry.getByPreviewToken('tok_cap_0')).toBeNull();
+    expect(registry.getByPreviewToken('tok_cap_atomic_replace')).toBe(atomicReplacement);
   });
 
   // Story: Revoking a grant, closing a tab/window, switching accounts, or locking the vault tears down matching sessions and runs every cleanup hook safely
