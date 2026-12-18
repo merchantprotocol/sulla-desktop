@@ -299,18 +299,23 @@ describe('services/sulla-tools Twilio proxy 501, Idempotency-Key reservation, en
     const signingKey = deriveCapabilitySigningKey('synthetic-sulla-tools-twilio-test-secret');
     const capturedApps: Array<{ router: { stack: Array<{ route?: { path?: string; stack: Array<{ handle: (req: Request, res: ExpressResponse, next: () => void) => Promise<unknown> }> } }> } }> = [];
     const seenIdempotencyKeys = new Set<string>();
-    const desktopExecute = vi.fn(async() => ({ success: true, result: { sid: 'SM11111111111111111111111111111111' } }));
+    const desktopExecute = vi.fn(async(..._args: unknown[]) => ({ success: true, result: { sid: 'SM11111111111111111111111111111111' } }));
 
     vi.resetModules();
     try {
       vi.doMock('express', async(importOriginal) => {
         const real = await importOriginal<typeof import('express')>();
-        const wrapped: any = (...args: Parameters<typeof real.default>) => {
-          const app = real.default(...args);
+        const realExpress = (
+          'default' in real && typeof (real as { default?: unknown }).default === 'function'
+            ? (real as unknown as { default: typeof real }).default
+            : real
+        );
+        const wrapped: any = (...args: Parameters<typeof realExpress>) => {
+          const app = realExpress(...args);
           capturedApps.push(app as any);
           return app;
         };
-        Object.assign(wrapped, real.default);
+        Object.assign(wrapped, realExpress);
         return { ...real, default: wrapped };
       });
       vi.doMock('ioredis', () => ({

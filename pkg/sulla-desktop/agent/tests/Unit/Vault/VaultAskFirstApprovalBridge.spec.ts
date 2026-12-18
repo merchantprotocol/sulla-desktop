@@ -250,11 +250,14 @@ describe('VaultAskFirstApprovalBridge + DecisionService + HumanWaitAwareDeadline
     deadline.dispose();
   });
 
-  // Story: Concurrent duplicate Vault askFirst 428 challenges with the same operationId coalesce to one Decide card and one upstream execution
-  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criterion 8)
-  // Catches: duplicate Decide cards or double upstream writes when the same operationId arrives concurrently
-  it('coalesces concurrent calls sharing the same operationId into one Decide card and one approve/retry cycle', async() => {
+  // Story: Concurrent duplicate Vault askFirst 428 challenges with the same operationId coalesce to one Decide card, pause every coalesced waiter's HumanWaitAwareDeadline, and execute upstream once
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criterion 8, TWILIO-R2-MF-6)
+  // Catches: duplicate Decide cards, double upstream writes, or a second coalesced caller timing out at 30s during human wait
+  it('coalesces concurrent calls sharing the same operationId into one Decide card and pauses humanWaitScope for coalesced waiters (TWILIO-R2-MF-6)', async() => {
     const ds = makeDecisionServiceFixture();
+    const fakeClock = makeFakeTimers();
+    const firstDeadline = new HumanWaitAwareDeadline(30_000, fakeClock.clock, fakeClock.timers);
+    const secondDeadline = new HumanWaitAwareDeadline(30_000, fakeClock.clock, fakeClock.timers);
     const approve = vi.fn(async() => ({ approvalId: 'single-mint-1', expiresAt: Date.now() + 120_000 }));
     const bridge = new VaultAskFirstApprovalBridge({
       decisionPort:   () => ds.service,
@@ -262,9 +265,10 @@ describe('VaultAskFirstApprovalBridge + DecisionService + HumanWaitAwareDeadline
     });
 
     let retryExecutions = 0;
-    const makeOpts = (): VaultAskFirstExecutionOptions => ({
+    const makeOpts = (humanWaitScope: HumanWaitAwareDeadline): VaultAskFirstExecutionOptions => ({
       conversationId: 'thread-dedup',
       channel:        'sulla-desktop',
+      humanWaitScope,
       execute:        async(approvalId) => {
         if (!approvalId) throw new VaultApprovalRequiredError('same-op-digest', SYNTHETIC_TWILIO_REQ);
         retryExecutions++;
@@ -272,16 +276,59 @@ describe('VaultAskFirstApprovalBridge + DecisionService + HumanWaitAwareDeadline
       },
     });
 
-    const p1 = bridge.executeWithApproval(makeOpts());
-    const p2 = bridge.executeWithApproval(makeOpts());
+    const p1 = bridge.executeWithApproval(makeOpts(firstDeadline));
+    const p2 = bridge.executeWithApproval(makeOpts(secondDeadline));
     await vi.waitFor(() => expect(ds.stored?.status).toBe('pending'));
     expect(ds.decisions.insert).toHaveBeenCalledOnce();
+
+    // Advance 45s (>30s): BOTH original and coalesced waiters remain un-aborted during human wait.
+    fakeClock.advance(45_000);
+    expect(firstDeadline.signal.aborted).toBe(false);
+    expect(secondDeadline.signal.aborted).toBe(false);
 
     await ds.service.resolve({ id: ds.stored!.id, conversationId: 'thread-dedup', action: 'approved' }, { kind: 'human' });
     const [r1, r2] = await Promise.all([p1, p2]);
     expect(r1).toEqual(r2);
     expect(approve).toHaveBeenCalledOnce();
     expect(retryExecutions).toBe(1);
+    firstDeadline.dispose();
+    secondDeadline.dispose();
+  });
+
+  // Story: Vault approvalClient.approve errors map approval_not_pending to 403 approval_expired, preserve 423 vault_locked, and map other 4xx to sanitized 403 approval_rejected
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criterion 8, TWILIO-R2-MF-6)
+  // Catches: leaking raw 409/4xx Vault approve failures, losing 423 vault_locked semantics, or leaking secrets in approval_rejected messages
+  it('maps approve() errors cleanly: approval_not_pending -> 403 approval_expired, vault_locked -> 423, other 4xx -> sanitized 403 approval_rejected (TWILIO-R2-MF-6)', async() => {
+    const fakeKeySid = `${ 'SK' }${ 'ef'.repeat(16) }`;
+    const runWithApproveError = async(err: Error) => {
+      const ds = makeDecisionServiceFixture();
+      const bridge = new VaultAskFirstApprovalBridge({
+        decisionPort:   () => ds.service,
+        approvalClient: () => ({ approve: vi.fn(async() => { throw err }) }),
+      });
+      const promise = bridge.executeWithApproval({
+        conversationId: 'thread-approve-err',
+        execute:        async() => { throw new VaultApprovalRequiredError('op-approve-err', SYNTHETIC_TWILIO_REQ) },
+      });
+      await vi.waitFor(() => expect(ds.stored?.status).toBe('pending'));
+      await ds.service.resolve({ id: ds.stored!.id, conversationId: 'thread-approve-err', action: 'approved' }, { kind: 'human' });
+      return promise;
+    };
+
+    await expect(runWithApproveError(new VaultBrokerError('approval_not_pending', 'Pending op expired', 409)))
+      .rejects.toMatchObject({ code: 'approval_expired', status: 403 });
+
+    await expect(runWithApproveError(new VaultBrokerError('vault_locked', 'Unlock Vault first', 423)))
+      .rejects.toMatchObject({ code: 'vault_locked', status: 423 });
+
+    let rejectedErr: VaultBrokerError | undefined;
+    try {
+      await runWithApproveError(new VaultBrokerError('approval_mismatch', `Digest mismatch ${ fakeKeySid }`, 400));
+    } catch (error) {
+      rejectedErr = error as VaultBrokerError;
+    }
+    expect(rejectedErr).toMatchObject({ code: 'approval_rejected', status: 403 });
+    expect(rejectedErr?.message).not.toContain(fakeKeySid);
   });
 
   // Story: Denying, expiring, cancelling, or missing runtime/thread context for a Vault askFirst card fails closed with zero approvals and zero upstream retries
@@ -425,6 +472,8 @@ describe('VaultAskFirstApprovalBridge + DecisionService + HumanWaitAwareDeadline
           path:             '/2010-04-01/Accounts/AC11111111111111111111111111111111/Messages.json',
           query:            'token=SECRET_QUERY_TOKEN&PageSize=5',
           requesterAgentId: 'synthetic-agent',
+          jobId:            null,
+          threadId:         'thread-scrub',
           action:           'send_message',
           summary:          `Call with ${ fakeKeySid } and Bearer leaky-bearer-token`,
           changes:          { to: '+15559990000', secret_key: 'MUST_DROP_CHANGE' },
@@ -622,24 +671,28 @@ describe('VaultAskFirstApprovalBridge wiring across VaultRequestWorker, BrokerSl
   });
 });
 
-describe('relayToolTunnel on_server propagation for cloud server-agent relays', () => {
-  // Story: startRelayToolTunnel stamps on_server: true onto relayed tool execution contexts so Vault evaluates allowServerAgents accurately
-  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criterion 9)
-  // Catches: cloud-relayed Twilio calls arriving at Vault without on_server: true
-  it('propagates on_server: true from startRelayToolTunnel into executeThroughRegistry', async() => {
+describe('relayToolTunnel Twilio execution guard, on_server & wsChannel propagation (TWILIO-R2-MF-2)', () => {
+  // Story: relayToolTunnel enforces TwilioToolSessionResolver.bindForwarded for both remote (on_server: true) and local-tunnel (on_server: false) Twilio calls, fails closed on missing local tool_session_id, and propagates wsChannel onto isolatedState
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criterion 9, TWILIO-R2-MF-2)
+  // Catches: relayed Twilio calls bypassing TwilioToolSessionResolver, local tunnel calls executing without a verified tool_session_id, or dropping wsChannel needed for Decide card routing
+  it('enforces TwilioToolSessionResolver.bindForwarded on remote and local tunnels, fails closed without local tool_session_id, and propagates wsChannel (TWILIO-R2-MF-2)', async() => {
     const prevUrl = process.env.SULLA_RELAY_URL;
     const prevToken = process.env.SULLA_RELAY_DEVICE_TOKEN;
     process.env.SULLA_RELAY_URL = 'https://relay.example.invalid';
     process.env.SULLA_RELAY_DEVICE_TOKEN = 'synthetic-device-token';
 
-    let capturedExecute: ((ctx: any, category: string, toolName: string, args: unknown, signal: AbortSignal) => Promise<unknown>) | undefined;
+    const capturedExecutes: Array<(ctx: any, category: string, toolName: string, args: unknown, signal: AbortSignal) => Promise<unknown>> = [];
     const createdTools: any[] = [];
+    const bindForwardedSpy = vi.fn(async(worker: any, _name: string, _sessionId: unknown, ctx: any) => {
+      worker.bindTwilioCaller({ execution: ctx });
+      return undefined;
+    });
 
     vi.resetModules();
     try {
       vi.doMock('@pkg/runtime/relayTunnelClient', () => ({
         RelayToolTunnel: class FakeRelayToolTunnel {
-          constructor(options: { execute: typeof capturedExecute }) { capturedExecute = options.execute }
+          constructor(options: { execute: (typeof capturedExecutes)[number] }) { capturedExecutes.push(options.execute) }
           start() {}
           stop() {}
         },
@@ -653,41 +706,101 @@ describe('relayToolTunnel on_server propagation for cloud server-agent relays', 
             const tool: any = {
               name:             'twilio_list_numbers',
               metadata:         { category: 'twilio' },
-              executionContext: undefined,
-              invoke:           vi.fn(async() => ({ success: true, result: { numbers: [] } })),
+              boundCaller:      undefined,
+              bindTwilioCaller: vi.fn(function(this: any, caller: unknown) { this.boundCaller = caller }),
+              invoke:           vi.fn(async(_args: unknown, state: unknown) => ({ success: true, result: { numbers: [], state } })),
             };
             createdTools.push(tool);
             return tool;
           }),
         },
       }));
-      vi.doMock('@pkg/agent/services/GraphRegistry', () => ({ GraphRegistry: { get: () => null } }));
+      vi.doMock('@pkg/agent/services/GraphRegistry', () => ({
+        GraphRegistry: {
+          get: (threadId: string) => threadId === 'thread-with-channel'
+            ? { state: { metadata: { wsChannel: 'mobile-relay', threadId } } }
+            : null,
+        },
+      }));
       vi.doMock('@pkg/agent/services/AgentContainerRuntimeRegistry', () => ({
         containerRuntimeForForwardedExecution: () => undefined,
         withAgentContainerRuntime:             (_r: unknown, run: () => unknown) => run(),
       }));
       vi.doMock('@pkg/main/deviceIdentity', () => ({ getDesktopDeviceId: async() => 'device-1' }));
       vi.doMock('@pkg/main/sullaCloudAuth', () => ({ getCurrentUserId: async() => TRUSTED_CTX.sub }));
+      vi.doMock('@pkg/main/TwilioToolSessionResolver', () => ({
+        TWILIO_CONTAINER_DENIAL:   'twilio_container_isolation_unavailable',
+        TwilioToolSessionResolver: class FakeTwilioToolSessionResolver {
+          bindForwarded = bindForwardedSpy;
+        },
+      }));
+      vi.doMock('@pkg/main/MCPServerHost', () => ({ getMCPServerHost: () => ({}) }));
+      vi.doMock('@pkg/main/chatCompletionsServer', () => ({
+        getChatCompletionsServer: () => ({ getApiToken: () => 'synthetic-local-api-token' }),
+      }));
+      vi.doMock('@pkg/vault-broker', () => ({
+        usesContainerVaultAuthority:   () => false,
+        configuredVaultBrokerProvider: { getLocalVaultPrincipalId: async() => TRUSTED_CTX.sub },
+      }));
 
-      const { startRelayToolTunnel, stopRelayToolTunnel } = await import('../../../../main/relayToolTunnel');
+      const {
+        startRelayToolTunnel,
+        stopRelayToolTunnel,
+        startLocalToolTunnel,
+        stopLocalToolTunnel,
+      } = await import('../../../../main/relayToolTunnel');
       try {
+        // 1. Cloud relay tunnel stamps on_server: true, delegates to TwilioToolSessionResolver.bindForwarded with sessionId: undefined, and propagates wsChannel.
         startRelayToolTunnel();
-        expect(capturedExecute).toBeDefined();
-        const res = await capturedExecute!(
-          { ...TRUSTED_CTX, iss: 'sulla-server', scopes: ['twilio/*'] },
+        const remoteExecute = capturedExecutes[0];
+        expect(remoteExecute).toBeDefined();
+        const remoteRes = await remoteExecute!(
+          { ...TRUSTED_CTX, iss: 'sulla-server', thread_id: 'thread-with-channel', scopes: ['twilio/*'] },
+          'twilio',
+          'list_numbers',
+          { accountId: 'alpha' },
+          new AbortController().signal,
+        ) as { success: boolean; result: { state: { metadata: { wsChannel?: string } } } };
+        expect(remoteRes.success).toBe(true);
+        expect(remoteRes.result.state.metadata.wsChannel).toBe('mobile-relay');
+        expect(bindForwardedSpy).toHaveBeenCalledTimes(1);
+        expect(bindForwardedSpy.mock.calls[0]?.[2]).toBeUndefined();
+        expect(bindForwardedSpy.mock.calls[0]?.[3]).toMatchObject({ iss: 'sulla-server', on_server: true });
+        expect(createdTools[0].boundCaller).toMatchObject({ execution: expect.objectContaining({ on_server: true }) });
+
+        // 2. Local tunnel stamps on_server: false and fails closed with twilio_container_isolation_unavailable when tool_session_id is missing.
+        await startLocalToolTunnel();
+        const localExecute = capturedExecutes[1];
+        expect(localExecute).toBeDefined();
+        const missingSessionRes = await localExecute!(
+          { ...TRUSTED_CTX, iss: 'sulla-desktop', scopes: ['twilio/*'] },
           'twilio',
           'list_numbers',
           { accountId: 'alpha' },
           new AbortController().signal,
         );
-        expect(res).toEqual({ success: true, result: { numbers: [] } });
-        expect(createdTools).toHaveLength(1);
-        expect(createdTools[0].executionContext).toMatchObject({
-          iss:       'sulla-server',
-          on_server: true,
+        expect(missingSessionRes).toMatchObject({
+          success: false,
+          error:   { code: 'twilio_container_isolation_unavailable' },
         });
+        expect(bindForwardedSpy).toHaveBeenCalledTimes(1);
+        expect(createdTools[1].invoke).not.toHaveBeenCalled();
+
+        // 3. Local tunnel with verified tool_session_id passes sessionId and on_server: false to TwilioToolSessionResolver.bindForwarded.
+        const validLocalRes = await localExecute!(
+          { ...TRUSTED_CTX, iss: 'sulla-desktop', tool_session_id: 'verified-session-123', scopes: ['twilio/*'] },
+          'twilio',
+          'list_numbers',
+          { accountId: 'alpha' },
+          new AbortController().signal,
+        ) as { success: boolean };
+        expect(validLocalRes.success).toBe(true);
+        expect(bindForwardedSpy).toHaveBeenCalledTimes(2);
+        expect(bindForwardedSpy.mock.calls[1]?.[2]).toBe('verified-session-123');
+        expect(bindForwardedSpy.mock.calls[1]?.[3]).toMatchObject({ iss: 'sulla-desktop', on_server: false });
       } finally {
         stopRelayToolTunnel();
+        stopLocalToolTunnel();
       }
     } finally {
       if (prevUrl === undefined) delete process.env.SULLA_RELAY_URL;
@@ -701,6 +814,10 @@ describe('relayToolTunnel on_server propagation for cloud server-agent relays', 
       vi.doUnmock('@pkg/agent/services/AgentContainerRuntimeRegistry');
       vi.doUnmock('@pkg/main/deviceIdentity');
       vi.doUnmock('@pkg/main/sullaCloudAuth');
+      vi.doUnmock('@pkg/main/TwilioToolSessionResolver');
+      vi.doUnmock('@pkg/main/MCPServerHost');
+      vi.doUnmock('@pkg/main/chatCompletionsServer');
+      vi.doUnmock('@pkg/vault-broker');
     }
   });
 });

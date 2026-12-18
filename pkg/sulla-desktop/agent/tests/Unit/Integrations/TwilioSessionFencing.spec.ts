@@ -265,6 +265,45 @@ describe('TwilioToolSessionResolver host-local & HTTP authorization', () => {
     await expect(f.resolver.resolveSession('bearer-twilio-a', 'twilio_send_message', signal))
       .rejects.toMatchObject({ status: 403, message: expect.stringContaining('invalid or expired') });
   });
+
+  // Story: TwilioToolSessionResolver bounds sessionExpiresAt by session.expiresAt rather than the 5-minute broker JWT exp so 10-minute Decide waits are never truncated at 5 minutes
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criterion 8, TWILIO-R2-MF-5)
+  // Catches: clamping sessionExpiresAt to execution.exp (5 min) and rejecting revalidate() during a 6-to-10-minute Decide approval wait
+  it('uses session.expiresAt instead of 5-minute execution.exp so 10-minute Decide waits revalidate cleanly (TWILIO-R2-MF-5)', async() => {
+    const fifteenMinutesMs = 15 * 60_000;
+    const f = makeLocalResolverFixture({
+      id:              'bearer-long-wait',
+      clerk:           'local',
+      clerkGeneration: 'host-gen-long',
+      state:           {
+        metadata: {
+          agentId:          'agent-synthetic',
+          threadId:         'thread-synthetic',
+          allowedToolNames: ['twilio_send_message'],
+        },
+      } as unknown as BaseThreadState,
+      createdAt:  FIXED_NOW,
+      lastUsedAt: FIXED_NOW,
+      expiresAt:  FIXED_NOW + fifteenMinutesMs,
+      ttlMs:      fifteenMinutesMs,
+    });
+
+    const caller = await f.resolver.resolveSession('bearer-long-wait', 'twilio_send_message', new AbortController().signal);
+    expect(caller.signal?.aborted).toBe(false);
+
+    // Advance fake clock 7 minutes: past the 5-minute broker execution.exp (300s) but still within the 15-minute session.expiresAt.
+    f.setNow(FIXED_NOW + 7 * 60_000);
+    expect(caller.signal?.aborted).toBe(false);
+    const refreshed = await caller.revalidate?.();
+    expect(refreshed?.exp).toBe(Math.floor((FIXED_NOW + 7 * 60_000) / 1_000) + 300);
+
+    // Advancing past session.expiresAt still fails closed with 403.
+    f.setNow(FIXED_NOW + fifteenMinutesMs + 1_000);
+    await expect(caller.revalidate?.()).rejects.toMatchObject({
+      status:  403,
+      message: expect.stringContaining('expired'),
+    });
+  });
 });
 
 describe('TwilioToolSessionResolver forwarded container session fencing', () => {
@@ -434,7 +473,7 @@ describe('TwilioToolSessionResolver forwarded container session fencing', () => 
     ['pod_id mismatch', (f: Awaited<ReturnType<typeof makeForwardedFixture>>) => ({ sessionId: f.session.id, context: { ...f.forwardedContext, pod_id: 'other-pod' } })],
     ['job_id mismatch', (f: Awaited<ReturnType<typeof makeForwardedFixture>>) => ({ sessionId: f.session.id, context: { ...f.forwardedContext, job_id: 'other-job' } })],
     ['thread_id mismatch', (f: Awaited<ReturnType<typeof makeForwardedFixture>>) => ({ sessionId: f.session.id, context: { ...f.forwardedContext, thread_id: 'other-thread' } })],
-    ['task_index mismatch', (f: Awaited<ReturnType<typeof makeForwardedFixture>>) => ({ sessionId: f.session.id, context: { ...f.forwardedContext, task_index: binding.taskIndex + 1 } })],
+    ['task_index mismatch', (f: Awaited<ReturnType<typeof makeForwardedFixture>>) => ({ sessionId: f.session.id, context: { ...f.forwardedContext, task_index: (binding.taskIndex ?? 0) + 1 } })],
     ['device_id mismatch', (f: Awaited<ReturnType<typeof makeForwardedFixture>>) => ({ sessionId: f.session.id, context: { ...f.forwardedContext, device_id: 'other-device' } })],
   ])('refuses forwarded call on %s before issuing broker context', async(_label, makeInput) => {
     const f = await makeForwardedFixture();

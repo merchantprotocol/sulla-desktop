@@ -158,7 +158,7 @@ describe('TwilioRawRequestEnvelope', () => {
       headers: {},
     }).headers).toBeUndefined();
 
-    // Rejects blocked auth/cookie/host/hop-by-hop/proxy/forwarding headers.
+    // Rejects blocked auth/cookie/host/hop-by-hop/proxy/forwarding/method-override headers and case-insensitive duplicates (TWILIO-R2-MF-4).
     const blockedHeaders: Array<Record<string, string>> = [
       { Authorization: 'Basic ZmFrZQ==' },
       { Cookie: 'session=stolen' },
@@ -166,6 +166,10 @@ describe('TwilioRawRequestEnvelope', () => {
       { 'Proxy-Authorization': 'Basic ZmFrZQ==' },
       { 'Proxy-Connection': 'keep-alive' },
       { 'X-Forwarded-For': '127.0.0.1' },
+      { Forwarded: 'for=192.0.2.60;proto=http' },
+      { 'X-HTTP-Method-Override': 'DELETE' },
+      { 'X-Method-Override': 'DELETE' },
+      { 'X-HTTP-Method': 'DELETE' },
       { 'Content-Type': 'application/json' },
       { 'Content-Length': '99' },
       { Connection: 'close' },
@@ -173,6 +177,7 @@ describe('TwilioRawRequestEnvelope', () => {
       { 'Idempotency-Key': 'val\r\nX-Injected: 1' },
       { 'Idempotency-Key': 'a'.repeat(2_049) },
       { 'Bad Header Name': 'val' },
+      { 'Idempotency-Key': 'idem-1', 'idempotency-key': 'idem-2' },
     ];
     for (const headers of blockedHeaders) {
       expect(() => envelope.validate({
@@ -189,8 +194,8 @@ describe('TwilioRawRequestEnvelope', () => {
       headers: tooManyHeaders,
     })).toThrowError(TwilioError);
 
-    // Rejects method-override keys in query, form body, and JSON body.
-    for (const overrideKey of ['_method', 'X-HTTP-Method-Override', 'x_http_method_override', 'X-Method-Override']) {
+    // Rejects method-override keys (including bare method/Method) in query, form body, and JSON body (TWILIO-R2-MF-4).
+    for (const overrideKey of ['_method', 'method', 'Method', 'X-HTTP-Method-Override', 'x_http_method_override', 'X-Method-Override', 'X-HTTP-Method']) {
       expect(() => envelope.validate({
         path: `/2010-04-01/Accounts/${ ACCOUNT_SID }/Messages.json`,
         query: { [overrideKey]: 'DELETE' },

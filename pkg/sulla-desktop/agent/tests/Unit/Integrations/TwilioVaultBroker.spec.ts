@@ -721,8 +721,13 @@ describe('Vault TwilioAuthority broker execution', () => {
       { headers: { Host: 'evil.example' } },
       { headers: { 'Proxy-Authorization': 'Basic ZmFrZQ==' } },
       { headers: { 'X-Forwarded-For': '127.0.0.1' } },
+      { headers: { Forwarded: 'for=192.0.2.60;proto=https' } },
+      { headers: { 'X-HTTP-Method-Override': 'DELETE' } },
+      { headers: { 'X-Method-Override': 'DELETE' } },
+      { headers: { 'X-HTTP-Method': 'DELETE' } },
       { headers: { 'Content-Type': 'application/json' } },
       { headers: { 'Idempotency-Key': 'ok', 'idempotency-key': 'dup' } },
+      { headers: { 'X-Custom-Header': 'first', 'x-custom-header': 'second' } },
       { headers: { 'Idempotency-Key': 'val\r\nX-Injected: 1' } },
       { headers: { 'Idempotency-Key': 'a'.repeat(2_049) } },
       { headers: tooManyHeaders },
@@ -832,6 +837,44 @@ describe('Vault TwilioAuthority broker execution', () => {
     expect(recErr.status).toBe(404);
     expect(JSON.stringify(recErr.body)).not.toContain(ALPHA_KEY_SECRET);
     expect(host.upstream.requests[host.upstream.requests.length - 1].headers.accept).toBe('audio/wav');
+
+    // Accepts all valid audio/* and application/octet-stream Content-Types for 2xx binary recordings and rejects unexpected Content-Types with 502 invalid_upstream_response (TWILIO-R2-MF-1).
+    for (const validType of ['audio/wav', 'audio/x-wav; charset=binary', 'audio/wave', 'application/octet-stream']) {
+      host.upstream.nextResponse = {
+        status: 200,
+        headers: { 'content-type': validType },
+        body: audioBase64,
+      };
+      const okTypeRes = await authority.execute(makeTwilioRequest({
+        method: 'GET',
+        url: `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Recordings/${ RECORDING_SID }.wav`,
+        responseType: 'base64',
+        twilio: { action: 'download_recording', deadlineAt: MOCK_NOW + 60_000 },
+      }));
+      expect(okTypeRes.status, validType).toBe(200);
+      expect(okTypeRes.body).toBe(audioBase64);
+    }
+
+    for (const badHeaders of [
+      { 'content-type': 'text/html; charset=utf-8' },
+      { 'content-type': 'application/json' },
+      {},
+    ] as Array<Record<string, string>>) {
+      host.upstream.nextResponse = {
+        status: 200,
+        headers: badHeaders,
+        body: audioBase64,
+      };
+      await expect(authority.execute(makeTwilioRequest({
+        method: 'GET',
+        url: `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Recordings/${ RECORDING_SID }.mp3`,
+        responseType: 'base64',
+        twilio: { action: 'download_recording', deadlineAt: MOCK_NOW + 60_000 },
+      })), `headers=${ JSON.stringify(badHeaders) }`).rejects.toMatchObject({
+        code: 'invalid_upstream_response',
+        status: 502,
+      });
+    }
 
     // Rejects base64 on non-recording paths and non-GET on recording audio paths.
     await expect(authority.execute(makeTwilioRequest({

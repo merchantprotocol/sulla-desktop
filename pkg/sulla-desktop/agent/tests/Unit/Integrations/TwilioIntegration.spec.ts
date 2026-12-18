@@ -3,16 +3,23 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { mkdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import { join, resolve } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
 import yaml from 'yaml';
 
 import { nativeSlackIntegration } from '../../../integrations/native/communication';
 import { nativeIntegrations } from '../../../integrations/native/index';
-import { TwilioClient, type TwilioCaller, type TwilioRecordingFileWriter } from '../../../integrations/twilio/TwilioClient';
+import {
+  LocalTwilioRecordingFileWriter,
+  TwilioClient,
+  type TwilioCaller,
+  type TwilioRecordingFileWriter,
+} from '../../../integrations/twilio/TwilioClient';
 import { TWILIO_DEADLINE_MS, TWILIO_EXTENDED_DEADLINE_MS, TWILIO_MAX_RECORDING_BYTES } from '../../../integrations/twilio/TwilioEndpoints';
 import { TwilioError } from '../../../integrations/twilio/TwilioError';
 import type { VaultAskFirstExecutionOptions, VaultAskFirstExecutor } from '../../../services/VaultAskFirstApprovalTypes';
@@ -562,8 +569,10 @@ describe('TwilioClient multi-account routing, sender defaults, and confirm safet
       }),
     });
 
-    // 1. Default format (mp3), omitted outputPath -> writes to tmp, includes inline base64 (<= 5 MiB), uses 60s deadline.
+    // 1. Default format (mp3), omitted outputPath -> writes unique filename inside os.tmpdir()/sulla-twilio-recordings, includes inline base64 (<= 5 MiB), uses 60s deadline (TWILIO-R2-MF-1).
+    const managedRoot = resolve(join(os.tmpdir(), 'sulla-twilio-recordings'));
     const defaultDownload = await f.client.named('download_recording', { recordingSid: RECORDING_SID }, f.caller) as Record<string, unknown>;
+    const secondDefaultDownload = await f.client.named('download_recording', { recordingSid: RECORDING_SID }, f.caller) as Record<string, unknown>;
     expect(f.requests[0]).toMatchObject({
       method: 'GET',
       url: `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Recordings/${ RECORDING_SID }.mp3`,
@@ -580,17 +589,21 @@ describe('TwilioClient multi-account routing, sender defaults, and confirm safet
       sha256: mp3Sha256,
       base64: mp3Base64,
     });
-    expect(written).toHaveLength(1);
+    expect(String(defaultDownload.savedPath)).toMatch(
+      new RegExp(`^${ managedRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') }[\\\\/]${ RECORDING_SID }-\\d+-[0-9a-f]{8}\\.mp3$`),
+    );
+    expect(secondDefaultDownload.savedPath).not.toBe(defaultDownload.savedPath);
+    expect(written).toHaveLength(2);
     expect(written[0].data.equals(mp3Bytes)).toBe(true);
 
-    // 2. Explicit safe outputPath (.wav) -> omits inline base64 by default; includeBase64: true forces inclusion.
-    const wavPath = '/tmp/sulla-test-recording.wav';
+    // 2. Explicit safe outputPath inside managed recordings dir (.wav) -> omits inline base64 by default; includeBase64: true forces inclusion.
+    const wavPath = join(managedRoot, 'sulla-test-recording.wav');
     const wavDownload = await f.client.named('download_recording', {
       recordingSid: RECORDING_SID,
       format: 'WAV',
       outputPath: wavPath,
     }, f.caller) as Record<string, unknown>;
-    expect(f.requests[1].url).toBe(`https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Recordings/${ RECORDING_SID }.wav`);
+    expect(f.requests[2].url).toBe(`https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Recordings/${ RECORDING_SID }.wav`);
     expect(wavDownload.savedPath).toBe(wavPath);
     expect(wavDownload.format).toBe('wav');
     expect(wavDownload.base64).toBeUndefined();
@@ -598,21 +611,26 @@ describe('TwilioClient multi-account routing, sender defaults, and confirm safet
     const wavWithBase64 = await f.client.named('download_recording', {
       recordingSid: RECORDING_SID,
       format: 'wav',
-      outputPath: '/mnt/sulla-files/recordings/call.wav',
+      outputPath: join(managedRoot, 'nested', 'call.wav'),
       includeBase64: true,
     }, f.caller) as Record<string, unknown>;
     expect(wavWithBase64.base64).toBe(mp3Base64);
 
-    // 3. Rejects unsafe outputPath values BEFORE calling Vault broker.
+    // 3. Rejects unsafe outputPath values (including /tmp root, ~/, cwd, /workspace) and remote server explicit outputPath BEFORE calling Vault broker (TWILIO-R2-MF-1).
     const requestsBeforeBadPaths = f.requests.length;
     const unsafePaths = [
       '../escape.mp3',
       '/tmp/../etc/passwd',
+      '/tmp/root-outside-managed.mp3',
+      join(os.tmpdir(), 'outside-managed.mp3'),
+      '~/recording.mp3',
+      join(process.cwd(), 'recording.mp3'),
+      '/workspace/recording.mp3',
       'relative/file.mp3',
       '/etc/passwd',
       '~/.ssh/authorized_keys',
-      '/tmp/trailing-dir/',
-      '/tmp/bad\nname.mp3',
+      join(managedRoot, 'trailing-dir') + '/',
+      join(managedRoot, 'bad\nname.mp3'),
     ];
     for (const badPath of unsafePaths) {
       await expect(
@@ -620,9 +638,20 @@ describe('TwilioClient multi-account routing, sender defaults, and confirm safet
         `outputPath=${ badPath }`,
       ).rejects.toMatchObject({ status: 400 });
     }
+    const remoteCaller: TwilioCaller = {
+      ...f.caller,
+      execution: { ...TRUSTED_CONTEXT, on_server: true },
+    };
+    await expect(
+      f.client.named('download_recording', { recordingSid: RECORDING_SID, outputPath: wavPath }, remoteCaller),
+    ).rejects.toMatchObject({ status: 400 });
     expect(f.requests).toHaveLength(requestsBeforeBadPaths);
 
-    // 4. Rejects >25 MiB recording payload with 413 and malformed base64 with 502 without writing.
+    // Remote server agent with omitted outputPath succeeds into the managed directory.
+    const remoteDefault = await f.client.named('download_recording', { recordingSid: RECORDING_SID }, remoteCaller) as Record<string, unknown>;
+    expect(String(remoteDefault.savedPath).startsWith(managedRoot)).toBe(true);
+
+    // 4. Rejects >25 MiB recording payload (413), unexpected 2xx Content-Type (502), and malformed base64 (502) without writing.
     const writesBeforeErrors = written.length;
     const oversizedFixture = createClientFixture({
       fileWriter,
@@ -635,6 +664,23 @@ describe('TwilioClient multi-account routing, sender defaults, and confirm safet
     await expect(oversizedFixture.client.named('download_recording', { recordingSid: RECORDING_SID }, oversizedFixture.caller))
       .rejects.toMatchObject({ status: 413 });
 
+    for (const badHeaders of [
+      { 'content-type': 'text/html' },
+      { 'content-type': 'application/json' },
+      {},
+    ] as Array<Record<string, string>>) {
+      const badTypeFixture = createClientFixture({
+        fileWriter,
+        execute: () => ({
+          status: 200,
+          headers: badHeaders,
+          body: mp3Base64,
+        }),
+      });
+      await expect(badTypeFixture.client.named('download_recording', { recordingSid: RECORDING_SID }, badTypeFixture.caller))
+        .rejects.toMatchObject({ status: 502 });
+    }
+
     const malformedFixture = createClientFixture({
       fileWriter,
       execute: () => ({
@@ -646,6 +692,50 @@ describe('TwilioClient multi-account routing, sender defaults, and confirm safet
     await expect(malformedFixture.client.named('download_recording', { recordingSid: RECORDING_SID }, malformedFixture.caller))
       .rejects.toMatchObject({ status: 502 });
     expect(written).toHaveLength(writesBeforeErrors);
+  });
+
+  // Story: LocalTwilioRecordingFileWriter writes atomically inside the managed recordings root with 0600 mode and refuses overwrites, target symlinks, and escaping ancestor symlinks
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criterion 3, TWILIO-R2-MF-1)
+  // Catches: overwriting existing files, following symlinks at target or ancestor directories, or creating world-readable audio files
+  it('enforces atomic non-overwrite (409) and symlink rejection (400) in LocalTwilioRecordingFileWriter (TWILIO-R2-MF-1)', async() => {
+    const writer = new LocalTwilioRecordingFileWriter();
+    const managedRoot = resolve(join(os.tmpdir(), 'sulla-twilio-recordings'));
+    const scratchDir = join(managedRoot, `spec-${ Date.now() }-${ randomBytes(4).toString('hex') }`);
+    const payload = Buffer.from('synthetic-audio-bytes');
+    await mkdir(scratchDir, { recursive: true });
+    try {
+      // 1. Fresh write succeeds with 0600 permissions and exact bytes.
+      const freshFile = join(scratchDir, 'fresh.mp3');
+      await writer.writeFile(freshFile, payload);
+      expect(readFileSync(freshFile).equals(payload)).toBe(true);
+      const fileStat = await stat(freshFile);
+      expect(fileStat.mode & 0o777).toBe(0o600);
+
+      // 2. Existing file is refused atomically with 409 (never overwritten).
+      await expect(writer.writeFile(freshFile, Buffer.from('overwrite-attempt')))
+        .rejects.toMatchObject({ status: 409 });
+      expect(readFileSync(freshFile).equals(payload)).toBe(true);
+
+      // 3. Direct symlink target is refused with 400.
+      const outsideTarget = join(os.tmpdir(), `twilio-symlink-target-${ randomBytes(4).toString('hex') }.txt`);
+      await writeFile(outsideTarget, 'untouched');
+      const symlinkTarget = join(scratchDir, 'link.mp3');
+      await symlink(outsideTarget, symlinkTarget);
+      try {
+        await expect(writer.writeFile(symlinkTarget, payload)).rejects.toMatchObject({ status: 400 });
+        expect(readFileSync(outsideTarget, 'utf8')).toBe('untouched');
+      } finally {
+        await rm(outsideTarget, { force: true });
+      }
+
+      // 4. Ancestor directory symlink escaping the managed root is refused with 400.
+      const escapeLinkDir = join(scratchDir, 'escape-dir');
+      await symlink(os.tmpdir(), escapeLinkDir);
+      await expect(writer.writeFile(join(escapeLinkDir, 'escaped.mp3'), payload))
+        .rejects.toMatchObject({ status: 400 });
+    } finally {
+      await rm(scratchDir, { recursive: true, force: true });
+    }
   });
 
   // Story: TwilioClient routes execution through VaultAskFirstApprovalBridge and mints a fresh upstream deadline on approved retry after >30s human wait
@@ -746,6 +836,32 @@ describe('TwilioWorker dispatch and TwilioError redaction', () => {
       const rlResponse = await rlWorker.call({});
       expect(rlResponse.success).toBe(false);
       expect(rlResponse.result).toContain('rate limiting');
+
+      // 4. TwilioWorker preserves bound twilioCaller.signal alongside approvalSignal and metadata.options.abort.signal (TWILIO-R2-MF-3).
+      const callerAbort = new AbortController();
+      const approvalAbort = new AbortController();
+      const metadataAbort = new AbortController();
+      const capturedSignals: Array<AbortSignal | undefined> = [];
+      const signalClient = {
+        named: vi.fn(async(_action: string, _input: Record<string, unknown>, caller: TwilioCaller) => {
+          capturedSignals.push(caller.signal);
+          return { ok: true };
+        }),
+      } as unknown as TwilioClient;
+      const sigWorker = new TwilioWorker(() => signalClient);
+      const sigManifest = twilioToolManifests.find(m => m.name === 'twilio_list_calls')!;
+      sigWorker.name = sigManifest.name;
+      sigWorker.description = sigManifest.description;
+      sigWorker.schemaDef = sigManifest.schemaDef;
+      sigWorker.bindTwilioCaller({ ...f.caller, signal: callerAbort.signal });
+      sigWorker.approvalSignal = approvalAbort.signal;
+      sigWorker.setState({ metadata: { options: { abort: { signal: metadataAbort.signal } } } } as any);
+
+      await sigWorker.call({});
+      expect(capturedSignals[0]).toBeDefined();
+      expect(capturedSignals[0]!.aborted).toBe(false);
+      callerAbort.abort();
+      expect(capturedSignals[0]!.aborted).toBe(true);
     } finally {
       toolDecisionPort.register(savedDecisionPort);
     }
@@ -828,10 +944,19 @@ describe('TwilioWorker dispatch and TwilioError redaction', () => {
       status: 403,
       message: expect.stringContaining('expired'),
     });
+    expect(TwilioError.fromFailure(new VaultBrokerError('approval_not_pending', 'already expired', 409))).toMatchObject({
+      status: 403,
+      message: expect.stringContaining('expired'),
+    });
     expect(TwilioError.fromFailure(new VaultBrokerError('approval_unavailable', 'unavailable', 403))).toMatchObject({
       status: 403,
       message: expect.stringContaining('unavailable'),
     });
+    const invalidUpstream = TwilioError.fromFailure(
+      new VaultBrokerError('invalid_upstream_response', `Unexpected Content-Type ${ fakeKeySid }`, 502),
+    );
+    expect(invalidUpstream.status).toBe(502);
+    expect(invalidUpstream.message).not.toContain(fakeKeySid);
     const tooLarge = TwilioError.fromFailure(new VaultBrokerError('response_too_large', `Too big ${ fakeKeySid }`, 413));
     expect(tooLarge.status).toBe(413);
     expect(tooLarge.message).not.toContain(fakeKeySid);
