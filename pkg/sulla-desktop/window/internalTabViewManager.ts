@@ -11,13 +11,12 @@ import { HiddenTabReleaser, type HiddenTabReleaseClock } from '../shared/HiddenT
 import { TAB_OPEN_RENDERER_MARKS, type TabOpenRendererMark } from '../shared/TabOpenTiming';
 import { isChatTabActivitySnapshot, type ChatTabActivitySnapshot } from '../shared/ChatTabActivity';
 import type { DecisionRecord } from '../shared/decisions';
-import { DURABLE_FILE_ID_PATTERN } from '../shared/filesReferences';
 import { sanitizeTabTitle } from '../shared/TabStripPopup';
 
 import { CHAT_VIEW_NATIVE_BACKGROUND, STARTUP_BACKGROUND } from '@pkg/config/theme';
 import { AppStartupTelemetry } from '@pkg/main/startup/AppStartupTelemetry';
 import { TabOpenTelemetry, type TabRevealReason } from '@pkg/main/TabOpenTelemetry';
-import type { WorkspaceTabRequest } from '@pkg/shared/workspaceTabRequest';
+import { WorkspaceTabRequestValidator } from '@pkg/shared/workspaceTabRequest';
 import Logging from '@pkg/utils/logging';
 
 type HostLayoutListener = (bounds: Electron.Rectangle | null, raised: boolean) => void;
@@ -135,6 +134,7 @@ export class InternalTabViewManager {
     tab.activityForwarded = false;
     this.tabOpenTelemetry.mark(tabId, 'viewCreated');
     view.setVisible(tab.visible);
+    this.installPreviewContainment(view.webContents);
     // Only a new top-level document resets load state. did-start-loading also fires for
     // iframes (HTML messages, artifacts), and did-finish-load never follows those.
     view.webContents.on('did-start-navigation', (_event: unknown, _url: string, isInPlace: boolean, isMainFrame: boolean) => {
@@ -218,7 +218,18 @@ export class InternalTabViewManager {
     }
     tab.bounds = bounds;
     tab.windowKey = windowKey;
+    const previousDocumentFile = this.extractDocumentFile(tab.descriptor);
+    const nextDocumentFile = descriptor !== undefined ? this.extractDocumentFile(descriptor) : null;
+    const shouldPushDocumentReload = !!nextDocumentFile
+      && typeof nextDocumentFile.reloadNonce === 'number'
+      && nextDocumentFile.reloadNonce !== previousDocumentFile?.reloadNonce
+      && !!tab.view
+      && !tab.view.webContents.isDestroyed()
+      && !tab.crashed;
     if (descriptor !== undefined) tab.descriptor = descriptor;
+    if (shouldPushDocumentReload && tab.view && nextDocumentFile) {
+      tab.view.webContents.send('internal-tab-view:reload-document', tabId, nextDocumentFile);
+    }
     this.selectedTabIds.set(owner.id, tabId);
     const revealed = !tab.visible; // on-screen telemetry
     tab.visible = true;
@@ -451,37 +462,111 @@ export class InternalTabViewManager {
 
   openWorkspaceTab(sender: Electron.WebContents, input: unknown): void {
     const owner = this.resolveOwner(sender);
-    if (!owner || sender.isDestroyed() || !input || typeof input !== 'object') throw new Error('Invalid workspace tab request');
-    const request = input as WorkspaceTabRequest;
-    const file = request.mode === 'paper' ? request.documentFile : request.mode === 'files' ? request.filesNavigation : null;
-    if (file && typeof file.fileId === 'string' && file.fileId && typeof file.path === 'string' && file.path) {
-      const { fileId, path, collectionId } = file;
-      const identity = { fileId, path, collectionId: typeof collectionId === 'string' ? collectionId : undefined };
-      if (request.mode === 'paper') {
-        owner.webContents.send('internal-tab-view:open-workspace-tab', { mode: 'paper', documentFile: identity });
-        return;
+    if (!owner || sender.isDestroyed()) throw new Error('Invalid workspace tab request');
+    const validated = WorkspaceTabRequestValidator.validate(input);
+    owner.webContents.send('internal-tab-view:open-workspace-tab', validated);
+  }
+
+  /**
+   * Update a hosted Paper tab's documentFile descriptor (including reloadNonce)
+   * and push a reload event directly to its live isolated renderer.
+   */
+  reloadDocument(owner: Electron.BrowserWindow, tabId: string, rawDocumentFile: unknown): void {
+    if (typeof tabId !== 'string' || !tabId || tabId.length > 128) return;
+    const tab = this.tabs.get(tabId);
+    if (!tab || tab.owner !== owner) return;
+    const nextDoc = this.extractDocumentFile({ documentFile: rawDocumentFile });
+    if (!nextDoc) return;
+
+    const baseDescriptor = tab.descriptor && typeof tab.descriptor === 'object'
+      ? (tab.descriptor as Record<string, unknown>)
+      : { id: tabId, mode: 'paper' };
+    const existingDoc = this.extractDocumentFile(baseDescriptor);
+    const mergedDoc = { ...(existingDoc ?? {}), ...nextDoc };
+    tab.descriptor = { ...baseDescriptor, documentFile: mergedDoc };
+
+    if (tab.view && !tab.view.webContents.isDestroyed() && !tab.crashed) {
+      tab.view.webContents.send('internal-tab-view:reload-document', tabId, mergedDoc);
+    }
+  }
+
+  private extractDocumentFile(descriptor: unknown): { fileId: string; path?: string; collectionId?: string | null; reloadNonce?: number } | null {
+    if (!descriptor || typeof descriptor !== 'object') return null;
+    const raw = (descriptor as { documentFile?: unknown }).documentFile;
+    if (!raw || typeof raw !== 'object') return null;
+    const doc = raw as { fileId?: unknown; path?: unknown; collectionId?: unknown; reloadNonce?: unknown };
+    if (typeof doc.fileId !== 'string' || !doc.fileId.trim()) return null;
+
+    return {
+      fileId: doc.fileId,
+      ...(typeof doc.path === 'string' ? { path: doc.path } : {}),
+      ...(typeof doc.collectionId === 'string' || doc.collectionId === null ? { collectionId: doc.collectionId } : {}),
+      ...(typeof doc.reloadNonce === 'number' && Number.isFinite(doc.reloadNonce) ? { reloadNonce: doc.reloadNonce } : {}),
+    };
+  }
+
+  private installPreviewContainment(webContents: Electron.WebContents): void {
+    webContents.setWindowOpenHandler?.((details) => {
+      const sourceUrl = this.previewSourceUrlFromWindowOpen(details, webContents);
+      if (sourceUrl && !this.isSamePreviewOrigin(sourceUrl, details.url)) {
+        return { action: 'deny' };
       }
-      if (request.mode === 'files' && typeof request.title === 'string') {
-        const { section, versionId } = request.filesNavigation;
-        if (!DURABLE_FILE_ID_PATTERN.test(fileId)
-            || !['detail', 'versions', 'share-review'].includes(section)
-            || (versionId !== undefined && (typeof versionId !== 'string' || !DURABLE_FILE_ID_PATTERN.test(versionId)))) {
-          throw new Error('Invalid Files reference');
-        }
-        owner.webContents.send('internal-tab-view:open-workspace-tab', {
-          mode: 'files', title: request.title, filesNavigation: { ...identity, section, ...(versionId === undefined ? {} : { versionId }) },
-        });
-        return;
+
+      return { action: 'allow' };
+    });
+
+    webContents.on('will-frame-navigate', (details) => {
+      const frameUrl = typeof details.frame?.url === 'string' ? details.frame.url : '';
+      const rawInitiator = (details as { initiator?: { url?: unknown } | string }).initiator;
+      const initiatorUrl = typeof rawInitiator === 'string'
+        ? rawInitiator
+        : (rawInitiator && typeof rawInitiator.url === 'string' ? rawInitiator.url : '');
+      const previewOrigin = this.isPreviewUrl(frameUrl)
+        ? frameUrl
+        : (this.isPreviewUrl(initiatorUrl) ? initiatorUrl : '');
+      if (previewOrigin && !this.isSamePreviewOrigin(previewOrigin, details.url)) {
+        details.preventDefault();
+      }
+    });
+  }
+
+  private previewSourceUrlFromWindowOpen(details: Electron.HandlerDetails, webContents: Electron.WebContents): string | null {
+    const rawFrame = (details as { frame?: { url?: unknown } }).frame;
+    const frameUrl = typeof rawFrame?.url === 'string' ? rawFrame.url : '';
+    if (this.isPreviewUrl(frameUrl)) return frameUrl;
+
+    const referrerUrl = typeof details.referrer?.url === 'string' ? details.referrer.url : '';
+    if (this.isPreviewUrl(referrerUrl)) return referrerUrl;
+
+    // Defend against noreferrer popups initiated from a mounted preview iframe.
+    if (!referrerUrl && !frameUrl) {
+      const target = typeof details.url === 'string' ? details.url : '';
+      if (!/^(?:app:|file:)/i.test(target)) {
+        const previewFrame = webContents.mainFrame?.framesInSubtree?.find(frame => this.isPreviewUrl(frame.url));
+        if (previewFrame) return previewFrame.url;
       }
     }
-    if (request.mode === 'chat' && typeof request.title === 'string'
-        && typeof request.initialAgentId === 'string' && request.initialAgentId.trim()) {
-      owner.webContents.send('internal-tab-view:open-workspace-tab', {
-        mode: 'chat', title: request.title, initialAgentId: request.initialAgentId,
-      });
-      return;
+
+    return null;
+  }
+
+  private isPreviewUrl(candidate: unknown): candidate is string {
+    return typeof candidate === 'string' && /^sulla-files-preview:/i.test(candidate);
+  }
+
+  private isSamePreviewOrigin(sourceUrl: string, targetUrl: string): boolean {
+    try {
+      const source = new URL(sourceUrl);
+      const target = new URL(targetUrl);
+
+      return source.protocol === 'sulla-files-preview:'
+        && target.protocol === 'sulla-files-preview:'
+        && source.hostname.length > 0
+        && source.hostname === target.hostname
+        && source.port === target.port;
+    } catch {
+      return false;
     }
-    throw new Error('Invalid workspace tab request');
   }
 
   notifyChatRunning(sender: Electron.WebContents, tabId: string, running: boolean, input?: unknown): void {

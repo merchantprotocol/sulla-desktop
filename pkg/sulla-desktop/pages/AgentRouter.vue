@@ -138,8 +138,9 @@ import { isStudioSection, railSubTabFor } from '@pkg/components/routines/studioS
 import { useTheme } from '@pkg/composables/useTheme';
 import { TabGroupReveal } from '@pkg/composables/TabGroupReveal';
 import { WindowTabStripState, windowTabStripKey } from '@pkg/composables/WindowTabStripState';
+import { WorkspaceTabLauncher } from '@pkg/composables/WorkspaceTabLauncher';
 import type { WorkspaceTabRequest } from '@pkg/shared/workspaceTabRequest';
-import { openDocumentTab, openWorkspaceTab, orderPinnedFirst, useBrowserTabs, getPersistedActiveTabId, persistActiveTabId } from '@pkg/composables/useBrowserTabs';
+import { openDocumentTab, orderPinnedFirst, useBrowserTabs, getPersistedActiveTabId, persistActiveTabId } from '@pkg/composables/useBrowserTabs';
 import type { BrowserTab as BrowserTabDescriptor } from '@pkg/composables/useBrowserTabs';
 import { selectTabAfterRemoval } from '@pkg/composables/tabSelection';
 import { supportsDocumentEditor } from '@pkg/pages/files/editor/editorTypes';
@@ -304,8 +305,17 @@ function onInternalTabUpdated(_event: unknown, tabId: string, descriptor: Browse
   if (descriptor?.id !== tabId) return;
   updateTab(tabId, HostedTabRenameBridge.ownerPatchForHostedUpdate(descriptor));
 }
+const workspaceTabLauncher = WorkspaceTabLauncher.shared(() => ({
+  getTabs:         () => browserTabs,
+  createTab,
+  updateTab,
+  openDocumentTab,
+  focusTab:        tabId => { void router.push(`/Browser/${ tabId }`); },
+  getArtifactById: artifactId => ipcRenderer.invoke('chat-artifacts:get-by-id', { artifactId }),
+  supportsDocumentEditor,
+}));
 function onWorkspaceTabRequested(_event: unknown, request: WorkspaceTabRequest) {
-  void openWorkspaceTab(request).catch(error => console.error('[AgentRouter] Could not open workspace tab', error));
+  void workspaceTabLauncher.open(request).catch(error => console.error('[AgentRouter] Could not open workspace tab', error));
 }
 function refreshInternalTabBounds(tabId: string): void {
   const element = internalTabElements.get(tabId);
@@ -966,6 +976,7 @@ onMounted(async() => {
 });
 
 onUnmounted(() => {
+  WorkspaceTabLauncher.resetShared();
   legacyHiddenTabReleaser.dispose();
   window.removeEventListener(HiddenChatTabPageState.ACTIVITY_EVENT, onHiddenChatPageActivity);
   ownerChatNavigation.stop();

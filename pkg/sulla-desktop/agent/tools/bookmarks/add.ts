@@ -7,6 +7,7 @@ import { BookmarkTool } from './common';
 
 export class BookmarksAddWorker extends BookmarkTool {
   protected async _validatedCall(input: any) {
+    const pinPatch = this.parsePinPatch(input);
     const folder = await this.resolveDestination(input);
     const url = this.normalizeUrl(input.url);
     const existing = (await this.service().list()).find(record =>
@@ -14,13 +15,22 @@ export class BookmarksAddWorker extends BookmarkTool {
       (record.parent_id ?? null) === folder.id &&
       record.url === url,
     );
-    if (existing) return this.response({ created: false, bookmark: this.output(existing) });
+    if (existing) {
+      if (pinPatch.pinned !== undefined || pinPatch.pinnedPosition !== undefined) {
+        const updated = await this.service().update(existing.id, pinPatch);
+
+        return this.response({ created: false, bookmark: this.output(updated ?? existing) });
+      }
+
+      return this.response({ created: false, bookmark: this.output(existing) });
+    }
 
     const bookmark = await this.service().create({
       kind:     'bookmark',
       url,
       title:    input.title,
       parentId: folder.id,
+      ...pinPatch,
     });
 
     return this.response({ created: true, bookmark: this.output(bookmark) });
