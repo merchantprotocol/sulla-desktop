@@ -16,7 +16,7 @@ export function initRemoteChatViewerIpc(): void {
       if (!window.isDestroyed() && /^(file:|app:)/.test(window.getURL())) window.send('remote-chat:frame', frame);
     }
   });
-  ipcMain.handle('remote-chat:connect', async (event, bound: unknown) => {
+  ipcMain.handle('remote-chat:connect', async (event) => {
     if (!trusted(event)) return null;
     if (!windows.has(event.sender)) {
       const sender = event.sender;
@@ -26,7 +26,7 @@ export function initRemoteChatViewerIpc(): void {
         if (!windows.size) viewer.reset(true);
       });
     }
-    await viewer.connect(bound === true);
+    await viewer.connect();
     return viewer.context();
   });
   ipcMain.handle('remote-chat:send', (event, command: unknown) =>
