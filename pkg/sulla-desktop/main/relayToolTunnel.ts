@@ -23,15 +23,6 @@ import { usesContainerVaultAuthority, configuredVaultBrokerProvider } from '@pkg
 
 const console = Logging.background;
 
-function stripSmuggledToolSessionId(ctx: RelayedToolExecutionContext): RelayedToolExecutionContext {
-  if (!ctx || typeof ctx !== 'object' || !('tool_session_id' in ctx)) {
-    return ctx;
-  }
-  const sanitized: Record<string, unknown> = { ...(ctx as unknown as Record<string, unknown>) };
-  delete sanitized.tool_session_id;
-  return sanitized as unknown as RelayedToolExecutionContext;
-}
-
 export async function executeThroughRegistry(
   ctx: RelayedToolExecutionContext,
   category: string,
@@ -40,7 +31,7 @@ export async function executeThroughRegistry(
   signal: AbortSignal,
   context?: RelayToolExecuteContext,
 ): Promise<RelayToolResult> {
-  const sanitizedCtx = stripSmuggledToolSessionId(ctx);
+  const sanitizedCtx = RelayTwilioExecutionGuard.stripSmuggledSessionId(ctx);
   // Relay requests carry an explicit category capability. Resolve within that
   // category only so a same-named tool in another category can never execute.
   const resolvedName = toolRegistry.resolveRegisteredName(category, toolName);

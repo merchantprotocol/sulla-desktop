@@ -50,7 +50,7 @@ export class RelayTwilioExecutionGuard {
       throw new TwilioError(403, `${ TWILIO_CONTAINER_DENIAL }: Twilio executor cannot verify its caller.`);
     }
 
-    const sanitizedCtx = this.stripSmuggledSessionId(ctx);
+    const sanitizedCtx = RelayTwilioExecutionGuard.stripSmuggledSessionId(ctx);
     const isRemote = sanitizedCtx?.on_server === true;
     const normalizedLocalSession = isRemote ? undefined : this.normalizeLocalToolSession(localToolSession);
 
@@ -92,7 +92,7 @@ export class RelayTwilioExecutionGuard {
     }
   }
 
-  private stripSmuggledSessionId(ctx: RelayedToolExecutionContext): RelayedToolExecutionContext {
+  static stripSmuggledSessionId(ctx: RelayedToolExecutionContext): RelayedToolExecutionContext {
     if (!ctx || typeof ctx !== 'object' || !('tool_session_id' in ctx)) {
       return ctx;
     }
