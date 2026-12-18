@@ -62,7 +62,8 @@ export async function createGitHubOctokit(ctx: ToolExecutionContext | undefined)
         }
         const signal = init?.signal ?? undefined;
         const result = await vaultBusyRetry.run(() => broker.execute(request, signal), signal);
-        return new Response(result.body == null ? null : JSON.stringify(result.body), {
+        const isNullBodyStatus = result.status === 204 || result.status === 205 || result.status === 304;
+        return new Response(isNullBodyStatus || result.body == null ? null : JSON.stringify(result.body), {
           status:  result.status,
           headers: result.headers,
         });
