@@ -1,0 +1,28 @@
+# Sulla Desktop · https://sulladesktop.com
+# Copyright (c) 2025-2026 Merchant Protocol LLC.
+# SPDX-License-Identifier: GPL-2.0-or-later
+# "Sulla" is a trademark. See TRADEMARK.md.
+
+apiVersion: sulla/v1
+kind: Integration
+id: birch
+name: Birch
+description: Connect your Birch ad automation workspace to inspect and manage Meta, Google, TikTok, and Snapchat ad campaigns, rules, audiences, and performance reports.
+category: Paid Ads
+icon: birch.svg
+version: 1.0.0
+lastUpdated: '2026-12-17'
+developer: Birch
+sort: 1
+paid: true
+beta: false
+comingSoon: false
+builtin: true
+authType: oauth
+oauth: true
+oauthProviderId: birch
+oauthScopes:
+  - mcp_read
+  - mcp_write
+formGuide: Sign in with your Birch account in the browser and select the organization to connect. Add an optional label to connect multiple Birch organizations.
+properties: []

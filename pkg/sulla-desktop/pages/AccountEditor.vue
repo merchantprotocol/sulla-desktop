@@ -868,16 +868,22 @@ async function handleOAuthConnect() {
     let clientId = '';
     let clientSecret = '';
     if (integration.value.authType === 'oauth') {
-      clientId = formData.value['client_id'] || '';
-      clientSecret = formData.value['client_secret'] || '';
-      if (!clientId || !clientSecret) {
-        oauthError.value = 'Client ID and Client Secret are required.';
-        saving.value = false;
-        return;
+      const integrationProps = integration.value.properties ?? [];
+      const hasClientIdProp = integrationProps.some(p => p.key === 'client_id');
+      const hasClientSecretProp = integrationProps.some(p => p.key === 'client_secret');
+      if (hasClientIdProp && hasClientSecretProp) {
+        clientId = formData.value['client_id'] || '';
+        clientSecret = formData.value['client_secret'] || '';
+        if (!clientId || !clientSecret) {
+          oauthError.value = 'Client ID and Client Secret are required.';
+          saving.value = false;
+          return;
+        }
       }
     }
     if (!isEditing.value) {
-      await integrationService.setAccountLabel(props.integrationId, targetAccountId, integration.value.name + ' OAuth');
+      const displayLabel = accountLabel.value.trim() || `${ integration.value.name } OAuth`;
+      await integrationService.prepareOAuthAccount(props.integrationId, targetAccountId, displayLabel);
     }
     // Run the OAuth flow in the MAIN process so embedded-window providers
     // (Codex, Grok) can construct a BrowserWindow — undefined in the renderer.

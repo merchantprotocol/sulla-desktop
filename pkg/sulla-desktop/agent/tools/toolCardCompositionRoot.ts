@@ -37,7 +37,7 @@ export class ToolCardCompositionRoot {
       new WorkspaceToolCardFormatter(text), new PlatformToolCardFormatter(text)];
     const prefixes = [['fs_', 'Files'], ['git', 'Git'], ['github_', 'GitHub'], ['docker_', 'Docker'],
       ['kubectl_', 'Kubernetes'], ['pg_', 'Database'], ['redis_', 'Redis'], ['slack_', 'Slack'],
-      ['calendar_', 'Calendar']].map(([prefix, label]) => new PrefixToolCardFormatter(prefix, label));
+      ['calendar_', 'Calendar'], ['birch_', 'Birch']].map(([prefix, label]) => new PrefixToolCardFormatter(prefix, label));
     this.presenter = new ToolCardPresenter(new ToolCardFormatterRegistry(strategies, prefixes, text));
   }
 }
