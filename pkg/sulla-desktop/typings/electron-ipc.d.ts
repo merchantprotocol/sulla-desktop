@@ -567,7 +567,10 @@ export interface IpcMainInvokeEvents {
 
   // #region Dashboard Actions
   'dashboard-action:mark-ready':  () => void;
-  'dashboard-action:send-prompt': (payload: { action: 'send-prompt'; prompt: string; mode?: 'new-chat' | 'prefill' }) => { ok: boolean; reason?: string };
+  'dashboard-action:send-prompt': (
+    payload: { action: 'send-prompt'; prompt: string; mode?: 'new-chat' | 'prefill' },
+    hostContext?: { userActivationActive: boolean; iframeFocused: boolean },
+  ) => { ok: boolean; reason?: string };
   // #endregion
   'browser-tab:exec-in-frame':      (code: string, targetUrl?: string) => unknown;
   'browser-tab:send-input-event':   (inputEvent: { key: string; type: 'keyDown' | 'keyUp' | 'char' }) => boolean;

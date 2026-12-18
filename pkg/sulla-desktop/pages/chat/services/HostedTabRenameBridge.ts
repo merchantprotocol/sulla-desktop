@@ -52,13 +52,21 @@ export class HostedTabRenameBridge {
   /**
    * Build the owner-window `updateTab` patch for an incoming `internal-tab-view:updated`
    * descriptor, clearing a temporary `customTitle` once a hosted chat tab reports back its
-   * authoritative thread title.
+   * authoritative thread title and clearing consumed transient prompt fields on chat tabs.
    */
   static ownerPatchForHostedUpdate(descriptor: BrowserTab): Partial<Omit<BrowserTab, 'id'>> {
     const patch: Partial<Omit<BrowserTab, 'id'>> = { ...descriptor };
 
     if (descriptor.customTitle === undefined && (descriptor.mode === 'chat' || 'customTitle' in descriptor)) {
       patch.customTitle = undefined;
+    }
+    if (descriptor.mode === 'chat') {
+      if (descriptor.initialPrompt === undefined) {
+        patch.initialPrompt = undefined;
+      }
+      if (descriptor.initialPromptMode === undefined) {
+        patch.initialPromptMode = undefined;
+      }
     }
     return patch;
   }
