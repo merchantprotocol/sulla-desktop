@@ -1455,7 +1455,7 @@ async function openPromptBookmark(record: BookmarkRecord): Promise<void> {
 
 const sullaFileOpener = new SullaFileBookmarkOpener({
   canOpenInEditor: path => supportsDocumentEditor(path),
-  openDocument:    request => { openDocumentTab(request); },
+  openDocument:    request => { openDocumentTab({ ...request, reloadNonce: Date.now() }); },
   openWithFilesHandler: fileId => ipcRenderer.invoke('files-ui:open-file', { fileId }),
 });
 

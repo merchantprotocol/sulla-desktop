@@ -154,11 +154,7 @@ export class DashboardPromptBridgeGuard {
   }
 
   private isGestureInputType(type: unknown): boolean {
-    return type === 'mouseDown'
-      || type === 'mouseUp'
-      || type === 'keyDown'
-      || type === 'rawKeyDown'
-      || type === 'keyUp';
+    return type === 'mouseUp' || type === 'keyDown';
   }
 
   private hasDisallowedControlChar(value: string): boolean {
