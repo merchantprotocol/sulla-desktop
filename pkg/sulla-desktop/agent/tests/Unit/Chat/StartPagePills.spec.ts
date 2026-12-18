@@ -325,6 +325,55 @@ describe('StartPagePillResolver, StartPagePillActionRouter, and EmptyState', () 
     expect(allInvalid.every(p => p.isFallback)).toBe(true);
   });
 
+  // Story: Pinned file:// bookmarks are excluded from start-page pills while http(s), sulla-file, sulla-artifact, and sulla-prompt remain valid (MF-4)
+  // Asked: 2026-12-17 · Source: START-PAGE-PILLS-BRIEF.md / ACCEPTANCE-start-page-pills.md (A3, A4, A5, B1; remediation b5f2df88 MF-4)
+  // Catches: pinned file:// URLs appearing as start-page pills or passing StartPagePillActionRouter into a browser tab request
+  it('excludes pinned file:// bookmarks while preserving http, https, sulla-file, sulla-artifact, and sulla-prompt pills', async() => {
+    expect(StartPagePillResolver.isAllowedWebUrl('file:///etc/passwd')).toBe(false);
+    expect(StartPagePillResolver.isAllowedWebUrl('http://localhost:30201/')).toBe(true);
+    expect(StartPagePillResolver.isAllowedWebUrl('https://example.com')).toBe(true);
+
+    const pills = resolver.resolve([
+      bookmark({ id: 'file-etc', title: 'Etc Passwd', url: 'file:///etc/passwd', pinnedPosition: 0 }),
+      bookmark({ id: 'file-local', title: 'Local HTML', url: 'file:///Users/jonathon/dashboard.html', pinnedPosition: 1 }),
+      bookmark({ id: 'http-ok', title: 'Local HTTP', url: 'http://localhost:30201/', pinnedPosition: 2 }),
+      bookmark({ id: 'https-ok', title: 'Docs', url: 'https://sulladesktop.com/docs', pinnedPosition: 3 }),
+      bookmark({ id: 'sulla-file-ok', title: 'Dashboard', url: 'sulla-file://file_1?path=Dash%2Findex.html&name=index.html', pinnedPosition: 4 }),
+      bookmark({ id: 'artifact-ok', title: 'Report', url: 'sulla-artifact://art_1', pinnedPosition: 5 }),
+      bookmark({ id: 'prompt-ok', title: 'Daily', url: 'sulla-prompt://Morning%20brief', pinnedPosition: 6 }),
+    ]);
+
+    expect(pills.map(p => ({ id: p.id, kind: p.kind }))).toEqual([
+      { id: 'http-ok', kind: 'url' },
+      { id: 'https-ok', kind: 'url' },
+      { id: 'sulla-file-ok', kind: 'file' },
+      { id: 'artifact-ok', kind: 'artifact' },
+      { id: 'prompt-ok', kind: 'prompt' },
+    ]);
+
+    // When only file:// bookmarks are pinned, resolver falls back to the 4 default prompts.
+    const onlyFilePins = resolver.resolve([
+      bookmark({ id: 'only-file', title: 'Local', url: 'file:///Users/jonathon/notes.html', pinnedPosition: 0 }),
+    ]);
+    expect(onlyFilePins).toHaveLength(4);
+    expect(onlyFilePins.every(p => p.isFallback)).toBe(true);
+
+    // Direct router invocation with a file:// URL pill is also rejected cleanly.
+    const ports = createActionPorts();
+    const router = new StartPagePillActionRouter(ports);
+    const fileUrlPill: StartPagePill = {
+      id:         'direct-file',
+      title:      'Local File',
+      kind:       'url',
+      url:        'file:///etc/passwd',
+      tooltip:    'Local File',
+      isFallback: false,
+    };
+    expect(await router.handle(fileUrlPill)).toBe(false);
+    expect(ports.openWorkspaceTab).not.toHaveBeenCalled();
+    expect(ports.sendPrompt).not.toHaveBeenCalled();
+  });
+
   // Story: 12+ pinned pills with 200+ char titles and emoji/special characters render safely with full tooltips and intact payloads
   // Asked: 2026-12-17 · Source: Projects/sulla-desktop/ACCEPTANCE-start-page-pills.md (B2)
   // Catches: crashes, dropped pills, or corrupted payloads at scale with long or Unicode/emoji labels
