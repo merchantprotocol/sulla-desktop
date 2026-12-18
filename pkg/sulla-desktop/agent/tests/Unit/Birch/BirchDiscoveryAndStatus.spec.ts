@@ -355,9 +355,9 @@ describe('Birch discovery, connected status, placements, and teardown wiring', (
     expect(after.responseString).not.toContain('✓ credentials connected');
   });
 
-  // Story: Birch CLI manifests, lazy loaders, placements, and tool card formatting match direct desktop execution and write semantics
-  // Asked: 2026-12-17 · Source: BIRCH-INTEGRATION-BRIEF.md & ACCEPTANCE-birch-integration.md (AC-6)
-  // Catches: broken lazy loaders, birch_call wrongly marked irreversible (causing unwanted approval prompts) or relayable, or stale resources/tool-placements.json
+  // Story: Birch CLI manifests, lazy loaders, placements (including Mobile/Cloud relay parity for birch_call), and tool card formatting match direct desktop execution and write semantics
+  // Asked: 2026-12-17 · Source: BIRCH-INTEGRATION-BRIEF.md Addendum & ACCEPTANCE-birch-integration.md (AC-6, AC-11(b))
+  // Catches: broken lazy loaders, birch_call wrongly marked non-relayable or irreversible, wrong birch_call schema defaults, or stale resources/tool-placements.json
   it('classifies Birch tool manifests, lazy loaders, placements, and Birch tool card prefix accurately', async() => {
     const names = birchToolManifests.map(manifest => manifest.name);
     expect(names).toEqual(['birch_list_accounts', 'birch_status', 'birch_list_tools', 'birch_call']);
@@ -386,10 +386,14 @@ describe('Birch discovery, connected status, placements, and teardown wiring', (
 
       if (manifest.name === 'birch_call') {
         expect(resolved.sideEffect).toBe('write');
-        expect(resolved.relayable).toBe(false);
-        // Direct Desktop live writes require no extra approval tap; relayed writes still require approval.
+        expect(resolved.relayable).toBe(true);
+        // Direct Desktop live writes require no extra approval tap; Mobile/Cloud relayed writes still require approval.
         expect(requiresApproval(resolved.sideEffect, { relayed: false })).toBe(false);
         expect(requiresApproval(resolved.sideEffect, { relayed: true })).toBe(true);
+        // AC-11(a)/(c): birch_call manifest exposes timeout_ms and retry_on_rate_limit with no default on retry_on_rate_limit.
+        expect(manifest.schemaDef.timeout_ms).toMatchObject({ type: 'number', optional: true });
+        expect(manifest.schemaDef.retry_on_rate_limit).toMatchObject({ type: 'boolean', optional: true });
+        expect('default' in manifest.schemaDef.retry_on_rate_limit).toBe(false);
       } else {
         expect(resolved.sideEffect).toBe('read');
         expect(resolved.relayable).toBe(true);
