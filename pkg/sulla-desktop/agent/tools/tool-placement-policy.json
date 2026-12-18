@@ -2,7 +2,7 @@
   "version": 2,
   "families": {
     "integrations": {
-      "categories": ["github", "gdrive", "slack"],
+      "categories": ["birch", "github", "gdrive", "slack"],
       "placements": ["desktop", "cloud", "mobile"],
       "relayable": true
     },
@@ -43,11 +43,16 @@
     }
   },
   "integrationSlugs": {
+    "birch": "birch",
     "gdrive": "google_drive",
     "github": "github",
     "slack": "slack"
   },
   "desktopOnly": [
+    "birch/birch_call",
+    "birch/birch_list_accounts",
+    "birch/birch_list_tools",
+    "birch/birch_status",
     "files/open",
     "gdrive/gdrive_download",
     "github/github_claim_files",
@@ -127,6 +132,7 @@
       "agents/stop_agent_job",
       "agents/wait",
       "applescript/applescript_execute",
+      "birch/birch_call",
       "bookmarks/bookmarks_add",
       "bookmarks/bookmarks_create_folder",
       "bookmarks/bookmarks_move",

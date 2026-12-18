@@ -14,6 +14,7 @@ import type { DecisionRecord } from '../shared/decisions';
 import { sanitizeTabTitle } from '../shared/TabStripPopup';
 
 import { CHAT_VIEW_NATIVE_BACKGROUND, STARTUP_BACKGROUND } from '@pkg/config/theme';
+import { FilesPreviewFrameNavigationGuard } from '@pkg/main/FilesPreviewFrameNavigationGuard';
 import { AppStartupTelemetry } from '@pkg/main/startup/AppStartupTelemetry';
 import { TabOpenTelemetry, type TabRevealReason } from '@pkg/main/TabOpenTelemetry';
 import { WorkspaceTabRequestValidator } from '@pkg/shared/workspaceTabRequest';
@@ -76,6 +77,7 @@ export class InternalTabViewManager {
   private readonly surfaceRefresher: ChatViewSurfaceRefresher;
   private readonly onScreenProbe: ChatViewOnScreenProbe;
   private readonly tabViewLayoutLog: TabViewLayoutDebugLog;
+  private readonly previewFrameNavigationGuard = new FilesPreviewFrameNavigationGuard();
 
   static getInstance(): InternalTabViewManager {
     this.instance ??= new InternalTabViewManager();
@@ -537,7 +539,7 @@ export class InternalTabViewManager {
         return;
       }
 
-      if (!this.isSamePreviewOrigin(previewOrigin, details.url)) {
+      if (this.previewFrameNavigationGuard.shouldBlock(details) || !this.isSamePreviewOrigin(previewOrigin, details.url)) {
         details.preventDefault();
       }
     });

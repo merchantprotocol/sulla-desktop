@@ -70,6 +70,7 @@ function emptyEditable(): EditableState {
 class FakeIpc {
   readonly handlers = new Map<string, (...args: any[]) => any>();
   handle(channel: string, fn: (...args: any[]) => any) { this.handlers.set(channel, fn) }
+  on(_channel: string, _fn: (...args: any[]) => any) { return this }
   removeHandler(channel: string) { this.handlers.delete(channel) }
   invoke(channel: string, ...args: any[]) {
     const fn = this.handlers.get(channel);
@@ -247,6 +248,8 @@ describe('AC-4: LegacyRoutingMigrator read-time migration and legacy settings', 
       {
         primary:           'anthropic',
         primaryModel:      'default',
+        secondary:         '',
+        secondaryModel:    '',
         subconscious:      'default',
         subconsciousModel: 'claude-haiku-5-5',
       },
@@ -261,6 +264,8 @@ describe('AC-4: LegacyRoutingMigrator read-time migration and legacy settings', 
       {
         primary:           'anthropic',
         primaryModel:      'claude-sonnet-5-5',
+        secondary:         '',
+        secondaryModel:    '',
         subconscious:      'default',
         subconsciousModel: 'default',
       },

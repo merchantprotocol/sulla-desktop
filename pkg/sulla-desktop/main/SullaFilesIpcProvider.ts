@@ -12,7 +12,8 @@ import { SullaFilesIpcMediaService } from './SullaFilesIpcMediaService';
 import { SullaFilesIpcNativeSourceHandlers } from './SullaFilesIpcNativeSourceHandlers';
 import { SullaFilesIpcOpenedCopyService } from './SullaFilesIpcOpenedCopyService';
 import { SullaFilesIpcOperationHandlers } from './SullaFilesIpcOperationHandlers';
-import { SullaFilesIpcPreviewService } from './SullaFilesIpcPreviewService';
+import { FilesPreviewTokenRegistry } from './FilesPreviewTokenRegistry';
+import { SullaFilesIpcPreviewService, type FilesAppPreviewSessionLookup } from './SullaFilesIpcPreviewService';
 import { SullaFilesIpcPreviewReadService } from './SullaFilesIpcPreviewReadService';
 import { SullaFilesIpcOriginalRevealService } from './SullaFilesIpcOriginalRevealService';
 import { InlineHtmlPreviewSessionPolicy } from './InlineHtmlPreviewSessionPolicy';
@@ -31,6 +32,14 @@ import type { Protocol } from 'electron';
 import type { SullaFilesClient } from './sullaFilesClient';
 import type { SullaFilesChatImport, SullaFilesIpcDesktop, SullaFilesIpcLogger, SullaFilesIpcRegistrar, SullaFilesIpcServices } from './SullaFilesIpcSupport';
 
+export interface SullaFilesAppRegistrationContext {
+  api:           SullaFilesIpcApi;
+  previewTokens: FilesPreviewTokenRegistry;
+  rawIpc:        SullaFilesIpcRegistrar;
+  desktop:       SullaFilesIpcDesktop;
+  logger:        SullaFilesIpcLogger;
+}
+
 export interface SullaFilesIpcProviderDependencies {
   /** Logged ipcMain proxy used by every typed Files channel. */
   ipc:SullaFilesIpcRegistrar;
@@ -44,6 +53,8 @@ export interface SullaFilesIpcProviderDependencies {
   logger:SullaFilesIpcLogger;
   cachePath:() => string;
   registerUseCaseSuggestions(watcher:ReturnType<SullaFilesIpcServices['watcher']>):void;
+  filesAppSessionLookup?:FilesAppPreviewSessionLookup;
+  registerFilesApp?(context:SullaFilesAppRegistrationContext):void;
 }
 
 /**
@@ -63,7 +74,16 @@ export class SullaFilesIpcProvider {
     const api = new SullaFilesIpcApi(client);
     const upload = new SullaFilesIpcUploadService(client);
     const media = new SullaFilesIpcMediaService(protocol, client);
-    const preview = new SullaFilesIpcPreviewService(protocol, api);
+    const previewTokens = new FilesPreviewTokenRegistry();
+    const preview = new SullaFilesIpcPreviewService(
+      protocol,
+      api,
+      previewTokens,
+      undefined,
+      undefined,
+      undefined,
+      this.deps.filesAppSessionLookup,
+    );
     const previewSession = Electron.session.fromPartition(INLINE_HTML_PREVIEW_PARTITION, { cache: false });
     new InlineHtmlPreviewSessionPolicy(
       previewSession,
@@ -113,6 +133,7 @@ export class SullaFilesIpcProvider {
     preview.register(ipc);
     previewRead.register(ipc);
     new SullaFilesIpcLiveHandlers(api).register(rawIpc);
+    this.deps.registerFilesApp?.({ api, previewTokens, rawIpc, desktop, logger });
     operations.register(ipc);
     sharing.register(ipc);
     references.registerChat(ipc);

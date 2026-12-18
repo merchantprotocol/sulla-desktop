@@ -23,6 +23,8 @@ import { IntegrationAccountMetadataReader } from './IntegrationAccountMetadataRe
  * Moved verbatim from LocalVaultAuthority (E9); vault state lives on the host.
  */
 export class IntegrationAccountService {
+  private static readonly OAUTH_PINNED_ORIGIN_INTEGRATIONS: ReadonlySet<string> = new Set(['birch']);
+
   constructor(
     private readonly host: LocalAuthorityHost,
     private readonly metadataReader: IntegrationAccountMetadataReader = new IntegrationAccountMetadataReader(host),
@@ -122,8 +124,11 @@ export class IntegrationAccountService {
     this.host.requireGeneration(generation);
     if (!exists.rowCount) {
       // Same default as the vault's guided Connect screen with "agents can use this" on.
+      const sites = IntegrationAccountService.OAUTH_PINNED_ORIGIN_INTEGRATIONS.has(integrationId)
+        ? [...new Set(trustedOriginsForIntegration(integrationId))]
+        : [];
       const policy = {
-        mode: 'agents' as const, level: 'autofill' as const, agents: [], sites: [], expiresAt: null,
+        mode: 'agents' as const, level: 'autofill' as const, agents: [], sites, expiresAt: null,
         askFirst: false, allowServerAgents: false,
       };
       const itemId = randomUUID();

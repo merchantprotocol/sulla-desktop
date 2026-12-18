@@ -18,7 +18,13 @@ export class LazyIntegrationIdSource implements IntegrationIdSource {
   async loadEnabledIntegrationIds(): Promise<Set<string>> {
     const { getIntegrationService } = await import('../../services/IntegrationService');
     const enabled = await getIntegrationService().getEnabledIntegrations();
-    return new Set(enabled.map(entry => entry.integrationId));
+    return new Set(
+      enabled
+        .filter(entry => !Array.isArray(entry.accounts) || entry.accounts.length === 0
+          ? true
+          : entry.accounts.some(account => account.connected === true))
+        .map(entry => entry.integrationId),
+    );
   }
 }
 
@@ -35,6 +41,7 @@ interface CredentialSnapshot {
 export class IntegrationCredentialStatus {
   private snapshot: CredentialSnapshot | null = null;
   private inFlight: Promise<Set<string>> | null = null;
+  private generation = 0;
 
   constructor(
     private readonly source: IntegrationIdSource,
@@ -42,6 +49,13 @@ export class IntegrationCredentialStatus {
     private readonly timeoutMs = 3_000,
     private readonly now: () => number = () => Date.now(),
   ) {}
+
+  /** Clears cached credential status so the next read queries live connection state. */
+  invalidate(): void {
+    this.generation += 1;
+    this.snapshot = null;
+    this.inFlight = null;
+  }
 
   /** Connected integration ids, or null when unknown within the timeout. */
   async connectedIntegrations(): Promise<Set<string> | null> {
@@ -59,14 +73,20 @@ export class IntegrationCredentialStatus {
 
   private refresh(): Promise<Set<string>> {
     if (!this.inFlight) {
-      this.inFlight = this.source.loadEnabledIntegrationIds()
+      const currentGeneration = this.generation;
+      const pending = this.source.loadEnabledIntegrationIds()
         .then((ids) => {
-          this.snapshot = { ids, takenAt: this.now() };
+          if (this.generation === currentGeneration) {
+            this.snapshot = { ids, takenAt: this.now() };
+          }
           return ids;
         })
         .finally(() => {
-          this.inFlight = null;
+          if (this.inFlight === pending) {
+            this.inFlight = null;
+          }
         });
+      this.inFlight = pending;
     }
     return this.inFlight;
   }

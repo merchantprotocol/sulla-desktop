@@ -6,62 +6,34 @@ import { expect, it, vi } from 'vitest';
 
 import { ToolCallLogWriter } from '@pkg/agent/services/ToolCallLogWriter';
 
-// risk: agent latency and payload integrity — cache misses must return immediately, then later calls confirm once the association is loaded.
-it('returns unconfirmed without waiting for a slow lookup, then confirms with the cached association', async() => {
-  let resolveLookup!: (value: { log_file: string | null }) => void;
-  const lookup = vi.fn(() => new Promise<{ log_file: string | null }>(resolve => { resolveLookup = resolve }));
-  const writer = new ToolCallLogWriter(
-    () => true,
-    () => '/logs/conv-resumed.jsonl',
-    (_name, args) => args,
-    lookup,
-  );
+// risk: secret exposure and payload integrity — tool calls must redact arguments while preserving full results and call IDs synchronously.
+it('redacts arguments, forwards full tool results and call IDs, and returns append confirmation', () => {
+  const appended: Array<{ conversationId: string; event: Record<string, unknown> }> = [];
+  const append = vi.fn((conversationId: string, event: Record<string, unknown>) => {
+    appended.push({ conversationId, event });
+    return true;
+  });
+  const redactArgs = vi.fn((_name: string, args: unknown) => ({ ...(args as Record<string, unknown>), secret: '[REDACTED]' }));
+  const writer = new ToolCallLogWriter(append, redactArgs);
 
-  await expect(writer.write('resumed', 'read_file', { path: '/repo/file' }, 'large result')).resolves.toBe(false);
-  await expect(writer.write('resumed', 'read_file', { path: '/repo/other' }, 'another result')).resolves.toBe(false);
-  expect(lookup).toHaveBeenCalledTimes(1);
-
-  resolveLookup({ log_file: '/logs/conv-resumed.jsonl' });
-  await new Promise<void>(resolve => setImmediate(resolve));
-  await expect(writer.write('resumed', 'read_file', { path: '/repo/third' }, 'final result')).resolves.toBe(true);
-  expect(lookup).toHaveBeenCalledTimes(1);
+  expect(writer.write('live', 'vault_set_credential', { secret: 'SYNTHETIC_SECRET', safe: 'visible' }, 'large result', 'call-1')).toBe(true);
+  expect(redactArgs).toHaveBeenCalledWith('vault_set_credential', { secret: 'SYNTHETIC_SECRET', safe: 'visible' });
+  expect(appended).toHaveLength(1);
+  expect(appended[0]).toMatchObject({
+    conversationId: 'live',
+    event: {
+      type: 'tool_call',
+      toolName: 'vault_set_credential',
+      args: { secret: '[REDACTED]', safe: 'visible' },
+      result: 'large result',
+      toolCallId: 'call-1',
+    },
+  });
 });
 
-// risk: payload integrity — a database failure must not become a cached negative association that prevents retry.
-it('does not cache a failed association lookup and retries on a later tool call', async() => {
-  const lookup = vi.fn()
-    .mockRejectedValueOnce(new Error('synthetic history lookup failure'))
-    .mockResolvedValue({ log_file: '/logs/conv-resumed.jsonl' });
-  const writer = new ToolCallLogWriter(
-    () => true,
-    () => '/logs/conv-resumed.jsonl',
-    (_name, args) => args,
-    lookup,
-  );
+// risk: wallet seal enforcement — a refused or wallet-excluded append must propagate false to callers.
+it('propagates false when the underlying append refuses the event', () => {
+  const writer = new ToolCallLogWriter(() => false, (_name, args) => args);
 
-  await expect(writer.write('resumed', 'read_file', {}, 'first')).resolves.toBe(false);
-  expect(lookup).toHaveBeenCalledTimes(1);
-  await Promise.resolve();
-  await Promise.resolve();
-
-  await expect(writer.write('resumed', 'read_file', {}, 'second')).resolves.toBe(false);
-  expect(lookup).toHaveBeenCalledTimes(2);
-  await Promise.resolve();
-  await expect(writer.write('resumed', 'read_file', {}, 'third')).resolves.toBe(true);
-  expect(lookup).toHaveBeenCalledTimes(2);
-});
-
-// risk: payload integrity — primed start associations keep the synchronous logger hot path free of history reads.
-it('uses the in-memory start association without querying history', async() => {
-  const lookup = vi.fn(async() => ({ log_file: null }));
-  const writer = new ToolCallLogWriter(
-    () => true,
-    () => '/logs/conv-live.jsonl',
-    (_name, args) => args,
-    lookup,
-  );
-  writer.associate('live', '/logs/conv-live.jsonl');
-
-  await expect(writer.write('live', 'read_file', {}, 'result')).resolves.toBe(true);
-  expect(lookup).not.toHaveBeenCalled();
+  expect(writer.write('wallet-thread', 'fetch', { url: 'http://localhost:4777/api' }, 'excluded')).toBe(false);
 });
