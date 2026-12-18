@@ -3,10 +3,23 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ChatController } from '@pkg/pages/chat/controller/ChatController';
 import { RemoteChatSession, type RemoteChatTransport } from '@pkg/pages/chat/services/RemoteChatSession';
+import { RemoteDeviceInventoryCache } from '@pkg/pages/chat/services/RemoteDeviceInventoryCache';
+
+class MemoryStorage implements Storage {
+  readonly data = new Map<string, string>();
+  get length(): number { return this.data.size }
+  clear(): void { this.data.clear() }
+  getItem(key: string): string | null { return this.data.get(key) ?? null }
+  key(index: number): string | null { return [...this.data.keys()][index] ?? null }
+  removeItem(key: string): void { this.data.delete(key) }
+  setItem(key: string, value: string): void { this.data.set(key, value) }
+}
+
+let storage: MemoryStorage;
 
 type Frame = Record<string, unknown>;
 class FixtureTransport implements RemoteChatTransport {
@@ -24,7 +37,15 @@ class FixtureTransport implements RemoteChatTransport {
   emit(frame: Frame) { this.listener?.(frame) }
 }
 
-afterEach(() => vi.useRealTimers());
+beforeEach(() => {
+  storage = new MemoryStorage();
+  vi.stubGlobal('localStorage', storage);
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
 
 describe('Remote Desktop chat', () => {
   // risk: wrong-device execution and duplicate side effects after an ambiguous ACK.
@@ -196,4 +217,249 @@ it('connects a cold bound thread in full live mode, fetches inventory, catches u
     viewer.dispose();
     chat.dispose();
   }
+});
+
+describe('RemoteChatSession persisted device inventory cache', () => {
+  // Story: A user opening a new chat tab or restarting Desktop still sees paired offline hosts in the EnvironmentPicker after Worker attestation
+  // Asked: 2026-12-18 · Source: Jonathon's mobile-relay / coding-manager epic directive (PR #4235 / MF-1 PR #4236)
+  // Catches: Online and offline attested devices losing their persisted keyTags across sessions or failing to restore offline hosts from relay_inventory_complete.offline
+  it('persists Worker-attested online and offline devices with keyTag so a fresh session sends cached and restores offline devices', async () => {
+    const model = { providerId: 'openai', modelId: 'gpt-4o-mini' };
+    const transport1 = new FixtureTransport();
+    const chat1 = new ChatController();
+    const session1 = new RemoteChatSession(chat1, transport1, () => {}, () => true);
+    session1.mount();
+    try {
+      await session1.refresh();
+      const req1 = transport1.sent[0].requestId;
+      expect(transport1.sent[0]).toMatchObject({ type: 'relay_inventory', cached: [] });
+      transport1.emit({
+        type: 'relay_inventory_device',
+        requestId: req1,
+        device: { id: 'mac-online', name: 'Studio Mac', keyTag: 'tag-online', models: [model] },
+      });
+      transport1.emit({
+        type: 'relay_inventory_device',
+        requestId: req1,
+        device: { id: 'mac-offline', name: 'Laptop Mac', keyTag: 'tag-offline', models: [model] },
+      });
+      transport1.emit({ type: 'relay_inventory_complete', requestId: req1 });
+    } finally {
+      session1.dispose();
+      chat1.dispose();
+    }
+
+    // Fresh RemoteChatSession (new tab / Desktop restart) reads persisted scope cache via default localStorage.
+    const transport2 = new FixtureTransport();
+    const chat2 = new ChatController();
+    const session2 = new RemoteChatSession(chat2, transport2, () => {}, () => true);
+    session2.mount();
+    try {
+      await session2.refresh();
+      expect(transport2.sent[0]).toMatchObject({
+        type: 'relay_inventory',
+        cached: [
+          { id: 'mac-online', keyTag: 'tag-online' },
+          { id: 'mac-offline', keyTag: 'tag-offline' },
+        ],
+      });
+
+      const req2 = transport2.sent[0].requestId;
+      transport2.emit({
+        type: 'relay_inventory_device',
+        requestId: req2,
+        device: { id: 'mac-online', name: 'Studio Mac', keyTag: 'tag-online', models: [model] },
+      });
+      transport2.emit({
+        type: 'relay_inventory_complete',
+        requestId: req2,
+        offline: ['mac-offline'],
+      });
+
+      expect(session2.pickerDevices.value).toEqual([
+        expect.objectContaining({ id: 'mac-online', name: 'Studio Mac', keyTag: 'tag-online', online: true }),
+        expect.objectContaining({ id: 'mac-offline', name: 'Laptop Mac', keyTag: 'tag-offline', online: false, models: [] }),
+      ]);
+      expect(new RemoteDeviceInventoryCache(storage).read(transport2.scope)).toEqual([
+        { id: 'mac-online', name: 'Studio Mac', keyTag: 'tag-online' },
+        { id: 'mac-offline', name: 'Laptop Mac', keyTag: 'tag-offline' },
+      ]);
+    } finally {
+      session2.dispose();
+      chat2.dispose();
+    }
+  });
+
+  // Story: Revoked or omitted devices are pruned from the picker and persisted cache once relay_inventory_complete returns
+  // Asked: 2026-12-18 · Source: Jonathon's mobile-relay / coding-manager epic directive (PR #4235 / MF-1 PR #4236)
+  // Catches: Revoked hosts remaining in offlineDevices or localStorage after the Worker omits them from relay_inventory_complete
+  it('prunes revoked or omitted devices on relay_inventory_complete and clears the storage key when none remain', async () => {
+    const cache = new RemoteDeviceInventoryCache(storage);
+    const transport = new FixtureTransport();
+    cache.write(transport.scope, [
+      { id: 'host-kept', name: 'Kept Mac', keyTag: 'tag-kept' },
+      { id: 'host-revoked', name: 'Revoked Mac', keyTag: 'tag-revoked' },
+    ]);
+
+    const chat = new ChatController();
+    const session = new RemoteChatSession(chat, transport, () => {}, () => true);
+    session.mount();
+    try {
+      await session.refresh();
+      const req1 = transport.sent[0].requestId;
+      expect(transport.sent[0].cached).toEqual([
+        { id: 'host-kept', keyTag: 'tag-kept' },
+        { id: 'host-revoked', keyTag: 'tag-revoked' },
+      ]);
+
+      transport.emit({ type: 'relay_inventory_complete', requestId: req1, offline: ['host-kept'] });
+      expect(session.pickerDevices.value).toEqual([
+        expect.objectContaining({ id: 'host-kept', name: 'Kept Mac', keyTag: 'tag-kept', online: false, models: [] }),
+      ]);
+      expect(cache.read(transport.scope)).toEqual([{ id: 'host-kept', name: 'Kept Mac', keyTag: 'tag-kept' }]);
+
+      // When the last remaining device is omitted too, the storage key is removed.
+      await session.refresh();
+      const req2 = transport.sent.at(-1)?.requestId;
+      transport.emit({ type: 'relay_inventory_complete', requestId: req2, offline: [] });
+      expect(session.pickerDevices.value).toEqual([]);
+      expect(cache.read(transport.scope)).toEqual([]);
+      expect(storage.length).toBe(0);
+    } finally {
+      session.dispose();
+      chat.dispose();
+    }
+  });
+
+  // Story: Transient relay disconnects, 8s inventory timeouts, and tab disposal do not wipe paired offline devices or persisted cache
+  // Asked: 2026-12-18 · Source: Jonathon's mobile-relay / coding-manager epic directive (PR #4235 / MF-1 PR #4236)
+  // Catches: Temporary network blips, inventory timeouts, or tab close erasing attested devices and hiding the EnvironmentPicker
+  it('preserves offlineDevices and persisted cache across viewer_disconnected, 8s inventoryTimer timeout, and dispose()', async () => {
+    vi.useFakeTimers();
+    const cache = new RemoteDeviceInventoryCache(storage);
+    const transport = new FixtureTransport();
+    const chat = new ChatController();
+    const session = new RemoteChatSession(chat, transport, () => {}, () => true);
+    session.mount();
+    try {
+      await session.refresh();
+      const req1 = transport.sent[0].requestId;
+      transport.emit({
+        type: 'relay_inventory_device',
+        requestId: req1,
+        device: { id: 'host-a', name: 'Mac A', keyTag: 'tag-a', models: [{ providerId: 'p', modelId: 'm' }] },
+      });
+      transport.emit({
+        type: 'relay_inventory_device',
+        requestId: req1,
+        device: { id: 'host-b', name: 'Mac B', keyTag: 'tag-b', models: [{ providerId: 'p', modelId: 'm' }] },
+      });
+      transport.emit({ type: 'relay_inventory_complete', requestId: req1 });
+
+      // Transient viewer_disconnected moves online hosts to offlineDevices and keeps persisted cache intact.
+      transport.emit({ type: 'viewer_disconnected' });
+      expect(session.offlineDevices.value.map(device => device.id)).toEqual(['host-a', 'host-b']);
+      expect(cache.read(transport.scope)).toEqual([
+        { id: 'host-a', name: 'Mac A', keyTag: 'tag-a' },
+        { id: 'host-b', name: 'Mac B', keyTag: 'tag-b' },
+      ]);
+
+      // Reconnect where only host-a replies before the 8s inventory timeout fires.
+      await session.refresh();
+      const req2 = transport.sent.at(-1)?.requestId;
+      transport.emit({
+        type: 'relay_inventory_device',
+        requestId: req2,
+        device: { id: 'host-a', name: 'Mac A', keyTag: 'tag-a', models: [{ providerId: 'p', modelId: 'm' }] },
+      });
+      await vi.advanceTimersByTimeAsync(8000);
+
+      expect(session.devices.value.map(device => device.id)).toEqual(['host-a']);
+      expect(session.offlineDevices.value.map(device => device.id)).toEqual(['host-b']);
+      expect(cache.read(transport.scope)).toEqual([
+        { id: 'host-a', name: 'Mac A', keyTag: 'tag-a' },
+        { id: 'host-b', name: 'Mac B', keyTag: 'tag-b' },
+      ]);
+    } finally {
+      session.dispose();
+      chat.dispose();
+    }
+
+    // dispose() must preserve persisted cache for subsequent tabs/restarts.
+    expect(cache.read(transport.scope)).toEqual([
+      { id: 'host-a', name: 'Mac A', keyTag: 'tag-a' },
+      { id: 'host-b', name: 'Mac B', keyTag: 'tag-b' },
+    ]);
+  });
+
+  // Story: Viewer invalidation clears both in-memory offline devices and the persisted scope cache immediately
+  // Asked: 2026-12-18 · Source: Jonathon's mobile-relay / coding-manager epic directive (PR #4235 / MF-1 PR #4236)
+  // Catches: Invalidated viewer sessions retaining stale attested device credentials in localStorage
+  it('clears offlineDevices and persisted scope cache on viewer_invalidated', async () => {
+    const cache = new RemoteDeviceInventoryCache(storage);
+    const transport = new FixtureTransport();
+    const chat = new ChatController();
+    const session = new RemoteChatSession(chat, transport, () => {}, () => true);
+    session.mount();
+    try {
+      await session.refresh();
+      const req = transport.sent[0].requestId;
+      transport.emit({
+        type: 'relay_inventory_device',
+        requestId: req,
+        device: { id: 'host-a', name: 'Mac A', keyTag: 'tag-a', models: [] },
+      });
+      transport.emit({ type: 'relay_inventory_complete', requestId: req });
+      expect(cache.read(transport.scope)).toHaveLength(1);
+
+      transport.emit({ type: 'viewer_invalidated' });
+      expect(session.devices.value).toEqual([]);
+      expect(session.offlineDevices.value).toEqual([]);
+      expect(cache.read(transport.scope)).toEqual([]);
+    } finally {
+      session.dispose();
+      chat.dispose();
+    }
+  });
+
+  // Story: Switching account, workspace, or viewing device clears the prior scope's cache and never leaks it into the new scope
+  // Asked: 2026-12-18 · Source: Jonathon's mobile-relay / coding-manager epic directive (PR #4235 / MF-1 PR #4236)
+  // Catches: Persisted devices surviving a viewer scope switch or leaking into the new scope's relay_inventory.cached payload
+  it.each([{ accountId: 'account-b' }, { workspaceId: 'team-b' }, { deviceId: 'viewer-b' }])(
+    'clears prior scope cache on scope switch (%j) without leaking into the new scope', async (change) => {
+      const cache = new RemoteDeviceInventoryCache(storage);
+      const transport = new FixtureTransport();
+      const scopeA = { ...transport.scope };
+      const scopeB = { ...scopeA, ...change };
+      cache.write(scopeB, [{ id: 'host-b', name: 'Mac B', keyTag: 'tag-b' }]);
+
+      const chat = new ChatController();
+      const session = new RemoteChatSession(chat, transport, () => {}, () => true);
+      session.mount();
+      try {
+        await session.refresh();
+        const reqA = transport.sent[0].requestId;
+        transport.emit({
+          type: 'relay_inventory_device',
+          requestId: reqA,
+          device: { id: 'host-a', name: 'Mac A', keyTag: 'tag-a', models: [] },
+        });
+        transport.emit({ type: 'relay_inventory_complete', requestId: reqA });
+        expect(cache.read(scopeA)).toEqual([{ id: 'host-a', name: 'Mac A', keyTag: 'tag-a' }]);
+
+        transport.emit({ type: 'viewer_disconnected' });
+        transport.scope = scopeB;
+        await session.refresh();
+
+        expect(cache.read(scopeA)).toEqual([]);
+        expect(session.offlineDevices.value).toEqual([]);
+        expect(transport.sent.at(-1)).toMatchObject({
+          type: 'relay_inventory',
+          cached: [{ id: 'host-b', keyTag: 'tag-b' }],
+        });
+      } finally {
+        session.dispose();
+        chat.dispose();
+      }
+    });
 });
