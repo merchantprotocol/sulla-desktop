@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-/** Opt-in device projections for Cloud-readable data. Memory uses MemorySyncV1. */
+/** Opt-in device projections for Cloud-readable data. */
 import crypto from 'node:crypto';
 import { catalogProviderId } from '@pkg/agent/languagemodels/sharedModelCatalog';
 import { getDesktopDeviceId } from '../deviceIdentity';

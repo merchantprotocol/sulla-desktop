@@ -8,8 +8,8 @@ import { MEMORY_DOMAINS, type MemoryDomain } from './RecallTypes';
 
 /**
  * A domain whose best matches are recalled whole instead of as short excerpts. Skills are procedures: an excerpt of
- * a skill is not usable, so the top skills come back with their full body, the way v7 recall sent its top 4 learned
- * skills. Learned skill bodies (migration v7-subject-memory@4) are at most ~2,900 characters with their header.
+ * a skill is not usable, so the top 4 matched skills come back with their full body (capped at 3,500 characters per
+ * skill to cover typical skill bodies and headers).
  */
 export class RecallFullTextLane {
   static readonly SKILLS = new RecallFullTextLane('skills', 4, 3_500);

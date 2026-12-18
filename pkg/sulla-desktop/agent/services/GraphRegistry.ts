@@ -985,11 +985,11 @@ async function buildSubconsciousState(opts: {
   agentLabel?:           string;
   /**
    * Fully silent sub-agent: suppress ALL parent-channel thinking emissions.
-   * Post-turn V7 memory writers run fire-and-forget AFTER the primary loop
+   * Post-turn domain memory writers run fire-and-forget AFTER the primary loop
    * has already emitted graph_execution_complete — any thinking bubble they
    * push then arrives on a closed run and spins forever (the user has to hit
    * Stop to clear it). Silent writers narrate nothing to the UI; they just
-   * run and write V7 memory. Recall agents (which run BEFORE the reply and
+   * run and update domain memory. Recall agents (which run BEFORE the reply and
    * inform it) stay non-silent so their progress is still visible.
    */
   silent?:               boolean;

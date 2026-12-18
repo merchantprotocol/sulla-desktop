@@ -16,7 +16,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as subconscious from '../../../middleware/SubconsciousMiddleware';
 import { BaseNode } from '../../../nodes/BaseNode';
 import { toolRegistry } from '../../../tools/registry';
-import { MemorySyncV1 } from '../../../../main/cloud/memorySyncV1';
 import { MEMORY_CHAR_BUDGET, measureInjectedMemoryBlocks } from '../../../memory/MemoryBudget';
 
 import type { BaseThreadState, NodeResult } from '../../../nodes/Graph';
@@ -103,21 +102,6 @@ describe('tool catalog after observation memory removal', () => {
       expect(text.length).toBeGreaterThan(100);
       for (const tool of REMOVED_TOOLS) expect(text, tool).not.toContain(`"${ tool }"`);
     }
-  });
-});
-
-describe('cloud memory sync after observation memory removal', () => {
-  it('ignores pulled records and tombstones for both retained legacy tables', async() => {
-    // risk: a background sync path keeps writing or archiving rows in the removed systems
-    const sync = MemorySyncV1 as any;
-
-    await sync.apply({ table: 'observations', id: 'observations:old', generation: 1, value: { id: 'old' } });
-    await sync.apply({ table: 'identity_observations', id: 'identity_observations:old', generation: 1, value: { id: 'old' } });
-    await sync.tombstone('observations:old');
-    await sync.tombstone('identity_observations:old');
-
-    expect(f.db.observationStatements()).toEqual([]);
-    expect(f.db.statements).toEqual([]);
   });
 });
 
