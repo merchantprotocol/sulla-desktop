@@ -17,6 +17,7 @@ RUN pip install "mitmproxy==${MITMPROXY_VERSION}"
 COPY services/sulla-threat-proxy/addons /opt/sulla-threat-proxy/addons
 COPY services/sulla-threat-proxy/blocklist/urlhaus-default.txt /opt/sulla-threat-proxy/blocklist/urlhaus-default.txt
 COPY --chmod=0755 services/sulla-threat-proxy/entrypoint.sh /usr/local/bin/sulla-threat-proxy
+RUN chmod -R a+rX /opt/sulla-threat-proxy
 
 FROM base
 # Fixed UID: Desktop provisions the state directories on the data disk for it

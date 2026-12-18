@@ -57,7 +57,7 @@ import {
   type ProviderTransportContext,
 } from '../languagemodels/ProviderExecutionTransport';
 import { cliPinnedModelId } from '../languagemodels/ModelTierResolver';
-import { AntigravityProviderBridge } from '../languagemodels/AntigravityProviderBridge';
+import { AntigravityDirectAuthService } from '../languagemodels/AntigravityDirectAuthService';
 import { ANTIGRAVITY_CONTAINER_BIN, ANTIGRAVITY_CONTAINER_BIN_DIR, ANTIGRAVITY_CONTAINER_GEMINI_DIR } from '../languagemodels/antigravityCliConfig';
 import { ContainerLifecycleLostError, isContainerLifecycleLost } from '../languagemodels/cliFaultRecovery';
 import { providerSessionStore } from '../languagemodels/providerSessionStore';
@@ -1214,7 +1214,6 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
   readonly files: ContainerProviderFileTransport;
   private readonly processPids = new WeakMap<childProcess.ChildProcessWithoutNullStreams, string>();
   private readonly toolConfigs = new Map<string, Promise<{ ref: string; claudePath: string; codexOverrides: readonly string[]; mcpUrl: string }>>();
-  private readonly antigravityHomeConfigs = new Map<string, Promise<void>>();
 
   constructor(private readonly options: ContainerProviderTransportOptions) {
     this.files = options.files;
@@ -1237,15 +1236,9 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
 
     this.options.validateBridge?.(input, bridge);
 
-    let providerConfig = bridge.config;
+    const providerConfig = bridge.config;
     if (input.provider === 'antigravity') {
-      const capability = bridge.config.environment.SULLA_ANTIGRAVITY_CAPABILITY;
-      if (!capability) throw new Error('Antigravity container bridge is missing its opaque capability.');
-      await this.configureAntigravityHome(capability);
-      providerConfig = {
-        ...bridge.config,
-        environment: Object.freeze({}),
-      };
+      await this.configureAntigravityHome();
     }
 
     return {
@@ -1341,28 +1334,8 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
     }
   }
 
-  private configureAntigravityHome(capability: string): Promise<void> {
-    const existing = this.antigravityHomeConfigs.get(capability);
-    if (existing) return existing;
-    const payload = AntigravityProviderBridge.buildContainerTokenPayload(capability);
-    const write = guestExec(
-      [
-        'docker', 'exec', '--interactive', this.options.containerName, '/bin/sh', '-c',
-        `set -eu; umask 077; dir="${ ANTIGRAVITY_CONTAINER_GEMINI_DIR }/antigravity-cli"; mkdir -p "$dir"; tmp="$dir/.antigravity-oauth-token.$$.tmp"; trap 'rm -f "$tmp"' EXIT; base64 -d > "$tmp"; chmod 0600 "$tmp"; mv "$tmp" "$dir/antigravity-oauth-token"; trap - EXIT`,
-      ],
-      Buffer.from(payload, 'utf8').toString('base64'),
-    ).then(() => {
-      for (const key of this.antigravityHomeConfigs.keys()) {
-        if (key !== capability) this.antigravityHomeConfigs.delete(key);
-      }
-    });
-    this.antigravityHomeConfigs.set(capability, write);
-    write.catch(() => {
-      if (this.antigravityHomeConfigs.get(capability) === write) {
-        this.antigravityHomeConfigs.delete(capability);
-      }
-    });
-    return write;
+  private async configureAntigravityHome(): Promise<void> {
+    await new AntigravityDirectAuthService().syncContainerHome(this.options.containerName);
   }
 
   private async configureCodexHome(): Promise<void> {
@@ -1952,15 +1925,11 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     const createBridge = (provider: ProviderName, _pinnedModel: string | undefined): Promise<ProviderCliBridgeLease> => {
       return (async() => {
         if (provider === 'antigravity') {
-          const [{ antigravityProfileAccountId }, bridge] = await Promise.all([
-            import('../languagemodels/antigravityProfile'),
-            new AntigravityProviderBridge().create({
-              advertisedHost:   mcpUrl.hostname,
-              advertisedOrigin: port => `http://${ HOST_RELAY_NAME }:${ HOST_RELAY_PORT }/_sulla/${ port }`,
-              signal:           lifecycleAbort.signal,
-              logTiming:        message => perf.info(message),
-            }),
-          ]);
+          const { antigravityProfileAccountId } = await import('../languagemodels/antigravityProfile');
+          const bridge = new AntigravityDirectAuthService().createLease({
+            antigravityHome: dirs.antigravityHome,
+            signal:          lifecycleAbort.signal,
+          });
           const account = await antigravityProfileAccountId();
           providerBridgeAuth.set(bridge.config.opaqueConfigRef, { integration: 'antigravity', account, mode: 'oauth' });
           providerBridgeRefs.add(bridge.config.opaqueConfigRef);
