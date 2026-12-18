@@ -18,6 +18,7 @@ import { twilioToolManifests } from '../../../tools/twilio/manifests';
 import { TwilioWorker } from '../../../tools/twilio/TwilioWorker';
 import { toolDecisionPort } from '../../../tools/toolDecisionPort';
 import { LocalVaultBrokerClient, VaultBrokerError } from '../../../../vault-broker';
+import { TwilioCredentialFormat } from '../../../../../../services/sulla-vault/src/localAuthority/TwilioCredentialFormat.js';
 
 import type {
   BrokerExecuteRequest,
@@ -367,6 +368,41 @@ describe('TwilioClient multi-account routing, sender defaults, and confirm safet
       });
   });
 
+  // Story: TwilioClient.list_alerts accepts only canonical 0/1 alert log levels and rejects blank, non-integer, boolean, or null values with 400
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Epic D, Criterion 5, Opus cleanup)
+  // Catches: Number('') / Number(' ') / Number(null) / Number(true) silently coercing invalid log inputs into 0 or 1 instead of failing 400
+  it('strictly validates list_alerts log level without coercing blank, null, boolean, or non-binary values', async() => {
+    const validCases: Array<{ input: unknown; expected: string }> = [
+      { input: 0, expected: '0' },
+      { input: 1, expected: '1' },
+      { input: '0', expected: '0' },
+      { input: '1', expected: '1' },
+      { input: ' 1 ', expected: '1' },
+    ];
+
+    const validFixture = createClientFixture();
+    for (const { input, expected } of validCases) {
+      await validFixture.client.named('list_alerts', { log: input }, validFixture.caller);
+      const sentUrl = new URL(validFixture.requests[validFixture.requests.length - 1].url);
+      expect(sentUrl.searchParams.get('Log'), `log=${ JSON.stringify(input) }`).toBe(expected);
+    }
+    expect(validFixture.requests).toHaveLength(validCases.length);
+
+    const invalidFixture = createClientFixture();
+    const invalidInputs: unknown[] = ['', ' ', 'abc', 2, -1, 1.5, true, false, null, Number.NaN];
+    for (const badLog of invalidInputs) {
+      let caught: unknown;
+      try {
+        await invalidFixture.client.named('list_alerts', { log: badLog }, invalidFixture.caller);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught, `log=${ String(badLog) }`).toBeInstanceOf(TwilioError);
+      expect(caught, `log=${ String(badLog) }`).toMatchObject({ status: 400 });
+    }
+    expect(invalidFixture.requests).toHaveLength(0);
+  });
+
   // Story: get_config returns only non-secret Twilio account metadata and strips any secret-like properties
   // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criterion 2)
   // Catches: exposing api_key_secret or auth_token through get_config output
@@ -542,6 +578,47 @@ describe('TwilioWorker dispatch and TwilioError redaction', () => {
     expect(TwilioError.fromFailure(new VaultBrokerError('twilio_write_outcome_unknown', 'write unknown', 502))).toMatchObject({ status: 502 });
     expect(TwilioError.fromFailure(new VaultBrokerError('invalid_operation', `bad ${ fakeKeySid }`, 400)).message).not.toContain(fakeKeySid);
   });
+
+  // Story: TwilioError preserves distinct HTTP statuses for Vault authorization denials (403) and upstream timeouts (504) vs unavailability (502) while sanitizing messages
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Epic D, Criteria 2, 6, Opus cleanup)
+  // Catches: collapsing invalid_caller_identity/destination_denied into 503 or collapsing upstream_timeout into 502, or leaking SK key SIDs in mapped 403 messages
+  it('maps invalid_caller_identity and destination_denied to sanitized 403 and upstream_timeout to 504 distinct from 502 upstream_unavailable', () => {
+    const fakeKeySid = `${ 'SK' }${ 'cd'.repeat(16) }`;
+
+    const callerDenied = TwilioError.fromFailure(
+      new VaultBrokerError('invalid_caller_identity', `Denied caller ${ fakeKeySid }\r\nscope mismatch`, 403),
+    );
+    expect(callerDenied).toBeInstanceOf(TwilioError);
+    expect(callerDenied.status).toBe(403);
+    expect(callerDenied.message).toContain('[REDACTED]');
+    expect(callerDenied.message).not.toContain(fakeKeySid);
+    expect(callerDenied.message).not.toMatch(/[\r\n]/);
+
+    const callerDeniedBlank = TwilioError.fromFailure(new VaultBrokerError('invalid_caller_identity', '   ', 403));
+    expect(callerDeniedBlank.status).toBe(403);
+    expect(callerDeniedBlank.message.length).toBeGreaterThan(0);
+
+    const destDenied = TwilioError.fromFailure(
+      new VaultBrokerError('destination_denied', `Blocked host with ${ fakeKeySid }\nretry`, 403),
+    );
+    expect(destDenied).toBeInstanceOf(TwilioError);
+    expect(destDenied.status).toBe(403);
+    expect(destDenied.message).toContain('[REDACTED]');
+    expect(destDenied.message).not.toContain(fakeKeySid);
+    expect(destDenied.message).not.toMatch(/[\r\n]/);
+
+    const destDeniedBlank = TwilioError.fromFailure(new VaultBrokerError('destination_denied', '', 403));
+    expect(destDeniedBlank.status).toBe(403);
+    expect(destDeniedBlank.message.length).toBeGreaterThan(0);
+
+    const timeoutErr = TwilioError.fromFailure(new VaultBrokerError('upstream_timeout', 'Deadline expired', 504));
+    const unavailableErr = TwilioError.fromFailure(new VaultBrokerError('upstream_unavailable', 'No response', 502));
+    expect(timeoutErr).toBeInstanceOf(TwilioError);
+    expect(timeoutErr.status).toBe(504);
+    expect(unavailableErr).toBeInstanceOf(TwilioError);
+    expect(unavailableErr.status).toBe(502);
+    expect(timeoutErr.status).not.toBe(unavailableErr.status);
+  });
 });
 
 describe('Twilio Integrations Settings catalog and integration.yaml manifest', () => {
@@ -581,6 +658,41 @@ describe('Twilio Integrations Settings catalog and integration.yaml manifest', (
     expect(e164Pattern.test('+15551234567')).toBe(true);
     expect(e164Pattern.test('15551234567')).toBe(false);
     expect(e164Pattern.test('+05551234567')).toBe(false);
+  });
+
+  // Story: Integrations Settings default_from_number E.164 validation matches Vault's 7-15 digit E.164 rule so saved values never fail Vault import
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Epic D, Criterion 7, Opus cleanup)
+  // Catches: settings form accepting short <7-digit numbers like +123456 that Vault's TwilioCredentialFormat rejects on import
+  it('keeps catalog default_from_number E.164 pattern in parity with Vault TwilioCredentialFormat 7-15 digit rule', () => {
+    const twilio = nativeSlackIntegration.twilio;
+    const rawPattern = twilio.properties?.find(field => field.key === 'default_from_number')?.validation?.pattern;
+    expect(rawPattern).toBe('^\\+[1-9][0-9]{6,14}$');
+
+    const catalogRegex = new RegExp(rawPattern!);
+    const vaultFormat = new TwilioCredentialFormat();
+
+    const validNumbers = [
+      '+1234567',          // 7 digits (min E.164 boundary)
+      '+15551110001',      // 11 digits (synthetic US number)
+      '+155512345678901',  // 15 digits (max E.164 boundary)
+    ];
+    for (const num of validNumbers) {
+      expect(catalogRegex.test(num), `catalog accepts ${ num }`).toBe(true);
+      expect(vaultFormat.isPhoneNumber(num), `vault accepts ${ num }`).toBe(true);
+    }
+
+    const invalidNumbers = [
+      '+123456',            // 6 digits (too short)
+      '+12',                // 2 digits (too short)
+      '+1555123456789012',  // 16 digits (too long)
+      '15551110001',        // missing +
+      '+05551110001',       // leading zero
+      '+1555abc0001',       // non-digit characters
+    ];
+    for (const num of invalidNumbers) {
+      expect(catalogRegex.test(num), `catalog rejects ${ num }`).toBe(false);
+      expect(vaultFormat.isPhoneNumber(num), `vault rejects ${ num }`).toBe(false);
+    }
   });
 
   // Story: resources/integrations/twilio/integration.yaml and twilio.svg provide a valid bundled integration manifest matching the settings catalog
