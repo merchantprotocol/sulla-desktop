@@ -74,7 +74,7 @@ export class DecisionRoutePresenter {
     const expired = this.actionability.isExpired(record, now);
     const route = record.route;
     const holder = route?.chain[route.holderIndex];
-    const turn: DecisionRouteTurn = !live ? 'settled' : this.actionability.isHumanActionable(record, now) ? 'yours' : 'with-agent';
+    const turn: DecisionRouteTurn = !live ? 'settled' : this.actionability.isHeldByAgent(record, now) ? 'with-agent' : 'yours';
     const deadlineAt = route?.holderDeadline ?? (this.actionability.hasExpiry(record) ? record.expiresAt : undefined);
     const deadline = deadlineAt === undefined ? '' : this.formatTime(deadlineAt);
     const showExpiryLabel = this.actionability.shouldShowExpiryLabel(record, now);
