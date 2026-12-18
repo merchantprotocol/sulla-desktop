@@ -39,4 +39,28 @@ describe('memory writer transcript', () => {
     expect(out).toContain('[called tool episodic_search');
     expect(out).toContain('[tool result] found it');
   });
+
+  // Story: Post-turn domain writers ignore auto-injected <file_memory_index> blocks so MEMORY.md pointers are never re-recorded as new conversation observations
+  // Asked: 2026-12-17 · Source: Epic A Feature Brief & ACCEPTANCE.md (AC4)
+  // Catches: <file_memory_index> leaking into writer transcripts and causing feedback-loop observations
+  it('excludes injected <file_memory_index> blocks while keeping surrounding conversation text', () => {
+    const out = build([
+      {
+        role: 'user',
+        content: [
+          'Check the deploy checklist.',
+          '<file_memory_index>',
+          'Source: /mnt/sulla-files/Memory/MEMORY.md',
+          '- [Memory/sulla/deploy.md](Memory/sulla/deploy.md) — synthetic deploy pointer',
+          '</file_memory_index>',
+        ].join('\n'),
+      },
+      { role: 'assistant', content: 'Checked the deploy checklist.' },
+    ]);
+
+    expect(out).toContain('User: Check the deploy checklist.');
+    expect(out).toContain('Assistant: Checked the deploy checklist.');
+    expect(out).not.toContain('file_memory_index');
+    expect(out).not.toContain('synthetic deploy pointer');
+  });
 });
