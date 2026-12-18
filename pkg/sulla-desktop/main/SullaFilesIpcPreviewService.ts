@@ -2,9 +2,9 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import path from 'node:path';
 import type { Protocol } from 'electron';
 import { FilesListingPager } from '../agent/files/FilesListingPager';
+import { FilesPreviewFolderIndexCache, type FilesPreviewFolderEntry, type FilesPreviewFolderRow } from './FilesPreviewFolderIndexCache';
 import { FilesPreviewMimeMap } from './FilesPreviewMimeMap';
 import { FilesPreviewPathGuard } from './FilesPreviewPathGuard';
 import { FilesPreviewTokenRegistry } from './FilesPreviewTokenRegistry';
@@ -28,6 +28,7 @@ export class SullaFilesIpcPreviewService {
     private readonly mime = new FilesPreviewMimeMap(),
     private readonly shim = new FilesAppClientShim(),
     private readonly sessionLookup?:FilesAppPreviewSessionLookup,
+    private readonly folderCache = new FilesPreviewFolderIndexCache(),
   ) {}
 
   register(ipc:SullaFilesIpcRegistrar):void {
@@ -39,17 +40,26 @@ export class SullaFilesIpcPreviewService {
       const file = input.fileId ? await this.api.json(`/v1/files/${ encodeURIComponent(input.fileId) }`) : undefined;
       const filePath = String(file?.path ?? input.path ?? '');
       if (!/\.html?$/i.test(filePath) || this.paths.resolve('', filePath) !== filePath) throw new Error('Choose an HTML file in this collection');
-      const parent = path.posix.dirname(filePath) === '.' ? '' : path.posix.dirname(filePath);
-      const match = await this.findFile(input.collectionId, parent, filePath);
+      const rootFolder = FilesPreviewFolderIndexCache.parentFolder(filePath);
+      this.folderCache.invalidateSubtree(input.collectionId, rootFolder);
+      const rootCacheEpoch = this.folderCache.currentEpoch(input.collectionId, rootFolder);
+      const match = await this.findFile(input.collectionId, rootFolder, filePath);
       if (!match || (input.fileId && String(match.id) !== input.fileId)) throw new Error('Choose an HTML file in this collection');
       if (!file) await this.api.json(`/v1/files/${ encodeURIComponent(String(match.id)) }`);
-      const rootFolder = path.posix.dirname(filePath) === '.' ? '' : path.posix.dirname(filePath);
       const rootDocument = rootFolder ? filePath.slice(rootFolder.length + 1) : filePath;
-      const token = this.tokens.issue(input.collectionId, rootFolder, rootDocument);
+      const token = this.tokens.issue(input.collectionId, rootFolder, rootDocument, false, {
+        rootFileId:     String(match.id),
+        rootCacheEpoch,
+      });
       return { token, url:`sulla-files-preview://${ token }/${ rootDocument.split('/').map(encodeURIComponent).join('/') }` };
     });
     ipc.handle('files:preview:revoke', (event, input:{token:string}) => {
       this.assertApp(event.senderFrame?.url);
+      const binding = this.tokens.peek(input.token);
+      if (binding) {
+        const documentPath = binding.rootFolder ? `${ binding.rootFolder }/${ binding.rootDocument }` : binding.rootDocument;
+        this.folderCache.invalidateFolder(binding.collectionId, FilesPreviewFolderIndexCache.parentFolder(documentPath));
+      }
       this.tokens.revoke(input.token);
     });
   }
@@ -68,12 +78,17 @@ export class SullaFilesIpcPreviewService {
     if (!senderUrl || new URL(senderUrl).protocol !== 'app:') throw new Error('HTML preview URLs are only available to the Sulla application');
   }
 
-  private async findFile(collectionId:string, folder:string, targetPath:string):Promise<any | undefined> {
-    for await (const page of FilesListingPager.pages<any>(url => this.api.listingRequest(url), '/v1/files', { collectionId, path:folder, trash:'false' })) {
-      const match = page.find(candidate => String(candidate.path) === targetPath);
-      if (match) return match;
-    }
-    return undefined;
+  private findFile(collectionId:string, folder:string, targetPath:string):Promise<FilesPreviewFolderEntry | undefined> {
+    return this.folderCache.lookup(
+      collectionId,
+      folder,
+      targetPath,
+      () => FilesListingPager.pages<FilesPreviewFolderRow>(
+        url => this.api.listingRequest(url),
+        '/v1/files',
+        { collectionId, path: folder, trash: 'false', children: 'true' },
+      ),
+    );
   }
 
   private buildPreviewCsp(token:string):string {
@@ -98,15 +113,53 @@ export class SullaFilesIpcPreviewService {
     if (binding.filesApp && /\.html?$/i.test(targetPath) && targetPath !== documentPath) {
       return new Response(null, { status:403, headers:noStore });
     }
-    const folder = path.posix.dirname(targetPath) === '.' ? '' : path.posix.dirname(targetPath);
-    let file:any;
-    try {
-      file = await this.findFile(binding.collectionId, folder, targetPath);
-    } catch { return new Response(null, { status:404, headers:noStore }) }
-    if (!file?.id) return new Response(null, { status:404, headers:noStore });
+    const folder = FilesPreviewFolderIndexCache.parentFolder(targetPath);
+    const isExplicitReload = parsedUrl.searchParams.has('_r');
+    if (isExplicitReload) {
+      if (targetPath === documentPath) {
+        this.folderCache.invalidateSubtree(binding.collectionId, binding.rootFolder || folder);
+        this.tokens.clearRootFastPath(token);
+      } else {
+        this.folderCache.invalidateFolder(binding.collectionId, folder);
+      }
+    }
+    const canUseRootFastPath = !isExplicitReload
+      && targetPath === documentPath
+      && Boolean(binding.rootFileId)
+      && typeof binding.rootFileIdExpiresAt === 'number'
+      && typeof binding.rootCacheEpoch === 'number'
+      && this.tokens.currentTime() < binding.rootFileIdExpiresAt
+      && binding.rootCacheEpoch === this.folderCache.currentEpoch(binding.collectionId, folder);
+
+    let upstream:Response | undefined;
+    if (canUseRootFastPath && binding.rootFileId) {
+      const fastUpstream = await this.api.client.stream(`/v1/files/${ encodeURIComponent(binding.rootFileId) }/preview`);
+      if (fastUpstream.ok) {
+        upstream = fastUpstream;
+      } else {
+        await fastUpstream.body?.cancel();
+        this.tokens.clearRootFastPath(token);
+        this.folderCache.invalidateFolder(binding.collectionId, folder);
+      }
+    }
+
+    if (!upstream) {
+      let file:FilesPreviewFolderEntry | undefined;
+      try {
+        file = await this.findFile(binding.collectionId, folder, targetPath);
+      } catch { return new Response(null, { status:404, headers:noStore }) }
+      if (!file?.id) return new Response(null, { status:404, headers:noStore });
+      upstream = await this.api.client.stream(`/v1/files/${ encodeURIComponent(String(file.id)) }/preview`);
+      if (!upstream.ok) {
+        await upstream.body?.cancel();
+        if (upstream.status === 404) {
+          this.folderCache.invalidateFolder(binding.collectionId, folder);
+        }
+        return new Response(null, { status:404, headers:noStore });
+      }
+    }
+
     const result = this.mime.get(targetPath);
-    const upstream = await this.api.client.stream(`/v1/files/${ encodeURIComponent(String(file.id)) }/preview`);
-    if (!upstream.ok) { await upstream.body?.cancel(); return new Response(null, { status:404, headers:noStore }) }
     const headers = new Headers(noStore);
     headers.set('content-type', result.mime);
     if (!binding.filesApp) headers.set('access-control-allow-origin', '*');

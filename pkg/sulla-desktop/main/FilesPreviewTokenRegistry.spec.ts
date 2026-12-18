@@ -19,4 +19,33 @@ describe('FilesPreviewTokenRegistry', () => {
     registry.revoke(revoked);
     expect(registry.resolve(revoked)).toBeUndefined();
   });
+
+  // Story: Preview tokens carry a short-TTL verified rootFileId + cache epoch fast-path that can be inspected or cleared on reload/404
+  // Asked: 2026-12-18 · Source: FAST-DOCUMENT-NAVIGATION-BRIEF.md / ACCEPTANCE-fast-document-navigation.md (N6, N7)
+  // Catches: missing rootFileId/epoch metadata on issued tokens or clearRootFastPath failing to strip stale fast-path bindings
+  it('stores short-TTL rootFileId fast-path metadata and clears it cleanly without revoking the token', () => {
+    let now = 5_000;
+    const registry = new FilesPreviewTokenRegistry(() => now, 60_000, 10_000);
+    const token = registry.issue('col-1', 'dash', 'index.html', false, {
+      rootFileId:     'file-root',
+      rootCacheEpoch: 3,
+    });
+
+    expect(registry.currentTime()).toBe(5_000);
+    expect(registry.peek(token)).toMatchObject({
+      collectionId:        'col-1',
+      rootFolder:          'dash',
+      rootDocument:        'index.html',
+      rootFileId:          'file-root',
+      rootCacheEpoch:      3,
+      rootFileIdExpiresAt: 15_000,
+    });
+
+    registry.clearRootFastPath(token);
+    const afterClear = registry.resolve(token);
+    expect(afterClear).toBeDefined();
+    expect(afterClear?.rootFileId).toBeUndefined();
+    expect(afterClear?.rootCacheEpoch).toBeUndefined();
+    expect(afterClear?.rootFileIdExpiresAt).toBeUndefined();
+  });
 });

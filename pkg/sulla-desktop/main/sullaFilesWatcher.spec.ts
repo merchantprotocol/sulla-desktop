@@ -89,4 +89,42 @@ describe('SullaFilesWatcher unlock generation', () => {
     (watcher as any).stopped = true;
     expect(() => (watcher as any).assertUnlockGeneration(3)).toThrow('Files is shutting down');
   });
+
+  // Story: IPC callers using ensureUnlockedForRequest() transparently await a superseding boot unlock while unlockService()'s ensureUnlocked() still rejects and lock/shutdown still fail closed
+  // Asked: 2026-12-18 · Source: FAST-DOCUMENT-NAVIGATION-BRIEF.md / ACCEPTANCE-fast-document-navigation.md (N11)
+  // Catches: IPC document reads failing on boot unlock supersession, looping forever when locked/stopped, or breaking ensureUnlocked() rejection semantics
+  it('ensureUnlockedForRequest awaits superseding unlock generations, fails closed on lock/shutdown, and caps hops', async() => {
+    const watcher = Object.create(SullaFilesWatcher.prototype) as SullaFilesWatcher;
+    (watcher as any).stopped = false;
+    (watcher as any).unlockPermitted = true;
+
+    let attempts = 0;
+    (watcher as any).ensureUnlocked = vi.fn(async() => {
+      attempts += 1;
+      if (attempts <= 2) throw new Error('Files unlock was superseded');
+    });
+
+    await expect((watcher as any).ensureUnlockedForRequest()).resolves.toBeUndefined();
+    expect(attempts).toBe(3);
+
+    // Fails closed immediately when app is locked (unlockPermitted = false).
+    (watcher as any).unlockPermitted = false;
+    (watcher as any).ensureUnlocked = vi.fn().mockRejectedValue(new Error('Files unlock was superseded'));
+    await expect((watcher as any).ensureUnlockedForRequest()).rejects.toThrow('Files unlock was superseded');
+    expect((watcher as any).ensureUnlocked).toHaveBeenCalledTimes(1);
+
+    // Fails closed immediately when shutting down (stopped = true).
+    (watcher as any).unlockPermitted = true;
+    (watcher as any).stopped = true;
+    (watcher as any).ensureUnlocked = vi.fn().mockRejectedValue(new Error('Files unlock was superseded'));
+    await expect((watcher as any).ensureUnlockedForRequest()).rejects.toThrow('Files unlock was superseded');
+    expect((watcher as any).ensureUnlocked).toHaveBeenCalledTimes(1);
+
+    // Bounded supersession hops prevent an infinite retry loop.
+    (watcher as any).stopped = false;
+    (watcher as any).unlockPermitted = true;
+    (watcher as any).ensureUnlocked = vi.fn().mockRejectedValue(new Error('Files unlock was superseded'));
+    await expect((watcher as any).ensureUnlockedForRequest()).rejects.toThrow('Files unlock was superseded');
+    expect((watcher as any).ensureUnlocked).toHaveBeenCalledTimes(9);
+  });
 });

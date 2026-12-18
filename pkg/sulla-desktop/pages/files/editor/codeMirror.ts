@@ -5,7 +5,7 @@
 
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
-import { EditorState, type Extension } from '@codemirror/state';
+import { type Compartment, EditorState, type Extension } from '@codemirror/state';
 import { drawSelection, EditorView, highlightActiveLine, keymap } from '@codemirror/view';
 import { yCollab, yUndoManagerKeymap } from 'y-codemirror.next';
 import type * as Y from 'yjs';
@@ -13,7 +13,8 @@ import type * as Y from 'yjs';
 /** Live editing binds CodeMirror to the Automerge-backed Y.Text; undo then covers only this user's edits. */
 export interface EditorCollaboration { ytext:Y.Text; undoManager:Y.UndoManager }
 
-export function createEditor(parent:HTMLElement, content:string, readOnly:boolean, markdownMode:boolean, onChange:(content:string) => void, extra:Extension[] = [], collab?:EditorCollaboration|null):EditorView {
+export function createEditor(parent:HTMLElement, content:string, readOnly:boolean, markdownMode:boolean, onChange:(content:string) => void, extra:Extension[] = [], collab?:EditorCollaboration|null, readOnlyCompartment?:Compartment):EditorView {
+  const readOnlyConfig:Extension = [EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)];
   return new EditorView({
     parent,
     state: EditorState.create({
@@ -21,7 +22,7 @@ export function createEditor(parent:HTMLElement, content:string, readOnly:boolea
       extensions: [
         collab ? yCollab(collab.ytext, null, { undoManager: collab.undoManager }) : history(), drawSelection(), highlightActiveLine(),
         keymap.of([...(collab ? yUndoManagerKeymap : []), ...defaultKeymap, ...(collab ? [] : historyKeymap), indentWithTab]),
-        EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly),
+        readOnlyCompartment ? readOnlyCompartment.of(readOnlyConfig) : readOnlyConfig,
         markdownMode ? [markdown({ base: markdownLanguage }), EditorView.lineWrapping] : [], ...extra,
         EditorView.updateListener.of(update => { if (update.docChanged) onChange(update.state.doc.toString()) }),
         EditorView.theme({

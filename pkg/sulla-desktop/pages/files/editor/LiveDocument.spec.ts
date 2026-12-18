@@ -7,7 +7,7 @@
 // Closing that editor (switching tabs) must keep them in the recovery store so the next editor for
 // the same file resumes the same history; a cleanly synced close must not leave stale history.
 import * as A from '@automerge/automerge';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { LiveDocument } from './liveDocument';
 import { LiveDocumentRecoveryStore } from './LiveDocumentRecoveryStore';
@@ -77,5 +77,71 @@ describe('LiveDocument recovery', () => {
 
     expect(store.has('file-1')).toBe(false);
     expect(peer.doc.text).toBe('hello synced');
+  });
+
+  // Story: Closing a LiveDocument during a hanging openLive() or initial sync cancels its 5s ready deadline, skips pump(), deduplicates close(), and closes any late-arriving connection
+  // Asked: 2026-12-18 · Source: FAST-DOCUMENT-NAVIGATION-BRIEF.md / ACCEPTANCE-fast-document-navigation.md (N4, N8)
+  // Catches: rapid navigation leaking 5s readyDeadline timers, stalling close() on uninitialized pump(), or leaving an orphaned late-resolved live connection open
+  it('cancels ready deadline immediately, skips pump when uninitialized, deduplicates close(), and closes late openLive connections', async() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      let resolveOpen!: (conn: FilesLiveConnection) => void;
+      const openPromise = new Promise<FilesLiveConnection>(resolve => { resolveOpen = resolve });
+      const lateClose = vi.fn(async() => undefined);
+      const syncSpy = vi.fn(async() => ({ message: null }));
+
+      const source = {
+        openLive: vi.fn(() => openPromise),
+      } as unknown as FilesDataSource;
+
+      const statuses: string[] = [];
+      const store = new LiveDocumentRecoveryStore();
+      const doc = new LiveDocument(source, 'file-hang', () => undefined, s => statuses.push(s), () => undefined, store);
+
+      const startPromise = doc.start();
+      expect(doc.isInitialized).toBe(false);
+      expect(doc.isClosed).toBe(false);
+
+      // Call close() twice concurrently while openLive() is still hanging (performClose runs only once and does not stall).
+      const performCloseSpy = vi.spyOn(doc as any, 'performClose');
+      await Promise.all([doc.close(), doc.close()]);
+      expect(performCloseSpy).toHaveBeenCalledTimes(1);
+
+      expect(doc.isClosed).toBe(true);
+      expect(syncSpy).not.toHaveBeenCalled();
+      expect(store.has('file-hang')).toBe(false);
+
+      // Late openLive() resolution must immediately close the orphaned connection without pumping, letting start() exit cleanly.
+      resolveOpen({
+        join:  { peerId: 'peer-late', editable: true, versionId: 'v1', lineage: '' },
+        close: lateClose,
+        sync:  syncSpy,
+      });
+      await startPromise;
+
+      expect(lateClose).toHaveBeenCalledTimes(1);
+      expect(syncSpy).not.toHaveBeenCalled();
+
+      // Closing while waiting on the 5s initial-sync readyDeadline cancels the deadline immediately and resolves start() without rejecting.
+      const peer2 = {
+        openLive: vi.fn(async() => ({
+          join:  { peerId: 'peer-2', editable: true, versionId: 'v1', lineage: '' },
+          close: vi.fn(async() => undefined),
+          sync:  vi.fn(async() => ({ message: null })),
+        })),
+      } as unknown as FilesDataSource;
+      const doc2 = new LiveDocument(peer2, 'file-deadline', () => undefined, () => undefined, () => undefined, store);
+      const start2 = doc2.start();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await doc2.close();
+      await expect(start2).resolves.toBeUndefined();
+      // Advancing past 5s readyDeadline must not trigger any timeout error or reconnect timer.
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(peer2.openLive).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

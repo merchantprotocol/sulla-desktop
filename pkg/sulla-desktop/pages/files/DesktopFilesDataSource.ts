@@ -289,9 +289,9 @@ export class DesktopFilesDataSource extends DesktopFilesIpcCommands implements F
   }
 
   /**
-   * Resolves one document for the editor. `load()` only lists the collection root, so a nested file is
-   * found by id through metadata first; only when that misses is its parent folder loaded (scoping the
-   * data source to the file's folder) and searched by path, following every page.
+   * Resolves one document for the editor without mutating folder-listing state. Looks up by id
+   * through metadata first; when resolving by path, pages the parent folder locally and returns
+   * immediately on the first non-deleted exact path match.
    */
   async resolveFile(ref:{ fileId?:string; path?:string }, known:FilesItem[] = []):Promise<FilesItem|null> {
     const live = (file:FilesItem|undefined):FilesItem|null => file && !file.deletedAt ? file : null;
@@ -302,11 +302,24 @@ export class DesktopFilesDataSource extends DesktopFilesIpcCommands implements F
       if (byId) return byId;
     }
     if (!ref.path) return null;
+    const collectionId = this.collectionId;
     const slash = ref.path.lastIndexOf('/');
     const parent = slash < 0 ? '' : ref.path.slice(0, slash);
-    const samePath = (file:FilesItem) => file.path === ref.path && !file.deletedAt;
-    const firstPage = (await this.loadFolder(parent)).find(samePath);
-    return firstPage ?? (await this.listFolderChildren(parent)).find(samePath) ?? null;
+    let cursor:string|undefined;
+    for (;;) {
+      const page = await this.ipc.invoke('sulla-files:list-page', {
+        collectionId,
+        path: parent,
+        children: true,
+        ...(cursor ? { cursor } : {}),
+      }) as { files:FilesApiFile[]; nextCursor:string|null; hasMore:boolean };
+      for (const record of page.files) {
+        const candidate = filesItem(record);
+        if (candidate.path === ref.path && !candidate.deletedAt) return candidate;
+      }
+      if (!page.hasMore || !page.nextCursor || page.nextCursor === cursor) return null;
+      cursor = page.nextCursor;
+    }
   }
 
   listFolderChildren(path:string):Promise<FilesItem[]> { return this.pageAll({ path, children:true }) }

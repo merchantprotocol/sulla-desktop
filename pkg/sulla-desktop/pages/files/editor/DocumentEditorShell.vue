@@ -30,8 +30,20 @@
       <div ref="moreMenu" class="more-wrap"><button class="icon-button" type="button" title="More" :aria-expanded="moreOpen" @click="moreOpen=!moreOpen" v-html="icons.more" /><div v-if="moreOpen" class="more-menu"><button type="button" @click="moreOpen=false;toggleDrawer('links')">Links</button></div></div>
     </header>
 
-    <div v-if="loading" class="editor-state">Loading document…</div>
-    <div v-else-if="loadError" class="editor-state error">{{ loadError }} <button type="button" @click="load()">Retry</button></div>
+    <div v-if="loading" class="editor-state editor-loading" role="status" aria-live="polite">
+      <div class="editor-loading-card">
+        <span class="editor-loading-label">Loading document…</span>
+        <div class="editor-loading-track" aria-hidden="true">
+          <div class="editor-loading-bar" />
+        </div>
+      </div>
+    </div>
+    <div v-else-if="loadError" class="editor-state error" role="alert">
+      <div class="editor-error-card">
+        <p class="editor-error-message">{{ loadError }}</p>
+        <button type="button" class="editor-refresh-btn" @click="load()">Refresh</button>
+      </div>
+    </div>
     <template v-else>
       <main :class="editorType.id==='html'?'html-sheet':'paper-sheet'" :style="editorType.id==='html'?undefined:{maxWidth:`${pageWidth}px`}">
         <template v-if="editorType.id!=='html'">
@@ -57,7 +69,7 @@
           @revoke="revokeFilesApp"
           @stop-chat="stopFilesAppChat"
         />
-        <component :is="editorType.component" ref="area" v-model="content" :read-only="readOnly" :live="liveBinding" :file-name="fileName" :file-path="props.item.path" :save-state="saveState" :saved-source="editorType.id==='html'?savedContent:undefined" :preview-url="editorType.id==='html'?effectiveHtmlPreviewUrl:undefined" :reload-key="editorType.id==='html'?htmlReloadSeq:undefined" :sandbox-flags="editorType.id==='html'?htmlSandboxFlags:undefined" :on-frame-render="editorType.id==='html'?handleHtmlFrameRender:undefined" :peers="htmlPeers" :on-back="htmlBack" :on-rename="renameHtml" :on-history="htmlHistory" :on-share="openShare" :on-save="saveNow" :on-create-bookmark="createFileBookmark" :on-navigate="requestFileNavigation" :on-open-external="openExternal" :can-back="props.canBack" :can-forward="props.canForward" :on-navigate-history="navigateHistory" @update:model-value="queueSave" @insert-menu="openInsertMenu">
+        <component :is="editorType.component" ref="area" v-model="content" :read-only="readOnly" :live="liveBinding" :file-name="fileName" :file-path="props.item.path" :save-state="saveState" :saved-source="editorType.id==='html'?savedContent:undefined" :preview-url="editorType.id==='html'?effectiveHtmlPreviewUrl:undefined" :reload-key="editorType.id==='html'?htmlReloadSeq:undefined" :sandbox-flags="editorType.id==='html'?htmlSandboxFlags:undefined" :on-frame-render="editorType.id==='html'?handleHtmlFrameRender:undefined" :on-request-edit="editorType.id==='html'?requestHtmlSource:undefined" :on-request-source="editorType.id==='html'?requestHtmlSource:undefined" :source-loaded="editorType.id==='html'?htmlSourceLoaded:undefined" :peers="htmlPeers" :on-back="htmlBack" :on-rename="renameHtml" :on-history="htmlHistory" :on-share="openShare" :on-save="saveNow" :on-create-bookmark="createFileBookmark" :on-navigate="requestFileNavigation" :on-open-external="openExternal" :can-back="props.canBack" :can-forward="props.canForward" :on-navigate-history="navigateHistory" @update:model-value="queueSave" @insert-menu="openInsertMenu">
           <template
             #download
           >
@@ -109,7 +121,8 @@
 <script setup lang="ts">
 import { computed, nextTick, markRaw, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import type { EditorCollaboration } from './codeMirror';
-import { LiveDocument } from './liveDocument';
+import { DocumentErrorFormatter } from './DocumentErrorFormatter';
+import { LiveDocumentSessionController } from './LiveDocumentSessionController';
 import { FileDownloadAction } from '../FileDownloadAction';
 import ShareSheet from '../ShareSheet.vue';
 import { editorTypeForPath } from './registry';
@@ -158,12 +171,35 @@ const liveBinding=shallowRef<EditorCollaboration|null>(null);
 const liveEditingBlocked=ref(false);
 const recoveryDrafts=shallowRef<readonly string[]>([]);
 const liveState=ref<'live'|'syncing'|'offline'|null>(null),peers=ref<{id:string;name:string;kind:string}[]>([]);
-let live:LiveDocument|undefined;let loadGeneration=0;let refreshGeneration=0;
+let loadGeneration=0;let refreshGeneration=0;let htmlSourceGeneration=0;
+const htmlSourceLoaded=ref(false);
+let htmlSourceInFlight:{generation:number;sourceGen:number;promise:Promise<{source:string;savedSource:string}|null>}|null=null;
+let activeVersionId:string|undefined;
+let localEditedBeforeLive=false;
+const errorFormatter=new DocumentErrorFormatter();
 const area=ref<{revealProperties?:()=>void;insertBlock?:(text:string)=>void;addProperty?:()=>void}|null>(null);
 const titleInput=ref<HTMLInputElement>(),editingTitle=ref(false),titleDraft=ref(''),renameError=ref(''),renaming=ref(false);
 const insertMenu=ref<HTMLElement>(),moreMenu=ref<HTMLElement>(),moreOpen=ref(false),menuPoint=ref({x:0,y:0}),collection=ref<FilesSnapshot['collection']>();
 const shareTarget=ref<InstanceType<typeof ShareSheet>['$props']['target']|null>(null),shareError=ref('');
 const loading=ref(true), loadError=ref(''), content=ref(''), savedContent=ref(''), previewUrl=ref(''), htmlReloadSeq=ref(0);let previewToken=''; const baseVersionId=ref(''), saveState=ref<'saved'|'saving'|'merged'|'conflict'|'error'>('saved'), saveError=ref(''), conflict=ref<{currentVersionId:string}|null>(null), slashOpen=ref(false), drawer=ref<'history'|'links'|null>(null), drawerLoading=ref(false), versions=ref<FilesVersion[]>([]), detail=ref<FilesDetail|null>(null); let timer:ReturnType<typeof setTimeout>|undefined;
+let saving=false,pendingSave=false,unmounted=false;
+const liveController=new LiveDocumentSessionController({
+  getGeneration:()=>loadGeneration,
+  getContent:()=>content.value,
+  getSavedContent:()=>savedContent.value,
+  isSaving:()=>saving,
+  hasPendingSave:()=>pendingSave,
+  hasLocalEditsBeforeLive:()=>localEditedBeforeLive,
+  hasConflict:()=>Boolean(conflict.value),
+  clearPendingHttpSave:()=>{clearTimeout(timer);pendingSave=false;},
+  setContent:value=>{content.value=value;},
+  setSavedContent:value=>{savedContent.value=value;},
+  setLiveBinding:binding=>{liveBinding.value=binding?markRaw(binding):null;},
+  setLiveState:state=>{liveState.value=state;},
+  setPeers:value=>{peers.value=value;},
+  setRecoveryDrafts:drafts=>{recoveryDrafts.value=drafts;},
+  setEditingBlocked:blocked=>{liveEditingBlocked.value=blocked;},
+});
 const filesAppIpc=new FilesAppIpcClient();
 const filesAppNavigator=new FilesAppPageNavigator();
 const filesAppInspect=shallowRef<FilesAppInspectResult|null>(null);
@@ -220,8 +256,8 @@ function htmlHistory(){void toggleDrawer('history')}
 async function renameHtml(name:string){const suffix=extension.value;titleDraft.value=name.endsWith(suffix)?name.slice(0,-suffix.length):name;editingTitle.value=true;await commitTitle()}
 async function editTitle(){if(readOnly.value||renaming.value)return;renameError.value='';titleDraft.value=title.value;editingTitle.value=true;await nextTick();titleInput.value?.focus();titleInput.value?.select()}
 function cancelTitle(){editingTitle.value=false;titleDraft.value=title.value}
-async function commitTitle(){if(!editingTitle.value||renaming.value)return;if(readOnly.value){cancelTitle();return}const name=titleDraft.value.trim();if(!name||name.includes('/')||name==='.'||name==='..'){renameError.value='Enter a name without slashes; the name cannot be empty, . or ..';cancelTitle();return}if(name===title.value){cancelTitle();return}renaming.value=true;renameError.value='';const item=props.item;try{const collectionId=props.collectionId||(await loadCollection()).id;const parent=item.path.slice(0,item.path.lastIndexOf('/')+1);const path=parent+name+extension.value;await props.dataSource.operate('move',collectionId,[{fileId:item.id,targetPath:path}]);if(props.item.id===item.id)emit('saved',{...props.item,path});editingTitle.value=false}catch(cause){renameError.value=`Couldn't rename: ${cause instanceof Error?cause.message:String(cause)}`;cancelTitle()}finally{renaming.value=false}}
-async function openShare(){shareError.value='';const item=props.item;try{const info=await loadCollection();if(props.item.id!==item.id)return;shareTarget.value={id:item.id,name:item.path.split('/').at(-1)||item.path,folder:false,path:item.path,collectionId:props.collectionId||info.id,orgId:info.orgId,ownerUserId:info.ownerUserId,assetKind:'file'}}catch(cause){shareError.value=`Couldn't open sharing: ${cause instanceof Error?cause.message:String(cause)}`}}
+async function commitTitle(){if(!editingTitle.value||renaming.value)return;if(readOnly.value){cancelTitle();return}const name=titleDraft.value.trim();if(!name||name.includes('/')||name==='.'||name==='..'){renameError.value='Enter a name without slashes; the name cannot be empty, . or ..';cancelTitle();return}if(name===title.value){cancelTitle();return}renaming.value=true;renameError.value='';const item=props.item;try{const collectionId=props.collectionId||(await loadCollection()).id;const parent=item.path.slice(0,item.path.lastIndexOf('/')+1);const path=parent+name+extension.value;await props.dataSource.operate('move',collectionId,[{fileId:item.id,targetPath:path}]);if(props.item.id===item.id)emit('saved',{...props.item,path});editingTitle.value=false}catch(cause){renameError.value=`Couldn't rename: ${errorFormatter.format(cause)}`;cancelTitle()}finally{renaming.value=false}}
+async function openShare(){shareError.value='';const item=props.item;try{const info=await loadCollection();if(props.item.id!==item.id)return;shareTarget.value={id:item.id,name:item.path.split('/').at(-1)||item.path,folder:false,path:item.path,collectionId:props.collectionId||info.id,orgId:info.orgId,ownerUserId:info.ownerUserId,assetKind:'file'}}catch(cause){shareError.value=`Couldn't open sharing: ${errorFormatter.format(cause)}`}}
 async function openInsertMenu(point:{x:number;y:number}){if(readOnly.value||editorType.value.id!=='markdown')return;slashOpen.value=true;menuPoint.value=point;await nextTick();const rect=insertMenu.value?.getBoundingClientRect();menuPoint.value={x:Math.max(8,Math.min(point.x,window.innerWidth-(rect?.width??320)-8)),y:Math.max(8,Math.min(point.y,window.innerHeight-(rect?.height??480)-8))};insertMenu.value?.focus({preventScroll:true})}
 function navigateMenu(event:KeyboardEvent){if(!['ArrowDown','ArrowUp','Home','End'].includes(event.key))return;event.preventDefault();const buttons=Array.from(insertMenu.value?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')??[]);if(!buttons.length)return;const index=buttons.indexOf(document.activeElement as HTMLButtonElement);const next=event.key==='Home'?0:event.key==='End'?buttons.length-1:event.key==='ArrowDown'?(index+1)%buttons.length:(index<0?buttons.length-1:(index-1+buttons.length)%buttons.length);buttons[next]?.focus()}
 function closeMenus(){slashOpen.value=false;moreOpen.value=false;editorContextMenu.value=null}
@@ -257,7 +293,7 @@ async function navigateFilesAppPage(rawPage:string):Promise<void>{
       return;
     }
     if(!sessionResult.ok){
-      filesAppError.value=sessionResult.error;
+      filesAppError.value=errorFormatter.format(sessionResult.error);
       throw new FilesAppNavigationError(sessionResult.code,sessionResult.error);
     }
     const nextPreviewUrl=filesAppNavigator.withPreservedQueryHash(sessionResult.data,suffix);
@@ -311,7 +347,7 @@ async function openGrantedFilesAppSession(fileId:string,generation:number,previo
     return false;
   }
   if(!sessionResult.ok){
-    filesAppError.value=sessionResult.error;
+    filesAppError.value=errorFormatter.format(sessionResult.error);
     return false;
   }
   revokeRegularHtmlPreview();
@@ -340,7 +376,7 @@ async function rotateFilesAppSession():Promise<void>{
       filesAppError.value='';
       filesAppSession.value={...sessionResult.data,previewUrl:nextPreviewUrl};
     }else{
-      filesAppError.value=sessionResult.error;
+      filesAppError.value=errorFormatter.format(sessionResult.error);
       filesAppSession.value=null;
       filesAppChatBusy.value=false;
       failed=true;
@@ -381,7 +417,7 @@ async function allowFilesApp():Promise<void>{
   try{
     const grantResult=await filesAppIpc.grant({collectionId:inspected.collectionId,rootFolder:inspected.rootFolder,manifestSha256:inspected.manifestSha256});
     if(generation!==loadGeneration)return;
-    if(!grantResult.ok){filesAppError.value=grantResult.error;return}
+    if(!grantResult.ok){filesAppError.value=errorFormatter.format(grantResult.error);return}
     const recheck=await filesAppIpc.inspect(fileId);
     if(generation!==loadGeneration)return;
     if(recheck.ok)filesAppInspect.value=recheck.data;
@@ -402,8 +438,9 @@ async function denyFilesApp():Promise<void>{
   try{
     const denyResult=await filesAppIpc.deny({collectionId:inspected.collectionId,rootFolder:inspected.rootFolder,manifestSha256:inspected.manifestSha256});
     if(generation!==loadGeneration)return;
-    if(!denyResult.ok){filesAppError.value=denyResult.error;return}
+    if(!denyResult.ok){filesAppError.value=errorFormatter.format(denyResult.error);return}
     await teardownFilesApp(true);
+    if(generation!==loadGeneration)return;
     const recheck=await filesAppIpc.inspect(fileId);
     if(generation!==loadGeneration)return;
     if(recheck.ok)filesAppInspect.value=recheck.data;
@@ -424,8 +461,9 @@ async function revokeFilesApp():Promise<void>{
   try{
     const revokeResult=await filesAppIpc.revoke({collectionId:inspected.collectionId,rootFolder:inspected.rootFolder});
     if(generation!==loadGeneration)return;
-    if(!revokeResult.ok){filesAppError.value=revokeResult.error;return}
+    if(!revokeResult.ok){filesAppError.value=errorFormatter.format(revokeResult.error);return}
     await teardownFilesApp(true);
+    if(generation!==loadGeneration)return;
     const recheck=await filesAppIpc.inspect(fileId);
     if(generation!==loadGeneration)return;
     if(recheck.ok)filesAppInspect.value=recheck.data;
@@ -439,36 +477,161 @@ async function revokeFilesApp():Promise<void>{
 async function stopFilesAppChat():Promise<void>{
   await filesAppBridge.stopActiveChats();
 }
-async function load(versionId?:string){const generation=++loadGeneration;++refreshGeneration;const fileId=props.item.id;const adoptedSession=!versionId&&editorType.value.id==='html'&&filesAppSession.value&&pendingNavigatedSessionId===filesAppSession.value.sessionId&&filesAppSession.value.resolvedFileId===fileId?filesAppSession.value:null;pendingNavigatedSessionId=null;const previous=live;live=undefined;liveBinding.value=null;liveState.value=null;peers.value=[];recoveryDrafts.value=[];liveEditingBlocked.value=false;await previous?.close();if(!adoptedSession){await teardownFilesApp(true);filesAppInspect.value=null;}filesAppError.value='';revokeRegularHtmlPreview();loading.value=true;loadError.value='';clearTimeout(timer);pendingSave=false;try{const metadata=await props.dataSource.detail(fileId);if(generation!==loadGeneration)return;const loadedVersion=versionId||metadata.version?.id||props.item.currentVersionId;const preview=await props.dataSource.preview(fileId,loadedVersion);if(generation!==loadGeneration)return;content.value=new TextDecoder().decode(preview.data);savedContent.value=content.value;baseVersionId.value=loadedVersion;detail.value=metadata;saveState.value='saved';conflict.value=null;
-if(!versionId&&editorType.value.id==='html'){
-  let openedFilesApp=false;
-  if(filesAppIpc.isAvailable()){
-    const inspectResult=await filesAppIpc.inspect(fileId);
-    if(generation!==loadGeneration)return;
-    if(inspectResult.ok){
-      filesAppInspect.value=inspectResult.data;
-      if(inspectResult.data.hasManifest&&inspectResult.data.valid&&inspectResult.data.pageAllowed&&inspectResult.data.grantStatus==='granted'){
-        if(adoptedSession&&filesAppSession.value?.sessionId===adoptedSession.sessionId){
-          openedFilesApp=true;
-        }else{
-          openedFilesApp=await openGrantedFilesAppSession(fileId,generation);
-          if(generation!==loadGeneration)return;
-        }
-      }else if(adoptedSession){
-        await teardownFilesApp(true);
-      }
-    }else if(adoptedSession){
-      await teardownFilesApp(true);
-    }
-  }else if(adoptedSession){
-    await teardownFilesApp(true);
+function startLiveForCurrentDoc(fileId:string,generation:number):void{
+  if(activeVersionId||!props.dataSource.openLive)return;
+  void liveController.connect(props.dataSource,fileId,generation);
+}
+function requestHtmlSource():Promise<{source:string;savedSource:string}|null>|{source:string;savedSource:string}|null{
+  if(editorType.value.id!=='html')return {source:content.value,savedSource:savedContent.value};
+  if(htmlSourceLoaded.value){
+    startLiveForCurrentDoc(props.item.id,loadGeneration);
+    return {source:content.value,savedSource:savedContent.value};
   }
-  if(!openedFilesApp&&props.dataSource.openHtmlPreview){
-    await openRegularHtmlPreview(fileId,generation);
+  return ensureHtmlSourceLoaded();
+}
+function ensureHtmlSourceLoaded():Promise<{source:string;savedSource:string}|null>{
+  const generation=loadGeneration;
+  const sourceGen=htmlSourceGeneration;
+  if(htmlSourceInFlight&&htmlSourceInFlight.generation===generation&&htmlSourceInFlight.sourceGen===sourceGen){
+    return htmlSourceInFlight.promise;
+  }
+  const fileId=props.item.id;
+  const version=baseVersionId.value||props.item.currentVersionId;
+  const promise=(async():Promise<{source:string;savedSource:string}|null>=>{
+    const preview=await props.dataSource.preview(fileId,version);
+    if(generation!==loadGeneration||sourceGen!==htmlSourceGeneration||props.item.id!==fileId){
+      return null;
+    }
+    const decoded=new TextDecoder().decode(preview.data);
+    content.value=decoded;
+    savedContent.value=decoded;
+    htmlSourceLoaded.value=true;
+    startLiveForCurrentDoc(fileId,generation);
+    return {source:decoded,savedSource:decoded};
+  })().finally(()=>{
+    if(htmlSourceInFlight?.promise===promise){
+      htmlSourceInFlight=null;
+    }
+  });
+  htmlSourceInFlight={generation,sourceGen,promise};
+  return promise;
+}
+async function load(versionId?:string){
+  const generation=++loadGeneration;
+  ++refreshGeneration;
+  ++htmlSourceGeneration;
+  activeVersionId=versionId;
+  loading.value=true;
+  loadError.value='';
+  clearTimeout(timer);
+  pendingSave=false;
+  const fileId=props.item.id;
+  const isHtmlPreviewMode=!versionId&&editorType.value.id==='html';
+  const adoptedSession=isHtmlPreviewMode&&filesAppSession.value&&pendingNavigatedSessionId===filesAppSession.value.sessionId&&filesAppSession.value.resolvedFileId===fileId?filesAppSession.value:null;
+  pendingNavigatedSessionId=null;
+  content.value='';
+  savedContent.value='';
+  htmlSourceLoaded.value=false;
+  htmlSourceInFlight=null;
+  localEditedBeforeLive=false;
+  detail.value=null;
+  baseVersionId.value='';
+  saveState.value='saved';
+  saveError.value='';
+  conflict.value=null;
+  filesAppError.value='';
+  try{
+    await liveController.closeAll();
+    if(generation!==loadGeneration)return;
+    if(!adoptedSession){
+      await teardownFilesApp(true);
+      if(generation!==loadGeneration)return;
+      filesAppInspect.value=null;
+    }
+    revokeRegularHtmlPreview();
+    if(isHtmlPreviewMode){
+      const setupHtmlPreview=async():Promise<{openedFilesApp:boolean}>=>{
+        let openedFilesApp=false;
+        if(filesAppIpc.isAvailable()){
+          const inspectResult=await filesAppIpc.inspect(fileId);
+          if(generation!==loadGeneration)return {openedFilesApp:false};
+          if(inspectResult.ok){
+            filesAppInspect.value=inspectResult.data;
+            if(inspectResult.data.hasManifest&&inspectResult.data.valid&&inspectResult.data.pageAllowed&&inspectResult.data.grantStatus==='granted'){
+              if(adoptedSession&&filesAppSession.value?.sessionId===adoptedSession.sessionId){
+                openedFilesApp=true;
+              }else{
+                openedFilesApp=await openGrantedFilesAppSession(fileId,generation);
+                if(generation!==loadGeneration)return {openedFilesApp:false};
+              }
+            }else if(adoptedSession){
+              await teardownFilesApp(true);
+              if(generation!==loadGeneration)return {openedFilesApp:false};
+            }
+          }else if(adoptedSession){
+            await teardownFilesApp(true);
+            if(generation!==loadGeneration)return {openedFilesApp:false};
+          }
+        }else if(adoptedSession){
+          await teardownFilesApp(true);
+          if(generation!==loadGeneration)return {openedFilesApp:false};
+        }
+        if(generation!==loadGeneration)return {openedFilesApp:false};
+        if(!openedFilesApp&&props.dataSource.openHtmlPreview){
+          await openRegularHtmlPreview(fileId,generation);
+        }
+        return {openedFilesApp};
+      };
+      const [detailSettled,previewSettled]=await Promise.allSettled([
+        props.dataSource.detail(fileId),
+        setupHtmlPreview(),
+      ]);
+      if(generation!==loadGeneration)return;
+      if(detailSettled.status==='rejected'||previewSettled.status==='rejected'){
+        revokeRegularHtmlPreview();
+        await teardownFilesApp(true);
+        if(generation!==loadGeneration)return;
+        filesAppInspect.value=null;
+        throw detailSettled.status==='rejected'?detailSettled.reason:previewSettled.reason;
+      }
+      const metadata=detailSettled.value;
+      const loadedVersion=metadata.version?.id||props.item.currentVersionId;
+      if(!previewSettled.value.openedFilesApp&&!props.dataSource.openHtmlPreview){
+        const preview=await props.dataSource.preview(fileId,loadedVersion);
+        if(generation!==loadGeneration)return;
+        const decoded=new TextDecoder().decode(preview.data);
+        content.value=decoded;
+        savedContent.value=decoded;
+        htmlSourceLoaded.value=true;
+      }
+      baseVersionId.value=loadedVersion;
+      detail.value=metadata;
+      saveState.value='saved';
+      conflict.value=null;
+    }else{
+      const metadata=await props.dataSource.detail(fileId);
+      if(generation!==loadGeneration)return;
+      const loadedVersion=versionId||metadata.version?.id||props.item.currentVersionId;
+      const preview=await props.dataSource.preview(fileId,loadedVersion);
+      if(generation!==loadGeneration)return;
+      const decoded=new TextDecoder().decode(preview.data);
+      content.value=decoded;
+      savedContent.value=decoded;
+      htmlSourceLoaded.value=true;
+      baseVersionId.value=loadedVersion;
+      detail.value=metadata;
+      saveState.value='saved';
+      conflict.value=null;
+      if(!versionId&&props.dataSource.openLive){
+        startLiveForCurrentDoc(fileId,generation);
+      }
+    }
+  }catch(cause){
+    if(generation===loadGeneration)loadError.value=errorFormatter.format(cause);
+  }finally{
+    if(generation===loadGeneration)loading.value=false;
   }
 }
-if(!versionId&&props.dataSource.openLive){const session=new LiveDocument(props.dataSource,fileId,value=>{if(generation===loadGeneration){const wasClean=content.value===savedContent.value;content.value=value;if(wasClean&&(liveState.value==='live'||!liveBinding.value))savedContent.value=value;}},value=>{if(generation===loadGeneration){liveState.value=value;if(value==='live'&&!saving&&!conflict.value)savedContent.value=content.value;}},value=>{if(generation===loadGeneration)peers.value=value;},undefined,drafts=>{if(generation===loadGeneration)recoveryDrafts.value=drafts;},blocked=>{if(generation===loadGeneration)liveEditingBlocked.value=blocked;});live=session;try{await session.start();if(generation===loadGeneration&&live===session)liveBinding.value=markRaw({ytext:session.ytext,undoManager:session.undoManager});}catch{await session.close();if(live===session){live=undefined;liveBinding.value=null;liveState.value=null;liveEditingBlocked.value=false;}}}
-}catch(cause){loadError.value=cause instanceof Error?cause.message:String(cause)}finally{if(generation===loadGeneration)loading.value=false}}
 async function refreshInPlace(){
   if(loadError.value){await load();return}
   if(loading.value||saving||conflict.value||saveState.value==='saving'||content.value!==savedContent.value)return;
@@ -480,13 +643,14 @@ async function refreshInPlace(){
     const metadata=await props.dataSource.detail(fileId);
     if(isStaleOrDirty())return;
     const latestVersion=metadata.version?.id||props.item.currentVersionId;
-    const preview=await props.dataSource.preview(fileId,latestVersion);
+    const usingFilesApp=editorType.value.id==='html'&&Boolean(filesAppSession.value);
+    const shouldFetchSource=editorType.value.id!=='html'||htmlSourceLoaded.value||(!usingFilesApp&&!props.dataSource.openHtmlPreview);
+    const preview=shouldFetchSource?await props.dataSource.preview(fileId,latestVersion):null;
     if(isStaleOrDirty())return;
     let nextGrant:{token:string;url:string}|null=null;
     let nextFilesAppSession:FilesAppSessionInfo|null=null;
     let filesAppRotationFailed=false;
     let filesAppRotationFailureError='';
-    const usingFilesApp=editorType.value.id==='html'&&Boolean(filesAppSession.value);
     const filesAppRotationAlreadyInFlight=usingFilesApp&&filesAppRotating;
     if(usingFilesApp){
       const currentSession=filesAppSession.value;
@@ -506,7 +670,7 @@ async function refreshInPlace(){
             nextFilesAppSession={...sessionResult.data,previewUrl:nextPreviewUrl};
           }else{
             filesAppRotationFailed=true;
-            filesAppRotationFailureError=sessionResult.error;
+            filesAppRotationFailureError=errorFormatter.format(sessionResult.error);
           }
         }finally{
           if(appGen===filesAppGeneration)filesAppRotating=false;
@@ -526,19 +690,24 @@ async function refreshInPlace(){
         if(isStaleOrDirty()||Boolean(filesAppSession.value))return;
       }
     }
-    const nextContent=new TextDecoder().decode(preview.data);
     const prevContent=content.value;
     const prevSaved=savedContent.value;
     const prevUrl=effectiveHtmlPreviewUrl.value;
+    if(latestVersion!==baseVersionId.value){
+      htmlSourceGeneration+=1;
+    }
     detail.value=metadata;
     baseVersionId.value=latestVersion;
-    if(!live){
-      content.value=nextContent;
-      savedContent.value=nextContent;
-      saveState.value='saved';
-    }else if(liveState.value!=='offline'&&content.value===savedContent.value){
-      content.value=nextContent;
-      savedContent.value=nextContent;
+    if(preview){
+      const nextContent=new TextDecoder().decode(preview.data);
+      if(!liveController.isActive){
+        content.value=nextContent;
+        savedContent.value=nextContent;
+        saveState.value='saved';
+      }else if(liveState.value!=='offline'&&content.value===savedContent.value){
+        content.value=nextContent;
+        savedContent.value=nextContent;
+      }
     }
     if(nextFilesAppSession){
       filesAppError.value='';
@@ -566,23 +735,32 @@ async function refreshInPlace(){
     }
   }catch{}
 }
-function queueSave(){if(readOnly.value)return;if(live){live.edit(content.value);return;}saveState.value='saving';conflict.value=null;saveError.value='';clearTimeout(timer);timer=setTimeout(saveNow,850)}
+function queueSave(){if(readOnly.value)return;if(editorType.value.id==='html'&&!htmlSourceLoaded.value)return;if(liveController.edit(content.value))return;localEditedBeforeLive=true;saveState.value='saving';conflict.value=null;saveError.value='';clearTimeout(timer);timer=setTimeout(saveNow,850)}
 // Single-range diff: enough to tell whether two edits touch the same span.
 function rangeDiff(from:string,to:string){let start=0;while(start<from.length&&start<to.length&&from[start]===to[start])start++;let end=0;while(end<from.length-start&&end<to.length-start&&from[from.length-1-end]===to[to.length-1-end])end++;return{from:start,to:from.length-end,insert:to.slice(start,to.length-end)}}
 // Applies the server's merged changes on top of text typed while the save was in flight; null when both touched the same span.
 function rebase(sent:string,merged:string,local:string):string|null{if(local===sent)return merged;const theirs=rangeDiff(sent,merged),mine=rangeDiff(sent,local);if(theirs.to<=mine.from)return local.slice(0,theirs.from)+theirs.insert+local.slice(theirs.to);if(theirs.from>=mine.to){const shift=mine.insert.length-(mine.to-mine.from);return local.slice(0,theirs.from+shift)+theirs.insert+local.slice(theirs.to+shift)}return null}
-let saving=false,pendingSave=false;
-async function saveNow(){if(live){live.edit(content.value);return;}clearTimeout(timer);if(readOnly.value||loading.value)return;if(saving){pendingSave=true;return}saving=true;pendingSave=false;saveState.value='saving';saveError.value='';const sent=content.value;try{const result=await props.dataSource.saveContent({fileId:props.item.id,baseVersionId:baseVersionId.value,content:editorType.value.serialize({content:sent,properties:editorType.value.parse(sent).properties})});if(result.status==='merged'){const next=rebase(sent,result.content,content.value);if(next===null){conflict.value={currentVersionId:result.versionId};saveState.value='conflict';return}baseVersionId.value=result.versionId;savedContent.value=result.content;if(next!==content.value)content.value=next;if(next!==result.content)pendingSave=true}else{baseVersionId.value=result.versionId;savedContent.value=sent;if(content.value!==sent)pendingSave=true}saveState.value=pendingSave?'saving':result.status;conflict.value=null;emit('saved',{...props.item,currentVersionId:result.versionId,updatedAt:new Date().toISOString()})}catch(cause){const error=cause as Error&{code?:string;currentVersionId?:string;status?:number};if(error.code==='VERSION_CONFLICT'||error.status===409){conflict.value={currentVersionId:error.currentVersionId||''};saveState.value='conflict'}else{saveError.value=error.message||String(cause);saveState.value='error'}}finally{saving=false;if(pendingSave&&!conflict.value)void saveNow()}}
+async function saveNow(){if(editorType.value.id==='html'&&!htmlSourceLoaded.value)return;if(liveController.edit(content.value))return;clearTimeout(timer);if(readOnly.value||loading.value)return;localEditedBeforeLive=true;if(saving){pendingSave=true;return}saving=true;pendingSave=false;saveState.value='saving';saveError.value='';const generation=loadGeneration;const fileId=props.item.id;const sent=content.value;try{const result=await props.dataSource.saveContent({fileId,baseVersionId:baseVersionId.value,content:editorType.value.serialize({content:sent,properties:editorType.value.parse(sent).properties})});if(unmounted||generation!==loadGeneration||props.item.id!==fileId)return;if(liveController.isActive){baseVersionId.value=result.versionId;emit('saved',{...props.item,currentVersionId:result.versionId,updatedAt:new Date().toISOString()});return}if(result.status==='merged'){const next=rebase(sent,result.content,content.value);if(next===null){conflict.value={currentVersionId:result.versionId};saveState.value='conflict';return}baseVersionId.value=result.versionId;savedContent.value=result.content;if(next!==content.value)content.value=next;if(next!==result.content)pendingSave=true}else{baseVersionId.value=result.versionId;savedContent.value=sent;if(content.value!==sent)pendingSave=true}saveState.value=pendingSave?'saving':result.status;conflict.value=null;emit('saved',{...props.item,currentVersionId:result.versionId,updatedAt:new Date().toISOString()})}catch(cause){if(unmounted||generation!==loadGeneration||props.item.id!==fileId||liveController.isActive)return;const error=cause as Error&{code?:string;currentVersionId?:string;status?:number};if(error.code==='VERSION_CONFLICT'||error.status===409){conflict.value={currentVersionId:error.currentVersionId||''};saveState.value='conflict'}else{saveError.value=errorFormatter.format(cause);saveState.value='error'}}finally{saving=false;if(!unmounted&&pendingSave&&!conflict.value&&!liveController.isActive&&generation===loadGeneration)void saveNow()}}
 async function reloadLatest(){const versionId=conflict.value?.currentVersionId||props.item.currentVersionId;await load(versionId)}
 async function keepMine(){if(conflict.value?.currentVersionId)baseVersionId.value=conflict.value.currentVersionId;conflict.value=null;await saveNow()}
 function insertMarkdown(value:string){area.value?.insertBlock?.(value);slashOpen.value=false}
 async function toggleDrawer(value:'history'|'links'){drawer.value=drawer.value===value?null:value;if(!drawer.value)return;drawerLoading.value=true;try{if(value==='history')versions.value=await props.dataSource.history(props.item.id,baseVersionId.value);else detail.value=await props.dataSource.detail(props.item.id)}finally{drawerLoading.value=false}}
-watch(()=>props.item.id,()=>{cancelTitle();closeMenus();renameError.value='';shareError.value='';shareTarget.value=null;drawer.value=null;void load();void loadCollection().catch(()=>{})});watch(()=>props.reloadKey,(next,prev)=>{if(next===undefined||next===prev)return;void refreshInPlace()});onMounted(()=>{void load();void loadCollection().catch(()=>{});document.addEventListener('pointerdown',outsideClick)});onBeforeUnmount(()=>{document.removeEventListener('pointerdown',outsideClick);++loadGeneration;++refreshGeneration;liveBinding.value=null;void live?.close();void teardownFilesApp(true);revokeRegularHtmlPreview();clearTimeout(bookmarkNoticeTimer);clearTimeout(timer);if(saveState.value==='saving'&&!readOnly.value)void saveNow()});
+watch(()=>props.item.id,()=>{cancelTitle();closeMenus();renameError.value='';shareError.value='';shareTarget.value=null;drawer.value=null;void load()});watch(()=>props.reloadKey,(next,prev)=>{if(next===undefined||next===prev)return;void refreshInPlace()});onMounted(()=>{void load();document.addEventListener('pointerdown',outsideClick)});onBeforeUnmount(()=>{unmounted=true;document.removeEventListener('pointerdown',outsideClick);++loadGeneration;++refreshGeneration;++htmlSourceGeneration;const wasLiveActive=liveController.isActive;void liveController.closeAll();void teardownFilesApp(true);revokeRegularHtmlPreview();clearTimeout(bookmarkNoticeTimer);clearTimeout(timer);if(!wasLiveActive&&saveState.value==='saving'&&!readOnly.value&&(editorType.value.id!=='html'||htmlSourceLoaded.value))void saveNow()});
 </script>
 <style scoped>
 .download-error{color:var(--editor-text);font-size:12px;max-width:24em;overflow-wrap:anywhere}
 .document-editor-shell{--editor-paper:var(--bg-page);--editor-card:var(--bg-surface);--editor-text:var(--text-primary);--editor-muted:var(--text-secondary);--editor-dim:var(--text-muted);--editor-line:var(--border-default);--editor-line2:var(--border-subtle);--editor-accent:var(--accent-primary);--editor-accent-soft:var(--bg-info);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;position:relative;height:100%;overflow:auto;background:var(--editor-paper);color:var(--editor-text)}
-.editor-bar{position:sticky;top:0;z-index:10;display:flex;align-items:center;gap:12px;padding:12px 22px;background:color-mix(in srgb,var(--editor-paper) 85%,transparent);backdrop-filter:blur(10px)}button{font:inherit}.back{display:flex;align-items:center;gap:4px;border:0;background:transparent;color:var(--editor-muted);font-size:13px;cursor:pointer}.back span{width:16px}.back :deep(svg),.icon-button :deep(svg),.slash-menu :deep(svg){fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;width:16px;height:16px}.file-switcher{display:flex;gap:2px;padding:3px;border:1px solid var(--editor-line);border-radius:10px;background:var(--editor-card);max-width:min(42vw,520px);overflow:auto}.file-switcher button{display:flex;gap:6px;align-items:center;padding:5px 12px;border:0;border-radius:7px;background:transparent;color:var(--editor-muted);white-space:nowrap;font-size:12px;cursor:pointer}.file-switcher button.active{background:var(--editor-text);color:var(--editor-card)}.type-mark{font-size:10px;font-weight:700}.bar-spacer{flex:1}.save-chip{display:flex;align-items:center;gap:6px;color:var(--editor-muted);font-size:12px;white-space:nowrap}.save-chip i{width:7px;height:7px;border-radius:50%;background:var(--status-success)}.save-chip.saving i{background:var(--status-warning)}.save-chip.conflict i,.save-chip.error i{background:var(--status-error)}.presence{display:flex}.presence span{display:grid;place-items:center;width:26px;height:26px;border:2px solid var(--editor-paper);border-radius:50%;background:var(--editor-accent);color:white;font-size:11px;font-weight:700}.presence span+span{margin-left:-8px;background:var(--editor-muted)}.icon-button{display:grid;place-items:center;width:32px;height:32px;padding:0;border:1px solid var(--editor-line);border-radius:9px;background:var(--editor-card);color:var(--editor-muted);cursor:pointer}.icon-button[aria-pressed=true]{color:var(--editor-accent);background:var(--editor-accent-soft)}.paper-sheet{position:relative;box-sizing:border-box;max-width:820px;width:100%;min-height:80vh;margin:18px auto 120px;padding:64px 96px 96px;border-radius:16px;background:var(--editor-card);box-shadow:0 1px 2px color-mix(in srgb,var(--editor-text) 4%,transparent),0 12px 40px color-mix(in srgb,var(--editor-text) 8%,transparent)}.cover{width:64px;height:6px;margin-bottom:28px;border-radius:3px;background:linear-gradient(90deg,var(--editor-accent),var(--accent-primary-hover))}.paper-sheet>h1{margin:0 0 6px;font-family:var(--font-display);font-size:40px;font-weight:700;line-height:1.2;letter-spacing:-.01em}.properties{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0 30px}.property{padding:3px 10px;border:1px solid var(--editor-line);border-radius:999px;color:var(--editor-muted);font-size:12px;background:transparent}button.property{cursor:pointer}button.property:disabled{cursor:default}.property b{color:var(--editor-text);font-weight:600}.property.readonly{color:var(--status-warning)}.slash-menu{position:fixed;z-index:30;width:320px;max-width:calc(100vw - 16px);max-height:calc(100vh - 16px);overflow:auto;padding:6px;border:1px solid var(--editor-line);border-radius:12px;background:var(--editor-card);box-shadow:0 16px 40px color-mix(in srgb,var(--editor-text) 14%,transparent)}.slash-menu h2{margin:8px 10px 4px;color:var(--editor-dim);font-family:inherit;font-weight:600;font-size:10.5px;letter-spacing:.08em;text-transform:uppercase}.slash-menu button{display:flex;align-items:center;gap:12px;width:100%;padding:7px 10px;border:0;border-radius:8px;background:transparent;color:var(--editor-text);text-align:left;cursor:pointer}.slash-menu button:hover:not(:disabled){background:var(--editor-accent-soft)}.slash-menu button:disabled{opacity:.48;cursor:default}.slash-menu button span{flex:none;background:var(--editor-card);display:grid;place-items:center;width:30px;height:30px;border:1px solid var(--editor-line);border-radius:7px;color:var(--editor-accent)}.slash-menu b{display:block;font-size:13.5px;font-weight:600}.slash-menu small{font-size:11.5px;color:var(--editor-dim)}.slash-menu button:focus-visible{outline:none;background:var(--editor-accent-soft)}.drawer{position:fixed;z-index:12;top:70px;right:22px;width:260px;box-sizing:border-box;font-size:12.5px;max-width:calc(100vw - 32px);max-height:calc(100vh - 90px);overflow:auto;padding:14px 16px;border:1px solid var(--editor-line);border-radius:14px;background:var(--editor-card);box-shadow:0 12px 40px color-mix(in srgb,var(--editor-text) 10%,transparent)}.drawer-heading{display:flex;align-items:center;justify-content:space-between}.drawer h2{margin:0 0 10px;color:var(--editor-dim);font-family:inherit;font-weight:600;font-size:10.5px;letter-spacing:.08em;text-transform:uppercase}.drawer-heading button{border:0;background:transparent;color:var(--editor-muted);font-size:16px;cursor:pointer;align-self:flex-start;opacity:.7}.drawer article{display:grid;grid-template-columns:auto 1fr;gap:3px 8px;padding:7px 0;border-bottom:1px solid var(--editor-line2);font-size:12.5px}.drawer article:last-child{border-bottom:0}.drawer article span{color:var(--editor-text)}.drawer article small{grid-column:1/-1;color:var(--editor-dim)}.conflict-banner{position:fixed;z-index:20;right:24px;bottom:24px;display:flex;align-items:center;gap:10px;padding:12px 14px;border:1px solid color-mix(in srgb,var(--status-warning) 40%,var(--editor-line));border-radius:10px;background:var(--editor-card);box-shadow:0 10px 30px color-mix(in srgb,var(--editor-text) 14%,transparent);font-size:12px}.conflict-banner span{color:var(--editor-muted)}.conflict-banner button{padding:5px 9px;border:1px solid var(--editor-line);border-radius:7px;background:var(--editor-card);cursor:pointer}.conflict-banner button.primary{border-color:var(--editor-accent);background:var(--editor-accent);color:white}.conflict-banner.error{border-color:color-mix(in srgb,var(--status-error) 40%,var(--editor-line))}.editor-state{display:grid;place-items:center;height:70%;color:var(--editor-muted)}.editor-state.error{color:var(--status-error)}
+.editor-bar{position:sticky;top:0;z-index:10;display:flex;align-items:center;gap:12px;padding:12px 22px;background:color-mix(in srgb,var(--editor-paper) 85%,transparent);backdrop-filter:blur(10px)}button{font:inherit}.back{display:flex;align-items:center;gap:4px;border:0;background:transparent;color:var(--editor-muted);font-size:13px;cursor:pointer}.back span{width:16px}.back :deep(svg),.icon-button :deep(svg),.slash-menu :deep(svg){fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;width:16px;height:16px}.file-switcher{display:flex;gap:2px;padding:3px;border:1px solid var(--editor-line);border-radius:10px;background:var(--editor-card);max-width:min(42vw,520px);overflow:auto}.file-switcher button{display:flex;gap:6px;align-items:center;padding:5px 12px;border:0;border-radius:7px;background:transparent;color:var(--editor-muted);white-space:nowrap;font-size:12px;cursor:pointer}.file-switcher button.active{background:var(--editor-text);color:var(--editor-card)}.type-mark{font-size:10px;font-weight:700}.bar-spacer{flex:1}.save-chip{display:flex;align-items:center;gap:6px;color:var(--editor-muted);font-size:12px;white-space:nowrap}.save-chip i{width:7px;height:7px;border-radius:50%;background:var(--status-success)}.save-chip.saving i{background:var(--status-warning)}.save-chip.conflict i,.save-chip.error i{background:var(--status-error)}.presence{display:flex}.presence span{display:grid;place-items:center;width:26px;height:26px;border:2px solid var(--editor-paper);border-radius:50%;background:var(--editor-accent);color:white;font-size:11px;font-weight:700}.presence span+span{margin-left:-8px;background:var(--editor-muted)}.icon-button{display:grid;place-items:center;width:32px;height:32px;padding:0;border:1px solid var(--editor-line);border-radius:9px;background:var(--editor-card);color:var(--editor-muted);cursor:pointer}.icon-button[aria-pressed=true]{color:var(--editor-accent);background:var(--editor-accent-soft)}.paper-sheet{position:relative;box-sizing:border-box;max-width:820px;width:100%;min-height:80vh;margin:18px auto 120px;padding:64px 96px 96px;border-radius:16px;background:var(--editor-card);box-shadow:0 1px 2px color-mix(in srgb,var(--editor-text) 4%,transparent),0 12px 40px color-mix(in srgb,var(--editor-text) 8%,transparent)}.cover{width:64px;height:6px;margin-bottom:28px;border-radius:3px;background:linear-gradient(90deg,var(--editor-accent),var(--accent-primary-hover))}.paper-sheet>h1{margin:0 0 6px;font-family:var(--font-display);font-size:40px;font-weight:700;line-height:1.2;letter-spacing:-.01em}.properties{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0 30px}.property{padding:3px 10px;border:1px solid var(--editor-line);border-radius:999px;color:var(--editor-muted);font-size:12px;background:transparent}button.property{cursor:pointer}button.property:disabled{cursor:default}.property b{color:var(--editor-text);font-weight:600}.property.readonly{color:var(--status-warning)}.slash-menu{position:fixed;z-index:30;width:320px;max-width:calc(100vw - 16px);max-height:calc(100vh - 16px);overflow:auto;padding:6px;border:1px solid var(--editor-line);border-radius:12px;background:var(--editor-card);box-shadow:0 16px 40px color-mix(in srgb,var(--editor-text) 14%,transparent)}.slash-menu h2{margin:8px 10px 4px;color:var(--editor-dim);font-family:inherit;font-weight:600;font-size:10.5px;letter-spacing:.08em;text-transform:uppercase}.slash-menu button{display:flex;align-items:center;gap:12px;width:100%;padding:7px 10px;border:0;border-radius:8px;background:transparent;color:var(--editor-text);text-align:left;cursor:pointer}.slash-menu button:hover:not(:disabled){background:var(--editor-accent-soft)}.slash-menu button:disabled{opacity:.48;cursor:default}.slash-menu button span{flex:none;background:var(--editor-card);display:grid;place-items:center;width:30px;height:30px;border:1px solid var(--editor-line);border-radius:7px;color:var(--editor-accent)}.slash-menu b{display:block;font-size:13.5px;font-weight:600}.slash-menu small{font-size:11.5px;color:var(--editor-dim)}.slash-menu button:focus-visible{outline:none;background:var(--editor-accent-soft)}.drawer{position:fixed;z-index:12;top:70px;right:22px;width:260px;box-sizing:border-box;font-size:12.5px;max-width:calc(100vw - 32px);max-height:calc(100vh - 90px);overflow:auto;padding:14px 16px;border:1px solid var(--editor-line);border-radius:14px;background:var(--editor-card);box-shadow:0 12px 40px color-mix(in srgb,var(--editor-text) 10%,transparent)}.drawer-heading{display:flex;align-items:center;justify-content:space-between}.drawer h2{margin:0 0 10px;color:var(--editor-dim);font-family:inherit;font-weight:600;font-size:10.5px;letter-spacing:.08em;text-transform:uppercase}.drawer-heading button{border:0;background:transparent;color:var(--editor-muted);font-size:16px;cursor:pointer;align-self:flex-start;opacity:.7}.drawer article{display:grid;grid-template-columns:auto 1fr;gap:3px 8px;padding:7px 0;border-bottom:1px solid var(--editor-line2);font-size:12.5px}.drawer article:last-child{border-bottom:0}.drawer article span{color:var(--editor-text)}.drawer article small{grid-column:1/-1;color:var(--editor-dim)}.conflict-banner{position:fixed;z-index:20;right:24px;bottom:24px;display:flex;align-items:center;gap:10px;padding:12px 14px;border:1px solid color-mix(in srgb,var(--status-warning) 40%,var(--editor-line));border-radius:10px;background:var(--editor-card);box-shadow:0 10px 30px color-mix(in srgb,var(--editor-text) 14%,transparent);font-size:12px}.conflict-banner span{color:var(--editor-muted)}.conflict-banner button{padding:5px 9px;border:1px solid var(--editor-line);border-radius:7px;background:var(--editor-card);cursor:pointer}.conflict-banner button.primary{border-color:var(--editor-accent);background:var(--editor-accent);color:white}.conflict-banner.error{border-color:color-mix(in srgb,var(--status-error) 40%,var(--editor-line))}.editor-state{display:grid;place-items:center;height:70%;padding:24px;box-sizing:border-box;color:var(--editor-muted)}.editor-state.error{color:var(--status-error)}
+.editor-loading-card{display:flex;flex-direction:column;align-items:center;gap:12px;width:min(260px,72vw)}
+.editor-loading-label{font-size:13.5px;font-weight:500;color:var(--editor-muted);letter-spacing:.01em}
+.editor-loading-track{position:relative;width:100%;height:4px;border-radius:999px;overflow:hidden;background:color-mix(in srgb,var(--editor-line) 72%,transparent)}
+.editor-loading-bar{position:absolute;inset:0 auto 0 0;width:38%;border-radius:999px;background:var(--editor-accent);animation:editor-loading-slide 1.4s ease-in-out infinite}
+@keyframes editor-loading-slide{0%{transform:translateX(-110%)}100%{transform:translateX(300%)}}
+@media(prefers-reduced-motion:reduce){.editor-loading-bar{animation:none;width:100%;opacity:.45}}
+.editor-error-card{display:flex;flex-direction:column;align-items:center;gap:12px;max-width:min(460px,84vw);text-align:center}
+.editor-error-message{margin:0;font-size:14px;line-height:1.5;color:var(--status-error);overflow-wrap:anywhere}
+.editor-refresh-btn{padding:7px 14px;border:1px solid var(--editor-line);border-radius:8px;background:var(--editor-card);color:var(--editor-text);font-size:13px;font-weight:500;cursor:pointer}
+.editor-refresh-btn:hover{border-color:var(--editor-accent);color:var(--editor-accent)}
 .title-button,.title-input{display:block;box-sizing:border-box;width:100%;margin:0;padding:0;border:0;border-radius:0;outline:none;background:transparent;color:var(--editor-text);font:inherit;letter-spacing:inherit;text-align:left}.title-button{cursor:text;overflow-wrap:anywhere}.title-button:not(:disabled):hover{color:var(--editor-accent)}.title-button:disabled{cursor:default;opacity:1}.title-input{box-shadow:0 1px var(--editor-accent);caret-color:var(--editor-accent)}.rename-error{font-size:12px;color:var(--status-error)}.more-wrap{position:relative}.more-menu{position:absolute;right:0;top:38px;min-width:130px;padding:6px;border:1px solid var(--editor-line);border-radius:10px;background:var(--editor-card);box-shadow:0 12px 32px var(--border-default)}.more-menu button{width:100%;padding:7px 10px;border:0;border-radius:6px;background:transparent;color:var(--editor-text);text-align:left;font-size:13px;cursor:pointer}.more-menu button:hover{background:var(--editor-accent-soft)}
 .html-sheet{position:absolute;inset:0;display:flex;flex-direction:column;min-height:0;margin:0;padding:0;overflow:hidden}.document-editor-shell:has(.html-sheet){position:relative;height:100%;overflow:hidden}
 .page-edge{position:absolute;top:24px;bottom:24px;width:14px;z-index:3;cursor:col-resize;touch-action:none}.page-edge.left{left:-7px}.page-edge.right{right:-7px}.page-edge::after{content:"";position:absolute;top:0;bottom:0;left:6px;width:2px;border-radius:2px;background:var(--editor-accent);opacity:0;transition:opacity .15s}.page-edge:hover::after,.page-edge.dragging::after{opacity:.55}
