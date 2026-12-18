@@ -99,9 +99,20 @@ export class FilesAppIpcHandlers {
       registrar,
       'files-app:open-session',
       async (event, request) => {
-        const result = await this.bridge.openSession(request, event.sender.id);
+        const senderId = event.sender.id;
+        const result = await this.bridge.openSession(request, senderId);
 
         if (result.ok) {
+          if (event.sender.isDestroyed()) {
+            this.bridge.closeSession({ sessionId: result.data.sessionId }, senderId);
+
+            return {
+              ok:    false,
+              code:  'SESSION_EXPIRED',
+              error: 'Owning window was closed while opening Files App session.',
+            };
+          }
+
           this.attachSenderLifecycle(event.sender);
         }
 

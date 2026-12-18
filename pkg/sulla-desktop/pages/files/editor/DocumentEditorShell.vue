@@ -119,6 +119,7 @@ import type { FilesAppInspectResult, FilesAppSessionInfo, FilesAppSessionRevoked
 import { SullaFileBookmarkLink } from '@pkg/shared/sullaFileBookmark';
 import { FilesAppHostBridge } from '../apps/FilesAppHostBridge';
 import { FilesAppIpcClient } from '../apps/FilesAppIpcClient';
+import { FilesAppNavigationError, FilesAppPageNavigator } from '../apps/FilesAppPageNavigator';
 import FilesAppTrustBanner from '../apps/FilesAppTrustBanner.vue';
 
 // Page width: drag either edge of the paper sheet. One width for every
@@ -164,6 +165,7 @@ const insertMenu=ref<HTMLElement>(),moreMenu=ref<HTMLElement>(),moreOpen=ref(fal
 const shareTarget=ref<InstanceType<typeof ShareSheet>['$props']['target']|null>(null),shareError=ref('');
 const loading=ref(true), loadError=ref(''), content=ref(''), savedContent=ref(''), previewUrl=ref('');let previewToken=''; const baseVersionId=ref(''), saveState=ref<'saved'|'saving'|'merged'|'conflict'|'error'>('saved'), saveError=ref(''), conflict=ref<{currentVersionId:string}|null>(null), slashOpen=ref(false), drawer=ref<'history'|'links'|null>(null), drawerLoading=ref(false), versions=ref<FilesVersion[]>([]), detail=ref<FilesDetail|null>(null); let timer:ReturnType<typeof setTimeout>|undefined;
 const filesAppIpc=new FilesAppIpcClient();
+const filesAppNavigator=new FilesAppPageNavigator();
 const filesAppInspect=shallowRef<FilesAppInspectResult|null>(null);
 const filesAppSession=shallowRef<FilesAppSessionInfo|null>(null);
 const filesAppChatBusy=ref(false);
@@ -171,8 +173,9 @@ const filesAppBusy=ref(false);
 const filesAppError=ref('');
 let filesAppGeneration=0;
 let filesAppRotating=false;
+let pendingNavigatedSessionId:string|null=null;
 const filesAppBridge=new FilesAppHostBridge(filesAppIpc,{
-  onNavigate:async(page:string)=>{emit('navigate',page)},
+  onNavigate:(page:string)=>navigateFilesAppPage(page),
   onRevoked:(event:FilesAppSessionRevokedEvent)=>{void handleFilesAppRevoked(event)},
   onChatActivityChange:(inFlight:boolean)=>{filesAppChatBusy.value=inFlight},
 });
@@ -204,7 +207,13 @@ function formatDate(value:string){const date=new Date(value);if(!Number.isFinite
 function versionAuthor(version:FilesVersion){if(version.created_by_type==='agent')return peers.value.find(peer=>peer.id===version.created_by_id)?.name||'Sulla';if(version.created_by_type==='user'){if(version.created_by_id===collection.value?.ownerUserId||(props.item.createdByType==='user'&&version.created_by_id===props.item.createdById))return props.item.ownerDisplayName||'Owner';return peers.value.find(peer=>peer.id===version.created_by_id)?.name||'User'}return 'Sulla'}
 async function loadCollection(){const snapshot=await props.dataSource.load();if(props.collectionId&&snapshot.collection.id!==props.collectionId)throw new Error('The document collection is not selected. Reopen this document from Files.');collection.value=snapshot.collection;return snapshot.collection}
 function htmlBack(){emit('back')}
-function requestFileNavigation(href:string){emit('navigate',href)}
+function requestFileNavigation(href:string){
+  if(filesAppSession.value){
+    void navigateFilesAppPage(href).catch(()=>undefined);
+    return;
+  }
+  emit('navigate',href);
+}
 function openExternal(href:string){emit('openExternal',href)}
 function navigateHistory(direction:'back'|'forward'){emit('navigateHistory',direction)}
 function htmlHistory(){void toggleDrawer('history')}
@@ -220,9 +229,48 @@ function outsideClick(event:PointerEvent){const target=event.target as Node;if(!
 async function teardownFilesApp(closeRemoteSession:boolean):Promise<void>{
   filesAppGeneration+=1;
   filesAppRotating=false;
+  pendingNavigatedSessionId=null;
   filesAppSession.value=null;
   filesAppChatBusy.value=false;
   await filesAppBridge.detach({closeRemoteSession});
+}
+async function navigateFilesAppPage(rawPage:string):Promise<void>{
+  const current=filesAppSession.value;
+  if(!current){
+    throw new FilesAppNavigationError('SESSION_EXPIRED','Files App session is not active.');
+  }
+  const resolvedPage=filesAppNavigator.resolveRelativePage(current.activePage,rawPage);
+  const { suffix }=filesAppNavigator.splitPageAndSuffix(resolvedPage);
+  const generation=loadGeneration;
+  const appGen=++filesAppGeneration;
+  filesAppBusy.value=true;
+  filesAppError.value='';
+  try{
+    const sessionResult=await filesAppIpc.openSession({
+      collectionId:current.collectionId,
+      rootFolder:current.rootFolder,
+      page:resolvedPage,
+      previousSessionId:current.sessionId,
+    });
+    if(generation!==loadGeneration||appGen!==filesAppGeneration){
+      if(sessionResult.ok)void filesAppIpc.closeSession({sessionId:sessionResult.data.sessionId});
+      return;
+    }
+    if(!sessionResult.ok){
+      filesAppError.value=sessionResult.error;
+      throw new FilesAppNavigationError(sessionResult.code,sessionResult.error);
+    }
+    const nextPreviewUrl=filesAppNavigator.withPreservedQueryHash(sessionResult.data,suffix);
+    const nextSession:FilesAppSessionInfo={...sessionResult.data,previewUrl:nextPreviewUrl};
+    filesAppError.value='';
+    filesAppSession.value=nextSession;
+    pendingNavigatedSessionId=nextSession.resolvedFileId!==props.item.id?nextSession.sessionId:null;
+    emit('navigate',nextSession.activePage);
+  }finally{
+    if(generation===loadGeneration&&appGen===filesAppGeneration){
+      filesAppBusy.value=false;
+    }
+  }
 }
 function revokeRegularHtmlPreview():void{
   if(!previewToken)return;
@@ -255,7 +303,9 @@ async function openGrantedFilesAppSession(fileId:string,generation:number,previo
 }
 async function rotateFilesAppSession():Promise<void>{
   if(filesAppRotating||!filesAppSession.value||!filesAppIpc.isAvailable())return;
-  const previousSessionId=filesAppSession.value.sessionId;
+  const current=filesAppSession.value;
+  const previousSessionId=current.sessionId;
+  const { suffix }=filesAppNavigator.splitPageAndSuffix(current.previewUrl);
   const fileId=props.item.id;
   const generation=loadGeneration;
   const appGen=++filesAppGeneration;
@@ -267,8 +317,9 @@ async function rotateFilesAppSession():Promise<void>{
       return;
     }
     if(sessionResult.ok){
+      const nextPreviewUrl=filesAppNavigator.withPreservedQueryHash(sessionResult.data,suffix);
       filesAppError.value='';
-      filesAppSession.value=sessionResult.data;
+      filesAppSession.value={...sessionResult.data,previewUrl:nextPreviewUrl};
     }else{
       filesAppError.value=sessionResult.error;
       await filesAppBridge.detach({closeRemoteSession:false});
@@ -372,7 +423,7 @@ async function revokeFilesApp():Promise<void>{
 async function stopFilesAppChat():Promise<void>{
   await filesAppBridge.stopActiveChats();
 }
-async function load(versionId?:string){const generation=++loadGeneration;const fileId=props.item.id;const previous=live;live=undefined;liveBinding.value=null;liveState.value=null;peers.value=[];recoveryDrafts.value=[];liveEditingBlocked.value=false;await previous?.close();await teardownFilesApp(true);filesAppInspect.value=null;filesAppError.value='';revokeRegularHtmlPreview();loading.value=true;loadError.value='';clearTimeout(timer);pendingSave=false;try{const metadata=await props.dataSource.detail(fileId);if(generation!==loadGeneration)return;const loadedVersion=versionId||metadata.version?.id||props.item.currentVersionId;const preview=await props.dataSource.preview(fileId,loadedVersion);if(generation!==loadGeneration)return;content.value=new TextDecoder().decode(preview.data);savedContent.value=content.value;baseVersionId.value=loadedVersion;detail.value=metadata;saveState.value='saved';conflict.value=null;
+async function load(versionId?:string){const generation=++loadGeneration;const fileId=props.item.id;const adoptedSession=!versionId&&editorType.value.id==='html'&&filesAppSession.value&&pendingNavigatedSessionId===filesAppSession.value.sessionId&&filesAppSession.value.resolvedFileId===fileId?filesAppSession.value:null;pendingNavigatedSessionId=null;const previous=live;live=undefined;liveBinding.value=null;liveState.value=null;peers.value=[];recoveryDrafts.value=[];liveEditingBlocked.value=false;await previous?.close();if(!adoptedSession){await teardownFilesApp(true);filesAppInspect.value=null;}filesAppError.value='';revokeRegularHtmlPreview();loading.value=true;loadError.value='';clearTimeout(timer);pendingSave=false;try{const metadata=await props.dataSource.detail(fileId);if(generation!==loadGeneration)return;const loadedVersion=versionId||metadata.version?.id||props.item.currentVersionId;const preview=await props.dataSource.preview(fileId,loadedVersion);if(generation!==loadGeneration)return;content.value=new TextDecoder().decode(preview.data);savedContent.value=content.value;baseVersionId.value=loadedVersion;detail.value=metadata;saveState.value='saved';conflict.value=null;
 if(!versionId&&editorType.value.id==='html'){
   let openedFilesApp=false;
   if(filesAppIpc.isAvailable()){
@@ -381,10 +432,20 @@ if(!versionId&&editorType.value.id==='html'){
     if(inspectResult.ok){
       filesAppInspect.value=inspectResult.data;
       if(inspectResult.data.hasManifest&&inspectResult.data.valid&&inspectResult.data.pageAllowed&&inspectResult.data.grantStatus==='granted'){
-        openedFilesApp=await openGrantedFilesAppSession(fileId,generation);
-        if(generation!==loadGeneration)return;
+        if(adoptedSession&&filesAppSession.value?.sessionId===adoptedSession.sessionId){
+          openedFilesApp=true;
+        }else{
+          openedFilesApp=await openGrantedFilesAppSession(fileId,generation);
+          if(generation!==loadGeneration)return;
+        }
+      }else if(adoptedSession){
+        await teardownFilesApp(true);
       }
+    }else if(adoptedSession){
+      await teardownFilesApp(true);
     }
+  }else if(adoptedSession){
+    await teardownFilesApp(true);
   }
   if(!openedFilesApp&&props.dataSource.openHtmlPreview){
     await openRegularHtmlPreview(fileId,generation);

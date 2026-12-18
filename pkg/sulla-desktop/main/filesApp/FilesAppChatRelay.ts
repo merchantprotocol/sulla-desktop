@@ -86,6 +86,8 @@ const FILES_APP_CHAT_CHANNEL = 'sulla-desktop';
 const FORBIDDEN_AGENT_ID = 'sulla-desktop';
 const AGENT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const THREAD_KEY_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+const FILES_APP_CONTEXT_MARKER = '\n\n[Files App Context]\n';
+const FILES_APP_CONTEXT_RE = /\r?\n\r?\n\[Files App Context\]\r?\n[\s\S]*$/;
 const MAX_LIVE_MESSAGES_PER_THREAD = 100;
 const DEFAULT_HISTORY_LIMIT = 50;
 const MAX_HISTORY_LIMIT = 200;
@@ -134,7 +136,10 @@ class DefaultChatHistoryPort implements FilesAppChatHistoryPort {
       }
 
       const rawText = this.extractText(msg.content);
-      const cleaned = stripProtocolTags(rawText).trim();
+      const withoutContext = msg.role === 'user'
+        ? rawText.replace(FILES_APP_CONTEXT_RE, '')
+        : rawText;
+      const cleaned = stripProtocolTags(withoutContext).trim();
 
       if (!cleaned) {
         continue;
@@ -252,8 +257,9 @@ export class FilesAppChatRelay {
     session: FilesAppSessionRecord,
     request: Pick<FilesAppChatSendRequest, 'threadKey' | 'text' | 'context'>,
     emitEvent: FilesAppChatEventEmitter,
+    isSessionActive: () => boolean = () => true,
   ): Promise<FilesAppResult<FilesAppChatSendResponse>> {
-    if (this.disposed) {
+    if (this.disposed || !isSessionActive()) {
       return this.fail('SESSION_EXPIRED', 'Files App chat relay is shut down.');
     }
 
@@ -307,6 +313,10 @@ export class FilesAppChatRelay {
       return agentCheck;
     }
 
+    if (this.disposed || !isSessionActive()) {
+      return this.fail('SESSION_EXPIRED', 'Files App session is no longer active.');
+    }
+
     const lock = this.rateLimiter.tryAcquireChatTurn(
       session.grantId,
       request.threadKey,
@@ -324,7 +334,7 @@ export class FilesAppChatRelay {
 
     const boundThreadId = this.buildScopedThreadId(session.grantId, request.threadKey);
     const composedContent = serializedContext
-      ? `${ request.text }\n\n[Files App Context]\n${ serializedContext }`
+      ? `${ request.text }${ FILES_APP_CONTEXT_MARKER }${ serializedContext }`
       : request.text;
     const timestamp = this.now();
 
@@ -404,6 +414,13 @@ export class FilesAppChatRelay {
 
     if (active) {
       this.releaseTurn(threadId, active);
+      this.emitSafe(active, {
+        sessionId: active.sessionId,
+        threadKey: active.threadKey,
+        kind:      'stopped',
+        turnId:    active.turnId,
+        timestamp: this.now(),
+      });
     } else {
       this.rateLimiter.releaseChatTurn(session.grantId, threadKey);
       this.sleepHold.release(this.sleepHoldKey(threadId));
@@ -463,6 +480,20 @@ export class FilesAppChatRelay {
 
       this.sendStopRun(threadId);
       this.releaseTurn(threadId, turn);
+    }
+  }
+
+  clearAllBuffers(): void {
+    this.liveBuffers.clear();
+  }
+
+  clearGrantBuffers(grantId: string): void {
+    const prefix = `files-app:${ grantId }:`;
+
+    for (const threadId of Array.from(this.liveBuffers.keys())) {
+      if (threadId.startsWith(prefix)) {
+        this.liveBuffers.delete(threadId);
+      }
     }
   }
 
@@ -794,7 +825,10 @@ export class FilesAppChatRelay {
         continue;
       }
 
-      const cleaned = stripProtocolTags(msg.content).trim();
+      const withoutContext = msg.role === 'user'
+        ? msg.content.replace(FILES_APP_CONTEXT_RE, '')
+        : msg.content;
+      const cleaned = stripProtocolTags(withoutContext).trim();
 
       if (!cleaned) {
         continue;

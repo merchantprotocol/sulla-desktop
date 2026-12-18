@@ -4,6 +4,7 @@
 
 import type {
   FilesAppChatEvent,
+  FilesAppErrorCode,
   FilesAppFileChangedEvent,
   FilesAppHandshakeMessage,
   FilesAppPortMethod,
@@ -44,6 +45,23 @@ export class FilesAppHostBridge {
     'chat.send',
     'chat.stop',
     'chat.history',
+  ]);
+  private readonly validErrorCodes: ReadonlySet<FilesAppErrorCode> = new Set<FilesAppErrorCode>([
+    'INVALID_REQUEST',
+    'INVALID_MANIFEST',
+    'FORBIDDEN',
+    'NOT_GRANTED',
+    'MANIFEST_CHANGED',
+    'PATH_DENIED',
+    'NOT_FOUND',
+    'VERSION_CONFLICT',
+    'TOO_LARGE',
+    'RATE_LIMITED',
+    'TURN_IN_FLIGHT',
+    'AGENT_UNAVAILABLE',
+    'SESSION_EXPIRED',
+    'AUTHORITY_CHANGED',
+    'INTERNAL_ERROR',
   ]);
   private connectionEpoch = 0;
   private activeSession: FilesAppSessionInfo | null = null;
@@ -126,8 +144,7 @@ export class FilesAppHostBridge {
       if (!frame.contentWindow) return;
       pingSent = true;
       const ping: FilesAppHandshakeMessage = {
-        type:  'sulla-app-ping',
-        nonce: session.nonce,
+        type: 'sulla-app-ping',
       };
       try {
         frame.contentWindow.postMessage(ping, '*');
@@ -250,7 +267,7 @@ export class FilesAppHostBridge {
         } catch (cause) {
           return {
             ok:    false,
-            code:  'INVALID_REQUEST',
+            code:  this.extractNavigationErrorCode(cause),
             error: cause instanceof Error ? cause.message : String(cause),
           };
         }
@@ -446,9 +463,21 @@ export class FilesAppHostBridge {
 
   private isMatchingHello(data: unknown, expectedNonce: string): boolean {
     if (!data || typeof data !== 'object') return false;
-    const message = data as Partial<FilesAppHandshakeMessage>;
+    const message = data as { type?: unknown; nonce?: unknown };
     return message.type === 'sulla-app-hello'
       && typeof message.nonce === 'string'
       && message.nonce === expectedNonce;
+  }
+
+  private extractNavigationErrorCode(cause: unknown): FilesAppErrorCode {
+    if (cause && typeof cause === 'object') {
+      const candidate = (cause as { code?: unknown }).code;
+
+      if (typeof candidate === 'string' && this.validErrorCodes.has(candidate as FilesAppErrorCode)) {
+        return candidate as FilesAppErrorCode;
+      }
+    }
+
+    return 'INVALID_REQUEST';
   }
 }

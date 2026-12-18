@@ -144,7 +144,7 @@ export class FilesAppClientShim {
       `if(!event||event.source!==window.parent||!event.data||typeof event.data!=='object'){return;}` +
       `if(port||revoked||!nonce){return;}` +
       `var data=event.data;` +
-      `if(data.type==='sulla-app-ping'&&data.nonce===nonce){sendHello();return;}` +
+      `if(data.type==='sulla-app-ping'){sendHello();return;}` +
       `if(data.type==='sulla-app-port'&&data.nonce===nonce&&(!data.sessionId||data.sessionId===sessionId)&&event.ports&&event.ports[0]){` +
       `port=event.ports[0];` +
       `clearTimers();` +
@@ -190,7 +190,7 @@ export class FilesAppClientShim {
       `fileWatchListeners.add(listener);` +
       `if(!fileWatchActive&&!revoked){` +
       `fileWatchActive=true;` +
-      `request('files.watch.start',{}).catch(function(){if(fileWatchListeners.size===0){fileWatchActive=false;}});` +
+      `request('files.watch.start',{}).catch(function(){fileWatchActive=false;});` +
       `}` +
       `return function(){` +
       `if(!fileWatchListeners.delete(listener)){return;}` +

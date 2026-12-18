@@ -23,12 +23,12 @@ import { getSullaFileProvider } from './sullaFileProvider';
 import { FilesSyncV1 } from './cloud/filesSyncV1';
 import { createUseCaseSuggestionIpcRegistrar } from './useCaseSuggestionIpc';
 import {
-  FilesAppBridgeService,
   FilesAppGrantStore,
-  FilesAppIpcHandlers,
   FilesAppSessionRegistry,
   getFilesAppTeardownBus,
 } from './filesApp';
+import { FilesAppBridgeService } from './filesApp/FilesAppBridgeService';
+import { FilesAppIpcHandlers } from './filesApp/FilesAppIpcHandlers';
 
 import Logging from '@pkg/utils/logging';
 import paths from '@pkg/utils/paths';
