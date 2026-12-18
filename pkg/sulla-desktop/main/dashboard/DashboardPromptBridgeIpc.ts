@@ -6,7 +6,7 @@
 import type { BrowserWindow, IpcMainInvokeEvent, WebContents } from 'electron';
 
 import type { IpcController, IpcRegistrar } from '../ipc/IpcController';
-import type { DashboardPromptBridgeGuard } from './DashboardPromptBridgeGuard';
+import type { DashboardPromptBridgeGuard, DashboardPromptBridgeHostContext } from './DashboardPromptBridgeGuard';
 
 export interface DashboardPromptBridgeIpcDependencies {
   /** True when the sender belongs to a trusted Desktop app window or isolated tab view. */
@@ -17,6 +17,8 @@ export interface DashboardPromptBridgeIpcDependencies {
   attachWebContents?(attach: (wc: WebContents) => void): void;
   /** Optional override for sending to the owner window's WebContents (defaults to owner.webContents.send). */
   sendToOwner?(owner: BrowserWindow, channel: string, payload: unknown): void;
+  /** Optional logger for concise rejection warnings (never receives prompt text). */
+  warn?(message: string): void;
 }
 
 export interface DashboardPromptBridgeResponse {
@@ -48,35 +50,61 @@ export class DashboardPromptBridgeIpc implements IpcController {
       this.guard.markReady(event.sender);
     });
 
-    this.ipc.handle('dashboard-action:send-prompt', (event: IpcMainInvokeEvent, payload: unknown): DashboardPromptBridgeResponse => {
-      if (!this.isTrustedAppSender(event)) {
-        return { ok: false, reason: 'untrusted-sender' };
-      }
+    this.ipc.handle(
+      'dashboard-action:send-prompt',
+      (event: IpcMainInvokeEvent, payload: unknown, rawHostContext?: unknown): DashboardPromptBridgeResponse => {
+        if (!this.isTrustedAppSender(event)) {
+          this.logWarning('[DashboardPromptBridgeIpc] dashboard-action:send-prompt rejected: untrusted-sender');
+          return { ok: false, reason: 'untrusted-sender' };
+        }
 
-      const validated = this.guard.validateAndConsume(event.sender, payload);
-      if (!validated.ok) {
-        return { ok: false, reason: validated.reason };
-      }
+        const owner = this.deps.resolveOwnerWindow(event.sender);
+        if (!owner || owner.isDestroyed() || owner.webContents.isDestroyed()) {
+          this.logWarning('[DashboardPromptBridgeIpc] dashboard-action:send-prompt rejected: no-owner-window');
+          return { ok: false, reason: 'no-owner-window' };
+        }
 
-      const owner = this.deps.resolveOwnerWindow(event.sender);
-      if (!owner || owner.isDestroyed() || owner.webContents.isDestroyed()) {
-        return { ok: false, reason: 'no-owner-window' };
-      }
+        const hostContext = this.normalizeHostContext(rawHostContext);
+        const validated = this.guard.validateAndConsume(event.sender, payload, hostContext);
+        if (!validated.ok) {
+          this.logWarning(`[DashboardPromptBridgeIpc] dashboard-action:send-prompt rejected: ${ validated.reason }`);
+          return { ok: false, reason: validated.reason };
+        }
 
-      const openTabRequest = {
-        mode:              'chat' as const,
-        initialPrompt:     validated.prompt,
-        initialPromptMode: validated.mode,
-      };
+        const openTabRequest = {
+          mode:              'chat' as const,
+          initialPrompt:     validated.prompt,
+          initialPromptMode: validated.mode,
+        };
 
-      if (this.deps.sendToOwner) {
-        this.deps.sendToOwner(owner, 'internal-tab-view:open-workspace-tab', openTabRequest);
-      } else {
-        owner.webContents.send('internal-tab-view:open-workspace-tab', openTabRequest);
-      }
+        if (this.deps.sendToOwner) {
+          this.deps.sendToOwner(owner, 'internal-tab-view:open-workspace-tab', openTabRequest);
+        } else {
+          owner.webContents.send('internal-tab-view:open-workspace-tab', openTabRequest);
+        }
 
-      return { ok: true };
-    });
+        return { ok: true };
+      },
+    );
+  }
+
+  private normalizeHostContext(rawHostContext: unknown): DashboardPromptBridgeHostContext | undefined {
+    if (!rawHostContext || typeof rawHostContext !== 'object' || Array.isArray(rawHostContext)) {
+      return undefined;
+    }
+    const record = rawHostContext as Record<string, unknown>;
+    return {
+      userActivationActive: record.userActivationActive === true,
+      iframeFocused:        record.iframeFocused === true,
+    };
+  }
+
+  private logWarning(message: string): void {
+    if (this.deps.warn) {
+      this.deps.warn(message);
+    } else {
+      console.warn(message);
+    }
   }
 
   private isTrustedAppSender(event: IpcMainInvokeEvent): boolean {

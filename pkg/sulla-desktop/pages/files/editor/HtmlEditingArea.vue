@@ -26,8 +26,9 @@ import './html-builder/html-builder.js';
 
 type Peer={id:string;name:string;kind:'user'|'agent'};
 type DashboardActionPayload={action:'send-prompt';prompt:string;mode?:'new-chat'|'prefill'};
+type DashboardActionHostContext={userActivationActive:boolean;iframeFocused:boolean};
 type FrameRenderState={frame:HTMLIFrameElement;useSavedUrl:boolean;previewUrl:string};
-type Builder={setFilePath:(value:string)=>void;setSource:(value:string)=>void;setSavedSource:(value:string)=>void;syncSource:(source:string,savedSource:string)=>void;syncPreview?:(source:string,savedSource:string,previewUrl:string)=>void;setPreviewUrl:(value:string)=>void;setSandboxFlags:(value?:string,shouldRender?:boolean)=>void;reload:()=>void;setSaveState:(value:string)=>void;setPeers:(value:Peer[])=>void;setReadOnly:(value:boolean)=>void;setNavigationState:(canBack:boolean,canForward:boolean)=>void;destroy:()=>void};
+type Builder={setFilePath:(value:string)=>void;setSource:(value:string)=>void;setSavedSource:(value:string)=>void;syncSource:(source:string,savedSource:string)=>void;syncPreview?:(source:string,savedSource:string,previewUrl:string)=>void;setPreviewUrl:(value:string)=>void;setSandboxFlags:(value?:string,shouldRender?:boolean)=>void;reload:()=>void;setSaveState:(value:string)=>void;setPeers:(value:Peer[])=>void;setReadOnly:(value:boolean)=>void;setNavigationState:(canBack:boolean,canForward:boolean)=>void;showToast?:(message:string)=>void;destroy:()=>void};
 type BuilderApi={mount:(host:HTMLElement,options:Record<string,unknown>)=>Builder};
 declare global { var SullaHtmlBuilder:BuilderApi }
 const props=defineProps<{modelValue:string;readOnly:boolean;live?:EditorCollaboration|null;fileName?:string;filePath?:string;saveState?:string;peers?:Peer[];onBack?:()=>void;onRename?:(name:string)=>Promise<void>|void;onHistory?:()=>void;onShare?:()=>void;onSave?:()=>Promise<void>|void;onCreateBookmark?:()=>Promise<void>|void;assetBaseUrl?:string;previewUrl?:string;savedSource?:string;reloadKey?:number;sandboxFlags?:string;onFrameMessage?:(event:MessageEvent)=>void;onFrameRender?:(state:FrameRenderState)=>void;onOpenInBrowser?:()=>void;onNavigate?:(href:string)=>void;onOpenExternal?:(href:string)=>void;canBack?:boolean;canForward?:boolean;onNavigateHistory?:(direction:'back'|'forward')=>void}>();
@@ -39,11 +40,29 @@ function sourceEditorFactory(parent:HTMLElement,{value,readOnly,onChange}:{value
   return{setValue(next:string){const before=view.state.doc.toString();if(before!==next){applying=true;view.dispatch({changes:textPatch(before,next)});applying=false}},getValue(){return view.state.doc.toString()},revealRange(from:number,to:number){view.dispatch({selection:{anchor:from,head:to},effects:EditorView.scrollIntoView(from,{y:'center'})});view.focus()},focus(){view.focus()},destroy(){view.destroy()}};
 }
 function setToolbar(element: HTMLElement) { toolbar.value = element }
-function onPreviewBeforeLoad(): void {
-  void Promise.resolve(ipcRenderer.invoke('dashboard-action:mark-ready')).catch(() => undefined);
+function dashboardRejectionToast(reason: string): string {
+  return reason === 'cooldown' || reason === 'rate-limited'
+    ? 'Please wait a moment before sending another prompt.'
+    : 'Could not send dashboard prompt to chat.';
 }
-function onDashboardAction(payload: DashboardActionPayload): void {
-  void Promise.resolve(ipcRenderer.invoke('dashboard-action:send-prompt', payload)).catch(() => undefined);
+function onPreviewBeforeLoad(): void {
+  void Promise.resolve(ipcRenderer.invoke('dashboard-action:mark-ready')).catch(err => {
+    console.warn('[HtmlEditingArea] dashboard-action:mark-ready failed:', err instanceof Error ? err.message : String(err));
+  });
+}
+function onDashboardAction(payload: DashboardActionPayload, hostContext?: DashboardActionHostContext): void {
+  void Promise.resolve(ipcRenderer.invoke('dashboard-action:send-prompt', payload, hostContext))
+    .then(result => {
+      if (result?.ok) return;
+      const reason = typeof result?.reason === 'string' && result.reason ? result.reason : 'unknown';
+      console.warn('[HtmlEditingArea] dashboard-action:send-prompt rejected:', reason);
+      builder?.showToast?.(dashboardRejectionToast(reason));
+    })
+    .catch(err => {
+      const reason = err instanceof Error ? err.message : String(err);
+      console.warn('[HtmlEditingArea] dashboard-action:send-prompt rejected:', reason);
+      builder?.showToast?.(dashboardRejectionToast('ipc-error'));
+    });
 }
 function mount(){if(!host.value)return;builder=globalThis.SullaHtmlBuilder.mount(host.value,{onToolbarChange: setToolbar, source:props.modelValue,savedSource:props.savedSource??props.modelValue,previewUrl:props.previewUrl,sandboxFlags:props.sandboxFlags,onFrameMessage:props.onFrameMessage,onFrameRender:props.onFrameRender,fileName:props.fileName,filePath:props.filePath,readOnly:props.readOnly,saveState:props.saveState,peers:props.peers,sourceEditorFactory,onChange:(value:string)=>emit('update:modelValue',value),onBack:props.onBack,onRename:props.onRename,onHistory:props.onHistory,onShare:props.onShare,onSave:props.onSave,onCreateBookmark:props.onCreateBookmark,assetBaseUrl:props.assetBaseUrl,onOpenInBrowser:props.onOpenInBrowser,onNavigate:props.onNavigate,onOpenExternal:props.onOpenExternal,canBack:props.canBack,canForward:props.canForward,onNavigateHistory:props.onNavigateHistory,onPreviewBeforeLoad,onDashboardAction})}
 onMounted(mount);onBeforeUnmount(()=>builder?.destroy());

@@ -782,7 +782,7 @@
         return;
       }
       if (e.data.type === 'sulla-dashboard-action') {
-        const policy = previewPolicy(editing, options.canRunScripts);
+        const policy = previewPolicy(editing, options.canRunScripts, options.sandboxFlags);
         if (editing || !policy.run) return;
         if (e.data.action !== 'send-prompt' || typeof e.data.prompt !== 'string') return;
         const trimmed = e.data.prompt.trim();
@@ -790,7 +790,11 @@
         if (e.data.mode !== undefined && e.data.mode !== 'new-chat' && e.data.mode !== 'prefill') return;
         const mode = e.data.mode === 'prefill' ? 'prefill' : 'new-chat';
         if (typeof options.onDashboardAction === 'function') {
-          options.onDashboardAction({ action: 'send-prompt', prompt: trimmed, mode });
+          const hostContext = {
+            userActivationActive: Boolean(globalThis.navigator?.userActivation?.isActive),
+            iframeFocused: Boolean(host.ownerDocument?.activeElement === frame),
+          };
+          options.onDashboardAction({ action: 'send-prompt', prompt: trimmed, mode }, hostContext);
         }
         return;
       }
@@ -801,7 +805,7 @@
     addEventListener('message', onFrameMessage);
     const hostGestureIsolator = new HostChromeGestureIsolator({
       documentRef: host.ownerDocument,
-      shouldReset: () => !timers.isDisposed() && previewPolicy(editing, options.canRunScripts).run,
+      shouldReset: () => !timers.isDisposed() && previewPolicy(editing, options.canRunScripts, options.sandboxFlags).run,
       onReset: () => options.onPreviewBeforeLoad?.(),
     });
     hostGestureIsolator.attach();
@@ -861,7 +865,7 @@
     if ($('pOpen')) $('pOpen').onclick = () => options.onOpenInBrowser();
     frame.addEventListener('load', () => {
       if (timers.isDisposed()) return;
-      const run = previewPolicy(editing, options.canRunScripts).run;
+      const run = previewPolicy(editing, options.canRunScripts, options.sandboxFlags).run;
       if (!run && options.styleMode === 'cssom') applyCssomStyles(doc());
       if (!editing) return;
       const d = doc();
@@ -2673,6 +2677,11 @@
         if (options.readOnly) setEditing(false);
         const editTog = $('editTog');
         if (editTog) editTog.disabled = options.readOnly;
+      },
+      showToast(message) {
+        if (timers.isDisposed()) return;
+        const text = typeof message === 'string' ? message.trim() : '';
+        if (text) toast(text);
       },
       destroy() {
         timers.dispose();
