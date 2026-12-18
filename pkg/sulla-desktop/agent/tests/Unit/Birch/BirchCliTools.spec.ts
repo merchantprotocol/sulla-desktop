@@ -602,6 +602,44 @@ describe('Birch CLI tools (sulla birch/*)', () => {
     expect(harness.recordedCalls).toHaveLength(0);
   });
 
+  // Story: Agents passing explicit arguments: null to birch_call receive a clear input validation error while omitted or undefined arguments still default to {}
+  // Asked: 2026-12-17 · Source: Projects/sulla-desktop/acceptance-evidence/birch/acceptance-report-2026-12-18.md (BIRCH-4)
+  // Catches: BirchCallWorker silently coercing explicit arguments: null to {}, breaking missing-tool error precedence, or breaking omitted/undefined arguments default
+  it('birch_call rejects explicit arguments: null across object, JSON string, and nested input forms while preserving missing-tool precedence and omitted/undefined defaults', async() => {
+    const harness = createBirchHarness([
+      makeAccount('org-alpha', { label: 'Alpha Media', connected: true, active: true }),
+    ], 'org-alpha');
+    const callWorker = new BirchCallWorker(harness.provider);
+    callWorker.executionContext = makeExecutionContext();
+
+    // Explicit arguments: null must reject with ToolInputValidationError across all supported input shapes.
+    await expect(callWorker.call({ tool: 'list_workspaces', arguments: null })).rejects.toThrow(
+      new ToolInputValidationError('Input validation failed:\nExpected object for arguments'),
+    );
+    await expect(callWorker.call('{"tool":"list_workspaces","arguments":null}')).rejects.toThrow(
+      new ToolInputValidationError('Input validation failed:\nExpected object for arguments'),
+    );
+    await expect(callWorker.call({ input: { tool: 'list_workspaces', arguments: null } })).rejects.toThrow(
+      new ToolInputValidationError('Input validation failed:\nExpected object for arguments'),
+    );
+
+    // Missing required tool still takes precedence over arguments: null.
+    await expect(callWorker.call({ arguments: null })).rejects.toThrow(/Missing required field: tool/);
+
+    // Zero upstream MCP calls dispatched for rejected inputs.
+    expect(harness.recordedCalls).toHaveLength(0);
+
+    // Omitted and explicit undefined arguments still default to {} and succeed.
+    const omittedRes = await callWorker.call({ tool: 'list_workspaces' });
+    expect(omittedRes.success).toBe(true);
+    const undefinedRes = await callWorker.call({ tool: 'list_workspaces', arguments: undefined });
+    expect(undefinedRes.success).toBe(true);
+    expect(harness.recordedCalls).toEqual([
+      { accountId: 'org-alpha', tool: 'list_workspaces', arguments: {} },
+      { accountId: 'org-alpha', tool: 'list_workspaces', arguments: {} },
+    ]);
+  });
+
   // Story: Authenticated Birch CLI tools refuse to run without a verified executionContext and report clear reconnect errors when zero accounts are connected
   // Asked: 2026-12-17 · Source: BIRCH-INTEGRATION-BRIEF.md & ACCEPTANCE-birch-integration.md (AC-9)
   // Catches: unverified execution proceeding without executionContext or 0-account calls crashing instead of returning reconnect_required: true

@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-import { describe, expect, it, vi } from 'vitest';
+import { effectScope } from 'vue';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('electron', () => ({ ipcRenderer: { on: vi.fn(), removeListener: vi.fn(), invoke: vi.fn() }, default: {} }));
+const ipcMocks = vi.hoisted(() => ({
+  on:             vi.fn(),
+  removeListener: vi.fn(),
+  invoke:         vi.fn(),
+}));
 
-import { OAuthVaultGate, type OAuthVaultGateIpc } from './useOAuthConnection';
+vi.mock('electron', () => ({ ipcRenderer: ipcMocks, default: {} }));
+
+import { OAuthVaultGate, useOAuthConnection, type OAuthVaultGateIpc } from './useOAuthConnection';
 
 class FakeOAuthVaultIpc implements OAuthVaultGateIpc {
   readonly listeners = new Map<string, (...args: any[]) => void>();
@@ -34,5 +41,51 @@ describe('OAuthVaultGate', () => {
     const ipc = new FakeOAuthVaultIpc();
     await new OAuthVaultGate(ipc).waitUntilUnlocked(true);
     expect(ipc.invoke).not.toHaveBeenCalled();
+  });
+});
+
+describe('useOAuthConnection', () => {
+  beforeEach(() => {
+    ipcMocks.on.mockReset();
+    ipcMocks.removeListener.mockReset();
+    ipcMocks.invoke.mockReset();
+  });
+
+  // Story: UI-initiated OAuth flows forward accountLabel through integration-oauth:start so main-process OAuthService can defer Vault creation until after browser consent
+  // Asked: 2026-12-17 · Source: Projects/sulla-desktop/acceptance-evidence/birch/acceptance-report-2026-12-18.md (BIRCH-1, BIRCH-2)
+  // Catches: useOAuthConnection dropping accountLabel from the integration-oauth:start IPC payload
+  it('forwards accountId and accountLabel in integration-oauth:start IPC payload', async() => {
+    ipcMocks.invoke.mockImplementation(async(channel: string) => {
+      if (channel === 'vault:status') return { unlocked: true };
+      if (channel === 'integration-oauth:start') return { success: true };
+      return undefined;
+    });
+
+    const scope = effectScope();
+    try {
+      const connection = scope.run(() => useOAuthConnection('birch', 'Birch'))!;
+      const connected = await connection.start({
+        integrationId:   'birch',
+        oauthProviderId: 'birch',
+        accountId:       'acme-ads',
+        accountLabel:    'Acme Ads',
+        extraScopes:     ['mcp_read', 'mcp_write'],
+      });
+
+      expect(connected).toBe(true);
+      expect(connection.state.status).toBe('connected');
+      expect(ipcMocks.invoke).toHaveBeenCalledWith('integration-oauth:start', {
+        integrationId: 'birch',
+        providerId:    'birch',
+        clientId:      undefined,
+        clientSecret:  undefined,
+        accountId:     'acme-ads',
+        accountLabel:  'Acme Ads',
+        extraScopes:   ['mcp_read', 'mcp_write'],
+        firstRun:      undefined,
+      });
+    } finally {
+      scope.stop();
+    }
   });
 });
