@@ -256,13 +256,13 @@ describe('cloudLifecycle after v7 memorySyncV1 removal', () => {
     expect(decidePending).toBeTypeOf('function');
 
     await expect(listPending!({})).resolves.toEqual([]);
-    await expect(decidePending!({}, 'rec-1', 'approve')).resolves.toBe(false);
+    await expect(decidePending!({}, 'rec-1', 'confirm')).resolves.toBe(false);
 
     const status = await getCloudConnectionStatus();
     expect(status.objectSync).toEqual([
       { kind: 'vault', state: 'idle', health: null },
       { kind: 'usage', state: 'idle' },
     ]);
-    expect(status.objectSync.some(entry => entry.kind === 'memory')).toBe(false);
+    expect(status.objectSync.some(entry => String(entry.kind) === 'memory')).toBe(false);
   });
 });
