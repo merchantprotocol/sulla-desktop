@@ -142,7 +142,11 @@ describe('memory recall after identity observation removal', () => {
     const state = voiceState('What did we decide about updates?');
     const retrieve = ready();
 
-    await subconscious.runSubconsciousMiddleware(state, { includeObservations: true, multiDomainMemoryRecall: { retrieve } });
+    await subconscious.runSubconsciousMiddleware(state, {
+      includeObservations: true,
+      multiDomainMemoryRecall: { retrieve },
+      filesMemoryIndex: { readIndex: async () => null },
+    });
     const metadata = state.metadata as any;
 
     expect(retrieve).toHaveBeenCalledWith(expect.stringContaining('What did we decide about updates?'), expect.any(Number), undefined);
@@ -164,7 +168,11 @@ describe('memory recall after identity observation removal', () => {
         rendered: text, renderedCharacters: text.length, renderedBudget, windowedDomains: [] } as any;
     });
 
-    await subconscious.runSubconsciousMiddleware(state, { includeObservations: true, multiDomainMemoryRecall: { retrieve } });
+    await subconscious.runSubconsciousMiddleware(state, {
+      includeObservations: true,
+      multiDomainMemoryRecall: { retrieve },
+      filesMemoryIndex: { readIndex: async () => null },
+    });
 
     const wrapperCharacters = '<multi_domain_memory>\n'.length + '\n</multi_domain_memory>'.length;
     const brainWrapperCharacters = measureInjectedMemoryBlocks('x') - 1;
@@ -182,7 +190,11 @@ describe('memory recall after identity observation removal', () => {
     const retrieve = vi.fn(async () => { throw new Error('recall down') });
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
-    await subconscious.runSubconsciousMiddleware(state, { includeObservations: true, multiDomainMemoryRecall: { retrieve } as any });
+    await subconscious.runSubconsciousMiddleware(state, {
+      includeObservations: true,
+      multiDomainMemoryRecall: { retrieve } as any,
+      filesMemoryIndex: { readIndex: async () => null },
+    });
 
     expect((state.metadata as any).brainMemoryContext).toBe('');
     expect((state.metadata as any).multiDomainMemoryStats).toMatchObject({ status: 'unavailable' });

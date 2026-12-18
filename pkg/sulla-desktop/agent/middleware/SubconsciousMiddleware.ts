@@ -18,6 +18,7 @@
 
 import { isCliManagedLoop } from '../languagemodels/BaseLanguageModel';
 import { MEMORY_CHAR_BUDGET, measureInjectedMemoryBlocks } from '../memory/MemoryBudget';
+import { FilesMemoryIndexService, type FilesMemoryIndexPort } from '../memory/FilesMemoryIndexService';
 import type { MultiDomainObservationRecallResult } from '../memory/multiDomainRecall/MultiDomainObservationRecall';
 import { GraphRegistry, type DigestibleToolResult } from '../services/GraphRegistry';
 import { resolveAgentIdentity } from '../utils/agentIdentity';
@@ -158,6 +159,8 @@ export interface SubconsciousMiddlewareOptions {
   includeObservations: boolean;
   /** Optional caller-owned recall adapter; production lazily resolves the process provider. */
   multiDomainMemoryRecall?: MultiDomainMemoryRecallPort;
+  /** Optional caller-owned Files-backed Memory/MEMORY.md index reader; production uses FilesMemoryIndexService. */
+  filesMemoryIndex?: FilesMemoryIndexPort;
   /**
    * Live progress sink. The awaited subconscious phase blocks the primary
    * agent (recall is never time-limited by design), so without a signal the
@@ -239,6 +242,7 @@ export async function runSubconsciousMiddleware(
   const inputSource = String(meta.inputSource || '');
   const voiceTurn = inputSource === 'microphone' || inputSource === 'voice';
   if (meta.workflowNodeId || meta.activeWorkflow || meta.scopedWorkflowId) {
+    meta.fileMemoryIndexContext = '';
     console.log('[SubconsciousMiddleware] Skipped — running inside a workflow');
     return;
   }
@@ -248,6 +252,7 @@ export async function runSubconsciousMiddleware(
   const quotaWaitPolicy = new QuotaWaitParkingPolicy();
   if (quotaWaitPolicy.hasProviderStateForRoute(state)) {
     if (await quotaWaitPolicy.check(state)) {
+      meta.fileMemoryIndexContext = '';
       console.log('[SubconsciousMiddleware] Skipped — provider quota wait is active');
       return;
     }
@@ -264,6 +269,7 @@ export async function runSubconsciousMiddleware(
   meta.skillRecallContext = '';
   meta.subagentDirectoryContext = '';
   meta.brainMemoryContext = '';
+  meta.fileMemoryIndexContext = '';
   meta.brainMemoryStats = undefined;
   meta.multiDomainMemoryStats = undefined;
 
@@ -412,6 +418,26 @@ export async function runSubconsciousMiddleware(
       }
     })();
     awaitedTasks.push(timed('multi-domain-memory', 'Recalling multi-domain memory', multiDomainTask));
+
+    // Read Files-backed Memory/MEMORY.md index in parallel without progress() chatter.
+    launched.push('file-memory-index');
+    recallMeta.fileMemoryIndexContext = '';
+    const filesMemoryIndex = options.filesMemoryIndex ?? new FilesMemoryIndexService();
+    const indexTask: Promise<void> = (async(): Promise<void> => {
+      const indexStartedAt = Date.now();
+      try {
+        const indexContent = await filesMemoryIndex.readIndex();
+        if (typeof indexContent === 'string' && indexContent.trim()) {
+          recallMeta.fileMemoryIndexContext = indexContent;
+        }
+      } catch (error) {
+        console.warn('[SubconsciousMiddleware] file memory index read failed:', error instanceof Error ? error.message : String(error));
+      } finally {
+        timings['file-memory-index'] = Date.now() - indexStartedAt;
+        perf.log(`[SubconsciousTaskTiming] threadId=${ meta.threadId } task=file-memory-index durationMs=${ timings['file-memory-index'] }`);
+      }
+    })();
+    awaitedTasks.push(indexTask);
   }
   // R10. Team recall — lead agents (non-empty can_call) get a Team directory
   // ranked by the current situation (plus the shared "Calling your team"
@@ -449,7 +475,7 @@ export async function runSubconsciousMiddleware(
   // Recall is intentionally unbounded per Jonathon's standing rule. Wait for
   // every requested recall to finish; independent tasks still run in parallel.
   const settledResults = await Promise.allSettled(awaitedTasks);
-  const contextKeys = ['brainMemoryContext', 'brainMemoryStats', 'multiDomainMemoryStats', 'teamDirectoryContext', 'skillRecallContext', 'subagentDirectoryContext'];
+  const contextKeys = ['brainMemoryContext', 'brainMemoryStats', 'multiDomainMemoryStats', 'teamDirectoryContext', 'skillRecallContext', 'subagentDirectoryContext', 'fileMemoryIndexContext'];
   for (const key of contextKeys) meta[key] = recallMeta[key];
   const failures = settledResults.filter((result): result is PromiseRejectedResult => result.status === 'rejected');
   const elapsed = Date.now() - startTime;
@@ -461,11 +487,12 @@ export async function runSubconsciousMiddleware(
   }
 
   const brainRecallLen = ((state.metadata as any).brainMemoryContext || '').length;
-  console.log(`[SubconsciousMiddleware] Complete in ${ elapsed }ms | ${ settledResults.length - failures.length }/${ settledResults.length } succeeded | brainMemoryContext: ${ brainRecallLen } chars`);
+  const fileMemoryIndexChars = ((state.metadata as any).fileMemoryIndexContext || '').length;
+  console.log(`[SubconsciousMiddleware] Complete in ${ elapsed }ms | ${ settledResults.length - failures.length }/${ settledResults.length } succeeded | brainMemoryContext: ${ brainRecallLen } chars | fileMemoryIndexContext: ${ fileMemoryIndexChars } chars`);
 
   // Perf: total blocking prelude + per-sub-agent breakdown (which one dominates).
   const breakdown = Object.entries(timings).map(([n, ms]) => `${ n }=${ ms }ms`).join(', ');
-  perf.log(`[SubconsciousTiming] threadId=${ (state.metadata as any).threadId } totalMs=${ elapsed } launched=[${ launched.join(', ') }] skipped=[${ skipped.join(', ') }] timings=[${ breakdown }] brainChars=${ brainRecallLen }`);
+  perf.log(`[SubconsciousTiming] threadId=${ (state.metadata as any).threadId } totalMs=${ elapsed } launched=[${ launched.join(', ') }] skipped=[${ skipped.join(', ') }] timings=[${ breakdown }] brainChars=${ brainRecallLen } fileMemoryIndexChars=${ fileMemoryIndexChars }`);
 }
 
 // ============================================================================

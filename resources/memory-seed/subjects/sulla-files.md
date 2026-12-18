@@ -7,36 +7,38 @@ aliases: [Files, file manager, /mnt/sulla-files, FUSE mount, documents, where to
 ---
 
 ## Overview
-Sulla Files is the human's area: the human's own managed file system and File Manager. An agent working there is responsible for keeping it to the human's standards. It is not a place to dump thoughts, notes, logs, scratch work, or garbage. Put only work the human would open—finished deliverables, plans, decisions, reference material, and project files—in the right existing folder.
+Sulla Files is the human's area: the human's own managed file system and File Manager. An agent working there is responsible for keeping it to the human's standards. Outside the designated `/mnt/sulla-files/Memory/` folder for durable agent memory files (see `sulla-files-memory`), put only work the human would open—finished deliverables, plans, decisions, reference material, and project files—in the right existing folder. Ephemeral scratch, logs, worker briefs, test data, and build output never belong in Files; keep those in your container working directory or `/tmp`.
 
-The Files service exposes the managed surface at `/mnt/sulla-files` through an authenticated FUSE mount in the VM, workflow runners, and agent containers. Normal reads and writes on that mount are versioned and audited; the current publication state depends on the file's policy. Agent writes to approval-controlled files are drafts until the human approves publication in Decide. Memory and standard Projects paths publish immediately when their collection does not require approval. The File Manager and agent access share the same service-backed files, not a private copy.
+The Files service exposes the managed surface at `/mnt/sulla-files` through an authenticated FUSE mount in the VM, workflow runners, and agent containers. Normal reads and writes on that mount are versioned and audited. New versions become `draft` only when per-file `require_approval = true` is set or when an agent writes under `Use Cases/%` (outside logs); all other agent writes in the home collection—including `Memory/%`, `Projects/%`, and normal home files—publish immediately with no Decide approval step. The File Manager and agent access share the same service-backed files, not a private copy.
 
 ## Facts
 - The mount supports list, stat, read, create, truncate, positional write, flush, fsync, rename, mkdir, unlink, rmdir, and close; hard links, symlinks, xattrs, locks, mmap, cross-collection moves, and executable workloads fail closed.
 - Collections appear as stable top-level directories under `/mnt/sulla-files`; host paths and source capabilities do not enter the VM or agent containers.
 - Canonical paths are relative POSIX paths; `..`, backslashes, symlink traversal, raw host paths, and protected wallet or vault names are rejected.
-- Agent tool paths passed to `files/history`, `files/restore`, and `files/link` must be absolute `/mnt/sulla-files/...` paths when using a path.
+- `FilesTool.resolvePath()` accepts both `/mnt/sulla-files/...` paths and Files-relative paths (for example `Memory/MEMORY.md`) across path-accepting `files/*` tools, and `files/list` accepts `path` without requiring `collection_id`.
+- New versions become `draft` only when per-file `require_approval = true` or when an agent writes under `Use Cases/%` (outside logs); all other agent writes in the home collection—including `Memory/%` and `Projects/%`—publish immediately with no Decide approval step.
 - A draft is visible to agents with access, while the human sees the published version plus a draft-pending state; only a published Use Case version is runtime-active.
-- `Memory/` and `Projects/` publish immediately only when the target collection does not require approval; an approval-required collection can still produce drafts.
-- Files keeps versions, records audit attribution, enforces locks and retention, and can restore an older version as a new version.
+- `/mnt/sulla-files/Memory/` (with `Memory/MEMORY.md`, `Memory/sulla/`, `Memory/claude-code/`, and `Memory/codex/`) is the designated, immediately published folder for durable agent memory files.
+- Files keeps versions, records audit attribution, enforces locks and retention, and restores an older version as a new current version via `files/restore` (which requires both `version_id` and `expected_version_id`).
+- `files/share_in_chat` returns a private owner/org-scoped chat card (`chatLink`) and authenticated mobile URL (`mobileUrl`), whereas `files/link` creates an intentionally public Sulla Cloud share URL (revoked with `files/revoke_link`).
 - `_folder-metadata.yaml` is the File Manager's folder-description file; folder metadata is also served by the Files metadata API.
-- The current folder map is live Files data: obtain it with `sulla files/where` or the Files search/list tools instead of embedding it in a system prompt.
+- The current folder map is live Files data: obtain it with `sulla files/where` or `sulla files/search` / `sulla files/list` instead of embedding it in a system prompt.
 - Agents can save files up to 64 MiB through `/mnt/sulla-files`; larger writes fail with `EFBIG` and leave the mount serving other requests.
 
 ## Rules
 - DO: Treat Files as the human's shared desk. Why: every file left there is part of the human's workspace and standards.
-- DO: Save only a deliverable, plan, decision, reference item, or project file the human would open.
+- DO: Save finished deliverables, plans, decisions, reference material, and project files in the right human folder, and keep durable agent memory documents strictly inside `/mnt/sulla-files/Memory/`.
 - DO: Search with `sulla files/search '{"query":"<topic>"}'` and locate a destination with `sulla files/where '{"what":"<deliverable>"}'` before creating anything.
 - DO: Read the destination folder's `_folder-metadata.yaml` before saving. Why: its description and naming hint tell you what belongs there.
 - DO: Update an existing file in place. Why: Files already keeps versions, so duplicates hide the canonical document.
 - DO: Describe a new folder immediately with `sulla files/create_folder` and a real purpose; do not make a folder for one file.
 - DO: Keep project state in `Projects/<slug>/PROJECT.md` and `TASKS.md`; keep plans, specs, decisions, and progress in that project folder.
 - DO: Keep Use Case artifacts under `Use Cases/<type>/<slug>/` as drafts, then request publication through `sulla files/request_publish` so the human can approve in Decide.
-- DO: Keep scratch, logs, briefs, test data, and build output in your own container's working directory or `/tmp`; keep only durable deliverables in Files.
-- DO: Open a finished deliverable for the human with `sulla files/open '{"path":"<path>"}'`. Why: it uses the same editor or viewer as a File Manager click.
-- DO: Use `sulla files/history` and `sulla files/versions` to inspect history before restoring; use `sulla files/restore` to make an older version current as a new version.
-- DO: Prepare share links with `sulla files/link`; revoke them with `sulla files/revoke_link` when the human authorizes it.
-- DON'T: Put scratch, drafts of drafts, worker briefs, logs, build output, test data, or notes to yourself in Files. Why: Files is the human's workspace, not agent storage.
+- DO: Keep ephemeral scratch, logs, briefs, test data, and build output in your own container's working directory or `/tmp`; keep only durable deliverables and `Memory/` docs in Files.
+- DO: Open a finished deliverable for the human with `sulla files/open '{"path":"<path>"}'` (supports `placement` `inline`, `pane`, or `tab`). Why: it uses the same editor or viewer as a File Manager click.
+- DO: Use `sulla files/history` and `sulla files/versions` to inspect history before restoring; pass both `version_id` and `expected_version_id` to `sulla files/restore`.
+- DO: Use `sulla files/share_in_chat` for private owner/org-scoped sharing in chat, and `sulla files/link` only when an intentionally public share URL is requested (revoking it with `sulla files/revoke_link` when done).
+- DON'T: Put ephemeral scratch, drafts of drafts, worker briefs, logs, build output, test data, or throwaway notes in Files (including inside `Memory/`). Why: Files is for durable human work and curated agent memory, not scratch storage.
 - DON'T: Make `-v2`, `-new`, `-copy`, or `-final` names. Why: version history is already built in.
 - DON'T: Delete, move, or rename the human's Files unless the task explicitly requests the change; back up first and verify. Why: those changes alter the human's workspace and may be irreversible.
 - DON'T: Work around locks, retention, protected paths, or the publication gate. Why: the Files service is the authority for custody and lifecycle.
