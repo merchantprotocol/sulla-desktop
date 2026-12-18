@@ -98,10 +98,17 @@ export class LiveDocumentSessionController {
       if (generation !== this.host.getGeneration()) return;
     }
 
-    let bufferedStatus: LiveConnectionState = 'syncing';
-    let bufferedPeers: LivePeer[] = [];
-    let bufferedRecoveryDrafts: readonly string[] = [];
-    let bufferedEditingBlocked = false;
+    const buffered: {
+      status: LiveConnectionState;
+      peers: LivePeer[];
+      recoveryDrafts: readonly string[];
+      editingBlocked: boolean;
+    } = {
+      status: 'syncing',
+      peers: [],
+      recoveryDrafts: [],
+      editingBlocked: false,
+    };
 
     const session = this.factory(
       source,
@@ -110,13 +117,13 @@ export class LiveDocumentSessionController {
         if (generation !== this.host.getGeneration() || this.active !== session) return;
         const wasClean = this.host.getContent() === this.host.getSavedContent();
         this.host.setContent(value);
-        if (wasClean && (bufferedStatus === 'live' || !this.bindingExposed)) {
+        if (wasClean && (buffered.status === 'live' || !this.bindingExposed)) {
           this.host.setSavedContent(value);
         }
       },
       value => {
         if (generation !== this.host.getGeneration()) return;
-        bufferedStatus = value;
+        buffered.status = value;
         if (this.active !== session) return;
         this.host.setLiveState(value);
         if (value === 'live' && !this.host.isSaving() && !this.host.hasConflict()) {
@@ -125,19 +132,19 @@ export class LiveDocumentSessionController {
       },
       value => {
         if (generation !== this.host.getGeneration()) return;
-        bufferedPeers = value;
+        buffered.peers = value;
         if (this.active !== session) return;
         this.host.setPeers(value);
       },
       drafts => {
         if (generation !== this.host.getGeneration()) return;
-        bufferedRecoveryDrafts = drafts;
+        buffered.recoveryDrafts = drafts;
         if (this.active !== session) return;
         this.host.setRecoveryDrafts(drafts);
       },
       blocked => {
         if (generation !== this.host.getGeneration()) return;
-        bufferedEditingBlocked = blocked;
+        buffered.editingBlocked = blocked;
         if (this.active !== session) return;
         this.host.setEditingBlocked(blocked);
       },
@@ -186,7 +193,7 @@ export class LiveDocumentSessionController {
       if (crdtText !== localContent) {
         this.host.setContent(crdtText);
       }
-      if (wasClean && bufferedStatus === 'live') {
+      if (wasClean && buffered.status === 'live') {
         this.host.setSavedContent(crdtText);
       }
     }
@@ -196,11 +203,11 @@ export class LiveDocumentSessionController {
     this.activeGeneration = generation;
     this.activeFileId = fileId;
 
-    this.host.setRecoveryDrafts(bufferedRecoveryDrafts);
-    this.host.setEditingBlocked(bufferedEditingBlocked);
-    this.host.setPeers(bufferedPeers);
-    this.host.setLiveState(bufferedStatus);
-    if (bufferedStatus === 'live' && !this.host.isSaving() && !this.host.hasConflict() && !hasUnsavedLocalEdits) {
+    this.host.setRecoveryDrafts(buffered.recoveryDrafts);
+    this.host.setEditingBlocked(buffered.editingBlocked);
+    this.host.setPeers(buffered.peers);
+    this.host.setLiveState(buffered.status);
+    if (buffered.status === 'live' && !this.host.isSaving() && !this.host.hasConflict() && !hasUnsavedLocalEdits) {
       this.host.setSavedContent(this.host.getContent());
     }
     this.bindingExposed = true;
