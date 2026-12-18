@@ -248,7 +248,8 @@ export class LegacyTranscriptImporter {
         }
         if (threadCursor?.log_file === item.file
           && threadCursor.file_identity === fileIdentity
-          && threadCursor.byte_offset >= importEnd) continue;
+          && threadCursor.byte_offset >= importEnd
+          && threadCursor.byte_offset <= stat.size) continue;
 
         counts.files += 1;
         let hasMore: boolean;
