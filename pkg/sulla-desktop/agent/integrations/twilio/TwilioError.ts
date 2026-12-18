@@ -39,7 +39,7 @@ export class TwilioError extends Error {
     if (errorCode === 'approval_denied' || errorCode === 'approval_rejected') {
       return new TwilioError(403, 'Twilio request was denied by the user. Nothing was sent.');
     }
-    if (errorCode === 'approval_expired') {
+    if (errorCode === 'approval_expired' || errorCode === 'approval_not_pending') {
       return new TwilioError(403, 'Twilio approval request expired before confirmation. Nothing was sent.');
     }
     if (errorCode === 'approval_unavailable') {
@@ -83,6 +83,10 @@ export class TwilioError extends Error {
       }
       if (error.code === 'upstream_unavailable') {
         return new TwilioError(502, 'Twilio did not return a response. Check whether a write succeeded before retrying.');
+      }
+      if (error.code === 'invalid_upstream_response') {
+        const cleaned = TwilioError.sanitizeMessage(error.message);
+        return new TwilioError(502, cleaned || 'Twilio returned an invalid upstream response.');
       }
       if (error.status === 400) {
         return new TwilioError(400, TwilioError.sanitizeMessage(error.message));

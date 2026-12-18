@@ -28,7 +28,12 @@ export class TwilioWorker extends BaseTool {
   protected async _validatedCall(input: Record<string, unknown>): Promise<ToolResponse> {
     try {
       const metadata = this.state?.metadata;
-      const signals: AbortSignal[] = [this.approvalSignal, metadata?.options?.abort?.signal].filter(Boolean);
+      const signals = Array.from(
+        new Set(
+          [this.twilioCaller?.signal, this.approvalSignal, metadata?.options?.abort?.signal]
+            .filter((s): s is AbortSignal => Boolean(s)),
+        ),
+      );
       const result = await this.client().named(this.name.replace(/^twilio_/, ''), input, {
         ...this.twilioCaller,
         execution:      this.executionContext,

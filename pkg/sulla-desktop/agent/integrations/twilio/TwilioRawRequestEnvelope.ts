@@ -32,8 +32,12 @@ const BLOCKED_HEADERS: readonly string[] = Object.freeze([
   'upgrade',
   'expect',
   'content-type',
+  'x-http-method-override',
+  'x-method-override',
+  'x-http-method',
+  'forwarded',
 ]);
-const METHOD_OVERRIDE_KEY_PATTERN = /^(?:_method|x[-_]http[-_]method(?:[-_]override)?|x[-_]method[-_]override)$/i;
+const METHOD_OVERRIDE_KEY_PATTERN = /^(?:_?method|x[-_]http[-_]method(?:[-_]override)?|x[-_]method[-_]override)$/i;
 const BUY_NUMBER_PATH_PATTERN = /^\/2010-04-01\/Accounts\/AC[0-9a-fA-F]{32}\/IncomingPhoneNumbers(?:\.json|\/(?:Local|TollFree|Mobile)(?:\.json)?)?$/i;
 const ACCOUNT_RESOURCE_PATH_PATTERN = /^\/2010-04-01\/Accounts\/AC[0-9a-fA-F]{32}(?:\.json)?$/i;
 const NUMBER_RESOURCE_PATH_PATTERN = /^\/2010-04-01\/Accounts\/AC[0-9a-fA-F]{32}\/IncomingPhoneNumbers\/PN[0-9a-fA-F]{32}(?:\.json)?$/i;
@@ -291,6 +295,7 @@ export class TwilioRawRequestEnvelope {
       throw new TwilioError(400, `invalid_operation: Twilio allows at most ${ MAX_HEADER_COUNT } custom headers.`);
     }
     const validated: Record<string, string> = {};
+    const seen = new Set<string>();
     for (const [key, value] of entries) {
       if (!HEADER_NAME_PATTERN.test(key)) {
         throw new TwilioError(400, `invalid_operation: Twilio header name "${ this.safeName(key) }" is invalid.`);
@@ -299,9 +304,13 @@ export class TwilioRawRequestEnvelope {
       if (BLOCKED_HEADERS.includes(lower) || lower.startsWith('proxy-') || lower.startsWith('x-forwarded-')) {
         throw new TwilioError(400, `invalid_operation: Twilio header "${ this.safeName(key) }" is not allowed.`);
       }
+      if (seen.has(lower)) {
+        throw new TwilioError(400, `invalid_operation: Duplicate Twilio header "${ this.safeName(key) }" is not allowed.`);
+      }
       if (typeof value !== 'string' || value.length > MAX_HEADER_VALUE_LENGTH || HEADER_FORBIDDEN_VALUE_PATTERN.test(value)) {
         throw new TwilioError(400, `invalid_operation: Twilio header value for "${ this.safeName(key) }" must be a single-line string without control characters.`);
       }
+      seen.add(lower);
       validated[key] = value;
     }
     return validated;
