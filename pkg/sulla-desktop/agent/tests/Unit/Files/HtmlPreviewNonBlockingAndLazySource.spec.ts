@@ -271,10 +271,10 @@ describe('DocumentEditorShell · parallel non-blocking HTML preview, lazy source
     expect(dataSource.preview).not.toHaveBeenCalled();
 
     // Clicking Edit triggers lazy source load once (and clicking Source while in-flight deduplicates to the same promise).
-    const editBtn = wrapper.element.querySelector<HTMLButtonElement>('#editTog')!;
+    const editBtn = wrapper.element.querySelector('#editTog') as HTMLButtonElement | null;
     expect(editBtn).not.toBeNull();
-    editBtn.click();
-    const sourceViewBtn = wrapper.element.querySelector<HTMLButtonElement>('[data-v="source"]');
+    editBtn!.click();
+    const sourceViewBtn = wrapper.element.querySelector('[data-v="source"]') as HTMLButtonElement | null;
     sourceViewBtn?.click();
     await flushPromises();
 
@@ -393,7 +393,7 @@ describe('DocumentEditorShell · parallel non-blocking HTML preview, lazy source
     await nextTick();
 
     // Start lazy source fetch for v1 (stays in flight), then reload with v2 before v1 finishes.
-    wrapper.element.querySelector<HTMLButtonElement>('#editTog')!.click();
+    (wrapper.element.querySelector('#editTog') as HTMLButtonElement).click();
     await flushPromises();
     expect(dataSource.preview).toHaveBeenCalledTimes(1);
 
@@ -412,7 +412,7 @@ describe('DocumentEditorShell · parallel non-blocking HTML preview, lazy source
     expect(dataSource.saveContent).not.toHaveBeenCalled();
 
     // Clicking Edit now fetches v2 fresh.
-    wrapper.element.querySelector<HTMLButtonElement>('#editTog')!.click();
+    (wrapper.element.querySelector('#editTog') as HTMLButtonElement).click();
     await flushPromises();
     expect(dataSource.preview).toHaveBeenCalledWith('file_html_1', 'ver-2');
   });
