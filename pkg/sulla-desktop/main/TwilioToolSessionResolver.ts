@@ -336,7 +336,8 @@ export class TwilioToolSessionResolver {
         sessionContext.agent_id !== forwarded.agent_id || sessionContext.pod_id !== forwarded.pod_id ||
         sessionContext.job_id !== forwarded.job_id || sessionContext.thread_id !== forwarded.thread_id ||
         sessionContext.task_index !== forwarded.task_index || sessionContext.device_id !== forwarded.device_id ||
-        runtime.taskIndex !== forwarded.task_index) {
+        runtime.taskIndex !== forwarded.task_index ||
+        !Array.isArray(sessionContext.scopes) || !scopeAllows(sessionContext.scopes, 'twilio', name)) {
       this.denyForwarded();
     }
 
