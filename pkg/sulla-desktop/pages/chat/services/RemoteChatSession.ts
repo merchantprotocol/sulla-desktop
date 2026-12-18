@@ -12,6 +12,7 @@ import type { RecordedField } from '../models/LiveThreadEdits';
 import type { RemoteThreadBinding } from '../models/Thread';
 import { asMessageId, type MessageId } from '../types/chat';
 import { RemoteChatHistory } from './RemoteChatHistory';
+import { RemoteDeviceInventoryCache } from './RemoteDeviceInventoryCache';
 import type { PendingThreadRestore } from './ThreadDbRestore';
 import { RemoteUnsentMessages } from './RemoteUnsentMessages';
 
@@ -69,7 +70,8 @@ export class RemoteChatSession {
 
   constructor(private readonly chat: ChatController, private readonly transport: RemoteChatTransport,
     private readonly acceptedDraft: (text: string) => void, private readonly active: () => boolean,
-    private readonly restore: PendingThreadRestore | null = null) {
+    private readonly restore: PendingThreadRestore | null = null,
+    private readonly inventoryCache: RemoteDeviceInventoryCache = new RemoteDeviceInventoryCache()) {
     this.history = new RemoteChatHistory((...args) => transport.history(...args));
     this.running = chat.remoteRunning;
     this.unsent = new RemoteUnsentMessages(chat);
@@ -91,7 +93,7 @@ export class RemoteChatSession {
       this.unsubscribe();
       clearTimeout(this.inventoryTimer);
       this.inventory = '';
-      this.offline(true);
+      this.offline(true, false);
       this.chat.remoteStop = undefined;
       this.chat.remoteResend = undefined;
       this.chat.remoteDraftSelected = false;
@@ -133,18 +135,18 @@ export class RemoteChatSession {
   private ready(scope: Scope): void {
     const previous = this.inventoryScope;
     if (previous && (previous.accountId !== scope.accountId || previous.workspaceId !== scope.workspaceId
-        || previous.deviceId !== scope.deviceId)) this.offline(true);
+        || previous.deviceId !== scope.deviceId)) this.offline(true, true);
     this.inventoryScope = this.scope = scope;
     if (this.active() && !this.inventory) {
       this.inventory = crypto.randomUUID();
       const requestId = this.inventory;
       this.inventoryRows = [];
-      const cached = this.pickerDevices.value.slice(0, 24).map(({ id, keyTag }) => ({ id, keyTag }));
+      const cached = this.mergedKnownDevices(scope).slice(0, 24).map(({ id, keyTag }) => ({ id, keyTag }));
       void this.send({ type: 'relay_inventory', requestId, cached });
       this.inventoryTimer = setTimeout(() => {
         if (this.inventory !== requestId) return;
         this.inventory = '';
-        this.applyInventory();
+        this.applyInventory(undefined, true);
       }, 8000);
     }
     const binding = this.bound.value;
@@ -157,11 +159,32 @@ export class RemoteChatSession {
     else this.subscribe(binding);
   }
 
-  private applyInventory(offline: unknown = []): void {
+  private mergedKnownDevices(scope: Scope | undefined): { id: string; name: string; keyTag?: string }[] {
+    const seen = new Set<string>();
+    const merged: { id: string; name: string; keyTag?: string }[] = [];
+    const persisted = scope ? this.inventoryCache.read(scope) : [];
+    for (const device of [...this.pickerDevices.value, ...persisted]) {
+      if (seen.has(device.id)) continue;
+      seen.add(device.id);
+      merged.push({ id: device.id, name: device.name, keyTag: device.keyTag });
+    }
+    return merged;
+  }
+
+  private applyInventory(offline: unknown = [], timedOut = false): void {
     const current = new Set(this.inventoryRows.map(device => device.id));
-    const previous = this.pickerDevices.value;
-    this.offlineDevices.value = Array.isArray(offline) ? previous.filter(device => !current.has(device.id) && offline.includes(device.id))
-      .map(({ id, name, keyTag }) => ({ id, name, keyTag, models: [] })) : [];
+    if (timedOut) {
+      this.offlineDevices.value = this.offlineDevices.value.filter(device => !current.has(device.id));
+    } else {
+      const pool = this.mergedKnownDevices(this.scope);
+      this.offlineDevices.value = Array.isArray(offline)
+        ? pool.filter(device => !current.has(device.id) && offline.includes(device.id))
+          .map(({ id, name, keyTag }) => ({ id, name, keyTag, models: [] }))
+        : [];
+      if (this.scope) {
+        this.inventoryCache.write(this.scope, [...this.inventoryRows, ...this.offlineDevices.value]);
+      }
+    }
     this.devices.value = this.inventoryRows;
     this.redactUnavailableSelection();
     const scope = this.scope;
@@ -215,8 +238,9 @@ export class RemoteChatSession {
     }
   }
 
-  private offline(invalidate = false): void {
+  private offline(invalidate = false, clearPersistedCache = false): void {
     this.unsubscribe(false);
+    if (clearPersistedCache && this.inventoryScope) this.inventoryCache.clear(this.inventoryScope);
     this.offlineDevices.value = invalidate ? [] : this.pickerDevices.value.map(({ id, name, keyTag }) => ({ id, name, keyTag, models: [] }));
     this.devices.value = [];
     if (invalidate) {
@@ -408,8 +432,8 @@ export class RemoteChatSession {
 
   private async receive(frame: Frame): Promise<void> {
     if (this.disposed) return;
-    if (frame.type === 'viewer_invalidated') { this.offline(true); return }
-    if (frame.type === 'viewer_disconnected') { this.offline(); return }
+    if (frame.type === 'viewer_invalidated') { this.offline(true, true); return }
+    if (frame.type === 'viewer_disconnected') { this.offline(false, false); return }
     if (frame.type === 'relay_device_ready' && typeof frame.accountId === 'string' && typeof frame.workspaceId === 'string') {
       this.ready({ accountId: frame.accountId, workspaceId: frame.workspaceId, deviceId: typeof frame.deviceId === 'string' ? frame.deviceId : undefined });
       return;
