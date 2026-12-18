@@ -221,7 +221,7 @@
       "placements": [
         "desktop"
       ],
-      "relayable": false,
+      "relayable": true,
       "sideEffect": "write",
       "credential": {
         "integration": "birch"
