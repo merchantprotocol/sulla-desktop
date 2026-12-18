@@ -19,8 +19,8 @@ export interface MemoryAgentDefinitionLookup {
 
 /**
  * Turn-finished hook for the memory writer inbox. Fire-and-forget: it never
- * throws, never awaits on the chat path, and logs its own failures. Applies
- * the same skips as v7 memory: workflow runs and agents whose definition sets
+ * throws, never awaits on the chat path, and logs its own failures. Skips
+ * workflow runs, subconscious threads, and agents whose definition sets
  * config.injectObservations === false. Never queues a memory writer's own
  * thread (memory-writer:*), so a writer can never wake itself.
  */

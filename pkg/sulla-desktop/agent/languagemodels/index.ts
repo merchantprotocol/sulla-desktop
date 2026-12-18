@@ -206,7 +206,7 @@ export class LLMRegistryImpl {
 
   /**
    * Subconscious-aware service. Subconscious agents (memory recall,
-   * V7 memory writer, summarizer) and spawned sub-agents run here at the
+   * domain memory writers, summarizer) and spawned sub-agents run here at the
    * 'fast' tier by default — cheap, quick recon so the orchestrator doesn't
    * burn expensive tokens on file searching.
    *

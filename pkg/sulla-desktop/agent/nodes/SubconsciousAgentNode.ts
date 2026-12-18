@@ -289,7 +289,7 @@ export class SubconsciousAgentNode extends BaseNode {
     } as BaseThreadState;
   }
 
-  /** Silent V7 memory passes must not emit into a parent turn that has ended. */
+  /** Silent background domain memory writer passes must not emit into a parent turn that has ended. */
   private isSilentAgent(state: BaseThreadState): boolean {
     const meta = state.metadata as any;
     return meta.subconsciousSilent === true;
