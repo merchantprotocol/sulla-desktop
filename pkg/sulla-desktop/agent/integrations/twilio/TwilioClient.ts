@@ -45,6 +45,7 @@ import type {
 } from '../../../../../services/sulla-vault/src/contracts';
 import type { LocalVaultBrokerClient } from '../../../vault-broker';
 import type { HumanWaitScope } from '../../services/HumanWaitAwareDeadline';
+import { VaultAskFirstApprovalBridge } from '../../services/VaultAskFirstApprovalBridge';
 import type { VaultAskFirstExecutor } from '../../services/VaultAskFirstApprovalTypes';
 import type { ToolExecutionContext } from '../../tools/executionContext';
 
@@ -214,11 +215,11 @@ export class TwilioClient {
     this.fileWriter = ports.fileWriter ?? new LocalTwilioRecordingFileWriter();
   }
 
-  static createDesktop(approvalBridge?: VaultAskFirstExecutor): TwilioClient {
+  static createDesktop(approvalBridge: VaultAskFirstExecutor = VaultAskFirstApprovalBridge.createDesktop()): TwilioClient {
     const provider = configuredVaultBrokerProvider;
     return new TwilioClient({
-      broker:  provider.requireConfiguredCredentialBroker(),
-      ...(approvalBridge ? { approvalBridge } : {}),
+      broker: provider.requireConfiguredCredentialBroker(),
+      approvalBridge,
       context: async(caller, accountId) => {
         let execution = caller.execution;
         if (caller.revalidate) {

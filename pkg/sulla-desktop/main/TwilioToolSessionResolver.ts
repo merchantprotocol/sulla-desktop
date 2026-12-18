@@ -141,10 +141,17 @@ export class TwilioToolSessionResolver {
       throw new TwilioError(403, `${ TWILIO_CONTAINER_DENIAL }: forwarded Twilio authorization expired.`);
     }
     const boundedSignal = this.boundSignalToExpiry(lifetime.signal, sessionExpiresAt, lifetime.dispose);
+    const sessionMetadata = resolved.kind === 'local'
+      ? (resolved.session.state?.metadata as Record<string, unknown> | undefined)
+      : undefined;
+    const channel = typeof sessionMetadata?.wsChannel === 'string' && sessionMetadata.wsChannel.trim()
+      ? sessionMetadata.wsChannel.trim()
+      : undefined;
     worker.bindTwilioCaller({
       execution,
       deadlineAt,
       signal:     boundedSignal,
+      ...(channel ? { channel } : {}),
       toolName:   name,
       revalidate: async() => {
         if (boundedSignal.aborted || this.now() >= sessionExpiresAt) {
@@ -250,10 +257,15 @@ export class TwilioToolSessionResolver {
       throw new TwilioError(403, 'The Twilio session authorization expired.');
     }
     const boundedSignal = this.boundSignalToExpiry(lifetime.signal, sessionExpiresAt, lifetime.dispose);
+    const sessionMetadata = resolved.state?.metadata as Record<string, unknown> | undefined;
+    const channel = typeof sessionMetadata?.wsChannel === 'string' && sessionMetadata.wsChannel.trim()
+      ? sessionMetadata.wsChannel.trim()
+      : undefined;
     return {
       execution:  resolved.execution,
       deadlineAt,
       signal:     boundedSignal,
+      ...(channel ? { channel } : {}),
       toolName:   name,
       revalidate: async() => {
         if (boundedSignal.aborted || this.now() >= sessionExpiresAt) {
@@ -279,10 +291,13 @@ export class TwilioToolSessionResolver {
     }
 
     const isTrustedRemoteIssuer = typeof forwarded.iss === 'string' && TRUSTED_REMOTE_ISSUERS.includes(forwarded.iss);
-    const isMarkedOnServer = forwarded.on_server === true && typeof forwarded.iss === 'string' && forwarded.iss.trim().length > 0;
+    const isMarkedOnServer = forwarded.on_server === true &&
+      typeof forwarded.iss === 'string' &&
+      forwarded.iss.trim().length > 0 &&
+      forwarded.iss !== 'sulla-desktop';
     const onServer = forwarded.on_server === true || forwarded.iss !== 'sulla-desktop';
 
-    if (sessionId === undefined && (isMarkedOnServer || isTrustedRemoteIssuer)) {
+    if (sessionId === undefined && (isTrustedRemoteIssuer || isMarkedOnServer)) {
       return this.resolveRemoteForwardedContext(name, forwarded, now, accountId);
     }
 

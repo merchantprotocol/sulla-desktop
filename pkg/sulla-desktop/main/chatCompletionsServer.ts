@@ -1478,7 +1478,7 @@ export class ChatCompletionsServer {
   private twilioRoute(): TwilioApiRoute {
     const callerResolver = this.twilioSessionResolver();
     return new TwilioApiRoute(
-      () => TwilioClient.createDesktop(),
+      () => TwilioClient.createDesktop(this.vaultAskFirstBridge),
       (request, name, signal, accountId) => callerResolver.resolve(request, name, signal, accountId),
     );
   }
