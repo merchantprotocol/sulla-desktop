@@ -18,6 +18,8 @@ import { ChatToolRequestSecurity } from './ChatToolRequestSecurity';
 import { HostRuntimeClockSyncEndpoint } from './runtimeClockSync';
 import { apiRequestTokenIsValid, sessionAllowsTool } from './toolSessionPolicy';
 import { AgentAwarenessPolicy, type AgentAwarenessSetting } from '@pkg/agent/services/AgentAwarenessPolicy';
+import { VaultAskFirstApprovalBridge } from '@pkg/agent/services/VaultAskFirstApprovalBridge';
+import type { VaultAskFirstExecutor } from '@pkg/agent/services/VaultAskFirstApprovalTypes';
 import { usesContainerVaultAuthority, configuredVaultBrokerProvider } from '../vault-broker';
 
 import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
@@ -187,6 +189,7 @@ export class ChatCompletionsServer {
   constructor(
     agentAwarenessPolicy = new AgentAwarenessPolicy(),
     private readonly removedObservationCommand: RemovedObservationCommand = new RemovedObservationCommand(),
+    private readonly vaultAskFirstBridge: VaultAskFirstExecutor = VaultAskFirstApprovalBridge.createDesktop(),
   ) {
     this.agentAwarenessPolicy = agentAwarenessPolicy;
     this.runtimeClockSyncEndpoint = new HostRuntimeClockSyncEndpoint(
@@ -597,43 +600,49 @@ export class ChatCompletionsServer {
           return reply.send(200, { success: true, result });
         }
         if (category === 'twilio') {
-          // Twilio keeps one absolute budget from request arrival, capped by its session lease;
-          // the caller going away still ends it.
-          const executionDeadlineAt = startedAt + Math.min(requestedDeadlineMs, TWILIO_DEADLINE_MS);
-          const remainingMs = executionDeadlineAt - Date.now();
-          if (remainingMs <= 0) throw new Error('Desktop executor deadline exceeded before Twilio dispatch');
-          deadlineMs = remainingMs;
-          worker.deadlineAt = executionDeadlineAt;
-          const deadline = AbortSignal.timeout(deadlineMs);
+          // Twilio execution budget pauses while waiting on a human Decide card (HumanWaitAwareDeadline);
+          // only the caller disconnecting or the tool's own work exhausting the budget cancels it.
+          const twilioBudgetCapMs = toolName === 'twilio_list_usage' || toolName === 'twilio_download_recording'
+            ? 60_000
+            : Math.max(TWILIO_DEADLINE_MS, 30_000);
+          const executionBudgetMs = Math.min(requestedDeadlineMs, twilioBudgetCapMs);
+          const remainingBudgetMs = executionBudgetMs - (Date.now() - startedAt);
+          if (remainingBudgetMs <= 0) throw new Error('Desktop executor deadline exceeded before Twilio dispatch');
+          deadlineMs = remainingBudgetMs;
           // Every twilio manifest (agent/tools/twilio/manifests.ts) builds a TwilioWorker; type-only narrowing, no runtime change.
           const twilioWorker = worker as TwilioWorker;
           let verifiedState: Awaited<ReturnType<TwilioToolSessionResolver['bindForwarded']>>;
           try {
-            verifiedState = await this.twilioSessionResolver().bindForwarded(twilioWorker, toolName, req.headers['x-sulla-tool-session'], ctx,
-              AbortSignal.any([deadline, call.callerSignal]));
+            verifiedState = await this.twilioSessionResolver().bindForwarded(
+              twilioWorker,
+              toolName,
+              req.headers['x-sulla-tool-session'],
+              ctx,
+              call.callerSignal,
+            );
           } catch (error) {
             if (error instanceof Error && error.message.startsWith(`${ TWILIO_CONTAINER_DENIAL }:`)) {
               return reply.send(403, { success: false, error: { code: TWILIO_CONTAINER_DENIAL, message: error.message, details: { httpStatus: 403 } } });
             }
             throw error;
           }
-          if (verifiedState) worker.setState?.(verifiedState);
-          const result = await Promise.race([
-            worker.call(args),
-            new Promise<never>((_resolve, reject) => deadline.addEventListener('abort', () => reject(new Error('Desktop executor deadline exceeded')), { once: true })),
-          ]);
+          if (verifiedState) twilioWorker.setState?.(verifiedState);
+          const result = await call.run(twilioWorker, args, remainingBudgetMs);
           if (result && typeof result === 'object' && (result as { success?: unknown }).success === false) {
-            const failure = result as { status?: unknown; result?: unknown; retryAfter?: unknown };
+            const failure = result as { status?: unknown; result?: unknown; error?: unknown; retryAfter?: unknown };
             const status = typeof failure.status === 'number' && Number.isInteger(failure.status) && failure.status >= 400 && failure.status <= 599 ? failure.status : 400;
             const retryAfter = typeof failure.retryAfter === 'string' && /^\d{1,15}$/.test(failure.retryAfter) && Number.isSafeInteger(Number(failure.retryAfter)) && Number(failure.retryAfter) > 0
               ? String(Number(failure.retryAfter))
               : undefined;
             if (status === 429 && retryAfter && !res.headersSent) res.setHeader('Retry-After', retryAfter);
+            const message = typeof failure.result === 'string'
+              ? failure.result
+              : (typeof failure.error === 'string' ? failure.error : 'Twilio request failed.');
             return reply.send(status, {
               success: false,
               error: {
                 code: status === 429 ? 'twilio_rate_limited' : 'twilio_request_failed',
-                message: typeof failure.result === 'string' ? failure.result : 'Twilio request failed.',
+                message,
                 details: { httpStatus: status, ...(retryAfter ? { retryAfter } : {}) },
               },
             });
@@ -2052,7 +2061,38 @@ export class ChatCompletionsServer {
 
       const broker = configuredVaultBrokerProvider.getConfiguredCredentialBroker();
       if (broker) {
+        const disconnect = new AbortController();
+        const cancelOnClose = () => { if (!res.writableEnded) disconnect.abort(); };
+        res.once('close', cancelOnClose);
         try {
+          const { sessionToken, bearer } = new ChatToolRequestSecurity(req);
+          const host = getMCPServerHost();
+          const session = sessionToken
+            ? host.getToolSession(sessionToken)
+            : (bearer && bearer !== this.apiToken ? host.getToolSession(bearer) : null);
+          if (sessionToken && !session) {
+            return res.status(403).json({ success: false, error: 'Expired tool session' });
+          }
+          const sessionMetadata = session?.state?.metadata as {
+            threadId?: string;
+            wsChannel?: string;
+            agentId?: string;
+            jobId?: string;
+          } | undefined;
+          const verifiedThreadId = session
+            ? (session.executionContext?.thread_id?.trim()
+              || (typeof sessionMetadata?.threadId === 'string' ? sessionMetadata.threadId.trim() : ''))
+            : (req.header('X-Sulla-Thread-Id')?.trim() || '');
+          const verifiedChannel = session
+            ? ((typeof sessionMetadata?.wsChannel === 'string' ? sessionMetadata.wsChannel.trim() : '') || 'sulla-desktop')
+            : (req.header('X-Sulla-Channel')?.trim() || 'sulla-desktop');
+          const verifiedAgentId = session?.executionContext?.agent_id?.trim()
+            || (typeof sessionMetadata?.agentId === 'string' ? sessionMetadata.agentId.trim() : '')
+            || 'desktop-proxy-api';
+          const verifiedPodId = session?.executionContext?.pod_id?.trim() || 'desktop-main';
+          const verifiedJobId = session?.executionContext?.job_id?.trim()
+            || (typeof sessionMetadata?.jobId === 'string' ? sessionMetadata.jobId.trim() : undefined);
+
           const { getIntegrationConfigLoader } = await import('@pkg/agent/integrations/configApi');
           const auth = getIntegrationConfigLoader().getClient(slug)?.getIntegration().auth;
           const injections: import('../vault-broker').BrokerInjection[] = [];
@@ -2067,10 +2107,13 @@ export class ChatCompletionsServer {
             injections.push({ field: 'api_key', target: 'query', name: auth.api_key_fallback.param_name, scheme: 'raw' });
           }
           const ctx = await configuredVaultBrokerProvider.issueLocalBrokerContext({
-            agentId: 'desktop-proxy-api', podId: 'desktop-main',
+            agentId:         verifiedAgentId,
+            podId:           verifiedPodId,
+            jobId:           verifiedJobId,
+            threadId:        verifiedThreadId || undefined,
             credentialScope: { integration_id: slug, account_id: accountId },
-            requestId: req.header('X-Request-Id') ?? crypto.randomUUID(),
-            signal: AbortSignal.timeout(60_000),
+            requestId:       req.header('X-Request-Id') ?? crypto.randomUUID(),
+            signal:          AbortSignal.any([disconnect.signal, AbortSignal.timeout(60_000)]),
           });
           if (!injections.length) {
             const direct = await fetch(url, {
@@ -2080,20 +2123,37 @@ export class ChatCompletionsServer {
             const result = await direct.json().catch(() => null);
             return res.status(direct.status).json({ success: direct.ok, status: direct.status, result });
           }
-          const forwarded = await broker.execute(broker.requestFor(ctx, {
-            operation: slug === 'slack' ? 'slack.web-api' : 'catalog.http',
-            ref:       { integrationId: slug, accountId },
-            url:       url.toString(),
-            method:    method.toUpperCase(),
-            headers,
-            body,
-            injections,
-            responseType: 'json',
-          }));
+          const upperMethod = method.toUpperCase();
+          const forwarded = await this.vaultAskFirstBridge.executeWithApproval({
+            conversationId:   verifiedThreadId || undefined,
+            channel:          verifiedChannel,
+            toolName:         `proxy_${ slug }`,
+            integrationLabel: slug,
+            signal:           disconnect.signal,
+            fallbackRequest:  {
+              method: upperMethod,
+              url:    url.toString(),
+              ref:    { integrationId: slug, accountId },
+            },
+            execute: approvalId => broker.execute(broker.requestFor(ctx, {
+              operation:    slug === 'slack' ? 'slack.web-api' : 'catalog.http',
+              ref:          { integrationId: slug, accountId },
+              url:          url.toString(),
+              method:       upperMethod,
+              headers,
+              body,
+              injections,
+              responseType: 'json',
+              ...(approvalId ? { approvalId } : {}),
+            }), disconnect.signal),
+          });
           return res.status(forwarded.status).json({ success: forwarded.status < 400, status: forwarded.status, result: forwarded.body });
         } catch (error) {
+          if (disconnect.signal.aborted || res.writableEnded) return;
           const message = error instanceof Error ? error.message : 'Credential broker failed';
           return res.status(403).json({ success: false, error: message });
+        } finally {
+          res.off('close', cancelOnClose);
         }
       }
 
