@@ -454,10 +454,20 @@
     }
     // ---------- render ----------
     let editing = true;
+    let reloadSeq = 0;
     const LINKCATCH =
       "<script>document.addEventListener('click',function(e){var a=e.target.closest('a');if(!a)return;var h=a.getAttribute('href')||'';if(/^https?:/.test(h)){a.target='_blank';return}if(e.defaultPrevented)return;e.preventDefault();parent.postMessage({sullaPreviewLink:h},'*')});<\/script>";
 
-    function render() {
+    function previewSrcWithNonce(url, seq) {
+      if (!url || !seq) return url;
+      const hashIndex = url.indexOf('#');
+      const base = hashIndex >= 0 ? url.slice(0, hashIndex) : url;
+      const hash = hashIndex >= 0 ? url.slice(hashIndex) : '';
+      const sep = base.includes('?') ? '&' : '?';
+      return `${base}${sep}_r=${seq}${hash}`;
+    }
+
+    function render(forceReload = false) {
       try {
         runKeep = frame.contentWindow?.scrollY || 0;
       } catch (_) {
@@ -466,9 +476,11 @@
       const policy = previewPolicy(editing, options.canRunScripts);
       frame.setAttribute('sandbox', policy.sandbox);
       const useSavedUrl = policy.run && options.previewUrl && src === savedSource;
+      if (forceReload && useSavedUrl) reloadSeq += 1;
+      options.onPreviewBeforeLoad?.();
       if (useSavedUrl) {
         frame.removeAttribute('srcdoc');
-        frame.src = options.previewUrl;
+        frame.src = previewSrcWithNonce(options.previewUrl, reloadSeq);
       } else {
         frame.removeAttribute('src');
         frame.srcdoc = injectDocument(src, policy.run, options.assetBaseUrl);
@@ -481,6 +493,19 @@
       if (e.data.sullaPreviewLink != null) {
         const href = e.data.sullaPreviewLink;
         toast(href === '#' || !href ? 'Link intercepted: href="#" goes nowhere' : 'Link intercepted: ' + href + ' is not a file in this folder');
+        return;
+      }
+      if (e.data.type === 'sulla-dashboard-action') {
+        const policy = previewPolicy(editing, options.canRunScripts);
+        if (editing || !policy.run) return;
+        if (e.data.action !== 'send-prompt' || typeof e.data.prompt !== 'string') return;
+        const trimmed = e.data.prompt.trim();
+        if (!trimmed || trimmed.length > 4000) return;
+        if (e.data.mode !== undefined && e.data.mode !== 'new-chat' && e.data.mode !== 'prefill') return;
+        const mode = e.data.mode === 'prefill' ? 'prefill' : 'new-chat';
+        if (typeof options.onDashboardAction === 'function') {
+          options.onDashboardAction({ action: 'send-prompt', prompt: trimmed, mode });
+        }
         return;
       }
       if (e.data.type !== 'sulla-files-nav') return;
@@ -532,7 +557,7 @@
     const LOCKED = ['Edit', 'Insert', 'Format', 'Inspect'];
     $('editTog').onclick = () => setEditing(!editing);
     $('pReload').onclick = () => {
-      render();
+      render(true);
       toast('Reloaded')
     };
     if ($('pOpen')) $('pOpen').onclick = () => options.onOpenInBrowser();
@@ -1597,7 +1622,7 @@
           z: () => e.shiftKey ? doRedo() : doUndo(),
           u: () => toggleSource(),
           r: () => {
-            if (!editing) render()
+            if (!editing) render(true)
           },
           s: () => options.onSave?.(),
           f: () => openFindReplace(),
@@ -2233,8 +2258,34 @@
         renderCode();
         render();
       },
-      setSavedSource(value) { savedSource = String(value ?? ''); render(); },
-      setPreviewUrl(value) { options.previewUrl = String(value ?? ''); render(); },
+      setSavedSource(value) {
+        const next = String(value ?? '');
+        if (next === savedSource) return;
+        savedSource = next;
+        render(src === savedSource && Boolean(options.previewUrl));
+      },
+      syncSource(nextSource, nextSavedSource) {
+        const nextSrc = String(nextSource ?? '');
+        const nextSaved = String(nextSavedSource ?? '');
+        const srcChanged = nextSrc !== src;
+        const savedChanged = nextSaved !== savedSource;
+        if (!srcChanged && !savedChanged) return;
+        src = nextSrc;
+        savedSource = nextSaved;
+        if (srcChanged) {
+          $('ta').value = src;
+          if (externalSourceEditor && fromSourceEditor(externalSourceEditor.getValue()) !== src) externalSourceEditor.setValue(src);
+          renderCode();
+        }
+        render(src === savedSource && Boolean(options.previewUrl));
+      },
+      setPreviewUrl(value) {
+        const next = String(value ?? '');
+        if (next === (options.previewUrl ?? '')) return;
+        options.previewUrl = next;
+        render();
+      },
+      reload() { render(true); },
       setSaveState(value) {
         const save = $('save');
         save.classList.toggle('dirty', value !== 'saved');

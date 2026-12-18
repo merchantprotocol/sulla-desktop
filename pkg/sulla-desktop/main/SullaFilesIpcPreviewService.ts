@@ -68,12 +68,19 @@ export class SullaFilesIpcPreviewService {
     return undefined;
   }
 
+  private buildPreviewCsp(token:string):string {
+    const origin = `sulla-files-preview://${ token }`;
+    return `default-src 'none'; script-src 'unsafe-inline' ${ origin }; style-src 'unsafe-inline' ${ origin }; img-src ${ origin } data: blob:; font-src ${ origin } data:; connect-src ${ origin }; media-src ${ origin } blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors app: file:;`;
+  }
+
   private async serve(request:Request, injectNavigationBridge:boolean):Promise<Response> {
     const noStore = { 'cache-control':'no-store', 'x-content-type-options':'nosniff' };
     if (request.method !== 'GET') return new Response(null, { status:404, headers:noStore });
-    const binding = this.tokens.resolve(new URL(request.url).hostname);
+    const parsedUrl = new URL(request.url);
+    const token = parsedUrl.hostname;
+    const binding = this.tokens.resolve(token);
     if (!binding) return new Response(null, { status:403, headers:noStore });
-    const relative = new URL(request.url).pathname.slice(1);
+    const relative = parsedUrl.pathname.slice(1);
     const targetPath = this.paths.resolve(binding.rootFolder, relative);
     if (!targetPath) return new Response(null, { status:404, headers:noStore });
     // Compare decoded paths: the URL pathname stays percent-encoded (e.g. "My%20Page.html").
@@ -89,6 +96,8 @@ export class SullaFilesIpcPreviewService {
     if (!upstream.ok) { await upstream.body?.cancel(); return new Response(null, { status:404, headers:noStore }) }
     const headers = new Headers(noStore);
     headers.set('content-type', result.mime);
+    headers.set('access-control-allow-origin', '*');
+    if (injectNavigationBridge) headers.set('content-security-policy', this.buildPreviewCsp(token));
     if (result.attachment) headers.set('content-disposition', 'attachment');
     let body = upstream.body;
     if (injectNavigationBridge && targetPath === documentPath && /\.html?$/i.test(targetPath) && body) {

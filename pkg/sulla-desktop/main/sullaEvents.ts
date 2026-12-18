@@ -105,6 +105,7 @@ export function initSullaEvents(): void {
   initThreadShelfIpc();
   initRemoteChatViewerIpc();
   ipcControllers.bookmarks.register();
+  ipcControllers.dashboardPromptBridge.register();
   ipcControllers.chatMessages.register();
   ipcControllers.conversationMessages.register();
   ipcControllers.chatArtifacts.register();
