@@ -577,6 +577,11 @@ export interface IpcMainInvokeEvents {
     extraScopes?:  string[];
     firstRun?:     boolean;
   }) => { success: boolean; error?: string };
+  /** Revoke OAuth tokens for a connected integration account in main and tear down provider session state */
+  'integration-oauth:revoke': (payload: {
+    integrationId: string;
+    accountId?:    string;
+  }) => { success: boolean; error?: string };
 
   /** Sulla Cloud account auth (phone OTP / email / Apple) */
   'sulla-cloud:get-status':            () => { signedIn: boolean; userId: string; activeContractorId: string; phone: string; name: string; contractorCount: number; lastError?: string };
