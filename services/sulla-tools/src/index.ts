@@ -62,7 +62,12 @@ const redisHealth = new RedisHealthProbe(redis);
 const revocations = new RedisRevocationStore(redis);
 const requests = new RequestStore(redis, pool);
 const desktop: DesktopExecutor = config.relayUrl && config.relayToken
-  ? new RelayDesktopExecutor({ relayUrl: config.relayUrl, serviceToken: config.relayToken, deviceId: config.relayDeviceId || undefined })
+  ? new RelayDesktopExecutor({
+    relayUrl:                        config.relayUrl,
+    serviceToken:                    config.relayToken,
+    deviceId:                        config.relayDeviceId || undefined,
+    allowLocalToolSessionForwarding: config.relayLocalMode,
+  })
   : config.desktopExecutorUrl && config.desktopExecutorToken
     ? new HttpDesktopExecutor(config.desktopExecutorUrl, config.desktopExecutorToken)
     : { execute: async() => ({ success: false, error: { code: 'executor_unconfigured', message: 'This tool requires a configured Desktop executor or relay' } }) };
@@ -212,6 +217,8 @@ app.post('/v1/tools/internal/:category/:tool/call', async(request, response) => 
   let status = 200;
   const deadlineMs = toolDeadlines.deadlineMs(tool.name, tool.operationTypes, { category: tool.category, manifestDeadlineMs: tool.deadlineMs, args });
   const startedAt = Date.now();
+  // A disconnected caller ends the Desktop call and any approval wait; one already gone sends nothing.
+  if (tool.executionTarget !== 'catalog' && (callerGone.signal.aborted || response.destroyed)) return;
   try {
     const result = tool.executionTarget === 'catalog'
       ? await (async() => {
@@ -247,6 +254,10 @@ app.post('/v1/tools/internal/:category/:tool/call', async(request, response) => 
       });
     if (tool.executionTarget !== 'catalog') {
       const forwarded = result as Awaited<ReturnType<typeof desktop.execute>>;
+      if (forwarded.error?.code === 'caller_gone' && (callerGone.signal.aborted || response.destroyed || response.writableEnded)) {
+        status = 499;
+        return;
+      }
       const details = forwarded.error?.details && typeof forwarded.error.details === 'object' ? forwarded.error.details as Record<string, unknown> : {};
       const claimedStatus = details.httpStatus ?? (forwarded as typeof forwarded & { status?: unknown }).status;
       const preservesUpstreamStatus = category === 'clerk' || category === 'twilio';

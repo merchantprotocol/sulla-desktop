@@ -188,8 +188,17 @@ export class VaultAskFirstApprovalBridge implements VaultAskFirstExecutor {
       }
       let minted: Awaited<ReturnType<VaultApprovalClientPort['approve']>>;
       try {
-        minted = await approvalClient.approve(operationId);
+        minted = options.signal
+          ? await approvalClient.approve(operationId, options.signal)
+          : await approvalClient.approve(operationId);
       } catch (approveError) {
+        if (options.signal?.aborted) {
+          throw new VaultBrokerError(
+            'approval_expired',
+            'Vault approval was cancelled before execution. Nothing was sent.',
+            403,
+          );
+        }
         if (approveError instanceof VaultBrokerError) {
           if (approveError.code === 'approval_not_pending') {
             throw new VaultBrokerError(

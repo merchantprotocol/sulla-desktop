@@ -1532,6 +1532,7 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
         SULLA_RELAY_DEVICE_TOKEN_SECRET: sullaApiToken,
         SULLA_RELAY_INTERNAL_TOKEN: sullaApiToken,
         SULLA_RELAY_REPLICA_ID: 'desktop-local',
+        SULLA_RELAY_ALLOW_LOCAL_TOOL_SESSION: '1',
       },
       ports: [`127.0.0.1:${ hostPort(30126) }:8790`],
       restart: 'unless-stopped',
@@ -1580,6 +1581,7 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
         SULLA_REDIS_URL: 'redis://redis:6379',
         SULLA_RELAY_URL: 'http://sulla_relay:8790',
         SULLA_RELAY_TOKEN: sullaApiToken,
+        SULLA_RELAY_LOCAL_MODE: '1',
         SULLA_FILES_API_URL:     'https://sulla_files:8792',
         SULLA_FILES_TLS_CA_FILE: '/run/sulla-files-ca/tls.crt',
         ...(vaultIdentities ? {

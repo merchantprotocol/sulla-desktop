@@ -331,6 +331,47 @@ export class MCPServerHost {
     return this.sessions.rebind(id, state, ttlMs, this.containerExecutionContext(state, effectiveTtl, binding), version);
   }
 
+  /**
+   * Extend a live launcher-owned container session's TTL and capability expiry in place
+   * without rotating `jti` / `clerkGeneration` or firing invalidation listeners. Used by
+   * the container launcher's periodic renewal timer so open human-wait Decide approvals
+   * are not cancelled mid-wait. Fails closed unless the session is launcher-owned and
+   * matches the live container binding.
+   */
+  extendLauncherSession(
+    id: string,
+    state: BaseThreadState,
+    ttlMs: number,
+    binding?: AgentContainerRuntimeBinding,
+  ): boolean {
+    if (!id || !Number.isFinite(ttlMs) || ttlMs <= 0) return false;
+    if (!this.sessions.hasLauncherOwner(id)) return false;
+    const runtime = binding ?? currentAgentContainerRuntime();
+    if (!runtime) return false;
+    const expected = this.containerExecutionContext(state, ttlMs, binding);
+    if (!expected) return false;
+    const session = this.sessions.peek(id);
+    if (!session) return false;
+    const registeredLeases = agentContainerRuntimeRegistry.sessionLeases(runtime);
+    if (registeredLeases || session.transportVersion === '2') {
+      const version = agentContainerRuntimeRegistry.launcherTransportVersion(runtime, id);
+      if (!version || (session.transportVersion && version !== session.transportVersion)) {
+        return false;
+      }
+    }
+    const extended = this.sessions.extendTtl(id, state, ttlMs, {
+      sub:        expected.sub,
+      org_id:     expected.org_id,
+      agent_id:   expected.agent_id,
+      pod_id:     expected.pod_id,
+      job_id:     expected.job_id,
+      thread_id:  expected.thread_id,
+      task_index: expected.task_index,
+      device_id:  expected.device_id,
+    });
+    return extended !== null;
+  }
+
   /** Bind CLI calls to the same live graph as their provider MCP session. */
   getToolSessionState(id: string): BaseThreadState | null {
     return this.sessions.get(id)?.state ?? null;

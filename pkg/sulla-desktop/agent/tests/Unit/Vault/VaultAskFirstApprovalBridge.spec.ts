@@ -39,6 +39,7 @@ import { toolDecisionPort } from '../../../tools/toolDecisionPort';
 import { ChatCompletionsServer } from '../../../../main/chatCompletionsServer';
 import {
   configuredVaultBrokerProvider,
+  LocalVaultApprovalClient,
   LocalVaultBrokerClient,
   VaultApprovalRequiredError,
   VaultBrokerError,
@@ -248,6 +249,92 @@ describe('VaultAskFirstApprovalBridge + DecisionService + HumanWaitAwareDeadline
     expect(attempts).toEqual([undefined, 'minted-for-op-digest-abc123']);
     expect(ds.stored?.status).toBe('approved');
     deadline.dispose();
+  });
+
+  // Story: Aborting a caller's signal cancels VaultAskFirstApprovalBridge.approve() and LocalVaultApprovalClient.approve() immediately while preserving the 30s Vault HTTP timeout
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criterion 8)
+  // Catches: hung Vault /v1/broker/approve calls outliving a cancelled relay caller or dropping the 30s default HTTP timeout
+  it('forwards caller signal into approvalClient.approve() and composes LocalVaultApprovalClient abort with 30s timeout', async() => {
+    const ds = makeDecisionServiceFixture();
+    const caller = new AbortController();
+    let seenApproveSignal: AbortSignal | undefined;
+    let rejectApproveOnAbort!: () => void;
+    const approve = vi.fn((_operationId: string, signal?: AbortSignal) => {
+      seenApproveSignal = signal;
+      return new Promise<{ approvalId: string; expiresAt: number }>((_resolve, reject) => {
+        const fail = () => reject(new DOMException('Aborted', 'AbortError'));
+        rejectApproveOnAbort = fail;
+        if (signal?.aborted) fail();
+        else signal?.addEventListener('abort', fail, { once: true });
+      });
+    });
+    const bridge = new VaultAskFirstApprovalBridge({
+      decisionPort:   () => ds.service,
+      approvalClient: () => ({ approve }),
+    });
+
+    const attempts: Array<string | undefined> = [];
+    const execution = bridge.executeWithApproval({
+      conversationId: 'thread-abort-approve',
+      channel:        'sulla-desktop',
+      signal:         caller.signal,
+      execute:        async(approvalId) => {
+        attempts.push(approvalId);
+        if (!approvalId) throw new VaultApprovalRequiredError('op-abort-mint', SYNTHETIC_TWILIO_REQ);
+        return { status: 200, headers: {}, body: { shouldNotRun: true } };
+      },
+    });
+
+    await vi.waitFor(() => expect(ds.stored?.status).toBe('pending'));
+    await ds.service.resolve({ id: ds.stored!.id, conversationId: 'thread-abort-approve', action: 'approved' }, { kind: 'human' });
+    await vi.waitFor(() => expect(approve).toHaveBeenCalledTimes(1));
+    expect(seenApproveSignal).toBe(caller.signal);
+
+    caller.abort();
+    await expect(execution).rejects.toMatchObject({
+      name:   'VaultBrokerError',
+      code:   'approval_expired',
+      status: 403,
+    });
+    expect(attempts).toEqual([undefined]);
+    expect(rejectApproveOnAbort).toBeTypeOf('function');
+
+    // LocalVaultApprovalClient composes caller signal with its 30s Vault HTTP timeout.
+    const transportSignals: Array<AbortSignal | undefined> = [];
+    const client = new LocalVaultApprovalClient(
+      'https://127.0.0.1:30119',
+      { serviceId: 'desktop-test', serviceToken: 'synthetic-token' },
+      async(_input, init) => {
+        transportSignals.push(init?.signal ?? undefined);
+        if (init?.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        return new Response(JSON.stringify({ approvalId: 'mint-1', expiresAt: Date.now() + 60_000 }), {
+          status: 200, headers: { 'content-type': 'application/json' },
+        });
+      },
+    );
+
+    // Without caller signal, a non-aborted 30s timeout AbortSignal is still attached.
+    await expect(client.approve('op-no-signal')).resolves.toMatchObject({ approvalId: 'mint-1' });
+    expect(transportSignals[0]).toBeInstanceOf(AbortSignal);
+    expect(transportSignals[0]?.aborted).toBe(false);
+
+    // With caller signal, aborting the caller immediately aborts the composed transport signal.
+    const liveCaller = new AbortController();
+    let inFlightSignal: AbortSignal | undefined;
+    const blockingClient = new LocalVaultApprovalClient(
+      'https://127.0.0.1:30119',
+      { serviceId: 'desktop-test', serviceToken: 'synthetic-token' },
+      (_input, init) => new Promise((_resolve, reject) => {
+        inFlightSignal = init?.signal ?? undefined;
+        inFlightSignal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+      }),
+    );
+    const pendingApprove = blockingClient.approve('op-with-signal', liveCaller.signal);
+    await vi.waitFor(() => expect(inFlightSignal).toBeInstanceOf(AbortSignal));
+    expect(inFlightSignal?.aborted).toBe(false);
+    liveCaller.abort();
+    expect(inFlightSignal?.aborted).toBe(true);
+    await expect(pendingApprove).rejects.toThrow(/Aborted/);
   });
 
   // Story: Concurrent duplicate Vault askFirst 428 challenges with the same operationId coalesce to one Decide card, pause every coalesced waiter's HumanWaitAwareDeadline, and execute upstream once
@@ -672,17 +759,18 @@ describe('VaultAskFirstApprovalBridge wiring across VaultRequestWorker, BrokerSl
 });
 
 describe('relayToolTunnel Twilio execution guard, on_server & wsChannel propagation (TWILIO-R2-MF-2)', () => {
-  // Story: relayToolTunnel enforces TwilioToolSessionResolver.bindForwarded for both remote (on_server: true) and local-tunnel (on_server: false) Twilio calls, fails closed on missing local tool_session_id, and propagates wsChannel onto isolatedState
+  // Story: relayToolTunnel enforces RelayTwilioExecutionGuard for remote (on_server: true) and local-tunnel (on_server: false) Twilio calls using out-of-band localToolSession, strips smuggled ctx.tool_session_id, attaches humanWaitScope, and preserves 403/429 details
   // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criterion 9, TWILIO-R2-MF-2)
-  // Catches: relayed Twilio calls bypassing TwilioToolSessionResolver, local tunnel calls executing without a verified tool_session_id, or dropping wsChannel needed for Decide card routing
-  it('enforces TwilioToolSessionResolver.bindForwarded on remote and local tunnels, fails closed without local tool_session_id, and propagates wsChannel (TWILIO-R2-MF-2)', async() => {
+  // Catches: relayed Twilio calls bypassing TwilioToolSessionResolver, accepting smuggled ctx.tool_session_id or spoofed remote iss on local tunnel, leaking localToolSession on cloud tunnel, or dropping humanWaitScope / wsChannel / 429 Retry-After details
+  it('enforces out-of-band localToolSession on local tunnel, discards it on cloud tunnel, strips smuggled ctx.tool_session_id, and propagates humanWaitScope, wsChannel & 429 details', async() => {
     const prevUrl = process.env.SULLA_RELAY_URL;
     const prevToken = process.env.SULLA_RELAY_DEVICE_TOKEN;
     process.env.SULLA_RELAY_URL = 'https://relay.example.invalid';
     process.env.SULLA_RELAY_DEVICE_TOKEN = 'synthetic-device-token';
 
-    const capturedExecutes: Array<(ctx: any, category: string, toolName: string, args: unknown, signal: AbortSignal) => Promise<unknown>> = [];
+    const capturedExecutes: Array<(ctx: any, category: string, toolName: string, args: unknown, signal: AbortSignal, context?: any) => Promise<unknown>> = [];
     const createdTools: any[] = [];
+    let nextInvokeResult: any = null;
     const bindForwardedSpy = vi.fn(async(worker: any, _name: string, _sessionId: unknown, ctx: any) => {
       worker.bindTwilioCaller({ execution: ctx });
       return undefined;
@@ -707,8 +795,16 @@ describe('relayToolTunnel Twilio execution guard, on_server & wsChannel propagat
               name:             'twilio_list_numbers',
               metadata:         { category: 'twilio' },
               boundCaller:      undefined,
+              humanWaitScope:   undefined,
               bindTwilioCaller: vi.fn(function(this: any, caller: unknown) { this.boundCaller = caller }),
-              invoke:           vi.fn(async(_args: unknown, state: unknown) => ({ success: true, result: { numbers: [], state } })),
+              invoke:           vi.fn(async(_args: unknown, state: unknown) => {
+                if (nextInvokeResult) {
+                  const res = nextInvokeResult;
+                  nextInvokeResult = null;
+                  return res;
+                }
+                return { success: true, result: { numbers: [], state } };
+              }),
             };
             createdTools.push(tool);
             return tool;
@@ -749,8 +845,9 @@ describe('relayToolTunnel Twilio execution guard, on_server & wsChannel propagat
         startLocalToolTunnel,
         stopLocalToolTunnel,
       } = await import('../../../../main/relayToolTunnel');
+      const fakeScope = { whileWaitingOnHuman: <T>(work: Promise<T>) => work };
       try {
-        // 1. Cloud relay tunnel stamps on_server: true, delegates to TwilioToolSessionResolver.bindForwarded with sessionId: undefined, and propagates wsChannel.
+        // 1. Cloud relay tunnel stamps on_server: true, UNCONDITIONALLY discards localToolSession, attaches humanWaitScope, and propagates wsChannel.
         startRelayToolTunnel();
         const remoteExecute = capturedExecutes[0];
         expect(remoteExecute).toBeDefined();
@@ -760,15 +857,17 @@ describe('relayToolTunnel Twilio execution guard, on_server & wsChannel propagat
           'list_numbers',
           { accountId: 'alpha' },
           new AbortController().signal,
+          { localToolSession: 'attacker-local-session', humanWaitScope: fakeScope },
         ) as { success: boolean; result: { state: { metadata: { wsChannel?: string } } } };
         expect(remoteRes.success).toBe(true);
         expect(remoteRes.result.state.metadata.wsChannel).toBe('mobile-relay');
+        expect(createdTools[0].humanWaitScope).toBe(fakeScope);
         expect(bindForwardedSpy).toHaveBeenCalledTimes(1);
         expect(bindForwardedSpy.mock.calls[0]?.[2]).toBeUndefined();
         expect(bindForwardedSpy.mock.calls[0]?.[3]).toMatchObject({ iss: 'sulla-server', on_server: true });
         expect(createdTools[0].boundCaller).toMatchObject({ execution: expect.objectContaining({ on_server: true }) });
 
-        // 2. Local tunnel stamps on_server: false and fails closed with twilio_container_isolation_unavailable when tool_session_id is missing.
+        // 2. Local tunnel stamps on_server: false and fails closed with 403 details when out-of-band localToolSession is missing.
         await startLocalToolTunnel();
         const localExecute = capturedExecutes[1];
         expect(localExecute).toBeDefined();
@@ -781,23 +880,73 @@ describe('relayToolTunnel Twilio execution guard, on_server & wsChannel propagat
         );
         expect(missingSessionRes).toMatchObject({
           success: false,
-          error:   { code: 'twilio_container_isolation_unavailable' },
+          error:   { code: 'twilio_container_isolation_unavailable', details: { httpStatus: 403 } },
         });
         expect(bindForwardedSpy).toHaveBeenCalledTimes(1);
         expect(createdTools[1].invoke).not.toHaveBeenCalled();
 
-        // 3. Local tunnel with verified tool_session_id passes sessionId and on_server: false to TwilioToolSessionResolver.bindForwarded.
-        const validLocalRes = await localExecute!(
-          { ...TRUSTED_CTX, iss: 'sulla-desktop', tool_session_id: 'verified-session-123', scopes: ['twilio/*'] },
+        // 3. Smuggled ctx.tool_session_id WITHOUT out-of-band localToolSession MUST fail closed with 403.
+        const smuggledOnlyRes = await localExecute!(
+          { ...TRUSTED_CTX, iss: 'sulla-desktop', tool_session_id: 'smuggled-session-123', scopes: ['twilio/*'] },
           'twilio',
           'list_numbers',
           { accountId: 'alpha' },
           new AbortController().signal,
-        ) as { success: boolean };
+        );
+        expect(smuggledOnlyRes).toMatchObject({
+          success: false,
+          error:   { code: 'twilio_container_isolation_unavailable', details: { httpStatus: 403 } },
+        });
+        expect(bindForwardedSpy).toHaveBeenCalledTimes(1);
+
+        // 4. Local tunnel with spoofed remote issuer (sulla-server / sulla-cloud) MUST fail closed with 403 even if localToolSession is supplied.
+        for (const spoofedIss of ['sulla-server', 'sulla-cloud'] as const) {
+          const spoofedRes = await localExecute!(
+            { ...TRUSTED_CTX, iss: spoofedIss, scopes: ['twilio/*'] },
+            'twilio',
+            'list_numbers',
+            { accountId: 'alpha' },
+            new AbortController().signal,
+            { localToolSession: 'verified-session-123', humanWaitScope: fakeScope },
+          );
+          expect(spoofedRes).toMatchObject({
+            success: false,
+            error:   { code: 'twilio_container_isolation_unavailable', details: { httpStatus: 403 } },
+          });
+        }
+        expect(bindForwardedSpy).toHaveBeenCalledTimes(1);
+
+        // 5. Local tunnel with verified out-of-band localToolSession passes it to bindForwarded, strips any smuggled ctx.tool_session_id, and attaches humanWaitScope.
+        const validLocalRes = await localExecute!(
+          { ...TRUSTED_CTX, iss: 'sulla-desktop', tool_session_id: 'smuggled-must-strip', scopes: ['twilio/*'] },
+          'twilio',
+          'list_numbers',
+          { accountId: 'alpha' },
+          new AbortController().signal,
+          { localToolSession: 'verified-session-123', humanWaitScope: fakeScope },
+        ) as { success: boolean; result: { state: { toolExecutionContext?: Record<string, unknown> } } };
         expect(validLocalRes.success).toBe(true);
         expect(bindForwardedSpy).toHaveBeenCalledTimes(2);
         expect(bindForwardedSpy.mock.calls[1]?.[2]).toBe('verified-session-123');
         expect(bindForwardedSpy.mock.calls[1]?.[3]).toMatchObject({ iss: 'sulla-desktop', on_server: false });
+        expect('tool_session_id' in (bindForwardedSpy.mock.calls[1]?.[3] ?? {})).toBe(false);
+        expect('tool_session_id' in (validLocalRes.result.state.toolExecutionContext ?? {})).toBe(false);
+        expect(createdTools.at(-1).humanWaitScope).toBe(fakeScope);
+
+        // 6. Rate-limited Twilio tool failure preserves HTTP 429 & Retry-After in error.details.
+        nextInvokeResult = { success: false, status: 429, retryAfter: '19', error: 'Twilio rate limited' };
+        const rateLimitedRes = await localExecute!(
+          { ...TRUSTED_CTX, iss: 'sulla-desktop', scopes: ['twilio/*'] },
+          'twilio',
+          'list_numbers',
+          { accountId: 'alpha' },
+          new AbortController().signal,
+          { localToolSession: 'verified-session-123', humanWaitScope: fakeScope },
+        );
+        expect(rateLimitedRes).toMatchObject({
+          success: false,
+          error:   { code: 'twilio_rate_limited', details: { httpStatus: 429, retryAfter: '19' } },
+        });
       } finally {
         stopRelayToolTunnel();
         stopLocalToolTunnel();

@@ -24,6 +24,7 @@ export interface RelayRequestRecord {
   tool: string;
   fingerprint: string;
   deadlineMs: number;
+  createdAt?: number;
   executionGranted?: boolean;
   grantedBudgetMs?: number;
   result?: RelayToolResultEnvelope;
@@ -100,11 +101,36 @@ redis.call('SET', KEYS[1], cjson.encode(record), 'PX', recordTtl)
 return {1, budget}
 `;
 
+const EXTEND_HUMAN_WAIT_SCRIPT = `
+local raw = redis.call('GET', KEYS[1])
+if not raw then return 0 end
+local record = cjson.decode(raw)
+if record.fingerprint ~= ARGV[1] then return 0 end
+if record.executionGranted ~= true then return 0 end
+if record.result then return 0 end
+local requestedTtl = math.floor(tonumber(ARGV[2]) or 0)
+local nowMs = math.floor(tonumber(ARGV[3]) or 0)
+local maxTotalTtlMs = math.floor(tonumber(ARGV[4]) or 0)
+if requestedTtl <= 0 or maxTotalTtlMs <= 0 then return 0 end
+local createdAt = tonumber(record.createdAt)
+if not createdAt then return 0 end
+local maxRemaining = math.floor((createdAt + maxTotalTtlMs) - nowMs)
+if maxRemaining <= 0 then return 0 end
+local targetTtl = requestedTtl
+if targetTtl > maxRemaining then targetTtl = maxRemaining end
+-- Extend only requestKey via PEXPIRE; never touch or extend leaseKey, and never shorten existing retention.
+local currentTtl = redis.call('PTTL', KEYS[1])
+if currentTtl >= targetTtl then return 1 end
+redis.call('PEXPIRE', KEYS[1], targetTtl)
+return 1
+`;
+
 /** Redis-backed idempotency and late-result ledger shared by relay replicas. */
 export class RelayRequestLedger {
   constructor(
     private readonly redis: RelayLedgerRedis,
     private readonly resultRetentionMs = 10 * 60_000,
+    private readonly clock: () => number = Date.now,
   ) {}
 
   async register(input: {
@@ -125,6 +151,7 @@ export class RelayRequestLedger {
       tool: input.identity.tool,
       fingerprint,
       deadlineMs: input.deadlineMs,
+      createdAt: this.clock(),
     };
     const raw = JSON.stringify(record);
     const [created, storedRaw] = await this.redis.eval(
@@ -157,6 +184,29 @@ export class RelayRequestLedger {
     if (status === -1) return { kind: 'missing' };
     if (status === -2) return { kind: 'fingerprint-mismatch' };
     return { kind: 'expired' };
+  }
+
+  /**
+   * Atomically extends `requestKey` TTL for an active granted call waiting on a
+   * human decision, bounded by `record.createdAt + maxTotalTtlMs`. Never touches
+   * or extends `leaseKey`, and refuses once a result has been stored.
+   */
+  async extendForHumanWait(
+    deviceId: string,
+    requestId: string,
+    fingerprint: string,
+    ttlMs: number,
+    maxTotalTtlMs: number,
+  ): Promise<boolean> {
+    if (!fingerprint || !Number.isFinite(ttlMs) || ttlMs <= 0 || !Number.isFinite(maxTotalTtlMs) || maxTotalTtlMs <= 0) {
+      return false;
+    }
+    const nowMs = this.clock();
+    const extended = Number(await this.redis.eval(
+      EXTEND_HUMAN_WAIT_SCRIPT, 1, this.requestKey(deviceId, requestId),
+      fingerprint, String(Math.floor(ttlMs)), String(Math.floor(nowMs)), String(Math.floor(maxTotalTtlMs)),
+    ));
+    return extended === 1;
   }
 
   async storeResult(envelope: RelayToolResultEnvelope): Promise<RelayResultWrite> {
