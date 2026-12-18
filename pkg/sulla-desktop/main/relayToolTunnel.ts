@@ -27,9 +27,9 @@ function stripSmuggledToolSessionId(ctx: RelayedToolExecutionContext): RelayedTo
   if (!ctx || typeof ctx !== 'object' || !('tool_session_id' in ctx)) {
     return ctx;
   }
-  const sanitized = { ...(ctx as Record<string, unknown>) };
+  const sanitized: Record<string, unknown> = { ...(ctx as unknown as Record<string, unknown>) };
   delete sanitized.tool_session_id;
-  return sanitized as RelayedToolExecutionContext;
+  return sanitized as unknown as RelayedToolExecutionContext;
 }
 
 export async function executeThroughRegistry(
