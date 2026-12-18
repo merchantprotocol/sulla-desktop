@@ -148,6 +148,8 @@ export class OAuthService {
    * @param clientSecret   The user's OAuth client secret. Optional for public-client providers.
    * @param accountId      Multi-account support — defaults to 'default'.
    * @param extraScopes    Additional scopes beyond the provider defaults.
+   * @param persist        Whether to persist tokens (false during first-run pending custody).
+   * @param accountLabel   When provided by UI callers, defers Vault/DB account creation until after browser authorization succeeds.
    */
   async startFlow(
     integrationId: string,
@@ -157,6 +159,7 @@ export class OAuthService {
     accountId = 'default',
     extraScopes: string[] = [],
     persist = true,
+    accountLabel?: string,
   ): Promise<OAuthTokenSet> {
     firstRunTrace('oauth', 'provider flow started', { integrationId, providerId, accountId, persist });
     const custody = this.custodyResolver.resolve({ firstRun: !persist });
@@ -164,6 +167,29 @@ export class OAuthService {
     if (!provider) throw new Error(`${ LOG_PREFIX } Unknown OAuth provider: ${ providerId }`);
     const cfg = provider.config;
     const requiresFreshDynamicRegistration = Boolean(cfg.registrationEndpoint && !cfg.fixedCallbackPort);
+    const hasDeferredAccountLabel = accountLabel !== undefined;
+    const normalizedAccountLabel = typeof accountLabel === 'string' && accountLabel.trim()
+      ? accountLabel.trim().slice(0, 120)
+      : accountId;
+    const isPublicDynamicClient = requiresFreshDynamicRegistration && cfg.clientAuthMethod === 'none';
+    const deferPublicDcrVaultWrite = custody.kind === 'vault' && persist && hasDeferredAccountLabel && isPublicDynamicClient;
+    const deferNonDcrVaultAccount = custody.kind === 'vault' && persist && hasDeferredAccountLabel && !isPublicDynamicClient;
+
+    let approvalClient: ReturnType<typeof configuredVaultBrokerProvider.getConfiguredApprovalClient> = null;
+    let needsDeferredOAuthAccount = false;
+    if (custody.kind === 'vault' && persist && hasDeferredAccountLabel) {
+      approvalClient = configuredVaultBrokerProvider.getConfiguredApprovalClient();
+      if (!approvalClient) {
+        throw new Error(`${ LOG_PREFIX } Desktop vault service is unavailable`);
+      }
+      if (deferNonDcrVaultAccount) {
+        const existingAccounts = await getIntegrationService().getAccounts(integrationId, { strict: true });
+        needsDeferredOAuthAccount = !existingAccounts.some(
+          account => account.account_id.toLowerCase() === accountId.toLowerCase(),
+        );
+      }
+    }
+
     let effectiveClientId = requiresFreshDynamicRegistration ? '' : (cfg.builtInClientId || clientId);
     if (custody.kind === 'vault' && !effectiveClientId && !requiresFreshDynamicRegistration) {
       const metadata = await getIntegrationService().getMetadataValues(integrationId, accountId);
@@ -181,9 +207,11 @@ export class OAuthService {
       config: cfg,
       buildAuthorizeUrl: async({ redirectUri, state, codeChallenge }) => {
         if ((requiresFreshDynamicRegistration || !effectiveClientId) && cfg.registrationEndpoint) {
-          const registration = await this.registerDynamicClient(custody, cfg, redirectUri, integrationId, accountId);
+          const registration = deferPublicDcrVaultWrite
+            ? await this.registerPublicDynamicClientDirect(cfg, redirectUri)
+            : await this.registerDynamicClient(custody, cfg, redirectUri, integrationId, accountId);
           effectiveClientId = registration.clientId;
-          if (custody.kind !== 'vault') {
+          if (custody.kind !== 'vault' && !hasDeferredAccountLabel) {
             await getIntegrationService().setIntegrationValue({
               integration_id: integrationId,
               account_id: accountId,
@@ -208,6 +236,16 @@ export class OAuthService {
         throw error;
       }
       firstRunTrace('oauth', 'callback received', { integrationId, providerId });
+      if (deferPublicDcrVaultWrite) {
+        await approvalClient!.importIntegrationAccount(integrationId, {
+          accountId,
+          label:  normalizedAccountLabel,
+          active: false,
+          values: { oauth_client_id: effectiveClientId },
+        });
+      } else if (deferNonDcrVaultAccount && needsDeferredOAuthAccount) {
+        await getIntegrationService().prepareOAuthAccount(integrationId, accountId, normalizedAccountLabel);
+      }
       const tokens = normalizeTokenExpiry(await this.tokenExchanger.exchange({
         custody, config: cfg, clientId: effectiveClientId, clientSecret: effectiveClientSecret,
         code: authorization.code, redirectUri: authorization.redirectUri,
@@ -226,6 +264,17 @@ export class OAuthService {
         return tokens;
       }
 
+      if (hasDeferredAccountLabel && persist) {
+        if (cfg.registrationEndpoint && effectiveClientId) {
+          await getIntegrationService().setIntegrationValue({
+            integration_id: integrationId,
+            account_id: accountId,
+            property: 'oauth_client_id',
+            value: effectiveClientId,
+          });
+        }
+        await getIntegrationService().setAccountLabel(integrationId, accountId, normalizedAccountLabel);
+      }
       await provider.onTokenReceived(tokens, { integrationId, accountId, providerId, clientId: effectiveClientId });
       await getIntegrationService().setConnectionStatus(integrationId, true, accountId);
       this.scheduleRefresh(custody, integrationId, accountId, providerId, effectiveClientId, effectiveClientSecret, tokens);
@@ -241,6 +290,63 @@ export class OAuthService {
 
   // ── Dynamic Client Registration ───────────────────────────────
 
+  private buildDynamicRegistrationMetadata(cfg: OAuthProviderConfig, redirectUri: string): Record<string, unknown> {
+    return {
+      client_name:                `Sulla Desktop - ${ cfg.name }`,
+      grant_types:                ['authorization_code', 'refresh_token'],
+      response_types:             ['code'],
+      token_endpoint_auth_method: cfg.clientAuthMethod === 'none' ? 'none' : (cfg.clientAuthMethod ?? 'body'),
+      ...cfg.registrationClientMetadata,
+      redirect_uris:              [redirectUri],
+    };
+  }
+
+  /**
+   * Register a public DCR client directly over HTTPS without touching Vault
+   * before browser consent completes. Avoids creating orphan disconnected
+   * accounts or clobbering an existing account's oauth_client_id on cancel.
+   */
+  private async registerPublicDynamicClientDirect(
+    cfg: OAuthProviderConfig,
+    redirectUri: string,
+  ): Promise<{ clientId: string }> {
+    if (!cfg.registrationEndpoint) {
+      throw new Error(`${ LOG_PREFIX } OAuth provider ${ cfg.id } has no registrationEndpoint`);
+    }
+
+    const metadata = this.buildDynamicRegistrationMetadata(cfg, redirectUri);
+    const res = await fetch(cfg.registrationEndpoint, {
+      method:  'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept:         'application/json',
+        'User-Agent':   'Sulla-Desktop/1.0',
+      },
+      body:   JSON.stringify(metadata),
+      signal: AbortSignal.timeout(15_000),
+    });
+
+    if (!res.ok) {
+      throw new Error(`${ LOG_PREFIX } Dynamic client registration failed (status ${ res.status })`);
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = await res.json();
+    } catch {
+      throw new Error(`${ LOG_PREFIX } Dynamic client registration returned an invalid response`);
+    }
+
+    const clientId = parsed && typeof parsed === 'object'
+      ? (parsed as Record<string, unknown>).client_id
+      : undefined;
+    if (typeof clientId !== 'string' || clientId.length < 1 || clientId.length > 4096) {
+      throw new Error(`${ LOG_PREFIX } Dynamic client registration returned an invalid client_id`);
+    }
+
+    return { clientId };
+  }
+
   private async registerDynamicClient(
     custody: ResolvedTokenCustody,
     cfg: OAuthProviderConfig,
@@ -252,14 +358,7 @@ export class OAuthService {
       throw new Error(`${ LOG_PREFIX } OAuth provider ${ cfg.id } has no registrationEndpoint`);
     }
 
-    const metadata = {
-      client_name:                `Sulla Desktop - ${ cfg.name }`,
-      grant_types:                ['authorization_code', 'refresh_token'],
-      response_types:             ['code'],
-      token_endpoint_auth_method: cfg.clientAuthMethod === 'none' ? 'none' : (cfg.clientAuthMethod ?? 'body'),
-      ...cfg.registrationClientMetadata,
-      redirect_uris:              [redirectUri],
-    };
+    const metadata = this.buildDynamicRegistrationMetadata(cfg, redirectUri);
 
     if (custody.kind === 'vault') {
       const context = await configuredVaultBrokerProvider.issueLocalBrokerContext({
