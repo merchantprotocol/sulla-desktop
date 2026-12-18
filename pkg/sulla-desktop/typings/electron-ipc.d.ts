@@ -355,7 +355,7 @@ export interface IpcMainInvokeEvents {
   'chat-workflow:history': (threadId: string) => import('@pkg/shared/productOwnerWorkflow').WorkflowRunRow[];
   'chat-workflow:execution': (threadId: string, reference: { jobId: string; taskIndex: number } | null) => import('@pkg/shared/agentState/AgentModelStatus').AgentModelStatusValue[];
 
-  'remote-chat:connect': (bound?: boolean) => { accountId: string; workspaceId: string; deviceId: string; historyOnly: boolean } | null;
+  'remote-chat:connect': () => { accountId: string; workspaceId: string; deviceId: string } | null;
   'remote-chat:check-identity': () => void;
   'remote-chat:send': (frame: unknown) => boolean;
   'remote-chat:history': (thread: string, cursor: string, ids: string[], reconcileOnly: boolean) => unknown;
