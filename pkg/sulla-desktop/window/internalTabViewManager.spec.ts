@@ -1121,3 +1121,135 @@ describe('InternalTabViewManager · chat tabs never go black', () => {
     }
   });
 });
+
+describe('InternalTabViewManager · Start-Page Pills routing, B4 fresh reload & preview containment', () => {
+  // Story: Jonathon can open pinned http(s), artifact, paper (with reloadNonce), and dashboard chat prompts from an isolated tab while invalid schemes are rejected
+  // Asked: 2026-12-17 · Source: START-PAGE-PILLS-BRIEF.md / ACCEPTANCE-start-page-pills.md (A3, A4, A9, B4; decision eeb4a86c-1d71-4e65-9fb1-85dc7a05e7f2)
+  // Catches: openWorkspaceTab dropping browser/artifact/reloadNonce/initialPrompt requests or letting javascript:/data: URLs reach the owning shell
+  it('forwards validated browser, artifact, paper reloadNonce, and chat prompt requests only to the owning shell', () => {
+    const owner = ownerWindow(401);
+    const other = ownerWindow(402);
+    const instance = manager() as any;
+    const bounds = { x: 0, y: 0, width: 800, height: 600 };
+    instance.activate(owner, 'chat-1', 'main', bounds, { mode: 'chat' });
+    instance.activate(other, 'chat-2', 'other', bounds, { mode: 'chat' });
+    const chatWc = instance.tabs.get('chat-1').view.webContents;
+
+    instance.openWorkspaceTab(chatWc, { mode: 'browser', url: 'https://dashboards.example/kpi', title: 'KPI', reuseExisting: true });
+    instance.openWorkspaceTab(chatWc, { mode: 'artifact', artifactId: 'art_42', title: 'Report' });
+    instance.openWorkspaceTab(chatWc, { mode: 'paper', documentFile: { fileId: 'file_7', path: 'Dashboards/main.html', reloadNonce: 9 } });
+    instance.openWorkspaceTab(chatWc, { mode: 'chat', initialPrompt: 'Explain spike', initialPromptMode: 'prefill' });
+
+    expect(owner.webContents.send).toHaveBeenNthCalledWith(1, 'internal-tab-view:open-workspace-tab', {
+      mode: 'browser', url: 'https://dashboards.example/kpi', title: 'KPI', reuseExisting: true,
+    });
+    expect(owner.webContents.send).toHaveBeenNthCalledWith(2, 'internal-tab-view:open-workspace-tab', {
+      mode: 'artifact', artifactId: 'art_42', title: 'Report',
+    });
+    expect(owner.webContents.send).toHaveBeenNthCalledWith(3, 'internal-tab-view:open-workspace-tab', {
+      mode: 'paper', documentFile: { fileId: 'file_7', path: 'Dashboards/main.html', collectionId: undefined, reloadNonce: 9 },
+    });
+    expect(owner.webContents.send).toHaveBeenNthCalledWith(4, 'internal-tab-view:open-workspace-tab', {
+      mode: 'chat', initialPrompt: 'Explain spike', initialPromptMode: 'prefill',
+    });
+    expect(other.webContents.send).not.toHaveBeenCalled();
+
+    expect(() => instance.openWorkspaceTab(chatWc, { mode: 'browser', url: 'javascript:alert(1)' })).toThrow('not allowed');
+    expect(() => instance.openWorkspaceTab(chatWc, { mode: 'browser', url: 'data:text/html,<script>1</script>' })).toThrow('not allowed');
+    expect(() => instance.openWorkspaceTab(chatWc, { mode: 'chat', initialPrompt: 'x'.repeat(4001) })).toThrow('initialPrompt');
+    expect(() => instance.openWorkspaceTab(chatWc, { mode: 'paper', documentFile: { fileId: 'f', path: 'a.html', reloadNonce: Number.NaN } })).toThrow('reloadNonce');
+  });
+
+  // Story: When a pinned sulla-file:// HTML file is updated and clicked again, the already-open Paper tab receives a fresh reload signal without stale cache
+  // Asked: 2026-12-17 · Source: START-PAGE-PILLS-BRIEF.md / ACCEPTANCE-start-page-pills.md (B4; decision eeb4a86c-1d71-4e65-9fb1-85dc7a05e7f2)
+  // Catches: reloadDocument or re-activation with a new reloadNonce failing to update the descriptor or notify the live Paper tab, or allowing another window to reload it
+  it('pushes fresh reload-document events to live Paper tabs via reloadDocument and activate reloadNonce while rejecting untrusted owners', () => {
+    const owner = ownerWindow(403);
+    const intruder = ownerWindow(404);
+    const instance = manager() as any;
+    const bounds = { x: 0, y: 0, width: 900, height: 600 };
+
+    instance.activate(owner, 'paper-1', 'main', bounds, {
+      id: 'paper-1',
+      mode: 'paper',
+      documentFile: { fileId: 'file_dash', path: 'Dashboards/index.html', collectionId: 'col_1', reloadNonce: 1 },
+    });
+    const tab = instance.tabs.get('paper-1');
+    tab.view.webContents.send.mockClear();
+
+    // Another window cannot force a reload on this owner's Paper tab.
+    instance.reloadDocument(intruder, 'paper-1', { fileId: 'file_dash', reloadNonce: 2 });
+    expect(tab.view.webContents.send).not.toHaveBeenCalled();
+
+    // Owner reloadDocument merges documentFile and notifies the live hosted renderer.
+    instance.reloadDocument(owner, 'paper-1', { fileId: 'file_dash', reloadNonce: 2 });
+    expect(tab.descriptor.documentFile).toEqual({
+      fileId: 'file_dash',
+      path: 'Dashboards/index.html',
+      collectionId: 'col_1',
+      reloadNonce: 2,
+    });
+    expect(tab.view.webContents.send).toHaveBeenCalledExactlyOnceWith('internal-tab-view:reload-document', 'paper-1', {
+      fileId: 'file_dash',
+      path: 'Dashboards/index.html',
+      collectionId: 'col_1',
+      reloadNonce: 2,
+    });
+
+    // Re-activating with the same reloadNonce does not spuriously reload; a newer reloadNonce does.
+    tab.view.webContents.send.mockClear();
+    instance.activate(owner, 'paper-1', 'main', bounds, {
+      id: 'paper-1',
+      mode: 'paper',
+      documentFile: { fileId: 'file_dash', path: 'Dashboards/index.html', collectionId: 'col_1', reloadNonce: 2 },
+    });
+    expect(tab.view.webContents.send).not.toHaveBeenCalledWith('internal-tab-view:reload-document', expect.anything(), expect.anything());
+
+    instance.activate(owner, 'paper-1', 'main', bounds, {
+      id: 'paper-1',
+      mode: 'paper',
+      documentFile: { fileId: 'file_dash', path: 'Dashboards/index.html', collectionId: 'col_1', reloadNonce: 3 },
+    });
+    expect(tab.view.webContents.send).toHaveBeenCalledWith('internal-tab-view:reload-document', 'paper-1', {
+      fileId: 'file_dash',
+      path: 'Dashboards/index.html',
+      collectionId: 'col_1',
+      reloadNonce: 3,
+    });
+  });
+
+  // Story: Sandboxed Sulla Files HTML preview iframes inside internal tabs cannot pop out or navigate to external or cross-token origins
+  // Asked: 2026-12-17 · Source: START-PAGE-PILLS-BRIEF.md / ACCEPTANCE-start-page-pills.md (A9, B3; decision eeb4a86c-1d71-4e65-9fb1-85dc7a05e7f2)
+  // Catches: preview iframes opening external popups (including noreferrer) or navigating frames outside their capability token origin
+  it('contains preview iframe popups and frame navigations strictly to the same capability token origin', () => {
+    const owner = ownerWindow(405);
+    const instance = manager() as any;
+    let windowOpenHandler: ((details: any) => { action: string }) | undefined;
+
+    instance.activate(owner, 'paper-preview', 'main', { x: 0, y: 0, width: 800, height: 600 }, { mode: 'paper' });
+    const tab = instance.tabs.get('paper-preview');
+    const wc = tab.view.webContents;
+    wc.setWindowOpenHandler = vi.fn((fn: typeof windowOpenHandler) => { windowOpenHandler = fn; });
+    wc.mainFrame = { framesInSubtree: [{ url: 'sulla-files-preview://tok-a/index.html' }] };
+    instance.installPreviewContainment(wc);
+
+    expect(windowOpenHandler!({ frame: { url: 'sulla-files-preview://tok-a/index.html' }, url: 'https://evil.example/phish' })).toEqual({ action: 'deny' });
+    expect(windowOpenHandler!({ frame: { url: 'sulla-files-preview://tok-a/index.html' }, url: 'sulla-files-preview://tok-b/secret.html' })).toEqual({ action: 'deny' });
+    expect(windowOpenHandler!({ frame: { url: 'sulla-files-preview://tok-a/index.html' }, url: 'sulla-files-preview://tok-a/sub.html' })).toEqual({ action: 'allow' });
+    // Defends against noreferrer popups where frame and referrer URLs are empty while a preview frame is mounted.
+    expect(windowOpenHandler!({ url: 'https://evil.example/noreferrer' })).toEqual({ action: 'deny' });
+
+    const navHandler = wc.listeners['will-frame-navigate'];
+    const externalNav = { frame: { url: 'sulla-files-preview://tok-a/index.html' }, url: 'https://evil.example', preventDefault: vi.fn() };
+    navHandler(externalNav);
+    expect(externalNav.preventDefault).toHaveBeenCalledOnce();
+
+    const crossTokenNav = { frame: { url: 'about:blank' }, initiator: { url: 'sulla-files-preview://tok-a/index.html' }, url: 'sulla-files-preview://tok-b/other.html', preventDefault: vi.fn() };
+    navHandler(crossTokenNav);
+    expect(crossTokenNav.preventDefault).toHaveBeenCalledOnce();
+
+    const sameTokenNav = { frame: { url: 'sulla-files-preview://tok-a/index.html' }, url: 'sulla-files-preview://tok-a/details.html', preventDefault: vi.fn() };
+    navHandler(sameTokenNav);
+    expect(sameTokenNav.preventDefault).not.toHaveBeenCalled();
+  });
+});
