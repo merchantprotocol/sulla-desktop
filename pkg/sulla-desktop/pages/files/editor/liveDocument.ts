@@ -19,14 +19,19 @@ export class LiveDocument {
   private connection?:FilesLiveConnection;
   private flight?:{connection:FilesLiveConnection; done:Promise<void>};
   private closed=false;
+  private closing=false;
+  private closePromise?:Promise<void>;
   private retry?:ReturnType<typeof setTimeout>;
   private initialized=false;
+  private readonly recoveredFromStore:boolean;
   private replacing=false;
   private ready?:()=>void;
+  private readyDeadline?:ReturnType<typeof setTimeout>;
   constructor(private source:FilesDataSource,private fileId:string,private text:(value:string)=>void,private status:(value:'live'|'syncing'|'offline')=>void,private presence:(peers:{id:string;name:string;kind:string}[])=>void,private recovery:LiveDocumentRecoveryStore=LiveDocumentRecoveryStore.shared,private recovered:(drafts:readonly string[])=>void=()=>{},
     private editingBlocked:(blocked:boolean)=>void=()=>{}){
     // Preserve disconnected edits when switching editor tabs; reconnect uses the same CRDT history.
     const saved=this.recovery.get(fileId);
+    this.recoveredFromStore=Boolean(saved);
     this.bridge=new AutomergeYjsBridge(saved?A.load<TextDoc>(saved):A.init<TextDoc>(),()=>{this.status('syncing');void this.pump();});
     this.initialized=Boolean(saved);
     this.bridge.ytext.observe(()=>{if(this.initialized)this.text(this.bridge.text);});
@@ -34,16 +39,42 @@ export class LiveDocument {
   /** The editor binds to this Y.Text; it is a view of the Automerge text, never synced itself. */
   get ytext():Y.Text{return this.bridge.ytext}
   get undoManager():Y.UndoManager{return this.bridge.undoManager}
+  get isInitialized():boolean{return this.initialized}
+  get isClosed():boolean{return this.closed||this.closing}
+  get hasRecoveredHistory():boolean{return this.recoveredFromStore}
   async start(){
+    if(this.closed||this.closing)return;
     this.recovered(this.recovery.drafts(this.fileId));
     await this.connect();
-    if(!this.initialized)await new Promise<void>((resolve,reject)=>{
-      const deadline=setTimeout(()=>{this.ready=undefined;reject(new Error('Live sync timed out'));},5_000);
-      this.ready=()=>{clearTimeout(deadline);resolve();};
+    if(this.closed||this.closing||this.initialized)return;
+    await new Promise<void>((resolve,reject)=>{
+      if(this.closed||this.closing||this.initialized){resolve();return;}
+      this.readyDeadline=setTimeout(()=>{
+        this.readyDeadline=undefined;
+        this.ready=undefined;
+        if(this.closed||this.closing){resolve();return;}
+        reject(new Error('Live sync timed out'));
+      },5_000);
+      this.ready=()=>{
+        if(this.readyDeadline!==undefined){clearTimeout(this.readyDeadline);this.readyDeadline=undefined;}
+        this.ready=undefined;
+        resolve();
+      };
     });
   }
 
+  private clearReadyWait(resolveWait:boolean):void{
+    if(this.readyDeadline!==undefined){
+      clearTimeout(this.readyDeadline);
+      this.readyDeadline=undefined;
+    }
+    const ready=this.ready;
+    this.ready=undefined;
+    if(resolveWait)ready?.();
+  }
+
   private async connect(){
+    if(this.closed||this.closing)return;
     if(!this.source.openLive)throw new Error('Live editing unavailable');
     const pending:FilesLiveEvent[]=[];
     let connection:FilesLiveConnection | undefined;
@@ -52,7 +83,7 @@ export class LiveDocument {
       if(!connection)pending.push(event);
       else if(this.connection===connection)this.event(event);
     });
-    if(this.closed){await connection.close();return;}
+    if(this.closed||this.closing){await connection.close();return;}
     // Check before processing a server frame or generating one. Version IDs advance on
     // ordinary writes; the initial change hash instead survives persistence and restart.
     const root=A.getHistory(this.bridge.doc)[0]?.change.hash;
@@ -69,7 +100,8 @@ export class LiveDocument {
     }
     this.state=A.initSyncState();
     this.connection=connection;
-    for(const event of pending){if(this.connection!==connection)break;this.event(event);}
+    for(const event of pending){if(this.connection!==connection||this.closed||this.closing)break;this.event(event);}
+    if(this.closed||this.closing)return;
     await this.pump();
   }
 
@@ -89,14 +121,14 @@ export class LiveDocument {
           this.bridge.blockEditing(false);
           this.editingBlocked(false);
         }
-        this.ready?.();this.ready=undefined;
+        this.clearReadyWait(true);
       }
       void this.pump();
     }catch{this.offline();}
   }
 
   /** Programmatic edits (slash menu, typing outside the bound editor) go through Yjs so they stay undoable. */
-  edit(text:string){if(this.closed||!this.initialized)return;this.bridge.setText(text);}
+  edit(text:string){if(this.closed||this.closing||!this.initialized)return;this.bridge.setText(text);}
   private pump():Promise<void>{
     const connection=this.connection;
     if(!connection||this.closed)return Promise.resolve();
@@ -121,19 +153,35 @@ export class LiveDocument {
 
   private offline(){
     if(this.closed)return;
-    this.status('offline');
     const old=this.connection;this.connection=undefined;void old?.close().catch(()=>{});
-    if(!this.retry)this.retry=setTimeout(()=>{this.retry=undefined;if(!this.closed)void this.connect().catch(()=>this.offline());},1_500);
+    if(this.closing)return;
+    this.status('offline');
+    if(!this.retry)this.retry=setTimeout(()=>{this.retry=undefined;if(!this.closed&&!this.closing)void this.connect().catch(()=>this.offline());},1_500);
   }
 
-  async close(){
-    if(this.closed)return;
+  async close():Promise<void>{
+    if(this.closePromise)return this.closePromise;
+    this.closePromise=this.performClose();
+    return this.closePromise;
+  }
+
+  private async performClose():Promise<void>{
+    this.closing=true;
     clearTimeout(this.retry);
-    await this.pump();
+    this.retry=undefined;
+    // Cancel pending ready deadline immediately before any async work.
+    this.clearReadyWait(true);
+    // Skip pump() when not yet initialized (or disconnected) so a hanging sync never stalls navigation.
+    if(this.initialized&&this.connection){
+      await this.pump();
+    }
     const connection=this.connection;
-    if(connection)this.recovery.delete(this.fileId);
-    else if(this.initialized)this.recovery.set(this.fileId,A.save(this.bridge.doc));
-    this.closed=true;clearTimeout(this.retry);this.connection=undefined;
+    if(connection&&this.initialized)this.recovery.delete(this.fileId);
+    else if(!connection&&this.initialized)this.recovery.set(this.fileId,A.save(this.bridge.doc));
+    this.closed=true;
+    clearTimeout(this.retry);
+    this.retry=undefined;
+    this.connection=undefined;
     try{await connection?.close();}finally{this.bridge.destroy();}
   }
 }

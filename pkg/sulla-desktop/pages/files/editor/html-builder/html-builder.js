@@ -337,6 +337,66 @@
     }
   }
 
+  class LazySourceRequestController {
+    constructor({isDisposed} = {}) {
+      this.isDisposed = typeof isDisposed === 'function' ? isDisposed : () => false;
+      this.seq = 0;
+    }
+
+    static isPromiseLike(value) {
+      return Boolean(value && (typeof value === 'object' || typeof value === 'function') && typeof value.then === 'function');
+    }
+
+    static isSourcePayload(value) {
+      return Boolean(value && typeof value === 'object' && typeof value.source === 'string');
+    }
+
+    cancel() {
+      this.seq += 1;
+    }
+
+    request({loader, canCommit, onResolved, onFailed}) {
+      if (this.isDisposed()) return;
+      const seq = ++this.seq;
+      if (typeof loader !== 'function') {
+        if (!canCommit || canCommit()) onResolved(null);
+        return;
+      }
+      let result;
+      try {
+        result = loader();
+      } catch (_) {
+        onFailed?.();
+        return;
+      }
+      if (!LazySourceRequestController.isPromiseLike(result)) {
+        if (this.isDisposed() || seq !== this.seq) return;
+        if (canCommit && !canCommit()) return;
+        if (!LazySourceRequestController.isSourcePayload(result)) {
+          onFailed?.();
+          return;
+        }
+        onResolved(result);
+        return;
+      }
+      Promise.resolve(result).then(
+        payload => {
+          if (this.isDisposed() || seq !== this.seq) return;
+          if (canCommit && !canCommit()) return;
+          if (!LazySourceRequestController.isSourcePayload(payload)) {
+            onFailed?.();
+            return;
+          }
+          onResolved(payload);
+        },
+        () => {
+          if (this.isDisposed() || seq !== this.seq) return;
+          onFailed?.();
+        },
+      );
+    }
+  }
+
   function scanTagEnd(source, start) {
     let quote = '';
     for (let i = start; i < source.length; i += 1) {
@@ -608,6 +668,8 @@
     const $ = id => host.querySelector(`#${id}`);
     const sourceDrawer = new BuiltInSourceDrawerAdapter({queryById: $});
     const timers = new MountTimerRegistry();
+    const editRequestController = new LazySourceRequestController({isDisposed: () => timers.isDisposed()});
+    const viewRequestController = new LazySourceRequestController({isDisposed: () => timers.isDisposed()});
     const frame = $('frame');
     let src = String(options.source ?? '');
     let savedSource = String(options.savedSource ?? options.source ?? '');
@@ -826,7 +888,23 @@
     };
     rootEl.addEventListener('keydown', onHistoryKey);
 
-    function setEditing(on) {
+    function applyRequestedSource(payload) {
+      if (!payload) return;
+      const nextSrc = String(payload.source ?? '');
+      const nextSaved = String(payload.savedSource ?? nextSrc);
+      const srcChanged = nextSrc !== src;
+      src = nextSrc;
+      savedSource = nextSaved;
+      if (srcChanged) {
+        sourceDrawer.setValue(src);
+        if (externalSourceEditor && fromSourceEditor(externalSourceEditor.getValue()) !== src) {
+          externalSourceEditor.setValue(src);
+        }
+        renderCode();
+      }
+    }
+
+    function applyEditingState(on) {
       if (timers.isDisposed()) return;
       on = Boolean(on && !options.readOnly);
       editing = on;
@@ -845,7 +923,9 @@
         draw();
         $('probs')?.classList.remove('on');
       }
-      sourceDrawer.setReadOnly(!on);
+      const editorReadOnly = Boolean(options.readOnly || !on);
+      sourceDrawer.setReadOnly(editorReadOnly);
+      externalSourceEditor?.setReadOnly?.(editorReadOnly);
       const menus = $('menus');
       if (menus) [...menus.children].forEach(b => b.classList.toggle('lock', !on && LOCKED.includes(b.dataset.m)));
       render();
@@ -855,6 +935,27 @@
       toast(on ? 'Editing on · scripts paused while you edit' :
         options.canRunScripts === false ? 'Editing off · read-only preview, scripts don’t run here' :
         'Editing off · the page runs like a browser, scripts on')
+    }
+
+    function setEditing(on) {
+      if (timers.isDisposed()) return;
+      const nextOn = Boolean(on && !options.readOnly);
+      if (!nextOn || typeof options.onRequestEdit !== 'function') {
+        editRequestController.cancel();
+        applyEditingState(nextOn);
+        return;
+      }
+      editRequestController.request({
+        loader: options.onRequestEdit,
+        canCommit: () => !options.readOnly,
+        onResolved: payload => {
+          applyRequestedSource(payload);
+          applyEditingState(true);
+        },
+        onFailed: () => {
+          toast("Couldn't load HTML source");
+        },
+      });
     }
     const LOCKED = ['Edit', 'Insert', 'Format', 'Inspect'];
     $('editTog').onclick = () => setEditing(!editing);
@@ -2015,7 +2116,8 @@
       fn(el)
     }
 
-    function setView(v) {
+    function applyViewState(v) {
+      if (timers.isDisposed()) return;
       view = v;
       rootEl.classList.remove('v-builder', 'v-workbench', 'v-source');
       rootEl.classList.add('v-' + v);
@@ -2032,6 +2134,29 @@
       try {
         localStorage.setItem('sulla.htmlEditor.view', v)
       } catch (_) {}
+    }
+
+    function setView(v) {
+      if (timers.isDisposed()) return;
+      if (v !== 'builder' && v !== 'workbench' && v !== 'source') return;
+      const requestSource = typeof options.onRequestSource === 'function'
+        ? options.onRequestSource
+        : (typeof options.onRequestEdit === 'function' ? options.onRequestEdit : null);
+      if (v === 'builder' || !requestSource) {
+        viewRequestController.cancel();
+        applyViewState(v);
+        return;
+      }
+      viewRequestController.request({
+        loader: requestSource,
+        onResolved: payload => {
+          applyRequestedSource(payload);
+          applyViewState(v);
+        },
+        onFailed: () => {
+          toast("Couldn't load HTML source");
+        },
+      });
     }
     let lastPageView = 'builder';
 
@@ -2527,7 +2652,6 @@
     $('editTog').disabled = Boolean(options.readOnly);
     sourceDrawer.setValue(src);
     renderCode();
-    render();
     // HTML files open as their designed page first. Editing is an explicit
     // action for this mount, rather than a preference inherited from the last file.
     setEditing(false);
@@ -2551,7 +2675,7 @@
 
     try {
       const v = localStorage.getItem('sulla.htmlEditor.view');
-      if (v) setView(v);
+      if (v === 'builder' || v === 'workbench' || v === 'source') setView(v);
     } catch (_) {}
 
     if (options.onRename) $('fname').addEventListener('change', event => options.onRename(event.target.value));
@@ -2674,7 +2798,13 @@
       setReadOnly(value) {
         if (timers.isDisposed()) return;
         options.readOnly = Boolean(value);
-        if (options.readOnly) setEditing(false);
+        if (options.readOnly) {
+          setEditing(false);
+        } else {
+          const editorReadOnly = Boolean(options.readOnly || !editing);
+          sourceDrawer.setReadOnly(editorReadOnly);
+          externalSourceEditor?.setReadOnly?.(editorReadOnly);
+        }
         const editTog = $('editTog');
         if (editTog) editTog.disabled = options.readOnly;
       },
@@ -2684,6 +2814,8 @@
         if (text) toast(text);
       },
       destroy() {
+        editRequestController.cancel();
+        viewRequestController.cancel();
         timers.dispose();
         removeEventListener('message', onFrameMessage);
         removeEventListener('resize', draw);
@@ -2715,7 +2847,8 @@
       PathCopyAction,
       HostChromeGestureIsolator,
       BuiltInSourceDrawerAdapter,
-      MountTimerRegistry
+      MountTimerRegistry,
+      LazySourceRequestController
     }
   };
 })(typeof globalThis !== 'undefined' ? globalThis : window);
