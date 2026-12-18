@@ -23,7 +23,7 @@ export class SullaPromptBookmarkLink {
   private static readonly SCHEME_PREFIX = /^sulla-prompt:\/\//i;
   private static readonly DEFAULT_TITLE_MAX_CHARS = 80;
 
-  static isPromptUrl(raw: unknown): raw is string {
+  static isPromptUrl(raw: unknown): boolean {
     return typeof raw === 'string' && SullaPromptBookmarkLink.SCHEME_PREFIX.test(raw.trim());
   }
 
