@@ -4,6 +4,12 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
+const loadThreadStateMock = vi.fn();
+
+vi.mock('@pkg/agent/nodes/ThreadStateStore', () => ({
+  loadThreadState: (...args: unknown[]) => loadThreadStateMock(...args),
+}));
+
 import {
   FilesAppChatRelay,
   type FilesAppAgentLookupPort,
@@ -309,8 +315,11 @@ describe('FilesAppChatRelay', () => {
     const session = makeSession();
     const events: FilesAppChatEvent[] = [];
 
-    // 1. Explicit stop() dispatches stop_run and releases turn lock + sleep hold.
-    await h.relay.send(session, { threadKey: 'checkin', text: 'pushback' }, (ev) => events.push(ev));
+    // 1. Explicit stop() dispatches stop_run, releases turn lock + sleep hold, and emits a 'stopped' event (MUST-5).
+    const firstTurn = await h.relay.send(session, { threadKey: 'checkin', text: 'pushback' }, (ev) => events.push(ev));
+
+    expect(firstTurn.ok).toBe(true);
+    if (!firstTurn.ok) return;
     const stopRes = h.relay.stop(session, 'checkin');
 
     expect(stopRes).toEqual({ ok: true, data: { stopped: true } });
@@ -319,6 +328,13 @@ describe('FilesAppChatRelay', () => {
     });
     expect(h.rateLimiter.isChatTurnInFlight(session.grantId, 'checkin')).toBe(false);
     expect(h.releasedHolds).toContain('files-app:files-app:grant_goal_journal:checkin');
+    expect(events.at(-1)).toEqual({
+      sessionId: session.sessionId,
+      threadKey: 'checkin',
+      kind:      'stopped',
+      turnId:    firstTurn.data.turnId,
+      timestamp: expect.any(Number),
+    });
 
     // 2. graph_execution_aborted emits stopped and releases hold.
     await h.relay.send(session, { threadKey: 'morning-report', text: 'go' }, (ev) => events.push(ev));
@@ -405,5 +421,135 @@ describe('FilesAppChatRelay', () => {
 
     expect(fallback.ok).toBe(true);
     expect(fallback.ok && fallback.data.messages.map((m) => m.content)).toEqual(['Current turn', 'Fresh live reply']);
+  });
+
+  // Story: Revoking a session while checkAgentAvailable() is awaiting lookup aborts send() before acquiring locks, sleep holds, or sending WS frames
+  // Asked: 2026-12-17 · Source: Projects/goal-journal/PROJECT.md & ACCEPTANCE.md (Story 2 & 4 async revocation race, MUST-4)
+  // Catches: chat turns dispatching after a grant/session was revoked mid-flight during async agent lookup
+  it('aborts send() cleanly without acquiring turn locks, sleep holds, or calling ws.send when session becomes inactive during checkAgentAvailable()', async () => {
+    let resolveLookup!: (value: { slug: string; enabled: boolean; status: string } | null) => void;
+    const findBySlug = vi.fn(() => new Promise<{ slug: string; enabled: boolean; status: string } | null>((resolve) => {
+      resolveLookup = resolve;
+    }));
+    const h = makeHarness({ agentLookup: { findBySlug } });
+    const session = makeSession();
+    let active = true;
+
+    const sendPromise = h.relay.send(
+      session,
+      { threadKey: 'checkin', text: 'race test' },
+      () => undefined,
+      () => active,
+    );
+
+    // Wait for findBySlug to be invoked, then simulate session revocation while awaiting agent lookup.
+    await Promise.resolve();
+    expect(findBySlug).toHaveBeenCalledWith('goal-coach');
+    active = false;
+    resolveLookup({ slug: 'goal-coach', enabled: true, status: 'active' });
+
+    await expect(sendPromise).resolves.toMatchObject({
+      ok:   false,
+      code: 'SESSION_EXPIRED',
+    });
+    expect(h.rateLimiter.isChatTurnInFlight(session.grantId, 'checkin')).toBe(false);
+    expect(h.acquiredHolds).toHaveLength(0);
+    expect(h.sent).toHaveLength(0);
+  });
+
+  // Story: Persisted user messages strip the injected `[Files App Context]` suffix so history stays clean and deduplicates against live turns, and grant/global buffer clears purge cached turns
+  // Asked: 2026-12-17 · Source: Projects/goal-journal/PROJECT.md & ACCEPTANCE.md (Story 4 clean history & buffer clearing, SHOULD-1)
+  // Catches: raw JSON context blocks leaking into chat history, duplicate user turns when context is attached, or stale live buffers surviving revoke/clear
+  it('strips [Files App Context] suffixes in both DefaultChatHistoryPort and sanitizeMessages, deduplicates live turns, and supports clearGrantBuffers/clearAllBuffers', async () => {
+    let clockMs = 1_765_200_000_000;
+    const session = makeSession();
+    const otherGrantSession = makeSession({ sessionId: 'sess_chat_other', grantId: 'grant_other_app' });
+
+    // 1. DefaultChatHistoryPort strips `\n\n[Files App Context]\n...` on user messages (string & text-block arrays) while leaving assistant text intact.
+    loadThreadStateMock.mockResolvedValueOnce({
+      messages: [
+        {
+          id:        'persisted_user_str',
+          role:      'user',
+          content:   'Morning answers\n\n[Files App Context]\n{"stage":2,"goal":"ship"}',
+          timestamp: clockMs + 500,
+        },
+        {
+          id:        'persisted_user_blocks',
+          role:      'user',
+          content:   [{ type: 'text', text: 'Follow up\n\n[Files App Context]\n{"step":3}' }],
+          timestamp: clockMs + 1_000,
+        },
+        {
+          id:        'persisted_assistant',
+          role:      'assistant',
+          content:   'Keep going.\n\n[Files App Context]\nLiteral note from coach',
+          timestamp: clockMs + 1_500,
+        },
+      ],
+    });
+
+    const defaultHistoryRelay = new FilesAppChatRelay({
+      ws:          makeHarness().ws,
+      agentLookup: { findBySlug: vi.fn(async () => ({ slug: 'goal-coach', enabled: true, status: 'active' })) },
+      rateLimiter: new FilesAppRateLimiter(() => clockMs),
+      sleepHold:   { acquire: vi.fn(), release: vi.fn() },
+      now:         () => clockMs,
+    });
+
+    // Send live user turn with context (recorded in live buffer as "Morning answers").
+    await defaultHistoryRelay.send(
+      session,
+      { threadKey: 'checkin', text: 'Morning answers', context: { stage: 2, goal: 'ship' } },
+      () => undefined,
+    );
+
+    const defaultHist = await defaultHistoryRelay.history(session, 'checkin', 50);
+
+    expect(defaultHist.ok).toBe(true);
+    if (!defaultHist.ok) return;
+    // "Morning answers" is stripped and deduplicated against the live buffer entry (appears once, not twice).
+    expect(defaultHist.data.messages.map((m) => ({ role: m.role, content: m.content }))).toEqual([
+      { role: 'user', content: 'Morning answers' },
+      { role: 'user', content: 'Follow up' },
+      { role: 'assistant', content: 'Keep going.\n\n[Files App Context]\nLiteral note from coach' },
+    ]);
+
+    // 2. Custom historyStore returning raw context suffix is also stripped by sanitizeMessages and deduplicated against live buffer.
+    const h = makeHarness({
+      historyStore: {
+        loadThreadMessages: vi.fn(async () => [
+          {
+            id:        'raw_u1',
+            role:      'user',
+            content:   'Check in now\n\n[Files App Context]\n{"day":4}',
+            createdAt: clockMs + 200,
+          },
+        ]),
+      },
+      now: () => clockMs,
+    });
+
+    await h.relay.send(session, { threadKey: 'checkin', text: 'Check in now', context: { day: 4 } }, () => undefined);
+    await h.relay.send(otherGrantSession, { threadKey: 'checkin', text: 'Other grant msg' }, () => undefined);
+
+    const sanitizedHist = await h.relay.history(session, 'checkin', 50);
+
+    expect(sanitizedHist.ok && sanitizedHist.data.messages.map((m) => m.content)).toEqual(['Check in now']);
+
+    // 3. clearGrantBuffers clears only the target grant's live buffers while preserving other grants; clearAllBuffers clears everything.
+    (h.historyStore.loadThreadMessages as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    h.relay.clearGrantBuffers(session.grantId);
+
+    const afterGrantClear = await h.relay.history(session, 'checkin', 50);
+    const otherStillPresent = await h.relay.history(otherGrantSession, 'checkin', 50);
+
+    expect(afterGrantClear.ok && afterGrantClear.data.messages).toEqual([]);
+    expect(otherStillPresent.ok && otherStillPresent.data.messages.map((m) => m.content)).toEqual(['Other grant msg']);
+
+    h.relay.clearAllBuffers();
+    const afterAllClear = await h.relay.history(otherGrantSession, 'checkin', 50);
+
+    expect(afterAllClear.ok && afterAllClear.data.messages).toEqual([]);
   });
 });

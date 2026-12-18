@@ -254,4 +254,39 @@ describe('FilesAppIpcHandlers', () => {
 
     handlers.dispose();
   });
+
+  // Story: If the owning tab or window closes while files-app:open-session is awaiting main-process setup, the newly created session is closed immediately instead of leaking
+  // Asked: 2026-12-17 · Source: Projects/goal-journal/PROJECT.md & ACCEPTANCE.md (Story 2 destroyed sender cleanup, SHOULD-2)
+  // Catches: orphaned Files App sessions or lifecycle listeners when event.sender.isDestroyed() becomes true during await bridge.openSession()
+  it('closes orphaned sessions and returns SESSION_EXPIRED when sender is destroyed during open-session', async () => {
+    const { bridge, spies } = makeBridgeMock();
+    const wc = makeWebContents(303);
+
+    spies.openSession.mockImplementationOnce(async () => {
+      wc.destroyed = true;
+
+      return { ok: true, data: { sessionId: 'sess_orphaned_303' } };
+    });
+
+    const handlers = new FilesAppIpcHandlers(bridge, {
+      isAgentWindow:      () => true,
+      resolveWebContents: () => wc as unknown as WebContents,
+    });
+
+    const registered = new Map<string, (event: IpcMainInvokeEvent, ...args: any[]) => Promise<unknown>>();
+
+    handlers.register({
+      handle: (ch, fn) => { registered.set(ch, fn as any); },
+    });
+
+    const openFn = registered.get('files-app:open-session')!;
+    const res = await openFn(makeEvent(wc), { fileId: 'f1' });
+
+    expect(res).toMatchObject({ ok: false, code: 'SESSION_EXPIRED' });
+    expect(spies.closeSession).toHaveBeenCalledWith({ sessionId: 'sess_orphaned_303' }, 303);
+    expect(wc.listenerCount('destroyed')).toBe(0);
+    expect(wc.listenerCount('did-navigate')).toBe(0);
+
+    handlers.dispose();
+  });
 });

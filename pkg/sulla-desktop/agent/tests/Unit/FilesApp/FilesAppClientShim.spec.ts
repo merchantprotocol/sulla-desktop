@@ -207,13 +207,16 @@ describe('FilesAppClientShim', () => {
     vi.advanceTimersByTime(50);
     expect(sandbox.parentPosted).toHaveLength(2);
 
-    // Responds to authentic parent ping; ignores ping from wrong source or wrong nonce.
-    sandbox.dispatchMessage({ source: {}, data: { type: 'sulla-app-ping', nonce: 'nonce-abc-123' } });
-    sandbox.dispatchMessage({ source: sandbox.parentRef, data: { type: 'sulla-app-ping', nonce: 'wrong-nonce' } });
+    // Responds to nonce-less parent ping by re-sending hello carrying the injected nonce; ignores ping from wrong source (MUST-1).
+    sandbox.dispatchMessage({ source: {}, data: { type: 'sulla-app-ping' } });
     expect(sandbox.parentPosted).toHaveLength(2);
 
-    sandbox.dispatchMessage({ source: sandbox.parentRef, data: { type: 'sulla-app-ping', nonce: 'nonce-abc-123' } });
+    sandbox.dispatchMessage({ source: sandbox.parentRef, data: { type: 'sulla-app-ping' } });
     expect(sandbox.parentPosted).toHaveLength(3);
+    expect(sandbox.parentPosted[2]).toEqual({
+      message:      { type: 'sulla-app-hello', nonce: 'nonce-abc-123', sessionId: 'sess-1' },
+      targetOrigin: '*',
+    });
 
     // Queue an RPC before port handoff arrives.
     const readPromise = sandbox.sullaApp.files.read('goals.json');
@@ -388,5 +391,41 @@ describe('FilesAppClientShim', () => {
     expect(revokedEvents).toEqual([{ sessionId: 's1', reason: 'revoked' }]);
     await expect(pendingNav).rejects.toMatchObject({ code: 'SESSION_EXPIRED' });
     await expect(sandbox.sullaApp.files.list()).rejects.toMatchObject({ code: 'SESSION_EXPIRED' });
+  });
+
+  // Story: If starting a file watch fails, the guest app can retry files.watch() without reloading even while an earlier listener is still registered
+  // Asked: 2026-12-17 · Source: Projects/goal-journal/PROJECT.md & ACCEPTANCE.md (Story 3 file watch resilience, SHOULD-6)
+  // Catches: fileWatchActive staying permanently true after a rejected files.watch.start while listeners remain attached
+  it('resets fileWatchActive when files.watch.start rejects with active listeners so a later watch() retries', async () => {
+    const input = makeBootstrapInput({ nonce: 'n-watch-retry', sessionId: 's-watch-retry' });
+    const sandbox = runBootstrapScript(shim.buildBootstrapScript(input));
+    const port = new FakeMessagePort();
+
+    sandbox.dispatchMessage({
+      source: sandbox.parentRef,
+      data:   { type: 'sulla-app-port', nonce: 'n-watch-retry', sessionId: 's-watch-retry' },
+      ports:  [port],
+    });
+
+    const unsub1 = sandbox.sullaApp.files.watch(() => undefined);
+    const firstStart = port.sent.find((m: any) => m.method === 'files.watch.start') as { id: string } | undefined;
+
+    expect(firstStart).toBeDefined();
+    // Reject files.watch.start while listener 1 is STILL registered.
+    port.deliver({
+      id:     firstStart!.id,
+      result: { ok: false, code: 'INTERNAL_ERROR', error: 'watcher temporarily unavailable' },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Adding a second listener while listener 1 is still active triggers a fresh files.watch.start retry.
+    const unsub2 = sandbox.sullaApp.files.watch(() => undefined);
+    const watchStarts = port.sent.filter((m: any) => m.method === 'files.watch.start');
+
+    expect(watchStarts).toHaveLength(2);
+
+    unsub1();
+    unsub2();
   });
 });

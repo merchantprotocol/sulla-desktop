@@ -171,11 +171,12 @@ describe('FilesAppTeardownBus & FilesAppBridgeService', () => {
     const sessions = new FilesAppSessionRegistry();
     const rateLimiter = new FilesAppRateLimiter();
     const stopWatchSpy = vi.fn();
+    const startWatchSpy = vi.fn();
     const filesService = new FilesAppFilesService(
       api,
       new FilesAppPathPolicy(),
       rateLimiter,
-      () => ({ start: vi.fn(), stop: stopWatchSpy }),
+      () => ({ start: startWatchSpy, stop: stopWatchSpy }),
     );
     const wsSent: Record<string, unknown>[] = [];
     const ws: FilesAppChatWsPort = {
@@ -187,7 +188,13 @@ describe('FilesAppTeardownBus & FilesAppBridgeService', () => {
       findBySlug: vi.fn(async (slug: string) => (slug === 'goal-coach' && state.agentEnabled ? { slug, enabled: true } : null)),
     };
     const sleepHold: FilesAppSleepHoldPort = { acquire: vi.fn(), release: vi.fn() };
-    const chatRelay = new FilesAppChatRelay({ ws, agentLookup, rateLimiter, sleepHold });
+    const chatRelay = new FilesAppChatRelay({
+      ws,
+      agentLookup,
+      historyStore: { loadThreadMessages: vi.fn(async () => []) },
+      rateLimiter,
+      sleepHold,
+    });
 
     const revokedEvents: { ownerId: number; event: FilesAppSessionRevokedEvent }[] = [];
     const fileEvents: { ownerId: number; event: FilesAppFileChangedEvent }[] = [];
@@ -221,6 +228,7 @@ describe('FilesAppTeardownBus & FilesAppBridgeService', () => {
       filesService,
       chatRelay,
       wsSent,
+      startWatchSpy,
       stopWatchSpy,
       revokedEvents,
       fileEvents,
@@ -545,6 +553,148 @@ describe('FilesAppTeardownBus & FilesAppBridgeService', () => {
       ownerId: 303,
       event:   { sessionId: sessWin3.data.sessionId, reason: 'authority-changed' },
     });
+
+    h.bridge.dispose();
+  });
+
+  // Story: Re-approving a modified manifest immediately revokes stale sessions with manifest-changed, resets rate limits, and clears cached chat buffers; owned-session RPCs also fail closed if the stored grant is no longer granted
+  // Asked: 2026-12-17 · Source: Projects/goal-journal/PROJECT.md & ACCEPTANCE.md (Story 2 manifest re-approval & live grant check, MUST-3 & SHOULD-1)
+  // Catches: stale sessions staying live after manifest re-approval, rate limiters or chat buffers surviving manifest change/revoke/deny/teardownAll, or RPCs continuing after an out-of-band grant revocation
+  it('revokes stale sessions and clears chat buffers on manifest re-approval, enforces live grant status in resolveOwnedSession, and clears buffers on revoke/deny/teardownAll', async () => {
+    const h = createHarness();
+    const clearGrantSpy = vi.spyOn(h.chatRelay, 'clearGrantBuffers');
+    const clearAllSpy = vi.spyOn(h.chatRelay, 'clearAllBuffers');
+    const resetGrantSpy = vi.spyOn(h.rateLimiter, 'resetGrant');
+
+    const inspected1 = await h.bridge.inspect({ fileId: 'f_morning' });
+
+    expect(inspected1.ok).toBe(true);
+    if (!inspected1.ok || !inspected1.data.manifestSha256) return;
+
+    const grant1 = await h.bridge.grant({
+      collectionId:   'col_home',
+      rootFolder:     'Projects/goal-journal',
+      manifestSha256: inspected1.data.manifestSha256,
+    });
+
+    expect(grant1.ok).toBe(true);
+    if (!grant1.ok) return;
+
+    const sessOld = await h.bridge.openSession({ fileId: 'f_morning' }, 101);
+
+    expect(sessOld.ok).toBe(true);
+    if (!sessOld.ok) return;
+    const oldToken = new URL(sessOld.data.previewUrl).hostname;
+
+    await h.bridge.sendChat({ sessionId: sessOld.data.sessionId, threadKey: 'checkin', text: 'before manifest change' }, 101);
+
+    // Manifest changes on disk; user re-approves directly with the new SHA while sessOld is still open.
+    h.state.manifestYaml = MODIFIED_MANIFEST_YAML;
+    const inspected2 = await h.bridge.inspect({ fileId: 'f_morning' });
+
+    expect(inspected2.ok).toBe(true);
+    if (!inspected2.ok || !inspected2.data.manifestSha256) return;
+
+    const grant2 = await h.bridge.grant({
+      collectionId:   'col_home',
+      rootFolder:     'Projects/goal-journal',
+      manifestSha256: inspected2.data.manifestSha256,
+    });
+
+    expect(grant2.ok).toBe(true);
+    expect(h.sessions.getOwned(sessOld.data.sessionId, 101)).toBeNull();
+    expect(h.previewTokens.resolve(oldToken)).toBeUndefined();
+    expect(h.revokedEvents).toContainEqual({
+      ownerId: 101,
+      event:   { sessionId: sessOld.data.sessionId, reason: 'manifest-changed' },
+    });
+    expect(resetGrantSpy).toHaveBeenCalledWith(grant1.data.grantId);
+    expect(clearGrantSpy).toHaveBeenCalledWith(grant1.data.grantId);
+
+    // Opening a new session sees an empty live chat buffer (cleared by manifest-changed allow).
+    const sessNew = await h.bridge.openSession({ fileId: 'f_morning' }, 101);
+
+    expect(sessNew.ok).toBe(true);
+    if (!sessNew.ok) return;
+    const histAfterReapprove = await h.bridge.chatHistory({ sessionId: sessNew.data.sessionId, threadKey: 'checkin' }, 101);
+
+    expect(histAfterReapprove.ok && histAfterReapprove.data.messages).toEqual([]);
+
+    // Out-of-band grant revocation in grantStore causes resolveOwnedSession to fail closed with SESSION_EXPIRED and revoke the session.
+    h.grantStore.revoke('acct_alpha', 'col_home', 'Projects/goal-journal');
+    const readAfterOutOfBandRevoke = await h.bridge.readFile({ sessionId: sessNew.data.sessionId, path: 'goals.json' }, 101);
+
+    expect(readAfterOutOfBandRevoke).toMatchObject({ ok: false, code: 'SESSION_EXPIRED' });
+    expect(h.sessions.getOwned(sessNew.data.sessionId, 101)).toBeNull();
+    expect(h.revokedEvents).toContainEqual({
+      ownerId: 101,
+      event:   { sessionId: sessNew.data.sessionId, reason: 'revoked' },
+    });
+
+    // Re-grant, verify deny(), revoke(), and teardownAll() all clear chat buffers (SHOULD-1).
+    await h.bridge.grant({
+      collectionId:   'col_home',
+      rootFolder:     'Projects/goal-journal',
+      manifestSha256: inspected2.data.manifestSha256,
+    });
+    clearGrantSpy.mockClear();
+    await h.bridge.deny({
+      collectionId:   'col_home',
+      rootFolder:     'Projects/goal-journal',
+      manifestSha256: inspected2.data.manifestSha256,
+    });
+    expect(clearGrantSpy).toHaveBeenCalledWith(grant1.data.grantId);
+
+    clearGrantSpy.mockClear();
+    await h.bridge.revoke({ collectionId: 'col_home', rootFolder: 'Projects/goal-journal' });
+    expect(clearGrantSpy).toHaveBeenCalledWith(grant1.data.grantId);
+
+    h.bridge.teardownAll('shutdown');
+    expect(clearAllSpy).toHaveBeenCalledTimes(1);
+
+    h.bridge.dispose();
+  });
+
+  // Story: Revoking or closing a session while startWatch() awaits authority verification never leaks a live file watcher
+  // Asked: 2026-12-17 · Source: Projects/goal-journal/PROJECT.md & ACCEPTANCE.md (Story 2 & 3 async revocation race in startWatch, MUST-4)
+  // Catches: file watcher started for a session that was closed/revoked during await resolveAuthorityId()
+  it('prevents watcher leaks in startWatch when session is closed while awaiting resolveAuthorityId()', async () => {
+    const h = createHarness();
+    const inspected = await h.bridge.inspect({ fileId: 'f_morning' });
+
+    expect(inspected.ok).toBe(true);
+    if (!inspected.ok || !inspected.data.manifestSha256) return;
+
+    await h.bridge.grant({
+      collectionId:   'col_home',
+      rootFolder:     'Projects/goal-journal',
+      manifestSha256: inspected.data.manifestSha256,
+    });
+
+    const sess = await h.bridge.openSession({ fileId: 'f_morning' }, 101);
+
+    expect(sess.ok).toBe(true);
+    if (!sess.ok) return;
+
+    // Suspend the next resolveAuthorityId() inside startWatch().
+    let releaseAuthority!: (value: string) => void;
+    const bridgeInternals = h.bridge as unknown as { authorityProvider: () => Promise<string> };
+
+    bridgeInternals.authorityProvider = () => new Promise<string>((resolve) => {
+      releaseAuthority = resolve;
+    });
+
+    const watchPromise = h.bridge.startWatch({ sessionId: sess.data.sessionId }, 101);
+
+    // Close the session while resolveAuthorityId() is still pending.
+    h.bridge.closeSession({ sessionId: sess.data.sessionId }, 101);
+    releaseAuthority('acct_alpha');
+
+    await expect(watchPromise).resolves.toMatchObject({
+      ok:   false,
+      code: 'SESSION_EXPIRED',
+    });
+    expect(h.startWatchSpy).not.toHaveBeenCalled();
 
     h.bridge.dispose();
   });
