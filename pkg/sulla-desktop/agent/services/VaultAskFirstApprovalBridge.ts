@@ -102,7 +102,9 @@ export class VaultAskFirstApprovalBridge implements VaultAskFirstExecutor {
       }
       const existing = this.inFlightApprovals.get(operationId);
       if (existing) {
-        return existing;
+        return options.humanWaitScope
+          ? options.humanWaitScope.whileWaitingOnHuman(existing)
+          : existing;
       }
       const approvalFlow = this.handleApprovalRequired(operationId, error, options);
       this.inFlightApprovals.set(operationId, approvalFlow);
@@ -184,7 +186,32 @@ export class VaultAskFirstApprovalBridge implements VaultAskFirstExecutor {
           403,
         );
       }
-      const minted = await approvalClient.approve(operationId);
+      let minted: Awaited<ReturnType<VaultApprovalClientPort['approve']>>;
+      try {
+        minted = await approvalClient.approve(operationId);
+      } catch (approveError) {
+        if (approveError instanceof VaultBrokerError) {
+          if (approveError.code === 'approval_not_pending') {
+            throw new VaultBrokerError(
+              'approval_expired',
+              'Vault approval request expired before confirmation. Nothing was sent.',
+              403,
+            );
+          }
+          if (approveError.code === 'vault_locked' || approveError.status === 423) {
+            throw approveError;
+          }
+          if (approveError.status >= 400 && approveError.status < 500) {
+            const safeMessage = this.scrubSecrets(approveError.message || '');
+            throw new VaultBrokerError(
+              'approval_rejected',
+              safeMessage || 'Vault approval was rejected. Nothing was sent.',
+              403,
+            );
+          }
+        }
+        throw approveError;
+      }
       const approvalId = typeof minted?.approvalId === 'string' ? minted.approvalId.trim() : '';
       if (!approvalId) {
         throw new VaultBrokerError(

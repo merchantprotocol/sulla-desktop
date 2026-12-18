@@ -17,9 +17,11 @@ import {
   BirchUpstreamError,
   BirchValidationError,
 } from './BirchErrorSanitizer';
+import { BirchRetryPolicy } from './BirchRetryPolicy';
 import {
   BirchSessionStore,
   type BirchMcpTool,
+  type BirchMcpToolAnnotations,
 } from './BirchSessionStore';
 import {
   BirchSseParser,
@@ -48,6 +50,11 @@ export interface BirchListToolsResult {
   cached: boolean;
 }
 
+export interface BirchCallToolOptions {
+  timeoutMs?: number;
+  retryOnRateLimit?: boolean;
+}
+
 export interface BirchCallToolResult {
   account_id: string;
   label: string;
@@ -64,6 +71,8 @@ export interface BirchMcpClientDependencies {
   transport?: BirchAuthTransport;
   sseParser?: BirchSseParser;
   sanitizer?: BirchErrorSanitizer;
+  retryPolicy?: BirchRetryPolicy;
+  now?: () => number;
   timeoutMs?: number;
 }
 
@@ -76,6 +85,8 @@ export class BirchMcpClient {
   static readonly PROTOCOL_VERSION = '2025-03-26';
   static readonly CLIENT_NAME = 'sulla-desktop';
   static readonly CLIENT_VERSION = '1.0.0';
+  static readonly MIN_CALL_TIMEOUT_MS = 1_000;
+  static readonly MAX_CALL_TIMEOUT_MS = 300_000;
   private static readonly MAX_TOOLS_PAGES = 20;
 
   private readonly sanitizer: BirchErrorSanitizer;
@@ -83,12 +94,14 @@ export class BirchMcpClient {
   private readonly sseParser: BirchSseParser;
   private readonly accountResolver: BirchAccountResolver;
   private readonly transport: BirchAuthTransport;
+  private readonly now: () => number;
   private readonly timeoutMs: number;
   private nextRequestId = 1;
 
   constructor(deps: BirchMcpClientDependencies = {}) {
+    this.now = deps.now ?? (() => Date.now());
     this.sanitizer = deps.sanitizer ?? new BirchErrorSanitizer();
-    this.sessionStore = deps.sessionStore ?? new BirchSessionStore();
+    this.sessionStore = deps.sessionStore ?? new BirchSessionStore({ now: this.now });
     this.sseParser = deps.sseParser ?? new BirchSseParser(this.sanitizer);
     this.accountResolver = deps.accountResolver ?? new BirchAccountResolver(undefined, this.sanitizer);
     this.transport = deps.transport ?? new BirchAuthTransport(
@@ -99,9 +112,13 @@ export class BirchMcpClient {
       {
         ...(deps.timeoutMs !== undefined ? { timeoutMs: deps.timeoutMs } : {}),
         sseParser: this.sseParser,
+        ...(deps.retryPolicy ? { retryPolicy: deps.retryPolicy } : {}),
+        now:       this.now,
       },
     );
-    this.timeoutMs = deps.timeoutMs ?? this.transport.getTimeoutMs();
+    this.timeoutMs = typeof deps.timeoutMs === 'number' && Number.isFinite(deps.timeoutMs) && deps.timeoutMs > 0
+      ? Math.floor(deps.timeoutMs)
+      : this.transport.getTimeoutMs();
   }
 
   async listAccounts(ctx?: ToolExecutionContext): Promise<BirchListAccountsResult> {
@@ -187,10 +204,14 @@ export class BirchMcpClient {
     args: unknown,
     ctx: ToolExecutionContext,
     signal?: AbortSignal,
+    options?: BirchCallToolOptions,
   ): Promise<BirchCallToolResult> {
     const normalizedTool = this.validateToolName(tool);
     const normalizedArgs = this.validateToolArguments(args);
+    const callTimeoutMs = this.validateCallTimeoutMs(options?.timeoutMs);
+    const retryOnRateLimit = this.validateRetryOnRateLimit(options?.retryOnRateLimit);
     const account = await this.accountResolver.resolveAccount(accountId, ctx);
+    const retryable = this.resolveCallToolRetryable(account.account_id, normalizedTool, retryOnRateLimit);
 
     const rawResult = await this.sendJsonRpcRequest(
       account.account_id,
@@ -201,6 +222,10 @@ export class BirchMcpClient {
       },
       ctx,
       signal,
+      {
+        ...(callTimeoutMs !== undefined ? { timeoutMs: callTimeoutMs } : {}),
+        retryable,
+      },
     );
 
     const resultRecord = this.asRecord(rawResult);
@@ -244,7 +269,8 @@ export class BirchMcpClient {
   private async ensureInitialized(
     accountId: string,
     ctx: ToolExecutionContext,
-    signal?: AbortSignal,
+    callerDeadlineSignal?: AbortSignal,
+    requestedTimeoutMs?: number,
   ): Promise<{ sessionId: string | null; protocolVersion: string }> {
     const existing = this.sessionStore.getSession(accountId);
     if (existing.initializedAt !== null) {
@@ -254,13 +280,20 @@ export class BirchMcpClient {
       };
     }
 
-    await this.sessionStore.getOrCreateInitPromise(accountId, async() => {
+    if (callerDeadlineSignal?.aborted) {
+      throw this.createAbortError(callerDeadlineSignal, accountId);
+    }
+
+    const handshakeTimeoutMs = Math.max(this.timeoutMs, requestedTimeoutMs ?? this.timeoutMs);
+    const initPromise = this.sessionStore.getOrCreateInitPromise(accountId, async() => {
       const current = this.sessionStore.getSession(accountId);
       if (current.initializedAt !== null) {
         return current.sessionId;
       }
-      return this.performInitializeHandshake(accountId, ctx, signal);
+      return this.performInitializeHandshake(accountId, ctx, handshakeTimeoutMs);
     });
+
+    await this.awaitWithAbortSignal(initPromise, callerDeadlineSignal, accountId);
 
     const updated = this.sessionStore.getSession(accountId);
     return {
@@ -272,11 +305,21 @@ export class BirchMcpClient {
   private async performInitializeHandshake(
     accountId: string,
     ctx: ToolExecutionContext,
-    signal?: AbortSignal,
+    handshakeTimeoutMs: number,
   ): Promise<string | null> {
     const teardownGenBeforeInit = this.sessionStore.getTeardownGeneration(accountId);
-    return this.withDeadline(signal, async(deadlineSignal) => {
+    const deadlineAt = this.now() + handshakeTimeoutMs;
+    return this.withDeadline(undefined, async(deadlineSignal) => {
       const initRequestId = this.allocateRequestId();
+      const initRemainingMs = deadlineAt - this.now();
+      if (initRemainingMs <= 0) {
+        throw new BirchUpstreamError(
+          'request_timeout',
+          `Birch MCP request timed out after ${ handshakeTimeoutMs }ms.`,
+          { status: 504, details: { account_id: accountId } },
+        );
+      }
+
       const initResponse = await this.transport.send({
         accountId,
         ctx,
@@ -294,7 +337,9 @@ export class BirchMcpClient {
             },
           },
         },
-        signal: deadlineSignal,
+        signal:    deadlineSignal,
+        timeoutMs: initRemainingMs,
+        retryable: true,
       });
 
       if (initResponse.status === 404 || initResponse.status === 410) {
@@ -329,6 +374,15 @@ export class BirchMcpClient {
         notifHeaders['Mcp-Session-Id'] = initSessionId;
       }
 
+      const notifRemainingMs = deadlineAt - this.now();
+      if (notifRemainingMs <= 0) {
+        throw new BirchUpstreamError(
+          'request_timeout',
+          `Birch MCP request timed out after ${ handshakeTimeoutMs }ms.`,
+          { status: 504, details: { account_id: accountId } },
+        );
+      }
+
       const notifResponse = await this.transport.send({
         accountId,
         ctx,
@@ -338,7 +392,9 @@ export class BirchMcpClient {
           jsonrpc: '2.0',
           method:  'notifications/initialized',
         },
-        signal: deadlineSignal,
+        signal:    deadlineSignal,
+        timeoutMs: notifRemainingMs,
+        retryable: true,
       });
 
       if (notifResponse.status === 404 || notifResponse.status === 410) {
@@ -365,7 +421,7 @@ export class BirchMcpClient {
 
       this.sessionStore.setSession(accountId, initSessionId, protocolVersion);
       return initSessionId;
-    });
+    }, handshakeTimeoutMs);
   }
 
   private async sendJsonRpcRequest(
@@ -374,13 +430,26 @@ export class BirchMcpClient {
     params: Record<string, unknown>,
     ctx: ToolExecutionContext,
     signal?: AbortSignal,
+    options: { timeoutMs?: number; retryable?: boolean } = {},
   ): Promise<unknown> {
-    let hasRetriedSession = false;
+    const effectiveTimeoutMs = options.timeoutMs ?? this.timeoutMs;
+    const deadlineAt = this.now() + effectiveTimeoutMs;
 
-    while (true) {
-      const session = await this.ensureInitialized(accountId, ctx, signal);
+    return this.withDeadline(signal, async(deadlineSignal) => {
+      let hasRetriedSession = false;
 
-      const attempt = await this.withDeadline(signal, async(deadlineSignal) => {
+      while (true) {
+        const session = await this.ensureInitialized(accountId, ctx, deadlineSignal, effectiveTimeoutMs);
+
+        const remainingMs = deadlineAt - this.now();
+        if (remainingMs <= 0) {
+          throw new BirchUpstreamError(
+            'request_timeout',
+            `Birch MCP request timed out after ${ effectiveTimeoutMs }ms.`,
+            { status: 504, details: { account_id: accountId } },
+          );
+        }
+
         const requestId = this.allocateRequestId();
         const headers: Record<string, string> = {
           'MCP-Protocol-Version': session.protocolVersion,
@@ -389,23 +458,46 @@ export class BirchMcpClient {
           headers['Mcp-Session-Id'] = session.sessionId;
         }
 
-        const response = await this.transport.send({
-          accountId,
-          ctx,
-          method: 'POST',
-          headers,
-          body:   {
-            jsonrpc: '2.0',
-            id:      requestId,
-            method,
-            params,
-          },
-          signal: deadlineSignal,
-        });
+        let response: Response;
+        try {
+          response = await this.transport.send({
+            accountId,
+            ctx,
+            method:    'POST',
+            headers,
+            body:      {
+              jsonrpc: '2.0',
+              id:      requestId,
+              method,
+              params,
+            },
+            signal:    deadlineSignal,
+            timeoutMs: Math.max(1, remainingMs),
+            retryable: options.retryable === true,
+          });
+        } catch (error) {
+          if (error instanceof BirchUpstreamError && error.code === 'request_timeout') {
+            throw new BirchUpstreamError(
+              'request_timeout',
+              `Birch MCP request timed out after ${ effectiveTimeoutMs }ms.`,
+              { status: 504, details: { account_id: accountId } },
+            );
+          }
+          throw error;
+        }
 
         if (response.status === 404 || response.status === 410) {
           await this.sseParser.cancelBody(response);
-          return { expiredStatus: response.status as number, result: undefined };
+          if (hasRetriedSession) {
+            throw new BirchSessionExpiredError(
+              'session_expired',
+              `Birch MCP session expired for account "${ accountId }" and re-initialization retry failed (HTTP ${ response.status }).`,
+              { status: response.status, details: { account_id: accountId, method } },
+            );
+          }
+          hasRetriedSession = true;
+          this.sessionStore.invalidateSession(accountId, session.sessionId);
+          continue;
         }
 
         const parsed = await this.sseParser.parseResponse(response, {
@@ -414,27 +506,9 @@ export class BirchMcpClient {
           expectResponse: true,
         });
 
-        return {
-          expiredStatus: null,
-          result:        this.unwrapJsonRpcResult(parsed, accountId, method, response.status),
-        };
-      });
-
-      if (attempt.expiredStatus !== null) {
-        if (hasRetriedSession) {
-          throw new BirchSessionExpiredError(
-            'session_expired',
-            `Birch MCP session expired for account "${ accountId }" and re-initialization retry failed (HTTP ${ attempt.expiredStatus }).`,
-            { status: attempt.expiredStatus, details: { account_id: accountId, method } },
-          );
-        }
-        hasRetriedSession = true;
-        this.sessionStore.invalidateSession(accountId, session.sessionId);
-        continue;
+        return this.unwrapJsonRpcResult(parsed, accountId, method, response.status);
       }
-
-      return attempt.result;
-    }
+    }, effectiveTimeoutMs);
   }
 
   private async fetchToolsFromServer(
@@ -448,7 +522,14 @@ export class BirchMcpClient {
 
     for (let page = 0; page < BirchMcpClient.MAX_TOOLS_PAGES; page += 1) {
       const params = cursor ? { cursor } : {};
-      const result = await this.sendJsonRpcRequest(accountId, 'tools/list', params, ctx, signal);
+      const result = await this.sendJsonRpcRequest(
+        accountId,
+        'tools/list',
+        params,
+        ctx,
+        signal,
+        { retryable: true },
+      );
       const record = this.asRecord(result);
       const rawTools = Array.isArray(record.tools) ? record.tools : [];
 
@@ -521,11 +602,69 @@ export class BirchMcpClient {
       ? { ...(record.inputSchema as Record<string, unknown>) }
       : { type: 'object', properties: {} };
 
+    const annotations = this.normalizeToolAnnotations(record.annotations);
+
     return {
       name:        record.name,
       description: typeof record.description === 'string' ? record.description : '',
       inputSchema: schema,
+      ...(annotations ? { annotations } : {}),
     };
+  }
+
+  private normalizeToolAnnotations(raw: unknown): BirchMcpToolAnnotations | undefined {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return undefined;
+    }
+    const record = raw as Record<string, unknown>;
+    const normalized: BirchMcpToolAnnotations = {};
+    if (typeof record.readOnlyHint === 'boolean') normalized.readOnlyHint = record.readOnlyHint;
+    if (typeof record.idempotentHint === 'boolean') normalized.idempotentHint = record.idempotentHint;
+    if (typeof record.destructiveHint === 'boolean') normalized.destructiveHint = record.destructiveHint;
+    if (typeof record.openWorldHint === 'boolean') normalized.openWorldHint = record.openWorldHint;
+    return Object.keys(normalized).length > 0 ? normalized : undefined;
+  }
+
+  private validateCallTimeoutMs(timeoutMs: unknown): number | undefined {
+    if (timeoutMs === undefined) return undefined;
+    if (
+      typeof timeoutMs !== 'number' ||
+      !Number.isInteger(timeoutMs) ||
+      timeoutMs < BirchMcpClient.MIN_CALL_TIMEOUT_MS ||
+      timeoutMs > BirchMcpClient.MAX_CALL_TIMEOUT_MS
+    ) {
+      throw new BirchValidationError(
+        'invalid_timeout',
+        'Birch timeout_ms must be an integer between 1000 and 300000 milliseconds.',
+      );
+    }
+    return timeoutMs;
+  }
+
+  private validateRetryOnRateLimit(retryOnRateLimit: unknown): boolean | undefined {
+    if (retryOnRateLimit === undefined) return undefined;
+    if (typeof retryOnRateLimit !== 'boolean') {
+      throw new BirchValidationError(
+        'invalid_retry_flag',
+        'Birch retry_on_rate_limit must be a boolean.',
+      );
+    }
+    return retryOnRateLimit;
+  }
+
+  private resolveCallToolRetryable(
+    accountId: string,
+    toolName: string,
+    retryOnRateLimit: boolean | undefined,
+  ): boolean {
+    if (retryOnRateLimit === true) return true;
+    if (retryOnRateLimit === false) return false;
+    const cachedTool = this.sessionStore.getCachedTool(accountId, toolName);
+    const annotations = cachedTool?.annotations;
+    return (
+      annotations?.readOnlyHint === true ||
+      (annotations?.idempotentHint === true && annotations?.destructiveHint !== true)
+    );
   }
 
   private validateToolName(tool: string): string {
@@ -599,9 +738,53 @@ export class BirchMcpClient {
     return id;
   }
 
+  private async awaitWithAbortSignal<T>(
+    promise: Promise<T>,
+    signal: AbortSignal | undefined,
+    accountId: string,
+  ): Promise<T> {
+    if (!signal) {
+      return promise;
+    }
+
+    if (signal.aborted) {
+      promise.catch(() => undefined);
+      throw this.createAbortError(signal, accountId);
+    }
+
+    let onAbort: (() => void) | undefined;
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+      onAbort = () => {
+        promise.catch(() => undefined);
+        reject(this.createAbortError(signal, accountId));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+
+    try {
+      return await Promise.race([promise, abortPromise]);
+    } finally {
+      if (onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    }
+  }
+
+  private createAbortError(signal: AbortSignal, accountId: string): BirchError {
+    const reason = (signal as AbortSignal & { reason?: unknown }).reason;
+    if (reason instanceof BirchError) {
+      return this.sanitizer.sanitizeError(reason);
+    }
+    return new BirchUpstreamError('request_aborted', 'Birch MCP request was aborted.', {
+      status:  499,
+      details: { account_id: accountId },
+    });
+  }
+
   private async withDeadline<T>(
     callerSignal: AbortSignal | undefined,
     task: (deadlineSignal: AbortSignal) => Promise<T>,
+    timeoutMs = this.timeoutMs,
   ): Promise<T> {
     if (callerSignal?.aborted) {
       const reason = (callerSignal as AbortSignal & { reason?: unknown }).reason;
@@ -610,6 +793,10 @@ export class BirchMcpClient {
       }
       throw new BirchUpstreamError('request_aborted', 'Birch MCP request was aborted.', { status: 499 });
     }
+
+    const effectiveTimeoutMs = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Math.floor(timeoutMs)
+      : this.timeoutMs;
 
     const controller = new AbortController();
     const onCallerAbort = () => {
@@ -620,10 +807,10 @@ export class BirchMcpClient {
     const timer = setTimeout(() => {
       controller.abort(new BirchUpstreamError(
         'request_timeout',
-        `Birch MCP request timed out after ${ this.timeoutMs }ms.`,
+        `Birch MCP request timed out after ${ effectiveTimeoutMs }ms.`,
         { status: 504 },
       ));
-    }, this.timeoutMs);
+    }, effectiveTimeoutMs);
     if (typeof (timer as ReturnType<typeof setTimeout> & { unref?: () => void }).unref === 'function') {
       (timer as ReturnType<typeof setTimeout> & { unref?: () => void }).unref!();
     }

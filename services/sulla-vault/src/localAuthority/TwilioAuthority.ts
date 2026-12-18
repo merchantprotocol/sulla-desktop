@@ -44,6 +44,10 @@ const BLOCKED_CUSTOM_HEADERS: readonly string[] = Object.freeze([
   'upgrade',
   'expect',
   'content-type',
+  'x-http-method-override',
+  'x-method-override',
+  'x-http-method',
+  'forwarded',
 ]);
 const PASSTHROUGH_ERROR_CODES: readonly string[] = Object.freeze([
   'invalid_operation',
@@ -62,6 +66,7 @@ const MAX_CUSTOM_HEADER_VALUE_LENGTH = 2_048;
 const MAX_APPROVAL_ID_LENGTH = 256;
 const MAX_URL_LENGTH = 8_192;
 const FORBIDDEN_ENCODED_PATTERN = /%2f|%5c|%2e|%00/i;
+const ALLOWED_BINARY_RECORDING_CONTENT_TYPE = /^audio\/(?:mpeg|wav|x-wav|wave)\b|^application\/octet-stream\b/i;
 
 const BUY_NUMBER_PATH = /^\/2010-04-01\/Accounts\/AC[0-9a-fA-F]{32}\/IncomingPhoneNumbers(?:\/(?:Local|TollFree|Mobile))?\.json$/i;
 const SUBACCOUNT_PATH = /^\/2010-04-01\/Accounts\/AC[0-9a-fA-F]{32}\.json$/i;
@@ -296,6 +301,7 @@ export class TwilioAuthority {
       throw this.invalid(`Twilio requests may supply at most ${ MAX_CUSTOM_HEADERS } custom HTTP headers.`);
     }
     const normalized: Record<string, string> = {};
+    const seen = new Set<string>();
     for (const [name, value] of entries) {
       if (!HEADER_NAME_PATTERN.test(name)) {
         throw this.invalid('Twilio custom HTTP header name is invalid.');
@@ -304,12 +310,13 @@ export class TwilioAuthority {
       if (BLOCKED_CUSTOM_HEADERS.includes(lower) || lower.startsWith('proxy-') || lower.startsWith('x-forwarded-')) {
         throw this.invalid(`Twilio custom HTTP header "${ name }" is not permitted.`);
       }
-      if (Object.prototype.hasOwnProperty.call(normalized, lower)) {
+      if (seen.has(lower)) {
         throw this.invalid('Duplicate Twilio custom HTTP header name.');
       }
       if (typeof value !== 'string' || value.length > MAX_CUSTOM_HEADER_VALUE_LENGTH || HEADER_CONTROL_CHAR_PATTERN.test(value)) {
         throw this.invalid('Twilio custom HTTP header value is invalid.');
       }
+      seen.add(lower);
       normalized[lower] = value;
     }
     return normalized;
@@ -648,6 +655,14 @@ export class TwilioAuthority {
   ): unknown {
     if (isBinaryRecording) {
       if (result.status >= 200 && result.status < 300) {
+        const contentType = this.headerValue(result.headers, 'content-type')?.trim() ?? '';
+        if (!ALLOWED_BINARY_RECORDING_CONTENT_TYPE.test(contentType)) {
+          throw new LocalVaultError(
+            'invalid_upstream_response',
+            502,
+            'Twilio recording download returned an unexpected Content-Type.',
+          );
+        }
         return typeof result.body === 'string' ? result.body : '';
       }
       const decodedError = typeof result.body === 'string'
