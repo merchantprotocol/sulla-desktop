@@ -34,7 +34,7 @@ export class MultiDomainObservationRecallProvider {
       scope: DESKTOP_MEMORY_RECALL_SCOPE,
       embedder,
       options: {
-        // The caller may reserve part of the global memory budget for v7.
+        // Fallback default; callers pass the per-request renderedBudget dynamically.
         renderedBudget: 40_000,
         // No dense adapter is configured yet; keep reads deterministic and local.
         maxDenseUpsertsPerSync: 0,

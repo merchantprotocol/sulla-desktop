@@ -129,7 +129,7 @@ export class RecallResultPacker {
       priorityCharacters += addedCharacters;
     }
 
-    // Full-text lanes: a domain's best matches are recalled whole (skills: the top 4, as v7 sent them). A match
+    // Full-text lanes: a domain's best matches are recalled whole (skills: the top 4). A match
     // already selected as a short floor or priority excerpt is upgraded in place; otherwise it is added. Each stays
     // within the overall budget; a match that does not fit whole falls through to the relevance excerpt below.
     for (const lane of this.fullTextLanes) {

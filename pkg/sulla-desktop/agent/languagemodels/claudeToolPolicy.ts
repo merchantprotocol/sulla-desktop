@@ -41,7 +41,7 @@ export const DELEGATED_NATIVE_TOOL_DENYLIST = 'Monitor TaskOutput TaskStop Sched
 /**
  * Additional native tools disabled for SUBCONSCIOUS memory-processing spawns.
  *
- * Subconscious agents (memory recall, V7 writer and summarizer) process memory
+ * Subconscious agents (memory recall, domain memory writers and summarizer) process memory
  * context and must never take real action on the host. Their Sulla-registry
  * toolset is already locked down via `allowedToolNames`, but that gate does NOT
  * govern Claude Code's OWN built-in tools. Spawned with

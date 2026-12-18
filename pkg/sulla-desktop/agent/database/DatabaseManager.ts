@@ -120,9 +120,9 @@ export class DatabaseManager {
       console.warn('[DB] SystemPromptSectionModel.seedDefaults() failed:', error);
     }
 
-    // Re-assert the locked core routines (nightly "dreaming" consolidation, etc.)
-    // from their bundled definitions. Idempotent + self-healing; non-fatal — a
-    // failure here just means the routine re-seeds on the next boot.
+    // Re-assert the locked core routines from their bundled definitions.
+    // Idempotent + self-healing; non-fatal — a failure here just means the
+    // routine re-seeds on the next boot.
     try {
       const { seedCoreRoutines } = await import('@pkg/agent/routines/core/seedCoreRoutines');
       await seedCoreRoutines();
