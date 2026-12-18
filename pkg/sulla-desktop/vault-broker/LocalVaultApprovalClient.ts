@@ -45,8 +45,8 @@ export class LocalVaultApprovalClient {
     }
   }
 
-  async approve(operationId: string): Promise<BrokerApprovalResponse> {
-    return this.request('/v1/broker/approve', 'POST', { operationId });
+  async approve(operationId: string, signal?: AbortSignal): Promise<BrokerApprovalResponse> {
+    return this.request('/v1/broker/approve', 'POST', { operationId }, signal);
   }
 
   /** Create the empty vault account a first OAuth sign-in stores its tokens in. Metadata only. */
@@ -108,8 +108,11 @@ export class LocalVaultApprovalClient {
     return this.request('/v1/broker/sulla-cloud/session', method, body);
   }
 
-  protected async request<T>(path: string, method: string, body?: unknown): Promise<T> {
+  protected async request<T>(path: string, method: string, body?: unknown, signal?: AbortSignal): Promise<T> {
     const identity = typeof this.identity === 'function' ? await this.identity() : this.identity;
+    const requestSignal = signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(30_000)])
+      : AbortSignal.timeout(30_000);
     const response = await this.transport(`${ this.endpoint }${ path }`, {
       method,
       headers: {
@@ -118,6 +121,7 @@ export class LocalVaultApprovalClient {
         ...(body ? { 'content-type': 'application/json' } : {}),
       },
       ...(body ? { body: JSON.stringify(body) } : {}),
+      signal: requestSignal,
     });
     if (!response.ok) {
       throw brokerError(await errorBody(response), response.status);
