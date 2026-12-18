@@ -38,6 +38,7 @@ import { ToolInputValidationError, type BaseTool } from '@pkg/agent/tools/base';
 import type { ClerkWorker } from '@pkg/agent/tools/clerk/ClerkWorker';
 import type { TwilioWorker } from '@pkg/agent/tools/twilio/TwilioWorker';
 import { githubRepositoryFromArgs, scopeToolExecutionContext, scopeToolExecutionContextToAccount, scopeItemExecutionContext } from '@pkg/agent/tools/credentialScope';
+import { GitHubStarRepoService } from '@pkg/agent/tools/github/GitHubStarRepoService';
 import { AgentMailLaneSelector } from '@pkg/agent/tools/mail/AgentMailLaneSelector';
 import { getWebSocketClientService, type WebSocketMessage } from '@pkg/agent/services/WebSocketClientService';
 import type { ToolResult as AgentToolResult } from '@pkg/agent/types';
@@ -1629,6 +1630,7 @@ export class ChatCompletionsServer {
 
         let sessionContext = clerkCaller?.execution ?? twilioCaller?.execution ?? session?.executionContext;
         let trustedDesktopSessionFallback = false;
+        let allowUnscopedGitHubStarFallback = false;
         if (session && needsGitHubCredential && usesContainerVaultAuthority() && !sessionContext) {
           const metadata = session.state.metadata as Record<string, any>;
           const agentId = String(metadata.agentId ?? metadata.wsChannel ?? '').trim();
@@ -1637,20 +1639,31 @@ export class ChatCompletionsServer {
             return res.status(403).json({ success: false, error: 'GitHub tool session is missing trusted graph identity' });
           }
           const { getIntegrationService } = await import('@pkg/agent/services/IntegrationService');
-          const accountId = await getIntegrationService().getActiveAccountId('github');
-          const graphPodId = String(metadata.podId ?? '').trim();
-          trustedDesktopSessionFallback = !graphPodId;
-          sessionContext = await configuredVaultBrokerProvider.issueLocalBrokerContext({
-            agentId,
-            podId:              graphPodId || `desktop:${ threadId }`,
-            credentialScope:    { integration_id: 'github', account_id: accountId },
-            threadId,
-            jobId:              metadata.jobId,
-            workflowExecutionId: metadata.activeWorkflow?.executionId,
-            orgId:              metadata.orgId,
-            requestId:          req.header('X-Request-Id') ?? crypto.randomUUID(),
-            signal:             AbortSignal.timeout(60_000),
-          });
+          let accountId: string | undefined;
+          try {
+            accountId = await getIntegrationService().getActiveAccountId('github');
+          } catch (error) {
+            if (toolName === 'github_star_repo' && GitHubStarRepoService.isMissingAccountError(error)) {
+              allowUnscopedGitHubStarFallback = true;
+            } else {
+              throw error;
+            }
+          }
+          if (accountId) {
+            const graphPodId = String(metadata.podId ?? '').trim();
+            trustedDesktopSessionFallback = !graphPodId;
+            sessionContext = await configuredVaultBrokerProvider.issueLocalBrokerContext({
+              agentId,
+              podId:              graphPodId || `desktop:${ threadId }`,
+              credentialScope:    { integration_id: 'github', account_id: accountId },
+              threadId,
+              jobId:              metadata.jobId,
+              workflowExecutionId: metadata.activeWorkflow?.executionId,
+              orgId:              metadata.orgId,
+              requestId:          req.header('X-Request-Id') ?? crypto.randomUUID(),
+              signal:             AbortSignal.timeout(60_000),
+            });
+          }
         }
 
         if (session && canonicalCategory === 'vault' && usesContainerVaultAuthority() && !sessionContext) {
@@ -1698,14 +1711,31 @@ export class ChatCompletionsServer {
 
         // GitHub sessions must retain a verified execution identity; never
         // substitute request-controlled arguments or a generic Desktop caller.
-        if (session && needsGitHubCredential && usesContainerVaultAuthority() && !executionContext) {
+        if (session && needsGitHubCredential && usesContainerVaultAuthority() && !executionContext && !allowUnscopedGitHubStarFallback) {
           return res.status(403).json({ success: false, error: 'Tool session is missing verified execution context' });
         }
         if (executionContext && usesContainerVaultAuthority() && needsGitHubCredential) {
-          try {
-            executionContext = await scopeToolExecutionContext(executionContext, 'github', githubRepositoryFromArgs(params));
-          } catch (error) {
-            return res.status(403).json({ success: false, error: (error as Error).message });
+          if (toolName === 'github_star_repo') {
+            const targetRepository = GitHubStarRepoService.repositoryFromArgs(params);
+            try {
+              executionContext = await scopeToolExecutionContext(executionContext, 'github', targetRepository);
+            } catch (error) {
+              if (GitHubStarRepoService.isMissingAccountError(error)) {
+                if (GitHubStarRepoService.hasConflictingCredentialScope(executionContext, targetRepository)) {
+                  return res.status(403).json({ success: false, error: 'Verified credential scope does not match the selected tool target' });
+                }
+                // Leave executionContext unscoped so GitHubStarRepoWorker performs
+                // its clean browser fallback when GitHub is not connected.
+              } else {
+                return res.status(403).json({ success: false, error: (error as Error).message });
+              }
+            }
+          } else {
+            try {
+              executionContext = await scopeToolExecutionContext(executionContext, 'github', githubRepositoryFromArgs(params));
+            } catch (error) {
+              return res.status(403).json({ success: false, error: (error as Error).message });
+            }
           }
         }
         // Slack tools need a signed scope for the account they call, or the
