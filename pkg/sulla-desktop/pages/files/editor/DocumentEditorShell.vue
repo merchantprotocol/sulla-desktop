@@ -69,7 +69,7 @@
           @revoke="revokeFilesApp"
           @stop-chat="stopFilesAppChat"
         />
-        <component :is="editorType.component" ref="area" v-model="content" :read-only="readOnly" :live="liveBinding" :file-name="fileName" :file-path="props.item.path" :save-state="saveState" :saved-source="editorType.id==='html'?savedContent:undefined" :preview-url="editorType.id==='html'?effectiveHtmlPreviewUrl:undefined" :reload-key="editorType.id==='html'?htmlReloadSeq:undefined" :sandbox-flags="editorType.id==='html'?htmlSandboxFlags:undefined" :on-frame-render="editorType.id==='html'?handleHtmlFrameRender:undefined" :on-request-edit="editorType.id==='html'?requestHtmlSource:undefined" :on-request-source="editorType.id==='html'?requestHtmlSource:undefined" :peers="htmlPeers" :on-back="htmlBack" :on-rename="renameHtml" :on-history="htmlHistory" :on-share="openShare" :on-save="saveNow" :on-create-bookmark="createFileBookmark" :on-navigate="requestFileNavigation" :on-open-external="openExternal" :can-back="props.canBack" :can-forward="props.canForward" :on-navigate-history="navigateHistory" @update:model-value="queueSave" @insert-menu="openInsertMenu">
+        <component :is="editorType.component" ref="area" v-model="content" :read-only="readOnly" :live="liveBinding" :file-name="fileName" :file-path="props.item.path" :save-state="saveState" :saved-source="editorType.id==='html'?savedContent:undefined" :preview-url="editorType.id==='html'?effectiveHtmlPreviewUrl:undefined" :reload-key="editorType.id==='html'?htmlReloadSeq:undefined" :sandbox-flags="editorType.id==='html'?htmlSandboxFlags:undefined" :on-frame-render="editorType.id==='html'?handleHtmlFrameRender:undefined" :on-request-edit="editorType.id==='html'?requestHtmlSource:undefined" :on-request-source="editorType.id==='html'?requestHtmlSource:undefined" :source-loaded="editorType.id==='html'?htmlSourceLoaded:undefined" :peers="htmlPeers" :on-back="htmlBack" :on-rename="renameHtml" :on-history="htmlHistory" :on-share="openShare" :on-save="saveNow" :on-create-bookmark="createFileBookmark" :on-navigate="requestFileNavigation" :on-open-external="openExternal" :can-back="props.canBack" :can-forward="props.canForward" :on-navigate-history="navigateHistory" @update:model-value="queueSave" @insert-menu="openInsertMenu">
           <template
             #download
           >
@@ -440,6 +440,7 @@ async function denyFilesApp():Promise<void>{
     if(generation!==loadGeneration)return;
     if(!denyResult.ok){filesAppError.value=errorFormatter.format(denyResult.error);return}
     await teardownFilesApp(true);
+    if(generation!==loadGeneration)return;
     const recheck=await filesAppIpc.inspect(fileId);
     if(generation!==loadGeneration)return;
     if(recheck.ok)filesAppInspect.value=recheck.data;
@@ -462,6 +463,7 @@ async function revokeFilesApp():Promise<void>{
     if(generation!==loadGeneration)return;
     if(!revokeResult.ok){filesAppError.value=errorFormatter.format(revokeResult.error);return}
     await teardownFilesApp(true);
+    if(generation!==loadGeneration)return;
     const recheck=await filesAppIpc.inspect(fileId);
     if(generation!==loadGeneration)return;
     if(recheck.ok)filesAppInspect.value=recheck.data;
@@ -519,6 +521,10 @@ async function load(versionId?:string){
   ++refreshGeneration;
   ++htmlSourceGeneration;
   activeVersionId=versionId;
+  loading.value=true;
+  loadError.value='';
+  clearTimeout(timer);
+  pendingSave=false;
   const fileId=props.item.id;
   const isHtmlPreviewMode=!versionId&&editorType.value.id==='html';
   const adoptedSession=isHtmlPreviewMode&&filesAppSession.value&&pendingNavigatedSessionId===filesAppSession.value.sessionId&&filesAppSession.value.resolvedFileId===fileId?filesAppSession.value:null;
@@ -533,16 +539,16 @@ async function load(versionId?:string){
   saveState.value='saved';
   saveError.value='';
   conflict.value=null;
-  await liveController.closeAll();
-  if(generation!==loadGeneration)return;
-  if(!adoptedSession){await teardownFilesApp(true);filesAppInspect.value=null;}
   filesAppError.value='';
-  revokeRegularHtmlPreview();
-  loading.value=true;
-  loadError.value='';
-  clearTimeout(timer);
-  pendingSave=false;
   try{
+    await liveController.closeAll();
+    if(generation!==loadGeneration)return;
+    if(!adoptedSession){
+      await teardownFilesApp(true);
+      if(generation!==loadGeneration)return;
+      filesAppInspect.value=null;
+    }
+    revokeRegularHtmlPreview();
     if(isHtmlPreviewMode){
       const setupHtmlPreview=async():Promise<{openedFilesApp:boolean}>=>{
         let openedFilesApp=false;
@@ -560,13 +566,17 @@ async function load(versionId?:string){
               }
             }else if(adoptedSession){
               await teardownFilesApp(true);
+              if(generation!==loadGeneration)return {openedFilesApp:false};
             }
           }else if(adoptedSession){
             await teardownFilesApp(true);
+            if(generation!==loadGeneration)return {openedFilesApp:false};
           }
         }else if(adoptedSession){
           await teardownFilesApp(true);
+          if(generation!==loadGeneration)return {openedFilesApp:false};
         }
+        if(generation!==loadGeneration)return {openedFilesApp:false};
         if(!openedFilesApp&&props.dataSource.openHtmlPreview){
           await openRegularHtmlPreview(fileId,generation);
         }
@@ -580,6 +590,7 @@ async function load(versionId?:string){
       if(detailSettled.status==='rejected'||previewSettled.status==='rejected'){
         revokeRegularHtmlPreview();
         await teardownFilesApp(true);
+        if(generation!==loadGeneration)return;
         filesAppInspect.value=null;
         throw detailSettled.status==='rejected'?detailSettled.reason:previewSettled.reason;
       }

@@ -58,6 +58,7 @@ export class FilesPreviewFolderIndexCache {
   private globalVersion = 0;
   private readonly collectionVersions = new Map<string, number>();
   private readonly folderVersions = new Map<string, number>();
+  private readonly subtreeVersions = new Map<string, number>();
   private readonly entries = new Map<string, CachedFolderIndex>();
   private readonly inflight = new Map<string, Promise<FolderLoadResult>>();
 
@@ -86,11 +87,23 @@ export class FilesPreviewFolderIndexCache {
   currentEpoch(collectionId: string, folder: string): number {
     const normalizedFolder = FilesPreviewFolderIndexCache.normalizeFolder(folder);
     const key = this.folderKey(collectionId, normalizedFolder);
-    return Math.max(
+    let epoch = Math.max(
       this.globalVersion,
       this.collectionVersions.get(collectionId) ?? 0,
       this.folderVersions.get(key) ?? 0,
     );
+    if (normalizedFolder && this.subtreeVersions.size > 0) {
+      let prefix = normalizedFolder;
+      while (prefix) {
+        const subtreeEpoch = this.subtreeVersions.get(this.folderKey(collectionId, prefix));
+        if (subtreeEpoch !== undefined && subtreeEpoch > epoch) {
+          epoch = subtreeEpoch;
+        }
+        const slash = prefix.lastIndexOf('/');
+        prefix = slash >= 0 ? prefix.slice(0, slash) : '';
+      }
+    }
+    return epoch;
   }
 
   invalidateAll(): void {
@@ -110,6 +123,7 @@ export class FilesPreviewFolderIndexCache {
     this.collectionVersions.set(collectionId, next);
     const prefix = `${ collectionId }\0`;
     this.deleteByPrefix(this.folderVersions, prefix);
+    this.deleteByPrefix(this.subtreeVersions, prefix);
     this.deleteByPrefix(this.entries, prefix);
     this.deleteByPrefix(this.inflight, prefix);
   }
@@ -129,6 +143,29 @@ export class FilesPreviewFolderIndexCache {
     this.folderVersions.set(key, next);
     this.entries.delete(key);
     this.inflight.delete(key);
+  }
+
+  invalidateSubtree(collectionId: string, rootFolder: string): void {
+    if (!collectionId) {
+      this.promoteGlobalVersion();
+      return;
+    }
+    const normalizedRoot = FilesPreviewFolderIndexCache.normalizeFolder(rootFolder);
+    if (!normalizedRoot) {
+      this.invalidateCollection(collectionId);
+      return;
+    }
+    const rootKey = this.folderKey(collectionId, normalizedRoot);
+    if (!this.subtreeVersions.has(rootKey) && this.subtreeVersions.size >= this.maxEpochEntries) {
+      this.promoteGlobalVersion();
+      return;
+    }
+    const next = ++this.version;
+    this.subtreeVersions.set(rootKey, next);
+    this.deleteSubtreeKeys(this.subtreeVersions, rootKey, false);
+    this.deleteSubtreeKeys(this.folderVersions, rootKey, true);
+    this.deleteSubtreeKeys(this.entries, rootKey, true);
+    this.deleteSubtreeKeys(this.inflight, rootKey, true);
   }
 
   invalidatePaths(collectionId: string, paths: readonly string[]): void {
@@ -316,12 +353,20 @@ export class FilesPreviewFolderIndexCache {
     this.globalVersion = ++this.version;
     this.collectionVersions.clear();
     this.folderVersions.clear();
+    this.subtreeVersions.clear();
     this.entries.clear();
     this.inflight.clear();
   }
 
   private folderKey(collectionId: string, normalizedFolder: string): string {
     return `${ collectionId }\0${ normalizedFolder }`;
+  }
+
+  private deleteSubtreeKeys(map: Map<string, unknown>, rootKey: string, includeRoot: boolean): void {
+    if (includeRoot) {
+      map.delete(rootKey);
+    }
+    this.deleteByPrefix(map, `${ rootKey }/`);
   }
 
   private deleteByPrefix(map: Map<string, unknown>, prefix: string): void {

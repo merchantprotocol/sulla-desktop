@@ -485,7 +485,9 @@ export class InternalTabViewManager {
       ? (tab.descriptor as Record<string, unknown>)
       : { id: tabId, mode: 'paper' };
     const existingDoc = this.extractDocumentFile(baseDescriptor);
-    const mergedDoc = { ...(existingDoc ?? {}), ...nextDoc };
+    const existingNonce = existingDoc?.reloadNonce ?? 0;
+    const nextNonce = Math.max(nextDoc.reloadNonce ?? 0, existingNonce + 1);
+    const mergedDoc = { ...(existingDoc ?? {}), ...nextDoc, reloadNonce: nextNonce };
     tab.descriptor = { ...baseDescriptor, documentFile: mergedDoc };
 
     if (tab.view && !tab.view.webContents.isDestroyed() && !tab.crashed) {
@@ -809,12 +811,13 @@ export class InternalTabViewManager {
     const tab = this.tabs.get(tabId);
     if (!tab || tab.owner !== owner) return;
 
+    const shouldShow = tab.visible || this.selectedTabIds.get(owner.id) === tabId;
     const documentFile = this.isPaperTabDescriptor(tab.descriptor)
       ? this.extractDocumentFile(tab.descriptor)
       : null;
 
     if (documentFile && (!force || tab.crashed || !tab.view || tab.view.webContents.isDestroyed())) {
-      this.hiddenTabReleaser.show(tabId);
+      if (shouldShow) this.hiddenTabReleaser.show(tabId);
       this.clearChatRunning(tabId, tab);
       this.reloadDocument(owner, tabId, {
         ...documentFile,
@@ -823,16 +826,22 @@ export class InternalTabViewManager {
       return;
     }
 
-    this.hiddenTabReleaser.show(tabId);
+    if (shouldShow) this.hiddenTabReleaser.show(tabId);
+    else if (this.isReleasableChatTab(tab)) this.hiddenTabReleaser.hide(tabId);
     this.clearChatRunning(tabId, tab);
     tab.crashed = false;
-    tab.visible = true;
+    tab.visible = shouldShow;
     if (!tab.view || tab.view.webContents.isDestroyed()) {
+      if (this.shuttingDown || owner.isDestroyed() || tab.releasing) return;
       this.createView(tabId, tab);
-      if (this.chromeReadyOwners.has(owner.id)) this.attach(tab);
+      if (shouldShow && this.chromeReadyOwners.has(owner.id)) this.attach(tab);
       return;
     }
-    if (this.chromeReadyOwners.has(owner.id)) this.attach(tab);
+    if (shouldShow) {
+      if (this.chromeReadyOwners.has(owner.id)) this.attach(tab);
+    } else {
+      tab.view.setVisible(false);
+    }
     if (force) tab.view.webContents.reloadIgnoringCache();
     else tab.view.webContents.reload();
   }

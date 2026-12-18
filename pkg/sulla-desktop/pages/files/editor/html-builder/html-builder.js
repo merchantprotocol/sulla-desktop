@@ -341,6 +341,7 @@
     constructor({isDisposed} = {}) {
       this.isDisposed = typeof isDisposed === 'function' ? isDisposed : () => false;
       this.seq = 0;
+      this.pendingSeq = 0;
     }
 
     static isPromiseLike(value) {
@@ -351,13 +352,19 @@
       return Boolean(value && typeof value === 'object' && typeof value.source === 'string');
     }
 
+    isPending() {
+      return this.pendingSeq !== 0 && this.pendingSeq === this.seq && !this.isDisposed();
+    }
+
     cancel() {
       this.seq += 1;
+      this.pendingSeq = 0;
     }
 
     request({loader, canCommit, onResolved, onFailed}) {
       if (this.isDisposed()) return;
       const seq = ++this.seq;
+      this.pendingSeq = 0;
       if (typeof loader !== 'function') {
         if (!canCommit || canCommit()) onResolved(null);
         return;
@@ -379,8 +386,10 @@
         onResolved(result);
         return;
       }
+      this.pendingSeq = seq;
       Promise.resolve(result).then(
         payload => {
+          if (this.pendingSeq === seq) this.pendingSeq = 0;
           if (this.isDisposed() || seq !== this.seq) return;
           if (canCommit && !canCommit()) return;
           if (!LazySourceRequestController.isSourcePayload(payload)) {
@@ -390,6 +399,7 @@
           onResolved(payload);
         },
         () => {
+          if (this.pendingSeq === seq) this.pendingSeq = 0;
           if (this.isDisposed() || seq !== this.seq) return;
           onFailed?.();
         },
@@ -2708,7 +2718,7 @@
         savedSource = next;
         render(src === savedSource && Boolean(options.previewUrl));
       },
-      syncSource(nextSource, nextSavedSource) {
+      syncSource(nextSource, nextSavedSource, syncOptions) {
         if (timers.isDisposed()) return;
         const nextSrc = String(nextSource ?? '');
         const nextSaved = String(nextSavedSource ?? '');
@@ -2722,9 +2732,14 @@
           if (externalSourceEditor && fromSourceEditor(externalSourceEditor.getValue()) !== src) externalSourceEditor.setValue(src);
           renderCode();
         }
+        const skipRenderForLazyHydration = !editing
+          && src === savedSource
+          && Boolean(options.previewUrl)
+          && (Boolean(syncOptions?.hydrateOnly) || editRequestController.isPending() || viewRequestController.isPending());
+        if (skipRenderForLazyHydration) return;
         render(src === savedSource && Boolean(options.previewUrl));
       },
-      syncPreview(nextSource, nextSavedSource, nextPreviewUrl) {
+      syncPreview(nextSource, nextSavedSource, nextPreviewUrl, syncOptions) {
         if (timers.isDisposed()) return;
         const nextSrc = String(nextSource ?? '');
         const nextSaved = String(nextSavedSource ?? '');
@@ -2742,6 +2757,12 @@
           if (externalSourceEditor && fromSourceEditor(externalSourceEditor.getValue()) !== src) externalSourceEditor.setValue(src);
           renderCode();
         }
+        const skipRenderForLazyHydration = !urlChanged
+          && !editing
+          && src === savedSource
+          && Boolean(options.previewUrl)
+          && (Boolean(syncOptions?.hydrateOnly) || editRequestController.isPending() || viewRequestController.isPending());
+        if (skipRenderForLazyHydration) return;
         render(!urlChanged && src === savedSource && Boolean(options.previewUrl));
       },
       setPreviewUrl(value) {

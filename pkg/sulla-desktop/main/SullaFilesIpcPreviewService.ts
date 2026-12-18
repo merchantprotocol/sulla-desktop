@@ -41,7 +41,7 @@ export class SullaFilesIpcPreviewService {
       const filePath = String(file?.path ?? input.path ?? '');
       if (!/\.html?$/i.test(filePath) || this.paths.resolve('', filePath) !== filePath) throw new Error('Choose an HTML file in this collection');
       const rootFolder = FilesPreviewFolderIndexCache.parentFolder(filePath);
-      this.folderCache.invalidateFolder(input.collectionId, rootFolder);
+      this.folderCache.invalidateSubtree(input.collectionId, rootFolder);
       const rootCacheEpoch = this.folderCache.currentEpoch(input.collectionId, rootFolder);
       const match = await this.findFile(input.collectionId, rootFolder, filePath);
       if (!match || (input.fileId && String(match.id) !== input.fileId)) throw new Error('Choose an HTML file in this collection');
@@ -116,9 +116,11 @@ export class SullaFilesIpcPreviewService {
     const folder = FilesPreviewFolderIndexCache.parentFolder(targetPath);
     const isExplicitReload = parsedUrl.searchParams.has('_r');
     if (isExplicitReload) {
-      this.folderCache.invalidateFolder(binding.collectionId, folder);
       if (targetPath === documentPath) {
+        this.folderCache.invalidateSubtree(binding.collectionId, binding.rootFolder || folder);
         this.tokens.clearRootFastPath(token);
+      } else {
+        this.folderCache.invalidateFolder(binding.collectionId, folder);
       }
     }
     const canUseRootFastPath = !isExplicitReload
