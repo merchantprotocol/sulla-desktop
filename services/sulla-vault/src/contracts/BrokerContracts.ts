@@ -25,6 +25,8 @@ export interface BrokerClaims {
   thread_id?:             string;
   job_id?:                string;
   workflow_execution_id?: string;
+  /** True when originating from a remote/cloud server agent rather than Desktop/local container. */
+  on_server?:             boolean;
   /** Signed by the trusted caller and enforced against ref before lookup. */
   credential_scope?: {
     integration_id?: string;
@@ -65,7 +67,7 @@ export interface BrokerTwilioOptions {
   action?:     string;
   /** Destructive writes require raw JSON boolean true; never coerced. */
   confirm?:    unknown;
-  /** Caller epoch-ms deadline; bounded server-side to at most now + 15000 ms. */
+  /** Caller epoch-ms deadline; bounded server-side (30s default, 60s for list_usage/download_recording). */
   deadlineAt?: number;
 }
 
@@ -77,8 +79,8 @@ export interface BrokerExecuteRequest {
   method:        string;
   headers?:      Record<string, string>;
   body?:         unknown;
-  /** When set, body must be a base64 string decoded only by the typed binary adapter. */
-  bodyEncoding?: 'base64';
+  /** 'base64': binary upload decoded by typed adapter; 'json': JSON body encoding for APIs supporting both form and JSON (e.g. Twilio v1/v2). */
+  bodyEncoding?: 'base64' | 'json';
   injections:    BrokerInjection[];
   approvalId?:   string;
   /** Optional Clerk environment/request budget plus legacy owner-tap metadata; never forwarded upstream. */

@@ -11,6 +11,7 @@ import { VaultBrokerError } from './VaultBrokerError';
 /** Shared validation and error mapping for the container-backed broker client. */
 export class LocalVaultBrokerClientSupport {
   static claimsFromContext(ctx: ToolExecutionContext): BrokerClaims {
+    const onServer = ctx?.on_server === true || (typeof ctx?.iss === 'string' && ctx.iss.trim().length > 0 && ctx.iss !== 'sulla-desktop');
     return {
       sub:                    ctx?.sub ?? '',
       agent_id:               ctx?.agent_id ?? '',
@@ -19,6 +20,7 @@ export class LocalVaultBrokerClientSupport {
       thread_id:              ctx.thread_id,
       job_id:                 ctx.job_id,
       workflow_execution_id: ctx.workflow_execution_id,
+      ...(onServer ? { on_server: true } : {}),
       credential_scope:       ctx.credential_scope,
     };
   }

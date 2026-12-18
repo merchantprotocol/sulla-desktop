@@ -53,6 +53,7 @@ export type {
   BrokerRelayCreateResponse,
   BrokerRelaySendRequest,
   LocalVaultErrorResponse,
+  VaultApprovalContext,
   SullaCloudSessionAdoptRequest,
   SullaCloudSessionResponse,
   SullaCloudDesktopRequest,
