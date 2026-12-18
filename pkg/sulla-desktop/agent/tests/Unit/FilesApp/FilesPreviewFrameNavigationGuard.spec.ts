@@ -175,7 +175,7 @@ describe('FilesPreviewFrameNavigationGuard', () => {
       webContents: { send: vi.fn() },
       contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
     };
-    const tabManager = new (InternalTabViewManager as unknown as { new (): InternalTabViewManager & { tabs: Map<string, { view: { webContents: EventEmitter } }> } })();
+    const tabManager = new InternalTabViewManager();
 
     tabManager.activate(
       ownerWindow as never,
@@ -185,7 +185,8 @@ describe('FilesPreviewFrameNavigationGuard', () => {
       { id: 'files-tab-guard', mode: 'files' },
     );
 
-    const viewWebContents = tabManager.tabs.get('files-tab-guard')?.view.webContents;
+    const tabs = (tabManager as unknown as { tabs: Map<string, { view?: { webContents: EventEmitter } }> }).tabs;
+    const viewWebContents = tabs.get('files-tab-guard')?.view?.webContents;
 
     expect(viewWebContents).toBeDefined();
     expect(viewWebContents!.listenerCount('will-frame-navigate')).toBeGreaterThanOrEqual(1);

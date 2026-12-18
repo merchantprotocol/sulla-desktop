@@ -9,6 +9,7 @@ import { defineComponent, h, ref } from 'vue';
 
 import type {
   FilesAppInspectResult,
+  FilesAppManifest,
   FilesAppPortResponse,
   FilesAppSessionInfo,
 } from '@pkg/shared/filesAppBridge';
@@ -106,6 +107,20 @@ function makeDataSource(): FilesDataSource {
   } as unknown as FilesDataSource;
 }
 
+function makeManifest(overrides: Partial<FilesAppManifest> = {}): FilesAppManifest {
+  return {
+    version:      1,
+    name:         'Goal Journal',
+    description:  'Morning report and check-in funnel',
+    entry:        'morning-report.html',
+    pages:        ['checkin.html'],
+    allowedPages: ['morning-report.html', 'checkin.html'],
+    files:        { enabled: true, read: ['.json'], write: ['.json'], maxFileBytes: 1024 * 1024 },
+    chat:         { enabled: true, agentId: 'goal-coach', allowedThreadKeys: ['checkin'], maxTurnsPerMinute: 6, maxMessageBytes: 32 * 1024 },
+    ...overrides,
+  };
+}
+
 function makeInspectResult(overrides: Partial<FilesAppInspectResult> = {}): FilesAppInspectResult {
   return {
     hasManifest:    true,
@@ -117,16 +132,7 @@ function makeInspectResult(overrides: Partial<FilesAppInspectResult> = {}): File
     grantStatus:    'granted',
     manifestSha256: 'a'.repeat(64),
     agentAvailable: true,
-    manifest:       {
-      version:      1,
-      name:         'Goal Journal',
-      description:  'Morning report and check-in funnel',
-      entry:        'morning-report.html',
-      pages:        ['checkin.html'],
-      allowedPages: ['morning-report.html', 'checkin.html'],
-      files:        { enabled: true, read: ['.json'], write: ['.json'], maxFileBytes: 1024 * 1024 },
-      chat:         { enabled: true, agentId: 'goal-coach', allowedThreadKeys: ['checkin'], maxTurnsPerMinute: 6, maxMessageBytes: 32 * 1024 },
-    },
+    manifest:       makeManifest(),
     ...overrides,
   };
 }
@@ -134,17 +140,16 @@ function makeInspectResult(overrides: Partial<FilesAppInspectResult> = {}): File
 function makeSessionInfo(overrides: Partial<FilesAppSessionInfo> = {}): FilesAppSessionInfo {
   return {
     sessionId:      'sess_doc_1',
-    nonce:          'b'.repeat(64),
-    previewUrl:     'sulla-files-preview://550e8400-e29b-41d4-a716-446655440000/morning-report.html',
+    grantId:        'grant_goal_journal',
     collectionId:   'col_home',
     rootFolder:     'Projects/goal-journal',
     activePage:     'morning-report.html',
     resolvedFileId: 'file_morning',
-    appName:        'Goal Journal',
+    previewUrl:     'sulla-files-preview://550e8400-e29b-41d4-a716-446655440000/morning-report.html',
+    nonce:          'b'.repeat(64),
+    manifest:       makeManifest(),
+    manifestSha256: 'a'.repeat(64),
     allowedPages:   ['morning-report.html', 'checkin.html'],
-    filesEnabled:   true,
-    chatEnabled:    true,
-    agentId:        'goal-coach',
     ...overrides,
   };
 }

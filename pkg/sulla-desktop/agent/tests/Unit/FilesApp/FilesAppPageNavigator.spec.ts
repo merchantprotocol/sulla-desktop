@@ -13,17 +13,36 @@ import type { FilesAppSessionInfo } from '@pkg/shared/filesAppBridge';
 function makeSessionInfo(overrides: Partial<FilesAppSessionInfo> = {}): FilesAppSessionInfo {
   return {
     sessionId:      'sess_nav_1',
-    nonce:          'a'.repeat(64),
-    previewUrl:     'sulla-files-preview://550e8400-e29b-41d4-a716-446655440000/checkin.html',
+    grantId:        'grant_goal_journal',
     collectionId:   'col_home',
     rootFolder:     'Projects/goal-journal',
     activePage:     'checkin.html',
     resolvedFileId: 'file_checkin',
-    appName:        'Goal Journal',
+    previewUrl:     'sulla-files-preview://550e8400-e29b-41d4-a716-446655440000/checkin.html',
+    nonce:          'a'.repeat(64),
+    manifest:       {
+      version:      1,
+      name:         'Goal Journal',
+      description:  'Morning report and check-in funnel',
+      entry:        'morning-report.html',
+      pages:        ['checkin.html', 'views/weekly.html'],
+      allowedPages: ['morning-report.html', 'checkin.html', 'views/weekly.html'],
+      files:        {
+        enabled:      true,
+        read:         ['.json'],
+        write:        ['.json'],
+        maxFileBytes: 1024 * 1024,
+      },
+      chat: {
+        enabled:           true,
+        agentId:           'goal-coach',
+        allowedThreadKeys: ['checkin'],
+        maxTurnsPerMinute: 6,
+        maxMessageBytes:   32 * 1024,
+      },
+    },
+    manifestSha256: 'a'.repeat(64),
     allowedPages:   ['morning-report.html', 'checkin.html', 'views/weekly.html'],
-    filesEnabled:   true,
-    chatEnabled:    true,
-    agentId:        'goal-coach',
     ...overrides,
   };
 }

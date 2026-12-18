@@ -516,16 +516,17 @@ describe('FilesAppChatRelay', () => {
     ]);
 
     // 2. Custom historyStore returning raw context suffix is also stripped by sanitizeMessages and deduplicated against live buffer.
+    const rawPersisted: FilesAppChatMessage[] = [
+      {
+        id:        'raw_u1',
+        role:      'user',
+        content:   'Check in now\n\n[Files App Context]\n{"day":4}',
+        createdAt: clockMs + 200,
+      },
+    ];
     const h = makeHarness({
       historyStore: {
-        loadThreadMessages: vi.fn(async () => [
-          {
-            id:        'raw_u1',
-            role:      'user',
-            content:   'Check in now\n\n[Files App Context]\n{"day":4}',
-            createdAt: clockMs + 200,
-          },
-        ]),
+        loadThreadMessages: vi.fn(async () => rawPersisted),
       },
       now: () => clockMs,
     });
