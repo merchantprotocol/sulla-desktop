@@ -1008,3 +1008,450 @@ describe('US-2 · Clock #6 lease extension (extendTtl / extendLauncherSession) v
     }
   });
 });
+
+describe('Epic D-Fix 2 · Local relay end-to-end unrestricted chat/worker Twilio authorization & fail-closed fencing', () => {
+  const toolName = 'twilio_list_numbers';
+  const signingKey = deriveCapabilitySigningKey('epic-d-fix-2-local-relay-twilio-key');
+
+  class DenyingAwarenessPolicy extends AgentAwarenessPolicy {
+    override allowsTool(): boolean {
+      return false;
+    }
+  }
+
+  async function createLocalRelayHarness(options: {
+    suffix:           string;
+    agentId:          string;
+    taskIndex?:       number;
+    leaseScopes?:     string[];
+    awarenessPolicy?: AgentAwarenessPolicy;
+  }) {
+    const binding: AgentContainerRuntimeBinding = {
+      podId:         `sulla-agent-relay-dfix2-${ options.suffix }`,
+      subject:       SYNTHETIC_SUBJECT,
+      orgId:         'org-synthetic',
+      agentId:       options.agentId,
+      jobId:         `job-relay-dfix2-${ options.suffix }`,
+      taskIndex:     options.taskIndex ?? 0,
+      threadId:      `thread-relay-dfix2-${ options.suffix }`,
+      deviceId:      SYNTHETIC_DEVICE,
+      workspacePath: '/fixture',
+    };
+    const host = new MCPServerHost();
+    host['port'] = 1;
+    let latestLeaseToken: string | undefined;
+    const leases = new ContainerSessionLeases(
+      binding,
+      host,
+      options.leaseScopes ?? ['*'],
+      `relay-dfix2-lifecycle-${ options.suffix }`,
+      signingKey,
+      120_000,
+      {
+        replace: async(_name: string, value: string) => { latestLeaseToken = value },
+        remove:  async() => { latestLeaseToken = undefined },
+      },
+      '2',
+    );
+    const unregister = agentContainerRuntimeRegistry.register(binding, leases);
+
+    const issueLocalBrokerContext = vi.fn(async(input: {
+      agentId:         string;
+      podId:           string;
+      jobId?:          string;
+      orgId?:          string;
+      credentialScope: NonNullable<ToolExecutionContext['credential_scope']>;
+      threadId:        string;
+    }): Promise<ToolExecutionContext> => ({
+      v:                1,
+      iss:              'sulla-desktop',
+      aud:              'sulla-tools',
+      sub:              binding.subject,
+      org_id:           binding.orgId,
+      agent_id:         input.agentId,
+      pod_id:           input.podId,
+      job_id:           input.jobId,
+      thread_id:        input.threadId,
+      credential_scope: input.credentialScope,
+      scopes:           [],
+      iat:              Math.floor(Date.now() / 1_000),
+      exp:              Math.floor(Date.now() / 1_000) + 300,
+      jti:              'broker-relay-dfix2-jti',
+      request_id:       'broker-relay-dfix2-req',
+    }));
+
+    const resolver = new TwilioToolSessionResolver(
+      host,
+      { issueLocalBrokerContext },
+      () => 'installation-secret-token',
+      options.awarenessPolicy ?? new AgentAwarenessPolicy(),
+      Date.now,
+      agentContainerRuntimeRegistry,
+    );
+    const guard = new RelayTwilioExecutionGuard({ createResolver: async() => resolver });
+    const { relay, internals, redis } = createInMemoryRelay({ allowLocalToolSessionForwarding: true });
+
+    let tunnelSocket!: FakeRelaySocket;
+    let relayConnection: any;
+    const tunnel = new RelayToolTunnel({
+      relayUrl:      'http://127.0.0.1:30126',
+      deviceToken:   'synthetic-device-token',
+      deviceId:      async() => SYNTHETIC_DEVICE,
+      currentUserId: async() => SYNTHETIC_SUBJECT,
+      createSocket:  () => {
+        tunnelSocket = new FakeRelaySocket();
+        const origSend = tunnelSocket.send.bind(tunnelSocket);
+        tunnelSocket.send = (raw: string) => {
+          origSend(raw);
+          void internals.onDeviceMessage(relayConnection, raw);
+        };
+        return tunnelSocket as any;
+      },
+      execute: async(ctx, _category, _tool, args, signal, context): Promise<RelayToolResult> => {
+        const worker = {
+          boundCaller:      undefined as any,
+          bindTwilioCaller: vi.fn(function(this: any, caller: unknown) { this.boundCaller = caller }),
+        };
+        try {
+          const bound = await guard.bindForwarded(worker, toolName, { ...ctx, on_server: false }, signal, context?.localToolSession);
+          try {
+            return {
+              success: true,
+              result:  {
+                agentId:    worker.boundCaller.execution.agent_id,
+                boundPod:   worker.boundCaller.execution.pod_id,
+                taskIndex:  worker.boundCaller.execution.task_index,
+                generation: worker.boundCaller.execution.tool_session_generation,
+                channel:    worker.boundCaller.channel,
+                args,
+              },
+            };
+          } finally {
+            bound.cleanup();
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          const code = message.startsWith(`${ TWILIO_CONTAINER_DENIAL }:`) ? TWILIO_CONTAINER_DENIAL : 'twilio_authorization_failed';
+          return { success: false, error: { code, message, details: { httpStatus: 403 } } };
+        }
+      },
+    });
+
+    const relayDev = attachFakeDevice(internals, redis, 'local-replica-1');
+    relayConnection = relayDev.connection;
+    const origRelaySend = relayDev.socket.send.bind(relayDev.socket);
+    relayDev.socket.send = (raw: string) => {
+      origRelaySend(raw);
+      void tunnel.handleMessage(raw);
+    };
+
+    tunnel.start();
+    await vi.waitFor(() => expect(tunnelSocket).toBeDefined());
+    tunnelSocket.readyState = 1;
+    tunnelSocket.emit('open');
+
+    const executor = new RelayDesktopExecutor({
+      relayUrl:                        'http://127.0.0.1:30126',
+      serviceToken:                    SYNTHETIC_TOKEN,
+      allowLocalToolSessionForwarding: true,
+      fetchImpl:                       async(url, init) => {
+        const parsed = new URL(String(url));
+        const res = new FakeHttpResponse();
+        const headers = Object.fromEntries(new Headers(init?.headers));
+        void relay.handleHttp(makeFakeHttpRequest(parsed.pathname, headers, JSON.parse(String(init?.body))), res as any);
+        await res.ended;
+        return new Response(res.bodyText, { status: res.statusCode, headers: res.headers });
+      },
+    });
+
+    const prepareClaims = async(sessionId: string, requestId: string): Promise<RelayToolExecutionContext> => {
+      await leases.prepare(sessionId);
+      if (!latestLeaseToken) throw new Error('Expected prepared CLI lease token');
+      const claims = await verifyCapabilityToken(latestLeaseToken, signingKey, { category: 'twilio', tool: toolName });
+      return { ...claims, request_id: requestId };
+    };
+
+    const assertNoSessionLeak = (sessionId: string) => {
+      expect(redis.dumpAllValues()).not.toContain(sessionId);
+      const nonExecuteFrames = [
+        ...relayDev.socket.sent.filter(f => f.action !== 'execute'),
+        ...tunnelSocket.sent,
+      ];
+      expect(JSON.stringify(nonExecuteFrames)).not.toContain(sessionId);
+      expect((tunnel as any).outbox.size).toBe(0);
+    };
+
+    const close = async() => {
+      tunnel.stop();
+      await relay.stop();
+      unregister();
+      await leases.close();
+    };
+
+    return {
+      binding,
+      host,
+      executor,
+      issueLocalBrokerContext,
+      prepareClaims,
+      assertNoSessionLeak,
+      close,
+    };
+  }
+
+  // Story: Ordinary chat sessions (account-manager, sulla-desktop, custom exec agent) and unrestricted delegated workers succeed end-to-end over the local relay across Turn 1 (reused: false) and Turn 2 (reused: true, rebindSession + rotated tool_session_generation) with zero token leakage
+  // Asked: 2026-12-18 · Source: Epic D-Fix 2 (TwilioToolSessionResolver unrestricted chat/worker authorization, PR #4241)
+  // Catches: local container Twilio calls from ordinary chat or unrestricted workers failing with 403 over the local relay on Turn 1 or Turn 2
+  it.each([
+    {
+      label:     'account-manager ordinary chat (agent.tools: [])',
+      suffix:    'acct-mgr',
+      agentId:   'account-manager',
+      taskIndex: 0,
+      metadata:  { wsChannel: 'sulla-desktop', agent: { tools: [] } } as Record<string, unknown>,
+    },
+    {
+      label:     'sulla-desktop ordinary chat (agent: undefined)',
+      suffix:    'sulla-desktop',
+      agentId:   'sulla-desktop',
+      taskIndex: 0,
+      metadata:  { wsChannel: 'sulla-desktop' } as Record<string, unknown>,
+    },
+    {
+      label:     'custom agent with exec tool (agent.tools: ["exec"])',
+      suffix:    'custom-exec',
+      agentId:   'custom-exec-agent',
+      taskIndex: 0,
+      metadata:  { wsChannel: 'sulla-desktop', agent: { tools: ['exec'] } } as Record<string, unknown>,
+    },
+    {
+      label:     'unrestricted delegated worker (task_index: 1)',
+      suffix:    'worker-t1',
+      agentId:   'codex-sol-worker',
+      taskIndex: 1,
+      metadata:  { wsChannel: 'sulla-desktop', delegatedJobId: 'job-relay-dfix2-worker-t1', delegatedTaskIndex: 1 } as Record<string, unknown>,
+    },
+  ])('succeeds end-to-end over local relay for $label across Turn 1 and Turn 2', async(persona) => {
+    const h = await createLocalRelayHarness({
+      suffix:      persona.suffix,
+      agentId:     persona.agentId,
+      taskIndex:   persona.taskIndex,
+      leaseScopes: ['*'],
+    });
+    const makeState = () => ({
+      metadata: {
+        agentId:  h.binding.agentId,
+        threadId: h.binding.threadId,
+        jobId:    h.binding.jobId,
+        ...persona.metadata,
+      },
+    } as unknown as BaseThreadState);
+
+    const turn1 = h.host.acquireContainerSession(makeState(), 120_000, h.binding);
+    try {
+      expect(turn1.reused).toBe(false);
+      const turn1Jti = h.host.peekToolSession(turn1.session.id)!.executionContext!.jti;
+      const turn1Claims = await h.prepareClaims(turn1.session.id, `req-relay-t1-${ persona.suffix }`);
+
+      const turn1Res = await h.executor.execute(turn1Claims, 'twilio', 'list_numbers', { accountId: 'alpha' }, {
+        deadlineMs:        10_000,
+        twilioToolSession: turn1.session.id,
+      });
+      expect(turn1Res).toEqual({
+        success: true,
+        result:  {
+          agentId:    persona.agentId,
+          boundPod:   h.binding.podId,
+          taskIndex:  persona.taskIndex,
+          generation: turn1Jti,
+          channel:    'sulla-desktop',
+          args:       { accountId: 'alpha' },
+        },
+      });
+      h.assertNoSessionLeak(turn1.session.id);
+
+      // Turn 2: persistent container session is reused and rebound with rotated tool_session_generation.
+      const turn2 = h.host.acquireContainerSession(makeState(), 120_000, h.binding);
+      expect(turn2.reused).toBe(true);
+      expect(turn2.session.id).toBe(turn1.session.id);
+      const turn2Jti = h.host.peekToolSession(turn2.session.id)!.executionContext!.jti;
+      expect(turn2Jti).not.toBe(turn1Jti);
+
+      // Stale Turn 1 lease fails closed over the local relay after Turn 2 rebind.
+      const staleRes = await h.executor.execute(
+        { ...turn1Claims, request_id: `req-relay-stale-${ persona.suffix }` },
+        'twilio',
+        'list_numbers',
+        {},
+        { deadlineMs: 10_000, twilioToolSession: turn2.session.id },
+      );
+      expect(staleRes).toMatchObject({
+        success: false,
+        error:   { code: TWILIO_CONTAINER_DENIAL, details: { httpStatus: 403 } },
+      });
+
+      // Refreshed Turn 2 lease succeeds end-to-end over the local relay.
+      const turn2Claims = await h.prepareClaims(turn2.session.id, `req-relay-t2-${ persona.suffix }`);
+      expect(turn2Claims.tool_session_generation).toBe(turn2Jti);
+
+      const turn2Res = await h.executor.execute(turn2Claims, 'twilio', 'list_numbers', { accountId: 'beta' }, {
+        deadlineMs:        10_000,
+        twilioToolSession: turn2.session.id,
+      });
+      expect(turn2Res).toEqual({
+        success: true,
+        result:  {
+          agentId:    persona.agentId,
+          boundPod:   h.binding.podId,
+          taskIndex:  persona.taskIndex,
+          generation: turn2Jti,
+          channel:    'sulla-desktop',
+          args:       { accountId: 'beta' },
+        },
+      });
+      h.assertNoSessionLeak(turn2.session.id);
+    } finally {
+      turn1.session.revoke();
+      await h.close();
+    }
+  });
+
+  // Story: Denied sessions (empty/malformed/restricted/Support-Tab allowedToolNames, restricted/malformed agent.tools, disallowed awarenessPolicy, and Turn 2 sessionContext.scopes tightening) fail closed with 403 over the local relay even with launch-time JWT scopes ['*']
+  // Asked: 2026-12-18 · Source: Epic D-Fix 2 (TwilioToolSessionResolver unrestricted chat/worker authorization, PR #4241, PR #4245)
+  // Catches: admitting disallowed sessions or Turn 2 scope drift across the local relay into Vault broker context issuance
+  it('enforces 403 fail-closed authorization over the local relay for empty/malformed/restricted allowlists, restricted/malformed agent.tools, awareness denial, and Turn 2 scope tightening', async() => {
+    const deniedMetadataCases: Array<{ label: string; metadata: Record<string, unknown> }> = [
+      { label: 'explicit empty allowedToolNames: []', metadata: { allowedToolNames: [] } },
+      { label: 'malformed allowedToolNames: null', metadata: { allowedToolNames: null } },
+      { label: "malformed allowedToolNames: 'exec'", metadata: { allowedToolNames: 'exec' } },
+      { label: 'malformed allowedToolNames: {}', metadata: { allowedToolNames: {} } },
+      { label: 'restricted allowedToolNames: ["files/search"]', metadata: { allowedToolNames: ['files/search'] } },
+      { label: 'Support Tab allowedToolNames: ["support.*"]', metadata: { allowedToolNames: ['support.*'] } },
+      { label: 'restricted agent.tools: ["files/search"]', metadata: { agent: { tools: ['files/search'] } } },
+      { label: 'malformed agent.tools: null', metadata: { agent: { tools: null } } },
+      { label: "malformed agent.tools: 'exec'", metadata: { agent: { tools: 'exec' } } },
+      { label: 'malformed agent.tools: [123]', metadata: { agent: { tools: [123] } } },
+      { label: "malformed agent.tools: [' ']", metadata: { agent: { tools: [' '] } } },
+    ];
+
+    // 1. Stories 2-5 over the local relay with launch-time JWT scopes: ['*'].
+    const h = await createLocalRelayHarness({
+      suffix:      'denied-matrix',
+      agentId:     'account-manager',
+      leaseScopes: ['*'],
+    });
+    const session = h.host.registerSession({
+      metadata: { agentId: h.binding.agentId, threadId: h.binding.threadId, jobId: h.binding.jobId, agent: { tools: [] } },
+    } as unknown as BaseThreadState, 120_000, h.binding);
+
+    try {
+      for (const [idx, c] of deniedMetadataCases.entries()) {
+        const nextState = {
+          metadata: {
+            agentId:  h.binding.agentId,
+            threadId: h.binding.threadId,
+            jobId:    h.binding.jobId,
+            ...c.metadata,
+          },
+        } as unknown as BaseThreadState;
+        expect(h.host.rebindSession(session.id, nextState, 120_000, h.binding)).toBe(true);
+        const claims = await h.prepareClaims(session.id, `req-relay-denied-${ idx }`);
+        expect(claims.scopes).toEqual(['*']);
+
+        const res = await h.executor.execute(claims, 'twilio', 'list_numbers', {}, {
+          deadlineMs:        10_000,
+          twilioToolSession: session.id,
+        });
+        expect(res, c.label).toMatchObject({
+          success: false,
+          error:   { code: TWILIO_CONTAINER_DENIAL, details: { httpStatus: 403 } },
+        });
+        expect(JSON.stringify(res), c.label).not.toContain(session.id);
+      }
+      expect(h.issueLocalBrokerContext).not.toHaveBeenCalled();
+
+      // 2. Story 7 over the local relay: Turn 1 unrestricted succeeds, then Turn 2 rebindSession narrows
+      // sessionContext.scopes to ['files/search'] while launch-time forwarded.scopes remains ['*'].
+      const unrestrictedState = {
+        metadata: {
+          agentId:   h.binding.agentId,
+          threadId:  h.binding.threadId,
+          jobId:     h.binding.jobId,
+          wsChannel: 'sulla-desktop',
+          agent:     { tools: [] },
+        },
+      } as unknown as BaseThreadState;
+      expect(h.host.rebindSession(session.id, unrestrictedState, 120_000, h.binding)).toBe(true);
+      const t1Claims = await h.prepareClaims(session.id, 'req-relay-scope-t1');
+      const t1Res = await h.executor.execute(t1Claims, 'twilio', 'list_numbers', {}, {
+        deadlineMs:        10_000,
+        twilioToolSession: session.id,
+      });
+      expect(t1Res).toMatchObject({ success: true });
+      const brokerCallsAfterTurn1 = h.issueLocalBrokerContext.mock.calls.length;
+
+      // Narrow sessionContext.scopes to ['files/search'] even when allowedToolNames explicitly lists the tool
+      // so the test specifically proves the sessionContext.scopes parity guard over the local relay.
+      const narrowedTurn2State = {
+        metadata: {
+          agentId:          h.binding.agentId,
+          threadId:         h.binding.threadId,
+          jobId:            h.binding.jobId,
+          allowedToolNames: [toolName],
+          agent:            { tools: ['files/search'] },
+        },
+      } as unknown as BaseThreadState;
+      expect(h.host.rebindSession(session.id, narrowedTurn2State, 120_000, h.binding)).toBe(true);
+      expect(h.host.peekToolSession(session.id)!.executionContext!.scopes).toEqual(['files/search']);
+      const t2Claims = await h.prepareClaims(session.id, 'req-relay-scope-t2');
+      expect(t2Claims.scopes).toEqual(['*']);
+
+      const t2Res = await h.executor.execute(t2Claims, 'twilio', 'list_numbers', {}, {
+        deadlineMs:        10_000,
+        twilioToolSession: session.id,
+      });
+      expect(t2Res).toMatchObject({
+        success: false,
+        error:   { code: TWILIO_CONTAINER_DENIAL, details: { httpStatus: 403 } },
+      });
+      expect(h.issueLocalBrokerContext.mock.calls.length).toBe(brokerCallsAfterTurn1);
+      h.assertNoSessionLeak(session.id);
+    } finally {
+      session.revoke();
+      await h.close();
+    }
+
+    // 3. Story 6 over the local relay: allowedToolNames: undefined with awarenessPolicy disallowing the tool.
+    const awarenessHarness = await createLocalRelayHarness({
+      suffix:          'awareness-denied',
+      agentId:         'account-manager',
+      leaseScopes:     ['*'],
+      awarenessPolicy: new DenyingAwarenessPolicy(),
+    });
+    const awarenessSession = awarenessHarness.host.registerSession({
+      metadata: {
+        agentId:  awarenessHarness.binding.agentId,
+        threadId: awarenessHarness.binding.threadId,
+        jobId:    awarenessHarness.binding.jobId,
+        agent:    { tools: [] },
+      },
+    } as unknown as BaseThreadState, 120_000, awarenessHarness.binding);
+
+    try {
+      const claims = await awarenessHarness.prepareClaims(awarenessSession.id, 'req-relay-awareness-denied');
+      const res = await awarenessHarness.executor.execute(claims, 'twilio', 'list_numbers', {}, {
+        deadlineMs:        10_000,
+        twilioToolSession: awarenessSession.id,
+      });
+      expect(res).toMatchObject({
+        success: false,
+        error:   { code: TWILIO_CONTAINER_DENIAL, details: { httpStatus: 403 } },
+      });
+      expect(awarenessHarness.issueLocalBrokerContext).not.toHaveBeenCalled();
+      awarenessHarness.assertNoSessionLeak(awarenessSession.id);
+    } finally {
+      awarenessSession.revoke();
+      await awarenessHarness.close();
+    }
+  });
+});
