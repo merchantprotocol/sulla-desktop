@@ -8,7 +8,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { nextTick } from 'vue';
 
-const ipcInvoke = vi.hoisted(() => vi.fn(async() => []));
+const ipcInvoke = vi.hoisted(() => vi.fn(async(_channel?: string, ..._args: unknown[]) => []));
 
 vi.mock('@pkg/utils/ipcRenderer', () => ({
   ipcRenderer: {
@@ -100,7 +100,7 @@ function createFakeDataSource(options: {
     detail:            vi.fn(async() => makeDetail(options.getVersion())),
     preview:           vi.fn(async() => ({ data: new TextEncoder().encode(options.getHtml()), mime: 'text/html' } as any)),
     history:           vi.fn(async() => []),
-    saveContent:       vi.fn(async() => ({ status: 'saved' as const, versionId: options.getVersion(), content: options.getHtml() })),
+    saveContent:       vi.fn(async() => ({ status: 'saved' as const, fileId: 'file_dash_1', path: 'Dashboards/kpi.html', mime: 'text/html', versionId: options.getVersion(), content: options.getHtml() })),
     mediaUrl:          vi.fn(async() => ''),
     openHtmlPreview:   vi.fn(options.openHtmlPreview),
     revokeHtmlPreview: vi.fn(options.revokeHtmlPreview),
