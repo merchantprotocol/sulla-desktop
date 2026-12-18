@@ -46,7 +46,18 @@
             <span v-if="readOnly" class="property readonly">Read only</span>
           </div>
         </template>
-        <component :is="editorType.component" ref="area" v-model="content" :read-only="readOnly" :live="liveBinding" :file-name="fileName" :file-path="props.item.path" :save-state="saveState" :saved-source="editorType.id==='html'?savedContent:undefined" :preview-url="editorType.id==='html'?previewUrl:undefined" :peers="htmlPeers" :on-back="htmlBack" :on-rename="renameHtml" :on-history="htmlHistory" :on-share="openShare" :on-save="saveNow" :on-create-bookmark="createFileBookmark" :on-navigate="requestFileNavigation" :on-open-external="openExternal" :can-back="props.canBack" :can-forward="props.canForward" :on-navigate-history="navigateHistory" @update:model-value="queueSave" @insert-menu="openInsertMenu">
+        <FilesAppTrustBanner
+          v-if="editorType.id==='html' && showFilesAppBanner && filesAppInspect"
+          :inspect="filesAppInspect"
+          :chat-busy="filesAppChatBusy"
+          :busy="filesAppBusy"
+          :error="filesAppError"
+          @allow="allowFilesApp"
+          @deny="denyFilesApp"
+          @revoke="revokeFilesApp"
+          @stop-chat="stopFilesAppChat"
+        />
+        <component :is="editorType.component" ref="area" v-model="content" :read-only="readOnly" :live="liveBinding" :file-name="fileName" :file-path="props.item.path" :save-state="saveState" :saved-source="editorType.id==='html'?savedContent:undefined" :preview-url="editorType.id==='html'?effectiveHtmlPreviewUrl:undefined" :sandbox-flags="editorType.id==='html'?htmlSandboxFlags:undefined" :on-frame-render="editorType.id==='html'?handleHtmlFrameRender:undefined" :peers="htmlPeers" :on-back="htmlBack" :on-rename="renameHtml" :on-history="htmlHistory" :on-share="openShare" :on-save="saveNow" :on-create-bookmark="createFileBookmark" :on-navigate="requestFileNavigation" :on-open-external="openExternal" :can-back="props.canBack" :can-forward="props.canForward" :on-navigate-history="navigateHistory" @update:model-value="queueSave" @insert-menu="openInsertMenu">
           <template
             #download
           >
@@ -104,7 +115,12 @@ import ShareSheet from '../ShareSheet.vue';
 import { editorTypeForPath } from './registry';
 import type { FilesDataSource, FilesDetail, FilesItem, FilesSnapshot, FilesVersion } from '../types';
 import { useBookmarks } from '@pkg/composables/useBookmarks';
+import type { FilesAppInspectResult, FilesAppSessionInfo, FilesAppSessionRevokedEvent } from '@pkg/shared/filesAppBridge';
 import { SullaFileBookmarkLink } from '@pkg/shared/sullaFileBookmark';
+import { FilesAppHostBridge } from '../apps/FilesAppHostBridge';
+import { FilesAppIpcClient } from '../apps/FilesAppIpcClient';
+import { FilesAppNavigationError, FilesAppPageNavigator } from '../apps/FilesAppPageNavigator';
+import FilesAppTrustBanner from '../apps/FilesAppTrustBanner.vue';
 
 // Page width: drag either edge of the paper sheet. One width for every
 // document, remembered across launches.
@@ -148,6 +164,24 @@ const titleInput=ref<HTMLInputElement>(),editingTitle=ref(false),titleDraft=ref(
 const insertMenu=ref<HTMLElement>(),moreMenu=ref<HTMLElement>(),moreOpen=ref(false),menuPoint=ref({x:0,y:0}),collection=ref<FilesSnapshot['collection']>();
 const shareTarget=ref<InstanceType<typeof ShareSheet>['$props']['target']|null>(null),shareError=ref('');
 const loading=ref(true), loadError=ref(''), content=ref(''), savedContent=ref(''), previewUrl=ref('');let previewToken=''; const baseVersionId=ref(''), saveState=ref<'saved'|'saving'|'merged'|'conflict'|'error'>('saved'), saveError=ref(''), conflict=ref<{currentVersionId:string}|null>(null), slashOpen=ref(false), drawer=ref<'history'|'links'|null>(null), drawerLoading=ref(false), versions=ref<FilesVersion[]>([]), detail=ref<FilesDetail|null>(null); let timer:ReturnType<typeof setTimeout>|undefined;
+const filesAppIpc=new FilesAppIpcClient();
+const filesAppNavigator=new FilesAppPageNavigator();
+const filesAppInspect=shallowRef<FilesAppInspectResult|null>(null);
+const filesAppSession=shallowRef<FilesAppSessionInfo|null>(null);
+const filesAppChatBusy=ref(false);
+const filesAppBusy=ref(false);
+const filesAppError=ref('');
+let filesAppGeneration=0;
+let filesAppRotating=false;
+let pendingNavigatedSessionId:string|null=null;
+const filesAppBridge=new FilesAppHostBridge(filesAppIpc,{
+  onNavigate:(page:string)=>navigateFilesAppPage(page),
+  onRevoked:(event:FilesAppSessionRevokedEvent)=>{void handleFilesAppRevoked(event)},
+  onChatActivityChange:(inFlight:boolean)=>{filesAppChatBusy.value=inFlight},
+});
+const showFilesAppBanner=computed(()=>Boolean(filesAppInspect.value&&(filesAppInspect.value.hasManifest||filesAppInspect.value.rootFolderRejectedReason)));
+const effectiveHtmlPreviewUrl=computed(()=>filesAppSession.value?filesAppSession.value.previewUrl:previewUrl.value);
+const htmlSandboxFlags=computed(()=>filesAppSession.value?'allow-scripts allow-forms allow-modals':undefined);
 const extension=computed(()=>/\.sulla\.md$|\.(?:sulla|md|txt|html|htm)$/i.exec(fileName.value)?.[0]??'');
 const editorType=computed(()=>editorTypeForPath(props.item.path)!); const fileName=computed(()=>props.item.path.split('/').at(-1)??props.item.path); const title=computed(()=>fileName.value.slice(0,fileName.value.length-extension.value.length)); const properties=computed(()=>editorType.value.parse(content.value).properties); const readOnly=computed(()=>liveEditingBlocked.value||(detail.value?.capabilities??props.item.capabilities)?.canEdit===false); const ownerInitial=computed(()=>(props.item.ownerDisplayName||'J').trim()[0]?.toUpperCase()||'J'); const links=computed(()=>detail.value?.links??[]);
 const htmlPeers=computed(()=>peers.value.map(peer=>({id:peer.id,name:peer.name,kind:peer.kind==='user'?'user' as const:'agent' as const})));
@@ -173,7 +207,13 @@ function formatDate(value:string){const date=new Date(value);if(!Number.isFinite
 function versionAuthor(version:FilesVersion){if(version.created_by_type==='agent')return peers.value.find(peer=>peer.id===version.created_by_id)?.name||'Sulla';if(version.created_by_type==='user'){if(version.created_by_id===collection.value?.ownerUserId||(props.item.createdByType==='user'&&version.created_by_id===props.item.createdById))return props.item.ownerDisplayName||'Owner';return peers.value.find(peer=>peer.id===version.created_by_id)?.name||'User'}return 'Sulla'}
 async function loadCollection(){const snapshot=await props.dataSource.load();if(props.collectionId&&snapshot.collection.id!==props.collectionId)throw new Error('The document collection is not selected. Reopen this document from Files.');collection.value=snapshot.collection;return snapshot.collection}
 function htmlBack(){emit('back')}
-function requestFileNavigation(href:string){emit('navigate',href)}
+function requestFileNavigation(href:string){
+  if(filesAppSession.value){
+    void navigateFilesAppPage(href).catch(()=>undefined);
+    return;
+  }
+  emit('navigate',href);
+}
 function openExternal(href:string){emit('openExternal',href)}
 function navigateHistory(direction:'back'|'forward'){emit('navigateHistory',direction)}
 function htmlHistory(){void toggleDrawer('history')}
@@ -186,8 +226,231 @@ async function openInsertMenu(point:{x:number;y:number}){if(readOnly.value||edit
 function navigateMenu(event:KeyboardEvent){if(!['ArrowDown','ArrowUp','Home','End'].includes(event.key))return;event.preventDefault();const buttons=Array.from(insertMenu.value?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')??[]);if(!buttons.length)return;const index=buttons.indexOf(document.activeElement as HTMLButtonElement);const next=event.key==='Home'?0:event.key==='End'?buttons.length-1:event.key==='ArrowDown'?(index+1)%buttons.length:(index<0?buttons.length-1:(index-1+buttons.length)%buttons.length);buttons[next]?.focus()}
 function closeMenus(){slashOpen.value=false;moreOpen.value=false;editorContextMenu.value=null}
 function outsideClick(event:PointerEvent){const target=event.target as Node;if(!insertMenu.value?.contains(target))slashOpen.value=false;if(!moreMenu.value?.contains(target))moreOpen.value=false;if(!(event.target as HTMLElement)?.closest('.editor-context-menu'))editorContextMenu.value=null}
-async function load(versionId?:string){const generation=++loadGeneration;const fileId=props.item.id;const previous=live;live=undefined;liveBinding.value=null;liveState.value=null;peers.value=[];recoveryDrafts.value=[];liveEditingBlocked.value=false;await previous?.close();if(previewToken){void props.dataSource.revokeHtmlPreview?.(previewToken);previewToken='';previewUrl.value=''}loading.value=true;loadError.value='';clearTimeout(timer);pendingSave=false;try{const metadata=await props.dataSource.detail(fileId);if(generation!==loadGeneration)return;const loadedVersion=versionId||metadata.version?.id||props.item.currentVersionId;const preview=await props.dataSource.preview(fileId,loadedVersion);if(generation!==loadGeneration)return;content.value=new TextDecoder().decode(preview.data);savedContent.value=content.value;baseVersionId.value=loadedVersion;detail.value=metadata;saveState.value='saved';conflict.value=null;
-if(!versionId&&editorType.value.id==='html'&&props.dataSource.openHtmlPreview){const collectionId=props.collectionId||(await loadCollection()).id;const grant=await props.dataSource.openHtmlPreview(collectionId,fileId);if(generation===loadGeneration){previewToken=grant.token;previewUrl.value=grant.url}else void props.dataSource.revokeHtmlPreview?.(grant.token)}
+async function teardownFilesApp(closeRemoteSession:boolean):Promise<void>{
+  filesAppGeneration+=1;
+  filesAppRotating=false;
+  pendingNavigatedSessionId=null;
+  filesAppSession.value=null;
+  filesAppChatBusy.value=false;
+  await filesAppBridge.detach({closeRemoteSession});
+}
+async function navigateFilesAppPage(rawPage:string):Promise<void>{
+  const current=filesAppSession.value;
+  if(!current){
+    throw new FilesAppNavigationError('SESSION_EXPIRED','Files App session is not active.');
+  }
+  const resolvedPage=filesAppNavigator.resolveRelativePage(current.activePage,rawPage);
+  const { suffix }=filesAppNavigator.splitPageAndSuffix(resolvedPage);
+  const generation=loadGeneration;
+  const appGen=++filesAppGeneration;
+  filesAppBusy.value=true;
+  filesAppError.value='';
+  try{
+    const sessionResult=await filesAppIpc.openSession({
+      collectionId:current.collectionId,
+      rootFolder:current.rootFolder,
+      page:resolvedPage,
+      previousSessionId:current.sessionId,
+    });
+    if(generation!==loadGeneration||appGen!==filesAppGeneration){
+      if(sessionResult.ok)void filesAppIpc.closeSession({sessionId:sessionResult.data.sessionId});
+      return;
+    }
+    if(!sessionResult.ok){
+      filesAppError.value=sessionResult.error;
+      throw new FilesAppNavigationError(sessionResult.code,sessionResult.error);
+    }
+    const nextPreviewUrl=filesAppNavigator.withPreservedQueryHash(sessionResult.data,suffix);
+    const nextSession:FilesAppSessionInfo={...sessionResult.data,previewUrl:nextPreviewUrl};
+    filesAppError.value='';
+    filesAppSession.value=nextSession;
+    pendingNavigatedSessionId=nextSession.resolvedFileId!==props.item.id?nextSession.sessionId:null;
+    emit('navigate',nextSession.activePage);
+  }finally{
+    if(generation===loadGeneration&&appGen===filesAppGeneration){
+      filesAppBusy.value=false;
+    }
+  }
+}
+function revokeRegularHtmlPreview():void{
+  if(!previewToken)return;
+  const token=previewToken;
+  previewToken='';
+  previewUrl.value='';
+  void props.dataSource.revokeHtmlPreview?.(token);
+}
+async function openRegularHtmlPreview(fileId:string,generation:number):Promise<void>{
+  if(!props.dataSource.openHtmlPreview)return;
+  const collectionId=props.collectionId||(await loadCollection()).id;
+  const grant=await props.dataSource.openHtmlPreview(collectionId,fileId);
+  if(generation===loadGeneration){previewToken=grant.token;previewUrl.value=grant.url}
+  else void props.dataSource.revokeHtmlPreview?.(grant.token);
+}
+async function openGrantedFilesAppSession(fileId:string,generation:number,previousSessionId?:string):Promise<boolean>{
+  const sessionResult=await filesAppIpc.openSession({fileId,...(previousSessionId?{previousSessionId}:{})});
+  if(generation!==loadGeneration){
+    if(sessionResult.ok)void filesAppIpc.closeSession({sessionId:sessionResult.data.sessionId});
+    return false;
+  }
+  if(!sessionResult.ok){
+    filesAppError.value=sessionResult.error;
+    return false;
+  }
+  revokeRegularHtmlPreview();
+  filesAppError.value='';
+  filesAppSession.value=sessionResult.data;
+  return true;
+}
+async function rotateFilesAppSession():Promise<void>{
+  if(filesAppRotating||!filesAppSession.value||!filesAppIpc.isAvailable())return;
+  const current=filesAppSession.value;
+  const previousSessionId=current.sessionId;
+  const { suffix }=filesAppNavigator.splitPageAndSuffix(current.previewUrl);
+  const fileId=props.item.id;
+  const generation=loadGeneration;
+  const appGen=++filesAppGeneration;
+  filesAppRotating=true;
+  try{
+    const sessionResult=await filesAppIpc.openSession({fileId,previousSessionId});
+    if(generation!==loadGeneration||appGen!==filesAppGeneration){
+      if(sessionResult.ok)void filesAppIpc.closeSession({sessionId:sessionResult.data.sessionId});
+      return;
+    }
+    if(sessionResult.ok){
+      const nextPreviewUrl=filesAppNavigator.withPreservedQueryHash(sessionResult.data,suffix);
+      filesAppError.value='';
+      filesAppSession.value={...sessionResult.data,previewUrl:nextPreviewUrl};
+    }else{
+      filesAppError.value=sessionResult.error;
+      await filesAppBridge.detach({closeRemoteSession:false});
+      filesAppSession.value=null;
+    }
+  }finally{
+    if(appGen===filesAppGeneration)filesAppRotating=false;
+  }
+}
+function handleHtmlFrameRender(state:{frame:HTMLIFrameElement;useSavedUrl:boolean;previewUrl:string}):void{
+  const session=filesAppSession.value;
+  if(!state.useSavedUrl||!session||state.previewUrl!==session.previewUrl){
+    void filesAppBridge.detach({closeRemoteSession:false});
+    return;
+  }
+  if(filesAppBridge.hasTransferred(session.sessionId)){
+    void filesAppBridge.detach({closeRemoteSession:false});
+    void rotateFilesAppSession();
+    return;
+  }
+  filesAppBridge.attach(state.frame,session);
+}
+async function handleFilesAppRevoked(_event:FilesAppSessionRevokedEvent):Promise<void>{
+  filesAppSession.value=null;
+  filesAppChatBusy.value=false;
+  if(!filesAppIpc.isAvailable())return;
+  const generation=loadGeneration;
+  const fileId=props.item.id;
+  const inspected=await filesAppIpc.inspect(fileId);
+  if(generation!==loadGeneration)return;
+  if(inspected.ok)filesAppInspect.value=inspected.data;
+  if(!previewUrl.value&&editorType.value.id==='html'){
+    await openRegularHtmlPreview(fileId,generation).catch(()=>{});
+  }
+}
+async function allowFilesApp():Promise<void>{
+  const inspected=filesAppInspect.value;
+  if(!inspected?.manifestSha256||filesAppBusy.value)return;
+  const generation=loadGeneration;
+  const fileId=props.item.id;
+  filesAppBusy.value=true;
+  filesAppError.value='';
+  try{
+    const grantResult=await filesAppIpc.grant({collectionId:inspected.collectionId,rootFolder:inspected.rootFolder,manifestSha256:inspected.manifestSha256});
+    if(generation!==loadGeneration)return;
+    if(!grantResult.ok){filesAppError.value=grantResult.error;return}
+    const recheck=await filesAppIpc.inspect(fileId);
+    if(generation!==loadGeneration)return;
+    if(recheck.ok)filesAppInspect.value=recheck.data;
+    if(recheck.ok&&recheck.data.hasManifest&&recheck.data.valid&&recheck.data.pageAllowed&&recheck.data.grantStatus==='granted'){
+      await openGrantedFilesAppSession(fileId,generation,filesAppSession.value?.sessionId);
+    }
+  }finally{
+    if(generation===loadGeneration)filesAppBusy.value=false;
+  }
+}
+async function denyFilesApp():Promise<void>{
+  const inspected=filesAppInspect.value;
+  if(!inspected?.manifestSha256||filesAppBusy.value)return;
+  const generation=loadGeneration;
+  const fileId=props.item.id;
+  filesAppBusy.value=true;
+  filesAppError.value='';
+  try{
+    const denyResult=await filesAppIpc.deny({collectionId:inspected.collectionId,rootFolder:inspected.rootFolder,manifestSha256:inspected.manifestSha256});
+    if(generation!==loadGeneration)return;
+    if(!denyResult.ok){filesAppError.value=denyResult.error;return}
+    await teardownFilesApp(true);
+    const recheck=await filesAppIpc.inspect(fileId);
+    if(generation!==loadGeneration)return;
+    if(recheck.ok)filesAppInspect.value=recheck.data;
+    if(!previewUrl.value&&editorType.value.id==='html'){
+      await openRegularHtmlPreview(fileId,generation).catch(()=>{});
+    }
+  }finally{
+    if(generation===loadGeneration)filesAppBusy.value=false;
+  }
+}
+async function revokeFilesApp():Promise<void>{
+  const inspected=filesAppInspect.value;
+  if(!inspected||filesAppBusy.value)return;
+  const generation=loadGeneration;
+  const fileId=props.item.id;
+  filesAppBusy.value=true;
+  filesAppError.value='';
+  try{
+    const revokeResult=await filesAppIpc.revoke({collectionId:inspected.collectionId,rootFolder:inspected.rootFolder});
+    if(generation!==loadGeneration)return;
+    if(!revokeResult.ok){filesAppError.value=revokeResult.error;return}
+    await teardownFilesApp(true);
+    const recheck=await filesAppIpc.inspect(fileId);
+    if(generation!==loadGeneration)return;
+    if(recheck.ok)filesAppInspect.value=recheck.data;
+    if(!previewUrl.value&&editorType.value.id==='html'){
+      await openRegularHtmlPreview(fileId,generation).catch(()=>{});
+    }
+  }finally{
+    if(generation===loadGeneration)filesAppBusy.value=false;
+  }
+}
+async function stopFilesAppChat():Promise<void>{
+  await filesAppBridge.stopActiveChats();
+}
+async function load(versionId?:string){const generation=++loadGeneration;const fileId=props.item.id;const adoptedSession=!versionId&&editorType.value.id==='html'&&filesAppSession.value&&pendingNavigatedSessionId===filesAppSession.value.sessionId&&filesAppSession.value.resolvedFileId===fileId?filesAppSession.value:null;pendingNavigatedSessionId=null;const previous=live;live=undefined;liveBinding.value=null;liveState.value=null;peers.value=[];recoveryDrafts.value=[];liveEditingBlocked.value=false;await previous?.close();if(!adoptedSession){await teardownFilesApp(true);filesAppInspect.value=null;}filesAppError.value='';revokeRegularHtmlPreview();loading.value=true;loadError.value='';clearTimeout(timer);pendingSave=false;try{const metadata=await props.dataSource.detail(fileId);if(generation!==loadGeneration)return;const loadedVersion=versionId||metadata.version?.id||props.item.currentVersionId;const preview=await props.dataSource.preview(fileId,loadedVersion);if(generation!==loadGeneration)return;content.value=new TextDecoder().decode(preview.data);savedContent.value=content.value;baseVersionId.value=loadedVersion;detail.value=metadata;saveState.value='saved';conflict.value=null;
+if(!versionId&&editorType.value.id==='html'){
+  let openedFilesApp=false;
+  if(filesAppIpc.isAvailable()){
+    const inspectResult=await filesAppIpc.inspect(fileId);
+    if(generation!==loadGeneration)return;
+    if(inspectResult.ok){
+      filesAppInspect.value=inspectResult.data;
+      if(inspectResult.data.hasManifest&&inspectResult.data.valid&&inspectResult.data.pageAllowed&&inspectResult.data.grantStatus==='granted'){
+        if(adoptedSession&&filesAppSession.value?.sessionId===adoptedSession.sessionId){
+          openedFilesApp=true;
+        }else{
+          openedFilesApp=await openGrantedFilesAppSession(fileId,generation);
+          if(generation!==loadGeneration)return;
+        }
+      }else if(adoptedSession){
+        await teardownFilesApp(true);
+      }
+    }else if(adoptedSession){
+      await teardownFilesApp(true);
+    }
+  }else if(adoptedSession){
+    await teardownFilesApp(true);
+  }
+  if(!openedFilesApp&&props.dataSource.openHtmlPreview){
+    await openRegularHtmlPreview(fileId,generation);
+  }
+}
 if(!versionId&&props.dataSource.openLive){const session=new LiveDocument(props.dataSource,fileId,value=>{if(generation===loadGeneration)content.value=value;},value=>{if(generation===loadGeneration)liveState.value=value;},value=>{if(generation===loadGeneration)peers.value=value;},undefined,drafts=>{if(generation===loadGeneration)recoveryDrafts.value=drafts;},blocked=>{if(generation===loadGeneration)liveEditingBlocked.value=blocked;});live=session;try{await session.start();if(generation===loadGeneration&&live===session)liveBinding.value=markRaw({ytext:session.ytext,undoManager:session.undoManager});}catch{await session.close();if(live===session){live=undefined;liveBinding.value=null;liveState.value=null;liveEditingBlocked.value=false;}}}
 }catch(cause){loadError.value=cause instanceof Error?cause.message:String(cause)}finally{if(generation===loadGeneration)loading.value=false}}
 function queueSave(){if(readOnly.value)return;if(live){live.edit(content.value);return;}saveState.value='saving';conflict.value=null;saveError.value='';clearTimeout(timer);timer=setTimeout(saveNow,850)}
@@ -201,14 +464,14 @@ async function reloadLatest(){const versionId=conflict.value?.currentVersionId||
 async function keepMine(){if(conflict.value?.currentVersionId)baseVersionId.value=conflict.value.currentVersionId;conflict.value=null;await saveNow()}
 function insertMarkdown(value:string){area.value?.insertBlock?.(value);slashOpen.value=false}
 async function toggleDrawer(value:'history'|'links'){drawer.value=drawer.value===value?null:value;if(!drawer.value)return;drawerLoading.value=true;try{if(value==='history')versions.value=await props.dataSource.history(props.item.id,baseVersionId.value);else detail.value=await props.dataSource.detail(props.item.id)}finally{drawerLoading.value=false}}
-watch(()=>props.item.id,()=>{cancelTitle();closeMenus();renameError.value='';shareError.value='';shareTarget.value=null;drawer.value=null;void load();void loadCollection().catch(()=>{})});onMounted(()=>{void load();void loadCollection().catch(()=>{});document.addEventListener('pointerdown',outsideClick)});onBeforeUnmount(()=>{document.removeEventListener('pointerdown',outsideClick);++loadGeneration;liveBinding.value=null;void live?.close();if(previewToken)void props.dataSource.revokeHtmlPreview?.(previewToken);previewToken='';clearTimeout(bookmarkNoticeTimer);clearTimeout(timer);if(saveState.value==='saving'&&!readOnly.value)void saveNow()});
+watch(()=>props.item.id,()=>{cancelTitle();closeMenus();renameError.value='';shareError.value='';shareTarget.value=null;drawer.value=null;void load();void loadCollection().catch(()=>{})});onMounted(()=>{void load();void loadCollection().catch(()=>{});document.addEventListener('pointerdown',outsideClick)});onBeforeUnmount(()=>{document.removeEventListener('pointerdown',outsideClick);++loadGeneration;liveBinding.value=null;void live?.close();void teardownFilesApp(true);revokeRegularHtmlPreview();clearTimeout(bookmarkNoticeTimer);clearTimeout(timer);if(saveState.value==='saving'&&!readOnly.value)void saveNow()});
 </script>
 <style scoped>
 .download-error{color:var(--editor-text);font-size:12px;max-width:24em;overflow-wrap:anywhere}
 .document-editor-shell{--editor-paper:var(--bg-page);--editor-card:var(--bg-surface);--editor-text:var(--text-primary);--editor-muted:var(--text-secondary);--editor-dim:var(--text-muted);--editor-line:var(--border-default);--editor-line2:var(--border-subtle);--editor-accent:var(--accent-primary);--editor-accent-soft:var(--bg-info);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;position:relative;height:100%;overflow:auto;background:var(--editor-paper);color:var(--editor-text)}
 .editor-bar{position:sticky;top:0;z-index:10;display:flex;align-items:center;gap:12px;padding:12px 22px;background:color-mix(in srgb,var(--editor-paper) 85%,transparent);backdrop-filter:blur(10px)}button{font:inherit}.back{display:flex;align-items:center;gap:4px;border:0;background:transparent;color:var(--editor-muted);font-size:13px;cursor:pointer}.back span{width:16px}.back :deep(svg),.icon-button :deep(svg),.slash-menu :deep(svg){fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;width:16px;height:16px}.file-switcher{display:flex;gap:2px;padding:3px;border:1px solid var(--editor-line);border-radius:10px;background:var(--editor-card);max-width:min(42vw,520px);overflow:auto}.file-switcher button{display:flex;gap:6px;align-items:center;padding:5px 12px;border:0;border-radius:7px;background:transparent;color:var(--editor-muted);white-space:nowrap;font-size:12px;cursor:pointer}.file-switcher button.active{background:var(--editor-text);color:var(--editor-card)}.type-mark{font-size:10px;font-weight:700}.bar-spacer{flex:1}.save-chip{display:flex;align-items:center;gap:6px;color:var(--editor-muted);font-size:12px;white-space:nowrap}.save-chip i{width:7px;height:7px;border-radius:50%;background:var(--status-success)}.save-chip.saving i{background:var(--status-warning)}.save-chip.conflict i,.save-chip.error i{background:var(--status-error)}.presence{display:flex}.presence span{display:grid;place-items:center;width:26px;height:26px;border:2px solid var(--editor-paper);border-radius:50%;background:var(--editor-accent);color:white;font-size:11px;font-weight:700}.presence span+span{margin-left:-8px;background:var(--editor-muted)}.icon-button{display:grid;place-items:center;width:32px;height:32px;padding:0;border:1px solid var(--editor-line);border-radius:9px;background:var(--editor-card);color:var(--editor-muted);cursor:pointer}.icon-button[aria-pressed=true]{color:var(--editor-accent);background:var(--editor-accent-soft)}.paper-sheet{position:relative;box-sizing:border-box;max-width:820px;width:100%;min-height:80vh;margin:18px auto 120px;padding:64px 96px 96px;border-radius:16px;background:var(--editor-card);box-shadow:0 1px 2px color-mix(in srgb,var(--editor-text) 4%,transparent),0 12px 40px color-mix(in srgb,var(--editor-text) 8%,transparent)}.cover{width:64px;height:6px;margin-bottom:28px;border-radius:3px;background:linear-gradient(90deg,var(--editor-accent),var(--accent-primary-hover))}.paper-sheet>h1{margin:0 0 6px;font-family:var(--font-display);font-size:40px;font-weight:700;line-height:1.2;letter-spacing:-.01em}.properties{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0 30px}.property{padding:3px 10px;border:1px solid var(--editor-line);border-radius:999px;color:var(--editor-muted);font-size:12px;background:transparent}button.property{cursor:pointer}button.property:disabled{cursor:default}.property b{color:var(--editor-text);font-weight:600}.property.readonly{color:var(--status-warning)}.slash-menu{position:fixed;z-index:30;width:320px;max-width:calc(100vw - 16px);max-height:calc(100vh - 16px);overflow:auto;padding:6px;border:1px solid var(--editor-line);border-radius:12px;background:var(--editor-card);box-shadow:0 16px 40px color-mix(in srgb,var(--editor-text) 14%,transparent)}.slash-menu h2{margin:8px 10px 4px;color:var(--editor-dim);font-family:inherit;font-weight:600;font-size:10.5px;letter-spacing:.08em;text-transform:uppercase}.slash-menu button{display:flex;align-items:center;gap:12px;width:100%;padding:7px 10px;border:0;border-radius:8px;background:transparent;color:var(--editor-text);text-align:left;cursor:pointer}.slash-menu button:hover:not(:disabled){background:var(--editor-accent-soft)}.slash-menu button:disabled{opacity:.48;cursor:default}.slash-menu button span{flex:none;background:var(--editor-card);display:grid;place-items:center;width:30px;height:30px;border:1px solid var(--editor-line);border-radius:7px;color:var(--editor-accent)}.slash-menu b{display:block;font-size:13.5px;font-weight:600}.slash-menu small{font-size:11.5px;color:var(--editor-dim)}.slash-menu button:focus-visible{outline:none;background:var(--editor-accent-soft)}.drawer{position:fixed;z-index:12;top:70px;right:22px;width:260px;box-sizing:border-box;font-size:12.5px;max-width:calc(100vw - 32px);max-height:calc(100vh - 90px);overflow:auto;padding:14px 16px;border:1px solid var(--editor-line);border-radius:14px;background:var(--editor-card);box-shadow:0 12px 40px color-mix(in srgb,var(--editor-text) 10%,transparent)}.drawer-heading{display:flex;align-items:center;justify-content:space-between}.drawer h2{margin:0 0 10px;color:var(--editor-dim);font-family:inherit;font-weight:600;font-size:10.5px;letter-spacing:.08em;text-transform:uppercase}.drawer-heading button{border:0;background:transparent;color:var(--editor-muted);font-size:16px;cursor:pointer;align-self:flex-start;opacity:.7}.drawer article{display:grid;grid-template-columns:auto 1fr;gap:3px 8px;padding:7px 0;border-bottom:1px solid var(--editor-line2);font-size:12.5px}.drawer article:last-child{border-bottom:0}.drawer article span{color:var(--editor-text)}.drawer article small{grid-column:1/-1;color:var(--editor-dim)}.conflict-banner{position:fixed;z-index:20;right:24px;bottom:24px;display:flex;align-items:center;gap:10px;padding:12px 14px;border:1px solid color-mix(in srgb,var(--status-warning) 40%,var(--editor-line));border-radius:10px;background:var(--editor-card);box-shadow:0 10px 30px color-mix(in srgb,var(--editor-text) 14%,transparent);font-size:12px}.conflict-banner span{color:var(--editor-muted)}.conflict-banner button{padding:5px 9px;border:1px solid var(--editor-line);border-radius:7px;background:var(--editor-card);cursor:pointer}.conflict-banner button.primary{border-color:var(--editor-accent);background:var(--editor-accent);color:white}.conflict-banner.error{border-color:color-mix(in srgb,var(--status-error) 40%,var(--editor-line))}.editor-state{display:grid;place-items:center;height:70%;color:var(--editor-muted)}.editor-state.error{color:var(--status-error)}
 .title-button,.title-input{display:block;box-sizing:border-box;width:100%;margin:0;padding:0;border:0;border-radius:0;outline:none;background:transparent;color:var(--editor-text);font:inherit;letter-spacing:inherit;text-align:left}.title-button{cursor:text;overflow-wrap:anywhere}.title-button:not(:disabled):hover{color:var(--editor-accent)}.title-button:disabled{cursor:default;opacity:1}.title-input{box-shadow:0 1px var(--editor-accent);caret-color:var(--editor-accent)}.rename-error{font-size:12px;color:var(--status-error)}.more-wrap{position:relative}.more-menu{position:absolute;right:0;top:38px;min-width:130px;padding:6px;border:1px solid var(--editor-line);border-radius:10px;background:var(--editor-card);box-shadow:0 12px 32px var(--border-default)}.more-menu button{width:100%;padding:7px 10px;border:0;border-radius:6px;background:transparent;color:var(--editor-text);text-align:left;font-size:13px;cursor:pointer}.more-menu button:hover{background:var(--editor-accent-soft)}
-.html-sheet{position:absolute;inset:0;min-height:0;margin:0;padding:0;overflow:hidden}.document-editor-shell:has(.html-sheet){position:relative;height:100%;overflow:hidden}
+.html-sheet{position:absolute;inset:0;display:flex;flex-direction:column;min-height:0;margin:0;padding:0;overflow:hidden}.document-editor-shell:has(.html-sheet){position:relative;height:100%;overflow:hidden}
 .page-edge{position:absolute;top:24px;bottom:24px;width:14px;z-index:3;cursor:col-resize;touch-action:none}.page-edge.left{left:-7px}.page-edge.right{right:-7px}.page-edge::after{content:"";position:absolute;top:0;bottom:0;left:6px;width:2px;border-radius:2px;background:var(--editor-accent);opacity:0;transition:opacity .15s}.page-edge:hover::after,.page-edge.dragging::after{opacity:.55}
 @media(max-width:900px){.paper-sheet{margin:10px 16px 80px;padding:46px 54px 72px}.presence{display:none}.editor-bar{padding:9px 12px}.file-switcher{max-width:35vw}}
 .editor-context-menu{position:fixed;z-index:1000;min-width:170px;padding:5px;border:1px solid var(--editor-line);border-radius:9px;background:var(--editor-card);box-shadow:0 12px 32px color-mix(in srgb,var(--editor-text) 16%,transparent)}.editor-context-menu button{display:block;width:100%;padding:7px 9px;border:0;border-radius:5px;background:transparent;color:var(--editor-text);text-align:left;font:inherit;cursor:pointer}.editor-context-menu button:hover{background:var(--editor-accent-soft)}.editor-context-menu hr{border:0;border-top:1px solid var(--editor-line);margin:4px}.bookmark-notice{position:fixed;z-index:1001;right:24px;bottom:24px;display:flex;gap:12px;align-items:center;padding:10px 14px;border:1px solid var(--editor-line);border-radius:9px;background:var(--editor-card);box-shadow:0 8px 24px color-mix(in srgb,var(--editor-text) 14%,transparent);font-size:13px}.bookmark-notice button{border:0;background:transparent;color:var(--editor-accent);font:inherit;font-weight:600;cursor:pointer}

@@ -15,6 +15,7 @@ import { DURABLE_FILE_ID_PATTERN } from '../shared/filesReferences';
 import { sanitizeTabTitle } from '../shared/TabStripPopup';
 
 import { CHAT_VIEW_NATIVE_BACKGROUND, STARTUP_BACKGROUND } from '@pkg/config/theme';
+import { FilesPreviewFrameNavigationGuard } from '@pkg/main/FilesPreviewFrameNavigationGuard';
 import { AppStartupTelemetry } from '@pkg/main/startup/AppStartupTelemetry';
 import { TabOpenTelemetry, type TabRevealReason } from '@pkg/main/TabOpenTelemetry';
 import type { WorkspaceTabRequest } from '@pkg/shared/workspaceTabRequest';
@@ -77,6 +78,7 @@ export class InternalTabViewManager {
   private readonly surfaceRefresher: ChatViewSurfaceRefresher;
   private readonly onScreenProbe: ChatViewOnScreenProbe;
   private readonly tabViewLayoutLog: TabViewLayoutDebugLog;
+  private readonly previewFrameNavigationGuard = new FilesPreviewFrameNavigationGuard();
 
   static getInstance(): InternalTabViewManager {
     this.instance ??= new InternalTabViewManager();
@@ -135,6 +137,7 @@ export class InternalTabViewManager {
     tab.activityForwarded = false;
     this.tabOpenTelemetry.mark(tabId, 'viewCreated');
     view.setVisible(tab.visible);
+    this.previewFrameNavigationGuard.attach(view.webContents);
     // Only a new top-level document resets load state. did-start-loading also fires for
     // iframes (HTML messages, artifacts), and did-finish-load never follows those.
     view.webContents.on('did-start-navigation', (_event: unknown, _url: string, isInPlace: boolean, isMainFrame: boolean) => {
