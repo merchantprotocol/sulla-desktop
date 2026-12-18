@@ -1495,12 +1495,6 @@
       },
       "reason": "pre-existing procedural module; convert to a Service/Repository class"
     },
-    "pkg/sulla-desktop/main/cloud/memorySyncV1/index.ts": {
-      "rules": {
-        "raw-sql": 17
-      },
-      "reason": "pre-existing raw SQL outside a repository; move into app/Repositories"
-    },
     "pkg/sulla-desktop/main/cloud/relay/DesktopRelayRuntimePorts.ts": {
       "rules": {
         "raw-sql": 2
