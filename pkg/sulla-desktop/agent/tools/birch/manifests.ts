@@ -82,6 +82,16 @@ export class BirchToolManifestFactory {
             description: 'Plain JSON object of arguments for the Birch MCP tool. Defaults to {}.',
           },
           account_id: this.accountIdField,
+          timeout_ms: {
+            type:        'number',
+            optional:    true,
+            description: 'Optional request timeout in milliseconds (integer 1000-300000). Defaults to 120000 (120s).',
+          },
+          retry_on_rate_limit: {
+            type:        'boolean',
+            optional:    true,
+            description: 'Optional override for bounded 429/502/503/504 retry. Omit to auto-retry only tools annotated readOnlyHint or non-destructive idempotentHint; set true to opt in or false to disable.',
+          },
         },
         operation:   'execute',
         loader:      () => import('./BirchCallWorker'),

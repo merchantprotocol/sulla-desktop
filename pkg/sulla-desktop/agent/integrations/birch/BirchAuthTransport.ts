@@ -17,6 +17,7 @@ import {
   BirchUpstreamError,
   BirchValidationError,
 } from './BirchErrorSanitizer';
+import { BirchRetryPolicy } from './BirchRetryPolicy';
 import { BirchSessionStore } from './BirchSessionStore';
 import { BirchSseParser } from './BirchSseParser';
 
@@ -36,6 +37,8 @@ export interface BirchOAuthRefreshPort {
 export interface BirchAuthTransportOptions {
   timeoutMs?: number;
   sseParser?: BirchSseParser;
+  retryPolicy?: BirchRetryPolicy;
+  now?: () => number;
 }
 
 export interface BirchTransportRequest {
@@ -47,23 +50,30 @@ export interface BirchTransportRequest {
   signal?: AbortSignal;
   /** Optional explicit URL; strictly validated to equal https://mcp.bir.ch/mcp. */
   url?: string;
+  /** Optional per-request timeout in milliseconds overriding the transport default. */
+  timeoutMs?: number;
+  /** Opt-in flag enabling bounded 429/502/503/504 retries via BirchRetryPolicy. */
+  retryable?: boolean;
 }
 
 /**
  * Vault-Broker-authenticated Streamable HTTP transport for Birch MCP (`https://mcp.bir.ch/mcp`).
  * Injects the Vault `access_token` as `Authorization: Bearer`, performs proactive token freshness
  * checks plus a single concurrency-serialized 401 refresh retry, normalizes stateless GET 404 -> 405,
- * enforces bounded request timeouts, and never retries mutating POST failures on 429/5xx/network errors.
+ * enforces a shared per-request deadline across retries, performs bounded transient 429/502/503/504
+ * retries ONLY when `retryable: true`, and never blindly retries mutating POST failures.
  */
 export class BirchAuthTransport {
   static readonly INTEGRATION_ID = 'birch';
   static readonly OPERATION_NAME = 'birch.mcp';
   static readonly BIRCH_MCP_URL = 'https://mcp.bir.ch/mcp';
   static readonly BIRCH_MCP_HOST = 'mcp.bir.ch';
-  static readonly DEFAULT_TIMEOUT_MS = 45_000;
+  static readonly DEFAULT_TIMEOUT_MS = 120_000;
 
   private readonly timeoutMs: number;
   private readonly sseParser: BirchSseParser;
+  private readonly retryPolicy: BirchRetryPolicy;
+  private readonly now: () => number;
 
   constructor(
     private readonly brokerPort?: BirchBrokerPort,
@@ -76,6 +86,8 @@ export class BirchAuthTransport {
       ? Math.floor(options.timeoutMs)
       : BirchAuthTransport.DEFAULT_TIMEOUT_MS;
     this.sseParser = options.sseParser ?? new BirchSseParser(this.sanitizer);
+    this.now = options.now ?? (() => Date.now());
+    this.retryPolicy = options.retryPolicy ?? new BirchRetryPolicy({ now: this.now });
   }
 
   getTimeoutMs(): number {
@@ -91,68 +103,143 @@ export class BirchAuthTransport {
     const targetUrl = this.assertPinnedUrl(input.url ?? BirchAuthTransport.BIRCH_MCP_URL);
     this.assertCredentialScope(input.ctx, accountId);
 
-    // 1. Proactive OAuth token freshness check before dispatch.
+    const effectiveTimeoutMs =
+      typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
+        ? Math.floor(input.timeoutMs)
+        : this.timeoutMs;
+    const deadlineAt = this.now() + effectiveTimeoutMs;
+
+    if (input.signal?.aborted) {
+      throw this.createCallerAbortError(input.signal, accountId, 'Birch MCP request was aborted.');
+    }
+
+    // 1. Proactive OAuth token freshness check before dispatch (within shared deadline).
     await this.ensureTokenFresh(accountId);
+
+    if (input.signal?.aborted) {
+      throw this.createCallerAbortError(input.signal, accountId, 'Birch MCP request was aborted.');
+    }
 
     const method = input.method.toUpperCase() as BirchTransportRequest['method'];
     const headers = this.buildHeaders(method, input.headers, input.body !== undefined);
 
-    // 2. Capture refresh epoch before first attempt so concurrent 401s coalesce onto ONE rotation.
-    const epochBeforeCall = this.sessionStore.getRefreshEpoch(accountId);
-    let response = await this.dispatchOnce(accountId, input.ctx, targetUrl, method, headers, input.body, input.signal);
+    // 2. Unified send-scoped loop bounding auth refreshes (max 1) and transient retries (policy-bounded).
+    let hasRefreshedAuth = false;
+    let transientRetryCount = 0;
 
-    // 3. Reactive single 401 refresh retry (strictly bounded: max 1 retry).
-    if (response.status === 401) {
-      await this.sseParser.cancelBody(response);
+    while (true) {
+      if (input.signal?.aborted) {
+        throw this.createCallerAbortError(input.signal, accountId, 'Birch MCP request was aborted.');
+      }
 
-      const refreshed = await this.runSerializedRefresh(accountId, epochBeforeCall);
-      if (!refreshed) {
-        throw new BirchAuthError(
-          'reconnect_required',
-          `Birch authentication expired for account "${ accountId }" and token refresh failed. Reconnect Birch in Integrations -> Paid Ads -> Birch.`,
-          {
-            status:            401,
-            reconnectRequired: true,
-            details:           { account_id: accountId },
-          },
+      const remainingMs = deadlineAt - this.now();
+      if (remainingMs <= 0) {
+        throw new BirchUpstreamError(
+          'request_timeout',
+          `Birch MCP request timed out after ${ effectiveTimeoutMs }ms.`,
+          { status: 504, details: { account_id: accountId } },
         );
       }
 
-      response = await this.dispatchOnce(accountId, input.ctx, targetUrl, method, headers, input.body, input.signal);
+      const epochBeforeCall = this.sessionStore.getRefreshEpoch(accountId);
+      const response = await this.dispatchOnce(
+        accountId,
+        input.ctx,
+        targetUrl,
+        method,
+        headers,
+        input.body,
+        input.signal,
+        remainingMs,
+        effectiveTimeoutMs,
+      );
+
+      // 3. Reactive single 401 refresh retry (strictly max 1 per send()).
       if (response.status === 401) {
         await this.sseParser.cancelBody(response);
-        throw new BirchAuthError(
-          'reconnect_required',
-          `Birch rejected credentials for account "${ accountId }" after token refresh. Reconnect Birch in Integrations -> Paid Ads -> Birch.`,
-          {
-            status:            401,
-            reconnectRequired: true,
-            details:           { account_id: accountId },
-          },
-        );
+
+        if (hasRefreshedAuth) {
+          throw new BirchAuthError(
+            'reconnect_required',
+            `Birch rejected credentials for account "${ accountId }" after token refresh. Reconnect Birch in Integrations -> Paid Ads -> Birch.`,
+            {
+              status:            401,
+              reconnectRequired: true,
+              details:           { account_id: accountId },
+            },
+          );
+        }
+
+        hasRefreshedAuth = true;
+        const refreshed = await this.runSerializedRefresh(accountId, epochBeforeCall);
+        if (!refreshed) {
+          throw new BirchAuthError(
+            'reconnect_required',
+            `Birch authentication expired for account "${ accountId }" and token refresh failed. Reconnect Birch in Integrations -> Paid Ads -> Birch.`,
+            {
+              status:            401,
+              reconnectRequired: true,
+              details:           { account_id: accountId },
+            },
+          );
+        }
+
+        continue;
       }
-    }
 
-    // 4. Normalize stateless GET 404 -> synthetic 405 Method Not Allowed (cancelling 404 body first).
-    if (method === 'GET' && response.status === 404) {
-      await this.sseParser.cancelBody(response);
-      return new Response(null, {
-        status:     405,
-        statusText: 'Method Not Allowed',
+      // 4. Normalize stateless GET 404 -> synthetic 405 Method Not Allowed (cancelling 404 body first).
+      if (method === 'GET' && response.status === 404) {
+        await this.sseParser.cancelBody(response);
+        return new Response(null, {
+          status:     405,
+          statusText: 'Method Not Allowed',
+        });
+      }
+
+      // 5. Return 2xx, 405, and POST 404/410 (for BirchMcpClient single expired-session recovery).
+      if (
+        (response.status >= 200 && response.status < 300) ||
+        response.status === 405 ||
+        (method === 'POST' && (response.status === 404 || response.status === 410))
+      ) {
+        return response;
+      }
+
+      // 6. Evaluate bounded transient retry BEFORE touching the response body so non-retried
+      // errors preserve the full sanitized upstream response snippet.
+      const decision = this.retryPolicy.decide({
+        retryable:        input.retryable === true,
+        status:           response.status,
+        attempt:          transientRetryCount,
+        retryAfterHeader: response.headers.get('retry-after'),
+        remainingMs:      deadlineAt - this.now(),
       });
-    }
 
-    // 5. Return 2xx, 405, and POST 404/410 (for BirchMcpClient single expired-session recovery).
-    if (
-      (response.status >= 200 && response.status < 300) ||
-      response.status === 405 ||
-      (method === 'POST' && (response.status === 404 || response.status === 410))
-    ) {
-      return response;
-    }
+      if (decision.shouldRetry) {
+        await this.sseParser.cancelBody(response);
+        transientRetryCount += 1;
+        try {
+          await this.retryPolicy.wait(decision.delayMs, input.signal);
+        } catch {
+          if (input.signal?.aborted) {
+            throw this.createCallerAbortError(
+              input.signal,
+              accountId,
+              'Birch MCP request was aborted during retry backoff.',
+            );
+          }
+          throw new BirchUpstreamError(
+            'request_aborted',
+            'Birch MCP request was aborted during retry backoff.',
+            { status: 499, details: { account_id: accountId } },
+          );
+        }
+        continue;
+      }
 
-    // 6. Surface sanitized upstream errors (never blindly retrying mutating POSTs on 429/5xx).
-    throw await this.buildUpstreamHttpError(response, accountId);
+      // 7. Surface sanitized upstream errors (never blindly retrying mutating POSTs on 429/5xx).
+      throw await this.buildUpstreamHttpError(response, accountId);
+    }
   }
 
   private assertPinnedUrl(rawUrl: string): string {
@@ -273,7 +360,9 @@ export class BirchAuthTransport {
     method: BirchTransportRequest['method'],
     headers: Record<string, string>,
     body: unknown,
-    callerSignal?: AbortSignal,
+    callerSignal: AbortSignal | undefined,
+    remainingMs: number,
+    effectiveTimeoutMs: number,
   ): Promise<Response> {
     if (callerSignal?.aborted) {
       throw this.createCallerAbortError(callerSignal, accountId, 'Birch MCP request was aborted before dispatch.');
@@ -291,10 +380,10 @@ export class BirchAuthTransport {
       timedOut = true;
       controller.abort(new BirchUpstreamError(
         'request_timeout',
-        `Birch MCP request timed out after ${ this.timeoutMs }ms.`,
-        { status: 504 },
+        `Birch MCP request timed out after ${ effectiveTimeoutMs }ms.`,
+        { status: 504, details: { account_id: accountId } },
       ));
-    }, this.timeoutMs);
+    }, remainingMs);
     if (typeof (timer as ReturnType<typeof setTimeout> & { unref?: () => void }).unref === 'function') {
       (timer as ReturnType<typeof setTimeout> & { unref?: () => void }).unref!();
     }
@@ -313,7 +402,7 @@ export class BirchAuthTransport {
       });
       return await broker.executeStream(brokerRequest, controller.signal);
     } catch (error) {
-      throw this.mapDispatchError(error, accountId, timedOut, callerSignal);
+      throw this.mapDispatchError(error, accountId, timedOut, effectiveTimeoutMs, callerSignal);
     } finally {
       clearTimeout(timer);
       callerSignal?.removeEventListener('abort', onCallerAbort);
@@ -324,6 +413,7 @@ export class BirchAuthTransport {
     error: unknown,
     accountId: string,
     timedOut: boolean,
+    effectiveTimeoutMs: number,
     callerSignal?: AbortSignal,
   ): BirchError {
     if (error instanceof BirchError) {
@@ -333,7 +423,7 @@ export class BirchAuthTransport {
     if (timedOut) {
       return new BirchUpstreamError(
         'request_timeout',
-        `Birch MCP request timed out after ${ this.timeoutMs }ms.`,
+        `Birch MCP request timed out after ${ effectiveTimeoutMs }ms.`,
         { status: 504, details: { account_id: accountId } },
       );
     }
