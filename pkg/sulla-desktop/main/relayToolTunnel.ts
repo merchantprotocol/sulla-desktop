@@ -10,113 +10,37 @@ import { GraphRegistry } from '@pkg/agent/services/GraphRegistry';
 import { toolRegistry } from '@pkg/agent/tools';
 import { ToolSessionChatTransport } from '@pkg/agent/tools/ToolSessionChatTransport';
 import { ToolInputValidationError } from '@pkg/agent/tools/base';
-import type { ToolExecutionContext } from '@pkg/agent/tools/executionContext';
-import type { TwilioWorker } from '@pkg/agent/tools/twilio/TwilioWorker';
 import { getChatCompletionsServer } from '@pkg/main/chatCompletionsServer';
 import { getDesktopDeviceId } from '@pkg/main/deviceIdentity';
 import type { ToolSession } from '@pkg/main/mcpToolSessions';
+import { RelayTwilioExecutionGuard, type RelayedToolExecutionContext } from '@pkg/main/RelayTwilioExecutionGuard';
 import { getCurrentUserId } from '@pkg/main/sullaCloudAuth';
-import type { RelayToolExecutionContext, RelayToolResult } from '@pkg/runtime/relayProtocol';
-import { RelayToolTunnel } from '@pkg/runtime/relayTunnelClient';
+import type { RelayToolResult } from '@pkg/runtime/relayProtocol';
+import { RelayToolTunnel, type RelayToolExecuteContext } from '@pkg/runtime/relayTunnelClient';
 import { loopbackOrigin } from '@pkg/utils/instance';
 import Logging from '@pkg/utils/logging';
 import { usesContainerVaultAuthority, configuredVaultBrokerProvider } from '@pkg/vault-broker';
 
-type RelayedToolExecutionContext = RelayToolExecutionContext & {
-  on_server?:               boolean;
-  task_index?:              number;
-  tool_session_generation?: string;
-  tool_session_id?:         string;
-};
-
-interface BoundRelayedTwilioCall {
-  readonly state:   ToolSession['state'] | undefined;
-  readonly cleanup: () => void;
-}
-
-/** Enforces TwilioToolSessionResolver verification for remote relayed and local tunneled Twilio tool calls. */
-class RelayTwilioExecutionGuard {
-  async bindForwarded(
-    tool: unknown,
-    resolvedName: string,
-    ctx: RelayedToolExecutionContext,
-    signal: AbortSignal,
-  ): Promise<BoundRelayedTwilioCall> {
-    const [{ TWILIO_CONTAINER_DENIAL, TwilioToolSessionResolver }, { getMCPServerHost }, { AgentAwarenessPolicy }] =
-      await Promise.all([
-        import('@pkg/main/TwilioToolSessionResolver'),
-        import('@pkg/main/MCPServerHost'),
-        import('@pkg/agent/services/AgentAwarenessPolicy'),
-      ]);
-
-    const twilioWorker = tool as TwilioWorker;
-    if (typeof twilioWorker?.bindTwilioCaller !== 'function') {
-      throw new Error(`${ TWILIO_CONTAINER_DENIAL }: Twilio executor cannot verify its caller.`);
-    }
-
-    const isRemote = ctx?.on_server === true;
-    const localSessionId = this.extractLocalSessionId(ctx);
-    if (!isRemote && !localSessionId) {
-      throw new Error(`${ TWILIO_CONTAINER_DENIAL }: local relayed Twilio calls require a verified Desktop container tool session.`);
-    }
-
-    const callController = new AbortController();
-    const onParentAbort = () => callController.abort();
-    if (signal.aborted) {
-      callController.abort();
-    } else {
-      signal.addEventListener('abort', onParentAbort, { once: true });
-    }
-    const cleanup = () => {
-      signal.removeEventListener('abort', onParentAbort);
-      callController.abort();
-    };
-
-    try {
-      const resolver = new TwilioToolSessionResolver(
-        getMCPServerHost(),
-        configuredVaultBrokerProvider,
-        () => this.readApiToken(),
-        new AgentAwarenessPolicy(),
-      );
-      const state = await resolver.bindForwarded(
-        twilioWorker,
-        resolvedName,
-        isRemote ? undefined : localSessionId,
-        ctx as ToolExecutionContext,
-        callController.signal,
-      );
-      return { state, cleanup };
-    } catch (error) {
-      cleanup();
-      throw error;
-    }
-  }
-
-  private extractLocalSessionId(ctx: RelayedToolExecutionContext | undefined): string | undefined {
-    const raw = ctx?.tool_session_id;
-    if (typeof raw !== 'string') return undefined;
-    const trimmed = raw.trim();
-    return trimmed.length > 0 && trimmed === raw ? raw : undefined;
-  }
-
-  private readApiToken(): string | null {
-    try {
-      return getChatCompletionsServer().getApiToken();
-    } catch {
-      return null;
-    }
-  }
-}
-
 const console = Logging.background;
+
+function stripSmuggledToolSessionId(ctx: RelayedToolExecutionContext): RelayedToolExecutionContext {
+  if (!ctx || typeof ctx !== 'object' || !('tool_session_id' in ctx)) {
+    return ctx;
+  }
+  const sanitized = { ...(ctx as Record<string, unknown>) };
+  delete sanitized.tool_session_id;
+  return sanitized as RelayedToolExecutionContext;
+}
+
 export async function executeThroughRegistry(
   ctx: RelayedToolExecutionContext,
   category: string,
   toolName: string,
   args: unknown,
   signal: AbortSignal,
+  context?: RelayToolExecuteContext,
 ): Promise<RelayToolResult> {
+  const sanitizedCtx = stripSmuggledToolSessionId(ctx);
   // Relay requests carry an explicit category capability. Resolve within that
   // category only so a same-named tool in another category can never execute.
   const resolvedName = toolRegistry.resolveRegisteredName(category, toolName);
@@ -126,21 +50,24 @@ export async function executeThroughRegistry(
   // Tool instances carry mutable state, approval signals, and verified caller
   // identity. A cached singleton lets concurrent calls overwrite each other.
   const tool = await toolRegistry.createTool(resolvedName);
-  const registered = ctx.thread_id ? GraphRegistry.get(ctx.thread_id)?.state : undefined;
-  new ToolSessionChatTransport().attachToVerifiedThread(tool, ctx.thread_id, registered);
+  if (context?.humanWaitScope) {
+    tool.humanWaitScope = context.humanWaitScope;
+  }
+  const registered = sanitizedCtx.thread_id ? GraphRegistry.get(sanitizedCtx.thread_id)?.state : undefined;
+  new ToolSessionChatTransport().attachToVerifiedThread(tool, sanitizedCtx.thread_id, registered);
   const executionTarget = toolRegistry.getExecutionTarget(resolvedName);
   const wsChannel = typeof registered?.metadata?.wsChannel === 'string' && registered.metadata.wsChannel.trim()
     ? registered.metadata.wsChannel.trim()
     : undefined;
   const isolatedState = {
     ...(registered ?? {}),
-    toolExecutionContext: ctx,
+    toolExecutionContext: sanitizedCtx,
     metadata:             {
       ...(registered?.metadata ?? {}),
-      threadId:             ctx.thread_id ?? registered?.metadata?.threadId ?? '',
-      conversationId:       ctx.thread_id ?? registered?.metadata?.conversationId ?? '',
+      threadId:             sanitizedCtx.thread_id ?? registered?.metadata?.threadId ?? '',
+      conversationId:       sanitizedCtx.thread_id ?? registered?.metadata?.conversationId ?? '',
       ...(wsChannel ? { wsChannel } : {}),
-      toolExecutionContext: ctx,
+      toolExecutionContext: sanitizedCtx,
       options:              {
         ...(registered?.metadata?.options ?? {}),
         abort: { signal },
@@ -151,7 +78,14 @@ export async function executeThroughRegistry(
   let verifiedTwilioState: ToolSession['state'] | undefined;
   if (category === 'twilio') {
     try {
-      const bound = await new RelayTwilioExecutionGuard().bindForwarded(tool, resolvedName, ctx, signal);
+      const localToolSession = sanitizedCtx.on_server === true ? undefined : context?.localToolSession;
+      const bound = await new RelayTwilioExecutionGuard().bindForwarded(
+        tool,
+        resolvedName,
+        sanitizedCtx,
+        signal,
+        localToolSession,
+      );
       verifiedTwilioState = bound.state;
       twilioCleanup = bound.cleanup;
     } catch (error) {
@@ -159,32 +93,51 @@ export async function executeThroughRegistry(
       const code = message.startsWith('twilio_container_isolation_unavailable:')
         ? 'twilio_container_isolation_unavailable'
         : 'twilio_authorization_failed';
-      return { success: false, error: { code, message } };
+      return { success: false, error: { code, message, details: { httpStatus: 403 } } };
     }
   } else {
     tool.approvalSignal = signal;
-    tool.executionContext = ctx;
+    tool.executionContext = sanitizedCtx;
   }
   try {
-    const containerRuntime = containerRuntimeForForwardedExecution(ctx, executionTarget);
+    const containerRuntime = containerRuntimeForForwardedExecution(sanitizedCtx, executionTarget);
     const state = category === 'twilio'
       ? (verifiedTwilioState ?? isolatedState)
       : (containerRuntime ? isolatedState : (registered ?? isolatedState));
     const result = containerRuntime
       ? await withAgentContainerRuntime(containerRuntime, () => tool.invoke(args, state))
       : await tool.invoke(args, state);
-    return result.success
-      ? { success: true, result: result.result }
-      : {
-        success: false,
-        error:   {
-          code:    result.errorCode ?? 'desktop_tool_failed',
-          message: result.error ?? (typeof result.result === 'string' ? result.result : 'Desktop tool failed'),
-        },
-      };
+    if (result.success) {
+      return { success: true, result: result.result };
+    }
+    const failure = result as typeof result & { status?: unknown; retryAfter?: unknown };
+    const httpStatus = typeof failure.status === 'number' && Number.isInteger(failure.status) && failure.status >= 400 && failure.status <= 599
+      ? failure.status
+      : undefined;
+    const retryAfter = typeof failure.retryAfter === 'string' && /^\d{1,15}$/.test(failure.retryAfter)
+      && Number.isSafeInteger(Number(failure.retryAfter)) && Number(failure.retryAfter) > 0
+      ? String(Number(failure.retryAfter))
+      : undefined;
+    const details = (httpStatus !== undefined || retryAfter !== undefined)
+      ? {
+        ...(httpStatus !== undefined ? { httpStatus } : {}),
+        ...(retryAfter !== undefined ? { retryAfter } : {}),
+      }
+      : undefined;
+    const defaultCode = category === 'twilio'
+      ? (httpStatus === 429 ? 'twilio_rate_limited' : 'twilio_request_failed')
+      : 'desktop_tool_failed';
+    return {
+      success: false,
+      error:   {
+        code:    result.errorCode ?? defaultCode,
+        message: result.error ?? (typeof result.result === 'string' ? result.result : 'Desktop tool failed'),
+        ...(details ? { details } : {}),
+      },
+    };
   } catch (error) {
     if (error instanceof ToolInputValidationError) {
-      return { success: false, error: { code: 'invalid_tool_input', message: error.message } };
+      return { success: false, error: { code: 'invalid_tool_input', message: error.message, details: { httpStatus: 400 } } };
     }
     throw error;
   } finally {
@@ -209,12 +162,13 @@ export function startRelayToolTunnel(): RelayToolTunnel | null {
     deviceToken,
     deviceId:      getDesktopDeviceId,
     currentUserId: getRelayUserId,
-    execute:       (ctx, category, toolName, args, signal) => executeThroughRegistry(
+    execute:       (ctx, category, toolName, args, signal, context) => executeThroughRegistry(
       { ...ctx, on_server: true },
       category,
       toolName,
       args,
       signal,
+      { localToolSession: undefined, humanWaitScope: context?.humanWaitScope },
     ),
     operationTypes: (_category, name) => {
       const registered = toolRegistry.resolveRegisteredName(_category, name);
@@ -256,12 +210,16 @@ export async function startLocalToolTunnel(): Promise<RelayToolTunnel> {
     }, secret, { algorithm: 'HS256', expiresIn: '15m' }),
     deviceId: () => Promise.resolve(deviceId),
     currentUserId: () => Promise.resolve(userId),
-    execute: (ctx, category, toolName, args, signal) => executeThroughRegistry(
+    execute: (ctx, category, toolName, args, signal, context) => executeThroughRegistry(
       { ...ctx, on_server: false },
       category,
       toolName,
       args,
       signal,
+      {
+        ...(context?.localToolSession !== undefined ? { localToolSession: context.localToolSession } : {}),
+        ...(context?.humanWaitScope ? { humanWaitScope: context.humanWaitScope } : {}),
+      },
     ),
     operationTypes: (category, name) => {
       const registered = toolRegistry.resolveRegisteredName(category, name);

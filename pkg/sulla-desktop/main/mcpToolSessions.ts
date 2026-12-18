@@ -29,6 +29,17 @@ export const DEFAULT_SESSION_TTL_MS = 10 * 60 * 1000;
  */
 export type ClerkSessionAuthority = 'ordinary' | 'local';
 
+export interface ToolSessionBindingMatch {
+  sub:         string;
+  org_id?:     string;
+  agent_id?:   string;
+  pod_id?:     string;
+  job_id?:     string;
+  thread_id?:  string;
+  task_index?: number;
+  device_id?:  string;
+}
+
 export interface ToolSession {
   /** Never projected into tokens, graph metadata, or caller-supplied execution contexts. */
   clerk:             ClerkSessionAuthority;
@@ -125,6 +136,47 @@ export class ToolSessionRegistry {
     session.lastUsedAt = now;
     session.expiresAt = now + session.ttlMs;
     return true;
+  }
+
+  /**
+   * Extend a live, ordinary container session's TTL and capability expiry in place
+   * without rotating `jti` / `clerkGeneration` or firing invalidation listeners.
+   * Fails closed unless the session is live, ordinary, pinned to the exact graph state,
+   * and matches every live container binding claim.
+   */
+  extendTtl(
+    id: string,
+    expectedState: BaseThreadState,
+    ttlMs: number,
+    expectedBinding: ToolSessionBindingMatch,
+  ): ToolSession | null {
+    if (!id || !Number.isFinite(ttlMs) || ttlMs <= 0 || !expectedBinding) return null;
+    const now = Date.now();
+    const session = this.peek(id, now);
+    if (!session) return null;
+    if (session.state !== expectedState || session.clerk !== 'ordinary') return null;
+    const ctx = session.executionContext;
+    if (!ctx || !ctx.jti || !Number.isFinite(ctx.exp) || ctx.exp * 1_000 <= now) return null;
+    if (
+      ctx.sub !== expectedBinding.sub
+      || ctx.org_id !== expectedBinding.org_id
+      || ctx.agent_id !== expectedBinding.agent_id
+      || ctx.pod_id !== expectedBinding.pod_id
+      || ctx.job_id !== expectedBinding.job_id
+      || ctx.thread_id !== expectedBinding.thread_id
+      || ctx.task_index !== expectedBinding.task_index
+      || ctx.device_id !== expectedBinding.device_id
+    ) {
+      return null;
+    }
+    session.lastUsedAt = now;
+    session.ttlMs = Math.max(session.ttlMs, ttlMs);
+    session.expiresAt = Math.max(session.expiresAt, now + ttlMs);
+    session.executionContext = {
+      ...ctx,
+      exp: Math.max(ctx.exp, Math.ceil((now + ttlMs) / 1000)),
+    };
+    return session;
   }
 
   /** Maintenance lookup must not keep an idle provider session alive. */

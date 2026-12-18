@@ -155,7 +155,7 @@ export class AgentContainerChannelTagStream implements ContainerReplyTextRouter 
  * job fails and can be retried) before Postgres, the vault or Files.
  */
 const AGENT_OOM_SCORE_ADJ = 500;
-const LEASE_MS = 15 * 60_000;
+const LEASE_MS = 20 * 60_000;
 const liveAgentContainerNames = new Set<string>();
 
 /**
@@ -2091,7 +2091,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       },
     });
     renewTimer = setInterval(() => {
-      issuer.renew(toolSession!.id, () => getMCPServerHost().rebindSession(toolSession!.id, run.state, LEASE_MS, binding))
+      issuer.renew(toolSession!.id, () => getMCPServerHost().extendLauncherSession(toolSession!.id, run.state, LEASE_MS, binding))
         .catch(() => { if (!closePromise) abortGraph('capability renewal failed'); });
     }, RENEW_MS);
     renewTimer.unref();
