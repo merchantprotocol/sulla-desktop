@@ -17,8 +17,13 @@
  */
 
 import { isCliManagedLoop } from '../languagemodels/BaseLanguageModel';
+import type { FilesCallerContext } from '../files/containerClient';
 import { MEMORY_CHAR_BUDGET, measureInjectedMemoryBlocks } from '../memory/MemoryBudget';
-import { FilesMemoryIndexService, type FilesMemoryIndexPort } from '../memory/FilesMemoryIndexService';
+import {
+  FilesMemoryIndexService,
+  type FilesMemoryIndexPort,
+  type FilesMemoryIndexReadOptions,
+} from '../memory/FilesMemoryIndexService';
 import type { MultiDomainObservationRecallResult } from '../memory/multiDomainRecall/MultiDomainObservationRecall';
 import { GraphRegistry, type DigestibleToolResult } from '../services/GraphRegistry';
 import { resolveAgentIdentity } from '../utils/agentIdentity';
@@ -153,6 +158,50 @@ const estimateTokensFromChars = (chars: number) => Math.ceil(Math.max(0, chars) 
 // ============================================================================
 // MIDDLEWARE
 // ============================================================================
+
+/**
+ * Builds clean, trimmed `FilesCallerContext` + abort signal options for
+ * `FilesMemoryIndexService` from thread metadata.
+ */
+class FilesMemoryIndexRequestBuilder {
+  build(state: BaseThreadState): FilesMemoryIndexReadOptions {
+    const meta = state.metadata as Record<string, unknown>;
+    const callerContext: FilesCallerContext = {};
+
+    const threadId = this.trimmedString(meta.threadId) ?? this.trimmedString(meta.conversationId);
+    if (threadId) callerContext.thread_id = threadId;
+
+    const agentId = this.trimmedString(meta.agentId) ?? this.trimmedString(resolveAgentIdentity(state.metadata));
+    if (agentId) callerContext.agent_id = agentId;
+
+    const jobId = this.trimmedString(meta.jobId);
+    if (jobId) callerContext.job_id = jobId;
+
+    return {
+      callerContext,
+      signal: this.resolveAbortSignal(meta),
+    };
+  }
+
+  isSupportSession(state: BaseThreadState): boolean {
+    const supportSessionId = (state.metadata as Record<string, unknown>).supportSessionId;
+    return typeof supportSessionId === 'string'
+      ? supportSessionId.trim().length > 0
+      : Boolean(supportSessionId);
+  }
+
+  private resolveAbortSignal(meta: Record<string, unknown>): AbortSignal | undefined {
+    const options = meta.options as { abort?: { signal?: AbortSignal; aborted?: boolean } } | undefined;
+    const abort = options?.abort;
+    return abort?.signal ?? (typeof abort?.aborted === 'boolean' ? (abort as unknown as AbortSignal) : undefined);
+  }
+
+  private trimmedString(value: unknown): string | undefined {
+    if (typeof value !== 'string') return undefined;
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+}
 
 export interface SubconsciousMiddlewareOptions {
   /** Whether memory and skill recall run (false for planning agents). */
@@ -420,24 +469,31 @@ export async function runSubconsciousMiddleware(
     awaitedTasks.push(timed('multi-domain-memory', 'Recalling multi-domain memory', multiDomainTask));
 
     // Read Files-backed Memory/MEMORY.md index in parallel without progress() chatter.
-    launched.push('file-memory-index');
+    // Remote support sessions never inject <file_memory_index> (filtered in BaseNode), so skip the read.
     recallMeta.fileMemoryIndexContext = '';
-    const filesMemoryIndex = options.filesMemoryIndex ?? new FilesMemoryIndexService();
-    const indexTask: Promise<void> = (async(): Promise<void> => {
-      const indexStartedAt = Date.now();
-      try {
-        const indexContent = await filesMemoryIndex.readIndex();
-        if (typeof indexContent === 'string' && indexContent.trim()) {
-          recallMeta.fileMemoryIndexContext = indexContent;
+    const indexRequestBuilder = new FilesMemoryIndexRequestBuilder();
+    if (indexRequestBuilder.isSupportSession(state)) {
+      skipped.push('file-memory-index');
+    } else {
+      launched.push('file-memory-index');
+      const filesMemoryIndex = options.filesMemoryIndex ?? new FilesMemoryIndexService();
+      const indexReadOptions = indexRequestBuilder.build(state);
+      const indexTask: Promise<void> = (async(): Promise<void> => {
+        const indexStartedAt = Date.now();
+        try {
+          const indexContent = await filesMemoryIndex.readIndex(indexReadOptions);
+          if (typeof indexContent === 'string' && indexContent.trim()) {
+            recallMeta.fileMemoryIndexContext = indexContent;
+          }
+        } catch (error) {
+          console.warn('[SubconsciousMiddleware] file memory index read failed:', error instanceof Error ? error.message : String(error));
+        } finally {
+          timings['file-memory-index'] = Date.now() - indexStartedAt;
+          perf.log(`[SubconsciousTaskTiming] threadId=${ meta.threadId } task=file-memory-index durationMs=${ timings['file-memory-index'] }`);
         }
-      } catch (error) {
-        console.warn('[SubconsciousMiddleware] file memory index read failed:', error instanceof Error ? error.message : String(error));
-      } finally {
-        timings['file-memory-index'] = Date.now() - indexStartedAt;
-        perf.log(`[SubconsciousTaskTiming] threadId=${ meta.threadId } task=file-memory-index durationMs=${ timings['file-memory-index'] }`);
-      }
-    })();
-    awaitedTasks.push(indexTask);
+      })();
+      awaitedTasks.push(indexTask);
+    }
   }
   // R10. Team recall — lead agents (non-empty can_call) get a Team directory
   // ranked by the current situation (plus the shared "Calling your team"
