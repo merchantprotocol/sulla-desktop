@@ -8,8 +8,11 @@ import { BookmarkTool } from './common';
 export class BookmarksAddWorker extends BookmarkTool {
   protected async _validatedCall(input: any) {
     const pinPatch = this.parsePinPatch(input);
-    const folder = await this.resolveDestination(input);
+    if (pinPatch.pinnedPosition !== undefined && pinPatch.pinned !== true) {
+      throw new Error('pinnedPosition requires pinned to be true.');
+    }
     const url = this.normalizeUrl(input.url);
+    const folder = await this.resolveDestination(input);
     const existing = (await this.service().list()).find(record =>
       record.kind === 'bookmark' &&
       (record.parent_id ?? null) === folder.id &&

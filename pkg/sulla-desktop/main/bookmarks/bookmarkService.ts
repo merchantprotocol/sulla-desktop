@@ -231,7 +231,12 @@ export const bookmarkService = {
 
     // Re-pointed to a different site — the old icon no longer applies.
     if (record.url && before.url) {
-      const beforeNormalized = normalizeBookmarkUrl(before.url);
+      let beforeNormalized = before.url;
+      try {
+        beforeNormalized = normalizeBookmarkUrl(before.url);
+      } catch {
+        beforeNormalized = before.url;
+      }
       if (beforeNormalized !== record.url) {
         const beforeIsPrompt = SullaPromptBookmarkLink.isPromptUrl(beforeNormalized);
         const afterIsPrompt = SullaPromptBookmarkLink.isPromptUrl(record.url);

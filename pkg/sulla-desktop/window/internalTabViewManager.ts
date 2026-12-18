@@ -507,24 +507,37 @@ export class InternalTabViewManager {
 
   private installPreviewContainment(webContents: Electron.WebContents): void {
     webContents.setWindowOpenHandler?.((details) => {
-      const sourceUrl = this.previewSourceUrlFromWindowOpen(details, webContents);
-      if (sourceUrl && !this.isSamePreviewOrigin(sourceUrl, details.url)) {
+      // Internal tab views run with nodeIntegration: true and webSecurity: false.
+      // Never spawn raw Electron child BrowserWindows — neither from preview iframes
+      // (whose external links route via NAVIGATION_BRIDGE -> onOpenExternal) nor
+      // from the host renderer itself (matching window/index.ts default deny policy).
+      if (this.previewSourceUrlFromWindowOpen(details, webContents)) {
         return { action: 'deny' };
       }
 
-      return { action: 'allow' };
+      return { action: 'deny' };
     });
 
     webContents.on('will-frame-navigate', (details) => {
       const frameUrl = typeof details.frame?.url === 'string' ? details.frame.url : '';
-      const rawInitiator = (details as { initiator?: { url?: unknown } | string }).initiator;
+      const rawInitiator = (details as { initiator?: { url?: unknown } | string | null }).initiator;
       const initiatorUrl = typeof rawInitiator === 'string'
         ? rawInitiator
         : (rawInitiator && typeof rawInitiator.url === 'string' ? rawInitiator.url : '');
       const previewOrigin = this.isPreviewUrl(frameUrl)
         ? frameUrl
         : (this.isPreviewUrl(initiatorUrl) ? initiatorUrl : '');
-      if (previewOrigin && !this.isSamePreviewOrigin(previewOrigin, details.url)) {
+      if (!previewOrigin) return;
+
+      const isHostInitiated = !details.isMainFrame && this.isTrustedHostUrl(initiatorUrl);
+      if (isHostInitiated) {
+        if (!this.isHostPreviewTransitionTarget(details.url)) {
+          details.preventDefault();
+        }
+        return;
+      }
+
+      if (!this.isSamePreviewOrigin(previewOrigin, details.url)) {
         details.preventDefault();
       }
     });
@@ -538,16 +551,29 @@ export class InternalTabViewManager {
     const referrerUrl = typeof details.referrer?.url === 'string' ? details.referrer.url : '';
     if (this.isPreviewUrl(referrerUrl)) return referrerUrl;
 
-    // Defend against noreferrer popups initiated from a mounted preview iframe.
-    if (!referrerUrl && !frameUrl) {
-      const target = typeof details.url === 'string' ? details.url : '';
-      if (!/^(?:app:|file:)/i.test(target)) {
-        const previewFrame = webContents.mainFrame?.framesInSubtree?.find(frame => this.isPreviewUrl(frame.url));
-        if (previewFrame) return previewFrame.url;
-      }
+    // Defend against noreferrer or opaque-frame popups initiated from a mounted
+    // preview iframe, regardless of target scheme (including app:/file:).
+    if (!this.isTrustedHostUrl(frameUrl)) {
+      const previewFrame = webContents.mainFrame?.framesInSubtree?.find(frame => this.isPreviewUrl(frame.url));
+      if (previewFrame) return previewFrame.url;
     }
 
     return null;
+  }
+
+  private isTrustedHostUrl(candidate: unknown): candidate is string {
+    return typeof candidate === 'string' && /^(?:app:|file:)/i.test(candidate);
+  }
+
+  private isHostPreviewTransitionTarget(candidate: unknown): boolean {
+    if (typeof candidate !== 'string') return false;
+    if (/^about:(?:srcdoc|blank)$/i.test(candidate)) return true;
+    try {
+      const target = new URL(candidate);
+      return target.protocol === 'sulla-files-preview:' && target.hostname.length > 0;
+    } catch {
+      return false;
+    }
   }
 
   private isPreviewUrl(candidate: unknown): candidate is string {

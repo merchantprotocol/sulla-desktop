@@ -35,7 +35,6 @@ export class StartPagePillResolver {
   private static readonly ALLOWED_WEB_PROTOCOLS: ReadonlySet<string> = new Set([
     'http:',
     'https:',
-    'file:',
   ]);
 
   static extractArtifactId(url: string): string {

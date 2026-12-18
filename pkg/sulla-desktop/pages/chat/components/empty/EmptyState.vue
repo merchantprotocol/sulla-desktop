@@ -293,7 +293,7 @@ h1 {
 
 @media (max-width: 600px) {
   .empty {
-    padding: 24px 16px 180px;
+    padding: 52px 16px 180px;
   }
 
   h1 {

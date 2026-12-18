@@ -64,6 +64,28 @@
     }
   }
 
+  class HostChromeGestureIsolator {
+    constructor({documentRef, shouldReset, onReset} = {}) {
+      this.document = documentRef || (typeof document !== 'undefined' ? document : null);
+      this.shouldReset = shouldReset;
+      this.onReset = onReset;
+      this.handleHostInput = () => {
+        if (!this.shouldReset?.()) return;
+        this.onReset?.();
+      };
+    }
+    attach() {
+      if (!this.document) return;
+      this.document.addEventListener('mouseup', this.handleHostInput, true);
+      this.document.addEventListener('keydown', this.handleHostInput, true);
+    }
+    detach() {
+      if (!this.document) return;
+      this.document.removeEventListener('mouseup', this.handleHostInput, true);
+      this.document.removeEventListener('keydown', this.handleHostInput, true);
+    }
+  }
+
   function scanTagEnd(source, start) {
     let quote = '';
     for (let i = start; i < source.length; i += 1) {
@@ -513,6 +535,12 @@
       if (e.data.kind === 'external' && typeof options.onOpenExternal === 'function' && typeof e.data.href === 'string' && /^https?:\/\//i.test(e.data.href)) options.onOpenExternal(e.data.href);
     };
     addEventListener('message', onFrameMessage);
+    const hostGestureIsolator = new HostChromeGestureIsolator({
+      documentRef: host.ownerDocument,
+      shouldReset: () => previewPolicy(editing, options.canRunScripts).run,
+      onReset: () => options.onPreviewBeforeLoad?.(),
+    });
+    hostGestureIsolator.attach();
     let canBackState = Boolean(options.canBack), canForwardState = Boolean(options.canForward);
     const setNavigationState = (canBack, canForward) => {
       canBackState = Boolean(canBack); canForwardState = Boolean(canForward);
@@ -2279,6 +2307,24 @@
         }
         render(src === savedSource && Boolean(options.previewUrl));
       },
+      syncPreview(nextSource, nextSavedSource, nextPreviewUrl) {
+        const nextSrc = String(nextSource ?? '');
+        const nextSaved = String(nextSavedSource ?? '');
+        const nextUrl = String(nextPreviewUrl ?? '');
+        const srcChanged = nextSrc !== src;
+        const savedChanged = nextSaved !== savedSource;
+        const urlChanged = nextUrl !== (options.previewUrl ?? '');
+        if (!srcChanged && !savedChanged && !urlChanged) return;
+        src = nextSrc;
+        savedSource = nextSaved;
+        options.previewUrl = nextUrl;
+        if (srcChanged) {
+          $('ta').value = src;
+          if (externalSourceEditor && fromSourceEditor(externalSourceEditor.getValue()) !== src) externalSourceEditor.setValue(src);
+          renderCode();
+        }
+        render(!urlChanged && src === savedSource && Boolean(options.previewUrl));
+      },
       setPreviewUrl(value) {
         const next = String(value ?? '');
         if (next === (options.previewUrl ?? '')) return;
@@ -2314,6 +2360,7 @@
       },
       destroy() {
         removeEventListener('message', onFrameMessage);
+        hostGestureIsolator.detach();
         rootEl.removeEventListener('keydown', onHistoryKey);
         externalSourceEditor?.destroy();
         host.innerHTML = '';
@@ -2336,7 +2383,8 @@
       FilePathPresenter,
       ClipboardService,
       FocusModeController,
-      PathCopyAction
+      PathCopyAction,
+      HostChromeGestureIsolator
     }
   };
 })(typeof globalThis !== 'undefined' ? globalThis : window);
