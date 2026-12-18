@@ -8,6 +8,7 @@
 
 import { agentToolManifests } from './agents/manifests';
 import { applescriptToolManifests } from './applescript/manifests';
+import { birchToolManifests } from './birch/manifests';
 import { bookmarkToolManifests } from './bookmarks/manifests';
 import { budgetToolManifests } from './budget/manifests';
 import { bridgeToolManifests } from './bridge/manifests';
@@ -54,6 +55,7 @@ import type { ToolManifest } from './registry';
 export const allToolManifests: ToolManifest[] = [
   ...agentToolManifests,
   ...applescriptToolManifests,
+  ...birchToolManifests,
   ...bookmarkToolManifests,
   ...budgetToolManifests,
   ...bridgeToolManifests,

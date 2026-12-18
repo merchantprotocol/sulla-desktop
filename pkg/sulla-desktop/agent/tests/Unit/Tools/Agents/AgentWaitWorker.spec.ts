@@ -2,11 +2,14 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { AgentWaitWorker } from '../../../../tools/agents/wait';
+import { toolDecisionPort, UnavailableToolDecisionPort, type ToolDecisionPort } from '../../../../tools/toolDecisionPort';
 
 const runtime = vi.hoisted(() => ({
-  taskForThread: vi.fn(async(_threadId: string): Promise<any> => null),
-  park: vi.fn(async() => undefined),
+  taskForThread: vi.fn((_threadId: string): Promise<any> => Promise.resolve(null)),
+  park:          vi.fn((): Promise<any> => Promise.resolve(undefined)),
 }));
 
 vi.mock('../../../../database/models/AgentJobMessagingModel', () => ({
@@ -15,8 +18,6 @@ vi.mock('../../../../database/models/AgentJobMessagingModel', () => ({
 vi.mock('../../../../services/AgentWaitServices', () => ({
   agentWaitProvider: { parking: { park: runtime.park } },
 }));
-
-import { AgentWaitWorker } from '../../../../tools/agents/wait';
 
 const invokeWait = (input: Record<string, unknown>, metadata: Record<string, unknown> = { threadId: 'worker-thread' }) => {
   const worker = new AgentWaitWorker();
@@ -30,12 +31,27 @@ function target(taskStatus: string, threadId = 'worker-thread') {
   });
 }
 
+class NoApprovalNeededPort implements ToolDecisionPort {
+  requiresApproval(): Promise<boolean> {
+    return Promise.resolve(false);
+  }
+
+  request(): Promise<never> {
+    return Promise.reject(new Error('unexpected approval request'));
+  }
+}
+
 describe('AgentWaitWorker', () => {
   beforeEach(() => {
+    toolDecisionPort.register(new NoApprovalNeededPort());
     runtime.taskForThread.mockReset();
     runtime.taskForThread.mockResolvedValue(null);
     runtime.park.mockReset();
     runtime.park.mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    toolDecisionPort.register(new UnavailableToolDecisionPort());
   });
 
   it.each([
@@ -75,5 +91,27 @@ describe('AgentWaitWorker', () => {
     const missing = await invokeWait({ seconds: 5 }, {});
     expect(missing.success).toBe(false);
     expect(missing.result).toContain('state.metadata.threadId is missing');
+  });
+
+  // Story: agents/wait reports the authoritative PostgreSQL wakeAt returned by parking rather than host wall-clock time
+  // Asked: 2026-12-15 · Source: Projects/sulla-desktop/BUG-manager-double-resume.md (live acceptance failures on afec44f564)
+  // Catches: wait tool reporting skewed host request.wakeAt instead of the persisted DB wakeAt
+  it('formats scheduled.wakeAt from parking in its response when available', async() => {
+    target('running');
+    const dbWakeAt = new Date('2026-12-17T15:30:45.000Z');
+    runtime.park.mockResolvedValue({
+      waitId:      'wait-db',
+      jobId:       'durable-job',
+      taskIndex:   2,
+      wakeAt:      dbWakeAt,
+      reason:      'check CI',
+      state:       'scheduled',
+      dbNow:       new Date('2026-12-17T15:30:00.000Z'),
+      remainingMs: 45_000,
+    });
+
+    const result = await invokeWait({ seconds: 45, reason: 'check CI' });
+    expect(result.success).toBe(true);
+    expect(result.result).toContain(dbWakeAt.toISOString());
   });
 });

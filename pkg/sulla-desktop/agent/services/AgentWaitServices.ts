@@ -5,21 +5,38 @@
 import { waitForAutomaticAgentExecution } from './AgentExecutionReadiness';
 import { AgentTaskParkingService } from './AgentTaskParkingService';
 import { AgentWakeScheduler } from './AgentWakeScheduler';
+import { WaitingChildrenResolver, type OpenChildrenCounter } from './WaitingChildrenResolver';
 import { agentJobProvider } from '../app/Providers/AgentJobServiceProvider';
 import { AgentTaskWaitRepository } from '../app/Repositories/AgentTaskWaitRepository';
 import { postgresClient } from '../database/PostgresClient';
-import { getJob } from '../tools/agents/jobRegistry';
+import { getJob, type AgentJob } from '../tools/agents/jobRegistry';
+
+export interface AgentWaitServiceProviderDependencies {
+  waitingChildren?: OpenChildrenCounter;
+  waitingResolver?: WaitingChildrenResolver;
+  getJob?: (jobId: string) => Promise<AgentJob | undefined>;
+  mutateJob?: (jobId: string, updater: (current: AgentJob) => AgentJob | undefined) => Promise<AgentJob | undefined>;
+}
 
 /** Composition root for durable delegated-task waits. */
 export class AgentWaitServiceProvider {
   readonly repository: AgentTaskWaitRepository;
   readonly scheduler: AgentWakeScheduler;
   readonly parking: AgentTaskParkingService;
+  private readonly waitingResolver: WaitingChildrenResolver;
+  private readonly loadJob: (jobId: string) => Promise<AgentJob | undefined>;
+  private readonly mutateJob: (jobId: string, updater: (current: AgentJob) => AgentJob | undefined) => Promise<AgentJob | undefined>;
 
-  constructor() {
+  constructor(dependencies: AgentWaitServiceProviderDependencies = {}) {
+    this.loadJob = dependencies.getJob ?? getJob;
+    this.mutateJob = dependencies.mutateJob ?? ((jobId, updater) => agentJobProvider.states.mutateJob(jobId, updater));
+    const waitingChildren: OpenChildrenCounter = dependencies.waitingChildren ?? {
+      openChildrenForThread: (threadId: string) => agentJobProvider.jobs?.openChildrenForThread?.(threadId) ?? Promise.resolve(0),
+    };
+    this.waitingResolver = dependencies.waitingResolver ?? new WaitingChildrenResolver(this.loadJob, waitingChildren);
     this.repository = new AgentTaskWaitRepository(postgresClient);
     this.scheduler = new AgentWakeScheduler(this.repository, async(wait) => {
-      const job = await getJob(wait.jobId);
+      const job = await this.loadJob(wait.jobId);
       const task = job?.tasks[wait.taskIndex];
       // Nothing left to wake: the task already resumed, settled or was stopped.
       if (!job || !task?.threadId || task.status !== 'parked') return true;
@@ -31,8 +48,11 @@ export class AgentWaitServiceProvider {
           ...(wait.waitId ? { waitId: wait.waitId, inputProducerId: `agent-wait:${ wait.waitId }` } : {}),
         });
     }, () => Date.now(), waitForAutomaticAgentExecution);
-    this.parking = new AgentTaskParkingService(this.repository, async(wait) => Boolean(await agentJobProvider.states.mutateJob(wait.jobId, current =>
-      AgentTaskParkingService.parkedJob(current, wait))), this.scheduler);
+    this.parking = new AgentTaskParkingService(this.repository, async(wait) => {
+      const waitingOnChildren = await this.waitingResolver.countForTask(wait.jobId, wait.taskIndex);
+      return Boolean(await this.mutateJob(wait.jobId, current =>
+        AgentTaskParkingService.parkedJob(current, wait, waitingOnChildren)));
+    }, this.scheduler);
   }
 
   /** Cancels the task's wait; with waitId, only that wait (a newer wait for the task is left scheduled). */

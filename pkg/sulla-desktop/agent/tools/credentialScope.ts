@@ -13,8 +13,11 @@ export async function scopeToolExecutionContext(
   ctx: ToolExecutionContext,
   integrationId: string,
   repository?: string,
+  options?: { strict?: boolean },
 ): Promise<ToolExecutionContext> {
-  const accountId = await getIntegrationService().getActiveAccountId(integrationId);
+  const accountId = options?.strict
+    ? await getIntegrationService().getActiveAccountId(integrationId, { strict: true })
+    : await getIntegrationService().getActiveAccountId(integrationId);
   const existing = ctx.credential_scope;
   if (existing && (
     existing.integration_id !== integrationId ||

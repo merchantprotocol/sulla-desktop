@@ -20,7 +20,7 @@ import type { CallTimeline } from '../observability/CallTimeline.js';
 
 import type { BrokerCredentialRef, BrokerExecuteRequest, BrokerExecuteResponse, BrokerItemListResponse } from '../contracts.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
-import type { BrokerStreamSink, ItemRow } from './LocalAuthorityTypes.js';
+import type { BrokerStreamSink, ItemRow, PreparedBrokerRequest } from './LocalAuthorityTypes.js';
 
 /**
  * The broker's HTTP entry points: one-shot and streamed execution, OAuth token mutations
@@ -28,6 +28,12 @@ import type { BrokerStreamSink, ItemRow } from './LocalAuthorityTypes.js';
  * Moved verbatim from LocalVaultAuthority (E9); vault state lives on the host.
  */
 export class BrokerExecutionService {
+  private static readonly BEST_EFFORT_REVOKE_UPSTREAM_ERRORS: ReadonlySet<string> = new Set([
+    'upstream_failed',
+    'invalid_upstream_response',
+    'upstream_timeout',
+    'upstream_unavailable',
+  ]);
   private readonly staleRefreshWarnings = new Set<string>();
   constructor(private readonly host: LocalAuthorityHost, private readonly now: () => number = Date.now) {}
 
@@ -188,6 +194,9 @@ export class BrokerExecutionService {
     return this.withCredentialQueue(input.ref, async() => {
       const prepared = await this.host.parts.brokerRequests.prepareBrokerRequest(input, serviceId, token, timeline);
       this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared);
+      if (input.operation === 'oauth.revoke') {
+        return await this.executeOAuthRevoke(input, prepared, timeline);
+      }
       const result = await this.host.parts.upstream.send(
         prepared.target, input.method, prepared.headers, prepared.body,
         input.responseType === 'text' ? 'text' : 'json', prepared.generation, prepared.maxRequestBytes, timeline,
@@ -202,12 +211,6 @@ export class BrokerExecutionService {
       }
       return await this.host.runSecurityOperation(() => this.host.runTransaction(async(client) => {
         this.host.requireGeneration(prepared.generation);
-        if (input.operation === 'oauth.revoke') {
-          await this.host.parts.oauthTokens.clearOAuthTokens(prepared, client);
-          await this.host.parts.brokerAudit.audit(input, prepared.item!, false, null, client);
-          this.host.requireGeneration(prepared.generation);
-          return { ...result, body: { revoked: true } };
-        }
         if (input.operation === 'oauth.register') {
           const clientId = await this.host.parts.oauthTokens.storeOAuthRegistration(prepared, result.body, client);
           await this.host.parts.brokerAudit.audit(input, prepared.item!, false, null, client);
@@ -220,6 +223,46 @@ export class BrokerExecutionService {
         return { ...result, body: this.host.parts.oauthTokens.sanitizeOAuthResult(input.operation, result.body) };
       }));
     }, timeline);
+  }
+
+  private async executeOAuthRevoke(
+    input: BrokerExecuteRequest,
+    prepared: PreparedBrokerRequest,
+    timeline?: CallTimeline,
+  ): Promise<BrokerExecuteResponse> {
+    let result: BrokerExecuteResponse | null = null;
+    try {
+      result = await this.host.parts.upstream.send(
+        prepared.target, input.method, prepared.headers, prepared.body,
+        input.responseType === 'text' ? 'text' : 'json', prepared.generation, prepared.maxRequestBytes, timeline,
+        undefined, true, () => this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared),
+      );
+    } catch (error) {
+      if (error instanceof LocalVaultError && !BrokerExecutionService.BEST_EFFORT_REVOKE_UPSTREAM_ERRORS.has(error.code)) {
+        throw error;
+      }
+      // Best-effort RFC 7009 upstream revocation: upstream/network failures must not block local disconnect.
+    }
+    this.host.parts.brokerRequests.assertPreparedCredentialAuthorityAndProfileCurrent(prepared);
+    const upstreamSucceeded = result !== null && result.status >= 200 && result.status < 300;
+    return await this.host.runSecurityOperation(() => this.host.runTransaction(async(client) => {
+      this.host.requireGeneration(prepared.generation);
+      await this.host.parts.oauthTokens.clearOAuthTokens(prepared, client);
+      await this.host.parts.brokerAudit.audit(input, prepared.item!, false, null, client);
+      this.host.requireGeneration(prepared.generation);
+      if (upstreamSucceeded) {
+        return { ...result!, body: { revoked: true } };
+      }
+      return {
+        status:  200,
+        headers: result?.headers ?? {},
+        body:    {
+          revoked:         true,
+          upstreamRevoked: false,
+          ...(result ? { upstreamStatus: result.status } : {}),
+        },
+      };
+    }));
   }
 
   private withUnlockedPrincipal(input: BrokerExecuteRequest, serviceId: string): BrokerExecuteRequest {

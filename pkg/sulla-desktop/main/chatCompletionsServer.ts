@@ -31,6 +31,7 @@ import { containerRuntimeForExecution, containerRuntimeForForwardedExecution, wi
 import { AgentDefinitionToolPolicy } from '@pkg/agent/services/AgentDefinitionToolPolicy';
 import { GraphRegistry, nextThreadId, nextMessageId } from '@pkg/agent/services/GraphRegistry';
 import { SlackAccountResolver } from '@pkg/agent/integrations/slack/SlackAccountResolver';
+import { BirchExecutionContextScopeError, BirchExecutionContextScoper } from '@pkg/agent/tools/birch/BirchExecutionContextScoper';
 import { ToolInputValidationError, type BaseTool } from '@pkg/agent/tools/base';
 import type { ClerkWorker } from '@pkg/agent/tools/clerk/ClerkWorker';
 import type { TwilioWorker } from '@pkg/agent/tools/twilio/TwilioWorker';
@@ -166,6 +167,7 @@ export class ChatCompletionsServer {
   private readonly toolDeadlinePolicy = new ToolDeadlinePolicy();
   private readonly containerToolPolicy = new AgentDefinitionToolPolicy();
   private readonly desktopExecutorRoute = new DesktopExecutorRoute();
+  private readonly birchExecutionContextScoper = new BirchExecutionContextScoper();
   private readonly agentAwarenessPolicy: AgentAwarenessPolicy;
   /** Grace for in-flight responses before open sockets are cut on stop. */
   static readonly CONNECTION_DRAIN_MS = 1_000;
@@ -645,7 +647,22 @@ export class ChatCompletionsServer {
         } catch {
           return reply.send(403, { success: false, error: { code: 'container_runtime_required', message: 'Agent-local tools run only inside the calling agent container.' } });
         }
-        worker.executionContext = ctx;
+        let effectiveCtx = ctx;
+        if (category === 'birch' && usesContainerVaultAuthority()) {
+          try {
+            effectiveCtx = await this.birchExecutionContextScoper.scope(toolName, args, ctx);
+          } catch (error) {
+            const status = error instanceof BirchExecutionContextScopeError ? error.statusCode : 403;
+            return reply.send(status, {
+              success: false,
+              error:   {
+                code:    'birch_scope_forbidden',
+                message: error instanceof Error ? error.message : 'Birch credential scope rejected',
+              },
+            });
+          }
+        }
+        worker.executionContext = effectiveCtx;
         if (typeof ctx?.thread_id === 'string') {
           const graph = GraphRegistry.get(ctx.thread_id);
           if (graph?.state && !this.agentAwarenessPolicy.allowsTool(graph.state.metadata, toolName)) {
@@ -1695,6 +1712,14 @@ export class ChatCompletionsServer {
             executionContext = await scopeToolExecutionContextToAccount(executionContext, 'slack', slackAccountId);
           } catch (error) {
             return res.status(403).json({ success: false, error: (error as Error).message });
+          }
+        }
+        if (canonicalCategory === 'birch' && usesContainerVaultAuthority()) {
+          try {
+            executionContext = await this.birchExecutionContextScoper.scope(toolName || endpoint, params, executionContext);
+          } catch (error) {
+            const status = error instanceof BirchExecutionContextScopeError ? error.statusCode : 403;
+            return res.status(status).json({ success: false, error: (error as Error).message });
           }
         }
         // Agent mail: user mailboxes run on the user's Sulla Cloud session;

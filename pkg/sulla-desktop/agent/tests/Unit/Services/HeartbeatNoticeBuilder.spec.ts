@@ -58,4 +58,27 @@ describe('HeartbeatNoticeBuilder', () => {
     expect(humanNotice).toContain('The human set this heartbeat. Leave it off unless they ask you to turn it back on.');
     expect(humanNotice).not.toContain('Turn it back on if the work is still open:');
   });
+
+  // Story: Agents woken by a chat heartbeat always post a concise visible check-in reply and never hide behind <overheard> or a silent turn
+  // Asked: 2026-12-17 · Source: CHAT-HEARTBEAT-VISIBILITY-BRIEF.md (AC2)
+  // Catches: heartbeat notices omitting the visible check-in requirement or failing to forbid <overheard> / silent turns
+  it('instructs heartbeat wakes to post a concise visible check-in reply and never use <overheard> or silent turns', () => {
+    const builder = new HeartbeatNoticeBuilder('America/Los_Angeles');
+    const base = {
+      intervalMinutes: 10,
+      startedAt: Date.UTC(2026, 10, 24, 20, 0),
+      expiresAt: null,
+      setBy: 'human' as const,
+    };
+
+    for (const rendered of [
+      builder.buildNotice(base),
+      builder.buildMessage({ ...base, message: 'Check status.' }),
+      builder.buildMessage({ ...base, message: 'Final check.', autoOff: true }),
+    ]) {
+      expect(rendered).toMatch(/visible check-in reply/i);
+      expect(rendered).toMatch(/even if nothing changed or work is still running/i);
+      expect(rendered).toMatch(/never use <overheard> or a silent turn/i);
+    }
+  });
 });

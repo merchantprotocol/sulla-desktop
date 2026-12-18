@@ -74,7 +74,7 @@ export class OAuthTokenStore {
     if (!prepared.item || !prepared.plaintext?.integration) {
       throw new LocalVaultError('migration_failed', 409, 'OAuth credential item is unavailable');
     }
-    for (const field of ['access_token', 'refresh_token', 'id_token', 'chatgpt_account_id', 'expires_in', 'expires_at', 'scope', 'token_type']) {
+    for (const field of ['access_token', 'refresh_token', 'id_token', 'registration_access_token', 'chatgpt_account_id', 'expires_in', 'expires_at', 'scope', 'token_type']) {
       delete prepared.plaintext.integration.properties[field];
     }
     prepared.item.revision = await this.persistOAuthItem(prepared, keys, db);

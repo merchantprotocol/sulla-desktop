@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 export const TRUSTED_INTEGRATION_ORIGINS: Readonly<Record<string, string[]>> = {
+  birch:     ['mcp.bir.ch', 'app.bir.ch'],
   github:    ['api.github.com', 'github.com'],
   clerk:         ['api.clerk.com'],
   twilio:    ['api.twilio.com', 'messaging.twilio.com', 'voice.twilio.com', 'trusthub.twilio.com', 'lookups.twilio.com'],
