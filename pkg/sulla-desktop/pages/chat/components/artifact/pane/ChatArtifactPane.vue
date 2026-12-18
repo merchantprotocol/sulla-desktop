@@ -53,6 +53,7 @@
             :file-id="item.fileId"
             :services="paneServices"
             @meta="onMeta"
+            @active-file="onActiveFile"
             @open-in-tab="openInTab"
           />
           <ChatPaneWebBody
@@ -124,7 +125,7 @@ const state = shallowRef<ChatPaneViewState>({ ...ChatPaneStateStore.defaults(), 
 const body = ref<HTMLElement | null>(null);
 const main = ref<HTMLElement | null>(null);
 const headerRef = ref<InstanceType<typeof ChatPaneHeader> | null>(null);
-const meta = reactive<{ name: string; location: string; updatedAt: string | null; icon: ChatPaneIconName; canOpenInTab: boolean; address: string }>({ name: '', location: '', updatedAt: null, icon: 'document', canOpenInTab: false, address: '' });
+const meta = reactive<{ fileId: string; name: string; location: string; updatedAt: string | null; icon: ChatPaneIconName; canOpenInTab: boolean; address: string }>({ fileId: '', name: '', location: '', updatedAt: null, icon: 'document', canOpenInTab: false, address: '' });
 // The rail-sized left offset the mockup's split includes (see ChatPaneSplitGeometry).
 const lead = ref(0);
 let leadObserver: ResizeObserver | null = null;
@@ -163,7 +164,7 @@ function fallbackLocation(value: ChatPaneItem | null): string {
 function resetMeta(value: ChatPaneItem | null): void {
   const isBrowser = value?.kind === 'inline-browser';
   Object.assign(meta, {
-    name: '', location: '', updatedAt: null,
+    fileId: '', name: '', location: '', updatedAt: null,
     icon: value?.kind === 'url' || isBrowser ? 'browser' : 'document',
     canOpenInTab: false,
     address: value?.kind === 'url' ? value.url : isBrowser ? browserSession.value?.url ?? '' : '',
@@ -171,6 +172,9 @@ function resetMeta(value: ChatPaneItem | null): void {
 }
 function onMeta(next: ChatPaneBodyMeta): void {
   Object.assign(meta, Object.fromEntries(Object.entries(next).filter(([, value]) => value !== undefined)));
+}
+function onActiveFile(fileId: string): void {
+  meta.fileId = fileId;
 }
 
 function bind(threadId: string): void {
@@ -255,7 +259,7 @@ async function openInTab(): Promise<void> {
     }
     return;
   }
-  if (value.kind === 'file') await paneServices.tabs.openFile(value.fileId);
+  if (value.kind === 'file') await paneServices.tabs.openFile(meta.fileId || value.fileId);
   else if (value.kind === 'url') await paneServices.tabs.openUrl(meta.address || value.url);
   else {
     const loaded = await paneServices.artifacts.load(props.threadId, value.artifactId);
