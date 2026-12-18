@@ -204,6 +204,9 @@ if (agentTestConfig.test) {
     // Privileged scheme registration & internal-protocol webRequest bypass (epic/fix-preview-scheme-registration).
     'pkg/sulla-desktop/main/PrivilegedSchemeRegistry.spec.ts',
     'pkg/sulla-desktop/SullaWebRequestFixer.spec.ts',
+    // Birch Epic C multi-account OAuth UI fixes (BIRCH-1..BIRCH-3).
+    'pkg/sulla-desktop/utils/OAuthAccountTargetResolver.spec.ts',
+    'pkg/sulla-desktop/pages/BirchOAuthUi.spec.ts',
   ];
 }
 
