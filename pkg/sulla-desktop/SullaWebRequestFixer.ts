@@ -7,6 +7,8 @@ import { EventEmitter } from 'events';
 
 import type { Session } from 'electron';
 
+import { PrivilegedSchemeRegistry } from './main/PrivilegedSchemeRegistry';
+
 // ---------------------------------------------------------------------------
 // Typed webRequest event names emitted by SullaWebRequestFixer
 // ---------------------------------------------------------------------------
@@ -101,6 +103,10 @@ export class SullaWebRequestFixer extends EventEmitter {
     this.emit(event, details);
   }
 
+  private isInternalProtocolUrl(url: string): boolean {
+    return PrivilegedSchemeRegistry.isInternalProtocolUrl(url);
+  }
+
   private getUrlInfo(url: string): UrlInfo {
     try {
       const parsed = new URL(url);
@@ -124,10 +130,11 @@ export class SullaWebRequestFixer extends EventEmitter {
     session.webRequest.onHeadersReceived((details, callback) => {
       this.emitRequest('headersReceived', details);
 
-      // Skip header rewriting for app:// and x-sulla-extension:// protocol responses —
+      // Skip header rewriting for internal Electron.protocol.handle schemes
+      // (app://, x-sulla-extension://, sulla-files-preview://, sulla-files-media://) —
       // Electron.protocol.handle responses don't support header modification and
-      // attempting it causes ERR_UNEXPECTED (breaks SVG/image loading).
-      if (details.url.startsWith('app://') || details.url.startsWith('x-sulla-extension://')) {
+      // attempting it causes ERR_UNEXPECTED (breaks SVG/image loading and sibling fetches).
+      if (this.isInternalProtocolUrl(details.url)) {
         callback({});
 
         return;
@@ -204,7 +211,7 @@ export class SullaWebRequestFixer extends EventEmitter {
       };
       this.emitRequest('beforeSendHeaders', details);
 
-      if (details.url.startsWith('app://') || details.url.startsWith('x-sulla-extension://')) {
+      if (this.isInternalProtocolUrl(details.url)) {
         callback({ requestHeaders: details.requestHeaders });
 
         return;
