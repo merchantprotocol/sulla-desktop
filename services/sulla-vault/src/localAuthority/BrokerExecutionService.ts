@@ -10,6 +10,7 @@ import { validateVaultItemProxy, type VaultItemPlaintext } from '@sulla/vault-cr
 
 import { AgentPolicyGate } from './AgentPolicyGate.js';
 import { ClerkAuthority } from './ClerkAuthority.js';
+import { TwilioAuthority } from './TwilioAuthority.js';
 import { LocalAuthorityCrypto } from './LocalAuthorityCrypto.js';
 import { APPROVAL_TTL_MS, BROKER_IDENTIFIER_PATTERN, UUID_PATTERN } from './LocalAuthorityLimits.js';
 import { LocalVaultError } from './LocalVaultError.js';
@@ -54,10 +55,11 @@ export class BrokerExecutionService {
   ): Promise<BrokerExecuteResponse> {
     if (timeline) timeline.measureSync('callerIdentityMs', () => this.host.parts.brokerRequests.validateBrokerRequestIdentity(input, serviceId, token));
     else this.host.parts.brokerRequests.validateBrokerRequestIdentity(input, serviceId, token);
-    if (input.operation !== 'clerk.backend') input = this.withUnlockedPrincipal(input, serviceId);
+    if (input.operation !== 'clerk.backend' && input.operation !== 'twilio.api') input = this.withUnlockedPrincipal(input, serviceId);
     let upstreamCompleted = false;
     try {
       if (input.operation === 'clerk.backend') return await new ClerkAuthority(this.host).execute(input, signal);
+      if (input.operation === 'twilio.api') return await new TwilioAuthority(this.host).execute(input, signal);
       if (input.responseType === 'stream' || input.responseType === 'binary-stream') {
         throw new LocalVaultError('invalid_operation', 400, 'Use execute-stream for streaming operations');
       }
@@ -151,6 +153,9 @@ export class BrokerExecutionService {
     };
     let streamCompleted = false;
     try {
+      if (input.operation === 'twilio.api') {
+        throw new LocalVaultError('invalid_operation', 400, 'Twilio operations do not support streaming execution.');
+      }
       if (requestBody && input.injections.some(injection => injection.target === 'json' || injection.target === 'form')) {
         throw new LocalVaultError('invalid_operation', 400, 'A streamed request body cannot use JSON or form credential injection');
       }

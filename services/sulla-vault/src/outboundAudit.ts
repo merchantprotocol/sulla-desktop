@@ -27,6 +27,8 @@ export interface OutboundUse {
   destination?: string;
   blocked: boolean;
   reason?: string | null;
+  /** Optional non-secret structured metadata (never bodies, phone numbers, query strings, or secrets). */
+  metadata?: Record<string, string | boolean>;
 }
 
 export class OutboundAuditRecorder {
@@ -41,6 +43,7 @@ export class OutboundAuditRecorder {
       item_id: use.itemId ?? null,
       pod_id: use.podId ?? null,
       metadata: {
+        ...(use.metadata ?? {}),
         agentId: use.agentId,
         operation: use.operation,
         ...(use.destination ? { destination: use.destination } : {}),

@@ -25,6 +25,8 @@ export interface BrokerClaims {
   thread_id?:             string;
   job_id?:                string;
   workflow_execution_id?: string;
+  /** True when originating from a remote/cloud server agent rather than Desktop/local container. */
+  on_server?:             boolean;
   /** Signed by the trusted caller and enforced against ref before lookup. */
   credential_scope?: {
     integration_id?: string;
@@ -60,6 +62,15 @@ export interface BrokerInjection {
   scheme?: 'Bearer' | 'Basic' | 'BasicClient' | 'Bot' | 'GitHubBasic' | 'Token' | 'raw';
 }
 
+export interface BrokerTwilioOptions {
+  /** Tool action name for audit records only; never used for authorization. */
+  action?:     string;
+  /** Destructive writes require raw JSON boolean true; never coerced. */
+  confirm?:    unknown;
+  /** Caller epoch-ms deadline; bounded server-side (30s default, 60s for list_usage/download_recording). */
+  deadlineAt?: number;
+}
+
 export interface BrokerExecuteRequest {
   claims:        BrokerClaims;
   operation:     string;
@@ -68,8 +79,8 @@ export interface BrokerExecuteRequest {
   method:        string;
   headers?:      Record<string, string>;
   body?:         unknown;
-  /** When set, body must be a base64 string decoded only by the typed binary adapter. */
-  bodyEncoding?: 'base64';
+  /** 'base64': binary upload decoded by typed adapter; 'json': JSON body encoding for APIs supporting both form and JSON (e.g. Twilio v1/v2). */
+  bodyEncoding?: 'base64' | 'json';
   injections:    BrokerInjection[];
   approvalId?:   string;
   /** Optional Clerk environment/request budget plus legacy owner-tap metadata; never forwarded upstream. */
@@ -81,6 +92,8 @@ export interface BrokerExecuteRequest {
     action?: string;
     binding?: { taskIndex: number; generation: string };
   };
+  /** Optional Twilio audit/confirm/deadline metadata; never forwarded upstream. */
+  twilio?:       BrokerTwilioOptions;
   /** 'base64': raw upstream bytes returned base64-encoded in body (Files sync chunk reads only). */
   responseType?: 'json' | 'text' | 'stream' | 'binary-stream' | 'base64';
 }

@@ -21,6 +21,7 @@ import { sessionAllowsTool } from './toolSessionPolicy';
 import type { AgentAwarenessPolicy } from '@pkg/agent/services/AgentAwarenessPolicy';
 
 import type { ClerkCaller } from '@pkg/agent/integrations/clerk/ClerkClient';
+import type { TwilioCaller } from '@pkg/agent/integrations/twilio/TwilioClient';
 import type { BaseThreadState } from '@pkg/agent/nodes/Graph';
 import { containerRuntimeForExecution, withAgentContainerRuntime } from '@pkg/agent/services/AgentContainerRuntimeRegistry';
 import { ToolSessionChatTransport } from '@pkg/agent/tools/ToolSessionChatTransport';
@@ -39,6 +40,7 @@ interface ToolWorker {
   metadata?:         { category?: unknown };
   executionContext?: ToolExecutionContext;
   bindClerkCaller?(caller: ClerkCaller): void;
+  bindTwilioCaller?(caller: TwilioCaller): void;
   sendChatMessage?:  (content: string, kind?: string, extras?: Record<string, unknown>) => Promise<boolean>;
   call(args: Record<string, unknown>): Promise<{ success: boolean; result?: unknown; error?: unknown }>;
   invoke?(args: Record<string, unknown>, state: BaseThreadState): Promise<{ success: boolean; result?: unknown; error?: unknown }>;
@@ -51,6 +53,7 @@ export interface GraphToolExecutionOptions {
   /** Existing container session context; in-VM website tools receive a scoped graph context. */
   executionContext?: ToolExecutionContext;
   resolveClerkCaller(name: string, signal: AbortSignal): Promise<ClerkCaller>;
+  resolveTwilioCaller?(name: string, signal: AbortSignal): Promise<TwilioCaller>;
   executionTarget(name: string): ToolExecutionTarget | undefined;
 }
 
@@ -102,6 +105,9 @@ export function buildGraphToolHandler(
         if (worker.metadata?.category === 'clerk') {
           if (!worker.bindClerkCaller || worker.name !== tool) throw new Error('Clerk worker cannot verify its caller.');
           worker.bindClerkCaller(await execution.resolveClerkCaller(tool, signal));
+        } else if (worker.metadata?.category === 'twilio') {
+          if (!execution.resolveTwilioCaller || !worker.bindTwilioCaller || worker.name !== tool) throw new Error('Twilio worker cannot verify its caller.');
+          worker.bindTwilioCaller(await execution.resolveTwilioCaller(tool, signal));
         } else {
           worker.executionContext = execution.executionContext;
         }

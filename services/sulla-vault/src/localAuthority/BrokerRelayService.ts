@@ -9,7 +9,7 @@ import type { BrokerExecuteRequest, BrokerRelayCreateRequest, BrokerRelayCreateR
 import { enterpriseGatewayOrigin } from '../gatewayPolicy.js';
 import { createRelayId, type VaultRelayEvent } from '../relays.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
-import { APPROVAL_TTL_MS } from './LocalAuthorityLimits.js';
+import { PENDING_APPROVAL_TTL_MS } from './LocalAuthorityLimits.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { LocalAuthorityCrypto } from './LocalAuthorityCrypto.js';
@@ -70,7 +70,7 @@ export class BrokerRelayService {
         gatewayAddress = { address: pinned.pinnedAddress, family: pinned.pinnedFamily };
         request.url = `${ gateway.origin }/vault-relay`;
         const siteDecision = AgentPolicyGate.shared().allows(item.agent_policy ?? plaintext.agentPolicy, {
-          agentId: input.claims.agent_id, level: 'autofill', host: gateway.hostname, onServer: false,
+          agentId: input.claims.agent_id, level: 'autofill', host: gateway.hostname, onServer: input.claims.on_server === true,
         });
         if (!siteDecision.allowed) throw new Error('policy_denied');
       } catch {
@@ -82,7 +82,7 @@ export class BrokerRelayService {
       const approval = input.approvalId ? this.host.approvals.get(input.approvalId) : undefined;
       if (!approval || approval.expiresAt <= Date.now() || approval.digest !== digest) {
         if (input.approvalId) this.host.approvals.delete(input.approvalId);
-        this.host.pendingApprovals.set(digest, Date.now() + APPROVAL_TTL_MS);
+        this.host.pendingApprovals.set(digest, Date.now() + PENDING_APPROVAL_TTL_MS);
         throw new LocalVaultError('approval_required', 428, digest);
       }
       this.host.approvals.delete(input.approvalId!);

@@ -9,13 +9,14 @@ import type { BrokerExecuteRequest } from '../contracts.js';
 import { isTrustedFilesCloudCall } from '../operationPolicy.js';
 import { buildTranscriptionProviderRequest } from '../transcriptionPolicy.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
-import { APPROVAL_TTL_MS } from './LocalAuthorityLimits.js';
+import { PENDING_APPROVAL_TTL_MS } from './LocalAuthorityLimits.js';
 import type { ItemRow, PreparedBrokerRequest } from './LocalAuthorityTypes.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { BrokerHttpBody } from './BrokerHttpBody.js';
 import { LocalAuthorityCrypto } from './LocalAuthorityCrypto.js';
 import { AgentPolicyGate } from './AgentPolicyGate.js';
+import { VaultApprovalContextBuilder } from './VaultApprovalContextBuilder.js';
 import { ModelCredentialCacheEligibility, type ModelCredentialCacheRoute } from './ModelCredentialCacheEligibility.js';
 import { ModelCredentialNotCacheable } from './ModelCredentialNotCacheable.js';
 import { ModelCredentialCacheMaterial } from './ModelCredentialCacheMaterial.js';
@@ -79,6 +80,7 @@ export class BrokerRequestPreparer {
   constructor(
     private readonly host: LocalAuthorityHost,
     private readonly modelCredentialCacheEligibility: ModelCredentialCacheEligibility = new ModelCredentialCacheEligibility(),
+    private readonly approvalContextBuilder: VaultApprovalContextBuilder = new VaultApprovalContextBuilder(),
   ) {}
 
   validateBrokerRequestIdentity(input: BrokerExecuteRequest, callerId: string, token: string | undefined): void {
@@ -96,6 +98,9 @@ export class BrokerRequestPreparer {
   ): Promise<PreparedBrokerRequest> {
     if (timeline) timeline.measureSync('callerIdentityMs', () => this.validateBrokerRequestIdentity(input, serviceId, token));
     else this.validateBrokerRequestIdentity(input, serviceId, token);
+    if (input.ref.integrationId === 'twilio') {
+      throw new LocalVaultError('invalid_operation', 400, 'Twilio credentials must be used through the twilio.api operation.');
+    }
     const keys = this.host.requireKeys();
     input = this.withUnlockedPrincipal(input, keys.userId, serviceId);
     const generation = this.host.generation;
@@ -130,6 +135,9 @@ export class BrokerRequestPreparer {
       const parsed = JSON.parse(plaintextText) as VaultItemPlaintext;
       plaintext = parsed;
     }
+    if (plaintext.integration?.integrationId === 'twilio') {
+      throw new LocalVaultError('invalid_operation', 400, 'Twilio credentials must be used through the twilio.api operation.');
+    }
     const itemPolicy = item.agent_policy ?? plaintext.agentPolicy;
     if (input.operation === 'item.http') {
       const checked = timeline
@@ -140,7 +148,7 @@ export class BrokerRequestPreparer {
         throw new LocalVaultError('destination_denied', 403, `Vault item is not allowed on ${ target.hostname }`);
       }
       const decide = () => AgentPolicyGate.shared().allows(itemPolicy, {
-        agentId: input.claims.agent_id, level: 'autofill', host: target.hostname, onServer: false,
+        agentId: input.claims.agent_id, level: 'autofill', host: target.hostname, onServer: input.claims.on_server === true,
       });
       const decision = timeline ? timeline.measureSync('policyMs', decide) : decide();
       if (!decision.allowed) throw new LocalVaultError('policy_denied', 403, decision.reason ?? 'Credential policy denied the operation');
@@ -149,8 +157,11 @@ export class BrokerRequestPreparer {
         const approval = input.approvalId ? this.host.approvals.get(input.approvalId) : undefined;
         if (!approval || approval.expiresAt <= Date.now() || approval.digest !== digest) {
           if (input.approvalId) this.host.approvals.delete(input.approvalId);
-          this.host.pendingApprovals.set(digest, Date.now() + APPROVAL_TTL_MS);
-          throw new LocalVaultError('approval_required', 428, digest);
+          this.host.pendingApprovals.set(digest, Date.now() + PENDING_APPROVAL_TTL_MS);
+          const approvalContext = this.approvalContextBuilder.forBrokerRequest({
+            input, target, item, plaintext, cachedCredentialValues,
+          });
+          throw new LocalVaultError('approval_required', 428, digest, undefined, approvalContext);
         }
         this.host.approvals.delete(input.approvalId!);
       }
@@ -183,18 +194,21 @@ export class BrokerRequestPreparer {
       agentId: input.claims.agent_id,
       level: 'autofill',
       host: target.hostname,
-      onServer: false,
+      onServer: input.claims.on_server === true,
     });
     const decision = timeline ? timeline.measureSync('policyMs', decide) : decide();
     if (!decision.allowed) throw new LocalVaultError('policy_denied', 403, decision.reason ?? 'Credential policy denied the operation');
 
     const digest = LocalAuthorityCrypto.operationDigest(input);
-    if (plaintext.integration?.integrationId !== 'clerk' && (item.agent_policy ?? plaintext.agentPolicy).askFirst) {
+    if (plaintext.integration?.integrationId !== 'clerk' && itemPolicy?.askFirst) {
       const approval = input.approvalId ? this.host.approvals.get(input.approvalId) : undefined;
       if (!approval || approval.expiresAt <= Date.now() || approval.digest !== digest) {
         if (input.approvalId) this.host.approvals.delete(input.approvalId);
-        this.host.pendingApprovals.set(digest, Date.now() + APPROVAL_TTL_MS);
-        throw new LocalVaultError('approval_required', 428, digest);
+        this.host.pendingApprovals.set(digest, Date.now() + PENDING_APPROVAL_TTL_MS);
+        const approvalContext = this.approvalContextBuilder.forBrokerRequest({
+          input, target, item, plaintext, cachedCredentialValues,
+        });
+        throw new LocalVaultError('approval_required', 428, digest, undefined, approvalContext);
       }
       this.host.approvals.delete(input.approvalId!);
     }
@@ -505,7 +519,12 @@ export class BrokerRequestPreparer {
     const agentId = input.claims?.agent_id || 'sulla-internal';
     const trustedFirstParty = bypassAgentPolicy || isTrustedFilesCloudCall(input);
     if (host && input.operation !== 'item.http' && !trustedFirstParty) {
-      const siteDecision = AgentPolicyGate.shared().allows(item.agent_policy, { agentId, level: 'autofill', host, onServer: false });
+      const siteDecision = AgentPolicyGate.shared().allows(item.agent_policy, {
+        agentId,
+        level: 'autofill',
+        host,
+        onServer: input.claims?.on_server === true,
+      });
       if (!siteDecision.allowed) {
         throw new LocalVaultError('policy_denied', 403, siteDecision.reason ?? 'Credential policy denied the destination');
       }

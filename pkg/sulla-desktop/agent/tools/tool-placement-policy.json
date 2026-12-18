@@ -32,7 +32,7 @@
       "relayable": true
     },
     "desktopRelay": {
-      "categories": ["browser", "calendar", "capture", "docker", "extensions", "secretary", "ui"],
+      "categories": ["browser", "calendar", "capture", "docker", "extensions", "secretary", "twilio", "ui"],
       "placements": ["desktop"],
       "relayable": true
     },

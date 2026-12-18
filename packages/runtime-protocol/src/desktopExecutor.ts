@@ -19,7 +19,9 @@ export interface DesktopExecuteOptions {
   /** The caller stopped or disconnected: end the call (and any approval wait) now. */
   signal?:         AbortSignal;
   /** Live agent proof for the private Clerk hop only. Never serialize with the tool arguments. */
-  clerkToolSession?: string;
+  clerkToolSession?:  string;
+  /** Live agent proof for the private Twilio hop only. Never serialize with the tool arguments. */
+  twilioToolSession?: string;
 }
 
 export interface DesktopExecutor {
@@ -53,15 +55,21 @@ export class HttpDesktopExecutor implements DesktopExecutor {
     const deadline = new HumanWaitAwareRequestDeadline(opts.deadlineMs, this.humanWaitIdleLimitMs);
     const startedAt = Date.now();
     try {
+      const guardedToolSession = category === 'clerk'
+        ? opts.clerkToolSession
+        : category === 'twilio'
+          ? (opts.twilioToolSession ?? opts.clerkToolSession)
+          : undefined;
+      const guardedCategory = category === 'clerk' || category === 'twilio';
       const response = await this.fetchImpl(`${ this.endpoint.replace(/\/$/, '') }/internal/desktop-executor/${ encodeURIComponent(category) }/${ encodeURIComponent(tool) }`, {
         method:  'POST',
         headers: {
           'Content-Type':       'application/json',
           Authorization:        `Bearer ${ this.bearerToken }`,
           'X-Sulla-Request-Id': ctx.request_id,
-          ...(category === 'clerk' && opts.clerkToolSession ? { 'X-Sulla-Tool-Session': opts.clerkToolSession } : {}),
+          ...(guardedToolSession ? { 'X-Sulla-Tool-Session': guardedToolSession } : {}),
         },
-        ...(category === 'clerk' ? { redirect: 'error' as const } : {}),
+        ...(guardedCategory ? { redirect: 'error' as const } : {}),
         body:   JSON.stringify({ ctx, args, deadlineMs: opts.deadlineMs }),
         // Closing this request is how the Desktop learns its caller went away (it ends the approval wait).
         signal: opts.signal ? AbortSignal.any([deadline.signal, opts.signal]) : deadline.signal,
