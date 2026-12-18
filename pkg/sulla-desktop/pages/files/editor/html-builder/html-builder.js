@@ -86,6 +86,257 @@
     }
   }
 
+  class BuiltInSourceDrawerAdapter {
+    constructor({queryById, host} = {}) {
+      if (typeof queryById === 'function') {
+        this.queryById = queryById;
+      } else if (host && typeof host.querySelector === 'function') {
+        this.queryById = id => host.querySelector(`#${id}`);
+      } else {
+        this.queryById = () => null;
+      }
+    }
+
+    getElement(id) {
+      return this.queryById(id) || null;
+    }
+
+    hasBuiltInEditor() {
+      return Boolean(this.getElement('ta'));
+    }
+
+    setValue(source) {
+      const ta = this.getElement('ta');
+      if (!ta) return false;
+      ta.value = String(source ?? '');
+      return true;
+    }
+
+    getValue() {
+      const ta = this.getElement('ta');
+      return ta ? ta.value : null;
+    }
+
+    setReadOnly(readOnly) {
+      const ta = this.getElement('ta');
+      if (!ta) return false;
+      ta.readOnly = Boolean(readOnly);
+      return true;
+    }
+
+    renderSource(source, highlightFn) {
+      const text = String(source ?? '');
+      const lines = text.split('\n');
+      const hl = this.getElement('hl');
+      const gut = this.getElement('gut');
+      const ta = this.getElement('ta');
+      if (hl) {
+        hl.innerHTML = `${typeof highlightFn === 'function' ? highlightFn(text) : text}\n`;
+        if (hl.parentElement) {
+          const maxLineLen = lines.reduce((longest, line) => Math.max(longest, line.length), 0);
+          hl.parentElement.style.minWidth = `${maxLineLen * 7.6 + 40}px`;
+        }
+      }
+      if (gut) {
+        gut.textContent = lines.map((_, i) => i + 1).join('\n');
+      }
+      if (ta) {
+        ta.style.height = `${lines.length * 20 + 72}px`;
+      }
+      return Boolean(hl || gut || ta);
+    }
+
+    showBand(lineRange, isCodeVisible = false) {
+      const band = this.getElement('band');
+      if (!band) return false;
+      if (!lineRange) {
+        band.style.display = 'none';
+        return true;
+      }
+      const startLine = lineRange.startLine;
+      const endLine = lineRange.endLine;
+      const y = 12 + (startLine - 1) * 20;
+      band.style.display = 'block';
+      band.style.top = `${y}px`;
+      band.style.height = `${(endLine - startLine + 1) * 20}px`;
+      if (isCodeVisible) {
+        const scroll = this.getElement('scroll');
+        if (scroll && (y < scroll.scrollTop || y > scroll.scrollTop + scroll.clientHeight - 60)) {
+          if (typeof scroll.scrollTo === 'function') {
+            scroll.scrollTo({
+              top: y - 60,
+              behavior: 'smooth'
+            });
+          } else {
+            scroll.scrollTop = Math.max(0, y - 60);
+          }
+        }
+      }
+      return true;
+    }
+
+    revealRange(start, end, lineNumber) {
+      const ta = this.getElement('ta');
+      if (ta) {
+        ta.focus();
+        if (typeof ta.setSelectionRange === 'function') ta.setSelectionRange(start, end);
+      }
+      const scroll = this.getElement('scroll');
+      if (scroll && typeof lineNumber === 'number') {
+        scroll.scrollTop = Math.max(0, (lineNumber - 2) * 20);
+      }
+      return Boolean(ta);
+    }
+
+    bindEvents({onInput, onCaretClick} = {}) {
+      const ta = this.getElement('ta');
+      if (!ta) return false;
+      if (typeof onInput === 'function') {
+        ta.addEventListener('input', () => {
+          const current = this.getElement('ta');
+          if (current) onInput(current.value);
+        });
+        ta.addEventListener('keydown', e => {
+          if (e.key === 'Tab') {
+            e.preventDefault();
+            const current = this.getElement('ta');
+            if (!current) return;
+            current.setRangeText('  ', current.selectionStart, current.selectionEnd, 'end');
+            onInput(current.value);
+          }
+        });
+      }
+      if (typeof onCaretClick === 'function') {
+        ta.addEventListener('click', () => {
+          const current = this.getElement('ta');
+          if (current) onCaretClick(current.selectionStart);
+        });
+      }
+      return true;
+    }
+  }
+
+  class MountTimerRegistry {
+    constructor({setTimeoutFn, clearTimeoutFn, requestAnimationFrameFn, cancelAnimationFrameFn} = {}) {
+      this.setTimeoutFn = setTimeoutFn || globalThis.setTimeout.bind(globalThis);
+      this.clearTimeoutFn = clearTimeoutFn || globalThis.clearTimeout.bind(globalThis);
+      this.requestAnimationFrameFn = requestAnimationFrameFn
+        || (typeof globalThis.requestAnimationFrame === 'function'
+          ? globalThis.requestAnimationFrame.bind(globalThis)
+          : null);
+      this.cancelAnimationFrameFn = cancelAnimationFrameFn
+        || (typeof globalThis.cancelAnimationFrame === 'function'
+          ? globalThis.cancelAnimationFrame.bind(globalThis)
+          : null);
+      this.disposed = false;
+      this.pendingTimers = new Set();
+      this.keyedTimers = new Map();
+      this.pendingFrames = new Set();
+    }
+
+    isDisposed() {
+      return this.disposed;
+    }
+
+    get pendingCount() {
+      return this.pendingTimers.size + this.pendingFrames.size;
+    }
+
+    schedule(callback, delay = 0) {
+      if (this.disposed || typeof callback !== 'function') return null;
+      let handle = null;
+      let completed = false;
+      const run = () => {
+        completed = true;
+        if (handle !== null) this.pendingTimers.delete(handle);
+        if (this.disposed) return;
+        callback();
+      };
+      handle = this.setTimeoutFn(run, delay);
+      if (!completed && !this.disposed) {
+        this.pendingTimers.add(handle);
+      }
+      return handle;
+    }
+
+    scheduleKeyed(key, callback, delay = 0) {
+      if (this.disposed || typeof callback !== 'function') return null;
+      this.clearKey(key);
+      let handle = null;
+      let completed = false;
+      const run = () => {
+        completed = true;
+        if (handle !== null) {
+          this.pendingTimers.delete(handle);
+          if (this.keyedTimers.get(key) === handle) this.keyedTimers.delete(key);
+        }
+        if (this.disposed) return;
+        callback();
+      };
+      handle = this.setTimeoutFn(run, delay);
+      if (!completed && !this.disposed) {
+        this.pendingTimers.add(handle);
+        this.keyedTimers.set(key, handle);
+      }
+      return handle;
+    }
+
+    clearKey(key) {
+      if (!this.keyedTimers.has(key)) return false;
+      const handle = this.keyedTimers.get(key);
+      this.keyedTimers.delete(key);
+      this.pendingTimers.delete(handle);
+      this.clearTimeoutFn(handle);
+      return true;
+    }
+
+    clear(handle) {
+      if (handle === null || handle === undefined) return false;
+      const existed = this.pendingTimers.delete(handle);
+      for (const [key, current] of this.keyedTimers.entries()) {
+        if (current === handle) this.keyedTimers.delete(key);
+      }
+      if (existed) this.clearTimeoutFn(handle);
+      return existed;
+    }
+
+    scheduleFrame(callback) {
+      if (this.disposed || typeof callback !== 'function') return null;
+      if (!this.requestAnimationFrameFn) {
+        return this.schedule(callback, 0);
+      }
+      let handle = null;
+      let completed = false;
+      const run = () => {
+        completed = true;
+        if (handle !== null) this.pendingFrames.delete(handle);
+        if (this.disposed) return;
+        callback();
+      };
+      handle = this.requestAnimationFrameFn(run);
+      if (!completed && !this.disposed) {
+        this.pendingFrames.add(handle);
+      }
+      return handle;
+    }
+
+    dispose() {
+      if (this.disposed) return;
+      this.disposed = true;
+      for (const handle of this.pendingTimers) {
+        this.clearTimeoutFn(handle);
+      }
+      this.pendingTimers.clear();
+      this.keyedTimers.clear();
+      if (this.cancelAnimationFrameFn) {
+        for (const handle of this.pendingFrames) {
+          this.cancelAnimationFrameFn(handle);
+        }
+      }
+      this.pendingFrames.clear();
+    }
+  }
+
   function scanTagEnd(source, start) {
     let quote = '';
     for (let i = start; i < source.length; i += 1) {
@@ -352,6 +603,8 @@
     const rootEl = host.querySelector('.shb-root');
     let externalSourceEditor = null;
     const $ = id => host.querySelector(`#${id}`);
+    const sourceDrawer = new BuiltInSourceDrawerAdapter({queryById: $});
+    const timers = new MountTimerRegistry();
     const frame = $('frame');
     let src = String(options.source ?? '');
     let savedSource = String(options.savedSource ?? options.source ?? '');
@@ -490,6 +743,7 @@
     }
 
     function render(forceReload = false) {
+      if (timers.isDisposed()) return;
       try {
         runKeep = frame.contentWindow?.scrollY || 0;
       } catch (_) {
@@ -511,6 +765,7 @@
       if (badge) badge.textContent = policy.run ? 'Scripts running · sandboxed' : 'Preview · scripts don’t run here';
     }
     const onFrameMessage = e => {
+      if (timers.isDisposed()) return;
       if (e.source !== frame.contentWindow || !e.data) return;
       if (e.data.sullaPreviewLink != null) {
         const href = e.data.sullaPreviewLink;
@@ -537,12 +792,13 @@
     addEventListener('message', onFrameMessage);
     const hostGestureIsolator = new HostChromeGestureIsolator({
       documentRef: host.ownerDocument,
-      shouldReset: () => previewPolicy(editing, options.canRunScripts).run,
+      shouldReset: () => !timers.isDisposed() && previewPolicy(editing, options.canRunScripts).run,
       onReset: () => options.onPreviewBeforeLoad?.(),
     });
     hostGestureIsolator.attach();
     let canBackState = Boolean(options.canBack), canForwardState = Boolean(options.canForward);
     const setNavigationState = (canBack, canForward) => {
+      if (timers.isDisposed()) return;
       canBackState = Boolean(canBack); canForwardState = Boolean(canForward);
       const back = $('pBack'), forward = $('pForward');
       if (back) back.disabled = !canBack;
@@ -558,26 +814,31 @@
     rootEl.addEventListener('keydown', onHistoryKey);
 
     function setEditing(on) {
+      if (timers.isDisposed()) return;
       on = Boolean(on && !options.readOnly);
       editing = on;
-      options.onToolbarChange?.(on ? $('bar') : $('pTools').parentElement);
+      options.onToolbarChange?.(on ? $('bar') : $('pTools')?.parentElement);
       rootEl.classList.toggle('preview', !on);
-      $('editTog').classList.toggle('on', on);
-      $('editLbl').textContent = on ? 'Editing' : 'Editing off';
+      $('editTog')?.classList.toggle('on', on);
+      const editLbl = $('editLbl');
+      if (editLbl) editLbl.textContent = on ? 'Editing' : 'Editing off';
       if (!on) {
-        if ($('modal').classList.contains('on')) closeModal(true);
+        if ($('modal')?.classList.contains('on')) closeModal(true);
         closeLib();
         hideCtx();
         stopPick();
         hov = null;
         sel = null;
         draw();
-        $('probs').classList.remove('on')
+        $('probs')?.classList.remove('on');
       }
-      $('ta').readOnly = !on;
-      [...$('menus').children].forEach(b => b.classList.toggle('lock', !on && LOCKED.includes(b.dataset.m)));
+      sourceDrawer.setReadOnly(!on);
+      const menus = $('menus');
+      if (menus) [...menus.children].forEach(b => b.classList.toggle('lock', !on && LOCKED.includes(b.dataset.m)));
       render();
-      localStorage.setItem('sulla.htmlEditor.editing', on ? '1' : '0');
+      try {
+        localStorage.setItem('sulla.htmlEditor.editing', on ? '1' : '0');
+      } catch (_) {}
       toast(on ? 'Editing on · scripts paused while you edit' :
         options.canRunScripts === false ? 'Editing off · read-only preview, scripts don’t run here' :
         'Editing off · the page runs like a browser, scripts on')
@@ -590,19 +851,21 @@
     };
     if ($('pOpen')) $('pOpen').onclick = () => options.onOpenInBrowser();
     frame.addEventListener('load', () => {
+      if (timers.isDisposed()) return;
       const run = previewPolicy(editing, options.canRunScripts).run;
       if (!run && options.styleMode === 'cssom') applyCssomStyles(doc());
       if (!editing) return;
       const d = doc();
+      if (!d) return;
       if (runKeep) frame.contentWindow.scrollTo(0, runKeep);
       d.addEventListener('mouseover', e => {
         if (e.target === d.body || e.target === d.documentElement) return;
         hov = e.target;
-        clearTimeout(hideT);
+        timers.clearKey('hideHover');
         draw()
       });
       d.addEventListener('mouseleave', () => {
-        hideT = setTimeout(() => {
+        timers.scheduleKeyed('hideHover', () => {
           hov = null;
           draw()
         }, 350)
@@ -631,13 +894,14 @@
       d.addEventListener('keydown', keys);
       if (sel && !elOf(sel)) sel = null;
       draw();
-      if ($('wire').classList.contains('on')) buildWire()
+      if ($('wire')?.classList.contains('on')) buildWire()
     });
-    let hideT;
     ['tbSec', 'tbRow', 'tbMod', 'plusSec', 'plusMod'].forEach(id => {
-      $(id).onmouseenter = () => clearTimeout(hideT);
-      $(id).onmouseleave = () => {
-        hideT = setTimeout(() => {
+      const box = $(id);
+      if (!box) return;
+      box.onmouseenter = () => timers.clearKey('hideHover');
+      box.onmouseleave = () => {
+        timers.scheduleKeyed('hideHover', () => {
           hov = null;
           draw()
         }, 350)
@@ -663,8 +927,9 @@
     }
 
     function tb(id, el, where) {
-      const box = $(id),
-        r = rectOf(el),
+      const box = $(id);
+      if (!box) return;
+      const r = rectOf(el),
         k = kind(el);
       box.innerHTML = `<span>${label(el)}</span>` + [
         ['up', 'Move up', 'M12 19V5M5 12l7-7 7 7'],
@@ -693,51 +958,73 @@
     }
 
     function draw() {
+      if (timers.isDisposed()) return;
       ['olSec', 'olRow', 'olMod', 'tbSec', 'tbRow', 'tbMod', 'plusSec', 'plusMod'].forEach(i => {
-        $(i).style.display = 'none';
-        $(i).classList.remove('sel')
+        const el = $(i);
+        if (!el) return;
+        el.style.display = 'none';
+        el.classList.remove('sel');
       });
       const s = elOf(sel);
-      if (s && $('modal').classList.contains('on')) {
+      if (s && $('modal')?.classList.contains('on')) {
         const o = $({
           sec: 'olSec',
           row: 'olRow',
           mod: 'olMod'
         } [kind(s)]);
-        place(o, rectOf(s));
-        o.style.display = 'block';
-        o.classList.add('sel')
+        if (o) {
+          place(o, rectOf(s));
+          o.style.display = 'block';
+          o.classList.add('sel');
+        }
       }
-      if (!hov || !doc()?.contains(hov) || $('wire').classList.contains('on')) return;
+      if (!hov || !doc()?.contains(hov) || $('wire')?.classList.contains('on')) return;
       const c = chain(hov);
       if (c.sec) {
         const r = rectOf(c.sec);
-        place($('olSec'), r);
-        $('olSec').style.display = 'block';
+        const olSec = $('olSec');
+        if (olSec) {
+          place(olSec, r);
+          olSec.style.display = 'block';
+        }
         tb('tbSec', c.sec, 'left');
         const p = $('plusSec');
-        p.style.left = (r.l + r.w / 2) + 'px';
-        p.style.top = (r.t + r.h) + 'px';
-        p.style.display = 'grid'
+        if (p) {
+          p.style.left = (r.l + r.w / 2) + 'px';
+          p.style.top = (r.t + r.h) + 'px';
+          p.style.display = 'grid';
+        }
       }
       if (c.row) {
-        place($('olRow'), rectOf(c.row));
-        $('olRow').style.display = 'block';
+        const olRow = $('olRow');
+        if (olRow) {
+          place(olRow, rectOf(c.row));
+          olRow.style.display = 'block';
+        }
         tb('tbRow', c.row, 'left');
-        const r = rectOf(c.row);
-        $('tbRow').style.top = (r.t + 2) + 'px';
-        $('tbRow').style.left = (r.l + 2) + 'px'
+        const tbRow = $('tbRow');
+        if (tbRow) {
+          const r = rectOf(c.row);
+          tbRow.style.top = (r.t + 2) + 'px';
+          tbRow.style.left = (r.l + 2) + 'px';
+        }
       }
       if (c.mod) {
         const r = rectOf(c.mod);
-        place($('olMod'), r);
-        $('olMod').style.display = 'block';
+        const olMod = $('olMod');
+        if (olMod) {
+          place(olMod, r);
+          olMod.style.display = 'block';
+        }
         tb('tbMod', c.mod, 'right');
-        $('tbMod').style.top = Math.max(4, r.t - 27) + 'px';
+        const tbMod = $('tbMod');
+        if (tbMod) tbMod.style.top = Math.max(4, r.t - 27) + 'px';
         const p = $('plusMod');
-        p.style.left = (r.l + r.w / 2) + 'px';
-        p.style.top = (r.t + r.h + 2) + 'px';
-        p.style.display = 'grid'
+        if (p) {
+          p.style.left = (r.l + r.w / 2) + 'px';
+          p.style.top = (r.t + r.h + 2) + 'px';
+          p.style.display = 'grid';
+        }
       }
     }
     $('plusSec').onclick = () => openLib('sec', chain(hov).sec);
@@ -750,6 +1037,7 @@
       merge = false,
       label = nextLabel
     } = {}) {
+      if (timers.isDisposed()) return;
       if (v === src) return;
       nextLabel = 'Edit';
       const last = undo.at(-1);
@@ -765,14 +1053,14 @@
     }
 
     function afterChange(reload) {
-      $('ta').value = src;
+      if (timers.isDisposed()) return;
+      sourceDrawer.setValue(src);
       if (externalSourceEditor && fromSourceEditor(externalSourceEditor.getValue()) !== src) externalSourceEditor.setValue(src);
       renderCode();
       dirty();
       options.onChange?.(src);
       if (reload) {
-        clearTimeout(afterChange.t);
-        afterChange.t = setTimeout(render, 60)
+        timers.scheduleKeyed('afterChange', render, 60);
       }
     }
 
@@ -789,7 +1077,7 @@
       });
       src = u.s;
       afterChange(true);
-      if ($('modal').classList.contains('on')) setTimeout(fillModal, 120)
+      if ($('modal')?.classList.contains('on')) timers.schedule(fillModal, 120)
     }
 
     function doRedo() {
@@ -803,7 +1091,7 @@
       });
       src = r.s;
       afterChange(true);
-      if ($('modal').classList.contains('on')) setTimeout(fillModal, 120)
+      if ($('modal')?.classList.contains('on')) timers.schedule(fillModal, 120)
     }
 
     function act(a, el) {
@@ -813,7 +1101,7 @@
       if (a === 'gear') openSettings(el);
       if (a === 'ai') {
         openSettings(el);
-        setTimeout(() => $('askIn')?.focus(), 50)
+        timers.schedule(() => $('askIn')?.focus(), 50)
       }
       nextLabel = ({
         dup: 'Duplicated ',
@@ -893,7 +1181,7 @@
       });
       const el = elOf(k);
       if (el) el.style.setProperty(prop, val || '');
-      requestAnimationFrame(draw);
+      timers.scheduleFrame(draw);
       document.querySelectorAll('.shb-dv-f label').forEach(lb => {
         const inp = lb.parentElement.querySelector('input');
         if (inp && PROP[inp.id] === prop) {
@@ -945,10 +1233,12 @@
     let tab = 'content';
 
     function openSettings(el) {
+      if (timers.isDisposed() || !el) return;
+      const m = $('modal');
+      if (!m) return;
       sel = keyOf(el);
       modalSnap = src;
       const k = kind(el);
-      const m = $('modal');
       $('mh').style.background = `var(--${k})`;
       $('mTitle').textContent = label(el) + ' settings';
       if (!m.classList.contains('on') && !m.classList.contains('docked')) {
@@ -995,7 +1285,7 @@
         src = modalSnap;
         afterChange(true)
       }
-      $('modal').classList.remove('on');
+      $('modal')?.classList.remove('on');
       sel = null;
       modalSnap = null;
       draw()
@@ -1028,6 +1318,9 @@
     };
 
     function fillModal() {
+      if (timers.isDisposed()) return;
+      const mBody = $('mBody');
+      if (!mBody) return;
       const el = elOf(sel);
       if (!el) {
         closeModal(true);
@@ -1087,9 +1380,9 @@
       $('mBody').querySelectorAll('[data-reset]').forEach(c => c.onclick = ev => {
         ev.preventDefault();
         setStyle(k, c.dataset.reset, '');
-        setTimeout(() => {
+        timers.schedule(() => {
           render();
-          setTimeout(fillModal, 150)
+          timers.schedule(fillModal, 150)
         }, 50);
         toast('Reset to the page style', true)
       });
@@ -1191,7 +1484,7 @@
         nextLabel = 'Ask Sulla';
         setSrc(patchSource(src, current.start, current.end, replacement));
         $('askIn').value = '';
-        setTimeout(fillModal, 120);
+        timers.schedule(fillModal, 120);
         toast('Sulla change applied', true);
       };
     }
@@ -1237,9 +1530,9 @@
     $('fU').onclick = doUndo;
     $('fR').onclick = doRedo;
     $('mDock').onclick = () => {
-      $('modal').classList.toggle('docked');
+      $('modal')?.classList.toggle('docked');
       saveModalPos();
-      setTimeout(draw, 50)
+      timers.schedule(draw, 50)
     };
     (() => {
       let sx, sy, ox, oy;
@@ -1320,8 +1613,8 @@
     }
 
     function closeLib() {
-      $('lib').classList.remove('on');
-      $('dim').classList.remove('on')
+      $('lib')?.classList.remove('on');
+      $('dim')?.classList.remove('on')
     }
 
     function insert(i) {
@@ -1408,7 +1701,7 @@
     }
 
     function hideCtx() {
-      $('ctx').classList.remove('on')
+      $('ctx')?.classList.remove('on')
     }
     rootEl.addEventListener('click', e => {
       if (!e.target.closest('#ctx')) hideCtx()
@@ -1516,49 +1809,42 @@
     }
 
     function renderCode() {
-      if (typeof buildTree === 'function') setTimeout(buildTree, 200);
-      $('hl').innerHTML = highlight(src) + '\n';
-      const L = src.split('\n');
-      $('gut').textContent = L.map((_, i) => i + 1).join('\n');
-      $('ta').style.height = (L.length * 20 + 72) + 'px';
-      $('hl').parentElement.style.minWidth = Math.max(...L.map(l => l.length)) * 7.6 + 40 + 'px';
+      if (timers.isDisposed()) return;
+      if (typeof buildTree === 'function') timers.scheduleKeyed('buildTree', buildTree, 200);
+      sourceDrawer.renderSource(src, highlight);
       showBand()
     }
 
     function showBand() {
-      const r = sel && locate(sel),
-        b = $('band');
-      if (!r) {
-        b.style.display = 'none';
-        return
-      }
-      const a = lineAt(r.start),
-        z = lineAt(r.end);
-      b.style.display = 'block';
-      b.style.top = (12 + (a - 1) * 20) + 'px';
-      b.style.height = ((z - a + 1) * 20) + 'px';
-      if ($('code').classList.contains('on')) {
-        const sc = $('scroll'),
-          y = 12 + (a - 1) * 20;
-        if (y < sc.scrollTop || y > sc.scrollTop + sc.clientHeight - 60) sc.scrollTo({
-          top: y - 60,
-          behavior: 'smooth'
-        })
-      }
+      if (timers.isDisposed()) return;
+      const r = sel && locate(sel);
+      const lineRange = r ? {startLine: lineAt(r.start), endLine: lineAt(r.end)} : null;
+      sourceDrawer.showBand(lineRange, Boolean($('code')?.classList.contains('on')));
     }
 
-    $('ta').addEventListener('input', () => setSrc(fromSourceEditor($('ta').value), {
-      merge: true
-    }));
-    $('ta').addEventListener('keydown', e => {
-      if (e.key === 'Tab') {
-        e.preventDefault();
-        const t = $('ta');
-        t.setRangeText('  ', t.selectionStart, t.selectionEnd, 'end');
-        setSrc(fromSourceEditor(t.value), {
-          merge: true
-        })
-      }
+    sourceDrawer.bindEvents({
+      onInput: value => setSrc(fromSourceEditor(value), {merge: true}),
+      onCaretClick: c => {
+        const d = doc();
+        if (!d?.body) return;
+        let best = null;
+        [...d.body.querySelectorAll('*')].forEach(el => {
+          const r = locate(keyOf(el));
+          if (r && r.start <= c && c <= r.end && (!best || r.start >= best.r.start)) best = {
+            el,
+            r
+          };
+        });
+        if (best) {
+          lastPick = best.el;
+          hov = best.el;
+          best.el.scrollIntoView({
+            block: 'nearest',
+            behavior: 'smooth'
+          });
+          timers.schedule(draw, 300);
+        }
+      },
     });
     // ---------- dock + misc ----------
     host.querySelectorAll('.dev').forEach(b => b.onclick = () => {
@@ -1566,7 +1852,7 @@
       frame.style.width = b.dataset.w;
       $('stage').classList.toggle('narrow', b.dataset.w !== '100%');
       hov = null;
-      setTimeout(draw, 300)
+      timers.schedule(draw, 300)
     });
     $('bUndo').onclick = doUndo;
     $('bRedo').onclick = doRedo;
@@ -1621,24 +1907,31 @@
 
     function dirty() {
       const s = $('save');
+      if (!s) return;
       s.classList.add('dirty');
       // The host owns the real save state (setSaveState); only mark unsaved here.
-      s.lastElementChild.textContent = 'Not saved';
+      if (s.lastElementChild) s.lastElementChild.textContent = 'Not saved';
     }
 
     function toast(m, u) {
+      if (timers.isDisposed()) return;
       const t = $('toast');
+      if (!t) return;
       t.innerHTML = esc(m) + (u ? '<button id="tU">Undo</button>' : '');
       t.style.pointerEvents = u ? 'auto' : 'none';
-      if (u) $('tU').onclick = () => {
-        doUndo();
-        t.classList.remove('on')
-      };
+      if (u) {
+        const tU = $('tU');
+        if (tU) tU.onclick = () => {
+          doUndo();
+          t.classList.remove('on')
+        };
+      }
       t.classList.add('on');
-      clearTimeout(toast.t);
-      toast.t = setTimeout(() => {
-        t.classList.remove('on');
-        t.style.pointerEvents = 'none'
+      timers.scheduleKeyed('toast', () => {
+        const current = $('toast');
+        if (!current) return;
+        current.classList.remove('on');
+        current.style.pointerEvents = 'none'
       }, u ? 5000 : 2200)
     }
 
@@ -1719,11 +2012,13 @@
       $('bSource').classList.toggle('on', v === 'source');
       $('codeTitle').textContent = (v === 'source' ? 'Source code' : 'Source') + ' · ' + fileName();
       hov = null;
-      setTimeout(() => {
+      timers.schedule(() => {
         draw();
         showBand()
       }, 60);
-      localStorage.setItem('sulla.htmlEditor.view', v)
+      try {
+        localStorage.setItem('sulla.htmlEditor.view', v)
+      } catch (_) {}
     }
     let lastPageView = 'builder';
 
@@ -1747,7 +2042,7 @@
       if (view === 'builder') setView('workbench');
       const range = locate(sel);
       if (range && externalSourceEditor) externalSourceEditor.revealRange(range.start, range.end);
-      setTimeout(showBand, 80);
+      timers.schedule(showBand, 80);
       hov = el;
       draw()
     }
@@ -1769,39 +2064,21 @@
       addEventListener('mousemove', mv);
       addEventListener('mouseup', up)
     };
-    // source caret -> page
-    $('ta').addEventListener('click', () => {
-      const c = $('ta').selectionStart,
-        d = doc();
-      if (!d) return;
-      let best = null;
-      [...d.body.querySelectorAll('*')].forEach(el => {
-        const r = locate(keyOf(el));
-        if (r && r.start <= c && c <= r.end && (!best || r.start >= best.r.start)) best = {
-          el,
-          r
-        }
-      });
-      if (best) {
-        lastPick = best.el;
-        hov = best.el;
-        best.el.scrollIntoView({
-          block: 'nearest',
-          behavior: 'smooth'
-        });
-        setTimeout(draw, 300)
-      }
-    });
     // layers
     function toggleFly(on) {
-      $('fly').classList.toggle('on', on ?? !$('fly').classList.contains('on'));
-      if ($('fly').classList.contains('on')) buildTree()
+      const fly = $('fly');
+      if (!fly) return;
+      fly.classList.toggle('on', on ?? !fly.classList.contains('on'));
+      if (fly.classList.contains('on')) buildTree()
     }
     $('flyX').onclick = () => toggleFly(false);
 
     function buildTree() {
+      if (timers.isDisposed()) return;
       const d = doc();
-      if (!d?.body || !$('fly').classList.contains('on')) return;
+      const fly = $('fly');
+      const tree = $('tree');
+      if (!d?.body || !fly || !tree || !fly.classList.contains('on')) return;
       const rows = [];
       (function walk(el, dep) {
         [...el.children].forEach(c => {
@@ -1814,12 +2091,13 @@
           if (k !== 'mod') walk(c, dep + 1)
         })
       })(d.body, 0);
-      $('tree').innerHTML = rows.join('');
-      $('tree').querySelectorAll('div').forEach(r => {
+      tree.innerHTML = rows.join('');
+      tree.querySelectorAll('div').forEach(r => {
         const el = elOf({
           tag: r.dataset.t,
           i: +r.dataset.i
         });
+        if (!el) return;
         r.onmouseenter = () => {
           hov = el;
           draw()
@@ -1829,12 +2107,12 @@
             block: 'center',
             behavior: 'smooth'
           });
-          setTimeout(() => openSettings(el), 300)
+          timers.schedule(() => openSettings(el), 300)
         }
       })
     }
     // focus
-    const focusController = new FocusModeController({root: rootEl, controls: [$('bFocus'), $('pTools')], toast, redraw: draw, schedule: (callback, delay) => globalThis.setTimeout(callback, delay)});
+    const focusController = new FocusModeController({root: rootEl, controls: [$('bFocus'), $('pTools')], toast, redraw: draw, schedule: (callback, delay) => timers.schedule(callback, delay)});
     function toggleFocus() { focusController.toggle(); }
     $('bFocus').onclick = toggleFocus;
     $('pTools').onclick = toggleFocus;
@@ -1930,7 +2208,7 @@
         $('frN').textContent = q ? (src.split(q).length - 1) + ' found' : ''
       };
       $('frF').oninput = n;
-      setTimeout(() => $('frF').focus(), 30);
+      timers.schedule(() => $('frF')?.focus(), 30);
       $('frOne').onclick = () => {
         const q = $('frF').value;
         if (!q || !src.includes(q)) return;
@@ -1996,11 +2274,7 @@
         if (o[4] === 'source') {
           if (view === 'builder') setView('workbench');
           if (externalSourceEditor) externalSourceEditor.revealRange(o[5], o[6]);
-          else {
-            $('ta').focus();
-            $('ta').setSelectionRange(o[5], o[6]);
-            $('scroll').scrollTop = Math.max(0, (lineAt(o[5]) - 2) * 20)
-          }
+          else sourceDrawer.revealRange(o[5], o[6], lineAt(o[5]));
           return
         }
         if (o[3]) {
@@ -2008,7 +2282,7 @@
             block: 'center',
             behavior: 'smooth'
           });
-          setTimeout(() => openSettings(o[3]), 350)
+          timers.schedule(() => openSettings(o[3]), 350)
         }
       });
       $('probX').onclick = () => p.classList.remove('on');
@@ -2199,10 +2473,10 @@
     $('pUrl').onclick = event => { if (window.getSelection?.().toString()) return; copyPath(); };
     $('pCopy').onclick = copyPath;
     $('codeTitle').textContent = 'Source · ' + fileName();
-    if ($('bHist')) $('bHist').addEventListener('click', () => setTimeout(() => {
+    if ($('bHist')) $('bHist').addEventListener('click', () => timers.schedule(() => {
       const all = host.querySelector('#histAll');
       if (all) all.onclick = () => {
-        $('hist').classList.remove('on');
+        $('hist')?.classList.remove('on');
         options.onHistory();
       };
     }, 0));
@@ -2238,7 +2512,7 @@
       dr.classList.add('on');
     };
     $('editTog').disabled = Boolean(options.readOnly);
-    $('ta').value = src;
+    sourceDrawer.setValue(src);
     renderCode();
     render();
     // HTML files open as their designed page first. Editing is an explicit
@@ -2246,17 +2520,20 @@
     setEditing(false);
     if (options.sourceEditorFactory) {
       const sourceHost = host.querySelector('.shb-dv-ed');
-      sourceHost.innerHTML = '';
-      externalSourceEditor = options.sourceEditorFactory(sourceHost, {
-        value: src,
-        readOnly: Boolean(options.readOnly || !editing),
-        onChange(value) {
-          setSrc(fromSourceEditor(value), {
-            merge: true,
-            label: 'Source edit'
-          });
-        },
-      });
+      if (sourceHost) {
+        sourceHost.innerHTML = '';
+        externalSourceEditor = options.sourceEditorFactory(sourceHost, {
+          value: src,
+          readOnly: Boolean(options.readOnly || !editing),
+          onChange(value) {
+            if (timers.isDisposed()) return;
+            setSrc(fromSourceEditor(value), {
+              merge: true,
+              label: 'Source edit'
+            });
+          },
+        });
+      }
     }
 
     try {
@@ -2277,22 +2554,25 @@
 
     const api = {
       setSource(value) {
+        if (timers.isDisposed()) return;
         // Hosts echo every onChange back through setSource; an echo of the
         // current text must not reload the preview or reset the selection.
         if (String(value ?? '') === src) return;
         src = String(value ?? '');
-        $('ta').value = src;
+        sourceDrawer.setValue(src);
         if (externalSourceEditor && fromSourceEditor(externalSourceEditor.getValue()) !== src) externalSourceEditor.setValue(src);
         renderCode();
         render();
       },
       setSavedSource(value) {
+        if (timers.isDisposed()) return;
         const next = String(value ?? '');
         if (next === savedSource) return;
         savedSource = next;
         render(src === savedSource && Boolean(options.previewUrl));
       },
       syncSource(nextSource, nextSavedSource) {
+        if (timers.isDisposed()) return;
         const nextSrc = String(nextSource ?? '');
         const nextSaved = String(nextSavedSource ?? '');
         const srcChanged = nextSrc !== src;
@@ -2301,13 +2581,14 @@
         src = nextSrc;
         savedSource = nextSaved;
         if (srcChanged) {
-          $('ta').value = src;
+          sourceDrawer.setValue(src);
           if (externalSourceEditor && fromSourceEditor(externalSourceEditor.getValue()) !== src) externalSourceEditor.setValue(src);
           renderCode();
         }
         render(src === savedSource && Boolean(options.previewUrl));
       },
       syncPreview(nextSource, nextSavedSource, nextPreviewUrl) {
+        if (timers.isDisposed()) return;
         const nextSrc = String(nextSource ?? '');
         const nextSaved = String(nextSavedSource ?? '');
         const nextUrl = String(nextPreviewUrl ?? '');
@@ -2319,50 +2600,71 @@
         savedSource = nextSaved;
         options.previewUrl = nextUrl;
         if (srcChanged) {
-          $('ta').value = src;
+          sourceDrawer.setValue(src);
           if (externalSourceEditor && fromSourceEditor(externalSourceEditor.getValue()) !== src) externalSourceEditor.setValue(src);
           renderCode();
         }
         render(!urlChanged && src === savedSource && Boolean(options.previewUrl));
       },
       setPreviewUrl(value) {
+        if (timers.isDisposed()) return;
         const next = String(value ?? '');
         if (next === (options.previewUrl ?? '')) return;
         options.previewUrl = next;
         render();
       },
-      reload() { render(true); },
+      reload() {
+        if (timers.isDisposed()) return;
+        render(true);
+      },
       setSaveState(value) {
+        if (timers.isDisposed()) return;
         const save = $('save');
+        if (!save) return;
         save.classList.toggle('dirty', value !== 'saved');
-        save.lastElementChild.textContent = ({
-          saved: 'Saved',
-          saving: 'Saving…',
-          dirty: 'Not saved',
-          error: 'Not saved',
-          conflict: 'Conflict'
-        })[value] || value;
+        if (save.lastElementChild) {
+          save.lastElementChild.textContent = ({
+            saved: 'Saved',
+            saving: 'Saving…',
+            dirty: 'Not saved',
+            error: 'Not saved',
+            conflict: 'Conflict'
+          })[value] || value;
+        }
       },
       setNavigationState,
       setFilePath(path) {
+        if (timers.isDisposed()) return;
         filePath = new FilePathPresenter({filePath: path, fileName: fileName()}).resolve();
-        $('pUrl').firstElementChild.textContent = filePath; $('pUrl').title = filePath;
+        const pUrl = $('pUrl');
+        if (pUrl) {
+          if (pUrl.firstElementChild) pUrl.firstElementChild.textContent = filePath;
+          pUrl.title = filePath;
+        }
       },
       setPeers(peers) {
+        if (timers.isDisposed()) return;
         const box = host.querySelector('.shb-wb-pres');
+        if (!box) return;
         box.innerHTML = (Array.isArray(peers) ? peers : []).map(peer =>
           `<span title="${esc(peer.name || '')}">${esc((peer.name || '?')[0].toUpperCase())}</span>`).join('');
       },
       setReadOnly(value) {
+        if (timers.isDisposed()) return;
         options.readOnly = Boolean(value);
         if (options.readOnly) setEditing(false);
-        $('editTog').disabled = options.readOnly;
+        const editTog = $('editTog');
+        if (editTog) editTog.disabled = options.readOnly;
       },
       destroy() {
+        timers.dispose();
         removeEventListener('message', onFrameMessage);
+        removeEventListener('resize', draw);
         hostGestureIsolator.detach();
         rootEl.removeEventListener('keydown', onHistoryKey);
+        rootEl.removeEventListener('keydown', keys);
         externalSourceEditor?.destroy();
+        externalSourceEditor = null;
         host.innerHTML = '';
       },
     };
@@ -2384,7 +2686,9 @@
       ClipboardService,
       FocusModeController,
       PathCopyAction,
-      HostChromeGestureIsolator
+      HostChromeGestureIsolator,
+      BuiltInSourceDrawerAdapter,
+      MountTimerRegistry
     }
   };
 })(typeof globalThis !== 'undefined' ? globalThis : window);
