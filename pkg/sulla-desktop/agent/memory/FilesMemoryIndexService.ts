@@ -3,30 +3,26 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { constants as fsConstants, promises as fsp, type Stats } from 'node:fs';
-import path from 'node:path';
+import {
+  filesContainerJson,
+  filesContainerRequest,
+  FilesHttpError,
+  type FilesCallerContext,
+} from '../files/containerClient';
+import { SullaFilesUnreachableError } from '../files/desktopFilesTransport';
 
-import { sullaFilesPathsService } from '../../utils/sullaFilesPaths';
+export interface FilesMemoryIndexClient {
+  json<T>(path: string, context: FilesCallerContext, init?: RequestInit): Promise<T>;
+  request(path: string, context: FilesCallerContext, init?: RequestInit): Promise<Response>;
+}
+
+export interface FilesMemoryIndexReadOptions {
+  callerContext?: FilesCallerContext;
+  signal?: AbortSignal;
+}
 
 export interface FilesMemoryIndexPort {
-  readIndex(): Promise<string | null>;
-}
-
-export interface FilesMemoryIndexFileHandle {
-  read(buffer: Buffer, offset: number, length: number, position: number | null): Promise<{ bytesRead: number }>;
-  stat(): Promise<Pick<Stats, 'isFile' | 'dev' | 'ino'>>;
-  close(): Promise<void>;
-}
-
-export interface FilesMemoryIndexFs {
-  realpath(targetPath: string): Promise<string>;
-  lstat(targetPath: string): Promise<Pick<Stats, 'isDirectory' | 'isFile' | 'isSymbolicLink' | 'dev' | 'ino'>>;
-  open(targetPath: string, flags: number): Promise<FilesMemoryIndexFileHandle>;
-  constants?: {
-    O_RDONLY?: number;
-    O_NOFOLLOW?: number;
-    O_NONBLOCK?: number;
-  };
+  readIndex(options?: FilesMemoryIndexReadOptions): Promise<string | null>;
 }
 
 export interface FilesMemoryIndexLogger {
@@ -34,60 +30,66 @@ export interface FilesMemoryIndexLogger {
 }
 
 export interface FilesMemoryIndexServiceOptions {
-  resolveRoot?: () => string;
-  fs?: FilesMemoryIndexFs;
+  client?: FilesMemoryIndexClient;
+  callerContext?: FilesCallerContext;
   timeoutMs?: number;
   maxLines?: number;
   maxBytes?: number;
   logger?: FilesMemoryIndexLogger;
-  platform?: NodeJS.Platform;
+}
+
+interface FilesResolveResponse {
+  kind?: unknown;
+  fileId?: unknown;
 }
 
 interface ReadAttemptState {
   timedOut: boolean;
+  reader?: ReadableStreamDefaultReader<Uint8Array>;
 }
 
 /**
- * Safely reads and caps `Memory/MEMORY.md` from the active Sulla Files root
- * for per-turn prompt injection. Always read-only, symlink/FIFO/TOCTOU-hardened,
- * UTF-8 boundary-safe, and bounded by both line and byte caps.
+ * Safely reads and caps `/mnt/sulla-files/Memory/MEMORY.md` directly from
+ * Sulla's managed Files service for per-turn prompt injection. Always
+ * read-only, stream-bounded, UTF-8 boundary-safe, leak-free on cancellation,
+ * and bounded by both line and byte caps.
  */
 export class FilesMemoryIndexService implements FilesMemoryIndexPort {
-  static readonly DEFAULT_TIMEOUT_MS = 500;
+  static readonly DEFAULT_TIMEOUT_MS = 1_500;
   static readonly DEFAULT_MAX_LINES = 200;
   static readonly DEFAULT_MAX_BYTES = 8_192;
   static readonly READ_OVERHEAD_BYTES = 512;
+  static readonly INDEX_PATH = '/mnt/sulla-files/Memory/MEMORY.md';
   static readonly SOURCE_HEADER = 'Source: /mnt/sulla-files/Memory/MEMORY.md';
   static readonly TRUNCATION_NOTICE =
     '[Truncated: Memory/MEMORY.md exceeded the 200-line / 8 KB limit. Prune stale entries or move details into linked topic files under Memory/.]';
 
-  private static readonly PROTECTED_SEGMENTS: ReadonlySet<string> = new Set([
-    'wallet',
-    'wallets',
-    'crypto-wallet',
-    'vault',
-    'vaults',
-    'private-files-quarantine',
-  ]);
-
-  private static readonly MISSING_PATH_CODES: ReadonlySet<string> = new Set([
-    'ENOENT',
-    'ENOTDIR',
-  ]);
-
   private static readonly INDEX_TAG_RE = /<(\/?file_memory_index\b)/gi;
 
-  private readonly resolveRoot: () => string;
-  private readonly fs: FilesMemoryIndexFs;
+  private static readonly SILENT_HTTP_STATUSES: ReadonlySet<number> = new Set([
+    404,
+    423,
+    503,
+  ]);
+
+  private static readonly SILENT_ERROR_MESSAGES: readonly string[] = [
+    'Desktop Files transport is not available in this runtime',
+    'Sulla Files could not resolve the local principal',
+  ];
+
+  private static readonly SILENT_STATUS_MESSAGE_RE =
+    /\b(?:Sulla Files returned|HTTP|status)\s+(?:404|423|503)\b|^(?:404|423|503)\b/i;
+
+  private readonly client: FilesMemoryIndexClient;
+  private readonly defaultCallerContext?: FilesCallerContext;
   private readonly timeoutMs: number;
   private readonly maxLines: number;
   private readonly maxBytes: number;
   private readonly logger: FilesMemoryIndexLogger;
-  private readonly platform: NodeJS.Platform;
 
   constructor(options: FilesMemoryIndexServiceOptions = {}) {
-    this.resolveRoot = options.resolveRoot ?? (() => sullaFilesPathsService.resolveUserRoot().activePath);
-    this.fs = options.fs ?? FilesMemoryIndexService.createDefaultFs();
+    this.client = options.client ?? FilesMemoryIndexService.createDefaultClient();
+    this.defaultCallerContext = options.callerContext;
     this.timeoutMs = typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
       ? options.timeoutMs
       : FilesMemoryIndexService.DEFAULT_TIMEOUT_MS;
@@ -98,211 +100,154 @@ export class FilesMemoryIndexService implements FilesMemoryIndexPort {
       ? Math.floor(options.maxBytes)
       : FilesMemoryIndexService.DEFAULT_MAX_BYTES;
     this.logger = options.logger ?? console;
-    this.platform = options.platform ?? process.platform;
   }
 
-  async readIndex(): Promise<string | null> {
+  async readIndex(options?: FilesMemoryIndexReadOptions): Promise<string | null> {
+    const externalSignal = options?.signal;
+    if (externalSignal?.aborted) return null;
+
+    const callerContext = this.resolveCallerContext(options?.callerContext);
+    const controller = new AbortController();
     const attempt: ReadAttemptState = { timedOut: false };
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let onExternalAbort: (() => void) | undefined;
 
-    const workPromise = this.readIndexInternal(attempt).catch((error) => {
-      if (!attempt.timedOut) {
-        this.warn(`Unexpected error reading Memory/MEMORY.md (${ FilesMemoryIndexService.errorCode(error) }).`);
-      }
+    const abortPromise = externalSignal
+      ? new Promise<null>((resolve) => {
+        onExternalAbort = () => {
+          // Bare abort() emits a plain AbortError so FilesTransportFailureClassifier
+          // never treats caller cancellation as a transport timeout or resets Desktop's TLS pool.
+          controller.abort();
+          void attempt.reader?.cancel().catch(() => undefined);
+          resolve(null);
+        };
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      })
+      : undefined;
+
+    if (externalSignal?.aborted) {
+      if (onExternalAbort) externalSignal.removeEventListener('abort', onExternalAbort);
+      return null;
+    }
+
+    const workPromise = this.readIndexInternal(attempt, callerContext, controller.signal, externalSignal).catch((error) => {
+      if (this.shouldIgnoreError(error, attempt, externalSignal)) return null;
+      this.warn(`Unexpected error reading Memory/MEMORY.md (${ FilesMemoryIndexService.describeError(error) }).`);
       return null;
     });
 
     const timeoutPromise = new Promise<null>((resolve) => {
       timer = setTimeout(() => {
         attempt.timedOut = true;
+        // Bare abort() only — never a timeout signal or timeout-worded reason —
+        // so sullaFilesTls.ts does not tear down Desktop's shared undici pool.
+        controller.abort();
+        void attempt.reader?.cancel().catch(() => undefined);
         this.warn(`Timed out reading Memory/MEMORY.md after ${ this.timeoutMs }ms.`);
         resolve(null);
       }, this.timeoutMs);
       timer.unref?.();
     });
 
+    const contenders: Promise<string | null>[] = abortPromise
+      ? [workPromise, timeoutPromise, abortPromise]
+      : [workPromise, timeoutPromise];
+
     try {
-      return await Promise.race([workPromise, timeoutPromise]);
+      return await Promise.race(contenders);
     } finally {
       if (timer !== undefined) clearTimeout(timer);
+      if (externalSignal && onExternalAbort) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
     }
   }
 
-  private async readIndexInternal(attempt: ReadAttemptState): Promise<string | null> {
-    let rawRoot: string;
+  private async readIndexInternal(
+    attempt: ReadAttemptState,
+    callerContext: FilesCallerContext,
+    signal: AbortSignal,
+    externalSignal?: AbortSignal,
+  ): Promise<string | null> {
+    const resolveEndpoint = `/v1/files/resolve?path=${ encodeURIComponent(FilesMemoryIndexService.INDEX_PATH) }`;
+    let resolved: FilesResolveResponse;
     try {
-      rawRoot = this.resolveRoot();
+      resolved = await this.client.json<FilesResolveResponse>(resolveEndpoint, callerContext, {
+        method: 'GET',
+        signal,
+      });
     } catch (error) {
-      if (attempt.timedOut) return null;
-      this.warn(`Failed to resolve Sulla Files root: ${ FilesMemoryIndexService.describeError(error) }`);
+      if (this.shouldIgnoreError(error, attempt, externalSignal)) return null;
+      this.warn(`Failed to resolve Memory/MEMORY.md (${ FilesMemoryIndexService.describeError(error) }).`);
+      return null;
+    }
+    if (attempt.timedOut || externalSignal?.aborted) return null;
+
+    if (!resolved || typeof resolved !== 'object') {
+      this.warn('Rejected Memory/MEMORY.md: resolve response was malformed.');
+      return null;
+    }
+    if (resolved.kind !== 'file') {
+      const kindLabel = typeof resolved.kind === 'string' && resolved.kind.trim()
+        ? resolved.kind.trim().slice(0, 32)
+        : 'invalid';
+      this.warn(`Rejected Memory/MEMORY.md: resolved kind was ${ kindLabel }.`);
+      return null;
+    }
+    const fileId = typeof resolved.fileId === 'string' ? resolved.fileId.trim() : '';
+    if (!fileId) {
+      this.warn('Rejected Memory/MEMORY.md: resolve response missing fileId.');
       return null;
     }
 
-    if (typeof rawRoot !== 'string' || !rawRoot.trim()) {
-      if (!attempt.timedOut) this.warn('Resolved Sulla Files root was empty.');
-      return null;
-    }
-
-    if (this.isProtectedPath(rawRoot)) {
-      if (!attempt.timedOut) this.warn('Refused protected Sulla Files root path.');
-      return null;
-    }
-
-    let realRoot: string;
+    const downloadEndpoint = `/v1/files/${ encodeURIComponent(fileId) }/download`;
+    let response: Response;
     try {
-      realRoot = await this.fs.realpath(rawRoot);
+      response = await this.client.request(downloadEndpoint, callerContext, {
+        method: 'GET',
+        signal,
+      });
     } catch (error) {
-      if (attempt.timedOut || FilesMemoryIndexService.isMissingPathError(error)) return null;
-      this.warn(`Failed to resolve realpath for Sulla Files root (${ FilesMemoryIndexService.errorCode(error) }).`);
-      return null;
-    }
-    if (attempt.timedOut) return null;
-
-    if (this.isProtectedPath(realRoot)) {
-      this.warn('Refused protected resolved Sulla Files root path.');
+      if (this.shouldIgnoreError(error, attempt, externalSignal)) return null;
+      this.warn(`Failed to download Memory/MEMORY.md (${ FilesMemoryIndexService.describeError(error) }).`);
       return null;
     }
 
-    let rootStat: Pick<Stats, 'isDirectory' | 'isFile' | 'isSymbolicLink' | 'dev' | 'ino'>;
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     try {
-      rootStat = await this.fs.lstat(realRoot);
-    } catch (error) {
-      if (attempt.timedOut || FilesMemoryIndexService.isMissingPathError(error)) return null;
-      this.warn(`Failed to stat Sulla Files root (${ FilesMemoryIndexService.errorCode(error) }).`);
-      return null;
-    }
-    if (attempt.timedOut) return null;
-    if (!rootStat.isDirectory()) return null;
-
-    const memoryDir = path.join(realRoot, 'Memory');
-    let memoryDirStat: Pick<Stats, 'isDirectory' | 'isFile' | 'isSymbolicLink' | 'dev' | 'ino'>;
-    try {
-      memoryDirStat = await this.fs.lstat(memoryDir);
-    } catch (error) {
-      if (attempt.timedOut || FilesMemoryIndexService.isMissingPathError(error)) return null;
-      this.warn(`Failed to lstat Memory directory (${ FilesMemoryIndexService.errorCode(error) }).`);
-      return null;
-    }
-    if (attempt.timedOut) return null;
-
-    if (memoryDirStat.isSymbolicLink() || !memoryDirStat.isDirectory()) {
-      this.warn('Rejected Memory directory: must be a real non-symlink directory.');
-      return null;
-    }
-
-    const pinnedMemoryDir = { dev: memoryDirStat.dev, ino: memoryDirStat.ino };
-
-    let realMemoryDir: string;
-    try {
-      realMemoryDir = await this.fs.realpath(memoryDir);
-    } catch (error) {
-      if (attempt.timedOut || FilesMemoryIndexService.isMissingPathError(error)) return null;
-      this.warn(`Failed to resolve realpath for Memory directory (${ FilesMemoryIndexService.errorCode(error) }).`);
-      return null;
-    }
-    if (attempt.timedOut) return null;
-
-    if (!this.isDirectChildOf(realRoot, realMemoryDir, 'Memory') || this.isProtectedPath(realMemoryDir)) {
-      this.warn('Rejected Memory directory: resolved path escaped Sulla Files root.');
-      return null;
-    }
-
-    const target = path.join(realMemoryDir, 'MEMORY.md');
-    let targetStat: Pick<Stats, 'isDirectory' | 'isFile' | 'isSymbolicLink' | 'dev' | 'ino'>;
-    try {
-      targetStat = await this.fs.lstat(target);
-    } catch (error) {
-      if (attempt.timedOut || FilesMemoryIndexService.isMissingPathError(error)) return null;
-      this.warn(`Failed to lstat Memory/MEMORY.md (${ FilesMemoryIndexService.errorCode(error) }).`);
-      return null;
-    }
-    if (attempt.timedOut) return null;
-
-    if (targetStat.isSymbolicLink() || !targetStat.isFile()) {
-      this.warn('Rejected Memory/MEMORY.md: must be a regular non-symlink file.');
-      return null;
-    }
-
-    let realTarget: string;
-    try {
-      realTarget = await this.fs.realpath(target);
-    } catch (error) {
-      if (attempt.timedOut || FilesMemoryIndexService.isMissingPathError(error)) return null;
-      this.warn(`Failed to resolve realpath for Memory/MEMORY.md (${ FilesMemoryIndexService.errorCode(error) }).`);
-      return null;
-    }
-    if (attempt.timedOut) return null;
-
-    if (!this.isDirectChildOf(realMemoryDir, realTarget, 'MEMORY.md') || this.isProtectedPath(realTarget)) {
-      this.warn('Rejected Memory/MEMORY.md: resolved path escaped Memory directory.');
-      return null;
-    }
-
-    const flags = this.openFlags();
-    let handle: FilesMemoryIndexFileHandle | undefined;
-    try {
-      try {
-        handle = await this.fs.open(realTarget, flags);
-      } catch (error) {
-        if (attempt.timedOut || FilesMemoryIndexService.isMissingPathError(error)) return null;
-        this.warn(`Failed to open Memory/MEMORY.md (${ FilesMemoryIndexService.errorCode(error) }).`);
+      if (attempt.timedOut || externalSignal?.aborted) return null;
+      if (response.status === 204) return null;
+      if (response.ok === false) {
+        if (FilesMemoryIndexService.SILENT_HTTP_STATUSES.has(response.status)) return null;
+        this.warn(`Failed to download Memory/MEMORY.md (HTTP ${ response.status }).`);
         return null;
       }
-      if (attempt.timedOut) return null;
+      if (!response.body) return null;
 
-      // Parent-dir TOCTOU guard: verify Memory/ identity did not change across open().
-      let memoryDirAfterOpen: Pick<Stats, 'isDirectory' | 'isFile' | 'isSymbolicLink' | 'dev' | 'ino'>;
-      try {
-        memoryDirAfterOpen = await this.fs.lstat(memoryDir);
-      } catch (error) {
-        if (attempt.timedOut) return null;
-        this.warn(`Memory directory failed post-open lstat (${ FilesMemoryIndexService.errorCode(error) }).`);
-        return null;
-      }
-      if (attempt.timedOut) return null;
-
-      if (
-        memoryDirAfterOpen.isSymbolicLink()
-        || !memoryDirAfterOpen.isDirectory()
-        || memoryDirAfterOpen.dev !== pinnedMemoryDir.dev
-        || memoryDirAfterOpen.ino !== pinnedMemoryDir.ino
-      ) {
-        this.warn('Rejected Memory/MEMORY.md: Memory directory changed during open.');
-        return null;
-      }
-
-      // Target file TOCTOU guard: verify opened descriptor matches lstat(target).
-      let handleStat: Pick<Stats, 'isFile' | 'dev' | 'ino'>;
-      try {
-        handleStat = await handle.stat();
-      } catch (error) {
-        if (attempt.timedOut) return null;
-        this.warn(`Failed to stat opened Memory/MEMORY.md handle (${ FilesMemoryIndexService.errorCode(error) }).`);
-        return null;
-      }
-      if (attempt.timedOut) return null;
-
-      if (!handleStat.isFile() || handleStat.dev !== targetStat.dev || handleStat.ino !== targetStat.ino) {
-        this.warn('Rejected Memory/MEMORY.md: opened descriptor is not the verified regular file.');
-        return null;
-      }
-
-      // Bounded short-read loop with +1 sentinel byte to detect read-limit overflow.
+      // Bounded stream read with +1 sentinel byte to detect read-limit overflow.
       const readLimit = this.maxBytes + Math.max(FilesMemoryIndexService.READ_OVERHEAD_BYTES, this.maxLines + 4);
       const buf = Buffer.alloc(readLimit + 1);
       let offset = 0;
+
+      reader = response.body.getReader();
+      attempt.reader = reader;
       while (offset < buf.length) {
-        let bytesRead: number;
+        if (attempt.timedOut || externalSignal?.aborted) return null;
+        let chunk: ReadableStreamReadResult<Uint8Array>;
         try {
-          ({ bytesRead } = await handle.read(buf, offset, buf.length - offset, null));
+          chunk = await reader.read();
         } catch (error) {
-          if (attempt.timedOut) return null;
-          this.warn(`Failed reading Memory/MEMORY.md (${ FilesMemoryIndexService.errorCode(error) }).`);
+          if (this.shouldIgnoreError(error, attempt, externalSignal)) return null;
+          this.warn(`Failed reading Memory/MEMORY.md (${ FilesMemoryIndexService.describeError(error) }).`);
           return null;
         }
-        if (attempt.timedOut) return null;
-        if (bytesRead <= 0) break;
-        offset += Math.min(bytesRead, buf.length - offset);
+        if (attempt.timedOut || externalSignal?.aborted) return null;
+        if (chunk.done) break;
+        const value = chunk.value;
+        if (!value || value.byteLength === 0) continue;
+        const bytesToCopy = Math.min(value.byteLength, buf.length - offset);
+        Buffer.from(value.buffer, value.byteOffset, value.byteLength).copy(buf, offset, 0, bytesToCopy);
+        offset += bytesToCopy;
       }
 
       const readSlice = buf.subarray(0, offset);
@@ -319,8 +264,18 @@ export class FilesMemoryIndexService implements FilesMemoryIndexPort {
 
       return this.formatPayload(raw.toString('utf8'), exceededReadLimit);
     } finally {
-      if (handle) {
-        await handle.close().catch(() => undefined);
+      attempt.reader = undefined;
+      if (reader) {
+        // Cancel BEFORE releaseLock() so FilesTransportConcurrencyMeter observes
+        // reader.cancel() settling and decrements bodyOpen cleanly.
+        await reader.cancel().catch(() => undefined);
+        try {
+          reader.releaseLock();
+        } catch {
+          // Ignore lock release errors after cancellation.
+        }
+      } else {
+        await response.body?.cancel().catch(() => undefined);
       }
     }
   }
@@ -388,51 +343,56 @@ export class FilesMemoryIndexService implements FilesMemoryIndexPort {
     return result;
   }
 
-  private openFlags(): number {
-    const constants = this.fs.constants ?? fsConstants;
-    return (constants.O_RDONLY ?? fsConstants.O_RDONLY ?? 0)
-      | (constants.O_NOFOLLOW ?? fsConstants.O_NOFOLLOW ?? 0)
-      | (constants.O_NONBLOCK ?? fsConstants.O_NONBLOCK ?? 0);
+  private resolveCallerContext(override?: FilesCallerContext): FilesCallerContext {
+    if (override) {
+      return this.defaultCallerContext
+        ? { ...this.defaultCallerContext, ...override }
+        : override;
+    }
+    return this.defaultCallerContext ?? {};
   }
 
-  private isProtectedPath(targetPath: string): boolean {
-    const segments = targetPath
-      .split(/[\\/]+/)
-      .filter(Boolean)
-      .map((segment) => segment.toLowerCase());
-    return segments.some((segment) => FilesMemoryIndexService.PROTECTED_SEGMENTS.has(segment));
-  }
-
-  private normalizeForContainment(targetPath: string): string {
-    const resolved = path.resolve(targetPath);
-    return this.platform === 'darwin' || this.platform === 'win32'
-      ? resolved.toLowerCase()
-      : resolved;
-  }
-
-  private isDirectChildOf(parentDir: string, candidatePath: string, expectedBasename: string): boolean {
-    const normalizedParent = this.normalizeForContainment(parentDir);
-    const normalizedCandidate = this.normalizeForContainment(candidatePath);
-    const expected = this.normalizeForContainment(path.join(parentDir, expectedBasename));
-    if (normalizedCandidate !== expected) return false;
-    const relative = path.relative(normalizedParent, normalizedCandidate);
-    return relative !== ''
-      && relative !== '..'
-      && !relative.startsWith(`..${ path.sep }`)
-      && !path.isAbsolute(relative)
-      && !relative.includes(path.sep);
+  private shouldIgnoreError(
+    error: unknown,
+    attempt: ReadAttemptState,
+    externalSignal?: AbortSignal,
+  ): boolean {
+    if (attempt.timedOut) return true;
+    if (externalSignal?.aborted && !attempt.timedOut) return true;
+    if (error instanceof FilesHttpError) {
+      return FilesMemoryIndexService.SILENT_HTTP_STATUSES.has(error.status);
+    }
+    const status = FilesMemoryIndexService.httpStatus(error);
+    if (status !== undefined) {
+      return FilesMemoryIndexService.SILENT_HTTP_STATUSES.has(status);
+    }
+    if (error instanceof SullaFilesUnreachableError) return true;
+    if (error && typeof error === 'object') {
+      const record = error as { name?: unknown; code?: unknown };
+      if (record.name === 'SullaFilesUnreachableError' || record.code === 'SULLA_FILES_UNREACHABLE') {
+        return true;
+      }
+    }
+    const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+    if (message) {
+      if (FilesMemoryIndexService.SILENT_ERROR_MESSAGES.some((phrase) => message.includes(phrase))) {
+        return true;
+      }
+      if (FilesMemoryIndexService.SILENT_STATUS_MESSAGE_RE.test(message)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private warn(message: string): void {
     this.logger.warn(`[FilesMemoryIndexService] ${ message }`);
   }
 
-  private static createDefaultFs(): FilesMemoryIndexFs {
+  private static createDefaultClient(): FilesMemoryIndexClient {
     return {
-      realpath: (targetPath) => fsp.realpath(targetPath),
-      lstat: (targetPath) => fsp.lstat(targetPath),
-      open: (targetPath, flags) => fsp.open(targetPath, flags),
-      constants: fsConstants,
+      json: filesContainerJson,
+      request: filesContainerRequest,
     };
   }
 
@@ -461,9 +421,13 @@ export class FilesMemoryIndexService implements FilesMemoryIndexPort {
     return 0;
   }
 
-  private static isMissingPathError(error: unknown): boolean {
-    const code = FilesMemoryIndexService.rawErrorCode(error);
-    return code !== undefined && FilesMemoryIndexService.MISSING_PATH_CODES.has(code);
+  private static httpStatus(error: unknown): number | undefined {
+    if (error instanceof FilesHttpError) return error.status;
+    if (error && typeof error === 'object' && 'status' in error) {
+      const status = (error as { status?: unknown }).status;
+      if (typeof status === 'number' && Number.isFinite(status)) return status;
+    }
+    return undefined;
   }
 
   private static rawErrorCode(error: unknown): string | undefined {
@@ -473,12 +437,13 @@ export class FilesMemoryIndexService implements FilesMemoryIndexPort {
     return undefined;
   }
 
-  private static errorCode(error: unknown): string {
-    return FilesMemoryIndexService.rawErrorCode(error) ?? 'unknown';
-  }
-
+  /** Concise metadata-only error descriptor; never logs file contents, messages, or tokens. */
   private static describeError(error: unknown): string {
-    if (error instanceof Error && error.message) return error.message;
-    return FilesMemoryIndexService.errorCode(error);
+    const status = FilesMemoryIndexService.httpStatus(error);
+    if (status !== undefined) return `HTTP ${ status }`;
+    const code = FilesMemoryIndexService.rawErrorCode(error);
+    if (code) return code;
+    if (error instanceof Error && error.name) return error.name;
+    return 'unknown';
   }
 }
