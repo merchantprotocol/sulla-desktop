@@ -4,12 +4,13 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import {
-  TWILIO_ALLOWED_HOSTS,
   TWILIO_CALL_UPDATE_STATUSES,
   TWILIO_CALLBACK_METHODS,
   TWILIO_DEADLINE_MS,
+  TWILIO_EXTENDED_DEADLINE_MS,
   TWILIO_HTTP_METHODS,
   TWILIO_NUMBER_TYPES,
+  TWILIO_RECORDING_FORMATS,
   TWILIO_SUBACCOUNT_STATUSES,
   TWILIO_USAGE_SUBRESOURCES,
   TwilioEndpoints,
@@ -73,7 +74,7 @@ const TWIML_APP_FIELDS: Readonly<InputSchemaDef> = Object.freeze({
 
 const loader = () => import('./TwilioWorker');
 
-/** Builds the 27 Twilio tool manifests using template-literal names for bundled-tools parity compliance. */
+/** Builds the 28 Twilio tool manifests using template-literal names for bundled-tools parity compliance. */
 export class TwilioToolManifestFactory {
   private readonly endpoints = new TwilioEndpoints();
 
@@ -148,6 +149,8 @@ export class TwilioToolManifestFactory {
         },
         'read',
         'read',
+        false,
+        TWILIO_EXTENDED_DEADLINE_MS,
       ),
       this.create(
         'list_alerts',
@@ -246,7 +249,7 @@ export class TwilioToolManifestFactory {
         true,
       ),
 
-      // Voice (5)
+      // Voice (6)
       this.create(
         'make_call',
         this.describe('make_call'),
@@ -320,6 +323,21 @@ export class TwilioToolManifestFactory {
         },
         'read',
         'read',
+      ),
+      this.create(
+        'download_recording',
+        this.describe('download_recording'),
+        {
+          recordingSid:  { type: 'string', description: 'Twilio Recording SID (RE...) to download.' },
+          format:        { type: 'enum', enum: [...TWILIO_RECORDING_FORMATS], optional: true, default: 'mp3', description: 'Audio format to download: mp3 or wav (default mp3).' },
+          outputPath:    { type: 'string', optional: true, description: 'Optional safe local file path to save the recording audio (tmp, /mnt/sulla-files, workspace, or non-hidden user home directory).' },
+          includeBase64: { type: 'boolean', optional: true, description: 'Include base64 audio in the response (auto-included when outputPath is omitted and file is <= 5 MiB).' },
+          subaccountSid: SUBACCOUNT_SID_FIELD,
+        },
+        'read',
+        'read',
+        false,
+        TWILIO_EXTENDED_DEADLINE_MS,
       ),
 
       // Messaging (3)
@@ -403,7 +421,7 @@ export class TwilioToolManifestFactory {
         this.describe('list_messaging_services'),
         {
           pageSize:  PAGE_SIZE_FIELD,
-          pageUrl:   { type: 'string', optional: true, description: 'Next page URL on https://messaging.twilio.com/v1/... returned in meta.next_page_url.' },
+          pageUrl:   { type: 'string', optional: true, description: 'Next page URL on the account\'s official messaging*.twilio.com/v1/... host returned in meta.next_page_url.' },
           pageToken: { type: 'string', optional: true, description: 'Opaque PageToken for messaging.twilio.com pagination.' },
         },
         'read',
@@ -413,14 +431,15 @@ export class TwilioToolManifestFactory {
       // Raw Escape Hatch (1)
       this.create(
         'raw_request',
-        'Send a validated request to an allowlisted Twilio API host using a canonical relative path. Destructive/chargeable actions require raw boolean confirm: true.',
+        'Send a validated request to any official *.twilio.com API host using a canonical relative path. Supports GET/POST/PUT/PATCH/DELETE, form or JSON bodies (max 256 KiB), and safe custom headers. Destructive/chargeable actions require raw boolean confirm: true.',
         {
-          path:    { type: 'string', description: 'Canonical relative Twilio API path starting with / (no hostname, no query string, no traversal).' },
-          method:  { type: 'enum', enum: [...TWILIO_HTTP_METHODS], default: 'GET', optional: true, description: 'HTTP method (GET, POST, PUT, DELETE). Defaults to GET.' },
-          host:    { type: 'enum', enum: [...TWILIO_ALLOWED_HOSTS], default: 'api.twilio.com', optional: true, description: 'Allowlisted Twilio API host. Defaults to api.twilio.com.' },
-          query:   { type: 'object', optional: true, description: 'Flat URL query parameters (scalars or scalar arrays for repeated keys).' },
-          body:    { type: 'object', optional: true, description: 'Flat form parameters for POST/PUT requests (encoded by Vault as application/x-www-form-urlencoded).' },
-          headers: { type: 'object', optional: true, description: 'Caller-supplied headers are not supported (must be omitted or {}).' },
+          path:         { type: 'string', description: 'Canonical relative Twilio API path starting with / (no hostname, no query string, no traversal).' },
+          method:       { type: 'enum', enum: [...TWILIO_HTTP_METHODS], default: 'GET', optional: true, description: 'HTTP method (GET, POST, PUT, PATCH, DELETE). Defaults to GET.' },
+          host:         { type: 'string', default: 'api.twilio.com', optional: true, description: 'Official *.twilio.com API hostname (including regional hosts such as api.ie1.twilio.com or messaging.au1.twilio.com). Defaults to api.twilio.com.' },
+          query:        { type: 'object', optional: true, description: 'Flat URL query parameters (scalars or scalar arrays for repeated keys).' },
+          body:         { type: 'object', optional: true, description: 'Request body for POST/PUT/PATCH requests (flat form parameters when bodyEncoding is "form", or JSON object when bodyEncoding is "json"; max 256 KiB).' },
+          bodyEncoding: { type: 'enum', enum: ['form', 'json'], default: 'form', optional: true, description: 'Body encoding for POST/PUT/PATCH: "form" (application/x-www-form-urlencoded, default) or "json" (application/json).' },
+          headers:      { type: 'object', optional: true, description: 'Optional safe non-security custom HTTP headers (e.g. Idempotency-Key, X-Twilio-Webhook-Enabled, Accept). Authorization, Cookie, Host, Content-Type, hop-by-hop, Proxy-*, and X-Forwarded-* headers are blocked.' },
         },
         'execute',
         'irreversible',
@@ -440,6 +459,7 @@ export class TwilioToolManifestFactory {
     operation: ToolOperation,
     sideEffect: ToolSideEffect,
     supportsConfirm = false,
+    deadlineMs = TWILIO_DEADLINE_MS,
   ): ToolManifest {
     return {
       name:            `twilio_${ shortName }`,
@@ -453,10 +473,10 @@ export class TwilioToolManifestFactory {
       operationTypes:  [operation],
       executionTarget: 'desktop-local',
       placements:      ['desktop'],
-      relayable:       false,
+      relayable:       true,
       credential:      { integration: 'twilio' },
       sideEffect,
-      deadlineMs:      TWILIO_DEADLINE_MS,
+      deadlineMs,
       loader,
     };
   }

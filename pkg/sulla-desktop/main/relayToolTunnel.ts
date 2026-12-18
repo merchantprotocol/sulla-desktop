@@ -19,9 +19,11 @@ import { loopbackOrigin } from '@pkg/utils/instance';
 import Logging from '@pkg/utils/logging';
 import { usesContainerVaultAuthority, configuredVaultBrokerProvider } from '@pkg/vault-broker';
 
+type RelayedToolExecutionContext = RelayToolExecutionContext & { on_server?: boolean };
+
 const console = Logging.background;
 export async function executeThroughRegistry(
-  ctx: RelayToolExecutionContext,
+  ctx: RelayedToolExecutionContext,
   category: string,
   toolName: string,
   args: unknown,
@@ -95,7 +97,13 @@ export function startRelayToolTunnel(): RelayToolTunnel | null {
     deviceToken,
     deviceId:      getDesktopDeviceId,
     currentUserId: getRelayUserId,
-    execute:       executeThroughRegistry,
+    execute:       (ctx, category, toolName, args, signal) => executeThroughRegistry(
+      { ...ctx, on_server: true },
+      category,
+      toolName,
+      args,
+      signal,
+    ),
     operationTypes: (_category, name) => {
       const registered = toolRegistry.resolveRegisteredName(_category, name);
       return registered ? toolRegistry.getOperationTypes(registered) : [];

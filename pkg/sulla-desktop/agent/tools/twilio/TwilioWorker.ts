@@ -6,7 +6,7 @@
 import { TwilioClient, type TwilioCaller } from '../../integrations/twilio/TwilioClient';
 import { BaseTool, type ToolResponse } from '../base';
 
-/** Tool worker executing all 27 twilio_* tools through the Vault-backed TwilioClient. */
+/** Tool worker executing all 28 twilio_* tools through the Vault-backed TwilioClient. */
 export class TwilioWorker extends BaseTool {
   name = '';
   description = '';
@@ -31,9 +31,12 @@ export class TwilioWorker extends BaseTool {
       const signals: AbortSignal[] = [this.approvalSignal, metadata?.options?.abort?.signal].filter(Boolean);
       const result = await this.client().named(this.name.replace(/^twilio_/, ''), input, {
         ...this.twilioCaller,
-        execution:  this.executionContext,
-        deadlineAt: this.deadlineAt ?? this.twilioCaller?.deadlineAt,
-        signal:     signals.length ? AbortSignal.any(signals) : undefined,
+        execution:      this.executionContext,
+        deadlineAt:     this.deadlineAt ?? this.twilioCaller?.deadlineAt,
+        signal:         signals.length ? AbortSignal.any(signals) : undefined,
+        humanWaitScope: this.humanWaitScope ?? this.twilioCaller?.humanWaitScope,
+        channel:        metadata?.wsChannel ?? this.twilioCaller?.channel,
+        toolName:       this.name || this.twilioCaller?.toolName,
       });
       return { successBoolean: true, responseString: JSON.stringify(result ?? null), result };
     } catch (error) {

@@ -3,6 +3,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { createHash } from 'node:crypto';
+import { mkdir, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+
 import { configuredVaultBrokerProvider } from '../../../vault-broker';
 import {
   TWILIO_ACCOUNT_ID_PATTERN,
@@ -12,18 +17,23 @@ import {
   TWILIO_CALL_SID_PATTERN,
   TWILIO_CALL_UPDATE_STATUSES,
   TWILIO_CALLBACK_METHODS,
-  TWILIO_DEADLINE_MS,
-  TWILIO_DEFAULT_HOST,
+  TWILIO_EXTENDED_DEADLINE_MS,
+  TWILIO_INLINE_BASE64_MAX_BYTES,
   TWILIO_ISO_COUNTRY_PATTERN,
+  TWILIO_MAX_RECORDING_BYTES,
   TWILIO_MESSAGE_SID_PATTERN,
   TWILIO_MESSAGING_SERVICE_SID_PATTERN,
   TWILIO_NUMBER_TYPES,
   TWILIO_OPERATION,
   TWILIO_PHONE_NUMBER_SID_PATTERN,
+  TWILIO_RECORDING_FORMATS,
+  TWILIO_RECORDING_SID_PATTERN,
   TWILIO_SUBACCOUNT_STATUSES,
   TWILIO_USAGE_SUBRESOURCES,
   TwilioEndpoints,
+  type TwilioAllowedHost,
   type TwilioHttpMethod,
+  type TwilioRecordingFormat,
 } from './TwilioEndpoints';
 import { TwilioError } from './TwilioError';
 import { TwilioRawRequestEnvelope, type TwilioFlatRecord } from './TwilioRawRequestEnvelope';
@@ -34,6 +44,8 @@ import type {
   BrokerTwilioOptions,
 } from '../../../../../services/sulla-vault/src/contracts';
 import type { LocalVaultBrokerClient } from '../../../vault-broker';
+import type { HumanWaitScope } from '../../services/HumanWaitAwareDeadline';
+import type { VaultAskFirstExecutor } from '../../services/VaultAskFirstApprovalTypes';
 import type { ToolExecutionContext } from '../../tools/executionContext';
 
 export { TwilioError };
@@ -41,17 +53,108 @@ export { TwilioError };
 const SUBACCOUNT_AUTH_HINT = 'This API key type cannot manage subaccounts; use a Main API key or auth token.';
 const MAX_MEDIA_URLS = 10;
 const MAX_PAGE_SIZE = 1000;
+const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const PATH_CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
+
+export interface TwilioRecordingFileWriter {
+  writeFile(filePath: string, data: Buffer): Promise<void>;
+}
+
+export interface TwilioRecordingDownloadResult {
+  recordingSid: string;
+  accountId:    string;
+  accountSid:   string;
+  format:       TwilioRecordingFormat;
+  contentType:  string;
+  byteLength:   number;
+  sha256:       string;
+  savedPath:    string;
+  base64?:      string;
+}
+
+/** Default local disk writer for downloaded Twilio recordings. */
+export class LocalTwilioRecordingFileWriter implements TwilioRecordingFileWriter {
+  async writeFile(filePath: string, data: Buffer): Promise<void> {
+    await mkdir(path.dirname(filePath), { recursive: true });
+    await writeFile(filePath, data, { mode: 0o600 });
+  }
+}
+
+/** Validates and resolves local file paths for downloaded Twilio recordings. */
+class TwilioRecordingPathPolicy {
+  resolveTargetPath(recordingSid: string, format: TwilioRecordingFormat, outputPath?: unknown): string {
+    if (outputPath === undefined) {
+      return path.join(os.tmpdir(), 'sulla-twilio-recordings', `${ recordingSid }.${ format }`);
+    }
+    if (typeof outputPath !== 'string' || !outputPath.trim()) {
+      throw new TwilioError(400, 'Twilio outputPath must be a non-empty file path string.');
+    }
+    const raw = outputPath.trim();
+    if (PATH_CONTROL_CHAR_PATTERN.test(raw) || raw.endsWith('/') || raw.endsWith('\\')) {
+      throw new TwilioError(400, 'Twilio outputPath must be a valid file path without control characters.');
+    }
+    const segments = raw.split(/[/\\]/);
+    if (segments.some(segment => segment === '..')) {
+      throw new TwilioError(400, 'Twilio outputPath must not contain path traversal segments (..).');
+    }
+    const homeDir = path.resolve(os.homedir());
+    const expanded = raw.startsWith('~/') ? path.join(homeDir, raw.slice(2)) : raw;
+    if (!path.isAbsolute(expanded)) {
+      throw new TwilioError(400, 'Twilio outputPath must be an absolute path within a safe writable directory.');
+    }
+    const resolved = path.resolve(expanded);
+    if (this.isWithinAllowedRoot(resolved, homeDir)) {
+      return resolved;
+    }
+    throw new TwilioError(
+      400,
+      'Twilio outputPath must stay within a safe writable directory (tmp, /mnt/sulla-files, workspace, or non-hidden user home directory).',
+    );
+  }
+
+  private isWithinAllowedRoot(resolvedPath: string, homeDir: string): boolean {
+    const standardRoots = [
+      path.resolve(os.tmpdir()),
+      '/tmp',
+      '/private/tmp',
+      '/var/tmp',
+      '/mnt/sulla-files',
+      '/workspace',
+      path.resolve(process.cwd()),
+    ];
+    for (const root of standardRoots) {
+      if (this.isStrictlyInside(root, resolvedPath)) return true;
+    }
+    if (this.isStrictlyInside(homeDir, resolvedPath)) {
+      const rel = path.relative(homeDir, resolvedPath);
+      const parts = rel.split(path.sep);
+      // Block hidden/dotfile paths inside the user's home directory (e.g. ~/.ssh, ~/.gnupg, ~/.env).
+      return !parts.some(part => part.startsWith('.'));
+    }
+    return false;
+  }
+
+  private isStrictlyInside(root: string, candidate: string): boolean {
+    const rel = path.relative(root, candidate);
+    return rel.length > 0 && !rel.startsWith('..') && !path.isAbsolute(rel);
+  }
+}
 
 export interface TwilioCaller {
-  execution?:  ToolExecutionContext;
-  deadlineAt?: number;
-  revalidate?: () => Promise<ToolExecutionContext>;
-  signal?:     AbortSignal;
+  execution?:      ToolExecutionContext;
+  deadlineAt?:     number;
+  revalidate?:     () => Promise<ToolExecutionContext>;
+  signal?:         AbortSignal;
+  humanWaitScope?: HumanWaitScope;
+  channel?:        string;
+  toolName?:       string;
 }
 
 export interface TwilioClientPorts {
-  broker:  Pick<LocalVaultBrokerClient, 'requestFor' | 'execute' | 'integrationMetadataForAgent'>;
-  context: (caller: TwilioCaller, accountId?: string) => Promise<ToolExecutionContext>;
+  broker:          Pick<LocalVaultBrokerClient, 'requestFor' | 'execute' | 'integrationMetadataForAgent'>;
+  context:         (caller: TwilioCaller, accountId?: string) => Promise<ToolExecutionContext>;
+  approvalBridge?: VaultAskFirstExecutor;
+  fileWriter?:     TwilioRecordingFileWriter;
 }
 
 export type TwilioAuthMode = 'api_key' | 'auth_token' | 'none';
@@ -80,6 +183,7 @@ interface ResolvedAccountScope {
   accountId:  string;
   accountSid: string;
   basePath:   string;
+  apiHost:    TwilioAllowedHost;
   account:    TwilioAccountMetadata;
 }
 
@@ -88,23 +192,33 @@ interface BrokerCallParams {
   action:             string;
   method:             TwilioHttpMethod;
   url:                URL;
-  body?:              TwilioFlatRecord;
+  body?:              Record<string, unknown>;
+  bodyEncoding?:      'json';
+  headers?:           Record<string, string>;
+  responseType?:      'json' | 'base64';
+  deadlineMs?:        number;
   confirm?:           boolean;
   subaccountManaged?: boolean;
+  safeDetails?:       Record<string, string>;
   caller:             TwilioCaller;
 }
 
-/** Vault-backed Twilio REST API client supporting multi-account resolution and strict wire framing. */
+/** Vault-backed Twilio REST API client supporting multi-account regional resolution, recording downloads, and askFirst approvals. */
 export class TwilioClient {
   private readonly endpoints = new TwilioEndpoints();
   private readonly envelope = new TwilioRawRequestEnvelope();
+  private readonly recordingPaths = new TwilioRecordingPathPolicy();
+  private readonly fileWriter: TwilioRecordingFileWriter;
 
-  constructor(private readonly ports: TwilioClientPorts) {}
+  constructor(private readonly ports: TwilioClientPorts) {
+    this.fileWriter = ports.fileWriter ?? new LocalTwilioRecordingFileWriter();
+  }
 
-  static createDesktop(): TwilioClient {
+  static createDesktop(approvalBridge?: VaultAskFirstExecutor): TwilioClient {
     const provider = configuredVaultBrokerProvider;
     return new TwilioClient({
       broker:  provider.requireConfiguredCredentialBroker(),
+      ...(approvalBridge ? { approvalBridge } : {}),
       context: async(caller, accountId) => {
         let execution = caller.execution;
         if (caller.revalidate) {
@@ -218,6 +332,7 @@ export class TwilioClient {
     case 'get_call': return this.getCall(input, caller);
     case 'update_call': return this.updateCall(input, caller);
     case 'list_recordings': return this.listRecordings(input, caller);
+    case 'download_recording': return this.downloadRecording(input, caller);
     case 'send_message': return this.sendMessage(input, caller);
     case 'list_messages': return this.listMessages(input, caller);
     case 'get_message': return this.getMessage(input, caller);
@@ -239,6 +354,8 @@ export class TwilioClient {
       method:            validated.method,
       url:               validated.url,
       body:              validated.body,
+      ...(validated.bodyEncoding === 'json' ? { bodyEncoding: 'json' as const } : {}),
+      ...(validated.headers ? { headers: validated.headers } : {}),
       confirm:           validated.confirm,
       subaccountManaged: this.envelope.isSubaccountManagementPath(validated.method, validated.path),
       caller,
@@ -247,21 +364,22 @@ export class TwilioClient {
 
   private async getAccount(input: Record<string, unknown>, caller: TwilioCaller): Promise<unknown> {
     const scope = await this.resolveAccountScope(caller, input);
-    const url = this.envelope.buildUrl(TWILIO_DEFAULT_HOST, `${ scope.basePath }.json`);
+    const url = this.envelope.buildUrl(scope.apiHost, `${ scope.basePath }.json`);
     return (await this.executeBroker({ accountId: scope.accountId, action: 'get_account', method: 'GET', url, caller })).body;
   }
 
   private async getBalance(input: Record<string, unknown>, caller: TwilioCaller): Promise<unknown> {
     const scope = await this.resolveAccountScope(caller, input);
-    const url = this.envelope.buildUrl(TWILIO_DEFAULT_HOST, `${ scope.basePath }/Balance.json`);
+    const url = this.envelope.buildUrl(scope.apiHost, `${ scope.basePath }/Balance.json`);
     return (await this.executeBroker({ accountId: scope.accountId, action: 'get_balance', method: 'GET', url, caller })).body;
   }
 
   private async listSubaccounts(input: Record<string, unknown>, caller: TwilioCaller): Promise<unknown> {
-    const accountId = await this.resolveAccountIdOnly(caller, input.accountId);
+    const { accountId, account } = await this.resolveAccountMetadata(caller, input.accountId);
+    const apiHost = this.resolveRegionalHost('api', account?.region);
     let url: URL;
     if (input.pageUri !== undefined) {
-      url = this.envelope.validateV2010PageUri(input.pageUri, '/2010-04-01/Accounts');
+      url = this.envelope.validateV2010PageUri(input.pageUri, '/2010-04-01/Accounts', apiHost);
     } else {
       const query: TwilioFlatRecord = {};
       const friendlyName = this.optionalString(input.friendlyName, 'friendlyName');
@@ -271,7 +389,7 @@ export class TwilioClient {
       }
       const pageSize = this.optionalPageSize(input.pageSize);
       if (pageSize !== undefined) query.PageSize = pageSize;
-      url = this.envelope.buildUrl(TWILIO_DEFAULT_HOST, '/2010-04-01/Accounts.json', query);
+      url = this.envelope.buildUrl(apiHost, '/2010-04-01/Accounts.json', query);
     }
     return (await this.executeBroker({
       accountId,
@@ -284,11 +402,12 @@ export class TwilioClient {
   }
 
   private async createSubaccount(input: Record<string, unknown>, caller: TwilioCaller): Promise<unknown> {
-    const accountId = await this.resolveAccountIdOnly(caller, input.accountId);
+    const { accountId, account } = await this.resolveAccountMetadata(caller, input.accountId);
+    const apiHost = this.resolveRegionalHost('api', account?.region);
     const body: TwilioFlatRecord = {};
     const friendlyName = this.optionalString(input.friendlyName, 'friendlyName');
     if (friendlyName !== undefined) body.FriendlyName = friendlyName;
-    const url = this.envelope.buildUrl(TWILIO_DEFAULT_HOST, '/2010-04-01/Accounts.json');
+    const url = this.envelope.buildUrl(apiHost, '/2010-04-01/Accounts.json');
     return (await this.executeBroker({
       accountId,
       action:            'create_subaccount',
@@ -317,8 +436,9 @@ export class TwilioClient {
     if (closing && input.confirm !== true) {
       throw new TwilioError(400, 'Closing a Twilio subaccount is permanent and requires raw JSON boolean confirm: true.');
     }
-    const accountId = await this.resolveAccountIdOnly(caller, input.accountId);
-    const url = this.envelope.buildUrl(TWILIO_DEFAULT_HOST, `/2010-04-01/Accounts/${ subaccountSid }.json`);
+    const { accountId, account } = await this.resolveAccountMetadata(caller, input.accountId);
+    const apiHost = this.resolveRegionalHost('api', account?.region);
+    const url = this.envelope.buildUrl(apiHost, `/2010-04-01/Accounts/${ subaccountSid }.json`);
     return (await this.executeBroker({
       accountId,
       action:            'update_subaccount',
@@ -327,6 +447,7 @@ export class TwilioClient {
       body,
       confirm:           input.confirm === true,
       subaccountManaged: true,
+      safeDetails:       { subaccountSid, ...(body.Status ? { status: String(body.Status) } : {}) },
       caller,
     })).body;
   }
@@ -335,12 +456,12 @@ export class TwilioClient {
     const scope = await this.resolveAccountScope(caller, input);
     let url: URL;
     if (input.pageUri !== undefined) {
-      url = this.envelope.validateV2010PageUri(input.pageUri, `${ scope.basePath }/`);
+      url = this.envelope.validateV2010PageUri(input.pageUri, `${ scope.basePath }/`, scope.apiHost);
     } else {
-      let path = `${ scope.basePath }/Usage/Records.json`;
+      let pathName = `${ scope.basePath }/Usage/Records.json`;
       if (input.subresource !== undefined) {
         const subresource = this.requireEnum(input.subresource, TWILIO_USAGE_SUBRESOURCES, 'subresource');
-        path = `${ scope.basePath }/Usage/Records/${ subresource }.json`;
+        pathName = `${ scope.basePath }/Usage/Records/${ subresource }.json`;
       }
       const query: TwilioFlatRecord = {};
       const category = this.optionalString(input.category, 'category');
@@ -351,16 +472,23 @@ export class TwilioClient {
       if (endDate !== undefined) query.EndDate = endDate;
       const pageSize = this.optionalPageSize(input.pageSize);
       if (pageSize !== undefined) query.PageSize = pageSize;
-      url = this.envelope.buildUrl(TWILIO_DEFAULT_HOST, path, query);
+      url = this.envelope.buildUrl(scope.apiHost, pathName, query);
     }
-    return (await this.executeBroker({ accountId: scope.accountId, action: 'list_usage', method: 'GET', url, caller })).body;
+    return (await this.executeBroker({
+      accountId:  scope.accountId,
+      action:     'list_usage',
+      method:     'GET',
+      url,
+      deadlineMs: TWILIO_EXTENDED_DEADLINE_MS,
+      caller,
+    })).body;
   }
 
   private async listAlerts(input: Record<string, unknown>, caller: TwilioCaller): Promise<unknown> {
     const scope = await this.resolveAccountScope(caller, input);
     let url: URL;
     if (input.pageUri !== undefined) {
-      url = this.envelope.validateV2010PageUri(input.pageUri, `${ scope.basePath }/`);
+      url = this.envelope.validateV2010PageUri(input.pageUri, `${ scope.basePath }/`, scope.apiHost);
     } else {
       const query: TwilioFlatRecord = {};
       const logLevel = this.optionalAlertLogLevel(input.log);
@@ -373,7 +501,7 @@ export class TwilioClient {
       if (before !== undefined) query['MessageDate<'] = before;
       const pageSize = this.optionalPageSize(input.pageSize);
       if (pageSize !== undefined) query.PageSize = pageSize;
-      url = this.envelope.buildUrl(TWILIO_DEFAULT_HOST, `${ scope.basePath }/Notifications.json`, query);
+      url = this.envelope.buildUrl(scope.apiHost, `${ scope.basePath }/Notifications.json`, query);
     }
     return (await this.executeBroker({ accountId: scope.accountId, action: 'list_alerts', method: 'GET', url, caller })).body;
   }
@@ -382,7 +510,7 @@ export class TwilioClient {
     const scope = await this.resolveAccountScope(caller, input);
     let url: URL;
     if (input.pageUri !== undefined) {
-      url = this.envelope.validateV2010PageUri(input.pageUri, `${ scope.basePath }/`);
+      url = this.envelope.validateV2010PageUri(input.pageUri, `${ scope.basePath }/`, scope.apiHost);
     } else {
       const query: TwilioFlatRecord = {};
       const phoneNumber = this.optionalString(input.phoneNumber, 'phoneNumber');
@@ -391,7 +519,7 @@ export class TwilioClient {
       if (friendlyName !== undefined) query.FriendlyName = friendlyName;
       const pageSize = this.optionalPageSize(input.pageSize);
       if (pageSize !== undefined) query.PageSize = pageSize;
-      url = this.envelope.buildUrl(TWILIO_DEFAULT_HOST, `${ scope.basePath }/IncomingPhoneNumbers.json`, query);
+      url = this.envelope.buildUrl(scope.apiHost, `${ scope.basePath }/IncomingPhoneNumbers.json`, query);
     }
     return (await this.executeBroker({ accountId: scope.accountId, action: 'list_numbers', method: 'GET', url, caller })).body;
   }
@@ -399,7 +527,7 @@ export class TwilioClient {
   private async getNumber(input: Record<string, unknown>, caller: TwilioCaller): Promise<unknown> {
     const phoneNumberSid = this.requireSid(input.phoneNumberSid, TWILIO_PHONE_NUMBER_SID_PATTERN, 'phoneNumberSid', 'PN...');
     const scope = await this.resolveAccountScope(caller, input);
-    const url = this.envelope.buildUrl(TWILIO_DEFAULT_HOST, `${ scope.basePath }/IncomingPhoneNumbers/${ phoneNumberSid }.json`);
+    const url = this.envelope.buildUrl(scope.apiHost, `${ scope.basePath }/IncomingPhoneNumbers/${ phoneNumberSid }.json`);
     return (await this.executeBroker({ accountId: scope.accountId, action: 'get_number', method: 'GET', url, caller })).body;
   }
 
@@ -427,7 +555,7 @@ export class TwilioClient {
     if (inLocality !== undefined) query.InLocality = inLocality;
     const pageSize = this.optionalPageSize(input.pageSize);
     if (pageSize !== undefined) query.PageSize = pageSize;
-    const url = this.envelope.buildUrl(TWILIO_DEFAULT_HOST, `${ scope.basePath }/AvailablePhoneNumbers/${ isoCountry }/${ numberType }.json`, query);
+    const url = this.envelope.buildUrl(scope.apiHost, `${ scope.basePath }/AvailablePhoneNumbers/${ isoCountry }/${ numberType }.json`, query);
     return (await this.executeBroker({ accountId: scope.accountId, action: 'search_available_numbers', method: 'GET', url, caller })).body;
   }
 
@@ -445,14 +573,18 @@ export class TwilioClient {
     }
     this.assignNumberConfigFields(input, body);
     const scope = await this.resolveAccountScope(caller, input);
-    const url = this.envelope.buildUrl(TWILIO_DEFAULT_HOST, `${ scope.basePath }/IncomingPhoneNumbers.json`);
+    const url = this.envelope.buildUrl(scope.apiHost, `${ scope.basePath }/IncomingPhoneNumbers.json`);
     return (await this.executeBroker({
-      accountId: scope.accountId,
-      action:    'buy_number',
-      method:    'POST',
+      accountId:   scope.accountId,
+      action:      'buy_number',
+      method:      'POST',
       url,
       body,
-      confirm:   true,
+      confirm:     true,
+      safeDetails: {
+        ...(phoneNumber ? { phoneNumber } : {}),
+        ...(areaCode ? { areaCode } : {}),
+      },
       caller,
     })).body;
   }
@@ -475,14 +607,15 @@ export class TwilioClient {
     }
 
     const scope = await this.resolveAccountScope(caller, input);
-    const url = this.envelope.buildUrl(TWILIO_DEFAULT_HOST, `${ scope.basePath }/IncomingPhoneNumbers/${ phoneNumberSid }.json`);
+    const url = this.envelope.buildUrl(scope.apiHost, `${ scope.basePath }/IncomingPhoneNumbers/${ phoneNumberSid }.json`);
     return (await this.executeBroker({
-      accountId: scope.accountId,
-      action:    'update_number',
-      method:    'POST',
+      accountId:   scope.accountId,
+      action:      'update_number',
+      method:      'POST',
       url,
       body,
-      confirm:   input.confirm === true,
+      confirm:     input.confirm === true,
+      safeDetails: { phoneNumberSid, ...(transferParam ? { targetAccountSid: transferParam } : {}) },
       caller,
     })).body;
   }
@@ -493,13 +626,14 @@ export class TwilioClient {
     }
     const phoneNumberSid = this.requireSid(input.phoneNumberSid, TWILIO_PHONE_NUMBER_SID_PATTERN, 'phoneNumberSid', 'PN...');
     const scope = await this.resolveAccountScope(caller, input);
-    const url = this.envelope.buildUrl(TWILIO_DEFAULT_HOST, `${ scope.basePath }/IncomingPhoneNumbers/${ phoneNumberSid }.json`);
+    const url = this.envelope.buildUrl(scope.apiHost, `${ scope.basePath }/IncomingPhoneNumbers/${ phoneNumberSid }.json`);
     const response = await this.executeBroker({
-      accountId: scope.accountId,
-      action:    'release_number',
-      method:    'DELETE',
+      accountId:   scope.accountId,
+      action:      'release_number',
+      method:      'DELETE',
       url,
-      confirm:   true,
+      confirm:     true,
+      safeDetails: { phoneNumberSid },
       caller,
     });
     if (response.status === 204 || response.body === null || response.body === undefined || response.body === '') {
@@ -545,15 +679,23 @@ export class TwilioClient {
       }
       body.Timeout = input.timeout;
     }
-    const url = this.envelope.buildUrl(TWILIO_DEFAULT_HOST, `${ scope.basePath }/Calls.json`);
-    return (await this.executeBroker({ accountId: scope.accountId, action: 'make_call', method: 'POST', url, body, caller })).body;
+    const url = this.envelope.buildUrl(scope.apiHost, `${ scope.basePath }/Calls.json`);
+    return (await this.executeBroker({
+      accountId:   scope.accountId,
+      action:      'make_call',
+      method:      'POST',
+      url,
+      body,
+      safeDetails: { to, from },
+      caller,
+    })).body;
   }
 
   private async listCalls(input: Record<string, unknown>, caller: TwilioCaller): Promise<unknown> {
     const scope = await this.resolveAccountScope(caller, input);
     let url: URL;
     if (input.pageUri !== undefined) {
-      url = this.envelope.validateV2010PageUri(input.pageUri, `${ scope.basePath }/`);
+      url = this.envelope.validateV2010PageUri(input.pageUri, `${ scope.basePath }/`, scope.apiHost);
     } else {
       const query: TwilioFlatRecord = {};
       const to = this.optionalString(input.to, 'to');
@@ -568,7 +710,7 @@ export class TwilioClient {
       if (before !== undefined) query['StartTime<'] = before;
       const pageSize = this.optionalPageSize(input.pageSize);
       if (pageSize !== undefined) query.PageSize = pageSize;
-      url = this.envelope.buildUrl(TWILIO_DEFAULT_HOST, `${ scope.basePath }/Calls.json`, query);
+      url = this.envelope.buildUrl(scope.apiHost, `${ scope.basePath }/Calls.json`, query);
     }
     return (await this.executeBroker({ accountId: scope.accountId, action: 'list_calls', method: 'GET', url, caller })).body;
   }
@@ -576,7 +718,7 @@ export class TwilioClient {
   private async getCall(input: Record<string, unknown>, caller: TwilioCaller): Promise<unknown> {
     const callSid = this.requireSid(input.callSid, TWILIO_CALL_SID_PATTERN, 'callSid', 'CA...');
     const scope = await this.resolveAccountScope(caller, input);
-    const url = this.envelope.buildUrl(TWILIO_DEFAULT_HOST, `${ scope.basePath }/Calls/${ callSid }.json`);
+    const url = this.envelope.buildUrl(scope.apiHost, `${ scope.basePath }/Calls/${ callSid }.json`);
     return (await this.executeBroker({ accountId: scope.accountId, action: 'get_call', method: 'GET', url, caller })).body;
   }
 
@@ -597,15 +739,23 @@ export class TwilioClient {
       throw new TwilioError(400, 'Provide status (canceled or completed), url, or twiml to update a Twilio call.');
     }
     const scope = await this.resolveAccountScope(caller, input);
-    const url = this.envelope.buildUrl(TWILIO_DEFAULT_HOST, `${ scope.basePath }/Calls/${ callSid }.json`);
-    return (await this.executeBroker({ accountId: scope.accountId, action: 'update_call', method: 'POST', url, body, caller })).body;
+    const url = this.envelope.buildUrl(scope.apiHost, `${ scope.basePath }/Calls/${ callSid }.json`);
+    return (await this.executeBroker({
+      accountId:   scope.accountId,
+      action:      'update_call',
+      method:      'POST',
+      url,
+      body,
+      safeDetails: { callSid, ...(body.Status ? { status: String(body.Status) } : {}) },
+      caller,
+    })).body;
   }
 
   private async listRecordings(input: Record<string, unknown>, caller: TwilioCaller): Promise<unknown> {
     const scope = await this.resolveAccountScope(caller, input);
     let url: URL;
     if (input.pageUri !== undefined) {
-      url = this.envelope.validateV2010PageUri(input.pageUri, `${ scope.basePath }/`);
+      url = this.envelope.validateV2010PageUri(input.pageUri, `${ scope.basePath }/`, scope.apiHost);
     } else {
       const query: TwilioFlatRecord = {};
       if (input.callSid !== undefined) {
@@ -617,9 +767,65 @@ export class TwilioClient {
       if (before !== undefined) query['DateCreated<'] = before;
       const pageSize = this.optionalPageSize(input.pageSize);
       if (pageSize !== undefined) query.PageSize = pageSize;
-      url = this.envelope.buildUrl(TWILIO_DEFAULT_HOST, `${ scope.basePath }/Recordings.json`, query);
+      url = this.envelope.buildUrl(scope.apiHost, `${ scope.basePath }/Recordings.json`, query);
     }
     return (await this.executeBroker({ accountId: scope.accountId, action: 'list_recordings', method: 'GET', url, caller })).body;
+  }
+
+  private async downloadRecording(input: Record<string, unknown>, caller: TwilioCaller): Promise<TwilioRecordingDownloadResult> {
+    const recordingSid = this.requireSid(input.recordingSid, TWILIO_RECORDING_SID_PATTERN, 'recordingSid', 'RE...');
+    const format: TwilioRecordingFormat = input.format === undefined
+      ? 'mp3'
+      : this.requireEnumCaseInsensitive(input.format, TWILIO_RECORDING_FORMATS, 'format');
+    const includeBase64 = this.optionalBoolean(input.includeBase64, 'includeBase64');
+    const savedPath = this.recordingPaths.resolveTargetPath(recordingSid, format, input.outputPath);
+    const scope = await this.resolveAccountScope(caller, input);
+    const url = this.envelope.buildUrl(scope.apiHost, `${ scope.basePath }/Recordings/${ recordingSid }.${ format }`);
+    const response = await this.executeBroker({
+      accountId:    scope.accountId,
+      action:       'download_recording',
+      method:       'GET',
+      url,
+      responseType: 'base64',
+      deadlineMs:   TWILIO_EXTENDED_DEADLINE_MS,
+      safeDetails:  { recordingSid, format },
+      caller,
+    });
+    if (typeof response.body !== 'string') {
+      throw new TwilioError(502, 'Twilio recording download did not return base64 audio data.');
+    }
+    const compact = response.body.replace(/\s+/g, '');
+    if (compact.length > Math.ceil(TWILIO_MAX_RECORDING_BYTES / 3) * 4) {
+      throw new TwilioError(413, 'Twilio recording exceeds the 25 MiB download limit.');
+    }
+    if (!BASE64_PATTERN.test(compact)) {
+      throw new TwilioError(502, 'Twilio recording download returned malformed base64 audio data.');
+    }
+    const buffer = Buffer.from(compact, 'base64');
+    if (buffer.byteLength > TWILIO_MAX_RECORDING_BYTES) {
+      throw new TwilioError(413, 'Twilio recording exceeds the 25 MiB download limit.');
+    }
+    const sha256 = createHash('sha256').update(buffer).digest('hex');
+    const responseContentType = this.headerValue(response.headers, 'content-type');
+    const contentType = responseContentType || (format === 'wav' ? 'audio/wav' : 'audio/mpeg');
+    try {
+      await this.fileWriter.writeFile(savedPath, buffer);
+    } catch {
+      throw new TwilioError(500, 'Failed to save downloaded Twilio recording to the requested outputPath.');
+    }
+    const shouldReturnBase64 = includeBase64 === true ||
+      (includeBase64 !== false && input.outputPath === undefined && buffer.byteLength <= TWILIO_INLINE_BASE64_MAX_BYTES);
+    return {
+      recordingSid,
+      accountId:  scope.accountId,
+      accountSid: scope.accountSid,
+      format,
+      contentType,
+      byteLength: buffer.byteLength,
+      sha256,
+      savedPath,
+      ...(shouldReturnBase64 ? { base64: buffer.toString('base64') } : {}),
+    };
   }
 
   private async sendMessage(input: Record<string, unknown>, caller: TwilioCaller): Promise<unknown> {
@@ -636,6 +842,7 @@ export class TwilioClient {
 
     const scope = await this.resolveAccountScope(caller, input);
     const body: TwilioFlatRecord = { To: to };
+    let effectiveFrom = explicitFrom;
     if (explicitFrom !== undefined) {
       body.From = explicitFrom;
     }
@@ -648,21 +855,34 @@ export class TwilioClient {
         throw new TwilioError(400, 'Twilio send_message requires "from" or "messagingServiceSid" because default_from_number is not set on this account.');
       }
       body.From = fallbackFrom;
+      effectiveFrom = fallbackFrom;
     }
     if (messageBody !== undefined) body.Body = messageBody;
     if (mediaUrls?.length) body.MediaUrl = mediaUrls;
     const statusCallback = this.optionalString(input.statusCallback, 'statusCallback');
     if (statusCallback !== undefined) body.StatusCallback = statusCallback;
 
-    const url = this.envelope.buildUrl(TWILIO_DEFAULT_HOST, `${ scope.basePath }/Messages.json`);
-    return (await this.executeBroker({ accountId: scope.accountId, action: 'send_message', method: 'POST', url, body, caller })).body;
+    const url = this.envelope.buildUrl(scope.apiHost, `${ scope.basePath }/Messages.json`);
+    return (await this.executeBroker({
+      accountId:   scope.accountId,
+      action:      'send_message',
+      method:      'POST',
+      url,
+      body,
+      safeDetails: {
+        to,
+        ...(effectiveFrom ? { from: effectiveFrom } : {}),
+        ...(messagingServiceSid ? { messagingServiceSid } : {}),
+      },
+      caller,
+    })).body;
   }
 
   private async listMessages(input: Record<string, unknown>, caller: TwilioCaller): Promise<unknown> {
     const scope = await this.resolveAccountScope(caller, input);
     let url: URL;
     if (input.pageUri !== undefined) {
-      url = this.envelope.validateV2010PageUri(input.pageUri, `${ scope.basePath }/`);
+      url = this.envelope.validateV2010PageUri(input.pageUri, `${ scope.basePath }/`, scope.apiHost);
     } else {
       const query: TwilioFlatRecord = {};
       const to = this.optionalString(input.to, 'to');
@@ -675,7 +895,7 @@ export class TwilioClient {
       if (before !== undefined) query['DateSent<'] = before;
       const pageSize = this.optionalPageSize(input.pageSize);
       if (pageSize !== undefined) query.PageSize = pageSize;
-      url = this.envelope.buildUrl(TWILIO_DEFAULT_HOST, `${ scope.basePath }/Messages.json`, query);
+      url = this.envelope.buildUrl(scope.apiHost, `${ scope.basePath }/Messages.json`, query);
     }
     return (await this.executeBroker({ accountId: scope.accountId, action: 'list_messages', method: 'GET', url, caller })).body;
   }
@@ -683,7 +903,7 @@ export class TwilioClient {
   private async getMessage(input: Record<string, unknown>, caller: TwilioCaller): Promise<unknown> {
     const messageSid = this.requireSid(input.messageSid, TWILIO_MESSAGE_SID_PATTERN, 'messageSid', 'SM... or MM...');
     const scope = await this.resolveAccountScope(caller, input);
-    const url = this.envelope.buildUrl(TWILIO_DEFAULT_HOST, `${ scope.basePath }/Messages/${ messageSid }.json`);
+    const url = this.envelope.buildUrl(scope.apiHost, `${ scope.basePath }/Messages/${ messageSid }.json`);
     return (await this.executeBroker({ accountId: scope.accountId, action: 'get_message', method: 'GET', url, caller })).body;
   }
 
@@ -691,14 +911,14 @@ export class TwilioClient {
     const scope = await this.resolveAccountScope(caller, input);
     let url: URL;
     if (input.pageUri !== undefined) {
-      url = this.envelope.validateV2010PageUri(input.pageUri, `${ scope.basePath }/`);
+      url = this.envelope.validateV2010PageUri(input.pageUri, `${ scope.basePath }/`, scope.apiHost);
     } else {
       const query: TwilioFlatRecord = {};
       const friendlyName = this.optionalString(input.friendlyName, 'friendlyName');
       if (friendlyName !== undefined) query.FriendlyName = friendlyName;
       const pageSize = this.optionalPageSize(input.pageSize);
       if (pageSize !== undefined) query.PageSize = pageSize;
-      url = this.envelope.buildUrl(TWILIO_DEFAULT_HOST, `${ scope.basePath }/Applications.json`, query);
+      url = this.envelope.buildUrl(scope.apiHost, `${ scope.basePath }/Applications.json`, query);
     }
     return (await this.executeBroker({ accountId: scope.accountId, action: 'list_twiml_apps', method: 'GET', url, caller })).body;
   }
@@ -707,7 +927,7 @@ export class TwilioClient {
     const body: TwilioFlatRecord = {};
     this.assignTwimlAppFields(input, body);
     const scope = await this.resolveAccountScope(caller, input);
-    const url = this.envelope.buildUrl(TWILIO_DEFAULT_HOST, `${ scope.basePath }/Applications.json`);
+    const url = this.envelope.buildUrl(scope.apiHost, `${ scope.basePath }/Applications.json`);
     return (await this.executeBroker({ accountId: scope.accountId, action: 'create_twiml_app', method: 'POST', url, body, caller })).body;
   }
 
@@ -719,22 +939,31 @@ export class TwilioClient {
       throw new TwilioError(400, 'Provide at least one field to update on the Twilio TwiML application.');
     }
     const scope = await this.resolveAccountScope(caller, input);
-    const url = this.envelope.buildUrl(TWILIO_DEFAULT_HOST, `${ scope.basePath }/Applications/${ applicationSid }.json`);
-    return (await this.executeBroker({ accountId: scope.accountId, action: 'update_twiml_app', method: 'POST', url, body, caller })).body;
+    const url = this.envelope.buildUrl(scope.apiHost, `${ scope.basePath }/Applications/${ applicationSid }.json`);
+    return (await this.executeBroker({
+      accountId:   scope.accountId,
+      action:      'update_twiml_app',
+      method:      'POST',
+      url,
+      body,
+      safeDetails: { applicationSid },
+      caller,
+    })).body;
   }
 
   private async listMessagingServices(input: Record<string, unknown>, caller: TwilioCaller): Promise<unknown> {
-    const accountId = await this.resolveAccountIdOnly(caller, input.accountId);
+    const { accountId, account } = await this.resolveAccountMetadata(caller, input.accountId);
+    const messagingHost = this.resolveRegionalHost('messaging', account?.region);
     let url: URL;
     if (input.pageUrl !== undefined) {
-      url = this.envelope.validateVersionedPageUrl(input.pageUrl, 'messaging.twilio.com');
+      url = this.envelope.validateVersionedPageUrl(input.pageUrl, messagingHost);
     } else {
       const query: TwilioFlatRecord = {};
       const pageSize = this.optionalPageSize(input.pageSize);
       if (pageSize !== undefined) query.PageSize = pageSize;
       const pageToken = this.optionalString(input.pageToken, 'pageToken');
       if (pageToken !== undefined) query.PageToken = pageToken;
-      url = this.envelope.buildUrl('messaging.twilio.com', '/v1/Services', query);
+      url = this.envelope.buildUrl(messagingHost, '/v1/Services', query);
     }
     return (await this.executeBroker({
       accountId,
@@ -746,40 +975,72 @@ export class TwilioClient {
   }
 
   private async executeBroker(params: BrokerCallParams): Promise<BrokerExecuteResponse> {
-    const requestStartedAt = Date.now();
-    const context = await this.ports.context(params.caller, params.accountId);
-    const deadlineAt = Math.min(
-      params.caller.deadlineAt ?? requestStartedAt + TWILIO_DEADLINE_MS,
-      requestStartedAt + TWILIO_DEADLINE_MS,
-    );
-    if (deadlineAt <= Date.now()) {
-      throw new TwilioError(504, 'Twilio request deadline expired. Nothing further was sent.');
-    }
-    const twilio: BrokerTwilioOptions = {
-      action:     params.action,
-      deadlineAt,
-      ...(params.confirm === true ? { confirm: true } : {}),
+    const budgetMs = params.deadlineMs ?? this.endpoints.deadlineMsFor(params.action);
+    const safeDetails = this.buildSafeDetails(params);
+
+    // Compute a fresh deadline on every attempt so approved askFirst retries never
+    // inherit an expired pre-approval deadline and fail with a false 504 timeout.
+    const runAttempt = async(approvalId?: string): Promise<BrokerExecuteResponse> => {
+      if (params.caller.signal?.aborted) {
+        throw new TwilioError(400, 'Twilio request cancelled. Nothing was sent.');
+      }
+      const attemptStartedAt = Date.now();
+      const context = await this.ports.context(params.caller, params.accountId);
+      const deadlineAt = approvalId !== undefined
+        ? attemptStartedAt + budgetMs
+        : Math.min(
+          params.caller.deadlineAt ?? attemptStartedAt + budgetMs,
+          attemptStartedAt + budgetMs,
+        );
+      if (deadlineAt <= Date.now()) {
+        throw new TwilioError(504, 'Twilio request deadline expired. Nothing further was sent.');
+      }
+      const twilio: BrokerTwilioOptions = {
+        action:     params.action,
+        deadlineAt,
+        ...(params.confirm === true ? { confirm: true } : {}),
+      };
+      const request = this.ports.broker.requestFor(context, {
+        operation:    TWILIO_OPERATION,
+        ref:          { integrationId: 'twilio', accountId: params.accountId },
+        url:          params.url.toString(),
+        method:       params.method,
+        headers:      params.headers ?? {},
+        ...(params.body !== undefined ? { body: params.body } : {}),
+        ...(params.bodyEncoding === 'json' ? { bodyEncoding: 'json' as const } : {}),
+        ...(approvalId ? { approvalId } : {}),
+        injections:   [],
+        responseType: params.responseType ?? 'json',
+        twilio,
+      });
+      if (Date.now() >= deadlineAt) {
+        throw new TwilioError(504, 'Twilio request deadline expired. Nothing further was sent.');
+      }
+      if (params.caller.signal?.aborted) {
+        throw new TwilioError(400, 'Twilio request cancelled. Nothing was sent.');
+      }
+      return this.ports.broker.execute(request, params.caller.signal);
     };
-    const request = this.ports.broker.requestFor(context, {
-      operation:    TWILIO_OPERATION,
-      ref:          { integrationId: 'twilio', accountId: params.accountId },
-      url:          params.url.toString(),
-      method:       params.method,
-      headers:      {},
-      ...(params.body !== undefined ? { body: params.body } : {}),
-      injections:   [],
-      responseType: 'json',
-      twilio,
-    });
-    if (Date.now() >= deadlineAt) {
-      throw new TwilioError(504, 'Twilio request deadline expired. Nothing further was sent.');
-    }
-    if (params.caller.signal?.aborted) {
-      throw new TwilioError(400, 'Twilio request cancelled. Nothing was sent.');
-    }
+
     let response: BrokerExecuteResponse;
     try {
-      response = await this.ports.broker.execute(request, params.caller.signal);
+      response = this.ports.approvalBridge
+        ? await this.ports.approvalBridge.executeWithApproval({
+          execute:          approvalId => runAttempt(approvalId),
+          conversationId:   params.caller.execution?.thread_id,
+          channel:          params.caller.channel,
+          toolName:         params.caller.toolName ?? `twilio_${ params.action }`,
+          integrationLabel: 'Twilio',
+          safeDetails,
+          signal:           params.caller.signal,
+          humanWaitScope:   params.caller.humanWaitScope,
+          fallbackRequest:  {
+            method: params.method,
+            url:    params.url.toString(),
+            ref:    { integrationId: 'twilio', accountId: params.accountId },
+          },
+        })
+        : await runAttempt();
     } catch (error) {
       throw TwilioError.fromFailure(error);
     }
@@ -787,11 +1048,54 @@ export class TwilioClient {
       throw this.responseError(
         response.status,
         response.body,
-        response.headers['retry-after'],
+        this.headerValue(response.headers, 'retry-after'),
         params.subaccountManaged === true,
       );
     }
     return response;
+  }
+
+  private buildSafeDetails(params: BrokerCallParams): Record<string, string> {
+    const details: Record<string, string> = {
+      accountId: TwilioError.sanitizeMessage(params.accountId),
+      action:    TwilioError.sanitizeMessage(params.action),
+      host:      TwilioError.sanitizeMessage(params.url.hostname),
+      method:    params.method,
+      path:      TwilioError.sanitizeMessage(params.url.pathname),
+    };
+    if (params.safeDetails) {
+      for (const [key, value] of Object.entries(params.safeDetails)) {
+        const cleaned = TwilioError.sanitizeMessage(value);
+        if (cleaned) details[key] = cleaned;
+      }
+    }
+    return details;
+  }
+
+  private headerValue(headers: Record<string, string> | undefined, name: string): string | undefined {
+    if (!headers) return undefined;
+    const target = name.toLowerCase();
+    for (const [key, value] of Object.entries(headers)) {
+      if (key.toLowerCase() === target && typeof value === 'string') {
+        const trimmed = value.trim();
+        return trimmed.length > 0 ? trimmed : undefined;
+      }
+    }
+    return undefined;
+  }
+
+  private async resolveAccountMetadata(
+    caller: TwilioCaller,
+    explicitAccountId: unknown,
+  ): Promise<{ accountId: string; account?: TwilioAccountMetadata }> {
+    const requestedAccountId = this.parseOptionalAccountId(explicitAccountId);
+    const config = await this.getConfig(caller, requestedAccountId);
+    const accountId = requestedAccountId ?? config.activeAccountId;
+    if (!accountId || !TWILIO_ACCOUNT_ID_PATTERN.test(accountId)) {
+      throw new TwilioError(400, 'No active Twilio account is configured. Specify accountId or set an active Twilio account in Integrations.');
+    }
+    const account = config.accounts.find(candidate => candidate.accountId === accountId);
+    return { accountId, account };
   }
 
   private async resolveAccountIdOnly(caller: TwilioCaller, explicitAccountId: unknown): Promise<string> {
@@ -826,8 +1130,17 @@ export class TwilioClient {
       accountId,
       accountSid,
       basePath: this.endpoints.accountBasePath(accountSid),
+      apiHost:  this.resolveRegionalHost('api', account.region),
       account,
     };
+  }
+
+  private resolveRegionalHost(service: string, region?: string): TwilioAllowedHost {
+    try {
+      return this.endpoints.regionalHost(service, region);
+    } catch (error) {
+      throw new TwilioError(400, error instanceof Error ? error.message : 'Invalid Twilio regional host.');
+    }
   }
 
   private assignNumberConfigFields(input: Record<string, unknown>, body: TwilioFlatRecord): void {

@@ -4,7 +4,11 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 export const TWILIO_OPERATION = 'twilio.api';
-export const TWILIO_DEADLINE_MS = 15_000;
+export const TWILIO_DEADLINE_MS = 30_000;
+export const TWILIO_EXTENDED_DEADLINE_MS = 60_000;
+export const TWILIO_MAX_BODY_BYTES = 256 * 1024;
+export const TWILIO_MAX_RECORDING_BYTES = 25 * 1024 * 1024;
+export const TWILIO_INLINE_BASE64_MAX_BYTES = 5 * 1024 * 1024;
 export const TWILIO_DEFAULT_HOST = 'api.twilio.com';
 export const TWILIO_ALLOWED_HOSTS = Object.freeze([
   'api.twilio.com',
@@ -13,10 +17,19 @@ export const TWILIO_ALLOWED_HOSTS = Object.freeze([
   'trusthub.twilio.com',
   'lookups.twilio.com',
 ] as const);
-export type TwilioAllowedHost = typeof TWILIO_ALLOWED_HOSTS[number];
+export type TwilioAllowedHost = `${ string }.twilio.com`;
 
-export const TWILIO_HTTP_METHODS = Object.freeze(['GET', 'POST', 'PUT', 'DELETE'] as const);
+export const TWILIO_HOST_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z]{2}\d)?\.twilio\.com$/;
+export const TWILIO_SERVICE_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+export const TWILIO_REGION_PATTERN = /^[a-z]{2}\d$/;
+
+export const TWILIO_HTTP_METHODS = Object.freeze(['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const);
 export type TwilioHttpMethod = typeof TWILIO_HTTP_METHODS[number];
+
+export const TWILIO_RECORDING_FORMATS = Object.freeze(['mp3', 'wav'] as const);
+export type TwilioRecordingFormat = typeof TWILIO_RECORDING_FORMATS[number];
+
+export const TWILIO_EXTENDED_DEADLINE_ACTIONS = Object.freeze(['list_usage', 'download_recording'] as const);
 
 export const TWILIO_NUMBER_TYPES = Object.freeze(['Local', 'TollFree', 'Mobile'] as const);
 export type TwilioNumberType = typeof TWILIO_NUMBER_TYPES[number];
@@ -46,17 +59,19 @@ export const TWILIO_CALL_SID_PATTERN = /^CA[0-9a-fA-F]{32}$/;
 export const TWILIO_MESSAGE_SID_PATTERN = /^(?:SM|MM)[0-9a-fA-F]{32}$/;
 export const TWILIO_APPLICATION_SID_PATTERN = /^AP[0-9a-fA-F]{32}$/;
 export const TWILIO_MESSAGING_SERVICE_SID_PATTERN = /^MG[0-9a-fA-F]{32}$/;
+export const TWILIO_RECORDING_SID_PATTERN = /^RE[0-9a-fA-F]{32}$/;
 export const TWILIO_ISO_COUNTRY_PATTERN = /^[A-Z]{2}$/;
 
 export interface TwilioEndpointDefinition {
-  readonly action:             string;
-  readonly description:        string;
-  readonly method:             TwilioHttpMethod;
-  readonly host:               TwilioAllowedHost;
-  readonly scope:              'account' | 'root' | 'v1';
-  readonly subaccountManaged?: boolean;
-  readonly requiresConfirm?:   boolean;
+  readonly action:              string;
+  readonly description:         string;
+  readonly method:              TwilioHttpMethod;
+  readonly host:                TwilioAllowedHost;
+  readonly scope:               'account' | 'root' | 'v1';
+  readonly subaccountManaged?:  boolean;
+  readonly requiresConfirm?:    boolean;
   readonly conditionalConfirm?: boolean;
+  readonly deadlineMs?:         number;
 }
 
 const ENDPOINT_ENTRIES: Readonly<Record<string, TwilioEndpointDefinition>> = Object.freeze({
@@ -105,6 +120,7 @@ const ENDPOINT_ENTRIES: Readonly<Record<string, TwilioEndpointDefinition>> = Obj
     method:      'GET',
     host:        'api.twilio.com',
     scope:       'account',
+    deadlineMs:  TWILIO_EXTENDED_DEADLINE_MS,
   }),
   list_alerts: Object.freeze({
     action:      'list_alerts',
@@ -193,6 +209,14 @@ const ENDPOINT_ENTRIES: Readonly<Record<string, TwilioEndpointDefinition>> = Obj
     host:        'api.twilio.com',
     scope:       'account',
   }),
+  download_recording: Object.freeze({
+    action:      'download_recording',
+    description: 'Download a Twilio voice recording (RE...) in mp3 or wav format via Vault, saving the audio locally and returning verified file metadata.',
+    method:      'GET',
+    host:        'api.twilio.com',
+    scope:       'account',
+    deadlineMs:  TWILIO_EXTENDED_DEADLINE_MS,
+  }),
   send_message: Object.freeze({
     action:      'send_message',
     description: 'Send an SMS or MMS message via Twilio. Defaults From to the account default_from_number when messagingServiceSid is omitted.',
@@ -250,16 +274,56 @@ export const twilioEndpoints: Readonly<Record<string, TwilioEndpointDefinition>>
 export class TwilioEndpoints {
   static readonly OPERATION = TWILIO_OPERATION;
   static readonly DEADLINE_MS = TWILIO_DEADLINE_MS;
+  static readonly EXTENDED_DEADLINE_MS = TWILIO_EXTENDED_DEADLINE_MS;
   static readonly DEFAULT_HOST: TwilioAllowedHost = TWILIO_DEFAULT_HOST;
   static readonly ALLOWED_HOSTS = TWILIO_ALLOWED_HOSTS;
+  static readonly HOST_PATTERN = TWILIO_HOST_PATTERN;
+  static readonly REGION_PATTERN = TWILIO_REGION_PATTERN;
+  static readonly RECORDING_SID_PATTERN = TWILIO_RECORDING_SID_PATTERN;
   static readonly ENDPOINTS = ENDPOINT_ENTRIES;
+
+  static isAllowedHost(host: string): host is TwilioAllowedHost {
+    return typeof host === 'string' && host.length <= 253 && TWILIO_HOST_PATTERN.test(host);
+  }
+
+  static regionalHost(service: string, region?: string): TwilioAllowedHost {
+    const normalizedService = typeof service === 'string' ? service.trim().toLowerCase() : '';
+    if (!TWILIO_SERVICE_LABEL_PATTERN.test(normalizedService)) {
+      throw new RangeError('Invalid Twilio API service hostname label.');
+    }
+    const normalizedRegion = typeof region === 'string' ? region.trim().toLowerCase() : '';
+    if (!normalizedRegion || normalizedRegion === 'us1') {
+      return `${ normalizedService }.twilio.com` as TwilioAllowedHost;
+    }
+    if (!TWILIO_REGION_PATTERN.test(normalizedRegion)) {
+      throw new RangeError('Invalid Twilio region code (expected two lowercase letters followed by one digit, e.g. us1, ie1, au1).');
+    }
+    return `${ normalizedService }.${ normalizedRegion }.twilio.com` as TwilioAllowedHost;
+  }
+
+  static deadlineMsFor(action: string): number {
+    const normalized = typeof action === 'string' ? action.replace(/^twilio_/, '') : '';
+    if ((TWILIO_EXTENDED_DEADLINE_ACTIONS as readonly string[]).includes(normalized)) {
+      return TWILIO_EXTENDED_DEADLINE_MS;
+    }
+    const entry = Object.hasOwn(TwilioEndpoints.ENDPOINTS, normalized) ? TwilioEndpoints.ENDPOINTS[normalized] : undefined;
+    return entry?.deadlineMs ?? TWILIO_DEADLINE_MS;
+  }
 
   get(name: string): TwilioEndpointDefinition | undefined {
     return Object.hasOwn(TwilioEndpoints.ENDPOINTS, name) ? TwilioEndpoints.ENDPOINTS[name] : undefined;
   }
 
   isAllowedHost(host: string): host is TwilioAllowedHost {
-    return (TwilioEndpoints.ALLOWED_HOSTS as readonly string[]).includes(host);
+    return TwilioEndpoints.isAllowedHost(host);
+  }
+
+  regionalHost(service: string, region?: string): TwilioAllowedHost {
+    return TwilioEndpoints.regionalHost(service, region);
+  }
+
+  deadlineMsFor(action: string): number {
+    return TwilioEndpoints.deadlineMsFor(action);
   }
 
   accountBasePath(accountSid: string): string {
@@ -270,3 +334,6 @@ export class TwilioEndpoints {
     return TwilioEndpoints.ENDPOINTS;
   }
 }
+
+export const regionalHost = (service: string, region?: string): TwilioAllowedHost =>
+  TwilioEndpoints.regionalHost(service, region);

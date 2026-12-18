@@ -29,7 +29,11 @@ export class TwilioApiRoute {
         throw new TwilioError(400, 'Twilio accountId must be 1–128 characters of letters, numbers, ".", "_", or "-".');
       }
       const name = endpoint?.replace(/^twilio_/, '') ?? 'raw_request';
-      const caller = await this.caller(request, `twilio_${ name }`, disconnect.signal, accountId);
+      const resolvedCaller = await this.caller(request, `twilio_${ name }`, disconnect.signal, accountId);
+      const caller: TwilioCaller = {
+        ...resolvedCaller,
+        toolName: resolvedCaller.toolName ?? `twilio_${ name }`,
+      };
       if (name !== 'get_config' && name !== 'raw_request' && !this.endpoints.get(name)) {
         throw new TwilioError(404, 'Unknown Twilio tool.');
       }

@@ -5,41 +5,62 @@
 
 import {
   TWILIO_ACCOUNT_ID_PATTERN,
-  TWILIO_ALLOWED_HOSTS,
   TWILIO_DEFAULT_HOST,
   TWILIO_HTTP_METHODS,
+  TWILIO_MAX_BODY_BYTES,
+  TwilioEndpoints,
   type TwilioAllowedHost,
   type TwilioHttpMethod,
 } from './TwilioEndpoints';
 import { TwilioError } from './TwilioError';
 
 const MAX_PATH_LENGTH = 8192;
+const MAX_HEADER_COUNT = 32;
+const MAX_HEADER_VALUE_LENGTH = 8192;
 const ENCODED_TRAVERSAL_PATTERN = /%(?:2f|5c|2e|00)/i;
 const SAFE_SEGMENT_PATTERN = /^(?:[A-Za-z0-9._~+@:()-]|%[0-9A-Fa-f]{2})+$/;
+const HEADER_NAME_PATTERN = /^[A-Za-z0-9-]{1,64}$/;
+const HEADER_FORBIDDEN_VALUE_PATTERN = /[\r\n\x00-\x1f\x7f]/;
+const BLOCKED_HEADERS: readonly string[] = Object.freeze([
+  'authorization',
+  'cookie',
+  'host',
+  'content-length',
+  'connection',
+  'transfer-encoding',
+  'te',
+  'upgrade',
+  'expect',
+  'content-type',
+]);
 const METHOD_OVERRIDE_KEY_PATTERN = /^(?:_method|x[-_]http[-_]method(?:[-_]override)?|x[-_]method[-_]override)$/i;
 const BUY_NUMBER_PATH_PATTERN = /^\/2010-04-01\/Accounts\/AC[0-9a-fA-F]{32}\/IncomingPhoneNumbers(?:\.json|\/(?:Local|TollFree|Mobile)(?:\.json)?)?$/i;
 const ACCOUNT_RESOURCE_PATH_PATTERN = /^\/2010-04-01\/Accounts\/AC[0-9a-fA-F]{32}(?:\.json)?$/i;
 const NUMBER_RESOURCE_PATH_PATTERN = /^\/2010-04-01\/Accounts\/AC[0-9a-fA-F]{32}\/IncomingPhoneNumbers\/PN[0-9a-fA-F]{32}(?:\.json)?$/i;
 const SUBACCOUNT_COLLECTION_PATH_PATTERN = /^\/2010-04-01\/Accounts(?:\.json)?$/i;
-const TOOL_FIELDS: readonly string[] = Object.freeze(['method', 'path', 'host', 'query', 'body', 'confirm', 'headers', 'accountId']);
-const PROXY_FIELDS: readonly string[] = Object.freeze(['method', 'path', 'host', 'query', 'body', 'confirm', 'headers']);
+const TOOL_FIELDS: readonly string[] = Object.freeze(['method', 'path', 'host', 'query', 'body', 'bodyEncoding', 'confirm', 'headers', 'accountId']);
+const PROXY_FIELDS: readonly string[] = Object.freeze(['method', 'path', 'host', 'query', 'body', 'bodyEncoding', 'confirm', 'headers']);
 
 export type TwilioScalar = string | number | boolean;
 export type TwilioFlatRecord = Record<string, TwilioScalar | TwilioScalar[]>;
+export type TwilioBodyEncoding = 'form' | 'json';
 
 export interface ValidatedTwilioRawRequest {
-  readonly method:    TwilioHttpMethod;
-  readonly host:      TwilioAllowedHost;
-  readonly path:      string;
-  readonly url:       URL;
-  readonly query?:    TwilioFlatRecord;
-  readonly body?:     TwilioFlatRecord;
-  readonly confirm:   boolean;
-  readonly accountId?: string;
+  readonly method:       TwilioHttpMethod;
+  readonly host:         TwilioAllowedHost;
+  readonly path:         string;
+  readonly url:          URL;
+  readonly query?:       TwilioFlatRecord;
+  readonly body?:        Record<string, unknown>;
+  readonly bodyEncoding: TwilioBodyEncoding;
+  readonly headers?:     Record<string, string>;
+  readonly confirm:      boolean;
+  readonly accountId?:   string;
 }
 
-/** Validates raw Twilio request envelopes, canonical paths, flat records, and destructive-action gates. */
+/** Validates raw Twilio request envelopes, canonical paths, form/JSON bodies, safe custom headers, and destructive-action gates. */
 export class TwilioRawRequestEnvelope {
+  private readonly endpoints = new TwilioEndpoints();
   accepts(input: unknown, source: 'tool' | 'proxy' = 'tool'): input is Record<string, unknown> {
     return this.refusal(input, source) === undefined;
   }
@@ -56,17 +77,13 @@ export class TwilioRawRequestEnvelope {
       `Allowed top-level fields: ${ fields.join(', ') }. Use path and host (never a full URL), and put Twilio parameters in query or body.`;
   }
 
-  /** Validate and normalize a raw Twilio request, rejecting invalid paths, hosts, headers, and unconfirmed destructive calls. */
+  /** Validate and normalize a raw Twilio request, rejecting invalid paths, hosts, blocked headers, oversized bodies, and unconfirmed destructive calls. */
   validate(input: unknown, source: 'tool' | 'proxy' = 'tool'): ValidatedTwilioRawRequest {
     const refusal = this.refusal(input, source);
     if (refusal) throw new TwilioError(400, refusal);
     const record = input as Record<string, unknown>;
 
-    if (record.headers !== undefined) {
-      if (!this.isPlainObject(record.headers) || Object.keys(record.headers).length > 0) {
-        throw new TwilioError(400, 'invalid_operation: Twilio does not accept caller-supplied headers.');
-      }
-    }
+    const headers = this.validateHeaders(record.headers);
 
     let accountId: string | undefined;
     if (record.accountId !== undefined) {
@@ -79,8 +96,9 @@ export class TwilioRawRequestEnvelope {
     const method = this.parseMethod(record.method);
     const host = this.parseHost(record.host);
     const path = this.validateCanonicalPath(record.path);
+    const bodyEncoding = this.parseBodyEncoding(record.bodyEncoding);
     const query = this.validateFlatRecord(record.query, 'query');
-    const body = this.validateBody(method, record.body);
+    const body = this.validateBody(method, record.body, bodyEncoding);
     const url = this.buildUrl(host, path, query);
 
     if (this.requiresConfirm(method, path, query, body) && record.confirm !== true) {
@@ -94,6 +112,8 @@ export class TwilioRawRequestEnvelope {
       url,
       query,
       body,
+      bodyEncoding,
+      ...(headers ? { headers } : {}),
       confirm: record.confirm === true,
       accountId,
     };
@@ -136,14 +156,15 @@ export class TwilioRawRequestEnvelope {
     return pathInput;
   }
 
-  /** Validate a v2010 pagination URI (canonical path on api.twilio.com with optional query string; never an absolute URL). */
-  validateV2010PageUri(pageUriInput: unknown, requiredPathPrefix: string): URL {
+  /** Validate a v2010 pagination URI (canonical path on an official Twilio API host with optional query string; never an absolute URL). */
+  validateV2010PageUri(pageUriInput: unknown, requiredPathPrefix: string, expectedHost: string = TWILIO_DEFAULT_HOST): URL {
+    const host = this.parseHost(expectedHost);
     if (typeof pageUriInput !== 'string' || pageUriInput.length === 0 || pageUriInput.length > MAX_PATH_LENGTH) {
       throw new TwilioError(400, 'Twilio pageUri must be a non-empty canonical relative path.');
     }
     if (!pageUriInput.startsWith('/') || pageUriInput.startsWith('//') || /https?:\/\//i.test(pageUriInput) ||
         pageUriInput.includes('#') || pageUriInput.includes('\\') || /[\s\x00-\x1f\x7f]/.test(pageUriInput)) {
-      throw new TwilioError(400, 'Twilio pageUri must be a relative path on api.twilio.com, never an absolute URL.');
+      throw new TwilioError(400, `Twilio pageUri must be a relative path on ${ host }, never an absolute URL.`);
     }
     const queryIndex = pageUriInput.indexOf('?');
     const rawPath = queryIndex === -1 ? pageUriInput : pageUriInput.slice(0, queryIndex);
@@ -152,22 +173,23 @@ export class TwilioRawRequestEnvelope {
     if (!canonicalPath.startsWith(requiredPathPrefix)) {
       throw new TwilioError(400, `Twilio pageUri path must stay within ${ requiredPathPrefix }.`);
     }
-    const url = new URL(`https://${ TWILIO_DEFAULT_HOST }${ canonicalPath }`);
+    const url = new URL(`https://${ host }${ canonicalPath }`);
     this.appendValidatedRawQuery(url, rawQuery);
     return url;
   }
 
-  /** Validate a v1/v2 pagination URL against one exact allowlisted host and canonical /v[12]/... path. */
-  validateVersionedPageUrl(pageUrlInput: unknown, expectedHost: TwilioAllowedHost): URL {
+  /** Validate a v1/v2 pagination URL against one exact official Twilio host and canonical /v[12]/... path. */
+  validateVersionedPageUrl(pageUrlInput: unknown, expectedHost: string): URL {
+    const host = this.parseHost(expectedHost);
     if (typeof pageUrlInput !== 'string' || pageUrlInput.length === 0 || pageUrlInput.length > MAX_PATH_LENGTH) {
       throw new TwilioError(400, 'Twilio pageUrl must be a valid HTTPS URL.');
     }
     if (pageUrlInput.includes('#') || pageUrlInput.includes('\\') || /[\s\x00-\x1f\x7f]/.test(pageUrlInput)) {
       throw new TwilioError(400, 'Twilio pageUrl contains forbidden characters or fragments.');
     }
-    const expectedOrigin = `https://${ expectedHost }`;
+    const expectedOrigin = `https://${ host }`;
     if (!pageUrlInput.startsWith(`${ expectedOrigin }/`)) {
-      throw new TwilioError(400, `Twilio pageUrl must target https://${ expectedHost }.`);
+      throw new TwilioError(400, `Twilio pageUrl must target https://${ host }.`);
     }
     let parsed: URL;
     try {
@@ -175,9 +197,9 @@ export class TwilioRawRequestEnvelope {
     } catch {
       throw new TwilioError(400, 'Twilio pageUrl is not a valid URL.');
     }
-    if (parsed.protocol !== 'https:' || parsed.hostname !== expectedHost || parsed.port !== '' ||
+    if (parsed.protocol !== 'https:' || parsed.hostname !== host || parsed.port !== '' ||
         parsed.username !== '' || parsed.password !== '') {
-      throw new TwilioError(400, `Twilio pageUrl must target https://${ expectedHost } without credentials or custom ports.`);
+      throw new TwilioError(400, `Twilio pageUrl must target https://${ host } without credentials or custom ports.`);
     }
     const remainder = pageUrlInput.slice(expectedOrigin.length);
     const queryIndex = remainder.indexOf('?');
@@ -192,8 +214,9 @@ export class TwilioRawRequestEnvelope {
     return url;
   }
 
-  /** Build a canonical HTTPS URL on an allowlisted Twilio host with query params appended via URLSearchParams.append. */
-  buildUrl(host: TwilioAllowedHost, canonicalPath: string, query?: TwilioFlatRecord): URL {
+  /** Build a canonical HTTPS URL on an official *.twilio.com host with query params appended via URLSearchParams.append. */
+  buildUrl(hostInput: string, canonicalPath: string, query?: TwilioFlatRecord): URL {
+    const host = this.parseHost(hostInput);
     const url = new URL(`https://${ host }${ canonicalPath }`);
     if (query) {
       for (const [key, value] of Object.entries(query)) {
@@ -240,10 +263,10 @@ export class TwilioRawRequestEnvelope {
     method: TwilioHttpMethod,
     canonicalPath: string,
     query?: TwilioFlatRecord,
-    body?: TwilioFlatRecord,
+    body?: Record<string, unknown>,
   ): boolean {
     if (method === 'DELETE') return true;
-    if (method !== 'POST' && method !== 'PUT') return false;
+    if (method !== 'POST' && method !== 'PUT' && method !== 'PATCH') return false;
     if (BUY_NUMBER_PATH_PATTERN.test(canonicalPath)) return true;
     if (ACCOUNT_RESOURCE_PATH_PATTERN.test(canonicalPath) && this.hasStatusClosed(body, query)) return true;
     if (NUMBER_RESOURCE_PATH_PATTERN.test(canonicalPath) && this.hasTransferAccountSid(body, query)) return true;
@@ -253,35 +276,110 @@ export class TwilioRawRequestEnvelope {
   /** True when a raw_request targets /2010-04-01/Accounts subaccount management endpoints. */
   isSubaccountManagementPath(method: TwilioHttpMethod, canonicalPath: string): boolean {
     if (SUBACCOUNT_COLLECTION_PATH_PATTERN.test(canonicalPath)) return true;
-    return (method === 'POST' || method === 'PUT') && ACCOUNT_RESOURCE_PATH_PATTERN.test(canonicalPath);
+    return (method === 'POST' || method === 'PUT' || method === 'PATCH') && ACCOUNT_RESOURCE_PATH_PATTERN.test(canonicalPath);
+  }
+
+  /** Validate optional safe non-security custom headers while hard-blocking auth, cookie, host, hop-by-hop, and proxy/forwarding headers. */
+  validateHeaders(input: unknown): Record<string, string> | undefined {
+    if (input === undefined) return undefined;
+    if (!this.isPlainObject(input)) {
+      throw new TwilioError(400, 'invalid_operation: Twilio headers must be a flat JSON object of header names to string values.');
+    }
+    const entries = Object.entries(input);
+    if (entries.length === 0) return undefined;
+    if (entries.length > MAX_HEADER_COUNT) {
+      throw new TwilioError(400, `invalid_operation: Twilio allows at most ${ MAX_HEADER_COUNT } custom headers.`);
+    }
+    const validated: Record<string, string> = {};
+    for (const [key, value] of entries) {
+      if (!HEADER_NAME_PATTERN.test(key)) {
+        throw new TwilioError(400, `invalid_operation: Twilio header name "${ this.safeName(key) }" is invalid.`);
+      }
+      const lower = key.toLowerCase();
+      if (BLOCKED_HEADERS.includes(lower) || lower.startsWith('proxy-') || lower.startsWith('x-forwarded-')) {
+        throw new TwilioError(400, `invalid_operation: Twilio header "${ this.safeName(key) }" is not allowed.`);
+      }
+      if (typeof value !== 'string' || value.length > MAX_HEADER_VALUE_LENGTH || HEADER_FORBIDDEN_VALUE_PATTERN.test(value)) {
+        throw new TwilioError(400, `invalid_operation: Twilio header value for "${ this.safeName(key) }" must be a single-line string without control characters.`);
+      }
+      validated[key] = value;
+    }
+    return validated;
   }
 
   private parseMethod(input: unknown): TwilioHttpMethod {
     if (input === undefined) return 'GET';
-    if (typeof input !== 'string') throw new TwilioError(400, 'Twilio HTTP method must be GET, POST, PUT, or DELETE.');
+    if (typeof input !== 'string') throw new TwilioError(400, 'Twilio HTTP method must be GET, POST, PUT, PATCH, or DELETE.');
     const upper = input.toUpperCase();
     if (!(TWILIO_HTTP_METHODS as readonly string[]).includes(upper)) {
-      throw new TwilioError(400, 'Unsupported Twilio HTTP method. Allowed: GET, POST, PUT, DELETE.');
+      throw new TwilioError(400, 'Unsupported Twilio HTTP method. Allowed: GET, POST, PUT, PATCH, DELETE.');
     }
     return upper as TwilioHttpMethod;
   }
 
   private parseHost(input: unknown): TwilioAllowedHost {
     if (input === undefined) return TWILIO_DEFAULT_HOST;
-    if (typeof input !== 'string') throw new TwilioError(400, 'Twilio host must be an allowlisted Twilio API hostname.');
+    if (typeof input !== 'string') throw new TwilioError(400, 'Twilio host must be an official *.twilio.com API hostname.');
     const normalized = input.toLowerCase();
-    if (!(TWILIO_ALLOWED_HOSTS as readonly string[]).includes(normalized)) {
-      throw new TwilioError(400, `Twilio host "${ this.safeName(input) }" is not allowed. Allowed hosts: ${ TWILIO_ALLOWED_HOSTS.join(', ') }.`);
+    if (!this.endpoints.isAllowedHost(normalized)) {
+      throw new TwilioError(400, `Twilio host "${ this.safeName(input) }" is not allowed. Must be an official *.twilio.com API hostname.`);
     }
-    return normalized as TwilioAllowedHost;
+    return normalized;
   }
 
-  private validateBody(method: TwilioHttpMethod, input: unknown): TwilioFlatRecord | undefined {
+  private parseBodyEncoding(input: unknown): TwilioBodyEncoding {
+    if (input === undefined) return 'form';
+    if (input === 'form' || input === 'json') return input;
+    throw new TwilioError(400, 'Twilio bodyEncoding must be "form" or "json".');
+  }
+
+  private validateBody(method: TwilioHttpMethod, input: unknown, bodyEncoding: TwilioBodyEncoding): Record<string, unknown> | undefined {
     if (input === undefined) return undefined;
-    if (method !== 'POST' && method !== 'PUT') {
+    if (method !== 'POST' && method !== 'PUT' && method !== 'PATCH') {
       throw new TwilioError(400, `Twilio ${ method } requests do not accept a request body.`);
     }
-    return this.validateFlatRecord(input, 'body');
+    if (bodyEncoding === 'json') {
+      return this.validateJsonBody(input);
+    }
+    const flat = this.validateFlatRecord(input, 'body');
+    if (flat) {
+      const formParams = new URLSearchParams();
+      for (const [key, value] of Object.entries(flat)) {
+        for (const item of Array.isArray(value) ? value : [value]) {
+          formParams.append(key, String(item));
+        }
+      }
+      const formBytes = Buffer.byteLength(formParams.toString(), 'utf8');
+      const jsonBytes = Buffer.byteLength(JSON.stringify(flat), 'utf8');
+      if (formBytes > TWILIO_MAX_BODY_BYTES || jsonBytes > TWILIO_MAX_BODY_BYTES) {
+        throw new TwilioError(413, 'Twilio request body exceeds the 256 KiB limit.');
+      }
+    }
+    return flat;
+  }
+
+  private validateJsonBody(input: unknown): Record<string, unknown> {
+    if (!this.isPlainObject(input)) {
+      throw new TwilioError(400, 'Twilio JSON body must be a plain JSON object.');
+    }
+    for (const key of Object.keys(input)) {
+      if (METHOD_OVERRIDE_KEY_PATTERN.test(key)) {
+        throw new TwilioError(400, `Twilio body does not allow HTTP method-override parameter "${ this.safeName(key) }".`);
+      }
+    }
+    let serialized: string;
+    try {
+      serialized = JSON.stringify(input);
+    } catch {
+      throw new TwilioError(400, 'Twilio JSON body must be serializable JSON.');
+    }
+    if (typeof serialized !== 'string') {
+      throw new TwilioError(400, 'Twilio JSON body must be a plain JSON object.');
+    }
+    if (Buffer.byteLength(serialized, 'utf8') > TWILIO_MAX_BODY_BYTES) {
+      throw new TwilioError(413, 'Twilio request body exceeds the 256 KiB limit.');
+    }
+    return input;
   }
 
   private appendValidatedRawQuery(url: URL, rawQuery: string): void {
@@ -295,7 +393,7 @@ export class TwilioRawRequestEnvelope {
     }
   }
 
-  private hasStatusClosed(body?: TwilioFlatRecord, query?: TwilioFlatRecord): boolean {
+  private hasStatusClosed(body?: Record<string, unknown>, query?: TwilioFlatRecord): boolean {
     for (const record of [body, query]) {
       if (!record) continue;
       for (const [key, value] of Object.entries(record)) {
@@ -307,13 +405,13 @@ export class TwilioRawRequestEnvelope {
     return false;
   }
 
-  private hasTransferAccountSid(body?: TwilioFlatRecord, query?: TwilioFlatRecord): boolean {
+  private hasTransferAccountSid(body?: Record<string, unknown>, query?: TwilioFlatRecord): boolean {
     for (const record of [body, query]) {
       if (!record) continue;
       for (const [key, value] of Object.entries(record)) {
         if (key.toLowerCase() !== 'accountsid') continue;
         const values = Array.isArray(value) ? value : [value];
-        if (values.some(item => String(item).trim().length > 0)) return true;
+        if (values.some(item => item !== null && item !== undefined && String(item).trim().length > 0)) return true;
       }
     }
     return false;
