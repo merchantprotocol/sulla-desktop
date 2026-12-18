@@ -1,3 +1,10 @@
+File: pkg/sulla-desktop/agent/services/LegacyTranscriptImporter.ts
+Size: 15266 bytes
+SHA: 9ccaee228f465f2e41cfcc6c0ad606558b9b7764
+Encoding: base64
+Ref: epic/release-1-8-3-prep
+
+Content:
 // Sulla Desktop · https://sulladesktop.com
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
@@ -248,7 +255,8 @@ export class LegacyTranscriptImporter {
         }
         if (threadCursor?.log_file === item.file
           && threadCursor.file_identity === fileIdentity
-          && threadCursor.byte_offset >= importEnd) continue;
+          && threadCursor.byte_offset >= importEnd
+          && threadCursor.byte_offset <= stat.size) continue;
 
         counts.files += 1;
         let hasMore: boolean;
