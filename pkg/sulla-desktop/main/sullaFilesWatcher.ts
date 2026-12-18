@@ -40,8 +40,9 @@ import { SullaFilesWatcherOperations } from './SullaFilesWatcherOperations';
 import { getFilesAppTeardownBus } from './filesApp/FilesAppTeardownBus';
 
 export class SullaFilesWatcher {
+  private static readonly MAX_UNLOCK_SUPERSESSION_HOPS = 8;
   readonly folder = resolveSullaFilesUserRoot().activePath;
-  private readonly filesRequests = new SullaFilesWatcherRequestService(() => this.ensureUnlocked(), () => this.appUnlocked(), () => this.stopped);
+  private readonly filesRequests = new SullaFilesWatcherRequestService(() => this.ensureUnlockedForRequest(), () => this.appUnlocked(), () => this.stopped);
   private rescanTimer?: NodeJS.Timeout;
   private safetyTimer?: NodeJS.Timeout;
   private badgeTimer?: NodeJS.Timeout;
@@ -218,6 +219,25 @@ export class SullaFilesWatcher {
     return promise;
   }
 
+  /**
+   * Awaits unlock for Files IPC/read requests, transparently following a
+   * superseding boot unlock generation while still permitted and running.
+   * Lock or shutdown remains fail-closed.
+   */
+  private async ensureUnlockedForRequest():Promise<void> {
+    for (let hop = 0; ; hop++) {
+      try {
+        await this.ensureUnlocked();
+        return;
+      } catch (error) {
+        const superseded = error instanceof Error && error.message === 'Files unlock was superseded';
+        if (!superseded || this.stopped || !this.unlockPermitted || hop >= SullaFilesWatcher.MAX_UNLOCK_SUPERSESSION_HOPS) {
+          throw error;
+        }
+      }
+    }
+  }
+
   private async performEnsureUnlocked(generation:number): Promise<void> {
     this.assertUnlockGeneration(generation);
     await this.requireAppUnlocked();
@@ -356,7 +376,7 @@ export class SullaFilesWatcher {
   async prepareNativeSourceSession():Promise<void> {
     // This also advances the gateway unlock epoch only after Files and the
     // application vault have both proved they are unlocked.
-    await this.ensureUnlocked();
+    await this.ensureUnlockedForRequest();
   }
 
   async listNativeSources():Promise<Awaited<ReturnType<SullaFilesWatcherRequestService['listNativeSources']>>> { return this.filesRequests.listNativeSources() }
@@ -369,11 +389,11 @@ export class SullaFilesWatcher {
   async requestNativeFiles(endpoint:string, init:RequestInit = {}):Promise<Response> { return this.filesRequests.requestNativeFiles(endpoint, init) }
   async requestFilesStream(endpoint:string, init:RequestInit = {}, signal?:AbortSignal):Promise<Response> { return this.filesRequests.requestFilesStream(endpoint, init, signal) }
   /** Trusted identity used to bind a main-process preview read across metadata and content requests. */
-  async currentPrincipalId():Promise<string> { await this.ensureUnlocked(); return this.filesRequests.localPrincipalId() }
+  async currentPrincipalId():Promise<string> { await this.ensureUnlockedForRequest(); return this.filesRequests.localPrincipalId() }
 
   /** Composite authority for preview reads: local Files principal plus signed-in Cloud account and org. */
   async currentAuthorityId():Promise<string> {
-    await this.ensureUnlocked();
+    await this.ensureUnlockedForRequest();
     const [localPrincipal, cloudAuth] = await Promise.all([
       this.filesRequests.localPrincipalId(),
       import('./sullaCloudAuth'),
