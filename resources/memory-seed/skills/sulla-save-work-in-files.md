@@ -7,7 +7,7 @@ trigger_phrases: [save this, put it in Files, File Manager, deliverable, finishe
 scope: [sulla-files]
 ---
 
-**When:** Save finished work the human would open—deliverables, plans, decisions, reference documents, and project files—in Sulla Files. Durable agent memory files have their own designated folder under `Memory/` (see `sulla-manage-file-memories`); ephemeral scratch, logs, worker briefs, test data, and build output stay out of Files.
+**When:** Save finished work the human actually wants to open—final deliverables, mockups, demos, specs, decisions, and reference documents—in Sulla Files (`Projects/<slug>/` or the right human folder). Keep agent-internal working project notes, active task checklists, progress logs, and runbooks in their designated `/mnt/sulla-files/Memory/` folder (see `sulla-manage-file-memories`), never in `Projects/`. Ephemeral scratch, raw logs, worker briefs, test data, and build output stay out of Files entirely.
 
 **Do:**
 1. Search for an existing file and destination before creating anything:
@@ -17,7 +17,7 @@ scope: [sulla-files]
    `sulla files/list '{"path":"<folder>"}'`
    Also read `/mnt/sulla-files/<folder>/_folder-metadata.yaml` if it exists. Follow its description and naming hint.
 3. Update the canonical existing file in place when one exists. Do not create `-v2`, `-new`, `-copy`, or `-final` names. If no described folder fits, create one with `sulla files/create_folder '{"collection_id":"<collection-id>","path":"<folder>","description":"<real purpose>"}'`; do not create a folder for one file.
-4. Write the finished content to `/mnt/sulla-files/<folder>/<name>` through the managed mount (for durable agent memory docs, write inside `/mnt/sulla-files/Memory/` instead of human deliverable folders). Keep ephemeral scratch, intermediate drafts, worker briefs, logs, test data, and build output in your own container's working directory or `/tmp`, and remove your own leftovers there.
+4. Write finished human-facing deliverables to `/mnt/sulla-files/<folder>/<name>` through the managed mount (for durable agent working project notes, active task checklists, and agent docs, write inside `/mnt/sulla-files/Memory/` instead of `Projects/` or other human folders). Keep ephemeral scratch, intermediate drafts, worker briefs, logs, test data, and build output in your own container's working directory or `/tmp`, and remove your own leftovers there.
 5. Read the saved path back and check that it is the intended file, in the intended folder, with no duplicate or scratch companion. Delete or move a human-owned file only when the task explicitly requests it; back up first.
 6. Understand publication state and version history:
    - Agent writes in the home collection—including `Memory/%`, `Projects/%`, and normal home files—publish immediately with no Decide approval step.
@@ -36,7 +36,8 @@ scope: [sulla-files]
 **Check:** The file is readable at its canonical path, the folder is described, its publication state matches policy, and all agent scratch is outside Files and cleaned up. For a Use Case or `require_approval` file, publication is approved in Decide before claiming it is active.
 
 **Don't:**
-- Don't save ephemeral scratch, drafts of drafts, worker briefs, logs, build output, or test data in Files; put durable agent memory only under `Memory/`.
+- Don't dump agent-internal `TASKS.md`, stale `PROJECT.md` wrappers, `PROGRESS.md`, `ACCEPTANCE` checklists, or agent bookkeeping into `Projects/` — keep agent working notes and task checklists under `Memory/`.
+- Don't save ephemeral scratch, drafts of drafts, worker briefs, raw logs, build output, or test data anywhere in Files; put durable agent working notes and runbooks only under `Memory/`.
 - Don't use public `files/link` when private `files/share_in_chat` is what the user wants.
 - Don't invent a Files write tool or write directly to Postgres; the managed mount and Files service own versioning and audit.
 - Don't delete, move, rename, publish a draft, or publicly share human Files without the required human action.

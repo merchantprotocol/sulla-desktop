@@ -23,7 +23,7 @@ Sulla's memory has two complementary layers: an eight-domain PostgreSQL observat
 - DO: Treat recalled facts stated by the human as authoritative unless the human changes them.
 - DO: Treat seeded Sulla facts as product reference, then verify volatile state and exact tool parameters live.
 - DO: Treat inferences and old observations as fallible context; confirm before consequential action.
-- DO: Use both layers for their strengths: let eight-domain memory hold atomic sentences (facts, preferences, rules, lessons) and store structured durable docs, runbooks, ledgers, and multi-section notes under `/mnt/sulla-files/Memory/` indexed by `Memory/MEMORY.md`.
+- DO: Use both layers for their strengths: let eight-domain memory hold atomic sentences (facts, preferences, rules, lessons) and store structured durable docs, agent-internal working project notes, active task checklists, runbooks, ledgers, and multi-section notes under `/mnt/sulla-files/Memory/` indexed concisely by `Memory/MEMORY.md` (pruned when done).
 - DO: When the human asks to drop or change a remembered sentence, find it with `memory/search_domain_memory`, then correct it with `memory/supersede_domain_memory` or soft-archive it with `memory/archive_domain_memory`. Never edit or delete memory rows directly.
-- DON'T: Use either memory layer for temporary task status. Why: task tracking belongs in the project's `Projects/<slug>/TASKS.md`.
+- DON'T: Dump agent-internal task checklists or working project notes into `Projects/`, or clutter eight-domain PostgreSQL memory with transient status chatter. Why: active agent working notes and task checklists belong in `Memory/` (indexed lightly in `Memory/MEMORY.md` while active and pruned when done), keeping `Projects/` strictly for human-facing deliverables.
 - DON'T: Assume absence from recall means absence from memory. Why: older writer observations beyond the 256-per-domain window and unlinked files require explicit search.

@@ -88,28 +88,28 @@ scope: [sulla-files-memory, sulla-memory, sulla-files]
    \`sulla files/list '{"path":"Memory"}'\`
 `;
 
-describe('core memory seed v17 pack contract and v16 -> v17 upgrade safety', () => {
+describe('core memory seed v18 pack contract and v16 -> v18 upgrade safety', () => {
   beforeEach(() => {
     database.current = new FakeSeededDomainDatabase();
     vi.spyOn(console, 'log').mockImplementation(() => undefined);
   });
 
-  // Story: Fresh and upgraded installs ship core memory seed v17 with valid Files-backed agent memory subject and skill free of host-mirror/host-sync claims
-  // Asked: 2026-12-17 · Source: Epic A live-build fix & ACCEPTANCE.md (AC1)
-  // Catches: manifest not bumped to v17, stale host-mirror/host-sync/~/sulla/files/Memory claims, dropped non-standard H2s or wrapped bullets, personal paths/secrets, or entries exceeding 7,900 chars
-  it('validates the shipped v17 memory seed pack cleanly with zero host-mirror claims, dropped sections, wrapped bullets, personal paths, or over-limit entries', () => {
+  // Story: Fresh and upgraded installs ship core memory seed v18 with valid Files-backed agent memory subject and skill free of host-mirror/host-sync claims and enforcing Projects/ (human) vs Memory/ (agent) separation
+  // Asked: 2026-12-18 · Source: Epic A live-build fix & 2026-12-18 Projects-vs-Memory rule
+  // Catches: manifest not bumped to v18, stale host-mirror/host-sync/~/sulla/files/Memory claims, stale Projects/*/TASKS.md directives, dropped non-standard H2s or wrapped bullets, personal paths/secrets, or entries exceeding 7,900 chars
+  it('validates the shipped v18 memory seed pack cleanly with zero host-mirror claims, dropped sections, wrapped bullets, personal paths, or over-limit entries', () => {
     const seedDir = resolveMemorySeedDir();
     const parser = new MemoryPackParser();
     const loader = new MemoryPackLoader(parser, new MemoryPackDomainEntryBuilder(), undefined, undefined, undefined, () => seedDir);
     const builder = new MemoryPackDomainEntryBuilder();
 
-    expect(MEMORY_SEED_VERSION).toBe(17);
+    expect(MEMORY_SEED_VERSION).toBe(18);
 
     const files = parser.readDirectory(seedDir);
     expect(loader.validate(files, MEMORY_SEED_WORKER)).toEqual([]);
 
     const pack = parser.parse(files, MEMORY_SEED_WORKER);
-    expect(pack.version).toBe(17);
+    expect(pack.version).toBe(18);
 
     const filesMemorySubject = pack.subjects.find(subject => subject.slug === 'sulla-files-memory');
     expect(filesMemorySubject).toBeDefined();
@@ -121,8 +121,8 @@ describe('core memory seed v17 pack contract and v16 -> v17 upgrade safety', () 
     expect(filesMemorySkill).toBeDefined();
     expect(filesMemorySkill?.front.scope).toEqual(expect.arrayContaining(['sulla-files-memory']));
 
-    // Verify Epic A touched subjects use only supported H2 headings, and all subjects use only single-line bullets under Facts/Rules.
-    const epicTouchedSubjects = new Set(['sulla-files-memory', 'sulla-files', 'sulla-memory']);
+    // Verify touched subjects use only supported H2 headings, and all subjects use only single-line bullets under Facts/Rules.
+    const epicTouchedSubjects = new Set(['sulla-files-memory', 'sulla-files', 'sulla-memory', 'sulla-projects', 'sulla-heartbeat']);
     for (const subject of pack.subjects) {
       if (epicTouchedSubjects.has(subject.slug)) {
         const headings = [...subject.body.matchAll(/^##\s+(.+?)\s*$/gm)].map(match => match[1].trim().toLowerCase());
@@ -159,6 +159,11 @@ describe('core memory seed v17 pack contract and v16 -> v17 upgrade safety', () 
       'seed:overview/sulla-memory',
       'seed:sulla-memory:',
       'seed:skills/sulla-remember-and-recall',
+      'seed:overview/sulla-projects',
+      'seed:sulla-projects:',
+      'seed:skills/sulla-manage-a-project',
+      'seed:overview/sulla-heartbeat',
+      'seed:sulla-heartbeat:',
     ];
     const entries = builder.build(pack, { namespace: 'seed:', label: `core memory seed v${ pack.version }` });
     expect(entries.length).toBeGreaterThan(0);
@@ -221,6 +226,10 @@ describe('core memory seed v17 pack contract and v16 -> v17 upgrade safety', () 
     const saveWorkSkill = skillText('sulla-save-work-in-files');
     const sullaMemoryText = bySubject('sulla-memory');
     const rememberSkill = skillText('sulla-remember-and-recall');
+    const sullaProjectsText = bySubject('sulla-projects');
+    const manageProjectSkill = skillText('sulla-manage-a-project');
+    const sullaHeartbeatText = bySubject('sulla-heartbeat');
+    const resumeSkill = skillText('sulla-resume-after-restart');
 
     expect(sullaFilesText).toContain('Memory/');
     expect(sullaFilesText).toMatch(/require_approval/i);
@@ -234,25 +243,40 @@ describe('core memory seed v17 pack contract and v16 -> v17 upgrade safety', () 
     expect(rememberSkill).not.toContain('<multi_domain_recall>');
     expect(rememberSkill).toContain('<file_memory_index>');
 
+    // 2026-12-18 rule: Projects/ is strictly for the human; agent task lists & working notes live in Memory/.
+    expect(sullaProjectsText).toContain('Memory/');
+    expect(sullaProjectsText).toContain('Memory/MEMORY.md');
+    expect(manageProjectSkill).toContain('Memory/');
+    expect(manageProjectSkill).not.toMatch(/create `PROJECT\.md` plus `TASKS\.md`/i);
+    expect(sullaHeartbeatText).toContain('Memory/sulla/heartbeat-idea-lab/');
+    expect(sullaHeartbeatText).not.toContain('Projects/heartbeat-idea-lab/');
+    expect(resumeSkill).toContain('Memory');
+    expect(resumeSkill).not.toContain('"query":"TASKS.md"');
+    for (const file of parser.readDirectory(seedDir)) {
+      if (!file.name.startsWith('subjects/') && !file.name.startsWith('skills/')) continue;
+      expect(file.content, `${ file.name } must not direct agents to store task status in Projects/<slug>/TASKS.md`).not.toMatch(/(?<![A-Za-z0-9_/-])Projects\/<slug>\/(?:PROJECT|TASKS)\.md/);
+      expect(file.content, `${ file.name } must not direct Heartbeat to store its idea lab in Projects/`).not.toContain('Projects/heartbeat-idea-lab/');
+    }
+
     const readme = fs.readFileSync(path.join(seedDir, 'README.md'), 'utf8');
     expect(readme).toContain('multi_domain_observations');
     expect(readme).not.toContain('loads it into the legacy v7 `subject_memory` tables');
   });
 
-  // Story: Upgrading an existing v16 install to v17 soft-archives old host-mirror bullets, supersedes sulla-manage-file-memories cleanly to rev 2, preserves adopted v7 rows and writer/user edits, and is idempotent on repeat runs
-  // Asked: 2026-12-17 · Source: Epic A live-build fix & ACCEPTANCE.md (AC3)
-  // Catches: stale v16 host-mirror bullets staying active, failed skill supersession, v7:seed:* duplication, overwritten writer revisions, or second-run write churn
-  it('upgrades a v16 installation cleanly to v17 (soft-archiving host-mirror bullets, superseding skill to rev 2, keeping v7/writer/user rows intact, and writing 0 on repeat)', async () => {
+  // Story: Upgrading an existing v16 install to v18 soft-archives old host-mirror and retired project-tasks bullets, supersedes sulla-manage-file-memories cleanly to rev 2, preserves adopted v7 rows and writer/user edits, and is idempotent on repeat runs
+  // Asked: 2026-12-18 · Source: Epic A live-build fix & 2026-12-18 Projects-vs-Memory rule
+  // Catches: stale v16 host-mirror or Projects/<slug>/TASKS.md bullets staying active, failed skill supersession, v7:seed:* duplication, overwritten writer revisions, or second-run write churn
+  it('upgrades a v16 installation cleanly to v18 (soft-archiving retired bullets, superseding skill to rev 2, keeping v7/writer/user rows intact, and writing 0 on repeat)', async () => {
     const seedDir = resolveMemorySeedDir();
     const parser = new MemoryPackParser();
     const builder = new MemoryPackDomainEntryBuilder();
     const hasher = new MultiDomainObservationValidator();
-    const v17Files = parser.readDirectory(seedDir);
-    const v17Pack = parser.parse(v17Files, MEMORY_SEED_WORKER);
-    const v17Entries = builder.build(v17Pack, { namespace: 'seed:', label: `core memory seed v${ v17Pack.version }` });
+    const v18Files = parser.readDirectory(seedDir);
+    const v18Pack = parser.parse(v18Files, MEMORY_SEED_WORKER);
+    const v18Entries = builder.build(v18Pack, { namespace: 'seed:', label: `core memory seed v${ v18Pack.version }` });
 
     // Construct the real v16 pack by substituting the v16 manifest, sulla-files-memory subject, and sulla-manage-file-memories skill.
-    const v16Files: MemoryPackFile[] = v17Files.map(file => {
+    const v16Files: MemoryPackFile[] = v18Files.map(file => {
       if (file.name === 'manifest.json') return { name: file.name, content: '{ "version": 16 }\n' };
       if (file.name === 'subjects/sulla-files-memory.md') return { name: file.name, content: V16_SULLA_FILES_MEMORY_SUBJECT };
       if (file.name === 'skills/sulla-manage-file-memories.md') return { name: file.name, content: V16_MANAGE_FILE_MEMORIES_SKILL };
@@ -261,21 +285,22 @@ describe('core memory seed v17 pack contract and v16 -> v17 upgrade safety', () 
     const v16Pack = parser.parse(v16Files, MEMORY_SEED_WORKER);
     const v16Entries = builder.build(v16Pack, { namespace: 'seed:', label: 'core memory seed v16' });
 
-    // Identify the 3 v16 host-mirror Facts bullets whose keys disappear in v17, and the 1 rule whose Why: changed (same key).
-    const v17Keys = new Set(v17Entries.map(entry => entry.key));
-    const removedV16HostMirrorEntries = v16Entries.filter(
-      entry => entry.key.startsWith('seed:sulla-files-memory:') && !v17Keys.has(entry.key),
+    // Identify the retired v16 sulla-files-memory bullets (including the 3 host-mirror Facts bullets and the v16 Projects/<slug>/TASKS.md rule), plus the 1 rule whose Why: changed (same key).
+    const v18Keys = new Set(v18Entries.map(entry => entry.key));
+    const removedV16Entries = v16Entries.filter(
+      entry => entry.key.startsWith('seed:sulla-files-memory:') && !v18Keys.has(entry.key),
     );
+    const removedV16HostMirrorEntries = removedV16Entries.filter(entry => HOST_MIRROR_CLAIM_RE.test(entry.content));
     expect(removedV16HostMirrorEntries).toHaveLength(3);
-    expect(removedV16HostMirrorEntries.every(entry => HOST_MIRROR_CLAIM_RE.test(entry.content))).toBe(true);
+    expect(removedV16Entries.some(entry => entry.content.includes('Projects/<slug>/TASKS.md'))).toBe(true);
 
     const updatedRuleV16Entry = v16Entries.find(
-      entry => entry.key.startsWith('seed:sulla-files-memory:') && v17Keys.has(entry.key) && HOST_MIRROR_CLAIM_RE.test(entry.content),
+      entry => entry.key.startsWith('seed:sulla-files-memory:') && v18Keys.has(entry.key) && HOST_MIRROR_CLAIM_RE.test(entry.content),
     );
     expect(updatedRuleV16Entry).toBeDefined();
 
     // Pick three unchanged non-sulla-files-memory bullet entries with legacyContent to verify v7 adoption, writer override, and user archive.
-    const stableBullets = v17Entries.filter(
+    const stableBullets = v18Entries.filter(
       entry => typeof entry.legacyContent === 'string' && entry.legacyContent.length > 0 && !entry.key.startsWith('seed:sulla-files-memory:'),
     );
     expect(stableBullets.length).toBeGreaterThanOrEqual(3);
@@ -357,11 +382,11 @@ describe('core memory seed v17 pack contract and v16 -> v17 upgrade safety', () 
       archiveReason: 'core memory seed v16 no longer contains this item',
     });
 
-    // Now run the shipped v17 seeder.
+    // Now run the shipped v18 seeder.
     await initialize();
 
-    // 1. All 3 old v16 host-mirror bullets were soft-archived with archived_by = 'memory-seed' (never deleted).
-    for (const oldEntry of removedV16HostMirrorEntries) {
+    // 1. All retired v16 bullets (host-mirror + old Projects/<slug>/TASKS.md wording) were soft-archived with archived_by = 'memory-seed' (never deleted).
+    for (const oldEntry of removedV16Entries) {
       const rev = database.current.revisions.find(row => row.source_thread_id === `seeded:${ oldEntry.key }`);
       expect(rev, `old v16 revision ${ oldEntry.key } must remain in history`).toBeDefined();
       const obs = database.current.observations.find(row => row.observation_id === rev!.observation_id);
@@ -394,11 +419,12 @@ describe('core memory seed v17 pack contract and v16 -> v17 upgrade safety', () 
     expect(ruleRevs[1].is_current).toBe(true);
     expect(HOST_MIRROR_CLAIM_RE.test(ruleRevs[1].content)).toBe(false);
 
-    // 4. Zero active observations in the upgraded database retain any host-mirror/host-sync claim.
+    // 4. Zero active observations in the upgraded database retain any host-mirror/host-sync claim or Projects/<slug>/TASKS.md directive.
     const activeCurrentContents = database.current.observations
       .filter(obs => obs.status === 'active')
       .map(obs => database.current.revisions.find(rev => rev.revision_id === obs.current_revision_id)?.content ?? '');
     expect(activeCurrentContents.some(text => HOST_MIRROR_CLAIM_RE.test(text))).toBe(false);
+    expect(activeCurrentContents.some(text => text.includes('Projects/<slug>/TASKS.md'))).toBe(false);
 
     // 5. Adopted v7:seed:* row was not duplicated or rewritten.
     const adoptedMatches = database.current.revisions.filter(row => row.source_thread_id.endsWith(adoptedEntry.key));

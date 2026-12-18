@@ -7,7 +7,7 @@ aliases: [Files, file manager, /mnt/sulla-files, FUSE mount, documents, where to
 ---
 
 ## Overview
-Sulla Files is the human's area: the human's own managed file system and File Manager. An agent working there is responsible for keeping it to the human's standards. Outside the designated `/mnt/sulla-files/Memory/` folder for durable agent memory files (see `sulla-files-memory`), put only work the human would open—finished deliverables, plans, decisions, reference material, and project files—in the right existing folder. Ephemeral scratch, logs, worker briefs, test data, and build output never belong in Files; keep those in your container working directory or `/tmp`.
+Sulla Files is the human's area: the human's own managed file system and File Manager. An agent working there is responsible for keeping it to the human's standards. `Projects/<slug>/` and other human folders are strictly for work the human would actually open—final deliverables, mockups, demos, specs, and reference material—never agent-internal task lists (`TASKS.md`), stale `PROJECT.md` wrappers, `PROGRESS.md`, `ACCEPTANCE` checklists, or bookkeeping. Durable agent-internal working project notes, active task checklists, runbooks, and structured context live in the designated `/mnt/sulla-files/Memory/` folder (see `sulla-files-memory`). Ephemeral scratch, raw logs, worker briefs, test data, and build output never belong in Files; keep those in your container working directory or `/tmp`.
 
 The Files service exposes the managed surface at `/mnt/sulla-files` through an authenticated FUSE mount in the VM, workflow runners, and agent containers. Normal reads and writes on that mount are versioned and audited. New versions become `draft` only when per-file `require_approval = true` is set or when an agent writes under `Use Cases/%` (outside logs); all other agent writes in the home collection—including `Memory/%`, `Projects/%`, and normal home files—publish immediately with no Decide approval step. The File Manager and agent access share the same service-backed files, not a private copy.
 
@@ -27,12 +27,13 @@ The Files service exposes the managed surface at `/mnt/sulla-files` through an a
 
 ## Rules
 - DO: Treat Files as the human's shared desk. Why: every file left there is part of the human's workspace and standards.
-- DO: Save finished deliverables, plans, decisions, reference material, and project files in the right human folder, and keep durable agent memory documents strictly inside `/mnt/sulla-files/Memory/`.
+- DO: Save finished human-facing deliverables (final specs, mockups, demos, reports, reference material) in the right human folder such as `Projects/<slug>/`, and keep durable agent-internal working project notes, active task checklists, and agent docs strictly inside `/mnt/sulla-files/Memory/`.
 - DO: Search with `sulla files/search '{"query":"<topic>"}'` and locate a destination with `sulla files/where '{"what":"<deliverable>"}'` before creating anything.
 - DO: Read the destination folder's `_folder-metadata.yaml` before saving. Why: its description and naming hint tell you what belongs there.
 - DO: Update an existing file in place. Why: Files already keeps versions, so duplicates hide the canonical document.
 - DO: Describe a new folder immediately with `sulla files/create_folder` and a real purpose; do not make a folder for one file.
-- DO: Keep project state in `Projects/<slug>/PROJECT.md` and `TASKS.md`; keep plans, specs, decisions, and progress in that project folder.
+- DO: Keep `Projects/<slug>/` strictly for human-facing deliverables (final specs, mockups, demos, reports the human opens), and keep agent-internal working project notes, active task checklists, progress logs, and bookkeeping under `Memory/` (indexed concisely in `Memory/MEMORY.md` while active and pruned when done).
+- DON'T: Dump agent-internal `TASKS.md`, stale `PROJECT.md` wrappers, `PROGRESS.md`, `ACCEPTANCE` checklists, worker briefs, or agent bookkeeping into `Projects/`. Why: `Projects/` is strictly for the human, and `Memory/` is for agents.
 - DO: Keep Use Case artifacts under `Use Cases/<type>/<slug>/` as drafts, then request publication through `sulla files/request_publish` so the human can approve in Decide.
 - DO: Keep ephemeral scratch, logs, briefs, test data, and build output in your own container's working directory or `/tmp`; keep only durable deliverables and `Memory/` docs in Files.
 - DO: Open a finished deliverable for the human with `sulla files/open '{"path":"<path>"}'` (supports `placement` `inline`, `pane`, or `tab`). Why: it uses the same editor or viewer as a File Manager click.
