@@ -51,6 +51,7 @@ import { ConversationServersA2aRuntime } from './ConversationServersA2aRuntime';
 import { ConversationServersA2aAgentChangeSource, ConversationServersA2aListenerFactory, ConversationServersA2aRegistrarFactory } from './ConversationServersA2aRuntimeFactories';
 import { ConversationServerA2aThreadLedgerRepository } from '@pkg/agent/services/ConversationServerA2aCursorRepository';
 import { getDesktopDeviceId } from '../deviceIdentity';
+import { getFilesAppTeardownBus } from '../filesApp/FilesAppTeardownBus';
 
 import { getIpcMainProxy } from '@pkg/main/ipcMain';
 import { InboundWakeHold, inboundWakeHold } from '@pkg/main/power/InboundWakeHold';
@@ -341,6 +342,7 @@ export async function startCloudServices(): Promise<void> {
 
 export async function stopCloudServices(): Promise<void> {
   signedIn = false;
+  getFilesAppTeardownBus().emit('authority-changed');
   await stopConversationServersA2a();
   CloudLiveEvents.stop();
   stopSyncDriverSupervisor();
