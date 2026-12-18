@@ -207,11 +207,11 @@ describe('Birch discovery, connected status, placements, and teardown wiring', (
 
     let callIndex = 0;
     const source: IntegrationIdSource = {
-      loadEnabledIntegrationIds: vi.fn(() => {
+      loadEnabledIntegrationIds: vi.fn<IntegrationIdSource['loadEnabledIntegrationIds']>(() => {
         callIndex += 1;
         if (callIndex === 1) return Promise.resolve(new Set(['birch']));
         if (callIndex === 2) return stalePromise;
-        return Promise.resolve(new Set());
+        return Promise.resolve(new Set<string>());
       }),
     };
 
@@ -264,7 +264,7 @@ describe('Birch discovery, connected status, placements, and teardown wiring', (
           exp:    ctx.exp,
           scopes: ctx.scopes,
         },
-      }) as BrokerExecuteRequest,
+      }) as unknown as BrokerExecuteRequest,
       executeStream: async(request) => {
         const accountId = ('accountId' in request.ref && request.ref.accountId) ? request.ref.accountId : 'unknown';
         const body = (request.body ?? {}) as { id?: number; method?: string };

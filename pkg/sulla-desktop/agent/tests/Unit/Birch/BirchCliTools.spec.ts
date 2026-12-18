@@ -181,7 +181,7 @@ function createBirchHarness(initialAccounts: IntegrationAccount[], initialActive
           scopes: ctx.scopes,
           ...(ctx.credential_scope ? { credential_scope: ctx.credential_scope } : {}),
         },
-      } as BrokerExecuteRequest;
+      } as unknown as BrokerExecuteRequest;
     },
     async executeStream(request) {
       const accountId = ('accountId' in request.ref && request.ref.accountId) ? request.ref.accountId : 'unknown';
