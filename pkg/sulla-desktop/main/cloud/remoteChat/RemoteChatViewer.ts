@@ -20,7 +20,6 @@ export class RemoteChatViewer {
   private workspace = '';
   private device = '';
   private localIdentity = '';
-  private historyOnly = false;
   private readonly subscriptions = new Map<string, string>();
   private readonly pendingSubscriptions = new Map<string, { host: string; id: string }>();
   private heartbeat?: ReturnType<typeof setInterval>;
@@ -28,9 +27,9 @@ export class RemoteChatViewer {
 
   constructor(private readonly emit: (message: Frame) => void) {}
 
-  async connect(bound = false): Promise<void> {
+  async connect(): Promise<void> {
     if (this.connecting) return this.connecting;
-    const task = this.open(bound).finally(() => { if (this.connecting === task) this.connecting = undefined });
+    const task = this.open().finally(() => { if (this.connecting === task) this.connecting = undefined });
     this.connecting = task;
     return task;
   }
@@ -45,10 +44,8 @@ export class RemoteChatViewer {
     return { account, device };
   }
 
-  private async open(bound: boolean): Promise<void> {
+  private async open(): Promise<void> {
     const { account, device } = await this.checkIdentity();
-    const historyOnly = process.env.SULLA_SHARED_LIVE_RELAY !== 'on';
-    if (historyOnly && !bound) return;
     if (this.socket && this.account === account) return;
     this.reset();
     const generation = this.generation;
@@ -56,9 +53,8 @@ export class RemoteChatViewer {
     if (!account || !token || !device || generation !== this.generation || account !== await getCurrentUserId()) return;
     this.account = account;
     this.device = device;
-    this.historyOnly = historyOnly;
     const url = new URL(`/relay/${ encodeURIComponent(account) }`, CLOUD_RELAY_BASE);
-    url.search = new URLSearchParams({ role: 'viewer', deviceId: device, token, ...(historyOnly ? { historyOnly: '1' } : {}) }).toString();
+    url.search = new URLSearchParams({ role: 'viewer', deviceId: device, token }).toString();
     const socket = new WebSocket(url);
     this.socket = socket;
     const active = () => this.socket === socket;
@@ -84,7 +80,6 @@ export class RemoteChatViewer {
       if (frame.type === 'relay_device_ready' && typeof frame.workspaceId === 'string') {
         clearTimeout(timeout);
         this.workspace = frame.workspaceId;
-        this.historyOnly ||= frame.historyOnly === true;
         clearInterval(this.heartbeat);
         this.lastPong = Date.now();
         this.heartbeat = setInterval(() => {
@@ -99,7 +94,6 @@ export class RemoteChatViewer {
         const request = this.pendingSubscriptions.get(frame.conversationId);
         if (request && request.host === frame.deviceId && ((frame.type === 'ack' && frame.userMessageId === request.id)
             || (frame.type === 'relay_subscribed' && frame.subscriptionId === request.id))) {
-          if (frame.historyOnly === true) this.historyOnly = true;
           this.subscriptions.set(frame.conversationId, request.host);
           this.pendingSubscriptions.delete(frame.conversationId);
         }
@@ -130,8 +124,8 @@ export class RemoteChatViewer {
 
   ready(): boolean { return this.socket?.readyState === WebSocket.OPEN && !!this.workspace }
 
-  context(): { accountId: string; workspaceId: string; deviceId: string; historyOnly: boolean } | null {
-    return this.ready() ? { accountId: this.account, workspaceId: this.workspace, deviceId: this.device, historyOnly: this.historyOnly } : null;
+  context(): { accountId: string; workspaceId: string; deviceId: string } | null {
+    return this.ready() ? { accountId: this.account, workspaceId: this.workspace, deviceId: this.device } : null;
   }
 
   async send(value: unknown): Promise<boolean> {
@@ -141,8 +135,6 @@ export class RemoteChatViewer {
         || !value || typeof value !== 'object') return false;
     const frame = value as Frame;
     const id = (v: unknown) => typeof v === 'string' && /^[A-Za-z0-9_.:-]{1,200}$/.test(v);
-    if ((this.historyOnly || process.env.SULLA_SHARED_LIVE_RELAY !== 'on')
-        && frame.type !== 'relay_subscribe' && frame.type !== 'relay_unsubscribe') return false;
     let command: Frame;
     if (frame.type === 'relay_inventory' && id(frame.requestId)) {
       const cached = Array.isArray(frame.cached) ? frame.cached.slice(0, 24).flatMap(item =>

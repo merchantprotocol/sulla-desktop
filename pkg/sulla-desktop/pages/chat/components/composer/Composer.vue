@@ -78,7 +78,7 @@
             </option>
           </select>
           <EnvironmentPicker
-            v-if="remoteChat.available.value || remoteChat.remote.value"
+            v-if="showEnvironmentPicker"
             :selected="remoteSelected"
             :devices="remoteDevices"
             :bound="Boolean(remoteChat.bound.value || controller.messages.value.length)"
@@ -209,7 +209,7 @@
             @stop="stopVoice(true)"
           />
 
-          <div class="composer-tools" :class="{ 'remote-enabled': remoteChat.available.value || remoteChat.remote.value }">
+          <div class="composer-tools" :class="{ 'remote-enabled': showEnvironmentPicker }">
             <HeartbeatControl />
             <ComposerMic :live="isRecording" @toggle="toggleVoice" />
             <ComposerSend
@@ -296,7 +296,7 @@ const threadActivity = inject(THREAD_AGENT_ACTIVITY_KEY, null);
 const statusThreadId = computed(() => activityContext.backendThreadId?.value);
 const statusCheckIns = computed(() => threadActivity?.checkIns.value ?? []);
 const remoteTransport: RemoteChatTransport = {
-  connect: bound => ipcRenderer.invoke('remote-chat:connect', bound),
+  connect: () => ipcRenderer.invoke('remote-chat:connect'),
   send: frame => ipcRenderer.invoke('remote-chat:send', frame),
   listen: receive => {
     const listener = (_event: unknown, frame: Record<string, unknown>) => receive(frame);
@@ -413,6 +413,7 @@ const glowSubscriptions = [
 const modelKey = (model: RemoteModel) => JSON.stringify([model.providerId, model.modelId]);
 const remoteModelKey = computed(() => remoteChat.model.value ? modelKey(remoteChat.model.value) : '');
 const remoteDevices = remoteChat.pickerDevices;
+const showEnvironmentPicker = computed(() => remoteDevices.value.length > 0 || remoteChat.remote.value);
 const remoteSelected = computed<RemoteDevice | undefined>(() => {
   const id = remoteChat.bound.value?.deviceId ?? remoteChat.selected.value?.id;
   if (!id) return undefined;

@@ -16,9 +16,9 @@ import type { PendingThreadRestore } from './ThreadDbRestore';
 import { RemoteUnsentMessages } from './RemoteUnsentMessages';
 
 type Frame = Record<string, unknown>;
-type Scope = { accountId: string; workspaceId: string; deviceId?: string; historyOnly?: boolean };
+type Scope = { accountId: string; workspaceId: string; deviceId?: string };
 export interface RemoteChatTransport {
-  connect(bound?: boolean): Promise<Scope | null>;
+  connect(): Promise<Scope | null>;
   send(frame: Frame): Promise<boolean>;
   listen(receive: (frame: Frame) => void): () => void;
   history: ConstructorParameters<typeof RemoteChatHistory>[0];
@@ -38,7 +38,6 @@ export class RemoteChatSession {
   readonly model = ref<RemoteModel>();
   readonly status = ref<State>('Offline');
   readonly note = ref('');
-  readonly available = ref(false);
   /** Shared with the controller so the transcript's typing bubble and the composer read one running source. */
   readonly running: Ref<boolean>;
   readonly bound = computed(() => this.chat.thread.value.remote);
@@ -121,7 +120,7 @@ export class RemoteChatSession {
 
   async refresh(catchUp = false): Promise<void> {
     try {
-      const scope = await this.transport.connect(Boolean(this.bound.value && !this.bound.value.pending));
+      const scope = await this.transport.connect();
       if (this.disposed || !scope) return;
       this.ready(scope);
       const binding = this.bound.value;
@@ -134,10 +133,9 @@ export class RemoteChatSession {
   private ready(scope: Scope): void {
     const previous = this.inventoryScope;
     if (previous && (previous.accountId !== scope.accountId || previous.workspaceId !== scope.workspaceId
-        || previous.deviceId !== scope.deviceId || !!previous.historyOnly !== !!scope.historyOnly)) this.offline(true);
+        || previous.deviceId !== scope.deviceId)) this.offline(true);
     this.inventoryScope = this.scope = scope;
-    this.available.value = !scope.historyOnly;
-    if (!scope.historyOnly && this.active() && !this.inventory) {
+    if (this.active() && !this.inventory) {
       this.inventory = crypto.randomUUID();
       const requestId = this.inventory;
       this.inventoryRows = [];
@@ -155,7 +153,7 @@ export class RemoteChatSession {
       this.status.value = 'Access unavailable';
       return;
     }
-    if (binding.pending) { if (!scope.historyOnly) this.checkReceipt() }
+    if (binding.pending) this.checkReceipt();
     else this.subscribe(binding);
   }
 
@@ -223,7 +221,6 @@ export class RemoteChatSession {
     this.devices.value = [];
     if (invalidate) {
       this.inventoryScope = undefined;
-      this.available.value = false;
       this.redactUnavailableSelection();
     }
     this.chat.remoteDiscoveries.value = [];
@@ -251,7 +248,7 @@ export class RemoteChatSession {
     const status = this.status.value;
     const b = this.bound.value;
     const model = this.model.value;
-    return !!this.scope && !this.scope.historyOnly && !!model && !b?.pending && !this.routing && !this.running.value && (!b || (!!this.subscribed && status.startsWith('Connected')))
+    return !!this.scope && !!model && !b?.pending && !this.routing && !this.running.value && (!b || (!!this.subscribed && status.startsWith('Connected')))
       && this.models.value.some(candidate => candidate.providerId === model.providerId && candidate.modelId === model.modelId);
   }
 
@@ -414,7 +411,7 @@ export class RemoteChatSession {
     if (frame.type === 'viewer_invalidated') { this.offline(true); return }
     if (frame.type === 'viewer_disconnected') { this.offline(); return }
     if (frame.type === 'relay_device_ready' && typeof frame.accountId === 'string' && typeof frame.workspaceId === 'string') {
-      this.ready({ accountId: frame.accountId, workspaceId: frame.workspaceId, deviceId: typeof frame.deviceId === 'string' ? frame.deviceId : undefined, historyOnly: frame.historyOnly === true });
+      this.ready({ accountId: frame.accountId, workspaceId: frame.workspaceId, deviceId: typeof frame.deviceId === 'string' ? frame.deviceId : undefined });
       return;
     }
     if (this.inventory && frame.requestId === this.inventory) {
@@ -478,18 +475,7 @@ export class RemoteChatSession {
       this.routing = false;
       if (frame.type === 'relay_subscribed') {
         this.subscribed = b.threadId;
-        if (frame.historyOnly === true && !this.scope.historyOnly) {
-          this.scope.historyOnly = true;
-          this.available.value = false;
-          this.inventory = '';
-          clearTimeout(this.inventoryTimer);
-          this.inventoryRows = [];
-          this.offlineDevices.value = [];
-          this.devices.value = [];
-          this.chat.remoteDiscoveries.value = [];
-          this.redactUnavailableSelection();
-        }
-        this.liveRun = frame.historyOnly !== true && typeof frame.clientRunId === 'string' ? frame.clientRunId : '';
+        this.liveRun = typeof frame.clientRunId === 'string' ? frame.clientRunId : '';
         this.running.value = !!this.liveRun;
         await this.catchUp(b);
       } else if (frame.type === 'error') {
