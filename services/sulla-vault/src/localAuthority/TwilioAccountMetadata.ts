@@ -11,26 +11,27 @@ import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { CREDENTIAL_PROPERTY_PATTERN } from './LocalAuthorityLimits.js';
 import type { ItemRow } from './LocalAuthorityTypes.js';
 import { TwilioCredentialFormat } from './TwilioCredentialFormat.js';
+import { TwilioHostPolicy } from './TwilioHostPolicy.js';
 
 export type ProjectedTwilioAccount = BrokerIntegrationMetadataResponse['accounts'][number];
 
-const TWILIO_METADATA_HOSTS: readonly string[] = Object.freeze([
-  'api.twilio.com',
-  'messaging.twilio.com',
-  'voice.twilio.com',
-  'trusthub.twilio.com',
-  'lookups.twilio.com',
-]);
+export interface TwilioApiPolicyDecision {
+  readonly allowed:  boolean;
+  readonly askFirst: boolean;
+  readonly reason?:  string;
+}
+
 const ACCESS_LEVELS: readonly string[] = Object.freeze(['metadata', 'autofill', 'full']);
 const MAX_FRIENDLY_NAME_LENGTH = 120;
 const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
 
 export interface TwilioAccountProjectionInput {
-  readonly item:              ItemRow;
-  readonly plaintext:         VaultItemPlaintext;
-  readonly accountId:         string;
-  readonly activeAccountId?:  string;
+  readonly item:               ItemRow;
+  readonly plaintext:          VaultItemPlaintext;
+  readonly accountId:          string;
+  readonly activeAccountId?:   string;
   readonly requestingAgentId?: string;
+  readonly onServer?:          boolean;
 }
 
 /**
@@ -41,6 +42,7 @@ export class TwilioAccountMetadata {
   constructor(
     private readonly credentialFormat: TwilioCredentialFormat = new TwilioCredentialFormat(),
     private readonly policyGate: AgentPolicyGate = AgentPolicyGate.shared(),
+    private readonly hostPolicy: TwilioHostPolicy = new TwilioHostPolicy(),
   ) {}
 
   /**
@@ -54,32 +56,57 @@ export class TwilioAccountMetadata {
     return item.agent_policy ?? plaintext.agentPolicy;
   }
 
-  /** Evaluates whether an agent may execute Twilio API calls on `host` (fails closed on askFirst). */
-  canAgentUseApi(policy: AgentPolicy | null | undefined, agentId: string, host: string): boolean {
-    if (!policy || policy.askFirst === true) return false;
-    return this.policyGate.allows(policy, {
+  /**
+   * Evaluates whether an agent may execute Twilio API calls on `host`, returning whether
+   * `askFirst` owner approval is required after AgentPolicyGate permits `autofill` access.
+   */
+  evaluateApiPolicy(
+    policy: AgentPolicy | null | undefined,
+    agentId: string,
+    host: string,
+    onServer = false,
+  ): TwilioApiPolicyDecision {
+    if (!policy) {
+      return { allowed: false, askFirst: false, reason: AgentPolicyGate.MESSAGES.ownerOnly };
+    }
+    const normalizedHost = typeof host === 'string' ? host.trim().toLowerCase() : '';
+    if (!this.hostPolicy.isAllowedHost(normalizedHost)) {
+      return { allowed: false, askFirst: false, reason: `Not allowed on ${ host }` };
+    }
+    const decision = this.policyGate.allows(policy, {
       agentId,
       level: 'autofill',
-      host,
-      onServer: false,
-    }).allowed;
+      host: normalizedHost,
+      onServer: onServer === true,
+    });
+    if (!decision.allowed) {
+      return { allowed: false, askFirst: false, reason: decision.reason };
+    }
+    return { allowed: true, askFirst: policy.askFirst === true };
+  }
+
+  /** Evaluates whether an agent may execute Twilio API calls on `host` (including via askFirst approval). */
+  canAgentUseApi(policy: AgentPolicy | null | undefined, agentId: string, host: string, onServer = false): boolean {
+    return this.evaluateApiPolicy(policy, agentId, host, onServer).allowed;
   }
 
   /** Evaluates whether an agent may see a Twilio account in metadata listing (`get_config`). */
-  canAgentReadMetadata(policy: AgentPolicy | null | undefined, agentId: string): boolean {
+  canAgentReadMetadata(policy: AgentPolicy | null | undefined, agentId: string, onServer = false): boolean {
     if (!policy) return false;
     if (Array.isArray(policy.sites) && policy.sites.length > 0) {
-      return TWILIO_METADATA_HOSTS.some(host => this.policyGate.allows(policy, {
+      const candidates = this.hostPolicy.candidateHostsFromSites(policy.sites);
+      if (candidates.length === 0) return false;
+      return candidates.some(host => this.policyGate.allows(policy, {
         agentId,
         level: 'metadata',
         host,
-        onServer: false,
+        onServer: onServer === true,
       }).allowed);
     }
     return this.policyGate.allows(policy, {
       agentId,
       level: 'metadata',
-      onServer: false,
+      onServer: onServer === true,
     }).allowed;
   }
 
@@ -89,9 +116,10 @@ export class TwilioAccountMetadata {
    */
   projectAccount(input: TwilioAccountProjectionInput): ProjectedTwilioAccount | null {
     const { item, plaintext, accountId, activeAccountId, requestingAgentId } = input;
+    const onServer = input.onServer === true;
     const effectivePolicy = TwilioAccountMetadata.effectivePolicy(item, plaintext);
 
-    if (requestingAgentId !== undefined && !this.canAgentReadMetadata(effectivePolicy, requestingAgentId)) {
+    if (requestingAgentId !== undefined && !this.canAgentReadMetadata(effectivePolicy, requestingAgentId, onServer)) {
       return null;
     }
 
@@ -131,7 +159,11 @@ export class TwilioAccountMetadata {
     }
 
     if (requestingAgentId !== undefined) {
-      properties.usable = this.canAgentUseApi(effectivePolicy, requestingAgentId, 'api.twilio.com') ? 'true' : 'false';
+      const candidateHosts = Array.isArray(effectivePolicy?.sites) && effectivePolicy.sites.length > 0
+        ? this.hostPolicy.candidateHostsFromSites(effectivePolicy.sites)
+        : ['api.twilio.com'];
+      const usable = candidateHosts.some(host => this.canAgentUseApi(effectivePolicy, requestingAgentId, host, onServer));
+      properties.usable = usable ? 'true' : 'false';
     }
 
     const explicitStatus = typeof source.connection_status === 'string'

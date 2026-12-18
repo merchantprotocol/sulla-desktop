@@ -85,6 +85,9 @@ export class IntegrationAccountService {
           typeof claims.pod_id !== 'string' || !BROKER_IDENTIFIER_PATTERN.test(claims.pod_id)) {
         throw new LocalVaultError('invalid_caller_identity', 403, 'Broker caller identity is invalid');
       }
+      if (claims.on_server !== undefined && typeof claims.on_server !== 'boolean') {
+        throw new LocalVaultError('invalid_caller_identity', 403, 'Broker caller identity is invalid');
+      }
       if (claims.credential_scope !== undefined) {
         if (typeof claims.credential_scope !== 'object' || claims.credential_scope === null || Array.isArray(claims.credential_scope) ||
             claims.credential_scope.integration_id !== 'twilio') {
@@ -101,7 +104,7 @@ export class IntegrationAccountService {
       }
     }
     const requestingAgentId = typeof claims?.agent_id === 'string' ? claims.agent_id : undefined;
-    return this.metadataReader.read(integrationId, effectiveAccountId, requestingAgentId);
+    return this.metadataReader.read(integrationId, effectiveAccountId, requestingAgentId, claims?.on_server === true);
   }
 
   async setActiveIntegrationAccount(
