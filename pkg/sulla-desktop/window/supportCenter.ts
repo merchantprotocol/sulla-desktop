@@ -13,6 +13,7 @@ import { app, dialog, ipcMain, type IpcMainInvokeEvent } from 'electron';
 import { SupportStateStore, type SupportAttachment, type SupportState } from '@pkg/main/supportState';
 import { remoteSupportService } from '@pkg/main/supportRemote';
 import { registerGuestSupport, supportCloudRequest, supportWhoAmI } from '@pkg/main/support/supportCloud';
+import { SupportCommunityIpcController } from '@pkg/main/support/SupportCommunityIpcController';
 import paths from '@pkg/utils/paths';
 import { isAgentWebContents } from '@pkg/window/agentWindows';
 
@@ -54,7 +55,6 @@ function attachments(input: unknown): SupportAttachment[] {
     return file;
   });
 }
-function id(prefix: string) { return `${ prefix }-${ Date.now().toString(36).toUpperCase() }` }
 function readTail(file: string, maxBytes = 96 * 1024) {
   try {
     const stat = fs.statSync(file); const start = Math.max(0, stat.size - maxBytes); const size = stat.size - start;
@@ -157,11 +157,7 @@ function registerHandlers() {
       return { path: file, name: path.basename(file), size: stat.size };
     }));
   });
-  ipcMain.handle('support:add-feedback', async(event, input: any) => {
-    authorize(event); const body = cleanText(input?.body, 10_000); const uploaded = await uploadAttachments(input?.attachments); if (store().read().privacy.autoAttachLogs) uploaded.push(await uploadLogAttachment()); await cloudRequest('/feedback', { method: 'POST', body: JSON.stringify({ message: body, attachments: uploaded }) });
-    const message = { id: id('FB'), createdAt: new Date().toISOString(), body, attachments: attachments(input?.attachments) };
-    return store().update(state => { state.feedback.unshift(message) });
-  });
+  new SupportCommunityIpcController({ authorize, stateStore: store }).register(ipcMain);
   ipcMain.handle('support:tickets', async(event) => { authorize(event); const result = await cloudRequest('/tickets'); return Promise.all((result.tickets || []).map(async(ticket: any) => remoteTicket((await cloudRequest(`/tickets/${ encodeURIComponent(ticket.id) }`)).ticket))) });
   ipcMain.handle('support:create-ticket', async(event, input: any) => {
     authorize(event); const subject = cleanText(input?.subject, 160); const body = cleanText(input?.body, 10_000); const uploaded = await uploadAttachments(input?.attachments); if (store().read().privacy.autoAttachLogs) uploaded.push(await uploadLogAttachment()); const result = await cloudRequest('/tickets', { method: 'POST', body: JSON.stringify({ subject, message: body, attachments: uploaded }) });
