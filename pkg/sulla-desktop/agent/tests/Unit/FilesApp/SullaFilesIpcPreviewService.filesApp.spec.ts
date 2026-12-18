@@ -114,29 +114,34 @@ function makePreviewHarness(sessionMap = new Map<string, FilesAppSessionRecord>(
 }
 
 describe('SullaFilesIpcPreviewService (Files App isolation & shim injection)', () => {
-  // Story: Untrusted HTML files stay read-only with zero Files App shim or Files App CSP injected
-  // Asked: 2026-12-17 · Source: Projects/goal-journal/PROJECT.md & ACCEPTANCE.md (Story 1 untrusted HTML invariant)
-  // Catches: accidentally injecting window.sullaApp or Files App CSP into ordinary read-only HTML previews, or blocking sibling HTML navigation on non-app tokens
-  it('keeps non-filesApp preview tokens completely free of FilesAppClientShim script and CSP', async () => {
+  // Story: Untrusted HTML files stay read-only with zero Files App shim or Files App connect-src 'none' CSP while receiving Epic A's per-token preview CSP
+  // Asked: 2026-12-17 · Source: Projects/goal-journal/PROJECT.md & ACCEPTANCE.md (Story 1 untrusted HTML invariant); Projects/sulla-desktop/START-PAGE-PILLS-BRIEF.md & ACCEPTANCE-start-page-pills.md (A9 per-token preview CSP)
+  // Catches: accidentally injecting window.sullaApp or Files App connect-src 'none' CSP into ordinary read-only HTML previews, omitting per-token preview CSP, or blocking sibling HTML navigation on non-app tokens
+  it('keeps non-filesApp preview tokens free of FilesAppClientShim script and Files App CSP while enforcing per-token preview CSP', async () => {
     const { tokens, fetchPreview } = makePreviewHarness();
     const plainToken = tokens.issue('col_home', 'Projects/goal-journal', 'morning-report.html');
+    const plainOrigin = `sulla-files-preview://${ plainToken }`;
 
     expect(tokens.resolve(plainToken)?.filesApp).toBeUndefined();
 
-    const docRes = await fetchPreview(`sulla-files-preview://${ plainToken }/morning-report.html`);
+    const docRes = await fetchPreview(`${ plainOrigin }/morning-report.html`);
     const docHtml = await docRes.text();
+    const docCsp = docRes.headers.get('content-security-policy') ?? '';
 
     expect(docRes.status).toBe(200);
-    expect(docRes.headers.get('content-security-policy')).toBeNull();
+    expect(docCsp).toContain(`connect-src ${ plainOrigin }`);
+    expect(docCsp).not.toContain("connect-src 'none'");
     expect(docHtml).not.toContain('sullaApp');
     expect(docHtml).not.toContain('sulla-app-hello');
     expect(docHtml).toContain('sulla-files-nav');
 
-    // Sibling HTML files remain readable under plain preview tokens.
-    const siblingRes = await fetchPreview(`sulla-files-preview://${ plainToken }/checkin.html`);
+    // Sibling HTML files remain readable under plain preview tokens with the same per-token preview CSP (not Files App CSP).
+    const siblingRes = await fetchPreview(`${ plainOrigin }/checkin.html`);
+    const siblingCsp = siblingRes.headers.get('content-security-policy') ?? '';
 
     expect(siblingRes.status).toBe(200);
-    expect(siblingRes.headers.get('content-security-policy')).toBeNull();
+    expect(siblingCsp).toContain(`connect-src ${ plainOrigin }`);
+    expect(siblingCsp).not.toContain("connect-src 'none'");
   });
 
   // Story: Files App tokens fail closed with 403 when no live session exists or when requesting a sibling HTML document
