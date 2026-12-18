@@ -3,21 +3,22 @@ slug: sulla-projects
 kind: system
 name: Sulla Projects
 parent: sulla
-aliases: [Projects, PROJECT.md, TASKS.md, project files, project state]
+aliases: [Projects, Projects/, PROJECT.md, TASKS.md, project files, project deliverables, project tracking]
 ---
 
 ## Overview
-Projects are plain folders in Sulla Files at `/mnt/sulla-files/Projects/<project-slug>/`. `PROJECT.md` records the goal, status, owner, links, and durable project context. `TASKS.md` is the project's only task list. Plans, specs, decisions, and progress notes belong in the same project folder. Old `~/sulla/projects/<slug>/` content is specification or historical workspace content, not the live agenda.
+`Projects/` in Sulla Files (`/mnt/sulla-files/Projects/<project-slug>/`) is strictly for the human: final deliverables, mockups, demos, specs, and files the human actually wants to open. Agent-internal working project notes, active task checklists, acceptance checklists, progress logs, and bookkeeping do not belong in `Projects/`; they belong in `/mnt/sulla-files/Memory/` (for example `Memory/sulla/` or agent subfolders), indexed with concise one-line pointers in `Memory/MEMORY.md` while active and pruned when done. Old `~/sulla/projects/<slug>/` content is historical specification content, not live state.
 
 ## Facts
-- Task status is one of backlog, todo, doing, review, blocked, done, or cancelled.
-- A checklist line uses `- [ ] task — status · priority · @owner`; completed tasks use `- [x]` and keep a short outcome note.
-- Project priority is critical, high, medium, or low.
+- `/mnt/sulla-files/Projects/<project-slug>/` is strictly for human-facing deliverables such as final specs, mockups, demos, and reports the human actually opens.
+- Agent-internal working project notes, active task checklists, acceptance checklists, and progress logs belong under `/mnt/sulla-files/Memory/` (for example `Memory/sulla/` or agent subfolders), indexed lightly from `Memory/MEMORY.md` while active and pruned once done.
+- There is no project board; nothing in Files claims or runs tasks on its own, and the old project-tracking database service is retired.
+- When tracking active tasks in `Memory/`, use `- [ ] task — status · priority · @owner` with status `backlog`, `todo`, `doing`, `review`, `blocked`, `done`, or `cancelled` and priority `critical`, `high`, `medium`, or `low`.
 
 ## Rules
-- DO: Search existing projects before creating one.
-- DO: Create a project only for a durable multi-session goal that fits no existing project.
-- DO: Record outcomes, branch or artifact links, verification, and undo paths under the relevant task.
-- DON'T: Keep a second task list in notes, identity, memory, or a retired project service.
-- DON'T: Delete a task. Mark it cancelled and record the reason.
-- DON'T: Change another worker's task status or custody unless the assignment says to.
+- DO: Keep `Projects/<project-slug>/` strictly for human-facing deliverables, mockups, demos, specs, and files the human actually wants to open. Why: agent bookkeeping goes stale quickly and clutters the human's Projects folder.
+- DO: Store agent-internal working project notes, active task checklists, acceptance checklists, and progress logs under `/mnt/sulla-files/Memory/`, indexed with concise one-line pointers in `Memory/MEMORY.md` while active and pruned when done (keeping `MEMORY.md` under 200 lines / 8 KB). Why: `Memory/` is the durable agent workspace that survives restarts without cluttering `Projects/`.
+- DO: Search existing folders in `Projects/` and `Memory/` before creating a new one, and create a `Projects/<slug>/` folder only for durable multi-session work that produces human-facing deliverables.
+- DO: Record verified outcomes, branch or artifact links, and undo paths in your agent working notes under `Memory/` and report them directly to your caller and human.
+- DON'T: Dump agent-internal `TASKS.md`, stale `PROJECT.md` wrappers, `PROGRESS.md`, `ACCEPTANCE.md` checklists, worker briefs, or agent bookkeeping into `Projects/`. Why: `Projects/` is for the human, and `Memory/` is for agents.
+- DON'T: Use retired project database tools or change another worker's active task status without explicit assignment.

@@ -21,7 +21,7 @@ scope: [sulla-memory, sulla-files-memory, sulla-identity]
 4. Reuse research before re-reading files: check `sulla memory/recall_index_lookup '{"topic":"<topic>"}'` first, and store fresh digests afterward with `sulla memory/recall_index_store`.
 5. Save new durable context in the right layer:
    - **Atomic facts, rules, preferences, and goals:** post-turn domain writers record human-stated sentences into eight-domain memory automatically. Add one manually with `sulla memory/add_domain_memory` only when missed (search first), or correct/remove one with `sulla memory/supersede_domain_memory` / `sulla memory/archive_domain_memory`.
-   - **Structured docs, runbooks, ledgers, and multi-section notes:** write or update a topic file in place under `/mnt/sulla-files/Memory/sulla/<topic>.md` (or `/mnt/sulla-files/Memory/claude-code/` or `/mnt/sulla-files/Memory/codex/`) and add a single concise pointer line in `/mnt/sulla-files/Memory/MEMORY.md` (keeping `MEMORY.md` well under 200 lines and 8 KB UTF-8). Writes under `Memory/` publish immediately with no Decide approval step.
+   - **Structured docs, working project notes, active task checklists, runbooks, ledgers, and multi-section notes:** write or update a topic or working file in place under `/mnt/sulla-files/Memory/sulla/<topic>.md` (or `/mnt/sulla-files/Memory/claude-code/` or `/mnt/sulla-files/Memory/codex/`) and add a single concise pointer line in `/mnt/sulla-files/Memory/MEMORY.md` while active, pruning the pointer when done (keeping `MEMORY.md` well under 200 lines and 8 KB UTF-8). Writes under `Memory/` publish immediately with no Decide approval step.
 6. Preserve the human's wording when recording a goal; do not infer a replacement goal.
 
 **Trust order:**
@@ -31,7 +31,7 @@ scope: [sulla-memory, sulla-files-memory, sulla-identity]
 - Episodes and inferred conclusions are evidence, not certainty.
 
 **Don't:**
-- Don't save temporary task status as memory; track tasks in `Projects/<slug>/TASKS.md`.
+- Don't dump agent-internal task checklists or working project notes into `Projects/` (keep them under `Memory/`, indexed lightly in `Memory/MEMORY.md` while active and pruned once done), and don't clutter eight-domain PostgreSQL memory with transient status chatter.
 - Don't overwrite or delete an old goal just because a new one was stated; record the new goal and explain the change, unless the human explicitly asks to forget the old one.
 - Don't include secrets, private credentials, wallet data, or unverified deductions in either memory layer.
 - Don't put long prose in `Memory/MEMORY.md` or ephemeral scratch/logs/briefs in `Memory/`.

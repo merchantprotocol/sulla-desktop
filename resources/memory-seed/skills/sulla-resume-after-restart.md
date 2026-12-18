@@ -16,7 +16,7 @@ scope: [sulla, sulla-desktop, sulla-vm]
 4. Check model/provider availability: `sulla models/providers '{}'`.
 5. Check repository state only in the assigned worktree: `sulla github/git_status '{"absolutePath":"<worktree>"}'`.
 6. Check open PRs when work was code-related: `sulla github/list_prs '{"owner":"<owner>","repo":"<repo>","state":"open"}'`.
-7. Find the project's task file with `sulla files/search '{"query":"TASKS.md","path":"/mnt/sulla-files/Projects"}'`; read the matching task and resume only the unfinished item.
+7. Check `<file_memory_index>` (or read `/mnt/sulla-files/Memory/MEMORY.md`) and search `sulla files/search '{"query":"<goal or project>","folder":"Memory"}'` to find active agent working notes and task checklists; read the matching checklist and resume only the unfinished item.
 
 **Check:** The output records which jobs, containers, database, providers, branch, PRs, and task entries are healthy or unfinished. Re-run only the failed check after a repair.
 

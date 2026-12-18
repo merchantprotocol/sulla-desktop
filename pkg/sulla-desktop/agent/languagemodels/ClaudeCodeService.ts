@@ -420,10 +420,10 @@ export class ClaudeCodeService extends BaseLanguageModel {
       //
       // Also disable Claude Code's built-in task/todo list (TaskCreate /
       // TaskUpdate / TaskList / TaskGet, and legacy TodoWrite / TodoRead). It
-      // is a parallel, ephemeral project-management surface that competes with
-      // Files project folders. Agents track work in PROJECT.md and TASKS.md
-      // in Sulla Files — there must be exactly one task system, not a second
-      // in-memory to-do list. NOTE: TaskOutput / TaskStop are background-process
+      // is a parallel, ephemeral task surface that disappears with the process.
+      // Agents keep durable working task checklists and project notes under
+      // Memory/ in Sulla Files (never cluttering Projects/ with bookkeeping).
+      // NOTE: TaskOutput / TaskStop are background-process
       // controls (not the to-do list) and stay enabled.
       //
       // Also disable native sub-agent spawning (Task, and its Agent rename).
