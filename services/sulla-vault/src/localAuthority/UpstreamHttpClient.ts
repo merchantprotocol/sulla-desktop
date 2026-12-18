@@ -288,6 +288,7 @@ export class UpstreamHttpClient {
     signal?: AbortSignal,
     allowPreTlsRetries = true,
     beforeAttempt?: () => void,
+    maxResponseBytes?: number,
   ): Promise<BrokerExecuteResponse> {
     const method = methodInput.toUpperCase();
     if (!['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
@@ -328,6 +329,7 @@ export class UpstreamHttpClient {
             return;
           }
           this.bufferedResponseReader.read(response, {
+            maxResponseBytes,
             onError: error => {
               this.host.inFlight.delete(request);
               reject(signal?.aborted ? signal.reason : error);

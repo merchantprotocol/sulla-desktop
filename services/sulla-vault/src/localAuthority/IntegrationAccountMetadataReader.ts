@@ -29,7 +29,7 @@ export class IntegrationAccountMetadataReader {
   ) {}
 
   async read(
-    integrationId: string, accountFilter?: string, requestingAgentId?: string,
+    integrationId: string, accountFilter?: string, requestingAgentId?: string, onServer = false,
   ): Promise<BrokerIntegrationMetadataResponse> {
     if (!/^[A-Za-z0-9._-]{1,128}$/.test(integrationId)) {
       throw new LocalVaultError('invalid_operation', 400, 'Integration identifier is invalid');
@@ -97,6 +97,7 @@ export class IntegrationAccountMetadataReader {
           accountId,
           activeAccountId,
           requestingAgentId,
+          onServer,
         });
       }
       const sourceProperties = plaintext.integration?.properties ?? {};

@@ -64,13 +64,17 @@ export class TwilioCredentialFormat {
   /**
    * Resolves validated Basic Auth credentials from decrypted Twilio integration properties.
    * Prefers API key (api_key_sid + api_key_secret) over auth_token (account_sid + auth_token).
-   * Enforces us1-only region fail-closed when a region property is set.
+   * Validates any configured Twilio region against `[a-z]{2}\d` fail-closed.
    */
   resolveAuth(properties: Record<string, unknown>, accountId: string): TwilioResolvedAuth {
     const rawRegion = properties.region;
     if (rawRegion !== undefined) {
-      if (typeof rawRegion !== 'string' || (rawRegion.trim() !== '' && rawRegion !== 'us1')) {
-        throw new LocalVaultError('invalid_operation', 400, 'Twilio account region is unsupported; only us1 region is supported.');
+      if (typeof rawRegion !== 'string' || (rawRegion.trim() !== '' && !this.isRegion(rawRegion))) {
+        throw new LocalVaultError(
+          'invalid_operation',
+          400,
+          'Twilio account region is invalid; expected two lowercase letters and a digit such as us1 or ie1.',
+        );
       }
     }
 

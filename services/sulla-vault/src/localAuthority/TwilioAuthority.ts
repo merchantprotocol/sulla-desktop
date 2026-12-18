@@ -3,64 +3,96 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import type { VaultItemPlaintext } from '@sulla/vault-crypto';
 
 import type { BrokerExecuteRequest, BrokerExecuteResponse } from '../contracts.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
+import { LocalAuthorityCrypto } from './LocalAuthorityCrypto.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
-import { BROKER_IDENTIFIER_PATTERN } from './LocalAuthorityLimits.js';
+import {
+  BROKER_IDENTIFIER_PATTERN,
+  MAX_STREAM_BYTES,
+  PENDING_APPROVAL_TTL_MS,
+} from './LocalAuthorityLimits.js';
 import type { ItemRow } from './LocalAuthorityTypes.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { TwilioAccountMetadata } from './TwilioAccountMetadata.js';
 import { TwilioCredentialFormat, type TwilioResolvedAuth } from './TwilioCredentialFormat.js';
 import { TwilioFormEncoder } from './TwilioFormEncoder.js';
+import { TwilioHostPolicy } from './TwilioHostPolicy.js';
 import { TwilioRetryPolicy } from './TwilioRetryPolicy.js';
+import { VaultApprovalContextBuilder } from './VaultApprovalContextBuilder.js';
 
-const TWILIO_HOSTS: readonly string[] = Object.freeze([
-  'api.twilio.com',
-  'messaging.twilio.com',
-  'voice.twilio.com',
-  'trusthub.twilio.com',
-  'lookups.twilio.com',
-]);
-const TWILIO_ORIGINS: readonly string[] = Object.freeze(TWILIO_HOSTS.map(host => `https://${ host }`));
-const ALLOWED_METHODS: readonly string[] = Object.freeze(['GET', 'POST', 'PUT', 'DELETE']);
+const ALLOWED_METHODS: readonly string[] = Object.freeze(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
 const REQUEST_FIELDS: readonly string[] = Object.freeze([
   'claims', 'operation', 'ref', 'url', 'method', 'headers', 'body',
   'bodyEncoding', 'injections', 'approvalId', 'twilio', 'responseType',
 ]);
 const TWILIO_FIELDS: readonly string[] = Object.freeze(['action', 'confirm', 'deadlineAt']);
 const REF_FIELDS: readonly string[] = Object.freeze(['integrationId', 'accountId']);
+const BLOCKED_CUSTOM_HEADERS: readonly string[] = Object.freeze([
+  'authorization',
+  'cookie',
+  'host',
+  'content-length',
+  'connection',
+  'transfer-encoding',
+  'te',
+  'upgrade',
+  'expect',
+  'content-type',
+]);
+const PASSTHROUGH_ERROR_CODES: readonly string[] = Object.freeze([
+  'invalid_operation',
+  'vault_locked',
+  'policy_denied',
+  'credential_field_missing',
+  'destination_denied',
+  'request_too_large',
+  'response_too_large',
+]);
 const ACTION_PATTERN = /^[a-z_]{1,64}$/;
+const HEADER_NAME_PATTERN = /^[A-Za-z0-9-]{1,64}$/;
+const HEADER_CONTROL_CHAR_PATTERN = /[\r\n\x00-\x1f\x7f]/;
+const MAX_CUSTOM_HEADERS = 16;
+const MAX_CUSTOM_HEADER_VALUE_LENGTH = 2_048;
+const MAX_APPROVAL_ID_LENGTH = 256;
 const MAX_URL_LENGTH = 8_192;
 const FORBIDDEN_ENCODED_PATTERN = /%2f|%5c|%2e|%00/i;
-
-// Canonical Twilio REST API paths only. Encoded separators, dot segments,
-// duplicate slashes, matrix params, and fragments cannot reach upstream.
-const API_TWILIO_PATH = /^\/2010-04-01\/Accounts(?:\.json|\/AC[0-9a-fA-F]{32}(?:\.json|(?:\/[A-Za-z0-9._~-]+)*\.json))$/;
-const VERSIONED_TWILIO_PATH = /^\/v[12](?:\/[A-Za-z0-9._~-]+)+$/;
-const LOOKUPS_PHONE_PATH = /^\/v2\/PhoneNumbers\/(?:\+|%2[Bb])[1-9]\d{6,14}$/;
 
 const BUY_NUMBER_PATH = /^\/2010-04-01\/Accounts\/AC[0-9a-fA-F]{32}\/IncomingPhoneNumbers(?:\/(?:Local|TollFree|Mobile))?\.json$/i;
 const SUBACCOUNT_PATH = /^\/2010-04-01\/Accounts\/AC[0-9a-fA-F]{32}\.json$/i;
 const NUMBER_INSTANCE_PATH = /^\/2010-04-01\/Accounts\/AC[0-9a-fA-F]{32}\/IncomingPhoneNumbers\/PN[0-9a-fA-F]{32}\.json$/i;
 
 interface ResolvedTwilioCredential extends TwilioResolvedAuth {
-  readonly item: ItemRow;
+  readonly item:     ItemRow;
+  readonly askFirst: boolean;
+}
+
+interface ValidatedEnvelope {
+  readonly accountId:     string;
+  readonly bodyEncoding:  'json' | undefined;
+  readonly responseType:  'json' | 'base64';
+  readonly customHeaders: Record<string, string>;
 }
 
 /**
- * The only Vault egress for saved Twilio credentials. Enforces strict host/path pinning,
- * Vault-authoritative confirm: true gates, AgentPolicyGate checks, HTTP Basic Auth injection,
- * at-most-once write semantics, strict response header allowlisting, and response redaction.
+ * The only Vault egress for saved Twilio credentials. Enforces validated `*.twilio.com`
+ * host/path hygiene, Vault-authoritative confirm: true gates, AgentPolicyGate checks
+ * (including onServer and digest-bound askFirst 428 approvals), HTTP Basic Auth injection,
+ * at-most-once write semantics, bounded binary recording downloads, strict response header
+ * allowlisting, and response redaction.
  */
 export class TwilioAuthority {
   private readonly retryPolicy: TwilioRetryPolicy;
   private readonly credentialFormat = new TwilioCredentialFormat();
   private readonly formEncoder = new TwilioFormEncoder();
-  private readonly accountMetadata = new TwilioAccountMetadata(this.credentialFormat);
+  private readonly hostPolicy = new TwilioHostPolicy();
+  private readonly accountMetadata: TwilioAccountMetadata;
+  private readonly approvalContextBuilder = new VaultApprovalContextBuilder();
 
   constructor(
     private readonly host: LocalAuthorityHost,
@@ -68,10 +100,12 @@ export class TwilioAuthority {
     private readonly now: () => number = Date.now,
   ) {
     this.retryPolicy = new TwilioRetryPolicy(this.now);
+    this.accountMetadata = new TwilioAccountMetadata(this.credentialFormat, undefined, this.hostPolicy);
   }
 
   async execute(input: BrokerExecuteRequest, signal?: AbortSignal): Promise<BrokerExecuteResponse> {
-    const accountId = this.validateEnvelope(input);
+    const envelope = this.validateEnvelope(input);
+    const { accountId, bodyEncoding, responseType, customHeaders } = envelope;
     const deadlineAt = this.requestDeadlineAt(input);
     const requestSignal = this.deadlineSignal(deadlineAt, signal);
 
@@ -81,8 +115,16 @@ export class TwilioAuthority {
     }
 
     const url = this.target(input.url);
+    if (this.hostPolicy.isRecordingAudioPath(url.pathname) && method !== 'GET') {
+      throw this.invalid('Twilio recording audio endpoints only support GET requests.');
+    }
+    const isBinaryRecording = responseType === 'base64';
+    if (isBinaryRecording && (method !== 'GET' || !this.hostPolicy.isRecordingAudioPath(url.pathname))) {
+      throw this.invalid('Base64 responses are only supported for GET Twilio recording audio downloads (.mp3 or .wav).');
+    }
+
     this.formEncoder.validateQuery(url.searchParams);
-    const wireBody = this.formEncoder.encodeBody(method, input.body);
+    const wireBody = this.formEncoder.encodeBody(method, input.body, bodyEncoding);
 
     // Enforce strict raw-boolean confirm: true BEFORE decrypting credentials or touching the wire.
     if (this.requiresConfirmation(method, url, input.body)) {
@@ -97,6 +139,22 @@ export class TwilioAuthority {
 
     const credential = await this.credential(input, accountId, url.hostname, generation);
     if (requestSignal.aborted) throw this.interruption(signal);
+    this.host.requireGeneration(generation);
+
+    if (credential.askFirst) {
+      this.enforceApproval({
+        input,
+        userId: vault.userId,
+        accountId,
+        method,
+        url,
+        bodyEncoding,
+        wireBody,
+        customHeaders,
+        responseType,
+        credential,
+      });
+    }
 
     const isWrite = method !== 'GET';
     let result: BrokerExecuteResponse;
@@ -114,6 +172,8 @@ export class TwilioAuthority {
           url,
           method,
           wireBody,
+          customHeaders,
+          isBinaryRecording,
           credential,
           generation,
           requestSignal,
@@ -127,8 +187,7 @@ export class TwilioAuthority {
         if (isWrite) {
           if (!dispatched) {
             if (requestSignal.aborted) throw this.interruption(signal);
-            if (error instanceof LocalVaultError &&
-                ['invalid_operation', 'vault_locked', 'policy_denied', 'credential_field_missing', 'destination_denied'].includes(error.code)) {
+            if (error instanceof LocalVaultError && PASSTHROUGH_ERROR_CODES.includes(error.code)) {
               throw this.redactError(error, credential.redactionSecrets);
             }
           }
@@ -136,8 +195,7 @@ export class TwilioAuthority {
         }
 
         if (requestSignal.aborted) throw this.interruption(signal);
-        if (error instanceof LocalVaultError &&
-            ['invalid_operation', 'vault_locked', 'policy_denied', 'credential_field_missing', 'destination_denied'].includes(error.code)) {
+        if (error instanceof LocalVaultError && PASSTHROUGH_ERROR_CODES.includes(error.code)) {
           throw this.redactError(error, credential.redactionSecrets);
         }
         if (this.retryPolicy.shouldRetryTransportError(method, attempt, error)) {
@@ -166,8 +224,8 @@ export class TwilioAuthority {
       write: isWrite,
     });
 
-    const responseHeaders = this.buildResponseHeaders(result, accountId, credential, isWrite);
-    const body = this.redactAndDecodeBody(result.body, credential.redactionSecrets);
+    const responseHeaders = this.buildResponseHeaders(result, accountId, credential, isWrite, isBinaryRecording);
+    const body = this.decodeResponseBody(result, isBinaryRecording, credential.redactionSecrets);
 
     return {
       status: result.status,
@@ -176,7 +234,7 @@ export class TwilioAuthority {
     };
   }
 
-  private validateEnvelope(input: BrokerExecuteRequest): string {
+  private validateEnvelope(input: BrokerExecuteRequest): ValidatedEnvelope {
     if (!input || typeof input !== 'object' || Array.isArray(input) ||
         Object.keys(input).some(key => !REQUEST_FIELDS.includes(key))) {
       throw this.invalid('The Twilio request envelope contains unsupported or conflicting fields.');
@@ -194,20 +252,19 @@ export class TwilioAuthority {
     if (!Array.isArray(input.injections) || input.injections.length > 0) {
       throw this.invalid('Twilio requests must not specify caller injections.');
     }
-    if (input.headers !== undefined) {
-      if (input.headers === null || typeof input.headers !== 'object' || Array.isArray(input.headers) ||
-          Object.keys(input.headers).length > 0) {
-        throw this.invalid('Twilio requests must not supply custom HTTP headers.');
-      }
-    }
-    if (input.bodyEncoding !== undefined) {
-      throw this.invalid('Twilio requests must not specify bodyEncoding.');
+    const customHeaders = this.validateCustomHeaders(input.headers);
+    if (input.bodyEncoding !== undefined && input.bodyEncoding !== 'json') {
+      throw this.invalid('Twilio requests only support default form encoding or bodyEncoding "json".');
     }
     if (input.approvalId !== undefined) {
-      throw this.invalid('Twilio requests do not accept approvalId.');
+      if (typeof input.approvalId !== 'string' ||
+          input.approvalId.trim().length === 0 ||
+          input.approvalId.length > MAX_APPROVAL_ID_LENGTH) {
+        throw this.invalid('Twilio approvalId must be a non-empty string.');
+      }
     }
-    if (input.responseType !== undefined && input.responseType !== 'json') {
-      throw this.invalid('Twilio requests only support JSON responses.');
+    if (input.responseType !== undefined && input.responseType !== 'json' && input.responseType !== 'base64') {
+      throw this.invalid('Twilio requests only support "json" or "base64" responses.');
     }
     if (input.twilio !== undefined) {
       if (input.twilio === null || typeof input.twilio !== 'object' || Array.isArray(input.twilio) ||
@@ -221,7 +278,41 @@ export class TwilioAuthority {
         throw this.invalid('Twilio deadlineAt must be a finite epoch-ms timestamp.');
       }
     }
-    return input.ref.accountId;
+    return {
+      accountId: input.ref.accountId,
+      bodyEncoding: input.bodyEncoding,
+      responseType: input.responseType ?? 'json',
+      customHeaders,
+    };
+  }
+
+  private validateCustomHeaders(rawHeaders: unknown): Record<string, string> {
+    if (rawHeaders === undefined) return {};
+    if (rawHeaders === null || typeof rawHeaders !== 'object' || Array.isArray(rawHeaders)) {
+      throw this.invalid('Twilio custom headers must be a plain object.');
+    }
+    const entries = Object.entries(rawHeaders as Record<string, unknown>);
+    if (entries.length > MAX_CUSTOM_HEADERS) {
+      throw this.invalid(`Twilio requests may supply at most ${ MAX_CUSTOM_HEADERS } custom HTTP headers.`);
+    }
+    const normalized: Record<string, string> = {};
+    for (const [name, value] of entries) {
+      if (!HEADER_NAME_PATTERN.test(name)) {
+        throw this.invalid('Twilio custom HTTP header name is invalid.');
+      }
+      const lower = name.toLowerCase();
+      if (BLOCKED_CUSTOM_HEADERS.includes(lower) || lower.startsWith('proxy-') || lower.startsWith('x-forwarded-')) {
+        throw this.invalid(`Twilio custom HTTP header "${ name }" is not permitted.`);
+      }
+      if (Object.prototype.hasOwnProperty.call(normalized, lower)) {
+        throw this.invalid('Duplicate Twilio custom HTTP header name.');
+      }
+      if (typeof value !== 'string' || value.length > MAX_CUSTOM_HEADER_VALUE_LENGTH || HEADER_CONTROL_CHAR_PATTERN.test(value)) {
+        throw this.invalid('Twilio custom HTTP header value is invalid.');
+      }
+      normalized[lower] = value;
+    }
+    return normalized;
   }
 
   private validateCallerIdentity(input: BrokerExecuteRequest, unlockedUserId: string, accountId: string): void {
@@ -234,6 +325,9 @@ export class TwilioAuthority {
     }
     if (typeof claims.agent_id !== 'string' || !BROKER_IDENTIFIER_PATTERN.test(claims.agent_id) ||
         typeof claims.pod_id !== 'string' || !BROKER_IDENTIFIER_PATTERN.test(claims.pod_id)) {
+      throw new LocalVaultError('invalid_caller_identity', 403, 'Broker caller identity is invalid.');
+    }
+    if (claims.on_server !== undefined && typeof claims.on_server !== 'boolean') {
       throw new LocalVaultError('invalid_caller_identity', 403, 'Broker caller identity is invalid.');
     }
     const scope = claims.credential_scope;
@@ -283,7 +377,15 @@ export class TwilioAuthority {
       throw this.invalid('Twilio request URL is malformed.');
     }
 
-    if (url.protocol !== 'https:' || url.username || url.password || url.port || url.hash || !TWILIO_ORIGINS.includes(url.origin)) {
+    if (
+      url.protocol !== 'https:' ||
+      url.username ||
+      url.password ||
+      url.port ||
+      url.hash ||
+      rawAuthority.toLowerCase() !== url.hostname ||
+      !this.hostPolicy.isAllowedHost(url.hostname)
+    ) {
       throw this.invalid('Twilio requests must target an allowlisted Twilio API host.');
     }
 
@@ -291,10 +393,7 @@ export class TwilioAuthority {
       throw this.invalid('Twilio request path is not canonical.');
     }
 
-    const pathAllowed = url.hostname === 'api.twilio.com'
-      ? API_TWILIO_PATH.test(rawPath)
-      : VERSIONED_TWILIO_PATH.test(rawPath) || (url.hostname === 'lookups.twilio.com' && LOOKUPS_PHONE_PATH.test(rawPath));
-    if (!pathAllowed) {
+    if (!this.hostPolicy.isAllowedPath(url.hostname, rawPath)) {
       throw this.invalid('Twilio request path does not match an allowed API endpoint.');
     }
 
@@ -303,7 +402,9 @@ export class TwilioAuthority {
 
   private requiresConfirmation(method: string, url: URL, body: unknown): boolean {
     if (method === 'DELETE') return true;
-    if ((method !== 'POST' && method !== 'PUT') || url.hostname !== 'api.twilio.com') return false;
+    if ((method !== 'POST' && method !== 'PUT' && method !== 'PATCH') || !this.hostPolicy.isApiHost(url.hostname)) {
+      return false;
+    }
 
     const path = url.pathname;
     if (BUY_NUMBER_PATH.test(path)) return true;
@@ -335,6 +436,67 @@ export class TwilioAuthority {
     return false;
   }
 
+  private enforceApproval(params: {
+    input:         BrokerExecuteRequest;
+    userId:        string;
+    accountId:     string;
+    method:        string;
+    url:           URL;
+    bodyEncoding:  'json' | undefined;
+    wireBody:      URLSearchParams | Record<string, unknown> | undefined;
+    customHeaders: Record<string, string>;
+    responseType:  'json' | 'base64';
+    credential:    ResolvedTwilioCredential;
+  }): void {
+    const { input, userId, accountId, method, url, bodyEncoding, wireBody, customHeaders, responseType, credential } = params;
+    const digest = createHash('sha256').update(LocalAuthorityCrypto.canonical({
+      userId,
+      agentId: input.claims.agent_id,
+      integrationId: 'twilio',
+      accountId,
+      method,
+      url: url.toString(),
+      bodyEncoding: bodyEncoding ?? 'form',
+      body: this.canonicalDigestBody(wireBody),
+      headers: customHeaders,
+      responseType,
+    })).digest('base64url');
+
+    const now = this.now();
+    const approval = input.approvalId ? this.host.approvals.get(input.approvalId) : undefined;
+    if (!approval || approval.expiresAt <= now || approval.digest !== digest) {
+      if (input.approvalId) this.host.approvals.delete(input.approvalId);
+      this.host.pendingApprovals.set(digest, now + PENDING_APPROVAL_TTL_MS);
+      const approvalContext = this.approvalContextBuilder.forTwilio({
+        input,
+        accountId,
+        url,
+        method,
+        body: input.body,
+        redactionSecrets: credential.redactionSecrets,
+      });
+      throw new LocalVaultError('approval_required', 428, digest, undefined, approvalContext);
+    }
+
+    this.host.approvals.delete(input.approvalId!);
+  }
+
+  private canonicalDigestBody(wireBody: URLSearchParams | Record<string, unknown> | undefined): unknown {
+    if (wireBody === undefined) return null;
+    if (wireBody instanceof URLSearchParams) {
+      const grouped: Record<string, string[]> = {};
+      for (const [key, value] of wireBody.entries()) {
+        if (!Object.prototype.hasOwnProperty.call(grouped, key)) {
+          grouped[key] = [value];
+        } else {
+          grouped[key].push(value);
+        }
+      }
+      return grouped;
+    }
+    return wireBody;
+  }
+
   private async credential(
     input: BrokerExecuteRequest,
     accountId: string,
@@ -355,7 +517,13 @@ export class TwilioAuthority {
     )) as VaultItemPlaintext;
 
     const effectivePolicy = TwilioAccountMetadata.effectivePolicy(item, plaintext);
-    if (!this.accountMetadata.canAgentUseApi(effectivePolicy, input.claims.agent_id, hostName)) {
+    const policyDecision = this.accountMetadata.evaluateApiPolicy(
+      effectivePolicy,
+      input.claims.agent_id,
+      hostName,
+      input.claims.on_server === true,
+    );
+    if (!policyDecision.allowed) {
       throw new LocalVaultError(
         'policy_denied',
         403,
@@ -367,7 +535,7 @@ export class TwilioAuthority {
     const auth = this.credentialFormat.resolveAuth(properties, accountId);
     this.host.requireGeneration(generation);
 
-    return { item, ...auth };
+    return { item, askFirst: policyDecision.askFirst, ...auth };
   }
 
   private async assertCurrentCredential(
@@ -385,7 +553,8 @@ export class TwilioAuthority {
       current.item.revision !== expected.item.revision ||
       current.accountSid !== expected.accountSid ||
       current.username !== expected.username ||
-      current.secret !== expected.secret
+      current.secret !== expected.secret ||
+      current.askFirst !== expected.askFirst
     ) {
       throw new LocalVaultError('invalid_operation', 409, 'Twilio settings changed. Start a new request.');
     }
@@ -395,7 +564,9 @@ export class TwilioAuthority {
   private async send(
     url: URL,
     method: string,
-    body: URLSearchParams | undefined,
+    body: URLSearchParams | Record<string, unknown> | undefined,
+    customHeaders: Record<string, string>,
+    isBinaryRecording: boolean,
     credential: ResolvedTwilioCredential,
     generation: number,
     signal: AbortSignal,
@@ -407,20 +578,29 @@ export class TwilioAuthority {
     if (signal.aborted) throw this.invalid('Twilio request cancelled. Nothing further was sent.');
     await beforeWire();
     if (signal.aborted) throw this.invalid('Twilio request cancelled. Nothing further was sent.');
+
+    const defaultAccept = isBinaryRecording
+      ? (url.pathname.endsWith('.wav') ? 'audio/wav' : 'audio/mpeg')
+      : 'application/json';
+    const headers: Record<string, string> = {
+      ...customHeaders,
+      ...(!Object.prototype.hasOwnProperty.call(customHeaders, 'accept') ? { accept: defaultAccept } : {}),
+      authorization: this.credentialFormat.basicAuthHeader(credential.username, credential.secret),
+    };
+
     return this.host.parts.upstream.send(
       target,
       method,
-      {
-        accept: 'application/json',
-        authorization: this.credentialFormat.basicAuthHeader(credential.username, credential.secret),
-      },
+      headers,
       body,
-      'text',
+      isBinaryRecording ? 'base64' : 'text',
       generation,
       undefined,
       undefined,
       signal,
       allowPreTlsRetries,
+      undefined,
+      isBinaryRecording ? MAX_STREAM_BYTES : undefined,
     );
   }
 
@@ -429,11 +609,18 @@ export class TwilioAuthority {
     accountId: string,
     credential: ResolvedTwilioCredential,
     isWrite: boolean,
+    isBinaryRecording: boolean,
   ): Record<string, string> {
     const headers: Record<string, string> = {};
     const contentType = this.headerValue(result.headers, 'content-type');
     if (contentType) {
       headers['content-type'] = BrokerCredentialFields.redactText(contentType, credential.redactionSecrets);
+    }
+    if (isBinaryRecording) {
+      const contentLength = this.headerValue(result.headers, 'content-length');
+      if (contentLength && /^\d+$/.test(contentLength.trim())) {
+        headers['content-length'] = contentLength.trim();
+      }
     }
     const rawRetryAfter = this.headerValue(result.headers, 'retry-after');
     if (result.status === 429) {
@@ -452,6 +639,23 @@ export class TwilioAuthority {
       headers['x-sulla-twilio-write'] = 'true';
     }
     return headers;
+  }
+
+  private decodeResponseBody(
+    result: BrokerExecuteResponse,
+    isBinaryRecording: boolean,
+    redactionSecrets: string[],
+  ): unknown {
+    if (isBinaryRecording) {
+      if (result.status >= 200 && result.status < 300) {
+        return typeof result.body === 'string' ? result.body : '';
+      }
+      const decodedError = typeof result.body === 'string'
+        ? Buffer.from(result.body, 'base64').toString('utf8')
+        : result.body;
+      return this.redactAndDecodeBody(decodedError, redactionSecrets);
+    }
+    return this.redactAndDecodeBody(result.body, redactionSecrets);
   }
 
   private redactAndDecodeBody(rawBody: unknown, redactionSecrets: string[]): unknown {
@@ -495,10 +699,11 @@ export class TwilioAuthority {
 
   private requestDeadlineAt(input: BrokerExecuteRequest): number {
     const now = this.now();
+    const budgetMs = this.retryPolicy.budgetForAction(input.twilio?.action);
     const requested = input.twilio?.deadlineAt;
     const deadlineAt = typeof requested === 'number' && Number.isFinite(requested)
-      ? Math.min(requested, now + TwilioRetryPolicy.REQUEST_RETRY_BUDGET_MS)
-      : now + TwilioRetryPolicy.REQUEST_RETRY_BUDGET_MS;
+      ? Math.min(requested, now + budgetMs)
+      : now + budgetMs;
     if (deadlineAt <= now) {
       throw new LocalVaultError('upstream_timeout', 504, 'Twilio request deadline expired. Nothing further was sent.');
     }
