@@ -6,28 +6,48 @@
 -->
 <template>
   <template v-if="item">
-  <DocumentEditorShell
-    :data-source="dataSource"
-    :collection-id="documentFile.collectionId"
-    :item="item"
-    :files="[item]"
-    :reload-key="documentFile.reloadNonce"
-    @back="backToFiles"
-    @navigate="navigateFile"
-    @open-external="openExternal"
-    :can-back="navigation.canBack"
-    :can-forward="navigation.canForward"
-    @navigate-history="navigateHistory"
-    @saved="onSaved"
-  />
-  <div v-if="notice" class="document-notice" role="alert" @click="clearNotice">{{ notice }} <button type="button" aria-label="Dismiss notice" @click.stop="clearNotice">×</button></div>
+    <DocumentEditorShell
+      :data-source="dataSource"
+      :collection-id="activeCollectionId || documentFile.collectionId"
+      :item="item"
+      :files="[item]"
+      :reload-key="documentFile.reloadNonce"
+      :can-back="canBack"
+      :can-forward="canForward"
+      @back="backToFiles"
+      @navigate="navigateFile"
+      @open-external="openExternal"
+      @navigate-history="navigateHistory"
+      @saved="onSaved"
+    />
+    <div v-if="notice" class="document-notice" role="alert" @click="clearNotice">
+      {{ notice }}
+      <button type="button" aria-label="Dismiss notice" @click.stop="clearNotice">×</button>
+    </div>
   </template>
-  <div v-else-if="waiting" class="document-unavailable" role="status">
-    {{ waiting === 'connecting' ? 'Connecting to Files…' : 'Opening document…' }}
+  <div v-else-if="waiting" class="document-state-shell" role="status" aria-live="polite">
+    <div class="document-state-card">
+      <div class="document-progress-track" aria-hidden="true">
+        <div class="document-progress-bar" />
+      </div>
+      <p class="document-state-message">
+        {{ waiting === 'connecting' ? 'Starting Sulla Files…' : 'Loading document…' }}
+      </p>
+      <button
+        v-if="waiting === 'connecting'"
+        type="button"
+        class="document-refresh"
+        @click="refresh"
+      >
+        Refresh
+      </button>
+    </div>
   </div>
-  <div v-else class="document-unavailable">
-    <span>{{ loadError || 'This file is no longer available' }}</span>
-    <button v-if="retryable" type="button" class="document-retry" @click="load()">Retry</button>
+  <div v-else class="document-state-shell">
+    <div class="document-state-card" role="alert">
+      <p class="document-state-message">{{ loadError || 'This file is no longer available' }}</p>
+      <button type="button" class="document-refresh" @click="refresh">Refresh</button>
+    </div>
   </div>
 </template>
 
@@ -37,143 +57,210 @@ import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useBrowserTabs, type BrowserTab } from '@pkg/composables/useBrowserTabs';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
-import { filesItem, type FilesApiFile } from '../../../services/sulla-files/web-src/filesApiModels';
 import { DesktopFilesDataSource } from './files/DesktopFilesDataSource';
+import { DocumentTabLoader } from './files/DocumentTabLoader';
 import DocumentEditorShell from './files/editor/DocumentEditorShell.vue';
+import { HtmlNavigation, type HtmlNavigationSnapshot } from './files/editor/htmlNavigation';
 import type { FilesItem } from './files/types';
-import { HtmlNavigation } from './files/editor/htmlNavigation';
 
 type DocumentFileProp = NonNullable<BrowserTab['documentFile']> & { reloadNonce?: number };
 const props = defineProps<{ tabId: string; documentFile: DocumentFileProp }>();
+
 const dataSource = new DesktopFilesDataSource();
+const loader = new DocumentTabLoader(ipcRenderer);
+const navigation = new HtmlNavigation();
+let committedNavSnapshot: HtmlNavigationSnapshot = navigation.snapshot();
+
 const item = ref<FilesItem | null>(null);
+const activeCollectionId = ref(props.documentFile.collectionId ?? '');
 const loadError = ref('');
 const notice = ref('');
-let noticeTimer: ReturnType<typeof setTimeout> | undefined;
-const waiting = ref<'' | 'opening' | 'connecting'>('');
-const retryable = ref(false);
+const waiting = ref<'' | 'opening' | 'connecting'>('opening');
+const canBack = ref(false);
+const canForward = ref(false);
+
 const { createTab, tabs, updateTab } = useBrowserTabs();
-const navigation = new HtmlNavigation();
-let navigationInitialized=false;
 
-let loadGeneration = 0;
+let requestGeneration = 0;
 let retryTimer: ReturnType<typeof setTimeout> | undefined;
+let noticeTimer: ReturnType<typeof setTimeout> | undefined;
 
-/**
- * A restored tab can mount before Files has unlocked. These readiness errors clear on their own,
- * so the read is retried a bounded number of times; permission and not-found errors are final.
- */
-const FILES_STARTING = /Files is shutting down|Files is locked with the application|No Files collection is available yet/;
-const STARTUP_RETRY_DELAYS_MS = [500, 1_000, 2_000, 4_000, 8_000];
-const filesStarting = (error:unknown):boolean => error instanceof Error && FILES_STARTING.test(error.message);
-
-function cancelRetry():void {
+function cancelRetry(): void {
   if (retryTimer) clearTimeout(retryTimer);
   retryTimer = undefined;
 }
 
-/**
- * The listing only covers one folder, so a nested document is resolved by its exact id.
- * It must still belong to the loaded collection and not be deleted; no path guess is made.
- */
-async function exactDocument(fileId:string, collectionId:string):Promise<FilesItem | null> {
-  const record = await (ipcRenderer.invoke('sulla-files:metadata', { fileId }) as Promise<FilesApiFile & { collection_id?:string; collectionId?:string }>)
-    .catch((error) => { if (filesStarting(error)) throw error; return null });
-  if (!record || record.id !== fileId || (record.collection_id ?? record.collectionId) !== collectionId) return null;
-  const found = filesItem(record);
-  return found.deletedAt ? null : found;
+function syncNavigationState(): void {
+  canBack.value = navigation.canBack;
+  canForward.value = navigation.canForward;
 }
 
-async function load(attempt = 0):Promise<void> {
-  // A newer document switch owns the page; an older load never paints over it.
-  const generation = ++loadGeneration;
+function commitNavigationState(): void {
+  committedNavSnapshot = navigation.snapshot();
+  syncNavigationState();
+}
+
+function resetNavigation(initialPath?: string): void {
+  navigation.reset(initialPath);
+  commitNavigationState();
+}
+
+function isCurrentDocument(fileId: string, collectionId?: string): boolean {
+  if (!item.value || item.value.id !== fileId) return false;
+  if (!activeCollectionId.value) return false;
+  if (!collectionId) return true;
+  return collectionId === activeCollectionId.value;
+}
+
+function syncTabDocument(target: FilesItem, collectionId?: string): void {
+  updateTab(props.tabId, {
+    title: target.path.split('/').at(-1) || 'Paper',
+    documentFile: {
+      fileId: target.id,
+      path: target.path,
+      ...(collectionId ? { collectionId } : {}),
+      ...(props.documentFile.reloadNonce !== undefined ? { reloadNonce: props.documentFile.reloadNonce } : {}),
+    },
+  });
+}
+
+async function load(attempt = 0): Promise<void> {
+  // A newer document switch or link navigation owns the page; older responses never paint over it.
+  const generation = ++requestGeneration;
   cancelRetry();
   const target = { ...props.documentFile };
   item.value = null;
   loadError.value = '';
-  retryable.value = false;
   if (attempt === 0) waiting.value = 'opening';
   try {
-    if (target.collectionId) dataSource.selectCollection(target.collectionId);
-    const snapshot = await dataSource.load();
-    if (generation !== loadGeneration) return;
-    // Fail closed if the saved collection is not the one that loaded.
-    if (target.collectionId && snapshot.collection.id !== target.collectionId) { waiting.value = ''; return }
-    const found = snapshot.files.find(file => file.id === target.fileId && !file.deletedAt) ??
-      await exactDocument(target.fileId, snapshot.collection.id);
-    if (generation !== loadGeneration) return;
-    waiting.value = '';
-    if (!found) return;
-    item.value = found;
-    if (!navigationInitialized) {
-      navigation.push(found.path);
-      navigationInitialized = true;
-    }
-    updateTab(props.tabId, {
-      title: found.path.split('/').at(-1) || 'Paper',
-      documentFile: {
-        fileId: found.id,
-        path: found.path,
-        collectionId: snapshot.collection.id,
-        ...(props.documentFile.reloadNonce !== undefined ? { reloadNonce: props.documentFile.reloadNonce } : {}),
-      },
+    const resolved = await loader.resolveDocument({
+      fileId: target.fileId,
+      collectionId: target.collectionId,
     });
+    if (generation !== requestGeneration) return;
+    waiting.value = '';
+    if (!resolved) return;
+
+    const collectionChanged = Boolean(activeCollectionId.value && activeCollectionId.value !== resolved.collectionId);
+    dataSource.selectCollection(resolved.collectionId);
+    activeCollectionId.value = resolved.collectionId;
+    item.value = resolved.item;
+    clearNotice();
+
+    if (collectionChanged || !navigation.current) {
+      resetNavigation(resolved.item.path);
+    } else if (navigation.current !== resolved.item.path) {
+      navigation.push(resolved.item.path);
+      commitNavigationState();
+    } else {
+      commitNavigationState();
+    }
+
+    syncTabDocument(resolved.item, resolved.collectionId);
   } catch (error) {
-    if (generation !== loadGeneration) return;
-    if (filesStarting(error) && attempt < STARTUP_RETRY_DELAYS_MS.length) {
+    if (generation !== requestGeneration) return;
+    if (loader.isTransientStartupError(error)) {
       waiting.value = 'connecting';
-      retryTimer = setTimeout(() => { retryTimer = undefined; void load(attempt + 1) }, STARTUP_RETRY_DELAYS_MS[attempt]);
+      const delay = loader.retryDelayMs(attempt);
+      retryTimer = setTimeout(() => {
+        retryTimer = undefined;
+        void load(attempt + 1);
+      }, delay);
       return;
     }
     waiting.value = '';
-    retryable.value = filesStarting(error);
-    loadError.value = retryable.value
-      ? 'Files is still starting. Try again once it is ready.'
-      : error instanceof Error ? error.message : 'This file is no longer available';
+    loadError.value = loader.sanitizeErrorMessage(error);
   }
 }
 
-async function navigateFile(href:string):Promise<void>{
-  const current=item.value;
-  const path=current&&navigation.resolve(current.path,href);
-  if(!path)return;
-  try{
-    const target=await dataSource.resolveFile({path});
-    if(!target){showNotice(`File not found: ${path}`);return;}
-    navigation.push(target.path);item.value=target;loadError.value='';
-    updateTab(props.tabId,{title:target.path.split('/').at(-1)||'Paper',documentFile:{...props.documentFile,fileId:target.id,path:target.path}});
-  }catch(error){showNotice(error instanceof Error?error.message:`File not found: ${path}`);}
+function refresh(): void {
+  void load(0);
 }
 
-async function navigateHistory(direction:'back'|'forward'):Promise<void>{
-  const path=direction==='back'?navigation.back():navigation.forward();
-  if(path)await openPath(path);
+async function navigateFile(href: string): Promise<void> {
+  const current = item.value;
+  const path = current && navigation.resolve(current.path, href);
+  if (!path) return;
+  const generation = ++requestGeneration;
+  // Discard any speculative uncommitted history step before starting a fresh link navigation.
+  navigation.restore(committedNavSnapshot);
+  syncNavigationState();
+  try {
+    const target = await dataSource.resolveFile({ path });
+    if (generation !== requestGeneration) return;
+    if (!target) {
+      showNotice(`File not found: ${path}`);
+      return;
+    }
+    navigation.restore(committedNavSnapshot);
+    navigation.push(target.path);
+    commitNavigationState();
+    item.value = target;
+    loadError.value = '';
+    clearNotice();
+    syncTabDocument(target, activeCollectionId.value || props.documentFile.collectionId);
+  } catch (error) {
+    if (generation !== requestGeneration) return;
+    showNotice(loader.sanitizeErrorMessage(error, `File not found: ${path}`));
+  }
 }
 
-async function openPath(path:string):Promise<void>{
-  try{
-    const target=await dataSource.resolveFile({path});
-    if(!target){showNotice(`File not found: ${path}`);return;}
-    item.value=target;loadError.value='';clearNotice();
-    updateTab(props.tabId,{title:target.path.split('/').at(-1)||'Paper',documentFile:{...props.documentFile,fileId:target.id,path:target.path}});
-  }catch(error){showNotice(error instanceof Error?error.message:`File not found: ${path}`);}
+async function navigateHistory(direction: 'back' | 'forward'): Promise<void> {
+  const path = direction === 'back' ? navigation.back() : navigation.forward();
+  if (!path) return;
+  syncNavigationState();
+  await openPath(path);
 }
 
-function showNotice(message:string):void{notice.value=message;clearTimeout(noticeTimer);noticeTimer=setTimeout(clearNotice,5000);}
-function clearNotice():void{notice.value='';clearTimeout(noticeTimer);}
-
-function openExternal(url:string):void{
-  if(!/^https?:\/\//i.test(url))return;
-  const tab=createTab(url,{mode:'browser',title:url});
-  window.dispatchEvent(new CustomEvent('sulla:navigate-tab',{detail:{tabId:tab.id}}));
+async function openPath(path: string): Promise<void> {
+  const generation = ++requestGeneration;
+  try {
+    const target = await dataSource.resolveFile({ path });
+    if (generation !== requestGeneration) return;
+    if (!target) {
+      navigation.restore(committedNavSnapshot);
+      syncNavigationState();
+      showNotice(`File not found: ${path}`);
+      return;
+    }
+    commitNavigationState();
+    item.value = target;
+    loadError.value = '';
+    clearNotice();
+    syncTabDocument(target, activeCollectionId.value || props.documentFile.collectionId);
+  } catch (error) {
+    if (generation !== requestGeneration) return;
+    navigation.restore(committedNavSnapshot);
+    syncNavigationState();
+    showNotice(loader.sanitizeErrorMessage(error, `File not found: ${path}`));
+  }
 }
 
-function backToFiles():void {
-  const slash = props.documentFile.path.lastIndexOf('/');
+function showNotice(message: string): void {
+  notice.value = message;
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(clearNotice, 5_000);
+}
+
+function clearNotice(): void {
+  notice.value = '';
+  clearTimeout(noticeTimer);
+  noticeTimer = undefined;
+}
+
+function openExternal(url: string): void {
+  if (!/^https?:\/\//i.test(url)) return;
+  const tab = createTab(url, { mode: 'browser', title: url });
+  window.dispatchEvent(new CustomEvent('sulla:navigate-tab', { detail: { tabId: tab.id } }));
+}
+
+function backToFiles(): void {
+  const currentPath = item.value?.path ?? props.documentFile.path;
+  const slash = currentPath.lastIndexOf('/');
   const filesNavigation = {
-    path: slash < 0 ? '' : props.documentFile.path.slice(0, slash),
+    path: slash < 0 ? '' : currentPath.slice(0, slash),
     section: 'files',
-    collectionId: props.documentFile.collectionId,
+    collectionId: activeCollectionId.value || props.documentFile.collectionId,
   };
   const existing = tabs.find(tab => tab.mode === 'files');
   const tab = existing ?? createTab('about:blank', { mode: 'files', title: 'File Manager', filesNavigation });
@@ -181,26 +268,148 @@ function backToFiles():void {
   window.dispatchEvent(new CustomEvent('sulla:navigate-tab', { detail: { tabId: tab.id } }));
 }
 
-function onSaved(saved:FilesItem):void {
+function onSaved(saved: FilesItem): void {
+  const previousPath = item.value?.path;
   item.value = saved;
-  updateTab(props.tabId, {
-    title: saved.path.split('/').at(-1) || 'Paper',
-    documentFile: { ...props.documentFile, fileId: saved.id, path: saved.path },
-  });
+  if (previousPath && saved.path !== previousPath) {
+    navigation.replaceCurrent(saved.path);
+    commitNavigationState();
+  }
+  syncTabDocument(saved, activeCollectionId.value || props.documentFile.collectionId);
 }
 
-watch(() => `${ props.documentFile.collectionId ?? '' }|${ props.documentFile.fileId }`, () => load());
-watch(() => props.documentFile.reloadNonce, (next, prev) => {
-  if (next === undefined || next === prev) return;
-  if (!item.value) void load();
+watch(
+  () => `${props.documentFile.collectionId ?? ''}|${props.documentFile.fileId}`,
+  () => {
+    if (isCurrentDocument(props.documentFile.fileId, props.documentFile.collectionId)) {
+      return;
+    }
+    if (
+      props.documentFile.collectionId &&
+      activeCollectionId.value &&
+      props.documentFile.collectionId !== activeCollectionId.value
+    ) {
+      activeCollectionId.value = '';
+      resetNavigation();
+    }
+    void load(0);
+  },
+);
+
+watch(
+  () => props.documentFile.reloadNonce,
+  (next, prev) => {
+    if (next === undefined || next === prev) return;
+    if (!item.value) void load(0);
+  },
+);
+
+onMounted(() => void load(0));
+onBeforeUnmount(() => {
+  requestGeneration++;
+  cancelRetry();
+  clearTimeout(noticeTimer);
+  noticeTimer = undefined;
 });
-onMounted(() => load());
-onBeforeUnmount(() => { loadGeneration++; cancelRetry() });
 </script>
 
 <style scoped>
-.document-unavailable { display:grid;place-content:center;justify-items:center;gap:12px;height:100%;color:var(--text-muted);font:14px var(--font-body); }
-.document-retry { padding:6px 14px;border:1px solid var(--border);border-radius:6px;background:transparent;color:var(--text);font:inherit;cursor:pointer; }
-.document-notice { position:fixed;z-index:20;right:20px;bottom:20px;padding:10px 14px;border:1px solid var(--border);border-radius:8px;background:var(--surface-1);color:var(--text);font:13px var(--font-body); }
-.document-notice button { margin-left:8px;border:0;background:transparent;color:inherit;cursor:pointer; }
+.document-state-shell {
+  display: grid;
+  place-items: center;
+  height: 100%;
+  padding: 24px;
+  box-sizing: border-box;
+  background: var(--bg-page, var(--surface-1));
+  color: var(--text-primary, var(--text));
+  font: 14px/1.5 var(--font-body);
+}
+
+.document-state-card {
+  display: grid;
+  justify-items: center;
+  gap: 14px;
+  width: min(360px, 100%);
+  padding: 24px 28px;
+  border: 1px solid var(--border-default, var(--border));
+  border-radius: 12px;
+  background: var(--bg-surface, var(--surface-2));
+  text-align: center;
+}
+
+.document-progress-track {
+  position: relative;
+  width: 100%;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--border-default, var(--border)) 55%, transparent);
+}
+
+.document-progress-bar {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 42%;
+  border-radius: 999px;
+  background: var(--accent, var(--accent-primary));
+  animation: document-progress-slide 1.4s ease-in-out infinite;
+}
+
+@keyframes document-progress-slide {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(250%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .document-progress-bar {
+    width: 100%;
+    opacity: 0.45;
+    animation: none;
+  }
+}
+
+.document-state-message {
+  margin: 0;
+  color: var(--text-muted, var(--text-secondary));
+  font-size: 14px;
+}
+
+.document-refresh {
+  padding: 6px 14px;
+  border: 1px solid var(--border-default, var(--border));
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-primary, var(--text));
+  font: inherit;
+  cursor: pointer;
+}
+
+.document-refresh:hover {
+  background: var(--bg-hover, var(--bg-surface-hover, transparent));
+}
+
+.document-notice {
+  position: fixed;
+  z-index: 20;
+  right: 20px;
+  bottom: 20px;
+  padding: 10px 14px;
+  border: 1px solid var(--border-default, var(--border));
+  border-radius: 8px;
+  background: var(--bg-surface, var(--surface-1));
+  color: var(--text-primary, var(--text));
+  font: 13px var(--font-body);
+}
+
+.document-notice button {
+  margin-left: 8px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
 </style>
