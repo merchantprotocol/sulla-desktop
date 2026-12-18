@@ -1092,6 +1092,10 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     state.messages = state.messages.filter(message => message.metadata?.source !== 'subconscious_context');
 
     const metadata = state.metadata as any;
+    const isWorkflowTurn = Boolean(metadata.workflowNodeId || metadata.activeWorkflow || metadata.scopedWorkflowId);
+    if (isWorkflowTurn) {
+      metadata.fileMemoryIndexContext = '';
+    }
     let brain = typeof metadata.brainMemoryContext === 'string' ? metadata.brainMemoryContext : '';
     // Native tool results use the user role for transport. Inserting recall
     // before one would split the assistant tool call from its result.
@@ -1123,6 +1127,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         teamDirectory: String(metadata.teamDirectoryContext || ''),
         installedSkills: String(metadata.skillRecallContext || ''),
         subagentDirectory: String(metadata.subagentDirectoryContext || ''),
+        fileMemoryIndex: isWorkflowTurn
+          ? undefined
+          : (typeof metadata.fileMemoryIndexContext === 'string' ? metadata.fileMemoryIndexContext : undefined),
       });
       metadata.memoryBudgetLogTurnMarker = turnMarker;
     }
@@ -1136,6 +1143,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       ['subagent_directory', 'subagentDirectoryContext'],
       ['brain_memory', 'brainMemoryContext'],
     ];
+    if (!isWorkflowTurn) {
+      fields.push(['file_memory_index', 'fileMemoryIndexContext']);
+    }
     const blocks = this.agentAwarenessPolicy.filterContextFields(fields, { agent_awareness: metadata.agentAwareness }, metadata.supportSessionId).flatMap(([tag, key]) => {
       const value = metadata[key];
       return typeof value === 'string' && value.trim()
