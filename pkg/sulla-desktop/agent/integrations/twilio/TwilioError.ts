@@ -33,9 +33,28 @@ export class TwilioError extends Error {
 
   static fromFailure(error: unknown): TwilioError {
     if (error instanceof TwilioError) return error;
+    const errorCode = error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
+      ? (error as { code: string }).code
+      : undefined;
+    if (errorCode === 'approval_denied' || errorCode === 'approval_rejected') {
+      return new TwilioError(403, 'Twilio request was denied by the user. Nothing was sent.');
+    }
+    if (errorCode === 'approval_expired') {
+      return new TwilioError(403, 'Twilio approval request expired before confirmation. Nothing was sent.');
+    }
+    if (errorCode === 'approval_unavailable') {
+      return new TwilioError(403, 'Twilio approval is currently unavailable. Nothing was sent.');
+    }
     if (error instanceof VaultBrokerError) {
       if (error.status === 429) {
         return new TwilioError(429, 'Twilio is rate limiting requests. Retry later.', TwilioError.safeRetryAfter(error.retryAfter));
+      }
+      if (error.code === 'request_too_large' || error.code === 'response_too_large' || error.status === 413) {
+        const fallback = error.code === 'response_too_large'
+          ? 'Twilio response payload exceeds the maximum allowed size.'
+          : 'Twilio request payload exceeds the maximum allowed size.';
+        const cleaned = TwilioError.sanitizeMessage(error.message);
+        return new TwilioError(413, cleaned || fallback);
       }
       if (error.code === 'credential_field_missing') {
         return new TwilioError(404, 'Twilio is not connected for this account. Configure it in Integrations.');
@@ -68,6 +87,13 @@ export class TwilioError extends Error {
       if (error.status === 400) {
         return new TwilioError(400, TwilioError.sanitizeMessage(error.message));
       }
+    }
+    if (errorCode === 'request_too_large' || errorCode === 'response_too_large') {
+      const rawMessage = error instanceof Error ? TwilioError.sanitizeMessage(error.message) : '';
+      const fallback = errorCode === 'response_too_large'
+        ? 'Twilio response payload exceeds the maximum allowed size.'
+        : 'Twilio request payload exceeds the maximum allowed size.';
+      return new TwilioError(413, rawMessage || fallback);
     }
     return new TwilioError(503, 'The local Twilio connection is unavailable. Check Vault and try again.');
   }

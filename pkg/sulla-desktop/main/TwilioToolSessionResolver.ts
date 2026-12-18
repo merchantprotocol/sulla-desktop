@@ -6,7 +6,7 @@
 import { sessionAllowsTool } from './toolSessionPolicy';
 
 import { TwilioError, type TwilioCaller } from '@pkg/agent/integrations/twilio/TwilioClient';
-import { TWILIO_ACCOUNT_ID_PATTERN, TWILIO_DEADLINE_MS } from '@pkg/agent/integrations/twilio/TwilioEndpoints';
+import { TWILIO_ACCOUNT_ID_PATTERN, TwilioEndpoints } from '@pkg/agent/integrations/twilio/TwilioEndpoints';
 import type { AgentAwarenessPolicy } from '@pkg/agent/services/AgentAwarenessPolicy';
 import { agentContainerRuntimeRegistry, type AgentContainerRuntimeRegistry, type AgentContainerRuntimeBinding } from '@pkg/agent/services/AgentContainerRuntimeRegistry';
 import type { ToolExecutionContext } from '@pkg/agent/tools/executionContext';
@@ -16,6 +16,9 @@ import { scopeAllows } from '@pkg/runtime/capabilityToken';
 import type { ToolSession } from './mcpToolSessions';
 
 export const TWILIO_CONTAINER_DENIAL = 'twilio_container_isolation_unavailable';
+
+const MAX_ABORT_TIMEOUT_MS = 2_147_483_647;
+const TRUSTED_REMOTE_ISSUERS: readonly string[] = Object.freeze(['sulla-server', 'sulla-cloud']);
 
 interface ToolSessionLookup {
   getToolSession(token: string): ToolSession | null;
@@ -34,19 +37,43 @@ interface LocalContextIssuer {
   }): Promise<ToolExecutionContext>;
 }
 
-interface ForwardedSessionBinding {
+interface ForwardedLocalSessionBinding {
+  kind:        'local';
   session:     ToolSession;
   runtime:     AgentContainerRuntimeBinding;
+  agentId:     string;
+  podId:       string;
+  jobId?:      string;
+  threadId:    string;
   subject:     string;
   orgId?:      string;
   taskIndex:   number;
   generation?: string;
   accountId?:  string;
   expiresAt:   number;
+  onServer:    boolean;
 }
 
-/** Resolves Twilio callers only from the authenticated, live tool-session bearer. */
+interface ForwardedRemoteBinding {
+  kind:        'remote';
+  agentId:     string;
+  podId:       string;
+  jobId?:      string;
+  threadId:    string;
+  subject:     string;
+  orgId?:      string;
+  taskIndex?:  number;
+  generation?: string;
+  accountId?:  string;
+  expiresAt:   number;
+  onServer:    true;
+}
+
+type ForwardedSessionBinding = ForwardedLocalSessionBinding | ForwardedRemoteBinding;
+
+/** Resolves Twilio callers only from the authenticated, live tool-session bearer or verified forwarded/relayed execution context. */
 export class TwilioToolSessionResolver {
+  private readonly endpoints = new TwilioEndpoints();
   constructor(
     private readonly sessions: ToolSessionLookup,
     private readonly localContexts: LocalContextIssuer,
@@ -77,7 +104,7 @@ export class TwilioToolSessionResolver {
     return this.resolveSession(bearer, name, signal, undefined, accountId);
   }
 
-  /** Bind a forwarded Twilio call to its live Desktop-owned container/session lease. */
+  /** Bind a forwarded Twilio call to its live Desktop-owned container/session lease or verified remote relayed context. */
   async bindForwarded(
     worker: TwilioWorker,
     name: string,
@@ -85,13 +112,15 @@ export class TwilioToolSessionResolver {
     forwarded: ToolExecutionContext | undefined,
     signal: AbortSignal,
     accountId?: string,
-  ): Promise<ToolSession['state']> {
+  ): Promise<ToolSession['state'] | undefined> {
     const validatedAccountId = this.validateOptionalAccountId(accountId);
     const startedAt = this.now();
-    const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(TWILIO_DEADLINE_MS)]);
+    const budgetMs = this.endpoints.deadlineMsFor(name);
     const resolve = () => this.resolveForwardedSession(sessionId, name, forwarded, validatedAccountId);
     const resolved = resolve();
-    const lifetime = this.watchLifecycle(resolved.session, requestSignal, resolved.runtime);
+    const lifetime = resolved.kind === 'local'
+      ? this.watchLifecycle(resolved.session, signal, resolved.runtime)
+      : { signal, dispose: () => {} };
     let execution: ToolExecutionContext;
     try {
       execution = await this.issueForwardedBrokerContext(resolved, lifetime.signal);
@@ -103,27 +132,29 @@ export class TwilioToolSessionResolver {
       lifetime.dispose();
       return this.denyForwarded('forwarded Twilio authorization was invalidated before broker admission.');
     }
-    const deadlineAt = Math.min(startedAt + TWILIO_DEADLINE_MS, resolved.expiresAt, forwarded!.exp * 1_000,
-      resolved.session.executionContext!.exp * 1_000);
-    if (lifetime.signal.aborted || deadlineAt <= this.now()) {
+    const sessionExpiresAt = resolved.kind === 'local'
+      ? Math.min(resolved.expiresAt, forwarded!.exp * 1_000, resolved.session.executionContext!.exp * 1_000)
+      : Math.min(resolved.expiresAt, forwarded!.exp * 1_000);
+    const deadlineAt = Math.min(startedAt + budgetMs, sessionExpiresAt);
+    if (lifetime.signal.aborted || sessionExpiresAt <= this.now() || deadlineAt <= this.now()) {
       lifetime.dispose();
       throw new TwilioError(403, `${ TWILIO_CONTAINER_DENIAL }: forwarded Twilio authorization expired.`);
     }
-    const boundedSignal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(Math.max(1, deadlineAt - this.now()))]);
-    boundedSignal.addEventListener('abort', lifetime.dispose, { once: true });
+    const boundedSignal = this.boundSignalToExpiry(lifetime.signal, sessionExpiresAt, lifetime.dispose);
     worker.bindTwilioCaller({
       execution,
       deadlineAt,
       signal:     boundedSignal,
+      toolName:   name,
       revalidate: async() => {
-        if (boundedSignal.aborted || this.now() >= deadlineAt) {
+        if (boundedSignal.aborted || this.now() >= sessionExpiresAt) {
           throw new TwilioError(403, `${ TWILIO_CONTAINER_DENIAL }: forwarded Twilio authorization expired.`);
         }
         const current = resolve();
         return this.issueForwardedBrokerContext(current, boundedSignal);
       },
     });
-    return resolved.session.state;
+    return resolved.kind === 'local' ? resolved.session.state : undefined;
   }
 
   /** Resolve the already-authenticated MCP session captured by its handler. */
@@ -150,8 +181,8 @@ export class TwilioToolSessionResolver {
     accountId?: string,
   ): Promise<TwilioCaller> {
     const startedAt = this.now();
-    const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(TWILIO_DEADLINE_MS)]);
-    let callerSignal = requestSignal;
+    const budgetMs = this.endpoints.deadlineMsFor(name);
+    let callerSignal = signal;
 
     const resolveSession = async(pinnedState = expectedState, pinnedGeneration?: string) => {
       const session = this.sessions.getToolSession(bearer);
@@ -210,21 +241,22 @@ export class TwilioToolSessionResolver {
     };
 
     const resolved = await resolveSession();
-    const lifetime = this.watchLifecycle(resolved.session, requestSignal, resolved.runtime);
+    const lifetime = this.watchLifecycle(resolved.session, signal, resolved.runtime);
     callerSignal = lifetime.signal;
-    const deadlineAt = Math.min(startedAt + TWILIO_DEADLINE_MS, resolved.execution.exp * 1_000, resolved.expiresAt);
-    if (lifetime.signal.aborted || deadlineAt <= this.now()) {
+    const sessionExpiresAt = Math.min(resolved.execution.exp * 1_000, resolved.expiresAt);
+    const deadlineAt = Math.min(startedAt + budgetMs, sessionExpiresAt);
+    if (lifetime.signal.aborted || sessionExpiresAt <= this.now() || deadlineAt <= this.now()) {
       lifetime.dispose();
       throw new TwilioError(403, 'The Twilio session authorization expired.');
     }
-    const boundedSignal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(Math.max(1, deadlineAt - this.now()))]);
-    boundedSignal.addEventListener('abort', lifetime.dispose, { once: true });
+    const boundedSignal = this.boundSignalToExpiry(lifetime.signal, sessionExpiresAt, lifetime.dispose);
     return {
       execution:  resolved.execution,
       deadlineAt,
       signal:     boundedSignal,
+      toolName:   name,
       revalidate: async() => {
-        if (boundedSignal.aborted || this.now() >= deadlineAt) {
+        if (boundedSignal.aborted || this.now() >= sessionExpiresAt) {
           throw new TwilioError(403, 'The Twilio session authorization expired.');
         }
         const current = await resolveSession(resolved.state, resolved.clerkGeneration);
@@ -242,9 +274,21 @@ export class TwilioToolSessionResolver {
     const now = this.now();
     const installationToken = this.installationToken();
     if (!forwarded) this.denyForwarded();
+    if (installationToken && sessionId === installationToken) {
+      this.denyForwarded();
+    }
+
+    const isTrustedRemoteIssuer = typeof forwarded.iss === 'string' && TRUSTED_REMOTE_ISSUERS.includes(forwarded.iss);
+    const isMarkedOnServer = forwarded.on_server === true && typeof forwarded.iss === 'string' && forwarded.iss.trim().length > 0;
+    const onServer = forwarded.on_server === true || forwarded.iss !== 'sulla-desktop';
+
+    if (sessionId === undefined && (isMarkedOnServer || isTrustedRemoteIssuer)) {
+      return this.resolveRemoteForwardedContext(name, forwarded, now, accountId);
+    }
+
+    const issuerAllowed = forwarded.iss === 'sulla-desktop' || isTrustedRemoteIssuer || isMarkedOnServer;
     if (typeof sessionId !== 'string' || !sessionId.trim() || sessionId.trim() !== sessionId ||
-        (installationToken && sessionId === installationToken) ||
-        forwarded.v !== 1 || forwarded.iss !== 'sulla-desktop' || forwarded.aud !== 'sulla-tools' ||
+        forwarded.v !== 1 || !issuerAllowed || forwarded.aud !== 'sulla-tools' ||
         !Number.isFinite(forwarded.exp) || forwarded.exp * 1_000 <= now ||
         typeof forwarded.task_index !== 'number' || !Number.isSafeInteger(forwarded.task_index) || forwarded.task_index < 0 ||
         !Array.isArray(forwarded.scopes) || !scopeAllows(forwarded.scopes, 'twilio', name)) {
@@ -292,25 +336,73 @@ export class TwilioToolSessionResolver {
       this.denyForwarded();
     }
     return {
+      kind:       'local',
       session,
       runtime,
+      agentId:    runtime.agentId!,
+      podId:      runtime.podId,
+      jobId:      runtime.jobId,
+      threadId:   runtime.threadId!,
       subject:    forwarded.sub,
       orgId:      forwarded.org_id,
       taskIndex:  forwarded.task_index,
       generation: forwarded.tool_session_generation,
       accountId,
       expiresAt:  session.expiresAt,
+      onServer,
+    };
+  }
+
+  private resolveRemoteForwardedContext(
+    name: string,
+    forwarded: ToolExecutionContext,
+    now: number,
+    accountId?: string,
+  ): ForwardedRemoteBinding {
+    const sub = typeof forwarded.sub === 'string' ? forwarded.sub.trim() : '';
+    const agentId = typeof forwarded.agent_id === 'string' ? forwarded.agent_id.trim() : '';
+    const podId = typeof forwarded.pod_id === 'string' ? forwarded.pod_id.trim() : '';
+    const threadId = typeof forwarded.thread_id === 'string' && forwarded.thread_id.trim()
+      ? forwarded.thread_id.trim()
+      : (typeof forwarded.request_id === 'string' ? forwarded.request_id.trim() : '');
+    if (forwarded.v !== 1 || forwarded.aud !== 'sulla-tools' ||
+        !Number.isFinite(forwarded.exp) || forwarded.exp * 1_000 <= now ||
+        !sub || !agentId || !podId || !threadId ||
+        !Array.isArray(forwarded.scopes) || !scopeAllows(forwarded.scopes, 'twilio', name)) {
+      this.denyForwarded('remote relayed Twilio context failed claim or scope verification.');
+    }
+    if (forwarded.task_index !== undefined &&
+        (typeof forwarded.task_index !== 'number' || !Number.isSafeInteger(forwarded.task_index) || forwarded.task_index < 0)) {
+      this.denyForwarded('remote relayed Twilio context has an invalid task_index.');
+    }
+    if (forwarded.tool_session_generation !== undefined &&
+        (typeof forwarded.tool_session_generation !== 'string' || !forwarded.tool_session_generation.trim())) {
+      this.denyForwarded('remote relayed Twilio context has an invalid tool_session_generation.');
+    }
+    return {
+      kind:       'remote',
+      agentId,
+      podId,
+      jobId:      typeof forwarded.job_id === 'string' && forwarded.job_id.trim() ? forwarded.job_id.trim() : undefined,
+      threadId,
+      subject:    sub,
+      orgId:      typeof forwarded.org_id === 'string' && forwarded.org_id.trim() ? forwarded.org_id.trim() : undefined,
+      taskIndex:  forwarded.task_index,
+      generation: forwarded.tool_session_generation,
+      accountId,
+      expiresAt:  forwarded.exp * 1_000,
+      onServer:   true,
     };
   }
 
   private async issueForwardedBrokerContext(binding: ForwardedSessionBinding, signal: AbortSignal): Promise<ToolExecutionContext> {
     const execution = await this.localContexts.issueLocalBrokerContext({
-      agentId:         binding.runtime.agentId!,
-      podId:           binding.runtime.podId,
-      jobId:           binding.runtime.jobId,
+      agentId:         binding.agentId,
+      podId:           binding.podId,
+      jobId:           binding.jobId,
       orgId:           binding.orgId,
       credentialScope: { integration_id: 'twilio', ...(binding.accountId ? { account_id: binding.accountId } : {}) },
-      threadId:        binding.runtime.threadId!,
+      threadId:        binding.threadId,
       signal,
     });
     if (execution.sub !== binding.subject || execution.org_id !== binding.orgId) {
@@ -319,9 +411,18 @@ export class TwilioToolSessionResolver {
     if (signal.aborted) return this.denyForwarded('forwarded Twilio authorization was invalidated before broker admission.');
     return {
       ...execution,
-      task_index: binding.taskIndex,
+      ...(binding.onServer ? { on_server: true } : {}),
+      ...(binding.taskIndex !== undefined ? { task_index: binding.taskIndex } : {}),
       ...(binding.generation ? { tool_session_generation: binding.generation } : {}),
     };
+  }
+
+  private boundSignalToExpiry(parentSignal: AbortSignal, expiresAt: number, onAbort: () => void): AbortSignal {
+    const remainingMs = Math.min(Math.max(1, expiresAt - this.now()), MAX_ABORT_TIMEOUT_MS);
+    const bounded = AbortSignal.any([parentSignal, AbortSignal.timeout(remainingMs)]);
+    bounded.addEventListener('abort', onAbort, { once: true });
+    if (bounded.aborted) onAbort();
+    return bounded;
   }
 
   private validateOptionalAccountId(accountId: string | undefined): string | undefined {
