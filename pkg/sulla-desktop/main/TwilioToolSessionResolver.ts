@@ -250,7 +250,7 @@ export class TwilioToolSessionResolver {
     const resolved = await resolveSession();
     const lifetime = this.watchLifecycle(resolved.session, signal, resolved.runtime);
     callerSignal = lifetime.signal;
-    const sessionExpiresAt = Math.min(resolved.execution.exp * 1_000, resolved.expiresAt);
+    const sessionExpiresAt = resolved.expiresAt;
     const deadlineAt = Math.min(startedAt + budgetMs, sessionExpiresAt);
     if (lifetime.signal.aborted || sessionExpiresAt <= this.now() || deadlineAt <= this.now()) {
       lifetime.dispose();

@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { createHash } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { createHash, randomBytes } from 'node:crypto';
+import { constants as fsConstants, realpathSync, statSync } from 'node:fs';
+import { lstat, mkdir, open, realpath } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -56,6 +57,9 @@ const MAX_MEDIA_URLS = 10;
 const MAX_PAGE_SIZE = 1000;
 const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const PATH_CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
+const ALLOWED_RECORDING_CONTENT_TYPE_PATTERN = /^audio\/(?:mpeg|wav|x-wav|wave)\b|^application\/octet-stream\b/i;
+const MANAGED_RECORDINGS_DIR_NAME = 'sulla-twilio-recordings';
+const SULLA_FILES_ROOT = '/mnt/sulla-files';
 
 export interface TwilioRecordingFileWriter {
   writeFile(filePath: string, data: Buffer): Promise<void>;
@@ -73,20 +77,41 @@ export interface TwilioRecordingDownloadResult {
   base64?:      string;
 }
 
-/** Default local disk writer for downloaded Twilio recordings. */
-export class LocalTwilioRecordingFileWriter implements TwilioRecordingFileWriter {
-  async writeFile(filePath: string, data: Buffer): Promise<void> {
-    await mkdir(path.dirname(filePath), { recursive: true });
-    await writeFile(filePath, data, { mode: 0o600 });
-  }
+interface AllowedRecordingRoot {
+  readonly path:          string;
+  readonly isManagedRoot: boolean;
 }
 
 /** Validates and resolves local file paths for downloaded Twilio recordings. */
 class TwilioRecordingPathPolicy {
-  resolveTargetPath(recordingSid: string, format: TwilioRecordingFormat, outputPath?: unknown): string {
+  managedRecordingsRoot(): string {
+    return path.resolve(path.join(os.tmpdir(), MANAGED_RECORDINGS_DIR_NAME));
+  }
+
+  resolveTargetPath(
+    recordingSid: string,
+    format: TwilioRecordingFormat,
+    outputPath?: unknown,
+    isRemoteServer = false,
+  ): string {
     if (outputPath === undefined) {
-      return path.join(os.tmpdir(), 'sulla-twilio-recordings', `${ recordingSid }.${ format }`);
+      const uniqueSuffix = `${ Date.now() }-${ randomBytes(4).toString('hex') }`;
+      return path.join(this.managedRecordingsRoot(), `${ recordingSid }-${ uniqueSuffix }.${ format }`);
     }
+    if (isRemoteServer) {
+      throw new TwilioError(
+        400,
+        'Remote server agents cannot specify outputPath for Twilio recording downloads. Omit outputPath to save inside the managed recordings directory.',
+      );
+    }
+    return this.validateExplicitPath(outputPath).resolvedPath;
+  }
+
+  resolveAllowedRootForPath(filePath: string): { resolvedPath: string; root: AllowedRecordingRoot } {
+    return this.validateExplicitPath(filePath);
+  }
+
+  private validateExplicitPath(outputPath: unknown): { resolvedPath: string; root: AllowedRecordingRoot } {
     if (typeof outputPath !== 'string' || !outputPath.trim()) {
       throw new TwilioError(400, 'Twilio outputPath must be a non-empty file path string.');
     }
@@ -98,46 +123,188 @@ class TwilioRecordingPathPolicy {
     if (segments.some(segment => segment === '..')) {
       throw new TwilioError(400, 'Twilio outputPath must not contain path traversal segments (..).');
     }
-    const homeDir = path.resolve(os.homedir());
-    const expanded = raw.startsWith('~/') ? path.join(homeDir, raw.slice(2)) : raw;
-    if (!path.isAbsolute(expanded)) {
-      throw new TwilioError(400, 'Twilio outputPath must be an absolute path within a safe writable directory.');
+    if (!path.isAbsolute(raw)) {
+      throw new TwilioError(
+        400,
+        'Twilio outputPath must be an absolute path inside the managed recordings directory or an existing /mnt/sulla-files directory.',
+      );
     }
-    const resolved = path.resolve(expanded);
-    if (this.isWithinAllowedRoot(resolved, homeDir)) {
-      return resolved;
+    const resolved = path.resolve(raw);
+    for (const root of this.allowedRoots()) {
+      if (this.isStrictlyInside(root.path, resolved)) {
+        return { resolvedPath: resolved, root };
+      }
     }
     throw new TwilioError(
       400,
-      'Twilio outputPath must stay within a safe writable directory (tmp, /mnt/sulla-files, workspace, or non-hidden user home directory).',
+      'Twilio outputPath must stay within the managed recordings directory or an existing /mnt/sulla-files directory.',
     );
   }
 
-  private isWithinAllowedRoot(resolvedPath: string, homeDir: string): boolean {
-    const standardRoots = [
-      path.resolve(os.tmpdir()),
-      '/tmp',
-      '/private/tmp',
-      '/var/tmp',
-      '/mnt/sulla-files',
-      '/workspace',
-      path.resolve(process.cwd()),
-    ];
-    for (const root of standardRoots) {
-      if (this.isStrictlyInside(root, resolvedPath)) return true;
+  private allowedRoots(): AllowedRecordingRoot[] {
+    const roots: AllowedRecordingRoot[] = [];
+    const seen = new Set<string>();
+    const addRoot = (candidate: string, isManagedRoot: boolean) => {
+      const normalized = path.resolve(candidate);
+      if (seen.has(normalized)) return;
+      seen.add(normalized);
+      roots.push({ path: normalized, isManagedRoot });
+    };
+
+    addRoot(this.managedRecordingsRoot(), true);
+    try {
+      const realTmp = realpathSync(os.tmpdir());
+      addRoot(path.join(realTmp, MANAGED_RECORDINGS_DIR_NAME), true);
+    } catch {
+      // Fall back to the lexical managed root if os.tmpdir() cannot be realpath'd.
     }
-    if (this.isStrictlyInside(homeDir, resolvedPath)) {
-      const rel = path.relative(homeDir, resolvedPath);
-      const parts = rel.split(path.sep);
-      // Block hidden/dotfile paths inside the user's home directory (e.g. ~/.ssh, ~/.gnupg, ~/.env).
-      return !parts.some(part => part.startsWith('.'));
+
+    if (this.directoryExists(SULLA_FILES_ROOT)) {
+      addRoot(SULLA_FILES_ROOT, false);
+      try {
+        addRoot(realpathSync(SULLA_FILES_ROOT), false);
+      } catch {
+        // Keep the lexical /mnt/sulla-files root if realpath fails after stat.
+      }
     }
-    return false;
+
+    return roots;
+  }
+
+  private directoryExists(candidate: string): boolean {
+    try {
+      return statSync(candidate).isDirectory();
+    } catch {
+      return false;
+    }
   }
 
   private isStrictlyInside(root: string, candidate: string): boolean {
     const rel = path.relative(root, candidate);
     return rel.length > 0 && !rel.startsWith('..') && !path.isAbsolute(rel);
+  }
+}
+
+/** Default local disk writer for downloaded Twilio recordings. */
+export class LocalTwilioRecordingFileWriter implements TwilioRecordingFileWriter {
+  constructor(private readonly pathPolicy = new TwilioRecordingPathPolicy()) {}
+
+  async writeFile(filePath: string, data: Buffer): Promise<void> {
+    const { resolvedPath, root } = this.pathPolicy.resolveAllowedRootForPath(filePath);
+    if (root.isManagedRoot) {
+      await mkdir(root.path, { recursive: true, mode: 0o700 });
+      const rootStats = await lstat(root.path);
+      if (rootStats.isSymbolicLink() || !rootStats.isDirectory()) {
+        throw new TwilioError(400, 'Twilio managed recordings root must be a real directory.');
+      }
+    }
+
+    let realRoot: string;
+    try {
+      realRoot = await realpath(root.path);
+    } catch {
+      throw new TwilioError(400, 'Twilio recording destination root directory is unavailable.');
+    }
+
+    const relativeTarget = path.relative(root.path, resolvedPath);
+    if (!relativeTarget || relativeTarget.startsWith('..') || path.isAbsolute(relativeTarget)) {
+      throw new TwilioError(400, 'Twilio outputPath resolves outside the allowed recordings directory.');
+    }
+
+    const fileName = path.basename(relativeTarget);
+    if (!fileName || fileName === '.' || fileName === '..') {
+      throw new TwilioError(400, 'Twilio outputPath must point to a valid filename.');
+    }
+
+    const relativeParent = path.dirname(relativeTarget);
+    const parentDir = relativeParent === '.' ? realRoot : path.join(realRoot, relativeParent);
+
+    if (relativeParent !== '.') {
+      await this.assertExistingAncestorsStayWithinRoot(realRoot, relativeParent);
+    }
+
+    await mkdir(parentDir, { recursive: true });
+
+    let realParent: string;
+    try {
+      realParent = await realpath(parentDir);
+    } catch {
+      throw new TwilioError(400, 'Twilio outputPath parent directory could not be resolved.');
+    }
+    if (!this.isSameOrInside(realRoot, realParent)) {
+      throw new TwilioError(400, 'Twilio outputPath resolves outside the allowed recordings directory.');
+    }
+
+    const safeTargetPath = path.join(realParent, fileName);
+    await this.assertTargetNotExistingOrSymlink(safeTargetPath);
+
+    const flags = fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0);
+    let handle: Awaited<ReturnType<typeof open>> | undefined;
+    try {
+      handle = await open(safeTargetPath, flags, 0o600);
+      await handle.writeFile(data);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'EEXIST') {
+        throw new TwilioError(409, 'Twilio outputPath already exists; refusing to overwrite an existing file.');
+      }
+      if (code === 'ELOOP') {
+        throw new TwilioError(400, 'Twilio outputPath must not be a symbolic link.');
+      }
+      throw error;
+    } finally {
+      await handle?.close();
+    }
+  }
+
+  private async assertExistingAncestorsStayWithinRoot(realRoot: string, relativeParent: string): Promise<void> {
+    const segments = relativeParent.split(path.sep).filter(Boolean);
+    let current = realRoot;
+    for (const segment of segments) {
+      current = path.join(current, segment);
+      try {
+        const stats = await lstat(current);
+        if (stats.isSymbolicLink()) {
+          let resolvedLink: string;
+          try {
+            resolvedLink = await realpath(current);
+          } catch {
+            throw new TwilioError(400, 'Twilio outputPath traverses a broken or disallowed symbolic link.');
+          }
+          if (!this.isSameOrInside(realRoot, resolvedLink)) {
+            throw new TwilioError(400, 'Twilio outputPath resolves outside the allowed recordings directory.');
+          }
+        }
+      } catch (error) {
+        if (error instanceof TwilioError) throw error;
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        if (code === 'ENOENT') {
+          return;
+        }
+        throw error;
+      }
+    }
+  }
+
+  private async assertTargetNotExistingOrSymlink(targetPath: string): Promise<void> {
+    try {
+      const stats = await lstat(targetPath);
+      if (stats.isSymbolicLink()) {
+        throw new TwilioError(400, 'Twilio outputPath must not be a symbolic link.');
+      }
+      throw new TwilioError(409, 'Twilio outputPath already exists; refusing to overwrite an existing file.');
+    } catch (error) {
+      if (error instanceof TwilioError) throw error;
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ENOENT') {
+        return;
+      }
+      throw error;
+    }
+  }
+
+  private isSameOrInside(realRoot: string, candidate: string): boolean {
+    return candidate === realRoot || candidate.startsWith(`${ realRoot }${ path.sep }`);
   }
 }
 
@@ -779,7 +946,12 @@ export class TwilioClient {
       ? 'mp3'
       : this.requireEnumCaseInsensitive(input.format, TWILIO_RECORDING_FORMATS, 'format');
     const includeBase64 = this.optionalBoolean(input.includeBase64, 'includeBase64');
-    const savedPath = this.recordingPaths.resolveTargetPath(recordingSid, format, input.outputPath);
+    const savedPath = this.recordingPaths.resolveTargetPath(
+      recordingSid,
+      format,
+      input.outputPath,
+      caller.execution?.on_server === true,
+    );
     const scope = await this.resolveAccountScope(caller, input);
     const url = this.envelope.buildUrl(scope.apiHost, `${ scope.basePath }/Recordings/${ recordingSid }.${ format }`);
     const response = await this.executeBroker({
@@ -792,6 +964,10 @@ export class TwilioClient {
       safeDetails:  { recordingSid, format },
       caller,
     });
+    const responseContentType = this.headerValue(response.headers, 'content-type');
+    if (!responseContentType || !ALLOWED_RECORDING_CONTENT_TYPE_PATTERN.test(responseContentType)) {
+      throw new TwilioError(502, 'Twilio recording download returned an unexpected Content-Type.');
+    }
     if (typeof response.body !== 'string') {
       throw new TwilioError(502, 'Twilio recording download did not return base64 audio data.');
     }
@@ -807,11 +983,11 @@ export class TwilioClient {
       throw new TwilioError(413, 'Twilio recording exceeds the 25 MiB download limit.');
     }
     const sha256 = createHash('sha256').update(buffer).digest('hex');
-    const responseContentType = this.headerValue(response.headers, 'content-type');
-    const contentType = responseContentType || (format === 'wav' ? 'audio/wav' : 'audio/mpeg');
+    const contentType = responseContentType;
     try {
       await this.fileWriter.writeFile(savedPath, buffer);
-    } catch {
+    } catch (error) {
+      if (error instanceof TwilioError) throw error;
       throw new TwilioError(500, 'Failed to save downloaded Twilio recording to the requested outputPath.');
     }
     const shouldReturnBase64 = includeBase64 === true ||
