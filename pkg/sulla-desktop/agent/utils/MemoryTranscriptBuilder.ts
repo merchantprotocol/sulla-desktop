@@ -15,7 +15,7 @@ export class MemoryTranscriptBuilder {
   // not record recalled rows again as fresh conversational evidence. Covers
   // every *_observations / *_context block plus the identity, memory, and
   // turn-context carriers (e.g. recalled context reported as a new fact).
-  private static readonly INJECTED_CONTEXT_BLOCK_RE = /\n*<([a-z_]+_observations|[a-z_]+_context|observational_memory|routine_digest|lane_health|citations|system-reminder)>[\s\S]*?<\/\1>/g;
+  private static readonly INJECTED_CONTEXT_BLOCK_RE = /\n*<([a-z_]+_observations|[a-z_]+_context|observational_memory|file_memory_index|routine_digest|lane_health|citations|system-reminder)>[\s\S]*?<\/\1>/g;
 
   // The primary agent's completion-wrapper scaffolding is not conversation
   // evidence, so keep the words and drop the protocol tags.
