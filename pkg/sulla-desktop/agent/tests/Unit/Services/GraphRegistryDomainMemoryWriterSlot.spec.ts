@@ -25,18 +25,19 @@ import { resolveModelSlot } from '@pkg/agent/languagemodels/modelSlotRouting';
 import { GraphRegistry } from '@pkg/agent/services/GraphRegistry';
 
 describe('GraphRegistry.createDomainMemoryWriter', () => {
-  // Story: The domain memory writers run on the subconscious model slot, keep omitWorkerGuidance, and retain Bash for `sulla memory/<tool>`
-  // Asked: 2026-12-16 · Source: FEATURE-memory-writers-unblock.md / PR #4057 (AC-3 & Break-It Charter, Jonathon)
-  // Catches: writers drifting back to the primary slot (expensive model), dropping omitWorkerGuidance, or losing the flag that keeps their native tools
-  it('builds writer state on the subconscious slot with native tools still allowed and worker guidance omitted', async() => {
+  // Story: Domain memory writers run on the subconscious model slot with omitWorkerGuidance and strict MCP-only lockdown (no native Bash/file tools)
+  // Asked: 2026-12-17 · Source: PR #4105 / 9dcc5f4e3 (Epic B: align domain memory writers with standard subconscious agents, Jonathon; supersedes PR #4057 Bash exception)
+  // Catches: writers drifting back to the primary slot, dropping omitWorkerGuidance or mcpOnlyTools, or regaining native Bash/Read/Write/Edit tools
+  it('builds writer state on the subconscious slot with MCP-only lockdown and worker guidance omitted', async() => {
     const { state } = await GraphRegistry.createDomainMemoryWriter({
       domain: 'world', threadId: 'memory-writer:world', systemPrompt: 'sys', userMessage: 'go', tools: ['memory_x'],
     });
     const metadata = state.metadata as Record<string, unknown>;
     expect(metadata.modelSlot).toBe('subconscious');
     expect(resolveModelSlot(metadata)).toBe('subconscious');
-    expect(metadata.domainMemoryWriter).toBe(true);
+    expect(metadata.mcpOnlyTools).toBe(true);
     expect(metadata.omitWorkerGuidance).toBe(true);
-    expect(new ClaudeToolPolicy().disallowedToolsFor(metadata).split(' ')).not.toContain('Bash');
+    const denied = new ClaudeToolPolicy().disallowedToolsFor(metadata).split(' ');
+    for (const tool of ['Bash', 'Read', 'Write', 'Edit']) expect(denied).toContain(tool);
   });
 });
