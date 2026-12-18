@@ -34,8 +34,17 @@ export {
 } from './BirchAccountResolver';
 
 export {
+  BirchRetryPolicy,
+  type BirchRetryPolicyOptions,
+  type BirchRetryDecisionInput,
+  type BirchRetryDecision,
+} from './BirchRetryPolicy';
+
+export {
   BirchSessionStore,
   type BirchMcpTool,
+  type BirchMcpToolAnnotations,
+  type BirchSessionStoreOptions,
   type BirchAccountSessionEntry,
   type BirchSessionSnapshot,
 } from './BirchSessionStore';
@@ -53,6 +62,7 @@ export {
   type BirchStatusResult,
   type BirchListToolsOptions,
   type BirchListToolsResult,
+  type BirchCallToolOptions,
   type BirchCallToolResult,
   type BirchMcpClientDependencies,
 } from './BirchMcpClient';
