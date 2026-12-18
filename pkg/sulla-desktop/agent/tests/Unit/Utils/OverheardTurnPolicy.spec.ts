@@ -7,28 +7,33 @@ import { describe, expect, it } from 'vitest';
 
 import { OverheardTurnPolicy } from '../../../utils/OverheardTurnPolicy';
 
+import type { BaseThreadState } from '../../../nodes/Graph';
+
 describe('OverheardTurnPolicy', () => {
   const policy = new OverheardTurnPolicy();
+  const makeState = (metadata: Record<string, unknown>): Pick<BaseThreadState, 'metadata'> => ({
+    metadata: metadata as unknown as BaseThreadState['metadata'],
+  });
 
   // Story: Always-listening voice turns can stay silent behind <overheard>, while text, secretary, intake, and heartbeat turns never suppress output silently
   // Asked: 2026-12-17 · Source: CHAT-HEARTBEAT-VISIBILITY-BRIEF.md (AC3, AC4, BK2)
   // Catches: non-voice modes (text/secretary/intake/heartbeat) being treated as silent-overheard eligible, or voice/microphone turns losing silent-overheard eligibility
   it('resolves canonical chat modes and restricts silent overheard strictly to always-listening voice turns', () => {
-    expect(policy.resolveChatMode({ metadata: { inputSource: 'voice' } })).toBe('voice');
-    expect(policy.resolveChatMode({ metadata: { inputSource: 'microphone' } })).toBe('voice');
-    expect(policy.resolveChatMode({ metadata: { inputSource: '  VOICE  ' } })).toBe('voice');
-    expect(policy.allowsSilentOverheard({ metadata: { inputSource: 'voice' } })).toBe(true);
-    expect(policy.allowsSilentOverheard({ metadata: { inputSource: 'microphone' } })).toBe(true);
+    expect(policy.resolveChatMode(makeState({ inputSource: 'voice' }))).toBe('voice');
+    expect(policy.resolveChatMode(makeState({ inputSource: 'microphone' }))).toBe('voice');
+    expect(policy.resolveChatMode(makeState({ inputSource: '  VOICE  ' }))).toBe('voice');
+    expect(policy.allowsSilentOverheard(makeState({ inputSource: 'voice' }))).toBe(true);
+    expect(policy.allowsSilentOverheard(makeState({ inputSource: 'microphone' }))).toBe(true);
 
     // Secretary and intake modes must never suppress output via <overheard>.
-    expect(policy.resolveChatMode({ metadata: { inputSource: 'voice', voiceMode: 'secretary' } })).toBe('secretary');
-    expect(policy.resolveChatMode({ metadata: { inputSource: 'microphone', voiceMode: 'intake' } })).toBe('intake');
-    expect(policy.resolveChatMode({ metadata: { inputSource: 'secretary-analysis' } })).toBe('secretary');
-    expect(policy.resolveChatMode({ metadata: { inputSource: 'keyboard', voiceMode: 'secretary' } })).toBe('secretary');
-    expect(policy.resolveChatMode({ metadata: { inputSource: 'secretary-wake' } })).toBe('text');
-    expect(policy.resolveChatMode({ metadata: { inputSource: 'secretary-chat' } })).toBe('text');
-    expect(policy.resolveChatMode({ metadata: { inputSource: 'keyboard' } })).toBe('text');
-    expect(policy.resolveChatMode({ metadata: { inputSource: 'system', source: 'agent_heartbeat' } })).toBe('text');
+    expect(policy.resolveChatMode(makeState({ inputSource: 'voice', voiceMode: 'secretary' }))).toBe('secretary');
+    expect(policy.resolveChatMode(makeState({ inputSource: 'microphone', voiceMode: 'intake' }))).toBe('intake');
+    expect(policy.resolveChatMode(makeState({ inputSource: 'secretary-analysis' }))).toBe('secretary');
+    expect(policy.resolveChatMode(makeState({ inputSource: 'keyboard', voiceMode: 'secretary' }))).toBe('secretary');
+    expect(policy.resolveChatMode(makeState({ inputSource: 'secretary-wake' }))).toBe('text');
+    expect(policy.resolveChatMode(makeState({ inputSource: 'secretary-chat' }))).toBe('text');
+    expect(policy.resolveChatMode(makeState({ inputSource: 'keyboard' }))).toBe('text');
+    expect(policy.resolveChatMode(makeState({ inputSource: 'system', source: 'agent_heartbeat' }))).toBe('text');
     expect(policy.resolveChatMode(undefined)).toBe('text');
 
     for (const metadata of [
@@ -39,7 +44,7 @@ describe('OverheardTurnPolicy', () => {
       { inputSource: 'system', source: 'agent_heartbeat' },
       {},
     ]) {
-      expect(policy.allowsSilentOverheard({ metadata })).toBe(false);
+      expect(policy.allowsSilentOverheard(makeState(metadata))).toBe(false);
     }
   });
 
@@ -48,25 +53,25 @@ describe('OverheardTurnPolicy', () => {
   // Catches: generic system turns or delegated orchestrator heartbeats being misclassified as desktop chat heartbeats, or real desktop chat heartbeats going undetected
   it('identifies desktop chat heartbeat turns by source without matching generic system or delegated origin metadata', () => {
     expect(policy.isDesktopChatHeartbeatTurn(
-      { metadata: { inputSource: 'system' } },
+      makeState({ inputSource: 'system' }),
       { metadata: { source: 'agent_heartbeat' } },
     )).toBe(true);
     expect(policy.isDesktopChatHeartbeatTurn(
-      { metadata: { inputSource: 'system', source: '  AGENT_HEARTBEAT ' } },
+      makeState({ inputSource: 'system', source: '  AGENT_HEARTBEAT ' }),
       null,
     )).toBe(true);
 
     // Generic system turns and delegated Coding Manager heartbeats must NOT match.
     expect(policy.isDesktopChatHeartbeatTurn(
-      { metadata: { inputSource: 'system' } },
+      makeState({ inputSource: 'system' }),
       { metadata: { source: 'backend' } },
     )).toBe(false);
     expect(policy.isDesktopChatHeartbeatTurn(
-      { metadata: { inputSource: 'system', delegatedJobId: 'job-1' } },
+      makeState({ inputSource: 'system', delegatedJobId: 'job-1' }),
       { metadata: { source: 'orchestrator_job_message', origin: 'agent_heartbeat' } },
     )).toBe(false);
     expect(policy.isDesktopChatHeartbeatTurn(
-      { metadata: { inputSource: 'keyboard' } },
+      makeState({ inputSource: 'keyboard' }),
       { metadata: { source: 'keyboard' } },
     )).toBe(false);
   });
@@ -95,8 +100,8 @@ describe('OverheardTurnPolicy', () => {
   // Asked: 2026-12-17 · Source: CHAT-HEARTBEAT-VISIBILITY-BRIEF.md (AC3, AC4, BK2)
   // Catches: streamed overheard-only heartbeat segments disappearing, voice turns leaking overheard text, or persisted transcript diverging from streamed bubbles
   it('resolves segment flush text by chat mode and materializes unwrapped segments into persisted reply content', () => {
-    const heartbeatState = { metadata: { inputSource: 'system', source: 'agent_heartbeat' } };
-    const voiceState = { metadata: { inputSource: 'voice' } };
+    const heartbeatState = makeState({ inputSource: 'system', source: 'agent_heartbeat' });
+    const voiceState = makeState({ inputSource: 'voice' });
     const overheardSegment = '<overheard>All services healthy.</overheard><AGENT_DONE></AGENT_DONE>';
 
     expect(policy.resolveSegmentFlushText(heartbeatState, overheardSegment)).toEqual({

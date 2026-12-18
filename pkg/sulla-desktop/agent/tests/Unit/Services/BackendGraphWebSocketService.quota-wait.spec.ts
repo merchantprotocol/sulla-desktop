@@ -5,6 +5,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import '../../Support/TestHomeEnv';
+import { resolveLaunchModelPrecedence } from '../../../languagemodels/modelPrecedence';
 import { InMemoryQuotaGateStore } from '../../../languagemodels/quota';
 import { ProviderQuotaGateHolder } from '../../../languagemodels/quota/ProviderQuotaGateHolder';
 import { ProviderQuotaWaitActive } from '../../../languagemodels/quota/ProviderQuotaWaitActive';
@@ -63,7 +64,16 @@ async function createServiceFixture() {
   vi.spyOn(workerModelRouting, 'newRoute').mockResolvedValue(undefined);
   vi.spyOn(agentJobLifecycle, 'beginWakeTurn').mockResolvedValue(undefined);
   vi.spyOn(agentJobLifecycle, 'endDormantWakeTurn').mockResolvedValue(undefined);
-  const parkTask = vi.spyOn(agentWaitProvider.parking, 'park').mockResolvedValue(true);
+  const parkTask = vi.spyOn(agentWaitProvider.parking, 'park').mockImplementation(
+    async(parkJobId, taskIndex, request) => ({
+      waitId: 'quota-wait-1',
+      jobId: parkJobId,
+      taskIndex,
+      wakeAt: request.wakeAt,
+      reason: request.reason,
+      state: 'scheduled' as const,
+    }),
+  );
 
   const sent: Array<{ channel: string; msg: any }> = [];
   const consumedInputRegistry = new ConsumedInputRegistry();
@@ -192,7 +202,7 @@ describe('backend pre-graph quota wait parking', () => {
       taskIndex: 0,
       task: { threadId, status: 'parked', agentId: 'sulla', metadata: {} } as any,
       agentId: 'sulla',
-      modelPrecedence: {},
+      modelPrecedence: resolveLaunchModelPrecedence({}),
     });
     const resolveModel = vi.spyOn(f.modelRouter, 'resolve').mockRejectedValue(
       new ProviderQuotaWaitActive('claude-code', undefined, decision.untilMs, decision.reason, Date.now()),
