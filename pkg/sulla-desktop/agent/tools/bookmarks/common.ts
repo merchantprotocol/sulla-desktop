@@ -9,13 +9,15 @@ import { BaseTool, type ToolResponse } from '../base';
 import { bookmarkService } from '@pkg/main/bookmarks/bookmarkService';
 
 export interface BookmarkOutput {
-  id:        string;
-  kind:      'bookmark' | 'folder';
-  title:     string;
-  url:       string | null;
-  parentId:  string | null;
-  position:  number;
-  children?: BookmarkOutput[];
+  id:             string;
+  kind:           'bookmark' | 'folder';
+  title:          string;
+  url:            string | null;
+  parentId:       string | null;
+  position:       number;
+  pinned:         boolean;
+  pinnedPosition: number | null;
+  children?:      BookmarkOutput[];
 }
 
 export abstract class BookmarkTool extends BaseTool {
@@ -28,12 +30,42 @@ export abstract class BookmarkTool extends BaseTool {
 
   protected output(record: BookmarkRecord): BookmarkOutput {
     return {
-      id:       record.id,
-      kind:     record.kind,
-      title:    record.title,
-      url:      record.url,
-      parentId: record.parent_id ?? null,
-      position: record.position,
+      id:             record.id,
+      kind:           record.kind,
+      title:          record.title,
+      url:            record.url,
+      parentId:       record.parent_id ?? null,
+      position:       record.position,
+      pinned:         Boolean(record.pinned),
+      pinnedPosition: record.pinnedPosition ?? null,
+    };
+  }
+
+  protected sortPinned(records: readonly BookmarkRecord[]): BookmarkRecord[] {
+    return [...records].sort((a, b) => {
+      const posA = a.pinnedPosition;
+      const posB = b.pinnedPosition;
+      if (posA !== null && posA !== undefined && posB !== null && posB !== undefined && posA !== posB) {
+        return posA - posB;
+      }
+      if (posA !== null && posA !== undefined && (posB === null || posB === undefined)) return -1;
+      if ((posA === null || posA === undefined) && posB !== null && posB !== undefined) return 1;
+
+      return String(a.created_at).localeCompare(String(b.created_at));
+    });
+  }
+
+  protected parsePinPatch(input: { pinned?: unknown; pinnedPosition?: unknown }): { pinned?: boolean; pinnedPosition?: number } {
+    if (input.pinned !== undefined && typeof input.pinned !== 'boolean') {
+      throw new Error('pinned must be a boolean.');
+    }
+    if (input.pinnedPosition !== undefined && (typeof input.pinnedPosition !== 'number' || !Number.isFinite(input.pinnedPosition))) {
+      throw new Error('pinnedPosition must be a finite number.');
+    }
+
+    return {
+      ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
+      ...(input.pinnedPosition !== undefined ? { pinnedPosition: input.pinnedPosition } : {}),
     };
   }
 
