@@ -282,9 +282,27 @@ function revokeRegularHtmlPreview():void{
 async function openRegularHtmlPreview(fileId:string,generation:number):Promise<void>{
   if(!props.dataSource.openHtmlPreview)return;
   const collectionId=props.collectionId||(await loadCollection()).id;
+  if(generation!==loadGeneration||props.item.id!==fileId||filesAppSession.value)return;
   const grant=await props.dataSource.openHtmlPreview(collectionId,fileId);
-  if(generation===loadGeneration){previewToken=grant.token;previewUrl.value=grant.url}
-  else void props.dataSource.revokeHtmlPreview?.(grant.token);
+  if(generation===loadGeneration&&props.item.id===fileId&&!filesAppSession.value){
+    const previousToken=previewToken;
+    previewToken=grant.token;
+    previewUrl.value=grant.url;
+    if(previousToken&&previousToken!==grant.token){
+      void props.dataSource.revokeHtmlPreview?.(previousToken);
+    }
+  }else{
+    void props.dataSource.revokeHtmlPreview?.(grant.token);
+  }
+}
+async function recoverAfterFilesAppLoss(fileId:string,generation:number):Promise<void>{
+  if(!filesAppIpc.isAvailable())return;
+  const inspected=await filesAppIpc.inspect(fileId);
+  if(generation!==loadGeneration||props.item.id!==fileId||filesAppSession.value)return;
+  if(inspected.ok)filesAppInspect.value=inspected.data;
+  if(!previewUrl.value&&editorType.value.id==='html'){
+    await openRegularHtmlPreview(fileId,generation).catch(()=>{});
+  }
 }
 async function openGrantedFilesAppSession(fileId:string,generation:number,previousSessionId?:string):Promise<boolean>{
   const sessionResult=await filesAppIpc.openSession({fileId,...(previousSessionId?{previousSessionId}:{})});
@@ -310,9 +328,10 @@ async function rotateFilesAppSession():Promise<void>{
   const generation=loadGeneration;
   const appGen=++filesAppGeneration;
   filesAppRotating=true;
+  let failed=false;
   try{
     const sessionResult=await filesAppIpc.openSession({fileId,previousSessionId});
-    if(generation!==loadGeneration||appGen!==filesAppGeneration){
+    if(generation!==loadGeneration||appGen!==filesAppGeneration||props.item.id!==fileId||filesAppSession.value?.sessionId!==previousSessionId){
       if(sessionResult.ok)void filesAppIpc.closeSession({sessionId:sessionResult.data.sessionId});
       return;
     }
@@ -322,11 +341,16 @@ async function rotateFilesAppSession():Promise<void>{
       filesAppSession.value={...sessionResult.data,previewUrl:nextPreviewUrl};
     }else{
       filesAppError.value=sessionResult.error;
-      await filesAppBridge.detach({closeRemoteSession:false});
       filesAppSession.value=null;
+      filesAppChatBusy.value=false;
+      failed=true;
+      await filesAppBridge.detach({closeRemoteSession:false});
     }
   }finally{
     if(appGen===filesAppGeneration)filesAppRotating=false;
+  }
+  if(failed&&generation===loadGeneration&&props.item.id===fileId){
+    await recoverAfterFilesAppLoss(fileId,generation);
   }
 }
 function handleHtmlFrameRender(state:{frame:HTMLIFrameElement;useSavedUrl:boolean;previewUrl:string}):void{
@@ -345,15 +369,7 @@ function handleHtmlFrameRender(state:{frame:HTMLIFrameElement;useSavedUrl:boolea
 async function handleFilesAppRevoked(_event:FilesAppSessionRevokedEvent):Promise<void>{
   filesAppSession.value=null;
   filesAppChatBusy.value=false;
-  if(!filesAppIpc.isAvailable())return;
-  const generation=loadGeneration;
-  const fileId=props.item.id;
-  const inspected=await filesAppIpc.inspect(fileId);
-  if(generation!==loadGeneration)return;
-  if(inspected.ok)filesAppInspect.value=inspected.data;
-  if(!previewUrl.value&&editorType.value.id==='html'){
-    await openRegularHtmlPreview(fileId,generation).catch(()=>{});
-  }
+  await recoverAfterFilesAppLoss(props.item.id,loadGeneration);
 }
 async function allowFilesApp():Promise<void>{
   const inspected=filesAppInspect.value;
@@ -459,27 +475,55 @@ async function refreshInPlace(){
   const generation=loadGeneration;
   const refreshGen=++refreshGeneration;
   const fileId=props.item.id;
+  const isStaleOrDirty=()=>generation!==loadGeneration||refreshGen!==refreshGeneration||props.item.id!==fileId||saving||Boolean(conflict.value)||saveState.value==='saving'||content.value!==savedContent.value;
   try{
     const metadata=await props.dataSource.detail(fileId);
-    if(generation!==loadGeneration||refreshGen!==refreshGeneration||props.item.id!==fileId)return;
-    if(saving||conflict.value||saveState.value==='saving'||content.value!==savedContent.value)return;
+    if(isStaleOrDirty())return;
     const latestVersion=metadata.version?.id||props.item.currentVersionId;
     const preview=await props.dataSource.preview(fileId,latestVersion);
-    if(generation!==loadGeneration||refreshGen!==refreshGeneration||props.item.id!==fileId)return;
-    if(saving||conflict.value||saveState.value==='saving'||content.value!==savedContent.value)return;
+    if(isStaleOrDirty())return;
     let nextGrant:{token:string;url:string}|null=null;
+    let nextFilesAppSession:FilesAppSessionInfo|null=null;
+    let filesAppRotationFailed=false;
+    let filesAppRotationFailureError='';
     const usingFilesApp=editorType.value.id==='html'&&Boolean(filesAppSession.value);
-    if(editorType.value.id==='html'&&!usingFilesApp&&props.dataSource.openHtmlPreview){
+    const filesAppRotationAlreadyInFlight=usingFilesApp&&filesAppRotating;
+    if(usingFilesApp){
+      const currentSession=filesAppSession.value;
+      if(currentSession&&!filesAppRotationAlreadyInFlight&&filesAppIpc.isAvailable()){
+        const previousSessionId=currentSession.sessionId;
+        const { suffix }=filesAppNavigator.splitPageAndSuffix(currentSession.previewUrl);
+        const appGen=++filesAppGeneration;
+        filesAppRotating=true;
+        try{
+          const sessionResult=await filesAppIpc.openSession({fileId,previousSessionId});
+          if(isStaleOrDirty()||appGen!==filesAppGeneration||filesAppSession.value?.sessionId!==previousSessionId){
+            if(sessionResult.ok)void filesAppIpc.closeSession({sessionId:sessionResult.data.sessionId});
+            return;
+          }
+          if(sessionResult.ok){
+            const nextPreviewUrl=filesAppNavigator.withPreservedQueryHash(sessionResult.data,suffix);
+            nextFilesAppSession={...sessionResult.data,previewUrl:nextPreviewUrl};
+          }else{
+            filesAppRotationFailed=true;
+            filesAppRotationFailureError=sessionResult.error;
+          }
+        }finally{
+          if(appGen===filesAppGeneration)filesAppRotating=false;
+        }
+      }
+    }else if(editorType.value.id==='html'&&props.dataSource.openHtmlPreview){
       try{
         const collectionId=props.collectionId||(await loadCollection()).id;
+        if(isStaleOrDirty()||Boolean(filesAppSession.value))return;
         const grant=await props.dataSource.openHtmlPreview(collectionId,fileId);
-        if(generation!==loadGeneration||refreshGen!==refreshGeneration||props.item.id!==fileId||saving||conflict.value||saveState.value==='saving'||content.value!==savedContent.value){
+        if(isStaleOrDirty()||Boolean(filesAppSession.value)){
           void props.dataSource.revokeHtmlPreview?.(grant.token);
           return;
         }
         nextGrant=grant;
       }catch{
-        if(generation!==loadGeneration||refreshGen!==refreshGeneration||props.item.id!==fileId||saving||conflict.value||saveState.value==='saving'||content.value!==savedContent.value)return;
+        if(isStaleOrDirty()||Boolean(filesAppSession.value))return;
       }
     }
     const nextContent=new TextDecoder().decode(preview.data);
@@ -496,9 +540,17 @@ async function refreshInPlace(){
       content.value=nextContent;
       savedContent.value=nextContent;
     }
-    if(usingFilesApp){
-      await rotateFilesAppSession();
-      if(generation!==loadGeneration||refreshGen!==refreshGeneration||props.item.id!==fileId)return;
+    if(nextFilesAppSession){
+      filesAppError.value='';
+      filesAppSession.value=nextFilesAppSession;
+    }else if(filesAppRotationFailed){
+      filesAppError.value=filesAppRotationFailureError;
+      filesAppSession.value=null;
+      filesAppChatBusy.value=false;
+      await filesAppBridge.detach({closeRemoteSession:false});
+      if(generation!==loadGeneration||props.item.id!==fileId)return;
+      await recoverAfterFilesAppLoss(fileId,generation);
+      return;
     }else if(nextGrant){
       const previousToken=previewToken;
       previewToken=nextGrant.token;
@@ -509,7 +561,7 @@ async function refreshInPlace(){
     }
     const contentChanged=content.value!==prevContent||savedContent.value!==prevSaved;
     const urlChanged=effectiveHtmlPreviewUrl.value!==prevUrl;
-    if(editorType.value.id==='html'&&!contentChanged&&!urlChanged){
+    if(editorType.value.id==='html'&&!contentChanged&&!urlChanged&&!filesAppRotationAlreadyInFlight&&!filesAppRotating){
       htmlReloadSeq.value+=1;
     }
   }catch{}

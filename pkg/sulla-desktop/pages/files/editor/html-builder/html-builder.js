@@ -2608,6 +2608,7 @@
         src = nextSrc;
         savedSource = nextSaved;
         options.previewUrl = nextUrl;
+        if (urlChanged) reloadSeq = 0;
         if (srcChanged) {
           sourceDrawer.setValue(src);
           if (externalSourceEditor && fromSourceEditor(externalSourceEditor.getValue()) !== src) externalSourceEditor.setValue(src);
@@ -2620,6 +2621,7 @@
         const next = String(value ?? '');
         if (next === (options.previewUrl ?? '')) return;
         options.previewUrl = next;
+        reloadSeq = 0;
         render();
       },
       setSandboxFlags(value, shouldRender = true) {
