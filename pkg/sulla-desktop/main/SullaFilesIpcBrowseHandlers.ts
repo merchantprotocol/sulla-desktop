@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { FilesListingPager } from '../agent/files/FilesListingPager';
+import { FilesPreviewFolderIndexCache } from './FilesPreviewFolderIndexCache';
 import { FilesChangeFeed } from './sullaFilesChangeFeed';
 import { FilesApiError } from './sullaFilesClient';
 import { SULLA_FILES_UUID as UUID } from './SullaFilesIpcSupport';
@@ -14,7 +15,10 @@ import type { FileReference, SullaFilesIpcApi, SullaFilesIpcRegistrar } from './
 export class SullaFilesIpcBrowseHandlers {
   private readonly feeds = new Map<number, FilesChangeFeed>();
 
-  constructor(private readonly api:SullaFilesIpcApi) {}
+  constructor(
+    private readonly api:SullaFilesIpcApi,
+    private readonly previewFolderCache?:FilesPreviewFolderIndexCache,
+  ) {}
 
   /** The per-renderer change feed and folder tree, registered first as before. */
   registerFeed(ipc:SullaFilesIpcRegistrar):void {
@@ -32,13 +36,19 @@ export class SullaFilesIpcBrowseHandlers {
             this.api.json('/v1/collections?changesOnly=true', { signal: AbortSignal.timeout(5000) }),
           ]);
           const signature = JSON.stringify(collections);
-          if (collectionsSignature !== undefined && signature !== collectionsSignature && !sender.isDestroyed() && this.feeds.get(sender.id) === feed) {
-            sender.send('files-ui:changed', { collectionId, seq: page.seq, paths: [] });
+          if (collectionsSignature !== undefined && signature !== collectionsSignature && this.feeds.get(sender.id) === feed) {
+            this.previewFolderCache?.invalidateAll();
+            if (!sender.isDestroyed()) {
+              sender.send('files-ui:changed', { collectionId, seq: page.seq, paths: [] });
+            }
           }
           collectionsSignature = signature;
           return page;
         },
-        (seq, paths) => { if (!sender.isDestroyed()) sender.send('files-ui:changed', { collectionId, seq, paths }) },
+        (seq, paths) => {
+          this.previewFolderCache?.invalidatePaths(collectionId, paths);
+          if (!sender.isDestroyed()) sender.send('files-ui:changed', { collectionId, seq, paths });
+        },
       );
       this.feeds.set(sender.id, feed);
       sender.once('destroyed', () => { feed.stop(); if (this.feeds.get(sender.id) === feed) this.feeds.delete(sender.id) });
@@ -77,12 +87,22 @@ export class SullaFilesIpcBrowseHandlers {
     ipc.handle('sulla-files:recent', (_event, input:{ collectionId:string; limit?:number; createdByType?:string }) => json(`/v1/files/recent?${ new URLSearchParams({ collectionId:input.collectionId, limit:String(input.limit ?? 50), ...(input.createdByType ? { createdByType:input.createdByType } : {}) }) }`));
     ipc.handle('sulla-files:stats', (_event, input:{ collectionId:string }) => json(`/v1/files/stats?collectionId=${ encodeURIComponent(input.collectionId) }`));
     ipc.handle('sulla-files:folder-summary', (_event, input:{ collectionId:string; path?:string }) => json(`/v1/folders/summary?${ new URLSearchParams({ collectionId:input.collectionId, path:input.path ?? '' }) }`));
-    ipc.handle('sulla-files:create-empty-file', (_event, input:{ collectionId:string; path:string }) => json('/v1/files/empty', { method: 'POST', body: JSON.stringify(input) }));
+    ipc.handle('sulla-files:create-empty-file', async(_event, input:{ collectionId:string; path:string }) => {
+      const result = await json('/v1/files/empty', { method: 'POST', body: JSON.stringify(input) });
+      this.previewFolderCache?.invalidateFolder(input.collectionId, FilesPreviewFolderIndexCache.parentFolder(input.path));
+      return result;
+    });
     ipc.handle('sulla-files:search', (_event, input:{ query: string; collectionId?: string }) => json('/v1/search', { method: 'POST', body: JSON.stringify(input) }));
     ipc.handle('sulla-files:reindex', (_event, input:{ fileId: string }) => json(`/v1/files/${ encodeURIComponent(input.fileId) }/reindex`, { method: 'POST' }));
     ipc.handle('sulla-files:stars', (_event, input:{ collectionId: string }) => json(`/v1/stars?collectionId=${ encodeURIComponent(input.collectionId) }`));
     ipc.handle('sulla-files:set-star', (_event, input:{ starred: boolean; collectionId: string; fileId?: string; folderPath?: string }) => json('/v1/stars', { method: input.starred ? 'PUT' : 'DELETE', body: JSON.stringify(input) }));
-    ipc.handle('sulla-files:operate', (_event, input:{ action: 'move' | 'copy'; collectionId: string; items: { fileId?: string; folderPath?: string; targetPath: string }[] }) => json('/v1/file-operations', { method: 'POST', body: JSON.stringify(input) }));
+    ipc.handle('sulla-files:operate', async(_event, input:{ action: 'move' | 'copy'; collectionId: string; items: { fileId?: string; folderPath?: string; targetPath: string }[] }) => {
+      try {
+        return await json('/v1/file-operations', { method: 'POST', body: JSON.stringify(input) });
+      } finally {
+        this.previewFolderCache?.invalidateCollection(input.collectionId);
+      }
+    });
     ipc.handle('sulla-files:metadata', (_event, input:{ fileId: string }) => json(`/v1/files/${ encodeURIComponent(input.fileId) }`));
     ipc.handle('sulla-files:history', (_event, input:{ fileId: string }) => json(`/v1/files/${ encodeURIComponent(input.fileId) }/history`));
     ipc.handle('sulla-files:preview', async(_event, input:{ fileId: string; versionId?: string; thumbnail?: boolean }) => {
@@ -113,6 +133,9 @@ export class SullaFilesIpcBrowseHandlers {
       const collectionId = typeof input === 'string' ? undefined : input.collectionId;
       if (!collectionId || !UUID.test(collectionId)) throw new Error('Choose a Files collection before creating a folder');
       await this.api.json('/v1/folders', { method: 'POST', body: JSON.stringify({ collectionId, path: relativePath }) });
+      const normalized = FilesPreviewFolderIndexCache.normalizeFolder(relativePath);
+      this.previewFolderCache?.invalidateFolder(collectionId, FilesPreviewFolderIndexCache.parentFolder(normalized));
+      this.previewFolderCache?.invalidateFolder(collectionId, normalized);
     });
     ipc.handle('files-ui:update-folder-description', async(_event, input:{ folderId:string; expectedRevision:string; description:string; namingHint?:string }) => {
       if (!UUID.test(input.folderId)) throw new Error('Choose a valid Files folder');
@@ -121,6 +144,7 @@ export class SullaFilesIpcBrowseHandlers {
     ipc.handle('files-ui:delete-folder', async(_event, input:{ collectionId:string; path:string }) => {
       if (!UUID.test(input.collectionId)) throw new Error('Choose a Files collection before removing a folder');
       await this.api.json(`/v1/folders?collectionId=${ encodeURIComponent(input.collectionId) }&path=${ encodeURIComponent(input.path) }`, { method: 'DELETE' });
+      this.previewFolderCache?.invalidateCollection(input.collectionId);
     });
   }
 }
