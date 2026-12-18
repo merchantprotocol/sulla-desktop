@@ -212,16 +212,19 @@
     return source.slice(0, from) + replacement + source.slice(to);
   }
 
-  function sandboxFor(run) {
-    return run ? 'allow-scripts allow-forms allow-popups allow-modals' : 'allow-same-origin';
+  function sandboxFor(run, sandboxFlags) {
+    if (!run) return 'allow-same-origin';
+    return typeof sandboxFlags === 'string' && sandboxFlags.trim()
+      ? sandboxFlags
+      : 'allow-scripts allow-forms allow-popups allow-modals';
   }
 
   // Which frame policy to use. Hosts with a strict CSP (Sulla Cloud's vault
   // origin) pass canRunScripts: false, so "editing off" is a read-only,
   // script-free preview instead of a run mode that would silently do nothing.
-  function previewPolicy(editing, canRunScripts) {
+  function previewPolicy(editing, canRunScripts, sandboxFlags) {
     const run = !editing && canRunScripts !== false;
-    return { run, sandbox: sandboxFor(run) };
+    return { run, sandbox: sandboxFor(run, sandboxFlags) };
   }
 
   // Strict-CSP hosts (style-src without 'unsafe-inline') block <style> and
@@ -463,9 +466,14 @@
       } catch (_) {
         runKeep = 0;
       }
-      const policy = previewPolicy(editing, options.canRunScripts);
+      const policy = previewPolicy(editing, options.canRunScripts, options.sandboxFlags);
       frame.setAttribute('sandbox', policy.sandbox);
-      const useSavedUrl = policy.run && options.previewUrl && src === savedSource;
+      const useSavedUrl = Boolean(policy.run && options.previewUrl && src === savedSource);
+      options.onFrameRender?.({
+        frame,
+        useSavedUrl,
+        previewUrl: useSavedUrl ? options.previewUrl : '',
+      });
       if (useSavedUrl) {
         frame.removeAttribute('srcdoc');
         frame.src = options.previewUrl;
@@ -478,6 +486,7 @@
     }
     const onFrameMessage = e => {
       if (e.source !== frame.contentWindow || !e.data) return;
+      options.onFrameMessage?.(e);
       if (e.data.sullaPreviewLink != null) {
         const href = e.data.sullaPreviewLink;
         toast(href === '#' || !href ? 'Link intercepted: href="#" goes nowhere' : 'Link intercepted: ' + href + ' is not a file in this folder');
@@ -2235,6 +2244,12 @@
       },
       setSavedSource(value) { savedSource = String(value ?? ''); render(); },
       setPreviewUrl(value) { options.previewUrl = String(value ?? ''); render(); },
+      setSandboxFlags(value, shouldRender = true) {
+        const next = typeof value === 'string' && value.trim() ? value : undefined;
+        if (next === options.sandboxFlags) return;
+        options.sandboxFlags = next;
+        if (shouldRender) render();
+      },
       setSaveState(value) {
         const save = $('save');
         save.classList.toggle('dirty', value !== 'saved');
