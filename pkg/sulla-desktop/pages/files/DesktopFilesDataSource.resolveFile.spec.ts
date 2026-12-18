@@ -73,4 +73,50 @@ describe('DesktopFilesDataSource.resolveFile', () => {
 
     expect(await source.resolveFile({ fileId: 'd1', path: 'Notes/gone.md' }, [])).toBeNull();
   });
+
+  // Story: Resolving a relative HTML link by path is stateless, passes children:true, follows pagination, and returns immediately on first match without mutating folder state
+  // Asked: 2026-12-18 · Source: FAST-DOCUMENT-NAVIGATION-BRIEF.md / ACCEPTANCE-fast-document-navigation.md (N1, N2)
+  // Catches: resolveFile mutating File Manager folder state via loadFolder() or over-fetching pages after finding the target file
+  it('pages parent folder statelessly with children:true and stops immediately on first non-deleted exact match', async() => {
+    const calls: Array<{ path: string; children?: boolean; cursor?: string; collectionId?: string }> = [];
+    const pagedIpc = {
+      invoke: vi.fn((channel: string, input?: any) => {
+        if (channel === 'sulla-files:list-page') {
+          calls.push({ path: input.path, children: input.children, cursor: input.cursor, collectionId: input.collectionId });
+          if (!input.cursor) {
+            return Promise.resolve({
+              files:      [file('del-1', 'Docs/target.html', { deleted_at: '2026-12-18T00:00:00Z' }), file('other', 'Docs/other.html')],
+              nextCursor: 'cursor-2',
+              hasMore:    true,
+            });
+          }
+          if (input.cursor === 'cursor-2') {
+            return Promise.resolve({
+              files:      [file('live-2', 'Docs/target.html')],
+              nextCursor: 'cursor-3',
+              hasMore:    true,
+            });
+          }
+          return Promise.resolve({ files: [file('page-3', 'Docs/extra.html')], nextCursor: null, hasMore: false });
+        }
+        return Promise.resolve(undefined);
+      }),
+      on:             () => undefined,
+      removeListener: () => undefined,
+      send:           () => undefined,
+    };
+
+    const source = new DesktopFilesDataSource(pagedIpc as never);
+    source.selectCollection('col-1');
+    const loadFolderSpy = vi.spyOn(source as any, 'loadFolder');
+
+    const resolved = await source.resolveFile({ path: 'Docs/target.html' });
+
+    expect(loadFolderSpy).not.toHaveBeenCalled();
+    expect(resolved?.id).toBe('live-2');
+    expect(calls).toEqual([
+      { path: 'Docs', children: true, cursor: undefined, collectionId: 'col-1' },
+      { path: 'Docs', children: true, cursor: 'cursor-2', collectionId: 'col-1' },
+    ]);
+  });
 });

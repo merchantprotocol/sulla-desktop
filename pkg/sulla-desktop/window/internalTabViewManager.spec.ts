@@ -1289,4 +1289,53 @@ describe('InternalTabViewManager · Start-Page Pills routing, B4 fresh reload & 
     navHandler(hostToEmptyPreviewHost);
     expect(hostToEmptyPreviewHost.preventDefault).toHaveBeenCalledOnce();
   });
+
+  // Story: Triggering Tab Reload or Cmd+R on a Paper tab pushes an in-place reload-document nonce for live views and recovers crashed or destroyed Paper views cleanly
+  // Asked: 2026-12-18 · Source: FAST-DOCUMENT-NAVIGATION-BRIEF.md / ACCEPTANCE-fast-document-navigation.md (N12)
+  // Catches: Cmd+R or reload() failing to reload a live Paper tab via reloadNonce or failing to revive a crashed/destroyed Paper WebContentsView
+  it('reloads live Paper tabs via reload-document nonce and revives crashed or destroyed Paper views on reload/Cmd+R', () => {
+    const owner = ownerWindow(912);
+    const instance = manager() as any;
+    const bounds = { x: 0, y: 0, width: 900, height: 640 };
+
+    instance.markChromeReady(owner);
+    instance.activate(owner, 'paper-reload', 'main', bounds, {
+      id:           'paper-reload',
+      mode:         'paper',
+      documentFile: { fileId: 'file-r1', path: 'Reports/kpi.html', collectionId: 'col-1', reloadNonce: 1 },
+    });
+
+    const tab = instance.tabs.get('paper-reload');
+    const firstView = tab.view;
+    firstView.webContents.send.mockClear();
+
+    // 1. Live Paper tab: Cmd+R (reloadVisibleTab) bumps reloadNonce and pushes internal-tab-view:reload-document without reloading whole WebContents.
+    expect(instance.reloadVisibleTab(owner)).toBe(true);
+    expect(firstView.webContents.send).toHaveBeenCalledWith('internal-tab-view:reload-document', 'paper-reload', {
+      fileId:       'file-r1',
+      path:         'Reports/kpi.html',
+      collectionId: 'col-1',
+      reloadNonce:  2,
+    });
+    expect(firstView.webContents.reload).not.toHaveBeenCalled();
+
+    // 2. Crashed Paper tab: Cmd+R (reloadVisibleTab) recovers the crashed view with a fresh WebContentsView and attaches it.
+    tab.crashed = true;
+    tab.visible = false;
+    owner.contentView.addChildView.mockClear();
+    expect(instance.reloadVisibleTab(owner)).toBe(true);
+    expect(tab.crashed).toBe(false);
+    expect(tab.view).not.toBe(firstView);
+    expect(owner.contentView.addChildView).toHaveBeenCalledWith(tab.view);
+    expect(tab.descriptor.documentFile.reloadNonce).toBe(3);
+
+    // 3. Destroyed Paper view while still visible: reloadVisibleTab and reloadDocument both recover cleanly.
+    const secondView = tab.view;
+    secondView.webContents.isDestroyed = () => true;
+    owner.contentView.addChildView.mockClear();
+    expect(instance.reloadVisibleTab(owner)).toBe(true);
+    expect(tab.view).not.toBe(secondView);
+    expect(owner.contentView.addChildView).toHaveBeenCalledWith(tab.view);
+    expect(tab.descriptor.documentFile.reloadNonce).toBe(4);
+  });
 });

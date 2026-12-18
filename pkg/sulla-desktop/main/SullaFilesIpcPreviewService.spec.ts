@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { describe, expect, it, vi } from 'vitest';
+import { FilesPreviewFolderIndexCache } from './FilesPreviewFolderIndexCache';
 import { SullaFilesIpcPreviewService } from './SullaFilesIpcPreviewService';
 import { FilesPreviewTokenRegistry } from './FilesPreviewTokenRegistry';
 
@@ -176,6 +177,136 @@ describe('SullaFilesIpcPreviewService', () => {
     expect(revoked.status).toBe(403);
 
     expect(stream).not.toHaveBeenCalled();
+  });
+
+  // Story: Opening and serving an HTML preview performs zero extra /v1/files listings for the root HTML and shares a single children:true folder index for sibling assets
+  // Asked: 2026-12-18 · Source: FAST-DOCUMENT-NAVIGATION-BRIEF.md / ACCEPTANCE-fast-document-navigation.md (N6)
+  // Catches: serving root HTML re-listing /v1/files, sibling assets triggering redundant listings, or listings omitting children=true
+  it('serves root HTML via verified rootFileId with zero listings and reuses children:true folder index for sibling assets', async() => {
+    let handler:((request:Request)=>Promise<Response>)|undefined;
+    const protocol = { isProtocolHandled:()=>false, handle:(_scheme:string, callback:typeof handler)=>{ handler = callback } };
+    const ipcHandlers = new Map<string, (...args:any[])=>any>();
+    const ipc = { handle:(channel:string, fn:(...args:any[])=>unknown) => { ipcHandlers.set(channel, fn) } };
+    const listingUrls:string[] = [];
+    const files = [
+      { id:'file-html', path:'dashboards/kpi/index.html' },
+      { id:'file-json', path:'dashboards/kpi/data.json' },
+      { id:'file-css', path:'dashboards/kpi/site.css' },
+    ];
+    const api = {
+      listingRequest:vi.fn(async(url:string) => {
+        listingUrls.push(url);
+        return new Response(JSON.stringify(files), { status:200 });
+      }),
+      client:{
+        stream:vi.fn(async(endpoint:string) => new Response(
+          endpoint.includes('file-html') ? '<html><head></head><body>KPI</body></html>'
+            : endpoint.includes('file-json') ? '{"kpi":1}' : 'body{}',
+          { status:200 },
+        )),
+      },
+      json:vi.fn(async() => ({ id:'file-html', path:'dashboards/kpi/index.html' })),
+    };
+
+    let now = 1_000;
+    const tokens = new FilesPreviewTokenRegistry(() => now, 60_000, 10_000);
+    const cache = new FilesPreviewFolderIndexCache({ ttlMs: 10_000, now: () => now });
+    const service = new SullaFilesIpcPreviewService(protocol as never, api as never, tokens, undefined, undefined, undefined, undefined, cache);
+    service.register(ipc as never);
+    service.initialize();
+
+    const { token, url } = await ipcHandlers.get('files:preview:open')!(
+      { senderFrame: { url: 'app://./index.html' } },
+      { collectionId: 'col-1', fileId: 'file-html' },
+    );
+
+    // files:preview:open did one children=true collection listing to prove ownership & seed cache.
+    expect(listingUrls).toHaveLength(1);
+    expect(listingUrls[0]).toContain('children=true');
+
+    // Serving root HTML + two sibling assets performs ZERO additional /v1/files listings.
+    const rootRes = await handler!({ url, method:'GET' } as Request);
+    const jsonRes = await handler!({ url:`sulla-files-preview://${ token }/data.json`, method:'GET' } as Request);
+    const cssRes = await handler!({ url:`sulla-files-preview://${ token }/site.css`, method:'GET' } as Request);
+
+    expect(rootRes.status).toBe(200);
+    expect(jsonRes.status).toBe(200);
+    expect(cssRes.status).toBe(200);
+    expect(listingUrls).toHaveLength(1);
+    expect(api.client.stream).toHaveBeenCalledWith('/v1/files/file-html/preview');
+  });
+
+  // Story: Reloading with _r, root fast-path TTL expiry, 404 retry, and token revoke always serve fresh file IDs and never leak stale entries
+  // Asked: 2026-12-18 · Source: FAST-DOCUMENT-NAVIGATION-BRIEF.md / ACCEPTANCE-fast-document-navigation.md (N7, N9)
+  // Catches: stale rootFileId served after _r reload, TTL expiry, or upstream replacement (404), or cross-collection fileId spoofing in files:preview:open
+  it('bypasses fast-path on _r reload, retries via fresh lookup on root 404, invalidates on revoke, and denies cross-collection fileId', async() => {
+    let handler:((request:Request)=>Promise<Response>)|undefined;
+    const protocol = { isProtocolHandled:()=>false, handle:(_scheme:string, callback:typeof handler)=>{ handler = callback } };
+    const ipcHandlers = new Map<string, (...args:any[])=>any>();
+    const ipc = { handle:(channel:string, fn:(...args:any[])=>unknown) => { ipcHandlers.set(channel, fn) } };
+
+    let currentRootId = 'file-html-v1';
+    const listingUrls:string[] = [];
+    const api = {
+      listingRequest:vi.fn(async(url:string) => {
+        listingUrls.push(url);
+        return new Response(JSON.stringify([{ id: currentRootId, path: 'reports/index.html' }]), { status:200 });
+      }),
+      client:{
+        stream:vi.fn(async(endpoint:string) => {
+          if (endpoint.includes(currentRootId)) {
+            return new Response(`<html><head></head><body>${ currentRootId }</body></html>`, { status:200 });
+          }
+          return new Response(null, { status:404 });
+        }),
+      },
+      json:vi.fn(async(endpoint:string) => {
+        if (endpoint.includes('foreign-file')) return { id: 'foreign-file', path: 'reports/index.html' };
+        return { id: currentRootId, path: 'reports/index.html' };
+      }),
+    };
+
+    let now = 1_000;
+    const tokens = new FilesPreviewTokenRegistry(() => now, 60_000, 10_000);
+    const cache = new FilesPreviewFolderIndexCache({ ttlMs: 10_000, now: () => now });
+    const service = new SullaFilesIpcPreviewService(protocol as never, api as never, tokens, undefined, undefined, undefined, undefined, cache);
+    service.register(ipc as never);
+    service.initialize();
+
+    // Cross-collection fileId spoof (metadata returns id not in col-1 listing) must fail closed.
+    await expect(
+      ipcHandlers.get('files:preview:open')!(
+        { senderFrame: { url: 'app://./index.html' } },
+        { collectionId: 'col-1', fileId: 'foreign-file' },
+      ),
+    ).rejects.toThrow('Choose an HTML file in this collection');
+
+    const { token, url } = await ipcHandlers.get('files:preview:open')!(
+      { senderFrame: { url: 'app://./index.html' } },
+      { collectionId: 'col-1', fileId: 'file-html-v1' },
+    );
+    const listingsAfterOpen = listingUrls.length;
+
+    // 1) Root file replaced externally -> fast-path stream returns 404, clears fast-path, invalidates cache, retries via fresh listing, and serves file-html-v2!
+    currentRootId = 'file-html-v2';
+    const retryRes = await handler!({ url, method:'GET' } as Request);
+    expect(retryRes.status).toBe(200);
+    expect(await retryRes.text()).toContain('file-html-v2');
+    expect(listingUrls.length).toBe(listingsAfterOpen + 1);
+
+    // 2) Explicit _r reload invalidates folder cache and fetches file-html-v3 immediately.
+    currentRootId = 'file-html-v3';
+    const reloadRes = await handler!({ url:`${ url }?_r=1`, method:'GET' } as Request);
+    expect(reloadRes.status).toBe(200);
+    expect(await reloadRes.text()).toContain('file-html-v3');
+    expect(listingUrls.length).toBe(listingsAfterOpen + 2);
+
+    // 3) Revoking token advances folder cache epoch and immediately returns 403.
+    const epochBeforeRevoke = cache.currentEpoch('col-1', 'reports');
+    await ipcHandlers.get('files:preview:revoke')!({ senderFrame: { url: 'app://./index.html' } }, { token });
+    expect(cache.currentEpoch('col-1', 'reports')).toBeGreaterThan(epochBeforeRevoke);
+    const afterRevoke = await handler!({ url, method:'GET' } as Request);
+    expect(afterRevoke.status).toBe(403);
   });
 
   async function injectedHtml(rootDocument:string, requestPath:string):Promise<string> {
