@@ -190,8 +190,10 @@ it('registers an empty file once without issuing empty append batches', async() 
   expect(repo.cursor?.byte_offset).toBe(0);
 });
 
-// risk: storage exhaustion — a JSONL line spanning file-reader chunks is capped before it reaches storage.
-it('truncates large tool output while continuing to ingest the following line', async() => {
+// Story: With training logs off, full conversation content (including large tool output) is preserved in Postgres while media is omitted
+// Asked: 2026-12-15 · Source: TRAINING-LOGS-BRIEF.md · ACCEPTANCE-training-logs.md L2, L3 (#3985)
+// Catches: legacy import truncating plain text or losing line-offset alignment across file-reader chunks
+it('preserves large tool output spanning file-reader chunks while continuing to ingest the following line', async() => {
   const { logFile, repo, ingestor } = await fixture();
   const largeContent = 'x'.repeat(70 * 1024);
   const largeLine = JSON.stringify({ type: 'message', content: largeContent });
@@ -200,9 +202,9 @@ it('truncates large tool output while continuing to ingest the following line', 
 
   await ingestor.drainThread('thread-1', logFile);
   expect(repo.rows).toHaveLength(2);
-  expect((repo.rows[0].raw_event as { content: string }).content).toBe(`[tool output truncated; original_byte_size=${ Buffer.byteLength(largeContent) }]`);
+  expect((repo.rows[0].raw_event as { content: string }).content).toBe(largeContent);
   expect(repo.rows[0].raw_line).toBeNull();
-  expect(repo.rows[0].raw_event_error).toBe('payload_truncated');
+  expect(repo.rows[0].raw_event_error).toBeNull();
   expect(repo.rows[1].source_offset).toBe(Buffer.byteLength(`${ largeLine }\n`, 'utf8'));
 });
 
@@ -217,7 +219,7 @@ it('replaces base64 image payloads with a bounded size marker', async() => {
   const storedEvent = repo.rows[0].raw_event as { content: string };
   expect(storedEvent.content).toBe(`[image omitted; original_byte_size=${ 60 * 1024 }]`);
   expect(Buffer.byteLength(JSON.stringify(storedEvent))).toBeLessThanOrEqual(32 * 1024);
-  expect(repo.rows[0].raw_event_error).toBe('payload_truncated');
+  expect(repo.rows[0].raw_event_error).toBe('media_omitted');
 });
 
 // risk: storage exhaustion — non-image base64 media data URIs must not bypass the payload cap.
@@ -230,7 +232,7 @@ it('replaces audio data URI payloads with a bounded size marker', async() => {
 
   const storedEvent = repo.rows[0].raw_event as { content: string };
   expect(storedEvent.content).toBe('[media omitted; original_byte_size=61440]');
-  expect(repo.rows[0].raw_event_error).toBe('payload_truncated');
+  expect(repo.rows[0].raw_event_error).toBe('media_omitted');
 });
 
 // risk: storage exhaustion — a long high-entropy base64 token is capped while plain text stays on the text path.
@@ -245,19 +247,22 @@ it('replaces long unbroken base64 payloads with a bounded size marker', async() 
 
   const storedEvent = repo.rows[0].raw_event as { content: string };
   expect(storedEvent.content).toBe(`[base64 payload omitted; original_byte_size=${ Buffer.byteLength(encoded) }]`);
-  expect(repo.rows[0].raw_event_error).toBe('payload_truncated');
+  expect(repo.rows[0].raw_event_error).toBe('media_omitted');
 });
 
-// risk: storage exhaustion — oversized denormalized metadata must not bypass the per-line storage cap.
+// Story: Denormalized metadata columns stay bounded while full plain-text event content is preserved in Postgres
+// Asked: 2026-12-15 · Source: TRAINING-LOGS-BRIEF.md · ACCEPTANCE-training-logs.md L2, L3 (#3985)
+// Catches: oversized event strings overflowing indexed metadata columns or being truncated in raw_event
 it('bounds transcript metadata columns derived from oversized event strings', async() => {
   const { logFile, repo, ingestor } = await fixture();
-  await writeFile(logFile, `${ JSON.stringify({ type: 'llm_call', model: 'm', provider: 'p'.repeat(70 * 1024) }) }\n`, 'utf8');
+  const oversizedProvider = 'p'.repeat(70 * 1024);
+  await writeFile(logFile, `${ JSON.stringify({ type: 'llm_call', model: 'm', provider: oversizedProvider }) }\n`, 'utf8');
 
   await ingestor.drainThread('thread-1', logFile);
 
   expect(repo.rows[0].provider).toBeNull();
-  expect((repo.rows[0].raw_event as { provider: string }).provider).toMatch(/^\[tool output truncated; original_byte_size=/);
-  expect(Buffer.byteLength(JSON.stringify(repo.rows[0].raw_event))).toBeLessThanOrEqual(32 * 1024);
+  expect((repo.rows[0].raw_event as { provider: string }).provider).toBe(oversizedProvider);
+  expect(repo.rows[0].raw_event_error).toBeNull();
 });
 
 // risk: data loss — a partial final append must remain unconsumed until its newline arrives.
