@@ -222,4 +222,28 @@ describe('MemoryBudgetPacker', () => {
     expect(lines[0]).toContain('cap=40000');
     expect(lines[0]).not.toContain(privateText);
   });
+
+  // Story: Budget telemetry records file_memory_index size without leaking content and without charging it against the 40,000-char brain-memory budget
+  // Asked: 2026-12-17 · Source: Epic A Feature Brief & ACCEPTANCE.md (AC5)
+  // Catches: file_memory_index content leaking into budget logs or inflating total= past the 40,000-char brain cap
+  it('logs file_memory_index length separately without leaking its text or inflating brain total', () => {
+    const lines: string[] = [];
+    const log = new MemoryBudgetLog((line) => lines.push(line));
+    const brain = 'b'.repeat(MEMORY_CHAR_BUDGET - (measureInjectedMemoryBlocks('x') - 1));
+    const indexPayload = 'Source: /mnt/sulla-files/Memory/MEMORY.md\n- [Memory/sulla/secret.md](Memory/sulla/secret.md) — SECRET_INDEX_LINE';
+
+    log.write({
+      threadId: 'thread-budget-index',
+      brain,
+      teamDirectory: '',
+      installedSkills: '',
+      subagentDirectory: '',
+      fileMemoryIndex: indexPayload,
+    });
+
+    expect(measureInjectedMemoryBlocks(brain)).toBe(MEMORY_CHAR_BUDGET);
+    expect(lines[0]).toContain(`total=${ MEMORY_CHAR_BUDGET }`);
+    expect(lines[0]).toContain(`file_memory_index=${ indexPayload.length }`);
+    expect(lines[0]).not.toContain('SECRET_INDEX_LINE');
+  });
 });
