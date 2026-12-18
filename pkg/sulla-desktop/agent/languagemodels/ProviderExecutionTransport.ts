@@ -8,12 +8,6 @@ import * as childProcess from 'node:child_process';
 import * as path from 'node:path';
 
 import { buildRemoteKillCommand } from './claudeLaunchCommand';
-import {
-  createGuestRuntimeDirectory,
-  GUEST_PROVIDER_FILES_ROOT,
-  removeGuestPathAtomic,
-  writeGuestFileAtomic,
-} from '../services/GuestRuntimeTransport';
 
 import paths from '@pkg/utils/paths';
 
@@ -144,36 +138,75 @@ export interface ProviderExecutionTransport {
   readonly files: ProviderFileTransport;
 }
 
-function assertInside(root: string, candidate: string): void {
-  const relative = path.relative(path.resolve(root), path.resolve(candidate));
-  if (path.isAbsolute(relative) || relative.split(path.sep).includes('..')) {
-    throw new Error(`Provider file escaped its bounded workspace: ${ candidate }`);
+export interface GuestRuntimeFilePort {
+  createProviderFileDirectory(prefix: string): Promise<string>;
+  writeFileAtomic(target: string, data: string | Buffer, mode: number): Promise<void>;
+  removePathAtomic(target: string): Promise<void>;
+}
+
+/**
+ * Performs guest runtime file operations through GuestRuntimeTransport, loaded on first use.
+ * The transport pulls in Electron-host runtime state modules, so a static import would drag
+ * them into every graph that loads ProviderExecutionTransport, including the sulla-tools
+ * container image.
+ */
+export class LazyGuestRuntimeFilePort implements GuestRuntimeFilePort {
+  async createProviderFileDirectory(prefix: string): Promise<string> {
+    const { createGuestRuntimeDirectory, GUEST_PROVIDER_FILES_ROOT } = await import('../services/GuestRuntimeTransport');
+
+    return createGuestRuntimeDirectory(GUEST_PROVIDER_FILES_ROOT, prefix);
+  }
+
+  async writeFileAtomic(target: string, data: string | Buffer, mode = 0o600): Promise<void> {
+    const { writeGuestFileAtomic } = await import('../services/GuestRuntimeTransport');
+
+    return writeGuestFileAtomic(target, data, mode);
+  }
+
+  async removePathAtomic(target: string): Promise<void> {
+    const { removeGuestPathAtomic } = await import('../services/GuestRuntimeTransport');
+
+    return removeGuestPathAtomic(target);
   }
 }
 
-class GuestProviderFileTransport implements ProviderFileTransport {
+export class GuestProviderFileTransport implements ProviderFileTransport {
+  constructor(
+    private readonly guestFiles: GuestRuntimeFilePort = new LazyGuestRuntimeFilePort(),
+  ) {}
+
   async write(request: ProviderFileRequest): Promise<ProviderFileRef> {
-    const dir = await createGuestRuntimeDirectory(GUEST_PROVIDER_FILES_ROOT, 'file-');
+    const dir = await this.guestFiles.createProviderFileDirectory('file-');
     const safeName = request.suggestedName.replace(/[^a-zA-Z0-9_.-]/g, '-');
     const target = path.posix.join(dir, safeName || 'provider-file');
-    assertInside(dir, target);
-    await writeGuestFileAtomic(target, request.data, request.mode ?? 0o600);
+    this.assertInside(dir, target);
+    await this.guestFiles.writeFileAtomic(target, request.data, request.mode ?? 0o600);
     let disposed = false;
 
     return {
       path: target,
-      dispose() {
+      dispose: () => {
         if (disposed) return;
         disposed = true;
-        removeGuestPathAtomic(dir).catch(() => { /* already removed */ });
+        this.guestFiles.removePathAtomic(dir).catch(() => { /* already removed */ });
       },
     };
   }
+
+  private assertInside(root: string, candidate: string): void {
+    const relative = path.relative(path.resolve(root), path.resolve(candidate));
+    if (path.isAbsolute(relative) || relative.split(path.sep).includes('..')) {
+      throw new Error(`Provider file escaped its bounded workspace: ${ candidate }`);
+    }
+  }
 }
 
-class GuestProviderExecutionTransport implements ProviderExecutionTransport {
+export class GuestProviderExecutionTransport implements ProviderExecutionTransport {
   readonly runtime = 'guest' as const;
-  readonly files = new GuestProviderFileTransport();
+
+  constructor(
+    readonly files: ProviderFileTransport = new GuestProviderFileTransport(),
+  ) {}
 
   context(input: Parameters<ProviderExecutionTransport['context']>[0]): ProviderTransportContext {
     return {
