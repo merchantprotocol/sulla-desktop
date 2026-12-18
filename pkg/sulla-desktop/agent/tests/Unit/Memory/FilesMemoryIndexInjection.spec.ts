@@ -357,4 +357,110 @@ describe('Files-backed Memory/MEMORY.md auto-injection, prompt-cache stability, 
     expect(synthetic[0].content).not.toContain('file_memory_index');
     expect(synthetic[0].content).not.toContain('Private note');
   });
+
+  // Story: SubconsciousMiddleware forwards trimmed FilesCallerContext (with conversationId/resolveAgentIdentity fallbacks) and meta.options.abort as signal
+  // Asked: 2026-12-17 · Source: Epic A live-build fix & ACCEPTANCE.md (AC4/AC6)
+  // Catches: untrimmed/missing caller context fields, broken fallbacks, or dropped abort signal when calling FilesMemoryIndexService
+  it('forwards trimmed FilesCallerContext with fallbacks and meta.options.abort signal from SubconsciousMiddleware to filesMemoryIndex.readIndex', async () => {
+    const emptyRecall = {
+      retrieve: async (_q: string, renderedBudget: number) => ({
+        status: 'ready', memoryEvidence: [], conversationEvidence: [],
+        rendered: '', renderedCharacters: 0, renderedBudget, windowedDomains: [],
+      }) as any,
+    };
+
+    // 1. Explicit trimmed fields + AbortController in meta.options.abort.
+    const abortController = new AbortController();
+    const readIndexPrimary = vi.fn(async () => null);
+    const primaryState = makeChatState({
+      threadId: '  thread-trimmed  ',
+      conversationId: 'conv-ignored',
+      agentId: '  agent-explicit  ',
+      wsChannel: 'channel-ignored',
+      jobId: '  job-99  ',
+      options: { abort: abortController },
+    });
+
+    await subconscious.runSubconsciousMiddleware(primaryState, {
+      includeObservations: true,
+      multiDomainMemoryRecall: emptyRecall,
+      filesMemoryIndex: { readIndex: readIndexPrimary },
+    });
+
+    expect(readIndexPrimary).toHaveBeenCalledTimes(1);
+    expect(readIndexPrimary).toHaveBeenCalledWith({
+      callerContext: {
+        thread_id: 'thread-trimmed',
+        agent_id: 'agent-explicit',
+        job_id: 'job-99',
+      },
+      signal: abortController.signal,
+    });
+
+    // 2. Fallbacks: blank threadId -> conversationId, missing agentId -> resolveAgentIdentity(wsChannel), blank jobId omitted, direct AbortSignal.
+    const directAbort = new AbortController();
+    const readIndexFallback = vi.fn(async () => null);
+    const fallbackState = makeChatState({
+      threadId: '   ',
+      conversationId: '  conv-fallback  ',
+      agentId: undefined,
+      wsChannel: 'heartbeat',
+      jobId: '   ',
+      options: { abort: directAbort.signal },
+    });
+
+    await subconscious.runSubconsciousMiddleware(fallbackState, {
+      includeObservations: true,
+      multiDomainMemoryRecall: emptyRecall,
+      filesMemoryIndex: { readIndex: readIndexFallback },
+    });
+
+    expect(readIndexFallback).toHaveBeenCalledTimes(1);
+    expect(readIndexFallback).toHaveBeenCalledWith({
+      callerContext: {
+        thread_id: 'conv-fallback',
+        agent_id: 'heartbeat',
+      },
+      signal: directAbort.signal,
+    });
+  });
+
+  // Story: SubconsciousMiddleware skips filesMemoryIndex.readIndex() entirely on remote support sessions
+  // Asked: 2026-12-17 · Source: Epic A live-build fix & ACCEPTANCE.md (AC6)
+  // Catches: unnecessary Sulla Files reads or stale fileMemoryIndexContext during remote support sessions
+  it('skips filesMemoryIndex.readIndex() and clears stale fileMemoryIndexContext on remote support sessions', async () => {
+    const emptyRecall = {
+      retrieve: async (_q: string, renderedBudget: number) => ({
+        status: 'ready', memoryEvidence: [], conversationEvidence: [],
+        rendered: '', renderedCharacters: 0, renderedBudget, windowedDomains: [],
+      }) as any,
+    };
+
+    const readIndexSupport = vi.fn(async () => 'SHOULD_NOT_BE_READ');
+    const supportState = makeChatState({
+      supportSessionId: 'support-session-456',
+      fileMemoryIndexContext: 'STALE_PRIVATE_INDEX',
+    });
+
+    await subconscious.runSubconsciousMiddleware(supportState, {
+      includeObservations: true,
+      multiDomainMemoryRecall: emptyRecall,
+      filesMemoryIndex: { readIndex: readIndexSupport },
+    });
+
+    expect(readIndexSupport).not.toHaveBeenCalled();
+    expect((supportState.metadata as any).fileMemoryIndexContext).toBe('');
+
+    // Whitespace-only supportSessionId is not an active support session and still performs the read.
+    const readIndexBlankSupport = vi.fn(async () => `${ FilesMemoryIndexService.SOURCE_HEADER }\n- [Memory/sulla/ok.md](Memory/sulla/ok.md) — Active`);
+    const normalState = makeChatState({ supportSessionId: '   ' });
+    await subconscious.runSubconsciousMiddleware(normalState, {
+      includeObservations: true,
+      multiDomainMemoryRecall: emptyRecall,
+      filesMemoryIndex: { readIndex: readIndexBlankSupport },
+    });
+
+    expect(readIndexBlankSupport).toHaveBeenCalledTimes(1);
+    expect((normalState.metadata as any).fileMemoryIndexContext).toContain('Active');
+  });
 });
