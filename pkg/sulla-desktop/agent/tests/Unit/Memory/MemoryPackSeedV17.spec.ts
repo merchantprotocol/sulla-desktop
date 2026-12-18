@@ -15,6 +15,7 @@ import {
   MEMORY_SEED_WORKER,
   MemoryPackLoader,
   MemoryPackParser,
+  type MemoryPackFile,
 } from '@pkg/agent/memory/MemoryPackLoader';
 import { MultiDomainObservationValidator } from '@pkg/agent/memory/MultiDomainObservationValidator';
 import { resolveMemorySeedDir } from '@pkg/agent/utils/sullaPaths';
@@ -29,6 +30,7 @@ vi.mock('@pkg/agent/database/PostgresClient', () => ({
 
 const ALLOWED_SUBJECT_H2 = new Set(['overview', 'facts', 'rules']);
 const PERSONAL_HOME_PATH_RE = /(?:^|[\s"'`])(?:\/(?:Users|home)\/[A-Za-z0-9._-]+\/|[A-Za-z]:\\Users\\[^\\\s]+\\)/m;
+const HOST_MIRROR_CLAIM_RE = /~\/sulla\/files\/Memory|host-mirror|host-sync/i;
 const SECRET_PATTERNS: [RegExp, string][] = [
   [/-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/, 'private key'],
   [/\b(?:sk|ghp|github_pat)_[A-Za-z0-9_-]{20,}\b/, 'API token'],
@@ -36,28 +38,78 @@ const SECRET_PATTERNS: [RegExp, string][] = [
   [/(?:password|api[_-]?key|secret|token)\s*[:=]\s*["']?[^\s"'<>]{8,}/i, 'embedded credential'],
 ];
 
-describe('core memory seed v16 pack contract and upgrade safety', () => {
+const V16_SULLA_FILES_MEMORY_SUBJECT = `---
+slug: sulla-files-memory
+name: Sulla Files Agent Memory
+kind: system
+parent: sulla-memory
+aliases: ["Memory/", "MEMORY.md", "/mnt/sulla-files/Memory", "file memory", "agent memory files", "self-managed memory"]
+---
+
+## Overview
+Sulla Files Agent Memory is the durable markdown document layer under \`/mnt/sulla-files/Memory/\`, complementing the automatic eight-domain PostgreSQL observation store. It holds agent-maintained structured reference documents, runbooks, ledgers, environment maps, and multi-section notes that survive container and VM restarts. Its canonical root pointer index is \`/mnt/sulla-files/Memory/MEMORY.md\`, with provisioned subfolders \`Memory/sulla/\`, \`Memory/claude-code/\`, and \`Memory/codex/\` for full topic files. On normal chat turns, Sulla automatically injects \`Memory/MEMORY.md\` inside \`<file_memory_index>\` alongside \`<brain_memory>\` so agents see their index without an extra read.
+
+## Facts
+- Provisioned memory folders in Sulla Files are \`Memory/\`, \`Memory/sulla/\`, \`Memory/claude-code/\`, and \`Memory/codex/\`.
+- The canonical root pointer index is \`/mnt/sulla-files/Memory/MEMORY.md\` (host-mirrored at \`~/sulla/files/Memory/MEMORY.md\`).
+- Agent writes under \`Memory/\` publish immediately with no Decide approval step unless per-file \`require_approval = true\` is explicitly set; every write is versioned and audited by the Files service.
+- Files under \`Memory/\` survive agent container and VM restarts, unlike container working directories and \`/tmp\`.
+- On normal chat turns (skipped in workflow runs), Sulla reads the host-mirrored \`~/sulla/files/Memory/MEMORY.md\` and injects it inside \`<file_memory_index>\` alongside \`<brain_memory>\`.
+- \`<file_memory_index>\` is capped at 200 lines and 8,192 bytes (8 KB) UTF-8 total; content beyond either limit is truncated with a truncation notice.
+- If Files sync is offline or paused, \`<file_memory_index>\` degrades gracefully to the last host-synced copy of \`~/sulla/files/Memory/MEMORY.md\`.
+- The two memory layers have distinct roles: eight-domain PostgreSQL memory stores automatic atomic sentences (facts, rules, lessons, preferences with provenance), while Files \`Memory/\` stores agent-maintained structured docs, runbooks, ledgers, and multi-section notes indexed by \`Memory/MEMORY.md\`.
+
+## Rules
+- DO: Keep \`/mnt/sulla-files/Memory/MEMORY.md\` as a concise one-line-per-link pointer index only, staying well under 200 lines and 8,192 bytes UTF-8. Why: the index is auto-injected into chat context and truncated past those limits.
+- DO: Put full prose, procedures, ledgers, and multi-section notes in topic files under \`Memory/sulla/\` or the matching provider subfolder (\`Memory/claude-code/\`, \`Memory/codex/\`), then link them from \`Memory/MEMORY.md\`. Why: topic files keep the injected index small while keeping full detail one read away.
+- DO: Update existing memory files in place instead of creating \`-v2\`, \`-new\`, \`-copy\`, or \`-final\` copies. Why: Sulla Files already keeps full version history for every edit.
+- DO: Prune stale or broken links from \`Memory/MEMORY.md\` when a topic file is merged, renamed, or retired. Why: dead entries waste context budget and mislead future turns.
+- DO: Read \`/mnt/sulla-files/Memory/MEMORY.md\` directly in workflow runs or when verifying the latest edit during a turn. Why: auto-injection is skipped in workflow runs and reflects the host-synced copy from turn start.
+- DON'T: Store secrets, credentials, API keys, private tokens, or crypto-wallet data in \`Memory/\`. Why: \`Memory/\` is plain markdown in Sulla Files and \`MEMORY.md\` is injected into prompts.
+- DON'T: Dump ephemeral scratch, worker briefs, logs, build output, test data, or temporary task status into \`Memory/\`. Why: scratch belongs in the container working directory or \`/tmp\`, and task status belongs in \`Projects/<slug>/TASKS.md\`.
+- DON'T: Duplicate atomic human preferences or short one-sentence rules into prose files when eight-domain memory already records them automatically. Why: keeping atomic sentences in Postgres and structured docs in \`Memory/\` avoids drift between layers.
+`;
+
+const V16_MANAGE_FILE_MEMORIES_SKILL = `---
+slug: sulla-manage-file-memories
+label: Manage Files-backed agent memory
+trigger_when: When you need to read, create, update, organize, or prune durable agent memory documents in Sulla Files under Memory/ and keep Memory/MEMORY.md concise and indexed.
+trigger_actions: [read file memory, update MEMORY.md, create a memory note, organize agent memory files, prune stale memory links]
+trigger_phrases: [MEMORY.md, Memory/, file memory, agent memory files, self-managed memory, memory index, save a runbook in Memory]
+scope: [sulla-files-memory, sulla-memory, sulla-files]
+---
+
+**When:** Use this skill whenever you maintain durable structured agent notes, runbooks, ledgers, or multi-section reference documents in \`/mnt/sulla-files/Memory/\` or update the \`/mnt/sulla-files/Memory/MEMORY.md\` pointer index.
+
+**Do:**
+1. Check \`<file_memory_index>\` first on normal chat turns: if \`Memory/MEMORY.md\` exists, Sulla already auto-injected it alongside \`<brain_memory>\` (up to 200 lines and 8,192 bytes UTF-8 from the host-mirrored \`~/sulla/files/Memory/MEMORY.md\`, falling back to the last host-synced copy if sync is offline or paused). In workflow runs—where auto-injection is skipped—or after editing mid-turn, read \`/mnt/sulla-files/Memory/MEMORY.md\` directly.
+2. Search existing memory files before creating a new document so you update in place instead of duplicating:
+   \`sulla files/search '{"query":"<topic>","folder":"Memory"}'\`
+   \`sulla files/list '{"path":"Memory"}'\`
+`;
+
+describe('core memory seed v17 pack contract and v16 -> v17 upgrade safety', () => {
   beforeEach(() => {
     database.current = new FakeSeededDomainDatabase();
     vi.spyOn(console, 'log').mockImplementation(() => undefined);
   });
 
-  // Story: Fresh and upgraded installs ship core memory seed v16 with valid Files-backed agent memory subject and skill that fit recall limits without silently dropped lines
-  // Asked: 2026-12-17 · Source: Epic A Feature Brief & ACCEPTANCE.md (AC1)
-  // Catches: manifest not bumped to v16, missing sulla-files-memory/sulla-manage-file-memories, dropped non-standard H2s or wrapped bullets, personal paths/secrets, or entries exceeding 7,900 chars
-  it('validates the shipped v16 memory seed pack cleanly with zero dropped sections, wrapped bullets, personal paths, or over-limit entries', () => {
+  // Story: Fresh and upgraded installs ship core memory seed v17 with valid Files-backed agent memory subject and skill free of host-mirror/host-sync claims
+  // Asked: 2026-12-17 · Source: Epic A live-build fix & ACCEPTANCE.md (AC1)
+  // Catches: manifest not bumped to v17, stale host-mirror/host-sync/~/sulla/files/Memory claims, dropped non-standard H2s or wrapped bullets, personal paths/secrets, or entries exceeding 7,900 chars
+  it('validates the shipped v17 memory seed pack cleanly with zero host-mirror claims, dropped sections, wrapped bullets, personal paths, or over-limit entries', () => {
     const seedDir = resolveMemorySeedDir();
     const parser = new MemoryPackParser();
     const loader = new MemoryPackLoader(parser, new MemoryPackDomainEntryBuilder(), undefined, undefined, undefined, () => seedDir);
     const builder = new MemoryPackDomainEntryBuilder();
 
-    expect(MEMORY_SEED_VERSION).toBe(16);
+    expect(MEMORY_SEED_VERSION).toBe(17);
 
     const files = parser.readDirectory(seedDir);
     expect(loader.validate(files, MEMORY_SEED_WORKER)).toEqual([]);
 
     const pack = parser.parse(files, MEMORY_SEED_WORKER);
-    expect(pack.version).toBe(16);
+    expect(pack.version).toBe(17);
 
     const filesMemorySubject = pack.subjects.find(subject => subject.slug === 'sulla-files-memory');
     expect(filesMemorySubject).toBeDefined();
@@ -87,8 +139,9 @@ describe('core memory seed v16 pack contract and upgrade safety', () => {
       }
     }
 
-    // Verify zero personal absolute paths or secret patterns across every shipped seed file.
+    // Verify zero host-mirror/host-sync claims, zero personal absolute paths, and zero secret patterns across EVERY shipped seed file.
     for (const file of files) {
+      expect(HOST_MIRROR_CLAIM_RE.test(file.content), `${ file.name } still contains a host-mirror/host-sync/~/sulla/files/Memory claim`).toBe(false);
       expect(PERSONAL_HOME_PATH_RE.test(file.content), `${ file.name } contains a personal home path`).toBe(false);
       for (const [pattern, label] of SECRET_PATTERNS) {
         expect(pattern.test(file.content), `${ file.name } matches ${ label }`).toBe(false);
@@ -186,23 +239,49 @@ describe('core memory seed v16 pack contract and upgrade safety', () => {
     expect(readme).not.toContain('loads it into the legacy v7 `subject_memory` tables');
   });
 
-  // Story: Upgrading to core memory seed v16 is idempotent, adopts migrated v7:seed:* rows without duplication, and never overwrites writer-superseded or externally archived rows
-  // Asked: 2026-12-17 · Source: Epic A Feature Brief & ACCEPTANCE.md (AC3)
-  // Catches: duplicate observations on v7 upgrade, second-run churn, or clobbering user/writer edits and archives
-  it('is idempotent on repeated v16 seed runs, adopts v7:seed:* rows, and preserves writer-superseded and externally archived observations', async () => {
+  // Story: Upgrading an existing v16 install to v17 soft-archives old host-mirror bullets, supersedes sulla-manage-file-memories cleanly to rev 2, preserves adopted v7 rows and writer/user edits, and is idempotent on repeat runs
+  // Asked: 2026-12-17 · Source: Epic A live-build fix & ACCEPTANCE.md (AC3)
+  // Catches: stale v16 host-mirror bullets staying active, failed skill supersession, v7:seed:* duplication, overwritten writer revisions, or second-run write churn
+  it('upgrades a v16 installation cleanly to v17 (soft-archiving host-mirror bullets, superseding skill to rev 2, keeping v7/writer/user rows intact, and writing 0 on repeat)', async () => {
     const seedDir = resolveMemorySeedDir();
     const parser = new MemoryPackParser();
     const builder = new MemoryPackDomainEntryBuilder();
     const hasher = new MultiDomainObservationValidator();
-    const pack = parser.parse(parser.readDirectory(seedDir), MEMORY_SEED_WORKER);
-    const entries = builder.build(pack, { namespace: 'seed:', label: `core memory seed v${ pack.version }` });
+    const v17Files = parser.readDirectory(seedDir);
+    const v17Pack = parser.parse(v17Files, MEMORY_SEED_WORKER);
+    const v17Entries = builder.build(v17Pack, { namespace: 'seed:', label: `core memory seed v${ v17Pack.version }` });
 
-    // Pick three real shipped entries with legacyContent (subject bullets) to simulate an upgraded DB.
-    const bulletEntries = entries.filter(entry => typeof entry.legacyContent === 'string' && entry.legacyContent.length > 0);
-    expect(bulletEntries.length).toBeGreaterThanOrEqual(3);
-    const [adoptedEntry, supersededEntry, archivedEntry] = bulletEntries;
+    // Construct the real v16 pack by substituting the v16 manifest, sulla-files-memory subject, and sulla-manage-file-memories skill.
+    const v16Files: MemoryPackFile[] = v17Files.map(file => {
+      if (file.name === 'manifest.json') return { name: file.name, content: '{ "version": 16 }\n' };
+      if (file.name === 'subjects/sulla-files-memory.md') return { name: file.name, content: V16_SULLA_FILES_MEMORY_SUBJECT };
+      if (file.name === 'skills/sulla-manage-file-memories.md') return { name: file.name, content: V16_MANAGE_FILE_MEMORIES_SKILL };
+      return file;
+    });
+    const v16Pack = parser.parse(v16Files, MEMORY_SEED_WORKER);
+    const v16Entries = builder.build(v16Pack, { namespace: 'seed:', label: 'core memory seed v16' });
 
-    // 1. Pre-existing migrated v7:seed:* row matching legacyContent -> must be adopted with zero duplication.
+    // Identify the 3 v16 host-mirror Facts bullets whose keys disappear in v17, and the 1 rule whose Why: changed (same key).
+    const v17Keys = new Set(v17Entries.map(entry => entry.key));
+    const removedV16HostMirrorEntries = v16Entries.filter(
+      entry => entry.key.startsWith('seed:sulla-files-memory:') && !v17Keys.has(entry.key),
+    );
+    expect(removedV16HostMirrorEntries).toHaveLength(3);
+    expect(removedV16HostMirrorEntries.every(entry => HOST_MIRROR_CLAIM_RE.test(entry.content))).toBe(true);
+
+    const updatedRuleV16Entry = v16Entries.find(
+      entry => entry.key.startsWith('seed:sulla-files-memory:') && v17Keys.has(entry.key) && HOST_MIRROR_CLAIM_RE.test(entry.content),
+    );
+    expect(updatedRuleV16Entry).toBeDefined();
+
+    // Pick three unchanged non-sulla-files-memory bullet entries with legacyContent to verify v7 adoption, writer override, and user archive.
+    const stableBullets = v17Entries.filter(
+      entry => typeof entry.legacyContent === 'string' && entry.legacyContent.length > 0 && !entry.key.startsWith('seed:sulla-files-memory:'),
+    );
+    expect(stableBullets.length).toBeGreaterThanOrEqual(3);
+    const [adoptedEntry, supersededEntry, archivedEntry] = stableBullets;
+
+    // Pre-populate the database with the v7 adopted row, the writer-superseded row, and the user-archived row.
     database.current.observations.push({
       observation_id: '00000000-0000-4000-8000-000000000001',
       domain: adoptedEntry.domain,
@@ -221,7 +300,6 @@ describe('core memory seed v16 pack contract and upgrade safety', () => {
       is_current: true,
     });
 
-    // 2. Pre-existing seeded row superseded by a domain writer -> must be skipped and writer revision kept current.
     database.current.observations.push({
       observation_id: '00000000-0000-4000-8000-000000000002',
       domain: supersededEntry.domain,
@@ -252,7 +330,6 @@ describe('core memory seed v16 pack contract and upgrade safety', () => {
       },
     );
 
-    // 3. Pre-existing seeded row archived by a user -> must stay archived and never be reactivated or duplicated.
     database.current.observations.push({
       observation_id: '00000000-0000-4000-8000-000000000003',
       domain: archivedEntry.domain,
@@ -271,33 +348,78 @@ describe('core memory seed v16 pack contract and upgrade safety', () => {
       is_current: true,
     });
 
-    // Run v16 seeder first time.
+    // Install v16 first to represent an existing upgraded installation.
+    const repo = new SeededDomainObservationRepository(database.current as any);
+    await repo.sync({
+      namespace: 'seed:',
+      writtenBy: MEMORY_SEED_WORKER,
+      entries: v16Entries,
+      archiveReason: 'core memory seed v16 no longer contains this item',
+    });
+
+    // Now run the shipped v17 seeder.
     await initialize();
 
-    // Adopted v7 row was not duplicated or rewritten.
-    const adoptedMatches = database.current.revisions.filter(
-      row => row.source_thread_id.endsWith(adoptedEntry.key),
-    );
+    // 1. All 3 old v16 host-mirror bullets were soft-archived with archived_by = 'memory-seed' (never deleted).
+    for (const oldEntry of removedV16HostMirrorEntries) {
+      const rev = database.current.revisions.find(row => row.source_thread_id === `seeded:${ oldEntry.key }`);
+      expect(rev, `old v16 revision ${ oldEntry.key } must remain in history`).toBeDefined();
+      const obs = database.current.observations.find(row => row.observation_id === rev!.observation_id);
+      expect(obs?.status).toBe('archived');
+      expect(obs?.archived_by).toBe(MEMORY_SEED_WORKER);
+    }
+
+    // 2. Updated sulla-manage-file-memories skill was superseded cleanly to revision 2.
+    const skillRevs = database.current.revisions
+      .filter(row => row.source_thread_id === 'seeded:seed:skills/sulla-manage-file-memories')
+      .sort((a, b) => a.revision_number - b.revision_number);
+    expect(skillRevs).toHaveLength(2);
+    expect(skillRevs[0].revision_number).toBe(1);
+    expect(skillRevs[0].is_current).toBe(false);
+    expect(skillRevs[1].revision_number).toBe(2);
+    expect(skillRevs[1].is_current).toBe(true);
+    expect(skillRevs[1].content).toContain('Sulla Files service');
+    expect(HOST_MIRROR_CLAIM_RE.test(skillRevs[1].content)).toBe(false);
+    const skillObs = database.current.observations.find(obs => obs.observation_id === skillRevs[0].observation_id);
+    expect(skillObs?.status).toBe('active');
+    expect(skillObs?.current_revision_id).toBe(skillRevs[1].revision_id);
+
+    // 3. The sulla-files-memory rule whose Why: changed (same key) was superseded cleanly to revision 2.
+    const ruleRevs = database.current.revisions
+      .filter(row => row.source_thread_id === `seeded:${ updatedRuleV16Entry!.key }`)
+      .sort((a, b) => a.revision_number - b.revision_number);
+    expect(ruleRevs).toHaveLength(2);
+    expect(ruleRevs[0].is_current).toBe(false);
+    expect(ruleRevs[1].revision_number).toBe(2);
+    expect(ruleRevs[1].is_current).toBe(true);
+    expect(HOST_MIRROR_CLAIM_RE.test(ruleRevs[1].content)).toBe(false);
+
+    // 4. Zero active observations in the upgraded database retain any host-mirror/host-sync claim.
+    const activeCurrentContents = database.current.observations
+      .filter(obs => obs.status === 'active')
+      .map(obs => database.current.revisions.find(rev => rev.revision_id === obs.current_revision_id)?.content ?? '');
+    expect(activeCurrentContents.some(text => HOST_MIRROR_CLAIM_RE.test(text))).toBe(false);
+
+    // 5. Adopted v7:seed:* row was not duplicated or rewritten.
+    const adoptedMatches = database.current.revisions.filter(row => row.source_thread_id.endsWith(adoptedEntry.key));
     expect(adoptedMatches).toHaveLength(1);
     expect(adoptedMatches[0].revision_id).toBe('00000000-0000-4000-8000-000000000101');
 
-    // Writer-superseded observation kept its writer revision as current and gained no extra observation.
+    // 6. Writer-superseded observation kept its domain-writer revision as current.
     const supersededObs = database.current.observations.find(obs => obs.observation_id === '00000000-0000-4000-8000-000000000002');
     expect(supersededObs?.current_revision_id).toBe('00000000-0000-4000-8000-000000000202');
     expect(database.current.revisions.filter(row => row.source_thread_id === `seeded:${ supersededEntry.key }`)).toHaveLength(1);
 
-    // Externally archived observation stayed archived.
+    // 7. Externally archived observation stayed archived by 'user'.
     const archivedObs = database.current.observations.find(obs => obs.observation_id === '00000000-0000-4000-8000-000000000003');
     expect(archivedObs?.status).toBe('archived');
     expect(archivedObs?.archived_by).toBe('user');
     expect(database.current.revisions.filter(row => row.source_thread_id === `seeded:${ archivedEntry.key }`)).toHaveLength(1);
 
-    // New v16 entries landed cleanly.
-    expect(database.current.revisions.some(row => row.source_thread_id === 'seeded:seed:overview/sulla-files-memory')).toBe(true);
-    expect(database.current.revisions.some(row => row.source_thread_id === 'seeded:seed:skills/sulla-manage-file-memories')).toBe(true);
+    // 8. Never touched retired subject_memory tables.
     expect(database.current.statements.some(sql => /subject_memory/i.test(sql))).toBe(false);
 
-    // Run v16 seeder a second time -> strictly 0 writes and unchanged observation/revision counts.
+    // 9. Running v17 seeder a second time performs strictly 0 writes and leaves counts unchanged.
     const writesAfterFirst = database.current.writes.length;
     const obsAfterFirst = database.current.observations.length;
     const revAfterFirst = database.current.revisions.length;

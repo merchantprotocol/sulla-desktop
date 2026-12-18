@@ -10,7 +10,7 @@ scope: [sulla-files-memory, sulla-memory, sulla-files]
 **When:** Use this skill whenever you maintain durable structured agent notes, runbooks, ledgers, or multi-section reference documents in `/mnt/sulla-files/Memory/` or update the `/mnt/sulla-files/Memory/MEMORY.md` pointer index.
 
 **Do:**
-1. Check `<file_memory_index>` first on normal chat turns: if `Memory/MEMORY.md` exists, Sulla already auto-injected it alongside `<brain_memory>` (up to 200 lines and 8,192 bytes UTF-8 from the host-mirrored `~/sulla/files/Memory/MEMORY.md`, falling back to the last host-synced copy if sync is offline or paused). In workflow runs—where auto-injection is skipped—or after editing mid-turn, read `/mnt/sulla-files/Memory/MEMORY.md` directly.
+1. Check `<file_memory_index>` first on normal chat turns: if `Memory/MEMORY.md` exists, Sulla reads `/mnt/sulla-files/Memory/MEMORY.md` directly from the Sulla Files service and auto-injects it alongside `<brain_memory>` (up to 200 lines and 8,192 bytes UTF-8, skipping gracefully if Files is locked or unavailable). In workflow runs—where auto-injection is skipped—or after editing mid-turn, read `/mnt/sulla-files/Memory/MEMORY.md` directly.
 2. Search existing memory files before creating a new document so you update in place instead of duplicating:
    `sulla files/search '{"query":"<topic>","folder":"Memory"}'`
    `sulla files/list '{"path":"Memory"}'`
