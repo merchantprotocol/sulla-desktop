@@ -36,6 +36,7 @@ export interface FilesAppCreateSessionInput {
   activePage:         string;
   resolvedFileId:     string;
   previewToken:       string;
+  replaceSessionId?:  string;
 }
 
 interface InternalSessionEntry {
@@ -59,8 +60,15 @@ export class FilesAppSessionRegistry {
 
   create(input: FilesAppCreateSessionInput): FilesAppSessionRecord {
     const existingForOwner = this.listByWebContents(input.ownerWebContentsId);
+    const replacesOwnedSession = Boolean(
+      input.replaceSessionId &&
+      existingForOwner.some((record) => record.sessionId === input.replaceSessionId),
+    );
+    const effectiveActiveCount = replacesOwnedSession
+      ? existingForOwner.length - 1
+      : existingForOwner.length;
 
-    if (existingForOwner.length >= this.maxPerWebContents) {
+    if (effectiveActiveCount >= this.maxPerWebContents) {
       throw new Error(
         `Maximum active Files App sessions (${ this.maxPerWebContents }) reached for this window`,
       );
@@ -160,6 +168,21 @@ export class FilesAppSessionRegistry {
         record.authorityId === authorityId &&
         record.collectionId === collectionId &&
         record.rootFolder === rootFolder,
+    );
+  }
+
+  revokeByGrantWithMismatchedManifest(
+    authorityId: string,
+    collectionId: string,
+    rootFolder: string,
+    manifestSha256: string,
+  ): FilesAppSessionRecord[] {
+    return this.revokeMatching(
+      (record) =>
+        record.authorityId === authorityId &&
+        record.collectionId === collectionId &&
+        record.rootFolder === rootFolder &&
+        record.manifestSha256 !== manifestSha256,
     );
   }
 

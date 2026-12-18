@@ -310,11 +310,10 @@ export interface FilesAppSessionRevokedEvent {
   reason:    'revoked' | 'manifest-changed' | 'authority-changed' | 'closed' | 'shutdown';
 }
 
-export interface FilesAppHandshakeMessage {
-  type:       'sulla-app-hello' | 'sulla-app-ping' | 'sulla-app-port';
-  nonce:      string;
-  sessionId?: string;
-}
+export type FilesAppHandshakeMessage =
+  | { type: 'sulla-app-ping' }
+  | { type: 'sulla-app-hello'; nonce: string; sessionId?: string }
+  | { type: 'sulla-app-port'; nonce: string; sessionId?: string };
 
 export type FilesAppPortMethod =
   | 'app.info'

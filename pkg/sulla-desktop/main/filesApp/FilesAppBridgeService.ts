@@ -5,7 +5,6 @@
 import path from 'node:path';
 
 import { FilesPreviewTokenRegistry } from '../FilesPreviewTokenRegistry';
-import { FilesApiError } from '../sullaFilesClient';
 import type { SullaFilesIpcApi } from '../SullaFilesIpcSupport';
 
 import { FilesAppChatRelay } from './FilesAppChatRelay';
@@ -274,6 +273,7 @@ export class FilesAppBridgeService {
       const revoked = this.grantStore.revoke(authorityId, collectionId, rootCheck.rootFolder);
 
       this.rateLimiter.resetGrant(grantId);
+      this.chatRelay.clearGrantBuffers(grantId);
       this.revokeGrantSessions(authorityId, collectionId, rootCheck.rootFolder, 'revoked');
 
       return {
@@ -417,6 +417,7 @@ export class FilesAppBridgeService {
           activePage:     pageCheck.page,
           resolvedFileId: String(targetFile.id),
           previewToken,
+          ...(previousSession ? { replaceSessionId: previousSession.sessionId } : {}),
         });
       } catch (error: unknown) {
         this.previewTokens.revoke(previewToken);
@@ -559,7 +560,11 @@ export class FilesAppBridgeService {
       return resolved;
     }
 
-    const session = resolved.session;
+    const session = this.sessions.getOwned(resolved.session.sessionId, ownerWebContentsId);
+
+    if (!session) {
+      return this.fail('SESSION_EXPIRED', 'Files App session is no longer active.');
+    }
 
     return this.filesService.startWatch(session, (event) => {
       if (!this.sessions.getOwned(session.sessionId, session.ownerWebContentsId)) {
@@ -622,6 +627,15 @@ export class FilesAppBridgeService {
 
         this.emitChatEvent(session.ownerWebContentsId, event);
       },
+      () => Boolean(
+        this.sessions.getOwned(session.sessionId, ownerWebContentsId) &&
+        this.grantStore.inspectStatus(
+          session.authorityId,
+          session.collectionId,
+          session.rootFolder,
+          session.manifestSha256,
+        ) === 'granted',
+      ),
     );
   }
 
@@ -677,6 +691,8 @@ export class FilesAppBridgeService {
   teardownAll(reason: FilesAppTeardownReason): void {
     const revokeReason = FilesAppTeardownBus.toSessionRevokeReason(reason);
     const revoked = this.sessions.revokeAll();
+
+    this.chatRelay.clearAllBuffers();
 
     for (const record of revoked) {
       this.emitSessionRevoked(record.ownerWebContentsId, {
@@ -739,6 +755,7 @@ export class FilesAppBridgeService {
         );
       }
 
+      const previousGrant = this.grantStore.getGrant(authorityId, collectionId, rootCheck.rootFolder);
       const mutation = {
         authorityId,
         collectionId,
@@ -752,7 +769,27 @@ export class FilesAppBridgeService {
 
       if (decision === 'deny') {
         this.rateLimiter.resetGrant(record.grantId);
+        this.chatRelay.clearGrantBuffers(record.grantId);
         this.revokeGrantSessions(authorityId, collectionId, rootCheck.rootFolder, 'revoked');
+      } else {
+        const staleRevoked = this.sessions.revokeByGrantWithMismatchedManifest(
+          authorityId,
+          collectionId,
+          rootCheck.rootFolder,
+          loaded.manifestSha256,
+        );
+
+        if (staleRevoked.length > 0 || (previousGrant && previousGrant.manifestSha256 !== loaded.manifestSha256)) {
+          this.rateLimiter.resetGrant(record.grantId);
+          this.chatRelay.clearGrantBuffers(record.grantId);
+        }
+
+        for (const staleRecord of staleRevoked) {
+          this.emitSessionRevoked(staleRecord.ownerWebContentsId, {
+            sessionId: staleRecord.sessionId,
+            reason:    'manifest-changed',
+          });
+        }
       }
 
       return { ok: true, data: record };
@@ -771,18 +808,44 @@ export class FilesAppBridgeService {
       return this.fail('SESSION_EXPIRED', 'Files App session is not active.');
     }
 
-    const session = this.sessions.getOwned(trimmedId, ownerWebContentsId);
+    const initial = this.sessions.getOwned(trimmedId, ownerWebContentsId);
 
-    if (!session) {
+    if (!initial) {
       return this.fail('SESSION_EXPIRED', 'Files App session is not active or not owned by this window.');
     }
 
     const currentAuthority = await this.resolveAuthorityId();
 
+    const session = this.sessions.getOwned(trimmedId, ownerWebContentsId);
+
+    if (!session) {
+      return this.fail('SESSION_EXPIRED', 'Files App session is no longer active.');
+    }
+
     if (!currentAuthority || currentAuthority !== session.authorityId) {
       this.revokeSingleSession(session.sessionId, 'authority-changed');
 
       return this.fail('AUTHORITY_CHANGED', 'Account or Files authority changed; Files App session was revoked.');
+    }
+
+    const grantStatus = this.grantStore.inspectStatus(
+      session.authorityId,
+      session.collectionId,
+      session.rootFolder,
+      session.manifestSha256,
+    );
+
+    if (grantStatus !== 'granted') {
+      const revokeReason = grantStatus === 'manifest-changed' ? 'manifest-changed' : 'revoked';
+
+      this.revokeSingleSession(session.sessionId, revokeReason);
+
+      return this.fail(
+        'SESSION_EXPIRED',
+        grantStatus === 'manifest-changed'
+          ? 'Files App manifest changed; session was revoked.'
+          : 'Files App grant is no longer active; session was revoked.',
+      );
     }
 
     return { ok: true, session };
@@ -935,21 +998,33 @@ export class FilesAppBridgeService {
   }
 
   private errorCode(error: unknown): FilesAppErrorCode {
-    if (error instanceof FilesApiError) {
-      if (error.status === 404) {
-        return 'NOT_FOUND';
-      }
+    const status = this.extractHttpStatus(error);
 
-      if (error.status === 403 || error.status === 401) {
-        return 'FORBIDDEN';
-      }
+    if (status === 404) {
+      return 'NOT_FOUND';
+    }
 
-      if (error.status === 413) {
-        return 'TOO_LARGE';
-      }
+    if (status === 403 || status === 401) {
+      return 'FORBIDDEN';
+    }
+
+    if (status === 413) {
+      return 'TOO_LARGE';
     }
 
     return 'INTERNAL_ERROR';
+  }
+
+  private extractHttpStatus(error: unknown): number | null {
+    if (!(error instanceof Error)) {
+      return null;
+    }
+
+    const candidate = error as Error & { status?: unknown };
+
+    return typeof candidate.status === 'number' && Number.isFinite(candidate.status)
+      ? candidate.status
+      : null;
   }
 
   private errorMessage(error: unknown, fallback: string): string {

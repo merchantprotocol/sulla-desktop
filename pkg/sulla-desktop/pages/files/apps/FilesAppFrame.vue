@@ -34,6 +34,7 @@ import type { FilesAppInspectResult, FilesAppSessionInfo, FilesAppSessionRevoked
 
 import { FilesAppHostBridge } from './FilesAppHostBridge';
 import type { FilesAppIpcClient } from './FilesAppIpcClient';
+import { FilesAppNavigationError, FilesAppPageNavigator } from './FilesAppPageNavigator';
 import FilesAppTrustBanner from './FilesAppTrustBanner.vue';
 
 const props = defineProps<{
@@ -64,49 +65,13 @@ let disposed = false;
 
 const frameTitle = computed(() => props.inspect.manifest?.name || 'Sulla Files App');
 
+const pageNavigator = new FilesAppPageNavigator();
+
 const bridge = new FilesAppHostBridge(props.ipc, {
   onNavigate:           page => navigateToPage(page),
   onRevoked:            event => handleSessionRevoked(event),
   onChatActivityChange: inFlight => { chatBusy.value = inFlight; },
 });
-
-function splitPageAndSuffix(rawPage: string): { pathname: string; suffix: string } {
-  const trimmed = rawPage.trim();
-  const queryOrHash = trimmed.search(/[?#]/);
-  if (queryOrHash < 0) return { pathname: trimmed, suffix: '' };
-  return {
-    pathname: trimmed.slice(0, queryOrHash),
-    suffix:   trimmed.slice(queryOrHash),
-  };
-}
-
-function resolveRelativePage(currentPage: string, rawHref: string): string {
-  const { pathname, suffix } = splitPageAndSuffix(rawHref);
-  if (!pathname) return rawHref.trim();
-  if (pathname.startsWith('/')) {
-    return `${ pathname.replace(/^\/+/, '') }${ suffix }`;
-  }
-  const baseParts = currentPage.split('/').filter(Boolean);
-  baseParts.pop();
-  for (const segment of pathname.split('/')) {
-    if (!segment || segment === '.') continue;
-    if (segment === '..') {
-      baseParts.pop();
-      continue;
-    }
-    baseParts.push(segment);
-  }
-  return `${ baseParts.join('/') }${ suffix }`;
-}
-
-function withPreservedQueryHash(session: FilesAppSessionInfo, fallbackSuffix: string): string {
-  const baseUrl = session.previewUrl;
-  if (!baseUrl) return '';
-  if (baseUrl.includes('?') || baseUrl.includes('#')) return baseUrl;
-  const sessionSuffix = `${ session.query ? (session.query.startsWith('?') ? session.query : `?${ session.query }`) : '' }${ session.hash ? (session.hash.startsWith('#') ? session.hash : `#${ session.hash }`) : '' }`;
-  const suffix = sessionSuffix || fallbackSuffix;
-  return suffix ? `${ baseUrl }${ suffix }` : baseUrl;
-}
 
 async function activateSession(session: FilesAppSessionInfo, fallbackSuffix = ''): Promise<void> {
   if (!iframeRef.value) {
@@ -115,7 +80,7 @@ async function activateSession(session: FilesAppSessionInfo, fallbackSuffix = ''
   const frame = iframeRef.value;
   if (!frame || disposed) return;
 
-  const targetUrl = withPreservedQueryHash(session, fallbackSuffix);
+  const targetUrl = pageNavigator.withPreservedQueryHash(session, fallbackSuffix);
   const previousUrl = activePreviewUrl.value;
   activeSession.value = session;
   // Attach the host MessageChannel listener BEFORE assigning iframe.src.
@@ -162,8 +127,8 @@ async function navigateToPage(rawPage: string): Promise<void> {
   const collectionId = current?.collectionId || props.inspect.collectionId;
   const rootFolder = current?.rootFolder || props.inspect.rootFolder;
   const currentPage = current?.activePage || props.inspect.requestedPage;
-  const resolvedPage = resolveRelativePage(currentPage, rawPage);
-  const { suffix } = splitPageAndSuffix(resolvedPage);
+  const resolvedPage = pageNavigator.resolveRelativePage(currentPage, rawPage);
+  const { suffix } = pageNavigator.splitPageAndSuffix(resolvedPage);
   const seq = ++openSequence;
 
   busy.value = true;
@@ -183,7 +148,7 @@ async function navigateToPage(rawPage: string): Promise<void> {
     }
     if (!result.ok) {
       sessionError.value = result.error;
-      throw new Error(result.error);
+      throw new FilesAppNavigationError(result.code, result.error);
     }
     const nextSession = result.data;
     await activateSession(nextSession, suffix);

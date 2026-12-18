@@ -121,14 +121,29 @@ export class SullaFilesIpcPreviewService {
           chatEnabled:  appSession.manifest.chat.enabled,
           agentId:      appSession.manifest.chat.agentId,
         }) + NAVIGATION_BRIDGE;
-        const head = /<head(?:\s[^>]*)?>/i.exec(html);
-        body = new Blob([head ? html.slice(0, head.index + head[0].length) + injection + html.slice(head.index + head[0].length) : injection + html], { type:result.mime }).stream();
+        const insertAt = this.findHeadInsertOffset(html);
+        body = new Blob([html.slice(0, insertAt) + injection + html.slice(insertAt)], { type:result.mime }).stream();
       }
     } else if (injectNavigationBridge && targetPath === documentPath && /\.html?$/i.test(targetPath) && body) {
       const html = await upstream.text();
-      const head = /<head(?:\s[^>]*)?>/i.exec(html);
-      body = new Blob([head ? html.slice(0, head.index + head[0].length) + NAVIGATION_BRIDGE + html.slice(head.index + head[0].length) : NAVIGATION_BRIDGE + html], { type:result.mime }).stream();
+      const insertAt = this.findHeadInsertOffset(html);
+      body = new Blob([html.slice(0, insertAt) + NAVIGATION_BRIDGE + html.slice(insertAt)], { type:result.mime }).stream();
     }
     return new Response(body, { status:200, headers });
+  }
+
+  private findHeadInsertOffset(html:string):number {
+    const tokenRe = /<!--[\s\S]*?(?:-->|$)|<head(?:\s[^>]*)?>/gi;
+    let match:RegExpExecArray | null;
+
+    while ((match = tokenRe.exec(html)) !== null) {
+      if (match[0].startsWith('<!--')) {
+        continue;
+      }
+
+      return match.index + match[0].length;
+    }
+
+    return 0;
   }
 }

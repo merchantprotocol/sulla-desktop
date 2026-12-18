@@ -2,22 +2,26 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-export {
+// Keep this barrel strictly pure-Node-safe (no runtime imports of Electron,
+// logging, or IPC/WS adapters). Main-process Electron consumers should import
+// FilesAppBridgeService, FilesAppChatRelay, and FilesAppIpcHandlers directly
+// from their respective submodules.
+export type {
+  FilesAppBridgeEventSink,
   FilesAppBridgeService,
-  type FilesAppBridgeEventSink,
-  type FilesAppBridgeServiceDependencies,
+  FilesAppBridgeServiceDependencies,
 } from './FilesAppBridgeService';
-export {
+export type {
+  FilesAppAgentAvailabilityResult,
+  FilesAppAgentLookupPort,
+  FilesAppAgentRecord,
+  FilesAppChatEventEmitter,
+  FilesAppChatHistoryPort,
   FilesAppChatRelay,
-  type FilesAppAgentAvailabilityResult,
-  type FilesAppAgentLookupPort,
-  type FilesAppAgentRecord,
-  type FilesAppChatEventEmitter,
-  type FilesAppChatHistoryPort,
-  type FilesAppChatRelayDependencies,
-  type FilesAppChatWsMessage,
-  type FilesAppChatWsPort,
-  type FilesAppSleepHoldPort,
+  FilesAppChatRelayDependencies,
+  FilesAppChatWsMessage,
+  FilesAppChatWsPort,
+  FilesAppSleepHoldPort,
 } from './FilesAppChatRelay';
 export {
   FilesAppClientShim,
@@ -33,10 +37,10 @@ export {
   FilesAppGrantStore,
   type FilesAppGrantMutationInput,
 } from './FilesAppGrantStore';
-export {
+export type {
   FilesAppIpcHandlers,
-  type FilesAppIpcHandlersDependencies,
-  type FilesAppIpcRegistrar,
+  FilesAppIpcHandlersDependencies,
+  FilesAppIpcRegistrar,
 } from './FilesAppIpcHandlers';
 export {
   FilesAppManifestParser,
