@@ -164,10 +164,10 @@ describe('FilesPreviewFrameNavigationGuard', () => {
     expect(nonPreviewPrevent).not.toHaveBeenCalled();
   });
 
-  // Story: InternalTabViewManager attaches FilesPreviewFrameNavigationGuard to every created WebContentsView so Files App iframes inside isolated workspace tabs cannot navigate cross-scheme
-  // Asked: 2026-12-17 · Source: Projects/goal-journal/PROJECT.md & ACCEPTANCE.md (Story 5 WebContentsView subframe guard, PR #4195 / SHOULD-5)
-  // Catches: FilesPreviewFrameNavigationGuard wired only to BrowserWindow.webContents while WebContentsView tabs remain unguarded
-  it('attaches will-frame-navigate guard on InternalTabViewManager WebContentsViews and blocks cross-scheme preview subframe escapes', () => {
+  // Story: InternalTabViewManager enforces preview subframe containment on every WebContentsView, blocking cross-scheme escapes and un-initiated cross-token navigations while permitting same-token navigation and host-initiated preview transitions
+  // Asked: 2026-12-17 · Source: Projects/goal-journal/PROJECT.md & ACCEPTANCE.md (Story 5 WebContentsView subframe guard, PR #4195 / SHOULD-5); Projects/sulla-desktop/START-PAGE-PILLS-BRIEF.md & ACCEPTANCE-start-page-pills.md (Epic A MF-2 preview containment)
+  // Catches: FilesPreviewFrameNavigationGuard missing on WebContentsView tabs, un-initiated/preview-initiated cross-token escapes, or host-initiated Files App page transitions and about:srcdoc reloads being blocked
+  it('attaches will-frame-navigate containment on InternalTabViewManager WebContentsViews, blocking cross-scheme and un-initiated cross-token escapes while allowing same-token and host-initiated transitions', () => {
     const ownerWindow = {
       id:          501,
       isDestroyed: () => false,
@@ -201,19 +201,46 @@ describe('FilesPreviewFrameNavigationGuard', () => {
     });
     expect(blockedPrevent).toHaveBeenCalledTimes(1);
 
-    // Same-scheme preview navigation and about:srcdoc remain allowed.
-    const allowedPrevent = vi.fn();
+    // Un-initiated and preview-initiated cross-token navigations are blocked (Epic A MF-2).
+    const crossTokenBlocked = vi.fn();
 
     viewWebContents!.emit('will-frame-navigate', {
       isMainFrame:    false,
       url:            'sulla-files-preview://tok-tab-2/checkin.html',
       frame:          { url: 'sulla-files-preview://tok-tab/morning-report.html' },
+      preventDefault: crossTokenBlocked,
+    });
+    viewWebContents!.emit('will-frame-navigate', {
+      isMainFrame:    false,
+      url:            'sulla-files-preview://tok-tab-2/checkin.html',
+      frame:          { url: 'sulla-files-preview://tok-tab/morning-report.html' },
+      initiator:      { url: 'sulla-files-preview://tok-tab/morning-report.html' },
+      preventDefault: crossTokenBlocked,
+    });
+    expect(crossTokenBlocked).toHaveBeenCalledTimes(2);
+
+    // Same-token preview navigation without a host initiator, plus host-initiated cross-token
+    // preview transitions and about:srcdoc reloads, remain allowed.
+    const allowedPrevent = vi.fn();
+
+    viewWebContents!.emit('will-frame-navigate', {
+      isMainFrame:    false,
+      url:            'sulla-files-preview://tok-tab/checkin.html',
+      frame:          { url: 'sulla-files-preview://tok-tab/morning-report.html' },
+      preventDefault: allowedPrevent,
+    });
+    viewWebContents!.emit('will-frame-navigate', {
+      isMainFrame:    false,
+      url:            'sulla-files-preview://tok-tab-2/checkin.html',
+      frame:          { url: 'sulla-files-preview://tok-tab/morning-report.html' },
+      initiator:      { url: 'app://./agent.html' },
       preventDefault: allowedPrevent,
     });
     viewWebContents!.emit('will-frame-navigate', {
       isMainFrame:    false,
       url:            'about:srcdoc',
       frame:          { url: 'sulla-files-preview://tok-tab/morning-report.html' },
+      initiator:      { url: 'app://./agent.html' },
       preventDefault: allowedPrevent,
     });
     expect(allowedPrevent).not.toHaveBeenCalled();
