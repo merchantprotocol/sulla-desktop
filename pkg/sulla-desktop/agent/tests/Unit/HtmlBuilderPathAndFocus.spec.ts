@@ -63,4 +63,12 @@ describe('HTML viewer path and focus business logic', () => {
     expect(successToasts).toEqual(['Path copied']);
   });
 
+  it('always opens preview-first mounts on the full designed page instead of stale source/workbench views', () => {
+    expect(internals.initialHtmlView(false, 'source')).toBe('builder');
+    expect(internals.initialHtmlView(false, 'workbench')).toBe('builder');
+    expect(internals.initialHtmlView(false, null)).toBe('builder');
+    expect(internals.initialHtmlView(true, 'workbench')).toBe('workbench');
+    expect(internals.initialHtmlView(true, 'source')).toBe('source');
+    expect(internals.initialHtmlView(true, 'unknown')).toBe('builder');
+  });
 });

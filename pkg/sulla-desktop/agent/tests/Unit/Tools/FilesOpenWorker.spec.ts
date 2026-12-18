@@ -37,10 +37,20 @@ class UncachedRecentFileOpenRegistry implements RecentFileOpenCoordinator {
 }
 
 class ResolvedFileOpenWorker extends FilesOpenWorker {
+  readonly shownInPane: unknown[] = [];
   protected override async resolvePath() {
     return { collectionId: 'collection-1', fileId: 'file-1', folderPath: 'Projects/sulla-desktop/qa-two-device/editor-repro', kind: 'file' as const };
   }
-  constructor() { super(undefined, undefined, undefined, new UncachedRecentFileOpenRegistry()); }
+  constructor() {
+    const shownInPane: unknown[] = [];
+    super(undefined, undefined, undefined, new UncachedRecentFileOpenRegistry(), undefined, undefined, async() => ({
+      show: async(request: unknown) => {
+        shownInPane.push(request);
+        return { status: 'shown', threadId: 'thread-1', item: (request as any).item };
+      },
+    }));
+    this.shownInPane = shownInPane;
+  }
   execute(input: unknown) { return this._validatedCall(input); }
 }
 
@@ -77,8 +87,8 @@ describe('FilesOpenWorker', () => {
     expect(JSON.parse(response.responseString)).toMatchObject({ how: 'document-editor', path: 'Projects/sulla-desktop/qa-two-device/editor-repro/agent-repro.md' });
   });
 
-  it('routes HTML and HTM tab opens to the full-page editor while retaining inline cards', async() => {
-    // risk: file routing — visible-chat inline opens must retain the HTML card; explicit tab opens must use the editor.
+  it('routes HTML and HTM tab opens to the full-page editor, defaults visible-chat HTML to the split pane, and retains explicit inline cards', async() => {
+    // risk: file routing — visible-chat HTML defaults to the split pane, explicit inline retains the HTML card, and explicit tab uses the editor.
     const destinationRouter = new FilesOpenDestinationRouter();
     const previewRouter = new FileDetailPreviewRouter();
     const browserRouter = new FilesBrowserOpenDecision(previewRouter, documentEditorTypeIdForPath);
@@ -110,9 +120,14 @@ describe('FilesOpenWorker', () => {
             expect(JSON.parse(response.responseString)).toMatchObject({ opened: true, how: 'document-editor' });
             expect(worker.sendChatMessage).not.toHaveBeenCalled();
           }
-          else {
+          else if (placement === 'inline') {
             expect(JSON.parse(response.responseString)).toMatchObject({ opened: true, placement: 'inline', path: expect.stringMatching(/\.html?$/) });
             expect(worker.sendChatMessage).toHaveBeenCalledTimes(1);
+          }
+          else {
+            expect(JSON.parse(response.responseString)).toMatchObject({ opened: true, placement: 'pane', status: 'shown', path: expect.stringMatching(/\.html?$/) });
+            expect(worker.shownInPane).toHaveLength(1);
+            expect(worker.sendChatMessage).not.toHaveBeenCalled();
           }
         }
       }

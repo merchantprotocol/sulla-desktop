@@ -101,6 +101,16 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v11M7 11l5 5 5-5M4 19h16" /></svg><span>Download</span>
         </button>
         <button
+          v-if="canOpenInPane"
+          class="file-action"
+          type="button"
+          :aria-label="'Show ' + file.name + ' in side pane'"
+          title="Show in side pane"
+          @click="openInPane"
+        >
+          <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1.5" /><path d="M9.5 3v10" /></svg><span>Side pane</span>
+        </button>
+        <button
           v-if="canOpenInTab"
           class="file-action"
           type="button"
@@ -218,9 +228,10 @@ import {
   type InlineFileCardViewModel,
 } from './inlineFilePreview';
 
-const props = defineProps<{ file: InlineFileCardViewModel; pdfDocumentLoader?: InlinePdfDocumentLoader; downloadBusy?: boolean; downloadError?: string }>();
+const props = defineProps<{ file: InlineFileCardViewModel; pdfDocumentLoader?: InlinePdfDocumentLoader; downloadBusy?: boolean; downloadError?: string; canOpenInPane?: boolean }>();
 
 const emit = defineEmits<{
+  'open-in-pane': [reference: InlineFileActionReference];
   'open-in-tab': [reference: InlineFileActionReference];
   'show-in-files': [reference: InlineFileActionReference];
   download: [reference: InlineFileActionReference];
@@ -292,6 +303,10 @@ function actionReference(): InlineFileActionReference {
   return { fileId: props.file.fileId, name: props.file.name, path: props.file.path };
 }
 
+function openInPane(): void {
+  emit('open-in-pane', actionReference());
+}
+
 function openInTab(): void {
   emit('open-in-tab', actionReference());
 }
@@ -341,7 +356,10 @@ function openHtmlFullscreen(event: MouseEvent): void {
 .file-status { margin: 0; padding: 12px; color: var(--text-muted); font-size: 12px; }
 .file-status.file-error { border-top: 1px solid var(--border-subtle); color: var(--status-error); }
 @container (max-width: 600px) {
-  .file-path, .file-size, .file-action span { display: none; }
+  .file-path, .file-size { display: none; }
+}
+@container (max-width: 440px) {
+  .file-action span { display: none; }
   .file-action { width: 28px; padding: 0; }
 }
 </style>

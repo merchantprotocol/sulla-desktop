@@ -149,11 +149,17 @@ export class FilesOpenWorker extends FilesTool {
       isChatMuted:          !!metadata?._muteWsChat,
       isSubconsciousSilent: !!metadata?.subconsciousSilent,
     };
-    let decision = this.routePolicy.route(input.placement, context);
+    const isHtmlFile = fileKind === 'file' && this.openDestinationRouter.isHtmlPath(resolvedPath);
+    let decision = this.routePolicy.route(input.placement, context, { isHtml: isHtmlFile });
     if (fileKind === 'folder' && input.placement !== 'tab' && decision.kind === 'inline') {
       decision = this.routePolicy.route('tab', context);
     }
-    console.log(`[files/open] route thread=${ metadata?.threadId || '(none)' } placement=${ input.placement ?? 'default' } eligible=${ decision.kind === 'inline' ? 'yes' : 'no' } decision=${ decision.kind } reason=${ decision.kind === 'inline' ? 'visible-desktop-chat' : decision.kind === 'pane' ? 'requested-pane' : decision.reason }`);
+    const routeReason = decision.kind === 'inline'
+      ? 'visible-desktop-chat'
+      : decision.kind === 'pane'
+        ? (input.placement === 'pane' ? 'requested-pane' : 'default-html-pane')
+        : decision.reason;
+    console.log(`[files/open] route thread=${ metadata?.threadId || '(none)' } placement=${ input.placement ?? 'default' } eligible=${ decision.kind === 'inline' ? 'yes' : 'no' } decision=${ decision.kind } reason=${ routeReason }`);
     if (decision.kind === 'reject') throw new Error(decision.message);
     const threadId = typeof metadata?.threadId === 'string' ? metadata.threadId.trim() : '';
     const key = threadId ? JSON.stringify([threadId, fileId || resolvedPath, decision.kind, input.mode ?? 'edit']) : '';

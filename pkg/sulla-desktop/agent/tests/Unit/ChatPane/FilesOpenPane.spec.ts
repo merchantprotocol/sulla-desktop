@@ -142,14 +142,25 @@ describe('files/open placement:"pane"', () => {
     expect(h.paneRouter).not.toHaveBeenCalled();
   });
 
-  it('keeps the inline default unchanged: one inline card, no pane event', async() => {
-    // risk: regression — omitting placement must still post the inline card to the visible chat.
+  it('keeps the inline default unchanged for non-HTML files and defaults HTML files to the split pane', async() => {
+    // risk: regression — non-HTML files stay inline by default; HTML mockups default to the 70% split pane unless inline is requested explicitly.
     const root = h.desk.openChat('tab-root', 'thread-root');
-    const { body, worker } = await h.open({ threadId: 'thread-root', desktopChatVisible: true }, { path: 'Projects/demo/Playbook · Launch.html' });
-    expect(body).toMatchObject({ opened: true, placement: 'inline', fileId: 'file-1' });
-    expect(worker.sendChatMessage).toHaveBeenCalledTimes(1);
+
+    const md = await h.open({ threadId: 'thread-root', desktopChatVisible: true }, { path: 'Projects/demo/Notes.md' });
+    expect(md.body).toMatchObject({ opened: true, placement: 'inline', fileId: 'file-1' });
+    expect(md.worker.sendChatMessage).toHaveBeenCalledTimes(1);
     expect(root.sent).toEqual([]);
     expect(h.paneRouter).not.toHaveBeenCalled();
+
+    const htmlDefault = await h.open({ threadId: 'thread-root', desktopChatVisible: true }, { path: 'Projects/demo/Playbook · Launch.html' });
+    expect(htmlDefault.body).toMatchObject({ opened: true, placement: 'pane', status: 'shown', fileId: 'file-1' });
+    expect(htmlDefault.worker.sendChatMessage).not.toHaveBeenCalled();
+    expect(root.sent).toHaveLength(1);
+    expect(root.sent[0].payload.item).toMatchObject({ kind: 'file', fileId: 'file-1', name: 'Playbook · Launch.html' });
+
+    const htmlExplicitInline = await h.open({ threadId: 'thread-root', desktopChatVisible: true }, { path: 'Projects/demo/Playbook · Launch.html', placement: 'inline' });
+    expect(htmlExplicitInline.body).toMatchObject({ opened: true, placement: 'inline', fileId: 'file-1' });
+    expect(htmlExplicitInline.worker.sendChatMessage).toHaveBeenCalledTimes(1);
   });
 });
 

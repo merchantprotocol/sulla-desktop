@@ -50,12 +50,16 @@ const REASON_TEXT: Record<FileOpenIneligibleReason, string> = {
   'no-chat-transport':        'a context with no chat transport',
 };
 
+export interface FileOpenRouteOptions {
+  isHtml?: boolean;
+}
+
 /**
  * Chooses presentation without consulting the active window or tool arguments
  * for a thread id. Callers must supply only the invocation's trusted context.
  */
 export class AgentFileOpenRoutePolicy {
-  route(placement: unknown, context: TrustedFileOpenContext): FileOpenRouteDecision {
+  route(placement: unknown, context: TrustedFileOpenContext, options: FileOpenRouteOptions = {}): FileOpenRouteDecision {
     if (placement === 'tab') return { kind: 'legacy-tab', reason: 'requested-tab' };
     if (placement === 'pane') return this.routePane(context);
     if (placement !== undefined && placement !== 'inline') {
@@ -64,7 +68,10 @@ export class AgentFileOpenRoutePolicy {
 
     const threadId = typeof context.threadId === 'string' ? context.threadId.trim() : '';
     const reason = this.ineligibleReason(threadId, context);
-    if (!reason) return { kind: 'inline', threadId, onFailure: 'propagate' };
+    if (!reason) {
+      if (placement === undefined && options.isHtml === true) return { kind: 'pane', threadId };
+      return { kind: 'inline', threadId, onFailure: 'propagate' };
+    }
     if (placement === 'inline') {
       return { kind: 'reject', reason, message: `Inline file cards need a visible Desktop chat; this call came from ${ REASON_TEXT[reason] }. Use placement:"tab" to open the Files tab.` };
     }

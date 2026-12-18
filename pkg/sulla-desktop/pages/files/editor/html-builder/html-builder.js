@@ -500,6 +500,13 @@
     return { run, sandbox: sandboxFor(run, sandboxFlags) };
   }
 
+  // Preview-first mounts always show the full designed page instead of inheriting
+  // a prior file's source/workbench split from localStorage.
+  function initialHtmlView(editing, savedView) {
+    if (!editing) return 'builder';
+    return savedView === 'builder' || savedView === 'workbench' || savedView === 'source' ? savedView : 'builder';
+  }
+
   // Strict-CSP hosts (style-src without 'unsafe-inline') block <style> and
   // style="" inside srcdoc frames. CSSOM is not governed by style-src, so
   // re-apply the page's own styles through constructed sheets and
@@ -822,7 +829,7 @@
     };
     rootEl.addEventListener('keydown', onHistoryKey);
 
-    function setEditing(on) {
+    function setEditing(on, opts) {
       if (timers.isDisposed()) return;
       on = Boolean(on && !options.readOnly);
       editing = on;
@@ -845,12 +852,14 @@
       const menus = $('menus');
       if (menus) [...menus.children].forEach(b => b.classList.toggle('lock', !on && LOCKED.includes(b.dataset.m)));
       render();
-      try {
-        localStorage.setItem('sulla.htmlEditor.editing', on ? '1' : '0');
-      } catch (_) {}
-      toast(on ? 'Editing on · scripts paused while you edit' :
-        options.canRunScripts === false ? 'Editing off · read-only preview, scripts don’t run here' :
-        'Editing off · the page runs like a browser, scripts on')
+      if (!opts?.silent) {
+        try {
+          localStorage.setItem('sulla.htmlEditor.editing', on ? '1' : '0');
+        } catch (_) {}
+        toast(on ? 'Editing on · scripts paused while you edit' :
+          options.canRunScripts === false ? 'Editing off · read-only preview, scripts don’t run here' :
+          'Editing off · the page runs like a browser, scripts on');
+      }
     }
     const LOCKED = ['Edit', 'Insert', 'Format', 'Inspect'];
     $('editTog').onclick = () => setEditing(!editing);
@@ -2526,7 +2535,7 @@
     render();
     // HTML files open as their designed page first. Editing is an explicit
     // action for this mount, rather than a preference inherited from the last file.
-    setEditing(false);
+    setEditing(false, { silent: true });
     if (options.sourceEditorFactory) {
       const sourceHost = host.querySelector('.shb-dv-ed');
       if (sourceHost) {
@@ -2546,8 +2555,8 @@
     }
 
     try {
-      const v = localStorage.getItem('sulla.htmlEditor.view');
-      if (v) setView(v);
+      const nextView = initialHtmlView(editing, localStorage.getItem('sulla.htmlEditor.view'));
+      if (nextView !== 'builder') setView(nextView);
     } catch (_) {}
 
     if (options.onRename) $('fname').addEventListener('change', event => options.onRename(event.target.value));
@@ -2698,6 +2707,7 @@
       patchSource,
       sandboxFor,
       previewPolicy,
+      initialHtmlView,
       applyCssomStyles,
       injectDocument,
       FilePathPresenter,

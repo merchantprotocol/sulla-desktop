@@ -220,13 +220,18 @@ describe('InlineFileCard', () => {
     wrapper.unmount();
   });
 
-  it('emits a bounded file reference when the user opens the file in a tab', async() => {
+  it('emits a bounded file reference when the user opens the file in a tab or side pane', async() => {
     // risk: authorization boundary — UI actions pass the file identity only; they do not fetch or persist bytes.
     const wrapper = mount(InlineFileCardFixture, { props: { file: htmlFile } });
     await wrapper.get('.file-actions [title="Open in tab"]').trigger('click');
 
     expect(wrapper.findComponent(InlineFileCard).emitted('open-in-tab')?.[0]?.[0]).toEqual(actionReference);
     wrapper.unmount();
+
+    const paneCard = mount(InlineFileCard, { props: { file: htmlFile, canOpenInPane: true } });
+    await paneCard.get('.file-actions [title="Show in side pane"]').trigger('click');
+    expect(paneCard.emitted('open-in-pane')?.[0]?.[0]).toEqual(actionReference);
+    paneCard.unmount();
   });
 
   it('does not render preview bytes or actions for an access-denied model', () => {

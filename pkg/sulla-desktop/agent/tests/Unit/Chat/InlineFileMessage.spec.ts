@@ -23,6 +23,7 @@ import { SullaFilesIpcPreviewReadService } from '@pkg/main/SullaFilesIpcPreviewR
 import { SullaFilesIpcUploadHandlers } from '@pkg/main/SullaFilesIpcUploadHandlers';
 import InlineFileCard from '../../../../pages/chat/components/files/InlineFileCard.vue';
 import InlineFileMessage from '../../../../pages/chat/components/files/InlineFileMessage.vue';
+import { CHAT_PANE_CONTROLLER_KEY } from '../../../../pages/chat/services/pane/ChatPaneInjection';
 
 const source = '<!doctype html><html><head><style>@font-face{font-family:PreviewFace;src:url("./fonts/preview.woff2")}</style></head><body><img src="./images/hero.png"><script>window.previewRan = true;</script></body></html>';
 const assetBaseUrl = 'sulla-files-preview://fixture-token/Projects/synthetic/page.html';
@@ -108,6 +109,36 @@ describe('InlineFileMessage HTML preview assets', () => {
     await flushPromises();
 
     expect(invoke).toHaveBeenCalledWith('files:preview:revoke', { token:'late-token' });
+  });
+
+  it('opens the inline HTML file in the chat side pane when the pane controller is available', async() => {
+    // risk: usability — existing inline HTML cards can promote directly into the 70% split pane with one click.
+    const invoke = ipcRenderer.invoke as any;
+    invoke.mockReset();
+    invoke.mockImplementation(async(channel: string) => {
+      if (channel === 'sulla-files:preview-read') return {
+        state:'ready', kind:'html', content:source, truncated:false,
+        document:{ id:'file-id', path:'Projects/synthetic/page.html', name:'page.html', mime:'text/html', size:source.length, currentVersionId:'version-id' },
+      };
+      if (channel === 'sulla-files:preview-read-cancel') return undefined;
+      if (channel === 'files:preview:open') return { token:'pane-token', url:assetBaseUrl };
+      if (channel === 'files:preview:revoke') return undefined;
+      throw new Error(`Unexpected IPC channel: ${channel}`);
+    });
+    const show = vi.fn(async() => 'shown' as const);
+    const wrapper = mount(InlineFileMessage, {
+      props: { reference: { fileId:'file-id', collectionId:'collection-id', toolCallId:'tool-call-id', threadId:'thread-id' } },
+      global: { provide: { [CHAT_PANE_CONTROLLER_KEY as symbol]: { show, controller: { value: null } } } },
+    });
+    await flushPromises();
+
+    await wrapper.get('[title="Show in side pane"]').trigger('click');
+    expect(show).toHaveBeenCalledWith({
+      threadId: 'thread-id',
+      origin:   'user',
+      item:     { kind: 'file', fileId: 'file-id', path: 'Projects/synthetic/page.html', name: 'page.html' },
+    });
+    wrapper.unmount();
   });
 });
 

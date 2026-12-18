@@ -28,6 +28,18 @@ describe('AgentFileOpenRoutePolicy', () => {
       .toEqual({ kind: 'inline', threadId: 'thread-a', onFailure: 'propagate' });
   });
 
+  it('defaults HTML files in a visible Desktop chat to the split pane while honoring explicit placements', () => {
+    // risk: usability and isolation — HTML mockups need full height beside chat, while explicit inline/tab and hidden contexts keep their contracts.
+    expect(policy.route(undefined, visibleTrustedContext, { isHtml: true }))
+      .toEqual({ kind: 'pane', threadId: 'thread-a' });
+    expect(policy.route('inline', visibleTrustedContext, { isHtml: true }))
+      .toEqual({ kind: 'inline', threadId: 'thread-a', onFailure: 'propagate' });
+    expect(policy.route('tab', visibleTrustedContext, { isHtml: true }))
+      .toEqual({ kind: 'legacy-tab', reason: 'requested-tab' });
+    expect(policy.route(undefined, { ...visibleTrustedContext, isSubAgent: true }, { isHtml: true }))
+      .toEqual({ kind: 'legacy-tab', reason: 'sub-agent' });
+  });
+
   it('routes a verified CLI/MCP tool session without a container execution identity inline', () => {
     // risk: policy — in-VM claude-code/codex sessions carry the bound graph state but no executionContext.
     expect(policy.route(undefined, { ...visibleTrustedContext, executionThreadId: undefined }))
