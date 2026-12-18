@@ -17,7 +17,7 @@ export class AgentParentLifecycleTransitionCapture {
     let captured = false;
     const tasks = next.tasks.map((task, taskIndex) => {
       const previous = current.tasks[taskIndex];
-      if (!previous || previous.status === task.status || !this.isNonprogressingTaskState(task)
+      if (!previous || previous.status === task.status || !this.isNonprogressingTaskState(task, next)
         || task.completion || task.completionDeliveredAt || next.results[taskIndex]) return task;
 
       const notice = this.parentLifecycleNotice(task, channel, threadId);
@@ -32,10 +32,18 @@ export class AgentParentLifecycleTransitionCapture {
     return captured ? { ...next, tasks } : next;
   }
 
-  private isNonprogressingTaskState(task: AgentJobTask): boolean {
+  private isNonprogressingTaskState(task: AgentJobTask, job: AgentJob): boolean {
     // Completed returns (including legacy error-shaped completed results) have their own durable
     // completion handoff and must never create a second lifecycle wake.
     if (task.status === 'completed' || (task.status === 'error' && task.completion?.status === 'completed')) return false;
+    if (task.status === 'parked') {
+      // Routine self-waking parks (timed wait or waiting on live children) are owned by
+      // AgentWakeScheduler / child completions / StrandedManagerDetector; alerting the parent
+      // on every park creates noisy wake backlogs whenever the parent is waiting on a decision.
+      if (typeof task.wakeAt === 'number' && Number.isFinite(task.wakeAt)) return false;
+      if (/^empty wake turn; parked with (\d+) live children$/.test(task.waitReason ?? '') || (job.waitingOnChildren ?? 0) > 0) return false;
+      return true;
+    }
     return !['queued', 'running'].includes(task.status);
   }
 

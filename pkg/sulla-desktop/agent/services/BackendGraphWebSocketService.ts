@@ -78,6 +78,7 @@ import type { ParentInputWaitRecorder, ParentInputWaitKind, ParentInputWaitRecor
 import { parentInputWaitRecorderProvider as sharedParentInputWaitRecorderProvider, type ParentInputWaitRecorderProvider } from './ParentInputWaitRecorderProvider';
 import type { ConsumedInputRegistry } from './ConsumedInputRegistry';
 import { AgentParentLifecycleNoticeService } from '../app/Services/AgentParentLifecycleNoticeService';
+import { AgentParentLifecycleStalenessPolicy } from '../app/Services/AgentParentLifecycleStalenessPolicy';
 import { AgentParentLifecycleWakePolicy } from '../app/Services/AgentParentLifecycleWakePolicy';
 import { SupportSessionPolicy } from './SupportSessionPolicy';
 import { DecisionAnswerDelivery, type DecisionAnswerDeliveryInput } from './DecisionAnswerDelivery';
@@ -306,6 +307,7 @@ export class BackendGraphWebSocketService {
   private readonly parentInputWaitRecorder: ParentInputWaitRecorder;
   private readonly consumedInputRegistry?: ConsumedInputRegistry;
   private readonly parentLifecycleNotices: AgentParentLifecycleNoticeService;
+  private readonly parentLifecycleStaleness: AgentParentLifecycleStalenessPolicy;
   private readonly parentLifecycleWakePolicy: AgentParentLifecycleWakePolicy;
   private readonly decisionAnswerTaskPolicy = new AgentJobTaskStatusPolicy();
   private readonly activeCompletionConsumptions = new Map<string, CompletionConsumptionRecorder>();
@@ -1311,6 +1313,7 @@ export class BackendGraphWebSocketService {
     this.parentLifecycleWakePolicy = new AgentParentLifecycleWakePolicy(agentJobProvider.jobs, {
       hasPendingDecision: threadId => this.hasPendingDecision(threadId),
     });
+    this.parentLifecycleStaleness = new AgentParentLifecycleStalenessPolicy(agentJobProvider.states);
     this.inboxRunGuard = dependencies.inboxRunGuard ?? new ReceiverRunGuard();
     this.inboxReceiverResolver = dependencies.inboxReceiverResolver ?? new DurableAgentInboxReceiverResolver(
       agentJobProvider.jobs,
@@ -1320,6 +1323,7 @@ export class BackendGraphWebSocketService {
       isRunning: target => this.inboxRunGuard.isActive(target) || this.inboxThread(target) !== undefined,
       wake: async(target, batch, entries, context) => this.wakeInbox(target, batch, entries, context),
       canWake: (target, entries) => this.canWakeParentLifecycleNotice(target, entries),
+      isObsolete: (_target, entry) => this.parentLifecycleStaleness.isInboxEntryObsolete(entry),
     }, this.inboxRunGuard);
     this.parentLifecycleNotices = new AgentParentLifecycleNoticeService(agentJobProvider.states, this.agentInbox);
     const orgSession = new DesktopOrgCloudSession();
@@ -1728,13 +1732,22 @@ export class BackendGraphWebSocketService {
   private async wakeInboxBatch(target: AgentInboxTarget, batch: string, entries: AgentInboxEntry[], context?: { runGuardReserved: boolean }): Promise<AgentInboxDeliveryReceipt> {
     if (entries.length > 1) {
       // Each durable inbox row starts its own graph input, independent of its batch position.
-      let aggregate: AgentInboxDeliveryReceipt = 'accepted';
+      // Acknowledge each accepted (or obsolete) row immediately and stop on deferral/failure so
+      // a mid-batch interruption never releases and replays already-delivered rows from the start.
       for (const entry of entries) {
+        if (this.parentLifecycleStaleness && await this.parentLifecycleStaleness.isInboxEntryObsolete(entry)) {
+          await this.agentInbox?.acknowledgeEntries?.(entry.target, [entry.envelope.ids.messageId]);
+          continue;
+        }
+        if (!await this.canWakeParentLifecycleNotice(target, [entry])) return 'deferred';
         const receipt = await this.wakeInboxBatch(target, this.agentInbox.render([entry]), [entry], context);
-        if (receipt === 'failed') return receipt;
-        if (receipt === 'deferred') aggregate = 'deferred';
+        if (receipt === 'accepted') {
+          await this.agentInbox?.acknowledgeEntries?.(entry.target, [entry.envelope.ids.messageId]);
+        } else {
+          return receipt;
+        }
       }
-      return aggregate;
+      return 'accepted';
     }
     const human = entries.every(entry => entry.envelope.kind === 'human');
     const decisionAnswers = entries.filter(entry => entry.envelope.kind === 'human'
