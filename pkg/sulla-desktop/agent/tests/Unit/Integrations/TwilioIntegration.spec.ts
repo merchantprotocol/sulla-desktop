@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
@@ -11,9 +12,10 @@ import yaml from 'yaml';
 
 import { nativeSlackIntegration } from '../../../integrations/native/communication';
 import { nativeIntegrations } from '../../../integrations/native/index';
-import { TwilioClient, type TwilioCaller } from '../../../integrations/twilio/TwilioClient';
-import { TWILIO_DEADLINE_MS } from '../../../integrations/twilio/TwilioEndpoints';
+import { TwilioClient, type TwilioCaller, type TwilioRecordingFileWriter } from '../../../integrations/twilio/TwilioClient';
+import { TWILIO_DEADLINE_MS, TWILIO_EXTENDED_DEADLINE_MS, TWILIO_MAX_RECORDING_BYTES } from '../../../integrations/twilio/TwilioEndpoints';
 import { TwilioError } from '../../../integrations/twilio/TwilioError';
+import type { VaultAskFirstExecutionOptions, VaultAskFirstExecutor } from '../../../services/VaultAskFirstApprovalTypes';
 import { twilioToolManifests } from '../../../tools/twilio/manifests';
 import { TwilioWorker } from '../../../tools/twilio/TwilioWorker';
 import { toolDecisionPort } from '../../../tools/toolDecisionPort';
@@ -55,7 +57,7 @@ const TRUSTED_CONTEXT: ToolExecutionContext = {
   credential_scope: { integration_id: 'twilio' },
 } as ToolExecutionContext;
 
-const EXPECTED_27_TOOLS = [
+const EXPECTED_28_TOOLS = [
   // Account Management (8)
   'twilio_get_config',
   'twilio_get_account',
@@ -72,12 +74,13 @@ const EXPECTED_27_TOOLS = [
   'twilio_buy_number',
   'twilio_update_number',
   'twilio_release_number',
-  // Voice (5)
+  // Voice (6)
   'twilio_make_call',
   'twilio_list_calls',
   'twilio_get_call',
   'twilio_update_call',
   'twilio_list_recordings',
+  'twilio_download_recording',
   // Messaging (3)
   'twilio_send_message',
   'twilio_list_messages',
@@ -90,6 +93,13 @@ const EXPECTED_27_TOOLS = [
   // Raw Escape Hatch (1)
   'twilio_raw_request',
 ] as const;
+
+const EXTENDED_DEADLINE_TOOLS = new Set([
+  'twilio_list_usage',
+  'twilio_download_recording',
+]);
+
+const RECORDING_SID = 'RE11111111111111111111111111111111';
 
 const CONFIRM_SUPPORTED_TOOLS = new Set([
   'twilio_buy_number',
@@ -164,6 +174,8 @@ function defaultMetadataResponse(accountFilter?: string): BrokerIntegrationMetad
 function createClientFixture(options: {
   metadata?: (accountId?: string) => BrokerIntegrationMetadataResponse;
   execute?: (request: BrokerExecuteRequest) => BrokerExecuteResponse | Promise<BrokerExecuteResponse>;
+  approvalBridge?: VaultAskFirstExecutor;
+  fileWriter?: TwilioRecordingFileWriter;
 } = {}) {
   const requests: BrokerExecuteRequest[] = [];
   const broker = new LocalVaultBrokerClient(
@@ -184,6 +196,8 @@ function createClientFixture(options: {
 
   const client = new TwilioClient({
     broker,
+    approvalBridge: options.approvalBridge,
+    fileWriter: options.fileWriter,
     context: async(caller, accountId) => ({
       ...(caller.execution ?? TRUSTED_CONTEXT),
       credential_scope: {
@@ -198,21 +212,24 @@ function createClientFixture(options: {
 }
 
 describe('Twilio tool manifests', () => {
-  // Story: All 27 requested Twilio CLI tools are declared as desktop-local, non-relayable manifests with raw 'any' confirm fields where destructive confirmation applies
-  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criteria 1, 4)
-  // Catches: missing/renamed Twilio tools, leaking Twilio tools off desktop-local placement, or declaring confirm as 'boolean' (which would coerce string "true")
-  it('declares all 27 expected twilio_* tools with desktop-local placement, relayable: false, and raw any confirm fields', () => {
+  // Story: All 28 requested Twilio CLI tools (including download_recording) are declared as desktop-local, relayable manifests with 60s extended deadlines where needed and raw 'any' confirm fields
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criteria 1, 3, 4, 9)
+  // Catches: missing/renamed Twilio tools, marking Twilio non-relayable, wrong deadlineMs on download_recording/list_usage, or declaring confirm as 'boolean'
+  it('declares all 28 expected twilio_* tools with desktop-local placement, relayable: true, proper deadlines, and raw any confirm fields', () => {
     const names = twilioToolManifests.map(manifest => manifest.name);
-    expect(names).toEqual([...EXPECTED_27_TOOLS]);
-    expect(new Set(names).size).toBe(27);
+    expect(names).toEqual([...EXPECTED_28_TOOLS]);
+    expect(new Set(names).size).toBe(28);
 
     for (const manifest of twilioToolManifests) {
+      const expectedDeadline = EXTENDED_DEADLINE_TOOLS.has(manifest.name)
+        ? TWILIO_EXTENDED_DEADLINE_MS
+        : TWILIO_DEADLINE_MS;
       expect(manifest.category).toBe('twilio');
       expect(manifest.executionTarget).toBe('desktop-local');
       expect(manifest.placements).toEqual(['desktop']);
-      expect(manifest.relayable).toBe(false);
+      expect(manifest.relayable).toBe(true);
       expect(manifest.credential).toEqual({ integration: 'twilio' });
-      expect(manifest.deadlineMs).toBe(TWILIO_DEADLINE_MS);
+      expect(manifest.deadlineMs).toBe(expectedDeadline);
       expect(manifest.schemaDef.accountId).toMatchObject({ type: 'string', optional: true });
 
       if (CONFIRM_SUPPORTED_TOOLS.has(manifest.name)) {
@@ -487,6 +504,185 @@ describe('TwilioClient multi-account routing, sender defaults, and confirm safet
       expect(req.twilio?.confirm).toBe(true);
     }
   });
+
+  // Story: TwilioClient routes regional accounts (ie1, au1) to regional *.<region>.twilio.com hosts while defaulting us1 to bare *.twilio.com and rejecting invalid regions
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criterion 3)
+  // Catches: hardcoding api.twilio.com for ie1/au1 accounts or silently accepting malformed region codes
+  it('routes non-us1 regional accounts to regional *.<region>.twilio.com hosts and rejects invalid regions with 400', async() => {
+    const regionalMeta = (region: string): BrokerIntegrationMetadataResponse => ({
+      integrationId: 'twilio',
+      activeAccountId: 'eu',
+      accounts: [{
+        accountId: 'eu',
+        label: 'EU Account',
+        connected: true,
+        credentialRequired: true,
+        active: true,
+        revision: 1,
+        properties: {
+          account_sid: ALPHA_SID,
+          has_api_key: 'true',
+          has_auth_token: 'false',
+          region,
+          usable: 'true',
+        },
+      }],
+    });
+
+    const ieFixture = createClientFixture({ metadata: () => regionalMeta('ie1') });
+    await ieFixture.client.named('list_numbers', { accountId: 'eu' }, ieFixture.caller);
+    await ieFixture.client.named('list_messaging_services', { accountId: 'eu' }, ieFixture.caller);
+    expect(ieFixture.requests[0].url).toBe(`https://api.ie1.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/IncomingPhoneNumbers.json`);
+    expect(ieFixture.requests[1].url).toBe('https://messaging.ie1.twilio.com/v1/Services');
+
+    const badRegionFixture = createClientFixture({ metadata: () => regionalMeta('eu-west-1') });
+    await expect(badRegionFixture.client.named('list_numbers', { accountId: 'eu' }, badRegionFixture.caller))
+      .rejects.toMatchObject({ status: 400 });
+    expect(badRegionFixture.requests).toHaveLength(0);
+  });
+
+  // Story: download_recording fetches binary mp3/wav audio through Vault with a 60s deadline, writes to a validated safe path, returns verified sha256/byteLength, and rejects >25 MiB or unsafe paths
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criteria 1, 2, 3)
+  // Catches: corrupting recording audio bytes, writing outside safe directories (path traversal / ~/.ssh / /etc), exceeding the 25 MiB cap, or leaking inline base64 when outputPath is given
+  it('downloads mp3/wav recordings with verified sha256, safe outputPath enforcement, inline base64 rules, and 25 MiB cap', async() => {
+    const mp3Bytes = Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x11, 0x22, 0x33]);
+    const mp3Base64 = mp3Bytes.toString('base64');
+    const mp3Sha256 = createHash('sha256').update(mp3Bytes).digest('hex');
+    const written: Array<{ filePath: string; data: Buffer }> = [];
+    const fileWriter: TwilioRecordingFileWriter = {
+      writeFile: async(filePath, data) => { written.push({ filePath, data }) },
+    };
+
+    const f = createClientFixture({
+      fileWriter,
+      execute: () => ({
+        status: 200,
+        headers: { 'content-type': 'audio/mpeg' },
+        body: mp3Base64,
+      }),
+    });
+
+    // 1. Default format (mp3), omitted outputPath -> writes to tmp, includes inline base64 (<= 5 MiB), uses 60s deadline.
+    const defaultDownload = await f.client.named('download_recording', { recordingSid: RECORDING_SID }, f.caller) as Record<string, unknown>;
+    expect(f.requests[0]).toMatchObject({
+      method: 'GET',
+      url: `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Recordings/${ RECORDING_SID }.mp3`,
+      responseType: 'base64',
+      twilio: expect.objectContaining({ action: 'download_recording' }),
+    });
+    expect(defaultDownload).toMatchObject({
+      recordingSid: RECORDING_SID,
+      accountId: 'alpha',
+      accountSid: ALPHA_SID,
+      format: 'mp3',
+      contentType: 'audio/mpeg',
+      byteLength: mp3Bytes.byteLength,
+      sha256: mp3Sha256,
+      base64: mp3Base64,
+    });
+    expect(written).toHaveLength(1);
+    expect(written[0].data.equals(mp3Bytes)).toBe(true);
+
+    // 2. Explicit safe outputPath (.wav) -> omits inline base64 by default; includeBase64: true forces inclusion.
+    const wavPath = '/tmp/sulla-test-recording.wav';
+    const wavDownload = await f.client.named('download_recording', {
+      recordingSid: RECORDING_SID,
+      format: 'WAV',
+      outputPath: wavPath,
+    }, f.caller) as Record<string, unknown>;
+    expect(f.requests[1].url).toBe(`https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Recordings/${ RECORDING_SID }.wav`);
+    expect(wavDownload.savedPath).toBe(wavPath);
+    expect(wavDownload.format).toBe('wav');
+    expect(wavDownload.base64).toBeUndefined();
+
+    const wavWithBase64 = await f.client.named('download_recording', {
+      recordingSid: RECORDING_SID,
+      format: 'wav',
+      outputPath: '/mnt/sulla-files/recordings/call.wav',
+      includeBase64: true,
+    }, f.caller) as Record<string, unknown>;
+    expect(wavWithBase64.base64).toBe(mp3Base64);
+
+    // 3. Rejects unsafe outputPath values BEFORE calling Vault broker.
+    const requestsBeforeBadPaths = f.requests.length;
+    const unsafePaths = [
+      '../escape.mp3',
+      '/tmp/../etc/passwd',
+      'relative/file.mp3',
+      '/etc/passwd',
+      '~/.ssh/authorized_keys',
+      '/tmp/trailing-dir/',
+      '/tmp/bad\nname.mp3',
+    ];
+    for (const badPath of unsafePaths) {
+      await expect(
+        f.client.named('download_recording', { recordingSid: RECORDING_SID, outputPath: badPath }, f.caller),
+        `outputPath=${ badPath }`,
+      ).rejects.toMatchObject({ status: 400 });
+    }
+    expect(f.requests).toHaveLength(requestsBeforeBadPaths);
+
+    // 4. Rejects >25 MiB recording payload with 413 and malformed base64 with 502 without writing.
+    const writesBeforeErrors = written.length;
+    const oversizedFixture = createClientFixture({
+      fileWriter,
+      execute: () => ({
+        status: 200,
+        headers: { 'content-type': 'audio/mpeg' },
+        body: 'A'.repeat(Math.ceil((TWILIO_MAX_RECORDING_BYTES + 3) / 3) * 4),
+      }),
+    });
+    await expect(oversizedFixture.client.named('download_recording', { recordingSid: RECORDING_SID }, oversizedFixture.caller))
+      .rejects.toMatchObject({ status: 413 });
+
+    const malformedFixture = createClientFixture({
+      fileWriter,
+      execute: () => ({
+        status: 200,
+        headers: { 'content-type': 'audio/mpeg' },
+        body: '!!!not-valid-base64!!!',
+      }),
+    });
+    await expect(malformedFixture.client.named('download_recording', { recordingSid: RECORDING_SID }, malformedFixture.caller))
+      .rejects.toMatchObject({ status: 502 });
+    expect(written).toHaveLength(writesBeforeErrors);
+  });
+
+  // Story: TwilioClient routes execution through VaultAskFirstApprovalBridge and mints a fresh upstream deadline on approved retry after >30s human wait
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criterion 8, Break-it Charter)
+  // Catches: failing with 504 after a human takes >30s to approve a Decide card because the retry inherited the pre-approval deadline
+  it('computes a fresh upstream deadline on askFirst approved retry even when the initial caller deadline expired', async() => {
+    const observedOptions: VaultAskFirstExecutionOptions[] = [];
+    const bridge: VaultAskFirstExecutor = {
+      executeWithApproval: async(options) => {
+        observedOptions.push(options);
+        // Simulate human waiting >30s: initial attempt happens, then we invoke the approved retry with approvalId.
+        return options.execute('minted-approval-id-1');
+      },
+    };
+    const f = createClientFixture({ approvalBridge: bridge });
+    const now = Date.now();
+    const expiredInitialDeadline = now - 5_000;
+
+    await f.client.named('send_message', { to: '+15559990000', body: 'Approved SMS' }, {
+      execution: TRUSTED_CONTEXT,
+      deadlineAt: expiredInitialDeadline,
+      channel: 'mobile-relay',
+      toolName: 'twilio_send_message',
+    });
+
+    expect(observedOptions).toHaveLength(1);
+    expect(observedOptions[0]).toMatchObject({
+      conversationId: TRUSTED_CONTEXT.thread_id,
+      channel: 'mobile-relay',
+      toolName: 'twilio_send_message',
+      integrationLabel: 'Twilio',
+    });
+    expect(f.requests).toHaveLength(1);
+    expect(f.requests[0].approvalId).toBe('minted-approval-id-1');
+    // Retry deadline is freshly minted (~30s from now), never the expired pre-approval deadline.
+    expect(f.requests[0].twilio?.deadlineAt).toBeGreaterThan(now + 20_000);
+  });
 });
 
 describe('TwilioWorker dispatch and TwilioError redaction', () => {
@@ -618,6 +814,27 @@ describe('TwilioWorker dispatch and TwilioError redaction', () => {
     expect(unavailableErr).toBeInstanceOf(TwilioError);
     expect(unavailableErr.status).toBe(502);
     expect(timeoutErr.status).not.toBe(unavailableErr.status);
+
+    // Wave 4 askFirst approval and 413 payload-size mappings.
+    expect(TwilioError.fromFailure(new VaultBrokerError('approval_denied', 'denied', 403))).toMatchObject({
+      status: 403,
+      message: expect.stringContaining('denied'),
+    });
+    expect(TwilioError.fromFailure(new VaultBrokerError('approval_rejected', 'rejected', 403))).toMatchObject({
+      status: 403,
+      message: expect.stringContaining('denied'),
+    });
+    expect(TwilioError.fromFailure(new VaultBrokerError('approval_expired', 'expired', 403))).toMatchObject({
+      status: 403,
+      message: expect.stringContaining('expired'),
+    });
+    expect(TwilioError.fromFailure(new VaultBrokerError('approval_unavailable', 'unavailable', 403))).toMatchObject({
+      status: 403,
+      message: expect.stringContaining('unavailable'),
+    });
+    const tooLarge = TwilioError.fromFailure(new VaultBrokerError('response_too_large', `Too big ${ fakeKeySid }`, 413));
+    expect(tooLarge.status).toBe(413);
+    expect(tooLarge.message).not.toContain(fakeKeySid);
   });
 });
 

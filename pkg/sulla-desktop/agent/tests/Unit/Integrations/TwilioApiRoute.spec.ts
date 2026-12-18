@@ -276,7 +276,29 @@ describe('TwilioApiRoute (/v1/tools/:accountId/twilio/:endpoint/call and /v1/pro
     );
     expect(confirmedDeleteRes.status).toHaveBeenCalledWith(200);
     expect(confirmedDeleteRes.jsonBody).toEqual({ success: true, status: 204, result: null });
-    expect(f.executedRequests).toHaveLength(2);
+
+    // Flat PATCH with bodyEncoding: 'json' and safe custom headers forwards cleanly through /v1/proxy/:accountId/twilio.
+    const patchJsonRes = makeResponse();
+    await f.route.handle(
+      makeRequest('alpha', {
+        method:       'PATCH',
+        host:         'conversations.ie1.twilio.com',
+        path:         '/v1/Conversations/CH11111111111111111111111111111111',
+        bodyEncoding: 'json',
+        body:         { friendly_name: 'Renamed', attributes: { tier: 'gold' } },
+        headers:      { 'Idempotency-Key': 'idem-proxy-patch-1' },
+      }),
+      patchJsonRes,
+    );
+    expect(patchJsonRes.status).toHaveBeenCalledWith(200);
+    expect(f.executedRequests).toHaveLength(3);
+    expect(f.executedRequests[2]).toMatchObject({
+      method:       'PATCH',
+      url:          'https://conversations.ie1.twilio.com/v1/Conversations/CH11111111111111111111111111111111',
+      bodyEncoding: 'json',
+      body:         { friendly_name: 'Renamed', attributes: { tier: 'gold' } },
+      headers:      { 'Idempotency-Key': 'idem-proxy-patch-1' },
+    });
   });
 
   // Story: Unknown Twilio accountId fails with 404 without silently falling back to another Vault account, and TwilioError status + Retry-After map directly to HTTP responses

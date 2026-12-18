@@ -21,14 +21,14 @@ describe('TwilioRawRequestEnvelope', () => {
   it('accepts only flat top-level fields, separates tool vs proxy mode, and redacts SK-shaped or oversized field names', () => {
     expect(envelope.accepts({ path: `/2010-04-01/Accounts/${ ACCOUNT_SID }/Messages.json`, method: 'GET' }, 'tool')).toBe(true);
     expect(envelope.accepts({ path: '/v1/Services', host: 'messaging.twilio.com', accountId: 'alpha' }, 'tool')).toBe(true);
-    expect(envelope.accepts({ path: '/v1/Services', host: 'messaging.twilio.com' }, 'proxy')).toBe(true);
+    expect(envelope.accepts({ path: '/v1/Services', host: 'messaging.twilio.com', bodyEncoding: 'json' }, 'proxy')).toBe(true);
     expect(envelope.accepts({ path: '/v1/Services', accountId: 'alpha' }, 'proxy')).toBe(false);
     expect(envelope.accepts({ params: { path: '/v1/Services' } }, 'tool')).toBe(false);
     expect(envelope.accepts({ url: 'https://api.twilio.com/2010-04-01/Accounts.json' }, 'tool')).toBe(false);
     expect(envelope.accepts(null, 'tool')).toBe(false);
 
     expect(envelope.refusal({ path: '/v1/Services', limit: 5 }, 'tool')).toMatch(
-      /^Twilio raw_request does not accept the field "limit"\. Allowed top-level fields: method, path, host, query, body, confirm, headers, accountId\./,
+      /^Twilio raw_request does not accept the field "limit"\. Allowed top-level fields: method, path, host, query, body, bodyEncoding, confirm, headers, accountId\./,
     );
     expect(envelope.refusal({ path: '/v1/Services', accountId: 'alpha' }, 'proxy')).toContain('the field "accountId"');
     expect(envelope.refusal({ a: 1, b: 2, c: 3, d: 4 }, 'tool')).toContain('the fields "a", "b", "c" and 1 more');
@@ -40,47 +40,86 @@ describe('TwilioRawRequestEnvelope', () => {
     expect(refusal).not.toContain('x'.repeat(41));
   });
 
-  // Story: Twilio raw_request pins requests exclusively to the 5 allowlisted Twilio hosts and 4 allowed HTTP methods
-  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criterion 3, Break-it Charter)
-  // Catches: routing raw_request to monitor.twilio.com, arbitrary hosts, or unsupported HTTP methods like PATCH
-  it('validates the 5 allowed Twilio hosts and GET/POST/PUT/DELETE methods while rejecting disallowed hosts and methods', () => {
+  // Story: Twilio raw_request accepts all official *.twilio.com product and regional *.<region>.twilio.com hosts and GET/POST/PUT/PATCH/DELETE methods while rejecting non-Twilio hosts and unsupported methods
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criterion 3, Break-it Charter)
+  // Catches: blocking official Twilio product/regional hosts or PATCH, or permitting non-Twilio/spoofed hosts and unsupported HTTP verbs
+  it('validates official *.twilio.com and regional *.<region>.twilio.com hosts and GET/POST/PUT/PATCH/DELETE methods while rejecting non-Twilio hosts', () => {
     const allowedHosts = [
       'api.twilio.com',
       'messaging.twilio.com',
       'voice.twilio.com',
       'trusthub.twilio.com',
       'lookups.twilio.com',
+      'studio.twilio.com',
+      'verify.twilio.com',
+      'conversations.twilio.com',
+      'monitor.twilio.com',
+      'serverless.twilio.com',
+      'sip.twilio.com',
+      'taskrouter.twilio.com',
+      'video.twilio.com',
+      'events.twilio.com',
+      'api.ie1.twilio.com',
+      'messaging.au1.twilio.com',
+      'verify.de1.twilio.com',
+      'studio.sg1.twilio.com',
+      'api.us1.twilio.com',
     ] as const;
 
     for (const host of allowedHosts) {
       const validated = envelope.validate({
         host: host.toUpperCase(),
         method: 'get',
-        path: host === 'api.twilio.com' ? `/2010-04-01/Accounts/${ ACCOUNT_SID }.json` : '/v1/Services',
+        path: host.startsWith('api.') ? `/2010-04-01/Accounts/${ ACCOUNT_SID }.json` : '/v1/Services',
       });
       expect(validated.host).toBe(host);
       expect(validated.method).toBe('GET');
       expect(validated.url.origin).toBe(`https://${ host }`);
     }
 
-    // Defaults: host -> api.twilio.com, method -> GET.
+    // PATCH is supported alongside GET/POST/PUT/DELETE.
+    const patched = envelope.validate({
+      host: 'conversations.twilio.com',
+      method: 'patch',
+      path: '/v1/Conversations/CH11111111111111111111111111111111',
+      bodyEncoding: 'json',
+      body: { friendly_name: 'Updated', attributes: { topic: 'support' } },
+    });
+    expect(patched.method).toBe('PATCH');
+    expect(patched.bodyEncoding).toBe('json');
+    expect(patched.body).toEqual({ friendly_name: 'Updated', attributes: { topic: 'support' } });
+
+    // Defaults: host -> api.twilio.com, method -> GET, bodyEncoding -> form.
     const defaults = envelope.validate({ path: `/2010-04-01/Accounts/${ ACCOUNT_SID }.json` });
     expect(defaults.host).toBe('api.twilio.com');
     expect(defaults.method).toBe('GET');
+    expect(defaults.bodyEncoding).toBe('form');
 
-    for (const badHost of ['monitor.twilio.com', 'evil.example', 'api.twilio.com:443', 'https://api.twilio.com']) {
-      expect(() => envelope.validate({ host: badHost, path: '/v1/Alerts' })).toThrowError(TwilioError);
+    const disallowedHosts = [
+      'evil.example',
+      'twilio.com',
+      'twilio.com.evil.example',
+      'api.twilio.com.evil.example',
+      'api.us10.twilio.com',
+      'api.1a1.twilio.com',
+      'a.b.c.twilio.com',
+      'api.twilio.com:443',
+      'https://api.twilio.com',
+      '//evil.example',
+    ];
+    for (const badHost of disallowedHosts) {
+      expect(() => envelope.validate({ host: badHost, path: '/v1/Alerts' }), `host=${ badHost }`).toThrowError(TwilioError);
     }
 
-    for (const badMethod of ['PATCH', 'HEAD', 'OPTIONS', 123]) {
+    for (const badMethod of ['HEAD', 'OPTIONS', 'TRACE', 123]) {
       expect(() => envelope.validate({ method: badMethod, path: '/v1/Services', host: 'messaging.twilio.com' })).toThrowError(TwilioError);
     }
   });
 
-  // Story: Twilio raw_request rejects non-canonical paths, traversal, encoded slashes, full URLs, header smuggling, and method-override parameters
-  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criterion 3, Break-it Charter)
-  // Catches: path escape, URL/host override in path, caller-supplied Authorization headers, or _method / X-HTTP-Method-Override smuggling
-  it('rejects host/path traversal, encoded separators, caller headers, GET/DELETE bodies, and method-override smuggling', () => {
+  // Story: Twilio raw_request permits safe custom headers and form/JSON bodies up to 256 KiB while blocking auth/hop-by-hop/CRLF headers, oversized payloads, path traversal, and method-override smuggling
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criterion 3, Break-it Charter)
+  // Catches: path escape, URL/host override in path, blocked header injection (Authorization/Cookie/Host/Proxy-Authorization/CRLF), oversized headers or >256 KiB bodies, or _method smuggling
+  it('rejects host/path traversal, blocked/CRLF/oversized headers, >256 KiB bodies, GET/DELETE bodies, and method-override smuggling while accepting safe headers and JSON bodies', () => {
     const badPaths = [
       'https://evil.example/2010-04-01/Accounts.json',
       '//evil.example/2010-04-01/Accounts.json',
@@ -101,22 +140,56 @@ describe('TwilioRawRequestEnvelope', () => {
       expect(() => envelope.validate({ path }), `path=${ path }`).toThrowError(TwilioError);
     }
 
-    // Rejects any caller-supplied headers (including Authorization and X-HTTP-Method-Override).
-    expect(() => envelope.validate({
+    // Allows safe non-auth custom headers (e.g. Idempotency-Key, X-Twilio-Webhook-Enabled).
+    const withSafeHeaders = envelope.validate({
+      method: 'POST',
       path: `/2010-04-01/Accounts/${ ACCOUNT_SID }/Messages.json`,
-      headers: { Authorization: 'Basic ZmFrZQ==' },
-    })).toThrowError(TwilioError);
-    expect(() => envelope.validate({
-      path: `/2010-04-01/Accounts/${ ACCOUNT_SID }/Messages.json`,
-      headers: { 'X-HTTP-Method-Override': 'DELETE' },
-    })).toThrowError(TwilioError);
-    // Empty headers object is tolerated.
+      headers: { 'Idempotency-Key': 'idem-safe-001', 'X-Twilio-Webhook-Enabled': 'true' },
+      body: { To: '+15551234567', Body: 'Hello' },
+    });
+    expect(withSafeHeaders.headers).toEqual({
+      'Idempotency-Key': 'idem-safe-001',
+      'X-Twilio-Webhook-Enabled': 'true',
+    });
+
+    // Empty headers object is tolerated and omitted.
     expect(envelope.validate({
       path: `/2010-04-01/Accounts/${ ACCOUNT_SID }/Messages.json`,
       headers: {},
-    }).method).toBe('GET');
+    }).headers).toBeUndefined();
 
-    // Rejects method-override keys in query or body.
+    // Rejects blocked auth/cookie/host/hop-by-hop/proxy/forwarding headers.
+    const blockedHeaders: Array<Record<string, string>> = [
+      { Authorization: 'Basic ZmFrZQ==' },
+      { Cookie: 'session=stolen' },
+      { Host: 'evil.example' },
+      { 'Proxy-Authorization': 'Basic ZmFrZQ==' },
+      { 'Proxy-Connection': 'keep-alive' },
+      { 'X-Forwarded-For': '127.0.0.1' },
+      { 'Content-Type': 'application/json' },
+      { 'Content-Length': '99' },
+      { Connection: 'close' },
+      { 'Transfer-Encoding': 'chunked' },
+      { 'Idempotency-Key': 'val\r\nX-Injected: 1' },
+      { 'Idempotency-Key': 'a'.repeat(2_049) },
+      { 'Bad Header Name': 'val' },
+    ];
+    for (const headers of blockedHeaders) {
+      expect(() => envelope.validate({
+        path: `/2010-04-01/Accounts/${ ACCOUNT_SID }/Messages.json`,
+        headers,
+      }), `headers=${ JSON.stringify(headers) }`).toThrowError(TwilioError);
+    }
+
+    // Rejects >16 custom headers.
+    const tooManyHeaders: Record<string, string> = {};
+    for (let i = 0; i < 17; i++) tooManyHeaders[`X-Safe-${ i }`] = 'ok';
+    expect(() => envelope.validate({
+      path: `/2010-04-01/Accounts/${ ACCOUNT_SID }/Messages.json`,
+      headers: tooManyHeaders,
+    })).toThrowError(TwilioError);
+
+    // Rejects method-override keys in query, form body, and JSON body.
     for (const overrideKey of ['_method', 'X-HTTP-Method-Override', 'x_http_method_override', 'X-Method-Override']) {
       expect(() => envelope.validate({
         path: `/2010-04-01/Accounts/${ ACCOUNT_SID }/Messages.json`,
@@ -128,9 +201,17 @@ describe('TwilioRawRequestEnvelope', () => {
         path: `/2010-04-01/Accounts/${ ACCOUNT_SID }/Messages.json`,
         body: { [overrideKey]: 'DELETE' },
       })).toThrowError(TwilioError);
+
+      expect(() => envelope.validate({
+        method: 'POST',
+        path: '/v1/Services',
+        host: 'messaging.twilio.com',
+        bodyEncoding: 'json',
+        body: { [overrideKey]: 'DELETE' },
+      })).toThrowError(TwilioError);
     }
 
-    // Rejects bodies on GET and DELETE, and nested objects in query/body.
+    // Rejects bodies on GET and DELETE, nested objects in form mode, and >256 KiB bodies (413) in form or JSON mode.
     expect(() => envelope.validate({
       method: 'GET',
       path: `/2010-04-01/Accounts/${ ACCOUNT_SID }/Messages.json`,
@@ -148,6 +229,28 @@ describe('TwilioRawRequestEnvelope', () => {
       method: 'POST',
       path: `/2010-04-01/Accounts/${ ACCOUNT_SID }/Messages.json`,
       body: { Nested: { disallowed: true } },
+    })).toThrowError(TwilioError);
+
+    expect(() => envelope.validate({
+      method: 'POST',
+      path: `/2010-04-01/Accounts/${ ACCOUNT_SID }/Messages.json`,
+      body: { Body: 'x'.repeat(256 * 1024 + 1) },
+    })).toThrowError(expect.objectContaining({ status: 413 }));
+
+    expect(() => envelope.validate({
+      method: 'POST',
+      host: 'events.twilio.com',
+      path: '/v1/Subscriptions',
+      bodyEncoding: 'json',
+      body: { payload: 'x'.repeat(256 * 1024 + 1) },
+    })).toThrowError(expect.objectContaining({ status: 413 }));
+
+    expect(() => envelope.validate({
+      method: 'POST',
+      path: '/v1/Services',
+      host: 'messaging.twilio.com',
+      bodyEncoding: 'xml' as unknown as 'json',
+      body: { a: '1' },
     })).toThrowError(TwilioError);
   });
 
@@ -177,6 +280,16 @@ describe('TwilioRawRequestEnvelope', () => {
       },
       {
         method: 'POST',
+        path: `/2010-04-01/Accounts/${ ACCOUNT_SID }/IncomingPhoneNumbers/${ PHONE_SID }.json`,
+        body: { AccountSid: TARGET_SID },
+      },
+      {
+        method: 'PATCH',
+        path: `/2010-04-01/Accounts/${ TARGET_SID }.json`,
+        body: { Status: 'closed' },
+      },
+      {
+        method: 'PATCH',
         path: `/2010-04-01/Accounts/${ ACCOUNT_SID }/IncomingPhoneNumbers/${ PHONE_SID }.json`,
         body: { AccountSid: TARGET_SID },
       },
@@ -223,11 +336,18 @@ describe('TwilioRawRequestEnvelope', () => {
       `/2010-04-01/Accounts/${ ACCOUNT_SID }/`,
     )).toThrowError(TwilioError);
 
-    const validV1 = envelope.validateVersionedPageUrl(
-      'https://messaging.twilio.com/v1/Services?PageSize=20&Page=1',
-      'messaging.twilio.com',
+    const validV2010Regional = envelope.validateV2010PageUri(
+      `/2010-04-01/Accounts/${ ACCOUNT_SID }/Messages.json?Page=2`,
+      `/2010-04-01/Accounts/${ ACCOUNT_SID }/`,
+      'api.ie1.twilio.com',
     );
-    expect(validV1.origin).toBe('https://messaging.twilio.com');
+    expect(validV2010Regional.origin).toBe('https://api.ie1.twilio.com');
+
+    const validV1 = envelope.validateVersionedPageUrl(
+      'https://messaging.au1.twilio.com/v1/Services?PageSize=20&Page=1',
+      'messaging.au1.twilio.com',
+    );
+    expect(validV1.origin).toBe('https://messaging.au1.twilio.com');
 
     expect(() => envelope.validateVersionedPageUrl(
       'https://api.twilio.com/v1/Services?Page=1',
