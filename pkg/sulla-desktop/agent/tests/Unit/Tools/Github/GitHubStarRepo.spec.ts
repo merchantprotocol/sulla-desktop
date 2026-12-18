@@ -14,7 +14,11 @@ const mocks = vi.hoisted(() => ({
   getActiveAccountId:          vi.fn(async() => 'github-synthetic-account'),
   getIntegrationValue:         vi.fn(async() => ({ value: 'gho_synthetic_token' })),
   brokerRequestFor:            vi.fn((ctx: unknown, req: Record<string, unknown>) => ({ claims: ctx, ...req })),
-  brokerExecute:               vi.fn(async() => ({ status: 204, headers: { 'x-ratelimit-remaining': '4999' }, body: '' as unknown })),
+  brokerExecute:               vi.fn(async(): Promise<{ status: number; headers: Record<string, string>; body: unknown }> => ({
+    status:  204,
+    headers: { 'x-ratelimit-remaining': '4999' },
+    body:    '',
+  })),
 }));
 
 vi.mock('@pkg/vault-broker', () => ({

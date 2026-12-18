@@ -95,6 +95,7 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 
 function makeState(autoAttachLogs = false): SupportState {
   return {
+    version:  1,
     logging:  { sources: { desktop: true } },
     feedback: [],
     tickets:  [],
