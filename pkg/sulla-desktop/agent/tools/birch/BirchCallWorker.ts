@@ -8,7 +8,11 @@ import {
   BirchMcpClient,
   type BirchCallToolOptions,
 } from '../../integrations/birch/BirchMcpClient';
-import type { InputSchemaDef, ToolResponse } from '../base';
+import {
+  ToolInputValidationError,
+  type InputSchemaDef,
+  type ToolResponse,
+} from '../base';
 import { BirchToolBase } from './BirchToolBase';
 
 /**
@@ -50,6 +54,8 @@ export class BirchCallWorker extends BirchToolBase {
    * Preserves raw, uncoerced values for `timeout_ms` and `retry_on_rate_limit`
    * so BaseTool.parseInput never coerces invalid types (e.g. strings/numbers/null)
    * into booleans/numbers before strict BirchValidationError checks in `_validatedCall`.
+   * Rejects explicit `arguments: null` after `BaseTool.parseInput` so `null` is
+   * never silently coerced to `{}` while omitted/`undefined` `arguments` still default to `{}`.
    */
   protected parseInput(raw: unknown): Record<string, unknown> {
     let source: unknown = raw;
@@ -94,6 +100,13 @@ export class BirchCallWorker extends BirchToolBase {
     }
 
     const parsed = super.parseInput(inputForBase);
+
+    if (
+      Object.prototype.hasOwnProperty.call(sourceRecord, 'arguments') &&
+      sourceRecord.arguments === null
+    ) {
+      throw new ToolInputValidationError('Input validation failed:\nExpected object for arguments');
+    }
 
     if (hasTimeoutMs) {
       parsed.timeout_ms = sourceRecord.timeout_ms;
