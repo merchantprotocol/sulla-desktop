@@ -11,12 +11,12 @@ Sulla Files Agent Memory is the durable markdown document layer under `/mnt/sull
 
 ## Facts
 - Provisioned memory folders in Sulla Files are `Memory/`, `Memory/sulla/`, `Memory/claude-code/`, and `Memory/codex/`.
-- The canonical root pointer index is `/mnt/sulla-files/Memory/MEMORY.md` (host-mirrored at `~/sulla/files/Memory/MEMORY.md`).
+- The canonical root pointer index is `/mnt/sulla-files/Memory/MEMORY.md`, stored inside Sulla's managed Files service (not on the Mac host filesystem).
 - Agent writes under `Memory/` publish immediately with no Decide approval step unless per-file `require_approval = true` is explicitly set; every write is versioned and audited by the Files service.
 - Files under `Memory/` survive agent container and VM restarts, unlike container working directories and `/tmp`.
-- On normal chat turns (skipped in workflow runs), Sulla reads the host-mirrored `~/sulla/files/Memory/MEMORY.md` and injects it inside `<file_memory_index>` alongside `<brain_memory>`.
+- On normal chat turns (skipped in workflow runs and remote support sessions), Sulla reads `/mnt/sulla-files/Memory/MEMORY.md` directly from the Sulla Files service and injects it inside `<file_memory_index>` alongside `<brain_memory>`.
 - `<file_memory_index>` is capped at 200 lines and 8,192 bytes (8 KB) UTF-8 total; content beyond either limit is truncated with a truncation notice.
-- If Files sync is offline or paused, `<file_memory_index>` degrades gracefully to the last host-synced copy of `~/sulla/files/Memory/MEMORY.md`.
+- If the Sulla Files service is locked or unavailable, or if `Memory/MEMORY.md` is missing, `<file_memory_index>` is skipped gracefully without blocking the turn.
 - The two memory layers have distinct roles: eight-domain PostgreSQL memory stores automatic atomic sentences (facts, rules, lessons, preferences with provenance), while Files `Memory/` stores agent-maintained structured docs, runbooks, ledgers, and multi-section notes indexed by `Memory/MEMORY.md`.
 
 ## Rules
@@ -24,7 +24,7 @@ Sulla Files Agent Memory is the durable markdown document layer under `/mnt/sull
 - DO: Put full prose, procedures, ledgers, and multi-section notes in topic files under `Memory/sulla/` or the matching provider subfolder (`Memory/claude-code/`, `Memory/codex/`), then link them from `Memory/MEMORY.md`. Why: topic files keep the injected index small while keeping full detail one read away.
 - DO: Update existing memory files in place instead of creating `-v2`, `-new`, `-copy`, or `-final` copies. Why: Sulla Files already keeps full version history for every edit.
 - DO: Prune stale or broken links from `Memory/MEMORY.md` when a topic file is merged, renamed, or retired. Why: dead entries waste context budget and mislead future turns.
-- DO: Read `/mnt/sulla-files/Memory/MEMORY.md` directly in workflow runs or when verifying the latest edit during a turn. Why: auto-injection is skipped in workflow runs and reflects the host-synced copy from turn start.
+- DO: Read `/mnt/sulla-files/Memory/MEMORY.md` directly in workflow runs or when verifying the latest edit during a turn. Why: auto-injection is skipped in workflow runs and reflects the snapshot read from the Sulla Files service at turn start.
 - DON'T: Store secrets, credentials, API keys, private tokens, or crypto-wallet data in `Memory/`. Why: `Memory/` is plain markdown in Sulla Files and `MEMORY.md` is injected into prompts.
 - DON'T: Dump ephemeral scratch, worker briefs, logs, build output, test data, or temporary task status into `Memory/`. Why: scratch belongs in the container working directory or `/tmp`, and task status belongs in `Projects/<slug>/TASKS.md`.
 - DON'T: Duplicate atomic human preferences or short one-sentence rules into prose files when eight-domain memory already records them automatically. Why: keeping atomic sentences in Postgres and structured docs in `Memory/` avoids drift between layers.
