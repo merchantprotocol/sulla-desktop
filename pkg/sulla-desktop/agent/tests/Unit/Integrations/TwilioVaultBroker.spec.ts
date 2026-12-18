@@ -730,6 +730,239 @@ describe('Vault TwilioAuthority broker execution', () => {
     }
   });
 
+  // Story: Vault confirmation guards resist mixed-case paths, PUT writes, and query-string destructive triggers before decrypting credentials or contacting Twilio
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Epic D, Criterion 4, Opus TWILIO-MF-1)
+  // Catches: bypassing Vault confirm: true via mixed-case IncomingPhoneNumbers/pn... paths, PUT instead of POST, or Status=closed / AccountSid in query strings without a body
+  it('enforces pre-decrypt confirm: true across mixed-case paths, PUT destructive writes, and bodyless query-string triggers (TWILIO-MF-1)', async() => {
+    const host = defaultTwoAccountHost();
+    const authority = new TwilioAuthority(host.asHost(), async() => {}, () => MOCK_NOW);
+    const mixedCaseSubaccountSid = 'AC44444444444444444444444444aBcDeF';
+    const lowerPhoneSid = PHONE_SID.toLowerCase();
+
+    const confirmableDestructiveCases: Array<{ label: string; request: Partial<BrokerExecuteRequest> }> = [
+      {
+        label: 'POST mixed-case incomingphonenumbers.json',
+        request: {
+          method: 'POST',
+          url: `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/incomingphonenumbers.json`,
+          body: { PhoneNumber: '+15550009999' },
+        },
+      },
+      {
+        label: 'POST mixed-case IncomingPhoneNumbers/local.json',
+        request: {
+          method: 'POST',
+          url: `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/IncomingPhoneNumbers/local.json`,
+          body: { PhoneNumber: '+15550009999' },
+        },
+      },
+      {
+        label: 'POST mixed-case IncomingPhoneNumbers/tollfree.json',
+        request: {
+          method: 'POST',
+          url: `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/IncomingPhoneNumbers/tollfree.json`,
+          body: { PhoneNumber: '+18005550199' },
+        },
+      },
+      {
+        label: 'POST mixed-case IncomingPhoneNumbers/mobile.json',
+        request: {
+          method: 'POST',
+          url: `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/IncomingPhoneNumbers/mobile.json`,
+          body: { PhoneNumber: '+15550009998' },
+        },
+      },
+      {
+        label: 'POST mixed-case pn... number transfer with AccountSid',
+        request: {
+          method: 'POST',
+          url: `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/IncomingPhoneNumbers/${ lowerPhoneSid }.json`,
+          body: { AccountSid: SUBACCOUNT_SID },
+        },
+      },
+      {
+        label: 'POST mixed-case hex AC... subaccount close with Status=closed',
+        request: {
+          method: 'POST',
+          url: `https://api.twilio.com/2010-04-01/Accounts/${ mixedCaseSubaccountSid }.json`,
+          body: { Status: 'closed' },
+        },
+      },
+      {
+        label: 'PUT buy number',
+        request: {
+          method: 'PUT',
+          url: `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/IncomingPhoneNumbers.json`,
+          body: { PhoneNumber: '+15550009999' },
+        },
+      },
+      {
+        label: 'PUT close subaccount with Status=closed',
+        request: {
+          method: 'PUT',
+          url: `https://api.twilio.com/2010-04-01/Accounts/${ SUBACCOUNT_SID }.json`,
+          body: { Status: 'closed' },
+        },
+      },
+      {
+        label: 'PUT number transfer with AccountSid',
+        request: {
+          method: 'PUT',
+          url: `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/IncomingPhoneNumbers/${ PHONE_SID }.json`,
+          body: { AccountSid: SUBACCOUNT_SID },
+        },
+      },
+      {
+        label: 'POST bodyless query-string Status=CLOSED subaccount close',
+        request: {
+          method: 'POST',
+          url: `https://api.twilio.com/2010-04-01/Accounts/${ SUBACCOUNT_SID }.json?Status=CLOSED`,
+        },
+      },
+      {
+        label: 'PUT bodyless query-string case-insensitive status=closed subaccount close',
+        request: {
+          method: 'PUT',
+          url: `https://api.twilio.com/2010-04-01/Accounts/${ SUBACCOUNT_SID }.json?sTaTuS=closed`,
+        },
+      },
+      {
+        label: 'POST bodyless query-string accountsid number transfer',
+        request: {
+          method: 'POST',
+          url: `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/IncomingPhoneNumbers/${ PHONE_SID }.json?accountsid=${ SUBACCOUNT_SID }`,
+        },
+      },
+      {
+        label: 'PUT bodyless query-string AccountSid number transfer on lowercase pn...',
+        request: {
+          method: 'PUT',
+          url: `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/IncomingPhoneNumbers/${ lowerPhoneSid }.json?AccountSid=${ SUBACCOUNT_SID }`,
+        },
+      },
+    ];
+
+    const invalidConfirms: unknown[] = [undefined, false, 'true', 1, {}];
+
+    for (const testCase of confirmableDestructiveCases) {
+      for (const badConfirm of invalidConfirms) {
+        const twilioOpts = badConfirm === undefined
+          ? { action: 'destructive_regression', deadlineAt: MOCK_NOW + 10_000 }
+          : { action: 'destructive_regression', confirm: badConfirm, deadlineAt: MOCK_NOW + 10_000 };
+        await expect(
+          authority.execute(makeTwilioRequest({ ...testCase.request, twilio: twilioOpts })),
+          `${ testCase.label } with confirm=${ JSON.stringify(badConfirm) }`,
+        ).rejects.toMatchObject({ code: 'invalid_operation', status: 400 });
+      }
+    }
+
+    // Lowercase ac... subaccount path with Status=closed fails closed with 400 before decrypt/wire send.
+    for (const confirmVal of [...invalidConfirms, true]) {
+      const twilioOpts = confirmVal === undefined
+        ? { action: 'destructive_regression', deadlineAt: MOCK_NOW + 10_000 }
+        : { action: 'destructive_regression', confirm: confirmVal, deadlineAt: MOCK_NOW + 10_000 };
+      await expect(
+        authority.execute(makeTwilioRequest({
+          method: 'POST',
+          url: `https://api.twilio.com/2010-04-01/Accounts/${ SUBACCOUNT_SID.toLowerCase() }.json`,
+          body: { Status: 'closed' },
+          twilio: twilioOpts,
+        })),
+        `POST lowercase ac... subaccount close with confirm=${ JSON.stringify(confirmVal) }`,
+      ).rejects.toMatchObject({ code: 'invalid_operation', status: 400 });
+    }
+
+    // Strict pre-decrypt guarantee: zero credential decryptions and zero wire dispatches.
+    expect(host.openCalls).toHaveLength(0);
+    expect(host.upstream.requests).toHaveLength(0);
+
+    // Strict raw boolean confirm: true permits all valid mixed-case / PUT / query-string destructive requests.
+    for (const testCase of confirmableDestructiveCases) {
+      const response = await authority.execute(makeTwilioRequest({
+        ...testCase.request,
+        twilio: { action: 'confirmed_regression', confirm: true, deadlineAt: MOCK_NOW + 10_000 },
+      }));
+      expect(response.status).toBe(200);
+    }
+    expect(host.upstream.requests).toHaveLength(confirmableDestructiveCases.length);
+
+    // Non-destructive POST/PUT updates still succeed without confirm.
+    const nonDestructiveUpdates = [
+      makeTwilioRequest({
+        method: 'PUT',
+        url: `https://api.twilio.com/2010-04-01/Accounts/${ SUBACCOUNT_SID }.json`,
+        body: { FriendlyName: 'Renamed Subaccount' },
+        twilio: { action: 'update_subaccount', deadlineAt: MOCK_NOW + 10_000 },
+      }),
+      makeTwilioRequest({
+        method: 'POST',
+        url: `https://api.twilio.com/2010-04-01/Accounts/${ SUBACCOUNT_SID }.json?FriendlyName=ActiveSub`,
+        twilio: { action: 'update_subaccount', deadlineAt: MOCK_NOW + 10_000 },
+      }),
+      makeTwilioRequest({
+        method: 'PUT',
+        url: `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/IncomingPhoneNumbers/${ PHONE_SID }.json`,
+        body: { FriendlyName: 'Synthetic Line' },
+        twilio: { action: 'update_number', deadlineAt: MOCK_NOW + 10_000 },
+      }),
+    ];
+    for (const req of nonDestructiveUpdates) {
+      const res = await authority.execute(req);
+      expect(res.status).toBe(200);
+    }
+    expect(host.upstream.requests).toHaveLength(confirmableDestructiveCases.length + nonDestructiveUpdates.length);
+  });
+
+  // Story: Vault URL hygiene allows valid percent-encoded pagination and filter query values while blocking path smuggling, fragments, and raw backslashes
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Epic D, Criterion 3, Opus TWILIO-MF-2)
+  // Catches: rejecting valid Twilio PageToken/FriendlyName query strings with %2F/%5C/%2E/;, or permitting path traversal/%00/fragments/backslashes through target()
+  it('permits encoded %2F/%5C/%2E and semicolons in query strings while rejecting them in paths and blocking # or \\ anywhere (TWILIO-MF-2)', async() => {
+    const host = defaultTwoAccountHost();
+    const authority = new TwilioAuthority(host.asHost(), async() => {}, () => MOCK_NOW);
+
+    const allowedQueryUrls = [
+      `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Messages.json?PageToken=abc%2Fdef%2E1`,
+      `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/IncomingPhoneNumbers.json?FriendlyName=Ops+%2F+Main%3Btest`,
+      `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Messages.json?PageToken=tok%5C1;v2`,
+      'https://messaging.twilio.com/v1/Services?PageToken=next%2Fpage%2E2%5C3',
+    ];
+
+    for (const url of allowedQueryUrls) {
+      const response = await authority.execute(makeTwilioRequest({ url }));
+      expect(response.status).toBe(200);
+    }
+    expect(host.upstream.requests).toHaveLength(allowedQueryUrls.length);
+    expect(host.upstream.requests.map(req => req.url)).toEqual(allowedQueryUrls);
+
+    host.upstream.requests.length = 0;
+    host.openCalls.length = 0;
+
+    const blockedUrls = [
+      // Forbidden sequences in the path (before ?)
+      `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }%2fMessages.json`,
+      `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }%5cMessages.json`,
+      `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/%2e%2e/Messages.json`,
+      `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Messages%00.json`,
+      `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID };matrix=1/Messages.json`,
+      `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/../Messages.json`,
+      `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Messages%00.json?PageSize=5`,
+      // Fragments (#) and raw backslashes (\) anywhere in URL, including query string
+      `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Messages.json#frag`,
+      `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Messages.json?PageToken=abc#frag`,
+      `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }\\Messages.json`,
+      `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Messages.json?PageToken=abc\\def`,
+    ];
+
+    for (const url of blockedUrls) {
+      await expect(
+        authority.execute(makeTwilioRequest({ url })),
+        `blocked URL: ${ url }`,
+      ).rejects.toMatchObject({ code: 'invalid_operation', status: 400 });
+    }
+    expect(host.openCalls).toHaveLength(0);
+    expect(host.upstream.requests).toHaveLength(0);
+  });
+
   // Story: Twilio secrets and Basic Auth headers are redacted from upstream responses, errors, and audit records
   // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criterion 2, Break-it Charter)
   // Catches: upstream echo or Vault error/audit logging leaking api_key_secret, auth_token, or base64 Basic Auth credentials
