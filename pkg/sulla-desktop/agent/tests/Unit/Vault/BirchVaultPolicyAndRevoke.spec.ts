@@ -203,7 +203,7 @@ class SyntheticBirchVaultHost {
   getStoredProperties(integrationRef: string): Record<string, string> {
     const entry = this.itemsByRef.get(integrationRef);
     if (!entry) return {};
-    const parsed = JSON.parse((entry.row.ciphertext as { plaintext: string }).plaintext) as VaultItemPlaintext;
+    const parsed = JSON.parse((entry.row.ciphertext as unknown as { plaintext: string }).plaintext) as VaultItemPlaintext;
     return { ...(parsed.integration?.properties ?? {}) };
   }
 
