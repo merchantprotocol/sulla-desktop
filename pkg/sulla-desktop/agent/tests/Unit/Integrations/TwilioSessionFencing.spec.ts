@@ -265,6 +265,45 @@ describe('TwilioToolSessionResolver host-local & HTTP authorization', () => {
     await expect(f.resolver.resolveSession('bearer-twilio-a', 'twilio_send_message', signal))
       .rejects.toMatchObject({ status: 403, message: expect.stringContaining('invalid or expired') });
   });
+
+  // Story: TwilioToolSessionResolver bounds sessionExpiresAt by session.expiresAt rather than the 5-minute broker JWT exp so 10-minute Decide waits are never truncated at 5 minutes
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criterion 8, TWILIO-R2-MF-5)
+  // Catches: clamping sessionExpiresAt to execution.exp (5 min) and rejecting revalidate() during a 6-to-10-minute Decide approval wait
+  it('uses session.expiresAt instead of 5-minute execution.exp so 10-minute Decide waits revalidate cleanly (TWILIO-R2-MF-5)', async() => {
+    const fifteenMinutesMs = 15 * 60_000;
+    const f = makeLocalResolverFixture({
+      id:              'bearer-long-wait',
+      clerk:           'local',
+      clerkGeneration: 'host-gen-long',
+      state:           {
+        metadata: {
+          agentId:          'agent-synthetic',
+          threadId:         'thread-synthetic',
+          allowedToolNames: ['twilio_send_message'],
+        },
+      } as unknown as BaseThreadState,
+      createdAt:  FIXED_NOW,
+      lastUsedAt: FIXED_NOW,
+      expiresAt:  FIXED_NOW + fifteenMinutesMs,
+      ttlMs:      fifteenMinutesMs,
+    });
+
+    const caller = await f.resolver.resolveSession('bearer-long-wait', 'twilio_send_message', new AbortController().signal);
+    expect(caller.signal?.aborted).toBe(false);
+
+    // Advance fake clock 7 minutes: past the 5-minute broker execution.exp (300s) but still within the 15-minute session.expiresAt.
+    f.setNow(FIXED_NOW + 7 * 60_000);
+    expect(caller.signal?.aborted).toBe(false);
+    const refreshed = await caller.revalidate?.();
+    expect(refreshed?.exp).toBe(Math.floor((FIXED_NOW + 7 * 60_000) / 1_000) + 300);
+
+    // Advancing past session.expiresAt still fails closed with 403.
+    f.setNow(FIXED_NOW + fifteenMinutesMs + 1_000);
+    await expect(caller.revalidate?.()).rejects.toMatchObject({
+      status:  403,
+      message: expect.stringContaining('expired'),
+    });
+  });
 });
 
 describe('TwilioToolSessionResolver forwarded container session fencing', () => {
@@ -434,7 +473,7 @@ describe('TwilioToolSessionResolver forwarded container session fencing', () => 
     ['pod_id mismatch', (f: Awaited<ReturnType<typeof makeForwardedFixture>>) => ({ sessionId: f.session.id, context: { ...f.forwardedContext, pod_id: 'other-pod' } })],
     ['job_id mismatch', (f: Awaited<ReturnType<typeof makeForwardedFixture>>) => ({ sessionId: f.session.id, context: { ...f.forwardedContext, job_id: 'other-job' } })],
     ['thread_id mismatch', (f: Awaited<ReturnType<typeof makeForwardedFixture>>) => ({ sessionId: f.session.id, context: { ...f.forwardedContext, thread_id: 'other-thread' } })],
-    ['task_index mismatch', (f: Awaited<ReturnType<typeof makeForwardedFixture>>) => ({ sessionId: f.session.id, context: { ...f.forwardedContext, task_index: binding.taskIndex + 1 } })],
+    ['task_index mismatch', (f: Awaited<ReturnType<typeof makeForwardedFixture>>) => ({ sessionId: f.session.id, context: { ...f.forwardedContext, task_index: (binding.taskIndex ?? 0) + 1 } })],
     ['device_id mismatch', (f: Awaited<ReturnType<typeof makeForwardedFixture>>) => ({ sessionId: f.session.id, context: { ...f.forwardedContext, device_id: 'other-device' } })],
   ])('refuses forwarded call on %s before issuing broker context', async(_label, makeInput) => {
     const f = await makeForwardedFixture();
@@ -576,6 +615,126 @@ describe('TwilioToolSessionResolver forwarded container session fencing', () => 
       }
     },
   );
+
+  // Story: TwilioToolSessionResolver keeps strict container-lease fencing for iss "sulla-desktop" even with on_server: true, permits verified remote relayed contexts with on_server: true, and propagates wsChannel onto TwilioCaller.channel
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criteria 8, 9)
+  // Catches: local sulla-desktop callers bypassing container fencing via on_server: true without a session, breaking remote server-agent relay, or dropping wsChannel needed for askFirst Decide card routing
+  it('fences iss "sulla-desktop" with on_server: true, permits verified remote relayed contexts with on_server: true, and propagates wsChannel', async() => {
+    const f = await makeForwardedFixture();
+    try {
+      // 1. Local iss "sulla-desktop" with on_server: true and sessionId: undefined MUST NOT enter remote sessionless branch.
+      await expect(f.resolver.bindForwarded(
+        f.worker,
+        toolName,
+        undefined,
+        { ...f.forwardedContext, iss: 'sulla-desktop', on_server: true },
+        new AbortController().signal,
+        'alpha',
+      )).rejects.toMatchObject({ status: 403, message: expect.stringContaining(TWILIO_CONTAINER_DENIAL) });
+      expect(f.issueLocalBrokerContext).not.toHaveBeenCalled();
+
+      // 2. Verified remote relayed context (iss "sulla-server" or "sulla-cloud", sessionId: undefined) binds with on_server: true.
+      for (const remoteIssuer of ['sulla-server', 'sulla-cloud'] as const) {
+        const remoteWorker = { bindTwilioCaller: vi.fn() } as any;
+        const remoteContext: ToolExecutionContext = {
+          ...BASE_EXECUTION_CONTEXT,
+          iss:       remoteIssuer,
+          aud:       'sulla-tools',
+          sub:       binding.subject,
+          org_id:    binding.orgId,
+          agent_id:  'remote-agent-1',
+          pod_id:    'remote-pod-1',
+          thread_id: 'remote-thread-1',
+          exp:       Math.floor(Date.now() / 1_000) + 300,
+          scopes:    ['twilio/*'],
+        };
+        const state = await f.resolver.bindForwarded(
+          remoteWorker,
+          toolName,
+          undefined,
+          remoteContext,
+          new AbortController().signal,
+          'alpha',
+        );
+        expect(state).toBeUndefined();
+        const caller = remoteWorker.bindTwilioCaller.mock.calls[0]?.[0] as TwilioCaller;
+        expect(caller.execution).toMatchObject({
+          agent_id:  'remote-agent-1',
+          pod_id:    'remote-pod-1',
+          thread_id: 'remote-thread-1',
+          on_server: true,
+        });
+        expect(caller.toolName).toBe(toolName);
+      }
+
+      // 3. Remote relayed context with wrong scope or mismatched broker subject fails closed with 403.
+      await expect(f.resolver.bindForwarded(
+        { bindTwilioCaller: vi.fn() } as any,
+        toolName,
+        undefined,
+        {
+          ...BASE_EXECUTION_CONTEXT,
+          iss:    'sulla-server',
+          sub:    binding.subject,
+          org_id: binding.orgId,
+          scopes: ['slack/*'],
+          exp:    Math.floor(Date.now() / 1_000) + 300,
+        },
+        new AbortController().signal,
+      )).rejects.toMatchObject({ status: 403, message: expect.stringContaining(TWILIO_CONTAINER_DENIAL) });
+
+      await expect(f.resolver.bindForwarded(
+        { bindTwilioCaller: vi.fn() } as any,
+        toolName,
+        undefined,
+        {
+          ...BASE_EXECUTION_CONTEXT,
+          iss:    'sulla-server',
+          sub:    'different-subject-from-broker',
+          org_id: binding.orgId,
+          scopes: ['twilio/*'],
+          exp:    Math.floor(Date.now() / 1_000) + 300,
+        },
+        new AbortController().signal,
+      )).rejects.toMatchObject({ status: 403, message: expect.stringContaining(TWILIO_CONTAINER_DENIAL) });
+
+      // 4. wsChannel propagates onto TwilioCaller.channel for both container bindForwarded and host-local resolveSession.
+      (f.state.metadata as Record<string, unknown>).wsChannel = 'mobile-relay';
+      const channelWorker = { bindTwilioCaller: vi.fn() } as any;
+      await f.resolver.bindForwarded(
+        channelWorker,
+        toolName,
+        f.session.id,
+        f.forwardedContext,
+        new AbortController().signal,
+        'alpha',
+      );
+      expect((channelWorker.bindTwilioCaller.mock.calls[0]?.[0] as TwilioCaller).channel).toBe('mobile-relay');
+
+      const localFixture = makeLocalResolverFixture({
+        id:              'bearer-ws-channel',
+        clerk:           'local',
+        clerkGeneration: 'host-gen-ws',
+        state:           {
+          metadata: {
+            agentId:          'agent-synthetic',
+            threadId:         'thread-synthetic',
+            wsChannel:        'sulla-desktop',
+            allowedToolNames: ['twilio_list_numbers'],
+          },
+        } as unknown as BaseThreadState,
+        createdAt:  FIXED_NOW,
+        lastUsedAt: FIXED_NOW,
+        expiresAt:  FIXED_NOW + 30_000,
+        ttlMs:      30_000,
+      });
+      const localCaller = await localFixture.resolver.resolveSession('bearer-ws-channel', 'twilio_list_numbers', new AbortController().signal);
+      expect(localCaller.channel).toBe('sulla-desktop');
+      expect(localCaller.toolName).toBe('twilio_list_numbers');
+    } finally {
+      await f.release();
+    }
+  });
 });
 
 describe('MCPServerHost & graphToolSurface Twilio caller binding', () => {

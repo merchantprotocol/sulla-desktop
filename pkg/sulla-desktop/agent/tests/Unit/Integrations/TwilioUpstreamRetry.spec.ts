@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BrokerAuditRecorder } from '../../../../../../services/sulla-vault/src/localAuthority/BrokerAuditRecorder.js';
 import { LocalVaultError } from '../../../../../../services/sulla-vault/src/localAuthority/LocalVaultError.js';
 import { TwilioAuthority } from '../../../../../../services/sulla-vault/src/localAuthority/TwilioAuthority.js';
+import { TwilioRetryPolicy } from '../../../../../../services/sulla-vault/src/localAuthority/TwilioRetryPolicy.js';
 import { UpstreamHttpClient } from '../../../../../../services/sulla-vault/src/localAuthority/UpstreamHttpClient';
 
 import type { BrokerExecuteRequest, BrokerExecuteResponse } from '../../../../../../services/sulla-vault/src/contracts.js';
@@ -338,10 +339,10 @@ describe('TwilioAuthority retry and at-most-once write semantics', () => {
     expect(revoked.sendCalls).toHaveLength(1);
   });
 
-  // Story: Non-idempotent Twilio writes (POST/PUT/DELETE) attempt at most once to prevent duplicate calls, texts, or charges
-  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criterion 6, Break-it Charter)
-  // Catches: retrying POST/PUT/DELETE on 429/503/transport error, causing double-dials, double-texts, or duplicate number purchases
-  it('attempts POST, PUT, and DELETE at most once (allowPreTlsRetries: false), returning 429 with sanitized retry-after or 502 twilio_write_outcome_unknown', async() => {
+  // Story: Non-idempotent Twilio writes (POST/PUT/PATCH/DELETE) attempt at most once to prevent duplicate calls, texts, or charges
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criterion 6, Break-it Charter)
+  // Catches: retrying POST/PUT/PATCH/DELETE on 429/503/transport error, causing double-dials, double-texts, or duplicate number purchases
+  it('attempts POST, PUT, PATCH, and DELETE at most once (allowPreTlsRetries: false), returning 429 with sanitized retry-after or 502 twilio_write_outcome_unknown', async() => {
     // 1. POST 429: zero retries, sanitized retry-after, allowPreTlsRetries === false.
     const postRateLimited = createRetryFixture({
       responses: [
@@ -391,11 +392,38 @@ describe('TwilioAuthority retry and at-most-once write semantics', () => {
         twilio: { action: 'raw_request' },
       },
       {
+        method: 'PATCH',
+        url: 'https://messaging.twilio.com/v1/Services/MG11111111111111111111111111111111',
+        body: { friendly_name: 'Patched' },
+        bodyEncoding: 'json',
+        twilio: { action: 'raw_request' },
+      },
+      {
         method: 'DELETE',
         url: `https://api.twilio.com/2010-04-01/Accounts/${ ACCOUNT_SID }/IncomingPhoneNumbers/${ PHONE_SID }.json`,
         twilio: { action: 'release_number', confirm: true },
       },
     ];
+
+    // PATCH 429 must also never retry.
+    const patchRateLimited = createRetryFixture({
+      responses: [
+        { status: 429, headers: { 'retry-after': '4' }, body: '{"message":"slow down"}' },
+        { status: 200, headers: {}, body: '{"sid":"MG_SHOULD_NOT_SEND"}' },
+      ],
+    });
+    const patch429 = await patchRateLimited.authority.execute(patchRateLimited.request({
+      method: 'PATCH',
+      url: 'https://messaging.twilio.com/v1/Services/MG11111111111111111111111111111111',
+      body: { friendly_name: 'Patched' },
+      bodyEncoding: 'json',
+      twilio: { action: 'raw_request', deadlineAt: patchRateLimited.getNow() + 15_000 },
+    }));
+    expect(patch429.status).toBe(429);
+    expect(patch429.headers['retry-after']).toBe('4');
+    expect(patch429.headers['x-sulla-twilio-write']).toBe('true');
+    expect(patchRateLimited.sendCalls).toEqual([{ method: 'PATCH', allowPreTlsRetries: false }]);
+    expect(patchRateLimited.waitCalls).toHaveLength(0);
 
     for (const writeCase of writeCases) {
       const f = createRetryFixture({
@@ -411,6 +439,18 @@ describe('TwilioAuthority retry and at-most-once write semantics', () => {
       expect(f.sendCalls).toEqual([{ method: writeCase.method!, allowPreTlsRetries: false }]);
       expect(f.waitCalls).toHaveLength(0);
     }
+  });
+
+  // Story: TwilioRetryPolicy grants a 60s extended deadline for download_recording and list_usage and 30s default deadline for standard actions
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criteria 3, 6)
+  // Catches: cutting off large recording downloads or usage reports at the 30s default deadline or inflating standard call budgets
+  it('applies 60s deadline budget for download_recording and list_usage and 30s default for standard actions', () => {
+    const policy = new TwilioRetryPolicy();
+    expect(policy.budgetForAction('download_recording')).toBe(60_000);
+    expect(policy.budgetForAction('list_usage')).toBe(60_000);
+    expect(policy.budgetForAction('list_messages')).toBe(30_000);
+    expect(policy.budgetForAction('make_call')).toBe(30_000);
+    expect(policy.budgetForAction(undefined)).toBe(30_000);
   });
 });
 

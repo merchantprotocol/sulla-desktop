@@ -3,17 +3,27 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { EventEmitter } from 'node:events';
+
 import { describe, expect, it, vi } from 'vitest';
 
 import { BrokerAuditRecorder } from '../../../../../../services/sulla-vault/src/localAuthority/BrokerAuditRecorder.js';
 import { BrokerExecutionService } from '../../../../../../services/sulla-vault/src/localAuthority/BrokerExecutionService.js';
 import { BrokerRequestPreparer } from '../../../../../../services/sulla-vault/src/localAuthority/BrokerRequestPreparer.js';
+import { BufferedBrokerResponseReader } from '../../../../../../services/sulla-vault/src/localAuthority/BufferedBrokerResponseReader.js';
 import { IntegrationAccountMetadataReader } from '../../../../../../services/sulla-vault/src/localAuthority/IntegrationAccountMetadataReader.js';
 import { IntegrationAccountService } from '../../../../../../services/sulla-vault/src/localAuthority/IntegrationAccountService.js';
+import {
+  APPROVAL_TTL_MS,
+  MAX_STREAM_BYTES,
+  PENDING_APPROVAL_TTL_MS,
+} from '../../../../../../services/sulla-vault/src/localAuthority/LocalAuthorityLimits.js';
 import { LocalVaultError } from '../../../../../../services/sulla-vault/src/localAuthority/LocalVaultError.js';
 import { TwilioAuthority } from '../../../../../../services/sulla-vault/src/localAuthority/TwilioAuthority.js';
+import { TwilioHostPolicy } from '../../../../../../services/sulla-vault/src/localAuthority/TwilioHostPolicy.js';
 import { TrustedIntegrationOrigins } from '../../../../../../services/sulla-vault/src/operationPolicies/TrustedIntegrationOrigins.js';
 
+import type { IncomingMessage } from 'node:http';
 import type { BrokerExecuteRequest, BrokerExecuteResponse } from '../../../../../../services/sulla-vault/src/contracts.js';
 import type { LocalAuthorityHost } from '../../../../../../services/sulla-vault/src/localAuthority/LocalAuthorityHost.js';
 import type { BrokerStreamSink, ItemRow } from '../../../../../../services/sulla-vault/src/localAuthority/LocalAuthorityTypes.js';
@@ -35,13 +45,8 @@ const BETA_AUTH_TOKEN = 'b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5';
 const PHONE_SID = 'PN33333333333333333333333333333333';
 const SUBACCOUNT_SID = 'AC44444444444444444444444444444444';
 
-const TWILIO_HOSTS = [
-  'api.twilio.com',
-  'messaging.twilio.com',
-  'voice.twilio.com',
-  'trusthub.twilio.com',
-  'lookups.twilio.com',
-];
+const TWILIO_TRUSTED_ORIGINS = ['twilio.com'];
+const RECORDING_SID = 'RE55555555555555555555555555555555';
 
 const MOCK_NOW = Date.parse('2026-12-17T12:00:00Z');
 
@@ -52,6 +57,7 @@ interface CapturedUpstreamCall {
   body: unknown;
   responseType: string | undefined;
   allowPreTlsRetries: boolean | undefined;
+  maxResponseBytes: number | undefined;
 }
 
 interface StoredTwilioAccount {
@@ -64,7 +70,7 @@ function defaultPolicy(overrides: Record<string, unknown> = {}) {
     mode: 'agents',
     level: 'autofill',
     agents: [] as string[],
-    sites: [...TWILIO_HOSTS],
+    sites: [...TWILIO_TRUSTED_ORIGINS],
     expiresAt: null,
     askFirst: false,
     allowServerAgents: false,
@@ -134,6 +140,8 @@ class SyntheticTwilioUpstream {
     _timeline?: unknown,
     _signal?: AbortSignal,
     allowPreTlsRetries?: boolean,
+    _beforeAttempt?: () => void,
+    maxResponseBytes?: number,
   ): Promise<BrokerExecuteResponse> {
     const call: CapturedUpstreamCall = {
       url: target.toString(),
@@ -142,6 +150,7 @@ class SyntheticTwilioUpstream {
       body,
       responseType,
       allowPreTlsRetries,
+      maxResponseBytes,
     };
     this.requests.push(call);
     return typeof this.nextResponse === 'function' ? await this.nextResponse(call) : this.nextResponse;
@@ -155,6 +164,12 @@ class SyntheticTwilioVaultHost {
   readonly auditRows: Record<string, unknown>[] = [];
   readonly openCalls: string[] = [];
   readonly accounts = new Map<string, StoredTwilioAccount>();
+  readonly pendingApprovals = new Map<string, number>();
+  readonly approvals = new Map<string, { digest: string; expiresAt: number }>();
+  readonly config = {
+    approvalServiceId: DESKTOP_ID,
+    approvalServiceToken: DESKTOP_TOKEN,
+  };
   activeAccountId: string | null = 'alpha';
   readonly itemRepository: LocalAuthorityHost['itemRepository'];
   readonly localStore: LocalAuthorityHost['localStore'];
@@ -407,36 +422,57 @@ describe('Vault TwilioAuthority broker execution', () => {
     expect(host.upstream.requests).toHaveLength(0);
   });
 
-  // Story: Unsupported Twilio regions fail closed before any upstream call so credentials are never sent to the wrong regional endpoint
-  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criterion 3)
-  // Catches: sending us1 requests with credentials configured for a non-us1 region such as ie1
-  it('fails closed with 400 when account region is not us1', async() => {
+  // Story: Valid Twilio regions matching [a-z]{2}\d (ie1, au1, de1, sg1) succeed while malformed regions fail closed with 400 before any upstream call
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criterion 3)
+  // Catches: rejecting valid regional accounts like ie1/au1 or accepting malformed regions like eu-west-1 or US1
+  it('accepts valid [a-z]{2}\\d regions (ie1, au1, de1, sg1) and fails closed with 400 on malformed regions', async() => {
     const host = new SyntheticTwilioVaultHost([
-      ['eu', makeAccount('eu', {
-        account_sid: ALPHA_SID,
-        auth_token: ALPHA_AUTH_TOKEN,
-        region: 'ie1',
-      })],
+      ['ie', makeAccount('ie', { account_sid: ALPHA_SID, auth_token: ALPHA_AUTH_TOKEN, region: 'ie1' })],
+      ['au', makeAccount('au', { account_sid: ALPHA_SID, auth_token: ALPHA_AUTH_TOKEN, region: 'au1' })],
+      ['bad-upper', makeAccount('bad-upper', { account_sid: ALPHA_SID, auth_token: ALPHA_AUTH_TOKEN, region: 'US1' })],
+      ['bad-long', makeAccount('bad-long', { account_sid: ALPHA_SID, auth_token: ALPHA_AUTH_TOKEN, region: 'eu-west-1' })],
+      ['bad-two-digits', makeAccount('bad-two-digits', { account_sid: ALPHA_SID, auth_token: ALPHA_AUTH_TOKEN, region: 'us10' })],
     ]);
     const authority = new TwilioAuthority(host.asHost(), async() => {}, () => MOCK_NOW);
 
-    await expect(authority.execute(makeTwilioRequest({
-      ref: { integrationId: 'twilio', accountId: 'eu' },
-    }))).rejects.toMatchObject({ code: 'invalid_operation', status: 400 });
-    expect(host.upstream.requests).toHaveLength(0);
+    const ieRes = await authority.execute(makeTwilioRequest({
+      ref: { integrationId: 'twilio', accountId: 'ie' },
+      url: `https://api.ie1.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Messages.json`,
+    }));
+    expect(ieRes.status).toBe(200);
+
+    const auRes = await authority.execute(makeTwilioRequest({
+      ref: { integrationId: 'twilio', accountId: 'au' },
+      url: 'https://messaging.au1.twilio.com/v1/Services',
+    }));
+    expect(auRes.status).toBe(200);
+
+    for (const badId of ['bad-upper', 'bad-long', 'bad-two-digits']) {
+      await expect(authority.execute(makeTwilioRequest({
+        ref: { integrationId: 'twilio', accountId: badId },
+      }))).rejects.toMatchObject({ code: 'invalid_operation', status: 400 });
+    }
+    expect(host.upstream.requests).toHaveLength(2);
   });
 
-  // Story: Vault enforces strict AgentPolicyGate autofill access and fails closed on metadata-only or askFirst policies
-  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criteria 2, 3)
-  // Catches: allowing API egress when an account is restricted to metadata-only, askFirst: true, or another agent
-  it('rejects metadata-only policy, askFirst: true, and unauthorized agents with 403 policy_denied', async() => {
+  // Story: Vault enforces AgentPolicyGate autofill access (failing closed on metadata-only/unauthorized agents) and returns digest-bound HTTP 428 approval_required with zero-secret approvalContext for askFirst: true
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criteria 2, 8, Break-it Charter)
+  // Catches: allowing metadata-only/unauthorized egress, failing to enforce askFirst 428 approval, leaking secrets into approvalContext, or allowing approvalId replay/tampering/expiry bypass
+  it('rejects metadata-only/unauthorized policies with 403 and enforces single-use digest-bound 428 approval_required for askFirst: true', async() => {
+    let currentNow = MOCK_NOW;
     const host = new SyntheticTwilioVaultHost([
       ['meta-only', makeAccount('meta-only', {
         account_sid: ALPHA_SID,
         auth_token: ALPHA_AUTH_TOKEN,
       }, { itemPolicy: defaultPolicy({ level: 'metadata' }) })],
+      ['meta-ask-first', makeAccount('meta-ask-first', {
+        account_sid: ALPHA_SID,
+        auth_token: ALPHA_AUTH_TOKEN,
+      }, { itemPolicy: defaultPolicy({ level: 'metadata', askFirst: true }) })],
       ['ask-first', makeAccount('ask-first', {
         account_sid: ALPHA_SID,
+        api_key_sid: ALPHA_KEY_SID,
+        api_key_secret: ALPHA_KEY_SECRET,
         auth_token: ALPHA_AUTH_TOKEN,
       }, { itemPolicy: defaultPolicy({ level: 'autofill', askFirst: true }) })],
       ['other-agent', makeAccount('other-agent', {
@@ -451,14 +487,115 @@ describe('Vault TwilioAuthority broker execution', () => {
         plaintextPolicy: defaultPolicy({ level: 'autofill' }),
       })],
     ]);
-    const authority = new TwilioAuthority(host.asHost(), async() => {}, () => MOCK_NOW);
+    const authority = new TwilioAuthority(host.asHost(), async() => {}, () => currentNow);
+    const executionService = new BrokerExecutionService(host.asHost(), () => currentNow);
 
-    for (const accountId of ['meta-only', 'ask-first', 'other-agent', 'col-overrides-plaintext']) {
+    // 1. Metadata-only (including metadata + askFirst), unauthorized agent, and column-policy override stay 403 policy_denied.
+    for (const accountId of ['meta-only', 'meta-ask-first', 'other-agent', 'col-overrides-plaintext']) {
       await expect(authority.execute(makeTwilioRequest({
         ref: { integrationId: 'twilio', accountId },
       }))).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
     }
     expect(host.upstream.requests).toHaveLength(0);
+
+    // 2. askFirst: true on autofill account returns 428 approval_required with pending operationId (10 min TTL) and zero-secret approvalContext.
+    const askReq = makeTwilioRequest({
+      ref: { integrationId: 'twilio', accountId: 'ask-first' },
+      method: 'POST',
+      url: `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Messages.json?ApiKey=${ ALPHA_KEY_SECRET }&FriendlyName=SafeLabel`,
+      body: { To: '+15559990000', From: '+15551110001', Body: `Msg ${ ALPHA_KEY_SECRET }`, AuthToken: ALPHA_AUTH_TOKEN },
+      headers: { 'Idempotency-Key': 'idem-ask-1' },
+      twilio: { action: 'send_message', deadlineAt: currentNow + 30_000 },
+    });
+    let challenge: LocalVaultError | undefined;
+    try {
+      await authority.execute(askReq);
+    } catch (error) {
+      challenge = error as LocalVaultError;
+    }
+    expect(challenge).toMatchObject({ code: 'approval_required', status: 428 });
+    const operationId = challenge!.message;
+    expect(operationId.length).toBeGreaterThan(20);
+    expect(host.pendingApprovals.get(operationId)).toBe(currentNow + PENDING_APPROVAL_TTL_MS);
+    expect(challenge?.approvalContext).toMatchObject({
+      integrationId: 'twilio',
+      accountId: 'ask-first',
+      host: 'api.twilio.com',
+      method: 'POST',
+      requesterAgentId: 'synthetic-agent',
+      action: 'send_message',
+      changes: expect.objectContaining({ to: '+15559990000', from: '+15551110001' }),
+    });
+    const serializedContext = JSON.stringify(challenge?.approvalContext);
+    expect(serializedContext).not.toContain(ALPHA_KEY_SECRET);
+    expect(serializedContext).not.toContain(ALPHA_AUTH_TOKEN);
+    expect(challenge?.approvalContext?.query).toContain('ApiKey=[REDACTED]');
+    expect(host.upstream.requests).toHaveLength(0);
+
+    // 3. Approve via BrokerExecutionService.approve() -> mints single-use approvalId (2 min TTL), cannot be approved twice.
+    currentNow += 45_000; // Simulate >30s human think time!
+    const minted = executionService.approve(DESKTOP_ID, DESKTOP_TOKEN, operationId);
+    expect(minted.expiresAt).toBe(currentNow + APPROVAL_TTL_MS);
+    expect(() => executionService.approve(DESKTOP_ID, DESKTOP_TOKEN, operationId))
+      .toThrowError(expect.objectContaining({ code: 'approval_not_pending', status: 404 }));
+
+    // 4. Retrying with approvalId AND a fresh deadlineAt (>30s later, excluded from digest) succeeds!
+    const approvedRes = await authority.execute({
+      ...askReq,
+      approvalId: minted.approvalId,
+      twilio: { action: 'send_message', deadlineAt: currentNow + 30_000 },
+    });
+    expect(approvedRes.status).toBe(200);
+    expect(host.upstream.requests).toHaveLength(1);
+
+    // 5. Replaying the consumed approvalId is rejected with 428 and zero upstream calls.
+    await expect(authority.execute({
+      ...askReq,
+      approvalId: minted.approvalId,
+      twilio: { action: 'send_message', deadlineAt: currentNow + 30_000 },
+    })).rejects.toMatchObject({ code: 'approval_required', status: 428 });
+    expect(host.upstream.requests).toHaveLength(1);
+
+    // 6. Tampering with URL, method, body, headers, or agent_id after approval fails with 428 and invalidates the approvalId.
+    const tamperCases: Array<{ label: string; mutate: (req: BrokerExecuteRequest) => BrokerExecuteRequest }> = [
+      { label: 'mutated url', mutate: r => ({ ...r, url: `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Calls.json` }) },
+      { label: 'mutated method', mutate: r => ({ ...r, method: 'PUT' }) },
+      { label: 'mutated body', mutate: r => ({ ...r, body: { To: '+15558887777', From: '+15551110001', Body: 'Tampered' } }) },
+      { label: 'mutated headers', mutate: r => ({ ...r, headers: { 'Idempotency-Key': 'idem-tampered' } }) },
+      { label: 'mutated agent_id', mutate: r => ({ ...r, claims: { ...r.claims, agent_id: 'other-synthetic-agent' } }) },
+    ];
+    for (const tc of tamperCases) {
+      let pendingOp = '';
+      try { await authority.execute({ ...askReq, twilio: { action: 'send_message', deadlineAt: currentNow + 30_000 } }); } catch (e) {
+        pendingOp = (e as LocalVaultError).message;
+      }
+      const approval = executionService.approve(DESKTOP_ID, DESKTOP_TOKEN, pendingOp);
+      await expect(
+        authority.execute(tc.mutate({
+          ...askReq,
+          approvalId: approval.approvalId,
+          twilio: { action: 'send_message', deadlineAt: currentNow + 30_000 },
+        })),
+        tc.label,
+      ).rejects.toMatchObject({ code: 'approval_required', status: 428 });
+      // Approval was burned on mismatch.
+      expect(host.approvals.has(approval.approvalId)).toBe(false);
+    }
+    expect(host.upstream.requests).toHaveLength(1);
+
+    // 7. Expired minted approvalId (>2 min) is rejected with 428.
+    let expOp = '';
+    try { await authority.execute({ ...askReq, twilio: { action: 'send_message', deadlineAt: currentNow + 30_000 } }); } catch (e) {
+      expOp = (e as LocalVaultError).message;
+    }
+    const expApproval = executionService.approve(DESKTOP_ID, DESKTOP_TOKEN, expOp);
+    currentNow += APPROVAL_TTL_MS + 1;
+    await expect(authority.execute({
+      ...askReq,
+      approvalId: expApproval.approvalId,
+      twilio: { action: 'send_message', deadlineAt: currentNow + 30_000 },
+    })).rejects.toMatchObject({ code: 'approval_required', status: 428 });
+    expect(host.upstream.requests).toHaveLength(1);
   });
 
   // Story: TwilioAuthority enforces caller credential_scope matching integration_id "twilio" and account_id
@@ -491,20 +628,41 @@ describe('Vault TwilioAuthority broker execution', () => {
     expect(host.upstream.requests).toHaveLength(0);
   });
 
-  // Story: TwilioAuthority pins upstream calls exclusively to the 5 allowlisted HTTPS Twilio API hosts and blocks host/path/header/method smuggling before any network call
-  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criterion 3, Break-it Charter)
-  // Catches: SSRF, host escape (monitor.twilio.com, evil.example), path traversal, encoded slashes, method overrides, or caller Authorization header injection
-  it('allows all 5 pinned Twilio HTTPS origins and rejects disallowed hosts, schemes, ports, userinfo, traversal, method overrides, and custom headers with 400 before decrypt or network', async() => {
+  // Story: TwilioAuthority allows all official *.twilio.com and regional *.<region>.twilio.com HTTPS hosts, PATCH, JSON bodies, safe custom headers, and binary recording downloads while blocking SSRF, path/header smuggling, and non-Twilio origins
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criterion 3, Break-it Charter)
+  // Catches: SSRF, non-Twilio hosts, path traversal, encoded slashes, method overrides, blocked headers (Authorization/Cookie/Host/Proxy-Authorization/CRLF), or blocking official Twilio products/regions
+  it('allows all official *.twilio.com and regional HTTPS origins, safe custom headers, and PATCH while rejecting non-Twilio hosts, traversal, method overrides, and blocked headers before decrypt or network', async() => {
+    const hostPolicy = new TwilioHostPolicy();
+    expect(hostPolicy.isAllowedHost('monitor.twilio.com')).toBe(true);
+    expect(hostPolicy.isAllowedHost('studio.ie1.twilio.com')).toBe(true);
+    expect(hostPolicy.isAllowedHost('twilio.com.evil.example')).toBe(false);
+    expect(hostPolicy.isAllowedHost('twilio.com')).toBe(false);
+    expect(hostPolicy.candidateHostsFromSites(['twilio.com', 'monitor.twilio.com', 'evil.example'])).toEqual([
+      'api.twilio.com',
+      'monitor.twilio.com',
+    ]);
+
     const host = defaultTwoAccountHost();
     const authority = new TwilioAuthority(host.asHost(), async() => {}, () => MOCK_NOW);
 
     const allowedUrls = [
       `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Notifications.json`,
+      `https://api.ie1.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Messages.json`,
       'https://messaging.twilio.com/v1/Services',
+      'https://messaging.au1.twilio.com/v1/Services',
       'https://voice.twilio.com/v1/DialingPermissions/Countries',
       'https://trusthub.twilio.com/v1/TrustProducts',
       'https://lookups.twilio.com/v2/PhoneNumbers/+15551234567',
-      'https://lookups.twilio.com/v2/PhoneNumbers/%2B15551234567',
+      'https://lookups.de1.twilio.com/v2/PhoneNumbers/%2B15551234567',
+      'https://monitor.twilio.com/v1/Alerts',
+      'https://studio.twilio.com/v2/Flows',
+      'https://verify.twilio.com/v2/Services',
+      'https://conversations.twilio.com/v1/Conversations',
+      'https://serverless.twilio.com/v1/Services',
+      'https://sip.twilio.com/v1/Domains',
+      'https://taskrouter.twilio.com/v1/Workspaces',
+      'https://video.twilio.com/v1/Rooms',
+      'https://events.twilio.com/v1/Subscriptions',
     ];
     for (const url of allowedUrls) {
       const response = await authority.execute(makeTwilioRequest({ url }));
@@ -512,12 +670,32 @@ describe('Vault TwilioAuthority broker execution', () => {
     }
     expect(host.upstream.requests).toHaveLength(allowedUrls.length);
 
+    // Safe custom headers + PATCH + JSON bodyEncoding succeed and still inject Vault Basic Auth.
+    const patchRes = await authority.execute(makeTwilioRequest({
+      method: 'PATCH',
+      url: 'https://conversations.sg1.twilio.com/v1/Conversations/CH11111111111111111111111111111111',
+      bodyEncoding: 'json',
+      body: { friendly_name: 'Updated', nested: { enabled: true } },
+      headers: { 'Idempotency-Key': 'idem-vault-1', 'X-Twilio-Webhook-Enabled': 'true' },
+    }));
+    expect(patchRes.status).toBe(200);
+    const patchCall = host.upstream.requests[host.upstream.requests.length - 1];
+    expect(patchCall.method).toBe('PATCH');
+    expect(patchCall.body).toEqual({ friendly_name: 'Updated', nested: { enabled: true } });
+    expect(patchCall.headers['idempotency-key']).toBe('idem-vault-1');
+    expect(patchCall.headers['x-twilio-webhook-enabled']).toBe('true');
+    expect(patchCall.headers.authorization).toMatch(/^Basic /);
+
     host.upstream.requests.length = 0;
     host.openCalls.length = 0;
 
+    const tooManyHeaders: Record<string, string> = {};
+    for (let i = 0; i < 17; i++) tooManyHeaders[`X-Safe-${ i }`] = 'ok';
+
     const forbiddenRequests: Array<Partial<BrokerExecuteRequest>> = [
-      { url: 'https://monitor.twilio.com/v1/Alerts' },
       { url: 'https://evil.example/2010-04-01/Accounts.json' },
+      { url: 'https://twilio.com.evil.example/v1/Alerts' },
+      { url: 'https://api.us10.twilio.com/2010-04-01/Accounts.json' },
       { url: `http://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Messages.json` },
       { url: `https://user:pass@api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Messages.json` },
       { url: `https://api.twilio.com:443/2010-04-01/Accounts/${ ALPHA_SID }/Messages.json` },
@@ -539,9 +717,22 @@ describe('Vault TwilioAuthority broker execution', () => {
         body: { 'X-HTTP-Method-Override': 'DELETE', To: '+15550001111' },
       },
       { headers: { Authorization: 'Basic ZmFrZQ==' } },
-      { headers: { 'X-Custom-Header': 'injected' } },
+      { headers: { Cookie: 'session=abc' } },
+      { headers: { Host: 'evil.example' } },
+      { headers: { 'Proxy-Authorization': 'Basic ZmFrZQ==' } },
+      { headers: { 'X-Forwarded-For': '127.0.0.1' } },
+      { headers: { Forwarded: 'for=192.0.2.60;proto=https' } },
+      { headers: { 'X-HTTP-Method-Override': 'DELETE' } },
+      { headers: { 'X-Method-Override': 'DELETE' } },
+      { headers: { 'X-HTTP-Method': 'DELETE' } },
+      { headers: { 'Content-Type': 'application/json' } },
+      { headers: { 'Idempotency-Key': 'ok', 'idempotency-key': 'dup' } },
+      { headers: { 'X-Custom-Header': 'first', 'x-custom-header': 'second' } },
+      { headers: { 'Idempotency-Key': 'val\r\nX-Injected: 1' } },
+      { headers: { 'Idempotency-Key': 'a'.repeat(2_049) } },
+      { headers: tooManyHeaders },
       { injections: [{ field: 'auth_token', target: 'header', name: 'Authorization', scheme: 'Bearer' }] },
-      { method: 'PATCH' },
+      { method: 'HEAD' },
     ];
 
     for (const bad of forbiddenRequests) {
@@ -554,19 +745,21 @@ describe('Vault TwilioAuthority broker execution', () => {
     expect(host.upstream.requests).toHaveLength(0);
   });
 
-  // Story: TwilioAuthority serializes POST/PUT form bodies with repeated keys (MediaUrl[], StatusCallbackEvent[]) and enforces GET/DELETE no-body and 64 KiB body caps
-  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criterion 3)
-  // Catches: mangling repeated Twilio form keys into comma-separated strings, sending bodies on GET/DELETE, or forwarding oversized payloads
-  it('encodes repeated-key URLSearchParams form bodies and rejects GET/DELETE bodies and >64 KiB payloads', async() => {
+  // Story: TwilioAuthority serializes POST/PUT/PATCH form and JSON bodies up to 256 KiB and supports bounded 25 MiB binary recording downloads (.mp3/.wav)
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criteria 2, 3)
+  // Catches: mangling repeated Twilio form keys, rejecting >64 KiB valid bodies under 256 KiB, allowing >256 KiB bodies, or failing binary recording download / >25 MiB response cap
+  it('encodes form and JSON bodies up to 256 KiB, downloads .mp3/.wav recordings with 25 MiB cap, and enforces BufferedBrokerResponseReader byte limits', async() => {
     const host = defaultTwoAccountHost();
     const authority = new TwilioAuthority(host.asHost(), async() => {}, () => MOCK_NOW);
 
+    // 1. Repeated-key URLSearchParams form body (including >64 KiB within 256 KiB).
     await authority.execute(makeTwilioRequest({
       method: 'POST',
       url: `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Messages.json`,
       body: {
         To: '+15559990000',
         From: '+15551110001',
+        Body: 'b'.repeat(70_000),
         MediaUrl: ['https://example.invalid/one.jpg', 'https://example.invalid/two.jpg'],
         StatusCallbackEvent: ['initiated', 'answered', 'completed'],
       },
@@ -597,10 +790,132 @@ describe('Vault TwilioAuthority broker execution', () => {
     await expect(authority.execute(makeTwilioRequest({
       method: 'POST',
       url: `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Messages.json`,
-      body: { Body: 'a'.repeat(65_537) },
+      body: { Body: 'a'.repeat(256 * 1024 + 1) },
     }))).rejects.toMatchObject({ code: 'invalid_operation', status: 400 });
 
-    expect(host.upstream.requests).toHaveLength(1);
+    await expect(authority.execute(makeTwilioRequest({
+      method: 'POST',
+      url: 'https://events.twilio.com/v1/Subscriptions',
+      bodyEncoding: 'json',
+      body: { payload: 'a'.repeat(256 * 1024 + 1) },
+    }))).rejects.toMatchObject({ code: 'invalid_operation', status: 400 });
+
+    // 2. Binary recording download (.mp3 and .wav) passes responseType: 'base64' and maxResponseBytes: MAX_STREAM_BYTES (25 MiB).
+    const audioBase64 = Buffer.from('synthetic-mp3-audio').toString('base64');
+    host.upstream.nextResponse = {
+      status: 200,
+      headers: { 'content-type': 'audio/mpeg', 'content-length': '19' },
+      body: audioBase64,
+    };
+    const recRes = await authority.execute(makeTwilioRequest({
+      method: 'GET',
+      url: `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Recordings/${ RECORDING_SID }.mp3`,
+      responseType: 'base64',
+      twilio: { action: 'download_recording', deadlineAt: MOCK_NOW + 60_000 },
+    }));
+    expect(recRes.status).toBe(200);
+    expect(recRes.body).toBe(audioBase64);
+    expect(recRes.headers['content-type']).toBe('audio/mpeg');
+    expect(recRes.headers['content-length']).toBe('19');
+    const recCall = host.upstream.requests[host.upstream.requests.length - 1];
+    expect(recCall.responseType).toBe('base64');
+    expect(recCall.headers.accept).toBe('audio/mpeg');
+    expect(recCall.maxResponseBytes).toBe(MAX_STREAM_BYTES);
+
+    // Non-2xx recording error body is decoded and redacted of any echoed secrets.
+    host.upstream.nextResponse = {
+      status: 404,
+      headers: { 'content-type': 'application/json' },
+      body: Buffer.from(JSON.stringify({ message: `Not found ${ ALPHA_KEY_SECRET }` })).toString('base64'),
+    };
+    const recErr = await authority.execute(makeTwilioRequest({
+      method: 'GET',
+      url: `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Recordings/${ RECORDING_SID }.wav`,
+      responseType: 'base64',
+      twilio: { action: 'download_recording', deadlineAt: MOCK_NOW + 60_000 },
+    }));
+    expect(recErr.status).toBe(404);
+    expect(JSON.stringify(recErr.body)).not.toContain(ALPHA_KEY_SECRET);
+    expect(host.upstream.requests[host.upstream.requests.length - 1].headers.accept).toBe('audio/wav');
+
+    // Accepts all valid audio/* and application/octet-stream Content-Types for 2xx binary recordings and rejects unexpected Content-Types with 502 invalid_upstream_response (TWILIO-R2-MF-1).
+    for (const validType of ['audio/wav', 'audio/x-wav; charset=binary', 'audio/wave', 'application/octet-stream']) {
+      host.upstream.nextResponse = {
+        status: 200,
+        headers: { 'content-type': validType },
+        body: audioBase64,
+      };
+      const okTypeRes = await authority.execute(makeTwilioRequest({
+        method: 'GET',
+        url: `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Recordings/${ RECORDING_SID }.wav`,
+        responseType: 'base64',
+        twilio: { action: 'download_recording', deadlineAt: MOCK_NOW + 60_000 },
+      }));
+      expect(okTypeRes.status, validType).toBe(200);
+      expect(okTypeRes.body).toBe(audioBase64);
+    }
+
+    for (const badHeaders of [
+      { 'content-type': 'text/html; charset=utf-8' },
+      { 'content-type': 'application/json' },
+      {},
+    ] as Array<Record<string, string>>) {
+      host.upstream.nextResponse = {
+        status: 200,
+        headers: badHeaders,
+        body: audioBase64,
+      };
+      await expect(authority.execute(makeTwilioRequest({
+        method: 'GET',
+        url: `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Recordings/${ RECORDING_SID }.mp3`,
+        responseType: 'base64',
+        twilio: { action: 'download_recording', deadlineAt: MOCK_NOW + 60_000 },
+      })), `headers=${ JSON.stringify(badHeaders) }`).rejects.toMatchObject({
+        code: 'invalid_upstream_response',
+        status: 502,
+      });
+    }
+
+    // Rejects base64 on non-recording paths and non-GET on recording audio paths.
+    await expect(authority.execute(makeTwilioRequest({
+      method: 'GET',
+      url: `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Messages.json`,
+      responseType: 'base64',
+    }))).rejects.toMatchObject({ code: 'invalid_operation', status: 400 });
+    await expect(authority.execute(makeTwilioRequest({
+      method: 'POST',
+      url: `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Recordings/${ RECORDING_SID }.mp3`,
+    }))).rejects.toMatchObject({ code: 'invalid_operation', status: 400 });
+
+    // 3. BufferedBrokerResponseReader fails closed with 413 response_too_large on declared or streamed overflow.
+    const reader = new BufferedBrokerResponseReader();
+    const declaredOverflow = await new Promise<Error>((resolveError) => {
+      const fakeRes = Object.assign(new EventEmitter(), {
+        headers: { 'content-length': String(MAX_STREAM_BYTES + 1) },
+        destroy: vi.fn(),
+      }) as unknown as IncomingMessage;
+      reader.read(fakeRes, {
+        maxResponseBytes: MAX_STREAM_BYTES,
+        onBody: () => resolveError(new Error('unexpected body')),
+        onError: resolveError,
+      });
+    });
+    expect(declaredOverflow).toMatchObject({ code: 'response_too_large', status: 413 });
+
+    const chunkedOverflow = await new Promise<Error>((resolveError) => {
+      const fakeRes = Object.assign(new EventEmitter(), {
+        headers: {},
+        destroy: vi.fn(),
+      }) as unknown as IncomingMessage;
+      reader.read(fakeRes, {
+        maxResponseBytes: 10,
+        onBody: () => resolveError(new Error('unexpected body')),
+        onError: resolveError,
+      });
+      fakeRes.emit('data', Buffer.alloc(6));
+      fakeRes.emit('data', Buffer.alloc(6));
+    });
+    expect(chunkedOverflow).toMatchObject({ code: 'response_too_large', status: 413 });
   });
 
   // Story: Destructive and chargeable Twilio actions require strict raw JSON boolean confirm: true at Vault before credential decrypt or network dispatch
@@ -1092,7 +1407,15 @@ describe('Vault TwilioAuthority broker execution', () => {
     expect(alphaProjection.properties).not.toHaveProperty('auth_token');
     expect(alphaProjection.properties).not.toHaveProperty('password');
 
-    // Agent-mode read via IntegrationAccountService: filters out hidden accounts and flags askFirst as usable: 'false'.
+    // Agent-mode read via IntegrationAccountService: filters out hidden accounts, marks askFirst (at autofill) usable: 'true', and marks metadata-only usable: 'false'.
+    const metaOnlyAccount = makeAccount('meta-only', {
+      account_sid: ALPHA_SID,
+      auth_token: BETA_AUTH_TOKEN,
+      connection_status: 'connected',
+    }, {
+      itemPolicy: defaultPolicy({ level: 'metadata' }),
+    });
+    host.accounts.set('meta-only', metaOnlyAccount);
     const accountService = new IntegrationAccountService(host.asHost(), reader);
     const agentMeta = await accountService.integrationMetadataForAgent(
       SERVICE_ID,
@@ -1106,18 +1429,19 @@ describe('Vault TwilioAuthority broker execution', () => {
       'twilio',
     );
     expect(agentMeta.activeAccountId).toBe('alpha');
-    expect(agentMeta.accounts.map(a => a.accountId)).toEqual(['alpha', 'ask-first']);
+    expect(agentMeta.accounts.map(a => a.accountId)).toEqual(['alpha', 'ask-first', 'meta-only']);
     expect(agentMeta.accounts.find(a => a.accountId === 'alpha')?.properties.usable).toBe('true');
-    expect(agentMeta.accounts.find(a => a.accountId === 'ask-first')?.properties.usable).toBe('false');
+    expect(agentMeta.accounts.find(a => a.accountId === 'ask-first')?.properties.usable).toBe('true');
+    expect(agentMeta.accounts.find(a => a.accountId === 'meta-only')?.properties.usable).toBe('false');
     expect(JSON.stringify(agentMeta)).not.toContain(ALPHA_KEY_SECRET);
     expect(JSON.stringify(agentMeta)).not.toContain(ALPHA_AUTH_TOKEN);
   });
 
-  // Story: Desktop Twilio account import validates credential shapes without echoing secrets and grants the 5 trusted Twilio origins
-  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criteria 2, 3, 7)
-  // Catches: saving malformed Twilio credentials, leaking secret values in validation errors, or omitting trusted Twilio origins
-  it('validates imported Twilio accounts without echoing secret values and pins trusted Twilio origins', async() => {
-    expect(new TrustedIntegrationOrigins().originsFor('twilio')).toEqual(TWILIO_HOSTS);
+  // Story: Desktop Twilio account import validates credential shapes without echoing secrets and grants the twilio.com trusted origin domain
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criteria 2, 3, 7)
+  // Catches: saving malformed Twilio credentials, leaking secret values in validation errors, or pinning stale narrow Twilio origins
+  it('validates imported Twilio accounts without echoing secret values and pins twilio.com trusted origin', async() => {
+    expect(new TrustedIntegrationOrigins().originsFor('twilio')).toEqual(TWILIO_TRUSTED_ORIGINS);
 
     const host = new SyntheticTwilioVaultHost([]);
     const service = new IntegrationAccountService(host.asHost());
@@ -1139,7 +1463,7 @@ describe('Vault TwilioAuthority broker execution', () => {
     expect(validationError).toMatchObject({ code: 'invalid_operation', status: 400 });
     expect(validationError?.message).not.toContain(invalidSecret);
 
-    // Valid import seals the item with all 5 trusted Twilio hosts in agentPolicy.sites.
+    // Valid import seals the item with twilio.com in agentPolicy.sites so all official *.twilio.com hosts are covered.
     await service.importDesktopIntegrationAccount(DESKTOP_ID, DESKTOP_TOKEN, 'twilio', {
       accountId: 'new-acct',
       label: 'New Twilio',
@@ -1147,14 +1471,147 @@ describe('Vault TwilioAuthority broker execution', () => {
         account_sid: ALPHA_SID,
         api_key_sid: ALPHA_KEY_SID,
         api_key_secret: ALPHA_KEY_SECRET,
-        region: 'us1',
+        region: 'ie1',
       },
       connected: true,
       active: true,
     });
     expect(host.sealedItems).toHaveLength(1);
     const saved = JSON.parse(host.sealedItems[0].text) as { agentPolicy: { sites: string[] } };
-    expect(saved.agentPolicy.sites).toEqual(TWILIO_HOSTS);
+    expect(saved.agentPolicy.sites).toEqual(TWILIO_TRUSTED_ORIGINS);
+  });
+
+  // Story: Vault honors claims.on_server against allowServerAgents across TwilioAuthority, IntegrationAccountService, and BrokerRequestPreparer (plus askFirst 428 approvalContext on generic broker paths)
+  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criteria 8, 9)
+  // Catches: hardcoding onServer: false in Vault policy checks, allowing server agents on allowServerAgents: false items, or omitting VaultApprovalContext on generic askFirst 428s
+  it('enforces real onServer against allowServerAgents across Twilio and generic BrokerRequestPreparer and builds zero-secret approvalContext on generic askFirst', async() => {
+    const host = new SyntheticTwilioVaultHost([
+      ['local-only', makeAccount('local-only', {
+        account_sid: ALPHA_SID,
+        auth_token: ALPHA_AUTH_TOKEN,
+        connection_status: 'connected',
+      }, { itemPolicy: defaultPolicy({ allowServerAgents: false }) })],
+      ['server-ok', makeAccount('server-ok', {
+        account_sid: BETA_SID,
+        auth_token: BETA_AUTH_TOKEN,
+        connection_status: 'connected',
+      }, { itemPolicy: defaultPolicy({ allowServerAgents: true }) })],
+    ]);
+    const authority = new TwilioAuthority(host.asHost(), async() => {}, () => MOCK_NOW);
+    const reader = new IntegrationAccountMetadataReader(host.asHost());
+    const accountService = new IntegrationAccountService(host.asHost(), reader);
+
+    // 1. Server agent (on_server: true) is denied on allowServerAgents: false and allowed on allowServerAgents: true.
+    await expect(authority.execute(makeTwilioRequest({
+      ref: { integrationId: 'twilio', accountId: 'local-only' },
+      claims: {
+        sub: USER_ID,
+        agent_id: 'remote-agent',
+        pod_id: 'remote-pod',
+        on_server: true,
+        credential_scope: { integration_id: 'twilio', account_id: 'local-only' },
+      },
+    }))).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+
+    const serverAllowed = await authority.execute(makeTwilioRequest({
+      ref: { integrationId: 'twilio', accountId: 'server-ok' },
+      url: `https://api.twilio.com/2010-04-01/Accounts/${ BETA_SID }/Messages.json`,
+      claims: {
+        sub: USER_ID,
+        agent_id: 'remote-agent',
+        pod_id: 'remote-pod',
+        on_server: true,
+        credential_scope: { integration_id: 'twilio', account_id: 'server-ok' },
+      },
+    }));
+    expect(serverAllowed.status).toBe(200);
+
+    // 2. Server-agent metadata listing hides allowServerAgents: false accounts and exposes allowServerAgents: true accounts.
+    const serverMeta = await accountService.integrationMetadataForAgent(
+      SERVICE_ID,
+      SERVICE_TOKEN,
+      {
+        sub: USER_ID,
+        agent_id: 'remote-agent',
+        pod_id: 'remote-pod',
+        on_server: true,
+        credential_scope: { integration_id: 'twilio' },
+      },
+      'twilio',
+    );
+    expect(serverMeta.accounts.map(a => a.accountId)).toEqual(['server-ok']);
+
+    // 3. Generic BrokerRequestPreparer enforces onServer AND emits zero-secret VaultApprovalContext on askFirst: true.
+    const slackSecret = 'xoxb-synthetic-slack-bot-secret-999';
+    const slackItem = {
+      id: 'synthetic-slack-askfirst',
+      owner_user_id: USER_ID,
+      collection_id: null,
+      ciphertext: { version: 1, ciphertext: 'cipher-slack' },
+      encrypted_item_key: { version: 1, ciphertext: 'key-slack' },
+      agent_policy: {
+        mode: 'agents',
+        level: 'autofill',
+        agents: [],
+        sites: ['slack.com'],
+        expiresAt: null,
+        askFirst: true,
+        allowServerAgents: false,
+      },
+      revision: 1,
+      integration_ref: 'slack/team-a',
+    } as unknown as ItemRow & { integration_ref: string };
+    host.accounts.set('slack-team-a', {
+      item: slackItem,
+      plaintext: {
+        type: 'apiKey',
+        name: `Slack Team ${ slackSecret }`,
+        agentPolicy: slackItem.agent_policy,
+        integration: {
+          integrationId: 'slack',
+          accountId: 'team-a',
+          properties: { bot_token: slackSecret },
+        },
+      },
+    });
+    const preparer = new BrokerRequestPreparer(host.asHost());
+
+    // on_server: true denied on allowServerAgents: false.
+    await expect(preparer.prepareBrokerRequest({
+      claims: { sub: USER_ID, agent_id: 'remote-agent', pod_id: 'remote-pod', on_server: true },
+      operation: 'slack.web-api',
+      ref: { integrationId: 'slack', accountId: 'team-a' },
+      url: 'https://slack.com/api/chat.postMessage',
+      method: 'POST',
+      injections: [{ field: 'bot_token', target: 'header', name: 'authorization', scheme: 'Bearer' }],
+    }, SERVICE_ID, SERVICE_TOKEN)).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+
+    // Local agent hits 428 approval_required with zero-secret approvalContext.
+    let genericChallenge: LocalVaultError | undefined;
+    try {
+      await preparer.prepareBrokerRequest({
+        claims: { sub: USER_ID, agent_id: 'synthetic-agent', pod_id: 'desktop-main', thread_id: 'thread-slack-1' },
+        operation: 'slack.web-api',
+        ref: { integrationId: 'slack', accountId: 'team-a' },
+        url: `https://slack.com/api/chat.postMessage?token=${ slackSecret }&channel=C123`,
+        method: 'POST',
+        injections: [{ field: 'bot_token', target: 'header', name: 'authorization', scheme: 'Bearer' }],
+      }, SERVICE_ID, SERVICE_TOKEN);
+    } catch (error) {
+      genericChallenge = error as LocalVaultError;
+    }
+    expect(genericChallenge).toMatchObject({ code: 'approval_required', status: 428 });
+    expect(genericChallenge?.approvalContext).toMatchObject({
+      integrationId: 'slack',
+      accountId: 'team-a',
+      host: 'slack.com',
+      method: 'POST',
+      path: '/api/chat.postMessage',
+      requesterAgentId: 'synthetic-agent',
+      threadId: 'thread-slack-1',
+    });
+    expect(JSON.stringify(genericChallenge?.approvalContext)).not.toContain(slackSecret);
+    expect(genericChallenge?.approvalContext?.query).toContain('token=[REDACTED]');
   });
 
   // Story: Generic Vault broker paths refuse Twilio credentials so every Twilio request must pass through TwilioAuthority
