@@ -8,6 +8,7 @@ import { sessionAllowsTool } from './toolSessionPolicy';
 import { TwilioError, type TwilioCaller } from '@pkg/agent/integrations/twilio/TwilioClient';
 import { TWILIO_ACCOUNT_ID_PATTERN, TwilioEndpoints } from '@pkg/agent/integrations/twilio/TwilioEndpoints';
 import type { AgentAwarenessPolicy } from '@pkg/agent/services/AgentAwarenessPolicy';
+import { AgentDefinitionToolPolicy } from '@pkg/agent/services/AgentDefinitionToolPolicy';
 import { agentContainerRuntimeRegistry, type AgentContainerRuntimeRegistry, type AgentContainerRuntimeBinding } from '@pkg/agent/services/AgentContainerRuntimeRegistry';
 import type { ToolExecutionContext } from '@pkg/agent/tools/executionContext';
 import type { TwilioWorker } from '@pkg/agent/tools/twilio/TwilioWorker';
@@ -81,6 +82,7 @@ export class TwilioToolSessionResolver {
     private readonly awarenessPolicy: AgentAwarenessPolicy,
     private readonly now: () => number = Date.now,
     private readonly runtimeRegistry: Pick<AgentContainerRuntimeRegistry, 'require' | 'watchInvalidation'> = agentContainerRuntimeRegistry,
+    private readonly definitionToolPolicy: Pick<AgentDefinitionToolPolicy, 'allows'> = new AgentDefinitionToolPolicy(),
   ) {}
 
   async resolve(
@@ -210,8 +212,7 @@ export class TwilioToolSessionResolver {
         }
       }
       const metadata = (session.state?.metadata ?? {}) as Record<string, unknown>;
-      const allowed = metadata?.allowedToolNames;
-      if (!Array.isArray(allowed) || allowed.length === 0 || !sessionAllowsTool(allowed, name, metadata, this.awarenessPolicy)) {
+      if (!this.isSessionToolAuthorized(metadata, name)) {
         throw new TwilioError(403, 'This tool session is not authorized for Twilio.');
       }
       const agentId = String(metadata?.agentId ?? '').trim();
@@ -340,8 +341,7 @@ export class TwilioToolSessionResolver {
     }
 
     const metadata = (session.state?.metadata ?? {}) as Record<string, unknown>;
-    const allowed = metadata?.allowedToolNames;
-    if (!Array.isArray(allowed) || allowed.length === 0 || !sessionAllowsTool(allowed, name, metadata, this.awarenessPolicy)) {
+    if (!this.isSessionToolAuthorized(metadata, name)) {
       this.denyForwarded();
     }
     const agentId = String(metadata?.agentId ?? '').trim();
@@ -446,6 +446,34 @@ export class TwilioToolSessionResolver {
       throw new TwilioError(400, 'Twilio accountId must be 1–128 characters of letters, numbers, ".", "_", or "-".');
     }
     return accountId;
+  }
+
+  private isSessionToolAuthorized(metadata: Record<string, unknown>, toolName: string): boolean {
+    if (!this.awarenessPolicy.allowsTool(metadata, toolName)) {
+      return false;
+    }
+    const allowed = metadata.allowedToolNames;
+    if (allowed !== undefined) {
+      return Array.isArray(allowed)
+        && allowed.length > 0
+        && sessionAllowsTool(allowed, toolName, metadata, this.awarenessPolicy);
+    }
+    const agent = metadata.agent;
+    if (agent && typeof agent === 'object' && 'tools' in agent) {
+      const configuredTools = (agent as { tools?: unknown }).tools;
+      if (configuredTools !== undefined) {
+        if (!Array.isArray(configuredTools)) {
+          return false;
+        }
+        if (
+          configuredTools.length > 0
+          && !configuredTools.some(item => typeof item === 'string' && item.trim().length > 0)
+        ) {
+          return false;
+        }
+      }
+    }
+    return this.definitionToolPolicy.allows(metadata, toolName);
   }
 
   private denyForwarded(reason = 'forwarded Twilio context must match a live Desktop-owned container session.'): never {
