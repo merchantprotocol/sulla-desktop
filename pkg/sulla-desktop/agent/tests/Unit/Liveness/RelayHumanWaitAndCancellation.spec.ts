@@ -823,8 +823,7 @@ describe('US-3 · RelayToolTunnel & RelayService human-wait heartbeats, reconnec
         clear: handle => fake.timers.clear(handle),
       };
       const started = vi.fn();
-      const resumed = vi.fn();
-      const deadline = new HumanWaitAwareDeadline(10_000, fake.clock, countingTimers, { humanWaitStarted: started, humanWaitResumed: resumed });
+      const deadline = new HumanWaitAwareDeadline(10_000, fake.clock, countingTimers, { humanWaitStarted: started });
       expect(setCalls).toBe(1);
 
       let releaseWait!: () => void;
