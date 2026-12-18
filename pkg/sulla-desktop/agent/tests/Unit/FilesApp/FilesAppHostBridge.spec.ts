@@ -2,6 +2,9 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
+
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@pkg/utils/ipcRenderer', () => ({
@@ -667,16 +670,22 @@ describe('FilesAppHostBridge', () => {
   // Story: html-builder applies strict Files App sandboxFlags only in script-enabled run mode while preserving read-only edit/Cloud defaults
   // Asked: 2026-12-17 · Source: Projects/goal-journal/PROJECT.md & ACCEPTANCE.md (Story 5 html-builder additive sandboxFlags hook)
   // Catches: Files App sandbox flags leaking into edit mode or Sulla Cloud canRunScripts:false mode, or breaking default HTML preview sandbox
-  it('enforces html-builder previewPolicy sandboxFlags overrides only in run mode', async () => {
-    await import('@pkg/pages/files/editor/html-builder/html-builder.js');
-    const builder = (globalThis as unknown as {
+  it('enforces html-builder previewPolicy sandboxFlags overrides only in run mode', () => {
+    const htmlBuilderSource = readFileSync(
+      new URL('../../../../pages/files/editor/html-builder/html-builder.js', import.meta.url),
+      'utf8',
+    );
+    const context: {
       SullaHtmlBuilder?: {
         _test: {
           sandboxFor:    (run: boolean, sandboxFlags?: string) => string;
           previewPolicy: (editing: boolean, canRunScripts?: boolean, sandboxFlags?: string) => { run: boolean; sandbox: string };
         };
       };
-    }).SullaHtmlBuilder;
+    } = {};
+
+    runInNewContext(htmlBuilderSource, context);
+    const builder = context.SullaHtmlBuilder;
 
     expect(builder?._test).toBeDefined();
     const { previewPolicy } = builder!._test;
