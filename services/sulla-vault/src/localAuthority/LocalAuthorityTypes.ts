@@ -46,6 +46,8 @@ export interface ItemRow {
   integration_ref?:       string | null;
   created_by_agent?:      boolean;
   updated_at?:            Date | string;
+  deleted_at?:            Date | string | null;
+  archived_at?:           Date | string | null;
   ciphertext:             EncryptedEnvelope;
   encrypted_item_key:     EncryptedEnvelope;
   agent_policy:           AgentPolicy;
@@ -79,6 +81,8 @@ export interface PreparedBrokerRequest {
   maxRequestBytes: number;
   item?:      ItemRow;
   plaintext?: VaultItemPlaintext;
+  /** Ephemeral values actually inserted into the upstream request; cleared in finally and never returned or logged. */
+  injectedCredentialValues?: string[];
 }
 
 export interface BrokerStreamSink {

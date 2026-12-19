@@ -14,6 +14,7 @@ import type { ItemRow, PreparedBrokerRequest } from './LocalAuthorityTypes.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { BrokerHttpBody } from './BrokerHttpBody.js';
+import { BrokerResponseRedactor } from './BrokerResponseRedactor.js';
 import { LocalAuthorityCrypto } from './LocalAuthorityCrypto.js';
 import { AgentPolicyGate } from './AgentPolicyGate.js';
 import { VaultApprovalContextBuilder } from './VaultApprovalContextBuilder.js';
@@ -81,12 +82,16 @@ export class BrokerRequestPreparer {
     private readonly host: LocalAuthorityHost,
     private readonly modelCredentialCacheEligibility: ModelCredentialCacheEligibility = new ModelCredentialCacheEligibility(),
     private readonly approvalContextBuilder: VaultApprovalContextBuilder = new VaultApprovalContextBuilder(),
+    private readonly responseRedactor: BrokerResponseRedactor = new BrokerResponseRedactor(),
   ) {}
 
   validateBrokerRequestIdentity(input: BrokerExecuteRequest, callerId: string, token: string | undefined): void {
     this.host.requireBrokerIdentity(callerId, token);
     if (!input || typeof input.operation !== 'string' || !input.ref || typeof input.ref !== 'object' || !Array.isArray(input.injections)) {
       throw new LocalVaultError('invalid_operation', 400, 'Broker request is invalid');
+    }
+    if (input.authenticatedRoute !== undefined && input.authenticatedRoute !== 'generic-integration-proxy') {
+      throw new LocalVaultError('invalid_operation', 400, 'Broker request authenticatedRoute is invalid');
     }
   }
 
@@ -98,6 +103,9 @@ export class BrokerRequestPreparer {
   ): Promise<PreparedBrokerRequest> {
     if (timeline) timeline.measureSync('callerIdentityMs', () => this.validateBrokerRequestIdentity(input, serviceId, token));
     else this.validateBrokerRequestIdentity(input, serviceId, token);
+    if (input.authenticatedRoute === 'generic-integration-proxy' && input.operation === 'item.http') {
+      throw new LocalVaultError('invalid_operation', 400, 'Generic integration proxy requests cannot use item.http.');
+    }
     if (input.ref.integrationId === 'twilio') {
       throw new LocalVaultError('invalid_operation', 400, 'Twilio credentials must be used through the twilio.api operation.');
     }
@@ -222,6 +230,9 @@ export class BrokerRequestPreparer {
     let body: unknown = input.bodyEncoding === 'base64' && typeof input.body === 'string'
       ? Buffer.from(input.body, 'base64')
       : input.body;
+    const injectedCredentialValues: string[] | undefined = input.authenticatedRoute === 'generic-integration-proxy'
+      ? []
+      : undefined;
     for (const injection of input.injections) {
       const value = cachedCredentialValues
         ? cachedCredentialValues[injection.field]
@@ -241,6 +252,14 @@ export class BrokerRequestPreparer {
         : injection.scheme === 'BasicClient'
           ? `Basic ${ Buffer.from(`${ basicClientId }:${ value }`).toString('base64') }`
         : injection.scheme && injection.scheme !== 'raw' ? `${ injection.scheme } ${ value }` : value;
+      if (injectedCredentialValues) {
+        injectedCredentialValues.push(...this.responseRedactor.collectInjectedValues({
+          value,
+          injected,
+          scheme: injection.scheme,
+          basicClientId,
+        }));
+      }
       if (injection.target === 'header') {
         if (!/^[A-Za-z0-9-]+$/.test(injection.name)) throw new LocalVaultError('invalid_injection', 400, 'Invalid header injection name');
         for (const name of Object.keys(headers)) if (name.toLowerCase() === injection.name.toLowerCase()) delete headers[name];
@@ -278,7 +297,7 @@ export class BrokerRequestPreparer {
     }
     if (input.operation === 'oauth.register') BrokerHttpBody.setContentType(headers, 'application/json');
     this.host.requireGeneration(generation);
-    const prepared = {
+    const prepared: PreparedBrokerRequest = {
       target,
       headers,
       body,
@@ -286,6 +305,7 @@ export class BrokerRequestPreparer {
       maxRequestBytes: Number.MAX_SAFE_INTEGER,
       item,
       plaintext,
+      ...(injectedCredentialValues ? { injectedCredentialValues } : {}),
     };
     this.rememberManagedProjection(prepared, managedProjection);
     this.assertPreparedCredentialContextCurrent(prepared);
@@ -545,10 +565,15 @@ export class BrokerRequestPreparer {
     this.host.assertProfileCurrent(context.profileId, context.profileGeneration);
   }
 
-  private clearPreparedCredentialProjection(prepared: PreparedBrokerRequest): void {
+  clearPreparedCredentialProjection(prepared: PreparedBrokerRequest): void {
     for (const name of Object.keys(prepared.headers)) delete prepared.headers[name];
     prepared.target.search = '';
     prepared.body = undefined;
+    if (Array.isArray(prepared.injectedCredentialValues)) {
+      prepared.injectedCredentialValues.fill('');
+      prepared.injectedCredentialValues.length = 0;
+    }
+    prepared.injectedCredentialValues = undefined;
   }
 
   private rememberManagedProjection(
