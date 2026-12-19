@@ -10,7 +10,7 @@ import { Notification } from 'electron';
 import { RenamedAgentPublicationRepository, type PublishedAgentRow } from '@pkg/agent/database/repositories/RenamedAgentPublicationRepository';
 import { AgentDefinitionModel, type AgentRuntimeContentRow } from '@pkg/agent/database/models/AgentDefinitionModel';
 import { SkillDefinitionModel } from '@pkg/agent/database/models/SkillDefinitionModel';
-import { hashRoutineDefinition } from '@pkg/agent/database/models/WorkflowModel';
+import { PublishedWorkflowProjectionRepository } from '@pkg/agent/database/repositories/PublishedWorkflowProjectionRepository';
 import { BUILTIN_AGENT_RENAMES } from '@pkg/shared/agentJobNames';
 import { AgentModelCategoryPolicy } from '@pkg/agent/languagemodels/AgentModelCategoryPolicy';
 import { STALE_PUBLICATION_MAPPING } from '@pkg/agent/languagemodels/modelRouter';
@@ -442,24 +442,15 @@ export class SullaUseCaseFiles {
       } else if (kind === 'routine') {
         if (!Array.isArray(manifest.nodes) || !Array.isArray(manifest.edges)) throw new Error(`workflows/${ slug } must contain nodes and edges arrays`);
         manifest.id = slug;
-        const contentHash = hashRoutineDefinition(manifest);
-        const projected = await client.query(`INSERT INTO workflows(id,name,description,version,status,definition,enabled,source_kind,use_case_file_id,use_case_version_id,content_hash) VALUES($1,$2,$3,$4,'production',$5,TRUE,'user',$6,$7,$8)
-          ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name,description=EXCLUDED.description,version=EXCLUDED.version,status='production',definition=EXCLUDED.definition,enabled=TRUE,source_kind='user',user_edited=FALSE,use_case_file_id=EXCLUDED.use_case_file_id,use_case_version_id=EXCLUDED.use_case_version_id,content_hash=EXCLUDED.content_hash,updated_at=NOW()
-          WHERE NOT COALESCE(workflows.system,FALSE)
-            AND workflows.source_kind <> 'system'
-            AND NOT (workflows.source_kind='marketplace' AND COALESCE(workflows.user_edited,FALSE))
-          RETURNING id`,
-        [slug,manifest.name??slug,manifest.description??'',manifest.version??'1.0.0',json(manifest),anchor.id,versionId,contentHash]);
-        if (!projected.rows.length) {
-          const existing = await client.query('SELECT system,source_kind,user_edited FROM workflows WHERE id=$1', [slug]);
-          const row = existing.rows[0] as { system?:boolean; source_kind?:string; user_edited?:boolean } | undefined;
-          const reason = row?.system || row?.source_kind === 'system'
-            ? 'is a locked system routine'
-            : row?.source_kind === 'marketplace' && row.user_edited
-              ? 'has owner edits to its marketplace definition'
-              : 'changed during activation';
-          throw new Error(`workflows/${ slug } ${ reason } and was preserved; the approved Files version was not applied`);
-        }
+        await new PublishedWorkflowProjectionRepository().upsert(client, {
+          slug,
+          name:        String(manifest.name ?? slug),
+          description: String(manifest.description ?? ''),
+          version:     String(manifest.version ?? '1.0.0'),
+          manifest,
+          fileId:      anchor.id,
+          versionId,
+        });
       } else if (kind === 'function') {
         const spec=manifest.spec??{}; if (!['python','node','shell','agent'].includes(spec.runtime) || !spec.entrypoint) throw new Error(`functions/${ slug } has an invalid function.yaml`);
         if (!files[String(spec.entrypoint).split('::')[0]]) throw new Error(`functions/${ slug } is missing entrypoint ${ spec.entrypoint }`);
