@@ -348,3 +348,19 @@ it('auto-opens Fallback models with a warning when a saved fallback model is unl
   await wrapper.get('[aria-label="Fallback model 1"]').setValue('sonnet');
   expect(details.find('summary').text()).not.toContain('needs update');
 });
+
+it('switches the Save button to disabled Saved after a clean save, then re-enables Save on the next edit', async() => {
+  const wrapper = await open();
+  await wrapper.find('[aria-label="Reasoning effort"]').setValue('high');
+  const saveButton = () => wrapper.findAll('.acts button').at(-1)!;
+  expect(saveButton().text()).toBe('Save');
+  expect(saveButton().attributes('disabled')).toBeUndefined();
+  await saveButton().trigger('click'); await flushPromises();
+  expect(saveButton().text()).toBe('Saved');
+  expect(saveButton().attributes('disabled')).toBeDefined();
+  expect(saveButton().classes()).not.toContain('pri');
+  await wrapper.find('[aria-label="Reasoning effort"]').setValue('max');
+  expect(saveButton().text()).toBe('Save');
+  expect(saveButton().attributes('disabled')).toBeUndefined();
+  expect(saveButton().classes()).toContain('pri');
+});
