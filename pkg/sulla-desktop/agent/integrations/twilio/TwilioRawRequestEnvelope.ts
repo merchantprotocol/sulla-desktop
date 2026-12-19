@@ -182,8 +182,8 @@ export class TwilioRawRequestEnvelope {
     return url;
   }
 
-  /** Validate a v1/v2 pagination URL against one exact official Twilio host and canonical /v[12]/... path. */
-  validateVersionedPageUrl(pageUrlInput: unknown, expectedHost: string): URL {
+  /** Validate a v1/v2 pagination URL against one exact official Twilio host, canonical /v[12]/... path, and optional exact requiredPath. */
+  validateVersionedPageUrl(pageUrlInput: unknown, expectedHost: string, requiredPath?: string): URL {
     const host = this.parseHost(expectedHost);
     if (typeof pageUrlInput !== 'string' || pageUrlInput.length === 0 || pageUrlInput.length > MAX_PATH_LENGTH) {
       throw new TwilioError(400, 'Twilio pageUrl must be a valid HTTPS URL.');
@@ -212,6 +212,9 @@ export class TwilioRawRequestEnvelope {
     const canonicalPath = this.validateCanonicalPath(rawPath);
     if (!/^\/v[12]\//.test(canonicalPath)) {
       throw new TwilioError(400, 'Twilio pageUrl path must be a canonical /v1/ or /v2/ endpoint path.');
+    }
+    if (requiredPath !== undefined && canonicalPath !== requiredPath) {
+      throw new TwilioError(400, `Twilio pageUrl path must be ${ requiredPath }.`);
     }
     const url = new URL(`${ expectedOrigin }${ canonicalPath }`);
     this.appendValidatedRawQuery(url, rawQuery);

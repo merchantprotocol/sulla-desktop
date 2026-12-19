@@ -145,6 +145,16 @@ export class TwilioAccountMetadata {
       properties.default_from_number = source.default_from_number;
     }
 
+    const voiceAllowedCallers = this.credentialFormat.normalizeAllowedCallers(source.voice_allowed_callers);
+    if (voiceAllowedCallers !== undefined) {
+      properties.voice_allowed_callers = voiceAllowedCallers;
+    }
+
+    const voiceForwardTo = this.credentialFormat.normalizePhoneNumber(source.voice_forward_to);
+    if (voiceForwardTo !== undefined) {
+      properties.voice_forward_to = voiceForwardTo;
+    }
+
     properties.region = this.credentialFormat.isRegion(source.region) ? source.region : 'us1';
 
     const hasApiKey = this.credentialFormat.isApiKeySid(source.api_key_sid) &&
