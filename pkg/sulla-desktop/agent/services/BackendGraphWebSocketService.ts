@@ -277,7 +277,10 @@ export class BackendGraphWebSocketService {
   private readonly pendingSleepResumes = new Map<string, object>();
   private readonly relayRuns = new Map<string, { id: string; controller: AbortController }>();
   /** Turns claimed by dispatchToAgent, including the readiness-admission window before activeAborts exists. */
-  private readonly admittedTurns = new Map<string, number>();
+  private admittedTurnsMap?: Map<string, number>;
+  private get admittedTurns(): Map<string, number> {
+    return (this.admittedTurnsMap ??= new Map());
+  }
   private readonly readinessWaits = new Map<string, Set<AbortController>>();
   private heartbeatTurnGates?: Map<string, ChatHeartbeatTurnGate>;
   private readonly dispatchedRuns = new Set<Promise<unknown>>();
