@@ -1322,6 +1322,15 @@ export class TwilioClient {
 
   private assignNumberConfigFields(input: Record<string, unknown>, body: TwilioFlatRecord): void {
     this.assignTwimlAppFields(input, body);
+    const voiceFallbackUrl = this.optionalAllowEmptyString(input.voiceFallbackUrl, 'voiceFallbackUrl');
+    if (voiceFallbackUrl !== undefined) body.VoiceFallbackUrl = voiceFallbackUrl;
+    if (input.voiceFallbackMethod !== undefined) {
+      body.VoiceFallbackMethod = this.requireEnumCaseInsensitive(
+        input.voiceFallbackMethod,
+        TWILIO_CALLBACK_METHODS,
+        'voiceFallbackMethod',
+      ).toUpperCase();
+    }
     if (input.voiceApplicationSid !== undefined) {
       const value = this.optionalAllowEmptyString(input.voiceApplicationSid, 'voiceApplicationSid');
       if (value !== undefined) {

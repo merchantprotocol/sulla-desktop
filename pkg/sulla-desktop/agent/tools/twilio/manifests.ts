@@ -56,6 +56,8 @@ const NUMBER_WEBHOOK_FIELDS: Readonly<InputSchemaDef> = Object.freeze({
   friendlyName:        { type: 'string', optional: true, description: 'Human-readable label for the phone number.' },
   voiceUrl:            { type: 'string', optional: true, description: 'Webhook URL Twilio requests for incoming voice calls.' },
   voiceMethod:         { type: 'enum', enum: [...TWILIO_CALLBACK_METHODS], optional: true, description: 'HTTP method for voiceUrl (GET or POST).' },
+  voiceFallbackUrl:    { type: 'string', optional: true, description: 'Fallback webhook URL Twilio requests if voiceUrl fails or times out.' },
+  voiceFallbackMethod: { type: 'enum', enum: [...TWILIO_CALLBACK_METHODS], optional: true, description: 'HTTP method for voiceFallbackUrl (GET or POST).' },
   smsUrl:              { type: 'string', optional: true, description: 'Webhook URL Twilio requests for incoming SMS/MMS.' },
   smsMethod:           { type: 'enum', enum: [...TWILIO_CALLBACK_METHODS], optional: true, description: 'HTTP method for smsUrl (GET or POST).' },
   statusCallback:      { type: 'string', optional: true, description: 'Webhook URL for status callback events.' },

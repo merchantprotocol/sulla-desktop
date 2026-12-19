@@ -32,6 +32,7 @@ interface Child {
   postMessage(message: OrtRequest): void;
   on(event: 'message', callback: (message: OrtResponse) => void): void;
   on(event: 'exit', callback: (code: number) => void): void;
+  kill?(): boolean | void;
 }
 
 /** Process boundary for CPU-only ONNX inference; pending calls are isolated by request id. */
@@ -39,6 +40,7 @@ export class OrtInferenceClient {
   private child: Child | null = null;
   private nextId = 0;
   private hasSpawned = false;
+  private disposed = false;
   private readonly pending = new Map<
     number,
     {
@@ -59,11 +61,32 @@ export class OrtInferenceClient {
     private readonly log: (level: 'info' | 'warn', message: string, data?: Record<string, unknown>) => void = () => undefined,
   ) {}
 
+  dispose(): void {
+    this.disposed = true;
+    const child = this.child;
+    this.child = null;
+    const entries = Array.from(this.pending.values());
+    this.pending.clear();
+    const error = new Error('OrtInferenceClient disposed');
+    for (const entry of entries) {
+      clearTimeout(entry.timer);
+      entry.reject(error);
+    }
+    try {
+      child?.kill?.();
+    } catch (killError) {
+      this.log('warn', 'ORT utility process kill failed during dispose', { entryPath: this.entryPath, error: String(killError) });
+    }
+  }
+
   async infer(
     request: Omit<OrtRequest, 'id' | 'threads'>,
     signal?: AbortSignal,
     timeoutMs = this.timeoutMs,
   ): Promise<OrtResponse> {
+    if (this.disposed) {
+      throw new Error('OrtInferenceClient disposed');
+    }
     let child: Child;
     try {
       child = this.getChild();
@@ -75,6 +98,7 @@ export class OrtInferenceClient {
     if (signal?.aborted) throw new Error('ONNX inference aborted');
     return new Promise((resolve, reject) => {
       const abort = () => {
+        if (this.disposed) return;
         child.postMessage({ id: ++this.nextId, operation: 'cancel', targetId: id, modelPath: '', audio: new Float32Array(), threads: this.threads });
         const entry = this.pending.get(id);
         if (entry) {
@@ -95,6 +119,7 @@ export class OrtInferenceClient {
         child.postMessage({ ...request, id, threads: this.threads });
       } catch (error) {
         clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
         this.pending.delete(id);
         reject(error as Error);
       }
@@ -102,6 +127,9 @@ export class OrtInferenceClient {
   }
 
   private getChild(): Child {
+    if (this.disposed) {
+      throw new Error('OrtInferenceClient disposed');
+    }
     if (this.child) return this.child;
     const now = Date.now();
     while (this.restarts.length && now - this.restarts[0] > 60_000) this.restarts.shift();
