@@ -162,7 +162,12 @@ export class SullaFilesIpcPreviewService {
     const result = this.mime.get(targetPath);
     const headers = new Headers(noStore);
     headers.set('content-type', result.mime);
-    if (!binding.filesApp) headers.set('access-control-allow-origin', '*');
+    if (!binding.filesApp) {
+      headers.set('access-control-allow-origin', '*');
+    } else if (request.headers?.get('origin') === 'app://.' && !/\.html?$/i.test(targetPath)) {
+      headers.set('access-control-allow-origin', 'app://.');
+      headers.set('vary', 'origin');
+    }
     if (result.attachment) headers.set('content-disposition', 'attachment');
     if (binding.filesApp) {
       headers.set('content-security-policy', this.shim.buildCspHeader(token));
