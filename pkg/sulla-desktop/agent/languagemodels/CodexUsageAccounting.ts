@@ -34,32 +34,33 @@ export class CodexUsageAccounting {
   }
 
   async consume(conversationId: string, sessionId: string | undefined, resumed: boolean, total: CodexUsage | undefined): Promise<CodexUsage | undefined> {
-    if (!sessionId || !/^[A-Za-z0-9_-]{1,160}$/.test(sessionId) || !total) return undefined;
+    if (!sessionId || !/^[A-Za-z0-9_-]{1,160}$/.test(sessionId)) return undefined;
+    const normalized = this.snapshot(total);
     // A default zero on a completion with no upstream usage cannot seed a
     // resumed thread: its next non-zero total might contain all prior turns.
-    if (total.input_tokens + total.output_tokens === 0) return undefined;
+    if (!normalized || normalized.input_tokens + normalized.output_tokens === 0) return undefined;
     const key = `codex_usage_checkpoint:${ conversationId }/${ sessionId }`;
     let delta: CodexUsage | undefined;
     try {
       await this.checkpoints.updateDurable(key, (stored) => {
-        const previous = stored ? this.snapshot(JSON.parse(stored)) : undefined;
+        const previous = this.parseStored(stored);
         if (!previous) {
-          // On upgrade/expiry we have no trustworthy baseline for a resume.
+          // On upgrade/expiry/corruption we have no trustworthy baseline.
           // Take a checkpoint and omit that sample rather than charge history.
-          if (!resumed && !stored) delta = total;
+          if (!resumed && stored === undefined) delta = normalized;
         } else {
-          const input = total.input_tokens - previous.input_tokens;
-          const output = total.output_tokens - previous.output_tokens;
+          const input = normalized.input_tokens - previous.input_tokens;
+          const output = normalized.output_tokens - previous.output_tokens;
           // Replays and out-of-order snapshots never roll a checkpoint back.
           if (input < 0 || output < 0 || input + output === 0) return undefined;
           delta = {
             input_tokens: input,
             output_tokens: output,
-            cached_input_tokens: this.subsetDelta(total.cached_input_tokens, previous.cached_input_tokens, input),
-            reasoning_output_tokens: this.subsetDelta(total.reasoning_output_tokens, previous.reasoning_output_tokens, output),
+            cached_input_tokens: this.subsetDelta(normalized.cached_input_tokens, previous.cached_input_tokens, input),
+            reasoning_output_tokens: this.subsetDelta(normalized.reasoning_output_tokens, previous.reasoning_output_tokens, output),
           };
         }
-        return JSON.stringify(total);
+        return JSON.stringify(normalized);
       });
       return delta;
     } catch {
@@ -81,6 +82,15 @@ export class CodexUsageAccounting {
         ? undefined
         : a.reasoning_output_tokens + b.reasoning_output_tokens,
     };
+  }
+
+  private parseStored(stored: string | undefined): CodexUsage | undefined {
+    if (stored === undefined) return undefined;
+    try {
+      return this.snapshot(JSON.parse(stored));
+    } catch {
+      return undefined;
+    }
   }
 
   private subsetDelta(current: number | undefined, previous: number | undefined, parent: number): number | undefined {

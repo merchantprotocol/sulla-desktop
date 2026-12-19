@@ -17,6 +17,7 @@ const steerHarness = vi.hoisted(() => ({
 }));
 
 import { CodexService } from '../../../languagemodels/CodexService';
+import { CodexUsageAccounting } from '../../../languagemodels/CodexUsageAccounting';
 import { getProviderExecutionTransport } from '../../../languagemodels/ProviderExecutionTransport';
 import { providerSessionStore } from '../../../languagemodels/providerSessionStore';
 import { UsageRecorder } from '../../../languagemodels/UsageRecorder';
@@ -419,6 +420,95 @@ describe('Codex usage and transcript reseeding', () => {
     expect(smallPayloads).toBe('Assistant: [tool_use Bash {"command":"echo ok"}]\n\nUser: [tool_result] ok');
   });
 
+  it('combines lead and continuation deltas without double-counting when a live steer interrupts after usage', async() => {
+    // risk: steer double-count — interrupting a lead turn that already emitted usage must report lead + continuation deltas once.
+    const makeProcess = () => Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+      exitCode: null as number | null, kill: vi.fn(() => true),
+    });
+    const first = makeProcess();
+    const resumed = makeProcess();
+    const transport = {
+      runtime: 'container',
+      context: vi.fn(() => Promise.resolve({ runtime: 'container' })),
+      files: { write: vi.fn(() => Promise.resolve({ path: '/tmp/test-instructions.md', dispose: vi.fn() })) },
+      spawn: vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(resumed),
+      terminate: vi.fn(() => Promise.resolve()),
+    };
+    vi.mocked(getProviderExecutionTransport).mockReturnValue(transport as any);
+    const service = new CodexService() as any;
+    vi.spyOn(service, 'getSession').mockResolvedValueOnce(undefined).mockResolvedValue('thread-steer-usage');
+    vi.spyOn(service, 'buildUserMessageContextPrefix').mockResolvedValue({ prefix: '', stableHash: '' });
+    const state = { metadata: { isSubAgent: true, threadId: 'thread-steer-usage', runId: 'run-steer-1' }, messages: [] };
+    const run = service.runCodex([
+      { role: 'system', content: 'Synthetic run instructions.' },
+      { role: 'user', content: 'Start working.' },
+    ], {}, { conversationId: 'conv-steer-usage', state });
+    await vi.waitFor(() => expect(transport.spawn).toHaveBeenCalledTimes(1));
+    first.emit('spawn');
+    await vi.waitFor(() => expect(steerHarness.listeners).toHaveLength(1));
+    first.stderr.write('SULLA_CODEX_PID=201\n');
+    first.stdout.write(`${ JSON.stringify({ type: 'thread.started', thread_id: 'thread-steer-usage' }) }\n`);
+    first.stdout.write(`${ JSON.stringify({ type: 'turn.started' }) }\n`);
+    first.stdout.write(`${ JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'lead part' } }) }\n`);
+    first.stdout.write(`${ JSON.stringify({
+      type: 'turn.completed',
+      usage: {
+        input_tokens: 100,
+        input_tokens_details: { cached_tokens: 40 },
+        output_tokens: 20,
+        output_tokens_details: { reasoning_tokens: 5 },
+      },
+    }) }\n`);
+
+    const steer = {
+      role: 'user',
+      content: '[Message from orchestrator] Finish the second part.',
+      metadata: { steerPending: true, jobMessageId: 'job-message-2', jobMessageThreadId: 'thread-steer-usage', inputSource: 'system' },
+    };
+    expect(steerHarness.listeners.at(-1)?.(steer)).toBe(true);
+    first.emit('exit', 130, 'SIGINT');
+    first.emit('close', 130, 'SIGINT');
+    await vi.waitFor(() => expect(transport.spawn).toHaveBeenCalledTimes(2));
+
+    resumed.emit('spawn');
+    resumed.stderr.write('SULLA_CODEX_PID=202\n');
+    resumed.stdout.write(`${ JSON.stringify({ type: 'thread.started', thread_id: 'thread-steer-usage' }) }\n`);
+    resumed.stdout.write(`${ JSON.stringify({ type: 'turn.started' }) }\n`);
+    resumed.stdout.write(`${ JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'continuation part' } }) }\n`);
+    resumed.stdout.write(`${ JSON.stringify({
+      type: 'turn.completed',
+      usage: {
+        input_tokens: 160,
+        input_tokens_details: { cached_tokens: 65 },
+        output_tokens: 35,
+        output_tokens_details: { reasoning_tokens: 9 },
+      },
+    }) }\n`);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    resumed.emit('exit', 0, null);
+    resumed.emit('close', 0, null);
+
+    await expect(run).resolves.toMatchObject({
+      text: 'lead part\n\ncontinuation part',
+      usage: { input_tokens: 160, cached_input_tokens: 65, output_tokens: 35, reasoning_output_tokens: 9 },
+    });
+    expect(recordAgentThreadTokenUsage).toHaveBeenCalledTimes(2);
+    expect(recordAgentThreadTokenUsage).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      sessionMode: 'new', inputTokens: 100, cachedInputTokens: 40, outputTokens: 20, reasoningTokens: 5,
+    }));
+    expect(recordAgentThreadTokenUsage).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      sessionMode: 'resume', inputTokens: 60, cachedInputTokens: 25, outputTokens: 15, reasoningTokens: 4,
+    }));
+    expect(recordCliUsage).toHaveBeenCalledTimes(2);
+    expect(recordCliUsage).toHaveBeenNthCalledWith(1, 'codex', expect.objectContaining({
+      input_tokens: 100, cached_input_tokens: 40, output_tokens: 20, reasoning_output_tokens: 5,
+    }));
+    expect(recordCliUsage).toHaveBeenNthCalledWith(2, 'codex', expect.objectContaining({
+      input_tokens: 60, cached_input_tokens: 25, output_tokens: 15, reasoning_output_tokens: 4,
+    }));
+  });
+
   it('leaves the live resumed prompt payload untouched', () => {
     // risk: session integrity — trim policy is for fresh/recovery seeds only, never the live resumed turn.
     const service = Object.create(CodexService.prototype) as any;
@@ -426,5 +516,128 @@ describe('Codex usage and transcript reseeding', () => {
     const messages = [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tool-1', content: result }] }];
 
     expect(service.extractLatestUserMessage(messages)).toBe(`User:\n${ result }`);
+  });
+});
+
+describe('CodexUsageAccounting invariants', () => {
+  const createAccounting = (initial: Record<string, string> = {}) => {
+    const store = new Map<string, string>(Object.entries(initial));
+    const writes: { key: string; value: string }[] = [];
+    const checkpoints = {
+      updateDurable: vi.fn((key: string, update: (previous: string | undefined) => string | undefined) => {
+        const next = update(store.get(key));
+        if (next !== undefined) {
+          store.set(key, next);
+          writes.push({ key, value: next });
+        }
+        return Promise.resolve();
+      }),
+    };
+    return { accounting: new CodexUsageAccounting(checkpoints), store, writes, checkpoints };
+  };
+
+  it('self-heals corrupt JSON, invalid schema, and empty checkpoints without wedging subsequent turns', async() => {
+    // risk: corrupt checkpoint — malformed stored text must omit that uncertain turn, overwrite the corrupt entry, and recover.
+    for (const corrupt of ['not-valid-json{{', '{"input_tokens":-5,"output_tokens":10}', '']) {
+      const key = 'codex_usage_checkpoint:conv-corrupt/sess-corrupt';
+      const { accounting, store } = createAccounting({ [key]: corrupt });
+
+      const first = await accounting.consume('conv-corrupt', 'sess-corrupt', false, { input_tokens: 500, output_tokens: 50 });
+      expect(first).toBeUndefined();
+      expect(JSON.parse(store.get(key)!)).toEqual({ input_tokens: 500, output_tokens: 50 });
+
+      const second = await accounting.consume('conv-corrupt', 'sess-corrupt', true, { input_tokens: 540, output_tokens: 65 });
+      expect(second).toEqual({ input_tokens: 40, output_tokens: 15 });
+    }
+  });
+
+  it('never rolls back checkpoints on regressed or duplicate snapshots', async() => {
+    // risk: out-of-order replay — lower totals must neither emit negative usage nor move the watermark backwards.
+    const key = 'codex_usage_checkpoint:conv-regress/sess-regress';
+    const { accounting, store, writes } = createAccounting();
+
+    expect(await accounting.consume('conv-regress', 'sess-regress', false, { input_tokens: 1_000, output_tokens: 200 }))
+      .toEqual({ input_tokens: 1_000, output_tokens: 200 });
+    expect(writes).toHaveLength(1);
+
+    // Input regressed, output regressed, and exact duplicate must all be no-ops.
+    expect(await accounting.consume('conv-regress', 'sess-regress', true, { input_tokens: 900, output_tokens: 250 })).toBeUndefined();
+    expect(await accounting.consume('conv-regress', 'sess-regress', true, { input_tokens: 1_100, output_tokens: 150 })).toBeUndefined();
+    expect(await accounting.consume('conv-regress', 'sess-regress', true, { input_tokens: 1_000, output_tokens: 200 })).toBeUndefined();
+    expect(writes).toHaveLength(1);
+    expect(JSON.parse(store.get(key)!)).toEqual({ input_tokens: 1_000, output_tokens: 200 });
+
+    // Next monotonic snapshot computes delta from the preserved high-water mark.
+    expect(await accounting.consume('conv-regress', 'sess-regress', true, { input_tokens: 1_250, output_tokens: 240 }))
+      .toEqual({ input_tokens: 250, output_tokens: 40 });
+  });
+
+  it('omits impossible or incomplete subset counters in snapshots and deltas', async() => {
+    // risk: billing distortion — cached or reasoning counters exceeding parent counts or regressing must be omitted, never clamped to fake numbers.
+    const { accounting } = createAccounting();
+
+    expect(accounting.snapshot({
+      input_tokens: 100,
+      cached_input_tokens: 150,
+      output_tokens: 50,
+      reasoning_output_tokens: 60,
+    })).toEqual({
+      input_tokens: 100,
+      output_tokens: 50,
+      cached_input_tokens: undefined,
+      reasoning_output_tokens: undefined,
+    });
+
+    // Direct consume() with unvalidated subsets also strips impossible subsets.
+    expect(await accounting.consume('conv-sub', 'sess-sub', false, {
+      input_tokens: 100, cached_input_tokens: 120, output_tokens: 40, reasoning_output_tokens: 10,
+    })).toEqual({
+      input_tokens: 100, output_tokens: 40, cached_input_tokens: undefined, reasoning_output_tokens: 10,
+    });
+
+    // Previous cached missing -> cached delta omitted; reasoning regressed -> reasoning delta omitted.
+    expect(await accounting.consume('conv-sub', 'sess-sub', true, {
+      input_tokens: 150, cached_input_tokens: 30, output_tokens: 60, reasoning_output_tokens: 5,
+    })).toEqual({
+      input_tokens: 50, output_tokens: 20, cached_input_tokens: undefined, reasoning_output_tokens: undefined,
+    });
+
+    // Oversized subset deltas (cachedDelta=80 > inputDelta=50, reasoningDelta=30 > outputDelta=20) are omitted.
+    expect(await accounting.consume('conv-sub', 'sess-sub', true, {
+      input_tokens: 200, cached_input_tokens: 110, output_tokens: 80, reasoning_output_tokens: 35,
+    })).toEqual({
+      input_tokens: 50, output_tokens: 20, cached_input_tokens: undefined, reasoning_output_tokens: undefined,
+    });
+  });
+
+  it('rejects invalid session ids, unsafe integers, zero totals, and omits telemetry on storage failure', async() => {
+    // risk: fail-safe accounting — malformed ids, overflow totals, or disk write errors must never throw or leak unpersisted usage.
+    const { accounting, checkpoints } = createAccounting();
+
+    expect(await accounting.consume('conv-g', undefined, false, { input_tokens: 10, output_tokens: 5 })).toBeUndefined();
+    expect(await accounting.consume('conv-g', '../escape', false, { input_tokens: 10, output_tokens: 5 })).toBeUndefined();
+    expect(await accounting.consume('conv-g', 'a'.repeat(161), false, { input_tokens: 10, output_tokens: 5 })).toBeUndefined();
+    expect(await accounting.consume('conv-g', 'sess-g', false, { input_tokens: 0, output_tokens: 0 })).toBeUndefined();
+    expect(await accounting.consume('conv-g', 'sess-g', false, { input_tokens: Number.MAX_SAFE_INTEGER, output_tokens: 1 })).toBeUndefined();
+    expect(checkpoints.updateDurable).not.toHaveBeenCalled();
+
+    const failing = new CodexUsageAccounting({
+      updateDurable: vi.fn((_key, update) => {
+        update(undefined);
+        return Promise.reject(new Error('ENOSPC'));
+      }),
+    });
+    await expect(failing.consume('conv-fail', 'sess-fail', false, { input_tokens: 50, output_tokens: 10 })).resolves.toBeUndefined();
+  });
+
+  it('combines additive usage and drops partial subset sums when either side lacks the subset', () => {
+    const { accounting } = createAccounting();
+    expect(accounting.combine(undefined, { input_tokens: 10, output_tokens: 2 })).toEqual({ input_tokens: 10, output_tokens: 2 });
+    expect(accounting.combine(
+      { input_tokens: 10, output_tokens: 2, cached_input_tokens: 4, reasoning_output_tokens: 1 },
+      { input_tokens: 20, output_tokens: 5, cached_input_tokens: 6 },
+    )).toEqual({
+      input_tokens: 30, output_tokens: 7, cached_input_tokens: 10, reasoning_output_tokens: undefined,
+    });
   });
 });
