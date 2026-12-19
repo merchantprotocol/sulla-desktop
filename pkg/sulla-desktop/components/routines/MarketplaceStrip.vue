@@ -25,6 +25,10 @@
           class="kind-badge"
           :class="`kind-${row.kind}`"
         >{{ kindLabel }}</span>
+        <span
+          v-if="presentation.isFilesApp"
+          class="chip files-app-chip"
+        >Files App</span>
         <span class="chip">v{{ row.version }}</span>
         <span
           v-if="row.featured"
@@ -101,7 +105,7 @@
 import { computed } from 'vue';
 
 import type { MarketplaceBrowseRow } from '@pkg/typings/electron-ipc';
-import { marketplaceKindInfo, marketplaceKindLabel } from '@pkg/composables/marketplaceKinds';
+import { marketplaceKindInfo } from '@pkg/composables/marketplaceKinds';
 import { MarketplaceListingPresenter } from '@pkg/composables/MarketplaceListingPresenter';
 import { MarketplacePurchasePolicy } from '@pkg/composables/MarketplacePurchasePolicy';
 
@@ -118,9 +122,10 @@ defineEmits<{
 }>();
 
 const MAX_VISIBLE_TAGS = 3;
-const kindLabel = computed(() => props.row.kind_label || marketplaceKindLabel(props.row.kind));
+const presentation = computed(() => new MarketplaceListingPresenter().present(props.row));
+const kindLabel = computed(() => presentation.value.kindLabel);
 const kindColor = computed(() => marketplaceKindInfo(props.row.kind)?.color ?? '#8a94a6');
-const price = computed(() => new MarketplaceListingPresenter().present(props.row).price);
+const price = computed(() => presentation.value.price);
 const purchasePolicy = new MarketplacePurchasePolicy();
 
 const initials = computed(() => {
@@ -430,6 +435,11 @@ const installButtonLabel = computed(() => {
   background: linear-gradient(135deg, color-mix(in srgb, var(--accent-hover) 34%, transparent), color-mix(in srgb, var(--accent) 12%, transparent));
 }
 
+.icon.kind-files {
+  border-color: color-mix(in srgb, var(--kind-color, #3ea89f) 40%, transparent);
+  background: linear-gradient(135deg, color-mix(in srgb, var(--kind-color, #3ea89f) 34%, transparent), color-mix(in srgb, var(--kind-color, #3ea89f) 12%, transparent));
+}
+
 .body {
   flex: 1;
 }
@@ -459,6 +469,13 @@ const installButtonLabel = computed(() => {
   border-color: color-mix(in srgb, var(--accent-hover) 22%, transparent);
   color: var(--accent-hover);
   background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.kind-badge.kind-files,
+.chip.files-app-chip {
+  border-color: color-mix(in srgb, var(--kind-color, #3ea89f) 45%, transparent);
+  color: var(--kind-color, #3ea89f);
+  background: color-mix(in srgb, var(--kind-color, #3ea89f) 14%, transparent);
 }
 
 .metrics {

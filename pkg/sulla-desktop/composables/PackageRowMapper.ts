@@ -30,7 +30,7 @@ export class PackageRowMapper {
       topic:    str(pick('topic'), raw.category),
       icon:     str(pick('icon')) || '📦',
       app:      dashboardPort ? 'dashboard' : app === 'app' ? 'app' : 'none',
-      where:    contents.some(item => item.kind === 'recipe') || str(pick('where')) === 'desktop' ? 'desktop' : 'both',
+      where:    contents.some(item => item.kind === 'recipe' || item.kind === 'files') || str(pick('where')) === 'desktop' ? 'desktop' : 'both',
       keywords: Array.isArray(keywords) ? keywords.filter((k): k is string => typeof k === 'string') : [],
       version:  str(raw.version, manifest.version),
       publisher: str(raw.author_display, raw.publisher, manifest.publisher) || 'Sulla',
@@ -81,19 +81,122 @@ export class PackageRowMapper {
       const item = obj(entry);
       const inner = obj(item.manifest);
       const innerMeta = obj(inner.metadata);
+      const kind = str(item.kind);
+      const filesMeta = kind === 'files' ? PackageRowMapper.extractFilesMetadata(item, inner) : {};
+      const filesSummaryApp = obj(obj(item.filesSummary).app);
+      const innerSummaryApp = obj(obj(inner.filesSummary).app);
 
       return {
-        kind:    str(item.kind),
-        slug:    str(item.slug, inner.slug),
-        name:    str(inner.name, innerMeta.name, item.name, item.slug),
-        version: str(item.version, inner.version),
-        description: str(inner.description, inner.summary, item.description),
-        required: item.required === true || inner.required === true,
-        containers: Array.isArray(inner.containers)
+        kind,
+        slug:        str(item.slug, inner.slug, innerMeta.slug),
+        name:        str(inner.name, innerMeta.name, filesSummaryApp.name, innerSummaryApp.name, item.name, item.slug),
+        version:     str(item.version, inner.version, innerMeta.version),
+        description: str(inner.description, innerMeta.description, inner.summary, filesSummaryApp.description, innerSummaryApp.description, item.description),
+        required:    item.required === true || inner.required === true,
+        containers:  Array.isArray(inner.containers)
           ? inner.containers.map((container: unknown) => typeof container === 'string' ? container : str(obj(container).name, obj(container).service)).filter(Boolean)
           : [],
-        dataVolume: str(inner.data_volume, inner.dataVolume, obj(inner.storage).volume),
+        dataVolume:  str(inner.data_volume, inner.dataVolume, obj(inner.storage).volume),
+        ...filesMeta,
       };
     }).filter((item: PackageContentItem) => item.kind && item.slug);
+  }
+
+  private static extractFilesMetadata(
+    item: Record<string, any>,
+    inner: Record<string, any>,
+  ): Pick<PackageContentItem, 'targetPath' | 'seedOnly' | 'isFilesApp' | 'fileCount' | 'appEntry'> {
+    const str = PackageRowMapper.str;
+    const obj = PackageRowMapper.obj;
+    const itemSummary = obj(item.filesSummary);
+    const innerSummary = obj(inner.filesSummary);
+    const innerBundle = obj(inner.bundle);
+
+    const targetRoot = str(item.targetRoot, itemSummary.targetRoot, innerSummary.targetRoot, inner.targetRoot);
+    const targetSlug = str(item.targetSlug, itemSummary.targetSlug, innerSummary.targetSlug, inner.targetSlug);
+    const targetPath = str(
+      item.targetPath,
+      itemSummary.targetPath,
+      innerSummary.targetPath,
+      inner.targetPath,
+      targetRoot && targetSlug ? `${ targetRoot }/${ targetSlug }` : '',
+    );
+
+    const filesList: unknown[] = Array.isArray(item.files) && item.files.length > 0
+      ? item.files
+      : Array.isArray(item.inlineFiles) && item.inlineFiles.length > 0
+        ? item.inlineFiles
+        : Array.isArray(innerBundle.files) && innerBundle.files.length > 0
+          ? innerBundle.files
+          : Array.isArray(inner.files)
+            ? inner.files
+            : [];
+
+    const seedSet = new Set<string>();
+    const addSeedList = (value: unknown) => {
+      if (!Array.isArray(value)) return;
+      for (const entry of value) {
+        const clean = str(entry);
+        if (clean) seedSet.add(clean);
+      }
+    };
+    addSeedList(itemSummary.seedOnly);
+    addSeedList(innerSummary.seedOnly);
+    addSeedList(item.seedOnly);
+    addSeedList(inner.seedOnly);
+    for (const fileEntry of filesList) {
+      const fileObj = obj(fileEntry);
+      const path = str(fileObj.path);
+      if (fileObj.seedOnly === true && path) seedSet.add(path);
+    }
+
+    const hasAppManifestFile = filesList.some((fileEntry) => {
+      const path = typeof fileEntry === 'string' ? fileEntry.trim() : str(obj(fileEntry).path);
+
+      return /(?:^|\/)_sulla-app\.ya?ml$/i.test(path);
+    });
+    const isFilesApp =
+      itemSummary.hasAppManifest === true ||
+      itemSummary.isFilesApp === true ||
+      innerSummary.hasAppManifest === true ||
+      innerSummary.isFilesApp === true ||
+      item.hasAppManifest === true ||
+      item.isFilesApp === true ||
+      inner.hasAppManifest === true ||
+      inner.isFilesApp === true ||
+      hasAppManifestFile;
+
+    const rawCountCandidates = [itemSummary.fileCount, innerSummary.fileCount, item.fileCount, inner.fileCount];
+    let fileCount: number | undefined;
+    for (const candidate of rawCountCandidates) {
+      if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate >= 0) {
+        fileCount = candidate;
+        break;
+      }
+    }
+    if (fileCount === undefined && filesList.length > 0) {
+      fileCount = filesList.length;
+    }
+
+    const appEntry = str(
+      obj(itemSummary.app).entry,
+      itemSummary.appEntry,
+      obj(innerSummary.app).entry,
+      innerSummary.appEntry,
+      obj(item.app).entry,
+      item.appEntry,
+      obj(inner.app).entry,
+      inner.appEntry,
+    );
+
+    const seedOnly = [...seedSet];
+
+    return {
+      ...(targetPath ? { targetPath } : {}),
+      ...(seedOnly.length > 0 ? { seedOnly } : {}),
+      isFilesApp,
+      ...(fileCount !== undefined ? { fileCount } : {}),
+      ...(appEntry ? { appEntry } : {}),
+    };
   }
 }
