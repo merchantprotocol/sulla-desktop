@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 // @vitest-environment jsdom
-/// <reference path="../../../../typings/shims-vue.d.ts" />
 
 import { mount } from '@vue/test-utils';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -11,6 +10,7 @@ import { computed, nextTick, ref } from 'vue';
 
 import { WindowTabStripState, windowTabStripKey } from '@pkg/composables/WindowTabStripState';
 import ThreadStatusLine from '@pkg/pages/chat/components/composer/ThreadStatusLine.vue';
+import { THREAD_AGENT_ACTIVITY_KEY } from '@pkg/pages/chat/composables/useThreadAgentActivity';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
 import { AGENT_STATE_CLIENT_KEY } from '@pkg/services/agentState/AgentStateInjection';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
@@ -19,7 +19,7 @@ const { invoke } = vi.hoisted(() => ({ invoke: vi.fn((): Promise<any> => Promise
 vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke, send: vi.fn(), on: vi.fn(), removeListener: vi.fn() } }));
 
 const row = (state: string, extra: Record<string, unknown> = {}) => ({
-  key:                `job-1:0`,
+  key:                'job-1:0',
   jobId:              'job-1',
   taskIndex:          0,
   parentJobId:        null,
@@ -45,27 +45,54 @@ const row = (state: string, extra: Record<string, unknown> = {}) => ({
   ...extra,
 });
 
-function mountLine(rows: any[], opts: { running?: boolean; heartbeat?: number | null; tabStrip?: WindowTabStripState } = {}) {
+const mountedWrappers: { unmount: () => void }[] = [];
+
+function mountLine(rows: any[], opts: {
+  running?:         boolean;
+  heartbeat?:       number | { enabled: boolean; intervalMinutes: number | null; nextAt?: number | null; paused?: boolean } | null;
+  statusReport?:    string | null;
+  tabStrip?:        WindowTabStripState;
+  backendThreadId?: string;
+  threadActivity?:  any;
+} = {}) {
+  const heartbeatValue = typeof opts.heartbeat === 'number'
+    ? { intervalMinutes: opts.heartbeat }
+    : (opts.heartbeat ?? null);
+  const statusReport = ref<string | null>(opts.statusReport ?? null);
   const controller = {
-    isRunning: computed(() => !!opts.running),
-    messages:  computed(() => []),
-    heartbeat: ref({ intervalMinutes: opts.heartbeat ?? null }),
+    isRunning:       computed(() => !!opts.running),
+    messages:        computed(() => []),
+    heartbeat:       ref(heartbeatValue),
+    statusReport,
+    setStatusReport: vi.fn((next: string | null) => { statusReport.value = next }),
   };
   const client = { snapshot: ref({ version: 1, generatedAt: '', rows }), apply: vi.fn() };
-  return mount(ThreadStatusLine, {
+  const backendThreadId = ref<string | undefined>(opts.backendThreadId ?? 'thread-1');
+  const provide: Record<PropertyKey, unknown> = {
+    [ChatControllerKey as symbol]:      controller,
+    [AGENT_STATE_CLIENT_KEY as symbol]: client,
+    [windowTabStripKey as symbol]:      opts.tabStrip ?? new WindowTabStripState(window, ipcRenderer),
+    'chat:activity-context':            { tabId: 'tab-1', backendThreadId },
+  };
+  if (opts.threadActivity) {
+    provide[THREAD_AGENT_ACTIVITY_KEY as symbol] = opts.threadActivity;
+  }
+  const wrapper = mount(ThreadStatusLine, {
     attachTo: document.body,
-    global:   {
-      provide: {
-        [ChatControllerKey as symbol]:      controller,
-        [AGENT_STATE_CLIENT_KEY as symbol]: client,
-        [windowTabStripKey as symbol]:      opts.tabStrip ?? new WindowTabStripState(window, ipcRenderer),
-        'chat:activity-context':            { tabId: 'tab-1', backendThreadId: ref('thread-1') },
-      },
-    },
+    global:   { provide },
   });
+  mountedWrappers.push(wrapper);
+  return Object.assign(wrapper, { controller, client, backendThreadId });
 }
 
-afterEach(() => { document.body.innerHTML = ''; invoke.mockClear() });
+afterEach(() => {
+  while (mountedWrappers.length > 0) {
+    mountedWrappers.pop()?.unmount();
+  }
+  document.body.innerHTML = '';
+  invoke.mockClear();
+  vi.useRealTimers();
+});
 
 describe('the activity line above the message box', () => {
   // risk: the main thread showed nothing while agents worked or sat silent
@@ -82,14 +109,133 @@ describe('the activity line above the message box', () => {
     w.unmount();
   });
 
-  it('says Idle when nothing is running and nothing can be opened', () => {
+  it('hides the pinned strip cleanly in Idle while reporting idle to the tab strip (T2-5)', () => {
     const tabStrip = new WindowTabStripState(window, ipcRenderer);
     const w = mountLine([], { tabStrip });
 
-    expect(w.find('.ta-line').text()).toContain('Idle');
-    expect(w.find('.ta-line').attributes('disabled')).toBeDefined();
+    expect(w.find('.ta').exists()).toBe(false);
     expect(tabStrip.readActivity('tab-1').snapshot?.state).toBe('idle');
     w.unmount();
+  });
+
+  it('renders Waiting with plain-English reason, live 1s ticking countdown, waking now… expiry, and per-child tray countdowns (T2-2, BI-2, BI-3)', async() => {
+    vi.useFakeTimers();
+    const start = Date.UTC(2026, 11, 13, 18, 0, 0);
+    vi.setSystemTime(start);
+    const tabStrip = new WindowTabStripState(window, ipcRenderer);
+
+    const ciSoon = row('parked', {
+      key:         'job-ci:0',
+      jobId:       'job-ci',
+      label:       'Coding Manager',
+      stateReason: 'scheduled wake-up',
+      waitReason:  'FE CI running on cecd3fb',
+      wakeAt:      new Date(start + 3_000).toISOString(),
+    });
+    const slowLater = row('parked', {
+      key:         'job-slow:0',
+      jobId:       'job-slow',
+      label:       'Deploy Watcher',
+      stateReason: 'scheduled wake-up',
+      waitReason:  'Staging rollout health check',
+      wakeAt:      new Date(start + 134_000).toISOString(),
+    });
+    const w = mountLine([slowLater, ciSoon], { tabStrip });
+
+    expect(w.find('.ta').classes()).toContain('state-waiting');
+    expect(w.find('.ta-lead').text()).toBe('Waiting');
+    expect(w.find('.ta-part').text()).toContain('FE CI running on cecd3fb');
+    expect(w.find('.ta-countdown').text()).toBe('wakes in 3s');
+    expect(tabStrip.readActivity('tab-1').snapshot?.state).toBe('waiting');
+
+    // Open tray: verify each child shows its own countdown.
+    await w.find('.ta-line').trigger('click');
+    const countdowns = w.findAll('.ta-last .mono-cd').map(el => el.text());
+    expect(countdowns).toContain('wakes in 2m 14s');
+    expect(countdowns).toContain('wakes in 3s');
+
+    // Advance 1s: countdown ticks down cleanly.
+    vi.advanceTimersByTime(1_000);
+    await nextTick();
+    expect(w.find('.ta-countdown').text()).toBe('wakes in 2s');
+
+    // Advance past deadline: shows "waking now…", never negative.
+    vi.advanceTimersByTime(4_000);
+    await nextTick();
+    expect(w.find('.ta-countdown').text()).toBe('waking now…');
+    expect(w.find('.ta-countdown').text()).not.toContain('-');
+
+    w.unmount();
+  });
+
+  it('renders Monitoring state with live heartbeat countdown, STATUS_REPORT sub-line, and tab strip sync (T2-4, T2-8)', async() => {
+    vi.useFakeTimers();
+    const start = Date.UTC(2026, 11, 13, 18, 0, 0);
+    vi.setSystemTime(start);
+    const tabStrip = new WindowTabStripState(window, ipcRenderer);
+
+    const w = mountLine([], {
+      tabStrip,
+      heartbeat:    { enabled: true, intervalMinutes: 15, nextAt: start + 702_000 },
+      statusReport: 'Track 1 PR #3794 ready; monitoring CI checks',
+    });
+
+    expect(w.find('.ta').classes()).toContain('state-monitoring');
+    expect(w.find('.ta-lead').text()).toBe('Monitoring');
+    expect(w.find('.ta-part').text()).toContain('Heartbeat every 15m');
+    expect(w.find('.ta-countdown').text()).toBe('next check in 11m 42s');
+    expect(w.find('.ta-report-text').text()).toBe('Track 1 PR #3794 ready; monitoring CI checks');
+    expect(tabStrip.readActivity('tab-1').snapshot?.state).toBe('monitoring');
+
+    vi.advanceTimersByTime(1_000);
+    await nextTick();
+    expect(w.find('.ta-countdown').text()).toBe('next check in 11m 41s');
+
+    // Transition to idle hides the strip without mutating controller.statusReport from the view watcher (M1).
+    w.controller.heartbeat.value = { enabled: false, intervalMinutes: 15, nextAt: null };
+    await nextTick();
+    expect(w.find('.ta').exists()).toBe(false);
+    expect(w.controller.setStatusReport).not.toHaveBeenCalled();
+    expect(tabStrip.readActivity('tab-1').snapshot?.state).toBe('idle');
+
+    w.unmount();
+  });
+
+  it('safely escapes long HTML/emoji wait reasons without v-html and cleans up intervals on thread switch/unmount (BI-1, BI-2, BI-3)', async() => {
+    vi.useFakeTimers();
+    const clearIntervalSpy = vi.spyOn(globalThis, 'clearInterval');
+    const start = Date.UTC(2026, 11, 13, 18, 0, 0);
+    vi.setSystemTime(start);
+    const malicious = '  CI matrix on cecd3fb <script>alert("xss")</script> & "quoted" 🚀 ' + 'x'.repeat(220) + '  ';
+
+    const w = mountLine([row('parked', {
+      stateReason: 'scheduled wake-up',
+      waitReason:  malicious,
+      wakeAt:      new Date(start + 60_000).toISOString(),
+    })]);
+
+    expect(w.element.querySelector('script')).toBeNull();
+    expect(w.find('.ta-part').text()).toContain('<script>alert("xss")</script>');
+    expect(w.find('.ta-part').text()).toContain('🚀');
+
+    // Open tray via window custom event from milestone pill.
+    window.dispatchEvent(new CustomEvent('chat:open-status-tray', { detail: { threadId: 'thread-1', agentKey: 'job-1:0' } }));
+    await nextTick();
+    const tray = w.find('.ta-tray');
+    expect(tray.exists()).toBe(true);
+    expect(tray.attributes('id')).toBeTruthy();
+    expect(w.find('.ta-line').attributes('aria-controls')).toBe(tray.attributes('id'));
+    expect(w.find('.ta-facts').text()).toContain('Wait reason');
+    expect(w.find('.ta-facts').text()).toContain('Scheduled wake');
+
+    // Switching thread resets open tray and cleans up previous interval.
+    w.backendThreadId.value = 'thread-2';
+    await nextTick();
+    expect(w.find('.ta-tray').exists()).toBe(false);
+    expect(clearIntervalSpy).toHaveBeenCalled();
+
+    w.unmount();
+    clearIntervalSpy.mockRestore();
   });
 
   it('flags a silent agent and tells the tab strip', () => {
@@ -129,7 +275,16 @@ describe('the activity line above the message box', () => {
   // showed in the left Sub-agents panel but vanished from this tray
   it('lists a live sub-agent whose parent agent has already finished', async() => {
     const parent = row('done', { label: 'Manager', endedAt: new Date().toISOString() });
-    const child = row('parked', { key: 'job-2:0', jobId: 'job-2', threadId: 'child-2', label: 'Waiting worker', parentJobId: 'job-1', parentTaskIndex: 0, depth: 1 });
+    const child = row('parked', {
+      key:             'job-2:0',
+      jobId:           'job-2',
+      threadId:        'child-2',
+      label:           'Waiting worker',
+      parentJobId:     'job-1',
+      parentTaskIndex: 0,
+      depth:           1,
+      waitReason:      'Waiting on CI checks',
+    });
     const w = mountLine([parent, child]);
     await w.find('.ta-line').trigger('click');
     const names = w.findAll('.ta-name').map(n => n.text());
@@ -159,5 +314,44 @@ describe('the activity line above the message box', () => {
     await w.find('.ta-msg').trigger('submit');
     expect(invoke).toHaveBeenCalledWith('agents:message-job', 'job-1', 0, 'skip docs-only PRs');
     w.unmount();
+  });
+
+  it('shows spawned children on a promoted child-agent tab whose rootThreadId differs from backendThreadId (M6) and assigns unique tray ids (L6)', async() => {
+    const promotedSelf = row('parked', {
+      key:               'mgr:0',
+      jobId:             'mgr',
+      rootThreadId:      'thread-root',
+      threadId:          'thread-child-mgr',
+      waitingOnChildren: 1,
+      label:             'Coding Manager',
+    });
+    const childWorker = row('working', {
+      key:             'worker:0',
+      jobId:           'worker',
+      parentJobId:     'mgr',
+      parentTaskIndex: 0,
+      rootThreadId:    'thread-root',
+      threadId:        'thread-worker',
+      depth:           1,
+      label:           'Builder Worker',
+    });
+    const threadActivity = {
+      projection:    ref({ agents: [{ row: promotedSelf }, { row: childWorker }], roots: [] }),
+      snapshotClock: ref(Date.now()),
+      actionStatus:  ref(null),
+    };
+
+    const w1 = mountLine([], { backendThreadId: 'thread-child-mgr', threadActivity });
+    const w2 = mountLine([row('working')], { backendThreadId: 'thread-1' });
+
+    expect(w1.find('.ta').classes()).toContain('state-working');
+    expect(w1.find('.ta-line').text()).toContain('Builder Worker');
+    await w1.find('.ta-line').trigger('click');
+    await w2.find('.ta-line').trigger('click');
+    expect(w1.find('.ta-name').text()).toContain('Builder Worker');
+    expect(w1.find('.ta-tray').attributes('id')).not.toBe(w2.find('.ta-tray').attributes('id'));
+
+    w1.unmount();
+    w2.unmount();
   });
 });

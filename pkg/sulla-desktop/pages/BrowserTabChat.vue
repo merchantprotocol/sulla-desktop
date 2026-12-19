@@ -572,8 +572,8 @@ const displayMessages = computed(() => {
       return false;
     }
 
-    // Speak messages are handled by TTS playback, not displayed in chat
-    if (m.kind === 'speak') {
+    // Speak and status_report messages are handled outside the visible chat transcript
+    if (m.kind === 'speak' || m.kind === 'status_report') {
       return false;
     }
 

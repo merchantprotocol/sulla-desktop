@@ -207,6 +207,23 @@ export class AgentNode extends BaseNode {
       }
     }
 
+    if (agentOutcome.status === 'continue' && agentOutcome.statusReport) {
+      try {
+        await this.wsChatMessage(state, agentOutcome.statusReport, 'assistant', 'status_report');
+      } catch (error) {
+        console.warn('[AgentNode] Failed to emit status_report:', error);
+      }
+    } else if (
+      (agentOutcome.status === 'done' || agentOutcome.status === 'blocked')
+      && !isOverheardProtocolTurn(agentResultText)
+    ) {
+      try {
+        await this.wsChatMessage(state, '', 'assistant', 'status_report', { clearStatusReport: true });
+      } catch (error) {
+        console.warn('[AgentNode] Failed to clear status_report:', error);
+      }
+    }
+
     // Store outcome on metadata
     const statusNote = this.toOneLineStatusNote(
       agentOutcome.statusReport ||
@@ -617,7 +634,7 @@ export class AgentNode extends BaseNode {
         ? stripProtocolTagsForUi(formattedReply)
         : visibleProse || extractedOverheard || sanitizedSummary || '';
     } else if (outcome.status === 'continue') {
-      visibleMessage = visibleProse || extractedOverheard || sanitizedStatusReport || sanitizedSummary || 'Continuing.';
+      visibleMessage = visibleProse || extractedOverheard;
     } else if (outcome.status === 'blocked') {
       // Preserve any prose the agent wrote before the AGENT_BLOCKED wrapper —
       // this is the agent's explanation or question to the user, critical for

@@ -68,6 +68,18 @@
               />
             </div>
             <div
+              v-else-if="entry.kind === 'milestone'"
+              :ref="el => registerStandardRow(entry.id, el)"
+              class="report-entry milestone-report-entry"
+            >
+              <ChildJobMilestonePill
+                :milestone="entry.milestone"
+                :root-thread-id="rootThreadId"
+                :expanded="entry.expanded"
+                @toggle="milestoneExpansion.toggle($event)"
+              />
+            </div>
+            <div
               v-else
               :ref="el => registerStandardRow(entry.id, el)"
               class="report-entry"
@@ -141,6 +153,8 @@ import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 import AgentBrowserCard from '../browser/AgentBrowserCard.vue';
+import ChildJobMilestonePill from './ChildJobMilestonePill.vue';
+import { ChildJobMilestoneExpansionState, ChildJobMilestoneProjection, type StandardTranscriptEntry } from './ChildJobMilestoneProjection';
 import MessageRouter from './MessageRouter.vue';
 import DetailedTimeline from './DetailedTimeline.vue';
 import CitationRow from '../citation/CitationRow.vue';
@@ -173,7 +187,7 @@ import { TypingIndicatorInputBuilder } from './TypingIndicatorInputBuilder';
 import { ChatStallTraceClient } from '../../services/ChatStallTraceClient';
 import { CHAT_ACTION_TOAST_KEY } from '../../services/browser/ChatActionToastController';
 import { INLINE_BROWSER_SESSION_STORE_KEY } from '../../services/browser/InlineBrowserSessionStore';
-import { InlineBrowserCardExpansionState, InlineBrowserTranscriptProjection, type RenderedTranscriptEntry } from '../../services/browser/InlineBrowserTranscriptProjection';
+import { InlineBrowserCardExpansionState, InlineBrowserTranscriptProjection } from '../../services/browser/InlineBrowserTranscriptProjection';
 
 const props = defineProps<{ reportingLevel: ReportingLevel }>();
 const controller = useChatController();
@@ -183,9 +197,14 @@ const actionToasts = inject(CHAT_ACTION_TOAST_KEY);
 if (!actionToasts) throw new Error('Transcript requires the ChatPage chat action toast controller.');
 const browserExpansion = new InlineBrowserCardExpansionState();
 const browserProjection = new InlineBrowserTranscriptProjection();
+const milestoneExpansion = new ChildJobMilestoneExpansionState();
+const milestoneProjection = new ChildJobMilestoneProjection();
 const rootThreadId = computed(() => controller.thread.value.backendThreadId ?? controller.thread.value.id);
 const chatBrowserSessions = computed(() => browserSessions.forThread(rootThreadId.value));
-watch(rootThreadId, rootId => { void browserSessions.load(rootId); }, { immediate: true });
+watch(rootThreadId, rootId => {
+  milestoneExpansion.sync(rootId);
+  void browserSessions.load(rootId);
+}, { immediate: true });
 watch(chatBrowserSessions, sessions => browserExpansion.sync(sessions, rootThreadId.value), { immediate: true });
 const scroller = ref<HTMLElement | null>(null);
 const dialogue = ref<HTMLElement | null>(null);
@@ -228,11 +247,22 @@ const transcriptEntries = computed(() => reporting.standardEntries(
   controller.isRunning.value,
 ));
 const transcriptEntryIndex = computed(() => new Map(transcriptEntries.value.map((entry, index) => [entry.id, index] as const)));
-const renderedEntries = computed(() => browserProjection.project(
-  transcriptEntries.value,
-  chatBrowserSessions.value,
-  rootThreadId.value,
-  browserExpansion,
+const milestoneAgents = computed(() => threadAgentActivity?.projection.value.agents.map(agent => agent.row) ?? agentState?.snapshot.value.rows ?? []);
+const renderedEntries = computed<StandardTranscriptEntry[]>(() => milestoneProjection.project(
+  browserProjection.project(
+    transcriptEntries.value,
+    chatBrowserSessions.value,
+    rootThreadId.value,
+    browserExpansion,
+  ),
+  {
+    rootThreadId: rootThreadId.value,
+    agents: milestoneAgents.value,
+    traceHistories: threadAgentActivity?.traceHistories.value,
+    messages: transcriptMessages.value,
+    alreadyScoped: Boolean(threadAgentActivity),
+  },
+  milestoneExpansion,
 ));
 const replyCitations = computed(() => citationProjection.project(transcriptEntries.value));
 function reportLabelVisible(entry: TranscriptEntry): boolean {
@@ -404,16 +434,17 @@ const detailedWindowEntries = computed<DetailedWindowEntry[]>(() => {
   }));
 });
 const standardWindowEntries = computed(() => renderedEntries.value.filter(entry =>
-  entry.kind === 'browser' || !replyCitations.value.attached.has(entry.id)));
+  entry.kind === 'browser' || entry.kind === 'milestone' || !replyCitations.value.attached.has(entry.id)));
 const windowingRevision = ref(0);
 const resizeObserverFactory = typeof ResizeObserver === 'undefined'
   ? undefined
   : (callback: ResizeObserverCallback) => new ResizeObserver(callback);
-const standardWindowing = new TranscriptWindowingController<RenderedTranscriptEntry>({
+const standardWindowing = new TranscriptWindowingController<StandardTranscriptEntry>({
   idOf: entry => entry.id,
-  anchorMessageIdOf: entry => entry.kind === 'browser' ? undefined : entry.sourceId,
+  anchorMessageIdOf: entry => (entry.kind === 'browser' || entry.kind === 'milestone') ? undefined : entry.sourceId,
   estimateHeightOf: entry => {
     if (entry.kind === 'browser') return entry.expanded ? 320 : 74;
+    if (entry.kind === 'milestone') return entry.expanded ? 220 : 52;
     if (entry.kind === 'activity') return 36;
     switch (entry.message.kind) {
       case 'user': return 68;
@@ -489,7 +520,7 @@ function detailedListStart(): number {
   return root.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop + paddingTop;
 }
 
-function activeWindowing(): TranscriptWindowingController<RenderedTranscriptEntry> | TranscriptWindowingController<DetailedWindowEntry> {
+function activeWindowing(): TranscriptWindowingController<StandardTranscriptEntry> | TranscriptWindowingController<DetailedWindowEntry> {
   return props.reportingLevel === 'debug' ? detailedWindowing : standardWindowing;
 }
 

@@ -7,9 +7,12 @@ export class AgentWaitRequest {
 
   static create(seconds: unknown, reason: unknown, now = new Date()): AgentWaitRequest {
     const duration = Number(seconds);
-    const explanation = String(reason ?? '').trim() || 'Waiting for a scheduled check.';
     if (!Number.isFinite(duration) || duration <= 0) {
       throw new Error('seconds must be a finite positive number.');
+    }
+    const explanation = typeof reason === 'string' ? reason.trim() : '';
+    if (!explanation) {
+      throw new Error('reason is required — provide a concise plain-English explanation of what you are waiting on.');
     }
     return new AgentWaitRequest(duration, explanation, new Date(now.getTime() + duration * 1000));
   }

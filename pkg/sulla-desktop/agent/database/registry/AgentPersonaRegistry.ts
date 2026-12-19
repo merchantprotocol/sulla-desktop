@@ -47,7 +47,9 @@ export interface ChatMessage {
   voiceIdentity?: { voiceId: string; voiceLabel: string; isOwner: boolean; score: number };
   fileReferences?: Array<Record<string, unknown>>;
   inlineFileReference?: { file_id: string; collection_id: string; tool_call_id: string; thread_id: string; };
-  kind?:     'text' | 'tool' | 'tool_approval' | 'tool_question' | 'planner' | 'critic' | 'progress' | 'error' | 'thinking' | 'channel_message' | 'a2a_delivery_status' | 'workflow_node' | 'workflow_document' | 'html' | 'sub_agent_activity' | 'sub_agent_exchange' | 'voice_interim' | 'streaming' | 'speak' | 'citation' | 'file_patch' | 'proactive' | 'notice' | 'inline_file_reference';
+  kind?:     'text' | 'tool' | 'tool_approval' | 'tool_question' | 'planner' | 'critic' | 'progress' | 'error' | 'thinking' | 'channel_message' | 'a2a_delivery_status' | 'workflow_node' | 'workflow_document' | 'html' | 'sub_agent_activity' | 'sub_agent_exchange' | 'voice_interim' | 'streaming' | 'speak' | 'citation' | 'file_patch' | 'proactive' | 'notice' | 'inline_file_reference' | 'status_report';
+  /** When true on a `status_report` message, explicitly clears the live thread status report. */
+  clearStatusReport?: boolean;
   a2aDeliveryStatus?: { messageId: string; status: 'sent' | 'delivered' | 'failed'; reason?: string };
   image?: {
     dataUrl:      string;
