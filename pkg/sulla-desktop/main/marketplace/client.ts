@@ -13,7 +13,7 @@
  * Endpoints covered:
  *
  *   GET    /marketplace/templates/:id          fetchTemplateDetail
- *   GET    /marketplace/templates/:id/download downloadBundleToFile
+ *   GET    /marketplace/templates/:id/download downloadBundleToFile / downloadTemplatePayload
  *   POST   /marketplace/submit-manifest        submitManifest
  *   PUT    /marketplace/templates/:id/bundle   uploadBundle
  *   GET    /marketplace/mine                   listMySubmissions
@@ -35,6 +35,8 @@ import { pipeline } from 'stream/promises';
 import { CLOUD_API_BASE } from '@pkg/main/cloud/cloudEndpoints';
 import { cloudRequest, isCloudSignedIn } from '@pkg/main/cloud/cloudFetch';
 import { MarketplaceBrowseRowMapper, type MarketplaceListingFacets } from '@pkg/main/marketplace/MarketplaceBrowseRowMapper';
+import type { FilesSummary } from '@pkg/main/marketplace/filesBundleTypes';
+import type { MarketplaceDownloadHeaders } from '@pkg/main/marketplace/signature';
 import { usesContainerVaultAuthority } from '@pkg/vault-broker';
 import Logging from '@pkg/utils/logging';
 import type { MarketplaceKind } from '@pkg/composables/marketplaceKinds';
@@ -47,12 +49,24 @@ const console = Logging.background;
  */
 export const MARKETPLACE_API_BASE = CLOUD_API_BASE;
 const API_BASE = MARKETPLACE_API_BASE;
+const DEFAULT_MAX_PAYLOAD_BYTES = 50 * 1024 * 1024;
 
 // ─── Types mirroring the marketplace response shapes ────────────────
 // Kept minimal — we only type what our callers consume. The marketplace
 // agent is authoritative for the full schemas (see docs/marketplace/).
 
 export type { MarketplaceKind } from '@pkg/composables/marketplaceKinds';
+export type { MarketplaceDownloadHeaders } from '@pkg/main/marketplace/signature';
+
+export interface DownloadedMarketplacePayload {
+  bytes:   Buffer;
+  headers: MarketplaceDownloadHeaders;
+}
+
+export interface DownloadedMarketplaceBundleFile {
+  size:    number;
+  headers: MarketplaceDownloadHeaders;
+}
 
 export interface MarketplaceTemplateDetail {
   id:                   string;
@@ -71,6 +85,8 @@ export interface MarketplaceTemplateDetail {
   created_at:           string;
   updated_at:           string;
   manifest:             Record<string, unknown>;
+  filesSummary?:        FilesSummary | null;
+  files?:               FilesSummary | null;
   price_cents?:            number | null;
   currency?:               string | null;
   is_paid?:                boolean;
@@ -139,6 +155,14 @@ export interface TakedownResult {
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────
+
+function extractDownloadHeaders(res: Response): MarketplaceDownloadHeaders {
+  return {
+    integrity:   res.headers.get('x-sulla-integrity'),
+    signature:   res.headers.get('x-sulla-signature'),
+    contentType: res.headers.get('content-type'),
+  };
+}
 
 async function authHeaders(): Promise<Record<string, string>> {
   if (usesContainerVaultAuthority()) {
@@ -257,6 +281,94 @@ export async function publicFetch(pathAndQuery: string): Promise<Response> {
   return fetch(`${ API_BASE }${ pathAndQuery }`, { headers: await optionalAuthHeaders() });
 }
 
+/**
+ * Bounded downloader for `GET /marketplace/templates/:id/download` that always
+ * captures `X-Sulla-Integrity` and `X-Sulla-Signature` response headers (MF-1)
+ * for manifest-vs-download TOCTOU verification.
+ */
+export class MarketplaceDownloadClient {
+  constructor(
+    private readonly fetchPublic: (pathAndQuery: string) => Promise<Response> = publicFetch,
+  ) {}
+
+  async downloadPayload(
+    templateId: string,
+    maxBytes = DEFAULT_MAX_PAYLOAD_BYTES,
+  ): Promise<DownloadedMarketplacePayload> {
+    const res = await this.fetchPublic(`/marketplace/templates/${ encodeURIComponent(templateId) }/download`);
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`[downloadTemplatePayload] ${ res.status } ${ res.statusText }${ errText ? ` — ${ errText.slice(0, 200) }` : '' }`);
+    }
+    const headers = extractDownloadHeaders(res);
+
+    if (!res.body) {
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.byteLength > maxBytes) {
+        throw new Error(`download exceeded max bundle size (${ maxBytes } bytes)`);
+      }
+      return { bytes: buf, headers };
+    }
+
+    const reader = res.body.getReader();
+    const chunks: Buffer[] = [];
+    let received = 0;
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        received += value.byteLength;
+        if (received > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          throw new Error(`download exceeded max bundle size (${ maxBytes } bytes)`);
+        }
+        chunks.push(Buffer.from(value));
+      }
+    } finally {
+      reader.releaseLock();
+    }
+
+    return {
+      bytes: Buffer.concat(chunks, received),
+      headers,
+    };
+  }
+
+  async downloadBundleToFileWithHeaders(
+    templateId: string,
+    destFile:   string,
+  ): Promise<DownloadedMarketplaceBundleFile> {
+    const url = `${ API_BASE }/marketplace/templates/${ encodeURIComponent(templateId) }/download`;
+    let res: Response;
+    if (usesContainerVaultAuthority()) {
+      res = await fetch(url);
+    } else {
+      res = await fetchWithAuthRetry(url, { method: 'GET' });
+    }
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`[downloadBundleToFile] ${ res.status } ${ res.statusText }${ errText ? ` — ${ errText.slice(0, 200) }` : '' }`);
+    }
+    if (!res.body) {
+      throw new Error('[downloadBundleToFile] empty response body');
+    }
+
+    const headers = extractDownloadHeaders(res);
+    await fs.promises.mkdir(path.dirname(destFile), { recursive: true });
+    const out = fs.createWriteStream(destFile);
+    const nodeStream = Readable.fromWeb(res.body as any);
+    await pipeline(nodeStream, out);
+
+    const stats = await fs.promises.stat(destFile);
+    console.log(`[marketplace] downloaded bundle tpl=${ templateId } → ${ destFile } (${ stats.size } bytes)`);
+
+    return { size: stats.size, headers };
+  }
+}
+
 export async function browseTemplates(
   opts: BrowseOptions = {},
   mapper: MarketplaceBrowseRowMapper = new MarketplaceBrowseRowMapper(),
@@ -342,6 +454,29 @@ export async function fetchTemplateDetail(
 }
 
 /**
+ * Download raw template payload (`bundle.zip` or `payload.json`) into memory
+ * with bounded size enforcement and MF-1 `X-Sulla-Integrity` / `X-Sulla-Signature`
+ * header capture.
+ */
+export async function downloadTemplatePayload(
+  templateId: string,
+  maxBytes = DEFAULT_MAX_PAYLOAD_BYTES,
+): Promise<DownloadedMarketplacePayload> {
+  return new MarketplaceDownloadClient().downloadPayload(templateId, maxBytes);
+}
+
+/**
+ * Download a bundle zip to `destFile` and return both byte count and MF-1
+ * signature/integrity response headers.
+ */
+export async function downloadBundleToFileWithHeaders(
+  templateId: string,
+  destFile:   string,
+): Promise<DownloadedMarketplaceBundleFile> {
+  return new MarketplaceDownloadClient().downloadBundleToFileWithHeaders(templateId, destFile);
+}
+
+/**
  * Download a bundle zip to `destFile`. Streams the response body to
  * disk so we don't buffer 25 MB in memory. Creates the parent dir if
  * it doesn't exist. Returns the byte count written.
@@ -350,42 +485,9 @@ export async function downloadBundleToFile(
   templateId: string,
   destFile:   string,
 ): Promise<number> {
-  const url = `${ API_BASE }/marketplace/templates/${ encodeURIComponent(templateId) }/download`;
-  if (usesContainerVaultAuthority()) {
-    // Bundle downloads are public and may exceed the bounded JSON broker response cap.
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`[downloadBundleToFile] ${ res.status } ${ res.statusText }`);
-    if (!res.body) throw new Error('[downloadBundleToFile] empty response body');
-    await fs.promises.mkdir(path.dirname(destFile), { recursive: true });
-    await pipeline(Readable.fromWeb(res.body as any), fs.createWriteStream(destFile));
-    return (await fs.promises.stat(destFile)).size;
-  }
-  const res = await fetchWithAuthRetry(url, { method: 'GET' });
+  const { size } = await downloadBundleToFileWithHeaders(templateId, destFile);
 
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(`[downloadBundleToFile] ${ res.status } ${ res.statusText } — ${ errText.slice(0, 200) }`);
-  }
-  if (!res.body) {
-    throw new Error('[downloadBundleToFile] empty response body');
-  }
-
-  await fs.promises.mkdir(path.dirname(destFile), { recursive: true });
-
-  // Convert WHATWG ReadableStream → Node stream via Node's built-in conversion.
-  // Node 18+ has `Readable.fromWeb` but `pipeline` accepts the web stream
-  // directly in recent Node/Electron combos; fall back via dynamic import if
-  // needed.
-  const out = fs.createWriteStream(destFile);
-
-  const nodeStream = Readable.fromWeb(res.body as any);
-  await pipeline(nodeStream, out);
-
-  const stats = await fs.promises.stat(destFile);
-
-  console.log(`[marketplace] downloaded bundle tpl=${ templateId } → ${ destFile } (${ stats.size } bytes)`);
-
-  return stats.size;
+  return size;
 }
 
 /**

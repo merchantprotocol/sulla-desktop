@@ -3,15 +3,26 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-/** Marketplace artifacts are staged and approved through Sulla Files; package and integration installs retain their specialized pipelines. */
+/** Marketplace artifacts are staged and approved through Sulla Files; package, files, and integration installs retain their specialized pipelines. */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 import * as yauzl from 'yauzl';
 
-import { fetchPublicTemplate, publicFetch, type MarketplaceKind } from './client';
-import { isSignedMarketplaceManifest, marketplaceSignaturesRequired, verifyMarketplaceArtifact, verifySelfContainedMarketplaceArtifact } from './signature';
+import {
+  downloadTemplatePayload,
+  fetchPublicTemplate,
+  type MarketplaceDownloadHeaders,
+  type MarketplaceKind,
+} from './client';
+import { FilesBundlePolicyConstants } from './filesBundleTypes';
+import { FilesBundlePayloadValidator } from './MarketplaceFilesInstallService';
+import {
+  isSignedMarketplaceManifest,
+  marketplaceSignaturesRequired,
+  verifyMarketplaceArtifact,
+} from './signature';
 
 import { MARKETPLACE_KINDS as MARKETPLACE_KIND_DEFINITIONS } from '@pkg/composables/marketplaceKinds';
 
@@ -33,18 +44,18 @@ export interface InstalledArtifact {
 }
 
 export interface InstallResult {
-  kind:              MarketplaceKind;
-  slug:              string;
-  path:              string;
-  name:              string;
-  version:           string;
-  alreadyInstalled?: boolean;
-  localEditKept?:    boolean;
-  overwriteBlocked?: boolean;
+  kind:                 MarketplaceKind;
+  slug:                 string;
+  path:                 string;
+  name:                 string;
+  version:              string;
+  alreadyInstalled?:    boolean;
+  localEditKept?:       boolean;
+  overwriteBlocked?:    boolean;
   confirmationMessage?: string;
-  previousVersion?:  string;
-  updated?:          boolean;
-  warnings?:         string[];
+  previousVersion?:     string;
+  updated?:             boolean;
+  warnings?:            string[];
 }
 
 function rmrfSync(target: string): void {
@@ -94,37 +105,42 @@ function extractZipSafely(zipPath: string, destDir: string): Promise<void> {
   });
 }
 
-async function downloadBundleToTmp(id: string): Promise<{ zipPath: string; tmpdir: string; bytes: Buffer }> {
-  const response = await publicFetch(`/marketplace/templates/${ encodeURIComponent(id) }/download`);
-  if (!response.ok) throw new Error(`download failed: ${ response.status } ${ response.statusText }`);
-  if (!(response.headers.get('content-type') ?? '').toLowerCase().includes('zip') || !response.body) throw new Error('marketplace download is not a zip bundle');
+async function downloadBundleToTmp(
+  id: string,
+  maxBytes = MAX_DOWNLOAD_BYTES,
+): Promise<{ zipPath: string; tmpdir: string; bytes: Buffer; headers: MarketplaceDownloadHeaders }> {
+  const downloaded = await downloadTemplatePayload(id, maxBytes);
+  const contentType = (downloaded.headers.contentType ?? '').toLowerCase();
+  if (!contentType.includes('zip') && !FilesBundlePayloadValidator.isZipBuffer(downloaded.bytes)) {
+    throw new Error('marketplace download is not a zip bundle');
+  }
   const tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), 'sulla-marketplace-'));
   const zipPath = path.join(tmpdir, 'bundle.zip');
-  const out = fs.createWriteStream(zipPath);
-  const reader = response.body.getReader();
-  let received = 0;
   try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      received += value.byteLength;
-      if (received > MAX_DOWNLOAD_BYTES) throw new Error('download exceeded max bundle size');
-      if (!out.write(Buffer.from(value))) await new Promise<void>(resolve => out.once('drain', resolve));
-    }
-    await new Promise<void>(resolve => out.end(resolve));
-    return { zipPath, tmpdir, bytes: fs.readFileSync(zipPath) };
+    fs.writeFileSync(zipPath, downloaded.bytes);
+    return { zipPath, tmpdir, bytes: downloaded.bytes, headers: downloaded.headers };
   } catch (error) {
-    out.destroy();
     rmrfSync(tmpdir);
     throw error;
   }
 }
 
-export async function fetchAndExtract(templateId: string, manifest?: Record<string, unknown>): Promise<{ tmpdir: string; rootPath: string; dirName: string }> {
+export async function fetchAndExtract(
+  templateId: string,
+  manifest?: Record<string, unknown>,
+  options: { requireSignature?: boolean } = {},
+): Promise<{ tmpdir: string; rootPath: string; dirName: string }> {
   const downloaded = await downloadBundleToTmp(templateId);
-  try { verifyMarketplaceArtifact(manifest ?? (await fetchPublicTemplate(templateId)).manifest, downloaded.bytes); }
-  catch (error) { rmrfSync(downloaded.tmpdir); throw error }
+  try {
+    verifyMarketplaceArtifact(
+      manifest ?? (await fetchPublicTemplate(templateId)).manifest,
+      downloaded.bytes,
+      { requireSignature: options.requireSignature, headers: downloaded.headers },
+    );
+  } catch (error) {
+    rmrfSync(downloaded.tmpdir);
+    throw error;
+  }
   try {
     const stageDir = path.join(downloaded.tmpdir, 'staged');
     fs.mkdirSync(stageDir, { recursive: true });
@@ -139,15 +155,65 @@ export async function fetchAndExtract(templateId: string, manifest?: Record<stri
   }
 }
 
+/**
+ * MF-2: Uniformly downloads raw payload bytes (`bundle.zip` for zip-backed
+ * packages, `payload.json` for inline packages) from `/templates/:id/download`
+ * and verifies Ed25519 + integrity + MF-1 headers before installing.
+ * Never calls `verifySelfContainedMarketplaceArtifact()` on re-stringified JSON.
+ */
+export async function downloadVerifyAndInstallPackage(
+  templateId: string,
+  opts: { overwrite?: boolean; update?: boolean; expectedSlug?: string } = {},
+) {
+  const detail = await fetchPublicTemplate(templateId);
+  if (detail.kind !== 'package') {
+    throw new Error(`Template ${ templateId } is not a package`);
+  }
+  if (opts.expectedSlug && detail.slug !== opts.expectedSlug) {
+    throw new Error(`Template ${ templateId } slug "${ detail.slug }" does not match expected package "${ opts.expectedSlug }"`);
+  }
+
+  const { installPackageManifest, packageHasFilesItems } = await import('./databaseInstaller');
+  const hasFiles = packageHasFilesItems(detail.manifest);
+  const downloaded = await downloadTemplatePayload(
+    detail.id,
+    hasFiles ? FilesBundlePolicyConstants.FILES_BUNDLE_LIMITS.maxCompressedBytes : MAX_DOWNLOAD_BYTES,
+  );
+
+  verifyMarketplaceArtifact(detail.manifest, downloaded.bytes, {
+    requireSignature: hasFiles,
+    headers:          downloaded.headers,
+  });
+
+  const isZip = (downloaded.headers.contentType ?? '').toLowerCase().includes('zip') ||
+    FilesBundlePayloadValidator.isZipBuffer(downloaded.bytes);
+
+  const result = await installPackageManifest(
+    detail.id,
+    detail.manifest,
+    detail.author_display,
+    undefined,
+    undefined,
+    {
+      overwrite: opts.overwrite === true,
+      update:    opts.update === true,
+      zipBuffer: isZip ? downloaded.bytes : undefined,
+    },
+  );
+
+  return { detail, result };
+}
+
 export async function installTemplate(templateId: string, opts: { overwrite?: boolean; replaces?: string } = {}): Promise<InstallResult> {
   if (!templateId) throw new Error('template id is required');
   const detail = await fetchPublicTemplate(templateId);
   if (!MARKETPLACE_KINDS.includes(detail.kind)) throw new Error(`Unknown marketplace kind "${ detail.kind }"`);
 
   if (detail.kind === 'package') {
-    verifySelfContainedMarketplaceArtifact(detail.manifest);
-    const { installPackageManifest } = await import('./databaseInstaller');
-    const result = await installPackageManifest(detail.id, detail.manifest, detail.author_display);
+    const { result } = await downloadVerifyAndInstallPackage(detail.id, {
+      overwrite: opts.overwrite === true,
+      update:    Boolean(opts.replaces),
+    });
     return {
       kind:     detail.kind,
       slug:     result.package.slug,
@@ -155,6 +221,32 @@ export async function installTemplate(templateId: string, opts: { overwrite?: bo
       name:     detail.name ?? result.package.slug,
       version:  result.package.version,
       warnings: result.skipped.map(item => `${ item.kind } "${ item.slug }" skipped: ${ item.reason }`),
+    };
+  }
+
+  if (detail.kind === 'files') {
+    const downloaded = await downloadTemplatePayload(
+      detail.id,
+      FilesBundlePolicyConstants.FILES_BUNDLE_LIMITS.maxCompressedBytes,
+    );
+    const { MarketplaceFilesInstallService } = await import('./MarketplaceFilesInstallService');
+    const outcome = await new MarketplaceFilesInstallService().installStandaloneFiles(
+      detail,
+      downloaded.bytes,
+      {
+        overwrite:       opts.overwrite === true,
+        downloadHeaders: downloaded.headers,
+      },
+    );
+    return {
+      kind:            'files',
+      slug:            outcome.slug,
+      path:            outcome.targetPath,
+      name:            detail.name ?? outcome.slug,
+      version:         outcome.version,
+      updated:         outcome.updated,
+      ...(outcome.previousVersion ? { previousVersion: outcome.previousVersion } : {}),
+      ...(outcome.warnings.length ? { warnings: outcome.warnings } : {}),
     };
   }
 

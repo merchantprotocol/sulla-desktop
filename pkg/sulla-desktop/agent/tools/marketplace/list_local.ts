@@ -9,11 +9,19 @@ import {
   RecipeDefinitionModel,
 } from '../../database/models/MarketplaceArtifactModel';
 import { WorkflowModel } from '../../database/models/WorkflowModel';
+import { InstalledFilesBundleRepository } from '../../database/repositories/InstalledFilesBundleRepository';
 import { BaseTool, ToolResponse } from '../base';
-import { ARTIFACT_KINDS, ArtifactKind, isArtifactKind, normalizeKind } from './types';
+import {
+  ARTIFACT_KINDS,
+  isSearchableKind,
+  KINDS_HELP,
+  normalizeKind,
+  type SearchableKind,
+} from './types';
 
 /**
- * Enumerate locally-installed artifacts. Filterable by kind.
+ * Enumerate locally-installed artifacts (including installed Files bundles and
+ * packages). Filterable by kind.
  */
 export class MarketplaceListLocalWorker extends BaseTool {
   name = '';
@@ -21,18 +29,35 @@ export class MarketplaceListLocalWorker extends BaseTool {
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const kindRaw = typeof input.kind === 'string' && input.kind.trim() ? (normalizeKind(input.kind) ?? input.kind.trim().toLowerCase()) : '';
-    const kinds: readonly ArtifactKind[] = kindRaw
-      ? (isArtifactKind(kindRaw) ? [kindRaw] : [])
+    const kinds: readonly SearchableKind[] = kindRaw
+      ? (isSearchableKind(kindRaw) ? [kindRaw] : [])
       : ARTIFACT_KINDS;
 
     if (kinds.length === 0) {
-      return { successBoolean: false, responseString: `Invalid kind "${ kindRaw }". Must be one of: ${ ARTIFACT_KINDS.join(', ') }.` };
+      return { successBoolean: false, responseString: `Invalid kind "${ kindRaw }". Must be one of: ${ KINDS_HELP }.` };
     }
 
     const blocks: string[] = [];
     let total = 0;
 
     for (const kind of kinds) {
+      if (kind === 'package') {
+        const { listInstalledPackages } = await import('@pkg/main/marketplace/databaseInstaller');
+        const packages = await listInstalledPackages();
+        total += packages.length;
+        blocks.push(packages.length === 0
+          ? '### Packages (0)\n  Database — empty'
+          : `### Packages (${ packages.length })\n${ packages.map(pkg => `  - ${ pkg.slug } v${ pkg.version } (${ pkg.active ? 'active' : 'inactive' }, ${ pkg.items.length } item(s))`).join('\n') }`);
+        continue;
+      }
+      if (kind === 'files') {
+        const bundles = await new InstalledFilesBundleRepository().listAll();
+        total += bundles.length;
+        blocks.push(bundles.length === 0
+          ? '### Files (0)\n  Sulla Files — empty'
+          : `### Files (${ bundles.length })\n${ bundles.map(b => `  - ${ b.slug } v${ b.version } → ${ b.targetPath }${ b.isFilesApp ? ' [Files App]' : '' }${ b.packageSlug ? ` (package: ${ b.packageSlug })` : '' }`).join('\n') }`);
+        continue;
+      }
       if (kind === 'agent') {
         const { agentDefinitionService } = await import('../../services/AgentDefinitionService');
         const agents = (await agentDefinitionService.list()).filter(agent => agent.status !== 'archive');

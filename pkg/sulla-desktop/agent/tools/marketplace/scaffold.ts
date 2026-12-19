@@ -6,11 +6,11 @@
 import yaml from 'yaml';
 
 import { BaseTool, ToolResponse } from '../base';
-import { isArtifactKind, KIND_LAYOUTS, ArtifactKind, normalizeKind } from './types';
+import { ARTIFACT_KINDS, ArtifactKind, isArtifactKind, KIND_LAYOUTS, normalizeKind } from './types';
 
 /**
- * Scaffold a new artifact directory with kind-appropriate skeleton files.
- * Does NOT touch the marketplace — pure local file generator.
+ * Scaffold a new artifact skeleton locally with kind-appropriate starter files.
+ * Does NOT touch the marketplace — pure local generator.
  */
 export class MarketplaceScaffoldWorker extends BaseTool {
   name = '';
@@ -28,7 +28,7 @@ export class MarketplaceScaffoldWorker extends BaseTool {
     }
 
     if (!isArtifactKind(kind)) {
-      return { successBoolean: false, responseString: `Missing or invalid "kind". Must be one of: skill, function, workflow, agent, recipe, integration.` };
+      return { successBoolean: false, responseString: `Missing or invalid "kind". Must be one of: ${ ARTIFACT_KINDS.join(', ') }.` };
     }
     if (!slug || !/^[a-z0-9][a-z0-9-]*$/.test(slug)) {
       return { successBoolean: false, responseString: `Invalid "slug". Use kebab-case: ^[a-z0-9][a-z0-9-]*$` };
@@ -51,7 +51,17 @@ export class MarketplaceScaffoldWorker extends BaseTool {
     if (memoryPack && kind !== 'skill') {
       return { successBoolean: false, responseString: '"memory_pack" is only valid when kind is "skill".' };
     }
+
     const files = generateSkeleton(kind, { slug, name, description, runtime, memoryPack });
+
+    if (kind === 'files') {
+      return {
+        successBoolean: true,
+        responseString: `Generated Files App skeleton for files/${ slug } (save into Sulla Files under Dashboards/${ slug }, Templates/${ slug }, or Documents/${ slug }):\n\n` +
+          Object.entries(files).map(([filePath, content]) => `### ${ filePath }\n\`\`\`\n${ content }\`\`\``).join('\n\n'),
+      };
+    }
+
     if (kind === 'workflow') {
       const definition = yaml.parse(files['routine.yaml']);
       const { WorkflowModel } = await import('../../database/models/WorkflowModel');
@@ -60,6 +70,7 @@ export class MarketplaceScaffoldWorker extends BaseTool {
 
       return { successBoolean: true, responseString: `Scaffolded database workflow/${ slug } as a draft.` };
     }
+
     const { LibraryDraftModel } = await import('../../database/models/LibraryDraftModel');
     const draft = await LibraryDraftModel.create({
       kind,
@@ -247,6 +258,38 @@ commands:
       [sampleEndpoint]: `endpoint:\n  name: ${ yamlScalar(sampleEndpoint.replace('.v1.yaml', '')) }\n  description: "TODO"\n  path: /v1/${ sampleEndpoint.replace('.v1.yaml', '') }\n  method: GET\n  auth: required\n  # quota_cost: 1\n`,
     };
   }
+
+  case 'files':
+    return {
+      [KIND_LAYOUTS.files.manifest]: `version: 1
+name: ${ yamlScalar(ctx.name) }
+description: ${ yamlScalar(ctx.description || 'TODO: describe what this Sulla Files App does.') }
+entry: index.html
+pages: []
+files:
+  enabled: true
+  read: [".json", ".md"]
+  write: [".json"]
+chat:
+  enabled: false
+`,
+      '_folder-metadata.yaml': `description: ${ yamlScalar(ctx.description || `${ ctx.name } Sulla Files App bundle.`) }\n`,
+      'index.html': `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${ ctx.name }</title>
+</head>
+<body>
+  <main>
+    <h1>${ ctx.name }</h1>
+    <p>${ ctx.description || 'Ready to customize.' }</p>
+  </main>
+</body>
+</html>
+`,
+    };
   }
 }
 

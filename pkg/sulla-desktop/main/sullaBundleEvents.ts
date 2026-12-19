@@ -8,9 +8,10 @@ import type { IpcController, IpcRegistrar } from './ipc/IpcController';
 import type { MarketplaceKind } from './marketplace/client';
 
 type PublishOverrides = { name?: string; description?: string; version?: string; tags?: string[] };
+type InstallOptions = { overwrite?: boolean; replaces?: string };
 
 export interface BundleMarketplacePort {
-  install(templateId: string): Promise<unknown>;
+  install(templateId: string, opts?: InstallOptions): Promise<unknown>;
   publish(input: { kind: MarketplaceKind; slug: string; overrides?: PublishOverrides }): Promise<unknown>;
 }
 
@@ -21,10 +22,10 @@ export interface BundleLogger {
 
 /** Default port: lazy-loads the marketplace install/publish modules on first use. */
 export class LazyBundleMarketplace implements BundleMarketplacePort {
-  async install(templateId: string): Promise<unknown> {
+  async install(templateId: string, opts?: InstallOptions): Promise<unknown> {
     const { installTemplate } = await import('./marketplace/install');
 
-    return installTemplate(templateId);
+    return installTemplate(templateId, opts);
   }
 
   async publish(input: { kind: MarketplaceKind; slug: string; overrides?: PublishOverrides }): Promise<unknown> {
@@ -39,10 +40,13 @@ export class SullaBundleIpcController implements IpcController {
   constructor(private readonly ipc: IpcRegistrar, private readonly marketplace: BundleMarketplacePort, private readonly log: BundleLogger) {}
 
   register(): void {
-    this.ipc.handle('bundles-install-from-marketplace', async(_event: unknown, templateId: string) => {
+    this.ipc.handle('bundles-install-from-marketplace', async(_event: unknown, templateId: string, opts?: InstallOptions) => {
       if (!templateId || typeof templateId !== 'string') throw new Error('bundles-install-from-marketplace: templateId is required');
       try {
-        return await this.marketplace.install(templateId);
+        return await this.marketplace.install(templateId, opts ? {
+          overwrite: opts.overwrite === true,
+          replaces:  typeof opts.replaces === 'string' ? opts.replaces : undefined,
+        } : undefined);
       } catch (error) {
         this.log.error(`[marketplace-install] failed tpl=${ templateId }`, error);
 

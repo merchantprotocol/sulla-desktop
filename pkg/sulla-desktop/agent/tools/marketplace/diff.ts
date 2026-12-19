@@ -11,9 +11,8 @@ import { getMarketplaceClient } from './MarketplaceClient';
 import { KINDS_HELP, normalizeKind, toMarketplaceKind } from './types';
 
 /**
- * Compare a local artifact with the latest marketplace version, file by
- * file. Read-only — the marketplace copy is extracted to a temp dir and
- * removed afterwards.
+ * Compare a local artifact (including installed Sulla Files bundles) with the
+ * latest marketplace version, file by file. Read-only.
  */
 export class MarketplaceDiffWorker extends BaseTool {
   name = '';
@@ -28,6 +27,14 @@ export class MarketplaceDiffWorker extends BaseTool {
     }
     if (!slug) {
       return { successBoolean: false, responseString: 'Missing required field: slug.' };
+    }
+
+    if (kind === 'files') {
+      return this.diffFilesBundle(slug);
+    }
+
+    if (kind === 'package') {
+      return this.diffPackage(slug);
     }
 
     let latest;
@@ -80,6 +87,77 @@ export class MarketplaceDiffWorker extends BaseTool {
     } finally {
       exported?.cleanup();
       latest.cleanup();
+    }
+  }
+
+  private async diffFilesBundle(slug: string): Promise<ToolResponse> {
+    try {
+      const { diff } = await getMarketplaceClient().diffFiles(slug);
+      const localVer = diff.installedVersion ? ` (installed v${ diff.installedVersion })` : ' (not tracked as installed)';
+      const summary = `Diff: local files/${ slug }${ localVer } vs marketplace v${ diff.remoteVersion } — ${ diff.targetPath }`;
+
+      if (diff.added.length === 0 && diff.removed.length === 0 && diff.changed.length === 0) {
+        const seedNote = diff.seedOnlyPreserved.length > 0
+          ? `, ${ diff.seedOnlyPreserved.length } seedOnly file(s) preserved`
+          : '';
+        return {
+          successBoolean: true,
+          responseString: `${ summary }\n  ✓ identical (${ diff.unchanged.length } file(s) match${ seedNote })`,
+        };
+      }
+
+      const lines = [summary];
+      if (diff.added.length > 0) {
+        lines.push(`\nOnly in marketplace (${ diff.added.length }) — \`marketplace/update\` adds these:\n${ diff.added.map(f => `  + ${ f }`).join('\n') }`);
+      }
+      if (diff.removed.length > 0) {
+        lines.push(`\nOnly local (${ diff.removed.length }) — unmodified removed files are deleted; untracked/edited files are preserved:\n${ diff.removed.map(f => `  - ${ f }`).join('\n') }`);
+      }
+      if (diff.changed.length > 0) {
+        lines.push(`\nDiffering (${ diff.changed.length }):\n${ diff.changed.map(f => `  ~ ${ f }${ diff.localConflicts.includes(f) ? ' [local edit — requires overwrite:true]' : '' }`).join('\n') }`);
+      }
+      if (diff.seedOnlyPreserved.length > 0) {
+        lines.push(`\nSeed-only preserved (${ diff.seedOnlyPreserved.length }) — never overwritten:\n${ diff.seedOnlyPreserved.map(f => `  = ${ f }`).join('\n') }`);
+      }
+      if (diff.unchanged.length > 0) {
+        lines.push(`\n${ diff.unchanged.length } file(s) identical.`);
+      }
+
+      return { successBoolean: true, responseString: lines.join('\n') };
+    } catch (err) {
+      return { successBoolean: false, responseString: `Files diff failed: ${ (err as Error).message }` };
+    }
+  }
+
+  private async diffPackage(slug: string): Promise<ToolResponse> {
+    try {
+      const { listing, manifest } = await getMarketplaceClient().info('package', slug);
+      const { listInstalledPackages } = await import('@pkg/main/marketplace/databaseInstaller');
+      const local = (await listInstalledPackages()).find(p => p.slug === slug);
+      if (!local) {
+        return {
+          successBoolean: false,
+          responseString: `package/${ slug } is not installed locally. Use \`marketplace/download\` to install v${ listing.version }.`,
+        };
+      }
+      const remoteItems = Array.isArray(manifest.contents)
+        ? (manifest.contents as Array<{ kind: string; slug: string }>).map(i => `${ i.kind }/${ i.slug }`).sort()
+        : [];
+      const localItems = local.items.map(i => `${ i.kind }/${ i.slug }`).sort();
+      const added = remoteItems.filter(item => !localItems.includes(item));
+      const removed = localItems.filter(item => !remoteItems.includes(item));
+
+      const lines = [`Diff: local package/${ slug } (v${ local.version }) vs marketplace v${ listing.version }`];
+      if (local.version === listing.version && added.length === 0 && removed.length === 0) {
+        lines.push('  ✓ same version and item set');
+      } else {
+        if (added.length > 0) lines.push(`\nAdded items:\n${ added.map(i => `  + ${ i }`).join('\n') }`);
+        if (removed.length > 0) lines.push(`\nRemoved items:\n${ removed.map(i => `  - ${ i }`).join('\n') }`);
+      }
+
+      return { successBoolean: true, responseString: lines.join('\n') };
+    } catch (err) {
+      return { successBoolean: false, responseString: `Package diff failed: ${ (err as Error).message }` };
     }
   }
 }
