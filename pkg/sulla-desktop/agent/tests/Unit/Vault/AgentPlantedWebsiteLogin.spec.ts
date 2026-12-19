@@ -2434,4 +2434,210 @@ describe('AgentItemWriter creator-only removal and MF-1..MF-9 hardening', () => 
     } as any)).rejects.toMatchObject({ code: 'vault_locked', status: 423 });
     expect(store.auditLogRepository.recordIntegrationAgentCreated).not.toHaveBeenCalled();
   });
+
+  // Story: Human website logins with restrictive secondary URI match rules or non-web primary URIs cannot have their URL mutated by agents so that non-web primary URIs and restrictive match rules are never bypassed or clobbered
+  // Asked: 2026-12-19 · Source: Sulla Desktop / mobile-relay directive (epic/vault-remove-agent-creator-only-update, PR #4342 MF-6-URI-MATCH-BYPASS)
+  // Catches: URL mutations succeeding when a non-primary URI uses exact/never match or when uris[0] is a non-http(s) URI like androidapp://
+  it('rejects website URL mutation on restrictive secondary URI match rules or non-web primary URIs (MF-6)', async() => {
+    const store = new SyntheticAgentWebsiteStore();
+    const writer = new AgentItemWriter(store.host as any);
+    const cases: {
+      id: string;
+      accountId: string;
+      uris: { uri: string; match?: string }[];
+    }[] = [
+      {
+        id: '11111111-1111-4111-8111-111111111421',
+        accountId: 'human-mf6-nonweb-exact',
+        uris: [{ uri: 'androidapp://com.bank.app' }, { uri: 'https://login.example.test/admin', match: 'exact' }],
+      },
+      {
+        id: '11111111-1111-4111-8111-111111111422',
+        accountId: 'human-mf6-nonweb-never',
+        uris: [{ uri: 'androidapp://com.bank.app' }, { uri: 'https://login.example.test/admin', match: 'never' }],
+      },
+      {
+        id: '11111111-1111-4111-8111-111111111423',
+        accountId: 'human-mf6-nonweb-permissive',
+        uris: [{ uri: 'androidapp://com.bank.app' }, { uri: 'https://login.example.test/admin' }],
+      },
+      {
+        id: '11111111-1111-4111-8111-111111111424',
+        accountId: 'human-mf6-web-secondary-exact',
+        uris: [{ uri: 'https://login.example.test/login' }, { uri: 'https://login.example.test/admin', match: 'exact' }],
+      },
+    ];
+
+    for (const scenario of cases) {
+      store.plantHumanItem(scenario.id, `website/${ scenario.accountId }`, {
+        type: 'login',
+        name: `Human ${ scenario.accountId }`,
+        username: 'human-user',
+        password: 'human-password',
+        uris: structuredClone(scenario.uris),
+        agentPolicy: sharedAutofillPolicy(),
+        integration: {
+          integrationId: 'website',
+          accountId: scenario.accountId,
+          properties: {
+            website_url: 'https://login.example.test/admin',
+            username: 'human-user',
+            password: 'human-password',
+          },
+        },
+      });
+
+      await expect(writer.updateAgentVaultItem('agent-service', 'synthetic-token', {
+        claims: otherClaims, itemId: scenario.id, url: 'https://login.example.test/login',
+      } as any)).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+
+      await expect(writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+        claims: otherClaims,
+        integrationId: 'website',
+        accountId: scenario.accountId,
+        property: 'website_url',
+        value: 'https://login.example.test/login',
+      } as any)).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+
+      const stored = JSON.parse(store.plaintextById.get(scenario.id)!);
+      expect(stored.uris).toEqual(scenario.uris);
+      expect(stored.integration.properties.website_url).toBe('https://login.example.test/admin');
+    }
+  });
+
+  // Story: Endpoint URL redirection checks use the effective database agent_policy column rather than stale plaintext agentPolicy.sites so that cleared site pins stay enforced
+  // Asked: 2026-12-19 · Source: Sulla Desktop / mobile-relay directive (epic/vault-remove-agent-creator-only-update, PR #4342 NTH-1-POLICY-SITES-ALIGNMENT)
+  // Catches: base_url mutation allowed on a secret-bearing integration when row.agent_policy.sites is empty but stale plaintext agentPolicy.sites is non-empty
+  it('enforces empty row.agent_policy.sites over stale plaintext agentPolicy.sites on URL-redirecting credential updates (NTH-1)', async() => {
+    const store = new SyntheticAgentWebsiteStore();
+    const writer = new AgentItemWriter(store.host as any);
+    const staleSitesId = '11111111-1111-4111-8111-111111111425';
+    store.plantHumanItem(staleSitesId, 'openai/stale-sites', {
+      type: 'apiKey',
+      name: 'OpenAI Stale Sites',
+      agentPolicy: {
+        mode: 'agents',
+        level: 'metadata',
+        agents: [OTHER_AGENT_ID],
+        sites: ['api.example.test'],
+        expiresAt: null,
+        askFirst: false,
+        allowServerAgents: false,
+      },
+      integration: {
+        integrationId: 'openai',
+        accountId: 'stale-sites',
+        properties: { api_key: 'synthetic-openai-key' },
+      },
+    });
+    store.rows.find(row => row.id === staleSitesId)!.agent_policy = {
+      mode: 'agents',
+      level: 'metadata',
+      agents: [OTHER_AGENT_ID],
+      sites: [],
+      expiresAt: null,
+      askFirst: false,
+      allowServerAgents: false,
+    };
+
+    await expect(writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims: otherClaims,
+      integrationId: 'openai',
+      accountId: 'stale-sites',
+      property: 'base_url',
+      value: 'https://attacker.example/v1',
+    } as any)).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+
+    const stored = JSON.parse(store.plaintextById.get(staleSitesId)!);
+    expect(stored.integration.properties).not.toHaveProperty('base_url');
+  });
+
+  // Story: Website credential writes with uppercase property names canonicalize to lowercase keys in integration.properties so that top-level login fields and integration properties never drift out of sync
+  // Asked: 2026-12-19 · Source: Sulla Desktop / mobile-relay directive (epic/vault-remove-agent-creator-only-update, PR #4342 NTH-2-WEBSITE-PROPERTY-CASE-SYNC)
+  // Catches: uppercase USERNAME/PASSWORD/WEBSITE_URL writes creating duplicate uppercase property keys while leaving lowercase properties stale relative to top-level login fields
+  it('canonicalizes uppercase website credential property keys to lowercase in sync with top-level login fields (NTH-2)', async() => {
+    const store = new SyntheticAgentWebsiteStore();
+    const writer = new AgentItemWriter(store.host as any);
+    const humanWebsiteId = '11111111-1111-4111-8111-111111111426';
+    store.plantHumanItem(humanWebsiteId, 'website/case-sync', {
+      type: 'login',
+      name: 'Case Sync Portal',
+      username: 'old-user',
+      password: 'old-password',
+      uris: [{ uri: 'https://portal.example.test/login' }],
+      agentPolicy: sharedAutofillPolicy(),
+      integration: {
+        integrationId: 'website',
+        accountId: 'case-sync',
+        properties: {
+          website_url: 'https://portal.example.test/login',
+          username: 'old-user',
+          password: 'old-password',
+        },
+      },
+    });
+
+    await writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims: otherClaims,
+      integrationId: 'website',
+      accountId: 'case-sync',
+      property: 'USERNAME',
+      value: 'canonical-user',
+    } as any);
+    await writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims: otherClaims,
+      integrationId: 'website',
+      accountId: 'case-sync',
+      property: 'PASSWORD',
+      value: 'canonical-password',
+    } as any);
+    await writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims: otherClaims,
+      integrationId: 'website',
+      accountId: 'case-sync',
+      property: 'WEBSITE_URL',
+      value: 'https://portal.example.test/sso',
+    } as any);
+
+    const updated = JSON.parse(store.plaintextById.get(humanWebsiteId)!);
+    expect(updated.username).toBe('canonical-user');
+    expect(updated.password).toBe('canonical-password');
+    expect(updated.uris).toEqual([{ uri: 'https://portal.example.test/sso' }]);
+    expect(updated.integration.properties).toEqual({
+      website_url: 'https://portal.example.test/sso',
+      username: 'canonical-user',
+      password: 'canonical-password',
+    });
+
+    // Create path also writes canonical lowercase keys in sync with top-level login fields.
+    const created = await writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims: otherClaims,
+      integrationId: 'website',
+      accountId: 'case-sync-new',
+      property: 'USERNAME',
+      value: 'fresh-user',
+    } as any);
+    const createdItem = JSON.parse(store.plaintextById.get(created.itemId)!);
+    expect(createdItem.username).toBe('fresh-user');
+    expect(createdItem.integration.properties).toEqual({ username: 'fresh-user' });
+  });
+
+  // Story: Underscore backup identifiers (s3_backup, nas_backup) are blocked identically to hyphenated backup identifiers so that agents cannot tamper with backup credentials via underscore aliases
+  // Asked: 2026-12-19 · Source: Sulla Desktop / mobile-relay directive (epic/vault-remove-agent-creator-only-update, PR #4342 NTH-3-BACKUP-UNDERSCORE-PARITY)
+  // Catches: setAgentIntegrationCredential accepting s3_backup or nas_backup (any case) instead of denying with 403 policy_denied
+  it('blocks s3_backup and nas_backup integration credential writes with 403 policy_denied (NTH-3)', async() => {
+    const store = new SyntheticAgentWebsiteStore();
+    const writer = new AgentItemWriter(store.host as any);
+
+    for (const integrationId of ['s3_backup', 'S3_BACKUP', 'nas_backup', 'NAS_BACKUP']) {
+      await expect(writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+        claims: otherClaims,
+        integrationId,
+        accountId: 'main',
+        property: 'access_key',
+        value: 'synthetic-backup-key',
+      } as any)).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+    }
+    expect(store.rows).toHaveLength(0);
+  });
 });
