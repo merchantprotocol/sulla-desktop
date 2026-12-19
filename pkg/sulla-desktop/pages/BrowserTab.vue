@@ -15,6 +15,15 @@
       :toggle-theme="toggleTheme"
     />
 
+    <div
+      v-if="accountSaveFeedback"
+      role="status"
+      aria-live="polite"
+      class="fixed bottom-4 right-4 z-[100] rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-4 py-2 text-sm text-[var(--text-primary)] shadow-lg"
+    >
+      {{ accountSaveFeedback }}
+    </div>
+
     <div v-if="browserActionError" role="alert" class="mx-4 rounded border border-[var(--border-error)] bg-[var(--bg-error)] p-2 text-sm text-[var(--status-error)]">
       {{ browserActionError }}
       <button type="button" class="ml-3 underline" @click="browserActionError = ''">Dismiss</button>
@@ -637,6 +646,8 @@ const editorConnect = ref<Record<string, unknown> | undefined>(undefined);
 const integrationDetailId = ref('');
 const generatorTargetField = ref<string | null>(null);
 const generatedPasswordForEditor = ref('');
+const accountSaveFeedback = ref('');
+let accountSaveFeedbackTimer: number | undefined;
 
 function setVaultTitle(title: string) {
   updateTab(props.tabId, { title });
@@ -1277,6 +1288,19 @@ function onModeRailSelect(e: Event) {
   onSetMode(detail.mode, detail.subTab);
 }
 
+function onAccountSaveFeedback(event: Event) {
+  if (!props.isVisible) return;
+  const message = (event as CustomEvent<{ message?: unknown }>).detail?.message;
+  if (typeof message !== 'string' || !message.trim()) return;
+  event.preventDefault();
+  accountSaveFeedback.value = message;
+  if (accountSaveFeedbackTimer !== undefined) window.clearTimeout(accountSaveFeedbackTimer);
+  accountSaveFeedbackTimer = window.setTimeout(() => {
+    accountSaveFeedback.value = '';
+    accountSaveFeedbackTimer = undefined;
+  }, 2800);
+}
+
 onMounted(() => {
   updateDocumentVisibility();
   document.addEventListener('visibilitychange', updateDocumentVisibility);
@@ -1295,6 +1319,7 @@ onMounted(() => {
   window.addEventListener('sulla:tab-navigate', onExternalNavigate);
   window.addEventListener('sulla:open-secure-vault', onOpenSecureVault);
   window.addEventListener('sulla:vault-integration-saved', onVaultIntegrationSaved);
+  window.addEventListener('sulla:account-save-feedback', onAccountSaveFeedback);
   ipcRenderer.on('browser-tab-view:user-input', onUserInput);
 
   // Read initial URL from the shared tab state
@@ -1328,6 +1353,8 @@ onUnmounted(() => {
   window.removeEventListener('sulla:tab-navigate', onExternalNavigate);
   window.removeEventListener('sulla:open-secure-vault', onOpenSecureVault);
   window.removeEventListener('sulla:vault-integration-saved', onVaultIntegrationSaved);
+  window.removeEventListener('sulla:account-save-feedback', onAccountSaveFeedback);
+  if (accountSaveFeedbackTimer !== undefined) window.clearTimeout(accountSaveFeedbackTimer);
   ipcRenderer.removeListener('browser-tab-view:user-input', onUserInput);
 
   ipcRenderer.removeListener('browser-tab-view:state-update' as any, onStateUpdate);
