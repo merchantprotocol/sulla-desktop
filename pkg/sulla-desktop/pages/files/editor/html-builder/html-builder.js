@@ -532,23 +532,295 @@
     };
   }
 
-  function injectDocument(source, run, base) {
-    let value = source;
-    if (base) {
-      const tag = `<base href="${escapeAttribute(base)}">`;
-      const head = /<head(?:\s[^>]*)?>/i.exec(value);
-      value = head ? value.slice(0, head.index + head[0].length) + tag + value.slice(head.index + head[0].length) :
-        tag + value;
+  class AssetBaseUrlResolver {
+    normalize(raw) {
+      if (typeof raw !== 'string') return '';
+      const trimmed = raw.trim();
+      if (!trimmed || /[\u0000-\u001F\u007F]/.test(trimmed)) return '';
+      if (!/^(?:sulla-files-preview|https?):\/\//i.test(trimmed)) return '';
+      const cut = trimmed.search(/[?#]/);
+      const candidate = cut >= 0 ? trimmed.slice(0, cut) : trimmed;
+      if (candidate.includes('\\')) return '';
+      const schemeEnd = candidate.indexOf('://') + 3;
+      const pathStart = candidate.indexOf('/', schemeEnd);
+      const authority = pathStart >= 0 ? candidate.slice(schemeEnd, pathStart) : candidate.slice(schemeEnd);
+      if (!authority || authority.includes('@')) return '';
+      let parsed;
+      try {
+        parsed = new URL(candidate);
+      } catch (_) {
+        return '';
+      }
+      if (
+        parsed.protocol !== 'sulla-files-preview:'
+        && parsed.protocol !== 'https:'
+        && parsed.protocol !== 'http:'
+      ) {
+        return '';
+      }
+      if (!parsed.hostname || parsed.username || parsed.password) return '';
+      return candidate;
     }
-    if (run) {
+
+    resolve(explicitBase, previewUrl) {
+      return this.normalize(explicitBase) || this.normalize(previewUrl);
+    }
+  }
+
+  class HtmlDocumentInjector {
+    constructor(baseUrlResolver = new AssetBaseUrlResolver()) {
+      this.baseUrlResolver = baseUrlResolver;
+    }
+
+    inject(source, run, base) {
+      const html = String(source ?? '');
+      const safeBase = this.baseUrlResolver.normalize(base);
+      const shouldRun = Boolean(run);
+      if (!safeBase && !shouldRun) return html;
+      const scan = this.scanDocument(html);
+      const baseInjected = Boolean(safeBase && !scan.hasBaseHref);
+      const parts = [];
+      if (baseInjected) {
+        parts.push(`<base href="${escapeAttribute(safeBase)}">`);
+      }
+      if (shouldRun) {
+        parts.push(this.buildNavigationBridge(baseInjected));
+      }
+      if (!parts.length) return html;
+      const fallbackInsertAt = html.charCodeAt(0) === 0xFEFF ? 1 : 0;
+      const insertAt = scan.headEnd >= 0
+        ? scan.headEnd
+        : (scan.htmlEnd >= 0
+          ? scan.htmlEnd
+          : (scan.doctypeEnd >= 0 ? scan.doctypeEnd : fallbackInsertAt));
+      return html.slice(0, insertAt) + parts.join('') + html.slice(insertAt);
+    }
+
+    scanOpenTagEnd(html, fromIndex) {
+      let i = fromIndex;
+      const len = html.length;
+      while (i < len) {
+        while (i < len && /[\s/]/.test(html[i])) i += 1;
+        if (i >= len) return len;
+        if (html[i] === '>') return i + 1;
+        const stepStart = i;
+        while (i < len && !/[\s=/>]/.test(html[i])) i += 1;
+        while (i < len && /\s/.test(html[i])) i += 1;
+        if (i < len && html[i] === '=') {
+          i += 1;
+          while (i < len && /\s/.test(html[i])) i += 1;
+          if (i < len && (html[i] === '"' || html[i] === "'")) {
+            const quote = html[i];
+            i += 1;
+            while (i < len && html[i] !== quote) i += 1;
+            if (i < len) i += 1;
+          } else {
+            while (i < len && !/[\s>]/.test(html[i])) i += 1;
+          }
+        }
+        if (i === stepStart) i += 1;
+      }
+      return len;
+    }
+
+    scanCloseOrSpecialTagEnd(html, fromIndex) {
+      const gt = html.indexOf('>', fromIndex);
+      return gt < 0 ? html.length : gt + 1;
+    }
+
+    scanDocument(html) {
+      const openTagRe = /<([A-Za-z][A-Za-z0-9:-]*)(?=[\s/>]|$)/y;
+      let headEnd = -1;
+      let htmlEnd = -1;
+      let doctypeEnd = -1;
+      let hasBaseHref = false;
+      let i = html.charCodeAt(0) === 0xFEFF ? 1 : 0;
+      let atLeading = true;
+
+      while (i < html.length) {
+        const lt = html.indexOf('<', i);
+        if (lt < 0) break;
+        if (atLeading && lt > i && /[^\s]/.test(html.slice(i, lt))) {
+          atLeading = false;
+        }
+        i = lt;
+
+        if (html.startsWith('<!--', i)) {
+          const end = html.indexOf('-->', i + 4);
+          i = end < 0 ? html.length : end + 3;
+          continue;
+        }
+        if (html.startsWith('<![CDATA[', i)) {
+          atLeading = false;
+          const end = html.indexOf(']]>', i + 9);
+          i = end < 0 ? html.length : end + 3;
+          continue;
+        }
+        if (html.startsWith('<?', i)) {
+          atLeading = false;
+          const end = html.indexOf('?>', i + 2);
+          i = end < 0 ? this.scanCloseOrSpecialTagEnd(html, i + 2) : end + 2;
+          continue;
+        }
+        if (html.startsWith('<!', i)) {
+          const end = this.scanCloseOrSpecialTagEnd(html, i + 2);
+          const closed = end > i && html[end - 1] === '>';
+          if (atLeading && closed && doctypeEnd < 0 && /^<!doctype(?:[\s>]|$)/i.test(html.slice(i, end))) {
+            doctypeEnd = end;
+          }
+          atLeading = false;
+          i = end;
+          continue;
+        }
+        if (html[i + 1] === '/') {
+          atLeading = false;
+          if (/^<\/[A-Za-z]/.test(html.slice(i, i + 3))) {
+            i = this.scanCloseOrSpecialTagEnd(html, i + 2);
+          } else {
+            i += 1;
+          }
+          continue;
+        }
+
+        openTagRe.lastIndex = i;
+        const openMatch = openTagRe.exec(html);
+        if (!openMatch) {
+          atLeading = false;
+          i += 1;
+          continue;
+        }
+        atLeading = false;
+        const tagName = openMatch[1].toLowerCase();
+        const attrStart = i + openMatch[0].length;
+        const end = this.scanOpenTagEnd(html, attrStart);
+        const closed = end > i && html[end - 1] === '>';
+
+        if (tagName === 'head' && headEnd < 0 && closed) {
+          headEnd = end;
+        } else if (tagName === 'html' && htmlEnd < 0 && closed) {
+          htmlEnd = end;
+        } else if (tagName === 'base' && closed && !hasBaseHref) {
+          if (this.hasHrefAttribute(html.slice(attrStart, end))) {
+            hasBaseHref = true;
+          }
+        }
+
+        if (headEnd >= 0 && hasBaseHref) break;
+
+        if (tagName === 'template') {
+          i = this.skipTemplateElement(html, end);
+          continue;
+        }
+        if (tagName === 'script' || tagName === 'style' || tagName === 'textarea' || tagName === 'title' || tagName === 'noscript') {
+          i = this.skipRawTextElement(html, tagName, end);
+          continue;
+        }
+        i = end;
+      }
+
+      return { headEnd, htmlEnd, doctypeEnd, hasBaseHref };
+    }
+
+    hasHrefAttribute(attrSource) {
+      let i = 0;
+      const len = attrSource.length;
+      while (i < len) {
+        while (i < len && /[\s/]/.test(attrSource[i])) i += 1;
+        if (i >= len || attrSource[i] === '>') break;
+        const nameStart = i;
+        while (i < len && !/[\s=/>]/.test(attrSource[i])) i += 1;
+        const name = attrSource.slice(nameStart, i).toLowerCase();
+        while (i < len && /\s/.test(attrSource[i])) i += 1;
+        if (i < len && attrSource[i] === '=') {
+          i += 1;
+          while (i < len && /\s/.test(attrSource[i])) i += 1;
+          if (i < len && (attrSource[i] === '"' || attrSource[i] === "'")) {
+            const quote = attrSource[i];
+            i += 1;
+            while (i < len && attrSource[i] !== quote) i += 1;
+            if (i < len) i += 1;
+          } else {
+            while (i < len && !/[\s>]/.test(attrSource[i])) i += 1;
+          }
+        }
+        if (name === 'href') return true;
+        if (i === nameStart) i += 1;
+      }
+      return false;
+    }
+
+    skipRawTextElement(html, tagName, fromIndex) {
+      const closeRe = new RegExp(`</${tagName}(?=[\\s/>]|$)`, 'ig');
+      closeRe.lastIndex = fromIndex;
+      const match = closeRe.exec(html);
+      if (!match) return html.length;
+      return this.scanCloseOrSpecialTagEnd(html, match.index + match[0].length);
+    }
+
+    skipTemplateElement(html, fromIndex) {
+      const openTagRe = /<([A-Za-z][A-Za-z0-9:-]*)(?=[\s/>]|$)/y;
+      const closeTemplateRe = /<\/template(?=[\s/>]|$)/iy;
+      let depth = 1;
+      let i = fromIndex;
+      while (i < html.length && depth > 0) {
+        const lt = html.indexOf('<', i);
+        if (lt < 0) return html.length;
+        i = lt;
+        if (html.startsWith('<!--', i)) {
+          const end = html.indexOf('-->', i + 4);
+          i = end < 0 ? html.length : end + 3;
+          continue;
+        }
+        if (html.startsWith('<![CDATA[', i)) {
+          const end = html.indexOf(']]>', i + 9);
+          i = end < 0 ? html.length : end + 3;
+          continue;
+        }
+        if (html.startsWith('<?', i)) {
+          const end = html.indexOf('?>', i + 2);
+          i = end < 0 ? this.scanCloseOrSpecialTagEnd(html, i + 2) : end + 2;
+          continue;
+        }
+        closeTemplateRe.lastIndex = i;
+        const closeMatch = closeTemplateRe.exec(html);
+        if (closeMatch) {
+          depth -= 1;
+          i = this.scanCloseOrSpecialTagEnd(html, i + closeMatch[0].length);
+          continue;
+        }
+        openTagRe.lastIndex = i;
+        const openMatch = openTagRe.exec(html);
+        if (openMatch) {
+          const name = openMatch[1].toLowerCase();
+          const end = this.scanOpenTagEnd(html, i + openMatch[0].length);
+          if (name === 'template') {
+            depth += 1;
+            i = end;
+          } else if (name === 'script' || name === 'style' || name === 'textarea' || name === 'title' || name === 'noscript') {
+            i = this.skipRawTextElement(html, name, end);
+          } else {
+            i = end;
+          }
+          continue;
+        }
+        i += 1;
+      }
+      return i;
+    }
+
+    buildNavigationBridge(baseInjected) {
       // The opaque-origin frame can only request navigation; the host validates
       // the exact frame WindowProxy before acting on a message.
-      const bridge = `<script>(function(){document.addEventListener('click',function(event){var link=event.target&&event.target.closest&&event.target.closest('a[href]');if(!link)return;var href=link.getAttribute('href')||'';if(href.charAt(0)==='#')return;if(/^https?:\/\//i.test(href)){event.preventDefault();parent.postMessage({type:'sulla-files-nav',kind:'external',href:href},'*');return}if(/^(mailto:|tel:)/i.test(href))return;if(/^[a-z][a-z\\d+.-]*:/i.test(href)||href.slice(0,2)==='//')return;event.preventDefault();parent.postMessage({type:'sulla-files-nav',kind:'relative',href:href},'*')},true)})()<\/script>`;
-      const head = /<head(?:\s[^>]*)?>/i.exec(value);
-      value = head ? value.slice(0, head.index + head[0].length) + bridge + value.slice(head.index + head[0].length) : bridge + value;
+      const hashHandler = baseInjected
+        ? "if(href.charAt(0)==='#'){event.preventDefault();var rawId=href.slice(1);if(!rawId){if(typeof window.scrollTo==='function')window.scrollTo(0,0);return}var targetId=rawId;try{targetId=decodeURIComponent(rawId)}catch(_){}var el=document.getElementById(targetId)||document.getElementById(rawId);if(!el){var byName=document.getElementsByName(targetId);if(byName&&byName.length)el=byName[0];else if(targetId!==rawId){byName=document.getElementsByName(rawId);if(byName&&byName.length)el=byName[0]}}if(el&&typeof el.scrollIntoView==='function')el.scrollIntoView();else if(rawId.toLowerCase()==='top'&&typeof window.scrollTo==='function')window.scrollTo(0,0);return}"
+        : "if(href.charAt(0)==='#')return;";
+      return `<script>(function(){document.addEventListener('click',function(event){var link=event.target&&event.target.closest&&event.target.closest('a[href]');if(!link)return;var href=link.getAttribute('href')||'';${hashHandler}if(/^https?:\\/\\//i.test(href)){event.preventDefault();parent.postMessage({type:'sulla-files-nav',kind:'external',href:href},'*');return}if(/^(mailto:|tel:)/i.test(href))return;if(/^[a-z][a-z\\d+.-]*:/i.test(href)||href.slice(0,2)==='//')return;event.preventDefault();parent.postMessage({type:'sulla-files-nav',kind:'relative',href:href},'*')},true)})()<\/script>`;
     }
+  }
+
+  function injectDocument(source, run, base) {
     // No allow-top-navigation and no allow-same-origin keeps the page away from the app.
-    return value;
+    return new HtmlDocumentInjector().inject(source, run, base);
   }
 
   function patchSource(source, from, to, replacement) {
@@ -683,6 +955,9 @@
     const frame = $('frame');
     let src = String(options.source ?? '');
     let savedSource = String(options.savedSource ?? options.source ?? '');
+    let explicitAssetBaseUrl = typeof options.assetBaseUrl === 'string' ? options.assetBaseUrl : '';
+    const assetBaseUrlResolver = new AssetBaseUrlResolver();
+    const effectiveAssetBaseUrl = () => assetBaseUrlResolver.resolve(explicitAssetBaseUrl, options.previewUrl);
     // Source editors (the textarea, CodeMirror) hand text back with "\n" line
     // endings. Patch only the span that actually changed back into the
     // original bytes, so CRLF (or mixed) line endings elsewhere are untouched.
@@ -805,6 +1080,11 @@
     // ---------- render ----------
     let editing = true;
     let reloadSeq = 0;
+    const isUsingSavedUrl = () => Boolean(
+      previewPolicy(editing, options.canRunScripts, options.sandboxFlags).run
+      && options.previewUrl
+      && src === savedSource
+    );
     const LINKCATCH =
       "<script>document.addEventListener('click',function(e){var a=e.target.closest('a');if(!a)return;var h=a.getAttribute('href')||'';if(/^https?:/.test(h)){a.target='_blank';return}if(e.defaultPrevented)return;e.preventDefault();parent.postMessage({sullaPreviewLink:h},'*')});<\/script>";
 
@@ -839,7 +1119,7 @@
         frame.src = previewSrcWithNonce(options.previewUrl, reloadSeq);
       } else {
         frame.removeAttribute('src');
-        frame.srcdoc = injectDocument(src, policy.run, options.assetBaseUrl);
+        frame.srcdoc = injectDocument(src, policy.run, effectiveAssetBaseUrl());
       }
       const badge = host.querySelector('.shb-wb-url b');
       if (badge) badge.textContent = policy.run ? 'Scripts running · sandboxed' : 'Preview · scripts don’t run here';
@@ -2744,33 +3024,64 @@
         const nextSrc = String(nextSource ?? '');
         const nextSaved = String(nextSavedSource ?? '');
         const nextUrl = String(nextPreviewUrl ?? '');
+        const hasAssetBase = Boolean(
+          syncOptions
+          && Object.prototype.hasOwnProperty.call(syncOptions, 'assetBaseUrl')
+          && syncOptions.assetBaseUrl !== undefined
+        );
+        const forceRender = Boolean(syncOptions?.forceRender);
+        const nextExplicitBase = hasAssetBase ? String(syncOptions.assetBaseUrl ?? '') : explicitAssetBaseUrl;
         const srcChanged = nextSrc !== src;
         const savedChanged = nextSaved !== savedSource;
         const urlChanged = nextUrl !== (options.previewUrl ?? '');
-        if (!srcChanged && !savedChanged && !urlChanged) return;
+        const explicitBaseChanged = hasAssetBase && nextExplicitBase !== explicitAssetBaseUrl;
+        if (!forceRender && !srcChanged && !savedChanged && !urlChanged && !explicitBaseChanged) return;
+        const prevUseSavedUrl = isUsingSavedUrl();
+        const prevEffectiveBase = effectiveAssetBaseUrl();
         src = nextSrc;
         savedSource = nextSaved;
         options.previewUrl = nextUrl;
+        if (hasAssetBase) explicitAssetBaseUrl = nextExplicitBase;
         if (urlChanged) reloadSeq = 0;
         if (srcChanged) {
           sourceDrawer.setValue(src);
           if (externalSourceEditor && fromSourceEditor(externalSourceEditor.getValue()) !== src) externalSourceEditor.setValue(src);
           renderCode();
         }
+        const nextUseSavedUrl = isUsingSavedUrl();
+        const nextEffectiveBase = effectiveAssetBaseUrl();
+        const effectiveBaseChanged = nextEffectiveBase !== prevEffectiveBase;
         const skipRenderForLazyHydration = !urlChanged
+          && !effectiveBaseChanged
           && !editing
           && src === savedSource
           && Boolean(options.previewUrl)
           && (Boolean(syncOptions?.hydrateOnly) || editRequestController.isPending() || viewRequestController.isPending());
-        if (skipRenderForLazyHydration) return;
-        render(!urlChanged && src === savedSource && Boolean(options.previewUrl));
+        if (!forceRender && skipRenderForLazyHydration) return;
+        if (!forceRender && prevUseSavedUrl && nextUseSavedUrl && !srcChanged && !savedChanged && !urlChanged) return;
+        if (!forceRender && !prevUseSavedUrl && !nextUseSavedUrl && !srcChanged && !effectiveBaseChanged) return;
+        render(!urlChanged && nextUseSavedUrl);
+      },
+      setAssetBaseUrl(value) {
+        if (timers.isDisposed()) return;
+        const next = String(value ?? '');
+        if (next === explicitAssetBaseUrl) return;
+        const prevBase = effectiveAssetBaseUrl();
+        explicitAssetBaseUrl = next;
+        const nextBase = effectiveAssetBaseUrl();
+        if (!isUsingSavedUrl() && nextBase !== prevBase) render();
       },
       setPreviewUrl(value) {
         if (timers.isDisposed()) return;
         const next = String(value ?? '');
         if (next === (options.previewUrl ?? '')) return;
+        const prevUseSavedUrl = isUsingSavedUrl();
+        const prevBase = effectiveAssetBaseUrl();
         options.previewUrl = next;
         reloadSeq = 0;
+        const nextUseSavedUrl = isUsingSavedUrl();
+        const nextBase = effectiveAssetBaseUrl();
+        if (!prevUseSavedUrl && !nextUseSavedUrl && nextBase === prevBase) return;
         render();
       },
       setSandboxFlags(value, shouldRender = true) {
@@ -2861,6 +3172,8 @@
       sandboxFor,
       previewPolicy,
       applyCssomStyles,
+      AssetBaseUrlResolver,
+      HtmlDocumentInjector,
       injectDocument,
       FilePathPresenter,
       ClipboardService,

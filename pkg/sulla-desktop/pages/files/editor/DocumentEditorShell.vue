@@ -64,7 +64,7 @@
           @revoke="revokeFilesApp"
           @stop-chat="stopFilesAppChat"
         />
-        <component :is="editorType.component" ref="area" v-model="content" :read-only="readOnly" :live="liveBinding" :file-name="fileName" :file-path="props.item.path" :save-state="saveState" :saved-source="editorType.id==='html'?savedContent:undefined" :preview-url="editorType.id==='html'?effectiveHtmlPreviewUrl:undefined" :reload-key="editorType.id==='html'?htmlReloadSeq:undefined" :sandbox-flags="editorType.id==='html'?htmlSandboxFlags:undefined" :on-frame-render="editorType.id==='html'?handleHtmlFrameRender:undefined" :on-request-edit="editorType.id==='html'?requestHtmlSource:undefined" :on-request-source="editorType.id==='html'?requestHtmlSource:undefined" :source-loaded="editorType.id==='html'?htmlSourceLoaded:undefined" :peers="htmlPeers" :on-back="htmlBack" :on-rename="renameHtml" :on-history="htmlHistory" :on-share="openShare" :on-save="saveNow" :on-create-bookmark="createFileBookmark" :on-navigate="requestFileNavigation" :on-open-external="openExternal" :can-back="props.canBack" :can-forward="props.canForward" :on-navigate-history="navigateHistory" @update:model-value="queueSave" @insert-menu="openInsertMenu">
+        <component :is="editorType.component" ref="area" v-model="content" :read-only="readOnly" :live="liveBinding" :file-name="fileName" :file-path="props.item.path" :save-state="saveState" :saved-source="editorType.id==='html'?savedContent:undefined" :preview-url="editorType.id==='html'?effectiveHtmlPreviewUrl:undefined" :asset-base-url="editorType.id==='html'?effectiveHtmlAssetBaseUrl:undefined" :reload-key="editorType.id==='html'?htmlReloadSeq:undefined" :sandbox-flags="editorType.id==='html'?htmlSandboxFlags:undefined" :on-frame-render="editorType.id==='html'?handleHtmlFrameRender:undefined" :on-request-edit="editorType.id==='html'?requestHtmlSource:undefined" :on-request-source="editorType.id==='html'?requestHtmlSource:undefined" :source-loaded="editorType.id==='html'?htmlSourceLoaded:undefined" :peers="htmlPeers" :on-back="htmlBack" :on-rename="renameHtml" :on-history="htmlHistory" :on-share="openShare" :on-save="saveNow" :on-create-bookmark="createFileBookmark" :on-navigate="requestFileNavigation" :on-open-external="openExternal" :can-back="props.canBack" :can-forward="props.canForward" :on-navigate-history="navigateHistory" @update:model-value="queueSave" @insert-menu="openInsertMenu">
           <template
             #download
           >
@@ -118,6 +118,7 @@ import { computed, nextTick, markRaw, onBeforeUnmount, onMounted, ref, shallowRe
 import type { EditorCollaboration } from './codeMirror';
 import { DocumentErrorFormatter } from './DocumentErrorFormatter';
 import DocumentLoadingState from './DocumentLoadingState.vue';
+import { HtmlAssetBaseUrlResolver } from './HtmlAssetBaseUrlResolver';
 import { LiveDocumentSessionController } from './LiveDocumentSessionController';
 import { FileDownloadAction } from '../FileDownloadAction';
 import ShareSheet from '../ShareSheet.vue';
@@ -211,8 +212,10 @@ const filesAppBridge=new FilesAppHostBridge(filesAppIpc,{
   onRevoked:(event:FilesAppSessionRevokedEvent)=>{void handleFilesAppRevoked(event)},
   onChatActivityChange:(inFlight:boolean)=>{filesAppChatBusy.value=inFlight},
 });
+const htmlAssetBaseUrlResolver=new HtmlAssetBaseUrlResolver();
 const showFilesAppBanner=computed(()=>Boolean(filesAppInspect.value&&(filesAppInspect.value.hasManifest||filesAppInspect.value.rootFolderRejectedReason)));
 const effectiveHtmlPreviewUrl=computed(()=>filesAppSession.value?filesAppSession.value.previewUrl:previewUrl.value);
+const effectiveHtmlAssetBaseUrl=computed(()=>htmlAssetBaseUrlResolver.resolve(effectiveHtmlPreviewUrl.value));
 const htmlSandboxFlags=computed(()=>filesAppSession.value?'allow-scripts allow-forms allow-modals':undefined);
 const extension=computed(()=>/\.sulla\.md$|\.(?:sulla|md|txt|html|htm)$/i.exec(fileName.value)?.[0]??'');
 const editorType=computed(()=>editorTypeForPath(props.item.path)!); const fileName=computed(()=>props.item.path.split('/').at(-1)??props.item.path); const title=computed(()=>fileName.value.slice(0,fileName.value.length-extension.value.length)); const properties=computed(()=>editorType.value.parse(content.value).properties); const readOnly=computed(()=>liveEditingBlocked.value||(detail.value?.capabilities??props.item.capabilities)?.canEdit===false); const ownerInitial=computed(()=>(props.item.ownerDisplayName||'J').trim()[0]?.toUpperCase()||'J'); const links=computed(()=>detail.value?.links??[]);
