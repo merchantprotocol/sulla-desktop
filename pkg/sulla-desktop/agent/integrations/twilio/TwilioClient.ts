@@ -58,6 +58,8 @@ const MAX_PAGE_SIZE = 1000;
 const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const PATH_CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
 const ALLOWED_RECORDING_CONTENT_TYPE_PATTERN = /^audio\/(?:mpeg|wav|x-wav|wave)\b|^application\/octet-stream\b/i;
+const E164_PHONE_NUMBER_PATTERN = /^\+[1-9]\d{6,14}$/;
+const MAX_VOICE_ALLOWED_CALLERS = 25;
 const MANAGED_RECORDINGS_DIR_NAME = 'sulla-twilio-recordings';
 const SULLA_FILES_ROOT = '/mnt/sulla-files';
 
@@ -328,18 +330,20 @@ export interface TwilioClientPorts {
 export type TwilioAuthMode = 'api_key' | 'auth_token' | 'none';
 
 export interface TwilioAccountMetadata {
-  accountId:            string;
-  active:               boolean;
-  connected:            boolean;
-  usable:               boolean;
-  account_sid?:         string;
-  api_key_sid?:         string;
-  friendly_name?:       string;
-  default_from_number?: string;
-  region:               string;
-  auth_mode:            TwilioAuthMode;
-  has_api_key:          boolean;
-  has_auth_token:       boolean;
+  accountId:              string;
+  active:                 boolean;
+  connected:              boolean;
+  usable:                 boolean;
+  account_sid?:           string;
+  api_key_sid?:           string;
+  friendly_name?:         string;
+  default_from_number?:   string;
+  voice_allowed_callers?: string[];
+  voice_forward_to?:      string;
+  region:                 string;
+  auth_mode:              TwilioAuthMode;
+  has_api_key:            boolean;
+  has_auth_token:         boolean;
 }
 
 export interface TwilioConfig {
@@ -428,6 +432,8 @@ export class TwilioClient {
         TwilioClient.nonEmpty(props.account_label) ??
         TwilioClient.nonEmpty(account.label);
       const defaultFromNumber = TwilioClient.nonEmpty(props.default_from_number);
+      const voiceAllowedCallers = TwilioClient.parseVoiceAllowedCallers(props.voice_allowed_callers);
+      const voiceForwardTo = TwilioClient.parsePhoneNumber(props.voice_forward_to);
       const region = TwilioClient.nonEmpty(props.region) ?? 'us1';
       const validAccountSid = Boolean(accountSid && TWILIO_ACCOUNT_SID_PATTERN.test(accountSid));
       const usable = props.usable === 'false'
@@ -443,6 +449,8 @@ export class TwilioClient {
         ...(apiKeySid ? { api_key_sid: apiKeySid } : {}),
         ...(friendlyName ? { friendly_name: friendlyName } : {}),
         ...(defaultFromNumber ? { default_from_number: defaultFromNumber } : {}),
+        ...(voiceAllowedCallers ? { voice_allowed_callers: voiceAllowedCallers } : {}),
+        ...(voiceForwardTo ? { voice_forward_to: voiceForwardTo } : {}),
         region,
         auth_mode:           authMode,
         has_api_key:         hasApiKey,
@@ -1544,5 +1552,28 @@ export class TwilioClient {
     if (typeof value !== 'string') return undefined;
     const trimmed = value.trim();
     return trimmed.length > 0 ? trimmed : undefined;
+  }
+
+  private static parsePhoneNumber(value: unknown): string | undefined {
+    const trimmed = TwilioClient.nonEmpty(value);
+    return trimmed && E164_PHONE_NUMBER_PATTERN.test(trimmed) ? trimmed : undefined;
+  }
+
+  private static parseVoiceAllowedCallers(value: unknown): string[] | undefined {
+    if (typeof value !== 'string') return undefined;
+    const trimmed = value.trim();
+    if (trimmed.length === 0) return undefined;
+    const seen = new Set<string>();
+    const parsed: string[] = [];
+    for (const segment of trimmed.split(',')) {
+      const entry = segment.trim();
+      if (!entry || !E164_PHONE_NUMBER_PATTERN.test(entry)) return undefined;
+      if (!seen.has(entry)) {
+        seen.add(entry);
+        parsed.push(entry);
+        if (parsed.length > MAX_VOICE_ALLOWED_CALLERS) return undefined;
+      }
+    }
+    return parsed.length > 0 ? parsed : undefined;
   }
 }

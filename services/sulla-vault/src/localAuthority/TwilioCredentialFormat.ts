@@ -12,6 +12,7 @@ const API_KEY_SECRET_PATTERN = /^[A-Za-z0-9]{16,128}$/;
 const AUTH_TOKEN_PATTERN = /^[0-9a-fA-F]{32}$/;
 const PHONE_NUMBER_PATTERN = /^\+[1-9]\d{6,14}$/;
 const REGION_PATTERN = /^[a-z]{2}\d$/;
+const MAX_ALLOWED_CALLERS = 25;
 
 export type TwilioAuthMode = 'api_key' | 'auth_token';
 
@@ -51,6 +52,40 @@ export class TwilioCredentialFormat {
 
   isPhoneNumber(value: unknown): value is string {
     return typeof value === 'string' && PHONE_NUMBER_PATTERN.test(value);
+  }
+
+  normalizePhoneNumber(value: unknown): string | undefined {
+    if (typeof value !== 'string') return undefined;
+    const trimmed = value.trim();
+    return this.isPhoneNumber(trimmed) ? trimmed : undefined;
+  }
+
+  parseAllowedCallers(value: unknown): string[] | null {
+    if (typeof value !== 'string') return null;
+    const trimmed = value.trim();
+    if (trimmed.length === 0) return [];
+    const seen = new Set<string>();
+    const parsed: string[] = [];
+    for (const segment of trimmed.split(',')) {
+      const entry = segment.trim();
+      if (!entry || !this.isPhoneNumber(entry)) return null;
+      if (!seen.has(entry)) {
+        seen.add(entry);
+        parsed.push(entry);
+        if (parsed.length > MAX_ALLOWED_CALLERS) return null;
+      }
+    }
+    return parsed;
+  }
+
+  normalizeAllowedCallers(value: unknown): string | undefined {
+    const parsed = this.parseAllowedCallers(value);
+    if (!parsed || parsed.length === 0) return undefined;
+    return parsed.join(',');
+  }
+
+  isAllowedCallersList(value: unknown): boolean {
+    return this.parseAllowedCallers(value) !== null;
   }
 
   isRegion(value: unknown): value is string {
@@ -157,6 +192,16 @@ export class TwilioCredentialFormat {
     checkOptionalField('api_key_secret', value => this.isApiKeySecret(value), 'must be 16-128 alphanumeric characters');
     checkOptionalField('auth_token', value => this.isAuthToken(value), 'must be 32 hex characters');
     checkOptionalField('default_from_number', value => this.isPhoneNumber(value), 'must be E.164 format (+ followed by 7-15 digits)');
+    checkOptionalField(
+      'voice_allowed_callers',
+      value => this.isAllowedCallersList(value),
+      'must be an E.164 phone number or comma-separated list of up to 25 E.164 phone numbers',
+    );
+    checkOptionalField(
+      'voice_forward_to',
+      value => typeof value === 'string' && (value.trim() === '' || this.isPhoneNumber(value.trim())),
+      'must be E.164 format (+ followed by 7-15 digits)',
+    );
     checkOptionalField('region', value => this.isRegion(value), 'must match two lowercase letters and a digit such as us1');
 
     const merged: Record<string, unknown> = { ...existing, ...incoming };
@@ -184,5 +229,21 @@ export class TwilioCredentialFormat {
         'Twilio account requires either an API key pair (api_key_sid and api_key_secret) or an auth_token.',
       );
     }
+  }
+
+  /**
+   * Normalizes validated Twilio voice config fields for clean Vault persistence:
+   * trims whitespace, deduplicates allowed callers preserving insertion order,
+   * and clears whitespace-only values to empty string.
+   */
+  normalizeImportValues(incoming: Record<string, string>): Record<string, string> {
+    const normalized: Record<string, string> = Object.assign(Object.create(null) as Record<string, string>, incoming);
+    if (Object.prototype.hasOwnProperty.call(normalized, 'voice_allowed_callers')) {
+      normalized.voice_allowed_callers = this.normalizeAllowedCallers(normalized.voice_allowed_callers) ?? '';
+    }
+    if (Object.prototype.hasOwnProperty.call(normalized, 'voice_forward_to')) {
+      normalized.voice_forward_to = this.normalizePhoneNumber(normalized.voice_forward_to) ?? '';
+    }
+    return normalized;
   }
 }
