@@ -35,7 +35,7 @@ import { WebsiteLoginMetadata } from './WebsiteLoginMetadata.js';
 export class AgentItemWriter {
   private static readonly WALLET_IDENTIFIERS: ReadonlySet<string> = new Set(['crypto-wallet', 'crypto_wallet', 'wallet']);
   private static readonly SULLA_CLOUD_IDENTIFIERS: ReadonlySet<string> = new Set(['sulla-cloud', 'sulla_cloud']);
-  private static readonly BACKUP_IDENTIFIERS: ReadonlySet<string> = new Set(['s3-backup', 'nas-backup']);
+  private static readonly BACKUP_IDENTIFIERS: ReadonlySet<string> = new Set(['s3-backup', 's3_backup', 'nas-backup', 'nas_backup']);
   private static readonly BACKUP_METADATA_KEYS: ReadonlySet<string> = new Set(['backup_kind', 'backup_target']);
   private static readonly URL_REDIRECT_PROPERTIES: ReadonlySet<string> = new Set([
     'base_url', 'resource_url', 'gateway_url', 'server_url',
@@ -159,9 +159,9 @@ export class AgentItemWriter {
   }
 
   private hasConfiguredPolicySites(row: ItemRow, item: VaultItemPlaintext): boolean {
-    const hasNonEmptySite = (sites: unknown): boolean =>
-      Array.isArray(sites) && sites.some(site => typeof site === 'string' && site.trim().length > 0);
-    return hasNonEmptySite(row.agent_policy?.sites) || hasNonEmptySite(item.agentPolicy?.sites);
+    const effectivePolicy = row.agent_policy ?? item.agentPolicy;
+    return Array.isArray(effectivePolicy?.sites) &&
+      effectivePolicy.sites.some(site => typeof site === 'string' && site.trim().length > 0);
   }
 
   private validateAndNormalizeCredentialValue(integrationId: string, property: string, rawValue: unknown): string {
@@ -255,9 +255,12 @@ export class AgentItemWriter {
       throw new LocalVaultError('invalid_operation', 400, 'Website login URL must be http or https');
     }
     if (Array.isArray(existingUris) && existingUris.length > 0) {
-      const first = existingUris[0] as { match?: unknown } | null | undefined;
-      if (!this.isPermissiveUriMatch(first?.match)) {
+      if (existingUris.some(entry => !this.isPermissiveUriMatch((entry as { match?: unknown } | null | undefined)?.match))) {
         throw new LocalVaultError('policy_denied', 403, 'Agents may not change the URL of a website login with a restrictive URI match rule');
+      }
+      const firstUri = (existingUris[0] as { uri?: unknown } | null | undefined)?.uri;
+      if (!this.websiteLoginMetadata.sitePartsFrom(firstUri)) {
+        throw new LocalVaultError('policy_denied', 403, 'Agents may not overwrite a non-web primary URI on a website login');
       }
     }
     const existingWebUrls: string[] = [];
@@ -502,8 +505,10 @@ export class AgentItemWriter {
       item.integration ??= { integrationId, accountId, properties: {} };
       item.integration.properties ??= {};
       let sitesChanged = false;
+      let targetProperty = property;
       if (isWebsiteItem) {
         if (normalizedProperty === 'website_url') {
+          targetProperty = 'website_url';
           this.validateWebsiteLoginUrlChange(existingUris, existingWebsiteUrl, value, storedHeldSecret, isHumanCreated);
           if (row.created_by_agent === true) {
             sitesChanged = this.keepPolicySitesInStep(item, value);
@@ -512,12 +517,14 @@ export class AgentItemWriter {
             item.uris = this.replaceFirstUri(existingUris, value);
           }
         } else if (normalizedProperty === 'username' && (this.normalizedIdentifier(item.type) === 'login' || item.username !== undefined)) {
+          targetProperty = 'username';
           item.username = value;
         } else if (normalizedProperty === 'password' && (this.normalizedIdentifier(item.type) === 'login' || item.password !== undefined)) {
+          targetProperty = 'password';
           item.password = value;
         }
       }
-      item.integration.properties[property] = value;
+      item.integration.properties[targetProperty] = value;
       const encrypted = await this.host.sealItem(JSON.stringify(item), keys.userKey, { itemId: row.id, ownerId: keys.userId });
       const updated = await this.host.runTransaction(async client => {
         const result = await this.writeAgentUpdate(client, row, keys.userId, encrypted, sitesChanged ? item.agentPolicy.sites : null);
@@ -542,10 +549,15 @@ export class AgentItemWriter {
     const id = randomUUID();
     const normalizedIntegrationId = integrationId.toLowerCase();
     const normalizedProperty = property.toLowerCase();
+    const canonicalProperty =
+      normalizedIntegrationId === 'website' &&
+      (normalizedProperty === 'website_url' || normalizedProperty === 'username' || normalizedProperty === 'password')
+        ? normalizedProperty
+        : property;
     const item: VaultItemPlaintext = {
       type: 'login',
       name: `${ integrationId } (${ accountId })`,
-      integration: { integrationId, accountId, properties: { [property]: value } },
+      integration: { integrationId, accountId, properties: { [canonicalProperty]: value } },
       agentPolicy: { mode: 'agents', level: 'metadata', agents: [input.claims.agent_id], sites: [], expiresAt: null, askFirst: false, allowServerAgents: false },
     };
     if (normalizedIntegrationId === 'website') {
