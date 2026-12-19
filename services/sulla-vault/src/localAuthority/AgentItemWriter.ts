@@ -16,20 +16,41 @@ import type {
 } from '../contracts.js';
 import type { Queryable } from '../db.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
-import { BROKER_IDENTIFIER_PATTERN, MAX_CREDENTIAL_BYTES, UUID_PATTERN } from './LocalAuthorityLimits.js';
+import {
+  BROKER_IDENTIFIER_PATTERN,
+  CREDENTIAL_PROPERTY_PATTERN,
+  MAX_CREDENTIAL_BYTES,
+  UUID_PATTERN,
+} from './LocalAuthorityLimits.js';
 import type { ItemRow, UnlockedKeys } from './LocalAuthorityTypes.js';
 import { LocalVaultError } from './LocalVaultError.js';
+import { TwilioCredentialFormat } from './TwilioCredentialFormat.js';
 import { WebsiteLoginMetadata } from './WebsiteLoginMetadata.js';
 
 /**
- * Broker-side writes by agents: create/update logins and integration credentials an agent owns,
+ * Broker-side writes by agents: create/update vault items and integration credentials,
  * bound to the signed caller claims and recorded in the agent audit trail.
  * Moved verbatim from LocalVaultAuthority (E9); vault state lives on the host.
  */
 export class AgentItemWriter {
+  private static readonly WALLET_IDENTIFIERS: ReadonlySet<string> = new Set(['crypto-wallet', 'crypto_wallet', 'wallet']);
+  private static readonly SULLA_CLOUD_IDENTIFIERS: ReadonlySet<string> = new Set(['sulla-cloud', 'sulla_cloud']);
+  private static readonly BACKUP_IDENTIFIERS: ReadonlySet<string> = new Set(['s3-backup', 's3_backup', 'nas-backup', 'nas_backup']);
+  private static readonly BACKUP_METADATA_KEYS: ReadonlySet<string> = new Set(['backup_kind', 'backup_target']);
+  private static readonly URL_REDIRECT_PROPERTIES: ReadonlySet<string> = new Set([
+    'base_url', 'resource_url', 'gateway_url', 'server_url',
+  ]);
+  private static readonly SECRET_PROPERTY_NAMES: ReadonlySet<string> = new Set([
+    'api_key', 'token', 'secret', 'password', 'auth_token',
+    'api_key_secret', 'access_token', 'refresh_token', 'client_secret',
+  ]);
+  private static readonly CAMEL_SECRET_PROPERTY_PATTERN = /(?:Token|Key|Secret|Password|Credential)$/;
+  private static readonly UNSUPPORTED_AGENT_UPDATE_TYPES: ReadonlySet<string> = new Set(['card', 'identity', 'sshkey']);
+
   constructor(
     private readonly host: LocalAuthorityHost,
     private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
+    private readonly twilioFormat: TwilioCredentialFormat = new TwilioCredentialFormat(),
   ) {}
 
   private validateAgentWriteClaims(claims: BrokerClaims, callerId: string, token: string | undefined): UnlockedKeys {
@@ -41,6 +62,152 @@ export class AgentItemWriter {
     const keys = this.host.requireKeys();
     if (claims.sub !== keys.userId) throw new LocalVaultError('invalid_caller_identity', 403, 'Broker principal is not unlocked');
     return keys;
+  }
+
+  private normalizedIdentifier(value: unknown): string {
+    return typeof value === 'string' ? value.trim().toLowerCase() : '';
+  }
+
+  private integrationRefPrefix(integrationRef: string | null | undefined): string {
+    if (typeof integrationRef !== 'string') return '';
+    const trimmed = integrationRef.trim();
+    if (!trimmed) return '';
+    const slashIndex = trimmed.indexOf('/');
+    const prefix = slashIndex === -1 ? trimmed : trimmed.slice(0, slashIndex);
+    return prefix.trim().toLowerCase();
+  }
+
+  private assertNotReservedOrSealed(value: unknown): void {
+    const normalized = this.normalizedIdentifier(value);
+    if (!normalized) return;
+    if (normalized === 'clerk') {
+      throw new LocalVaultError('policy_denied', 403, 'Clerk credentials can only be changed in Desktop Integrations.');
+    }
+    if (AgentItemWriter.WALLET_IDENTIFIERS.has(normalized)) {
+      throw new LocalVaultError('policy_denied', 403, 'Crypto-wallet items are sealed and cannot be modified by agents');
+    }
+    if (AgentItemWriter.SULLA_CLOUD_IDENTIFIERS.has(normalized)) {
+      throw new LocalVaultError('policy_denied', 403, 'Sulla Cloud credentials cannot be modified by agents');
+    }
+    if (AgentItemWriter.BACKUP_IDENTIFIERS.has(normalized)) {
+      throw new LocalVaultError('policy_denied', 403, 'Backup credentials cannot be modified by agents');
+    }
+  }
+
+  /** Pre-decrypt checks run before openItemText so sealed wallet ciphertext is never decrypted. */
+  private assertRowModifiablePreDecrypt(row: ItemRow): void {
+    this.assertNotReservedOrSealed(row.item_type);
+    this.assertNotReservedOrSealed(this.integrationRefPrefix(row.integration_ref));
+    if (row.collection_id != null) {
+      throw new LocalVaultError('policy_denied', 403, 'Collection items cannot be modified by agents');
+    }
+    if (row.agent_policy?.mode === 'only_me') {
+      throw new LocalVaultError('policy_denied', 403, 'Only the owner can modify this item');
+    }
+  }
+
+  private hasBackupBindingMetadata(item: VaultItemPlaintext): boolean {
+    const isBackupKey = (value: unknown): boolean => AgentItemWriter.BACKUP_METADATA_KEYS.has(this.normalizedIdentifier(value));
+    const properties = item.integration?.properties;
+    if (properties && typeof properties === 'object' && Object.keys(properties).some(key => isBackupKey(key))) {
+      return true;
+    }
+    const lists: unknown[] = [item.fields, item.customFields];
+    for (const list of lists) {
+      if (!Array.isArray(list)) continue;
+      for (const entry of list) {
+        if (!entry || typeof entry !== 'object') continue;
+        const candidate = entry as Record<string, unknown>;
+        if (isBackupKey(candidate.name) || isBackupKey(candidate.label) || isBackupKey(candidate.key)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private assertDecryptedItemModifiable(item: VaultItemPlaintext): void {
+    this.assertNotReservedOrSealed(item.type);
+    this.assertNotReservedOrSealed(item.integration?.integrationId);
+    if (item.agentPolicy?.mode === 'only_me') {
+      throw new LocalVaultError('policy_denied', 403, 'Only the owner can modify this item');
+    }
+    if (this.hasBackupBindingMetadata(item)) {
+      throw new LocalVaultError('policy_denied', 403, 'Backup credentials cannot be modified by agents');
+    }
+  }
+
+  private isWebsiteIntegrationItem(row: ItemRow, item: VaultItemPlaintext): boolean {
+    const refIsWebsite = typeof row.integration_ref === 'string' && row.integration_ref.toLowerCase().startsWith('website/');
+    const itemIsWebsite = this.normalizedIdentifier(item.integration?.integrationId) === 'website';
+    return refIsWebsite || itemIsWebsite;
+  }
+
+  private isCredentialLikeProperty(key: string): boolean {
+    return AgentItemWriter.SECRET_PROPERTY_NAMES.has(key.toLowerCase()) ||
+      CREDENTIAL_PROPERTY_PATTERN.test(key) ||
+      AgentItemWriter.CAMEL_SECRET_PROPERTY_PATTERN.test(key);
+  }
+
+  private holdsIntegrationSecret(item: VaultItemPlaintext): boolean {
+    if (typeof item.password === 'string' && item.password.length > 0) return true;
+    const properties = item.integration?.properties;
+    if (!properties || typeof properties !== 'object') return false;
+    return Object.entries(properties).some(([key, value]) =>
+      typeof value === 'string' && value.length > 0 && this.isCredentialLikeProperty(key),
+    );
+  }
+
+  private hasConfiguredPolicySites(row: ItemRow, item: VaultItemPlaintext): boolean {
+    const effectivePolicy = row.agent_policy ?? item.agentPolicy;
+    return Array.isArray(effectivePolicy?.sites) &&
+      effectivePolicy.sites.some(site => typeof site === 'string' && site.trim().length > 0);
+  }
+
+  private validateAndNormalizeCredentialValue(integrationId: string, property: string, rawValue: unknown): string {
+    if (typeof rawValue !== 'string' || Buffer.byteLength(rawValue, 'utf8') > MAX_CREDENTIAL_BYTES) {
+      throw new LocalVaultError('invalid_operation', 400, 'Credential value is invalid');
+    }
+    if (integrationId.toLowerCase() !== 'twilio') return rawValue;
+    if (property === 'api_key_sid') {
+      if (rawValue !== '' && !this.twilioFormat.isApiKeySid(rawValue)) {
+        throw new LocalVaultError('invalid_operation', 400, 'Twilio api_key_sid is invalid (must match SK followed by 32 hex characters).');
+      }
+      return rawValue;
+    }
+    if (property === 'api_key_secret') {
+      if (rawValue !== '' && !this.twilioFormat.isApiKeySecret(rawValue)) {
+        throw new LocalVaultError('invalid_operation', 400, 'Twilio api_key_secret is invalid (must be 16-128 alphanumeric characters).');
+      }
+      return rawValue;
+    }
+    const incoming = Object.create(null) as Record<string, string>;
+    incoming[property] = rawValue;
+    this.twilioFormat.validateImportValues(incoming, {}, false);
+    return this.twilioFormat.normalizeImportValues(incoming)[property] ?? rawValue;
+  }
+
+  private validateUpdateInputs(input: BrokerVaultItemUpdateRequest): void {
+    if (input.password !== undefined && input.generate === true) {
+      throw new LocalVaultError('invalid_operation', 400, 'Provide password or generate:true, not both');
+    }
+    if (input.title !== undefined) {
+      if (typeof input.title !== 'string') {
+        throw new LocalVaultError('invalid_operation', 400, 'Item title is invalid');
+      }
+      const trimmed = input.title.trim();
+      if (!trimmed || trimmed.length > 200) {
+        throw new LocalVaultError('invalid_operation', 400, 'Item title is invalid');
+      }
+    }
+    if (input.password !== undefined) {
+      if (typeof input.password !== 'string' || !input.password || Buffer.byteLength(input.password, 'utf8') > MAX_CREDENTIAL_BYTES) {
+        throw new LocalVaultError('invalid_operation', 400, 'Password is invalid');
+      }
+    }
+    if (input.tags !== undefined && !Array.isArray(input.tags)) {
+      throw new LocalVaultError('invalid_operation', 400, 'Item tags must be an array');
+    }
   }
 
   /** Use the returned item UUID as its website account reference; non-website items stay plain. */
@@ -68,41 +235,76 @@ export class AgentItemWriter {
       .some(value => typeof value === 'string' && value.length > 0);
   }
 
-  /**
-   * Keeps an agent-created website login's integration fields equal to its edited login fields.
-   * Returns true when agentPolicy.sites changed, so the caller also writes the policy column.
-   */
-  private syncWebsiteLoginProperties(item: VaultItemPlaintext, storedHeldSecret: boolean): boolean {
-    const properties = item.integration?.integrationId === 'website' ? item.integration.properties : undefined;
-    if (!properties) return false;
-    const url = item.uris?.[0]?.uri;
-    let sitesChanged = false;
-    if (url !== undefined) {
-      this.requireSameWebsiteSite(properties.website_url, url, storedHeldSecret);
-      properties.website_url = url;
-      sitesChanged = this.keepPolicySitesInStep(item, url);
-    }
-    properties.account_label = item.name;
-    if (item.username !== undefined) properties.username = String(item.username);
-    if (item.password !== undefined) properties.password = String(item.password);
-    return sitesChanged;
+  private isPermissiveUriMatch(match: unknown): boolean {
+    return match === undefined || match === null || match === 'default' || match === 'domain' || match === 'host';
   }
 
   /**
-   * An agent may change the path of its website login but never move it to another host or port:
-   * the fill path would then put the stored password (vault-generated, or one the human later
-   * saved on this login) on a page the agent chose. The first http(s) address is free to set only
-   * while the login holds no username or password; after that the host is locked.
+   * An agent may change the path of a website login but never move it to another host or port:
+   * the fill path would then put the stored password on a page the agent chose. Human-created
+   * logins also refuse HTTPS-to-HTTP downgrades, restrictive URI match rules, and multi-host sets.
    */
-  private requireSameWebsiteSite(currentUrl: unknown, nextUrl: unknown, holdsSecret: boolean): void {
-    if (!this.websiteLoginMetadata.sitePartsFrom(nextUrl)) throw new LocalVaultError('invalid_operation', 400, 'Website login URL must be http or https');
-    if (currentUrl === undefined || currentUrl === null || currentUrl === '') {
-      if (holdsSecret) throw new LocalVaultError('policy_denied', 403, 'Set website_url before the username or password; a website login that holds a secret keeps its host');
+  private validateWebsiteLoginUrlChange(
+    existingUris: VaultItemPlaintext['uris'],
+    existingWebsiteUrl: unknown,
+    nextUrl: unknown,
+    holdsSecret: boolean,
+    isHumanCreated: boolean,
+  ): void {
+    if (!this.websiteLoginMetadata.sitePartsFrom(nextUrl)) {
+      throw new LocalVaultError('invalid_operation', 400, 'Website login URL must be http or https');
+    }
+    if (Array.isArray(existingUris) && existingUris.length > 0) {
+      if (existingUris.some(entry => !this.isPermissiveUriMatch((entry as { match?: unknown } | null | undefined)?.match))) {
+        throw new LocalVaultError('policy_denied', 403, 'Agents may not change the URL of a website login with a restrictive URI match rule');
+      }
+      const firstUri = (existingUris[0] as { uri?: unknown } | null | undefined)?.uri;
+      if (!this.websiteLoginMetadata.sitePartsFrom(firstUri)) {
+        throw new LocalVaultError('policy_denied', 403, 'Agents may not overwrite a non-web primary URI on a website login');
+      }
+    }
+    const existingWebUrls: string[] = [];
+    const hostPorts = new Set<string>();
+    const addCandidate = (candidate: unknown, includeInvalidNonEmpty: boolean): void => {
+      if (typeof candidate !== 'string' || candidate.trim() === '') return;
+      const parts = this.websiteLoginMetadata.sitePartsFrom(candidate);
+      if (parts) {
+        existingWebUrls.push(candidate);
+        hostPorts.add(`${ parts.hostname }|${ parts.port }`);
+      } else if (includeInvalidNonEmpty) {
+        existingWebUrls.push(candidate);
+      }
+    };
+    addCandidate(existingWebsiteUrl, true);
+    if (Array.isArray(existingUris)) {
+      for (const entry of existingUris) {
+        const uri = entry && typeof entry === 'object' ? (entry as { uri?: unknown }).uri : undefined;
+        addCandidate(uri, false);
+      }
+    }
+    if (hostPorts.size > 1) {
+      throw new LocalVaultError('policy_denied', 403, 'Agents may not change the URL of a website login spanning multiple hosts or ports');
+    }
+    if (existingWebUrls.length === 0) {
+      if (holdsSecret) {
+        throw new LocalVaultError('policy_denied', 403, 'Set website_url before the username or password; a website login that holds a secret keeps its host');
+      }
       return;
     }
-    if (!this.websiteLoginMetadata.matchesSite(currentUrl, nextUrl)) {
-      throw new LocalVaultError('policy_denied', 403, 'Agents may not move a website login to another host or port; the human can change it in the vault');
+    for (const currentUrl of existingWebUrls) {
+      const matches = isHumanCreated
+        ? this.websiteLoginMetadata.matchesHumanLoginSite(currentUrl, nextUrl)
+        : this.websiteLoginMetadata.matchesSite(currentUrl, nextUrl);
+      if (!matches) {
+        throw new LocalVaultError('policy_denied', 403, 'Agents may not move a website login to another host or port; the human can change it in the vault');
+      }
     }
+  }
+
+  private replaceFirstUri(existingUris: VaultItemPlaintext['uris'], nextUrl: string): NonNullable<VaultItemPlaintext['uris']> {
+    return existingUris?.length
+      ? [{ ...existingUris[0], uri: nextUrl }, ...existingUris.slice(1)]
+      : [{ uri: nextUrl }];
   }
 
   /** agentPolicy.sites names the website login's host, so the policy shows where it can be used. */
@@ -183,29 +385,66 @@ export class AgentItemWriter {
   ): Promise<BrokerVaultItemWriteResponse> {
     return this.host.runSecurityOperation(async() => {
       const keys = this.validateAgentWriteClaims(input?.claims, callerId, token);
+      const generation = this.host.generation;
       if (!UUID_PATTERN.test(input.itemId)) throw new LocalVaultError('invalid_operation', 400, 'Item reference is invalid');
-      const owned = await this.host.auditLogRepository.wasCreatedByAgentForUpdate([input.itemId, input.claims.agent_id]);
-      if (!owned.rowCount) throw new LocalVaultError('policy_denied', 403, 'Agents may update only vault items they created');
       const rows = await this.host.itemRepository.findOwnedActiveForAgentUpdate<ItemRow>([input.itemId, keys.userId]);
       const row = rows.rows[0];
       if (!row) throw new LocalVaultError('policy_denied', 404, 'Vault item was not found');
+      this.assertRowModifiablePreDecrypt(row);
       const item = JSON.parse(await this.host.openItemText(
         { version: 1, ciphertext: row.ciphertext, encryptedItemKey: row.encrypted_item_key }, keys.userKey,
         { itemId: row.id, ownerId: keys.userId },
       )) as VaultItemPlaintext;
+      this.assertDecryptedItemModifiable(item);
+      const refIntegration = this.integrationRefPrefix(row.integration_ref);
+      const itemIntegrationId = this.normalizedIdentifier(item.integration?.integrationId);
+      if ((refIntegration !== '' && refIntegration !== 'website') || (itemIntegrationId !== '' && itemIntegrationId !== 'website')) {
+        throw new LocalVaultError('invalid_operation', 400, 'Integration credentials must be updated via setAgentIntegrationCredential');
+      }
+      const isWebsiteItem = this.isWebsiteIntegrationItem(row, item);
+      const normalizedRowType = this.normalizedIdentifier(row.item_type);
+      const normalizedItemType = this.normalizedIdentifier(item.type);
+      if (AgentItemWriter.UNSUPPORTED_AGENT_UPDATE_TYPES.has(normalizedRowType) ||
+          AgentItemWriter.UNSUPPORTED_AGENT_UPDATE_TYPES.has(normalizedItemType)) {
+        throw new LocalVaultError('invalid_operation', 400, 'Agents may not update card, identity, or SSH key vault items');
+      }
+      const isLoginOrWebsite = normalizedItemType === 'login' || isWebsiteItem;
+      if (!isLoginOrWebsite && (
+        input.username !== undefined || input.password !== undefined || input.generate === true || input.url !== undefined
+      )) {
+        throw new LocalVaultError('invalid_operation', 400, 'Login fields are not supported on this vault item type');
+      }
+      this.validateUpdateInputs(input);
+
       const storedHeldSecret = this.holdsLoginSecret(item);
-      if (input.password !== undefined && input.generate === true) throw new LocalVaultError('invalid_operation', 400, 'Provide password or generate:true, not both');
-      if (input.password !== undefined) item.password = String(input.password);
+      const existingUris = Array.isArray(item.uris) ? item.uris : undefined;
+      const existingWebsiteUrl = item.integration?.properties?.website_url;
+      const isHumanCreated = row.created_by_agent !== true;
+      let sitesChanged = false;
+      let validatedNextUrl: string | undefined;
+      if (input.url !== undefined) {
+        validatedNextUrl = typeof input.url === 'string' ? input.url : '';
+        this.validateWebsiteLoginUrlChange(existingUris, existingWebsiteUrl, validatedNextUrl, storedHeldSecret, isHumanCreated);
+        item.uris = this.replaceFirstUri(existingUris, validatedNextUrl);
+        if (!isHumanCreated) {
+          sitesChanged = this.keepPolicySitesInStep(item, validatedNextUrl);
+        }
+      }
+      if (input.password !== undefined) item.password = input.password;
       if (input.generate === true) item.password = this.generatedPassword();
-      if (input.title !== undefined) item.name = String(input.title).trim();
+      if (input.title !== undefined) item.name = input.title.trim();
       if (input.username !== undefined) item.username = String(input.username);
-      if (input.url !== undefined) item.uris = [{ uri: String(input.url) }];
       if (input.notes !== undefined) item.notes = String(input.notes);
       if (input.folder !== undefined) item.folder = String(input.folder);
       if (input.tags !== undefined) item.tags = input.tags.map(String).filter(Boolean).slice(0, 50);
-      const sitesChanged = this.syncWebsiteLoginProperties(item, storedHeldSecret);
+      if (isWebsiteItem && item.integration?.properties) {
+        if (validatedNextUrl !== undefined) item.integration.properties.website_url = validatedNextUrl;
+        item.integration.properties.account_label = item.name;
+        if (item.username !== undefined) item.integration.properties.username = String(item.username);
+        if (item.password !== undefined) item.integration.properties.password = String(item.password);
+      }
+
       const encrypted = await this.host.sealItem(JSON.stringify(item), keys.userKey, { itemId: row.id, ownerId: keys.userId });
-      const generation = this.host.generation;
       const revision = await this.host.runTransaction(async client => {
         const updated = await this.writeAgentUpdate(client, row, keys.userId, encrypted, sitesChanged ? item.agentPolicy.sites : null);
         if (!updated.rowCount) throw new LocalVaultError('invalid_operation', 409, 'Vault item changed; retry');
@@ -224,37 +463,73 @@ export class AgentItemWriter {
       const integrationId = String(input.integrationId ?? '').trim();
       const accountId = String(input.accountId ?? 'default').trim();
       const property = String(input.property ?? '').trim();
-      if (integrationId === 'clerk') throw new LocalVaultError('policy_denied', 403, 'Clerk credentials can only be changed in Desktop Integrations.');
+      const normalizedIntegrationId = integrationId.toLowerCase();
+      const normalizedProperty = property.toLowerCase();
+      this.assertNotReservedOrSealed(normalizedIntegrationId);
       if (![integrationId, accountId, property].every(value => /^[A-Za-z0-9._-]{1,128}$/.test(value))) {
         throw new LocalVaultError('invalid_operation', 400, 'Credential reference is invalid');
       }
       const keys = this.validateAgentWriteClaims(input.claims, callerId, token);
-      if (integrationId === 'website' && (property === 'agents' || property === 'llm_access')) {
+      const generation = this.host.generation;
+      if (normalizedIntegrationId === 'website' && (normalizedProperty === 'agents' || normalizedProperty === 'llm_access')) {
         throw new LocalVaultError('policy_denied', 403, 'Agents may not set website login access metadata');
       }
+      if (normalizedProperty === 'llm_access') {
+        throw new LocalVaultError('policy_denied', 403, 'Agents may not modify integration access metadata');
+      }
+      if (AgentItemWriter.BACKUP_METADATA_KEYS.has(normalizedProperty)) {
+        throw new LocalVaultError('policy_denied', 403, 'Backup credentials cannot be modified by agents');
+      }
+      const value = this.validateAndNormalizeCredentialValue(integrationId, property, input.value);
       const existing = await this.host.itemRepository.findOwnedIntegrationCredential<ItemRow>([keys.userId, `${ integrationId }/${ accountId }`]);
       if (!existing.rowCount) {
-        const result = await this.createAgentIntegrationItem(keys, input, integrationId, accountId, property);
-        return result;
+        return this.createAgentIntegrationItem(keys, generation, input, integrationId, accountId, property, value);
       }
       const row = existing.rows[0];
-      const owned = await this.host.auditLogRepository.wasCreatedByAgentForIntegration([row.id, input.claims.agent_id]);
-      if (!owned.rowCount) throw new LocalVaultError('policy_denied', 403, 'Agents may update only credentials they created');
-      const item = JSON.parse(await this.host.openItemText({ version: 1, ciphertext: row.ciphertext, encryptedItemKey: row.encrypted_item_key }, keys.userKey, { itemId: row.id, ownerId: keys.userId })) as VaultItemPlaintext;
-      item.integration ??= { integrationId, accountId, properties: {} };
-      let sitesChanged = false;
-      if (integrationId === 'website' && property === 'website_url') {
-        this.requireSameWebsiteSite(item.integration.properties.website_url, String(input.value), this.holdsLoginSecret(item));
-        sitesChanged = this.keepPolicySitesInStep(item, String(input.value));
-        if (item.uris?.length) item.uris = [{ ...item.uris[0], uri: String(input.value) }, ...item.uris.slice(1)];
+      this.assertRowModifiablePreDecrypt(row);
+      const item = JSON.parse(await this.host.openItemText(
+        { version: 1, ciphertext: row.ciphertext, encryptedItemKey: row.encrypted_item_key },
+        keys.userKey,
+        { itemId: row.id, ownerId: keys.userId },
+      )) as VaultItemPlaintext;
+      this.assertDecryptedItemModifiable(item);
+      const isWebsiteItem = normalizedIntegrationId === 'website' || this.isWebsiteIntegrationItem(row, item);
+      if (!isWebsiteItem && AgentItemWriter.URL_REDIRECT_PROPERTIES.has(normalizedProperty) &&
+          this.holdsIntegrationSecret(item) && !this.hasConfiguredPolicySites(row, item)) {
+        throw new LocalVaultError('policy_denied', 403, 'Agents may not change the endpoint URL of a credential without pinned policy sites');
       }
-      item.integration.properties[property] = String(input.value);
+      const existingUris = Array.isArray(item.uris) ? item.uris : undefined;
+      const existingWebsiteUrl = item.integration?.properties?.website_url;
+      const storedHeldSecret = this.holdsLoginSecret(item);
+      const isHumanCreated = row.created_by_agent !== true;
+      item.integration ??= { integrationId, accountId, properties: {} };
+      item.integration.properties ??= {};
+      let sitesChanged = false;
+      let targetProperty = property;
+      if (isWebsiteItem) {
+        if (normalizedProperty === 'website_url') {
+          targetProperty = 'website_url';
+          this.validateWebsiteLoginUrlChange(existingUris, existingWebsiteUrl, value, storedHeldSecret, isHumanCreated);
+          if (row.created_by_agent === true) {
+            sitesChanged = this.keepPolicySitesInStep(item, value);
+          }
+          if (existingUris?.length) {
+            item.uris = this.replaceFirstUri(existingUris, value);
+          }
+        } else if (normalizedProperty === 'username' && (this.normalizedIdentifier(item.type) === 'login' || item.username !== undefined)) {
+          targetProperty = 'username';
+          item.username = value;
+        } else if (normalizedProperty === 'password' && (this.normalizedIdentifier(item.type) === 'login' || item.password !== undefined)) {
+          targetProperty = 'password';
+          item.password = value;
+        }
+      }
+      item.integration.properties[targetProperty] = value;
       const encrypted = await this.host.sealItem(JSON.stringify(item), keys.userKey, { itemId: row.id, ownerId: keys.userId });
       const updated = await this.host.runTransaction(async client => {
-        const result = sitesChanged
-          ? await this.writeAgentUpdate(client, row, keys.userId, encrypted, item.agentPolicy.sites)
-          : await this.host.itemRepository.updateCiphertextIfRevision<{ revision: number }>([encrypted.ciphertext, encrypted.encryptedItemKey, row.id, row.revision], client);
+        const result = await this.writeAgentUpdate(client, row, keys.userId, encrypted, sitesChanged ? item.agentPolicy.sites : null);
         if (!result.rowCount) throw new LocalVaultError('invalid_operation', 409, 'Vault item changed; retry');
+        this.host.requireGeneration(generation);
         await this.host.auditLogRepository.recordIntegrationAgentUpdated([keys.userId, row.id, input.claims.pod_id, { agentId: input.claims.agent_id }], client);
         return Number(result.rows[0].revision);
       });
@@ -262,20 +537,45 @@ export class AgentItemWriter {
     });
   }
 
-  private async createAgentIntegrationItem(keys: UnlockedKeys, input: BrokerIntegrationCredentialWriteRequest, integrationId: string, accountId: string, property: string): Promise<BrokerVaultItemWriteResponse> {
+  private async createAgentIntegrationItem(
+    keys: UnlockedKeys,
+    generation: number,
+    input: BrokerIntegrationCredentialWriteRequest,
+    integrationId: string,
+    accountId: string,
+    property: string,
+    value: string,
+  ): Promise<BrokerVaultItemWriteResponse> {
     const id = randomUUID();
-    const item: VaultItemPlaintext = { type: 'login', name: `${ integrationId } (${ accountId })`, integration: { integrationId, accountId, properties: { [property]: String(input.value) } }, agentPolicy: { mode: 'agents', level: 'metadata', agents: [input.claims.agent_id], sites: [], expiresAt: null, askFirst: false, allowServerAgents: false } };
-    if (integrationId === 'website') {
+    const normalizedIntegrationId = integrationId.toLowerCase();
+    const normalizedProperty = property.toLowerCase();
+    const canonicalProperty =
+      normalizedIntegrationId === 'website' &&
+      (normalizedProperty === 'website_url' || normalizedProperty === 'username' || normalizedProperty === 'password')
+        ? normalizedProperty
+        : property;
+    const item: VaultItemPlaintext = {
+      type: 'login',
+      name: `${ integrationId } (${ accountId })`,
+      integration: { integrationId, accountId, properties: { [canonicalProperty]: value } },
+      agentPolicy: { mode: 'agents', level: 'metadata', agents: [input.claims.agent_id], sites: [], expiresAt: null, askFirst: false, allowServerAgents: false },
+    };
+    if (normalizedIntegrationId === 'website') {
       // The Vault item's AI-access level is the only gate for website logins.
       item.agentPolicy = { ...item.agentPolicy!, level: 'autofill', agents: [], sites: [] };
-      if (property === 'website_url') {
-        this.requireSameWebsiteSite(undefined, String(input.value), false);
-        this.keepPolicySitesInStep(item, String(input.value));
+      if (normalizedProperty === 'website_url') {
+        this.validateWebsiteLoginUrlChange(undefined, undefined, value, false, false);
+        this.keepPolicySitesInStep(item, value);
+      } else if (normalizedProperty === 'username') {
+        item.username = value;
+      } else if (normalizedProperty === 'password') {
+        item.password = value;
       }
     }
     const encrypted = await this.host.sealItem(JSON.stringify(item), keys.userKey, { itemId: id, ownerId: keys.userId });
     const revision = await this.host.runTransaction(async client => {
       const created = await this.host.itemRepository.insertAgentIntegrationItem<{ revision: number }>([id, keys.userId, item.type, encrypted.ciphertext, encrypted.encryptedItemKey, item.agentPolicy, `${ integrationId }/${ accountId }`], client);
+      this.host.requireGeneration(generation);
       await this.host.auditLogRepository.recordIntegrationAgentCreated([keys.userId, id, input.claims.pod_id, { agentId: input.claims.agent_id }], client);
       return Number(created.rows[0].revision);
     });

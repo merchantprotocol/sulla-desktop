@@ -205,11 +205,9 @@ class E9Scripts {
       s('agent create with password and generate', c => c.authority.createAgentVaultItem('broker', E9_TOKENS.broker, { claims: c.claims(), title: 'x', generate: true, password: 'p' } as never)),
       s('agent create for another principal', c => c.authority.createAgentVaultItem('broker', E9_TOKENS.broker, { claims: c.claims({ sub: 'e9e00000-0000-4000-8000-000000000001' }), title: 'x', generate: true } as never)),
       s('agent updates own item', c => c.authority.updateAgentVaultItem('broker', E9_TOKENS.broker, { claims: c.claims(), itemId: E9Scripts.item(c, 'agentItem'), password: 'agent-pass', notes: 'n', tags: ['t'] } as never)),
-      s('other agent cannot update', c => c.authority.updateAgentVaultItem('broker', E9_TOKENS.broker, { claims: c.claims({ agent_id: 'other-agent' }), itemId: E9Scripts.item(c, 'agentItem'), password: 'x' } as never)),
       s('agent update bad item id', c => c.authority.updateAgentVaultItem('broker', E9_TOKENS.broker, { claims: c.claims(), itemId: 'nope', password: 'x' } as never)),
       s('agent sets integration credential (new)', c => c.authority.setAgentIntegrationCredential('broker', E9_TOKENS.broker, { claims: c.claims(), integrationId: 'github', accountId: 'agent', property: 'token', value: 'ghp_agent_1' } as never)),
       s('agent sets integration credential (update)', c => c.authority.setAgentIntegrationCredential('broker', E9_TOKENS.broker, { claims: c.claims(), integrationId: 'github', accountId: 'agent', property: 'token', value: 'ghp_agent_2' } as never)),
-      s('other agent cannot set credential', c => c.authority.setAgentIntegrationCredential('broker', E9_TOKENS.broker, { claims: c.claims({ agent_id: 'other-agent' }), integrationId: 'github', accountId: 'agent', property: 'token', value: 'x' } as never)),
       s('import github personal', c => c.authority.importDesktopIntegrationAccount('approval', E9_TOKENS.approval, 'github', { accountId: 'personal', values: { token: 'ghp_personal_secret', account_label: 'Me' } } as never)),
       s('import openai work', c => c.authority.importDesktopIntegrationAccount('approval', E9_TOKENS.approval, 'openai', { accountId: 'work', label: ' Work ', connected: true, values: { api_key: 'sk-work-secret', base_url: 'https://api.openai.com/v1', model: 'gpt' } } as never)),
       s('import custom local', c => c.authority.importDesktopIntegrationAccount('approval', E9_TOKENS.approval, 'custom', { accountId: 'local', values: { api_key: 'sk-custom', base_url: 'https://llm.example.test/v1', gateway_url: 'https://gw.example.test/path?q=1' } } as never)),
@@ -392,6 +390,133 @@ class E9Scripts {
       s('list restored items', c => c.authority.listHumanItems(...E9Scripts.human(c))),
     ];
   }
+
+  /** Current-only scenario: cross-agent and human-created writes succeed while protected boundaries stay 403. */
+  static crossAgentAndPolicyBoundaries(): E9Step[] {
+    const s = E9Scripts.step;
+    const otherClaims = (c: E9Context) => c.claims({ agent_id: 'other-agent' });
+    const countUpdatedAudit = async(c: E9Context, itemId: string, agentId: string): Promise<number> => {
+      const result = await c.database.db.query<{ count: string }>(
+        `SELECT COUNT(*)::text AS count FROM audit_log WHERE item_id=$1 AND action='agent_vault_item_updated' AND metadata->>'agentId'=$2`,
+        [itemId, agentId],
+      );
+      return Number(result.rows[0]?.count ?? 0);
+    };
+    const syntheticAccountSid = `AC${ 'a'.repeat(32) }`;
+    const syntheticAuthToken = 'b'.repeat(32);
+    const sealedWalletId = 'e9a10000-0000-4000-8000-000000000099';
+    return [
+      s('unlock', c => c.bootstrap.unlock(c.authority, E9Scripts.MASTER, E9Scripts.NONCE)),
+      s('human session', c => c.remember(c.authority.createHumanSession('control', E9_TOKENS.control))),
+      s('human saves personal login', async c => {
+        const saved = await c.authority.saveHumanItem(...E9Scripts.human(c), { item: {
+          type: 'login', name: 'Human Personal Login', username: 'human-user', password: 'synthetic-human-pass-1',
+          uris: [{ uri: 'https://portal.example.test/login' }], agentPolicy: E9Scripts.AGENT_POLICY,
+        } as never });
+        c.memory.set('humanLogin', saved.id);
+        return saved;
+      }),
+      s('agent A creates login', async c => {
+        const created = await c.authority.createAgentVaultItem('broker', E9_TOKENS.broker, {
+          claims: c.claims(), title: 'Agent A Login', username: 'agent-a-user', password: 'synthetic-agent-pass-1',
+          url: 'https://app.example.test/login',
+        } as never);
+        c.memory.set('agentLogin', created.itemId);
+        return created;
+      }),
+      s('agent B updates agent A login', async c => {
+        const itemId = E9Scripts.item(c, 'agentLogin');
+        const updated = await c.authority.updateAgentVaultItem('broker', E9_TOKENS.broker, {
+          claims: otherClaims(c), itemId, password: 'synthetic-agent-pass-2', notes: 'rotated by other-agent',
+        } as never);
+        return { ...updated, auditCount: await countUpdatedAudit(c, itemId, 'other-agent') };
+      }),
+      s('agent B updates human personal login', async c => {
+        const itemId = E9Scripts.item(c, 'humanLogin');
+        const updated = await c.authority.updateAgentVaultItem('broker', E9_TOKENS.broker, {
+          claims: otherClaims(c), itemId, password: 'synthetic-human-pass-2', notes: 'updated by other-agent',
+        } as never);
+        return { ...updated, auditCount: await countUpdatedAudit(c, itemId, 'other-agent') };
+      }),
+      s('agent A creates github integration', c => c.authority.setAgentIntegrationCredential('broker', E9_TOKENS.broker, {
+        claims: c.claims(), integrationId: 'github', accountId: 'shared-agent', property: 'token', value: 'synthetic-gh-token-1',
+      } as never)),
+      s('agent B updates agent A github integration', async c => {
+        const updated = await c.authority.setAgentIntegrationCredential('broker', E9_TOKENS.broker, {
+          claims: otherClaims(c), integrationId: 'github', accountId: 'shared-agent', property: 'token', value: 'synthetic-gh-token-2',
+        } as never);
+        return { ...updated, auditCount: await countUpdatedAudit(c, updated.itemId, 'other-agent') };
+      }),
+      s('human imports twilio integration', c => c.authority.importDesktopIntegrationAccount('approval', E9_TOKENS.approval, 'twilio', {
+        accountId: 'main',
+        values: { account_sid: syntheticAccountSid, auth_token: syntheticAuthToken, default_from_number: '+12025550101' },
+      } as never)),
+      s('agent B updates human twilio integration', async c => {
+        const updated = await c.authority.setAgentIntegrationCredential('broker', E9_TOKENS.broker, {
+          claims: otherClaims(c), integrationId: 'twilio', accountId: 'main', property: 'default_from_number', value: '+12025550102',
+        } as never);
+        return { ...updated, auditCount: await countUpdatedAudit(c, updated.itemId, 'other-agent') };
+      }),
+      s('human imports s3 backup', c => c.authority.importDesktopIntegrationAccount('approval', E9_TOKENS.approval, 's3-backup', {
+        accountId: 'main', values: { backup_kind: 's3', backup_target: 's3://synthetic-bucket/path', accessKeyId: 'AKIASYNTH', secretAccessKey: 'SECRETSYNTH' },
+      } as never)),
+      s('human saves backup-tagged custom field item', async c => {
+        const saved = await c.authority.saveHumanItem(...E9Scripts.human(c), { item: {
+          type: 'login', name: 'Backup Metadata Item', username: 'bk', password: 'synthetic-bk-password',
+          agentPolicy: E9Scripts.AGENT_POLICY,
+          customFields: [{ id: 'e9c00000-0000-4000-8000-000000000042', label: 'backup_target', type: 'text', value: 's3://synthetic-bucket/meta' }],
+        } as never });
+        c.memory.set('backupMetaItem', saved.id);
+        return saved;
+      }),
+      s('human saves only_me login', async c => {
+        const saved = await c.authority.saveHumanItem(...E9Scripts.human(c), { item: {
+          type: 'login', name: 'Private Human Login', username: 'me', password: 'synthetic-private-password',
+          agentPolicy: { ...E9Scripts.AGENT_POLICY, mode: 'only_me', sites: [] },
+        } as never });
+        c.memory.set('onlyMeItem', saved.id);
+        return saved;
+      }),
+      s('seed sealed crypto-wallet row', async c => {
+        await c.database.db.query(
+          `INSERT INTO items(id,owner_user_id,item_type,ciphertext,encrypted_item_key,agent_policy,integration_ref)
+           VALUES ($1,$2,'crypto-wallet','{"synthetic":"sealed"}'::jsonb,'{"synthetic":"sealed-key"}'::jsonb,$3,'crypto-wallet/main')`,
+          [sealedWalletId, E9_USER_ID, JSON.stringify(E9Scripts.AGENT_POLICY)],
+        );
+        return { id: sealedWalletId };
+      }),
+      s('clerk denied', c => c.authority.setAgentIntegrationCredential('broker', E9_TOKENS.broker, {
+        claims: otherClaims(c), integrationId: 'clerk', accountId: 'default', property: 'token', value: 'synthetic',
+      } as never)),
+      s('sulla-cloud denied', c => c.authority.setAgentIntegrationCredential('broker', E9_TOKENS.broker, {
+        claims: otherClaims(c), integrationId: 'sulla-cloud', accountId: 'main', property: 'access_token', value: 'synthetic',
+      } as never)),
+      s('s3-backup credential denied', c => c.authority.setAgentIntegrationCredential('broker', E9_TOKENS.broker, {
+        claims: otherClaims(c), integrationId: 's3-backup', accountId: 'main', property: 'secretAccessKey', value: 'synthetic',
+      } as never)),
+      s('nas-backup credential denied', c => c.authority.setAgentIntegrationCredential('broker', E9_TOKENS.broker, {
+        claims: otherClaims(c), integrationId: 'nas-backup', accountId: 'main', property: 'password', value: 'synthetic',
+      } as never)),
+      s('backup_kind property write denied', c => c.authority.setAgentIntegrationCredential('broker', E9_TOKENS.broker, {
+        claims: otherClaims(c), integrationId: 'github', accountId: 'shared-agent', property: 'backup_kind', value: 's3',
+      } as never)),
+      s('backup_target property write denied', c => c.authority.setAgentIntegrationCredential('broker', E9_TOKENS.broker, {
+        claims: otherClaims(c), integrationId: 'github', accountId: 'shared-agent', property: 'backup_target', value: 's3://synthetic',
+      } as never)),
+      s('backup metadata item update denied', c => c.authority.updateAgentVaultItem('broker', E9_TOKENS.broker, {
+        claims: otherClaims(c), itemId: E9Scripts.item(c, 'backupMetaItem'), password: 'synthetic-overwrite',
+      } as never)),
+      s('sealed wallet credential denied', c => c.authority.setAgentIntegrationCredential('broker', E9_TOKENS.broker, {
+        claims: otherClaims(c), integrationId: 'crypto-wallet', accountId: 'main', property: 'seed', value: 'synthetic',
+      } as never)),
+      s('sealed wallet item update denied', c => c.authority.updateAgentVaultItem('broker', E9_TOKENS.broker, {
+        claims: otherClaims(c), itemId: sealedWalletId, notes: 'tamper',
+      } as never)),
+      s('only_me item update denied', c => c.authority.updateAgentVaultItem('broker', E9_TOKENS.broker, {
+        claims: otherClaims(c), itemId: E9Scripts.item(c, 'onlyMeItem'), password: 'synthetic-overwrite',
+      } as never)),
+    ];
+  }
 }
 
 /** Runs a scenario on both implementations and asserts the transcripts are identical. */
@@ -521,6 +646,48 @@ describe.sequential('E9 LocalVaultAuthority scenarios (legacy == current)', () =
     const result = (transcript.steps as Array<{ step: string; ok?: boolean; value?: unknown }>)
       .find(entry => entry.step === 'unlisted Cloud DELETE route');
     expect(result).toMatchObject({ ok: true, value: { status: 200, injectedVaultCredential: true } });
+  }, SLOW);
+
+  // Story: Agents can update human-created and cross-agent Vault items and integration credentials while Clerk, Sulla Cloud, backup, sealed wallet, and only_me items remain 403 policy_denied
+  // Asked: 2026-12-19 · Source: Sulla Desktop / mobile-relay directive (epic/vault-remove-agent-creator-only-update)
+  // Catches: re-introducing creator-only 403s on item/integration updates or weakening 403 policy_denied protection on reserved, backup, sealed wallet, or only_me items
+  it('allows cross-agent and human-created item/integration updates while keeping Clerk, Sulla Cloud, backup, sealed wallet, and only_me items 403', async() => {
+    const runner = new E9ScenarioRunner();
+    const transcript = await runner.run(LocalVaultAuthority as unknown as E9AuthorityConstructor, E9Scripts.crossAgentAndPolicyBoundaries());
+    const byStep = new Map(
+      (transcript.steps as Array<{ step: string; ok: boolean; value?: Record<string, unknown>; error?: Record<string, unknown> }>)
+        .map(entry => [entry.step, entry]),
+    );
+
+    for (const stepName of [
+      'agent B updates agent A login',
+      'agent B updates human personal login',
+      'agent B updates agent A github integration',
+      'agent B updates human twilio integration',
+    ]) {
+      expect(byStep.get(stepName)).toMatchObject({
+        ok: true,
+        value: { revision: 2, auditCount: 1 },
+      });
+    }
+
+    for (const deniedStep of [
+      'clerk denied',
+      'sulla-cloud denied',
+      's3-backup credential denied',
+      'nas-backup credential denied',
+      'backup_kind property write denied',
+      'backup_target property write denied',
+      'backup metadata item update denied',
+      'sealed wallet credential denied',
+      'sealed wallet item update denied',
+      'only_me item update denied',
+    ]) {
+      expect(byStep.get(deniedStep)).toMatchObject({
+        ok: false,
+        error: { code: 'policy_denied', status: 403 },
+      });
+    }
   }, SLOW);
 
 });
