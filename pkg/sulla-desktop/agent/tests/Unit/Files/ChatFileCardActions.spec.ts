@@ -78,4 +78,31 @@ describe('chat Files card workspace handoff', () => {
     expect(card.text()).not.toContain('synthetic bridge unavailable');
     expect(ipcRenderer.invoke).toHaveBeenCalledOnce();
   });
+
+  // risk: HTML mockup cards opening File Manager details instead of the HTML viewer tab on Open.
+  it('opens HTML files in the viewer tab on Open and File Manager detail on Details', async() => {
+    const htmlLink = `sulla-file://${fileId}?version=fixture-v2&name=Mockup.html&path=Projects%2FMockup.html`;
+    const [reference] = parseDurableFileReferences(htmlLink);
+    card = shallowMount(ChatFileCard, { props: { reference } });
+
+    const buttons = card.findAll('.actions button');
+    expect(buttons.map(button => button.text())).toContain('Open');
+    expect(buttons.map(button => button.text())).toContain('Details');
+    expect(buttons.map(button => button.text())).not.toContain('Open editor');
+
+    const openButton = buttons.find(button => button.text() === 'Open')!;
+    await openButton.trigger('click');
+    expect(ipcRenderer.invoke).toHaveBeenCalledExactlyOnceWith('internal-tab-view:open-workspace-tab', {
+      mode: 'paper',
+      documentFile: { fileId, path: 'Projects/Mockup.html' },
+    });
+
+    vi.mocked(ipcRenderer.invoke).mockClear();
+    const detailsButton = buttons.find(button => button.text() === 'Details')!;
+    await detailsButton.trigger('click');
+    expect(ipcRenderer.invoke).toHaveBeenCalledExactlyOnceWith('internal-tab-view:open-workspace-tab', {
+      mode: 'files', title: 'File Manager',
+      filesNavigation: { fileId, path: 'Projects/Mockup.html', section: 'detail', versionId: 'fixture-v2' },
+    });
+  });
 });
