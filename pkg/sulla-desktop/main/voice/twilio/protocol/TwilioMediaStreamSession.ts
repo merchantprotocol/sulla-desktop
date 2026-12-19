@@ -193,7 +193,7 @@ export class TwilioMediaStreamSession {
 
     this.socket.on('error', (err: Error) => {
       const normalizedError = err instanceof Error ? err : new Error(this.redactor.redactError(err));
-      this.logger.warn('Twilio Media Streams socket error', {
+      this.logger.warn?.('Twilio Media Streams socket error', {
         sessionId: this.sessionId,
         streamSid: this.streamSid,
         error: this.redactor.redactError(normalizedError),
@@ -218,7 +218,7 @@ export class TwilioMediaStreamSession {
         return;
       }
       const reason = 'Timed out waiting for Twilio Media Streams start event';
-      this.logger.warn(reason, {
+      this.logger.warn?.(reason, {
         sessionId: this.sessionId,
         callSid: this.binding.callSid,
       });
@@ -281,7 +281,7 @@ export class TwilioMediaStreamSession {
       this.handleStopEvent(parsed);
       break;
     default:
-      this.logger.debug('Ignoring unknown Twilio Media Streams event', {
+      this.logger.debug?.('Ignoring unknown Twilio Media Streams event', {
         sessionId: this.sessionId,
         event: parsed.event,
       });
@@ -311,7 +311,7 @@ export class TwilioMediaStreamSession {
 
     if (!verification.ok || !rawStreamSid || !accountSid || !callSid) {
       const reason = !verification.ok ? verification.reason : 'Missing streamSid in Twilio start event';
-      this.logger.warn('Rejected Twilio Media Streams start event', {
+      this.logger.warn?.('Rejected Twilio Media Streams start event', {
         sessionId: this.sessionId,
         reason,
       });
@@ -449,7 +449,7 @@ export class TwilioMediaStreamSession {
   }
 
   private handleMalformedJson(reason: string): void {
-    this.logger.warn(reason, {
+    this.logger.warn?.(reason, {
       sessionId: this.sessionId,
       streamSid: this.streamSid,
     });
@@ -472,7 +472,7 @@ export class TwilioMediaStreamSession {
       this.socket.send(JSON.stringify(payload));
       return true;
     } catch (err) {
-      this.logger.warn('Failed to send Twilio Media Streams frame', {
+      this.logger.warn?.('Failed to send Twilio Media Streams frame', {
         sessionId: this.sessionId,
         streamSid: this.streamSid,
         error: this.redactor.redactError(err),
