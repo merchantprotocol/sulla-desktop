@@ -52,7 +52,9 @@ export class HostedTabRenameBridge {
   /**
    * Build the owner-window `updateTab` patch for an incoming `internal-tab-view:updated`
    * descriptor, clearing a temporary `customTitle` once a hosted chat tab reports back its
-   * authoritative thread title and clearing consumed transient prompt fields on chat tabs.
+   * authoritative thread title and clearing consumed one-shot tab fields (`initialAgentId`,
+   * `initialPrompt`, `initialPromptMode`, `filesNavigation`, `section`) omitted by
+   * `InternalTabIpcSerializer`.
    */
   static ownerPatchForHostedUpdate(descriptor: BrowserTab): Partial<Omit<BrowserTab, 'id'>> {
     const patch: Partial<Omit<BrowserTab, 'id'>> = { ...descriptor };
@@ -61,12 +63,21 @@ export class HostedTabRenameBridge {
       patch.customTitle = undefined;
     }
     if (descriptor.mode === 'chat') {
+      if (descriptor.initialAgentId === undefined) {
+        patch.initialAgentId = undefined;
+      }
       if (descriptor.initialPrompt === undefined) {
         patch.initialPrompt = undefined;
       }
       if (descriptor.initialPromptMode === undefined) {
         patch.initialPromptMode = undefined;
       }
+    }
+    if (descriptor.mode === 'files' && descriptor.filesNavigation === undefined) {
+      patch.filesNavigation = undefined;
+    }
+    if ((descriptor.mode === 'preferences' || descriptor.mode === 'docker') && descriptor.section === undefined) {
+      patch.section = undefined;
     }
     return patch;
   }

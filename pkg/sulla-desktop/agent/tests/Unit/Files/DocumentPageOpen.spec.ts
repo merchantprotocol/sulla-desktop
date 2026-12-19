@@ -31,6 +31,7 @@ vi.mock('@pkg/utils/ipcRenderer', () => ({
 
 import DocumentPage from '@pkg/pages/DocumentPage.vue';
 import { DesktopFilesDataSource } from '@pkg/pages/files/DesktopFilesDataSource';
+import { DocumentTabLoader } from '@pkg/pages/files/DocumentTabLoader';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 const COLLECTION = 'collection-home';
@@ -382,5 +383,45 @@ describe('opening a restored document while Files is still starting (boot pollin
     wrapper.unmount();
     await vi.advanceTimersByTimeAsync(120_000);
     expect(collectionsCallCount()).toBe(1);
+  });
+
+  // Story: DocumentTabLoader classifies FILES_LOCKED and Files service identity unavailable as transient startup errors so Paper tabs recover automatically, while keeping 401/403/404 permanent fail-fast
+  // Asked: 2026-12-18 · Source: FAST-DOCUMENT-NAVIGATION-BRIEF.md / ACCEPTANCE-fast-document-navigation.md (N11, N12)
+  // Catches: FILES_LOCKED or Files service identity unavailable during app boot permanently failing a Paper tab instead of polling, or 401/403/404 errors being misclassified as transient
+  it('classifies FILES_LOCKED and Files service identity unavailable as transient while keeping 401/403/404 permanent fail-fast', async() => {
+    const loader = new DocumentTabLoader(ipcRenderer);
+
+    expect(loader.isTransientStartupError(new Error('FILES_LOCKED'))).toBe(true);
+    expect(loader.isTransientStartupError(new Error("Error invoking remote method 'sulla-files:collections': Error: FILES_LOCKED: unlock required"))).toBe(true);
+    expect(loader.isTransientStartupError(new Error('Files service identity unavailable'))).toBe(true);
+    expect(loader.isTransientStartupError(new Error("Error invoking remote method 'sulla-files:metadata': Error: Files service identity unavailable"))).toBe(true);
+
+    expect(loader.isTransientStartupError(Object.assign(new Error('FILES_LOCKED'), { status: 401 }))).toBe(false);
+    expect(loader.isTransientStartupError(Object.assign(new Error('Files service identity unavailable'), { status: 403 }))).toBe(false);
+    expect(loader.isTransientStartupError(Object.assign(new Error('not found'), { status: 404 }))).toBe(false);
+    expect(loader.isTransientStartupError(new Error('401 Unauthorized'))).toBe(false);
+    expect(loader.isTransientStartupError(new Error('403 Forbidden'))).toBe(false);
+    expect(loader.isTransientStartupError(new Error('404 Not Found'))).toBe(false);
+
+    // End-to-end boot recovery through DocumentPage when collections/metadata hit FILES_LOCKED then identity unavailable.
+    let attempt = 0;
+    f.collections = () => {
+      attempt += 1;
+      if (attempt === 1) return Promise.reject(new Error("Error invoking remote method 'sulla-files:collections': Error: FILES_LOCKED"));
+      if (attempt === 2) return Promise.reject(new Error("Error invoking remote method 'sulla-files:collections': Error: Files service identity unavailable"));
+      return Promise.resolve([{ id: COLLECTION, name: 'Home' }]);
+    };
+    f.metadata.set('audit-report', () => Promise.resolve(record('audit-report', NESTED)));
+
+    const wrapper = open('audit-report', NESTED);
+    await flushPromises();
+    expect(status(wrapper).exists()).toBe(true);
+    expect(shown(wrapper)).toBeNull();
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flushPromises();
+    expect(collectionsCallCount()).toBe(3);
+    expect(shown(wrapper)).toMatchObject({ id: 'audit-report', path: NESTED });
+    expect(status(wrapper).exists()).toBe(false);
   });
 });

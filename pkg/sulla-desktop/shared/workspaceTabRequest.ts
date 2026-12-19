@@ -15,12 +15,20 @@ export interface WorkspaceDocumentFile extends WorkspaceFile {
   reloadNonce?: number;
 }
 
-export type WorkspaceFilesSection = 'detail' | 'versions' | 'share-review';
+export type WorkspaceFilesSection = 'files' | 'detail' | 'versions' | 'share-review';
 export type WorkspaceChatPromptMode = 'new-chat' | 'prefill';
+
+export interface WorkspaceFilesNavigation {
+  path:          string;
+  section:       WorkspaceFilesSection;
+  collectionId?: string;
+  fileId?:       string;
+  versionId?:    string;
+}
 
 export type WorkspaceTabRequest =
   | { mode: 'paper'; documentFile: WorkspaceDocumentFile }
-  | { mode: 'files'; title: string; filesNavigation: WorkspaceFile & { section: WorkspaceFilesSection; versionId?: string } }
+  | { mode: 'files'; title: string; filesNavigation: WorkspaceFilesNavigation }
   | { mode: 'browser'; url: string; title?: string; reuseExisting?: boolean }
   | { mode: 'artifact'; artifactId: string; title?: string }
   | { mode: 'chat'; title?: string; initialAgentId?: string; initialPrompt?: string; initialPromptMode?: WorkspaceChatPromptMode };
@@ -30,8 +38,9 @@ export class WorkspaceTabRequestValidator {
   static readonly MAX_INITIAL_PROMPT_CHARS = 4000;
   static readonly MAX_ARTIFACT_ID_CHARS = 256;
 
-  private static readonly VALID_FILES_SECTIONS: readonly WorkspaceFilesSection[] = ['detail', 'versions', 'share-review'];
+  private static readonly VALID_FILE_REFERENCE_SECTIONS: readonly ('detail' | 'versions' | 'share-review')[] = ['detail', 'versions', 'share-review'];
   private static readonly VALID_PROMPT_MODES: readonly WorkspaceChatPromptMode[] = ['new-chat', 'prefill'];
+  private static readonly CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 
   static validate(input: unknown): WorkspaceTabRequest {
     if (!input || typeof input !== 'object') {
@@ -88,12 +97,20 @@ export class WorkspaceTabRequestValidator {
     }
 
     const { fileId, path, collectionId, section, versionId } = nav as Record<string, unknown>;
+    if (collectionId !== undefined && typeof collectionId !== 'string') {
+      throw new Error('Invalid workspace tab request');
+    }
+
+    if (section === 'files') {
+      return WorkspaceTabRequestValidator.validateFilesFolder(candidate.title, path, collectionId, fileId, versionId);
+    }
+
     if (typeof fileId !== 'string' || !fileId || typeof path !== 'string' || !path) {
       throw new Error('Invalid workspace tab request');
     }
     if (!DURABLE_FILE_ID_PATTERN.test(fileId)
       || typeof section !== 'string'
-      || !WorkspaceTabRequestValidator.VALID_FILES_SECTIONS.includes(section as WorkspaceFilesSection)
+      || !WorkspaceTabRequestValidator.VALID_FILE_REFERENCE_SECTIONS.includes(section as 'detail' | 'versions' | 'share-review')
       || (versionId !== undefined && (typeof versionId !== 'string' || !DURABLE_FILE_ID_PATTERN.test(versionId)))) {
       throw new Error('Invalid Files reference');
     }
@@ -109,6 +126,46 @@ export class WorkspaceTabRequestValidator {
         ...(versionId === undefined ? {} : { versionId }),
       },
     };
+  }
+
+  private static validateFilesFolder(
+    title: string,
+    path: unknown,
+    collectionId: string | undefined,
+    fileId: unknown,
+    versionId: unknown,
+  ): Extract<WorkspaceTabRequest, { mode: 'files' }> {
+    if (typeof path !== 'string') {
+      throw new Error('Invalid workspace tab request');
+    }
+    if (versionId !== undefined) {
+      throw new Error('Invalid Files reference');
+    }
+    if (fileId !== undefined && (typeof fileId !== 'string' || !DURABLE_FILE_ID_PATTERN.test(fileId))) {
+      throw new Error('Invalid Files reference');
+    }
+    if (!WorkspaceTabRequestValidator.isValidFolderPath(path)) {
+      throw new Error('Invalid Files reference');
+    }
+
+    return {
+      mode:            'files',
+      title,
+      filesNavigation: {
+        path,
+        section: 'files',
+        ...(typeof collectionId === 'string' ? { collectionId } : {}),
+        ...(typeof fileId === 'string' ? { fileId } : {}),
+      },
+    };
+  }
+
+  private static isValidFolderPath(path: string): boolean {
+    if (path === '') return true;
+    if (WorkspaceTabRequestValidator.CONTROL_CHAR_RE.test(path)) return false;
+    if (path.includes('\\') || path.startsWith('/') || path.endsWith('/')) return false;
+
+    return path.split('/').every(segment => segment.length > 0 && segment !== '.' && segment !== '..');
   }
 
   private static validateBrowser(candidate: Record<string, unknown>): Extract<WorkspaceTabRequest, { mode: 'browser' }> {
