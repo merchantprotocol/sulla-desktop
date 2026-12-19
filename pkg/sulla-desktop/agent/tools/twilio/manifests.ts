@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import {
+  TWILIO_ALERT_LOG_LEVELS,
   TWILIO_CALL_UPDATE_STATUSES,
   TWILIO_CALLBACK_METHODS,
   TWILIO_DEADLINE_MS,
@@ -156,13 +157,12 @@ export class TwilioToolManifestFactory {
         'list_alerts',
         this.describe('list_alerts'),
         {
-          log:               { type: 'number', optional: true, description: 'Filter by log level: 0 for ERROR, 1 for WARNING.' },
-          messageDate:       { type: 'string', optional: true, description: 'Filter notifications on an exact YYYY-MM-DD date.' },
-          messageDateAfter:  { type: 'string', optional: true, description: 'Filter notifications after YYYY-MM-DD (MessageDate>).' },
-          messageDateBefore: { type: 'string', optional: true, description: 'Filter notifications before YYYY-MM-DD (MessageDate<).' },
-          pageSize:          PAGE_SIZE_FIELD,
-          pageUri:           PAGE_URI_FIELD,
-          subaccountSid:     SUBACCOUNT_SID_FIELD,
+          logLevel:  { type: 'enum', enum: [...TWILIO_ALERT_LOG_LEVELS], optional: true, description: 'Filter alerts by Monitor v1 log level: error, warning, notice, or debug.' },
+          startDate: { type: 'string', optional: true, description: 'Filter alerts on or after this ISO-8601 date or UTC datetime (e.g. 2026-01-01 or 2026-01-01T00:00:00Z).' },
+          endDate:   { type: 'string', optional: true, description: 'Filter alerts on or before this ISO-8601 date or UTC datetime (e.g. 2026-01-31 or 2026-01-31T23:59:59Z).' },
+          pageSize:  PAGE_SIZE_FIELD,
+          pageUrl:   { type: 'string', optional: true, description: 'Monitor v1 Alerts next_page_url or previous_page_url on the account\'s official monitor*.twilio.com/v1/Alerts host.' },
+          pageToken: { type: 'string', optional: true, description: 'Opaque PageToken for Monitor v1 Alerts pagination.' },
         },
         'read',
         'read',
@@ -421,7 +421,7 @@ export class TwilioToolManifestFactory {
         this.describe('list_messaging_services'),
         {
           pageSize:  PAGE_SIZE_FIELD,
-          pageUrl:   { type: 'string', optional: true, description: 'Next page URL on the account\'s official messaging*.twilio.com/v1/... host returned in meta.next_page_url.' },
+          pageUrl:   { type: 'string', optional: true, description: 'Next page URL on the account\'s official messaging*.twilio.com/v1/Services host returned in meta.next_page_url.' },
           pageToken: { type: 'string', optional: true, description: 'Opaque PageToken for messaging.twilio.com pagination.' },
         },
         'read',
