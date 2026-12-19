@@ -72,8 +72,10 @@ export class PostgresVaultItemRepository {
   }
 
   findOwnedActiveForAgentUpdate<T extends QueryResultRow = QueryResultRow>(values: unknown[], client: Queryable = this.db): Promise<QueryResult<T>> {
-    return client.query<T>(`SELECT id,owner_user_id,collection_id,ciphertext,encrypted_item_key,agent_policy,revision FROM items
-         WHERE id=$1 AND owner_user_id=$2 AND deleted_at IS NULL`, values);
+    return client.query<T>(`SELECT id,owner_user_id,collection_id,ciphertext,encrypted_item_key,agent_policy,revision,item_type,integration_ref,
+           EXISTS (SELECT 1 FROM audit_log a WHERE a.item_id=items.id AND a.action='agent_vault_item_created') AS created_by_agent
+         FROM items
+         WHERE id=$1 AND owner_user_id=$2 AND collection_id IS NULL AND deleted_at IS NULL`, values);
   }
 
   updateOwnedCiphertextIfRevision<T extends QueryResultRow = QueryResultRow>(values: unknown[], client: Queryable = this.db): Promise<QueryResult<T>> {
@@ -85,7 +87,7 @@ export class PostgresVaultItemRepository {
     return client.query<T>(`SELECT id,owner_user_id,collection_id,ciphertext,encrypted_item_key,agent_policy,revision,item_type,integration_ref,
            EXISTS (SELECT 1 FROM audit_log a WHERE a.item_id=items.id AND a.action='agent_vault_item_created') AS created_by_agent
          FROM items
-         WHERE owner_user_id=$1 AND integration_ref=$2 AND deleted_at IS NULL LIMIT 1`, values);
+         WHERE owner_user_id=$1 AND integration_ref=$2 AND collection_id IS NULL AND deleted_at IS NULL LIMIT 1`, values);
   }
 
   /** The Desktop fill path for one human-owned Login item; agent and collection rows never qualify. */
@@ -113,8 +115,9 @@ export class PostgresVaultItemRepository {
            WHERE id=$4 AND owner_user_id=$5 AND revision=$6 AND deleted_at IS NULL RETURNING revision`, values);
   }
 
+  /** @deprecated Retained for frozen pkg/sulla-desktop/agent/tests/Support/E9Legacy/localAuthority.legacy.ts. */
   updateCiphertextIfRevision<T extends QueryResultRow = QueryResultRow>(values: unknown[], client: Queryable = this.db): Promise<QueryResult<T>> {
-    return client.query<T>(`UPDATE items SET ciphertext=$1,encrypted_item_key=$2,revision=revision+1,updated_at=now() WHERE id=$3 AND revision=$4 RETURNING revision`, values);
+    return client.query<T>(`UPDATE items SET ciphertext=$1,encrypted_item_key=$2,revision=revision+1,updated_at=now() WHERE id=$3 AND revision=$4 AND deleted_at IS NULL RETURNING revision`, values);
   }
 
   insertAgentIntegrationItem<T extends QueryResultRow = QueryResultRow>(values: unknown[], client: Queryable = this.db): Promise<QueryResult<T>> {
@@ -246,6 +249,7 @@ export class PostgresVaultAuditLogRepository {
     return client.query<T>(`SELECT 1 FROM audit_log WHERE item_id=$1 AND action='agent_vault_item_created' LIMIT 1`, values);
   }
 
+  /** @deprecated Retained for frozen pkg/sulla-desktop/agent/tests/Support/E9Legacy/localAuthority.legacy.ts. */
   wasCreatedByAgentForUpdate<T extends QueryResultRow = QueryResultRow>(values: unknown[], client: Queryable = this.db): Promise<QueryResult<T>> {
     return client.query<T>(`SELECT 1 FROM audit_log WHERE item_id=$1 AND action='agent_vault_item_created' AND metadata->>'agentId'=$2 LIMIT 1`, values);
   }
@@ -255,6 +259,7 @@ export class PostgresVaultAuditLogRepository {
            VALUES ($1,$2,'agent_vault_item_updated',$3,$4,false)`, values);
   }
 
+  /** @deprecated Retained for frozen pkg/sulla-desktop/agent/tests/Support/E9Legacy/localAuthority.legacy.ts. */
   wasCreatedByAgentForIntegration<T extends QueryResultRow = QueryResultRow>(values: unknown[], client: Queryable = this.db): Promise<QueryResult<T>> {
     return client.query<T>(`SELECT 1 FROM audit_log WHERE item_id=$1 AND action='agent_vault_item_created' AND metadata->>'agentId'=$2 LIMIT 1`, values);
   }
