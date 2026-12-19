@@ -6,7 +6,11 @@
 import { VaultBrokerError } from '../../../vault-broker';
 
 const RETRY_AFTER_PATTERN = /^\d{1,15}$/;
+const SID_SECRET_PAIR_PATTERN = /\b(?:AC|SK)[0-9a-fA-F]{32}:[^\s'"\\]+/g;
+const BASIC_CREDENTIAL_PATTERN = /\bBasic\s+(?=[A-Za-z0-9+/=_-]*[0-9+/=])[A-Za-z0-9+/=_-]{12,}/gi;
+const BEARER_CREDENTIAL_PATTERN = /\b[Bb][Ee][Aa][Rr][Ee][Rr]\s+(?=[A-Za-z0-9._~+/=-]*(?:[0-9._~+/=-]|[a-z][A-Z]|[A-Z]{2,}[a-z]))[A-Za-z0-9._~+/=-]{16,}/g;
 const SECRET_KEY_PATTERN = /\bSK[0-9a-fA-F]{32}\b/g;
+const HEX_TOKEN_PATTERN = /\b[0-9a-fA-F]{32}\b/g;
 
 /** A Twilio failure with the HTTP status and optional Retry-After the caller should see. */
 export class TwilioError extends Error {
@@ -27,7 +31,14 @@ export class TwilioError extends Error {
   }
 
   static sanitizeMessage(message: string): string {
-    const cleaned = message.replace(SECRET_KEY_PATTERN, '[REDACTED]').replace(/[\x00-\x1f\x7f]/g, ' ').trim();
+    const cleaned = message
+      .replace(/[\x00-\x1f\x7f]/g, ' ')
+      .replace(SID_SECRET_PAIR_PATTERN, '[REDACTED]')
+      .replace(BASIC_CREDENTIAL_PATTERN, 'Basic [REDACTED]')
+      .replace(BEARER_CREDENTIAL_PATTERN, 'Bearer [REDACTED]')
+      .replace(SECRET_KEY_PATTERN, '[REDACTED]')
+      .replace(HEX_TOKEN_PATTERN, '[REDACTED]')
+      .trim();
     return cleaned.length > 300 ? `${ cleaned.slice(0, 300) }…` : cleaned;
   }
 
@@ -72,7 +83,8 @@ export class TwilioError extends Error {
         return new TwilioError(502, TwilioError.sanitizeMessage(error.message));
       }
       if (error.code === 'policy_denied') {
-        return new TwilioError(403, 'Twilio authorization was denied, expired, or the connection changed. Nothing further was sent.');
+        const message = TwilioError.sanitizeMessage(error.message);
+        return new TwilioError(403, message || 'Twilio authorization was denied, expired, or the connection changed. Nothing further was sent.');
       }
       if (error.code === 'invalid_caller_identity' || error.code === 'destination_denied') {
         const message = TwilioError.sanitizeMessage(error.message);
