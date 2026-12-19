@@ -55,6 +55,19 @@ export class ThreadAgentActivitySnapshotScheduler {
     this.syncTimer();
   }
 
+  /**
+   * Treats `snapshot` as history: its action counts become the new zero and any
+   * queued blips are dropped, so work done while the machine slept never blinks.
+   */
+  rebaseline(snapshot: AgentStateSnapshot): void {
+    this.pendingActionBlips.clear();
+    this.lastActionCounts.clear();
+    for (const row of this.rowsForThread(snapshot, this.activeThreadId)) {
+      if (row.actionCount !== undefined) this.lastActionCounts.set(row.key, row.actionCount);
+    }
+    this.syncTimer();
+  }
+
   dispose(): void { this.stop() }
 
   private publish(rows: readonly AgentStateRow[], force = false): void {

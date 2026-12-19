@@ -3,64 +3,67 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import * as fs from 'fs';
-import * as path from 'path';
-
-import { resolveSullaLogsDir } from '../../utils/sullaPaths';
+import {
+  ConversationContentRenderer,
+  ConversationHistoryReader,
+  type ConversationHistoryEvent,
+} from '../../services/ConversationHistoryReader';
+import { ToolCallSearchFormatter } from '../../services/ToolCallSearchFormatter';
+import { ToolCallSearchService } from '../../services/ToolCallSearchService';
+import {
+  SessionTelemetryFacade,
+  type TelemetryFacadeResult,
+} from '../../services/telemetry/SessionTelemetryFacade';
+import {
+  SessionTelemetryFormatter,
+  type TelemetryOutputFormat,
+} from '../../services/telemetry/SessionTelemetryFormatter';
 import { BaseTool, ToolResponse } from '../base';
 
 /**
- * RecallConversations Tool — search and read the TRAINING-FORMATTED conversation
- * logs on disk (`~/sulla/logs/conv_*.jsonl`), the append-only JSONL transcripts
- * SullaLogger writes for every user-facing conversation. Subconscious agents are
- * never written to these files, so the corpus is exactly the real dialogue
- * history: what the human and Sulla actually said, turn by turn.
+ * RecallConversations Tool — list, search and read past conversations from
+ * Postgres: the agent transcript (agent_transcript_messages) merged with the
+ * chat store (conversation_messages). It never reads `~/sulla/logs` files, so
+ * it returns the same conversation whether training logs are on or off and
+ * after those files are deleted or edited.
  *
- * This is distinct from `search_conversations` (which queries the DB metadata:
- * titles + summaries) — this tool searches and returns the message CONTENT.
+ * "search" covers message text AND every tool call any agent made (including
+ * sub-agent and worker jobs), through the shared ToolCallSearchService, with
+ * filters: tool, failedOnly, since/before, agent, jobId, conversationId and
+ * excludeConversationIds (drops those conversations and every worker they
+ * launched). `search_conversations` uses the same search.
  *
- * PERFORMANCE: this runs as an AWAITED subconscious lane that blocks the primary
- * agent, over a corpus that is hundreds of MB and grows without bound (single
- * coding-session logs reach tens of MB). So ALL reads are bounded: files are
- * scanned newest-first under a global byte budget, giant files are sampled
- * head+tail rather than read whole, and transcript reads are tail-biased (recent
- * turns carry the decisions). Coverage limits are reported, never silent.
+ * PERFORMANCE: this runs as an AWAITED subconscious lane that blocks the
+ * primary agent, so every read is bounded by a statement time limit and a row
+ * cap in the repositories, and transcript reads are tail-biased (recent turns
+ * carry the decisions). Coverage limits are reported, never silent.
  *
- * Runs in the Electron main process, so these host-side file reads work whether
- * or not the primary agent executes inside the Sulla VM.
- *
- *   action: "search"  — content-search across recent conversation logs for terms
- *   action: "read"    — render one conversation's transcript by id
+ *   action: "list"         — the most recent conversations
+ *   action: "search"       — find tool calls and messages across every agent's history
+ *   action: "read"         — render one conversation's transcript by id
+ *   action: "summary"      — bounded session/job-tree telemetry summary, top tools, diagnostics, and cost
+ *   action: "timeline"     — paginated chronological timeline with opaque `after`/`nextAfter` cursors
+ *   action: "action"       — bounded single-action payload detail by `actionId`
+ *   action: "cost"         — deterministic token/USD cost report and optional outcome unit economics
+ *   action: "scope_create" — freeze an immutable named analysis scope with watermarks and pricing snapshot
+ *   action: "scope_list"   — list immutable named frozen analysis scopes
+ *   action: "scope_show"   — show the immutable manifest for one frozen analysis scope
+ *   action: "export"       — write a portable wallet-sealed JSON or NDJSON bundle to `outputPath`
  */
 
-/** Max transcripts ranked per search (newest-first), before the byte budget. */
-const MAX_SCAN_FILES = 150;
-/** Stop scanning once this many bytes have been read across all files. */
-const GLOBAL_SCAN_BUDGET_BYTES = 80 * 1024 * 1024;
-/** Files at or under this size are read whole for scanning. */
-const PER_FILE_WHOLE_BYTES = 1024 * 1024;
-/** For larger files, sample this many bytes from the head and from the tail. */
-const SAMPLE_HALF_BYTES = 512 * 1024;
-
-/** Files at or under this size are read whole for the `read` action. */
-const READ_WHOLE_BYTES = 3 * 1024 * 1024;
-/** For larger files, keep this much of the tail (recent turns) + a small head. */
-const READ_TAIL_BYTES = 700 * 1024;
-const READ_HEAD_BYTES = 48 * 1024;
-
-const SEARCH_RESULT_LIMIT = 8;
+const LIST_RESULT_LIMIT = 20;
 const PER_MESSAGE_CHAR_CAP = 600;
 const TRANSCRIPT_CHAR_BUDGET = 9000;
-const SNIPPET_RADIUS = 160;
-
-interface LoggedMessage { role: string; text: string; ts?: string }
+/** Newest message rows read for the `read` action (plus the opening user turn). */
+const READ_MESSAGE_LIMIT = 400;
+const TITLE_CHARS = 120;
 
 /**
- * Automation logs that live alongside real conversations but are NOT
- * human↔Sulla dialogue — spawned sub-agent job prompts, workflow node runs, and
- * routine executions. They dominate the corpus by count and would dilute recall,
- * so search skips them. Real chats are desktop threads (`thread_*`) and
- * UUID-named chats; those carry what the human and Sulla actually discussed.
+ * Automation threads that live alongside real conversations but are NOT
+ * human↔Sulla dialogue — spawned sub-agent job prompts, workflow node runs,
+ * routine executions and subconscious lanes. They dominate the corpus by count,
+ * so `list` skips them. `search` does not: most tool calls happen in worker
+ * threads. `read` accepts any id.
  */
 const NON_CONVERSATION_ID_PREFIXES = [
   'spawn-agent',
@@ -68,259 +71,300 @@ const NON_CONVERSATION_ID_PREFIXES = [
   'routine-exec',
   'agent-job',
   'subconscious',
-];
+] as const;
 
-function isConversationalId(id: string): boolean {
-  return !NON_CONVERSATION_ID_PREFIXES.some(p => id.startsWith(p));
-}
+interface RecalledMessage { role: string; text: string; ts: string | null }
 
-/** Read up to `maxBytes` from the FRONT of a file without loading it whole. */
-function readHead(filePath: string, maxBytes: number): string {
-  const fd = fs.openSync(filePath, 'r');
-  try {
-    const buf = Buffer.allocUnsafe(maxBytes);
-    const n = fs.readSync(fd, buf, 0, maxBytes, 0);
-    return buf.toString('utf-8', 0, n);
-  } finally { fs.closeSync(fd); }
-}
+/** Formats recalled messages into the compact text the recall lane returns. */
+class RecallTranscriptFormatter {
+  constructor(private readonly renderer: ConversationContentRenderer) {}
 
-/** Read up to `maxBytes` from the END of a file. */
-function readTail(filePath: string, maxBytes: number, size: number): string {
-  const start = Math.max(0, size - maxBytes);
-  const len = size - start;
-  const fd = fs.openSync(filePath, 'r');
-  try {
-    const buf = Buffer.allocUnsafe(len);
-    const n = fs.readSync(fd, buf, 0, len, start);
-    return buf.toString('utf-8', 0, n);
-  } finally { fs.closeSync(fd); }
-}
-
-/** Render a stored message's `content` (string OR content-block array) to text. */
-function renderContent(content: any): string {
-  if (typeof content === 'string') return content;
-  if (Array.isArray(content)) {
-    const parts: string[] = [];
-    for (const block of content) {
-      if (block?.type === 'text' && typeof block.text === 'string') parts.push(block.text);
-      else if (block?.type === 'tool_use') parts.push(`[tool_use: ${ block.name || 'tool' }]`);
-      else if (block?.type === 'tool_result') parts.push('[tool_result]');
-      else if (block?.type === 'image') parts.push('[image]');
+  messages(events: ConversationHistoryEvent[]): RecalledMessage[] {
+    const out: RecalledMessage[] = [];
+    for (const event of events) {
+      if (event.type !== 'message') continue;
+      const text = this.renderer.messageText(event.event).trim();
+      if (!text) continue;
+      out.push({ role: String(event.role || 'user'), text, ts: event.ts });
     }
-    return parts.join('\n');
+    return out;
   }
-  if (content == null) return '';
-  try { return JSON.stringify(content); } catch { return String(content); }
-}
 
-/** Extract message events from a raw JSONL chunk. Partial edge lines just fail
- *  to parse and are skipped — safe for head/tail samples. */
-function messagesFromChunk(chunk: string): LoggedMessage[] {
-  const out: LoggedMessage[] = [];
-  for (const line of chunk.split('\n')) {
-    if (!line.trim()) continue;
-    let evt: any;
-    try { evt = JSON.parse(line); } catch { continue; }
-    if (evt?.type !== 'message') continue;
-    const text = renderContent(evt.content).trim();
-    if (!text) continue;
-    out.push({ role: String(evt.role || 'user'), text, ts: evt.ts });
+  title(text: string | undefined): string {
+    const flat = (text ?? '').replace(/\s+/g, ' ').trim();
+    return flat.length > TITLE_CHARS ? `${ flat.slice(0, TITLE_CHARS) }…` : flat;
   }
-  return out;
-}
 
-/** conv_<id>.jsonl  ->  <id> */
-function idFromFilename(filename: string): string {
-  return filename.replace(/^conv_/, '').replace(/\.jsonl$/, '');
-}
-
-/** Mirror SullaLogger.resolveJsonlPath: conv_<safeId>.jsonl */
-function fileFromId(id: string): string {
-  const safeId = id.replace(/^conv_/, '').replace(/\.jsonl$/, '').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 200);
-  return `conv_${ safeId }.jsonl`;
-}
-
-function firstUserLine(messages: LoggedMessage[]): string {
-  const u = messages.find(m => m.role === 'user');
-  const t = (u?.text || messages[0]?.text || '').replace(/\s+/g, ' ').trim();
-  return t.length > 120 ? `${ t.slice(0, 120) }…` : t;
-}
-
-function buildTranscript(messages: LoggedMessage[]): string {
-  const lines: string[] = [];
-  for (const m of messages) {
-    let text = m.text.replace(/\s+$/g, '');
-    if (text.length > PER_MESSAGE_CHAR_CAP) text = `${ text.slice(0, PER_MESSAGE_CHAR_CAP) }… [truncated]`;
-    lines.push(`${ m.role.toUpperCase() }: ${ text }`);
+  when(ts: string | null | undefined): string {
+    if (!ts) return 'unknown date';
+    const millis = Date.parse(ts);
+    return Number.isFinite(millis) ? new Date(millis).toLocaleString() : 'unknown date';
   }
-  let transcript = lines.join('\n\n');
-  if (transcript.length > TRANSCRIPT_CHAR_BUDGET) {
-    transcript = `… [earlier turns omitted]\n\n${ transcript.slice(-TRANSCRIPT_CHAR_BUDGET) }`;
+
+  transcript(messages: RecalledMessage[]): string {
+    const lines: string[] = [];
+    for (const message of messages) {
+      let text = message.text.replace(/\s+$/g, '');
+      if (text.length > PER_MESSAGE_CHAR_CAP) text = `${ text.slice(0, PER_MESSAGE_CHAR_CAP) }… [truncated]`;
+      lines.push(`${ message.role.toUpperCase() }: ${ text }`);
+    }
+    let transcript = lines.join('\n\n');
+    if (transcript.length > TRANSCRIPT_CHAR_BUDGET) {
+      transcript = `… [earlier turns omitted]\n\n${ transcript.slice(-TRANSCRIPT_CHAR_BUDGET) }`;
+    }
+    return transcript;
   }
-  return transcript;
 }
 
 export class RecallConversationsWorker extends BaseTool {
+  private static readonly TELEMETRY_ACTIONS: ReadonlySet<string> = new Set([
+    'summary',
+    'timeline',
+    'action',
+    'cost',
+    'scope_create',
+    'scope_list',
+    'scope_show',
+    'export',
+  ]);
+
+  private static readonly FORBIDDEN_EXTRA_KEYS: ReadonlySet<string> = new Set([
+    '__proto__',
+    'constructor',
+    'prototype',
+  ]);
+
   name = '';
   description = '';
 
-  protected async _validatedCall(input: any): Promise<ToolResponse> {
-    const action = (input.action as string) || 'search';
-    let logsDir: string;
-    try {
-      logsDir = resolveSullaLogsDir();
-    } catch (error) {
-      return { successBoolean: false, responseString: `Could not resolve the conversation logs directory: ${ (error as Error).message }` };
+  private readonly formatter: RecallTranscriptFormatter;
+  private readonly searchFormatter = new ToolCallSearchFormatter('action:"read"');
+
+  constructor(
+    private readonly history: ConversationHistoryReader = new ConversationHistoryReader(),
+    renderer: ConversationContentRenderer = new ConversationContentRenderer(),
+    private readonly searchService: ToolCallSearchService = new ToolCallSearchService(),
+    private readonly telemetryFacade: SessionTelemetryFacade = new SessionTelemetryFacade(),
+    private readonly telemetryFormatter: SessionTelemetryFormatter = new SessionTelemetryFormatter(),
+  ) {
+    super();
+    this.formatter = new RecallTranscriptFormatter(renderer);
+  }
+
+  /**
+   * Preserves undeclared raw keys for the 8 telemetry actions so A4 scope
+   * conflict validation rejects unknown/forbidden overrides instead of letting
+   * `BaseTool.parseInput` silently drop them. Holds zero per-call state on
+   * `this` and leaves `list`, `search`, and `read` untouched.
+   */
+  protected parseInput(raw: unknown): Record<string, unknown> {
+    const source = this.extractSourceRecord(raw);
+    const parsed = super.parseInput(raw);
+    const action = typeof parsed.action === 'string' ? parsed.action : '';
+    if (!source || !RecallConversationsWorker.TELEMETRY_ACTIONS.has(action)) {
+      return parsed;
     }
 
+    const preserved: Record<string, unknown> = { ...parsed };
+    for (const [key, value] of Object.entries(source)) {
+      if (value === undefined) continue;
+      if (key in this.schemaDef) continue;
+      if (RecallConversationsWorker.FORBIDDEN_EXTRA_KEYS.has(key)) continue;
+      preserved[key] = this.toCloneableExtraValue(value);
+    }
+    return preserved;
+  }
+
+  private extractSourceRecord(raw: unknown): Record<string, unknown> | null {
+    let source: unknown = raw;
+    if (typeof source === 'string') {
+      try {
+        source = JSON.parse(source) as unknown;
+      } catch {
+        return null;
+      }
+    }
+
+    if (!source || typeof source !== 'object' || Array.isArray(source)) {
+      return null;
+    }
+
+    const record = source as Record<string, unknown>;
+    const nestedInput = record.input;
+    if (nestedInput && typeof nestedInput === 'object' && !Array.isArray(nestedInput)) {
+      const nestedRecord = nestedInput as Record<string, unknown>;
+      const schemaKeys = Object.keys(this.schemaDef);
+      const topLevelHasSchemaFields = schemaKeys.some(key => record[key] !== undefined);
+      const nestedHasSchemaFields = schemaKeys.some(key => nestedRecord[key] !== undefined);
+      if (!topLevelHasSchemaFields && nestedHasSchemaFields) {
+        return nestedRecord;
+      }
+    }
+
+    return record;
+  }
+
+  private toCloneableExtraValue(value: unknown): unknown {
+    if (value === null) return null;
+    const kind = typeof value;
+    if (kind === 'string' || kind === 'boolean') return value;
+    if (kind === 'number') return Number.isFinite(value) ? value : true;
+    if (kind === 'function' || kind === 'symbol' || kind === 'bigint') return true;
+    try {
+      const serialized = JSON.stringify(value);
+      if (serialized === undefined) return true;
+      return JSON.parse(serialized) as unknown;
+    } catch {
+      return true;
+    }
+  }
+
+  protected async _validatedCall(input: any): Promise<ToolResponse> {
+    const action = (input?.action as string) || 'search';
     try {
       switch (action) {
-      case 'search': {
-        const query = String(input.query || '').trim();
-        if (!query) {
-          return { successBoolean: false, responseString: '"query" is required for search action.' };
-        }
-        const limit = Math.max(1, Math.min(Number(input.limit) || SEARCH_RESULT_LIMIT, 20));
-        const terms = query.toLowerCase().split(/\s+/).filter(t => t.length >= 3);
-        if (terms.length === 0) terms.push(query.toLowerCase());
-
-        // Newest-first: recent conversations are the most relevant, and this is
-        // the order we want to spend the byte budget on.
-        let entries: { file: string; size: number; mtime: number }[] = [];
-        try {
-          entries = fs.readdirSync(logsDir)
-            .filter(f => f.startsWith('conv_') && f.endsWith('.jsonl') && isConversationalId(idFromFilename(f)))
-            .map((f) => {
-              const st = fs.statSync(path.join(logsDir, f));
-              return { file: f, size: st.size, mtime: st.mtimeMs };
-            })
-            .sort((a, b) => b.mtime - a.mtime);
-        } catch (error) {
-          return { successBoolean: false, responseString: `No conversation logs found at ${ logsDir }: ${ (error as Error).message }` };
-        }
-
-        interface Hit { id: string; score: number; distinct: number; title: string; date: string; msgCount: number; snippet: string }
-        const hits: Hit[] = [];
-        let bytesRead = 0;
-        let filesScanned = 0;
-        let budgetHit = false;
-
-        for (const { file, size } of entries) {
-          if (filesScanned >= MAX_SCAN_FILES || bytesRead >= GLOBAL_SCAN_BUDGET_BYTES) { budgetHit = true; break; }
-          filesScanned++;
-
-          let chunk: string;
-          try {
-            if (size <= PER_FILE_WHOLE_BYTES) {
-              chunk = fs.readFileSync(path.join(logsDir, file), 'utf-8');
-              bytesRead += size;
-            } else {
-              // Sample head + tail so both the setup and the outcome are searchable.
-              const head = readHead(path.join(logsDir, file), SAMPLE_HALF_BYTES);
-              const tail = readTail(path.join(logsDir, file), SAMPLE_HALF_BYTES, size);
-              chunk = `${ head }\n${ tail }`;
-              bytesRead += SAMPLE_HALF_BYTES * 2;
-            }
-          } catch { continue; }
-
-          const messages = messagesFromChunk(chunk);
-          if (messages.length === 0) continue;
-
-          const haystack = messages.map(m => m.text).join('\n').toLowerCase();
-          let score = 0;
-          let distinct = 0;
-          let firstIdx = -1;
-          for (const term of terms) {
-            let idx = haystack.indexOf(term);
-            if (idx === -1) continue;
-            distinct++;
-            if (firstIdx === -1 || idx < firstIdx) firstIdx = idx;
-            while (idx !== -1) { score++; idx = haystack.indexOf(term, idx + term.length); }
-          }
-          if (distinct === 0) continue;
-
-          const snippet = firstIdx >= 0
-            ? haystack.slice(Math.max(0, firstIdx - SNIPPET_RADIUS), firstIdx + SNIPPET_RADIUS).replace(/\s+/g, ' ').trim()
-            : '';
-
-          hits.push({
-            id:       idFromFilename(file),
-            score,
-            distinct,
-            title:    firstUserLine(messages),
-            date:     messages[0]?.ts || '',
-            msgCount: messages.length,
-            snippet,
-          });
-        }
-
-        if (hits.length === 0) {
-          const note = budgetHit ? ` (scanned the ${ filesScanned } most recent logs only)` : '';
-          return { successBoolean: true, responseString: `No past conversations mention "${ query }"${ note }.` };
-        }
-
-        hits.sort((a, b) => b.distinct - a.distinct || b.score - a.score || b.date.localeCompare(a.date));
-        const top = hits.slice(0, limit);
-
-        const lines = top.map((h) => {
-          const when = h.date ? new Date(h.date).toLocaleString() : 'unknown date';
-          return `- id=${ h.id } — ${ when } (${ h.msgCount }+ msgs, ${ h.distinct }/${ terms.length } terms)\n    "${ h.title }"\n    …${ h.snippet }…`;
-        });
-
-        const coverage = budgetHit
-          ? `\n(Coverage: scanned the ${ filesScanned } most-recent conversation logs within budget; older logs not searched this pass.)`
-          : '';
-
-        return {
-          successBoolean: true,
-          responseString: `Found ${ hits.length } past conversation(s) mentioning "${ query }" (showing top ${ top.length }). Call action:"read" with an id to read the full transcript:\n${ lines.join('\n') }${ coverage }`,
-        };
-      }
-
-      case 'read': {
-        const id = String(input.id || '').trim();
-        if (!id) {
-          return { successBoolean: false, responseString: '"id" is required for read action (get one from action:"search").' };
-        }
-        const filePath = path.join(logsDir, fileFromId(id));
-        let size: number;
-        try {
-          size = fs.statSync(filePath).size;
-        } catch {
-          return { successBoolean: true, responseString: `No conversation log found for id "${ id }".` };
-        }
-
-        let messages: LoggedMessage[];
-        let truncatedNote = '';
-        if (size <= READ_WHOLE_BYTES) {
-          messages = messagesFromChunk(fs.readFileSync(filePath, 'utf-8'));
-        } else {
-          // Giant log: keep the tail (recent turns) plus a small head for the title.
-          const head = messagesFromChunk(readHead(filePath, READ_HEAD_BYTES));
-          const tail = messagesFromChunk(readTail(filePath, READ_TAIL_BYTES, size));
-          const headTitle = head.slice(0, 1);
-          messages = [...headTitle, ...tail];
-          truncatedNote = `\n[Large conversation (${ Math.round(size / 1024 / 1024) }MB) — showing the opening turn and the most recent turns only.]`;
-        }
-
-        if (messages.length === 0) {
-          return { successBoolean: true, responseString: `Conversation "${ id }" has no readable messages.` };
-        }
-
-        const when = messages[0]?.ts ? new Date(messages[0].ts).toLocaleString() : 'unknown date';
-        const header = `Conversation ${ id } — started ${ when }\nTitle: "${ firstUserLine(messages) }"${ truncatedNote }`;
-
-        return {
-          successBoolean: true,
-          responseString: `${ header }\n\n${ buildTranscript(messages) }`,
-        };
-      }
-
+      case 'list': return await this.list(input);
+      case 'search': return await this.search(input);
+      case 'read': return await this.read(input);
+      case 'summary':
+        return await this.runTelemetryAction(
+          input,
+          () => this.telemetryFacade.getSummary(input),
+          (report, format) => this.telemetryFormatter.formatSummary(report, format),
+        );
+      case 'timeline':
+        return await this.runTelemetryAction(
+          input,
+          () => this.telemetryFacade.getTimeline(input),
+          (report, format) => this.telemetryFormatter.formatTimeline(report, format),
+        );
+      case 'action':
+        return await this.runTelemetryAction(
+          input,
+          () => this.telemetryFacade.getActionDetail(input),
+          (report, format) => this.telemetryFormatter.formatActionDetail(report, format),
+        );
+      case 'cost':
+        return await this.runTelemetryAction(
+          input,
+          () => this.telemetryFacade.getCostReport(input),
+          (report, format) => this.telemetryFormatter.formatCostReport(report, format),
+        );
+      case 'scope_create':
+        return await this.runTelemetryAction(
+          input,
+          () => this.telemetryFacade.createScope(input),
+          (result, format) => this.telemetryFormatter.formatScopeCreate(result, format),
+        );
+      case 'scope_list':
+        return await this.runTelemetryAction(
+          input,
+          () => this.telemetryFacade.listScopes(input),
+          (result, format) => this.telemetryFormatter.formatScopeList(result, format),
+        );
+      case 'scope_show':
+        return await this.runTelemetryAction(
+          input,
+          () => this.telemetryFacade.showScope(input),
+          (result, format) => this.telemetryFormatter.formatScopeShow(result, format),
+        );
+      case 'export':
+        return await this.runTelemetryAction(
+          input,
+          () => this.telemetryFacade.exportBundle(input),
+          (summary, format) => this.telemetryFormatter.formatExport(summary, format),
+        );
       default:
-        return { successBoolean: false, responseString: `Unknown action: ${ action }. Use "search" or "read".` };
+        return {
+          successBoolean: false,
+          responseString: `Unknown action: ${ action }. Use "list", "search", "read", "summary", "timeline", "action", "cost", "scope_create", "scope_list", "scope_show", or "export".`,
+        };
       }
     } catch (error) {
       return { successBoolean: false, responseString: `recall_conversations failed: ${ (error as Error).message }` };
     }
+  }
+
+  private async runTelemetryAction<T>(
+    input: any,
+    execute: () => Promise<TelemetryFacadeResult<T>>,
+    formatValue: (value: T, format: TelemetryOutputFormat) => string,
+  ): Promise<ToolResponse> {
+    const formatResult = this.telemetryFormatter.resolveFormat(input?.format);
+    if (!formatResult.ok) {
+      return {
+        successBoolean: false,
+        responseString: this.telemetryFormatter.formatError(formatResult.error, 'json'),
+      };
+    }
+
+    const format = formatResult.value;
+    const result = await execute();
+    if (!result.ok) {
+      return {
+        successBoolean: false,
+        responseString: this.telemetryFormatter.formatError(result.error, format),
+      };
+    }
+
+    return {
+      successBoolean: true,
+      responseString: formatValue(result.value, format),
+    };
+  }
+
+  private async list(input: any): Promise<ToolResponse> {
+    const limit = Math.max(1, Math.min(Number(input.limit) || LIST_RESULT_LIMIT, 50));
+    const { threads, scanCapped } = await this.history.listRecentConversations({
+      limit,
+      excludeThreadPrefixes: NON_CONVERSATION_ID_PREFIXES,
+    });
+    if (threads.length === 0) return { successBoolean: true, responseString: 'No past conversations found.' };
+
+    const ids = threads.map(thread => thread.threadId);
+    const [firstUser, counts] = await Promise.all([this.history.firstUserMessages(ids), this.history.countMessages(ids)]);
+    const lines = threads.map((thread) => {
+      const first = firstUser.get(thread.threadId);
+      const title = first ? this.formatter.title(this.formatter.messages([first])[0]?.text) : '';
+      return `- id=${ thread.threadId } — last active ${ this.formatter.when(thread.lastEventAt) } (${ counts.get(thread.threadId) ?? 0 } msgs)\n    "${ title }"`;
+    });
+    const coverage = scanCapped ? '\n(Coverage: only the most recent transcript activity was scanned.)' : '';
+    return {
+      successBoolean: true,
+      responseString: `${ threads.length } recent conversation(s). Call action:"read" with an id to read the transcript:\n${ lines.join('\n') }${ coverage }`,
+    };
+  }
+
+  /** Tool calls and message text across every agent's history, with filters. Never throws. */
+  private async search(input: any): Promise<ToolResponse> {
+    const outcome = await this.searchService.searchInput(input ?? {});
+    if (!outcome.ok) return { successBoolean: false, responseString: outcome.message };
+    const result = outcome.result;
+    if (this.searchFormatter.isEmpty(result)) {
+      const notes = result.notes.length ? `\n${ result.notes.map(note => `- ${ note }`).join('\n') }` : '';
+      return { successBoolean: true, responseString: `No tool calls or past conversations match ${ this.searchFormatter.describe(result) }.${ notes }` };
+    }
+    return { successBoolean: true, responseString: this.searchFormatter.format(result) };
+  }
+
+  private async read(input: any): Promise<ToolResponse> {
+    const id = String(input.id || '').trim();
+    if (!id) return { successBoolean: false, responseString: '"id" is required for read action (get one from action:"search" or action:"list").' };
+
+    const events = await this.history.readConversation(id, { eventTypes: ['message'], limit: READ_MESSAGE_LIMIT, fromEnd: true });
+    let messages = this.formatter.messages(events);
+    if (messages.length === 0) return { successBoolean: true, responseString: `No stored conversation found for id "${ id }".` };
+
+    let truncatedNote = '';
+    if (events.length >= READ_MESSAGE_LIMIT) {
+      const opening = (await this.history.firstUserMessages([id])).get(id);
+      const openingMessage = opening ? this.formatter.messages([opening]) : [];
+      if (openingMessage[0] && openingMessage[0].text !== messages[0]?.text) messages = [...openingMessage, ...messages];
+      truncatedNote = '\n[Long conversation — showing the opening turn and the most recent turns only.]';
+    }
+
+    const firstUser = messages.find(message => message.role === 'user') ?? messages[0];
+    const header = `Conversation ${ id } — started ${ this.formatter.when(messages[0]?.ts) }\nTitle: "${ this.formatter.title(firstUser?.text) }"${ truncatedNote }`;
+    return { successBoolean: true, responseString: `${ header }\n\n${ this.formatter.transcript(messages) }` };
   }
 }

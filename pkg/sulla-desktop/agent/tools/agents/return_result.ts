@@ -95,9 +95,12 @@ export class ReturnResultWorker extends BaseTool {
       return { successBoolean: false, responseString: (err as Error).message };
     }
 
-    // Acceptance is the delivery point; the runner may still be blocked in
-    // provider cleanup. The inbox key coalesces this with later settlement.
-    await this.acceptedResultHandoff.deliver(recorded, taskIndex);
+    // A live runner hands off at acceptance. A dormant wake has no runner;
+    // its wake-turn settlement owns the single parent delivery instead.
+    const { agentJobLifecycle } = await import('../../services/AgentJobLifecycleService');
+    if (!agentJobLifecycle.isDormantWakeTurn(job.jobId, taskIndex)) {
+      await this.acceptedResultHandoff.deliver(recorded, taskIndex);
+    }
 
     // Returning the contract is the terminal action for this delegated turn.
     // AgentNode reads this after tool execution (and in its error path) so it

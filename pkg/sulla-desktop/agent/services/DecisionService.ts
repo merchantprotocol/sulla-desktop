@@ -25,6 +25,8 @@ import { DecisionChatCardWriter } from './DecisionChatCardWriter';
 import { DecisionCardBackfill, type DecisionCardBackfillStore } from './DecisionCardBackfill';
 import { DecisionChatCardOutboxRepository } from '../repositories/DecisionChatCardOutboxRepository';
 import { PublishApprovalSettlement, type PublishApprovalSupersededBy, type PublishOutcomeReport } from './PublishApprovalSettlement';
+import { type QuestionChatSyncStore } from '../repositories/QuestionChatSyncRepository';
+import { QuestionChatSyncService, type ResolveQuestionInChatInput, type ResolveQuestionInChatResult } from './QuestionChatSyncService';
 import type { PublishBatch, PublishBatchResult } from '@pkg/shared/publishBatch';
 import type { DecisionActor, DecisionAgentAction, DecisionOutcome, DecisionRecord, DecisionResponse, DecisionRouteHistoryEntry } from '@pkg/shared/decisions';
 import type { DecisionSettlementStatus, DecisionTransitionActor } from '../repositories/DecisionRouteTransitionSqlBuilder';
@@ -59,6 +61,7 @@ export class DecisionService {
   private readonly cardComposer = new DecisionChatCardComposer();
   private readonly askerEnded = new DecisionAskerEndedExpiry();
   private readonly publishApprovals: PublishApprovalSettlement;
+  private readonly questionChatSync: QuestionChatSyncService;
   private readonly escalation: Pick<DecisionEscalationService, 'start' | 'reconcile' | 'answerAsAgent' | 'answerAsHuman' | 'authorize' | 'passFromResolveAs' | 'historyForAction'>;
 
   constructor(
@@ -75,6 +78,8 @@ export class DecisionService {
       cardWriter?: DecisionChatCardWriter;
       /** Where live decisions without a chat card are found and given one; defaults to the card outbox table. */
       cardBackfillStore?: DecisionCardBackfillStore;
+      questionChatSyncRepo?: QuestionChatSyncStore;
+      questionChatSync?: QuestionChatSyncService;
     } = {},
   ) {
     this.pendingDecisions = repositories.pendingDecisions ?? new PendingDecisionRepository(postgresClient);
@@ -102,6 +107,19 @@ export class DecisionService {
       release:          record => this.releaseWaiter(record),
       reconcileExpired: () => this.reconcileExpired(),
     });
+    const questionChatSyncStore: QuestionChatSyncStore = repositories.questionChatSyncRepo ?? {
+      hasHumanReplyAfter: (threadId, afterMs) =>
+        this.pendingDecisions.hasHumanReplyAfter?.(threadId, afterMs) ?? Promise.resolve(false),
+      settleQuestionInChat: params =>
+        this.pendingDecisions.settleQuestionInChat?.(params) ?? Promise.resolve(undefined),
+      findOpenPlainQuestionsBefore: (conversationId, beforeCreatedAt, excludeId) =>
+        this.pendingDecisions.findOpenPlainQuestionsBefore?.(conversationId, beforeCreatedAt, excludeId) ?? Promise.resolve([]),
+    };
+    this.questionChatSync = repositories.questionChatSync ?? new QuestionChatSyncService(
+      this.pendingDecisions,
+      questionChatSyncStore,
+      { changed: record => this.changed(record) },
+    );
   }
   private readonly session = randomUUID();
   private readonly listeners = new Set<(record: DecisionRecord) => void>();
@@ -196,11 +214,18 @@ export class DecisionService {
       };
       const card = await this.cardFor(record);
       await this.decisions.insert(record, this.session, card);
+      const retired = await this.questionChatSync.retireSuperseded(record).catch(error => {
+        console.warn('[DecisionService] Could not auto-retire superseded questions:', error instanceof Error ? error.message : String(error));
+        return [];
+      });
       const startEscalation = record.route?.authority === 'any' && record.route.chain[record.route.holderIndex]?.kind === 'agent';
-      return { record, reused: false, startEscalation, card };
+      return { record, reused: false, startEscalation, card, retired };
     });
     this.questionWrites = operation.then(() => undefined, () => undefined);
-    return operation.then(async({ record, reused, startEscalation, card }: { record: DecisionRecord; reused: boolean; startEscalation: boolean; card?: DecisionChatCard }) => {
+    return operation.then(async({ record, reused, startEscalation, card, retired = [] }: { record: DecisionRecord; reused: boolean; startEscalation: boolean; card?: DecisionChatCard; retired?: DecisionRecord[] }) => {
+      for (const superseded of retired) {
+        this.changed(superseded);
+      }
       if (startEscalation) {
         // Persist the question and return its receipt without coupling the asker
         // to the parent turn. The route notice is already durable before its
@@ -460,6 +485,10 @@ export class DecisionService {
 
   async answerAsAgent(threadId: string, decisionId: string, action: DecisionAgentAction, answers?: DecisionResponse['answers'], note?: string) {
     return this.escalation.answerAsAgent(threadId, decisionId, action, answers, note);
+  }
+
+  async resolveQuestionInChat(threadId: string, input: ResolveQuestionInChatInput): Promise<ResolveQuestionInChatResult> {
+    return this.questionChatSync.resolveInChat(threadId, input);
   }
 
   /** Persist every question answer before changing the card or completing a live waiter. */

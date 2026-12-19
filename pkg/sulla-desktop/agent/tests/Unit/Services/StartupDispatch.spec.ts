@@ -10,9 +10,21 @@ vi.mock('../../../services/AgentExecutionReadiness', async importActual => {
 });
 async function fixture() {
   const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
+  const { RecoveryScheduler } = await import('../../../services/RecoveryScheduler');
+  const { HiddenAgentRunInterrupter, HiddenAgentWakeRecovery } = await import('../../../services/HiddenAgentWakeRecovery');
   const service = Object.create(BackendGraphWebSocketService.prototype);
   service.readinessWaits = new Map();
   service.dispatchedRuns = new Set();
+  service.completionWakeSettlements = new Set();
+  service.completionWakeFlights = new Map();
+  service.recoveryAbort = new AbortController();
+  service.recoveryScheduler = new RecoveryScheduler();
+  service.workflowRecoveryScheduler = new RecoveryScheduler({ concurrency: 1 });
+  service.hiddenWorkerWakeRecovery = new HiddenAgentWakeRecovery(
+    { list: async() => [], getJob: async() => undefined },
+    new HiddenAgentRunInterrupter({ get: () => undefined }),
+    async() => 'stale' as const, { hasPendingDecision: async() => false }, undefined, service.recoveryScheduler,
+  );
   service.activeAborts = new Map();
   service.deliveringDecisionThreads = new Set();
   service.retryDecisionAnswers = vi.fn(() => Promise.resolve());
@@ -35,7 +47,7 @@ describe('startup-only dispatch guard', () => {
     runtime.ready = true;
     await vi.advanceTimersByTimeAsync(10);
     await expect(request).resolves.toBe('accepted');
-    expect(service.executeReadyTurn.mock.calls[0]).toEqual(['desktop', 'sulla-desktop', 'work', 'thread', undefined, 'chosen-agent', 'keyboard', metadata, undefined, undefined, undefined]);
+    expect(service.executeReadyTurn.mock.calls[0].slice(0, 11)).toEqual(['desktop', 'sulla-desktop', 'work', 'thread', undefined, 'chosen-agent', 'keyboard', metadata, undefined, undefined, undefined]);
   });
   it('does not serialize running chat turns after readiness', async() => {
     const service = await fixture(); runtime.ready = true;
@@ -92,6 +104,10 @@ describe('startup-only dispatch guard', () => {
     const job = { jobId: 'old', status: 'running', parentChannel: 'desktop', tasks: [{ status: 'running', threadId: 'one', agentId: 'luna' }, { status: 'running', threadId: 'two', agentId: 'luna' }] };
     const { agentJobProvider } = await import('../../../app/Providers/AgentJobServiceProvider');
     vi.spyOn(agentJobProvider.jobs, 'job').mockResolvedValue(job as never);
+    vi.spyOn(agentJobProvider.states, 'transition').mockImplementation(async(_jobId, index, patch) => {
+      Object.assign(job.tasks[index], patch);
+      return job as never;
+    });
     service.resumeInterruptedTask(job, 0); service.resumeInterruptedTask(job, 1);
     await vi.waitFor(() => expect(service.executeReadyTurn).toHaveBeenCalledTimes(2));
     expect(service.executeReadyTurn.mock.calls.map((args: any[]) => args[3])).toEqual(['one', 'two']);
@@ -123,6 +139,11 @@ describe('startup-only dispatch guard', () => {
     const newer = { ...old, jobId: 'new', createdAt: service.recoveryCutoff + 1000 };
     vi.spyOn(agentJobProvider.jobs, 'jobsForList').mockResolvedValue([old, newer]);
     vi.spyOn(agentJobProvider.jobs, 'job').mockImplementation(async id => id === old.jobId ? structuredClone(old) : undefined);
+    vi.spyOn(agentJobProvider.states, 'transition').mockImplementation(async(id, index, patch) => {
+      if (id !== old.jobId) return undefined;
+      Object.assign(old.tasks[index], patch);
+      return structuredClone(old);
+    });
     const write = vi.spyOn(agentJobProvider.jobs, 'replaceState').mockImplementation(async next => { Object.assign(old, next); });
     const run = service.recoverRuntimeWork();
     await vi.advanceTimersByTimeAsync(0);

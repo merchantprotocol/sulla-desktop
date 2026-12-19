@@ -15,8 +15,10 @@ import {
   type ProviderName,
 } from './ProviderExecutionTransport';
 import { BaseLanguageModel, type ChatMessage, type NormalizedResponse, type StreamCallbacks, FinishReason, usageTokenTotal } from './BaseLanguageModel';
+import { ModelCliStartAdmission } from './ModelCliStartAdmission';
 import { buildRemoteKillCommand, buildRemotePidRecordCommand, newRemotePidFile } from './claudeLaunchCommand';
 import { CliFaultError, isPermanentCliFailure, recoveryMessages, runWithCliFaultRecovery, terminateCliChild, waitForKillHelper } from './cliFaultRecovery';
+import { InfrastructureFailure } from './providerRecovery';
 import { ConversationLoggerModelCliLifecycleTraceWriter, ModelCliErrorDiagnostics, type ModelCliDiagnosticRun, type ModelCliId, type ModelCliProviderEvidence } from './ModelCliErrorDiagnostics';
 import { truncateToolPayload } from './cliTranscriptToolPayload';
 import { systemPromptFromMessages } from './cliSystemPromptFile';
@@ -25,6 +27,7 @@ import { NativeSubagentToolClassifier } from './NativeSubagentToolClassifier';
 import { NativeSubagentTurnTracker } from './NativeSubagentTurnTracker';
 import { NativeSubagentActivity } from '../app/Services/NativeSubagentActivityRegistry';
 import { prepareWorkerTurnPrompt } from '../tools/agents/workerMessaging';
+import { isSystemSteer, onSteer, reofferPendingSteers, steerText } from '../utils/steerChannel';
 import * as providerUsage from '../usage/providerUsage';
 
 import type { BaseThreadState } from '@pkg/agent/nodes/Graph';
@@ -40,6 +43,10 @@ const STALL_TIMEOUT_MS = 15 * 60_000;
 export interface CliAgentEventResult {
   /** Provider-specific evidence that a model step received the submitted prompt. */
   modelRequestStarted?: boolean;
+  /** True when the provider begins a new response segment (for example after a live steer). */
+  messageBoundary?: boolean;
+  /** True when the protocol just entered a safe boundary to re-offer deferred steers. */
+  reofferSteers?: boolean;
   text?:      string;
   finalText?: string;
   terminal?:  boolean;
@@ -66,12 +73,13 @@ export interface CliAgentEventResult {
 }
 
 export interface CliAgentRunContext {
-  existingSession?:  string;
-  mcpSession:        RegisteredSession | null;
-  mcpConfigPath?:    string;
-  systemPrompt:      string;
-  model?:            string;
-  effort?:           string;
+  existingSession?:           string;
+  mcpSession:                 RegisteredSession | null;
+  mcpConfigPath?:             string;
+  systemPrompt:               string;
+  model?:                     string;
+  effort?:                    string;
+  allowNativeContainerTools?: boolean;
   containerRuntime?: {
     workspaceRoot: string;
     bridgeBaseUrl: string;
@@ -83,6 +91,10 @@ export interface CliTurnProtocol {
   start(): void;
   mayHaveExecutedWork?(): boolean;
   receive(message: unknown): CliAgentEventResult;
+  /** Deliver a mid-turn steer into the live session; returns true if accepted. */
+  steer?(message: ChatMessage, text: string): boolean;
+  /** Close steering on turn end/failure; when handBack is true, unconsumed steers return to pending. */
+  closeSteering?(handBack: boolean): void;
 }
 
 export interface CliAgentSpec {
@@ -208,6 +220,7 @@ async function recordEngineUsage(providerId: string, usage: any, model: string, 
  */
 export class CliAgentService extends BaseLanguageModel {
   private readonly sessions = new Map<string, string>();
+  private readonly spawnAdmission = new ModelCliStartAdmission();
   protected effort = '';
 
   constructor(
@@ -227,6 +240,14 @@ export class CliAgentService extends BaseLanguageModel {
 
   override managesOwnLoop(): boolean {
     return true;
+  }
+
+  override supportsContainerTransport(): boolean {
+    return Boolean(this.spec.containerProvider && this.spec.containerBinary);
+  }
+
+  override requiredContainerBinary(): string | null {
+    return this.spec.containerBinary ?? null;
   }
 
   override getProviderName(): string {
@@ -278,7 +299,18 @@ export class CliAgentService extends BaseLanguageModel {
       },
     };
     let streamedText = '';
+    let pendingBoundaryBreak = false;
+    guardedCallbacks.onMessageBoundary = () => {
+      if (streamedText) pendingBoundaryBreak = true;
+      callbacks.onMessageBoundary?.();
+    };
     guardedCallbacks.onToken = (token: string) => {
+      if (token) {
+        if (pendingBoundaryBreak && streamedText && !streamedText.endsWith('\n\n')) {
+          streamedText += '\n\n';
+        }
+        pendingBoundaryBreak = false;
+      }
       streamedText += token;
       callbacks.onToken?.(token);
     };
@@ -316,14 +348,20 @@ export class CliAgentService extends BaseLanguageModel {
     };
   }
 
+  /**
+   * The durable store is authoritative: the container launcher drops a stored id when a
+   * container starts with an empty CLI home, and this cached, long-lived service must not
+   * keep resuming that id from memory. The in-memory copy is only a fallback when the
+   * store is unavailable.
+   */
   private async getSession(conversationId: string): Promise<string | undefined> {
-    const cached = this.sessions.get(conversationId);
-    if (cached) return cached;
     try {
       const stored = await providerSessionStore.get(`${ this.spec.id }_session:${ conversationId }`);
       if (stored) this.sessions.set(conversationId, stored);
+      else this.sessions.delete(conversationId);
       return stored || undefined;
-    } catch { return undefined }
+    } catch { /* Durable store unavailable — fall back to this process's copy */ }
+    return this.sessions.get(conversationId);
   }
 
   private async setSession(conversationId: string, sessionId: string): Promise<void> {
@@ -336,11 +374,18 @@ export class CliAgentService extends BaseLanguageModel {
     try { await providerSessionStore.delete(`${ this.spec.id }_session:${ conversationId }`) } catch { /* non-fatal */ }
   }
 
-  private registerMcpSession(state?: BaseThreadState): RegisteredSession | null {
+  private acquireMcpSession(
+    state?: BaseThreadState,
+    useContainerTransport = false,
+  ): { session: RegisteredSession; persistent: boolean; reused: boolean } | null {
     if (!state) return null;
     try {
       const host = getMCPServerHost();
-      return host.running ? host.registerSession(state, MCP_SESSION_TTL_MS) : null;
+      if (!host.running) return null;
+      if (useContainerTransport && typeof host.acquireContainerSession === 'function') {
+        return host.acquireContainerSession(state, MCP_SESSION_TTL_MS);
+      }
+      return { session: host.registerSession(state, MCP_SESSION_TTL_MS), persistent: false, reused: false };
     } catch (err) {
       log.warn(`[${ this.spec.name }] MCP session unavailable: ${ (err as Error)?.message ?? err }`);
       return null;
@@ -381,24 +426,40 @@ export class CliAgentService extends BaseLanguageModel {
     }
     const prompt = format(preparedWorkerPrompt.prompt);
     if (maxPromptBytes && Buffer.byteLength(encode(preparedWorkerPrompt.prompt), 'utf8') > maxPromptBytes) {
-      const { InfrastructureFailure } = await import('./providerRecovery');
       throw new InfrastructureFailure(`${ this.spec.name } cannot send this turn within its input limit. Shorten the latest message or start a new chat with less context.`);
     }
-    const mcpSession = this.spec.buildEnv || this.spec.writeMcpConfig || this.spec.createToolProtocol ? this.registerMcpSession(options.state) : null;
+    const mcpOnlyTools = options.state?.metadata?.mcpOnlyTools === true;
     const transport = this.spec.containerProvider && this.spec.containerBinary ? getProviderExecutionTransport() : null;
     const useContainerTransport = transport?.runtime === 'container';
+    if (mcpOnlyTools && !useContainerTransport) {
+      throw new InfrastructureFailure('Subconscious writer CLI execution requires an isolated non-root container; VM guest fallback is forbidden.');
+    }
+    const acquiredMcp = this.spec.buildEnv || this.spec.writeMcpConfig || this.spec.createToolProtocol
+      ? this.acquireMcpSession(options.state, useContainerTransport)
+      : null;
+    const mcpSession = acquiredMcp?.session ?? null;
+    const mcpSessionPersistent = acquiredMcp?.persistent ?? false;
+    const mcpSessionReused = acquiredMcp?.reused ?? false;
     const context: CliAgentRunContext = {
       existingSession,
       mcpSession,
       systemPrompt,
-      model:  this.model && this.model !== this.spec.autoModel ? this.model : undefined,
-      effort: this.effort || undefined,
+      model:                     this.model && this.model !== this.spec.autoModel ? this.model : undefined,
+      effort:                    this.effort || undefined,
+      allowNativeContainerTools: mcpOnlyTools ? false : undefined,
     };
     let mcpConfigPath: string | null = null;
     let transportContext: Awaited<ReturnType<NonNullable<typeof transport>['context']>> | null = null;
     let proc: childProcess.ChildProcessWithoutNullStreams;
+    const spawnPriority = options.state?.metadata?.isSubAgent === false && messages.at(-1)?.metadata?.source === 'user'
+      ? 'human' : 'automatic';
     const pidFile = newRemotePidFile(`sulla-${ this.spec.id }`);
+    let cliLeasePrepared = !mcpSession?.prepareCliLease;
     try {
+      if (mcpSession?.prepareCliLease) {
+        await mcpSession.prepareCliLease();
+        cliLeasePrepared = true;
+      }
       if (useContainerTransport && transport && this.spec.containerProvider && this.spec.containerBinary) {
         transportContext = await transport.context({
           provider:          this.spec.containerProvider,
@@ -423,14 +484,17 @@ export class CliAgentService extends BaseLanguageModel {
           ...toolConfig?.environment,
           ...(this.spec.buildEnv?.(context) ?? {}),
         };
-        proc = transport.spawn({
-          context:         transportContext,
+        proc = await this.spawnAdmission.start(options.signal, spawnPriority, () => transport.spawn({
+          context:         transportContext!,
           providerCommand: {
-            executable: this.spec.containerBinary,
+            executable: this.spec.containerBinary!,
             args:       this.spec.buildArgs(context),
             env:        containerEnv,
-            cwd:        transportContext.workspaceRoot,
+            cwd:        transportContext!.workspaceRoot,
           },
+        }), () => {
+          options.diagnosticRun?.runtimeExecStarted();
+          try { callbacks.onModelRequestStart?.() } catch { /* renderer unavailable */ }
         });
       } else {
         if (mcpSession && this.spec.writeMcpConfig) {
@@ -450,12 +514,17 @@ export class CliAgentService extends BaseLanguageModel {
           return `${ key }=${ shq(value) }`;
         }).join(' ');
         const innerCommand = `${ buildRemotePidRecordCommand(pidFile) }; export ${ envAssignments }; exec ${ args }`;
-        proc = childProcess.spawn(paths.sullaRuntime, ['exec', '--', 'sh', '-c', innerCommand], {
+        proc = await this.spawnAdmission.start(options.signal, spawnPriority, () => childProcess.spawn(paths.sullaRuntime, ['exec', '--', 'sh', '-c', innerCommand], {
           env: { ...process.env, TERM: 'dumb' },
+        }), () => {
+          options.diagnosticRun?.runtimeExecStarted();
+          try { callbacks.onModelRequestStart?.() } catch { /* renderer unavailable */ }
         });
       }
     } catch (error) {
-      try { mcpSession?.revoke() } catch { /* already revoked */ }
+      if (!mcpSessionPersistent || !mcpSessionReused || !cliLeasePrepared) {
+        try { mcpSession?.revoke() } catch { /* already revoked */ }
+      }
       if (mcpConfigPath) {
         try {
           const stat = fs.statSync(mcpConfigPath);
@@ -465,11 +534,6 @@ export class CliAgentService extends BaseLanguageModel {
       }
       throw error;
     }
-    proc.once('spawn', () => {
-      options.diagnosticRun?.runtimeExecStarted();
-      callbacks.onModelRequestStart?.();
-    });
-
     const nativeSubagents = new NativeSubagentTurnTracker(NativeSubagentActivity.shared, new NativeSubagentToolClassifier(),
       this.spec.id === 'antigravity' ? 'antigravity' : 'cli', String(options.state?.metadata?.threadId ?? options.conversationId ?? '') || undefined);
     return await nativeSubagents.run(options.signal, new Promise<{ text: string; usage?: any }>((resolve, reject) => {
@@ -477,6 +541,7 @@ export class CliAgentService extends BaseLanguageModel {
       let stdoutBuffer = '';
       let stderrBuffer = '';
       let text = '';
+      let pendingBoundaryBreak = false;
       let sessionId = existingSession;
       let usage: any = null;
       let errorMessage = '';
@@ -490,10 +555,14 @@ export class CliAgentService extends BaseLanguageModel {
       let unresolvedTool = false;
       let watchdog: ReturnType<typeof setInterval> | undefined;
       let terminationPromise: Promise<void> | undefined;
+      let stopSteerNotice: () => void = () => {};
+      let protocol: CliTurnProtocol | undefined;
       const safeToReplay = () => !protocol?.mayHaveExecutedWork?.() && liveness.toolsInFlight === 0 && !unresolvedTool && !(this.spec.avoidReplayAfterTools && (sawToolExecution || text));
 
-      const cleanup = () => {
-        try { mcpSession?.revoke() } catch { /* already revoked */ }
+      const cleanup = (handBackSteers = true, revokePersistent = false) => {
+        if (!mcpSessionPersistent || revokePersistent) {
+          try { mcpSession?.revoke() } catch { /* already revoked */ }
+        }
         if (mcpConfigPath) {
           try {
             const stat = fs.statSync(mcpConfigPath);
@@ -503,6 +572,8 @@ export class CliAgentService extends BaseLanguageModel {
         }
         options.signal?.removeEventListener('abort', abort);
         if (watchdog) clearInterval(watchdog);
+        stopSteerNotice();
+        protocol?.closeSteering?.(handBackSteers);
       };
       const remoteKill = async(signal: 'TERM' | 'KILL') => {
         if (useContainerTransport && transport && transportContext) {
@@ -518,6 +589,7 @@ export class CliAgentService extends BaseLanguageModel {
       const stop = () => {
         if (terminationPromise) return terminationPromise;
         stopped = true;
+        protocol?.closeSteering?.(true);
         try { mcpSession?.revoke() } catch { /* already revoked */ }
         terminationPromise = terminateCliChild(proc, remoteKill);
         return terminationPromise;
@@ -525,7 +597,7 @@ export class CliAgentService extends BaseLanguageModel {
       const rejectOnce = (error: Error) => {
         if (settled) return;
         settled = true;
-        cleanup();
+        cleanup(true);
         reject(error);
       };
       const abort = () => {
@@ -540,6 +612,38 @@ export class CliAgentService extends BaseLanguageModel {
       else options.signal?.addEventListener('abort', abort);
 
       if (stopped) return;
+
+      protocol = mcpSession ? this.spec.createToolProtocol?.(
+        context, prompt, message => proc.stdin.write(`${ JSON.stringify(message) }\n`), () => proc.stdin.end(),
+      ) : undefined;
+
+      // Steers already in this prompt are not late; only later ones are offered.
+      // Protocols with live steering (e.g. Antigravity ACP) accept steers at safe
+      // boundaries; one-shot stdin CLIs decline them and announce next-step delivery.
+      const promptMeta = new Set(messages.map(message => message.metadata).filter(Boolean));
+      stopSteerNotice = onSteer(options.state, (steer) => {
+        if (promptMeta.has(steer.metadata)) return false;
+        if (protocol?.steer) {
+          const steerBody = steerText(steer);
+          if (!steerBody.trim()) return false;
+          const taken = protocol.steer(steer, steerBody);
+          if (taken) {
+            try {
+              callbacks.onActivity?.(isSystemSteer(steer)
+                ? `Delivering update to ${ this.spec.name }…`
+                : `Steering ${ this.spec.name } with your message…`);
+            } catch { /* UI callback */ }
+            return true;
+          }
+          if (!isSystemSteer(steer)) {
+            try { callbacks.onActivity?.(`Your message will reach ${ this.spec.name } after its current step`) } catch { /* UI callback */ }
+          }
+          return false;
+        }
+        if (isSystemSteer(steer)) return false;
+        try { callbacks.onActivity?.(`Your message will reach ${ this.spec.name } after its current step`) } catch { /* UI callback */ }
+        return false;
+      });
 
       watchdog = setInterval(() => {
         const verdict = liveness.verdict();
@@ -568,9 +672,6 @@ export class CliAgentService extends BaseLanguageModel {
       }, 30_000);
       watchdog.unref?.();
 
-      const protocol = mcpSession && this.spec.createToolProtocol?.(
-        context, prompt, message => proc.stdin.write(`${ JSON.stringify(message) }\n`), () => proc.stdin.end(),
-      );
       const processLine = (line: string) => {
         const trimmed = line.trim();
         if (!trimmed) return;
@@ -581,6 +682,10 @@ export class CliAgentService extends BaseLanguageModel {
           callbacks.onModelRequestStart?.();
           void preparedWorkerPrompt.acknowledge().catch(error =>
             log.warn(`[${ this.spec.name }] queued worker-message acknowledgement failed: ${ (error as Error)?.message ?? error }`));
+        }
+        if (event.messageBoundary) {
+          if (text) pendingBoundaryBreak = true;
+          try { callbacks.onMessageBoundary?.() } catch { /* UI callback */ }
         }
         if (event.toolState?.toolUseId) {
           if (this.spec.avoidReplayAfterTools) sawToolExecution = true;
@@ -623,8 +728,18 @@ export class CliAgentService extends BaseLanguageModel {
         }
         const delta = event.text || (!text ? event.finalText : undefined);
         if (delta) {
+          if (pendingBoundaryBreak && text && !text.endsWith('\n\n')) {
+            text += '\n\n';
+          }
+          pendingBoundaryBreak = false;
           text += delta;
           try { callbacks.onToken?.(delta) } catch { /* UI callback */ }
+        }
+        if (protocol?.steer && !event.terminal && !event.error && (
+          (event.toolState?.status && event.toolState.status !== 'started' && liveness.toolsInFlight === 0)
+          || (event.reofferSteers && liveness.toolsInFlight === 0)
+        )) {
+          reofferPendingSteers(options.state);
         }
       };
 
@@ -668,6 +783,8 @@ export class CliAgentService extends BaseLanguageModel {
         if (terminationPromise && (options.signal?.aborted || errorMessage)) {
           options.signal?.removeEventListener('abort', abort);
           if (watchdog) clearInterval(watchdog);
+          stopSteerNotice();
+          protocol?.closeSteering?.(true);
           try { mcpSession?.revoke() } catch { /* already revoked */ }
           if (mcpConfigPath) {
             try {
@@ -686,7 +803,8 @@ export class CliAgentService extends BaseLanguageModel {
           return;
         }
         settled = true;
-        cleanup();
+        const cleanTerminal = !options.signal?.aborted && !errorMessage && code === 0 && sawTerminalResult && Boolean(text.trim());
+        cleanup(!cleanTerminal);
         if (options.signal?.aborted) {
           const error = new Error(`${ this.spec.name } run aborted`);
           error.name = 'AbortError';
@@ -707,7 +825,6 @@ export class CliAgentService extends BaseLanguageModel {
           return;
         }
         if (code === 127) {
-          const { InfrastructureFailure } = await import('./providerRecovery');
           reject(new InfrastructureFailure(this.spec.missingMessage));
           return;
         }

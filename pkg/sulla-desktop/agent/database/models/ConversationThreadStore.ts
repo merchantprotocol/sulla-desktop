@@ -18,9 +18,14 @@
 
 import type { AgentResultItem, SavedOutcomeReport } from '../../../shared/agentResults/AgentResultCard';
 import { ChatPaneReferenceHydrator } from '../../../shared/chatPaneReference';
+import { MessageTimestampPolicy } from '../../../shared/MessageTimestampPolicy';
 import { postgresClient } from '../PostgresClient';
+import { ConversationMessageTimestampGuard } from './ConversationMessageTimestampGuard';
 import { StoredThreadSettings } from './StoredThreadSettings';
 import type { ProducerIdentity } from '../../types/ProducerIdentity';
+
+// Keep aligned with MessageWindow.MAX_PAYLOAD_UNITS; the DB bounds bytes before sending a first page.
+const MESSAGE_PAGE_MAX_PAYLOAD_UNITS = 2_000_000;
 
 export interface Queryable {
   query(text: string, params?: any[]): Promise<{ rows: any[]; rowCount?: number | null }>;
@@ -34,6 +39,66 @@ export interface ChatThreadState {
     [key: string]: any;
   };
   [key: string]: any;
+}
+
+export interface ChatThreadStatePage {
+  state: ChatThreadState | null;
+  hasMore: boolean;
+  /** Opaque ordering cursor over (position, seq) or (created_at, id). */
+  cursor: string | null;
+  approxBytes: number;
+}
+
+/** A renderer write carries only changed messages beside the thread metadata. */
+export interface ChatThreadDelta {
+  state: ChatThreadState;
+  messages: readonly any[];
+  /** Explicitly deleted renderer message ids; omitted ids are never deletions. */
+  removedMessageIds?: readonly string[];
+  /** Approximate IPC payload bytes for redacted diagnostics only; never persisted. */
+  approxBytes?: number;
+}
+
+interface MessagePageCursorValue {
+  version: 1;
+  kind: 'local' | 'remote';
+  position?: number | null;
+  seq?: string;
+  createdAt?: string;
+  id?: string;
+}
+
+/** Serializes the keyset, not a message id, so producer-collapsed rows remain pageable. */
+export class ConversationMessagePageCursor {
+  static normalizePosition(value: unknown): number | null {
+    if (value === null || value === undefined) return null;
+    const numeric = Number(value);
+    return Number.isInteger(numeric) ? numeric : null;
+  }
+
+  static encode(value: MessagePageCursorValue): string {
+    return Buffer.from(JSON.stringify(value), 'utf8').toString('base64url');
+  }
+
+  static decode(value: unknown): MessagePageCursorValue | null {
+    if (typeof value !== 'string' || value.length > 512) return null;
+    try {
+      const decoded = JSON.parse(Buffer.from(value, 'base64url').toString('utf8')) as Partial<MessagePageCursorValue>;
+      if (decoded.version !== 1 || (decoded.kind !== 'local' && decoded.kind !== 'remote')) return null;
+      if (
+        decoded.kind === 'local'
+        && (decoded.position === null || Number.isInteger(decoded.position))
+        && typeof decoded.seq === 'string'
+        && /^\d+$/.test(decoded.seq)
+      ) {
+        return decoded as MessagePageCursorValue;
+      }
+      if (decoded.kind === 'remote' && typeof decoded.createdAt === 'string' && Number.isFinite(Date.parse(decoded.createdAt)) && typeof decoded.id === 'string') {
+        return decoded as MessagePageCursorValue;
+      }
+      return null;
+    } catch { return null; }
+  }
 }
 
 /** Optional renderer identity fields; kept local so storage does not depend on the renderer Message type. */
@@ -113,6 +178,37 @@ function contentText(m: any): string {
   return '';
 }
 
+/** Converts stored DB timestamp columns (Date, ISO string, or rounded epoch ms) into a valid positive epoch ms fallback. */
+class ConversationMessageRowTimestampParser {
+  constructor(private readonly timestamps: MessageTimestampPolicy = new MessageTimestampPolicy()) {}
+
+  toEpochMs(value: unknown): number | undefined {
+    if (value === null || value === undefined) return undefined;
+    if (typeof value === 'number') {
+      const rounded = Math.round(value);
+      return this.timestamps.isValidTimestamp(rounded) ? rounded : undefined;
+    }
+    if (typeof value === 'bigint') {
+      const numeric = Number(value);
+      return this.timestamps.isValidTimestamp(numeric) ? numeric : undefined;
+    }
+    if (value instanceof Date) {
+      const ms = value.getTime();
+      return this.timestamps.isValidTimestamp(ms) ? ms : undefined;
+    }
+    if (typeof value === 'string') {
+      const numeric = Number(value);
+      if (Number.isFinite(numeric)) {
+        const rounded = Math.round(numeric);
+        return this.timestamps.isValidTimestamp(rounded) ? rounded : undefined;
+      }
+      const parsed = Date.parse(value);
+      return this.timestamps.isValidTimestamp(parsed) ? parsed : undefined;
+    }
+    return undefined;
+  }
+}
+
 /**
  * Pure mapper: thread state → conversation_messages rows. Row ids are
  * `${threadId}:${message.id}` (graph messages without an id use `i${index}`);
@@ -121,6 +217,7 @@ function contentText(m: any): string {
  */
 export function threadStateToRows(threadId: string, state: ChatThreadState | null | undefined): ConversationMessageRow[] {
   const messages = Array.isArray(state?.thread?.messages) ? state.thread.messages : [];
+  const timestamps = new MessageTimestampPolicy();
   const seen = new Set<string>();
   const rows: ConversationMessageRow[] = [];
 
@@ -189,7 +286,7 @@ export function threadStateToRows(threadId: string, state: ChatThreadState | nul
       model:        str(m.model),
       status:       str(m.status),
       meta,
-      created_ms:   typeof m.createdAt === 'number' && Number.isFinite(m.createdAt) ? m.createdAt : null,
+      created_ms:   timestamps.isValidTimestamp(m.createdAt) ? m.createdAt : null,
       payload:      m,
     });
   });
@@ -327,9 +424,93 @@ interface SupersededAttempt {
 
 interface StoredProducerMessage {
   id: string;
-  position: number;
+  position: number | null;
   producer_id: string | null;
   meta: Record<string, unknown>;
+  deleted_at: unknown;
+}
+
+interface UpsertedMessageRow {
+  id: string;
+  inserted: boolean;
+  created_at?: Date | string | null;
+}
+
+/**
+ * Exact "became live in this conversation" counter for one delta write. Rows
+ * already live here are updates; inserts (xmax = 0), revived rows and rows
+ * moved in from another conversation are new to this header's count.
+ *
+ * A live payload-NULL row here may or may not already be in message_count
+ * (legacy writers recounted, raw repairs did not), so repairing one makes the
+ * delta unknowable and the header is recounted exactly instead.
+ */
+class ConversationMessageLiveness {
+  newlyLive = 0;
+  newestAt: Date | undefined = undefined;
+  readonly movedFrom = new Set<string>();
+  /** True when a live payload-NULL row here was repaired, so only an exact recount is safe. */
+  requiresExactCount = false;
+
+  private constructor(
+    private readonly headerId: string,
+    private readonly before: ReadonlyMap<string, { conversation_id: string; live: boolean; repair: boolean }>,
+  ) {}
+
+  static async capture(db: Queryable, headerId: string, rows: readonly { id: string; producer_id: string | null }[]): Promise<ConversationMessageLiveness> {
+    const ids = [...new Set(rows.map(row => row.id))];
+    const producerIds = [...new Set(rows.flatMap(row => row.producer_id ? [row.producer_id] : []))];
+    if (!ids.length && !producerIds.length) return new ConversationMessageLiveness(headerId, new Map());
+    const prior = await db.query(`
+      SELECT id, conversation_id, (deleted_at IS NULL) AS live, (payload IS NULL) AS repair FROM conversation_messages
+      WHERE id = ANY($1::text[]) OR (conversation_id = $2 AND producer_id = ANY($3::text[]))
+    `, [ids, headerId, producerIds]) as { rows: Array<{ id: string; conversation_id: string; live: boolean; repair: boolean }> };
+    return new ConversationMessageLiveness(headerId, new Map((prior?.rows ?? []).map(row => [String(row.id), row])));
+  }
+
+  private recordNewestAt(raw: Date | string | null | undefined): void {
+    if (raw === null || raw === undefined) return;
+    const at = raw instanceof Date ? raw : new Date(raw);
+    if (!Number.isFinite(at.getTime())) return;
+    if (!this.newestAt || at > this.newestAt) this.newestAt = at;
+  }
+
+  record(rows: readonly UpsertedMessageRow[] | undefined): void {
+    for (const row of rows ?? []) {
+      if (row.inserted === true) {
+        this.newlyLive++;
+        this.recordNewestAt(row.created_at);
+        continue;
+      }
+      const before = this.before.get(String(row.id));
+      if (before?.conversation_id === this.headerId && before.live && before.repair === true) this.requiresExactCount = true;
+      if (!before || (before.conversation_id === this.headerId && before.live)) continue;
+      this.newlyLive++;
+      this.recordNewestAt(row.created_at);
+      if (before.conversation_id !== this.headerId && before.live) this.movedFrom.add(before.conversation_id);
+    }
+  }
+}
+
+/** Refresh header counters from the delta instead of recounting a full transcript on every save. */
+class ConversationThreadDeltaHeaderRefresher {
+  constructor(private readonly db: Queryable) {}
+
+  async refresh(headerId: string, inserted: number, deleted: number, newestAt?: Date): Promise<void> {
+    await this.db.query(`
+      UPDATE conversation_history h
+      SET message_count = GREATEST(0, COALESCE(h.message_count, 0) + $2::int - $3::int),
+          last_message_preview = COALESCE((
+            SELECT LEFT(content, 200) FROM conversation_messages
+            WHERE conversation_id = $1 AND deleted_at IS NULL AND role IN ('user', 'assistant')
+              AND content IS NOT NULL AND content <> ''
+            ORDER BY position DESC NULLS LAST, seq DESC LIMIT 1
+          ), h.last_message_preview),
+          last_active_at = CASE WHEN $4::timestamptz IS NULL THEN h.last_active_at
+                                ELSE GREATEST(COALESCE(h.last_active_at, 'epoch'::timestamptz), $4::timestamptz) END
+      WHERE h.id = $1
+    `, [headerId, inserted, deleted, newestAt ?? null]);
+  }
 }
 
 /** Collapses replayed attempts onto one producer row before the SQL upsert. */
@@ -374,7 +555,8 @@ class ConversationMessageProducerReconciler {
       const existing = row.producer_id
         ? this.byProducerId.get(row.producer_id) ?? this.byId.get(row.id)
         : this.byId.get(row.id);
-      if (existing) row.position = Number(existing.position);
+      const existingPosition = existing ? ConversationMessagePageCursor.normalizePosition(existing.position) : null;
+      if (existingPosition !== null) row.position = existingPosition;
       else row.position = nextPosition++;
     }
     return reconciled;
@@ -415,7 +597,10 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
     SELECT id, position, producer_id, meta FROM conversation_messages
     WHERE conversation_id = $1 AND payload IS NOT NULL
   `, [headerId]) as { rows: StoredProducerMessage[] } : { rows: [] as StoredProducerMessage[] };
-  const nextPosition = storedRows.rows.reduce((max, row) => Math.max(max, Number(row.position) || 0), -1) + 1;
+  const nextPosition = storedRows.rows.reduce((max, row) => {
+    const pos = ConversationMessagePageCursor.normalizePosition(row.position);
+    return pos === null ? max : Math.max(max, pos);
+  }, -1) + 1;
   const producerReconciler = new ConversationMessageProducerReconciler(storedRows.rows);
   const rows = producerReconciler.reconcile(inputRows, nextPosition);
   if (remote && Array.isArray(remote.removedFromCache)) {
@@ -431,6 +616,24 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
   // The renderer intentionally saves only a bounded window. Preserve the
   // durable transcript: existing rows keep their sequence position and new
   // ids are appended after the current tail instead of replacing old rows.
+  const timestampGuard = new ConversationMessageTimestampGuard();
+  const conflictGuardRefs = {
+    existingCreatedAt: 'conversation_messages.created_at',
+    existingPayload:   'conversation_messages.payload',
+    incomingCreatedAt: 'EXCLUDED.created_at',
+    incomingPayload:   'EXCLUDED.payload',
+    remoteFlag:        '$3',
+  };
+  const guardedCreatedAtSql = timestampGuard.createdAtSql(conflictGuardRefs);
+  const guardedPayloadSql = timestampGuard.payloadSql(conflictGuardRefs);
+  const guardedStatusSql = timestampGuard.statusSql({
+    existingPayload: 'conversation_messages.payload',
+    incomingPayload: 'EXCLUDED.payload',
+    existingStatus:  'conversation_messages.status',
+    incomingStatus:  'EXCLUDED.status',
+  });
+  const clampCreatedAtEarlierSql = timestampGuard.shouldClampCreatedAtEarlierSql(conflictGuardRefs);
+
   const producerRows = rows.filter(row => row.producer_id !== null);
   const idRows = rows.filter(row => row.producer_id === null);
   if (producerRows.length > 0) {
@@ -472,15 +675,15 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
         tool_name       = EXCLUDED.tool_name,
         tool_result     = EXCLUDED.tool_result,
         model           = EXCLUDED.model,
-        status          = EXCLUDED.status,
+        status          = ${ guardedStatusSql },
         kind            = EXCLUDED.kind,
         turn_id         = EXCLUDED.turn_id,
-        position        = EXCLUDED.position,
+        position        = COALESCE(conversation_messages.position, EXCLUDED.position),
         meta            = CASE WHEN conversation_messages.meta ? 'supersededAttempts'
                                THEN EXCLUDED.meta || jsonb_build_object('supersededAttempts', conversation_messages.meta->'supersededAttempts')
                                ELSE EXCLUDED.meta END,
-        created_at      = CASE WHEN $3 THEN EXCLUDED.created_at ELSE conversation_messages.created_at END,
-        payload         = EXCLUDED.payload,
+        created_at      = ${ guardedCreatedAtSql },
+        payload         = ${ guardedPayloadSql },
         deleted_at      = NULL,
         updated_at      = now()
       WHERE CASE
@@ -492,9 +695,11 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
                     >= CASE conversation_messages.meta->>'disposition' WHEN 'final' THEN 2 WHEN 'interim' THEN 1 ELSE 0 END)
               ELSE TRUE
             END
-        AND (conversation_messages.payload IS DISTINCT FROM EXCLUDED.payload
+        AND (conversation_messages.payload IS DISTINCT FROM ${ guardedPayloadSql }
           OR conversation_messages.meta IS DISTINCT FROM EXCLUDED.meta
-          OR conversation_messages.position IS DISTINCT FROM EXCLUDED.position
+          OR (conversation_messages.position IS NULL AND EXCLUDED.position IS NOT NULL)
+          OR ($3 AND conversation_messages.created_at IS DISTINCT FROM EXCLUDED.created_at)
+          OR (NOT $3 AND ${ clampCreatedAtEarlierSql })
           OR conversation_messages.deleted_at IS NOT NULL)
     `, [JSON.stringify(producerRows), headerId, Boolean(remote)]);
   }
@@ -549,19 +754,21 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
         tool_name       = EXCLUDED.tool_name,
         tool_result     = EXCLUDED.tool_result,
         model           = EXCLUDED.model,
-        status          = EXCLUDED.status,
+        status          = ${ guardedStatusSql },
         kind            = EXCLUDED.kind,
         turn_id         = EXCLUDED.turn_id,
-        position        = EXCLUDED.position,
+        position        = COALESCE(conversation_messages.position, EXCLUDED.position),
         meta            = EXCLUDED.meta,
-        created_at      = CASE WHEN $3 THEN EXCLUDED.created_at ELSE conversation_messages.created_at END,
-        payload         = EXCLUDED.payload,
+        created_at      = ${ guardedCreatedAtSql },
+        payload         = ${ guardedPayloadSql },
         deleted_at      = NULL,
         updated_at      = now()
-      WHERE conversation_messages.payload IS DISTINCT FROM EXCLUDED.payload
+      WHERE conversation_messages.payload IS DISTINCT FROM ${ guardedPayloadSql }
          OR conversation_messages.meta IS DISTINCT FROM EXCLUDED.meta
-         OR conversation_messages.position IS DISTINCT FROM EXCLUDED.position
+         OR (conversation_messages.position IS NULL AND EXCLUDED.position IS NOT NULL)
          OR conversation_messages.conversation_id IS DISTINCT FROM EXCLUDED.conversation_id
+         OR ($3 AND conversation_messages.created_at IS DISTINCT FROM EXCLUDED.created_at)
+         OR (NOT $3 AND ${ clampCreatedAtEarlierSql })
          OR conversation_messages.deleted_at IS NOT NULL
     `, [JSON.stringify(idRows), headerId, Boolean(remote)]);
   }
@@ -606,6 +813,235 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
   return headerId;
 }
 
+/** Owns transactional delta writes against one injected queryable. */
+export class ConversationThreadDeltaWriter {
+  constructor(private readonly db: Queryable) {}
+
+  /** Persist explicit message changes without treating the renderer's loaded page as a complete snapshot. */
+  async save(threadId: string, delta: ChatThreadDelta): Promise<string> {
+    const db = this.db;
+    if (!threadId) throw new Error('saveThreadDelta: threadId is required');
+    const state = delta.state;
+    if (!state?.thread || state.thread.id !== threadId) throw new Error('saveThreadDelta: thread metadata must match threadId');
+    await lockThread(db, threadId);
+    const remote = state.thread.remote;
+    const title = typeof state.thread.title === 'string' ? state.thread.title : null;
+    const headerId = await resolveOrCreateHeader(db, threadId, title);
+    if (headerId !== threadId) await adoptThreadMessagesWith(db, headerId, threadId);
+
+    const deltaState = { ...state, thread: { ...state.thread, messages: [...delta.messages] } };
+    const inputRows = threadStateToRows(threadId, deltaState).filter(row => !remote || row.kind !== 'streaming');
+    const ids = inputRows.map(row => row.id);
+    const producerIds = [...new Set(inputRows.flatMap(row => row.producer_id ? [row.producer_id] : []))];
+    const removalIds = new Set<string>();
+    for (const rawId of delta.removedMessageIds ?? []) {
+      if (typeof rawId === 'string' && /^[A-Za-z0-9_.:-]{1,200}$/.test(rawId)) {
+        removalIds.add(rawId.startsWith(`${ threadId }:`) ? rawId : `${ threadId }:${ rawId }`);
+      }
+    }
+    if (remote && Array.isArray(remote.removedFromCache)) {
+      for (const id of remote.removedFromCache) {
+        if (typeof id === 'string' && /^[A-Za-z0-9_.:-]{1,200}$/.test(id)) removalIds.add(`${ threadId }:${ id }`);
+      }
+    }
+    const lookupIds = [...new Set([...ids, ...removalIds])];
+    const storedRows = lookupIds.length > 0 || producerIds.length > 0 ? await db.query(`
+      SELECT id, position, producer_id, meta, deleted_at FROM conversation_messages
+      WHERE conversation_id = $1 AND payload IS NOT NULL
+        AND (id = ANY($2::text[]) OR producer_id = ANY($3::text[]))
+    `, [headerId, lookupIds, producerIds]) as { rows: StoredProducerMessage[] } : { rows: [] as StoredProducerMessage[] };
+    const tail = inputRows.length > 0 ? await db.query(`
+      SELECT COALESCE(MAX(position), -1)::int AS position FROM conversation_messages
+      WHERE conversation_id = $1 AND payload IS NOT NULL AND deleted_at IS NULL
+    `, [headerId]) : { rows: [] as any[] };
+    const nextPosition = tail.rows[0] ? Number(tail.rows[0].position) + 1 : 0;
+    const producerReconciler = new ConversationMessageProducerReconciler(storedRows.rows);
+    const rows = producerReconciler.reconcile(inputRows, nextPosition);
+
+    const retained = new Set(producerReconciler.retainedIds(rows));
+    const idsToDelete = [...removalIds].filter(id => !retained.has(id));
+    // Exact counts come from the rows the statements actually changed, not from
+    // the payload-scoped lookup above (which misses payload-NULL rows and rows
+    // another conversation owns), so message_count cannot drift.
+    const deleted = idsToDelete.length ? await db.query(
+      'UPDATE conversation_messages SET deleted_at = now(), updated_at = now() WHERE conversation_id = $1 AND payload IS NOT NULL AND deleted_at IS NULL AND id = ANY($2::text[]) RETURNING id',
+      [headerId, idsToDelete],
+    ) as { rows: unknown[] } : { rows: [] as unknown[] };
+    const deletedCount = deleted?.rows?.length ?? 0;
+    const liveness = await ConversationMessageLiveness.capture(db, headerId, rows);
+    const timestampGuard = new ConversationMessageTimestampGuard();
+    const conflictGuardRefs = {
+      existingCreatedAt: 'conversation_messages.created_at',
+      existingPayload:   'conversation_messages.payload',
+      incomingCreatedAt: 'EXCLUDED.created_at',
+      incomingPayload:   'EXCLUDED.payload',
+      remoteFlag:        '$3',
+    };
+    const guardedCreatedAtSql = timestampGuard.createdAtSql(conflictGuardRefs);
+    const guardedPayloadSql = timestampGuard.payloadSql(conflictGuardRefs);
+    const guardedStatusSql = timestampGuard.statusSql({
+      existingPayload: 'conversation_messages.payload',
+      incomingPayload: 'EXCLUDED.payload',
+      existingStatus:  'conversation_messages.status',
+      incomingStatus:  'EXCLUDED.status',
+    });
+    const clampCreatedAtEarlierSql = timestampGuard.shouldClampCreatedAtEarlierSql(conflictGuardRefs);
+
+    const producerRows = rows.filter(row => row.producer_id !== null);
+    const idRows = rows.filter(row => row.producer_id === null);
+    if (producerRows.length > 0) {
+      await db.query(`
+        UPDATE conversation_messages existing SET producer_id = incoming.producer_id
+        FROM jsonb_to_recordset($1::jsonb) AS incoming(id text, producer_id text)
+        WHERE existing.conversation_id = $2 AND existing.id = incoming.id
+          AND incoming.producer_id IS NOT NULL
+          AND existing.producer_id IS DISTINCT FROM incoming.producer_id
+          AND NOT EXISTS (
+            SELECT 1 FROM conversation_messages target
+            WHERE target.conversation_id = $2 AND target.producer_id = incoming.producer_id AND target.id <> existing.id
+          )
+      `, [JSON.stringify(producerRows.map(row => ({ id: row.id, producer_id: row.producer_id }))), headerId]);
+
+      const upserted = await db.query(`
+        INSERT INTO conversation_messages (
+          id, conversation_id, producer_id, role, content, tool_calls, tool_call_id, tool_name, tool_result,
+          model, status, kind, turn_id, position, meta, payload, created_at, updated_at
+        )
+        SELECT r.id, $2, r.producer_id, r.role, r.content, r.tool_calls, r.tool_call_id, r.tool_name, r.tool_result,
+               r.model, r.status, r.kind, r.turn_id, r.position, r.meta, r.payload,
+               CASE WHEN r.created_ms IS NOT NULL THEN to_timestamp(r.created_ms / 1000.0) ELSE now() END,
+               now()
+        FROM jsonb_to_recordset($1::jsonb) AS r(
+          id text, producer_id text, role text, content text, tool_calls jsonb, tool_call_id text, tool_name text,
+          tool_result jsonb, model text, status text, kind text, turn_id text, position integer,
+          meta jsonb, payload jsonb, created_ms double precision
+        )
+        ON CONFLICT (conversation_id, producer_id) WHERE producer_id IS NOT NULL DO UPDATE SET
+          role            = EXCLUDED.role,
+          content         = EXCLUDED.content,
+          tool_calls      = EXCLUDED.tool_calls,
+          tool_call_id    = EXCLUDED.tool_call_id,
+          tool_name       = EXCLUDED.tool_name,
+          tool_result     = EXCLUDED.tool_result,
+          model           = EXCLUDED.model,
+          status          = ${ guardedStatusSql },
+          kind            = EXCLUDED.kind,
+          turn_id         = EXCLUDED.turn_id,
+          position        = COALESCE(conversation_messages.position, EXCLUDED.position),
+          meta            = CASE WHEN conversation_messages.meta ? 'supersededAttempts'
+                                 THEN EXCLUDED.meta || jsonb_build_object('supersededAttempts', conversation_messages.meta->'supersededAttempts')
+                                 ELSE EXCLUDED.meta END,
+          created_at      = ${ guardedCreatedAtSql },
+          payload         = ${ guardedPayloadSql },
+          deleted_at      = NULL,
+          updated_at      = now()
+        WHERE CASE
+                WHEN (EXCLUDED.meta->>'attempt') ~ '^[0-9]+$'
+                 AND (conversation_messages.meta->>'attempt') ~ '^[0-9]+$'
+                THEN (EXCLUDED.meta->>'attempt')::bigint > (conversation_messages.meta->>'attempt')::bigint
+                  OR ((EXCLUDED.meta->>'attempt')::bigint = (conversation_messages.meta->>'attempt')::bigint
+                    AND CASE EXCLUDED.meta->>'disposition' WHEN 'final' THEN 2 WHEN 'interim' THEN 1 ELSE 0 END
+                      >= CASE conversation_messages.meta->>'disposition' WHEN 'final' THEN 2 WHEN 'interim' THEN 1 ELSE 0 END)
+                ELSE TRUE
+              END
+          AND (conversation_messages.payload IS DISTINCT FROM ${ guardedPayloadSql }
+            OR conversation_messages.meta IS DISTINCT FROM EXCLUDED.meta
+            OR (conversation_messages.position IS NULL AND EXCLUDED.position IS NOT NULL)
+            OR ($3 AND conversation_messages.created_at IS DISTINCT FROM EXCLUDED.created_at)
+            OR (NOT $3 AND ${ clampCreatedAtEarlierSql })
+            OR conversation_messages.deleted_at IS NOT NULL)
+        RETURNING id, (xmax = 0) AS inserted, created_at
+      `, [JSON.stringify(producerRows), headerId, Boolean(remote)]) as { rows: UpsertedMessageRow[] };
+      liveness.record(upserted?.rows);
+    }
+
+    if (idRows.length > 0) {
+      const upserted = await db.query(`
+        INSERT INTO conversation_messages (
+          id, conversation_id, role, content, tool_calls, tool_call_id, tool_name, tool_result,
+          model, status, kind, turn_id, position, meta, payload, created_at, updated_at
+        )
+        SELECT r.id, $2, r.role, r.content, r.tool_calls, r.tool_call_id, r.tool_name, r.tool_result,
+               r.model, r.status, r.kind, r.turn_id, r.position, r.meta, r.payload,
+               CASE WHEN r.created_ms IS NOT NULL THEN to_timestamp(r.created_ms / 1000.0) ELSE now() END,
+               now()
+        FROM jsonb_to_recordset($1::jsonb) AS r(
+          id text, role text, content text, tool_calls jsonb, tool_call_id text, tool_name text,
+          tool_result jsonb, model text, status text, kind text, turn_id text, position integer,
+          meta jsonb, payload jsonb, created_ms double precision
+        )
+        ON CONFLICT (id) DO UPDATE SET
+          conversation_id = EXCLUDED.conversation_id,
+          role            = EXCLUDED.role,
+          content         = EXCLUDED.content,
+          tool_calls      = EXCLUDED.tool_calls,
+          tool_call_id    = EXCLUDED.tool_call_id,
+          tool_name       = EXCLUDED.tool_name,
+          tool_result     = EXCLUDED.tool_result,
+          model           = EXCLUDED.model,
+          status          = ${ guardedStatusSql },
+          kind            = EXCLUDED.kind,
+          turn_id         = EXCLUDED.turn_id,
+          position        = COALESCE(conversation_messages.position, EXCLUDED.position),
+          meta            = EXCLUDED.meta,
+          created_at      = ${ guardedCreatedAtSql },
+          payload         = ${ guardedPayloadSql },
+          deleted_at      = NULL,
+          updated_at      = now()
+        WHERE conversation_messages.payload IS DISTINCT FROM ${ guardedPayloadSql }
+           OR conversation_messages.meta IS DISTINCT FROM EXCLUDED.meta
+           OR (conversation_messages.position IS NULL AND EXCLUDED.position IS NOT NULL)
+           OR conversation_messages.conversation_id IS DISTINCT FROM EXCLUDED.conversation_id
+           OR ($3 AND conversation_messages.created_at IS DISTINCT FROM EXCLUDED.created_at)
+           OR (NOT $3 AND ${ clampCreatedAtEarlierSql })
+           OR conversation_messages.deleted_at IS NOT NULL
+        RETURNING id, (xmax = 0) AS inserted, created_at
+      `, [JSON.stringify(idRows), headerId, Boolean(remote)]) as { rows: UpsertedMessageRow[] };
+      liveness.record(upserted?.rows);
+    }
+
+    for (const [producerId, attempts] of producerReconciler.supersededAttempts) {
+      await db.query(`
+        UPDATE conversation_messages
+        SET meta = jsonb_set(
+              COALESCE(meta, '{}'::jsonb),
+              '{supersededAttempts}',
+              (SELECT COALESCE(jsonb_agg(DISTINCT attempt), '[]'::jsonb)
+               FROM jsonb_array_elements(
+                 (CASE WHEN jsonb_typeof(meta->'supersededAttempts') = 'array'
+                   THEN meta->'supersededAttempts' ELSE '[]'::jsonb END) || $3::jsonb
+               ) AS attempts(attempt)),
+              TRUE
+            ),
+            updated_at = now()
+        WHERE conversation_id = $1 AND producer_id = $2
+      `, [headerId, producerId, JSON.stringify(attempts)]);
+    }
+
+    const stored = stripMessages(await new StoredThreadSettings(db).resolve(headerId, state));
+    if (remote) {
+      const { removedFromCache: _removed, ...binding } = remote;
+      stored.thread = { ...stored.thread, remote: binding };
+    }
+    await db.query(`
+      UPDATE conversation_history
+      SET thread_state = $2::jsonb,
+          title = CASE WHEN source = 'thread-placeholder' THEN COALESCE($3, title) ELSE title END
+      WHERE id = $1
+    `, [headerId, JSON.stringify(stored), typeof stored.thread.title === 'string' ? stored.thread.title : null]);
+    await new ConversationThreadDeltaHeaderRefresher(db).refresh(headerId, liveness.newlyLive, deletedCount, liveness.newestAt);
+    if (liveness.requiresExactCount) await refreshHeader(db, headerId);
+    // A row moved here by ON CONFLICT (id) left its old conversation's count stale.
+    for (const sourceId of liveness.movedFrom) await refreshHeader(db, sourceId);
+    return headerId;
+  }
+}
+
+/** Compatibility entry point for injected-queryable callers and specs. */
+export function saveThreadDeltaWith(db: Queryable, threadId: string, delta: ChatThreadDelta): Promise<string> {
+  return new ConversationThreadDeltaWriter(db).save(threadId, delta);
+}
+
 /** Append or update UI messages without touching thread settings or creating a header. */
 export async function appendThreadMessagesWith(
   db: Queryable,
@@ -625,6 +1061,23 @@ export async function appendThreadMessagesWith(
     await lockThread(db, header.id);
   }
 
+  const timestampGuard = new ConversationMessageTimestampGuard();
+  const appendGuardRefs = {
+    existingCreatedAt: 'conversation_messages.created_at',
+    existingPayload:   'conversation_messages.payload',
+    incomingCreatedAt: 'conversation_messages.created_at',
+    incomingPayload:   '$15::jsonb',
+  };
+  const guardedCreatedAtSql = timestampGuard.createdAtSql(appendGuardRefs);
+  const guardedPayloadSql = timestampGuard.payloadSql(appendGuardRefs);
+  const guardedStatusSql = timestampGuard.statusSql({
+    existingPayload: 'conversation_messages.payload',
+    incomingPayload: '$15::jsonb',
+    existingStatus:  'conversation_messages.status',
+    incomingStatus:  '$11::text',
+  });
+  const clampCreatedAtEarlierSql = timestampGuard.shouldClampCreatedAtEarlierSql(appendGuardRefs);
+
   for (const header of headers) {
     const rows = threadStateToRows(header.localThreadId, { thread: { id: header.localThreadId, messages: [...messages] } });
     let changed = false;
@@ -637,28 +1090,64 @@ export async function appendThreadMessagesWith(
           WHEN $3::text IS NOT NULL AND producer_id = $3 THEN 0
           WHEN id = $2 THEN 1
           ELSE 2
-        END, position
+        END, position NULLS LAST, seq
         LIMIT 1
       `, [header.id, row.id, row.producer_id]);
-      const prior = existing.rows[0];
+      let prior = existing.rows[0];
+      let effectivePayload = row.payload;
+      if (!prior) {
+        let decisionLookup: { payloadKey: 'approvalId' | 'questionId'; decisionId: string } | null = null;
+        switch (row.kind) {
+          case 'tool_approval': {
+            const approvalId = str(row.payload?.approvalId);
+            if (approvalId) decisionLookup = { payloadKey: 'approvalId', decisionId: approvalId };
+            break;
+          }
+          case 'tool_question': {
+            const questionId = str(row.payload?.questionId);
+            if (questionId) decisionLookup = { payloadKey: 'questionId', decisionId: questionId };
+            break;
+          }
+        }
+        if (decisionLookup) {
+          const legacyMatch = await db.query(`
+            SELECT id, position, payload->>'id' AS payload_id FROM conversation_messages
+            WHERE conversation_id = $1
+              AND deleted_at IS NULL
+              AND kind = $2
+              AND payload->>'${ decisionLookup.payloadKey }' = $3
+            ORDER BY position ASC NULLS LAST, seq ASC
+            LIMIT 1
+          `, [header.id, row.kind, decisionLookup.decisionId]);
+          prior = legacyMatch.rows[0];
+          const existingPayloadId = str(prior?.payload_id);
+          if (prior && existingPayloadId && effectivePayload && typeof effectivePayload === 'object') {
+            effectivePayload = { ...effectivePayload, id: existingPayloadId };
+          }
+        }
+      }
       if (prior) {
         const update = await db.query(`
           UPDATE conversation_messages SET
             producer_id = COALESCE(producer_id, $3),
             role = $4, content = $5, tool_calls = $6::jsonb, tool_call_id = $7,
-            tool_name = $8, tool_result = $9::jsonb, model = $10, status = $11,
-            kind = $12, turn_id = $13, meta = $14::jsonb, payload = $15::jsonb,
+            tool_name = $8, tool_result = $9::jsonb, model = $10, status = ${ guardedStatusSql },
+            kind = $12, turn_id = $13, meta = $14::jsonb,
+            created_at = ${ guardedCreatedAtSql },
+            payload = ${ guardedPayloadSql },
             deleted_at = NULL, updated_at = now()
           WHERE conversation_id = $1 AND id = $2
             AND (producer_id IS DISTINCT FROM $3 OR role IS DISTINCT FROM $4 OR content IS DISTINCT FROM $5
               OR tool_calls IS DISTINCT FROM $6::jsonb OR tool_call_id IS DISTINCT FROM $7
               OR tool_name IS DISTINCT FROM $8 OR tool_result IS DISTINCT FROM $9::jsonb
-              OR model IS DISTINCT FROM $10 OR status IS DISTINCT FROM $11 OR kind IS DISTINCT FROM $12
-              OR turn_id IS DISTINCT FROM $13 OR meta IS DISTINCT FROM $14::jsonb OR payload IS DISTINCT FROM $15::jsonb
+              OR model IS DISTINCT FROM $10 OR status IS DISTINCT FROM ${ guardedStatusSql } OR kind IS DISTINCT FROM $12
+              OR turn_id IS DISTINCT FROM $13 OR meta IS DISTINCT FROM $14::jsonb
+              OR payload IS DISTINCT FROM ${ guardedPayloadSql }
+              OR ${ clampCreatedAtEarlierSql }
               OR deleted_at IS NOT NULL)
         `, [header.id, prior.id, row.producer_id, row.role, row.content, row.tool_calls === null ? null : JSON.stringify(row.tool_calls),
           row.tool_call_id, row.tool_name, row.tool_result === null ? null : JSON.stringify(row.tool_result), row.model,
-          row.status, row.kind, row.turn_id, JSON.stringify(row.meta), JSON.stringify(row.payload)]);
+          row.status, row.kind, row.turn_id, JSON.stringify(row.meta), JSON.stringify(effectivePayload)]);
         changed ||= (update.rowCount ?? 0) > 0;
         continue;
       }
@@ -669,16 +1158,16 @@ export async function appendThreadMessagesWith(
       const positionResult = await db.query(`
         SELECT COALESCE(
           (SELECT position FROM conversation_messages
-            WHERE conversation_id = $1 AND deleted_at IS NULL AND created_at > $2
-            ORDER BY position ASC, seq ASC LIMIT 1),
+            WHERE conversation_id = $1 AND deleted_at IS NULL AND position IS NOT NULL AND created_at > $2
+            ORDER BY position ASC NULLS LAST, seq ASC LIMIT 1),
           (SELECT COALESCE(MAX(position) + 1, 0) FROM conversation_messages
-            WHERE conversation_id = $1 AND deleted_at IS NULL)
+            WHERE conversation_id = $1 AND deleted_at IS NULL AND position IS NOT NULL)
         )::int AS position
       `, [header.id, createdAt]);
       const position = Number(positionResult.rows[0]?.position ?? 0);
       await db.query(`
         UPDATE conversation_messages SET position = position + 1, updated_at = now()
-        WHERE conversation_id = $1 AND deleted_at IS NULL AND position >= $2
+        WHERE conversation_id = $1 AND deleted_at IS NULL AND position IS NOT NULL AND position >= $2
       `, [header.id, position]);
       await db.query(`
         INSERT INTO conversation_messages (
@@ -709,6 +1198,285 @@ export async function loadThreadStateWith(
   return readThreadStateWith(db, idOrThreadId, chips);
 }
 
+/** Fast bounded tail read for Remote PWA sync: loads at most maxConv conversation rows + maxTrace trace rows in order. */
+export async function loadRecentThreadMessagesWith(
+  db: Queryable,
+  idOrThreadId: string,
+  maxConv = 400,
+  maxTrace = 150,
+  chips: ChatPaneReferenceHydrator = new ChatPaneReferenceHydrator(),
+): Promise<any[] | null> {
+  if (!idOrThreadId) return null;
+  const headerId = await resolveHeaderId(db, idOrThreadId);
+  if (!headerId) return null;
+  const meta = await db.query(`
+    SELECT (thread_state->'thread'->'remote'->>'threadId') IS NOT NULL AS is_remote
+    FROM conversation_history
+    WHERE id = $1
+  `, [headerId]);
+  const isRemote = meta.rows[0]?.is_remote === true;
+  const convPred = `(
+    m.kind IN ('user', 'sulla', 'streaming', 'html', 'proactive', 'assistant', 'error', 'notice')
+    OR (m.kind IS NULL AND m.role IN ('user', 'assistant'))
+  )`;
+  const descOrder = isRemote ? 'm.created_at DESC, m.id DESC' : 'm.position DESC NULLS LAST, m.seq DESC';
+  const ascOrder = isRemote ? 'created_at ASC, id ASC' : 'position ASC NULLS LAST, seq ASC';
+  const r = await db.query(`
+    WITH conv_rows AS (
+      SELECT m.id, m.position, m.seq, m.created_at, m.payload
+      FROM conversation_messages m
+      WHERE m.conversation_id = $1 AND m.deleted_at IS NULL AND m.payload IS NOT NULL AND ${ convPred }
+      ORDER BY ${ descOrder }
+      LIMIT $2
+    ),
+    trace_rows AS (
+      SELECT m.id, m.position, m.seq, m.created_at, m.payload
+      FROM conversation_messages m
+      WHERE m.conversation_id = $1 AND m.deleted_at IS NULL AND m.payload IS NOT NULL AND NOT ${ convPred }
+      ORDER BY ${ descOrder }
+      LIMIT $3
+    ),
+    combined AS (
+      SELECT * FROM conv_rows
+      UNION ALL
+      SELECT * FROM trace_rows
+    )
+    SELECT payload, ROUND((EXTRACT(EPOCH FROM created_at) * 1000)::numeric)::bigint AS created_at_ms FROM combined ORDER BY ${ ascOrder }
+  `, [headerId, Math.max(1, Math.floor(maxConv)), Math.max(0, Math.floor(maxTrace))]);
+  const parser = new ConversationMessageRowTimestampParser();
+  const rows = r.rows;
+  return chips.messages(
+    rows.map(row => row.payload),
+    (_message, index) => parser.toEpochMs(rows[index]?.created_at_ms ?? rows[index]?.created_at),
+  );
+}
+
+/** Reads ordered message pages with one index-aligned query per thread kind. */
+export class ConversationMessagePageReader {
+  constructor(private readonly db: Queryable) {}
+
+  async loadNewest(
+    idOrThreadId: string,
+    limit = 100,
+    chips: ChatPaneReferenceHydrator = new ChatPaneReferenceHydrator(),
+  ): Promise<ChatThreadStatePage> {
+    const db = this.db;
+    if (!idOrThreadId) return { state: null, hasMore: false, cursor: null, approxBytes: 0 };
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(limit) || 100));
+    const headerResult = await db.query(`
+      SELECT h.id, h.thread_id, h.title, h.thread_state
+      FROM conversation_history h
+      WHERE h.id = $1 OR h.thread_id = $1
+      ORDER BY (h.type = 'chat') DESC,
+               (h.source IS DISTINCT FROM 'thread-placeholder') DESC,
+               h.last_active_at DESC NULLS LAST
+      LIMIT 1
+    `, [idOrThreadId]);
+    const header = headerResult.rows[0];
+    if (!header) return { state: null, hasMore: false, cursor: null, approxBytes: 0 };
+    const remoteThreadId = header.thread_state?.thread?.remote?.threadId;
+    const isRemote = typeof remoteThreadId === 'string' && remoteThreadId.length > 0;
+    const candidates = isRemote
+      ? await db.query(`
+          SELECT m.id, m.position, m.seq::text AS seq, m.created_at,
+                 ROUND((EXTRACT(EPOCH FROM m.created_at) * 1000)::numeric)::bigint AS created_at_ms,
+                 to_char(m.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at,
+                 m.payload, octet_length(m.payload::text)::bigint AS payload_bytes
+          FROM conversation_messages m
+          WHERE m.conversation_id = $1 AND m.deleted_at IS NULL AND m.payload IS NOT NULL
+          ORDER BY m.created_at DESC, m.id DESC
+          LIMIT $2
+        `, [header.id, safeLimit + 1])
+      : await db.query(`
+          SELECT m.id, m.position, m.seq::text AS seq, m.created_at,
+                 ROUND((EXTRACT(EPOCH FROM m.created_at) * 1000)::numeric)::bigint AS created_at_ms,
+                 m.payload, octet_length(m.payload::text)::bigint AS payload_bytes
+          FROM conversation_messages m
+          WHERE m.conversation_id = $1 AND m.deleted_at IS NULL AND m.payload IS NOT NULL
+          ORDER BY m.position DESC NULLS LAST, m.seq DESC
+          LIMIT $2
+        `, [header.id, safeLimit + 1]);
+
+    const pageRows: any[] = [];
+    let approxBytes = 0;
+    for (const row of candidates.rows.slice(0, safeLimit)) {
+      const bytes = Number(row.payload_bytes) || 0;
+      // A single message is indivisible; otherwise stop before exceeding the
+      // first-page transfer budget and let the cursor page the older rows.
+      if (pageRows.length > 0 && approxBytes + bytes > MESSAGE_PAGE_MAX_PAYLOAD_UNITS) break;
+      pageRows.push(row);
+      approxBytes += bytes;
+    }
+    const oldest = pageRows.at(-1);
+    const oldestPosition = oldest ? ConversationMessagePageCursor.normalizePosition(oldest.position) : null;
+    let hasMore = candidates.rows.length > pageRows.length;
+    if (oldest && !hasMore) {
+      const older = isRemote
+        ? await db.query(`
+            SELECT EXISTS (
+              SELECT 1 FROM conversation_messages m
+              WHERE m.conversation_id = $1 AND m.deleted_at IS NULL AND m.payload IS NOT NULL
+                AND (m.created_at, m.id) < ($2::timestamptz, $3::text)
+            ) AS has_more
+          `, [header.id, oldest.cursor_created_at, String(oldest.id)])
+        : oldestPosition !== null
+          ? await db.query(`
+              SELECT EXISTS (
+                SELECT 1 FROM conversation_messages m
+                WHERE m.conversation_id = $1 AND m.deleted_at IS NULL AND m.payload IS NOT NULL
+                  AND (m.position IS NULL OR m.position < $2::integer OR (m.position = $2::integer AND m.seq < $3::bigint))
+              ) AS has_more
+            `, [header.id, oldestPosition, String(oldest.seq)])
+          : await db.query(`
+              SELECT EXISTS (
+                SELECT 1 FROM conversation_messages m
+                WHERE m.conversation_id = $1 AND m.deleted_at IS NULL AND m.payload IS NOT NULL
+                  AND (m.position IS NULL AND m.seq < $2::bigint)
+              ) AS has_more
+            `, [header.id, String(oldest.seq)]);
+      hasMore = older.rows[0]?.has_more === true;
+    }
+    const orderedRows = pageRows.reverse();
+    const parser = new ConversationMessageRowTimestampParser();
+    const messages = chips.messages(
+      orderedRows.map(row => row.payload),
+      (_message, index) => parser.toEpochMs(orderedRows[index]?.created_at_ms ?? orderedRows[index]?.created_at),
+    );
+    const base = header.thread_state && typeof header.thread_state === 'object' ? header.thread_state : null;
+    if (!base && messages.length === 0) return { state: null, hasMore: false, cursor: null, approxBytes };
+    const { partialHistory: _partialHistory, ...state }: ChatThreadState = base ?? {
+      thread: { id: header.thread_id || header.id, title: header.title ?? '', messages: [] },
+    };
+    const cursor = oldest
+      ? isRemote
+        ? ConversationMessagePageCursor.encode({
+          version: 1,
+          kind: 'remote',
+          createdAt: String(oldest.cursor_created_at),
+          id: String(oldest.id),
+        })
+        : ConversationMessagePageCursor.encode({
+          version: 1,
+          kind: 'local',
+          position: oldestPosition,
+          seq: String(oldest.seq),
+        })
+      : null;
+    return {
+      state: {
+        ...state,
+        ...(hasMore ? { partialHistory: true } : {}),
+        thread: { ...(state.thread ?? {} as any), messages },
+      } as ChatThreadState,
+      hasMore,
+      cursor,
+      approxBytes,
+    };
+  }
+
+  async loadBefore(
+    idOrThreadId: string,
+    cursor: string | undefined,
+    beforeMessageId: string | undefined,
+    limit = 50,
+    chips: ChatPaneReferenceHydrator = new ChatPaneReferenceHydrator(),
+  ): Promise<ChatMessagePage> {
+    const db = this.db;
+    const headerId = await resolveHeaderId(db, idOrThreadId);
+    if (!headerId || (!cursor && !beforeMessageId)) return { data: [], hasMore: false, cursor: null };
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit) || 50));
+    const header = await db.query(`
+      SELECT thread_state->'thread'->'remote'->>'threadId' AS remote_thread_id
+      FROM conversation_history WHERE id = $1 LIMIT 1
+    `, [headerId]);
+    const remoteThreadId = header.rows[0]?.remote_thread_id;
+    const isRemote = typeof remoteThreadId === 'string' && remoteThreadId.length > 0;
+    let key = ConversationMessagePageCursor.decode(cursor);
+    if ((!key || (key.kind === 'remote') !== isRemote) && beforeMessageId) {
+      const anchor = await db.query(`
+        SELECT m.id, m.position, m.seq::text AS seq,
+               to_char(m.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at
+        FROM conversation_messages m
+        WHERE m.conversation_id = $1 AND m.deleted_at IS NULL AND m.payload IS NOT NULL
+          AND (m.id = $2 OR m.id = $3 OR m.payload->>'id' = $2)
+        ORDER BY (m.id = $3) DESC, m.position ASC NULLS LAST, m.seq ASC
+        LIMIT 1
+      `, [headerId, beforeMessageId, `${idOrThreadId}:${beforeMessageId}`]);
+      const row = anchor.rows[0];
+      if (row) key = isRemote
+        ? { version: 1, kind: 'remote', createdAt: String(row.cursor_created_at), id: String(row.id) }
+        : { version: 1, kind: 'local', position: ConversationMessagePageCursor.normalizePosition(row.position), seq: String(row.seq) };
+    }
+    if (!key || (key.kind === 'remote') !== isRemote) return { data: [], hasMore: false, cursor: null };
+    const keyPosition = key.position ?? null;
+    const result = isRemote
+      ? await db.query(`
+          SELECT id, created_at,
+                 ROUND((EXTRACT(EPOCH FROM created_at) * 1000)::numeric)::bigint AS created_at_ms,
+                 to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at,
+                 payload
+          FROM conversation_messages
+          WHERE conversation_id = $1 AND deleted_at IS NULL AND payload IS NOT NULL
+            AND (created_at, id) < ($2::timestamptz, $3::text)
+          ORDER BY created_at DESC, id DESC
+          LIMIT $4
+        `, [headerId, key.createdAt ?? null, key.id ?? null, safeLimit + 1])
+      : keyPosition !== null
+        ? await db.query(`
+            SELECT m.id, m.position, m.seq::text AS seq, m.created_at,
+                   ROUND((EXTRACT(EPOCH FROM m.created_at) * 1000)::numeric)::bigint AS created_at_ms,
+                   m.payload
+            FROM conversation_messages m
+            WHERE m.conversation_id = $1 AND m.deleted_at IS NULL AND m.payload IS NOT NULL
+              AND (m.position IS NULL OR m.position < $2::integer OR (m.position = $2::integer AND m.seq < $3::bigint))
+            ORDER BY m.position DESC NULLS LAST, m.seq DESC
+            LIMIT $4
+          `, [headerId, keyPosition, key.seq ?? null, safeLimit + 1])
+        : await db.query(`
+            SELECT m.id, m.position, m.seq::text AS seq, m.created_at,
+                   ROUND((EXTRACT(EPOCH FROM m.created_at) * 1000)::numeric)::bigint AS created_at_ms,
+                   m.payload
+            FROM conversation_messages m
+            WHERE m.conversation_id = $1 AND m.deleted_at IS NULL AND m.payload IS NOT NULL
+              AND (m.position IS NULL AND m.seq < $2::bigint)
+            ORDER BY m.position DESC NULLS LAST, m.seq DESC
+            LIMIT $3
+          `, [headerId, key.seq ?? null, safeLimit + 1]);
+    const pageRows = result.rows.slice(0, safeLimit);
+    const oldest = pageRows.at(-1);
+    const nextCursor = oldest
+      ? isRemote
+        ? ConversationMessagePageCursor.encode({ version: 1, kind: 'remote', createdAt: String(oldest.cursor_created_at), id: String(oldest.id) })
+        : ConversationMessagePageCursor.encode({
+          version: 1,
+          kind: 'local',
+          position: ConversationMessagePageCursor.normalizePosition(oldest.position),
+          seq: String(oldest.seq),
+        })
+      : null;
+    const orderedRows = pageRows.reverse();
+    const parser = new ConversationMessageRowTimestampParser();
+    return {
+      data: chips.messages(
+        orderedRows.map(row => row.payload),
+        (_message, index) => parser.toEpochMs(orderedRows[index]?.created_at_ms ?? orderedRows[index]?.created_at),
+      ),
+      hasMore: result.rows.length > safeLimit,
+      cursor: nextCursor,
+    };
+  }
+}
+
+/** Load only the newest ordered page of messages while keeping thread metadata intact. */
+export function loadThreadStatePageWith(
+  db: Queryable,
+  idOrThreadId: string,
+  limit = 100,
+  chips: ChatPaneReferenceHydrator = new ChatPaneReferenceHydrator(),
+): Promise<ChatThreadStatePage> {
+  return new ConversationMessagePageReader(db).loadNewest(idOrThreadId, limit, chips);
+}
+
 /** `chips: null` reads the stored payloads exactly (commit receipts only; never for display). */
 async function readThreadStateWith(db: Queryable, idOrThreadId: string, chips: ChatPaneReferenceHydrator | null): Promise<ChatThreadState | null> {
   if (!idOrThreadId) return null;
@@ -716,21 +1484,32 @@ async function readThreadStateWith(db: Queryable, idOrThreadId: string, chips: C
   if (!headerId) return null;
   const r = await db.query(`
     SELECT h.id, h.thread_id, h.title, h.thread_state,
-           COALESCE((
-             SELECT jsonb_agg(m.payload ORDER BY
-               CASE WHEN h.thread_state->'thread'->'remote'->>'threadId' IS NOT NULL THEN m.created_at END,
-               CASE WHEN h.thread_state->'thread'->'remote'->>'threadId' IS NOT NULL THEN m.id END,
-               m.position, m.seq)
-             FROM conversation_messages m
-             WHERE m.conversation_id = h.id AND m.deleted_at IS NULL AND m.payload IS NOT NULL
-           ), '[]'::jsonb) AS messages
+           COALESCE(msgs.messages, '[]'::jsonb) AS messages,
+           COALESCE(msgs.message_created_at_ms, '[]'::jsonb) AS message_created_at_ms
     FROM conversation_history h
+    LEFT JOIN LATERAL (
+      SELECT
+        jsonb_agg(m.payload ORDER BY
+          CASE WHEN h.thread_state->'thread'->'remote'->>'threadId' IS NOT NULL THEN m.created_at END,
+          CASE WHEN h.thread_state->'thread'->'remote'->>'threadId' IS NOT NULL THEN m.id END,
+          m.position, m.seq) AS messages,
+        jsonb_agg(ROUND((EXTRACT(EPOCH FROM m.created_at) * 1000)::numeric)::bigint ORDER BY
+          CASE WHEN h.thread_state->'thread'->'remote'->>'threadId' IS NOT NULL THEN m.created_at END,
+          CASE WHEN h.thread_state->'thread'->'remote'->>'threadId' IS NOT NULL THEN m.id END,
+          m.position, m.seq) AS message_created_at_ms
+      FROM conversation_messages m
+      WHERE m.conversation_id = h.id AND m.deleted_at IS NULL AND m.payload IS NOT NULL
+    ) msgs ON TRUE
     WHERE h.id = $1
   `, [headerId]);
   const row = r.rows[0];
   if (!row) return null;
   const stored: any[] = Array.isArray(row.messages) ? row.messages : [];
-  const messages: any[] = chips ? chips.messages(stored) : stored;
+  const createdAtMsList: unknown[] = Array.isArray(row.message_created_at_ms) ? row.message_created_at_ms : [];
+  const parser = new ConversationMessageRowTimestampParser();
+  const messages: any[] = chips
+    ? chips.messages(stored, (_message, index) => parser.toEpochMs(createdAtMsList[index]))
+    : stored;
   const base = row.thread_state && typeof row.thread_state === 'object' ? row.thread_state : null;
   if (!base && messages.length === 0) return null;
   const { partialHistory: _partialHistory, ...state }: ChatThreadState = base ?? { thread: { id: row.thread_id || row.id, title: row.title ?? '', messages: [] } };
@@ -771,13 +1550,25 @@ export async function loadMessagesBeforeWith(
   limit = 50,
   chips: ChatPaneReferenceHydrator = new ChatPaneReferenceHydrator(),
 ): Promise<any[]> {
-  const headerId = await resolveHeaderId(db, idOrThreadId);
-  if (!headerId || !beforeMessageId) return [];
-  const safeLimit = Math.max(1, Math.min(200, Math.floor(limit) || 50));
-  const anchor = await db.query(`SELECT position FROM conversation_messages WHERE conversation_id = $1 AND id = $2 AND deleted_at IS NULL`, [headerId, `${idOrThreadId}:${beforeMessageId}`]);
-  if (!anchor.rows[0]) return [];
-  const result = await db.query(`SELECT payload FROM conversation_messages WHERE conversation_id = $1 AND position < $2 AND deleted_at IS NULL AND payload IS NOT NULL ORDER BY position DESC, seq DESC LIMIT $3`, [headerId, anchor.rows[0].position, safeLimit]);
-  return chips.messages(result.rows.reverse().map(row => row.payload));
+  return (await loadMessagesBeforePageWith(db, idOrThreadId, undefined, beforeMessageId, limit, chips)).data;
+}
+
+export interface ChatMessagePage {
+  data: any[];
+  hasMore: boolean;
+  cursor: string | null;
+}
+
+/** Load an older keyset page; legacy callers may supply only beforeMessageId as the anchor. */
+export function loadMessagesBeforePageWith(
+  db: Queryable,
+  idOrThreadId: string,
+  cursor: string | undefined,
+  beforeMessageId: string | undefined,
+  limit = 50,
+  chips: ChatPaneReferenceHydrator = new ChatPaneReferenceHydrator(),
+): Promise<ChatMessagePage> {
+  return new ConversationMessagePageReader(db).loadBefore(idOrThreadId, cursor, beforeMessageId, limit, chips);
 }
 
 /** Returns every persisted row for one logical assistant reply with a single metadata query. */
@@ -823,6 +1614,23 @@ export async function getMessageCountWith(db: Queryable, idOrThreadId: string): 
     SELECT COUNT(*)::int AS n FROM conversation_messages WHERE conversation_id = $1 AND deleted_at IS NULL
   `, [headerId]);
   return r.rows[0]?.n ?? 0;
+}
+
+export async function getLatestUserMessageTimestampWith(db: Queryable, idOrThreadId: string): Promise<number> {
+  if (!idOrThreadId) return 0;
+  const headerId = await resolveHeaderId(db, idOrThreadId);
+  const linked = await resolveLinkedHeaderIds(db, idOrThreadId);
+  const headerIds = [...new Set([...(headerId ? [headerId] : []), ...linked.map(item => item.id)])];
+  if (!headerIds.length) return 0;
+  const r = await db.query(`
+    SELECT EXTRACT(EPOCH FROM MAX(created_at)) * 1000 AS ts_ms
+    FROM conversation_messages
+    WHERE conversation_id = ANY($1::text[])
+      AND deleted_at IS NULL
+      AND role = 'user'
+  `, [headerIds]);
+  const n = Number(r.rows[0]?.ts_ms ?? 0);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
 }
 
 /**
@@ -872,6 +1680,18 @@ export async function adoptThreadMessagesWith(db: Queryable, tabId: string, thre
 }
 
 export class ConversationThreadStore {
+  /** Save only explicit renderer deltas; omitted messages are never interpreted as deletions. */
+  static saveThreadDelta(threadId: string, delta: ChatThreadDelta): Promise<string> {
+    const previous = threadStateSaveTails.get(threadId) ?? Promise.resolve('');
+    const next = previous.catch(() => '').then(() =>
+      postgresClient.transaction(client => saveThreadDeltaWith(client, threadId, delta)),
+    );
+    threadStateSaveTails.set(threadId, next);
+    return next.finally(() => {
+      if (threadStateSaveTails.get(threadId) === next) threadStateSaveTails.delete(threadId);
+    });
+  }
+
   static saveThreadState(threadId: string, state: ChatThreadState): Promise<string> {
     const serialized = JSON.stringify(state);
     if (serialized === undefined) return Promise.reject(new Error('saveThreadState: state is not serializable'));
@@ -891,6 +1711,14 @@ export class ConversationThreadStore {
     return postgresClient.transaction(client => loadThreadStateWith(client, idOrThreadId));
   }
 
+  static loadRecentMessages(idOrThreadId: string, maxConv = 400, maxTrace = 150): Promise<any[] | null> {
+    return postgresClient.transaction(client => loadRecentThreadMessagesWith(client, idOrThreadId, maxConv, maxTrace));
+  }
+
+  static loadThreadStatePage(idOrThreadId: string, limit = 100): Promise<ChatThreadStatePage> {
+    return postgresClient.transaction(client => loadThreadStatePageWith(client, idOrThreadId, limit));
+  }
+
   static appendMessages(threadId: string, messages: readonly any[]): Promise<string | null> {
     return postgresClient.transaction(client => appendThreadMessagesWith(client, threadId, messages));
   }
@@ -901,6 +1729,15 @@ export class ConversationThreadStore {
 
   static loadMessagesBefore(idOrThreadId: string, beforeMessageId: string, limit = 50): Promise<any[]> {
     return postgresClient.transaction(client => loadMessagesBeforeWith(client, idOrThreadId, beforeMessageId, limit));
+  }
+
+  static loadMessagesBeforePage(
+    idOrThreadId: string,
+    cursor: string | undefined,
+    beforeMessageId: string | undefined,
+    limit = 50,
+  ): Promise<ChatMessagePage> {
+    return postgresClient.transaction(client => loadMessagesBeforePageWith(client, idOrThreadId, cursor, beforeMessageId, limit));
   }
 
   static findRowsByReply(runId: string, replyId: string): Promise<ProducerAttributedConversationRow[]> {
@@ -917,6 +1754,10 @@ export class ConversationThreadStore {
 
   static getMessageCount(idOrThreadId: string): Promise<number> {
     return postgresClient.transaction(client => getMessageCountWith(client, idOrThreadId));
+  }
+
+  static getLatestUserMessageTimestamp(idOrThreadId: string): Promise<number> {
+    return postgresClient.transaction(client => getLatestUserMessageTimestampWith(client, idOrThreadId));
   }
 
   static adoptThreadMessages(tabId: string, threadId: string): Promise<boolean> {

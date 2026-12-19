@@ -24,6 +24,10 @@ describe('ChatToolRequestSecurity', () => {
     expect(tool.callWithVerifiedSession).toHaveBeenCalledWith('holder-thread', {});
     expect(tool.call).not.toHaveBeenCalled();
 
+    expect(security.invoke(tool, 'meta', 'ask_user_question', 'chat-thread', { resolveAnsweredInChat: { decisionId: 'q-1' } })).toBe('verified');
+    expect(tool.callWithVerifiedSession).toHaveBeenCalledWith('chat-thread', { resolveAnsweredInChat: { decisionId: 'q-1' } });
+    expect(tool.call).not.toHaveBeenCalled();
+
     expect(security.invoke(tool, 'agents', 'send_job_message', 'holder-thread', {})).toBe('ordinary');
     expect(tool.call).toHaveBeenCalledOnce();
   });

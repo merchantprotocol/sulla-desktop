@@ -5,13 +5,22 @@
 
 import '../../Support/TestHomeEnv';
 
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { TestDatabase } from '../../Support/TestDatabase';
+import { SullaSettingsModel } from '../../../database/models/SullaSettingsModel';
+import { modelRouter, recommendedState } from '../../../languagemodels/modelRouter';
 import { AbortService } from '../../../services/AbortService';
+import { ChatRunLoopGuard } from '../../../services/ChatRunLoopGuard';
 import { AgentOrchestratorMessageFormatter } from '../../../services/AgentOrchestratorMessageFormatter';
+import { RecoveryScheduler } from '../../../services/RecoveryScheduler';
+import { ParentInputWaitRecorder } from '../../../services/ParentInputWaitRecorder';
+import { HiddenAgentRunInterrupter, HiddenAgentWakeRecovery } from '../../../services/HiddenAgentWakeRecovery';
+import { markSteerDelivered } from '../../../utils/steerChannel';
 
 // dispatchToAgent bails out before any of this if the model provider looks
 // uninitialized (it waits up to 60s on the real service). Neither test below
@@ -40,6 +49,7 @@ const dbDescribe = TestDatabase.available() ? describe : process.env.CI ? descri
 
 dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgres)', () => {
   const database = new TestDatabase();
+  let settingsDirectory: string | undefined;
   let registry: typeof import('../../../tools/agents/jobRegistry');
   let messaging: typeof import('../../../database/models/AgentJobMessagingModel');
   let BackendGraphWebSocketService: typeof import('../../../services/BackendGraphWebSocketService').BackendGraphWebSocketService;
@@ -47,6 +57,9 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
   let agentDefinitionService: typeof import('../../../services/AgentDefinitionService').agentDefinitionService;
 
   beforeAll(async() => {
+    // The dispatch path reads model routing through settings; isolate it from any installation file.
+    settingsDirectory = await mkdtemp(join(tmpdir(), 'sulla-parked-manager-busy-guard-'));
+    SullaSettingsModel.setFallbackFilePath(join(settingsDirectory, 'settings.json'));
     await database.initialize();
     process.env.SULLA_DATABASE_URL = database.appUrl();
     process.env.PGOPTIONS = `-csearch_path=${ database.schema },public`;
@@ -61,7 +74,12 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
     GraphRegistry = (await import('../../../services/GraphRegistry')).GraphRegistry;
     agentDefinitionService = (await import('../../../services/AgentDefinitionService')).agentDefinitionService;
   }, 60_000);
-  afterAll(async() => database.dispose());
+  afterAll(async() => {
+    await database.dispose();
+    if (settingsDirectory) await rm(settingsDirectory, { recursive: true, force: true });
+  });
+  // Keep the scripted graphs independent of persisted user model settings.
+  beforeEach(() => { vi.spyOn(modelRouter, 'getEditableState').mockResolvedValue(recommendedState()) });
   afterEach(() => vi.restoreAllMocks());
 
   /**
@@ -80,6 +98,16 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
     (instance as any).activeCompletionConsumptions = new Map();
     (instance as any).orchestratorMessageFormatter = new AgentOrchestratorMessageFormatter();
     (instance as any).resumeContexts = new Map();
+    (instance as any).recoveryScheduler = new RecoveryScheduler();
+    (instance as any).workflowRecoveryScheduler = new RecoveryScheduler();
+    (instance as any).hiddenWorkerWakeRecovery = new HiddenAgentWakeRecovery(
+      { list: async() => [], getJob: async() => undefined },
+      new HiddenAgentRunInterrupter({ get: () => undefined }),
+      async() => 'stale' as const, { hasPendingDecision: async() => false }, undefined, (instance as any).recoveryScheduler,
+    );
+    (instance as any).parentInputWaitRecorder = new ParentInputWaitRecorder();
+    // Object.create skips constructor collaborators used by the run path.
+    (instance as any).chatRunLoopGuard = new ChatRunLoopGuard();
     (instance as any).wsService = { send: () => undefined, connect: () => undefined, onMessage: () => undefined };
     return instance;
   }
@@ -140,9 +168,10 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
     const firstExecuteGate = new Promise<void>(resolve => { releaseFirstExecute = resolve });
     vi.spyOn(GraphRegistry, 'getOrCreateAgentGraph').mockImplementation(async() => ({
       graph: {
-        execute: vi.fn(async() => {
+        execute: vi.fn(async(state: any) => {
           executeCalls.push(`call-${ executeCalls.length + 1 }`);
           if (executeCalls.length === 1) await firstExecuteGate;
+          for (const message of state.messages) if (message.metadata?.steerPending) markSteerDelivered(message);
         }),
       },
       state: { metadata: { threadId, wsChannel: channelId, options: {}, agent: {} }, messages: [] },
@@ -191,10 +220,13 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
     expect(await messaging.AgentJobMessagingModel.pendingMessagesForThread(threadId)).toEqual([]); // both delivered, neither stranded or double-delivered
   });
 
-  it('c) a heartbeat beat that races a turn already running is deferred, never aborting that live run', async() => {
+  it('c) a heartbeat beat that races a turn already running is accepted behind that live run, never aborting or replacing it', async() => {
     // risk: irreversible side effect — a job heartbeat reaching dispatchToAgent with its own `source` is
     // treated as a new human turn and replaces the active run, destroying the agent's work in progress.
     // The beat goes through the real ChatHeartbeatDeliveryService and the real wakeParkedAgent.
+    // Contract (main and the epic): busy is never a reason to defer or drop a due beat. With a live
+    // owner, dispatchToAgent accepts it onto that turn's heartbeat gate; the owner appends it when
+    // its turn ends and runs it as the thread's continuation — the running turn is never aborted, replaced or run concurrently.
     const { ChatHeartbeatDeliveryService } = await import('../../../services/ChatHeartbeatDeliveryService');
     const { parkedAgentRehydrator } = await import('../../../services/ParkedAgentRehydrator');
     const channelId = 'sulla-desktop';
@@ -209,13 +241,16 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
       (slug === 'coding-manager' ? { slug, enabled: true, status: 'production', run_location: 'vm' } as any : null));
 
     const executeCalls: string[] = [];
+    const executedInputs: string[][] = [];
     let releaseFirstExecute: (() => void) | undefined;
     const firstExecuteGate = new Promise<void>(resolve => { releaseFirstExecute = resolve });
     vi.spyOn(GraphRegistry, 'getOrCreateAgentGraph').mockImplementation(async() => ({
       graph: {
-        execute: vi.fn(async() => {
+        execute: vi.fn(async(state: any) => {
           executeCalls.push(`call-${ executeCalls.length + 1 }`);
+          executedInputs.push(state.messages.map((message: any) => String(message.content)));
           if (executeCalls.length === 1) await firstExecuteGate;
+          for (const message of state.messages) if (message.metadata?.steerPending) markSteerDelivered(message);
         }),
       },
       state: { metadata: { threadId, wsChannel: channelId, options: {}, agent: {} }, messages: [] },
@@ -251,19 +286,25 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
 
     const result = await delivery.deliver(channelId, threadId, 'Heartbeat: report progress.', 5, { jobId: manager.jobId, taskIndex: 0 }, { canDispatch: () => true });
 
-    expect(result).toEqual({ delivered: false, skipped: true });
+    expect(result).toEqual({ delivered: true });
     expect(dispatchSpy).toHaveBeenCalledTimes(2); // the first wake + the heartbeat's own dispatch
     const heartbeatDispatch = dispatchSpy.mock.calls[1] as unknown[];
     expect(heartbeatDispatch[2]).toBe('[Message from orchestrator]\nHeartbeat: report progress.');
     expect(heartbeatDispatch[7]).toMatchObject({ source: 'orchestrator_job_message', origin: 'agent_heartbeat' });
-    await expect(dispatchSpy.mock.results[1].value).resolves.toBe('deferred');
-    expect(executeCalls).toEqual(['call-1']); // the beat never reached graph.execute
-    expect(liveAbort.aborted).toBe(false); // and the live run was not aborted
-    expect((instance as any).activeAborts.get(abortKey)).toBe(liveAbort);
-
+    await expect(dispatchSpy.mock.results[1].value).resolves.toBe('accepted');
+    expect(executeCalls).toEqual(['call-1']); // no second turn was started for the beat
+    expect(liveAbort.aborted).toBe(false); // the live run was not aborted
+    expect((instance as any).activeAborts.get(abortKey)).toBe(liveAbort); // nor replaced
+    expect(instance.hasActiveRun(channelId, threadId)).toBe(true);
     releaseFirstExecute!();
     await firstWakePromise;
+    // Only after the live turn ends does the accepted beat run, exactly once, on the thread's continuation turn.
+    await vi.waitFor(() => expect(executeCalls).toEqual(['call-1', 'call-2']), { timeout: 2_000, interval: 10 });
     await vi.waitFor(() => expect(instance.hasActiveRun(channelId, threadId)).toBe(false), { timeout: 2_000, interval: 10 });
-    expect(executeCalls).toEqual(['call-1']); // a dropped regular beat is not replayed as a follow-up turn
+    expect(liveAbort.aborted).toBe(false);
+    expect(dispatchSpy).toHaveBeenCalledTimes(3);
+    expect(dispatchSpy.mock.calls[2][3]).toBe(threadId); // the same thread continues, no new conversation
+    expect(executedInputs[0].filter(content => content.includes('Heartbeat: report progress.'))).toHaveLength(0);
+    expect(executedInputs[1].filter(content => content.includes('Heartbeat: report progress.'))).toHaveLength(1);
   });
 });

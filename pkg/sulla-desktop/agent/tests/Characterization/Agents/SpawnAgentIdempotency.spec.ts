@@ -112,9 +112,13 @@ dbDescribe('spawn_agent idempotent structured output (real tool and repository)'
     const { productOwnerWorkflow } = await import('../../../services/ProductOwnerWorkflow');
     const findAgent = vi.mocked(agentDefinitionService.findBySlug);
     const restore = findAgent.getMockImplementation()!;
-    findAgent.mockImplementation(async(slug) => ({
+    const fixtureAgent = (slug: string) => ({
       id: `def-${slug}`, slug, enabled: true, status: 'production', can_call: [], run_location: 'vm',
-    } as any));
+    } as any);
+    findAgent.mockImplementation(async(slug) => fixtureAgent(slug));
+    // Workflow team checks read the full directory; give it the same enabled fixture agents findBySlug returns.
+    const listAgents = vi.spyOn(agentDefinitionService, 'list').mockResolvedValue(
+      ['account-manager', 'coding-manager', 'codex-sol-worker', 'sonnet-worker'].map(fixtureAgent));
     const runner = vi.spyOn(HiddenAgentTaskRunner.prototype, 'run').mockImplementation(async(input) => {
       AgentModelStatusRegistry.recordResponse(input.threadId, [{ ...sonnet, source: 'resolved' }]);
       return { status: 'completed', label: input.task.label, output: 'Fixture completed', threadId: input.threadId };
@@ -148,6 +152,7 @@ dbDescribe('spawn_agent idempotent structured output (real tool and repository)'
       expect(rows.find(row => row.label === 'Next assignment')).toMatchObject({ agentId: 'sonnet-worker', state: 'done', responseModels: [{ ...sonnet, source: 'resolved' }] });
     } finally {
       runner.mockRestore();
+      listAgents.mockRestore();
       findAgent.mockImplementation(restore);
     }
   });

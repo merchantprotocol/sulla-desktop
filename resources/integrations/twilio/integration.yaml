@@ -1,0 +1,79 @@
+# Sulla Desktop · https://sulladesktop.com
+# Copyright (c) 2025-2026 Merchant Protocol LLC.
+# SPDX-License-Identifier: GPL-2.0-or-later
+# "Sulla" is a trademark. See TRADEMARK.md.
+
+apiVersion: sulla/v1
+kind: Integration
+id: twilio
+name: Twilio
+description: Send SMS and MMS, place and manage voice calls, provision phone numbers, inspect usage and alerts, and manage subaccounts across multiple Twilio accounts with Vault-enforced security.
+category: Communication
+icon: twilio.svg
+version: 1.0.0
+lastUpdated: '2026-12-17 00:00:00'
+developer: Twilio
+sort: 7
+paid: true
+beta: false
+comingSoon: false
+builtin: true
+authType: credentials
+formGuide: Enter your Twilio Account SID along with a Twilio API Key SID and Secret (recommended) or your Account Auth Token. You can connect multiple Twilio accounts and choose an active default.
+guideLinks:
+  - title: Twilio Console
+    description: Manage Account SIDs, API keys, phone numbers, and subaccounts.
+    url: https://console.twilio.com
+  - title: Twilio REST API Reference
+    description: Endpoints and parameters for Voice, Messaging, Phone Numbers, Subaccounts, Usage, and Alerts.
+    url: https://www.twilio.com/docs/usage/api
+  - title: Twilio API Keys
+    description: Create and manage Standard and Main API keys.
+    url: https://www.twilio.com/docs/iam/api-keys
+properties:
+  - key: account_sid
+    title: Account SID
+    hint: Starts with AC followed by 32 hex characters (found on the Twilio Console dashboard).
+    type: text
+    required: true
+    placeholder: ACxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    validation:
+      pattern: '^AC[0-9a-fA-F]{32}$'
+  - key: api_key_sid
+    title: API Key SID
+    hint: Recommended. Starts with SK followed by 32 hex characters. Use a Main API Key if you manage subaccounts.
+    type: text
+    required: false
+    placeholder: SKxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    validation:
+      pattern: '^SK[0-9a-fA-F]{32}$'
+  - key: api_key_secret
+    title: API Key Secret
+    hint: Secret generated alongside your API Key SID. Stored encrypted in the Sulla Vault and never returned to agents.
+    type: password
+    required: false
+    placeholder: ''
+  - key: auth_token
+    title: Auth Token
+    hint: Optional fallback when not using an API Key pair. Stored encrypted in the Sulla Vault.
+    type: password
+    required: false
+    placeholder: ''
+  - key: default_from_number
+    title: Default From Number
+    hint: Optional default E.164 Twilio phone number used by make_call and send_message when from is omitted.
+    type: text
+    required: false
+    placeholder: '+15551234567'
+  - key: region
+    title: Region
+    hint: Twilio API region (defaults to us1).
+    type: text
+    required: false
+    placeholder: us1
+  - key: friendly_name
+    title: Friendly Name
+    hint: Optional human-readable label for this Twilio account.
+    type: text
+    required: false
+    placeholder: Main Account

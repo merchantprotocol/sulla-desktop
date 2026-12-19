@@ -41,6 +41,17 @@ import { up as up_0176, down as down_0176 } from './0176_subject_memory_item_ret
 import { up as up_0178, down as down_0178 } from './0178_retire_thread_prefix_duplicate_messages';
 import { up as up_0179, down as down_0179 } from './0179_agent_job_live_parent_read_indexes';
 import { up as up_0185, down as down_0185 } from './0185_agent_task_wait_claim_leases';
+import { up as up_0190, down as down_0190 } from './0190_create_consumed_input_registry';
+import { up as up_0193, down as down_0193 } from './0193_create_multi_domain_observation_storage';
+import { up as up_0194, down as down_0194 } from './0194_create_memory_writer_inbox';
+import { up as up_0195, down as down_0195 } from './0195_create_provider_cli_cache_leases';
+import { up as up_0196, down as down_0196 } from './0196_provider_cli_cache_lease_owners';
+import { up as up_0197, down as down_0197 } from './0197_repair_reopened_chat_message_times';
+import { up as up_0198, down as down_0198 } from './0198_create_v7_domain_migration_ledger';
+import { up as up_0199, down as down_0199 } from './0199_memory_writer_inbox_postpone_count';
+import { RequeueParkedMemoryWriterThreads } from './0200_requeue_parked_memory_writer_threads';
+import { AgentTranscriptScopedSearchIndexes } from './0201_agent_transcript_scoped_search_indexes';
+import { RepairReopenedChatMessageTimes } from './0202_repair_reopened_chat_message_times_round2';
 import { up as up_0166, down as down_0166 } from './0166_agent_job_custody';
 import { up as up_0106, down as down_0106 } from './0106_create_chat_artifacts';
 import { up as up_0107, down as down_0107 } from './0107_create_work_file_claims';
@@ -176,6 +187,13 @@ import { up as up_0183, down as down_0183 } from './0183_agent_transcript_messag
 import { up as up_0184, down as down_0184 } from './0184_conversation_message_producer_id';
 import { up as up_0186, down as down_0186 } from './0186_use_case_files_export_ledger';
 import { up as up_0187, down as down_0187 } from './0187_bound_agent_transcript_storage';
+import { ConversationBackendThreadIndex } from './0188_conversation_backend_thread_index';
+import { up as up_0189, down as down_0189 } from './0189_consume_agent_task_waits';
+import { AgentTranscriptEventRetentionIndex } from './0191_agent_transcript_event_retention_index';
+import { ConversationHistoryReaderIndexes } from './0192_conversation_history_reader_indexes';
+import { AgentTranscriptTelemetryIndexes } from './0203_agent_transcript_telemetry_indexes';
+import { CreateTelemetryFrozenScopesMigration } from './0204_create_telemetry_frozen_scopes';
+import { AddPinnedBrowserBookmarksMigration } from './0205_add_pinned_browser_bookmarks';
 
 export const migrationsRegistry = [
   { name: '0001_create_migrations_and_seeders_table', up: up_0001, down: down_0001 },
@@ -347,4 +365,22 @@ export const migrationsRegistry = [
   { name: '0185_agent_task_wait_claim_leases', up: up_0185, down: down_0185 },
   { name: '0186_use_case_files_export_ledger', up: up_0186, down: down_0186 },
   { name: '0187_bound_agent_transcript_storage', up: up_0187, down: down_0187 },
+  { name: '0188_conversation_backend_thread_index', up: ConversationBackendThreadIndex.up, down: ConversationBackendThreadIndex.down, transactional: false },
+  { name: '0189_consume_agent_task_waits', up: up_0189, down: down_0189 },
+  { name: '0190_create_consumed_input_registry', up: up_0190, down: down_0190 },
+  { name: '0191_agent_transcript_event_retention_index', up: AgentTranscriptEventRetentionIndex.up, down: AgentTranscriptEventRetentionIndex.down, transactional: false },
+  { name: '0192_conversation_history_reader_indexes', up: ConversationHistoryReaderIndexes.up, down: ConversationHistoryReaderIndexes.down, transactional: false },
+  { name: '0193_create_multi_domain_observation_storage', up: up_0193, down: down_0193 },
+  { name: '0194_create_memory_writer_inbox', up: up_0194, down: down_0194 },
+  { name: '0195_create_provider_cli_cache_leases', up: up_0195, down: down_0195 },
+  { name: '0196_provider_cli_cache_lease_owners', up: up_0196, down: down_0196 },
+  { name: '0197_repair_reopened_chat_message_times', up: up_0197, down: down_0197 },
+  { name: '0198_create_v7_domain_migration_ledger', up: up_0198, down: down_0198 },
+  { name: '0199_memory_writer_inbox_postpone_count', up: up_0199, down: down_0199 },
+  { name: '0200_requeue_parked_memory_writer_threads', up: RequeueParkedMemoryWriterThreads.up, down: RequeueParkedMemoryWriterThreads.down },
+  { name: '0201_agent_transcript_scoped_search_indexes', up: AgentTranscriptScopedSearchIndexes.up, down: AgentTranscriptScopedSearchIndexes.down, transactional: false },
+  { name: '0202_repair_reopened_chat_message_times_round2', up: RepairReopenedChatMessageTimes.up, down: RepairReopenedChatMessageTimes.down },
+  { name: '0203_agent_transcript_telemetry_indexes', up: AgentTranscriptTelemetryIndexes.up, down: AgentTranscriptTelemetryIndexes.down, transactional: false },
+  { name: '0204_create_telemetry_frozen_scopes', up: CreateTelemetryFrozenScopesMigration.up, down: CreateTelemetryFrozenScopesMigration.down },
+  { name: '0205_add_pinned_browser_bookmarks', up: AddPinnedBrowserBookmarksMigration.up, down: AddPinnedBrowserBookmarksMigration.down },
 ] as const;

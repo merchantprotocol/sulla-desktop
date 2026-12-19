@@ -8,6 +8,7 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 
 import { BaseLanguageModel, type ChatMessage, type NormalizedResponse, type StreamCallbacks, FinishReason, usageTokenTotal } from './BaseLanguageModel';
+import { ModelCliStartAdmission } from './ModelCliStartAdmission';
 import { VM_EXEC_ROUTE } from '../prompts/vmExecutionRoute';
 import {
   getProviderExecutionTransport,
@@ -31,7 +32,9 @@ import { ProviderToolActivityReporter } from './ProviderToolActivityReporter';
 import {
   CliFaultError, CliHandoffFailure, isCliFault, isPermanentCliFailure, markSullaInternalFault, recoveryMessages, runWithCliFaultRecovery, terminateCliChild,
 } from './cliFaultRecovery';
+import { CliExitEvidence } from './CliExitEvidence';
 import { legacyProviderFailure, vaultBrokerFailure } from './failures';
+import { InfrastructureFailure } from './providerRecovery';
 import { systemPromptFromMessages } from './cliSystemPromptFile';
 import { AgentAwarenessPolicy } from '../services/AgentAwarenessPolicy';
 import { StreamSegmentPolicy } from '../services/StreamSegmentPolicy';
@@ -73,6 +76,7 @@ import { ConversationLoggerModelCliLifecycleTraceWriter, ModelCliErrorDiagnostic
 import { SuspendAwareClockFactory } from '../services/SuspendAwareClock';
 import { providerBridgeActivity } from '../../vault-broker/ProviderBridgeActivity';
 import { currentAgentContainerRuntime } from '../services/AgentContainerRuntimeRegistry';
+import { agentContainerOwnershipGuard } from '../services/AgentContainerOwnership';
 import paths from '@pkg/utils/paths';
 
 const log = Logging.background;
@@ -152,11 +156,24 @@ const PROC_MCP_SESSION_TTL_MS = BACKGROUND_TASK_MAX_HOLD_MS + 30 * 60_000;
 
 /** Environment policy applied to every Claude Code CLI process Sulla starts. */
 const CLAUDE_PROCESS_ENV = {
+  CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG: '1',
   CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
   DISABLE_AUTOUPDATER: '1',
   DISABLE_TELEMETRY: '1',
   DISABLE_ERROR_REPORTING: '1',
+} as const;
+
+/**
+ * Extra environment for Claude Code launched in the Sulla VM (guest runtime).
+ * `sulla-runtime exec` runs as root there, and Claude Code refuses
+ * --dangerously-skip-permissions as root ("cannot be used with root/sudo
+ * privileges", exit 1 before any output) unless IS_SANDBOX=1 marks the host
+ * as a sandbox. The VM is that sandbox. Agent containers run as a normal
+ * user and never need it.
+ */
+export const CLAUDE_GUEST_PROCESS_ENV = {
+  IS_SANDBOX: '1',
 } as const;
 
 /** Disable Claude Code's separate background memory-consolidation cycle. */
@@ -256,8 +273,17 @@ export function resumeSessionUnusable(stderr: string): boolean {
 export class ClaudeCodeService extends BaseLanguageModel {
   private readonly toolPolicy: ClaudeToolPolicy;
   private readonly agentAwarenessPolicy: AgentAwarenessPolicy;
+  private readonly spawnAdmission = new ModelCliStartAdmission();
   override managesOwnLoop(): boolean {
     return true;
+  }
+
+  override supportsContainerTransport(): boolean {
+    return true;
+  }
+
+  override requiredContainerBinary(): string | null {
+    return null;
   }
 
   // conversationId → Claude session_id — in-memory cache backed by Redis.
@@ -364,6 +390,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
      */
     disallowedTools:   string;
     scopedSupport:     boolean;
+    mcpOnlyTools?:     boolean;
     /**
      * Host path of this spawn's system prompt file (cliSystemPromptFile).
      * Passed as --append-system-prompt-file. The CLI runs in the VM under its
@@ -379,7 +406,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
     const shq = (s: string) => `'${ s.replace(/'/g, "'\\''") }'`;
 
     const envAssignments: string[] = [];
-    for (const [name, value] of Object.entries(CLAUDE_PROCESS_ENV)) envAssignments.push(`${ name }=${ value }`);
+    for (const [name, value] of Object.entries({ ...CLAUDE_PROCESS_ENV, ...CLAUDE_GUEST_PROCESS_ENV })) envAssignments.push(`${ name }=${ value }`);
     if (p.toolSessionId) envAssignments.push(`SULLA_TOOL_SESSION=${ shq(p.toolSessionId) }`);
     if (p.oauthToken) envAssignments.push(`CLAUDE_CODE_OAUTH_TOKEN=${ shq(p.oauthToken) }`);
     if (p.apiKey) envAssignments.push(`ANTHROPIC_API_KEY=${ shq(p.apiKey) }`);
@@ -397,10 +424,10 @@ export class ClaudeCodeService extends BaseLanguageModel {
       //
       // Also disable Claude Code's built-in task/todo list (TaskCreate /
       // TaskUpdate / TaskList / TaskGet, and legacy TodoWrite / TodoRead). It
-      // is a parallel, ephemeral project-management surface that competes with
-      // Files project folders. Agents track work in PROJECT.md and TASKS.md
-      // in Sulla Files — there must be exactly one task system, not a second
-      // in-memory to-do list. NOTE: TaskOutput / TaskStop are background-process
+      // is a parallel, ephemeral task surface that disappears with the process.
+      // Agents keep durable working task checklists and project notes under
+      // Memory/ in Sulla Files (never cluttering Projects/ with bookkeeping).
+      // NOTE: TaskOutput / TaskStop are background-process
       // controls (not the to-do list) and stay enabled.
       //
       // Also disable native sub-agent spawning (Task, and its Agent rename).
@@ -422,7 +449,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
     if (this.model && this.model !== 'claude-code') claudeArgs.push('--model', shq(this.model));
     if (this.effort) claudeArgs.push('--effort', shq(this.effort));
     if (p.existingSession) claudeArgs.push('--resume', shq(p.existingSession));
-    if (p.scopedSupport) claudeArgs.push('--tools', shq(''), '--strict-mcp-config', '--setting-sources', shq(''));
+    if (p.scopedSupport || p.mcpOnlyTools) claudeArgs.push('--tools', shq(''), '--strict-mcp-config', '--setting-sources', shq(''));
     if (p.mcpConfigPath) claudeArgs.push('--mcp-config', shq(p.mcpConfigPath));
     if (p.systemPromptPath) claudeArgs.push('--append-system-prompt-file', shq(p.systemPromptPath));
 
@@ -443,6 +470,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
     mcpConfigPath:     string | null;
     disallowedTools:   string;
     scopedSupport:     boolean;
+    mcpOnlyTools?:     boolean;
     systemPromptPath?: string | null;
     environment?:      Readonly<Record<string, string>>;
   }): { executable: string; args: string[]; env?: NodeJS.ProcessEnv } {
@@ -459,7 +487,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
     if (this.model && this.model !== 'claude-code') args.push('--model', this.model);
     if (this.effort) args.push('--effort', this.effort);
     if (p.existingSession) args.push('--resume', p.existingSession);
-    if (p.scopedSupport) args.push('--tools', '', '--strict-mcp-config', '--setting-sources', '');
+    if (p.scopedSupport || p.mcpOnlyTools) args.push('--tools', '', '--strict-mcp-config', '--setting-sources', '');
     if (p.mcpConfigPath) args.push('--mcp-config', p.mcpConfigPath);
     if (p.systemPromptPath) args.push('--append-system-prompt-file', p.systemPromptPath);
 
@@ -812,6 +840,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
     state: BaseThreadState | undefined,
     opts: { convId: string; isNewSession: boolean },
   ): Promise<string> {
+    if (this.toolPolicy.isMcpOnlyTools(state?.metadata)) return '';
     const stableParts: string[] = [];
     const agentNetworkDirective = this.agentAwarenessPolicy.agentNetworkDirective(state?.metadata);
     const agentBackgroundWorkDirective = this.agentAwarenessPolicy.agentBackgroundWorkDirective(state?.metadata);
@@ -831,8 +860,9 @@ Rules that apply on every turn:
      the exact existing command.
   4. Sulla's knowledge about this environment (tools, workflows, functions,
      sub-agents, host/VM behavior, its own source repository) arrives through
-     memory recall: \`sulla.md\`, \`project-*.md\` subject pages and
-     \`skills.md\`. Read them before guessing.
+     memory recall: the \`<brain_memory>\` block from the eight-domain memory
+     store. Read it before guessing; search more with
+     \`sulla memory/search_domain_memory\`.
 - Scheduling → Sulla Workflows (\`sulla workflow/import_workflow\`), never CronCreate or cron
 - Git/GitHub → \`sulla github/git_push\` / \`sulla github/git_pull\`, never SSH or raw curl
 - Browser → \`sulla browser/tab\` with action \`upsert\` or \`remove\` only
@@ -858,7 +888,8 @@ Every time, in this order:
    confirmed by searching that no cataloged tool covers the job.
 2. NEED TO KNOW HOW SOMETHING WORKS — running sub-agents, scheduling, git, the
    browser, functions, workflows, any internal procedure — read
-   your recalled memory FIRST (\`skills.md\` and the subject pages). The
+   your recalled memory FIRST (the \`<brain_memory>\` block, then
+   \`sulla memory/search_domain_memory\`). The
    \`search\` tool also searches Sulla's shipped knowledge pack by default.
 
 This is a hard rule, not a suggestion: catalog and memory first, improvise last.
@@ -955,7 +986,12 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     const handoffFault = <E extends Error>(error: E): E => turn.handedOff && isCliFault(error) ? markSullaInternalFault(error) : error;
     const existingSession = retryWithoutSession ? undefined : await this.getSession(convId);
     markPhase('session');
+    agentContainerOwnershipGuard.assertOwns(options.state, currentAgentContainerRuntime());
     const transport = getProviderExecutionTransport();
+    const mcpOnlyTools = this.toolPolicy.isMcpOnlyTools(options.state?.metadata);
+    if (mcpOnlyTools && transport.runtime === 'guest') {
+      throw new InfrastructureFailure('Subconscious writer CLI execution requires an isolated non-root container; VM guest fallback is forbidden.');
+    }
     const initialTransportContext = await transport.context({
       provider:          'claude-code',
       model:             this.launchModel(),
@@ -963,6 +999,9 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       state:             options.state,
       providerSessionId: existingSession,
     });
+    if (mcpOnlyTools && initialTransportContext.runtime === 'guest') {
+      throw new InfrastructureFailure('Subconscious writer CLI execution requires an isolated non-root container; VM guest fallback is forbidden.');
+    }
     requireBrokeredContainerAuth(initialTransportContext);
     markPhase('initialContext');
     const attachmentRefs: ProviderFileRef[] = [];
@@ -1028,18 +1067,25 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     // the in-process MCP server is listening. Lifetime: revoked + config
     // deleted when the process is done (turn end, or end of a background hold).
     let mcpSession: RegisteredSession | null = null;
+    let mcpSessionPersistent = false;
     let mcpConfigPath: string | null = null;
     let mcpConfigFile: ProviderFileRef | null = null;
     if (options.state) {
       try {
         const host = getMCPServerHost();
         if (host.running) {
-          mcpSession = host.registerSession(options.state, PROC_MCP_SESSION_TTL_MS);
+          if (transport.runtime === 'container' && typeof host.acquireContainerSession === 'function') {
+            const acquired = host.acquireContainerSession(options.state, PROC_MCP_SESSION_TTL_MS);
+            mcpSession = acquired.session;
+            mcpSessionPersistent = acquired.persistent;
+          } else {
+            mcpSession = host.registerSession(options.state, PROC_MCP_SESSION_TTL_MS);
+          }
           if (transport.runtime === 'guest') {
             mcpConfigFile = await this.writeMcpConfig(mcpSession, initialTransportContext);
             mcpConfigPath = mcpConfigFile.path;
           }
-          log.log(`[ClaudeCodeService] MCP session minted — config=${ mcpConfigPath ?? '(transport-owned)' } url=${ mcpSession.url }`);
+          log.log(`[ClaudeCodeService] MCP session ${ mcpSessionPersistent ? 'bound' : 'minted' } — config=${ mcpConfigPath ?? '(transport-owned)' } url=${ mcpSession.url }`);
         }
       } catch (err) {
         log.log(`[ClaudeCodeService] MCP session setup failed, continuing without sulla-native tools: ${ (err as Error)?.message ?? err }`);
@@ -1110,20 +1156,23 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     const systemPromptPath = systemPromptFile.path;
     markPhase('systemPromptFile');
     const pidFile = newRemotePidFile();
-    const args = this.buildSpawnArgs({ oauthToken, apiKey, baseUrl, existingSession, mcpConfigPath, toolSessionId: mcpSession?.id, disallowedTools, scopedSupport, systemPromptPath, pidFile });
+    const args = this.buildSpawnArgs({ oauthToken, apiKey, baseUrl, existingSession, mcpConfigPath, toolSessionId: mcpSession?.id, disallowedTools, scopedSupport, mcpOnlyTools, systemPromptPath, pidFile });
     const providerCommand = this.buildProviderCommand({
       existingSession,
       mcpConfigPath,
       disallowedTools,
       scopedSupport,
+      mcpOnlyTools,
       systemPromptPath,
       environment: { ...providerConfig?.environment, ...toolConfig?.environment },
     });
 
-    const cleanupMcp = () => {
+    const cleanupMcp = (revokePersistent = false) => {
       for (const ref of attachmentRefs.splice(0)) ref.dispose();
       if (mcpSession) {
-        try { mcpSession.revoke() } catch { /* ignore */ }
+        if (!mcpSessionPersistent || revokePersistent) {
+          try { mcpSession.revoke() } catch { /* ignore */ }
+        }
         mcpSession = null;
       }
       mcpConfigFile?.dispose();
@@ -1132,7 +1181,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     };
 
     if (options.signal?.aborted) {
-      cleanupMcp();
+      cleanupMcp(true);
       releaseLease(authLease);
       systemPromptFile.dispose();
       const error = new Error('Claude Code run aborted');
@@ -1141,15 +1190,26 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     }
 
     const setupDoneAt = Date.now();
-    const proc: childProcess.ChildProcessWithoutNullStreams = transport.spawn({
-      context: transportContext,
-      providerCommand,
-      ...(transportContext.runtime === 'guest'
-        ? {
-          guestCommand: { executable: runtimePath, args, env: { ...process.env, TERM: 'dumb' } },
-        }
-        : {}),
-    });
+    const spawnPriority = options.state?.metadata?.isSubAgent === false && messages.at(-1)?.metadata?.source === 'user'
+      ? 'human' : 'automatic';
+    let processSpawnedAt = 0;
+    let proc: childProcess.ChildProcessWithoutNullStreams;
+    try {
+      proc = await this.spawnAdmission.start(options.signal, spawnPriority, () => transport.spawn({
+        context: transportContext,
+        providerCommand,
+        ...(transportContext.runtime === 'guest'
+          ? {
+            guestCommand: { executable: runtimePath, args, env: { ...process.env, TERM: 'dumb' } },
+          }
+          : {}),
+      }), (_process, startedAtMs) => { processSpawnedAt = startedAtMs });
+    } catch (error) {
+      cleanupMcp(true);
+      releaseLease(authLease);
+      systemPromptFile.dispose();
+      throw handoffFault(error as Error);
+    }
     proc.once('exit', () => systemPromptFile.dispose());
     bindLeaseToProcess(proc, authLease);
 
@@ -1235,7 +1295,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
                 if (status === 'failed' || status === 'timed_out') log.warn(`[ClaudeCodeService] CLI stall evidence was not persisted before teardown (${ status })`);
               })
               .finally(() => {
-                cleanupMcp();
+                cleanupMcp(true);
                 log.warn(`[ClaudeCodeService] Stall watchdog: no stream activity for ${ Math.round(silentMs / 1000) }s — killing claude (convId=${ convId })`);
                 killSpawn();
                 scheduleForcedSettlement(() => stallRecoveryPolicy.createFault(stallMessage(), liveness.toolsInFlight, unresolvedTool));
@@ -1259,6 +1319,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         let currentMessageCanRetry = false;
         let capturedSessionId: string | undefined = existingSession;
         let lastUsage: any;
+        let initModel: string | undefined;
         let reportedModel: string | undefined;
         let errored = false;
         let errorMessage = '';
@@ -1291,7 +1352,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             proc.on('error', () => { /* late child error after forced teardown */ });
             proc.removeAllListeners('close');
             const persistenceError = await persistSession();
-            cleanupMcp();
+            cleanupMcp(true);
             reject(persistenceError ?? makeError());
           }, async(error) => {
             if (settled) return;
@@ -1301,7 +1362,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             closeSteering();
             options.signal?.removeEventListener('abort', onAbort);
             const persistenceError = await persistSession();
-            cleanupMcp();
+            cleanupMcp(true);
             reject(options.signal?.aborted ? makeError() : (persistenceError ?? error));
           }).catch(() => {});
         };
@@ -1381,7 +1442,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         }, Date.now);
         let firstTokenAt = 0;
         const runStartedAt = Date.now();
-        let spawnedAt = 0;
+        let spawnedAt = processSpawnedAt;
         let initAt = 0;
         let firstStreamAt = 0;
         let firstContentAt = 0;
@@ -1472,7 +1533,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           stopHeartbeat();
           stopStallWatchdog();
           closeSteering();
-          cleanupMcp();
+          cleanupMcp(true);
           killSpawn();
           scheduleForcedSettlement(() => {
             const error = new Error('Claude Code run aborted');
@@ -1481,8 +1542,9 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           });
         };
 
-        // Start the heartbeat + stall watchdog once the process has spawned.
-        proc.once('spawn', () => { spawnedAt = Date.now(); onSpawned() });
+        // Admission resolves only after the process has spawned, so handle the
+        // spawn boundary here rather than subscribing after that event passed.
+        onSpawned();
 
         /**
        * Summarise a tool_use block for the activity line. The structured
@@ -1734,6 +1796,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           // call itself can still add 20–60s.
           if (parsed.type === 'system' && parsed.subtype === 'init') {
             if (!initAt) initAt = Date.now();
+            const initCandidate = this.nonSyntheticModel(parsed.model);
+            if (initCandidate) initModel = initCandidate;
             emitActivity('Tools connected — calling model', 'status');
             return;
           }
@@ -1839,8 +1903,9 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           // well as tool_use blocks when a CLI version batches assistant data
           // without text deltas. Streamed text is reconciled block-by-block.
           if (parsed.type === 'assistant' && parsed.message?.content) {
-            if (promptConsumed && !parsed.parent_tool_use_id && typeof parsed.message.model === 'string' && !parsed.message.model.startsWith('<')) {
-              reportedModel = parsed.message.model;
+            const assistantModel = this.nonSyntheticModel(parsed.message.model);
+            if (promptConsumed && !parsed.parent_tool_use_id && assistantModel) {
+              reportedModel = assistantModel;
             }
             const blocks: unknown[] = Array.isArray(parsed.message.content) ? parsed.message.content : [];
             for (const b of assistantMessages.projectAssistantBlocks(blocks)) {
@@ -1906,12 +1971,13 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
               breakdown.push(`${ name }x${ agg.count }=${ agg.ms }ms`);
             });
             const ttft = firstTokenAt ? firstTokenAt - runStartedAt : -1;
+            const resolvedModel = this.resolveResultModel(parsed, reportedModel, initModel);
             this.usageRecorder.recordClaude(lastUsage, {
               runId:       options.state?.metadata?.runId,
               convId,
               threadId:    task?.threadId ?? options.state?.metadata?.threadId ?? convId,
               sessionId:   capturedSessionId ?? existingSession,
-              model:       parsed.model ?? this.getModel(),
+              model:       resolvedModel ?? this.getModel(),
               effort:      this.getEffort(),
               sessionMode: retryWithoutSession ? 'reseed' : existingSession ? 'resume' : 'new',
             });
@@ -1929,7 +1995,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
                 try { callbacks.onToken?.(parsed.result) } catch { /* ignore */ }
               }
               // Usage capture is best-effort — never block on failure.
-              recordUsage(parsed).catch(() => { /* ignore */ });
+              recordUsage(parsed, resolvedModel).catch(() => { /* ignore */ });
             }
             assistantMessages.finish();
             // A steer written after Claude's last tool boundary hasn't been
@@ -2126,7 +2192,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           transcriptRecorder.recordExit({ code, signal });
           options.diagnosticRun?.processExited(options.signal?.aborted ? 'cancelled'
             : stalled ? 'timeout'
-              : code === 0 ? 'completed' : code === null ? 'unknown' : 'failed');
+              : code === 0 ? 'completed' : code === null ? 'unknown' : 'failed', CliExitEvidence.from(code, signal, stderrBuffer));
           logRunPhase();
           const awaitingForcedSettlement = !!terminationPromise && (options.signal?.aborted || stalled);
           stopHeartbeat();
@@ -2279,6 +2345,74 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       mode:          0o600,
     });
   }
+
+  private nonSyntheticModel(value: unknown): string | undefined {
+    if (typeof value !== 'string') return undefined;
+    const trimmed = value.trim();
+    if (!trimmed || trimmed.startsWith('<')) return undefined;
+    return trimmed;
+  }
+
+  private nonGenericModel(value: unknown): string | undefined {
+    const candidate = this.nonSyntheticModel(value);
+    if (!candidate) return undefined;
+    const normalized = candidate.toLowerCase();
+    if (
+      normalized === 'claude-code' ||
+      normalized === 'default' ||
+      normalized === 'auto' ||
+      normalized === 'unknown' ||
+      normalized === '(unknown model)'
+    ) {
+      return undefined;
+    }
+    return candidate;
+  }
+
+  private primaryModelUsageKey(modelUsage: unknown): string | undefined {
+    if (!modelUsage || typeof modelUsage !== 'object' || Array.isArray(modelUsage)) return undefined;
+    let bestModel: string | undefined;
+    let bestTokens = -1;
+    for (const [rawKey, rawEntry] of Object.entries(modelUsage as Record<string, unknown>)) {
+      const model = this.nonGenericModel(rawKey);
+      if (!model) continue;
+      const tokens = this.modelUsageTokens(rawEntry);
+      if (bestModel === undefined || tokens > bestTokens) {
+        bestModel = model;
+        bestTokens = tokens;
+      }
+    }
+    return bestModel;
+  }
+
+  private modelUsageTokens(entry: unknown): number {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return 0;
+    const usage = entry as Record<string, unknown>;
+    const finite = (value: unknown): number =>
+      typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+    const explicitTotal = finite(usage.totalTokens) || finite(usage.total_tokens);
+    if (explicitTotal > 0) return explicitTotal;
+    return (
+      finite(usage.inputTokens) +
+      finite(usage.input_tokens) +
+      finite(usage.outputTokens) +
+      finite(usage.output_tokens) +
+      finite(usage.cacheReadInputTokens) +
+      finite(usage.cache_read_input_tokens) +
+      finite(usage.cacheCreationInputTokens) +
+      finite(usage.cache_creation_input_tokens)
+    );
+  }
+
+  private resolveResultModel(parsed: any, reportedModel?: string, initModel?: string): string | undefined {
+    return (
+      this.nonGenericModel(parsed?.model) ??
+      this.primaryModelUsageKey(parsed?.modelUsage) ??
+      this.nonGenericModel(reportedModel) ??
+      this.nonGenericModel(initModel) ??
+      this.nonGenericModel(this.getModel())
+    );
+  }
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -2289,9 +2423,12 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
  * Append a single usage sample from Claude Code's result event to
  * the shared provider usage registry.
  */
-async function recordUsage(result: any): Promise<void> {
+async function recordUsage(result: any, resolvedModel?: string): Promise<void> {
   const u = result?.usage;
   if (!u) return;
+  const fallbackModel = typeof result.model === 'string' && result.model.trim() && !result.model.trim().startsWith('<')
+    ? result.model.trim()
+    : undefined;
   await recordCliUsage('claude-code', {
     duration_ms:                 typeof result.duration_ms === 'number' ? result.duration_ms : undefined,
     input_tokens:                typeof u.input_tokens === 'number' ? u.input_tokens : undefined,
@@ -2301,7 +2438,7 @@ async function recordUsage(result: any): Promise<void> {
     cache_creation_input_tokens: typeof u.cache_creation_input_tokens === 'number' ? u.cache_creation_input_tokens : undefined,
     cache_read_input_tokens:     typeof u.cache_read_input_tokens === 'number' ? u.cache_read_input_tokens : undefined,
     cost_usd:                    typeof result.total_cost_usd === 'number' ? result.total_cost_usd : undefined,
-    model:                       typeof result.model === 'string' ? result.model : undefined,
+    model:                       resolvedModel ?? fallbackModel,
   });
 }
 

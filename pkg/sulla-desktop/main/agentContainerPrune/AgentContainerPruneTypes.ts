@@ -33,6 +33,8 @@ export interface AgentContainerInventoryItem {
   finishedAtMs: number | null;
   createdAtMs: number | null;
   startedAt: string | null;
+  /** Exact State.FinishedAt string so remove races compare the inspected run, not rounded milliseconds. */
+  finishedAt?: string | null;
   sizeRwBytes: number | null;
   /** Absolute bind-mount sources; optional so legacy fixtures stay valid. */
   mountSources?: string[];
@@ -67,6 +69,8 @@ export interface RemovedAgentContainer {
   taskIndex?: number;
   finishedAt: string;
   sizeRwBytes: number | null;
+  /** Why the lifecycle removed it (parked/finished/stopped/failed/low-disk); absent on legacy removals. */
+  reason?: string;
 }
 
 export interface AgentContainerPruneLastResult {
@@ -113,7 +117,11 @@ export interface AgentWorkspaceGitStateRepo {
 }
 
 export interface AgentWorkspaceGitState {
-  version: 1;
+  /**
+   * Receipt schema version. Only WORKSPACE_GIT_STATE_RECEIPT_VERSION receipts are trusted as clean
+   * proof; older ones are read (so proven unpushed work still keeps a container) but never trusted.
+   */
+  version: number;
   checkedAt: number;
   containerName: string;
   jobId: string | null;

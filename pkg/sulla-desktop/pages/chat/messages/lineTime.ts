@@ -17,8 +17,8 @@ export const LineTimeKey: InjectionKey<(id: string) => LineTime | undefined> = S
  * restart), so the id is the more truthful source when it has one.
  */
 function idTime(id: string, now = Date.now()): number | undefined {
-  const at = Number(/^(?:thinking-group:)?(\d{13})_/.exec(id)?.[1]);
-  return at > 1_500_000_000_000 && at <= now + 60_000 ? at : undefined;
+  const at = Number(/^(?:thinking-group:|user_|sys_)?(\d{13})_/.exec(id)?.[1]);
+  return at >= 1_500_000_000_000 && at <= now + 60_000 ? at : undefined;
 }
 
 /** "2:28 PM" today, "Nov 14, 2:28 PM" before today. */

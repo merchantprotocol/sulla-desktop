@@ -29,7 +29,9 @@ export class CloudAgentStateProjection {
       return Object.fromEntries(Object.entries(telemetry).map(([jobId, tasks]) => [jobId,
         Object.fromEntries(Object.entries(tasks).map(([taskIndex, value]) => [taskIndex, value.lastMessageDeliveredAt ?? null]))]));
     },
-  }, Date.now, {}, agentJobProvider.activity)) {}
+  }, Date.now, {}, agentJobProvider.activity, undefined,
+  // Process start, so activity from before a restart reads as unknown, not silence.
+  Date.now() - Math.round(process.uptime() * 1000))) {}
 
   async build(deviceId = ''): Promise<CloudAgentProjection[]> {
     const snapshot = await this.projector.snapshot();

@@ -8,6 +8,7 @@
 
 import { agentToolManifests } from './agents/manifests';
 import { applescriptToolManifests } from './applescript/manifests';
+import { birchToolManifests } from './birch/manifests';
 import { bookmarkToolManifests } from './bookmarks/manifests';
 import { budgetToolManifests } from './budget/manifests';
 import { bridgeToolManifests } from './bridge/manifests';
@@ -16,9 +17,11 @@ import { calendarToolManifests } from './calendar/manifests';
 import { captureToolManifests } from './capture/manifests';
 import { chatToolManifests } from './chat/manifests';
 import { clerkToolManifests } from './clerk/manifests';
+import { twilioToolManifests } from './twilio/manifests';
 import { conversationServersToolManifests } from './conversation_servers/manifests';
 import { desktopToolManifests } from './desktop/manifests';
 import { dockerToolManifests } from './docker/manifests';
+import { domainMemoryToolManifests } from './domainmemory/manifests';
 import { episodicToolManifests } from './episodic/manifests';
 import { extensionsToolManifests } from './extensions/manifests';
 import { filesToolManifests } from './files/manifests';
@@ -29,7 +32,7 @@ import { integrationsToolManifests } from './integrations/manifests';
 import { ledgerToolManifests } from './ledger/manifests';
 import { mailToolManifests } from './mail/manifests';
 import { marketplaceToolManifests } from './marketplace/manifests';
-import { memoryItemToolManifests } from './memoryitems/manifests';
+import { memoryInboxToolManifests } from './memoryinbox/manifests';
 import { memoryPackToolManifests } from './memorypacks/manifests';
 import { metaToolManifests } from './meta/manifests';
 import { mobileToolManifests } from './mobile/manifests';
@@ -52,6 +55,7 @@ import type { ToolManifest } from './registry';
 export const allToolManifests: ToolManifest[] = [
   ...agentToolManifests,
   ...applescriptToolManifests,
+  ...birchToolManifests,
   ...bookmarkToolManifests,
   ...budgetToolManifests,
   ...bridgeToolManifests,
@@ -59,10 +63,12 @@ export const allToolManifests: ToolManifest[] = [
   ...calendarToolManifests,
   ...chatToolManifests,
   ...clerkToolManifests,
+  ...twilioToolManifests,
   ...conversationServersToolManifests,
   ...captureToolManifests,
   ...desktopToolManifests,
   ...dockerToolManifests,
+  ...domainMemoryToolManifests,
   ...extensionsToolManifests,
   ...episodicToolManifests,
   ...functionToolManifests,
@@ -73,7 +79,7 @@ export const allToolManifests: ToolManifest[] = [
   ...mailToolManifests,
   ...marketplaceToolManifests,
   ...memoryPackToolManifests,
-  ...memoryItemToolManifests,
+  ...memoryInboxToolManifests,
   ...metaToolManifests,
   ...mobileToolManifests,
   ...modelsToolManifests,

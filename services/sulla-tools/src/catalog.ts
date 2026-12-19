@@ -6,7 +6,11 @@
 import { execFile as execFileCallback } from 'node:child_process';
 import { promisify } from 'node:util';
 
-import { githubRepositoryFromArgs, scopeToolExecutionContext as scopeCredentialExecutionContext } from '../../../pkg/sulla-desktop/agent/tools/credentialScope.js';
+import {
+  githubRepositoryFromArgs,
+  scopeToolExecutionContext as scopeCredentialExecutionContext,
+  scopeToolExecutionContextToAccount,
+} from '../../../pkg/sulla-desktop/agent/tools/credentialScope.js';
 import type { ToolExecutionContext } from '../../../packages/runtime-protocol/src/executionContext.js';
 import type { ToolExecutionTarget } from '../../../packages/runtime-protocol/src/executionTargets.js';
 
@@ -96,8 +100,62 @@ function notifyUsesMobileDelivery(tool: CatalogTool, args: unknown): boolean {
     typeof target === 'string' && target.trim().toLowerCase() === 'mobile');
 }
 
+class BirchCatalogCredentialScoper {
+  private static readonly INTEGRATION_ID = 'birch';
+  private static readonly METADATA_ONLY_TOOLS = new Set(['birch_list_accounts', 'list_accounts']);
+
+  isMetadataOnly(toolName: string): boolean {
+    return BirchCatalogCredentialScoper.METADATA_ONLY_TOOLS.has(toolName);
+  }
+
+  async scope(ctx: ToolExecutionContext, args: unknown): Promise<ToolExecutionContext> {
+    const explicitAccountId = this.extractExplicitAccountId(args);
+    if (explicitAccountId === 'invalid') {
+      return ctx;
+    }
+
+    try {
+      if (explicitAccountId !== undefined) {
+        return await scopeToolExecutionContextToAccount(
+          ctx,
+          BirchCatalogCredentialScoper.INTEGRATION_ID,
+          explicitAccountId,
+        );
+      }
+      return await scopeCredentialExecutionContext(ctx, BirchCatalogCredentialScoper.INTEGRATION_ID, undefined, { strict: true });
+    } catch (error) {
+      if (this.isScopeMismatchError(error)) {
+        throw error;
+      }
+      return ctx;
+    }
+  }
+
+  private extractExplicitAccountId(args: unknown): string | undefined | 'invalid' {
+    if (!args || typeof args !== 'object' || Array.isArray(args) || !('account_id' in args)) {
+      return undefined;
+    }
+    const value = (args as Record<string, unknown>).account_id;
+    if (value === undefined || value === null) {
+      return undefined;
+    }
+    if (typeof value !== 'string') {
+      return 'invalid';
+    }
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : 'invalid';
+  }
+
+  private isScopeMismatchError(error: unknown): boolean {
+    return error instanceof Error && /Verified credential scope does not match/i.test(error.message);
+  }
+}
+
 /** Credential authority is derived from the trusted catalog entry, never caller-selected. */
 export function credentialIntegrationForTool(tool: CatalogTool, args: unknown): string | undefined {
+  if (tool.category === 'birch') {
+    return new BirchCatalogCredentialScoper().isMetadataOnly(tool.name) ? undefined : 'birch';
+  }
   return FIXED_INTEGRATION_CATEGORIES[tool.category] ??
     (tool.name === 'reconcile_github_pr_mirror' ? 'github' : undefined) ??
     (notifyUsesMobileDelivery(tool, args) ? 'sulla-cloud' : undefined);
@@ -105,8 +163,8 @@ export function credentialIntegrationForTool(tool: CatalogTool, args: unknown): 
 
 /**
  * Narrow verified tool authority to the credential selected by the trusted
- * runtime. Tool arguments can select a repository but can never select or
- * forge an integration account.
+ * runtime. Tool arguments can select a repository or Birch account_id, and
+ * scope mismatches always fail closed.
  */
 export async function scopeToolExecutionContext(
   ctx: ToolExecutionContext,
@@ -115,6 +173,9 @@ export async function scopeToolExecutionContext(
 ): Promise<ToolExecutionContext> {
   const integrationId = credentialIntegrationForTool(tool, args);
   if (!integrationId) return ctx;
+  if (integrationId === 'birch') {
+    return new BirchCatalogCredentialScoper().scope(ctx, args);
+  }
   const repository = integrationId === 'github'
     ? githubRepositoryFromArgs(args) ?? await githubGitRepository(tool, args)
     : undefined;

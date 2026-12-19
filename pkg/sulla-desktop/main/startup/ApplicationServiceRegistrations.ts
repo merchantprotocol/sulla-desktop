@@ -12,6 +12,7 @@ import { getMCPServerHost } from '@pkg/main/MCPServerHost';
 import { headlessBrowserReaper } from '@pkg/main/HeadlessBrowserReaper';
 import { getSullaFilesWatcher } from '@pkg/main/sullaFilesWatcher';
 import type { AgentContainerPruneScheduler } from '@pkg/main/agentContainerPrune/AgentContainerPruneScheduler';
+import type { AgentDependencyIdleReclaimScheduler } from '@pkg/main/agentContainerLifecycle/AgentDependencyIdleReclaimScheduler';
 import Logging from '@pkg/utils/logging';
 
 import type { LifecycleRegistrationProvider } from './LifecycleRegistrationProvider';
@@ -22,6 +23,7 @@ const console = Logging.sulla;
 export class ApplicationServiceRegistrations implements LifecycleRegistrationProvider {
   readonly name = 'application';
   private agentContainerPruneScheduler?: AgentContainerPruneScheduler;
+  private agentDependencyReclaimScheduler?: AgentDependencyIdleReclaimScheduler;
 
   register(lifecycle: ServiceLifecycleManager): void {
     // ── Application services (depend on database-manager) ──────────────────
@@ -72,7 +74,28 @@ export class ApplicationServiceRegistrations implements LifecycleRegistrationPro
       },
     );
 
-    lifecycle.registerOnce('agent-container-pruner', ['database-manager'],
+    // Agent container lifecycle (container-shrink epic): the launcher's launch/close
+    // path shares the prune pass's per-hash removal gate, and runs the deps
+    // before-stop hook (C1/C2). Bound before the pruner and idle reclaim start so
+    // every pass and launch see one gate.
+    lifecycle.registerOnce('agent-workspace-lifecycle-bindings', ['database-manager'],
+      async() => {
+        const [{ agentContainerWakeBindings }, { AgentWorkspaceRemovalGateRegistry }, { AgentDependencyReclaimRegistry }] = await Promise.all([
+          import('@pkg/agent/services/AgentContainerWakeBindings'),
+          import('@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate'),
+          import('@pkg/main/agentContainerLifecycle/AgentDependencyReclaimRuntimeFactory'),
+        ]);
+        agentContainerWakeBindings.useRemovalGate(AgentWorkspaceRemovalGateRegistry.shared());
+        agentContainerWakeBindings.useBeforeStopHook(AgentDependencyReclaimRegistry.beforeStopHook());
+        console.log('[Background] Agent workspace lifecycle bindings ready');
+      },
+      async() => {
+        const { agentContainerWakeBindings } = await import('@pkg/agent/services/AgentContainerWakeBindings');
+        agentContainerWakeBindings.useBeforeStopHook(undefined);
+      },
+    );
+
+    lifecycle.registerOnce('agent-container-pruner', ['database-manager', 'agent-workspace-lifecycle-bindings'],
       async() => {
         const { AgentContainerPruneRuntimeFactory } = await import('@pkg/main/agentContainerPrune/AgentContainerPruneRuntimeFactory');
         const scheduler = new AgentContainerPruneRuntimeFactory().createScheduler();
@@ -85,6 +108,26 @@ export class ApplicationServiceRegistrations implements LifecycleRegistrationPro
         this.agentContainerPruneScheduler = undefined;
         await scheduler?.stop();
         console.log('[Background] Agent-container pruner stopped');
+      },
+    );
+
+    // C1: delete git-ignored deps/build output from agent containers idle past
+    // storage.agentLifecycle.depsIdleMinutes. Own single-flight 5-minute pass,
+    // independent of the pruner; reads the lifecycle toggle on every pass.
+    lifecycle.registerOnce('agent-dependency-reclaim', ['database-manager', 'agent-workspace-lifecycle-bindings'],
+      async() => {
+        const { AgentDependencyReclaimRuntimeFactory } = await import('@pkg/main/agentContainerLifecycle/AgentDependencyReclaimRuntimeFactory');
+        const { AgentWorkspaceRemovalGateRegistry } = await import('@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate');
+        const scheduler = new AgentDependencyReclaimRuntimeFactory().createScheduler(AgentWorkspaceRemovalGateRegistry.shared());
+        this.agentDependencyReclaimScheduler = scheduler;
+        scheduler.start();
+        console.log('[Background] Agent dependency reclaim scheduled');
+      },
+      async() => {
+        const scheduler = this.agentDependencyReclaimScheduler;
+        this.agentDependencyReclaimScheduler = undefined;
+        await scheduler?.stop();
+        console.log('[Background] Agent dependency reclaim stopped');
       },
     );
 
@@ -118,7 +161,10 @@ export class ApplicationServiceRegistrations implements LifecycleRegistrationPro
 
     lifecycle.registerOnce('workflow-scheduler', ['database-manager'],
       async() => {
-        await getWorkflowSchedulerService().initialize();
+        const { getBackendGraphWebSocketService } = await import('@pkg/agent/services/BackendGraphWebSocketService');
+        const graph = getBackendGraphWebSocketService();
+        await graph.waitForStartupRecovery();
+        await graph.runStartupWorkflowInitialization();
         console.log('[Background] WorkflowSchedulerService initialized');
       },
       async() => { getWorkflowSchedulerService().shutdown() },
@@ -210,6 +256,18 @@ export class ApplicationServiceRegistrations implements LifecycleRegistrationPro
       async() => {
         const { getSullaAccountsClient } = await import('@pkg/main/sullaAccountsClient');
         getSullaAccountsClient().shutdown();
+      },
+    );
+
+    lifecycle.registerOnce('remote-web', ['database-manager'],
+      async() => {
+        const { remoteAccessProvider } = await import('@pkg/main/remoteWeb/RemoteAccessServiceProvider');
+        await remoteAccessProvider.getCoordinator().initialize();
+        console.log('[Background] Tailscale Remote Access service initialized');
+      },
+      async() => {
+        const { remoteAccessProvider } = await import('@pkg/main/remoteWeb/RemoteAccessServiceProvider');
+        await remoteAccessProvider.getCoordinator().shutdown();
       },
     );
   }

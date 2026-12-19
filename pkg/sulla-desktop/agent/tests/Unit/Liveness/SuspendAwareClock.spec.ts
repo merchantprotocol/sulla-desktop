@@ -14,7 +14,19 @@ const taskJob = (visibility: 'hidden' | 'tab' = 'hidden'): AgentJob => ({
   tasks: [{ agentId: 'worker', label: 'Worker', prompt: 'continue', status: 'running', threadId: 'sleep-thread', generation: 1 }],
 });
 
-afterEach(() => vi.useRealTimers());
+const recoveries: HiddenAgentWakeRecovery[] = [];
+const trackedRecovery = (...args: ConstructorParameters<typeof HiddenAgentWakeRecovery>): HiddenAgentWakeRecovery => {
+  const instance = new HiddenAgentWakeRecovery(...args);
+  recoveries.push(instance);
+  return instance;
+};
+
+afterEach(() => {
+  for (const recovery of recoveries) recovery.dispose();
+  recoveries.length = 0;
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
 
 describe('suspend-aware worker recovery', () => {
   it('does not count a simulated long system suspend as run silence', () => {
@@ -77,7 +89,7 @@ describe('suspend-aware worker recovery', () => {
     const abort = new AbortService();
     const graphState = { metadata: { delegatedJobId: job.jobId, delegatedTaskIndex: 0, modelDecisionTask: { jobId: job.jobId, taskIndex: 0, generation: 1, threadId: 'sleep-thread' }, runtimeRunnerActive: true, runtimeInterrupted: false, options: { abort } } };
     const resumed: Array<[string, number]> = [];
-    const recovery = new HiddenAgentWakeRecovery(
+    const recovery = trackedRecovery(
       { list: async() => [job, taskJob('tab')], getJob: async jobId => jobId === job.jobId ? job : undefined },
       new HiddenAgentRunInterrupter({ get: threadId => threadId === 'sleep-thread' ? graphState : undefined }),
       (current, index) => { resumed.push([current.jobId, index]) },
@@ -100,7 +112,7 @@ describe('suspend-aware worker recovery', () => {
     let markFirstStarted!: () => void;
     const firstRun = new Promise<'deferred'>(resolve => { releaseFirst = resolve });
     const firstStarted = new Promise<void>(resolve => { markFirstStarted = resolve });
-    const recovery = new HiddenAgentWakeRecovery(
+    const recovery = trackedRecovery(
       { list: async() => [job], getJob: async() => job },
       new HiddenAgentRunInterrupter({ get: threadId => threadId === 'sleep-thread' ? graphState : undefined }),
       (_current, index) => {
@@ -133,7 +145,7 @@ describe('suspend-aware worker recovery', () => {
     const job = taskJob();
     const graphState = { metadata: { delegatedJobId: job.jobId, delegatedTaskIndex: 0, modelDecisionTask: { jobId: job.jobId, taskIndex: 0, generation: 1, threadId: 'sleep-thread' }, runtimeRunnerActive: true, options: { abort: new AbortService() } } };
     let attempts = 0;
-    const recovery = new HiddenAgentWakeRecovery(
+    const recovery = trackedRecovery(
       { list: async() => [job], getJob: async() => job },
       new HiddenAgentRunInterrupter({ get: threadId => threadId === 'sleep-thread' ? graphState : undefined }),
       () => ++attempts === 1 ? 'deferred' : 'accepted',
@@ -154,7 +166,7 @@ describe('suspend-aware worker recovery', () => {
     const job = taskJob();
     const graphState = { metadata: { delegatedJobId: job.jobId, delegatedTaskIndex: 0, modelDecisionTask: { jobId: job.jobId, taskIndex: 0, generation: 1, threadId: 'sleep-thread' }, runtimeRunnerActive: true, options: { abort: new AbortService() } } };
     let attempts = 0;
-    const recovery = new HiddenAgentWakeRecovery(
+    const recovery = trackedRecovery(
       { list: async() => [job], getJob: async() => job },
       new HiddenAgentRunInterrupter({ get: threadId => threadId === 'sleep-thread' ? graphState : undefined }),
       () => {
@@ -179,7 +191,7 @@ describe('suspend-aware worker recovery', () => {
     const job = taskJob();
     const graphState = { metadata: { delegatedJobId: job.jobId, delegatedTaskIndex: 0, modelDecisionTask: { jobId: job.jobId, taskIndex: 0, generation: 1, threadId: 'sleep-thread' }, runtimeRunnerActive: true, options: { abort: new AbortService() } } };
     let attempts = 0;
-    const recovery = new HiddenAgentWakeRecovery(
+    const recovery = trackedRecovery(
       { list: async() => [job], getJob: async() => job },
       new HiddenAgentRunInterrupter({ get: threadId => threadId === 'sleep-thread' ? graphState : undefined }),
       () => ++attempts < 6 ? 'deferred' : 'accepted',
@@ -215,7 +227,7 @@ describe('suspend-aware worker recovery', () => {
     const graphState = { metadata: { delegatedJobId: job.jobId, delegatedTaskIndex: 0, modelDecisionTask: { jobId: job.jobId, taskIndex: 0, generation: 1, threadId: 'sleep-thread' }, runtimeRunnerActive: true, options: { abort: new AbortService() } } };
     let attempts = 0;
     const decisionChecks: string[] = [];
-    const recovery = new HiddenAgentWakeRecovery(
+    const recovery = trackedRecovery(
       { list: async() => [job], getJob: async() => job },
       new HiddenAgentRunInterrupter({ get: threadId => threadId === 'sleep-thread' ? graphState : undefined }),
       () => { attempts++; return 'deferred' },
@@ -236,7 +248,7 @@ describe('suspend-aware worker recovery', () => {
     const abort = new AbortService();
     const graphState = { metadata: { delegatedJobId: job.jobId, delegatedTaskIndex: 0, modelDecisionTask: { jobId: job.jobId, taskIndex: 0, generation: 1, threadId: 'sleep-thread' }, runtimeRunnerActive: true, options: { abort } } as any };
     const resumed: Array<[string, number]> = [];
-    const recovery = new HiddenAgentWakeRecovery(
+    const recovery = trackedRecovery(
       { list: async() => [job], getJob: async() => job },
       new HiddenAgentRunInterrupter({ get: threadId => threadId === 'sleep-thread' ? graphState : undefined }),
       (current, index) => { resumed.push([current.jobId, index]) },
@@ -250,4 +262,25 @@ describe('suspend-aware worker recovery', () => {
     await recovery.resume();
     expect(resumed).toEqual([[job.jobId, 0]]);
   });
+});
+
+// Story: Jonathon never loses chat continuations when suspend capture fails during wake recovery
+// Asked: 2026-12-10 · Source: wake-load epic W4 and review brief F2
+// Catches: a rejected hidden-worker capture poisoning resume before additional chat tasks dispatch
+it('dispatches chat continuation tasks when suspend capture rejects', async() => {
+  vi.useFakeTimers();
+  const chatContinuation = vi.fn().mockResolvedValue(undefined);
+  const recovery = trackedRecovery(
+    { list: async() => { throw new Error('database pausing'); }, getJob: async() => undefined },
+    new HiddenAgentRunInterrupter({ get: () => undefined }),
+    vi.fn(),
+  );
+  vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+  recovery.suspend();
+  const resumed = recovery.resume([{ id: 'chat:continue', priority: 1, run: chatContinuation }]);
+  await vi.advanceTimersByTimeAsync(0);
+  await resumed;
+
+  expect(chatContinuation).toHaveBeenCalledOnce();
 });

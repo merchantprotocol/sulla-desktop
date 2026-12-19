@@ -6,8 +6,11 @@
 // GPL-2.0-or-later (LICENSE).
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-// MUST stay the first import: it patches ipcMain before any module registers
-// a handler, so web content in browser tabs can't reach privileged IPC.
+// Install process write accounting before app imports can create startup files.
+// eslint-disable-next-line import-x/order
+import { resourceRecorderHolder } from '@pkg/main/diagnostics/installEarlyWriteMonitor';
+// Keep the IPC guard before every module that can register a handler; the
+// early filesystem monitor above does not register IPC channels.
 // eslint-disable-next-line import-x/order
 import '@pkg/main/ipcGuestGuard';
 // Side effect: registers the pinned-TLS Files transport so agent-side Files calls resolve it in Desktop main. Keep it early.
@@ -36,7 +39,7 @@ import { BackendError, FailureDetails, State } from '@pkg/backend/backend';
 import K8sFactory from '@pkg/backend/factory';
 import { getImageProcessor } from '@pkg/backend/images/imageFactory';
 import { ImageProcessor } from '@pkg/backend/images/imageProcessor';
-import { forceStopOwnedSullaRuntime } from '@pkg/backend/sullaRuntime/NativeRuntime';
+import { forceStopOwnedSullaRuntime, getOwnedRuntimePid } from '@pkg/backend/sullaRuntime/NativeRuntime';
 import { isSullaRuntimeActive, suspendSullaRuntimeOnNextStop } from '@pkg/backend/sullaRuntime/state';
 import { FatalCommandLineOptionError, LockedFieldError, updateFromCommandLine } from '@pkg/config/commandLineOptions';
 import * as audioDriver from '@pkg/main/audio-driver/init';
@@ -48,12 +51,17 @@ import { registerTabContextMenuIpc } from '@pkg/main/tabContextMenuWindow';
 import { registerModeRailTooltipIpc } from '@pkg/main/modeRailTooltipWindow';
 import { registerTeleprompterIpc } from '@pkg/main/teleprompterWindow';
 import { CaptureStudioDisplayMediaPolicy } from '@pkg/main/CaptureStudioDisplayMediaPolicy';
+import { PrivilegedSchemeRegistry } from '@pkg/main/PrivilegedSchemeRegistry';
 import { registerCaptureStudioRpc } from '@pkg/main/captureStudioRpc';
 import { registerTeleprompterTrackingIpc } from '@pkg/main/teleprompterTracking';
 import { agentWindowFromSender, isTrustedStartupSender } from '@pkg/window/agentWindowTrust';
 import { BROWSER_SESSION_PARTITION } from '@pkg/main/browserTabs/browserSession';
 import { AppStartupTelemetry } from '@pkg/main/startup/AppStartupTelemetry';
 import { DesktopBuildIdentityStartupLogger } from '@pkg/main/startup/DesktopBuildIdentityStartupLogger';
+import { ResourceRecorder } from '@pkg/main/diagnostics/ResourceRecorder';
+import { getWakeAdmission } from '@pkg/main/power/WakeAdmissionRuntime';
+import { GuestMemoryReader } from '@pkg/backend/sullaRuntime/GuestMemoryReader';
+import { sullaRuntimeDirectory } from '@pkg/backend/sullaRuntime/artifacts';
 
 import { Help } from '@pkg/config/help';
 import * as settings from '@pkg/config/settings';
@@ -169,6 +177,32 @@ Electron.app.on('open-url', (event, url) => {
 clearLoggingDirectory();
 new DesktopBuildIdentityStartupLogger(console, () => Electron.app.getVersion(), __SULLA_BUILD_COMMIT__, __SULLA_EXPECTED_VAULT_IMAGE__).log();
 
+/** Holds the small recorder dependency until the backend is constructed below. */
+class GuestMemoryReaderHolder {
+  private reader: GuestMemoryReader | null = null;
+
+  get(): GuestMemoryReader | null { return this.reader; }
+
+  set(reader: GuestMemoryReader): void {
+    if (this.reader) throw new Error('GuestMemoryReader is already bound');
+    this.reader = reader;
+  }
+}
+
+const guestMemoryReaderHolder = new GuestMemoryReaderHolder();
+const resourceRecorder = new ResourceRecorder(
+  Electron.app,
+  Electron.powerMonitor,
+  paths.logs,
+  sullaRuntimeDirectory,
+  () => Electron.app.getPath('userData'),
+  paths.cache,
+  Electron.webContents,
+  getOwnedRuntimePid,
+);
+resourceRecorder.setGuestMemoryReaderGetter(() => guestMemoryReaderHolder.get());
+resourceRecorderHolder.adoptRecorder(resourceRecorder);
+
 const SNAPSHOT_OPERATION = 'Snapshot operation in progress';
 
 const ipcMainProxy = getIpcMainProxy(console);
@@ -182,6 +216,11 @@ function getStartupProgressHub() {
   return getStartupProgressHubInstance(snapshot => window.send('startup-progress', snapshot));
 }
 const k8smanager = newK8sManager();
+guestMemoryReaderHolder.set(new GuestMemoryReader({
+  runtimeBinary: paths.sullaRuntime,
+  backendState: () => k8smanager.state,
+  runtimePid: getOwnedRuntimePid,
+}));
 configureRemoteSupportRuntime(k8smanager);
 const firstRunCoordinator = new FirstRunCoordinator();
 
@@ -234,12 +273,8 @@ if (process.platform === 'linux') {
   });
 }
 
-// Scheme must be registered before the app is ready
-Electron.protocol.registerSchemesAsPrivileged([
-  { scheme: 'app', privileges: { secure: true, standard: true } },
-  { scheme: 'sulla-files-media', privileges: { secure: true, standard: true, supportFetchAPI: true, stream: true } },
-  { scheme: 'sulla-files-preview', privileges: { secure: true, standard: true, supportFetchAPI: true } },
-]);
+// Schemes must be registered once before the app is ready (Electron overwrites earlier calls).
+new PrivilegedSchemeRegistry(Electron.protocol).register();
 
 process.on('unhandledRejection', (reason: any, promise: any) => {
   if (reason?.code === '57P01') {
@@ -330,18 +365,6 @@ mainEvents.on('settings-update', async(newSettings) => {
 mainEvents.handle('settings-fetch', () => {
   return Promise.resolve(cfg);
 });
-
-Electron.protocol.registerSchemesAsPrivileged([{ scheme: 'app', privileges: { secure: true, standard: true } }, {
-  scheme:     'x-sulla-extension',
-  privileges: {
-    standard:            true,
-    secure:              true,
-    bypassCSP:           true,
-    allowServiceWorkers: true,
-    supportFetchAPI:     true,
-    corsEnabled:         true,
-  },
-}]);
 
 // /////////////////////////////////////////////////////////////////////////////
 // SULLA DESKTOP - START
@@ -538,6 +561,10 @@ function writeSullaWebRequestEvent(event: SullaWebRequestLogEvent): void {
 }
 
 Electron.app.whenReady().then(() => {
+  // Install the shared launch gate's power hooks independently of recorder
+  // sampling so guest cache invalidation still runs when recording is disabled.
+  getWakeAdmission();
+  resourceRecorder.start();
   startRemoteSupport();
   if (isFirstRunTestInstance()) Electron.app.dock?.setBadge('TEST');
   const session = Electron.session.defaultSession;
@@ -1534,6 +1561,8 @@ Electron.app.on('before-quit', async(event) => {
     }
   }
 });
+
+Electron.app.on('will-quit', () => resourceRecorder.stop());
 
 Electron.app.on('window-all-closed', () => {
   // On macOS, hide the dock icon.

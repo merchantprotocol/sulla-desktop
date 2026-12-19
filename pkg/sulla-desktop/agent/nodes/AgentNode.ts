@@ -4,12 +4,14 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { BaseNode } from './BaseNode';
-import { runSubconsciousMiddleware, runV7MemoryWriter } from '../middleware/SubconsciousMiddleware';
-import { isTerminalAgentTurn } from './agentTurnEnd';
+import { runSubconsciousMiddleware } from '../middleware/SubconsciousMiddleware';
 import { throwIfAborted } from '../services/AbortService';
 import { AGENT_ERROR_MESSAGE_PREFIX } from '../workflow/agentNodeError';
 import { isContainerLifecycleLost } from '../languagemodels/cliFaultRecovery';
-import { isOverheardProtocolTurn, stripProtocolTags, unwrapFormattedDoneReply } from '../utils/stripProtocolTags';
+import { QuotaWaitParkingPolicy } from '../services/QuotaWaitParkingPolicy';
+import { TurnOutputCounter } from '../services/TurnOutputCounter';
+import { OverheardTurnPolicy } from '../utils/OverheardTurnPolicy';
+import { isOverheardProtocolTurn, stripProtocolTags, stripProtocolTagsForUi, unwrapFormattedDoneReply } from '../utils/stripProtocolTags';
 import { requeuePendingSteers } from '../utils/steerChannel';
 import { logVoiceSpan } from '../utils/voiceTurn';
 import { TurnHopTiming } from '../utils/turnHopTiming';
@@ -58,8 +60,8 @@ const NO_ANSWER_DIAGNOSTIC = "I couldn't produce a reply for this turn.";
  *   - Loops on itself until DONE or BLOCKED
  */
 export class AgentNode extends BaseNode {
-  constructor() {
-    super('agent', 'Agent');
+  constructor(overheardPolicy: OverheardTurnPolicy = new OverheardTurnPolicy()) {
+    super('agent', 'Agent', undefined, undefined, undefined, overheardPolicy);
   }
 
   async execute(state: BaseThreadState): Promise<NodeResult<BaseThreadState>> {
@@ -97,19 +99,7 @@ export class AgentNode extends BaseNode {
     // ----------------------------------------------------------------
     // Determine chat mode for voice section injection
     const controller = this.getChatController();
-    const inputSource = (state.metadata as any).inputSource ?? '';
-    const voiceMode = (state.metadata as any).voiceMode ?? '';
-    let chatMode: 'text' | 'voice' | 'secretary' | 'intake' = 'text';
-    // 'voice' is what the chat surfaces send for spoken turns; 'microphone' is the
-    // sensory/relay spelling. Both mean the user is talking — answer in voice mode.
-    if (inputSource === 'microphone' || inputSource === 'voice') {
-      chatMode = (voiceMode === 'secretary' || voiceMode === 'intake') ? voiceMode : 'voice';
-    } else if (inputSource === 'secretary-analysis' || voiceMode === 'secretary') {
-      // Only the periodic transcript analysis is an extraction turn. Wake-word
-      // commands and private messages from the Secretary tab ('secretary-wake',
-      // 'secretary-chat') are questions for Sulla and get a normal reply.
-      chatMode = 'secretary';
-    }
+    const chatMode = this.overheardPolicy.resolveChatMode(state);
     controller.setMode(chatMode);
 
     // Build system prompt via section-based builder.
@@ -186,7 +176,7 @@ export class AgentNode extends BaseNode {
 
     const agentResultText = typeof agentResult === 'string' ? agentResult : '';
     const agentOutcome = this.extractAgentOutcome(agentResultText);
-    let userVisibleResultText = this.toUserVisibleAgentMessage(agentResultText, agentOutcome);
+    let userVisibleResultText = this.toUserVisibleAgentMessage(agentResultText, agentOutcome, state);
     const replyTurnStartIndex = this.getReplyTurnStartIndex(state);
     const replyTurnMessage = replyTurnStartIndex === null ? null : state.messages[replyTurnStartIndex - 1] as any;
     const replyTurnId = typeof replyTurnMessage?.id === 'string' && replyTurnMessage.id.trim()
@@ -196,18 +186,22 @@ export class AgentNode extends BaseNode {
       || (agentOutcome.status === 'in_progress' && !state.metadata.hadToolCalls);
     const missingInteractiveReply = isTerminalWithoutReply
       && !userVisibleResultText.trim()
-      && this.requiresVisibleInteractiveReply(state, replyTurnId)
+      && this.requiresVisibleInteractiveReply(state, replyTurnId, replyTurnMessage)
       && !this.hasCurrentTurnAssistantReply(state, replyTurnStartIndex)
       && !this.hasDeliveredInlineFileReferenceForCurrentTurn(state, replyTurnId)
       && !this.hasExplicitAlternateDisposition(state, agentResultText);
 
     if (missingInteractiveReply) {
       userVisibleResultText = NO_ANSWER_DIAGNOSTIC;
+      new TurnOutputCounter(state.metadata as any).record();
       // The model response may have completed without a streamable final text.
       // Surface the diagnostic, but keep the terminal outcome so tools aren't
       // re-run in an attempt to manufacture another answer.
       try {
-        await this.wsChatMessage(state, userVisibleResultText, 'assistant', 'text', { standaloneReply: true });
+        await this.wsChatMessage(state, userVisibleResultText, 'assistant', 'text', {
+          standaloneReply: true,
+          agentReporting:  'brief',
+        });
       } catch (error) {
         console.warn('[AgentNode] Failed to emit missing-reply diagnostic:', error);
       }
@@ -230,7 +224,9 @@ export class AgentNode extends BaseNode {
       status_note:          statusNote,
       response:             missingInteractiveReply
         ? userVisibleResultText
-        : agentOutcome.status === 'done' ? stripProtocolTags(agentResultText) : null,
+        : agentOutcome.status === 'done'
+          ? (userVisibleResultText || stripProtocolTags(agentResultText))
+          : null,
       updatedAt:            Date.now(),
     };
 
@@ -266,20 +262,18 @@ export class AgentNode extends BaseNode {
         state.messages = [];
       }
       const normalizedUserVisibleResult = userVisibleResultText.trim();
-      const stripWrapperXml = (text: string): string => text
-        .replace(AGENT_DONE_XML_REGEX, '')
-        .replace(AGENT_BLOCKED_XML_REGEX, '')
-        .replace(AGENT_CONTINUE_XML_REGEX, '')
-        .trim();
+      const currentTurnMessages = replyTurnStartIndex === null
+        ? state.messages
+        : state.messages.slice(replyTurnStartIndex);
 
-      const alreadyStored = state.messages.some((msg: any) => {
+      const alreadyStored = currentTurnMessages.some((msg: any) => {
         if (msg.role !== 'assistant') return false;
-        // Match string content (strip wrapper XML so raw responses match their stripped counterparts)
-        if (typeof msg.content === 'string' && stripWrapperXml(msg.content) === normalizedUserVisibleResult) return true;
+        // Match string content (strip protocol tags so raw responses match their stripped counterparts)
+        if (typeof msg.content === 'string' && stripProtocolTagsForUi(msg.content).trim() === normalizedUserVisibleResult) return true;
         // Match text inside native content arrays (e.g. [{ type: 'text', text: '...' }, { type: 'tool_use', ... }])
         if (Array.isArray(msg.content)) {
           return msg.content.some((block: any) =>
-            block?.type === 'text' && typeof block.text === 'string' && stripWrapperXml(block.text) === normalizedUserVisibleResult,
+            block?.type === 'text' && typeof block.text === 'string' && stripProtocolTagsForUi(block.text).trim() === normalizedUserVisibleResult,
           );
         }
         return false;
@@ -315,28 +309,6 @@ export class AgentNode extends BaseNode {
     }
 
     // ----------------------------------------------------------------
-    // POST-TURN — the v7 memory writer sees the COMPLETED exchange
-    // ----------------------------------------------------------------
-    // state.messages now holds the whole turn (user message + this agent's
-    // response + any tool results), so fire the v7 writer here to process
-    // what actually happened — not the pre-turn state the middleware used to see.
-    // Only when the loop has truly ended, never on intermediate tool-call
-    // iterations; fire-and-forget, since the response is already out. "Ended"
-    // must match the graph's own exit rule: a reply with no wrapper and no
-    // in-graph tool calls also ends the turn (the edge defaults it to done).
-    // CLI providers (Claude Code, Codex) run their tools inside the CLI, so
-    // their turns routinely take that path — gating on the wrapper alone
-    // silently skipped every post-turn writer.
-    if (!state.metadata.supportSessionId && isTerminalAgentTurn(agentOutcome.status, !!state.metadata.hadToolCalls)) {
-      try {
-        const includeObservations = await this.shouldInjectObservationsForAgent(state);
-        runV7MemoryWriter(state, { includeObservations });
-      } catch (err) {
-        console.warn('[AgentNode] post-turn v7 memory writer failed to launch:', err);
-      }
-    }
-
-    // ----------------------------------------------------------------
     // 3. LOG
     // ----------------------------------------------------------------
     const executionTimeMs = Date.now() - startTime;
@@ -360,22 +332,30 @@ export class AgentNode extends BaseNode {
         persistAssistantToGraph: true,
       };
 
-      // Find the last assistant message BEFORE the LLM call (for dedup).
+      // Find the last assistant message in the CURRENT turn BEFORE the LLM call (for dedup).
+      // Stop at any non-tool user message so consecutive identical replies across separate
+      // turns (such as repeated heartbeat check-ins) are never dropped as duplicates.
       // Content may be a string OR a native content array (when tool_use blocks are present).
       let lastAssistantText: string | null = null;
       TurnHopTiming.mark(state, 'AgentNode.lastAssistantText.scan.start');
       for (let i = state.messages.length - 1; i >= 0; i--) {
-        const msg = state.messages[i];
+        const msg = state.messages[i] as any;
+        if (msg.role === 'user') {
+          const isToolResult = msg.metadata?.kind === 'tool_result'
+            || (Array.isArray(msg.content) && msg.content.some((block: any) => block?.type === 'tool_result'));
+          if (!isToolResult) break;
+          continue;
+        }
         if (msg.role === 'assistant') {
           if (typeof msg.content === 'string') {
-            lastAssistantText = stripProtocolTags(msg.content).trim();
+            lastAssistantText = stripProtocolTagsForUi(msg.content).trim();
           } else if (Array.isArray(msg.content)) {
             // Extract text from native content blocks: [{ type: 'text', text: '...' }, { type: 'tool_use', ... }]
             const textParts = (msg.content as any[])
               .filter((b: any) => b?.type === 'text' && typeof b.text === 'string')
               .map((b: any) => b.text);
             if (textParts.length > 0) {
-              lastAssistantText = stripProtocolTags(textParts.join('\n')).trim();
+              lastAssistantText = stripProtocolTagsForUi(textParts.join('\n')).trim();
             }
           }
           break;
@@ -408,7 +388,7 @@ export class AgentNode extends BaseNode {
       // identical to the immediately previous assistant message (AGENT_CONTINUE
       // causes a second LLM turn that regenerates identical text).
       const agentOutcome = this.extractAgentOutcome(reply.content);
-      const userVisibleText = this.toUserVisibleAgentMessage(reply.content, agentOutcome);
+      const userVisibleText = this.toUserVisibleAgentMessage(reply.content, agentOutcome, state);
       const producer = (reply.metadata as any).producer as ProducerIdentity | undefined;
       if (userVisibleText?.trim()) {
         const isDuplicate = lastAssistantText !== null &&
@@ -457,6 +437,28 @@ export class AgentNode extends BaseNode {
 
       const errorMsg = error instanceof Error ? error.message : String(error);
       console.error('[AgentNode] Execution failed:', errorMsg);
+
+      // The model diagnostics layer records the provider wait before this
+      // catch. Surface it as a durable parked state, not a generic retry hint.
+      const quotaWaitPolicy = new QuotaWaitParkingPolicy();
+      const quotaWait = quotaWaitPolicy.hasActiveWaitRefusal(error)
+        ? await quotaWaitPolicy.recordRefusal(state, error)
+        : undefined;
+      if (quotaWait) {
+        const statusText = quotaWait.statusText;
+        const resetTime = statusText.slice(statusText.lastIndexOf(' at ') + 4);
+        const unblockText = `Sulla will resume this agent automatically after the provider wait clears. Next eligible time: ${ resetTime }.`;
+        quotaWaitPolicy.recordWaitState(state, quotaWait);
+        state.metadata.cycleComplete = true;
+        state.metadata.waitingForUser = !(state.metadata as any).isSubAgent;
+        if (!quotaWait.quiet) {
+          state.messages.push({ role: 'assistant', content: statusText, metadata: {
+            nodeId: this.id, nodeName: this.name, kind: 'quota_wait', timestamp: Date.now(),
+          } } as ChatMessage);
+          await this.wsChatMessage(state, statusText, 'assistant');
+        }
+        return `<AGENT_BLOCKED><BLOCKER_REASON>${ statusText }</BLOCKER_REASON><UNBLOCK_REQUIREMENTS>${ unblockText }</UNBLOCK_REQUIREMENTS></AGENT_BLOCKED>`;
+      }
 
       // Surface the error to the user instead of silently dying
       const userMessage = `${ AGENT_ERROR_MESSAGE_PREFIX }: ${ errorMsg }. Please try again or switch to a different model.`;
@@ -585,33 +587,45 @@ export class AgentNode extends BaseNode {
       blockerReason:       string | null;
       unblockRequirements: string | null;
     },
+    state?: BaseThreadState,
   ): string {
     if (!rawResultText) {
       return '';
     }
 
-    const proseWithoutWrappers = rawResultText
-      .replace(AGENT_DONE_XML_REGEX, '')
-      .replace(AGENT_BLOCKED_XML_REGEX, '')
-      .replace(AGENT_CONTINUE_XML_REGEX, '')
-      .trim();
+    const visibleProse = stripProtocolTagsForUi(rawResultText).trim();
+    const isOverheard = isOverheardProtocolTurn(rawResultText);
+
+    // Voice silent turns stay completely invisible even when <AGENT_DONE> carries
+    // a non-empty technical summary.
+    if (this.overheardPolicy.allowsSilentOverheard(state) && isOverheard && !visibleProse) {
+      return '';
+    }
+
+    const extractedOverheard = !visibleProse && isOverheard
+      ? this.overheardPolicy.extractOverheardText(rawResultText)
+      : '';
+    const sanitizedSummary = outcome.summary ? stripProtocolTagsForUi(outcome.summary).trim() : '';
+    const sanitizedStatusReport = outcome.statusReport ? stripProtocolTagsForUi(outcome.statusReport).trim() : '';
+    const sanitizedBlockerReason = outcome.blockerReason ? stripProtocolTagsForUi(outcome.blockerReason).trim() : '';
+    const sanitizedUnblockRequirements = outcome.unblockRequirements ? stripProtocolTagsForUi(outcome.unblockRequirements).trim() : '';
 
     let visibleMessage: string;
     if (outcome.status === 'done') {
       const formattedReply = unwrapFormattedDoneReply(rawResultText);
       visibleMessage = formattedReply !== null
-        ? stripProtocolTags(formattedReply)
-        : proseWithoutWrappers || outcome.summary || '';
+        ? stripProtocolTagsForUi(formattedReply)
+        : visibleProse || extractedOverheard || sanitizedSummary || '';
     } else if (outcome.status === 'continue') {
-      visibleMessage = proseWithoutWrappers || outcome.statusReport || outcome.summary || 'Continuing.';
+      visibleMessage = visibleProse || extractedOverheard || sanitizedStatusReport || sanitizedSummary || 'Continuing.';
     } else if (outcome.status === 'blocked') {
       // Preserve any prose the agent wrote before the AGENT_BLOCKED wrapper —
       // this is the agent's explanation or question to the user, critical for
       // training data and user context.
       const parts = [
-        proseWithoutWrappers,
-        outcome.blockerReason,
-        outcome.unblockRequirements,
+        visibleProse || extractedOverheard,
+        sanitizedBlockerReason,
+        sanitizedUnblockRequirements,
       ]
         .filter((part): part is string => Boolean(part && part.trim()))
         .map(part => part.trim());
@@ -621,7 +635,7 @@ export class AgentNode extends BaseNode {
         visibleMessage = 'Blocked.';
       }
     } else {
-      visibleMessage = proseWithoutWrappers;
+      visibleMessage = visibleProse || extractedOverheard;
     }
 
     return this.isNoResponseRequestedText(visibleMessage) ? '' : visibleMessage;
@@ -649,9 +663,15 @@ export class AgentNode extends BaseNode {
     return null;
   }
 
-  private requiresVisibleInteractiveReply(state: BaseThreadState, currentTurnId: string | null): boolean {
+  private requiresVisibleInteractiveReply(
+    state: BaseThreadState,
+    currentTurnId: string | null,
+    replyTurnMessage?: any,
+  ): boolean {
     const metadata = state.metadata as any;
     const inputSource = String(metadata.inputSource || '').trim().toLowerCase();
+    const isInteractiveSource = inputSource === 'keyboard'
+      || this.overheardPolicy.isDesktopChatHeartbeatTurn(state, replyTurnMessage);
     const activeWorkflow = metadata.activeWorkflow;
     const workflowStatus = String(activeWorkflow?.status || '').trim().toLowerCase();
     const completedWorkflowStatuses = ['completed', 'done', 'failed', 'cancelled', 'stopped'];
@@ -665,7 +685,7 @@ export class AgentNode extends BaseNode {
       && metadata.desktopChatVisible === true
       && !!String(metadata.threadId || '').trim()
       && !!String(metadata.wsChannel || '').trim()
-      && inputSource === 'keyboard'
+      && isInteractiveSource
       && !metadata.workflowNodeId
       && !metadata.scopedWorkflowId
       && !metadata.workflowExecutionId
@@ -709,7 +729,7 @@ export class AgentNode extends BaseNode {
     const metadata = state.metadata as any;
     const doneBlock = AGENT_DONE_XML_REGEX.exec(resultText)?.[1] || resultText;
     const needsUserInput = /^Needs user input:\s*yes\s*$/im.test(doneBlock);
-    if (needsUserInput || isOverheardProtocolTurn(resultText)) return true;
+    if (needsUserInput || (this.overheardPolicy.allowsSilentOverheard(state) && isOverheardProtocolTurn(resultText))) return true;
     if (metadata.waitingForUser === true || metadata.delegatedContractReturned === true || metadata.delegatedJobId) return true;
     if (metadata.activeWorkflow?.humanInputWait || metadata.activeWorkflow?.status === 'running') return true;
     return false;

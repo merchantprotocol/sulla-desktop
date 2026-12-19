@@ -12,6 +12,7 @@ COPY pkg/sulla-desktop/runtime/relayProtocol.ts ./pkg/sulla-desktop/runtime/rela
 COPY pkg/sulla-desktop/runtime/relayTunnelClient.ts ./pkg/sulla-desktop/runtime/relayTunnelClient.ts
 COPY pkg/sulla-desktop/runtime/LateToolResultStore.ts ./pkg/sulla-desktop/runtime/LateToolResultStore.ts
 COPY packages/runtime-protocol/src/toolDeadlinePolicy.ts ./packages/runtime-protocol/src/toolDeadlinePolicy.ts
+COPY packages/runtime-protocol/src/humanWaitHeartbeat.ts ./packages/runtime-protocol/src/humanWaitHeartbeat.ts
 RUN cd services/sulla-relay && npm run build && npm prune --omit=dev
 
 FROM node:22-alpine AS runtime

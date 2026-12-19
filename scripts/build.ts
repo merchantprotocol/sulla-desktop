@@ -62,6 +62,12 @@ class Builder {
     await simpleSpawn('bash', ['scripts/build-audio-native.sh']);
   }
 
+  async copyRemoteWebAssets() {
+    const src = path.resolve('pkg/sulla-desktop/remote-web');
+    const dest = path.resolve(buildUtils.distDir, 'app', 'remote-web');
+    await fs.cp(src, dest, { recursive: true, force: true });
+  }
+
   async build() {
     console.log('Building...');
     buildUtils.isDevelopment = false;
@@ -70,6 +76,7 @@ class Builder {
     await this.buildRenderer();
     await buildUtils.buildPreload();
     await buildUtils.buildMain();
+    await this.copyRemoteWebAssets();
     await buildUtils.buildCli();
   }
 

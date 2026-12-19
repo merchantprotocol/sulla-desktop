@@ -66,7 +66,6 @@ describe.skipIf(!databaseUrl)('Files folder guidance and collection settings rou
       collectionId: fixture.collectionId, path, targetId: entry.folderId, baseRevision, set: { description: 'mount', naming_hint: 'mount hint' },
     } });
     const old = await mountRead();
-    expect((await guidance({ description: 'blind' })).status).toBe(428);
     const selected = await guidance({ description: 'guidance', namingHint: 'guidance hint', expectedRevision: entry.revision });
     expect(selected.status).toBe(200);
     expect((await mountWrite(old.body.revision)).status).toBe(409);
@@ -96,5 +95,22 @@ describe.skipIf(!databaseUrl)('Files folder guidance and collection settings rou
     expect(where.body).toMatchObject({ suggestedFilename: 'alpha-launch.md', suggestedPath: 'projects/alpha/alpha-launch.md' });
     const map = (await fixture.request('/v1/folders/map')).body;
     expect(map.map((row:any) => row.path)).toEqual(expect.arrayContaining(['', 'projects', 'projects/alpha']));
+  });
+
+  // Story: Folder guidance saves with no expected revision, a stale named revision still gets 409 and a malformed one 400.
+  // Asked: 2026-12-16 2:14 PM · Source: Sulla Desktop chat (PR #4048)
+  // Catches: the guidance route answering 428 without expectedRevision, or ignoring a stale named revision.
+  it('saves folder guidance with no expected revision and keeps the stale-409 and malformed-400', async() => {
+    const path = 'guidance-nobase';
+    expect((await createFolder({ path, description: 'original' })).status).toBe(201);
+    const entry = (await folders()).body.find((row:any) => row.path === path);
+    const guidance = (body:object) => fixture.request(`/v1/folders/${ entry.folderId }/description`, 'PATCH', { body });
+    const blind = await guidance({ description: 'applied blind', namingHint: 'blind hint' });
+    expect(blind.status).toBe(200);
+    expect(blind.body).toMatchObject({ description: 'applied blind', namingHint: 'blind hint' });
+    // A mount metadata write moves the folder revision; naming the pre-write revision is now stale.
+    expect((await fixture.request('/v1/fuse/metadata/cas', 'PUT', { body: { collectionId: fixture.collectionId, path, set: { description: 'moved on' } } })).status).toBe(200);
+    expect((await guidance({ description: 'stale', expectedRevision: blind.body.revision })).status).toBe(409);
+    expect((await guidance({ description: 'bad', expectedRevision: 'abc' })).status).toBe(400);
   });
 });

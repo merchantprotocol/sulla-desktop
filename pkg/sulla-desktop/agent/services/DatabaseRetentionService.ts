@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { SubjectMemorySentModel } from '../database/models/SubjectMemorySentModel';
 import { WorkflowCheckpointModel } from '../database/models/WorkflowCheckpointModel';
 import { AgentJobRetentionRepository } from '../app/Repositories/AgentJobRetentionRepository';
 import { agentJobProvider } from '../app/Providers/AgentJobServiceProvider';
@@ -14,7 +13,6 @@ import { postgresClient } from '../database/PostgresClient';
 export class DatabaseRetentionService {
   private timer: ReturnType<typeof setInterval> | undefined;
   private running = false;
-  private readonly sentLedger = new SubjectMemorySentModel();
   // The repository needs the live Postgres connection; built lazily on the first pass.
   private agentJobsRepository: AgentJobRetentionRepository | undefined;
   private get agentJobs(): AgentJobRetentionRepository {
@@ -46,7 +44,6 @@ export class DatabaseRetentionService {
     this.running = true;
     try {
       const deadline = Date.now() + 20_000;
-      await this.drainBatches(() => this.sentLedger.deleteExpiredBatch(), 500, deadline);
       await this.drainBatches(() => WorkflowCheckpointModel.deleteExpiredBatch(), 250, deadline);
       const deletedJobs = await this.agentJobs.drainExpired();
       if (deletedJobs > 0) agentJobProvider.states.touch();

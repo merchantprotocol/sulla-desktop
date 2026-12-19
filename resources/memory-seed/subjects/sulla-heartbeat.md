@@ -16,7 +16,7 @@ Sulla has two distinct heartbeat systems. A chat heartbeat belongs to one thread
 - A running graph pauses the chat timer. When it stops, a new full interval starts and no held beat is delivered.
 - The chat heartbeat tool also registers relay or background threads that have no open Desktop tab.
 - The autonomous Heartbeat agent uses the `heartbeat` graph and channel, and follows the north star plus at most three measurable active goals.
-- The autonomous agent records ideas, experiments, evidence, and verdicts in `Projects/heartbeat-idea-lab/` in Files.
+- The autonomous agent records ideas, experiments, evidence, and verdicts in `Memory/sulla/heartbeat-idea-lab/` in Files (indexed concisely in `Memory/MEMORY.md` while active, keeping `Projects/` strictly for human-facing deliverables).
 - Message the autonomous agent with a channel message such as `<channel:heartbeat>Evidence and requested outcome.</channel:heartbeat>`.
 
 ## Rules

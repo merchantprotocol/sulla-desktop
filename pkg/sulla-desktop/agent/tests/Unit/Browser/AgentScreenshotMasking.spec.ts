@@ -116,9 +116,10 @@ describe('agent screenshot masking preference', () => {
     await bridge.captureScreenshot();
 
     expect(webContents.executeJavaScript).toHaveBeenCalledTimes(2);
-    expect(webContents.executeJavaScript.mock.calls[0][0]).toContain('input[type=');
-    expect(webContents.executeJavaScript.mock.calls[0][0]).toContain('data-sulla-field-redaction');
-    expect(webContents.executeJavaScript.mock.calls[1][0]).toContain('data-sulla-field-redaction');
+    const scripts = webContents.executeJavaScript.mock.calls as unknown as Array<[string]>;
+    expect(scripts[0][0]).toContain('input[type=');
+    expect(scripts[0][0]).toContain('data-sulla-field-redaction');
+    expect(scripts[1][0]).toContain('data-sulla-field-redaction');
     expect(capture).toHaveBeenCalledOnce();
   });
 

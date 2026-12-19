@@ -78,7 +78,7 @@
             </option>
           </select>
           <EnvironmentPicker
-            v-if="remoteChat.available.value || remoteChat.remote.value"
+            v-if="showEnvironmentPicker"
             :selected="remoteSelected"
             :devices="remoteDevices"
             :bound="Boolean(remoteChat.bound.value || controller.messages.value.length)"
@@ -178,6 +178,8 @@
           <div class="composer-halo composer-halo--stalled" aria-hidden="true" />
           <div
           :class="['composer', 'composer-pill', { recording: isRecording }]"
+          :data-sulla-active-mic="isRecording || screenRecording ? 'true' : 'false'"
+          :data-sulla-draft-dirty="draftDirty ? 'true' : 'false'"
           @mousedown="focusFromBar"
         >
           <span class="glyph">—</span>
@@ -207,7 +209,7 @@
             @stop="stopVoice(true)"
           />
 
-          <div class="composer-tools" :class="{ 'remote-enabled': remoteChat.available.value || remoteChat.remote.value }">
+          <div class="composer-tools" :class="{ 'remote-enabled': showEnvironmentPicker }">
             <HeartbeatControl />
             <ComposerMic :live="isRecording" @toggle="toggleVoice" />
             <ComposerSend
@@ -294,7 +296,7 @@ const threadActivity = inject(THREAD_AGENT_ACTIVITY_KEY, null);
 const statusThreadId = computed(() => activityContext.backendThreadId?.value);
 const statusCheckIns = computed(() => threadActivity?.checkIns.value ?? []);
 const remoteTransport: RemoteChatTransport = {
-  connect: bound => ipcRenderer.invoke('remote-chat:connect', bound),
+  connect: () => ipcRenderer.invoke('remote-chat:connect'),
   send: frame => ipcRenderer.invoke('remote-chat:send', frame),
   listen: receive => {
     const listener = (_event: unknown, frame: Record<string, unknown>) => receive(frame);
@@ -385,15 +387,24 @@ const glowSubscriptions = [
     glow.streamed();
   }),
   controller.on('messageUpdated', ({ messageId, patch }) => {
+    const hasTextPatch = 'text' in patch && typeof patch.text === 'string';
+    if (patch.kind !== 'streaming' && !hasTextPatch) return;
+    const messages = controller.messages.value;
+    let message: (typeof messages)[number] | undefined;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].id === messageId) {
+        message = messages[i];
+        break;
+      }
+    }
     const id = String(messageId);
-    const message = controller.messages.value.find(candidate => candidate.id === messageId);
     if (patch.kind === 'streaming') {
       const text = message && 'text' in message && typeof message.text === 'string' ? message.text : undefined;
       if (text !== undefined) streamedTextLengths.set(id, text.length);
       glow.streamed();
       return;
     }
-    if ((message?.kind !== 'streaming' && message?.kind !== 'sulla') || !('text' in patch) || typeof patch.text !== 'string') return;
+    if ((message?.kind !== 'streaming' && message?.kind !== 'sulla') || !hasTextPatch || typeof patch.text !== 'string') return;
     const previousLength = streamedTextLengths.get(id);
     if (previousLength !== undefined && patch.text.length > previousLength) glow.streamed();
     streamedTextLengths.set(id, patch.text.length);
@@ -402,6 +413,7 @@ const glowSubscriptions = [
 const modelKey = (model: RemoteModel) => JSON.stringify([model.providerId, model.modelId]);
 const remoteModelKey = computed(() => remoteChat.model.value ? modelKey(remoteChat.model.value) : '');
 const remoteDevices = remoteChat.pickerDevices;
+const showEnvironmentPicker = computed(() => remoteDevices.value.length > 0 || remoteChat.remote.value);
 const remoteSelected = computed<RemoteDevice | undefined>(() => {
   const id = remoteChat.bound.value?.deviceId ?? remoteChat.selected.value?.id;
   if (!id) return undefined;
@@ -490,6 +502,13 @@ const placeholder = computed(() => {
 const canSendDraft = computed(() => !filesImporting.value && (remoteChat.remote.value
   ? !!draft.value.trim() && !controller.staged.value.length && !useCases.intent.value && !replyTo.value && remoteChat.canSend()
   : (draft.value.trim().length > 0 || controller.staged.value.length > 0 || !!useCases.intent.value)));
+// Unsent composer state lives only in this renderer. Hidden-tab release reads this
+// bit (via the data-sulla-draft-dirty attribute) so it never closes a tab with typed
+// text, staged files, a reply target or a partly filled use-case intent.
+const draftDirty = computed(() => draft.value.trim().length > 0
+  || controller.staged.value.length > 0
+  || !!replyTo.value
+  || !!useCases.intent.value);
 // The Send button turns into Continue only for a local run paused at its step
 // limit with nothing typed; it resumes on click only, never on Enter.
 const canContinueFromSend = computed(() => !remoteChat.remote.value && canContinue(controller.runState.value));
@@ -843,6 +862,7 @@ function stopVoice(commit: boolean): void {
   void voiceAdapter.stop(commit);
 }
 
+// Hidden mounted tabs keep only the existing identity check; never refresh the remote chat session from a hidden tab.
 const refreshRemote = () => { if (tabActive?.value !== false) void remoteChat.refresh(); else void ipcRenderer.invoke('remote-chat:check-identity').catch(() => undefined) };
 const resumeRemote = () => { if (tabActive?.value !== false) void remoteChat.refresh(true) };
 let remoteRefreshTimer: ReturnType<typeof setInterval>;

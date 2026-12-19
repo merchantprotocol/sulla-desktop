@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { parseDurableFileReferences } from './filesReferences';
+import { MessageTimestampPolicy } from './MessageTimestampPolicy';
 import type { ChatMessage } from '@pkg/agent/database/registry/AgentPersonaRegistry';
 import type { ProducerIdentity } from '@pkg/agent/types/ProducerIdentity';
 import { asAttachmentId, asMessageId } from '@pkg/pages/chat/types/chat';
@@ -40,6 +41,8 @@ export class BackendMessageProjector {
   private readonly firstCompletedAt = new Map<string, number>();
   private readonly seenRunning = new Set<string>();
 
+  constructor(private readonly timestamps: MessageTimestampPolicy = new MessageTimestampPolicy()) {}
+
   project(input: ChatMessage, context: BackendMessageProjectionContext): BackendMessageProjection {
     const b = input as BackendMessage;
     const id = asMessageId(b.id);
@@ -70,10 +73,12 @@ export class BackendMessageProjector {
         id: item.attachmentId ?? this.attachmentId(b.id, index + (b.image ? 1 : 0)),
         name: item.name ?? item.path, size: '', kind: kindFromName(item.name ?? item.path), fileRef: item,
       }));
+      const userMeta = this.userMetadata(b.metadata);
       return { handled: true, message: {
         id, kind: 'user', createdAt,
         text: context.userText?.(b.content ?? '', b.voiceIdentity) ?? b.content ?? '',
         ...(b.voiceIdentity ? { voiceIdentity: b.voiceIdentity } : {}),
+        ...(userMeta ? { metadata: userMeta } : {}),
         attachments: attachments.length ? attachments : undefined,
       } as UserMessage };
     }
@@ -226,12 +231,32 @@ export class BackendMessageProjector {
 
   private stableCreatedAt(backendId: string, createdAt?: number): number {
     const existing = this.firstSeenAt.get(backendId);
-    if (existing !== undefined) return existing;
-    const now = Date.now();
-    const minted = createdAt ?? Number(/^(?:user_)?(\d{13})_/.exec(backendId)?.[1]);
-    const at = minted > 1_500_000_000_000 && minted <= now + 60_000 ? minted : now;
+    if (existing !== undefined) {
+      if (this.timestamps.isValidTimestamp(createdAt) && createdAt < existing) {
+        this.firstSeenAt.set(backendId, createdAt);
+        return createdAt;
+      }
+      return existing;
+    }
+    const at = this.timestamps.resolveStableCreatedAt(backendId, createdAt);
     this.firstSeenAt.set(backendId, at);
     return at;
+  }
+
+  private userMetadata(metadata: unknown): UserMessage['metadata'] | undefined {
+    if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return undefined;
+    const record = metadata as Record<string, unknown>;
+    const inputProducerId = typeof record.inputProducerId === 'string' && record.inputProducerId.length > 0
+      ? record.inputProducerId
+      : undefined;
+    const sendId = typeof record.sendId === 'string' && record.sendId.length > 0
+      ? record.sendId
+      : undefined;
+    if (!inputProducerId && !sendId) return undefined;
+    return {
+      ...(inputProducerId ? { inputProducerId } : {}),
+      ...(sendId ? { sendId } : {}),
+    };
   }
 
   private producerFields(message: BackendMessage): { producer?: ProducerIdentity; superseded?: boolean; supersededBy?: ProducerIdentity | undefined } {

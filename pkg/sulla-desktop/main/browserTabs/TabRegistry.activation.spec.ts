@@ -44,12 +44,12 @@ describe('TabRegistry browser access', () => {
     const opened = tabRegistry.open({
       assetId: 'shared-agent-tab', url: 'https://first.example.test/', origin: 'agent',
       caller: new TabCaller('owner-thread', owner), owner,
-    });
+    } as any);
 
     const navigated = tabRegistry.open({
       assetId: 'shared-agent-tab', url: 'https://second.example.test/', origin: 'agent',
       caller: new TabCaller('other-thread', otherOwner), owner: otherOwner,
-    });
+    } as any);
 
     expect(navigated).toBe(opened);
     expect(navigated.url).toBe('https://second.example.test/');

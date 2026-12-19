@@ -66,9 +66,9 @@ const modelsOf = (p: string) => props.state.providers.find(x => x.id === p)?.mod
 const label = (p: string, model: string) => LedgerText.label(props.state, p, model);
 const canCheck = (p: string) => modelsOf(p).some(m => !m.unverified && !isAutoEntry(p, m.id));
 /** Lines shown under a role: its connected providers, at their real positions. */
-const lines = (c: ModelClass) => draft.value[c].map((m, i) => ({ m, i })).filter(x => connected(x.m.provider));
-const hiddenProviders = (c: ModelClass) => draft.value[c].filter(m => !connected(m.provider)).map(m => providerName(props.state, m.provider));
-const addable = (c: ModelClass) => addableProviders(props.state, c, draft.value[c]);
+const lines = (c: ModelClass) => (draft.value[c] ?? []).map((m, i) => ({ m, i })).filter(x => connected(x.m.provider));
+const hiddenProviders = (c: ModelClass) => (draft.value[c] ?? []).filter(m => !connected(m.provider)).map(m => providerName(props.state, m.provider));
+const addable = (c: ModelClass) => addableProviders(props.state, c, draft.value[c] ?? []);
 const notConnected = computed(() => props.state.providers.filter(p => !p.connected).map(p => p.name ? providerName(props.state, p.id) : p.id));
 
 function edited(c: ModelClass, i: number, field: 'model' | 'effort'): boolean {
@@ -158,7 +158,7 @@ function removePair(pair: NeverUsePair) { never.value = never.value.filter(b => 
 function discard() { draft.value = savedLanes(); never.value = clone(props.state.neverUse ?? []); open.value = ''; closePop() }
 function save() {
   if (!dirty.value) return;
-  const follow = { ...props.state.followProviderOrder };
+  const follow = { ...(props.state.followProviderOrder ?? {}) } as Record<ModelClass, boolean>;
   // A role you edited keeps the order you set rather than re-sorting by the provider list.
   for (const c of changedRoles.value) follow[c] = false;
   emit('save', { classes: clone(draft.value), followProviderOrder: follow, neverUse: clone(never.value) });
@@ -237,7 +237,7 @@ function sourceText(c: ModelClass, i: number): string {
           class="ld-users"
           v-if="usedBy(state, c).length"
           :title="usedBy(state, c).join(', ')"
-        >Used by {{ usedBy(state, c).slice(0, 2).join(', ') }}<template v-if="usedBy(state, c).length > 2"> +{{ usedBy(state, c).length - 2 }}</template></span>
+        >Used by {{ usedBy(state, c).slice(0, 4).join(', ') }}<template v-if="usedBy(state, c).length > 4"> +{{ usedBy(state, c).length - 4 }}</template></span>
         <button
           type="button"
           class="ld-ghost"

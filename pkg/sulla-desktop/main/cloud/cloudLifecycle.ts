@@ -30,7 +30,6 @@ import { VaultSyncV3 } from './vaultSyncV3';
 import { VaultDeviceApproval } from './vaultDeviceApproval';
 import { FilesSyncV1 } from './filesSyncV1';
 import { CloudLiveEvents, conversationAgentDmLiveEventBridge, conversationServersLiveEventBridge } from './liveEventsClient';
-import { MemorySyncV1 } from './memorySyncV1';
 import { SyncDriverSupervisor } from './syncDriverSupervisor';
 import { NetworkResumeMonitor, type NetworkResumePowerSource, type NetworkStatusSource } from './networkResumeMonitor';
 import { A2aWakeCatchUpService } from './A2aWakeCatchUpService';
@@ -51,6 +50,7 @@ import { ConversationServersA2aRuntime } from './ConversationServersA2aRuntime';
 import { ConversationServersA2aAgentChangeSource, ConversationServersA2aListenerFactory, ConversationServersA2aRegistrarFactory } from './ConversationServersA2aRuntimeFactories';
 import { ConversationServerA2aThreadLedgerRepository } from '@pkg/agent/services/ConversationServerA2aCursorRepository';
 import { getDesktopDeviceId } from '../deviceIdentity';
+import { getFilesAppTeardownBus } from '../filesApp/FilesAppTeardownBus';
 
 import { getIpcMainProxy } from '@pkg/main/ipcMain';
 import { InboundWakeHold, inboundWakeHold } from '@pkg/main/power/InboundWakeHold';
@@ -266,7 +266,7 @@ async function applySyncPreferences(prefs: CloudPreferences): Promise<void> {
   reconcileSyncDrivers();
   if (!prefs.enabled) {
     await stopConversationSync().catch(() => undefined); ConversationSyncService.stop(); VaultSyncV3.stop(); FilesSyncV1.stop();
-    (await import('./orgFiles/OrgFilesDesktopRuntime')).OrgFilesDesktopRuntime.currentOrNull()?.stop(); MemorySyncV1.stop();
+    (await import('./orgFiles/OrgFilesDesktopRuntime')).OrgFilesDesktopRuntime.currentOrNull()?.stop();
     DeviceInstallSync.stop(); CloudRuntimeProjectionSync.stop(); CloudDataSync.stop(); ByoUsageSync.stop(); return;
   }
   if (prefs.conversations) { await startConversationSync(); ConversationSyncService.start(); } else { await stopConversationSync(); ConversationSyncService.stop(); }
@@ -280,7 +280,6 @@ async function applySyncPreferences(prefs: CloudPreferences): Promise<void> {
     FilesSyncV1.stop();
     (await import('./orgFiles/OrgFilesDesktopRuntime')).OrgFilesDesktopRuntime.currentOrNull()?.stop();
   }
-  if (prefs.memory) MemorySyncV1.start(); else MemorySyncV1.stop();
   // Marketplace/installable projections are intentionally not user-syncable.
   DeviceInstallSync.stop(); CloudRuntimeProjectionSync.stop();
   if (prefs.usage) CloudDataSync.start(); else CloudDataSync.stop();
@@ -341,6 +340,7 @@ export async function startCloudServices(): Promise<void> {
 
 export async function stopCloudServices(): Promise<void> {
   signedIn = false;
+  getFilesAppTeardownBus().emit('authority-changed');
   await stopConversationServersA2a();
   CloudLiveEvents.stop();
   stopSyncDriverSupervisor();
@@ -351,7 +351,6 @@ export async function stopCloudServices(): Promise<void> {
   VaultSyncV3.stop();
   FilesSyncV1.stop();
   (await import('./orgFiles/OrgFilesDesktopRuntime')).OrgFilesDesktopRuntime.currentOrNull()?.stop();
-  MemorySyncV1.stop();
   DeviceInstallSync.stop();
   CloudRuntimeProjectionSync.stop();
   CloudDataSync.stop();
@@ -373,7 +372,7 @@ export interface CloudConnectionStatus {
   device:          ReturnType<typeof DevicesCloudApi.getState>;
   keyFingerprint:  string | null;
   approvedClients: { clientId: string; label: string; surface: string; approvedAt: string; lastUsedAt?: string }[];
-  objectSync:      Array<ReturnType<typeof VaultSyncV3.getStatus>[number] | ReturnType<typeof CloudDataSync.getStatus>[number] | ReturnType<typeof MemorySyncV1.getStatus>[number]>;
+  objectSync:      Array<ReturnType<typeof VaultSyncV3.getStatus>[number] | ReturnType<typeof CloudDataSync.getStatus>[number]>;
 }
 
 export async function getCloudConnectionStatus(): Promise<CloudConnectionStatus> {
@@ -386,7 +385,7 @@ export async function getCloudConnectionStatus(): Promise<CloudConnectionStatus>
     device:          DevicesCloudApi.getState(),
     keyFingerprint:  fingerprint,
     approvedClients: ApprovedClients.list().map(({ publicKey: _pk, ...rest }) => rest),
-    objectSync:      [...VaultSyncV3.getStatus(), ...CloudDataSync.getStatus(), ...MemorySyncV1.getStatus()],
+    objectSync:      [...VaultSyncV3.getStatus(), ...CloudDataSync.getStatus()],
   };
 }
 
@@ -440,8 +439,8 @@ export function initCloudConnectionEvents(): void {
 
   ipc.handle('sulla-cloud-connection:sync-now', async(_e: unknown, kind: CloudDataKind | 'all') => {
     if (kind === 'vault') await VaultSyncV3.syncNow();
-    else if (kind === 'all') { await syncRuntimeProjections(true); await CloudDataSync.syncEnabled(true); await MemorySyncV1.syncNow(); await ByoUsageSync.flush(); ConversationSyncService.syncNow().catch(() => undefined); FilesSyncV1.wake(); (await import('./orgFiles/OrgFilesDesktopRuntime')).OrgFilesDesktopRuntime.currentOrNull()?.wake(); }
-    else if (kind === 'memory') await MemorySyncV1.syncNow();
+    else if (kind === 'all') { await syncRuntimeProjections(true); await CloudDataSync.syncEnabled(true); await ByoUsageSync.flush(); ConversationSyncService.syncNow().catch(() => undefined); FilesSyncV1.wake(); (await import('./orgFiles/OrgFilesDesktopRuntime')).OrgFilesDesktopRuntime.currentOrNull()?.wake(); }
+    else if (kind === 'memory') { /* v7 memory sync retired */ }
     else if (kind === 'usage') { await CloudDataSync.syncNow(kind as ProjectionKind, true); await ByoUsageSync.flush(); }
     return getCloudConnectionStatus();
   });
@@ -451,8 +450,8 @@ export function initCloudConnectionEvents(): void {
     if (kind === 'vault') await VaultSyncV3.deleteCloudCopy();
     else if (kind === 'files') await FilesSyncV1.deleteAllCloudCopies({ kind: 'human' });
     else if (kind === 'conversations') await ConversationSyncService.deleteAllCloudCopies();
-    else if (kind === 'memory') await MemorySyncV1.deleteCloudCopy();
-    else if (kind === 'all') { await CloudDataSync.deleteAll(); await MemorySyncV1.deleteCloudCopy(); await FilesSyncV1.deleteAllCloudCopies({ kind: 'human' }); await ConversationSyncService.deleteAllCloudCopies() }
+    else if (kind === 'memory') { /* v7 memory sync retired */ }
+    else if (kind === 'all') { await CloudDataSync.deleteAll(); await FilesSyncV1.deleteAllCloudCopies({ kind: 'human' }); await ConversationSyncService.deleteAllCloudCopies() }
     else await CloudDataSync.deleteCloudCopy(kind);
     return getCloudConnectionStatus();
   });
@@ -461,6 +460,6 @@ export function initCloudConnectionEvents(): void {
     if (typeof recordId !== 'string' || (decision !== 'approve' && decision !== 'reject')) return false;
     return VaultSyncV3.decideHeld(recordId, decision);
   });
-  ipc.handle('sulla-cloud-memory:list-pending',async()=>MemorySyncV1.pending());
-  ipc.handle('sulla-cloud-memory:decide-pending',async(_e:unknown,id:string,decision:'confirm'|'reject')=>MemorySyncV1.decide(id,decision==='confirm'));
+  ipc.handle('sulla-cloud-memory:list-pending', async() => []);
+  ipc.handle('sulla-cloud-memory:decide-pending', async() => false);
 }

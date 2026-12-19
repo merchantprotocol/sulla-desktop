@@ -13,7 +13,8 @@
 //
 // Clicking an agent opens its stored conversations: agents:conversations lists
 // the conversation_history rows for that agent's channel, and
-// agents:conversation reads one conversation's JSONL message log.
+// agents:conversation reads one conversation's messages from Postgres (the
+// agent transcript merged with the chat store), never from ~/sulla/logs.
 
 import { app, ipcMain } from 'electron';
 import { agentJobProvider } from '@pkg/agent/app/Providers/AgentJobServiceProvider';
@@ -36,7 +37,8 @@ import { GuestAgentContainerRuntimeSupervisor } from '@pkg/agent/services/AgentC
 import { AgentStatePublisher } from './AgentStatePublisher';
 import { StrandedManagerLifecycle } from '@pkg/agent/app/Services/StrandedManagerLifecycle';
 
-import { readConversationLog, readConversationPreview, type AgentConversationEntry, type AgentConversationLogIdentity } from './agentConversationLog';
+import { AgentConversationLogReader, type AgentConversationEntry } from './agentConversationLog';
+import { ConversationHistoryReader } from '@pkg/agent/services/ConversationHistoryReader';
 
 import { tierEntries } from '@pkg/agent/languagemodels/agentModelTiers';
 import { DEFAULT_AGENT_RUN_LOCATION } from '@pkg/agent/database/models/AgentDefinitionModel';
@@ -176,9 +178,7 @@ export interface AgentConversationDetail {
   createdAt:    string;
   lastActiveAt: string;
   entries:      AgentConversationEntry[];
-  logIdentity?: AgentConversationLogIdentity;
   truncated:    boolean;
-  missingLog:   boolean;
 }
 
 export interface ThreadAgentCard {
@@ -208,24 +208,8 @@ export interface ThreadAgentCard {
 
 const MAX_CONVERSATION_PAGE = 200;
 
-// First-prompt previews never change once written, and the list is re-read on
-// every poll — cache them so each refresh doesn't reopen every log file.
-const previewCache = new Map<string, string>();
-const MAX_PREVIEW_CACHE = 2000;
-
-async function previewFor(id: string, logFile: string | undefined, logsDir: string): Promise<string> {
-  const cached = previewCache.get(id);
-
-  if (cached) return cached;
-  const preview = await readConversationPreview(logFile, logsDir);
-
-  if (preview) {
-    if (previewCache.size >= MAX_PREVIEW_CACHE) previewCache.clear();
-    previewCache.set(id, preview);
-  }
-
-  return preview;
-}
+// Agent conversations are read from stored history in Postgres.
+const agentConversationLogs = new AgentConversationLogReader(new ConversationHistoryReader());
 
 // ── IPC handler ──────────────────────────────────────────────────────────────
 
@@ -542,30 +526,32 @@ export function initAgentsIpc(): void {
     const start = Math.max(0, Number(offset) || 0);
 
     const { ConversationHistoryModel } = await import('@pkg/agent/database/models/ConversationHistoryModel');
-    const { resolveSullaLogsDir } = await import('@pkg/agent/utils/sullaPaths');
-    const logsDir = resolveSullaLogsDir();
     const rows = await ConversationHistoryModel.getByChannel(channel, pageSize, start);
+    const previews = await agentConversationLogs.previews(rows.filter(row => !row.summary).map(row => row.id))
+      .catch((error) => {
+        void debugErrorService.reportError(`agents:conversations:previews:${ channel }`, error);
+        return new Map<string, string>();
+      });
 
-    return Promise.all(rows.map(async row => ({
+    return rows.map(row => ({
       id:           row.id,
       title:        row.title || row.id,
       status:       row.status,
       messageCount: Number(row.message_count) || 0,
       createdAt:    toIso(row.created_at),
       lastActiveAt: toIso(row.last_active_at),
-      preview:      row.summary || await previewFor(row.id, row.log_file, logsDir),
-    })));
+      preview:      row.summary || previews.get(row.id) || '',
+    }));
   });
 
   ipcMain.handle('agents:conversation', async(_event, id: string): Promise<AgentConversationDetail | null> => {
     if (!id || typeof id !== 'string') return null;
 
     const { ConversationHistoryModel } = await import('@pkg/agent/database/models/ConversationHistoryModel');
-    const { resolveSullaLogsDir } = await import('@pkg/agent/utils/sullaPaths');
     const row = await ConversationHistoryModel.getById(id);
 
     if (!row) return null;
-    const log = await readConversationLog(row.log_file, resolveSullaLogsDir());
+    const log = await agentConversationLogs.read(row.id);
 
     return {
       id:           row.id,
@@ -610,21 +596,19 @@ export function initAgentsIpc(): void {
 }
 
 export async function fetchThreadAgentCards(parentThreadId: string): Promise<ThreadAgentCard[]> {
-  const [{ ConversationHistoryModel }, { resolveSullaLogsDir }, { AgentJobMessagingModel }] = await Promise.all([
-    import('@pkg/agent/database/models/ConversationHistoryModel'),
-    import('@pkg/agent/utils/sullaPaths'),
-    import('@pkg/agent/database/models/AgentJobMessagingModel'),
-  ]);
+  const { AgentJobMessagingModel } = await import('@pkg/agent/database/models/AgentJobMessagingModel');
   // UI poll (every 3s per open chat): a few seconds of staleness is invisible, a recursive query per poll is not.
   const jobs = await agentJobProvider.states.descendants(parentThreadId, { maxStaleMs: 4_000 });
-  const logsDir = resolveSullaLogsDir();
   // Two batched reads for the whole card set instead of per-task telemetry and conversation lookups.
-  const [telemetryByJob, conversationById] = await Promise.all([
+  const [telemetryByJob, latestByThread] = await Promise.all([
     AgentJobMessagingModel.latestTelemetryForJobs(jobs.map(job => job.jobId)).catch((error) => {
       void debugErrorService.reportError(`agents:thread-jobs:telemetry:${ parentThreadId }`, error);
       return {} as Awaited<ReturnType<typeof AgentJobMessagingModel.latestTelemetryForJobs>>;
     }),
-    ConversationHistoryModel.getByIds(jobs.flatMap(job => job.tasks.flatMap(task => task.threadId ? [task.threadId] : []))),
+    agentConversationLogs.latestEntries(jobs.flatMap(job => job.tasks.flatMap(task => task.threadId ? [task.threadId] : []))).catch((error) => {
+      void debugErrorService.reportError(`agents:thread-jobs:latest-entries:${ parentThreadId }`, error);
+      return new Map<string, AgentConversationEntry>();
+    }),
   ]);
   const cards = await Promise.all(jobs.flatMap(job => job.tasks.map(async(task, taskIndex): Promise<ThreadAgentCard | null> => {
     if (task.dismissed) return null;
@@ -635,19 +619,7 @@ export async function fetchThreadAgentCards(parentThreadId: string): Promise<Thr
     const activity = agentJobProvider.activity.project(job, task, taskIndex, checkin, telemetryByJob[job.jobId]?.[taskIndex]?.lastMessageDeliveredAt ?? null);
     const lastActivityAt = activity.lastActivityAt;
 
-    if (task.threadId) {
-      const row = conversationById.get(task.threadId);
-      if (row) {
-        const log = await readConversationLog(row.log_file, logsDir);
-        const latest = log.entries.at(-1);
-        if (latest) {
-          const text = latest.text.replace(/\s+/g, ' ').trim();
-          lastActivity = latest.kind === 'tool'
-            ? `${ latest.toolName || 'Tool' }: ${ text || 'running' }`
-            : text || lastActivity;
-        }
-      }
-    }
+    if (task.threadId) lastActivity = agentConversationLogs.activityLine(latestByThread.get(task.threadId), lastActivity);
 
     const taskStatus = toCardStatus(activity.state);
     if (taskStatus === 'done' && (lastActivity === 'Starting…' || lastActivity === 'Working in its own tab')) lastActivity = task.returnedAt ? `Returned ${ task.contract?.name ?? 'result' }` : 'Finished';
@@ -776,13 +748,11 @@ async function fetchJobs(): Promise<AgentsListResponse['jobs']> {
     const [
       { AgentJobMessagingModel },
       { ConversationHistoryModel },
-      { resolveSullaLogsDir },
       { GraphRegistry },
       { agentDefinitionService },
     ] = await Promise.all([
       import('@pkg/agent/database/models/AgentJobMessagingModel'),
       import('@pkg/agent/database/models/ConversationHistoryModel'),
-      import('@pkg/agent/utils/sullaPaths'),
       import('@pkg/agent/services/GraphRegistry'),
       import('@pkg/agent/services/AgentDefinitionService'),
     ]);
@@ -802,12 +772,14 @@ async function fetchJobs(): Promise<AgentsListResponse['jobs']> {
       definition.slug,
       definition.model_slot || definition.model || definition.provider || undefined,
     ]));
-    const logsDir = resolveSullaLogsDir();
-
-    const conversationById = await ConversationHistoryModel.getByIds(allJobs.flatMap(job => [
-      ...(job.parentThreadId ? [job.parentThreadId] : []),
-      ...job.tasks.flatMap(task => task.threadId ? [task.threadId] : []),
-    ]));
+    const taskThreadIds = allJobs.flatMap(job => job.tasks.flatMap(task => task.threadId ? [task.threadId] : []));
+    const [conversationById, latestByThread] = await Promise.all([
+      ConversationHistoryModel.getByIds(allJobs.flatMap(job => job.parentThreadId ? [job.parentThreadId] : [])),
+      agentConversationLogs.latestEntries(taskThreadIds).catch((error) => {
+        void debugErrorService.reportError('agents:list:latest-entries', error);
+        return new Map<string, AgentConversationEntry>();
+      }),
+    ]);
 
     return Promise.all(allJobs.map(async job => {
       try {
@@ -818,19 +790,7 @@ async function fetchJobs(): Promise<AgentsListResponse['jobs']> {
         const activity = agentJobProvider.activity.project(job, task, taskIndex, latestCheckin, telemetry[taskIndex]?.lastMessageDeliveredAt ?? null);
         const lastActivityAt = activity.lastActivityAt;
         let lastActivity = latestCheckin?.summary || (task.status === 'queued' ? 'Waiting to start' : 'Working');
-        if (task.threadId) {
-          const row = conversationById.get(task.threadId);
-          if (row) {
-            const log = await readConversationLog(row.log_file, logsDir);
-            const latest = log.entries.at(-1);
-            if (latest) {
-              const text = latest.text.replace(/\s+/g, ' ').trim();
-              lastActivity = latest.kind === 'tool'
-                ? `${ latest.toolName || 'Tool' }: ${ text || 'running' }`
-                : text || lastActivity;
-            }
-          }
-        }
+        if (task.threadId) lastActivity = agentConversationLogs.activityLine(latestByThread.get(task.threadId), lastActivity);
         if (task.status === 'error' || task.status === 'blocked') lastActivity = task.summary || job.error || lastActivity;
         const state = task.threadId ? GraphRegistry.get(task.threadId)?.state : undefined;
 

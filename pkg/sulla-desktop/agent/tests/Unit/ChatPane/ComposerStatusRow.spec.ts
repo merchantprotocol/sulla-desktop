@@ -69,7 +69,6 @@ vi.mock('@pkg/pages/chat/services/RemoteChatSession', async() => {
   const device = { id: 'fixture-device', name: 'Fixture device', online: true, models: [{ providerId: 'openai', modelId: 'gpt-4o-mini' }] };
   class RemoteChatSession {
     remote = ref(false);
-    available = ref(true);
     running = ref(false);
     bound = ref<unknown>(undefined);
     selected = ref<unknown>(undefined);

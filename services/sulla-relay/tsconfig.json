@@ -17,6 +17,7 @@
     "../../pkg/sulla-desktop/runtime/relayTunnelClient.ts",
     "../../pkg/sulla-desktop/runtime/LateToolResultStore.ts",
     "../../packages/relay-protocol/src/**/*.ts",
-    "../../packages/runtime-protocol/src/toolDeadlinePolicy.ts"
+    "../../packages/runtime-protocol/src/toolDeadlinePolicy.ts",
+    "../../packages/runtime-protocol/src/humanWaitHeartbeat.ts"
   ]
 }

@@ -44,11 +44,21 @@ export interface ProviderRuntimeStatus {
     command?:       string;
     installed:      boolean;
     authenticated?: boolean;
+    /** True when the CLI probe timed out or the guest VM was temporarily unreachable (not a confirmed sign-out). */
+    unavailable?:   boolean;
     version?:       string;
     error?:         string;
   };
   sullaCompatible: boolean;
   ready:           boolean;
+}
+
+const TRANSIENT_PROBE_ERROR_RE = /\[timeout\]|timed out|limactl|guest.*unavailable|connection refused|ECONNRESET|socket hang up|cannot connect to the docker daemon/i;
+
+export function isTransientCliProbeFailure(res: { exitCode: number; stdout?: string; stderr?: string }): boolean {
+  if (res.exitCode === -1) return true;
+  if (res.exitCode === 0) return false;
+  return TRANSIENT_PROBE_ERROR_RE.test(`${ res.stdout ?? '' }\n${ res.stderr ?? '' }`);
 }
 
 class AntigravityStatusCache {
@@ -63,26 +73,45 @@ class AntigravityStatusCache {
     const cache = this.cache;
     return cache.fresh() ?? cache.join(async() => {
       const base = { required: true, command: 'agy' };
-      const options = { runInGuest: true, timeoutMs: 10_000, maxOutputChars: 8_000 };
-      const version = await runCommand(antigravityGuestCommand('--version'), [], options);
-      if (version.exitCode !== 0) {
-        return { ...base, installed: false, error: 'Choose Connect Google Antigravity to install the CLI.' };
-      }
-      const installed = { ...base, installed: true, version: (version.stdout || version.stderr).trim() };
-      const help = await runCommand(antigravityGuestCommand('--help'), [], options);
-      const flags = `${ help.stdout }\n${ help.stderr }`;
-      if (!flags.includes('--input-format') || !flags.includes('--output-format')) {
-        return { ...installed, authenticated: false, error: 'Choose Connect Google Antigravity to update the CLI.' };
-      }
-      const models = await runCommand(antigravityGuestCommand('models'), [], options);
-      const authenticated = models.exitCode === 0 && !!models.stdout.trim();
-      const status = authenticated
-        ? { ...installed, authenticated }
-        : {
-          ...installed, authenticated, error: 'Choose Connect Google Antigravity to sign in with Google.',
+      const options = { runInGuest: true, target: 'vm' as const, timeoutMs: 10_000, maxOutputChars: 8_000 };
+      try {
+        const version = await runCommand(antigravityGuestCommand('--version'), [], options);
+        if (isTransientCliProbeFailure(version)) {
+          return { ...base, installed: false, unavailable: true, error: 'Google Antigravity CLI probe timed out or the VM is temporarily busy.' };
+        }
+        if (version.exitCode !== 0) {
+          return { ...base, installed: false, error: 'Choose Connect Google Antigravity to install the CLI.' };
+        }
+        const installed = { ...base, installed: true, version: (version.stdout || version.stderr).trim() };
+        const help = await runCommand(antigravityGuestCommand('--help'), [], options);
+        if (isTransientCliProbeFailure(help)) {
+          return { ...installed, authenticated: false, unavailable: true, error: 'Google Antigravity CLI probe timed out or the VM is temporarily busy.' };
+        }
+        const flags = `${ help.stdout }\n${ help.stderr }`;
+        if (!flags.includes('--input-format') || !flags.includes('--output-format')) {
+          return { ...installed, authenticated: false, error: 'Choose Connect Google Antigravity to update the CLI.' };
+        }
+        const models = await runCommand(antigravityGuestCommand('models'), [], { ...options, maxOutputChars: 32_000 });
+        if (isTransientCliProbeFailure(models)) {
+          return { ...installed, authenticated: false, unavailable: true, error: 'Google Antigravity account check timed out or the VM is temporarily busy.' };
+        }
+        const authenticated = models.exitCode === 0 && !!models.stdout.trim();
+        if (authenticated && this.cache === cache) antigravityModelCatalog.seedFromOutput(models.stdout);
+        const status = authenticated
+          ? { ...installed, authenticated }
+          : {
+            ...installed, authenticated, error: 'Choose Connect Google Antigravity to sign in with Google.',
+          };
+        if (authenticated) cache.store(status);
+        return status;
+      } catch (err) {
+        return {
+          ...base,
+          installed:   false,
+          unavailable: true,
+          error:       err instanceof Error ? err.message : 'Google Antigravity CLI probe failed transiently.',
         };
-      if (authenticated) cache.store(status);
-      return status;
+      }
     });
   }
 }
@@ -118,7 +147,7 @@ export async function getCliStatus(providerId: string): Promise<ProviderRuntimeS
   const res = await runCommand(
     `${ CLI_PATH } command -v ${ cli.command } >/dev/null 2>&1 && ${ cli.versionCommand }`,
     [],
-    { runInGuest: true, timeoutMs: 10_000, maxOutputChars: 4_000 },
+    { runInGuest: true, target: 'vm', timeoutMs: 10_000, maxOutputChars: 4_000 },
   );
 
   if (res.exitCode === 0) {
@@ -134,6 +163,7 @@ export async function getCliStatus(providerId: string): Promise<ProviderRuntimeS
     required:  true,
     command:   cli.command,
     installed: false,
+    ...(isTransientCliProbeFailure(res) ? { unavailable: true } : {}),
     error:     (res.stderr || res.stdout || `exit ${ res.exitCode }`).trim(),
   };
 }

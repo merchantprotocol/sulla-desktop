@@ -4,6 +4,8 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 import { configuredVaultBrokerProvider, type VaultBrokerServiceProvider } from '../../../vault-broker';
 import { getIntegrationService } from '../../services/IntegrationService';
+import { VaultAskFirstApprovalBridge } from '../../services/VaultAskFirstApprovalBridge';
+import type { VaultAskFirstExecutor } from '../../services/VaultAskFirstApprovalTypes';
 import type { SlackApiTransport, SlackApiTransportRequest, SlackApiTransportResponse } from './SlackApiTransport';
 
 type SlackAccountSource = Pick<ReturnType<typeof getIntegrationService>, 'getAccounts'>;
@@ -14,6 +16,7 @@ export class BrokerSlackApiTransport implements SlackApiTransport {
   constructor(
     private readonly brokers: CredentialBrokerSource = configuredVaultBrokerProvider,
     private readonly accounts: () => SlackAccountSource = getIntegrationService,
+    private readonly approvalBridge: VaultAskFirstExecutor = VaultAskFirstApprovalBridge.createDesktop(),
   ) {}
 
   async call(input: SlackApiTransportRequest): Promise<SlackApiTransportResponse> {
@@ -23,11 +26,34 @@ export class BrokerSlackApiTransport implements SlackApiTransport {
       throw new Error('slack.web-api requires a signed credential scope for the requested Slack account');
     }
     const broker = this.brokers.requireConfiguredCredentialBroker();
-    const result = await broker.execute(broker.requestFor(input.executionContext, {
-      operation: 'slack.web-api', ref: { integrationId: 'slack', accountId: input.accountId },
-      url: `https://slack.com/api/${ input.method }`, method: 'POST', headers: { 'content-type': 'application/json; charset=utf-8' },
-      body: input.body, injections: [{ field: 'bot_token', target: 'header', name: 'authorization', scheme: 'Bearer' }], responseType: 'json',
-    }));
+    const executionContext = input.executionContext;
+    const url = `https://slack.com/api/${ input.method }`;
+    const signal = (input as SlackApiTransportRequest & { signal?: AbortSignal }).signal;
+    const result = await this.approvalBridge.executeWithApproval({
+      conversationId:   executionContext.thread_id,
+      toolName:         'slack_api',
+      integrationLabel: 'Slack',
+      signal,
+      fallbackRequest:  {
+        method: 'POST',
+        url,
+        ref: { integrationId: 'slack', accountId: input.accountId },
+      },
+      execute: approvalId => {
+        const request = broker.requestFor(executionContext, {
+          operation:    'slack.web-api',
+          ref:          { integrationId: 'slack', accountId: input.accountId },
+          url,
+          method:       'POST',
+          headers:      { 'content-type': 'application/json; charset=utf-8' },
+          body:         input.body,
+          injections:   [{ field: 'bot_token', target: 'header', name: 'authorization', scheme: 'Bearer' }],
+          responseType: 'json',
+          ...(approvalId ? { approvalId } : {}),
+        });
+        return signal ? broker.execute(request, signal) : broker.execute(request);
+      },
+    });
     return { status: result.status, body: (result.body ?? {}) as Record<string, any> };
   }
 }

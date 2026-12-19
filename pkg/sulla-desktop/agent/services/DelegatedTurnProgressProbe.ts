@@ -31,6 +31,12 @@ export class DelegatedTurnProgressProbe {
     return this.outputCount() !== this.priorOutputCount;
   }
 
+  /** A quota refusal must be parked, never retried as an empty turn. */
+  waitingOnQuota(): boolean {
+    const wait = this.state?.metadata?.quotaWait;
+    return !!wait && typeof wait === 'object' && typeof wait.providerId === 'string' && Number.isFinite(wait.untilMs);
+  }
+
   private outputCount(): number {
     return new TurnOutputCounter(this.state?.metadata).read();
   }

@@ -28,6 +28,7 @@ import type { ToolExecutionContext } from '../../../packages/runtime-protocol/sr
 import type { DesktopExecutor } from '../../../packages/runtime-protocol/src/desktopExecutor.js';
 import { ToolRequestArguments } from '../../../packages/runtime-protocol/src/toolRequestArguments.js';
 import { ClerkRawRequestEnvelope } from '../../../pkg/sulla-desktop/agent/integrations/clerk/ClerkRawRequestEnvelope.js';
+import { TwilioRawRequestEnvelope } from '../../../pkg/sulla-desktop/agent/integrations/twilio/TwilioRawRequestEnvelope.js';
 import { ToolDeadlinePolicy } from '../../../packages/runtime-protocol/src/toolDeadlinePolicy.js';
 import { LateToolResultStore } from '../../../pkg/sulla-desktop/runtime/LateToolResultStore.js';
 
@@ -61,7 +62,12 @@ const redisHealth = new RedisHealthProbe(redis);
 const revocations = new RedisRevocationStore(redis);
 const requests = new RequestStore(redis, pool);
 const desktop: DesktopExecutor = config.relayUrl && config.relayToken
-  ? new RelayDesktopExecutor({ relayUrl: config.relayUrl, serviceToken: config.relayToken, deviceId: config.relayDeviceId || undefined })
+  ? new RelayDesktopExecutor({
+    relayUrl:                        config.relayUrl,
+    serviceToken:                    config.relayToken,
+    deviceId:                        config.relayDeviceId || undefined,
+    allowLocalToolSessionForwarding: config.relayLocalMode,
+  })
   : config.desktopExecutorUrl && config.desktopExecutorToken
     ? new HttpDesktopExecutor(config.desktopExecutorUrl, config.desktopExecutorToken)
     : { execute: async() => ({ success: false, error: { code: 'executor_unconfigured', message: 'This tool requires a configured Desktop executor or relay' } }) };
@@ -181,9 +187,17 @@ app.post('/v1/tools/internal/:category/:tool/call', async(request, response) => 
     return response.status(status).json({ success: false, error: { code: auth.code, message: auth.message }, request_id: requestId });
   }
 
-  const toolRefusal = category === 'clerk' && tool.name === 'clerk_raw_request' ? new ClerkRawRequestEnvelope().refusal(request.body, 'tool') : undefined;
+  const toolRefusal = category === 'clerk' && tool.name === 'clerk_raw_request'
+    ? new ClerkRawRequestEnvelope().refusal(request.body, 'tool')
+    : category === 'twilio' && tool.name === 'twilio_raw_request'
+      ? new TwilioRawRequestEnvelope().refusal(request.body, 'tool')
+      : undefined;
   if (toolRefusal) {
-    return response.status(400).json({ success: false, error: { code: 'invalid_clerk_envelope', message: toolRefusal }, request_id: requestId });
+    return response.status(400).json({
+      success: false,
+      error:   { code: category === 'twilio' ? 'invalid_twilio_envelope' : 'invalid_clerk_envelope', message: toolRefusal },
+      request_id: requestId,
+    });
   }
   const args = ToolRequestArguments.normalize(request.body);
   try {
@@ -203,6 +217,8 @@ app.post('/v1/tools/internal/:category/:tool/call', async(request, response) => 
   let status = 200;
   const deadlineMs = toolDeadlines.deadlineMs(tool.name, tool.operationTypes, { category: tool.category, manifestDeadlineMs: tool.deadlineMs, args });
   const startedAt = Date.now();
+  // A disconnected caller ends the Desktop call and any approval wait; one already gone sends nothing.
+  if (tool.executionTarget !== 'catalog' && (callerGone.signal.aborted || response.destroyed)) return;
   try {
     const result = tool.executionTarget === 'catalog'
       ? await (async() => {
@@ -234,16 +250,22 @@ app.post('/v1/tools/internal/:category/:tool/call', async(request, response) => 
       })()
       : await desktop.execute(ctx, category, requested, args, { deadlineMs, operationTypes: tool.operationTypes, signal: callerGone.signal,
         ...(category === 'clerk' ? { clerkToolSession: request.header('X-Sulla-Tool-Session') } : {}),
+        ...(category === 'twilio' ? { twilioToolSession: request.header('X-Sulla-Tool-Session') } : {}),
       });
     if (tool.executionTarget !== 'catalog') {
       const forwarded = result as Awaited<ReturnType<typeof desktop.execute>>;
+      if (forwarded.error?.code === 'caller_gone' && (callerGone.signal.aborted || response.destroyed || response.writableEnded)) {
+        status = 499;
+        return;
+      }
       const details = forwarded.error?.details && typeof forwarded.error.details === 'object' ? forwarded.error.details as Record<string, unknown> : {};
       const claimedStatus = details.httpStatus ?? (forwarded as typeof forwarded & { status?: unknown }).status;
-      if (!forwarded.success) status = category === 'clerk' && typeof claimedStatus === 'number' && Number.isInteger(claimedStatus) && claimedStatus >= 400 && claimedStatus <= 599
+      const preservesUpstreamStatus = category === 'clerk' || category === 'twilio';
+      if (!forwarded.success) status = preservesUpstreamStatus && typeof claimedStatus === 'number' && Number.isInteger(claimedStatus) && claimedStatus >= 400 && claimedStatus <= 599
         ? claimedStatus
         : toolRequestRejectionStatus(forwarded.error?.code) ?? (forwarded.error?.code === 'deadline_exceeded' ? 504 : 503);
       const retry = details.retryAfter ?? (forwarded as typeof forwarded & { retryAfter?: unknown }).retryAfter;
-      const retryAfter = category === 'clerk' && typeof retry === 'string' && /^\d{1,15}$/.test(retry) && Number.isSafeInteger(Number(retry)) && Number(retry) > 0
+      const retryAfter = preservesUpstreamStatus && typeof retry === 'string' && /^\d{1,15}$/.test(retry) && Number.isSafeInteger(Number(retry)) && Number(retry) > 0
         ? String(Number(retry))
         : undefined;
       if (status === 429 && retryAfter) response.setHeader('Retry-After', retryAfter);

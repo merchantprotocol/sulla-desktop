@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+import { PGlite } from '@electric-sql/pglite';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { PostgresAgentInboxRepository } from '../../app/Repositories/PostgresAgentInboxRepository';
 import { HumanDecisionRepository } from '../../app/Repositories/HumanDecisionRepository';
+import { AgentParentLifecycleWakePolicy } from '../../app/Services/AgentParentLifecycleWakePolicy';
+import { up as createAgentInboxMigration } from '../../database/migrations/0150_create_agent_inbox';
+import { up as addOrgInboxKindMigration } from '../../database/migrations/0161_add_org_agent_inbox_kind';
+import { up as createConsumedInputsMigration } from '../../database/migrations/0190_create_consumed_input_registry';
 import { AgentInbox } from '../../services/AgentInbox';
 import { LateDecisionAnswerHandler } from '../../services/LateDecisionAnswerHandler';
 import { PendingDecisionRepository } from '../../repositories/PendingDecisionRepository';
@@ -214,8 +219,13 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     expect(capturedSql).toContain("jsonb_build_object('id',$16::text,'kind','user','text',$5::text");
     expect(capturedParams).toHaveLength(16);
 
-    // Reconstruct the pre-hotfix SQL without changing any other binding or query semantics.
-    const originalSql = capturedSql.replace("'id',$16::text,'kind','user','text',$5::text", "'id',$16,'kind','user','text',$5");
+    // Reconstruct the pre-hotfix SQL without changing any other binding or query semantics. The transcript-id CASE also
+    // casts $16 now, which would let Postgres infer its type; point those arms at the text parameter $15 so $16 is
+    // only used untyped inside jsonb_build_object, exactly like the old statement.
+    const originalSql = capturedSql
+      .replaceAll(":' || $16::text", ":' || $15::text")
+      .replace("'id',$16::text,'kind','user','text',$5::text", "'id',$16,'kind','user','text',$5");
+    expect(originalSql).not.toContain('$16::text');
     expect(originalSql).not.toBe(capturedSql);
     const baselineError = await db.query(originalSql, capturedParams).then(() => undefined, error => error as { code?: string; message?: string });
     expect(baselineError).toMatchObject({ code: '42P18' });
@@ -482,4 +492,176 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     expect((await decisions.findById(record.id))?.answerDelivery).toBe('delivered');
   });
 
+  it('delivers a queued decision answer behind an older blocked parent-lifecycle notice while another decision remains pending', async() => {
+    // risk: primary HOL deadlock — answering card #2 while card #1 is still pending must reach answerDelivery='delivered' instead of stalling behind a blocked parent-lifecycle notice.
+    const threadId = 'hol-two-cards-thread';
+    const card1 = question('hol-card-1', threadId, { status: 'pending', payload: { answerRoute: 'inbox' } });
+    const card2 = question('hol-card-2', threadId, { status: 'pending', payload: { answerRoute: 'inbox' } });
+    await insert(card1);
+    await insert(card2);
+    await db.query("INSERT INTO conversation_history(id,thread_id,agent_id,type) VALUES('hol-two-cards-chat',$1,'coding-manager','chat')", [threadId]);
+
+    const target = { channel: card2.channel!, threadId };
+    const lifecycleId = 'parent-lifecycle:hol-two-cards';
+    await inbox.enqueue({
+      target,
+      envelope: { from: 'sulla-desktop', kind: 'parent', body: 'child blocked', ids: { messageId: lifecycleId, threadId, parentLifecycleNotice: true } },
+    });
+    await db.query("UPDATE agent_inbox_messages SET created_at = NOW() - interval '60 seconds' WHERE message_id = $1", [lifecycleId]);
+
+    const answers = [{ question: 'Choose?', selected: ['A'] }];
+    const saved = await decisions.queueLateAnswer(card2, answers, 'Choose?: A');
+    expect(saved?.answerDelivery).toBe('queued');
+    expect(await decisions.hasPendingForConversation(threadId)).toBe(true);
+
+    const wakePolicy = new AgentParentLifecycleWakePolicy(
+      { findByTaskThread: async() => undefined },
+      { hasPendingDecision: id => decisions.hasPendingForConversation(id) },
+    );
+    const wokenIds: string[][] = [];
+    const agentInbox = new AgentInbox(inbox, {
+      isRunning: () => false,
+      canWake: async(entryTarget, entries) => entries.some(entry => entry.envelope.ids.parentLifecycleNotice === true)
+        ? wakePolicy.canWake(entryTarget.threadId!)
+        : true,
+      wake: async(wakeTarget, _body, entries) => {
+        wokenIds.push(entries.map(entry => entry.envelope.ids.messageId));
+        if (entries.every(entry => entry.envelope.kind === 'human')) {
+          const inputs = entries.map(entry => ({ id: entry.envelope.ids.messageId, attempt: String((entry.envelope.ids as any).answerAttempt) }));
+          expect(await decisions.startAnswers(inputs, wakeTarget.threadId!)).toEqual([`decision-answer:${ card2.id }`]);
+          await decisions.finishAnswers(inputs, wakeTarget.threadId!, true);
+        }
+        return 'accepted';
+      },
+    });
+
+    expect(await agentInbox.flush(target)).toBe(1);
+    expect(wokenIds).toEqual([[`decision-answer:${ card2.id }`]]);
+    expect(await decisions.findById(card2.id)).toMatchObject({ answerDelivery: 'delivered', attention: 'answered', answers });
+    const [lifecycleAfterAnswer] = await db.query<{ delivered_at: unknown; lease_owner: string | null }>(
+      'SELECT delivered_at, lease_owner FROM agent_inbox_messages WHERE message_id=$1', [lifecycleId]);
+    expect(lifecycleAfterAnswer).toEqual({ delivered_at: null, lease_owner: null });
+
+    await decisions.dismiss(card1.id, threadId);
+    expect(await decisions.hasPendingForConversation(threadId)).toBe(false);
+    expect(await agentInbox.replayLifecyclePending()).toBe(1);
+    expect(wokenIds).toEqual([[`decision-answer:${ card2.id }`], [lifecycleId]]);
+    const [lifecycleAfterUnblock] = await db.query<{ delivered_at: unknown }>(
+      'SELECT delivered_at FROM agent_inbox_messages WHERE message_id=$1', [lifecycleId]);
+    expect(lifecycleAfterUnblock.delivered_at).not.toBeNull();
+  });
+
+});
+
+describe('Decision answer delivery behind blocked parent-lifecycle notice (PGlite)', () => {
+  let pglite: PGlite;
+  let decisions: PendingDecisionRepository;
+  let inbox: PostgresAgentInboxRepository;
+
+  beforeAll(async() => {
+    pglite = new PGlite();
+    await pglite.exec(`
+      CREATE TABLE conversation_history (
+        id TEXT PRIMARY KEY, thread_id TEXT, type TEXT NOT NULL, agent_id TEXT, hidden BOOLEAN DEFAULT FALSE,
+        source TEXT, deleted_at TIMESTAMPTZ, last_active_at TIMESTAMPTZ DEFAULT now(),
+        message_count INTEGER DEFAULT 0, last_message_preview TEXT
+      );
+      CREATE TABLE human_decisions (
+        id TEXT PRIMARY KEY, session_id TEXT, status TEXT NOT NULL, record JSONB NOT NULL, updated_at TIMESTAMPTZ DEFAULT now()
+      );
+      CREATE TABLE conversation_messages (
+        id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL,
+        kind TEXT NOT NULL, position INTEGER NOT NULL, payload JSONB, created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL
+      );
+      CREATE TABLE agent_jobs (
+        job_id TEXT PRIMARY KEY, status TEXT NOT NULL, task_count INTEGER NOT NULL DEFAULT 0,
+        parent_thread_id TEXT, parent_channel TEXT, visibility TEXT, tasks JSONB NOT NULL DEFAULT '[]'::jsonb,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+      CREATE TABLE agent_job_tasks (
+        job_id TEXT NOT NULL, task_index INTEGER NOT NULL, thread_id TEXT, task_status TEXT,
+        label TEXT, agent_id TEXT, visibility TEXT, PRIMARY KEY (job_id, task_index)
+      );
+    `);
+    await pglite.exec(createAgentInboxMigration);
+    await pglite.exec(addOrgInboxKindMigration);
+    await pglite.exec(createConsumedInputsMigration);
+    const query = async<T>(sql: string, params?: unknown[]) => (await pglite.query(sql, params)).rows as T[];
+    decisions = new PendingDecisionRepository({ query });
+    inbox = new PostgresAgentInboxRepository({
+      select: (sql: string, params?: unknown[]) => query(sql, params),
+      run: (sql: string, params?: unknown[]) => query(sql, params),
+    } as any);
+  });
+
+  afterAll(async() => {
+    await pglite.close();
+  });
+
+  it('transitions a queued decision answer to delivered behind an older blocked lifecycle notice, then drains the lifecycle notice after unblock', async() => {
+    // risk: end-to-end real SQL repro of decision answer HOL deadlock without external Postgres.
+    const threadId = 'pglite-two-cards-thread';
+    const card = (id: string): DecisionRecord => ({
+      id, conversationId: threadId, kind: 'question', title: `Question ${ id }`, channel: 'shared-channel',
+      status: 'pending', attention: 'active', createdAt: 1, expiresAt: Date.now() + 60_000,
+      questions: [{ question: 'Choose?', options: [{ label: 'A' }] }],
+      payload: { answerRoute: 'inbox' },
+    });
+    const card1 = card('pglite-card-1');
+    const card2 = card('pglite-card-2');
+    for (const record of [card1, card2]) {
+      await pglite.query('INSERT INTO human_decisions(id,session_id,status,record) VALUES($1,$2,$3,$4::jsonb)',
+        [record.id, 'fixture', record.status, JSON.stringify(record)]);
+    }
+    await pglite.query("INSERT INTO conversation_history(id,thread_id,agent_id,type) VALUES('pglite-chat',$1,'coding-manager','chat')", [threadId]);
+
+    const target = { channel: 'shared-channel', threadId };
+    const lifecycleId = 'parent-lifecycle:pglite-two-cards';
+    await inbox.enqueue({
+      target,
+      envelope: { from: 'sulla-desktop', kind: 'parent', body: 'child blocked', ids: { messageId: lifecycleId, threadId, parentLifecycleNotice: true } },
+    });
+    await pglite.query("UPDATE agent_inbox_messages SET created_at = NOW() - interval '60 seconds' WHERE message_id = $1", [lifecycleId]);
+
+    const answers = [{ question: 'Choose?', selected: ['A'] }];
+    const saved = await decisions.queueLateAnswer(card2, answers, 'Choose?: A');
+    expect(saved?.answerDelivery).toBe('queued');
+    expect(await decisions.hasPendingForConversation(threadId)).toBe(true);
+
+    const wakePolicy = new AgentParentLifecycleWakePolicy(
+      { findByTaskThread: async() => undefined },
+      { hasPendingDecision: id => decisions.hasPendingForConversation(id) },
+    );
+    const woken: string[][] = [];
+    const agentInbox = new AgentInbox(inbox, {
+      isRunning: () => false,
+      canWake: async(entryTarget, entries) => entries.some(entry => entry.envelope.ids.parentLifecycleNotice === true)
+        ? wakePolicy.canWake(entryTarget.threadId!)
+        : true,
+      wake: async(wakeTarget, _body, entries) => {
+        woken.push(entries.map(entry => entry.envelope.ids.messageId));
+        if (entries.every(entry => entry.envelope.kind === 'human')) {
+          const inputs = entries.map(entry => ({ id: entry.envelope.ids.messageId, attempt: String((entry.envelope.ids as any).answerAttempt) }));
+          expect(await decisions.startAnswers(inputs, wakeTarget.threadId!)).toEqual([`decision-answer:${ card2.id }`]);
+          await decisions.finishAnswers(inputs, wakeTarget.threadId!, true);
+        }
+        return 'accepted';
+      },
+    });
+
+    expect(await agentInbox.flush(target)).toBe(1);
+    expect(woken).toEqual([[`decision-answer:${ card2.id }`]]);
+    expect(await decisions.findById(card2.id)).toMatchObject({ answerDelivery: 'delivered', attention: 'answered', answers });
+    const lifecycleBefore = (await pglite.query<{ delivered_at: unknown; lease_owner: string | null }>(
+      'SELECT delivered_at, lease_owner FROM agent_inbox_messages WHERE message_id = $1', [lifecycleId])).rows[0];
+    expect(lifecycleBefore).toEqual({ delivered_at: null, lease_owner: null });
+
+    await decisions.dismiss(card1.id, threadId);
+    expect(await decisions.hasPendingForConversation(threadId)).toBe(false);
+    expect(await agentInbox.replayLifecyclePending()).toBe(1);
+    expect(woken).toEqual([[`decision-answer:${ card2.id }`], [lifecycleId]]);
+    const lifecycleAfter = (await pglite.query<{ delivered_at: unknown }>(
+      'SELECT delivered_at FROM agent_inbox_messages WHERE message_id = $1', [lifecycleId])).rows[0];
+    expect(lifecycleAfter.delivered_at).not.toBeNull();
+  });
 });

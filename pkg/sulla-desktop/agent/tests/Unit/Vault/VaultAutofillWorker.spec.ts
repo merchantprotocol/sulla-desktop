@@ -278,7 +278,7 @@ describe('VaultAutofillWorker', () => {
     const result = await worker.fill({ assetId: 'tab-one', account_id: accountId });
 
     expect(result.result).toMatchObject({ filled: true, accountName: accountId, origin: 'https://login.example.test' });
-    expect(result.result.accountName).not.toBe('Saved login');
+    expect((result.result as { accountName: string }).accountName).not.toBe('Saved login');
   });
 
   // risk: sign-in — create_password's public item ID must select the saved website account.
