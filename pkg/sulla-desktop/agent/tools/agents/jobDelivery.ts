@@ -96,13 +96,14 @@ export async function wakeParentGraph(
   failureReason?: string,
   taskIndex = 0,
   terminal?: AgentTerminalNotice,
-  options: { acceptedResult?: boolean; queuedAtMs?: number; notice?: string } = {},
+  options: { acceptedResult?: boolean; queuedAtMs?: number; detachedFromParentJob?: boolean; notice?: string } = {},
 ): Promise<boolean> {
   if (!parentThreadId) return false;
 
   return enqueueAgentCompletion(parentChannel, parentThreadId, {
     jobId, taskIndex, inputProducerId: CompletionKey.inputProducerId({ jobId, taskIndex }),
     results, failureReason, terminal, acceptedResult: options.acceptedResult, queuedAtMs: options.queuedAtMs, notice: options.notice,
+    ...(options.detachedFromParentJob ? { detachedFromParentJob: true } : {}),
   });
 }
 
@@ -246,6 +247,7 @@ export class JobCompletionDelivery {
     return wakeParentGraph(channel, job.parentThreadId, job.jobId, deliveryResults, jobFailureReason, taskIndex, terminal, {
       acceptedResult: isAcceptedReturn,
       queuedAtMs: task?.returnedAt,
+      detachedFromParentJob: job.parentJobDetached,
       notice: taskFailureNotice,
     });
   }
@@ -263,6 +265,7 @@ export class JobCompletionDelivery {
     return wakeParentGraph(job.parentChannel || 'sulla-desktop', job.parentThreadId, job.jobId, [result], undefined, taskIndex, undefined, {
       acceptedResult: true,
       queuedAtMs: task.returnedAt,
+      detachedFromParentJob: job.parentJobDetached,
     });
   }
 }

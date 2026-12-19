@@ -8,7 +8,30 @@ export class AgentTreeBuilder {
   constructor(private readonly rows: readonly AgentStateRow[]) {}
 
   forThread(rootThreadId: string): AgentTreeNode[] {
-    const included = this.rows.filter(row => row.rootThreadId === rootThreadId);
+    return this.buildForest(this.rows.filter(row => row.rootThreadId === rootThreadId));
+  }
+
+  /** Direct children launched from parentThreadId and their transitive descendants. */
+  forParentThread(parentThreadId: string): AgentTreeNode[] {
+    const direct = this.rows.filter(row => row.parentThreadId === parentThreadId);
+    if (!direct.length) return [];
+    const included = new Map<string, AgentStateRow>(direct.map(row => [row.key, row]));
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const row of this.rows) {
+        if (included.has(row.key)) continue;
+        const parentKey = row.parentJobId === null || row.parentTaskIndex === null ? null : `${ row.parentJobId }:${ row.parentTaskIndex }`;
+        if (parentKey && included.has(parentKey)) {
+          included.set(row.key, row);
+          changed = true;
+        }
+      }
+    }
+    return this.buildForest([...included.values()]);
+  }
+
+  private buildForest(included: readonly AgentStateRow[]): AgentTreeNode[] {
     const nodes = new Map(included.map(row => [row.key, { row, children: [] as AgentTreeNode[], depth: 0 }]));
     const roots: AgentTreeNode[] = [];
 

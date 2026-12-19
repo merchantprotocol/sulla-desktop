@@ -194,6 +194,8 @@ export interface AgentJob {
   /** Normalized relational parent task identity populated by persistence. */
   parentJobId?: string | null;
   parentTaskIndex?: number | null;
+  /** True when spawned from a reused completed delegated chat; detached from the finished job's lineage. */
+  parentJobDetached?: boolean;
   visibility?: AgentJobVisibility;
   projectTaskIds?: string[];
   completionDeliveredAt?: number | null;

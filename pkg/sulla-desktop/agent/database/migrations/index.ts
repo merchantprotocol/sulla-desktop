@@ -195,6 +195,7 @@ import { AgentTranscriptTelemetryIndexes } from './0203_agent_transcript_telemet
 import { CreateTelemetryFrozenScopesMigration } from './0204_create_telemetry_frozen_scopes';
 import { AddPinnedBrowserBookmarksMigration } from './0205_add_pinned_browser_bookmarks';
 import { AddMarketplaceFilesSupportMigration } from './0206_add_marketplace_files_support';
+import { up as up_0207, down as down_0207 } from './0207_agent_job_detached_parent';
 
 export const migrationsRegistry = [
   { name: '0001_create_migrations_and_seeders_table', up: up_0001, down: down_0001 },
@@ -385,4 +386,5 @@ export const migrationsRegistry = [
   { name: '0204_create_telemetry_frozen_scopes', up: CreateTelemetryFrozenScopesMigration.up, down: CreateTelemetryFrozenScopesMigration.down },
   { name: '0205_add_pinned_browser_bookmarks', up: AddPinnedBrowserBookmarksMigration.up, down: AddPinnedBrowserBookmarksMigration.down },
   { name: '0206_add_marketplace_files_support', up: AddMarketplaceFilesSupportMigration.up, down: AddMarketplaceFilesSupportMigration.down },
+  { name: '0207_agent_job_detached_parent', up: up_0207, down: down_0207 },
 ] as const;

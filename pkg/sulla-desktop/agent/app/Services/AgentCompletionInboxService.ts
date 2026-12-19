@@ -25,6 +25,8 @@ export interface PendingCompletion {
   results: AgentJobResult[];
   /** This result came from the durable return_result acceptance point, not runner settlement. */
   acceptedResult?: boolean;
+  /** Child was launched from a reused completed delegated chat and may wake that chat directly. */
+  detachedFromParentJob?: boolean;
   failureReason?: string;
   terminal?: AgentTerminalNotice;
   notice?: string;

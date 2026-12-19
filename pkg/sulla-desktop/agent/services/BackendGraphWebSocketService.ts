@@ -1964,29 +1964,38 @@ export class BackendGraphWebSocketService {
     if (await this.delegatedCompletionHandoff.deliver(channelId, threadId, delegated?.state as any)) return;
     let entries = takeAgentCompletions(channelId, threadId);
     if (!entries.length) return;
+    let wakeEntries = entries;
     try {
       const terminal = await parkedAgentRehydrator.isTerminalDelegatedThread(threadId);
       // A human stop is final. Child results remain readable and durably
       // undelivered, but must never resurrect the stopped parent thread.
-      // Drop the in-memory claim so a later recovery enqueue is not discarded as a duplicate.
-      if (terminal) {
-        for (const entry of entries) releaseAgentCompletionClaim(entry);
-        return;
-      }
-      const parked = await parkedAgentRehydrator.resolve(threadId);
+      // Only children explicitly detached onto a reused completed chat may wake it;
+      // drop the in-memory claim for blocked entries so a later recovery enqueue is not discarded.
+      let reusedCompletedOwnerAgentId = '';
       // Include arrivals that landed during async routing checks in this same
       // parent turn. Later arrivals set the flight's pending bit and drain next.
+      const parked = await parkedAgentRehydrator.resolve(threadId);
       entries = this.mergeCompletionWakeEntries(entries, takeAgentCompletions(channelId, threadId));
+      if (terminal) {
+        const resolved = await this.detachedCompletionEntries(threadId, entries);
+        wakeEntries = resolved.entries;
+        reusedCompletedOwnerAgentId = resolved.ownerAgentId;
+        const wakeSet = new Set(wakeEntries);
+        for (const entry of entries) if (!wakeSet.has(entry)) releaseAgentCompletionClaim(entry);
+        if (!wakeEntries.length) return;
+      } else {
+        wakeEntries = entries;
+      }
       // Same trigger mapping as handleChannelMessage: only heartbeat has its own
       // trigger; mobile-relay and custom agent channels dispatch as sulla-desktop.
       const triggerType = channelId === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop';
       // Wake the agent that owns the thread. The trigger default is the typed
       // sulla-desktop agent, so a voice thread's worker results came back from
       // the heavy agent instead of as a short spoken reply.
-      const threadAgentId = String((delegated?.state.metadata as any)?.agentId || parked?.agentId || '').trim() || undefined;
-      const batchKeys = new Set(entries.map(CompletionKey.of));
+      const threadAgentId = String((delegated?.state.metadata as any)?.agentId || parked?.agentId || reusedCompletedOwnerAgentId || '').trim() || undefined;
+      const batchKeys = new Set(wakeEntries.map(CompletionKey.of));
       const receipt = await this.dispatchToAgent(channelId, triggerType, '', threadId, undefined, threadAgentId, 'system', {
-        source: 'sub_agent_completion', completionEntries: entries, renderCompletionEntries: true,
+        source: 'sub_agent_completion', completionEntries: wakeEntries, renderCompletionEntries: true,
       }, undefined, undefined, undefined,
       () => this.releaseCompletionWakeFlightAtGraphStart(channelId, threadId, flight),
       handedOff => handedOff.forEach(entry => {
@@ -1997,9 +2006,9 @@ export class BackendGraphWebSocketService {
         const key = CompletionKey.of(entry);
         if (batchKeys.has(key)) flight.acknowledgedKeys.add(key);
       }));
-      if (receipt !== 'accepted') await this.requeueUnacknowledgedCompletionWakeEntries(channelId, threadId, entries, flight);
+      if (receipt !== 'accepted') await this.requeueUnacknowledgedCompletionWakeEntries(channelId, threadId, wakeEntries, flight);
     } catch (error) {
-      await this.requeueUnacknowledgedCompletionWakeEntries(channelId, threadId, entries, flight);
+      await this.requeueUnacknowledgedCompletionWakeEntries(channelId, threadId, wakeEntries, flight);
       console.error('[BackendGraphWS] Failed to dispatch completion batch:', error);
     }
   }
@@ -2018,6 +2027,28 @@ export class BackendGraphWebSocketService {
     void this.handleCompletionWake(channelId, threadId).catch(error => {
       console.error('[BackendGraphWS] Failed to drain startup completion arrivals:', error);
     });
+  }
+
+  private async detachedCompletionEntries(
+    threadId: string,
+    entries: PendingCompletion[],
+  ): Promise<{ entries: PendingCompletion[]; ownerAgentId: string }> {
+    const owner = await agentJobProvider.jobs.findByTaskThread(threadId);
+    if (owner && (owner.status === 'stopped' || owner.status === 'failed')) return { entries: [], ownerAgentId: '' };
+    const ownerTask = owner?.tasks.find(candidate => candidate.threadId === threadId);
+    if (ownerTask && (ownerTask.status === 'stopped' || ownerTask.status === 'error' || ownerTask.status === 'lost')) {
+      return { entries: [], ownerAgentId: '' };
+    }
+    const eligible: PendingCompletion[] = [];
+    for (const entry of entries) {
+      if (entry.detachedFromParentJob) {
+        eligible.push(entry);
+        continue;
+      }
+      const child = await agentJobProvider.jobs.job(entry.jobId).catch(() => undefined);
+      if (child?.parentJobDetached) eligible.push(entry);
+    }
+    return { entries: eligible, ownerAgentId: String(ownerTask?.agentId || '').trim() };
   }
 
   /** Stable identity/order when arrivals race the async routing check. */
