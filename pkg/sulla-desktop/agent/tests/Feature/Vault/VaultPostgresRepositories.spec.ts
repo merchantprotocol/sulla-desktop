@@ -123,4 +123,76 @@ describe.sequential('vault Postgres repositories',()=>{
     await expect(sync.find<{vault_id:string;epoch:number}>(fx.user)).resolves.toMatchObject({rows:[{vault_id:'50000000-0000-4000-8000-000000000001',epoch:3}]});
   });
 
+  // Story: Agent update and integration credential queries project item_type, integration_ref, and created_by_agent while excluding soft-deleted and collection rows, and deprecated updateCiphertextIfRevision skips soft-deleted rows
+  // Asked: 2026-12-19 · Source: Sulla Desktop / mobile-relay directive (epic/vault-remove-agent-creator-only-update)
+  // Catches: missing pre-decrypt columns for AgentItemWriter policy checks, leaking soft-deleted or org collection items into agent updates, or mutating soft-deleted rows via deprecated E9 updateCiphertextIfRevision
+  it('selects item_type, integration_ref, and created_by_agent while excluding soft-deleted and collection rows', async()=>{
+    const items = new PostgresVaultItemRepository(database.db);
+    const audit = new PostgresVaultAuditLogRepository(database.db);
+    const policy = { mode: 'agents', level: 'autofill', agents: [], sites: [] };
+    const agentItemId = '40000000-0000-4000-8000-000000000101';
+    const humanItemId = '40000000-0000-4000-8000-000000000102';
+    const deletedItemId = '40000000-0000-4000-8000-000000000103';
+    const collectionId = '60000000-0000-4000-8000-000000000101';
+    const collectionItemId = '40000000-0000-4000-8000-000000000104';
+
+    await items.insertAgentIntegrationItem([agentItemId, fx.user, 'login', { ciphertext: 'agent' }, { ciphertext: 'key' }, policy, 'twilio/agent-acct']);
+    await audit.recordIntegrationAgentCreated([fx.user, agentItemId, 'pod-repo', { agentId: 'agent-creator' }]);
+    await items.insertHumanItem([humanItemId, fx.user, 'apiKey', { ciphertext: 'human' }, { ciphertext: 'key' }, policy, 'twilio/human-acct']);
+    await items.insertAgentIntegrationItem([deletedItemId, fx.user, 'apiKey', { ciphertext: 'gone' }, { ciphertext: 'key' }, policy, 'twilio/deleted-acct']);
+    await items.softDeleteOwnedIfRevision([deletedItemId, fx.user, 1]);
+
+    await database.db.query(
+      `INSERT INTO collections(id,org_id,encrypted_name,wrapped_collection_key) VALUES ($1,$2,'{}'::jsonb,'{}'::jsonb)`,
+      [collectionId, fx.org],
+    );
+    await database.db.query(
+      `INSERT INTO items(id,owner_user_id,collection_id,item_type,ciphertext,encrypted_item_key,agent_policy,integration_ref)
+       VALUES ($1,NULL,$2,'apiKey','{"ciphertext":"col"}'::jsonb,'{"ciphertext":"key"}'::jsonb,$3,'twilio/collection-acct')`,
+      [collectionItemId, collectionId, JSON.stringify(policy)],
+    );
+
+    const agentById = await items.findOwnedActiveForAgentUpdate<{
+      id: string; item_type: string; integration_ref: string | null; created_by_agent: boolean;
+    }>([agentItemId, fx.user]);
+    expect(agentById.rows).toEqual([expect.objectContaining({
+      id: agentItemId, item_type: 'login', integration_ref: 'twilio/agent-acct', created_by_agent: true,
+    })]);
+
+    const humanById = await items.findOwnedActiveForAgentUpdate<{
+      id: string; item_type: string; integration_ref: string | null; created_by_agent: boolean;
+    }>([humanItemId, fx.user]);
+    expect(humanById.rows).toEqual([expect.objectContaining({
+      id: humanItemId, item_type: 'apiKey', integration_ref: 'twilio/human-acct', created_by_agent: false,
+    })]);
+
+    await expect(items.findOwnedActiveForAgentUpdate([deletedItemId, fx.user])).resolves.toMatchObject({ rowCount: 0, rows: [] });
+    await expect(items.findOwnedActiveForAgentUpdate([collectionItemId, fx.user])).resolves.toMatchObject({ rowCount: 0, rows: [] });
+
+    const agentByRef = await items.findOwnedIntegrationCredential<{
+      id: string; item_type: string; integration_ref: string | null; created_by_agent: boolean;
+    }>([fx.user, 'twilio/agent-acct']);
+    expect(agentByRef.rows).toEqual([expect.objectContaining({
+      id: agentItemId, item_type: 'login', integration_ref: 'twilio/agent-acct', created_by_agent: true,
+    })]);
+
+    const humanByRef = await items.findOwnedIntegrationCredential<{
+      id: string; item_type: string; integration_ref: string | null; created_by_agent: boolean;
+    }>([fx.user, 'twilio/human-acct']);
+    expect(humanByRef.rows).toEqual([expect.objectContaining({
+      id: humanItemId, item_type: 'apiKey', integration_ref: 'twilio/human-acct', created_by_agent: false,
+    })]);
+
+    await expect(items.findOwnedIntegrationCredential([fx.user, 'twilio/deleted-acct'])).resolves.toMatchObject({ rowCount: 0, rows: [] });
+    await expect(items.findOwnedIntegrationCredential([fx.user, 'twilio/collection-acct'])).resolves.toMatchObject({ rowCount: 0, rows: [] });
+
+    // Deprecated 4-arg updateCiphertextIfRevision (retained for frozen E9Legacy) refuses soft-deleted rows.
+    await expect(items.updateCiphertextIfRevision([
+      { ciphertext: 'still-active' }, { ciphertext: 'key-2' }, humanItemId, 1,
+    ])).resolves.toMatchObject({ rowCount: 1, rows: [{ revision: 2 }] });
+    await expect(items.updateCiphertextIfRevision([
+      { ciphertext: 'revive-attempt' }, { ciphertext: 'key-x' }, deletedItemId, 2,
+    ])).resolves.toMatchObject({ rowCount: 0, rows: [] });
+  });
+
 });

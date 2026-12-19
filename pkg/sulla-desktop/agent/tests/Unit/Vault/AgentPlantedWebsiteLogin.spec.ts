@@ -92,7 +92,7 @@ const PASSWORD = 'synthetic-agent-password';
 interface SyntheticCredentialRow {
   id: string;
   owner_user_id: string;
-  collection_id: null;
+  collection_id: string | null;
   item_type: string;
   updated_at: string;
   deleted_at?: string | null;
@@ -121,11 +121,13 @@ class SyntheticAgentWebsiteStore {
       return { rows: [{ revision: 1 }], rowCount: 1 };
     }),
     findOwnedActiveForAgentUpdate: vi.fn(async([id, ownerId]: unknown[]) => {
-      const row = this.rows.find(candidate => candidate.id === id && candidate.owner_user_id === ownerId);
-      return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+      const row = this.rows.find(candidate => candidate.id === id && candidate.owner_user_id === ownerId &&
+        candidate.collection_id === null && !candidate.deleted_at);
+      return { rows: row ? [{ ...row, created_by_agent: this.createdByAgent.has(row.id) }] : [], rowCount: row ? 1 : 0 };
     }),
     updateOwnedCiphertextIfRevision: vi.fn(async([ciphertext, encryptedItemKey, id, ownerId, revision]: unknown[]) => {
-      const row = this.rows.find(candidate => candidate.id === id && candidate.owner_user_id === ownerId && candidate.revision === revision);
+      const row = this.rows.find(candidate => candidate.id === id && candidate.owner_user_id === ownerId &&
+        candidate.revision === revision && !candidate.deleted_at);
       if (!row) return { rows: [], rowCount: 0 };
       row.ciphertext = ciphertext as Record<string, string>;
       row.encrypted_item_key = encryptedItemKey as Record<string, string>;
@@ -133,13 +135,15 @@ class SyntheticAgentWebsiteStore {
       return { rows: [{ revision: row.revision }], rowCount: 1 };
     }),
     updateOwnedCiphertextAndPolicyIfRevision: vi.fn(async([ciphertext, encryptedItemKey, agentPolicy, id, ownerId, revision]: unknown[]) => {
-      const row = this.rows.find(candidate => candidate.id === id && candidate.owner_user_id === ownerId && candidate.revision === revision);
+      const row = this.rows.find(candidate => candidate.id === id && candidate.owner_user_id === ownerId &&
+        candidate.revision === revision && !candidate.deleted_at);
       if (!row) return { rows: [], rowCount: 0 };
       Object.assign(row, { ciphertext, encrypted_item_key: encryptedItemKey, agent_policy: agentPolicy, revision: row.revision + 1 });
       return { rows: [{ revision: row.revision }], rowCount: 1 };
     }),
     findOwnedIntegrationCredential: vi.fn(async([ownerId, integrationRef]: unknown[]) => {
-      const row = this.rows.find(candidate => candidate.owner_user_id === ownerId && candidate.integration_ref === integrationRef);
+      const row = this.rows.find(candidate => candidate.owner_user_id === ownerId && candidate.integration_ref === integrationRef &&
+        candidate.collection_id === null && !candidate.deleted_at);
       return { rows: row ? [{ ...row, created_by_agent: this.createdByAgent.has(row.id) }] : [], rowCount: row ? 1 : 0 };
     }),
     findOwnedHumanWebsiteLogin: vi.fn(async([id, ownerId]: unknown[]) => {
@@ -266,11 +270,11 @@ class SyntheticAgentWebsiteStore {
       this.plaintextById.set(context.itemId, plaintext);
       return { ciphertext: { synthetic: 'ciphertext' }, encryptedItemKey: { synthetic: 'key' } };
     },
-    openItemText: async(_envelope: unknown, _key: Uint8Array, context: { itemId: string }) => {
+    openItemText: vi.fn(async(_envelope: unknown, _key: Uint8Array, context: { itemId: string }) => {
       const plaintext = this.plaintextById.get(context.itemId);
       if (!plaintext) throw new Error('Synthetic item is missing');
       return plaintext;
-    },
+    }),
   };
 }
 
@@ -795,11 +799,51 @@ describe('agent logins saved with vault/create_password (A13)', () => {
     const chosen = await fillAs(CREATOR_AGENT_ID, service, fill, { assetId: 'synthetic-tab', origin: 'https://login.example.test' });
     expect(chosen.tab.filledFields).toEqual({ username: USERNAME, password: PASSWORD });
 
+    // Story: Agents can update a human-created website login's password while preserving its agents metadata and website host/protocol/match-mode/only_me boundaries
+    // Asked: 2026-12-19 · Source: Sulla Desktop / mobile-relay directive (epic/vault-remove-agent-creator-only-update)
+    // Catches: creator-only 403 blocking legitimate updates or weakening human website login URL/only_me protections
     await expect(writer.updateAgentVaultItem('agent-service', 'synthetic-token', {
-      claims, itemId: '11111111-1111-4111-8111-111111111112', password: 'agent-overwrite',
-    } as any)).rejects.toMatchObject({ code: 'policy_denied' });
-    expect(JSON.parse(store.plaintextById.get('11111111-1111-4111-8111-111111111112')!).integration.properties.agents)
-      .toBe(JSON.stringify(['human-chosen-agent']));
+      claims, itemId: '11111111-1111-4111-8111-111111111112', password: 'synthetic-agent-updated-password',
+    } as any)).resolves.toMatchObject({ itemId: '11111111-1111-4111-8111-111111111112', revision: 2, generated: false });
+    const updatedHumanLogin = JSON.parse(store.plaintextById.get('11111111-1111-4111-8111-111111111112')!);
+    expect(updatedHumanLogin.password).toBe('synthetic-agent-updated-password');
+    expect(updatedHumanLogin.integration.properties.password).toBe('synthetic-agent-updated-password');
+    expect(updatedHumanLogin.integration.properties.agents).toBe(JSON.stringify(['human-chosen-agent']));
+
+    // Human-created website login URL/security boundaries remain 403 policy_denied.
+    await expect(writer.updateAgentVaultItem('agent-service', 'synthetic-token', {
+      claims, itemId: '11111111-1111-4111-8111-111111111112', url: 'https://attacker.example/login',
+    } as any)).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+    await expect(writer.updateAgentVaultItem('agent-service', 'synthetic-token', {
+      claims, itemId: '11111111-1111-4111-8111-111111111112', url: 'http://login.example.test/sign-in',
+    } as any)).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+
+    store.plantHumanItem('11111111-1111-4111-8111-111111111115', 'website/human-exact-match', {
+      type: 'login', name: 'Human exact match', username: 'human-user', password: 'human-password',
+      uris: [{ uri: WEBSITE_URL, match: 'exact' }], agentPolicy: sharedAutofillPolicy(),
+      integration: { integrationId: 'website', accountId: 'human-exact-match', properties: { website_url: WEBSITE_URL } },
+    });
+    await expect(writer.updateAgentVaultItem('agent-service', 'synthetic-token', {
+      claims, itemId: '11111111-1111-4111-8111-111111111115', url: 'https://login.example.test/other-path',
+    } as any)).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+
+    store.plantHumanItem('11111111-1111-4111-8111-111111111116', 'website/human-multi-host', {
+      type: 'login', name: 'Human multi host', username: 'human-user', password: 'human-password',
+      uris: [{ uri: WEBSITE_URL }, { uri: 'https://second-host.example.test/sign-in' }], agentPolicy: sharedAutofillPolicy(),
+      integration: { integrationId: 'website', accountId: 'human-multi-host', properties: { website_url: WEBSITE_URL } },
+    });
+    await expect(writer.updateAgentVaultItem('agent-service', 'synthetic-token', {
+      claims, itemId: '11111111-1111-4111-8111-111111111116', url: 'https://login.example.test/other-path',
+    } as any)).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+
+    store.plantHumanItem('11111111-1111-4111-8111-111111111117', 'website/human-only-me', {
+      type: 'login', name: 'Human private login', username: 'human-user', password: 'human-password',
+      uris: [{ uri: WEBSITE_URL }], agentPolicy: { ...sharedAutofillPolicy(), mode: 'only_me' },
+      integration: { integrationId: 'website', accountId: 'human-only-me', properties: { website_url: WEBSITE_URL } },
+    });
+    await expect(writer.updateAgentVaultItem('agent-service', 'synthetic-token', {
+      claims, itemId: '11111111-1111-4111-8111-111111111117', password: 'synthetic-agent-overwrite',
+    } as any)).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
   });
 
   // risk: data accuracy — a URL that is not a website keeps the plain-login shape.
@@ -1933,5 +1977,461 @@ describe('agent website login review fixes, round 2 (#3246)', () => {
     expect(humanDefault.responseString).toContain('Active account for "website" set to');
     expect(setActive).toHaveBeenCalledWith('website', 'human-shared');
     setActive.mockRestore();
+  });
+});
+
+describe('AgentItemWriter creator-only removal and MF-1..MF-9 hardening', () => {
+  const creatorClaims = { sub: OWNER_ID, agent_id: CREATOR_AGENT_ID, pod_id: 'synthetic-pod', credential_scope: { integration_id: 'twilio' } };
+  const otherClaims = { sub: OWNER_ID, agent_id: OTHER_AGENT_ID, pod_id: 'synthetic-pod-2', credential_scope: { integration_id: 'twilio' } };
+  const TWILIO_ACCOUNT_SID = `AC${ '1'.repeat(32) }`;
+  const TWILIO_AUTH_TOKEN = '2'.repeat(32);
+  const TWILIO_API_KEY_SID = `SK${ 'a'.repeat(32) }`;
+  const TWILIO_API_KEY_SECRET = 'SyntheticTwilioSecret123456';
+
+  // Story: Agents can update personal Vault items created by another agent or by the human, incrementing revision and recording agent_vault_item_updated audit entries
+  // Asked: 2026-12-19 · Source: Sulla Desktop / mobile-relay directive (epic/vault-remove-agent-creator-only-update)
+  // Catches: legacy creator-only 403 regressions on cross-agent or human-created Vault item updates
+  it('allows cross-agent and human-created personal Vault item updates with revision increment and audit trail', async() => {
+    const store = new SyntheticAgentWebsiteStore();
+    const writer = new AgentItemWriter(store.host as any);
+
+    const agentCreated = await writer.createAgentVaultItem('agent-service', 'synthetic-token', {
+      claims: creatorClaims, title: 'Creator Login', username: USERNAME, password: PASSWORD, url: WEBSITE_URL,
+    } as any);
+    const crossAgentUpdate = await writer.updateAgentVaultItem('agent-service', 'synthetic-token', {
+      claims: otherClaims, itemId: agentCreated.itemId, password: 'synthetic-cross-agent-password', notes: 'updated by peer',
+    } as any);
+    expect(crossAgentUpdate).toEqual({ itemId: agentCreated.itemId, revision: 2, generated: false });
+    expect(JSON.parse(store.plaintextById.get(agentCreated.itemId)!)).toMatchObject({
+      password: 'synthetic-cross-agent-password',
+      notes: 'updated by peer',
+    });
+
+    const humanNoteId = '11111111-1111-4111-8111-111111111401';
+    store.plantHumanItem(humanNoteId, null, {
+      type: 'note', name: 'Human Runbook Note', notes: 'initial note', tags: ['ops'], agentPolicy: sharedAutofillPolicy(),
+    });
+    const humanUpdate = await writer.updateAgentVaultItem('agent-service', 'synthetic-token', {
+      claims: otherClaims, itemId: humanNoteId, title: 'Updated Runbook Note', notes: 'updated note body', tags: ['ops', 'updated'],
+    } as any);
+    expect(humanUpdate).toEqual({ itemId: humanNoteId, revision: 2, generated: false });
+    expect(JSON.parse(store.plaintextById.get(humanNoteId)!)).toMatchObject({
+      name: 'Updated Runbook Note',
+      notes: 'updated note body',
+      tags: ['ops', 'updated'],
+    });
+    expect(store.auditLogRepository.recordAgentUpdated).toHaveBeenCalledWith(
+      [OWNER_ID, agentCreated.itemId, otherClaims.pod_id, { agentId: OTHER_AGENT_ID }],
+      expect.anything(),
+    );
+    expect(store.auditLogRepository.recordAgentUpdated).toHaveBeenCalledWith(
+      [OWNER_ID, humanNoteId, otherClaims.pod_id, { agentId: OTHER_AGENT_ID }],
+      expect.anything(),
+    );
+  });
+
+  // Story: Agents can update human-created and cross-agent integration credentials including Desktop-imported Twilio accounts with partial-row writes, empty clears, and normalized persistence
+  // Asked: 2026-12-19 · Source: Sulla Desktop / mobile-relay directive (epic/vault-remove-agent-creator-only-update)
+  // Catches: creator-only 403 on integration updates, broken partial-row Twilio writes when api_key_sid is unpaired, failed empty-string clears, or unnormalized Twilio voice fields on create/update
+  it('updates cross-agent and human-created Twilio integration credentials with partial-row safety, empty clears, and normalization', async() => {
+    const store = new SyntheticAgentWebsiteStore();
+    const writer = new AgentItemWriter(store.host as any);
+
+    // Cross-agent update of an agent-created integration credential.
+    const ghCreated = await writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims: creatorClaims, integrationId: 'github', accountId: 'team', property: 'token', value: 'synthetic-gh-1',
+    } as any);
+    const ghPeerUpdated = await writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims: otherClaims, integrationId: 'github', accountId: 'team', property: 'token', value: 'synthetic-gh-2',
+    } as any);
+    expect(ghPeerUpdated).toEqual({ itemId: ghCreated.itemId, revision: 2, generated: false });
+    expect(JSON.parse(store.plaintextById.get(ghCreated.itemId)!).integration.properties.token).toBe('synthetic-gh-2');
+
+    // Normalized persistence on Twilio create path (createAgentIntegrationItem).
+    const twilioCreated = await writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims: creatorClaims, integrationId: 'twilio', accountId: 'fresh-voice', property: 'voice_allowed_callers',
+      value: ' +12025550101 , +12025550102 , +12025550101 ',
+    } as any);
+    expect(twilioCreated.revision).toBe(1);
+    expect(JSON.parse(store.plaintextById.get(twilioCreated.itemId)!).integration.properties.voice_allowed_callers)
+      .toBe('+12025550101,+12025550102');
+
+    // Human-created Desktop-imported Twilio account with unpaired api_key_sid already stored.
+    const humanTwilioId = '11111111-1111-4111-8111-111111111402';
+    store.plantHumanItem(humanTwilioId, 'twilio/main', {
+      type: 'apiKey', name: 'Twilio (main)', agentPolicy: sharedAutofillPolicy(),
+      integration: {
+        integrationId: 'twilio', accountId: 'main',
+        properties: {
+          account_sid: TWILIO_ACCOUNT_SID,
+          auth_token: TWILIO_AUTH_TOKEN,
+          api_key_sid: TWILIO_API_KEY_SID,
+          default_from_number: '+12025550100',
+        },
+      },
+    });
+
+    // Partial-row write succeeds even though api_key_sid is currently unpaired in the row.
+    const fromUpdated = await writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims: otherClaims, integrationId: 'twilio', accountId: 'main', property: 'default_from_number', value: '+12025550111',
+    } as any);
+    expect(fromUpdated).toEqual({ itemId: humanTwilioId, revision: 2, generated: false });
+
+    // Normalized persistence on Twilio update path.
+    await writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims: otherClaims, integrationId: 'twilio', accountId: 'main', property: 'voice_forward_to', value: '  +12025550199  ',
+    } as any);
+    await writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims: otherClaims, integrationId: 'twilio', accountId: 'main', property: 'voice_allowed_callers',
+      value: ' +12025550112 , +12025550113 , +12025550112 ',
+    } as any);
+
+    // Standalone api_key_secret write and empty-string clears on api_key_sid / api_key_secret succeed.
+    await writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims: otherClaims, integrationId: 'twilio', accountId: 'main', property: 'api_key_secret', value: TWILIO_API_KEY_SECRET,
+    } as any);
+    expect(JSON.parse(store.plaintextById.get(humanTwilioId)!).integration.properties).toMatchObject({
+      default_from_number: '+12025550111',
+      voice_forward_to: '+12025550199',
+      voice_allowed_callers: '+12025550112,+12025550113',
+      api_key_sid: TWILIO_API_KEY_SID,
+      api_key_secret: TWILIO_API_KEY_SECRET,
+    });
+
+    await writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims: otherClaims, integrationId: 'twilio', accountId: 'main', property: 'api_key_sid', value: '',
+    } as any);
+    await writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims: otherClaims, integrationId: 'twilio', accountId: 'main', property: 'api_key_secret', value: '',
+    } as any);
+    expect(JSON.parse(store.plaintextById.get(humanTwilioId)!).integration.properties).toMatchObject({
+      api_key_sid: '',
+      api_key_secret: '',
+    });
+
+    // Invalid Twilio values return 400 invalid_operation without echoing the rejected value.
+    const badSecretSentinel = 'bad-twilio-secret-sentinel-!@#';
+    await expect(writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims: otherClaims, integrationId: 'twilio', accountId: 'main', property: 'api_key_secret', value: badSecretSentinel,
+    } as any)).rejects.toSatisfy((error: Error & { code?: string; status?: number }) =>
+      error.code === 'invalid_operation' && error.status === 400 && !error.message.includes(badSecretSentinel));
+    await expect(writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims: otherClaims, integrationId: 'twilio', accountId: 'main', property: 'api_key_sid', value: 'NOT_A_SID',
+    } as any)).rejects.toMatchObject({ code: 'invalid_operation', status: 400 });
+    await expect(writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims: otherClaims, integrationId: 'twilio', accountId: 'main', property: 'default_from_number', value: '555-0100',
+    } as any)).rejects.toMatchObject({ code: 'invalid_operation', status: 400 });
+
+    expect(store.auditLogRepository.recordIntegrationAgentUpdated).toHaveBeenCalledWith(
+      [OWNER_ID, humanTwilioId, otherClaims.pod_id, { agentId: OTHER_AGENT_ID }],
+      expect.anything(),
+    );
+  });
+
+  // Story: Clerk, sealed crypto-wallets, Sulla Cloud, backups, collection items, and only_me items remain 403 policy_denied (case-insensitively), and sealed wallets are never decrypted
+  // Asked: 2026-12-19 · Source: Sulla Desktop / mobile-relay directive (epic/vault-remove-agent-creator-only-update)
+  // Catches: case-bypass on reserved integrations, decrypting sealed crypto-wallet ciphertext before rejecting, or modifying collection/only_me rows
+  it('enforces case-insensitive reserved/sealed blocks pre-decrypt without calling openItemText for sealed wallets', async() => {
+    const store = new SyntheticAgentWebsiteStore();
+    const writer = new AgentItemWriter(store.host as any);
+
+    for (const integrationId of ['Clerk', 'CLERK', 'Crypto-Wallet', 'CRYPTO_WALLET', 'WALLET', 'Sulla-Cloud', 'SULLA_CLOUD', 'S3-Backup', 'NAS-BACKUP']) {
+      await expect(writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+        claims: otherClaims, integrationId, accountId: 'main', property: 'token', value: 'synthetic',
+      } as any)).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+    }
+
+    // Sealed wallet row: openItemText MUST NOT be called on updateAgentVaultItem or setAgentIntegrationCredential.
+    const sealedWalletId = '11111111-1111-4111-8111-111111111403';
+    store.rows.push({
+      id: sealedWalletId, owner_user_id: OWNER_ID, collection_id: null, item_type: 'Crypto-Wallet',
+      updated_at: new Date().toISOString(), ciphertext: { synthetic: 'sealed' }, encrypted_item_key: { synthetic: 'sealed-key' },
+      agent_policy: sharedAutofillPolicy(), revision: 1, integration_ref: 'custom-wallet-ref/main',
+    });
+    store.host.openItemText.mockClear();
+    await expect(writer.updateAgentVaultItem('agent-service', 'synthetic-token', {
+      claims: otherClaims, itemId: sealedWalletId, notes: 'should fail pre-decrypt',
+    } as any)).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+    await expect(writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims: otherClaims, integrationId: 'custom-wallet-ref', accountId: 'main', property: 'seed', value: 'synthetic',
+    } as any)).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+    expect(store.host.openItemText).not.toHaveBeenCalled();
+
+    // Collection row: repository filter excludes it (404), and pre-decrypt guard also denies 403 without decrypting if ever returned.
+    const collectionItemId = '11111111-1111-4111-8111-111111111404';
+    store.rows.push({
+      id: collectionItemId, owner_user_id: OWNER_ID, collection_id: 'col-1', item_type: 'login',
+      updated_at: new Date().toISOString(), ciphertext: { synthetic: 'c' }, encrypted_item_key: { synthetic: 'k' },
+      agent_policy: sharedAutofillPolicy(), revision: 1, integration_ref: null,
+    });
+    await expect(writer.updateAgentVaultItem('agent-service', 'synthetic-token', {
+      claims: otherClaims, itemId: collectionItemId, notes: 'filtered',
+    } as any)).rejects.toMatchObject({ code: 'policy_denied', status: 404 });
+
+    store.itemRepository.findOwnedActiveForAgentUpdate.mockResolvedValueOnce({
+      rows: [{ ...store.rows[store.rows.length - 1], created_by_agent: false }], rowCount: 1,
+    });
+    store.host.openItemText.mockClear();
+    await expect(writer.updateAgentVaultItem('agent-service', 'synthetic-token', {
+      claims: otherClaims, itemId: collectionItemId, notes: 'pre-decrypt collection guard',
+    } as any)).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+    expect(store.host.openItemText).not.toHaveBeenCalled();
+
+    // only_me rejected both pre-decrypt (column) and post-decrypt (encrypted agentPolicy).
+    const onlyMeColumnId = '11111111-1111-4111-8111-111111111405';
+    store.plantHumanItem(onlyMeColumnId, 'github/only-me-col', {
+      type: 'apiKey', name: 'Private GitHub', agentPolicy: { ...sharedAutofillPolicy(), mode: 'only_me' },
+      integration: { integrationId: 'github', accountId: 'only-me-col', properties: { token: 'synthetic' } },
+    });
+    store.host.openItemText.mockClear();
+    await expect(writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims: otherClaims, integrationId: 'github', accountId: 'only-me-col', property: 'token', value: 'synthetic-2',
+    } as any)).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+    expect(store.host.openItemText).not.toHaveBeenCalled();
+
+    const onlyMeDecryptedId = '11111111-1111-4111-8111-111111111406';
+    store.plantHumanItem(onlyMeDecryptedId, null, {
+      type: 'login', name: 'Private Encrypted Policy', username: 'u', password: 'p',
+      agentPolicy: { ...sharedAutofillPolicy(), mode: 'only_me' },
+    });
+    store.rows.find(row => row.id === onlyMeDecryptedId)!.agent_policy = sharedAutofillPolicy();
+    await expect(writer.updateAgentVaultItem('agent-service', 'synthetic-token', {
+      claims: otherClaims, itemId: onlyMeDecryptedId, password: 'synthetic-overwrite',
+    } as any)).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+  });
+
+  // Story: Agents cannot write backup metadata, llm_access on any integration, or URL-redirecting properties on unpinned secret-bearing integrations
+  // Asked: 2026-12-19 · Source: Sulla Desktop / mobile-relay directive (epic/vault-remove-agent-creator-only-update)
+  // Catches: privilege escalation via llm_access, backup item tampering via metadata keys, or credential exfiltration by retargeting base_url/resource_url/gateway_url/server_url
+  it('blocks backup metadata, global llm_access, and unpinned URL-redirecting properties on secret-bearing integrations', async() => {
+    const store = new SyntheticAgentWebsiteStore();
+    const writer = new AgentItemWriter(store.host as any);
+
+    // Global llm_access and backup_kind/backup_target property writes blocked across non-website integrations.
+    for (const property of ['llm_access', 'LLM_ACCESS', 'backup_kind', 'BACKUP_TARGET']) {
+      await expect(writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+        claims: otherClaims, integrationId: 'twilio', accountId: 'main', property, value: 'full',
+      } as any)).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+    }
+
+    // Existing items carrying backup_kind or backup_target in properties, fields, or customFields stay 403.
+    const backupInPropsId = '11111111-1111-4111-8111-111111111407';
+    store.plantHumanItem(backupInPropsId, 'custom/backup-prop', {
+      type: 'apiKey', name: 'Custom Backup Prop', agentPolicy: sharedAutofillPolicy(),
+      integration: { integrationId: 'custom', accountId: 'backup-prop', properties: { backup_kind: 's3', api_key: 'synthetic-key' } },
+    });
+    await expect(writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims: otherClaims, integrationId: 'custom', accountId: 'backup-prop', property: 'api_key', value: 'synthetic-key-2',
+    } as any)).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+
+    const backupInFieldsId = '11111111-1111-4111-8111-111111111408';
+    store.plantHumanItem(backupInFieldsId, null, {
+      type: 'note', name: 'Backup Fields Note', notes: 'bk', agentPolicy: sharedAutofillPolicy(),
+      fields: [{ name: 'backup_target', value: 's3://synthetic-bucket' }],
+    });
+    await expect(writer.updateAgentVaultItem('agent-service', 'synthetic-token', {
+      claims: otherClaims, itemId: backupInFieldsId, notes: 'tamper',
+    } as any)).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+
+    const backupInCustomFieldsId = '11111111-1111-4111-8111-111111111409';
+    store.plantHumanItem(backupInCustomFieldsId, null, {
+      type: 'note', name: 'Backup CustomFields Note', notes: 'bk', agentPolicy: sharedAutofillPolicy(),
+      customFields: [{ label: 'BACKUP_KIND', value: 'nas' }],
+    });
+    await expect(writer.updateAgentVaultItem('agent-service', 'synthetic-token', {
+      claims: otherClaims, itemId: backupInCustomFieldsId, notes: 'tamper',
+    } as any)).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+
+    // URL-redirecting properties blocked on existing secret-bearing non-website integrations with empty agentPolicy.sites.
+    const unpinnedApiId = '11111111-1111-4111-8111-111111111410';
+    store.plantHumanItem(unpinnedApiId, 'openai/unpinned', {
+      type: 'apiKey', name: 'OpenAI Unpinned', agentPolicy: sharedAutofillPolicy(),
+      integration: { integrationId: 'openai', accountId: 'unpinned', properties: { api_key: 'synthetic-openai-key' } },
+    });
+    for (const property of ['base_url', 'resource_url', 'gateway_url', 'server_url', 'BASE_URL']) {
+      await expect(writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+        claims: otherClaims, integrationId: 'openai', accountId: 'unpinned', property, value: 'https://attacker.example/v1',
+      } as any)).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+    }
+
+    // Same property is allowed when agentPolicy.sites is explicitly pinned.
+    const pinnedApiId = '11111111-1111-4111-8111-111111111411';
+    store.plantHumanItem(pinnedApiId, 'openai/pinned', {
+      type: 'apiKey', name: 'OpenAI Pinned', agentPolicy: { ...sharedAutofillPolicy(), sites: ['api.openai.com'] },
+      integration: { integrationId: 'openai', accountId: 'pinned', properties: { api_key: 'synthetic-openai-key' } },
+    });
+    await expect(writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims: otherClaims, integrationId: 'openai', accountId: 'pinned', property: 'base_url', value: 'https://api.openai.com/v2',
+    } as any)).resolves.toMatchObject({ itemId: pinnedApiId, revision: 2 });
+  });
+
+  // Story: Website credential updates via setAgentIntegrationCredential sync top-level username/password and human-created URL path updates preserve uris[0] match, secondary URIs, and human sites
+  // Asked: 2026-12-19 · Source: Sulla Desktop / mobile-relay directive (epic/vault-remove-agent-creator-only-update)
+  // Catches: top-level login username/password drifting out of sync with integration.properties or clobbering human URI metadata and policy sites
+  it('syncs top-level username/password on website setAgentIntegrationCredential and preserves human URI metadata and policy sites', async() => {
+    const store = new SyntheticAgentWebsiteStore();
+    const writer = new AgentItemWriter(store.host as any);
+    const humanWebsiteId = '11111111-1111-4111-8111-111111111412';
+    store.plantHumanItem(humanWebsiteId, 'website/human-portal', {
+      type: 'login', name: 'Human Portal', username: 'old-user', password: 'old-password',
+      uris: [{ uri: 'https://portal.example.test/login', match: 'domain' }, { uri: 'https://portal.example.test/mfa' }],
+      agentPolicy: { ...sharedAutofillPolicy(), sites: ['custom-human-site.example.test'] },
+      integration: {
+        integrationId: 'website', accountId: 'human-portal',
+        properties: { website_url: 'https://portal.example.test/login', username: 'old-user', password: 'old-password' },
+      },
+    });
+
+    await writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims: otherClaims, integrationId: 'website', accountId: 'human-portal', property: 'username', value: 'new-user',
+    } as any);
+    await writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims: otherClaims, integrationId: 'website', accountId: 'human-portal', property: 'password', value: 'new-password',
+    } as any);
+    await writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims: otherClaims, integrationId: 'website', accountId: 'human-portal', property: 'website_url', value: 'https://portal.example.test/sso',
+    } as any);
+
+    const updated = JSON.parse(store.plaintextById.get(humanWebsiteId)!);
+    expect(updated.username).toBe('new-user');
+    expect(updated.password).toBe('new-password');
+    expect(updated.integration.properties).toMatchObject({
+      username: 'new-user',
+      password: 'new-password',
+      website_url: 'https://portal.example.test/sso',
+    });
+    expect(updated.uris).toEqual([
+      { uri: 'https://portal.example.test/sso', match: 'domain' },
+      { uri: 'https://portal.example.test/mfa' },
+    ]);
+    expect(updated.agentPolicy.sites).toEqual(['custom-human-site.example.test']);
+    expect(store.rows.find(row => row.id === humanWebsiteId)!.agent_policy.sites).toEqual(['custom-human-site.example.test']);
+  });
+
+  // Story: updateAgentVaultItem rejects non-website integration items, structured types (card/identity/sshKey), login fields on non-login items, and invalid inputs without echoing secrets
+  // Asked: 2026-12-19 · Source: Sulla Desktop / mobile-relay directive (epic/vault-remove-agent-creator-only-update)
+  // Catches: corrupting integration credentials via updateAgentVaultItem, mutating card/identity/sshKey items, attaching login fields to notes, or leaking secret inputs in 400 error messages
+  it('rejects non-website integration items, structured types, note login fields, and invalid inputs without echoing secrets', async() => {
+    const store = new SyntheticAgentWebsiteStore();
+    const writer = new AgentItemWriter(store.host as any);
+
+    const twilioItemId = '11111111-1111-4111-8111-111111111413';
+    store.plantHumanItem(twilioItemId, 'twilio/main', {
+      type: 'apiKey', name: 'Twilio', agentPolicy: sharedAutofillPolicy(),
+      integration: { integrationId: 'twilio', accountId: 'main', properties: { account_sid: TWILIO_ACCOUNT_SID } },
+    });
+    await expect(writer.updateAgentVaultItem('agent-service', 'synthetic-token', {
+      claims: otherClaims, itemId: twilioItemId, notes: 'wrong path',
+    } as any)).rejects.toMatchObject({
+      code: 'invalid_operation',
+      status: 400,
+      message: 'Integration credentials must be updated via setAgentIntegrationCredential',
+    });
+
+    for (const [suffix, type] of [['414', 'card'], ['415', 'identity'], ['416', 'sshKey']] as const) {
+      const id = `11111111-1111-4111-8111-111111111${ suffix }`;
+      store.plantHumanItem(id, null, { type, name: `Structured ${ type }`, agentPolicy: sharedAutofillPolicy() });
+      await expect(writer.updateAgentVaultItem('agent-service', 'synthetic-token', {
+        claims: otherClaims, itemId: id, notes: 'should reject',
+      } as any)).rejects.toMatchObject({ code: 'invalid_operation', status: 400 });
+    }
+
+    const noteId = '11111111-1111-4111-8111-111111111417';
+    store.plantHumanItem(noteId, null, { type: 'note', name: 'Plain Note', notes: 'body', agentPolicy: sharedAutofillPolicy() });
+    for (const badPayload of [
+      { username: 'u' },
+      { password: 'synthetic-note-password' },
+      { generate: true },
+      { url: 'https://login.example.test' },
+    ]) {
+      await expect(writer.updateAgentVaultItem('agent-service', 'synthetic-token', {
+        claims: otherClaims, itemId: noteId, ...badPayload,
+      } as any)).rejects.toMatchObject({ code: 'invalid_operation', status: 400 });
+    }
+
+    const loginId = '11111111-1111-4111-8111-111111111418';
+    store.plantHumanItem(loginId, null, {
+      type: 'login', name: 'Validation Login', username: 'u', password: 'p', agentPolicy: sharedAutofillPolicy(),
+    });
+    const secretSentinel = 'SENTINEL_SECRET_DO_NOT_ECHO_9981';
+    const oversizedSecret = `${ secretSentinel }${ 'x'.repeat(70_000) }`;
+    for (const badUpdate of [
+      { password: secretSentinel, generate: true },
+      { title: '   ' },
+      { title: `${ secretSentinel }${ 't'.repeat(201) }` },
+      { password: '' },
+      { password: oversizedSecret },
+      { tags: 'not-an-array' },
+    ]) {
+      await expect(writer.updateAgentVaultItem('agent-service', 'synthetic-token', {
+        claims: otherClaims, itemId: loginId, ...badUpdate,
+      } as any)).rejects.toSatisfy((error: Error & { code?: string; status?: number }) =>
+        error.code === 'invalid_operation' && error.status === 400 && !error.message.includes(secretSentinel));
+    }
+
+    await expect(writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims: otherClaims, integrationId: 'github', accountId: 'main', property: 'token', value: oversizedSecret,
+    } as any)).rejects.toSatisfy((error: Error & { code?: string; status?: number }) =>
+      error.code === 'invalid_operation' && error.status === 400 && !error.message.includes(secretSentinel));
+    await expect(writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims: otherClaims, integrationId: 'github', accountId: 'main', property: 'token', value: 12345,
+    } as any)).rejects.toMatchObject({ code: 'invalid_operation', status: 400 });
+  });
+
+  // Story: Optimistic revision CAS returns 409 on concurrent updates and generation fencing aborts stale writes inside transactions across all AgentItemWriter write paths
+  // Asked: 2026-12-19 · Source: Sulla Desktop / mobile-relay directive (epic/vault-remove-agent-creator-only-update)
+  // Catches: lost updates from missing 409 CAS checks or committing/auditing writes after a vault lock/relock generation change
+  it('enforces 409 optimistic CAS and generation fencing inside runTransaction across update and create paths', async() => {
+    const store = new SyntheticAgentWebsiteStore();
+    const writer = new AgentItemWriter(store.host as any);
+
+    const itemId = '11111111-1111-4111-8111-111111111419';
+    store.plantHumanItem(itemId, null, {
+      type: 'login', name: 'CAS Login', username: 'u', password: 'p1', agentPolicy: sharedAutofillPolicy(),
+    });
+    store.itemRepository.updateOwnedCiphertextIfRevision.mockResolvedValueOnce({ rows: [], rowCount: 0 });
+    store.auditLogRepository.recordAgentUpdated.mockClear();
+    await expect(writer.updateAgentVaultItem('agent-service', 'synthetic-token', {
+      claims: otherClaims, itemId, password: 'p2',
+    } as any)).rejects.toMatchObject({ code: 'invalid_operation', status: 409 });
+    expect(store.auditLogRepository.recordAgentUpdated).not.toHaveBeenCalled();
+
+    const intId = '11111111-1111-4111-8111-111111111420';
+    store.plantHumanItem(intId, 'github/cas-acct', {
+      type: 'apiKey', name: 'GitHub CAS', agentPolicy: sharedAutofillPolicy(),
+      integration: { integrationId: 'github', accountId: 'cas-acct', properties: { token: 't1' } },
+    });
+    store.itemRepository.updateOwnedCiphertextIfRevision.mockResolvedValueOnce({ rows: [], rowCount: 0 });
+    store.auditLogRepository.recordIntegrationAgentUpdated.mockClear();
+    await expect(writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims: otherClaims, integrationId: 'github', accountId: 'cas-acct', property: 'token', value: 't2',
+    } as any)).rejects.toMatchObject({ code: 'invalid_operation', status: 409 });
+    expect(store.auditLogRepository.recordIntegrationAgentUpdated).not.toHaveBeenCalled();
+
+    // Generation fencing inside runTransaction: reject when requireGeneration detects a generation shift.
+    const staleGenError = Object.assign(new Error('Vault locked during write'), { code: 'vault_locked', status: 423 });
+    store.host.requireGeneration.mockImplementationOnce(() => { throw staleGenError });
+    store.auditLogRepository.recordAgentUpdated.mockClear();
+    await expect(writer.updateAgentVaultItem('agent-service', 'synthetic-token', {
+      claims: otherClaims, itemId, password: 'p3',
+    } as any)).rejects.toMatchObject({ code: 'vault_locked', status: 423 });
+    expect(store.auditLogRepository.recordAgentUpdated).not.toHaveBeenCalled();
+
+    // Reset row revision back after simulated rolled-back tx before testing setAgentIntegrationCredential update path.
+    store.rows.find(row => row.id === intId)!.revision = 1;
+    store.host.requireGeneration.mockImplementationOnce(() => { throw staleGenError });
+    store.auditLogRepository.recordIntegrationAgentUpdated.mockClear();
+    await expect(writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims: otherClaims, integrationId: 'github', accountId: 'cas-acct', property: 'token', value: 't3',
+    } as any)).rejects.toMatchObject({ code: 'vault_locked', status: 423 });
+    expect(store.auditLogRepository.recordIntegrationAgentUpdated).not.toHaveBeenCalled();
+
+    // Generation fencing on createAgentIntegrationItem path.
+    store.host.requireGeneration.mockImplementationOnce(() => { throw staleGenError });
+    store.auditLogRepository.recordIntegrationAgentCreated.mockClear();
+    await expect(writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims: otherClaims, integrationId: 'github', accountId: 'brand-new-fenced', property: 'token', value: 't4',
+    } as any)).rejects.toMatchObject({ code: 'vault_locked', status: 423 });
+    expect(store.auditLogRepository.recordIntegrationAgentCreated).not.toHaveBeenCalled();
   });
 });
